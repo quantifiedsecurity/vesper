@@ -12,8 +12,7 @@ checking, relational optimization, reference row execution, vectorized
 execution (single-table plans and hash/nested-loop joins, with AoSoA tile
 output), recoverable slotted-page/pin slices, a durable write-ahead-logged
 record store, and a transactional B+Tree table store with MVCC snapshot
-isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). Its only dependency is
-`vesper-simd` (for the selection-mask counting kernel). It is **not** a source
+isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). It is **not** a source
 `@sql` macro, WASI component, or compiler integration: source `@sql` remains a
 Forge-macro step, and nothing here is reachable from Vesper source. `durable::Db`
 holds opaque records; `store::Store` holds typed SQL tables
@@ -461,10 +460,7 @@ binding, so cells are read in place from the encoded data and no value is
 copied; predicates evaluate as whole-batch loops into three-valued byte
 masks (Kleene AND/OR/NOT, IS [NOT] NULL, NULL constants), and comparisons of
 a column against a constant run as branch-free loops. The selected rows of
-each batch answer `COUNT(*)`/`COUNT(col)`. `VectorEngine` keeps the batch
-size and `count_ones`, which counts a byte mask with the `vesper-simd`
-Baseline128 JIT scanner when `VectorEngine::detect()` finds it
-(`simd_active()`), otherwise portably.
+each batch answer `COUNT(*)`/`COUNT(col)`. `VectorEngine` holds the batch size.
 
 Results (rows, order and column definitions) equal the row executor's;
 `work` counts batch cells and is not comparable.

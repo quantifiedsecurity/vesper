@@ -1,0 +1,399 @@
+// The telemetry the test sends: the same traces, metrics and logs for each
+// way in, told apart by their names.
+use @vesper/beacon::{
+    HistogramError,
+    SpanContext,
+    SpanRow,
+    SpanSchema,
+    exp_histogram_new,
+    exp_record,
+    histogram_new,
+    histogram_record,
+};
+use @vesper/beacon-arrow-telemetry::{
+    Measure,
+    SpanKind,
+    Telemetry,
+    Temporality,
+    TraceStateError,
+    add_bin_exemplars,
+    add_event,
+    add_exemplar,
+    add_exp_from,
+    add_gauge,
+    add_histogram,
+    add_link,
+    add_log,
+    add_resource,
+    add_scope,
+    add_span,
+    add_sum,
+    set_log_attributes,
+    set_log_body,
+    set_log_event_name,
+    set_log_severity,
+    set_log_severity_text,
+    set_log_span,
+    set_log_times,
+    set_log_trace,
+    set_point_attributes,
+    set_scope_name,
+    set_scope_version,
+    set_span_trace_state,
+    telemetry,
+};
+use @vesper/beacon-arrow-telemetry::value::{
+    AttributeError,
+    Attributes,
+    Vocabulary,
+    attributes,
+    insert,
+    list,
+    list_push,
+    list_value,
+    map,
+    map_insert,
+    map_value,
+    pii,
+    redact_pii,
+    value_bytes,
+    value_int,
+    value_word,
+};
+
+pub const TRACE_HI: u64 = 0x5ee5000000000000;
+pub const TRACE_LO: u64 = 0xab;
+pub const LINKED_TRACE_LO: u64 = 0x1111;
+pub const LINKED_SPAN_ID: u64 = 0x22;
+pub const TIME_NS: u64 = 1700000000000000000;
+// The histogram's values, the greatest of them the exponential one's.
+pub const EXPONENTIAL_MAX: u64 = 1073741824;
+pub const BIN_EXEMPLARS: u64 = 3;
+pub const GAUGE_VALUE: i64 = 7;
+pub const EXEMPLAR_SPAN_ID: u64 = 1;
+const EVENT_OFFSET_NS: u64 = 100;
+const EXEMPLAR_OFFSET_NS: u64 = 50;
+const SPAN_DURATION_NS: u64 = 500;
+const SPAN_ITEMS: u64 = 3;
+// A span record's attribute kind that counts items, and the status of success.
+const COUNT_ITEMS: u8 = 1;
+const STATUS_OK: u8 = 1;
+const TRACE_SAMPLED: u8 = 1;
+const SEVERITY_ERROR: u8 = 17;
+
+// Every word the telemetry carries.
+pub copy enum Word {
+    CwServiceName,
+    CwOtapService,
+    CwOtlpService,
+    CwGoService,
+    CwIntruderService,
+    CwScopeName,
+    CwScopeVersion,
+    CwScopeKind,
+    CwTest,
+    CwRoute,
+    CwRouteA,
+    CwRouteB,
+    CwRouteC,
+    CwRouteD,
+    CwOtlpRoute,
+    CwGoRouteA,
+    CwGoRouteB,
+    CwPlacement,
+    CwRegion,
+    CwEuWest,
+    CwZones,
+    CwDigestKey,
+    CwDigest,
+    CwEvent,
+    CwQueue,
+    CwFast,
+    CwError,
+    CwOtapLog,
+    CwOtlpLog,
+    CwGoLog,
+    CwIntruderLog,
+    CwLoginFailed,
+    CwEmail,
+    CwOne,
+    CwBytesUnit,
+    CwNanosUnit,
+    CwNone,
+    CwMethod,
+    CwExport,
+    CwOtapGauge,
+    CwOtapSum,
+    CwOtapHistogram,
+    CwOtapExponential,
+    CwOtlpGauge,
+    CwOtlpSum,
+    CwOtlpHistogram,
+    CwOtlpExponential,
+    CwGoGauge,
+    CwGoSum,
+    CwGoHistogram,
+    CwGoExponential,
+}
+
+impl Vocabulary for Word {
+    fn word(in self) -> Str {
+        match self {
+            Word::CwServiceName => "service.name",
+            Word::CwOtapService => "beacon-otap",
+            Word::CwOtlpService => "beacon-otlp",
+            Word::CwGoService => "via-go-encoder",
+            Word::CwIntruderService => "beacon-intruder",
+            Word::CwScopeName => "vesper.interop",
+            Word::CwScopeVersion => "7",
+            Word::CwScopeKind => "scope.kind",
+            Word::CwTest => "test",
+            Word::CwRoute => "http.route",
+            Word::CwRouteA => "/arrow/a",
+            Word::CwRouteB => "/arrow/b",
+            Word::CwRouteC => "/arrow/c",
+            Word::CwRouteD => "/arrow/d",
+            Word::CwOtlpRoute => "/otlp/a",
+            Word::CwGoRouteA => "/go/a",
+            Word::CwGoRouteB => "/go/b",
+            Word::CwPlacement => "app.placement",
+            Word::CwRegion => "region",
+            Word::CwEuWest => "eu-west",
+            Word::CwZones => "zones",
+            Word::CwDigestKey => "app.digest",
+            Word::CwDigest => "vesper-digest",
+            Word::CwEvent => "vesper.accepted",
+            Word::CwQueue => "queue",
+            Word::CwFast => "fast",
+            Word::CwError => "ERROR",
+            Word::CwOtapLog => "otap log",
+            Word::CwOtlpLog => "otlp log",
+            Word::CwGoLog => "go log",
+            Word::CwIntruderLog => "intruder log",
+            Word::CwLoginFailed => "vesper.login_failed",
+            Word::CwEmail => "user.email",
+            Word::CwOne => "1",
+            Word::CwBytesUnit => "By",
+            Word::CwNanosUnit => "ns",
+            Word::CwNone => "",
+            Word::CwMethod => "rpc.method",
+            Word::CwExport => "Export",
+            Word::CwOtapGauge => "otap.queue.depth",
+            Word::CwOtapSum => "otap.bytes.sent",
+            Word::CwOtapHistogram => "otap.rpc.duration",
+            Word::CwOtapExponential => "otap.rpc.size",
+            Word::CwOtlpGauge => "otlp.queue.depth",
+            Word::CwOtlpSum => "otlp.bytes.sent",
+            Word::CwOtlpHistogram => "otlp.rpc.duration",
+            Word::CwOtlpExponential => "otlp.rpc.size",
+            Word::CwGoGauge => "go.gauge",
+            Word::CwGoSum => "go.sum",
+            Word::CwGoHistogram => "go.hist",
+            Word::CwGoExponential => "go.exp",
+        }
+    }
+}
+
+fn placement() -> Attributes eff [Fail[AttributeError]] {
+    let mut zones = list();
+    list_push(inout zones, in value_int(1));
+    list_push(inout zones, in value_int(2));
+    let mut entries = map();
+    map_insert(inout entries, Word::CwRegion, in value_word(in Word::CwEuWest));
+    map_insert(inout entries, Word::CwZones, in list_value(sink zones));
+    let mut set = attributes();
+    insert(inout set, Word::CwPlacement, in map_value(sink entries));
+    set
+}
+
+fn add_origin(
+    inout t.{data.attributes, data.nodes, data.resources, data.scopes, data.text}: Telemetry,
+    service: Word,
+) -> (u64, u64) eff [Fail[AttributeError]] {
+    let mut named = attributes();
+    insert(inout named, Word::CwServiceName, in value_word(in service));
+    let resource = add_resource(inout t, in named, 0);
+    let mut kind = attributes();
+    insert(inout kind, Word::CwScopeKind, in value_word(in Word::CwTest));
+    let scope = add_scope(inout t, in kind, 0);
+    set_scope_name(inout t, scope, in Word::CwScopeName);
+    set_scope_version(inout t, scope, in Word::CwScopeVersion);
+    (resource, scope)
+}
+
+fn add_request(
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    span_id: u64,
+    parent: u64,
+    route: Word,
+) eff [Fail[AttributeError], Fail[TraceStateError]] {
+    let mut own = placement();
+    insert(inout own, Word::CwRoute, in value_word(in route));
+    insert(inout own, Word::CwDigestKey, in value_bytes(in Word::CwDigest));
+    add_span(
+        inout t,
+        resource,
+        scope,
+        SpanRow {
+            context: SpanContext {
+                trace_hi: TRACE_HI,
+                trace_lo: TRACE_LO,
+                span_id,
+                trace_flags: TRACE_SAMPLED,
+            },
+            parent_span_id: parent,
+            start_unix_ns: TIME_NS,
+            duration_ns: SPAN_DURATION_NS,
+            schema: SpanSchema::Request,
+            status: STATUS_OK,
+            attribute: COUNT_ITEMS,
+            attribute_value: SPAN_ITEMS,
+        },
+        SpanKind::KindServer,
+        in own,
+    );
+    let _ = set_span_trace_state(inout t, in "vesper=1".as_bytes());
+    let mut queued = attributes();
+    insert(inout queued, Word::CwQueue, in value_word(in Word::CwFast));
+    let _ = add_event(inout t, in Word::CwEvent, TIME_NS +% EVENT_OFFSET_NS, in queued, 0);
+    let none = attributes();
+    let _ = add_link(inout t, 0, LINKED_TRACE_LO, LINKED_SPAN_ID, Option::None, in none, 0);
+}
+
+// One span, or two with the second a child of the first.
+pub fn traces(
+    batch_id: i64,
+    service: Word,
+    first_id: u64,
+    first: Word,
+    second: Option[Word],
+) -> Telemetry eff [Fail[AttributeError], Fail[TraceStateError]] {
+    let mut t = telemetry(batch_id);
+    let (resource, scope) = add_origin(inout t, service);
+    add_request(inout t, resource, scope, first_id, 0, first);
+    match second {
+        Option::Some(route) =>
+            add_request(inout t, resource, scope, first_id +% 1, first_id, route),
+        Option::None => (),
+    }
+    t
+}
+
+fn add_point_exemplar(
+    inout t.{
+        data.attributes,
+        data.exemplars,
+        data.exp_histograms,
+        data.histograms,
+        data.nodes,
+        data.numbers,
+        data.text,
+        last_point
+    }: Telemetry,
+    value: Measure,
+) {
+    let none = attributes();
+    let _ = add_exemplar(
+        inout t,
+        TIME_NS +% EXEMPLAR_OFFSET_NS,
+        value,
+        Option::Some(EXEMPLAR_SPAN_ID),
+        Option::Some((TRACE_HI, TRACE_LO)),
+        in none,
+    );
+}
+
+// A gauge, a sum, a histogram with bin exemplars and an exponential
+// histogram.
+pub fn metrics(
+    service: Word,
+    gauge: Word,
+    sum: Word,
+    histogram: Word,
+    exponential: Word,
+) -> Telemetry eff [Fail[AttributeError], Fail[HistogramError]] {
+    let mut t = telemetry(0);
+    let (resource, scope) = add_origin(inout t, service);
+    add_gauge(
+        inout t,
+        resource,
+        scope,
+        in gauge,
+        in Word::CwOne,
+        in Word::CwNone,
+        TIME_NS,
+        Measure::Whole { whole: GAUGE_VALUE },
+    );
+    add_point_exemplar(inout t, Measure::Whole { whole: GAUGE_VALUE });
+    add_sum(
+        inout t,
+        resource,
+        scope,
+        in sum,
+        in Word::CwBytesUnit,
+        in Word::CwNone,
+        true,
+        Temporality::CumulativeTemporality,
+        1,
+        TIME_NS,
+        Measure::Real { real: 1.5 },
+    );
+    add_point_exemplar(inout t, Measure::Real { real: 1.5 });
+    let mut stats = histogram_new();
+    histogram_record(inout stats, 5, EXEMPLAR_SPAN_ID);
+    histogram_record(inout stats, 50, EXEMPLAR_SPAN_ID);
+    histogram_record(inout stats, 500, EXEMPLAR_SPAN_ID);
+    add_histogram(
+        inout t,
+        resource,
+        scope,
+        in histogram,
+        in Word::CwNanosUnit,
+        1,
+        TIME_NS,
+        in stats,
+    );
+    let _ = add_bin_exemplars(inout t, in stats, TIME_NS, Option::Some((TRACE_HI, TRACE_LO)));
+    let mut method = attributes();
+    insert(inout method, Word::CwMethod, in value_word(in Word::CwExport));
+    let _ = set_point_attributes(inout t, in method);
+    let mut sizes = exp_histogram_new();
+    exp_record(inout sizes, 0);
+    exp_record(inout sizes, 3);
+    exp_record(inout sizes, 1000);
+    exp_record(inout sizes, 4096);
+    exp_record(inout sizes, EXPONENTIAL_MAX);
+    add_exp_from(
+        inout t,
+        resource,
+        scope,
+        in exponential,
+        in Word::CwBytesUnit,
+        1,
+        TIME_NS,
+        in sizes,
+    );
+    let placed = placement();
+    let _ = set_point_attributes(inout t, in placed);
+    t
+}
+
+// One error record that carries an address the exporters must never see.
+pub fn logs(service: Word, body: Word) -> Telemetry eff [Fail[AttributeError]] {
+    let mut t = telemetry(0);
+    let (resource, scope) = add_origin(inout t, service);
+    add_log(inout t, resource, scope);
+    let _ = set_log_times(inout t, Option::Some(TIME_NS), Option::None);
+    let _ = set_log_trace(inout t, TRACE_HI, TRACE_LO);
+    let _ = set_log_span(inout t, EXEMPLAR_SPAN_ID);
+    let _ = set_log_severity(inout t, SEVERITY_ERROR);
+    let _ = set_log_severity_text(inout t, in Word::CwError);
+    let _ = set_log_body(inout t, in value_word(in body));
+    let _ = set_log_event_name(inout t, in Word::CwLoginFailed);
+    let mut told = placement();
+    insert(inout told, Word::CwEmail, in redact_pii(pii(in "alice@example.com".as_bytes())));
+    let _ = set_log_attributes(inout t, in told, 0);
+    t
+}

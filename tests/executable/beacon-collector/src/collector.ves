@@ -1,0 +1,267 @@
+// The collector under test: its config, its process and the loopback ports it
+// listens on.
+use @vesper/beacon-arrow-transport::socket::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_listen,
+};
+use @vesper-std/fs::{IoError, remove_staged, write_path};
+use @vesper-std/process::{
+    ProcChild,
+    arg,
+    arg_bytes,
+    command_path,
+    monotonic_millis,
+    null,
+    release,
+    spawn,
+    stdio,
+    stdout_handle,
+    stdout_stream,
+    wait,
+    wait_timeout,
+    write_all,
+};
+
+pub const TOKEN: Str = "vesper-interop-token";
+pub const HOST_PLAIN: Str = "127.0.0.1";
+pub const HOST_TLS: Str = "localhost";
+// How long one step of the test may take.
+pub const DEADLINE_MS: u64 = 30000;
+const CONNECT_MS: i32 = 100;
+const PAUSE_MS: u64 = 100;
+const SLASH: u8 = 47;
+const LINE_FEED: u8 = 10;
+const DECIMAL: u64 = 10;
+const ZERO_DIGIT: u8 = 48;
+
+// The ports the collector listens on, and the one its otelarrow exporter
+// sends to. A zero `server` leaves the exporter and `otlp_back` out.
+pub copy struct Ports {
+    pub arrow_in: u16,
+    pub otlp_in: u16,
+    pub otlp_back: u16,
+    pub server: u16,
+}
+
+pub fn say(in message: Str) eff [Ffi[StdProcess]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in message.as_bytes());
+    line.push(LINE_FEED);
+    let _ = write_all(stdout_handle(), in line.as_slice());
+}
+
+// A port nothing listens on, or zero.
+pub fn free_port() -> u16 eff [Ffi[BeaconNet]] {
+    let address = loopback(0);
+    match socket_listen(in address) {
+        Result::Ok(listener) => {
+            socket_close_fd(listener.fd);
+            listener.port
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+pub fn now_ms() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_millis().unwrap_or(0)
+}
+
+pub fn put_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout text, value / DECIMAL);
+    }
+    text.push(ZERO_DIGIT +% wrapping_u8(value % DECIMAL));
+}
+
+pub fn file_in(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(SLASH);
+    path.extend(in name.as_bytes());
+    path
+}
+
+pub fn save(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn put(inout config: ChunkSeq[u8], in text: Str) {
+    config.extend(in text.as_bytes());
+}
+
+fn put_endpoint(inout config: ChunkSeq[u8], in host: Str, port: u16) {
+    put(inout config, in host);
+    put(inout config, in ":");
+    put_number(inout config, widen_u64(port));
+    put(inout config, in "\n");
+}
+
+fn put_file(inout config: ChunkSeq[u8], in key: Str, in dir: Slice[u8], in name: Str) {
+    put(inout config, in key);
+    let path = file_in(in dir, in name);
+    config.extend(in path.as_slice());
+    put(inout config, in "\n");
+}
+
+// A receiver that Beacon sends to: over TLS it takes only the bearer token.
+fn put_inbound(
+    inout config: ChunkSeq[u8],
+    in name: Str,
+    port: u16,
+    in dir: Slice[u8],
+    secure: bool,
+) {
+    put(inout config, in name);
+    put(inout config, in "    protocols:\n      grpc:\n        endpoint: ");
+    put_endpoint(inout config, in HOST_PLAIN, port);
+    if secure {
+        put(inout config, in "        tls:\n");
+        put_file(inout config, in "          cert_file: ", in dir, in "server.pem");
+        put_file(inout config, in "          key_file: ", in dir, in "server.key");
+        put(inout config, in "        auth:\n          authenticator: bearertokenauth/server\n");
+    }
+}
+
+fn put_extensions(inout config: ChunkSeq[u8]) {
+    put(inout config, in "extensions:\n  bearertokenauth/server:\n    token: ");
+    put(inout config, in TOKEN);
+    put(inout config, in "\n  bearertokenauth/client:\n    token: ");
+    put(inout config, in TOKEN);
+    put(inout config, in "\n");
+}
+
+// The otelarrow exporter towards Beacon, with its default compression.
+fn put_exporter(inout config: ChunkSeq[u8], in ports: Ports, in dir: Slice[u8], secure: bool) {
+    put(inout config, in "  otelarrow:\n    endpoint: ");
+    put_endpoint(inout config, in if secure { HOST_TLS } else { HOST_PLAIN }, ports.server);
+    if secure {
+        put(inout config, in "    tls:\n");
+        put_file(inout config, in "      ca_file: ", in dir, in "ca.pem");
+        put(inout config, in "    auth:\n      authenticator: bearertokenauth/client\n");
+    } else {
+        put(inout config, in "    tls:\n      insecure: true\n");
+    }
+    put(inout config, in "    arrow:\n      num_streams: 1\n      disable_downgrade: true\n");
+}
+
+// OTAP and OTLP in, to a file of OTLP JSON; with a `server`, OTLP in again,
+// out through the otelarrow exporter.
+fn config_text(in ports: Ports, in dir: Slice[u8], secure: bool) -> ChunkSeq[u8] {
+    let mut config = ChunkSeq::new[u8]();
+    if secure {
+        put_extensions(inout config);
+    }
+    put(inout config, in "receivers:\n");
+    put_inbound(inout config, in "  otelarrow:\n", ports.arrow_in, in dir, secure);
+    put_inbound(inout config, in "  otlp:\n", ports.otlp_in, in dir, secure);
+    let back = ports.server != 0;
+    if back {
+        put_inbound(inout config, in "  otlp/back:\n", ports.otlp_back, in dir, false);
+    }
+    put(inout config, in "exporters:\n  file:\n");
+    put_file(inout config, in "    path: ", in dir, in "out.json");
+    put(inout config, in "    flush_interval: 100ms\n");
+    if back {
+        put_exporter(inout config, in ports, in dir, secure);
+    }
+    put(inout config, in "service:\n");
+    if secure {
+        put(inout config, in "  extensions: [bearertokenauth/server, bearertokenauth/client]\n");
+    }
+    put(
+        inout config,
+        in "  telemetry:\n    metrics:\n      level: none\n    logs:\n      level: warn\n",
+    );
+    put(inout config, in "  pipelines:\n");
+    put(inout config, in "    traces: {receivers: [otelarrow, otlp], exporters: [file]}\n");
+    put(inout config, in "    metrics: {receivers: [otelarrow, otlp], exporters: [file]}\n");
+    put(inout config, in "    logs: {receivers: [otelarrow, otlp], exporters: [file]}\n");
+    if back {
+        put(inout config, in "    traces/back: {receivers: [otlp/back], exporters: [otelarrow]}\n");
+        put(
+            inout config,
+            in "    metrics/back: {receivers: [otlp/back], exporters: [otelarrow]}\n",
+        );
+        put(inout config, in "    logs/back: {receivers: [otlp/back], exporters: [otelarrow]}\n");
+    }
+    config
+}
+
+// Have the collector print its version, to go with any result.
+pub fn version(in binary: Slice[u8]) eff [Ffi[StdProcess]] {
+    let mut c = command_path(in binary);
+    arg(inout c, in "--version");
+    match spawn(sink c) {
+        Result::Ok(mut_child) => {
+            let mut child = mut_child;
+            let _ = wait(inout child);
+            release(sink child);
+        },
+        Result::Err(_) => say(in "the collector did not report its version"),
+    }
+}
+
+// Write the config into `dir` and start the collector on it.
+pub fn start(
+    in binary: Slice[u8],
+    in ports: Ports,
+    in dir: Slice[u8],
+    secure: bool,
+) -> Option[ProcChild] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let path = file_in(in dir, in "config.yaml");
+    let config = config_text(in ports, in dir, secure);
+    if !save(in path.as_slice(), in config.as_slice()) {
+        return Option::None;
+    }
+    // A file left by an earlier run would satisfy the next one's checks.
+    let written = file_in(in dir, in "out.json");
+    remove_staged(in written.as_slice());
+    let mut c = command_path(in binary);
+    arg(inout c, in "--config");
+    arg_bytes(inout c, in path.as_slice());
+    stdio(inout c, stdout_stream(), null());
+    match spawn(sink c) {
+        Result::Ok(child) => Option::Some(child),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Wait a moment; false once the collector has exited.
+pub fn pause(
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild
+) -> bool eff [Ffi[StdProcess]] {
+    match wait_timeout(inout child, PAUSE_MS) {
+        Result::Ok(ended) => ended.is_none(),
+        Result::Err(_) => false,
+    }
+}
+
+// Whether the collector takes connections on `port` before the deadline.
+pub fn listening(
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
+    port: u16,
+) -> bool eff [Ffi[BeaconNet], Ffi[StdProcess]] {
+    let address = loopback(port);
+    let started = now_ms();
+    loop {
+        match socket_connect(in address, CONNECT_MS) {
+            Result::Ok(fd) => {
+                socket_close_fd(fd);
+                return true;
+            },
+            Result::Err(_) => (),
+        }
+        if !pause(inout child) || now_ms() -% started > DEADLINE_MS {
+            return false;
+        }
+    }
+    false
+}

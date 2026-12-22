@@ -1,0 +1,190 @@
+// The package's compute shaders: WGSL compiled to SPIR-V 1.3 by
+// `@vesper/ignis-wgsl` when a device first needs them.
+use self::errors::{SHADER_DOES_NOT_COMPILE};
+use @vesper/ignis-wgsl::{MODEL_COMPUTE, wgsl_compile_entry};
+use self::gpu::{BroadphaseKernels, Gpu, KernelId, TensorKernels};
+use self::runtime::{GpuErr, shader};
+
+// Storage buffers and immediate bytes of each tensor kernel.
+const MATMUL_BINDINGS: u64 = 3;
+const MATMUL_IMMEDIATES: u64 = 16;
+const RMS_NORM_BINDINGS: u64 = 3;
+const RMS_NORM_IMMEDIATES: u64 = 8;
+const ROPE_BINDINGS: u64 = 2;
+const ROPE_IMMEDIATES: u64 = 12;
+const SWIGLU_BINDINGS: u64 = 2;
+const SWIGLU_IMMEDIATES: u64 = 4;
+const KV_WRITE_BINDINGS: u64 = 5;
+const KV_WRITE_IMMEDIATES: u64 = 8;
+const ATTENTION_BINDINGS: u64 = 5;
+const ATTENTION_IMMEDIATES: u64 = 16;
+// The broadphase kernels; each takes four `u32` immediates (`Params` in
+// shaders/broadphase.wgsl).
+const BROADPHASE_IMMEDIATES: u64 = 16;
+const KEYS_BINDINGS: u64 = 3;
+const SORT_BINDINGS: u64 = 2;
+const SWEEP_BINDINGS: u64 = 6;
+const SCAN_BINDINGS: u64 = 2;
+
+pub fn matmul_source() -> Str {
+    include_str("shaders/matmul.wgsl")
+}
+
+pub fn rms_norm_source() -> Str {
+    include_str("shaders/rms_norm.wgsl")
+}
+
+pub fn rope_source() -> Str {
+    include_str("shaders/rope.wgsl")
+}
+
+pub fn swiglu_source() -> Str {
+    include_str("shaders/swiglu.wgsl")
+}
+
+pub fn kv_write_source() -> Str {
+    include_str("shaders/kv_write.wgsl")
+}
+
+pub fn attention_source() -> Str {
+    include_str("shaders/attention.wgsl")
+}
+
+pub fn broadphase_prelude() -> Str {
+    include_str("shaders/broadphase.wgsl")
+}
+
+pub fn keys_source() -> Str {
+    include_str("shaders/bp_keys.wgsl")
+}
+
+pub fn sort_source() -> Str {
+    include_str("shaders/bp_sort.wgsl")
+}
+
+pub fn sweep_source() -> Str {
+    include_str("shaders/bp_sweep.wgsl")
+}
+
+pub fn scan_source() -> Str {
+    include_str("shaders/bp_scan.wgsl")
+}
+
+// The SPIR-V of the compute entry `entry` of `source`.
+pub fn compile_shader(in source: Slice[u8], in entry: Str) -> ChunkSeq[u8] eff [Fail[GpuErr]] {
+    let built = wgsl_compile_entry(in source, MODEL_COMPUTE, in entry.as_bytes());
+    if built.binary.is_empty() {
+        Fail::raise(GpuErr { kind: shader(), detail: SHADER_DOES_NOT_COMPILE, code: 0 });
+    }
+    let mut spirv = ChunkSeq::with_capacity[u8](built.binary.len());
+    spirv.extend(in built.binary.as_slice());
+    spirv
+}
+
+fn pipeline(
+    inout gpu: Gpu,
+    in source: Slice[u8],
+    in entry: Str,
+    bindings: u64,
+    immediates: u64,
+) -> KernelId eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let spirv = compile_shader(in source, in entry);
+    gpu.kernel_from_spirv(in spirv.as_slice(), in entry, bindings, immediates)
+}
+
+// The six tensor kernels, compiled and built on `gpu`.
+pub fn tensor_kernels(inout gpu: Gpu) -> TensorKernels
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    TensorKernels {
+        matmul: pipeline(
+            inout gpu,
+            in matmul_source().as_bytes(),
+            in "matmul",
+            MATMUL_BINDINGS,
+            MATMUL_IMMEDIATES,
+        ),
+        rms_norm: pipeline(
+            inout gpu,
+            in rms_norm_source().as_bytes(),
+            in "rms_norm",
+            RMS_NORM_BINDINGS,
+            RMS_NORM_IMMEDIATES,
+        ),
+        rope: pipeline(
+            inout gpu,
+            in rope_source().as_bytes(),
+            in "rope",
+            ROPE_BINDINGS,
+            ROPE_IMMEDIATES,
+        ),
+        swiglu: pipeline(
+            inout gpu,
+            in swiglu_source().as_bytes(),
+            in "swiglu",
+            SWIGLU_BINDINGS,
+            SWIGLU_IMMEDIATES,
+        ),
+        kv_write: pipeline(
+            inout gpu,
+            in kv_write_source().as_bytes(),
+            in "kv_write",
+            KV_WRITE_BINDINGS,
+            KV_WRITE_IMMEDIATES,
+        ),
+        attention: pipeline(
+            inout gpu,
+            in attention_source().as_bytes(),
+            in "attention",
+            ATTENTION_BINDINGS,
+            ATTENTION_IMMEDIATES,
+        ),
+    }
+}
+
+// A broadphase kernel's source: the shared prelude, then its entry.
+pub fn broadphase_source(in body: Slice[u8]) -> ChunkSeq[u8] {
+    let prelude = broadphase_prelude().as_bytes();
+    let mut source = ChunkSeq::with_capacity[u8](prelude.len());
+    source.extend(in prelude);
+    source.extend(in body);
+    source
+}
+
+// The broadphase's four kernels, compiled and built on `gpu`.
+pub fn broadphase_kernels(inout gpu: Gpu) -> BroadphaseKernels
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let keys = broadphase_source(in keys_source().as_bytes());
+    let sort = broadphase_source(in sort_source().as_bytes());
+    let sweep = broadphase_source(in sweep_source().as_bytes());
+    let scan = broadphase_source(in scan_source().as_bytes());
+    BroadphaseKernels {
+        keys: pipeline(
+            inout gpu,
+            in keys.as_slice(),
+            in "keys_main",
+            KEYS_BINDINGS,
+            BROADPHASE_IMMEDIATES,
+        ),
+        sort: pipeline(
+            inout gpu,
+            in sort.as_slice(),
+            in "sort_main",
+            SORT_BINDINGS,
+            BROADPHASE_IMMEDIATES,
+        ),
+        sweep: pipeline(
+            inout gpu,
+            in sweep.as_slice(),
+            in "sweep_main",
+            SWEEP_BINDINGS,
+            BROADPHASE_IMMEDIATES,
+        ),
+        scan: pipeline(
+            inout gpu,
+            in scan.as_slice(),
+            in "scan_main",
+            SCAN_BINDINGS,
+            BROADPHASE_IMMEDIATES,
+        ),
+    }
+}

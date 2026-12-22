@@ -1,0 +1,754 @@
+// The Vulkan runtime: transfers, timeline-ordered submissions, the
+// submission obligation, bounds clamping, short-circuit evaluation and typed
+// argument errors. The test
+// kernels are compiled from WGSL by the package's own compiler; the module
+// without bounds checks is a fixture (fixtures/README.md).
+use self::support::{check, gpu_word, open_device, repository_file};
+use @vesper-std/fs::IoError;
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::errors::{SHAPE_RECORDING_STATE, foreign_error, limit_error, shape_error};
+use @vesper/gpu-compute::gpu::{
+    BufferId,
+    Gpu,
+    Groups,
+    KernelId,
+    RecordingId,
+    api_major,
+    api_minor,
+    close_gpu,
+    groups,
+};
+use @vesper/gpu-compute::kernels::compile_shader;
+use @vesper/gpu-compute::runtime::shader;
+
+const UNCHECKED_PATH: Str = "/tests/gpu/compute/fixtures/unchecked_writes.spv";
+// The WGSL compiler's kernel of short-circuit operators and loops, which
+// counts the calls it makes.
+const SHORT_CIRCUIT_PATH: Str = "/crates/vesper-ignis-shader/vesper/wgsl/tests/short_circuit.wgsl";
+// The runtime's own `Kind::Shape`, `Kind::Limit` and `Kind::Shader` details.
+const SHAPE_ZERO_BUFFER: u32 = 1;
+const SHAPE_RANGE: u32 = 2;
+const SHAPE_BUFFER_COUNT: u32 = 3;
+const SHAPE_IMMEDIATES: u32 = 4;
+const SHAPE_ZERO_GROUPS: u32 = 5;
+const LIMIT_BUFFER_SIZE: u32 = 1;
+const LIMIT_GROUPS: u32 = 4;
+const SHADER_NO_ENTRY: u32 = 2;
+const SHADER_BINDINGS: u32 = 3;
+const SHADER_IMMEDIATES: u32 = 4;
+// The add kernel: two storage buffers and two `u32` immediates.
+const ADD_BINDINGS: u64 = 2;
+const ADD_IMMEDIATES: u64 = 8;
+const ALL_ONES: u32 = 4294967295;
+const MAX_U64: u64 = 18446744073709551615;
+const WORD: u64 = 4;
+const TOO_MANY_BYTES: u64 = 1099511627776;
+const TOO_MANY_GROUPS: u32 = 70000;
+
+fn add_source() -> Str {
+    include_str("shaders/add.wgsl")
+}
+
+fn clamp_source() -> Str {
+    include_str("shaders/clamp.wgsl")
+}
+
+fn nested_source() -> Str {
+    include_str("shaders/nested.wgsl")
+}
+
+fn words1(a: u32) -> ChunkSeq[u32] {
+    let mut v = ChunkSeq::new[u32]();
+    v.push(a);
+    v
+}
+
+fn words2(a: u32, b: u32) -> ChunkSeq[u32] {
+    let mut v = words1(a);
+    v.push(b);
+    v
+}
+
+fn words3(a: u32, b: u32, c: u32) -> ChunkSeq[u32] {
+    let mut v = words2(a, b);
+    v.push(c);
+    v
+}
+
+fn words4(a: u32, b: u32, c: u32, d: u32) -> ChunkSeq[u32] {
+    let mut v = words3(a, b, c);
+    v.push(d);
+    v
+}
+
+fn one(a: BufferId) -> ChunkSeq[BufferId] {
+    let mut v = ChunkSeq::new[BufferId]();
+    v.push(a);
+    v
+}
+
+fn two(a: BufferId, b: BufferId) -> ChunkSeq[BufferId] {
+    let mut v = one(a);
+    v.push(b);
+    v
+}
+
+// A buffer holding `words`.
+fn word_buffer(inout gpu: Gpu, in words: Slice[u32]) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let b = gpu.buffer(words.len() * WORD);
+    for i in 0..words.len() {
+        gpu.write_word(b, i * WORD, words[i]);
+    }
+    b
+}
+
+// Whether `b` starts with exactly `expected`.
+fn holds(in gpu: Gpu, b: BufferId, in expected: Slice[u32]) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let n = expected.len();
+    let mut got = ChunkSeq::with_capacity[u32](n);
+    got.resize(n, 0);
+    gpu.read_words(b, 0, inout got[0..n]);
+    for i in 0..n {
+        if got[i] != expected[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn pipeline(
+    inout gpu: Gpu,
+    in source: Str,
+    in entry: Str,
+    bindings: u64,
+    immediates: u64,
+) -> KernelId eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let spirv = compile_shader(in source.as_bytes(), in entry);
+    gpu.kernel_from_spirv(in spirv.as_slice(), in entry, bindings, immediates)
+}
+
+fn add_kernel(inout gpu: Gpu) -> KernelId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    pipeline(inout gpu, in add_source(), in "add", ADD_BINDINGS, ADD_IMMEDIATES)
+}
+
+// Records and submits one dispatch, and waits for it.
+fn run(
+    inout gpu: Gpu,
+    kernel: KernelId,
+    in buffers: Slice[BufferId],
+    in words: Slice[u32],
+    count: Groups,
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let r = gpu.record();
+    gpu.dispatch(r, kernel, in buffers, in words, count);
+    let s = gpu.submit(r);
+    gpu.wait(s);
+}
+
+// The error words of refused operations; 0 when the operation succeeded.
+fn write_floats_error(inout gpu: Gpu, b: BufferId, offset: u64, in values: Slice[f32]) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.write_floats(b, offset, in values);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn read_floats_error(in gpu: Gpu, b: BufferId, offset: u64, inout values: ChunkSeq[f32]) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let n = values.len();
+    handle Fail[GpuErr] in {
+        gpu.read_floats(b, offset, inout values[0..n]);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn read_words_error(in gpu: Gpu, b: BufferId, offset: u64, inout words: ChunkSeq[u32]) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let n = words.len();
+    handle Fail[GpuErr] in {
+        gpu.read_words(b, offset, inout words[0..n]);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn write_error(inout gpu: Gpu, b: BufferId, offset: u64, in data: Slice[u8]) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.write(b, offset, in data);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn buffer_error(inout gpu: Gpu, bytes: u64) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let _ = gpu.buffer(bytes);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn pipeline_error(inout gpu: Gpu, in entry: Str, bindings: u64, immediates: u64) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let spirv = compile_shader(in add_source().as_bytes(), in "add");
+        let _ = gpu.kernel_from_spirv(in spirv.as_slice(), in entry, bindings, immediates);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn dispatch_error(
+    inout gpu: Gpu,
+    r: RecordingId,
+    kernel: KernelId,
+    in buffers: Slice[BufferId],
+    in words: Slice[u32],
+    count: Groups,
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.dispatch(r, kernel, in buffers, in words, count);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn submit_error(inout gpu: Gpu, r: RecordingId) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let _ = gpu.submit(r);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn transfers(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    // Zero, -0, the smallest subnormal, both infinities and two NaNs.
+    let patterns = words4(0, 2147483648, 1, 2139095040);
+    let more = words3(4286578688, 2143363909, 2139169605);
+    let mut bits = ChunkSeq::new[u32]();
+    let mut values = ChunkSeq::new[f32]();
+    let count: u64 = 2051;
+    for i in 0..count {
+        let at = i % 7;
+        let b = if at < 4 { patterns[at] } else { more[at - 4] };
+        bits.push(b);
+        values.push(from_bits_f32(b));
+    }
+    let buffer = gpu.buffer(values.len() * WORD);
+    gpu.write_floats(buffer, 0, in values.as_slice());
+    let mut failed = check(
+        holds(in gpu, buffer, in bits.as_slice()),
+        "runtime: float bits written",
+    );
+    let range = gpu_word(shape_error(SHAPE_RANGE));
+    failed = failed
+        +% check(
+            write_floats_error(inout gpu, buffer, 1, in values.as_slice()) == range,
+            "runtime: write past the end",
+        );
+    failed = failed +% check(holds(in gpu, buffer, in bits.as_slice()), "runtime: refused write");
+    let mut actual = ChunkSeq::new[f32]();
+    actual.resize(values.len(), 1.0);
+    failed = failed
+        +% check(
+            read_floats_error(in gpu, buffer, MAX_U64, inout actual) == range,
+            "runtime: read past the end",
+        );
+    let mut untouched = true;
+    for i in 0..actual.len() {
+        if actual[i] != 1.0 {
+            untouched = false;
+        }
+    }
+    failed = failed +% check(untouched, "runtime: refused read leaves the destination");
+    let n = values.len() - 1;
+    gpu.write_floats(buffer, 1, in values[0..n]);
+    gpu.read_floats(buffer, 1, inout actual[0..n]);
+    let mut same = true;
+    for i in 0..n {
+        if to_bits_f32(actual[i]) != bits[i] {
+            same = false;
+        }
+    }
+    failed +% check(same, "runtime: unaligned float transfer")
+}
+
+fn readback(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let size: u64 = 16388;
+    for i in 0..size {
+        bytes.push(wrapping_u8(i *% 73 +% 17));
+    }
+    let buffer = gpu.buffer(bytes.len());
+    gpu.write(buffer, 0, in bytes.as_slice());
+    let mut lengths = words4(0, 1, 1023, 1024);
+    lengths.push(1025);
+    lengths.push(4096);
+    let mut same = true;
+    for offset in 0..4 {
+        for l in 0..lengths.len() {
+            let len = widen_u64(lengths[l]);
+            let mut words = ChunkSeq::new[u32]();
+            words.resize(len, 0);
+            gpu.read_words(buffer, offset, inout words[0..len]);
+            for i in 0..len {
+                if offset + 4 * i + 4 <= bytes.len() {
+                    let expected = bytes.as_slice().read_u32_le(offset + 4 * i);
+                    if words[i] != expected {
+                        same = false;
+                    }
+                }
+            }
+        }
+    }
+    let mut failed = check(same, "runtime: word readback matches the bytes");
+    let size = gpu.len(buffer);
+    let mut none = ChunkSeq::new[u32]();
+    failed = failed
+        +% check(
+            read_words_error(in gpu, buffer, size, inout none) == 0,
+            "runtime: empty read at the end",
+        );
+    let range = gpu_word(shape_error(SHAPE_RANGE));
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(5);
+    offsets.push(size);
+    offsets.push(MAX_U64);
+    for o in 0..offsets.len() {
+        let mut words = ChunkSeq::new[u32]();
+        words.resize(4096, ALL_ONES);
+        let refused = read_words_error(in gpu, buffer, offsets[o], inout words) == range;
+        let mut untouched = true;
+        for i in 0..words.len() {
+            if words[i] != ALL_ONES {
+                untouched = false;
+            }
+        }
+        failed = failed +% check(refused && untouched, "runtime: word read past the end");
+    }
+    failed
+}
+
+fn immediates(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let kernel = add_kernel(inout gpu);
+    let a_words = words2(0, 1);
+    let a = word_buffer(inout gpu, in a_words.as_slice());
+    let b = gpu.buffer(2 * WORD);
+    let buffers = two(a, b);
+    let r = gpu.record();
+    let refused = gpu_word(shape_error(SHAPE_IMMEDIATES));
+    let none = ChunkSeq::new[u32]();
+    let short = words1(2);
+    let long = words3(2, 1, 0);
+    let mut huge = ChunkSeq::new[u32]();
+    huge.resize(33, 0);
+    let g = groups(1);
+    let mut failed = check(
+        dispatch_error(inout gpu, r, kernel, in buffers.as_slice(), in none.as_slice(), g)
+            == refused
+            && dispatch_error(inout gpu, r, kernel, in buffers.as_slice(), in short.as_slice(), g)
+                == refused
+            && dispatch_error(inout gpu, r, kernel, in buffers.as_slice(), in long.as_slice(), g)
+                == refused
+            && dispatch_error(inout gpu, r, kernel, in buffers.as_slice(), in huge.as_slice(), g)
+                == refused,
+        "runtime: wrong immediates refused",
+    );
+    let params = words2(2, 4294967294);
+    gpu.dispatch(r, kernel, in buffers.as_slice(), in params.as_slice(), g);
+    let s = gpu.submit(r);
+    gpu.wait(s);
+    let expected = words2(4294967294, ALL_ONES);
+    failed
+        +% check(
+            holds(in gpu, b, in expected.as_slice()),
+            "runtime: recorder usable after a refusal",
+        )
+}
+
+fn timeline(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let kernel = add_kernel(inout gpu);
+    let n: u32 = 1000;
+    let mut index = ChunkSeq::new[u32]();
+    let mut expected = ChunkSeq::new[u32]();
+    for i in 0..1000 {
+        index.push(wrapping_u32(i));
+        expected.push(wrapping_u32(i + 110));
+    }
+    let a = word_buffer(inout gpu, in index.as_slice());
+    let b = gpu.buffer(4000);
+    let c = gpu.buffer(4000);
+    let start = gpu.issued_value();
+    let ab = two(a, b);
+    let bc = two(b, c);
+    let first = words2(n, 10);
+    let second = words2(n, 100);
+    let r1 = gpu.record();
+    gpu.dispatch(r1, kernel, in ab.as_slice(), in first.as_slice(), groups(16));
+    let s1 = gpu.submit(r1);
+    // Recorded and submitted before s1 is waited for: the timeline wait
+    // makes it observe s1's writes.
+    let r2 = gpu.record();
+    gpu.dispatch(r2, kernel, in bc.as_slice(), in second.as_slice(), groups(16));
+    let s2 = gpu.submit(r2);
+    let mut failed = check(
+        s1.value == start + 1 && s2.value == start + 2,
+        "runtime: timeline values count up",
+    );
+    gpu.wait(s2);
+    failed = failed +% check(gpu.is_complete(s1), "runtime: submissions complete in order");
+    gpu.wait(s1);
+    failed = failed +% check(gpu.completed_value() >= start + 2, "runtime: completed value");
+    failed +% check(holds(in gpu, c, in expected.as_slice()), "runtime: chained submissions")
+}
+
+// Submits without waiting; the objects are read and freed while it may run.
+fn unwaited(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let kernel = add_kernel(inout gpu);
+    let n: u32 = 65536;
+    let mut fives = ChunkSeq::new[u32]();
+    fives.resize(65536, 5);
+    let a = gpu.buffer(65536 * WORD);
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..65536 {
+        bytes.push(5);
+        bytes.push(0);
+        bytes.push(0);
+        bytes.push(0);
+    }
+    gpu.write(a, 0, in bytes.as_slice());
+    let b = gpu.buffer(65536 * WORD);
+    let buffers = two(a, b);
+    let params = words2(n, 1);
+    let r = gpu.record();
+    for _ in 0..64 {
+        gpu.dispatch(r, kernel, in buffers.as_slice(), in params.as_slice(), groups(1024));
+    }
+    let _ = gpu.submit(r);
+    // Reading waits for the device instead of racing its writes.
+    let mut got = ChunkSeq::new[u32]();
+    got.resize(65536, 0);
+    gpu.read_words(b, 0, inout got[0..65536]);
+    let mut six = true;
+    for i in 0..got.len() {
+        if got[i] != 6 {
+            six = false;
+        }
+    }
+    let failed = check(six, "runtime: a read waits for an unwaited submission");
+    gpu.free_buffer(a);
+    gpu.free_kernel(kernel);
+    gpu.free_buffer(b);
+    let one_word = words1(1);
+    let c = word_buffer(inout gpu, in one_word.as_slice());
+    failed +% check(holds(in gpu, c, in one_word.as_slice()), "runtime: usable after freeing")
+}
+
+fn clamping(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let none = ChunkSeq::new[u32]();
+    let g = groups(1);
+
+    let clamp = pipeline(inout gpu, in clamp_source(), in "m", 1, 0);
+    let b = gpu.buffer(4 * WORD);
+    let bound = one(b);
+    run(inout gpu, clamp, in bound.as_slice(), in none.as_slice(), g);
+    // The index is clamped to the last element.
+    let last = words4(0, 0, 0, 7);
+    let mut failed = check(holds(in gpu, b, in last.as_slice()), "runtime: indices clamped");
+
+    let nested = pipeline(inout gpu, in nested_source(), in "nested", 1, 0);
+    let start = words4(ALL_ONES, 0, 11, 7);
+    let data = word_buffer(inout gpu, in start.as_slice());
+    let bound_data = one(data);
+    run(inout gpu, nested, in bound_data.as_slice(), in none.as_slice(), g);
+    // The same index clamps to 2 in scratch, 1 in pairs and 1 in both
+    // dimensions of the storage array. The first record stays distinct.
+    let after = words4(ALL_ONES, 26, 11, 11);
+    failed = failed
+        +% check(
+            holds(in gpu, data, in after.as_slice()),
+            "runtime: nested indices clamped before read-modify-write",
+        );
+
+    // A module with no bounds checks of its own, as a caller may supply: the
+    // device's `robustBufferAccess` discards the out-of-bounds writes, so a
+    // neighbouring buffer keeps its contents.
+    let spirv = repository_file(UNCHECKED_PATH);
+    let wild = gpu.kernel_from_spirv(in spirv.as_slice(), in "m", 1, 0);
+    let target = gpu.buffer(4 * WORD);
+    let neighbour_words = words4(1, 2, 3, 4);
+    let neighbour = word_buffer(inout gpu, in neighbour_words.as_slice());
+    let bound_target = one(target);
+    run(inout gpu, wild, in bound_target.as_slice(), in none.as_slice(), g);
+    let zeros = words4(0, 0, 0, 0);
+    failed
+        +% check(
+            holds(in gpu, target, in zeros.as_slice())
+                && holds(in gpu, neighbour, in neighbour_words.as_slice()),
+            "runtime: unchecked out-of-bounds writes discarded",
+        )
+}
+
+fn short_circuit(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let none = ChunkSeq::new[u32]();
+    let source = repository_file(SHORT_CIRCUIT_PATH);
+    let spirv = compile_shader(in source.as_slice(), in "short_circuit");
+    let kernel = gpu.kernel_from_spirv(in spirv.as_slice(), in "short_circuit", 1, 0);
+    let counts = gpu.buffer(8 * WORD);
+    let bound = one(counts);
+    run(inout gpu, kernel, in bound.as_slice(), in none.as_slice(), groups(1));
+    let mut expected = words4(0, 0, 1, 6);
+    expected.push(2);
+    expected.push(2);
+    expected.push(4);
+    expected.push(1234);
+    check(holds(in gpu, counts, in expected.as_slice()), "runtime: short circuit skips writes")
+}
+
+fn arguments(inout gpu: Gpu, inout other: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = gpu.info();
+    let mut failed = check(
+        api_major(info.api_version) > 1 || api_minor(info.api_version) >= 2,
+        "runtime: Vulkan 1.2",
+    );
+    failed = failed
+        +% check(
+            buffer_error(inout gpu, 0) == gpu_word(shape_error(SHAPE_ZERO_BUFFER)),
+            "runtime: zero-sized buffer",
+        );
+    failed = failed
+        +% check(
+            buffer_error(inout gpu, TOO_MANY_BYTES) == gpu_word(limit_error(LIMIT_BUFFER_SIZE)),
+            "runtime: buffer size limit",
+        );
+    let b = gpu.buffer(6);
+    failed = failed +% check(gpu.len(b) == 8, "runtime: sizes round up to words");
+    let mut eight = ChunkSeq::new[u8]();
+    eight.resize(8, 1);
+    let range = gpu_word(shape_error(SHAPE_RANGE));
+    failed = failed
+        +% check(
+            write_error(inout gpu, b, 4, in eight.as_slice()) == range,
+            "runtime: write outside the buffer",
+        );
+    let shader_word = shader();
+    let bindings = gpu_word(GpuErr { kind: shader_word, detail: SHADER_BINDINGS, code: 0 });
+    let immediate = gpu_word(GpuErr { kind: shader_word, detail: SHADER_IMMEDIATES, code: 0 });
+    let entry = gpu_word(GpuErr { kind: shader_word, detail: SHADER_NO_ENTRY, code: 0 });
+    failed = failed
+        +% check(pipeline_error(inout gpu, in "add", 3, 8) == bindings, "runtime: binding count")
+        +% check(pipeline_error(inout gpu, in "add", 2, 4) == immediate, "runtime: immediate size")
+        +% check(pipeline_error(inout gpu, in "missing", 2, 8) == entry, "runtime: missing entry");
+
+    let kernel = add_kernel(inout gpu);
+    let foreign = other.buffer(16);
+    let a = gpu.buffer(16);
+    let r = gpu.record();
+    let pair = two(a, b);
+    let single = one(a);
+    let mixed = two(a, foreign);
+    let params = words2(4, 1);
+    let short = words1(4);
+    let g = groups(1);
+    failed = failed
+        +% check(
+            dispatch_error(inout gpu, r, kernel, in mixed.as_slice(), in params.as_slice(), g)
+                == gpu_word(foreign_error()),
+            "runtime: another device's buffer",
+        );
+    failed = failed
+        +% check(
+            dispatch_error(inout gpu, r, kernel, in single.as_slice(), in params.as_slice(), g)
+                == gpu_word(shape_error(SHAPE_BUFFER_COUNT)),
+            "runtime: buffer count",
+        );
+    failed = failed
+        +% check(
+            dispatch_error(inout gpu, r, kernel, in pair.as_slice(), in short.as_slice(), g)
+                == gpu_word(shape_error(SHAPE_IMMEDIATES)),
+            "runtime: immediate words",
+        );
+    failed = failed
+        +% check(
+            dispatch_error(
+                inout gpu,
+                r,
+                kernel,
+                in pair.as_slice(),
+                in params.as_slice(),
+                groups(0),
+            )
+                == gpu_word(shape_error(SHAPE_ZERO_GROUPS)),
+            "runtime: zero workgroups",
+        );
+    failed = failed
+        +% check(
+            dispatch_error(
+                inout gpu,
+                r,
+                kernel,
+                in pair.as_slice(),
+                in params.as_slice(),
+                groups(TOO_MANY_GROUPS),
+            )
+                == gpu_word(limit_error(LIMIT_GROUPS)),
+            "runtime: workgroup limit",
+        );
+    failed = failed +% check(gpu.dispatches(r) == 0, "runtime: refused dispatches record nothing");
+    // An unsubmitted recording can be dropped.
+    gpu.discard(r);
+    let state = gpu_word(shape_error(SHAPE_RECORDING_STATE));
+    let again = gpu.record();
+    let s = gpu.submit(again);
+    failed = failed
+        +% check(
+            submit_error(inout gpu, again) == state,
+            "runtime: a recording is submitted once",
+        );
+    gpu.wait(s);
+    failed = failed
+        +% check(
+            submit_error(inout gpu, again) == gpu_word(foreign_error()),
+            "runtime: a waited recording is gone",
+        );
+    gpu.free_buffer(a);
+    failed
+        +% check(
+            write_error(inout gpu, a, 0, in eight.as_slice()) == gpu_word(foreign_error()),
+            "runtime: a freed buffer is gone",
+        )
+}
+
+// A submission that is never waited for is counted by `close_gpu` and still
+// completes.
+fn leaked() -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut gpu = open_device();
+    let kernel = add_kernel(inout gpu);
+    let start = words4(1, 2, 3, 4);
+    let a = word_buffer(inout gpu, in start.as_slice());
+    let b = gpu.buffer(16);
+    let buffers = two(a, b);
+    let params = words2(4, 1);
+    let r = gpu.record();
+    gpu.dispatch(r, kernel, in buffers.as_slice(), in params.as_slice(), groups(1));
+    let _ = gpu.submit(r);
+    let after = words4(2, 3, 4, 5);
+    let failed = check(
+        holds(in gpu, b, in after.as_slice()),
+        "runtime: an unwaited submission runs",
+    );
+    failed +% check(close_gpu(sink gpu) == 1, "runtime: an unwaited submission is counted")
+}
+
+fn run_runtime() -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut gpu = open_device();
+    let mut other = open_device();
+    let mut failed = transfers(inout gpu) +% readback(inout gpu) +% immediates(inout gpu);
+    failed = failed +% timeline(inout gpu);
+    let waited = close_gpu(sink gpu);
+    failed = failed +% check(waited == 0, "runtime: every submission was waited for");
+    let mut second = open_device();
+    failed = failed
+        +% unwaited(inout second)
+        +% clamping(inout second)
+        +% short_circuit(inout second)
+        +% arguments(inout second, inout other)
+        +% leaked();
+    let _ = close_gpu(sink second);
+    let _ = close_gpu(sink other);
+    failed
+}
+
+pub fn runtime_checks() -> u64 eff [Ffi[Vk], Ffi[LibC], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        handle Fail[GpuErr] in {
+            handle Fail[ArithOverflow] in {
+                handle Fail[RuntimeError] in {
+                    run_runtime()
+                } with {
+                    return v => v,
+                    raise(_, _) => check(false, "runtime: runtime error")
+                }
+            } with {
+                return v => v,
+                raise(_, _) => check(false, "runtime: arithmetic overflow")
+            }
+        } with {
+            return v => v,
+            raise(_, _) => check(false, "runtime: device error")
+        }
+    } with {
+        return v => v,
+        raise(_, _) => check(false, "runtime: file error")
+    }
+}

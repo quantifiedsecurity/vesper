@@ -1,12 +1,11 @@
 """Prepare dependencies and run hardware and interop checks on CI."""
 
-load("./lib/bazel_exec.axl", "executable")
+load("./goldens.axl", "catch_device_mutants")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 
-# The Stage 2 compiler that emits the §14 source fixture's selected entry
-# (#7741) and that the ports build with (`VESPER_PORT_COMPILER`), now that
-# the Rust compiler is gone: the shipped compiler, whose native backend is
-# the Vesper one (@vesper/cranelift-native).
+# The compiler that emits the §14 source fixture's selected entry: the shipped
+# compiler, or the one `VESPER_PORT_COMPILER` names.
 _PORT_COMPILER_TARGET = "//:vesper_shipped_compiler"
 
 def _required(ctx, name):
@@ -35,61 +34,73 @@ install_scalable_qemu = task(
     implementation = _install_qemu,
 )
 
-def run_scalable_suite(run, target, linker, compiler, qemu = "", cpu = "", require = "", absent = False, root = "."):
-    prefix = "CARGO_TARGET_" + target.upper().replace("-", "_")
-    # `compiler` emits the §14 source fixture and builds the ports.
-    # The guest test binary supplies the scalable runtime import.
-    entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
-    obj = root + "/target/" + entry + ".o"
-    if not cpu:
-        run(compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {})
-    env = {prefix + "_LINKER": linker, "VESPER_PORT_COMPILER": compiler}
-    if cpu:
-        env[prefix + "_RUNNER"] = qemu + " -cpu " + cpu
-        env[require] = "0" if absent else "1"
-    args = ["test", "--locked", "--release", "--target", target]
-    flags = ["--", "--nocapture"] if cpu else ["--no-run"]
-    suite_env = dict(env)
-    suite_env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
-    run("cargo", args + ["-p", "vesper-simd", "--test", "vvec"] + flags, suite_env)
+# The replay that checks @vesper/simd-host's vector operations, and the source
+# kernel Vesper emits for them.
+_SCALABLE_REPLAY = "tests/executable/simd-scalable"
+_SCALABLE_SOURCE = ".aspect/fixtures/simd-scalable.ves"
+# What the replay exits with on a CPU without a vector unit.
+_SCALABLE_ABSENT = 3
 
-def _scalable(ctx: TaskContext, build: bool) -> int:
+def run_scalable_suite(run, say, compiler, target, linker, qemu, cpus, without, out, root = "."):
+    """Cross-build the replay and run it at every CPU.
+
+    `run` takes a tool, its arguments and the exit code to expect.
+    """
+    binary = out + "/simd-scalable"
+    run(compiler, ["build", root + "/" + _SCALABLE_REPLAY, "--target", target, "--linker", linker, "-o", binary], 0)
+    emulator = qemu.split()
+
+    # Without the vector unit every entry point must report it missing.
+    for cpu, expected in [(cpu, 0) for cpu in cpus] + [(without, _SCALABLE_ABSENT)]:
+        say("::group::-cpu " + cpu + "\n")
+        run(emulator[0], emulator[1:] + ["-cpu", cpu, binary], expected)
+        say("::endgroup::\n")
+
+def _compiler(ctx, root):
+    return ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
+
+def _test_scalable_vectors(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    target = _required(ctx, "TARGET")
-    linker = _required(ctx, "LINKER")
-    compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
 
-    def run(tool, args, env):
-        check(ctx, tool, args, root, env)
+    def run(tool, args, expected):
+        code = exit_code(command(ctx, tool, args, root).status())
+        if code != expected:
+            ctx.std.process.exit(1, "%s exited %d, expected %d" % (tool, code, expected))
 
-    if build:
-        run_scalable_suite(run, target, linker, compiler, root = root)
-        return 0
-    qemu = _required(ctx, "QEMU")
-    require = _required(ctx, "REQUIRE")
-    for cpu in _required(ctx, "CPUS").split():
-        ctx.std.io.stdout.write("::group::-cpu " + cpu + "\n")
-        run_scalable_suite(run, target, linker, compiler, qemu, cpu, require, root = root)
-        ctx.std.io.stdout.write("::endgroup::\n")
-    # Without the vector unit the paths must refuse with typed errors.
-    without = _required(ctx, "WITHOUT")
-    ctx.std.io.stdout.write("::group::-cpu " + without + " (vector unit absent)\n")
-    run_scalable_suite(run, target, linker, compiler, qemu, without, require, absent = True, root = root)
-    ctx.std.io.stdout.write("::endgroup::\n")
+    run_scalable_suite(
+        run,
+        ctx.std.io.stdout.write,
+        _compiler(ctx, root),
+        _required(ctx, "TARGET"),
+        _required(ctx, "LINKER"),
+        _required(ctx, "QEMU"),
+        _required(ctx, "CPUS").split(),
+        _required(ctx, "WITHOUT"),
+        scratch_dir(ctx, "vesper-scalable-"),
+        root = root,
+    )
     return 0
 
-build_scalable_vectors = task(
-    kind = "build-scalable-vectors",
-    group = ["ci"],
-    summary = "Cross-compile both scalable vector test targets",
-    implementation = lambda ctx: _scalable(ctx, True),
-)
+def _test_scalable_source_kernel(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    target = _required(ctx, "TARGET")
+    entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
+    out = scratch_dir(ctx, "vesper-scalable-")
+    check(ctx, _compiler(ctx, root), ["emit", root + "/" + _SCALABLE_SOURCE, "--entry", entry, "--target", target, "--emit", "object", "-o", out + "/" + entry + ".o"], root)
+    return 0
 
 test_scalable_vectors = task(
     kind = "test-scalable-vectors",
     group = ["ci"],
-    summary = "Run both vector test suites across all configured CPU variants",
-    implementation = lambda ctx: _scalable(ctx, False),
+    summary = "Check the scalable vector operations across all configured CPU variants",
+    implementation = _test_scalable_vectors,
+)
+
+test_scalable_source_kernel = task(
+    kind = "test-scalable-source-kernel",
+    group = ["ci"],
+    summary = "Emit the scalable source kernel's object for the configured target",
+    implementation = _test_scalable_source_kernel,
 )
 
 def prepare_kafka(run, hash_file, append, archive, directory, version, scala, checksum):
@@ -240,33 +251,45 @@ def gpu_validation_result(output, status, tell):
         return 1
     return 0
 
-_GPU_TARGETS = ["//crates/vesper-gpu-compute/..."]
+# The packages whose checks run on a Vulkan device.
+_GPU_PACKAGES = ["tests/gpu/compute"]
 _GPU_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+# The compiler the device checks build with, when not the Bazel-built one.
+_GPU_COMPILER_VARIABLE = "VESPER_GOLDEN_BINARY"
 
+# Builds each device package and runs it under the validation layer, whose
+# messages land in the output, then runs the package's planted bugs.
 def _validate_gpu(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    path = root + "/validation.log"
-    bazel = ctx.std.env.var("BAZEL") or "bazel"
-    flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split()
-    # The test logs carry the validation layer's messages, so print all of
-    # them, and run the tests one at a time as the layer reports per device.
-    argv = ["test"] + flags + [
-        "--nocache_test_results",
-        "--test_output=all",
-        "--test_env=VK_INSTANCE_LAYERS=" + _GPU_VALIDATION_LAYER,
-        "--test_env=VESPER_GPU_REQUIRE",
-        "--test_env=VESPER_GPU_DEVICE",
-        "--test_arg=--nocapture",
-        "--test_arg=--test-threads=1",
-    ] + _GPU_TARGETS
-    result = command(ctx, bazel, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    output = result.stdout + result.stderr
-    ctx.std.fs.write(path, output)
-    return gpu_validation_result(output, exit_code(result.status), ctx.std.io.stdout.write)
+    vesper = ctx.std.env.var(_GPU_COMPILER_VARIABLE) or executable(ctx, root, VESPER)
+    output = ""
+    status = 0
+    for package in _GPU_PACKAGES:
+        stage = scratch_dir(ctx, "vesper-gpu-")
+        binary = stage + "/checks"
+        build = command(ctx, vesper, ["build", package, "-o", binary], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not build.status.success:
+            output += build.stdout + build.stderr
+            status = exit_code(build.status)
+            break
+        environment = {"VESPER": vesper, "VESPER_REPO": root, "VK_INSTANCE_LAYERS": _GPU_VALIDATION_LAYER}
+        result = command(ctx, binary, [], root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+        output += result.stdout + result.stderr
+        status = exit_code(result.status)
+        if status:
+            break
+    ctx.std.fs.write(root + "/validation.log", output)
+    verdict = gpu_validation_result(output, status, ctx.std.io.stdout.write)
+    if verdict:
+        return verdict
+    errors = catch_device_mutants(ctx, vesper, root, _GPU_PACKAGES)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    return 1 if errors else 0
 
 validate_gpu = task(
     kind = "validate-gpu",
     group = ["ci"],
-    summary = "Run GPU tests and reject validation layer errors",
+    summary = "Run the Vulkan device checks under the validation layer, then their planted bugs",
     implementation = _validate_gpu,
 )

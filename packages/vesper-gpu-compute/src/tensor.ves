@@ -1,0 +1,528 @@
+// A GPU decoder for `@vesper/tensor`'s llama2.c models (design §28).
+//
+// `upload_model` puts a model's FP32 weights on the device and `forward` runs
+// the whole decode step of the CPU decoder in one submission of
+// `14 * layers + 2` dispatches. The K/V cache is paged like the CPU `KvPool`:
+// 16-token pages leased from a shared free list when `position % 16 == 0`,
+// addressed through a per-session page table.
+//
+// The shaders follow the arithmetic order of the CPU kernels, but the GPU may
+// contract `a * b + c` into a fused multiply-add, reduces RMSNorm and softmax
+// sums in a tree, and uses the device's `exp`, `pow`, `sin` and `cos`, so
+// results are compared with a stated tolerance, not bit for bit.
+//
+// A cache accepts only the model it was made for and a session only its
+// cache. A session ends in `release`; one dropped without it keeps its pages
+// leased and stays counted by `live_sessions`.
+use self::errors::{
+    LIMIT_KV_CACHE_SIZE,
+    LIMIT_KV_PAGES,
+    LIMIT_MODEL_HEAD_WIDTH,
+    LIMIT_MODEL_SEQUENCE_LENGTH,
+    LIMIT_SEQUENCE_LENGTH,
+    LIMIT_STEPS,
+    SHAPE_PROMPT_WITHOUT_BOS,
+    SHAPE_ROPE_BASE,
+    SHAPE_ROPE_HEAD_DIM,
+    SHAPE_SESSION_NOT_FRESH,
+    SHAPE_TOKEN_OUTSIDE_VOCABULARY,
+    SHAPE_ZERO_PAGES,
+    UNSUPPORTED_QUANTIZED_WEIGHTS,
+    UNSUPPORTED_ROPE,
+    foreign_error,
+    limit_error,
+    non_finite_error,
+    raise_gpu,
+    shape_error,
+    unsupported_error,
+};
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::kv::TOKENS_PER_PAGE;
+use @vesper/tensor::math::powf;
+use @vesper/tensor::matrix::{Matrix, WeightFormat, same_format};
+use @vesper/tensor::model::{Config, Model, RMS_EPSILON, ROPE_BASE, RopeStyle};
+use @vesper/tensor::num::is_finite;
+use @vesper/tensor::ops::argmax;
+use @vesper/tensor::tokenizer::BOS;
+use self::gpu::{BufferId, Gpu, ModelBuffers, SessionBuffers, TensorKernels, same_buffer};
+use self::kernels::tensor_kernels;
+use self::runtime::{GpuErr, StepShape};
+
+// The longest sequence the attention kernel accepts: its workgroup score
+// buffer holds 2048 floats, 8 KiB of the 16 KiB Vulkan guarantees.
+pub const MAX_ATTENTION_TOKENS: u64 = 2048;
+// The largest head width the attention kernel accepts.
+pub const MAX_HEAD_DIM: u64 = 1024;
+// A page index is a `u32` word of the page table.
+const MAX_PAGES: u64 = 4294967295;
+const FLOAT_BYTES: u64 = 4;
+// RoPE rotates a head's values in pairs, each with one frequency.
+const ROPE_PAIR: u64 = 2;
+// The weight buffers of one layer, in the order the decode step binds them.
+const LAYER_WEIGHTS: u64 = 9;
+
+// A model on the device.
+pub struct GpuModel {
+    pub config: Config,
+    kernels: TensorKernels,
+    // The token embedding's rows as little-endian FP32, kept on the host.
+    embedding: ChunkSeq[u8],
+    // `LAYER_WEIGHTS` buffers per layer.
+    layers: ChunkSeq[BufferId],
+    globals: ModelBuffers,
+}
+
+// Paged K/V storage for one model: per layer, `pages` pages of 16 tokens,
+// leased to sessions from one free list (page `p` of a session is the same
+// physical page in every layer).
+pub struct GpuKvCache {
+    // The model's frequency buffer, which identifies it.
+    model: BufferId,
+    config: Config,
+    // One key and one value buffer per layer.
+    keys: ChunkSeq[BufferId],
+    values: ChunkSeq[BufferId],
+    free: ChunkSeq[u32],
+    pages: u64,
+    live: u64,
+}
+
+// One decoding sequence: its position, leased pages and activation buffers.
+pub struct GpuSession {
+    // The cache's first key buffer, which identifies it.
+    cache: BufferId,
+    position: u64,
+    pages: ChunkSeq[u32],
+    buffers: SessionBuffers,
+    // The logits of the last decode step.
+    pub logits: ChunkSeq[f32],
+}
+
+// A session `release` refused, with the reason.
+pub struct GpuRejected {
+    pub error: GpuErr,
+    pub session: GpuSession,
+}
+
+impl GpuKvCache {
+    // Pages not leased to any session.
+    pub fn free_pages(in self) -> u64 {
+        self.free.len()
+    }
+
+    pub fn pages(in self) -> u64 {
+        self.pages
+    }
+
+    // Sessions begun and not released.
+    pub fn live_sessions(in self) -> u64 {
+        self.live
+    }
+}
+
+impl GpuSession {
+    pub fn position(in self) -> u64 {
+        self.position
+    }
+
+    // How many pages the session has leased.
+    pub fn page_count(in self) -> u64 {
+        self.pages.len()
+    }
+
+    // The physical index of the page holding positions `16 * i` onwards.
+    pub fn page(in self, i: u64) -> Option[u32] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        self.pages.try_get(i)
+    }
+}
+
+// RoPE frequencies `base^(-i / head_dim)` for even `i < head_dim`, by the CPU
+// kernel's formula.
+pub fn rope_frequencies(head_dim: u64, base: f32) -> ChunkSeq[f32]
+    eff [Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if head_dim == 0 || head_dim % ROPE_PAIR != 0 {
+        raise_gpu(shape_error(SHAPE_ROPE_HEAD_DIM));
+    }
+    if !is_finite(base) || base <= 1.0 {
+        raise_gpu(shape_error(SHAPE_ROPE_BASE));
+    }
+    let mut frequencies = ChunkSeq::new[f32]();
+    for pair in 0..head_dim / ROPE_PAIR {
+        let i = pair * ROPE_PAIR;
+        frequencies.push(1.0 / powf(base, nearest_f32(i) / nearest_f32(head_dim)));
+    }
+    frequencies
+}
+
+fn require_f32(in matrix: Matrix) eff [Fail[GpuErr]] {
+    if !same_format(matrix.format(), WeightFormat::WeightF32) {
+        raise_gpu(unsupported_error(UNSUPPORTED_QUANTIZED_WEIGHTS));
+    }
+}
+
+// What the shaders take: FP32 weights, interleaved RoPE with llama2.c's base,
+// its RMSNorm epsilon, and dimensions within the attention kernel's.
+fn check_model(in model: Model)
+    eff [Fail[GpuErr], Fail[TensorError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let config = model.config;
+    config.validate();
+    if config.seq_len > MAX_ATTENTION_TOKENS {
+        raise_gpu(limit_error(LIMIT_MODEL_SEQUENCE_LENGTH));
+    }
+    if config.head_dim() > MAX_HEAD_DIM {
+        raise_gpu(limit_error(LIMIT_MODEL_HEAD_WIDTH));
+    }
+    let interleaved = match config.rope {
+        RopeInterleaved => true,
+        RopeHalf => false,
+    };
+    if !interleaved || config.rope_base != ROPE_BASE || config.rms_epsilon != RMS_EPSILON {
+        raise_gpu(unsupported_error(UNSUPPORTED_ROPE));
+    }
+    require_f32(in model.embedding);
+    require_f32(in model.classifier);
+    for l in 0..model.layers.len() {
+        match model.layers.try_get(l) {
+            Some(layer) => {
+                require_f32(in layer.wq);
+                require_f32(in layer.wk);
+                require_f32(in layer.wv);
+                require_f32(in layer.wo);
+                require_f32(in layer.w1);
+                require_f32(in layer.w2);
+                require_f32(in layer.w3);
+            }
+            None => {}
+        }
+    }
+}
+
+fn float_buffer(inout gpu: Gpu, in values: Slice[f32]) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let id = gpu.buffer(values.len() * FLOAT_BYTES);
+    gpu.write_floats(id, 0, in values);
+    id
+}
+
+fn weight_buffer(inout gpu: Gpu, in matrix: Matrix, in file: Slice[u8]) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let bytes = matrix.raw_bytes(in file);
+    let id = gpu.buffer(bytes.len());
+    gpu.write(id, 0, in bytes.as_slice());
+    id
+}
+
+// Uploads `model`, whose mapped weights are ranges of `file` (empty for a
+// model that owns them).
+pub fn upload_model(inout gpu: Gpu, in model: Model, in file: Slice[u8]) -> GpuModel
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    check_model(in model);
+    let config = model.config;
+    let mut layers = ChunkSeq::new[BufferId]();
+    for l in 0..model.layers.len() {
+        match model.layers.try_get(l) {
+            Some(layer) => {
+                layers.push(float_buffer(inout gpu, in layer.rms_attention.as_slice()));
+                layers.push(weight_buffer(inout gpu, in layer.wq, in file));
+                layers.push(weight_buffer(inout gpu, in layer.wk, in file));
+                layers.push(weight_buffer(inout gpu, in layer.wv, in file));
+                layers.push(weight_buffer(inout gpu, in layer.wo, in file));
+                layers.push(float_buffer(inout gpu, in layer.rms_ffn.as_slice()));
+                layers.push(weight_buffer(inout gpu, in layer.w1, in file));
+                layers.push(weight_buffer(inout gpu, in layer.w2, in file));
+                layers.push(weight_buffer(inout gpu, in layer.w3, in file));
+            }
+            None => {}
+        }
+    }
+    let frequencies = rope_frequencies(config.head_dim(), ROPE_BASE);
+    let globals = ModelBuffers {
+        rms_final: float_buffer(inout gpu, in model.rms_final.as_slice()),
+        classifier: weight_buffer(inout gpu, in model.classifier, in file),
+        freqs: float_buffer(inout gpu, in frequencies.as_slice()),
+    };
+    GpuModel {
+        config,
+        kernels: tensor_kernels(inout gpu),
+        embedding: model.embedding.raw_bytes(in file),
+        layers,
+        globals,
+    }
+}
+
+// Frees the model's buffers and pipelines.
+pub fn free_model(inout gpu: Gpu, sink model: GpuModel)
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..model.layers.len() {
+        gpu.free_buffer(model.layers[i]);
+    }
+    gpu.free_buffer(model.globals.rms_final);
+    gpu.free_buffer(model.globals.classifier);
+    gpu.free_buffer(model.globals.freqs);
+    gpu.free_kernel(model.kernels.matmul);
+    gpu.free_kernel(model.kernels.rms_norm);
+    gpu.free_kernel(model.kernels.rope);
+    gpu.free_kernel(model.kernels.swiglu);
+    gpu.free_kernel(model.kernels.kv_write);
+    gpu.free_kernel(model.kernels.attention);
+}
+
+// A cache of `pages` pages per layer for `model`. Pages are handed out from
+// the top of the range down, so a session's page table is never the identity.
+pub fn new_cache(inout gpu: Gpu, in model: GpuModel, pages: u64) -> GpuKvCache
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    // A model of another device does not resolve.
+    let _ = gpu.len(model.globals.freqs);
+    if pages == 0 {
+        raise_gpu(shape_error(SHAPE_ZERO_PAGES));
+    }
+    if pages > MAX_PAGES {
+        raise_gpu(limit_error(LIMIT_KV_PAGES));
+    }
+    let config = model.config;
+    let floats = match checked_mul_u64(pages, TOKENS_PER_PAGE * config.kv_dim()) {
+        Option::Some(n) => n,
+        Option::None => {
+            raise_gpu(limit_error(LIMIT_KV_CACHE_SIZE));
+            0
+        }
+    };
+    let bytes = match checked_mul_u64(floats, FLOAT_BYTES) {
+        Option::Some(n) => n,
+        Option::None => {
+            raise_gpu(limit_error(LIMIT_KV_CACHE_SIZE));
+            0
+        }
+    };
+    let mut keys = ChunkSeq::new[BufferId]();
+    let mut values = ChunkSeq::new[BufferId]();
+    for _ in 0..config.layers {
+        keys.push(gpu.buffer(bytes));
+        values.push(gpu.buffer(bytes));
+    }
+    let mut free = ChunkSeq::new[u32]();
+    for p in 0..pages {
+        free.push(wrapping_u32(p));
+    }
+    GpuKvCache { model: model.globals.freqs, config, keys, values, free, pages, live: 0 }
+}
+
+// Frees the cache's buffers. Its sessions no longer resolve.
+pub fn free_cache(inout gpu: Gpu, sink cache: GpuKvCache)
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..cache.keys.len() {
+        gpu.free_buffer(cache.keys[i]);
+    }
+    for i in 0..cache.values.len() {
+        gpu.free_buffer(cache.values[i]);
+    }
+}
+
+fn require_model(in cache: GpuKvCache, in model: GpuModel) eff [Fail[GpuErr]] {
+    if !same_buffer(cache.model, model.globals.freqs) {
+        raise_gpu(foreign_error());
+    }
+}
+
+fn zeroed(inout gpu: Gpu, floats: u64) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    gpu.buffer(floats * FLOAT_BYTES)
+}
+
+// A fresh session with its own activation buffers and page table.
+pub fn begin(inout gpu: Gpu, inout cache: GpuKvCache, in model: GpuModel) -> GpuSession
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    require_model(in cache, in model);
+    let config = cache.config;
+    let table = (config.seq_len + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE;
+    let kv_dim = config.kv_dim();
+    let buffers = SessionBuffers {
+        table: zeroed(inout gpu, table),
+        x: zeroed(inout gpu, config.dim),
+        xb: zeroed(inout gpu, config.dim),
+        q: zeroed(inout gpu, config.dim),
+        k: zeroed(inout gpu, kv_dim),
+        v: zeroed(inout gpu, kv_dim),
+        att: zeroed(inout gpu, config.dim),
+        hb: zeroed(inout gpu, config.hidden_dim),
+        hb2: zeroed(inout gpu, config.hidden_dim),
+        logits: zeroed(inout gpu, config.vocab),
+    };
+    let mut logits = ChunkSeq::with_capacity[f32](config.vocab);
+    logits.resize(config.vocab, 0.0);
+    let identity = cache.keys[0];
+    cache.live = cache.live +% 1;
+    GpuSession { cache: identity, position: 0, pages: ChunkSeq::new[u32](), buffers, logits }
+}
+
+fn belongs(in cache: GpuKvCache, in session: GpuSession) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    same_buffer(session.cache, cache.keys[0])
+}
+
+fn free_session_buffers(inout gpu: Gpu, buffers: SessionBuffers)
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    gpu.free_buffer(buffers.table);
+    gpu.free_buffer(buffers.x);
+    gpu.free_buffer(buffers.xb);
+    gpu.free_buffer(buffers.q);
+    gpu.free_buffer(buffers.k);
+    gpu.free_buffer(buffers.v);
+    gpu.free_buffer(buffers.att);
+    gpu.free_buffer(buffers.hb);
+    gpu.free_buffer(buffers.hb2);
+    gpu.free_buffer(buffers.logits);
+}
+
+// Ends `session`, returning its pages to the free list. A session of another
+// cache is returned with the error.
+pub fn release(
+    inout gpu: Gpu,
+    inout cache: GpuKvCache,
+    sink session: GpuSession,
+) -> Option[GpuRejected]
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !belongs(in cache, in session) {
+        return Some(GpuRejected { error: foreign_error(), session });
+    }
+    let mut owned = session;
+    // Pages go back in reverse lease order, so the next session leases them
+    // in the same order as this one did.
+    while owned.pages.len() > 0 {
+        match owned.pages.pop() {
+            Some(page) => cache.free.push(page),
+            None => {}
+        }
+    }
+    free_session_buffers(inout gpu, owned.buffers);
+    cache.live = cache.live -% 1;
+    None
+}
+
+// The buffers of every layer in the order `Gpu.step` binds them: the nine
+// weights, then the cache's keys and values.
+fn step_layers(in model: GpuModel, in cache: GpuKvCache) -> ChunkSeq[BufferId]
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut layers = ChunkSeq::new[BufferId]();
+    for l in 0..model.config.layers {
+        for w in 0..LAYER_WEIGHTS {
+            layers.push(model.layers[l * LAYER_WEIGHTS + w]);
+        }
+        layers.push(cache.keys[l]);
+        layers.push(cache.values[l]);
+    }
+    layers
+}
+
+// Runs one decode step for `token` at the session's next position and reads
+// its logits back into `session.logits`. The whole step is one submission.
+pub fn forward(
+    inout gpu: Gpu,
+    in model: GpuModel,
+    inout cache: GpuKvCache,
+    inout session: GpuSession,
+    token: u32,
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    require_model(in cache, in model);
+    if !belongs(in cache, in session) {
+        raise_gpu(foreign_error());
+    }
+    let config = model.config;
+    let row = widen_u64(token);
+    if row >= config.vocab {
+        raise_gpu(shape_error(SHAPE_TOKEN_OUTSIDE_VOCABULARY));
+    }
+    let position = session.position;
+    if position >= config.seq_len {
+        raise_gpu(limit_error(LIMIT_SEQUENCE_LENGTH));
+    }
+    if position % TOKENS_PER_PAGE == 0 {
+        match cache.free.pop() {
+            Some(page) => {
+                session.pages.push(page);
+                let slot = position / TOKENS_PER_PAGE;
+                gpu.write_word(session.buffers.table, slot * FLOAT_BYTES, page);
+            }
+            None => raise_gpu(limit_error(LIMIT_KV_PAGES)),
+        }
+    }
+    let width = config.dim * FLOAT_BYTES;
+    gpu.write(session.buffers.x, 0, in model.embedding[row * width..(row + 1) * width]);
+    let shape = StepShape {
+        dim: config.dim,
+        kv_dim: config.kv_dim(),
+        head_dim: config.head_dim(),
+        heads: config.heads,
+        kv_heads: config.kv_heads,
+        hidden_dim: config.hidden_dim,
+        vocab: config.vocab,
+        layers: config.layers,
+        position,
+        epsilon: to_bits_f32(RMS_EPSILON),
+    };
+    let layers = step_layers(in model, in cache);
+    let recording = gpu.record();
+    gpu.step(recording, model.kernels, shape, session.buffers, model.globals, in layers.as_slice());
+    let submitted = gpu.submit(recording);
+    gpu.wait(submitted);
+    gpu.read_floats(session.buffers.logits, 0, inout session.logits[0..config.vocab]);
+    for i in 0..session.logits.len() {
+        if !is_finite(session.logits[i]) {
+            raise_gpu(non_finite_error());
+        }
+    }
+    session.position = position + 1;
+}
+
+// llama2.c greedy decoding on the device, with the control flow of
+// `@vesper/tensor`'s `generate_greedy`: feeds `prompt` (which starts with
+// BOS), then argmax tokens until `steps` positions or BOS.
+pub fn generate_greedy_gpu(
+    inout gpu: Gpu,
+    in model: GpuModel,
+    inout cache: GpuKvCache,
+    inout session: GpuSession,
+    in prompt: Slice[u32],
+    steps: u64,
+) -> ChunkSeq[u32]
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    if prompt.is_empty() || prompt[0] != BOS {
+        raise_gpu(shape_error(SHAPE_PROMPT_WITHOUT_BOS));
+    }
+    if session.position != 0 {
+        raise_gpu(shape_error(SHAPE_SESSION_NOT_FRESH));
+    }
+    if steps > model.config.seq_len {
+        raise_gpu(limit_error(LIMIT_STEPS));
+    }
+    let mut produced = ChunkSeq::new[u32]();
+    let mut token = prompt[0];
+    for position in 0..steps {
+        forward(inout gpu, in model, inout cache, inout session, token);
+        let next = if position + 1 < prompt.len() {
+            prompt[position + 1]
+        } else {
+            wrapping_u32(argmax(in session.logits.as_slice()))
+        };
+        if next == BOS {
+            break;
+        }
+        produced.push(next);
+        token = next;
+    }
+    produced
+}

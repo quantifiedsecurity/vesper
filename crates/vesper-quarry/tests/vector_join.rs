@@ -120,10 +120,10 @@ fn params() -> (Vec<ParamDef>, BTreeMap<String, Value>) {
 fn hash_and_nested_loop_joins_match_the_row_executor() {
     let c = catalog();
     let engines = [
-        VectorEngine::detect(),
-        VectorEngine::portable().with_batch(1).unwrap(),
-        VectorEngine::portable().with_batch(7).unwrap(),
-        VectorEngine::detect().with_batch(64).unwrap(),
+        VectorEngine::new(),
+        VectorEngine::new().with_batch(1).unwrap(),
+        VectorEngine::new().with_batch(7).unwrap(),
+        VectorEngine::new().with_batch(64).unwrap(),
     ];
     let mut tiles = TileSet::new();
     let mut compared = 0;
@@ -168,7 +168,7 @@ fn hash_and_nested_loop_joins_match_the_row_executor() {
 fn three_way_and_self_joins_and_aggregates_match() {
     let c = catalog();
     let d = data(&c, 9, 30, 30);
-    let e = VectorEngine::detect().with_batch(8).unwrap();
+    let e = VectorEngine::new().with_batch(8).unwrap();
     for sql in [
         "SELECT a.id, b.id AS bid, x.tag FROM l a JOIN r b ON a.k = b.k LEFT JOIN m x ON b.k = x.k",
         "SELECT a.id, x.k FROM l a FULL JOIN m x ON a.k = x.k RIGHT JOIN r b ON b.k = x.k AND b.b",
@@ -202,7 +202,7 @@ fn tiles_are_aosoa_and_reused_across_executions() {
         )
         .unwrap();
     let none = BTreeMap::new();
-    let e = VectorEngine::detect();
+    let e = VectorEngine::new();
     let expect = q.execute(&c, &d, &none).unwrap();
     let mut tiles = TileSet::new();
     q.execute_tiled(&c, &d, &none, &e, &mut tiles).unwrap();
@@ -235,7 +235,7 @@ fn tiles_are_aosoa_and_reused_across_executions() {
 fn join_budgets_are_enforced() {
     let c = catalog();
     let d = data(&c, 1, 60, 60);
-    let e = VectorEngine::detect();
+    let e = VectorEngine::new();
     let none = BTreeMap::new();
     let small = Limits {
         intermediate_rows: 100,
@@ -295,8 +295,8 @@ fn join_intermediate_bytes_are_bounded() {
         let row = q.execute(&c, &d, &none).unwrap_err().kind;
         assert_eq!(row, vesper_quarry::ErrorKind::Limit, "{sql}");
         for e in [
-            VectorEngine::detect(),
-            VectorEngine::portable().with_batch(7).unwrap(),
+            VectorEngine::new(),
+            VectorEngine::new().with_batch(7).unwrap(),
         ] {
             let got = q.execute_vectorized(&c, &d, &none, &e).unwrap_err();
             assert_eq!(got.kind, vesper_quarry::ErrorKind::Limit, "{sql}: {got:?}");
@@ -308,7 +308,7 @@ fn join_intermediate_bytes_are_bounded() {
         small.set_rows("l", &l2, Limits::default()).unwrap();
         let expect = q.execute(&c, &small, &none).unwrap();
         let got = q
-            .execute_vectorized(&c, &small, &none, &VectorEngine::detect())
+            .execute_vectorized(&c, &small, &none, &VectorEngine::new())
             .unwrap();
         assert_eq!(got.rows, expect.rows, "{sql}");
     }
@@ -323,9 +323,9 @@ fn reordered_inner_chains_match_the_row_executor() {
     let c = catalog();
     let none = BTreeMap::new();
     let engines = [
-        VectorEngine::detect(),
-        VectorEngine::portable().with_batch(1).unwrap(),
-        VectorEngine::portable().with_batch(5).unwrap(),
+        VectorEngine::new(),
+        VectorEngine::new().with_batch(1).unwrap(),
+        VectorEngine::new().with_batch(5).unwrap(),
     ];
     let mut compared = 0;
     for seed in 0..4 {
@@ -400,7 +400,7 @@ fn cost_based_order_prefers_connected_inputs() {
         )
         .unwrap()
         .optimized();
-    let e = VectorEngine::detect();
+    let e = VectorEngine::new();
     let orders = q.vectorized_join_orders(&c, &d, &none, &e).unwrap();
     // x (6 rows) is smallest; b is connected to it by b.k = x.k, while a
     // is connected to nothing (its ON conjunct is a filter), so the cross

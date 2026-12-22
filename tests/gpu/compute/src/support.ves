@@ -1,0 +1,99 @@
+// Check reporting, the repository's files and the device under test.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path, write_stderr};
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::gpu::{Gpu, open_gpu};
+
+// The repository the models are read from.
+const REPO_VARIABLE: Str = "VESPER_REPO";
+// Part of the name of the device to open; any device when unset.
+const DEVICE_VARIABLE: Str = "VESPER_GPU_DEVICE";
+pub const WORD_KIND: u64 = 1000;
+// The generator of the test values.
+const SEED_SPREAD: u64 = 11400714819323198485;
+const SHIFT_LEFT: u64 = 13;
+const SHIFT_RIGHT: u64 = 7;
+const SHIFT_BACK: u64 = 17;
+// A uniform value takes the top 24 bits.
+const UNIFORM_SHIFT: u64 = 40;
+const UNIFORM_STEPS: f32 = 16777216.0;
+
+fn say(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text);
+    } with {
+        return v => v,
+        raise(e, k) => ()
+    }
+}
+
+// 0 when `ok` holds, else 1 after naming the check.
+pub fn check(ok: bool, name: Str) -> u64 eff [Ffi[StdFs]] {
+    if ok {
+        return 0;
+    }
+    say(in "failed: ".as_bytes());
+    say(in name.as_bytes());
+    say(in "\n".as_bytes());
+    1
+}
+
+pub fn environment(name: Str) -> String eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+// The file of the repository at `name`, which starts with a slash.
+pub fn repository_path(in name: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let repo = environment(REPO_VARIABLE);
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in repo.as_bytes());
+    path.extend(in name);
+    read_path(in path.as_slice())
+}
+
+pub fn repository_file(name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    repository_path(in name.as_bytes())
+}
+
+pub fn open_device() -> Gpu
+    eff [Ffi[Vk], Ffi[LibC], Ffi[StdEnv], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let wanted = environment(DEVICE_VARIABLE);
+    open_gpu(in wanted.as_str())
+}
+
+// A `GpuErr` as one word: its kind in the thousands, its detail below.
+pub fn gpu_word(e: GpuErr) -> u64 {
+    widen_u64(e.kind) *% WORD_KIND +% widen_u64(e.detail)
+}
+
+// A generator of test values: a 64-bit xorshift over a spread seed.
+pub struct Rng {
+    state: u64,
+}
+
+pub fn rng(seed: u64) -> Rng {
+    Rng { state: (seed *% SEED_SPREAD) | 1 }
+}
+
+pub fn raw_rng(state: u64) -> Rng {
+    Rng { state }
+}
+
+impl Rng {
+    pub fn next(inout self) -> u64 {
+        self.state = self.state ^ bit_shl(self.state, SHIFT_LEFT);
+        self.state = self.state ^ bit_shr(self.state, SHIFT_RIGHT);
+        self.state = self.state ^ bit_shl(self.state, SHIFT_BACK);
+        self.state
+    }
+
+    // Uniform in [lo, hi).
+    pub fn range(inout self, lo: f32, hi: f32) -> f32 {
+        let t = nearest_f32(bit_shr(self.next(), UNIFORM_SHIFT)) / UNIFORM_STEPS;
+        lo + (hi - lo) * t
+    }
+}

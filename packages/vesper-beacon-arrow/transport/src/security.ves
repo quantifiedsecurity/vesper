@@ -1,0 +1,145 @@
+// The TLS side of a sender's connection. Without roots it passes bytes
+// through unchanged.
+use @vesper/flux-tls::{
+    TlsClient,
+    TlsError,
+    tls_client_trusted,
+    tls_connected,
+    tls_drain,
+    tls_feed_identified,
+    tls_idle,
+    tls_send,
+    trust_pem,
+    trust_store_new,
+};
+use @vesper/flux-tls::credentials::{Credentials, credentials, no_credentials};
+use self::socket::socket_now_secs;
+
+// The application protocol of gRPC over TLS.
+pub const PROTOCOL: Str = "h2";
+
+pub struct Security {
+    secure: bool,
+    server_name: ChunkSeq[u8],
+    roots: ChunkSeq[u8],
+    proof: Credentials,
+    tls: TlsClient,
+    // What waits for the handshake to finish.
+    held: ChunkSeq[u8],
+}
+
+pub fn security_new() -> Security {
+    Security {
+        secure: false,
+        server_name: ChunkSeq::new[u8](),
+        roots: ChunkSeq::new[u8](),
+        proof: no_credentials(),
+        tls: tls_idle(),
+        held: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn secured(in s: Security) -> bool {
+    s.secure
+}
+
+// False if the bundle holds no certificate authority.
+pub fn security_trust(
+    inout s.{roots, secure, server_name}: Security,
+    in server_name: Slice[u8],
+    in roots_pem: Slice[u8],
+) -> bool {
+    let mut trust = trust_store_new(false);
+    if trust_pem(inout trust, in roots_pem) == 0 {
+        return false;
+    }
+    s.secure = true;
+    s.server_name.clear();
+    s.server_name.extend(in server_name);
+    s.roots.clear();
+    s.roots.extend(in roots_pem);
+    true
+}
+
+pub fn security_identify(
+    inout s.{proof}: Security,
+    in cert_pem: Slice[u8],
+    in key_pem: Slice[u8],
+) -> bool {
+    match credentials(in cert_pem, in key_pem) {
+        Option::Some(proof) => {
+            s.proof = proof;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// A fresh handshake for a fresh connection.
+pub fn security_start(inout s: Security) -> bool eff [Ffi[Crypto], Ffi[BeaconNet]] {
+    s.held.clear();
+    if !s.secure {
+        return true;
+    }
+    let mut trust = trust_store_new(false);
+    let _ = trust_pem(inout trust, in s.roots.as_slice());
+    let now = socket_now_secs();
+    handle Fail[TlsError] in {
+        s.tls = tls_client_trusted(
+            in s.server_name.as_slice(),
+            in PROTOCOL.as_bytes(),
+            inout trust,
+            now,
+        );
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Append to `wire` what the socket has to carry for `plaintext`.
+pub fn security_send(inout s: Security, in plaintext: Slice[u8], inout wire: ChunkSeq[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    if !s.secure {
+        wire.extend(in plaintext);
+        return true;
+    }
+    s.held.extend(in plaintext);
+    let sent = handle Fail[TlsError] in {
+        if tls_connected(in s.tls) && !s.held.is_empty() {
+            tls_send(inout s.tls, in s.held.as_slice());
+            s.held.clear();
+        }
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    let sealed = tls_drain(inout s.tls);
+    wire.extend(in sealed.as_slice());
+    sent
+}
+
+// Append to `input` the plaintext in bytes from the socket, and to `wire`
+// whatever answers them.
+pub fn security_deliver(
+    inout s: Security,
+    in bytes: Slice[u8],
+    inout input: ChunkSeq[u8],
+    inout wire: ChunkSeq[u8],
+) -> bool eff [Ffi[Crypto]] {
+    if !s.secure {
+        input.extend(in bytes);
+        return true;
+    }
+    let fed = handle Fail[TlsError] in {
+        let plain = tls_feed_identified(inout s.tls, in s.proof, in bytes);
+        input.extend(in plain.as_slice());
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    fed && security_send(inout s, in "".as_bytes(), inout wire)
+}

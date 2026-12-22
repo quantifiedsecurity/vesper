@@ -19,7 +19,7 @@ Use Linux x86-64 with Wasmtime, Xvfb, xauth, spirv-val, libX11-xcb.so.1, X11 and
 
 ```
 bazel build //:cli_wasm
-aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
+aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm
 aspect acceptance test-vulkan-present --stage2 bazel-bin/vesper-cli.wasm --registry /usr/share/vulkan/registry/vk.xml --driver /usr/share/vulkan/icd.d/lvp_icd.json
 aspect acceptance test-vulkan-scene --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
@@ -72,11 +72,11 @@ The test runs both ash and Vesper through one 64 × 48 empty scene. It compares 
 
 | Rust tests and consumers | Vesper or differential coverage | Not covered |
 | --- | --- | --- |
-| GPU compute kernels, broadphase and generation | Six tensor and four broadphase modules run through the GPU tests. A short-circuit shader counts writes on taken and skipped branches. All seven runtime tests include lifecycle, descriptor and nested-array clamping checks. Four SPIR-V tests cover interfaces and workgroup layout. | Naga supplies the unchecked robustness fixture, unsupported interface examples and the committed byte reference. |
+| [`@vesper/gpu-compute`](../../../../packages/vesper-gpu-compute) kernels, broadphase and generation | `aspect ci validate-gpu` runs the six tensor and four broadphase modules on a device, with buffer lifecycle, descriptor and nested-array clamping checks, a short-circuit shader that counts writes on taken and skipped branches, and SPIR-V interface and workgroup checks. | Devices other than the one the task runs on. |
 | Ignis shaders and Vulkan shader compilation | Vesper compiles triangle, depth, fill, invert and all six assembled scene stages. spirv-val checks Vulkan 1.1 output. The acceptance task checks the entry, workgroup dimensions, descriptor slots, permissions, row offsets, strides and member names against independent host layouts before using the generated modules. Seven layout drift cases must fail. | Full validation, arbitrary shader interfaces and error compatibility, Slang compilation and `vesper-ignis-shader/tests/compile.rs` are not covered. |
 | Vulkan `present.rs`, `depth.rs`, `lavapipe.rs` | Three 64 × 64 FIFO frames on each of Xlib and XCB exercise compute transfer, vertex and fragment rendering, and two overlapping instances with LESS depth and REPLACE stencil. Each frame checks all 4,096 colors against the ash PAM and X11. All depth and stencil samples are verified against the winning color. | Other formats, layout reuse across frames, lost-device errors, retirement and negative synchronization tests. |
 | Vulkan `scene.rs` | The explicit `vesper_scene_matches_ash` oracle compares six 33 × 17 inputs, including a partial second tile, motion, shadow and empty geometry. It checks all 3,366 RGBA pixels, 70 visibility flags and six depth-pyramid roots. Every input is also truncated and must be rejected. Fill and sampled-image inversion are independently checked for every pixel. | X11 replay covers two slots and one swapchain. Overlapped streaming, fixed huge-page reads and allocation checks in `scene_alloc.rs` use ash only. |
 | `barriers.rs`, `schedule.rs`, `model.rs`, `syncfd.rs` | One compute queue uses per-pass barriers and timeline completion. Graphics uses explicit layout transitions and a swapchain acquisition fence. | Multi-queue ownership, split barriers and events, scheduling diagnostics, model checks and the worker-thread bridge for sync-fd export. |
 | `native.rs`, `wayland.rs` | The GTK 4 Wayland viewport presents a retired frame on its own surface. A one-shot external memory export checks descriptor lifetime and row layout. | Descriptor heaps, mesh and ray workloads, material projection, GDeflate, DMA-BUF import, host image copy, compressed streaming and standalone XCB window ownership. |
 
-The production renderer and the checked-in compute SPIR-V use the Rust (ash and naga) implementations. The Vesper packages are exercised by these acceptance tasks.
+The production renderer uses the Rust (ash and naga) implementation. The Vesper renderer packages are exercised by these acceptance tasks.

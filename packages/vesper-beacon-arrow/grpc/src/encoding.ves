@@ -1,0 +1,184 @@
+use @vesper/beacon-arrow::otap_frame_header_encode;
+use @vesper/beacon-arrow::transport::{FLAG_COMPRESSED, FRAME_HEADER_BYTES};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+use @vesper/prism-hpack::HpackHeaderBlock;
+use self::{BAD_MESSAGE, Call, OK, OVER_LIMIT};
+use self::protocol::{
+    ACCEPT_ENCODING,
+    BASE,
+    ENCODING,
+    GZIP,
+    GZIP_NAME,
+    IDENTITY,
+    IDENTITY_NAME,
+    LIST_SEPARATOR,
+    LITERAL_NAME,
+    MAX_ARROW_LEVEL,
+    NINE,
+    SPACE,
+    SUPPORTED_ENCODINGS,
+    TAB,
+    UNSET,
+    ZERO,
+    ZSTD,
+    ZSTD_ARROW,
+    ZSTD_NAME,
+    literal,
+    octet,
+    same,
+};
+
+pub fn codec(in token: Slice[u8]) -> u64 {
+    if same(in token, in GZIP_NAME.as_bytes()) {
+        return GZIP;
+    }
+    if same(in token, in ZSTD_NAME.as_bytes()) {
+        return ZSTD;
+    }
+    if same(in token, in IDENTITY_NAME.as_bytes()) {
+        return IDENTITY;
+    }
+    UNSET
+}
+
+// Upstream OTAP requests use the zstd level as part of the encoding name.
+fn request_codec(in token: Slice[u8]) -> u64 {
+    let start = ZSTD_ARROW.as_bytes().len();
+    if token.len() <= start || !same(in token[0..start], in ZSTD_ARROW.as_bytes()) {
+        return codec(in token);
+    }
+    let mut level: u64 = 0;
+    for i in start..token.len() {
+        let digit = octet(in token, i);
+        if digit < ZERO || digit > NINE {
+            return UNSET;
+        }
+        level = level *% BASE +% widen_u64(digit -% ZERO);
+        if level > MAX_ARROW_LEVEL {
+            return UNSET;
+        }
+    }
+    if level == 0 { UNSET } else { ZSTD }
+}
+
+fn accepted(in list: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut mask: u64 = 0;
+    while at < list.len() {
+        let mut start = at;
+        while at < list.len() && octet(in list, at) != LIST_SEPARATOR {
+            at = at +% 1;
+        }
+        let mut end = at;
+        while start < end && (octet(in list, start) == SPACE || octet(in list, start) == TAB) {
+            start = start +% 1;
+        }
+        while end > start
+            && (octet(in list, end -% 1) == SPACE || octet(in list, end -% 1) == TAB)
+        {
+            end = end -% 1;
+        }
+        let id = codec(in list[start..end]);
+        if id != UNSET {
+            mask = mask | id;
+        }
+        at = at +% 1;
+    }
+    mask
+}
+
+pub fn read_encoding(
+    inout c.{accepts, inbound, server}: Call,
+    in h: HpackHeaderBlock,
+    trailers: bool,
+) -> bool {
+    let mut seen = false;
+    for field in h.fields.as_slice() {
+        let a = field.name_start;
+        let b = field.value_start;
+        let end = field.value_end;
+        if same(in h.bytes[a..b], in ENCODING.as_bytes()) {
+            if trailers || seen {
+                return false;
+            }
+            seen = true;
+            let id = if c.server {
+                request_codec(in h.bytes[b..end])
+            } else {
+                codec(in h.bytes[b..end])
+            };
+            if id == UNSET {
+                return false;
+            }
+            c.inbound = id;
+        } else if !trailers && same(in h.bytes[a..b], in ACCEPT_ENCODING.as_bytes()) {
+            c.accepts = c.accepts | accepted(in h.bytes[b..end]);
+        }
+    }
+    true
+}
+
+pub fn encoding_headers(inout block: ChunkSeq[u8], id: u64) {
+    block.push(LITERAL_NAME);
+    literal(inout block, in ACCEPT_ENCODING.as_bytes());
+    literal(inout block, in SUPPORTED_ENCODINGS.as_bytes());
+    if id != IDENTITY {
+        block.push(LITERAL_NAME);
+        literal(inout block, in ENCODING.as_bytes());
+        if id == GZIP {
+            literal(inout block, in GZIP_NAME.as_bytes());
+        } else {
+            literal(inout block, in ZSTD_NAME.as_bytes());
+        }
+    }
+}
+
+pub fn envelope(inout packet: ChunkSeq[u8], in bytes: Slice[u8], id: u64, limit: u64) -> u64 {
+    packet.resize(FRAME_HEADER_BYTES, 0);
+    if id == IDENTITY {
+        if otap_frame_header_encode(bytes.len(), inout packet.as_slice_mut())
+            != FRAME_HEADER_BYTES
+        {
+            return OVER_LIMIT;
+        }
+        packet.extend(in bytes);
+        return OK;
+    }
+    handle Fail[CompressionError] in {
+        let encoded = if id == GZIP {
+            gzip_encode(in bytes)
+        } else {
+            zstd_encode(in bytes)
+        };
+        if encoded.len() > limit
+            || otap_frame_header_encode(encoded.len(), inout packet.as_slice_mut())
+                != FRAME_HEADER_BYTES
+        {
+            OVER_LIMIT
+        } else {
+            packet.try_set(0, FLAG_COMPRESSED);
+            packet.extend(in encoded.as_slice());
+            OK
+        }
+    } with {
+        return result => result,
+        raise(_, _) => BAD_MESSAGE,
+    }
+}
+
+pub fn expand(inout message: ChunkSeq[u8], in bytes: Slice[u8], id: u64, limit: u64) -> bool {
+    handle Fail[CompressionError] in {
+        let decoded = if id == GZIP {
+            gzip_decode(in bytes, limit)
+        } else {
+            zstd_decode(in bytes, limit)
+        };
+        message.extend(in decoded.as_slice());
+        true
+    } with {
+        return result => result,
+        raise(_, _) => false,
+    }
+}

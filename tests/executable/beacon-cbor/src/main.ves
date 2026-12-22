@@ -1,0 +1,258 @@
+// Decodes structured OTAP cells and writes them again in the preferred widths.
+// data/cells.golden holds, for each input, what ciborium 0.2.2 writes; every
+// half-precision pattern not listed there is written as it came. The exit
+// status is the verdict: 0, the number of the golden line that differs past
+// LINE_FAILED, or the number of the check.
+use @vesper/aegis::cbor::{K_ARRAY, K_BOOL, K_MAP, K_NULL, K_TEXT};
+use @vesper/beacon-arrow-values::{decode_cell, encode_cell};
+use @vesper/beacon-arrow::cbor::{SCAN_BAD_VALUE, SCAN_OK, SCAN_TOO_LARGE};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const NIBBLE_SHIFT: u8 = 4;
+const LETTER_VALUE: u8 = 10;
+// The first byte of a `half` line and of a half-precision cell.
+const HALF_LINE: u8 = 104;
+const HALF_HEADER: u8 = 249;
+const HALF_PATTERNS: u64 = 65536;
+const HALF_BYTES: u64 = 3;
+const BYTE_VALUES: u64 = 256;
+const LIMIT: u64 = 1048576;
+const LINE_FAILED: i32 = 100;
+const HALF_FAILED: i32 = 1;
+const SHAPE_FAILED: i32 = 2;
+const REFUSAL_FAILED: i32 = 3;
+
+fn golden() -> Str {
+    include_str("data/cells.golden")
+}
+
+fn find(in text: Slice[u8], from: u64, end: u64, byte: u8) -> u64 {
+    let mut at = from;
+    while at < end && text.try_get(at).unwrap_or(0) != byte {
+        at = at +% 1;
+    }
+    at
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+fn unhex(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while i +% 1 < text.len() {
+        let high = nibble(text.try_get(i).unwrap_or(0));
+        let low = nibble(text.try_get(i +% 1).unwrap_or(0));
+        bytes.push((high << NIBBLE_SHIFT) | low);
+        i = i +% 2;
+    }
+    bytes
+}
+
+// What one cell decodes to, and what it is written as.
+struct Cell {
+    nodes: ChunkSeq[u64],
+    strings: ChunkSeq[u8],
+    wire: ChunkSeq[u8],
+}
+
+fn empty_cell() -> Cell {
+    Cell { nodes: ChunkSeq::new[u64](), strings: ChunkSeq::new[u8](), wire: ChunkSeq::new[u8]() }
+}
+
+fn decodes(inout cell.{nodes, strings}: Cell, in input: Slice[u8], budget: u64) -> u64 {
+    decode_cell(in input, budget, inout cell.nodes, inout cell.strings)
+}
+
+// Whether `input` decodes and is written again as `want`.
+fn rewrites(in input: Slice[u8], in want: Slice[u8]) -> bool {
+    let mut cell = empty_cell();
+    if decodes(inout cell, in input, LIMIT) != SCAN_OK {
+        return false;
+    }
+    encode_cell(in cell.nodes.as_slice(), in cell.strings.as_slice(), inout cell.wire) == SCAN_OK
+        && cell.wire.as_slice().eq(in want)
+}
+
+// The half-precision inputs that are written otherwise, with what is written,
+// in the order of their patterns.
+struct Halves {
+    inputs: ChunkSeq[u64],
+    outputs: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn halves() -> Halves {
+    let mut found = Halves {
+        inputs: ChunkSeq::new[u64](),
+        outputs: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+    };
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let end = find(in text, at, text.len(), LINE_FEED);
+        if text.try_get(at) == Option::Some(HALF_LINE) {
+            let start = find(in text, at, end, SPACE) +% 1;
+            let split = find(in text, start, end, SPACE);
+            let input = unhex(in text[start..split]);
+            let bytes = input.as_slice();
+            found.inputs.push(
+                widen_u64(bytes.try_get(1).unwrap_or(0)) *% BYTE_VALUES
+                    +% widen_u64(bytes.try_get(2).unwrap_or(0)),
+            );
+            let output = unhex(in text[split +% 1..end]);
+            found.outputs.extend(in output.as_slice());
+            found.ends.push(found.outputs.len());
+        }
+        at = end +% 1;
+    }
+    found
+}
+
+fn every_half() -> bool {
+    let found = halves();
+    let mut listed: u64 = 0;
+    let mut written: u64 = 0;
+    for bits in 0..HALF_PATTERNS {
+        let input: [u8; 3] = [
+            HALF_HEADER,
+            wrapping_u8(bits / BYTE_VALUES),
+            wrapping_u8(bits % BYTE_VALUES),
+        ];
+        if found.inputs.try_get(listed) == Option::Some(bits) {
+            let end = found.ends.try_get(listed).unwrap_or(0);
+            if !rewrites(in input[0..HALF_BYTES], in found.outputs.as_slice()[written..end]) {
+                return false;
+            }
+            written = end;
+            listed = listed +% 1;
+        } else if !rewrites(in input[0..HALF_BYTES], in input[0..HALF_BYTES]) {
+            return false;
+        }
+    }
+    listed == found.inputs.len() && listed != 0
+}
+
+struct Words {
+    list: ChunkSeq[u64],
+}
+
+// The nodes and text of an indefinite map holding a text key and an array.
+fn shape() -> bool {
+    let input = unhex(in "bf7f61616162ff9ff5f6ffff".as_bytes());
+    let mut cell = empty_cell();
+    if decodes(inout cell, in input.as_slice(), LIMIT) != SCAN_OK {
+        return false;
+    }
+    let mut want = Words { list: ChunkSeq::new[u64]() };
+    want.list.push(K_MAP);
+    want.list.push(1);
+    want.list.push(K_TEXT);
+    want.list.push(2);
+    want.list.push(K_ARRAY);
+    want.list.push(2);
+    want.list.push(K_BOOL);
+    want.list.push(1);
+    want.list.push(K_NULL);
+    want.list.push(0);
+    if cell.nodes.len() != want.list.len() {
+        return false;
+    }
+    for i in 0..want.list.len() {
+        if cell.nodes.try_get(i) != want.list.try_get(i) {
+            return false;
+        }
+    }
+    cell.strings.as_slice().eq(in "ab".as_bytes())
+}
+
+// Whether the cell spelled by `hex` is refused with `code` and leaves nothing.
+fn refused(in hex: Str, budget: u64, code: u64) -> bool {
+    let input = unhex(in hex.as_bytes());
+    let mut cell = empty_cell();
+    cell.nodes.push(1);
+    cell.strings.push(1);
+    decodes(inout cell, in input.as_slice(), budget) == code
+        && cell.nodes.is_empty()
+        && cell.strings.is_empty()
+}
+
+fn refusals() -> bool {
+    // A key that is not text, an integer past i64, invalid UTF-8 alone and
+    // split across chunks, bytes after the cell, an open array and a tag.
+    if !refused(in "a10000", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "1b8000000000000000", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "62c080", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "7f61c361a961ff", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "f600", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "9f01", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "c06161", LIMIT, SCAN_BAD_VALUE)
+        || !refused(in "00", 0, SCAN_TOO_LARGE)
+    {
+        return false;
+    }
+    let lopsided: [u64; 6] = [K_MAP, 1, K_BOOL, 0, K_NULL, 0];
+    let endless: [u64; 2] = [K_TEXT, 18446744073709551615];
+    let none: [u8; 1] = [0];
+    let mut cell = empty_cell();
+    // A second node after the cell, and text that is not UTF-8.
+    let extra: [u64; 4] = [K_NULL, 0, K_NULL, 0];
+    let text: [u64; 2] = [K_TEXT, 1];
+    let stray: [u8; 1] = [255];
+    let first = encode_cell(in lopsided[0..6], in none[0..0], inout cell.wire);
+    let second = encode_cell(in endless[0..2], in none[0..0], inout cell.wire);
+    let third = encode_cell(in extra[0..4], in none[0..0], inout cell.wire);
+    let fourth = encode_cell(in text[0..2], in stray[0..1], inout cell.wire);
+    first == SCAN_BAD_VALUE
+        && second == SCAN_BAD_VALUE
+        && third == SCAN_BAD_VALUE
+        && fourth == SCAN_BAD_VALUE
+        && cell.wire.is_empty()
+}
+
+// 0, or LINE_FAILED past the first `cell` line that differs.
+fn cells() -> i32 {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut line: i32 = 0;
+    while at < text.len() {
+        let end = find(in text, at, text.len(), LINE_FEED);
+        if text.try_get(at) != Option::Some(HALF_LINE) {
+            let start = find(in text, at, end, SPACE) +% 1;
+            let split = find(in text, start, end, SPACE);
+            let input = unhex(in text[start..split]);
+            let want = unhex(in text[split +% 1..end]);
+            if !rewrites(in input.as_slice(), in want.as_slice()) {
+                return LINE_FAILED +% line;
+            }
+        }
+        line = line +% 1;
+        at = end +% 1;
+    }
+    0
+}
+
+pub fn main() -> i32 {
+    let failed = cells();
+    if failed != 0 {
+        failed
+    } else if !every_half() {
+        HALF_FAILED
+    } else if !shape() {
+        SHAPE_FAILED
+    } else if !refusals() {
+        REFUSAL_FAILED
+    } else {
+        0
+    }
+}

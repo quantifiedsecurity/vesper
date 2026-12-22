@@ -1,0 +1,328 @@
+// `lean/TensorKv.lean` against the K/V pool: a transliteration of the model's `step` runs beside a
+// `KvPool` on generated operation sequences, and their page counts agree after every operation.
+// This is evidence on those inputs only; the general claims are the Lean theorems, which are about
+// the Lean model.
+use self::support::{check};
+use @vesper/tensor::error::{KvError, TensorError};
+use @vesper/tensor::kv::{
+    Checkpoint,
+    KvConfig,
+    KvFormat,
+    KvPool,
+    Sequence,
+    checkpoint_tokens,
+    new_pool,
+};
+use self::synthetic::next_random;
+
+// The pool under test, small enough for appends to run out of pages.
+const PAGES: u64 = 12;
+const SEQUENCES: u64 = 4;
+const SEQUENCE_TOKENS: u64 = 96;
+const HEADS: u64 = 1;
+const HEAD_DIM: u64 = 2;
+const BUDGET_BYTES: u64 = 1048576;
+const PAGE_TOKENS: u64 = 16;
+// The generated sequences.
+const SEED: u64 = 2118453921;
+const ROUNDS: u64 = 200;
+const STEPS: u64 = 300;
+// An operation is drawn below `OPERATIONS`: begin, then appends, checkpoint, rollback and release.
+const OPERATIONS: u64 = 10;
+const OP_BEGIN: u64 = 0;
+const OP_CHECKPOINT: u64 = 7;
+const OP_ROLLBACK: u64 = 8;
+const OP_RELEASE: u64 = 9;
+
+// The Lean model's `Seq`.
+copy struct Row {
+    id: u64,
+    tokens: u64,
+    pages: u64,
+}
+
+// The Lean model's `Pool`.
+struct Model {
+    free: u64,
+    rows: ChunkSeq[Row],
+}
+
+// What one id of the pool holds: at most one sequence and one checkpoint.
+struct Owner {
+    sequence: ChunkSeq[Sequence],
+    mark: ChunkSeq[Checkpoint],
+}
+
+fn pages_for(tokens: u64) -> u64 {
+    (tokens +% PAGE_TOKENS -% 1) / PAGE_TOKENS
+}
+
+fn find(in model: Model, id: u64) -> Option[u64] eff [Fail[RuntimeError]] {
+    for i in 0..model.rows.len() {
+        if model.rows[i].id == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn active(in model: Model) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut held: u64 = 0;
+    for i in 0..model.rows.len() {
+        held = held + model.rows[i].pages;
+    }
+    held
+}
+
+fn put(inout model: Model, i: u64, tokens: u64, pages: u64) {
+    match model.rows.try_get_mut(i) {
+        Some(row) => {
+            row.tokens = tokens;
+            row.pages = pages;
+        }
+        None => {}
+    }
+}
+
+fn model_begin(inout model: Model, id: u64) -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    match find(in model, id) {
+        Some(_) => false,
+        None => {
+            model.rows.push(Row { id, tokens: 0, pages: 0 });
+            true
+        }
+    }
+}
+
+fn model_append(inout model: Model, id: u64) -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    match find(in model, id) {
+        None => false,
+        Some(i) => {
+            let row = model.rows[i];
+            let new_page = row.tokens % PAGE_TOKENS == 0;
+            if new_page && model.free == 0 {
+                return false;
+            }
+            let mut pages = row.pages;
+            if new_page {
+                model.free = model.free - 1;
+                pages = pages + 1;
+            }
+            put(inout model, i, row.tokens + 1, pages);
+            true
+        }
+    }
+}
+
+fn model_rollback(inout model: Model, id: u64, keep: u64) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    match find(in model, id) {
+        None => false,
+        Some(i) => {
+            let row = model.rows[i];
+            if keep > row.tokens || pages_for(keep) > row.pages {
+                return false;
+            }
+            model.free = model.free + (row.pages - pages_for(keep));
+            put(inout model, i, keep, pages_for(keep));
+            true
+        }
+    }
+}
+
+fn model_release(inout model: Model, id: u64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut kept = ChunkSeq::new[Row]();
+    for i in 0..model.rows.len() {
+        let row = model.rows[i];
+        if row.id == id {
+            model.free = model.free + row.pages;
+        } else {
+            kept.push(row);
+        }
+    }
+    model.rows = kept;
+}
+
+fn owner() -> Owner {
+    Owner { sequence: ChunkSeq::new[Sequence](), mark: ChunkSeq::new[Checkpoint]() }
+}
+
+fn begin(inout pool: KvPool, inout owner: Owner) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if owner.sequence.len() != 0 {
+        return false;
+    }
+    handle Fail[KvError] in {
+        owner.sequence.push(pool.begin());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false
+    }
+}
+
+fn append(inout pool: KvPool, in owner: Owner) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut key = ChunkSeq::new[f32]();
+    key.push(1.0);
+    key.push(2.0);
+    let mut value = ChunkSeq::new[f32]();
+    value.push(3.0);
+    value.push(4.0);
+    match owner.sequence.try_get(0) {
+        Some(sequence) => handle Fail[KvError] in {
+            let position = pool.len(in sequence);
+            pool.append_f32(in sequence, position, in key.as_slice(), in value.as_slice());
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false
+        },
+        None => false,
+    }
+}
+
+fn mark(in pool: KvPool, inout owner: Owner)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+    match owner.sequence.try_get(0) {
+        Some(sequence) => {
+            owner.mark.clear();
+            owner.mark.push(pool.checkpoint(in sequence));
+        }
+        None => {}
+    }
+}
+
+// Whether rolling both back to the id's checkpoint, if it has one, succeeded in both.
+fn rollback(inout pool: KvPool, inout owner: Owner, inout model: Model, id: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+    match owner.sequence.try_get(0) {
+        Some(sequence) => match owner.mark.pop() {
+            Some(checkpoint) => {
+                pool.rollback(in sequence, checkpoint);
+                model_rollback(inout model, id, checkpoint_tokens(checkpoint))
+            }
+            None => true,
+        },
+        None => true,
+    }
+}
+
+fn release(inout pool: KvPool, inout owner: Owner) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    owner.mark.clear();
+    match owner.sequence.pop() {
+        Some(sequence) => match pool.release(sink sequence) {
+            Some(_) => false,
+            None => true,
+        },
+        None => true,
+    }
+}
+
+fn step(inout pool: KvPool, inout owner: Owner, inout model: Model, id: u64, op: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+    if op == OP_BEGIN {
+        begin(inout pool, inout owner) == model_begin(inout model, id)
+    } else if op < OP_CHECKPOINT {
+        append(inout pool, in owner) == model_append(inout model, id)
+    } else if op == OP_CHECKPOINT {
+        mark(in pool, inout owner);
+        true
+    } else if op == OP_ROLLBACK {
+        rollback(inout pool, inout owner, inout model, id)
+    } else {
+        model_release(inout model, id);
+        release(inout pool, inout owner)
+    }
+}
+
+// Whether the sequence of `owner` holds the tokens and pages of the model's row.
+fn holds(in pool: KvPool, in owner: Owner, row: Row) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[KvError]] {
+    match owner.sequence.try_get(0) {
+        Some(sequence) =>
+            pool.len(in sequence) == row.tokens
+                && pool.page_count(in sequence) == row.pages
+                && row.pages == pages_for(row.tokens),
+        None => false,
+    }
+}
+
+// Runs one generated sequence of operations; whether the pool followed the model throughout.
+fn round(inout state: u64) -> bool
+    eff [
+        Ffi[TensorHost],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let config = KvConfig {
+        heads: HEADS,
+        head_dim: HEAD_DIM,
+        pages: PAGES,
+        max_sequences: SEQUENCES,
+        max_tokens_per_sequence: SEQUENCE_TOKENS,
+        max_bytes: BUDGET_BYTES,
+    };
+    let mut pool = new_pool(config, KvFormat::KvF32);
+    let mut model = Model { free: PAGES, rows: ChunkSeq::new[Row]() };
+    let mut owners = ChunkSeq::new[Owner]();
+    for _id in 0..SEQUENCES {
+        owners.push(owner());
+    }
+    for _step in 0..STEPS {
+        let id = next_random(inout state) % SEQUENCES;
+        let op = next_random(inout state) % OPERATIONS;
+        match owners.try_get_mut(id) {
+            Some(held) => if !step(inout pool, inout held, inout model, id, op) {
+                return false;
+            },
+            None => return false,
+        }
+        let stats = pool.stats();
+        if stats.free_pages != model.free
+            || stats.allocated_pages != active(in model)
+            || model.free + active(in model) != PAGES
+        {
+            return false;
+        }
+        for i in 0..model.rows.len() {
+            let row = model.rows[i];
+            match owners.try_get(row.id) {
+                Some(held) => if !holds(in pool, in held, row) {
+                    return false;
+                },
+                None => return false,
+            }
+        }
+    }
+    for id in 0..SEQUENCES {
+        match owners.try_get_mut(id) {
+            Some(held) => if !release(inout pool, inout held) {
+                return false;
+            },
+            None => return false,
+        }
+    }
+    pool.stats().free_pages == PAGES
+}
+
+pub fn kv_model_checks() -> u64
+    eff [
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let mut state = SEED;
+    for _round in 0..ROUNDS {
+        if !round(inout state) {
+            return check(false, "the K/V pool follows lean/TensorKv.lean");
+        }
+    }
+    0
+}

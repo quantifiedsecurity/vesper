@@ -1,0 +1,762 @@
+// Checks @vesper/simd: the profile decisions, the vector scanner and the
+// portable `LaneVector` profile against scalar references written here, and the
+// scanner's machine code and objects against data/code.golden. It also checks
+// the loaded scanner of @vesper/simd-host against the same reference. The first
+// failed check is named on stderr.
+use @vesper/simd::{
+    Arch,
+    Profile,
+    SimdError,
+    Support,
+    Target,
+    check_features,
+    emit_object,
+    error_message,
+    metadata,
+    profile_support,
+    scan,
+    scanner_code,
+    scanner_object,
+};
+use @vesper/simd-host::loaded::{Scanner, host_support, load, scan as scan_loaded, unload};
+use @vesper/simd::vector::{
+    LaneMask,
+    LaneVector,
+    MAX_LANES,
+    Scalar,
+    VvecError,
+    scan_record_delimiters,
+};
+use @vesper/simd::vvec::{ScanCounts, scan as scan_words};
+use @vesper/tool-kit::{push_decimal, report_error};
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const XORSHIFT_SEED: u64 = 0x9e3779b97f4a7c15;
+const LARGE_BYTES: u64 = 1048609;
+// One lane past the widest profile.
+const TOO_MANY_LANES: u64 = 257;
+const ELF_MACHINE_AT: u64 = 18;
+const ELF_X86_64: u8 = 62;
+const ELF_AARCH64: u8 = 183;
+const EXIT_FAILED: u64 = 1;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+
+fn code_golden() -> Str {
+    include_str("data/code.golden")
+}
+
+fn get(in data: Slice[u8], i: u64) -> u8 {
+    data.try_get(i).unwrap_or(0)
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+// Report a failed check and the two numbers that place it.
+fn fail(in what: Str, a: u64, b: u64) -> u64 eff [Ffi[StdFs]] {
+    let mut message = text(in what);
+    message.push(SPACE);
+    push_decimal(inout message, a);
+    message.push(SPACE);
+    push_decimal(inout message, b);
+    report_error(in message.as_slice());
+    EXIT_FAILED
+}
+
+// Remainder of two counters; the divisor is never zero here.
+fn rem_u64(a: u64, b: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        a % b
+    } with {
+        return value => value,
+        raise(overflow, resume) => 0,
+    }
+}
+
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn next(inout self) -> u64 {
+        let mut x = self.state;
+        x = x ^ wrapping_shl_u64(x, 13);
+        x = x ^ wrapping_shr_u64(x, 7);
+        x = x ^ wrapping_shl_u64(x, 17);
+        self.state = x;
+        x
+    }
+
+    fn bytes(inout self, n: u64) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        for _ in 0..n {
+            r#out.push(wrapping_u8(self.next()));
+        }
+        r#out
+    }
+}
+
+fn reference(in data: Slice[u8], delimiter: u8) -> ScanCounts {
+    let mut matches: u64 = 0;
+    let mut xor: u8 = 0;
+    for i in 0..data.len() {
+        let b = get(in data, i);
+        if b == delimiter {
+            matches = matches +% 1;
+        }
+        xor = xor ^ b;
+    }
+    ScanCounts { matches, xor }
+}
+
+fn same_counts(a: ScanCounts, b: ScanCounts) -> bool {
+    a.matches == b.matches && a.xor == b.xor
+}
+
+// Every bit pattern of the four x86 features and of NEON, and every profile
+// against each answer and pointer width.
+fn decisions() -> u64 eff [Ffi[StdFs]] {
+    for bits in 0..16 {
+        let sse3 = (bits & 1) != 0;
+        let ssse3 = (bits & 2) != 0;
+        let sse41 = (bits & 4) != 0;
+        let sse42 = (bits & 8) != 0;
+        let x86 = check_features(Arch::X86_64, sse3, ssse3, sse41, sse42, false);
+        let x86_want = if bits == 15 {
+            Support::Supported
+        } else {
+            Support::MissingBaselineFeatures
+        };
+        if x86 != x86_want {
+            return fail(in "x86 features", bits, x86);
+        }
+        let neon = check_features(Arch::Aarch64, false, false, false, false, sse3);
+        let neon_want = if sse3 {
+            Support::Supported
+        } else {
+            Support::MissingBaselineFeatures
+        };
+        if neon != neon_want {
+            return fail(in "neon", bits, neon);
+        }
+        let other = check_features(Arch::Other, sse3, ssse3, sse41, sse42, true);
+        if other != Support::UnsupportedHost {
+            return fail(in "other arch", bits, other);
+        }
+    }
+    for profile in 0..5 {
+        for features in [
+            Support::Supported,
+            Support::UnsupportedHost,
+            Support::MissingBaselineFeatures,
+        ] {
+            for width in [32, 64] {
+                let want = if profile != Profile::Baseline128 {
+                    Support::UnsupportedProfile
+                } else if width != 64 {
+                    Support::UnsupportedHost
+                } else {
+                    features
+                };
+                let got = profile_support(profile, width, features);
+                if got != want {
+                    return fail(in "profile_support", profile, got);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn check_scan(in data: Slice[u8], delimiter: u8, what: u64) -> u64 eff [Ffi[StdFs]] {
+    let want = reference(in data, delimiter);
+    let got = scan(in data, delimiter);
+    if !same_counts(got, want) {
+        return fail(in "scan", what, data.len());
+    }
+    let words = scan_words(in data, delimiter);
+    if !same_counts(words, want) {
+        return fail(in "word scan", what, data.len());
+    }
+    0
+}
+
+// All byte values and delimiters, constant inputs at the chunk edges, every
+// tail at unaligned starts, and large inputs.
+fn scans() -> u64 eff [Ffi[StdFs]] {
+    let mut cycle = ChunkSeq::with_capacity[u8](768);
+    for i in 0..768 {
+        cycle.push(wrapping_u8(i));
+    }
+    for d in 0..256 {
+        let failed = check_scan(in cycle.as_slice(), wrapping_u8(d), d);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    for len in [0, 1, 15, 16, 17, 255, 256, 257] {
+        for value in [0, 255, 37] {
+            let mut same = ChunkSeq::new[u8]();
+            for _ in 0..len {
+                same.push(wrapping_u8(value));
+            }
+            for d in [wrapping_u8(value), wrapping_u8(value ^ 255)] {
+                let failed = check_scan(in same.as_slice(), d, len);
+                if failed != 0 {
+                    return failed;
+                }
+            }
+        }
+    }
+    let mut random = Random { state: XORSHIFT_SEED };
+    let large = random.bytes(LARGE_BYTES);
+    let all = large.as_slice();
+    for offset in 0..32 {
+        for len in 0..194 {
+            for d in [0, 1, 127, 255] {
+                let failed = check_scan(in all[offset..offset +% len], wrapping_u8(d), offset);
+                if failed != 0 {
+                    return failed;
+                }
+            }
+        }
+    }
+    for len in [4095, 4096, 4097, 65537, 1048577] {
+        for d in [0, 255, 42] {
+            let failed = check_scan(in all[7..7 +% len], wrapping_u8(d), len);
+            if failed != 0 {
+                return failed;
+            }
+        }
+    }
+    0
+}
+
+// The loaded scanner on every tail at unaligned starts, and large inputs.
+fn loaded_scans(in scanner: Scanner) -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
+    let mut random = Random { state: XORSHIFT_SEED };
+    let large = random.bytes(LARGE_BYTES);
+    let all = large.as_slice();
+    for offset in 0..32 {
+        for len in 0..194 {
+            for d in [0, 1, 127, 255] {
+                let data = all[offset..offset +% len];
+                let got = scan_loaded(in scanner, in data, wrapping_u8(d));
+                if !same_counts(got, reference(in data, wrapping_u8(d))) {
+                    return fail(in "loaded scan", offset, len);
+                }
+            }
+        }
+    }
+    for len in [4095, 4096, 4097, 65537, 1048577] {
+        for d in [0, 255, 42] {
+            let data = all[7..7 +% len];
+            let got = scan_loaded(in scanner, in data, wrapping_u8(d));
+            if !same_counts(got, reference(in data, wrapping_u8(d))) {
+                return fail(in "large loaded scan", d, len);
+            }
+        }
+    }
+    0
+}
+
+fn loaded_checks() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC], Fail[SimdError]] {
+    if host_support(Profile::Baseline128) != Support::Supported {
+        return fail(in "host support", host_support(Profile::Baseline128), 0);
+    }
+    let scanner = load(Profile::Baseline128);
+    let mut failed = loaded_scans(in scanner);
+    if failed == 0 && (scanner.metadata.target.is_empty() || scanner.metadata.vector_bits != 128) {
+        failed = fail(in "loaded metadata", scanner.metadata.vector_bits, 0);
+    }
+    unload(sink scanner);
+    failed
+}
+
+// A profile without a scanner is refused before anything is mapped.
+fn refused_load() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC], Fail[SimdError]] {
+    unload(sink load(Profile::Avx2));
+    fail(in "avx2 loaded", 0, 0)
+}
+
+fn loaded() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
+    let checked = handle Fail[SimdError] in {
+        loaded_checks()
+    } with {
+        return r => r,
+        raise(_, _) => fail(in "unexpected load refusal", 0, 0),
+    };
+    if checked != 0 {
+        return checked;
+    }
+    handle Fail[SimdError] in {
+        refused_load()
+    } with {
+        return r => r,
+        raise(e, _) => {
+            let message = error_message(in e);
+            if message.as_slice().eq(in "SIMD profile Avx2 is not implemented".as_bytes()) {
+                0
+            } else {
+                fail(in "refusal message", message.len(), 0)
+            }
+        },
+    }
+}
+
+fn same_mask(a: LaneMask, b: LaneMask) -> bool {
+    a.lanes() == b.lanes()
+        && a.word(0) == b.word(0)
+        && a.word(1) == b.word(1)
+        && a.word(2) == b.word(2)
+        && a.word(3) == b.word(3)
+}
+
+// A mask with about three lanes in four active.
+fn random_mask(p: Scalar, inout random: Random) -> LaneMask {
+    let mut mask = p.none();
+    for i in 0..p.lanes() {
+        if (random.next() & 3) != 0 {
+            let one = p.active_mask(0, i +% 1).and_not(p.active_mask(0, i));
+            mask = mask.or(one);
+        }
+    }
+    mask
+}
+
+fn vector_of(p: Scalar, in bytes: Slice[u8]) -> LaneVector eff [Fail[VvecError]] {
+    let len = if bytes.len() < p.lanes() {
+        bytes.len()
+    } else {
+        p.lanes()
+    };
+    LaneVector::load_masked(in bytes, 0, p.active_mask(0, len), 0)
+}
+
+fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(a);
+    r#out.push(b);
+    r#out.push(c);
+    r#out.push(d);
+    r#out.push(e);
+    r#out.push(f);
+    r#out
+}
+
+fn predicates(p: Scalar) -> u64 eff [Ffi[StdFs]] {
+    let n = p.lanes();
+    let totals = six(0, 1, n -% 1, n, n +% 1, n *% 3 +% 5);
+    for total in totals {
+        let offsets = six(0, 1, n / 2, n, total, total +% 1);
+        for offset in offsets {
+            let mask = p.active_mask(offset, total);
+            let left = if offset >= total { 0 } else { total -% offset };
+            let want = if n < left { n } else { left };
+            if mask.count_ones() != want || p.count(mask) != want {
+                return fail(in "active_mask", n, total);
+            }
+            for lane in 0..MAX_LANES {
+                if mask.test(lane) != (lane < want) {
+                    return fail(in "active lane", n, lane);
+                }
+            }
+            let first = match mask.first_active() {
+                Option::Some(i) => i == 0 && want > 0,
+                Option::None => want == 0,
+            };
+            let last = match mask.last_active() {
+                Option::Some(i) => want > 0 && i == want -% 1,
+                Option::None => want == 0,
+            };
+            if !first || !last || mask.any() != (want > 0) {
+                return fail(in "mask edges", n, want);
+            }
+        }
+    }
+    if p.all().count_ones() != n || p.all().not().count_ones() != 0 {
+        return fail(in "all", n, p.all().count_ones());
+    }
+    if !same_mask(p.none().not(), p.all()) || p.all().xor(p.all()).any() {
+        return fail(in "not", n, 0);
+    }
+    for value in [0, 1, 92, 128, 255] {
+        let v = p.splat(wrapping_u8(value));
+        for i in 0..MAX_LANES {
+            let want = if i < n { wrapping_u8(value) } else { 0 };
+            if v.lane(i) != want {
+                return fail(in "splat", n, i);
+            }
+        }
+    }
+    0
+}
+
+// Masked loads and stores against a model, including strips that run past
+// the end of the slice with only in-bounds lanes active.
+fn memory(p: Scalar, inout random: Random) -> u64 eff [Ffi[StdFs], Fail[VvecError]] {
+    let n = p.lanes();
+    for round in 0..48 {
+        let len = rem_u64(random.next(), n *% 3 +% 2);
+        let data = random.bytes(len);
+        let offset = if len == 0 {
+            0
+        } else {
+            rem_u64(random.next(), len)
+        };
+        let mask = random_mask(p, inout random).and(p.active_mask(offset, len));
+        let passthru = wrapping_u8(random.next());
+        let v = LaneVector::load_masked(in data.as_slice(), offset, mask, passthru);
+        for i in 0..n {
+            let want = if mask.test(i) {
+                get(in data.as_slice(), offset +% i)
+            } else {
+                passthru
+            };
+            if v.lane(i) != want {
+                return fail(in "load_masked", n, round);
+            }
+        }
+        let mut stored = random.bytes(len);
+        let mut before = ChunkSeq::new[u8]();
+        before.extend(in stored.as_slice());
+        let source = p.splat(165).bit_xor(in v);
+        source.store_masked(inout stored.as_slice(), offset, mask);
+        for j in 0..len {
+            let selected = j >= offset && mask.test(j -% offset);
+            let want = if selected {
+                source.lane(j -% offset)
+            } else {
+                get(in before.as_slice(), j)
+            };
+            if get(in stored.as_slice(), j) != want {
+                return fail(in "store_masked", n, j);
+            }
+        }
+    }
+    0
+}
+
+// An active lane past the end is an error naming it, not a partial result.
+fn bounds(p: Scalar, inout random: Random) -> u64 eff [Ffi[StdFs]] {
+    let n = p.lanes();
+    let data = random.bytes(n);
+    let mask = p.active_mask(0, n);
+    let loaded = handle Fail[VvecError] in {
+        let _ = LaneVector::load_masked(in data.as_slice(), 1, mask, 0);
+        false
+    } with {
+        return r => r,
+        raise(e, _) => match e {
+            VvecError::OutOfBounds(offset, lane, len) => offset == 1 && lane == n -% 1 && len == n,
+            VvecError::InvalidLanes(_) => false,
+        },
+    };
+    if !loaded {
+        return fail(in "out of bounds load", n, 0);
+    }
+    let mut kept = ChunkSeq::new[u8]();
+    for _ in 0..n {
+        kept.push(0);
+    }
+    let refused = handle Fail[VvecError] in {
+        p.splat(1).store_masked(inout kept.as_slice(), 1, mask);
+        false
+    } with {
+        return r => r,
+        raise(_, _) => true,
+    };
+    if !refused || reference(in kept.as_slice(), 0).matches != n {
+        return fail(in "out of bounds store", n, 0);
+    }
+    // An empty mask may sit anywhere.
+    let empty = handle Fail[VvecError] in {
+        let v = LaneVector::load_masked(in data.as_slice(), 18446744073709551615, p.none(), 7);
+        v.lane(0) == 7
+    } with {
+        return r => r,
+        raise(_, _) => false,
+    };
+    if !empty {
+        return fail(in "empty mask", n, 0);
+    }
+    0
+}
+
+fn lane_ops(p: Scalar, inout random: Random) -> u64 eff [Ffi[StdFs], Fail[VvecError]] {
+    let n = p.lanes();
+    for round in 0..48 {
+        let a = random.bytes(n);
+        let mut b = random.bytes(n);
+        for i in 0..n {
+            if (random.next() & 3) == 0 {
+                b.try_set(i, get(in a.as_slice(), i));
+            }
+        }
+        let va = vector_of(p, in a.as_slice());
+        let vb = vector_of(p, in b.as_slice());
+        let eq = va.simd_eq(in vb);
+        let lt = va.simd_lt(in vb);
+        let xored = va.bit_xor(in vb);
+        let anded = va.bit_and(in vb);
+        let ored = va.bit_or(in vb);
+        let added = va.wrapping_add(in vb);
+        let mut xor: u8 = 0;
+        let mut sum: u8 = 0;
+        let mut all: u8 = 255;
+        let mut any: u8 = 0;
+        let mut least: u8 = 255;
+        let mut most: u8 = 0;
+        for i in 0..n {
+            let x = get(in a.as_slice(), i);
+            let y = get(in b.as_slice(), i);
+            if eq.test(i) != (x == y) || lt.test(i) != (x < y) {
+                return fail(in "compare", n, round);
+            }
+            if xored.lane(i) != (x ^ y) || anded.lane(i) != (x & y) {
+                return fail(in "xor and", n, i);
+            }
+            if ored.lane(i) != (x | y) || added.lane(i) != (x +% y) {
+                return fail(in "or add", n, i);
+            }
+            xor = xor ^ x;
+            sum = sum +% x;
+            all = all & x;
+            any = any | x;
+            least = if x < least { x } else { least };
+            most = if x > most { x } else { most };
+        }
+        if eq.test(n) || lt.test(n) {
+            return fail(in "compare past lanes", n, round);
+        }
+        if va.reduce_xor() != xor || va.reduce_add() != sum || va.reduce_and() != all {
+            return fail(in "reductions", n, round);
+        }
+        if va.reduce_or() != any || va.reduce_min() != least || va.reduce_max() != most {
+            return fail(in "extrema", n, round);
+        }
+    }
+    0
+}
+
+// The §14.3 scanner at every offset and a spread of lengths.
+fn strips(p: Scalar, inout random: Random) -> u64 eff [Ffi[StdFs]] {
+    let mut buffer = random.bytes(4160);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 4160 {
+            break;
+        }
+        buffer.try_set(i, 10);
+        i = i +% 7;
+    }
+    let all = buffer.as_slice();
+    for d in [0, 7, 10, 255] {
+        for offset in 0..32 {
+            for len in [0, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 300, 1000, 4096] {
+                let data = all[offset..offset +% len];
+                let got = scan_record_delimiters(p, in data, wrapping_u8(d));
+                if !same_counts(got, reference(in data, wrapping_u8(d))) {
+                    return fail(in "strip scan", p.lanes(), len);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn profile_checks(lanes: u64) -> u64 eff [Ffi[StdFs], Fail[VvecError]] {
+    let p = Scalar::new(lanes);
+    let mut random = Random { state: lanes +% 1 };
+    let mut failed = predicates(p);
+    if failed == 0 {
+        failed = memory(p, inout random);
+    }
+    if failed == 0 {
+        failed = bounds(p, inout random);
+    }
+    if failed == 0 {
+        failed = lane_ops(p, inout random);
+    }
+    if failed == 0 {
+        failed = strips(p, inout random);
+    }
+    failed
+}
+
+// Whether a profile of `lanes` lanes is refused, naming the count.
+fn refused_width(lanes: u64) -> bool {
+    handle Fail[VvecError] in {
+        let _ = Scalar::new(lanes);
+        false
+    } with {
+        return r => r,
+        raise(e, _) => match e {
+            VvecError::InvalidLanes(n) => n == lanes,
+            VvecError::OutOfBounds(_, _, _) => false,
+        },
+    }
+}
+
+fn profiles() -> u64 eff [Ffi[StdFs]] {
+    for lanes in [1, 3, 16, 17, 32, 48, 64, 100, 128, 192, 256] {
+        let failed = handle Fail[VvecError] in {
+            profile_checks(lanes)
+        } with {
+            return r => r,
+            raise(_, _) => fail(in "unexpected vector error", lanes, 0),
+        };
+        if failed != 0 {
+            return failed;
+        }
+    }
+    if !refused_width(0) {
+        return fail(in "lane count accepted", 0, 0);
+    }
+    if !refused_width(TOO_MANY_LANES) {
+        return fail(in "lane count accepted", TOO_MANY_LANES, 0);
+    }
+    // Masks of two widths combine at the left profile's lanes.
+    let mixed = handle Fail[VvecError] in {
+        let narrow = Scalar::new(1);
+        let wide = Scalar::new(2);
+        let m = narrow.none().or(wide.all());
+        same_mask(m, narrow.all()) && !m.xor(wide.all()).any()
+    } with {
+        return r => r,
+        raise(_, _) => false,
+    };
+    if !mixed {
+        return fail(in "mixed widths", 0, 0);
+    }
+    0
+}
+
+fn fnv(in data: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for i in 0..data.len() {
+        h = (h ^ widen_u64(get(in data, i))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn record(inout r#out: ChunkSeq[u8], in label: Str, in bytes: Slice[u8]) {
+    r#out.extend(in label.as_bytes());
+    r#out.push(SPACE);
+    push_decimal(inout r#out, bytes.len());
+    r#out.push(SPACE);
+    push_decimal(inout r#out, fnv(in bytes));
+    r#out.push(NEWLINE);
+}
+
+fn contains(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    for at in 0..(haystack.len() -% needle.len() +% 1) {
+        if haystack[at..at +% needle.len()].eq(in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// The machine code and objects equal the recorded ones, and each object is an
+// ELF file for its machine that exports the scanner.
+fn code() -> u64 eff [Ffi[StdFs]] {
+    let mut got = ChunkSeq::new[u8]();
+    for target in [Target::X86_64, Target::Aarch64, Target::X86_64Windows] {
+        let bytes = scanner_code(target);
+        if bytes.is_empty() {
+            return fail(in "no code", target, 0);
+        }
+        record(inout got, in "code", in bytes.as_slice());
+    }
+    if !scanner_code(3).is_empty() {
+        return fail(in "unknown target answered", 3, 0);
+    }
+    for aarch64 in [0, 1] {
+        let object = scanner_object(aarch64);
+        let machine = if aarch64 == 0 {
+            ELF_X86_64
+        } else {
+            ELF_AARCH64
+        };
+        let bytes = object.as_slice();
+        if get(in bytes, 0) != 127 || get(in bytes, ELF_MACHINE_AT) != machine {
+            return fail(in "not an ELF object", aarch64, 0);
+        }
+        if !contains(in bytes, in "vesper_simd_scan_baseline128_v1".as_bytes()) {
+            return fail(in "no symbol", aarch64, 0);
+        }
+        record(inout got, in "object", in bytes);
+    }
+    if !got.as_slice().eq(in code_golden().as_bytes()) {
+        report_error(in got.as_slice());
+        return fail(in "code differs from data/code.golden", got.len(), 0);
+    }
+    0
+}
+
+// The message of the error `emit_object` raises, empty if it answers.
+fn refusal(target: u64, profile: u64) -> ChunkSeq[u8] {
+    handle Fail[SimdError] in {
+        let _ = emit_object(target, profile);
+        ChunkSeq::new[u8]()
+    } with {
+        return r => r,
+        raise(e, _) => error_message(in e),
+    }
+}
+
+fn objects() -> u64 eff [Ffi[StdFs]] {
+    for target in [Target::X86_64, Target::Aarch64] {
+        if !refusal(target, Profile::Baseline128).is_empty() {
+            return fail(in "object refused", target, 0);
+        }
+    }
+    let avx2 = refusal(Target::X86_64, Profile::Avx2);
+    if !avx2.as_slice().eq(in "SIMD profile Avx2 is not implemented".as_bytes()) {
+        return fail(in "profile message", avx2.len(), 0);
+    }
+    if refusal(Target::X86_64Windows, Profile::Baseline128).is_empty() {
+        return fail(in "windows object", 0, 0);
+    }
+    let x86 = metadata(Target::X86_64);
+    let arm = metadata(Target::Aarch64);
+    if x86.enabled_isa_flags.len() != 4 || !arm.enabled_isa_flags.is_empty() {
+        return fail(in "isa flags", x86.enabled_isa_flags.len(), arm.enabled_isa_flags.len());
+    }
+    if x86.codegen_settings.len() != 3 || x86.vector_bits != 128 {
+        return fail(in "settings", x86.codegen_settings.len(), x86.vector_bits);
+    }
+    if !arm.target.as_slice().eq(in "aarch64-unknown-linux-gnu".as_bytes()) {
+        return fail(in "target", 0, 0);
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
+    let mut failed = decisions();
+    if failed == 0 {
+        failed = scans();
+    }
+    if failed == 0 {
+        failed = profiles();
+    }
+    if failed == 0 {
+        failed = code();
+    }
+    if failed == 0 {
+        failed = objects();
+    }
+    if failed == 0 {
+        failed = loaded();
+    }
+    failed
+}

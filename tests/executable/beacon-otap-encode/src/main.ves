@@ -1,0 +1,523 @@
+// Replays data/batches.golden: each call's input is decoded, the telemetry is
+// encoded by the case's encoder, and the result must be what is recorded.
+use @vesper/beacon-arrow-export::otap::{
+    Encoder,
+    EncoderConfig,
+    Signal,
+    default_config,
+    encode,
+    encode_split,
+    encoder,
+};
+use @vesper/beacon-arrow-export::plan::{EncodeError, Reason, field_name};
+use @vesper/beacon-arrow-otap::{Decoder, decode, decoder_new, default_limits};
+use @vesper/beacon-arrow-otap::model::{
+    ABSENT,
+    ArrowPayload,
+    Attribute,
+    BatchArrowRecords,
+    Buckets,
+    Decoded,
+    ExpHistogram,
+    Group,
+    Log,
+    Metric,
+    Resource,
+    Scope,
+    Text,
+    empty_decoded,
+    no_group,
+    no_text,
+};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DASH: u8 = 45;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const DECIMAL: u64 = 10;
+// The value of the hex digit `a`, and the bits of one digit in a byte.
+const LETTER_VALUE: u8 = 10;
+const NIBBLE_SHIFT: u8 = 4;
+// The first byte of each kind of line.
+const CONFIG: u8 = 67;
+const TRACES: u8 = 84;
+const METRICS: u8 = 77;
+const LOGS: u8 = 76;
+const INPUT: u8 = 73;
+const BATCH: u8 = 66;
+const OUTPUT: u8 = 79;
+const ERROR: u8 = 69;
+const END: u8 = 46;
+// Recorded error reasons.
+const ROW_LIMIT: u64 = 1;
+const ATTRIBUTE_ROW_LIMIT: u64 = 2;
+const RELATED_ROW_LIMIT: u64 = 3;
+const DICTIONARY_OVERFLOW: u64 = 4;
+const VALUE_RANGE: u64 = 5;
+const POINT_SHAPE: u64 = 6;
+// The fewest calls the golden must still hold.
+const LEAST_CALLS: u64 = 26;
+const SIGN_BIT: u64 = 9223372036854775808;
+// One more value than a dictionary with u8 keys holds.
+const PAST_BYTE_KEYS: u64 = 257;
+const SMALL_DICTIONARY: u64 = 2;
+const PAST_I64: u64 = 9223372036854775808;
+const PAST_SCALE: u64 = 21;
+// -1.0 as binary64 bits.
+const MINUS_ONE: u64 = 13830554455654793216;
+// The exit status of the first hand-built case that does not hold, past every
+// call of the golden.
+const HAND_BUILT: i32 = 100;
+const HAND_BUILT_CASES: u64 = 7;
+const ZERO_LETTER: u64 = 65;
+const LETTERS: u64 = 26;
+
+fn golden() -> Str {
+    include_str("data/batches.golden")
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The end of the token that starts at `at`.
+fn token_end(in line: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    while end < line.len() && byte_at(in line, end) != SPACE {
+        end = end +% 1;
+    }
+    end
+}
+
+fn number(in line: Slice[u8], inout at: u64) -> u64 {
+    let end = token_end(in line, at);
+    let mut value: u64 = 0;
+    for i in at..end {
+        let byte = byte_at(in line, i);
+        if byte >= ZERO && byte <= NINE {
+            value = value *% DECIMAL +% widen_u64(byte -% ZERO);
+        }
+    }
+    at = end +% 1;
+    value
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+fn hex_bytes(in line: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let end = token_end(in line, at);
+    let mut bytes = ChunkSeq::new[u8]();
+    if byte_at(in line, at) != DASH {
+        let mut i = at;
+        while i +% 1 < end {
+            let high = nibble(byte_at(in line, i));
+            let low = nibble(byte_at(in line, i +% 1));
+            bytes.push((high << NIBBLE_SHIFT) | low);
+            i = i +% 2;
+        }
+    }
+    at = end +% 1;
+    bytes
+}
+
+fn payload_line(in line: Slice[u8]) -> ArrowPayload {
+    let mut at = token_end(in line, 0) +% 1;
+    let kind = number(in line, inout at);
+    let schema_id = hex_bytes(in line, inout at);
+    let record = hex_bytes(in line, inout at);
+    ArrowPayload { schema_id, kind, record }
+}
+
+fn empty_batch() -> BatchArrowRecords {
+    BatchArrowRecords {
+        batch_id: 0,
+        headers: ChunkSeq::new[u8](),
+        payloads: ChunkSeq::new[ArrowPayload](),
+    }
+}
+
+fn config_line(in line: Slice[u8]) -> EncoderConfig {
+    let mut at = token_end(in line, 0) +% 1;
+    let max_rows = number(in line, inout at);
+    let max_dictionary_entries = number(in line, inout at);
+    let plain_ids = number(in line, inout at) != 0;
+    let zstd = number(in line, inout at) != 0;
+    EncoderConfig { max_rows, max_dictionary_entries, plain_ids, zstd }
+}
+
+fn reason_of(reason: Reason) -> u64 {
+    match reason {
+        Reason::TooManyRows => ROW_LIMIT,
+        Reason::TooManyAttributeRows => ATTRIBUTE_ROW_LIMIT,
+        Reason::TooManyRelatedRows => RELATED_ROW_LIMIT,
+        Reason::DictionaryFull => DICTIONARY_OVERFLOW,
+        Reason::ValueRange => VALUE_RANGE,
+        Reason::PointShape => POINT_SHAPE,
+        _ => 0,
+    }
+}
+
+// Whether payload `index` of `batch` is `expected`.
+fn same_payload(inout batch: BatchArrowRecords, index: u64, in expected: ArrowPayload) -> bool {
+    match batch.payloads.try_get_mut(index) {
+        Option::Some(p) =>
+            p.kind == expected.kind
+                && p.schema_id.as_slice().eq(in expected.schema_id.as_slice())
+                && p.record.as_slice().eq(in expected.record.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn same_payloads(inout batch: BatchArrowRecords, inout expected: BatchArrowRecords) -> bool {
+    if batch.payloads.len() != expected.payloads.len() {
+        return false;
+    }
+    for i in 0..expected.payloads.len() {
+        let same = match expected.payloads.try_get_mut(i) {
+            Option::Some(p) => same_payload(inout batch, i, in p),
+            Option::None => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+fn no_batches() -> ChunkSeq[BatchArrowRecords] {
+    ChunkSeq::new[BatchArrowRecords]()
+}
+
+// What one call of the golden expects.
+struct Call {
+    signal: Signal,
+    split: bool,
+    input: BatchArrowRecords,
+    // The expected batches, and for each whether its payloads are the input's.
+    batches: ChunkSeq[BatchArrowRecords],
+    same: ChunkSeq[u64],
+    error: u64,
+}
+
+fn call(signal: u8, split: bool) -> Call {
+    let signal = if signal == TRACES {
+        Signal::Traces
+    } else if signal == METRICS {
+        Signal::Metrics
+    } else {
+        Signal::Logs
+    };
+    Call {
+        signal,
+        split,
+        input: empty_batch(),
+        batches: ChunkSeq::new[BatchArrowRecords](),
+        same: ChunkSeq::new[u64](),
+        error: 0,
+    }
+}
+
+// An absent unit as an empty one, and a zero threshold as a negative zero,
+// both of which are written as null.
+fn respell(inout d.{exp_histograms, numbers}: Decoded) {
+    for i in 0..d.numbers.len() {
+        if let Option::Some(mut n) = d.numbers.try_get(i) {
+            if n.metric.unit.len == ABSENT {
+                n.metric.unit = Text { start: 0, len: 0 };
+                let _ = d.numbers.try_set(i, n);
+            }
+        }
+    }
+    for i in 0..d.exp_histograms.len() {
+        if let Option::Some(mut h) = d.exp_histograms.try_get(i) {
+            if h.zero_threshold == 0 {
+                h.zero_threshold = SIGN_BIT;
+                let _ = d.exp_histograms.try_set(i, h);
+            }
+        }
+    }
+}
+
+// Whether the encoder makes of the input's telemetry what `c` expects.
+fn holds(
+    inout decoder: Decoder,
+    inout under: Encoder,
+    inout c.{batches, error, input, same, signal, split}: Call,
+) -> bool {
+    let mut decoded = match decode(inout decoder, in c.input) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return false,
+    };
+    respell(inout decoded);
+    let mut made = no_batches();
+    let error = if c.split {
+        encode_split(inout under, c.signal, in decoded, inout made)
+    } else {
+        encode(inout under, c.signal, in decoded, inout made)
+    };
+    if c.error != 0 {
+        return reason_of(error.reason) == c.error && made.is_empty();
+    }
+    if let Reason::Encoded = error.reason {} else {
+        return false;
+    }
+    if made.len() != c.batches.len() {
+        return false;
+    }
+    for i in 0..made.len() {
+        let same = c.same.try_get(i).unwrap_or(0) != 0;
+        let good = match made.try_get_mut(i) {
+            Option::Some(batch) => match c.batches.try_get_mut(i) {
+                Option::Some(expected) => batch.batch_id == expected.batch_id && if same {
+                    same_payloads(inout batch, inout c.input)
+                } else {
+                    same_payloads(inout batch, inout expected)
+                },
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !good {
+            return false;
+        }
+    }
+    true
+}
+
+fn expected_batch(in line: Slice[u8], inout c.{batches, same}: Call) {
+    let mut at = token_end(in line, 0) +% 1;
+    let mut batch = empty_batch();
+    batch.batch_id = wrapping_i64(number(in line, inout at));
+    c.batches.push(sink batch);
+    c.same.push(number(in line, inout at));
+}
+
+fn expected_payload(in line: Slice[u8], inout c: Call) {
+    let last = c.batches.len() -% 1;
+    if let Option::Some(batch) = c.batches.try_get_mut(last) {
+        batch.payloads.push(payload_line(in line));
+    }
+}
+
+// ------------------------------------------------------------------ hand-built
+
+// A batch with one resource and one scope and nothing in them.
+fn bare() -> Decoded {
+    let mut d = empty_decoded(0);
+    d.resources.push(
+        Resource { schema_url: no_text(), dropped_attributes: 0, attributes: no_group() },
+    );
+    d.scopes.push(
+        Scope {
+            name: no_text(),
+            version: no_text(),
+            schema_url: no_text(),
+            dropped_attributes: 0,
+            attributes: no_group(),
+        },
+    );
+    d
+}
+
+// Two bytes of text that no other `number` has.
+fn name(inout d.{text}: Decoded, number: u64) -> Text {
+    let start = d.text.len();
+    d.text.push(wrapping_u8(ZERO_LETTER +% (number / LETTERS)));
+    d.text.push(wrapping_u8(ZERO_LETTER +% (number % LETTERS)));
+    Text { start, len: 2 }
+}
+
+fn add_log(inout d.{logs}: Decoded, time: u64, severity: Text) {
+    d.logs.push(
+        Log {
+            resource: 0,
+            scope: 0,
+            time_unix_ns: Option::Some(time),
+            observed_time_unix_ns: Option::None,
+            trace_id: no_text(),
+            span_id: no_text(),
+            severity_number: Option::None,
+            severity_text: severity,
+            body: Option::None,
+            attributes: no_group(),
+            dropped_attributes: 0,
+            flags: Option::None,
+            event_name: no_text(),
+        },
+    );
+}
+
+fn add_point(inout d.{exp_histograms}: Decoded, scale: u64, count: u64, zero_threshold: u64) {
+    d.exp_histograms.push(
+        ExpHistogram {
+            metric: Metric {
+                row: 0,
+                name: no_text(),
+                unit: no_text(),
+                description: no_text(),
+                temporality: Option::None,
+                resource: 0,
+                scope: 0,
+            },
+            start_unix_ns: Option::None,
+            time_unix_ns: 1,
+            count,
+            sum: Option::None,
+            scale,
+            zero_count: 0,
+            zero_threshold,
+            positive: Buckets { offset: 0, counts: no_group() },
+            negative: Buckets { offset: 0, counts: no_group() },
+            min: Option::None,
+            max: Option::None,
+            flags: Option::None,
+            attributes: no_group(),
+            exemplars: no_group(),
+        },
+    );
+}
+
+// Whether a new encoder refuses the signal of `d` for `reason`, naming `what`,
+// and takes no batch id.
+fn refused(config: EncoderConfig, signal: Signal, in d: Decoded, reason: u64, what: Str) -> bool {
+    let mut under = encoder(config);
+    let mut made = no_batches();
+    let error = encode(inout under, signal, in d, inout made);
+    reason_of(error.reason) == reason
+        && field_name(error.what).as_bytes().eq(in what.as_bytes())
+        && made.is_empty()
+        && under.next_batch_id() == 0
+}
+
+// `logs` records, each with its own severity text.
+fn severities(logs: u64) -> Decoded {
+    let mut d = bare();
+    for i in 0..logs {
+        let severity = name(inout d, i);
+        add_log(inout d, 1, severity);
+    }
+    d
+}
+
+fn small_dictionary() -> EncoderConfig {
+    let mut config = default_config();
+    config.max_dictionary_entries = SMALL_DICTIONARY;
+    config
+}
+
+// A split that fails after writing batches adds none and starts the streams
+// again.
+fn split_gives_up() -> bool {
+    let mut d = severities(SMALL_DICTIONARY +% 1);
+    // The last record cannot fit even on its own: it has more keys than the
+    // dictionary takes.
+    let first = d.attributes.len();
+    for i in 0..SMALL_DICTIONARY +% 1 {
+        let key = name(inout d, i);
+        d.attributes.push(Attribute { key, value: d.nodes.len() });
+    }
+    if let Option::Some(mut last) = d.logs.try_get(SMALL_DICTIONARY) {
+        last.attributes = Group { first, count: SMALL_DICTIONARY +% 1 };
+        let _ = d.logs.try_set(SMALL_DICTIONARY, last);
+    }
+    let mut under = encoder(small_dictionary());
+    let mut made = no_batches();
+    let error = encode_split(inout under, Signal::Logs, in d, inout made);
+    reason_of(error.reason) == DICTIONARY_OVERFLOW
+        && made.is_empty()
+        && under.resets() == 1
+        && under.next_batch_id() == 2
+}
+
+fn hand_built(case: u64) -> bool {
+    let config = default_config();
+    if case == 0 {
+        let d = severities(PAST_BYTE_KEYS);
+        refused(config, Signal::Logs, in d, DICTIONARY_OVERFLOW, "severity_text")
+    } else if case == 1 {
+        let d = severities(SMALL_DICTIONARY +% 1);
+        refused(small_dictionary(), Signal::Logs, in d, DICTIONARY_OVERFLOW, "severity_text")
+    } else if case == 2 {
+        let mut d = bare();
+        add_log(inout d, PAST_I64, no_text());
+        refused(config, Signal::Logs, in d, VALUE_RANGE, "time_unix_nano")
+    } else if case == 3 {
+        let mut d = bare();
+        add_point(inout d, PAST_SCALE, 0, 0);
+        refused(config, Signal::Metrics, in d, POINT_SHAPE, "scale")
+    } else if case == 4 {
+        let mut d = bare();
+        add_point(inout d, 0, 1, 0);
+        refused(config, Signal::Metrics, in d, POINT_SHAPE, "count")
+    } else if case == 5 {
+        let mut d = bare();
+        add_point(inout d, 0, 0, MINUS_ONE);
+        refused(config, Signal::Metrics, in d, POINT_SHAPE, "zero_threshold")
+    } else {
+        split_gives_up()
+    }
+}
+
+// Exit status 0 when every call of the golden holds, else the number of the
+// first that does not.
+pub fn main() -> i32 {
+    let text = golden().as_bytes();
+    let mut config = EncoderConfig {
+        max_rows: 0,
+        max_dictionary_entries: 0,
+        plain_ids: false,
+        zstd: false,
+    };
+    let mut decoder = decoder_new(default_limits());
+    let mut under = encoder(config);
+    let mut current = call(TRACES, false);
+    let mut calls: u64 = 0;
+    let mut start: u64 = 0;
+    for at in 0..text.len() {
+        if byte_at(in text, at) != LINE_FEED {
+            continue;
+        }
+        let line = text[start..at];
+        start = at +% 1;
+        let mark = byte_at(in line, 0);
+        if mark == CONFIG {
+            config = config_line(in line);
+            decoder = decoder_new(default_limits());
+            under = encoder(config);
+        } else if mark == TRACES || mark == METRICS || mark == LOGS {
+            let mut from: u64 = 2;
+            current = call(mark, number(in line, inout from) != 0);
+        } else if mark == INPUT {
+            current.input.payloads.push(payload_line(in line));
+        } else if mark == BATCH {
+            expected_batch(in line, inout current);
+        } else if mark == OUTPUT {
+            expected_payload(in line, inout current);
+        } else if mark == ERROR {
+            let mut from: u64 = 2;
+            current.error = number(in line, inout from);
+        } else if mark == END {
+            calls = calls +% 1;
+            if !holds(inout decoder, inout under, inout current) {
+                return wrapping_i32(calls);
+            }
+        }
+    }
+    if calls < LEAST_CALLS {
+        return -1;
+    }
+    for case in 0..HAND_BUILT_CASES {
+        if !hand_built(case) {
+            return HAND_BUILT +% wrapping_i32(case);
+        }
+    }
+    0
+}

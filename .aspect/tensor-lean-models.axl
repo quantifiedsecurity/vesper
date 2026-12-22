@@ -1,0 +1,72 @@
+"""Check the Lean model of the Tensor K/V pool.
+
+lean/TensorKv.lean models paged K/V block conservation and grouped-query attention index bounds.
+This task audits the source as text (model identity, every theorem declared and its axioms
+printed, no proof escape hatch), compiles it, which kernel-checks every proof, and audits the
+`#print axioms` report. The theorems are about the model, not about `@vesper/tensor`; the
+tensor-model tests compare the package's pool with a transliteration of the model's `step`.
+Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "compile_model", "find_lean", "strip_comments")
+load("./lib/process.axl", "scratch_dir")
+
+_MODEL = "TensorKv"
+_MODEL_ID = "vesper.tensor.kv-model/1"
+_THEOREMS = [
+    "step_conserves",
+    "run_conserves",
+    "step_wf",
+    "run_wf",
+    "rollback_guard_holds",
+    "release_frees_all",
+    "begin_refused_unchanged",
+    "stream_completion_conserves_kv_pages",
+    "gqa_kv_head_index_in_bounds",
+    "gqa_flat_index_in_bounds",
+    "page_index_in_bounds",
+]
+_AXIOM_PRINT = "\n#print axioms "
+_UNCHECKED = ["partial ", "unsafe ", "@[implemented_by", "@[extern"]
+
+def _audit(path: str, source: str) -> list:
+    errors = []
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in source:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != len(_THEOREMS):
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, len(_THEOREMS)))
+    for name in _THEOREMS:
+        if ("theorem %s " % name) not in source:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if ("#print axioms %s.%s\n" % (_MODEL, name)) not in source:
+            errors.append("%s: axioms of %s not printed" % (path, name))
+    code = strip_comments(source)
+    for word in _UNCHECKED:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+    audit_code(path, source, errors)
+    return errors
+
+def _check_tensor_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    path = "%s/%s.lean" % (lean_dir, _MODEL)
+    errors = _audit(path, ctx.std.fs.read_to_string(path))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Tensor Lean source audit passed\n")
+    lean = find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-tensor-lean-")
+    compile_model(ctx, lean, lean_dir, out, _MODEL, len(_THEOREMS))
+    ctx.std.io.stdout.write("Tensor Lean model kernel-checked with standard axioms only\n")
+    return 0
+
+check_tensor_lean_models = task(
+    kind = "check-tensor-lean-models",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of the Tensor K/V pool",
+    implementation = _check_tensor_lean_models,
+)

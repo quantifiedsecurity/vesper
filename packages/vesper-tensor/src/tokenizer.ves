@@ -32,30 +32,34 @@ use self::error::{
     TensorError,
 };
 use self::gguf::{Strings, strings};
-use self::llama::{DECODE_BYTE, DECODE_PIECE, check_tokenizer, decode_piece, llama_failure};
+use self::llama::{
+    DECODE_AT,
+    DECODE_BYTE,
+    DECODE_LEN,
+    DECODE_PIECE,
+    DECODE_WORDS,
+    ENTRY_AT,
+    ENTRY_LEN,
+    ENTRY_SCORE,
+    check_tokenizer,
+    decode_piece,
+    entry_word,
+    llama_failure,
+};
+use self::model::MAX_VOCAB;
 use self::num::u64_zero;
-use self::tokens::{build_table, encode, encode_workspace_words, lookup};
+use self::tokens::{BYTE_PIECE_BYTES, EXTRA_TOKENS, build_table, encode, lookup, work_words};
 
 pub const BOS: u32 = 1;
 pub const EOS: u32 = 2;
 // The largest prompt `encode` accepts.
 pub const MAX_PROMPT_BYTES: u64 = 1048576;
-const MAX_VOCAB: u64 = 1048576;
-// `check_tokenizer`'s output: the maximum token length, then each piece's
-// score bits, offset and length.
-const HEADER_WORDS: u64 = 1;
-const ENTRY_WORDS: u64 = 3;
-// Output tokens beyond one per prompt byte: BOS, the dummy prefix and EOS.
-const EXTRA_TOKENS: u64 = 3;
 // The merge key holds two adjacent pieces, and at least a `<0xHH>` piece.
 const KEY_PIECES: u64 = 2;
-const MIN_KEY_BYTES: u64 = 6;
 // Hash-table slots per piece, so that at most half the slots fill, and the
 // smallest table.
 const TABLE_SLOTS_PER_PIECE: u64 = 2;
 const MIN_TABLE_SLOTS: u64 = 2;
-// The words `decode_piece` writes.
-const DECODE_WORDS: u64 = 3;
 
 // A vocabulary: the pieces and their scores, by token id.
 pub struct Tokenizer {
@@ -78,7 +82,7 @@ pub fn new_tokenizer(
 pub fn tokenizer_from_llama2c(in bytes: Slice[u8], vocab: u64) -> Tokenizer
     eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let entries = if vocab < MAX_VOCAB { vocab } else { MAX_VOCAB };
-    let words = HEADER_WORDS + ENTRY_WORDS * entries;
+    let words = entry_word(entries, 0);
     let mut got = ChunkSeq::with_capacity[u64](words);
     got.resize(words, 0);
     let code = check_tokenizer(in bytes, vocab, inout got[0..words]);
@@ -88,10 +92,10 @@ pub fn tokenizer_from_llama2c(in bytes: Slice[u8], vocab: u64) -> Tokenizer
     let mut pieces = strings();
     let mut scores = ChunkSeq::with_capacity[f32](entries);
     for i in u64_zero()..entries {
-        let entry = HEADER_WORDS + ENTRY_WORDS * i;
-        scores.push(from_bits_f32(wrapping_u32(got[entry])));
-        let at = got[entry + 1];
-        let len = got[entry + 2];
+        let entry = entry_word(i, 0);
+        scores.push(from_bits_f32(wrapping_u32(got[entry + ENTRY_SCORE])));
+        let at = got[entry + ENTRY_AT];
+        let len = got[entry + ENTRY_LEN];
         pieces.add(in bytes[at..at + len]);
     }
     Tokenizer { pieces, scores, max_token_length: got[0] }
@@ -137,10 +141,10 @@ impl Tokenizer {
         got.resize(DECODE_WORDS, 0);
         let kind = decode_piece(in piece.as_slice(), previous == BOS, inout got[0..DECODE_WORDS]);
         if kind == DECODE_PIECE {
-            let from = got[1];
-            r#out.extend(in piece[from..from + got[2]]);
+            let from = got[(DECODE_AT)];
+            r#out.extend(in piece[from..from + got[(DECODE_LEN)]]);
         } else if kind == DECODE_BYTE {
-            r#out.push(wrapping_u8(got[1]));
+            r#out.push(wrapping_u8(got[(DECODE_AT)]));
         }
     }
 
@@ -194,10 +198,10 @@ pub fn encoder(in tokenizer: Tokenizer) -> Encoder eff [Fail[ArithOverflow], Fai
     let mut table = ChunkSeq::with_capacity[u32](slots);
     table.resize(slots, 0);
     build_table(in bytes.as_slice(), in offsets.as_slice(), inout table[0..slots]);
-    let key_len = if KEY_PIECES * longest > MIN_KEY_BYTES {
+    let key_len = if KEY_PIECES * longest > BYTE_PIECE_BYTES {
         KEY_PIECES * longest
     } else {
-        MIN_KEY_BYTES
+        BYTE_PIECE_BYTES
     };
     let mut key = ChunkSeq::with_capacity[u8](key_len);
     key.resize(key_len, 0);
@@ -240,7 +244,7 @@ impl Encoder {
         let capacity = len + EXTRA_TOKENS;
         let mut r#out = ChunkSeq::with_capacity[u32](capacity);
         r#out.resize(capacity, 0);
-        let words = encode_workspace_words(len);
+        let words = work_words(len);
         // Every work word is written before it is read, so the buffer only
         // grows.
         if self.work.len() < words {

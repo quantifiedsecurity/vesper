@@ -560,6 +560,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "standalone package tests in packages/vesper-asm",
     ),
     (
+        "vesper-beacon",
+        "@vesper/beacon, replayed by tests/executable/beacon-core through `aspect ci goldens`",
+    ),
+    (
+        "vesper-beacon-arrow",
+        "@vesper/beacon-arrow and its packages, replayed by tests/executable/beacon-* through `aspect ci goldens`",
+    ),
+    (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
     ),
@@ -1014,8 +1022,20 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
+        "vesper-simd",
+        "@vesper/simd, the Baseline128 delimiter-count/XOR scanner (its vector scan, machine code and objects) and the portable u8 vector profile: run by tests/executable/simd",
+    ),
+    (
+        "vesper-simd-host",
+        "@vesper/simd-host, the loaded Baseline128 scanner and the SVE and RVV 1.0 operations on the running CPU: the scanner is run by tests/executable/simd, the operations under QEMU by tests/executable/simd-scalable (`aspect ci test-scalable-vectors`)",
+    ),
+    (
+        "vesper-simd-native",
+        "@vesper/simd-native, the command that writes the scanner's objects for `aspect acceptance test-simd-*`; built by the Stage 2 seed in `aspect ci qualify-cranelift-replacements`",
+    ),
+    (
         "vesper-tool-simd",
-        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of crates/vesper-simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of @vesper/simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-tee",
@@ -1272,6 +1292,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-mapfile",
         "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-gpu-compute",
+        "@vesper/gpu-compute, the Vulkan compute runtime, Tensor decoder drivers and GPU broadphase of Vesper GPU Compute, run on a device by tests/gpu/compute in aspect ci validate-gpu (no Stage 2 object: nothing links it yet)",
     ),
     (
         "vesper-tensor",

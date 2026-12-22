@@ -1,0 +1,125 @@
+// The protobuf of `BatchArrowRecords`, to and from the model the encoder and
+// the decoder share.
+use @vesper/beacon-arrow::proto::{
+    batch_headers_into,
+    batch_headers_len,
+    batch_id_into,
+    batch_id_len,
+    payload_entry_into,
+    payload_entry_len,
+};
+use @vesper/beacon-arrow::{otap_pb_scan_batch, otap_pb_scan_payload};
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords};
+
+const SCANNED: u64 = 0;
+const INITIAL_SLOTS: u64 = 16;
+const RANGE_WORDS: u64 = 2;
+
+// Append the protobuf of `batch` to `dst`.
+pub fn batch_write(in batch: BatchArrowRecords, inout dst: ChunkSeq[u8]) {
+    let mut total = batch_id_len(batch.batch_id) +% batch_headers_len(batch.headers.len());
+    for i in 0..batch.payloads.len() {
+        match batch.payloads.try_get(i) {
+            Option::Some(p) => {
+                total = total
+                    +% payload_entry_len(p.schema_id.len(), wrapping_i64(p.kind), p.record.len());
+            },
+            Option::None => {},
+        }
+    }
+    let start = dst.len();
+    dst.resize(start +% total, 0);
+    let mut at = start;
+    at = at +% batch_id_into(batch.batch_id, inout dst.as_slice_mut()[at..start +% total]);
+    for i in 0..batch.payloads.len() {
+        match batch.payloads.try_get(i) {
+            Option::Some(p) => {
+                at = at
+                    +% payload_entry_into(
+                        in p.schema_id.as_slice(),
+                        wrapping_i64(p.kind),
+                        in p.record.as_slice(),
+                        inout dst.as_slice_mut()[at..start +% total],
+                    );
+            },
+            Option::None => {},
+        }
+    }
+    let _ = batch_headers_into(
+        in batch.headers.as_slice(),
+        inout dst.as_slice_mut()[at..start +% total],
+    );
+}
+
+// Read one message into `batch`, which starts empty. `false` is malformed
+// protobuf or more than `max_payloads` payloads.
+pub fn batch_read(in bytes: Slice[u8], max_payloads: u64, inout batch: BatchArrowRecords) -> bool {
+    let mut ranges = ChunkSeq::new[u64]();
+    ranges.resize(INITIAL_SLOTS *% RANGE_WORDS, 0);
+    let mut id: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut count: u64 = 0;
+    if otap_pb_scan_batch(
+        in bytes,
+        inout id,
+        inout start,
+        inout end,
+        inout ranges.as_slice_mut(),
+        inout count,
+    )
+        != SCANNED
+    {
+        return false;
+    }
+    if count > max_payloads {
+        return false;
+    }
+    batch.batch_id = wrapping_i64(id);
+    batch.headers.extend(in bytes[start..end]);
+    if count > INITIAL_SLOTS {
+        ranges.resize(count *% RANGE_WORDS, 0);
+        if otap_pb_scan_batch(
+            in bytes,
+            inout id,
+            inout start,
+            inout end,
+            inout ranges.as_slice_mut(),
+            inout count,
+        )
+            != SCANNED
+        {
+            return false;
+        }
+    }
+    for i in 0..count {
+        let first = ranges.try_get(i *% RANGE_WORDS).unwrap_or(0);
+        let last = ranges.try_get(i *% RANGE_WORDS +% 1).unwrap_or(0);
+        let mut name_start: u64 = 0;
+        let mut name_end: u64 = 0;
+        let mut kind: u64 = 0;
+        let mut data: u64 = 0;
+        let mut stop: u64 = 0;
+        if otap_pb_scan_payload(
+            in bytes[first..last],
+            inout name_start,
+            inout name_end,
+            inout kind,
+            inout data,
+            inout stop,
+        )
+            != SCANNED
+        {
+            return false;
+        }
+        let mut payload = ArrowPayload {
+            schema_id: ChunkSeq::new[u8](),
+            kind: widen_u64(wrapping_u32(kind)),
+            record: ChunkSeq::new[u8](),
+        };
+        payload.schema_id.extend(in bytes[first +% name_start..first +% name_end]);
+        payload.record.extend(in bytes[first +% data..first +% stop]);
+        batch.payloads.push(sink payload);
+    }
+    true
+}

@@ -1,0 +1,435 @@
+// The OTAP producer: a decoded batch as `BatchArrowRecords`.
+//
+// Each payload type has one Arrow IPC stream that lasts as long as the
+// encoder, under its own schema id, so a dictionary only sends the values it
+// gains. A batch that does not fit leaves the streams as they were. A failed
+// write drops every stream, and the next batch starts new ones. Use one
+// encoder for each signal's gRPC stream.
+use @vesper/beacon-arrow-ipc::{Writer, writer_new, writer_rows};
+use @vesper/beacon-arrow-ipc::plan::Payload;
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords, Decoded};
+use self::plan::{
+    DICTIONARY_COLUMNS,
+    EncodeError,
+    ErrorField,
+    MAX_BATCH_ROWS,
+    Plan,
+    Plans,
+    Reason,
+    column_field,
+    failure,
+    no_error,
+    no_plans,
+    plan_logs,
+    plan_metrics,
+    plan_traces,
+};
+use self::points::{Point, points};
+use self::sheet::overflowing_column;
+
+const DEFAULT_MAX_ROWS: u64 = 4096;
+const DEFAULT_DICTIONARY_ENTRIES: u64 = 4096;
+// Largest IPC message body the writer emits.
+const MAX_BODY_BYTES: u64 = 64 << 20;
+// Most bytes one cell adds to a message body besides a value of varying size.
+const BYTES_PER_CELL: u64 = 16;
+const LAST_BATCH_ID: i64 = 9223372036854775807;
+const DECIMAL: u64 = 10;
+const ZERO_DIGIT: u8 = 48;
+const SEPARATOR: u8 = 58;
+
+pub copy struct EncoderConfig {
+    // Spans, metric rows or log records of one batch.
+    pub max_rows: u64,
+    // Entries of a dictionary column before its stream starts again.
+    pub max_dictionary_entries: u64,
+    // Id columns as they are instead of delta encoded.
+    pub plain_ids: bool,
+    // Arrow IPC zstd buffer compression.
+    pub zstd: bool,
+}
+
+pub fn default_config() -> EncoderConfig {
+    EncoderConfig {
+        max_rows: DEFAULT_MAX_ROWS,
+        max_dictionary_entries: DEFAULT_DICTIONARY_ENTRIES,
+        plain_ids: false,
+        zstd: false,
+    }
+}
+
+pub copy enum Signal {
+    Traces,
+    Metrics,
+    Logs,
+}
+
+struct TxStream {
+    payload: u64,
+    // The number in the schema id, and the writer generation it names.
+    schema: u64,
+    generation: u64,
+    writer: Writer,
+}
+
+pub struct Encoder {
+    config: EncoderConfig,
+    next_batch_id: i64,
+    next_schema: u64,
+    resets: u64,
+    streams: ChunkSeq[TxStream],
+}
+
+pub fn encoder(config: EncoderConfig) -> Encoder {
+    Encoder {
+        config,
+        next_batch_id: 0,
+        next_schema: 0,
+        resets: 0,
+        streams: ChunkSeq::new[TxStream](),
+    }
+}
+
+fn prefix(payload: u64) -> Str {
+    match payload {
+        Payload::ResourceAttrs => "resource_attrs",
+        Payload::ScopeAttrs => "scope_attrs",
+        Payload::Metrics => "metrics",
+        Payload::Numbers => "number_dps",
+        Payload::Histograms => "histogram_dps",
+        Payload::ExpHistograms => "exp_histogram_dps",
+        Payload::NumberAttrs => "number_dp_attrs",
+        Payload::HistogramAttrs => "histogram_dp_attrs",
+        Payload::ExpHistogramAttrs => "exp_histogram_dp_attrs",
+        Payload::NumberExemplars => "number_dp_exemplars",
+        Payload::HistogramExemplars => "histogram_dp_exemplars",
+        Payload::ExpHistogramExemplars => "exp_histogram_dp_exemplars",
+        Payload::NumberExemplarAttrs => "number_dp_exemplar_attrs",
+        Payload::HistogramExemplarAttrs => "histogram_dp_exemplar_attrs",
+        Payload::ExpHistogramExemplarAttrs => "exp_histogram_dp_exemplar_attrs",
+        Payload::Logs => "logs",
+        Payload::LogAttrs => "log_attrs",
+        Payload::Spans => "spans",
+        Payload::SpanAttrs => "span_attrs",
+        Payload::Events => "span_events",
+        Payload::Links => "span_links",
+        Payload::EventAttrs => "span_event_attrs",
+        _ => "span_link_attrs",
+    }
+}
+
+fn schema_id(payload: u64, number: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in prefix(payload).as_bytes());
+    dst.push(SEPARATOR);
+    // The digits, least significant first, then turned around.
+    let start = dst.len();
+    let mut rest = number;
+    loop {
+        dst.push(ZERO_DIGIT +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut low = start;
+    let mut high = dst.len() -% 1;
+    while low < high {
+        let first = dst.try_get(low).unwrap_or(ZERO_DIGIT);
+        let _ = dst.try_set(low, dst.try_get(high).unwrap_or(ZERO_DIGIT));
+        let _ = dst.try_set(high, first);
+        low = low +% 1;
+        high = high -% 1;
+    }
+    dst
+}
+
+fn main_payload(payload: u64) -> bool {
+    payload == Payload::Spans || payload == Payload::Metrics || payload == Payload::Logs
+}
+
+fn related_payload(payload: u64) -> bool {
+    payload == Payload::Events
+        || payload == Payload::Links
+        || payload == Payload::Numbers
+        || payload == Payload::Histograms
+        || payload == Payload::ExpHistograms
+        || payload == Payload::NumberExemplars
+        || payload == Payload::HistogramExemplars
+        || payload == Payload::ExpHistogramExemplars
+}
+
+// Row limit, body size and dictionary sizes of one payload.
+fn check_plan(config: EncoderConfig, in plan: Plan) -> EncodeError {
+    let main_limit = if config.max_rows < MAX_BATCH_ROWS {
+        config.max_rows
+    } else {
+        MAX_BATCH_ROWS
+    };
+    let limit = if main_payload(plan.payload) {
+        main_limit
+    } else {
+        MAX_BATCH_ROWS
+    };
+    if plan.rows > limit {
+        let reason = if main_payload(plan.payload) {
+            Reason::TooManyRows
+        } else if related_payload(plan.payload) {
+            Reason::TooManyRelatedRows
+        } else {
+            Reason::TooManyAttributeRows
+        };
+        return failure(reason, plan.payload, ErrorField::FaultNone);
+    }
+    if plan.cells.lengths.len() *% BYTES_PER_CELL +% plan.cells.variable > MAX_BODY_BYTES {
+        return failure(Reason::BodyTooLarge, plan.payload, ErrorField::FaultNone);
+    }
+    match overflowing_column(in plan.cells, DICTIONARY_COLUMNS, config.max_dictionary_entries) {
+        Option::Some(column) => failure(Reason::DictionaryFull, plan.payload, column_field(column)),
+        Option::None => no_error(),
+    }
+}
+
+fn check(config: EncoderConfig, inout plans: Plans) -> EncodeError {
+    if let Reason::Encoded = plans.fault.reason {} else {
+        return plans.fault;
+    }
+    for i in 0..plans.list.len() {
+        if let Option::Some(plan) = plans.list.try_get_mut(i) {
+            let error = check_plan(config, in plan);
+            if let Reason::Encoded = error.reason {} else {
+                return error;
+            }
+        }
+    }
+    no_error()
+}
+
+// Where the stream of `payload` is, opening it if need be.
+fn stream_of(inout e.{next_schema, streams}: Encoder, config: EncoderConfig, payload: u64) -> u64 {
+    for i in 0..e.streams.len() {
+        if let Option::Some(s) = e.streams.try_get_mut(i) {
+            if s.payload == payload {
+                return i;
+            }
+        }
+    }
+    let writer = writer_new(payload, config.plain_ids, config.zstd, config.max_dictionary_entries);
+    let schema = e.next_schema;
+    e.next_schema = schema +% 1;
+    let generation = writer.generation;
+    e.streams.push(sink TxStream { payload, schema, generation, writer });
+    e.streams.len() -% 1
+}
+
+impl Encoder {
+    // Drops every stream; the next batch starts new ones under new schema ids.
+    pub fn reset(inout self.{resets, streams}) {
+        if self.streams.len() > 0 {
+            self.resets = self.resets +% 1;
+        }
+        self.streams.clear();
+    }
+
+    // Streams started again so far.
+    pub fn resets(in self) -> u64 {
+        self.resets
+    }
+
+    // The batch id the next batch takes.
+    pub fn next_batch_id(in self) -> i64 {
+        self.next_batch_id
+    }
+}
+
+// Writes one checked payload onto its stream.
+fn write_plan(
+    inout e.{config, next_schema, resets, streams}: Encoder,
+    in plan: Plan,
+    inout batch.{payloads}: BatchArrowRecords,
+) -> bool {
+    let at = stream_of(inout e, e.config, plan.payload);
+    let next = e.next_schema;
+    let mut restarted = false;
+    match e.streams.try_get_mut(at) {
+        Option::Some(s) => {
+            if !writer_rows(
+                inout s.writer,
+                plan.rows,
+                in plan.cells.lengths.as_slice(),
+                in plan.cells.bytes.as_slice(),
+            ) {
+                return false;
+            }
+            // A dictionary that would overflow makes the writer start the
+            // stream again, under a new schema id.
+            if s.writer.generation != s.generation {
+                s.generation = s.writer.generation;
+                s.schema = next;
+                restarted = true;
+            }
+            let mut record = ChunkSeq::new[u8]();
+            record.extend(in s.writer.wire.as_slice());
+            batch.payloads.push(
+                sink ArrowPayload {
+                    schema_id: schema_id(plan.payload, s.schema),
+                    kind: plan.payload,
+                    record,
+                },
+            );
+        },
+        Option::None => return false,
+    }
+    if restarted {
+        e.next_schema = next +% 1;
+        e.resets = e.resets +% 1;
+    }
+    true
+}
+
+fn write(
+    inout e: Encoder,
+    inout plans: Plans,
+    inout batches: ChunkSeq[BatchArrowRecords],
+) -> EncodeError {
+    let mut batch = BatchArrowRecords {
+        batch_id: e.next_batch_id,
+        headers: ChunkSeq::new[u8](),
+        payloads: ChunkSeq::new[ArrowPayload](),
+    };
+    for i in 0..plans.list.len() {
+        if let Option::Some(plan) = plans.list.try_get_mut(i) {
+            if plan.rows == 0 && !plan.always {
+                continue;
+            }
+            if !write_plan(inout e, in plan, inout batch) {
+                e.reset();
+                return failure(Reason::WriteRefused, plan.payload, ErrorField::FaultNone);
+            }
+        }
+    }
+    if e.next_batch_id == LAST_BATCH_ID {
+        e.reset();
+        return failure(Reason::BatchIdsSpent, 0, ErrorField::FaultNone);
+    }
+    e.next_batch_id = e.next_batch_id +% 1;
+    batches.push(sink batch);
+    no_error()
+}
+
+// One batch of `count` rows from `first`: spans, log records or, of `ordered`,
+// data points.
+fn encode_range(
+    inout e: Encoder,
+    signal: Signal,
+    in d: Decoded,
+    in ordered: Slice[Point],
+    first: u64,
+    count: u64,
+    inout batches: ChunkSeq[BatchArrowRecords],
+) -> EncodeError {
+    let mut plans = no_plans();
+    match signal {
+        Signal::Traces => plan_traces(in d, first, count, inout plans),
+        Signal::Metrics => plan_metrics(in d, in ordered, first, count, inout plans),
+        Signal::Logs => plan_logs(in d, first, count, inout plans),
+    }
+    let error = check(e.config, inout plans);
+    if let Reason::Encoded = error.reason {
+        return write(inout e, inout plans, inout batches);
+    }
+    error
+}
+
+// Whether a smaller batch might fit.
+fn capacity(reason: Reason) -> bool {
+    match reason {
+        Reason::TooManyRows
+        | Reason::TooManyAttributeRows
+        | Reason::TooManyRelatedRows
+        | Reason::DictionaryFull
+        | Reason::BodyTooLarge => true,
+        _ => false,
+    }
+}
+
+// Halves the range while a half is too large.
+fn encode_halves(
+    inout e: Encoder,
+    signal: Signal,
+    in d: Decoded,
+    in ordered: Slice[Point],
+    first: u64,
+    count: u64,
+    inout batches: ChunkSeq[BatchArrowRecords],
+) -> EncodeError {
+    let error = encode_range(inout e, signal, in d, in ordered, first, count, inout batches);
+    if count <= 1 || !capacity(error.reason) {
+        return error;
+    }
+    let half = count / 2;
+    let low = encode_halves(inout e, signal, in d, in ordered, first, half, inout batches);
+    if let Reason::Encoded = low.reason {
+        return encode_halves(
+            inout e,
+            signal,
+            in d,
+            in ordered,
+            first +% half,
+            count -% half,
+            inout batches,
+        );
+    }
+    low
+}
+
+fn rows_of(signal: Signal, in d: Decoded, in ordered: Slice[Point]) -> u64 {
+    match signal {
+        Signal::Traces => d.spans.len(),
+        Signal::Metrics => ordered.len(),
+        Signal::Logs => d.logs.len(),
+    }
+}
+
+// The signal's records of `d` as one batch, appended to `batches`. A batch that
+// does not fit is an error and leaves the streams unchanged.
+pub fn encode(
+    inout e: Encoder,
+    signal: Signal,
+    in d: Decoded,
+    inout batches: ChunkSeq[BatchArrowRecords],
+) -> EncodeError {
+    let ordered = points(in d);
+    let count = rows_of(signal, in d, in ordered.as_slice());
+    encode_range(inout e, signal, in d, in ordered.as_slice(), 0, count, inout batches)
+}
+
+// Like `encode`, but as many batches as every row and dictionary limit needs.
+// Fails only if one record does not fit on its own, and then adds no batch.
+pub fn encode_split(
+    inout e: Encoder,
+    signal: Signal,
+    in d: Decoded,
+    inout batches: ChunkSeq[BatchArrowRecords],
+) -> EncodeError {
+    let ordered = points(in d);
+    let count = rows_of(signal, in d, in ordered.as_slice());
+    let before = batches.len();
+    let error = encode_halves(
+        inout e,
+        signal,
+        in d,
+        in ordered.as_slice(),
+        0,
+        count,
+        inout batches,
+    );
+    if let Reason::Encoded = error.reason {} else if batches.len() > before {
+        // The receiver never sees the batches made so far.
+        while batches.len() > before {
+            let _ = batches.pop();
+        }
+        e.reset();
+    }
+    error
+}

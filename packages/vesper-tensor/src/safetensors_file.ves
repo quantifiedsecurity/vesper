@@ -50,6 +50,7 @@ use self::error::{
     SHAPE_SAFETENSORS_VECTOR_MUST_BE_1_D,
     SHAPE_TENSOR_BYTE_LENGTH,
 };
+use self::consts::{BACKSLASH, DECIMAL, DIGIT_0, F32_BYTES, NIBBLE, QUOTE, SPACE};
 use self::gguf::{Strings, strings};
 use self::matrix::{Matrix, WeightFormat, is_fp8, matrix_from_file};
 use self::num::u64_zero;
@@ -84,7 +85,7 @@ use self::safetensors::{
     padded_header_len,
     parse_header_bounds,
 };
-use self::store::sort_pairs;
+use self::store::{MAX_TENSORS, sort_pairs};
 use self::text::{
     JSON_CODE_SHIFT,
     JSON_CONTROL_CHARACTER,
@@ -98,6 +99,7 @@ use self::text::{
     JSON_TAPE_FULL,
     JSON_TRAILING_BYTES,
     JSON_UNPAIRED_SURROGATE,
+    KEY_SLOT_WORDS,
     KIND_ARRAY_CLOSE,
     KIND_ARRAY_OPEN,
     KIND_BITS,
@@ -107,35 +109,23 @@ use self::text::{
     KIND_OBJECT_OPEN,
     KIND_STRING,
     LENGTH_SHIFT,
+    LEVEL_WORDS,
     OFFSET_MASK,
     parse_json,
 };
 
-pub const MAX_TENSORS: u64 = 1048576;
 const METADATA_KEY: Str = "__metadata__";
-const SCALE_SUFFIX: Str = "_scale";
+pub const SCALE_SUFFIX: Str = "_scale";
 const BOUNDS_WORDS: u64 = 4;
-const SCALE_BYTES: u64 = 4;
-// String offsets and lengths are 28-bit fields of a tape word.
 const MAX_JSON_BYTES: u64 = 268435456;
-// Words of the nesting stack: one more than the reader's depth limit of 8.
-const LEVEL_WORDS: u64 = 9;
-const KEY_SLOT_WORDS: u64 = 2;
 // The first tape and key table, sized from the header and grown on request.
 const FIRST_TAPE_BYTES_PER_WORD: u64 = 8;
 const FIRST_KEY_BYTES_PER_SLOT: u64 = 16;
 const FIRST_SLACK: u64 = 16;
-// JSON bytes the writer emits.
-const QUOTE: u8 = 34;
-const SPACE: u8 = 32;
-const BACKSLASH: u8 = 92;
 // Bytes below this are control characters, which a string must escape.
 const CONTROL_END: u8 = 32;
 const HEX_DIGITS: Str = "0123456789abcdef";
-const DIGIT_0: u8 = 48;
 const NIBBLE_BITS_U8: u8 = 4;
-const NIBBLE_MASK: u8 = 15;
-const DECIMAL: u64 = 10;
 // Bytes of a `u64` in decimal.
 const DECIMAL_DIGITS: u64 = 20;
 const BYTE_BITS: u64 = 8;
@@ -417,8 +407,8 @@ fn kind_of(in doc: Json, at: u64) -> u64 eff [Fail[RuntimeError]] {
 // The bytes of the string or key word at `at`.
 fn text_of(in doc: Json, at: u64) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let word = doc.tape[at];
-    let start = bit_shr(word, widen_u64(KIND_BITS)) & OFFSET_MASK;
-    let len = bit_shr(word, widen_u64(LENGTH_SHIFT));
+    let start = bit_shr(word, KIND_BITS) & OFFSET_MASK;
+    let len = bit_shr(word, LENGTH_SHIFT);
     let mut s = ChunkSeq::with_capacity[u8](len);
     s.extend(in doc.strs[start..start + len]);
     s
@@ -746,7 +736,7 @@ impl SafeTensors {
         match found {
             Some(i) => match self.extent(i) {
                 Some(e) => {
-                    if dtype_code(e.dtype) != DTYPE_F32 || e.len != SCALE_BYTES {
+                    if dtype_code(e.dtype) != DTYPE_F32 || e.len != F32_BYTES {
                         Fail::raise(TensorError::Unsupported(
                             NOSUP_FP8_SCALE_THAT_IS_NOT_ONE_F32_VALUE,
                             0,
@@ -792,7 +782,6 @@ impl SafeTensors {
     }
 }
 
-const F32_BYTES: u64 = 4;
 const F32_BYTE_BITS: u64 = 8;
 
 // The little-endian bytes of `values`.
@@ -851,7 +840,7 @@ fn put_quoted(inout r#out: ChunkSeq[u8], in s: Slice[u8])
         } else if c < CONTROL_END {
             put_text(inout r#out, "\\u00");
             r#out.push(hex[widen_u64(bit_shr(c, NIBBLE_BITS_U8))]);
-            r#out.push(hex[widen_u64(c & NIBBLE_MASK)]);
+            r#out.push(hex[widen_u64(c & NIBBLE)]);
         } else {
             r#out.push(c);
         }

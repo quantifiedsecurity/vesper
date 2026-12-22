@@ -1,0 +1,382 @@
+// The GPU decoder on the stories260K checkpoint against the CPU decoder of
+// @vesper/tensor and the llama2.c reference text.
+use self::support::{check, open_device, repository_file};
+use @vesper-std/fs::IoError;
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::errors::{
+    LIMIT_KV_PAGES,
+    SHAPE_TOKEN_OUTSIDE_VOCABULARY,
+    UNSUPPORTED_QUANTIZED_WEIGHTS,
+    foreign_error,
+    limit_error,
+    shape_error,
+    unsupported_error,
+};
+use @vesper/gpu-compute::gpu::{Gpu, close_gpu};
+use @vesper/gpu-compute::tensor::{
+    GpuKvCache,
+    GpuModel,
+    GpuSession,
+    begin,
+    forward,
+    free_cache,
+    free_model,
+    generate_greedy_gpu,
+    new_cache,
+    release,
+    upload_model,
+};
+use @vesper/tensor::attention::AttentionMode;
+use @vesper/tensor::error::TensorError;
+use @vesper/tensor::kv::KvFormat;
+use @vesper/tensor::matrix::WeightFormat;
+use @vesper/tensor::model::{Model, model_from_llama2c};
+use @vesper/tensor::ops::argmax;
+use @vesper/tensor::run::{generate_greedy, new_kv_cache};
+use @vesper/tensor::tokenizer::{BOS, tokenizer_from_llama2c};
+
+const MODEL_PATH: Str = "/packages/vesper-tensor/models/stories260K.bin";
+const TOKENIZER_PATH: Str = "/packages/vesper-tensor/models/tok512.bin";
+const REFERENCE_PATH: Str = "/packages/vesper-tensor/models/stories260K-greedy-200.txt";
+const NEWLINE: u8 = 10;
+// Positions of the greedy generation, and the pages they lease.
+const STEPS: u64 = 200;
+const STEP_PAGES: u64 = 13;
+const CACHE_PAGES: u64 = 64;
+// Positions over which the logits are compared, and the largest
+// |gpu - cpu| / (1 + |cpu|) accepted.
+const LOGIT_STEPS: u64 = 40;
+const LOGIT_PAGES: u64 = 8;
+const LOGIT_TOLERANCE: f32 = 0.0001;
+// Two pages hold 32 positions.
+const SMALL_PAGES: u64 = 2;
+const SMALL_POSITIONS: u64 = 32;
+const OUTSIDE_THE_VOCABULARY: u32 = 100000;
+
+fn magnitude(v: f32) -> f32 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn trimmed(in text: Slice[u8]) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut end = text.len();
+    while end > 0 && text[end - 1] <= 32 {
+        end = end - 1;
+    }
+    end
+}
+
+fn same_tokens(in a: Slice[u32], in b: Slice[u32]) -> bool eff [Fail[RuntimeError]] {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn greedy(inout gpu: Gpu, in model: Model, in decoder: GpuModel) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let empty = ChunkSeq::new[u8]();
+    let mut prompt = ChunkSeq::new[u32]();
+    prompt.push(BOS);
+    let mut cache = new_cache(inout gpu, in decoder, CACHE_PAGES);
+    let mut session = begin(inout gpu, inout cache, in decoder);
+    let tokens = generate_greedy_gpu(
+        inout gpu,
+        in decoder,
+        inout cache,
+        inout session,
+        in prompt.as_slice(),
+        STEPS,
+    );
+    // Pages are leased from the top of the range down.
+    let mut failed = check(session.page_count() == STEP_PAGES, "decoder: pages of 200 positions");
+    let top = match session.page(0) {
+        Option::Some(page) => widen_u64(page) == CACHE_PAGES - 1,
+        Option::None => false,
+    };
+    failed = failed +% check(top, "decoder: first page is the last");
+    match release(inout gpu, inout cache, sink session) {
+        Some(_) => {
+            failed = failed +% check(false, "decoder: release");
+        }
+        None => {}
+    }
+    failed = failed +% check(cache.free_pages() == CACHE_PAGES, "decoder: pages returned");
+    failed = failed +% check(cache.live_sessions() == 0, "decoder: no live session");
+    free_cache(inout gpu, sink cache);
+
+    let mut host = new_kv_cache(model.config(), KvFormat::KvF32, 1);
+    let mut host_session = host.begin();
+    let expected = generate_greedy(
+        in model,
+        in empty.as_slice(),
+        inout host,
+        inout host_session,
+        in prompt.as_slice(),
+        STEPS,
+        AttentionMode::AttentionTwoPass,
+    );
+    let _ = host.release(sink host_session);
+    failed = failed
+        +% check(
+            same_tokens(in tokens.as_slice(), in expected.as_slice()),
+            "decoder: tokens match the CPU decoder",
+        );
+
+    let vocabulary = repository_file(TOKENIZER_PATH);
+    let tokenizer = tokenizer_from_llama2c(in vocabulary.as_slice(), model.config().vocab);
+    let text = tokenizer.decode_all(BOS, in tokens.as_slice());
+    let reference = repository_file(REFERENCE_PATH);
+    let want = trimmed(in reference.as_slice());
+    let got = trimmed(in text.as_slice());
+    failed
+        +% check(
+            got == want && text[0..got].eq(in reference[0..got]),
+            "decoder: text matches the llama2.c reference",
+        )
+}
+
+fn logits(inout gpu: Gpu, in model: Model, in decoder: GpuModel) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let empty = ChunkSeq::new[u8]();
+    let mut cache = new_cache(inout gpu, in decoder, LOGIT_PAGES);
+    let mut session = begin(inout gpu, inout cache, in decoder);
+    let mut host = new_kv_cache(model.config(), KvFormat::KvF32, 1);
+    let mut host_session = host.begin();
+    let mut token = BOS;
+    let mut failed: u64 = 0;
+    let mut close = true;
+    for _ in 0..LOGIT_STEPS {
+        model.forward(
+            in empty.as_slice(),
+            inout host,
+            inout host_session,
+            token,
+            AttentionMode::AttentionTwoPass,
+        );
+        forward(inout gpu, in decoder, inout cache, inout session, token);
+        if session.logits.len() != host_session.logits.len() {
+            close = false;
+        } else {
+            for i in 0..session.logits.len() {
+                let expected = host_session.logits[i];
+                let error = magnitude(session.logits[i] - expected) / (1.0 + magnitude(expected));
+                if !(error < LOGIT_TOLERANCE) {
+                    close = false;
+                }
+            }
+        }
+        token = wrapping_u32(argmax(in host_session.logits.as_slice()));
+    }
+    failed = failed +% check(close, "decoder: logits within tolerance of the CPU decoder");
+    let _ = release(inout gpu, inout cache, sink session);
+    let _ = host.release(sink host_session);
+    free_cache(inout gpu, sink cache);
+    failed
+}
+
+// The error of one decode step, or `false` when it succeeded.
+fn refused(
+    inout gpu: Gpu,
+    in decoder: GpuModel,
+    inout cache: GpuKvCache,
+    inout session: GpuSession,
+    token: u32,
+    expected: GpuErr,
+) -> bool eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        forward(inout gpu, in decoder, inout cache, inout session, token);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == expected.kind && e.detail == expected.detail
+    }
+}
+
+// Whether uploading `model` is refused with `expected`.
+fn upload_refused(inout gpu: Gpu, in model: Model, expected: GpuErr) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[TensorError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u8]();
+    handle Fail[GpuErr] in {
+        let decoder = upload_model(inout gpu, in model, in empty.as_slice());
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == expected.kind && e.detail == expected.detail
+    }
+}
+
+fn quantized_refused(inout gpu: Gpu, in model: Model) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[TensorError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u8]();
+    let quantized = model.quantized(in empty.as_slice(), WeightFormat::WeightQ8);
+    upload_refused(inout gpu, in quantized.model, unsupported_error(UNSUPPORTED_QUANTIZED_WEIGHTS))
+}
+
+// Whether `cache` refuses a session for a second upload of `model`.
+fn other_model_refused(inout gpu: Gpu, inout cache: GpuKvCache, in model: Model) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[TensorError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let expected = foreign_error();
+    let empty = ChunkSeq::new[u8]();
+    handle Fail[GpuErr] in {
+        let second = upload_model(inout gpu, in model, in empty.as_slice());
+        let session = begin(inout gpu, inout cache, in second);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == expected.kind && e.detail == expected.detail
+    }
+}
+
+fn refusals(inout gpu: Gpu, in model: Model, in decoder: GpuModel) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut failed = check(
+        quantized_refused(inout gpu, in model),
+        "decoder: quantized weights refused",
+    );
+    let mut a = new_cache(inout gpu, in decoder, SMALL_PAGES);
+    let mut b = new_cache(inout gpu, in decoder, SMALL_PAGES);
+    let session = begin(inout gpu, inout a, in decoder);
+    match release(inout gpu, inout b, sink session) {
+        Some(rejected) => {
+            failed = failed
+                +% check(
+                    rejected.error.kind == foreign_error().kind,
+                    "decoder: foreign session release",
+                );
+            let mut back = rejected.session;
+            failed = failed
+                +% check(
+                    refused(inout gpu, in decoder, inout b, inout back, BOS, foreign_error()),
+                    "decoder: foreign session step",
+                );
+            for _ in 0..SMALL_POSITIONS {
+                forward(inout gpu, in decoder, inout a, inout back, BOS);
+            }
+            failed = failed
+                +% check(
+                    refused(
+                        inout gpu,
+                        in decoder,
+                        inout a,
+                        inout back,
+                        BOS,
+                        limit_error(LIMIT_KV_PAGES),
+                    ),
+                    "decoder: out of pages",
+                );
+            failed = failed
+                +% check(
+                    refused(
+                        inout gpu,
+                        in decoder,
+                        inout a,
+                        inout back,
+                        OUTSIDE_THE_VOCABULARY,
+                        shape_error(SHAPE_TOKEN_OUTSIDE_VOCABULARY),
+                    ),
+                    "decoder: token outside the vocabulary",
+                );
+            let _ = release(inout gpu, inout a, sink back);
+        }
+        None => {
+            failed = failed +% check(false, "decoder: foreign session accepted");
+        }
+    }
+    let dropped = begin(inout gpu, inout a, in decoder);
+    failed = failed +% check(a.live_sessions() == 1, "decoder: a live session is counted");
+    failed = failed
+        +% check(
+            other_model_refused(inout gpu, inout a, in model),
+            "decoder: a cache of another model",
+        );
+    free_cache(inout gpu, sink a);
+    free_cache(inout gpu, sink b);
+    failed
+}
+
+fn run_decoder() -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let bytes = repository_file(MODEL_PATH);
+    let model = model_from_llama2c(in bytes.as_slice());
+    let empty = ChunkSeq::new[u8]();
+    let mut gpu = open_device();
+    let decoder = upload_model(inout gpu, in model, in empty.as_slice());
+    let failed = greedy(inout gpu, in model, in decoder)
+        +% logits(inout gpu, in model, in decoder)
+        +% refusals(inout gpu, in model, in decoder);
+    free_model(inout gpu, sink decoder);
+    failed +% check(close_gpu(sink gpu) == 0, "decoder: every submission was waited for")
+}
+
+pub fn decoder_checks() -> u64 eff [Ffi[Vk], Ffi[LibC], Ffi[TensorHost], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        handle Fail[TensorError] in {
+            handle Fail[GpuErr] in {
+                handle Fail[ArithOverflow] in {
+                    handle Fail[RuntimeError] in {
+                        run_decoder()
+                    } with {
+                        return v => v,
+                        raise(_, _) => check(false, "decoder: runtime error")
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => check(false, "decoder: arithmetic overflow")
+                }
+            } with {
+                return v => v,
+                raise(_, _) => check(false, "decoder: device error")
+            }
+        } with {
+            return v => v,
+            raise(_, _) => check(false, "decoder: tensor error")
+        }
+    } with {
+        return v => v,
+        raise(_, _) => check(false, "decoder: file error")
+    }
+}

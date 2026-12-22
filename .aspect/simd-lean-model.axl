@@ -1,0 +1,275 @@
+"""Check the Lean model of the Baseline128 scanner.
+
+lean/SimdScanner.lean models the scanner's block loop and checked scalar tail
+and proves its result and the bounds of its reads. This task audits the source
+as text, compiles it (which kernel-checks every proof), audits the
+`#print axioms` report, and compares the executable fixture with a scalar
+reference written here, over every remainder size, every delimiter and base
+addresses up to the top of the address space.
+
+The claim is about the algorithm and its bounds. It does not cover instruction
+lowering or machine code; tests/executable/simd and `aspect ci test-simd-*`
+run the compiled scanner against scalar references. Lean comes from
+`VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+
+_MODEL = "SimdScanner"
+_FIXTURE = "/Fixture.lean"
+_MODEL_ID = "vesper.simd.baseline128.algorithm-model/1"
+_CLAIM = "algorithm/bounds model only; not a Cranelift, ISA-lowering or machine-code certificate"
+_AUDITED_THEOREMS = 13
+_AXIOM_PRINT = "\n#print axioms "
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool"]
+_ITEMS = [
+    "theorem scan_correct",
+    "theorem scan_reads_in_slice",
+    "theorem scan_zero_length",
+    "theorem block_tail_decomposition",
+    "theorem reference_block_tail",
+]
+
+_CHUNK_BYTES = 16
+_BYTE_VALUES = 256
+_WORD_MODULUS = 18446744073709551616
+_HEX = "0123456789abcdef"
+
+# A 64-bit linear congruential generator; the high bits are used.
+_LCG_MULTIPLIER = 6364136223846793005
+_LCG_INCREMENT = 1442695040888963407
+_LCG_OUTPUT_SHIFT = 33
+_SEED = 1592590339
+
+_POOL_BYTES = 4096
+_SHORT_MAX_LENGTH = 48
+_START_STEP = 7
+_START_RANGE = 64
+_LOW_BASE = 4096
+_ODD_BASE = 8195
+_HIGH_BASE = 140737488355313
+_ALL_BYTES_BASE = 1048583
+_ALL_BYTES_TAIL = 9
+_PERMUTATION_MULTIPLIER = 167
+_PERMUTATION_OFFSET = 3
+_LARGE_CASES = 6
+_LARGE_BASE = 1073741824
+_LARGE_MIN_LENGTH = 100
+_LARGE_LENGTH_SPAN = 2000
+_LARGE_START_SPAN = 1000
+_LARGE_DELIMITER_AT = 3
+_COMMA = 44
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def audit_scanner_model(path: str, source: str) -> list:
+    """What the model source gets wrong, empty if nothing."""
+    errors = []
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in source:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    if ("\"%s\"" % _CLAIM) not in source:
+        errors.append("%s: missing model claim" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != _AUDITED_THEOREMS:
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, _AUDITED_THEOREMS))
+    for item in _ITEMS:
+        if item not in source:
+            errors.append("%s: missing %s" % (path, item))
+    code = _strip_comments(source)
+    for word in _FORBIDDEN + ["partial ", "unsafe "]:
+        if word in code:
+            errors.append("%s uses %s" % (path, word))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL + ".olean", _MODEL + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (_MODEL, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        if line.endswith(_NO_AXIOMS):
+            audited += 1
+            continue
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != _AUDITED_THEOREMS:
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (_MODEL, audited, _AUDITED_THEOREMS))
+
+def _next_word(state: int) -> int:
+    return (state * _LCG_MULTIPLIER + _LCG_INCREMENT) % _WORD_MODULUS
+
+def _bytes_from(state: int, count: int):
+    values = []
+    for _ in range(count):
+        state = _next_word(state)
+        values.append((state >> _LCG_OUTPUT_SHIFT) % _BYTE_VALUES)
+    return struct(state = state, values = values)
+
+def _below(state: int, bound: int):
+    state = _next_word(state)
+    return struct(state = state, value = (state >> _LCG_OUTPUT_SHIFT) % bound)
+
+def scanner_cases() -> list:
+    """The (base, delimiter, bytes) cases the fixture answers."""
+    pool = _bytes_from(_SEED, _POOL_BYTES)
+    state = pool.state
+    data = pool.values
+    cases = []
+
+    # Every remainder size and three full-block counts, at unaligned bases
+    # including the last bytes of the address space.
+    for length in range(_SHORT_MAX_LENGTH + 1):
+        start = (length * _START_STEP) % _START_RANGE
+        part = data[start:start + length]
+        top = (_WORD_MODULUS - length) % _WORD_MODULUS
+        for base, delimiter in [
+            (_LOW_BASE + start, 0),
+            (_ODD_BASE, _BYTE_VALUES - 1),
+            (top, data[start]),
+            (_HIGH_BASE, _COMMA),
+        ]:
+            cases.append((base, delimiter, part))
+
+    # Every delimiter against a slice that contains every byte value.
+    every = [(b * _PERMUTATION_MULTIPLIER + _PERMUTATION_OFFSET) % _BYTE_VALUES for b in range(_BYTE_VALUES)]
+    every = every + data[:_ALL_BYTES_TAIL]
+    for delimiter in range(_BYTE_VALUES):
+        cases.append((_ALL_BYTES_BASE, delimiter, every))
+
+    for _ in range(_LARGE_CASES):
+        length = _below(state, _LARGE_LENGTH_SPAN)
+        start = _below(length.state, _LARGE_START_SPAN)
+        state = start.state
+        part = data[start.value:start.value + length.value + _LARGE_MIN_LENGTH]
+        cases.append((_LARGE_BASE + start.value, data[start.value + _LARGE_DELIMITER_AT], part))
+    return cases
+
+def scanner_reference(delimiter: int, data: list) -> str:
+    """The line the model must answer for one case."""
+    count = 0
+    xor = 0
+    for byte in data:
+        if byte == delimiter:
+            count += 1
+        xor ^= byte
+    reads = len(data) // _CHUNK_BYTES + len(data) % _CHUNK_BYTES
+    return "%d %d %d true" % (count, xor, reads)
+
+def _render(case: tuple) -> str:
+    base, delimiter, data = case
+    hexed = "".join([_HEX[byte // _CHUNK_BYTES] + _HEX[byte % _CHUNK_BYTES] for byte in data])
+    return "%d %d %s" % (base, delimiter, hexed) if data else "%d %d" % (base, delimiter)
+
+# Run the fixture with `payload` on its standard input; returns its lines.
+def _run_fixture(ctx: TaskContext, lean: str, lean_dir: str, out: str, work: str, payload: str) -> list:
+    child = command(ctx, lean, ["--run", lean_dir + "/" + _MODEL + _FIXTURE], lean_dir, {"LEAN_PATH": out}).stdin("piped").stdout(
+        ctx.std.fs.create(work + "/stdout"),
+    ).stderr(ctx.std.fs.create(work + "/stderr")).spawn()
+    data = bytes(payload)
+    stream = child.stdin()
+    offset = 0
+    for _ in range(len(data)):
+        if offset == len(data):
+            break
+        written = stream.write(data[offset:])
+        if not written:
+            ctx.std.process.exit(1, "Lean fixture stopped accepting input")
+        offset += written
+    stream.close()
+    status = child.wait()
+    output = ctx.std.fs.read_to_string(work + "/stdout")
+    if not status.success:
+        ctx.std.process.exit(exit_code(status), "Lean fixture %s failed\n%s%s" % (_MODEL, output, ctx.std.fs.read_to_string(work + "/stderr")))
+    return output.splitlines()
+
+def _check_simd_lean_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    path = lean_dir + "/" + _MODEL + ".lean"
+    errors = audit_scanner_model(path, ctx.std.fs.read_to_string(path))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Scanner Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-simd-lean-")
+    work = scratch_dir(ctx, "vesper-simd-fixture-")
+    _compile(ctx, lean, lean_dir, out)
+    cases = scanner_cases()
+    got = _run_fixture(ctx, lean, lean_dir, out, work, "".join([_render(case) + "\n" for case in cases]))
+    header = _MODEL_ID + " | " + _CLAIM
+    if not got or got[0] != header:
+        ctx.std.process.exit(1, "Unexpected fixture header for " + _MODEL)
+    if len(got) - 1 != len(cases):
+        ctx.std.process.exit(1, "The scanner fixture answered %d of %d cases" % (len(got) - 1, len(cases)))
+    for case, line in zip(cases, got[1:]):
+        base, delimiter, data = case
+        want = scanner_reference(delimiter, data)
+        if line != want:
+            ctx.std.process.exit(1, "Lean scanner model at base %d, length %d, delimiter %d: %s, expected %s" % (base, len(data), delimiter, line, want))
+    ctx.std.io.stdout.write("scanner model: %d cases agree with the scalar reference\n" % len(cases))
+    return 0
+
+check_simd_lean_model = task(
+    kind = "check-simd-lean-model",
+    group = ["ci"],
+    summary = "Audit, kernel-check and differentially test the Lean model of the SIMD scanner",
+    implementation = _check_simd_lean_model,
+)

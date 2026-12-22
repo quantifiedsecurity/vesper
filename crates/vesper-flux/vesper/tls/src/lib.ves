@@ -8,6 +8,7 @@ pub use @vesper/warp-tls::authenticate::{
 };
 use @vesper/aegis::decode_pem_certificates;
 use @vesper/crypto::{CryptoError, ct_eq, random, wipe, zeros};
+use @vesper/warp-crypto::Cipher;
 use @vesper/warp-tls::authenticate::verified_key;
 use @vesper/warp-tls::schedule::{
     HandshakeKeys,
@@ -17,25 +18,31 @@ use @vesper/warp-tls::schedule::{
     finished,
     handshake,
     public_share,
+    sign_certificate_for,
     verify_certificate,
     verify_finished,
 };
 use @vesper/warp-tls::wire::{
     CERTIFICATE,
+    CERTIFICATE_REQUEST,
     CERTIFICATE_VERIFY,
     ENCRYPTED_EXTENSIONS,
     FINISHED,
+    NO_SIGNATURE,
     RANDOM_LEN,
     SERVER_HELLO,
     SHARE_LEN,
     WireError,
+    certificate_verify,
     finished as finished_message,
+    parse_certificate_request,
     parse_certificate_verify,
     parse_chain,
     parse_finished,
     parse_server_hello,
     stream_client_hello,
 };
+use self::credentials::{Credentials, no_credentials};
 use self::record::{
     ALERT,
     APPLICATION,
@@ -70,6 +77,9 @@ pub copy enum TlsError {
 
 const ACTIVE: u64 = 256;
 const CLOSED: u64 = 257;
+// Added to the message a client waits for once the server has asked for its
+// certificate.
+const REQUESTED: u64 = 512;
 const MESSAGE_HEADER: u64 = 4;
 const MESSAGE_MASK: u64 = 0xffffff;
 const MAX_HANDSHAKE: u64 = 1048576;
@@ -359,6 +369,21 @@ fn post_handshake(
     }
 }
 
+// Send one handshake message in as many records as it needs.
+fn seal_message(inout client.{outgoing, send}: TlsClient, in msg: Slice[u8])
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut at: u64 = 0;
+    while at < msg.len() {
+        let end = if msg.len() -% at < MAX_CONTENT {
+            msg.len()
+        } else {
+            at +% MAX_CONTENT
+        };
+        seal(inout client.send, inout client.outgoing, HANDSHAKE, in msg[at..end]);
+        at = end;
+    }
+}
+
 fn process_message(
     inout client.{
         chain,
@@ -377,6 +402,7 @@ fn process_message(
         reference_name,
         trust
     }: TlsClient,
+    in identity: Credentials,
     in msg: Slice[u8],
     boundary: bool,
 ) eff [Ffi[Crypto], Fail[WireError], Fail[CryptoError], Fail[TlsError]] {
@@ -385,7 +411,20 @@ fn process_message(
         post_handshake(inout client, kind, in msg, boundary);
         return;
     }
-    require(client.phase == kind && client.transcript.len() +% msg.len() <= MAX_HANDSHAKE);
+    let asked = if client.phase >= REQUESTED {
+        REQUESTED
+    } else {
+        0
+    };
+    require(client.transcript.len() +% msg.len() <= MAX_HANDSHAKE);
+    if kind == CERTIFICATE_REQUEST {
+        require(client.phase == CERTIFICATE);
+        parse_certificate_request(in msg, identity.scheme);
+        client.phase = REQUESTED +% CERTIFICATE;
+        client.transcript.extend(in msg);
+        return;
+    }
+    require(client.phase -% asked == kind);
     if kind == SERVER_HELLO {
         require(boundary);
         let share = parse_server_hello(in msg);
@@ -412,7 +451,7 @@ fn process_message(
         } else if !ct_eq(in leaf.as_slice(), in client.host_cert.as_slice()) {
             Fail::raise(TlsError::CertificateMismatch);
         }
-        client.phase = CERTIFICATE_VERIFY;
+        client.phase = asked +% CERTIFICATE_VERIFY;
     } else if kind == CERTIFICATE_VERIFY {
         let cv = parse_certificate_verify(in msg);
         if client.reference_name.len() > 0 {
@@ -439,7 +478,7 @@ fn process_message(
         if !valid {
             Fail::raise(TlsError::SignatureMismatch);
         }
-        client.phase = FINISHED;
+        client.phase = asked +% FINISHED;
     } else {
         require(kind == FINISHED && boundary);
         let received = parse_finished(in msg);
@@ -452,13 +491,31 @@ fn process_message(
             Fail::raise(TlsError::FinishedMismatch);
         }
         client.transcript.extend(in msg);
-        let mac = finished(in client.hs.client.as_slice(), in client.transcript.as_slice());
-        let reply = finished_message(in mac.as_slice());
-        seal(inout client.send, inout client.outgoing, HANDSHAKE, in reply.as_slice());
+        // The application keys cover the transcript up to the server's
+        // Finished, before anything the client proves.
         let mut traffic = application(
             in client.hs.master.as_slice(),
             in client.transcript.as_slice(),
         );
+        if asked == REQUESTED {
+            client.transcript.extend(in identity.certificate.as_slice());
+            seal_message(inout client, in identity.certificate.as_slice());
+            if identity.scheme != NO_SIGNATURE {
+                let signature = sign_certificate_for(
+                    Cipher::Aes128Gcm,
+                    identity.scheme,
+                    false,
+                    in identity.key.as_slice(),
+                    in client.transcript.as_slice(),
+                );
+                let verify = certificate_verify(identity.scheme, in signature.as_slice());
+                client.transcript.extend(in verify.as_slice());
+                seal_message(inout client, in verify.as_slice());
+            }
+        }
+        let mac = finished(in client.hs.client.as_slice(), in client.transcript.as_slice());
+        let reply = finished_message(in mac.as_slice());
+        seal(inout client.send, inout client.outgoing, HANDSHAKE, in reply.as_slice());
         discard_handshake(inout client.hs);
         install(inout client.send, in traffic.client.as_slice());
         install(inout client.recv, in traffic.server.as_slice());
@@ -470,17 +527,22 @@ fn process_message(
     client.transcript.extend(in msg);
 }
 
-fn process_checked(inout client: TlsClient, in msg: Slice[u8], boundary: bool)
-    eff [Ffi[Crypto], Fail[WireError], Fail[TlsError]] {
+fn process_checked(
+    inout client: TlsClient,
+    in identity: Credentials,
+    in msg: Slice[u8],
+    boundary: bool,
+) eff [Ffi[Crypto], Fail[WireError], Fail[TlsError]] {
     handle Fail[CryptoError] in {
-        process_message(inout client, in msg, boundary);
+        process_message(inout client, in identity, in msg, boundary);
     } with {
         return value => value,
         raise(_, _) => Fail::raise(TlsError::CryptoFailure),
     }
 }
 
-fn messages(inout client: TlsClient, in data: Slice[u8]) eff [Ffi[Crypto], Fail[TlsError]] {
+fn messages(inout client: TlsClient, in identity: Credentials, in data: Slice[u8])
+    eff [Ffi[Crypto], Fail[TlsError]] {
     let mut at: u64 = 0;
     while at < data.len() {
         let mut goal = MESSAGE_HEADER;
@@ -505,7 +567,12 @@ fn messages(inout client: TlsClient, in data: Slice[u8]) eff [Ffi[Crypto], Fail[
                 let msg = copy_bytes(in client.pending.as_slice());
                 client.pending.clear();
                 handle Fail[WireError] in {
-                    process_checked(inout client, in msg.as_slice(), at == data.len());
+                    process_checked(
+                        inout client,
+                        in identity,
+                        in msg.as_slice(),
+                        at == data.len(),
+                    );
                 } with {
                     return value => value,
                     raise(_, _) => Fail::raise(TlsError::BadHandshake),
@@ -515,7 +582,7 @@ fn messages(inout client: TlsClient, in data: Slice[u8]) eff [Ffi[Crypto], Fail[
     }
 }
 
-fn process_record(inout client: TlsClient, inout plain: ChunkSeq[u8])
+fn process_record(inout client: TlsClient, in identity: Credentials, inout plain: ChunkSeq[u8])
     eff [Ffi[Crypto], Fail[TlsError]] {
     let mut kind = widen_u64(client.incoming.try_get(0).unwrap_or(0));
     let mut end = client.incoming.len();
@@ -540,7 +607,7 @@ fn process_record(inout client: TlsClient, inout plain: ChunkSeq[u8])
         require(end > HEADER);
         let data = copy_bytes(in client.incoming[(HEADER)..end]);
         client.incoming.clear();
-        messages(inout client, in data.as_slice());
+        messages(inout client, in identity, in data.as_slice());
         return;
     }
     require(client.pending.try_get(0) == Option::None && client.phase == ACTIVE);
@@ -558,7 +625,7 @@ fn process_record(inout client: TlsClient, inout plain: ChunkSeq[u8])
     client.incoming.clear();
 }
 
-fn consume(inout client: TlsClient, in bytes: Slice[u8]) -> ChunkSeq[u8]
+fn consume(inout client: TlsClient, in identity: Credentials, in bytes: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[TlsError]] {
     let mut at: u64 = 0;
     let mut plain = ChunkSeq::new[u8]();
@@ -581,7 +648,7 @@ fn consume(inout client: TlsClient, in bytes: Slice[u8]) -> ChunkSeq[u8]
         if client.incoming.len() >= HEADER
             && client.incoming.len() == record_size(in client.incoming.as_slice())
         {
-            process_record(inout client, inout plain);
+            process_record(inout client, in identity, inout plain);
         }
     }
     plain
@@ -591,8 +658,19 @@ fn consume(inout client: TlsClient, in bytes: Slice[u8]) -> ChunkSeq[u8]
 // connection, including any outbound bytes queued under that epoch.
 pub fn tls_feed(inout client: TlsClient, in bytes: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = no_credentials();
+    tls_feed_identified(inout client, in identity, in bytes)
+}
+
+// `tls_feed` for a client with a certificate: it answers a server that asks
+// for one.
+pub fn tls_feed_identified(
+    inout client: TlsClient,
+    in identity: Credentials,
+    in bytes: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlsError]] {
     let result: Result[ChunkSeq[u8], TlsError] = handle Fail[TlsError] in {
-        consume(inout client, in bytes)
+        consume(inout client, in identity, in bytes)
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(error),

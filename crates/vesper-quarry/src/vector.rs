@@ -21,7 +21,6 @@ use crate::plan::PreparedQuery;
 use crate::port::{self, VMode};
 use crate::{Error, ErrorKind, HermeticCatalog, Result, Value};
 use std::collections::BTreeMap;
-use vesper_simd::{IsaProfileKind, JitScanner};
 
 mod tiles;
 pub use tiles::{Tile, TileSet, TILE_LANES};
@@ -29,38 +28,21 @@ pub use tiles::{Tile, TileSet, TILE_LANES};
 /// Rows per column batch unless configured otherwise.
 pub const DEFAULT_BATCH: usize = 1024;
 const MAX_BATCH: usize = 1 << 16;
-/// A selection-mask byte that keeps its row (the others are 0).
-const MASK_SELECTED: u8 = 1;
 
-/// Batch size plus a selection-mask counter (the `vesper-simd` Baseline128
-/// JIT byte scanner when the host supports it, a portable count
-/// otherwise). Not `Send` when it holds JIT code (the scanner keeps its
-/// module in an `Rc`).
+/// The vectorized executor's configuration: its batch size.
+#[derive(Debug)]
 pub struct VectorEngine {
-    scanner: Option<JitScanner>,
     batch: usize,
 }
-impl std::fmt::Debug for VectorEngine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VectorEngine")
-            .field("simd", &self.simd_active())
-            .field("batch", &self.batch)
-            .finish()
+impl Default for VectorEngine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl VectorEngine {
-    /// Uses the Baseline128 JIT scanner when the host supports it.
-    pub fn detect() -> Self {
+    /// An engine with [`DEFAULT_BATCH`] rows per batch.
+    pub fn new() -> Self {
         Self {
-            scanner: JitScanner::compile_profile(IsaProfileKind::Baseline128).ok(),
-            batch: DEFAULT_BATCH,
-        }
-    }
-    /// Portable byte counting only (for differential tests and hosts
-    /// without Baseline128).
-    pub fn portable() -> Self {
-        Self {
-            scanner: None,
             batch: DEFAULT_BATCH,
         }
     }
@@ -72,18 +54,8 @@ impl VectorEngine {
         self.batch = rows;
         Ok(self)
     }
-    pub fn simd_active(&self) -> bool {
-        self.scanner.is_some()
-    }
     pub fn batch(&self) -> usize {
         self.batch
-    }
-    /// Number of bytes equal to 1 in a 0/1 mask.
-    pub fn count_ones(&self, mask: &[u8]) -> usize {
-        match &self.scanner {
-            Some(s) => s.scan(mask, MASK_SELECTED).matches as usize,
-            None => mask.iter().filter(|&&b| b == MASK_SELECTED).count(),
-        }
     }
 }
 

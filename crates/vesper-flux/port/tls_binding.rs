@@ -259,6 +259,67 @@ impl<'a> TrustStoreRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `vesper__flux_2tls__credentials__Credentials` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_flux_tls_vesper__flux_2tls__credentials__Credentials_drop`.
+pub struct vesper__flux_2tls__credentials__Credentials {
+    words: [u64; 3],
+}
+
+impl vesper__flux_2tls__credentials__Credentials {
+    /// # Safety
+    /// `words` must hold a `vesper__flux_2tls__credentials__Credentials` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__flux_2tls__credentials__CredentialsRef<'_> {
+        vesper__flux_2tls__credentials__CredentialsRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__flux_2tls__credentials__Credentials {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_flux_tls_vesper__flux_2tls__credentials__Credentials_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__flux_2tls__credentials__Credentials {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__flux_2tls__credentials__Credentials { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__flux_2tls__credentials__Credentials {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__flux_2tls__credentials__Credentials {}
+
+/// A borrowed view of a Vesper `vesper__flux_2tls__credentials__Credentials` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__flux_2tls__credentials__CredentialsRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__flux_2tls__credentials__CredentialsRef<'a> {
+    pub fn certificate(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn key(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn scheme(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+}
+
 /// Owned handle of a Vesper `vesper__flux_2tls__record__RecordKey` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_flux_tls_vesper__flux_2tls__record__RecordKey_drop`.
 pub struct vesper__flux_2tls__record__RecordKey {
@@ -520,6 +581,51 @@ unsafe fn encode_trust_store(tree: &TrustStoreTree, w: &mut [u64]) {
     Abi::put(&tree.require_crls, &mut w[3..]);
 }
 
+/// An owned Rust tree of a Vesper `vesper__flux_2tls__credentials__Credentials` value (export ABI v4): `vesper__flux_2tls__credentials__Credentials::encode`
+/// builds the Vesper value from it once, and `vesper__flux_2tls__credentials__CredentialsRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct vesper__flux_2tls__credentials__CredentialsTree {
+    pub certificate: Vec<u8>,
+    pub key: Vec<u8>,
+    pub scheme: u64,
+}
+
+impl vesper__flux_2tls__credentials__CredentialsRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__flux_2tls__credentials__CredentialsTree {
+        vesper__flux_2tls__credentials__CredentialsTree {
+            certificate: self.certificate().to_vec(),
+            key: self.key().to_vec(),
+            scheme: self.scheme(),
+        }
+    }
+}
+
+impl vesper__flux_2tls__credentials__Credentials {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &vesper__flux_2tls__credentials__CredentialsTree) -> Self {
+        let mut words = [0u64; 3];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_vesper__flux_2tls__credentials___credentials(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__flux_2tls__credentials__CredentialsTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 3 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_vesper__flux_2tls__credentials___credentials(tree: &vesper__flux_2tls__credentials__CredentialsTree, w: &mut [u64]) {
+    w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.certificate) };
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.key) };
+    Abi::put(&tree.scheme, &mut w[2..]);
+}
+
 /// An owned Rust tree of a Vesper `vesper__flux_2tls__record__RecordKey` value (export ABI v4): `vesper__flux_2tls__record__RecordKey::encode`
 /// builds the Vesper value from it once, and `vesper__flux_2tls__record__RecordKeyRef::decode` reads one back.
 #[derive(Clone, Debug, PartialEq)]
@@ -680,6 +786,7 @@ unsafe extern "C" {
     fn vesper_flux_tls_box_new(size: i64) -> i64;
     fn vesper_flux_tls_TlsClient_drop(value: *mut u64) -> i64;
     fn vesper_flux_tls_TrustStore_drop(value: *mut u64) -> i64;
+    fn vesper_flux_tls_vesper__flux_2tls__credentials__Credentials_drop(value: *mut u64) -> i64;
     fn vesper_flux_tls_vesper__flux_2tls__record__RecordKey_drop(value: *mut u64) -> i64;
     fn vesper_flux_tls_vesper__warp_2tls__schedule__HandshakeKeys_drop(value: *mut u64) -> i64;
     fn vesper_flux_tls_tls_anchors(pem: *mut u64) -> i64;
@@ -691,6 +798,7 @@ unsafe extern "C" {
     fn vesper_flux_tls_tls_connected(client: *mut u64) -> i64;
     fn vesper_flux_tls_tls_drain(client: *mut u64) -> i64;
     fn vesper_flux_tls_tls_feed(client: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_tls_tls_feed_identified(client: *mut u64, identity: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_tls_tls_idle(result: *mut u64) -> i64;
     fn vesper_flux_tls_tls_send(client: *mut u64, plaintext: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_tls_trust_pem(trust: *mut u64, pem: *mut u64) -> i64;
@@ -817,6 +925,20 @@ pub fn tls_feed(client: &mut TlsClient, bytes: &[u8]) -> Result<Vec<u8>, TlsErro
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
         1 => Err(<TlsError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_tls_tls_feed"),
+    }
+}
+
+/// Calls `tls_feed_identified` of the Vesper library `flux_tls` (`vesper_flux_tls_tls_feed_identified`).
+pub fn tls_feed_identified(client: &mut TlsClient, identity: &vesper__flux_2tls__credentials__Credentials, bytes: &[u8]) -> Result<Vec<u8>, TlsError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_tls_tls_feed_identified` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_flux_tls_tls_feed_identified(client.words.as_mut_ptr(), identity.words.as_ptr().cast_mut(), view_bytes, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<TlsError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_tls_tls_feed_identified"),
     }
 }
 

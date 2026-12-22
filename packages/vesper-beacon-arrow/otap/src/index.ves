@@ -1,0 +1,189 @@
+use self::model::word_buffer;
+// Row indexes by id: a set and map of u32 ids, and groups of rows by parent.
+use self::model::{DecodeError, Group, Kind, column_error, error};
+
+const LOAD_FACTOR: u64 = 2;
+const FIRST_SLOTS: u64 = 16;
+const HASH_MULTIPLIER: u64 = 11400714819323198485;
+const HASH_SHIFT: u32 = 32;
+const RADIX_BITS: u64 = 8;
+const RADIX: u64 = 256;
+const RADIX_PASSES: u64 = 4;
+const BYTE_MASK: u64 = 255;
+const ID_BITS: u32 = 32;
+const ID_MASK: u64 = 4294967295;
+
+// An open-addressed map from ids to values, sized for at most `capacity` ids.
+pub struct IdMap {
+    keys: ChunkSeq[u64],
+    values: ChunkSeq[u64],
+    mask: u64,
+}
+
+pub fn id_map(capacity: u64) -> IdMap {
+    let mut size = FIRST_SLOTS;
+    while size < capacity *% LOAD_FACTOR {
+        size = size *% LOAD_FACTOR;
+    }
+    let mut keys = ChunkSeq::new[u64]();
+    keys.resize(size, 0);
+    let mut values = ChunkSeq::new[u64]();
+    values.resize(size, 0);
+    IdMap { keys, values, mask: size -% 1 }
+}
+
+// A stored key is the id plus one, so that zero is an empty slot.
+fn slot_of(in map: IdMap, id: u64) -> u64 {
+    let mut at = wrapping_shr_u64(id *% HASH_MULTIPLIER, HASH_SHIFT) & map.mask;
+    loop {
+        let key = map.keys.try_get(at).unwrap_or(0);
+        if key == 0 || key == id +% 1 {
+            return at;
+        }
+        at = (at +% 1) & map.mask;
+    }
+}
+
+// Adds `id`; false when it is already present.
+pub fn insert(inout map: IdMap, id: u64, value: u64) -> bool {
+    let at = slot_of(in map, id);
+    if map.keys.try_get(at).unwrap_or(0) != 0 {
+        return false;
+    }
+    let _ = map.keys.try_set(at, id +% 1);
+    let _ = map.values.try_set(at, value);
+    true
+}
+
+pub fn lookup(in map: IdMap, id: u64) -> Option[u64] {
+    let at = slot_of(in map, id);
+    if map.keys.try_get(at).unwrap_or(0) == 0 {
+        Option::None
+    } else {
+        map.values.try_get(at)
+    }
+}
+
+// Rows ordered by parent id, stably.
+pub fn by_parent(in parents: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let rows = parents.len();
+    let mut order = ChunkSeq::new[u64]();
+    for row in 0..rows {
+        order.push(wrapping_shl_u64(parents.try_get(row).unwrap_or(0), ID_BITS) | row);
+    }
+    let mut next = ChunkSeq::new[u64]();
+    next.resize(rows, 0);
+    let mut counts = word_buffer();
+    for pass in 0..RADIX_PASSES {
+        let shift = wrapping_u32(pass *% RADIX_BITS +% widen_u64(ID_BITS));
+        counts.clear();
+        counts.resize(RADIX, 0);
+        for i in 0..rows {
+            let byte = wrapping_shr_u64(order.try_get(i).unwrap_or(0), shift) & BYTE_MASK;
+            let _ = counts.try_set(byte, counts.try_get(byte).unwrap_or(0) +% 1);
+        }
+        let mut start: u64 = 0;
+        for byte in 0..RADIX {
+            let count = counts.try_get(byte).unwrap_or(0);
+            let _ = counts.try_set(byte, start);
+            start = start +% count;
+        }
+        for i in 0..rows {
+            let item = order.try_get(i).unwrap_or(0);
+            let byte = wrapping_shr_u64(item, shift) & BYTE_MASK;
+            let at = counts.try_get(byte).unwrap_or(0);
+            let _ = next.try_set(at, item);
+            let _ = counts.try_set(byte, at +% 1);
+        }
+        for i in 0..rows {
+            let _ = order.try_set(i, next.try_get(i).unwrap_or(0));
+        }
+    }
+    for i in 0..rows {
+        let _ = order.try_set(i, order.try_get(i).unwrap_or(0) & ID_MASK);
+    }
+    order
+}
+
+// Related rows grouped by parent id; every group must be claimed. A group is
+// a run of the table its rows were appended to in `by_parent` order.
+pub struct Groups {
+    ids: ChunkSeq[u64],
+    ranges: ChunkSeq[Group],
+    weights: ChunkSeq[u64],
+    claimed: ChunkSeq[u8],
+    name: u64,
+}
+
+pub fn groups(name: u64) -> Groups {
+    Groups {
+        ids: ChunkSeq::new[u64](),
+        ranges: ChunkSeq::new[Group](),
+        weights: ChunkSeq::new[u64](),
+        claimed: ChunkSeq::new[u8](),
+        name,
+    }
+}
+
+fn saturating(a: u64, b: u64) -> u64 {
+    let sum = a +% b;
+    if sum < a { 18446744073709551615 } else { sum }
+}
+
+// Adds the next row in parent order, at `position` of its table. `weight` is
+// what a repeated copy of the row costs against the string budget.
+pub fn add(
+    inout g.{claimed, ids, ranges, weights}: Groups,
+    parent: u64,
+    position: u64,
+    weight: u64,
+) {
+    let count = g.ids.len();
+    if count != 0 && g.ids.try_get(count -% 1).unwrap_or(0) == parent {
+        let last = count -% 1;
+        let range = g.ranges.try_get(last).unwrap_or(Group { first: 0, count: 0 });
+        let _ = g.ranges.try_set(last, Group { first: range.first, count: range.count +% 1 });
+        let _ = g.weights.try_set(last, saturating(g.weights.try_get(last).unwrap_or(0), weight));
+    } else {
+        g.ids.push(parent);
+        g.ranges.push(Group { first: position, count: 1 });
+        g.weights.push(weight);
+        g.claimed.push(0);
+    }
+}
+
+// The group of `id`. A repeated claim copies the group's strings again, so it
+// is charged against the decoded-string budget.
+pub fn claim(inout g.{claimed, ids, ranges, weights}: Groups, id: u64, inout budget: u64) -> Group
+    eff [Fail[DecodeError]] {
+    let mut low: u64 = 0;
+    let mut high = g.ids.len();
+    while low < high {
+        let mid = low +% (high -% low) / 2;
+        if g.ids.try_get(mid).unwrap_or(0) < id {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low >= g.ids.len() || g.ids.try_get(low).unwrap_or(0) != id {
+        return Group { first: 0, count: 0 };
+    }
+    if g.claimed.try_get(low).unwrap_or(0) != 0 {
+        let cost = g.weights.try_get(low).unwrap_or(0);
+        if cost > budget {
+            Fail::raise(error(Kind::DecodedTooLarge));
+        }
+        budget = budget -% cost;
+    }
+    let _ = g.claimed.try_set(low, 1);
+    g.ranges.try_get(low).unwrap_or(Group { first: 0, count: 0 })
+}
+
+pub fn finish(in g: Groups) eff [Fail[DecodeError]] {
+    for i in 0..g.claimed.len() {
+        if g.claimed.try_get(i).unwrap_or(0) == 0 {
+            Fail::raise(column_error(Kind::DanglingParent, g.name));
+        }
+    }
+}

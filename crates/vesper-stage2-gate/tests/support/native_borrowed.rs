@@ -215,7 +215,7 @@ pub(super) fn check_native_borrowed(native: &Compiler, dir: &Path) {
 
     // Use the same source that runs in the QEMU matrix. A fixed-width
     // substitute would silently compile here without the runtime import.
-    std::fs::copy(repo().join("crates/vesper-simd/tests/source.ves"), source).unwrap();
+    std::fs::copy(repo().join(".aspect/fixtures/simd-scalable.ves"), source).unwrap();
     for &(target, arch, format) in TARGETS {
         reject(RVV_ENTRY, Some(target));
         if arch != Architecture::Aarch64 {

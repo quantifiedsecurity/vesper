@@ -1,6 +1,6 @@
 # WGSL compiler
 
-The tool takes WGSL source and output paths. It reads at most one byte past the 1 MiB source limit to detect oversized inputs. It resolves names and checks operand types, then writes little-endian SPIR-V 1.3. The test inputs cover the six tensor and four broadphase kernels, four Ignis Vulkan shaders and six assembled scene kernels. The acceptance task composes the same sources as `vesper-gpu-compute/src/broadphase.rs` and `vesper-ignis-vulkan/src/scene/plan.rs`.
+The tool takes WGSL source and output paths. It reads at most one byte past the 1 MiB source limit to detect oversized inputs. It resolves names and checks operand types, then writes little-endian SPIR-V 1.3. The test inputs cover the six tensor and four broadphase kernels, four Ignis Vulkan shaders and six assembled scene kernels. The acceptance task composes the same sources as `@vesper/gpu-compute` and `vesper-ignis-vulkan/src/scene/plan.rs`.
 
 The supported profile includes compute, vertex and fragment entries, scalar and vector arithmetic, helper functions, branches, loops and short-circuit operators. Group-zero descriptors can occupy distinct slots 0 through 15 in any declaration order. The GPU compute runtime requires a consecutive subset starting at zero. Buffers support std430 records, fixed arrays and runtime arrays. Array accesses clamp unsigned indices to the last valid element before forming a pointer. The compiler uses the declared length for workgroup, local and record arrays, and obtains storage-buffer lengths from the descriptor at dispatch. Bind at least one complete element. An undersized descriptor has no valid index and relies on the device's robust buffer access. The frontend also supports immediate parameters, workgroup memory, 2D sampled images and writable rgba8unorm images. The layout library calculates std140 and std430 offsets, alignment, array stride and tail padding. Represent a column-major matrix as an array of column vectors.
 
@@ -35,16 +35,6 @@ the Vesper scene planner’s expected workgroup size, descriptor access and
 record layout, including unused fields. Set `VESPER_IGNIS_VULKAN_REQUIRE=1` and
 `VESPER_IGNIS_VULKAN_VALIDATION=required` to require a device and validation.
 
-The differential compares workgroup dimensions, storage binding count and
-immediate size against naga for six tensor, four broadphase and three runtime
-shaders. It also checks the binary for each named compute entry, 18 stage and
-name combinations against naga, four rejected inputs and the live allocation count.
-
-```
-bazel test //crates/vesper-gpu-compute:wgsl_differential
-bazel test -c opt //crates/vesper-gpu-compute:wgsl_differential --test_arg=--ignored --test_arg=--nocapture --test_output=all
-```
-
 ## Check a host layout
 
 Use `--reflect` to inspect a shader's interface. Use `--check-layout` with a trusted expected layout to check the interface before writing the SPIR-V file.
@@ -76,25 +66,19 @@ Boolean negation uses `!` and unsigned bitwise complement uses `~`.
 The short-circuit dispatch fixture combines these declarations with a loop counter
 to check initialization on the device.
 
-## Bundled compute kernels
+## Compute kernels
 
-`vesper-gpu-compute` enables `vesper-wgsl` by default.
-They embed the six Tensor and four broadphase modules from the compute crate's
-`src/shaders/spirv/vesper/` directory at build time. Building both packages
-with `--no-default-features` selects the independent naga modules instead.
+[`@vesper/gpu-compute`](../../../../packages/vesper-gpu-compute) compiles the
+six Tensor and four broadphase kernels of its `shaders/` directory with this
+library when it creates them.
 
-`aspect acceptance test-wgsl` compares the ten files byte for byte with
-freshly compiled and validated Vesper output. To regenerate them, set
-`VESPER_WGSL_BLESS=1` when running that task and review the resulting diff.
-`VESPER_SPIRV_BLESS` regenerates the naga outputs.
+## Validate the output
 
-## Test with a software Vulkan device
-
-With Wasmtime and spirv-val on PATH, point `--driver` at the absolute path of the lavapipe ICD JSON. The dispatch test needs the Khronos validation layer, the Cargo port compiler or prebuilt port objects, and the repository's tensor models. Give Cargo enough scratch space through TMPDIR.
+With Wasmtime and spirv-val on PATH:
 
 ```
 bazel build //:cli_wasm
-aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
+aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm
 ```
 
 Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build.
@@ -103,13 +87,6 @@ rejects 30 malformed or unsupported inputs and seven layout mismatches. The
 fixtures include standalone vertex and fragment modules, a sparse descriptor
 set and a three-dimensional workgroup.
 
-With a driver, the task runs the GPU compute and Kinetic GPU tests with both
-shader selections. It enables only Kinetic's default feature on the Vesper
-pass to verify that Kinetic forwards the selection to GPU compute. It compares
-raw readbacks byte for byte and checks each build against CPU references,
-including the 200-token decoder sequence and the 600-tick Kinetic world hash.
-Private runtime tests exercise freshly generated Vesper modules and keep
-naga for deliberately unbounded shaders and unsupported interfaces. The task
-requires evidence of validation layer insertion and fails on Vulkan errors.
-
-The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. The nested-index fixture uses the maximum unsigned index for a workgroup array, a local array and two levels of a storage record, including a compound assignment.
+`aspect ci validate-gpu` runs the compute kernels and the runtime fixtures on a
+Vulkan device under the Khronos validation layer. The programs are in
+[tests/gpu/compute](../../../../tests/gpu/compute).

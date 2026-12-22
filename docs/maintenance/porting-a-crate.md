@@ -371,7 +371,7 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
      and hand the object to the crate's build script with
      `build_script_data` plus `VESPER_PORT_OBJECT` and
      `VESPER_PORT_GENERATED_BINDING` in `build_script_env`, both
-     `"$(execpath ...)"`. `crates/vesper-beacon/BUILD.bazel` and
+     `"$(execpath ...)"`. `crates/vesper-chrono/BUILD.bazel` and
      `crates/vesper-port-build/BUILD.bazel` show this. Run
      `aspect maintenance bazel sync-build-files` for a new crate.
    - Cargo: `aspect acceptance test-port-harness` runs the suites in
@@ -459,4 +459,4 @@ which link no Vesper-built code. Two checks enforce it:
   `cargo metadata`.
 - Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
   `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-beacon-arrow` as the positive control.
+  `//crates/vesper-chorus` as the positive control.

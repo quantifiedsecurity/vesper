@@ -1,0 +1,493 @@
+// OTLP into the collector, out through its otelarrow exporter (the upstream
+// encoder) to Beacon's receiver and decoder.
+use @vesper/beacon::HistogramError;
+use @vesper-std/process::ProcChild;
+use @vesper/beacon-arrow-export::{logs_request, metrics_request, traces_request};
+use @vesper/beacon-arrow-grpc::Service;
+use @vesper/beacon-arrow-otap::model::{
+    Decoded,
+    Exemplar,
+    ExpHistogram,
+    Group,
+    Histogram,
+    Log,
+    METRIC_GAUGE,
+    METRIC_SUM,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    Number,
+    SpanRow,
+    Text,
+    VALUE_BYTES,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+};
+use @vesper/beacon-arrow-telemetry::{Telemetry, TraceStateError};
+use @vesper/beacon-arrow-telemetry::value::AttributeError;
+use @vesper/beacon-arrow-transport::client::{
+    Exporter,
+    SEND_PENDING,
+    exporter_close,
+    exporter_new,
+    exporter_step,
+};
+use @vesper/beacon-arrow-transport::server::{Receiver, receiver_step, receiver_take};
+use @vesper/beacon-arrow-transport::socket::loopback;
+use self::collector::{DEADLINE_MS, HOST_PLAIN, Ports, now_ms, pause, say};
+use self::data::{
+    BIN_EXEMPLARS,
+    EXEMPLAR_SPAN_ID,
+    EXPONENTIAL_MAX,
+    GAUGE_VALUE,
+    LINKED_SPAN_ID,
+    TRACE_HI,
+    TRACE_LO,
+    Word,
+    logs,
+    metrics,
+    traces,
+};
+use self::inbound::{CALL_MS, COMPRESSION, MAX_MESSAGE, SENT};
+
+const STEP_MS: i32 = 10;
+const TRACE_ID_BYTES: u64 = 16;
+const SPAN_ID_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+const WORD_BITS: u64 = 64;
+const LOW_BYTE: u64 = 255;
+const SPANS: u64 = 2;
+const EXPONENTIAL_COUNT: u64 = 5;
+const EXPONENTIAL_ZEROS: u64 = 1;
+const CUMULATIVE: u64 = 2;
+const MONOTONIC: u64 = 1;
+
+// What has arrived and passed its checks.
+copy struct Seen {
+    spans: u64,
+    gauge: bool,
+    sum: bool,
+    histogram: bool,
+    exponential: bool,
+    log: bool,
+}
+
+fn complete(seen: Seen) -> bool {
+    seen.spans >= SPANS && seen.gauge && seen.sum && seen.histogram && seen.exponential && seen.log
+}
+
+fn byte_at(in d: Decoded, at: u64) -> u8 {
+    d.text.try_get(at).unwrap_or(0)
+}
+
+fn text_is(in d: Decoded, text: Text, in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if text.len != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if byte_at(in d, text.start +% i) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether an id is the big-endian bytes of `hi` and `lo`.
+fn id_is(in d: Decoded, text: Text, hi: u64, lo: u64, width: u64) -> bool {
+    if text.len != width {
+        return false;
+    }
+    for i in 0..width {
+        let shift = (width -% 1 -% i) *% BITS_PER_BYTE;
+        let word = if shift >= WORD_BITS { hi } else { lo };
+        let byte = wrapping_shr_u64(word, wrapping_u32(shift % WORD_BITS)) & LOW_BYTE;
+        if byte_at(in d, text.start +% i) != wrapping_u8(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn some(value: Option[u64], want: u64) -> bool {
+    match value {
+        Option::Some(found) => found == want,
+        Option::None => false,
+    }
+}
+
+fn find(in d: Decoded, group: Group, in key: Str) -> Option[u64] {
+    for i in group.first..(group.first +% group.count) {
+        match d.attributes.try_get(i) {
+            Option::Some(a) => {
+                if text_is(in d, a.key, in key) {
+                    return Option::Some(a.value);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn node_is(in d: Decoded, at: u64, kind: u64, in want: Str) -> bool {
+    match d.nodes.try_get(at) {
+        Option::Some(n) => n.kind == kind && text_is(in d, n.text, in want),
+        Option::None => false,
+    }
+}
+
+fn int_is(in d: Decoded, at: u64, want: u64) -> bool {
+    match d.nodes.try_get(at) {
+        Option::Some(n) => n.kind == VALUE_INT && n.bits == want,
+        Option::None => false,
+    }
+}
+
+fn attribute_is(in d: Decoded, group: Group, in key: Str, kind: u64, in want: Str) -> bool {
+    match find(in d, group, in key) {
+        Option::Some(at) => node_is(in d, at, kind, in want),
+        Option::None => false,
+    }
+}
+
+// `{region: "eu-west", zones: [1, 2]}`, in either order.
+fn placed(in d: Decoded, group: Group) -> bool {
+    let top = match find(in d, group, in "app.placement") {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
+    let map = match d.nodes.try_get(top) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    if map.kind != VALUE_MAP || map.count != 2 {
+        return false;
+    }
+    let mut at = top +% 1;
+    let mut region = false;
+    let mut zones = false;
+    for _ in 0..map.count {
+        let child = match d.nodes.try_get(at) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        if text_is(in d, child.key, in "region") {
+            region = node_is(in d, at, VALUE_STR, in "eu-west");
+        }
+        if text_is(in d, child.key, in "zones") {
+            zones = child.kind == VALUE_SLICE
+                && child.count == 2
+                && int_is(in d, at +% 1, 1)
+                && int_is(in d, at +% 2, 2);
+        }
+        at = child.end;
+    }
+    region && zones
+}
+
+fn from_go(in d: Decoded, resource: u64) -> bool {
+    match d.resources.try_get(resource) {
+        Option::Some(r) =>
+            attribute_is(in d, r.attributes, in "service.name", VALUE_STR, in "via-go-encoder"),
+        Option::None => false,
+    }
+}
+
+fn first_span(in d: Decoded, s: SpanRow) -> bool {
+    let event = match d.events.try_get(s.events.first) {
+        Option::Some(e) => s.events.count == 1 && text_is(in d, e.name, in "vesper.accepted"),
+        Option::None => false,
+    };
+    let link = match d.links.try_get(s.links.first) {
+        Option::Some(l) =>
+            s.links.count == 1 && id_is(in d, l.span_id, 0, LINKED_SPAN_ID, SPAN_ID_BYTES),
+        Option::None => false,
+    };
+    event
+        && link
+        && text_is(in d, s.trace_state, in "vesper=1")
+        && attribute_is(in d, s.attributes, in "http.route", VALUE_STR, in "/go/a")
+        && attribute_is(in d, s.attributes, in "app.digest", VALUE_BYTES, in "vesper-digest")
+        && placed(in d, s.attributes)
+}
+
+fn check_span(in d: Decoded, s: SpanRow) -> bool {
+    if !from_go(in d, s.resource) || !id_is(in d, s.trace_id, TRACE_HI, TRACE_LO, TRACE_ID_BYTES) {
+        return false;
+    }
+    if id_is(in d, s.span_id, 0, 1, SPAN_ID_BYTES) {
+        first_span(in d, s)
+    } else {
+        id_is(in d, s.span_id, 0, 2, SPAN_ID_BYTES)
+            && id_is(in d, s.parent_span_id, 0, 1, SPAN_ID_BYTES)
+    }
+}
+
+fn exemplar_is(in d: Decoded, group: Group, double: bool, value: u64) -> bool {
+    match d.exemplars.try_get(group.first) {
+        Option::Some(e) =>
+            group.count == 1
+                && e.double == double
+                && e.value == value
+                && id_is(in d, e.span_id, 0, EXEMPLAR_SPAN_ID, SPAN_ID_BYTES)
+                && id_is(in d, e.trace_id, TRACE_HI, TRACE_LO, TRACE_ID_BYTES),
+        Option::None => false,
+    }
+}
+
+fn check_number(in d: Decoded, n: Number, inout seen.{gauge, sum}: Seen) -> bool {
+    if text_is(in d, n.metric.name, in "go.gauge") {
+        let value = wrapping_u64(GAUGE_VALUE);
+        seen.gauge = n.metric_type == METRIC_GAUGE
+            && n.value_kind == NUMBER_INT
+            && n.value == value
+            && exemplar_is(in d, n.exemplars, false, value);
+        seen.gauge
+    } else if text_is(in d, n.metric.name, in "go.sum") {
+        let value = to_bits_f64(1.5);
+        seen.sum = n.metric_type == METRIC_SUM
+            && n.value_kind == NUMBER_DOUBLE
+            && n.value == value
+            && some(n.monotonic, MONOTONIC)
+            && some(n.metric.temporality, CUMULATIVE)
+            && exemplar_is(in d, n.exemplars, true, value);
+        seen.sum
+    } else {
+        false
+    }
+}
+
+fn check_histogram(in d: Decoded, h: Histogram) -> bool {
+    let traced = match d.exemplars.try_get(h.exemplars.first) {
+        Option::Some(e) => id_is(in d, e.trace_id, TRACE_HI, TRACE_LO, TRACE_ID_BYTES),
+        Option::None => false,
+    };
+    traced
+        && text_is(in d, h.metric.name, in "go.hist")
+        && some(h.count, BIN_EXEMPLARS)
+        && h.exemplars.count == BIN_EXEMPLARS
+}
+
+// The buckets are the ones that were sent. The upstream encoder writes a zero
+// minimum as null (collector 0.165.0), so only the maximum survives the hop.
+fn check_exponential(in d: Decoded, e: ExpHistogram, in sent: Telemetry) -> bool {
+    let want = match sent.data.exp_histograms.try_get(0) {
+        Option::Some(h) => h,
+        Option::None => return false,
+    };
+    if e.positive.counts.count != want.positive.counts.count {
+        return false;
+    }
+    for i in 0..want.positive.counts.count {
+        if d.words.try_get(e.positive.counts.first +% i).unwrap_or(0)
+            != sent.data.words.try_get(want.positive.counts.first +% i).unwrap_or(0)
+        {
+            return false;
+        }
+    }
+    text_is(in d, e.metric.name, in "go.exp")
+        && e.count == EXPONENTIAL_COUNT
+        && e.zero_count == EXPONENTIAL_ZEROS
+        && e.scale == want.scale
+        && e.positive.offset == want.positive.offset
+        && e.min.is_none()
+        && some(e.max, to_bits_f64(widen_f64(EXPONENTIAL_MAX)))
+        && placed(in d, e.attributes)
+}
+
+fn check_log(in d: Decoded, l: Log) -> bool {
+    match l.body {
+        Option::Some(at) => node_is(in d, at, VALUE_STR, in "go log") && placed(in d, l.attributes),
+        Option::None => false,
+    }
+}
+
+// Check everything one batch carries; false names what differs.
+fn check_batch(in d: Decoded, in sent: Telemetry, inout seen: Seen) -> bool eff [Ffi[StdProcess]] {
+    for i in 0..d.spans.len() {
+        match d.spans.try_get(i) {
+            Option::Some(s) => {
+                if !check_span(in d, s) {
+                    say(in "a span from the upstream encoder differs");
+                    return false;
+                }
+                seen.spans = seen.spans +% 1;
+            },
+            Option::None => (),
+        }
+    }
+    for i in 0..d.numbers.len() {
+        match d.numbers.try_get(i) {
+            Option::Some(n) => {
+                if !check_number(in d, n, inout seen) {
+                    say(in "a number point from the upstream encoder differs");
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    for i in 0..d.histograms.len() {
+        match d.histograms.try_get(i) {
+            Option::Some(h) => {
+                if !check_histogram(in d, h) {
+                    say(in "the histogram from the upstream encoder differs");
+                    return false;
+                }
+                seen.histogram = true;
+            },
+            Option::None => (),
+        }
+    }
+    for i in 0..d.exp_histograms.len() {
+        match d.exp_histograms.try_get(i) {
+            Option::Some(e) => {
+                if !check_exponential(in d, e, in sent) {
+                    say(in "the exponential histogram from the upstream encoder differs");
+                    return false;
+                }
+                seen.exponential = true;
+            },
+            Option::None => (),
+        }
+    }
+    for i in 0..d.logs.len() {
+        match d.logs.try_get(i) {
+            Option::Some(l) => {
+                if !check_log(in d, l) {
+                    say(in "the log from the upstream encoder differs");
+                    return false;
+                }
+                seen.log = true;
+            },
+            Option::None => (),
+        }
+    }
+    true
+}
+
+fn take_arrivals(inout r.{arrived, ready}: Receiver, in sent: Telemetry, inout seen: Seen) -> bool
+    eff [Ffi[StdProcess]] {
+    loop {
+        match receiver_take(inout r) {
+            Option::Some(arrival) => {
+                if !check_batch(in arrival.batch, in sent, inout seen) {
+                    return false;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    true
+}
+
+// One plaintext export into the collector, serving the receiver meanwhile.
+fn feed(
+    inout r: Receiver,
+    inout e.{
+        address,
+        allow_insecure,
+        authority,
+        call,
+        compression,
+        conn.fd,
+        conn.pending,
+        conn.security,
+        conn.sent,
+        max_message,
+        requested,
+        response,
+        started_ms,
+        timeout_ms,
+        token,
+        used
+    }: Exporter,
+    service: Service,
+    in request: Slice[u8],
+) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    loop {
+        let status = exporter_step(inout e, service, in request);
+        if status != SEND_PENDING {
+            return status == SENT;
+        }
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return false;
+        }
+    }
+    false
+}
+
+// The whole outbound check against a collector that is listening, whose
+// otelarrow exporter sends to `r`.
+pub fn outbound(
+    inout r: Receiver,
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
+    in ports: Ports,
+) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    let spans = traces(0, Word::CwGoService, 1, Word::CwGoRouteA, Option::Some(Word::CwGoRouteB));
+    let span_request = match traces_request(in spans.data) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let sent = metrics(
+        Word::CwGoService,
+        Word::CwGoGauge,
+        Word::CwGoSum,
+        Word::CwGoHistogram,
+        Word::CwGoExponential,
+    );
+    let point_request = metrics_request(in sent.data);
+    let records = logs(Word::CwGoService, Word::CwGoLog);
+    let record_request = logs_request(in records.data);
+    let mut e = exporter_new(
+        loopback(ports.otlp_back),
+        in HOST_PLAIN.as_bytes(),
+        in COMPRESSION.as_bytes(),
+        MAX_MESSAGE,
+        CALL_MS,
+    );
+    let fed = feed(inout r, inout e, Service::ExportTraces, in span_request.as_slice())
+        && feed(inout r, inout e, Service::ExportMetrics, in point_request.as_slice())
+        && feed(inout r, inout e, Service::ExportLogs, in record_request.as_slice());
+    exporter_close(inout e);
+    if !fed {
+        say(in "the collector did not take the OTLP exports");
+        return false;
+    }
+    let mut seen = Seen {
+        spans: 0,
+        gauge: false,
+        sum: false,
+        histogram: false,
+        exponential: false,
+        log: false,
+    };
+    let started = now_ms();
+    loop {
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return false;
+        }
+        if !take_arrivals(inout r, in sent, inout seen) {
+            return false;
+        }
+        if complete(seen) {
+            break;
+        }
+        if now_ms() -% started > DEADLINE_MS {
+            say(in "the collector did not deliver everything to the receiver");
+            return false;
+        }
+    }
+    // The collector is still up: a crash after delivering would otherwise pass.
+    pause(inout child)
+}

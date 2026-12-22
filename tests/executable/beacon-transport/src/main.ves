@@ -1,0 +1,863 @@
+// The receiver and the senders over loopback, in one process: neither side
+// blocks, so a loop alternates them until the call ends. Then the receiver
+// takes the recorded bytes of another gRPC client (data/tonic.golden, and
+// data/tonic-streams.golden for several streams open at once).
+use @vesper/beacon-arrow-export::otap::{Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-grpc::Service;
+use @vesper/beacon-arrow-otap::model::{
+    BatchArrowRecords,
+    Decoded,
+    Group,
+    Log,
+    Resource,
+    Scope,
+    Text,
+    empty_decoded,
+    no_group,
+    no_text,
+};
+use @vesper/beacon-arrow-transport::client::{
+    Exporter,
+    SEND_LOST,
+    SEND_PENDING,
+    SEND_UNTRUSTED,
+    Sender,
+    exporter_authorize,
+    exporter_close,
+    exporter_identify,
+    exporter_new,
+    exporter_secure,
+    exporter_step,
+    sender_authorize,
+    sender_close,
+    sender_identify,
+    sender_new,
+    sender_secure,
+    sender_step,
+    sender_streaming,
+};
+use @vesper/beacon-arrow-transport::server::{
+    Receiver,
+    ReceiverConfig,
+    receiver_close,
+    receiver_config,
+    receiver_listen,
+    receiver_port,
+    receiver_require_clients,
+    receiver_secure,
+    receiver_step,
+    receiver_stop,
+    receiver_take,
+};
+use @vesper/beacon-arrow-transport::socket::{
+    Address,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+use @vesper/beacon-arrow-transport::wire::batch_write;
+
+const OK: u64 = 0;
+const INVALID_ARGUMENT: u64 = 3;
+const RESOURCE_EXHAUSTED: u64 = 8;
+const UNAVAILABLE: u64 = 14;
+const NO_PORT: u16 = 0;
+const MAX_MESSAGE: u64 = 16777216;
+const TIMEOUT_MS: u64 = 5000;
+// Bounds a call that never ends.
+const ROUNDS: u64 = 4000;
+const STEP_MS: i32 = 1;
+// One step that would outlast the admission timeout many times over.
+const PATIENT_STEP_MS: i32 = 2000;
+const PATIENT_MS: u64 = 2000;
+const LOG_TIME: u64 = 1700000000000000000;
+const QUEUE: u64 = 2;
+const ROWS: u64 = 16384;
+const SEVERAL_WINDOWS: u64 = 131072;
+const ADMISSION_MS: u64 = 20;
+const AUTHORITY: Str = "localhost";
+const TOKEN: Str = "beacon.test-token";
+const UNAUTHENTICATED: u64 = 16;
+const INSECURE_AUTH: u64 = 18;
+// Several TLS records and more than one flow-control window.
+const LARGE_REQUEST: u64 = 200000;
+const BYTE: u64 = 255;
+const RECORDED_FAILED: i32 = 17;
+const SECURE_FAILED: i32 = 20;
+const ACK_CLOSE_FAILED: i32 = 21;
+const STREAMS_FAILED: i32 = 30;
+const WHOLE_FAILED: i32 = 31;
+const RESET_FAILED: i32 = 32;
+// What the recording of several streams delivers.
+const STREAM_BATCHES: u64 = 4;
+const STREAM_EXPORTS: u64 = 2;
+// In that recording, the frame that ends stream 7, and the RST_STREAM
+// (CANCEL) that gives the stream up instead, both as the recording spells them.
+const ENDS_THIRD: Str = "000000000100000007";
+const RESETS_THIRD: Str = "00000403000000000700000008";
+// The time of the recorded log record.
+const RECORDED_TIME: u64 = 5;
+const SETTLE_ROUNDS: u64 = 10;
+const TIMEOUT_POLL_MS: i32 = 1000;
+const READ_BYTES: u64 = 65536;
+const NEWLINE: u8 = 10;
+// The golden's line kinds: `C` and `S`.
+const OPEN: u8 = 67;
+const SEND: u8 = 83;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LETTER_A: u8 = 97;
+const DECIMAL: u8 = 10;
+const HEX: u8 = 16;
+
+fn logs(rows: u64) -> Decoded {
+    let mut d = empty_decoded(0);
+    d.resources.push(
+        Resource { schema_url: no_text(), dropped_attributes: 0, attributes: no_group() },
+    );
+    d.scopes.push(
+        Scope {
+            name: no_text(),
+            version: no_text(),
+            schema_url: no_text(),
+            dropped_attributes: 0,
+            attributes: no_group(),
+        },
+    );
+    // Distinct times, so that the column does not collapse.
+    for i in 0..rows {
+        d.logs.push(
+            Log {
+                resource: 0,
+                scope: 0,
+                time_unix_ns: Option::Some(LOG_TIME +% i *% i),
+                observed_time_unix_ns: Option::None,
+                trace_id: no_text(),
+                span_id: no_text(),
+                severity_number: Option::None,
+                severity_text: no_text(),
+                body: Option::None,
+                attributes: no_group(),
+                dropped_attributes: 0,
+                flags: Option::None,
+                event_name: no_text(),
+            },
+        );
+    }
+    d
+}
+
+fn address(port: u16) -> Address {
+    loopback(port)
+}
+
+// Alternate the two ends until the send stops waiting. The result is its
+// status, or `SEND_PENDING` when it never stopped.
+fn deliver(
+    inout r: Receiver,
+    inout s.{
+        address,
+        allow_insecure,
+        conn.fd,
+        conn.pending,
+        conn.security,
+        conn.sent,
+        exchange,
+        sending,
+        started_ms,
+        timeout_ms,
+        token
+    }: Sender,
+    in batch: Slice[u8],
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    for _ in 0..ROUNDS {
+        let code = sender_step(inout s, in batch);
+        if code != SEND_PENDING {
+            return code;
+        }
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return SEND_PENDING;
+        }
+    }
+    SEND_PENDING
+}
+
+fn export(
+    inout r: Receiver,
+    inout e.{
+        address,
+        allow_insecure,
+        authority,
+        call,
+        compression,
+        conn.fd,
+        conn.pending,
+        conn.security,
+        conn.sent,
+        max_message,
+        requested,
+        response,
+        started_ms,
+        timeout_ms,
+        token,
+        used
+    }: Exporter,
+    service: Service,
+    in request: Slice[u8],
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    for _ in 0..ROUNDS {
+        let code = exporter_step(inout e, service, in request);
+        if code != SEND_PENDING {
+            return code;
+        }
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return SEND_PENDING;
+        }
+    }
+    SEND_PENDING
+}
+
+// The queued arrival is the batch of `rows` log records that was sent, the
+// first at `first`.
+fn took_logs(inout r.{arrived, ready}: Receiver, rows: u64, first: u64) -> bool {
+    match receiver_take(inout r) {
+        Option::Some(arrival) => {
+            if arrival.service != Service::ArrowLogs || arrival.batch.logs.len() != rows {
+                return false;
+            }
+            match arrival.batch.logs.try_get(0) {
+                Option::Some(row) => row.time_unix_ns == Option::Some(first),
+                Option::None => false,
+            }
+        },
+        Option::None => false,
+    }
+}
+
+// The queued arrival is the request that was exported.
+fn took_request(
+    inout r.{arrived, ready}: Receiver,
+    service: Service,
+    in request: Slice[u8],
+) -> bool {
+    match receiver_take(inout r) {
+        Option::Some(arrival) => {
+            if arrival.service != service || arrival.request.len() != request.len() {
+                return false;
+            }
+            for i in 0..request.len() {
+                if arrival.request.try_get(i) != request.try_get(i) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The next batch of `encoded`'s stream, as protobuf.
+fn batch_bytes(in batch: BatchArrowRecords) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    batch_write(in batch, inout bytes);
+    bytes
+}
+
+// A batch several times the initial flow-control window, sent without
+// compression.
+fn large(inout r: Receiver, port: u16) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut config = default_config();
+    config.max_rows = ROWS;
+    let mut under = encoder(config);
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(ROWS);
+    let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    let bytes = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return false,
+    };
+    // The window is 65535 bytes.
+    if bytes.len() < SEVERAL_WINDOWS {
+        return false;
+    }
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let status = deliver(inout r, inout s, in bytes.as_slice());
+    sender_close(inout s);
+    status == OK && took_logs(inout r, ROWS, LOG_TIME)
+}
+
+// The receiver goes away once it has answered. The sender still reports that
+// answer, and that its stream is over.
+fn closed_after_answer() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut r = match receiver_listen(in address(NO_PORT), receiver_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    let bytes = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return false,
+    };
+    let mut s = match sender_new(
+        address(receiver_port(in r)),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut taken = false;
+    for _ in 0..ROUNDS {
+        if sender_step(inout s, in bytes.as_slice()) != SEND_PENDING {
+            return false;
+        }
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return false;
+        }
+        if took_logs(inout r, 1, LOG_TIME) {
+            taken = true;
+            break;
+        }
+    }
+    receiver_close(inout r);
+    let answered = sender_step(inout s, in bytes.as_slice()) == OK;
+    let over = !sender_streaming(in s);
+    sender_close(inout s);
+    taken && answered && over
+}
+
+fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    for _ in 0..3 {
+        let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    }
+    if batches.len() != 3 {
+        return 2;
+    }
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 3,
+    };
+    // Two batches of one stream: the second reuses the first's schema and
+    // dictionaries.
+    for i in 0..2 {
+        let bytes = match batches.try_get(i) {
+            Option::Some(batch) => batch_bytes(in batch),
+            Option::None => return 4,
+        };
+        if deliver(inout r, inout s, in bytes.as_slice()) != OK {
+            return 5;
+        }
+    }
+    if !took_logs(inout r, 1, LOG_TIME) || !took_logs(inout r, 1, LOG_TIME) {
+        return 6;
+    }
+    if receiver_take(inout r).is_some() {
+        return 7;
+    }
+    // A batch the decoder rejects: its payload is not an Arrow stream.
+    let bad: Str = "\x08\x07\x12\x09\x0a\x01x\x10\x1e\x1a\x02no";
+    if deliver(inout r, inout s, in bad.as_bytes()) != INVALID_ARGUMENT {
+        return 8;
+    }
+    sender_close(inout s);
+    if !large(inout r, port) {
+        return 16;
+    }
+
+    let mut e = exporter_new(
+        address(port),
+        in AUTHORITY.as_bytes(),
+        in "gzip".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let request: Str = "\x0a\x00";
+    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != OK {
+        return 9;
+    }
+    if !took_request(inout r, Service::ExportTraces, in request.as_bytes()) {
+        return 10;
+    }
+    // The same connection carries the next export.
+    if export(inout r, inout e, Service::ExportLogs, in request.as_bytes()) != OK {
+        return 11;
+    }
+    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != OK {
+        return 15;
+    }
+    // The queue is full, so the next export waits and then is refused.
+    if export(inout r, inout e, Service::ExportMetrics, in request.as_bytes())
+        != RESOURCE_EXHAUSTED
+    {
+        return 12;
+    }
+    // A batch the full queue refuses answers with the receiver's status; its
+    // value is not read as a wait that sends the batch again.
+    let refused = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return 4,
+    };
+    let mut blocked = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 3,
+    };
+    if deliver(inout r, inout blocked, in refused.as_slice()) != RESOURCE_EXHAUSTED {
+        return 18;
+    }
+    sender_close(inout blocked);
+    // A receiver that is waiting for queue space wakes to refuse the request,
+    // however long the caller lets it wait.
+    let before = socket_now_ms();
+    for _ in 0..ROUNDS {
+        let code = exporter_step(inout e, Service::ExportMetrics, in request.as_bytes());
+        if code != SEND_PENDING {
+            break;
+        }
+        if let Result::Err(_) = receiver_step(inout r, PATIENT_STEP_MS) {
+            break;
+        }
+    }
+    if socket_now_ms() -% before >= PATIENT_MS {
+        return 19;
+    }
+    if !took_request(inout r, Service::ExportLogs, in request.as_bytes())
+        || !took_request(inout r, Service::ExportTraces, in request.as_bytes())
+    {
+        return 13;
+    }
+    receiver_stop(inout r);
+    if export(inout r, inout e, Service::ExportTraces, in request.as_bytes()) != UNAVAILABLE {
+        return 14;
+    }
+    exporter_close(inout e);
+    0
+}
+
+fn golden() -> Str {
+    include_str("data/tonic.golden")
+}
+
+fn digit(c: u8) -> u8 {
+    if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+        c -% DIGIT_ZERO
+    } else {
+        c -% LETTER_A +% DECIMAL
+    }
+}
+
+// The bytes the hexadecimal digits of `text` spell.
+fn unhex(in text: Slice[u8], inout bytes: ChunkSeq[u8]) {
+    for i in 0..text.len() / 2 {
+        let high = text.try_get(i *% 2).unwrap_or(0);
+        let low = text.try_get(i *% 2 +% 1).unwrap_or(0);
+        bytes.push(digit(high) *% HEX +% digit(low));
+    }
+}
+
+// Let the receiver answer, and discard what it says.
+fn settle(inout r: Receiver, fd: i32) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    for _ in 0..SETTLE_ROUNDS {
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return false;
+        }
+        let mut reply = ChunkSeq::new[u8]();
+        // A receiver that read a goodbye may have closed already.
+        if let Result::Err(_) = socket_receive(fd, inout reply, READ_BYTES) {
+            break;
+        }
+    }
+    true
+}
+
+fn begins(in bytes: Slice[u8], at: u64, in wanted: Slice[u8]) -> bool {
+    for i in 0..wanted.len() {
+        if bytes.try_get(at +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The recording of several streams, with the third one reset if `reset`.
+// False if it holds no end of that stream to replace.
+fn streams_recording(reset: bool, inout text: ChunkSeq[u8]) -> bool {
+    let recorded = include_str("data/tonic-streams.golden").as_bytes();
+    let wanted = ENDS_THIRD.as_bytes();
+    let mut at: u64 = 0;
+    let mut found = false;
+    while at < recorded.len() {
+        if reset && begins(in recorded, at, in wanted) {
+            text.extend(in RESETS_THIRD.as_bytes());
+            at = at +% wanted.len();
+            found = true;
+        } else {
+            text.push(recorded.try_get(at).unwrap_or(0));
+            at = at +% 1;
+        }
+    }
+    found == reset
+}
+
+// Write all of `bytes` and let the receiver answer.
+fn put(inout r: Receiver, fd: i32, in bytes: Slice[u8]) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut sent: u64 = 0;
+    let moved = socket_transmit(fd, in bytes, inout sent);
+    let mut good = true;
+    if let Result::Err(_) = moved {
+        good = false;
+    }
+    sent == bytes.len() && settle(inout r, fd) && good
+}
+
+// Send the recorded reads of each recorded connection. With `whole`, the
+// reads of one connection leave together.
+fn play(inout r: Receiver, port: u16, in text: Slice[u8], whole: bool) -> bool
+    eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut fd: i32 = -1;
+    let mut start: u64 = 0;
+    let mut good = true;
+    let mut held = ChunkSeq::new[u8]();
+    for end in 0..text.len() {
+        if text.try_get(end).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        let kind = text.try_get(start).unwrap_or(0);
+        if kind == OPEN {
+            if !held.is_empty() {
+                good = put(inout r, fd, in held.as_slice()) && good;
+                held.clear();
+            }
+            socket_close_fd(fd);
+            fd = match socket_connect(in address(port), TIMEOUT_POLL_MS) {
+                Result::Ok(value) => value,
+                Result::Err(_) => return false,
+            };
+        } else if kind == SEND {
+            unhex(in text[start +% 2..end], inout held);
+            if !whole {
+                good = put(inout r, fd, in held.as_slice()) && good;
+                held.clear();
+            }
+        }
+        start = end +% 1;
+    }
+    if !held.is_empty() {
+        good = put(inout r, fd, in held.as_slice()) && good;
+    }
+    socket_close_fd(fd);
+    good
+}
+
+// What arrived is the batches and the exports of the several streams.
+fn took_streams(inout r.{arrived, ready}: Receiver) -> bool {
+    let mut batches: u64 = 0;
+    let mut exports: u64 = 0;
+    loop {
+        match receiver_take(inout r) {
+            Option::Some(arrival) => {
+                if arrival.service == Service::ArrowLogs && arrival.batch.logs.len() == 1 {
+                    batches = batches +% 1;
+                } else if arrival.service == Service::ExportLogs && !arrival.request.is_empty() {
+                    exports = exports +% 1;
+                } else {
+                    return false;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    batches == STREAM_BATCHES && exports == STREAM_EXPORTS
+}
+
+// A client with several streams open at once on one connection.
+fn several(whole: bool, reset: bool) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut text = ChunkSeq::new[u8]();
+    if !streams_recording(reset, inout text) {
+        return false;
+    }
+    let mut r = match receiver_listen(in address(NO_PORT), receiver_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let port = receiver_port(in r);
+    let good = play(inout r, port, in text.as_slice(), whole) && took_streams(inout r);
+    receiver_close(inout r);
+    good
+}
+
+// Two OTAP batches of one log record each, then one OTLP logs export.
+fn replay(inout r: Receiver, port: u16) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    if !play(inout r, port, in golden().as_bytes(), false)
+        || !took_logs(inout r, 1, RECORDED_TIME)
+        || !took_logs(inout r, 1, RECORDED_TIME)
+    {
+        return false;
+    }
+    match receiver_take(inout r) {
+        Option::Some(arrival) =>
+            arrival.service == Service::ExportLogs
+                && !arrival.request.is_empty()
+                && receiver_take(inout r).is_none(),
+        Option::None => false,
+    }
+}
+
+// The recorded client against a receiver of its own, with the default queue.
+fn recorded() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut r = match receiver_listen(in address(NO_PORT), receiver_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let port = receiver_port(in r);
+    let good = replay(inout r, port);
+    receiver_close(inout r);
+    good
+}
+
+// A receiver that serves TLS and takes only a client with a certificate and
+// the token.
+fn secured_config() -> Option[ReceiverConfig] {
+    let mut config = receiver_config();
+    let served = receiver_secure(
+        inout config,
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    );
+    let required = receiver_require_clients(
+        inout config,
+        in include_str("data/ca.pem").as_bytes(),
+    );
+    if !served || !required {
+        return Option::None;
+    }
+    config.tokens.extend(in TOKEN.as_bytes());
+    Option::Some(config)
+}
+
+// One batch from a sender that trusts `roots`, presents its certificate if
+// `proves`, and sends `token`. The result is the sender's.
+fn attempt(
+    inout r: Receiver,
+    port: u16,
+    in batch: Slice[u8],
+    in roots: Slice[u8],
+    proves: bool,
+    in token: Slice[u8],
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    if !sender_secure(inout s, in AUTHORITY.as_bytes(), in roots) {
+        return 1;
+    }
+    if proves
+        && !sender_identify(
+            inout s,
+            in include_str("data/client.pem").as_bytes(),
+            in include_str("data/client.key").as_bytes(),
+        )
+    {
+        return 1;
+    }
+    sender_authorize(inout s, in token, false);
+    let result = deliver(inout r, inout s, in batch);
+    sender_close(inout s);
+    result
+}
+
+fn exports(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut e = exporter_new(
+        address(port),
+        in AUTHORITY.as_bytes(),
+        in "gzip".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    if !exporter_secure(inout e, in AUTHORITY.as_bytes(), in include_str("data/ca.pem").as_bytes())
+        || !exporter_identify(
+            inout e,
+            in include_str("data/client.pem").as_bytes(),
+            in include_str("data/client.key").as_bytes(),
+        )
+    {
+        return 1;
+    }
+    exporter_authorize(inout e, in TOKEN.as_bytes(), false);
+    let mut request = ChunkSeq::new[u8]();
+    for i in 0..LARGE_REQUEST {
+        request.push(wrapping_u8(i & BYTE));
+    }
+    // The second export reuses the connection.
+    for _ in 0..2 {
+        if export(inout r, inout e, Service::ExportLogs, in request.as_slice()) != OK
+            || !took_request(inout r, Service::ExportLogs, in request.as_slice())
+        {
+            return 2;
+        }
+    }
+    exporter_close(inout e);
+    0
+}
+
+fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    let bytes = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return 1,
+    };
+    let roots = include_str("data/ca.pem").as_bytes();
+    let token = TOKEN.as_bytes();
+    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in token) != OK
+        || !took_logs(inout r, 1, LOG_TIME)
+    {
+        return 2;
+    }
+    let exported = exports(inout r, port);
+    if exported != 0 {
+        return 2 +% exported;
+    }
+    // The receiver ends a handshake without a client certificate; the sender
+    // sees the alert or the closed connection.
+    let bare = attempt(inout r, port, in bytes.as_slice(), in roots, false, in token);
+    if bare != SEND_UNTRUSTED && bare != SEND_LOST {
+        return 5;
+    }
+    if attempt(
+        inout r,
+        port,
+        in bytes.as_slice(),
+        in include_str("data/other-ca.pem").as_bytes(),
+        true,
+        in token,
+    )
+        != SEND_UNTRUSTED
+    {
+        return 6;
+    }
+    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in "another".as_bytes())
+        != UNAUTHENTICATED
+    {
+        return 7;
+    }
+    // A token does not leave over cleartext.
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 8,
+    };
+    sender_authorize(inout s, in token, false);
+    if deliver(inout r, inout s, in bytes.as_slice()) != INSECURE_AUTH {
+        return 8;
+    }
+    if receiver_take(inout r).is_some() {
+        return 9;
+    }
+    0
+}
+
+// The checks over TLS, on a receiver of their own. Failures count from
+// `SECURE_FAILED`.
+fn secure() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let config = match secured_config() {
+        Option::Some(value) => value,
+        Option::None => return SECURE_FAILED,
+    };
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return SECURE_FAILED,
+    };
+    let port = receiver_port(in r);
+    let status = over_tls(inout r, port);
+    receiver_close(inout r);
+    if status == 0 {
+        0
+    } else {
+        SECURE_FAILED +% status
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    if !recorded() {
+        return RECORDED_FAILED;
+    }
+    if !several(false, false) {
+        return STREAMS_FAILED;
+    }
+    if !several(true, false) {
+        return WHOLE_FAILED;
+    }
+    if !several(false, true) {
+        return RESET_FAILED;
+    }
+    let secured = secure();
+    if secured != 0 {
+        return secured;
+    }
+    if !closed_after_answer() {
+        return ACK_CLOSE_FAILED;
+    }
+    let mut config = receiver_config();
+    config.queue_depth = QUEUE;
+    config.admission_ms = ADMISSION_MS;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 1,
+    };
+    let port = receiver_port(in r);
+    let status = run(inout r, port);
+    receiver_close(inout r);
+    status
+}

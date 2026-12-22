@@ -30,14 +30,13 @@ fn linked_rust_and_verified_backend_link_no_port_object() {
 
 #[test]
 fn the_query_finds_a_port_outside_the_closure() {
-    let mut found = ports("PORTS_IN_BEACON_ARROW");
+    let mut found = ports("PORTS_IN_CHORUS");
     found.sort();
     assert_eq!(
         found,
         [
-            "//crates/vesper-beacon-arrow:beacon_arrow_vesper",
-            "//crates/vesper-beacon-arrow:ipc_stream",
-            "//crates/vesper-beacon:beacon_vesper",
+            "//crates/vesper-chorus:chorus_vesper",
+            "//crates/vesper-simpulse:simpulse_vesper",
         ]
     );
 }

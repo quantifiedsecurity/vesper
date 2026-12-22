@@ -1,0 +1,389 @@
+// Beacon sends to the collector over OTAP and OTLP, and its file exporter
+// must have written what data/collector.golden lists.
+use @vesper/beacon::HistogramError;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/process::ProcChild;
+use @vesper/beacon-arrow-export::{logs_request, metrics_request, traces_request};
+use @vesper/beacon-arrow-export::otap::{Encoder, Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-grpc::Service;
+use @vesper/beacon-arrow-otap::model::{BatchArrowRecords, Decoded};
+use @vesper/beacon-arrow-telemetry::{Telemetry, TraceStateError};
+use @vesper/beacon-arrow-telemetry::value::AttributeError;
+use @vesper/beacon-arrow-transport::client::{
+    Sender,
+    exporter_authorize,
+    exporter_close,
+    exporter_export,
+    exporter_new,
+    exporter_secure,
+    sender_authorize,
+    sender_close,
+    sender_new,
+    sender_secure,
+    sender_send,
+};
+use @vesper/beacon-arrow-transport::socket::loopback;
+use @vesper/beacon-arrow-transport::wire::batch_write;
+use self::collector::{DEADLINE_MS, HOST_TLS, Ports, TOKEN, file_in, now_ms, pause, put_number, say};
+use self::data::{Word, logs, metrics, traces};
+
+pub const COMPRESSION: Str = "zstd";
+pub const MAX_MESSAGE: u64 = 4194304;
+pub const CALL_MS: u64 = 10000;
+pub const SENT: u64 = 0;
+const UNAUTHENTICATED: u64 = 16;
+const WRONG_TOKEN: Str = "not-the-token";
+const MUST_HOLD: u8 = 43;
+const MUST_NOT_HOLD: u8 = 45;
+const LINE_FEED: u8 = 10;
+const SCALE_KEY: Str = "\"scale\":";
+const WRITTEN_SPAN_ID: u64 = 20;
+
+fn expected() -> Str {
+    include_str("data/collector.golden")
+}
+
+fn sender(port: u16, service: Service, secure: bool) -> Option[Sender] {
+    let mut s = match sender_new(
+        loopback(port),
+        service,
+        in HOST_TLS.as_bytes(),
+        in COMPRESSION.as_bytes(),
+        MAX_MESSAGE,
+        CALL_MS,
+    ) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    if secure {
+        if !sender_secure(
+            inout s,
+            in HOST_TLS.as_bytes(),
+            in include_str("data/ca.pem").as_bytes(),
+        ) {
+            return Option::None;
+        }
+        sender_authorize(inout s, in TOKEN.as_bytes(), false);
+    }
+    Option::Some(s)
+}
+
+// Encode one telemetry batch on `under`'s stream and send it.
+fn send_batch(
+    inout s.{
+        address,
+        allow_insecure,
+        conn.fd,
+        conn.pending,
+        conn.security,
+        conn.sent,
+        conn.set.items,
+        exchange,
+        sending,
+        started_ms,
+        timeout_ms,
+        token
+    }: Sender,
+    inout under: Encoder,
+    signal: Signal,
+    in t: Telemetry,
+) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let error = encode(inout under, signal, in t.data, inout made);
+    if let Reason::Encoded = error.reason {} else {
+        return false;
+    }
+    for i in 0..made.len() {
+        let mut bytes = ChunkSeq::new[u8]();
+        match made.try_get_mut(i) {
+            Option::Some(batch) => batch_write(in batch, inout bytes),
+            Option::None => return false,
+        }
+        if sender_send(inout s, in bytes.as_slice()) != SENT {
+            return false;
+        }
+    }
+    true
+}
+
+// Two trace batches on one stream.
+fn send_traces(port: u16, secure: bool) -> bool
+    eff [Ffi[BeaconNet], Ffi[Crypto], Fail[AttributeError], Fail[TraceStateError]] {
+    let mut s = match sender(port, Service::ArrowTraces, secure) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut under = encoder(default_config());
+    let first = traces(0, Word::CwOtapService, 1, Word::CwRouteA, Option::Some(Word::CwRouteB));
+    let second = traces(1, Word::CwOtapService, 3, Word::CwRouteC, Option::Some(Word::CwRouteD));
+    let ok = send_batch(inout s, inout under, Signal::Traces, in first)
+        && send_batch(inout s, inout under, Signal::Traces, in second);
+    sender_close(inout s);
+    ok
+}
+
+// Metrics, with zstd IPC buffers.
+fn send_metrics(port: u16, secure: bool) -> bool
+    eff [Ffi[BeaconNet], Ffi[Crypto], Fail[AttributeError], Fail[HistogramError]] {
+    let mut s = match sender(port, Service::ArrowMetrics, secure) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut config = default_config();
+    config.zstd = true;
+    let mut under = encoder(config);
+    let points = metrics(
+        Word::CwOtapService,
+        Word::CwOtapGauge,
+        Word::CwOtapSum,
+        Word::CwOtapHistogram,
+        Word::CwOtapExponential,
+    );
+    let ok = send_batch(inout s, inout under, Signal::Metrics, in points);
+    sender_close(inout s);
+    ok
+}
+
+fn send_logs(port: u16, secure: bool) -> bool
+    eff [Ffi[BeaconNet], Ffi[Crypto], Fail[AttributeError]] {
+    let mut s = match sender(port, Service::ArrowLogs, secure) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut under = encoder(default_config());
+    let records = logs(Word::CwOtapService, Word::CwOtapLog);
+    let ok = send_batch(inout s, inout under, Signal::Logs, in records);
+    sender_close(inout s);
+    ok
+}
+
+fn send_otap(port: u16, secure: bool) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    send_traces(port, secure) && send_metrics(port, secure) && send_logs(port, secure)
+}
+
+// Export one OTLP request with `token`; the gRPC status.
+fn export(port: u16, service: Service, in request: Slice[u8], secure: bool, in token: Str) -> u64
+    eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut e = exporter_new(
+        loopback(port),
+        in HOST_TLS.as_bytes(),
+        in COMPRESSION.as_bytes(),
+        MAX_MESSAGE,
+        CALL_MS,
+    );
+    if secure {
+        if !exporter_secure(
+            inout e,
+            in HOST_TLS.as_bytes(),
+            in include_str("data/ca.pem").as_bytes(),
+        ) {
+            return UNAUTHENTICATED;
+        }
+        exporter_authorize(inout e, in token.as_bytes(), false);
+    }
+    let status = exporter_export(inout e, service, in request);
+    exporter_close(inout e);
+    status
+}
+
+fn send_otlp(port: u16, secure: bool) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    let spans = traces(0, Word::CwOtlpService, WRITTEN_SPAN_ID, Word::CwOtlpRoute, Option::None);
+    let span_request = match traces_request(in spans.data) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let points = metrics(
+        Word::CwOtlpService,
+        Word::CwOtlpGauge,
+        Word::CwOtlpSum,
+        Word::CwOtlpHistogram,
+        Word::CwOtlpExponential,
+    );
+    let point_request = metrics_request(in points.data);
+    let records = logs(Word::CwOtlpService, Word::CwOtlpLog);
+    let record_request = logs_request(in records.data);
+    let traced = export(port, Service::ExportTraces, in span_request.as_slice(), secure, in TOKEN);
+    let measured = export(
+        port,
+        Service::ExportMetrics,
+        in point_request.as_slice(),
+        secure,
+        in TOKEN,
+    );
+    let logged = export(port, Service::ExportLogs, in record_request.as_slice(), secure, in TOKEN);
+    if traced != SENT || measured != SENT || logged != SENT {
+        say(in "an OTLP export was refused");
+        return false;
+    }
+    if secure {
+        let intruder = logs(Word::CwIntruderService, Word::CwIntruderLog);
+        let request = logs_request(in intruder.data);
+        let refused = export(
+            port,
+            Service::ExportLogs,
+            in request.as_slice(),
+            secure,
+            in WRONG_TOKEN,
+        );
+        if refused != UNAUTHENTICATED {
+            say(in "the collector did not refuse a wrong token");
+            return false;
+        }
+    }
+    true
+}
+
+fn holds(in text: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > text.len() {
+        return false;
+    }
+    for at in 0..(text.len() -% needle.len() +% 1) {
+        let mut same = true;
+        for i in 0..needle.len() {
+            if text.try_get(at +% i).unwrap_or(0) != needle.try_get(i).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every line of the golden marked `mark` is in the text as asked. The
+// first line that is not is printed.
+fn listed(in text: Slice[u8], mark: u8, present: bool, report: bool) -> bool eff [Ffi[StdProcess]] {
+    let want = expected().as_bytes();
+    let mut line = ChunkSeq::new[u8]();
+    for i in 0..want.len() {
+        let b = want.try_get(i).unwrap_or(0);
+        if b != LINE_FEED {
+            line.push(b);
+            continue;
+        }
+        let whole = line.as_slice();
+        if whole.len() > 1
+            && whole.try_get(0).unwrap_or(0) == mark
+            && holds(in text, in whole[1..whole.len()]) != present
+        {
+            if report {
+                say(in "the collector's output differs from the golden at:");
+                say_bytes(in whole);
+            }
+            return false;
+        }
+        line.truncate(0);
+    }
+    true
+}
+
+fn say_bytes(in bytes: Slice[u8]) eff [Ffi[StdProcess]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in bytes);
+    match String::from_utf8(in line.as_slice()) {
+        Option::Some(text) => say(in text.as_str()),
+        Option::None => (),
+    }
+}
+
+fn written(in dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = file_in(in dir, in "out.json");
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The exponential histograms arrive with Beacon's buckets: its scale.
+fn scale_needle() -> ChunkSeq[u8] eff [Fail[AttributeError], Fail[HistogramError]] {
+    let points = metrics(
+        Word::CwOtlpService,
+        Word::CwOtlpGauge,
+        Word::CwOtlpSum,
+        Word::CwOtlpHistogram,
+        Word::CwOtlpExponential,
+    );
+    let mut needle = ChunkSeq::new[u8]();
+    needle.extend(in SCALE_KEY.as_bytes());
+    match points.data.exp_histograms.try_get(0) {
+        Option::Some(h) => put_number(inout needle, h.scale),
+        Option::None => (),
+    }
+    needle
+}
+
+fn check_output(
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
+    in dir: Slice[u8],
+) -> bool
+    eff [
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[HistogramError],
+    ] {
+    let started = now_ms();
+    let mut text = written(in dir);
+    loop {
+        if listed(in text.as_slice(), MUST_HOLD, true, false) {
+            break;
+        }
+        if !pause(inout child) || now_ms() -% started > DEADLINE_MS {
+            let _ = listed(in text.as_slice(), MUST_HOLD, true, true);
+            return false;
+        }
+        text = written(in dir);
+    }
+    let scale = scale_needle();
+    if !holds(in text.as_slice(), in scale.as_slice()) {
+        say(in "the exponential histogram's scale is not in the output");
+        return false;
+    }
+    listed(in text.as_slice(), MUST_NOT_HOLD, false, true)
+}
+
+// The whole inbound check against a collector that is listening.
+pub fn inbound(
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
+    in ports: Ports,
+    in dir: Slice[u8],
+    secure: bool,
+) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    if !send_otap(ports.arrow_in, secure) {
+        say(in "the collector did not take the OTAP batches");
+        return false;
+    }
+    if !send_otlp(ports.otlp_in, secure) {
+        return false;
+    }
+    check_output(inout child, in dir)
+}

@@ -1,0 +1,1170 @@
+// The owner of a Vulkan device and everything made on it.
+//
+// Buffers, kernels and recordings are named by ids that only the `Gpu` that
+// made them accepts, and an id stops resolving once its object is freed, so
+// nothing is used after it is freed. The `Gpu` tracks which submission last
+// used each object: host access and freeing wait for it first. `close_gpu`
+// frees whatever is left and returns how many submissions were never waited
+// for.
+use self::errors::{SHAPE_RECORDING_STATE, foreign_error, raise_gpu, shape_error};
+use @vesper/tensor::error::{SHAPE_INVALID_GQA_RATIO, TensorError};
+use @vesper/tensor::shape::gqa_ratio;
+use self::runtime::{
+    BpBuffers,
+    BpKernels,
+    BpRun,
+    Buf,
+    Dev,
+    GpuErr,
+    Kern,
+    Rec,
+    StepModel,
+    StepSession,
+    StepShape,
+    TensorKs,
+    bp_run,
+    buffer_free,
+    buffer_new,
+    buffer_read,
+    buffer_read_floats,
+    buffer_read_words,
+    buffer_write,
+    buffer_write_floats,
+    buffer_write_word,
+    close,
+    completed,
+    device_strings,
+    kernel_free,
+    kernel_new,
+    open,
+    rec_dispatch_words,
+    rec_free,
+    rec_new,
+    rec_submit,
+    tk_attention,
+    tk_kv_write,
+    tk_matmul,
+    tk_rms_norm,
+    tk_rope,
+    tk_step,
+    tk_swiglu,
+    wait_idle,
+    wait_value,
+};
+
+// `VkPhysicalDeviceType`.
+const DEVICE_INTEGRATED: u64 = 1;
+const DEVICE_DISCRETE: u64 = 2;
+const DEVICE_VIRTUAL: u64 = 3;
+const DEVICE_CPU: u64 = 4;
+// The fields of a packed Vulkan API version.
+const API_MAJOR_SHIFT: u64 = 22;
+const API_MAJOR_MASK: u64 = 127;
+const API_MINOR_SHIFT: u64 = 12;
+const API_MINOR_MASK: u64 = 1023;
+const API_PATCH_MASK: u64 = 4095;
+// The software rasterizer's name in the device or driver name.
+const LAVAPIPE: Str = "llvmpipe";
+// The states of a recording slot.
+const RECORD_FREE: u64 = 0;
+const RECORD_OPEN: u64 = 1;
+const RECORD_SUBMITTED: u64 = 2;
+// The size of the allocation whose address identifies a device.
+const SERIAL_BYTES: u64 = 1;
+// Words per layer of `step`'s layer list: nine weights, then keys and values.
+pub const LAYER_BUFFERS: u64 = 11;
+
+pub copy struct BufferId {
+    gpu: u64,
+    index: u64,
+    generation: u64,
+}
+
+// Whether `a` and `b` name the same buffer.
+pub fn same_buffer(a: BufferId, b: BufferId) -> bool {
+    a.gpu == b.gpu && a.index == b.index && a.generation == b.generation
+}
+
+pub copy struct KernelId {
+    gpu: u64,
+    index: u64,
+    generation: u64,
+}
+
+pub copy struct RecordingId {
+    gpu: u64,
+    index: u64,
+    generation: u64,
+}
+
+// Work handed to the queue: its recording and the timeline value it signals.
+pub copy struct Submitted {
+    recording: RecordingId,
+    pub value: u64,
+}
+
+// A dispatch: the workgroup counts.
+pub copy struct Groups {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+pub fn groups(x: u32) -> Groups {
+    Groups { x, y: 1, z: 1 }
+}
+
+// The compiled tensor kernels (module kernels).
+pub copy struct TensorKernels {
+    pub matmul: KernelId,
+    pub rms_norm: KernelId,
+    pub rope: KernelId,
+    pub swiglu: KernelId,
+    pub kv_write: KernelId,
+    pub attention: KernelId,
+}
+
+// The broadphase's kernels and buffers (module broadphase).
+pub copy struct BroadphaseKernels {
+    pub keys: KernelId,
+    pub sort: KernelId,
+    pub sweep: KernelId,
+    pub scan: KernelId,
+}
+
+pub copy struct BroadphaseBuffers {
+    pub boxes: BufferId,
+    pub keys: BufferId,
+    pub ids: BufferId,
+    pub counts: BufferId,
+    pub offsets: BufferId,
+    pub pairs: BufferId,
+}
+
+// A session's buffers and the model's global ones, for `step`.
+pub copy struct SessionBuffers {
+    pub table: BufferId,
+    pub x: BufferId,
+    pub xb: BufferId,
+    pub q: BufferId,
+    pub k: BufferId,
+    pub v: BufferId,
+    pub att: BufferId,
+    pub hb: BufferId,
+    pub hb2: BufferId,
+    pub logits: BufferId,
+}
+
+pub copy struct ModelBuffers {
+    pub rms_final: BufferId,
+    pub classifier: BufferId,
+    pub freqs: BufferId,
+}
+
+// What the runtime found when it opened the device.
+pub struct DeviceInfo {
+    pub name: ChunkSeq[u8],
+    // `VkPhysicalDeviceDriverProperties::driverName`, e.g. `llvmpipe`.
+    pub driver_name: ChunkSeq[u8],
+    // `VkPhysicalDeviceDriverProperties::driverInfo`.
+    pub driver_info: ChunkSeq[u8],
+    // The packed Vulkan API version of the device.
+    pub api_version: u64,
+    pub device_type: u64,
+    pub max_workgroup_invocations: u64,
+    pub max_storage_buffer_range: u64,
+}
+
+pub fn api_major(version: u64) -> u64 {
+    bit_shr(version, API_MAJOR_SHIFT) & API_MAJOR_MASK
+}
+
+pub fn api_minor(version: u64) -> u64 {
+    bit_shr(version, API_MINOR_SHIFT) & API_MINOR_MASK
+}
+
+pub fn api_patch(version: u64) -> u64 {
+    version & API_PATCH_MASK
+}
+
+pub fn is_integrated_gpu(in info: DeviceInfo) -> bool {
+    info.device_type == DEVICE_INTEGRATED
+}
+
+pub fn is_discrete_gpu(in info: DeviceInfo) -> bool {
+    info.device_type == DEVICE_DISCRETE
+}
+
+pub fn is_virtual_gpu(in info: DeviceInfo) -> bool {
+    info.device_type == DEVICE_VIRTUAL
+}
+
+pub fn is_cpu(in info: DeviceInfo) -> bool {
+    info.device_type == DEVICE_CPU
+}
+
+fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    let n = needle.len();
+    if n > hay.len() {
+        return false;
+    }
+    for start in 0..hay.len() -% n +% 1 {
+        if hay[start..start +% n].eq(in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether this is Mesa's software rasterizer (lavapipe).
+pub fn is_lavapipe(in info: DeviceInfo) -> bool {
+    info.device_type == DEVICE_CPU
+        && (contains(in info.name.as_slice(), in LAVAPIPE.as_bytes())
+            || contains(in info.driver_name.as_slice(), in LAVAPIPE.as_bytes()))
+}
+
+copy struct BufferSlot {
+    buf: Buf,
+    busy_until: u64,
+    generation: u64,
+    live: bool,
+}
+
+copy struct KernelSlot {
+    kern: Kern,
+    busy_until: u64,
+    generation: u64,
+    live: bool,
+}
+
+struct RecordSlot {
+    state: u64,
+    generation: u64,
+    value: u64,
+    dispatches: u64,
+    rec: Rec,
+    buffers: ChunkSeq[u64],
+    kernels: ChunkSeq[u64],
+}
+
+// One open device and queue with all its objects.
+pub struct Gpu {
+    dev: Dev,
+    // An address no later device gets, which identifies this one's ids.
+    serial: u64,
+    issued: u64,
+    buffers: ChunkSeq[BufferSlot],
+    kernels: ChunkSeq[KernelSlot],
+    records: ChunkSeq[RecordSlot],
+}
+
+// Opens the first Vulkan 1.2 compute device with timeline semaphores whose
+// name contains `wanted` (any device when `wanted` is empty).
+pub fn open_gpu(in wanted: Str) -> Gpu
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let dev = open(in wanted);
+    // Never freed, so that the address stays unique.
+    Gpu {
+        dev,
+        serial: LibC::calloc(SERIAL_BYTES, 1),
+        issued: 0,
+        buffers: ChunkSeq::new[BufferSlot](),
+        kernels: ChunkSeq::new[KernelSlot](),
+        records: ChunkSeq::new[RecordSlot](),
+    }
+}
+
+// Waits for the device to be idle, frees every object and closes it. Returns
+// the number of submissions that were never waited for.
+pub fn close_gpu(sink gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let dev = gpu.dev;
+    wait_idle(in dev);
+    let mut leaked: u64 = 0;
+    for i in 0..gpu.records.len() {
+        match gpu.records.try_get_mut(i) {
+            Some(slot) => {
+                if slot.state == RECORD_SUBMITTED {
+                    leaked = leaked +% 1;
+                }
+                if slot.state != RECORD_FREE {
+                    rec_free(in dev, in slot.rec);
+                    slot.state = RECORD_FREE;
+                }
+            }
+            None => {}
+        }
+    }
+    for i in 0..gpu.kernels.len() {
+        let slot = gpu.kernels[i];
+        if slot.live {
+            kernel_free(in dev, in slot.kern);
+        }
+    }
+    for i in 0..gpu.buffers.len() {
+        let slot = gpu.buffers[i];
+        if slot.live {
+            buffer_free(in dev, in slot.buf);
+        }
+    }
+    close(in dev);
+    leaked
+}
+
+fn foreign[T]() -> T eff [Fail[GpuErr]] {
+    Fail::raise(foreign_error())
+}
+
+// The CPU kernel's refusal of head counts that do not divide.
+fn invalid_ratio() eff [Fail[TensorError]] {
+    Fail::raise(TensorError::BadShape(SHAPE_INVALID_GQA_RATIO));
+}
+
+fn recording_state() eff [Fail[GpuErr]] {
+    Fail::raise(shape_error(SHAPE_RECORDING_STATE));
+}
+
+impl Gpu {
+    // Identifies this device among all that were opened.
+    fn identity(in self) -> u64 {
+        self.serial
+    }
+
+    pub fn info(in self) -> DeviceInfo
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let strings = device_strings(in self.dev);
+        let mut name = ChunkSeq::new[u8]();
+        let mut driver_name = ChunkSeq::new[u8]();
+        let mut driver_info = ChunkSeq::new[u8]();
+        let mut field: u64 = 0;
+        for i in 0..strings.len() {
+            let b = strings[i];
+            if b == 0 {
+                field = field +% 1;
+            } else if field == 0 {
+                name.push(b);
+            } else if field == 1 {
+                driver_name.push(b);
+            } else if field == 2 {
+                driver_info.push(b);
+            }
+        }
+        DeviceInfo {
+            name,
+            driver_name,
+            driver_info,
+            api_version: self.dev.api_version,
+            device_type: self.dev.device_type,
+            max_workgroup_invocations: self.dev.max_invocations,
+            max_storage_buffer_range: self.dev.max_range,
+        }
+    }
+
+    // The timeline value of the last completed submission.
+    pub fn completed_value(in self) -> u64 eff [Ffi[Vk], Fail[GpuErr]] {
+        completed(in self.dev)
+    }
+
+    // The timeline value of the last submission handed out.
+    pub fn issued_value(in self) -> u64 {
+        self.issued
+    }
+
+    fn buffer_slot(in self, b: BufferId) -> BufferSlot eff [Fail[GpuErr], Fail[RuntimeError]] {
+        if b.gpu != self.identity() || b.index >= self.buffers.len() {
+            return foreign();
+        }
+        let slot = self.buffers[b.index];
+        if !slot.live || slot.generation != b.generation {
+            return foreign();
+        }
+        slot
+    }
+
+    fn kernel_slot(in self, k: KernelId) -> KernelSlot eff [Fail[GpuErr], Fail[RuntimeError]] {
+        if k.gpu != self.identity() || k.index >= self.kernels.len() {
+            return foreign();
+        }
+        let slot = self.kernels[k.index];
+        if !slot.live || slot.generation != k.generation {
+            return foreign();
+        }
+        slot
+    }
+
+    fn settle(in self, busy_until: u64)
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        if busy_until != 0 {
+            wait_value(in self.dev, busy_until);
+        }
+    }
+
+    // The runtime's buffer of `b` once no submission is using it.
+    fn idle_buffer(in self, b: BufferId) -> Buf
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let slot = self.buffer_slot(b);
+        self.settle(slot.busy_until);
+        slot.buf
+    }
+
+    // A zero-filled storage buffer of `bytes` bytes, rounded up to four.
+    pub fn buffer(inout self, bytes: u64) -> BufferId
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = buffer_new(in self.dev, bytes);
+        let gpu = self.identity();
+        for i in 0..self.buffers.len() {
+            let slot = self.buffers[i];
+            if !slot.live {
+                let generation = slot.generation +% 1;
+                self.buffers.set(i, BufferSlot { buf, busy_until: 0, generation, live: true });
+                return BufferId { gpu, index: i, generation };
+            }
+        }
+        let index = self.buffers.len();
+        self.buffers.push(BufferSlot { buf, busy_until: 0, generation: 0, live: true });
+        BufferId { gpu, index, generation: 0 }
+    }
+
+    // A buffer's size in bytes (a multiple of four).
+    pub fn len(in self, b: BufferId) -> u64 eff [Fail[GpuErr], Fail[RuntimeError]] {
+        self.buffer_slot(b).buf.len
+    }
+
+    pub fn free_buffer(inout self, b: BufferId)
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let slot = self.buffer_slot(b);
+        self.settle(slot.busy_until);
+        buffer_free(in self.dev, in slot.buf);
+        match self.buffers.try_get_mut(b.index) {
+            Some(stored) => {
+                stored.live = false;
+            }
+            None => {}
+        }
+    }
+
+    // Host access waits for every submission that bound the buffer.
+    pub fn write(inout self, b: BufferId, offset: u64, in data: Slice[u8])
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_write(in buf, offset, in data);
+    }
+
+    pub fn read(in self, b: BufferId, offset: u64, inout r#out: Slice[u8])
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_read(in buf, offset, inout r#out);
+    }
+
+    pub fn write_floats(inout self, b: BufferId, offset: u64, in values: Slice[f32])
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_write_floats(in buf, offset, in values);
+    }
+
+    pub fn read_floats(in self, b: BufferId, offset: u64, inout r#out: Slice[f32])
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_read_floats(in buf, offset, inout r#out);
+    }
+
+    // Reads complete words from a byte offset. A range error leaves the whole
+    // destination untouched.
+    pub fn read_words(in self, b: BufferId, offset: u64, inout words: Slice[u32])
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_read_words(in buf, offset, inout words);
+    }
+
+    pub fn write_word(inout self, b: BufferId, offset: u64, value: u32)
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let buf = self.idle_buffer(b);
+        buffer_write_word(in buf, offset, value);
+    }
+
+    // A compute pipeline for entry point `entry` of the SPIR-V module `spirv`,
+    // which must bind exactly `bindings` storage buffers at set 0 and declare
+    // at most `immediate_bytes` immediate bytes. The module must be valid
+    // SPIR-V for the device: the interface check reads declarations only.
+    pub fn kernel_from_spirv(
+        inout self,
+        in spirv: Slice[u8],
+        in entry: Str,
+        bindings: u64,
+        immediate_bytes: u64,
+    ) -> KernelId eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = kernel_new(in self.dev, in spirv, in entry, bindings, immediate_bytes);
+        let gpu = self.identity();
+        for i in 0..self.kernels.len() {
+            let slot = self.kernels[i];
+            if !slot.live {
+                let generation = slot.generation +% 1;
+                self.kernels.set(i, KernelSlot { kern, busy_until: 0, generation, live: true });
+                return KernelId { gpu, index: i, generation };
+            }
+        }
+        let index = self.kernels.len();
+        self.kernels.push(KernelSlot { kern, busy_until: 0, generation: 0, live: true });
+        KernelId { gpu, index, generation: 0 }
+    }
+
+    pub fn free_kernel(inout self, k: KernelId)
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let slot = self.kernel_slot(k);
+        self.settle(slot.busy_until);
+        kernel_free(in self.dev, in slot.kern);
+        match self.kernels.try_get_mut(k.index) {
+            Some(stored) => {
+                stored.live = false;
+            }
+            None => {}
+        }
+    }
+
+    // Starts recording a command buffer.
+    pub fn record(inout self) -> RecordingId
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let gpu = self.identity();
+        // The first freed slot, or one past the last.
+        let count = self.records.len();
+        let mut index = count;
+        let mut generation: u64 = 0;
+        for i in 0..count {
+            match self.records.try_get_mut(i) {
+                Some(slot) => {
+                    if index == count && slot.state == RECORD_FREE {
+                        index = i;
+                        generation = slot.generation +% 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        let rec = rec_new(in self.dev);
+        if index == count {
+            self.records.push(
+                RecordSlot {
+                    state: RECORD_OPEN,
+                    generation,
+                    value: 0,
+                    dispatches: 0,
+                    rec,
+                    buffers: ChunkSeq::new[u64](),
+                    kernels: ChunkSeq::new[u64](),
+                },
+            );
+        } else {
+            match self.records.try_get_mut(index) {
+                Some(slot) => {
+                    slot.state = RECORD_OPEN;
+                    slot.generation = generation;
+                    slot.value = 0;
+                    slot.dispatches = 0;
+                    slot.rec = rec;
+                    slot.buffers = ChunkSeq::new[u64]();
+                    slot.kernels = ChunkSeq::new[u64]();
+                }
+                None => {}
+            }
+        }
+        RecordingId { gpu, index, generation }
+    }
+
+    // The state of the recording `r`, which must be of this device and not
+    // yet freed.
+    fn record_state(inout self, r: RecordingId) -> u64 eff [Fail[GpuErr]] {
+        if r.gpu != self.identity() {
+            return foreign();
+        }
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                if slot.generation != r.generation || slot.state == RECORD_FREE {
+                    return foreign();
+                }
+                slot.state
+            }
+            None => foreign(),
+        }
+    }
+
+    // Dispatches recorded so far.
+    pub fn dispatches(inout self, r: RecordingId) -> u64 eff [Fail[GpuErr]] {
+        let _ = self.record_state(r);
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => slot.dispatches,
+            None => foreign(),
+        }
+    }
+
+    // Keeps the bound objects busy until the recording's submission completes.
+    fn retain(
+        inout self,
+        r: RecordingId,
+        in buffers: Slice[u64],
+        in kernels: Slice[u64],
+        count: u64,
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                for i in 0..buffers.len() {
+                    slot.buffers.push(buffers[i]);
+                }
+                for i in 0..kernels.len() {
+                    slot.kernels.push(kernels[i]);
+                }
+                slot.dispatches = slot.dispatches + count;
+            }
+            None => {}
+        }
+    }
+
+    // Records `kernel` over `count` workgroups with `buffers` at bindings 0..
+    // and `words` as its immediate block, followed by a memory barrier.
+    pub fn dispatch(
+        inout self,
+        r: RecordingId,
+        kernel: KernelId,
+        in buffers: Slice[BufferId],
+        in words: Slice[u32],
+        count: Groups,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(kernel).kern;
+        let mut handles = ChunkSeq::new[u64]();
+        let mut bound = ChunkSeq::new[u64]();
+        for i in 0..buffers.len() {
+            let id = buffers[i];
+            handles.push(self.buffer_slot(id).buf.buffer);
+            bound.push(id.index);
+        }
+        if self.record_state(r) != RECORD_OPEN {
+            recording_state();
+        }
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                rec_dispatch_words(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in handles.as_slice(),
+                    in words,
+                    count.x,
+                    count.y,
+                    count.z,
+                );
+            }
+            None => {}
+        }
+        let mut used = ChunkSeq::new[u64]();
+        used.push(kernel.index);
+        self.retain(r, in bound.as_slice(), in used.as_slice(), 1);
+    }
+
+    // Ends recording and submits to the queue. The submission waits for the
+    // previous timeline value, so submissions complete in order and see each
+    // other's writes.
+    pub fn submit(inout self, r: RecordingId) -> Submitted
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        if self.record_state(r) != RECORD_OPEN {
+            recording_state();
+        }
+        let dev = self.dev;
+        let previous = self.issued;
+        let mut value: u64 = 0;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                value = rec_submit(in dev, in slot.rec, previous);
+                slot.value = value;
+                slot.state = RECORD_SUBMITTED;
+            }
+            None => {}
+        }
+        self.issued = value;
+        self.mark_busy(r, value);
+        Submitted { recording: r, value }
+    }
+
+    fn mark_busy(inout self, r: RecordingId, value: u64) eff [Fail[RuntimeError]] {
+        let mut buffers = ChunkSeq::new[u64]();
+        let mut kernels = ChunkSeq::new[u64]();
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                for i in 0..slot.buffers.len() {
+                    buffers.push(slot.buffers[i]);
+                }
+                for i in 0..slot.kernels.len() {
+                    kernels.push(slot.kernels[i]);
+                }
+            }
+            None => {}
+        }
+        for i in 0..buffers.len() {
+            let at = buffers[i];
+            let mut slot = self.buffers[at];
+            slot.busy_until = value;
+            self.buffers.set(at, slot);
+        }
+        for i in 0..kernels.len() {
+            let at = kernels[i];
+            let mut slot = self.kernels[at];
+            slot.busy_until = value;
+            self.kernels.set(at, slot);
+        }
+    }
+
+    // Whether the device has signalled the submission's value.
+    pub fn is_complete(in self, s: Submitted) -> bool eff [Ffi[Vk], Fail[GpuErr]] {
+        completed(in self.dev) >= s.value
+    }
+
+    fn free_record(inout self, r: RecordingId) eff [Ffi[Vk], Fail[RuntimeError]] {
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                rec_free(in dev, in slot.rec);
+                slot.state = RECORD_FREE;
+            }
+            None => {}
+        }
+    }
+
+    // Blocks until the device signals the submission's value, then frees its
+    // command buffer and descriptor sets.
+    pub fn wait(inout self, s: Submitted)
+        eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        if self.record_state(s.recording) != RECORD_SUBMITTED {
+            recording_state();
+        }
+        let dev = self.dev;
+        let failure: Outcome = handle Fail[GpuErr] in {
+            wait_value(in dev, s.value);
+            Outcome { failed: false, error: foreign_error() }
+        } with {
+            return v => v,
+            raise(e, _) => Outcome { failed: true, error: e },
+        };
+        if failure.failed {
+            // The device is lost or similar: idle before anything is freed.
+            wait_idle(in dev);
+        }
+        self.free_record(s.recording);
+        if failure.failed {
+            raise_gpu(failure.error);
+        }
+    }
+
+    // Drops an unsubmitted recording.
+    pub fn discard(inout self, r: RecordingId) eff [Ffi[Vk], Fail[GpuErr], Fail[RuntimeError]] {
+        if self.record_state(r) != RECORD_OPEN {
+            recording_state();
+        }
+        self.free_record(r);
+    }
+
+    fn open_record(inout self, r: RecordingId) eff [Fail[GpuErr]] {
+        if self.record_state(r) != RECORD_OPEN {
+            recording_state();
+        }
+    }
+
+    fn kernels_of(in self, ks: TensorKernels) -> TensorKs eff [Fail[GpuErr], Fail[RuntimeError]] {
+        TensorKs {
+            matmul: self.kernel_slot(ks.matmul).kern,
+            rms_norm: self.kernel_slot(ks.rms_norm).kern,
+            rope: self.kernel_slot(ks.rope).kern,
+            swiglu: self.kernel_slot(ks.swiglu).kern,
+            kv_write: self.kernel_slot(ks.kv_write).kern,
+            attention: self.kernel_slot(ks.attention).kern,
+        }
+    }
+
+    fn retain_one(inout self, r: RecordingId, kernel: KernelId, in buffers: Slice[u64])
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut used = ChunkSeq::new[u64]();
+        used.push(kernel.index);
+        self.retain(r, in buffers, in used.as_slice(), 1);
+    }
+
+    // `out[r, c] = sum_i w[c, i] * a[r, i]` for `a: [m, k]`, `w: [n, k]`;
+    // with `accumulate` the sum is added to `out`.
+    pub fn matmul(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        a: BufferId,
+        w: BufferId,
+        r#out: BufferId,
+        m: u64,
+        n: u64,
+        k: u64,
+        accumulate: bool,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(ks.matmul).kern;
+        let ab = self.buffer_slot(a).buf;
+        let wb = self.buffer_slot(w).buf;
+        let ob = self.buffer_slot(r#out).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_matmul(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in ab,
+                    in wb,
+                    in ob,
+                    m,
+                    n,
+                    k,
+                    accumulate,
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(a.index);
+        bound.push(w.index);
+        bound.push(r#out.index);
+        self.retain_one(r, ks.matmul, in bound.as_slice());
+    }
+
+    // RMSNorm of each of `rows` rows of width `n`.
+    pub fn rms_norm(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        x: BufferId,
+        weight: BufferId,
+        r#out: BufferId,
+        rows: u64,
+        n: u64,
+        epsilon: f32,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(ks.rms_norm).kern;
+        let xb = self.buffer_slot(x).buf;
+        let wb = self.buffer_slot(weight).buf;
+        let ob = self.buffer_slot(r#out).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        let bits = to_bits_f32(epsilon);
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_rms_norm(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in xb,
+                    in wb,
+                    in ob,
+                    rows,
+                    n,
+                    bits,
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(x.index);
+        bound.push(weight.index);
+        bound.push(r#out.index);
+        self.retain_one(r, ks.rms_norm, in bound.as_slice());
+    }
+
+    // RoPE in place over `len` floats of whole heads of width `head_dim`, with
+    // the `head_dim / 2` frequencies of `rope_frequencies` in `freqs`.
+    pub fn rope(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        x: BufferId,
+        freqs: BufferId,
+        len: u64,
+        head_dim: u64,
+        position: u64,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(ks.rope).kern;
+        let xb = self.buffer_slot(x).buf;
+        let fb = self.buffer_slot(freqs).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_rope(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in xb,
+                    in fb,
+                    len,
+                    head_dim,
+                    position,
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(x.index);
+        bound.push(freqs.index);
+        self.retain_one(r, ks.rope, in bound.as_slice());
+    }
+
+    // `gate[i] = silu(gate[i]) * up[i]` for `n` elements.
+    pub fn swiglu(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        gate: BufferId,
+        up: BufferId,
+        n: u64,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(ks.swiglu).kern;
+        let gb = self.buffer_slot(gate).buf;
+        let ub = self.buffer_slot(up).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_swiglu(in dev, inout slot.rec, in kern, in gb, in ub, n, false);
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(gate.index);
+        bound.push(up.index);
+        self.retain_one(r, ks.swiglu, in bound.as_slice());
+    }
+
+    // Stores `k` and `v` (`kv_dim` floats each) at `position` of the paged
+    // sequence whose page table is `table`.
+    pub fn kv_write(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        k: BufferId,
+        v: BufferId,
+        table: BufferId,
+        keys: BufferId,
+        values: BufferId,
+        position: u64,
+        kv_dim: u64,
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kern = self.kernel_slot(ks.kv_write).kern;
+        let kb = self.buffer_slot(k).buf;
+        let vb = self.buffer_slot(v).buf;
+        let tb = self.buffer_slot(table).buf;
+        let keyb = self.buffer_slot(keys).buf;
+        let valb = self.buffer_slot(values).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_kv_write(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in kb,
+                    in vb,
+                    in tb,
+                    in keyb,
+                    in valb,
+                    position,
+                    kv_dim,
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(k.index);
+        bound.push(v.index);
+        bound.push(table.index);
+        bound.push(keys.index);
+        bound.push(values.index);
+        self.retain_one(r, ks.kv_write, in bound.as_slice());
+    }
+
+    // Paged grouped-query attention of `q` (`[query_heads, head_dim]`) over
+    // `tokens` tokens into `out`. Out-of-range page-table entries cannot read
+    // outside `keys` and `values` (every access is clamped); they read wrong
+    // data.
+    pub fn attention(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        q: BufferId,
+        keys: BufferId,
+        values: BufferId,
+        table: BufferId,
+        r#out: BufferId,
+        query_heads: u64,
+        kv_heads: u64,
+        head_dim: u64,
+        tokens: u64,
+    )
+        eff [
+            Ffi[Vk],
+            Ffi[LibC],
+            Fail[GpuErr],
+            Fail[TensorError],
+            Fail[RuntimeError],
+            Fail[ArithOverflow]
+        ] {
+        if gqa_ratio(query_heads, kv_heads) == 0 {
+            invalid_ratio();
+        }
+        let kern = self.kernel_slot(ks.attention).kern;
+        let qb = self.buffer_slot(q).buf;
+        let keyb = self.buffer_slot(keys).buf;
+        let valb = self.buffer_slot(values).buf;
+        let tb = self.buffer_slot(table).buf;
+        let ob = self.buffer_slot(r#out).buf;
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_attention(
+                    in dev,
+                    inout slot.rec,
+                    in kern,
+                    in qb,
+                    in keyb,
+                    in valb,
+                    in tb,
+                    in ob,
+                    query_heads,
+                    kv_heads,
+                    head_dim,
+                    tokens,
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        bound.push(q.index);
+        bound.push(keys.index);
+        bound.push(values.index);
+        bound.push(table.index);
+        bound.push(r#out.index);
+        self.retain_one(r, ks.attention, in bound.as_slice());
+    }
+
+    // Records one llama2.c decode step (module tensor). `layers` holds
+    // `LAYER_BUFFERS` buffers per layer: rms_attention, wq, wk, wv, wo,
+    // rms_ffn, w1, w2, w3, keys and values.
+    pub fn step(
+        inout self,
+        r: RecordingId,
+        ks: TensorKernels,
+        shape: StepShape,
+        session: SessionBuffers,
+        model: ModelBuffers,
+        in layers: Slice[BufferId],
+    ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let kernels = self.kernels_of(ks);
+        let mut bound = ChunkSeq::new[u64]();
+        let raw = StepSession {
+            table: self.bind(session.table, inout bound),
+            x: self.bind(session.x, inout bound),
+            xb: self.bind(session.xb, inout bound),
+            q: self.bind(session.q, inout bound),
+            k: self.bind(session.k, inout bound),
+            v: self.bind(session.v, inout bound),
+            att: self.bind(session.att, inout bound),
+            hb: self.bind(session.hb, inout bound),
+            hb2: self.bind(session.hb2, inout bound),
+            logits: self.bind(session.logits, inout bound),
+        };
+        let weights = StepModel {
+            rms_final: self.bind(model.rms_final, inout bound),
+            classifier: self.bind(model.classifier, inout bound),
+            freqs: self.bind(model.freqs, inout bound),
+        };
+        let mut words = ChunkSeq::new[u64]();
+        for i in 0..layers.len() {
+            let buf = self.bind(layers[i], inout bound);
+            words.push(buf.buffer);
+            words.push(buf.len);
+        }
+        self.open_record(r);
+        let dev = self.dev;
+        match self.records.try_get_mut(r.index) {
+            Some(slot) => {
+                tk_step(
+                    in dev,
+                    inout slot.rec,
+                    in kernels,
+                    in shape,
+                    in raw,
+                    in weights,
+                    in words.as_slice(),
+                    false,
+                );
+            }
+            None => {}
+        }
+        let mut used = ChunkSeq::new[u64]();
+        used.push(ks.matmul.index);
+        used.push(ks.rms_norm.index);
+        used.push(ks.rope.index);
+        used.push(ks.swiglu.index);
+        used.push(ks.kv_write.index);
+        used.push(ks.attention.index);
+        let count = shape.layers * STEP_LAYER_DISPATCHES + STEP_FINAL_DISPATCHES;
+        self.retain(r, in bound.as_slice(), in used.as_slice(), count);
+    }
+
+    fn bind(in self, b: BufferId, inout bound: ChunkSeq[u64]) -> Buf
+        eff [Fail[GpuErr], Fail[RuntimeError]] {
+        let buf = self.buffer_slot(b).buf;
+        bound.push(b.index);
+        buf
+    }
+
+    // Runs the whole broadphase over `n` boxes of `words` in one submission
+    // and returns the number of overlapping pairs.
+    pub fn broadphase(
+        inout self,
+        kernels: BroadphaseKernels,
+        buffers: BroadphaseBuffers,
+        in words: Slice[u8],
+        n: u64,
+        max_pairs: u64,
+    ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+        let ks = BpKernels {
+            keys: self.kernel_slot(kernels.keys).kern,
+            sort: self.kernel_slot(kernels.sort).kern,
+            sweep: self.kernel_slot(kernels.sweep).kern,
+            scan: self.kernel_slot(kernels.scan).kern,
+        };
+        let raw = BpBuffers {
+            boxes: self.idle_buffer(buffers.boxes),
+            keys: self.idle_buffer(buffers.keys),
+            ids: self.idle_buffer(buffers.ids),
+            counts: self.idle_buffer(buffers.counts),
+            offsets: self.idle_buffer(buffers.offsets),
+            pairs: self.idle_buffer(buffers.pairs),
+        };
+        let run: BpRun = bp_run(in self.dev, in ks, in raw, in words, n, max_pairs, self.issued);
+        if run.value != 0 {
+            self.issued = run.value;
+        }
+        if run.err.kind != 0 {
+            raise_gpu(run.err);
+        }
+        run.total
+    }
+}
+
+// Dispatches of one decode step, per layer and at the end.
+const STEP_LAYER_DISPATCHES: u64 = 14;
+const STEP_FINAL_DISPATCHES: u64 = 2;
+
+copy struct Outcome {
+    failed: bool,
+    error: GpuErr,
+}

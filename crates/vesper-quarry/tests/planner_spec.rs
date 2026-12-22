@@ -224,7 +224,7 @@ fn render_value(v: &Value) -> String {
 }
 
 fn render(cases: &[Case], s: &Store<SimDevice>) -> String {
-    let engine = VectorEngine::portable();
+    let engine = VectorEngine::new();
     let mut out = String::new();
     for case in cases {
         let defs: Vec<ParamDef> = case.params.iter().map(|(d, _)| d.clone()).collect();

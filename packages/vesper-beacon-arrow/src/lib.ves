@@ -1,0 +1,445 @@
+// @vesper/beacon-arrow: the shared pieces of the Beacon exporters, among them
+// the layout of the `vesper.beacon.spans/1` Arrow IPC stream, the OTAP
+// protobuf messages, identifier codecs and attribute checks.
+use self::attributes::{check_attr_key, check_attr_shape, format_fingerprint_str};
+use self::cbor::scan_cbor_cell;
+use self::histogram::{check_exp_side, checked_total, used_bins};
+use self::id_codecs::{
+    decode_ids,
+    delta_decode,
+    delta_encode,
+    encode_ids,
+    parse_id_codec,
+    quasi_decode,
+    quasi_encode,
+    row_delta_decode,
+    row_delta_encode,
+};
+use self::ipc_read::{
+    check_buffer_desc,
+    check_buffer_width,
+    check_field_node,
+    compressed_buf_len,
+    parse_ipc_message_prefix,
+};
+use self::proto::{
+    batch_headers_into,
+    batch_headers_len,
+    batch_id_into,
+    batch_id_len,
+    payload_entry_into,
+    payload_entry_len,
+    scan_batch,
+    scan_payload,
+    scan_status,
+    status_into,
+    status_len,
+};
+use self::scalars::{
+    add_payload,
+    batch_signal,
+    be_u128,
+    charge_budget,
+    check_nonneg_time,
+    check_signed_i64,
+    checked_end_time_ns,
+    payload_signal,
+};
+use self::spans::{plan_reservations, stream_into, stream_len};
+use self::tracestate::parse_tracestate;
+use self::transport::{encode_frame_header, parse_frame_header};
+
+// Allocation-free RFC 8949 CBOR structural pre-scanner for OTAP attribute cells.
+pub fn otap_cbor_scan(in bytes: Slice[u8], budget: u64, node_weight: u64, max_depth: u64) -> u64 {
+    scan_cbor_cell(in bytes, budget, node_weight, max_depth)
+}
+
+// The exact byte length of the span stream of `rows` rows.
+pub fn span_stream_len(rows: u64) -> u64 {
+    stream_len(rows)
+}
+
+// Writes the span stream of `rows` rows into `out` (see spans.ves for the
+// column layout); returns the bytes written, or 0 when the columns do not
+// match `rows` or `out` is too short.
+pub fn span_stream_into(
+    in wide: Slice[u64],
+    in narrow: Slice[u8],
+    rows: u64,
+    inout r#out: Slice[u8],
+) -> u64 {
+    stream_into(in wide, in narrow, rows, inout r#out)
+}
+
+// Validates an attribute key against emptiness, `max_key_bytes`, and the
+// reserved `vesper.` prefix.
+pub fn otap_attr_key_check(in key: Slice[u8], max_key_bytes: u64) -> u64 {
+    check_attr_key(in key, max_key_bytes)
+}
+
+// Formats an 8-byte HMAC-SHA256 fingerprint into `out`.
+pub fn otap_attr_fingerprint_str(in bytes: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    format_fingerprint_str(in bytes, inout r#out)
+}
+
+// Encodes an uncompressed 5-byte gRPC frame header into `out`.
+pub fn otap_frame_header_encode(len: u64, inout r#out: Slice[u8]) -> u64 {
+    encode_frame_header(len, inout r#out)
+}
+
+// Parses and validates a 5-byte gRPC frame header against `max_len`.
+pub fn otap_frame_header_parse(in header: Slice[u8], max_len: u64, inout body_len: u64) -> u64 {
+    parse_frame_header(in header, max_len, inout body_len)
+}
+
+// Parses and validates the 8-byte Arrow IPC message prefix.
+pub fn otap_ipc_message_prefix(in bytes: Slice[u8], inout meta_len: u64) -> u64 {
+    parse_ipc_message_prefix(in bytes, inout meta_len)
+}
+
+// Checks Arrow IPC buffer descriptor bounds and 8-byte alignment.
+pub fn otap_ipc_check_buffer_desc(offset: u64, length: u64, body_len: u64) -> u64 {
+    check_buffer_desc(offset, length, body_len)
+}
+
+// Delta-encodes non-null u32 IDs into `out`.
+pub fn otap_delta_encode(in ids: Slice[u8], in valid: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    delta_encode(in ids, in valid, inout r#out)
+}
+
+pub fn otap_encode_ids(inout values: Slice[u32], in valid: Slice[u8], in same: Slice[u8]) -> u64 {
+    encode_ids(inout values, in valid, in same)
+}
+
+// Decode the host's typed column in place, without a packed byte copy.
+pub fn otap_decode_ids(
+    inout values: Slice[u32],
+    in valid: Slice[u8],
+    in same: Slice[u8],
+    max_id: u64,
+) -> u64 {
+    decode_ids(inout values, in valid, in same, max_id)
+}
+
+// Delta-decodes non-null u32 IDs into `out`, checking against `max_id`.
+pub fn otap_delta_decode(
+    in values: Slice[u8],
+    in valid: Slice[u8],
+    max_id: u64,
+    inout r#out: Slice[u8],
+) -> u64 {
+    delta_decode(in values, in valid, max_id, inout r#out)
+}
+
+// Quasi-delta encodes parent u32 IDs into `out`.
+pub fn otap_quasi_encode(in parents: Slice[u8], in same: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    quasi_encode(in parents, in same, inout r#out)
+}
+
+// Quasi-delta decodes parent u32 IDs into `out`, checking against `max_id`.
+pub fn otap_quasi_decode(
+    in values: Slice[u8],
+    in same: Slice[u8],
+    max_id: u64,
+    inout r#out: Slice[u8],
+) -> u64 {
+    quasi_decode(in values, in same, max_id, inout r#out)
+}
+
+// Row-by-row u32 delta decode (starting from accumulator 0) into `out`.
+pub fn otap_row_delta_decode(in values: Slice[u8], max_id: u64, inout r#out: Slice[u8]) -> u64 {
+    row_delta_decode(in values, max_id, inout r#out)
+}
+
+// Sums `counts` starting from `start` into `total`, checking u64 overflow.
+pub fn otap_checked_total(in counts: Slice[u64], start: u64, inout total: u64) -> u64 {
+    checked_total(in counts, start, inout total)
+}
+
+// Validates one exponential histogram bucket side against `max_buckets`,
+// `max_offset_len`, and `u64` total count overflow.
+pub fn otap_exp_side_check(
+    in counts: Slice[u64],
+    max_buckets: u64,
+    max_offset_len: u64,
+    inout total: u64,
+) -> u64 {
+    check_exp_side(in counts, max_buckets, max_offset_len, inout total)
+}
+
+// Parses an OTAP `encoding` metadata value against `default_codec`.
+pub fn otap_id_codec(in encoding: Slice[u8], default_codec: u64) -> u64 {
+    parse_id_codec(in encoding, default_codec)
+}
+
+// Returns the number of histogram bins up to the last nonzero bin (at least 1).
+pub fn otap_histogram_used_bins(in counts: Slice[u64]) -> u64 {
+    used_bins(in counts)
+}
+
+// Computes span IPC preflight reservations and checks them against limits.
+pub fn span_plan_reservations(
+    rows: u64,
+    max_intermediate: u64,
+    max_output: u64,
+    inout values_bytes: u64,
+    inout intermediate_reservation: u64,
+    inout output_reservation: u64,
+) -> u64 {
+    plan_reservations(
+        rows,
+        max_intermediate,
+        max_output,
+        inout values_bytes,
+        inout intermediate_reservation,
+        inout output_reservation,
+    )
+}
+
+// Parses and validates a W3C `tracestate` header into `out`.
+pub fn otap_parse_tracestate(in raw: Slice[u8], inout r#out: Slice[u8], inout out_len: u64) -> u64 {
+    parse_tracestate(in raw, inout r#out, inout out_len)
+}
+
+// Validates structured attribute depth and node count against limits.
+pub fn otap_attr_shape_check(depth: u64, nodes: u64, max_depth: u64, max_nodes: u64) -> u64 {
+    check_attr_shape(depth, nodes, max_depth, max_nodes)
+}
+
+// Encodes the low `width` bytes of `(hi << 64) | lo` big-endian into `out`.
+pub fn otap_be_u128(hi: u64, lo: u64, width: u64, inout r#out: Slice[u8]) -> u64 {
+    be_u128(hi, lo, width, inout r#out)
+}
+
+// Checks whether `value` fits in signed `i64` (`0` = ok, `1` = out of range).
+pub fn otap_check_signed_i64(value: u64) -> u64 {
+    check_signed_i64(value)
+}
+
+// Checks whether `t` is non-negative (`0` = ok, `1` = negative).
+pub fn otap_check_nonneg_time(t: i64) -> u64 {
+    check_nonneg_time(t)
+}
+
+// Validates a field node's lengths, row limit, and validity bitmap length.
+pub fn otap_ipc_check_field_node(
+    node_len: u64,
+    null_count: u64,
+    max_values: u64,
+    bitmap_len: u64,
+    has_neg: bool,
+) -> u64 {
+    check_field_node(node_len, null_count, max_values, bitmap_len, has_neg)
+}
+
+// Checks whether `length` is a multiple of element `width`.
+pub fn otap_ipc_check_buffer_width(length: u64, width: u64) -> u64 {
+    check_buffer_width(length, width)
+}
+
+// Parses a compressed IPC buffer's 8-byte length prefix and checks `budget`.
+pub fn otap_ipc_compressed_buf_len(
+    in raw: Slice[u8],
+    inout budget: u64,
+    inout decoded_len: u64,
+    inout is_uncompressed: bool,
+) -> u64 {
+    compressed_buf_len(in raw, inout budget, inout decoded_len, inout is_uncompressed)
+}
+
+pub fn otap_add_payload(payload_type: i64, inout main: u64, inout required: u64) -> bool {
+    add_payload(payload_type, inout main, inout required)
+}
+
+pub fn otap_batch_signal(main: u64, required: u64) -> u64 {
+    batch_signal(main, required)
+}
+
+// Classifies an `ArrowPayloadType` integer into a signal and `is_main` flag.
+pub fn otap_payload_signal(payload_type: i64, inout is_main: bool) -> u64 {
+    payload_signal(payload_type, inout is_main)
+}
+
+// Charges `cost` against `budget` (`0` = ok, `1` = exceeded).
+pub fn otap_charge_budget(inout budget: u64, cost: u64) -> u64 {
+    charge_budget(inout budget, cost)
+}
+
+// Row-by-row u32 delta encode (starting from prev = 0) into `out`.
+pub fn otap_row_delta_encode(in values: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    row_delta_encode(in values, inout r#out)
+}
+
+// Computes `start_ns + duration_ns` into `end_ns` (`0` = ok, `1` = overflow).
+pub fn otap_checked_end_time_ns(start_ns: u64, duration_ns: u64, inout end_ns: u64) -> u64 {
+    checked_end_time_ns(start_ns, duration_ns, inout end_ns)
+}
+
+// The bytes one `ArrowPayload` entry takes inside `BatchArrowRecords`.
+pub fn otap_pb_payload_entry_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
+    payload_entry_len(schema_id_len, payload_type, record_len)
+}
+
+// Writes one `ArrowPayload` entry of `BatchArrowRecords` into `out`.
+pub fn otap_pb_payload_entry_into(
+    in schema_id: Slice[u8],
+    payload_type: i64,
+    in record: Slice[u8],
+    inout r#out: Slice[u8],
+) -> u64 {
+    payload_entry_into(in schema_id, payload_type, in record, inout r#out)
+}
+
+// The bytes the `batch_id` field of `BatchArrowRecords` takes.
+pub fn otap_pb_batch_id_len(batch_id: i64) -> u64 {
+    batch_id_len(batch_id)
+}
+
+// Writes the `batch_id` field of `BatchArrowRecords` into `out`.
+pub fn otap_pb_batch_id_into(batch_id: i64, inout r#out: Slice[u8]) -> u64 {
+    batch_id_into(batch_id, inout r#out)
+}
+
+// The bytes the `headers` field of `BatchArrowRecords` takes.
+pub fn otap_pb_batch_headers_len(headers_len: u64) -> u64 {
+    batch_headers_len(headers_len)
+}
+
+// Writes the `headers` field of `BatchArrowRecords` into `out`.
+pub fn otap_pb_batch_headers_into(in headers: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    batch_headers_into(in headers, inout r#out)
+}
+
+// The encoded length of a `BatchStatus`.
+pub fn otap_pb_status_len(batch_id: i64, status_code: i64, message_len: u64) -> u64 {
+    status_len(batch_id, status_code, message_len)
+}
+
+// Writes a `BatchStatus` into `out`.
+pub fn otap_pb_status_into(
+    batch_id: i64,
+    status_code: i64,
+    in message: Slice[u8],
+    inout r#out: Slice[u8],
+) -> u64 {
+    status_into(batch_id, status_code, in message, inout r#out)
+}
+
+// Scans a `BatchArrowRecords` into its batch id, headers range and payload
+// ranges.
+pub fn otap_pb_scan_batch(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout headers_start: u64,
+    inout headers_end: u64,
+    inout ranges: Slice[u64],
+    inout payload_count: u64,
+) -> u64 {
+    scan_batch(
+        in bytes,
+        inout batch_id,
+        inout headers_start,
+        inout headers_end,
+        inout ranges,
+        inout payload_count,
+    )
+}
+
+// Scans one `ArrowPayload` body into its schema id range, type and record
+// range.
+pub fn otap_pb_scan_payload(
+    in bytes: Slice[u8],
+    inout schema_start: u64,
+    inout schema_end: u64,
+    inout payload_type: u64,
+    inout record_start: u64,
+    inout record_end: u64,
+) -> u64 {
+    scan_payload(
+        in bytes,
+        inout schema_start,
+        inout schema_end,
+        inout payload_type,
+        inout record_start,
+        inout record_end,
+    )
+}
+
+// Scans a `BatchStatus` into its batch id, status code and message range.
+pub fn otap_pb_scan_status(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout status_code: u64,
+    inout message_start: u64,
+    inout message_end: u64,
+) -> u64 {
+    scan_status(in bytes, inout batch_id, inout status_code, inout message_start, inout message_end)
+}
+
+const U64_MAX: u64 = 18446744073709551615;
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX -% b {
+        return U64_MAX;
+    }
+    a +% b
+}
+
+// Mirrors `otap::headers::HeaderDecoder::decode` per-field RFC 7541 budget charge.
+// Updates `used` saturatingly and returns true iff `used <= max`.
+pub fn otap_hpack_charge_entry(
+    inout used: u64,
+    name_len: u64,
+    value_len: u64,
+    overhead: u64,
+    max: u64,
+) -> bool {
+    let u1 = sat_add_u64(used, name_len);
+    let u2 = sat_add_u64(u1, value_len);
+    let u3 = sat_add_u64(u2, overhead);
+    used = u3;
+    u3 <= max
+}
+
+// Mirrors `otap::model::SpanKind::from_i32` (0..=5 valid, 255 = invalid).
+pub fn otap_span_kind_id(v: i32) -> u8 {
+    if v >= 0 && v <= 5 {
+        return wrapping_u8(wrapping_u64(v));
+    }
+    255
+}
+
+// Mirrors `otap::model::Severity::new` (0..=24).
+pub fn otap_severity_valid(number: u8, max_number: u8) -> bool {
+    number <= max_number
+}
+
+// Mirrors `otap::model::Temporality::from_i32` (1 = Delta, 2 = Cumulative, 0 = None).
+pub fn otap_temporality_id(v: i32, delta_val: i32, cum_val: i32) -> u8 {
+    if v == delta_val {
+        return 1;
+    }
+    if v == cum_val {
+        return 2;
+    }
+    0
+}
+
+// Mirrors `lib::plan` row-count bound check.
+pub fn span_plan_check_rows(rows: u64, max_rows: u64, limit_rows: u64) -> bool {
+    rows <= max_rows && rows <= limit_rows
+}
+
+// Mirrors `lib::plan` per-attribute byte budget accumulation.
+// Returns 0 = ok, 1 = Overflow, 2 = AttributeLimit.
+pub fn span_plan_charge_attr(inout attr_bytes: u64, delta: u64, max_attr_bytes: u64) -> u8 {
+    if attr_bytes > U64_MAX -% delta {
+        return 1;
+    }
+    let next = attr_bytes +% delta;
+    if next > max_attr_bytes {
+        return 2;
+    }
+    attr_bytes = next;
+    0
+}

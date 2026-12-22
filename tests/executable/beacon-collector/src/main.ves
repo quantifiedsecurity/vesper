@@ -1,0 +1,272 @@
+// Interoperability with the OpenTelemetry Collector (contrib distribution,
+// which has the otelarrow receiver and exporter). VESPER_OTELCOL names an
+// otelcol-contrib binary; without it the test says so and passes.
+//
+// It checks, over cleartext and again over TLS with a bearer token on every
+// authenticated hop, that the collector takes Beacon's OTAP and OTLP calls and
+// writes what data/collector.golden lists, and that Beacon's receiver decodes
+// what the collector's otelarrow exporter sends. Every Beacon call is
+// compressed with zstd, and the metrics batch also compresses its Arrow IPC
+// buffers. The exit status is the verdict.
+use @vesper/beacon::HistogramError;
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, create_dir_mode, remove_dir_all};
+use @vesper-std/process::{ProcChild, id, release};
+use @vesper/beacon-arrow-telemetry::TraceStateError;
+use @vesper/beacon-arrow-telemetry::value::AttributeError;
+use @vesper/beacon-arrow-transport::server::{
+    Receiver,
+    ReceiverConfig,
+    receiver_close,
+    receiver_config,
+    receiver_listen,
+    receiver_port,
+    receiver_secure,
+};
+use @vesper/beacon-arrow-transport::socket::loopback;
+use self::collector::{
+    Ports,
+    TOKEN,
+    file_in,
+    free_port,
+    listening,
+    now_ms,
+    put_number,
+    save,
+    say,
+    start,
+    version,
+};
+use self::inbound::inbound;
+use self::outbound::outbound;
+
+const BINARY_VARIABLE: Str = "VESPER_OTELCOL";
+const SCRATCH_PREFIX: Str = "/tmp/.beacon-collector-";
+const SCRATCH_MODE: u32 = 448;
+const DASH: u8 = 45;
+const PASSED: i32 = 0;
+const FAILED: i32 = 1;
+
+fn ports(server: u16) -> Ports eff [Ffi[BeaconNet]] {
+    Ports { arrow_in: free_port(), otlp_in: free_port(), otlp_back: free_port(), server }
+}
+
+fn ready(
+    inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
+    in ports: Ports,
+) -> bool eff [Ffi[BeaconNet], Ffi[StdProcess]] {
+    listening(inout child, ports.arrow_in)
+        && listening(inout child, ports.otlp_in)
+        && (ports.server == 0 || listening(inout child, ports.otlp_back))
+}
+
+// Beacon to the collector.
+fn run_inbound(in binary: Slice[u8], in dir: Slice[u8], secure: bool) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    let chosen = ports(0);
+    let mut child = match start(in binary, in chosen, in dir, secure) {
+        Option::Some(child) => child,
+        Option::None => return false,
+    };
+    let ok = ready(inout child, in chosen) && inbound(inout child, in chosen, in dir, secure);
+    release(sink child);
+    ok
+}
+
+fn server_config(secure: bool) -> Option[ReceiverConfig] {
+    let mut config = receiver_config();
+    if secure {
+        if !receiver_secure(
+            inout config,
+            in include_str("data/server-p256.pem").as_bytes(),
+            in include_str("data/server-p256.key").as_bytes(),
+        ) {
+            return Option::None;
+        }
+        config.tokens.extend(in TOKEN.as_bytes());
+    }
+    Option::Some(config)
+}
+
+fn serve(
+    inout r: Receiver,
+    in binary: Slice[u8],
+    in chosen: Ports,
+    in dir: Slice[u8],
+    secure: bool,
+) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    let mut child = match start(in binary, in chosen, in dir, secure) {
+        Option::Some(child) => child,
+        Option::None => return false,
+    };
+    let ok = ready(inout child, in chosen) && outbound(inout r, inout child, in chosen);
+    release(sink child);
+    ok
+}
+
+// The collector to Beacon.
+fn run_outbound(in binary: Slice[u8], in dir: Slice[u8], secure: bool) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    let config = match server_config(secure) {
+        Option::Some(config) => config,
+        Option::None => return false,
+    };
+    let address = loopback(0);
+    let mut r = match receiver_listen(in address, sink config) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return false,
+    };
+    let chosen = ports(receiver_port(in r));
+    let ok = serve(inout r, in binary, in chosen, in dir, secure);
+    receiver_close(inout r);
+    ok
+}
+
+fn certificates(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let ca = file_in(in dir, in "ca.pem");
+    let cert = file_in(in dir, in "server.pem");
+    let key = file_in(in dir, in "server.key");
+    save(in ca.as_slice(), in include_str("data/ca.pem").as_bytes())
+        && save(in cert.as_slice(), in include_str("data/server-p256.pem").as_bytes())
+        && save(in key.as_slice(), in include_str("data/server-p256.key").as_bytes())
+}
+
+fn run(in binary: Slice[u8], in dir: Slice[u8]) -> bool
+    eff [
+        Ffi[BeaconNet],
+        Ffi[Crypto],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[HistogramError],
+    ] {
+    if !certificates(in dir) {
+        return false;
+    }
+    if !run_inbound(in binary, in dir, false) {
+        say(in "failed: Beacon to the collector, cleartext");
+        return false;
+    }
+    if !run_outbound(in binary, in dir, false) {
+        say(in "failed: the collector to Beacon, cleartext");
+        return false;
+    }
+    if !run_inbound(in binary, in dir, true) {
+        say(in "failed: Beacon to the collector, TLS");
+        return false;
+    }
+    if !run_outbound(in binary, in dir, true) {
+        say(in "failed: the collector to Beacon, TLS");
+        return false;
+    }
+    true
+}
+
+fn checked(in binary: Slice[u8], in dir: Slice[u8]) -> bool
+    eff [Ffi[BeaconNet], Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[HistogramError] in {
+        handle Fail[TraceStateError] in {
+            handle Fail[AttributeError] in {
+                run(in binary, in dir)
+            } with {
+                return value => value,
+                raise(_, _) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+struct Name {
+    bytes: ChunkSeq[u8],
+}
+
+// A new private directory named for this process and the time.
+fn scratch() -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut name = Name { bytes: ChunkSeq::new[u8]() };
+    name.bytes.extend(in SCRATCH_PREFIX.as_bytes());
+    put_number(inout name.bytes, id());
+    name.bytes.push(DASH);
+    put_number(inout name.bytes, now_ms());
+    let dir = match String::from_utf8(in name.bytes.as_slice()) {
+        Option::Some(dir) => dir,
+        Option::None => return Option::None,
+    };
+    let made = handle Fail[IoError] in {
+        create_dir_mode(in dir.as_str(), SCRATCH_MODE);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if made {
+        Option::Some(dir)
+    } else {
+        Option::None
+    }
+}
+
+fn remove(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = match var_bytes(in BINARY_VARIABLE) {
+        Option::Some(path) => path,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    if binary.is_empty() {
+        say(in "VESPER_OTELCOL unset: collector interop skipped");
+        return PASSED;
+    }
+    version(in binary.as_slice());
+    let dir = match scratch() {
+        Option::Some(dir) => dir,
+        Option::None => return FAILED,
+    };
+    if checked(in binary.as_slice(), in dir.as_str().as_bytes()) {
+        remove(in dir.as_str());
+        say(in "collector interop passed");
+        PASSED
+    } else {
+        // The config and the collector's output are left for reading.
+        say(in dir.as_str());
+        FAILED
+    }
+}

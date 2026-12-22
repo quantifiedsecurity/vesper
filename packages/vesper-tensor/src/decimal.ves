@@ -2,11 +2,25 @@
 // carries: correctly rounded parsing, and the shortest text that parses back
 // to the same value. Both compare exactly, with arbitrary-precision integers.
 use self::num::{u64_zero};
+use self::consts::{
+    DECIMAL,
+    DIGIT_0,
+    DIGIT_9,
+    F32_EXP_MASK,
+    F32_MANT_BITS,
+    F32_MANT_MASK,
+    F32_QUIET_NAN,
+    F32_SIGN,
+    LOWER_E,
+    MINUS,
+    PLUS,
+    POINT,
+    UPPER_E,
+};
 
 // Limbs of a big integer hold 32 bits each, least significant first.
 const LIMB_BITS: u64 = 32;
 const LIMB_MASK: u64 = 4294967295;
-const DECIMAL: u64 = 10;
 // The significant digits kept; any later nonzero digit is summarized by one
 // more digit, which keeps every comparison with a halfway point exact.
 const MAX_DIGITS: u64 = 200;
@@ -14,17 +28,12 @@ const MAX_DIGITS: u64 = 200;
 const HUGE_EXPONENT: i64 = 250;
 const TINY_EXPONENT: i64 = -300;
 const EXPONENT_CAP: i64 = 100000;
-// Binary32 fields: the fraction width, the exponent bias with that width, the
-// scale of subnormals, and the largest finite and infinite patterns.
-const FRACTION_BITS: u32 = 23;
-const FRACTION_MASK: u32 = 8388607;
+// Binary32: the implicit bit, the exponent bias with the fraction width, the
+// scale of subnormals, and the largest finite pattern.
 const HIDDEN_BIT: u64 = 8388608;
 const EXPONENT_BIAS: i64 = 150;
 const SUBNORMAL_EXPONENT: i64 = -149;
 const MAX_FINITE_BITS: u64 = 2139095039;
-const INFINITY_BITS: u32 = 2139095040;
-const NAN_BITS: u32 = 2143289344;
-const SIGN_BIT: u32 = 2147483648;
 // The most significant digits a binary32 value needs to be told apart.
 const FORMAT_DIGITS: u64 = 9;
 // The powers of ten that bound every finite value.
@@ -33,14 +42,6 @@ const LARGEST_POWER: i64 = 39;
 // Plain notation is used when the first digit's power of ten is in `[-4, 16)`.
 const PLAIN_LOW_POWER: i64 = -4;
 const PLAIN_HIGH_POWER: i64 = 16;
-// ASCII bytes.
-const PLUS: u8 = 43;
-const MINUS: u8 = 45;
-const POINT: u8 = 46;
-const DIGIT_0: u8 = 48;
-const DIGIT_9: u8 = 57;
-const UPPER_E: u8 = 69;
-const LOWER_E: u8 = 101;
 // ASCII letters differ from their lower case by this bit.
 const LOWER_BIT: u8 = 32;
 
@@ -121,8 +122,8 @@ fn order(in digits: ChunkSeq[u64], ten: i64, mantissa: u64, two: i64) -> i32
 
 // The value of the finite binary32 pattern `bits` as `mantissa * 2^two`.
 fn mantissa_of(bits: u32) -> u64 {
-    let fraction = widen_u64(bits & FRACTION_MASK);
-    if (bits >> FRACTION_BITS) == 0 {
+    let fraction = widen_u64(bits & F32_MANT_MASK);
+    if (bits >> F32_MANT_BITS) == 0 {
         fraction
     } else {
         fraction | HIDDEN_BIT
@@ -130,7 +131,7 @@ fn mantissa_of(bits: u32) -> u64 {
 }
 
 fn power_of(bits: u32) -> i64 eff [Fail[ArithOverflow]] {
-    let exponent = wrapping_i64(widen_u64(bits >> FRACTION_BITS));
+    let exponent = wrapping_i64(widen_u64(bits >> F32_MANT_BITS));
     if exponent == 0 {
         SUBNORMAL_EXPONENT
     } else {
@@ -145,7 +146,7 @@ fn nearest(in digits: ChunkSeq[u64], ten: i64) -> u32
         return 0;
     }
     if ten > HUGE_EXPONENT {
-        return INFINITY_BITS;
+        return F32_EXP_MASK;
     }
     // The smallest pattern whose upper halfway point is not below the value.
     let mut low: u64 = 0;
@@ -160,7 +161,7 @@ fn nearest(in digits: ChunkSeq[u64], ten: i64) -> u32
         }
     }
     if low > MAX_FINITE_BITS {
-        return INFINITY_BITS;
+        return F32_EXP_MASK;
     }
     let bits = wrapping_u32(low);
     let tie = order(in digits, ten, 2 * mantissa_of(bits) + 1, power_of(bits) - 1) == 0;
@@ -197,15 +198,15 @@ pub fn parse_f32(in text: Slice[u8]) -> Option[f32] eff [Fail[ArithOverflow], Fa
     let mut sign: u32 = 0;
     if at < len && (text[at] == PLUS || text[at] == MINUS) {
         if text[at] == MINUS {
-            sign = SIGN_BIT;
+            sign = F32_SIGN;
         }
         at = at + 1;
     }
     if is_word(in text, at, in "inf".as_bytes()) || is_word(in text, at, in "infinity".as_bytes()) {
-        return Some(from_bits_f32(sign | INFINITY_BITS));
+        return Some(from_bits_f32(sign | F32_EXP_MASK));
     }
     if is_word(in text, at, in "nan".as_bytes()) {
-        return Some(from_bits_f32(sign | NAN_BITS));
+        return Some(from_bits_f32(sign | F32_QUIET_NAN));
     }
     let mut digits = ChunkSeq::new[u64]();
     let mut kept: u64 = 0;
@@ -299,15 +300,15 @@ fn put_digits(inout r#out: ChunkSeq[u8], value: u64) eff [Fail[ArithOverflow], F
 pub fn format_f32(value: f32, inout r#out: ChunkSeq[u8])
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let all = to_bits_f32(value);
-    let bits = all & ~SIGN_BIT;
-    if bits > INFINITY_BITS {
+    let bits = all & ~F32_SIGN;
+    if bits > F32_EXP_MASK {
         r#out.extend(in "NaN".as_bytes());
         return;
     }
     if all != bits {
         r#out.push(MINUS);
     }
-    if bits == INFINITY_BITS {
+    if bits == F32_EXP_MASK {
         r#out.extend(in "inf".as_bytes());
         return;
     }

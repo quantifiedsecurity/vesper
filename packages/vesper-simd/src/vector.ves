@@ -1,0 +1,422 @@
+// `VVec` and `VMask` for `u8` lanes (manuscript §14.3) on the portable
+// profile: any lane count from 1 to `MAX_LANES`, so strip-mining at every
+// vector length is testable on any host. A profile fixes the lanes of a
+// vector; `active_mask` is the governing predicate of a strip, and masked
+// loads and stores touch only active lanes, so a loop over any length needs
+// no scalar remainder. The types are `LaneVector` and `LaneMask`: the names
+// `VVec` and `VMask` belong to the built-in scalable vectors. Masks are bit
+// sets (bit `i` is lane `i`), the layout SVE's `str p` and RVV's `vsm.v`
+// write.
+use super::vvec::{
+    BIN_ADD,
+    BIN_AND,
+    BIN_OR,
+    BIN_XOR,
+    CMP_EQ,
+    CMP_LT,
+    FOLD_ADD,
+    FOLD_AND,
+    FOLD_MAX,
+    FOLD_MIN,
+    FOLD_OR,
+    MASK_AND,
+    MASK_AND_NOT,
+    MASK_OR,
+    MASK_XOR,
+    ScanCounts,
+    binary,
+    compare,
+    fold,
+    load_masked,
+    mask_count,
+    mask_edge,
+    mask_zip,
+    prefix_bits,
+    reduce_xor,
+    splat,
+    store_masked,
+};
+
+// The widest vector a profile may have, in `u8` lanes: 2048 bits, the
+// architectural SVE maximum.
+pub const MAX_LANES: u64 = 256;
+const MASK_WORDS: u64 = 4;
+const WORD_BITS: u64 = 64;
+
+// Why a vector operation is refused. Out-of-bounds lanes are errors, never
+// partial work.
+pub enum VvecError {
+    // A profile needs between 1 and `MAX_LANES` lanes.
+    InvalidLanes(u64),
+    // An active lane would read or write past the slice: offset, lane, length.
+    OutOfBounds(u64, u64, u64),
+}
+
+fn zero_words() -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    for _ in 0..MASK_WORDS {
+        r#out.push(0);
+    }
+    r#out
+}
+
+fn zero_lanes() -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for _ in 0..MAX_LANES {
+        r#out.push(0);
+    }
+    r#out
+}
+
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    match words.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// The portable profile. `new` is the only way to make one.
+pub copy struct Scalar {
+    width: u64,
+}
+
+impl Scalar {
+    pub fn new(lanes: u64) -> Scalar eff [Fail[VvecError]] {
+        if lanes == 0 || lanes > MAX_LANES {
+            Fail::raise(VvecError::InvalidLanes(lanes));
+        }
+        Scalar { width: lanes }
+    }
+
+    // `u8` lanes per vector.
+    pub fn lanes(in self) -> u64 {
+        self.width
+    }
+
+    // Lanes `0..min(lanes, total_len - offset)` active, none when
+    // `offset >= total_len` (SVE `whilelo`, RVV `vid.v` and `vmsleu`).
+    pub fn active_mask(in self, offset: u64, total_len: u64) -> LaneMask {
+        let left = if offset >= total_len {
+            0
+        } else {
+            total_len -% offset
+        };
+        let mut bits = zero_words();
+        prefix_bits(min(self.width, left), inout bits.as_slice());
+        mask_of(self.width, in bits)
+    }
+
+    // Active lanes of `mask`: how far a strip-mined loop advances.
+    pub fn count(in self, mask: LaneMask) -> u64 {
+        mask.count_ones()
+    }
+
+    // No lanes active.
+    pub fn none(in self) -> LaneMask {
+        LaneMask { width: self.width, a: 0, b: 0, c: 0, d: 0 }
+    }
+
+    // Every lane active.
+    pub fn all(in self) -> LaneMask {
+        self.active_mask(0, self.width)
+    }
+
+    // Every lane `value` (SVE `dup`, RVV `vmv.v.x`).
+    pub fn splat(in self, value: u8) -> LaneVector {
+        let mut bytes = zero_lanes();
+        splat(value, self.width, inout bytes.as_slice());
+        LaneVector { width: self.width, bytes }
+    }
+}
+
+// A predicate over the lanes of a profile. Bits at or above the profile's
+// lanes are always clear.
+pub copy struct LaneMask {
+    width: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn mask_of(width: u64, in bits: ChunkSeq[u64]) -> LaneMask {
+    LaneMask {
+        width,
+        a: word_at(in bits.as_slice(), 0),
+        b: word_at(in bits.as_slice(), 1),
+        c: word_at(in bits.as_slice(), 2),
+        d: word_at(in bits.as_slice(), 3),
+    }
+}
+
+fn words_of(mask: LaneMask) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(mask.a);
+    r#out.push(mask.b);
+    r#out.push(mask.c);
+    r#out.push(mask.d);
+    r#out
+}
+
+impl LaneMask {
+    // The lanes of the profile the mask belongs to.
+    pub fn lanes(in self) -> u64 {
+        self.width
+    }
+
+    // Word `i` of the bits: lane `l` is bit `l % 64` of word `l / 64`.
+    pub fn word(in self, i: u64) -> u64 {
+        if i == 0 {
+            self.a
+        } else if i == 1 {
+            self.b
+        } else if i == 2 {
+            self.c
+        } else if i == 3 {
+            self.d
+        } else {
+            0
+        }
+    }
+
+    // Lanes 0..64 as a bitmask (the §20.3 `to_bitmask64`).
+    pub fn to_bitmask64(in self) -> u64 {
+        self.a
+    }
+
+    pub fn test(in self, lane: u64) -> bool {
+        if lane >= MAX_LANES {
+            return false;
+        }
+        (wrapping_shr_u64(self.word(lane / WORD_BITS), wrapping_u32(lane % WORD_BITS)) & 1) != 0
+    }
+
+    pub fn count_ones(in self) -> u64 {
+        mask_count(self.a, self.b, self.c, self.d)
+    }
+
+    pub fn any(in self) -> bool {
+        (self.a | self.b | self.c | self.d) != 0
+    }
+
+    pub fn first_active(in self) -> Option[u64] {
+        let one_based = mask_edge(self.a, self.b, self.c, self.d, false);
+        if one_based == 0 {
+            Option::None
+        } else {
+            Option::Some(one_based -% 1)
+        }
+    }
+
+    pub fn last_active(in self) -> Option[u64] {
+        let one_based = mask_edge(self.a, self.b, self.c, self.d, true);
+        if one_based == 0 {
+            Option::None
+        } else {
+            Option::Some(one_based -% 1)
+        }
+    }
+
+    // Combine lane-wise, keeping `self`'s profile: the result is clipped to
+    // its lanes.
+    fn zip(in self, other: LaneMask, op: u64) -> LaneMask {
+        let mut bits = words_of(self);
+        let rhs = words_of(other);
+        mask_zip(op, self.width, inout bits.as_slice(), in rhs.as_slice());
+        mask_of(self.width, in bits)
+    }
+
+    pub fn and(in self, other: LaneMask) -> LaneMask {
+        self.zip(other, MASK_AND)
+    }
+
+    pub fn or(in self, other: LaneMask) -> LaneMask {
+        self.zip(other, MASK_OR)
+    }
+
+    pub fn xor(in self, other: LaneMask) -> LaneMask {
+        self.zip(other, MASK_XOR)
+    }
+
+    pub fn and_not(in self, other: LaneMask) -> LaneMask {
+        self.zip(other, MASK_AND_NOT)
+    }
+
+    // Complement within the profile's lanes.
+    pub fn not(in self) -> LaneMask {
+        let mut bits = zero_words();
+        prefix_bits(self.width, inout bits.as_slice());
+        mask_of(self.width, in bits).and_not(self)
+    }
+}
+
+// One vector of `u8` lanes. Lanes at or above the profile's are zero.
+pub struct LaneVector {
+    width: u64,
+    bytes: ChunkSeq[u8],
+}
+
+// The last active lane, checked once. False means the strip is empty.
+fn check_bounds(mask: LaneMask, offset: u64, len: u64) -> bool eff [Fail[VvecError]] {
+    let lane = match mask.last_active() {
+        Option::Some(lane) => lane,
+        Option::None => return false,
+    };
+    if offset >= len || lane >= len -% offset {
+        Fail::raise(VvecError::OutOfBounds(offset, lane, len));
+    }
+    true
+}
+
+impl LaneVector {
+    // Lane `i` is `data[offset + i]` where `mask` is active and `passthru`
+    // elsewhere. Inactive lanes are never read (SVE `ld1b` under `p0/z`,
+    // RVV `vle8.v` under `v0.t`), so the strip may extend past the slice; an
+    // active lane past it is `OutOfBounds`.
+    pub fn load_masked(in data: Slice[u8], offset: u64, mask: LaneMask, passthru: u8) -> LaneVector
+        eff [Fail[VvecError]] {
+        let width = mask.lanes();
+        let mut bytes = zero_lanes();
+        if !check_bounds(mask, offset, data.len()) {
+            splat(passthru, width, inout bytes.as_slice());
+            return LaneVector { width, bytes };
+        }
+        let bits = words_of(mask);
+        let strip = data[offset..data.len()];
+        load_masked(in strip, in bits.as_slice(), passthru, width, inout bytes.as_slice());
+        LaneVector { width, bytes }
+    }
+
+    // Write the active lanes to `r#out[offset + i]`; inactive bytes are left
+    // untouched (SVE `st1b`, RVV `vse8.v` under `v0.t`).
+    pub fn store_masked(in self, inout r#out: Slice[u8], offset: u64, mask: LaneMask)
+        eff [Fail[VvecError]] {
+        if !check_bounds(mask, offset, r#out.len()) {
+            return;
+        }
+        for i in 0..self.width {
+            if mask.test(i) {
+                r#out.try_set(offset +% i, self.lane(i));
+            }
+        }
+    }
+
+    pub fn lanes(in self) -> u64 {
+        self.width
+    }
+
+    // Lane `i`, zero past the profile's lanes.
+    pub fn lane(in self, i: u64) -> u8 {
+        match self.bytes.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        }
+    }
+
+    fn compare(in self, in other: LaneVector, op: u64) -> LaneMask {
+        let mut bits = zero_words();
+        compare(
+            op,
+            self.width,
+            in self.bytes.as_slice(),
+            in other.bytes.as_slice(),
+            inout bits.as_slice(),
+        );
+        mask_of(self.width, in bits)
+    }
+
+    // Lanes equal to `other`'s.
+    pub fn simd_eq(in self, in other: LaneVector) -> LaneMask {
+        self.compare(in other, CMP_EQ)
+    }
+
+    // Lanes unsigned-less-than `other`'s.
+    pub fn simd_lt(in self, in other: LaneVector) -> LaneMask {
+        self.compare(in other, CMP_LT)
+    }
+
+    fn combine(in self, in other: LaneVector, op: u64) -> LaneVector {
+        let mut bytes = zero_lanes();
+        binary(
+            op,
+            self.width,
+            in self.bytes.as_slice(),
+            in other.bytes.as_slice(),
+            inout bytes.as_slice(),
+        );
+        LaneVector { width: self.width, bytes }
+    }
+
+    pub fn bit_xor(in self, in other: LaneVector) -> LaneVector {
+        self.combine(in other, BIN_XOR)
+    }
+
+    pub fn bit_and(in self, in other: LaneVector) -> LaneVector {
+        self.combine(in other, BIN_AND)
+    }
+
+    pub fn bit_or(in self, in other: LaneVector) -> LaneVector {
+        self.combine(in other, BIN_OR)
+    }
+
+    pub fn wrapping_add(in self, in other: LaneVector) -> LaneVector {
+        self.combine(in other, BIN_ADD)
+    }
+
+    // XOR of every lane (SVE `eorv`, RVV `vredxor.vs`).
+    pub fn reduce_xor(in self) -> u8 {
+        reduce_xor(self.width, in self.bytes.as_slice())
+    }
+
+    pub fn reduce_add(in self) -> u8 {
+        fold(FOLD_ADD, self.width, in self.bytes.as_slice())
+    }
+
+    pub fn reduce_and(in self) -> u8 {
+        fold(FOLD_AND, self.width, in self.bytes.as_slice())
+    }
+
+    pub fn reduce_or(in self) -> u8 {
+        fold(FOLD_OR, self.width, in self.bytes.as_slice())
+    }
+
+    pub fn reduce_min(in self) -> u8 {
+        fold(FOLD_MIN, self.width, in self.bytes.as_slice())
+    }
+
+    pub fn reduce_max(in self) -> u8 {
+        fold(FOLD_MAX, self.width, in self.bytes.as_slice())
+    }
+}
+
+// The design's `scan_record_delimiters` (§14.3), written against the `LaneVector`
+// operations: one governing predicate per strip, no scalar remainder.
+pub fn scan_record_delimiters(profile: Scalar, in data: Slice[u8], delim: u8) -> ScanCounts {
+    let needle = profile.splat(delim);
+    let mut matches: u64 = 0;
+    let mut folded = profile.splat(0);
+    let mut at: u64 = 0;
+    let len = data.len();
+    loop {
+        if at >= len {
+            break;
+        }
+        let mask = profile.active_mask(at, len);
+        // `active_mask(at, len)` never activates a lane at or past `len`.
+        let chunk = handle Fail[VvecError] in {
+            LaneVector::load_masked(in data, at, mask, 0)
+        } with {
+            return chunk => chunk,
+            raise(_, _) => profile.splat(0),
+        };
+        let hits = chunk.simd_eq(in needle).and(mask);
+        matches = matches +% hits.count_ones();
+        folded = folded.bit_xor(in chunk);
+        at = at +% profile.count(mask);
+    }
+    ScanCounts { matches, xor: folded.reduce_xor() }
+}

@@ -5,11 +5,11 @@
   Everything here is about the Lean model below: a pool of 16-token pages,
   sequences that take a page exactly when their length is a multiple of 16,
   rollback to a shorter length, and release. It mirrors the host protocol of
-  crates/vesper-tensor/src/kv.rs (KvPool::begin / append / rollback / release)
-  and the GQA mapping of src/shape.rs, but it is NOT a theorem about the Rust
-  code: the crate's tests compare the Rust pool with a transliteration of
-  `step` on generated operation sequences, which is evidence on those inputs
-  only.
+  packages/vesper-tensor/src/kv.ves (`KvPool` begin / append / rollback /
+  release) and the GQA mapping of the package's `shape.ves`, but it is NOT a
+  theorem about the Vesper code: the tensor-model tests compare the pool with
+  a transliteration of `step` on generated operation sequences, which is
+  evidence on those inputs only.
 
   Proved (no `sorry`, no new axioms):
   * `step_conserves`, `run_conserves`: every operation, successful or not,
@@ -80,7 +80,7 @@ inductive Op where
 deriving Repr
 
 /-- One pool operation; the flag reports success. A failed operation
-    returns the pool unchanged (as the Rust pool does). -/
+    returns the pool unchanged (as `KvPool` does). -/
 noncomputable def step (p : Pool) : Op → Pool × Bool
   | .begin id =>
     match find? id p.seqs with

@@ -1,0 +1,347 @@
+// Runs the framed OTAP receiver and sender against data/stream.golden: the
+// requests of two batches, the same followed by two messages that are
+// refused, and the statuses that answer them. The exit status is the verdict:
+// 0, or the number of the first check that does not hold.
+use @vesper/beacon-arrow::otap_pb_scan_status;
+use @vesper/beacon-arrow-otap::default_limits;
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords};
+use @vesper/beacon-arrow-transport::framed::{
+    Ack,
+    DEFAULT_MAX_FRAME,
+    FrameError,
+    FramedReceiver,
+    frame_body,
+    frame_write,
+    framed_ack,
+    framed_end,
+    framed_feed,
+    framed_next,
+    framed_receiver,
+    framed_request,
+};
+use @vesper/beacon-arrow-transport::wire::batch_read;
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const DECIMAL: u64 = 10;
+const NIBBLE_SHIFT: u8 = 4;
+const LETTER_VALUE: u8 = 10;
+const FRAME_HEADER: u64 = 5;
+const MAX_PAYLOADS: u64 = 16;
+// The bytes of one read from the stream.
+const READ_BYTES: u64 = 7;
+// The lines of the golden before its replies.
+const REQUESTS_LINE: u64 = 0;
+const INPUT_LINE: u64 = 1;
+const FIRST_REPLY_LINE: u64 = 2;
+const SMALL_LIMIT: u64 = 16;
+const WRONG_ID: i64 = 5;
+
+fn golden() -> Str {
+    include_str("data/stream.golden")
+}
+
+// The bytes of line `line`, without its line feed.
+fn line_of(line: u64, inout at: u64, inout end: u64) {
+    let text = golden().as_bytes();
+    let mut seen: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) != LINE_FEED {
+            continue;
+        }
+        if seen == line {
+            at = start;
+            end = i;
+            return;
+        }
+        seen = seen +% 1;
+        start = i +% 1;
+    }
+    at = text.len();
+    end = text.len();
+}
+
+// Where the field after the first `skip` spaces of line `line` starts.
+fn field(line: u64, skip: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut end: u64 = 0;
+    line_of(line, inout at, inout end);
+    let mut left = skip;
+    while at < end && left != 0 {
+        if text.try_get(at).unwrap_or(0) == SPACE {
+            left = left -% 1;
+        }
+        at = at +% 1;
+    }
+    at
+}
+
+fn number(line: u64, skip: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut at = field(line, skip);
+    let mut value: u64 = 0;
+    while at < text.len() {
+        let byte = text.try_get(at).unwrap_or(0);
+        if byte < ZERO || byte > NINE {
+            break;
+        }
+        value = value *% DECIMAL +% widen_u64(byte -% ZERO);
+        at = at +% 1;
+    }
+    value
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+// The bytes the hex field of line `line` spells.
+fn hex_field(line: u64) -> ChunkSeq[u8] {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut end: u64 = 0;
+    line_of(line, inout at, inout end);
+    let mut i = field(line, 1);
+    let mut bytes = ChunkSeq::new[u8]();
+    while i +% 1 < end {
+        let high = nibble(text.try_get(i).unwrap_or(0));
+        let low = nibble(text.try_get(i +% 1).unwrap_or(0));
+        bytes.push((high << NIBBLE_SHIFT) | low);
+        i = i +% 2;
+    }
+    bytes
+}
+
+// The statuses in `reply` against the golden's reply lines.
+fn statuses(in reply: ChunkSeq[u8]) -> bool eff [Fail[FrameError]] {
+    let mut at: u64 = 0;
+    let mut line = FIRST_REPLY_LINE;
+    while at < reply.len() {
+        let len = match frame_body(in reply.as_slice()[at..reply.len()], DEFAULT_MAX_FRAME) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        let from = at +% FRAME_HEADER;
+        let mut batch_id: u64 = 0;
+        let mut code: u64 = 0;
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        if otap_pb_scan_status(
+            in reply.as_slice()[from..from +% len],
+            inout batch_id,
+            inout code,
+            inout start,
+            inout end,
+        )
+            != 0
+        {
+            return false;
+        }
+        if batch_id != number(line, 1) || code != number(line, 2) {
+            return false;
+        }
+        line = line +% 1;
+        at = from +% len;
+    }
+    // The line after the replies is the summary.
+    let mut summary: u64 = 0;
+    let mut summary_end: u64 = 0;
+    line_of(line, inout summary, inout summary_end);
+    summary_end -% summary != 0 && golden().as_bytes().try_get(summary) == Option::Some(115)
+}
+
+// Feeds the recorded input a few bytes at a time and answers the statuses and
+// the number of batches taken.
+fn serve(inout receiver: FramedReceiver, in input: ChunkSeq[u8], inout reply: ChunkSeq[u8]) -> u64
+    eff [Fail[FrameError]] {
+    let mut at: u64 = 0;
+    let mut batches: u64 = 0;
+    while at < input.len() {
+        let rest = input.len() -% at;
+        let step = if rest < READ_BYTES { rest } else { READ_BYTES };
+        framed_feed(inout receiver, in input.as_slice()[at..at +% step]);
+        at = at +% step;
+        loop {
+            match framed_next(inout receiver, inout reply) {
+                Option::Some(_) => batches = batches +% 1,
+                Option::None => break,
+            }
+        }
+    }
+    framed_end(in receiver);
+    batches
+}
+
+fn server() -> bool eff [Fail[FrameError]] {
+    let input = hex_field(INPUT_LINE);
+    let mut receiver = framed_receiver(default_limits(), DEFAULT_MAX_FRAME);
+    let mut reply = ChunkSeq::new[u8]();
+    let batches = serve(inout receiver, in input, inout reply);
+    let mut at: u64 = 0;
+    let mut end: u64 = 0;
+    let mut line = FIRST_REPLY_LINE;
+    // The summary is the line after the four replies.
+    line = line +% 4;
+    line_of(line, inout at, inout end);
+    batches == receiver.accepted
+        && receiver.accepted == number(line, 1)
+        && receiver.rejected == number(line, 2)
+        && statuses(in reply)
+}
+
+// The batch ids of the recorded requests, in order.
+struct Ids {
+    items: ChunkSeq[i64],
+}
+
+// Each recorded request reads back and is written again byte for byte, and
+// the receiver's answers acknowledge it.
+fn client() -> bool eff [Fail[FrameError]] {
+    let requests = hex_field(REQUESTS_LINE);
+    let mut sent = ChunkSeq::new[u8]();
+    let mut ids = Ids { items: ChunkSeq::new[i64]() };
+    let mut at: u64 = 0;
+    while at < requests.len() {
+        let len = match frame_body(in requests.as_slice()[at..requests.len()], DEFAULT_MAX_FRAME) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        let from = at +% FRAME_HEADER;
+        let mut batch = BatchArrowRecords {
+            batch_id: 0,
+            headers: ChunkSeq::new[u8](),
+            payloads: ChunkSeq::new[ArrowPayload](),
+        };
+        if !batch_read(in requests.as_slice()[from..from +% len], MAX_PAYLOADS, inout batch) {
+            return false;
+        }
+        ids.items.push(batch.batch_id);
+        if !framed_request(in batch, inout sent) {
+            return false;
+        }
+        at = from +% len;
+    }
+    if !sent.as_slice().eq(in requests.as_slice()) || ids.items.len() != 2 {
+        return false;
+    }
+    let mut receiver = framed_receiver(default_limits(), DEFAULT_MAX_FRAME);
+    let mut reply = ChunkSeq::new[u8]();
+    if serve(inout receiver, in sent, inout reply) != 2 {
+        return false;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let mut read: u64 = 0;
+    for i in 0..ids.items.len() {
+        let id = ids.items.try_get(i).unwrap_or(WRONG_ID);
+        match framed_ack(
+            in reply.as_slice()[read..reply.len()],
+            DEFAULT_MAX_FRAME,
+            id,
+            inout message,
+        ) {
+            Option::Some(ack) => {
+                if ack.status != 0 {
+                    return false;
+                }
+                read = read +% ack.consumed;
+            },
+            Option::None => return false,
+        }
+    }
+    read == reply.len()
+}
+
+// The number of the framing error `bytes` raise, or 0.
+fn refusal(in bytes: Slice[u8]) -> u64 {
+    handle Fail[FrameError] in {
+        let _ = frame_body(in bytes, SMALL_LIMIT);
+        0
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            FrameError::FrameTooLarge { len } => len,
+            FrameError::CompressedFrame => 1,
+            FrameError::BadCompressionFlag { flag } => widen_u64(flag),
+            FrameError::UnexpectedEof => 3,
+            FrameError::MalformedStatus => 4,
+            FrameError::BatchIdMismatch { received: _ } => 5,
+        },
+    }
+}
+
+fn refusals() -> bool {
+    let compressed: [u8; 5] = [1, 0, 0, 0, 0];
+    let flagged: [u8; 5] = [2, 0, 0, 0, 0];
+    let long: [u8; 5] = [0, 0, 0, 1, 0];
+    let partial: [u8; 4] = [0, 0, 0, 0];
+    refusal(in compressed[0..5]) == 1
+        && refusal(in flagged[0..5]) == 2
+        && refusal(in long[0..5]) == 256
+        && refusal(in partial[0..4]) == 0
+}
+
+// A stream that ends inside a message, and an answer for another batch.
+fn broken() -> bool {
+    let cut: u64 = handle Fail[FrameError] in {
+        let mut receiver = framed_receiver(default_limits(), DEFAULT_MAX_FRAME);
+        let part: [u8; 3] = [0, 0, 0];
+        framed_feed(inout receiver, in part[0..3]);
+        framed_end(in receiver);
+        0
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            FrameError::UnexpectedEof => 1,
+            _ => 2,
+        },
+    };
+    let other: u64 = handle Fail[FrameError] in {
+        // The status of batch 7, OK.
+        let body: [u8; 2] = [8, 7];
+        let mut answer = ChunkSeq::new[u8]();
+        let _ = frame_write(in body[0..2], inout answer);
+        let mut message = ChunkSeq::new[u8]();
+        let _ = framed_ack(in answer.as_slice(), DEFAULT_MAX_FRAME, WRONG_ID, inout message);
+        0
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            FrameError::BatchIdMismatch { received } => wrapping_u64(received),
+            _ => 2,
+        },
+    };
+    cut == 1 && other == 7
+}
+
+pub fn main() -> i32 {
+    let streamed: i32 = handle Fail[FrameError] in {
+        if !server() {
+            1
+        } else if !client() {
+            2
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(_, _) => 3,
+    };
+    if streamed != 0 {
+        streamed
+    } else if !refusals() {
+        4
+    } else if !broken() {
+        5
+    } else {
+        0
+    }
+}

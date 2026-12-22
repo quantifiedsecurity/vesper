@@ -276,7 +276,7 @@ def dotR : Nat → (Nat → Rat) → (Nat → Rat) → Rat
 
 /-- `rmsnorm-prologue`: `(MatVec m (RmsNorm x w e)) => (RmsMatVec m x w e)`.
 Unfused, each normalized entry is `w c * (inv * x c)` (the order of
-`vesper_tensor::ops::rms_norm`); fused, `inv` multiplies the row dot product
+`rms_norm` in `@vesper/tensor`); fused, `inv` multiplies the row dot product
 of `W` with `w ⊙ x`. -/
 theorem rmsnorm_prologue_refines (n : Nat) (W w x : Nat → Rat) (inv : Rat) :
     inv * dotR n W (fun c => w c * x c) = dotR n W (fun c => w c * (inv * x c)) := by

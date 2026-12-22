@@ -1,0 +1,479 @@
+// Exports each attribute set of data/cases.txt on a span, decodes the OTAP
+// batch and compares the attributes with data/model.golden, what the model of
+// lean/BeaconRedaction.lean exports for the same set under `redact`. No
+// redacted value may be in the bytes sent. One encoder and one decoder serve
+// every case, so dictionaries grow by deltas. The exit status is the verdict:
+// 0, or the number of the check that does not hold.
+use @vesper/beacon::{SpanContext, SpanRow, SpanSchema};
+use @vesper/beacon-arrow-export::otap::{Encoder, Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-otap::{Decoder, decode, decoder_new, default_limits};
+use @vesper/beacon-arrow-otap::model::{
+    ArrowPayload,
+    BatchArrowRecords,
+    Decoded,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+};
+use @vesper/beacon-arrow-telemetry::{
+    SpanKind,
+    Telemetry,
+    add_resource,
+    add_scope,
+    add_span,
+    telemetry,
+};
+use @vesper/beacon-arrow-telemetry::value::{
+    AttributeError,
+    Attributes,
+    Value,
+    Vocabulary,
+    attributes,
+    insert,
+    list,
+    list_push,
+    list_value,
+    map,
+    map_insert,
+    map_value,
+    pii,
+    redact_pii,
+    value_int,
+    value_word,
+};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const EQUALS: u8 = 61;
+const ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+// The labels are `pub` and `pii`: three bytes, told apart by the second.
+const LABEL_BYTES: u64 = 3;
+const PII_SECOND_BYTE: u8 = 105;
+// A redacted value shorter than this could be in the bytes sent by chance.
+const SEARCHED_BYTES: u64 = 6;
+// The cases in data/cases.txt.
+const CASES: u64 = 418;
+const WORDS: u64 = 16;
+const KEYS: u64 = 8;
+// The checks' exit statuses; a case that differs returns its number past
+// CASE_FAILED.
+const COUNT_FAILED: i32 = 1;
+const STRUCTURED_FAILED: i32 = 2;
+const EXPORT_FAILED: i32 = 3;
+const CASE_FAILED: u64 = 10;
+const LEAKED: u64 = 1000;
+
+fn cases() -> Str {
+    include_str("data/cases.txt")
+}
+
+fn model() -> Str {
+    include_str("data/model.golden")
+}
+
+pub copy enum Key {
+    UserEmail,
+    UserId,
+    Route,
+    Auth,
+    Ip,
+    Tenant,
+    Card,
+    Session,
+    User,
+    Email,
+    History,
+}
+
+impl Vocabulary for Key {
+    pub fn word(in self) -> Str {
+        match self {
+            Key::UserEmail => "user.email",
+            Key::UserId => "user.id",
+            Key::Route => "route",
+            Key::Auth => "auth",
+            Key::Ip => "ip",
+            Key::Tenant => "tenant",
+            Key::Card => "card",
+            Key::Session => "session",
+            Key::User => "user",
+            Key::Email => "email",
+            Key::History => "history",
+        }
+    }
+}
+
+pub copy enum Word {
+    Login,
+    Logout,
+    Healthy,
+    Degraded,
+    EuWest,
+    UsEast,
+    Admin,
+    Address,
+    Checkout,
+    CartAdd,
+    Anonymous,
+    Letter,
+    Digits,
+    Primary,
+    Replica,
+    Marker,
+}
+
+impl Vocabulary for Word {
+    pub fn word(in self) -> Str {
+        match self {
+            Word::Login => "/login",
+            Word::Logout => "/logout",
+            Word::Healthy => "healthy",
+            Word::Degraded => "degraded",
+            Word::EuWest => "eu-west-1",
+            Word::UsEast => "us_east",
+            Word::Admin => "admin@example.com",
+            Word::Address => "10.0.0.1",
+            Word::Checkout => "checkout",
+            Word::CartAdd => "cart.add",
+            Word::Anonymous => "anonymous",
+            Word::Letter => "x",
+            Word::Digits => "0123456789",
+            Word::Primary => "primary",
+            Word::Replica => "replica-2",
+            Word::Marker => "[REDACTED]",
+        }
+    }
+}
+
+fn key_at(i: u64) -> Key {
+    match i {
+        0 => Key::UserEmail,
+        1 => Key::UserId,
+        2 => Key::Route,
+        3 => Key::Auth,
+        4 => Key::Ip,
+        5 => Key::Tenant,
+        6 => Key::Card,
+        _ => Key::Session,
+    }
+}
+
+fn key_named(in name: Slice[u8]) -> Key {
+    for i in 0..KEYS {
+        let found = key_at(i);
+        if found.word().as_bytes().eq(in name) {
+            return found;
+        }
+    }
+    Key::User
+}
+
+fn word_at(i: u64) -> Word {
+    match i {
+        0 => Word::Login,
+        1 => Word::Logout,
+        2 => Word::Healthy,
+        3 => Word::Degraded,
+        4 => Word::EuWest,
+        5 => Word::UsEast,
+        6 => Word::Admin,
+        7 => Word::Address,
+        8 => Word::Checkout,
+        9 => Word::CartAdd,
+        10 => Word::Anonymous,
+        11 => Word::Letter,
+        12 => Word::Digits,
+        13 => Word::Primary,
+        14 => Word::Replica,
+        _ => Word::Marker,
+    }
+}
+
+fn word_named(in name: Slice[u8]) -> Word {
+    for i in 0..WORDS {
+        let found = word_at(i);
+        if found.word().as_bytes().eq(in name) {
+            return found;
+        }
+    }
+    Word::Marker
+}
+
+// Where the first `byte` at or after `from` is, or `end`.
+fn find(in text: Slice[u8], from: u64, end: u64, byte: u8) -> u64 {
+    let mut at = from;
+    while at < end && text.try_get(at).unwrap_or(0) != byte {
+        at = at +% 1;
+    }
+    at
+}
+
+fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for at in 0..text.len() -% part.len() +% 1 {
+        if text[at..at +% part.len()].eq(in part) {
+            return true;
+        }
+    }
+    false
+}
+
+// The attributes of the case `line`.
+fn case_attributes(in line: Slice[u8]) -> Attributes eff [Fail[AttributeError]] {
+    let mut set = attributes();
+    let mut at: u64 = 0;
+    while at < line.len() {
+        let end = find(in line, at, line.len(), SPACE);
+        let key_start = at +% LABEL_BYTES +% 1;
+        let key_end = find(in line, key_start, end, COLON);
+        let key = key_named(in line[key_start..key_end]);
+        let from = key_end +% 1;
+        if line.try_get(at +% 1) != Option::Some(PII_SECOND_BYTE) {
+            insert(inout set, in key, in value_word(in word_named(in line[from..end])));
+        } else {
+            insert(inout set, in key, in redact_pii(pii(in line[from..end])));
+        }
+        at = end +% 1;
+    }
+    set
+}
+
+// Whether a redacted value of `line` is in `sent`, and is not also a key or a
+// public value of it.
+fn leaked(in line: Slice[u8], in sent: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < line.len() {
+        let end = find(in line, at, line.len(), SPACE);
+        let key_end = find(in line, at +% LABEL_BYTES +% 1, end, COLON);
+        let from = key_end +% 1;
+        if line.try_get(at +% 1) == Option::Some(PII_SECOND_BYTE)
+            && end -% from >= SEARCHED_BYTES
+            && contains(in sent, in line[from..end])
+            && !elsewhere(in line, in line[from..end])
+        {
+            return true;
+        }
+        at = end +% 1;
+    }
+    false
+}
+
+// Whether `value` is part of a key or a public value of `line`.
+fn elsewhere(in line: Slice[u8], in value: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < line.len() {
+        let end = find(in line, at, line.len(), SPACE);
+        let key_start = at +% LABEL_BYTES +% 1;
+        let key_end = find(in line, key_start, end, COLON);
+        if contains(in line[key_start..key_end], in value) {
+            return true;
+        }
+        if line.try_get(at +% 1) != Option::Some(PII_SECOND_BYTE)
+            && contains(in line[key_end +% 1..end], in value)
+        {
+            return true;
+        }
+        at = end +% 1;
+    }
+    false
+}
+
+fn put_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout text, value / DECIMAL);
+    }
+    text.push(ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+// One value of `d`, as the golden writes it.
+fn put_value(inout text: ChunkSeq[u8], in d: Decoded, at: u64) {
+    let node = match d.nodes.try_get(at) {
+        Option::Some(n) => n,
+        Option::None => return,
+    };
+    if node.kind == VALUE_STR {
+        text.extend(in d.text.as_slice()[node.text.start..node.text.start +% node.text.len]);
+    } else if node.kind == VALUE_INT {
+        put_number(inout text, node.bits);
+    } else if node.kind == VALUE_SLICE || node.kind == VALUE_MAP {
+        text.extend(in (if node.kind == VALUE_MAP { "{" } else { "[" }).as_bytes());
+        let mut child = at +% 1;
+        for i in 0..node.count {
+            if i != 0 {
+                text.push(SPACE);
+            }
+            let item = match d.nodes.try_get(child) {
+                Option::Some(n) => n,
+                Option::None => return,
+            };
+            if node.kind == VALUE_MAP {
+                text.extend(in d.text.as_slice()[item.key.start..item.key.start +% item.key.len]);
+                text.push(EQUALS);
+            }
+            put_value(inout text, in d, child);
+            child = item.end;
+        }
+        text.extend(in (if node.kind == VALUE_MAP { "}" } else { "]" }).as_bytes());
+    }
+}
+
+// The attributes of the first span of `d`, as `key=value` separated by spaces.
+fn put_span(inout text: ChunkSeq[u8], in d: Decoded) {
+    let group = match d.spans.try_get(0) {
+        Option::Some(span) => span.attributes,
+        Option::None => return,
+    };
+    for i in 0..group.count {
+        if let Option::Some(a) = d.attributes.try_get(group.first +% i) {
+            if i != 0 {
+                text.push(SPACE);
+            }
+            text.extend(in d.text.as_slice()[a.key.start..a.key.start +% a.key.len]);
+            text.push(EQUALS);
+            put_value(inout text, in d, a.value);
+        }
+    }
+}
+
+// Sends one span with `set` and answers in `text` what decodes and in `sent`
+// the bytes of its payloads.
+fn roundtrip(
+    inout under: Encoder,
+    inout decoder: Decoder,
+    in set: Attributes,
+    inout text: ChunkSeq[u8],
+    inout sent: ChunkSeq[u8],
+) -> bool eff [Fail[AttributeError]] {
+    let mut t: Telemetry = telemetry(0);
+    let none = attributes();
+    let resource = add_resource(inout t, in none, 0);
+    let library = add_scope(inout t, in none, 0);
+    let row = SpanRow {
+        context: SpanContext { trace_hi: 0, trace_lo: 1, span_id: 1, trace_flags: 0 },
+        parent_span_id: 0,
+        start_unix_ns: 0,
+        duration_ns: 1,
+        schema: SpanSchema::Request,
+        status: 0,
+        attribute: 0,
+        attribute_value: 0,
+    };
+    add_span(inout t, resource, library, row, SpanKind::KindUnspecified, in set);
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let error = encode(inout under, Signal::Traces, in t.data, inout made);
+    if let Reason::Encoded = error.reason {} else {
+        return false;
+    }
+    for i in 0..made.len() {
+        match made.try_get_mut(i) {
+            Option::Some(batch) => {
+                for j in 0..batch.payloads.len() {
+                    match batch.payloads.try_get_mut(j) {
+                        Option::Some(p) => sent.extend(in p.record.as_slice()),
+                        Option::None => (),
+                    }
+                }
+                match decode(inout decoder, in batch) {
+                    Result::Ok(d) => put_span(inout text, in d),
+                    Result::Err(_) => return false,
+                }
+            },
+            Option::None => (),
+        }
+    }
+    true
+}
+
+// Line `line` of the golden.
+fn expected(line: u64, inout start: u64, inout end: u64) {
+    let text = model().as_bytes();
+    let mut at: u64 = 0;
+    for _ in 0..line {
+        at = find(in text, at, text.len(), LINE_FEED) +% 1;
+    }
+    start = at;
+    end = find(in text, at, text.len(), LINE_FEED);
+}
+
+// 0, or why a case fails.
+fn model_cases() -> u64 eff [Fail[AttributeError]] {
+    let input = cases().as_bytes();
+    let mut under = encoder(default_config());
+    let mut decoder = decoder_new(default_limits());
+    let mut at: u64 = 0;
+    let mut line: u64 = 0;
+    while at < input.len() {
+        let end = find(in input, at, input.len(), LINE_FEED);
+        let set = case_attributes(in input[at..end]);
+        let mut text = ChunkSeq::new[u8]();
+        let mut sent = ChunkSeq::new[u8]();
+        if !roundtrip(inout under, inout decoder, in set, inout text, inout sent) {
+            return CASE_FAILED +% line;
+        }
+        let mut start: u64 = 0;
+        let mut stop: u64 = 0;
+        expected(line, inout start, inout stop);
+        if !text.as_slice().eq(in model().as_bytes()[start..stop]) {
+            return CASE_FAILED +% line;
+        }
+        if leaked(in input[at..end], in sent.as_slice()) {
+            return LEAKED +% line;
+        }
+        at = end +% 1;
+        line = line +% 1;
+    }
+    if line != CASES {
+        return 1;
+    }
+    0
+}
+
+fn secret_text() -> Str { "alice@example.com" }
+
+// Redacted leaves inside a map and a list: neither is in the bytes sent, and
+// each decodes as the marker where it stood.
+fn structured() -> bool eff [Fail[AttributeError]] {
+    let mut history = list();
+    list_push(inout history, in redact_pii(pii(in secret_text().as_bytes())));
+    list_push(inout history, in value_int(3));
+    let mut user = map();
+    map_insert(inout user, in Key::Route, in value_word(in Word::Login));
+    map_insert(inout user, in Key::Email, in redact_pii(pii(in secret_text().as_bytes())));
+    map_insert(inout user, in Key::History, in list_value(sink history));
+    let mut set = attributes();
+    insert(inout set, in Key::User, in map_value(sink user));
+    let mut under = encoder(default_config());
+    let mut decoder = decoder_new(default_limits());
+    let mut text = ChunkSeq::new[u8]();
+    let mut sent = ChunkSeq::new[u8]();
+    if !roundtrip(inout under, inout decoder, in set, inout text, inout sent) {
+        return false;
+    }
+    let want = "user={route=/login email=[REDACTED] history=[[REDACTED] 3]}";
+    !contains(in sent.as_slice(), in secret_text().as_bytes())
+        && text.as_slice().eq(in want.as_bytes())
+}
+
+pub fn main() -> i32 {
+    handle Fail[AttributeError] in {
+        let failed = model_cases();
+        if failed == 1 {
+            COUNT_FAILED
+        } else if failed != 0 {
+            wrapping_i32(failed)
+        } else if !structured() {
+            STRUCTURED_FAILED
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(_, _) => EXPORT_FAILED,
+    }
+}

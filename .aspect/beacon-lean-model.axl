@@ -1,0 +1,181 @@
+"""Check the Lean model of Beacon's attribute redaction and export stream.
+
+lean/BeaconRedaction.lean models what Beacon exports for public and sensitive
+attributes and how its dictionary stream carries them. This task audits the
+source as text (model identity, every theorem declared and its axioms printed,
+no proof escape hatch), compiles it, which kernel-checks every proof, audits the
+`#print axioms` report, and runs the fixture on the attribute sets of the
+redaction replay: what the model exports for them has to be the recording that
+tests/executable/beacon-redaction compares the Vesper exporter with. The
+theorems are about the model, not about the Vesper packages. Lean comes from
+`VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+
+_MODEL_FILE = "BeaconRedaction"
+_FIXTURE = "/Fixture.lean"
+_NAMESPACE = "Vesper.BeaconRedaction."
+_MODEL_ID = "vesper.beacon.redaction-model/1"
+_MODEL_CLAIM = "attribute redaction and dictionary export stream models; not a proof about the Vesper implementation"
+_REPLAY_DATA = "tests/executable/beacon-redaction/data/"
+_CASES = _REPLAY_DATA + "cases.txt"
+_RECORDING = _REPLAY_DATA + "model.golden"
+
+_THEOREMS = [
+    "export_attr_noninterference",
+    "redact_only_low",
+    "export_span_noninterference",
+    "export_batch_noninterference",
+    "stream_noninterference",
+    "emitted_strings_exported",
+    "pii_never_emitted",
+    "export_val_noninterference",
+    "struct_attrs_noninterference",
+    "exported_texts_public",
+]
+_AXIOM_PRINT = "\n#print axioms "
+_AXIOM_LIST = " depends on axioms: ["
+_NO_AXIOMS = "does not depend on any axioms"
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "native_decide", "bv_decide", "ofReduceBool", "partial ", "unsafe ", "@[implemented_by", "@[extern"]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _audit(source: str) -> list:
+    path = "lean/%s.lean" % _MODEL_FILE
+    errors = []
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in source:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    if ("\"%s\"" % _MODEL_CLAIM) not in source:
+        errors.append("%s: missing the claim boundary" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != len(_THEOREMS):
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, len(_THEOREMS)))
+    code = _strip_comments(source)
+    for name in _THEOREMS:
+        if ("theorem " + name) not in code:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if ("#print axioms %s%s\n" % (_NAMESPACE, name)) not in source:
+            errors.append("%s: axioms of %s not printed" % (path, name))
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+    for line in code.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL_FILE + ".olean", _MODEL_FILE + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (_MODEL_FILE, result.stdout, result.stderr))
+    audited = 0
+    for line in result.stdout.splitlines():
+        if line.endswith(_NO_AXIOMS):
+            audited += 1
+            continue
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != len(_THEOREMS):
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (_MODEL_FILE, audited, len(_THEOREMS)))
+
+# Run the fixture with the file `cases` on its standard input.
+def _run_fixture(ctx: TaskContext, lean: str, lean_dir: str, out: str, cases: str) -> str:
+    work = scratch_dir(ctx, "vesper-beacon-fixture-")
+    child = command(ctx, lean, ["--run", lean_dir + "/" + _MODEL_FILE + _FIXTURE], lean_dir, {"LEAN_PATH": out}).stdin("piped").stdout(
+        ctx.std.fs.create(work + "/stdout"),
+    ).stderr(ctx.std.fs.create(work + "/stderr")).spawn()
+    data = bytes(ctx.std.fs.read_to_string(cases))
+    stream = child.stdin()
+    offset = 0
+    for _ in range(len(data)):
+        if offset == len(data):
+            break
+        written = stream.write(data[offset:])
+        if not written:
+            ctx.std.process.exit(1, "Lean fixture stopped accepting input")
+        offset += written
+    stream.close()
+    status = child.wait()
+    output = ctx.std.fs.read_to_string(work + "/stdout")
+    if not status.success:
+        ctx.std.process.exit(exit_code(status), "Lean fixture failed\n%s%s" % (output, ctx.std.fs.read_to_string(work + "/stderr")))
+    return output
+
+def _check_beacon_lean_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = _audit(ctx.std.fs.read_to_string("%s/%s.lean" % (lean_dir, _MODEL_FILE)))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Beacon Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-beacon-lean-")
+    _compile(ctx, lean, lean_dir, out)
+    output = _run_fixture(ctx, lean, lean_dir, out, root + "/" + _CASES)
+    expected = "%s | %s\n%s" % (_MODEL_ID, _MODEL_CLAIM, ctx.std.fs.read_to_string(root + "/" + _RECORDING))
+    if output != expected:
+        ctx.std.io.stderr.write("%s is not what the model exports for %s\n" % (_RECORDING, _CASES))
+        return 1
+    ctx.std.io.stdout.write("Beacon Lean model kernel-checked and its recording matches\n")
+    return 0
+
+check_beacon_lean_model = task(
+    kind = "check-beacon-lean-model",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of Beacon redaction and its recording",
+    implementation = _check_beacon_lean_model,
+)

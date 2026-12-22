@@ -1,33 +1,30 @@
 name: Scalable vectors under QEMU
 
-# Runs the SVE and RVV 1.0 paths of crates/vesper-simd (VVec strip-mining,
-# the §14.3 scanner) under QEMU user mode at several vector lengths,
-# cross-compiled with the targets' GNU linkers. Every run must be
-# bit-identical to the scalar reference; VESPER_REQUIRE_SVE / VESPER_REQUIRE_RVV make a missing vector
-# unit a failure, not a skip. QEMU validates behaviour only: no performance
-# is measured here.
+# Runs the SVE and RVV 1.0 operations of @vesper/simd-host (predicates, masked
+# loads and stores, lane operations, the §14.3 scanner) under QEMU user mode at
+# several vector lengths: tests/executable/simd-scalable, cross-built by the
+# shipped compiler. Every run must be bit-identical to the scalar reference,
+# and a CPU with the vector unit must report it: a missing unit is a failure,
+# not a skip. It also emits the source kernel's object. QEMU validates
+# behaviour only: no performance is measured here.
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - 'src/vector*.rs'
-      - 'src/vector/**'
-      - 'src/native_vector.rs'
-      - 'crates/vesper-simd/**'
+      - 'packages/vesper-simd/**'
+      - 'packages/vesper-simd-host/**'
+      - '.aspect/fixtures/simd-scalable.ves'
+      - 'tests/executable/simd-scalable/**'
       - '.github/workflows/scalable-vectors.yml'
       - '.aspect/hardware-ci.axl'
-      - 'Cargo.lock'
   pull_request:
-    # Cargo.toml/Cargo.lock are left out here on purpose (#1321): nearly every
-    # PR touches the lock file, and these integration lanes then queued behind
-    # the account's job limit. Pushes to main still run on those changes.
     paths:
-      - 'src/vector*.rs'
-      - 'src/vector/**'
-      - 'src/native_vector.rs'
-      - 'crates/vesper-simd/**'
+      - 'packages/vesper-simd/**'
+      - 'packages/vesper-simd-host/**'
+      - '.aspect/fixtures/simd-scalable.ves'
+      - 'tests/executable/simd-scalable/**'
       - '.github/workflows/scalable-vectors.yml'
       - '.aspect/hardware-ci.axl'
 
@@ -40,11 +37,6 @@ permissions:
 concurrency:
   group: scalable-vectors-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: true
-
-env:
-  CARGO_BUILD_JOBS: 2
-  CARGO_PROFILE_RELEASE_DEBUG: 0
-  CARGO_INCREMENTAL: 0
 
 jobs:
   approval:
@@ -66,7 +58,6 @@ jobs:
             packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             linker: aarch64-linux-gnu-gcc
             qemu: qemu-aarch64 -L /usr/aarch64-linux-gnu
-            require: VESPER_REQUIRE_SVE
             # 128, 256, 384 (not a power of two), 512 and 2048 bits.
             cpus: >-
               max,sve128=on
@@ -81,7 +72,6 @@ jobs:
             packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
             linker: riscv64-linux-gnu-gcc
             qemu: qemu-riscv64 -L /usr/riscv64-linux-gnu
-            require: VESPER_REQUIRE_RVV
             # QEMU 8.2 supports VLEN 128..1024.
             cpus: >-
               rv64,v=true,vlen=128
@@ -97,7 +87,6 @@ jobs:
             packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
             linker: riscv64-linux-gnu-gcc
             qemu: qemu-riscv64 -L /usr/riscv64-linux-gnu
-            require: VESPER_REQUIRE_RVV
             cpus: >-
               max,v=true,vlen=128
               max,v=true,vlen=256
@@ -132,34 +121,25 @@ jobs:
           base-ref: ${{ github.event.pull_request.base.ref }}
           head-sha: ${{ github.event.pull_request.head.sha }}
       - uses: actions/checkout@v4
-      # The Stage 2 shipped compiler (//:vesper_shipped_compiler, built
-      # with Bazel) emits the source fixture and builds the ports, now that the
-      # Rust compiler left with the `rust-compiler-final` tag (#7032).
       - uses: ./.github/actions/bazel
         with:
           cache-name: scalable-vectors
           buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.os }}-${{ matrix.target }}
       - name: Install QEMU user mode and the cross linker
         env:
           PACKAGES: ${{ matrix.packages }}
         run: aspect ci install-scalable-qemu
-      - name: Build the tests
-        env:
-          TARGET: ${{ matrix.target }}
-          LINKER: ${{ matrix.linker }}
-        run: aspect ci build-scalable-vectors
-      - name: Run at every vector length
+      - name: Run the operations at every vector length
         env:
           TARGET: ${{ matrix.target }}
           LINKER: ${{ matrix.linker }}
           QEMU: ${{ matrix.qemu }}
           CPUS: ${{ matrix.cpus }}
           WITHOUT: ${{ matrix.without }}
-          REQUIRE: ${{ matrix.require }}
         run: aspect ci test-scalable-vectors
+      # The shipped compiler (//:vesper_shipped_compiler, built with Bazel)
+      # emits the source kernel.
+      - name: Emit the source kernel
+        env:
+          TARGET: ${{ matrix.target }}
+        run: aspect ci test-scalable-source-kernel

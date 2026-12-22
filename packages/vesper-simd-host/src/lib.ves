@@ -1,0 +1,394 @@
+// @vesper/simd-host: the host side of @vesper/simd. This module is manuscript
+// §14.3's scalable vectors, AArch64 SVE and RISC-V Vector 1.0, on a running
+// CPU: it maps the machine code of src/scalable_code.ves and calls it on a
+// program's own buffers. `loaded` runs the Baseline128 scanner the same way.
+use self::exec::{base_of, map_code, unmap};
+use @vesper/simd::vector::MAX_LANES;
+use @vesper/simd::vvec::{
+    BIN_ADD,
+    BIN_AND,
+    BIN_OR,
+    BIN_XOR,
+    CMP_EQ,
+    CMP_LT,
+    MASK_AND,
+    ScanCounts,
+    mask_zip,
+    prefix_bits,
+};
+use self::scalable_code::{Layout, rvv_code, sve_code};
+
+// Instruction sets `open` and `vector_bytes` answer for.
+pub const SVE: u32 = 1;
+pub const RVV: u32 = 2;
+
+// The RVV register group, encoded as the `vtype.vlmul` field. SVE has one
+// register per group and ignores it.
+pub enum Lmul: u32 {
+    M1 = 0,
+    M2 = 1,
+    M4 = 2,
+    M8 = 3,
+}
+
+// The `u64` words of a predicate: bit `i` is lane `i`, for `MAX_LANES` lanes.
+pub const MASK_WORDS: u64 = 4;
+
+// Linux's auxiliary vector: the entries holding the CPU's capabilities, and
+// their bits for SVE, SVE2 and the RISC-V `V` extension.
+const AT_HWCAP: u64 = 16;
+const AT_HWCAP2: u64 = 26;
+const HWCAP_SVE: u64 = 0x400000;
+const HWCAP2_SVE2: u64 = 0x2;
+const HWCAP_RVV: u64 = 0x200000;
+
+const INSTRUCTION_BYTES: u64 = 4;
+// A scan's answer: the delimiter count, then the XOR byte.
+const COUNT_BYTES: u64 = 8;
+const RESULT_BYTES: u64 = COUNT_BYTES + 1;
+
+// The vector operations of one instruction set, mapped. A vector is a buffer
+// of at least `lanes` bytes and a predicate one of `MASK_WORDS` words; an
+// operation given a shorter one does nothing and answers `false`.
+pub linear struct VectorUnit {
+    code: CodeMap,
+    layout: Layout,
+    base: u64,
+    vtype: u64,
+    // The `u8` lanes of one register group.
+    pub lanes: u64,
+}
+
+fn capability(kind: u64, bit: u64) -> bool eff [Ffi[HostC]] {
+    (HostC::getauxval(kind) & bit) != 0
+}
+
+// Whether the running CPU is of `isa` and the process may use it.
+fn has_unit(isa: u32) -> bool eff [Ffi[HostC]] {
+    if isa == 0 || isa != HostTarget::SCALABLE_ISA {
+        false
+    } else if isa == SVE {
+        capability(AT_HWCAP, HWCAP_SVE)
+    } else {
+        capability(AT_HWCAP, HWCAP_RVV)
+    }
+}
+
+// Call the function at instruction word `at`.
+fn run(in unit: VectorUnit, at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64
+    eff [Ffi[HostC]] {
+    match HostC::primitive_at(unit.base +% (at *% INSTRUCTION_BYTES), 0, 0) {
+        Option::Some(primitive) => HostC::Primitive(primitive, a, b, c, d, e, f),
+        Option::None => 0,
+    }
+}
+
+// The operations of `isa`, with the lanes of one register.
+fn map_unit(isa: u32) -> Option[VectorUnit] eff [Ffi[ExecMemory], Ffi[HostC]] {
+    if !has_unit(isa) {
+        return Option::None;
+    }
+    let (code, layout) = if isa == SVE { sve_code() } else { rvv_code() };
+    match map_code(in code.as_slice()) {
+        Option::None => Option::None,
+        Option::Some(mapping) => {
+            let base = base_of(in mapping);
+            let mut unit = VectorUnit { code: mapping, layout, base, vtype: 0, lanes: 0 };
+            unit.lanes = run(in unit, unit.layout.bytes_at, 0, 0, 0, 0, 0, 0);
+            Option::Some(unit)
+        },
+    }
+}
+
+// The operations of `isa` at register group `group`, `None` without the vector
+// unit and for a group wider than `MAX_LANES` lanes.
+pub fn open(isa: u32, group: u32) -> Option[VectorUnit] eff [Ffi[ExecMemory], Ffi[HostC]] {
+    if group > Lmul::M8 {
+        return Option::None;
+    }
+    match map_unit(isa) {
+        Option::None => Option::None,
+        Option::Some(mapped) => {
+            let mut unit = mapped;
+            if isa == RVV {
+                unit.lanes = wrapping_shl_u64(unit.lanes, group);
+                unit.vtype = widen_u64(group);
+            }
+            if unit.lanes == 0 || unit.lanes > MAX_LANES {
+                close(sink unit);
+                Option::None
+            } else {
+                Option::Some(unit)
+            }
+        },
+    }
+}
+
+pub fn close(sink unit: VectorUnit) eff [Ffi[ExecMemory]] {
+    let VectorUnit { code, layout: _, base: _, vtype: _, lanes: _ } = unit;
+    unmap(sink code);
+}
+
+// The bytes of one vector register of `isa` on this thread, 0 without it.
+pub fn vector_bytes(isa: u32) -> u64 eff [Ffi[ExecMemory], Ffi[HostC]] {
+    match map_unit(isa) {
+        Option::None => 0,
+        Option::Some(unit) => {
+            let bytes = unit.lanes;
+            close(sink unit);
+            bytes
+        },
+    }
+}
+
+// The lanes of a kernel of the host's scalable profile, `Sve2` or `Rvv1`, at
+// register group `group`: 0 without SVE2 or V, and for a group wider than
+// `MAX_LANES` lanes.
+pub fn lanes(group: u32) -> u64 eff [Ffi[ExecMemory], Ffi[HostC]] {
+    let isa = HostTarget::SCALABLE_ISA;
+    if isa == SVE && !capability(AT_HWCAP2, HWCAP2_SVE2) {
+        return 0;
+    }
+    match open(isa, group) {
+        Option::None => 0,
+        Option::Some(unit) => {
+            let count = unit.lanes;
+            close(sink unit);
+            count
+        },
+    }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn clear(inout bits: Slice[u64]) {
+    for i in 0..MASK_WORDS {
+        bits.try_set(i, 0);
+    }
+}
+
+// The first `limit` lanes of `bits`, the lanes past a short buffer left out.
+fn clipped(lanes: u64, limit: u64, in bits: Slice[u64]) -> ChunkSeq[u64] {
+    let mut active = ChunkSeq::with_capacity[u64](MASK_WORDS);
+    active.resize(MASK_WORDS, 0);
+    prefix_bits(smaller(lanes, limit), inout active.as_slice_mut());
+    mask_zip(MASK_AND, lanes, inout active.as_slice_mut(), in bits);
+    active
+}
+
+fn any_lane(in bits: Slice[u64]) -> bool {
+    let mut all: u64 = 0;
+    for word in bits {
+        all = all | word;
+    }
+    all != 0
+}
+
+impl VectorUnit {
+    // Predicate lanes `0..n`, for `n` at most the lanes.
+    fn while_lt(in self, n: u64, inout bits: Slice[u64]) eff [Ffi[HostC]] {
+        clear(inout bits);
+        if n != 0 {
+            let at = HostC::address_of_words_mut(inout bits, 0);
+            let _ = run(in self, self.layout.while_lt_at, n, at, self.lanes, self.vtype, 0, 0);
+        }
+    }
+
+    // Lanes `0..min(lanes, total - offset)` active, none past `total` (SVE
+    // `whilelo`, RVV `vid.v` and `vmsleu`).
+    pub fn active_mask(in self, offset: u64, total: u64, inout bits: Slice[u64]) -> bool
+        eff [Ffi[HostC]] {
+        if bits.len() < MASK_WORDS {
+            return false;
+        }
+        let left = if total > offset { total -% offset } else { 0 };
+        self.while_lt(smaller(left, self.lanes), inout bits);
+        true
+    }
+
+    // Every lane `value`.
+    pub fn splat(in self, value: u8, inout r#out: Slice[u8]) -> bool eff [Ffi[HostC]] {
+        if r#out.len() < self.lanes {
+            return false;
+        }
+        let at = HostC::address_of_mut(inout r#out, 0);
+        let _ = run(
+            in self,
+            self.layout.splat_at,
+            widen_u64(value),
+            self.lanes,
+            at,
+            self.vtype,
+            0,
+            0,
+        );
+        true
+    }
+
+    // Lane `i` is `data[i]` where `bits` is active and `passthru` elsewhere. A
+    // lane at or past the end of `data` is inactive, and an inactive lane is
+    // never read.
+    pub fn load_masked(
+        in self,
+        in data: Slice[u8],
+        in bits: Slice[u64],
+        passthru: u8,
+        inout r#out: Slice[u8],
+    ) -> bool eff [Ffi[HostC]] {
+        if r#out.len() < self.lanes || bits.len() < MASK_WORDS {
+            return false;
+        }
+        let active = clipped(self.lanes, data.len(), in bits);
+        if !any_lane(in active.as_slice()) {
+            return self.splat(passthru, inout r#out);
+        }
+        let from = HostC::address_of(in data, 0);
+        let mask = HostC::address_of_words(in active.as_slice(), 0);
+        let to = HostC::address_of_mut(inout r#out, 0);
+        let _ = run(
+            in self,
+            self.layout.load_masked_at,
+            from,
+            mask,
+            widen_u64(passthru),
+            self.lanes,
+            to,
+            self.vtype,
+        );
+        true
+    }
+
+    // Write the active lanes of `values` to `r#out`; a byte of an inactive
+    // lane, or past the end of `r#out`, is not written.
+    pub fn store_masked(
+        in self,
+        inout r#out: Slice[u8],
+        in bits: Slice[u64],
+        in values: Slice[u8],
+    ) -> bool eff [Ffi[HostC]] {
+        if values.len() < self.lanes || bits.len() < MASK_WORDS {
+            return false;
+        }
+        let active = clipped(self.lanes, r#out.len(), in bits);
+        if any_lane(in active.as_slice()) {
+            let to = HostC::address_of_mut(inout r#out, 0);
+            let mask = HostC::address_of_words(in active.as_slice(), 0);
+            let from = HostC::address_of(in values, 0);
+            let _ = run(
+                in self,
+                self.layout.store_masked_at,
+                to,
+                mask,
+                self.lanes,
+                from,
+                self.vtype,
+                0,
+            );
+        }
+        true
+    }
+
+    // The lanes where `a` equals `b` (`CMP_EQ`) or is unsigned less than it
+    // (`CMP_LT`).
+    pub fn compare(
+        in self,
+        op: u64,
+        in a: Slice[u8],
+        in b: Slice[u8],
+        inout bits: Slice[u64],
+    ) -> bool eff [Ffi[HostC]] {
+        if a.len() < self.lanes || b.len() < self.lanes || bits.len() < MASK_WORDS {
+            return false;
+        }
+        let at = if op == CMP_EQ {
+            self.layout.compare_eq_at
+        } else if op == CMP_LT {
+            self.layout.compare_lt_at
+        } else {
+            return false;
+        };
+        clear(inout bits);
+        let left = HostC::address_of(in a, 0);
+        let right = HostC::address_of(in b, 0);
+        let to = HostC::address_of_words_mut(inout bits, 0);
+        let _ = run(in self, at, self.lanes, left, right, to, self.vtype, 0);
+        true
+    }
+
+    // Lane-wise `BIN_XOR`, `BIN_AND`, `BIN_OR` or wrapping `BIN_ADD`.
+    pub fn binary(
+        in self,
+        op: u64,
+        in a: Slice[u8],
+        in b: Slice[u8],
+        inout r#out: Slice[u8],
+    ) -> bool eff [Ffi[HostC]] {
+        if a.len() < self.lanes || b.len() < self.lanes || r#out.len() < self.lanes {
+            return false;
+        }
+        let at = if op == BIN_XOR {
+            self.layout.xor_at
+        } else if op == BIN_AND {
+            self.layout.and_at
+        } else if op == BIN_OR {
+            self.layout.or_at
+        } else if op == BIN_ADD {
+            self.layout.add_at
+        } else {
+            return false;
+        };
+        let left = HostC::address_of(in a, 0);
+        let right = HostC::address_of(in b, 0);
+        let to = HostC::address_of_mut(inout r#out, 0);
+        let _ = run(in self, at, self.lanes, left, right, to, self.vtype, 0);
+        true
+    }
+
+    // XOR of every lane of `a`, 0 for a short buffer.
+    pub fn reduce_xor(in self, in a: Slice[u8]) -> u8 eff [Ffi[HostC]] {
+        if a.len() < self.lanes {
+            return 0;
+        }
+        let from = HostC::address_of(in a, 0);
+        let value = run(in self, self.layout.reduce_xor_at, self.lanes, from, self.vtype, 0, 0, 0);
+        wrapping_u8(value)
+    }
+
+    // The delimiter count and XOR of `data` in one strip-mined block.
+    pub fn scan(in self, in data: Slice[u8], delimiter: u8) -> ScanCounts eff [Ffi[HostC]] {
+        let mut answer = ChunkSeq::with_capacity[u8](RESULT_BYTES);
+        answer.resize(RESULT_BYTES, 0);
+        let from = HostC::address_of(in data, 0);
+        let to = HostC::address_of_mut(inout answer.as_slice_mut(), 0);
+        let _ = run(
+            in self,
+            self.layout.scan_at,
+            from,
+            data.len(),
+            widen_u64(delimiter),
+            to,
+            self.vtype,
+            0,
+        );
+        let bytes = answer.as_slice();
+        ScanCounts {
+            matches: bytes.try_read_u64_le(0).unwrap_or(0),
+            xor: bytes.try_get(COUNT_BYTES).unwrap_or(0),
+        }
+    }
+}
+
+// `VectorUnit::scan` on one register of the host, `None` without a vector unit.
+pub fn scan(in data: Slice[u8], delimiter: u8) -> Option[ScanCounts]
+    eff [Ffi[ExecMemory], Ffi[HostC]] {
+    match open(HostTarget::SCALABLE_ISA, Lmul::M1) {
+        Option::None => Option::None,
+        Option::Some(unit) => {
+            let counts = unit.scan(in data, delimiter);
+            close(sink unit);
+            Option::Some(counts)
+        },
+    }
+}

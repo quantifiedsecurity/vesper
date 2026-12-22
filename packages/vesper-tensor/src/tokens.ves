@@ -12,41 +12,55 @@
 // 754 total order, leftmost first), with lazy
 // invalidation by node versions.
 use self::{Fault};
+use self::consts::{
+    DIGIT_0,
+    F32_SIGN,
+    FNV_OFFSET,
+    FNV_PRIME,
+    GREATER,
+    LESS,
+    LOWER_X,
+    LOW_32,
+    NIBBLE,
+    SPACE,
+};
 use self::num::u64_zero;
+use self::tokenizer::{BOS, EOS, MAX_PROMPT_BYTES};
 
-// 64-bit FNV-1a for the piece table.
-const FNV_OFFSET: u64 = 14695981039346656037;
-const FNV_PRIME: u64 = 1099511628211;
-// The longest prompt, and the score at or below which pieces never merge.
-const MAX_PROMPT_BYTES: u64 = 1048576;
+// The score at or below which pieces never merge.
 const NEVER_MERGE: f32 = -10000000000.0;
-// ASCII bytes of the `<0xHH>` byte-fallback pieces and the leading space;
 // `HEX_UPPER_BASE + d` is the uppercase hex digit for `10 <= d < 16`.
-const SPACE: u8 = 32;
-const DIGIT_0: u8 = 48;
-const LESS: u8 = 60;
-const GREATER: u8 = 62;
-const LOWER_X: u8 = 120;
 const HEX_UPPER_BASE: u8 = 55;
-const NIBBLE: u8 = 15;
 // UTF-8 continuation bytes are `10xxxxxx` (RFC 3629 §3).
 const UTF8_CONTINUATION_MASK: u8 = 192;
 const UTF8_CONTINUATION: u8 = 128;
-// Binary32 sign bit, for `total_order`.
-const F32_SIGN: u32 = 2147483648;
 // The number of byte values, for the one-byte piece cache in `encode`.
 const BYTE_VALUES: u64 = 256;
-// The low word of a node or heap word.
-const LOW_32: u64 = 4294967295;
-// Merge workspace record layout shared with tokenizer.ves.
-pub const NODE_WORDS: u64 = 3;
-pub const HEAP_ENTRY_WORDS: u64 = 4;
-pub const WORK_WORDS_PER_BYTE: u64 = 15;
-pub const WORK_SLACK_WORDS: u64 = 4;
 
-// Number of u64 workspace words required by `encode` for a prompt of `len` bytes.
-pub fn encode_workspace_words(len: u64) -> u64 {
-    WORK_WORDS_PER_BYTE *% (len +% 1) +% WORK_SLACK_WORDS
+// The encoder's workspace for a prompt of `len` bytes has `len + 1` merge
+// nodes, one scratch heap entry and the heap, which holds at most
+// `HEAP_ENTRIES_PER_NODE` candidates for each node.
+const NODE_WORDS: u64 = 3;
+const NODE_TOKEN: u64 = 0;
+const NODE_PREV: u64 = 1;
+const NODE_NEXT: u64 = 2;
+const HEAP_ENTRY_WORDS: u64 = 4;
+const ENTRY_ORDER: u64 = 0;
+const ENTRY_PAIR: u64 = 1;
+const ENTRY_VERSIONS: u64 = 2;
+const ENTRY_ID: u64 = 3;
+const HEAP_ENTRIES_PER_NODE: u64 = 3;
+// The bits of each half of a word that holds two values.
+const HALF_BITS: u64 = 32;
+// The bytes of a `<0xHH>` byte-fallback piece.
+pub const BYTE_PIECE_BYTES: u64 = 6;
+// The output slots `encode` needs beyond one per prompt byte: BOS, the
+// leading space piece and EOS.
+pub const EXTRA_TOKENS: u64 = 3;
+
+// The workspace words `encode` needs for a prompt of `len` bytes.
+pub fn work_words(len: u64) -> u64 eff [Fail[ArithOverflow]] {
+    (NODE_WORDS + HEAP_ENTRIES_PER_NODE * HEAP_ENTRY_WORDS) * (len + 1) + HEAP_ENTRY_WORDS
 }
 
 // The FNV-1a hash of `s[start..start + len]` (callers keep the range in
@@ -149,7 +163,7 @@ fn byte_token(
     key.set(3, hex_digit(b >> 4));
     key.set(4, hex_digit(b & NIBBLE));
     key.set(5, GREATER);
-    let e = lookup(in bytes, in offsets, in table, in key, 0, 6);
+    let e = lookup(in bytes, in offsets, in table, in key, 0, BYTE_PIECE_BYTES);
     if e == 0 {
         Fail::raise(Fault::NoBytePiece);
     }
@@ -165,7 +179,7 @@ fn total_order(b: u32) -> u32 {
     }
 }
 
-// Node `i` of the merge list is three words at `3 * i`: the token with the
+// Node `i` of the merge list is `NODE_WORDS` words at `NODE_WORDS * i`: the token with the
 // node's version in the high half, then `prev` and `next` (`NONE` at the
 // ends). A merged-away node's `prev` is `DEAD`.
 fn none() -> u64 { LOW_32 }
@@ -175,36 +189,36 @@ fn dead() -> u64 { LOW_32 + 1 }
 // Word `k` of node `i` (node offsets stay below `w.len()`, so the
 // arithmetic cannot wrap).
 fn node(i: u64, k: u64) -> u64 {
-    (3 *% i) +% k
+    (NODE_WORDS *% i) +% k
 }
 
 fn token_of(in w: Slice[u64], i: u64) -> u32 eff [Fail[RuntimeError]] {
-    wrapping_u32(w[node(i, 0)] & LOW_32)
+    wrapping_u32(w[node(i, NODE_TOKEN)] & LOW_32)
 }
 
 fn version_of(in w: Slice[u64], i: u64) -> u64 eff [Fail[RuntimeError]] {
-    w[node(i, 0)] >> 32
+    w[node(i, NODE_TOKEN)] >> HALF_BITS
 }
 
-// A heap entry is four words at `heap + 4 * k`: the order key
+// A heap entry is `HEAP_ENTRY_WORDS` words at `heap + HEAP_ENTRY_WORDS * k`: the order key
 // `(total_order(score) << 32) | (NONE - left)`, `(left << 32) | right`,
 // `(left version << 32) | right version`, and the merged id. Both sifts
 // move a hole instead of swapping (the order `BinaryHeap` keeps), and the
 // entry offsets stay below `w.len()`, so their arithmetic cannot wrap.
 fn entry(heap: u64, k: u64) -> u64 {
-    heap +% (4 *% k)
+    heap +% (HEAP_ENTRY_WORDS *% k)
 }
 
 // Copies entry `from` over entry `to`.
 fn move_entry(inout w: Slice[u64], to: u64, from: u64) eff [Fail[RuntimeError]] {
-    let a = w[from];
-    let b = w[(from +% 1)];
-    let c = w[(from +% 2)];
-    let d = w[(from +% 3)];
-    w.set(to, a);
-    w.set(to +% 1, b);
-    w.set(to +% 2, c);
-    w.set(to +% 3, d);
+    let a = w[(from +% ENTRY_ORDER)];
+    let b = w[(from +% ENTRY_PAIR)];
+    let c = w[(from +% ENTRY_VERSIONS)];
+    let d = w[(from +% ENTRY_ID)];
+    w.set(to +% ENTRY_ORDER, a);
+    w.set(to +% ENTRY_PAIR, b);
+    w.set(to +% ENTRY_VERSIONS, c);
+    w.set(to +% ENTRY_ID, d);
 }
 
 fn heap_push(
@@ -230,18 +244,18 @@ fn heap_push(
         c = p;
     }
     let at = entry(heap, c);
-    w.set(at, order);
-    w.set(at +% 1, pair);
-    w.set(at +% 2, versions);
-    w.set(at +% 3, id);
+    w.set(at +% ENTRY_ORDER, order);
+    w.set(at +% ENTRY_PAIR, pair);
+    w.set(at +% ENTRY_VERSIONS, versions);
+    w.set(at +% ENTRY_ID, id);
     count + 1
 }
 
-// Removes the top entry (copied to `heap - 4 ..`, the scratch entry) and
+// Removes the top entry (copied to the scratch entry before `heap`) and
 // returns the new count.
 fn heap_pop(inout w: Slice[u64], heap: u64, count: u64) -> u64
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    move_entry(inout w, heap - 4, heap);
+    move_entry(inout w, heap - HEAP_ENTRY_WORDS, heap);
     let n = count - 1;
     if n == 0 {
         return n;
@@ -249,9 +263,9 @@ fn heap_pop(inout w: Slice[u64], heap: u64, count: u64) -> u64
     // Sift the last entry down from the root.
     let last = entry(heap, n);
     let key = w[last];
-    let pair = w[(last +% 1)];
-    let versions = w[(last +% 2)];
-    let id = w[(last +% 3)];
+    let pair = w[(last +% ENTRY_PAIR)];
+    let versions = w[(last +% ENTRY_VERSIONS)];
+    let id = w[(last +% ENTRY_ID)];
     let mut r: u64 = 0;
     loop {
         let c = (2 *% r) +% 1;
@@ -274,10 +288,10 @@ fn heap_pop(inout w: Slice[u64], heap: u64, count: u64) -> u64
         r = m;
     }
     let at = entry(heap, r);
-    w.set(at, key);
-    w.set(at +% 1, pair);
-    w.set(at +% 2, versions);
-    w.set(at +% 3, id);
+    w.set(at +% ENTRY_ORDER, key);
+    w.set(at +% ENTRY_PAIR, pair);
+    w.set(at +% ENTRY_VERSIONS, versions);
+    w.set(at +% ENTRY_ID, id);
     n
 }
 
@@ -294,7 +308,7 @@ fn candidate(
     count: u64,
     i: u64,
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let j = w[node(i, 2)];
+    let j = w[node(i, NODE_NEXT)];
     if j == none() {
         return count;
     }
@@ -321,14 +335,14 @@ fn candidate(
     if !(from_bits_f32(score) > never) {
         return count;
     }
-    let order = (widen_u64(total_order(score)) << 32) | (none() - i);
-    let versions = (version_of(in w, i) << 32) | version_of(in w, j);
-    heap_push(inout w, heap, count, order, (i << 32) | j, versions, id)
+    let order = (widen_u64(total_order(score)) << HALF_BITS) | (none() - i);
+    let versions = (version_of(in w, i) << HALF_BITS) | version_of(in w, j);
+    heap_push(inout w, heap, count, order, (i << HALF_BITS) | j, versions, id)
 }
 
-// Encodes `text` into `out` (at least `text.len() + 3` slots) and returns
-// the token count. `w` has at least `15 * (text.len() + 1) + 4` words and
-// `key` at least twice the longest piece, and 6, bytes.
+// Encodes `text` into `out` (at least `text.len() + EXTRA_TOKENS` slots) and returns
+// the token count. `w` has at least `work_words(text.len())` words and `key`
+// at least twice the longest piece, and `BYTE_PIECE_BYTES`, bytes.
 pub fn encode(
     in text: Slice[u8],
     in bytes: Slice[u8],
@@ -346,7 +360,7 @@ pub fn encode(
         Fail::raise(Fault::Limit);
     }
     let cap = len + 1;
-    let heap = 3 * cap + 4;
+    let heap = NODE_WORDS * cap + HEAP_ENTRY_WORDS;
     // The initial tokens, as nodes.
     let mut n: u64 = 0;
     if len > 0 {
@@ -355,7 +369,7 @@ pub fn encode(
         if e == 0 {
             Fail::raise(Fault::NoSpacePiece);
         }
-        w.set(0, widen_u64(e - 1));
+        w.set(node(0, NODE_TOKEN), widen_u64(e - 1));
         n = 1;
     }
     let mut single: ChunkSeq[u32] = ChunkSeq::with_capacity(BYTE_VALUES);
@@ -389,12 +403,12 @@ pub fn encode(
                 lookup(in bytes, in offsets, in table, in text, start, unit)
             };
             if e != 0 {
-                w.set(node(n, 0), widen_u64(e - 1));
+                w.set(node(n, NODE_TOKEN), widen_u64(e - 1));
                 n = n + 1;
             } else {
                 for t in u64_zero()..unit {
                     let id = byte_token(in bytes, in offsets, in table, inout key, text[start + t]);
-                    w.set(node(n, 0), widen_u64(id));
+                    w.set(node(n, NODE_TOKEN), widen_u64(id));
                     n = n + 1;
                 }
             }
@@ -402,8 +416,8 @@ pub fn encode(
         }
     }
     for i in u64_zero()..n {
-        w.set(node(i, 1), if i == 0 { none() } else { i - 1 });
-        w.set(node(i, 2), if i + 1 == n { none() } else { i + 1 });
+        w.set(node(i, NODE_PREV), if i == 0 { none() } else { i - 1 });
+        w.set(node(i, NODE_NEXT), if i + 1 == n { none() } else { i + 1 });
     }
     // Merge.
     let mut count: u64 = 0;
@@ -425,26 +439,27 @@ pub fn encode(
             break;
         }
         count = heap_pop(inout w, heap, count);
-        let pair = w[heap - 3];
-        let versions = w[heap - 2];
-        let id = w[heap - 1];
-        let i = pair >> 32;
+        let scratch = heap - HEAP_ENTRY_WORDS;
+        let pair = w[scratch + ENTRY_PAIR];
+        let versions = w[scratch + ENTRY_VERSIONS];
+        let id = w[scratch + ENTRY_ID];
+        let i = pair >> HALF_BITS;
         let j = pair & LOW_32;
-        let fresh = w[node(i, 1)] != dead()
-            && w[node(j, 1)] != dead()
-            && w[node(i, 2)] == j
-            && version_of(in w, i) == versions >> 32
+        let fresh = w[node(i, NODE_PREV)] != dead()
+            && w[node(j, NODE_PREV)] != dead()
+            && w[node(i, NODE_NEXT)] == j
+            && version_of(in w, i) == versions >> HALF_BITS
             && version_of(in w, j) == (versions & LOW_32);
         if fresh {
-            let merged = ((version_of(in w, i) + 1) << 32) | id;
-            w.set(node(i, 0), merged);
-            w.set(node(j, 1), dead());
-            let after = w[node(j, 2)];
-            w.set(node(i, 2), after);
+            let merged = ((version_of(in w, i) + 1) << HALF_BITS) | id;
+            w.set(node(i, NODE_TOKEN), merged);
+            w.set(node(j, NODE_PREV), dead());
+            let after = w[node(j, NODE_NEXT)];
+            w.set(node(i, NODE_NEXT), after);
             if after != none() {
-                w.set(node(after, 1), i);
+                w.set(node(after, NODE_PREV), i);
             }
-            let before = w[node(i, 1)];
+            let before = w[node(i, NODE_PREV)];
             if before != none() {
                 count = candidate(
                     in bytes,
@@ -474,7 +489,7 @@ pub fn encode(
     // Emit.
     let mut k: u64 = 0;
     if bos != 0 {
-        r#out.set(0, 1);
+        r#out.set(0, BOS);
         k = 1;
     }
     if n > 0 {
@@ -482,14 +497,14 @@ pub fn encode(
         loop {
             r#out.set(k, token_of(in w, i));
             k = k + 1;
-            i = w[node(i, 2)];
+            i = w[node(i, NODE_NEXT)];
             if i == none() {
                 break;
             }
         }
     }
     if eos != 0 {
-        r#out.set(k, 2);
+        r#out.set(k, EOS);
         k = k + 1;
     }
     k

@@ -6,6 +6,7 @@
 // are decoded from bytes, never cast, so a mapped payload is not copied.
 // Operations on an owned matrix ignore `file`, which may be empty.
 use self::{Fault, quantize_q4_k};
+use self::consts::{F32_BYTES, U64_MAX};
 use self::error::{
     BYTES_TENSOR_DATA_OUTSIDE_THE_FILE,
     LIMIT_Q4_K_SCALE_EXCEEDS_BINARY16,
@@ -23,6 +24,7 @@ use self::error::{
 };
 use self::num::{encode_bf16, encode_fp16, is_finite, u64_zero};
 use self::rows::{
+    BLOCK,
     FORMAT_BF16,
     FORMAT_F16,
     FORMAT_F32,
@@ -36,6 +38,7 @@ use self::rows::{
     Q4_0_BYTES,
     Q4_K_BYTES,
     Q8_0_BYTES,
+    QK_K,
     decode_piece,
     finite_payload,
     fp8_codes,
@@ -45,18 +48,13 @@ use self::rows::{
     quantize_q8_0,
 };
 
-// Elements per block of the block formats.
-const BLOCK: u64 = 32;
-const QK_K: u64 = 256;
-// Bytes per block.
-const F32_BYTES: u64 = 4;
+// Bytes per F16 or BF16 element.
 const HALF_BYTES: u64 = 2;
 // Elements decoded per chunk: a whole number of blocks of every format and a
 // multiple of the lane count, so chunked lane accumulation matches
 // whole-row accumulation exactly.
 const ELEMENT_CHUNK: u64 = 256;
 const LANES: u64 = 8;
-const U64_MAX: u64 = 18446744073709551615;
 
 // Encoding of a weight matrix's elements.
 pub copy enum WeightFormat {
@@ -99,7 +97,7 @@ pub fn block_elements(format: WeightFormat) -> u64 {
     }
 }
 
-// Bytes per block.
+// Bytes per F16 or BF16 element.
 pub fn block_bytes(format: WeightFormat) -> u64 {
     match format {
         WeightF32 => F32_BYTES,
@@ -666,6 +664,19 @@ impl Matrix {
     // Dequantizes row `r` into `out` (length `cols`).
     pub fn dequantize_row(in self, in file: Slice[u8], r: u64, inout r#out: Slice[f32])
         eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut buf = decode_buffer();
+        self.dequantize_row_into(in file, r, inout r#out, inout buf);
+    }
+
+    // `dequantize_row` decoding into the caller's `decode_buffer`, so that it
+    // allocates nothing.
+    pub fn dequantize_row_into(
+        in self,
+        in file: Slice[u8],
+        r: u64,
+        inout r#out: Slice[f32],
+        inout buf: ChunkSeq[u32],
+    ) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
         if r >= self.rows || r#out.len() != self.cols {
             Fail::raise(TensorError::BadShape(SHAPE_DEQUANTIZE_ROW));
         }
@@ -674,7 +685,6 @@ impl Matrix {
         let width = block_bytes(self.format);
         let piece = ELEMENT_CHUNK / elements * width;
         let code = format_code(self.format);
-        let mut buf = decode_buffer();
         let mut at: u64 = 0;
         let mut start: u64 = 0;
         while at < stride {

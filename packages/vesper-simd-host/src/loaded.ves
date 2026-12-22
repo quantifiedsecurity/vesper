@@ -1,0 +1,195 @@
+// The loaded Baseline128 scanner: the machine code of @vesper/simd for this
+// host, in an executable mapping, behind a run-time check of the CPU's
+// features. The mapping and the call are system library imports (sys/), and
+// the CPU check is a few instructions this module maps the same way.
+// `@vesper/simd::scan` is the scanner compiled from source; this one runs the
+// emitted block program itself.
+use super::exec::{map_code, unmap};
+use @vesper/simd::{
+    Arch,
+    CodeMetadata,
+    Profile,
+    SimdError,
+    Support,
+    Target,
+    check_features,
+    metadata,
+    profile_support,
+    scanner_code,
+    support_error,
+};
+use @vesper/simd::vvec::ScanCounts;
+
+// The feature bits of CPUID leaf 1, register ECX.
+const CPUID_SSE3: u32 = 0x1;
+const CPUID_SSSE3: u32 = 0x200;
+const CPUID_SSE41: u32 = 0x80000;
+const CPUID_SSE42: u32 = 0x100000;
+
+// Every target of sys/ is 64-bit.
+const POINTER_BITS: u64 = 64;
+
+// The `TRIPLE` of sys/target-@TARGET@.vsys, 0 for a target without scanner code.
+const TRIPLE_X86_64_LINUX: u64 = 1;
+const TRIPLE_X86_64_WINDOWS: u64 = 2;
+const TRIPLE_AARCH64_LINUX: u64 = 3;
+const TRIPLE_AARCH64_DARWIN: u64 = 4;
+
+// The mapped scanner and what a cache of its code keys on. `unload` releases
+// the mapping.
+pub linear struct Scanner {
+    code: CodeMap,
+    entry: ScannerEntry,
+    pub metadata: CodeMetadata,
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+fn host_triple() -> ChunkSeq[u8] {
+    let triple = HostTarget::TRIPLE;
+    if triple == TRIPLE_X86_64_LINUX {
+        text("x86_64-unknown-linux-gnu")
+    } else if triple == TRIPLE_X86_64_WINDOWS {
+        text("x86_64-pc-windows-msvc")
+    } else if triple == TRIPLE_AARCH64_LINUX {
+        text("aarch64-unknown-linux-gnu")
+    } else if triple == TRIPLE_AARCH64_DARWIN {
+        text("aarch64-apple-darwin")
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+
+fn host_arch() -> u64 {
+    let target = HostTarget::CODE_TARGET;
+    if target == Target::X86_64 || target == Target::X86_64Windows {
+        Arch::X86_64
+    } else if target == Target::Aarch64 {
+        Arch::Aarch64
+    } else {
+        Arch::Other
+    }
+}
+
+// `push rbx; mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; pop rbx; ret`, the
+// same function under the System V and the Windows x64 conventions.
+const CPUID_CODE: [u8; 14] = [
+    0x53, // push rbx
+    0xb8,
+    0x01,
+    0x00,
+    0x00,
+    0x00, // mov eax, 1
+    0x31,
+    0xc9, // xor ecx, ecx
+    0x0f,
+    0xa2, // cpuid
+    0x89,
+    0xc8, // mov eax, ecx
+    0x5b, // pop rbx
+    0xc3, // ret
+];
+
+fn cpuid_code() -> ChunkSeq[u8] {
+    // The checker declines a `for` over the constant itself (#9108).
+    let bytes = CPUID_CODE;
+    let mut code = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        code.push(bytes[i]);
+    }
+    code
+}
+
+// ECX of CPUID leaf 1 on an x86-64 processor; 0, no feature, if the code
+// cannot be mapped.
+fn cpuid_features() -> u32 eff [Ffi[ExecMemory], Ffi[HostC]] {
+    let code = cpuid_code();
+    match map_code(in code.as_slice()) {
+        Option::None => 0,
+        Option::Some(mapping) => {
+            let entry = ExecMemory::cpuid_of(
+                in mapping,
+                ExecMemory::ENTRY_THIRD,
+                ExecMemory::ENTRY_FOURTH,
+            );
+            let features = match entry {
+                Option::Some(cpuid) => ExecMemory::CpuidEntry(cpuid),
+                Option::None => 0,
+            };
+            unmap(sink mapping);
+            features
+        },
+    }
+}
+
+// Whether `profile` has a loadable scanner on this host, as a `Support`.
+pub fn host_support(profile: u64) -> u64 eff [Ffi[ExecMemory], Ffi[HostC]] {
+    let arch = host_arch();
+    let features = if arch == Arch::X86_64 {
+        cpuid_features()
+    } else {
+        0
+    };
+    // AArch64 code is compiled for NEON, so a running one has it.
+    let checked = check_features(
+        arch,
+        (features & CPUID_SSE3) != 0,
+        (features & CPUID_SSSE3) != 0,
+        (features & CPUID_SSE41) != 0,
+        (features & CPUID_SSE42) != 0,
+        arch == Arch::Aarch64,
+    );
+    profile_support(profile, POINTER_BITS, checked)
+}
+
+// The scanner of `profile`, mapped for this host. Refused profiles and hosts
+// raise before anything is mapped.
+pub fn load(profile: u64) -> Scanner eff [Fail[SimdError], Ffi[ExecMemory], Ffi[HostC]] {
+    match support_error(host_support(profile), profile) {
+        Option::Some(e) => Fail::raise(sink e),
+        Option::None => {},
+    }
+    let target = HostTarget::CODE_TARGET;
+    let code = scanner_code(target);
+    let mapping = match map_code(in code.as_slice()) {
+        Option::Some(mapping) => mapping,
+        Option::None => Fail::raise(SimdError::Codegen(target)),
+    };
+    let found = ExecMemory::scanner_of(
+        in mapping,
+        ExecMemory::ENTRY_THIRD,
+        ExecMemory::ENTRY_FOURTH,
+    );
+    match found {
+        Option::Some(entry) => {
+            let mut cached = metadata(target);
+            cached.target = host_triple();
+            Scanner { code: mapping, entry, metadata: cached }
+        },
+        Option::None => {
+            unmap(sink mapping);
+            Fail::raise(SimdError::Codegen(target))
+        },
+    }
+}
+
+// Delimiter count and XOR of `data` by the mapped scanner.
+pub fn scan(in scanner: Scanner, in data: Slice[u8], delimiter: u8) -> ScanCounts
+    eff [Ffi[ExecMemory], Ffi[HostC]] {
+    let mut xor = ChunkSeq::with_capacity[u8](1);
+    xor.push(0);
+    // `data` and `xor` stay borrowed, and so in place, until the call returns.
+    let xor_at = HostC::address_of_mut(inout xor.as_slice_mut(), 0);
+    let data_at = HostC::address_of(in data, 0);
+    let matches = ExecMemory::ScannerEntry(scanner.entry, data_at, data.len(), delimiter, xor_at);
+    ScanCounts { matches, xor: xor.try_get(0).unwrap_or(0) }
+}
+
+pub fn unload(sink scanner: Scanner) eff [Ffi[ExecMemory]] {
+    let Scanner { code, entry: _, metadata: _ } = scanner;
+    unmap(sink code);
+}

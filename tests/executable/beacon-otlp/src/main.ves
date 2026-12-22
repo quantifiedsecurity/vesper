@@ -1,0 +1,151 @@
+// Replays data/requests.golden: each case's OTAP payloads are decoded and the
+// OTLP request of the decoded batch must be the recorded bytes.
+use @vesper/beacon-arrow-export::{logs_request, metrics_request, traces_request};
+use @vesper/beacon-arrow-otap::{decode, decoder_new, default_limits};
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords, Decoded};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DASH: u8 = 45;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const DECIMAL: u64 = 10;
+// The value of the hex digit `a`, and the bits of one digit in a byte.
+const LETTER_VALUE: u8 = 10;
+const NIBBLE_SHIFT: u8 = 4;
+// The first byte of each kind of line.
+const TRACES: u8 = 84;
+const METRICS: u8 = 77;
+const LOGS: u8 = 76;
+const PAYLOAD: u8 = 80;
+const EXPECTED: u8 = 61;
+// The fewest cases the golden must still hold.
+const LEAST_CASES: u64 = 6;
+
+fn golden() -> Str {
+    include_str("data/requests.golden")
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The end of the token that starts at `at`.
+fn token_end(in line: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    while end < line.len() && byte_at(in line, end) != SPACE {
+        end = end +% 1;
+    }
+    end
+}
+
+fn number(in line: Slice[u8], inout at: u64) -> u64 {
+    let end = token_end(in line, at);
+    let mut value: u64 = 0;
+    for i in at..end {
+        let byte = byte_at(in line, i);
+        if byte >= ZERO && byte <= NINE {
+            value = value *% DECIMAL +% widen_u64(byte -% ZERO);
+        }
+    }
+    at = end +% 1;
+    value
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+fn hex_bytes(in line: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let end = token_end(in line, at);
+    let mut bytes = ChunkSeq::new[u8]();
+    if byte_at(in line, at) != DASH {
+        let mut i = at;
+        while i +% 1 < end {
+            let high = nibble(byte_at(in line, i));
+            let low = nibble(byte_at(in line, i +% 1));
+            bytes.push((high << NIBBLE_SHIFT) | low);
+            i = i +% 2;
+        }
+    }
+    at = end +% 1;
+    bytes
+}
+
+fn payload_line(in line: Slice[u8]) -> ArrowPayload {
+    let mut at = token_end(in line, 0) +% 1;
+    let kind = number(in line, inout at);
+    let schema_id = hex_bytes(in line, inout at);
+    let record = hex_bytes(in line, inout at);
+    ArrowPayload { schema_id, kind, record }
+}
+
+fn request(signal: u8, in batch: Decoded) -> ChunkSeq[u8] {
+    if signal == TRACES {
+        match traces_request(in batch) {
+            Option::Some(bytes) => bytes,
+            Option::None => ChunkSeq::new[u8](),
+        }
+    } else if signal == METRICS {
+        metrics_request(in batch)
+    } else {
+        logs_request(in batch)
+    }
+}
+
+// Whether a new decoder reads `batch` and its request is `expected`.
+fn matches_request(signal: u8, in batch: BatchArrowRecords, in expected: Slice[u8]) -> bool {
+    let mut decoder = decoder_new(default_limits());
+    match decode(inout decoder, in batch) {
+        Result::Ok(decoded) => {
+            let bytes = request(signal, in decoded);
+            bytes.as_slice().eq(in expected)
+        }
+        Result::Err(_) => false,
+    }
+}
+
+fn empty_batch() -> BatchArrowRecords {
+    BatchArrowRecords {
+        batch_id: 0,
+        headers: ChunkSeq::new[u8](),
+        payloads: ChunkSeq::new[ArrowPayload](),
+    }
+}
+
+// Exit status 0 when every case of the golden holds, else the number of the
+// first that does not.
+pub fn main() -> i32 {
+    let text = golden().as_bytes();
+    let mut batch = empty_batch();
+    let mut signal: u8 = 0;
+    let mut cases: u64 = 0;
+    let mut start: u64 = 0;
+    for at in 0..text.len() {
+        if byte_at(in text, at) != LINE_FEED {
+            continue;
+        }
+        let line = text[start..at];
+        start = at +% 1;
+        let mark = byte_at(in line, 0);
+        if mark == TRACES || mark == METRICS || mark == LOGS {
+            signal = mark;
+            batch = empty_batch();
+        } else if mark == PAYLOAD {
+            batch.payloads.push(payload_line(in line));
+        } else if mark == EXPECTED {
+            cases = cases +% 1;
+            let mut from: u64 = 2;
+            let expected = hex_bytes(in line, inout from);
+            if !matches_request(signal, in batch, in expected.as_slice()) {
+                return wrapping_i32(cases);
+            }
+        }
+    }
+    if cases >= LEAST_CASES { 0 } else { -1 }
+}

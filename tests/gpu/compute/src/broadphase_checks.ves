@@ -1,0 +1,549 @@
+// The device sort-and-sweep broadphase against an exhaustive pairwise
+// comparison, bit for bit, plus determinism and typed errors.
+use self::support::{check, open_device, raw_rng, rng};
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::broadphase::{
+    Aabb,
+    GpuBroadphase,
+    InputError,
+    Pair,
+    box_order_key,
+    free_broadphase,
+    new_broadphase,
+    overlapping_pairs,
+    sorted_keys,
+};
+use @vesper/gpu-compute::errors::{LIMIT_BROADPHASE_CAPACITY, limit_error};
+use @vesper/gpu-compute::gpu::{Gpu, close_gpu};
+
+// Binary32 bit patterns of special values.
+const BITS_NAN: u32 = 2143289344;
+const BITS_NEG_INFINITY: u32 = 4286578688;
+const BITS_NEG_ZERO: u32 = 2147483648;
+const BITS_HUGE: u32 = 2137108966;
+const BITS_NEG_HUGE: u32 = 4284592614;
+const BITS_1E30: u32 = 1900671690;
+const BITS_NEG_1E30: u32 = 4048155338;
+const BITS_MIN: u32 = 4286578687;
+const BITS_MAX: u32 = 2139095039;
+const BITS_MIN_POSITIVE: u32 = 8388608;
+const BITS_NEG_MIN_POSITIVE: u32 = 2155872256;
+const BITS_NEG_TINY: u32 = 2147483649;
+// The variants of an input error word.
+const INVALID_BOX: u64 = 1000000;
+const OVER_CAPACITY: u64 = 2000000;
+const OVERFLOW: u64 = 3000000;
+
+fn cube(cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32) -> Aabb {
+    Aabb {
+        min_x: cx - hx,
+        min_y: cy - hy,
+        min_z: cz - hz,
+        max_x: cx + hx,
+        max_y: cy + hy,
+        max_z: cz + hz,
+    }
+}
+
+fn corners(min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) -> Aabb {
+    Aabb { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+fn scene(seed: u64, n: u64, extent: f32, max_half: f32) -> ChunkSeq[Aabb] {
+    let mut r = rng(seed);
+    let mut boxes = ChunkSeq::new[Aabb]();
+    for _ in 0..n {
+        let cx = r.range(0.0 - extent, extent);
+        let cy = r.range(0.0 - extent, extent);
+        let cz = r.range(0.0 - extent, extent);
+        let hx = r.range(0.0, max_half);
+        let hy = r.range(0.0, max_half);
+        let hz = r.range(0.0, max_half);
+        boxes.push(cube(cx, cy, cz, hx, hy, hz));
+    }
+    boxes
+}
+
+fn overlap(a: Aabb, b: Aabb) -> bool {
+    a.min_x <= b.max_x
+        && b.min_x <= a.max_x
+        && a.min_y <= b.max_y
+        && b.min_y <= a.max_y
+        && a.min_z <= b.max_z
+        && b.min_z <= a.max_z
+}
+
+// Every overlapping pair by exhaustive comparison.
+fn brute_force(in boxes: Slice[Aabb]) -> ChunkSeq[Pair]
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut pairs = ChunkSeq::new[Pair]();
+    for i in 0..boxes.len() {
+        let a = boxes[i];
+        for j in i + 1..boxes.len() {
+            if overlap(a, boxes[j]) {
+                pairs.push(Pair { a: wrapping_u32(i), b: wrapping_u32(j) });
+            }
+        }
+    }
+    pairs
+}
+
+fn same_pairs(in x: Slice[Pair], in y: Slice[Pair]) -> bool eff [Fail[RuntimeError]] {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        let a = x[i];
+        let b = y[i];
+        if a.a != b.a || a.b != b.b {
+            return false;
+        }
+    }
+    true
+}
+
+fn key_order() -> u64 eff [Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut values = ChunkSeq::new[f32]();
+    values.push(from_bits_f32(BITS_MIN));
+    values.push(from_bits_f32(BITS_NEG_1E30));
+    values.push(0.0 - 1.0);
+    values.push(from_bits_f32(BITS_NEG_MIN_POSITIVE));
+    values.push(from_bits_f32(BITS_NEG_TINY));
+    values.push(from_bits_f32(BITS_NEG_ZERO));
+    values.push(0.0);
+    values.push(from_bits_f32(1));
+    values.push(from_bits_f32(BITS_MIN_POSITIVE));
+    values.push(0.5);
+    values.push(1.0);
+    values.push(from_bits_f32(BITS_1E30));
+    values.push(from_bits_f32(BITS_MAX));
+    let mut r = raw_rng(7);
+    for _ in 0..10000 {
+        let v = from_bits_f32(wrapping_u32(r.next()));
+        // Finite values only.
+        if v - v == 0.0 {
+            values.push(v);
+        }
+    }
+    let mut agree = true;
+    for i in 0..values.len() {
+        let a = values[i];
+        for j in 0..64 {
+            let b = values[j];
+            if (a <= b) != (box_order_key(a) <= box_order_key(b)) {
+                agree = false;
+            }
+        }
+    }
+    check(agree, "broadphase: order keys follow the float order")
+}
+
+// The pairs of `boxes`, compared with the exhaustive comparison.
+fn exact(inout gpu: Gpu, inout broadphase: GpuBroadphase, in boxes: Slice[Aabb]) -> bool
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    let mut pairs = ChunkSeq::new[Pair]();
+    overlapping_pairs(inout gpu, inout broadphase, in boxes, inout pairs);
+    let expected = brute_force(in boxes);
+    same_pairs(in pairs.as_slice(), in expected.as_slice())
+}
+
+fn random_case(
+    inout gpu: Gpu,
+    inout broadphase: GpuBroadphase,
+    seed: u64,
+    n: u64,
+    extent: f32,
+    half: f32,
+) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let boxes = scene(seed, n, extent, half);
+    check(exact(inout gpu, inout broadphase, in boxes.as_slice()), "broadphase: random scene")
+}
+
+fn random_scenes(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut bp = new_broadphase(inout gpu, 4096, 1048576);
+    let mut failed = random_case(inout gpu, inout bp, 1, 2, 1.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 2, 3, 1.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 11, 2, 0.5, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 12, 33, 1.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 3, 17, 10.0, 2.0);
+    failed = failed +% random_case(inout gpu, inout bp, 4, 64, 10.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 5, 65, 10.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 6, 500, 50.0, 2.0);
+    failed = failed +% random_case(inout gpu, inout bp, 13, 700, 4.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 7, 1000, 20.0, 1.0);
+    failed = failed +% random_case(inout gpu, inout bp, 8, 2047, 100.0, 3.0);
+    failed = failed +% random_case(inout gpu, inout bp, 9, 4096, 100.0, 2.0);
+    failed = failed +% random_case(inout gpu, inout bp, 10, 4096, 5.0, 0.5);
+    free_broadphase(inout gpu, sink bp);
+    failed
+}
+
+fn unit_box() -> Aabb {
+    corners(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+}
+
+fn copies(value: Aabb, n: u64) -> ChunkSeq[Aabb] {
+    let mut boxes = ChunkSeq::new[Aabb]();
+    for _ in 0..n {
+        boxes.push(value);
+    }
+    boxes
+}
+
+fn degenerate(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut bp = new_broadphase(inout gpu, 512, 262144);
+    // Every box identical: n (n - 1) / 2 pairs, all with equal sort keys.
+    let same = copies(unit_box(), 300);
+    let mut pairs = ChunkSeq::new[Pair]();
+    overlapping_pairs(inout gpu, inout bp, in same.as_slice(), inout pairs);
+    let expected = brute_force(in same.as_slice());
+    let mut failed = check(
+        pairs.len() == 44850 && same_pairs(in pairs.as_slice(), in expected.as_slice()),
+        "broadphase: identical boxes",
+    );
+    // Boxes that only touch, on every axis, plus -0 / +0 and subnormal bounds
+    // that must compare exactly; points and huge coordinates.
+    let tiny = from_bits_f32(1);
+    let negative_zero = from_bits_f32(BITS_NEG_ZERO);
+    let huge = from_bits_f32(BITS_HUGE);
+    let negative_huge = from_bits_f32(BITS_NEG_HUGE);
+    let mut edge = ChunkSeq::new[Aabb]();
+    for i in 0..40 {
+        let x = nearest_f32(i);
+        edge.push(corners(x, 0.0, negative_zero, x + 1.0, 1.0, 1.0));
+        edge.push(corners(x + 0.5, 1.0, 1.0, x + 0.75, 2.0, 2.0));
+        edge.push(corners(negative_zero, 0.0 - tiny, 0.0, 0.0, negative_zero, tiny));
+        edge.push(corners(tiny, tiny * 2.0, 0.0 - tiny, tiny * 3.0, tiny * 2.0, 0.0));
+    }
+    edge.push(corners(huge, negative_huge, 0.0, huge, huge, 0.0));
+    edge.push(
+        corners(negative_huge, negative_huge, negative_huge, huge, huge, huge),
+    );
+    failed = failed
+        +% check(exact(inout gpu, inout bp, in edge.as_slice()), "broadphase: edge boxes");
+    let none = ChunkSeq::new[Aabb]();
+    overlapping_pairs(inout gpu, inout bp, in none.as_slice(), inout pairs);
+    failed = failed +% check(pairs.len() == 0, "broadphase: no boxes");
+    let one = copies(unit_box(), 1);
+    overlapping_pairs(inout gpu, inout bp, in one.as_slice(), inout pairs);
+    failed = failed +% check(pairs.len() == 0, "broadphase: one box");
+    free_broadphase(inout gpu, sink bp);
+    failed
+}
+
+// Sphere bodies like a world's broadphase.
+fn spheres(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut bp = new_broadphase(inout gpu, 3000, 262144);
+    let mut r = raw_rng(99);
+    let mut boxes = ChunkSeq::new[Aabb]();
+    for _ in 0..3000 {
+        let cx = r.range(0.0 - 30.0, 30.0);
+        let cy = r.range(0.0, 10.0);
+        let cz = r.range(0.0 - 30.0, 30.0);
+        let h = r.range(0.1, 0.6);
+        boxes.push(cube(cx, cy, cz, h, h, h));
+    }
+    let failed = check(exact(inout gpu, inout bp, in boxes.as_slice()), "broadphase: spheres");
+    free_broadphase(inout gpu, sink bp);
+    failed
+}
+
+// The device's pairs in its own order, the sorted keys and the sorted pairs.
+fn run_once(
+    inout gpu: Gpu,
+    inout broadphase: GpuBroadphase,
+    in boxes: Slice[Aabb],
+    inout order: ChunkSeq[Pair],
+    inout keys: ChunkSeq[Pair],
+    inout pairs: ChunkSeq[Pair],
+)
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    overlapping_pairs(inout gpu, inout broadphase, in boxes, inout pairs);
+    order.resize(0, Pair { a: 0, b: 0 });
+    for i in 0..broadphase.device_pairs() {
+        order.push(broadphase.device_pair(i));
+    }
+    keys = sorted_keys(inout gpu, in broadphase, boxes.len());
+}
+
+// Whether `keys` is the ascending `(order_key(min x), index)` sequence of
+// `boxes`: every index once, keys matching, ties in index order.
+fn keys_sorted(in boxes: Slice[Aabb], in keys: Slice[Pair]) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    if keys.len() != boxes.len() {
+        return false;
+    }
+    let mut seen = ChunkSeq::with_capacity[u32](boxes.len());
+    seen.resize(boxes.len(), 0);
+    for i in 0..keys.len() {
+        let entry = keys[i];
+        let at = widen_u64(entry.b);
+        if at >= boxes.len() || seen[at] != 0 {
+            return false;
+        }
+        seen.set(at, 1);
+        let b = boxes[at];
+        if entry.a != box_order_key(b.min_x) {
+            return false;
+        }
+        if i > 0 {
+            let before = keys[i - 1];
+            if before.a > entry.a || (before.a == entry.a && before.b >= entry.b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn deterministic(inout gpu: Gpu, inout other: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let boxes = scene(42, 3000, 30.0, 1.5);
+    let mut bp = new_broadphase(inout gpu, 3000, 262144);
+    let mut order = ChunkSeq::new[Pair]();
+    let mut keys = ChunkSeq::new[Pair]();
+    let mut pairs = ChunkSeq::new[Pair]();
+    run_once(inout gpu, inout bp, in boxes.as_slice(), inout order, inout keys, inout pairs);
+    let mut failed = check(
+        keys_sorted(in boxes.as_slice(), in keys.as_slice()),
+        "broadphase: the device sort is the unique (key, index) order",
+    );
+    let mut order2 = ChunkSeq::new[Pair]();
+    let mut keys2 = ChunkSeq::new[Pair]();
+    let mut pairs2 = ChunkSeq::new[Pair]();
+    let mut same = true;
+    for _ in 0..2 {
+        run_once(inout gpu, inout bp, in boxes.as_slice(), inout order2, inout keys2, inout pairs2);
+        same = same
+            && same_pairs(in order.as_slice(), in order2.as_slice())
+            && same_pairs(in keys.as_slice(), in keys2.as_slice())
+            && same_pairs(in pairs.as_slice(), in pairs2.as_slice());
+    }
+    let mut second = new_broadphase(inout other, 3000, 262144);
+    run_once(
+        inout other,
+        inout second,
+        in boxes.as_slice(),
+        inout order2,
+        inout keys2,
+        inout pairs2,
+    );
+    same = same
+        && same_pairs(in order.as_slice(), in order2.as_slice())
+        && same_pairs(in keys.as_slice(), in keys2.as_slice())
+        && same_pairs(in pairs.as_slice(), in pairs2.as_slice());
+    failed = failed +% check(same, "broadphase: same output on every run and device");
+    free_broadphase(inout other, sink second);
+    free_broadphase(inout gpu, sink bp);
+    failed
+}
+
+// An input error as one word: its variant in the millions, its value below.
+fn error_word(in error: InputError) -> u64 {
+    match error {
+        InputError::InvalidBox(index) => INVALID_BOX +% index,
+        InputError::BoxesOverCapacity(count) => OVER_CAPACITY +% count,
+        InputError::PairOverflow(capacity) => OVERFLOW +% capacity,
+    }
+}
+
+// Whether `boxes` is refused with the error word `expected`, leaving no pairs.
+fn refused(
+    inout gpu: Gpu,
+    inout broadphase: GpuBroadphase,
+    in boxes: Slice[Aabb],
+    expected: u64,
+) -> bool eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut pairs = ChunkSeq::new[Pair]();
+    pairs.push(Pair { a: 9, b: 9 });
+    let got: u64 = handle Fail[InputError] in {
+        overlapping_pairs(inout gpu, inout broadphase, in boxes, inout pairs);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(in e),
+    };
+    pairs.len() == 0 && got == expected
+}
+
+fn capacity_refused(inout gpu: Gpu, capacity: u64) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let expected = limit_error(LIMIT_BROADPHASE_CAPACITY);
+    handle Fail[GpuErr] in {
+        let bp = new_broadphase(inout gpu, capacity, 4);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == expected.kind && e.detail == expected.detail
+    }
+}
+
+// Four unit boxes with `third` in place of the third.
+fn with_third(third: Aabb) -> ChunkSeq[Aabb] {
+    let mut boxes = copies(unit_box(), 2);
+    boxes.push(third);
+    boxes.push(unit_box());
+    boxes
+}
+
+fn invalid(inout gpu: Gpu) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut bp = new_broadphase(inout gpu, 8, 4);
+    let unit = unit_box();
+    let mut broken = unit;
+    broken.max_y = from_bits_f32(BITS_NAN);
+    let not_finite = with_third(broken);
+    let mut failed = check(
+        refused(inout gpu, inout bp, in not_finite.as_slice(), INVALID_BOX + 2),
+        "broadphase: non-finite box",
+    );
+    let inverted = with_third(corners(2.0, 0.0, 0.0, 1.0, 1.0, 1.0));
+    failed = failed
+        +% check(
+            refused(inout gpu, inout bp, in inverted.as_slice(), INVALID_BOX + 2),
+            "broadphase: inverted box",
+        );
+    let unbounded = with_third(corners(from_bits_f32(BITS_NEG_INFINITY), 0.0, 0.0, 1.0, 1.0, 1.0));
+    failed = failed
+        +% check(
+            refused(inout gpu, inout bp, in unbounded.as_slice(), INVALID_BOX + 2),
+            "broadphase: infinite bound",
+        );
+    let many = copies(unit, 9);
+    failed = failed
+        +% check(
+            refused(inout gpu, inout bp, in many.as_slice(), OVER_CAPACITY + 9),
+            "broadphase: more boxes than the capacity",
+        );
+    // Four identical boxes overlap in six pairs; the capacity is four.
+    let four = copies(unit, 4);
+    failed = failed
+        +% check(
+            refused(inout gpu, inout bp, in four.as_slice(), OVERFLOW + 4),
+            "broadphase: more pairs than the capacity",
+        );
+    // Still usable afterwards.
+    let three = copies(unit, 3);
+    failed = failed
+        +% check(
+            exact(inout gpu, inout bp, in three.as_slice()),
+            "broadphase: usable after a refusal",
+        );
+    failed = failed +% check(capacity_refused(inout gpu, 0), "broadphase: zero capacity");
+    failed = failed +% check(capacity_refused(inout gpu, 65537), "broadphase: capacity limit");
+    free_broadphase(inout gpu, sink bp);
+    failed
+}
+
+fn run_broadphase() -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut gpu = open_device();
+    let mut other = open_device();
+    let failed = key_order()
+        +% random_scenes(inout gpu)
+        +% degenerate(inout gpu)
+        +% spheres(inout gpu)
+        +% deterministic(inout gpu, inout other)
+        +% invalid(inout gpu);
+    let waited = close_gpu(sink gpu) +% close_gpu(sink other);
+    failed +% check(waited == 0, "broadphase: every submission was waited for")
+}
+
+pub fn broadphase_checks() -> u64 eff [Ffi[Vk], Ffi[LibC], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[InputError] in {
+        handle Fail[GpuErr] in {
+            handle Fail[ArithOverflow] in {
+                handle Fail[RuntimeError] in {
+                    run_broadphase()
+                } with {
+                    return v => v,
+                    raise(_, _) => check(false, "broadphase: runtime error")
+                }
+            } with {
+                return v => v,
+                raise(_, _) => check(false, "broadphase: arithmetic overflow")
+            }
+        } with {
+            return v => v,
+            raise(_, _) => check(false, "broadphase: device error")
+        }
+    } with {
+        return v => v,
+        raise(_, _) => check(false, "broadphase: unexpected input error")
+    }
+}

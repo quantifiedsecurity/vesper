@@ -1,0 +1,84 @@
+// The protobuf writer of the OTLP requests. A field is written when the caller
+// asks, or by the `_set` forms only when it differs from the protobuf default.
+use @vesper/beacon-arrow::proto::{key, put_varint, varint_len};
+
+const VARINT: u64 = 0;
+const FIXED64: u64 = 1;
+const LENGTH: u64 = 2;
+const FIXED32: u64 = 5;
+const FIXED64_BYTES: u64 = 8;
+const FIXED32_BYTES: u64 = 4;
+// The bits of a double other than its sign: all zero for both zeros.
+const MAGNITUDE: u64 = 0x7fffffffffffffff;
+const SIGN_SHIFT: u32 = 63;
+
+pub fn put(inout dst: ChunkSeq[u8], value: u64) {
+    let at = dst.len();
+    dst.resize(at +% varint_len(value), 0);
+    let mut pos = at;
+    put_varint(inout dst.as_slice_mut(), inout pos, value);
+}
+
+pub fn integer(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    put(inout dst, key(field, VARINT));
+    put(inout dst, value);
+}
+
+pub fn integer_set(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    if value != 0 {
+        integer(inout dst, field, value);
+    }
+}
+
+// A `sint32`: zig-zag over the sign-extended value.
+pub fn signed_set(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    integer_set(inout dst, field, (value << 1) ^ (0 -% (value >> SIGN_SHIFT)));
+}
+
+pub fn fixed(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    put(inout dst, key(field, FIXED64));
+    let at = dst.len();
+    dst.resize(at +% FIXED64_BYTES, 0);
+    let _ = dst.try_write_u64_le(at, value);
+}
+
+pub fn fixed_set(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    if value != 0 {
+        fixed(inout dst, field, value);
+    }
+}
+
+// A `double` given as its bits.
+pub fn real_set(inout dst: ChunkSeq[u8], field: u64, bits: u64) {
+    if (bits & MAGNITUDE) != 0 {
+        fixed(inout dst, field, bits);
+    }
+}
+
+pub fn optional_fixed(inout dst: ChunkSeq[u8], field: u64, value: Option[u64]) {
+    if let Option::Some(bits) = value {
+        fixed(inout dst, field, bits);
+    }
+}
+
+pub fn word_set(inout dst: ChunkSeq[u8], field: u64, value: u64) {
+    if value != 0 {
+        put(inout dst, key(field, FIXED32));
+        let at = dst.len();
+        dst.resize(at +% FIXED32_BYTES, 0);
+        let _ = dst.try_write_u32_le(at, wrapping_u32(value));
+    }
+}
+
+// A nested message, string or bytes field.
+pub fn nested(inout dst: ChunkSeq[u8], field: u64, in body: Slice[u8]) {
+    put(inout dst, key(field, LENGTH));
+    put(inout dst, body.len());
+    dst.extend(in body);
+}
+
+pub fn nested_set(inout dst: ChunkSeq[u8], field: u64, in body: Slice[u8]) {
+    if !body.is_empty() {
+        nested(inout dst, field, in body);
+    }
+}

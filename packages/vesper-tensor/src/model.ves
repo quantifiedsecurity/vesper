@@ -6,8 +6,24 @@
 // A model's matrices own their weights or borrow ranges of its file, which
 // the caller keeps and lends to every operation that reads them.
 use self::attention::{AttentionMode};
+use self::consts::F32_BYTES;
 use self::error::TensorError;
-use self::llama::{check_checkpoint, llama_failure, validate};
+use self::llama::{
+    CHECKPOINT_SHARED,
+    CHECKPOINT_WORDS,
+    FIELD_COUNT,
+    FIELD_DIM,
+    FIELD_HEADS,
+    FIELD_HIDDEN_DIM,
+    FIELD_KV_HEADS,
+    FIELD_LAYERS,
+    FIELD_SEQ_LEN,
+    FIELD_VOCAB,
+    HEADER_BYTES,
+    check_checkpoint,
+    llama_failure,
+    validate,
+};
 use self::matrix::{Kernel, Matrix, WeightFormat, block_elements, matrix_f32, same_format};
 use self::num::u64_zero;
 
@@ -19,13 +35,6 @@ pub const MAX_HIDDEN_DIM: u64 = 32768;
 pub const MAX_LAYERS: u64 = 256;
 pub const MAX_VOCAB: u64 = 1048576;
 pub const MAX_SEQ_LEN: u64 = 65536;
-// The llama2.c header: seven little-endian `i32` fields.
-const HEADER_FIELDS: u64 = 7;
-const HEADER_BYTES: u64 = 28;
-const F32_SIZE: u64 = 4;
-// What `check_checkpoint` writes: the header fields, then whether the
-// classifier is shared.
-const CHECKPOINT_WORDS: u64 = 8;
 
 // How RoPE pairs the elements of a head.
 pub copy enum RopeStyle {
@@ -117,7 +126,7 @@ impl Config {
     // Every dimension is positive and within the ceilings, `dim % heads == 0`,
     // `heads % kv_heads == 0` and the head width is even.
     pub fn validate(in self) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
-        let mut dims = ChunkSeq::with_capacity[u64](HEADER_FIELDS);
+        let mut dims = ChunkSeq::with_capacity[u64](FIELD_COUNT);
         dims.push(self.dim);
         dims.push(self.hidden_dim);
         dims.push(self.layers);
@@ -176,7 +185,7 @@ fn floats(in bytes: Slice[u8], at: u64, n: u64) -> ChunkSeq[f32]
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let mut values = ChunkSeq::with_capacity[f32](n);
     for i in u64_zero()..n {
-        values.push(from_bits_f32(bytes.read_u32_le(at + F32_SIZE * i)));
+        values.push(from_bits_f32(bytes.read_u32_le(at + F32_BYTES * i)));
     }
     values
 }
@@ -204,8 +213,17 @@ pub fn model_from_llama2c(in bytes: Slice[u8]) -> Model
     if code != 0 {
         Fail::raise(llama_failure(code));
     }
-    let shared = d[7] == 1;
-    let config = llama2c_config(d[0], d[1], d[2], d[3], d[4], d[5], d[6], shared);
+    let shared = d[(CHECKPOINT_SHARED)] == 1;
+    let config = llama2c_config(
+        d[(FIELD_DIM)],
+        d[(FIELD_HIDDEN_DIM)],
+        d[(FIELD_LAYERS)],
+        d[(FIELD_HEADS)],
+        d[(FIELD_KV_HEADS)],
+        d[(FIELD_VOCAB)],
+        d[(FIELD_SEQ_LEN)],
+        shared,
+    );
     let dim = config.dim;
     let hidden = config.hidden_dim;
     let count = config.layers;
@@ -214,33 +232,33 @@ pub fn model_from_llama2c(in bytes: Slice[u8]) -> Model
     // Where each section of the file starts: a section holds one run per
     // layer.
     let embedding_at = HEADER_BYTES;
-    let rms_attention_at = embedding_at + F32_SIZE * vocab * dim;
-    let wq_at = rms_attention_at + F32_SIZE * count * dim;
-    let wk_at = wq_at + F32_SIZE * count * dim * dim;
-    let wv_at = wk_at + F32_SIZE * count * kv_dim * dim;
-    let wo_at = wv_at + F32_SIZE * count * kv_dim * dim;
-    let rms_ffn_at = wo_at + F32_SIZE * count * dim * dim;
-    let w1_at = rms_ffn_at + F32_SIZE * count * dim;
-    let w2_at = w1_at + F32_SIZE * count * hidden * dim;
-    let w3_at = w2_at + F32_SIZE * count * dim * hidden;
-    let rms_final_at = w3_at + F32_SIZE * count * hidden * dim;
+    let rms_attention_at = embedding_at + F32_BYTES * vocab * dim;
+    let wq_at = rms_attention_at + F32_BYTES * count * dim;
+    let wk_at = wq_at + F32_BYTES * count * dim * dim;
+    let wv_at = wk_at + F32_BYTES * count * kv_dim * dim;
+    let wo_at = wv_at + F32_BYTES * count * kv_dim * dim;
+    let rms_ffn_at = wo_at + F32_BYTES * count * dim * dim;
+    let w1_at = rms_ffn_at + F32_BYTES * count * dim;
+    let w2_at = w1_at + F32_BYTES * count * hidden * dim;
+    let w3_at = w2_at + F32_BYTES * count * dim * hidden;
+    let rms_final_at = w3_at + F32_BYTES * count * hidden * dim;
     // The legacy RoPE frequency tables (`freq_cis_real`, `freq_cis_imag`)
     // are skipped.
     let classifier_at = rms_final_at
-        + F32_SIZE * dim
-        + config.seq_len * config.head_dim() * F32_SIZE;
+        + F32_BYTES * dim
+        + config.seq_len * config.head_dim() * F32_BYTES;
     let mut layers = ChunkSeq::new[Layer]();
     for l in u64_zero()..count {
         let layer = Layer {
-            rms_attention: floats(in bytes, rms_attention_at + F32_SIZE * l * dim, dim),
-            wq: owned_matrix(in bytes, wq_at + F32_SIZE * l * dim * dim, dim, dim),
-            wk: owned_matrix(in bytes, wk_at + F32_SIZE * l * kv_dim * dim, kv_dim, dim),
-            wv: owned_matrix(in bytes, wv_at + F32_SIZE * l * kv_dim * dim, kv_dim, dim),
-            wo: owned_matrix(in bytes, wo_at + F32_SIZE * l * dim * dim, dim, dim),
-            rms_ffn: floats(in bytes, rms_ffn_at + F32_SIZE * l * dim, dim),
-            w1: owned_matrix(in bytes, w1_at + F32_SIZE * l * hidden * dim, hidden, dim),
-            w2: owned_matrix(in bytes, w2_at + F32_SIZE * l * dim * hidden, dim, hidden),
-            w3: owned_matrix(in bytes, w3_at + F32_SIZE * l * hidden * dim, hidden, dim),
+            rms_attention: floats(in bytes, rms_attention_at + F32_BYTES * l * dim, dim),
+            wq: owned_matrix(in bytes, wq_at + F32_BYTES * l * dim * dim, dim, dim),
+            wk: owned_matrix(in bytes, wk_at + F32_BYTES * l * kv_dim * dim, kv_dim, dim),
+            wv: owned_matrix(in bytes, wv_at + F32_BYTES * l * kv_dim * dim, kv_dim, dim),
+            wo: owned_matrix(in bytes, wo_at + F32_BYTES * l * dim * dim, dim, dim),
+            rms_ffn: floats(in bytes, rms_ffn_at + F32_BYTES * l * dim, dim),
+            w1: owned_matrix(in bytes, w1_at + F32_BYTES * l * hidden * dim, hidden, dim),
+            w2: owned_matrix(in bytes, w2_at + F32_BYTES * l * dim * hidden, dim, hidden),
+            w3: owned_matrix(in bytes, w3_at + F32_BYTES * l * hidden * dim, hidden, dim),
         };
         layers.push(sink layer);
     }
@@ -275,7 +293,7 @@ fn requantize(in m: Matrix, in file: Slice[u8], format: WeightFormat, inout kept
 }
 
 fn f32_payload(in values: ChunkSeq[f32]) -> u64 eff [Fail[ArithOverflow]] {
-    values.len() * F32_SIZE
+    values.len() * F32_BYTES
 }
 
 fn mapped_bytes(in m: Matrix) -> u64 {

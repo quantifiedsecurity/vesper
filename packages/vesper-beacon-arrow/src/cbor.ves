@@ -1,0 +1,521 @@
+// @vesper/beacon-arrow::cbor: RFC 8949 CBOR for OTAP serialized attribute cells.
+//
+// The pre-scanner walks every CBOR item header with zero heap allocations,
+// enforcing `max_depth` and charging `node_weight + string_bytes` against
+// `budget`. The writers give each item its shortest head, and a float the
+// shortest width that keeps every bit.
+
+// Return status codes.
+pub const SCAN_OK: u64 = 0;
+pub const SCAN_BAD_VALUE: u64 = 1;
+pub const SCAN_TOO_LARGE: u64 = 2;
+const SCAN_BREAK: u64 = 3;
+
+// CBOR header masks and shifts.
+const MAJOR_SHIFT: u8 = 5;
+const INFO_MASK: u8 = 31;
+
+// CBOR major types.
+pub const MAJOR_UINT: u8 = 0;
+pub const MAJOR_NINT: u8 = 1;
+pub const MAJOR_BYTES: u8 = 2;
+pub const MAJOR_TEXT: u8 = 3;
+pub const MAJOR_ARRAY: u8 = 4;
+pub const MAJOR_MAP: u8 = 5;
+const MAJOR_SIMPLE_FLOAT: u8 = 7;
+
+// CBOR additional info thresholds.
+const INFO_INLINE_MAX: u8 = 23;
+const INFO_U8: u8 = 24;
+const INFO_U16: u8 = 25;
+const INFO_U32: u8 = 26;
+const INFO_U64: u8 = 27;
+const INFO_INDEF: u8 = 31;
+
+// CBOR simple values and floats (major 7).
+const SIMPLE_FALSE: u8 = 20;
+const SIMPLE_NULL: u8 = 22;
+const FLOAT_16: u8 = 25;
+const FLOAT_32: u8 = 26;
+const FLOAT_64: u8 = 27;
+const BREAK_BYTE: u8 = 255;
+
+const BYTE_SHIFT: u64 = 8;
+const MAX_U64: u64 = 18446744073709551615;
+const HALF_MAX_U64: u64 = 9223372036854775807;
+
+fn read_be_u64(in bytes: Slice[u8], pos: u64, width: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= width {
+            break;
+        }
+        let b = match bytes.try_get(pos +% i) {
+            Some(x) => widen_u64(x),
+            None => 0
+        };
+        v = (v << BYTE_SHIFT) | b;
+        i = i +% 1;
+    }
+    v
+}
+
+fn scan_item(
+    in bytes: Slice[u8],
+    n: u64,
+    inout pos: u64,
+    inout left: u64,
+    node_weight: u64,
+    max_depth: u64,
+    depth: u64,
+) -> u64 {
+    if depth > max_depth || pos >= n {
+        return SCAN_BAD_VALUE;
+    }
+    let b = match bytes.try_get(pos) {
+        Some(x) => x,
+        None => return SCAN_BAD_VALUE
+    };
+    pos = pos +% 1;
+    let major = b >> MAJOR_SHIFT;
+    let info = b & INFO_MASK;
+
+    if major <= MAJOR_NINT {
+        let w: u64 = if info <= INFO_INLINE_MAX {
+            0
+        } else if info == INFO_U8 {
+            1
+        } else if info == INFO_U16 {
+            2
+        } else if info == INFO_U32 {
+            4
+        } else if info == INFO_U64 {
+            8
+        } else {
+            return SCAN_BAD_VALUE;
+        };
+        if w > (n -% pos) {
+            return SCAN_BAD_VALUE;
+        }
+        pos = pos +% w;
+        if left < node_weight {
+            return SCAN_TOO_LARGE;
+        }
+        left = left -% node_weight;
+        return SCAN_OK;
+    }
+
+    if major <= MAJOR_TEXT {
+        if info == INFO_INDEF {
+            let mut total: u64 = 0;
+            loop {
+                if pos >= n {
+                    return SCAN_BAD_VALUE;
+                }
+                let c = match bytes.try_get(pos) {
+                    Some(x) => x,
+                    None => return SCAN_BAD_VALUE
+                };
+                pos = pos +% 1;
+                if c == BREAK_BYTE {
+                    break;
+                }
+                if (c >> MAJOR_SHIFT) != major {
+                    return SCAN_BAD_VALUE;
+                }
+                let cinfo = c & INFO_MASK;
+                let clen: u64 = if cinfo <= INFO_INLINE_MAX {
+                    widen_u64(cinfo)
+                } else {
+                    let cw: u64 = if cinfo == INFO_U8 {
+                        1
+                    } else if cinfo == INFO_U16 {
+                        2
+                    } else if cinfo == INFO_U32 {
+                        4
+                    } else if cinfo == INFO_U64 {
+                        8
+                    } else {
+                        return SCAN_BAD_VALUE;
+                    };
+                    if cw > (n -% pos) {
+                        return SCAN_BAD_VALUE;
+                    }
+                    let v = read_be_u64(in bytes, pos, cw);
+                    pos = pos +% cw;
+                    v
+                };
+                if clen > (n -% pos) {
+                    return SCAN_BAD_VALUE;
+                }
+                pos = pos +% clen;
+                if total > (MAX_U64 -% clen) {
+                    total = MAX_U64;
+                } else {
+                    total = total +% clen;
+                }
+            }
+            let cost = if total > (MAX_U64 -% node_weight) {
+                MAX_U64
+            } else {
+                total +% node_weight
+            };
+            if left < cost {
+                return SCAN_TOO_LARGE;
+            }
+            left = left -% cost;
+            return SCAN_OK;
+        }
+        let len: u64 = if info <= INFO_INLINE_MAX {
+            widen_u64(info)
+        } else {
+            let w: u64 = if info == INFO_U8 {
+                1
+            } else if info == INFO_U16 {
+                2
+            } else if info == INFO_U32 {
+                4
+            } else if info == INFO_U64 {
+                8
+            } else {
+                return SCAN_BAD_VALUE;
+            };
+            if w > (n -% pos) {
+                return SCAN_BAD_VALUE;
+            }
+            let v = read_be_u64(in bytes, pos, w);
+            pos = pos +% w;
+            v
+        };
+        if len > (n -% pos) {
+            return SCAN_BAD_VALUE;
+        }
+        pos = pos +% len;
+        let cost = if len > (MAX_U64 -% node_weight) {
+            MAX_U64
+        } else {
+            len +% node_weight
+        };
+        if left < cost {
+            return SCAN_TOO_LARGE;
+        }
+        left = left -% cost;
+        return SCAN_OK;
+    }
+
+    if major <= MAJOR_MAP {
+        if left < node_weight {
+            return SCAN_TOO_LARGE;
+        }
+        left = left -% node_weight;
+        let next_depth = depth +% 1;
+        if info == INFO_INDEF {
+            loop {
+                let r = scan_item(
+                    in bytes,
+                    n,
+                    inout pos,
+                    inout left,
+                    node_weight,
+                    max_depth,
+                    next_depth,
+                );
+                if r == SCAN_BREAK {
+                    return SCAN_OK;
+                }
+                if r != SCAN_OK {
+                    return r;
+                }
+                if major == MAJOR_MAP {
+                    let r2 = scan_item(
+                        in bytes,
+                        n,
+                        inout pos,
+                        inout left,
+                        node_weight,
+                        max_depth,
+                        next_depth,
+                    );
+                    if r2 != SCAN_OK {
+                        if r2 == SCAN_BREAK {
+                            return SCAN_BAD_VALUE;
+                        }
+                        return r2;
+                    }
+                }
+            }
+        }
+        let count: u64 = if info <= INFO_INLINE_MAX {
+            widen_u64(info)
+        } else {
+            let w: u64 = if info == INFO_U8 {
+                1
+            } else if info == INFO_U16 {
+                2
+            } else if info == INFO_U32 {
+                4
+            } else if info == INFO_U64 {
+                8
+            } else {
+                return SCAN_BAD_VALUE;
+            };
+            if w > (n -% pos) {
+                return SCAN_BAD_VALUE;
+            }
+            let v = read_be_u64(in bytes, pos, w);
+            pos = pos +% w;
+            v
+        };
+        let items = if major == MAJOR_MAP {
+            if count > HALF_MAX_U64 {
+                return SCAN_BAD_VALUE;
+            }
+            (count *% 2)
+        } else {
+            count
+        };
+        if items > 0 && next_depth > max_depth {
+            return SCAN_BAD_VALUE;
+        }
+        let mut i: u64 = 0;
+        loop {
+            if i >= items {
+                break;
+            }
+            if pos >= n {
+                return SCAN_BAD_VALUE;
+            }
+            // Fast path for inline primitive items (avoids recursive call overhead).
+            let cb = match bytes.try_get(pos) {
+                Some(x) => x,
+                None => return SCAN_BAD_VALUE
+            };
+            let cm = cb >> MAJOR_SHIFT;
+            let ci = cb & INFO_MASK;
+            if cm <= MAJOR_NINT && ci <= INFO_U8 {
+                let step: u64 = if ci <= INFO_INLINE_MAX { 1 } else { 2 };
+                if step > (n -% pos) {
+                    return SCAN_BAD_VALUE;
+                }
+                if left < node_weight {
+                    return SCAN_TOO_LARGE;
+                }
+                pos = pos +% step;
+                left = left -% node_weight;
+            } else if (cm == MAJOR_BYTES || cm == MAJOR_TEXT) && ci <= INFO_INLINE_MAX {
+                let slen = widen_u64(ci);
+                let step = 1 +% slen;
+                if step > (n -% pos) {
+                    return SCAN_BAD_VALUE;
+                }
+                let cost = slen +% node_weight;
+                if left < cost {
+                    return SCAN_TOO_LARGE;
+                }
+                pos = pos +% step;
+                left = left -% cost;
+            } else if cm == MAJOR_SIMPLE_FLOAT && ci >= SIMPLE_FALSE && ci <= SIMPLE_NULL {
+                if left < node_weight {
+                    return SCAN_TOO_LARGE;
+                }
+                pos = pos +% 1;
+                left = left -% node_weight;
+            } else if cm == MAJOR_SIMPLE_FLOAT && ci == FLOAT_64 {
+                if 9 > (n -% pos) {
+                    return SCAN_BAD_VALUE;
+                }
+                if left < node_weight {
+                    return SCAN_TOO_LARGE;
+                }
+                pos = pos +% 9;
+                left = left -% node_weight;
+            } else {
+                let r = scan_item(
+                    in bytes,
+                    n,
+                    inout pos,
+                    inout left,
+                    node_weight,
+                    max_depth,
+                    next_depth,
+                );
+                if r != SCAN_OK {
+                    if r == SCAN_BREAK {
+                        return SCAN_BAD_VALUE;
+                    }
+                    return r;
+                }
+            }
+            i = i +% 1;
+        }
+        return SCAN_OK;
+    }
+
+    if major == MAJOR_SIMPLE_FLOAT {
+        if info == INFO_INDEF {
+            return SCAN_BREAK;
+        }
+        if info >= SIMPLE_FALSE && info <= SIMPLE_NULL {
+            if left < node_weight {
+                return SCAN_TOO_LARGE;
+            }
+            left = left -% node_weight;
+            return SCAN_OK;
+        }
+        if info >= FLOAT_16 && info <= FLOAT_64 {
+            let skip_len: u64 = if info == FLOAT_16 {
+                2
+            } else if info == FLOAT_32 {
+                4
+            } else {
+                8
+            };
+            if skip_len > (n -% pos) {
+                return SCAN_BAD_VALUE;
+            }
+            pos = pos +% skip_len;
+            if left < node_weight {
+                return SCAN_TOO_LARGE;
+            }
+            left = left -% node_weight;
+            return SCAN_OK;
+        }
+    }
+
+    SCAN_BAD_VALUE
+}
+
+pub fn scan_cbor_cell(in bytes: Slice[u8], budget: u64, node_weight: u64, max_depth: u64) -> u64 {
+    let n = bytes.len();
+    let mut pos: u64 = 0;
+    let mut left = budget;
+    let r = scan_item(in bytes, n, inout pos, inout left, node_weight, max_depth, 1);
+    if r == SCAN_OK && pos == n {
+        SCAN_OK
+    } else if r == SCAN_TOO_LARGE {
+        SCAN_TOO_LARGE
+    } else {
+        SCAN_BAD_VALUE
+    }
+}
+
+// ------------------------------------------------------------------ writing
+
+// A head byte holds the major type above its five bits of additional info.
+const MAJOR_UNIT: u64 = 32;
+const HEAD_U8_MAX: u64 = 255;
+const HEAD_U16_MAX: u64 = 65535;
+const HEAD_U32_MAX: u64 = 4294967295;
+const W16: u64 = 2;
+const W32: u64 = 4;
+const W64: u64 = 8;
+const NOT_EXACT: u64 = 18446744073709551615;
+const DOUBLE_SIGN: u64 = 63;
+const DOUBLE_FRACTION: u64 = 52;
+const DOUBLE_BIAS: u64 = 1023;
+const DOUBLE_SPECIAL: u64 = 2047;
+// The all-ones exponent of a narrow format is twice its bias, plus one.
+const PAIR: u64 = 2;
+const DOUBLE_HIDDEN: u64 = 1 << DOUBLE_FRACTION;
+const HALF_SIGN: u64 = 15;
+const HALF_FRACTION: u64 = 10;
+const HALF_BIAS: u64 = 15;
+const SINGLE_SIGN: u64 = 31;
+const SINGLE_FRACTION: u64 = 23;
+const SINGLE_BIAS: u64 = 127;
+
+fn write_be(inout wire: ChunkSeq[u8], n: u64, width: u64) {
+    for i in 0..width {
+        let shift = (width -% i -% 1) *% BYTE_SHIFT;
+        wire.push(wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift))));
+    }
+}
+
+fn head_byte(major: u8, info: u8) -> u8 {
+    wrapping_u8(widen_u64(major) *% MAJOR_UNIT +% widen_u64(info))
+}
+
+pub fn write_header(inout wire: ChunkSeq[u8], major: u8, value: u64) {
+    if value <= widen_u64(INFO_INLINE_MAX) {
+        wire.push(head_byte(major, wrapping_u8(value)));
+    } else if value <= HEAD_U8_MAX {
+        wire.push(head_byte(major, INFO_U8));
+        wire.push(wrapping_u8(value));
+    } else if value <= HEAD_U16_MAX {
+        wire.push(head_byte(major, INFO_U16));
+        write_be(inout wire, value, W16);
+    } else if value <= HEAD_U32_MAX {
+        wire.push(head_byte(major, INFO_U32));
+        write_be(inout wire, value, W32);
+    } else {
+        wire.push(head_byte(major, INFO_U64));
+        write_be(inout wire, value, W64);
+    }
+}
+
+pub fn write_bool(inout wire: ChunkSeq[u8], value: bool) {
+    let simple = if value {
+        SIMPLE_FALSE +% 1
+    } else {
+        SIMPLE_FALSE
+    };
+    wire.push(head_byte(MAJOR_SIMPLE_FLOAT, simple));
+}
+
+pub fn write_null(inout wire: ChunkSeq[u8]) {
+    wire.push(head_byte(MAJOR_SIMPLE_FLOAT, SIMPLE_NULL));
+}
+
+// Only narrow if widening would restore every bit. This also preserves
+// signed zero, subnormals and NaN payloads without floating-point casts.
+fn narrow(bits: u64, sign_bit: u64, precision: u64, bias: u64) -> u64 {
+    let sign = wrapping_shl_u64(bits >> DOUBLE_SIGN, wrapping_u32(sign_bit));
+    let exponent = (bits >> DOUBLE_FRACTION) & DOUBLE_SPECIAL;
+    let mut fraction = bits & (DOUBLE_HIDDEN -% 1);
+    if exponent == 0 {
+        return if fraction == 0 { sign } else { NOT_EXACT };
+    }
+    let offset = DOUBLE_BIAS -% bias;
+    let mut shift = DOUBLE_FRACTION -% precision;
+    let mut field: u64 = 0;
+    if exponent == DOUBLE_SPECIAL {
+        if fraction != 0 && (fraction & (DOUBLE_HIDDEN >> 1)) == 0 {
+            return NOT_EXACT;
+        }
+        field = bias *% PAIR +% 1;
+    } else if exponent > DOUBLE_BIAS +% bias {
+        return NOT_EXACT;
+    } else if exponent > offset {
+        field = exponent -% offset;
+    } else {
+        let extra = offset +% 1 -% exponent;
+        if extra > precision {
+            return NOT_EXACT;
+        }
+        fraction = fraction | DOUBLE_HIDDEN;
+        shift = shift +% extra;
+    }
+    let reduced = wrapping_shr_u64(fraction, wrapping_u32(shift));
+    if wrapping_shl_u64(reduced, wrapping_u32(shift)) != fraction {
+        return NOT_EXACT;
+    }
+    sign | wrapping_shl_u64(field, wrapping_u32(precision)) | reduced
+}
+
+pub fn write_float(inout wire: ChunkSeq[u8], bits: u64) {
+    let half = narrow(bits, HALF_SIGN, HALF_FRACTION, HALF_BIAS);
+    if half != NOT_EXACT {
+        wire.push(head_byte(MAJOR_SIMPLE_FLOAT, FLOAT_16));
+        write_be(inout wire, half, W16);
+        return;
+    }
+    let single = narrow(bits, SINGLE_SIGN, SINGLE_FRACTION, SINGLE_BIAS);
+    if single != NOT_EXACT {
+        wire.push(head_byte(MAJOR_SIMPLE_FLOAT, FLOAT_32));
+        write_be(inout wire, single, W32);
+    } else {
+        wire.push(head_byte(MAJOR_SIMPLE_FLOAT, FLOAT_64));
+        write_be(inout wire, bits, W64);
+    }
+}

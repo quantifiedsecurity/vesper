@@ -45,19 +45,38 @@ use self::error::{
     SHAPE_ROPE_BASE,
     SHAPE_ROPE_NEEDS_AN_EVEN_HEAD_WIDTH,
 };
+use self::consts::{
+    CR,
+    DIGIT_0,
+    DIGIT_9,
+    F32_BYTES,
+    FF,
+    GREATER,
+    LESS,
+    LF,
+    LOWER_A,
+    LOWER_F,
+    LOWER_X,
+    NOT_HEX,
+    SPACE,
+    TAB,
+    UPPER_A,
+    UPPER_F,
+};
+use self::model::{MAX_DIM, MAX_LAYERS, MAX_SEQ_LEN, MAX_VOCAB};
 use self::num::{finite_bits, u64_zero};
 
 // The codes above. A field code adds the field's index to its base.
 const CODE_BAD_FIELD: u64 = 1;
 const CODE_FIELD_LIMIT: u64 = 10;
-const FIELD_DIM: u64 = 0;
-const FIELD_HIDDEN_DIM: u64 = 1;
-const FIELD_LAYERS: u64 = 2;
-const FIELD_HEADS: u64 = 3;
-const FIELD_KV_HEADS: u64 = 4;
-const FIELD_VOCAB: u64 = 5;
-const FIELD_SEQ_LEN: u64 = 6;
-const FIELD_COUNT: u64 = 7;
+pub const FIELD_DIM: u64 = 0;
+pub const FIELD_HIDDEN_DIM: u64 = 1;
+pub const FIELD_LAYERS: u64 = 2;
+pub const FIELD_HEADS: u64 = 3;
+pub const FIELD_KV_HEADS: u64 = 4;
+pub const FIELD_VOCAB: u64 = 5;
+pub const FIELD_SEQ_LEN: u64 = 6;
+pub const FIELD_COUNT: u64 = 7;
 const CODE_HEAD_MULTIPLE: u64 = 20;
 const CODE_GQA_RATIO: u64 = 21;
 const CODE_ROPE_WIDTH: u64 = 22;
@@ -74,61 +93,54 @@ const CODE_TOKEN_LENGTH: u64 = 39;
 const CODE_TOKEN_LIMIT: u64 = 40;
 const CODE_TRAILING_TOKENIZER: u64 = 41;
 
+// `check_checkpoint` writes the header fields, then whether the classifier is
+// shared.
+pub const CHECKPOINT_SHARED: u64 = 7;
+pub const CHECKPOINT_WORDS: u64 = 8;
+// `check_tokenizer` writes the maximum token length, then each entry's score
+// bits, piece offset and piece length.
+pub const TOKENIZER_HEADER_WORDS: u64 = 1;
+pub const TOKENIZER_ENTRY_WORDS: u64 = 3;
+pub const ENTRY_SCORE: u64 = 0;
+pub const ENTRY_AT: u64 = 1;
+pub const ENTRY_LEN: u64 = 2;
+// `decode_piece` writes a start or a byte, then a length.
+pub const DECODE_WORDS: u64 = 3;
+pub const DECODE_AT: u64 = 1;
+pub const DECODE_LEN: u64 = 2;
 // `decode_piece`'s answers.
 pub const DECODE_PIECE: u64 = 0;
 pub const DECODE_BYTE: u64 = 1;
 const DECODE_NOTHING: u64 = 2;
 
 // Ceilings.
-const MAX_DIM: u64 = 8192;
-const MAX_LAYERS: u64 = 256;
-const MAX_VOCAB: u64 = 1048576;
-const MAX_SEQ_LEN: u64 = 65536;
 const MAX_CHECKPOINT_BYTES: u64 = 1073741824;
 const MAX_TOKEN_LENGTH: u32 = 1024;
 // The llama2.c header: seven little-endian `i32` fields.
-const HEADER_BYTES: u64 = 28;
+pub const HEADER_BYTES: u64 = 28;
 // `i32` fields read as `u32`: values at or above the sign bit are negative.
 const I32_SIGN: u32 = 2147483648;
 const U32_RANGE: u64 = 4294967296;
-// `hex_digit`'s result for a byte that is not a hex digit.
-const NOT_HEX: u64 = 16;
-// ASCII bytes.
-const SPACE: u8 = 32;
-const DIGIT_0: u8 = 48;
-const DIGIT_9: u8 = 57;
-const LESS: u8 = 60;
-const GREATER: u8 = 62;
-const UPPER_A: u8 = 65;
-const UPPER_F: u8 = 70;
-const LOWER_A: u8 = 97;
-const LOWER_F: u8 = 102;
-const LOWER_X: u8 = 120;
 // `is_ascii_graphic` is '!' (33) through '~' (126); `is_ascii_whitespace` is
 // tab, line feed, form feed, carriage return and space.
 const GRAPHIC_FIRST: u64 = 33;
 const GRAPHIC_LAST: u64 = 126;
-const TAB: u64 = 9;
-const LF: u64 = 10;
-const FF: u64 = 12;
-const CR: u64 = 13;
-const SPACE_U64: u64 = 32;
 
 fn max_dim() -> u64 { MAX_DIM }
 
 // The ceiling of field `f` (`MAX_DIM`, `MAX_LAYERS`, `MAX_VOCAB`,
 // `MAX_SEQ_LEN`).
 fn ceiling(f: u64) -> u64 eff [Fail[ArithOverflow]] {
-    if f == 1 {
+    if f == FIELD_HIDDEN_DIM {
         return 4 * max_dim();
     }
-    if f == 2 {
+    if f == FIELD_LAYERS {
         return MAX_LAYERS;
     }
-    if f == 5 {
+    if f == FIELD_VOCAB {
         return MAX_VOCAB;
     }
-    if f == 6 {
+    if f == FIELD_SEQ_LEN {
         return MAX_SEQ_LEN;
     }
     max_dim()
@@ -145,9 +157,9 @@ pub fn validate(in dims: Slice[u64], rope_base: u32, rms_epsilon: u32) -> u64
             return CODE_FIELD_LIMIT + f;
         }
     }
-    let dim = dims[0];
-    let heads = dims[3];
-    let kv_heads = dims[4];
+    let dim = dims[(FIELD_DIM)];
+    let heads = dims[(FIELD_HEADS)];
+    let kv_heads = dims[(FIELD_KV_HEADS)];
     if dim % heads != 0 {
         return CODE_HEAD_MULTIPLE;
     }
@@ -248,16 +260,16 @@ pub fn check_checkpoint(
         }
         r#out.set(f, widen_u64(v));
     }
-    let code = validate(in r#out[0..7], rope_base, rms_epsilon);
+    let code = validate(in r#out[0..FIELD_COUNT], rope_base, rms_epsilon);
     if code != 0 {
         return code;
     }
-    r#out.set(7, if shared { 1 } else { 0 });
-    let dim = r#out[0];
-    let hidden = r#out[1];
-    let layers = r#out[2];
-    let kv_dim = r#out[4] * (dim / r#out[3]);
-    let vocab = r#out[5];
+    r#out.set(CHECKPOINT_SHARED, if shared { 1 } else { 0 });
+    let dim = r#out[(FIELD_DIM)];
+    let hidden = r#out[(FIELD_HIDDEN_DIM)];
+    let layers = r#out[(FIELD_LAYERS)];
+    let kv_dim = r#out[(FIELD_KV_HEADS)] * (dim / r#out[(FIELD_HEADS)]);
+    let vocab = r#out[(FIELD_VOCAB)];
     let mut at: u64 = HEADER_BYTES;
     let embedding = floats(in b, at, vocab * dim);
     if embedding != 0 {
@@ -288,7 +300,7 @@ pub fn check_checkpoint(
         return last;
     }
     at = at + 4 * dim;
-    let rope = r#out[6] * (dim / r#out[3]) * 4;
+    let rope = r#out[(FIELD_SEQ_LEN)] * (dim / r#out[(FIELD_HEADS)]) * F32_BYTES;
     if rope > b.len() - at {
         return CODE_TRUNCATED;
     }
@@ -304,6 +316,11 @@ pub fn check_checkpoint(
         return CODE_TRAILING_CHECKPOINT;
     }
     0
+}
+
+// Word `k` of entry `e` in `check_tokenizer`'s output.
+pub fn entry_word(e: u64, k: u64) -> u64 eff [Fail[ArithOverflow]] {
+    TOKENIZER_HEADER_WORDS + TOKENIZER_ENTRY_WORDS * e + k
 }
 
 // `Tokenizer::from_llama2c`'s checks: writes the maximum token length to
@@ -347,9 +364,9 @@ pub fn check_tokenizer(in b: Slice[u8], vocab: u64, inout r#out: Slice[u64]) -> 
         if n > b.len() - at - 8 {
             return CODE_TRUNCATED;
         }
-        r#out.set(1 + 3 * e, widen_u64(score));
-        r#out.set(2 + 3 * e, at + 8);
-        r#out.set(3 + 3 * e, n);
+        r#out.set(entry_word(e, ENTRY_SCORE), widen_u64(score));
+        r#out.set(entry_word(e, ENTRY_AT), at + 8);
+        r#out.set(entry_word(e, ENTRY_LEN), n);
         at = at + 8 + n;
     }
     if at != b.len() {
@@ -384,8 +401,8 @@ pub fn decode_piece(in piece: Slice[u8], after_bos: bool, inout r#out: Slice[u64
     let n = len -% start;
     // Most pieces are neither `<0xHH>` nor one byte: answer them first.
     if n != 6 && n != 1 {
-        r#out.set(1, start);
-        r#out.set(2, n);
+        r#out.set(DECODE_AT, start);
+        r#out.set(DECODE_LEN, n);
         return DECODE_PIECE;
     }
     if n == 1 {
@@ -408,8 +425,8 @@ pub fn decode_piece(in piece: Slice[u8], after_bos: bool, inout r#out: Slice[u64
             return single((16 *% hi) +% lo, inout r#out);
         }
     }
-    r#out.set(1, start);
-    r#out.set(2, n);
+    r#out.set(DECODE_AT, start);
+    r#out.set(DECODE_LEN, n);
     DECODE_PIECE
 }
 
@@ -417,13 +434,13 @@ pub fn decode_piece(in piece: Slice[u8], after_bos: bool, inout r#out: Slice[u64
 // `is_ascii_whitespace`: tab, newline, form feed, carriage return, space).
 fn single(b: u64, inout r#out: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
     if (b >= GRAPHIC_FIRST && b <= GRAPHIC_LAST)
-        || b == TAB
-        || b == LF
-        || b == FF
-        || b == CR
-        || b == SPACE_U64
+        || b == widen_u64(TAB)
+        || b == widen_u64(LF)
+        || b == widen_u64(FF)
+        || b == widen_u64(CR)
+        || b == widen_u64(SPACE)
     {
-        r#out.set(1, b);
+        r#out.set(DECODE_AT, b);
         return DECODE_BYTE;
     }
     DECODE_NOTHING

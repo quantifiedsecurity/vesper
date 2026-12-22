@@ -12,8 +12,9 @@
 // normalized elements per row instead of keeping the normalized vector.
 // Inputs are finite, epsilon is positive, and any non-finite intermediate is
 // an error.
+use self::rows::{BLOCK, Q4_0_BYTES, Q4_0_BIAS};
+use self::consts::{F32_BYTES, NIBBLE};
 use self::error::{
-    TensorError,
     LIMIT_HOST_CONFIGURATION,
     LIMIT_IR_DEPTH,
     LIMIT_IR_NODES,
@@ -26,6 +27,7 @@ use self::error::{
     SHAPE_RESIDUAL_MISMATCH,
     SHAPE_RMS_WEIGHT_MISMATCH,
     SHAPE_UNSUPPORTED_DTYPE_RANK_ZERO_QUANT_ALIGNMENT,
+    TensorError,
 };
 use self::gguf::{Strings, sorted_names, strings};
 use self::identity::{fresh_identity, valid_name};
@@ -44,13 +46,8 @@ const DEFAULT_MAX_BYTES: u64 = 8388608;
 const DEFAULT_MAX_WORK: u64 = 16777216;
 // The longest vector a spec describes.
 const MAX_VECTOR: u64 = 16777216;
-const F32_BYTES: u64 = 4;
-const Q4_BLOCK: u64 = 32;
-const Q4_BLOCK_BYTES: u64 = 18;
 const Q4_SCALE_BYTES: u64 = 2;
 const Q4_HALF: u64 = 16;
-const Q4_BIAS: i16 = 8;
-const Q4_NIBBLE: u8 = 15;
 // Abstract work units per element of each operation.
 const WORK_RMS: u64 = 8;
 const WORK_MATVEC: u64 = 4;
@@ -116,7 +113,7 @@ fn bytes_of(spec: TensorSpec) -> u64 eff [Fail[RuntimeError], Fail[TensorError]]
     let n = elements(spec);
     match spec.dtype {
         HostF32 => times(n, F32_BYTES),
-        HostQ4 => times(n / Q4_BLOCK, Q4_BLOCK_BYTES),
+        HostQ4 => times(n / BLOCK, Q4_0_BYTES),
     }
 }
 
@@ -160,7 +157,7 @@ fn check_limits(limits: Limits) eff [Fail[TensorError]] {
 fn check_spec(spec: TensorSpec, limits: Limits) eff [Fail[RuntimeError], Fail[TensorError]] {
     let shaped = match spec.dtype {
         HostF32 => spec.rank == 1 && spec.d0 > 0 && spec.d0 <= MAX_VECTOR,
-        HostQ4 => spec.rank == 2 && spec.d0 > 0 && spec.d1 > 0 && spec.d1 % Q4_BLOCK == 0,
+        HostQ4 => spec.rank == 2 && spec.d0 > 0 && spec.d1 > 0 && spec.d1 % BLOCK == 0,
     };
     if !shaped {
         Fail::raise(TensorError::BadShape(SHAPE_UNSUPPORTED_DTYPE_RANK_ZERO_QUANT_ALIGNMENT));
@@ -610,16 +607,16 @@ fn norm_element(x: f32, weight: f32, inverse: f32) -> f32 eff [Fail[TensorError]
 // Column `col` of the Q4_0 row that starts at byte `row`.
 fn q4_value(in bytes: Slice[u8], row: u64, col: u64) -> f32
     eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
-    let block = row + col / Q4_BLOCK * Q4_BLOCK_BYTES;
+    let block = row + col / BLOCK * Q4_0_BYTES;
     let scale = decode_fp16(bytes.read_u16_le(block));
-    let lane = col % Q4_BLOCK;
+    let lane = col % BLOCK;
     let packed = bytes[block + Q4_SCALE_BYTES + lane % Q4_HALF];
     let nibble = if lane < Q4_HALF {
-        packed & Q4_NIBBLE
+        packed & NIBBLE
     } else {
         packed >> 4
     };
-    finite(scale * widen_f32(widen_i16(nibble) - Q4_BIAS))
+    finite(scale * widen_f32(widen_i16(nibble) - Q4_0_BIAS))
 }
 
 // The product of a Q4_0 matrix and `x`, whose elements are first normalized
@@ -633,7 +630,7 @@ fn q4_product(
     inverse: f32,
     normalize: bool,
 ) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
-    let stride = cols / Q4_BLOCK * Q4_BLOCK_BYTES;
+    let stride = cols / BLOCK * Q4_0_BYTES;
     let mut result = ChunkSeq::with_capacity[f32](rows);
     for row in u64_zero()..rows {
         let mut sum: f32 = 0.0;
@@ -692,8 +689,8 @@ fn check_tensor(in tensor: Tensor, spec: TensorSpec)
         if tensor.bytes.len() != bytes_of(spec) {
             Fail::raise(TensorError::SchemaMismatch);
         }
-        for b in u64_zero()..tensor.bytes.len() / Q4_BLOCK_BYTES {
-            let at = b * Q4_BLOCK_BYTES;
+        for b in u64_zero()..tensor.bytes.len() / Q4_0_BYTES {
+            let at = b * Q4_0_BYTES;
             let _ = finite(decode_fp16(tensor.bytes.as_slice().read_u16_le(at)));
         }
     }

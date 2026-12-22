@@ -1,0 +1,647 @@
+// Each tensor kernel on the device against @vesper/tensor's scalar CPU kernel,
+// within a stated tolerance.
+//
+// Matmul, SwiGLU and the K/V write follow the CPU order and agree to 1e-6
+// relative (the device may fuse multiply-adds); RMSNorm reduces in a tree
+// (1e-5); RoPE and attention use the device's `pow`, `sin`, `cos` and `exp`
+// (2e-5 and 1e-5).
+use self::support::{check, gpu_word, open_device, rng};
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::errors::{foreign_error, limit_error, shape_error};
+use @vesper/gpu-compute::gpu::{BufferId, Gpu, RecordingId, TensorKernels, close_gpu};
+use @vesper/gpu-compute::kernels::tensor_kernels;
+use @vesper/gpu-compute::tensor::{MAX_ATTENTION_TOKENS, rope_frequencies};
+use @vesper/tensor::attention::{AttentionMode, AttentionShape};
+use @vesper/tensor::error::{KvError, TensorError};
+use @vesper/tensor::kv::{KvConfig, KvFormat, KvPool, Sequence, TOKENS_PER_PAGE, new_pool};
+use @vesper/tensor::matrix::{Kernel, matrix_f32};
+use @vesper/tensor::ops::{rms_norm, rope, swiglu};
+
+const WORD: u64 = 4;
+const EXACT_TOLERANCE: f32 = 0.000001;
+const RMS_TOLERANCE: f32 = 0.00001;
+const ROPE_TOLERANCE: f32 = 0.00002;
+const ATTENTION_TOLERANCE: f32 = 0.00001;
+const EPSILON: f32 = 0.00001;
+const ROPE_BASE: f32 = 10000.0;
+// The token values take the top 23 bits, scaled to [-1, 1).
+const VALUE_SHIFT: u64 = 40;
+const VALUE_STEPS: f32 = 8388608.0;
+// Tokens of the paged attention sequences.
+const MAX_TOKENS: u64 = 300;
+const MAX_POOL_BYTES: u64 = 67108864;
+// The runtime's `Kind::Shape` and `Kind::Limit` details of the kernels.
+const SHAPE_MATMUL_A: u32 = 8;
+const SHAPE_EPSILON: u32 = 11;
+const SHAPE_EMPTY_ATTENTION: u32 = 25;
+const SHAPE_PAGE_TABLE: u32 = 28;
+const LIMIT_TOKENS: u32 = 11;
+
+fn values(seed: u64, n: u64) -> ChunkSeq[f32] {
+    let mut r = rng(seed);
+    let mut v = ChunkSeq::with_capacity[f32](n);
+    for _ in 0..n {
+        v.push(nearest_f32(bit_shr(r.next(), VALUE_SHIFT)) / VALUE_STEPS - 1.0);
+    }
+    v
+}
+
+fn scaled(seed: u64, n: u64, factor: f32) -> ChunkSeq[f32] eff [Fail[RuntimeError]] {
+    let mut v = values(seed, n);
+    for i in 0..n {
+        v.set(i, v[i] * factor);
+    }
+    v
+}
+
+fn zeros_of(n: u64) -> ChunkSeq[f32] {
+    let mut v = ChunkSeq::with_capacity[f32](n);
+    v.resize(n, 0.0);
+    v
+}
+
+fn magnitude(v: f32) -> f32 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn float_buffer(inout gpu: Gpu, in v: Slice[f32]) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let b = gpu.buffer(v.len() * WORD);
+    gpu.write_floats(b, 0, in v);
+    b
+}
+
+fn zero_buffer(inout gpu: Gpu, n: u64) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    gpu.buffer(n * WORD)
+}
+
+// Whether the first floats of `b` are within `tolerance` of `expected`, by
+// |gpu - cpu| / (1 + |cpu|).
+fn close_to(in gpu: Gpu, b: BufferId, in expected: Slice[f32], tolerance: f32) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let n = expected.len();
+    let mut got = zeros_of(n);
+    gpu.read_floats(b, 0, inout got[0..n]);
+    for i in 0..n {
+        let error = magnitude(got[i] - expected[i]) / (1.0 + magnitude(expected[i]));
+        if !(error <= tolerance) {
+            return false;
+        }
+    }
+    true
+}
+
+fn run(inout gpu: Gpu, r: RecordingId)
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let s = gpu.submit(r);
+    gpu.wait(s);
+}
+
+fn matmul_case(inout gpu: Gpu, ks: TensorKernels, m: u64, n: u64, k: u64) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let a = values(m * 31 + n, m * k);
+    let w = values(n * 17 + k, n * k);
+    let init = values(99, m * n);
+    let ab = float_buffer(inout gpu, in a.as_slice());
+    let wb = float_buffer(inout gpu, in w.as_slice());
+    let plain = float_buffer(inout gpu, in init.as_slice());
+    let added = float_buffer(inout gpu, in init.as_slice());
+    let r = gpu.record();
+    gpu.matmul(r, ks, ab, wb, plain, m, n, k, false);
+    gpu.matmul(r, ks, ab, wb, added, m, n, k, true);
+    run(inout gpu, r);
+    let empty = ChunkSeq::new[u8]();
+    let matrix = matrix_f32(n, k, in w.as_slice());
+    let mut expected = zeros_of(m * n);
+    for row in 0..m {
+        matrix.matvec(
+            in empty.as_slice(),
+            Kernel::ScalarKernel,
+            in a[row * k..(row + 1) * k],
+            inout expected[row * n..(row + 1) * n],
+        );
+    }
+    let mut accumulated = zeros_of(m * n);
+    for i in 0..m * n {
+        accumulated.set(i, init[i] + expected[i]);
+    }
+    check(close_to(in gpu, plain, in expected.as_slice(), EXACT_TOLERANCE), "kernels: matmul")
+        +% check(
+            close_to(in gpu, added, in accumulated.as_slice(), EXACT_TOLERANCE),
+            "kernels: accumulating matmul",
+        )
+}
+
+fn matmul(inout gpu: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    matmul_case(inout gpu, ks, 1, 1, 1)
+        +% matmul_case(inout gpu, ks, 1, 64, 64)
+        +% matmul_case(inout gpu, ks, 3, 65, 17)
+        +% matmul_case(inout gpu, ks, 7, 512, 64)
+        +% matmul_case(inout gpu, ks, 2, 172, 64)
+        +% matmul_case(inout gpu, ks, 1, 64, 172)
+        +% matmul_case(inout gpu, ks, 16, 130, 300)
+}
+
+fn rms_case(inout gpu: Gpu, ks: TensorKernels, rows: u64, n: u64) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let x = values(n, rows * n);
+    let w = values(n + 5, n);
+    let xb = float_buffer(inout gpu, in x.as_slice());
+    let wb = float_buffer(inout gpu, in w.as_slice());
+    let ob = zero_buffer(inout gpu, rows * n);
+    let r = gpu.record();
+    gpu.rms_norm(r, ks, xb, wb, ob, rows, n, EPSILON);
+    run(inout gpu, r);
+    let mut expected = zeros_of(rows * n);
+    for row in 0..rows {
+        rms_norm(
+            inout expected[row * n..(row + 1) * n],
+            in x[row * n..(row + 1) * n],
+            in w.as_slice(),
+            EPSILON,
+        );
+    }
+    check(close_to(in gpu, ob, in expected.as_slice(), RMS_TOLERANCE), "kernels: rms_norm")
+}
+
+fn norms(inout gpu: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    rms_case(inout gpu, ks, 1, 1)
+        +% rms_case(inout gpu, ks, 1, 7)
+        +% rms_case(inout gpu, ks, 1, 64)
+        +% rms_case(inout gpu, ks, 3, 172)
+        +% rms_case(inout gpu, ks, 2, 255)
+        +% rms_case(inout gpu, ks, 2, 256)
+        +% rms_case(inout gpu, ks, 4, 1000)
+}
+
+fn rope_case(inout gpu: Gpu, ks: TensorKernels, head_dim: u64, position: u64) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let len = head_dim * 3;
+    let x = values(head_dim * 7 + position, len);
+    let xb = float_buffer(inout gpu, in x.as_slice());
+    let frequencies = rope_frequencies(head_dim, ROPE_BASE);
+    let fb = float_buffer(inout gpu, in frequencies.as_slice());
+    let r = gpu.record();
+    gpu.rope(r, ks, xb, fb, len, head_dim, position);
+    run(inout gpu, r);
+    let mut expected = values(head_dim * 7 + position, len);
+    rope(inout expected.as_slice_mut(), head_dim, position, ROPE_BASE);
+    check(close_to(in gpu, xb, in expected.as_slice(), ROPE_TOLERANCE), "kernels: rope")
+}
+
+fn rotations(inout gpu: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut dims = ChunkSeq::new[u64]();
+    dims.push(2);
+    dims.push(8);
+    dims.push(64);
+    dims.push(128);
+    let mut positions = ChunkSeq::new[u64]();
+    positions.push(0);
+    positions.push(1);
+    positions.push(15);
+    positions.push(16);
+    positions.push(200);
+    positions.push(511);
+    positions.push(2047);
+    let mut failed: u64 = 0;
+    for d in 0..dims.len() {
+        for p in 0..positions.len() {
+            failed = failed +% rope_case(inout gpu, ks, dims[d], positions[p]);
+        }
+    }
+    failed
+}
+
+fn gates(inout gpu: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let n: u64 = 517;
+    let gate = scaled(3, n, 8.0);
+    let up = values(4, n);
+    let gb = float_buffer(inout gpu, in gate.as_slice());
+    let ub = float_buffer(inout gpu, in up.as_slice());
+    let r = gpu.record();
+    gpu.swiglu(r, ks, gb, ub, n);
+    run(inout gpu, r);
+    let mut expected = scaled(3, n, 8.0);
+    swiglu(inout expected.as_slice_mut(), in up.as_slice());
+    check(close_to(in gpu, gb, in expected.as_slice(), EXACT_TOLERANCE), "kernels: swiglu")
+}
+
+fn checkpoint_tokens_of(tokens: u64) -> bool {
+    tokens == 1
+        || tokens == 15
+        || tokens == 16
+        || tokens == 17
+        || tokens == 32
+        || tokens == 33
+        || tokens == 100
+        || tokens == 300
+}
+
+// Fills a CPU KvPool and the device pages with the same tokens (the device
+// through `kv_write` and a page table that is a scrambled permutation), then
+// compares paged attention for both CPU schedules.
+fn attention_case(
+    inout gpu: Gpu,
+    ks: TensorKernels,
+    query_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[KvError],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let kv_dim = kv_heads * head_dim;
+    let pages = (MAX_TOKENS + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE;
+    let mut pool = new_pool(
+        KvConfig {
+            heads: kv_heads,
+            head_dim,
+            pages,
+            max_sequences: 1,
+            max_tokens_per_sequence: MAX_TOKENS,
+            max_bytes: MAX_POOL_BYTES,
+        },
+        KvFormat::KvF32,
+    );
+    let sequence = pool.begin();
+    // The physical page of logical page `p` (19 pages; 7 is prime to 19).
+    let table = gpu.buffer(pages * WORD);
+    for p in 0..pages {
+        gpu.write_word(table, p * WORD, wrapping_u32((p * 7 + 3) % pages));
+    }
+    let words = pages * TOKENS_PER_PAGE * kv_dim;
+    let keys = zero_buffer(inout gpu, words);
+    let stored = zero_buffer(inout gpu, words);
+    let kb = zero_buffer(inout gpu, kv_dim);
+    let vb = zero_buffer(inout gpu, kv_dim);
+    let shape = AttentionShape { query_heads, kv_heads, head_dim };
+    let mut failed: u64 = 0;
+    for t in 0..MAX_TOKENS {
+        let key = values(t * 3 + 1, kv_dim);
+        let value = values(t * 3 + 2, kv_dim);
+        pool.append_f32(in sequence, t, in key.as_slice(), in value.as_slice());
+        gpu.write_floats(kb, 0, in key.as_slice());
+        gpu.write_floats(vb, 0, in value.as_slice());
+        let r = gpu.record();
+        gpu.kv_write(r, ks, kb, vb, table, keys, stored, t, kv_dim);
+        run(inout gpu, r);
+        let tokens = t + 1;
+        if checkpoint_tokens_of(tokens) {
+            // Large-magnitude queries make the softmax peaked.
+            let width = query_heads * head_dim;
+            let q = scaled(tokens + 77, width, 4.0);
+            let qb = float_buffer(inout gpu, in q.as_slice());
+            let ob = zero_buffer(inout gpu, width);
+            let pass = gpu.record();
+            gpu.attention(
+                pass,
+                ks,
+                qb,
+                keys,
+                stored,
+                table,
+                ob,
+                query_heads,
+                kv_heads,
+                head_dim,
+                tokens,
+            );
+            run(inout gpu, pass);
+            let mut scores = zeros_of(query_heads * tokens);
+            let mut expected = zeros_of(width);
+            pool.attend(
+                in sequence,
+                shape,
+                in q.as_slice(),
+                inout scores[0..query_heads * tokens],
+                inout expected[0..width],
+                AttentionMode::AttentionTwoPass,
+            );
+            failed = failed
+                +% check(
+                    close_to(in gpu, ob, in expected.as_slice(), ATTENTION_TOLERANCE),
+                    "kernels: paged attention, two-pass",
+                );
+            pool.attend(
+                in sequence,
+                shape,
+                in q.as_slice(),
+                inout scores[0..query_heads * tokens],
+                inout expected[0..width],
+                AttentionMode::AttentionOnline,
+            );
+            failed = failed
+                +% check(
+                    close_to(in gpu, ob, in expected.as_slice(), ATTENTION_TOLERANCE),
+                    "kernels: paged attention, online",
+                );
+        }
+    }
+    let _ = pool.release(sink sequence);
+    failed
+}
+
+fn attention(inout gpu: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[KvError],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    attention_case(inout gpu, ks, 1, 1, 8)
+        +% attention_case(inout gpu, ks, 8, 4, 8)
+        +% attention_case(inout gpu, ks, 4, 1, 64)
+        +% attention_case(inout gpu, ks, 6, 6, 16)
+        +% attention_case(inout gpu, ks, 2, 2, 130)
+}
+
+// The error words of refused kernel arguments; 0 when nothing was refused.
+fn matmul_error(
+    inout gpu: Gpu,
+    r: RecordingId,
+    ks: TensorKernels,
+    a: BufferId,
+    w: BufferId,
+    m: u64,
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.matmul(r, ks, a, w, w, m, 4, 8, false);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn rms_error(
+    inout gpu: Gpu,
+    r: RecordingId,
+    ks: TensorKernels,
+    x: BufferId,
+    big: BufferId,
+    epsilon: f32,
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.rms_norm(r, ks, x, big, big, 1, 8, epsilon);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn rope_error(
+    inout gpu: Gpu,
+    r: RecordingId,
+    ks: TensorKernels,
+    x: BufferId,
+    f: BufferId,
+    len: u64,
+    head_dim: u64,
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.rope(r, ks, x, f, len, head_dim, 0);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn frequencies_refused(head_dim: u64, base: f32) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let _ = rope_frequencies(head_dim, base);
+        false
+    } with {
+        return v => v,
+        raise(_, _) => true
+    }
+}
+
+fn attention_error(
+    inout gpu: Gpu,
+    r: RecordingId,
+    ks: TensorKernels,
+    big: BufferId,
+    table: BufferId,
+    query_heads: u64,
+    kv_heads: u64,
+    tokens: u64,
+) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[TensorError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.attention(r, ks, big, big, big, table, big, query_heads, kv_heads, 1, tokens);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn uneven_heads_refused(inout gpu: Gpu, r: RecordingId, ks: TensorKernels, big: BufferId) -> bool
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[TensorError] in {
+        gpu.attention(r, ks, big, big, big, big, big, 3, 2, 4, 1);
+        false
+    } with {
+        return v => v,
+        raise(_, _) => true
+    }
+}
+
+fn arguments(inout gpu: Gpu, inout other: Gpu, ks: TensorKernels) -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let small = zero_buffer(inout gpu, 1);
+    let big = zero_buffer(inout gpu, 64);
+    let r = gpu.record();
+    let a_shape = gpu_word(shape_error(SHAPE_MATMUL_A));
+    let epsilon = gpu_word(shape_error(SHAPE_EPSILON));
+    let mut failed = check(
+        matmul_error(inout gpu, r, ks, small, big, 1) == a_shape
+            && matmul_error(inout gpu, r, ks, big, big, 0) == a_shape,
+        "kernels: matmul arguments",
+    );
+    failed = failed
+        +% check(
+            rms_error(inout gpu, r, ks, big, big, 0.0) == epsilon,
+            "kernels: rms_norm epsilon",
+        );
+    // A shape error wins over an ownership error.
+    let foreign = other.buffer(256);
+    failed = failed
+        +% check(
+            rms_error(inout gpu, r, ks, foreign, big, EPSILON) == gpu_word(foreign_error()),
+            "kernels: another device's buffer",
+        );
+    failed = failed
+        +% check(
+            rope_error(inout gpu, r, ks, big, big, 6, 4) != 0
+                && rope_error(inout gpu, r, ks, big, big, 8, 3) != 0
+                && rope_error(inout gpu, r, ks, big, small, 64, 64) != 0,
+            "kernels: rope arguments",
+        );
+    failed = failed
+        +% check(
+            frequencies_refused(4, 1.0) && frequencies_refused(3, ROPE_BASE),
+            "kernels: rope frequencies",
+        );
+    failed = failed +% check(uneven_heads_refused(inout gpu, r, ks, big), "kernels: GQA ratio");
+    failed = failed
+        +% check(
+            attention_error(inout gpu, r, ks, big, big, 2, 1, 0)
+                == gpu_word(shape_error(SHAPE_EMPTY_ATTENTION)),
+            "kernels: empty attention",
+        );
+    failed = failed
+        +% check(
+            attention_error(inout gpu, r, ks, big, big, 2, 1, MAX_ATTENTION_TOKENS + 1)
+                == gpu_word(limit_error(LIMIT_TOKENS)),
+            "kernels: attention token limit",
+        );
+    failed = failed
+        +% check(
+            attention_error(inout gpu, r, ks, big, small, 2, 1, 100)
+                == gpu_word(shape_error(SHAPE_PAGE_TABLE)),
+            "kernels: page table too short",
+        );
+    failed = failed +% check(gpu.dispatches(r) == 0, "kernels: refused calls record nothing");
+    run(inout gpu, r);
+    failed
+}
+
+fn run_kernels() -> u64
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Ffi[TensorHost],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[KvError],
+        Fail[TensorError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let mut gpu = open_device();
+    let mut other = open_device();
+    let ks = tensor_kernels(inout gpu);
+    let failed = matmul(inout gpu, ks)
+        +% norms(inout gpu, ks)
+        +% rotations(inout gpu, ks)
+        +% gates(inout gpu, ks)
+        +% attention(inout gpu, ks)
+        +% arguments(inout gpu, inout other, ks);
+    let waited = close_gpu(sink gpu) +% close_gpu(sink other);
+    failed +% check(waited == 0, "kernels: every submission was waited for")
+}
+
+pub fn kernel_checks() -> u64 eff [Ffi[Vk], Ffi[LibC], Ffi[TensorHost], Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[KvError] in {
+        handle Fail[TensorError] in {
+            handle Fail[GpuErr] in {
+                handle Fail[ArithOverflow] in {
+                    handle Fail[RuntimeError] in {
+                        run_kernels()
+                    } with {
+                        return v => v,
+                        raise(_, _) => check(false, "kernels: runtime error")
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => check(false, "kernels: arithmetic overflow")
+                }
+            } with {
+                return v => v,
+                raise(_, _) => check(false, "kernels: device error")
+            }
+        } with {
+            return v => v,
+            raise(_, _) => check(false, "kernels: tensor error")
+        }
+    } with {
+        return v => v,
+        raise(_, _) => check(false, "kernels: K/V error")
+    }
+}

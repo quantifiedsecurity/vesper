@@ -1,0 +1,238 @@
+// OTAP over any byte stream, without HTTP/2: each `BatchArrowRecords` and the
+// `BatchStatus` that answers it is one message behind gRPC's five-byte
+// prefix, an uncompressed flag and a big-endian length. It is not gRPC: an
+// OpenTelemetry collector does not speak it. Both ends are sans-I/O, so the
+// caller owns the stream.
+use @vesper/beacon-arrow::{
+    otap_frame_header_encode,
+    otap_frame_header_parse,
+    otap_pb_scan_status,
+    otap_pb_status_into,
+    otap_pb_status_len,
+};
+use @vesper/beacon-arrow-otap::{DecodeLimits, Decoder, decode, decoder_new};
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords, Decoded};
+use self::wire::{batch_read, batch_write};
+
+// The longest message either end takes unless told otherwise.
+pub const DEFAULT_MAX_FRAME: u64 = 16777216;
+const FRAME_HEADER_BYTES: u64 = 5;
+
+// The codes `otap_frame_header_parse` returns.
+const FRAME_OK: u64 = 0;
+const FRAME_COMPRESSED: u64 = 1;
+const FRAME_BAD_FLAG: u64 = 2;
+
+// gRPC status codes of a `BatchStatus`.
+const STATUS_OK: i64 = 0;
+const STATUS_INVALID_ARGUMENT: i64 = 3;
+
+const UNDECODABLE: Str = "batch rejected by the OTAP decoder";
+const NOT_PROTOBUF: Str = "malformed BatchArrowRecords";
+
+pub copy enum FrameError {
+    FrameTooLarge {
+        len: u64,
+    },
+    // No message encoding is negotiated on this framing.
+    CompressedFrame,
+    BadCompressionFlag {
+        flag: u8,
+    },
+    // The stream ended inside a message.
+    UnexpectedEof,
+    MalformedStatus,
+    BatchIdMismatch {
+        received: i64,
+    },
+}
+
+// Appends `body` behind its prefix. False for a body past 32 bits of length.
+pub fn frame_write(in body: Slice[u8], inout dst: ChunkSeq[u8]) -> bool {
+    let at = dst.len();
+    dst.resize(at +% FRAME_HEADER_BYTES, 0);
+    if otap_frame_header_encode(body.len(), inout dst.as_slice_mut()[at..at +% FRAME_HEADER_BYTES])
+        != FRAME_HEADER_BYTES
+    {
+        dst.truncate(at);
+        return false;
+    }
+    dst.extend(in body);
+    true
+}
+
+// The length of the message at the start of `bytes`, once all of it is there.
+// The length is checked as soon as the prefix is.
+pub fn frame_body(in bytes: Slice[u8], max: u64) -> Option[u64] eff [Fail[FrameError]] {
+    if bytes.len() < FRAME_HEADER_BYTES {
+        return Option::None;
+    }
+    let mut len: u64 = 0;
+    let code = otap_frame_header_parse(in bytes[0..FRAME_HEADER_BYTES], max, inout len);
+    if code == FRAME_COMPRESSED {
+        Fail::raise(FrameError::CompressedFrame);
+    }
+    if code == FRAME_BAD_FLAG {
+        Fail::raise(FrameError::BadCompressionFlag { flag: bytes.try_get(0).unwrap_or(0) });
+    }
+    if code != FRAME_OK {
+        Fail::raise(FrameError::FrameTooLarge { len });
+    }
+    if bytes.len() -% FRAME_HEADER_BYTES < len {
+        return Option::None;
+    }
+    Option::Some(len)
+}
+
+// ---------------------------------------------------------------------------
+// The receiving end.
+
+// Schema ids are scoped to one stream: a new peer starts a new receiver.
+pub struct FramedReceiver {
+    pub accepted: u64,
+    pub rejected: u64,
+    max_frame: u64,
+    limits: DecodeLimits,
+    decoder: Decoder,
+    // What has arrived, read up to `read`.
+    input: ChunkSeq[u8],
+    read: u64,
+}
+
+pub fn framed_receiver(limits: DecodeLimits, max_frame: u64) -> FramedReceiver {
+    FramedReceiver {
+        accepted: 0,
+        rejected: 0,
+        max_frame,
+        limits,
+        decoder: decoder_new(limits),
+        input: ChunkSeq::new[u8](),
+        read: 0,
+    }
+}
+
+pub fn framed_feed(inout r.{input, read}: FramedReceiver, in bytes: Slice[u8]) {
+    // What has been read is dropped once it is at least what remains, so a
+    // long stream holds no more than the messages still arriving.
+    if r.read != 0 && r.read >= r.input.len() -% r.read {
+        let mut rest = ChunkSeq::new[u8]();
+        rest.extend(in r.input.as_slice()[r.read..r.input.len()]);
+        r.input = rest;
+        r.read = 0;
+    }
+    r.input.extend(in bytes);
+}
+
+// The peer closed the stream: an error if that was inside a message.
+pub fn framed_end(in r: FramedReceiver) eff [Fail[FrameError]] {
+    if r.read != r.input.len() {
+        Fail::raise(FrameError::UnexpectedEof);
+    }
+}
+
+fn answer(batch_id: i64, code: i64, in message: Str, inout reply: ChunkSeq[u8]) {
+    let mut status = ChunkSeq::new[u8]();
+    status.resize(otap_pb_status_len(batch_id, code, message.len()), 0);
+    let written = otap_pb_status_into(
+        batch_id,
+        code,
+        in message.as_bytes(),
+        inout status.as_slice_mut(),
+    );
+    let _ = frame_write(in status.as_slice()[0..written], inout reply);
+}
+
+// The next batch that decodes. Every message up to it is answered in `reply`:
+// OK, or INVALID_ARGUMENT for one that does not decode. None asks for more
+// bytes. An error of the framing ends the stream.
+pub fn framed_next(
+    inout r.{accepted, decoder, input, limits, max_frame, read, rejected}: FramedReceiver,
+    inout reply: ChunkSeq[u8],
+) -> Option[Decoded] eff [Fail[FrameError]] {
+    loop {
+        let length = frame_body(in r.input.as_slice()[r.read..r.input.len()], r.max_frame);
+        let len = match length {
+            Option::Some(n) => n,
+            Option::None => return Option::None,
+        };
+        let start = r.read +% FRAME_HEADER_BYTES;
+        r.read = start +% len;
+        let mut batch = BatchArrowRecords {
+            batch_id: 0,
+            headers: ChunkSeq::new[u8](),
+            payloads: ChunkSeq::new[ArrowPayload](),
+        };
+        let limit = r.limits.max_payloads;
+        if !batch_read(in r.input.as_slice()[start..r.read], limit, inout batch) {
+            r.decoder = decoder_new(r.limits);
+            r.rejected = r.rejected +% 1;
+            answer(0, STATUS_INVALID_ARGUMENT, in NOT_PROTOBUF, inout reply);
+            continue;
+        }
+        match decode(inout r.decoder, in batch) {
+            Result::Ok(decoded) => {
+                r.accepted = r.accepted +% 1;
+                answer(batch.batch_id, STATUS_OK, in "", inout reply);
+                return Option::Some(decoded);
+            },
+            Result::Err(_) => {
+                r.rejected = r.rejected +% 1;
+                answer(batch.batch_id, STATUS_INVALID_ARGUMENT, in UNDECODABLE, inout reply);
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sending end.
+
+// Appends the message of one batch.
+pub fn framed_request(in batch: BatchArrowRecords, inout dst: ChunkSeq[u8]) -> bool {
+    let mut body = ChunkSeq::new[u8]();
+    batch_write(in batch, inout body);
+    frame_write(in body.as_slice(), inout dst)
+}
+
+pub copy struct Ack {
+    // The gRPC status code, 0 for OK.
+    pub status: i64,
+    // The bytes of `bytes` the answer took.
+    pub consumed: u64,
+}
+
+// The receiver's answer to batch `sent`, once all of it is there, with its
+// status message in `message`.
+pub fn framed_ack(
+    in bytes: Slice[u8],
+    max: u64,
+    sent: i64,
+    inout message: ChunkSeq[u8],
+) -> Option[Ack] eff [Fail[FrameError]] {
+    let len = match frame_body(in bytes, max) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    // A slice whose start is a constant's name reads as a type argument.
+    let from = FRAME_HEADER_BYTES;
+    let mut batch_id: u64 = 0;
+    let mut code: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if otap_pb_scan_status(
+        in bytes[from..from +% len],
+        inout batch_id,
+        inout code,
+        inout start,
+        inout end,
+    )
+        != 0
+    {
+        Fail::raise(FrameError::MalformedStatus);
+    }
+    if wrapping_i64(batch_id) != sent {
+        Fail::raise(FrameError::BatchIdMismatch { received: wrapping_i64(batch_id) });
+    }
+    message.clear();
+    message.extend(in bytes[from +% start..from +% end]);
+    Option::Some(Ack { status: wrapping_i64(code), consumed: FRAME_HEADER_BYTES +% len })
+}

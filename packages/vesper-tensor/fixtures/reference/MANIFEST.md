@@ -2,8 +2,8 @@
 
 These files are the acceptance vectors for the Tensor number formats and the
 GPT-2 tokenizer. Every expected value was produced by an independent
-implementation, never by vesper-tensor. `tests/reference_fixtures.rs` checks
-the crate against them. `manifest.json` records the peers, their versions, shapes, and the
+implementation, never by `@vesper/tensor`. `tests/executable/tensor-formats`
+checks the package against them. `manifest.json` records the peers, their versions, shapes, and the
 GPT-2 cases in readable form. `aspect crate tensor make-reference` regenerates
 the fixtures.
 

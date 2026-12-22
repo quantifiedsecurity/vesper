@@ -1,0 +1,105 @@
+// Replays the golden of the OTAP decoder: each recorded session's batches are
+// decoded again, and every line of every result must be the recorded one.
+use self::replay::{replay};
+
+const LINE_FEED: u8 = 10;
+// The first byte of a session's first line, and of a result line.
+const SESSION_MARK: u8 = 83;
+const RESULT_MARK: u8 = 61;
+const COMMENT_MARK: u8 = 35;
+// The fewest sessions and result lines the golden must still hold.
+const LEAST_SESSIONS: u64 = 55;
+const LEAST_LINES: u64 = 190;
+
+// Sessions with valid and rejected input from the decoder's tests.
+fn golden() -> Str {
+    include_str("data/otap.sessions")
+}
+
+// Sessions with one byte of a payload changed.
+fn corrupted() -> Str {
+    include_str("data/corrupted.sessions")
+}
+
+// Damaged sessions answered differently from the recorded decoder, each with
+// its reason.
+fn differences() -> Str {
+    include_str("data/differences.sessions")
+}
+
+// The sessions replayed so far and the result lines they hold.
+copy struct Tally {
+    sessions: u64,
+    lines: u64,
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The end of the line that starts at `at`, past its line feed.
+fn line_end(in text: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    while end < text.len() && byte_at(in text, end) != LINE_FEED {
+        end = end +% 1;
+    }
+    if end < text.len() {
+        end = end +% 1;
+    }
+    end
+}
+
+// Whether the session `steps` decodes to the lines `expected`.
+fn session_matches(in steps: Slice[u8], in expected: Slice[u8]) -> bool {
+    let actual = replay(in steps);
+    actual.as_slice().eq(in expected)
+}
+
+// Replays every session of `text`, counting them in `tally`; false when one
+// decodes to other lines.
+fn replay_all(in text: Slice[u8], inout tally: Tally) -> bool {
+    let mut steps = ChunkSeq::new[u8]();
+    let mut expected = ChunkSeq::new[u8]();
+    let mut all_match = true;
+    let mut at: u64 = 0;
+    while at <= text.len() {
+        let done = at == text.len();
+        let mark = byte_at(in text, at);
+        if (done || mark == SESSION_MARK) && !steps.is_empty() {
+            tally.sessions = tally.sessions +% 1;
+            all_match = all_match && session_matches(in steps.as_slice(), in expected.as_slice());
+            steps.clear();
+            expected.clear();
+        }
+        if done {
+            break;
+        }
+        let end = line_end(in text, at);
+        if mark == RESULT_MARK {
+            tally.lines = tally.lines +% 1;
+            expected.extend(in text[at..end]);
+        } else if mark != COMMENT_MARK {
+            steps.extend(in text[at..end]);
+        }
+        at = end;
+    }
+    all_match
+}
+
+// Exit status 0 when every session matches and the golden is whole.
+pub fn main() -> i32 {
+    let mut tally = Tally { sessions: 0, lines: 0 };
+    let valid = replay_all(in golden().as_bytes(), inout tally);
+    let damaged = replay_all(in corrupted().as_bytes(), inout tally);
+    let differing = replay_all(in differences().as_bytes(), inout tally);
+    if valid
+        && damaged
+        && differing
+        && tally.sessions >= LEAST_SESSIONS
+        && tally.lines >= LEAST_LINES
+    {
+        0
+    } else {
+        1
+    }
+}

@@ -9,7 +9,7 @@ configuration, so the build reuses the CLI every test already builds) as
 
 Two ways to link the object:
 - A crate whose build.rs calls `vesper_port_harness::Port::build` (a
-  port-backed package, see crates/vesper-beacon/BUILD.bazel) passes the object
+  port-backed package, see crates/vesper-chrono/BUILD.bazel) passes the object
   and binding to its build script with `build_script_data` and
   `build_script_env = {"VESPER_PORT_OBJECT": "$(execpath ...)"}`; the
   harness archives and links it and checks the committed binding.

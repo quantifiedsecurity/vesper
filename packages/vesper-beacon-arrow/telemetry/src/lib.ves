@@ -1,0 +1,1393 @@
+// Builds the batch the OTAP and OTLP encoders take (the `Decoded` model):
+// resources and scopes, spans from @vesper/beacon records with their events
+// and links, log records, and gauge, sum and histogram points with exemplars.
+// Items of one resource and scope that are added together share them on the
+// wire, and consecutive points with the same metric share its row.
+use @vesper/beacon::{
+    ExpState,
+    HistogramStats,
+    SpanRow,
+    SpanSchema,
+    bin_range,
+    histogram_count,
+    histogram_exemplar,
+};
+use @vesper/beacon-arrow-otap::model::{
+    Buckets,
+    Decoded,
+    Event,
+    Exemplar,
+    ExpHistogram,
+    Group,
+    Histogram,
+    Link,
+    Log,
+    METRIC_EXP_HISTOGRAM,
+    METRIC_GAUGE,
+    METRIC_HISTOGRAM,
+    METRIC_SUM,
+    Metric,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    Number,
+    Resource,
+    Scope,
+    SpanRow as SpanColumns,
+    Text,
+    empty_decoded,
+    no_group,
+    no_text,
+};
+use @vesper/beacon-arrow::tracestate::parse_tracestate;
+use self::value::{
+    AttributeError,
+    Attributes,
+    Value,
+    Vocabulary,
+    commit,
+    commit_span,
+    commit_value,
+};
+
+const TRACE_ID_BYTES: u64 = 16;
+const SPAN_ID_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+const WORD_BITS: u64 = 64;
+const LOW_BYTE: u64 = 255;
+// OTLP status codes.
+const STATUS_OK_CODE: u64 = 1;
+const STATUS_ERROR_CODE: u64 = 2;
+// A record's status: Ok, or one and the error's place. Any other is cancelled.
+const RECORD_OK: u8 = 0;
+const RECORD_INVALID_INPUT: u8 = 1;
+const RECORD_STORAGE: u8 = 2;
+const RECORD_TIMEOUT: u8 = 3;
+const MAX_SEVERITY: u8 = 24;
+const HISTOGRAM_BINS: u64 = 496;
+const EXPONENTIAL_BUCKETS: usize = 160;
+const DOUBLE_EXPONENT_BIAS: u64 = 1023;
+const DOUBLE_FRACTION_BITS: u64 = 52;
+const MAX_SIGNED: u64 = 9223372036854775807;
+const SIGN_EXTENSION: u64 = 18446744069414584320;
+
+// The kinds of the last point added.
+const NO_POINT: u64 = 0;
+const NUMBER_POINT: u64 = 1;
+const HISTOGRAM_POINT: u64 = 2;
+const EXPONENTIAL_POINT: u64 = 3;
+
+pub copy enum SpanKind {
+    KindUnspecified,
+    KindInternal,
+    KindServer,
+    KindClient,
+    KindProducer,
+    KindConsumer,
+}
+
+pub copy enum Temporality {
+    DeltaTemporality,
+    CumulativeTemporality,
+}
+
+// A measurement: OTLP `as_int` or `as_double`.
+pub copy enum Measure {
+    Whole {
+        whole: i64,
+    },
+    Real {
+        real: f64,
+    },
+}
+
+pub copy enum TraceStateError {
+    StateTooLong,
+    TooManyMembers,
+    EmptyMember,
+    BadKey,
+    BadValue,
+    DuplicateMember,
+}
+
+// One exponential histogram point. `offset` is the index of the first count.
+pub struct ExpPoint {
+    pub count: u64,
+    pub sum: Option[f64],
+    pub scale: i32,
+    pub zero_count: u64,
+    pub zero_threshold: f64,
+    pub positive_offset: i32,
+    pub positive: ChunkSeq[u64],
+    pub negative_offset: i32,
+    pub negative: ChunkSeq[u64],
+    pub min: Option[f64],
+    pub max: Option[f64],
+    pub flags: u32,
+}
+
+// The batch under construction. `data` is what the encoders take.
+pub struct Telemetry {
+    pub data: Decoded,
+    // The metric row of the last point, and the kind of that point.
+    metric: Metric,
+    metric_type: u64,
+    monotonic: Option[u64],
+    rows: u64,
+    last_point: u64,
+}
+
+fn no_metric() -> Metric {
+    Metric {
+        row: 0,
+        name: no_text(),
+        unit: no_text(),
+        description: no_text(),
+        temporality: Option::None,
+        resource: 0,
+        scope: 0,
+    }
+}
+
+pub fn telemetry(batch_id: i64) -> Telemetry {
+    Telemetry {
+        data: empty_decoded(batch_id),
+        metric: no_metric(),
+        metric_type: 0,
+        monotonic: Option::None,
+        rows: 0,
+        last_point: NO_POINT,
+    }
+}
+
+fn stored(inout d.{text}: Decoded, in bytes: Slice[u8]) -> Text {
+    let start = d.text.len();
+    d.text.extend(in bytes);
+    Text { start, len: bytes.len() }
+}
+
+// The text of a word; an empty word is no text.
+fn named(inout d.{text}: Decoded, in word: Str) -> Text {
+    if word.as_bytes().is_empty() {
+        return no_text();
+    }
+    stored(inout d, in word.as_bytes())
+}
+
+fn nonzero(value: u32) -> Option[u64] {
+    if value == 0 {
+        Option::None
+    } else {
+        Option::Some(widen_u64(value))
+    }
+}
+
+// The low `width` bytes of the 128-bit value (`hi`, `lo`), big-endian.
+fn identifier(inout d.{text}: Decoded, hi: u64, lo: u64, width: u64) -> Text {
+    let start = d.text.len();
+    for i in 0..width {
+        let shift = (width -% 1 -% i) *% BITS_PER_BYTE;
+        let word = if shift >= WORD_BITS { hi } else { lo };
+        let byte = wrapping_shr_u64(word, wrapping_u32(shift % WORD_BITS)) & LOW_BYTE;
+        d.text.push(wrapping_u8(byte));
+    }
+    Text { start, len: width }
+}
+
+pub fn add_resource(
+    inout t.{data.attributes, data.nodes, data.resources, data.text}: Telemetry,
+    in attributes: Attributes,
+    dropped: u32,
+) -> u64 {
+    let group = commit(inout t.data, in attributes);
+    t.data.resources.push(
+        Resource {
+            schema_url: no_text(),
+            dropped_attributes: widen_u64(dropped),
+            attributes: group,
+        },
+    );
+    t.data.resources.len() -% 1
+}
+
+pub fn set_resource_schema_url[W: Vocabulary](
+    inout t.{data.resources, data.text}: Telemetry,
+    resource: u64,
+    in url: W,
+) {
+    let text = named(inout t.data, in url.word());
+    if let Option::Some(r) = t.data.resources.try_get(resource) {
+        let mut changed = r;
+        changed.schema_url = text;
+        let _ = t.data.resources.try_set(resource, changed);
+    }
+}
+
+pub fn add_scope(
+    inout t.{data.attributes, data.nodes, data.scopes, data.text}: Telemetry,
+    in attributes: Attributes,
+    dropped: u32,
+) -> u64 {
+    let group = commit(inout t.data, in attributes);
+    t.data.scopes.push(
+        Scope {
+            name: no_text(),
+            version: no_text(),
+            schema_url: no_text(),
+            dropped_attributes: widen_u64(dropped),
+            attributes: group,
+        },
+    );
+    t.data.scopes.len() -% 1
+}
+
+pub fn set_scope_name[W: Vocabulary](
+    inout t.{data.scopes, data.text}: Telemetry,
+    scope: u64,
+    in name: W,
+) {
+    let text = named(inout t.data, in name.word());
+    if let Option::Some(s) = t.data.scopes.try_get(scope) {
+        let mut changed = s;
+        changed.name = text;
+        let _ = t.data.scopes.try_set(scope, changed);
+    }
+}
+
+pub fn set_scope_version[W: Vocabulary](
+    inout t.{data.scopes, data.text}: Telemetry,
+    scope: u64,
+    in version: W,
+) {
+    let text = named(inout t.data, in version.word());
+    if let Option::Some(s) = t.data.scopes.try_get(scope) {
+        let mut changed = s;
+        changed.version = text;
+        let _ = t.data.scopes.try_set(scope, changed);
+    }
+}
+
+pub fn set_scope_schema_url[W: Vocabulary](
+    inout t.{data.scopes, data.text}: Telemetry,
+    scope: u64,
+    in url: W,
+) {
+    let text = named(inout t.data, in url.word());
+    if let Option::Some(s) = t.data.scopes.try_get(scope) {
+        let mut changed = s;
+        changed.schema_url = text;
+        let _ = t.data.scopes.try_set(scope, changed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spans.
+
+fn span_name(schema: SpanSchema) -> Str {
+    match schema {
+        SpanSchema::Request => "vesper.request",
+        SpanSchema::StorageAppend => "vesper.storage_append",
+        SpanSchema::Background => "vesper.background",
+    }
+}
+
+// The status message of a record's error status.
+fn error_message(status: u8) -> Str {
+    if status == RECORD_INVALID_INPUT {
+        "invalid_input"
+    } else if status == RECORD_STORAGE {
+        "storage"
+    } else if status == RECORD_TIMEOUT {
+        "timeout"
+    } else {
+        "cancelled"
+    }
+}
+
+// OTLP `Span.SpanKind`.
+enum KindCode: u64 {
+    Unspecified = 0,
+    Internal = 1,
+    Server = 2,
+    Client = 3,
+    Producer = 4,
+    Consumer = 5,
+}
+
+fn kind_code(kind: SpanKind) -> u64 {
+    match kind {
+        SpanKind::KindUnspecified => KindCode::Unspecified,
+        SpanKind::KindInternal => KindCode::Internal,
+        SpanKind::KindServer => KindCode::Server,
+        SpanKind::KindClient => KindCode::Client,
+        SpanKind::KindProducer => KindCode::Producer,
+        SpanKind::KindConsumer => KindCode::Consumer,
+    }
+}
+
+pub fn span_kind(code: i32) -> Option[SpanKind] {
+    if code < 0 {
+        return Option::None;
+    }
+    match wrapping_u64(code) {
+        KindCode::Unspecified => Option::Some(SpanKind::KindUnspecified),
+        KindCode::Internal => Option::Some(SpanKind::KindInternal),
+        KindCode::Server => Option::Some(SpanKind::KindServer),
+        KindCode::Client => Option::Some(SpanKind::KindClient),
+        KindCode::Producer => Option::Some(SpanKind::KindProducer),
+        KindCode::Consumer => Option::Some(SpanKind::KindConsumer),
+        _ => Option::None,
+    }
+}
+
+// Adds the span of a completed record, with its attributes and the reserved
+// attribute of the record's count or redaction marker.
+pub fn add_span(
+    inout t.{
+        data.attributes,
+        data.events,
+        data.links,
+        data.nodes,
+        data.spans,
+        data.text
+    }: Telemetry,
+    resource: u64,
+    scope: u64,
+    row: SpanRow,
+    kind: SpanKind,
+    in attributes: Attributes,
+) eff [Fail[AttributeError]] {
+    let group = commit_span(inout t.data, in attributes, row.attribute, row.attribute_value);
+    let context = row.context;
+    let trace_id = identifier(inout t.data, context.trace_hi, context.trace_lo, TRACE_ID_BYTES);
+    let span_id = identifier(inout t.data, 0, context.span_id, SPAN_ID_BYTES);
+    let parent = if row.parent_span_id == 0 {
+        no_text()
+    } else {
+        identifier(inout t.data, 0, row.parent_span_id, SPAN_ID_BYTES)
+    };
+    let name = named(inout t.data, in span_name(row.schema));
+    let message = if row.status == RECORD_OK {
+        no_text()
+    } else {
+        named(inout t.data, in error_message(row.status))
+    };
+    let events = Group { first: t.data.events.len(), count: 0 };
+    let links = Group { first: t.data.links.len(), count: 0 };
+    t.data.spans.push(
+        SpanColumns {
+            trace_id,
+            span_id,
+            parent_span_id: parent,
+            start_unix_ns: row.start_unix_ns,
+            duration_ns: row.duration_ns,
+            flags: Option::Some(widen_u64(context.trace_flags)),
+            name,
+            status_code: Option::Some(
+                if row.status == RECORD_OK {
+                    STATUS_OK_CODE
+                } else {
+                    STATUS_ERROR_CODE
+                },
+            ),
+            status_message: message,
+            attributes: group,
+            resource,
+            scope,
+            kind: Option::Some(kind_code(kind)),
+            trace_state: no_text(),
+            dropped_attributes: 0,
+            dropped_events: 0,
+            dropped_links: 0,
+            events,
+            links,
+        },
+    );
+}
+
+fn last_span(in t: Telemetry) -> Option[SpanColumns] {
+    if t.data.spans.is_empty() {
+        return Option::None;
+    }
+    t.data.spans.try_get(t.data.spans.len() -% 1)
+}
+
+fn put_span(inout t.{data.spans}: Telemetry, span: SpanColumns) {
+    let _ = t.data.spans.try_set(t.data.spans.len() -% 1, span);
+}
+
+// The counts of what the producer dropped from the last span.
+pub fn set_span_dropped(inout t: Telemetry, attributes: u32, events: u32, links: u32) -> bool {
+    match last_span(in t) {
+        Option::Some(s) => {
+            let mut span = s;
+            span.dropped_attributes = widen_u64(attributes);
+            span.dropped_events = widen_u64(events);
+            span.dropped_links = widen_u64(links);
+            put_span(inout t, span);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+const TRACESTATE_OK: u64 = 0;
+const TRACESTATE_TOO_LONG: u64 = 1;
+const TRACESTATE_TOO_MANY: u64 = 2;
+const TRACESTATE_EMPTY: u64 = 3;
+const TRACESTATE_BAD_KEY: u64 = 4;
+const TRACESTATE_BAD_VALUE: u64 = 5;
+
+// A W3C `tracestate` received from a peer, validated and stored without the
+// optional white space around its commas.
+fn trace_state(inout d.{text}: Decoded, in raw: Slice[u8]) -> Text eff [Fail[TraceStateError]] {
+    let mut stripped = ChunkSeq::new[u8]();
+    stripped.resize(raw.len(), 0);
+    let mut len: u64 = 0;
+    let code = parse_tracestate(in raw, inout stripped.as_slice_mut(), inout len);
+    if code == TRACESTATE_TOO_LONG {
+        Fail::raise(TraceStateError::StateTooLong);
+    }
+    if code == TRACESTATE_TOO_MANY {
+        Fail::raise(TraceStateError::TooManyMembers);
+    }
+    if code == TRACESTATE_EMPTY {
+        Fail::raise(TraceStateError::EmptyMember);
+    }
+    if code == TRACESTATE_BAD_KEY {
+        Fail::raise(TraceStateError::BadKey);
+    }
+    if code == TRACESTATE_BAD_VALUE {
+        Fail::raise(TraceStateError::BadValue);
+    }
+    if code != TRACESTATE_OK {
+        Fail::raise(TraceStateError::DuplicateMember);
+    }
+    stored(inout d, in stripped.as_slice()[0..len])
+}
+
+pub fn set_span_trace_state(inout t: Telemetry, in raw: Slice[u8]) -> bool
+    eff [Fail[TraceStateError]] {
+    match last_span(in t) {
+        Option::Some(s) => {
+            let mut span = s;
+            span.trace_state = trace_state(inout t.data, in raw);
+            put_span(inout t, span);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Adds an event to the last span.
+pub fn add_event[W: Vocabulary](
+    inout t: Telemetry,
+    in name: W,
+    time_unix_ns: u64,
+    in attributes: Attributes,
+    dropped: u32,
+) -> bool {
+    match last_span(in t) {
+        Option::Some(s) => {
+            let mut span = s;
+            let group = commit(inout t.data, in attributes);
+            let text = named(inout t.data, in name.word());
+            t.data.events.push(
+                Event {
+                    name: text,
+                    time_unix_ns: Option::Some(time_unix_ns),
+                    attributes: group,
+                    dropped_attributes: widen_u64(dropped),
+                },
+            );
+            span.events.count = span.events.count +% 1;
+            put_span(inout t, span);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Adds a link from the last span to another span. `flags` are the W3C trace
+// flags with the OTLP context bits.
+pub fn add_link(
+    inout t: Telemetry,
+    trace_hi: u64,
+    trace_lo: u64,
+    span_id: u64,
+    flags: Option[u32],
+    in attributes: Attributes,
+    dropped: u32,
+) -> bool {
+    match last_span(in t) {
+        Option::Some(s) => {
+            let mut span = s;
+            let group = commit(inout t.data, in attributes);
+            let trace = identifier(inout t.data, trace_hi, trace_lo, TRACE_ID_BYTES);
+            let id = identifier(inout t.data, 0, span_id, SPAN_ID_BYTES);
+            let bits = match flags {
+                Option::Some(f) => Option::Some(widen_u64(f)),
+                Option::None => Option::None,
+            };
+            t.data.links.push(
+                Link {
+                    trace_id: trace,
+                    span_id: id,
+                    trace_state: no_text(),
+                    flags: bits,
+                    attributes: group,
+                    dropped_attributes: widen_u64(dropped),
+                },
+            );
+            span.links.count = span.links.count +% 1;
+            put_span(inout t, span);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The trace state of the last span's last link.
+pub fn set_link_trace_state(inout t: Telemetry, in raw: Slice[u8]) -> bool
+    eff [Fail[TraceStateError]] {
+    let linked = match last_span(in t) {
+        Option::Some(s) => s.links.count != 0,
+        Option::None => false,
+    };
+    if !linked {
+        return false;
+    }
+    let at = t.data.links.len() -% 1;
+    match t.data.links.try_get(at) {
+        Option::Some(l) => {
+            let mut link = l;
+            link.trace_state = trace_state(inout t.data, in raw);
+            let _ = t.data.links.try_set(at, link);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Log records. The setters change the last record.
+
+pub fn add_log(inout t.{data.logs}: Telemetry, resource: u64, scope: u64) {
+    t.data.logs.push(
+        Log {
+            resource,
+            scope,
+            time_unix_ns: Option::None,
+            observed_time_unix_ns: Option::None,
+            trace_id: no_text(),
+            span_id: no_text(),
+            severity_number: Option::Some(0),
+            severity_text: no_text(),
+            body: Option::None,
+            attributes: no_group(),
+            dropped_attributes: 0,
+            flags: Option::None,
+            event_name: no_text(),
+        },
+    );
+}
+
+fn last_log(in t: Telemetry) -> Option[Log] {
+    if t.data.logs.is_empty() {
+        return Option::None;
+    }
+    t.data.logs.try_get(t.data.logs.len() -% 1)
+}
+
+fn put_log(inout t.{data.logs}: Telemetry, log: Log) -> bool {
+    t.data.logs.try_set(t.data.logs.len() -% 1, log)
+}
+
+pub fn set_log_times(inout t: Telemetry, time: Option[u64], observed: Option[u64]) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.time_unix_ns = time;
+            log.observed_time_unix_ns = observed;
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_trace(inout t: Telemetry, trace_hi: u64, trace_lo: u64) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.trace_id = identifier(inout t.data, trace_hi, trace_lo, TRACE_ID_BYTES);
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_span(inout t: Telemetry, span_id: u64) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.span_id = identifier(inout t.data, 0, span_id, SPAN_ID_BYTES);
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+// An OTLP severity number: 0 unspecified, 1 to 24 TRACE to FATAL4.
+pub fn set_log_severity(inout t: Telemetry, number: u8) -> bool {
+    if number > MAX_SEVERITY {
+        return false;
+    }
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.severity_number = Option::Some(widen_u64(number));
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_severity_text[W: Vocabulary](inout t: Telemetry, in text: W) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.severity_text = named(inout t.data, in text.word());
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_event_name[W: Vocabulary](inout t: Telemetry, in name: W) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.event_name = named(inout t.data, in name.word());
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_body(inout t: Telemetry, in body: Value) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.body = Option::Some(commit_value(inout t.data, in body));
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+pub fn set_log_attributes(inout t: Telemetry, in attributes: Attributes, dropped: u32) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.attributes = commit(inout t.data, in attributes);
+            log.dropped_attributes = widen_u64(dropped);
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+// The W3C trace flags of the associated span.
+pub fn set_log_flags(inout t: Telemetry, flags: u32) -> bool {
+    match last_log(in t) {
+        Option::Some(l) => {
+            let mut log = l;
+            log.flags = nonzero(flags);
+            put_log(inout t, log)
+        },
+        Option::None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metrics. A point joins the last point's metric row when the two have the
+// same resource, scope, name, unit, description, kind, temporality and
+// monotonicity.
+
+fn same_bytes(in d: Decoded, left: Text, right: Text) -> bool {
+    if left.len != right.len {
+        return false;
+    }
+    if left.len == no_text().len {
+        return true;
+    }
+    d.text.as_slice()[left.start..left.start +% left.len]
+        .eq(in d.text.as_slice()[right.start..right.start +% right.len])
+}
+
+fn same_word(left: Option[u64], right: Option[u64]) -> bool {
+    match left {
+        Option::Some(a) => match right {
+            Option::Some(b) => a == b,
+            Option::None => false,
+        },
+        Option::None => right.is_none(),
+    }
+}
+
+fn metric(
+    inout t.{data, last_point, metric, metric_type, monotonic, rows}: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: Str,
+    in unit: Str,
+    in description: Str,
+    metric_type: u64,
+    temporality: Option[u64],
+    monotonic: Option[u64],
+) -> Metric {
+    let next = Metric {
+        row: t.rows,
+        name: named(inout t.data, in name),
+        unit: named(inout t.data, in unit),
+        description: named(inout t.data, in description),
+        temporality,
+        resource,
+        scope,
+    };
+    let last = t.metric;
+    let joins = t.last_point != NO_POINT
+        && t.metric_type == metric_type
+        && last.resource == resource
+        && last.scope == scope
+        && same_word(last.temporality, temporality)
+        && same_word(t.monotonic, monotonic)
+        && same_bytes(in t.data, last.name, next.name)
+        && same_bytes(in t.data, last.unit, next.unit)
+        && same_bytes(in t.data, last.description, next.description);
+    if joins {
+        return last;
+    }
+    t.metric = next;
+    t.metric_type = metric_type;
+    t.monotonic = monotonic;
+    t.rows = t.rows +% 1;
+    next
+}
+
+// OTLP `AggregationTemporality`.
+enum TemporalityCode: u64 {
+    Delta = 1,
+    Cumulative = 2,
+}
+
+fn temporality_code(temporality: Temporality) -> u64 {
+    match temporality {
+        Temporality::DeltaTemporality => TemporalityCode::Delta,
+        Temporality::CumulativeTemporality => TemporalityCode::Cumulative,
+    }
+}
+
+pub fn temporality_of(code: i32) -> Option[Temporality] {
+    if code < 0 {
+        return Option::None;
+    }
+    match wrapping_u64(code) {
+        TemporalityCode::Delta => Option::Some(Temporality::DeltaTemporality),
+        TemporalityCode::Cumulative => Option::Some(Temporality::CumulativeTemporality),
+        _ => Option::None,
+    }
+}
+
+fn number_value(value: Measure) -> (u64, u64) {
+    match value {
+        Measure::Whole { whole } => (NUMBER_INT, wrapping_u64(whole)),
+        Measure::Real { real } => (NUMBER_DOUBLE, to_bits_f64(real)),
+    }
+}
+
+fn push_number(
+    inout t.{data.exemplars, data.numbers, last_point}: Telemetry,
+    row: Metric,
+    metric_type: u64,
+    monotonic: Option[u64],
+    start: Option[u64],
+    time: u64,
+    value: Measure,
+) {
+    let (value_kind, bits) = number_value(value);
+    let exemplars = Group { first: t.data.exemplars.len(), count: 0 };
+    t.data.numbers.push(
+        Number {
+            metric: row,
+            metric_type,
+            monotonic,
+            start_unix_ns: start,
+            time_unix_ns: time,
+            value_kind,
+            value: bits,
+            flags: Option::None,
+            attributes: no_group(),
+            exemplars,
+        },
+    );
+    t.last_point = NUMBER_POINT;
+}
+
+pub fn add_gauge[N: Vocabulary, U: Vocabulary, D: Vocabulary](
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: N,
+    in unit: U,
+    in description: D,
+    time_unix_ns: u64,
+    value: Measure,
+) {
+    let row = metric(
+        inout t,
+        resource,
+        scope,
+        in name.word(),
+        in unit.word(),
+        in description.word(),
+        METRIC_GAUGE,
+        Option::None,
+        Option::None,
+    );
+    push_number(inout t, row, METRIC_GAUGE, Option::None, Option::None, time_unix_ns, value);
+}
+
+pub fn add_sum[N: Vocabulary, U: Vocabulary, D: Vocabulary](
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: N,
+    in unit: U,
+    in description: D,
+    monotonic: bool,
+    temporality: Temporality,
+    start_unix_ns: u64,
+    time_unix_ns: u64,
+    value: Measure,
+) {
+    let flag: Option[u64] = Option::Some(if monotonic { 1 } else { 0 });
+    let row = metric(
+        inout t,
+        resource,
+        scope,
+        in name.word(),
+        in unit.word(),
+        in description.word(),
+        METRIC_SUM,
+        Option::Some(temporality_code(temporality)),
+        flag,
+    );
+    push_number(inout t, row, METRIC_SUM, flag, Option::Some(start_unix_ns), time_unix_ns, value);
+}
+
+// The start of the last number point, which a gauge has none of by default.
+pub fn set_number_start(inout t.{data.numbers, last_point}: Telemetry, start_unix_ns: u64) -> bool {
+    if t.last_point != NUMBER_POINT {
+        return false;
+    }
+    let at = t.data.numbers.len() -% 1;
+    match t.data.numbers.try_get(at) {
+        Option::Some(p) => {
+            let mut point = p;
+            point.start_unix_ns = Option::Some(start_unix_ns);
+            t.data.numbers.try_set(at, point)
+        },
+        Option::None => false,
+    }
+}
+
+// The nearest double to the 128-bit value (`hi`, `lo`), ties to even.
+fn double_of(hi: u64, lo: u64) -> u64 {
+    if hi == 0 {
+        return to_bits_f64(nearest_f64(lo));
+    }
+    // Keep the top 64 bits, with a sticky bit for what is left out.
+    let mut shift: u64 = 0;
+    let mut high = hi;
+    while high != 0 {
+        high = high >> 1;
+        shift = shift +% 1;
+    }
+    let kept = if shift == WORD_BITS {
+        hi
+    } else {
+        wrapping_shl_u64(hi, wrapping_u32(WORD_BITS -% shift))
+            | wrapping_shr_u64(lo, wrapping_u32(shift))
+    };
+    let dropped = if shift == WORD_BITS {
+        lo
+    } else {
+        wrapping_shl_u64(lo, wrapping_u32(WORD_BITS -% shift))
+    };
+    let sticky: u64 = if dropped == 0 { 0 } else { 1 };
+    let scale = wrapping_shl_u64(
+        DOUBLE_EXPONENT_BIAS +% shift,
+        wrapping_u32(DOUBLE_FRACTION_BITS),
+    );
+    to_bits_f64(nearest_f64(kept | sticky) * from_bits_f64(scale))
+}
+
+// The greatest value of a histogram bin.
+fn upper_bound(bin: u64) -> u64 {
+    let found: Result[u64, ArithOverflow] = handle Fail[ArithOverflow] in {
+        match bin_range(wrapping_usize(bin)) {
+            Option::Some(r) => r.upper,
+            Option::None => 0,
+        }
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match found {
+        Result::Ok(upper) => upper,
+        Result::Err(_) => 0,
+    }
+}
+
+fn lower_bound(bin: u64) -> u64 {
+    let found: Result[u64, ArithOverflow] = handle Fail[ArithOverflow] in {
+        match bin_range(wrapping_usize(bin)) {
+            Option::Some(r) => r.lower,
+            Option::None => 0,
+        }
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match found {
+        Result::Ok(lower) => lower,
+        Result::Err(_) => 0,
+    }
+}
+
+// Adds a cumulative histogram point: the counts up to the last nonzero bin,
+// with each bin's greatest value as its bound.
+pub fn add_histogram[N: Vocabulary, U: Vocabulary](
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: N,
+    in unit: U,
+    start_unix_ns: u64,
+    time_unix_ns: u64,
+    in stats: HistogramStats,
+) {
+    let row = metric(
+        inout t,
+        resource,
+        scope,
+        in name.word(),
+        in unit.word(),
+        in "",
+        METRIC_HISTOGRAM,
+        Option::Some(temporality_code(Temporality::CumulativeTemporality)),
+        Option::None,
+    );
+    let mut used: u64 = 1;
+    for i in 0..HISTOGRAM_BINS {
+        if histogram_count(in stats, wrapping_usize(i)).unwrap_or(0) != 0 {
+            used = i +% 1;
+        }
+    }
+    let counts = Group { first: t.data.words.len(), count: used };
+    for i in 0..used {
+        t.data.words.push(histogram_count(in stats, wrapping_usize(i)).unwrap_or(0));
+    }
+    let bounds = Group { first: t.data.words.len(), count: used -% 1 };
+    for i in 0..(used -% 1) {
+        t.data.words.push(to_bits_f64(nearest_f64(upper_bound(i))));
+    }
+    let empty = stats.total_count == 0;
+    let least: Option[u64] = if empty {
+        Option::None
+    } else {
+        Option::Some(to_bits_f64(nearest_f64(stats.min)))
+    };
+    let most: Option[u64] = if empty {
+        Option::None
+    } else {
+        Option::Some(to_bits_f64(nearest_f64(stats.max)))
+    };
+    let exemplars = Group { first: t.data.exemplars.len(), count: 0 };
+    t.data.histograms.push(
+        Histogram {
+            metric: row,
+            start_unix_ns: Option::Some(start_unix_ns),
+            time_unix_ns,
+            count: Option::Some(stats.total_count),
+            bucket_counts: counts,
+            explicit_bounds: bounds,
+            sum: Option::Some(double_of(stats.sum_hi, stats.sum_lo)),
+            min: least,
+            max: most,
+            flags: Option::None,
+            attributes: no_group(),
+            exemplars,
+        },
+    );
+    t.last_point = HISTOGRAM_POINT;
+}
+
+fn signed_word(value: i32) -> u64 {
+    wrapping_u64(widen_i64(value))
+}
+
+fn double_bits(value: Option[f64]) -> Option[u64] {
+    match value {
+        Option::Some(v) => Option::Some(to_bits_f64(v)),
+        Option::None => Option::None,
+    }
+}
+
+fn counts_group(inout t.{data.words}: Telemetry, in counts: ChunkSeq[u64]) -> Group {
+    let group = Group { first: t.data.words.len(), count: counts.len() };
+    t.data.words.extend(in counts.as_slice());
+    group
+}
+
+fn push_exponential(
+    inout t.{data.exemplars, data.exp_histograms, data.words, last_point}: Telemetry,
+    row: Metric,
+    start: Option[u64],
+    time: u64,
+    in p: ExpPoint,
+) {
+    let positive = Buckets {
+        offset: signed_word(p.positive_offset),
+        counts: counts_group(inout t, in p.positive),
+    };
+    let negative = Buckets {
+        offset: signed_word(p.negative_offset),
+        counts: counts_group(inout t, in p.negative),
+    };
+    let exemplars = Group { first: t.data.exemplars.len(), count: 0 };
+    t.data.exp_histograms.push(
+        ExpHistogram {
+            metric: row,
+            start_unix_ns: start,
+            time_unix_ns: time,
+            count: p.count,
+            sum: double_bits(p.sum),
+            scale: signed_word(p.scale),
+            zero_count: p.zero_count,
+            zero_threshold: to_bits_f64(p.zero_threshold),
+            positive,
+            negative,
+            min: double_bits(p.min),
+            max: double_bits(p.max),
+            flags: nonzero(p.flags),
+            attributes: no_group(),
+            exemplars,
+        },
+    );
+    t.last_point = EXPONENTIAL_POINT;
+}
+
+pub fn add_exp_histogram[N: Vocabulary, U: Vocabulary, D: Vocabulary](
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: N,
+    in unit: U,
+    in description: D,
+    temporality: Temporality,
+    start_unix_ns: Option[u64],
+    time_unix_ns: u64,
+    in point: ExpPoint,
+) {
+    let row = metric(
+        inout t,
+        resource,
+        scope,
+        in name.word(),
+        in unit.word(),
+        in description.word(),
+        METRIC_EXP_HISTOGRAM,
+        Option::Some(temporality_code(temporality)),
+        Option::None,
+    );
+    push_exponential(inout t, row, start_unix_ns, time_unix_ns, in point);
+}
+
+fn exp_count(in st: ExpState, i: usize) -> u64 {
+    if i < EXPONENTIAL_BUCKETS {
+        st.counts[i]
+    } else {
+        0
+    }
+}
+
+// The cumulative point of a Beacon exponential histogram. The sum, minimum
+// and maximum are the nearest doubles.
+pub fn add_exp_from[N: Vocabulary, U: Vocabulary](
+    inout t: Telemetry,
+    resource: u64,
+    scope: u64,
+    in name: N,
+    in unit: U,
+    start_unix_ns: u64,
+    time_unix_ns: u64,
+    in st: ExpState,
+) {
+    let mut positive = ChunkSeq::new[u64]();
+    for i in 0..st.len {
+        positive.push(exp_count(in st, i));
+    }
+    let empty = st.total_count == 0;
+    let least: Option[f64] = if empty {
+        Option::None
+    } else {
+        Option::Some(nearest_f64(st.min))
+    };
+    let most: Option[f64] = if empty {
+        Option::None
+    } else {
+        Option::Some(nearest_f64(st.max))
+    };
+    let point = ExpPoint {
+        count: st.total_count,
+        sum: Option::Some(from_bits_f64(double_of(st.sum_hi, st.sum_lo))),
+        scale: st.scale,
+        zero_count: st.zero_count,
+        zero_threshold: 0.0,
+        positive_offset: st.offset,
+        positive,
+        negative_offset: 0,
+        negative: ChunkSeq::new[u64](),
+        min: least,
+        max: most,
+        flags: 0,
+    };
+    let row = metric(
+        inout t,
+        resource,
+        scope,
+        in name.word(),
+        in unit.word(),
+        in "",
+        METRIC_EXP_HISTOGRAM,
+        Option::Some(temporality_code(Temporality::CumulativeTemporality)),
+        Option::None,
+    );
+    push_exponential(inout t, row, Option::Some(start_unix_ns), time_unix_ns, in point);
+}
+
+// The OTLP data point flags of the last number or exponential histogram point.
+pub fn set_point_flags(
+    inout t.{data.exp_histograms, data.numbers, last_point}: Telemetry,
+    flags: u32,
+) -> bool {
+    if t.last_point == NUMBER_POINT {
+        let at = t.data.numbers.len() -% 1;
+        match t.data.numbers.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.flags = nonzero(flags);
+                t.data.numbers.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else if t.last_point == EXPONENTIAL_POINT {
+        let at = t.data.exp_histograms.len() -% 1;
+        match t.data.exp_histograms.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.flags = nonzero(flags);
+                t.data.exp_histograms.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else {
+        false
+    }
+}
+
+// The attributes of the last point.
+pub fn set_point_attributes(
+    inout t.{
+        data.attributes,
+        data.exp_histograms,
+        data.histograms,
+        data.nodes,
+        data.numbers,
+        data.text,
+        last_point
+    }: Telemetry,
+    in attributes: Attributes,
+) -> bool {
+    if t.last_point == NO_POINT {
+        return false;
+    }
+    let group = commit(inout t.data, in attributes);
+    if t.last_point == NUMBER_POINT {
+        let at = t.data.numbers.len() -% 1;
+        match t.data.numbers.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.attributes = group;
+                t.data.numbers.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else if t.last_point == HISTOGRAM_POINT {
+        let at = t.data.histograms.len() -% 1;
+        match t.data.histograms.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.attributes = group;
+                t.data.histograms.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else {
+        let at = t.data.exp_histograms.len() -% 1;
+        match t.data.exp_histograms.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.attributes = group;
+                t.data.exp_histograms.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    }
+}
+
+fn joined(group: Group) -> Group {
+    Group { first: group.first, count: group.count +% 1 }
+}
+
+// Counts one more exemplar on the last point.
+fn count_exemplar(
+    inout t.{data.exp_histograms, data.histograms, data.numbers, last_point}: Telemetry
+) -> bool {
+    if t.last_point == NUMBER_POINT {
+        let at = t.data.numbers.len() -% 1;
+        match t.data.numbers.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.exemplars = joined(point.exemplars);
+                t.data.numbers.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else if t.last_point == HISTOGRAM_POINT {
+        let at = t.data.histograms.len() -% 1;
+        match t.data.histograms.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.exemplars = joined(point.exemplars);
+                t.data.histograms.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else if t.last_point == EXPONENTIAL_POINT {
+        let at = t.data.exp_histograms.len() -% 1;
+        match t.data.exp_histograms.try_get(at) {
+            Option::Some(p) => {
+                let mut point = p;
+                point.exemplars = joined(point.exemplars);
+                t.data.exp_histograms.try_set(at, point)
+            },
+            Option::None => false,
+        }
+    } else {
+        false
+    }
+}
+
+// Adds an exemplar to the last point. `trace` is the trace id as two words.
+pub fn add_exemplar(
+    inout t.{
+        data.attributes,
+        data.exemplars,
+        data.exp_histograms,
+        data.histograms,
+        data.nodes,
+        data.numbers,
+        data.text,
+        last_point
+    }: Telemetry,
+    time_unix_ns: u64,
+    value: Measure,
+    span_id: Option[u64],
+    trace: Option[(u64, u64)],
+    in attributes: Attributes,
+) -> bool {
+    if !count_exemplar(inout t) {
+        return false;
+    }
+    let group = commit(inout t.data, in attributes);
+    let span = match span_id {
+        Option::Some(id) => identifier(inout t.data, 0, id, SPAN_ID_BYTES),
+        Option::None => no_text(),
+    };
+    let trace_text = match trace {
+        Option::Some(words) => {
+            let (hi, lo) = words;
+            identifier(inout t.data, hi, lo, TRACE_ID_BYTES)
+        },
+        Option::None => no_text(),
+    };
+    let (value_kind, bits) = number_value(value);
+    t.data.exemplars.push(
+        Exemplar {
+            time_unix_ns,
+            double: value_kind == NUMBER_DOUBLE,
+            value: bits,
+            span_id: span,
+            trace_id: trace_text,
+            filtered_attributes: group,
+        },
+    );
+    true
+}
+
+// One exemplar on the last point for each bin of `stats` that holds a span
+// id. Its value is the bin's least value, within 12.5% of the one recorded.
+pub fn add_bin_exemplars(
+    inout t.{
+        data.attributes,
+        data.exemplars,
+        data.exp_histograms,
+        data.histograms,
+        data.nodes,
+        data.numbers,
+        data.text,
+        last_point
+    }: Telemetry,
+    in stats: HistogramStats,
+    time_unix_ns: u64,
+    trace: Option[(u64, u64)],
+) -> bool {
+    if t.last_point == NO_POINT {
+        return false;
+    }
+    let none = self::value::attributes();
+    for i in 0..HISTOGRAM_BINS {
+        match histogram_exemplar(in stats, wrapping_usize(i)) {
+            Option::Some(span) => {
+                let lower = lower_bound(i);
+                let value = if lower <= MAX_SIGNED {
+                    Measure::Whole { whole: wrapping_i64(lower) }
+                } else {
+                    Measure::Real { real: nearest_f64(lower) }
+                };
+                let _ = add_exemplar(
+                    inout t,
+                    time_unix_ns,
+                    value,
+                    Option::Some(span),
+                    trace,
+                    in none,
+                );
+            },
+            Option::None => (),
+        }
+    }
+    true
+}

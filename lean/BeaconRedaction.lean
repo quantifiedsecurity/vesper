@@ -32,20 +32,21 @@ stream, with what is proved about each:
   attribute lists export identically. `exported_texts_public`: every text
   token of an exported value is a map key, a public leaf or the marker.
 
-These are theorems about these models only, not about the Rust crate
-`crates/vesper-beacon-arrow`: the model abstracts span fields to a `Nat`,
-attribute values and byte strings to `String`, numeric leaves to `Int`, CBOR
-to the `Tok` sequence, Arrow IPC framing to `Msg` and the HMAC to `fp`.
-Its tests check the same properties at run time on real encoded bytes, and
-`tests/lean_model.rs` compares `exportAttr` under `redact` with the Rust
-exporter through `lean/BeaconRedaction/Fixture.lean`.
+These are theorems about these models only, not about the Vesper packages
+under `packages/vesper-beacon-arrow`: the model abstracts span fields to a
+`Nat`, attribute values and byte strings to `String`, numeric leaves to `Int`,
+CBOR to the `Tok` sequence, Arrow IPC framing to `Msg` and the HMAC to `fp`.
+`tests/executable/beacon-redaction` checks redaction at run time on real
+encoded bytes and compares the Vesper exporter with what `exportAttr` emits
+under `redact`, recorded through `lean/BeaconRedaction/Fixture.lean`;
+`aspect ci check-beacon-lean-model` checks the recording against the model.
 -/
 
 namespace Vesper.BeaconRedaction
 
 def modelId : String := "vesper.beacon.redaction-model/1"
 def modelClaim : String :=
-  "attribute redaction and dictionary export stream models; not a proof about the Rust implementation"
+  "attribute redaction and dictionary export stream models; not a proof about the Vesper implementation"
 
 def marker : String := "[REDACTED]"
 

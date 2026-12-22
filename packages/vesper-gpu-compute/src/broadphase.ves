@@ -1,0 +1,301 @@
+// The Kinetic broadphase (design §36.3) as compute kernels: sort and sweep on
+// the device, giving exactly the pair set of an exhaustive pairwise
+// comparison of the boxes.
+//
+// The device sorts boxes by minimum x with a bitonic network over
+// `(key, index)` (a strict total order, so the sorted sequence is unique),
+// counts each box's overlaps with the boxes after it in that order, takes an
+// exclusive prefix sum of the counts and writes every pair at its offset. The
+// output order is therefore a function of the input alone, and every
+// comparison is an integer comparison of order-preserving encodings of the
+// f32 bounds, so there is no floating-point arithmetic on the device.
+// `overlapping_pairs` returns the pairs sorted ascending.
+use self::errors::{
+    LIMIT_BROADPHASE_CAPACITY,
+    LIMIT_BROADPHASE_PAIRS,
+    SHAPE_MORE_KEYS,
+    limit_error,
+    raise_gpu,
+    shape_error,
+};
+use self::gpu::{BroadphaseBuffers, BroadphaseKernels, BufferId, Gpu};
+use self::kernels::broadphase_kernels;
+use self::runtime::{GpuErr, bp_check, order_key};
+
+// The most boxes one broadphase accepts. With 65,536 boxes the pair count
+// stays below 2^31, so `u32` counts and offsets cannot overflow.
+pub const MAX_PRIMITIVES: u64 = 65536;
+// The largest pair capacity: 2^24 pairs, 128 MiB of output.
+pub const MAX_PAIRS: u64 = 16777216;
+// `f32` bounds per box: min xyz, then max xyz.
+const BOX_WORDS: u64 = 6;
+// Index words per pair of the output.
+const PAIR_WORDS: u64 = 2;
+const WORD_SIZE: u64 = 4;
+// The sorted sequence is one word of keys and one of indices per box.
+const PAIR_SHIFT: u64 = 32;
+const LOW_HALF: u64 = 4294967295;
+
+// An axis-aligned box with inclusive bounds.
+pub copy struct Aabb {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+}
+
+// Two indices: an overlapping pair `a < b` of boxes, or a `(key, index)` of
+// the device's sorted sequence.
+pub copy struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+pub copy enum InputError {
+    // The box at this index has a non-finite or inverted bound.
+    InvalidBox(u64),
+    // This many boxes exceed the capacity.
+    BoxesOverCapacity(u64),
+    // There are more overlapping pairs than this output capacity.
+    PairOverflow(u64),
+}
+
+// Device buffers and kernels for up to `capacity` boxes and `max_pairs`
+// overlapping pairs.
+pub struct GpuBroadphase {
+    kernels: BroadphaseKernels,
+    buffers: BroadphaseBuffers,
+    capacity: u64,
+    max_pairs: u64,
+    // The last successful call's pairs in the order the device wrote them.
+    last: ChunkSeq[Pair],
+}
+
+impl GpuBroadphase {
+    pub fn capacity(in self) -> u64 {
+        self.capacity
+    }
+
+    // How many pairs the last successful call wrote.
+    pub fn device_pairs(in self) -> u64 {
+        self.last.len()
+    }
+
+    // The `i`th pair in the order the device wrote them (sweep order), before
+    // the final sort.
+    pub fn device_pair(in self, i: u64) -> Pair eff [Fail[RuntimeError]] {
+        self.last[i]
+    }
+}
+
+// The order-preserving `u32` encoding of a finite `f32` that the kernels
+// compare, with `-0` encoded as `+0`.
+pub fn box_order_key(v: f32) -> u32 {
+    order_key(to_bits_f32(v))
+}
+
+fn next_power_of_two(n: u64) -> u64 {
+    let mut p: u64 = 1;
+    while p < n {
+        p = p *% 2;
+    }
+    p
+}
+
+fn words_buffer(inout gpu: Gpu, words: u64) -> BufferId
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    gpu.buffer(words * WORD_SIZE)
+}
+
+pub fn new_broadphase(inout gpu: Gpu, capacity: u64, max_pairs: u64) -> GpuBroadphase
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if capacity == 0 || capacity > MAX_PRIMITIVES {
+        raise_gpu(limit_error(LIMIT_BROADPHASE_CAPACITY));
+    }
+    if max_pairs == 0 || max_pairs > MAX_PAIRS {
+        raise_gpu(limit_error(LIMIT_BROADPHASE_PAIRS));
+    }
+    let padded = next_power_of_two(capacity);
+    let kernels = broadphase_kernels(inout gpu);
+    let buffers = BroadphaseBuffers {
+        boxes: words_buffer(inout gpu, capacity * BOX_WORDS),
+        keys: words_buffer(inout gpu, padded),
+        ids: words_buffer(inout gpu, padded),
+        counts: words_buffer(inout gpu, capacity),
+        offsets: words_buffer(inout gpu, capacity + 1),
+        pairs: words_buffer(inout gpu, max_pairs * PAIR_WORDS),
+    };
+    GpuBroadphase { kernels, buffers, capacity, max_pairs, last: ChunkSeq::new[Pair]() }
+}
+
+pub fn free_broadphase(inout gpu: Gpu, sink broadphase: GpuBroadphase)
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    gpu.free_buffer(broadphase.buffers.boxes);
+    gpu.free_buffer(broadphase.buffers.keys);
+    gpu.free_buffer(broadphase.buffers.ids);
+    gpu.free_buffer(broadphase.buffers.counts);
+    gpu.free_buffer(broadphase.buffers.offsets);
+    gpu.free_buffer(broadphase.buffers.pairs);
+    gpu.free_kernel(broadphase.kernels.keys);
+    gpu.free_kernel(broadphase.kernels.sort);
+    gpu.free_kernel(broadphase.kernels.sweep);
+    gpu.free_kernel(broadphase.kernels.scan);
+}
+
+fn push_float(inout words: ChunkSeq[u8], v: f32) {
+    let bits = to_bits_f32(v);
+    words.push(wrapping_u8(widen_u64(bits)));
+    words.push(wrapping_u8(widen_u64(bit_shr(bits, 8))));
+    words.push(wrapping_u8(widen_u64(bit_shr(bits, 16))));
+    words.push(wrapping_u8(widen_u64(bit_shr(bits, 24))));
+}
+
+// The boxes as the little-endian words the kernels read.
+fn box_words(in boxes: Slice[Aabb]) -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut words = ChunkSeq::with_capacity[u8](boxes.len() * BOX_WORDS * WORD_SIZE);
+    for i in 0..boxes.len() {
+        let b = boxes[i];
+        push_float(inout words, b.min_x);
+        push_float(inout words, b.min_y);
+        push_float(inout words, b.min_z);
+        push_float(inout words, b.max_x);
+        push_float(inout words, b.max_y);
+        push_float(inout words, b.max_z);
+    }
+    words
+}
+
+fn input_error(error: InputError) eff [Fail[InputError]] {
+    Fail::raise(error);
+}
+
+fn packed(p: Pair) -> u64 {
+    bit_shl(widen_u64(p.a), PAIR_SHIFT) | widen_u64(p.b)
+}
+
+fn unpacked(word: u64) -> Pair {
+    Pair { a: wrapping_u32(bit_shr(word, PAIR_SHIFT)), b: wrapping_u32(word & LOW_HALF) }
+}
+
+// Restores the max-heap below `at` in `values[0..end]`.
+fn sift_down(inout values: ChunkSeq[u64], at: u64, end: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut root = at;
+    while root * 2 + 1 < end {
+        let mut child = root * 2 + 1;
+        if child + 1 < end && values[child] < values[child + 1] {
+            child = child + 1;
+        }
+        let top = values[root];
+        let next = values[child];
+        if top >= next {
+            break;
+        }
+        values.set(root, next);
+        values.set(child, top);
+        root = child;
+    }
+}
+
+// Heapsort, ascending.
+fn sort_words(inout values: ChunkSeq[u64]) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let n = values.len();
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(inout values, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        let top = values[0];
+        let last = values[end];
+        values.set(0, last);
+        values.set(end, top);
+        sift_down(inout values, 0, end);
+    }
+}
+
+// Every pair `(a, b)`, `a < b`, of boxes that overlap (closed intervals on all
+// three axes), written to `pairs` in ascending order: the set and order of an
+// exhaustive pairwise comparison. A non-finite or inverted box, more boxes
+// than the capacity and more pairs than `max_pairs` are typed errors, and
+// leave `pairs` empty.
+pub fn overlapping_pairs(
+    inout gpu: Gpu,
+    inout broadphase: GpuBroadphase,
+    in boxes: Slice[Aabb],
+    inout pairs: ChunkSeq[Pair],
+)
+    eff [
+        Ffi[Vk],
+        Ffi[LibC],
+        Fail[GpuErr],
+        Fail[InputError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    pairs.resize(0, Pair { a: 0, b: 0 });
+    broadphase.last.resize(0, Pair { a: 0, b: 0 });
+    let n = boxes.len();
+    if n > broadphase.capacity {
+        input_error(InputError::BoxesOverCapacity(n));
+    }
+    let words = box_words(in boxes);
+    let bad = bp_check(in words.as_slice(), n);
+    if bad != 0 {
+        input_error(InputError::InvalidBox(bad - 1));
+    }
+    if n < 2 {
+        return;
+    }
+    let total = gpu.broadphase(
+        broadphase.kernels,
+        broadphase.buffers,
+        in words.as_slice(),
+        n,
+        broadphase.max_pairs,
+    );
+    if total > broadphase.max_pairs {
+        input_error(InputError::PairOverflow(broadphase.max_pairs));
+    }
+    let count = total * PAIR_WORDS;
+    let mut raw = ChunkSeq::with_capacity[u32](count);
+    raw.resize(count, 0);
+    gpu.read_words(broadphase.buffers.pairs, 0, inout raw[0..count]);
+    let mut sorted = ChunkSeq::with_capacity[u64](total);
+    for i in 0..total {
+        let p = Pair { a: raw[i * PAIR_WORDS], b: raw[i * PAIR_WORDS + 1] };
+        broadphase.last.push(p);
+        sorted.push(packed(p));
+    }
+    sort_words(inout sorted);
+    for i in 0..sorted.len() {
+        pairs.push(unpacked(sorted[i]));
+    }
+}
+
+// The sorted `(key, index)` sequence of the last call's first `n` boxes, as
+// computed on the device.
+pub fn sorted_keys(inout gpu: Gpu, in broadphase: GpuBroadphase, n: u64) -> ChunkSeq[Pair]
+    eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if n > broadphase.capacity {
+        raise_gpu(shape_error(SHAPE_MORE_KEYS));
+    }
+    let mut sorted = ChunkSeq::new[Pair]();
+    if n == 0 {
+        return sorted;
+    }
+    let mut keys = ChunkSeq::with_capacity[u32](n);
+    keys.resize(n, 0);
+    let mut ids = ChunkSeq::with_capacity[u32](n);
+    ids.resize(n, 0);
+    gpu.read_words(broadphase.buffers.keys, 0, inout keys[0..n]);
+    gpu.read_words(broadphase.buffers.ids, 0, inout ids[0..n]);
+    for i in 0..n {
+        sorted.push(Pair { a: keys[i], b: ids[i] });
+    }
+    sorted
+}

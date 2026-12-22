@@ -1,0 +1,1132 @@
+// The record batches of one OTAP batch, as cells ready for the IPC writer. The
+// column orders are those of the writer's schemas.
+use @vesper/beacon-arrow::cbor::{
+    MAJOR_ARRAY,
+    MAJOR_BYTES,
+    MAJOR_MAP,
+    MAJOR_NINT,
+    MAJOR_TEXT,
+    MAJOR_UINT,
+    write_bool,
+    write_float,
+    write_header,
+    write_null,
+};
+use @vesper/beacon-arrow-ipc::plan::Payload;
+use @vesper/beacon-arrow-otap::model::{
+    ABSENT,
+    Buckets,
+    Decoded,
+    Group,
+    METRIC_EXP_HISTOGRAM,
+    METRIC_HISTOGRAM,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    Node,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+};
+use @vesper/beacon-arrow::proto::is_utf8;
+use self::points::{EXPONENTIALS, HISTOGRAMS, NUMBERS, Point};
+use self::sheet::{Sheet, sheet};
+
+// Most rows of any one payload: main-record ids are u16.
+pub const MAX_BATCH_ROWS: u64 = 65536;
+const I64_MAX: u64 = 9223372036854775807;
+const SIGN_BIT: u64 = 9223372036854775808;
+const I32_MAX: u64 = 2147483647;
+const MIN_SCALE_MAGNITUDE: u64 = 10;
+const MAX_SCALE: u64 = 20;
+// Buckets per side of one exported exponential histogram point.
+const MAX_EXP_BUCKETS: u64 = 16384;
+const F64_EXPONENT: u64 = 9218868437227405312;
+
+// The attribute `type` column.
+const TYPE_EMPTY: u64 = 0;
+const TYPE_STR: u64 = 1;
+const TYPE_INT: u64 = 2;
+const TYPE_DOUBLE: u64 = 3;
+const TYPE_BOOL: u64 = 4;
+const TYPE_MAP: u64 = 5;
+const TYPE_SLICE: u64 = 6;
+const TYPE_BYTES: u64 = 7;
+
+// Dictionary columns, numbered in the order the schemas hold them.
+const RESOURCE_URL_COLUMN: u64 = 0;
+const SCOPE_NAME_COLUMN: u64 = 1;
+const SCOPE_VERSION_COLUMN: u64 = 2;
+const SCHEMA_URL_COLUMN: u64 = 3;
+const NAME_COLUMN: u64 = 4;
+const DESCRIPTION_COLUMN: u64 = 5;
+const UNIT_COLUMN: u64 = 6;
+const STATUS_MESSAGE_COLUMN: u64 = 7;
+const SEVERITY_TEXT_COLUMN: u64 = 8;
+const BODY_STR_COLUMN: u64 = 9;
+const EVENT_NAME_COLUMN: u64 = 10;
+const SPAN_EVENT_NAME_COLUMN: u64 = 11;
+const KEY_COLUMN: u64 = 12;
+const STR_COLUMN: u64 = 13;
+pub const DICTIONARY_COLUMNS: u64 = 14;
+
+// The column or field an error is about.
+pub copy enum ErrorField {
+    FaultNone,
+    FaultResourceUrl,
+    FaultScopeName,
+    FaultScopeVersion,
+    FaultSchemaUrl,
+    FaultName,
+    FaultDescription,
+    FaultUnit,
+    FaultStatusMessage,
+    FaultSeverityText,
+    FaultBodyText,
+    FaultEventName,
+    FaultSpanEventName,
+    FaultKey,
+    FaultText,
+    FaultSerialized,
+    FaultTime,
+    FaultStartTime,
+    FaultDuration,
+    FaultExemplarTime,
+    FaultScale,
+    FaultBuckets,
+    FaultOffset,
+    FaultCount,
+    FaultThreshold,
+}
+
+// The field that holds the dictionary column `column`.
+pub fn column_field(column: u64) -> ErrorField {
+    if column == RESOURCE_URL_COLUMN {
+        return ErrorField::FaultResourceUrl;
+    }
+    if column == SCOPE_NAME_COLUMN {
+        return ErrorField::FaultScopeName;
+    }
+    if column == SCOPE_VERSION_COLUMN {
+        return ErrorField::FaultScopeVersion;
+    }
+    if column == SCHEMA_URL_COLUMN {
+        return ErrorField::FaultSchemaUrl;
+    }
+    if column == NAME_COLUMN {
+        return ErrorField::FaultName;
+    }
+    if column == DESCRIPTION_COLUMN {
+        return ErrorField::FaultDescription;
+    }
+    if column == UNIT_COLUMN {
+        return ErrorField::FaultUnit;
+    }
+    if column == STATUS_MESSAGE_COLUMN {
+        return ErrorField::FaultStatusMessage;
+    }
+    if column == SEVERITY_TEXT_COLUMN {
+        return ErrorField::FaultSeverityText;
+    }
+    if column == BODY_STR_COLUMN {
+        return ErrorField::FaultBodyText;
+    }
+    if column == EVENT_NAME_COLUMN {
+        return ErrorField::FaultEventName;
+    }
+    if column == SPAN_EVENT_NAME_COLUMN {
+        return ErrorField::FaultSpanEventName;
+    }
+    if column == KEY_COLUMN {
+        return ErrorField::FaultKey;
+    }
+    if column == STR_COLUMN {
+        return ErrorField::FaultText;
+    }
+    ErrorField::FaultNone
+}
+
+// The name of the column or field an error is about, empty for none.
+pub fn field_name(field: ErrorField) -> Str {
+    match field {
+        ErrorField::FaultNone => "",
+        ErrorField::FaultResourceUrl => "resource.schema_url",
+        ErrorField::FaultScopeName => "scope.name",
+        ErrorField::FaultScopeVersion => "scope.version",
+        ErrorField::FaultSchemaUrl => "schema_url",
+        ErrorField::FaultName => "name",
+        ErrorField::FaultDescription => "description",
+        ErrorField::FaultUnit => "unit",
+        ErrorField::FaultStatusMessage => "status_message",
+        ErrorField::FaultSeverityText => "severity_text",
+        ErrorField::FaultBodyText => "body.str",
+        ErrorField::FaultEventName => "event_name",
+        ErrorField::FaultSpanEventName => "span_events.name",
+        ErrorField::FaultKey => "key",
+        ErrorField::FaultText => "str",
+        ErrorField::FaultSerialized => "ser",
+        ErrorField::FaultTime => "time_unix_nano",
+        ErrorField::FaultStartTime => "start_time_unix_nano",
+        ErrorField::FaultDuration => "duration_time_unix_nano",
+        ErrorField::FaultExemplarTime => "exemplar.time_unix_nano",
+        ErrorField::FaultScale => "scale",
+        ErrorField::FaultBuckets => "bucket_counts",
+        ErrorField::FaultOffset => "offset",
+        ErrorField::FaultCount => "count",
+        ErrorField::FaultThreshold => "zero_threshold",
+    }
+}
+
+pub copy enum Reason {
+    Encoded,
+    // More main-record rows than `max_rows`.
+    TooManyRows,
+    TooManyAttributeRows,
+    // Too many events, links, data points or exemplars.
+    TooManyRelatedRows,
+    // One batch alone needs more distinct values than a dictionary holds.
+    DictionaryFull,
+    // An unsigned time does not fit its signed column.
+    ValueRange,
+    BatchIdsSpent,
+    // A data point that OTLP does not allow.
+    PointShape,
+    // An attribute value that has no CBOR form.
+    UnencodableValue,
+    BodyTooLarge,
+    // The IPC writer refused a batch.
+    WriteRefused,
+}
+
+// `payload` is the payload type of a row, size or dictionary error, and `what`
+// the column or field.
+pub copy struct EncodeError {
+    pub reason: Reason,
+    pub payload: u64,
+    pub what: ErrorField,
+}
+
+pub fn no_error() -> EncodeError {
+    EncodeError { reason: Reason::Encoded, payload: 0, what: ErrorField::FaultNone }
+}
+
+pub fn failure(reason: Reason, payload: u64, what: ErrorField) -> EncodeError {
+    EncodeError { reason, payload, what }
+}
+
+// One planned payload. `always` payloads are written even when empty.
+pub struct Plan {
+    pub payload: u64,
+    pub rows: u64,
+    pub always: bool,
+    pub cells: Sheet,
+}
+
+pub struct Plans {
+    pub list: ChunkSeq[Plan],
+    // The first value that does not fit a column.
+    pub fault: EncodeError,
+}
+
+pub fn no_plans() -> Plans {
+    Plans { list: ChunkSeq::new[Plan](), fault: no_error() }
+}
+
+struct Table {
+    cells: Sheet,
+    rows: u64,
+}
+
+fn table() -> Table {
+    Table { cells: sheet(), rows: 0 }
+}
+
+impl Plans {
+    fn fail(inout self.{fault}, error: EncodeError) {
+        if let Reason::Encoded = self.fault.reason {
+            self.fault = error;
+        }
+    }
+
+    fn add(inout self.{list}, payload: u64, always: bool, sink t: Table) {
+        let Table { cells, rows } = t;
+        self.list.push(sink Plan { payload, rows, always, cells });
+    }
+}
+
+// ------------------------------------------------------------------ cells
+
+fn text_cell(inout s.{bytes, lengths, variable}: Sheet, in d: Decoded, value: Text) {
+    if value.len == ABSENT {
+        s.null();
+    } else {
+        s.blob(in d.text.as_slice()[value.start..value.start +% value.len]);
+    }
+}
+
+fn key_cell(
+    inout s.{bytes, keyed, lengths, variable}: Sheet,
+    column: u64,
+    wide: bool,
+    in d: Decoded,
+    value: Text,
+) {
+    if value.len == ABSENT {
+        s.null();
+    } else {
+        s.key(column, wide, in d.text.as_slice()[value.start..value.start +% value.len]);
+    }
+}
+
+fn word_cell(inout s.{bytes, lengths}: Sheet, value: Option[u64]) {
+    match value {
+        Option::Some(v) => s.word(v),
+        Option::None => s.null(),
+    }
+}
+
+fn long_cell(inout s.{bytes, lengths}: Sheet, value: Option[u64]) {
+    match value {
+        Option::Some(v) => s.long(v),
+        Option::None => s.null(),
+    }
+}
+
+fn byte_cell(inout s.{bytes, lengths}: Sheet, value: Option[u64]) {
+    match value {
+        Option::Some(v) => s.byte(v),
+        Option::None => s.null(),
+    }
+}
+
+// Null when zero.
+fn count_cell(inout s.{bytes, lengths}: Sheet, value: u64) {
+    if value == 0 {
+        s.null();
+    } else {
+        s.word(value);
+    }
+}
+
+fn flags_cell(inout s.{bytes, lengths}: Sheet, value: Option[u64]) {
+    count_cell(inout s, value.unwrap_or(0));
+}
+
+fn time_cell(
+    inout s.{bytes, lengths}: Sheet,
+    inout plans.{fault}: Plans,
+    value: u64,
+    what: ErrorField,
+) {
+    if value > I64_MAX {
+        plans.fail(failure(Reason::ValueRange, 0, what));
+    }
+    s.long(value);
+}
+
+fn optional_time_cell(
+    inout s.{bytes, lengths}: Sheet,
+    inout plans.{fault}: Plans,
+    value: Option[u64],
+    what: ErrorField,
+) {
+    match value {
+        Option::Some(v) => time_cell(inout s, inout plans, v, what),
+        Option::None => s.null(),
+    }
+}
+
+fn list_cell(inout s.{bytes, lengths, variable}: Sheet, in d: Decoded, group: Group) {
+    s.list(in d.words.as_slice()[group.first..group.first +% group.count]);
+}
+
+// ------------------------------------------------------------------ values
+
+// A CBOR text or byte string of the value's bytes.
+fn write_string(inout wire: ChunkSeq[u8], major: u8, in d: Decoded, value: Text) -> bool {
+    if value.len == ABSENT {
+        write_header(inout wire, major, 0);
+        return true;
+    }
+    let end = value.start +% value.len;
+    if major == MAJOR_TEXT && !is_utf8(in d.text.as_slice(), value.start, end) {
+        return false;
+    }
+    write_header(inout wire, major, value.len);
+    wire.extend(in d.text.as_slice()[value.start..end]);
+    true
+}
+
+// The CBOR form of the slice or map at `index`, into `wire`. The value's nodes
+// follow it in preorder, the order CBOR writes them in.
+fn serialize(in d: Decoded, index: u64, root: Node, inout wire: ChunkSeq[u8]) -> bool {
+    for i in index..root.end {
+        let node = match d.nodes.try_get(i) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        // Only the values of a map carry a key.
+        if i != index
+            && node.key.len != ABSENT
+            && !write_string(inout wire, MAJOR_TEXT, in d, node.key)
+        {
+            return false;
+        }
+        if node.kind == VALUE_STR {
+            if !write_string(inout wire, MAJOR_TEXT, in d, node.text) {
+                return false;
+            }
+        } else if node.kind == VALUE_BYTES {
+            if !write_string(inout wire, MAJOR_BYTES, in d, node.text) {
+                return false;
+            }
+        } else if node.kind == VALUE_INT {
+            // Major 1 holds -1 - n.
+            if node.bits > I64_MAX {
+                write_header(inout wire, MAJOR_NINT, ~node.bits);
+            } else {
+                write_header(inout wire, MAJOR_UINT, node.bits);
+            }
+        } else if node.kind == VALUE_DOUBLE {
+            write_float(inout wire, node.bits);
+        } else if node.kind == VALUE_BOOL {
+            write_bool(inout wire, node.bits != 0);
+        } else if node.kind == VALUE_SLICE {
+            write_header(inout wire, MAJOR_ARRAY, node.count);
+        } else if node.kind == VALUE_MAP {
+            write_header(inout wire, MAJOR_MAP, node.count);
+        } else {
+            write_null(inout wire);
+        }
+    }
+    true
+}
+
+fn type_of(kind: u64) -> u64 {
+    if kind == VALUE_STR {
+        TYPE_STR
+    } else if kind == VALUE_INT {
+        TYPE_INT
+    } else if kind == VALUE_DOUBLE {
+        TYPE_DOUBLE
+    } else if kind == VALUE_BOOL {
+        TYPE_BOOL
+    } else if kind == VALUE_BYTES {
+        TYPE_BYTES
+    } else if kind == VALUE_SLICE {
+        TYPE_SLICE
+    } else if kind == VALUE_MAP {
+        TYPE_MAP
+    } else {
+        TYPE_EMPTY
+    }
+}
+
+// The `type`, `str`, `int`, `double`, `bool`, `bytes` and `ser` cells of one
+// attribute or log body. An absent value has the empty type.
+fn value_cells(
+    inout s: Sheet,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    value: Option[u64],
+    str_column: u64,
+) {
+    let index = value.unwrap_or(ABSENT);
+    let node = d.nodes.try_get(index);
+    let kind = match node {
+        Option::Some(n) => type_of(n.kind),
+        Option::None => TYPE_EMPTY,
+    };
+    s.byte(kind);
+    let n = match node {
+        Option::Some(n) => n,
+        Option::None => {
+            for _i in 0..6 {
+                s.null();
+            }
+            return;
+        },
+    };
+    if kind == TYPE_STR {
+        key_cell(inout s, str_column, true, in d, n.text);
+    } else {
+        s.null();
+    }
+    if kind == TYPE_INT {
+        s.long(n.bits);
+    } else {
+        s.null();
+    }
+    if kind == TYPE_DOUBLE {
+        s.long(n.bits);
+    } else {
+        s.null();
+    }
+    if kind == TYPE_BOOL {
+        s.byte(n.bits);
+    } else {
+        s.null();
+    }
+    if kind == TYPE_BYTES {
+        text_cell(inout s, in d, n.text);
+    } else {
+        s.null();
+    }
+    if kind == TYPE_SLICE || kind == TYPE_MAP {
+        let start = s.bytes.len();
+        if !serialize(in d, index, n, inout s.bytes) {
+            plans.fail(failure(Reason::UnencodableValue, 0, ErrorField::FaultSerialized));
+        }
+        s.close_blob(start);
+    } else {
+        s.null();
+    }
+}
+
+// The attribute rows of one parent. A wide parent id is u32, else u16.
+fn attribute_rows(
+    inout t: Table,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    wide: bool,
+    parent: u64,
+    group: Group,
+) {
+    for i in group.first..group.first +% group.count {
+        let a = match d.attributes.try_get(i) {
+            Option::Some(a) => a,
+            Option::None => break,
+        };
+        if wide {
+            t.cells.word(parent);
+        } else {
+            t.cells.short(parent);
+        }
+        key_cell(inout t.cells, KEY_COLUMN, false, in d, a.key);
+        value_cells(inout t.cells, inout plans, in d, Option::Some(a.value), STR_COLUMN);
+        t.rows = t.rows +% 1;
+    }
+}
+
+// ------------------------------------------------------------------ resource and scope
+
+// Resource and scope ids of a chunk's rows, numbered from 0 in row order.
+struct Grouping {
+    started: bool,
+    resource: u64,
+    scope: u64,
+    // The batch's index of each resource and scope, by id.
+    resources: ChunkSeq[u64],
+    scopes: ChunkSeq[u64],
+}
+
+fn grouping() -> Grouping {
+    Grouping {
+        started: false,
+        resource: 0,
+        scope: 0,
+        resources: ChunkSeq::new[u64](),
+        scopes: ChunkSeq::new[u64](),
+    }
+}
+
+// The `resource`, `scope` and `schema_url` columns of one row.
+fn group_cells(inout s: Sheet, inout g: Grouping, in d: Decoded, resource: u64, scope: u64) {
+    let new_resource = !g.started || resource != g.resource;
+    if new_resource {
+        g.resources.push(resource);
+    }
+    if new_resource || scope != g.scope {
+        g.scopes.push(scope);
+    }
+    g.started = true;
+    g.resource = resource;
+    g.scope = scope;
+    s.short(g.resources.len() -% 1);
+    match d.resources.try_get(resource) {
+        Option::Some(r) => {
+            key_cell(inout s, RESOURCE_URL_COLUMN, false, in d, r.schema_url);
+            count_cell(inout s, r.dropped_attributes);
+        },
+        Option::None => {
+            s.null();
+            s.null();
+        },
+    }
+    s.short(g.scopes.len() -% 1);
+    match d.scopes.try_get(scope) {
+        Option::Some(c) => {
+            key_cell(inout s, SCOPE_NAME_COLUMN, false, in d, c.name);
+            key_cell(inout s, SCOPE_VERSION_COLUMN, false, in d, c.version);
+            count_cell(inout s, c.dropped_attributes);
+            key_cell(inout s, SCHEMA_URL_COLUMN, false, in d, c.schema_url);
+        },
+        Option::None => {
+            for _i in 0..4 {
+                s.null();
+            }
+        },
+    }
+}
+
+fn group_plans(inout plans: Plans, in d: Decoded, in g: Grouping) {
+    let mut resources = table();
+    for i in 0..g.resources.len() {
+        let at = g.resources.try_get(i).unwrap_or(ABSENT);
+        if let Option::Some(r) = d.resources.try_get(at) {
+            attribute_rows(inout resources, inout plans, in d, false, i, r.attributes);
+        }
+    }
+    let mut scopes = table();
+    for i in 0..g.scopes.len() {
+        let at = g.scopes.try_get(i).unwrap_or(ABSENT);
+        if let Option::Some(c) = d.scopes.try_get(at) {
+            attribute_rows(inout scopes, inout plans, in d, false, i, c.attributes);
+        }
+    }
+    plans.add(Payload::ResourceAttrs, false, sink resources);
+    plans.add(Payload::ScopeAttrs, false, sink scopes);
+}
+
+// ------------------------------------------------------------------ traces
+
+// `count` spans of the batch from `first`.
+pub fn plan_traces(in d: Decoded, first: u64, count: u64, inout plans: Plans) {
+    if count > MAX_BATCH_ROWS {
+        plans.fail(failure(Reason::TooManyRows, Payload::Spans, ErrorField::FaultNone));
+        return;
+    }
+    let mut spans = table();
+    let mut attributes = table();
+    let mut events = table();
+    let mut event_attributes = table();
+    let mut links = table();
+    let mut link_attributes = table();
+    let mut g = grouping();
+    for row in 0..count {
+        let span = match d.spans.try_get(first +% row) {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        spans.cells.short(row);
+        group_cells(inout spans.cells, inout g, in d, span.resource, span.scope);
+        time_cell(inout spans.cells, inout plans, span.start_unix_ns, ErrorField::FaultStartTime);
+        time_cell(inout spans.cells, inout plans, span.duration_ns, ErrorField::FaultDuration);
+        text_cell(inout spans.cells, in d, span.trace_id);
+        text_cell(inout spans.cells, in d, span.span_id);
+        text_cell(inout spans.cells, in d, span.trace_state);
+        text_cell(inout spans.cells, in d, span.parent_span_id);
+        word_cell(inout spans.cells, span.flags);
+        key_cell(inout spans.cells, NAME_COLUMN, false, in d, span.name);
+        word_cell(inout spans.cells, span.kind);
+        count_cell(inout spans.cells, span.dropped_attributes);
+        count_cell(inout spans.cells, span.dropped_events);
+        count_cell(inout spans.cells, span.dropped_links);
+        word_cell(inout spans.cells, span.status_code);
+        key_cell(inout spans.cells, STATUS_MESSAGE_COLUMN, false, in d, span.status_message);
+        spans.rows = spans.rows +% 1;
+        attribute_rows(inout attributes, inout plans, in d, false, row, span.attributes);
+        for i in span.events.first..span.events.first +% span.events.count {
+            let e = match d.events.try_get(i) {
+                Option::Some(e) => e,
+                Option::None => break,
+            };
+            events.cells.word(events.rows);
+            events.cells.short(row);
+            optional_time_cell(
+                inout events.cells,
+                inout plans,
+                e.time_unix_ns,
+                ErrorField::FaultTime,
+            );
+            key_cell(inout events.cells, SPAN_EVENT_NAME_COLUMN, false, in d, e.name);
+            count_cell(inout events.cells, e.dropped_attributes);
+            attribute_rows(
+                inout event_attributes,
+                inout plans,
+                in d,
+                true,
+                events.rows,
+                e.attributes,
+            );
+            events.rows = events.rows +% 1;
+        }
+        for i in span.links.first..span.links.first +% span.links.count {
+            let l = match d.links.try_get(i) {
+                Option::Some(l) => l,
+                Option::None => break,
+            };
+            links.cells.word(links.rows);
+            links.cells.short(row);
+            text_cell(inout links.cells, in d, l.trace_id);
+            text_cell(inout links.cells, in d, l.span_id);
+            text_cell(inout links.cells, in d, l.trace_state);
+            count_cell(inout links.cells, l.dropped_attributes);
+            word_cell(inout links.cells, l.flags);
+            attribute_rows(
+                inout link_attributes,
+                inout plans,
+                in d,
+                true,
+                links.rows,
+                l.attributes,
+            );
+            links.rows = links.rows +% 1;
+        }
+    }
+    if events.rows > MAX_BATCH_ROWS {
+        plans.fail(failure(Reason::TooManyRelatedRows, Payload::Events, ErrorField::FaultNone));
+    }
+    if links.rows > MAX_BATCH_ROWS {
+        plans.fail(failure(Reason::TooManyRelatedRows, Payload::Links, ErrorField::FaultNone));
+    }
+    plans.add(Payload::Spans, true, sink spans);
+    group_plans(inout plans, in d, in g);
+    plans.add(Payload::SpanAttrs, false, sink attributes);
+    plans.add(Payload::Events, false, sink events);
+    plans.add(Payload::EventAttrs, false, sink event_attributes);
+    plans.add(Payload::Links, false, sink links);
+    plans.add(Payload::LinkAttrs, false, sink link_attributes);
+}
+
+// ------------------------------------------------------------------ logs
+
+// `count` log records of the batch from `first`.
+pub fn plan_logs(in d: Decoded, first: u64, count: u64, inout plans: Plans) {
+    if count > MAX_BATCH_ROWS {
+        plans.fail(failure(Reason::TooManyRows, Payload::Logs, ErrorField::FaultNone));
+        return;
+    }
+    let mut logs = table();
+    let mut attributes = table();
+    let mut g = grouping();
+    for row in 0..count {
+        let log = match d.logs.try_get(first +% row) {
+            Option::Some(l) => l,
+            Option::None => break,
+        };
+        logs.cells.short(row);
+        group_cells(inout logs.cells, inout g, in d, log.resource, log.scope);
+        optional_time_cell(inout logs.cells, inout plans, log.time_unix_ns, ErrorField::FaultTime);
+        optional_time_cell(
+            inout logs.cells,
+            inout plans,
+            log.observed_time_unix_ns,
+            "observed_time_unix_nano",
+        );
+        text_cell(inout logs.cells, in d, log.trace_id);
+        text_cell(inout logs.cells, in d, log.span_id);
+        word_cell(inout logs.cells, log.severity_number);
+        key_cell(inout logs.cells, SEVERITY_TEXT_COLUMN, false, in d, log.severity_text);
+        value_cells(inout logs.cells, inout plans, in d, log.body, BODY_STR_COLUMN);
+        count_cell(inout logs.cells, log.dropped_attributes);
+        flags_cell(inout logs.cells, log.flags);
+        key_cell(inout logs.cells, EVENT_NAME_COLUMN, false, in d, log.event_name);
+        logs.rows = logs.rows +% 1;
+        attribute_rows(inout attributes, inout plans, in d, false, row, log.attributes);
+    }
+    plans.add(Payload::Logs, true, sink logs);
+    group_plans(inout plans, in d, in g);
+    plans.add(Payload::LogAttrs, false, sink attributes);
+}
+
+// ------------------------------------------------------------------ metrics
+
+// The payload types of one data-point family.
+copy struct Payloads {
+    points: u64,
+    attributes: u64,
+    exemplars: u64,
+    exemplar_attributes: u64,
+}
+
+fn payloads_of(kind: u64) -> Payloads {
+    if kind == NUMBERS {
+        Payloads {
+            points: Payload::Numbers,
+            attributes: Payload::NumberAttrs,
+            exemplars: Payload::NumberExemplars,
+            exemplar_attributes: Payload::NumberExemplarAttrs,
+        }
+    } else if kind == HISTOGRAMS {
+        Payloads {
+            points: Payload::Histograms,
+            attributes: Payload::HistogramAttrs,
+            exemplars: Payload::HistogramExemplars,
+            exemplar_attributes: Payload::HistogramExemplarAttrs,
+        }
+    } else {
+        Payloads {
+            points: Payload::ExpHistograms,
+            attributes: Payload::ExpHistogramAttrs,
+            exemplars: Payload::ExpHistogramExemplars,
+            exemplar_attributes: Payload::ExpHistogramExemplarAttrs,
+        }
+    }
+}
+
+struct Family {
+    points: Table,
+    attributes: Table,
+    exemplars: Table,
+    exemplar_attributes: Table,
+}
+
+fn family() -> Family {
+    Family {
+        points: table(),
+        attributes: table(),
+        exemplars: table(),
+        exemplar_attributes: table(),
+    }
+}
+
+// The attributes and exemplars of the point that `f` takes next.
+fn point_children(
+    inout f.{
+        attributes,
+        exemplar_attributes,
+        exemplars.cells.bytes,
+        exemplars.cells.lengths,
+        exemplars.cells.variable,
+        exemplars.rows
+    }: Family,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    point: u64,
+    attributes: Group,
+    exemplars: Group,
+) {
+    attribute_rows(inout f.attributes, inout plans, in d, true, point, attributes);
+    for i in exemplars.first..exemplars.first +% exemplars.count {
+        let e = match d.exemplars.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        let id = f.exemplars.rows;
+        f.exemplars.cells.word(id);
+        f.exemplars.cells.word(point);
+        time_cell(
+            inout f.exemplars.cells,
+            inout plans,
+            e.time_unix_ns,
+            ErrorField::FaultExemplarTime,
+        );
+        if e.double {
+            f.exemplars.cells.null();
+            f.exemplars.cells.long(e.value);
+        } else {
+            f.exemplars.cells.long(e.value);
+            f.exemplars.cells.null();
+        }
+        text_cell(inout f.exemplars.cells, in d, e.span_id);
+        text_cell(inout f.exemplars.cells, in d, e.trace_id);
+        attribute_rows(
+            inout f.exemplar_attributes,
+            inout plans,
+            in d,
+            true,
+            id,
+            e.filtered_attributes,
+        );
+        f.exemplars.rows = id +% 1;
+    }
+}
+
+fn number_row(
+    inout f.{
+        attributes,
+        exemplar_attributes,
+        exemplars.cells.bytes,
+        exemplars.cells.lengths,
+        exemplars.cells.variable,
+        exemplars.rows,
+        points.cells.bytes,
+        points.cells.lengths,
+        points.rows
+    }: Family,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    index: u64,
+    metric: u64,
+) {
+    let p = match d.numbers.try_get(index) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    f.points.cells.word(f.points.rows);
+    f.points.cells.short(metric);
+    optional_time_cell(
+        inout f.points.cells,
+        inout plans,
+        p.start_unix_ns,
+        ErrorField::FaultStartTime,
+    );
+    time_cell(inout f.points.cells, inout plans, p.time_unix_ns, ErrorField::FaultTime);
+    if p.value_kind == NUMBER_INT {
+        f.points.cells.long(p.value);
+    } else {
+        f.points.cells.null();
+    }
+    if p.value_kind == NUMBER_DOUBLE {
+        f.points.cells.long(p.value);
+    } else {
+        f.points.cells.null();
+    }
+    flags_cell(inout f.points.cells, p.flags);
+    point_children(inout f, inout plans, in d, f.points.rows, p.attributes, p.exemplars);
+    f.points.rows = f.points.rows +% 1;
+}
+
+fn histogram_row(
+    inout f.{
+        attributes,
+        exemplar_attributes,
+        exemplars.cells.bytes,
+        exemplars.cells.lengths,
+        exemplars.cells.variable,
+        exemplars.rows,
+        points.cells.bytes,
+        points.cells.lengths,
+        points.cells.variable,
+        points.rows
+    }: Family,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    index: u64,
+    metric: u64,
+) {
+    let p = match d.histograms.try_get(index) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    f.points.cells.word(f.points.rows);
+    f.points.cells.short(metric);
+    optional_time_cell(
+        inout f.points.cells,
+        inout plans,
+        p.start_unix_ns,
+        ErrorField::FaultStartTime,
+    );
+    time_cell(inout f.points.cells, inout plans, p.time_unix_ns, ErrorField::FaultTime);
+    long_cell(inout f.points.cells, p.count);
+    long_cell(inout f.points.cells, p.sum);
+    list_cell(inout f.points.cells, in d, p.bucket_counts);
+    list_cell(inout f.points.cells, in d, p.explicit_bounds);
+    flags_cell(inout f.points.cells, p.flags);
+    long_cell(inout f.points.cells, p.min);
+    long_cell(inout f.points.cells, p.max);
+    point_children(inout f, inout plans, in d, f.points.rows, p.attributes, p.exemplars);
+    f.points.rows = f.points.rows +% 1;
+}
+
+// Adds one side's buckets to `total`, or names what OTLP does not allow.
+fn check_side(in d: Decoded, side: Buckets, inout total: u64) -> ErrorField {
+    if side.counts.count > MAX_EXP_BUCKETS {
+        return ErrorField::FaultBuckets;
+    }
+    // The offset plus the bucket count must stay an i32.
+    let room = I32_MAX -% side.offset;
+    if side.counts.count > room {
+        return ErrorField::FaultOffset;
+    }
+    for i in side.counts.first..side.counts.first +% side.counts.count {
+        let count = d.words.try_get(i).unwrap_or(0);
+        let sum = total +% count;
+        if sum < total {
+            return ErrorField::FaultCount;
+        }
+        total = sum;
+    }
+    ErrorField::FaultNone
+}
+
+fn exponential_fault(
+    in d: Decoded,
+    scale: u64,
+    zero_count: u64,
+    count: u64,
+    positive: Buckets,
+    negative: Buckets,
+    zero_threshold: u64,
+) -> ErrorField {
+    if scale +% MIN_SCALE_MAGNITUDE > MIN_SCALE_MAGNITUDE +% MAX_SCALE {
+        return ErrorField::FaultScale;
+    }
+    let mut total = zero_count;
+    let low = check_side(in d, positive, inout total);
+    if low != ErrorField::FaultNone {
+        return low;
+    }
+    let high = check_side(in d, negative, inout total);
+    if high != ErrorField::FaultNone {
+        return high;
+    }
+    if total != count {
+        return ErrorField::FaultCount;
+    }
+    // A finite number that is not negative, or negative zero.
+    let negative_value = zero_threshold > SIGN_BIT;
+    if negative_value || (zero_threshold & F64_EXPONENT) == F64_EXPONENT {
+        return ErrorField::FaultThreshold;
+    }
+    ErrorField::FaultNone
+}
+
+fn side_cells(inout s.{bytes, lengths, variable}: Sheet, in d: Decoded, side: Buckets) {
+    s.word(side.offset);
+    list_cell(inout s, in d, side.counts);
+}
+
+fn exponential_row(
+    inout f.{
+        attributes,
+        exemplar_attributes,
+        exemplars.cells.bytes,
+        exemplars.cells.lengths,
+        exemplars.cells.variable,
+        exemplars.rows,
+        points.cells.bytes,
+        points.cells.lengths,
+        points.cells.variable,
+        points.rows
+    }: Family,
+    inout plans.{fault}: Plans,
+    in d: Decoded,
+    index: u64,
+    metric: u64,
+) {
+    let p = match d.exp_histograms.try_get(index) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    let what = exponential_fault(
+        in d,
+        p.scale,
+        p.zero_count,
+        p.count,
+        p.positive,
+        p.negative,
+        p.zero_threshold,
+    );
+    if what != ErrorField::FaultNone {
+        plans.fail(failure(Reason::PointShape, Payload::ExpHistograms, what));
+    }
+    f.points.cells.word(f.points.rows);
+    f.points.cells.short(metric);
+    optional_time_cell(
+        inout f.points.cells,
+        inout plans,
+        p.start_unix_ns,
+        ErrorField::FaultStartTime,
+    );
+    time_cell(inout f.points.cells, inout plans, p.time_unix_ns, ErrorField::FaultTime);
+    f.points.cells.long(p.count);
+    long_cell(inout f.points.cells, p.sum);
+    f.points.cells.word(p.scale);
+    f.points.cells.long(p.zero_count);
+    side_cells(inout f.points.cells, in d, p.positive);
+    side_cells(inout f.points.cells, in d, p.negative);
+    flags_cell(inout f.points.cells, p.flags);
+    long_cell(inout f.points.cells, p.min);
+    long_cell(inout f.points.cells, p.max);
+    if (p.zero_threshold & ~SIGN_BIT) == 0 {
+        f.points.cells.null();
+    } else {
+        f.points.cells.long(p.zero_threshold);
+    }
+    point_children(inout f, inout plans, in d, f.points.rows, p.attributes, p.exemplars);
+    f.points.rows = f.points.rows +% 1;
+}
+
+// The columns a metric row takes from the first of its points.
+fn metric_cells(inout s: Sheet, inout g: Grouping, in d: Decoded, row: u64, point: Point) {
+    let metric = point.metric;
+    let mut kind = METRIC_EXP_HISTOGRAM;
+    let mut monotonic: Option[u64] = Option::None;
+    if point.kind == NUMBERS {
+        if let Option::Some(n) = d.numbers.try_get(point.index) {
+            kind = n.metric_type;
+            monotonic = n.monotonic;
+        }
+    } else if point.kind == HISTOGRAMS {
+        kind = METRIC_HISTOGRAM;
+    }
+    s.short(row);
+    group_cells(inout s, inout g, in d, metric.resource, metric.scope);
+    s.byte(kind);
+    key_cell(inout s, NAME_COLUMN, false, in d, metric.name);
+    key_cell(inout s, DESCRIPTION_COLUMN, false, in d, metric.description);
+    if metric.unit.len == 0 {
+        s.null();
+    } else {
+        key_cell(inout s, UNIT_COLUMN, false, in d, metric.unit);
+    }
+    word_cell(inout s, metric.temporality);
+    byte_cell(inout s, monotonic);
+}
+
+fn family_plans(inout plans: Plans, kind: u64, sink f: Family, always: bool) {
+    let types = payloads_of(kind);
+    let Family { points, attributes, exemplars, exemplar_attributes } = f;
+    if points.rows > MAX_BATCH_ROWS {
+        plans.fail(failure(Reason::TooManyRelatedRows, types.points, ErrorField::FaultNone));
+    }
+    plans.add(types.points, always, sink points);
+    plans.add(types.attributes, false, sink attributes);
+    plans.add(types.exemplars, false, sink exemplars);
+    plans.add(types.exemplar_attributes, false, sink exemplar_attributes);
+}
+
+// `count` data points from `first` of `points`, which holds them in metric row
+// order.
+pub fn plan_metrics(
+    in d: Decoded,
+    in points: Slice[Point],
+    first: u64,
+    count: u64,
+    inout plans: Plans,
+) {
+    let mut metrics = table();
+    let mut numbers = family();
+    let mut histograms = family();
+    let mut exponentials = family();
+    let mut g = grouping();
+    let mut current = ABSENT;
+    for i in first..first +% count {
+        if i >= points.len() {
+            break;
+        }
+        let point = points[i];
+        if metrics.rows == 0 || point.metric.row != current {
+            current = point.metric.row;
+            // Row ids are u16.
+            if metrics.rows == MAX_BATCH_ROWS {
+                plans.fail(failure(Reason::TooManyRows, Payload::Metrics, ErrorField::FaultNone));
+                return;
+            }
+            metric_cells(inout metrics.cells, inout g, in d, metrics.rows, point);
+            metrics.rows = metrics.rows +% 1;
+        }
+        let metric = metrics.rows -% 1;
+        if point.kind == NUMBERS {
+            number_row(inout numbers, inout plans, in d, point.index, metric);
+        } else if point.kind == HISTOGRAMS {
+            histogram_row(inout histograms, inout plans, in d, point.index, metric);
+        } else {
+            exponential_row(inout exponentials, inout plans, in d, point.index, metric);
+        }
+    }
+    // Histogram points are written, empty if need be, when there is no other
+    // kind of point.
+    let histogram_always = numbers.points.rows == 0 && exponentials.points.rows == 0;
+    plans.add(Payload::Metrics, true, sink metrics);
+    group_plans(inout plans, in d, in g);
+    family_plans(inout plans, NUMBERS, sink numbers, false);
+    family_plans(inout plans, HISTOGRAMS, sink histograms, histogram_always);
+    family_plans(inout plans, EXPONENTIALS, sink exponentials, false);
+}

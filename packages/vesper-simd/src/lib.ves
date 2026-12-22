@@ -1,0 +1,249 @@
+// @vesper/simd: the Baseline128 delimiter-count/XOR scanner of manuscript
+// §14, the run-time profile decisions behind it, and `VVec`/`VMask` for `u8`
+// lanes on the portable profile (§14.3).
+//
+// `scan` is the scanner compiled from source with 16-byte vectors.
+// `scanner_code` and `scanner_object` are the same scanner as machine code
+// from the Vesper native backend's block program (scanner.ves), for callers
+// that load it or link it through its C ABI. `@vesper/simd-host` checks the
+// host CPU, loads and runs `scanner_code` and holds the SVE and RVV runtime.
+use self::scan::{scan_vectors};
+use self::scanner::{scanner_code as s_code, scanner_object as s_object};
+use self::vvec::{ScanCounts, scan as scan_words};
+
+// The profiles of the design. Only `Baseline128` has a scanner.
+pub enum Profile: _ {
+    Baseline128 = 0,
+    Avx2 = 1,
+    Avx512 = 2,
+    Sve2 = 3,
+    Rvv1 = 4,
+}
+
+// What `check_features` and `profile_support` answer.
+pub enum Support: _ {
+    Supported = 0,
+    UnsupportedProfile = 1,
+    UnsupportedHost = 2,
+    MissingBaselineFeatures = 3,
+}
+
+// The host architectures `check_features` knows.
+pub enum Arch: _ {
+    Other = 0,
+    X86_64 = 1,
+    Aarch64 = 2,
+}
+
+// The targets with a scanner: the two Linux ELF objects, and the Windows x64
+// code, which has no ELF object.
+pub enum Target: _ {
+    X86_64 = 0,
+    Aarch64 = 1,
+    X86_64Windows = 2,
+}
+
+const POINTER_BITS: u64 = 64;
+
+pub const SCANNER_SYMBOL: Str = "vesper_simd_scan_baseline128_v1";
+pub const VECTOR_BITS: u64 = 128;
+pub const TAIL_STRATEGY: Str = "scalar-checked-remainder";
+pub const ABI: Str = "v1:C:(ptr,u64,u8,ptr-to-u8)->u64";
+pub const CODEGEN_VERSION: Str = "vesper-native-backend/block-program-v1";
+
+// The reason a profile or a request is refused.
+pub enum SimdError {
+    UnsupportedProfile(u64),
+    UnsupportedHost,
+    MissingBaselineFeatures,
+    Codegen(u64),
+}
+
+fn profile_name(profile: u64) -> Str {
+    if profile == Profile::Baseline128 {
+        "Baseline128"
+    } else if profile == Profile::Avx2 {
+        "Avx2"
+    } else if profile == Profile::Avx512 {
+        "Avx512"
+    } else if profile == Profile::Sve2 {
+        "Sve2"
+    } else if profile == Profile::Rvv1 {
+        "Rvv1"
+    } else {
+        "unknown"
+    }
+}
+
+fn append(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// The message of an error. `Codegen` carries the target the backend declined.
+pub fn error_message(in e: SimdError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match e {
+        SimdError::UnsupportedProfile(profile) => {
+            append(inout r#out, in "SIMD profile ");
+            append(inout r#out, in profile_name(profile));
+            append(inout r#out, in " is not implemented");
+        },
+        SimdError::UnsupportedHost => append(
+            inout r#out,
+            in "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers",
+        ),
+        SimdError::MissingBaselineFeatures =>
+            append(inout r#out, in "host lacks the Baseline128 CPU features"),
+        SimdError::Codegen(_) => append(
+            inout r#out,
+            in "SIMD code generation failed: the backend declined the scanner",
+        ),
+    }
+    r#out
+}
+
+// Whether a host of `arch` with these CPU features runs Baseline128 code:
+// x86_64 needs SSE3, SSSE3, SSE4.1 and SSE4.2; AArch64 needs NEON. Any
+// other `arch` is an unsupported host.
+pub fn check_features(
+    arch: u64,
+    sse3: bool,
+    ssse3: bool,
+    sse41: bool,
+    sse42: bool,
+    neon: bool,
+) -> u64 {
+    let supported = if arch == Arch::X86_64 {
+        sse3 && ssse3 && sse41 && sse42
+    } else if arch == Arch::Aarch64 {
+        neon
+    } else {
+        return Support::UnsupportedHost;
+    };
+    if supported {
+        Support::Supported
+    } else {
+        Support::MissingBaselineFeatures
+    }
+}
+
+// Whether `profile` runs on a host with `pointer_bits`-bit pointers whose
+// features `check_features` answered `features` for. Only Baseline128 has
+// code, and its C ABI takes 64-bit pointers (x32 and arm64_32 hosts are
+// unsupported).
+pub fn profile_support(profile: u64, pointer_bits: u64, features: u64) -> u64 {
+    if profile != Profile::Baseline128 {
+        return Support::UnsupportedProfile;
+    }
+    if pointer_bits != POINTER_BITS {
+        return Support::UnsupportedHost;
+    }
+    features
+}
+
+// The error of a `profile_support` answer, if it is one.
+pub fn support_error(answer: u64, profile: u64) -> Option[SimdError] {
+    if answer == Support::Supported {
+        Option::None
+    } else if answer == Support::UnsupportedProfile {
+        Option::Some(SimdError::UnsupportedProfile(profile))
+    } else if answer == Support::MissingBaselineFeatures {
+        Option::Some(SimdError::MissingBaselineFeatures)
+    } else {
+        Option::Some(SimdError::UnsupportedHost)
+    }
+}
+
+// Delimiter count and XOR of `data`, with 16-byte vectors where the build
+// target has Baseline128 and eight bytes per word elsewhere.
+pub fn scan(in data: Slice[u8], delimiter: u8) -> ScanCounts {
+    if Isa::supported[Baseline128]() {
+        scan_vectors(in data, delimiter)
+    } else {
+        scan_words(in data, delimiter)
+    }
+}
+
+// The scanner's machine code for `target`. Empty for an unknown target.
+pub fn scanner_code(target: u64) -> ChunkSeq[u8] {
+    s_code(target)
+}
+
+// The scanner's relocatable Linux ELF object for AArch64 (nonzero) or
+// x86-64 (zero). Empty when declined.
+pub fn scanner_object(aarch64: u64) -> ChunkSeq[u8] {
+    s_object(aarch64)
+}
+
+// The Linux ELF object of `profile` for `target`. Profiles other than
+// Baseline128 and targets without an object are refused.
+pub fn emit_object(target: u64, profile: u64) -> ChunkSeq[u8] eff [Fail[SimdError]] {
+    if profile != Profile::Baseline128 {
+        Fail::raise(SimdError::UnsupportedProfile(profile));
+    }
+    if target != Target::X86_64 && target != Target::Aarch64 {
+        Fail::raise(SimdError::Codegen(target));
+    }
+    let object = scanner_object(if target == Target::Aarch64 { 1 } else { 0 });
+    if object.is_empty() {
+        Fail::raise(SimdError::Codegen(target));
+    }
+    object
+}
+
+// The triple of a target.
+pub fn target_triple(target: u64) -> Str {
+    if target == Target::Aarch64 {
+        "aarch64-unknown-linux-gnu"
+    } else if target == Target::X86_64Windows {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+// What a cache of scanner code must key on, with implementation identity: a
+// profile name alone is not a target ABI identity.
+pub struct CodeMetadata {
+    pub profile: u64,
+    pub target: ChunkSeq[u8],
+    pub vector_bits: u64,
+    pub tail_strategy: ChunkSeq[u8],
+    pub abi: ChunkSeq[u8],
+    pub codegen_version: ChunkSeq[u8],
+    // The code generation choices, sorted by name.
+    pub codegen_settings: ChunkSeq[ChunkSeq[u8]],
+    // The optional ISA flags enabled, sorted by name; no host presets.
+    pub enabled_isa_flags: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn owned(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    append(inout r#out, in text);
+    r#out
+}
+
+pub fn metadata(target: u64) -> CodeMetadata {
+    let mut settings = ChunkSeq::new[ChunkSeq[u8]]();
+    settings.push(owned(in "blocks=scanner-words-v1"));
+    settings.push(owned(in "registers=stack-homes"));
+    settings.push(owned(in "relocations=none"));
+    let mut flags = ChunkSeq::new[ChunkSeq[u8]]();
+    // AArch64 SIMD/FP is the baseline: no optional flag, and no SVE.
+    if target != Target::Aarch64 {
+        flags.push(owned(in "has_sse3"));
+        flags.push(owned(in "has_sse41"));
+        flags.push(owned(in "has_sse42"));
+        flags.push(owned(in "has_ssse3"));
+    }
+    CodeMetadata {
+        profile: Profile::Baseline128,
+        target: owned(in target_triple(target)),
+        vector_bits: VECTOR_BITS,
+        tail_strategy: owned(in TAIL_STRATEGY),
+        abi: owned(in ABI),
+        codegen_version: owned(in CODEGEN_VERSION),
+        codegen_settings: settings,
+        enabled_isa_flags: flags,
+    }
+}

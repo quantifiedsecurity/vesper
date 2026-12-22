@@ -3,7 +3,7 @@ import SimdScanner
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-simd/tests/model.rs` does this):
+Build and run (`aspect ci check-simd-lean-model` does this):
 
 ```sh
 lean -o "$out/SimdScanner.olean" lean/SimdScanner.lean

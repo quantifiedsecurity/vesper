@@ -1,0 +1,252 @@
+// The TLS 1.3 messages a server over TCP reads and writes itself. The QUIC
+// parsers of `@vesper/warp-tls` require transport parameters and refuse the
+// legacy session id a TCP client sends.
+use @vesper/warp-tls::wire::X25519;
+
+const TLS13: u64 = 0x0304;
+const LEGACY_VERSION: u64 = 0x0303;
+pub const AES_128_GCM_SHA256: u64 = 0x1301;
+const CLIENT_HELLO_KIND: u64 = 1;
+const SERVER_HELLO_KIND: u64 = 2;
+const ENCRYPTED_EXTENSIONS_KIND: u64 = 8;
+const ALPN: u64 = 16;
+const SIGNATURE_ALGORITHMS: u64 = 13;
+const SUPPORTED_VERSIONS: u64 = 43;
+const KEY_SHARE: u64 = 51;
+const WORD: u64 = 2;
+const LONG: u64 = 3;
+const RANDOM_BYTES: u64 = 32;
+const MAX_SESSION_ID: u64 = 32;
+const SHARE_BYTES: u64 = 32;
+const BYTE_BITS: u64 = 8;
+// Room for each message a server writes; all of them are far shorter.
+const MESSAGE_ROOM: u64 = 256;
+
+pub struct Offer {
+    pub session_id: ChunkSeq[u8],
+    // The client's x25519 share.
+    pub share: ChunkSeq[u8],
+    // The client offered the server's cipher, TLS 1.3 and the signature
+    // scheme of its key.
+    pub cipher: bool,
+    pub tls13: bool,
+    pub scheme: bool,
+    // The client listed protocols, and the server's is among them.
+    pub alpn_offered: bool,
+    pub alpn_matched: bool,
+}
+
+pub fn offer_new() -> Offer {
+    Offer {
+        session_id: ChunkSeq::new[u8](),
+        share: ChunkSeq::new[u8](),
+        cipher: false,
+        tls13: false,
+        scheme: false,
+        alpn_offered: false,
+        alpn_matched: false,
+    }
+}
+
+// The big-endian number of `width` bytes at `at`, moving past it. A read past
+// the end clears `ok` and leaves `at` at the end.
+fn number(in msg: Slice[u8], inout at: u64, width: u64, inout ok: bool) -> u64 {
+    if width > msg.len() -% at {
+        ok = false;
+        at = msg.len();
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for _ in 0..width {
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS))
+            | widen_u64(msg.try_get(at).unwrap_or(0));
+        at = at +% 1;
+    }
+    value
+}
+
+// The end of a vector whose length is the next `width` bytes, inside `limit`.
+fn vector(in msg: Slice[u8], inout at: u64, width: u64, limit: u64, inout ok: bool) -> u64 {
+    let size = number(in msg, inout at, width, inout ok);
+    if at > limit || size > limit -% at {
+        ok = false;
+        at = limit;
+        return limit;
+    }
+    at +% size
+}
+
+fn lists(in msg: Slice[u8], start: u64, end: u64, wanted: u64, inout ok: bool) -> bool {
+    let mut at = start;
+    let mut found = false;
+    while ok && at < end {
+        if number(in msg, inout at, WORD, inout ok) == wanted {
+            found = true;
+        }
+    }
+    found
+}
+
+fn read_shares(
+    in msg: Slice[u8],
+    start: u64,
+    end: u64,
+    inout offer.{share}: Offer,
+    inout ok: bool,
+) {
+    let mut at = start;
+    let list = vector(in msg, inout at, WORD, end, inout ok);
+    while ok && at < list {
+        let group = number(in msg, inout at, WORD, inout ok);
+        let share = vector(in msg, inout at, WORD, list, inout ok);
+        if group == X25519 && share -% at == SHARE_BYTES {
+            offer.share.clear();
+            offer.share.extend(in msg[at..share]);
+        }
+        at = share;
+    }
+}
+
+fn read_protocols(
+    in msg: Slice[u8],
+    start: u64,
+    end: u64,
+    in protocol: Slice[u8],
+    inout offer.{alpn_matched, alpn_offered}: Offer,
+    inout ok: bool,
+) {
+    let mut at = start;
+    let list = vector(in msg, inout at, WORD, end, inout ok);
+    offer.alpn_offered = true;
+    while ok && at < list {
+        let name = vector(in msg, inout at, 1, list, inout ok);
+        if msg[at..name].eq(in protocol) {
+            offer.alpn_matched = true;
+        }
+        at = name;
+    }
+}
+
+// Read a ClientHello message, header included. False if it is malformed.
+pub fn read_offer(
+    in msg: Slice[u8],
+    in protocol: Slice[u8],
+    wanted: u64,
+    inout offer: Offer,
+) -> bool {
+    let mut ok = true;
+    let mut at: u64 = 0;
+    if number(in msg, inout at, 1, inout ok) != CLIENT_HELLO_KIND {
+        return false;
+    }
+    let end = vector(in msg, inout at, LONG, msg.len(), inout ok);
+    if end != msg.len() || number(in msg, inout at, WORD, inout ok) != LEGACY_VERSION {
+        return false;
+    }
+    if RANDOM_BYTES > end -% at {
+        return false;
+    }
+    at = at +% RANDOM_BYTES;
+    let session = vector(in msg, inout at, 1, end, inout ok);
+    if !ok || session -% at > MAX_SESSION_ID {
+        return false;
+    }
+    offer.session_id.extend(in msg[at..session]);
+    at = session;
+    let suites = vector(in msg, inout at, WORD, end, inout ok);
+    offer.cipher = lists(in msg, at, suites, AES_128_GCM_SHA256, inout ok);
+    at = suites;
+    let compression = vector(in msg, inout at, 1, end, inout ok);
+    at = compression;
+    let all = vector(in msg, inout at, WORD, end, inout ok);
+    while ok && at < all {
+        let kind = number(in msg, inout at, WORD, inout ok);
+        let next = vector(in msg, inout at, WORD, all, inout ok);
+        if kind == SUPPORTED_VERSIONS {
+            let mut inner = at;
+            let list = vector(in msg, inout inner, 1, next, inout ok);
+            offer.tls13 = lists(in msg, inner, list, TLS13, inout ok);
+        } else if kind == SIGNATURE_ALGORITHMS {
+            let mut inner = at;
+            let list = vector(in msg, inout inner, WORD, next, inout ok);
+            offer.scheme = lists(in msg, inner, list, wanted, inout ok);
+        } else if kind == KEY_SHARE {
+            read_shares(in msg, at, next, inout offer, inout ok);
+        } else if kind == ALPN {
+            read_protocols(in msg, at, next, in protocol, inout offer, inout ok);
+        }
+        at = next;
+    }
+    ok && all == end
+}
+
+fn put(inout dst: ChunkSeq[u8], value: u64, width: u64) {
+    for i in 0..width {
+        let shift = (width -% 1 -% i) *% BYTE_BITS;
+        dst.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(shift))));
+    }
+}
+
+// Leave room for a length of `width` bytes and return where it starts.
+fn begin(inout dst: ChunkSeq[u8], width: u64) -> u64 {
+    let at = dst.len();
+    put(inout dst, 0, width);
+    at
+}
+
+// Write the length of what follows the `width` bytes at `at`.
+fn end(inout dst: ChunkSeq[u8], at: u64, width: u64) {
+    let size = dst.len() -% at -% width;
+    for i in 0..width {
+        let shift = (width -% 1 -% i) *% BYTE_BITS;
+        let _ = dst.try_set(at +% i, wrapping_u8(wrapping_shr_u64(size, wrapping_u32(shift))));
+    }
+}
+
+// ServerHello for TLS_AES_128_GCM_SHA256 and x25519, echoing the session id.
+pub fn server_hello(
+    in random: Slice[u8],
+    in session_id: Slice[u8],
+    in share: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::with_capacity[u8](MESSAGE_ROOM);
+    put(inout dst, SERVER_HELLO_KIND, 1);
+    let message = begin(inout dst, LONG);
+    put(inout dst, LEGACY_VERSION, WORD);
+    dst.extend(in random);
+    put(inout dst, session_id.len(), 1);
+    dst.extend(in session_id);
+    put(inout dst, AES_128_GCM_SHA256, WORD);
+    put(inout dst, 0, 1);
+    let extensions = begin(inout dst, WORD);
+    put(inout dst, SUPPORTED_VERSIONS, WORD);
+    put(inout dst, WORD, WORD);
+    put(inout dst, TLS13, WORD);
+    put(inout dst, KEY_SHARE, WORD);
+    let key = begin(inout dst, WORD);
+    put(inout dst, X25519, WORD);
+    put(inout dst, share.len(), WORD);
+    dst.extend(in share);
+    end(inout dst, key, WORD);
+    end(inout dst, extensions, WORD);
+    end(inout dst, message, LONG);
+    dst
+}
+
+// EncryptedExtensions, naming the protocol when the client listed it.
+pub fn server_protocol(in protocol: Slice[u8], named: bool) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::with_capacity[u8](MESSAGE_ROOM);
+    put(inout dst, ENCRYPTED_EXTENSIONS_KIND, 1);
+    let message = begin(inout dst, LONG);
+    let extensions = begin(inout dst, WORD);
+    if named {
+        put(inout dst, ALPN, WORD);
+        put(inout dst, WORD +% 1 +% protocol.len(), WORD);
+        put(inout dst, 1 +% protocol.len(), WORD);
+        put(inout dst, protocol.len(), 1);
+        dst.extend(in protocol);
+    }
+    end(inout dst, extensions, WORD);
+    end(inout dst, message, LONG);
+    dst
+}

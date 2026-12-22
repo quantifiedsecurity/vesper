@@ -4244,7 +4244,7 @@ In the self-hosted runtime, `@vesper/alloc` (`crates/vesper-alloc/vesper`) and `
 <ch-13>
 #chapter-deck[Instruction-Set Capabilities, Fixed and Scalable Vectors, and Equivalence Checks]
 
-*Vesper Vector* (`@vesper/simd` / `@vesper-std/simd`, in `crates/vesper-simd/vesper`) handles fixed-width and scalable single-instruction, multiple-data (SIMD) operations. Target instruction sets include `SSE4.2`, `AVX2`, and `AVX-512` / `AVX10` on `x86_64`; `NEON` and `SVE2` on `AArch64`; and `RVV v1.0` on `RISC-V`. The design represents instruction-set availability as a lexical capability (`eff [Isa[P]]`) and combines e-graph optimization with Lean 4 equivalence checks. Its research influences include #link("https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/isle/veri/README.md")[_VeriISLE_] (ASPLOS 2024), _Guided Equality Saturation_ (Koehler et al., POPL 2024), and _Verified Equality Saturation to SIMD in Lean 4_ (2026).
+*Vesper Vector* (`@vesper/simd` / `@vesper-std/simd`, in `packages/vesper-simd`) handles fixed-width and scalable single-instruction, multiple-data (SIMD) operations. Target instruction sets include `SSE4.2`, `AVX2`, and `AVX-512` / `AVX10` on `x86_64`; `NEON` and `SVE2` on `AArch64`; and `RVV v1.0` on `RISC-V`. The design represents instruction-set availability as a lexical capability (`eff [Isa[P]]`) and combines e-graph optimization with Lean 4 equivalence checks. Its research influences include #link("https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/isle/veri/README.md")[_VeriISLE_] (ASPLOS 2024), _Guided Equality Saturation_ (Koehler et al., POPL 2024), and _Verified Equality Saturation to SIMD in Lean 4_ (2026).
 
 === 14.1 Core SIMD Safety, Portability, and Predication Guarantees
 <ch-13-1>
@@ -4327,7 +4327,7 @@ theorem maskCount_block (c : Word) (chunk : Vec16) (d : Byte) (bytes : List Byte
 
 === 14.5 Self-Hosted SIMD Profile and Lowering Engine (`@vesper/simd`)
 <ch-13-5>
-`@vesper/simd` (`crates/vesper-simd/vesper`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while scalable `Sve2`/`Rvv1` profiles strip-mine over fixed-width vector quanta until dedicated VLA machine encoders land.
+`@vesper/simd` (`packages/vesper-simd`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while scalable `Sve2`/`Rvv1` profiles strip-mine over fixed-width vector quanta until dedicated VLA machine encoders land.
 
 
 == 15. Vesper Pulse: Asynchronous Fiber Runtime and Deterministic Simulation
@@ -8640,7 +8640,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Data-Plane Invariants*]),
     [#link(<ch-29>)[Chapter 32]], [Vesper Wire and Json], [`@vesper/serde` (`crates/vesper-serde/vesper`, self-hosted Vesper): `Decode[r: Region]`, 2-stage SIMD JSON, `StreamVByte`, `RelPtr32`],
     [#link(<ch-30>)[Chapter 33]], [Vesper Grammar (Binary & Arrow IPC)], [`@vesper/grammar` (`crates/vesper-grammar/vesper`, self-hosted Vesper): `@wire_grammar(canonical = true)`, `UnconsumedTail`, Arrow IPC],
-    [#link(<ch-31>)[Chapter 34]], [Vesper Beacon (Observability)], [`@vesper/beacon` (`crates/vesper-beacon/vesper`, `packages/vesper-beacon-arrow` over Prism): `ActiveSpan`, SIMD `traceparent`, AoSoA `OTAP`, PII non-interference],
+    [#link(<ch-31>)[Chapter 34]], [Vesper Beacon (Observability)], [`@vesper/beacon` (`packages/vesper-beacon`, `packages/vesper-beacon-arrow` over Prism): `ActiveSpan`, SIMD `traceparent`, AoSoA `OTAP`, PII non-interference],
     [#link(<ch-32>)[Chapter 35]], [Vesper Warp (Kernel-Bypass QUIC/TCP)], [`@vesper/warp` (`packages/vesper-warp*`, `.vsys` `AF_XDP`/`mmap`, thin `vesper-crypto-sys` shim): linear `UmemFrame`, zero-copy QUIC 1-RTT, EDT wheel, verified BBRv3],
     [#link(<ch-33>)[Chapter 36]], [Vesper Prism (HTTP/2/3 & WebSockets)], [`@vesper/prism` (`packages/vesper-prism`, `packages/vesper-prism-h3`, self-hosted Vesper): `Responder[HeadersPending]`, lexical middleware, shard radix router],
     [#link(<ch-34>)[Chapter 37]], [Vesper Chorus (Consensus & RDMA)], [`@vesper/chorus` (`packages/vesper-chorus`, self-hosted Vesper): dual `Session` channels, RDMA `MrSlice`, `@choreography` EPP],
@@ -8967,7 +8967,7 @@ theorem canonical_leb128_2byte_rejects_overlong
 <ch-31>
 #chapter-deck[Span Lifecycles, TraceContext Propagation, and Columnar Telemetry]
 
-*Vesper Beacon* (`@vesper/beacon`, self-hosted in `crates/vesper-beacon/vesper` and `packages/vesper-beacon-arrow`) handles distributed tracing, structured logging, PII redaction, and columnar metrics. It complements the local `vesper top` recorder in #link(<ch-14-6>)[Section 15.6]. The design combines linear `ActiveSpan` completion, W3C `TraceContext` propagation, and OpenTelemetry-Arrow (`OTAP`) batches in per-core `AoSoA` rings, exporting Arrow IPC and gRPC directly over *Prism* in Vesper (replacing `arrow-rs`, `tonic`, and `prost`).
+*Vesper Beacon* (`@vesper/beacon`, self-hosted in `packages/vesper-beacon` and `packages/vesper-beacon-arrow`) handles distributed tracing, structured logging, PII redaction, and columnar metrics. It complements the local `vesper top` recorder in #link(<ch-14-6>)[Section 15.6]. The design combines linear `ActiveSpan` completion, W3C `TraceContext` propagation, and OpenTelemetry-Arrow (`OTAP`) batches in per-core `AoSoA` rings, exporting Arrow IPC and gRPC directly over *Prism* in Vesper (replacing `arrow-rs`, `tonic`, and `prost`).
 
 === 34.1 Distributed Tracing, Columnar Telemetry, and Redaction Guarantees
 <ch-31-1>
@@ -9116,7 +9116,7 @@ theorem stream_noninterference (fp : String → Nat) (cap : Nat) (d : List Strin
 
 === 34.5 Self-Hosted Telemetry and OTLP-Arrow Core (`@vesper/beacon`)
 <ch-31-5>
-`@vesper/beacon` (`crates/vesper-beacon/vesper`) implements zero-allocation 55-byte W3C `traceparent` v00 parsing (rejecting uppercase hex and all-zero `trace_id`/`span_id` values per specification), linear `ActiveSpan` completion into 16-row `SpanTileRow` AoSoA rings, and 256-bucket core-local octave-subdivided logarithmic histograms (`FastLogHistogram`, under 2% relative error across nanosecond-to-hour ranges in 2 KiB of L1 cache with zero atomic contention via `inout shard.telemetry`). `packages/vesper-beacon-arrow` serializes dictionary-compressed OTLP-Arrow (`OTAP`) batches and streams them over *Prism* HTTP/2 gRPC.
+`@vesper/beacon` (`packages/vesper-beacon`) implements zero-allocation 55-byte W3C `traceparent` v00 parsing (rejecting uppercase hex and all-zero `trace_id`/`span_id` values per specification), linear `ActiveSpan` completion into 16-row `SpanTileRow` AoSoA rings, and 256-bucket core-local octave-subdivided logarithmic histograms (`FastLogHistogram`, under 2% relative error across nanosecond-to-hour ranges in 2 KiB of L1 cache with zero atomic contention via `inout shard.telemetry`). `packages/vesper-beacon-arrow` serializes dictionary-compressed OTLP-Arrow (`OTAP`) batches and streams them over *Prism* HTTP/2 gRPC.
 
 
 == 35. Vesper Warp: Kernel-Bypass QUIC/TCP and BBRv3 Networking
@@ -10009,7 +10009,7 @@ theorem retraction_cancels (w : Int) : w + (-w) = 0
     [#link(<ch-38>)[Chapter 41]], [Vesper Ignis (Tri-Backend 3D Engine)], [`@vesper/ignis` (`packages/vesper-ignis`, `.vsys` for Vulkan 1.4 / D3D12 / Metal 4): WASI Slang, committed SPIR-V, static hazard barriers],
     [#link(<ch-39>)[Chapter 42]], [Vesper Kinetic (Deterministic Physics)], [`@vesper/kinetic` (`packages/vesper-kinetic`): `eff [DetFloat]`, graph-colored SIMD XPBD, Morton LBVH, rollback],
     [#link(<ch-40>)[Chapter 43]], [Vesper Resonance (Realtime DSP & Control)], [`@vesper/resonance` (`packages/vesper-resonance`): `@realtime`, wait-free SPSC rings, automatic PDC delay graphs],
-    [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`crates/vesper-tensor/vesper`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
+    [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`packages/vesper-tensor`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
   ),
   kind: table,
 )
@@ -10886,7 +10886,7 @@ theorem pdc_paths_equal {d : Dag} (h : Compensated d) {s t k₁ k₂ : Nat}
 <ch-41>
 #chapter-deck[Shape Contracts, Quantized Weights, Operator Fusion, and KV-Cache Ownership]
 
-*Vesper Tensor* (`@vesper/tensor`, self-hosted across `crates/vesper-tensor/vesper`, `packages/vesper-check-tensor-types`, and `packages/vesper-egraph`) handles shape-checked tensor compute, operator fusion, and local LLM/VLM inference. Its contracts combine compile-time shape checking (`Tensor[DType, [Dims]]` and region-borrowed `TensorView[r, DType, [Dims]]` under `eff [Tensor]`), mapped quantized weights (`GGUF`, `Safetensors`, `Q4_0`/`Q4_K`, `FP8`, and `MXFP4`), CPU/GPU epilogue fusion, and linear `KvPageLease` serving. Format, backend, and lifecycle coverage require implementation-specific validation.
+*Vesper Tensor* (`@vesper/tensor`, self-hosted across `packages/vesper-tensor`, `packages/vesper-check-tensor-types`, and `packages/vesper-egraph`) handles shape-checked tensor compute, operator fusion, and local LLM/VLM inference. Its contracts combine compile-time shape checking (`Tensor[DType, [Dims]]` and region-borrowed `TensorView[r, DType, [Dims]]` under `eff [Tensor]`), mapped quantized weights (`GGUF`, `Safetensors`, `Q4_0`/`Q4_K`, `FP8`, and `MXFP4`), CPU/GPU epilogue fusion, and linear `KvPageLease` serving. Format, backend, and lifecycle coverage require implementation-specific validation.
 
 === 44.1 Compile-Time Dimension Unification, Operator Fusion, and KV-Lease Guarantees
 <ch-41-1>
@@ -11052,7 +11052,7 @@ theorem gqa_kv_head_index_in_bounds (qHeads kvHeads qh : Nat)
 
 === 44.5 Self-Hosted Symbolic Shape Unifier and `@vesper/egraph` Epilogue Fuser (`@vesper/tensor`)
 <ch-41-5>
-`packages/vesper-check-tensor-types` and `@vesper/tensor` (`crates/vesper-tensor/vesper`) normalize monomial `DimExpr` shapes (`Const`, `Sym`, `Mul`) to verify `[M, K] x [K, N] -> [M, N]` contractions, 32-weight `Q4_0` super-block alignment, even RoPE head widths, and GQA `QHeads % KvHeads == 0` head-group ratios (`gqa_kv_head_index_in_bounds`). At Stage 4, `@vesper/egraph` (`packages/vesper-egraph`) rewrites `Q4MatVec(W, RmsNorm(x, nw, eps))` and trailing `SwiGLU`/residual epilogues into single-pass L1-resident kernels without intermediate HBM materialization.
+`packages/vesper-check-tensor-types` and `@vesper/tensor` (`packages/vesper-tensor`) normalize monomial `DimExpr` shapes (`Const`, `Sym`, `Mul`) to verify `[M, K] x [K, N] -> [M, N]` contractions, 32-weight `Q4_0` super-block alignment, even RoPE head widths, and GQA `QHeads % KvHeads == 0` head-group ratios (`gqa_kv_head_index_in_bounds`). At Stage 4, `@vesper/egraph` (`packages/vesper-egraph`) rewrites `Q4MatVec(W, RmsNorm(x, nw, eps))` and trailing `SwiGLU`/residual epilogues into single-pass L1-resident kernels without intermediate HBM materialization.
 
 = Part VIII. Mechanized Metatheory
 <part-8>

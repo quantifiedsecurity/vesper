@@ -1,0 +1,162 @@
+// Arrow IPC message prefix parsing and buffer descriptor validation for
+// `@vesper/beacon-arrow`.
+
+const MESSAGE_PREFIX_BYTES: u64 = 8;
+const CONTINUATION_LEN: u64 = 4;
+const CONTINUATION_BYTE: u8 = 0xff;
+
+const IPC_PREFIX_OK: u64 = 0;
+const IPC_PREFIX_TRUNCATED: u64 = 1;
+const IPC_PREFIX_EOS: u64 = 2;
+
+const IDX_LEN_0: u64 = 4;
+const IDX_LEN_1: u64 = 5;
+const IDX_LEN_2: u64 = 6;
+const IDX_LEN_3: u64 = 7;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+
+const BUF_OK: u64 = 0;
+const BUF_OUT_OF_BOUNDS: u64 = 1;
+const BUF_MISALIGNED: u64 = 2;
+const IPC_ALIGN_MASK: u64 = 7;
+
+fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
+    match bytes.try_get(idx) {
+        Some(b) => b,
+        None => 0
+    }
+}
+
+// Parses and validates the 8-byte Arrow IPC message prefix (continuation
+// marker + little-endian metadata length) and verifies that `bytes` holds
+// at least `8 + meta_len` bytes.
+// Returns `0` (`IPC_PREFIX_OK`), `1` (`IPC_PREFIX_TRUNCATED`), or `2`
+// (`IPC_PREFIX_EOS`).
+pub fn parse_ipc_message_prefix(in bytes: Slice[u8], inout meta_len: u64) -> u64 {
+    if bytes.len() < MESSAGE_PREFIX_BYTES {
+        return IPC_PREFIX_TRUNCATED;
+    }
+    for i in 0..CONTINUATION_LEN {
+        if byte_at(in bytes, i) != CONTINUATION_BYTE {
+            return IPC_PREFIX_TRUNCATED;
+        }
+    }
+    let b0: u64 = widen_u64(byte_at(in bytes, IDX_LEN_0));
+    let b1: u64 = widen_u64(byte_at(in bytes, IDX_LEN_1));
+    let b2: u64 = widen_u64(byte_at(in bytes, IDX_LEN_2));
+    let b3: u64 = widen_u64(byte_at(in bytes, IDX_LEN_3));
+    let len: u64 = b0 | (b1 << SHIFT_8) | (b2 << SHIFT_16) | (b3 << SHIFT_24);
+    meta_len = len;
+    if len == 0 {
+        return IPC_PREFIX_EOS;
+    }
+    if (bytes.len() -% MESSAGE_PREFIX_BYTES) < len {
+        return IPC_PREFIX_TRUNCATED;
+    }
+    IPC_PREFIX_OK
+}
+
+// Checks buffer bounds (`offset + length <= body_len` without overflow) and
+// 8-byte alignment. Returns `0` (`BUF_OK`), `1` (`BUF_OUT_OF_BOUNDS`), or
+// `2` (`BUF_MISALIGNED`).
+pub fn check_buffer_desc(offset: u64, length: u64, body_len: u64) -> u64 {
+    if offset > body_len || length > (body_len -% offset) {
+        return BUF_OUT_OF_BOUNDS;
+    }
+    if (offset & IPC_ALIGN_MASK) != 0 {
+        return BUF_MISALIGNED;
+    }
+    BUF_OK
+}
+
+const NODE_OK: u64 = 0;
+const NODE_INVALID: u64 = 1;
+const NODE_ROW_LIMIT: u64 = 2;
+const NODE_SHORT_BITMAP: u64 = 3;
+
+const BITS_PER_BYTE_MASK: u64 = 7;
+const BITS_PER_BYTE_SHIFT: u64 = 3;
+const MAX_U64: u64 = 18446744073709551615;
+
+// Validates a field node's lengths (`node_len`, `null_count`), `max_values`
+// row limit, and validity bitmap length when `null_count > 0`.
+pub fn check_field_node(
+    node_len: u64,
+    null_count: u64,
+    max_values: u64,
+    bitmap_len: u64,
+    has_neg: bool,
+) -> u64 {
+    if has_neg || null_count > node_len {
+        return NODE_INVALID;
+    }
+    if node_len > max_values {
+        return NODE_ROW_LIMIT;
+    }
+    if null_count > 0 {
+        if node_len > (MAX_U64 -% BITS_PER_BYTE_MASK) {
+            return NODE_SHORT_BITMAP;
+        }
+        let needed: u64 = (node_len +% BITS_PER_BYTE_MASK) >> BITS_PER_BYTE_SHIFT;
+        if bitmap_len < needed {
+            return NODE_SHORT_BITMAP;
+        }
+    }
+    NODE_OK
+}
+
+// Checks whether `length` is a multiple of element `width` (for `width > 1`).
+// Returns `0` (`BUF_OK`) or `1` (`BUF_OUT_OF_BOUNDS`).
+pub fn check_buffer_width(length: u64, width: u64) -> u64 {
+    if width <= 1 {
+        return BUF_OK;
+    }
+    if (length & (width -% 1)) != 0 {
+        return BUF_OUT_OF_BOUNDS;
+    }
+    BUF_OK
+}
+
+const COMP_OK: u64 = 0;
+const COMP_NO_PREFIX: u64 = 1;
+const COMP_NEG_LEN: u64 = 2;
+const COMP_TOO_LARGE: u64 = 3;
+
+const COMP_PREFIX_BYTES: u64 = 8;
+const MAX_I64_U64: u64 = 9223372036854775807;
+
+// Parses the 8-byte little-endian compressed buffer length prefix in `raw`,
+// checks it against `budget`, and writes `decoded_len`, `is_uncompressed`,
+// and the updated `budget`.
+pub fn compressed_buf_len(
+    in raw: Slice[u8],
+    inout budget: u64,
+    inout decoded_len: u64,
+    inout is_uncompressed: bool,
+) -> u64 {
+    if raw.len() < COMP_PREFIX_BYTES {
+        return COMP_NO_PREFIX;
+    }
+    let declared: u64 = match raw.try_read_u64_le(0) {
+        Some(v) => v,
+        None => return COMP_NO_PREFIX
+    };
+    let len: u64 = if declared == MAX_U64 {
+        is_uncompressed = true;
+        (raw.len() -% COMP_PREFIX_BYTES)
+    } else {
+        if declared > MAX_I64_U64 {
+            return COMP_NEG_LEN;
+        }
+        is_uncompressed = false;
+        declared
+    };
+    if len > budget {
+        return COMP_TOO_LARGE;
+    }
+    budget = budget -% len;
+    decoded_len = len;
+    COMP_OK
+}

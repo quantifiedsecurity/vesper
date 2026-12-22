@@ -1,0 +1,426 @@
+// Checks `@vesper/simd-host`'s vector operations on the running CPU against
+// `@vesper/simd::vvec`, the portable reference, at every register group and
+// with inputs that end at a guard page.
+use @vesper/simd::vvec::{
+    BIN_ADD,
+    BIN_AND,
+    BIN_OR,
+    BIN_XOR,
+    CMP_EQ,
+    CMP_LT,
+    ScanCounts,
+    binary,
+    compare,
+    load_masked,
+    prefix_bits,
+    reduce_xor,
+    scan as scan_words,
+    store_masked,
+};
+use @vesper/simd-host::{
+    Lmul,
+    MASK_WORDS,
+    RVV,
+    SVE,
+    VectorUnit,
+    close,
+    lanes,
+    open,
+    scan,
+    vector_bytes,
+};
+
+const EXIT_FAILED: u64 = 1;
+const EXIT_ABSENT: u64 = 3;
+const STDERR: i32 = 2;
+const BUFFER_BYTES: u64 = 256;
+const ROUNDS: u64 = 64;
+const SCAN_OFFSETS: u64 = 32;
+const SCAN_LENGTHS: u64 = 300;
+const LONG_SCAN: u64 = 65539;
+const XORSHIFT_SEED: u64 = 0x9e3779b97f4a7c15;
+const PASSTHRU: u8 = 0xee;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const ASCII_ZERO: u8 = 48;
+const RADIX: u64 = 10;
+// A page size no smaller than any Linux one.
+const PAGE: u64 = 65536;
+const PROT_NONE: i32 = 0;
+const PROT_READ_WRITE: i32 = 3;
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], n: u64) {
+    let mut divisor: u64 = 1;
+    while n / RADIX >= divisor {
+        divisor = divisor *% RADIX;
+    }
+    while divisor != 0 {
+        r#out.push(ASCII_ZERO +% wrapping_u8(n / divisor % RADIX));
+        divisor = divisor / RADIX;
+    }
+}
+
+// Report a failed check and the two numbers that place it.
+fn fail(in what: Str, a: u64, b: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let mut message = text(in what);
+    message.push(SPACE);
+    push_number(inout message, a);
+    message.push(SPACE);
+    push_number(inout message, b);
+    message.push(NEWLINE);
+    let _ = ReplayLibc::write(STDERR, in message.as_slice());
+    false
+}
+
+fn next(inout state: u64) -> u64 {
+    state = state ^ wrapping_shl_u64(state, 13);
+    state = state ^ wrapping_shr_u64(state, 7);
+    state = state ^ wrapping_shl_u64(state, 17);
+    state
+}
+
+fn random_bytes(inout state: u64, len: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](len);
+    for _ in 0..len {
+        // Few values, so comparisons find equal lanes.
+        r#out.push(wrapping_u8(next(inout state) & 15));
+    }
+    r#out
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](len);
+    r#out.resize(len, 0);
+    r#out
+}
+
+fn words(len: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](len);
+    r#out.resize(len, 0);
+    r#out
+}
+
+// About half the lanes below `n`.
+fn random_bits(inout state: u64, n: u64) -> ChunkSeq[u64] {
+    let mut bits = words(MASK_WORDS);
+    prefix_bits(n, inout bits.as_slice_mut());
+    for i in 0..MASK_WORDS {
+        bits.try_set(i, bits.try_get(i).unwrap_or(0) & next(inout state));
+    }
+    bits
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn predicates(in unit: VectorUnit) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let n = unit.lanes;
+    let mut ok = true;
+    for total in 0..(n *% 2 +% 3) {
+        for step in 0..8 {
+            let offset = step *% (total / 7 +% 1);
+            let left = if total > offset { total -% offset } else { 0 };
+            let mut want = words(MASK_WORDS);
+            prefix_bits(if left < n { left } else { n }, inout want.as_slice_mut());
+            let mut got = words(MASK_WORDS);
+            got.fill(1);
+            if !unit.active_mask(offset, total, inout got.as_slice_mut())
+                || !same_words(in got.as_slice(), in want.as_slice())
+            {
+                ok = fail(in "active mask", offset, total);
+            }
+        }
+    }
+    ok
+}
+
+fn lane_operations(in unit: VectorUnit, inout state: u64) -> bool
+    eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let n = unit.lanes;
+    let mut ok = true;
+    for round in 0..ROUNDS {
+        let a = random_bytes(inout state, n);
+        let b = random_bytes(inout state, n);
+        let bits = random_bits(inout state, n);
+
+        let value = wrapping_u8(next(inout state));
+        let mut got = zeros(n);
+        let mut want = zeros(n);
+        want.fill(value);
+        if !unit.splat(value, inout got.as_slice_mut())
+            || !same(in got.as_slice(), in want.as_slice())
+        {
+            ok = fail(in "splat", round, n);
+        }
+
+        load_masked(in a.as_slice(), in bits.as_slice(), PASSTHRU, n, inout want.as_slice_mut());
+        if !unit.load_masked(
+            in a.as_slice(),
+            in bits.as_slice(),
+            PASSTHRU,
+            inout got.as_slice_mut(),
+        )
+            || !same(in got.as_slice(), in want.as_slice())
+        {
+            ok = fail(in "masked load", round, n);
+        }
+
+        let mut stored = random_bytes(inout state, n);
+        let mut expected = ChunkSeq::new[u8]();
+        expected.extend(in stored.as_slice());
+        store_masked(inout expected.as_slice_mut(), in bits.as_slice(), n, in a.as_slice());
+        if !unit.store_masked(inout stored.as_slice_mut(), in bits.as_slice(), in a.as_slice())
+            || !same(in stored.as_slice(), in expected.as_slice())
+        {
+            ok = fail(in "masked store", round, n);
+        }
+
+        for op in CMP_EQ..(CMP_LT +% 1) {
+            let mut got_bits = words(MASK_WORDS);
+            let mut want_bits = words(MASK_WORDS);
+            compare(op, n, in a.as_slice(), in b.as_slice(), inout want_bits.as_slice_mut());
+            if !unit.compare(op, in a.as_slice(), in b.as_slice(), inout got_bits.as_slice_mut())
+                || !same_words(in got_bits.as_slice(), in want_bits.as_slice())
+            {
+                ok = fail(in "compare", op, round);
+            }
+        }
+
+        for op in BIN_XOR..(BIN_ADD +% 1) {
+            binary(op, n, in a.as_slice(), in b.as_slice(), inout want.as_slice_mut());
+            if !unit.binary(op, in a.as_slice(), in b.as_slice(), inout got.as_slice_mut())
+                || !same(in got.as_slice(), in want.as_slice())
+            {
+                ok = fail(in "lane operation", op, round);
+            }
+        }
+
+        if unit.reduce_xor(in a.as_slice()) != reduce_xor(n, in a.as_slice()) {
+            ok = fail(in "reduce xor", round, n);
+        }
+    }
+    // A buffer shorter than the lanes is refused.
+    let mut short = zeros(n -% 1);
+    if unit.splat(1, inout short.as_slice_mut()) {
+        ok = fail(in "short buffer", n, 0);
+    }
+    ok
+}
+
+fn check_scan(in unit: VectorUnit, in data: Slice[u8], delimiter: u8, place: u64) -> bool
+    eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let want = scan_words(in data, delimiter);
+    let got = unit.scan(in data, delimiter);
+    if got.matches != want.matches || got.xor != want.xor {
+        return fail(in "scan", place, data.len());
+    }
+    true
+}
+
+fn scans(in unit: VectorUnit, inout state: u64) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let data = random_bytes(inout state, LONG_SCAN +% SCAN_OFFSETS);
+    let mut ok = true;
+    for offset in 0..SCAN_OFFSETS {
+        for len in 0..SCAN_LENGTHS {
+            let part = data[offset..(offset +% len)];
+            ok = check_scan(in unit, in part, NEWLINE, offset) && ok;
+        }
+        let long = data[offset..(offset +% LONG_SCAN)];
+        ok = check_scan(in unit, in long, NEWLINE, offset) && ok;
+    }
+    ok
+}
+
+// Loads, stores and scans of every length around the lane count, ending where
+// `page`, whose first byte the unit must never touch, begins.
+fn guarded(in unit: VectorUnit, inout buffer: ChunkSeq[u8], page: u64) -> bool
+    eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let n = unit.lanes;
+    let mut ok = true;
+    let mut all = words(MASK_WORDS);
+    prefix_bits(n, inout all.as_slice_mut());
+    let source = zeros(n);
+    for len in 0..(n *% 2 +% 1) {
+        let start = page -% len;
+        for i in 0..len {
+            buffer.try_set(start +% i, wrapping_u8(i));
+        }
+        let mut loaded = zeros(n);
+        if !unit.load_masked(
+            in buffer[start..page],
+            in all.as_slice(),
+            PASSTHRU,
+            inout loaded.as_slice_mut(),
+        ) {
+            ok = fail(in "guarded load", len, n);
+        }
+        for i in 0..n {
+            let want = if i < len { wrapping_u8(i) } else { PASSTHRU };
+            if loaded.try_get(i).unwrap_or(0) != want {
+                ok = fail(in "guarded load value", len, i);
+            }
+        }
+        ok = check_scan(in unit, in buffer[start..page], NEWLINE, len) && ok;
+        if !unit.store_masked(inout buffer[start..page], in all.as_slice(), in source.as_slice()) {
+            ok = fail(in "guarded store", len, n);
+        }
+        for i in 0..len {
+            let want = if i < n { 0 } else { wrapping_u8(i) };
+            if buffer.try_get(start +% i).unwrap_or(1) != want {
+                ok = fail(in "guarded store value", len, i);
+            }
+        }
+    }
+    ok
+}
+
+// A masked store into the first `len` bytes of a longer buffer leaves the rest.
+fn short_stores(in unit: VectorUnit) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let n = unit.lanes;
+    let mut ok = true;
+    let mut all = words(MASK_WORDS);
+    prefix_bits(n, inout all.as_slice_mut());
+    let source = zeros(n);
+    for len in 0..(n +% 1) {
+        let mut buffer = zeros(n *% 2);
+        buffer.fill(PASSTHRU);
+        if !unit.store_masked(inout buffer[0..len], in all.as_slice(), in source.as_slice()) {
+            ok = fail(in "short store", len, n);
+        }
+        for i in 0..(n *% 2) {
+            let want = if i < len { 0 } else { PASSTHRU };
+            if buffer.try_get(i).unwrap_or(1) != want {
+                ok = fail(in "short store value", len, i);
+            }
+        }
+    }
+    ok
+}
+
+// `guarded` with an inaccessible page inside a buffer of its own.
+fn with_guard(in unit: VectorUnit) -> bool eff [Ffi[HostC], Ffi[ReplayLibc]] {
+    let mut buffer = zeros(PAGE *% 3);
+    let base = ReplayLibc::address_of(in buffer.as_slice(), 0);
+    // The first page boundary at least a page into the buffer.
+    let page = PAGE *% 2 -% (base % PAGE);
+    if ReplayLibc::mprotect(base +% page, PAGE, PROT_NONE) != 0 {
+        return fail(in "guard page", PAGE, 0);
+    }
+    let ok = guarded(in unit, inout buffer, page);
+    if ReplayLibc::mprotect(base +% page, PAGE, PROT_READ_WRITE) != 0 {
+        return fail(in "guard removal", PAGE, 0);
+    }
+    ok
+}
+
+// Every register group of `isa`, whose one register holds `bytes`.
+fn present(isa: u32, bytes: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
+    let mut ok = true;
+    let mut state = XORSHIFT_SEED;
+    for group in Lmul::M1..(Lmul::M8 +% 1) {
+        let width = if isa == RVV {
+            wrapping_shl_u64(bytes, group)
+        } else {
+            bytes
+        };
+        // SVE without SVE2 has the operations but not the kernel profile.
+        let profile = lanes(group);
+        if profile != 0 && profile != width || profile == 0 && isa == RVV && width <= BUFFER_BYTES {
+            ok = fail(in "profile lanes", widen_u64(group), profile);
+        }
+        match open(isa, group) {
+            Option::None => {
+                if width <= BUFFER_BYTES {
+                    ok = fail(in "open", widen_u64(group), width);
+                }
+            },
+            Option::Some(unit) => {
+                if unit.lanes != width || width > BUFFER_BYTES {
+                    ok = fail(in "lanes", unit.lanes, width);
+                }
+                ok = predicates(in unit) && ok;
+                ok = lane_operations(in unit, inout state) && ok;
+                ok = scans(in unit, inout state) && ok;
+                ok = with_guard(in unit) && ok;
+                ok = short_stores(in unit) && ok;
+                close(sink unit);
+            },
+        }
+    }
+    let data = random_bytes(inout state, LONG_SCAN);
+    let want = scan_words(in data.as_slice(), NEWLINE);
+    match scan(in data.as_slice(), NEWLINE) {
+        Option::Some(got) => {
+            if got.matches != want.matches || got.xor != want.xor {
+                ok = fail(in "one-shot scan", got.matches, want.matches);
+            }
+        },
+        Option::None => {
+            ok = fail(in "one-shot scan", 0, 0);
+        },
+    }
+    ok
+}
+
+// Without a vector unit every entry point reports it missing.
+fn absent() -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
+    let mut ok = true;
+    for isa in SVE..(RVV +% 1) {
+        match open(isa, Lmul::M1) {
+            Option::None => {},
+            Option::Some(unit) => {
+                close(sink unit);
+                ok = fail(in "open without a unit", widen_u64(isa), 0);
+            },
+        }
+    }
+    if lanes(Lmul::M1) != 0 {
+        ok = fail(in "lanes without a unit", 0, 0);
+    }
+    let data = zeros(1);
+    if scan(in data.as_slice(), NEWLINE).is_some() {
+        ok = fail(in "scan without a unit", 0, 0);
+    }
+    ok
+}
+
+pub fn main() -> u64 eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
+    let sve = vector_bytes(SVE);
+    let rvv = vector_bytes(RVV);
+    if sve == 0 && rvv == 0 {
+        return if absent() { EXIT_ABSENT } else { EXIT_FAILED };
+    }
+    let ok = if sve != 0 {
+        present(SVE, sve)
+    } else {
+        present(RVV, rvv)
+    };
+    if ok { 0 } else { EXIT_FAILED }
+}

@@ -1,0 +1,2539 @@
+// The OTAP consumer: `BatchArrowRecords` back to spans, metrics and logs with
+// their resources, scopes, attributes, events, links and exemplars.
+//
+// Streams are keyed by schema id. A payload with an unknown id starts a new
+// IPC stream, dropping any other stream of the same payload type (the
+// producer reset it). Each payload holds exactly one record batch.
+//
+// Id columns are decoded as upstream's Go decoder does: delta and quasi-delta
+// by default, absolute when the field carries `encoding=plain`. Resource and
+// scope boundaries follow it too: a new resource (scope) starts whenever the
+// accumulated `resource.id` (`scope.id`) changes.
+//
+// All input is untrusted. Every limit violation, malformed protobuf or IPC
+// message, schema mismatch, id overflow and dangling or unused reference is a
+// typed error, and any error drops all stream state.
+use @vesper/beacon-arrow::{otap_checked_total, otap_id_codec};
+use @vesper/beacon-arrow-ipc::{
+    FAULT_DECOMPRESSED,
+    FAULT_ROW_LIMIT,
+    FAULT_TRUNCATED,
+    Reader,
+    reader_begin,
+    reader_bounded,
+    reader_fault,
+    reader_holds_record,
+    reader_next,
+    reader_remaining,
+    reader_table,
+};
+use @vesper/beacon-arrow-ipc::table::{ColumnTable, LIST, NULL_SLOT, column_table_new};
+use @vesper/beacon-arrow::id_codecs::decode_ids;
+use @vesper/beacon-arrow::proto::is_utf8;
+use @vesper/beacon-arrow::scalars::{
+    MISSING_MAIN,
+    MIXED_MAINS,
+    SIGNAL_NONE,
+    add_payload,
+    batch_signal,
+};
+use @vesper/prism-hpack::{
+    HpackError,
+    HpackLimits,
+    HpackZeroDecoder,
+    decode_hpack_stream,
+    hpack_zero_decoder,
+};
+use self::columns::{
+    Cell,
+    Ids,
+    NONE_COLUMN,
+    binaries,
+    child,
+    field_of,
+    find,
+    fixed,
+    ids,
+    lists,
+    need,
+    numbers,
+    require_struct,
+    row_valid,
+    strings,
+    want_bool,
+    want_duration,
+    want_f64,
+    want_i32,
+    want_i64,
+    want_time,
+    want_u32,
+    want_u64,
+    want_u8,
+};
+use self::index::{Groups, IdMap, add, by_parent, claim, finish, groups, id_map, insert, lookup};
+use self::model::{
+    ABSENT,
+    ArrowPayload,
+    Attribute,
+    BatchArrowRecords,
+    Buckets,
+    COL_AGGREGATION_TEMPORALITY,
+    COL_BODY,
+    COL_BODY_BOOL,
+    COL_BODY_BYTES,
+    COL_BODY_DOUBLE,
+    COL_BODY_INT,
+    COL_BODY_SER,
+    COL_BODY_STR,
+    COL_BOOL,
+    COL_BUCKET_COUNTS,
+    COL_BYTES,
+    COL_CODE,
+    COL_COUNT,
+    COL_DESCRIPTION,
+    COL_DOUBLE,
+    COL_DOUBLE_VALUE,
+    COL_DROPPED_ATTRIBUTES_COUNT,
+    COL_DROPPED_EVENTS_COUNT,
+    COL_DROPPED_LINKS_COUNT,
+    COL_DURATION_TIME_UNIX_NANO,
+    COL_EVENT_NAME,
+    COL_EXEMPLARS_ID,
+    COL_EXEMPLARS_PARENT_ID,
+    COL_EXEMPLAR_VALUE,
+    COL_EXPLICIT_BOUNDS,
+    COL_EXP_HISTOGRAM_DPS_ID,
+    COL_EXP_HISTOGRAM_DP_ATTRS_PARENT_ID,
+    COL_EXP_HISTOGRAM_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    COL_FLAGS,
+    COL_HISTOGRAM_DPS_ID,
+    COL_HISTOGRAM_DP_ATTRS_PARENT_ID,
+    COL_HISTOGRAM_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    COL_ID,
+    COL_INT,
+    COL_INT_VALUE,
+    COL_IS_MONOTONIC,
+    COL_KEY,
+    COL_KIND,
+    COL_LOG_ATTRS_PARENT_ID,
+    COL_MAX,
+    COL_METRIC_TYPE,
+    COL_MIN,
+    COL_NAME,
+    COL_NEGATIVE,
+    COL_NUMBER_DPS_ID,
+    COL_NUMBER_DP_ATTRS_PARENT_ID,
+    COL_NUMBER_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    COL_OBSERVED_TIME_UNIX_NANO,
+    COL_OFFSET,
+    COL_PARENT_ID,
+    COL_PARENT_SPAN_ID,
+    COL_POSITIVE,
+    COL_RESOURCE,
+    COL_RESOURCE_ATTRS_PARENT_ID,
+    COL_RESOURCE_ID,
+    COL_SCALE,
+    COL_SCHEMA_URL,
+    COL_SCOPE,
+    COL_SCOPE_ATTRS_PARENT_ID,
+    COL_SCOPE_ID,
+    COL_SER,
+    COL_SEVERITY_NUMBER,
+    COL_SEVERITY_TEXT,
+    COL_SPAN_ATTRS_PARENT_ID,
+    COL_SPAN_EVENTS_ID,
+    COL_SPAN_EVENTS_NAME,
+    COL_SPAN_EVENTS_PARENT_ID,
+    COL_SPAN_EVENTS_TIME_UNIX_NANO,
+    COL_SPAN_EVENT_ATTRS_PARENT_ID,
+    COL_SPAN_ID,
+    COL_SPAN_LINKS_ID,
+    COL_SPAN_LINKS_PARENT_ID,
+    COL_SPAN_LINKS_SPAN_ID,
+    COL_SPAN_LINKS_TRACE_ID,
+    COL_SPAN_LINK_ATTRS_PARENT_ID,
+    COL_START_TIME_UNIX_NANO,
+    COL_STATUS,
+    COL_STATUS_MESSAGE,
+    COL_STR,
+    COL_SUM,
+    COL_TIME_UNIX_NANO,
+    COL_TRACE_ID,
+    COL_TRACE_STATE,
+    COL_TYPE,
+    COL_UNIT,
+    COL_VERSION,
+    COL_ZERO_COUNT,
+    COL_ZERO_THRESHOLD,
+    DecodeError,
+    Decoded,
+    Event,
+    Exemplar,
+    ExpHistogram,
+    Group,
+    Header,
+    Histogram,
+    Kind,
+    Link,
+    Log,
+    METRIC_EXP_HISTOGRAM,
+    METRIC_GAUGE,
+    METRIC_HISTOGRAM,
+    METRIC_SUM,
+    Metric,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    NUMBER_NONE,
+    Number,
+    Resource,
+    Scope,
+    SpanRow,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+    byte_buffer,
+    code_error,
+    column_error,
+    empty_decoded,
+    error,
+    no_error,
+    no_group,
+    no_text,
+    word_buffer,
+};
+use self::values::{
+    ENTRY_WEIGHT,
+    TYPE_BOOL,
+    TYPE_BYTES,
+    TYPE_DOUBLE,
+    TYPE_EMPTY,
+    TYPE_INT,
+    TYPE_MAP,
+    TYPE_SLICE,
+    TYPE_STR,
+    add_weight,
+    decode_ser,
+    leaf,
+    node_at,
+    weight,
+};
+
+// What to do with a batch's `headers` (HPACK-encoded gRPC metadata).
+pub const HEADERS_REJECT: u64 = 0;
+pub const HEADERS_KEEP_RAW: u64 = 1;
+pub const HEADERS_DECODE: u64 = 2;
+
+// Payload type codes.
+const RESOURCE_ATTRS: u64 = 1;
+const SCOPE_ATTRS: u64 = 2;
+const METRICS: u64 = 10;
+const NUMBER_POINTS: u64 = 11;
+const HISTOGRAM_POINTS: u64 = 13;
+const EXP_HISTOGRAM_POINTS: u64 = 14;
+const NUMBER_ATTRS: u64 = 15;
+const HISTOGRAM_ATTRS: u64 = 17;
+const EXP_HISTOGRAM_ATTRS: u64 = 18;
+const NUMBER_EXEMPLARS: u64 = 19;
+const HISTOGRAM_EXEMPLARS: u64 = 20;
+const EXP_HISTOGRAM_EXEMPLARS: u64 = 21;
+const NUMBER_EXEMPLAR_ATTRS: u64 = 22;
+const HISTOGRAM_EXEMPLAR_ATTRS: u64 = 23;
+const EXP_HISTOGRAM_EXEMPLAR_ATTRS: u64 = 24;
+const LOGS: u64 = 30;
+const LOG_ATTRS: u64 = 31;
+const SPANS: u64 = 40;
+const SPAN_ATTRS: u64 = 41;
+const SPAN_EVENTS: u64 = 42;
+const SPAN_LINKS: u64 = 43;
+const SPAN_EVENT_ATTRS: u64 = 44;
+const SPAN_LINK_ATTRS: u64 = 45;
+
+const SIGNAL_TRACES: u64 = 1;
+const SIGNAL_METRICS: u64 = 2;
+const SIGNAL_LOGS: u64 = 3;
+
+const CODEC_PLAIN: u64 = 0;
+const CODEC_DELTA: u64 = 1;
+const CODEC_QUASI: u64 = 2;
+const CODEC_BAD: u64 = 3;
+
+const TRACE_ID_BYTES: u64 = 16;
+const SPAN_ID_BYTES: u64 = 8;
+const MAX_ROWS: u64 = 65536;
+const DECODE_OK: u64 = 0;
+const HPACK_ENTRY_OVERHEAD: u64 = 32;
+const U16_MAX: u64 = 65535;
+const SIGN_BIT: u64 = 9223372036854775808;
+const MAGNITUDE: u64 = 9223372036854775807;
+const EXPONENT_BITS: u64 = 9218868437227405312;
+const SIGN_EXTEND_32: u64 = 18446744069414584320;
+const I32_SIGN: u64 = 2147483648;
+const I32_MAX: u64 = 2147483647;
+const MAX_U32: u64 = 4294967295;
+// The exponential histogram scales, -10 to 20, as sign-extended i32.
+const MIN_EXP_SCALE: u64 = 18446744073709551606;
+const MAX_EXP_SCALE: u64 = 20;
+
+pub copy struct DecodeLimits {
+    pub max_payloads: u64,
+    pub max_streams: u64,
+    pub max_schema_id_bytes: u64,
+    // IPC bytes of one payload.
+    pub max_payload_bytes: u64,
+    // IPC bytes accepted over a stream's lifetime, plus the bytes its
+    // compressed buffers decompressed to (bounds dictionary growth).
+    pub max_stream_bytes: u64,
+    // Rows of any one payload.
+    pub max_rows: u64,
+    // Bytes one payload's compressed IPC buffers may decompress to.
+    pub max_decompressed_bytes: u64,
+    // Bytes of strings one batch may decode into. Dictionary columns expand
+    // each referenced value per row, so this bounds the expansion.
+    pub max_decoded_string_bytes: u64,
+    pub headers: u64,
+    // The `headers` bytes, and decoded field bytes, of one batch.
+    pub max_header_bytes: u64,
+    pub max_header_table: u64,
+}
+
+pub fn default_limits() -> DecodeLimits {
+    DecodeLimits {
+        max_payloads: 16,
+        max_streams: 16,
+        max_schema_id_bytes: 128,
+        max_payload_bytes: 16777216,
+        max_stream_bytes: 268435456,
+        max_rows: MAX_ROWS,
+        max_decompressed_bytes: 67108864,
+        max_decoded_string_bytes: 67108864,
+        headers: HEADERS_REJECT,
+        max_header_bytes: 0,
+        max_header_table: 0,
+    }
+}
+
+struct RxStream {
+    name: ChunkSeq[u8],
+    kind: u64,
+    reader: Reader,
+    remaining: u64,
+}
+
+pub struct Decoder {
+    limits: DecodeLimits,
+    streams: ChunkSeq[RxStream],
+    hpack: HpackZeroDecoder,
+}
+
+pub fn decoder_new(limits: DecodeLimits) -> Decoder {
+    Decoder { limits, streams: ChunkSeq::new[RxStream](), hpack: hpack_zero_decoder() }
+}
+
+pub fn stream_count(in decoder: Decoder) -> u64 {
+    decoder.streams.len()
+}
+
+pub fn reset(inout decoder.{streams, hpack}: Decoder) {
+    decoder.streams.clear();
+    decoder.hpack = hpack_zero_decoder();
+}
+
+// The record batches of one `BatchArrowRecords`, by payload type.
+struct Records {
+    kinds: ChunkSeq[u64],
+    tables: ChunkSeq[ColumnTable],
+}
+
+fn record_of(in records: Records, kind: u64) -> u64 {
+    for i in 0..records.kinds.len() {
+        if records.kinds.try_get(i) == Option::Some(kind) {
+            return i;
+        }
+    }
+    NONE_COLUMN
+}
+
+pub fn decode(inout decoder: Decoder, in input: BatchArrowRecords) -> Result[Decoded, DecodeError] {
+    let mut batch = empty_decoded(input.batch_id);
+    let failure = handle Fail[DecodeError] in {
+        decode_batch(inout decoder, in input, inout batch);
+        no_error()
+    } with {
+        return value => value,
+        raise(e, _) => e,
+    };
+    if failure.kind == Kind::NoError {
+        Result::Ok(batch)
+    } else {
+        reset(inout decoder);
+        Result::Err(failure)
+    }
+}
+
+fn known_payload(kind: u64) -> bool {
+    kind <= SCOPE_ATTRS
+        || (kind >= METRICS && kind <= 26)
+        || kind == LOGS
+        || kind == LOG_ATTRS
+        || (kind >= SPANS && kind <= SPAN_LINK_ATTRS)
+}
+
+fn decode_batch(
+    inout decoder.{hpack, limits, streams}: Decoder,
+    in input: BatchArrowRecords,
+    inout batch: Decoded,
+) eff [Fail[DecodeError]] {
+    let limits = decoder.limits;
+    let mut budget = limits.max_decoded_string_bytes;
+    let header_len = input.headers.len();
+    if limits.headers == HEADERS_REJECT {
+        if header_len != 0 {
+            Fail::raise(error(Kind::HeadersUnsupported));
+        }
+    } else if header_len > limits.max_header_bytes {
+        Fail::raise(error(Kind::HeadersTooLarge));
+    }
+    batch.headers.extend(in input.headers.as_slice());
+    if limits.headers == HEADERS_DECODE && header_len != 0 {
+        decode_headers(inout decoder, limits, in input, inout batch);
+    }
+    if input.payloads.len() > limits.max_payloads {
+        Fail::raise(error(Kind::TooManyPayloads));
+    }
+    let mut records = Records { kinds: ChunkSeq::new[u64](), tables: ChunkSeq::new[ColumnTable]() };
+    let mut main = SIGNAL_NONE;
+    let mut required = SIGNAL_NONE;
+    for i in 0..input.payloads.len() {
+        match input.payloads.try_get(i) {
+            Option::Some(payload) => {
+                accept(
+                    inout decoder,
+                    limits,
+                    in payload,
+                    inout records,
+                    inout main,
+                    inout required,
+                    inout batch,
+                );
+            },
+            Option::None => break,
+        }
+    }
+    let signal = batch_signal(main, required);
+    if signal == MIXED_MAINS {
+        Fail::raise(error(Kind::MixedSignals));
+    }
+    if signal == MISSING_MAIN {
+        Fail::raise(error(Kind::MissingMainRecord));
+    }
+    if signal == SIGNAL_TRACES {
+        traces(in records, inout batch, inout budget);
+    } else if signal == SIGNAL_METRICS {
+        metrics(in records, inout batch, inout budget);
+    } else if signal == SIGNAL_LOGS {
+        logs(in records, inout batch, inout budget);
+    }
+}
+
+fn accept(
+    inout decoder.{streams}: Decoder,
+    limits: DecodeLimits,
+    in payload: ArrowPayload,
+    inout records: Records,
+    inout main: u64,
+    inout required: u64,
+    inout batch.{text}: Decoded,
+) eff [Fail[DecodeError]] {
+    let kind = payload.kind;
+    if !known_payload(kind) {
+        Fail::raise(code_error(Kind::UnknownPayloadType, kind));
+    }
+    if !add_payload(wrapping_i64(kind), inout main, inout required) {
+        Fail::raise(code_error(Kind::UnsupportedPayloadType, kind));
+    }
+    if record_of(in records, kind) != NONE_COLUMN {
+        Fail::raise(code_error(Kind::DuplicatePayloadType, kind));
+    }
+    let name_len = payload.schema_id.len();
+    if name_len == 0 || name_len > limits.max_schema_id_bytes {
+        Fail::raise(error(Kind::BadSchemaId));
+    }
+    if payload.record.len() > limits.max_payload_bytes {
+        Fail::raise(error(Kind::MessageTooLarge));
+    }
+    let mut table = column_table_new();
+    feed(inout decoder, limits, in payload, inout table);
+    keep_text(inout table, inout batch);
+    records.kinds.push(kind);
+    records.tables.push(sink table);
+}
+
+// Move the table's bytes into the batch's text, which its slots and names
+// then index. A list slot is a run of child rows, not of bytes.
+fn keep_text(inout table.{bytes, fields, slots}: ColumnTable, inout batch.{text}: Decoded) {
+    let base = batch.text.len();
+    batch.text.extend(in table.bytes.as_slice());
+    table.bytes.clear();
+    for i in 0..table.fields.len() {
+        match table.fields.try_get(i) {
+            Option::Some(found) => {
+                let mut field = found;
+                field.name_start = field.name_start +% base;
+                field.encoding_start = field.encoding_start +% base;
+                let _ = table.fields.try_set(i, field);
+                if field.tag != LIST {
+                    for row in 0..field.rows {
+                        move_slot(inout table, field.first +% row, base);
+                    }
+                }
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn move_slot(inout table.{slots}: ColumnTable, at: u64, base: u64) {
+    match table.slots.try_get(at) {
+        Option::Some(found) => {
+            let mut slot = found;
+            if slot.len != NULL_SLOT {
+                slot.start = slot.start +% base;
+                let _ = table.slots.try_set(at, slot);
+            }
+        },
+        Option::None => {},
+    }
+}
+
+fn stream_index(
+    inout decoder.{streams}: Decoder,
+    limits: DecodeLimits,
+    in payload: ArrowPayload,
+) -> u64 eff [Fail[DecodeError]] {
+    let limit = limits.max_stream_bytes;
+    let count = decoder.streams.len();
+    let mut same_kind = count;
+    for i in 0..count {
+        match decoder.streams.try_get(i) {
+            Option::Some(stream) => {
+                if stream.name.as_slice().eq(in payload.schema_id.as_slice()) {
+                    if stream.kind != payload.kind {
+                        Fail::raise(error(Kind::PayloadTypeChanged));
+                    }
+                    return i;
+                }
+                if stream.kind == payload.kind {
+                    same_kind = i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in payload.schema_id.as_slice());
+    let fresh = RxStream {
+        name,
+        kind: payload.kind,
+        reader: reader_bounded(limit),
+        remaining: limit,
+    };
+    if same_kind != count {
+        match decoder.streams.try_get_mut(same_kind) {
+            Option::Some(stream) => {
+                stream = fresh;
+            },
+            Option::None => Fail::raise(error(Kind::Ipc)),
+        }
+        return same_kind;
+    }
+    if count >= limits.max_streams {
+        Fail::raise(error(Kind::StreamsExhausted));
+    }
+    decoder.streams.push(sink fresh);
+    count
+}
+
+fn charge_stream(inout remaining: u64, bytes: u64) eff [Fail[DecodeError]] {
+    if bytes > remaining {
+        Fail::raise(error(Kind::StreamTooLarge));
+    }
+    remaining = remaining -% bytes;
+}
+
+fn feed(
+    inout decoder.{streams}: Decoder,
+    limits: DecodeLimits,
+    in payload: ArrowPayload,
+    inout table: ColumnTable,
+) eff [Fail[DecodeError]] {
+    let index = stream_index(inout decoder, limits, in payload);
+    match decoder.streams.try_get_mut(index) {
+        Option::Some(stream) => {
+            charge_stream(inout stream.remaining, payload.record.len());
+            read_records(inout stream.reader, in payload, limits, inout table);
+            let decompressed = limits.max_decompressed_bytes -% reader_remaining(in stream.reader);
+            charge_stream(inout stream.remaining, decompressed);
+        },
+        Option::None => Fail::raise(error(Kind::Ipc)),
+    }
+}
+
+fn read_records(
+    inout reader: Reader,
+    in payload: ArrowPayload,
+    limits: DecodeLimits,
+    inout table: ColumnTable,
+) eff [Fail[DecodeError]] {
+    let input = payload.record.as_slice();
+    if !reader_begin(inout reader, limits.max_rows, limits.max_decompressed_bytes) {
+        Fail::raise(error(Kind::Ipc));
+    }
+    let mut at: u64 = 0;
+    let mut count: u64 = 0;
+    while at < input.len() {
+        let consumed = reader_next(inout reader, in input[at..input.len()]);
+        if consumed == 0 {
+            let fault = reader_fault(in reader);
+            if fault == FAULT_TRUNCATED {
+                Fail::raise(error(Kind::TruncatedMessage));
+            }
+            if fault == FAULT_ROW_LIMIT {
+                Fail::raise(error(Kind::RowLimit));
+            }
+            if fault == FAULT_DECOMPRESSED {
+                Fail::raise(error(Kind::DecompressedTooLarge));
+            }
+            Fail::raise(error(Kind::Ipc));
+        }
+        at = at +% consumed;
+        if reader_holds_record(in reader) {
+            if count == 0 && !reader_table(in reader, inout table) {
+                Fail::raise(error(Kind::Ipc));
+            }
+            count = count +% 1;
+        }
+    }
+    if count != 1 {
+        Fail::raise(code_error(Kind::RecordBatchCount, count));
+    }
+}
+
+fn decode_headers(
+    inout decoder.{hpack}: Decoder,
+    limits: DecodeLimits,
+    in input: BatchArrowRecords,
+    inout batch.{header_fields, text}: Decoded,
+) eff [Fail[DecodeError]] {
+    let max = limits.max_header_bytes;
+    let bounds = HpackLimits {
+        max_block_bytes: max,
+        max_fields: max / HPACK_ENTRY_OVERHEAD +% 1,
+        max_header_list_bytes: max,
+    };
+    let block = match decode_hpack_stream(
+        inout decoder.hpack,
+        in input.headers.as_slice(),
+        bounds,
+        limits.max_header_table,
+    ) {
+        Result::Ok(block) => block,
+        Result::Err(e) => {
+            if e == HpackError::HpackHeaderListTooLarge || e == HpackError::HpackTooManyFields {
+                Fail::raise(error(Kind::HeadersTooLarge));
+            }
+            Fail::raise(error(Kind::BadHeaders))
+        },
+    };
+    let mut used: u64 = 0;
+    let mut bad_name = false;
+    for i in 0..block.fields.len() {
+        match block.fields.try_get(i) {
+            Option::Some(field) => {
+                used = used +% HPACK_ENTRY_OVERHEAD +% (field.value_end -% field.name_start);
+                if used > max {
+                    Fail::raise(error(Kind::HeadersTooLarge));
+                }
+                if !is_utf8(in block.bytes.as_slice(), field.name_start, field.value_start) {
+                    bad_name = true;
+                }
+                let name_start = batch.text.len();
+                batch.text.extend(in block.bytes.as_slice()[field.name_start..field.value_start]);
+                let value_start = batch.text.len();
+                batch.text.extend(in block.bytes.as_slice()[field.value_start..field.value_end]);
+                batch.header_fields.push(Header {
+                    name: Text { start: name_start, len: value_start -% name_start },
+                    value: Text { start: value_start, len: batch.text.len() -% value_start },
+                });
+            },
+            Option::None => break,
+        }
+    }
+    if bad_name {
+        Fail::raise(error(Kind::BadHeaders));
+    }
+}
+
+// ------------------------------------------------------------------ cells
+
+fn cell_at(in cells: Slice[Cell], row: u64) -> Cell {
+    match cells.try_get(row) {
+        Option::Some(cell) => cell,
+        Option::None => Cell { present: false, bits: 0 },
+    }
+}
+
+fn optional(in cells: ChunkSeq[Cell], row: u64) -> Option[u64] {
+    let cell = cell_at(in cells.as_slice(), row);
+    if cell.present {
+        Option::Some(cell.bits)
+    } else {
+        Option::None
+    }
+}
+
+// An i32 cell, sign-extended.
+fn signed_optional(in cells: ChunkSeq[Cell], row: u64) -> Option[u64] {
+    let cell = cell_at(in cells.as_slice(), row);
+    if !cell.present {
+        Option::None
+    } else if (cell.bits & I32_SIGN) != 0 {
+        Option::Some(cell.bits | SIGN_EXTEND_32)
+    } else {
+        Option::Some(cell.bits)
+    }
+}
+
+fn or_zero(in cells: ChunkSeq[Cell], row: u64) -> u64 {
+    let cell = cell_at(in cells.as_slice(), row);
+    if cell.present { cell.bits } else { 0 }
+}
+
+fn required_value(in cells: ChunkSeq[Cell], row: u64, name: u64) -> u64 eff [Fail[DecodeError]] {
+    let cell = cell_at(in cells.as_slice(), row);
+    if !cell.present {
+        Fail::raise(column_error(Kind::NullValue, name));
+    }
+    cell.bits
+}
+
+fn text_at(in texts: Slice[Text], row: u64) -> Text {
+    match texts.try_get(row) {
+        Option::Some(text) => text,
+        Option::None => no_text(),
+    }
+}
+
+fn required_text(in texts: ChunkSeq[Text], row: u64, name: u64) -> Text eff [Fail[DecodeError]] {
+    let text = text_at(in texts.as_slice(), row);
+    if text.len == ABSENT {
+        Fail::raise(column_error(Kind::NullValue, name));
+    }
+    text
+}
+
+fn require_all(in texts: ChunkSeq[Text], name: u64) eff [Fail[DecodeError]] {
+    for i in 0..texts.len() {
+        let _ = required_text(in texts, i, name);
+    }
+}
+
+fn group_at(in groups: Slice[Group], row: u64) -> Group {
+    match groups.try_get(row) {
+        Option::Some(group) => group,
+        Option::None => no_group(),
+    }
+}
+
+fn same_text(in batch: Decoded, a: Text, b: Text) -> bool {
+    a.len == b.len
+        && (a.len == ABSENT
+            || batch.text
+                .as_slice()[a.start..a.start +% a.len]
+                .eq(in batch.text.as_slice()[b.start..b.start +% b.len]))
+}
+
+// A nanosecond time, which must not be negative.
+fn time(value: Option[u64], name: u64) -> Option[u64] eff [Fail[DecodeError]] {
+    match value {
+        Option::Some(t) => {
+            if t >= SIGN_BIT {
+                Fail::raise(column_error(Kind::NegativeTime, name));
+            }
+        },
+        Option::None => {},
+    }
+    value
+}
+
+fn required_time(in cells: ChunkSeq[Cell], row: u64, name: u64) -> u64 eff [Fail[DecodeError]] {
+    let value = required_value(in cells, row, name);
+    if value >= SIGN_BIT {
+        Fail::raise(column_error(Kind::NegativeTime, name));
+    }
+    value
+}
+
+// ------------------------------------------------------------------ ids
+
+fn codec(in table: ColumnTable, in batch: Decoded, column: u64, default: u64, name: u64) -> u64
+    eff [Fail[DecodeError]] {
+    let field = field_of(in table, column);
+    if !field.has_encoding {
+        return default;
+    }
+    let end = field.encoding_start +% field.encoding_len;
+    let code = otap_id_codec(in batch.text.as_slice()[field.encoding_start..end], default);
+    if code == CODEC_BAD {
+        Fail::raise(column_error(Kind::BadIdEncoding, name));
+    }
+    code
+}
+
+fn typed_ids(in cells: ChunkSeq[Cell]) -> ChunkSeq[u32] {
+    let mut values = ChunkSeq::new[u32]();
+    for i in 0..cells.len() {
+        values.push(wrapping_u32(or_zero(in cells, i)));
+    }
+    values
+}
+
+fn run_ids(
+    inout values: ChunkSeq[u32],
+    in valid: Slice[u8],
+    in same: Slice[u8],
+    max: u64,
+    name: u64,
+) eff [Fail[DecodeError]] {
+    if decode_ids(inout values.as_slice_mut(), in valid, in same, max) != DECODE_OK {
+        Fail::raise(column_error(Kind::IdOverflow, name));
+    }
+}
+
+// Delta (each non-null value adds to the previous non-null id) or plain.
+fn delta_ids(in table: ColumnTable, in batch: Decoded, column: u64, name: u64) -> ChunkSeq[Cell]
+    eff [Fail[DecodeError]] {
+    let Ids { cells, max } = ids(in table, in batch.text, column, name);
+    if codec(in table, in batch, column, CODEC_DELTA, name) == CODEC_PLAIN {
+        return cells;
+    }
+    let mut values = typed_ids(in cells);
+    let mut valid = byte_buffer();
+    for i in 0..cells.len() {
+        valid.push(
+            if cell_at(in cells.as_slice(), i).present {
+                1
+            } else {
+                0
+            }
+        );
+    }
+    let same = ChunkSeq::new[u8]();
+    run_ids(inout values, in valid.as_slice(), in same.as_slice(), max, name);
+    let mut decoded = ChunkSeq::new[Cell]();
+    for i in 0..cells.len() {
+        let present = cell_at(in cells.as_slice(), i).present;
+        decoded.push(Cell { present, bits: widen_u64(values.try_get(i).unwrap_or(0)) });
+    }
+    decoded
+}
+
+// Optional delta ids; `rows` null cells when the column is absent.
+fn optional_ids(in table: ColumnTable, in batch: Decoded, name: u64, rows: u64) -> ChunkSeq[Cell]
+    eff [Fail[DecodeError]] {
+    let column = find(in table, in batch.text, name);
+    if column == NONE_COLUMN {
+        let mut cells = ChunkSeq::new[Cell]();
+        cells.resize(rows, Cell { present: false, bits: 0 });
+        return cells;
+    }
+    delta_ids(in table, in batch, column, name)
+}
+
+// Quasi-delta: a difference to the previous row's id when `same` marks it.
+fn quasi_ids(
+    in table: ColumnTable,
+    in batch: Decoded,
+    column: u64,
+    in same: Slice[u8],
+    name: u64,
+) -> ChunkSeq[u64] eff [Fail[DecodeError]] {
+    let Ids { cells, max } = ids(in table, in batch.text, column, name);
+    let quasi = codec(in table, in batch, column, CODEC_QUASI, name) == CODEC_QUASI;
+    let mut values = ChunkSeq::new[u32]();
+    let mut mask = byte_buffer();
+    for i in 0..cells.len() {
+        values.push(wrapping_u32(required_value(in cells, i, name)));
+        mask.push(
+            if quasi && i > 0 && same.try_get(i).unwrap_or(0) != 0 {
+                1
+            } else {
+                0
+            }
+        );
+    }
+    let valid = ChunkSeq::new[u8]();
+    run_ids(inout values, in valid.as_slice(), in mask.as_slice(), max, name);
+    widened_ids(in values.as_slice())
+}
+
+fn widened_ids(in values: Slice[u32]) -> ChunkSeq[u64] {
+    let mut wide = ChunkSeq::new[u64]();
+    for i in 0..values.len() {
+        wide.push(widen_u64(values.try_get(i).unwrap_or(0)));
+    }
+    wide
+}
+
+// Data-point `parent_id`: delta-encoded row by row, or plain.
+fn row_delta_parents(in table: ColumnTable, in batch: Decoded, column: u64) -> ChunkSeq[u64]
+    eff [Fail[DecodeError]] {
+    let name = COL_PARENT_ID;
+    let Ids { cells, max } = ids(in table, in batch.text, column, name);
+    let plain = codec(in table, in batch, column, CODEC_DELTA, name) == CODEC_PLAIN;
+    let mut values = ChunkSeq::new[u32]();
+    for i in 0..cells.len() {
+        values.push(wrapping_u32(required_value(in cells, i, name)));
+    }
+    if !plain {
+        let valid = ChunkSeq::new[u8]();
+        let same = ChunkSeq::new[u8]();
+        run_ids(inout values, in valid.as_slice(), in same.as_slice(), max, name);
+    }
+    widened_ids(in values.as_slice())
+}
+
+// A set over `rows` ids, to refuse a repeated one.
+fn unseen(inout seen: IdMap, id: u64, name: u64) eff [Fail[DecodeError]] {
+    if !insert(inout seen, id, 0) {
+        Fail::raise(column_error(Kind::DuplicateId, name));
+    }
+}
+
+// ------------------------------------------------------------------ values
+
+// The value columns of an attribute payload or of the log `body` struct.
+struct Values {
+    strs: ChunkSeq[Text],
+    ints: ChunkSeq[Cell],
+    doubles: ChunkSeq[Cell],
+    bools: ChunkSeq[Cell],
+    bytes: ChunkSeq[Text],
+    sers: ChunkSeq[Text],
+    str_name: u64,
+    int_name: u64,
+    double_name: u64,
+    bool_name: u64,
+    bytes_name: u64,
+    ser_name: u64,
+}
+
+// The names a column of `Values` has when present, or its default name.
+copy struct ValueColumns {
+    strs: u64,
+    ints: u64,
+    doubles: u64,
+    bools: u64,
+    bytes: u64,
+    sers: u64,
+}
+
+fn named(column: u64, present: u64, absent: u64) -> u64 {
+    if column == NONE_COLUMN {
+        absent
+    } else {
+        present
+    }
+}
+
+fn read_values(
+    in table: ColumnTable,
+    in batch: Decoded,
+    columns: ValueColumns,
+    body: bool,
+    rows: u64,
+    inout budget: u64,
+) -> Values eff [Fail[DecodeError]] {
+    let str_name = named(columns.strs, if body { COL_BODY_STR } else { COL_STR }, COL_STR);
+    let int_name = named(columns.ints, if body { COL_BODY_INT } else { COL_INT }, COL_INT);
+    let double_name = named(
+        columns.doubles,
+        if body { COL_BODY_DOUBLE } else { COL_DOUBLE },
+        COL_DOUBLE,
+    );
+    let bool_name = named(columns.bools, if body { COL_BODY_BOOL } else { COL_BOOL }, COL_BOOL);
+    let bytes_name = named(columns.bytes, if body { COL_BODY_BYTES } else { COL_BYTES }, COL_BYTES);
+    let ser_name = named(columns.sers, if body { COL_BODY_SER } else { COL_SER }, COL_SER);
+    let strs = strings(in table, columns.strs, str_name, rows, inout budget);
+    let ints = numbers(in table, in batch.text, columns.ints, int_name, rows, want_i64());
+    let doubles = numbers(in table, in batch.text, columns.doubles, double_name, rows, want_f64());
+    let bools = numbers(in table, in batch.text, columns.bools, bool_name, rows, want_bool());
+    let bytes = binaries(in table, columns.bytes, bytes_name, rows, inout budget);
+    let sers = binaries(in table, columns.sers, ser_name, rows, inout budget);
+    Values {
+        strs,
+        ints,
+        doubles,
+        bools,
+        bytes,
+        sers,
+        str_name,
+        int_name,
+        double_name,
+        bool_name,
+        bytes_name,
+        ser_name,
+    }
+}
+
+// Row `row` as a value of type `code`; `None` for an unknown type and for
+// `EMPTY`.
+fn take_value(
+    in values: Values,
+    inout batch: Decoded,
+    row: u64,
+    code: u64,
+    inout budget: u64,
+) -> Option[u64] eff [Fail[DecodeError]] {
+    if code == TYPE_STR {
+        let text = required_text(in values.strs, row, values.str_name);
+        return Option::Some(leaf(inout batch, VALUE_STR, 0, text));
+    }
+    if code == TYPE_INT {
+        let bits = required_value(in values.ints, row, values.int_name);
+        return Option::Some(leaf(inout batch, VALUE_INT, bits, no_text()));
+    }
+    if code == TYPE_DOUBLE {
+        let bits = required_value(in values.doubles, row, values.double_name);
+        return Option::Some(leaf(inout batch, VALUE_DOUBLE, bits, no_text()));
+    }
+    if code == TYPE_BOOL {
+        let bits = required_value(in values.bools, row, values.bool_name);
+        return Option::Some(leaf(inout batch, VALUE_BOOL, bits, no_text()));
+    }
+    if code == TYPE_BYTES {
+        let text = required_text(in values.bytes, row, values.bytes_name);
+        return Option::Some(leaf(inout batch, VALUE_BYTES, 0, text));
+    }
+    if code == TYPE_SLICE || code == TYPE_MAP {
+        let cell = required_text(in values.sers, row, values.ser_name);
+        let node = decode_ser(inout batch, cell, inout budget);
+        let expected = if code == TYPE_SLICE {
+            VALUE_SLICE
+        } else {
+            VALUE_MAP
+        };
+        if node_at(in batch, node).kind != expected {
+            Fail::raise(error(Kind::BadSerializedValue));
+        }
+        return Option::Some(node);
+    }
+    Option::None
+}
+
+// Upstream `carrow.Equal`: slices, maps and empty values never repeat.
+fn same_value(in batch: Decoded, a: u64, b: u64) -> bool {
+    let x = node_at(in batch, a);
+    let y = node_at(in batch, b);
+    if x.kind != y.kind {
+        return false;
+    }
+    if x.kind == VALUE_STR || x.kind == VALUE_BYTES {
+        return same_text(in batch, x.text, y.text);
+    }
+    if x.kind == VALUE_INT || x.kind == VALUE_BOOL {
+        return x.bits == y.bits;
+    }
+    x.kind == VALUE_DOUBLE && same_double(x.bits, y.bits)
+}
+
+fn not_a_number(bits: u64) -> bool {
+    (bits & MAGNITUDE) > EXPONENT_BITS
+}
+
+fn same_double(a: u64, b: u64) -> bool {
+    if not_a_number(a) || not_a_number(b) {
+        return false;
+    }
+    a == b || ((a | b) & MAGNITUDE) == 0
+}
+
+fn attribute_weight(in batch: Decoded, attribute: Attribute) -> u64 {
+    add_weight(add_weight(ENTRY_WEIGHT, attribute.key.len), weight(in batch, attribute.value))
+}
+
+fn attributes_weight(in batch: Decoded, group: Group) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..group.count {
+        match batch.attributes.try_get(group.first +% i) {
+            Option::Some(a) => {
+                total = add_weight(total, attribute_weight(in batch, a));
+            },
+            Option::None => break,
+        }
+    }
+    total
+}
+
+// An attribute payload's rows, grouped by parent id.
+fn attributes(
+    in records: Records,
+    inout batch: Decoded,
+    kind: u64,
+    group_name: u64,
+    inout budget: u64,
+) -> Groups eff [Fail[DecodeError]] {
+    let mut result = groups(group_name);
+    match records.tables.try_get(record_of(in records, kind)) {
+        Option::Some(table) => {
+            read_attributes(in table, inout batch, inout result, inout budget);
+        },
+        Option::None => {},
+    }
+    result
+}
+
+fn read_attributes(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    inout result.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let key_column = need(in table, in batch.text, COL_KEY);
+    let keys = strings(in table, key_column, COL_KEY, n, inout budget);
+    let type_column = need(in table, in batch.text, COL_TYPE);
+    let types = numbers(in table, in batch.text, type_column, COL_TYPE, n, want_u8());
+    let columns = ValueColumns {
+        strs: find(in table, in batch.text, COL_STR),
+        ints: find(in table, in batch.text, COL_INT),
+        doubles: find(in table, in batch.text, COL_DOUBLE),
+        bools: find(in table, in batch.text, COL_BOOL),
+        bytes: find(in table, in batch.text, COL_BYTES),
+        sers: find(in table, in batch.text, COL_SER),
+    };
+    let values = read_values(in table, in batch, columns, false, n, inout budget);
+    let mut rows = ChunkSeq::new[Attribute]();
+    for i in 0..n {
+        let key = required_text(in keys, i, COL_KEY);
+        let code = required_value(in types, i, COL_TYPE);
+        let value = match take_value(in values, inout batch, i, code, inout budget) {
+            Option::Some(node) => node,
+            Option::None => Fail::raise(code_error(Kind::BadAttribute, code)),
+        };
+        rows.push(Attribute { key, value });
+    }
+    // Upstream `AttrsParentIDDecoder`: equal key and value continue a run.
+    let mut same = byte_buffer();
+    for i in 0..n {
+        let mut repeats = false;
+        if i > 0 {
+            match (rows.try_get(i), rows.try_get(i -% 1)) {
+                (Option::Some(row), Option::Some(prior)) => {
+                    repeats = same_text(in batch, row.key, prior.key)
+                        && same_value(in batch, row.value, prior.value);
+                },
+                _ => {},
+            }
+        }
+        same.push(if repeats { 1 } else { 0 });
+    }
+    let parent_column = need(in table, in batch.text, COL_PARENT_ID);
+    let parents = quasi_ids(in table, in batch, parent_column, in same.as_slice(), COL_PARENT_ID);
+    let order = by_parent(in parents);
+    for i in 0..n {
+        let row = order.try_get(i).unwrap_or(0);
+        match rows.try_get(row) {
+            Option::Some(attribute) => {
+                add(
+                    inout result,
+                    parents.try_get(row).unwrap_or(0),
+                    batch.attributes.len(),
+                    attribute_weight(in batch, attribute),
+                );
+                batch.attributes.push(attribute);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ placement
+
+// One struct column of a main record: `resource` or `scope`.
+struct Side {
+    ids: ChunkSeq[Cell],
+    plain: bool,
+    column: u64,
+    first: ChunkSeq[Text],
+    second: ChunkSeq[Text],
+    dropped: ChunkSeq[Cell],
+}
+
+fn absent_cells(rows: u64) -> ChunkSeq[Cell] {
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.resize(rows, Cell { present: false, bits: 0 });
+    cells
+}
+
+fn absent_texts(rows: u64) -> ChunkSeq[Text] {
+    let mut texts = ChunkSeq::new[Text]();
+    texts.resize(rows, no_text());
+    texts
+}
+
+fn side(
+    in table: ColumnTable,
+    in batch: Decoded,
+    name: u64,
+    id_name: u64,
+    first_name: u64,
+    second_name: Option[u64],
+    inout budget: u64,
+) -> Side eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let column = find(in table, in batch.text, name);
+    if column == NONE_COLUMN {
+        return Side {
+            ids: absent_cells(n),
+            plain: false,
+            column,
+            first: absent_texts(n),
+            second: absent_texts(n),
+            dropped: absent_cells(n),
+        };
+    }
+    require_struct(in table, column, name);
+    let id_column = child(in table, in batch.text, column, COL_ID);
+    let mut id_cells = absent_cells(n);
+    let mut plain = false;
+    if id_column != NONE_COLUMN {
+        let Ids { cells, max } = ids(in table, in batch.text, id_column, id_name);
+        let _ = max;
+        plain = codec(in table, in batch, id_column, CODEC_DELTA, id_name) == CODEC_PLAIN;
+        id_cells = cells;
+    }
+    let first = strings(
+        in table,
+        child(in table, in batch.text, column, first_name),
+        first_name,
+        n,
+        inout budget,
+    );
+    let second = match second_name {
+        Option::Some(other) => strings(
+            in table,
+            child(in table, in batch.text, column, other),
+            other,
+            n,
+            inout budget,
+        ),
+        Option::None => absent_texts(n),
+    };
+    let dropped = numbers(
+        in table,
+        in batch.text,
+        child(in table, in batch.text, column, COL_DROPPED_ATTRIBUTES_COUNT),
+        COL_DROPPED_ATTRIBUTES_COUNT,
+        n,
+        want_u32(),
+    );
+    Side { ids: id_cells, plain, column, first, second, dropped }
+}
+
+// Per-row resource and scope indexes into the batch's lists.
+struct Placement {
+    resource: ChunkSeq[u64],
+    scope: ChunkSeq[u64],
+}
+
+fn advance(total: u64, in side: Side, row: u64, name: u64) -> u64 eff [Fail[DecodeError]] {
+    // Null ids read as 0, as `U16FromStruct` does.
+    let value = or_zero(in side.ids, row);
+    if side.plain {
+        return value;
+    }
+    if value > U16_MAX || total > U16_MAX -% value {
+        Fail::raise(column_error(Kind::IdOverflow, name));
+    }
+    total +% value
+}
+
+// Resource and scope boundaries of a main record, as the Go decoder computes
+// them.
+fn place(
+    in table: ColumnTable,
+    in records: Records,
+    inout batch: Decoded,
+    inout budget: u64,
+) -> Placement eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let mut resource_attrs = attributes(
+        in records,
+        inout batch,
+        RESOURCE_ATTRS,
+        COL_RESOURCE_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let mut scope_attrs = attributes(
+        in records,
+        inout batch,
+        SCOPE_ATTRS,
+        COL_SCOPE_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let r = side(
+        in table,
+        in batch,
+        COL_RESOURCE,
+        COL_RESOURCE_ID,
+        COL_SCHEMA_URL,
+        Option::None,
+        inout budget,
+    );
+    let s = side(
+        in table,
+        in batch,
+        COL_SCOPE,
+        COL_SCOPE_ID,
+        COL_NAME,
+        Option::Some(COL_VERSION),
+        inout budget,
+    );
+    let schema_urls = strings(
+        in table,
+        find(in table, in batch.text, COL_SCHEMA_URL),
+        COL_SCHEMA_URL,
+        n,
+        inout budget,
+    );
+    let mut placement = Placement { resource: ChunkSeq::new[u64](), scope: ChunkSeq::new[u64]() };
+    let mut resource_id: u64 = 0;
+    let mut scope_id: u64 = 0;
+    let mut prior_resource: Option[u64] = Option::None;
+    let mut prior_scope: Option[u64] = Option::None;
+    for i in 0..n {
+        resource_id = advance(resource_id, in r, i, COL_RESOURCE_ID);
+        if prior_resource != Option::Some(resource_id) {
+            prior_resource = Option::Some(resource_id);
+            prior_scope = Option::None;
+            let mut group = no_group();
+            if cell_at(in r.ids.as_slice(), i).present && row_valid(in table, r.column, i) {
+                group = claim(inout resource_attrs, resource_id, inout budget);
+            }
+            batch.resources.push(Resource {
+                schema_url: text_at(in r.first.as_slice(), i),
+                dropped_attributes: or_zero(in r.dropped, i),
+                attributes: group,
+            });
+        }
+        scope_id = advance(scope_id, in s, i, COL_SCOPE_ID);
+        if prior_scope != Option::Some(scope_id) {
+            prior_scope = Option::Some(scope_id);
+            let mut group = no_group();
+            if cell_at(in s.ids.as_slice(), i).present && row_valid(in table, s.column, i) {
+                group = claim(inout scope_attrs, scope_id, inout budget);
+            }
+            batch.scopes.push(Scope {
+                name: text_at(in s.first.as_slice(), i),
+                version: text_at(in s.second.as_slice(), i),
+                schema_url: text_at(in schema_urls.as_slice(), i),
+                dropped_attributes: or_zero(in s.dropped, i),
+                attributes: group,
+            });
+        }
+        placement.resource.push(batch.resources.len() -% 1);
+        placement.scope.push(batch.scopes.len() -% 1);
+    }
+    finish(in resource_attrs);
+    finish(in scope_attrs);
+    placement
+}
+
+fn index_at(in indexes: Slice[u64], row: u64) -> u64 {
+    indexes.try_get(row).unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ traces
+
+fn main_table(in records: Records, kind: u64) -> u64 eff [Fail[DecodeError]] {
+    let index = record_of(in records, kind);
+    if index == NONE_COLUMN {
+        Fail::raise(error(Kind::MissingMainRecord));
+    }
+    index
+}
+
+fn traces(in records: Records, inout batch: Decoded, inout budget: u64) eff [Fail[DecodeError]] {
+    match records.tables.try_get(main_table(in records, SPANS)) {
+        Option::Some(table) => {
+            read_spans(in table, in records, inout batch, inout budget);
+        },
+        Option::None => {},
+    }
+}
+
+// The columns of the spans record.
+struct SpanColumns {
+    ids: ChunkSeq[Cell],
+    start: ChunkSeq[Cell],
+    duration: ChunkSeq[Cell],
+    trace_id: ChunkSeq[Text],
+    span_id: ChunkSeq[Text],
+    trace_state: ChunkSeq[Text],
+    parent: ChunkSeq[Text],
+    flags: ChunkSeq[Cell],
+    names: ChunkSeq[Text],
+    kinds: ChunkSeq[Cell],
+    dropped_attributes: ChunkSeq[Cell],
+    dropped_events: ChunkSeq[Cell],
+    dropped_links: ChunkSeq[Cell],
+    codes: ChunkSeq[Cell],
+    messages: ChunkSeq[Text],
+}
+
+fn optional_numbers(
+    in table: ColumnTable,
+    in batch: Decoded,
+    name: u64,
+    rows: u64,
+    want: self::columns::Want,
+) -> ChunkSeq[Cell] eff [Fail[DecodeError]] {
+    numbers(in table, in batch.text, find(in table, in batch.text, name), name, rows, want)
+}
+
+fn required_numbers(
+    in table: ColumnTable,
+    in batch: Decoded,
+    name: u64,
+    want: self::columns::Want,
+) -> ChunkSeq[Cell] eff [Fail[DecodeError]] {
+    let column = need(in table, in batch.text, name);
+    numbers(in table, in batch.text, column, name, table.rows, want)
+}
+
+fn optional_strings(
+    in table: ColumnTable,
+    in batch: Decoded,
+    name: u64,
+    inout budget: u64,
+) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
+    strings(in table, find(in table, in batch.text, name), name, table.rows, inout budget)
+}
+
+fn required_strings(
+    in table: ColumnTable,
+    in batch: Decoded,
+    name: u64,
+    inout budget: u64,
+) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
+    let column = need(in table, in batch.text, name);
+    strings(in table, column, name, table.rows, inout budget)
+}
+
+fn optional_fixed(in table: ColumnTable, in batch: Decoded, name: u64, width: u64) -> ChunkSeq[Text]
+    eff [Fail[DecodeError]] {
+    fixed(in table, find(in table, in batch.text, name), name, table.rows, width)
+}
+
+fn required_fixed(in table: ColumnTable, in batch: Decoded, name: u64, width: u64) -> ChunkSeq[Text]
+    eff [Fail[DecodeError]] {
+    let column = need(in table, in batch.text, name);
+    fixed(in table, column, name, table.rows, width)
+}
+
+fn span_columns(in table: ColumnTable, in batch: Decoded, inout budget: u64) -> SpanColumns
+    eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let start = required_numbers(in table, in batch, COL_START_TIME_UNIX_NANO, want_time());
+    let duration = required_numbers(
+        in table,
+        in batch,
+        COL_DURATION_TIME_UNIX_NANO,
+        want_duration(),
+    );
+    let trace_id = required_fixed(in table, in batch, COL_TRACE_ID, TRACE_ID_BYTES);
+    let span_id = required_fixed(in table, in batch, COL_SPAN_ID, SPAN_ID_BYTES);
+    let trace_state = optional_strings(in table, in batch, COL_TRACE_STATE, inout budget);
+    let parent = optional_fixed(in table, in batch, COL_PARENT_SPAN_ID, SPAN_ID_BYTES);
+    let flags = optional_numbers(in table, in batch, COL_FLAGS, n, want_u32());
+    let names = required_strings(in table, in batch, COL_NAME, inout budget);
+    let kinds = optional_numbers(in table, in batch, COL_KIND, n, want_i32());
+    let dropped_attributes = optional_numbers(
+        in table,
+        in batch,
+        COL_DROPPED_ATTRIBUTES_COUNT,
+        n,
+        want_u32(),
+    );
+    let dropped_events = optional_numbers(
+        in table,
+        in batch,
+        COL_DROPPED_EVENTS_COUNT,
+        n,
+        want_u32(),
+    );
+    let dropped_links = optional_numbers(
+        in table,
+        in batch,
+        COL_DROPPED_LINKS_COUNT,
+        n,
+        want_u32(),
+    );
+    let status = find(in table, in batch.text, COL_STATUS);
+    let mut codes = absent_cells(n);
+    let mut messages = absent_texts(n);
+    if status != NONE_COLUMN {
+        require_struct(in table, status, COL_STATUS);
+        codes = numbers(
+            in table,
+            in batch.text,
+            child(in table, in batch.text, status, COL_CODE),
+            COL_CODE,
+            n,
+            want_i32(),
+        );
+        messages = strings(
+            in table,
+            child(in table, in batch.text, status, COL_STATUS_MESSAGE),
+            COL_STATUS_MESSAGE,
+            n,
+            inout budget,
+        );
+    }
+    SpanColumns {
+        ids,
+        start,
+        duration,
+        trace_id,
+        span_id,
+        trace_state,
+        parent,
+        flags,
+        names,
+        kinds,
+        dropped_attributes,
+        dropped_events,
+        dropped_links,
+        codes,
+        messages,
+    }
+}
+
+fn read_spans(in table: ColumnTable, in records: Records, inout batch: Decoded, inout budget: u64)
+    eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let placement = place(in table, in records, inout batch, inout budget);
+    let mut span_attrs = attributes(
+        in records,
+        inout batch,
+        SPAN_ATTRS,
+        COL_SPAN_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let mut event_attrs = attributes(
+        in records,
+        inout batch,
+        SPAN_EVENT_ATTRS,
+        COL_SPAN_EVENT_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let mut link_attrs = attributes(
+        in records,
+        inout batch,
+        SPAN_LINK_ATTRS,
+        COL_SPAN_LINK_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let mut events = events(in records, inout batch, inout event_attrs, inout budget);
+    finish(in event_attrs);
+    let mut links = links(in records, inout batch, inout link_attrs, inout budget);
+    finish(in link_attrs);
+    let c = span_columns(in table, in batch, inout budget);
+    let mut seen = id_map(n);
+    for i in 0..n {
+        let mut own = no_group();
+        let mut own_events = no_group();
+        let mut own_links = no_group();
+        let id = cell_at(in c.ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, COL_ID);
+            own = claim(inout span_attrs, id.bits, inout budget);
+            own_events = claim(inout events, id.bits, inout budget);
+            own_links = claim(inout links, id.bits, inout budget);
+        }
+        let trace_id = required_text(in c.trace_id, i, COL_TRACE_ID);
+        let span_id = required_text(in c.span_id, i, COL_SPAN_ID);
+        let start = required_time(in c.start, i, COL_START_TIME_UNIX_NANO);
+        let duration = required_time(in c.duration, i, COL_DURATION_TIME_UNIX_NANO);
+        let name = required_text(in c.names, i, COL_NAME);
+        batch.spans.push(SpanRow {
+            trace_id,
+            span_id,
+            parent_span_id: text_at(in c.parent.as_slice(), i),
+            start_unix_ns: start,
+            duration_ns: duration,
+            flags: optional(in c.flags, i),
+            name,
+            status_code: signed_optional(in c.codes, i),
+            status_message: text_at(in c.messages.as_slice(), i),
+            attributes: own,
+            resource: index_at(in placement.resource.as_slice(), i),
+            scope: index_at(in placement.scope.as_slice(), i),
+            kind: signed_optional(in c.kinds, i),
+            trace_state: text_at(in c.trace_state.as_slice(), i),
+            dropped_attributes: or_zero(in c.dropped_attributes, i),
+            dropped_events: or_zero(in c.dropped_events, i),
+            dropped_links: or_zero(in c.dropped_links, i),
+            events: own_events,
+            links: own_links,
+        });
+    }
+    finish(in span_attrs);
+    finish(in events);
+    finish(in links);
+}
+
+// Events grouped by span id, their attributes claimed.
+fn events(
+    in records: Records,
+    inout batch: Decoded,
+    inout attrs.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) -> Groups eff [Fail[DecodeError]] {
+    let mut result = groups(COL_SPAN_EVENTS_PARENT_ID);
+    match records.tables.try_get(record_of(in records, SPAN_EVENTS)) {
+        Option::Some(table) => {
+            read_events(in table, inout batch, inout attrs, inout result, inout budget);
+        },
+        Option::None => {},
+    }
+    result
+}
+
+fn read_events(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    inout attrs.{claimed, ids, ranges, weights}: Groups,
+    inout result.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let names = required_strings(in table, in batch, COL_NAME, inout budget);
+    require_all(in names, COL_SPAN_EVENTS_NAME);
+    let mut same = byte_buffer();
+    for i in 0..n {
+        let repeats = i > 0
+            && same_text(
+                in batch,
+                text_at(in names.as_slice(), i),
+                text_at(in names.as_slice(), i -% 1),
+            );
+        same.push(if repeats { 1 } else { 0 });
+    }
+    let parent_column = need(in table, in batch.text, COL_PARENT_ID);
+    let parents = quasi_ids(in table, in batch, parent_column, in same.as_slice(), COL_PARENT_ID);
+    let times = optional_numbers(in table, in batch, COL_TIME_UNIX_NANO, n, want_time());
+    let dropped = optional_numbers(in table, in batch, COL_DROPPED_ATTRIBUTES_COUNT, n, want_u32());
+    let mut seen = id_map(n);
+    let mut rows = ChunkSeq::new[Event]();
+    for i in 0..n {
+        let mut own = no_group();
+        let id = cell_at(in ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, COL_SPAN_EVENTS_ID);
+            own = claim(inout attrs, id.bits, inout budget);
+        }
+        rows.push(Event {
+            name: text_at(in names.as_slice(), i),
+            time_unix_ns: time(optional(in times, i), COL_SPAN_EVENTS_TIME_UNIX_NANO),
+            attributes: own,
+            dropped_attributes: or_zero(in dropped, i),
+        });
+    }
+    let order = by_parent(in parents);
+    for i in 0..n {
+        let row = order.try_get(i).unwrap_or(0);
+        match rows.try_get(row) {
+            Option::Some(event) => {
+                let size = add_weight(
+                    add_weight(ENTRY_WEIGHT, event.name.len),
+                    attributes_weight(in batch, event.attributes),
+                );
+                add(inout result, parents.try_get(row).unwrap_or(0), batch.events.len(), size);
+                batch.events.push(event);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn links(
+    in records: Records,
+    inout batch: Decoded,
+    inout attrs.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) -> Groups eff [Fail[DecodeError]] {
+    let mut result = groups(COL_SPAN_LINKS_PARENT_ID);
+    match records.tables.try_get(record_of(in records, SPAN_LINKS)) {
+        Option::Some(table) => {
+            read_links(in table, inout batch, inout attrs, inout result, inout budget);
+        },
+        Option::None => {},
+    }
+    result
+}
+
+fn read_links(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    inout attrs.{claimed, ids, ranges, weights}: Groups,
+    inout result.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let trace_ids = required_fixed(in table, in batch, COL_TRACE_ID, TRACE_ID_BYTES);
+    require_all(in trace_ids, COL_SPAN_LINKS_TRACE_ID);
+    let span_ids = required_fixed(in table, in batch, COL_SPAN_ID, SPAN_ID_BYTES);
+    let mut same = byte_buffer();
+    for i in 0..n {
+        let repeats = i > 0
+            && same_text(
+                in batch,
+                text_at(in trace_ids.as_slice(), i),
+                text_at(in trace_ids.as_slice(), i -% 1),
+            );
+        same.push(if repeats { 1 } else { 0 });
+    }
+    let parent_column = need(in table, in batch.text, COL_PARENT_ID);
+    let parents = quasi_ids(in table, in batch, parent_column, in same.as_slice(), COL_PARENT_ID);
+    let states = optional_strings(in table, in batch, COL_TRACE_STATE, inout budget);
+    let dropped = optional_numbers(in table, in batch, COL_DROPPED_ATTRIBUTES_COUNT, n, want_u32());
+    let flags = optional_numbers(in table, in batch, COL_FLAGS, n, want_u32());
+    let mut seen = id_map(n);
+    let mut rows = ChunkSeq::new[Link]();
+    for i in 0..n {
+        let mut own = no_group();
+        let id = cell_at(in ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, COL_SPAN_LINKS_ID);
+            own = claim(inout attrs, id.bits, inout budget);
+        }
+        let span_id = required_text(in span_ids, i, COL_SPAN_LINKS_SPAN_ID);
+        rows.push(Link {
+            trace_id: text_at(in trace_ids.as_slice(), i),
+            span_id,
+            trace_state: text_at(in states.as_slice(), i),
+            flags: optional(in flags, i),
+            attributes: own,
+            dropped_attributes: or_zero(in dropped, i),
+        });
+    }
+    let order = by_parent(in parents);
+    for i in 0..n {
+        let row = order.try_get(i).unwrap_or(0);
+        match rows.try_get(row) {
+            Option::Some(link) => {
+                let state = if link.trace_state.len == ABSENT {
+                    0
+                } else {
+                    link.trace_state.len
+                };
+                let size = add_weight(
+                    add_weight(ENTRY_WEIGHT, state),
+                    attributes_weight(in batch, link.attributes),
+                );
+                add(inout result, parents.try_get(row).unwrap_or(0), batch.links.len(), size);
+                batch.links.push(link);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ metrics
+
+// Error names of each data-point family.
+
+copy struct Family {
+    points: u64,
+    attrs: u64,
+    exemplars: u64,
+    exemplar_attrs: u64,
+    id: u64,
+    attrs_parent: u64,
+    exemplar_attrs_parent: u64,
+}
+
+fn number_family() -> Family {
+    Family {
+        points: NUMBER_POINTS,
+        attrs: NUMBER_ATTRS,
+        exemplars: NUMBER_EXEMPLARS,
+        exemplar_attrs: NUMBER_EXEMPLAR_ATTRS,
+        id: COL_NUMBER_DPS_ID,
+        attrs_parent: COL_NUMBER_DP_ATTRS_PARENT_ID,
+        exemplar_attrs_parent: COL_NUMBER_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    }
+}
+
+fn histogram_family() -> Family {
+    Family {
+        points: HISTOGRAM_POINTS,
+        attrs: HISTOGRAM_ATTRS,
+        exemplars: HISTOGRAM_EXEMPLARS,
+        exemplar_attrs: HISTOGRAM_EXEMPLAR_ATTRS,
+        id: COL_HISTOGRAM_DPS_ID,
+        attrs_parent: COL_HISTOGRAM_DP_ATTRS_PARENT_ID,
+        exemplar_attrs_parent: COL_HISTOGRAM_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    }
+}
+
+fn exp_histogram_family() -> Family {
+    Family {
+        points: EXP_HISTOGRAM_POINTS,
+        attrs: EXP_HISTOGRAM_ATTRS,
+        exemplars: EXP_HISTOGRAM_EXEMPLARS,
+        exemplar_attrs: EXP_HISTOGRAM_EXEMPLAR_ATTRS,
+        id: COL_EXP_HISTOGRAM_DPS_ID,
+        attrs_parent: COL_EXP_HISTOGRAM_DP_ATTRS_PARENT_ID,
+        exemplar_attrs_parent: COL_EXP_HISTOGRAM_DP_EXEMPLAR_ATTRS_PARENT_ID,
+    }
+}
+
+// The columns every data-point family shares, for one point.
+copy struct Point {
+    metric_row: u64,
+    start_unix_ns: Option[u64],
+    time_unix_ns: u64,
+    flags: Option[u64],
+    attributes: Group,
+    exemplars: Group,
+}
+
+fn same_number(a: Exemplar, b: Exemplar) -> bool {
+    if a.double != b.double {
+        return false;
+    }
+    if a.double {
+        same_double(a.value, b.value)
+    } else {
+        a.value == b.value
+    }
+}
+
+// Exemplars of one family grouped by data-point id. `parent_id` is
+// quasi-delta keyed on the value, and every exemplar carries a value.
+fn exemplars(
+    in records: Records,
+    inout batch: Decoded,
+    family: Family,
+    inout budget: u64,
+) -> Groups eff [Fail[DecodeError]] {
+    let mut result = groups(COL_EXEMPLARS_PARENT_ID);
+    let mut attrs = attributes(
+        in records,
+        inout batch,
+        family.exemplar_attrs,
+        family.exemplar_attrs_parent,
+        inout budget,
+    );
+    match records.tables.try_get(record_of(in records, family.exemplars)) {
+        Option::Some(table) => {
+            read_exemplars(in table, inout batch, inout attrs, inout result, inout budget);
+        },
+        Option::None => {},
+    }
+    finish(in attrs);
+    result
+}
+
+fn read_exemplars(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    inout attrs.{claimed, ids, ranges, weights}: Groups,
+    inout result.{claimed, ids, ranges, weights}: Groups,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let ints = optional_numbers(in table, in batch, COL_INT_VALUE, n, want_i64());
+    let doubles = optional_numbers(in table, in batch, COL_DOUBLE_VALUE, n, want_f64());
+    let mut rows = ChunkSeq::new[Exemplar]();
+    for i in 0..n {
+        let int = cell_at(in ints.as_slice(), i);
+        let double = cell_at(in doubles.as_slice(), i);
+        if !int.present && !double.present {
+            Fail::raise(column_error(Kind::NullValue, COL_EXEMPLAR_VALUE));
+        }
+        rows.push(Exemplar {
+            time_unix_ns: 0,
+            double: !int.present,
+            value: if int.present { int.bits } else { double.bits },
+            span_id: no_text(),
+            trace_id: no_text(),
+            filtered_attributes: no_group(),
+        });
+    }
+    let mut same = byte_buffer();
+    for i in 0..n {
+        let mut repeats = false;
+        if i > 0 {
+            match (rows.try_get(i), rows.try_get(i -% 1)) {
+                (Option::Some(row), Option::Some(prior)) => {
+                    repeats = same_number(row, prior);
+                },
+                _ => {},
+            }
+        }
+        same.push(if repeats { 1 } else { 0 });
+    }
+    let parent_column = need(in table, in batch.text, COL_PARENT_ID);
+    let parents = quasi_ids(in table, in batch, parent_column, in same.as_slice(), COL_PARENT_ID);
+    let times = required_numbers(in table, in batch, COL_TIME_UNIX_NANO, want_time());
+    let span_ids = optional_fixed(in table, in batch, COL_SPAN_ID, SPAN_ID_BYTES);
+    let trace_ids = optional_fixed(in table, in batch, COL_TRACE_ID, TRACE_ID_BYTES);
+    let mut seen = id_map(n);
+    for i in 0..n {
+        let mut own = no_group();
+        let id = cell_at(in ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, COL_EXEMPLARS_ID);
+            own = claim(inout attrs, id.bits, inout budget);
+        }
+        match rows.try_get(i) {
+            Option::Some(found) => {
+                let mut row = found;
+                row.time_unix_ns = required_time(in times, i, COL_TIME_UNIX_NANO);
+                row.span_id = text_at(in span_ids.as_slice(), i);
+                row.trace_id = text_at(in trace_ids.as_slice(), i);
+                row.filtered_attributes = own;
+                let _ = rows.try_set(i, row);
+            },
+            Option::None => break,
+        }
+    }
+    let order = by_parent(in parents);
+    for i in 0..n {
+        let row = order.try_get(i).unwrap_or(0);
+        match rows.try_get(row) {
+            Option::Some(exemplar) => {
+                let size = add_weight(
+                    ENTRY_WEIGHT,
+                    attributes_weight(in batch, exemplar.filtered_attributes),
+                );
+                add(inout result, parents.try_get(row).unwrap_or(0), batch.exemplars.len(), size);
+                batch.exemplars.push(exemplar);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// One family's points, in point order, with each point's metric row. The
+// result is empty when the family has no points payload.
+fn family_points(
+    in records: Records,
+    inout batch: Decoded,
+    family: Family,
+    in by_id: IdMap,
+    inout budget: u64,
+) -> ChunkSeq[Point] eff [Fail[DecodeError]] {
+    let mut point_attrs = attributes(
+        in records,
+        inout batch,
+        family.attrs,
+        family.attrs_parent,
+        inout budget,
+    );
+    let mut point_exemplars = exemplars(in records, inout batch, family, inout budget);
+    let mut points = ChunkSeq::new[Point]();
+    match records.tables.try_get(record_of(in records, family.points)) {
+        Option::Some(table) => {
+            read_points(
+                in table,
+                in batch,
+                family,
+                in by_id,
+                inout point_attrs,
+                inout point_exemplars,
+                inout points,
+                inout budget,
+            );
+        },
+        Option::None => {},
+    }
+    finish(in point_attrs);
+    finish(in point_exemplars);
+    points
+}
+
+fn read_points(
+    in table: ColumnTable,
+    in batch: Decoded,
+    family: Family,
+    in by_id: IdMap,
+    inout point_attrs.{claimed, ids, ranges, weights}: Groups,
+    inout point_exemplars.{claimed, ids, ranges, weights}: Groups,
+    inout points: ChunkSeq[Point],
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let parent_column = need(in table, in batch.text, COL_PARENT_ID);
+    let parents = row_delta_parents(in table, in batch, parent_column);
+    let start = optional_numbers(in table, in batch, COL_START_TIME_UNIX_NANO, n, want_time());
+    let times = required_numbers(in table, in batch, COL_TIME_UNIX_NANO, want_time());
+    let flags = optional_numbers(in table, in batch, COL_FLAGS, n, want_u32());
+    let mut seen = id_map(n);
+    for i in 0..n {
+        let metric_row = match lookup(in by_id, parents.try_get(i).unwrap_or(0)) {
+            Option::Some(row) => row,
+            Option::None => Fail::raise(column_error(Kind::DanglingParent, COL_PARENT_ID)),
+        };
+        let mut own = no_group();
+        let mut own_exemplars = no_group();
+        let id = cell_at(in ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, family.id);
+            own = claim(inout point_attrs, id.bits, inout budget);
+            own_exemplars = claim(inout point_exemplars, id.bits, inout budget);
+        }
+        points.push(Point {
+            metric_row,
+            start_unix_ns: time(optional(in start, i), COL_START_TIME_UNIX_NANO),
+            time_unix_ns: required_time(in times, i, COL_TIME_UNIX_NANO),
+            flags: optional(in flags, i),
+            attributes: own,
+            exemplars: own_exemplars,
+        });
+    }
+}
+
+// The metric rows.
+struct Metrics {
+    rows: ChunkSeq[Metric],
+    types: ChunkSeq[u64],
+    monotonic: ChunkSeq[Cell],
+    by_id: IdMap,
+}
+
+fn read_metrics(
+    in table: ColumnTable,
+    in records: Records,
+    inout batch: Decoded,
+    inout budget: u64,
+) -> Metrics eff [Fail[DecodeError]] {
+    let m = table.rows;
+    let placement = place(in table, in records, inout batch, inout budget);
+    let id_column = need(in table, in batch.text, COL_ID);
+    let metric_ids = delta_ids(in table, in batch, id_column, COL_ID);
+    let types = required_numbers(in table, in batch, COL_METRIC_TYPE, want_u8());
+    let names = required_strings(in table, in batch, COL_NAME, inout budget);
+    let descriptions = optional_strings(in table, in batch, COL_DESCRIPTION, inout budget);
+    let units = optional_strings(in table, in batch, COL_UNIT, inout budget);
+    let temporality = optional_numbers(
+        in table,
+        in batch,
+        COL_AGGREGATION_TEMPORALITY,
+        m,
+        want_i32(),
+    );
+    let monotonic = optional_numbers(in table, in batch, COL_IS_MONOTONIC, m, want_bool());
+    let mut by_id = id_map(m);
+    let mut rows = ChunkSeq::new[Metric]();
+    let mut kinds = ChunkSeq::new[u64]();
+    for i in 0..m {
+        let id = required_value(in metric_ids, i, COL_ID);
+        let code = required_value(in types, i, COL_METRIC_TYPE);
+        if code != METRIC_GAUGE
+            && code != METRIC_SUM
+            && code != METRIC_HISTOGRAM
+            && code != METRIC_EXP_HISTOGRAM
+        {
+            Fail::raise(code_error(Kind::UnsupportedMetricType, code));
+        }
+        let name = required_text(in names, i, COL_NAME);
+        if !insert(inout by_id, id, i) {
+            Fail::raise(column_error(Kind::DuplicateId, COL_ID));
+        }
+        kinds.push(code);
+        rows.push(Metric {
+            row: i,
+            name,
+            unit: text_at(in units.as_slice(), i),
+            description: text_at(in descriptions.as_slice(), i),
+            temporality: signed_optional(in temporality, i),
+            resource: index_at(in placement.resource.as_slice(), i),
+            scope: index_at(in placement.scope.as_slice(), i),
+        });
+    }
+    Metrics { rows, types: kinds, monotonic, by_id }
+}
+
+fn metric_of(in metrics: Metrics, row: u64) -> Metric eff [Fail[DecodeError]] {
+    match metrics.rows.try_get(row) {
+        Option::Some(metric) => metric,
+        Option::None => Fail::raise(error(Kind::Ipc)),
+    }
+}
+
+fn check_kind(in metrics: Metrics, row: u64, first: u64, second: u64) eff [Fail[DecodeError]] {
+    let code = metrics.types.try_get(row).unwrap_or(0);
+    if code != first && code != second {
+        Fail::raise(code_error(Kind::PointKindMismatch, code));
+    }
+}
+
+fn metrics(in records: Records, inout batch: Decoded, inout budget: u64) eff [Fail[DecodeError]] {
+    match records.tables.try_get(main_table(in records, METRICS)) {
+        Option::Some(table) => {
+            let rows = read_metrics(in table, in records, inout batch, inout budget);
+            number_points(in records, inout batch, in rows, inout budget);
+            histogram_points(in records, inout batch, in rows, inout budget);
+            exp_histogram_points(in records, inout batch, in rows, inout budget);
+        },
+        Option::None => {},
+    }
+}
+
+fn number_points(in records: Records, inout batch: Decoded, in metrics: Metrics, inout budget: u64)
+    eff [Fail[DecodeError]] {
+    let family = number_family();
+    let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
+    match records.tables.try_get(record_of(in records, family.points)) {
+        Option::Some(table) => {
+            let n = table.rows;
+            let ints = optional_numbers(in table, in batch, COL_INT_VALUE, n, want_i64());
+            let doubles = optional_numbers(in table, in batch, COL_DOUBLE_VALUE, n, want_f64());
+            for i in 0..n {
+                let point = match points.try_get(i) {
+                    Option::Some(p) => p,
+                    Option::None => break,
+                };
+                check_kind(in metrics, point.metric_row, METRIC_GAUGE, METRIC_SUM);
+                let int = cell_at(in ints.as_slice(), i);
+                let double = cell_at(in doubles.as_slice(), i);
+                let value_kind = if int.present {
+                    NUMBER_INT
+                } else if double.present {
+                    NUMBER_DOUBLE
+                } else {
+                    NUMBER_NONE
+                };
+                let value = if int.present {
+                    int.bits
+                } else if double.present {
+                    double.bits
+                } else {
+                    0
+                };
+                batch.numbers.push(Number {
+                    metric: metric_of(in metrics, point.metric_row),
+                    metric_type: metrics.types.try_get(point.metric_row).unwrap_or(0),
+                    monotonic: optional(in metrics.monotonic, point.metric_row),
+                    start_unix_ns: point.start_unix_ns,
+                    time_unix_ns: point.time_unix_ns,
+                    value_kind,
+                    value,
+                    flags: point.flags,
+                    attributes: point.attributes,
+                    exemplars: point.exemplars,
+                });
+            }
+        },
+        Option::None => {},
+    }
+}
+
+fn finite(bits: u64) -> bool {
+    (bits & EXPONENT_BITS) != EXPONENT_BITS
+}
+
+// Orders finite doubles by their bits, with -0 equal to 0.
+fn order_key(bits: u64) -> u64 {
+    if (bits & MAGNITUDE) == 0 {
+        SIGN_BIT
+    } else if (bits & SIGN_BIT) != 0 {
+        18446744073709551615 -% bits
+    } else {
+        bits | SIGN_BIT
+    }
+}
+
+fn checked_total(in batch: Decoded, group: Group, start: u64) -> u64 eff [Fail[DecodeError]] {
+    let mut total: u64 = 0;
+    let end = group.first +% group.count;
+    if otap_checked_total(in batch.words.as_slice()[group.first..end], start, inout total)
+        != DECODE_OK
+    {
+        Fail::raise(error(Kind::HistogramShape));
+    }
+    total
+}
+
+// OTLP: N bounds describe N + 1 buckets, and bounds are finite and strictly
+// increase.
+fn check_bounds(in batch: Decoded, buckets: Group, bounds: Group) eff [Fail[DecodeError]] {
+    if buckets.count != 0 && bounds.count +% 1 != buckets.count {
+        Fail::raise(error(Kind::HistogramShape));
+    }
+    let mut prior: u64 = 0;
+    for i in 0..bounds.count {
+        let bits = batch.words.try_get(bounds.first +% i).unwrap_or(0);
+        if !finite(bits) || (i != 0 && order_key(prior) >= order_key(bits)) {
+            Fail::raise(error(Kind::HistogramShape));
+        }
+        prior = bits;
+    }
+}
+
+fn histogram_points(
+    in records: Records,
+    inout batch: Decoded,
+    in metrics: Metrics,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let family = histogram_family();
+    let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
+    match records.tables.try_get(record_of(in records, family.points)) {
+        Option::Some(table) => {
+            read_histograms(in table, inout batch, in metrics, in points.as_slice());
+        },
+        Option::None => {},
+    }
+}
+
+fn read_histograms(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    in metrics: Metrics,
+    in points: Slice[Point],
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let counts = optional_numbers(in table, in batch, COL_COUNT, n, want_u64());
+    let sums = optional_numbers(in table, in batch, COL_SUM, n, want_f64());
+    let mut words = word_buffer();
+    let mut buckets = lists(
+        in table,
+        in batch.text,
+        find(in table, in batch.text, COL_BUCKET_COUNTS),
+        COL_BUCKET_COUNTS,
+        n,
+        want_u64(),
+        inout words,
+    );
+    let mut bounds = lists(
+        in table,
+        in batch.text,
+        find(in table, in batch.text, COL_EXPLICIT_BOUNDS),
+        COL_EXPLICIT_BOUNDS,
+        n,
+        want_f64(),
+        inout words,
+    );
+    let mins = optional_numbers(in table, in batch, COL_MIN, n, want_f64());
+    let maxs = optional_numbers(in table, in batch, COL_MAX, n, want_f64());
+    let base = batch.words.len();
+    batch.words.extend(in words.as_slice());
+    for i in 0..n {
+        let point = match points.try_get(i) {
+            Option::Some(p) => p,
+            Option::None => break,
+        };
+        check_kind(in metrics, point.metric_row, METRIC_HISTOGRAM, METRIC_HISTOGRAM);
+        let found = group_at(in buckets.as_slice(), i);
+        let bucket_counts = Group { first: found.first +% base, count: found.count };
+        let limit = group_at(in bounds.as_slice(), i);
+        let explicit_bounds = Group { first: limit.first +% base, count: limit.count };
+        check_bounds(in batch, bucket_counts, explicit_bounds);
+        let count = optional(in counts, i);
+        match count {
+            Option::Some(total) => {
+                let sum = checked_total(in batch, bucket_counts, 0);
+                if bucket_counts.count != 0 && sum != total {
+                    Fail::raise(error(Kind::HistogramShape));
+                }
+            },
+            Option::None => {},
+        }
+        batch.histograms.push(Histogram {
+            metric: metric_of(in metrics, point.metric_row),
+            start_unix_ns: point.start_unix_ns,
+            time_unix_ns: point.time_unix_ns,
+            count,
+            bucket_counts,
+            explicit_bounds,
+            sum: optional(in sums, i),
+            min: optional(in mins, i),
+            max: optional(in maxs, i),
+            flags: point.flags,
+            attributes: point.attributes,
+            exemplars: point.exemplars,
+        });
+    }
+}
+
+// An exponential histogram `positive` or `negative` struct column.
+struct Sides {
+    offsets: ChunkSeq[Cell],
+    counts: ChunkSeq[Group],
+}
+
+fn exp_buckets(in table: ColumnTable, inout batch.{text, words}: Decoded, name: u64) -> Sides
+    eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let column = find(in table, in batch.text, name);
+    if column == NONE_COLUMN {
+        let mut counts = ChunkSeq::new[Group]();
+        counts.resize(n, no_group());
+        return Sides { offsets: absent_cells(n), counts };
+    }
+    require_struct(in table, column, name);
+    let offsets = numbers(
+        in table,
+        in batch.text,
+        child(in table, in batch.text, column, COL_OFFSET),
+        COL_OFFSET,
+        n,
+        want_i32(),
+    );
+    let mut words = word_buffer();
+    let mut counts = lists(
+        in table,
+        in batch.text,
+        child(in table, in batch.text, column, COL_BUCKET_COUNTS),
+        COL_BUCKET_COUNTS,
+        n,
+        want_u64(),
+        inout words,
+    );
+    let base = batch.words.len();
+    batch.words.extend(in words.as_slice());
+    for i in 0..counts.len() {
+        let group = group_at(in counts.as_slice(), i);
+        let _ = counts.try_set(i, Group { first: group.first +% base, count: group.count });
+    }
+    Sides { offsets, counts }
+}
+
+fn buckets_at(in sides: Sides, row: u64) -> Buckets {
+    let offset = signed_optional(in sides.offsets, row).unwrap_or(0);
+    Buckets { offset, counts: group_at(in sides.counts.as_slice(), row) }
+}
+
+// The bucket after the last, `offset + count`, fits an i32.
+fn fits_i32(buckets: Buckets) -> bool {
+    let count = buckets.counts.count;
+    if count > I32_MAX {
+        return false;
+    }
+    // `offset` is sign-extended, so this wraps to the true sum.
+    let end = buckets.offset +% count;
+    end < I32_SIGN || end >= 18446744071562067968
+}
+
+fn exp_histogram_points(
+    in records: Records,
+    inout batch: Decoded,
+    in metrics: Metrics,
+    inout budget: u64,
+) eff [Fail[DecodeError]] {
+    let family = exp_histogram_family();
+    let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
+    match records.tables.try_get(record_of(in records, family.points)) {
+        Option::Some(table) => {
+            read_exp_histograms(in table, inout batch, in metrics, in points.as_slice());
+        },
+        Option::None => {},
+    }
+}
+
+fn scale_in_range(scale: u64) -> bool {
+    scale <= MAX_EXP_SCALE || scale >= MIN_EXP_SCALE
+}
+
+fn read_exp_histograms(
+    in table: ColumnTable,
+    inout batch: Decoded,
+    in metrics: Metrics,
+    in points: Slice[Point],
+) eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let counts = optional_numbers(in table, in batch, COL_COUNT, n, want_u64());
+    let sums = optional_numbers(in table, in batch, COL_SUM, n, want_f64());
+    let scales = optional_numbers(in table, in batch, COL_SCALE, n, want_i32());
+    let zero_counts = optional_numbers(in table, in batch, COL_ZERO_COUNT, n, want_u64());
+    let positive = exp_buckets(in table, inout batch, COL_POSITIVE);
+    let negative = exp_buckets(in table, inout batch, COL_NEGATIVE);
+    let mins = optional_numbers(in table, in batch, COL_MIN, n, want_f64());
+    let maxs = optional_numbers(in table, in batch, COL_MAX, n, want_f64());
+    let thresholds = optional_numbers(in table, in batch, COL_ZERO_THRESHOLD, n, want_f64());
+    for i in 0..n {
+        let point = match points.try_get(i) {
+            Option::Some(p) => p,
+            Option::None => break,
+        };
+        check_kind(in metrics, point.metric_row, METRIC_EXP_HISTOGRAM, METRIC_EXP_HISTOGRAM);
+        let scale = signed_optional(in scales, i).unwrap_or(0);
+        let zero_count = or_zero(in zero_counts, i);
+        let zero_threshold = or_zero(in thresholds, i);
+        let pos = buckets_at(in positive, i);
+        let neg = buckets_at(in negative, i);
+        let threshold_ok = finite(zero_threshold)
+            && ((zero_threshold & SIGN_BIT) == 0 || zero_threshold == SIGN_BIT);
+        if !scale_in_range(scale) || !threshold_ok || !fits_i32(pos) || !fits_i32(neg) {
+            Fail::raise(error(Kind::HistogramShape));
+        }
+        let total = checked_total(
+            in batch,
+            neg.counts,
+            checked_total(in batch, pos.counts, zero_count),
+        );
+        let count = optional(in counts, i);
+        match count {
+            Option::Some(declared) => {
+                if declared != total {
+                    Fail::raise(error(Kind::HistogramShape));
+                }
+            },
+            Option::None => {},
+        }
+        batch.exp_histograms.push(ExpHistogram {
+            metric: metric_of(in metrics, point.metric_row),
+            start_unix_ns: point.start_unix_ns,
+            time_unix_ns: point.time_unix_ns,
+            count: total,
+            sum: optional(in sums, i),
+            scale,
+            zero_count,
+            zero_threshold,
+            positive: pos,
+            negative: neg,
+            min: optional(in mins, i),
+            max: optional(in maxs, i),
+            flags: point.flags,
+            attributes: point.attributes,
+            exemplars: point.exemplars,
+        });
+    }
+}
+
+// ------------------------------------------------------------------ logs
+
+fn logs(in records: Records, inout batch: Decoded, inout budget: u64) eff [Fail[DecodeError]] {
+    match records.tables.try_get(main_table(in records, LOGS)) {
+        Option::Some(table) => {
+            read_logs(in table, in records, inout batch, inout budget);
+        },
+        Option::None => {},
+    }
+}
+
+// The body value of each row, `ABSENT` for none.
+fn bodies(in table: ColumnTable, inout batch: Decoded, inout budget: u64) -> ChunkSeq[u64]
+    eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let mut result = ChunkSeq::new[u64]();
+    result.resize(n, ABSENT);
+    let body = find(in table, in batch.text, COL_BODY);
+    if body == NONE_COLUMN {
+        return result;
+    }
+    require_struct(in table, body, COL_BODY);
+    let types = numbers(
+        in table,
+        in batch.text,
+        child(in table, in batch.text, body, COL_TYPE),
+        COL_TYPE,
+        n,
+        want_u8(),
+    );
+    let columns = ValueColumns {
+        strs: child(in table, in batch.text, body, COL_STR),
+        ints: child(in table, in batch.text, body, COL_INT),
+        doubles: child(in table, in batch.text, body, COL_DOUBLE),
+        bools: child(in table, in batch.text, body, COL_BOOL),
+        bytes: child(in table, in batch.text, body, COL_BYTES),
+        sers: child(in table, in batch.text, body, COL_SER),
+    };
+    let values = read_values(in table, in batch, columns, true, n, inout budget);
+    for i in 0..n {
+        let code = cell_at(in types.as_slice(), i);
+        if code.present && code.bits != TYPE_EMPTY {
+            let node = match take_value(in values, inout batch, i, code.bits, inout budget) {
+                Option::Some(node) => node,
+                Option::None => Fail::raise(code_error(Kind::BadAttribute, code.bits)),
+            };
+            let _ = result.try_set(i, node);
+        }
+    }
+    result
+}
+
+fn read_logs(in table: ColumnTable, in records: Records, inout batch: Decoded, inout budget: u64)
+    eff [Fail[DecodeError]] {
+    let n = table.rows;
+    let placement = place(in table, in records, inout batch, inout budget);
+    let mut log_attrs = attributes(
+        in records,
+        inout batch,
+        LOG_ATTRS,
+        COL_LOG_ATTRS_PARENT_ID,
+        inout budget,
+    );
+    let ids = optional_ids(in table, in batch, COL_ID, n);
+    let times = optional_numbers(in table, in batch, COL_TIME_UNIX_NANO, n, want_time());
+    let observed = optional_numbers(
+        in table,
+        in batch,
+        COL_OBSERVED_TIME_UNIX_NANO,
+        n,
+        want_time(),
+    );
+    let trace_ids = optional_fixed(in table, in batch, COL_TRACE_ID, TRACE_ID_BYTES);
+    let span_ids = optional_fixed(in table, in batch, COL_SPAN_ID, SPAN_ID_BYTES);
+    let severity = optional_numbers(in table, in batch, COL_SEVERITY_NUMBER, n, want_i32());
+    let severity_text = optional_strings(in table, in batch, COL_SEVERITY_TEXT, inout budget);
+    let dropped = optional_numbers(in table, in batch, COL_DROPPED_ATTRIBUTES_COUNT, n, want_u32());
+    let flags = optional_numbers(in table, in batch, COL_FLAGS, n, want_u32());
+    let event_names = optional_strings(in table, in batch, COL_EVENT_NAME, inout budget);
+    let body = bodies(in table, inout batch, inout budget);
+    let mut seen = id_map(n);
+    for i in 0..n {
+        let mut own = no_group();
+        let id = cell_at(in ids.as_slice(), i);
+        if id.present {
+            unseen(inout seen, id.bits, COL_ID);
+            own = claim(inout log_attrs, id.bits, inout budget);
+        }
+        let node = body.try_get(i).unwrap_or(ABSENT);
+        batch.logs.push(Log {
+            resource: index_at(in placement.resource.as_slice(), i),
+            scope: index_at(in placement.scope.as_slice(), i),
+            time_unix_ns: time(optional(in times, i), COL_TIME_UNIX_NANO),
+            observed_time_unix_ns: time(optional(in observed, i), COL_OBSERVED_TIME_UNIX_NANO),
+            trace_id: text_at(in trace_ids.as_slice(), i),
+            span_id: text_at(in span_ids.as_slice(), i),
+            severity_number: signed_optional(in severity, i),
+            severity_text: text_at(in severity_text.as_slice(), i),
+            body: if node == ABSENT {
+                Option::None
+            } else {
+                Option::Some(node)
+            },
+            attributes: own,
+            dropped_attributes: or_zero(in dropped, i),
+            flags: optional(in flags, i),
+            event_name: text_at(in event_names.as_slice(), i),
+        });
+    }
+    finish(in log_attrs);
+}

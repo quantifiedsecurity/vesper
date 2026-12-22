@@ -1,0 +1,277 @@
+// The compiled shaders and the runtime's interface reader. No device is
+// needed: each kernel's SPIR-V binds what the runtime binds, carries no
+// explicit layout on workgroup arrays, and the reader refuses modules the
+// runtime cannot bind (fixtures/README.md).
+use self::support::{check, gpu_word, repository_path};
+use @vesper-std/fs::IoError;
+use @vesper/gpu-compute::GpuErr;
+use @vesper/gpu-compute::errors::SHADER_DOES_NOT_COMPILE;
+use @vesper/gpu-compute::kernels::{
+    attention_source,
+    broadphase_source,
+    compile_shader,
+    keys_source,
+    kv_write_source,
+    matmul_source,
+    rms_norm_source,
+    rope_source,
+    scan_source,
+    sort_source,
+    sweep_source,
+    swiglu_source,
+};
+use @vesper/gpu-compute::runtime::{shader, spirv_interface};
+
+const FIXTURES: Str = "/tests/gpu/compute/fixtures/";
+// The reader's `Kind::Shader` details.
+const MALFORMED: u32 = 1;
+const NO_ENTRY: u32 = 2;
+const LAYOUT: u32 = 5;
+// SPIR-V: the header's words, opcodes, the ArrayStride decoration, the
+// Workgroup storage class and the LocalSize execution mode.
+const MAGIC: u32 = 119734787;
+const HEADER_WORDS: u64 = 5;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_DECORATE: u32 = 71;
+const DECORATION_ARRAY_STRIDE: u32 = 6;
+const STORAGE_WORKGROUP: u32 = 4;
+const MODE_LOCAL_SIZE: u32 = 17;
+const OPCODE_MASK: u32 = 65535;
+const WORD: u64 = 4;
+// Every kernel's workgroups are at least this wide.
+const MIN_GROUP_WIDTH: u32 = 64;
+const MAX_IMMEDIATES: u64 = 16;
+
+fn fail_word(detail: u32) -> u64 {
+    gpu_word(GpuErr { kind: shader(), detail, code: 0 })
+}
+
+// The reader's error word for `spirv`'s entry `entry`, or 0.
+fn read_error(in spirv: Slice[u8], in entry: Str) -> u64
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let _ = spirv_interface(in spirv, in entry);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn compile_error(in source: Str, in entry: Str) -> u64
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let _ = compile_shader(in source.as_bytes(), in entry);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn word_of(in spirv: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    spirv.read_u32_le(i * WORD)
+}
+
+fn has(in ids: ChunkSeq[u32], id: u32) -> bool eff [Fail[RuntimeError]] {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether no array type that workgroup memory reaches has an `ArrayStride`,
+// some buffer array keeps one, the entry's workgroups are wide enough, and a
+// workgroup array is present when `shared` says so.
+fn layout_ok(in spirv: Slice[u8], shared: bool) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let words = spirv.len() / WORD;
+    if words < HEADER_WORDS || word_of(in spirv, 0) != MAGIC {
+        return false;
+    }
+    let mut arrays = ChunkSeq::new[u32]();
+    let mut strided = ChunkSeq::new[u32]();
+    let mut workgroup = ChunkSeq::new[u32]();
+    let mut width: u32 = 0;
+    let mut at = HEADER_WORDS;
+    while at < words {
+        let head = word_of(in spirv, at);
+        let count = widen_u64(bit_shr(head, 16));
+        let op = head & OPCODE_MASK;
+        if count == 0 || at + count > words {
+            return false;
+        }
+        if op == OP_TYPE_ARRAY {
+            arrays.push(word_of(in spirv, at + 1));
+        } else if op == OP_TYPE_POINTER && word_of(in spirv, at + 2) == STORAGE_WORKGROUP {
+            workgroup.push(word_of(in spirv, at + 3));
+        } else if op == OP_DECORATE && word_of(in spirv, at + 2) == DECORATION_ARRAY_STRIDE {
+            strided.push(word_of(in spirv, at + 1));
+        } else if op == OP_EXECUTION_MODE && word_of(in spirv, at + 2) == MODE_LOCAL_SIZE {
+            width = word_of(in spirv, at + 3);
+        }
+        at = at + count;
+    }
+    let mut found = false;
+    for i in 0..workgroup.len() {
+        let t = workgroup[i];
+        if has(in strided, t) {
+            return false;
+        }
+        if has(in arrays, t) {
+            found = true;
+        }
+    }
+    strided.len() > 0 && width >= MIN_GROUP_WIDTH && (found || !shared)
+}
+
+fn kernel(in source: Slice[u8], in entry: Str, bindings: u64, shared: bool) -> u64
+    eff [Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let spirv = compile_shader(in source, in entry);
+    let interface = spirv_interface(in spirv.as_slice(), in entry);
+    check(
+        interface.bindings == bindings
+            && interface.immediate_bytes <= MAX_IMMEDIATES
+            && layout_ok(in spirv.as_slice(), shared),
+        "spirv: kernel interface and layout",
+    )
+}
+
+fn kernels() -> u64 eff [Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let keys = broadphase_source(in keys_source().as_bytes());
+    let sort = broadphase_source(in sort_source().as_bytes());
+    let sweep = broadphase_source(in sweep_source().as_bytes());
+    let scan = broadphase_source(in scan_source().as_bytes());
+    kernel(in matmul_source().as_bytes(), in "matmul", 3, false)
+        +% kernel(in rms_norm_source().as_bytes(), in "rms_norm", 3, true)
+        +% kernel(in rope_source().as_bytes(), in "rope", 2, false)
+        +% kernel(in swiglu_source().as_bytes(), in "swiglu", 2, false)
+        +% kernel(in kv_write_source().as_bytes(), in "kv_write", 5, false)
+        +% kernel(in attention_source().as_bytes(), in "attention", 5, true)
+        +% kernel(in keys.as_slice(), in "keys_main", 3, false)
+        +% kernel(in sort.as_slice(), in "sort_main", 2, false)
+        +% kernel(in sweep.as_slice(), in "sweep_main", 6, false)
+        +% kernel(in scan.as_slice(), in "scan_main", 2, true)
+}
+
+fn fixture(name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in FIXTURES.as_bytes());
+    path.extend(in name.as_bytes());
+    repository_path(in path.as_slice())
+}
+
+fn refused_fixture(name: Str, in entry: Str, detail: u32) -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let spirv = fixture(name);
+    check(read_error(in spirv.as_slice(), in entry) == fail_word(detail), "spirv: refused fixture")
+}
+
+// `spirv` with the byte at `at` replaced.
+fn patched(in spirv: Slice[u8], at: u64, value: u8) -> ChunkSeq[u8]
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut copy = ChunkSeq::with_capacity[u8](spirv.len());
+    for i in 0..spirv.len() {
+        copy.push(if i == at { value } else { spirv[i] });
+    }
+    copy
+}
+
+fn corrupted() -> u64 eff [Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let add = compile_shader(in include_str("shaders/add.wgsl").as_bytes(), in "add");
+    let interface = spirv_interface(in add.as_slice(), in "add");
+    let mut failed = check(
+        interface.bindings == 2 && interface.immediate_bytes == 8,
+        "spirv: the add kernel's interface",
+    );
+    failed = failed
+        +% check(
+            read_error(in add.as_slice(), in "missing") == fail_word(NO_ENTRY),
+            "spirv: missing entry",
+        );
+    let malformed = fail_word(MALFORMED);
+    let empty = ChunkSeq::new[u8]();
+    failed = failed
+        +% check(read_error(in empty.as_slice(), in "add") == malformed, "spirv: empty module");
+    failed = failed
+        +% check(
+            read_error(in add[0..add.len() - 1], in "add") == malformed,
+            "spirv: not whole words",
+        );
+    let magic = patched(in add.as_slice(), 0, 2);
+    failed = failed
+        +% check(read_error(in magic.as_slice(), in "add") == malformed, "spirv: wrong magic");
+    // The first instruction claims more words than are left.
+    let head = patched(in add[0..24], 22, 255);
+    failed = failed
+        +% check(
+            read_error(in head.as_slice(), in "add") == malformed,
+            "spirv: truncated instruction",
+        );
+    let low = patched(in add.as_slice(), 12, 1);
+    let second = patched(in low.as_slice(), 13, 0);
+    failed
+        +% check(
+            read_error(in second.as_slice(), in "add") == malformed,
+            "spirv: id above the bound",
+        )
+}
+
+fn run_spirv() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Fail[GpuErr],
+        Fail[IoError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    let does_not_compile = fail_word(SHADER_DOES_NOT_COMPILE);
+    let failed = check(compile_error(in "fn (", in "x") == does_not_compile, "spirv: bad WGSL");
+    let ill_typed = "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(1) fn m() { b[0] = 1.5; }";
+    failed
+        +% check(compile_error(in ill_typed, in "m") == does_not_compile, "spirv: ill-typed WGSL")
+        +% kernels()
+        +% corrupted()
+        // A uniform buffer, a binding gap, another descriptor set, a
+    // descriptor array and a fragment entry point.
+    +% refused_fixture("uniform.spv", in "m", LAYOUT)
+        +% refused_fixture("binding_gap.spv", in "m", LAYOUT)
+        +% refused_fixture("group_one.spv", in "m", LAYOUT)
+        +% refused_fixture("descriptor_array.spv", in "m", LAYOUT)
+        +% refused_fixture("fragment.spv", in "f", NO_ENTRY)
+}
+
+pub fn spirv_checks() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        handle Fail[GpuErr] in {
+            handle Fail[ArithOverflow] in {
+                handle Fail[RuntimeError] in {
+                    run_spirv()
+                } with {
+                    return v => v,
+                    raise(_, _) => check(false, "spirv: runtime error")
+                }
+            } with {
+                return v => v,
+                raise(_, _) => check(false, "spirv: arithmetic overflow")
+            }
+        } with {
+            return v => v,
+            raise(_, _) => check(false, "spirv: shader error")
+        }
+    } with {
+        return v => v,
+        raise(_, _) => check(false, "spirv: file error")
+    }
+}

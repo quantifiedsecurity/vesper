@@ -1,9 +1,9 @@
-"""Compile the committed GPU kernels with Vesper and validate dispatch and presentation.
+"""Compile the committed GPU kernels with Vesper and check scenes and presentation.
 
-Both Vulkan checks require the Khronos validation layer. For a private SDK
+The Vulkan checks require the Khronos validation layer. For a private SDK
 use VK_LAYER_PATH, LIBRARY_PATH and LD_LIBRARY_PATH to locate the manifest,
-linker library and shared objects. The compute check honors the port harness
-object/binding overrides.
+linker library and shared objects. The compute kernels run on a device in
+tests/gpu/compute (`aspect ci validate-gpu`).
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
@@ -13,19 +13,8 @@ load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
 _FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
 _LOGICAL = "short_circuit"
 _RUNTIME = ["add", "clamp", "nested"]
-_COMPUTE_PACKAGE = "vesper-gpu-compute"
-_GPU = "crates/" + _COMPUTE_PACKAGE
-_WGSL_FEATURE = "vesper-wgsl"
-_REFERENCE = "naga"
-_CANDIDATE = "vesper"
-_REQUIRED_TESTS = [
-    "runtime::timed_wait_does_not_retire_or_advance_a_submission",
-    "committed_spirv_is_the_compiled_wgsl",
-    "the_vesper_reader_agrees_with_naga_on_every_interface",
-    "nested_indices_clamp_before_read_modify_write",
-    "greedy_decoding_matches_the_cpu_tokens_and_the_reference_text",
-    "random_scenes_give_exactly_the_brute_force_pair_set",
-]
+_GPU = "packages/vesper-gpu-compute"
+_GPU_TEST_SHADERS = "tests/gpu/compute/shaders/"
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
 _SCENE_SHADERS = _IGNIS + "/vesper/scene/data/"
@@ -38,10 +27,9 @@ _SCENE = ["reduce", "motion", "depth", "visibility", "cull", "lighting"]
 _LANES = 16
 _BLOCK = 8
 _BASE = ["triangle", "depth", "fill", "invert"]
-_SHADERS = _GPU + "/src/shaders/"
+_SHADERS = _GPU + "/shaders/"
 _MATMUL = "matmul"
 _TENSOR = ["attention", "kv_write", _MATMUL, "rms_norm", "rope", "swiglu"]
-_READBACKS = _TENSOR + ["device_order", "sorted_keys", "pairs", "logits"]
 _BROADPHASE = ["keys", "sort", "scan", "sweep"]
 _VULKAN = "vulkan1.1"
 _RUNTIME_VULKAN = "vulkan1.2"
@@ -180,7 +168,7 @@ def _validate(ctx, root, work, compiler, validator):
     sources = {entry: ctx.std.fs.read_to_string(shaders + entry + ".wgsl") for entry in _TENSOR}
     common = ctx.std.fs.read_to_string(shaders + "broadphase.wgsl")
     for stage in _BROADPHASE:
-        # Match the exact concat! used by src/broadphase.rs.
+        # Compose the source as @vesper/gpu-compute::broadphase does.
         sources[stage + "_main"] = common + ctx.std.fs.read_to_string(shaders + "bp_" + stage + ".wgsl")
     for entry in _BASE:
         sources[entry] = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
@@ -188,7 +176,7 @@ def _validate(ctx, root, work, compiler, validator):
         sources["scene_" + entry] = _scene(ctx, root, entry)
     sources[_LOGICAL] = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
     for entry in _RUNTIME:
-        sources[entry] = ctx.std.fs.read_to_string(root + "/" + _GPU + "/tests/support/" + entry + ".wgsl")
+        sources[entry] = ctx.std.fs.read_to_string(root + "/" + _GPU_TEST_SHADERS + entry + ".wgsl")
     vertex, marker, fragment = sources["triangle"].partition("@fragment")
     sources["vertex"] = vertex
     sources["fragment"] = marker + fragment
@@ -198,8 +186,8 @@ def _validate(ctx, root, work, compiler, validator):
     for entry, source in sources.items():
         output = _compile(ctx, root, work, cli, source, entry, layout = layouts.get(entry), reflect = True)
         check(ctx, validator, ["--target-env", _VULKAN, output], root)
-        if entry in _RUNTIME or entry == _LOGICAL:
-            # kernel_from_spirv requires validation for the runtime's target.
+        if entry in _RUNTIME or entry in _TENSOR or entry == _LOGICAL or entry.endswith("_main"):
+            # The kernels the compute runtime loads must validate for its target.
             check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, output], root)
         modules[entry] = output
         ctx.std.io.stdout.write("PASS %s SPIR-V (%s)\n" % (entry, _VULKAN))
@@ -263,81 +251,6 @@ def _vulkan(ctx, cwd, work, driver, argv, timeout, label):
     ctx.std.io.stdout.write("PASS %s with %s\n" % (label, _LAYER))
     return output
 
-def _consumers(ctx, root, work, driver, cargo):
-    # Enable the Vesper shader selection only on the candidate arm so GPU
-    # compute's own default cannot mask a missing forward. The oracle disables it.
-    captures = work + "/readbacks"
-    tests = {}
-    for arm in [_REFERENCE, _CANDIDATE]:
-        ctx.std.fs.create_dir_all(captures + "/" + arm)
-        args = ["VESPER_GPU_DIFFERENTIAL_DIR=" + captures] + cargo + [
-            "--locked", "--no-default-features", "-p", _COMPUTE_PACKAGE, "--tests",
-        ]
-        if arm == _CANDIDATE:
-            args.extend(["--features", _WGSL_FEATURE])
-        output = _vulkan(ctx, root, work, driver, args + ["--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan consumers " + arm)
-        passed = sorted([line for line in output.splitlines() if line.startswith("test ") and line.endswith(" ... ok")])
-        for name in _REQUIRED_TESTS:
-            if "test %s ... ok" % name not in passed:
-                fail("%s missing %s" % (arm, name))
-        for line in output.splitlines():
-            if line.startswith("test result:") and "; 0 ignored;" not in line:
-                fail("%s skipped tests: %s" % (arm, line))
-        tests[arm] = passed
-    if tests[_REFERENCE] != tests[_CANDIDATE]:
-        fail("GPU test inventories differ: %s" % tests)
-    reference = captures + "/" + _REFERENCE
-    outputs = [entry.path.rpartition("/")[2] for entry in ctx.std.fs.read_dir(reference)]
-    for prefix in _READBACKS:
-        if not any([name.startswith(prefix) for name in outputs]):
-            fail("Missing GPU readback: " + prefix)
-    check(ctx, "diff", ["-qr", reference, captures + "/" + _CANDIDATE], root)
-    ctx.std.io.stdout.write("PASS %d tests per shader selection and %d identical dispatch readbacks\n" % (len(tests[_REFERENCE]), len(outputs)))
-    return len(outputs)
-
-def _dispatch(ctx, root, work, compiler, driver, modules):
-    # The existing compute tests embed their SPIR-V with include_bytes!.
-    # Build the same tests in a private source tree, substituting only
-    # the generated modules. Keep path dependencies at the real workspace.
-    if ctx.std.env.os() != "linux":
-        fail("The dispatch check needs a Linux Vulkan ICD manifest")
-    source = root + "/" + _GPU
-    package = work + "/compute"
-    check(ctx, "cp", ["-R", source, package], root)
-    manifest = package + "/Cargo.toml"
-    prefix = json.encode(root + "/crates/")[:-1]
-    ctx.std.fs.write(manifest, ctx.std.fs.read_to_string(manifest).replace('path = "../', "path = " + prefix))
-    ctx.std.fs.copy(root + "/Cargo.lock", package + "/Cargo.lock")
-    port_env = ["VESPER_PORT_COMPILER=" + compiler.native] if compiler.native else []
-    cargo = port_env + [
-        "CARGO_PROFILE_TEST_DEBUG=0",
-        "VESPER_GPU_REQUIRE=1",
-        "VESPER_SPIRV_BLESS=0",
-        "cargo", "+1.100.0", "test", "--offline", "--target-dir", work + "/target",
-    ]
-    count = _consumers(ctx, root, work, driver, cargo)
-    # The feature selects the verified tensor and broadphase modules.
-    # Only the standalone acceptance fixtures need temporary bytecode.
-    generated = package + "/src/shaders/spirv/"
-    for entry in _RUNTIME + [_LOGICAL]:
-        ctx.std.fs.copy(modules[entry], generated + entry + ".spv")
-    test = "/tests/" + _LOGICAL + ".rs"
-    ctx.std.fs.copy(root + "/" + _FRONTEND + test, package + test)
-    # Keep naga for the differential oracle and deliberately unchecked
-    # modules. The checked entry points must use the validated Vesper output.
-    support = package + "/tests/support/"
-    ctx.std.fs.copy(support + "wgsl.rs", support + "oracle.rs")
-    checked = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/checked.rs")
-    ctx.std.fs.write(support + "wgsl.rs", '#[path = "oracle.rs"]\nmod oracle;\npub use oracle::*;\n' + checked)
-    output = _vulkan(ctx, package, work, driver, cargo + [
-        "--test", "runtime", "--test", "spirv", "--test", _LOGICAL,
-        "--features", _WGSL_FEATURE, "--", "--nocapture",
-    ], _DISPATCH_SECONDS, "Vulkan compute")
-    for name in ["short_circuit_skips_storage_writes", "nested_indices_clamp_before_read_modify_write", "out_of_bounds_kernel_accesses_are_clamped"]:
-        if "test %s ... ok" % name not in output:
-            fail("Missing Vesper runtime fixture: " + name)
-    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % count)
-
 def _validator(ctx):
     cwd = ctx.std.env.current_dir()
     validator = root_path(cwd, ctx.args.validator) if ctx.args.validator else ctx.std.process.which(_VALIDATOR)
@@ -345,47 +258,13 @@ def _validator(ctx):
         fail("Install spirv-val on PATH or provide its path with --validator")
     return validator
 
-def _check(ctx, root, work, compiler, validator, driver, refresh):
-    modules = _validate(ctx, root, work, compiler, validator)
-    bundled = root + "/" + _SHADERS + "spirv/vesper/"
-    if refresh:
-        ctx.std.fs.create_dir_all(bundled)
-    for entry in _TENSOR + [stage + "_main" for stage in _BROADPHASE]:
-        path = bundled + entry + ".spv"
-        if refresh:
-            ctx.std.fs.copy(modules[entry], path)
-        check(ctx, "cmp", [modules[entry], path], root)
-        if driver:
-            check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, path], root)
-            check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, root + "/" + _SHADERS + "spirv/" + entry + ".spv"], root)
-    if driver:
-        _dispatch(ctx, root, work, compiler, root_path(ctx.std.env.current_dir(), driver), modules)
-    return 0
-
 def _run(ctx):
     validator = _validator(ctx)
     root = ctx.std.env.aspect_root_dir()
     work = scratch_dir(ctx, "vesper-wgsl-")
     compiler = package_compiler(ctx, root, work)
-    return _check(ctx, root, work, compiler, validator, ctx.args.driver, ctx.std.env.var("VESPER_WGSL_BLESS") == "1")
-
-def _differential(ctx):
-    # A flip-gate invocation cannot bless artifacts or omit Vulkan dispatch.
-    root = ctx.std.env.aspect_root_dir()
-    native = ctx.std.env.var("VESPER_PORT_COMPILER")
-    driver = ctx.std.env.var("VK_DRIVER_FILES")
-    validator = ctx.std.process.which(_VALIDATOR)
-    if not native or not driver or not validator:
-        fail("Set VESPER_PORT_COMPILER and VK_DRIVER_FILES and install spirv-val on PATH")
-    compiler = struct(native = root_path(ctx.std.env.current_dir(), native))
-    return _check(ctx, root, scratch_dir(ctx, "vesper-wgsl-"), compiler, validator, driver, False)
-
-gpu_differential = task(
-    kind = "compare-wgsl",
-    group = ["crate", "gpu-compute"],
-    summary = "Compare both shader selections on Vulkan, including broadphase dispatch",
-    implementation = _differential,
-)
+    _validate(ctx, root, work, compiler, validator)
+    return 0
 
 def _registry_rejections(ctx, root, work, registry, xml_path):
     xml = ctx.std.fs.read_to_string(xml_path)
@@ -417,7 +296,7 @@ def _present(ctx):
     build_package(ctx, root, work, compiler, "registry", _IGNIS + "/vesper/registry", registry)
     check(ctx, registry, [root_path(cwd, ctx.args.registry), wsi, compute, device, presentation], root)
     check(ctx, "cmp", [wsi, _PRESENT + "/wsi.vsys"], root)
-    check(ctx, "cmp", [compute, _GPU + "/vesper/vk.vsys"], root)
+    check(ctx, "cmp", [compute, _GPU + "/vk.vsys"], root)
     check(ctx, "cmp", [device, _IGNIS + "/vesper/device/ignis_vk.vsys"], root)
     check(ctx, "cmp", [presentation, _IGNIS + "/vesper/presentation/ignis_wsi.vsys"], root)
     _registry_rejections(ctx, root, work, registry, root_path(cwd, ctx.args.registry))
@@ -537,7 +416,6 @@ wgsl = task(
         "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
         "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
         "validator": args.string(description = "Path to spirv-val (default: PATH)"),
-        "driver": args.string(description = "Optional Vulkan ICD JSON for live dispatch against CPU references"),
     },
 )
 

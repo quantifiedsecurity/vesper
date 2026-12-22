@@ -1,0 +1,764 @@
+// Runs one recorded OTAP session through @vesper/beacon-arrow-otap and writes
+// what each batch decodes to, in the golden's text.
+//
+// A session is one line per step:
+//
+//   S <max_payloads> <max_streams> <max_schema_id_bytes> <max_payload_bytes>
+//     <max_stream_bytes> <max_rows> <max_decompressed_bytes>
+//     <max_decoded_string_bytes> <headers> <max_header_bytes> <max_table>
+//     a new decoder
+//   B <batch_id> <headers>   the start of a batch
+//   P <type> <schema_id> <record>   one payload of the batch
+//   D                        decode the batch
+//   R                        reset the decoder
+//
+// Byte strings are lowercase hex, `-` when empty. Lines starting with `=` hold
+// a batch's expected decoding and are not read here.
+use @vesper/beacon-arrow-otap::{Decoder, DecodeLimits, decode, decoder_new, default_limits, reset};
+use @vesper/beacon-arrow-otap::model::{
+    ABSENT,
+    ArrowPayload,
+    BatchArrowRecords,
+    Buckets,
+    DecodeError,
+    Decoded,
+    Group,
+    Kind,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    NUMBER_NONE,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_EMPTY,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+    column_name,
+};
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const DASH: u8 = 45;
+const TILDE: u8 = 126;
+const ZERO: u8 = 48;
+const LOWER_A: u8 = 97;
+const RADIX: u64 = 10;
+const NIBBLE_BITS: u32 = 4;
+// The value of the hex digit `a`, and the bits of one digit in a byte.
+const LETTER_VALUE: u8 = 10;
+const NIBBLE_SHIFT: u8 = 4;
+const NIBBLE_MASK: u64 = 15;
+const DECIMAL_DIGITS: u64 = 10;
+const SIGN_BIT: u64 = 9223372036854775808;
+const STEP_SESSION: u8 = 83;
+const STEP_BATCH: u8 = 66;
+const STEP_PAYLOAD: u8 = 80;
+const STEP_DECODE: u8 = 68;
+const STEP_RESET: u8 = 82;
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// The end of the token that starts at `at`.
+fn token_end(in line: Slice[u8], at: u64) -> u64 {
+    let mut end = at;
+    while end < line.len() && byte_at(in line, end) != SPACE {
+        end = end +% 1;
+    }
+    end
+}
+
+// Skips one token and the space after it.
+fn skip(in line: Slice[u8], inout at: u64) {
+    at = token_end(in line, at) +% 1;
+}
+
+// The decimal number at `at`, wrapping into two's complement after a `-`.
+fn number(in line: Slice[u8], inout at: u64) -> u64 {
+    let end = token_end(in line, at);
+    let mut i = at;
+    let negative = byte_at(in line, i) == DASH;
+    if negative {
+        i = i +% 1;
+    }
+    let mut value: u64 = 0;
+    while i < end {
+        value = value *% RADIX +% widen_u64(byte_at(in line, i) -% ZERO);
+        i = i +% 1;
+    }
+    at = end +% 1;
+    if negative { 0 -% value } else { value }
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= LOWER_A {
+        b -% LOWER_A +% LETTER_VALUE
+    } else {
+        b -% ZERO
+    }
+}
+
+fn hex_bytes(in line: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let end = token_end(in line, at);
+    let mut bytes = ChunkSeq::new[u8]();
+    if byte_at(in line, at) != DASH {
+        let mut i = at;
+        while i +% 1 < end {
+            let high = nibble(byte_at(in line, i));
+            let low = nibble(byte_at(in line, i +% 1));
+            bytes.push((high << NIBBLE_SHIFT) | low);
+            i = i +% 2;
+        }
+    }
+    at = end +% 1;
+    bytes
+}
+
+fn session_limits(in line: Slice[u8]) -> DecodeLimits {
+    let mut at: u64 = 0;
+    skip(in line, inout at);
+    let mut limits = default_limits();
+    limits.max_payloads = number(in line, inout at);
+    limits.max_streams = number(in line, inout at);
+    limits.max_schema_id_bytes = number(in line, inout at);
+    limits.max_payload_bytes = number(in line, inout at);
+    limits.max_stream_bytes = number(in line, inout at);
+    limits.max_rows = number(in line, inout at);
+    limits.max_decompressed_bytes = number(in line, inout at);
+    limits.max_decoded_string_bytes = number(in line, inout at);
+    limits.headers = number(in line, inout at);
+    limits.max_header_bytes = number(in line, inout at);
+    limits.max_header_table = number(in line, inout at);
+    limits
+}
+
+// Writing the decoded batch.
+
+fn put(inout dst: ChunkSeq[u8], in text: Str) {
+    dst.extend(in text.as_bytes());
+}
+
+fn put_byte(inout dst: ChunkSeq[u8], b: u8) {
+    dst.push(b);
+}
+
+fn put_digit(inout dst: ChunkSeq[u8], digit: u64) {
+    let low = wrapping_u8(digit);
+    if low < LETTER_VALUE {
+        dst.push(ZERO +% low);
+    } else {
+        dst.push(LOWER_A +% low -% LETTER_VALUE);
+    }
+}
+
+fn put_hex(inout dst: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        let b = widen_u64(byte_at(in bytes, i));
+        put_digit(inout dst, wrapping_shr_u64(b, NIBBLE_BITS));
+        put_digit(inout dst, b & NIBBLE_MASK);
+    }
+}
+
+// `value` over `divisor`, which is never 0.
+fn quotient(value: u64, divisor: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        value / divisor
+    } with {
+        return n => n,
+        raise(_, _) => 0,
+    }
+}
+
+fn put_u64(inout dst: ChunkSeq[u8], value: u64) {
+    let mut scale: u64 = 1;
+    while quotient(value, scale) >= DECIMAL_DIGITS {
+        scale = scale *% DECIMAL_DIGITS;
+    }
+    while scale != 0 {
+        let above = quotient(value, scale);
+        put_digit(inout dst, above -% quotient(above, DECIMAL_DIGITS) *% DECIMAL_DIGITS);
+        scale = quotient(scale, DECIMAL_DIGITS);
+    }
+}
+
+fn put_i64(inout dst: ChunkSeq[u8], value: u64) {
+    if value >= SIGN_BIT {
+        put_byte(inout dst, DASH);
+        put_u64(inout dst, 0 -% value);
+    } else {
+        put_u64(inout dst, value);
+    }
+}
+
+fn space(inout dst: ChunkSeq[u8]) {
+    put_byte(inout dst, SPACE);
+}
+
+fn end_line(inout dst: ChunkSeq[u8]) {
+    put_byte(inout dst, LINE_FEED);
+}
+
+// ` <n>` or ` -`.
+fn option_u64(inout dst: ChunkSeq[u8], value: Option[u64]) {
+    space(inout dst);
+    match value {
+        Option::Some(v) => put_u64(inout dst, v),
+        Option::None => put_byte(inout dst, DASH),
+    }
+}
+
+fn option_i64(inout dst: ChunkSeq[u8], value: Option[u64]) {
+    space(inout dst);
+    match value {
+        Option::Some(v) => put_i64(inout dst, v),
+        Option::None => put_byte(inout dst, DASH),
+    }
+}
+
+fn word(inout dst: ChunkSeq[u8], value: u64) {
+    space(inout dst);
+    put_u64(inout dst, value);
+}
+
+fn bytes_of(inout dst: ChunkSeq[u8], in batch: Decoded, text: Text) {
+    if text.len == 0 {
+        put_byte(inout dst, DASH);
+    } else {
+        put_hex(inout dst, in batch.text.as_slice()[text.start..text.start +% text.len]);
+    }
+}
+
+// ` <hex>`, with `-` for no bytes.
+fn text(inout dst: ChunkSeq[u8], in batch: Decoded, value: Text) {
+    space(inout dst);
+    bytes_of(inout dst, in batch, value);
+}
+
+// ` <hex>`, or ` ~` for an absent text.
+fn optional_text(inout dst: ChunkSeq[u8], in batch: Decoded, value: Text) {
+    space(inout dst);
+    if value.len == ABSENT {
+        put_byte(inout dst, TILDE);
+    } else {
+        bytes_of(inout dst, in batch, value);
+    }
+}
+
+// ` <hex>` of an id, or ` -` for no id.
+fn optional_id(inout dst: ChunkSeq[u8], in batch: Decoded, value: Text) {
+    space(inout dst);
+    if value.len == ABSENT {
+        put_byte(inout dst, DASH);
+    } else {
+        bytes_of(inout dst, in batch, value);
+    }
+}
+
+fn value(inout dst: ChunkSeq[u8], in batch: Decoded, at: u64) {
+    match batch.nodes.try_get(at) {
+        Option::Some(node) => {
+            if node.kind == VALUE_STR {
+                put(inout dst, "s");
+                bytes_of(inout dst, in batch, node.text);
+            } else if node.kind == VALUE_INT {
+                put(inout dst, "i");
+                put_i64(inout dst, node.bits);
+            } else if node.kind == VALUE_DOUBLE {
+                put(inout dst, "d");
+                put_u64(inout dst, node.bits);
+            } else if node.kind == VALUE_BOOL {
+                put(inout dst, "b");
+                put_u64(inout dst, node.bits);
+            } else if node.kind == VALUE_BYTES {
+                put(inout dst, "y");
+                if node.text.len != 0 {
+                    bytes_of(inout dst, in batch, node.text);
+                }
+            } else if node.kind == VALUE_SLICE || node.kind == VALUE_MAP {
+                let map = node.kind == VALUE_MAP;
+                if map {
+                    put(inout dst, "{");
+                } else {
+                    put(inout dst, "[");
+                }
+                let mut child = at +% 1;
+                for i in 0..node.count {
+                    if i != 0 {
+                        put(inout dst, ",");
+                    }
+                    let mut key = Text { start: 0, len: 0 };
+                    let mut next = child +% 1;
+                    match batch.nodes.try_get(child) {
+                        Option::Some(n) => {
+                            key = n.key;
+                            next = n.end;
+                        },
+                        Option::None => {},
+                    }
+                    if map {
+                        bytes_of(inout dst, in batch, key);
+                        put(inout dst, ":");
+                    }
+                    value(inout dst, in batch, child);
+                    child = next;
+                }
+                if map {
+                    put(inout dst, "}");
+                } else {
+                    put(inout dst, "]");
+                }
+            } else {
+                put(inout dst, "e");
+            }
+        },
+        Option::None => put(inout dst, "?"),
+    }
+}
+
+// ` {key:value,...}`.
+fn attributes(inout dst: ChunkSeq[u8], in batch: Decoded, group: Group) {
+    put(inout dst, " {");
+    for i in 0..group.count {
+        if i != 0 {
+            put(inout dst, ",");
+        }
+        match batch.attributes.try_get(group.first +% i) {
+            Option::Some(attribute) => {
+                bytes_of(inout dst, in batch, attribute.key);
+                put(inout dst, ":");
+                value(inout dst, in batch, attribute.value);
+            },
+            Option::None => put(inout dst, "?"),
+        }
+    }
+    put(inout dst, "}");
+}
+
+// A space, then `(time value span trace {attributes})` per exemplar.
+fn exemplars(inout dst: ChunkSeq[u8], in batch: Decoded, group: Group) {
+    space(inout dst);
+    for i in 0..group.count {
+        match batch.exemplars.try_get(group.first +% i) {
+            Option::Some(exemplar) => {
+                put(inout dst, "(");
+                put_u64(inout dst, exemplar.time_unix_ns);
+                if exemplar.double {
+                    put(inout dst, " d");
+                    put_u64(inout dst, exemplar.value);
+                } else {
+                    put(inout dst, " i");
+                    put_i64(inout dst, exemplar.value);
+                }
+                optional_id(inout dst, in batch, exemplar.span_id);
+                optional_id(inout dst, in batch, exemplar.trace_id);
+                attributes(inout dst, in batch, exemplar.filtered_attributes);
+                put(inout dst, ")");
+            },
+            Option::None => put(inout dst, "?"),
+        }
+    }
+}
+
+fn counts(inout dst: ChunkSeq[u8], in batch: Decoded, group: Group) {
+    put(inout dst, "[");
+    for i in 0..group.count {
+        if i != 0 {
+            put(inout dst, ",");
+        }
+        put_u64(inout dst, batch.words.try_get(group.first +% i).unwrap_or(0));
+    }
+    put(inout dst, "]");
+}
+
+fn buckets(inout dst: ChunkSeq[u8], in batch: Decoded, value: Buckets) {
+    space(inout dst);
+    put_i64(inout dst, value.offset);
+    counts(inout dst, in batch, value.counts);
+}
+
+fn write_resources(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.resources.len() {
+        match batch.resources.try_get(i) {
+            Option::Some(r) => {
+                put(inout dst, "=r");
+                optional_text(inout dst, in batch, r.schema_url);
+                word(inout dst, r.dropped_attributes);
+                attributes(inout dst, in batch, r.attributes);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..batch.scopes.len() {
+        match batch.scopes.try_get(i) {
+            Option::Some(c) => {
+                put(inout dst, "=c");
+                optional_text(inout dst, in batch, c.name);
+                optional_text(inout dst, in batch, c.version);
+                optional_text(inout dst, in batch, c.schema_url);
+                word(inout dst, c.dropped_attributes);
+                attributes(inout dst, in batch, c.attributes);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_events(inout dst: ChunkSeq[u8], in batch: Decoded, group: Group) {
+    for i in 0..group.count {
+        match batch.events.try_get(group.first +% i) {
+            Option::Some(e) => {
+                put(inout dst, "=e");
+                text(inout dst, in batch, e.name);
+                option_u64(inout dst, e.time_unix_ns);
+                attributes(inout dst, in batch, e.attributes);
+                word(inout dst, e.dropped_attributes);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_links(inout dst: ChunkSeq[u8], in batch: Decoded, group: Group) {
+    for i in 0..group.count {
+        match batch.links.try_get(group.first +% i) {
+            Option::Some(l) => {
+                put(inout dst, "=k");
+                text(inout dst, in batch, l.trace_id);
+                text(inout dst, in batch, l.span_id);
+                optional_text(inout dst, in batch, l.trace_state);
+                option_u64(inout dst, l.flags);
+                attributes(inout dst, in batch, l.attributes);
+                word(inout dst, l.dropped_attributes);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_spans(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.spans.len() {
+        match batch.spans.try_get(i) {
+            Option::Some(p) => {
+                put(inout dst, "=s");
+                text(inout dst, in batch, p.trace_id);
+                text(inout dst, in batch, p.span_id);
+                optional_id(inout dst, in batch, p.parent_span_id);
+                word(inout dst, p.start_unix_ns);
+                word(inout dst, p.duration_ns);
+                option_u64(inout dst, p.flags);
+                text(inout dst, in batch, p.name);
+                option_i64(inout dst, p.status_code);
+                optional_text(inout dst, in batch, p.status_message);
+                attributes(inout dst, in batch, p.attributes);
+                word(inout dst, p.resource);
+                word(inout dst, p.scope);
+                option_i64(inout dst, p.kind);
+                optional_text(inout dst, in batch, p.trace_state);
+                word(inout dst, p.dropped_attributes);
+                word(inout dst, p.dropped_events);
+                word(inout dst, p.dropped_links);
+                word(inout dst, p.events.count);
+                put(inout dst, "/");
+                put_u64(inout dst, p.links.count);
+                end_line(inout dst);
+                write_events(inout dst, in batch, p.events);
+                write_links(inout dst, in batch, p.links);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_numbers(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.numbers.len() {
+        match batch.numbers.try_get(i) {
+            Option::Some(n) => {
+                put(inout dst, "=n");
+                text(inout dst, in batch, n.metric.name);
+                optional_text(inout dst, in batch, n.metric.unit);
+                optional_text(inout dst, in batch, n.metric.description);
+                word(inout dst, n.metric_type);
+                option_i64(inout dst, n.metric.temporality);
+                option_u64(inout dst, n.monotonic);
+                word(inout dst, n.metric.resource);
+                word(inout dst, n.metric.scope);
+                option_u64(inout dst, n.start_unix_ns);
+                word(inout dst, n.time_unix_ns);
+                space(inout dst);
+                if n.value_kind == NUMBER_INT {
+                    put(inout dst, "i");
+                    put_i64(inout dst, n.value);
+                } else if n.value_kind == NUMBER_DOUBLE {
+                    put(inout dst, "d");
+                    put_u64(inout dst, n.value);
+                } else {
+                    put_byte(inout dst, DASH);
+                }
+                option_u64(inout dst, n.flags);
+                attributes(inout dst, in batch, n.attributes);
+                exemplars(inout dst, in batch, n.exemplars);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_histograms(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.histograms.len() {
+        match batch.histograms.try_get(i) {
+            Option::Some(h) => {
+                put(inout dst, "=g");
+                text(inout dst, in batch, h.metric.name);
+                optional_text(inout dst, in batch, h.metric.unit);
+                option_u64(inout dst, h.start_unix_ns);
+                word(inout dst, h.time_unix_ns);
+                option_u64(inout dst, h.count);
+                space(inout dst);
+                counts(inout dst, in batch, h.bucket_counts);
+                space(inout dst);
+                counts(inout dst, in batch, h.explicit_bounds);
+                word(inout dst, h.metric.resource);
+                word(inout dst, h.metric.scope);
+                optional_text(inout dst, in batch, h.metric.description);
+                option_i64(inout dst, h.metric.temporality);
+                option_u64(inout dst, h.sum);
+                option_u64(inout dst, h.min);
+                option_u64(inout dst, h.max);
+                option_u64(inout dst, h.flags);
+                attributes(inout dst, in batch, h.attributes);
+                exemplars(inout dst, in batch, h.exemplars);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_exp_histograms(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.exp_histograms.len() {
+        match batch.exp_histograms.try_get(i) {
+            Option::Some(h) => {
+                put(inout dst, "=x");
+                text(inout dst, in batch, h.metric.name);
+                optional_text(inout dst, in batch, h.metric.unit);
+                optional_text(inout dst, in batch, h.metric.description);
+                option_i64(inout dst, h.metric.temporality);
+                word(inout dst, h.metric.resource);
+                word(inout dst, h.metric.scope);
+                option_u64(inout dst, h.start_unix_ns);
+                word(inout dst, h.time_unix_ns);
+                word(inout dst, h.count);
+                option_u64(inout dst, h.sum);
+                space(inout dst);
+                put_i64(inout dst, h.scale);
+                word(inout dst, h.zero_count);
+                word(inout dst, h.zero_threshold);
+                buckets(inout dst, in batch, h.positive);
+                buckets(inout dst, in batch, h.negative);
+                option_u64(inout dst, h.min);
+                option_u64(inout dst, h.max);
+                option_u64(inout dst, h.flags);
+                attributes(inout dst, in batch, h.attributes);
+                exemplars(inout dst, in batch, h.exemplars);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_logs(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    for i in 0..batch.logs.len() {
+        match batch.logs.try_get(i) {
+            Option::Some(l) => {
+                put(inout dst, "=l");
+                word(inout dst, l.resource);
+                word(inout dst, l.scope);
+                option_u64(inout dst, l.time_unix_ns);
+                option_u64(inout dst, l.observed_time_unix_ns);
+                optional_id(inout dst, in batch, l.trace_id);
+                optional_id(inout dst, in batch, l.span_id);
+                option_i64(inout dst, l.severity_number);
+                optional_text(inout dst, in batch, l.severity_text);
+                space(inout dst);
+                match l.body {
+                    Option::Some(body) => value(inout dst, in batch, body),
+                    Option::None => put_byte(inout dst, DASH),
+                }
+                attributes(inout dst, in batch, l.attributes);
+                word(inout dst, l.dropped_attributes);
+                option_u64(inout dst, l.flags);
+                optional_text(inout dst, in batch, l.event_name);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_batch(inout dst: ChunkSeq[u8], in batch: Decoded) {
+    put(inout dst, "=ok ");
+    put_i64(inout dst, wrapping_u64(batch.batch_id));
+    space(inout dst);
+    if batch.headers.is_empty() {
+        put_byte(inout dst, DASH);
+    } else {
+        put_hex(inout dst, in batch.headers.as_slice());
+    }
+    end_line(inout dst);
+    for i in 0..batch.header_fields.len() {
+        match batch.header_fields.try_get(i) {
+            Option::Some(field) => {
+                put(inout dst, "=h");
+                text(inout dst, in batch, field.name);
+                text(inout dst, in batch, field.value);
+                end_line(inout dst);
+            },
+            Option::None => {},
+        }
+    }
+    write_resources(inout dst, in batch);
+    write_spans(inout dst, in batch);
+    write_numbers(inout dst, in batch);
+    write_histograms(inout dst, in batch);
+    write_exp_histograms(inout dst, in batch);
+    write_logs(inout dst, in batch);
+}
+
+// The error's name, with its column or code.
+fn kind_name(kind: Kind) -> Str {
+    match kind {
+        Kind::NoError => "NoError",
+        Kind::HeadersUnsupported => "HeadersUnsupported",
+        Kind::HeadersTooLarge => "HeadersTooLarge",
+        Kind::BadHeaders => "BadHeaders",
+        Kind::TooManyPayloads => "TooManyPayloads",
+        Kind::UnknownPayloadType => "UnknownPayloadType",
+        Kind::UnsupportedPayloadType => "UnsupportedPayloadType",
+        Kind::DuplicatePayloadType => "DuplicatePayloadType",
+        Kind::MixedSignals => "MixedSignals",
+        Kind::BadSchemaId => "BadSchemaId",
+        Kind::PayloadTypeChanged => "PayloadTypeChanged",
+        Kind::StreamsExhausted => "TooManyStreams",
+        Kind::MessageTooLarge => "PayloadTooLarge",
+        Kind::StreamTooLarge => "StreamTooLarge",
+        Kind::DecompressedTooLarge => "DecompressedTooLarge",
+        Kind::RecordBatchCount => "RecordBatchCount",
+        Kind::TruncatedMessage => "TruncatedMessage",
+        Kind::Ipc => "Ipc",
+        Kind::MissingColumn => "MissingColumn",
+        Kind::ColumnType => "ColumnType",
+        Kind::BadIdEncoding => "BadIdEncoding",
+        Kind::NullValue => "NullValue",
+        Kind::RowLimit => "RowLimit",
+        Kind::NegativeTime => "NegativeTime",
+        Kind::DuplicateId => "DuplicateId",
+        Kind::IdOverflow => "IdOverflow",
+        Kind::DanglingParent => "DanglingParent",
+        Kind::MissingMainRecord => "MissingMainRecord",
+        Kind::BadAttribute => "BadAttribute",
+        Kind::BadSerializedValue => "BadSerializedValue",
+        Kind::UnsupportedMetricType => "UnsupportedMetricType",
+        Kind::PointKindMismatch => "PointKindMismatch",
+        Kind::HistogramShape => "HistogramShape",
+        Kind::DecodedTooLarge => "DecodedTooLarge",
+    }
+}
+
+fn carries_code(kind: Kind) -> bool {
+    match kind {
+        Kind::UnknownPayloadType
+        | Kind::UnsupportedPayloadType
+        | Kind::DuplicatePayloadType
+        | Kind::RecordBatchCount
+        | Kind::BadAttribute
+        | Kind::UnsupportedMetricType
+        | Kind::PointKindMismatch => true,
+        _ => false,
+    }
+}
+
+fn write_error(inout dst: ChunkSeq[u8], e: DecodeError) {
+    put(inout dst, "=err ");
+    put(inout dst, kind_name(e.kind));
+    if e.column != 0 {
+        put(inout dst, "(");
+        put(inout dst, column_name(e.column));
+        put(inout dst, ")");
+    } else if carries_code(e.kind) {
+        put(inout dst, "(");
+        put_u64(inout dst, e.code);
+        put(inout dst, ")");
+    }
+    end_line(inout dst);
+}
+
+fn empty_batch() -> BatchArrowRecords {
+    BatchArrowRecords {
+        batch_id: 0,
+        headers: ChunkSeq::new[u8](),
+        payloads: ChunkSeq::new[ArrowPayload](),
+    }
+}
+
+fn batch_line(in line: Slice[u8]) -> BatchArrowRecords {
+    let mut at: u64 = 0;
+    skip(in line, inout at);
+    let mut batch = empty_batch();
+    batch.batch_id = wrapping_i64(number(in line, inout at));
+    batch.headers = hex_bytes(in line, inout at);
+    batch
+}
+
+fn payload_line(in line: Slice[u8]) -> ArrowPayload {
+    let mut at: u64 = 0;
+    skip(in line, inout at);
+    let kind = number(in line, inout at);
+    let schema_id = hex_bytes(in line, inout at);
+    let record = hex_bytes(in line, inout at);
+    ArrowPayload { schema_id, kind, record }
+}
+
+fn decode_step(inout decoder: Decoder, in batch: BatchArrowRecords, inout dst: ChunkSeq[u8]) {
+    match decode(inout decoder, in batch) {
+        Result::Ok(decoded) => write_batch(inout dst, in decoded),
+        Result::Err(e) => write_error(inout dst, e),
+    }
+}
+
+// What the session's batches decode to.
+pub fn replay(in session: Slice[u8]) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let mut decoder = decoder_new(default_limits());
+    let mut batch = empty_batch();
+    let mut start: u64 = 0;
+    while start < session.len() {
+        let mut end = start;
+        while end < session.len() && byte_at(in session, end) != LINE_FEED {
+            end = end +% 1;
+        }
+        let step = byte_at(in session, start);
+        if step == STEP_SESSION {
+            decoder = decoder_new(session_limits(in session[start..end]));
+        } else if step == STEP_BATCH {
+            batch = batch_line(in session[start..end]);
+        } else if step == STEP_PAYLOAD {
+            batch.payloads.push(payload_line(in session[start..end]));
+        } else if step == STEP_DECODE {
+            decode_step(inout decoder, in batch, inout dst);
+        } else if step == STEP_RESET {
+            reset(inout decoder);
+        }
+        start = end +% 1;
+    }
+    dst
+}

@@ -1,0 +1,481 @@
+// Attribute values and sets. A value is bounded in depth and size; a set in
+// keys and entries. Names and string values come from a Vocabulary, whose
+// word is static text, so a string built at run time cannot be exported.
+// Sensitive bytes are held by Pii and Secret, which hand out only the
+// redaction marker or a keyed fingerprint.
+use @vesper/beacon-arrow::attributes::{check_attr_key, check_attr_shape, format_fingerprint_str};
+use @vesper/beacon-arrow-otap::model::{
+    ABSENT,
+    Attribute,
+    Decoded,
+    Group,
+    Node,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+    no_text,
+};
+use @vesper/crypto::{CryptoError, HashAlg, hmac};
+
+pub const MAX_KEY_BYTES: u64 = 128;
+pub const MAX_ATTRIBUTES: u64 = 64;
+// A scalar is one deep.
+pub const MAX_VALUE_DEPTH: u64 = 8;
+// The values of one structured value, itself included.
+pub const MAX_VALUE_NODES: u64 = 256;
+pub const FINGERPRINT_KEY_BYTES: u64 = 32;
+
+const FINGERPRINT_BYTES: u64 = 8;
+const HMAC_BYTES: u64 = 32;
+// `[REDACTED:hmac-sha256:`, sixteen hex digits and `]`.
+const FINGERPRINT_TEXT_BYTES: u64 = 39;
+// The answers of check_attr_key and check_attr_shape.
+const KEY_OK: u64 = 0;
+const KEY_EMPTY: u64 = 1;
+const KEY_TOO_LONG: u64 = 2;
+const KEY_RESERVED: u64 = 3;
+const SHAPE_OK: u64 = 0;
+const SHAPE_TOO_DEEP: u64 = 1;
+
+// A span record's attribute kinds.
+const COUNT_ITEMS: u8 = 1;
+const COUNT_BYTES: u8 = 2;
+const COUNT_REDACTED: u8 = 3;
+const MAX_SIGNED: u64 = 9223372036854775807;
+
+// Words chosen by the program. A word is static text (E1530), so only
+// literals are behind it.
+pub trait Vocabulary {
+    fn word(in self) -> Str;
+}
+
+pub copy enum AttributeError {
+    EmptyKey,
+    KeyTooLong,
+    // Keys under `vesper.` are Beacon's own.
+    ReservedKey,
+    DuplicateKey,
+    TooManyAttributes,
+    TooDeep,
+    TooManyValues,
+    // A span's count does not fit the signed OTLP column.
+    CountOutOfRange,
+}
+
+// One value and everything in it, in preorder.
+pub struct Value {
+    text: ChunkSeq[u8],
+    nodes: ChunkSeq[Node],
+    depth: u64,
+}
+
+fn empty_store() -> Value {
+    Value { text: ChunkSeq::new[u8](), nodes: ChunkSeq::new[Node](), depth: 0 }
+}
+
+fn single(kind: u64, bits: u64, text: Text) -> Value {
+    let mut v = empty_store();
+    v.nodes.push(
+        Node { kind, bits, text, count: 0, end: 1, key: no_text() },
+    );
+    v.depth = 1;
+    v
+}
+
+fn textual(kind: u64, in bytes: Slice[u8]) -> Value {
+    let mut v = single(kind, 0, Text { start: 0, len: bytes.len() });
+    v.text.extend(in bytes);
+    v
+}
+
+pub fn value_bool(value: bool) -> Value {
+    single(VALUE_BOOL, if value { 1 } else { 0 }, no_text())
+}
+
+pub fn value_int(value: i64) -> Value {
+    single(VALUE_INT, wrapping_u64(value), no_text())
+}
+
+pub fn value_double(value: f64) -> Value {
+    single(VALUE_DOUBLE, to_bits_f64(value), no_text())
+}
+
+pub fn value_word[W: Vocabulary](in value: W) -> Value {
+    textual(VALUE_STR, in value.word().as_bytes())
+}
+
+pub fn value_bytes[W: Vocabulary](in value: W) -> Value {
+    textual(VALUE_BYTES, in value.word().as_bytes())
+}
+
+// The constant marker of a redacted value.
+pub fn value_redacted() -> Value {
+    textual(VALUE_STR, in "[REDACTED]".as_bytes())
+}
+
+pub fn value_depth(in value: Value) -> u64 {
+    value.depth
+}
+
+// The number of values, this one included.
+pub fn value_nodes(in value: Value) -> u64 {
+    value.nodes.len()
+}
+
+fn shifted(text: Text, by: u64) -> Text {
+    if text.len == ABSENT {
+        text
+    } else {
+        Text { start: text.start +% by, len: text.len }
+    }
+}
+
+fn moved(node: Node, text_by: u64, node_by: u64) -> Node {
+    Node {
+        kind: node.kind,
+        bits: node.bits,
+        text: shifted(node.text, text_by),
+        count: node.count,
+        end: node.end +% node_by,
+        key: shifted(node.key, text_by),
+    }
+}
+
+// Appends `item`'s nodes and text to `store`, its root under `key`.
+fn append(inout store.{nodes, text}: Value, in item: Value, in key: Slice[u8], keyed: bool) {
+    let key_start = store.text.len();
+    store.text.extend(in key);
+    let text_by = store.text.len();
+    store.text.extend(in item.text.as_slice());
+    let node_by = store.nodes.len();
+    for i in 0..item.nodes.len() {
+        if let Option::Some(n) = item.nodes.try_get(i) {
+            let mut node = moved(n, text_by, node_by);
+            if i == 0 && keyed {
+                node.key = Text { start: key_start, len: key.len() };
+            }
+            store.nodes.push(node);
+        }
+    }
+}
+
+// Adds `item` to the slice or map at the root of `into`, if the result stays
+// within the depth and size limits.
+fn add_child(inout into: Value, in item: Value, in key: Slice[u8], keyed: bool)
+    eff [Fail[AttributeError]] {
+    let depth = if item.depth +% 1 > into.depth {
+        item.depth +% 1
+    } else {
+        into.depth
+    };
+    let nodes = into.nodes.len() +% item.nodes.len();
+    let code = check_attr_shape(depth, nodes, MAX_VALUE_DEPTH, MAX_VALUE_NODES);
+    if code == SHAPE_TOO_DEEP {
+        Fail::raise(AttributeError::TooDeep);
+    }
+    if code != SHAPE_OK {
+        Fail::raise(AttributeError::TooManyValues);
+    }
+    append(inout into, in item, in key, keyed);
+    into.depth = depth;
+    if let Option::Some(r) = into.nodes.try_get(0) {
+        let mut root = r;
+        root.count = root.count +% 1;
+        root.end = nodes;
+        let _ = into.nodes.try_set(0, root);
+    }
+}
+
+// A slice under construction.
+pub struct List {
+    value: Value,
+}
+
+pub fn list() -> List {
+    List { value: single(VALUE_SLICE, 0, no_text()) }
+}
+
+pub fn list_push(inout into: List, in item: Value) eff [Fail[AttributeError]] {
+    add_child(inout into.value, in item, in "".as_bytes(), false);
+}
+
+pub fn list_value(sink from: List) -> Value {
+    let List { value } = from;
+    value
+}
+
+// A map under construction, with unique keys.
+pub struct Map {
+    value: Value,
+}
+
+pub fn map() -> Map {
+    Map { value: single(VALUE_MAP, 0, no_text()) }
+}
+
+fn same_text(in store: ChunkSeq[u8], at: Text, in key: Slice[u8]) -> bool {
+    at.len == key.len() && store.as_slice()[at.start..at.start +% at.len].eq(in key)
+}
+
+fn map_holds(in value: Value, in key: Slice[u8]) -> bool {
+    let mut at: u64 = 1;
+    while at < value.nodes.len() {
+        match value.nodes.try_get(at) {
+            Option::Some(n) => {
+                if same_text(in value.text, n.key, in key) {
+                    return true;
+                }
+                at = n.end;
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+pub fn map_insert[K: Vocabulary](inout into: Map, in key: K, in item: Value)
+    eff [Fail[AttributeError]] {
+    let word = key.word();
+    let code = check_attr_key(in word.as_bytes(), MAX_KEY_BYTES);
+    if code == KEY_EMPTY {
+        Fail::raise(AttributeError::EmptyKey);
+    }
+    if code == KEY_TOO_LONG {
+        Fail::raise(AttributeError::KeyTooLong);
+    }
+    if map_holds(in into.value, in word.as_bytes()) {
+        Fail::raise(AttributeError::DuplicateKey);
+    }
+    add_child(inout into.value, in item, in word.as_bytes(), true);
+}
+
+pub fn map_value(sink from: Map) -> Value {
+    let Map { value } = from;
+    value
+}
+
+// The attributes of a resource, scope, span, event, link, data point,
+// exemplar or log record. `store` holds the values one after another.
+pub struct Attributes {
+    store: Value,
+    entries: ChunkSeq[Attribute],
+}
+
+pub fn attributes() -> Attributes {
+    Attributes { store: empty_store(), entries: ChunkSeq::new[Attribute]() }
+}
+
+pub fn attribute_count(in set: Attributes) -> u64 {
+    set.entries.len()
+}
+
+fn set_holds(in set: Attributes, in key: Slice[u8]) -> bool {
+    for i in 0..set.entries.len() {
+        if let Option::Some(e) = set.entries.try_get(i) {
+            if same_text(in set.store.text, e.key, in key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds one attribute. On an error the set is unchanged.
+pub fn insert[K: Vocabulary](inout set: Attributes, in key: K, in value: Value)
+    eff [Fail[AttributeError]] {
+    let word = key.word();
+    let code = check_attr_key(in word.as_bytes(), MAX_KEY_BYTES);
+    if code == KEY_EMPTY {
+        Fail::raise(AttributeError::EmptyKey);
+    }
+    if code == KEY_TOO_LONG {
+        Fail::raise(AttributeError::KeyTooLong);
+    }
+    if code == KEY_RESERVED {
+        Fail::raise(AttributeError::ReservedKey);
+    }
+    if code != KEY_OK {
+        Fail::raise(AttributeError::EmptyKey);
+    }
+    if set_holds(in set, in word.as_bytes()) {
+        Fail::raise(AttributeError::DuplicateKey);
+    }
+    if set.entries.len() >= MAX_ATTRIBUTES {
+        Fail::raise(AttributeError::TooManyAttributes);
+    }
+    let key_start = set.store.text.len();
+    set.store.text.extend(in word.as_bytes());
+    let node = set.store.nodes.len();
+    append(inout set.store, in value, in "".as_bytes(), false);
+    set.entries.push(
+        Attribute { key: Text { start: key_start, len: word.len() }, value: node },
+    );
+}
+
+// Copies one value into the batch's tables and answers its root's index.
+pub fn commit_value(inout d.{nodes, text}: Decoded, in value: Value) -> u64 {
+    let text_by = d.text.len();
+    d.text.extend(in value.text.as_slice());
+    let node_by = d.nodes.len();
+    for i in 0..value.nodes.len() {
+        if let Option::Some(n) = value.nodes.try_get(i) {
+            d.nodes.push(moved(n, text_by, node_by));
+        }
+    }
+    node_by
+}
+
+// Copies a set into the batch's tables and answers its group.
+pub fn commit(inout d.{attributes, nodes, text}: Decoded, in set: Attributes) -> Group {
+    let text_by = d.text.len();
+    let node_by = commit_value(inout d, in set.store);
+    let first = d.attributes.len();
+    for i in 0..set.entries.len() {
+        if let Option::Some(e) = set.entries.try_get(i) {
+            d.attributes.push(
+                Attribute { key: shifted(e.key, text_by), value: e.value +% node_by },
+            );
+        }
+    }
+    Group { first, count: set.entries.len() }
+}
+
+fn reserved(
+    inout d.{attributes, nodes, text}: Decoded,
+    group: Group,
+    in key: Slice[u8],
+    in value: Value,
+) -> Group {
+    let key_start = d.text.len();
+    d.text.extend(in key);
+    let node_by = commit_value(inout d, in value);
+    d.attributes.push(Attribute { key: Text { start: key_start, len: key.len() }, value: node_by });
+    Group { first: group.first, count: group.count +% 1 }
+}
+
+// The same for a span, followed by the reserved attribute that carries its
+// record's count or redaction marker.
+pub fn commit_span(
+    inout d.{attributes, nodes, text}: Decoded,
+    in set: Attributes,
+    kind: u8,
+    value: u64,
+) -> Group eff [Fail[AttributeError]] {
+    if (kind == COUNT_ITEMS || kind == COUNT_BYTES) && value > MAX_SIGNED {
+        Fail::raise(AttributeError::CountOutOfRange);
+    }
+    let group = commit(inout d, in set);
+    if kind == COUNT_ITEMS {
+        return reserved(
+            inout d,
+            group,
+            in "vesper.item_count".as_bytes(),
+            value_int(wrapping_i64(value)),
+        );
+    }
+    if kind == COUNT_BYTES {
+        return reserved(
+            inout d,
+            group,
+            in "vesper.byte_count".as_bytes(),
+            value_int(wrapping_i64(value)),
+        );
+    }
+    if kind == COUNT_REDACTED {
+        return reserved(inout d, group, in "vesper.attribute".as_bytes(), value_redacted());
+    }
+    group
+}
+
+// Personally identifiable bytes (§22.4's `@pii`).
+pub struct Pii {
+    value: ChunkSeq[u8],
+}
+
+// Secret bytes.
+pub struct Secret {
+    value: ChunkSeq[u8],
+}
+
+pub fn pii(in value: Slice[u8]) -> Pii {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in value);
+    Pii { value: bytes }
+}
+
+pub fn secret(in value: Slice[u8]) -> Secret {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in value);
+    Secret { value: bytes }
+}
+
+// Takes the bytes back, for uses other than telemetry.
+pub fn declassify_pii(sink from: Pii) -> ChunkSeq[u8] {
+    let Pii { value } = from;
+    value
+}
+
+pub fn declassify_secret(sink from: Secret) -> ChunkSeq[u8] {
+    let Secret { value } = from;
+    value
+}
+
+// The marker, whatever the bytes hold.
+pub fn redact_pii(sink from: Pii) -> Value {
+    let Pii { value: _ } = from;
+    value_redacted()
+}
+
+pub fn redact_secret(sink from: Secret) -> Value {
+    let Secret { value: _ } = from;
+    value_redacted()
+}
+
+// An HMAC-SHA256 key for fingerprints.
+pub struct FingerprintKey {
+    value: ChunkSeq[u8],
+}
+
+// The key, if `bytes` are FINGERPRINT_KEY_BYTES long.
+pub fn fingerprint_key(in bytes: Slice[u8]) -> Option[FingerprintKey] {
+    if bytes.len() != FINGERPRINT_KEY_BYTES {
+        return Option::None;
+    }
+    let mut value = ChunkSeq::new[u8]();
+    value.extend(in bytes);
+    Option::Some(FingerprintKey { value })
+}
+
+// The first eight bytes of the HMAC under `key`, written into the marker, so
+// equal values can be matched without exporting them. A value with few
+// possibilities stays guessable by anyone who holds the key.
+fn fingerprint(in key: FingerprintKey, in bytes: Slice[u8]) -> Value
+    eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut tag = ChunkSeq::new[u8]();
+    tag.resize(HMAC_BYTES, 0);
+    hmac(HashAlg::Sha256, in key.value.as_slice(), in bytes, inout tag.as_slice_mut());
+    let mut text = ChunkSeq::new[u8]();
+    text.resize(FINGERPRINT_TEXT_BYTES, 0);
+    let written = format_fingerprint_str(
+        in tag.as_slice()[0..FINGERPRINT_BYTES],
+        inout text[0..FINGERPRINT_TEXT_BYTES],
+    );
+    textual(VALUE_STR, in text.as_slice()[0..written])
+}
+
+pub fn fingerprint_pii(in key: FingerprintKey, sink from: Pii) -> Value
+    eff [Ffi[Crypto], Fail[CryptoError]] {
+    let Pii { value } = from;
+    fingerprint(in key, in value.as_slice())
+}
+
+pub fn fingerprint_secret(in key: FingerprintKey, sink from: Secret) -> Value
+    eff [Ffi[Crypto], Fail[CryptoError]] {
+    let Secret { value } = from;
+    fingerprint(in key, in value.as_slice())
+}

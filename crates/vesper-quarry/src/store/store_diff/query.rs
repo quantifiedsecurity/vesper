@@ -367,7 +367,7 @@ impl Run {
         let result = if batch == 0 {
             store.query(txn, &sql, &params, &binds, limits)
         } else {
-            VectorEngine::portable()
+            VectorEngine::new()
                 .with_batch(batch)
                 .map_err(super::super::StoreError::from)
                 .and_then(|engine| {

@@ -13,6 +13,7 @@
 // and is returned with `KvCache.release`; `KvCache.live_sessions` counts the
 // sessions begun and not released, whose pages stay leased.
 use self::attention::{AttentionMode, AttentionShape};
+use self::consts::BF16_BYTES;
 use self::error::{
     KvError,
     LIMIT_BATCH_TOKENS,
@@ -45,7 +46,6 @@ use self::tokenizer::BOS;
 pub const MAX_BATCH_TOKENS: u64 = 4096;
 // The byte budget of each layer's K/V pool.
 const KV_POOL_BYTES: u64 = 67108864;
-const BF16_BYTES: u64 = 2;
 const BYTE_BITS: u16 = 8;
 
 // The activations of one decode step.
@@ -168,10 +168,7 @@ impl KvCache {
     // Pages not leased by any sequence, in layer `layer`'s pool.
     pub fn free_pages(in self, layer: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
         match self.pools.try_get(layer) {
-            Some(pool) => {
-                let stats = pool.stats();
-                stats.free_pages
-            }
+            Some(pool) => pool.free_pages(),
             None => 0,
         }
     }
@@ -408,7 +405,8 @@ impl Model {
         let kv_dim = c.kv_dim();
         let hidden = c.hidden_dim;
         let shape = attention_shape(c);
-        self.embedding.dequantize_row(in file, widen_u64(token), inout s.x[0..dim]);
+        self.embedding
+            .dequantize_row_into(in file, widen_u64(token), inout s.x[0..dim], inout s.buf);
         for l in 0..self.layers.len() {
             match self.layers.try_get(l) {
                 Some(layer) => {
@@ -729,8 +727,12 @@ impl Model {
         let items = sessions.len();
         let shape = attention_shape(c);
         for t in u64_zero()..n {
-            self.embedding
-                .dequantize_row(in file, widen_u64(tokens[t]), inout s.x[t * dim..(t + 1) * dim]);
+            self.embedding.dequantize_row_into(
+                in file,
+                widen_u64(tokens[t]),
+                inout s.x[t * dim..(t + 1) * dim],
+                inout s.buf,
+            );
         }
         for l in 0..self.layers.len() {
             match self.layers.try_get(l) {

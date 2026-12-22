@@ -38,8 +38,29 @@ _TOOL_REPLAY_PREFIX = "tests/cli/tools-"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
 # Replay executables whose own build links the crypto library (`vesper build --link-search`): the
-# aegis verifier replays call `@vesper/crypto`.
-_CRYPTO_LINKED_PREFIX = "tests/executable/aegis-"
+# aegis verifier replays call `@vesper/crypto`, and the Beacon TLS, transport and collector replays
+# depend on packages that do.
+_CRYPTO_LINKED_PREFIXES = (
+    "tests/executable/aegis-",
+    "tests/executable/beacon-cbor",
+    "tests/executable/beacon-collector",
+    "tests/executable/beacon-framed",
+    "tests/executable/beacon-otlp-codec",
+    "tests/executable/beacon-redaction",
+    "tests/executable/beacon-telemetry",
+    "tests/executable/beacon-tls",
+    "tests/executable/beacon-transport",
+)
+# Replay executables that depend on `@vesper/warp-tls`, whose manifest declares the static warp
+# keys library. They call nothing in it, so an empty archive satisfies the linker.
+_WARP_KEYS_LINKED_PREFIXES = (
+    "tests/executable/beacon-collector",
+    "tests/executable/beacon-framed",
+    "tests/executable/beacon-tls",
+    "tests/executable/beacon-transport",
+)
+_WARP_KEYS_ARCHIVE = "libvesper_warp_keys.a"
+_ARCHIVER = "ar"
 _LINK_SEARCH_FLAG = "--link-search"
 # The replays of the session runtime (its renderer, and its sessions through the C entry points)
 # link the runtime's own library, whose Vesper package imports the C calls it provides.
@@ -57,6 +78,9 @@ _COMMAND_LINE_PREFIX = "tests/cli/"
 # is built into an executable like a command-line one, and its exit status is
 # the verdict. A mutant is caught when the executable exits non-zero.
 _EXECUTABLE_PREFIX = "tests/executable/"
+# Executable packages that need a device. `validate-gpu` runs them; this
+# task's sweep, which finds packages by their `data/`, does not.
+_DEVICE_PREFIX = "tests/gpu/"
 _STAGING_PREFIX = ".goldens-"
 # A unit replay whose dependencies declare a static foreign library the replay never calls (the
 # warp keys of `@vesper/warp`) ships a C stub of it. The unit-test engine loads a library by name
@@ -181,15 +205,28 @@ def _build_native_stubs(ctx: TaskContext, root: str, packages: list[str]) -> str
         ctx.std.process.exit(1, "the native stub of %s did not build" % sources[0])
     return directory
 
-def _links_crypto(package: str) -> bool:
-    return package.startswith(_CRYPTO_LINKED_PREFIX)
+def _empty_warp_keys(ctx: TaskContext, root: str, packages: list[str]) -> str:
+    if not any([p.startswith(_WARP_KEYS_LINKED_PREFIXES) for p in packages]):
+        return ""
+    directory = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(directory))
+    built = command(ctx, _ARCHIVER, ["rcs", directory + "/" + _WARP_KEYS_ARCHIVE], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not built.status.success:
+        ctx.std.io.stderr.write(built.stderr)
+        ctx.std.process.exit(1, "the empty warp keys archive did not build")
+    return directory
 
-def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str) -> list[str]:
+def _links_crypto(package: str) -> bool:
+    return package.startswith(_CRYPTO_LINKED_PREFIXES)
+
+def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, warp_keys_dir: str) -> list[str]:
     argv = ["build", package, "-o", output]
     if crypto_dir and _links_crypto(package):
         argv += [_LINK_SEARCH_FLAG, crypto_dir]
     if pulse_rt_dir and package in _PULSE_RT_LINKED:
         argv += [_LINK_SEARCH_FLAG, pulse_rt_dir]
+    if warp_keys_dir and package.startswith(_WARP_KEYS_LINKED_PREFIXES):
+        argv += [_LINK_SEARCH_FLAG, warp_keys_dir]
     return argv
 
 def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str) -> dict:
@@ -207,7 +244,7 @@ def _failed_tests(report: str) -> dict:
     return failed
 
 def _is_executable(package: str) -> bool:
-    return package.startswith(_COMMAND_LINE_PREFIX) or package.startswith(_EXECUTABLE_PREFIX)
+    return package.startswith(_COMMAND_LINE_PREFIX) or package.startswith(_EXECUTABLE_PREFIX) or package.startswith(_DEVICE_PREFIX)
 
 def _path_in_dirs(path: str, dirs: list[str]) -> bool:
     return any([path == d or path.startswith(d + "/") for d in dirs])
@@ -235,7 +272,7 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str) -> list[str]:
+def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, warp_keys_dir: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
     originals = {}
@@ -272,7 +309,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
             ctx,
             list(zip(exe_jobs, exe_stages)),
             workers,
-            lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir, pulse_rt_dir), root, {}).stdout("piped").stderr("piped").spawn(),
+            lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}).stdout("piped").stderr("piped").spawn(),
         )
     run_exes = []
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
@@ -325,6 +362,18 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
             ctx.std.io.stdout.write("%s: mutant %s caught by %s\n" % (package, mutant["name"], ", ".join(mutant["fails"])))
     return errors
 
+# Runs the planted bugs of device packages, and returns one message for each
+# bug a package did not catch. One build and run at a time: they share a device.
+def catch_device_mutants(ctx: TaskContext, vesper: str, root: str, packages: list[str]) -> list[str]:
+    items = []
+    for package in packages:
+        closure = _closure(ctx, root, package)
+        items += [(package, mutant, closure) for mutant in _load_mutants(ctx, root, package)]
+    errors = []
+    for wave in _mutant_waves(items):
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", ""))
+    return errors
+
 def _test_goldens(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     packages = _replay_packages(ctx, root)
@@ -344,6 +393,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
     pulse_rt_dir = executable(ctx, root, _PULSE_RT_LIBRARY).rpartition("/")[0] if any([p in _PULSE_RT_LINKED for p in exe_packages]) else ""
     native_dir = _build_native_stubs(ctx, root, unit_packages)
+    warp_keys_dir = _empty_warp_keys(ctx, root, exe_packages)
     passed = {}
 
     exe_stages = []
@@ -355,7 +405,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx,
         list(zip(exe_packages, exe_stages)),
         workers,
-        lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir, pulse_rt_dir), root, {}).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}).stdout("piped").stderr("piped").spawn(),
     )
     runnable_exe = []
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
@@ -411,7 +461,7 @@ def _test_goldens(ctx: TaskContext) -> int:
             for mutant in mutants:
                 mutant_items.append((package, mutant, closure))
     for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, warp_keys_dir))
 
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
     for error in errors:

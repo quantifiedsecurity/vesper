@@ -1,0 +1,399 @@
+// Typed reads of a record batch's columns, with the checks of the Arrow types
+// Beacon's OTAP schemas use. A column is found by name; an absent optional
+// column reads as all null.
+use @vesper/beacon-arrow-ipc::table::{
+    BINARY,
+    BOOLEAN,
+    DURATION,
+    FIXED_BINARY,
+    FLOATING,
+    Field,
+    INTEGER,
+    LIST,
+    NANOSECONDS,
+    NULL_ENTRY,
+    NULL_SLOT,
+    STRUCTURE,
+    Slot,
+    ColumnTable,
+    TIMESTAMP,
+    UTF8,
+};
+use self::model::{
+    ABSENT,
+    DecodeError,
+    Group,
+    Kind,
+    Text,
+    column_error,
+    column_name,
+    error,
+    no_text,
+};
+
+const WIDTH_U8: u64 = 1;
+const WIDTH_U16: u64 = 2;
+const WIDTH_U32: u64 = 4;
+const WIDTH_U64: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The widest dictionary key.
+const MAX_KEY_WIDTH: u64 = 4;
+
+pub copy struct Cell {
+    pub present: bool,
+    pub bits: u64,
+}
+
+// A column of a table: its field index, or `NONE_COLUMN`.
+pub const NONE_COLUMN: u64 = 18446744073709551615;
+
+pub fn charge(inout budget: u64, cost: u64) eff [Fail[DecodeError]] {
+    if cost > budget {
+        Fail::raise(error(Kind::DecodedTooLarge));
+    }
+    budget = budget -% cost;
+}
+
+fn named(in table: ColumnTable, in text: ChunkSeq[u8], field: Field, name: u64) -> bool {
+    let end = field.name_start +% field.name_len;
+    text.as_slice()[field.name_start..end].eq(in column_name(name).as_bytes())
+}
+
+pub fn field_of(in table: ColumnTable, column: u64) -> Field eff [Fail[DecodeError]] {
+    match table.fields.try_get(column) {
+        Option::Some(field) => field,
+        Option::None => Fail::raise(error(Kind::Ipc)),
+    }
+}
+
+// The first top-level column called `name`.
+pub fn find(in table: ColumnTable, in text: ChunkSeq[u8], name: u64) -> u64 {
+    for i in 0..table.fields.len() {
+        match table.fields.try_get(i) {
+            Option::Some(field) => {
+                if field.depth == 1 && named(in table, in text, field, name) {
+                    return i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    NONE_COLUMN
+}
+
+// The first child of the struct column `parent` called `name`.
+pub fn child(in table: ColumnTable, in text: ChunkSeq[u8], parent: u64, name: u64) -> u64 {
+    let depth = match table.fields.try_get(parent) {
+        Option::Some(field) => field.depth,
+        Option::None => return NONE_COLUMN,
+    };
+    for i in parent +% 1..table.fields.len() {
+        match table.fields.try_get(i) {
+            Option::Some(field) => {
+                if field.depth <= depth {
+                    break;
+                }
+                if field.depth == depth +% 1 && named(in table, in text, field, name) {
+                    return i;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    NONE_COLUMN
+}
+
+pub fn need(in table: ColumnTable, in text: ChunkSeq[u8], name: u64) -> u64
+    eff [Fail[DecodeError]] {
+    let column = find(in table, in text, name);
+    if column == NONE_COLUMN {
+        Fail::raise(column_error(Kind::MissingColumn, name));
+    }
+    column
+}
+
+fn wrong_type(name: u64) eff [Fail[DecodeError]] {
+    Fail::raise(column_error(Kind::ColumnType, name));
+}
+
+// A dictionary of another type than strings reads as its values when its keys
+// are unsigned.
+fn plain(field: Field) -> bool {
+    !field.dictionary
+        || (field.tag != UTF8 && !field.key_signed && field.key_width <= MAX_KEY_WIDTH)
+}
+
+fn absent_cells(rows: u64) -> ChunkSeq[Cell] {
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.resize(rows, Cell { present: false, bits: 0 });
+    cells
+}
+
+fn slot_of(in table: ColumnTable, at: u64) -> Slot {
+    match table.slots.try_get(at) {
+        Option::Some(slot) => slot,
+        Option::None => Slot { start: 0, len: NULL_SLOT },
+    }
+}
+
+fn little_endian(in text: Slice[u8], slot: Slot) -> u64 {
+    let mut bits: u64 = 0;
+    for i in 0..slot.len {
+        let byte = widen_u64(text.try_get(slot.start +% i).unwrap_or(0));
+        bits = bits | wrapping_shl_u64(byte, wrapping_u32(i *% BYTE_BITS));
+    }
+    bits
+}
+
+fn scalar_cells(in table: ColumnTable, in text: ChunkSeq[u8], field: Field) -> ChunkSeq[Cell] {
+    let mut cells = ChunkSeq::new[Cell]();
+    for row in 0..field.rows {
+        let slot = slot_of(in table, field.first +% row);
+        if slot.len == NULL_SLOT {
+            cells.push(Cell { present: false, bits: 0 });
+        } else {
+            cells.push(Cell { present: true, bits: little_endian(in text.as_slice(), slot) });
+        }
+    }
+    cells
+}
+
+// What a numeric or boolean column must be.
+pub copy struct Want {
+    tag: u64,
+    width: u64,
+    signed: bool,
+}
+
+pub fn want_u8() -> Want {
+    Want { tag: INTEGER, width: WIDTH_U8, signed: false }
+}
+
+pub fn want_u32() -> Want {
+    Want { tag: INTEGER, width: WIDTH_U32, signed: false }
+}
+
+pub fn want_u64() -> Want {
+    Want { tag: INTEGER, width: WIDTH_U64, signed: false }
+}
+
+pub fn want_i32() -> Want {
+    Want { tag: INTEGER, width: WIDTH_U32, signed: true }
+}
+
+pub fn want_i64() -> Want {
+    Want { tag: INTEGER, width: WIDTH_U64, signed: true }
+}
+
+pub fn want_f64() -> Want {
+    Want { tag: FLOATING, width: WIDTH_U64, signed: false }
+}
+
+pub fn want_time() -> Want {
+    Want { tag: TIMESTAMP, width: WIDTH_U64, signed: false }
+}
+
+pub fn want_duration() -> Want {
+    Want { tag: DURATION, width: WIDTH_U64, signed: false }
+}
+
+pub fn want_bool() -> Want {
+    Want { tag: BOOLEAN, width: 0, signed: false }
+}
+
+fn matches_want(field: Field, want: Want) -> bool {
+    if field.tag != want.tag {
+        return false;
+    }
+    if want.tag == BOOLEAN {
+        return true;
+    }
+    if want.tag == TIMESTAMP || want.tag == DURATION {
+        return field.unit == NANOSECONDS;
+    }
+    field.width == want.width && (want.tag != INTEGER || field.signed == want.signed)
+}
+
+// The cells of `column`, or `rows` null cells when it is absent. A signed
+// 32-bit value is not sign-extended.
+pub fn numbers(
+    in table: ColumnTable,
+    in text: ChunkSeq[u8],
+    column: u64,
+    name: u64,
+    rows: u64,
+    want: Want,
+) -> ChunkSeq[Cell] eff [Fail[DecodeError]] {
+    if column == NONE_COLUMN {
+        return absent_cells(rows);
+    }
+    let field = field_of(in table, column);
+    if !plain(field) || !matches_want(field, want) {
+        wrong_type(name);
+    }
+    scalar_cells(in table, in text, field)
+}
+
+fn texts_of(in table: ColumnTable, field: Field) -> ChunkSeq[Text] {
+    let mut texts = ChunkSeq::new[Text]();
+    for row in 0..field.rows {
+        let slot = slot_of(in table, field.first +% row);
+        if slot.len == NULL_SLOT {
+            texts.push(no_text());
+        } else {
+            texts.push(Text { start: slot.start, len: slot.len });
+        }
+    }
+    texts
+}
+
+fn absent_texts(rows: u64) -> ChunkSeq[Text] {
+    let mut texts = ChunkSeq::new[Text]();
+    texts.resize(rows, no_text());
+    texts
+}
+
+// A fixed-size binary column of `width` bytes.
+pub fn fixed(in table: ColumnTable, column: u64, name: u64, rows: u64, width: u64) -> ChunkSeq[Text]
+    eff [Fail[DecodeError]] {
+    if column == NONE_COLUMN {
+        return absent_texts(rows);
+    }
+    let field = field_of(in table, column);
+    if !plain(field) || field.tag != FIXED_BINARY || field.width != width {
+        wrong_type(name);
+    }
+    texts_of(in table, field)
+}
+
+// Strings from `Utf8` or a dictionary of `Utf8`, each charged per row.
+pub fn strings(
+    in table: ColumnTable,
+    column: u64,
+    name: u64,
+    rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
+    if column == NONE_COLUMN {
+        return absent_texts(rows);
+    }
+    let field = field_of(in table, column);
+    if field.tag != UTF8
+        || (field.dictionary && (field.key_signed || field.key_width > MAX_KEY_WIDTH))
+    {
+        wrong_type(name);
+    }
+    for row in 0..field.rows {
+        let slot = slot_of(in table, field.first +% row);
+        if slot.len != NULL_SLOT {
+            charge(inout budget, slot.len);
+        } else if field.dictionary && slot.start == NULL_ENTRY {
+            Fail::raise(column_error(Kind::NullValue, name));
+        }
+    }
+    texts_of(in table, field)
+}
+
+// Byte strings from `Binary` or a dictionary of it, each charged per row.
+pub fn binaries(
+    in table: ColumnTable,
+    column: u64,
+    name: u64,
+    rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
+    if column == NONE_COLUMN {
+        return absent_texts(rows);
+    }
+    let field = field_of(in table, column);
+    if !plain(field) || field.tag != BINARY {
+        wrong_type(name);
+    }
+    for row in 0..field.rows {
+        let slot = slot_of(in table, field.first +% row);
+        if slot.len != NULL_SLOT {
+            charge(inout budget, slot.len);
+        }
+    }
+    texts_of(in table, field)
+}
+
+// A list column of 8-byte numbers: each row's run of `words`. A null list is
+// an empty run and a null item is zero.
+pub fn lists(
+    in table: ColumnTable,
+    in text: ChunkSeq[u8],
+    column: u64,
+    name: u64,
+    rows: u64,
+    item: Want,
+    inout words: ChunkSeq[u64],
+) -> ChunkSeq[Group] eff [Fail[DecodeError]] {
+    let mut groups = ChunkSeq::new[Group]();
+    if column == NONE_COLUMN {
+        groups.resize(rows, Group { first: 0, count: 0 });
+        return groups;
+    }
+    let field = field_of(in table, column);
+    if field.tag != LIST {
+        wrong_type(name);
+    }
+    let values = field_of(in table, column +% 1);
+    if values.dictionary || !matches_want(values, item) {
+        wrong_type(name);
+    }
+    for row in 0..field.rows {
+        let slot = slot_of(in table, field.first +% row);
+        let first = words.len();
+        if slot.len != NULL_SLOT {
+            if slot.start > values.rows || slot.len > values.rows -% slot.start {
+                Fail::raise(error(Kind::Ipc));
+            }
+            for i in 0..slot.len {
+                let value = slot_of(in table, values.first +% slot.start +% i);
+                words.push(
+                    if value.len == NULL_SLOT {
+                        0
+                    } else {
+                        little_endian(in text.as_slice(), value)
+                    }
+                );
+            }
+        }
+        groups.push(Group { first, count: words.len() -% first });
+    }
+    groups
+}
+
+// Unsigned id values and the largest id of the column's width.
+pub struct Ids {
+    pub cells: ChunkSeq[Cell],
+    pub max: u64,
+}
+
+pub fn ids(in table: ColumnTable, in text: ChunkSeq[u8], column: u64, name: u64) -> Ids
+    eff [Fail[DecodeError]] {
+    let field = field_of(in table, column);
+    if !plain(field)
+        || field.tag != INTEGER
+        || field.signed
+        || (field.width != WIDTH_U16 && field.width != WIDTH_U32)
+    {
+        wrong_type(name);
+    }
+    let max = wrapping_shl_u64(1, wrapping_u32(field.width *% BYTE_BITS)) -% 1;
+    Ids { cells: scalar_cells(in table, in text, field), max }
+}
+
+pub fn require_struct(in table: ColumnTable, column: u64, name: u64) eff [Fail[DecodeError]] {
+    if field_of(in table, column).tag != STRUCTURE {
+        wrong_type(name);
+    }
+}
+
+pub fn row_valid(in table: ColumnTable, column: u64, row: u64) -> bool {
+    match table.fields.try_get(column) {
+        Option::Some(field) => slot_of(in table, field.first +% row).len != NULL_SLOT,
+        Option::None => false,
+    }
+}

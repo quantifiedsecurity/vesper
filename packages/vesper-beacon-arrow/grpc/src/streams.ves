@@ -1,0 +1,236 @@
+// The streams of a connection that serves several at once. `Call` carries
+// the state of one stream, the selected one; the others wait in
+// `Call.parked` and are swapped in by their identifier.
+use @vesper/prism-http2::Http2StreamReader;
+use self::{Call, OK};
+use self::protocol::{IDENTITY, MAX_FRAME, MAX_WINDOW, UNSET};
+
+pub struct Stream {
+    reader: Http2StreamReader,
+    route: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+    message: ChunkSeq[u8],
+    reason: ChunkSeq[u8],
+    unsent: ChunkSeq[u8],
+    cursor: u64,
+    checked: u64,
+    delivered: u64,
+    offset: u64,
+    consumed: u64,
+    inbound: u64,
+    outbound: u64,
+    accepts: u64,
+    status: u64,
+    credit: i64,
+    has_message: bool,
+    reply_started: bool,
+    half_closed: bool,
+    response: bool,
+    started: bool,
+}
+
+// A stream on which nothing has happened.
+fn blank(id: u32, window: u64) -> Stream {
+    Stream {
+        reader: Http2StreamReader {
+            stream_id: id,
+            max_frame_payload: MAX_FRAME,
+            seen_headers: false,
+            pending_headers: false,
+            end_after_headers: false,
+            ended: false,
+        },
+        route: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+        message: ChunkSeq::new[u8](),
+        reason: ChunkSeq::new[u8](),
+        unsent: ChunkSeq::new[u8](),
+        cursor: 0,
+        checked: 0,
+        delivered: 0,
+        offset: 0,
+        consumed: 0,
+        inbound: IDENTITY,
+        outbound: IDENTITY,
+        accepts: 0,
+        status: UNSET,
+        credit: wrapping_i64(window),
+        has_message: false,
+        reply_started: false,
+        half_closed: false,
+        response: false,
+        started: false,
+    }
+}
+
+// Trade the selected stream's state for `s`.
+fn trade(inout c: Call, inout s: Stream) {
+    let reader = c.reader;
+    c.reader = s.reader;
+    s.reader = reader;
+    swap(inout c.route, inout s.route);
+    swap(inout c.body, inout s.body);
+    swap(inout c.message, inout s.message);
+    swap(inout c.reason, inout s.reason);
+    swap(inout c.unsent, inout s.unsent);
+    let cursor = c.cursor;
+    c.cursor = s.cursor;
+    s.cursor = cursor;
+    let checked = c.checked;
+    c.checked = s.checked;
+    s.checked = checked;
+    let delivered = c.delivered;
+    c.delivered = s.delivered;
+    s.delivered = delivered;
+    let offset = c.offset;
+    c.offset = s.offset;
+    s.offset = offset;
+    let stream_consumed = c.stream_consumed;
+    c.stream_consumed = s.consumed;
+    s.consumed = stream_consumed;
+    let inbound = c.inbound;
+    c.inbound = s.inbound;
+    s.inbound = inbound;
+    let outbound = c.outbound;
+    c.outbound = s.outbound;
+    s.outbound = outbound;
+    let accepts = c.accepts;
+    c.accepts = s.accepts;
+    s.accepts = accepts;
+    let status = c.status;
+    c.status = s.status;
+    s.status = status;
+    let credit = c.credit;
+    c.credit = s.credit;
+    s.credit = credit;
+    let has_message = c.has_message;
+    c.has_message = s.has_message;
+    s.has_message = has_message;
+    let reply_started = c.reply_started;
+    c.reply_started = s.reply_started;
+    s.reply_started = reply_started;
+    let half_closed = c.half_closed;
+    c.half_closed = s.half_closed;
+    s.half_closed = half_closed;
+    let response = c.response;
+    c.response = s.response;
+    s.response = response;
+    let started = c.started;
+    c.started = s.started;
+    s.started = started;
+}
+
+// How many streams are open.
+pub fn call_stream_count(in c: Call) -> u64 {
+    let selected: u64 = if c.started { 1 } else { 0 };
+    c.parked.len() +% selected
+}
+
+// Append the identifiers of the open streams to `ids`.
+pub fn call_stream_ids(in c: Call, inout ids: ChunkSeq[u32]) {
+    if c.started {
+        ids.push(c.reader.stream_id);
+    }
+    for i in 0..c.parked.len() {
+        match c.parked.try_get(i) {
+            Option::Some(s) => ids.push(s.reader.stream_id),
+            Option::None => {},
+        }
+    }
+}
+
+pub fn call_stream_id(in c: Call) -> u32 {
+    c.reader.stream_id
+}
+
+// Make the open stream `id` the selected one. False if there is none.
+pub fn call_select(inout c: Call, id: u32) -> bool {
+    if c.started && c.reader.stream_id == id {
+        return true;
+    }
+    let mut found = false;
+    let mut wanted = blank(id, c.initial);
+    loop {
+        match c.parked.pop() {
+            Option::Some(s) => {
+                if !found && s.reader.stream_id == id {
+                    wanted = s;
+                    found = true;
+                } else {
+                    c.spare.push(sink s);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    loop {
+        match c.spare.pop() {
+            Option::Some(s) => c.parked.push(sink s),
+            Option::None => break,
+        }
+    }
+    if found {
+        trade(inout c, inout wanted);
+        if wanted.started {
+            c.parked.push(sink wanted);
+        }
+    }
+    found
+}
+
+// Start the stream `id` as the selected one; the one it replaces waits.
+pub fn open_stream(inout c: Call, id: u32) {
+    let mut s = blank(id, c.initial);
+    trade(inout c, inout s);
+    if s.started {
+        c.parked.push(sink s);
+    }
+    c.started = true;
+    c.highest = id;
+}
+
+// Forget the selected stream.
+pub fn discard_stream(inout c: Call) {
+    let mut s = blank(0, c.initial);
+    trade(inout c, inout s);
+}
+
+// Forget the selected stream once both sides have ended it. False while
+// either has something left to do.
+pub fn call_close_stream(inout c: Call) -> bool {
+    if !c.started
+        || c.error != OK
+        || c.status == UNSET
+        || !c.half_closed
+        || c.offset != c.unsent.len()
+        || !c.reader.ended
+    {
+        return false;
+    }
+    discard_stream(inout c);
+    true
+}
+
+// Apply a new initial window to the waiting streams. False if one of them
+// would hold more credit than HTTP/2 allows.
+pub fn adjust_parked(inout c.{parked, spare}: Call, change: i64) -> bool {
+    let mut good = true;
+    loop {
+        match c.parked.pop() {
+            Option::Some(taken) => {
+                let mut s = taken;
+                s.credit = s.credit +% change;
+                good = good && s.credit <= wrapping_i64(MAX_WINDOW);
+                c.spare.push(sink s);
+            },
+            Option::None => break,
+        }
+    }
+    loop {
+        match c.spare.pop() {
+            Option::Some(s) => c.parked.push(sink s),
+            Option::None => break,
+        }
+    }
+    good
+}

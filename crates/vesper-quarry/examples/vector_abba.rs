@@ -219,9 +219,9 @@ const CHAINS: &[&str] = &[
 
 fn engines() -> Vec<VectorEngine> {
     vec![
-        VectorEngine::portable(),
-        VectorEngine::portable().with_batch(1).unwrap(),
-        VectorEngine::portable().with_batch(7).unwrap(),
+        VectorEngine::new(),
+        VectorEngine::new().with_batch(1).unwrap(),
+        VectorEngine::new().with_batch(7).unwrap(),
     ]
 }
 fn tight() -> Vec<Limits> {
@@ -348,7 +348,7 @@ fn digest() {
         changed
             .apply_ddl("CREATE TABLE extra (x U64)", Limits::default())
             .unwrap();
-        let e = VectorEngine::portable();
+        let e = VectorEngine::new();
         let none = BTreeMap::new();
         out.push(show(q.execute_vectorized(&changed, &d, &none, &e)));
         out.push(show(q.aggregate_vectorized(
@@ -403,7 +403,7 @@ fn workload(name: &str) -> Work {
         d,
         q,
         binds,
-        e: VectorEngine::detect(),
+        e: VectorEngine::new(),
         tiles: TileSet::new(),
     }
 }

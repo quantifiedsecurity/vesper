@@ -1,0 +1,586 @@
+// Exports a decoded batch: as OTAP Arrow batches (`otap`), and as OTLP
+// (protobuf) collector requests, so a stock collector can receive Beacon
+// telemetry without the Arrow receiver. Records of one
+// resource and scope that follow each other share their group, and the points
+// of one metric share one `Metric`. Field numbers are those of
+// opentelemetry.proto, and each message's fields are written in field number
+// order, a oneof at its lowest number.
+use @vesper/beacon-arrow-otap::model::{
+    ABSENT,
+    Buckets,
+    Decoded,
+    Group,
+    METRIC_EXP_HISTOGRAM,
+    METRIC_HISTOGRAM,
+    METRIC_SUM,
+    Metric,
+    NUMBER_DOUBLE,
+    NUMBER_INT,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+};
+use self::points::{EXPONENTIALS, HISTOGRAMS, NUMBERS, Point, points};
+use self::wire::{
+    fixed,
+    fixed_set,
+    integer,
+    integer_set,
+    nested,
+    nested_set,
+    optional_fixed,
+    real_set,
+    signed_set,
+    word_set,
+};
+
+// Field numbers. Requests, resource groups and scope groups number theirs alike.
+const LAST_UNIX_NS: u64 = 18446744073709551615;
+const GROUP: u64 = 1;
+const GROUP_OWNER: u64 = 1;
+const GROUP_MEMBER: u64 = 2;
+const GROUP_SCHEMA_URL: u64 = 3;
+
+const VALUE_STRING_FIELD: u64 = 1;
+const VALUE_BOOL_FIELD: u64 = 2;
+const VALUE_INT_FIELD: u64 = 3;
+const VALUE_DOUBLE_FIELD: u64 = 4;
+const VALUE_ARRAY_FIELD: u64 = 5;
+const VALUE_MAP_FIELD: u64 = 6;
+const VALUE_BYTES_FIELD: u64 = 7;
+const ELEMENT: u64 = 1;
+const PAIR_KEY: u64 = 1;
+const PAIR_VALUE: u64 = 2;
+
+const RESOURCE_ATTRIBUTES: u64 = 1;
+const RESOURCE_DROPPED: u64 = 2;
+const SCOPE_NAME: u64 = 1;
+const SCOPE_VERSION: u64 = 2;
+const SCOPE_ATTRIBUTES: u64 = 3;
+const SCOPE_DROPPED: u64 = 4;
+
+const SPAN_TRACE_ID: u64 = 1;
+const SPAN_ID: u64 = 2;
+const SPAN_TRACE_STATE: u64 = 3;
+const SPAN_PARENT_ID: u64 = 4;
+const SPAN_FLAGS: u64 = 16;
+const SPAN_NAME: u64 = 5;
+const SPAN_KIND: u64 = 6;
+const SPAN_START: u64 = 7;
+const SPAN_END: u64 = 8;
+const SPAN_ATTRIBUTES: u64 = 9;
+const SPAN_DROPPED_ATTRIBUTES: u64 = 10;
+const SPAN_EVENTS: u64 = 11;
+const SPAN_DROPPED_EVENTS: u64 = 12;
+const SPAN_LINKS: u64 = 13;
+const SPAN_DROPPED_LINKS: u64 = 14;
+const SPAN_STATUS: u64 = 15;
+const STATUS_MESSAGE: u64 = 2;
+const STATUS_CODE: u64 = 3;
+const EVENT_TIME: u64 = 1;
+const EVENT_NAME: u64 = 2;
+const EVENT_ATTRIBUTES: u64 = 3;
+const EVENT_DROPPED: u64 = 4;
+const LINK_TRACE_ID: u64 = 1;
+const LINK_SPAN_ID: u64 = 2;
+const LINK_TRACE_STATE: u64 = 3;
+const LINK_ATTRIBUTES: u64 = 4;
+const LINK_DROPPED: u64 = 5;
+const LINK_FLAGS: u64 = 6;
+
+const METRIC_NAME: u64 = 1;
+const METRIC_DESCRIPTION: u64 = 2;
+const METRIC_UNIT: u64 = 3;
+const METRIC_GAUGE_DATA: u64 = 5;
+const METRIC_SUM_DATA: u64 = 7;
+const METRIC_HISTOGRAM_DATA: u64 = 9;
+const METRIC_EXPONENTIAL_DATA: u64 = 10;
+const DATA_POINTS: u64 = 1;
+const DATA_TEMPORALITY: u64 = 2;
+const DATA_MONOTONIC: u64 = 3;
+
+const NUMBER_ATTRIBUTES: u64 = 7;
+const POINT_START: u64 = 2;
+const POINT_TIME: u64 = 3;
+const NUMBER_AS_DOUBLE: u64 = 4;
+const NUMBER_AS_INT: u64 = 6;
+const NUMBER_EXEMPLARS: u64 = 5;
+const NUMBER_FLAGS: u64 = 8;
+
+const EXEMPLAR_ATTRIBUTES: u64 = 7;
+const EXEMPLAR_TIME: u64 = 2;
+const EXEMPLAR_AS_DOUBLE: u64 = 3;
+const EXEMPLAR_AS_INT: u64 = 6;
+const EXEMPLAR_SPAN_ID: u64 = 4;
+const EXEMPLAR_TRACE_ID: u64 = 5;
+
+const HISTOGRAM_ATTRIBUTES: u64 = 9;
+const POINT_COUNT: u64 = 4;
+const POINT_SUM: u64 = 5;
+const HISTOGRAM_COUNTS: u64 = 6;
+const HISTOGRAM_BOUNDS: u64 = 7;
+const HISTOGRAM_EXEMPLARS: u64 = 8;
+const HISTOGRAM_FLAGS: u64 = 10;
+const HISTOGRAM_MIN: u64 = 11;
+const HISTOGRAM_MAX: u64 = 12;
+
+const EXPONENTIAL_ATTRIBUTES: u64 = 1;
+const EXPONENTIAL_SCALE: u64 = 6;
+const EXPONENTIAL_ZERO_COUNT: u64 = 7;
+const EXPONENTIAL_POSITIVE: u64 = 8;
+const EXPONENTIAL_NEGATIVE: u64 = 9;
+const EXPONENTIAL_FLAGS: u64 = 10;
+const EXPONENTIAL_EXEMPLARS: u64 = 11;
+const EXPONENTIAL_MIN: u64 = 12;
+const EXPONENTIAL_MAX: u64 = 13;
+const EXPONENTIAL_ZERO_THRESHOLD: u64 = 14;
+const LONG_BYTES: u64 = 8;
+const BUCKETS_OFFSET: u64 = 1;
+const BUCKETS_COUNTS: u64 = 2;
+
+const LOG_TIME: u64 = 1;
+const LOG_OBSERVED_TIME: u64 = 11;
+const LOG_SEVERITY: u64 = 2;
+const LOG_SEVERITY_TEXT: u64 = 3;
+const LOG_BODY: u64 = 5;
+const LOG_ATTRIBUTES: u64 = 6;
+const LOG_DROPPED: u64 = 7;
+const LOG_FLAGS: u64 = 8;
+const LOG_TRACE_ID: u64 = 9;
+const LOG_SPAN_ID: u64 = 10;
+const LOG_EVENT_NAME: u64 = 12;
+
+// A string or byte field of the batch, omitted when absent or empty.
+fn text(inout dst: ChunkSeq[u8], field: u64, in d: Decoded, value: Text) {
+    if value.len != ABSENT && value.len != 0 {
+        nested(inout dst, field, in d.text.as_slice()[value.start..value.start +% value.len]);
+    }
+}
+
+// The `AnyValue` at `index` of the value nodes.
+fn any_value(in d: Decoded, index: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    let value = match d.nodes.try_get(index) {
+        Option::Some(n) => n,
+        Option::None => return dst,
+    };
+    if value.kind == VALUE_STR || value.kind == VALUE_BYTES {
+        // A oneof member is written even when empty.
+        let field = if value.kind == VALUE_STR {
+            VALUE_STRING_FIELD
+        } else {
+            VALUE_BYTES_FIELD
+        };
+        let len = if value.text.len == ABSENT {
+            0
+        } else {
+            value.text.len
+        };
+        let start = if len == 0 { 0 } else { value.text.start };
+        nested(inout dst, field, in d.text.as_slice()[start..start +% len]);
+    } else if value.kind == VALUE_BOOL {
+        integer(inout dst, VALUE_BOOL_FIELD, value.bits);
+    } else if value.kind == VALUE_INT {
+        integer(inout dst, VALUE_INT_FIELD, value.bits);
+    } else if value.kind == VALUE_DOUBLE {
+        fixed(inout dst, VALUE_DOUBLE_FIELD, value.bits);
+    } else if value.kind == VALUE_SLICE || value.kind == VALUE_MAP {
+        let mut list = ChunkSeq::new[u8]();
+        let mut child = index +% 1;
+        for _i in 0..value.count {
+            let item = match d.nodes.try_get(child) {
+                Option::Some(n) => n,
+                Option::None => break,
+            };
+            if value.kind == VALUE_MAP {
+                let pair = key_value(in d, item.key, child);
+                nested(inout list, ELEMENT, in pair.as_slice());
+            } else {
+                let element = any_value(in d, child);
+                nested(inout list, ELEMENT, in element.as_slice());
+            }
+            child = item.end;
+        }
+        let field = if value.kind == VALUE_SLICE {
+            VALUE_ARRAY_FIELD
+        } else {
+            VALUE_MAP_FIELD
+        };
+        nested(inout dst, field, in list.as_slice());
+    }
+    dst
+}
+
+fn key_value(in d: Decoded, name: Text, value: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    text(inout dst, PAIR_KEY, in d, name);
+    let any = any_value(in d, value);
+    nested(inout dst, PAIR_VALUE, in any.as_slice());
+    dst
+}
+
+fn attributes(inout dst: ChunkSeq[u8], field: u64, in d: Decoded, group: Group) {
+    for i in 0..group.count {
+        if let Option::Some(a) = d.attributes.try_get(group.first +% i) {
+            let pair = key_value(in d, a.key, a.value);
+            nested(inout dst, field, in pair.as_slice());
+        }
+    }
+}
+
+// The resource groups of a request, built one record at a time.
+struct Request {
+    body: ChunkSeq[u8],
+    group: ChunkSeq[u8],
+    members: ChunkSeq[u8],
+    resource: u64,
+    scope: u64,
+    open: bool,
+}
+
+fn request() -> Request {
+    Request {
+        body: ChunkSeq::new[u8](),
+        group: ChunkSeq::new[u8](),
+        members: ChunkSeq::new[u8](),
+        resource: 0,
+        scope: 0,
+        open: false,
+    }
+}
+
+fn close_scope(inout r.{group, members, scope}: Request, in d: Decoded) {
+    if let Option::Some(s) = d.scopes.try_get(r.scope) {
+        text(inout r.members, GROUP_SCHEMA_URL, in d, s.schema_url);
+    }
+    nested(inout r.group, GROUP_MEMBER, in r.members.as_slice());
+}
+
+fn close_resource(inout r.{body, group, resource}: Request, in d: Decoded) {
+    if let Option::Some(source) = d.resources.try_get(r.resource) {
+        text(inout r.group, GROUP_SCHEMA_URL, in d, source.schema_url);
+    }
+    nested(inout r.body, GROUP, in r.group.as_slice());
+}
+
+fn open_scope(inout r.{members, scope}: Request, in d: Decoded, scope: u64) {
+    r.scope = scope;
+    r.members.clear();
+    let mut body = ChunkSeq::new[u8]();
+    if let Option::Some(s) = d.scopes.try_get(scope) {
+        text(inout body, SCOPE_NAME, in d, s.name);
+        text(inout body, SCOPE_VERSION, in d, s.version);
+        attributes(inout body, SCOPE_ATTRIBUTES, in d, s.attributes);
+        integer_set(inout body, SCOPE_DROPPED, s.dropped_attributes);
+    }
+    nested(inout r.members, GROUP_OWNER, in body.as_slice());
+}
+
+// Opens the groups that a record of `resource` and `scope` belongs to.
+fn enter(inout r: Request, in d: Decoded, resource: u64, scope: u64) {
+    if r.open && r.resource == resource && r.scope == scope {
+        return;
+    }
+    if r.open {
+        close_scope(inout r, in d);
+        if r.resource != resource {
+            close_resource(inout r, in d);
+        }
+    }
+    if !r.open || r.resource != resource {
+        r.resource = resource;
+        r.group.clear();
+        let mut body = ChunkSeq::new[u8]();
+        if let Option::Some(source) = d.resources.try_get(resource) {
+            attributes(inout body, RESOURCE_ATTRIBUTES, in d, source.attributes);
+            integer_set(inout body, RESOURCE_DROPPED, source.dropped_attributes);
+        }
+        nested(inout r.group, GROUP_OWNER, in body.as_slice());
+    }
+    open_scope(inout r, in d, scope);
+    r.open = true;
+}
+
+fn finish(inout r: Request, in d: Decoded) -> ChunkSeq[u8] {
+    if r.open {
+        close_scope(inout r, in d);
+        close_resource(inout r, in d);
+        r.open = false;
+    }
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in r.body.as_slice());
+    body
+}
+
+fn events(inout dst: ChunkSeq[u8], in d: Decoded, group: Group) {
+    for i in 0..group.count {
+        if let Option::Some(e) = d.events.try_get(group.first +% i) {
+            let mut body = ChunkSeq::new[u8]();
+            fixed_set(inout body, EVENT_TIME, e.time_unix_ns.unwrap_or(0));
+            text(inout body, EVENT_NAME, in d, e.name);
+            attributes(inout body, EVENT_ATTRIBUTES, in d, e.attributes);
+            integer_set(inout body, EVENT_DROPPED, e.dropped_attributes);
+            nested(inout dst, SPAN_EVENTS, in body.as_slice());
+        }
+    }
+}
+
+fn links(inout dst: ChunkSeq[u8], in d: Decoded, group: Group) {
+    for i in 0..group.count {
+        if let Option::Some(l) = d.links.try_get(group.first +% i) {
+            let mut body = ChunkSeq::new[u8]();
+            text(inout body, LINK_TRACE_ID, in d, l.trace_id);
+            text(inout body, LINK_SPAN_ID, in d, l.span_id);
+            text(inout body, LINK_TRACE_STATE, in d, l.trace_state);
+            attributes(inout body, LINK_ATTRIBUTES, in d, l.attributes);
+            integer_set(inout body, LINK_DROPPED, l.dropped_attributes);
+            word_set(inout body, LINK_FLAGS, l.flags.unwrap_or(0));
+            nested(inout dst, SPAN_LINKS, in body.as_slice());
+        }
+    }
+}
+
+// `ExportTraceServiceRequest` of the batch's spans, or nothing when a span ends
+// past the last nanosecond OTLP can name.
+pub fn traces_request(in d: Decoded) -> Option[ChunkSeq[u8]] {
+    let mut r = request();
+    for i in 0..d.spans.len() {
+        let s = match d.spans.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        if s.duration_ns > LAST_UNIX_NS -% s.start_unix_ns {
+            return Option::None;
+        }
+        enter(inout r, in d, s.resource, s.scope);
+        let mut body = ChunkSeq::new[u8]();
+        text(inout body, SPAN_TRACE_ID, in d, s.trace_id);
+        text(inout body, SPAN_ID, in d, s.span_id);
+        text(inout body, SPAN_TRACE_STATE, in d, s.trace_state);
+        text(inout body, SPAN_PARENT_ID, in d, s.parent_span_id);
+        text(inout body, SPAN_NAME, in d, s.name);
+        integer_set(inout body, SPAN_KIND, s.kind.unwrap_or(0));
+        fixed_set(inout body, SPAN_START, s.start_unix_ns);
+        fixed_set(inout body, SPAN_END, s.start_unix_ns +% s.duration_ns);
+        attributes(inout body, SPAN_ATTRIBUTES, in d, s.attributes);
+        integer_set(inout body, SPAN_DROPPED_ATTRIBUTES, s.dropped_attributes);
+        events(inout body, in d, s.events);
+        integer_set(inout body, SPAN_DROPPED_EVENTS, s.dropped_events);
+        links(inout body, in d, s.links);
+        integer_set(inout body, SPAN_DROPPED_LINKS, s.dropped_links);
+        let mut status = ChunkSeq::new[u8]();
+        text(inout status, STATUS_MESSAGE, in d, s.status_message);
+        integer_set(inout status, STATUS_CODE, s.status_code.unwrap_or(0));
+        if !status.is_empty() {
+            nested(inout body, SPAN_STATUS, in status.as_slice());
+        }
+        word_set(inout body, SPAN_FLAGS, s.flags.unwrap_or(0));
+        nested(inout r.members, GROUP_MEMBER, in body.as_slice());
+    }
+    Option::Some(finish(inout r, in d))
+}
+
+// `ExportLogsServiceRequest` of the batch's log records.
+pub fn logs_request(in d: Decoded) -> ChunkSeq[u8] {
+    let mut r = request();
+    for i in 0..d.logs.len() {
+        let l = match d.logs.try_get(i) {
+            Option::Some(l) => l,
+            Option::None => break,
+        };
+        enter(inout r, in d, l.resource, l.scope);
+        let mut body = ChunkSeq::new[u8]();
+        fixed_set(inout body, LOG_TIME, l.time_unix_ns.unwrap_or(0));
+        integer_set(inout body, LOG_SEVERITY, l.severity_number.unwrap_or(0));
+        text(inout body, LOG_SEVERITY_TEXT, in d, l.severity_text);
+        if let Option::Some(value) = l.body {
+            let any = any_value(in d, value);
+            nested(inout body, LOG_BODY, in any.as_slice());
+        }
+        attributes(inout body, LOG_ATTRIBUTES, in d, l.attributes);
+        integer_set(inout body, LOG_DROPPED, l.dropped_attributes);
+        word_set(inout body, LOG_FLAGS, l.flags.unwrap_or(0));
+        text(inout body, LOG_TRACE_ID, in d, l.trace_id);
+        text(inout body, LOG_SPAN_ID, in d, l.span_id);
+        fixed_set(inout body, LOG_OBSERVED_TIME, l.observed_time_unix_ns.unwrap_or(0));
+        text(inout body, LOG_EVENT_NAME, in d, l.event_name);
+        nested(inout r.members, GROUP_MEMBER, in body.as_slice());
+    }
+    finish(inout r, in d)
+}
+
+fn exemplars(inout dst: ChunkSeq[u8], field: u64, in d: Decoded, group: Group) {
+    for i in 0..group.count {
+        if let Option::Some(e) = d.exemplars.try_get(group.first +% i) {
+            let mut body = ChunkSeq::new[u8]();
+            fixed_set(inout body, EXEMPLAR_TIME, e.time_unix_ns);
+            let kind = if e.double {
+                EXEMPLAR_AS_DOUBLE
+            } else {
+                EXEMPLAR_AS_INT
+            };
+            fixed(inout body, kind, e.value);
+            text(inout body, EXEMPLAR_SPAN_ID, in d, e.span_id);
+            text(inout body, EXEMPLAR_TRACE_ID, in d, e.trace_id);
+            attributes(inout body, EXEMPLAR_ATTRIBUTES, in d, e.filtered_attributes);
+            nested(inout dst, field, in body.as_slice());
+        }
+    }
+}
+
+// The values of a packed `fixed64` or `double` field.
+fn packed_words(inout dst: ChunkSeq[u8], field: u64, in d: Decoded, group: Group) {
+    let mut body = ChunkSeq::new[u8]();
+    body.resize(group.count *% LONG_BYTES, 0);
+    for i in 0..group.count {
+        let word = d.words.try_get(group.first +% i).unwrap_or(0);
+        let _ = body.try_write_u64_le(i *% LONG_BYTES, word);
+    }
+    nested_set(inout dst, field, in body.as_slice());
+}
+
+fn buckets(inout dst: ChunkSeq[u8], field: u64, in d: Decoded, value: Buckets) {
+    let mut body = ChunkSeq::new[u8]();
+    signed_set(inout body, BUCKETS_OFFSET, value.offset);
+    let mut counts = ChunkSeq::new[u8]();
+    for i in 0..value.counts.count {
+        self::wire::put(inout counts, d.words.try_get(value.counts.first +% i).unwrap_or(0));
+    }
+    nested_set(inout body, BUCKETS_COUNTS, in counts.as_slice());
+    nested(inout dst, field, in body.as_slice());
+}
+
+fn number_point(in d: Decoded, index: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    if let Option::Some(p) = d.numbers.try_get(index) {
+        fixed_set(inout body, POINT_START, p.start_unix_ns.unwrap_or(0));
+        fixed_set(inout body, POINT_TIME, p.time_unix_ns);
+        if p.value_kind == NUMBER_INT {
+            fixed(inout body, NUMBER_AS_INT, p.value);
+        } else if p.value_kind == NUMBER_DOUBLE {
+            fixed(inout body, NUMBER_AS_DOUBLE, p.value);
+        }
+        exemplars(inout body, NUMBER_EXEMPLARS, in d, p.exemplars);
+        attributes(inout body, NUMBER_ATTRIBUTES, in d, p.attributes);
+        integer_set(inout body, NUMBER_FLAGS, p.flags.unwrap_or(0));
+    }
+    body
+}
+
+fn histogram_point(in d: Decoded, index: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    if let Option::Some(p) = d.histograms.try_get(index) {
+        fixed_set(inout body, POINT_START, p.start_unix_ns.unwrap_or(0));
+        fixed_set(inout body, POINT_TIME, p.time_unix_ns);
+        fixed_set(inout body, POINT_COUNT, p.count.unwrap_or(0));
+        optional_fixed(inout body, POINT_SUM, p.sum);
+        packed_words(inout body, HISTOGRAM_COUNTS, in d, p.bucket_counts);
+        packed_words(inout body, HISTOGRAM_BOUNDS, in d, p.explicit_bounds);
+        exemplars(inout body, HISTOGRAM_EXEMPLARS, in d, p.exemplars);
+        attributes(inout body, HISTOGRAM_ATTRIBUTES, in d, p.attributes);
+        integer_set(inout body, HISTOGRAM_FLAGS, p.flags.unwrap_or(0));
+        optional_fixed(inout body, HISTOGRAM_MIN, p.min);
+        optional_fixed(inout body, HISTOGRAM_MAX, p.max);
+    }
+    body
+}
+
+fn exponential_point(in d: Decoded, index: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    if let Option::Some(p) = d.exp_histograms.try_get(index) {
+        attributes(inout body, EXPONENTIAL_ATTRIBUTES, in d, p.attributes);
+        fixed_set(inout body, POINT_START, p.start_unix_ns.unwrap_or(0));
+        fixed_set(inout body, POINT_TIME, p.time_unix_ns);
+        fixed_set(inout body, POINT_COUNT, p.count);
+        optional_fixed(inout body, POINT_SUM, p.sum);
+        signed_set(inout body, EXPONENTIAL_SCALE, p.scale);
+        fixed_set(inout body, EXPONENTIAL_ZERO_COUNT, p.zero_count);
+        buckets(inout body, EXPONENTIAL_POSITIVE, in d, p.positive);
+        buckets(inout body, EXPONENTIAL_NEGATIVE, in d, p.negative);
+        integer_set(inout body, EXPONENTIAL_FLAGS, p.flags.unwrap_or(0));
+        exemplars(inout body, EXPONENTIAL_EXEMPLARS, in d, p.exemplars);
+        optional_fixed(inout body, EXPONENTIAL_MIN, p.min);
+        optional_fixed(inout body, EXPONENTIAL_MAX, p.max);
+        real_set(inout body, EXPONENTIAL_ZERO_THRESHOLD, p.zero_threshold);
+    }
+    body
+}
+
+// The field of `Metric` that holds points of this kind, and the data message
+// around them.
+fn data(in d: Decoded, first: Point, in body: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let mut wrapped = ChunkSeq::new[u8]();
+    wrapped.extend(in body);
+    let temporality = first.metric.temporality.unwrap_or(0);
+    let field = if first.kind == NUMBERS {
+        let number = d.numbers.try_get(first.index);
+        let metric_type = match number {
+            Option::Some(p) => p.metric_type,
+            Option::None => 0,
+        };
+        if metric_type == METRIC_SUM {
+            let monotonic = match d.numbers.try_get(first.index) {
+                Option::Some(p) => p.monotonic.unwrap_or(0),
+                Option::None => 0,
+            };
+            integer_set(inout wrapped, DATA_TEMPORALITY, temporality);
+            integer_set(inout wrapped, DATA_MONOTONIC, monotonic);
+            METRIC_SUM_DATA
+        } else {
+            METRIC_GAUGE_DATA
+        }
+    } else {
+        integer_set(inout wrapped, DATA_TEMPORALITY, temporality);
+        if first.kind == HISTOGRAMS {
+            METRIC_HISTOGRAM_DATA
+        } else {
+            METRIC_EXPONENTIAL_DATA
+        }
+    };
+    nested(inout dst, field, in wrapped.as_slice());
+}
+
+// `ExportMetricsServiceRequest` of the batch's data points.
+pub fn metrics_request(in d: Decoded) -> ChunkSeq[u8] {
+    let all = points(in d);
+    let mut r = request();
+    let mut at: u64 = 0;
+    while at < all.len() {
+        let first = match all.try_get(at) {
+            Option::Some(p) => p,
+            Option::None => break,
+        };
+        let mut list = ChunkSeq::new[u8]();
+        while at < all.len() {
+            let p = match all.try_get(at) {
+                Option::Some(p) => p,
+                Option::None => break,
+            };
+            if p.metric.row != first.metric.row {
+                break;
+            }
+            let point = if p.kind == NUMBERS {
+                number_point(in d, p.index)
+            } else if p.kind == HISTOGRAMS {
+                histogram_point(in d, p.index)
+            } else {
+                exponential_point(in d, p.index)
+            };
+            nested(inout list, DATA_POINTS, in point.as_slice());
+            at = at +% 1;
+        }
+        enter(inout r, in d, first.metric.resource, first.metric.scope);
+        let mut body = ChunkSeq::new[u8]();
+        text(inout body, METRIC_NAME, in d, first.metric.name);
+        text(inout body, METRIC_DESCRIPTION, in d, first.metric.description);
+        text(inout body, METRIC_UNIT, in d, first.metric.unit);
+        data(in d, first, in list.as_slice(), inout body);
+        nested(inout r.members, GROUP_MEMBER, in body.as_slice());
+    }
+    finish(inout r, in d)
+}

@@ -3,10 +3,11 @@
 
 Model identifier: `vesper.simd.baseline128.algorithm-model/1`.
 
-This file is a Lean model of the algorithm that `crates/vesper-simd/src/lib.rs`
-(`define_scanner`, export `vesper_simd_scan_baseline128_v1`) builds as
-Cranelift IR. It is **not** a certificate for Cranelift, its x86_64/AArch64
-instruction selection, the emitted object code, object linking, CPU feature
+This file is a Lean model of the algorithm that
+`packages/vesper-simd/src/scanner.ves` (export
+`vesper_simd_scan_baseline128_v1`) builds as native code. It is **not** a
+certificate for the native backend, its x86_64/AArch64 instruction selection,
+the emitted object code, object linking, CPU feature
 discovery, source `eff [Isa[P]]` typing, scalable vectors or performance. It
 proves that the block/mask/XOR algorithm, *as transcribed here*, computes the
 scalar reference and only reads inside the logical slice.
@@ -26,7 +27,7 @@ The transcription follows the IR block by block:
   `offset += 1`.
 * `finish`: store `x` to the output byte and return `count`.
 
-All machine words are `BitVec 64` with Cranelift's wrapping `iadd`; bytes are
+All machine words are `BitVec 64` with wrapping `iadd`; bytes are
 `BitVec 8`. The loops use explicit fuel only so that the definitions are total:
 a fuel-exhausted run returns `none`, and the theorems show the exact iteration
 counts (`len / 16` vector, `len % 16` scalar) suffice. Every load is appended to
@@ -667,8 +668,8 @@ theorem reference_block_tail (data : List Byte) (d : Byte) :
 
 /-! ## Executable fixture semantics
 
-`lean/SimdScanner/Fixture.lean` drives `runFixture` from stdin for the Rust
-differential test `crates/vesper-simd/tests/model.rs`. It evaluates the
+`lean/SimdScanner/Fixture.lean` drives `runFixture` from stdin for
+`aspect ci check-simd-lean-model`. It evaluates the
 *modeled machine program* `scan`, not the reference. The IO driver lives in that
 separate file so this audited module contains no `partial`/`unsafe` code. -/
 

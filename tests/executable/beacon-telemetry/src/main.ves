@@ -1,0 +1,1119 @@
+// Builds the traces, logs and metrics of data/batches.golden and compares their
+// OTLP requests and OTAP batches with it. The exit status is the verdict: 0, the
+// first line that differs, or a hand-built case past HAND_BUILT.
+use @vesper/beacon::{
+    ExpState,
+    HistogramError,
+    HistogramStats,
+    SpanContext,
+    SpanRow,
+    SpanSchema,
+    empty_row,
+    exp_histogram_new,
+    exp_record,
+    histogram_new,
+    histogram_record,
+    ring_new,
+    ring_pop_front,
+};
+use @vesper/beacon-arrow-export::{logs_request, metrics_request, traces_request};
+use @vesper/beacon-arrow-export::otap::{Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords, Decoded};
+use @vesper/beacon-arrow-telemetry::{
+    ExpPoint,
+    Measure,
+    SpanKind,
+    Telemetry,
+    Temporality,
+    TraceStateError,
+    add_bin_exemplars,
+    add_event,
+    add_exemplar,
+    add_exp_from,
+    add_exp_histogram,
+    add_gauge,
+    add_histogram,
+    add_link,
+    add_log,
+    add_resource,
+    add_scope,
+    add_span,
+    add_sum,
+    set_link_trace_state,
+    set_log_attributes,
+    set_log_body,
+    set_log_event_name,
+    set_log_flags,
+    set_log_severity,
+    set_log_severity_text,
+    set_log_span,
+    set_log_times,
+    set_log_trace,
+    set_point_attributes,
+    set_point_flags,
+    set_resource_schema_url,
+    set_scope_name,
+    set_scope_schema_url,
+    set_scope_version,
+    set_span_dropped,
+    set_span_trace_state,
+    telemetry,
+};
+use @vesper/beacon-arrow-telemetry::ring::ring_batch;
+use @vesper/beacon-arrow-telemetry::value::{
+    AttributeError,
+    Attributes,
+    FingerprintKey,
+    List,
+    Value,
+    Vocabulary,
+    attribute_count,
+    attributes,
+    fingerprint_key,
+    fingerprint_pii,
+    fingerprint_secret,
+    insert,
+    list,
+    list_push,
+    list_value,
+    map,
+    map_insert,
+    map_value,
+    pii,
+    redact_pii,
+    secret,
+    value_bool,
+    value_bytes,
+    value_depth,
+    value_double,
+    value_int,
+    value_nodes,
+    value_redacted,
+    value_word,
+};
+use @vesper/crypto::CryptoError;
+
+const HAND_BUILT: i32 = 100000;
+// The ring export: five records from span 100 in a ring of seven, three rows a
+// batch.
+const RECORDS: u64 = 5;
+const FIRST_SPAN: u64 = 100;
+const RING_ROWS: u64 = 7;
+const EXPORT_ROWS: u64 = 3;
+const KEY_BYTE: u8 = 7;
+const KEY_BYTES: u64 = 32;
+const HEX_DIGITS: u64 = 16;
+const NIBBLE_SHIFT: u32 = 4;
+const LOW_NIBBLE: u8 = 15;
+const DECIMAL: u64 = 10;
+const ZERO_DIGIT: u8 = 48;
+const LOWER_A: u8 = 97;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const MAX_U64: u64 = 18446744073709551615;
+const MAX_I64: u64 = 9223372036854775807;
+const MIN_I64: u64 = 9223372036854775808;
+// +infinity and -1.5 as binary64 bits.
+const INFINITY_BITS: u64 = 9218868437227405312;
+const PAST_EXACT_DOUBLE: u64 = 9007199254740993;
+const TOP_BIT: u64 = 9223372036854775808;
+// 2^64 as binary64 bits.
+const TWO_POW_64_BITS: u64 = 4895412794951729152;
+
+fn golden() -> Str {
+    include_str("data/batches.golden")
+}
+
+copy enum Word {
+    WServiceName,
+    WVesper,
+    WFlag,
+    WN,
+    WRatio,
+    WUrlA,
+    WBeacon,
+    WVersion,
+    WK,
+    WXyz,
+    WUrlS,
+    WS,
+    WStatic,
+    WRed,
+    WFp,
+    WStart,
+    WStop,
+    WX,
+    WY,
+    WA,
+    WM,
+    WInfo,
+    WEvt,
+    WHello,
+    WList,
+    WBy,
+    WNested,
+    WG,
+    WMs,
+    WD,
+    WWhy,
+    WSlow,
+    WP,
+    WQ,
+    WOneUnit,
+    WEmpty,
+    WH,
+    WUs,
+    WH2,
+    WE,
+    WB,
+    WManual,
+    WZ,
+    WLong,
+    WReserved,
+}
+
+impl Vocabulary for Word {
+    fn word(in self) -> Str {
+        match self {
+            Word::WServiceName => "service.name",
+            Word::WVesper => "vesper",
+            Word::WFlag => "flag",
+            Word::WN => "n",
+            Word::WRatio => "ratio",
+            Word::WUrlA => "https://a",
+            Word::WBeacon => "beacon",
+            Word::WVersion => "1.0",
+            Word::WK => "k",
+            Word::WXyz => "xyz",
+            Word::WUrlS => "https://s",
+            Word::WS => "s",
+            Word::WStatic => "static",
+            Word::WRed => "red",
+            Word::WFp => "fp",
+            Word::WStart => "start",
+            Word::WStop => "stop",
+            Word::WX => "x",
+            Word::WY => "y",
+            Word::WA => "a",
+            Word::WM => "m",
+            Word::WInfo => "INFO",
+            Word::WEvt => "evt",
+            Word::WHello => "hello",
+            Word::WList => "list",
+            Word::WBy => "by",
+            Word::WNested => "nested",
+            Word::WG => "g",
+            Word::WMs => "ms",
+            Word::WD => "d",
+            Word::WWhy => "why",
+            Word::WSlow => "slow",
+            Word::WP => "p",
+            Word::WQ => "q",
+            Word::WOneUnit => "1",
+            Word::WEmpty => "",
+            Word::WH => "h",
+            Word::WUs => "us",
+            Word::WH2 => "h2",
+            Word::WE => "e",
+            Word::WB => "b",
+            Word::WManual => "manual",
+            Word::WZ => "z",
+            Word::WLong =>
+                "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+            Word::WReserved => "vesper.own",
+        }
+    }
+}
+
+fn put(inout set: Attributes, key: Word, in value: Value) eff [Fail[AttributeError]] {
+    insert(inout set, key, in value);
+}
+
+fn one(key: Word, in value: Value) -> Attributes eff [Fail[AttributeError]] {
+    let mut set = attributes();
+    put(inout set, key, in value);
+    set
+}
+
+fn key_of() -> Option[FingerprintKey] {
+    let bytes: [u8; 32] = [KEY_BYTE; 32];
+    fingerprint_key(in bytes[0..KEY_BYTES])
+}
+
+fn resource_a(inout t.{data.attributes, data.nodes, data.resources, data.text}: Telemetry) -> u64
+    eff [Fail[AttributeError]] {
+    let mut set = attributes();
+    put(inout set, Word::WServiceName, in value_word(in Word::WVesper));
+    put(inout set, Word::WFlag, in value_bool(true));
+    put(inout set, Word::WN, in value_int(0 - 7));
+    put(inout set, Word::WRatio, in value_double(0.5));
+    let at = add_resource(inout t, in set, 2);
+    set_resource_schema_url(inout t, at, in Word::WUrlA);
+    at
+}
+
+fn resource_b(inout t.{data.attributes, data.nodes, data.resources, data.text}: Telemetry) -> u64 {
+    let none = attributes();
+    add_resource(inout t, in none, 0)
+}
+
+fn scope_a(inout t.{data.attributes, data.nodes, data.scopes, data.text}: Telemetry) -> u64
+    eff [Fail[AttributeError]] {
+    let set = one(Word::WK, in value_bytes(in Word::WXyz));
+    let at = add_scope(inout t, in set, 1);
+    set_scope_name(inout t, at, in Word::WBeacon);
+    set_scope_version(inout t, at, in Word::WVersion);
+    set_scope_schema_url(inout t, at, in Word::WUrlS);
+    at
+}
+
+fn scope_b(inout t.{data.attributes, data.nodes, data.scopes, data.text}: Telemetry) -> u64 {
+    let none = attributes();
+    add_scope(inout t, in none, 0)
+}
+
+fn record(
+    trace_hi: u64,
+    trace_lo: u64,
+    span_id: u64,
+    trace_flags: u8,
+    parent: u64,
+    schema: SpanSchema,
+    status: u8,
+    attribute: u8,
+    value: u64,
+) -> SpanRow {
+    SpanRow {
+        context: SpanContext { trace_hi, trace_lo, span_id, trace_flags },
+        parent_span_id: parent,
+        start_unix_ns: span_id +% 1000,
+        duration_ns: span_id +% 50,
+        schema,
+        status,
+        attribute,
+        attribute_value: value,
+    }
+}
+
+fn traces(in key: FingerprintKey) -> Telemetry
+    eff [
+        Ffi[Crypto],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[CryptoError],
+    ] {
+    let mut t = telemetry(0);
+    let none = attributes();
+    let first = resource_a(inout t);
+    let library = scope_a(inout t);
+    let mut own = attributes();
+    put(inout own, Word::WS, in value_word(in Word::WStatic));
+    put(inout own, Word::WRed, in redact_pii(pii(in "alice".as_bytes())));
+    put(inout own, Word::WFp, in fingerprint_secret(in key, secret(in "hunter2".as_bytes())));
+    add_span(
+        inout t,
+        first,
+        library,
+        record(72623859790382856, 1230066625199609624, 11, 1, 0, SpanSchema::Request, 0, 1, 3),
+        SpanKind::KindServer,
+        in own,
+    );
+    let _ = set_span_trace_state(inout t, in " a=1 , b=2 ".as_bytes());
+    let detail = one(Word::WX, in value_int(1));
+    let _ = add_event(inout t, in Word::WStart, 1234, in detail, 1);
+    let _ = add_event(inout t, in Word::WStop, 1235, in none, 0);
+    let mut inner = map();
+    map_insert(inout inner, Word::WM, in value_bool(false));
+    let mut items = list();
+    list_push(inout items, in value_int(1));
+    list_push(inout items, in value_word(in Word::WA));
+    list_push(inout items, in map_value(sink inner));
+    let nested = one(Word::WY, in list_value(sink items));
+    let _ = add_link(inout t, 9, 10, 21, Option::Some(257), in nested, 3);
+    let _ = set_link_trace_state(inout t, in "k=v".as_bytes());
+    let _ = add_link(inout t, 0, 33, 44, Option::None, in none, 0);
+    let _ = set_span_dropped(inout t, 1, 2, 3);
+    add_span(
+        inout t,
+        first,
+        library,
+        record(1, 2, 12, 0, 5, SpanSchema::StorageAppend, 1, 2, 1000),
+        SpanKind::KindClient,
+        in none,
+    );
+    let other = scope_b(inout t);
+    add_span(
+        inout t,
+        first,
+        other,
+        record(3, 4, 13, 1, 0, SpanSchema::Background, 2, 3, 0),
+        SpanKind::KindUnspecified,
+        in none,
+    );
+    let second = resource_b(inout t);
+    let plain = scope_b(inout t);
+    add_span(
+        inout t,
+        second,
+        plain,
+        record(5, 6, 14, 1, 0, SpanSchema::Request, 3, 0, 0),
+        SpanKind::KindInternal,
+        in none,
+    );
+    add_span(
+        inout t,
+        second,
+        plain,
+        record(5, 6, 15, 0, 14, SpanSchema::Request, 4, 0, 0),
+        SpanKind::KindProducer,
+        in none,
+    );
+    let mut last = record(
+        MAX_U64,
+        MAX_U64,
+        MAX_U64,
+        255,
+        MAX_U64,
+        SpanSchema::Request,
+        0,
+        1,
+        MAX_I64,
+    );
+    last.start_unix_ns = 1;
+    last.duration_ns = 1;
+    add_span(inout t, second, plain, last, SpanKind::KindConsumer, in none);
+    t
+}
+
+fn logs(in key: FingerprintKey) -> Telemetry
+    eff [
+        Ffi[Crypto],
+        Fail[AttributeError],
+        Fail[CryptoError],
+    ] {
+    let mut t = telemetry(0);
+    let first = resource_a(inout t);
+    let library = scope_a(inout t);
+    add_log(inout t, first, library);
+    add_log(inout t, first, library);
+    let _ = set_log_times(inout t, Option::Some(100), Option::Some(101));
+    let _ = set_log_trace(inout t, 1, 2);
+    let _ = set_log_span(inout t, 3);
+    let _ = set_log_severity(inout t, 9);
+    let _ = set_log_severity_text(inout t, in Word::WInfo);
+    let _ = set_log_body(inout t, in value_word(in Word::WHello));
+    let attrs = one(Word::WA, in value_int(1));
+    let _ = set_log_attributes(inout t, in attrs, 4);
+    let _ = set_log_flags(inout t, 1);
+    let _ = set_log_event_name(inout t, in Word::WEvt);
+    let second = resource_b(inout t);
+    let plain = scope_b(inout t);
+    add_log(inout t, second, plain);
+    let mut items = list();
+    list_push(inout items, in value_bool(true));
+    list_push(inout items, in value_double(0.0 - 1.5));
+    list_push(inout items, in value_bytes(in Word::WBy));
+    list_push(inout items, in value_redacted());
+    let mut nested = map();
+    map_insert(inout nested, Word::WFp, in fingerprint_pii(in key, pii(in "bob".as_bytes())));
+    let mut body = map();
+    map_insert(inout body, Word::WList, in list_value(sink items));
+    map_insert(inout body, Word::WNested, in map_value(sink nested));
+    let _ = set_log_body(inout t, in map_value(sink body));
+    add_log(inout t, second, plain);
+    let _ = set_log_severity(inout t, 24);
+    let _ = set_log_body(inout t, in redact_pii(pii(in "carol".as_bytes())));
+    t
+}
+
+fn observe(inout stats: HistogramStats, value: u64, span: u64) eff [Fail[HistogramError]] {
+    histogram_record(inout stats, value, span);
+}
+
+fn full_histogram() -> HistogramStats eff [Fail[HistogramError]] {
+    let mut stats = histogram_new();
+    observe(inout stats, 0, 40);
+    observe(inout stats, 1, 41);
+    observe(inout stats, 15, 47);
+    observe(inout stats, 16, 42);
+    observe(inout stats, 1000, 43);
+    observe(inout stats, MAX_U64, 44);
+    observe(inout stats, MAX_U64, 48);
+    observe(inout stats, PAST_EXACT_DOUBLE, 45);
+    observe(inout stats, TOP_BIT, 46);
+    stats
+}
+
+fn small_histogram() -> HistogramStats eff [Fail[HistogramError]] {
+    let mut stats = histogram_new();
+    observe(inout stats, 3, 7);
+    observe(inout stats, 3, 8);
+    stats
+}
+
+fn first_exponential() -> ExpState eff [Fail[HistogramError]] {
+    let mut st = exp_histogram_new();
+    exp_record(inout st, 0);
+    exp_record(inout st, 1);
+    exp_record(inout st, 2);
+    exp_record(inout st, 3);
+    exp_record(inout st, 1000);
+    exp_record(inout st, 1024);
+    exp_record(inout st, 5000);
+    st
+}
+
+fn third_exponential() -> ExpState eff [Fail[HistogramError]] {
+    let mut st = exp_histogram_new();
+    exp_record(inout st, MAX_U64);
+    exp_record(inout st, MAX_U64);
+    exp_record(inout st, MAX_U64);
+    exp_record(inout st, 1);
+    exp_record(inout st, 0);
+    exp_record(inout st, PAST_EXACT_DOUBLE);
+    st
+}
+
+fn metrics() -> Telemetry eff [Fail[AttributeError], Fail[HistogramError]] {
+    let mut t = telemetry(0);
+    let none = attributes();
+    let r = resource_a(inout t);
+    let s = scope_a(inout t);
+    add_gauge(
+        inout t,
+        r,
+        s,
+        in Word::WG,
+        in Word::WMs,
+        in Word::WEmpty,
+        10,
+        Measure::Whole { whole: 0 - 5 },
+    );
+    add_gauge(
+        inout t,
+        r,
+        s,
+        in Word::WG,
+        in Word::WMs,
+        in Word::WEmpty,
+        11,
+        Measure::Real { real: 2.5 },
+    );
+    add_gauge(
+        inout t,
+        r,
+        s,
+        in Word::WG,
+        in Word::WMs,
+        in Word::WD,
+        12,
+        Measure::Whole { whole: 1 },
+    );
+    add_gauge(
+        inout t,
+        r,
+        s,
+        in Word::WG,
+        in Word::WMs,
+        in Word::WD,
+        13,
+        Measure::Whole { whole: 2 },
+    );
+    let slow = one(Word::WWhy, in value_word(in Word::WSlow));
+    let _ = add_exemplar(
+        inout t,
+        14,
+        Measure::Whole { whole: 9 },
+        Option::Some(5),
+        Option::Some((7, 8)),
+        in slow,
+    );
+    let _ = add_exemplar(
+        inout t,
+        15,
+        Measure::Real { real: 0.25 },
+        Option::None,
+        Option::None,
+        in none,
+    );
+    let tagged = one(Word::WP, in value_word(in Word::WQ));
+    let _ = set_point_attributes(inout t, in tagged);
+    let _ = set_point_flags(inout t, 1);
+    add_sum(
+        inout t,
+        r,
+        s,
+        in Word::WS,
+        in Word::WOneUnit,
+        in Word::WEmpty,
+        true,
+        Temporality::DeltaTemporality,
+        1,
+        2,
+        Measure::Whole { whole: 7 },
+    );
+    let _ = add_exemplar(
+        inout t,
+        14,
+        Measure::Whole { whole: 9 },
+        Option::Some(5),
+        Option::Some((7, 8)),
+        in slow,
+    );
+    add_sum(
+        inout t,
+        r,
+        s,
+        in Word::WS,
+        in Word::WOneUnit,
+        in Word::WEmpty,
+        false,
+        Temporality::DeltaTemporality,
+        1,
+        2,
+        Measure::Whole { whole: 7 },
+    );
+    add_sum(
+        inout t,
+        r,
+        s,
+        in Word::WS,
+        in Word::WOneUnit,
+        in Word::WEmpty,
+        false,
+        Temporality::CumulativeTemporality,
+        1,
+        3,
+        Measure::Whole { whole: wrapping_i64(MIN_I64) },
+    );
+    add_sum(
+        inout t,
+        r,
+        s,
+        in Word::WS,
+        in Word::WEmpty,
+        in Word::WEmpty,
+        false,
+        Temporality::CumulativeTemporality,
+        1,
+        3,
+        Measure::Real { real: from_bits_f64(INFINITY_BITS) },
+    );
+    let full = full_histogram();
+    add_histogram(inout t, r, s, in Word::WH, in Word::WUs, 1, 2, in full);
+    let _ = add_bin_exemplars(inout t, in full, 99, Option::Some((3, 0)));
+    let marked = one(Word::WH, in value_int(1));
+    let _ = set_point_attributes(inout t, in marked);
+    let empty = histogram_new();
+    add_histogram(inout t, r, s, in Word::WH, in Word::WUs, 1, 3, in empty);
+    let _ = add_bin_exemplars(inout t, in empty, 99, Option::None);
+    let _ = add_exemplar(
+        inout t,
+        15,
+        Measure::Real { real: 0.25 },
+        Option::None,
+        Option::None,
+        in none,
+    );
+    let small = small_histogram();
+    add_histogram(inout t, r, s, in Word::WH2, in Word::WUs, 1, 3, in small);
+    let _ = add_bin_exemplars(inout t, in small, 98, Option::None);
+    let first = first_exponential();
+    add_exp_from(inout t, r, s, in Word::WE, in Word::WB, 1, 2, in first);
+    let unused = exp_histogram_new();
+    add_exp_from(inout t, r, s, in Word::WE, in Word::WB, 1, 3, in unused);
+    let third = third_exponential();
+    add_exp_from(inout t, r, s, in Word::WE, in Word::WB, 1, 4, in third);
+    let mut positive = ChunkSeq::new[u64]();
+    positive.push(1);
+    positive.push(2);
+    let mut negative = ChunkSeq::new[u64]();
+    negative.push(2);
+    let manual = ExpPoint {
+        count: 6,
+        sum: Option::None,
+        scale: 0 - 2,
+        zero_count: 1,
+        zero_threshold: 0.001,
+        positive_offset: 0 - 3,
+        positive,
+        negative_offset: 4,
+        negative,
+        min: Option::None,
+        max: Option::Some(0.0 - 1.0),
+        flags: 1,
+    };
+    add_exp_histogram(
+        inout t,
+        r,
+        s,
+        in Word::WM,
+        in Word::WX,
+        in Word::WManual,
+        Temporality::DeltaTemporality,
+        Option::None,
+        5,
+        in manual,
+    );
+    let zed = one(Word::WZ, in value_bool(true));
+    let _ = set_point_attributes(inout t, in zed);
+    let _ = add_exemplar(
+        inout t,
+        15,
+        Measure::Real { real: 0.25 },
+        Option::None,
+        Option::None,
+        in none,
+    );
+    let second = resource_b(inout t);
+    let plain = scope_b(inout t);
+    add_gauge(
+        inout t,
+        second,
+        plain,
+        in Word::WG,
+        in Word::WMs,
+        in Word::WEmpty,
+        20,
+        Measure::Whole { whole: 1 },
+    );
+    t
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        ZERO_DIGIT +% nibble
+    } else {
+        LOWER_A +% (nibble -% 10)
+    }
+}
+
+fn put_hex(inout text: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        text.push(hex_digit(wrapping_shr_u8(b, NIBBLE_SHIFT)));
+        text.push(hex_digit(b & LOW_NIBBLE));
+    }
+}
+
+fn put_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout text, value / DECIMAL);
+    }
+    text.push(ZERO_DIGIT +% wrapping_u8(value % DECIMAL));
+}
+
+fn request_line(inout text: ChunkSeq[u8], in name: Str, in bytes: Slice[u8]) {
+    text.extend(in name.as_bytes());
+    text.push(SPACE);
+    put_hex(inout text, in bytes);
+    text.push(LINE_FEED);
+}
+
+fn payload_lines(inout text: ChunkSeq[u8], in name: Str, inout made: ChunkSeq[BatchArrowRecords]) {
+    for i in 0..made.len() {
+        match made.try_get_mut(i) {
+            Option::Some(batch) => {
+                for j in 0..batch.payloads.len() {
+                    match batch.payloads.try_get_mut(j) {
+                        Option::Some(p) => {
+                            text.extend(in name.as_bytes());
+                            text.push(SPACE);
+                            put_number(inout text, p.kind);
+                            text.push(SPACE);
+                            put_hex(inout text, in p.schema_id.as_slice());
+                            text.push(SPACE);
+                            put_hex(inout text, in p.record.as_slice());
+                            text.push(LINE_FEED);
+                        },
+                        Option::None => (),
+                    }
+                }
+            },
+            Option::None => (),
+        }
+    }
+}
+
+fn batch_lines(inout text: ChunkSeq[u8], in name: Str, signal: Signal, in d: Decoded) {
+    let mut under = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let error = encode(inout under, signal, in d, inout made);
+    if let Reason::Encoded = error.reason {} else {
+        return;
+    }
+    payload_lines(inout text, in name, inout made);
+}
+
+// 0, or the number of the first line of the golden that `made` differs in.
+fn compare(in made: Slice[u8]) -> i32 {
+    let want = golden().as_bytes();
+    let length = if made.len() < want.len() {
+        made.len()
+    } else {
+        want.len()
+    };
+    let mut line: i32 = 1;
+    for i in 0..length {
+        let expected = want.try_get(i).unwrap_or(0);
+        if made.try_get(i).unwrap_or(0) != expected {
+            return line;
+        }
+        if expected == LINE_FEED {
+            line = line +% 1;
+        }
+    }
+    if made.len() != want.len() {
+        return line;
+    }
+    0
+}
+
+// The two batches a ring of five records exports three at a time.
+fn ring_lines(inout text: ChunkSeq[u8]) eff [Fail[AttributeError]] {
+    let mut records: [SpanRow; 7] = [empty_row(); 7];
+    for i in 0..RECORDS {
+        let at = wrapping_usize(i);
+        if at < 7 {
+            records[at] = SpanRow {
+                context: SpanContext {
+                    trace_hi: 0,
+                    trace_lo: 7,
+                    span_id: FIRST_SPAN +% i,
+                    trace_flags: 1,
+                },
+                parent_span_id: 0,
+                start_unix_ns: 1000 +% i,
+                duration_ns: 5,
+                schema: SpanSchema::Request,
+                status: 0,
+                attribute: 1,
+                attribute_value: i,
+            };
+        }
+    }
+    let mut ring = ring_new();
+    ring.len = RECORDS;
+    let mut under = encoder(default_config());
+    while ring.len != 0 {
+        let mut made = ChunkSeq::new[BatchArrowRecords]();
+        let mut count: u64 = 0;
+        let error = ring_batch(
+            inout under,
+            in records[0..RING_ROWS],
+            ring,
+            EXPORT_ROWS,
+            inout count,
+            inout made,
+        );
+        if let Reason::Encoded = error.reason {} else {
+            return;
+        }
+        payload_lines(inout text, in "ring", inout made);
+        ring_pop_front(inout ring, RING_ROWS, count);
+    }
+}
+
+// What has been built, compared with the golden at the end.
+struct Report {
+    text: ChunkSeq[u8],
+}
+
+fn replay(in key: FingerprintKey) -> i32
+    eff [
+        Ffi[Crypto],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[CryptoError],
+        Fail[HistogramError],
+    ] {
+    let mut report = Report { text: ChunkSeq::new[u8]() };
+    let t = traces(in key);
+    match traces_request(in t.data) {
+        Option::Some(request) =>
+            request_line(inout report.text, in "traces-otlp", in request.as_slice()),
+        Option::None => (),
+    }
+    batch_lines(inout report.text, in "traces-otap", Signal::Traces, in t.data);
+    let l = logs(in key);
+    let request = logs_request(in l.data);
+    request_line(inout report.text, in "logs-otlp", in request.as_slice());
+    batch_lines(inout report.text, in "logs-otap", Signal::Logs, in l.data);
+    let m = metrics();
+    let request = metrics_request(in m.data);
+    request_line(inout report.text, in "metrics-otlp", in request.as_slice());
+    batch_lines(inout report.text, in "metrics-otap", Signal::Metrics, in m.data);
+    ring_lines(inout report.text);
+    compare(in report.text.as_slice())
+}
+
+fn attribute_failure(result: Option[AttributeError]) -> u64 {
+    match result {
+        Option::Some(e) => match e {
+            AttributeError::EmptyKey => 1,
+            AttributeError::KeyTooLong => 2,
+            AttributeError::ReservedKey => 3,
+            AttributeError::DuplicateKey => 4,
+            AttributeError::TooManyAttributes => 5,
+            AttributeError::TooDeep => 6,
+            AttributeError::TooManyValues => 7,
+            AttributeError::CountOutOfRange => 8,
+        },
+        Option::None => 0,
+    }
+}
+
+// The golden's comparison, under the key the fingerprints were recorded with.
+fn keyed() -> i32
+    eff [
+        Ffi[Crypto],
+        Fail[AttributeError],
+        Fail[TraceStateError],
+        Fail[CryptoError],
+        Fail[HistogramError],
+    ] {
+    match key_of() {
+        Option::Some(key) => {
+            replay(in key)
+        },
+        Option::None => HAND_BUILT,
+    }
+}
+
+// The error an attribute call raised, as a number, or 0.
+fn code_of(result: Result[bool, AttributeError]) -> u64 {
+    match result {
+        Result::Ok(_) => 0,
+        Result::Err(e) => match e {
+            AttributeError::EmptyKey => 1,
+            AttributeError::KeyTooLong => 2,
+            AttributeError::ReservedKey => 3,
+            AttributeError::DuplicateKey => 4,
+            AttributeError::TooManyAttributes => 5,
+            AttributeError::TooDeep => 6,
+            AttributeError::TooManyValues => 7,
+            AttributeError::CountOutOfRange => 8,
+        },
+    }
+}
+
+fn insert_code(inout set: Attributes, key: Word) -> u64 {
+    let outcome: Result[bool, AttributeError] = handle Fail[AttributeError] in {
+        put(inout set, key, in value_int(1));
+        true
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    code_of(outcome)
+}
+
+// The attribute keys that are refused, and that a refused call adds nothing.
+fn refused_keys() -> bool {
+    let mut set = attributes();
+    insert_code(inout set, Word::WEmpty) == 1
+        && insert_code(inout set, Word::WLong) == 2
+        && insert_code(inout set, Word::WReserved) == 3
+        && attribute_count(in set) == 0
+        && insert_code(inout set, Word::WA) == 0
+        && insert_code(inout set, Word::WA) == 4
+        && attribute_count(in set) == 1
+}
+
+// A list of `count` values.
+fn flat(count: u64) -> List eff [Fail[AttributeError]] {
+    let mut items = list();
+    for _i in 0..count {
+        list_push(inout items, in value_int(1));
+    }
+    items
+}
+
+// A value `depth` lists deep, the scalar inside counted.
+fn nest(depth: u64) -> Value eff [Fail[AttributeError]] {
+    let mut value = value_int(1);
+    for _i in 1..depth {
+        let mut outer = list();
+        list_push(inout outer, in value);
+        value = list_value(sink outer);
+    }
+    value
+}
+
+fn shape_code(depth: u64, count: u64) -> u64 {
+    let outcome: Result[bool, AttributeError] = handle Fail[AttributeError] in {
+        let value = nest(depth);
+        let items = flat(count);
+        value_depth(in value) == depth && value_nodes(in list_value(sink items)) == count +% 1
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match outcome {
+        Result::Ok(held) => if held { 0 } else { 100 },
+        Result::Err(_) => code_of(outcome),
+    }
+}
+
+// The depth and size limits of one value: 8 deep and 256 values.
+fn value_limits() -> bool {
+    shape_code(8, 255) == 0 && shape_code(9, 0) == 6 && shape_code(1, 256) == 7
+}
+
+fn state_code(in raw: Slice[u8]) -> u64 {
+    let mut t = telemetry(0);
+    let result: u64 = handle Fail[TraceStateError] in {
+        handle Fail[AttributeError] in {
+            let none = attributes();
+            let row = record(1, 2, 3, 1, 0, SpanSchema::Request, 0, 0, 0);
+            add_span(inout t, 0, 0, row, SpanKind::KindUnspecified, in none);
+            let _ = set_span_trace_state(inout t, in raw);
+            0
+        } with {
+            return value => value,
+            raise(_, _) => 100,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            TraceStateError::StateTooLong => 1,
+            TraceStateError::TooManyMembers => 2,
+            TraceStateError::EmptyMember => 3,
+            TraceStateError::BadKey => 4,
+            TraceStateError::BadValue => 5,
+            TraceStateError::DuplicateMember => 6,
+        },
+    };
+    result
+}
+
+fn trace_states() -> bool {
+    state_code(in "a=1".as_bytes()) == 0
+        && state_code(in "a=1,b".as_bytes()) == 3
+        && state_code(in "A=1".as_bytes()) == 4
+        && state_code(in "a=1=2".as_bytes()) == 5
+        && state_code(in "a=1,a=2".as_bytes()) == 6
+}
+
+// A span's count must fit the signed column.
+fn counts() -> bool {
+    let mut t = telemetry(0);
+    handle Fail[AttributeError] in {
+        let none = attributes();
+        let row = record(1, 2, 3, 1, 0, SpanSchema::Request, 0, 1, TOP_BIT);
+        add_span(inout t, 0, 0, row, SpanKind::KindUnspecified, in none);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => code_of(Result::Err(error)) == 8 && t.data.spans.is_empty(),
+    }
+}
+
+// A span that ends on the last nanosecond is exported; one that ends past it
+// is not.
+fn span_ends(duration_ns: u64) -> bool {
+    let mut t = telemetry(0);
+    handle Fail[AttributeError] in {
+        let none = attributes();
+        let first = add_resource(inout t, in none, 0);
+        let library = add_scope(inout t, in none, 0);
+        let mut row = record(1, 2, 3, 1, 0, SpanSchema::Request, 0, 1, 1);
+        row.start_unix_ns = 1;
+        row.duration_ns = duration_ns;
+        add_span(inout t, first, library, row, SpanKind::KindServer, in none);
+        traces_request(in t.data).is_some()
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Setters with nothing to set, and a severity past FATAL4.
+fn nothing_to_set() -> bool {
+    let mut t = telemetry(0);
+    let none = attributes();
+    let short: [u8; 31] = [KEY_BYTE; 31];
+    !set_point_flags(inout t, 1)
+        && !set_point_attributes(inout t, in none)
+        && !set_log_flags(inout t, 1)
+        && !add_exemplar(
+            inout t,
+            1,
+            Measure::Whole { whole: 1 },
+            Option::None,
+            Option::None,
+            in none,
+        )
+        && !set_span_dropped(inout t, 1, 1, 1)
+        && !add_event(inout t, in Word::WA, 1, in none, 0)
+        && !set_log_severity(inout t, 25)
+        && fingerprint_key(in short[0..31]).is_none()
+}
+
+// The sum of a histogram is the nearest double, ties to even.
+fn rounded_sum(lo: u64) -> u64 {
+    let mut t = telemetry(0);
+    let mut stats = histogram_new();
+    stats.sum_hi = 1;
+    stats.sum_lo = lo;
+    add_histogram(inout t, 0, 0, in Word::WH, in Word::WUs, 1, 2, in stats);
+    match t.data.histograms.try_get(0) {
+        Option::Some(point) => point.sum.unwrap_or(0),
+        Option::None => 0,
+    }
+}
+
+fn sums() -> bool {
+    rounded_sum(2048) == TWO_POW_64_BITS && rounded_sum(2049) == TWO_POW_64_BITS +% 1
+}
+
+// 0, or the number of the first hand-built case that does not hold.
+fn hand_built() -> i32 {
+    if !refused_keys() {
+        1
+    } else if !value_limits() {
+        2
+    } else if !trace_states() {
+        3
+    } else if !counts() {
+        4
+    } else if !nothing_to_set() {
+        5
+    } else if !sums() {
+        6
+    } else if !span_ends(MAX_U64 -% 1) || span_ends(MAX_U64) {
+        7
+    } else {
+        0
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[Crypto]] {
+    let hand = hand_built();
+    if hand != 0 {
+        return HAND_BUILT +% 10 +% hand;
+    }
+    let found: i32 = handle Fail[HistogramError] in {
+        handle Fail[CryptoError] in {
+            handle Fail[TraceStateError] in {
+                handle Fail[AttributeError] in {
+                    keyed()
+                } with {
+                    return value => value,
+                    raise(_, _) => HAND_BUILT +% 1,
+                }
+            } with {
+                return value => value,
+                raise(_, _) => HAND_BUILT +% 2,
+            }
+        } with {
+            return value => value,
+            raise(_, _) => HAND_BUILT +% 3,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => HAND_BUILT +% 4,
+    };
+    found
+}

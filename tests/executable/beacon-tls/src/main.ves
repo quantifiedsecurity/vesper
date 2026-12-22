@@ -1,0 +1,516 @@
+// The TLS server of @vesper/tls-server against the client of @vesper/flux-tls
+// in memory, and against hellos recorded from OpenSSL. The exit status is the
+// verdict: zero, or the number of the first check that failed.
+use @vesper/crypto::zeros;
+use @vesper/flux-tls::{
+    TlsClient,
+    TlsError,
+    TrustStore,
+    tls_client_trusted,
+    tls_close,
+    tls_closed,
+    tls_connected,
+    tls_drain,
+    tls_feed_identified,
+    tls_send,
+    trust_pem,
+    trust_store_new,
+};
+use @vesper/flux-tls::credentials::{Credentials, credentials, no_credentials};
+use @vesper/tls-server::{
+    ServerIdentity,
+    TlsServer,
+    server_identity,
+    server_require_clients,
+    tls_server,
+    tls_server_closed,
+    tls_server_connected,
+    tls_server_drain,
+    tls_server_feed,
+    tls_server_send,
+};
+
+// A time inside the validity of the certificates in `data`.
+const NOW: u64 = 1830000000;
+const ROUNDS: u64 = 8;
+const LARGE: u64 = 100000;
+const BYTE: u64 = 255;
+
+// What a failed run of the two ends stopped on.
+const DONE: u64 = 0;
+const SERVER_FAILED: u64 = 1;
+const CLIENT_FAILED: u64 = 2;
+const STALLED: u64 = 3;
+// A handshake raised where no check expects one.
+const FAULT: u64 = 20;
+// The server refused the client's certificate.
+const REFUSED: u64 = 8;
+
+struct Run {
+    client: TlsClient,
+    server: TlsServer,
+    server_got: ChunkSeq[u8],
+    client_got: ChunkSeq[u8],
+    server_error: Option[TlsError],
+    client_error: Option[TlsError],
+}
+
+fn open(in host: Slice[u8], in alpn: Slice[u8], in roots: Slice[u8]) -> Run
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut trust = trust_store_new(false);
+    let _ = trust_pem(inout trust, in roots);
+    Run {
+        client: tls_client_trusted(in host, in alpn, inout trust, NOW),
+        server: tls_server(NOW),
+        server_got: ChunkSeq::new[u8](),
+        client_got: ChunkSeq::new[u8](),
+        server_error: Option::None,
+        client_error: Option::None,
+    }
+}
+
+// Carry bytes between the ends in pieces of `step` until both are quiet.
+fn pump(inout run: Run, in identity: ServerIdentity, step: u64) -> u64 eff [Ffi[Crypto]] {
+    let nothing = no_credentials();
+    pump_as(inout run, in identity, in nothing, step)
+}
+
+// `pump` for a client that proves itself with `proof`.
+fn pump_as(inout run: Run, in identity: ServerIdentity, in proof: Credentials, step: u64) -> u64
+    eff [Ffi[Crypto]] {
+    for _ in 0..ROUNDS {
+        let up = tls_drain(inout run.client);
+        let down = tls_server_drain(inout run.server);
+        if up.is_empty() && down.is_empty() {
+            return DONE;
+        }
+        let mut at: u64 = 0;
+        while at < up.len() {
+            let end = if up.len() -% at < step {
+                up.len()
+            } else {
+                at +% step
+            };
+            let fed: Result[ChunkSeq[u8], TlsError] = handle Fail[TlsError] in {
+                tls_server_feed(
+                    inout run.server,
+                    in identity,
+                    in "h2".as_bytes(),
+                    in up.as_slice()[at..end],
+                )
+            } with {
+                return value => Result::Ok(value),
+                raise(error, _) => Result::Err(error),
+            };
+            match fed {
+                Result::Ok(plain) => run.server_got.extend(in plain.as_slice()),
+                Result::Err(error) => {
+                    run.server_error = Option::Some(error);
+                    return SERVER_FAILED;
+                },
+            }
+            at = end;
+        }
+        at = 0;
+        while at < down.len() {
+            let end = if down.len() -% at < step {
+                down.len()
+            } else {
+                at +% step
+            };
+            let fed: Result[ChunkSeq[u8], TlsError] = handle Fail[TlsError] in {
+                tls_feed_identified(inout run.client, in proof, in down.as_slice()[at..end])
+            } with {
+                return value => Result::Ok(value),
+                raise(error, _) => Result::Err(error),
+            };
+            match fed {
+                Result::Ok(plain) => run.client_got.extend(in plain.as_slice()),
+                Result::Err(error) => {
+                    run.client_error = Option::Some(error);
+                    return CLIENT_FAILED;
+                },
+            }
+            at = end;
+        }
+    }
+    STALLED
+}
+
+fn pattern(size: u64) -> ChunkSeq[u8] {
+    let mut bytes = zeros(size);
+    for i in 0..size {
+        let _ = bytes.try_set(i, wrapping_u8(i & BYTE));
+    }
+    bytes
+}
+
+// A handshake, data both ways and the close, with one server identity.
+fn exchange(in cert: Slice[u8], in key: Slice[u8], in host: Slice[u8], step: u64) -> u64
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = match server_identity(in cert, in key) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    let mut run = open(in host, in "h2".as_bytes(), in include_str("data/ca.pem").as_bytes());
+    if pump(inout run, in identity, step) != DONE
+        || !tls_connected(in run.client)
+        || !tls_server_connected(in run.server)
+    {
+        return 2;
+    }
+    let question = "ping".as_bytes();
+    tls_send(inout run.client, in question);
+    if pump(inout run, in identity, step) != DONE || !run.server_got.as_slice().eq(in question) {
+        return 3;
+    }
+    let large = pattern(LARGE);
+    tls_server_send(inout run.server, in large.as_slice());
+    if pump(inout run, in identity, step) != DONE
+        || !run.client_got.as_slice().eq(in large.as_slice())
+    {
+        return 4;
+    }
+    // The server answers the close with its own, which the closed client
+    // does not read.
+    tls_close(inout run.client);
+    let _ = pump(inout run, in identity, step);
+    if run.server_error != Option::None || !tls_server_closed(in run.server) {
+        return 5;
+    }
+    0
+}
+
+// A client that refuses the server's certificate tells it so.
+fn refused(in host: Slice[u8], in roots: Slice[u8]) -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = match server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    let mut run = open(in host, in "h2".as_bytes(), in roots);
+    if pump(inout run, in identity, LARGE) != CLIENT_FAILED {
+        return 2;
+    }
+    if run.client_error != Option::Some(TlsError::CertificateMismatch)
+        || tls_server_connected(
+            in run.server,
+        )
+    {
+        return 3;
+    }
+    0
+}
+
+fn other_protocol() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = match server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    let mut run = open(
+        in "localhost".as_bytes(),
+        in "http/1.1".as_bytes(),
+        in include_str("data/ca.pem").as_bytes(),
+    );
+    if pump(inout run, in identity, LARGE) != SERVER_FAILED
+        || run.server_error != Option::Some(TlsError::BadHandshake)
+        || !tls_server_closed(in run.server)
+    {
+        return 2;
+    }
+    0
+}
+
+// A record changed on the way ends the connection.
+fn tampered() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = match server_identity(
+        in include_str("data/server-ed25519.pem").as_bytes(),
+        in include_str("data/server-ed25519.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    let mut run = open(
+        in "localhost".as_bytes(),
+        in "h2".as_bytes(),
+        in include_str("data/ca.pem").as_bytes(),
+    );
+    if pump(inout run, in identity, LARGE) != DONE {
+        return 2;
+    }
+    tls_send(inout run.client, in "ping".as_bytes());
+    let mut record = tls_drain(inout run.client);
+    let last = record.len() -% 1;
+    let _ = record.try_set(last, record.try_get(last).unwrap_or(0) ^ 1);
+    let outcome: Result[(), TlsError] = handle Fail[TlsError] in {
+        let _ = tls_server_feed(
+            inout run.server,
+            in identity,
+            in "h2".as_bytes(),
+            in record.as_slice(),
+        );
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let refused = match outcome {
+        Result::Ok(_) => false,
+        Result::Err(error) => error == TlsError::BadRecord,
+    };
+    if !refused || !tls_server_closed(in run.server) {
+        return 3;
+    }
+    0
+}
+
+// A server that requires client certificates chaining to `roots`, and a
+// client that sends `cert` and `key`, or nothing if both are empty.
+fn mutual(in roots: Slice[u8], in cert: Slice[u8], in key: Slice[u8], step: u64) -> u64
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    let mut identity = match server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 9,
+    };
+    if !server_require_clients(inout identity, in roots) {
+        return 9;
+    }
+    let proof = if cert.len() > 0 {
+        match credentials(in cert, in key) {
+            Option::Some(proof) => proof,
+            Option::None => return 9,
+        }
+    } else {
+        no_credentials()
+    };
+    let mut run = open(
+        in "localhost".as_bytes(),
+        in "h2".as_bytes(),
+        in include_str("data/ca.pem").as_bytes(),
+    );
+    if pump_as(inout run, in identity, in proof, step) != DONE {
+        if run.server_error == Option::Some(TlsError::CertificateMismatch)
+            && tls_server_closed(
+                in run.server,
+            )
+        {
+            return REFUSED;
+        }
+        return 9;
+    }
+    tls_send(inout run.client, in "ping".as_bytes());
+    if pump_as(inout run, in identity, in proof, step) != DONE
+        || !run.server_got
+            .as_slice()
+            .eq(
+                in "ping".as_bytes(),
+            )
+    {
+        return 9;
+    }
+    0
+}
+
+fn client_certificates() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let roots = include_str("data/ca.pem").as_bytes();
+    let cert = include_str("data/client.pem").as_bytes();
+    let key = include_str("data/client.key").as_bytes();
+    if mutual(in roots, in cert, in key, LARGE) != 0 {
+        return 1;
+    }
+    if mutual(in roots, in cert, in key, 1) != 0 {
+        return 2;
+    }
+    // No certificate, roots that did not sign it, and a certificate issued
+    // for servers only.
+    if mutual(in roots, in "".as_bytes(), in "".as_bytes(), LARGE) != REFUSED {
+        return 3;
+    }
+    if mutual(in include_str("data/other-ca.pem").as_bytes(), in cert, in key, LARGE) != REFUSED {
+        return 4;
+    }
+    if mutual(
+        in roots,
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+        LARGE,
+    )
+        != REFUSED
+    {
+        return 5;
+    }
+    0
+}
+
+fn hex(value: u8) -> u64 {
+    let digit = widen_u64(value);
+    if digit >= 97 {
+        digit -% 87
+    } else {
+        digit -% 48
+    }
+}
+
+// Feed one recorded hello. `answered` is whether the server takes it.
+fn recorded(in line: Slice[u8], in identity: ServerIdentity, answered: bool) -> u64
+    eff [Ffi[Crypto]] {
+    let mut hello = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at +% 1 < line.len() {
+        hello.push(
+            wrapping_u8(
+                hex(line.try_get(at).unwrap_or(0)) << 4 | hex(line.try_get(at +% 1).unwrap_or(0)),
+            ),
+        );
+        at = at +% 2;
+    }
+    let mut server = tls_server(NOW);
+    let outcome: Result[(), TlsError] = handle Fail[TlsError] in {
+        let _ = tls_server_feed(
+            inout server,
+            in identity,
+            in "h2".as_bytes(),
+            in hello.as_slice(),
+        );
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let flight = tls_server_drain(inout server);
+    let taken = match outcome {
+        Result::Ok(_) => true,
+        Result::Err(error) => {
+            if error != TlsError::BadHandshake {
+                return 1;
+            }
+            false
+        },
+    };
+    if taken != answered || taken == tls_server_closed(in server) || flight.is_empty() {
+        return 2;
+    }
+    0
+}
+
+fn hellos() -> u64 eff [Ffi[Crypto]] {
+    let identity = match server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    let text = include_str("data/openssl.golden").as_bytes();
+    let mut start: u64 = 0;
+    let mut seen: u64 = 0;
+    while start < text.len() {
+        let mut end = start;
+        while end < text.len() && text.try_get(end) != Option::Some(10) {
+            end = end +% 1;
+        }
+        // `H` is a hello the server answers, `R` one it refuses.
+        let kind = text.try_get(start).unwrap_or(0);
+        if kind == 72 || kind == 82 {
+            if recorded(in text[(start +% 2)..end], in identity, kind == 72) != 0 {
+                return 2;
+            }
+            seen = seen +% 1;
+        }
+        start = end +% 1;
+    }
+    if seen != 2 {
+        return 3;
+    }
+    0
+}
+
+fn checks() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let host = "localhost".as_bytes();
+    if exchange(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+        in host,
+        LARGE,
+    )
+        != 0
+    {
+        return 1;
+    }
+    if exchange(
+        in include_str("data/server-p384.pem").as_bytes(),
+        in include_str("data/server-p384.key").as_bytes(),
+        in host,
+        LARGE,
+    )
+        != 0
+    {
+        return 2;
+    }
+    if exchange(
+        in include_str("data/server-ed25519.pem").as_bytes(),
+        in include_str("data/server-ed25519.key").as_bytes(),
+        in "127.0.0.1".as_bytes(),
+        LARGE,
+    )
+        != 0
+    {
+        return 3;
+    }
+    if exchange(
+        in include_str("data/server-rsa.pem").as_bytes(),
+        in include_str("data/server-rsa.key").as_bytes(),
+        in host,
+        LARGE,
+    )
+        != 0
+    {
+        return 4;
+    }
+    // One byte at a time.
+    if exchange(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+        in host,
+        1,
+    )
+        != 0
+    {
+        return 5;
+    }
+    if refused(in host, in include_str("data/other-ca.pem").as_bytes()) != 0 {
+        return 6;
+    }
+    if refused(in "elsewhere".as_bytes(), in include_str("data/ca.pem").as_bytes()) != 0 {
+        return 7;
+    }
+    if other_protocol() != 0 {
+        return 8;
+    }
+    if tampered() != 0 {
+        return 9;
+    }
+    if hellos() != 0 {
+        return 10;
+    }
+    let mutual_result = client_certificates();
+    if mutual_result != 0 {
+        return 10 +% mutual_result;
+    }
+    0
+}
+
+fn main() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        checks()
+    } with {
+        return value => value,
+        raise(_, _) => FAULT,
+    }
+}

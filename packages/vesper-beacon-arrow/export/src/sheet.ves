@@ -1,0 +1,192 @@
+// The cells of one record batch, row by row in schema order, as the IPC
+// writer's `writer_rows` reads them: a byte length per cell (-1 for null) and
+// the values' little-endian bytes. A list cell is its items.
+
+const NULL_CELL: i64 = -1;
+const BYTE_BYTES: u64 = 1;
+const SHORT_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+const BYTE_KEYS: u64 = 256;
+const SHORT_KEYS: u64 = 65536;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// The hash table of distinct values has at least twice as many slots.
+const LOAD_FACTOR: u64 = 2;
+const FIRST_SLOTS: u64 = 16;
+
+// The value of one cell of a dictionary column, in `Sheet::bytes`.
+pub copy struct Keyed {
+    pub column: u64,
+    pub wide: bool,
+    pub start: u64,
+    pub len: u64,
+}
+
+pub struct Sheet {
+    pub lengths: ChunkSeq[i64],
+    pub bytes: ChunkSeq[u8],
+    // Bytes of the cells whose size varies.
+    pub variable: u64,
+    pub keyed: ChunkSeq[Keyed],
+}
+
+pub fn sheet() -> Sheet {
+    Sheet {
+        lengths: ChunkSeq::new[i64](),
+        bytes: ChunkSeq::new[u8](),
+        variable: 0,
+        keyed: ChunkSeq::new[Keyed](),
+    }
+}
+
+impl Sheet {
+    pub fn null(inout self.{lengths}) {
+        self.lengths.push(NULL_CELL);
+    }
+
+    fn little(inout self.{bytes, lengths}, value: u64, width: u64) {
+        self.lengths.push(wrapping_i64(width));
+        for i in 0..width {
+            self.bytes.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% 8))));
+        }
+    }
+
+    pub fn byte(inout self.{bytes, lengths}, value: u64) {
+        self.little(value, BYTE_BYTES);
+    }
+
+    pub fn short(inout self.{bytes, lengths}, value: u64) {
+        self.little(value, SHORT_BYTES);
+    }
+
+    pub fn word(inout self.{bytes, lengths}, value: u64) {
+        self.little(value, WORD_BYTES);
+    }
+
+    pub fn long(inout self.{bytes, lengths}, value: u64) {
+        self.little(value, LONG_BYTES);
+    }
+
+    // A string, binary or fixed-size binary cell.
+    pub fn blob(inout self.{bytes, lengths, variable}, in value: Slice[u8]) {
+        self.lengths.push(wrapping_i64(value.len()));
+        self.variable = self.variable +% value.len();
+        self.bytes.extend(in value);
+    }
+
+    // A cell of a dictionary column with `u8` keys, or `u16` ones when `wide`.
+    pub fn key(
+        inout self.{bytes, lengths, variable, keyed},
+        column: u64,
+        wide: bool,
+        in value: Slice[u8],
+    ) {
+        self.keyed.push(Keyed { column, wide, start: self.bytes.len(), len: value.len() });
+        self.blob(in value);
+    }
+
+    // A cell of the bytes written since `bytes` held `start`.
+    pub fn close_blob(inout self.{bytes, lengths, variable}, start: u64) {
+        let size = self.bytes.len() -% start;
+        self.lengths.push(wrapping_i64(size));
+        self.variable = self.variable +% size;
+    }
+
+    // A list cell of 64-bit items.
+    pub fn list(inout self.{bytes, lengths, variable}, in items: Slice[u64]) {
+        let size = items.len() *% LONG_BYTES;
+        self.lengths.push(wrapping_i64(size));
+        self.variable = self.variable +% size;
+        for item in items {
+            let at = self.bytes.len();
+            self.bytes.resize(at +% LONG_BYTES, 0);
+            let _ = self.bytes.try_write_u64_le(at, item);
+        }
+    }
+}
+
+fn same_bytes(in bytes: Slice[u8], a: u64, b: u64, len: u64) -> bool {
+    for i in 0..len {
+        if bytes.try_get(a +% i) != bytes.try_get(b +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the values of dictionary column `column` take no more than `limit`
+// keys, or the key width holds.
+fn column_fits(in s: Sheet, column: u64, limit: u64) -> bool {
+    let mut count: u64 = 0;
+    for k in s.keyed.as_slice() {
+        if k.column == column {
+            count = count +% 1;
+        }
+    }
+    if count <= limit {
+        return true;
+    }
+    let mut size = FIRST_SLOTS;
+    while size < count *% LOAD_FACTOR {
+        size = size *% 2;
+    }
+    // A slot holds one more than the index of a value's first cell.
+    let mut slots = ChunkSeq::new[u64]();
+    slots.resize(size, 0);
+    let mut distinct: u64 = 0;
+    for i in 0..s.keyed.len() {
+        let k = match s.keyed.try_get(i) {
+            Option::Some(k) => k,
+            Option::None => break,
+        };
+        if k.column != column {
+            continue;
+        }
+        let mut hash = FNV_OFFSET;
+        for at in k.start..k.start +% k.len {
+            hash = (hash ^ widen_u64(s.bytes.try_get(at).unwrap_or(0))) *% FNV_PRIME;
+        }
+        let mut slot = hash & (size -% 1);
+        loop {
+            let held = slots.try_get(slot).unwrap_or(0);
+            if held == 0 {
+                let _ = slots.try_set(slot, i +% 1);
+                distinct = distinct +% 1;
+                break;
+            }
+            if let Option::Some(other) = s.keyed.try_get(held -% 1) {
+                if other.len == k.len
+                    && same_bytes(in s.bytes.as_slice(), other.start, k.start, k.len)
+                {
+                    break;
+                }
+            }
+            slot = (slot +% 1) & (size -% 1);
+        }
+        if distinct > limit {
+            return false;
+        }
+    }
+    true
+}
+
+// The first dictionary column, numbered below `columns`, that takes more keys
+// than its width and `entries` allow.
+pub fn overflowing_column(in s: Sheet, columns: u64, entries: u64) -> Option[u64] {
+    for column in 0..columns {
+        let mut wide = false;
+        for k in s.keyed.as_slice() {
+            if k.column == column {
+                wide = k.wide;
+                break;
+            }
+        }
+        let width = if wide { SHORT_KEYS } else { BYTE_KEYS };
+        let limit = if entries < width { entries } else { width };
+        if !column_fits(in s, column, limit) {
+            return Option::Some(column);
+        }
+    }
+    Option::None
+}

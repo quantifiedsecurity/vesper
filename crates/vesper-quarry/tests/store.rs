@@ -397,7 +397,7 @@ fn sql_queries_and_vectorized_joins_run_over_durable_tables() {
             &params,
             &binds,
             Limits::default(),
-            &VectorEngine::detect(),
+            &VectorEngine::new(),
         )
         .unwrap();
     assert_eq!(rows.rows, vec.rows, "row and vectorized executors agree");

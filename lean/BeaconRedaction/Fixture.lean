@@ -3,8 +3,7 @@ import BeaconRedaction
 /-!
 Stdin driver for the attribute export model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-beacon-arrow/tests/lean_model.rs`
-does this):
+Build and run (`aspect ci check-beacon-lean-model` does this):
 
 ```sh
 lean -o "$out/BeaconRedaction.olean" lean/BeaconRedaction.lean

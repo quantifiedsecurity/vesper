@@ -1,0 +1,345 @@
+// Attribute and log body values: the typed value columns, and the CBOR form
+// of slices and maps in the `ser` columns (strings as text, integers, floats,
+// booleans, byte strings, arrays, maps with text keys, and null for an empty
+// value).
+use @vesper/beacon-arrow::cbor::{SCAN_OK, SCAN_TOO_LARGE, scan_cbor_cell};
+use @vesper/beacon-arrow::proto::is_utf8;
+use self::model::{
+    ABSENT,
+    Attribute,
+    DecodeError,
+    Decoded,
+    Kind,
+    Node,
+    Text,
+    VALUE_BOOL,
+    VALUE_BYTES,
+    VALUE_DOUBLE,
+    VALUE_EMPTY,
+    VALUE_INT,
+    VALUE_MAP,
+    VALUE_SLICE,
+    VALUE_STR,
+    byte_buffer,
+    column_error,
+    error,
+    no_text,
+};
+
+// The `type` column's codes.
+pub const TYPE_EMPTY: u64 = 0;
+pub const TYPE_STR: u64 = 1;
+pub const TYPE_INT: u64 = 2;
+pub const TYPE_DOUBLE: u64 = 3;
+pub const TYPE_BOOL: u64 = 4;
+pub const TYPE_MAP: u64 = 5;
+pub const TYPE_SLICE: u64 = 6;
+pub const TYPE_BYTES: u64 = 7;
+
+// Each CBOR value charges this, plus its string bytes.
+const NODE_WEIGHT: u64 = 32;
+const MAX_DEPTH: u64 = 32;
+// A copied entry of a repeated group costs this, plus its strings.
+pub const ENTRY_WEIGHT: u64 = 32;
+
+const MAJOR_SHIFT: u32 = 5;
+const INFO_MASK: u64 = 31;
+const MAJOR_UINT: u64 = 0;
+const MAJOR_NINT: u64 = 1;
+const MAJOR_BYTES: u64 = 2;
+const MAJOR_TEXT: u64 = 3;
+const MAJOR_ARRAY: u64 = 4;
+const MAJOR_MAP: u64 = 5;
+const INFO_INLINE_MAX: u64 = 23;
+const INFO_U8: u64 = 24;
+const INFO_U16: u64 = 25;
+const INFO_U32: u64 = 26;
+const INFO_U64: u64 = 27;
+const INFO_INDEF: u64 = 31;
+const SIMPLE_FALSE: u64 = 20;
+const SIMPLE_TRUE: u64 = 21;
+const SIMPLE_NULL: u64 = 22;
+const FLOAT_16: u64 = 25;
+const FLOAT_32: u64 = 26;
+const BREAK_BYTE: u64 = 255;
+const BYTE_BITS: u64 = 8;
+const I64_MAX: u64 = 9223372036854775807;
+const ALL_BITS: u64 = 18446744073709551615;
+
+// Half and single precision fields, widened to f64 bits.
+const F64_SIGN: u32 = 63;
+const F64_MANTISSA: u32 = 52;
+const F64_EXPONENT_MAX: u64 = 2047;
+const F64_BIAS: u64 = 1023;
+const F16_SIGN: u32 = 15;
+const F16_MANTISSA: u32 = 10;
+const F16_EXPONENT_MAX: u64 = 31;
+const F16_BIAS: u64 = 15;
+const F32_SIGN: u32 = 31;
+const F32_MANTISSA: u32 = 23;
+const F32_EXPONENT_MAX: u64 = 255;
+const F32_BIAS: u64 = 127;
+
+pub fn add_weight(a: u64, b: u64) -> u64 {
+    let sum = a +% b;
+    if sum < a { ALL_BITS } else { sum }
+}
+
+fn blank(kind: u64) -> Node {
+    Node { kind, bits: 0, text: no_text(), count: 0, end: 0, key: no_text() }
+}
+
+// Appends a leaf value and returns its index.
+pub fn leaf(inout batch.{nodes}: Decoded, kind: u64, bits: u64, text: Text) -> u64 {
+    let index = batch.nodes.len();
+    batch.nodes.push(Node { kind, bits, text, count: 0, end: index +% 1, key: no_text() });
+    index
+}
+
+pub fn node_at(in batch: Decoded, index: u64) -> Node {
+    match batch.nodes.try_get(index) {
+        Option::Some(node) => node,
+        Option::None => blank(VALUE_EMPTY),
+    }
+}
+
+// What a repeated copy of a value costs against the string budget.
+pub fn weight(in batch: Decoded, index: u64) -> u64 {
+    let node = node_at(in batch, index);
+    if node.kind == VALUE_STR || node.kind == VALUE_BYTES {
+        return node.text.len;
+    }
+    let mut total: u64 = 0;
+    let mut at = index +% 1;
+    for _i in 0..node.count {
+        let child = node_at(in batch, at);
+        let mut entry = add_weight(ENTRY_WEIGHT, weight(in batch, at));
+        if node.kind == VALUE_MAP {
+            entry = add_weight(entry, child.key.len);
+        }
+        total = add_weight(total, entry);
+        at = child.end;
+    }
+    total
+}
+
+fn text_byte(in batch: Decoded, at: u64) -> u64 {
+    widen_u64(batch.text.try_get(at).unwrap_or(0))
+}
+
+fn bad() eff [Fail[DecodeError]] {
+    Fail::raise(error(Kind::BadSerializedValue));
+}
+
+fn take_cost(inout budget: u64, bytes: u64) eff [Fail[DecodeError]] {
+    let cost = add_weight(bytes, NODE_WEIGHT);
+    if cost > budget {
+        Fail::raise(error(Kind::DecodedTooLarge));
+    }
+    budget = budget -% cost;
+}
+
+// The argument of a header byte at `pos`, advancing past its bytes.
+fn argument(in batch: Decoded, info: u64, inout pos: u64) -> u64 {
+    if info <= INFO_INLINE_MAX {
+        return info;
+    }
+    let width = if info == INFO_U8 {
+        1
+    } else if info == INFO_U16 {
+        2
+    } else if info == INFO_U32 {
+        4
+    } else {
+        8
+    };
+    let mut value: u64 = 0;
+    for i in 0..width {
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS)) | text_byte(in batch, pos +% i);
+    }
+    pos = pos +% width;
+    value
+}
+
+fn widened(bits: u64, sign: u32, mantissa_bits: u32, exponent_max: u64, bias: u64) -> u64 {
+    let high = wrapping_shl_u64(wrapping_shr_u64(bits, sign) & 1, F64_SIGN);
+    let mut exponent = wrapping_shr_u64(bits, mantissa_bits) & exponent_max;
+    let mut mantissa = bits & (wrapping_shl_u64(1, mantissa_bits) -% 1);
+    let shift = F64_MANTISSA -% mantissa_bits;
+    if exponent == exponent_max {
+        return high
+            | wrapping_shl_u64(F64_EXPONENT_MAX, F64_MANTISSA)
+            | wrapping_shl_u64(mantissa, shift);
+    }
+    if exponent == 0 {
+        if mantissa == 0 {
+            return high;
+        }
+        // A subnormal: move its leading bit into the implicit position.
+        let implicit = wrapping_shl_u64(1, mantissa_bits);
+        let mut steps: u64 = 0;
+        while (mantissa & implicit) == 0 {
+            mantissa = wrapping_shl_u64(mantissa, 1);
+            steps = steps +% 1;
+        }
+        mantissa = mantissa & (implicit -% 1);
+        exponent = F64_BIAS +% 1 -% bias -% steps;
+    } else {
+        exponent = exponent +% F64_BIAS -% bias;
+    }
+    high | wrapping_shl_u64(exponent, F64_MANTISSA) | wrapping_shl_u64(mantissa, shift)
+}
+
+// A definite or chunked string's text.
+fn string_value(inout batch: Decoded, info: u64, inout pos: u64, utf8: bool) -> Text
+    eff [Fail[DecodeError]] {
+    let text = if info != INFO_INDEF {
+        let len = argument(in batch, info, inout pos);
+        let start = pos;
+        pos = pos +% len;
+        Text { start, len }
+    } else {
+        let mut joined = byte_buffer();
+        loop {
+            let byte = text_byte(in batch, pos);
+            pos = pos +% 1;
+            if byte == BREAK_BYTE {
+                break;
+            }
+            let len = argument(in batch, byte & INFO_MASK, inout pos);
+            for i in 0..len {
+                joined.push(batch.text.try_get(pos +% i).unwrap_or(0));
+            }
+            pos = pos +% len;
+        }
+        let start = batch.text.len();
+        batch.text.extend(in joined.as_slice());
+        Text { start, len: joined.len() }
+    };
+    if utf8 && !is_utf8(in batch.text.as_slice(), text.start, text.start +% text.len) {
+        bad();
+    }
+    text
+}
+
+// Appends the value at `pos`, which the scan has checked for bounds, depth
+// and budget.
+fn item(inout batch: Decoded, inout pos: u64, inout budget: u64, depth: u64) -> u64
+    eff [Fail[DecodeError]] {
+    if depth > MAX_DEPTH {
+        bad();
+    }
+    let byte = text_byte(in batch, pos);
+    pos = pos +% 1;
+    let major = wrapping_shr_u64(byte, MAJOR_SHIFT);
+    let info = byte & INFO_MASK;
+    if major == MAJOR_UINT || major == MAJOR_NINT {
+        take_cost(inout budget, 0);
+        let magnitude = argument(in batch, info, inout pos);
+        if magnitude > I64_MAX {
+            bad();
+        }
+        let bits = if major == MAJOR_UINT {
+            magnitude
+        } else {
+            ALL_BITS -% magnitude
+        };
+        return leaf(inout batch, VALUE_INT, bits, no_text());
+    }
+    if major == MAJOR_BYTES || major == MAJOR_TEXT {
+        let text = string_value(inout batch, info, inout pos, major == MAJOR_TEXT);
+        take_cost(inout budget, text.len);
+        let kind = if major == MAJOR_TEXT {
+            VALUE_STR
+        } else {
+            VALUE_BYTES
+        };
+        return leaf(inout batch, kind, 0, text);
+    }
+    if major == MAJOR_ARRAY || major == MAJOR_MAP {
+        take_cost(inout budget, 0);
+        let kind = if major == MAJOR_MAP {
+            VALUE_MAP
+        } else {
+            VALUE_SLICE
+        };
+        let index = leaf(inout batch, kind, 0, no_text());
+        let indefinite = info == INFO_INDEF;
+        let declared = if indefinite {
+            0
+        } else {
+            argument(in batch, info, inout pos)
+        };
+        let mut count: u64 = 0;
+        loop {
+            if indefinite {
+                if text_byte(in batch, pos) == BREAK_BYTE {
+                    pos = pos +% 1;
+                    break;
+                }
+            } else if count == declared {
+                break;
+            }
+            let mut key = no_text();
+            if major == MAJOR_MAP {
+                let head = text_byte(in batch, pos);
+                pos = pos +% 1;
+                if wrapping_shr_u64(head, MAJOR_SHIFT) != MAJOR_TEXT {
+                    bad();
+                }
+                key = string_value(inout batch, head & INFO_MASK, inout pos, true);
+                take_cost(inout budget, key.len);
+            }
+            let child = item(inout batch, inout pos, inout budget, depth +% 1);
+            let mut node = node_at(in batch, child);
+            node.key = key;
+            let _ = batch.nodes.try_set(child, node);
+            count = count +% 1;
+        }
+        let mut node = node_at(in batch, index);
+        node.count = count;
+        node.end = batch.nodes.len();
+        let _ = batch.nodes.try_set(index, node);
+        return index;
+    }
+    take_cost(inout budget, 0);
+    if info == SIMPLE_FALSE || info == SIMPLE_TRUE {
+        let bits = if info == SIMPLE_TRUE { 1 } else { 0 };
+        return leaf(inout batch, VALUE_BOOL, bits, no_text());
+    }
+    if info == SIMPLE_NULL {
+        return leaf(inout batch, VALUE_EMPTY, 0, no_text());
+    }
+    if info < FLOAT_16 {
+        bad();
+    }
+    let raw = argument(in batch, info, inout pos);
+    let bits = if info == FLOAT_16 {
+        widened(raw, F16_SIGN, F16_MANTISSA, F16_EXPONENT_MAX, F16_BIAS)
+    } else if info == FLOAT_32 {
+        widened(raw, F32_SIGN, F32_MANTISSA, F32_EXPONENT_MAX, F32_BIAS)
+    } else {
+        raw
+    };
+    leaf(inout batch, VALUE_DOUBLE, bits, no_text())
+}
+
+// Decodes one `ser` cell, which must be one CBOR item.
+pub fn decode_ser(inout batch: Decoded, cell: Text, inout budget: u64) -> u64
+    eff [Fail[DecodeError]] {
+    let end = cell.start +% cell.len;
+    let status = scan_cbor_cell(
+        in batch.text.as_slice()[cell.start..end],
+        budget,
+        NODE_WEIGHT,
+        MAX_DEPTH,
+    );
+    if status == SCAN_TOO_LARGE {
+        Fail::raise(error(Kind::DecodedTooLarge));
+    }
+    if status != SCAN_OK {
+        bad();
+    }
+    let mut pos = cell.start;
+    item(inout batch, inout pos, inout budget, 1)
+}

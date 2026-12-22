@@ -7,16 +7,15 @@ only after EOF. The JSON report includes the target, ABI, codegen version and
 settings, enabled ISA flags, vector width and tail strategy. Without `--json`
 it prints the byte count, delimiter count and XOR.
 
-The scanner is a Vesper block program (`@vesper/simd`) encoded by the Vesper
-native backend; there is no JIT compiler and no Cranelift. The `vesper-simd`
-crate embeds the machine code and loads the host's code with
-`vesper-native-link`, and it also emits x86_64 and AArch64 Linux ELF objects.
-See [`crates/vesper-simd`](../crates/vesper-simd/README.md) for the library
-API.
+The scanner and its report are described by
+[`@vesper/simd`](../packages/vesper-simd/README.md), which also writes it as a
+block program encoded by the Vesper native backend, as machine code and as
+x86_64 and AArch64 Linux ELF objects. A program runs the machine code through
+[`@vesper/simd-host`](../packages/vesper-simd-host/src/loaded.ves), which checks
+the CPU and maps it; there is no JIT compiler and no Cranelift.
 
-On x86_64, runtime detection checks SSE3, SSSE3, SSE4.1 and SSE4.2, and code
-generation uses exactly that baseline rather than the host's higher features.
-AArch64 checks NEON. Unsupported hosts, and the AVX2, AVX-512, SVE2 and RVV
+The command runs on x86-64 and AArch64 hosts whose compile target includes
+Baseline128 (SSE4.2 and NEON). Other hosts, and the AVX2, AVX-512, SVE2 and RVV
 profiles, return explicit errors.
 
 Full 16-byte chunks use unaligned vector loads; the remainder uses checked

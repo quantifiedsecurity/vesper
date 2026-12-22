@@ -166,11 +166,10 @@ fn vectorized_equals_row_executor_for_every_predicate_projection_and_batch() {
         .unwrap();
     d.set_rows("orgs", &[], Limits::default()).unwrap();
     let engines = [
-        VectorEngine::detect(),
-        VectorEngine::portable(),
-        VectorEngine::detect().with_batch(1).unwrap(),
-        VectorEngine::detect().with_batch(7).unwrap(),
-        VectorEngine::portable().with_batch(64).unwrap(),
+        VectorEngine::new(),
+        VectorEngine::new().with_batch(1).unwrap(),
+        VectorEngine::new().with_batch(7).unwrap(),
+        VectorEngine::new().with_batch(64).unwrap(),
     ];
     let mut compared = 0;
     let mut nonempty = 0;
@@ -233,8 +232,8 @@ fn vectorized_aggregates_equal_row_aggregation() {
         agg_set.push(Aggregate::Sum(8));
         let expected = aggregate_rows(&rows, &agg_set).unwrap();
         for engine in [
-            VectorEngine::detect(),
-            VectorEngine::portable().with_batch(13).unwrap(),
+            VectorEngine::new(),
+            VectorEngine::new().with_batch(13).unwrap(),
         ] {
             let got = q
                 .aggregate_vectorized(&c, &d, &binds, &engine, &agg_set)
@@ -267,7 +266,7 @@ fn aggregate_types_overflow_and_empty_inputs() {
     let q = c
         .prepare("SELECT u, i, s FROM t", &[], Limits::default())
         .unwrap();
-    let e = VectorEngine::detect();
+    let e = VectorEngine::new();
     let none = BTreeMap::new();
     // Exact integer SUM: u overflows; i fits even though a prefix overflows.
     {
@@ -335,7 +334,7 @@ fn joins_stale_inputs_and_limits_are_typed_errors() {
         .unwrap();
     d.set_rows("orgs", &[vec![Value::U64(1)]], Limits::default())
         .unwrap();
-    let e = VectorEngine::detect();
+    let e = VectorEngine::new();
     let none = BTreeMap::new();
     let join = c
         .prepare(
@@ -371,22 +370,8 @@ fn joins_stale_inputs_and_limits_are_typed_errors() {
         q.execute_vectorized(&c, &d, &none, &e).unwrap_err().kind,
         ErrorKind::Limit
     );
-    assert!(VectorEngine::detect().with_batch(0).is_err());
-    assert!(VectorEngine::detect().with_batch(1 << 17).is_err());
-}
-
-#[test]
-fn simd_mask_count_matches_portable_count() {
-    let simd = VectorEngine::detect();
-    if !simd.simd_active() {
-        eprintln!("Baseline128 unavailable on this host; portable count only");
-    }
-    let portable = VectorEngine::portable();
-    let mut r = Rng(5);
-    for len in [0, 1, 15, 16, 17, 31, 64, 1000, 4097] {
-        let mask: Vec<u8> = (0..len).map(|_| (r.below(2)) as u8).collect();
-        assert_eq!(simd.count_ones(&mask), portable.count_ones(&mask));
-    }
+    assert!(VectorEngine::new().with_batch(0).is_err());
+    assert!(VectorEngine::new().with_batch(1 << 17).is_err());
 }
 
 #[test]
@@ -451,7 +436,7 @@ fn text_and_bytes_parameters_are_compared_without_per_row_copies() {
         .map(|r| vec![r[0].clone()])
         .collect();
     let got = q
-        .execute_vectorized(&c, &d, &binds, &VectorEngine::detect())
+        .execute_vectorized(&c, &d, &binds, &VectorEngine::new())
         .unwrap();
     assert_eq!(got.rows, expected);
     assert!(!got.rows.is_empty());
@@ -462,7 +447,7 @@ fn text_and_bytes_parameters_are_compared_without_per_row_copies() {
         ("f".to_string(), Value::Bool(false)),
     ]);
     assert_eq!(
-        q.execute_vectorized(&c, &d, &small, &VectorEngine::portable())
+        q.execute_vectorized(&c, &d, &small, &VectorEngine::new())
             .unwrap()
             .rows,
         q.execute(&c, &d, &small).unwrap().rows
