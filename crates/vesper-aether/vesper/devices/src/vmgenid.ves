@@ -1,0 +1,145 @@
+// The VM generation ID device: a 16-byte identifier in guest RAM, described
+// to the guest by ACPI or the device tree, with a notification when it
+// changes. Publication is `@vesper/aether-core`'s `vmgenid_update`.
+use @vesper/aether-core::MemFault;
+use @vesper/aether-core::fork::VmGenId;
+use @vesper/aether-core::vmgenid::{
+    VmGenIdFault,
+    VmGenIdState,
+    vmgenid_current,
+    vmgenid_new,
+    vmgenid_notifications,
+    vmgenid_take,
+    vmgenid_update,
+    vmgenid_valid_addr,
+};
+use @vesper/aether-memory::{GuestMemory, guest_memory_locate, guest_memory_read};
+
+pub const VMGENID_DEVICE_BYTES: u64 = 16;
+pub const VMGENID_ACPI_HID: Str = "VMGENCTR";
+pub const VMGENID_ACPI_CID: Str = "VM_Gen_Counter";
+pub const VMGENID_DT_COMPATIBLE: Str = "microsoft,vmgenid";
+pub const VMGENID_ACPI_NOTIFY_VALUE: u8 = 128;
+const VMGENID_ADDRESS_HIGH_SHIFT: u32 = 32;
+
+pub copy enum VmGenIdError {
+    VmGenIdBadAddress,
+    VmGenIdZero,
+    VmGenIdReused,
+    VmGenIdMemory(MemFault),
+}
+
+pub copy struct VmGenIdDtNode {
+    pub compatible: Str,
+    pub reg_address: u64,
+    pub reg_size: u64,
+    pub interrupt: u32,
+}
+
+pub struct VmGenIdDevice {
+    gpa: u64,
+    interrupt: u32,
+    state: VmGenIdState,
+}
+
+pub fn vmgenid_device(gpa: u64, interrupt: u32) -> Result[VmGenIdDevice, VmGenIdError] {
+    if !vmgenid_valid_addr(gpa) {
+        return Result::Err(VmGenIdError::VmGenIdBadAddress);
+    }
+    Result::Ok(VmGenIdDevice { gpa, interrupt, state: vmgenid_new() })
+}
+
+pub fn vmgenid_device_current(in d: VmGenIdDevice) -> Option[VmGenId] {
+    match vmgenid_current(in d.state) {
+        Option::Some(pair) => {
+            let (lo, hi) = pair;
+            Option::Some(VmGenId { lo, hi })
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn vmgenid_device_notifications(in d: VmGenIdDevice) -> u64 {
+    vmgenid_notifications(in d.state)
+}
+
+// True once after a change the guest has not been told of.
+pub fn vmgenid_device_take_notification(inout d.{state.pending}: VmGenIdDevice) -> bool {
+    vmgenid_take(inout d.state)
+}
+
+// The `ADDR` package of the ACPI device: the address as two 32-bit words, low
+// first.
+pub fn vmgenid_device_acpi_address(in d: VmGenIdDevice) -> (u32, u32) {
+    (wrapping_u32(d.gpa), wrapping_u32(wrapping_shr_u64(d.gpa, VMGENID_ADDRESS_HIGH_SHIFT)))
+}
+
+pub fn vmgenid_device_tree_node(in d: VmGenIdDevice) -> VmGenIdDtNode {
+    VmGenIdDtNode {
+        compatible: VMGENID_DT_COMPATIBLE,
+        reg_address: d.gpa,
+        reg_size: VMGENID_DEVICE_BYTES,
+        interrupt: d.interrupt,
+    }
+}
+
+fn publish(
+    inout d.{gpa, state}: VmGenIdDevice,
+    inout memory: GuestMemory,
+    id: VmGenId,
+    notify: bool,
+) -> Result[(), VmGenIdError] {
+    // An unmapped address lends an empty range, which the publication refuses
+    // after it has checked the identifier.
+    let mut from: u64 = 0;
+    let mut to: u64 = 0;
+    match guest_memory_locate(in memory, d.gpa, VMGENID_DEVICE_BYTES) {
+        Result::Ok(at) => {
+            from = at;
+            to = at +% VMGENID_DEVICE_BYTES;
+        },
+        Result::Err(_) => {},
+    }
+    match vmgenid_update(inout d.state, id.lo, id.hi, notify, inout memory.bytes[from..to]) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(fault) => Result::Err(
+            match fault {
+                VmGenIdFault::ZeroId => VmGenIdError::VmGenIdZero,
+                VmGenIdFault::Reused => VmGenIdError::VmGenIdReused,
+                VmGenIdFault::Unmapped => VmGenIdError::VmGenIdMemory(
+                    MemFault::OutOfBounds { gpa: d.gpa, len: VMGENID_DEVICE_BYTES },
+                ),
+            },
+        ),
+    }
+}
+
+// Publishes the identifier the guest boots with.
+pub fn vmgenid_device_boot(
+    inout d.{gpa, state}: VmGenIdDevice,
+    inout memory: GuestMemory,
+    id: VmGenId,
+) -> Result[(), VmGenIdError] {
+    publish(inout d, inout memory, id, false)
+}
+
+// Publishes a new identifier and raises a notification.
+pub fn vmgenid_device_regenerate(
+    inout d.{gpa, state}: VmGenIdDevice,
+    inout memory: GuestMemory,
+    id: VmGenId,
+) -> Result[(), VmGenIdError] {
+    publish(inout d, inout memory, id, true)
+}
+
+// The 16 bytes the guest sees.
+pub fn vmgenid_device_read(
+    in d: VmGenIdDevice,
+    in memory: GuestMemory,
+    inout r#out: Slice[u8],
+) -> Result[(), VmGenIdError] {
+    match guest_memory_read(in memory, d.gpa, inout r#out) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(fault) => Result::Err(VmGenIdError::VmGenIdMemory(fault)),
+    }
+}

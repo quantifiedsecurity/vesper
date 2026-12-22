@@ -1,0 +1,180 @@
+// The steady state of the timing wheel, the PTO lease table and the EDT launch queue: insert,
+// cancel, park, acknowledge, submit and release at a fixed capacity. A run warms the three up and
+// then runs `rounds` more steps; `aspect acceptance test-warp-alloc` requires that those extra
+// steps allocate nothing.
+
+const TICK_NS: u64 = 1000;
+const SLOT_BITS: u8 = 4;
+const LEVELS: u8 = 3;
+const WHEEL_CAPACITY: u32 = 1024;
+const QUEUE_CAPACITY: u32 = 512;
+const HORIZON_NS: u64 = 10000000;
+const WARMUP_STEPS: u64 = 1000;
+const SEED: u64 = 7;
+const INSERTS: u64 = 64;
+// One insert in this many is followed by a cancel of the handle held from an earlier one.
+const CANCEL_EVERY: u64 = 4;
+const PARKS: u64 = 8;
+const ACKS: u64 = 6;
+const ACK_WINDOW: u64 = 40;
+const PTO_NS: u64 = 25000000;
+const DEADLINE_KINDS: u64 = 4;
+const NEAR_NS: u64 = 5000;
+const MID_NS: u64 = 500000;
+const FAR_NS: u64 = 50000000;
+const WHEEL_STEP_NS: u64 = 3000000;
+const PACKET_STEP_NS: u64 = 100000;
+const SPACING_NS: u64 = 20000;
+// The multiplier and increment of the linear congruential generator, and the low bits it drops.
+const LCG_MULTIPLIER: u64 = 6364136223846793005;
+const LCG_INCREMENT: u64 = 1442695040888963407;
+const LCG_DIVISOR: u64 = 2048;
+const RAN: u64 = 0;
+const FAILED: u64 = 1;
+
+struct Clocks {
+    seed: u64,
+    wheel_ns: u64,
+    packet_ns: u64,
+    next_edt_ns: u64,
+    packet: u64,
+    fired: u64,
+    expired: u64,
+    released: u64,
+    held_index: u64,
+    held_generation: u64,
+}
+
+fn next(inout c: Clocks) -> u64 {
+    c.seed = c.seed *% LCG_MULTIPLIER +% LCG_INCREMENT;
+    c.seed / LCG_DIVISOR
+}
+
+fn wheel_config(capacity: u32) -> WheelConfig {
+    WheelConfig { tick_ns: TICK_NS, slot_bits: SLOT_BITS, levels: LEVELS, capacity, start_ns: 0 }
+}
+
+fn poll_wheel(inout w: WheelCore, inout c: Clocks) {
+    let mut more = true;
+    while more {
+        match wheel_core_poll(inout w, c.wheel_ns) {
+            Result::Ok(Option::Some(_)) => c.fired = c.fired +% 1,
+            Result::Ok(Option::None) => more = false,
+            Result::Err(_) => more = false,
+        }
+    }
+}
+
+fn poll_leases(inout l: LeaseCore, inout c: Clocks) {
+    let mut more = true;
+    while more {
+        match lease_core_poll_pto(inout l, c.packet_ns) {
+            Result::Ok(Option::Some(_)) => c.expired = c.expired +% 1,
+            Result::Ok(Option::None) => more = false,
+            Result::Err(_) => more = false,
+        }
+    }
+}
+
+fn poll_queue(inout q: EdtCore, inout c: Clocks) {
+    let mut more = true;
+    while more {
+        match edt_core_poll_release(inout q, c.packet_ns) {
+            Result::Ok(Option::Some(_)) => c.released = c.released +% 1,
+            Result::Ok(Option::None) => more = false,
+            Result::Err(_) => more = false,
+        }
+    }
+}
+
+// One step of the wheel: near, middle, far and already due deadlines, then some cancels and a poll.
+fn step_wheel(inout w: WheelCore, inout c: Clocks) {
+    for i in 0..INSERTS {
+        let kind = next(inout c) % DEADLINE_KINDS;
+        let draw = next(inout c);
+        let delta = if kind == 0 {
+            draw % NEAR_NS
+        } else if kind == 1 {
+            draw % MID_NS
+        } else if kind == 2 {
+            draw % FAR_NS
+        } else {
+            0
+        };
+        match wheel_core_insert(inout w, c.wheel_ns +% delta) {
+            Result::Ok((index, generation)) => {
+                if i % CANCEL_EVERY == 0 {
+                    let _ = wheel_core_cancel(inout w, c.held_index, c.held_generation);
+                    c.held_index = index;
+                    c.held_generation = generation;
+                }
+            },
+            Result::Err(_) => {},
+        }
+    }
+    c.wheel_ns = c.wheel_ns +% next(inout c) % WHEEL_STEP_NS;
+    poll_wheel(inout w, inout c);
+}
+
+fn step_packets(inout l: LeaseCore, inout q: EdtCore, inout c: Clocks) {
+    for _ in 0..PARKS {
+        let _ = lease_core_park(
+            inout l,
+            PacketNumberSpace::ApplicationData,
+            c.packet,
+            c.packet_ns +% PTO_NS,
+        );
+        let base = if c.next_edt_ns > c.packet_ns {
+            c.next_edt_ns
+        } else {
+            c.packet_ns
+        };
+        c.next_edt_ns = base +% next(inout c) % SPACING_NS;
+        let _ = edt_core_submit(inout q, c.packet_ns, c.next_edt_ns);
+        c.packet = c.packet +% 1;
+    }
+    for _ in 0..ACKS {
+        let back = 1 +% next(inout c) % ACK_WINDOW;
+        let acked = if c.packet > back { c.packet -% back } else { 0 };
+        let _ = lease_core_on_ack(inout l, PacketNumberSpace::ApplicationData, acked);
+    }
+    c.packet_ns = c.packet_ns +% next(inout c) % PACKET_STEP_NS;
+    poll_leases(inout l, inout c);
+    poll_queue(inout q, inout c);
+}
+
+fn run(rounds: u64) -> u64 eff [Fail[WheelConfigError]] {
+    let mut w = wheel_core_new(wheel_config(WHEEL_CAPACITY));
+    let mut l = lease_core_new(wheel_config(QUEUE_CAPACITY));
+    let mut q = edt_core_new(wheel_config(QUEUE_CAPACITY), HORIZON_NS);
+    let mut c = Clocks {
+        seed: SEED,
+        wheel_ns: 0,
+        packet_ns: 0,
+        next_edt_ns: 0,
+        packet: 0,
+        fired: 0,
+        expired: 0,
+        released: 0,
+        held_index: 0,
+        held_generation: 0,
+    };
+    for _ in 0..WARMUP_STEPS +% rounds {
+        step_wheel(inout w, inout c);
+        step_packets(inout l, inout q, inout c);
+    }
+    if c.fired == 0 || c.expired == 0 || c.released == 0 {
+        FAILED
+    } else {
+        RAN
+    }
+}
+
+pub fn steady(rounds: u64) -> u64 {
+    handle Fail[WheelConfigError] in {
+        run(rounds)
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}

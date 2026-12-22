@@ -1,11 +1,11 @@
 //! Under `vesper-port`, compile the Vesper library `tcp` (the files of
-//! vesper/, concatenated in the order of [`PARTS`]) into a static library
+//! packages/vesper-warp-tcp/src/, concatenated in the order of [`PARTS`]) into a static library
 //! and check the committed binding (see docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut source = String::new();
     for part in PARTS {
-        let path = format!("vesper/{part}.ves");
+        let path = format!("../../../packages/vesper-warp-tcp/src/{part}.ves");
         println!("cargo:rerun-if-changed={path}");
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         source.push_str(&text);
@@ -66,19 +66,19 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // cc.rs: NewReno halves to a single segment floor.
     (
         "cc",
-        "    cc.ssthresh = max32(cc.cwnd / 2, wrapping_mul(cc.mss, 2));\n    cc.cwnd = cc.ssthresh;",
+        "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss *% 2);\n    cc.cwnd = cc.ssthresh;",
         "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss);\n    cc.cwnd = cc.ssthresh;",
     ),
     // wire.rs: the IPv4 pseudo-header sums protocol 0 instead of 6.
     (
         "wire",
-        "words16_32(dst)), IPPROTO_TCP),",
-        "words16_32(dst)), 0),",
+        "words16_32(dst)) +% IPPROTO_TCP)",
+        "words16_32(dst)) +% 0)",
     ),
     // conn.rs: the duplicate-ACK threshold drops from 3 to 2.
     (
         "conn",
-        "fn dup_thresh() -> u32 {\n    3\n}",
-        "fn dup_thresh() -> u32 {\n    2\n}",
+        "fn dup_thresh() -> u32 { 3 }",
+        "fn dup_thresh() -> u32 { 2 }",
     ),
 ];

@@ -1,0 +1,219 @@
+// The virtio-blk device: the disk, what a flush has made durable, and the
+// request loop over the block rules.
+use @vesper/aether-block::{
+    BLK_CONFIG_BYTES,
+    BLK_F_RO,
+    BLK_MAX_QUEUES,
+    BLK_QUEUE_SIZE,
+    BLK_SECTOR_BYTES,
+    BlkState,
+    BlkStats,
+    blk_activate,
+    blk_config_space,
+    blk_device_features,
+    blk_request,
+    blk_set_queues,
+    blk_state_new,
+    blk_stats,
+};
+use @vesper/aether-transport::{DeviceFault, MmioError, QueueIo, VirtioDevice};
+
+const VIRTIO_ID_BLOCK: u32 = 2;
+// The longest device id a `GET_ID` request answers with.
+pub const DISK_ID_BYTES: u64 = 20;
+pub const DISK_MAX_BYTES: u64 = 268435456;
+const DISK_DEFAULT_QUEUES: u16 = 1;
+
+pub copy enum DiskError {
+    DiskEmpty,
+    DiskNotSectorMultiple,
+    DiskTooLarge,
+    DiskQueueCount,
+}
+
+pub struct BlockDevice {
+    disk: ChunkSeq[u8],
+    // The disk as of the last flush.
+    flushed: ChunkSeq[u8],
+    state: BlkState,
+    queues: u16,
+    // Buffers reused between requests.
+    request: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+}
+
+// A disk of `disk`'s bytes; `id` is cut to `DISK_ID_BYTES`.
+pub fn block_device(
+    sink disk: ChunkSeq[u8],
+    read_only: bool,
+    in id: Slice[u8],
+) -> Result[BlockDevice, DiskError] {
+    let bytes = disk.len();
+    if bytes == 0 {
+        return Result::Err(DiskError::DiskEmpty);
+    }
+    if bytes % BLK_SECTOR_BYTES != 0 {
+        return Result::Err(DiskError::DiskNotSectorMultiple);
+    }
+    if bytes > DISK_MAX_BYTES {
+        return Result::Err(DiskError::DiskTooLarge);
+    }
+    let kept = if id.len() < DISK_ID_BYTES {
+        id.len()
+    } else {
+        DISK_ID_BYTES
+    };
+    let state = blk_state_new(read_only, in id[0..kept], DISK_DEFAULT_QUEUES);
+    let mut flushed: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes);
+    flushed.extend(in disk.as_slice());
+    Result::Ok(
+        BlockDevice {
+            disk,
+            flushed,
+            state,
+            queues: DISK_DEFAULT_QUEUES,
+            request: ChunkSeq::new[u8](),
+            response: ChunkSeq::new[u8](),
+        },
+    )
+}
+
+pub fn block_set_queues(
+    inout d.{queues, state.queues}: BlockDevice,
+    queues: u16,
+) -> Result[(), DiskError] {
+    if queues == 0 || queues > BLK_MAX_QUEUES {
+        return Result::Err(DiskError::DiskQueueCount);
+    }
+    blk_set_queues(inout d.state, queues);
+    d.queues = queues;
+    Result::Ok(())
+}
+
+pub fn block_queues(in d: BlockDevice) -> u16 {
+    d.queues
+}
+
+pub fn block_capacity_sectors(in d: BlockDevice) -> u64 {
+    d.disk.len() / BLK_SECTOR_BYTES
+}
+
+pub fn block_stats(in d: BlockDevice) -> BlkStats {
+    blk_stats(in d.state)
+}
+
+// Copies the disk from byte `from` into `into`; false, with nothing copied,
+// when `into` reaches past the end.
+pub fn block_copy_disk(in d: BlockDevice, from: u64, inout into: Slice[u8]) -> bool {
+    copy_out(in d.disk.as_slice(), from, inout into)
+}
+
+// The same for the bytes a flush has made durable.
+pub fn block_copy_durable(in d: BlockDevice, from: u64, inout into: Slice[u8]) -> bool {
+    copy_out(in d.flushed.as_slice(), from, inout into)
+}
+
+fn copy_out(in bytes: Slice[u8], from: u64, inout into: Slice[u8]) -> bool {
+    let have = bytes.len();
+    if from > have || into.len() > have -% from {
+        return false;
+    }
+    into.try_copy_from(0, in bytes[from..from +% into.len()])
+}
+
+fn read_only(in state: BlkState) -> bool {
+    (blk_device_features(in state) & BLK_F_RO) != 0
+}
+
+impl VirtioDevice for BlockDevice {
+    fn device_type(in self) -> u32 {
+        VIRTIO_ID_BLOCK
+    }
+
+    fn device_features(in self) -> u64 {
+        blk_device_features(in self.state)
+    }
+
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]) {
+        for _queue in 0..widen_u64(self.queues) {
+            sizes.push(BLK_QUEUE_SIZE);
+        }
+    }
+
+    fn config_len(in self) -> u64 {
+        BLK_CONFIG_BYTES
+    }
+
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]) {
+        let mut config: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        config.resize(BLK_CONFIG_BYTES, 0);
+        let _ = blk_config_space(
+            self.disk.len(),
+            read_only(in self.state),
+            self.queues,
+            inout config[0..BLK_CONFIG_BYTES],
+        );
+        let _ = copy_out(in config.as_slice(), offset, inout bytes);
+    }
+
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError] {
+        Result::Err(MmioError::MmioConfigReadOnly)
+    }
+
+    fn activate(inout self, features: u64) {
+        blk_activate(inout self.state, features);
+    }
+
+    fn reset(inout self) {
+        blk_activate(inout self.state, 0);
+    }
+
+    fn take_config_change(inout self) -> bool {
+        false
+    }
+
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        if queue >= self.queues {
+            return Result::Err(DeviceFault::DeviceProtocol);
+        }
+        loop {
+            let chain = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            let writable = chain.writable_len();
+            let readable = chain.readable_len();
+            self.request.resize(readable, 0);
+            let _ = chain.read_readable(0, inout self.request[0..readable]);
+            if self.response.len() < writable {
+                self.response.resize(writable, 0);
+            }
+            let disk_bytes = self.disk.len();
+            let written = blk_request(
+                inout self.state,
+                inout self.disk[0..disk_bytes],
+                inout self.flushed[0..disk_bytes],
+                queue,
+                in self.request[0..readable],
+                writable,
+                inout self.response[0..writable],
+            );
+            // A request without room for its status byte is refused.
+            if writable == 0 || written != writable {
+                io.unpop(sink chain);
+                return Result::Err(DeviceFault::DeviceProtocol);
+            }
+            match io.complete(in table, inout memory, sink chain, in self.response[0..writable]) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+        }
+        Result::Ok(())
+    }
+}

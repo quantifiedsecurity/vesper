@@ -772,11 +772,23 @@ plans for Rust callers.
 
 The Rust KVM oracle uses `kvm-ioctls` and `kvm-bindings`. The Cargo
 feature still includes both dependencies pending separate cleanup.
-Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
+The crate serves Linux AArch64 userfaultfd and its Windows WHPX backend in
+Rust. For Vesper callers, this package's userfaultfd calls use the system call
+number of the running architecture, x86-64 or AArch64, and
+`@vesper/aether-whpx` covers Windows.
 The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
-targets. On Linux x86-64 the Vesper path also gathers OS entropy and mixes
-both sources; other platforms use Rust for that step. Fork and CAS
-orchestration, VMM thread setup and seccomp installation involve Rust.
+targets. The `@vesper/aether-entropy` packages gather OS entropy and mix both
+sources for x86-64 and AArch64; the crate's clone entropy uses Vesper on
+Linux x86-64 and Rust elsewhere. Fork and CAS
+orchestration, VMM thread setup and seccomp installation involve Rust in the
+crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
+runs work on a thread under it for Vesper callers.
+`@vesper/aether-lazy` serves a region whose pages are produced on demand:
+it forks a process that runs `serve_missing` against the caller's source.
+`@vesper/aether-mapped` seals a snapshot into a memfd and maps it into each
+clone, whose pages are served in place with `serve_minor`.
+`@vesper/aether-whpx` runs the port-write guest on the Windows Hypervisor
+Platform.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the

@@ -1,0 +1,1295 @@
+// The snapshot map, the CAS page source and the hot-set bundles of
+// `@vesper/aether-cas` over a store in a scratch directory. The exit status is
+// the number of the first check that does not hold, or 0.
+use @vesper/aether-cas::{
+    HotSets,
+    HotStoreError,
+    ID_BYTES,
+    PAGE_BYTES,
+    PageSourceAction,
+    PersistedHotSets,
+    RestoreError,
+    SnapshotInput,
+    SnapshotMap,
+    default_limits,
+    hot_sets,
+    load_hot_sets,
+    persist_hot_sets,
+    snapshot_blob_of,
+    snapshot_input,
+    snapshot_manifest,
+    snapshot_map,
+};
+use @vesper-std/fs::sys::{
+    os_close,
+    os_create_dir_mode,
+    os_create_private,
+    os_remove_dir,
+    os_remove_file,
+    os_set_permissions,
+    os_write,
+};
+use @vesper/aether-artifact::ArtifactError;
+use @vesper/aether-hotset::{MAX_HOT_PAGES, hotset_encode};
+use @vesper/aether-snapshot::{
+    BundleFault,
+    SnapshotBlob,
+    SnapshotFault,
+    SnapshotLimits,
+    SnapshotPage,
+};
+use @vesper/cas-store::{is_ok, store_contains, store_open, store_put_blob, store_put_tree};
+use @vesper/cas-store::store::object_path;
+use @vesper/cas-store::tree::tree_encode_into;
+
+const ARTIFACT: u8 = 3;
+const SOURCE: u8 = 1;
+const BLOB: u8 = 1;
+const TREE: u8 = 2;
+const FILE_ENTRY: u8 = 1;
+const TREE_ENTRY: u8 = 3;
+const DIGEST_AT: u64 = 2;
+const DIR_MODE: u32 = 493;
+const READ_ONLY_MODE: u32 = 292;
+const WRITABLE_MODE: u32 = 420;
+const NO_ENTRY: u32 = 2;
+const MIB_2: u64 = 0x200000;
+const HOST_A: u64 = 0x70000000;
+const HOST_B: u64 = 0x90000000;
+const SECOND_SLOT_AT: u64 = 0x100000;
+const SPARSE_PAGES: u64 = 1025;
+const BYTE_SLASH: u8 = 47;
+const BYTE_DASH: u8 = 45;
+const BYTE_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const ROOT_PREFIX: Str = "/tmp/aether-cas-test-";
+
+fn check(inout failed: u64, holds: bool, code: u64) {
+    if !holds && failed == 0 {
+        failed = code;
+    }
+}
+
+fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, value);
+    bytes
+}
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in value.as_bytes());
+    bytes
+}
+
+fn every(in bytes: Slice[u8], value: u8) -> bool {
+    let mut all = true;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != Option::Some(value) {
+            all = false;
+        }
+    }
+    all
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut equal = true;
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        bytes.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// A fresh store: `/tmp/aether-cas-test-<pid>-<n>`.
+fn scratch(n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let mut path = text(in ROOT_PREFIX);
+    push_decimal(inout path, widen_u64(wrapping_u32(StdFs::getpid())));
+    path.push(BYTE_DASH);
+    push_decimal(inout path, n);
+    let mut err: u64 = 0;
+    let _ = os_remove_dir(in path.as_slice(), true, inout err);
+    err = 0;
+    let _ = os_create_dir_mode(in path.as_slice(), DIR_MODE, inout err);
+    let opened = store_open(in path.as_slice(), false);
+    let mut root = ChunkSeq::new[u8]();
+    if is_ok(in opened.as_slice()) {
+        root.extend(in opened[0..opened.len() -% 1]);
+    }
+    root
+}
+
+fn remove_tree(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let _ = os_remove_dir(in path, true, inout err);
+}
+
+fn id_of(domain: u8, kind: u8, digest_byte: u8) -> ChunkSeq[u8] {
+    let mut id = filled(ID_BYTES, digest_byte);
+    let _ = id.try_set(0, domain);
+    let _ = id.try_set(1, kind);
+    id
+}
+
+// Stores `bytes` as an artifact blob and answers its id.
+fn put(in root: Slice[u8], in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let reply = store_put_blob(in root, false, ARTIFACT, in bytes);
+    let mut id = ChunkSeq::new[u8]();
+    if is_ok(in reply.as_slice()) {
+        id.extend(in reply[0..(ID_BYTES)]);
+    }
+    id
+}
+
+fn blob_of(in id: Slice[u8], length: u64, offset: u64) -> SnapshotBlob {
+    match snapshot_blob_of(in id, length, offset) {
+        Option::Some(blob) => blob,
+        Option::None => SnapshotBlob {
+            artifact_blob: false,
+            length: 0,
+            offset: 0,
+            digest0: 0,
+            digest1: 0,
+            digest2: 0,
+            digest3: 0,
+        },
+    }
+}
+
+fn one(page: SnapshotPage) -> ChunkSeq[SnapshotPage] {
+    let mut pages = ChunkSeq::new[SnapshotPage]();
+    pages.push(page);
+    pages
+}
+
+fn zeros_pages(count: u64) -> ChunkSeq[SnapshotPage] {
+    let mut pages = ChunkSeq::new[SnapshotPage]();
+    for _ in 0..count {
+        pages.push(SnapshotPage::Zero);
+    }
+    pages
+}
+
+fn private(
+    inout input: SnapshotInput,
+    vm: u64,
+    slot: u32,
+    guest: u64,
+    host: u64,
+    in pages: Slice[SnapshotPage],
+) {
+    input.add_slot(vm, slot, guest, host, pages.len() *% PAGE_BYTES, Option::None, in pages);
+}
+
+fn shared(inout input: SnapshotInput, vm: u64, host: u64, blob: SnapshotBlob) {
+    let pages = one(SnapshotPage::ReadOnly(blob));
+    input.add_slot(vm, 0, 0, host, PAGE_BYTES, Option::Some(blob), in pages.as_slice());
+}
+
+fn fault_number(fault: SnapshotFault) -> u64 {
+    match fault {
+        SnapshotFault::Budget => 1,
+        SnapshotFault::EmptyLayout => 2,
+        SnapshotFault::EmptyRange => 3,
+        SnapshotFault::Unaligned => 4,
+        SnapshotFault::Overflow => 5,
+        SnapshotFault::DuplicateSlot => 6,
+        SnapshotFault::GuestOverlap => 7,
+        SnapshotFault::HostOverlap => 8,
+        SnapshotFault::IncompleteMappings => 9,
+        SnapshotFault::InvalidIdentity => 10,
+        SnapshotFault::InvalidPageRange => 11,
+        SnapshotFault::PermissionMismatch => 12,
+        SnapshotFault::UnknownFault => 13,
+    }
+}
+
+// The number of the fault `input` is refused for, or 0 when it is accepted.
+fn refusal(sink input: SnapshotInput, limits: SnapshotLimits) -> u64 {
+    match snapshot_map(sink input, limits) {
+        Result::Ok(_) => 0,
+        Result::Err(fault) => fault_number(fault),
+    }
+}
+
+fn expect_fault(inout failed: u64, sink input: SnapshotInput, fault: SnapshotFault, code: u64) {
+    check(inout failed, refusal(sink input, default_limits()) == fault_number(fault), code);
+}
+
+// Two private one-page slots.
+fn pair(vm: u64, slot: u32, guest: u64, host: u64) -> SnapshotInput {
+    let mut input = snapshot_input();
+    let pages = zeros_pages(1);
+    private(inout input, 1, 0, 0, PAGE_BYTES, in pages.as_slice());
+    private(inout input, vm, slot, guest, host, in pages.as_slice());
+    input
+}
+
+fn alone(guest: u64, host: u64) -> SnapshotInput {
+    let mut input = snapshot_input();
+    let pages = zeros_pages(1);
+    private(inout input, 1, 0, guest, host, in pages.as_slice());
+    input
+}
+
+fn ro(vm: u64, host: u64, blob: SnapshotBlob) -> SnapshotInput {
+    let mut input = snapshot_input();
+    shared(inout input, vm, host, blob);
+    input
+}
+
+fn two_shared(first: SnapshotBlob, second: SnapshotBlob) -> SnapshotInput {
+    let mut input = ro(1, PAGE_BYTES, first);
+    shared(inout input, 2, PAGE_BYTES, second);
+    input
+}
+
+// A shared slot beside a private one at the same host address.
+fn aliased(blob: SnapshotBlob, page: SnapshotPage) -> SnapshotInput {
+    let mut input = ro(1, PAGE_BYTES, blob);
+    let pages = one(page);
+    private(inout input, 2, 0, 0, PAGE_BYTES, in pages.as_slice());
+    input
+}
+
+// A one-page shared slot whose only page is `page`.
+fn wrong_page(blob: SnapshotBlob, page: SnapshotPage) -> SnapshotInput {
+    let mut input = snapshot_input();
+    let pages = one(page);
+    input.add_slot(1, 0, 0, PAGE_BYTES, PAGE_BYTES, Option::Some(blob), in pages.as_slice());
+    input
+}
+
+fn sized(length: u64, pages: u64) -> SnapshotInput {
+    let mut input = snapshot_input();
+    let zeros = zeros_pages(pages);
+    input.add_slot(1, 0, 0, PAGE_BYTES, length, Option::None, in zeros.as_slice());
+    input
+}
+
+fn layouts(inout failed: u64) {
+    let top = 0xffffffffffffffff -% (PAGE_BYTES -% 1);
+    expect_fault(inout failed, alone(top, PAGE_BYTES), SnapshotFault::Overflow, 10);
+    expect_fault(inout failed, alone(0, top), SnapshotFault::Overflow, 11);
+    expect_fault(
+        inout failed,
+        pair(1, 0, PAGE_BYTES, 2 *% PAGE_BYTES),
+        SnapshotFault::DuplicateSlot,
+        12,
+    );
+    expect_fault(inout failed, pair(1, 1, 0, 2 *% PAGE_BYTES), SnapshotFault::GuestOverlap, 13);
+    expect_fault(inout failed, pair(2, 1, 0, PAGE_BYTES), SnapshotFault::HostOverlap, 14);
+    match snapshot_map(pair(2, 1, 0, 2 *% PAGE_BYTES), default_limits()) {
+        Result::Ok(map) => check(inout failed, map.slot_count() == 2, 15),
+        Result::Err(_) => check(inout failed, false, 16),
+    }
+    // Adjacent ranges do not overlap, in either input order.
+    check(
+        inout failed,
+        refusal(pair(1, 1, PAGE_BYTES, 2 *% PAGE_BYTES), default_limits()) == 0,
+        17,
+    );
+    let mut reversed = snapshot_input();
+    let pages = zeros_pages(1);
+    private(inout reversed, 1, 1, PAGE_BYTES, 2 *% PAGE_BYTES, in pages.as_slice());
+    private(inout reversed, 1, 0, 0, PAGE_BYTES, in pages.as_slice());
+    check(inout failed, refusal(sink reversed, default_limits()) == 0, 18);
+
+    let seven = id_of(ARTIFACT, BLOB, 7);
+    let page = blob_of(in seven.as_slice(), PAGE_BYTES, 0);
+    check(inout failed, refusal(two_shared(page, page), default_limits()) == 0, 20);
+    let eight = id_of(ARTIFACT, BLOB, 8);
+    let other = blob_of(in eight.as_slice(), PAGE_BYTES, 0);
+    expect_fault(inout failed, two_shared(page, other), SnapshotFault::HostOverlap, 21);
+    expect_fault(inout failed, aliased(page, SnapshotPage::Zero), SnapshotFault::HostOverlap, 22);
+    expect_fault(
+        inout failed,
+        aliased(page, SnapshotPage::PrivateCow(page)),
+        SnapshotFault::HostOverlap,
+        23,
+    );
+    // Partly overlapping read-only spans are refused too.
+    let nine = id_of(ARTIFACT, BLOB, 9);
+    let wide = blob_of(in nine.as_slice(), 2 *% PAGE_BYTES, 0);
+    let tail = blob_of(in nine.as_slice(), 2 *% PAGE_BYTES, PAGE_BYTES);
+    let mut both = ChunkSeq::new[SnapshotPage]();
+    both.push(SnapshotPage::ReadOnly(wide));
+    both.push(SnapshotPage::ReadOnly(tail));
+    let mut partial = snapshot_input();
+    partial.add_slot(1, 0, 0, PAGE_BYTES, 2 *% PAGE_BYTES, Option::Some(wide), in both.as_slice());
+    shared(inout partial, 2, 2 *% PAGE_BYTES, tail);
+    expect_fault(inout failed, sink partial, SnapshotFault::HostOverlap, 24);
+
+    expect_fault(inout failed, sized(PAGE_BYTES, 0), SnapshotFault::IncompleteMappings, 25);
+    expect_fault(inout failed, sized(PAGE_BYTES, 2), SnapshotFault::IncompleteMappings, 26);
+    expect_fault(
+        inout failed,
+        wrong_page(page, SnapshotPage::Zero),
+        SnapshotFault::PermissionMismatch,
+        27,
+    );
+    expect_fault(
+        inout failed,
+        wrong_page(page, SnapshotPage::PrivateCow(page)),
+        SnapshotFault::PermissionMismatch,
+        28,
+    );
+    let mut stray = snapshot_input();
+    let stray_pages = one(SnapshotPage::ReadOnly(page));
+    private(inout stray, 1, 0, 0, PAGE_BYTES, in stray_pages.as_slice());
+    expect_fault(inout failed, sink stray, SnapshotFault::PermissionMismatch, 29);
+    let behind = blob_of(in seven.as_slice(), 2 *% PAGE_BYTES, PAGE_BYTES);
+    let front = blob_of(in seven.as_slice(), 2 *% PAGE_BYTES, 0);
+    expect_fault(
+        inout failed,
+        wrong_page(behind, SnapshotPage::ReadOnly(front)),
+        SnapshotFault::PermissionMismatch,
+        30,
+    );
+
+    identities(inout failed, in seven.as_slice(), page);
+    budgets(inout failed, in seven.as_slice(), page);
+}
+
+fn identities(inout failed: u64, in seven: Slice[u8], page: SnapshotBlob) {
+    let unaligned = blob_of(in seven, PAGE_BYTES, 1);
+    check(inout failed, refusal(ro(1, PAGE_BYTES, unaligned), default_limits()) != 0, 40);
+    let past = blob_of(in seven, PAGE_BYTES, PAGE_BYTES);
+    check(inout failed, refusal(ro(1, PAGE_BYTES, past), default_limits()) != 0, 41);
+    let ragged = blob_of(in seven, PAGE_BYTES +% 1, 0);
+    check(inout failed, refusal(ro(1, PAGE_BYTES, ragged), default_limits()) != 0, 42);
+    let wrapped = blob_of(in seven, PAGE_BYTES, 0xffffffffffffffff -% (PAGE_BYTES -% 1));
+    check(inout failed, refusal(ro(1, PAGE_BYTES, wrapped), default_limits()) != 0, 43);
+    let source = id_of(SOURCE, BLOB, 7);
+    let from_source = blob_of(in source.as_slice(), PAGE_BYTES, 0);
+    expect_fault(inout failed, ro(1, PAGE_BYTES, from_source), SnapshotFault::InvalidIdentity, 44);
+    let tree = id_of(ARTIFACT, TREE, 7);
+    let from_tree = blob_of(in tree.as_slice(), PAGE_BYTES, 0);
+    expect_fault(inout failed, ro(1, PAGE_BYTES, from_tree), SnapshotFault::InvalidIdentity, 45);
+}
+
+fn budgets(inout failed: u64, in seven: Slice[u8], page: SnapshotBlob) {
+    let budget = fault_number(SnapshotFault::Budget);
+    let mut limits = default_limits();
+    limits.slots = 0;
+    check(inout failed, refusal(sized(2 *% PAGE_BYTES, 2), limits) == budget, 50);
+    limits = default_limits();
+    limits.pages = 1;
+    check(inout failed, refusal(sized(2 *% PAGE_BYTES, 2), limits) == budget, 51);
+    limits = default_limits();
+    limits.guest_bytes = PAGE_BYTES;
+    check(inout failed, refusal(sized(2 *% PAGE_BYTES, 2), limits) == budget, 52);
+    limits = default_limits();
+    limits.blob_bytes = 0xffffffffffffffff;
+    check(inout failed, refusal(sized(2 *% PAGE_BYTES, 2), limits) == budget, 53);
+    limits = default_limits();
+    limits.pair_checks = 0;
+    check(inout failed, refusal(pair(2, 1, 0, 4 *% PAGE_BYTES), limits) == budget, 54);
+    limits = default_limits();
+    limits.blob_bytes = PAGE_BYTES;
+    let wide = blob_of(in seven, 2 *% PAGE_BYTES, 0);
+    check(inout failed, refusal(ro(1, PAGE_BYTES, wide), limits) == budget, 55);
+    expect_fault(inout failed, snapshot_input(), SnapshotFault::EmptyLayout, 56);
+}
+
+fn read_fault(result: Result[PageSourceAction, RestoreError]) -> u64 {
+    match result {
+        Result::Ok(_) => 0,
+        Result::Err(RestoreError::Layout(fault)) => fault_number(fault),
+        Result::Err(RestoreError::Blob(error)) => 100 +% artifact_number(error),
+    }
+}
+
+fn artifact_number(error: ArtifactError) -> u64 {
+    match error {
+        ArtifactError::UnsafeObject => 1,
+        ArtifactError::WrongLength => 2,
+        ArtifactError::CorruptObject => 3,
+        ArtifactError::BadArtifactRange => 4,
+        ArtifactError::UnexpectedEof => 5,
+        ArtifactError::InvalidInput => 6,
+        ArtifactError::Io(code) => {
+            if code == NO_ENTRY { 7 } else { 8 }
+        },
+    }
+}
+
+// What resolving `address` of VM `vm` answers: 0, a layout fault's number, or
+// 100 plus a read error's number.
+fn resolve_fault(
+    in map: SnapshotMap,
+    in root: Slice[u8],
+    vm: u64,
+    address: u64,
+    inout page: Slice[u8],
+) -> u64 eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    match map.resolve(in root, vm, address, inout page) {
+        Result::Ok(_) => 0,
+        Result::Err(RestoreError::Layout(fault)) => fault_number(fault),
+        Result::Err(RestoreError::Blob(error)) => 100 +% artifact_number(error),
+    }
+}
+
+fn holes(inout failed: u64, in root: Slice[u8]) eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    let mut input = snapshot_input();
+    let pages = zeros_pages(1);
+    private(inout input, 1, 0, 0, 4 *% PAGE_BYTES, in pages.as_slice());
+    private(inout input, 1, 1, 2 *% PAGE_BYTES, 6 *% PAGE_BYTES, in pages.as_slice());
+    match snapshot_map(sink input, default_limits()) {
+        Result::Err(_) => check(inout failed, false, 60),
+        Result::Ok(map) => {
+            let unknown = fault_number(SnapshotFault::UnknownFault);
+            let mut page = filled(PAGE_BYTES, 0x5a);
+            check(
+                inout failed,
+                resolve_fault(in map, in root, 2, 0, inout page.as_slice_mut()) == unknown,
+                61,
+            );
+            check(
+                inout failed,
+                resolve_fault(in map, in root, 1, PAGE_BYTES, inout page.as_slice_mut()) == unknown,
+                62,
+            );
+            check(
+                inout failed,
+                resolve_fault(in map, in root, 1, 2 *% PAGE_BYTES -% 1, inout page.as_slice_mut())
+                    == unknown,
+                63,
+            );
+            check(
+                inout failed,
+                resolve_fault(in map, in root, 1, 3 *% PAGE_BYTES, inout page.as_slice_mut())
+                    == unknown,
+                64,
+            );
+            check(
+                inout failed,
+                resolve_fault(in map, in root, 1, 0xffffffffffffffff, inout page.as_slice_mut())
+                    == unknown,
+                65,
+            );
+            check(inout failed, every(in page.as_slice(), 0x5a), 66);
+            match map.resolve(in root, 1, PAGE_BYTES -% 1, inout page.as_slice_mut()) {
+                Result::Ok(found) => {
+                    check(
+                        inout failed,
+                        found.page_gpa == 0 && found.slot_id == 0 && found.vm_id == 1,
+                        67,
+                    );
+                    match found.action {
+                        PageSourceAction::ZeroPage => (),
+                        _ => check(inout failed, false, 68),
+                    }
+                },
+                Result::Err(_) => check(inout failed, false, 69),
+            }
+            check(inout failed, every(in page.as_slice(), 0), 70);
+        },
+    }
+}
+
+// The two-page blob the page reads use: 3s, then 7s.
+fn two_pages() -> ChunkSeq[u8] {
+    let mut bytes = filled(PAGE_BYTES, 3);
+    let sevens = filled(PAGE_BYTES, 7);
+    bytes.extend(in sevens.as_slice());
+    bytes
+}
+
+fn write_new(in path: Slice[u8], in data: Slice[u8], mode: u32) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let _ = os_remove_file(in path, inout err);
+    err = 0;
+    let fd = os_create_private(in path, inout err);
+    if fd < 0 {
+        return false;
+    }
+    let wrote = os_write(fd, in data, inout err) == 0;
+    os_close(fd);
+    wrote && os_set_permissions(in path, mode, inout err) == 0
+}
+
+fn read_only_pages(inout failed: u64, in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[ArtifactFile], Ffi[CasHost]] {
+    let bytes = two_pages();
+    let id = put(in root, in bytes.as_slice());
+    let last = blob_of(in id.as_slice(), 2 *% PAGE_BYTES, PAGE_BYTES);
+    let first = blob_of(in id.as_slice(), 2 *% PAGE_BYTES, 0);
+    let mut input = ro(1, PAGE_BYTES, last);
+    let mut sparse = zeros_pages(SPARSE_PAGES);
+    let positions: [u64; 8] = [0, 1, 255, 256, 257, 512, 767, 1024];
+    for i in positions {
+        let blob = if i % 2 == 0 { first } else { last };
+        let _ = sparse.try_set(i, SnapshotPage::PrivateCow(blob));
+    }
+    private(inout input, 2, 0, 0, 16 *% PAGE_BYTES, in sparse.as_slice());
+    match snapshot_map(sink input, default_limits()) {
+        Result::Err(_) => check(inout failed, false, 80),
+        Result::Ok(map) => {
+            resolve_both(inout failed, in root, in map, last);
+            slot_source(inout failed, in root, in map);
+            let path = object_path(in root, in id.as_slice());
+            refused_objects(inout failed, in root, in map, in path.as_slice());
+        },
+    }
+}
+
+fn resolve_both(inout failed: u64, in root: Slice[u8], in map: SnapshotMap, last: SnapshotBlob)
+    eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    let mut page = filled(PAGE_BYTES, 0);
+    match map.resolve(in root, 1, 42, inout page.as_slice_mut()) {
+        Result::Ok(found) => {
+            check(inout failed, found.vm_id == 1 && found.slot_id == 0 && found.page_gpa == 0, 81);
+            match found.action {
+                PageSourceAction::SharedPage(blob) => check(
+                    inout failed,
+                    blob.offset == last.offset && blob.digest0 == last.digest0,
+                    82,
+                ),
+                _ => check(inout failed, false, 83),
+            }
+        },
+        Result::Err(_) => check(inout failed, false, 84),
+    }
+    check(inout failed, every(in page.as_slice(), 7), 85);
+    let mut other = filled(PAGE_BYTES, 0);
+    match map.resolve(in root, 2, PAGE_BYTES -% 1, inout other.as_slice_mut()) {
+        Result::Ok(found) => match found.action {
+            PageSourceAction::PrivatePage(blob) => check(inout failed, blob.offset == 0, 86),
+            _ => check(inout failed, false, 87),
+        },
+        Result::Err(_) => check(inout failed, false, 88),
+    }
+    check(inout failed, every(in other.as_slice(), 3), 89);
+}
+
+fn slot_source(inout failed: u64, in root: Slice[u8], in map: SnapshotMap)
+    eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    let unknown = fault_number(SnapshotFault::UnknownFault);
+    check(inout failed, map.slot_pages(1, 0) == Option::Some(1), 90);
+    check(inout failed, map.slot_pages(2, 0) == Option::Some(SPARSE_PAGES), 91);
+    check(inout failed, map.slot_pages(2, 1) == Option::None, 92);
+    let mut page = filled(PAGE_BYTES, 0);
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 1, 0, 0, inout page.as_slice_mut())) == 0,
+        93,
+    );
+    check(inout failed, every(in page.as_slice(), 7), 94);
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 1, 0, 1, inout page.as_slice_mut())) == unknown,
+        95,
+    );
+    let positions: [u64; 8] = [0, 1, 255, 256, 257, 512, 767, 1024];
+    let mut wrong = false;
+    for index in 0..SPARSE_PAGES {
+        let mut mapped = false;
+        for i in positions {
+            if i == index {
+                mapped = true;
+            }
+        }
+        let expected: u8 = if !mapped {
+            0
+        } else if index % 2 == 0 {
+            3
+        } else {
+            7
+        };
+        match map.fill_slot_page(in root, 2, 0, index, inout page.as_slice_mut()) {
+            Result::Ok(PageSourceAction::ZeroPage) => {
+                if mapped {
+                    wrong = true;
+                }
+            },
+            Result::Ok(PageSourceAction::PrivatePage(_)) => {
+                if !mapped {
+                    wrong = true;
+                }
+            },
+            _ => wrong = true,
+        }
+        if page.try_get(0) != Option::Some(expected)
+            || page.try_get(PAGE_BYTES -% 1) != Option::Some(expected)
+        {
+            wrong = true;
+        }
+    }
+    check(inout failed, !wrong, 96);
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 2, 0, SPARSE_PAGES, inout page.as_slice_mut()))
+            == unknown,
+        97,
+    );
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 2, 0, 0xffffffffffffffff, inout page.as_slice_mut()))
+            == unknown,
+        98,
+    );
+    // A short destination is refused for a zero page too.
+    let mut short = filled(PAGE_BYTES -% 1, 9);
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 2, 0, 2, inout short.as_slice_mut())) == 104
+            && every(in short.as_slice(), 9),
+        99,
+    );
+}
+
+fn linked(in existing: Slice[u8], in name: Slice[u8]) -> bool eff [Ffi[CasHost]] {
+    match CasHost::link(in existing, in name) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+fn symlinked(in target: Slice[u8], in name: Slice[u8]) -> bool eff [Ffi[CasHost]] {
+    match CasHost::symlink(in target, in name) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+fn made_fifo(in path: Slice[u8]) -> bool eff [Ffi[CasHost]] {
+    match CasHost::mkfifo(in path, WRITABLE_MODE) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+// The blob behind the map is replaced with things a page read must refuse.
+fn refused_objects(inout failed: u64, in root: Slice[u8], in map: SnapshotMap, in path: Slice[u8])
+    eff [Ffi[StdFs], Ffi[ArtifactFile], Ffi[Blake3], Ffi[CasHost]] {
+    let mut page = filled(PAGE_BYTES, 0);
+    let good = two_pages();
+    let ones = filled(2 *% PAGE_BYTES, 1);
+    check(inout failed, write_new(in path, in ones.as_slice(), READ_ONLY_MODE), 100);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 103,
+        101,
+    );
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 2, 0, 0, inout page.as_slice_mut())) == 103,
+        102,
+    );
+    check(
+        inout failed,
+        read_fault(map.fill_slot_page(in root, 2, 0, 2, inout page.as_slice_mut())) == 0,
+        103,
+    );
+    let short = filled(PAGE_BYTES, 7);
+    check(inout failed, write_new(in path, in short.as_slice(), READ_ONLY_MODE), 104);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 102,
+        105,
+    );
+    let long = filled(3 *% PAGE_BYTES, 7);
+    check(inout failed, write_new(in path, in long.as_slice(), READ_ONLY_MODE), 106);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 102,
+        107,
+    );
+    check(inout failed, write_new(in path, in good.as_slice(), WRITABLE_MODE), 108);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 101,
+        109,
+    );
+    check(inout failed, write_new(in path, in good.as_slice(), READ_ONLY_MODE), 110);
+    check(inout failed, resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 0, 111);
+    let mut alias = ChunkSeq::new[u8]();
+    alias.extend(in root);
+    let suffix = "/alias";
+    alias.extend(in suffix.as_bytes());
+    check(inout failed, linked(in path, in alias.as_slice()), 112);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 101,
+        113,
+    );
+    let mut err: u64 = 0;
+    let _ = os_remove_file(in path, inout err);
+    check(inout failed, symlinked(in alias.as_slice(), in path), 114);
+    check(inout failed, resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) != 0, 115);
+    err = 0;
+    let _ = os_remove_file(in path, inout err);
+    err = 0;
+    check(inout failed, os_create_dir_mode(in path, DIR_MODE, inout err) == 0, 116);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 101,
+        117,
+    );
+    err = 0;
+    let _ = os_remove_dir(in path, false, inout err);
+    check(inout failed, made_fifo(in path), 118);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 101,
+        119,
+    );
+    err = 0;
+    let _ = os_remove_file(in path, inout err);
+    check(
+        inout failed,
+        resolve_fault(in map, in root, 1, 0, inout page.as_slice_mut()) == 107,
+        120,
+    );
+}
+
+// A two-slot snapshot whose pages live in one four-page blob. `change` alters
+// one page identity or the second slot's guest address.
+fn snapshot(in id: Slice[u8], vm: u64, host: u64, change: u64) -> SnapshotInput {
+    let mut pages = ChunkSeq::new[SnapshotBlob]();
+    for i in 0..4 {
+        pages.push(blob_of(in id, 4 *% PAGE_BYTES, i *% PAGE_BYTES));
+    }
+    let page = SnapshotPage::PrivateCow(blob_of(in id, 4 *% PAGE_BYTES, 0));
+    let mut first = ChunkSeq::new[SnapshotPage]();
+    first.push(page);
+    first.push(
+        if change == 1 {
+            page
+        } else {
+            SnapshotPage::Zero
+        }
+    );
+    first.push(SnapshotPage::PrivateCow(blob_of(in id, 4 *% PAGE_BYTES, PAGE_BYTES)));
+    first.push(SnapshotPage::PrivateCow(blob_of(in id, 4 *% PAGE_BYTES, 2 *% PAGE_BYTES)));
+    let mut second = ChunkSeq::new[SnapshotPage]();
+    second.push(SnapshotPage::PrivateCow(blob_of(in id, 4 *% PAGE_BYTES, 3 *% PAGE_BYTES)));
+    second.push(SnapshotPage::Zero);
+    let mut input = snapshot_input();
+    private(inout input, vm, 0, 0, host, in first.as_slice());
+    let guest = if change == 2 { MIB_2 } else { SECOND_SLOT_AT };
+    private(inout input, vm, 1, guest, host +% SECOND_SLOT_AT, in second.as_slice());
+    input
+}
+
+fn four_pages() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..4 {
+        let page = filled(PAGE_BYTES, wrapping_u8(i +% 1));
+        bytes.extend(in page.as_slice());
+    }
+    bytes
+}
+
+fn words(first: u64, count: u64, step: u64) -> ChunkSeq[u64] {
+    let mut list = ChunkSeq::new[u64]();
+    for i in 0..count {
+        list.push(first +% i *% step);
+    }
+    list
+}
+
+// Slot 0's hot pages are 0, 2 and 3 of 4; slot 1's is 1 of 2.
+fn recorded() -> HotSets {
+    let mut hot = hot_sets();
+    let mut first = ChunkSeq::new[u64]();
+    first.push(0);
+    first.push(2);
+    first.push(3);
+    let second = words(1, 1, 1);
+    let _ = hot.add(0, 4, in first.as_slice());
+    let _ = hot.add(1, 2, in second.as_slice());
+    hot
+}
+
+fn single(slot: u32, count: u64, page: u64) -> HotSets {
+    let mut hot = hot_sets();
+    let pages = words(page, 1, 1);
+    let _ = hot.add(slot, count, in pages.as_slice());
+    hot
+}
+
+fn same_sets(in left: HotSets, in right: HotSets) -> bool {
+    if left.count() != right.count() {
+        return false;
+    }
+    let mut equal = true;
+    for position in 0..left.count() {
+        match (left.set_at(position), right.set_at(position)) {
+            (Option::Some((a, pages_a, hot_a)), Option::Some((b, pages_b, hot_b))) => {
+                if a != b || pages_a != pages_b || hot_a != hot_b {
+                    equal = false;
+                }
+                for index in 0..hot_a {
+                    if left.page_at(position, index) != right.page_at(position, index) {
+                        equal = false;
+                    }
+                }
+            },
+            _ => equal = false,
+        }
+    }
+    equal
+}
+
+fn store_number(error: HotStoreError) -> u64 {
+    match error {
+        HotStoreError::BadSnapshot(_) => 1,
+        HotStoreError::Cas(_) => 2,
+        HotStoreError::BadHotSet(slot, _) => 300 +% widen_u64(slot),
+        HotStoreError::BadEntry(BundleFault::UnexpectedEntry) => 4,
+        HotStoreError::BadEntry(BundleFault::UnknownSlot(slot)) => 500 +% widen_u64(slot),
+        HotStoreError::BadEntry(BundleFault::PageCount(slot)) => 600 +% widen_u64(slot),
+        HotStoreError::BadEntry(BundleFault::Oversized) => 7,
+        HotStoreError::NotABundle => 8,
+        HotStoreError::BadTree => 9,
+        HotStoreError::MissingManifest => 10,
+        HotStoreError::ForeignSnapshot => 11,
+    }
+}
+
+// The bundle id a persist produced, empty on a refusal.
+fn bundle_of(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    match persist_hot_sets(in root, false, in map, in hot) {
+        Result::Ok(persisted) => {
+            let PersistedHotSets { bundle, manifest: _ } = persisted;
+            bundle
+        },
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn persist_refusal(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    match persist_hot_sets(in root, false, in map, in hot) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => store_number(error),
+    }
+}
+
+fn load_refusal(in root: Slice[u8], in bundle: Slice[u8], in map: SnapshotMap) -> u64
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    match load_hot_sets(in root, in bundle, in map) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => store_number(error),
+    }
+}
+
+fn loads(
+    in root: Slice[u8],
+    in bundle: Slice[u8],
+    in map: SnapshotMap,
+    in expected: HotSets,
+) -> bool eff [Ffi[StdFs], Ffi[Blake3]] {
+    match load_hot_sets(in root, in bundle, in map) {
+        Result::Ok(found) => same_sets(in found, in expected),
+        Result::Err(_) => false,
+    }
+}
+
+fn with_map(
+    in id: Slice[u8],
+    vm: u64,
+    host: u64,
+    change: u64,
+) -> Result[SnapshotMap, SnapshotFault] {
+    snapshot_map(snapshot(in id, vm, host, change), default_limits())
+}
+
+fn round_trip(inout failed: u64, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let blob = four_pages();
+    let id = put(in root, in blob.as_slice());
+    match (with_map(in id.as_slice(), 1, HOST_A, 0), with_map(in id.as_slice(), 99, HOST_B, 0)) {
+        (Result::Ok(map), Result::Ok(moved)) => {
+            let hot = recorded();
+            match persist_hot_sets(in root, false, in map, in hot) {
+                Result::Err(_) => check(inout failed, false, 130),
+                Result::Ok(persisted) => {
+                    let PersistedHotSets { bundle, manifest } = persisted;
+                    check(
+                        inout failed,
+                        bundle.try_get(0) == Option::Some(ARTIFACT)
+                            && bundle.try_get(1) == Option::Some(TREE),
+                        131,
+                    );
+                    let held = store_contains(in root, in manifest.as_slice());
+                    check(
+                        inout failed,
+                        is_ok(in held.as_slice()) && held.try_get(0) == Option::Some(1),
+                        132,
+                    );
+                    check(inout failed, loads(in root, in bundle.as_slice(), in map, in hot), 133);
+                    // Another VM at another host address has the same manifest.
+                    check(
+                        inout failed,
+                        loads(in root, in bundle.as_slice(), in moved, in hot),
+                        134,
+                    );
+                    let again = bundle_of(in root, in map, in hot);
+                    check(inout failed, same(in again.as_slice(), in bundle.as_slice()), 135);
+                    let newer = single(0, 4, 1);
+                    let next = bundle_of(in root, in map, in newer);
+                    check(
+                        inout failed,
+                        next.len() == ID_BYTES && !same(in next.as_slice(), in bundle.as_slice()),
+                        136,
+                    );
+                    check(inout failed, loads(in root, in next.as_slice(), in map, in newer), 137);
+                    check(inout failed, loads(in root, in bundle.as_slice(), in map, in hot), 138);
+                    let none = hot_sets();
+                    let empty = bundle_of(in root, in map, in none);
+                    check(inout failed, loads(in root, in empty.as_slice(), in map, in none), 139);
+                    foreign(inout failed, in root, in id.as_slice(), in bundle.as_slice());
+                    check(
+                        inout failed,
+                        load_refusal(in root, in manifest.as_slice(), in map) == 8,
+                        142,
+                    );
+                    check(
+                        inout failed,
+                        persist_refusal(in root, in map, in single(7, 4, 0)) == 507,
+                        143,
+                    );
+                    check(
+                        inout failed,
+                        persist_refusal(in root, in map, in single(1, 4, 0)) == 601,
+                        144,
+                    );
+                    malformed(inout failed, in root, in map);
+                },
+            }
+        },
+        _ => check(inout failed, false, 145),
+    }
+    let mut hot = hot_sets();
+    let pages = words(0, 1, 1);
+    check(inout failed, hot.add(1, 2, in pages.as_slice()), 146);
+    check(inout failed, !hot.add(1, 2, in pages.as_slice()), 147);
+    check(inout failed, !hot.add(0, 2, in pages.as_slice()), 148);
+}
+
+// One page identity, then one guest range, differ.
+fn foreign(inout failed: u64, in root: Slice[u8], in id: Slice[u8], in bundle: Slice[u8])
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    for change in 1..3 {
+        match with_map(in id, 1, HOST_A, change) {
+            Result::Ok(other) => check(
+                inout failed,
+                load_refusal(in root, in bundle, in other) == 11,
+                139 +% change,
+            ),
+            Result::Err(_) => check(inout failed, false, 149),
+        }
+    }
+}
+
+// The entries of a hand-built tree, added in name order.
+struct Entries {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    records: ChunkSeq[u8],
+}
+
+fn entries() -> Entries {
+    Entries {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        records: ChunkSeq::new[u8](),
+    }
+}
+
+impl Entries {
+    fn add(inout self, in name: Str, kind: u8, in id: Slice[u8], size: u64) {
+        self.names.extend(in name.as_bytes());
+        self.ends.push(self.names.len());
+        self.records.push(kind);
+        self.records.extend(in id[(DIGEST_AT)..id.len()]);
+        let at = self.records.len();
+        self.records.resize(at +% 8, 0);
+        let _ = self.records.try_write_u64_le(at, size);
+    }
+
+    fn store(in self, in root: Slice[u8]) -> ChunkSeq[u8]
+        eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+        let order = words(0, self.ends.len(), 1);
+        let encoding = tree_encode_into(
+            in self.names.as_slice(),
+            in self.ends.as_slice(),
+            in self.records.as_slice(),
+            in order.as_slice(),
+        );
+        let reply = store_put_tree(in root, false, ARTIFACT, in encoding.as_slice());
+        let mut id = ChunkSeq::new[u8]();
+        if is_ok(in reply.as_slice()) {
+            id.extend(in reply[0..(ID_BYTES)]);
+        }
+        id
+    }
+}
+
+fn encoded(page_count: u64, page: u64) -> ChunkSeq[u8] {
+    let pages = words(page, 1, 1);
+    let mut bytes = filled(20, 0);
+    let _ = hotset_encode(page_count, in pages.as_slice(), inout bytes.as_slice_mut());
+    bytes
+}
+
+// A bundle of `name` (a blob) and the manifest, `name` sorting first.
+fn one_child(
+    in root: Slice[u8],
+    in name: Str,
+    in child: Slice[u8],
+    size: u64,
+    in manifest: Slice[u8],
+    length: u64,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut tree = entries();
+    tree.add(in name, FILE_ENTRY, in child, size);
+    let entry = "manifest";
+    tree.add(in entry, FILE_ENTRY, in manifest, length);
+    tree.store(in root)
+}
+
+fn malformed(inout failed: u64, in root: Slice[u8], in map: SnapshotMap)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    match snapshot_manifest(in map) {
+        Option::None => check(inout failed, false, 150),
+        Option::Some(bytes) => {
+            let manifest = put(in root, in bytes.as_slice());
+            let length = bytes.len();
+            let empty = entries();
+            let nothing = empty.store(in root);
+            check(inout failed, load_refusal(in root, in nothing.as_slice(), in map) == 10, 151);
+            let set = encoded(4, 0);
+            let child = put(in root, in set.as_slice());
+            let size = set.len();
+            // Names that are not canonical slot ids, sorted around `manifest`.
+            let padded = "hotset-01";
+            let lettered = "hotset-x";
+            let bare = "hotset-";
+            let early = "extra";
+            for name in 0..4 {
+                let tree = if name == 0 {
+                    one_child(
+                        in root,
+                        in padded,
+                        in child.as_slice(),
+                        size,
+                        in manifest.as_slice(),
+                        length,
+                    )
+                } else if name == 1 {
+                    one_child(
+                        in root,
+                        in lettered,
+                        in child.as_slice(),
+                        size,
+                        in manifest.as_slice(),
+                        length,
+                    )
+                } else if name == 2 {
+                    one_child(
+                        in root,
+                        in bare,
+                        in child.as_slice(),
+                        size,
+                        in manifest.as_slice(),
+                        length,
+                    )
+                } else {
+                    one_child(
+                        in root,
+                        in early,
+                        in child.as_slice(),
+                        size,
+                        in manifest.as_slice(),
+                        length,
+                    )
+                };
+                check(
+                    inout failed,
+                    load_refusal(in root, in tree.as_slice(), in map) == 4,
+                    152 +% name,
+                );
+            }
+            let missing = "hotset-5";
+            let stranger = one_child(
+                in root,
+                in missing,
+                in child.as_slice(),
+                size,
+                in manifest.as_slice(),
+                length,
+            );
+            check(inout failed, load_refusal(in root, in stranger.as_slice(), in map) == 505, 156);
+            // Encoded for four pages, and page 3 does not exist in slot 1.
+            let wide = encoded(4, 3);
+            let wide_id = put(in root, in wide.as_slice());
+            let one = "hotset-1";
+            let misfit = one_child(
+                in root,
+                in one,
+                in wide_id.as_slice(),
+                wide.len(),
+                in manifest.as_slice(),
+                length,
+            );
+            check(inout failed, load_refusal(in root, in misfit.as_slice(), in map) == 301, 157);
+            let junk = text(in "not a hot set");
+            let junk_id = put(in root, in junk.as_slice());
+            let zero = "hotset-0";
+            let garbled = one_child(
+                in root,
+                in zero,
+                in junk_id.as_slice(),
+                junk.len(),
+                in manifest.as_slice(),
+                length,
+            );
+            check(inout failed, load_refusal(in root, in garbled.as_slice(), in map) == 300, 158);
+            children(
+                inout failed,
+                in root,
+                in map,
+                in manifest.as_slice(),
+                length,
+                in nothing.as_slice(),
+            );
+        },
+    }
+}
+
+// Entry checks come before any blob is decoded.
+fn children(
+    inout failed: u64,
+    in root: Slice[u8],
+    in map: SnapshotMap,
+    in manifest: Slice[u8],
+    length: u64,
+    in nothing: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let name = "manifest";
+    let mut directory = entries();
+    directory.add(in name, TREE_ENTRY, in nothing, 0);
+    let wrong = directory.store(in root);
+    check(inout failed, load_refusal(in root, in wrong.as_slice(), in map) == 11, 160);
+    // One page more than the largest hot set and its header.
+    let oversize = filled(MAX_HOT_PAGES *% 4 +% PAGE_BYTES, 0);
+    let large = put(in root, in oversize.as_slice());
+    let zero = "hotset-0";
+    let huge = one_child(
+        in root,
+        in zero,
+        in large.as_slice(),
+        oversize.len(),
+        in manifest,
+        length,
+    );
+    check(inout failed, load_refusal(in root, in huge.as_slice(), in map) == 7, 161);
+    let missing = "hotset-5";
+    let stranger = one_child(
+        in root,
+        in missing,
+        in large.as_slice(),
+        oversize.len(),
+        in manifest,
+        length,
+    );
+    check(inout failed, load_refusal(in root, in stranger.as_slice(), in map) == 505, 162);
+    let mut nested = entries();
+    nested.add(in zero, TREE_ENTRY, in nothing, 0);
+    nested.add(in name, FILE_ENTRY, in manifest, length);
+    let tree = nested.store(in root);
+    check(inout failed, load_refusal(in root, in tree.as_slice(), in map) == 4, 163);
+}
+
+// Slot ids whose entry names sort differently from the ids.
+fn name_order(inout failed: u64, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut input = snapshot_input();
+    let pages = zeros_pages(1);
+    for slot in 0..11 {
+        let at = slot *% PAGE_BYTES;
+        private(inout input, 1, wrapping_u32(slot), at, at, in pages.as_slice());
+    }
+    match snapshot_map(sink input, default_limits()) {
+        Result::Err(_) => check(inout failed, false, 170),
+        Result::Ok(map) => {
+            let mut hot = hot_sets();
+            let first = words(0, 1, 1);
+            let _ = hot.add(2, 1, in first.as_slice());
+            let _ = hot.add(10, 1, in first.as_slice());
+            let bundle = bundle_of(in root, in map, in hot);
+            check(inout failed, loads(in root, in bundle.as_slice(), in map, in hot), 171);
+        },
+    }
+}
+
+// The manifest in batches: more pages than one staging page holds.
+fn long_manifest(inout failed: u64) {
+    let seven = id_of(ARTIFACT, BLOB, 7);
+    let page = blob_of(in seven.as_slice(), PAGE_BYTES, 0);
+    let mut pages = ChunkSeq::new[SnapshotPage]();
+    for i in 0..400 {
+        pages.push(
+            if i % 2 == 0 {
+                SnapshotPage::PrivateCow(page)
+            } else {
+                SnapshotPage::Zero
+            }
+        );
+    }
+    let mut input = snapshot_input();
+    private(inout input, 1, 0, 0, 0, in pages.as_slice());
+    match snapshot_map(sink input, default_limits()) {
+        Result::Err(_) => check(inout failed, false, 180),
+        Result::Ok(map) => match snapshot_manifest(in map) {
+            // The magic and slot count (8 bytes), one private slot (25), a tag
+            // per zero page, and per copy-on-write page a tag, the domain and
+            // kind names, the digest, the length and the offset (63).
+            Option::Some(bytes) =>
+                check(inout failed, bytes.len() == 8 +% 25 +% 200 +% 200 *% 63, 181),
+            Option::None => check(inout failed, false, 182),
+        },
+    }
+}
+
+fn main() -> i64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[ArtifactFile], Ffi[CasHost]] {
+    let mut failed: u64 = 0;
+    layouts(inout failed);
+    long_manifest(inout failed);
+    let reads = scratch(1);
+    check(inout failed, reads.len() > 0, 1);
+    holes(inout failed, in reads.as_slice());
+    read_only_pages(inout failed, in reads.as_slice());
+    remove_tree(in reads.as_slice());
+    let bundles = scratch(2);
+    check(inout failed, bundles.len() > 0, 2);
+    round_trip(inout failed, in bundles.as_slice());
+    name_order(inout failed, in bundles.as_slice());
+    remove_tree(in bundles.as_slice());
+    widen_i64(wrapping_u32(failed))
+}

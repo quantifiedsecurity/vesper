@@ -3,14 +3,24 @@
 On Linux x86-64, snapshot maps read CAS pages through
 `@vesper/aether-artifact` by default. Rust supplies the raw Unix path,
 validated length, page offset, blob budget and 32-byte artifact digest.
-It owns the output buffer. Other platforms retain the Rust reader.
+It owns the output buffer. Other platforms retain the Rust reader in the
+crate. For Vesper callers, the package reads on Linux, macOS and Windows, with
+the host calls in
+[`@vesper/aether-artifact-host`](../artifact-host/Loom.toml).
 
-`read_artifact_page` opens the final path component with `O_NOFOLLOW`,
+On Linux and macOS, `read_artifact_page` opens the final path component with
+`O_NOFOLLOW`,
 `O_NONBLOCK` and `O_CLOEXEC`. It checks the same descriptor before and
 after reading. Both checks require a regular file with exactly one link,
-no write permission bits and the declared length. The Linux x86-64
-descriptor includes the native `st_nlink` field, which the portable
+no write permission bits and the declared length. The host package reads the
+link count from the target's `struct stat`, which the portable
 `@vesper-std/fs` file identity omits.
+
+On Windows it opens a reparse point as itself with a share mode that admits no
+writer, and requires a file with exactly one link, the read-only attribute and
+the declared length.
+[`tests/executable/aether-artifact`](../../../../tests/executable/aether-artifact/src/main.ves)
+checks these refusals on each host.
 
 The reader checks for premature EOF and one extra byte. It hashes the
 entire owned buffer with the artifact-blob domain of

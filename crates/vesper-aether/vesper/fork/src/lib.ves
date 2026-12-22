@@ -32,8 +32,6 @@ use @vesper/aether-core::fork::{
     ForkFault,
 };
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes};
-use @vesper/aether-entropy::gather_entropy;
-use @vesper/aether-rng::rng_instruction;
 
 pub const PAGE_BYTES: u64 = 4096;
 // Hard ceiling on snapshot pages (4 GiB of 4 KiB pages).
@@ -58,9 +56,6 @@ const FIRST_EPOCH: u64 = 1;
 const ADDRESS_LIMIT: u64 = 0xffffffffffffffff;
 // The page table word of a zero page in an image's identity.
 const ZERO_PAGE_WORD: u64 = 0xffffffffffffffff;
-// The instruction codes of `rng_instruction`.
-const RNG_RDRAND: u64 = 1;
-const RNG_RNDR: u64 = 2;
 
 pub copy enum CloneError {
     NoPages,
@@ -78,7 +73,7 @@ pub copy enum CloneError {
 fn fault_error(fault: ForkFault) -> CloneError {
     match fault {
         ForkFault::EmptyImage => CloneError::NoPages,
-        ForkFault::Budget => CloneError::OverBudget,
+        ForkFault::ForkBudget => CloneError::OverBudget,
         ForkFault::InvalidLayout => CloneError::BadLayout,
         ForkFault::TicketMismatch => CloneError::WrongTicket,
         ForkFault::AlreadyReseeded => CloneError::ReseedTwice,
@@ -149,32 +144,25 @@ pub linear struct CloneEntropy {
     sources: EntropySources,
 }
 
-fn hardware_rng(have: bool) -> Option[HardwareRng] eff [Ffi[StdCpu]] {
-    if !have {
+// `ENTROPY_BYTES` the target's `@vesper/aether-entropy` gathered, with the
+// sources it says contributed. `None` for any other length or when neither
+// source did.
+pub fn gathered_clone_entropy(
+    in bytes: Slice[u8],
+    hardware: Option[HardwareRng],
+    os: bool,
+) -> Option[CloneEntropy] {
+    let has_hardware = match hardware {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    if bytes.len() != ENTROPY_BYTES || (!has_hardware && !os) {
         return Option::None;
     }
-    let code = rng_instruction();
-    if code == RNG_RDRAND {
-        Option::Some(HardwareRng::Rdrand)
-    } else if code == RNG_RNDR {
-        Option::Some(HardwareRng::Rndr)
-    } else {
-        Option::None
-    }
-}
-
-// Mixes the hardware generator and the operating system's generator. `None`
-// only when both are unavailable.
-pub fn gather_clone_entropy() -> Option[CloneEntropy] eff [Ffi[StdCpu], Ffi[StdFs]] {
-    let mut bytes = zeros(ENTROPY_BYTES);
-    match gather_entropy(inout bytes.as_slice_mut()) {
-        Option::Some((have_hardware, os)) => {
-            let hardware = hardware_rng(have_hardware);
-            let sources = EntropySources { hardware: hardware, os: os, supplied: false };
-            Option::Some(CloneEntropy { bytes: bytes, sources: sources })
-        },
-        Option::None => Option::None,
-    }
+    let mut copy = ChunkSeq::with_capacity[u8](ENTROPY_BYTES);
+    copy.extend(in bytes);
+    let sources = EntropySources { hardware: hardware, os: os, supplied: false };
+    Option::Some(CloneEntropy { bytes: copy, sources: sources })
 }
 
 // Fixed bytes, for deterministic tests. The sources say `supplied`.
@@ -591,7 +579,7 @@ pub copy enum PageFill {
     // Map a zero page. The output is untouched.
     Zero,
     // Copy the output.
-    Copied,
+    Filled,
 }
 
 impl ForkClone {
@@ -782,7 +770,7 @@ impl ForkClone {
             return Result::Ok(PageFill::Zero);
         }
         match self.load_page(in image, index, inout page) {
-            Result::Ok(_) => Result::Ok(PageFill::Copied),
+            Result::Ok(_) => Result::Ok(PageFill::Filled),
             Result::Err(error) => Result::Err(error),
         }
     }

@@ -10,7 +10,7 @@ pub enum ArtifactError {
     UnsafeObject,
     WrongLength,
     CorruptObject,
-    InvalidPageRange,
+    BadArtifactRange,
     UnexpectedEof,
     InvalidInput,
     Io(u32),
@@ -29,7 +29,7 @@ impl Abi for ArtifactError {
             ArtifactError::CorruptObject => {
                 out[0] = 2;
             }
-            ArtifactError::InvalidPageRange => {
+            ArtifactError::BadArtifactRange => {
                 out[0] = 3;
             }
             ArtifactError::UnexpectedEof => {
@@ -49,7 +49,7 @@ impl Abi for ArtifactError {
             0 => ArtifactError::UnsafeObject,
             1 => ArtifactError::WrongLength,
             2 => ArtifactError::CorruptObject,
-            3 => ArtifactError::InvalidPageRange,
+            3 => ArtifactError::BadArtifactRange,
             4 => ArtifactError::UnexpectedEof,
             5 => ArtifactError::InvalidInput,
             6 => ArtifactError::Io(Abi::get(&words[1..])),

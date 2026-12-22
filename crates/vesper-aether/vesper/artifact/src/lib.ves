@@ -1,5 +1,13 @@
 // Load a single page from a content-addressed artifact blob. Verify the
-// entire bounded allocation before copying any of it to the caller.
+// entire bounded allocation before copying any of it to the caller. Linux,
+// macOS and Windows; `@vesper/aether-artifact-host` holds the host calls.
+use @vesper/aether-artifact-host::{
+    ArtifactOpen,
+    close_object,
+    object_facts,
+    open_object,
+    read_object,
+};
 use @vesper/loom-cas-codec::id::object_hash;
 
 const PAGE_BYTES: u64 = 4096;
@@ -8,72 +16,36 @@ const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 const ID_BYTES: u64 = 32;
 const ARTIFACT_DOMAIN: u8 = 3;
 const BLOB_KIND: u8 = 1;
-const MODE_MASK: u32 = 0o170000;
-const REGULAR: u32 = 0o100000;
-const WRITE_BITS: u32 = 0o222;
-const O_CLOEXEC: i32 = 0o2000000;
-const O_NOFOLLOW: i32 = 0o400000;
-const O_NONBLOCK: i32 = 0o4000;
-const EINTR: u32 = 4;
-
 pub copy enum ArtifactError {
     UnsafeObject,
     WrongLength,
     CorruptObject,
-    InvalidPageRange,
+    BadArtifactRange,
     UnexpectedEof,
     InvalidInput,
     Io(u32),
 }
 
-fn open_artifact(in path: Slice[u8]) -> Result[i32, ArtifactError] eff [Ffi[ArtifactFile]] {
-    let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-    loop {
-        let (fd, code) = match ArtifactFile::open(in path, flags, 0) {
-            Result::Ok(pair) => pair,
-            Result::Err(_) => return Result::Err(ArtifactError::InvalidInput),
-        };
-        if fd >= 0 {
-            return Result::Ok(fd);
-        }
-        if code != EINTR {
-            return Result::Err(ArtifactError::Io(code));
-        }
+fn open_artifact(in path: Slice[u8]) -> Result[u64, ArtifactError] eff [Ffi[ArtifactFile]] {
+    match open_object(in path) {
+        ArtifactOpen::ArtifactOpened(handle) => Result::Ok(handle),
+        ArtifactOpen::ArtifactOpenFailed(code) => Result::Err(ArtifactError::Io(code)),
+        ArtifactOpen::ArtifactBadPath => Result::Err(ArtifactError::InvalidInput),
     }
 }
 
-fn check_metadata(fd: i32, length: u64, final_check: bool) -> Result[(), ArtifactError]
+// The object is a regular file of `length` bytes that has one name and that
+// nobody may write. `final_check` is the check after the read.
+fn check_facts(handle: u64, length: u64, final_check: bool) -> Result[(), ArtifactError]
     eff [Ffi[ArtifactFile]] {
-    let mut meta = ArtifactMetadata {
-        dev: 0,
-        ino: 0,
-        nlink: 0,
-        mode: 0,
-        uid: 0,
-        gid: 0,
-        pad: 0,
-        rdev: 0,
-        size: 0,
-        blksize: 0,
-        blocks: 0,
-        atime: 0,
-        atime_ns: 0,
-        mtime: 0,
-        mtime_ns: 0,
-        ctime: 0,
-        ctime_ns: 0,
-        reserved0: 0,
-        reserved1: 0,
-        reserved2: 0,
+    let facts = match object_facts(handle) {
+        Result::Ok(facts) => facts,
+        Result::Err(code) => return Result::Err(ArtifactError::Io(code)),
     };
-    let (rv, err) = ArtifactFile::fstat(fd, inout meta);
-    if rv < 0 {
-        return Result::Err(ArtifactError::Io(err));
-    }
-    if meta.nlink != 1 || (meta.mode & MODE_MASK) != REGULAR || (meta.mode & WRITE_BITS) != 0 {
+    if facts.links != 1 || !facts.regular || facts.writable {
         return Result::Err(ArtifactError::UnsafeObject);
     }
-    if meta.size != length {
+    if facts.size != length {
         if final_check {
             return Result::Err(ArtifactError::UnsafeObject);
         }
@@ -96,13 +68,13 @@ fn matches_id(in bytes: Slice[u8], in id: Slice[u8]) -> bool eff [Ffi[Blake3]] {
 }
 
 fn read_open(
-    fd: i32,
+    handle: u64,
     length: u64,
     offset: u64,
     in id: Slice[u8],
     inout page: Slice[u8],
 ) -> Result[(), ArtifactError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
-    match check_metadata(fd, length, false) {
+    match check_facts(handle, length, false) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => (),
     }
@@ -112,20 +84,17 @@ fn read_open(
     bytes.resize(capacity, 0);
     let mut at: u64 = 0;
     loop {
-        let (n, err) = ArtifactFile::read(fd, inout bytes[at..capacity]);
-        if n < 0 {
-            if err == EINTR {
-                continue;
-            }
-            return Result::Err(ArtifactError::Io(err));
-        }
+        let n = match read_object(handle, inout bytes[at..capacity]) {
+            Result::Ok(n) => n,
+            Result::Err(code) => return Result::Err(ArtifactError::Io(code)),
+        };
         if n == 0 {
             if at < length {
                 return Result::Err(ArtifactError::UnexpectedEof);
             }
             break;
         }
-        at = at +% wrapping_u64(n);
+        at = at +% n;
         if at > length {
             return Result::Err(ArtifactError::WrongLength);
         }
@@ -134,13 +103,13 @@ fn read_open(
     if !matches_id(in bytes.as_slice(), in id) {
         return Result::Err(ArtifactError::CorruptObject);
     }
-    match check_metadata(fd, length, true) {
+    match check_facts(handle, length, true) {
         Result::Err(error) => return Result::Err(error),
         Result::Ok(_) => (),
     }
     let end = offset +% PAGE_BYTES;
     if !page.try_copy_from(0, in bytes[offset..end]) {
-        return Result::Err(ArtifactError::InvalidPageRange);
+        return Result::Err(ArtifactError::BadArtifactRange);
     }
     Result::Ok(())
 }
@@ -164,13 +133,13 @@ pub fn read_artifact_page(
         || page.len() != PAGE_BYTES
         || id.len() != ID_BYTES
     {
-        return Result::Err(ArtifactError::InvalidPageRange);
+        return Result::Err(ArtifactError::BadArtifactRange);
     }
-    let fd = match open_artifact(in path) {
-        Result::Ok(fd) => fd,
+    let handle = match open_artifact(in path) {
+        Result::Ok(handle) => handle,
         Result::Err(error) => return Result::Err(error),
     };
-    let result = read_open(fd, length, offset, in id, inout page);
-    let _ = ArtifactFile::close(fd);
+    let result = read_open(handle, length, offset, in id, inout page);
+    close_object(handle);
     result
 }

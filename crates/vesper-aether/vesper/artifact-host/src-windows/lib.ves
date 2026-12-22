@@ -1,0 +1,103 @@
+// The `kernel32` calls of a verified page read (Windows).
+use @vesper-std/fs::{IoError, wide_path};
+
+// What the open file is.
+pub copy struct ArtifactFacts {
+    // Neither a directory nor a reparse point.
+    pub regular: bool,
+    // The read-only attribute is clear.
+    pub writable: bool,
+    // The names the file has.
+    pub links: u64,
+    pub size: u64,
+}
+
+pub copy enum ArtifactOpen {
+    ArtifactOpened(u64),
+    // The system's error number.
+    ArtifactOpenFailed(u32),
+    // The path cannot name a file.
+    ArtifactBadPath,
+}
+
+const HIGH_WORD_SHIFT: u32 = 32;
+
+fn open_wide(in path: Slice[u16]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
+    match ArtifactFile::CreateFileW(
+        in path,
+        ArtifactFile::GENERIC_READ,
+        ArtifactFile::FILE_SHARE_READ,
+        0,
+        ArtifactFile::OPEN_EXISTING,
+        ArtifactFile::FILE_FLAG_OPEN_REPARSE_POINT,
+        0,
+    ) {
+        Result::Ok((handle, code)) => {
+            if handle == ArtifactFile::INVALID_HANDLE_VALUE {
+                ArtifactOpen::ArtifactOpenFailed(code)
+            } else {
+                ArtifactOpen::ArtifactOpened(handle)
+            }
+        }
+        Result::Err(_) => ArtifactOpen::ArtifactBadPath,
+    }
+}
+
+// Opens `path` for reading, excluding writers; a reparse point opens as
+// itself.
+pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
+    handle Fail[IoError] in {
+        let wide = wide_path(in path);
+        open_wide(in wide.as_slice())
+    } with {
+        return opened => opened,
+        raise(_error, _) => ArtifactOpen::ArtifactBadPath,
+    }
+}
+
+pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
+    let mut info = HandleInfo {
+        attributes: 0,
+        created_low: 0,
+        created_high: 0,
+        accessed_low: 0,
+        accessed_high: 0,
+        written_low: 0,
+        written_high: 0,
+        volume: 0,
+        size_high: 0,
+        size_low: 0,
+        links: 0,
+        index_high: 0,
+        index_low: 0,
+    };
+    let (status, code) = ArtifactFile::GetFileInformationByHandle(handle, inout info);
+    if status == 0 {
+        return Result::Err(code);
+    }
+    let special = ArtifactFile::FILE_ATTRIBUTE_DIRECTORY
+        | ArtifactFile::FILE_ATTRIBUTE_REPARSE_POINT;
+    Result::Ok(
+        ArtifactFacts {
+            regular: (info.attributes & special) == 0,
+            writable: (info.attributes & ArtifactFile::FILE_ATTRIBUTE_READONLY) == 0,
+            links: widen_u64(info.links),
+            size: wrapping_shl_u64(widen_u64(info.size_high), HIGH_WORD_SHIFT)
+                | widen_u64(info.size_low),
+        },
+    )
+}
+
+// One read into `buf`: the bytes read, 0 at the end of the file.
+pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
+    let mut read: u32 = 0;
+    let (status, code) = ArtifactFile::ReadFile(handle, inout buf, inout read, 0);
+    if status == 0 {
+        return Result::Err(code);
+    }
+    Result::Ok(widen_u64(read))
+}
+
+pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
+    let _ = ArtifactFile::CloseHandle(handle);
+}

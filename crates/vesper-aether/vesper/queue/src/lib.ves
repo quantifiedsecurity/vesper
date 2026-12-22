@@ -1,0 +1,1087 @@
+// The virtqueue engine behind the MMIO transport: split (virtio-v1.2 §2.7)
+// and packed (§2.8) rings over guest memory, with the ring features of §6:
+// indirect descriptors (`VIRTIO_F_INDIRECT_DESC`, §2.7.5.3 / §2.8.19),
+// used-buffer notification suppression with and without
+// `VIRTIO_F_EVENT_IDX` (§2.7.7, §2.7.10, §2.8.10), in-order batched
+// completion (`VIRTIO_F_IN_ORDER`, §2.7.9 / §2.8.20) and the bounded capture
+// that `VIRTIO_F_NOTIFICATION_DATA` (§2.9) permits.
+//
+// Guest memory is a region table of `(gpa, offset, len)` triples
+// (`guest_mem_plan`) over one byte slice.
+//
+// Every descriptor, available-ring entry and indirect table is read from
+// guest memory exactly once, and the device-readable bytes of a chain are
+// copied out once at capture, so a racing guest cannot change a chain
+// between validation and use. Nothing is committed to the queue state until
+// the whole chain has been validated. Chains complete in the order they
+// were captured.
+//
+// Policy beyond the specification: zero-length buffers are rejected; an
+// indirect descriptor must be the only descriptor of its chain; packed
+// buffer ids must be below the queue size. With `IN_ORDER`, completions are
+// batched into one used entry only while every earlier buffer of the batch
+// was written to its full device-writable length, because a driver infers
+// the lengths of the skipped entries; a partially written buffer always gets
+// its own entry.
+use @vesper/aether-core::{MemFault, guest_mem_locate, guest_mem_read, guest_mem_read_le};
+use @vesper/aether-core::{guest_mem_write, guest_mem_zero};
+use @vesper/aether-virtio::{MAX_QUEUE_SIZE, QueueError, QueueLimits, RingCursor, queue_identity};
+use @vesper/aether-virtqueue::{
+    VQ_BUFFER_WORDS,
+    VQ_FLAG_AVAIL,
+    VQ_FLAG_USED,
+    VQ_FLAG_WRITE,
+    VQ_HEADER,
+    VqFault,
+    vq_packed_walk,
+    vq_split_walk,
+};
+
+pub const VIRTIO_F_INDIRECT_DESC: u64 = 1 << 28;
+pub const VIRTIO_F_EVENT_IDX: u64 = 1 << 29;
+pub const VIRTIO_F_IN_ORDER: u64 = 1 << 35;
+pub const VIRTIO_F_NOTIFICATION_DATA: u64 = 1 << 38;
+// Split `avail.flags`: the driver does not want used-buffer notifications.
+pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u64 = 1;
+// Packed event suppression `flags` values (§2.8.10).
+pub const RING_EVENT_FLAGS_ENABLE: u64 = 0;
+pub const RING_EVENT_FLAGS_DISABLE: u64 = 1;
+pub const RING_EVENT_FLAGS_DESC: u64 = 2;
+
+const DESC_BYTES: u64 = 16;
+// Descriptor table alignment (§2.7, §2.8.10).
+const DESC_ALIGN: u64 = 16;
+// Fields of a packed descriptor.
+const DESC_LEN_OFFSET: u64 = 8;
+const DESC_ID_OFFSET: u64 = 12;
+const DESC_FLAGS_OFFSET: u64 = 14;
+// Split rings (§2.7.6, §2.7.8): `flags` then `idx` (LE u16 each), the
+// entries, then the trailing event index (`used_event` / `avail_event`).
+const SPLIT_IDX_OFFSET: u64 = 2;
+const SPLIT_RING_HEADER_BYTES: u64 = 4;
+const SPLIT_AVAIL_ENTRY_BYTES: u64 = 2;
+// `struct virtq_used_elem`: `id` (LE u32), then `len` (LE u32).
+const SPLIT_USED_ELEM_BYTES: u64 = 8;
+const USED_ELEM_LEN_OFFSET: u64 = 4;
+const SPLIT_EVENT_BYTES: u64 = 2;
+const SPLIT_DRIVER_ALIGN: u64 = 2;
+const SPLIT_DEVICE_ALIGN: u64 = 4;
+// `struct pvirtq_event_suppress` (§2.8.10): `off_wrap`, then `flags`.
+const PACKED_EVENT_BYTES: u64 = 4;
+const PACKED_EVENT_FLAGS_OFFSET: u64 = 2;
+const PACKED_EVENT_ALIGN: u64 = 4;
+// A packed position in `NOTIFICATION_DATA` and `off_wrap`: the offset in
+// the low 15 bits, the wrap counter in bit 15.
+const PACKED_OFF_MASK: u64 = 32767;
+const PACKED_WRAP_BIT: u64 = 32768;
+// The packed walk's `hint` and next position keep the wrap counter here.
+const WALK_WRAP_BIT: u64 = 65536;
+// Above this the walks' output words cannot be counted, let alone held.
+const CHAIN_DESCRIPTOR_CEILING: u64 = 4294967296;
+// Split indices are 16 bits.
+const INDEX_MASK: u64 = 65535;
+const U16_BYTES: u64 = 2;
+// `busy` holds two maps of `size` bytes: `id_busy`, then `desc_busy`.
+const BUSY_MAPS: u64 = 2;
+// The walks' `hint` argument without a notification hint.
+const NO_HINT: u64 = 0;
+// The walks' answers: nothing available, the ring holds more than the
+// notification announced (split), or a chain.
+const WALK_NOTHING: u64 = 0;
+const WALK_HINT_MISMATCH: u64 = 1;
+// Header words of the walks' output.
+const WALK_ID: u64 = 0;
+const WALK_INDIRECT: u64 = 1;
+const WALK_BUFFERS: u64 = 2;
+const WALK_TOTAL: u64 = 3;
+const WALK_WRITABLE: u64 = 4;
+// Split: the descriptor count; packed: the ring slots used.
+const WALK_DESCRIPTORS_OR_SLOTS: u64 = 6;
+// Packed: the next available position.
+const WALK_NEXT: u64 = 7;
+// A buffer's words: `gpa`, `len`, `writable`, then a tag.
+const WALK_BUF_LEN: u64 = 1;
+const WALK_BUF_WRITABLE: u64 = 2;
+
+pub copy enum RingFormat {
+    SplitRing,
+    PackedRing,
+}
+
+// The ring features a queue runs with (negotiated by the transport).
+pub copy struct RingFeatures {
+    pub indirect: bool,
+    pub event_idx: bool,
+    pub in_order: bool,
+}
+
+pub fn ring_features(bits: u64) -> RingFeatures {
+    RingFeatures {
+        indirect: (bits & VIRTIO_F_INDIRECT_DESC) != 0,
+        event_idx: (bits & VIRTIO_F_EVENT_IDX) != 0,
+        in_order: (bits & VIRTIO_F_IN_ORDER) != 0,
+    }
+}
+
+// Where a queue's three areas live in guest memory.
+pub copy struct RingLayout {
+    pub format: RingFormat,
+    pub size: u16,
+    pub desc: u64,
+    pub driver: u64,
+    pub device: u64,
+}
+
+// Bytes of the descriptor, driver and device areas (§2.7, §2.8).
+pub copy struct AreaBytes {
+    pub desc: u64,
+    pub driver: u64,
+    pub device: u64,
+}
+
+pub fn area_bytes(format: RingFormat, size: u16) -> AreaBytes {
+    let n = widen_u64(size);
+    match format {
+        // used_event / avail_event are always reserved.
+        RingFormat::SplitRing => AreaBytes {
+            desc: DESC_BYTES *% n,
+            driver: SPLIT_RING_HEADER_BYTES +% SPLIT_AVAIL_ENTRY_BYTES *% n +% SPLIT_EVENT_BYTES,
+            device: SPLIT_RING_HEADER_BYTES +% SPLIT_USED_ELEM_BYTES *% n +% SPLIT_EVENT_BYTES,
+        },
+        RingFormat::PackedRing => AreaBytes {
+            desc: DESC_BYTES *% n,
+            driver: PACKED_EVENT_BYTES,
+            device: PACKED_EVENT_BYTES,
+        },
+    }
+}
+
+fn inside(in table: Slice[u64], gpa: u64, len: u64) -> bool {
+    match guest_mem_locate(in table, gpa, len) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Every alignment here is a power of two.
+fn aligned(gpa: u64, to: u64) -> bool {
+    (gpa & (to -% 1)) == 0
+}
+
+// Size, alignment (§2.7, §2.8.10) and placement in guest RAM.
+pub fn validate_layout(in table: Slice[u64], layout: RingLayout) -> Result[(), QueueError] {
+    let size = widen_u64(layout.size);
+    let split = match layout.format {
+        RingFormat::SplitRing => true,
+        RingFormat::PackedRing => false,
+    };
+    if size == 0 || size > MAX_QUEUE_SIZE || (split && (size & (size -% 1)) != 0) {
+        return Result::Err(QueueError::QueueInvalidSize);
+    }
+    let areas = area_bytes(layout.format, layout.size);
+    let driver_align = if split {
+        SPLIT_DRIVER_ALIGN
+    } else {
+        PACKED_EVENT_ALIGN
+    };
+    let device_align = if split {
+        SPLIT_DEVICE_ALIGN
+    } else {
+        PACKED_EVENT_ALIGN
+    };
+    if !aligned(layout.desc, DESC_ALIGN)
+        || !aligned(layout.driver, driver_align)
+        || !aligned(layout.device, device_align)
+    {
+        return Result::Err(QueueError::QueueRingLength);
+    }
+    if !inside(in table, layout.desc, areas.desc)
+        || !inside(in table, layout.driver, areas.driver)
+        || !inside(in table, layout.device, areas.device)
+    {
+        return Result::Err(QueueError::QueueUnauthorizedRange);
+    }
+    Result::Ok(())
+}
+
+// `NOTIFICATION_DATA`: where the driver says its next available descriptor
+// is. The device captures no chain at or beyond it in this pass.
+pub copy enum AvailHint {
+    SplitHint {
+        next_idx: u16,
+    },
+    PackedHint {
+        next_off: u16,
+        next_wrap: bool,
+    },
+}
+
+// One guest buffer of a captured chain.
+pub copy struct Buffer {
+    pub gpa: u64,
+    pub len: u32,
+    pub writable: bool,
+}
+
+// A captured, validated chain with its driver-readable bytes copied out
+// once. It has one owner: `VirtQueue.complete` takes it.
+pub struct Chain {
+    origin: u64,
+    seq: u64,
+    id: u16,
+    slots: u16,
+    indirect: bool,
+    buffers: ChunkSeq[Buffer],
+    readable: ChunkSeq[u8],
+    writable_bytes: u64,
+}
+
+impl Chain {
+    // Split: the head descriptor index. Packed: the buffer id.
+    pub fn buffer_id(in self) -> u16 {
+        self.id
+    }
+
+    pub fn is_indirect(in self) -> bool {
+        self.indirect
+    }
+
+    // Total bytes of the device-writable part.
+    pub fn writable_len(in self) -> u64 {
+        self.writable_bytes
+    }
+
+    // The buffers, in chain order (from the indirect table if indirect).
+    pub fn buffer_count(in self) -> u64 {
+        self.buffers.len()
+    }
+
+    pub fn buffer_at(in self, position: u64) -> Option[Buffer] {
+        self.buffers.try_get(position)
+    }
+
+    // The length of the driver-readable part, concatenated.
+    pub fn readable_len(in self) -> u64 {
+        self.readable.len()
+    }
+
+    // Copies the driver-readable bytes from `from` into `into`; false, with
+    // nothing copied, when `into` reaches past them.
+    pub fn read_readable(in self, from: u64, inout into: Slice[u8]) -> bool {
+        let have = self.readable.len();
+        if from > have || into.len() > have -% from {
+            return false;
+        }
+        into.try_copy_from(0, in self.readable[from..from +% into.len()])
+    }
+}
+
+// A chain `complete` refused, and why. Nothing changed.
+pub struct RejectedChain {
+    pub error: QueueError,
+    pub chain: Chain,
+}
+
+// Why `complete` failed.
+pub enum CompleteFailure {
+    // The chain is not this queue's oldest, or `written` is too long; it is
+    // handed back.
+    ChainRejected(RejectedChain),
+    // Writing the used ring failed after the chain was retired.
+    UsedRingFault(MemFault),
+}
+
+// Per-queue counters.
+pub copy struct QueueStats {
+    pub chains: u64,
+    pub indirect_chains: u64,
+    // Used entries (split) or used descriptors (packed) written.
+    pub used_entries: u64,
+    // Buffers completed without an entry of their own (IN_ORDER batching).
+    pub batched: u64,
+    pub interrupts_suppressed: u64,
+    // Split: the available ring held more than a `NOTIFICATION_DATA` value
+    // announced (counted once per notification).
+    pub hint_mismatches: u64,
+    // Packed driver event flags that are reserved (or DESC without
+    // EVENT_IDX); treated as ENABLE.
+    pub invalid_event_flags: u64,
+}
+
+copy struct InFlight {
+    seq: u64,
+    id: u16,
+    slots: u16,
+    // Split: how many descriptors of `descriptors` are this chain's.
+    descriptor_count: u64,
+    writable_len: u64,
+}
+
+copy struct Done {
+    id: u16,
+    slots: u16,
+    written: u32,
+    full: bool,
+}
+
+// What publishing used entries moves.
+struct UsedSide {
+    // Split: `used.idx`.
+    index: u16,
+    // Packed: the used position and the ring slots in use.
+    cursor: RingCursor,
+    occupied: u64,
+    // `QueueStats`'s `used_entries` and `batched`.
+    entries: u64,
+    batched: u64,
+}
+
+// Device side of one virtqueue.
+pub struct VirtQueue {
+    origin: u64,
+    ring: RingLayout,
+    negotiated: RingFeatures,
+    limits: QueueLimits,
+    next_seq: u64,
+    // A ring of `size` chains in flight: `chains` of them from `oldest`.
+    in_flight: ChunkSeq[InFlight],
+    oldest: u64,
+    chains: u64,
+    // Split: a ring of the `size` descriptors in flight, in chain order:
+    // `held` of them from `first_held`.
+    descriptors: ChunkSeq[u16],
+    first_held: u64,
+    held: u64,
+    // `id_busy` (buffer ids in flight) then `desc_busy` (split descriptors
+    // in flight), one byte per entry.
+    busy: ChunkSeq[u8],
+    batch: ChunkSeq[Done],
+    counters: QueueStats,
+    // Split state.
+    last_avail: u16,
+    signalled_used: u16,
+    // Packed state.
+    avail: RingCursor,
+    signalled: RingCursor,
+    publisher: UsedSide,
+    // The walks' output words: `8 + 4 * max_chain_descriptors + size`.
+    walk: ChunkSeq[u64],
+}
+
+// `vring_need_event` (§2.7.10): true if `event` lies in `[old, new)` modulo
+// 2^16, i.e. the used index moved past the driver's event index.
+pub fn vring_need_event(event: u16, new: u16, old: u16) -> bool {
+    let n = widen_u64(new);
+    ((n -% widen_u64(event) -% 1) & INDEX_MASK) < ((n -% widen_u64(old)) & INDEX_MASK)
+}
+
+pub fn virt_queue(
+    ring: RingLayout,
+    negotiated: RingFeatures,
+    limits: QueueLimits,
+    in table: Slice[u64],
+) -> Result[VirtQueue, QueueError] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    match validate_layout(in table, ring) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    let origin = match queue_identity() {
+        Option::Some(origin) => origin,
+        Option::None => return Result::Err(QueueError::QueueNoIdentity),
+    };
+    if limits.max_chain_descriptors > CHAIN_DESCRIPTOR_CEILING {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    let size = widen_u64(ring.size);
+    let mut in_flight = ChunkSeq::with_capacity[InFlight](size);
+    in_flight
+        .resize(size, InFlight { seq: 0, id: 0, slots: 0, descriptor_count: 0, writable_len: 0 });
+    let mut descriptors = ChunkSeq::with_capacity[u16](size);
+    descriptors.resize(size, 0);
+    let mut busy = ChunkSeq::with_capacity[u8](BUSY_MAPS *% size);
+    busy.resize(BUSY_MAPS *% size, 0);
+    let words = VQ_HEADER +% VQ_BUFFER_WORDS *% limits.max_chain_descriptors +% size;
+    let mut walk = ChunkSeq::with_capacity[u64](words);
+    walk.resize(words, 0);
+    let start = RingCursor { index: 0, wrap: true };
+    Result::Ok(VirtQueue {
+        origin,
+        ring,
+        negotiated,
+        limits,
+        next_seq: 0,
+        in_flight,
+        oldest: 0,
+        chains: 0,
+        descriptors,
+        first_held: 0,
+        held: 0,
+        busy,
+        batch: ChunkSeq::new[Done](),
+        counters: QueueStats {
+            chains: 0,
+            indirect_chains: 0,
+            used_entries: 0,
+            batched: 0,
+            interrupts_suppressed: 0,
+            hint_mismatches: 0,
+            invalid_event_flags: 0,
+        },
+        last_avail: 0,
+        signalled_used: 0,
+        avail: start,
+        signalled: start,
+        publisher: UsedSide { index: 0, cursor: start, occupied: 0, entries: 0, batched: 0 },
+        walk,
+    })
+}
+
+fn walk_error(fault: VqFault) -> QueueError {
+    match fault {
+        VqFault::Limit => QueueError::QueueLimit,
+        VqFault::RingOverflow => QueueError::QueueOverflow,
+        VqFault::Full => QueueError::QueueFull,
+        VqFault::IncompleteChain => QueueError::QueueIncompleteChain,
+        VqFault::UnsupportedFlags => QueueError::QueueUnsupportedFlags,
+        VqFault::EmptyBuffer => QueueError::QueueEmptyBuffer,
+        VqFault::ReadAfterWrite => QueueError::QueueReadAfterWrite,
+        VqFault::UnauthorizedRange => QueueError::QueueUnauthorizedRange,
+        VqFault::InvalidBufferId => QueueError::QueueInvalidBufferId,
+        VqFault::BufferIdInUse => QueueError::QueueBufferIdInUse,
+        VqFault::IndirectNotNegotiated => QueueError::QueueIndirectNotNegotiated,
+        VqFault::IndirectPlacement => QueueError::QueueIndirectPlacement,
+        VqFault::IndirectNested => QueueError::QueueIndirectNested,
+        VqFault::IndirectTableLength => QueueError::QueueIndirectTableLength,
+        VqFault::AvailOverrun => QueueError::QueueAvailOverrun,
+        VqFault::InvalidNext => QueueError::QueueInvalidNext,
+        VqFault::ChainLoop => QueueError::QueueChainLoop,
+        VqFault::DescriptorInUse => QueueError::QueueDescriptorInUse,
+    }
+}
+
+// `slot` of a ring of `size` entries, for `slot` below `2 * size`.
+fn ring_slot(slot: u64, size: u64) -> u64 {
+    if slot >= size { slot -% size } else { slot }
+}
+
+fn read_u16(in table: Slice[u64], in memory: Slice[u8], gpa: u64) -> Result[u64, MemFault] {
+    guest_mem_read_le(in table, gpa, U16_BYTES, in memory)
+}
+
+fn write_u16(
+    in table: Slice[u64],
+    gpa: u64,
+    value: u64,
+    inout memory: Slice[u8],
+) -> Result[(), MemFault] {
+    let at = match guest_mem_locate(in table, gpa, U16_BYTES) {
+        Result::Ok(at) => at,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if !memory.try_write_u16_le(at, wrapping_u16(value)) {
+        return Result::Err(MemFault::OutOfBounds { gpa, len: U16_BYTES });
+    }
+    Result::Ok(())
+}
+
+// Writes one split used element.
+fn write_used_element(
+    in table: Slice[u64],
+    gpa: u64,
+    done: Done,
+    inout memory: Slice[u8],
+) -> Result[(), MemFault] {
+    let at = match guest_mem_locate(in table, gpa, SPLIT_USED_ELEM_BYTES) {
+        Result::Ok(at) => at,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if !memory.try_write_u32_le(at, widen_u32(done.id))
+        || !memory.try_write_u32_le(at +% USED_ELEM_LEN_OFFSET, done.written)
+    {
+        return Result::Err(MemFault::OutOfBounds { gpa, len: SPLIT_USED_ELEM_BYTES });
+    }
+    Result::Ok(())
+}
+
+// Writes one packed used descriptor: address, length and id first, the flags
+// that publish it last.
+fn write_used_descriptor(
+    in table: Slice[u64],
+    gpa: u64,
+    done: Done,
+    flags: u64,
+    inout memory: Slice[u8],
+) -> Result[(), MemFault] {
+    let at = match guest_mem_locate(in table, gpa, DESC_FLAGS_OFFSET) {
+        Result::Ok(at) => at,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if !memory.try_write_u64_le(at, 0)
+        || !memory.try_write_u32_le(at +% DESC_LEN_OFFSET, done.written)
+        || !memory.try_write_u16_le(at +% DESC_ID_OFFSET, done.id)
+    {
+        return Result::Err(MemFault::OutOfBounds { gpa, len: DESC_FLAGS_OFFSET });
+    }
+    write_u16(in table, gpa +% DESC_FLAGS_OFFSET, flags, inout memory)
+}
+
+// Split: the used element, then `used.idx`.
+fn publish_split(
+    ring: RingLayout,
+    inout used_index: u16,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    last: Done,
+    buffers: u64,
+) -> Result[(), MemFault] {
+    // Split sizes are powers of two.
+    let slot = widen_u64(used_index) & (widen_u64(ring.size) -% 1);
+    let at = ring.device +% SPLIT_RING_HEADER_BYTES +% SPLIT_USED_ELEM_BYTES *% slot;
+    match write_used_element(in table, at, last, inout memory) {
+        Result::Ok(_) => {},
+        Result::Err(fault) => return Result::Err(fault),
+    }
+    used_index = wrapping_u16(widen_u64(used_index) +% buffers);
+    // The element is written before the index that publishes it.
+    write_u16(in table, ring.device +% SPLIT_IDX_OFFSET, widen_u64(used_index), inout memory)
+}
+
+// Packed: one used descriptor, then the cursor skips `slots` slots.
+fn publish_packed(
+    ring: RingLayout,
+    inout cursor: RingCursor,
+    inout occupied: u64,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    last: Done,
+    slots: u64,
+) -> Result[(), MemFault] {
+    let size = widen_u64(ring.size);
+    let phase = if cursor.wrap {
+        VQ_FLAG_AVAIL | VQ_FLAG_USED
+    } else {
+        0
+    };
+    let flags = phase | (if last.written != 0 { VQ_FLAG_WRITE } else { 0 });
+    let at = ring.desc +% DESC_BYTES *% widen_u64(cursor.index);
+    match write_used_descriptor(in table, at, last, flags, inout memory) {
+        Result::Ok(_) => {},
+        Result::Err(fault) => return Result::Err(fault),
+    }
+    occupied = occupied -% slots;
+    let mut index = widen_u64(cursor.index);
+    let mut wrap = cursor.wrap;
+    let mut left = slots;
+    loop {
+        if left == 0 {
+            break;
+        }
+        let step = if left < size { left } else { size };
+        index = index +% step;
+        if index >= size {
+            index = index -% size;
+            wrap = !wrap;
+        }
+        left = left -% step;
+    }
+    cursor = RingCursor { index: wrapping_u16(index), wrap };
+    Result::Ok(())
+}
+
+// Publishes one used entry for `buffers` chains, all completed in order,
+// that used `slots` ring slots: the entry carries the last one's id and
+// length and sits where the first one's would; the used position skips them
+// all.
+fn publish(
+    ring: RingLayout,
+    inout side: UsedSide,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    last: Done,
+    buffers: u64,
+    slots: u64,
+) -> Result[(), MemFault] {
+    let published = match ring.format {
+        RingFormat::SplitRing =>
+            publish_split(ring, inout side.index, in table, inout memory, last, buffers),
+        RingFormat::PackedRing => publish_packed(
+            ring,
+            inout side.cursor,
+            inout side.occupied,
+            in table,
+            inout memory,
+            last,
+            slots,
+        ),
+    };
+    match published {
+        Result::Ok(_) => {},
+        Result::Err(fault) => return Result::Err(fault),
+    }
+    side.entries = side.entries +% 1;
+    side.batched = side.batched +% (buffers -% 1);
+    Result::Ok(())
+}
+
+impl VirtQueue {
+    pub fn layout(in self) -> RingLayout {
+        self.ring
+    }
+
+    pub fn features(in self) -> RingFeatures {
+        self.negotiated
+    }
+
+    pub fn stats(in self) -> QueueStats {
+        QueueStats {
+            chains: self.counters.chains,
+            indirect_chains: self.counters.indirect_chains,
+            used_entries: self.publisher.entries,
+            batched: self.publisher.batched,
+            interrupts_suppressed: self.counters.interrupts_suppressed,
+            hint_mismatches: self.counters.hint_mismatches,
+            invalid_event_flags: self.counters.invalid_event_flags,
+        }
+    }
+
+    pub fn in_flight_chains(in self) -> u64 {
+        self.chains
+    }
+
+    // Validates a `NOTIFICATION_DATA` value for this queue's format.
+    pub fn hint_from_data(in self, data: u16) -> Result[AvailHint, QueueError] {
+        match self.ring.format {
+            RingFormat::SplitRing => Result::Ok(AvailHint::SplitHint { next_idx: data }),
+            RingFormat::PackedRing => {
+                let next_off = widen_u64(data) & PACKED_OFF_MASK;
+                if next_off >= widen_u64(self.ring.size) {
+                    return Result::Err(QueueError::QueueInvalidNotification);
+                }
+                Result::Ok(
+                    AvailHint::PackedHint {
+                        next_off: wrapping_u16(next_off),
+                        next_wrap: (widen_u64(data) & PACKED_WRAP_BIT) != 0,
+                    },
+                )
+            },
+        }
+    }
+
+    // Reads the rings and validates the next chain through the walks.
+    fn walk_ring(
+        inout self,
+        in table: Slice[u64],
+        in memory: Slice[u8],
+        hint: Option[AvailHint],
+    ) -> Result[u64, VqFault] {
+        let size = widen_u64(self.ring.size);
+        let indirect_ok = if self.negotiated.indirect { 1 } else { 0 };
+        match self.ring.format {
+            RingFormat::SplitRing => {
+                let announced = match hint {
+                    Option::Some(AvailHint::SplitHint { next_idx }) => widen_u64(next_idx) +% 1,
+                    _ => NO_HINT,
+                };
+                vq_split_walk(
+                    in memory,
+                    in table,
+                    in self.busy.as_slice(),
+                    self.ring.desc,
+                    self.ring.driver,
+                    size,
+                    widen_u64(self.last_avail),
+                    announced,
+                    indirect_ok,
+                    self.limits.max_chain_descriptors,
+                    self.limits.max_chain_bytes,
+                    self.limits.max_work,
+                    inout self.walk.as_slice_mut(),
+                )
+            },
+            RingFormat::PackedRing => {
+                let announced = match hint {
+                    Option::Some(AvailHint::PackedHint { next_off, next_wrap }) => {
+                        let phase = if next_wrap { WALK_WRAP_BIT } else { 0 };
+                        1 +% (widen_u64(next_off) | phase)
+                    },
+                    _ => NO_HINT,
+                };
+                vq_packed_walk(
+                    in memory,
+                    in table,
+                    in self.busy[0..size],
+                    self.ring.desc,
+                    size,
+                    widen_u64(self.avail.index),
+                    if self.avail.wrap { 1 } else { 0 },
+                    self.publisher.occupied,
+                    announced,
+                    indirect_ok,
+                    self.limits.max_chain_descriptors,
+                    self.limits.max_chain_bytes,
+                    self.limits.max_work,
+                    inout self.walk.as_slice_mut(),
+                )
+            },
+        }
+    }
+
+    fn walked(in self, at: u64) -> u64 {
+        self.walk.try_get(at).unwrap_or(0)
+    }
+
+    // Captures the next available chain, if any. `Ok(None)`: nothing (more)
+    // is available, the ring is full, or the hint bound was reached. On an
+    // error nothing was committed and the queue is unchanged.
+    pub fn capture(
+        inout self,
+        in table: Slice[u64],
+        in memory: Slice[u8],
+        hint: Option[AvailHint],
+    ) -> Result[Option[Chain], QueueError] {
+        let status = match self.walk_ring(in table, in memory, hint) {
+            Result::Ok(status) => status,
+            Result::Err(fault) => return Result::Err(walk_error(fault)),
+        };
+        if status == WALK_NOTHING {
+            return Result::Ok(Option::None);
+        }
+        if status == WALK_HINT_MISMATCH {
+            self.counters.hint_mismatches = self.counters.hint_mismatches +% 1;
+            return Result::Ok(Option::None);
+        }
+        let id = wrapping_u16(self.walked(WALK_ID));
+        let indirect = self.walked(WALK_INDIRECT) != 0;
+        let count = self.walked(WALK_BUFFERS);
+        let writable_bytes = self.walked(WALK_WRITABLE);
+        let mut buffers = ChunkSeq::with_capacity[Buffer](count);
+        let mut readable = ChunkSeq::with_capacity[u8](self.walked(WALK_TOTAL) -% writable_bytes);
+        for position in 0..count {
+            let word = VQ_HEADER +% VQ_BUFFER_WORDS *% position;
+            let buffer = Buffer {
+                gpa: self.walked(word),
+                len: wrapping_u32(self.walked(word +% WALK_BUF_LEN)),
+                writable: self.walked(word +% WALK_BUF_WRITABLE) != 0,
+            };
+            if !buffer.writable {
+                // Single fetch: the walk checked the range, and the bytes
+                // are copied out once, here.
+                let at = readable.len();
+                let end = at +% widen_u64(buffer.len);
+                readable.resize(end, 0);
+                match guest_mem_read(in table, buffer.gpa, in memory, inout readable[at..end]) {
+                    Result::Ok(_) => {},
+                    Result::Err(_) => return Result::Err(QueueError::QueueUnauthorizedRange),
+                }
+            }
+            buffers.push(buffer);
+        }
+        let slots = match self.ring.format {
+            RingFormat::SplitRing => self.commit_split(id),
+            RingFormat::PackedRing => self.commit_packed(id),
+        };
+        let descriptor_count = match self.ring.format {
+            RingFormat::SplitRing => self.walked(WALK_DESCRIPTORS_OR_SLOTS),
+            RingFormat::PackedRing => 0,
+        };
+        let seq = self.next_seq;
+        self.next_seq = seq +% 1;
+        self.counters.chains = self.counters.chains +% 1;
+        if indirect {
+            self.counters.indirect_chains = self.counters.indirect_chains +% 1;
+        }
+        let size = widen_u64(self.ring.size);
+        let slot = ring_slot(self.oldest +% self.chains, size);
+        let _ = self.in_flight.try_set(
+            slot,
+            InFlight { seq, id, slots, descriptor_count, writable_len: writable_bytes },
+        );
+        self.chains = self.chains +% 1;
+        Result::Ok(
+            Option::Some(
+                Chain {
+                    origin: self.origin,
+                    seq,
+                    id,
+                    slots,
+                    indirect,
+                    buffers,
+                    readable,
+                    writable_bytes,
+                },
+            ),
+        )
+    }
+
+    // Takes the walked split chain's descriptors. Returns its used slots.
+    fn commit_split(inout self, id: u16) -> u16 {
+        let size = widen_u64(self.ring.size);
+        let listed = VQ_HEADER +% VQ_BUFFER_WORDS *% self.limits.max_chain_descriptors;
+        for position in 0..self.walked(WALK_DESCRIPTORS_OR_SLOTS) {
+            let index = self.walked(listed +% position);
+            let _ = self.busy.try_set(size +% index, 1);
+            let slot = ring_slot(self.first_held +% self.held, size);
+            let _ = self.descriptors.try_set(slot, wrapping_u16(index));
+            self.held = self.held +% 1;
+        }
+        let _ = self.busy.try_set(widen_u64(id), 1);
+        self.last_avail = wrapping_u16(widen_u64(self.last_avail) +% 1);
+        1
+    }
+
+    // Takes the walked packed chain's slots. Returns how many.
+    fn commit_packed(inout self, id: u16) -> u16 {
+        let slots = self.walked(WALK_DESCRIPTORS_OR_SLOTS);
+        let next = self.walked(WALK_NEXT);
+        let _ = self.busy.try_set(widen_u64(id), 1);
+        self.publisher.occupied = self.publisher.occupied +% slots;
+        self.avail = RingCursor { index: wrapping_u16(next), wrap: (next & WALK_WRAP_BIT) != 0 };
+        wrapping_u16(slots)
+    }
+
+    // Why `chain` cannot complete with `written` bytes, if it cannot: it
+    // must be this queue's oldest chain in flight and hold them.
+    pub fn check_completion(in self, in chain: Chain, written: u32) -> Option[QueueError] {
+        if chain.origin != self.origin {
+            return Option::Some(QueueError::QueueForeignLease);
+        }
+        if self.chains == 0 {
+            return Option::Some(QueueError::QueueStaleLease);
+        }
+        let size = widen_u64(self.ring.size);
+        let mut found = self.chains;
+        for position in 0..self.chains {
+            match self.in_flight.try_get(ring_slot(self.oldest +% position, size)) {
+                Option::Some(entry) => {
+                    if entry.seq == chain.seq && found == self.chains {
+                        found = position;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        if found == self.chains {
+            return Option::Some(QueueError::QueueStaleLease);
+        }
+        if found != 0 {
+            return Option::Some(QueueError::QueueCompletionOrder);
+        }
+        match self.in_flight.try_get(self.oldest) {
+            Option::Some(front) => {
+                if front.id != chain.id || front.slots != chain.slots {
+                    return Option::Some(QueueError::QueueStaleLease);
+                }
+                if widen_u64(written) > front.writable_len {
+                    return Option::Some(QueueError::QueueInvalidWrittenLength);
+                }
+                Option::None
+            },
+            Option::None => Option::Some(QueueError::QueueStaleLease),
+        }
+    }
+
+    // Retires the oldest chain with `written` device-written bytes and
+    // publishes its used entry (deferred into a batch under `IN_ORDER`).
+    // The caller has already put the bytes in the chain's buffers. A chain
+    // that fails `check_completion` is handed back with the queue unchanged.
+    pub fn complete(
+        inout self,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+        sink chain: Chain,
+        written: u32,
+    ) -> Result[(), CompleteFailure] {
+        match self.check_completion(in chain, written) {
+            Option::Some(error) =>
+                return Result::Err(
+                    CompleteFailure::ChainRejected(RejectedChain { error, chain }),
+                ),
+            Option::None => (),
+        }
+        // Retire the oldest chain: its ids and descriptors are free again.
+        let size = widen_u64(self.ring.size);
+        let entry = self.in_flight
+            .try_get(self.oldest)
+            .unwrap_or(
+                InFlight { seq: 0, id: 0, slots: 0, descriptor_count: 0, writable_len: 0 },
+            );
+        self.oldest = ring_slot(self.oldest +% 1, size);
+        self.chains = self.chains -% 1;
+        let _ = self.busy.try_set(widen_u64(entry.id), 0);
+        for _ in 0..entry.descriptor_count {
+            let index = self.descriptors.try_get(self.first_held).unwrap_or(0);
+            let _ = self.busy.try_set(size +% widen_u64(index), 0);
+            self.first_held = ring_slot(self.first_held +% 1, size);
+            self.held = self.held -% 1;
+        }
+        let done = Done {
+            id: entry.id,
+            slots: entry.slots,
+            written,
+            full: widen_u64(written) == entry.writable_len,
+        };
+        if self.negotiated.in_order {
+            self.batch.push(done);
+            return Result::Ok(());
+        }
+        let slots = widen_u64(done.slots);
+        match publish(self.ring, inout self.publisher, in table, inout memory, done, 1, slots) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(fault) => Result::Err(CompleteFailure::UsedRingFault(fault)),
+        }
+    }
+
+    // Ends a processing pass: publishes any `IN_ORDER` batch, writes the
+    // device's notification-suppression area, and reports whether the driver
+    // wants a used-buffer interrupt for what was published.
+    pub fn flush(
+        inout self,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[bool, MemFault] {
+        // A partially written buffer closes its group (see the module
+        // comment). The batch is dropped whether or not it all publishes.
+        let total = self.batch.len();
+        let mut buffers: u64 = 0;
+        let mut slots: u64 = 0;
+        for position in 0..total {
+            let done = self.batch
+                .try_get(position)
+                .unwrap_or(
+                    Done { id: 0, slots: 0, written: 0, full: false },
+                );
+            buffers = buffers +% 1;
+            slots = slots +% widen_u64(done.slots);
+            if !done.full || position +% 1 == total {
+                match publish(
+                    self.ring,
+                    inout self.publisher,
+                    in table,
+                    inout memory,
+                    done,
+                    buffers,
+                    slots,
+                ) {
+                    Result::Ok(_) => {},
+                    Result::Err(fault) => {
+                        self.batch = ChunkSeq::new[Done]();
+                        return Result::Err(fault);
+                    },
+                }
+                buffers = 0;
+                slots = 0;
+            }
+        }
+        self.batch = ChunkSeq::new[Done]();
+        match self.ring.format {
+            RingFormat::PackedRing => return self.flush_packed(in table, inout memory),
+            RingFormat::SplitRing => {},
+        }
+        let size = widen_u64(self.ring.size);
+        if self.negotiated.event_idx {
+            // avail_event: notify us once the driver passes this index.
+            let at = self.ring.device +% SPLIT_RING_HEADER_BYTES +% SPLIT_USED_ELEM_BYTES *% size;
+            match write_u16(in table, at, widen_u64(self.last_avail), inout memory) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+        }
+        let old = self.signalled_used;
+        let new = self.publisher.index;
+        self.signalled_used = new;
+        if old == new {
+            return Result::Ok(false);
+        }
+        let want = if self.negotiated.event_idx {
+            let at = self.ring.driver +% SPLIT_RING_HEADER_BYTES +% SPLIT_AVAIL_ENTRY_BYTES *% size;
+            match read_u16(in table, in memory, at) {
+                Result::Ok(event) => vring_need_event(wrapping_u16(event), new, old),
+                Result::Err(fault) => return Result::Err(fault),
+            }
+        } else {
+            match read_u16(in table, in memory, self.ring.driver) {
+                Result::Ok(flags) => (flags & VIRTQ_AVAIL_F_NO_INTERRUPT) == 0,
+                Result::Err(fault) => return Result::Err(fault),
+            }
+        };
+        if !want {
+            self.counters.interrupts_suppressed = self.counters.interrupts_suppressed +% 1;
+        }
+        Result::Ok(want)
+    }
+
+    fn flush_packed(
+        inout self,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[bool, MemFault] {
+        // Device event suppression: notifications always enabled.
+        match guest_mem_zero(in table, self.ring.device, PACKED_EVENT_BYTES, inout memory) {
+            Result::Ok(_) => {},
+            Result::Err(fault) => return Result::Err(fault),
+        }
+        let old = self.signalled;
+        let new = self.publisher.cursor;
+        self.signalled = new;
+        if old.index == new.index && old.wrap == new.wrap {
+            return Result::Ok(false);
+        }
+        let off_wrap = match read_u16(in table, in memory, self.ring.driver) {
+            Result::Ok(value) => value,
+            Result::Err(fault) => return Result::Err(fault),
+        };
+        let at = self.ring.driver +% PACKED_EVENT_FLAGS_OFFSET;
+        let flags = match read_u16(in table, in memory, at) {
+            Result::Ok(value) => value,
+            Result::Err(fault) => return Result::Err(fault),
+        };
+        let want = if flags == RING_EVENT_FLAGS_ENABLE {
+            true
+        } else if flags == RING_EVENT_FLAGS_DISABLE {
+            false
+        } else if flags == RING_EVENT_FLAGS_DESC && self.negotiated.event_idx {
+            let event = off_wrap & PACKED_OFF_MASK;
+            if event >= widen_u64(self.ring.size) {
+                self.counters.invalid_event_flags = self.counters.invalid_event_flags +% 1;
+                true
+            } else {
+                let at_event = RingCursor {
+                    index: wrapping_u16(event),
+                    wrap: (off_wrap & PACKED_WRAP_BIT) != 0,
+                };
+                self.passed(old, new, at_event)
+            }
+        } else {
+            self.counters.invalid_event_flags = self.counters.invalid_event_flags +% 1;
+            true
+        };
+        if !want {
+            self.counters.interrupts_suppressed = self.counters.interrupts_suppressed +% 1;
+        }
+        Result::Ok(want)
+    }
+
+    // A position on the ring of `2 * size` (index, wrap) positions.
+    fn linear (in self, cursor: RingCursor) -> u64 {
+        widen_u64(cursor.index)
+            +% (
+                if cursor.wrap {
+                    0
+                } else {
+                    widen_u64(self.ring.size)
+                }
+            )
+    }
+
+    // How far `to` is ahead of `from`.
+    fn distance(in self, from: RingCursor, to: RingCursor) -> u64 {
+        let around = widen_u64(self.ring.size) +% widen_u64(self.ring.size);
+        ring_slot(self.linear (to) +% around -% self.linear (from), around)
+    }
+
+    // Packed: the used position moved from `old` to `new` (at most one ring
+    // length) across `event`, i.e. `event` lies in `[old, new)`.
+    fn passed(in self, old: RingCursor, new: RingCursor, event: RingCursor) -> bool {
+        self.distance(old, event) < self.distance(old, new)
+    }
+}

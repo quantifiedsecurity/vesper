@@ -1,5 +1,5 @@
 //! The Vesper build of [`VirtualClock`]'s moves: the checks run in
-//! `vesper/src/clock.ves`, the clock value stays here (pattern d: the wrapper
+//! `packages/vesper-warp-wheel/src/clock.ves`, the clock value stays here (pattern d: the wrapper
 //! keeps the state and passes it in).
 
 use super::*;

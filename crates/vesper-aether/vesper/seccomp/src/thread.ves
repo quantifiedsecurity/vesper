@@ -1,0 +1,299 @@
+// VMM work on a thread that installs the profile before it does anything else,
+// so a refused install means the work never runs. The filter binds that
+// thread only: with `ActionKillThread` a denied call ends it and the process
+// runs on.
+//
+// The thread's entry is the caller's own, declared as a callback of the
+// caller's `pthread_create`:
+//
+//     fn vmm(job: u64) -> u64 eff [Ffi[VmmSys], Ffi[Threads]] {
+//         match vmm_enter(job) {
+//             Option::Some(context) => vmm_finish(job, work(context)),
+//             Option::None => {}
+//         }
+//         0
+//     }
+//
+// The starting thread makes a `VmmJob`, creates the thread with
+// `vmm_job_address` as its argument, and hands the job and the thread to
+// `vmm_started`, which returns once the install has succeeded or failed. The
+// profile must allow `write`, which reports that.
+use super::install::{
+    SeccompRefused,
+    SeccompStep,
+    get_word,
+    install_at,
+    program_bytes,
+    put_program,
+    put_word,
+};
+
+const PR_SET_NAME: i32 = 15;
+// The bytes of a thread name the kernel keeps, besides its terminator.
+const NAME_BYTES: u64 = 15;
+const BYTE_BITS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const POLL_MS: i32 = 10;
+const POLL_READABLE: u16 = 1;
+const NO_DESCRIPTOR: i32 = -1;
+const EINTR: u32 = 4;
+const EFD_CLOEXEC: i32 = 0x80000;
+const STATUS_INSTALLED: u64 = 1;
+const STATUS_REFUSED: u64 = 2;
+
+// The words of the record a job shares with its thread. The `struct
+// sock_fprog` and the program follow them.
+enum VmmRecord: _ {
+    ReadyDescriptor = 0,
+    Status = 8,
+    Step = 16,
+    Errno = 24,
+    Tid = 32,
+    Done = 40,
+    Value = 48,
+    Context = 56,
+    NameLow = 64,
+    NameHigh = 72,
+    Filter = 80,
+}
+
+pub copy enum VmmSpawnError {
+    // No memory or descriptor for the job.
+    VmmSpawnResource(u32),
+    VmmSpawnRefused(SeccompRefused),
+    // The thread ended before it reported.
+    VmmSpawnLost,
+}
+
+pub copy enum VmmWaitError {
+    VmmWaitTimeout,
+    // The thread ended without finishing its work.
+    VmmWaitKilled,
+}
+
+// A job no thread has reported for yet.
+pub struct VmmJob {
+    record: u64,
+}
+
+// A thread that runs under its profile.
+pub struct VmmThread {
+    record: u64,
+    handle: u64,
+    tid: u64,
+    joined: bool,
+    delivered: bool,
+}
+
+impl VmmThread {
+    pub fn thread_id(in self) -> u64 {
+        self.tid
+    }
+}
+
+// The first `NAME_BYTES` of `name` from byte `start`, as a word of the record.
+fn name_word(in name: Slice[u8], start: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let at = start +% i;
+        if at >= NAME_BYTES {
+            break;
+        }
+        match name.try_get(at) {
+            Option::Some(byte) =>
+                word = word
+                    | wrapping_shl_u64(widen_u64(widen_u32(byte)), wrapping_u32(i *% BYTE_BITS)),
+            Option::None => {}
+        }
+    }
+    word
+}
+
+// A job for a thread named `name` that installs `program` and then works on
+// `context`.
+pub fn vmm_job(name: Str, in program: Slice[u64], context: u64) -> Result[VmmJob, VmmSpawnError]
+    eff [Ffi[VmmSys]] {
+    let (ready, errno) = VmmSys::eventfd(0, EFD_CLOEXEC);
+    if ready < 0 {
+        return Result::Err(VmmSpawnError::VmmSpawnResource(errno));
+    }
+    let record = VmmSys::malloc(VmmRecord::Filter +% program_bytes(program.len()));
+    if record == 0 {
+        let _ = VmmSys::close(ready);
+        return Result::Err(VmmSpawnError::VmmSpawnResource(0));
+    }
+    let bytes = name.as_bytes();
+    put_word(record +% VmmRecord::ReadyDescriptor, wrapping_u64(widen_i64(ready)));
+    put_word(record +% VmmRecord::Status, 0);
+    put_word(record +% VmmRecord::Done, 0);
+    put_word(record +% VmmRecord::Context, context);
+    put_word(record +% VmmRecord::NameLow, name_word(bytes, 0));
+    put_word(record +% VmmRecord::NameHigh, name_word(bytes, WORD_BYTES));
+    put_program(record +% VmmRecord::Filter, in program);
+    Result::Ok(VmmJob { record })
+}
+
+// The argument of the thread's entry.
+pub fn vmm_job_address(in job: VmmJob) -> u64 {
+    job.record
+}
+
+fn ready_descriptor(record: u64) -> i32 eff [Ffi[VmmSys]] {
+    wrapping_i32(wrapping_i64(get_word(record +% VmmRecord::ReadyDescriptor)))
+}
+
+fn drop_record(record: u64) eff [Ffi[VmmSys]] {
+    VmmSys::free(record);
+}
+
+// Frees a job whose thread was not created.
+pub fn vmm_job_discard(sink job: VmmJob) eff [Ffi[VmmSys]] {
+    let VmmJob { record } = job;
+    let _ = VmmSys::close(ready_descriptor(record));
+    drop_record(record);
+}
+
+// The first thing the new thread does: takes its name, installs the profile
+// and reports the outcome. `Some` of the job's context means go ahead.
+pub fn vmm_enter(job: u64) -> Option[u64] eff [Ffi[VmmSys]] {
+    let _ = VmmSys::prctl(PR_SET_NAME, job +% VmmRecord::NameLow, 0, 0, 0);
+    put_word(job +% VmmRecord::Tid, wrapping_u64(widen_i64(VmmSys::gettid())));
+    let status = match install_at(job +% VmmRecord::Filter) {
+        Result::Ok(_) => STATUS_INSTALLED,
+        Result::Err(refused) => {
+            let step: u64 = if refused.step == SeccompStep::StepNoNewPrivs {
+                0
+            } else {
+                1
+            };
+            put_word(job +% VmmRecord::Step, step);
+            put_word(job +% VmmRecord::Errno, widen_u64(refused.errno));
+            STATUS_REFUSED
+        }
+    };
+    put_word(job +% VmmRecord::Status, status);
+    let one: u64 = 1;
+    let _ = VmmSys::write_count(ready_descriptor(job), in one, WORD_BYTES);
+    if status == STATUS_INSTALLED {
+        Option::Some(get_word(job +% VmmRecord::Context))
+    } else {
+        Option::None
+    }
+}
+
+// The last thing the thread does: leaves `value` for `vmm_wait`.
+pub fn vmm_finish(job: u64, value: u64) eff [Ffi[VmmSys]] {
+    put_word(job +% VmmRecord::Value, value);
+    put_word(job +% VmmRecord::Done, 1);
+}
+
+// Waits up to `POLL_MS` for `descriptor` to be readable; a negative
+// descriptor only sleeps.
+fn wait_readable(descriptor: i32) -> bool eff [Ffi[VmmSys]] {
+    let mut item = VmmPollFd { fd: descriptor, events: POLL_READABLE, revents: 0 };
+    let (ready, errno) = VmmSys::poll(inout item, 1, POLL_MS);
+    if ready < 0 && errno != EINTR {
+        return false;
+    }
+    ready == 1 && (item.revents & POLL_READABLE) != 0
+}
+
+fn try_join(handle: u64) -> bool eff [Ffi[VmmSys]] {
+    let mut result: u64 = 0;
+    VmmSys::pthread_tryjoin_np(handle, inout result) == 0
+}
+
+fn join(handle: u64) eff [Ffi[VmmSys]] {
+    let mut result: u64 = 0;
+    let _ = VmmSys::pthread_join(handle, inout result);
+}
+
+fn refusal(record: u64) -> SeccompRefused eff [Ffi[VmmSys]] {
+    let step = if get_word(record +% VmmRecord::Step) == 0 {
+        SeccompStep::StepNoNewPrivs
+    } else {
+        SeccompStep::StepFilter
+    };
+    SeccompRefused { step, errno: wrapping_u32(get_word(record +% VmmRecord::Errno)) }
+}
+
+// Waits for the thread `handle` of `job` to report its install.
+pub fn vmm_started(sink job: VmmJob, handle: u64) -> Result[VmmThread, VmmSpawnError]
+    eff [Ffi[VmmSys]] {
+    let VmmJob { record } = job;
+    let ready = ready_descriptor(record);
+    let mut joined = false;
+    loop {
+        if wait_readable(ready) {
+            break;
+        }
+        if try_join(handle) {
+            joined = true;
+            break;
+        }
+    }
+    let _ = VmmSys::close(ready);
+    let status = get_word(record +% VmmRecord::Status);
+    if status == STATUS_INSTALLED {
+        let tid = get_word(record +% VmmRecord::Tid);
+        return Result::Ok(VmmThread { record, handle, tid, joined, delivered: false });
+    }
+    let error = if status == STATUS_REFUSED {
+        VmmSpawnError::VmmSpawnRefused(refusal(record))
+    } else {
+        VmmSpawnError::VmmSpawnLost
+    };
+    if !joined {
+        join(handle);
+    }
+    drop_record(record);
+    Result::Err(error)
+}
+
+// The value the thread's work left, once, or why there is none. After
+// `timeout_ms` with the thread still running, call again.
+pub fn vmm_wait(inout thread: VmmThread, timeout_ms: u64) -> Result[u64, VmmWaitError]
+    eff [Ffi[VmmSys]] {
+    if thread.delivered {
+        return Result::Err(VmmWaitError::VmmWaitKilled);
+    }
+    let mut waited: u64 = 0;
+    loop {
+        if !thread.joined {
+            thread.joined = try_join(thread.handle);
+        }
+        if thread.joined {
+            thread.delivered = true;
+            if get_word(thread.record +% VmmRecord::Done) == 1 {
+                return Result::Ok(get_word(thread.record +% VmmRecord::Value));
+            }
+            return Result::Err(VmmWaitError::VmmWaitKilled);
+        }
+        if waited >= timeout_ms {
+            return Result::Err(VmmWaitError::VmmWaitTimeout);
+        }
+        let _ = wait_readable(NO_DESCRIPTOR);
+        waited = waited +% wrapping_u64(widen_i64(POLL_MS));
+    }
+}
+
+// Whether the thread still exists.
+pub fn vmm_alive(in thread: VmmThread) -> bool eff [Ffi[VmmSys]] {
+    if thread.joined {
+        return false;
+    }
+    let process = VmmSys::getpid();
+    let (sent, _) = VmmSys::tgkill(process, wrapping_i32(wrapping_i64(thread.tid)), 0);
+    sent == 0
+}
+
+// Gives the thread up. A thread that still runs is detached and keeps its
+// record.
+pub fn vmm_release(sink thread: VmmThread) eff [Ffi[VmmSys]] {
+    let VmmThread { record, handle, tid: _, joined, delivered: _ } = thread;
+    if joined || try_join(handle) {
+        drop_record(record);
+    } else {
+        let _ = VmmSys::pthread_detach(handle);
+    }
+}

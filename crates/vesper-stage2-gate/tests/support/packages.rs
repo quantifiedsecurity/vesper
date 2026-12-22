@@ -585,6 +585,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/cli builds the platform bindings",
     ),
     (
+        "vesper-fiber-abi",
+        "native fiber stack switching in packages/vesper-fiber-abi",
+    ),
+    (
         "vesper-grammar-check",
         "the grammar parity check in .aspect/frontend-parity.axl",
     ),

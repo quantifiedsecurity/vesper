@@ -1,5 +1,5 @@
 //! The Vesper build (`vesper-port`): the table, index, batch update, lane
-//! kernels and Toeplitz hashes run in `vesper/src/*.ves`, through the
+//! kernels and Toeplitz hashes run in `packages/vesper-warp-shard/src/*.ves`, through the
 //! generated binding. These wrappers keep the caller's `BuildHasher`, the
 //! ISA choice and the conversions between the crate's types and words.
 

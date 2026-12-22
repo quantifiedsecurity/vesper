@@ -1,11 +1,11 @@
-//! The Vesper build of the lane kernels (`vesper/src/kernels.ves`). Every
+//! The Vesper build of the lane kernels (`packages/vesper-warp-shard/src/kernels.ves`). Every
 //! ISA path but [`IsaPath::Scalar`] runs the 128-bit source-vector form;
 //! `Scalar` runs the scalar loops, which are the reference semantics.
 
 use crate::port::binding as b;
 use crate::simd::{IsaPath, Kernels, LANES};
 
-/// The `op` word of `kernel_lanes_op` in `vesper/src/kernels.ves`.
+/// The `op` word of `kernel_lanes_op` in `packages/vesper-warp-shard/src/kernels.ves`.
 #[repr(u64)]
 #[derive(Clone, Copy)]
 enum LaneOp {

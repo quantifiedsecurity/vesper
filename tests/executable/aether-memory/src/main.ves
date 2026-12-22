@@ -1,0 +1,451 @@
+// Guest RAM transfers against a byte-at-a-time model, its authorizations, and
+// the VM generation ID device over it. The exit status is the number of the
+// first check that failed, or 0.
+use @vesper/aether-core::MemFault;
+use @vesper/aether-core::fork::VmGenId;
+use @vesper/aether-devices::{
+    VmGenIdDevice,
+    VmGenIdError,
+    vmgenid_device,
+    vmgenid_device_acpi_address,
+    vmgenid_device_boot,
+    vmgenid_device_current,
+    vmgenid_device_notifications,
+    vmgenid_device_read,
+    vmgenid_device_regenerate,
+    vmgenid_device_take_notification,
+    vmgenid_device_tree_node,
+};
+use @vesper/aether-memory::{
+    GuestMemory,
+    guest_memory,
+    guest_memory_authorizations,
+    guest_memory_contains,
+    guest_memory_read,
+    guest_memory_read_u16,
+    guest_memory_read_u32,
+    guest_memory_read_u64,
+    guest_memory_region,
+    guest_memory_regions,
+    guest_memory_write,
+    guest_memory_zero,
+};
+use @vesper/aether-virtio::DeviceAccess;
+
+const PAGE: u64 = 4096;
+// Every tested access starts this far below a boundary, or above it.
+const BEFORE: u64 = 16;
+const AFTER: u64 = 2;
+const BOUNDARIES: u64 = 5;
+const SIZES: u64 = 9;
+const FILL: u8 = 90;
+const GPA_LIMIT: u64 = 18446744073709551615;
+// Exit statuses.
+const BAD_LAYOUT: u64 = 1;
+const BAD_TRANSFER: u64 = 2;
+const BAD_WORD: u64 = 3;
+const BAD_AUTHORIZATION: u64 = 4;
+const BAD_DEVICE: u64 = 5;
+const BAD_PUBLICATION: u64 = 6;
+
+fn words(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(a);
+    r#out.push(b);
+    r#out.push(c);
+    r#out.push(d);
+    r#out.push(e);
+    r#out.push(f);
+    r#out
+}
+
+// Three one-page regions given out of order, the middle one apart from the
+// others.
+fn three() -> ChunkSeq[u64] {
+    words(16384, PAGE, 0, PAGE, 4096, PAGE)
+}
+
+fn refused(in layout: Slice[u64], wanted: u64) -> bool {
+    match guest_memory(in layout) {
+        Result::Ok(_) => false,
+        Result::Err(fault) => wanted == match fault {
+            MemFault::NoRegions => 1,
+            MemFault::MemTooManyRegions => 2,
+            MemFault::EmptyRegion => 3,
+            MemFault::MemUnaligned => 4,
+            MemFault::MemOverflow => 5,
+            MemFault::Overlap => 6,
+            MemFault::TooLarge => 7,
+            MemFault::OutOfBounds { gpa, len } => 8,
+        },
+    }
+}
+
+fn pair(gpa: u64, len: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(gpa);
+    r#out.push(len);
+    r#out
+}
+
+fn layouts() -> bool {
+    let none = ChunkSeq::new[u64]();
+    let empty = pair(0, 0);
+    let unaligned = pair(1, PAGE);
+    let wraps = pair(GPA_LIMIT -% 4095, PAGE);
+    let huge = pair(0, 1073741824 +% PAGE);
+    let mut odd = pair(0, PAGE);
+    odd.push(2 *% PAGE);
+    let overlapping = words(0, 8192, 4096, PAGE, 16384, PAGE);
+    let mut many = ChunkSeq::new[u64]();
+    for i in 0..17 {
+        many.push(i *% PAGE);
+        many.push(PAGE);
+    }
+    refused(in none.as_slice(), 1)
+        && refused(in many.as_slice(), 2)
+        && refused(in empty.as_slice(), 3)
+        && refused(in unaligned.as_slice(), 4)
+        && refused(in wraps.as_slice(), 5)
+        && refused(in overlapping.as_slice(), 6)
+        && refused(in huge.as_slice(), 7)
+        && refused(in odd.as_slice(), 4)
+}
+
+// The model: the host offset of `[gpa, gpa + len)` in regions at 0, 4096 and
+// 16384, or `GPA_LIMIT`.
+fn model(gpa: u64, len: u64) -> u64 {
+    if gpa +% len < gpa {
+        return GPA_LIMIT;
+    }
+    let end = gpa +% len;
+    if end <= PAGE {
+        gpa
+    } else if gpa >= PAGE && end <= 2 *% PAGE {
+        gpa
+    } else if gpa >= 4 *% PAGE && end <= 5 *% PAGE {
+        gpa -% 2 *% PAGE
+    } else {
+        GPA_LIMIT
+    }
+}
+
+fn size_of_case(i: u64) -> u64 {
+    if i < 3 {
+        i
+    } else if i == 3 {
+        7
+    } else if i == 4 {
+        8
+    } else if i == 5 {
+        16
+    } else if i == 6 {
+        127
+    } else {
+        // 4096 and 4097.
+        PAGE +% (i -% 7)
+    }
+}
+
+fn zeroes(length: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(length, 0);
+    bytes
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Writes, reads back and zeroes `size` bytes at `gpa`, checking the whole of
+// RAM against `shadow` after each.
+fn transfer(inout memory: GuestMemory, inout shadow: ChunkSeq[u8], gpa: u64, size: u64) -> bool {
+    let at = model(gpa, size);
+    let mapped = at != GPA_LIMIT;
+    let mut data = zeroes(size);
+    for i in 0..size {
+        data.try_set(i, wrapping_u8(i +% gpa +% 1));
+    }
+    let wrote = match guest_memory_write(inout memory, gpa, in data.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if mapped {
+        for i in 0..size {
+            shadow.try_set(at +% i, data.try_get(i).unwrap_or(0));
+        }
+    }
+    if wrote != mapped || !same(in memory.bytes.as_slice(), in shadow.as_slice()) {
+        return false;
+    }
+    let mut got = zeroes(size);
+    for i in 0..size {
+        got.try_set(i, FILL);
+    }
+    let read = match guest_memory_read(in memory, gpa, inout got[0..size]) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if read != mapped || guest_memory_contains(in memory, gpa, size) != mapped {
+        return false;
+    }
+    for i in 0..size {
+        let wanted = if mapped {
+            data.try_get(i).unwrap_or(0)
+        } else {
+            FILL
+        };
+        if got.try_get(i).unwrap_or(0) != wanted {
+            return false;
+        }
+    }
+    let zeroed = match guest_memory_zero(inout memory, gpa, size) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if mapped {
+        for i in 0..size {
+            shadow.try_set(at +% i, 0);
+        }
+    }
+    zeroed == mapped && same(in memory.bytes.as_slice(), in shadow.as_slice())
+}
+
+fn boundary(i: u64) -> u64 {
+    if i == 0 {
+        PAGE
+    } else if i == 1 {
+        2 *% PAGE
+    } else if i == 2 {
+        4 *% PAGE
+    } else if i == 3 {
+        5 *% PAGE
+    } else {
+        GPA_LIMIT
+    }
+}
+
+fn transfers(inout memory: GuestMemory) -> bool {
+    let mut shadow = zeroes(3 *% PAGE);
+    for b in 0..BOUNDARIES {
+        for delta in 0..(BEFORE +% AFTER) {
+            let gpa = boundary(b) -% BEFORE +% delta;
+            for s in 0..SIZES {
+                if !transfer(inout memory, inout shadow, gpa, size_of_case(s)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn typed_reads(inout memory: GuestMemory) -> bool {
+    let mut value = zeroes(8);
+    for i in 0..8 {
+        value.try_set(i, wrapping_u8(240 -% i *% 16));
+    }
+    match guest_memory_write(inout memory, 8184, in value.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let long = match guest_memory_read_u64(in memory, 8184) {
+        Result::Ok(word) => word == 9264081114510713072,
+        Result::Err(_) => false,
+    };
+    let half = match guest_memory_read_u16(in memory, 8184) {
+        Result::Ok(word) => word == 57584,
+        Result::Err(_) => false,
+    };
+    let full = match guest_memory_read_u32(in memory, 8184) {
+        Result::Ok(word) => word == 3234914544,
+        Result::Err(_) => false,
+    };
+    let past = match guest_memory_read_u16(in memory, 8191) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    // A length that wraps the address space reaches no byte.
+    let wrapped = match guest_memory_zero(inout memory, 8184, GPA_LIMIT) {
+        Result::Ok(_) => false,
+        Result::Err(fault) => match fault {
+            MemFault::OutOfBounds { gpa, len } => gpa == 8184 && len == GPA_LIMIT,
+            _ => false,
+        },
+    };
+    long && half && full && past && wrapped
+}
+
+fn authorizations(in memory: GuestMemory) -> bool {
+    let ranges = guest_memory_authorizations(in memory);
+    if ranges.len() != 3 || guest_memory_regions(in memory) != 3 {
+        return false;
+    }
+    for i in 0..3 {
+        let gpa = if i == 2 { 4 *% PAGE } else { i *% PAGE };
+        let listed = match ranges.try_get(i) {
+            Option::Some(range) => {
+                range.guest_start == gpa && range.byte_len == PAGE && match range.access {
+                    DeviceAccess::ReadWriteAccess => true,
+                    _ => false,
+                }
+            },
+            Option::None => false,
+        };
+        let placed = match guest_memory_region(in memory, i) {
+            Option::Some(region) =>
+                region.gpa == gpa && region.offset == i *% PAGE && region.len == PAGE,
+            Option::None => false,
+        };
+        if !listed || !placed {
+            return false;
+        }
+    }
+    match guest_memory_region(in memory, 3) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+// 0 accepted, 1 bad address, 2 zero, 3 reused, 4 unmapped at `gpa`.
+fn outcome(result: Result[(), VmGenIdError], gpa: u64) -> u64 {
+    match result {
+        Result::Ok(_) => 0,
+        Result::Err(error) => match error {
+            VmGenIdError::VmGenIdBadAddress => 1,
+            VmGenIdError::VmGenIdZero => 2,
+            VmGenIdError::VmGenIdReused => 3,
+            VmGenIdError::VmGenIdMemory(fault) => match fault {
+                MemFault::OutOfBounds { gpa: at, len } =>
+                    if at == gpa && len == 16 { 4 } else { 5 },
+                _ => 5,
+            },
+        },
+    }
+}
+
+fn holds(in d: VmGenIdDevice, in memory: GuestMemory, lo: u64, hi: u64) -> bool {
+    let mut bytes = zeroes(16);
+    match vmgenid_device_read(in d, in memory, inout bytes[0..16]) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    for i in 0..16 {
+        let word = if i < 8 { lo } else { hi };
+        let shift = wrapping_u32((i & 7) *% 8);
+        if bytes.try_get(i) != Option::Some(wrapping_u8(wrapping_shr_u64(word, shift))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn current_is(in d: VmGenIdDevice, lo: u64, hi: u64) -> bool {
+    match vmgenid_device_current(in d) {
+        Option::Some(id) => id.lo == lo && id.hi == hi,
+        Option::None => false,
+    }
+}
+
+fn publications(inout d: VmGenIdDevice, inout memory: GuestMemory, gpa: u64) -> bool {
+    let zero = VmGenId { lo: 0, hi: 0 };
+    let first = VmGenId { lo: 72623859790382856, hi: 2 };
+    let second = VmGenId { lo: 3, hi: 4 };
+    outcome(vmgenid_device_boot(inout d, inout memory, zero), gpa) == 2
+        && outcome(vmgenid_device_boot(inout d, inout memory, first), gpa) == 0
+        && holds(in d, in memory, first.lo, first.hi)
+        && !vmgenid_device_take_notification(inout d)
+        && vmgenid_device_notifications(in d) == 0
+        && outcome(vmgenid_device_regenerate(inout d, inout memory, first), gpa) == 3
+        && outcome(vmgenid_device_regenerate(inout d, inout memory, second), gpa) == 0
+        && holds(in d, in memory, second.lo, second.hi)
+        && current_is(in d, second.lo, second.hi)
+        && vmgenid_device_notifications(in d) == 1
+        && vmgenid_device_take_notification(inout d)
+        && !vmgenid_device_take_notification(inout d)
+}
+
+fn generation_device(inout memory: GuestMemory) -> u64 {
+    // Misaligned, and across a page boundary.
+    let misaligned = match vmgenid_device(4, 5) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let split = match vmgenid_device(PAGE -% 8, 5) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    if !misaligned || !split {
+        return BAD_DEVICE;
+    }
+    // In the hole between the second and third regions, above 4 GiB for the
+    // ACPI words.
+    let high: u64 = 4294967296 +% 2 *% PAGE;
+    match vmgenid_device(high, 7) {
+        Result::Err(_) => return BAD_DEVICE,
+        Result::Ok(found) => {
+            let mut d = found;
+            let (low_word, high_word) = vmgenid_device_acpi_address(in d);
+            let node = vmgenid_device_tree_node(in d);
+            if low_word != 8192 || high_word != 1 {
+                return BAD_DEVICE;
+            }
+            if node.reg_address != high
+                || node.reg_size != 16
+                || node.interrupt != 7
+                || !node.compatible.as_bytes().eq(in "microsoft,vmgenid".as_bytes())
+            {
+                return BAD_DEVICE;
+            }
+            let id = VmGenId { lo: 1, hi: 1 };
+            if outcome(vmgenid_device_boot(inout d, inout memory, id), high) != 4 {
+                return BAD_DEVICE;
+            }
+            match vmgenid_device_current(in d) {
+                Option::Some(_) => return BAD_DEVICE,
+                Option::None => {},
+            }
+        },
+    }
+    let at = 2 *% PAGE -% 16;
+    match vmgenid_device(at, 5) {
+        Result::Err(_) => BAD_DEVICE,
+        Result::Ok(found) => {
+            let mut d = found;
+            if publications(inout d, inout memory, at) {
+                0
+            } else {
+                BAD_PUBLICATION
+            }
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    if !layouts() {
+        return BAD_LAYOUT;
+    }
+    let layout = three();
+    let mut memory = match guest_memory(in layout.as_slice()) {
+        Result::Ok(memory) => memory,
+        Result::Err(_) => return BAD_LAYOUT,
+    };
+    if !transfers(inout memory) {
+        return BAD_TRANSFER;
+    }
+    if !typed_reads(inout memory) {
+        return BAD_WORD;
+    }
+    if !authorizations(in memory) {
+        return BAD_AUTHORIZATION;
+    }
+    generation_device(inout memory)
+}

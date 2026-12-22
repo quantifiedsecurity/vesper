@@ -1,0 +1,543 @@
+// Compares @vesper/aether-seccomp with the recorded numbers and programs,
+// evaluates the compiled profiles, and installs them in threads and children.
+
+use @vesper-test/golden::{
+    Call,
+    Index,
+    arg,
+    call,
+    call_count,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_word,
+    push_words,
+};
+use @vesper/aether-core::seccomp::{SeccompFault, seccomp_evaluate, seccomp_validate};
+use @vesper/aether-seccomp::{
+    AUDIT_ARCH_AARCH64,
+    AUDIT_ARCH_X86_64,
+    KVM_GET_ONE_REG,
+    KVM_GET_REGS,
+    KVM_IRQ_LINE,
+    KVM_RUN,
+    KVM_SET_ONE_REG,
+    KVM_SET_SREGS,
+    KVM_SIGNAL_MSI,
+    SECCOMP_ACTION_ALLOW,
+    SECCOMP_ACTION_ERRNO,
+    SECCOMP_ACTION_KILL_PROCESS,
+    SECCOMP_ACTION_KILL_THREAD,
+    SeccompAction,
+    SeccompArch,
+    SeccompCall,
+    SeccompProbe,
+    SeccompProfile,
+    SeccompProfileError,
+    SeccompStep,
+    UFFDIO_CONTINUE,
+    VmmSpawnError,
+    VmmThread,
+    VmmWaitError,
+    compile_profile,
+    install_seccomp,
+    seccomp_audit_arch,
+    seccomp_call_number,
+    seccomp_host_arch,
+    seccomp_probe,
+    vmm_alive,
+    vmm_enter,
+    vmm_finish,
+    vmm_ioctls,
+    vmm_job,
+    vmm_job_address,
+    vmm_job_discard,
+    vmm_profile,
+    vmm_release,
+    vmm_started,
+    vmm_wait,
+};
+
+// The rows of the golden, so an emptied one cannot pass.
+const ROWS: u64 = 72;
+const EPERM: u16 = 1;
+const EINVAL: u32 = 22;
+const DENIED: u32 = 0x00050001;
+const NEGATIVE_EPERM: i64 = -1;
+const NEGATIVE_EBADF: i64 = -9;
+const TCGETS: u32 = 0x5401;
+const KVM_CREATE_VM: u32 = 0xae01;
+const SWEEP: u32 = 1024;
+const TOO_MANY_IOCTLS: u32 = 400;
+const HIGH_BITS: u64 = 0xffffffff00000000;
+const SIGSYS: i32 = 31;
+const SIGNAL_MASK: i32 = 0x7f;
+const EXIT_SHIFT: u32 = 8;
+const WAIT_MS: u64 = 10000;
+const RAN_UNFILTERED: i32 = 50;
+const SLEEP_NANOSECONDS: i64 = 200000000;
+const SHORT_MS: u64 = 10;
+
+// What a thread of the live checks does; its job's context.
+enum Work: _ {
+    ProbeKvm = 1,
+    CallGetpid = 2,
+    Sleep = 3,
+    // Ends the whole process, so work that runs after a refused install shows.
+    Abort = 4,
+}
+
+fn number_call(i: u64) -> SeccompCall {
+    match i {
+        0 => SeccompCall::SysRead,
+        1 => SeccompCall::SysWrite,
+        2 => SeccompCall::SysReadv,
+        3 => SeccompCall::SysWritev,
+        4 => SeccompCall::SysPread64,
+        5 => SeccompCall::SysPwrite64,
+        6 => SeccompCall::SysClose,
+        7 => SeccompCall::SysIoctl,
+        8 => SeccompCall::SysPpoll,
+        9 => SeccompCall::SysEpollPwait,
+        10 => SeccompCall::SysEventfd2,
+        11 => SeccompCall::SysFutex,
+        12 => SeccompCall::SysMmap,
+        13 => SeccompCall::SysMunmap,
+        14 => SeccompCall::SysMprotect,
+        15 => SeccompCall::SysMadvise,
+        16 => SeccompCall::SysBrk,
+        17 => SeccompCall::SysRtSigreturn,
+        18 => SeccompCall::SysRtSigprocmask,
+        19 => SeccompCall::SysSigaltstack,
+        20 => SeccompCall::SysExit,
+        21 => SeccompCall::SysExitGroup,
+        22 => SeccompCall::SysClockGettime,
+        23 => SeccompCall::SysSchedYield,
+        24 => SeccompCall::SysGetrandom,
+        25 => SeccompCall::SysGettid,
+        26 => SeccompCall::SysTgkill,
+        27 => SeccompCall::SysOpenat,
+        28 => SeccompCall::SysSocket,
+        29 => SeccompCall::SysExecve,
+        30 => SeccompCall::SysGetpid,
+        _ => SeccompCall::SysPtrace,
+    }
+}
+
+fn arch_of(word: u64) -> SeccompArch {
+    if word == 0 {
+        SeccompArch::SeccompX86_64
+    } else {
+        SeccompArch::SeccompAarch64
+    }
+}
+
+fn action_of(code: u64, errno: u64) -> SeccompAction {
+    match code {
+        0 => SeccompAction::ActionKillProcess,
+        1 => SeccompAction::ActionKillThread,
+        _ => SeccompAction::ActionErrno(wrapping_u16(errno)),
+    }
+}
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn compiled(in profile: SeccompProfile) -> ChunkSeq[u64] {
+    match compile_profile(in profile) {
+        Result::Ok(program) => program,
+        Result::Err(_) => ChunkSeq::new[u64](),
+    }
+}
+
+fn replay_row(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let (a, b) = name(in text, c);
+    let mut got = ChunkSeq::new[u8]();
+    if text[a..b].eq(in "number".as_bytes()) {
+        let call = number_call(arg_word(in text, in ix, c, 0));
+        let arch = arch_of(arg_word(in text, in ix, c, 1));
+        push_word(inout got, widen_u64(seccomp_call_number(call, arch)));
+    } else {
+        let arch = arch_of(arg_word(in text, in ix, c, 0));
+        let action = action_of(arg_word(in text, in ix, c, 1), arg_word(in text, in ix, c, 2));
+        let profile = vmm_profile(arch, action);
+        let program = compiled(in profile);
+        push_words(inout got, in program.as_slice());
+    }
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn replay_all() -> bool {
+    let text = include_str("data/aether-seccomp.calls").as_bytes();
+    let ix = index(in text);
+    let mut all_match = call_count(in ix) == ROWS;
+    for i in 0..call_count(in ix) {
+        all_match = replay_row(in text, in ix, call(in ix, i)) && all_match;
+    }
+    all_match
+}
+
+// What `program` answers for call `number` of architecture `audit` with
+// `request` as its second argument.
+fn run(in program: ChunkSeq[u64], audit: u32, number: u32, request: u64) -> u32 {
+    let mut args = ChunkSeq::new[u64]();
+    args.push(3);
+    args.push(request);
+    args.push(0);
+    args.push(0);
+    args.push(0);
+    args.push(0);
+    match seccomp_evaluate(in program.as_slice(), number, audit, 0, 0, in args.as_slice()) {
+        Result::Ok(action) => action,
+        Result::Err(_) => SECCOMP_ACTION_KILL_THREAD,
+    }
+}
+
+fn listed(in allowed: ChunkSeq[u32], number: u32) -> bool {
+    let mut found = false;
+    for i in 0..allowed.len() {
+        found = found || allowed.try_get(i).unwrap_or(0) == number;
+    }
+    found
+}
+
+fn profile_allows_its_list_only(arch: SeccompArch) -> bool {
+    let profile = vmm_profile(arch, SeccompAction::ActionErrno(EPERM));
+    let program = compiled(in profile);
+    let audit = seccomp_audit_arch(arch);
+    let ioctl = seccomp_call_number(SeccompCall::SysIoctl, arch);
+    let mut ok = match seccomp_validate(in program.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    for number in 0..SWEEP {
+        if number != ioctl {
+            let want = if listed(in profile.allowed, number) {
+                SECCOMP_ACTION_ALLOW
+            } else {
+                DENIED
+            };
+            ok = ok && run(in program, audit, number, 0) == want;
+        }
+    }
+    let requests = vmm_ioctls(arch);
+    for i in 0..requests.len() {
+        let request = widen_u64(requests.try_get(i).unwrap_or(0));
+        ok = ok && run(in program, audit, ioctl, request) == SECCOMP_ACTION_ALLOW;
+        // Only the low word of the request is compared.
+        ok = ok && run(in program, audit, ioctl, request | HIGH_BITS) == SECCOMP_ACTION_ALLOW;
+    }
+    ok = ok && run(in program, audit, ioctl, widen_u64(TCGETS)) == DENIED;
+    ok = ok && run(in program, audit, ioctl, widen_u64(KVM_CREATE_VM)) == DENIED;
+    let other = if audit == AUDIT_ARCH_X86_64 {
+        AUDIT_ARCH_AARCH64
+    } else {
+        AUDIT_ARCH_X86_64
+    };
+    ok && run(in program, other, 0, 0) == SECCOMP_ACTION_KILL_PROCESS
+}
+
+fn ioctl_answer(arch: SeccompArch, request: u32) -> u32 {
+    let profile = vmm_profile(arch, SeccompAction::ActionErrno(EPERM));
+    let program = compiled(in profile);
+    let ioctl = seccomp_call_number(SeccompCall::SysIoctl, arch);
+    run(in program, seccomp_audit_arch(arch), ioctl, widen_u64(request))
+}
+
+fn arm_profile_allows_the_arm_run_loop_only() -> bool {
+    let arm = SeccompArch::SeccompAarch64;
+    let allowed = ioctl_answer(arm, KVM_RUN) == SECCOMP_ACTION_ALLOW
+        && ioctl_answer(arm, KVM_GET_ONE_REG) == SECCOMP_ACTION_ALLOW
+        && ioctl_answer(arm, KVM_SET_ONE_REG) == SECCOMP_ACTION_ALLOW
+        && ioctl_answer(arm, KVM_IRQ_LINE) == SECCOMP_ACTION_ALLOW
+        && ioctl_answer(arm, KVM_SIGNAL_MSI) == SECCOMP_ACTION_ALLOW
+        && ioctl_answer(arm, UFFDIO_CONTINUE) == SECCOMP_ACTION_ALLOW;
+    let denied = ioctl_answer(arm, KVM_GET_REGS) == DENIED
+        && ioctl_answer(arm, KVM_SET_SREGS) == DENIED
+        && ioctl_answer(SeccompArch::SeccompX86_64, KVM_GET_ONE_REG) == DENIED;
+    let profile = vmm_profile(arm, SeccompAction::ActionKillThread);
+    let program = compiled(in profile);
+    let getpid = seccomp_call_number(SeccompCall::SysGetpid, arm);
+    allowed
+        && denied
+        && run(in program, AUDIT_ARCH_AARCH64, getpid, 0) == SECCOMP_ACTION_KILL_THREAD
+}
+
+fn oversized_and_unlisted_profiles_are_refused() -> bool {
+    let mut listed_ioctl = vmm_profile(
+        SeccompArch::SeccompX86_64,
+        SeccompAction::ActionKillProcess,
+    );
+    listed_ioctl.allowed.push(
+        seccomp_call_number(SeccompCall::SysIoctl, SeccompArch::SeccompX86_64),
+    );
+    let first = match compile_profile(in listed_ioctl) {
+        Result::Err(SeccompProfileError::SeccompIoctlInPlainAllowlist) => true,
+        _ => false,
+    };
+    let mut wide = vmm_profile(SeccompArch::SeccompX86_64, SeccompAction::ActionKillProcess);
+    wide.ioctl_requests = ChunkSeq::new[u32]();
+    for request in 0..TOO_MANY_IOCTLS {
+        wide.ioctl_requests.push(request);
+    }
+    let second = match compile_profile(in wide) {
+        Result::Err(SeccompProfileError::SeccompBadProgram(SeccompFault::TooLong)) => true,
+        _ => false,
+    };
+    first && second
+}
+
+fn current(probe: SeccompProbe) -> i64 eff [Ffi[VmmSys]] {
+    seccomp_probe(probe)
+}
+
+// Installs the profile on a child's only thread and probes it.
+fn child_install() -> i32 eff [Ffi[VmmSys]] {
+    let profile = vmm_profile(host_arch(), SeccompAction::ActionErrno(EPERM));
+    let program = compiled(in profile);
+    if current(SeccompProbe::ProbeGetpid) <= 0 {
+        return 1;
+    }
+    match install_seccomp(in program.as_slice()) {
+        Result::Ok(_) => {}
+        Result::Err(_) => return 2,
+    }
+    if current(SeccompProbe::ProbeGetpid) != NEGATIVE_EPERM {
+        return 3;
+    }
+    if current(SeccompProbe::ProbeSocket) != NEGATIVE_EPERM {
+        return 4;
+    }
+    if current(SeccompProbe::ProbeIoctl(KVM_RUN)) != NEGATIVE_EBADF {
+        return 5;
+    }
+    if current(SeccompProbe::ProbeIoctl(TCGETS)) != NEGATIVE_EPERM {
+        return 6;
+    }
+    0
+}
+
+fn host_arch() -> SeccompArch eff [Ffi[VmmSys]] {
+    seccomp_host_arch().unwrap_or(SeccompArch::SeccompX86_64)
+}
+
+fn vmm(job: u64) -> u64 eff [Ffi[VmmSys], Ffi[Threads]] {
+    match vmm_enter(job) {
+        Option::Some(work) => {
+            if work == Work::ProbeKvm {
+                let kvm = seccomp_probe(SeccompProbe::ProbeIoctl(KVM_RUN));
+                vmm_finish(job, if kvm == NEGATIVE_EBADF { 1 } else { 0 });
+            } else if work == Work::Abort {
+                Threads::_exit(RAN_UNFILTERED);
+            } else if work == Work::CallGetpid {
+                let _ = seccomp_probe(SeccompProbe::ProbeGetpid);
+                vmm_finish(job, 1);
+            } else {
+                // `ppoll` on nothing: a wait the profile allows.
+                let mut nothing: u64 = 0;
+                let pause = Timespec { seconds: 0, nanoseconds: SLEEP_NANOSECONDS };
+                let _ = Threads::ppoll(inout nothing, 0, in pause, 0);
+                vmm_finish(job, 1);
+            }
+        }
+        Option::None => {}
+    }
+    0
+}
+
+struct Started {
+    thread: VmmThread,
+    handle: u64,
+}
+
+fn start(label: Str, in program: ChunkSeq[u64], work: u64) -> Result[Started, VmmSpawnError]
+    eff [Ffi[VmmSys], Ffi[Threads]] {
+    let job = match vmm_job(label, in program.as_slice(), work) {
+        Result::Ok(job) => job,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut handle: u64 = 0;
+    if Threads::pthread_create(inout handle, 0, vmm, vmm_job_address(in job)) != 0 {
+        vmm_job_discard(sink job);
+        return Result::Err(VmmSpawnError::VmmSpawnLost);
+    }
+    match vmm_started(sink job, handle) {
+        Result::Ok(thread) => Result::Ok(Started { thread, handle }),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn finished(sink started: Started, want: u64) -> bool eff [Ffi[VmmSys]] {
+    let Started { thread, handle: _ } = started;
+    let mut running = thread;
+    let ok = match vmm_wait(inout running, WAIT_MS) {
+        Result::Ok(value) => value == want,
+        Result::Err(_) => false,
+    };
+    vmm_release(sink running);
+    ok
+}
+
+fn died(sink started: Started) -> bool eff [Ffi[VmmSys]] {
+    let Started { thread, handle: _ } = started;
+    let mut running = thread;
+    let killed = match vmm_wait(inout running, WAIT_MS) {
+        Result::Err(VmmWaitError::VmmWaitKilled) => true,
+        _ => false,
+    };
+    let gone = !vmm_alive(in running);
+    vmm_release(sink running);
+    killed && gone
+}
+
+// A thread that outlasts a short wait, under its name cut to the kernel's
+// length.
+fn outlasts(sink started: Started) -> bool eff [Ffi[VmmSys], Ffi[Threads]] {
+    let Started { thread, handle } = started;
+    let mut running = thread;
+    let mut label = ThreadName { low: 0, high: 0 };
+    let named = Threads::pthread_getname_np(handle, inout label, 16) == 0
+        && label.low == SLEEPER_LOW
+        && label.high == SLEEPER_HIGH;
+    let alive = vmm_alive(in running) && running.thread_id() != 0;
+    let early = match vmm_wait(inout running, SHORT_MS) {
+        Result::Err(VmmWaitError::VmmWaitTimeout) => true,
+        _ => false,
+    };
+    let late = match vmm_wait(inout running, WAIT_MS) {
+        Result::Ok(value) => value == 1,
+        Result::Err(_) => false,
+    };
+    vmm_release(sink running);
+    named && alive && early && late
+}
+
+// "vmm-sleeper-wit" and its terminator, as two little-endian words.
+const SLEEPER_LOW: u64 = 0x65656c732d6d6d76;
+const SLEEPER_HIGH: u64 = 0x007469772d726570;
+
+fn refused_installs_run_nothing() -> bool eff [Ffi[VmmSys], Ffi[Threads]] {
+    // A program that does not end in a return: the kernel refuses it.
+    let mut unfinished = ChunkSeq::new[u64]();
+    unfinished.push(0);
+    let thread = match start("vmm-refused", in unfinished, Work::Abort) {
+        Result::Err(VmmSpawnError::VmmSpawnRefused(refused)) => {
+            refused.step == SeccompStep::StepFilter && refused.errno == EINVAL
+        }
+        _ => false,
+    };
+    let own = match install_seccomp(in unfinished.as_slice()) {
+        Result::Err(refused) => {
+            refused.step == SeccompStep::StepProgram && refused.errno == EINVAL
+        }
+        Result::Ok(_) => false,
+    };
+    thread && own
+}
+
+fn threads_run_under_their_profile() -> bool eff [Ffi[VmmSys], Ffi[Threads]] {
+    let profile = vmm_profile(host_arch(), SeccompAction::ActionKillThread);
+    let program = compiled(in profile);
+    let allowed = match start("vmm-ok", in program, Work::ProbeKvm) {
+        Result::Ok(started) => finished(sink started, 1),
+        Result::Err(_) => false,
+    };
+    let denied = match start("vmm-denied", in program, Work::CallGetpid) {
+        Result::Ok(started) => died(sink started),
+        Result::Err(_) => false,
+    };
+    let slept = match start("vmm-sleeper-with-a-long-name", in program, Work::Sleep) {
+        Result::Ok(started) => outlasts(sink started),
+        Result::Err(_) => false,
+    };
+    // The filter bound only those threads.
+    allowed && denied && slept && current(SeccompProbe::ProbeGetpid) > 0
+}
+
+// Runs a child and returns its wait status.
+fn child_status(kill_process: bool) -> Option[i32] eff [Ffi[VmmSys], Ffi[Threads]] {
+    let (child, _) = Threads::fork();
+    if child < 0 {
+        return Option::None;
+    }
+    if child == 0 {
+        if kill_process {
+            let profile = vmm_profile(host_arch(), SeccompAction::ActionKillProcess);
+            let program = compiled(in profile);
+            match start("vmm-kp", in program, Work::CallGetpid) {
+                Result::Ok(started) => {
+                    let _ = died(sink started);
+                }
+                Result::Err(_) => Threads::_exit(1),
+            }
+            // Only reached if the process outlived the denied call.
+            Threads::_exit(2);
+        }
+        Threads::_exit(child_install());
+    }
+    let mut status: i32 = 0;
+    let (waited, _) = Threads::waitpid(child, inout status, 0);
+    if waited != child {
+        return Option::None;
+    }
+    Option::Some(status)
+}
+
+// Whether this kernel lets a process install a filter at all.
+fn can_install() -> bool eff [Ffi[VmmSys], Ffi[Threads]] {
+    match child_status(false) {
+        Option::Some(status) => status != 2 << EXIT_SHIFT,
+        Option::None => false,
+    }
+}
+
+fn live() -> u64 eff [Ffi[VmmSys], Ffi[Threads]] {
+    if !can_install() {
+        return 0;
+    }
+    match child_status(false) {
+        Option::Some(status) => {
+            if status != 0 {
+                return 6;
+            }
+        }
+        Option::None => return 6,
+    }
+    if !refused_installs_run_nothing() {
+        return 7;
+    }
+    if !threads_run_under_their_profile() {
+        return 8;
+    }
+    match child_status(true) {
+        Option::Some(status) => {
+            if status & SIGNAL_MASK != SIGSYS {
+                return 9;
+            }
+        }
+        Option::None => return 9,
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[VmmSys], Ffi[Threads]] {
+    if !replay_all() {
+        return 1;
+    }
+    if !profile_allows_its_list_only(SeccompArch::SeccompX86_64) {
+        return 2;
+    }
+    if !profile_allows_its_list_only(SeccompArch::SeccompAarch64) {
+        return 3;
+    }
+    if !arm_profile_allows_the_arm_run_loop_only() {
+        return 4;
+    }
+    if !oversized_and_unlisted_profiles_are_refused() {
+        return 5;
+    }
+    live()
+}

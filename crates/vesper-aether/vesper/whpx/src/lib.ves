@@ -1,0 +1,305 @@
+// The Windows Hypervisor Platform port-write guest (Windows x86-64): a
+// real-mode program that writes one byte to an I/O port, run until that exit.
+
+pub const WHPX_TEST_PORT: u16 = 0x10;
+
+// What keeps the platform from being used.
+pub copy enum WhpxUnavailable {
+    WhpxRefused {
+        op: WhpxCall,
+        hresult: i32,
+    },
+    // The platform is there; no hypervisor is running under it.
+    WhpxNoHypervisor,
+}
+
+// The call an error names.
+pub copy enum WhpxCall {
+    CallGetCapability,
+    CallAllocate,
+    CallCreatePartition,
+    CallSetPartitionProperty,
+    CallSetupPartition,
+    CallMapGpaRange,
+    CallCreateVirtualProcessor,
+    CallSetRegisters,
+    CallRunVirtualProcessor,
+}
+
+pub copy enum WhpxError {
+    WhpxHostUnavailable(WhpxUnavailable),
+    WhpxApi {
+        op: WhpxCall,
+        hresult: i32,
+    },
+    WhpxUnexpectedExit(u32),
+    WhpxUnexpectedPortAccess {
+        port: u16,
+        access_info: u32,
+    },
+}
+
+pub copy struct WhpxGuestRun {
+    pub port: u16,
+    pub value: u8,
+}
+
+const PAGE_BYTES: u64 = 4096;
+const MEM_COMMIT_RESERVE: u32 = 0x3000;
+const MEM_RELEASE: u32 = 0x8000;
+const PAGE_READWRITE: u32 = 4;
+// 0x8007000e as an `HRESULT`.
+const E_OUTOFMEMORY: i32 = -2147024882;
+
+const CAPABILITY_HYPERVISOR_PRESENT: i32 = 0;
+const PROPERTY_PROCESSOR_COUNT: i32 = 0x1fff;
+const MAP_READ_EXECUTE: i32 = 5;
+const REGISTER_RIP: u64 = 16;
+const REGISTER_RFLAGS: u64 = 17;
+const REGISTER_CS: u64 = 19;
+const REGISTER_COUNT: u32 = 3;
+const EXIT_IO_PORT_ACCESS: u32 = 2;
+
+const VP_COUNT: u64 = 1;
+const BOOT_VP: u32 = 0;
+const CODE_GPA: u64 = 0;
+// `mov al, value; out port, al`, then `hlt` for the rest of the page.
+const MOV_AL_IMMEDIATE: u64 = 0xb0;
+const OUT_IMMEDIATE_AL: u64 = 0xe6;
+const HLT_EIGHT: u64 = 0xf4f4f4f4f4f4f4f4;
+const HLT_HIGH_HALF: u64 = 0xf4f4f4f400000000;
+const VALUE_SHIFT: u32 = 8;
+const OUT_SHIFT: u32 = 16;
+const PORT_SHIFT: u32 = 24;
+// The real-mode code segment: limit 0xffff, selector 0, then the attributes
+// (present, ring zero, code, accessed).
+const CS_LIMIT: u64 = 0xffff;
+const CS_ATTRIBUTES: u64 = 0x9b;
+const CS_ATTRIBUTES_SHIFT: u32 = 48;
+const RFLAGS_RESERVED_ONE: u64 = 2;
+// `WHV_X64_IO_PORT_ACCESS_INFO`: a write of one byte, no string or repeat.
+const BYTE_PORT_WRITE: u32 = 3;
+
+// The scratch page: three 16-byte register values, their names, the arguments
+// and results passed by address, and the 224-byte exit context.
+enum Scratch: _ {
+    Values = 0,
+    Names = 64,
+    Property = 96,
+    Present = 112,
+    Handle = 128,
+    Exit = 256,
+}
+
+// The fields of the exit context the guest's exit uses.
+enum ExitField: _ {
+    Reason = 0,
+    AccessInfo = 68,
+    Port = 72,
+    Rax = 80,
+}
+
+const EXIT_BYTES: u32 = 224;
+const REGISTER_VALUE_BYTES: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const HALF_BYTES: u64 = 4;
+const NAME_BYTES: u64 = 4;
+const PORT_BYTES: u64 = 2;
+
+fn get(address: u64, length: u64) -> u64 eff [Ffi[WinMemory]] {
+    let mut value: u64 = 0;
+    WinMemory::load(inout value, address, length);
+    value
+}
+
+fn put(address: u64, value: u64, length: u64) eff [Ffi[WinMemory]] {
+    WinMemory::store(address, in value, length);
+}
+
+fn allocate() -> u64 eff [Ffi[WinMemory]] {
+    WinMemory::VirtualAlloc(0, PAGE_BYTES, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+}
+
+fn release(address: u64) eff [Ffi[WinMemory]] {
+    let _ = WinMemory::VirtualFree(address, 0, MEM_RELEASE);
+}
+
+// Whether a hypervisor answers, using the scratch page `scratch`.
+fn present(scratch: u64) -> Result[(), WhpxUnavailable] eff [Ffi[Whpx], Ffi[WinMemory]] {
+    put(scratch +% Scratch::Present, 0, WORD_BYTES);
+    let hresult = Whpx::WHvGetCapability(
+        CAPABILITY_HYPERVISOR_PRESENT,
+        scratch +% Scratch::Present,
+        wrapping_u32(HALF_BYTES),
+        0,
+    );
+    if hresult < 0 {
+        Result::Err(WhpxUnavailable::WhpxRefused { op: WhpxCall::CallGetCapability, hresult })
+    } else if get(scratch +% Scratch::Present, HALF_BYTES) == 0 {
+        Result::Err(WhpxUnavailable::WhpxNoHypervisor)
+    } else {
+        Result::Ok(())
+    }
+}
+
+// Query Windows Hypervisor Platform availability.
+pub fn probe_whpx() -> Result[(), WhpxUnavailable] eff [Ffi[Whpx], Ffi[WinMemory]] {
+    let scratch = allocate();
+    if scratch == 0 {
+        return Result::Err(WhpxUnavailable::WhpxRefused {
+            op: WhpxCall::CallAllocate,
+            hresult: E_OUTOFMEMORY,
+        });
+    }
+    let answer = present(scratch);
+    release(scratch);
+    answer
+}
+
+fn check(op: WhpxCall, hresult: i32) -> Result[(), WhpxError] {
+    if hresult < 0 {
+        Result::Err(WhpxError::WhpxApi { op, hresult })
+    } else {
+        Result::Ok(())
+    }
+}
+
+// Writes the guest program: its four instruction bytes, then `hlt`.
+fn write_guest(code: u64, value: u8) eff [Ffi[WinMemory]] {
+    for word in 0..PAGE_BYTES / WORD_BYTES {
+        put(code +% word *% WORD_BYTES, HLT_EIGHT, WORD_BYTES);
+    }
+    let program = MOV_AL_IMMEDIATE
+        | wrapping_shl_u64(widen_u64(widen_u32(value)), VALUE_SHIFT)
+        | wrapping_shl_u64(OUT_IMMEDIATE_AL, OUT_SHIFT)
+        | wrapping_shl_u64(widen_u64(widen_u32(WHPX_TEST_PORT)), PORT_SHIFT)
+        | HLT_HIGH_HALF;
+    put(code, program, WORD_BYTES);
+}
+
+// The register names and values that start the guest in real mode at
+// `CODE_GPA`.
+fn write_registers(scratch: u64) eff [Ffi[WinMemory]] {
+    let names = scratch +% Scratch::Names;
+    put(names, REGISTER_CS, NAME_BYTES);
+    put(names +% NAME_BYTES, REGISTER_RIP, NAME_BYTES);
+    put(names +% 2 *% NAME_BYTES, REGISTER_RFLAGS, NAME_BYTES);
+    let values = scratch +% Scratch::Values;
+    let attributes = wrapping_shl_u64(CS_ATTRIBUTES, CS_ATTRIBUTES_SHIFT);
+    put(values, CODE_GPA, WORD_BYTES);
+    put(values +% WORD_BYTES, CS_LIMIT | attributes, WORD_BYTES);
+    put(values +% REGISTER_VALUE_BYTES, CODE_GPA, WORD_BYTES);
+    put(values +% REGISTER_VALUE_BYTES +% WORD_BYTES, 0, WORD_BYTES);
+    put(values +% 2 *% REGISTER_VALUE_BYTES, RFLAGS_RESERVED_ONE, WORD_BYTES);
+    put(values +% 2 *% REGISTER_VALUE_BYTES +% WORD_BYTES, 0, WORD_BYTES);
+}
+
+// Sets up `partition` with one processor over the guest page at `code`, runs
+// it to its first exit and reads the port write.
+fn run_partition(partition: u64, scratch: u64, code: u64) -> Result[WhpxGuestRun, WhpxError]
+    eff [Ffi[Whpx], Ffi[WinMemory]] {
+    put(scratch +% Scratch::Property, VP_COUNT, WORD_BYTES);
+    let property = Whpx::WHvSetPartitionProperty(
+        partition,
+        PROPERTY_PROCESSOR_COUNT,
+        scratch +% Scratch::Property,
+        wrapping_u32(HALF_BYTES),
+    );
+    match check(WhpxCall::CallSetPartitionProperty, property) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    match check(WhpxCall::CallSetupPartition, Whpx::WHvSetupPartition(partition)) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    let mapped = Whpx::WHvMapGpaRange(partition, code, CODE_GPA, PAGE_BYTES, MAP_READ_EXECUTE);
+    match check(WhpxCall::CallMapGpaRange, mapped) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    let created = Whpx::WHvCreateVirtualProcessor(partition, BOOT_VP, 0);
+    match check(WhpxCall::CallCreateVirtualProcessor, created) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    write_registers(scratch);
+    let set = Whpx::WHvSetVirtualProcessorRegisters(
+        partition,
+        BOOT_VP,
+        scratch +% Scratch::Names,
+        REGISTER_COUNT,
+        scratch +% Scratch::Values,
+    );
+    match check(WhpxCall::CallSetRegisters, set) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    let exit = scratch +% Scratch::Exit;
+    let ran = Whpx::WHvRunVirtualProcessor(partition, BOOT_VP, exit, EXIT_BYTES);
+    match check(WhpxCall::CallRunVirtualProcessor, ran) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => {}
+    }
+    let reason = wrapping_u32(get(exit +% ExitField::Reason, HALF_BYTES));
+    if reason != EXIT_IO_PORT_ACCESS {
+        return Result::Err(WhpxError::WhpxUnexpectedExit(reason));
+    }
+    let port = wrapping_u16(get(exit +% ExitField::Port, PORT_BYTES));
+    let access_info = wrapping_u32(get(exit +% ExitField::AccessInfo, HALF_BYTES));
+    if port != WHPX_TEST_PORT || access_info != BYTE_PORT_WRITE {
+        return Result::Err(WhpxError::WhpxUnexpectedPortAccess { port, access_info });
+    }
+    Result::Ok(WhpxGuestRun { port, value: wrapping_u8(get(exit +% ExitField::Rax, 1)) })
+}
+
+// Creates a partition, runs the guest in it and deletes it. A partition that
+// cannot be deleted may still hold the guest page, which is then kept.
+fn run_with(scratch: u64, code: u64) -> Result[WhpxGuestRun, WhpxError]
+    eff [Ffi[Whpx], Ffi[WinMemory]] {
+    put(scratch +% Scratch::Handle, 0, WORD_BYTES);
+    let created = Whpx::WHvCreatePartition(scratch +% Scratch::Handle);
+    match check(WhpxCall::CallCreatePartition, created) {
+        Result::Err(error) => {
+            release(code);
+            return Result::Err(error);
+        }
+        Result::Ok(_) => {}
+    }
+    let partition = get(scratch +% Scratch::Handle, WORD_BYTES);
+    let run = run_partition(partition, scratch, code);
+    if Whpx::WHvDeletePartition(partition) >= 0 {
+        release(code);
+    }
+    run
+}
+
+// Runs a fixed 16-bit guest until its first port exit: it writes `value` to
+// `WHPX_TEST_PORT`.
+pub fn run_whpx_port_write_guest(value: u8) -> Result[WhpxGuestRun, WhpxError]
+    eff [Ffi[Whpx], Ffi[WinMemory]] {
+    match probe_whpx() {
+        Result::Err(unavailable) => {
+            return Result::Err(WhpxError::WhpxHostUnavailable(unavailable));
+        }
+        Result::Ok(_) => {}
+    }
+    let scratch = allocate();
+    let code = allocate();
+    if scratch == 0 || code == 0 {
+        if scratch != 0 {
+            release(scratch);
+        }
+        if code != 0 {
+            release(code);
+        }
+        return Result::Err(WhpxError::WhpxApi {
+            op: WhpxCall::CallAllocate,
+            hresult: E_OUTOFMEMORY,
+        });
+    }
+    write_guest(code, value);
+    let run = run_with(scratch, code);
+    release(scratch);
+    run
+}

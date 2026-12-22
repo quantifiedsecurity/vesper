@@ -1,0 +1,974 @@
+// The descriptor codec, guest authorization and the packed queue of
+// `@vesper/aether-virtio`. The exit status is the number of the first check
+// that does not hold, or 0.
+use @vesper/aether-cas::{
+    SnapshotMap,
+    default_limits,
+    snapshot_blob_of,
+    snapshot_input,
+    snapshot_map,
+};
+use @vesper/aether-snapshot::{SnapshotBlob, SnapshotPage};
+use @vesper/aether-virtio::{
+    AuthorizedRange,
+    CapturedChain,
+    CompletionError,
+    DescriptorLease,
+    DeviceAccess,
+    GuestAuthorization,
+    PackedDescriptor,
+    PackedQueue,
+    QueueError,
+    QueueLimits,
+    RingCursor,
+    UsedRecord,
+    authorize,
+    authorize_ram,
+    decode_descriptor,
+    default_queue_limits,
+    flag_avail,
+    flag_next,
+    flag_used,
+    flag_write,
+    packed_queue,
+};
+
+const DESCRIPTOR: u64 = 16;
+const PAGE: u64 = 4096;
+const VM: u64 = 7;
+const READ_AT: u64 = 0x1000;
+const WRITE_AT: u64 = 0x2000;
+const BOTH_AT: u64 = 0x3000;
+const INDIRECT: u16 = 4;
+const UNKNOWN_FLAG: u16 = 8;
+const ALL_ONES: u64 = 0xffffffffffffffff;
+
+fn check(inout failed: u64, holds: bool, code: u64) {
+    if !holds && failed == 0 {
+        failed = code;
+    }
+}
+
+fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, value);
+    bytes
+}
+
+fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::with_capacity[u8](bytes.len());
+    copy.extend(in bytes);
+    copy
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut equal = true;
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+fn number(error: QueueError) -> u64 {
+    match error {
+        QueueError::QueueLimit => 1,
+        QueueError::QueueOverflow => 2,
+        QueueError::QueueInvalidSize => 3,
+        QueueError::QueueRingLength => 4,
+        QueueError::QueueNotAvailable => 5,
+        QueueError::QueueIncompleteChain => 6,
+        QueueError::QueueUnsupportedFlags => 7,
+        QueueError::QueueEmptyBuffer => 8,
+        QueueError::QueueReadAfterWrite => 9,
+        QueueError::QueueUnauthorizedRange => 10,
+        QueueError::QueueWritableReadonly => 11,
+        QueueError::QueueOverlappingAuthorization => 12,
+        QueueError::QueueInvalidBufferId => 13,
+        QueueError::QueueBufferIdInUse => 14,
+        QueueError::QueueFull => 15,
+        QueueError::QueueForeignLease => 16,
+        QueueError::QueueStaleLease => 17,
+        QueueError::QueueCompletionOrder => 18,
+        QueueError::QueueInvalidWrittenLength => 19,
+        QueueError::QueueIdentityExhausted => 20,
+        QueueError::QueueNoIdentity => 21,
+        QueueError::QueueIndirectNotNegotiated => 22,
+        QueueError::QueueIndirectPlacement => 23,
+        QueueError::QueueIndirectNested => 24,
+        QueueError::QueueIndirectTableLength => 25,
+        QueueError::QueueAvailOverrun => 26,
+        QueueError::QueueInvalidNext => 27,
+        QueueError::QueueChainLoop => 28,
+        QueueError::QueueDescriptorInUse => 29,
+        QueueError::QueueInvalidNotification => 30,
+    }
+}
+
+// One private four-page slot of VM 7 at 0x1000.
+fn memory() -> Option[SnapshotMap] {
+    let mut input = snapshot_input();
+    let mut pages = ChunkSeq::new[SnapshotPage]();
+    for _ in 0..4 {
+        pages.push(SnapshotPage::Zero);
+    }
+    input.add_slot(VM, 1, READ_AT, 0x10000, 4 *% PAGE, Option::None, in pages.as_slice());
+    match snapshot_map(sink input, default_limits()) {
+        Result::Ok(map) => Option::Some(map),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// One read-only CAS page of VM 7 at 0x1000.
+fn read_only_memory() -> Option[SnapshotMap] {
+    let mut id = filled(34, 5);
+    let _ = id.try_set(0, 3);
+    let _ = id.try_set(1, 1);
+    let blob = match snapshot_blob_of(in id.as_slice(), PAGE, 0) {
+        Option::Some(blob) => blob,
+        Option::None => return Option::None,
+    };
+    let mut input = snapshot_input();
+    let mut pages = ChunkSeq::new[SnapshotPage]();
+    pages.push(SnapshotPage::ReadOnly(blob));
+    input.add_slot(VM, 0, READ_AT, 0x10000, PAGE, Option::Some(blob), in pages.as_slice());
+    match snapshot_map(sink input, default_limits()) {
+        Result::Ok(map) => Option::Some(map),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn range(start: u64, length: u64, access: DeviceAccess) -> AuthorizedRange {
+    AuthorizedRange { guest_start: start, byte_len: length, access: access }
+}
+
+fn one(value: AuthorizedRange) -> ChunkSeq[AuthorizedRange] {
+    let mut list = ChunkSeq::new[AuthorizedRange]();
+    list.push(value);
+    list
+}
+
+// A read page, a write page and a read-write page, given out of order.
+fn three_ranges() -> ChunkSeq[AuthorizedRange] {
+    let mut list = ChunkSeq::new[AuthorizedRange]();
+    list.push(range(BOTH_AT, PAGE, DeviceAccess::ReadWriteAccess));
+    list.push(range(READ_AT, PAGE, DeviceAccess::ReadOnlyAccess));
+    list.push(range(WRITE_AT, PAGE, DeviceAccess::WriteOnlyAccess));
+    list
+}
+
+fn refused(
+    in map: SnapshotMap,
+    vm: u64,
+    in ranges: Slice[AuthorizedRange],
+    limits: QueueLimits,
+) -> u64 {
+    match authorize(in map, vm, in ranges, limits) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => number(error),
+    }
+}
+
+fn refused_ram(in layout: Slice[u64], limits: QueueLimits) -> u64 {
+    match authorize_ram(VM, in layout, limits) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => number(error),
+    }
+}
+
+fn codec(inout failed: u64) {
+    let raw: [u8; 16] = [8, 7, 6, 5, 4, 3, 2, 1, 20, 19, 18, 17, 34, 33, 130, 128];
+    let mut bytes = ChunkSeq::new[u8]();
+    for value in raw {
+        bytes.push(value);
+    }
+    match decode_descriptor(in bytes.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 10),
+        Result::Ok(d) => {
+            check(inout failed, d.guest_address == 0x0102030405060708, 11);
+            check(inout failed, d.byte_len == 0x11121314, 12);
+            check(inout failed, d.buffer_id == 0x2122 && d.flags == 0x8082, 13);
+            let again = d.encode();
+            check(inout failed, same(in again.as_slice(), in bytes.as_slice()), 14);
+            for wrap_bit in 0..2 {
+                for avail_bit in 0..2 {
+                    for used_bit in 0..2 {
+                        let wrap = wrap_bit == 1;
+                        let avail = avail_bit == 1;
+                        let used = used_bit == 1;
+                        let mut flags: u16 = 0;
+                        if avail {
+                            flags = flags | flag_avail();
+                        }
+                        if used {
+                            flags = flags | flag_used();
+                        }
+                        let phased = PackedDescriptor {
+                            guest_address: d.guest_address,
+                            byte_len: d.byte_len,
+                            buffer_id: d.buffer_id,
+                            flags: flags,
+                        };
+                        check(
+                            inout failed,
+                            phased.is_available(wrap) == (avail == wrap && used != wrap),
+                            15,
+                        );
+                        check(
+                            inout failed,
+                            phased.is_used(wrap) == (avail == wrap && used == wrap),
+                            16,
+                        );
+                    }
+                }
+            }
+        },
+    }
+    let short = filled(15, 0);
+    let long = filled(17, 0);
+    match decode_descriptor(in short.as_slice()) {
+        Result::Ok(_) => check(inout failed, false, 17),
+        Result::Err(error) => check(inout failed, number(error) == 4, 18),
+    }
+    match decode_descriptor(in long.as_slice()) {
+        Result::Ok(_) => check(inout failed, false, 19),
+        Result::Err(error) => check(inout failed, number(error) == 4, 20),
+    }
+}
+
+fn permissions(inout failed: u64, in map: SnapshotMap, in read_only: SnapshotMap) {
+    let limits = default_queue_limits();
+    let read = DeviceAccess::ReadOnlyAccess;
+    let top = one(range(ALL_ONES, 1, read));
+    check(inout failed, refused(in map, VM, in top.as_slice(), limits) == 2, 30);
+    let empty = one(range(READ_AT, 0, read));
+    check(inout failed, refused(in map, VM, in empty.as_slice(), limits) == 8, 31);
+    let past = one(range(0x4fff, 2, read));
+    check(inout failed, refused(in map, VM, in past.as_slice(), limits) == 10, 32);
+    let below = one(range(READ_AT -% 1, 2, read));
+    check(inout failed, refused(in map, VM, in below.as_slice(), limits) == 10, 33);
+    let first = one(range(READ_AT, 1, read));
+    check(inout failed, refused(in map, 8, in first.as_slice(), limits) == 10, 34);
+    let mut overlap = ChunkSeq::new[AuthorizedRange]();
+    overlap.push(range(READ_AT +% 7, 8, read));
+    overlap.push(range(READ_AT, 8, read));
+    check(inout failed, refused(in map, VM, in overlap.as_slice(), limits) == 12, 35);
+    let mut touching = ChunkSeq::new[AuthorizedRange]();
+    touching.push(range(READ_AT +% 8, 8, read));
+    touching.push(range(READ_AT, 8, read));
+    check(inout failed, refused(in map, VM, in touching.as_slice(), limits) == 0, 36);
+    let mut narrow = limits;
+    narrow.max_authorized_ranges = 1;
+    check(inout failed, refused(in map, VM, in touching.as_slice(), narrow) == 1, 37);
+    let mut tired = limits;
+    tired.max_work = 1;
+    check(inout failed, refused(in map, VM, in first.as_slice(), tired) == 1, 38);
+    // One step for the range, one for the slot, none left for the overlap.
+    let mut two = limits;
+    two.max_work = 4;
+    check(inout failed, refused(in map, VM, in touching.as_slice(), two) == 1, 39);
+    two.max_work = 5;
+    check(inout failed, refused(in map, VM, in touching.as_slice(), two) == 0, 40);
+    let none = ChunkSeq::new[AuthorizedRange]();
+    check(inout failed, refused(in map, VM, in none.as_slice(), limits) == 1, 41);
+    for access in 0..3 {
+        let kind = if access == 0 {
+            DeviceAccess::WriteOnlyAccess
+        } else if access == 1 {
+            DeviceAccess::ReadWriteAccess
+        } else {
+            DeviceAccess::ReadOnlyAccess
+        };
+        let ranges = one(range(READ_AT, 8, kind));
+        let expected = if access == 2 { 0 } else { 11 };
+        check(
+            inout failed,
+            refused(in read_only, VM, in ranges.as_slice(), limits) == expected,
+            42 +% access,
+        );
+    }
+    for k in 0..4 {
+        let mut wide = limits;
+        if k == 0 {
+            wide.max_chain_bytes = ALL_ONES;
+        } else if k == 1 {
+            wide.max_work = ALL_ONES;
+        } else if k == 2 {
+            wide.max_chain_descriptors = 0;
+        } else {
+            wide.max_authorized_ranges = 4097;
+        }
+        check(inout failed, refused(in map, VM, in first.as_slice(), wide) == 1, 45 +% k);
+    }
+}
+
+fn pair(start: u64, length: u64, next: u64, size: u64) -> ChunkSeq[u64] {
+    let mut layout = ChunkSeq::new[u64]();
+    layout.push(start);
+    layout.push(length);
+    layout.push(next);
+    layout.push(size);
+    layout
+}
+
+fn ram(inout failed: u64) {
+    let limits = default_queue_limits();
+    let good = pair(0, PAGE, PAGE, PAGE);
+    check(inout failed, refused_ram(in good.as_slice(), limits) == 0, 50);
+    let wraps = pair(0, PAGE, ALL_ONES, 2);
+    check(inout failed, refused_ram(in wraps.as_slice(), limits) == 2, 51);
+    let overlapping = pair(0, PAGE +% 1, PAGE, PAGE);
+    check(inout failed, refused_ram(in overlapping.as_slice(), limits) == 12, 52);
+    let nothing = ChunkSeq::new[u64]();
+    check(inout failed, refused_ram(in nothing.as_slice(), limits) == 1, 53);
+    let ragged = filled_words(3);
+    check(inout failed, refused_ram(in ragged.as_slice(), limits) == 1, 54);
+    let mut narrow = limits;
+    narrow.max_authorized_ranges = 1;
+    check(inout failed, refused_ram(in good.as_slice(), narrow) == 1, 55);
+}
+
+fn filled_words(length: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(length, PAGE);
+    words
+}
+
+// The queue tests drive one queue and its ring.
+struct Rig {
+    queue: PackedQueue,
+    ring: ChunkSeq[u8],
+}
+
+fn descriptor(address: u64, length: u32, id: u16, flags: u16, wrap: bool) -> PackedDescriptor {
+    PackedDescriptor {
+        guest_address: address,
+        byte_len: length,
+        buffer_id: id,
+        flags: flags | if wrap { flag_avail() } else { flag_used() },
+    }
+}
+
+fn put(inout ring: ChunkSeq[u8], index: u64, value: PackedDescriptor) {
+    let bytes = value.encode();
+    let _ = ring.try_copy_from(index *% DESCRIPTOR, in bytes.as_slice());
+}
+
+fn get(in ring: ChunkSeq[u8], index: u64) -> PackedDescriptor {
+    match decode_descriptor(in ring[index *% DESCRIPTOR..index *% DESCRIPTOR +% DESCRIPTOR]) {
+        Result::Ok(value) => value,
+        Result::Err(_) => descriptor(0, 0, 0, 0, false),
+    }
+}
+
+fn is_descriptor(value: PackedDescriptor, address: u64, length: u32, id: u16, flags: u16) -> bool {
+    value.guest_address == address
+        && value.byte_len == length
+        && value.buffer_id == id
+        && value.flags == flags
+}
+
+fn at(cursor: RingCursor, index: u16, wrap: bool) -> bool {
+    cursor.index == index && cursor.wrap == wrap
+}
+
+// Whether the queue is as `before` says.
+fn unchanged(
+    in queue: PackedQueue,
+    in before: PackedQueue,
+    in ring: Slice[u8],
+    in bytes: Slice[u8],
+) -> bool {
+    let a = queue.state ();
+    let b = before.state ();
+    a.next_available.index == b.next_available.index
+        && a.next_used.index == b.next_used.index
+        && a.in_flight_descriptors == b.in_flight_descriptors
+        && a.in_flight_buffers == b.in_flight_buffers
+        && same(in ring, in bytes)
+}
+
+// The number of the error capture answers, or 0. A lease taken by mistake is
+// abandoned.
+fn capture_refusal(inout rig: Rig) -> u64 {
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Ok(lease) => {
+            lease.abandon();
+            0
+        },
+        Result::Err(error) => number(error),
+    }
+}
+
+// Completes `lease`, answering the error's number, or 0.
+fn finish(inout rig: Rig, sink lease: DescriptorLease, written: u32) -> u64 {
+    match rig.queue.complete(inout rig.ring.as_slice_mut(), sink lease, written) {
+        Result::Ok(_) => 0,
+        Result::Err(refusal) => {
+            let CompletionError { error, lease } = refusal;
+            lease.abandon();
+            number(error)
+        },
+    }
+}
+
+// Captures the next chain and completes it at once.
+fn drain(inout rig: Rig, written: u32) -> u64 {
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Ok(lease) => finish(inout rig, sink lease, written),
+        Result::Err(error) => number(error),
+    }
+}
+
+fn state_is(in rig: Rig, available: u16, used: u16, descriptors: u64) -> bool {
+    let state = rig.queue.state ();
+    state.next_available.index == available
+        && state.next_used.index == used
+        && state.in_flight_descriptors == descriptors
+}
+
+fn multi(inout failed: u64, inout rig: Rig) {
+    // Ids before the last are ignored: the final one names the buffer.
+    put(inout rig.ring, 0, descriptor(READ_AT, 20, 0xffff, flag_next(), true));
+    put(inout rig.ring, 1, descriptor(WRITE_AT, 30, 2, flag_write(), true));
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 60),
+        Result::Ok(lease) => {
+            check(inout failed, lease.chain.vm_id() == VM && lease.chain.buffer_id() == 2, 61);
+            check(
+                inout failed,
+                lease.chain.readable_bytes() == 20 && lease.chain.writable_bytes() == 30,
+                62,
+            );
+            check(inout failed, lease.chain.descriptor_count() == 2, 63);
+            check(inout failed, state_is(in rig, 2, 0, 2), 64);
+            let tail = get(in rig.ring, 1);
+            match rig.queue.complete(inout rig.ring.as_slice_mut(), sink lease, 17) {
+                Result::Err(refusal) => {
+                    let CompletionError { error: _, lease } = refusal;
+                    lease.abandon();
+                    check(inout failed, false, 65);
+                },
+                Result::Ok(used) => {
+                    check(
+                        inout failed,
+                        at(used.cursor, 0, true) && used.skipped_descriptors == 2,
+                        66,
+                    );
+                    let flags = flag_avail() | flag_used() | flag_write();
+                    check(inout failed, is_descriptor(get(in rig.ring, 0), 0, 17, 2, flags), 67);
+                },
+            }
+            // No used record per element.
+            let kept = get(in rig.ring, 1);
+            check(
+                inout failed,
+                is_descriptor(kept, tail.guest_address, tail.byte_len, tail.buffer_id, tail.flags),
+                68,
+            );
+            check(inout failed, state_is(in rig, 2, 2, 0), 69);
+        },
+    }
+}
+
+// A queue whose size is no power of two, with chains over both phase values.
+fn wrapping(inout failed: u64, inout rig: Rig) {
+    for round in 0..3 {
+        let wrap = round != 1;
+        let filler: u64 = if round == 0 { 2 } else { 1 };
+        for _ in 0..filler {
+            let cursor = rig.queue.state ().next_available;
+            put(
+                inout rig.ring,
+                widen_u64(cursor.index),
+                descriptor(READ_AT, 1, 0, 0, cursor.wrap),
+            );
+            check(inout failed, drain(inout rig, 0) == 0, 70);
+        }
+        check(inout failed, at(rig.queue.state ().next_available, 2, wrap), 71);
+        put(inout rig.ring, 2, descriptor(READ_AT, 4, 0xffff, flag_next(), wrap));
+        put(inout rig.ring, 0, descriptor(WRITE_AT, 5, 1, flag_write(), !wrap));
+        match rig.queue.capture(in rig.ring.as_slice()) {
+            Result::Err(_) => check(inout failed, false, 72),
+            Result::Ok(lease) => {
+                match lease.chain.descriptor_at(1) {
+                    Option::Some(second) => check(inout failed, at(second.cursor, 0, !wrap), 73),
+                    Option::None => check(inout failed, false, 74),
+                }
+                check(inout failed, at(rig.queue.state ().next_available, 1, !wrap), 75);
+                check(inout failed, finish(inout rig, sink lease, 5) == 0, 76);
+                check(inout failed, get(in rig.ring, 2).is_used(wrap), 77);
+                check(inout failed, at(rig.queue.state ().next_used, 1, !wrap), 78);
+            },
+        }
+    }
+}
+
+fn backpressure(inout failed: u64, inout rig: Rig) {
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, true));
+    put(inout rig.ring, 1, descriptor(READ_AT +% 1, 1, 1, 0, true));
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 80),
+        Result::Ok(a) => match rig.queue.capture(in rig.ring.as_slice()) {
+            Result::Err(_) => {
+                a.abandon();
+                check(inout failed, false, 81);
+            },
+            Result::Ok(b) => {
+                let bytes = copied(in rig.ring.as_slice());
+                check(inout failed, capture_refusal(inout rig) == 15, 82);
+                check(inout failed, state_is(in rig, 0, 0, 2), 83);
+                check(inout failed, same(in rig.ring.as_slice(), in bytes.as_slice()), 84);
+                check(inout failed, finish(inout rig, sink a, 0) == 0, 85);
+                put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, false));
+                match rig.queue.capture(in rig.ring.as_slice()) {
+                    Result::Err(_) => {
+                        b.abandon();
+                        check(inout failed, false, 86);
+                    },
+                    Result::Ok(c) => {
+                        check(inout failed, finish(inout rig, sink b, 0) == 0, 87);
+                        check(inout failed, finish(inout rig, sink c, 0) == 0, 88);
+                        check(inout failed, rig.queue.state ().in_flight_descriptors == 0, 89);
+                    },
+                }
+            },
+        },
+    }
+}
+
+// Each refusal returns the lease, which then still completes.
+fn refusals(inout failed: u64, inout rig: Rig, inout other: Rig) {
+    put(inout rig.ring, 0, descriptor(WRITE_AT, 8, 0, flag_write(), true));
+    put(inout rig.ring, 1, descriptor(WRITE_AT +% 8, 8, 1, flag_write(), true));
+    // The other queue has the same two chains in flight.
+    put(inout other.ring, 0, descriptor(WRITE_AT, 8, 0, flag_write(), true));
+    match other.queue.capture(in other.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 90),
+        Result::Ok(theirs) => {
+            theirs.abandon();
+        },
+    }
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 91),
+        Result::Ok(a) => match rig.queue.capture(in rig.ring.as_slice()) {
+            Result::Err(_) => {
+                a.abandon();
+                check(inout failed, false, 92);
+            },
+            Result::Ok(b) => returned(inout failed, inout rig, inout other, sink a, sink b),
+        },
+    }
+}
+
+fn returned(
+    inout failed: u64,
+    inout rig: Rig,
+    inout other: Rig,
+    sink a: DescriptorLease,
+    sink b: DescriptorLease,
+) {
+    let bytes = copied(in rig.ring.as_slice());
+    match other.queue.complete(inout rig.ring.as_slice_mut(), sink a, 0) {
+        Result::Ok(_) => {
+            b.abandon();
+            check(inout failed, false, 93);
+        },
+        Result::Err(foreign) => {
+            let CompletionError { error, lease } = foreign;
+            check(inout failed, number(error) == 16, 94);
+            check(inout failed, state_is(in other, 1, 0, 1), 95);
+            match rig.queue.complete(inout rig.ring.as_slice_mut(), sink b, 1) {
+                Result::Ok(_) => {
+                    lease.abandon();
+                    check(inout failed, false, 96);
+                },
+                Result::Err(early) => {
+                    let CompletionError { error, lease: second } = early;
+                    check(inout failed, number(error) == 18, 97);
+                    oldest(inout failed, inout rig, sink lease, sink second, in bytes.as_slice());
+                },
+            }
+        },
+    }
+}
+
+fn oldest(
+    inout failed: u64,
+    inout rig: Rig,
+    sink a: DescriptorLease,
+    sink b: DescriptorLease,
+    in bytes: Slice[u8],
+) {
+    let mut half = filled(DESCRIPTOR, 0);
+    match rig.queue.complete(inout half.as_slice_mut(), sink a, 1) {
+        Result::Ok(_) => {
+            b.abandon();
+            check(inout failed, false, 98);
+        },
+        Result::Err(short) => {
+            let CompletionError { error, lease } = short;
+            check(inout failed, number(error) == 4, 99);
+            match rig.queue.complete(inout rig.ring.as_slice_mut(), sink lease, 9) {
+                Result::Ok(_) => {
+                    b.abandon();
+                    check(inout failed, false, 100);
+                },
+                Result::Err(long) => {
+                    let CompletionError { error, lease } = long;
+                    check(inout failed, number(error) == 19, 101);
+                    check(inout failed, state_is(in rig, 0, 0, 2), 102);
+                    check(inout failed, same(in rig.ring.as_slice(), in bytes), 103);
+                    check(inout failed, finish(inout rig, sink lease, 8) == 0, 104);
+                    check(inout failed, finish(inout rig, sink b, 8) == 0, 105);
+                },
+            }
+        },
+    }
+}
+
+fn hostile(inout failed: u64, inout rig: Rig) {
+    put(inout rig.ring, 0, descriptor(READ_AT, 4, 99, flag_next(), true));
+    put(inout rig.ring, 1, descriptor(WRITE_AT, 8, 1, flag_write(), true));
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 110),
+        Result::Ok(lease) => {
+            let length = rig.ring.len();
+            let _ = rig.ring.try_fill(0, length, 0xff);
+            match (lease.chain.descriptor_at(0), lease.chain.descriptor_at(1)) {
+                (Option::Some(first), Option::Some(second)) => {
+                    check(
+                        inout failed,
+                        first.descriptor.guest_address == READ_AT && first.descriptor.byte_len == 4,
+                        111,
+                    );
+                    check(
+                        inout failed,
+                        second.descriptor.guest_address == WRITE_AT
+                            && second.descriptor.byte_len == 8,
+                        112,
+                    );
+                },
+                _ => check(inout failed, false, 113),
+            }
+            match rig.queue.complete(inout rig.ring.as_slice_mut(), sink lease, 8) {
+                Result::Err(refusal) => {
+                    let CompletionError { error: _, lease } = refusal;
+                    lease.abandon();
+                    check(inout failed, false, 114);
+                },
+                Result::Ok(used) => {
+                    let flags = flag_avail() | flag_used() | flag_write();
+                    check(inout failed, is_descriptor(used.descriptor, 0, 8, 1, flags), 115);
+                    check(inout failed, is_descriptor(get(in rig.ring, 0), 0, 8, 1, flags), 116);
+                },
+            }
+        },
+    }
+}
+
+// The descriptors of malformed case `n`, and the error capture answers.
+fn malformed_case(inout ring: ChunkSeq[u8], n: u64) -> u64 {
+    if n == 0 {
+        put(inout ring, 0, descriptor(READ_AT, 1, 0, INDIRECT, true));
+        7
+    } else if n == 1 {
+        put(inout ring, 0, descriptor(READ_AT, 1, 0, UNKNOWN_FLAG, true));
+        7
+    } else if n == 2 {
+        put(inout ring, 0, descriptor(READ_AT, 0, 0, 0, true));
+        8
+    } else if n == 3 {
+        put(inout ring, 0, descriptor(ALL_ONES, 1, 0, 0, true));
+        2
+    } else if n == 4 {
+        put(inout ring, 0, descriptor(0x1fff, 2, 0, 0, true));
+        10
+    } else if n == 5 {
+        put(inout ring, 0, descriptor(READ_AT, 1, 0, flag_write(), true));
+        10
+    } else if n == 6 {
+        put(inout ring, 0, descriptor(WRITE_AT, 1, 0, 0, true));
+        10
+    } else if n == 7 {
+        put(inout ring, 0, descriptor(READ_AT, 1, 3, 0, true));
+        13
+    } else if n == 8 {
+        put(inout ring, 0, descriptor(WRITE_AT, 1, 0, flag_write() | flag_next(), true));
+        put(inout ring, 1, descriptor(READ_AT, 1, 0, 0, true));
+        9
+    } else if n == 9 {
+        put(inout ring, 0, descriptor(READ_AT, 1, 0, flag_next(), true));
+        put(inout ring, 1, descriptor(READ_AT +% 1, 1, 0, 0, false));
+        6
+    } else {
+        for i in 0..3 {
+            put(inout ring, i, descriptor(READ_AT, 1, 0, flag_next(), true));
+        }
+        6
+    }
+}
+
+const MALFORMED_CASES: u64 = 11;
+
+fn malformed(inout failed: u64, inout rig: Rig, n: u64) {
+    let expected = malformed_case(inout rig.ring, n);
+    let bytes = copied(in rig.ring.as_slice());
+    check(inout failed, capture_refusal(inout rig) == expected, 120 +% n);
+    check(inout failed, state_is(in rig, 0, 0, 0), 132);
+    check(inout failed, same(in rig.ring.as_slice(), in bytes.as_slice()), 133);
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, true));
+    check(inout failed, drain(inout rig, 0) == 0, 134);
+}
+
+fn duplicate(inout failed: u64, inout rig: Rig) {
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 1, 0, true));
+    match rig.queue.capture(in rig.ring.as_slice()) {
+        Result::Err(_) => check(inout failed, false, 140),
+        Result::Ok(a) => {
+            put(inout rig.ring, 1, descriptor(READ_AT, 1, 1, 0, true));
+            check(inout failed, capture_refusal(inout rig) == 14, 141);
+            check(inout failed, state_is(in rig, 1, 0, 1), 142);
+            put(inout rig.ring, 1, descriptor(READ_AT, 1, 0, flag_next(), true));
+            put(inout rig.ring, 2, descriptor(READ_AT +% 1, 1, 0, flag_next(), true));
+            check(inout failed, capture_refusal(inout rig) == 15, 143);
+            check(inout failed, state_is(in rig, 1, 0, 1), 144);
+            check(inout failed, finish(inout rig, sink a, 0) == 0, 145);
+        },
+    }
+}
+
+// Zero bytes and bytes of an old phase are never consumed again.
+fn phases(inout failed: u64, inout rig: Rig) {
+    check(inout failed, capture_refusal(inout rig) == 5, 150);
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, true));
+    check(inout failed, drain(inout rig, 0) == 0, 151);
+    check(inout failed, capture_refusal(inout rig) == 5, 152);
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, false));
+    check(inout failed, drain(inout rig, 0) == 0, 153);
+    check(inout failed, at(rig.queue.state ().next_available, 0, true), 154);
+    check(inout failed, capture_refusal(inout rig) == 5, 155);
+}
+
+// An abandoned lease stalls its queue.
+fn abandoned(inout failed: u64, inout rig: Rig) {
+    put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, 0, true));
+    check(inout failed, capture_refusal(inout rig) == 0, 160);
+    check(inout failed, rig.queue.state ().in_flight_descriptors == 1, 161);
+    check(inout failed, capture_refusal(inout rig) == 15, 162);
+}
+
+// A cursor model over several sizes and every chain length.
+fn model(inout failed: u64, inout rig: Rig, size: u64) {
+    let mut index: u64 = 0;
+    let mut wrap = true;
+    // `turn` is `round` modulo `size`.
+    let mut turn: u64 = 0;
+    for _ in 0..64 {
+        let count = 1 +% turn;
+        let start = RingCursor { index: wrapping_u16(index), wrap: wrap };
+        for element in 0..count {
+            let write = element == count -% 1;
+            let mut flags: u16 = 0;
+            if element < count -% 1 {
+                flags = flag_next();
+            }
+            if write {
+                flags = flags | flag_write();
+            }
+            let address = if write { WRITE_AT } else { READ_AT };
+            put(inout rig.ring, index, descriptor(address, 1, wrapping_u16(turn), flags, wrap));
+            index = index +% 1;
+            if index == size {
+                index = 0;
+                wrap = !wrap;
+            }
+        }
+        match rig.queue.capture(in rig.ring.as_slice()) {
+            Result::Err(_) => check(inout failed, false, 170),
+            Result::Ok(lease) => {
+                check(inout failed, lease.chain.descriptor_count() == count, 171);
+                let expected = wrapping_u16(index);
+                check(inout failed, at(rig.queue.state ().next_available, expected, wrap), 172);
+                match rig.queue.complete(inout rig.ring.as_slice_mut(), sink lease, 1) {
+                    Result::Err(refusal) => {
+                        let CompletionError { error: _, lease } = refusal;
+                        lease.abandon();
+                        check(inout failed, false, 173);
+                    },
+                    Result::Ok(used) => {
+                        check(inout failed, at(used.cursor, start.index, start.wrap), 174);
+                        check(inout failed, used.descriptor.is_used(start.wrap), 175);
+                        check(inout failed, used.skipped_descriptors == count, 176);
+                        check(inout failed, at(rig.queue.state ().next_used, expected, wrap), 177);
+                        check(inout failed, rig.queue.state ().in_flight_descriptors == 0, 178);
+                    },
+                }
+            },
+        }
+        turn = turn +% 1;
+        if turn == size {
+            turn = 0;
+        }
+    }
+}
+
+// Which queue test `run` drives.
+const MULTI: u64 = 0;
+const WRAPPING: u64 = 1;
+const BACKPRESSURE: u64 = 2;
+const HOSTILE: u64 = 3;
+const DUPLICATE: u64 = 4;
+const PHASES: u64 = 5;
+const ABANDONED: u64 = 6;
+const MODEL: u64 = 7;
+// Malformed case `n` is scenario `MALFORMED + n`.
+const MALFORMED: u64 = 8;
+
+// Makes a queue of `size` over `authorization` and runs one scenario on it.
+fn run(inout failed: u64, in authorization: GuestAuthorization, size: u64, scenario: u64)
+    eff [Ffi[StdCpu], Ffi[StdFs]] {
+    match packed_queue(size, in authorization, default_queue_limits()) {
+        Result::Err(_) => check(inout failed, false, 3),
+        Result::Ok(queue) => {
+            let ring = filled(size *% DESCRIPTOR, 0);
+            let mut rig = Rig { queue: queue, ring: ring };
+            if scenario == MULTI {
+                multi(inout failed, inout rig);
+            } else if scenario == WRAPPING {
+                wrapping(inout failed, inout rig);
+            } else if scenario == BACKPRESSURE {
+                backpressure(inout failed, inout rig);
+            } else if scenario == HOSTILE {
+                hostile(inout failed, inout rig);
+            } else if scenario == DUPLICATE {
+                duplicate(inout failed, inout rig);
+            } else if scenario == PHASES {
+                phases(inout failed, inout rig);
+            } else if scenario == ABANDONED {
+                abandoned(inout failed, inout rig);
+            } else if scenario == MODEL {
+                model(inout failed, inout rig, size);
+            } else {
+                malformed(inout failed, inout rig, scenario -% MALFORMED);
+            }
+        },
+    }
+}
+
+fn two_queues(inout failed: u64, in authorization: GuestAuthorization)
+    eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let limits = default_queue_limits();
+    match (packed_queue(2, in authorization, limits), packed_queue(2, in authorization, limits)) {
+        (Result::Ok(first), Result::Ok(second)) => {
+            let mut rig = Rig { queue: first, ring: filled(2 *% DESCRIPTOR, 0) };
+            let mut other = Rig { queue: second, ring: filled(2 *% DESCRIPTOR, 0) };
+            refusals(inout failed, inout rig, inout other);
+        },
+        _ => check(inout failed, false, 4),
+    }
+}
+
+fn queue_refusal(size: u64, in authorization: GuestAuthorization, limits: QueueLimits) -> u64
+    eff [Ffi[StdCpu], Ffi[StdFs]] {
+    match packed_queue(size, in authorization, limits) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => number(error),
+    }
+}
+
+// The chain, byte and work budgets each refuse a two-descriptor chain.
+fn budgets(inout failed: u64, in authorization: GuestAuthorization) eff [Ffi[StdCpu], Ffi[StdFs]] {
+    for which in 0..3 {
+        let mut limits = default_queue_limits();
+        if which == 0 {
+            limits.max_chain_descriptors = 1;
+        } else if which == 1 {
+            limits.max_chain_bytes = 1;
+        } else {
+            limits.max_work = 1;
+        }
+        match packed_queue(3, in authorization, limits) {
+            Result::Err(_) => check(inout failed, false, 180),
+            Result::Ok(queue) => {
+                let mut rig = Rig { queue: queue, ring: filled(3 *% DESCRIPTOR, 0) };
+                put(inout rig.ring, 0, descriptor(READ_AT, 1, 0, flag_next(), true));
+                put(inout rig.ring, 1, descriptor(READ_AT +% 1, 1, 1, 0, true));
+                check(inout failed, capture_refusal(inout rig) == 1, 181 +% which);
+                check(inout failed, state_is(in rig, 0, 0, 0), 184);
+            },
+        }
+    }
+}
+
+fn construction(inout failed: u64, in authorization: GuestAuthorization)
+    eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let limits = default_queue_limits();
+    check(inout failed, queue_refusal(0, in authorization, limits) == 3, 185);
+    check(inout failed, queue_refusal(32769, in authorization, limits) == 3, 186);
+    check(inout failed, queue_refusal(32768, in authorization, limits) == 0, 187);
+    let mut narrow = limits;
+    narrow.max_authorized_ranges = 2;
+    check(inout failed, queue_refusal(3, in authorization, narrow) == 1, 188);
+    for k in 0..3 {
+        let mut wide = limits;
+        if k == 0 {
+            wide.max_chain_bytes = ALL_ONES;
+        } else if k == 1 {
+            wide.max_work = ALL_ONES;
+        } else {
+            wide.max_chain_descriptors = 0;
+        }
+        check(inout failed, queue_refusal(3, in authorization, wide) == 1, 189 +% k);
+    }
+    // A ring of the wrong length.
+    match packed_queue(3, in authorization, limits) {
+        Result::Err(_) => check(inout failed, false, 192),
+        Result::Ok(queue) => {
+            let mut rig = Rig { queue: queue, ring: filled(47, 0) };
+            check(inout failed, capture_refusal(inout rig) == 4, 193);
+            rig.ring.resize(48, 0);
+            check(inout failed, capture_refusal(inout rig) == 5, 194);
+        },
+    }
+}
+
+fn queues(inout failed: u64, in authorization: GuestAuthorization) eff [Ffi[StdCpu], Ffi[StdFs]] {
+    run(inout failed, in authorization, 4, MULTI);
+    run(inout failed, in authorization, 3, WRAPPING);
+    run(inout failed, in authorization, 2, BACKPRESSURE);
+    two_queues(inout failed, in authorization);
+    run(inout failed, in authorization, 2, HOSTILE);
+    for n in 0..(MALFORMED_CASES) {
+        run(inout failed, in authorization, 3, MALFORMED +% n);
+    }
+    run(inout failed, in authorization, 3, DUPLICATE);
+    run(inout failed, in authorization, 1, PHASES);
+    run(inout failed, in authorization, 1, ABANDONED);
+    for size in 1..10 {
+        run(inout failed, in authorization, size, MODEL);
+    }
+    budgets(inout failed, in authorization);
+    construction(inout failed, in authorization);
+}
+
+fn main() -> i64 eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut failed: u64 = 0;
+    codec(inout failed);
+    ram(inout failed);
+    match (memory(), read_only_memory()) {
+        (Option::Some(map), Option::Some(read_only)) => {
+            permissions(inout failed, in map, in read_only);
+            match authorize(in map, VM, in three_ranges().as_slice(), default_queue_limits()) {
+                Result::Err(_) => check(inout failed, false, 2),
+                Result::Ok(authorization) => queues(inout failed, in authorization),
+            }
+        },
+        _ => check(inout failed, false, 1),
+    }
+    widen_i64(wrapping_u32(failed))
+}

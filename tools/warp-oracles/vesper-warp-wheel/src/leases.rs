@@ -135,7 +135,7 @@ impl From<HandleError> for LeaseError {
     }
 }
 
-// The Vesper build (a thin wrapper over the Vesper port in vesper/src/).
+// The Vesper build (a thin wrapper over the Vesper port in packages/vesper-warp-wheel/src/).
 #[path = "port/leases.rs"]
 mod imp;
 

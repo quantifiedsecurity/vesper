@@ -22,7 +22,7 @@
 //! # Implementation
 //!
 //! The table, its CID index, the batch update, the lane kernels and the
-//! Toeplitz hashes run in the Vesper package in `vesper/src/`, through the
+//! Toeplitz hashes run in the Vesper package in `packages/vesper-warp-shard/src/`, through the
 //! generated `port/binding.rs`. The wrappers in `src/port/` keep the
 //! caller's `BuildHasher` (they hash CIDs and pass the hash in), the ISA
 //! choice and the conversions between the crate's types and words.

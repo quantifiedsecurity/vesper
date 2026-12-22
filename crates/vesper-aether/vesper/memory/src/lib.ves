@@ -1,0 +1,151 @@
+// Guest RAM: page-aligned regions at guest-physical addresses, backed by one
+// host buffer in ascending address order. The region rules and the byte
+// transfers are `@vesper/aether-core` (`guest_mem_plan` and friends); this
+// owns the table and the bytes, which are what a transport takes.
+use @vesper/aether-core::{
+    MemFault,
+    guest_mem_locate,
+    guest_mem_plan,
+    guest_mem_read,
+    guest_mem_read_le,
+    guest_mem_write,
+    guest_mem_zero,
+};
+use @vesper/aether-virtio::{AuthorizedRange, DeviceAccess};
+
+// The words of one `(gpa, len)` layout pair and of one `(gpa, offset, len)`
+// table row.
+const LAYOUT_WORDS: u64 = 2;
+const TABLE_WORDS: u64 = 3;
+const TABLE_OFFSET: u64 = 1;
+const TABLE_LENGTH: u64 = 2;
+const U16_BYTES: u64 = 2;
+const U32_BYTES: u64 = 4;
+const U64_BYTES: u64 = 8;
+
+pub copy struct GuestRegion {
+    pub gpa: u64,
+    // Where the region starts in `bytes`.
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub struct GuestMemory {
+    // `(gpa, offset, len)` rows in ascending `gpa` order.
+    pub table: ChunkSeq[u64],
+    pub bytes: ChunkSeq[u8],
+}
+
+// Zeroed RAM for `layout`, a sequence of `(gpa, len)` pairs.
+pub fn guest_memory(in layout: Slice[u64]) -> Result[GuestMemory, MemFault] {
+    // A trailing address without a length is a malformed layout.
+    if layout.len() % LAYOUT_WORDS != 0 {
+        return Result::Err(MemFault::MemUnaligned);
+    }
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    table.resize(layout.len() / LAYOUT_WORDS *% TABLE_WORDS, 0);
+    let total = match guest_mem_plan(in layout, inout table.as_slice_mut()) {
+        Result::Ok(total) => total,
+        Result::Err(fault) => return Result::Err(fault),
+    };
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(total, 0);
+    Result::Ok(GuestMemory { table, bytes })
+}
+
+pub fn guest_memory_regions(in memory: GuestMemory) -> u64 {
+    memory.table.len() / TABLE_WORDS
+}
+
+// Region `index` in ascending address order.
+pub fn guest_memory_region(in memory: GuestMemory, index: u64) -> Option[GuestRegion] {
+    if index >= memory.table.len() / TABLE_WORDS {
+        return Option::None;
+    }
+    let row = index *% TABLE_WORDS;
+    Option::Some(
+        GuestRegion {
+            gpa: memory.table.try_get(row).unwrap_or(0),
+            offset: memory.table.try_get(row +% TABLE_OFFSET).unwrap_or(0),
+            len: memory.table.try_get(row +% TABLE_LENGTH).unwrap_or(0),
+        },
+    )
+}
+
+// The offset in `bytes` of `[gpa, gpa + len)`, which one region must hold.
+pub fn guest_memory_locate(in memory: GuestMemory, gpa: u64, len: u64) -> Result[u64, MemFault] {
+    guest_mem_locate(in memory.table.as_slice(), gpa, len)
+}
+
+pub fn guest_memory_contains(in memory: GuestMemory, gpa: u64, len: u64) -> bool {
+    match guest_memory_locate(in memory, gpa, len) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn guest_memory_read(
+    in memory: GuestMemory,
+    gpa: u64,
+    inout r#out: Slice[u8],
+) -> Result[(), MemFault] {
+    guest_mem_read(in memory.table.as_slice(), gpa, in memory.bytes.as_slice(), inout r#out)
+}
+
+pub fn guest_memory_write(
+    inout memory.{bytes, table}: GuestMemory,
+    gpa: u64,
+    in data: Slice[u8],
+) -> Result[(), MemFault] {
+    let size = memory.bytes.len();
+    guest_mem_write(in memory.table.as_slice(), gpa, in data, inout memory.bytes[0..size])
+}
+
+pub fn guest_memory_zero(
+    inout memory.{bytes, table}: GuestMemory,
+    gpa: u64,
+    len: u64,
+) -> Result[(), MemFault] {
+    let size = memory.bytes.len();
+    guest_mem_zero(in memory.table.as_slice(), gpa, len, inout memory.bytes[0..size])
+}
+
+fn read_word(in memory: GuestMemory, gpa: u64, len: u64) -> Result[u64, MemFault] {
+    guest_mem_read_le(in memory.table.as_slice(), gpa, len, in memory.bytes.as_slice())
+}
+
+pub fn guest_memory_read_u16(in memory: GuestMemory, gpa: u64) -> Result[u16, MemFault] {
+    match read_word(in memory, gpa, U16_BYTES) {
+        Result::Ok(word) => Result::Ok(wrapping_u16(word)),
+        Result::Err(fault) => Result::Err(fault),
+    }
+}
+
+pub fn guest_memory_read_u32(in memory: GuestMemory, gpa: u64) -> Result[u32, MemFault] {
+    match read_word(in memory, gpa, U32_BYTES) {
+        Result::Ok(word) => Result::Ok(wrapping_u32(word)),
+        Result::Err(fault) => Result::Err(fault),
+    }
+}
+
+pub fn guest_memory_read_u64(in memory: GuestMemory, gpa: u64) -> Result[u64, MemFault] {
+    read_word(in memory, gpa, U64_BYTES)
+}
+
+// One read-write authorization per region: all of guest RAM.
+pub fn guest_memory_authorizations(in memory: GuestMemory) -> ChunkSeq[AuthorizedRange] {
+    let mut ranges = ChunkSeq::new[AuthorizedRange]();
+    for index in 0..guest_memory_regions(in memory) {
+        match guest_memory_region(in memory, index) {
+            Option::Some(region) => ranges.push(
+                AuthorizedRange {
+                    guest_start: region.gpa,
+                    byte_len: region.len,
+                    access: DeviceAccess::ReadWriteAccess,
+                },
+            ),
+            Option::None => {},
+        }
+    }
+    ranges
+}

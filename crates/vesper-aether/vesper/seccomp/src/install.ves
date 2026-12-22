@@ -1,0 +1,154 @@
+// The filter install on the calling thread, and the calls that show what an
+// installed filter does.
+use @vesper/aether-core::seccomp::seccomp_validate;
+use super::profile::SeccompArch;
+
+const PR_SET_SECCOMP: i32 = 22;
+const PR_SET_NO_NEW_PRIVS: i32 = 38;
+const SECCOMP_MODE_FILTER: u64 = 2;
+const EINVAL: u32 = 22;
+const ENOMEM: u32 = 12;
+// `struct sock_fprog`: the length, then the address of the first filter.
+const FPROG_BYTES: u64 = 16;
+const WORD_BYTES: u64 = 8;
+// The auxiliary vector's `AT_PLATFORM`: the machine's name.
+const AT_PLATFORM: u64 = 15;
+const PLATFORM_X86_64: u8 = 120;
+const PLATFORM_AARCH64: u8 = 97;
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+
+// What the kernel (or the validator before it) refused.
+pub copy enum SeccompStep {
+    StepProgram,
+    StepMemory,
+    StepNoNewPrivs,
+    StepFilter,
+}
+
+pub copy struct SeccompRefused {
+    pub step: SeccompStep,
+    pub errno: u32,
+}
+
+pub fn put_word(address: u64, value: u64) eff [Ffi[VmmSys]] {
+    let _ = VmmSys::store(address, in value, WORD_BYTES);
+}
+
+pub fn get_word(address: u64) -> u64 eff [Ffi[VmmSys]] {
+    let mut value: u64 = 0;
+    let _ = VmmSys::load(inout value, address, WORD_BYTES);
+    value
+}
+
+// Writes a `struct sock_fprog` at `address` with the program behind it.
+pub fn put_program(address: u64, in program: Slice[u64]) eff [Ffi[VmmSys]] {
+    let first = address +% FPROG_BYTES;
+    put_word(address, program.len());
+    put_word(address +% WORD_BYTES, first);
+    let mut at = first;
+    for word in program {
+        put_word(at, word);
+        at = at +% WORD_BYTES;
+    }
+}
+
+pub fn program_bytes(length: u64) -> u64 {
+    FPROG_BYTES +% length *% WORD_BYTES
+}
+
+// Installs the `struct sock_fprog` at `address` on the calling thread.
+pub fn install_at(address: u64) -> Result[(), SeccompRefused] eff [Ffi[VmmSys]] {
+    let (privileges, privileges_errno) = VmmSys::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if privileges < 0 {
+        return Result::Err(SeccompRefused {
+            step: SeccompStep::StepNoNewPrivs,
+            errno: privileges_errno,
+        });
+    }
+    let (filtered, filter_errno) = VmmSys::prctl(
+        PR_SET_SECCOMP,
+        SECCOMP_MODE_FILTER,
+        address,
+        0,
+        0,
+    );
+    if filtered < 0 {
+        return Result::Err(SeccompRefused { step: SeccompStep::StepFilter, errno: filter_errno });
+    }
+    Result::Ok(())
+}
+
+// Installs `program` on the calling thread (threads it creates later inherit
+// it) after setting `PR_SET_NO_NEW_PRIVS`. There is no way back for this
+// thread.
+pub fn install_seccomp(in program: Slice[u64]) -> Result[(), SeccompRefused] eff [Ffi[VmmSys]] {
+    match seccomp_validate(in program) {
+        Result::Err(_) => {
+            return Result::Err(SeccompRefused { step: SeccompStep::StepProgram, errno: EINVAL });
+        }
+        Result::Ok(_) => {}
+    }
+    let address = VmmSys::malloc(program_bytes(program.len()));
+    if address == 0 {
+        return Result::Err(SeccompRefused { step: SeccompStep::StepMemory, errno: ENOMEM });
+    }
+    put_program(address, in program);
+    let installed = install_at(address);
+    VmmSys::free(address);
+    installed
+}
+
+// A call that shows what an installed filter does.
+pub copy enum SeccompProbe {
+    ProbeGetpid,
+    // `socket(AF_INET, SOCK_STREAM, 0)`; a descriptor it returns is closed.
+    ProbeSocket,
+    // `ioctl(-1, request, 0)`: reaches the filter, then fails `EBADF`.
+    ProbeIoctl(u32),
+}
+
+fn outcome(value: i32, errno: u32) -> i64 {
+    if value < 0 {
+        0 -% widen_i64(wrapping_i32(widen_i64(errno)))
+    } else {
+        widen_i64(value)
+    }
+}
+
+// Runs `probe`; its result, or `-errno`.
+pub fn seccomp_probe(probe: SeccompProbe) -> i64 eff [Ffi[VmmSys]] {
+    match probe {
+        SeccompProbe::ProbeGetpid => widen_i64(VmmSys::getpid()),
+        SeccompProbe::ProbeSocket => {
+            let (descriptor, errno) = VmmSys::socket(AF_INET, SOCK_STREAM, 0);
+            if descriptor >= 0 {
+                let _ = VmmSys::close(descriptor);
+            }
+            outcome(descriptor, errno)
+        }
+        SeccompProbe::ProbeIoctl(request) => {
+            let (result, errno) = VmmSys::ioctl(-1, widen_u64(request), 0);
+            outcome(result, errno)
+        }
+    }
+}
+
+// The architecture this process runs as, by the first letter of its platform
+// name (`x86_64` or `aarch64`).
+pub fn seccomp_host_arch() -> Option[SeccompArch] eff [Ffi[VmmSys]] {
+    let platform = VmmSys::getauxval(AT_PLATFORM);
+    if platform == 0 {
+        return Option::None;
+    }
+    let mut first: u64 = 0;
+    let _ = VmmSys::load(inout first, platform, 1);
+    let letter = wrapping_u8(first);
+    if letter == PLATFORM_X86_64 {
+        Option::Some(SeccompArch::SeccompX86_64)
+    } else if letter == PLATFORM_AARCH64 {
+        Option::Some(SeccompArch::SeccompAarch64)
+    } else {
+        Option::None
+    }
+}

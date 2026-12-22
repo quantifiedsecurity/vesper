@@ -1,4 +1,4 @@
-//! The Vesper build of the Toeplitz hashes (`vesper/src/rss.ves`).
+//! The Vesper build of the Toeplitz hashes (`packages/vesper-warp-shard/src/rss.ves`).
 
 use crate::port::binding::{self as b, ToeplitzCore};
 use crate::rss::{RSS_KEY_LEN, RssError};

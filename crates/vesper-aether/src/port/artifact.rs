@@ -25,7 +25,7 @@ pub(super) fn read_artifact(
         ArtifactError::UnsafeObject => Error::UnsafeObject,
         ArtifactError::WrongLength => Error::WrongLength,
         ArtifactError::CorruptObject => Error::CorruptObject,
-        ArtifactError::InvalidPageRange => Error::InvalidPageRange,
+        ArtifactError::BadArtifactRange => Error::InvalidPageRange,
         ArtifactError::InvalidInput => Error::Io(ErrorKind::InvalidInput),
         ArtifactError::UnexpectedEof => Error::Io(ErrorKind::UnexpectedEof),
         ArtifactError::Io(code) => Error::from(io::Error::from_raw_os_error(code as i32)),
@@ -203,16 +203,16 @@ mod artifact_tests {
         ] {
             assert_eq!(
                 read_artifact_page(path, length, offset, limit, &id, &mut actual),
-                Err(ArtifactError::InvalidPageRange)
+                Err(ArtifactError::BadArtifactRange)
             );
         }
         assert_eq!(
             read_artifact_page(path, n, 0, n, &id, &mut actual[..PAGE_BYTES - 1]),
-            Err(ArtifactError::InvalidPageRange)
+            Err(ArtifactError::BadArtifactRange)
         );
         assert_eq!(
             read_artifact_page(path, n, 0, n, &id[1..], &mut actual),
-            Err(ArtifactError::InvalidPageRange)
+            Err(ArtifactError::BadArtifactRange)
         );
         assert_eq!(
             read_artifact_page(b"bad\0path", n, 0, n, &id, &mut actual),

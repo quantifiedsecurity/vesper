@@ -1,0 +1,247 @@
+// The steady state of the TCP endpoint: two established connections move data over a link that drops
+// one data segment in a hundred or so, with segment emission, parsing, acknowledgment and SACK
+// processing, reassembly, retransmission and timers. A run warms the pair up and then runs `rounds`
+// more rounds; `aspect acceptance test-warp-alloc` requires that those extra rounds allocate
+// nothing. It joins behind the library and the files join.txt lists with it.
+
+const WARMUP_ROUNDS: u64 = 300;
+const ROUND_NS: u64 = 1000000;
+const CLIENT_PORT: u16 = 40000;
+const SERVER_PORT: u16 = 80;
+const CLIENT_ISS: u32 = 9;
+const SERVER_ISS: u32 = 7;
+const CHUNK_BYTES: u64 = 16384;
+// The unacknowledged data the sender keeps at most, and the buffer that stands for it.
+const WINDOW_BYTES: u64 = 65536;
+// The segments of one direction in flight: a slot each, `SLOT_LEN` apart in one buffer.
+const SLOTS: u64 = 128;
+const SLOT_LEN: u64 = 1100;
+// A segment longer than this carries data.
+const DATA_SEGMENT_BYTES: u64 = 100;
+const DROP_EVERY: u64 = 97;
+// The measured rounds move at least this fraction of a chunk each.
+const MOVED_DIVISOR: u64 = 4;
+const RAN: u64 = 0;
+const FAILED: u64 = 1;
+
+struct Wire {
+    bytes: ChunkSeq[u8],
+    lengths: ChunkSeq[u64],
+    count: u64,
+}
+
+struct Pair {
+    a: Peer,
+    b: Peer,
+    send: ChunkSeq[u8],
+    send_base: u64,
+    ring_a: ChunkSeq[u8],
+    ring_b: ChunkSeq[u8],
+    forward: Wire,
+    back: Wire,
+    now: u64,
+    sent: u64,
+    delivered: u64,
+    failed: bool,
+}
+
+fn wire_new() -> Wire {
+    let mut lengths: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](SLOTS);
+    for _ in 0..SLOTS {
+        lengths.push(0);
+    }
+    Wire { bytes: zeroed(SLOTS *% SLOT_LEN), lengths, count: 0 }
+}
+
+fn pair_new() -> Pair {
+    Pair {
+        a: peer_new(test_config(CLIENT_PORT)),
+        b: peer_new(test_config(SERVER_PORT)),
+        send: zeroed(WINDOW_BYTES),
+        send_base: 0,
+        ring_a: zeroed(widen_u64(TEST_RECV_BUFFER)),
+        ring_b: zeroed(widen_u64(TEST_RECV_BUFFER)),
+        forward: wire_new(),
+        back: wire_new(),
+        now: 0,
+        sent: 0,
+        delivered: 0,
+        failed: false,
+    }
+}
+
+fn client_ips() -> Ips {
+    Ips::V4 { src: addr(10, 0, 0, 1), dst: addr(10, 0, 0, 2) }
+}
+
+// Writes what `p` has ready into the slots of `wire`; `send` is its unreleased data.
+fn emit(
+    inout p: Peer,
+    inout wire: Wire,
+    now: u64,
+    send_base: u64,
+    in send: Slice[u8],
+    inout sent: u64,
+    lossy: bool,
+) -> bool {
+    wire.count = 0;
+    let mut going = true;
+    while going && wire.count < SLOTS {
+        let start = wire.count *% SLOT_LEN;
+        match peer_poll_transmit(
+            inout p,
+            now,
+            send_base,
+            in send,
+            inout wire.bytes[start..start +% SLOT_LEN],
+        ) {
+            Result::Ok(Option::Some(segment)) => {
+                sent = sent +% 1;
+                if !(lossy && segment.len > DATA_SEGMENT_BYTES && sent % DROP_EVERY == 0) {
+                    wire.lengths.try_set(wire.count, segment.len);
+                    wire.count = wire.count +% 1;
+                }
+            },
+            Result::Ok(Option::None) => going = false,
+            Result::Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn deliver(
+    inout p: Peer,
+    in wire: Wire,
+    now: u64,
+    ips: Ips,
+    inout ring: Slice[u8],
+    inout delivered: u64,
+) -> bool {
+    for k in 0..wire.count {
+        let start = k *% SLOT_LEN;
+        let length = wire.lengths.try_get(k).unwrap_or(0);
+        let room = ring.len();
+        match peer_on_segment(
+            inout p,
+            now,
+            ips,
+            in wire.bytes[start..start +% length],
+            inout ring[0..room],
+        ) {
+            Result::Ok(r) => delivered = delivered +% r.seg_len +% r.ring_len1 +% r.ring_len2,
+            Result::Err(_) => return false,
+        }
+    }
+    true
+}
+
+// Takes the released ranges and events, reads everything received and runs a due timer.
+fn settle(inout p: Peer, now: u64, inout send_base: u64) -> bool {
+    let mut going = true;
+    while going {
+        match tcb_take_released(inout p.tcb) {
+            Option::Some((_, to)) => send_base = to,
+            Option::None => going = false,
+        }
+    }
+    going = true;
+    while going {
+        match tcb_take_event(inout p.tcb) {
+            Option::Some(_) => (),
+            Option::None => going = false,
+        }
+    }
+    let unread = tcb_unread(in p.tcb);
+    if unread > 0 {
+        match tcb_recv_release(inout p.tcb, unread) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return false,
+        }
+    }
+    match tcb_poll_timeout(in p.tcb) {
+        Option::Some(deadline) => {
+            if deadline <= now {
+                peer_on_timeout(inout p, now);
+            }
+        },
+        Option::None => (),
+    }
+    true
+}
+
+fn round(inout h: Pair) {
+    h.now = h.now +% ROUND_NS;
+    let acked = tcb_acked_offset(in h.a.tcb);
+    if tcb_written(in h.a.tcb) -% acked +% CHUNK_BYTES <= WINDOW_BYTES {
+        // Refused until the handshake has begun.
+        let _ = tcb_write(inout h.a.tcb, CHUNK_BYTES);
+    }
+    let pending = tcb_written(in h.a.tcb) -% h.send_base;
+    let mut ok = emit(
+        inout h.a,
+        inout h.forward,
+        h.now,
+        h.send_base,
+        in h.send[0..pending],
+        inout h.sent,
+        true,
+    );
+    let ips = client_ips();
+    ok = deliver(
+        inout h.b,
+        in h.forward,
+        h.now,
+        ips,
+        inout h.ring_b[0..widen_u64(TEST_RECV_BUFFER)],
+        inout h.delivered,
+    )
+        && ok;
+    let mut unused: u64 = 0;
+    ok = settle(inout h.b, h.now, inout unused) && ok;
+    let mut back_sent: u64 = 0;
+    ok = emit(inout h.b, inout h.back, h.now, 0, in h.send[0..0], inout back_sent, false) && ok;
+    let mut back_delivered: u64 = 0;
+    ok = deliver(
+        inout h.a,
+        in h.back,
+        h.now,
+        ips_reversed(ips),
+        inout h.ring_a[0..widen_u64(TEST_RECV_BUFFER)],
+        inout back_delivered,
+    )
+        && ok;
+    ok = settle(inout h.a, h.now, inout h.send_base) && ok;
+    h.failed = h.failed || !ok || back_delivered != 0;
+}
+
+fn run(rounds: u64) -> u64 {
+    let mut h = pair_new();
+    match tcb_listen(inout h.b.tcb, SERVER_ISS) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return FAILED,
+    }
+    match tcb_connect(inout h.a.tcb, 0, client_ips(), SERVER_PORT, CLIENT_ISS) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return FAILED,
+    }
+    for _ in 0..WARMUP_ROUNDS {
+        round(inout h);
+    }
+    let warm_delivered = h.delivered;
+    let warm_retransmits = h.a.tcb.stats.retransmits;
+    for _ in 0..rounds {
+        round(inout h);
+    }
+    let moved = rounds == 0
+        || (h.delivered > warm_delivered +% rounds *% CHUNK_BYTES / MOVED_DIVISOR
+            && h.a.tcb.stats.retransmits > warm_retransmits);
+    if h.failed || warm_delivered == 0 || warm_retransmits == 0 || !moved {
+        FAILED
+    } else {
+        RAN
+    }
+}
+
+pub fn steady(rounds: u64) -> u64 {
+    run(rounds)
+}

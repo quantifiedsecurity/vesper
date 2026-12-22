@@ -1,11 +1,15 @@
 // Snapshot fork and per-clone nonce reseeding (§37.3) through
 // `@vesper/aether-fork`. The exit status is the number of the first check that
 // does not hold, or 0.
+use @vesper/aether-entropy::gather_entropy;
+use @vesper-std/hash::blake3::{Digest, digest_byte};
 use @vesper/aether-fork::{
+    CloneEntropy,
     CloneError,
-    Forked,
     ForkAuthority,
     ForkClone,
+    Forked,
+    HardwareRng,
     MAX_SNAPSHOT_PAGES,
     NONCE_BYTES,
     PAGE_BYTES,
@@ -21,13 +25,12 @@ use @vesper/aether-fork::{
     VMGENID_WIRE_BYTES,
     fork_authority,
     fork_authority_with_limit,
-    gather_clone_entropy,
+    gathered_clone_entropy,
     quiesce_and_snapshot,
     quiesced_memory,
     root_key,
     supplied_clone_entropy,
 };
-use @vesper-std/hash::blake3::{Digest, digest_byte};
 
 const KHZ: u32 = 2400000;
 const DEVICES: u32 = 3;
@@ -641,12 +644,12 @@ fn check_fills(inout failed: u64, in clone: ForkClone, in image: SnapshotImage) 
     }
     check(inout failed, every(in page.as_slice(), 0x5a), 94);
     match clone.fill(in image, 0, inout page.as_slice_mut()) {
-        Result::Ok(PageFill::Copied) => (),
+        Result::Ok(PageFill::Filled) => (),
         _ => check(inout failed, false, 95),
     }
     check(inout failed, every(in page.as_slice(), 1), 96);
     match clone.fill(in image, GENID_PAGE, inout page.as_slice_mut()) {
-        Result::Ok(PageFill::Copied) => (),
+        Result::Ok(PageFill::Filled) => (),
         _ => check(inout failed, false, 97),
     }
     check(inout failed, page.try_get(0) == Option::Some(2), 98);
@@ -1098,6 +1101,48 @@ fn exhaustion(inout failed: u64) {
     }
 }
 
+// What `gathered_clone_entropy` refuses: no source, and a short buffer.
+fn ungathered(inout failed: u64) {
+    let whole = filled(32, 1);
+    check(
+        inout failed,
+        refused_entropy(gathered_clone_entropy(in whole.as_slice(), Option::None, false)),
+        186,
+    );
+    let short = filled(31, 1);
+    check(
+        inout failed,
+        refused_entropy(gathered_clone_entropy(in short.as_slice(), Option::None, true)),
+        187,
+    );
+}
+
+fn refused_entropy(sink entropy: Option[CloneEntropy]) -> bool {
+    match entropy {
+        Option::None => true,
+        Option::Some(entropy) => {
+            entropy.discard();
+            false
+        },
+    }
+}
+
+// Entropy from this host's sources, as an x86_64 caller gathers it.
+fn gather_clone_entropy() -> Option[CloneEntropy] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut bytes = filled(32, 0);
+    match gather_entropy(inout bytes.as_slice_mut()) {
+        Option::Some((have_hardware, os)) => {
+            let hardware = if have_hardware {
+                Option::Some(HardwareRng::Rdrand)
+            } else {
+                Option::None
+            };
+            gathered_clone_entropy(in bytes.as_slice(), hardware, os)
+        },
+        Option::None => Option::None,
+    }
+}
+
 // The sources a gather reports on a host that has an operating system generator.
 fn gathered(inout failed: u64) eff [Ffi[StdCpu], Ffi[StdFs]] {
     match gather_clone_entropy() {
@@ -1120,5 +1165,6 @@ fn main() -> i64 eff [Ffi[StdCpu], Ffi[StdFs]] {
     layouts(inout failed);
     exhaustion(inout failed);
     gathered(inout failed);
+    ungathered(inout failed);
     widen_i64(wrapping_u32(failed))
 }

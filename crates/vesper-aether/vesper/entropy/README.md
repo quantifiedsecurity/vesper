@@ -1,6 +1,12 @@
-# Clone entropy on Linux x86-64
+# Clone entropy
 
 `@vesper/aether-entropy` gathers fresh bytes for a single snapshot clone.
+This directory builds it for x86-64,
+[`../entropy-aarch64-linux`](../entropy-aarch64-linux/src/lib.ves) and
+[`../entropy-aarch64-macos`](../entropy-aarch64-macos/src/lib.ves) for
+AArch64 with RNDR. All three mix through
+[`@vesper/aether-entropy-mix`](../entropy-mix/src/lib.ves), and
+`@vesper/aether-fork` takes the result through `gathered_clone_entropy`.
 `gather_entropy(inout output)` requires exactly 32 output bytes. On
 success it returns `Some((hardware, os))`, with each boolean indicating
 a source that contributed a complete 32 bytes. It returns `None` without

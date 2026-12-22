@@ -1,0 +1,200 @@
+// A verified page read takes a read-only object with one name and the right
+// bytes, and refuses it with a second name, writable, of another length, with
+// another digest or missing.
+use @vesper/aether-artifact::{ArtifactError, read_artifact_page};
+use @vesper-std/fs::{IoError, create_dir, remove_dir, remove_file, set_permissions, write};
+use @vesper-test/aether-artifact-link::hard_link;
+use @vesper/loom-cas-codec::id::object_hash;
+
+const DIRECTORY: Str = "aether-artifact-check";
+const BLOB: Str = "aether-artifact-check/blob";
+const ALIAS: Str = "aether-artifact-check/alias";
+const MISSING: Str = "aether-artifact-check/missing";
+const PAGE_BYTES: u64 = 4096;
+const BLOB_BYTES: u64 = 8192;
+const LIMIT: u64 = 65536;
+const ARTIFACT_DOMAIN: u8 = 3;
+const BLOB_KIND: u8 = 1;
+const FIRST_BYTE: u8 = 3;
+const SECOND_BYTE: u8 = 7;
+const READ_ONLY: u32 = 0o444;
+const WRITABLE: u32 = 0o644;
+// The numbers `read_code` gives the refusals.
+const READ_OK: u64 = 0;
+const UNSAFE_OBJECT: u64 = 1;
+const WRONG_LENGTH: u64 = 2;
+const CORRUPT_OBJECT: u64 = 3;
+const NOT_OPENED: u64 = 4;
+const OTHER_REFUSAL: u64 = 5;
+
+fn check(inout failed: u64, holds: bool, code: u64) {
+    if !holds && failed == 0 {
+        failed = code;
+    }
+}
+
+fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(length, value);
+    bytes
+}
+
+fn every(in bytes: Slice[u8], value: u8) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != Option::Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_code(in path: Str, length: u64, in id: Slice[u8], inout page: Slice[u8]) -> u64
+    eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    match read_artifact_page(
+        in path.as_bytes(),
+        length,
+        length -% PAGE_BYTES,
+        LIMIT,
+        in id,
+        inout page,
+    ) {
+        Result::Ok(_) => READ_OK,
+        Result::Err(ArtifactError::UnsafeObject) => UNSAFE_OBJECT,
+        Result::Err(ArtifactError::WrongLength) => WRONG_LENGTH,
+        Result::Err(ArtifactError::CorruptObject) => CORRUPT_OBJECT,
+        Result::Err(ArtifactError::Io(_)) => NOT_OPENED,
+        Result::Err(_) => OTHER_REFUSAL,
+    }
+}
+
+fn made_directory() -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir(in DIRECTORY);
+        true
+    } with {
+        return made => made,
+        raise(_error, _) => false,
+    }
+}
+
+fn written(in path: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write(in path, in data);
+        true
+    } with {
+        return made => made,
+        raise(_error, _) => false,
+    }
+}
+
+fn permitted(in path: Str, mode: u32) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        set_permissions(in path, mode);
+        true
+    } with {
+        return made => made,
+        raise(_error, _) => false,
+    }
+}
+
+fn removed(in path: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_file(in path);
+        true
+    } with {
+        return made => made,
+        raise(_error, _) => false,
+    }
+}
+
+// Removes what an earlier run left and what this one made. Windows deletes
+// no read-only file, so each is made writable first.
+fn clear_directory() eff [Ffi[StdFs]] {
+    let _ = permitted(in ALIAS, WRITABLE);
+    let _ = removed(in ALIAS);
+    let _ = permitted(in BLOB, WRITABLE);
+    let _ = removed(in BLOB);
+    handle Fail[IoError] in {
+        remove_dir(in DIRECTORY);
+    } with {
+        return done => done,
+        raise(_error, _) => {},
+    };
+}
+
+fn page_checks(inout failed: u64) eff [Ffi[StdFs], Ffi[ArtifactFile], Ffi[Blake3], Ffi[LinkHost]] {
+    let mut blob = filled(PAGE_BYTES, FIRST_BYTE);
+    let second = filled(PAGE_BYTES, SECOND_BYTE);
+    blob.extend(in second.as_slice());
+    let mut id = object_hash(ARTIFACT_DOMAIN, BLOB_KIND, in blob.as_slice());
+    let mut page = filled(PAGE_BYTES, 0);
+    check(inout failed, made_directory(), 1);
+    check(inout failed, written(in BLOB, in blob.as_slice()), 2);
+    check(inout failed, permitted(in BLOB, READ_ONLY), 3);
+    check(
+        inout failed,
+        read_code(in BLOB, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut()) == READ_OK,
+        4,
+    );
+    check(inout failed, every(in page.as_slice(), SECOND_BYTE), 5);
+
+    // A second name, through either of the two.
+    check(inout failed, hard_link(in BLOB.as_bytes(), in ALIAS.as_bytes()), 6);
+    check(
+        inout failed,
+        read_code(in BLOB, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut())
+            == UNSAFE_OBJECT,
+        7,
+    );
+    check(
+        inout failed,
+        read_code(in ALIAS, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut())
+            == UNSAFE_OBJECT,
+        8,
+    );
+    check(inout failed, permitted(in ALIAS, WRITABLE) && removed(in ALIAS), 9);
+    check(inout failed, permitted(in BLOB, READ_ONLY), 10);
+    check(
+        inout failed,
+        read_code(in BLOB, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut()) == READ_OK,
+        11,
+    );
+
+    check(inout failed, permitted(in BLOB, WRITABLE), 12);
+    check(
+        inout failed,
+        read_code(in BLOB, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut())
+            == UNSAFE_OBJECT,
+        13,
+    );
+    check(inout failed, permitted(in BLOB, READ_ONLY), 14);
+    check(
+        inout failed,
+        read_code(in BLOB, PAGE_BYTES, in id.as_slice(), inout page.as_slice_mut()) == WRONG_LENGTH,
+        15,
+    );
+    check(
+        inout failed,
+        read_code(in MISSING, BLOB_BYTES, in id.as_slice(), inout page.as_slice_mut())
+            == NOT_OPENED,
+        16,
+    );
+    let flipped = id.try_get(0).unwrap_or(0) ^ 1;
+    let _ = id.try_set(0, flipped);
+    let mut kept = filled(PAGE_BYTES, 0);
+    check(
+        inout failed,
+        read_code(in BLOB, BLOB_BYTES, in id.as_slice(), inout kept.as_slice_mut())
+            == CORRUPT_OBJECT,
+        17,
+    );
+    check(inout failed, every(in kept.as_slice(), 0), 18);
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[ArtifactFile], Ffi[Blake3], Ffi[LinkHost]] {
+    let mut failed: u64 = 0;
+    clear_directory();
+    page_checks(inout failed);
+    clear_directory();
+    failed
+}

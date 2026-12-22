@@ -1,0 +1,684 @@
+// Replays the virtqueue engine trace and then checks what a trace cannot
+// hold: many rounds past the 16-bit wrap of the split indices, the interrupt
+// formula over a window and the refusals a random driver does not reach.
+// The exit status is the number of the first check that failed, or 0.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    append_word,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_word,
+    result_at,
+    start_words,
+};
+use @vesper/aether-core::{guest_mem_plan, guest_mem_read};
+use @vesper/aether-queue::{
+    AvailHint,
+    Chain,
+    CompleteFailure,
+    QueueStats,
+    RingFormat,
+    RingLayout,
+    VirtQueue,
+    ring_features,
+    virt_queue,
+    vring_need_event,
+};
+use @vesper/aether-virtio::{QueueError, QueueLimits};
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const GOLDEN_PATH: Str = "/tests/executable/aether-queue/data/aether-queue.calls";
+// The guest RAM of the trace: one region at address 0.
+const RAM_BYTES: u64 = 16384;
+const TABLE_WORDS: u64 = 3;
+// The trace records at least this many rows.
+const LEAST_ROWS: u64 = 1000;
+// `err` result of a refused completion whose used-ring write failed.
+const DEVICE_FAULT: u64 = 100;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// Exit statuses.
+const BAD_TRACE: u64 = 1;
+const BAD_SETUP: u64 = 2;
+const BAD_WRAP: u64 = 3;
+const BAD_FORMULA: u64 = 4;
+const BAD_LOOP: u64 = 5;
+const BAD_LIMIT: u64 = 6;
+
+// The number of a queue error, as the trace writes it.
+fn number(error: QueueError) -> u64 {
+    match error {
+        QueueError::QueueLimit => 1,
+        QueueError::QueueOverflow => 2,
+        QueueError::QueueInvalidSize => 3,
+        QueueError::QueueRingLength => 4,
+        QueueError::QueueNotAvailable => 5,
+        QueueError::QueueIncompleteChain => 6,
+        QueueError::QueueUnsupportedFlags => 7,
+        QueueError::QueueEmptyBuffer => 8,
+        QueueError::QueueReadAfterWrite => 9,
+        QueueError::QueueUnauthorizedRange => 10,
+        QueueError::QueueWritableReadonly => 11,
+        QueueError::QueueOverlappingAuthorization => 12,
+        QueueError::QueueInvalidBufferId => 13,
+        QueueError::QueueBufferIdInUse => 14,
+        QueueError::QueueFull => 15,
+        QueueError::QueueForeignLease => 16,
+        QueueError::QueueStaleLease => 17,
+        QueueError::QueueCompletionOrder => 18,
+        QueueError::QueueInvalidWrittenLength => 19,
+        QueueError::QueueIdentityExhausted => 20,
+        QueueError::QueueNoIdentity => 21,
+        QueueError::QueueIndirectNotNegotiated => 22,
+        QueueError::QueueIndirectPlacement => 23,
+        QueueError::QueueIndirectNested => 24,
+        QueueError::QueueIndirectTableLength => 25,
+        QueueError::QueueAvailOverrun => 26,
+        QueueError::QueueInvalidNext => 27,
+        QueueError::QueueChainLoop => 28,
+        QueueError::QueueDescriptorInUse => 29,
+        QueueError::QueueInvalidNotification => 30,
+    }
+}
+
+struct World {
+    table: ChunkSeq[u64],
+    memory: ChunkSeq[u8],
+    // At most one queue, one foreign chain.
+    queues: ChunkSeq[VirtQueue],
+    held: ChunkSeq[Chain],
+    foreign: ChunkSeq[Chain],
+}
+
+fn zeroes(length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, 0);
+    bytes
+}
+
+fn new_world() -> Option[World] {
+    let mut layout = ChunkSeq::new[u64]();
+    layout.push(0);
+    layout.push(RAM_BYTES);
+    let mut table = ChunkSeq::new[u64]();
+    table.resize(TABLE_WORDS, 0);
+    match guest_mem_plan(in layout.as_slice(), inout table.as_slice_mut()) {
+        Result::Ok(_) => Option::Some(
+            World {
+                table,
+                memory: zeroes(RAM_BYTES),
+                queues: ChunkSeq::new[VirtQueue](),
+                held: ChunkSeq::new[Chain](),
+                foreign: ChunkSeq::new[Chain](),
+            },
+        ),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn is_named(in text: Slice[u8], c: Call, in wanted: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in wanted.as_bytes())
+}
+
+fn expect(in text: Slice[u8], in ix: Index, c: Call, ok: bool, in got: ChunkSeq[u8]) -> bool {
+    matches(in text, in ix, c, ok, in got.as_slice())
+}
+
+fn refused(in text: Slice[u8], in ix: Index, c: Call, code: u64) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    push_word(inout got, code);
+    expect(in text, in ix, c, false, in got)
+}
+
+fn accepted(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let got = ChunkSeq::new[u8]();
+    expect(in text, in ix, c, true, in got)
+}
+
+// `new format size desc driver device features max_desc max_bytes max_work`.
+fn replay_new(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool
+    eff [
+        Ffi[StdCpu],
+        Ffi[StdFs],
+    ] {
+    let format = if word(in text, in ix, c, 0) == 1 {
+        RingFormat::PackedRing
+    } else {
+        RingFormat::SplitRing
+    };
+    let ring = RingLayout {
+        format,
+        size: wrapping_u16(word(in text, in ix, c, 1)),
+        desc: word(in text, in ix, c, 2),
+        driver: word(in text, in ix, c, 3),
+        device: word(in text, in ix, c, 4),
+    };
+    let limits = QueueLimits {
+        max_authorized_ranges: 1,
+        max_chain_descriptors: word(in text, in ix, c, 6),
+        max_chain_bytes: word(in text, in ix, c, 7),
+        max_work: word(in text, in ix, c, 8),
+    };
+    let negotiated = ring_features(word(in text, in ix, c, 5));
+    match virt_queue(ring, negotiated, limits, in w.table.as_slice()) {
+        Result::Ok(queue) => {
+            w.queues.push(sink queue);
+            accepted(in text, in ix, c)
+        },
+        Result::Err(error) => refused(in text, in ix, c, number(error)),
+    }
+}
+
+fn hash(in chain: Chain) -> u64 {
+    let length = chain.readable_len();
+    let mut bytes = zeroes(length);
+    if !chain.read_readable(0, inout bytes.as_slice_mut()) {
+        return 0;
+    }
+    let mut h = FNV_OFFSET;
+    for i in 0..length {
+        h = (h ^ widen_u64(bytes.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn chain_words(in chain: Chain, inout got: ChunkSeq[u8]) {
+    let mut count = start_words(inout got);
+    append_word(inout got, inout count, 1);
+    append_word(inout got, inout count, widen_u64(chain.buffer_id()));
+    append_word(inout got, inout count, if chain.is_indirect() { 1 } else { 0 });
+    append_word(inout got, inout count, chain.writable_len());
+    append_word(inout got, inout count, chain.readable_len());
+    append_word(inout got, inout count, hash(in chain));
+    append_word(inout got, inout count, chain.buffer_count());
+    for i in 0..chain.buffer_count() {
+        match chain.buffer_at(i) {
+            Option::Some(buffer) => {
+                append_word(inout got, inout count, buffer.gpa);
+                append_word(inout got, inout count, widen_u64(buffer.len));
+                append_word(inout got, inout count, if buffer.writable { 1 } else { 0 });
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// `capture flag data`.
+fn replay_capture(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in table: Slice[u64],
+    in memory: Slice[u8],
+    inout queue: VirtQueue,
+    inout held: ChunkSeq[Chain],
+) -> bool {
+    let mut hint: Option[AvailHint] = Option::None;
+    if word(in text, in ix, c, 0) == 1 {
+        match queue.hint_from_data(wrapping_u16(word(in text, in ix, c, 1))) {
+            Result::Ok(value) => {
+                hint = Option::Some(value);
+            },
+            Result::Err(error) => return refused(in text, in ix, c, number(error)),
+        }
+    }
+    match queue.capture(in table, in memory, hint) {
+        Result::Ok(captured) => match captured {
+            Option::Some(chain) => {
+                let mut got = ChunkSeq::new[u8]();
+                chain_words(in chain, inout got);
+                held.push(sink chain);
+                expect(in text, in ix, c, true, in got)
+            },
+            Option::None => {
+                let mut got = ChunkSeq::new[u8]();
+                let mut count = start_words(inout got);
+                append_word(inout got, inout count, 0);
+                expect(in text, in ix, c, true, in got)
+            },
+        },
+        Result::Err(error) => refused(in text, in ix, c, number(error)),
+    }
+}
+
+// Completes `chain`, keeping it in `back` when the queue refuses it.
+fn complete_and_check(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    inout queue: VirtQueue,
+    sink chain: Chain,
+    written: u32,
+    inout back: ChunkSeq[Chain],
+) -> bool {
+    match queue.complete(in table, inout memory, sink chain, written) {
+        Result::Ok(_) => accepted(in text, in ix, c),
+        Result::Err(failure) => match failure {
+            CompleteFailure::ChainRejected(rejected) => {
+                let code = number(rejected.error);
+                back.push(sink rejected.chain);
+                refused(in text, in ix, c, code)
+            },
+            CompleteFailure::UsedRingFault(_) => refused(in text, in ix, c, DEVICE_FAULT),
+        },
+    }
+}
+
+fn flush_words(in stats: QueueStats, irq: bool, inout got: ChunkSeq[u8]) {
+    push_word(inout got, if irq { 1 } else { 0 });
+    got.push(32);
+    let mut count = start_words(inout got);
+    append_word(inout got, inout count, stats.chains);
+    append_word(inout got, inout count, stats.indirect_chains);
+    append_word(inout got, inout count, stats.used_entries);
+    append_word(inout got, inout count, stats.batched);
+    append_word(inout got, inout count, stats.interrupts_suppressed);
+    append_word(inout got, inout count, stats.hint_mismatches);
+    append_word(inout got, inout count, stats.invalid_event_flags);
+}
+
+// The chain at `pick`, with the last one moved into its place, which is how
+// the recorder takes one.
+fn swap_remove(inout held: ChunkSeq[Chain], pick: u64) -> Option[Chain] {
+    let last = held.pop();
+    if pick == held.len() {
+        return last;
+    }
+    let mut above = ChunkSeq::new[Chain]();
+    while held.len() > pick +% 1 {
+        match held.pop() {
+            Option::Some(chain) => above.push(sink chain),
+            Option::None => {},
+        }
+    }
+    let taken = held.pop();
+    match last {
+        Option::Some(chain) => held.push(sink chain),
+        Option::None => {},
+    }
+    loop {
+        match above.pop() {
+            Option::Some(chain) => held.push(sink chain),
+            Option::None => break,
+        }
+    }
+    taken
+}
+
+// Rows that need the queue of the current scenario.
+fn replay_on_queue(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    inout queue: VirtQueue,
+    inout held: ChunkSeq[Chain],
+    inout foreign: ChunkSeq[Chain],
+) -> bool {
+    if is_named(in text, c, "capture") {
+        return replay_capture(in text, in ix, c, in table, in memory, inout queue, inout held);
+    }
+    if is_named(in text, c, "done") {
+        let pick = word(in text, in ix, c, 0);
+        let written = wrapping_u32(word(in text, in ix, c, 1));
+        if pick >= held.len() {
+            return false;
+        }
+        return match swap_remove(inout held, pick) {
+            Option::Some(chain) => complete_and_check(
+                in text,
+                in ix,
+                c,
+                in table,
+                inout memory,
+                inout queue,
+                sink chain,
+                written,
+                inout held,
+            ),
+            Option::None => false,
+        };
+    }
+    if is_named(in text, c, "foreign") {
+        return match foreign.pop() {
+            Option::Some(chain) => complete_and_check(
+                in text,
+                in ix,
+                c,
+                in table,
+                inout memory,
+                inout queue,
+                sink chain,
+                0,
+                inout foreign,
+            ),
+            Option::None => false,
+        };
+    }
+    if is_named(in text, c, "flush") {
+        return match queue.flush(in table, inout memory) {
+            Result::Ok(irq) => {
+                let mut got = ChunkSeq::new[u8]();
+                flush_words(in queue.stats(), irq, inout got);
+                expect(in text, in ix, c, true, in got)
+            },
+            Result::Err(_) => refused(in text, in ix, c, DEVICE_FAULT),
+        };
+    }
+    false
+}
+
+fn replay_row(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool
+    eff [
+        Ffi[StdCpu],
+        Ffi[StdFs],
+    ] {
+    if is_named(in text, c, "wipe") {
+        w.queues = ChunkSeq::new[VirtQueue]();
+        w.held = ChunkSeq::new[Chain]();
+        w.memory = zeroes(RAM_BYTES);
+        return accepted(in text, in ix, c);
+    }
+    if is_named(in text, c, "new") {
+        return replay_new(in text, in ix, c, inout w);
+    }
+    if is_named(in text, c, "keep") {
+        match w.held.pop() {
+            Option::Some(chain) => {
+                w.foreign = ChunkSeq::new[Chain]();
+                w.foreign.push(sink chain);
+                return accepted(in text, in ix, c);
+            },
+            Option::None => return false,
+        }
+    }
+    if is_named(in text, c, "poke") {
+        let gpa = word(in text, in ix, c, 0);
+        let (a, b) = arg(in text, in ix, c, 1);
+        let bytes = decode_bytes(in text[a..b]);
+        if !w.memory.try_copy_from(gpa, in bytes.as_slice()) {
+            return false;
+        }
+        return accepted(in text, in ix, c);
+    }
+    if is_named(in text, c, "image") {
+        let (a, b) = result_at(in text, in ix, c, 0);
+        let expected = decode_bytes(in text[a..b]);
+        return expected.as_slice().eq(in w.memory.as_slice());
+    }
+    match w.queues.try_get_mut(0) {
+        Option::Some(queue) => replay_on_queue(
+            in text,
+            in ix,
+            c,
+            in w.table.as_slice(),
+            inout w.memory.as_slice_mut(),
+            inout queue,
+            inout w.held,
+            inout w.foreign,
+        ),
+        Option::None => false,
+    }
+}
+
+fn replay(in text: Slice[u8]) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let ix = index(in text);
+    if call_count(in ix) < LEAST_ROWS {
+        return false;
+    }
+    match new_world() {
+        Option::Some(world) => {
+            let mut w = world;
+            for i in 0..call_count(in ix) {
+                if !replay_row(in text, in ix, call(in ix, i), inout w) {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn check_formula() -> bool {
+    // A window around the 16-bit wrap: `event` in `[old, new)`.
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    starts.push(1);
+    starts.push(100);
+    starts.push(65530);
+    starts.push(65535);
+    for s in 0..starts.len() {
+        let old = starts.try_get(s).unwrap_or(0);
+        for d in 0..8 {
+            let new = (old +% d) & 65535;
+            for e in 0..16 {
+                let event = (old +% e +% 65532) & 65535;
+                let relative = (event +% 65536 -% old) & 65535;
+                if vring_need_event(wrapping_u16(event), wrapping_u16(new), wrapping_u16(old))
+                    != (relative < d)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return BAD_SETUP,
+    };
+    let mut path = String::new();
+    path.push_str(in repo.as_str());
+    path.push_str(in GOLDEN_PATH);
+    let trace = handle Fail[IoError] in {
+        let golden = read(in path.as_str());
+        if replay(in golden.as_slice()) {
+            0
+        } else {
+            BAD_TRACE
+        }
+    } with {
+        return status => status,
+        raise(_, _) => BAD_SETUP,
+    };
+    if trace != 0 {
+        return trace;
+    }
+    if !check_formula() {
+        return BAD_FORMULA;
+    }
+    directed()
+}
+
+const DESC_AT: u64 = 4096;
+const DRIVER_AT: u64 = 8192;
+const DEVICE_AT: u64 = 10240;
+const DATA_AT: u64 = 12288;
+// Rounds that carry the split indices past 16 bits.
+const WRAP_ROUNDS: u64 = 70000;
+
+// One split descriptor at `index`.
+fn descriptor(
+    inout memory: ChunkSeq[u8],
+    index: u64,
+    address: u64,
+    length: u64,
+    flags: u64,
+    next: u64,
+) -> bool {
+    let at = DESC_AT +% (index *% 16);
+    let tail = length | (flags << 32) | (next << 48);
+    memory.try_write_u64_le(at, address) && memory.try_write_u64_le(at +% 8, tail)
+}
+
+// Makes `head` the entry `published` of the available ring of `size`.
+fn publish(inout memory: ChunkSeq[u8], size: u64, published: u64, head: u64) -> bool {
+    let slot = published & (size -% 1);
+    memory.try_write_u16_le(DRIVER_AT +% 4 +% (slot +% slot), wrapping_u16(head))
+        && memory.try_write_u16_le(DRIVER_AT +% 2, wrapping_u16((published +% 1) & 65535))
+}
+
+fn split_layout(size: u64) -> RingLayout {
+    RingLayout {
+        format: RingFormat::SplitRing,
+        size: wrapping_u16(size),
+        desc: DESC_AT,
+        driver: DRIVER_AT,
+        device: DEVICE_AT,
+    }
+}
+
+fn plenty() -> QueueLimits {
+    QueueLimits {
+        max_authorized_ranges: 1,
+        max_chain_descriptors: 8,
+        max_chain_bytes: 4096,
+        max_work: 64,
+    }
+}
+
+// A 2-entry ring served past the wrap of the split indices: every round's
+// used element names its head and the bytes written.
+fn serve_past_the_wrap(
+    in table: Slice[u64],
+    inout memory: ChunkSeq[u8],
+    sink queue: VirtQueue,
+) -> bool {
+    let mut q = queue;
+    if !descriptor(inout memory, 0, DATA_AT, 16, 1, 1)
+        || !descriptor(inout memory, 1, DATA_AT +% 64, 21, 2, 0)
+    {
+        return false;
+    }
+    for round in 0..WRAP_ROUNDS {
+        if !publish(inout memory, 2, round, 0) {
+            return false;
+        }
+        match q.capture(in table, in memory.as_slice(), Option::None) {
+            Result::Ok(captured) => match captured {
+                Option::Some(chain) => {
+                    match q.complete(in table, inout memory.as_slice_mut(), sink chain, 21) {
+                        Result::Ok(_) => {},
+                        Result::Err(_) => return false,
+                    }
+                },
+                Option::None => return false,
+            },
+            Result::Err(_) => return false,
+        }
+        match q.flush(in table, inout memory.as_slice_mut()) {
+            Result::Ok(wanted) => {
+                if !wanted {
+                    return false;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+        let element = DEVICE_AT +% 4 +% ((round & 1) *% 8);
+        if memory.try_read_u64_le(element) != Option::Some(21 << 32)
+            || memory.try_read_u16_le(DEVICE_AT +% 2)
+                != Option::Some(wrapping_u16((round +% 1) & 65535))
+        {
+            return false;
+        }
+    }
+    let stats = q.stats();
+    stats.chains == WRAP_ROUNDS && q.in_flight_chains() == 0
+}
+
+// The error the first capture of a ring of 4 answers after `memory` offers
+// descriptor 0, or 0.
+fn capture_error(in table: Slice[u64], in memory: Slice[u8], sink queue: VirtQueue) -> u64 {
+    let mut q = queue;
+    match q.capture(in table, in memory, Option::None) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => number(error),
+    }
+}
+
+// The number of `queue`'s refusal, or 0.
+fn refusal(sink made: Result[VirtQueue, QueueError]) -> u64 {
+    match made {
+        Result::Ok(_) => 0,
+        Result::Err(error) => number(error),
+    }
+}
+
+// A chain that loops back on itself, and limits past what the walks can count.
+fn loops_and_limits() -> u64 eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut w = match new_world() {
+        Option::Some(world) => world,
+        Option::None => return BAD_SETUP,
+    };
+    if !descriptor(inout w.memory, 0, DATA_AT, 16, 1, 1)
+        || !descriptor(inout w.memory, 1, DATA_AT, 16, 1, 0)
+        || !publish(inout w.memory, 4, 0, 0)
+    {
+        return BAD_SETUP;
+    }
+    let looped = match virt_queue(
+        split_layout(4),
+        ring_features(0),
+        plenty(),
+        in w.table.as_slice(),
+    ) {
+        Result::Ok(queue) =>
+            capture_error(in w.table.as_slice(), in w.memory.as_slice(), sink queue),
+        Result::Err(_) => 0,
+    };
+    if looped != 28 {
+        return BAD_LOOP;
+    }
+    let vast = QueueLimits {
+        max_authorized_ranges: 1,
+        max_chain_descriptors: 4611686018427387904,
+        max_chain_bytes: 4096,
+        max_work: 64,
+    };
+    if refusal(virt_queue(split_layout(4), ring_features(0), vast, in w.table.as_slice())) != 1 {
+        return BAD_LIMIT;
+    }
+    0
+}
+
+fn directed() -> u64 eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut w = match new_world() {
+        Option::Some(world) => world,
+        Option::None => return BAD_SETUP,
+    };
+    let served = match virt_queue(
+        split_layout(2),
+        ring_features(0),
+        plenty(),
+        in w.table.as_slice(),
+    ) {
+        Result::Ok(queue) => serve_past_the_wrap(in w.table.as_slice(), inout w.memory, sink queue),
+        Result::Err(_) => false,
+    };
+    if !served {
+        return BAD_WRAP;
+    }
+    loops_and_limits()
+}

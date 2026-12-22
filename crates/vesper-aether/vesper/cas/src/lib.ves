@@ -1,0 +1,943 @@
+// A snapshot held in the Loom CAS store (§37.1.3): the validated map of its
+// slots, the pages a lazy restore fills from it, and its hot sets.
+//
+// `snapshot_map` checks every slot and page identity before anything is read.
+// `resolve` and `fill_slot_page` read a page's whole blob and verify its
+// BLAKE3 identity before copying the page out of it.
+//
+// `persist_hot_sets` stores, in the same store:
+//
+// - the snapshot manifest: a canonical encoding of every slot's guest layout,
+//   permission and page identities (not its host address or VM id, which
+//   differ between restores of one snapshot), and
+// - one encoded hot set per slot that has one,
+//
+// and binds them in a CAS tree (`manifest`, `hotset-<slot_id>`), the bundle,
+// whose identity names this snapshot with these hot sets. A new recording
+// makes a new bundle.
+//
+// `load_hot_sets` treats the bundle as untrusted input: it must be an artifact
+// tree with exactly a manifest and well-formed `hotset-<n>` entries, the
+// manifest must be byte for byte the manifest of the snapshot being restored,
+// every slot named must exist, sizes are bounded before a blob is read, the
+// store verifies every blob, and every hot set is checked against its slot's
+// page count.
+use @vesper/aether-artifact::{ArtifactError, read_artifact_page};
+use @vesper/aether-hotset::{
+    HOTSET_HEADER_BYTES,
+    HOTSET_INDEX_BYTES,
+    HotFault,
+    MAX_HOT_PAGES,
+    hotset_decode,
+    hotset_encode,
+};
+use @vesper/aether-snapshot::{
+    BundleFault,
+    SnapshotBlob,
+    SnapshotFault,
+    SnapshotIndex,
+    SnapshotLimits,
+    SnapshotPage,
+    SnapshotQuery,
+    SnapshotSlot,
+    snapshot_hotset_child,
+    snapshot_hotset_record,
+    snapshot_index_build,
+    snapshot_index_empty,
+    snapshot_index_query,
+    snapshot_limits,
+    snapshot_manifest_capacity,
+    snapshot_manifest_header,
+    snapshot_manifest_pages,
+    snapshot_manifest_slot,
+    snapshot_pages,
+    snapshot_same_object,
+    snapshot_slot,
+};
+use @vesper/cas-store::{is_ok, store_put_blob, store_put_tree, store_read};
+use @vesper/cas-store::store::object_path;
+use @vesper/cas-store::tree::{TREE_RECORD_BYTES, tree_encode_into, tree_scan};
+use @vesper/loom-cas-codec::id::object_hash;
+
+pub const PAGE_BYTES: u64 = 4096;
+// An object id: the domain tag, the kind tag and the digest.
+pub const ID_BYTES: u64 = 34;
+const DIGEST_BYTES: u64 = 32;
+const DIGEST_WORD_BYTES: u64 = 8;
+const KIND_AT: u64 = 1;
+const DIGEST_AT: u64 = 2;
+const ARTIFACT_DOMAIN: u8 = 3;
+const BLOB_KIND: u8 = 1;
+const TREE_KIND: u8 = 2;
+// A reply of a store call: the payload and then this.
+const REPLY_END_BYTES: u64 = 1;
+// The reply of a put: the id, the size (8 bytes) and the newly-stored byte.
+const PUT_SIZE_AT: u64 = 34;
+
+// The words of one entry of a tree scan: name start, name length, kind, size
+// and the entry's own error.
+const SCAN_WORDS: u64 = 5;
+const SCAN_STATUS_WORDS: u64 = 3;
+const SCAN_NAME_LENGTH: u64 = 1;
+const SCAN_KIND: u64 = 2;
+const SCAN_SIZE: u64 = 3;
+const SCAN_ERROR: u64 = 4;
+const ENTRY_FILE: u8 = 1;
+const ENTRY_TREE: u64 = 3;
+
+pub const MANIFEST_ENTRY: Str = "manifest";
+const HOTSET_PREFIX: Str = "hotset-";
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+// One past the largest slot id.
+const NO_SLOT_ID: u64 = 1 << 32;
+// Largest encoded hot set: the header and four bytes a page.
+const MAX_HOTSET_BYTES: u64 = HOTSET_HEADER_BYTES + HOTSET_INDEX_BYTES * MAX_HOT_PAGES;
+
+// Default limits of a snapshot map, and the ceiling on each.
+pub fn default_limits() -> SnapshotLimits {
+    SnapshotLimits {
+        slots: 256,
+        pages: 65536,
+        guest_bytes: 256 * 1024 * 1024,
+        blob_bytes: 16 * 1024 * 1024,
+        pair_checks: 32768,
+    }
+}
+
+fn limit_ceiling() -> SnapshotLimits {
+    SnapshotLimits {
+        slots: 4096,
+        pages: 1048576,
+        guest_bytes: 4 * 1024 * 1024 * 1024,
+        blob_bytes: 16 * 1024 * 1024,
+        pair_checks: 8388608,
+    }
+}
+
+fn byte_at(in bytes: Slice[u8], index: u64) -> u8 {
+    bytes.try_get(index).unwrap_or(0)
+}
+
+fn word_at(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn filled(length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, 0);
+    bytes
+}
+
+fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::with_capacity[u8](bytes.len());
+    copy.extend(in bytes);
+    copy
+}
+
+fn little_word(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+// The snapshot identity of `length` bytes of the object `id`, mapped from
+// `offset`. `None` unless `id` is `ID_BYTES` long.
+pub fn snapshot_blob_of(in id: Slice[u8], length: u64, offset: u64) -> Option[SnapshotBlob] {
+    if id.len() != ID_BYTES {
+        return Option::None;
+    }
+    Option::Some(SnapshotBlob {
+        artifact_blob: byte_at(in id, 0) == ARTIFACT_DOMAIN && byte_at(in id, KIND_AT) == BLOB_KIND,
+        length,
+        offset,
+        digest0: little_word(in id, DIGEST_AT),
+        digest1: little_word(in id, DIGEST_AT + DIGEST_WORD_BYTES),
+        digest2: little_word(in id, DIGEST_AT + DIGEST_WORD_BYTES * 2),
+        digest3: little_word(in id, DIGEST_AT + DIGEST_WORD_BYTES * 3),
+    })
+}
+
+fn push_digest_word(inout bytes: ChunkSeq[u8], word: u64) {
+    let at = bytes.len();
+    bytes.resize(at +% DIGEST_WORD_BYTES, 0);
+    let _ = bytes.try_write_u64_le(at, word);
+}
+
+fn blob_digest(blob: SnapshotBlob) -> ChunkSeq[u8] {
+    let mut digest = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    push_digest_word(inout digest, blob.digest0);
+    push_digest_word(inout digest, blob.digest1);
+    push_digest_word(inout digest, blob.digest2);
+    push_digest_word(inout digest, blob.digest3);
+    digest
+}
+
+// The slots of a snapshot, not yet validated.
+pub struct SnapshotInput {
+    slots: ChunkSeq[SnapshotSlot],
+    // Every slot's pages, slot after slot.
+    pages: ChunkSeq[SnapshotPage],
+}
+
+pub fn snapshot_input() -> SnapshotInput {
+    SnapshotInput { slots: ChunkSeq::new[SnapshotSlot](), pages: ChunkSeq::new[SnapshotPage]() }
+}
+
+impl SnapshotInput {
+    // One slot and its pages in guest order. `shared` is the object a
+    // read-only CAS slot maps, `None` for a private slot.
+    pub fn add_slot(
+        inout self,
+        vm_id: u64,
+        slot_id: u32,
+        guest: u64,
+        host: u64,
+        length: u64,
+        shared: Option[SnapshotBlob],
+        in pages: Slice[SnapshotPage],
+    ) {
+        self.slots.push(SnapshotSlot {
+            vm_id,
+            slot_id,
+            guest,
+            host,
+            length,
+            pages: pages.len(),
+            shared,
+        });
+        self.pages.extend(in pages);
+    }
+}
+
+// A validated snapshot.
+pub struct SnapshotMap {
+    slots: ChunkSeq[SnapshotSlot],
+    pages: ChunkSeq[SnapshotPage],
+    // Where each slot's pages start in `pages`.
+    firsts: ChunkSeq[u64],
+    index: SnapshotIndex,
+    blob_bytes: u64,
+}
+
+fn check_snapshot(in input: SnapshotInput, limits: SnapshotLimits) -> Option[SnapshotFault] {
+    match snapshot_limits(input.slots.len(), limits, limit_ceiling()) {
+        Option::Some(fault) => return Option::Some(fault),
+        Option::None => (),
+    }
+    // Every slot and page in input order. `snapshot_index_build` then checks
+    // the slots against each other.
+    let mut total: u64 = 0;
+    let mut first: u64 = 0;
+    for slot in input.slots.as_slice() {
+        total = match snapshot_slot(slot, limits, total) {
+            Result::Ok(next) => next,
+            Result::Err(fault) => return Option::Some(fault),
+        };
+        let end = first +% slot.pages;
+        match snapshot_pages(slot, 0, in input.pages[first..end], limits.blob_bytes) {
+            Option::Some(fault) => return Option::Some(fault),
+            Option::None => (),
+        }
+        first = end;
+    }
+    Option::None
+}
+
+pub fn snapshot_map(
+    sink input: SnapshotInput,
+    limits: SnapshotLimits,
+) -> Result[SnapshotMap, SnapshotFault] {
+    match check_snapshot(in input, limits) {
+        Option::Some(fault) => return Result::Err(fault),
+        Option::None => (),
+    }
+    let mut index = snapshot_index_empty();
+    match snapshot_index_build(in input.slots.as_slice(), inout index) {
+        Option::Some(fault) => return Result::Err(fault),
+        Option::None => (),
+    }
+    let mut firsts = ChunkSeq::with_capacity[u64](input.slots.len());
+    let mut first: u64 = 0;
+    for slot in input.slots.as_slice() {
+        firsts.push(first);
+        first = first +% slot.pages;
+    }
+    let SnapshotInput { slots, pages } = input;
+    Result::Ok(SnapshotMap { slots, pages, firsts, index, blob_bytes: limits.blob_bytes })
+}
+
+// What a restore does with a page.
+pub copy enum PageSourceAction {
+    // Map a zero page. The output is zeroed.
+    ZeroPage,
+    // The output holds a read-only page shared through CAS.
+    SharedPage(SnapshotBlob),
+    // The output holds a private copy-on-write page.
+    PrivatePage(SnapshotBlob),
+}
+
+pub copy struct ResolvedPage {
+    pub vm_id: u64,
+    pub slot_id: u32,
+    pub page_gpa: u64,
+    pub action: PageSourceAction,
+}
+
+pub copy enum RestoreError {
+    Layout(SnapshotFault),
+    Blob(ArtifactError),
+}
+
+fn read_blob_page(
+    in root: Slice[u8],
+    blob: SnapshotBlob,
+    limit: u64,
+    inout page: Slice[u8],
+) -> Result[(), RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    let digest = blob_digest(blob);
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(ARTIFACT_DOMAIN);
+    id.push(BLOB_KIND);
+    id.extend(in digest.as_slice());
+    let path = object_path(in root, in id.as_slice());
+    match read_artifact_page(
+        in path.as_slice(),
+        blob.length,
+        blob.offset,
+        limit,
+        in digest.as_slice(),
+        inout page,
+    ) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(RestoreError::Blob(error)),
+    }
+}
+
+impl SnapshotMap {
+    pub fn slot_count(in self) -> u64 {
+        self.slots.len()
+    }
+
+    // The slot at `position`, in input order.
+    pub fn slot_at(in self, position: u64) -> Option[SnapshotSlot] {
+        self.slots.try_get(position)
+    }
+
+    // Page `index` of the slot at position `position`.
+    fn action_at(in self, position: u64, index: u64) -> Result[PageSourceAction, RestoreError] {
+        let count = match self.slots.try_get(position) {
+            Option::Some(slot) => slot.pages,
+            Option::None => 0,
+        };
+        if index >= count {
+            return Result::Err(RestoreError::Layout(SnapshotFault::UnknownFault));
+        }
+        match self.pages.try_get(word_at(in self.firsts.as_slice(), position) +% index) {
+            Option::Some(SnapshotPage::Zero) => Result::Ok(PageSourceAction::ZeroPage),
+            Option::Some(SnapshotPage::ReadOnly(blob)) =>
+                Result::Ok(PageSourceAction::SharedPage(blob)),
+            Option::Some(SnapshotPage::PrivateCow(blob)) => Result::Ok(
+                PageSourceAction::PrivatePage(blob),
+            ),
+            Option::None => Result::Err(RestoreError::Layout(SnapshotFault::IncompleteMappings)),
+        }
+    }
+
+    fn fill_action(
+        in self,
+        in root: Slice[u8],
+        action: PageSourceAction,
+        inout page: Slice[u8],
+    ) -> Result[(), RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+        if page.len() != PAGE_BYTES {
+            return Result::Err(RestoreError::Blob(ArtifactError::BadArtifactRange));
+        }
+        match action {
+            PageSourceAction::ZeroPage => {
+                let _ = page.try_fill(0, PAGE_BYTES, 0);
+                Result::Ok(())
+            },
+            PageSourceAction::SharedPage(blob) =>
+                read_blob_page(in root, blob, self.blob_bytes, inout page),
+            PageSourceAction::PrivatePage(blob) =>
+                read_blob_page(in root, blob, self.blob_bytes, inout page),
+        }
+    }
+
+    // The page holding the guest address `fault_gpa` of VM `vm_id`, read into
+    // the `PAGE_BYTES`-byte `page` from the store at `root`.
+    pub fn resolve(
+        in self,
+        in root: Slice[u8],
+        vm_id: u64,
+        fault_gpa: u64,
+        inout page: Slice[u8],
+    ) -> Result[ResolvedPage, RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+        let found = snapshot_index_query(in self.index, vm_id, SnapshotQuery::Fault(fault_gpa));
+        let (position, index, page_gpa) = match found {
+            Option::Some(at) => at,
+            Option::None => {
+                return Result::Err(RestoreError::Layout(SnapshotFault::UnknownFault));
+            },
+        };
+        let action = match self.action_at(position, index) {
+            Result::Ok(action) => action,
+            Result::Err(error) => return Result::Err(error),
+        };
+        match self.fill_action(in root, action, inout page) {
+            Result::Ok(_) => (),
+            Result::Err(error) => return Result::Err(error),
+        }
+        let slot_id = match self.slots.try_get(position) {
+            Option::Some(slot) => slot.slot_id,
+            Option::None => 0,
+        };
+        Result::Ok(ResolvedPage { vm_id, slot_id, page_gpa, action })
+    }
+
+    // The number of pages of slot `slot_id` of VM `vm_id`.
+    pub fn slot_pages(in self, vm_id: u64, slot_id: u32) -> Option[u64] {
+        let found = snapshot_index_query(in self.index, vm_id, SnapshotQuery::SlotId(slot_id));
+        match found {
+            Option::Some((position, _, _)) => match self.slots.try_get(position) {
+                Option::Some(slot) => Option::Some(slot.pages),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    // Page `index` of one slot, as a lazy restore of that slot fills it.
+    pub fn fill_slot_page(
+        in self,
+        in root: Slice[u8],
+        vm_id: u64,
+        slot_id: u32,
+        index: u64,
+        inout page: Slice[u8],
+    ) -> Result[PageSourceAction, RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+        let found = snapshot_index_query(in self.index, vm_id, SnapshotQuery::SlotId(slot_id));
+        let position = match found {
+            Option::Some((position, _, _)) => position,
+            Option::None => {
+                return Result::Err(RestoreError::Layout(SnapshotFault::UnknownFault));
+            },
+        };
+        let action = match self.action_at(position, index) {
+            Result::Ok(action) => action,
+            Result::Err(error) => return Result::Err(error),
+        };
+        match self.fill_action(in root, action, inout page) {
+            Result::Ok(_) => Result::Ok(action),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+}
+
+// Hot sets by slot id, in ascending slot id order.
+pub struct HotSets {
+    ids: ChunkSeq[u32],
+    page_counts: ChunkSeq[u64],
+    // Where each set's pages end in `pages`.
+    ends: ChunkSeq[u64],
+    pages: ChunkSeq[u64],
+}
+
+pub fn hot_sets() -> HotSets {
+    HotSets {
+        ids: ChunkSeq::new[u32](),
+        page_counts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        pages: ChunkSeq::new[u64](),
+    }
+}
+
+impl HotSets {
+    // The hot set of slot `slot_id`, which has `page_count` pages: `pages`,
+    // ascending. False, adding nothing, unless `slot_id` is above the last.
+    pub fn add(inout self, slot_id: u32, page_count: u64, in pages: Slice[u64]) -> bool {
+        let count = self.ids.len();
+        if count != 0 && self.ids.try_get(count -% 1).unwrap_or(0) >= slot_id {
+            return false;
+        }
+        self.push(slot_id, page_count, in pages);
+        true
+    }
+
+    fn push(inout self, slot_id: u32, page_count: u64, in pages: Slice[u64]) {
+        self.ids.push(slot_id);
+        self.page_counts.push(page_count);
+        self.pages.extend(in pages);
+        self.ends.push(self.pages.len());
+    }
+
+    // These sets, whose slot ids differ, in ascending slot id order.
+    fn sorted(in self) -> HotSets {
+        let mut sorted = hot_sets();
+        let mut floor: u64 = 0;
+        for _ in 0..self.ids.len() {
+            let mut least: u64 = NO_SLOT_ID;
+            let mut at: u64 = 0;
+            for position in 0..self.ids.len() {
+                let id = widen_u64(self.ids.try_get(position).unwrap_or(0));
+                if id >= floor && id < least {
+                    least = id;
+                    at = position;
+                }
+            }
+            sorted.push(
+                wrapping_u32(least),
+                word_at(in self.page_counts.as_slice(), at),
+                in self.pages[self.start_of(at)..word_at(in self.ends.as_slice(), at)],
+            );
+            floor = least +% 1;
+        }
+        sorted
+    }
+
+    pub fn count(in self) -> u64 {
+        self.ids.len()
+    }
+
+    // The slot id, the slot's page count and the number of hot pages of set
+    // `position`.
+    pub fn set_at(in self, position: u64) -> Option[(u32, u64, u64)] {
+        match self.ids.try_get(position) {
+            Option::Some(id) => Option::Some(
+                (
+                    id,
+                    word_at(in self.page_counts.as_slice(), position),
+                    word_at(in self.ends.as_slice(), position) -% self.start_of(position),
+                )
+            ),
+            Option::None => Option::None,
+        }
+    }
+
+    // Hot page `index` of set `position`.
+    pub fn page_at(in self, position: u64, index: u64) -> Option[u64] {
+        if position >= self.ids.len() {
+            return Option::None;
+        }
+        let at = self.start_of(position) +% index;
+        if at >= word_at(in self.ends.as_slice(), position) {
+            return Option::None;
+        }
+        self.pages.try_get(at)
+    }
+
+    fn start_of(in self, position: u64) -> u64 {
+        if position == 0 {
+            0
+        } else {
+            word_at(in self.ends.as_slice(), position -% 1)
+        }
+    }
+}
+
+pub copy enum HotStoreError {
+    // The slots are not a valid snapshot.
+    BadSnapshot(SnapshotFault),
+    // The store refused a call, with its reply code.
+    Cas(u8),
+    // A hot set that does not encode or decode.
+    BadHotSet(u32, HotFault),
+    // A slot reference or bundle entry the snapshot does not allow.
+    BadEntry(BundleFault),
+    // The bundle id is not an artifact-domain tree.
+    NotABundle,
+    // The bundle is not a tree this store wrote.
+    BadTree,
+    MissingManifest,
+    // The bundle's manifest is not this snapshot's.
+    ForeignSnapshot,
+}
+
+// The identities a persist produced.
+pub struct PersistedHotSets {
+    pub bundle: ChunkSeq[u8],
+    pub manifest: ChunkSeq[u8],
+}
+
+fn append_record(inout r#out: ChunkSeq[u8], in staging: Slice[u8], written: Option[u64]) -> bool {
+    match written {
+        Option::Some(n) => {
+            r#out.extend(in staging[0..n]);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The canonical manifest of a validated snapshot: for every slot, in input
+// order, its id, guest range, permission and page identities.
+pub fn snapshot_manifest(in map: SnapshotMap) -> Option[ChunkSeq[u8]] {
+    let mut staging = filled(PAGE_BYTES);
+    let batch = snapshot_manifest_capacity(PAGE_BYTES);
+    let mut r#out = ChunkSeq::new[u8]();
+    let count = wrapping_u32(map.slots.len());
+    let header = snapshot_manifest_header(count, inout staging.as_slice_mut());
+    if !append_record(inout r#out, in staging.as_slice(), header) {
+        return Option::None;
+    }
+    let mut first: u64 = 0;
+    for slot in map.slots.as_slice() {
+        let written = snapshot_manifest_slot(slot, inout staging.as_slice_mut());
+        if !append_record(inout r#out, in staging.as_slice(), written) {
+            return Option::None;
+        }
+        let end = first +% slot.pages;
+        while first < end {
+            let next = if end -% first < batch {
+                end
+            } else {
+                first +% batch
+            };
+            let pages = snapshot_manifest_pages(
+                in map.pages[first..next],
+                inout staging.as_slice_mut(),
+            );
+            if !append_record(inout r#out, in staging.as_slice(), pages) {
+                return Option::None;
+            }
+            first = next;
+        }
+    }
+    Option::Some(r#out)
+}
+
+// The slot id and page count of every slot, in input order.
+fn slot_words(in map: SnapshotMap) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    for slot in map.slots.as_slice() {
+        words.push(widen_u64(slot.slot_id));
+        words.push(slot.pages);
+    }
+    words
+}
+
+fn reply_code(in reply: Slice[u8]) -> u8 {
+    byte_at(in reply, reply.len() -% 1)
+}
+
+fn put_artifact(
+    in root: Slice[u8],
+    durable: bool,
+    in bytes: Slice[u8],
+) -> Result[ChunkSeq[u8], HotStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let reply = store_put_blob(in root, durable, ARTIFACT_DOMAIN, in bytes);
+    if !is_ok(in reply.as_slice()) {
+        return Result::Err(HotStoreError::Cas(reply_code(in reply.as_slice())));
+    }
+    Result::Ok(copied(in reply[0..(ID_BYTES)]))
+}
+
+// The entries of a bundle being written.
+struct Bundle {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    records: ChunkSeq[u8],
+    // The entries in name order.
+    order: ChunkSeq[u64],
+}
+
+impl Bundle {
+    fn insert(inout self, in name: Slice[u8], in id: Slice[u8], size: u64) {
+        self.names.extend(in name);
+        self.ends.push(self.names.len());
+        self.records.push(ENTRY_FILE);
+        self.records.extend(in id[(DIGEST_AT)..id.len()]);
+        push_digest_word(inout self.records, size);
+        let entry = self.ends.len() -% 1;
+        self.order.push(entry);
+        let mut at = entry;
+        while at > 0 && self.before(entry, word_at(in self.order.as_slice(), at -% 1)) {
+            let previous = word_at(in self.order.as_slice(), at -% 1);
+            let _ = self.order.try_set(at, previous);
+            at = at -% 1;
+        }
+        let _ = self.order.try_set(at, entry);
+    }
+
+    // Whether entry `a`'s name is before entry `b`'s in byte order.
+    fn before(in self, a: u64, b: u64) -> bool {
+        let start_a = if a == 0 {
+            0
+        } else {
+            word_at(in self.ends.as_slice(), a -% 1)
+        };
+        let start_b = if b == 0 {
+            0
+        } else {
+            word_at(in self.ends.as_slice(), b -% 1)
+        };
+        let length_a = word_at(in self.ends.as_slice(), a) -% start_a;
+        let length_b = word_at(in self.ends.as_slice(), b) -% start_b;
+        let mut i: u64 = 0;
+        while i < length_a && i < length_b {
+            let x = byte_at(in self.names.as_slice(), start_a +% i);
+            let y = byte_at(in self.names.as_slice(), start_b +% i);
+            if x != y {
+                return x < y;
+            }
+            i = i +% 1;
+        }
+        length_a < length_b
+    }
+
+    // The canonical tree encoding: entries in name order.
+    fn encode(in self) -> ChunkSeq[u8] {
+        tree_encode_into(
+            in self.names.as_slice(),
+            in self.ends.as_slice(),
+            in self.records.as_slice(),
+            in self.order.as_slice(),
+        )
+    }
+}
+
+fn hotset_name(slot_id: u32) -> ChunkSeq[u8] {
+    let mut name = copied(in HOTSET_PREFIX.as_bytes());
+    // The digits, least significant first, then turned around.
+    let mut low = name.len();
+    let mut rest = widen_u64(slot_id);
+    loop {
+        name.push(DIGIT_ZERO +% wrapping_u8(rest % DECIMAL_RADIX));
+        rest = rest / DECIMAL_RADIX;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut high = name.len() -% 1;
+    while low < high {
+        let first = byte_at(in name.as_slice(), low);
+        let last = byte_at(in name.as_slice(), high);
+        let _ = name.try_set(low, last);
+        let _ = name.try_set(high, first);
+        low = low +% 1;
+        high = high -% 1;
+    }
+    name
+}
+
+// Stores the manifest of `map` and the hot sets in `hot` in the store at
+// `root`, and the bundle that binds them. Nothing is stored unless every hot
+// set names a slot of the snapshot with that page count.
+pub fn persist_hot_sets(
+    in root: Slice[u8],
+    durable: bool,
+    in map: SnapshotMap,
+    in hot: HotSets,
+) -> Result[PersistedHotSets, HotStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let manifest = match snapshot_manifest(in map) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Result::Err(HotStoreError::BadSnapshot(SnapshotFault::Budget)),
+    };
+    let slots = slot_words(in map);
+    for position in 0..hot.ids.len() {
+        let id = hot.ids.try_get(position).unwrap_or(0);
+        let count = word_at(in hot.page_counts.as_slice(), position);
+        match snapshot_hotset_record(in slots.as_slice(), id, count) {
+            Option::Some(fault) => return Result::Err(HotStoreError::BadEntry(fault)),
+            Option::None => (),
+        }
+    }
+    let manifest_id = match put_artifact(in root, durable, in manifest.as_slice()) {
+        Result::Ok(id) => id,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut bundle = Bundle {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        records: ChunkSeq::new[u8](),
+        order: ChunkSeq::new[u64](),
+    };
+    bundle.insert(in MANIFEST_ENTRY.as_bytes(), in manifest_id.as_slice(), manifest.len());
+    for position in 0..hot.ids.len() {
+        let id = hot.ids.try_get(position).unwrap_or(0);
+        let count = word_at(in hot.page_counts.as_slice(), position);
+        let start = hot.start_of(position);
+        let end = word_at(in hot.ends.as_slice(), position);
+        let mut bytes = filled(HOTSET_HEADER_BYTES +% (end -% start) *% HOTSET_INDEX_BYTES);
+        match hotset_encode(count, in hot.pages[start..end], inout bytes.as_slice_mut()) {
+            Result::Ok(_) => (),
+            Result::Err(fault) => return Result::Err(HotStoreError::BadHotSet(id, fault)),
+        }
+        let blob = match put_artifact(in root, durable, in bytes.as_slice()) {
+            Result::Ok(blob) => blob,
+            Result::Err(error) => return Result::Err(error),
+        };
+        let name = hotset_name(id);
+        bundle.insert(in name.as_slice(), in blob.as_slice(), bytes.len());
+    }
+    let encoding = bundle.encode();
+    let reply = store_put_tree(in root, durable, ARTIFACT_DOMAIN, in encoding.as_slice());
+    if !is_ok(in reply.as_slice()) {
+        return Result::Err(HotStoreError::Cas(reply_code(in reply.as_slice())));
+    }
+    Result::Ok(PersistedHotSets { bundle: copied(in reply[0..(ID_BYTES)]), manifest: manifest_id })
+}
+
+// The verified bytes of the artifact object of `kind` with `digest`.
+fn read_object(
+    in root: Slice[u8],
+    in id: Slice[u8],
+    kind: u8,
+) -> Result[ChunkSeq[u8], HotStoreError] eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut reply = store_read(in root, in id, kind);
+    if !is_ok(in reply.as_slice()) {
+        return Result::Err(HotStoreError::Cas(reply_code(in reply.as_slice())));
+    }
+    reply.truncate(reply.len() -% REPLY_END_BYTES);
+    Result::Ok(reply)
+}
+
+// The entry of a tree scan whose name is `name`.
+fn scan_find(in scan: Slice[u64], in tree: Slice[u8], in name: Slice[u8]) -> Option[u64] {
+    let entries = (scan.len() -% SCAN_STATUS_WORDS) / SCAN_WORDS;
+    for entry in 0..entries {
+        let w = entry *% SCAN_WORDS;
+        let at = word_at(in scan, w);
+        let length = word_at(in scan, w +% SCAN_NAME_LENGTH);
+        if length == name.len() {
+            let mut same = true;
+            for i in 0..length {
+                if byte_at(in tree, at +% i) != byte_at(in name, i) {
+                    same = false;
+                }
+            }
+            if same {
+                return Option::Some(entry);
+            }
+        }
+    }
+    Option::None
+}
+
+// The object id of a tree entry: the digest follows the name and the kind.
+fn entry_id(in scan: Slice[u64], in tree: Slice[u8], entry: u64) -> ChunkSeq[u8] {
+    let w = entry *% SCAN_WORDS;
+    let digest_at = word_at(in scan, w) +% word_at(in scan, w +% SCAN_NAME_LENGTH) +% 1;
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(ARTIFACT_DOMAIN);
+    if word_at(in scan, w +% SCAN_KIND) == ENTRY_TREE {
+        id.push(TREE_KIND);
+    } else {
+        id.push(BLOB_KIND);
+    }
+    id.extend(in tree[digest_at..digest_at +% DIGEST_BYTES]);
+    id
+}
+
+// Whether every entry of a scanned tree decoded.
+fn scan_complete(in scan: Slice[u64]) -> bool {
+    if scan.len() < SCAN_STATUS_WORDS || word_at(in scan, scan.len() -% SCAN_STATUS_WORDS) != 0 {
+        return false;
+    }
+    let entries = (scan.len() -% SCAN_STATUS_WORDS) / SCAN_WORDS;
+    for entry in 0..entries {
+        if word_at(in scan, entry *% SCAN_WORDS +% SCAN_ERROR) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Reads the hot sets of `bundle` for the snapshot `map`, checking all that the
+// module header lists.
+pub fn load_hot_sets(
+    in root: Slice[u8],
+    in bundle: Slice[u8],
+    in map: SnapshotMap,
+) -> Result[HotSets, HotStoreError] eff [Ffi[StdFs], Ffi[Blake3]] {
+    if bundle.len() != ID_BYTES
+        || byte_at(in bundle, 0) != ARTIFACT_DOMAIN
+        || byte_at(in bundle, KIND_AT) != TREE_KIND
+    {
+        return Result::Err(HotStoreError::NotABundle);
+    }
+    let expected = match snapshot_manifest(in map) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Result::Err(HotStoreError::BadSnapshot(SnapshotFault::Budget)),
+    };
+    let tree = match read_object(in root, in bundle, TREE_KIND) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let scan = tree_scan(in tree.as_slice());
+    if !scan_complete(in scan.as_slice()) {
+        return Result::Err(HotStoreError::BadTree);
+    }
+    let manifest = match scan_find(
+        in scan.as_slice(),
+        in tree.as_slice(),
+        in MANIFEST_ENTRY.as_bytes(),
+    ) {
+        Option::Some(entry) => entry,
+        Option::None => return Result::Err(HotStoreError::MissingManifest),
+    };
+    let found = entry_id(in scan.as_slice(), in tree.as_slice(), manifest);
+    let want = artifact_blob_id(in expected.as_slice());
+    let size = word_at(in scan.as_slice(), manifest *% SCAN_WORDS +% SCAN_SIZE);
+    if !same_manifest(in want.as_slice(), expected.len(), in found.as_slice(), size) {
+        return Result::Err(HotStoreError::ForeignSnapshot);
+    }
+    let slots = slot_words(in map);
+    let mut loaded = hot_sets();
+    let entries = (scan.len() -% SCAN_STATUS_WORDS) / SCAN_WORDS;
+    for entry in 0..entries {
+        if entry == manifest {
+            continue;
+        }
+        let w = entry *% SCAN_WORDS;
+        let at = word_at(in scan.as_slice(), w);
+        let end = at +% word_at(in scan.as_slice(), w +% SCAN_NAME_LENGTH);
+        let checked = snapshot_hotset_child(
+            in slots.as_slice(),
+            in tree[at..end],
+            word_at(in scan.as_slice(), w +% SCAN_KIND) != ENTRY_TREE,
+            word_at(in scan.as_slice(), w +% SCAN_SIZE),
+            MAX_HOTSET_BYTES,
+        );
+        let (slot_id, pages) = match checked {
+            Result::Ok(pair) => pair,
+            Result::Err(fault) => return Result::Err(HotStoreError::BadEntry(fault)),
+        };
+        let id = entry_id(in scan.as_slice(), in tree.as_slice(), entry);
+        let bytes = match read_object(in root, in id.as_slice(), BLOB_KIND) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(error) => return Result::Err(error),
+        };
+        let room = if bytes.len() < HOTSET_HEADER_BYTES {
+            0
+        } else {
+            (bytes.len() -% HOTSET_HEADER_BYTES) / HOTSET_INDEX_BYTES
+        };
+        let mut indices = ChunkSeq::with_capacity[u64](room);
+        indices.resize(room, 0);
+        let count = match hotset_decode(in bytes.as_slice(), pages, inout indices.as_slice_mut()) {
+            Result::Ok(count) => count,
+            Result::Err(fault) => return Result::Err(HotStoreError::BadHotSet(slot_id, fault)),
+        };
+        loaded.push(slot_id, pages, in indices[0..count]);
+    }
+    // Tree entries are in name order, where `hotset-10` comes before `hotset-2`.
+    Result::Ok(loaded.sorted())
+}
+
+// The id of `bytes` as an artifact blob.
+fn artifact_blob_id(in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let digest = object_hash(ARTIFACT_DOMAIN, BLOB_KIND, in bytes);
+    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(ARTIFACT_DOMAIN);
+    id.push(BLOB_KIND);
+    id.extend(in digest.as_slice());
+    id
+}
+
+// Whether the manifest entry holds exactly the expected manifest.
+fn same_manifest(in want: Slice[u8], expected: u64, in found: Slice[u8], size: u64) -> bool {
+    match (snapshot_blob_of(in want, expected, 0), snapshot_blob_of(in found, size, 0)) {
+        (Option::Some(a), Option::Some(b)) => snapshot_same_object(a, b),
+        _ => false,
+    }
+}

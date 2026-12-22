@@ -1,0 +1,1559 @@
+// RFC 9293 §3.10 transitions driven by a scripted peer, plus the challenge-ACK cases of RFC 5961.
+// Every reply is parsed back from the wire bytes the connection produced.
+
+const LPORT: u16 = 80;
+const PPORT: u16 = 40000;
+// The peer's initial sequence number, which wraps during the tests.
+const PEER_ISS: u32 = 4294967040;
+const LISTEN_ISS: u32 = 1000;
+const QUIET_RECV_BUFFER: u32 = 4096;
+const PEER_WINDOW: u16 = 1000;
+const PACKET_BUFFER: u64 = 2048;
+const RUNAWAY_SEGMENTS: u64 = 100;
+const SYNCHRONIZED_STATES: u64 = 7;
+// The digits of `events`, one per event.
+const EVENT_BASE: u64 = 8;
+const EVENT_CONNECTED: u64 = 1;
+const EVENT_PEER_FINISHED: u64 = 2;
+const EVENT_CLOSED: u64 = 3;
+// The codes of `reason_code`, also added to `EVENT_CLOSED` for a reason.
+const NO_REASON: u64 = 0;
+const REASON_RESET: u64 = 1;
+const REASON_REFUSED: u64 = 2;
+const REASON_TIMED_OUT: u64 = 3;
+const REASON_ABORTED: u64 = 4;
+
+fn local_ip() -> u32 { addr(10, 0, 0, 1) }
+
+fn peer_ip() -> u32 { addr(10, 0, 0, 9) }
+
+fn ips_in() -> Ips {
+    Ips::V4 { src: peer_ip(), dst: local_ip() }
+}
+
+// A segment the connection sent; its payload is in `T.sent_bytes`.
+copy struct Out {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    pay_at: u64,
+    pay_len: u64,
+    opts: Opts,
+    sport: u16,
+    dport: u16,
+}
+
+struct T {
+    p: Peer,
+    ring: ChunkSeq[u8],
+    now: u64,
+    send: ChunkSeq[u8],
+    // The peer's next sequence number.
+    pseq: u32,
+    // The peer's view of our next sequence number: what it acknowledges.
+    pack: u32,
+    peer_ts: Option[Timestamps],
+    seg: ChunkSeq[u8],
+    buf: ChunkSeq[u8],
+    outs: ChunkSeq[Out],
+    sent_bytes: ChunkSeq[u8],
+    // What the last received segment delivered.
+    got: ChunkSeq[u8],
+    fin_seen: bool,
+    failed: bool,
+}
+
+fn quiet_config() -> Config {
+    let mut c = test_config(LPORT);
+    c.delayed_ack_ns = 0;
+    c.recv_buffer = QUIET_RECV_BUFFER;
+    c
+}
+
+fn t_with(cfg: Config) -> T {
+    T {
+        p: peer_new(cfg),
+        ring: zeroed(widen_u64(cfg.recv_buffer)),
+        now: 0,
+        send: ChunkSeq::with_capacity[u8](PACKET_BUFFER),
+        pseq: PEER_ISS,
+        pack: 0,
+        peer_ts: Option::None,
+        seg: zeroed(PACKET_BUFFER),
+        buf: zeroed(PACKET_BUFFER),
+        outs: ChunkSeq::with_capacity[Out](RUNAWAY_SEGMENTS),
+        sent_bytes: ChunkSeq::with_capacity[u8](PACKET_BUFFER),
+        got: ChunkSeq::with_capacity[u8](PACKET_BUFFER),
+        fin_seen: false,
+        failed: false,
+    }
+}
+
+fn check(inout t: T, ok: bool) {
+    if !ok {
+        t.failed = true;
+    }
+}
+
+// Writes a segment from the peer into `into` and answers its length.
+fn build(
+    inout into: Slice[u8],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    opts: Opts,
+    in payload: Slice[u8],
+) -> u64 {
+    let h = Hdr { src_port: PPORT, dst_port: LPORT, seq, ack, flags, window, urgent: 0 };
+    let hl = match write_header(inout into, h, opts) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    let length = hl +% payload.len();
+    copy_bytes(inout into[hl..length], in payload);
+    let filled = fill_checksum(ips_in(), inout into[0..length]);
+    length
+}
+
+fn plain_segment(inout t: T, seq: u32, ack: u32, flags: u8, in payload: Slice[u8]) -> u64 {
+    build(inout t.seg[0..PACKET_BUFFER], seq, ack, flags, PEER_WINDOW, opts_default(), in payload)
+}
+
+fn collect(inout into: ChunkSeq[u8], in from: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i < from.len() {
+        into.push(byte_at(in from, i));
+        i = i +% 1;
+    }
+}
+
+// Delivers the segment of `length` bytes in `t.seg`, keeping what it hands the application.
+fn deliver(inout t: T, ips: Ips, length: u64) -> Option[RecvOut] {
+    t.got.truncate(0);
+    t.fin_seen = false;
+    let ring_len = t.ring.len();
+    match peer_on_segment(inout t.p, t.now, ips, in t.seg[0..length], inout t.ring[0..ring_len]) {
+        Result::Ok(r) => {
+            collect(inout t.got, in t.seg[r.seg_start..r.seg_start +% r.seg_len]);
+            collect(inout t.got, in t.ring[r.ring_start..r.ring_start +% r.ring_len1]);
+            collect(inout t.got, in t.ring[0..r.ring_len2]);
+            t.fin_seen = r.fin;
+            Option::Some(r)
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+// A segment from the peer with the given options and window; it must be accepted.
+fn rx_opts(
+    inout t: T,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    opts: Opts,
+    in payload: Slice[u8],
+) {
+    let length = build(inout t.seg[0..PACKET_BUFFER], seq, ack, flags, window, opts, in payload);
+    match deliver(inout t, ips_in(), length) {
+        Option::Some(_) => (),
+        Option::None => {
+            t.failed = true;
+        },
+    }
+}
+
+fn peer_options(in t: T) -> Opts {
+    let mut opts = opts_default();
+    opts.timestamps = t.peer_ts;
+    opts
+}
+
+fn rx(inout t: T, seq: u32, ack: u32, flags: u8, in payload: Slice[u8]) {
+    let opts = peer_options(in t);
+    rx_opts(inout t, seq, ack, flags, PEER_WINDOW, opts, in payload);
+}
+
+// A segment at offsets from the peer's next sequence number and its acknowledgment point.
+fn rx_at(inout t: T, seq_off: u32, ack_off: u32, flags: u8, in payload: Slice[u8]) {
+    let seq = t.pseq +% seq_off;
+    let ack = t.pack +% ack_off;
+    rx(inout t, seq, ack, flags, in payload);
+}
+
+fn back(n: u32) -> u32 {
+    let zero: u32 = 0;
+    zero -% n
+}
+
+fn got_is(in t: T, in expected: Slice[u8]) -> bool {
+    same_bytes(in t.got[0..t.got.len()], in expected)
+}
+
+// Takes every segment the connection wants to send.
+fn tx(inout t: T) {
+    t.outs.truncate(0);
+    t.sent_bytes.truncate(0);
+    let mut going = true;
+    while going {
+        let total = t.send.len();
+        let acked = tcb_acked_offset(in t.p.tcb);
+        let base = if acked < total { acked } else { total };
+        match peer_poll_transmit(
+            inout t.p,
+            t.now,
+            base,
+            in t.send[base..total],
+            inout t.buf[0..PACKET_BUFFER],
+        ) {
+            Result::Ok(Option::Some(sent)) => {
+                let length = sent.len;
+                let verified = verify_checksum(sent.ips, in t.buf[0..length]);
+                check(
+                    inout t,
+                    match verified {
+                        Result::Ok(_) => true,
+                        Result::Err(_) => false,
+                    },
+                );
+                match segment_parse(in t.buf[0..length]) {
+                    Result::Ok(s) => {
+                        let at = t.sent_bytes.len();
+                        collect(inout t.sent_bytes, in t.buf[s.header_len..length]);
+                        t.outs.push(
+                            Out {
+                                seq: s.seq,
+                                ack: s.ack,
+                                flags: s.flags,
+                                window: s.window,
+                                pay_at: at,
+                                pay_len: length -% s.header_len,
+                                opts: s.options,
+                                sport: s.src_port,
+                                dport: s.dst_port,
+                            },
+                        );
+                    },
+                    Result::Err(_) => {
+                        t.failed = true;
+                    },
+                }
+                if t.outs.len() >= RUNAWAY_SEGMENTS {
+                    t.failed = true;
+                    going = false;
+                }
+            },
+            Result::Ok(Option::None) => {
+                going = false;
+            },
+            Result::Err(_) => {
+                t.failed = true;
+                going = false;
+            },
+        }
+    }
+}
+
+fn no_out() -> Out {
+    Out {
+        seq: 0,
+        ack: 0,
+        flags: 0,
+        window: 0,
+        pay_at: 0,
+        pay_len: 0,
+        opts: opts_default(),
+        sport: 0,
+        dport: 0,
+    }
+}
+
+fn out_at(in t: T, i: u64) -> Out {
+    match t.outs.try_get(i) {
+        Option::Some(o) => o,
+        Option::None => no_out(),
+    }
+}
+
+// The one segment the connection has to send.
+fn one(inout t: T) -> Out {
+    tx(inout t);
+    check(inout t, t.outs.len() == 1);
+    out_at(in t, 0)
+}
+
+fn silent(inout t: T) {
+    tx(inout t);
+    check(inout t, t.outs.len() == 0);
+}
+
+fn sent_is(in t: T, o: Out, in expected: Slice[u8]) -> bool {
+    same_bytes(in t.sent_bytes[o.pay_at..o.pay_at +% o.pay_len], in expected)
+}
+
+fn reason_code(reason: Option[CloseReason]) -> u64 {
+    match reason {
+        Option::None => NO_REASON,
+        Option::Some(CloseReason::Reset) => REASON_RESET,
+        Option::Some(CloseReason::Refused) => REASON_REFUSED,
+        Option::Some(CloseReason::TimedOut) => REASON_TIMED_OUT,
+        Option::Some(CloseReason::Aborted) => REASON_ABORTED,
+    }
+}
+
+// The pending notifications, oldest first, as digits.
+fn events(inout t: T) -> u64 {
+    let mut all: u64 = 0;
+    let mut going = true;
+    while going {
+        match tcb_take_event(inout t.p.tcb) {
+            Option::Some(Event::Connected) => {
+                all = all *% EVENT_BASE +% EVENT_CONNECTED;
+            },
+            Option::Some(Event::PeerFinished) => {
+                all = all *% EVENT_BASE +% EVENT_PEER_FINISHED;
+            },
+            Option::Some(Event::Closed(reason)) => {
+                all = all *% EVENT_BASE +% EVENT_CLOSED +% reason_code(reason);
+            },
+            Option::None => {
+                going = false;
+            },
+        }
+    }
+    all
+}
+
+fn done(in r: Result[Unit, TcpFail]) -> bool {
+    match r {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn invalid_state(r: Result[Unit, TcpFail], state: State) -> bool {
+    match r {
+        Result::Err(TcpFail::InvalidState(s)) => s == state,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    }
+}
+
+fn listen(inout t: T, iss: u32) {
+    let ok = done(in tcb_listen(inout t.p.tcb, iss));
+    check(inout t, ok);
+}
+
+fn close(inout t: T) {
+    let ok = done(in tcb_close(inout t.p.tcb));
+    check(inout t, ok);
+}
+
+fn write(inout t: T, n: u64) {
+    let ok = done(in tcb_write(inout t.p.tcb, n));
+    check(inout t, ok);
+}
+
+fn state_is(in t: T, s: State) -> bool {
+    t.p.tcb.st == s
+}
+
+fn expect_state(inout t: T, s: State) {
+    check(inout t, t.p.tcb.st == s);
+}
+
+fn next_deadline(inout t: T) -> u64 {
+    match tcb_poll_timeout(in t.p.tcb) {
+        Option::Some(d) => d,
+        Option::None => {
+            t.failed = true;
+            0
+        },
+    }
+}
+
+// Advances to the next deadline and fires it.
+fn expire(inout t: T) {
+    let d = next_deadline(inout t);
+    t.now = d;
+    peer_on_timeout(inout t.p, d);
+}
+
+fn ack(inout t: T) {
+    rx_at(inout t, 0, 0, ack_bit(), in "".as_bytes());
+}
+
+fn fin(inout t: T) {
+    rx_at(inout t, 0, 0, fin_bit() | ack_bit(), in "".as_bytes());
+    t.pseq = t.pseq +% 1;
+}
+
+fn rst_exact(inout t: T) {
+    let seq = t.pseq;
+    rx(inout t, seq, 0, rst_bit(), in "".as_bytes());
+}
+
+// Passive open through to ESTABLISHED.
+fn established(cfg: Config) -> T {
+    let mut t = t_with(cfg);
+    listen(inout t, LISTEN_ISS);
+    rx(inout t, PEER_ISS, 0, syn_bit(), in "".as_bytes());
+    let synack = one(inout t);
+    check(inout t, has(synack.flags, syn_bit() | ack_bit()));
+    t.pseq = PEER_ISS +% 1;
+    t.pack = synack.seq +% 1;
+    ack(inout t);
+    expect_state(inout t, State::Established);
+    silent(inout t);
+    t
+}
+
+fn est() -> T { established(quiet_config()) }
+
+// ---------------------------------------------------------------- CLOSED
+
+fn closed_replies_with_rfc9293_resets() -> bool {
+    let mut t = t_with(quiet_config());
+    rx(inout t, 500, 0, syn_bit(), in "hi".as_bytes());
+    let r = one(inout t);
+    check(inout t, has(r.flags, rst_bit() | ack_bit()));
+    // <SEQ=0><ACK=SEG.SEQ+SEG.LEN>
+    check(inout t, r.seq == 0 && r.ack == 503 && r.sport == LPORT && r.dport == PPORT);
+    rx(inout t, 500, 777, ack_bit(), in "".as_bytes());
+    let r = one(inout t);
+    // <SEQ=SEG.ACK><CTL=RST>
+    check(inout t, r.flags == rst_bit() && r.seq == 777);
+    rx(inout t, 500, 0, rst_bit(), in "".as_bytes());
+    silent(inout t);
+    expect_state(inout t, State::Closed);
+    !t.failed
+}
+
+// ---------------------------------------------------------------- LISTEN
+
+fn listen_ignores_rst_resets_ack_and_accepts_syn() -> bool {
+    let mut t = t_with(quiet_config());
+    listen(inout t, LISTEN_ISS);
+    rx(inout t, 1, 0, rst_bit(), in "".as_bytes());
+    silent(inout t);
+    rx(inout t, 1, 4242, ack_bit(), in "".as_bytes());
+    let r = one(inout t);
+    check(inout t, r.flags == rst_bit() && r.seq == 4242);
+    expect_state(inout t, State::Listen);
+    rx(inout t, 1, 0, 0, in "data".as_bytes());
+    silent(inout t);
+    rx(inout t, PEER_ISS, 0, syn_bit(), in "".as_bytes());
+    expect_state(inout t, State::SynReceived);
+    let r = one(inout t);
+    check(inout t, has(r.flags, syn_bit() | ack_bit()));
+    // The sequence base of the caller plus the 4 microsecond clock at time 0.
+    check(inout t, r.seq == 1000 && r.ack == PEER_ISS +% 1);
+    check(inout t, r.opts.mss.unwrap_or(0) == 1000);
+    // Not offered by the peer.
+    check(inout t, r.opts.window_scale.unwrap_or(255) == 255);
+    let no_stamps = match r.opts.timestamps {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    check(inout t, !r.opts.sack_permitted && no_stamps);
+    !t.failed
+}
+
+fn listen_close_goes_to_closed() -> bool {
+    let mut t = t_with(quiet_config());
+    listen(inout t, 0);
+    close(inout t);
+    expect_state(inout t, State::Closed);
+    let ok = events(inout t) == EVENT_CLOSED;
+    check(inout t, ok);
+    !t.failed
+}
+
+// ---------------------------------------------------------------- SYN-RECEIVED
+
+struct Handshake {
+    t: T,
+    syn_seq: u32,
+}
+
+fn syn_received() -> Handshake {
+    let mut t = t_with(quiet_config());
+    listen(inout t, LISTEN_ISS);
+    rx(inout t, PEER_ISS, 0, syn_bit(), in "".as_bytes());
+    let synack = one(inout t);
+    t.pseq = PEER_ISS +% 1;
+    t.pack = synack.seq +% 1;
+    Handshake { t, syn_seq: synack.seq }
+}
+
+fn syn_received_ack_establishes() -> bool {
+    let mut h = syn_received();
+    ack(inout h.t);
+    expect_state(inout h.t, State::Established);
+    let ok = events(inout h.t) == EVENT_CONNECTED;
+    check(inout h.t, ok);
+    !h.t.failed
+}
+
+fn syn_received_unacceptable_ack_sends_reset() -> bool {
+    let mut h = syn_received();
+    let iss = h.syn_seq;
+    // An acknowledgment of our ISS itself, not of the SYN.
+    let seq = h.t.pseq;
+    rx(inout h.t, seq, iss, ack_bit(), in "".as_bytes());
+    let r = one(inout h.t);
+    check(inout h.t, r.flags == rst_bit() && r.seq == iss);
+    // An acknowledgment beyond SND.NXT.
+    rx(inout h.t, seq, iss +% 50, ack_bit(), in "".as_bytes());
+    let r = one(inout h.t);
+    check(inout h.t, r.flags == rst_bit() && r.seq == iss +% 50);
+    expect_state(inout h.t, State::SynReceived);
+    !h.t.failed
+}
+
+fn syn_received_rst_returns_passive_open_to_listen() -> bool {
+    let mut h = syn_received();
+    rst_exact(inout h.t);
+    expect_state(inout h.t, State::Listen);
+    silent(inout h.t);
+    rx(inout h.t, 77, 0, syn_bit(), in "".as_bytes());
+    expect_state(inout h.t, State::SynReceived);
+    !h.t.failed
+}
+
+fn duplicate_syn_resends_syn_ack_and_other_syn_is_challenged() -> bool {
+    let mut h = syn_received();
+    let iss = h.syn_seq;
+    rx(inout h.t, PEER_ISS, 0, syn_bit(), in "".as_bytes());
+    let r = one(inout h.t);
+    check(inout h.t, has(r.flags, syn_bit() | ack_bit()) && r.seq == iss);
+    // A SYN with another sequence number inside the window: a challenge ACK.
+    let seq = h.t.pseq +% 10;
+    rx(inout h.t, seq, 0, syn_bit(), in "".as_bytes());
+    let r = one(inout h.t);
+    check(inout h.t, r.flags == ack_bit() && r.ack == h.t.pseq);
+    check(inout h.t, h.t.p.tcb.stats.challenge_acks == 1);
+    expect_state(inout h.t, State::SynReceived);
+    !h.t.failed
+}
+
+fn syn_received_close_queues_fin_until_established() -> bool {
+    let mut h = syn_received();
+    close(inout h.t);
+    expect_state(inout h.t, State::SynReceived);
+    silent(inout h.t);
+    ack(inout h.t);
+    expect_state(inout h.t, State::FinWait1);
+    let f = one(inout h.t);
+    check(inout h.t, has(f.flags, fin_bit() | ack_bit()) && f.seq == h.t.pack);
+    !h.t.failed
+}
+
+fn syn_received_retransmits_syn_ack_on_timeout() -> bool {
+    let mut h = syn_received();
+    let iss = h.syn_seq;
+    expire(inout h.t);
+    let r = one(inout h.t);
+    check(inout h.t, has(r.flags, syn_bit() | ack_bit()) && r.seq == iss);
+    !h.t.failed
+}
+
+// ---------------------------------------------------------------- SYN-SENT
+
+fn syn_sent(cfg: Config) -> Handshake {
+    let mut t = t_with(cfg);
+    let ips = Ips::V4 { src: local_ip(), dst: peer_ip() };
+    let ok = done(in tcb_connect(inout t.p.tcb, 0, ips, PPORT, 5000));
+    check(inout t, ok);
+    let syn = one(inout t);
+    Handshake { t, syn_seq: syn.seq }
+}
+
+fn syn_sent_offers_options_and_completes_on_syn_ack() -> bool {
+    let mut h = syn_sent(quiet_config());
+    let syn = out_at(in h.t, 0);
+    check(inout h.t, syn.flags == syn_bit() && syn.seq == 5000);
+    check(inout h.t, syn.sport == LPORT && syn.dport == PPORT);
+    check(inout h.t, syn.opts.mss.unwrap_or(0) == 1000);
+    check(inout h.t, syn.opts.window_scale.unwrap_or(255) == 7);
+    check(inout h.t, syn.opts.sack_permitted);
+    let stamp = match syn.opts.timestamps {
+        Option::Some(s) => s.val,
+        Option::None => {
+            return false;
+        },
+    };
+    let mut opts = opts_default();
+    opts.mss = Option::Some(1400);
+    opts.window_scale = Option::Some(3);
+    opts.sack_permitted = true;
+    opts.timestamps = Option::Some(Timestamps { val: 9, ecr: stamp });
+    rx_opts(inout h.t, PEER_ISS, 5001, syn_bit() | ack_bit(), 200, opts, in "".as_bytes());
+    expect_state(inout h.t, State::Established);
+    let ok = events(inout h.t) == EVENT_CONNECTED;
+    check(inout h.t, ok);
+    check(inout h.t, h.t.p.tcb.snd_wscale == 3 && h.t.p.tcb.rcv_wscale == 7);
+    check(inout h.t, h.t.p.tcb.sack_ok && h.t.p.tcb.ts_ok);
+    check(inout h.t, h.t.p.tcb.smss == 1000 - 12);
+    // The window of a SYN is never scaled.
+    check(inout h.t, h.t.p.tcb.snd_wnd == 200);
+    let a = one(inout h.t);
+    check(inout h.t, a.flags == ack_bit() && a.seq == 5001 && a.ack == PEER_ISS +% 1);
+    let echoed = match a.opts.timestamps {
+        Option::Some(s) => s.ecr,
+        Option::None => 0,
+    };
+    check(inout h.t, echoed == 9);
+    // Later windows are scaled by the peer's shift.
+    h.t.peer_ts = Option::Some(Timestamps { val: 10, ecr: 0 });
+    let later = peer_options(in h.t);
+    rx_opts(inout h.t, PEER_ISS +% 1, 5001, ack_bit(), 200, later, in "".as_bytes());
+    check(inout h.t, h.t.p.tcb.snd_wnd == 200 << 3);
+    !h.t.failed
+}
+
+fn syn_sent_bad_ack_resets_and_rst_rules() -> bool {
+    let mut h = syn_sent(quiet_config());
+    let iss = h.syn_seq;
+    // An ACK not acknowledging our SYN: <SEQ=SEG.ACK><CTL=RST>.
+    rx(inout h.t, PEER_ISS, iss, syn_bit() | ack_bit(), in "".as_bytes());
+    let r = one(inout h.t);
+    check(inout h.t, r.flags == rst_bit() && r.seq == iss);
+    // A RST with an unacceptable ACK is dropped without reply.
+    rx(inout h.t, PEER_ISS, iss +% 9, rst_bit() | ack_bit(), in "".as_bytes());
+    silent(inout h.t);
+    // A RST without ACK is dropped.
+    rx(inout h.t, PEER_ISS, 0, rst_bit(), in "".as_bytes());
+    silent(inout h.t);
+    // A segment with neither SYN nor RST is dropped.
+    rx(inout h.t, PEER_ISS, 0, 0, in "".as_bytes());
+    silent(inout h.t);
+    expect_state(inout h.t, State::SynSent);
+    // A RST with an acceptable ACK: connection refused.
+    rx(inout h.t, PEER_ISS, iss +% 1, rst_bit() | ack_bit(), in "".as_bytes());
+    expect_state(inout h.t, State::Closed);
+    check(inout h.t, reason_code(h.t.p.tcb.close_reason) == REASON_REFUSED);
+    !h.t.failed
+}
+
+fn syn_sent_close_and_syn_retransmission_limit() -> bool {
+    let mut h = syn_sent(quiet_config());
+    close(inout h.t);
+    expect_state(inout h.t, State::Closed);
+    if h.t.failed {
+        return false;
+    }
+    let mut c = quiet_config();
+    c.max_retransmits = 3;
+    let mut h = syn_sent(c);
+    let iss = h.syn_seq;
+    let mut last: u64 = 0;
+    let mut k: u64 = 0;
+    // RFC 6298 backoff: the gaps double from the initial timeout.
+    let mut gap = 200 *% MS;
+    while k < 3 {
+        expire(inout h.t);
+        check(inout h.t, h.t.now -% last == gap);
+        last = h.t.now;
+        gap = gap *% 2;
+        let r = one(inout h.t);
+        check(inout h.t, r.flags == syn_bit() && r.seq == iss);
+        k = k +% 1;
+    }
+    expire(inout h.t);
+    expect_state(inout h.t, State::Closed);
+    check(inout h.t, reason_code(h.t.p.tcb.close_reason) == REASON_TIMED_OUT);
+    !h.t.failed
+}
+
+fn syn_ack_carrying_data_and_fin() -> bool {
+    let mut h = syn_sent(quiet_config());
+    let iss = h.syn_seq;
+    rx(inout h.t, PEER_ISS, iss +% 1, syn_bit() | ack_bit() | fin_bit(), in "early".as_bytes());
+    check(inout h.t, got_is(in h.t, in "early".as_bytes()) && h.t.fin_seen);
+    expect_state(inout h.t, State::CloseWait);
+    let a = one(inout h.t);
+    check(inout h.t, a.ack == PEER_ISS +% 7);
+    !h.t.failed
+}
+
+// ---------------------------------------------------------------- simultaneous open and close
+
+// Segments on the wire: their bytes end to end and where each ends.
+struct Flight {
+    bytes: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn flight_new() -> Flight {
+    Flight {
+        bytes: ChunkSeq::with_capacity[u8](PACKET_BUFFER),
+        ends: ChunkSeq::with_capacity[u64](RUNAWAY_SEGMENTS),
+    }
+}
+
+// Takes what `t` has to send at `now`, up to `limit` segments.
+fn gather(inout t: T, now: u64, limit: u64, inout into: Flight) {
+    into.bytes.truncate(0);
+    into.ends.truncate(0);
+    let mut going = true;
+    while going && into.ends.len() < limit {
+        match peer_poll_transmit(
+            inout t.p,
+            now,
+            0,
+            in t.send[0..0],
+            inout t.buf[0..PACKET_BUFFER],
+        ) {
+            Result::Ok(Option::Some(sent)) => {
+                collect(inout into.bytes, in t.buf[0..sent.len]);
+                into.ends.push(into.bytes.len());
+            },
+            Result::Ok(Option::None) => {
+                going = false;
+            },
+            Result::Err(_) => {
+                t.failed = true;
+                going = false;
+            },
+        }
+    }
+}
+
+fn hand_over(inout t: T, now: u64, ips: Ips, in flight: Flight) {
+    let mut k: u64 = 0;
+    let mut from: u64 = 0;
+    while k < flight.ends.len() {
+        let to = flight.ends.try_get(k).unwrap_or(from);
+        t.seg.truncate(0);
+        collect(inout t.seg, in flight.bytes[from..to]);
+        t.now = now;
+        match deliver(inout t, ips, to -% from) {
+            Option::Some(_) => (),
+            Option::None => {
+                t.failed = true;
+            },
+        }
+        from = to;
+        k = k +% 1;
+    }
+}
+
+// Exchanges segments until both are silent; both sides send before either receives, so that
+// segments cross on the wire. `x` is the side addressed as local.
+fn pump(inout x: T, inout y: T, now: u64) -> u64 {
+    let to_y = Ips::V4 { src: local_ip(), dst: peer_ip() };
+    let mut from_x = flight_new();
+    let mut from_y = flight_new();
+    let mut total: u64 = 0;
+    let mut round: u64 = 0;
+    let mut going = true;
+    while going && round < 20 {
+        gather(inout x, now, RUNAWAY_SEGMENTS, inout from_x);
+        gather(inout y, now, RUNAWAY_SEGMENTS, inout from_y);
+        if from_x.ends.len() == 0 && from_y.ends.len() == 0 {
+            going = false;
+        } else {
+            total = total +% from_x.ends.len() +% from_y.ends.len();
+            hand_over(inout y, now, to_y, in from_x);
+            hand_over(inout x, now, ips_reversed(to_y), in from_y);
+        }
+        round = round +% 1;
+    }
+    total
+}
+
+fn simultaneous_open_then_simultaneous_close() -> bool {
+    let mut ca = quiet_config();
+    ca.local_port = PPORT;
+    let mut a = t_with(ca);
+    let mut b = t_with(quiet_config());
+    let as_peer = Ips::V4 { src: peer_ip(), dst: local_ip() };
+    let as_local = Ips::V4 { src: local_ip(), dst: peer_ip() };
+    let ok = done(in tcb_connect(inout a.p.tcb, 0, as_peer, LPORT, 100));
+    check(inout a, ok);
+    let ok = done(in tcb_connect(inout b.p.tcb, 0, as_local, PPORT, 300));
+    check(inout b, ok);
+    let n = pump(inout b, inout a, 0);
+    check(inout a, n >= 4);
+    expect_state(inout a, State::Established);
+    expect_state(inout b, State::Established);
+    close(inout a);
+    close(inout b);
+    expect_state(inout a, State::FinWait1);
+    expect_state(inout b, State::FinWait1);
+    // Let the FINs cross, then step once more so that the ACKs cross.
+    let mut fa = flight_new();
+    let mut fb = flight_new();
+    gather(inout a, 1, 1, inout fa);
+    gather(inout b, 1, 1, inout fb);
+    check(inout a, fa.ends.len() == 1 && fb.ends.len() == 1);
+    hand_over(inout a, 1, as_local, in fb);
+    hand_over(inout b, 1, as_peer, in fa);
+    expect_state(inout a, State::Closing);
+    expect_state(inout b, State::Closing);
+    let more = pump(inout b, inout a, 2);
+    expect_state(inout a, State::TimeWait);
+    expect_state(inout b, State::TimeWait);
+    let d = next_deadline(inout a);
+    check(inout a, d == 2 +% 100 *% MS);
+    peer_on_timeout(inout a.p, d);
+    peer_on_timeout(inout b.p, d);
+    expect_state(inout a, State::Closed);
+    expect_state(inout b, State::Closed);
+    !a.failed && !b.failed
+}
+
+// ---------------------------------------------------------------- ESTABLISHED and closing states
+
+fn passive_close_close_wait_last_ack_closed() -> bool {
+    let mut t = est();
+    fin(inout t);
+    expect_state(inout t, State::CloseWait);
+    let ok = events(inout t) == EVENT_CONNECTED *% EVENT_BASE +% EVENT_PEER_FINISHED;
+    check(inout t, ok);
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    close(inout t);
+    expect_state(inout t, State::LastAck);
+    let f = one(inout t);
+    check(inout t, has(f.flags, fin_bit()));
+    t.pack = t.pack +% 1;
+    ack(inout t);
+    expect_state(inout t, State::Closed);
+    check(inout t, reason_code(t.p.tcb.close_reason) == NO_REASON);
+    !t.failed
+}
+
+fn active_close_fin_wait_1_2_time_wait_closed() -> bool {
+    let mut t = est();
+    close(inout t);
+    expect_state(inout t, State::FinWait1);
+    let f = one(inout t);
+    check(inout t, has(f.flags, fin_bit() | ack_bit()));
+    let refused = match tcb_write(inout t.p.tcb, 1) {
+        Result::Err(TcpFail::ConnectionClosing) => true,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    };
+    check(inout t, refused);
+    t.pack = t.pack +% 1;
+    ack(inout t);
+    expect_state(inout t, State::FinWait2);
+    fin(inout t);
+    expect_state(inout t, State::TimeWait);
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    // A retransmitted FIN in TIME-WAIT is acknowledged and restarts the timer.
+    t.now = 50 *% MS;
+    rx_at(inout t, back(1), 0, fin_bit() | ack_bit(), in "".as_bytes());
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    let ok = next_deadline(inout t) == 150 *% MS;
+    check(inout t, ok);
+    expire(inout t);
+    expect_state(inout t, State::Closed);
+    !t.failed
+}
+
+fn fin_wait_1_fin_without_ack_goes_closing_then_time_wait() -> bool {
+    let mut t = est();
+    close(inout t);
+    let f = one(inout t);
+    // Acknowledges only up to before our FIN.
+    fin(inout t);
+    expect_state(inout t, State::Closing);
+    let a = one(inout t);
+    // A segment in CLOSING that does not acknowledge our FIN is ignored.
+    ack(inout t);
+    expect_state(inout t, State::Closing);
+    t.pack = t.pack +% 1;
+    ack(inout t);
+    expect_state(inout t, State::TimeWait);
+    !t.failed
+}
+
+fn fin_wait_1_fin_ack_goes_straight_to_time_wait() -> bool {
+    let mut t = est();
+    close(inout t);
+    let f = one(inout t);
+    t.pack = t.pack +% 1;
+    fin(inout t);
+    expect_state(inout t, State::TimeWait);
+    !t.failed
+}
+
+fn synchronized_state(k: u64) -> State {
+    if k == 0 {
+        State::Established
+    } else if k == 1 {
+        State::FinWait1
+    } else if k == 2 {
+        State::FinWait2
+    } else if k == 3 {
+        State::CloseWait
+    } else if k == 4 {
+        State::Closing
+    } else if k == 5 {
+        State::LastAck
+    } else {
+        State::TimeWait
+    }
+}
+
+fn close_and_send_fin(inout t: T) {
+    close(inout t);
+    let f = one(inout t);
+}
+
+fn fin_and_acknowledge(inout t: T) {
+    fin(inout t);
+    let a = one(inout t);
+}
+
+fn in_state(k: u64) -> T {
+    let target = synchronized_state(k);
+    let mut t = est();
+    if target == State::FinWait1 {
+        close_and_send_fin(inout t);
+    } else if target == State::FinWait2 {
+        close_and_send_fin(inout t);
+        t.pack = t.pack +% 1;
+        ack(inout t);
+    } else if target == State::CloseWait {
+        fin_and_acknowledge(inout t);
+    } else if target == State::Closing {
+        close_and_send_fin(inout t);
+        fin_and_acknowledge(inout t);
+    } else if target == State::LastAck {
+        fin_and_acknowledge(inout t);
+        close_and_send_fin(inout t);
+    } else if target == State::TimeWait {
+        close_and_send_fin(inout t);
+        t.pack = t.pack +% 1;
+        fin_and_acknowledge(inout t);
+    }
+    expect_state(inout t, target);
+    t
+}
+
+fn rst_with_exact_sequence_closes_every_synchronized_state() -> bool {
+    let mut k: u64 = 0;
+    while k < SYNCHRONIZED_STATES {
+        let mut t = in_state(k);
+        rst_exact(inout t);
+        expect_state(inout t, State::Closed);
+        // Reset is reported while data could still flow: the first four states.
+        let expected = if k < 4 { REASON_RESET } else { NO_REASON };
+        check(inout t, reason_code(t.p.tcb.close_reason) == expected);
+        silent(inout t);
+        if t.failed {
+            return false;
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+fn rfc5961_in_window_rst_gets_challenge_ack_out_of_window_is_dropped() -> bool {
+    let mut k: u64 = 0;
+    while k < SYNCHRONIZED_STATES {
+        let mut t = in_state(k);
+        let seq = t.pseq +% 100;
+        rx(inout t, seq, 0, rst_bit(), in "".as_bytes());
+        expect_state(inout t, synchronized_state(k));
+        let a = one(inout t);
+        check(inout t, a.flags == ack_bit() && a.ack == t.pseq);
+        let far = t.pseq +% 1048576;
+        rx(inout t, far, 0, rst_bit(), in "".as_bytes());
+        silent(inout t);
+        expect_state(inout t, synchronized_state(k));
+        if t.failed {
+            return false;
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+fn syn_gets_challenge_ack(inout t: T, seq: u32, state: State) {
+    rx(inout t, seq, 0, syn_bit(), in "".as_bytes());
+    let a = one(inout t);
+    check(inout t, a.flags == ack_bit() && a.ack == t.pseq);
+    expect_state(inout t, state);
+}
+
+fn rfc5961_syn_in_synchronized_state_gets_challenge_ack() -> bool {
+    let mut k: u64 = 0;
+    while k < SYNCHRONIZED_STATES {
+        let mut t = in_state(k);
+        let next = t.pseq;
+        let state = synchronized_state(k);
+        syn_gets_challenge_ack(inout t, next, state);
+        syn_gets_challenge_ack(inout t, next +% 7, state);
+        syn_gets_challenge_ack(inout t, next +% back(5000), state);
+        if t.failed {
+            return false;
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+fn rfc5961_ack_validation() -> bool {
+    let mut t = est();
+    // An acknowledgment beyond SND.NXT: send an ACK and drop the segment.
+    rx_at(inout t, 0, 10, ack_bit(), in "zz".as_bytes());
+    check(inout t, t.got.len() == 0);
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    // Older than SND.UNA - MAX.SND.WND: a challenge ACK, and drop.
+    rx_at(inout t, 0, back(100000), ack_bit(), in "zz".as_bytes());
+    check(inout t, t.got.len() == 0);
+    let b = one(inout t);
+    check(inout t, t.p.tcb.stats.challenge_acks == 1);
+    // An old but plausible acknowledgment is accepted as a duplicate.
+    rx_at(inout t, 0, back(10), ack_bit(), in "ok".as_bytes());
+    check(inout t, got_is(in t, in "ok".as_bytes()));
+    !t.failed
+}
+
+fn rfc5961_challenge_ack_rate_limit() -> bool {
+    let mut c = quiet_config();
+    c.challenge_ack_limit = 3;
+    let mut t = established(c);
+    let mut i: u64 = 0;
+    while i < 10 {
+        rx_at(inout t, 5, 0, rst_bit(), in "".as_bytes());
+        tx(inout t);
+        i = i +% 1;
+    }
+    check(inout t, t.p.tcb.stats.challenge_acks == 3);
+    check(inout t, t.p.tcb.stats.challenge_acks_suppressed == 7);
+    t.now = 1000 *% MS;
+    rx_at(inout t, 5, 0, rst_bit(), in "".as_bytes());
+    let a = one(inout t);
+    check(inout t, a.flags == ack_bit());
+    check(inout t, t.p.tcb.stats.challenge_acks == 4);
+    !t.failed
+}
+
+fn unacceptable_segments_get_acks() -> bool {
+    let mut t = est();
+    // Entirely old data.
+    rx_at(inout t, back(10), 0, ack_bit(), in "old".as_bytes());
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    // Beyond the window.
+    rx_at(inout t, 10000, 0, ack_bit(), in "far".as_bytes());
+    let a = one(inout t);
+    check(inout t, a.ack == t.pseq);
+    // Old and new data overlapping: only the new part is delivered.
+    rx_at(inout t, 0, 0, ack_bit(), in "abc".as_bytes());
+    check(inout t, got_is(in t, in "abc".as_bytes()));
+    rx_at(inout t, 1, 0, ack_bit(), in "bcnew".as_bytes());
+    check(inout t, got_is(in t, in "new".as_bytes()));
+    !t.failed
+}
+
+fn deliver_plain(inout t: T, seq_off: u32, flags: u8, in payload: Slice[u8]) -> RecvOut {
+    let seq = t.pseq +% seq_off;
+    let ack = t.pack;
+    let length = plain_segment(inout t, seq, ack, flags, in payload);
+    match deliver(inout t, ips_in(), length) {
+        Option::Some(r) => r,
+        Option::None => {
+            t.failed = true;
+            RecvOut {
+                seg_start: 0,
+                seg_len: 0,
+                ring_start: 0,
+                ring_len1: 0,
+                ring_len2: 0,
+                fin: false,
+            }
+        },
+    }
+}
+
+fn in_order_payload_comes_from_the_segment_and_ooo_from_the_ring() -> bool {
+    let mut t = est();
+    let r = deliver_plain(inout t, 0, ack_bit(), in "hello".as_bytes());
+    check(inout t, got_is(in t, in "hello".as_bytes()));
+    // Handed over in place: all of it lies in the segment.
+    check(inout t, r.seg_len == 5 && r.ring_len1 == 0 && r.ring_len2 == 0);
+    t.pseq = t.pseq +% 5;
+    let a = one(inout t);
+    // Out of order, then fill the gap.
+    let r = deliver_plain(inout t, 3, ack_bit(), in "def".as_bytes());
+    check(inout t, t.got.len() == 0);
+    check(inout t, tcb_ooo_ranges(in t.p.tcb) == 1);
+    let dup = one(inout t);
+    // An immediate duplicate ACK for out-of-order data.
+    check(inout t, dup.ack == t.pseq);
+    let r = deliver_plain(inout t, 0, ack_bit(), in "abc".as_bytes());
+    check(inout t, got_is(in t, in "abcdef".as_bytes()));
+    // The reassembled bytes come from the caller's ring.
+    check(inout t, r.seg_len == 3 && r.ring_len1 +% r.ring_len2 == 3);
+    check(inout t, tcb_ooo_ranges(in t.p.tcb) == 0);
+    check(inout t, tcb_unread(in t.p.tcb) == 11);
+    let over = match tcb_recv_release(inout t.p.tcb, 12) {
+        Result::Err(TcpFail::ReleaseExceedsUnread) => true,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    };
+    check(inout t, over);
+    let ok = done(in tcb_recv_release(inout t.p.tcb, 11));
+    check(inout t, ok);
+    !t.failed
+}
+
+fn out_of_order_fin_waits_for_the_gap() -> bool {
+    let mut t = est();
+    rx_at(inout t, 2, 0, ack_bit() | fin_bit(), in "cd".as_bytes());
+    check(inout t, t.got.len() == 0 && !t.fin_seen);
+    expect_state(inout t, State::Established);
+    rx_at(inout t, 0, 0, ack_bit(), in "ab".as_bytes());
+    check(inout t, got_is(in t, in "abcd".as_bytes()));
+    // The buffered FIN is consumed once contiguous.
+    check(inout t, t.fin_seen);
+    expect_state(inout t, State::CloseWait);
+    !t.failed
+}
+
+fn bounded_out_of_order_table() -> bool {
+    let mut c = quiet_config();
+    c.max_ooo_ranges = 2;
+    let mut t = established(c);
+    let mut k: u32 = 1;
+    while k <= 4 {
+        rx_at(inout t, k *% 10, 0, ack_bit(), in "x".as_bytes());
+        k = k +% 1;
+    }
+    check(inout t, tcb_ooo_ranges(in t.p.tcb) == 2);
+    check(inout t, t.p.tcb.stats.ooo_dropped == 2);
+    // Adjacent data merges into an existing range even when the table is full.
+    rx_at(inout t, 11, 0, ack_bit(), in "y".as_bytes());
+    check(inout t, tcb_ooo_ranges(in t.p.tcb) == 2);
+    check(inout t, t.p.tcb.stats.ooo_dropped == 2);
+    !t.failed
+}
+
+fn receiver_advertises_sack_blocks_most_recent_first() -> bool {
+    let mut t = t_with(quiet_config());
+    listen(inout t, LISTEN_ISS);
+    let mut syn_opts = opts_default();
+    syn_opts.sack_permitted = true;
+    rx_opts(inout t, PEER_ISS, 0, syn_bit(), PEER_WINDOW, syn_opts, in "".as_bytes());
+    let synack = one(inout t);
+    check(inout t, synack.opts.sack_permitted);
+    t.pseq = PEER_ISS +% 1;
+    t.pack = synack.seq +% 1;
+    ack(inout t);
+    rx_at(inout t, 10, 0, ack_bit(), in "zz".as_bytes());
+    rx_at(inout t, 30, 0, ack_bit(), in "zz".as_bytes());
+    rx_at(inout t, 20, 0, ack_bit(), in "zz".as_bytes());
+    tx(inout t);
+    check(inout t, t.outs.len() > 0);
+    let last = out_at(in t, t.outs.len() -% 1);
+    check(inout t, last.opts.sack_len == 3);
+    check(inout t, last.opts.b0.left -% t.pseq == 20);
+    check(inout t, last.opts.b1.left -% t.pseq == 30);
+    check(inout t, last.opts.b2.left -% t.pseq == 10);
+    check(inout t, last.opts.b0.right -% last.opts.b0.left == 2);
+    !t.failed
+}
+
+fn echoed_stamp(o: Out) -> u32 {
+    match o.opts.timestamps {
+        Option::Some(s) => s.ecr,
+        Option::None => 0,
+    }
+}
+
+fn stamp(val: u32) -> Option[Timestamps] {
+    Option::Some(Timestamps { val, ecr: 0 })
+}
+
+fn paws_drops_old_timestamps_and_segments_without_them() -> bool {
+    let mut t = t_with(quiet_config());
+    listen(inout t, LISTEN_ISS);
+    let mut opts = opts_default();
+    opts.timestamps = stamp(1000);
+    rx_opts(inout t, PEER_ISS, 0, syn_bit(), PEER_WINDOW, opts, in "".as_bytes());
+    let synack = one(inout t);
+    check(inout t, echoed_stamp(synack) == 1000);
+    t.pseq = PEER_ISS +% 1;
+    t.pack = synack.seq +% 1;
+    t.peer_ts = stamp(1001);
+    ack(inout t);
+    check(inout t, t.p.tcb.ts_ok);
+    t.peer_ts = stamp(999);
+    rx_at(inout t, 0, 0, ack_bit(), in "stale".as_bytes());
+    check(inout t, t.got.len() == 0);
+    let a = one(inout t);
+    check(inout t, echoed_stamp(a) == 1001);
+    t.peer_ts = Option::None;
+    rx_at(inout t, 0, 0, ack_bit(), in "nots".as_bytes());
+    check(inout t, t.got.len() == 0);
+    silent(inout t);
+    check(inout t, t.p.tcb.stats.paws_dropped == 2);
+    t.peer_ts = stamp(1002);
+    rx_at(inout t, 0, 0, ack_bit(), in "fresh".as_bytes());
+    check(inout t, got_is(in t, in "fresh".as_bytes()));
+    !t.failed
+}
+
+fn urgent_pointer_is_recorded_and_data_delivered_inline() -> bool {
+    let mut t = est();
+    let h = Hdr {
+        src_port: PPORT,
+        dst_port: LPORT,
+        seq: t.pseq,
+        ack: t.pack,
+        flags: ack_bit() | urg_bit(),
+        window: PEER_WINDOW,
+        urgent: 3,
+    };
+    let hl = match write_header(inout t.seg[0..PACKET_BUFFER], h, opts_default()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    };
+    copy_bytes(inout t.seg[hl..hl +% 4], in "urg!".as_bytes());
+    let filled = fill_checksum(ips_in(), inout t.seg[0..hl +% 4]);
+    match deliver(inout t, ips_in(), hl +% 4) {
+        Option::Some(_) => (),
+        Option::None => {
+            return false;
+        },
+    }
+    check(inout t, t.got.len() == 4);
+    // Points one past the urgent data.
+    let urgent = match t.p.tcb.urgent_off {
+        Option::Some(u) => u,
+        Option::None => 0,
+    };
+    check(inout t, urgent == 3);
+    !t.failed
+}
+
+// ---------------------------------------------------------------- misuse
+
+fn invalid_config(cfg: Config) -> bool {
+    match config_validate(cfg) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+fn refusal(in r: Result[RecvOut, TcpFail]) -> u64 {
+    match r {
+        Result::Ok(_) => 0,
+        Result::Err(TcpFail::RingSizeMismatch) => 1,
+        Result::Err(TcpFail::NotForThisConnection) => 2,
+        Result::Err(TcpFail::Wire(_)) => 3,
+        Result::Err(_) => 4,
+    }
+}
+
+fn abort_sends_reset_and_api_misuse_is_rejected() -> bool {
+    let mut t = est();
+    tcb_abort(inout t.p.tcb);
+    let r = one(inout t);
+    check(inout t, r.flags == rst_bit() && r.seq == t.pack);
+    expect_state(inout t, State::Closed);
+    check(inout t, reason_code(t.p.tcb.close_reason) == REASON_ABORTED);
+    let ok = invalid_state(tcb_write(inout t.p.tcb, 1), State::Closed);
+    check(inout t, ok);
+    let ok = invalid_state(tcb_close(inout t.p.tcb), State::Closed);
+    check(inout t, ok);
+    listen(inout t, 0);
+    let ok = invalid_state(tcb_listen(inout t.p.tcb, 0), State::Listen);
+    check(inout t, ok);
+    if t.failed {
+        return false;
+    }
+    let mut t = est();
+    let seq = t.pseq;
+    let ack_seq = t.pack;
+    let length = plain_segment(inout t, seq, ack_seq, ack_bit(), in "x".as_bytes());
+    let mut small = zeroed(10);
+    let answer = tcb_on_segment(
+        inout t.p.tcb,
+        0,
+        ips_in(),
+        in t.seg[0..length],
+        inout small[0..10],
+    );
+    check(inout t, refusal(in answer) == 1);
+    let other = Ips::V4 { src: addr(1, 2, 3, 4), dst: local_ip() };
+    let filled = fill_checksum(other, inout t.seg[0..length]);
+    let ring_len = t.ring.len();
+    let answer = tcb_on_segment(
+        inout t.p.tcb,
+        0,
+        other,
+        in t.seg[0..length],
+        inout t.ring[0..ring_len],
+    );
+    check(inout t, refusal(in answer) == 2);
+    let length = plain_segment(inout t, seq, ack_seq, ack_bit(), in "x".as_bytes());
+    let flipped = byte_at(in t.seg[0..length], 20) ^ 1;
+    t.seg.try_set(20, flipped);
+    let answer = tcb_on_segment(
+        inout t.p.tcb,
+        0,
+        ips_in(),
+        in t.seg[0..length],
+        inout t.ring[0..ring_len],
+    );
+    check(inout t, refusal(in answer) == 3);
+    let short = match tcb_poll_transmit(
+        inout t.p.tcb,
+        0,
+        0,
+        0,
+        in t.send[0..0],
+        inout t.buf[0..59],
+    ) {
+        Result::Err(TcpFail::BufferTooSmall) => true,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    };
+    check(inout t, short);
+    write(inout t, 10);
+    let cwnd = t.p.cc.cwnd;
+    let missing = match tcb_poll_transmit(
+        inout t.p.tcb,
+        0,
+        cwnd,
+        0,
+        in t.send[0..0],
+        inout t.buf[0..PACKET_BUFFER],
+    ) {
+        Result::Err(TcpFail::SendViewMissing { start, end }) => start == 0 && end == 10,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    };
+    check(inout t, missing);
+    let mut tiny = quiet_config();
+    tiny.mss = 10;
+    let mut shifted = quiet_config();
+    shifted.window_scale = Option::Some(15);
+    let mut empty = quiet_config();
+    empty.recv_buffer = 0;
+    check(inout t, invalid_config(tiny) && invalid_config(shifted) && invalid_config(empty));
+    !t.failed
+}
+
+// ---------------------------------------------------------------- the send stream
+
+fn released_is(inout t: T, start: u64, end: u64) -> bool {
+    match tcb_take_released(inout t.p.tcb) {
+        Option::Some(range) => {
+            let (from, to) = range;
+            from == start && to == end
+        },
+        Option::None => false,
+    }
+}
+
+fn nothing_released(inout t: T) -> bool {
+    match tcb_take_released(inout t.p.tcb) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn send_ranges_are_released_only_when_acknowledged() -> bool {
+    let mut t = est();
+    collect(inout t.send, in "0123456789".as_bytes());
+    write(inout t, 10);
+    let d = one(inout t);
+    check(inout t, sent_is(in t, d, in "0123456789".as_bytes()));
+    check(inout t, has(d.flags, psh_bit()));
+    let ok = nothing_released(inout t);
+    check(inout t, ok);
+    rx_at(inout t, 0, 4, ack_bit(), in "".as_bytes());
+    let ok = released_is(inout t, 0, 4);
+    check(inout t, ok);
+    // The retransmission after a timeout reads 4..10 of the caller's buffer again.
+    expire(inout t);
+    let r = one(inout t);
+    check(inout t, sent_is(in t, r, in "456789".as_bytes()));
+    rx_at(inout t, 0, 10, ack_bit(), in "".as_bytes());
+    let ok = released_is(inout t, 4, 10);
+    check(inout t, ok);
+    let ok = nothing_released(inout t);
+    check(inout t, ok);
+    !t.failed
+}
+
+fn fill(inout t: T, n: u64, byte: u8) {
+    let mut i: u64 = 0;
+    while i < n {
+        t.send.push(byte);
+        i = i +% 1;
+    }
+}
+
+fn karn_rule_skips_retransmitted_samples() -> bool {
+    let mut t = est();
+    // The handshake's SYN-ACK was sampled.
+    check(inout t, t.p.tcb.rtt.has_sample);
+    let before = t.p.tcb.rtt.srtt_ns;
+    fill(inout t, 100, 7);
+    write(inout t, 100);
+    let d = one(inout t);
+    expire(inout t);
+    let r = one(inout t);
+    t.now = t.now +% 5 *% MS;
+    rx_at(inout t, 0, 100, ack_bit(), in "".as_bytes());
+    // The ambiguous sample is discarded.
+    check(inout t, t.p.tcb.rtt.srtt_ns == before);
+    !t.failed
+}
+
+fn window_update(inout t: T, ack_off: u32, window: u16) {
+    let seq = t.pseq;
+    let ack_seq = t.pack +% ack_off;
+    rx_opts(inout t, seq, ack_seq, ack_bit(), window, opts_default(), in "".as_bytes());
+}
+
+fn fin_respects_a_zero_send_window() -> bool {
+    let mut t = est();
+    // The peer closes its window.
+    window_update(inout t, 0, 0);
+    check(inout t, t.p.tcb.snd_wnd == 0);
+    close(inout t);
+    silent(inout t);
+    // The persist timer sends the FIN as the probe.
+    expire(inout t);
+    let f = one(inout t);
+    check(inout t, has(f.flags, fin_bit()));
+    check(inout t, t.p.tcb.stats.window_probes == 1);
+    !t.failed
+}
+
+fn fin_is_not_attached_beyond_the_window() -> bool {
+    let mut t = est();
+    window_update(inout t, 0, 10);
+    collect(inout t.send, in "0123456789".as_bytes());
+    write(inout t, 10);
+    close(inout t);
+    let d = one(inout t);
+    check(inout t, d.pay_len == 10);
+    // The FIN would be one past the window.
+    check(inout t, !has(d.flags, fin_bit()));
+    silent(inout t);
+    window_update(inout t, 10, 10);
+    let f = one(inout t);
+    check(inout t, has(f.flags, fin_bit()) && f.seq == t.pack +% 10);
+    !t.failed
+}
+
+// RFC 5681 §3.2 and RFC 6675, DupThresh = 3: two duplicate ACKs are not enough, the third
+// retransmits the first unacknowledged segment.
+fn third_duplicate_ack_triggers_fast_retransmit() -> bool {
+    let mut t = est();
+    window_update(inout t, 0, 60000);
+    let mss = widen_u64(t.p.tcb.smss);
+    fill(inout t, 4 *% mss, 3);
+    write(inout t, 4 *% mss);
+    tx(inout t);
+    check(inout t, t.outs.len() == 4);
+    let first = out_at(in t, 0);
+    check(inout t, first.seq == t.pack);
+    window_update(inout t, 0, 60000);
+    silent(inout t);
+    window_update(inout t, 0, 60000);
+    silent(inout t);
+    check(inout t, t.p.tcb.stats.retransmits == 0);
+    window_update(inout t, 0, 60000);
+    let r = one(inout t);
+    // The first hole is sent again.
+    check(inout t, r.seq == t.pack && r.pay_len == mss);
+    check(inout t, t.p.tcb.stats.retransmits == 1);
+    check(inout t, t.p.tcb.stats.dup_acks == 3);
+    !t.failed
+}
+
+pub fn main() -> u64 {
+    if !closed_replies_with_rfc9293_resets() {
+        1
+    } else if !listen_ignores_rst_resets_ack_and_accepts_syn() {
+        2
+    } else if !listen_close_goes_to_closed() {
+        3
+    } else if !syn_received_ack_establishes() {
+        4
+    } else if !syn_received_unacceptable_ack_sends_reset() {
+        5
+    } else if !syn_received_rst_returns_passive_open_to_listen() {
+        6
+    } else if !duplicate_syn_resends_syn_ack_and_other_syn_is_challenged() {
+        7
+    } else if !syn_received_close_queues_fin_until_established() {
+        8
+    } else if !syn_received_retransmits_syn_ack_on_timeout() {
+        9
+    } else if !syn_sent_offers_options_and_completes_on_syn_ack() {
+        10
+    } else if !syn_sent_bad_ack_resets_and_rst_rules() {
+        11
+    } else if !syn_sent_close_and_syn_retransmission_limit() {
+        12
+    } else if !syn_ack_carrying_data_and_fin() {
+        13
+    } else if !simultaneous_open_then_simultaneous_close() {
+        14
+    } else if !passive_close_close_wait_last_ack_closed() {
+        15
+    } else if !active_close_fin_wait_1_2_time_wait_closed() {
+        16
+    } else if !fin_wait_1_fin_without_ack_goes_closing_then_time_wait() {
+        17
+    } else if !fin_wait_1_fin_ack_goes_straight_to_time_wait() {
+        18
+    } else if !rst_with_exact_sequence_closes_every_synchronized_state() {
+        19
+    } else if !rfc5961_in_window_rst_gets_challenge_ack_out_of_window_is_dropped() {
+        20
+    } else if !rfc5961_syn_in_synchronized_state_gets_challenge_ack() {
+        21
+    } else if !rfc5961_ack_validation() {
+        22
+    } else if !rfc5961_challenge_ack_rate_limit() {
+        23
+    } else if !unacceptable_segments_get_acks() {
+        24
+    } else if !in_order_payload_comes_from_the_segment_and_ooo_from_the_ring() {
+        25
+    } else if !out_of_order_fin_waits_for_the_gap() {
+        26
+    } else if !bounded_out_of_order_table() {
+        27
+    } else if !receiver_advertises_sack_blocks_most_recent_first() {
+        28
+    } else if !paws_drops_old_timestamps_and_segments_without_them() {
+        29
+    } else if !urgent_pointer_is_recorded_and_data_delivered_inline() {
+        30
+    } else if !abort_sends_reset_and_api_misuse_is_rejected() {
+        31
+    } else if !send_ranges_are_released_only_when_acknowledged() {
+        32
+    } else if !karn_rule_skips_retransmitted_samples() {
+        33
+    } else if !fin_respects_a_zero_send_window() {
+        34
+    } else if !fin_is_not_attached_beyond_the_window() {
+        35
+    } else if !third_duplicate_ack_triggers_fast_retransmit() {
+        36
+    } else {
+        0
+    }
+}

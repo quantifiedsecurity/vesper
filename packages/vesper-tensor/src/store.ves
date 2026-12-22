@@ -20,7 +20,16 @@
 // tape and name table (`names.len() / 2` slots, a power of two).
 use self::{Fault};
 use self::num::u64_zero;
+use self::rows::{MXFP4_BYTES, Q4_0_BYTES, Q4_K_BYTES, Q8_0_BYTES};
 use self::text::utf8_ok;
+
+// GGUF tape record layout shared with gguf.ves.
+pub const TAPE_HEADER_WORDS: u64 = 4;
+pub const TAPE_HEADER_ALIGNMENT: u64 = 1;
+pub const TAPE_PAIR_WORDS: u64 = 2;
+pub const TAPE_TENSOR_RANK: u64 = 2;
+pub const TAPE_TENSOR_TYPE: u64 = 3;
+pub const TAPE_TENSOR_DIMS: u64 = 4;
 
 // GGUF limits.
 // The parser's status codes: 0 is success, and gguf.ves turns each other
@@ -330,7 +339,7 @@ pub fn geometry(ty: u64) -> (u64, u64) {
     } else if ty == GGML_F16 || ty == GGML_I16 || ty == GGML_BF16 {
         (1, 2)
     } else if ty == GGML_Q4_0 {
-        (QK, 18)
+        (QK, Q4_0_BYTES)
     } else if ty == GGML_Q4_1 {
         (QK, 20)
     } else if ty == GGML_Q5_0 {
@@ -338,7 +347,7 @@ pub fn geometry(ty: u64) -> (u64, u64) {
     } else if ty == GGML_Q5_1 {
         (QK, 24)
     } else if ty == GGML_Q8_0 {
-        (QK, 34)
+        (QK, Q8_0_BYTES)
     } else if ty == GGML_Q8_1 {
         (QK, 36)
     } else if ty == GGML_Q2_K {
@@ -346,7 +355,7 @@ pub fn geometry(ty: u64) -> (u64, u64) {
     } else if ty == GGML_Q3_K {
         (QK_K, 110)
     } else if ty == GGML_Q4_K {
-        (QK_K, 144)
+        (QK_K, Q4_K_BYTES)
     } else if ty == GGML_Q5_K {
         (QK_K, 176)
     } else if ty == GGML_Q6_K {
@@ -360,7 +369,7 @@ pub fn geometry(ty: u64) -> (u64, u64) {
     } else if ty == GGML_I64 || ty == GGML_F64 {
         (1, 8)
     } else if ty == GGML_MXFP4 {
-        (QK, 17)
+        (QK, MXFP4_BYTES)
     } else {
         (0, 0)
     }
@@ -559,22 +568,22 @@ pub fn parse_gguf(
     // The tensors' byte ranges, checked in file order.
     let mut i = infos;
     for t in u64_zero()..tensor_count {
-        let rank = tape[i + 2];
-        let ggml = tape[i + 3];
+        let rank = tape[i + TAPE_TENSOR_RANK];
+        let ggml = tape[i + TAPE_TENSOR_TYPE];
         let (block, block_bytes) = geometry(ggml);
         if block == 0 {
             fail(inout status, CODE_GGML_TYPE, ggml, 0);
         }
-        let cols = tape[i + 4];
+        let cols = tape[i + TAPE_TENSOR_DIMS];
         if cols % block != 0 {
             fail(inout status, CODE_BLOCK_ALIGNMENT, cols, block);
         }
         let mut elements: u64 = 1;
         for d in u64_zero()..rank {
-            elements = elements * tape[i + 4 + d];
+            elements = elements * tape[i + TAPE_TENSOR_DIMS + d];
         }
         let len = (elements / block) * block_bytes;
-        let at_offset = i + 4 + rank;
+        let at_offset = i + TAPE_TENSOR_DIMS + rank;
         let offset = tape[at_offset];
         if offset % alignment != 0 {
             fail(inout status, CODE_MISALIGNED_TENSOR, 0, 0);
@@ -586,16 +595,18 @@ pub fn parse_gguf(
         }
         tape.set(at_offset, start);
         tape.set(at_offset + 1, len);
-        tape.set(n + 2 * t, start);
-        tape.set(n + 2 * t + 1, end);
-        i = at_offset + 2;
+        tape.set(n + TAPE_PAIR_WORDS * t, start);
+        tape.set(n + TAPE_PAIR_WORDS * t + 1, end);
+        i = at_offset + TAPE_PAIR_WORDS;
     }
     sort_pairs(inout tape, n, tensor_count);
     for t in u64_zero()..tensor_count {
-        if t + 1 < tensor_count && tape[n + 2 * t + 1] > tape[n + 2 * t + 2] {
+        if t + 1 < tensor_count
+            && tape[n + TAPE_PAIR_WORDS * t + 1] > tape[n + TAPE_PAIR_WORDS * t + TAPE_PAIR_WORDS]
+        {
             fail(inout status, CODE_OVERLAPPING_TENSORS, 0, 0);
         }
     }
-    tape.set(1, alignment);
+    tape.set(TAPE_HEADER_ALIGNMENT, alignment);
     n
 }

@@ -65,6 +65,10 @@ const SMALL_BODY_BYTES: u64 = 40;
 const MAX_STREAMS_UNI_THREE: Str = "\x13\x03";
 const CRITICAL_STREAMS: u64 = 3;
 
+// More cancelled requests than a client transport has stream slots of its
+// own.
+const CANCEL_ROUNDS: u64 = 100;
+
 fn link() -> Link eff [Fail[WarpError]] {
     link_new(h3_config(), h3_config(), wide_limits())
 }
@@ -594,6 +598,30 @@ fn an_over_budget_response_queues_nothing() -> bool eff [Fail[WarpError]] {
         && content.as_slice().eq(in small.as_slice())
 }
 
+fn cancelled_requests_free_their_streams() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    for _ in 0..CANCEL_ROUNDS {
+        let id = match get(inout l, in "/slow") {
+            Option::Some(id) => id,
+            Option::None => return false,
+        };
+        if !step(inout l) {
+            return false;
+        }
+        client_core_cancel(inout l.c, inout l.cd.dec, id);
+        if !step(inout l) {
+            return false;
+        }
+        server_core_reset_request(inout l.s, inout l.sd.dec, id, CODE_REQUEST_CANCELLED);
+        if !step(inout l) {
+            return false;
+        }
+        let _ = warp_events(inout l.s.conn);
+        let _ = warp_events(inout l.c.conn);
+    }
+    healthy(in l)
+}
+
 // The first exchange scenario that does not hold, counted from 1; 0 when
 // all of them do.
 pub fn h3_exchange_failure() -> u64 {
@@ -618,6 +646,8 @@ pub fn h3_exchange_failure() -> u64 {
             9
         } else if !an_over_budget_response_queues_nothing() {
             10
+        } else if !cancelled_requests_free_their_streams() {
+            11
         } else {
             0
         }

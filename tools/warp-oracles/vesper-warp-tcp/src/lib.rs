@@ -27,7 +27,7 @@ pub mod seq;
 pub mod wire;
 
 /// The Vesper build: every ported function forwards to the Vesper library `tcp`
-/// (`vesper/*.ves`).
+/// (`packages/vesper-warp-tcp/src/*.ves`).
 mod ported;
 
 /// Nanoseconds in a millisecond: the crate's clocks are virtual nanoseconds.

@@ -1,5 +1,5 @@
 //! The Vesper build of [`EdtLaunchQueue`]: the queue logic runs in
-//! `vesper/src/edt.ves` (`EdtCore`), and this wrapper keeps the packets.
+//! `packages/vesper-warp-wheel/src/edt.ves` (`EdtCore`), and this wrapper keeps the packets.
 
 use std::fmt;
 

@@ -8,7 +8,7 @@
 //! builders (docs/maintenance/porting-a-crate.md, "The ABI"; `fip_allocation`
 //! in src/seq.rs), and `try_get`/`try_set`/`as_slice` never allocate.
 //!
-//! This test reads the port (`vesper/src/*.ves`) and proves, over a conservative call
+//! This test reads the port (`packages/vesper-warp-wheel/src/*.ves`) and proves, over a conservative call
 //! graph (functions of the same name are merged, every identifier followed
 //! by `(` is a call), that no allocating operation is reachable from the
 //! steady-state entry points that `tests/alloc.rs` drives. It also checks
@@ -160,14 +160,14 @@ fn reachable_allocations(fns: &BTreeMap<String, String>, root: &str) -> Vec<(Str
 
 fn source() -> BTreeMap<String, String> {
     let parts = [
-        include_str!("../vesper/src/types.ves"),
-        include_str!("../vesper/src/util.ves"),
-        include_str!("../vesper/src/wheel.ves"),
-        include_str!("../vesper/src/wheel_lists.ves"),
-        include_str!("../vesper/src/wheel_api.ves"),
-        include_str!("../vesper/src/leases.ves"),
-        include_str!("../vesper/src/edt.ves"),
-        include_str!("../vesper/src/clock.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/types.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/util.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/wheel.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/wheel_lists.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/wheel_api.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/leases.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/edt.ves"),
+        include_str!("../../../../packages/vesper-warp-wheel/src/clock.ves"),
     ];
     bodies(&strip_comments(&parts.join("\n")))
 }

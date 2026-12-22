@@ -1,0 +1,421 @@
+// The wheel against a reference model over seeded insert, cancel and advance sequences, including
+// far (overflow) deadlines, slot index wrap-around, start times near 2^64 and cascading across
+// levels. The model holds the deadline and insertion number of the live entry at each wheel index,
+// and fires the smallest of them first.
+
+const SEEDS: u64 = 40;
+const STEPS: u64 = 2000;
+const SEED_STRIDE: u64 = 1000;
+const SHAPE_COUNT: u64 = 7;
+// How many dead handles the test keeps to cancel again.
+const STALE_KEPT: u64 = 64;
+// The draws of `step`: below INSERT_BELOW inserts, below CANCEL_BELOW cancels, the rest advance.
+const STEP_KINDS: u64 = 10;
+const INSERT_BELOW: u64 = 5;
+const CANCEL_BELOW: u64 = 7;
+const OFFSET_KINDS: u64 = 8;
+const DELTA_KINDS: u64 = 6;
+// The check codes: a failing run reports `shape * CODE_STRIDE + code`.
+const PASSED: u64 = 0;
+const WRONG_INSERT: u64 = 1;
+const WRONG_CANCEL: u64 = 2;
+const WRONG_FIRED: u64 = 3;
+const WRONG_LENGTH: u64 = 4;
+const WRONG_HINT: u64 = 5;
+const WRONG_DRAIN: u64 = 6;
+const CODE_STRIDE: u64 = 10;
+
+struct Model {
+    deadline: ChunkSeq[u64],
+    order: ChunkSeq[u64],
+    generation: ChunkSeq[u64],
+    live: ChunkSeq[u64],
+    stale_index: ChunkSeq[u64],
+    stale_generation: ChunkSeq[u64],
+    stale_count: u64,
+    count: u64,
+    next_order: u64,
+}
+
+fn shape(index: u64) -> WheelConfig {
+    if index == 0 {
+        // Tiny rings: heavy cascading and overflow.
+        WheelConfig { tick_ns: 1, slot_bits: 2, levels: 3, capacity: 64, start_ns: 0 }
+    } else if index == 1 {
+        WheelConfig { tick_ns: 7, slot_bits: 3, levels: 2, capacity: 128, start_ns: 5 }
+    } else if index == 2 {
+        WheelConfig { tick_ns: 1000, slot_bits: 6, levels: 4, capacity: 256, start_ns: 123456789 }
+    } else if index == 3 {
+        WheelConfig { tick_ns: 1, slot_bits: 1, levels: 1, capacity: 32, start_ns: 0 }
+    } else if index == 4 {
+        // Start near 2^64: high bit transitions and the top of the range.
+        WheelConfig {
+            tick_ns: 1,
+            slot_bits: 4,
+            levels: 3,
+            capacity: 128,
+            start_ns: u64_max() -% shl(1, 20),
+        }
+    } else if index == 5 {
+        WheelConfig {
+            tick_ns: 3,
+            slot_bits: 6,
+            levels: 10,
+            capacity: 128,
+            start_ns: u64_max() -% shl(1, 40),
+        }
+    } else {
+        WheelConfig {
+            tick_ns: shl(1, 20),
+            slot_bits: 5,
+            levels: 12,
+            capacity: 64,
+            start_ns: shl(1, 63),
+        }
+    }
+}
+
+// `a % b` for a divisor known only at run time.
+fn rem(a: u64, b: u64) -> u64 {
+    a -% div(a, b) *% b
+}
+
+fn draw(inout state: ChunkSeq[u64]) -> u64 {
+    let seed = at(in state.as_slice(), 0) +% SPLITMIX_GAMMA;
+    state.try_set(0, seed);
+    splitmix_mix(seed)
+}
+
+fn below(inout state: ChunkSeq[u64], n: u64) -> u64 {
+    if n == 0 { 0 } else { rem(draw(inout state), n) }
+}
+
+fn model_new(capacity: u64) -> Model {
+    Model {
+        deadline: filled(capacity, 0),
+        order: filled(capacity, 0),
+        generation: filled(capacity, 0),
+        live: filled(capacity, 0),
+        stale_index: filled(STALE_KEPT, 0),
+        stale_generation: filled(STALE_KEPT, 0),
+        stale_count: 0,
+        count: 0,
+        next_order: 0,
+    }
+}
+
+// The live entry that fires first, or `nil()`.
+fn earliest(in m: Model) -> u64 {
+    let mut best = nil();
+    let mut best_deadline: u64 = 0;
+    let mut best_order: u64 = 0;
+    for i in 0..m.live.len() {
+        if at(in m.live.as_slice(), i) == 1 {
+            let deadline = at(in m.deadline.as_slice(), i);
+            let order = at(in m.order.as_slice(), i);
+            if best == nil()
+                || deadline < best_deadline
+                || deadline == best_deadline && order < best_order
+            {
+                best = i;
+                best_deadline = deadline;
+                best_order = order;
+            }
+        }
+    }
+    best
+}
+
+// The `nth` live entry, counting from 0.
+fn nth_live(in m: Model, nth: u64) -> u64 {
+    let mut seen: u64 = 0;
+    let mut found = nil();
+    for i in 0..m.live.len() {
+        if at(in m.live.as_slice(), i) == 1 {
+            if seen == nth {
+                found = i;
+            }
+            seen = seen +% 1;
+        }
+    }
+    found
+}
+
+fn retire(inout m: Model, index: u64) {
+    let at_ring = m.stale_count % STALE_KEPT;
+    let generation = at(in m.generation.as_slice(), index);
+    m.stale_index.try_set(at_ring, index);
+    m.stale_generation.try_set(at_ring, generation);
+    m.stale_count = m.stale_count +% 1;
+    m.live.try_set(index, 0);
+    m.count = m.count -% 1;
+}
+
+fn insert_deadline(
+    inout rng: ChunkSeq[u64],
+    config: WheelConfig,
+    span_ns: u64,
+    now_ns: u64,
+) -> u64 {
+    let kind = below(inout rng, OFFSET_KINDS);
+    let ring_ns = saturating_mul(config.tick_ns, shl(1, widen_u64(config.slot_bits)));
+    let offset = if kind == 0 {
+        0
+    } else if kind == 1 {
+        below(inout rng, config.tick_ns *% 3)
+    } else if kind == 2 || kind == 3 {
+        below(inout rng, saturating_mul(ring_ns, 4))
+    } else if kind == 4 {
+        below(inout rng, span_ns)
+    } else if kind == 5 {
+        let past = below(inout rng, saturating_mul(span_ns, 4));
+        saturating_add(span_ns, past)
+    } else if kind == 6 {
+        let wide = draw(inout rng);
+        shr(wide, below(inout rng, 64))
+    } else {
+        // A deadline at or before the clock.
+        0 -% below(inout rng, config.tick_ns *% 2)
+    };
+    if offset > u64_max() / 2 {
+        let back = 0 -% offset;
+        if now_ns > back { now_ns -% back } else { 0 }
+    } else {
+        min(saturating_add(now_ns, offset), max_time_ns())
+    }
+}
+
+fn step_insert(
+    inout w: WheelCore,
+    inout m: Model,
+    inout rng: ChunkSeq[u64],
+    config: WheelConfig,
+    span_ns: u64,
+    now_ns: u64,
+) -> u64 {
+    let deadline = insert_deadline(inout rng, config, span_ns, now_ns);
+    let order = m.next_order;
+    m.next_order = order +% 1;
+    match wheel_core_insert(inout w, deadline) {
+        Result::Ok((index, generation)) => {
+            if at(in m.live.as_slice(), index) == 1 {
+                WRONG_INSERT
+            } else {
+                m.deadline.try_set(index, deadline);
+                m.order.try_set(index, order);
+                m.generation.try_set(index, generation);
+                m.live.try_set(index, 1);
+                m.count = m.count +% 1;
+                PASSED
+            }
+        },
+        // Only a full wheel refuses.
+        Result::Err(InsertErrorKind::Full) => if m.count == widen_u64(config.capacity) {
+            PASSED
+        } else {
+            WRONG_INSERT
+        },
+        Result::Err(InsertErrorKind::DeadlineOutOfRange) => WRONG_INSERT,
+    }
+}
+
+fn is_stale(error: Option[HandleError]) -> bool {
+    match error {
+        Option::Some(HandleError::Stale) => true,
+        Option::Some(HandleError::Foreign) => false,
+        Option::None => false,
+    }
+}
+
+fn held_deadline(in w: WheelCore, index: u64, generation: u64) -> Option[u64] {
+    handle Fail[HandleError] in {
+        Option::Some(wheel_core_deadline(in w, index, generation))
+    } with {
+        return v => v,
+        raise(e, k) => Option::None,
+    }
+}
+
+fn step_cancel(inout w: WheelCore, inout m: Model, inout rng: ChunkSeq[u64]) -> u64 {
+    let mut code = PASSED;
+    if m.count > 0 {
+        let index = nth_live(in m, below(inout rng, m.count));
+        let generation = at(in m.generation.as_slice(), index);
+        let matches = match held_deadline(in w, index, generation) {
+            Option::Some(deadline) => deadline == at(in m.deadline.as_slice(), index),
+            Option::None => false,
+        };
+        let cancelled = match wheel_core_cancel(inout w, index, generation) {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        if !matches || !cancelled {
+            code = WRONG_CANCEL;
+        }
+        retire(inout m, index);
+    }
+    if m.stale_count > 0 {
+        let at_ring = below(inout rng, min(m.stale_count, STALE_KEPT));
+        let index = at(in m.stale_index.as_slice(), at_ring);
+        let generation = at(in m.stale_generation.as_slice(), at_ring);
+        if !is_stale(wheel_core_cancel(inout w, index, generation)) {
+            code = WRONG_CANCEL;
+        }
+    }
+    code
+}
+
+fn advance_delta(inout rng: ChunkSeq[u64], config: WheelConfig, span_ns: u64) -> u64 {
+    let kind = below(inout rng, DELTA_KINDS);
+    if kind == 0 {
+        0
+    } else if kind == 1 {
+        below(inout rng, config.tick_ns)
+    } else if kind == 2 {
+        below(inout rng, config.tick_ns *% 70)
+    } else if kind == 3 {
+        below(inout rng, span_ns / 2 +% 1)
+    } else if kind == 4 {
+        let spans = below(inout rng, 5) +% 1;
+        saturating_mul(span_ns, spans)
+    } else {
+        let wide = draw(inout rng);
+        shr(wide, max(below(inout rng, 64), 4))
+    }
+}
+
+// Poll until nothing more fires at `now_ns`: every answer must be the earliest model entry, and no
+// due entry may be left.
+fn drain_due(inout w: WheelCore, inout m: Model, now_ns: u64) -> u64 {
+    let mut code = PASSED;
+    let mut more = true;
+    while more {
+        let want = earliest(in m);
+        let due = want != nil() && at(in m.deadline.as_slice(), want) <= now_ns;
+        match wheel_core_poll(inout w, now_ns) {
+            Result::Ok(Option::Some((deadline, index))) => {
+                if !due || index != want || deadline != at(in m.deadline.as_slice(), want) {
+                    code = WRONG_FIRED;
+                    more = false;
+                } else {
+                    retire(inout m, index);
+                }
+            },
+            Result::Ok(Option::None) => {
+                if due {
+                    code = WRONG_FIRED;
+                }
+                more = false;
+            },
+            Result::Err(_) => {
+                code = WRONG_FIRED;
+                more = false;
+            },
+        }
+    }
+    code
+}
+
+fn check_shape(in w: WheelCore, in m: Model, now_ns: u64) -> u64 {
+    if wheel_core_len(in w) != m.count {
+        WRONG_LENGTH
+    } else {
+        let first = earliest(in m);
+        match wheel_core_next_wake_hint_ns(in w) {
+            Option::Some(hint) =>
+                if first != nil() && hint <= max(at(in m.deadline.as_slice(), first), now_ns)
+            {
+                PASSED
+            } else {
+                WRONG_HINT
+            },
+            Option::None => if first == nil() { PASSED } else { WRONG_HINT },
+        }
+    }
+}
+
+// The drain gives back exactly the live entries, as (deadline, index) pairs, and every handle is
+// dead afterwards.
+fn check_drain(inout w: WheelCore, inout m: Model) -> u64 {
+    let live = m.count;
+    let drained = wheel_core_drain(inout w);
+    let mut code = if drained.len() == live *% 2 {
+        PASSED
+    } else {
+        WRONG_DRAIN
+    };
+    let pairs = drained.len() / 2;
+    for j in 0..pairs {
+        let deadline = at(in drained.as_slice(), j *% 2);
+        let index = at(in drained.as_slice(), j *% 2 +% 1);
+        if at(in m.live.as_slice(), index) != 1 || at(in m.deadline.as_slice(), index) != deadline {
+            code = WRONG_DRAIN;
+        } else {
+            let generation = at(in m.generation.as_slice(), index);
+            if !is_stale(wheel_core_cancel(inout w, index, generation)) {
+                code = WRONG_DRAIN;
+            }
+            retire(inout m, index);
+        }
+    }
+    code
+}
+
+fn run(config: WheelConfig, seed: u64) -> u64 eff [Fail[WheelConfigError]] {
+    let mut w = wheel_core_new(config);
+    let mut m = model_new(widen_u64(config.capacity));
+    let mut rng = filled(1, seed);
+    let mut now_ns = config.start_ns;
+    let span_bits = widen_u64(config.slot_bits) *% widen_u64(config.levels);
+    let span_ns = saturating_mul(shl(1, span_bits), config.tick_ns);
+    let mut code = PASSED;
+    let mut step: u64 = 0;
+    while step < STEPS && code == PASSED {
+        let kind = below(inout rng, STEP_KINDS);
+        code = if kind < INSERT_BELOW {
+            step_insert(inout w, inout m, inout rng, config, span_ns, now_ns)
+        } else if kind < CANCEL_BELOW {
+            step_cancel(inout w, inout m, inout rng)
+        } else {
+            let delta = advance_delta(inout rng, config, span_ns);
+            now_ns = min(saturating_add(now_ns, delta), max_time_ns());
+            drain_due(inout w, inout m, now_ns)
+        };
+        if code == PASSED {
+            code = check_shape(in w, in m, now_ns);
+        }
+        step = step +% 1;
+    }
+    if code == PASSED {
+        check_drain(inout w, inout m)
+    } else {
+        code
+    }
+}
+
+fn run_caught(config: WheelConfig, seed: u64) -> u64 {
+    handle Fail[WheelConfigError] in {
+        run(config, seed)
+    } with {
+        return v => v,
+        raise(e, k) => WRONG_INSERT,
+    }
+}
+
+// The exit status is 0, or the shape number times CODE_STRIDE plus the code of the failing check.
+pub fn main() -> u64 {
+    let mut status: u64 = PASSED;
+    let mut index: u64 = 0;
+    while index < SHAPE_COUNT && status == PASSED {
+        let mut seed: u64 = 0;
+        while seed < SEEDS && status == PASSED {
+            let code = run_caught(shape(index), seed *% SEED_STRIDE +% index);
+            if code != PASSED {
+                status = (index +% 1) *% CODE_STRIDE +% code;
+            }
+            seed = seed +% 1;
+        }
+        index = index +% 1;
+    }
+    status
+}

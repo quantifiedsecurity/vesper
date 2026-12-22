@@ -1,4 +1,4 @@
-//! The Vesper build of [`Wheel`]: the scheduling runs in `vesper/src/wheel*.ves`
+//! The Vesper build of [`Wheel`]: the scheduling runs in `packages/vesper-warp-wheel/src/wheel*.ves`
 //! (`WheelCore`), and this wrapper keeps the payloads (token slab), the
 //! wheel identity that makes handles of other wheels foreign, and the sink
 //! adaptor for [`Wheel::drain`].

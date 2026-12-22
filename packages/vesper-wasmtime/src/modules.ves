@@ -1,0 +1,306 @@
+// Core WebAssembly modules: compiling, linking, host-created memories, typed
+// calls and their traps. C keeps an instance, an export (`wasmtime_extern_t`)
+// and a value (`wasmtime_val_t`) in structures that Vesper holds by address;
+// free each with `release` once its store no longer needs it. Arrays of
+// values come from `new_values`, and numbers are all they may hold.
+use self::error::{TrapKind, error_message};
+use self::memory::{
+    allocate,
+    byte_at,
+    bytes_at,
+    release,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+use self::values::INT_MASK;
+
+const INSTANCE_BYTES: u64 = 16;
+// An extern is its kind, then the handle of what it names.
+const EXTERN_BYTES: u64 = 32;
+const EXTERN_HANDLE: u64 = 8;
+const EXTERN_FUNC: u8 = 0;
+const EXTERN_MEMORY: u8 = 3;
+// The kinds of `wasmtime_val_t`, and where its number is.
+const CORE_I32: u8 = 0;
+const CORE_I64: u8 = 1;
+const CORE_PAYLOAD: u64 = 8;
+const DEFAULT_PAGE_SIZE_LOG2: u8 = 16;
+// The flags of `wasmtime_memorytype_new`.
+const HAS_MAXIMUM: u8 = 1;
+const INDEX_32_BIT: u8 = 0;
+const UNSHARED: u8 = 0;
+// The failure of a call through `function_of` of something else.
+const NOT_A_FUNCTION: Str = "not a function";
+// `wasmtime_trap_code_t`.
+const TRAP_STACK_OVERFLOW: u64 = 0;
+const TRAP_MEMORY_OUT_OF_BOUNDS: u64 = 1;
+const TRAP_UNREACHABLE: u64 = 9;
+const TRAP_INTERRUPT: u64 = 10;
+const TRAP_OUT_OF_FUEL: u64 = 11;
+
+// Why instantiating or calling failed. `trap` is `Unnamed` for an error that
+// is not a trap, and for a trap this package does not name.
+pub struct CoreFailure {
+    pub trap: TrapKind,
+    pub message: ChunkSeq[u8],
+}
+
+// The compiled form of a binary module, deleted with `wasmtime_module_delete`.
+pub fn compile_module(engine: u64, in bytes: Slice[u8]) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut module = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_module_new(engine, in bytes, inout module);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(module.value)
+}
+
+// A linear memory of `pages` 64 KiB pages that cannot grow, as an extern that
+// `define_extern` gives to a linker.
+pub fn new_memory(context: u64, pages: u64) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut memory_type = OutWord { value: 0 };
+    let refused = Wasmtime::wasmtime_memorytype_new(
+        pages,
+        HAS_MAXIMUM,
+        pages,
+        INDEX_32_BIT,
+        UNSHARED,
+        DEFAULT_PAGE_SIZE_LOG2,
+        inout memory_type,
+    );
+    if refused != 0 {
+        return Result::Err(error_message(refused));
+    }
+    let item = allocate(1, EXTERN_BYTES);
+    write_byte(item, EXTERN_MEMORY);
+    let error = Wasmtime::wasmtime_memory_new(context, memory_type.value, item +% EXTERN_HANDLE);
+    Wasmtime::wasm_memorytype_delete(memory_type.value);
+    if error != 0 {
+        release(item);
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(item)
+}
+
+// Defines the extern `item` as the import `module`.`name`. Answers Wasmtime's
+// message when the linker refuses it.
+pub fn define_extern(
+    linker: u64,
+    context: u64,
+    module: Str,
+    name: Str,
+    item: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let error = Wasmtime::wasmtime_linker_define(
+        linker,
+        context,
+        in module.as_bytes(),
+        in name.as_bytes(),
+        item,
+    );
+    if error != 0 {
+        return Option::Some(error_message(error));
+    }
+    Option::None
+}
+
+fn named_trap(code: u64) -> TrapKind {
+    if code == TRAP_OUT_OF_FUEL {
+        TrapKind::OutOfFuel
+    } else if code == TRAP_INTERRUPT {
+        TrapKind::Interrupt
+    } else if code == TRAP_STACK_OVERFLOW {
+        TrapKind::StackOverflow
+    } else if code == TRAP_UNREACHABLE {
+        TrapKind::Unreachable
+    } else if code == TRAP_MEMORY_OUT_OF_BOUNDS {
+        TrapKind::MemoryOutOfBounds
+    } else {
+        TrapKind::Unnamed
+    }
+}
+
+// Takes `trap`, which is not 0.
+fn trap_failure(trap: u64) -> CoreFailure eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut code = OutWord { value: 0 };
+    let kind = if Wasmtime::wasmtime_trap_code(trap, inout code) != 0 {
+        named_trap(code.value)
+    } else {
+        TrapKind::Unnamed
+    };
+    let mut text = ByteVector { size: 0, data: 0 };
+    Wasmtime::wasm_trap_message(trap, inout text);
+    // The text of a trap, unlike that of an error, ends in a NUL byte.
+    let length = if text.size > 0 && byte_at(text.data +% (text.size -% 1)) == 0 {
+        text.size -% 1
+    } else {
+        text.size
+    };
+    let message = bytes_at(text.data, length);
+    Wasmtime::wasm_byte_vec_delete(inout text);
+    Wasmtime::wasm_trap_delete(trap);
+    CoreFailure { trap: kind, message }
+}
+
+fn failure_of(error: u64, trap: u64) -> Option[CoreFailure]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if error != 0 {
+        return Option::Some(
+            CoreFailure { trap: TrapKind::Unnamed, message: error_message(error) },
+        );
+    }
+    if trap != 0 {
+        return Option::Some(trap_failure(trap));
+    }
+    Option::None
+}
+
+// An instance of `module` with the linker's definitions for its imports, by
+// address. A start function runs here, under the context's fuel.
+pub fn instantiate_module(linker: u64, context: u64, module: u64) -> Result[u64, CoreFailure]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let instance = allocate(1, INSTANCE_BYTES);
+    let mut trap = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_linker_instantiate(
+        linker,
+        context,
+        module,
+        instance,
+        inout trap,
+    );
+    match failure_of(error, trap.value) {
+        Option::Some(failure) => {
+            release(instance);
+            Result::Err(failure)
+        },
+        Option::None => Result::Ok(instance),
+    }
+}
+
+// The instance's export `name`, as an extern.
+pub fn exported_extern(context: u64, instance: u64, name: Str) -> Option[u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = allocate(1, EXTERN_BYTES);
+    let found = Wasmtime::wasmtime_instance_export_get(
+        context,
+        instance,
+        in name.as_bytes(),
+        item,
+    );
+    if found == 0 {
+        release(item);
+        return Option::None;
+    }
+    Option::Some(item)
+}
+
+// The function handle of an extern, or 0 when it is not a function. It points
+// into the extern.
+pub fn function_of(item: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if byte_at(item) != EXTERN_FUNC {
+        return 0;
+    }
+    item +% EXTERN_HANDLE
+}
+
+fn unnamed_failure(message: Str) -> CoreFailure {
+    let text = message.as_bytes();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for at in 0..text.len() {
+        if let Option::Some(byte) = text.try_get(at) {
+            bytes.push(byte);
+        }
+    }
+    CoreFailure { trap: TrapKind::Unnamed, message: bytes }
+}
+
+// Calls a function on the `nargs` values at `args`, writing `nresults` values
+// at `results`. A `function` of 0 fails.
+pub fn call_function(
+    context: u64,
+    function: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> Option[CoreFailure] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if function == 0 {
+        return Option::Some(unnamed_failure(NOT_A_FUNCTION));
+    }
+    let mut trap = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_func_call(
+        context,
+        function,
+        args,
+        nargs,
+        results,
+        nresults,
+        inout trap,
+    );
+    failure_of(error, trap.value)
+}
+
+pub fn set_i32(value: u64, bits: u32) eff [Ffi[WasmtimeMemory]] {
+    write_byte(value, CORE_I32);
+    write_word(value +% CORE_PAYLOAD, wrapping_u64(bits));
+}
+
+pub fn set_i64(value: u64, bits: u64) eff [Ffi[WasmtimeMemory]] {
+    write_byte(value, CORE_I64);
+    write_word(value +% CORE_PAYLOAD, bits);
+}
+
+pub fn i32_of(value: u64) -> u32 eff [Ffi[WasmtimeMemory]] {
+    wrapping_u32(word_at(value +% CORE_PAYLOAD) & INT_MASK)
+}
+
+pub fn i64_of(value: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(value +% CORE_PAYLOAD)
+}
+
+// A guest chooses what each of its exports is, so the functions below check
+// that an extern is a memory: C aborts on the handle of anything else.
+fn is_memory(item: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    byte_at(item) == EXTERN_MEMORY
+}
+
+// The size in bytes of a memory extern, 0 for any other extern.
+pub fn memory_size(context: u64, item: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if !is_memory(item) {
+        return 0;
+    }
+    Wasmtime::wasmtime_memory_data_size(context, item +% EXTERN_HANDLE)
+}
+
+fn inside(context: u64, item: u64, offset: u64, bytes: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let size = memory_size(context, item);
+    is_memory(item) && offset <= size && bytes <= size -% offset
+}
+
+// The `bytes` bytes at `offset` of a memory extern, or `None` when they do not
+// all lie inside it or `item` is not a memory.
+pub fn read_memory(context: u64, item: u64, offset: u64, bytes: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if !inside(context, item, offset, bytes) {
+        return Option::None;
+    }
+    let data = Wasmtime::wasmtime_memory_data(context, item +% EXTERN_HANDLE);
+    Option::Some(bytes_at(data +% offset, bytes))
+}
+
+// Copies `bytes` to `offset` of a memory extern. False, writing nothing, when
+// they do not all fit inside it or `item` is not a memory.
+pub fn write_memory(context: u64, item: u64, offset: u64, in bytes: Slice[u8]) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if !inside(context, item, offset, bytes.len()) {
+        return false;
+    }
+    let data = Wasmtime::wasmtime_memory_data(context, item +% EXTERN_HANDLE);
+    write_bytes(data +% offset, in bytes);
+    true
+}

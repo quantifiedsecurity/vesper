@@ -1,0 +1,264 @@
+// The steady state of the connection shard: insert, lookup, batch update, idle scan, compaction,
+// removal and RSS hashing on a table of a fixed capacity. A run warms the table up and then runs
+// `rounds` more rounds; `aspect acceptance test-warp-alloc` requires that those extra rounds
+// allocate nothing.
+
+const CAPACITY: u64 = 512;
+const CID_LEN: u64 = 8;
+const ENTRIES: u64 = 256;
+const WARMUP_ROUNDS: u64 = 2;
+const CWND_BYTES: u64 = 14720;
+const PACKET_BYTES: u64 = 1200;
+const DESCRIPTOR_WORDS: u64 = 4;
+const BATCH_EVENTS: u64 = 64;
+const KIND_RECEIVED: u64 = 0;
+const KIND_SENT: u64 = 1;
+const KIND_CWND: u64 = 4;
+// The words of a batch descriptor after the slot index, and how many kinds a batch cycles over.
+const GENERATION_WORD: u64 = 1;
+const KIND_WORD: u64 = 2;
+const VALUE_WORD: u64 = 3;
+const BATCH_KINDS: u64 = 3;
+// Each inserted connection is looked up through the index and by the scan.
+const LOOKUPS_PER_KEY: u64 = 2;
+const IDLE_NOW: u64 = 50;
+const IDLE_SPREAD: u64 = 100;
+const SCAN_WORDS: u64 = 128;
+// One connection in this many is removed before compaction.
+const REMOVE_EVERY: u64 = 3;
+const ROUND_SHIFT: u64 = 4294967296;
+const LOW_HALF: u64 = 4294967295;
+const HASH_MULTIPLIER: u64 = 13787848793156543929;
+const HASH_SHIFT: u64 = 32;
+const RSS_KEY_BYTES: u64 = 40;
+const RSS_INPUT_BYTES: u64 = 12;
+// The step between the bytes of the hash key.
+const SECRET_STEP: u64 = 37;
+const RAN: u64 = 0;
+const FAILED: u64 = 1;
+
+struct Seen {
+    inserted: u64,
+    found: u64,
+    applied: u64,
+    idle: u64,
+    moved: u64,
+    removed: u64,
+}
+
+fn key_of(value: u64) -> CidKey {
+    CidKey { w0: value & LOW_HALF, w1: value / ROUND_SHIFT, w2: 0, w3: 0, w4: 0 }
+}
+
+fn hash_of(k: CidKey) -> u64 {
+    let mixed = (k.w0 +% k.w1 *% ROUND_SHIFT) *% HASH_MULTIPLIER;
+    wrapping_shr_u64(mixed, wrapping_u32(HASH_SHIFT))
+}
+
+fn state_with(idle: u64) -> CoreState {
+    CoreState {
+        rx_p1: 0,
+        next_tx_pn: 0,
+        bbr_bw: 0,
+        bbr_min_rtt_ns: 0,
+        cwnd_bytes: CWND_BYTES,
+        bytes_in_flight: 0,
+        next_edt_ns: 0,
+        idle_deadline_ns: idle,
+        peer0: 0,
+        peer1: 0,
+        peer2: 0,
+        peer_len: 0,
+    }
+}
+
+// Write one event of a batch: sends, receipts and window updates in turn.
+fn describe(inout words: ChunkSeq[u64], k: u64, index: u64, generation: u64) {
+    let at = k *% DESCRIPTOR_WORDS;
+    let which = k % BATCH_KINDS;
+    let kind = if which == 0 {
+        KIND_SENT
+    } else if which == 1 {
+        KIND_RECEIVED
+    } else {
+        KIND_CWND
+    };
+    let value = if which == 0 {
+        PACKET_BYTES
+    } else if which == 1 {
+        k
+    } else {
+        CWND_BYTES
+    };
+    words.try_set(at, index);
+    words.try_set(at +% GENERATION_WORD, generation);
+    words.try_set(at +% KIND_WORD, kind);
+    words.try_set(at +% VALUE_WORD, value);
+}
+
+fn fill_and_find(inout c: TableCore, inout words: ChunkSeq[u64], inout seen: Seen, round: u64) {
+    for i in 0..ENTRIES {
+        let key = key_of(round *% ROUND_SHIFT +% i);
+        match table_core_insert(inout c, hash_of(key), key, state_with(i % IDLE_SPREAD)) {
+            Result::Ok((index, generation)) => {
+                seen.inserted = seen.inserted +% 1;
+                if i < BATCH_EVENTS {
+                    describe(inout words, i, index, generation);
+                }
+            },
+            Result::Err(_) => {},
+        }
+    }
+    for i in 0..ENTRIES {
+        let key = key_of(round *% ROUND_SHIFT +% i);
+        match table_core_lookup(in c, hash_of(key), key) {
+            Option::Some(_) => seen.found = seen.found +% 1,
+            Option::None => {},
+        }
+        match table_core_lookup_scan(in c, key, true) {
+            Option::Some(_) => seen.found = seen.found +% 1,
+            Option::None => {},
+        }
+    }
+}
+
+fn apply_and_scan(
+    inout c: TableCore,
+    in words: ChunkSeq[u64],
+    inout idle: ChunkSeq[u64],
+    inout seen: Seen,
+) {
+    let n = words.len();
+    match table_core_apply_batch(inout c, in words[0..n], true) {
+        Option::None => seen.applied = seen.applied +% 1,
+        Option::Some(_) => {},
+    }
+    match table_core_apply_batch(inout c, in words[0..n], false) {
+        Option::None => seen.applied = seen.applied +% 1,
+        Option::Some(_) => {},
+    }
+    let mut from: u64 = 0;
+    let mut more = true;
+    while more {
+        let room = idle.len();
+        let (written, resume) = table_core_scan_idle(
+            in c,
+            IDLE_NOW,
+            from,
+            inout idle[0..room],
+            true,
+        );
+        seen.idle = seen.idle +% written;
+        if resume == NO_INDEX {
+            more = false;
+        } else {
+            from = resume;
+        }
+    }
+}
+
+fn remove_slot(inout c: TableCore, inout seen: Seen, index: u64, generation: u64) {
+    let hash = hash_of(table_core_key_at(in c, index));
+    match table_core_remove(inout c, index, generation, hash) {
+        Option::Some(_) => seen.removed = seen.removed +% 1,
+        Option::None => {},
+    }
+}
+
+// Remove every third connection, compact the rest and remove them all.
+fn compact_and_empty(inout c: TableCore, inout seen: Seen, round: u64) {
+    for i in 0..ENTRIES {
+        if i % REMOVE_EVERY == 0 {
+            let key = key_of(round *% ROUND_SHIFT +% i);
+            match table_core_lookup(in c, hash_of(key), key) {
+                Option::Some((index, generation)) =>
+                    remove_slot(inout c, inout seen, index, generation),
+                Option::None => {},
+            }
+        }
+    }
+    table_core_compact_begin(inout c);
+    let mut more = true;
+    while more {
+        match table_core_compact_next(inout c) {
+            Option::Some((from, to)) => {
+                let hash = hash_of(table_core_key_at(in c, from));
+                let _ = table_core_compact_move(inout c, from, to, hash);
+                seen.moved = seen.moved +% 1;
+            },
+            Option::None => more = false,
+        }
+    }
+    table_core_compact_finish(inout c);
+    let mut left = true;
+    while left {
+        match table_core_next_live(in c, 0) {
+            Option::Some((index, generation)) =>
+                remove_slot(inout c, inout seen, index, generation),
+            Option::None => left = false,
+        }
+    }
+}
+
+fn hash_packets(in rss: ToeplitzCore, inout input: ChunkSeq[u8]) -> bool eff [Fail[u64]] {
+    // A sum, since the XOR of a Toeplitz hash over every value of a byte is zero.
+    let mut sum: u64 = 0;
+    for i in 0..ENTRIES {
+        input.try_set(0, wrapping_u8(i));
+        let n = input.len();
+        sum = sum +% widen_u64(toeplitz_core_hash(in rss, in input[0..n]));
+    }
+    sum != 0
+}
+
+fn run(rounds: u64) -> u64 eff [Fail[CoreFault], Fail[u64]] {
+    let mut c = table_core_new(CAPACITY, CID_LEN);
+    let mut words = zeros64(BATCH_EVENTS *% DESCRIPTOR_WORDS);
+    let mut idle = zeros64(SCAN_WORDS);
+    let mut secret: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](RSS_KEY_BYTES);
+    for i in 0..RSS_KEY_BYTES {
+        secret.push(wrapping_u8(i *% SECRET_STEP +% 1));
+    }
+    let mut input: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](RSS_INPUT_BYTES);
+    for i in 0..RSS_INPUT_BYTES {
+        input.push(wrapping_u8(i));
+    }
+    let key_bytes = secret.len();
+    let rss = toeplitz_core_new(in secret[0..key_bytes]);
+    let mut seen = Seen { inserted: 0, found: 0, applied: 0, idle: 0, moved: 0, removed: 0 };
+    let mut hashed = true;
+    for round in 0..WARMUP_ROUNDS +% rounds {
+        fill_and_find(inout c, inout words, inout seen, round);
+        apply_and_scan(inout c, in words, inout idle, inout seen);
+        compact_and_empty(inout c, inout seen, round);
+        hashed = hash_packets(in rss, inout input) && hashed;
+    }
+    let all = (WARMUP_ROUNDS +% rounds) *% ENTRIES;
+    if seen.inserted == all
+        && seen.removed == all
+        && seen.found == all *% LOOKUPS_PER_KEY
+        && seen.applied > 0
+        && seen.idle > 0
+        && seen.moved > 0
+        && table_core_len(in c) == 0
+        && hashed
+    {
+        RAN
+    } else {
+        FAILED
+    }
+}
+
+pub fn steady(rounds: u64) -> u64 {
+    handle Fail[CoreFault] in {
+        handle Fail[u64] in {
+            run(rounds)
+        } with {
+            return value => value,
+            raise(_, _) => FAILED,
+        }
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}

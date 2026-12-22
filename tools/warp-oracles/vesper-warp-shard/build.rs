@@ -21,7 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut source = String::new();
     for part in PARTS {
-        let path = format!("vesper/src/{part}.ves");
+        let path = format!("../../../packages/vesper-warp-shard/src/{part}.ves");
         println!("cargo:rerun-if-changed={path}");
         source.push_str(&std::fs::read_to_string(&path).expect("read a port file"));
         source.push('\n');

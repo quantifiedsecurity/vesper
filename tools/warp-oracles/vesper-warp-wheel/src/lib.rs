@@ -35,7 +35,7 @@
 //!
 //! # Implementation
 //!
-//! The public API forwards to the Vesper build of the files in `vesper/src/`
+//! The public API forwards to the Vesper build of the files in `packages/vesper-warp-wheel/src/`
 //! through the generated `port/binding.rs`: Vesper keeps the scheduling state
 //! and entry indices, and the thin wrappers in `src/port/` keep the payloads
 //! (a token slab), feed returned sequences to the `drain` sinks and keep the

@@ -1,0 +1,229 @@
+// Shared by the TCP test packages: a connection driven the way the Rust wrapper drives it
+// (crates/vesper-warp-tcp/src/ported/conn.rs), with the NewReno controller of the library applying
+// the calls the connection records.
+
+const MS: u64 = 1000000;
+const SEC: u64 = 1000000000;
+// The configuration the tests share.
+const TEST_MSS: u16 = 1000;
+const TEST_RECV_BUFFER: u32 = 65536;
+const TEST_INITIAL_RTO_NS: u64 = 200000000;
+const TEST_MIN_RTO_NS: u64 = 50000000;
+const TEST_MAX_RTO_NS: u64 = 4000000000;
+const TEST_TIME_WAIT_NS: u64 = 100000000;
+const TEST_DELAYED_ACK_NS: u64 = 10000000;
+const TEST_MAX_IN_FLIGHT: u32 = 256;
+// The library's defaults for what the tests leave alone (`Config::default`).
+const DEFAULT_WINDOW_SHIFT: u8 = 7;
+const DEFAULT_MAX_RETRANSMITS: u32 = 15;
+const DEFAULT_MAX_OOO_RANGES: u32 = 32;
+const DEFAULT_CHALLENGE_ACK_LIMIT: u32 = 1000;
+const DEFAULT_INITIAL_WINDOW: u32 = 10;
+
+fn test_config(port: u16) -> Config {
+    Config {
+        local_port: port,
+        mss: TEST_MSS,
+        recv_buffer: TEST_RECV_BUFFER,
+        window_scale: Option::Some(DEFAULT_WINDOW_SHIFT),
+        sack: true,
+        timestamps: true,
+        rto: RtoConfig {
+            initial_ns: TEST_INITIAL_RTO_NS,
+            min_ns: TEST_MIN_RTO_NS,
+            max_ns: TEST_MAX_RTO_NS,
+            granularity_ns: MS,
+        },
+        max_retransmits: DEFAULT_MAX_RETRANSMITS,
+        time_wait_ns: TEST_TIME_WAIT_NS,
+        delayed_ack_ns: TEST_DELAYED_ACK_NS,
+        max_in_flight_segments: TEST_MAX_IN_FLIGHT,
+        max_ooo_ranges: DEFAULT_MAX_OOO_RANGES,
+        challenge_ack_limit: DEFAULT_CHALLENGE_ACK_LIMIT,
+        initial_window_segments: DEFAULT_INITIAL_WINDOW,
+        nagle: false,
+    }
+}
+
+struct Peer {
+    tcb: Tcb,
+    cc: NewReno,
+    // The controller schedules every departure this far ahead.
+    pace_ns: u64,
+    // The acknowledgment events the controller saw: their number and the last bytes in flight.
+    acked_events: u64,
+    last_acked_flight: u32,
+}
+
+fn peer_new(cfg: Config) -> Peer {
+    Peer {
+        tcb: tcb_new(cfg),
+        cc: newreno_new(widen_u32(cfg.mss), cfg.initial_window_segments),
+        pace_ns: 0,
+        acked_events: 0,
+        last_acked_flight: 0,
+    }
+}
+
+fn apply_cc(inout p: Peer) {
+    let mut i: u64 = 0;
+    while i < p.tcb.cmds.len() {
+        match p.tcb.cmds.try_get(i) {
+            Option::Some(CcCmd::Mss(smss)) => newreno_on_mss(inout p.cc, smss),
+            Option::Some(CcCmd::Rtt(sample)) => newreno_on_rtt_sample(inout p.cc, sample),
+            Option::Some(CcCmd::Event { event, now }) => {
+                match event {
+                    CongestionEvent::Acked { packet, bytes_in_flight } => {
+                        p.acked_events = p.acked_events +% 1;
+                        p.last_acked_flight = bytes_in_flight;
+                    },
+                    CongestionEvent::Lost { packet, bytes_in_flight } => (),
+                    CongestionEvent::EcnCe { count } => (),
+                    CongestionEvent::PersistentCongestion => (),
+                    CongestionEvent::AppLimited => (),
+                }
+                newreno_on_event(inout p.cc, event, now);
+            },
+            Option::None => (),
+        }
+        i = i +% 1;
+    }
+}
+
+fn peer_on_segment(
+    inout p: Peer,
+    now: u64,
+    ips: Ips,
+    in bytes: Slice[u8],
+    inout ring: Slice[u8],
+) -> Result[RecvOut, TcpFail] {
+    let r = tcb_on_segment(inout p.tcb, now, ips, in bytes, inout ring);
+    apply_cc(inout p);
+    r
+}
+
+fn peer_on_timeout(inout p: Peer, now: u64) {
+    tcb_on_timeout(inout p.tcb, now);
+    apply_cc(inout p);
+}
+
+// The next segment to send, its departure time asked of the controller.
+fn peer_poll_transmit(
+    inout p: Peer,
+    now: u64,
+    send_base: u64,
+    in send: Slice[u8],
+    inout r#out: Slice[u8],
+) -> Result[Option[Tx], TcpFail] {
+    let cwnd = p.cc.cwnd;
+    match tcb_poll_transmit(inout p.tcb, now, cwnd, send_base, in send, inout r#out) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(Option::None) => Result::Ok(Option::None),
+        Result::Ok(Option::Some(tx)) => {
+            let mut sent = tx;
+            if tx.entry && p.pace_ns > 0 {
+                sent.edt_ns = now +% p.pace_ns;
+                tcb_commit_edt(inout p.tcb, sent.edt_ns);
+            }
+            Result::Ok(Option::Some(sent))
+        },
+    }
+}
+
+fn zeroed(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    let mut i: u64 = 0;
+    while i < n {
+        s.push(0);
+        i = i +% 1;
+    }
+    s
+}
+
+const IPV4_SHIFT_0: u32 = 24;
+const IPV4_SHIFT_1: u32 = 16;
+const IPV4_SHIFT_2: u32 = 8;
+
+fn addr(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    widen_u32(a) << IPV4_SHIFT_0
+        | widen_u32(b) << IPV4_SHIFT_1
+        | widen_u32(c) << IPV4_SHIFT_2
+        | widen_u32(d)
+}
+
+// The generator of the link model and of the random segment tests.
+struct Rng {
+    state: u64,
+}
+
+fn rng_new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+fn rng_next(inout r: Rng) -> u64 {
+    r.state = r.state +% SPLITMIX_GAMMA;
+    splitmix_mix(r.state)
+}
+
+fn remainder(a: u64, b: u64) -> u64 {
+    if b != 0 { a -% (a / b) *% b } else { 0 }
+}
+
+// Uniform in `0..n` (0 when `n == 0`).
+fn rng_below(inout r: Rng, n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        remainder(rng_next(inout r), n)
+    }
+}
+
+const HEX_DIGIT_BITS: u8 = 4;
+const DECIMAL_DIGITS: u8 = 10;
+
+fn hex_value(c: u8) -> u8 {
+    let zero: u8 = 48;
+    let lower_a: u8 = 97;
+    if c >= lower_a {
+        c -% lower_a +% DECIMAL_DIGITS
+    } else {
+        c -% zero
+    }
+}
+
+// Appends the bytes written in lower-case hexadecimal in `text` to `r#out`.
+fn unhex_into(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i +% 1 < text.len() {
+        let high = hex_value(text.try_get(i).unwrap_or(0));
+        let low = hex_value(text.try_get(i +% 1).unwrap_or(0));
+        r#out.push(high << HEX_DIGIT_BITS | low);
+        i = i +% 2;
+    }
+}
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn copy_bytes(inout into: Slice[u8], in from: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i < from.len() {
+        into.try_set(i, byte_at(in from, i));
+        i = i +% 1;
+    }
+}

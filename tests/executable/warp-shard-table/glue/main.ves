@@ -1,0 +1,1012 @@
+// The connection table against a model the test keeps: lookup through the index and the tile scans,
+// batch updates, the idle scan, compaction, rekey, configuration and input checks, and the memory
+// bound of a table of 2^20 connections. A CID hash is the caller's; the tests pass their own.
+
+const LOW_HALF: u64 = 4294967295;
+// The words of one batch descriptor: slot index, generation, event kind and value.
+const DESCRIPTOR_WORDS: u64 = 4;
+const KIND_RECEIVED: u64 = 0;
+const KIND_SENT: u64 = 1;
+const KIND_ACKED: u64 = 2;
+const KIND_LOST: u64 = 3;
+const KIND_CWND: u64 = 4;
+const KINDS: u64 = 5;
+// The outcome codes of a batch: the class times CODE_STRIDE plus the descriptor index.
+const APPLIED: u64 = 0;
+const TOO_LONG: u64 = 1;
+const STALE: u64 = 2;
+const PN_RANGE: u64 = 3;
+const UNDERFLOW: u64 = 4;
+const OVERFLOW: u64 = 5;
+const CODE_STRIDE: u64 = 1000;
+// The documented bound of a table of 2^20 connections: 132 MiB.
+const MILLION: u64 = 1048576;
+const MILLION_BOUND_BYTES: u64 = 138412032;
+const MILLION_LOOKUPS: u64 = 200000;
+const SCAN_CHECKS: u64 = 20;
+// An odd multiplier, so the CIDs made from distinct numbers are distinct.
+const CID_MIX: u64 = 11400714819323198485;
+
+struct Model {
+    live: ChunkSeq[u64],
+    generation: ChunkSeq[u64],
+    w0: ChunkSeq[u64],
+    w1: ChunkSeq[u64],
+    w2: ChunkSeq[u64],
+    w3: ChunkSeq[u64],
+    w4: ChunkSeq[u64],
+    count: u64,
+}
+
+fn draw(inout state: ChunkSeq[u64]) -> u64 {
+    let seed = get64(in state.as_slice(), 0) +% SPLITMIX_GAMMA;
+    state.try_set(0, seed);
+    splitmix_mix(seed)
+}
+
+fn rem(a: u64, b: u64) -> u64 {
+    if b != 0 { a -% (a / b) *% b } else { 0 }
+}
+
+fn below(inout state: ChunkSeq[u64], n: u64) -> u64 {
+    rem(draw(inout state), n)
+}
+
+fn seeded(seed: u64) -> ChunkSeq[u64] {
+    let mut state = zeros64(1);
+    state.try_set(0, seed);
+    state
+}
+
+fn key1(value: u64) -> CidKey {
+    CidKey { w0: value & LOW_HALF, w1: wrapping_shr_u64(value, 32), w2: 0, w3: 0, w4: 0 }
+}
+
+fn same_key(a: CidKey, b: CidKey) -> bool {
+    a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3 && a.w4 == b.w4
+}
+
+// The keyed hash of the tests: 32 bits of a mix of the words.
+fn hash_of(k: CidKey) -> u64 {
+    let a = (k.w0 ^ wrapping_shl_u64(k.w1, 32)) *% SPLITMIX_MIX1;
+    let b = (a ^ k.w2 ^ wrapping_shl_u64(k.w3, 32)) *% SPLITMIX_MIX2;
+    let c = (b ^ k.w4) *% SPLITMIX_MIX1;
+    wrapping_shr_u64(c, 32)
+}
+
+// A CID of `len` bytes, zero padded to five words. A small alphabet makes duplicates.
+fn random_key(inout rng: ChunkSeq[u64], len: u64, small: bool) -> CidKey {
+    let mut words = zeros64(5);
+    for i in 0..len {
+        let byte = if small {
+            below(inout rng, 3)
+        } else {
+            draw(inout rng) & 255
+        };
+        let at = i / 4;
+        let word = get64(in words.as_slice(), at);
+        words.try_set(at, word | wrapping_shl_u64(byte, wrapping_u32((i % 4) *% 8)));
+    }
+    CidKey {
+        w0: get64(in words.as_slice(), 0),
+        w1: get64(in words.as_slice(), 1),
+        w2: get64(in words.as_slice(), 2),
+        w3: get64(in words.as_slice(), 3),
+        w4: get64(in words.as_slice(), 4),
+    }
+}
+
+fn fresh_state(cwnd: u64, idle: u64) -> CoreState {
+    CoreState {
+        rx_p1: 0,
+        next_tx_pn: 0,
+        bbr_bw: 0,
+        bbr_min_rtt_ns: 0,
+        cwnd_bytes: cwnd,
+        bytes_in_flight: 0,
+        next_edt_ns: 0,
+        idle_deadline_ns: idle,
+        peer0: 0,
+        peer1: 0,
+        peer2: 0,
+        peer_len: 0,
+    }
+}
+
+fn random_state(inout rng: ChunkSeq[u64]) -> CoreState {
+    let flight = if below(inout rng, 4) == 0 {
+        LOW_HALF -% below(inout rng, 5000)
+    } else {
+        below(inout rng, 100000)
+    };
+    let largest = if below(inout rng, 4) == 0 {
+        0
+    } else {
+        below(inout rng, PN_LIMIT) +% 1
+    };
+    let peer = draw(inout rng);
+    let other = draw(inout rng);
+    CoreState {
+        rx_p1: largest,
+        next_tx_pn: below(inout rng, PN_LIMIT),
+        bbr_bw: other,
+        bbr_min_rtt_ns: below(inout rng, 1000000),
+        cwnd_bytes: draw(inout rng) & LOW_HALF,
+        bytes_in_flight: flight,
+        next_edt_ns: below(inout rng, 1000000),
+        idle_deadline_ns: below(inout rng, 1000),
+        peer0: peer,
+        peer1: other,
+        peer2: draw(inout rng) & LOW_HALF,
+        peer_len: below(inout rng, 21),
+    }
+}
+
+fn same_state(a: CoreState, b: CoreState) -> bool {
+    a.rx_p1 == b.rx_p1
+        && a.next_tx_pn == b.next_tx_pn
+        && a.bbr_bw == b.bbr_bw
+        && a.bbr_min_rtt_ns == b.bbr_min_rtt_ns
+        && a.cwnd_bytes == b.cwnd_bytes
+        && a.bytes_in_flight == b.bytes_in_flight
+        && a.next_edt_ns == b.next_edt_ns
+        && a.idle_deadline_ns == b.idle_deadline_ns
+        && a.peer0 == b.peer0
+        && a.peer1 == b.peer1
+        && a.peer2 == b.peer2
+        && a.peer_len == b.peer_len
+}
+
+fn state_at(in c: TableCore, index: u64, generation: u64) -> CoreState {
+    match table_core_get(in c, index, generation) {
+        Option::Some(s) => s,
+        Option::None => fresh_state(U64_MAX, U64_MAX),
+    }
+}
+
+// Whether a lookup answered the handle `(index, generation)`.
+fn found(answer: Option[(u64, u64)], index: u64, generation: u64) -> bool {
+    match answer {
+        Option::Some((i, g)) => i == index && g == generation,
+        Option::None => false,
+    }
+}
+
+fn missing(answer: Option[(u64, u64)]) -> bool {
+    match answer {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn model_new(capacity: u64) -> Model {
+    Model {
+        live: zeros64(capacity),
+        generation: zeros64(capacity),
+        w0: zeros64(capacity),
+        w1: zeros64(capacity),
+        w2: zeros64(capacity),
+        w3: zeros64(capacity),
+        w4: zeros64(capacity),
+        count: 0,
+    }
+}
+
+fn model_key(in m: Model, i: u64) -> CidKey {
+    CidKey {
+        w0: get64(in m.w0.as_slice(), i),
+        w1: get64(in m.w1.as_slice(), i),
+        w2: get64(in m.w2.as_slice(), i),
+        w3: get64(in m.w3.as_slice(), i),
+        w4: get64(in m.w4.as_slice(), i),
+    }
+}
+
+fn model_add(inout m: Model, index: u64, generation: u64, key: CidKey) {
+    m.live.try_set(index, 1);
+    m.generation.try_set(index, generation);
+    m.w0.try_set(index, key.w0);
+    m.w1.try_set(index, key.w1);
+    m.w2.try_set(index, key.w2);
+    m.w3.try_set(index, key.w3);
+    m.w4.try_set(index, key.w4);
+    m.count = m.count +% 1;
+}
+
+fn model_drop(inout m: Model, index: u64) {
+    m.live.try_set(index, 0);
+    m.count = m.count -% 1;
+}
+
+fn is_live(in m: Model, i: u64) -> bool {
+    get64(in m.live.as_slice(), i) == 1
+}
+
+// The live slot holding `key`, or NO_INDEX.
+fn model_find(in m: Model, key: CidKey) -> u64 {
+    let mut at = NO_INDEX;
+    for i in 0..m.live.len() {
+        if is_live(in m, i) && same_key(model_key(in m, i), key) {
+            at = i;
+        }
+    }
+    at
+}
+
+fn nth_live(in m: Model, nth: u64) -> u64 {
+    let mut seen: u64 = 0;
+    let mut at = NO_INDEX;
+    for i in 0..m.live.len() {
+        if is_live(in m, i) {
+            if seen == nth {
+                at = i;
+            }
+            seen = seen +% 1;
+        }
+    }
+    at
+}
+
+// Remove the live slot `index` of the model from both.
+fn remove_both(inout c: TableCore, inout m: Model, index: u64) -> bool {
+    let generation = get64(in m.generation.as_slice(), index);
+    let key = model_key(in m, index);
+    let removed = match table_core_remove(inout c, index, generation, hash_of(key)) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let twice = match table_core_remove(inout c, index, generation, hash_of(key)) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    model_drop(inout m, index);
+    removed && twice && !table_core_check(in c, index, generation)
+}
+
+// Insert `key` into both; the outcome must be the one the model predicts.
+fn insert_both(inout c: TableCore, inout m: Model, key: CidKey, s: CoreState) -> bool {
+    let held = model_find(in m, key) != NO_INDEX;
+    let full = m.count == m.live.len();
+    match table_core_insert(inout c, hash_of(key), key, s) {
+        Result::Ok((index, generation)) => {
+            let ok = !held && !full && !is_live(in m, index);
+            model_add(inout m, index, generation, key);
+            ok
+        },
+        Result::Err(CoreFault::DuplicateCid) => held,
+        Result::Err(CoreFault::Full) => !held && full,
+        Result::Err(_) => false,
+    }
+}
+
+// Random inserts (two in three) and removals.
+fn churn(inout c: TableCore, inout m: Model, cid_len: u64, seed: u64) -> bool {
+    let mut rng = seeded(seed);
+    let mut ok = true;
+    for _ in 0..(m.live.len() *% 3) {
+        if below(inout rng, 3) < 2 {
+            let key = random_key(inout rng, cid_len, cid_len <= 2);
+            let s = random_state(inout rng);
+            ok = insert_both(inout c, inout m, key, s) && ok;
+        } else if m.count > 0 {
+            let index = nth_live(in m, below(inout rng, m.count));
+            ok = remove_both(inout c, inout m, index) && ok;
+        }
+    }
+    ok && table_core_len(in c) == m.count
+}
+
+// Every live key is found through the index and both tile scans; so is nothing else.
+fn lookups_agree(in c: TableCore, in m: Model, cid_len: u64, seed: u64) -> bool {
+    let mut ok = true;
+    for i in 0..m.live.len() {
+        if is_live(in m, i) {
+            let key = model_key(in m, i);
+            let generation = get64(in m.generation.as_slice(), i);
+            ok = ok && found(table_core_lookup(in c, hash_of(key), key), i, generation);
+            ok = ok && found(table_core_lookup_scan(in c, key, true), i, generation);
+            ok = ok && found(table_core_lookup_scan(in c, key, false), i, generation);
+            let local = match table_core_local_cid(in c, i, generation) {
+                Option::Some(k) => same_key(k, key),
+                Option::None => false,
+            };
+            let mask = table_core_tile_match_mask(in c, i / LANES, key, true);
+            ok = ok
+                && local
+                && (mask & bit(i % LANES)) != 0
+                && mask == table_core_tile_match_mask(in c, i / LANES, key, false);
+        }
+    }
+    let mut rng = seeded(seed ^ 2748);
+    for _ in 0..500 {
+        let key = random_key(inout rng, cid_len, cid_len <= 2);
+        let want = model_find(in m, key);
+        let indexed = table_core_lookup(in c, hash_of(key), key);
+        let vector = table_core_lookup_scan(in c, key, true);
+        let scalar = table_core_lookup_scan(in c, key, false);
+        if want == NO_INDEX {
+            ok = ok && missing(indexed) && missing(vector) && missing(scalar);
+        } else {
+            let generation = get64(in m.generation.as_slice(), want);
+            ok = ok
+                && found(indexed, want, generation)
+                && found(vector, want, generation)
+                && found(scalar, want, generation);
+        }
+    }
+    ok
+}
+
+fn lookup_shape(cid_len: u64, capacity: u64, seed: u64) -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(capacity, cid_len);
+    let mut m = model_new(capacity);
+    let churned = churn(inout c, inout m, cid_len, seed);
+    churned && lookups_agree(in c, in m, cid_len, seed)
+}
+
+fn lookups() -> bool eff [Fail[CoreFault]] {
+    lookup_shape(8, 1000, 11)
+        && lookup_shape(1, 40, 12)
+        && lookup_shape(2, 300, 13)
+        && lookup_shape(20, 500, 14)
+        && lookup_shape(5, 64, 15)
+}
+
+fn descriptor(inout words: ChunkSeq[u64], index: u64, generation: u64, kind: u64, value: u64) {
+    words.push(index);
+    words.push(generation);
+    words.push(kind);
+    words.push(value);
+}
+
+fn batch_code(fault: Option[CoreBatchFault]) -> u64 {
+    match fault {
+        Option::None => APPLIED,
+        Option::Some(CoreBatchFault::TooLong(n)) => TOO_LONG *% CODE_STRIDE +% n,
+        Option::Some(CoreBatchFault::StaleHandle(i)) => STALE *% CODE_STRIDE +% i,
+        Option::Some(CoreBatchFault::PacketNumberRange { index, pn: _ }) =>
+            PN_RANGE *% CODE_STRIDE +% index,
+        Option::Some(CoreBatchFault::BytesInFlightUnderflow(i)) => UNDERFLOW *% CODE_STRIDE +% i,
+        Option::Some(CoreBatchFault::BytesInFlightOverflow(i)) => OVERFLOW *% CODE_STRIDE +% i,
+    }
+}
+
+fn apply(inout c: TableCore, in words: ChunkSeq[u64], vector: bool) -> u64 {
+    let n = words.len();
+    batch_code(table_core_apply_batch(inout c, in words[0..n], vector))
+}
+
+// What the model says the batch does to the states it holds: the code of the refusal, or APPLIED
+// with `states` updated. A stale handle or a packet number out of range is refused at its
+// descriptor; then the net bytes in flight of each slot are checked, and the slot out of range
+// that appears first in the batch is reported at that descriptor.
+fn model_apply(in m: Model, inout states: ChunkSeq[u64], in words: ChunkSeq[u64]) -> u64 {
+    let n = words.len() / DESCRIPTOR_WORDS;
+    let slots = m.live.len();
+    let mut sent = zeros64(slots);
+    let mut released = zeros64(slots);
+    let mut seen = zeros64(slots);
+    let mut pn = zeros64(slots);
+    let mut cwnd = zeros64(slots);
+    let mut cwnd_set = zeros64(slots);
+    let mut refused: u64 = APPLIED;
+    for d in 0..n {
+        let base = d *% DESCRIPTOR_WORDS;
+        let index = get64(in words.as_slice(), base);
+        let generation = get64(in words.as_slice(), base +% 1);
+        let kind = get64(in words.as_slice(), base +% 2);
+        let value = get64(in words.as_slice(), base +% 3);
+        if refused == APPLIED {
+            if !is_live(in m, index) || get64(in m.generation.as_slice(), index) != generation {
+                refused = STALE *% CODE_STRIDE +% d;
+            } else if kind == KIND_RECEIVED && value >= PN_LIMIT {
+                refused = PN_RANGE *% CODE_STRIDE +% d;
+            } else {
+                if get64(in seen.as_slice(), index) == 0 {
+                    seen.try_set(index, d +% 1);
+                }
+                if kind == KIND_RECEIVED {
+                    let largest = max64(get64(in pn.as_slice(), index), value +% 1);
+                    pn.try_set(index, largest);
+                } else if kind == KIND_SENT {
+                    let total = get64(in sent.as_slice(), index) +% value;
+                    sent.try_set(index, total);
+                } else if kind == KIND_CWND {
+                    cwnd.try_set(index, value);
+                    cwnd_set.try_set(index, 1);
+                } else {
+                    let total = get64(in released.as_slice(), index) +% value;
+                    released.try_set(index, total);
+                }
+            }
+        }
+    }
+    if refused != APPLIED {
+        return refused;
+    }
+    let mut first_bad: u64 = U64_MAX;
+    for i in 0..slots {
+        let first = get64(in seen.as_slice(), i);
+        if first != 0 && first < first_bad {
+            // `states` holds bytes in flight, the window and the largest packet number plus one.
+            let total = get64(in states.as_slice(), i *% 3) +% get64(in sent.as_slice(), i);
+            let leaving = get64(in released.as_slice(), i);
+            if leaving > total {
+                first_bad = first;
+                refused = UNDERFLOW *% CODE_STRIDE +% (first -% 1);
+            } else if total -% leaving > U32_MAX {
+                first_bad = first;
+                refused = OVERFLOW *% CODE_STRIDE +% (first -% 1);
+            }
+        }
+    }
+    if refused != APPLIED {
+        return refused;
+    }
+    for i in 0..slots {
+        if get64(in seen.as_slice(), i) != 0 {
+            let total = get64(in states.as_slice(), i *% 3)
+                +% get64(in sent.as_slice(), i)
+                -% get64(in released.as_slice(), i);
+            states.try_set(i *% 3, total);
+            if get64(in cwnd_set.as_slice(), i) == 1 {
+                states.try_set(i *% 3 +% 1, get64(in cwnd.as_slice(), i));
+            }
+            let largest = max64(
+                get64(in states.as_slice(), i *% 3 +% 2),
+                get64(in pn.as_slice(), i),
+            );
+            states.try_set(i *% 3 +% 2, largest);
+        }
+    }
+    APPLIED
+}
+
+fn states_of(in c: TableCore, in m: Model) -> ChunkSeq[u64] {
+    let mut states = zeros64(m.live.len() *% 3);
+    for i in 0..m.live.len() {
+        if is_live(in m, i) {
+            let s = state_at(in c, i, get64(in m.generation.as_slice(), i));
+            states.try_set(i *% 3, s.bytes_in_flight);
+            states.try_set(i *% 3 +% 1, s.cwnd_bytes);
+            states.try_set(i *% 3 +% 2, s.rx_p1);
+        }
+    }
+    states
+}
+
+fn states_match(in c: TableCore, in m: Model, in states: ChunkSeq[u64]) -> bool {
+    let held = states_of(in c, in m);
+    let mut ok = true;
+    for i in 0..states.len() {
+        ok = ok && get64(in held.as_slice(), i) == get64(in states.as_slice(), i);
+    }
+    ok
+}
+
+// A batch concentrated on a few slots, so that several events share a slot and a tile. `stale` is
+// the slot and generation of a handle that names nothing.
+fn random_batch(inout rng: ChunkSeq[u64], in m: Model, stale: (u64, u64)) -> ChunkSeq[u64] {
+    let (stale_index, stale_generation) = stale;
+    let n = below(inout rng, MAX_BATCH +% 1);
+    let mut hot = zeros64(6);
+    let hot_count = below(inout rng, 6) +% 1;
+    for h in 0..hot_count {
+        hot.try_set(h, nth_live(in m, below(inout rng, m.count)));
+    }
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..n {
+        let mut index: u64 = 0;
+        let mut generation: u64 = 0;
+        if below(inout rng, 400) == 0 {
+            index = stale_index;
+            generation = stale_generation;
+        } else {
+            index = if below(inout rng, 4) < 3 {
+                get64(in hot.as_slice(), below(inout rng, hot_count))
+            } else {
+                nth_live(in m, below(inout rng, m.count))
+            };
+            generation = get64(in m.generation.as_slice(), index);
+        }
+        let bytes = if below(inout rng, 40) == 0 {
+            LOW_HALF -% below(inout rng, 10)
+        } else {
+            below(inout rng, 1500)
+        };
+        let kind = below(inout rng, KINDS);
+        let value = if kind == KIND_RECEIVED {
+            if below(inout rng, 300) == 0 {
+                PN_LIMIT +% below(inout rng, 5)
+            } else {
+                below(inout rng, PN_LIMIT)
+            }
+        } else if kind == KIND_CWND {
+            draw(inout rng) & LOW_HALF
+        } else {
+            bytes
+        };
+        descriptor(inout words, index, generation, kind, value);
+    }
+    words
+}
+
+// The vector and scalar paths apply random batches as the model does, and a refused batch changes
+// nothing.
+fn batches() -> bool eff [Fail[CoreFault]] {
+    let mut a = table_core_new(400, 8);
+    let mut b = table_core_new(400, 8);
+    let mut m = model_new(400);
+    let mut mirror = model_new(400);
+    let same = churn(inout a, inout m, 8, 21) && churn(inout b, inout mirror, 8, 21);
+    // A handle of a removed slot.
+    let gone = nth_live(in m, 0);
+    let gone_generation = get64(in m.generation.as_slice(), gone);
+    let removed = remove_both(inout a, inout m, gone) && remove_both(inout b, inout mirror, gone);
+    let mut states = states_of(in a, in m);
+    let mut rng = seeded(99);
+    let mut ok = same && removed;
+    let mut applied: u64 = 0;
+    let mut refused: u64 = 0;
+    for _ in 0..4000 {
+        let words = random_batch(inout rng, in m, (gone, gone_generation));
+        let want = model_apply(in m, inout states, in words);
+        ok = ok
+            && apply(inout a, in words, true) == want
+            && apply(inout b, in words, false) == want;
+        if want == APPLIED {
+            applied = applied +% 1;
+        } else {
+            refused = refused +% 1;
+        }
+        ok = ok && states_match(in a, in m, in states) && states_match(in b, in mirror, in states);
+    }
+    let mut long: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let live = nth_live(in m, 0);
+    let live_generation = get64(in m.generation.as_slice(), live);
+    for _ in 0..(MAX_BATCH +% 1) {
+        descriptor(inout long, live, live_generation, KIND_SENT, 0);
+    }
+    let too_long = TOO_LONG *% CODE_STRIDE +% MAX_BATCH +% 1;
+    ok
+        && applied > 500
+        && refused > 200
+        && apply(inout a, in long, true) == too_long
+        && apply(inout b, in long, false) == too_long
+}
+
+fn batch_examples() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(32, 8);
+    let mut s = fresh_state(1000, 0);
+    s.bytes_in_flight = 100;
+    let first = table_core_insert(inout c, hash_of(key1(1)), key1(1), s);
+    let second = table_core_insert(inout c, hash_of(key1(2)), key1(2), s);
+    let (h, h_generation) = match first {
+        Result::Ok((i, g)) => (i, g),
+        Result::Err(_) => (NO_INDEX, 0),
+    };
+    let (g, g_generation) = match second {
+        Result::Ok((i, gen2)) => (i, gen2),
+        Result::Err(_) => (NO_INDEX, 0),
+    };
+    // Only the net of a batch counts: an acknowledgement before its send is fine.
+    let mut net: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    descriptor(inout net, h, h_generation, KIND_ACKED, 150);
+    descriptor(inout net, h, h_generation, KIND_SENT, 100);
+    descriptor(inout net, h, h_generation, KIND_RECEIVED, 9);
+    descriptor(inout net, h, h_generation, KIND_RECEIVED, 4);
+    descriptor(inout net, h, h_generation, KIND_CWND, 5);
+    descriptor(inout net, h, h_generation, KIND_CWND, 7);
+    let applied = apply(inout c, in net, true) == APPLIED;
+    let st = state_at(in c, h, h_generation);
+    let netted = st.bytes_in_flight == 50 && st.rx_p1 == 10 && st.cwnd_bytes == 7;
+    // The slot that appears first in the batch is the one reported.
+    let mut under: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    descriptor(inout under, h, h_generation, KIND_RECEIVED, 1);
+    descriptor(inout under, g, g_generation, KIND_LOST, 101);
+    descriptor(inout under, h, h_generation, KIND_SENT, LOW_HALF);
+    let over = apply(inout c, in under, true) == OVERFLOW *% CODE_STRIDE;
+    let mut swapped: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    descriptor(inout swapped, g, g_generation, KIND_LOST, 101);
+    descriptor(inout swapped, h, h_generation, KIND_SENT, LOW_HALF);
+    let low = apply(inout c, in swapped, true) == UNDERFLOW *% CODE_STRIDE;
+    let mut range: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    descriptor(inout range, h, h_generation, KIND_RECEIVED, PN_LIMIT);
+    let ranged = apply(inout c, in range, true) == PN_RANGE *% CODE_STRIDE;
+    let unchanged = same_state(state_at(in c, h, h_generation), st);
+    let empty: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    applied
+        && netted
+        && over
+        && low
+        && ranged
+        && unchanged
+        && apply(inout c, in empty, true) == APPLIED
+}
+
+fn generation_reuse() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(1, 8);
+    let mut m = model_new(1);
+    let s = fresh_state(10, 0);
+    let one = insert_both(inout c, inout m, key1(1), s);
+    let old = get64(in m.generation.as_slice(), 0);
+    let removed = remove_both(inout c, inout m, 0);
+    let two = insert_both(inout c, inout m, key1(2), s);
+    let new = get64(in m.generation.as_slice(), 0);
+    let dead = missing(table_core_lookup(in c, hash_of(key1(1)), key1(1)));
+    let routed = found(table_core_lookup(in c, hash_of(key1(2)), key1(2)), 0, new);
+    let gone = match table_core_get(in c, 0, old) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    descriptor(inout words, 0, old, KIND_SENT, 1);
+    let stale = apply(inout c, in words, true) == STALE *% CODE_STRIDE;
+    let full = insert_both(inout c, inout m, key1(3), s);
+    let duplicate = insert_both(inout c, inout m, key1(2), s);
+    one
+        && removed
+        && two
+        && old != new
+        && dead
+        && routed
+        && gone
+        && stale
+        && full
+        && duplicate
+        && m.count == 1
+        && !table_core_check(in c, 99, 0)
+}
+
+// The live handles the idle scan must report at `now`, in slot order, packed as the scan packs them.
+fn due_handles(in c: TableCore, in m: Model, now: u64) -> ChunkSeq[u64] {
+    let mut due: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..m.live.len() {
+        if is_live(in m, i) {
+            let generation = get64(in m.generation.as_slice(), i);
+            if state_at(in c, i, generation).idle_deadline_ns <= now {
+                due.push(wrapping_shl_u64(i, 32) | generation);
+            }
+        }
+    }
+    due
+}
+
+// Scan with a buffer of `chunk` handles until the scan ends, and compare with `due`.
+fn scan_matches(
+    in c: TableCore,
+    now: u64,
+    chunk: u64,
+    in due: ChunkSeq[u64],
+    vector: bool,
+) -> bool {
+    let mut buffer = zeros64(chunk);
+    let mut from: u64 = 0;
+    let mut seen: u64 = 0;
+    let mut ok = true;
+    let mut more = true;
+    while more {
+        let (written, resume) = table_core_scan_idle(
+            in c,
+            now,
+            from,
+            inout buffer[0..chunk],
+            vector,
+        );
+        for j in 0..written {
+            ok = ok && get64(in buffer.as_slice(), j) == get64(in due.as_slice(), seen);
+            seen = seen +% 1;
+        }
+        more = resume != NO_INDEX;
+        if more {
+            ok = ok && written == chunk;
+            from = resume;
+        }
+    }
+    ok && seen == due.len()
+}
+
+fn idle_scans() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(700, 8);
+    let mut m = model_new(700);
+    let mut ok = churn(inout c, inout m, 8, 31);
+    let mut rng = seeded(5);
+    for _ in 0..200 {
+        let now = below(inout rng, 1100);
+        let due = due_handles(in c, in m, now);
+        for n in 0..5 {
+            let chunk = if n == 0 {
+                1
+            } else if n == 1 {
+                7
+            } else if n == 2 {
+                16
+            } else if n == 3 {
+                64
+            } else {
+                1000
+            };
+            ok = scan_matches(in c, now, chunk, in due, true) && ok;
+            ok = scan_matches(in c, now, chunk, in due, false) && ok;
+        }
+    }
+    let mut none = zeros64(1);
+    let (written, resume) = table_core_scan_idle(in c, U64_MAX, 0, inout none[0..0], true);
+    let (past, _) = table_core_scan_idle(in c, U64_MAX, LOW_HALF, inout none[0..1], true);
+    ok && written == 0 && resume != NO_INDEX && past == 0
+}
+
+// Compact the table, keeping the model in step; the number of connections moved.
+fn compact(inout c: TableCore, inout m: Model) -> (bool, u64) {
+    table_core_compact_begin(inout c);
+    let mut moved: u64 = 0;
+    let mut ok = true;
+    let mut more = true;
+    while more {
+        match table_core_compact_next(inout c) {
+            Option::Some((from, to)) => {
+                let key = model_key(in m, from);
+                ok = ok
+                    && same_key(table_core_key_at(in c, from), key)
+                    && is_live(in m, from)
+                    && !is_live(in m, to);
+                let (old, new) = table_core_compact_move(inout c, from, to, hash_of(key));
+                ok = ok
+                    && old == get64(in m.generation.as_slice(), from)
+                    && !table_core_check(in c, from, old);
+                model_drop(inout m, from);
+                model_add(inout m, to, new, key);
+                moved = moved +% 1;
+            },
+            Option::None => {
+                more = false;
+            },
+        }
+    }
+    table_core_compact_finish(inout c);
+    (ok, moved)
+}
+
+fn compaction() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(500, 8);
+    let mut m = model_new(500);
+    let mut ok = churn(inout c, inout m, 8, 41);
+    // Punch holes so that compaction has work and the table is not full.
+    for i in 0..500 {
+        if is_live(in m, i) && rem(model_key(in m, i).w0 & 255, 3) == 0 {
+            ok = remove_both(inout c, inout m, i) && ok;
+        }
+    }
+    // The states of the live connections, by the low word of their key.
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut flights: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..500 {
+        if is_live(in m, i) {
+            let s = state_at(in c, i, get64(in m.generation.as_slice(), i));
+            keys.push(model_key(in m, i).w0);
+            flights.push(s.peer0);
+        }
+    }
+    ok = ok && table_core_len(in c) == m.count && m.count < 500;
+    let (compacted, moved) = compact(inout c, inout m);
+    ok = ok && compacted && moved > 0;
+    let held = m.count;
+    for i in 0..500 {
+        if is_live(in m, i) {
+            ok = ok && i < held;
+        }
+    }
+    for j in 0..keys.len() {
+        let low = get64(in keys.as_slice(), j);
+        for i in 0..held {
+            if model_key(in m, i).w0 == low {
+                let s = state_at(in c, i, get64(in m.generation.as_slice(), i));
+                ok = ok && s.peer0 == get64(in flights.as_slice(), j);
+            }
+        }
+    }
+    ok = ok && lookups_agree(in c, in m, 8, 41);
+    // The next insert takes the lowest free slot, and there is nothing left to move.
+    let next = match table_core_insert(
+        inout c,
+        hash_of(key1(U64_MAX)),
+        key1(U64_MAX),
+        fresh_state(1, 0),
+    ) {
+        Result::Ok((index, generation)) => {
+            model_add(inout m, index, generation, key1(U64_MAX));
+            index == held
+        },
+        Result::Err(_) => false,
+    };
+    let (again, none) = compact(inout c, inout m);
+    ok && next && again && none == 0
+}
+
+fn rekey(inout c: TableCore, index: u64, from: CidKey, to: CidKey) -> Option[CoreFault] {
+    table_core_rekey(inout c, index, hash_of(to), to, hash_of(from))
+}
+
+fn rekeys() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(64, 8);
+    let mut m = model_new(64);
+    let s = fresh_state(12000, 77);
+    let mut ok = insert_both(inout c, inout m, key1(1), s)
+        && insert_both(inout c, inout m, key1(2), s);
+    let h = model_find(in m, key1(1));
+    let other = model_find(in m, key1(2));
+    let generation = get64(in m.generation.as_slice(), h);
+    let other_generation = get64(in m.generation.as_slice(), other);
+    let moved = match rekey(inout c, h, key1(1), key1(100)) {
+        Option::None => true,
+        Option::Some(_) => false,
+    };
+    ok = ok
+        && moved
+        && missing(table_core_lookup(in c, hash_of(key1(1)), key1(1)))
+        && found(table_core_lookup(in c, hash_of(key1(100)), key1(100)), h, generation)
+        && found(table_core_lookup_scan(in c, key1(100), true), h, generation)
+        && found(table_core_lookup(in c, hash_of(key1(2)), key1(2)), other, other_generation)
+        && state_at(in c, h, generation).idle_deadline_ns == 77
+        && table_core_len(in c) == 2;
+    // A CID another slot routes is refused and nothing changes.
+    let duplicate = match rekey(inout c, h, key1(100), key1(2)) {
+        Option::Some(CoreFault::DuplicateCid) => true,
+        _ => false,
+    };
+    ok = ok
+        && duplicate
+        && found(table_core_lookup(in c, hash_of(key1(100)), key1(100)), h, generation);
+    let removed = match table_core_remove(inout c, h, generation, hash_of(key1(100))) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    model_drop(inout m, h);
+    ok
+        && removed
+        && missing(table_core_lookup(in c, hash_of(key1(100)), key1(100)))
+        && insert_both(inout c, inout m, key1(1), s)
+}
+
+fn config_code(capacity: u64, cid_len: u64) -> u64 {
+    handle Fail[CoreFault] in {
+        let _c = table_core_new(capacity, cid_len);
+        0
+    } with {
+        return v => v,
+        raise(e, k) => match e {
+            CoreFault::ZeroCapacity => 1,
+            CoreFault::CapacityTooLarge(_) => 2,
+            CoreFault::CidLength(_) => 3,
+            _ => 4,
+        },
+    }
+}
+
+fn refused_pn(fault: CoreFault, pn: u64) -> bool {
+    match fault {
+        CoreFault::PacketNumberRange(at) => at == pn,
+        _ => false,
+    }
+}
+
+fn input_checks() -> bool eff [Fail[CoreFault]] {
+    let configs = config_code(0, 8) == 1
+        && config_code(MAX_CAPACITY +% 1, 8) == 2
+        && config_code(16, 0) == 3
+        && config_code(16, 21) == 3
+        && config_code(16, 20) == 0;
+    let mut c = table_core_new(16, 8);
+    let mut s = fresh_state(1, 0);
+    s.rx_p1 = PN_LIMIT +% 1;
+    let large = match table_core_insert(inout c, hash_of(key1(1)), key1(1), s) {
+        Result::Err(e) => refused_pn(e, PN_LIMIT),
+        Result::Ok(_) => false,
+    };
+    s.rx_p1 = 0;
+    let (h, generation) = match table_core_insert(inout c, hash_of(key1(1)), key1(1), s) {
+        Result::Ok((i, g)) => (i, g),
+        Result::Err(_) => (NO_INDEX, 0),
+    };
+    s.next_tx_pn = PN_LIMIT +% 1;
+    let beyond = match table_core_set(inout c, h, generation, s) {
+        Option::Some(e) => refused_pn(e, PN_LIMIT +% 1),
+        Option::None => false,
+    };
+    s.next_tx_pn = PN_LIMIT;
+    let at_limit = match table_core_set(inout c, h, generation, s) {
+        Option::None => true,
+        Option::Some(_) => false,
+    };
+    let stale = match table_core_set(inout c, h, generation +% 1, s) {
+        Option::Some(CoreFault::Stale) => true,
+        _ => false,
+    };
+    configs
+        && large
+        && beyond
+        && at_limit
+        && stale
+        && state_at(in c, h, generation).next_tx_pn == PN_LIMIT
+}
+
+fn million_key(i: u64, seed: u64) -> CidKey {
+    key1((i ^ seed) *% CID_MIX)
+}
+
+// A table of 2^20 connections stays within its bound, and the index agrees with the tile scan.
+fn one_million() -> bool eff [Fail[CoreFault]] {
+    let mut c = table_core_new(MILLION, 8);
+    let mut ok = table_core_memory_bytes(in c) <= MILLION_BOUND_BYTES;
+    let mut rng = seeded(2026);
+    let seed = draw(inout rng);
+    let s = fresh_state(1, 0);
+    for i in 0..MILLION {
+        let key = million_key(i, seed);
+        match table_core_insert(inout c, hash_of(key), key, s) {
+            Result::Ok(_) => (),
+            Result::Err(_) => {
+                ok = false;
+            },
+        }
+    }
+    ok = ok && table_core_len(in c) == MILLION && table_core_index_max_probe(in c) > 0;
+    for _ in 0..MILLION_LOOKUPS {
+        let i = below(inout rng, MILLION);
+        let key = million_key(i, seed);
+        let absent = million_key(i +% MILLION, seed);
+        let held = match table_core_lookup(in c, hash_of(key), key) {
+            Option::Some((index, generation)) =>
+                match table_core_local_cid(in c, index, generation)
+            {
+                Option::Some(k) => same_key(k, key),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        ok = ok && held && missing(table_core_lookup(in c, hash_of(absent), absent));
+    }
+    for _ in 0..SCAN_CHECKS {
+        let key = million_key(below(inout rng, MILLION), seed);
+        ok = ok && match table_core_lookup(in c, hash_of(key), key) {
+            Option::Some((index, generation)) =>
+                found(table_core_lookup_scan(in c, key, true), index, generation),
+            Option::None => false,
+        };
+    }
+    ok
+}
+
+fn checks() -> u64 eff [Fail[CoreFault]] {
+    if !lookups() {
+        1
+    } else if !generation_reuse() {
+        2
+    } else if !batches() {
+        3
+    } else if !batch_examples() {
+        4
+    } else if !idle_scans() {
+        5
+    } else if !compaction() {
+        6
+    } else if !rekeys() {
+        7
+    } else if !input_checks() {
+        8
+    } else if !one_million() {
+        9
+    } else {
+        0
+    }
+}
+
+// The exit status is the number of the first check that fails, or 0.
+pub fn main() -> u64 {
+    handle Fail[CoreFault] in {
+        checks()
+    } with {
+        return v => v,
+        raise(e, k) => 10,
+    }
+}

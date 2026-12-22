@@ -1,0 +1,365 @@
+// The lane kernels against the same operation written out here, in their vector and scalar forms,
+// and the Toeplitz hash against the Microsoft "Verifying the RSS Hash Calculation" vectors and the
+// bit-serial reference.
+
+const ROUNDS: u64 = 20000;
+const KEY_ROUNDS: u64 = 50;
+const TEST_LANES: u64 = 16;
+const INPUT_LIMIT: u64 = 36;
+const OP_MAX: u64 = 0;
+const OP_ADD: u64 = 1;
+const OP_SUB: u64 = 2;
+const LOW_HALF: u64 = 4294967295;
+
+fn draw(inout state: ChunkSeq[u64]) -> u64 {
+    let seed = get64(in state.as_slice(), 0) +% SPLITMIX_GAMMA;
+    state.try_set(0, seed);
+    splitmix_mix(seed)
+}
+
+fn rem(a: u64, b: u64) -> u64 {
+    if b != 0 { a -% (a / b) *% b } else { 0 }
+}
+
+fn below(inout state: ChunkSeq[u64], n: u64) -> u64 {
+    rem(draw(inout state), n)
+}
+
+fn edge(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        1
+    } else if i == 2 {
+        LOW_HALF
+    } else if i == 3 {
+        LOW_HALF +% 1
+    } else if i == 4 {
+        9223372036854775807
+    } else if i == 5 {
+        9223372036854775808
+    } else if i == 6 {
+        U64_MAX -% 1
+    } else {
+        U64_MAX
+    }
+}
+
+fn lane(inout rng: ChunkSeq[u64]) -> u64 {
+    if below(inout rng, 3) == 0 {
+        edge(below(inout rng, 8))
+    } else {
+        let wide = draw(inout rng);
+        wrapping_shr_u64(wide, wrapping_u32(below(inout rng, 64)))
+    }
+}
+
+fn expected_lane(op: u64, x: u64, y: u64) -> u64 {
+    if op == OP_MAX {
+        max64(x, y)
+    } else if op == OP_ADD {
+        x +% y
+    } else {
+        x -% y
+    }
+}
+
+fn op_agrees(in a: ChunkSeq[u64], in b: ChunkSeq[u64], op: u64, vector: bool) -> bool {
+    let mut acc = zeros64(TEST_LANES);
+    for i in 0..TEST_LANES {
+        acc.try_set(i, get64(in a.as_slice(), i));
+    }
+    kernel_lanes_op(inout acc[0..TEST_LANES], in b[0..TEST_LANES], op, vector);
+    let mut ok = true;
+    for i in 0..TEST_LANES {
+        let want = expected_lane(op, get64(in a.as_slice(), i), get64(in b.as_slice(), i));
+        ok = ok && get64(in acc.as_slice(), i) == want;
+    }
+    ok
+}
+
+fn words_agree(inout rng: ChunkSeq[u64], in a: ChunkSeq[u64]) -> bool {
+    let mut w = zeros32(TEST_LANES);
+    for i in 0..TEST_LANES {
+        let v = if below(inout rng, 3) == 0 {
+            7
+        } else {
+            get64(in a.as_slice(), i) & LOW_HALF | i & 1
+        };
+        w.try_set(i, wrapping_u32(v));
+    }
+    let mut ok = true;
+    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    keys.push(7);
+    keys.push(get32(in w.as_slice(), 3));
+    keys.push(LOW_HALF);
+    keys.push(0);
+    for k in 0..keys.len() {
+        let key = get64(in keys.as_slice(), k);
+        let mut want: u64 = 0;
+        for i in 0..TEST_LANES {
+            if get32(in w.as_slice(), i) == key {
+                want = want | bit(i);
+            }
+        }
+        let scalar = kernel_eq_mask_u32(in w[0..TEST_LANES], wrapping_u32(key), false);
+        let vector = kernel_eq_mask_u32(in w[0..TEST_LANES], wrapping_u32(key), true);
+        ok = ok && scalar == want && vector == want;
+    }
+    ok
+}
+
+fn kernels_agree() -> bool {
+    let mut state = zeros64(1);
+    state.try_set(0, 1);
+    let mut a = zeros64(TEST_LANES);
+    let mut b = zeros64(TEST_LANES);
+    let mut ok = true;
+    for round in 0..ROUNDS {
+        for i in 0..TEST_LANES {
+            let x = lane(inout state);
+            a.try_set(i, x);
+            b.try_set(i, lane(inout state));
+        }
+        // Force equal lanes and lanes with equal high halves.
+        for i in 0..TEST_LANES {
+            let x = get64(in a.as_slice(), i);
+            if below(inout state, 4) == 0 {
+                b.try_set(i, x);
+            } else if below(inout state, 4) == 0 {
+                let low = draw(inout state) & LOW_HALF;
+                b.try_set(i, x & ~LOW_HALF | low);
+            }
+        }
+        let mut greater: u64 = 0;
+        for i in 0..TEST_LANES {
+            if get64(in a.as_slice(), i) > get64(in b.as_slice(), i) {
+                greater = greater | bit(i);
+            }
+        }
+        ok = ok && kernel_gt_mask_u64(in a[0..TEST_LANES], in b[0..TEST_LANES], false) == greater;
+        ok = ok && kernel_gt_mask_u64(in a[0..TEST_LANES], in b[0..TEST_LANES], true) == greater;
+        ok = ok && op_agrees(in a, in b, OP_MAX, false) && op_agrees(in a, in b, OP_MAX, true);
+        ok = ok && op_agrees(in a, in b, OP_ADD, false) && op_agrees(in a, in b, OP_ADD, true);
+        ok = ok && op_agrees(in a, in b, OP_SUB, false) && op_agrees(in a, in b, OP_SUB, true);
+        ok = ok && words_agree(inout state, in a);
+    }
+    ok
+}
+
+fn push_be(inout buf: ChunkSeq[u8], value: u64, bytes: u64) {
+    for i in 0..bytes {
+        let shift = (bytes -% 1 -% i) *% 8;
+        buf.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(shift)) & 255));
+    }
+}
+
+// The 40 bytes of the Microsoft verification key, as five big-endian words.
+fn microsoft_key() -> ChunkSeq[u8] {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_be(inout key, 0x6d5a56da255b0ec2, 8);
+    push_be(inout key, 0x4167253d43a38fb0, 8);
+    push_be(inout key, 0xd0ca2bcbae7b30b4, 8);
+    push_be(inout key, 0x77cb2da38030f20c, 8);
+    push_be(inout key, 0x6a42b73bbeac01fa, 8);
+    key
+}
+
+fn table_hash(in t: ToeplitzCore, in input: Slice[u8]) -> u64 {
+    handle Fail[u64] in {
+        widen_u64(toeplitz_core_hash(in t, in input))
+    } with {
+        return v => v,
+        raise(n, k) => U64_MAX,
+    }
+}
+
+fn reference_hash(in key: Slice[u8], in input: Slice[u8]) -> u64 {
+    handle Fail[u64] in {
+        widen_u64(toeplitz_reference_hash(in key, in input))
+    } with {
+        return v => v,
+        raise(n, k) => U64_MAX,
+    }
+}
+
+// One vector: the hash of the addresses alone, then with the ports.
+fn vector_holds(
+    in t: ToeplitzCore,
+    in key: Slice[u8],
+    inout input: ChunkSeq[u8],
+    ports: u64,
+    address_only: u64,
+    with_ports: u64,
+) -> bool {
+    let n = input.len();
+    let first = table_hash(in t, in input[0..n]) == address_only
+        && reference_hash(in key, in input[0..n]) == address_only;
+    push_be(inout input, ports, 4);
+    let m = input.len();
+    first
+        && table_hash(in t, in input[0..m]) == with_ports
+        && reference_hash(in key, in input[0..m]) == with_ports
+}
+
+fn v4(
+    in t: ToeplitzCore,
+    in key: Slice[u8],
+    src: u64,
+    sport: u64,
+    dst: u64,
+    dport: u64,
+    address_only: u64,
+    with_ports: u64,
+) -> bool {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_be(inout input, src, 4);
+    push_be(inout input, dst, 4);
+    vector_holds(in t, in key, inout input, sport *% 65536 +% dport, address_only, with_ports)
+}
+
+// An IPv6 address is two words, high first.
+fn v6(
+    in t: ToeplitzCore,
+    in key: Slice[u8],
+    src: (u64, u64),
+    sport: u64,
+    dst: (u64, u64),
+    dport: u64,
+    address_only: u64,
+    with_ports: u64,
+) -> bool {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let (src_high, src_low) = src;
+    let (dst_high, dst_low) = dst;
+    push_be(inout input, src_high, 8);
+    push_be(inout input, src_low, 8);
+    push_be(inout input, dst_high, 8);
+    push_be(inout input, dst_low, 8);
+    vector_holds(in t, in key, inout input, sport *% 65536 +% dport, address_only, with_ports)
+}
+
+fn microsoft_vectors() -> bool {
+    let key = microsoft_key();
+    let length = key.len();
+    let t = toeplitz_core_new(in key[0..length]);
+    // Source and destination are IPv4 addresses as 32-bit words.
+    let a = v4(in t, in key[0..length], 0x420995bb, 2794, 0xa18e6450, 1766, 0x323e8fc2, 0x51ccc178);
+    let b = v4(
+        in t,
+        in key[0..length],
+        0xc75c6f02,
+        14230,
+        0x41458c53,
+        4739,
+        0xd718262a,
+        0xc626b0ea,
+    );
+    let c = v4(
+        in t,
+        in key[0..length],
+        0x1813c65f,
+        12898,
+        0x0c16cfb8,
+        38024,
+        0xd2d0a5de,
+        0x5c2b394a,
+    );
+    let d = v4(
+        in t,
+        in key[0..length],
+        0x261bcd1e,
+        48228,
+        0xd18ea306,
+        2217,
+        0x82989176,
+        0xafc7327f,
+    );
+    let e = v4(
+        in t,
+        in key[0..length],
+        0x9927a3bf,
+        44251,
+        0xcabc7f02,
+        1303,
+        0x5d1809c5,
+        0x10e828a2,
+    );
+    let f = v6(
+        in t,
+        in key[0..length],
+        (0x3ffe250102001fff, 7),
+        2794,
+        (0x3ffe250102000003, 1),
+        1766,
+        0x2cc18cd5,
+        0x40207d3d,
+    );
+    let g = v6(
+        in t,
+        in key[0..length],
+        (0x3ffe050100080000, 0x026097fffe40efab),
+        14230,
+        (0xff02000000000000, 1),
+        4739,
+        0x0f0c461c,
+        0xdde51bbf,
+    );
+    let h = v6(
+        in t,
+        in key[0..length],
+        (0x3ffe190045450003, 0x0200f8fffe2167cf),
+        44251,
+        (0xfe80000000000000, 0x0200f8fffe2167cf),
+        38024,
+        0x4b61e985,
+        0x02d1feef,
+    );
+    a && b && c && d && e && f && g && h
+}
+
+fn table_matches_reference() -> bool {
+    let mut state = zeros64(1);
+    state.try_set(0, 7);
+    let mut ok = true;
+    for round in 0..KEY_ROUNDS {
+        let mut key = filled8(40, 0);
+        for i in 0..40 {
+            key.try_set(i, wrapping_u8(draw(inout state) & 255));
+        }
+        let t = toeplitz_core_new(in key[0..40]);
+        for len in 0..(INPUT_LIMIT +% 1) {
+            let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for i in 0..len {
+                input.push(wrapping_u8(draw(inout state) & 255));
+            }
+            let want = reference_hash(in key[0..40], in input[0..len]);
+            ok = ok && want != U64_MAX && table_hash(in t, in input[0..len]) == want;
+        }
+    }
+    ok
+}
+
+fn long_inputs_refused() -> bool {
+    let key = microsoft_key();
+    let length = key.len();
+    let t = toeplitz_core_new(in key[0..length]);
+    let input = filled8(INPUT_LIMIT +% 1, 0);
+    let n = input.len();
+    table_hash(in t, in input[0..n]) == U64_MAX
+        && reference_hash(in key[0..length], in input[0..n]) == U64_MAX
+}
+
+pub fn main() -> u64 {
+    if !kernels_agree() {
+        1
+    } else if !microsoft_vectors() {
+        2
+    } else if !table_matches_reference() {
+        3
+    } else if !long_inputs_refused() {
+        4
+    } else {
+        0
+    }
+}

@@ -64,6 +64,6 @@ impl Clock for VirtualClock {
     }
 }
 
-// The checks forward to the Vesper package in vesper/src/.
+// The checks forward to the Vesper package in packages/vesper-warp-wheel/src/.
 #[path = "port/clock.rs"]
 mod imp;

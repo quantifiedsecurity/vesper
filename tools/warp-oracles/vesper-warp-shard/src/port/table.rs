@@ -1,5 +1,5 @@
 //! The Vesper build of [`ConnTable`]: the tiles, the CID index and every
-//! table operation run in `vesper/src/table*.ves` (`TableCore`). This
+//! table operation run in `packages/vesper-warp-shard/src/table*.ves` (`TableCore`). This
 //! wrapper hashes CIDs with the caller's `BuildHasher`, keeps the kernel
 //! path and converts between the crate's types and words.
 

@@ -1,5 +1,5 @@
 //! The types of the export ABI (`--rust-types crate::port::types`), the
-//! Rust mirrors of `vesper/src/types.ves`.
+//! Rust mirrors of `packages/vesper-warp-shard/src/types.ves`.
 
 /// A local CID as five little-endian 32-bit words, zero padded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

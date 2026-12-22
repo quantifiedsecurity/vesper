@@ -1,0 +1,439 @@
+// Two clones of one sealed snapshot: neither serves a guest before it is
+// reseeded, each reads its own generation block, pages are served in place from
+// the snapshot, and a write stays in the clone that made it.
+use @vesper/aether-fork::{
+    CloneEntropy,
+    ForkAuthority,
+    ReseededVaultEpoch,
+    RootKey,
+    SnapshotImage,
+    Sealer,
+    SnapshotRefusal,
+    SnapshotResumeTicket,
+    fork_authority,
+    quiesce_and_snapshot,
+    quiesced_memory,
+    root_key,
+    supplied_clone_entropy,
+};
+use @vesper/aether-kvm::{FaultPhase, MinorBatch, PAGE, UffdStats, serve_minor};
+use @vesper/aether-lazy::{
+    FaultProcess,
+    FaultServer,
+    finish_fault_server,
+    join_fault_server,
+    server_record,
+};
+use @vesper/aether-mapped::{
+    MappedClone,
+    MappedForkError,
+    MappedForked,
+    MappedReseedRefusal,
+    SealedSnapshot,
+    fork_mapped,
+    release_mapped_clone,
+    release_snapshot,
+    reseed_mapped,
+    seal_snapshot,
+};
+
+const PAGES: u64 = 4;
+const GENID_PAGE: u64 = 1;
+const GENID_OFFSET: u64 = 64;
+const KHZ: u32 = 2000000;
+const DEVICES: u32 = 2;
+const FIRST_BYTE: u8 = 0xa1;
+const THIRD_BYTE: u8 = 0xc3;
+const FIRST_WORD: u64 = 0xa1a1a1a1a1a1a1a1;
+const THIRD_WORD: u64 = 0xc3c3c3c3c3c3c3c3;
+const WRITTEN: u64 = 0x5a5a5a5a5a5a5a5a;
+const WORD_BYTES: u64 = 8;
+const KEY_BYTES: u64 = 32;
+const BATCH: u64 = 2;
+const BUDGET: u64 = 16;
+const WATCHDOG_SECONDS: u32 = 30;
+// The pages of one 2 MiB huge page.
+const HUGE_PAGES: u64 = 512;
+
+fn key_bytes(byte: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(KEY_BYTES, byte);
+    bytes
+}
+
+fn read_at(address: u64) -> u64 eff [Ffi[Guest]] {
+    let mut value: u64 = 0;
+    let _ = Guest::read_word(inout value, address, WORD_BYTES);
+    value
+}
+
+// The generation block the clone's mapping holds.
+fn block_is(in clone: MappedClone) -> bool eff [Ffi[Guest]] {
+    let at = clone.base() +% GENID_PAGE *% PAGE +% GENID_OFFSET;
+    let generation = clone.generation();
+    read_at(at) == generation.lo
+        && read_at(at +% WORD_BYTES) == generation.hi
+        && read_at(at +% 2 *% WORD_BYTES) == (widen_u64(KHZ) | (widen_u64(DEVICES) << 32))
+}
+
+fn serve(sink server: FaultServer) eff [Ffi[KvmHost], Ffi[LazySys]] {
+    let mut order = ChunkSeq::new[u64]();
+    order.resize(BATCH, 0);
+    let mut phase = FaultPhase::Waiting;
+    let mut served: u64 = 0;
+    let mut raced: u64 = 0;
+    let mut clean = false;
+    loop {
+        match serve_minor(server.session, phase, served, inout order.as_slice_mut()) {
+            MinorBatch::MorePages(next, repeats) => {
+                for at in 0..BATCH {
+                    server_record(in server, order.try_get(at).unwrap_or(0));
+                }
+                served = served +% BATCH;
+                raced = raced +% repeats;
+                phase = next;
+            }
+            MinorBatch::EndSession(count, repeats) => {
+                for at in 0..count {
+                    server_record(in server, order.try_get(at).unwrap_or(0));
+                }
+                served = served +% count;
+                raced = raced +% repeats;
+                clean = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let stats = UffdStats {
+        faults: served,
+        copied: 0,
+        zeroed: 0,
+        raced,
+        continued: served -% raced,
+        prefetched: 0,
+    };
+    finish_fault_server(sink server, stats, clean);
+}
+
+// Reads pages 0, 2 and 3 of a reseeded clone as its guest. Page 1 holds the
+// generation block and is mapped by the reseed, so it faults no more.
+fn guest_reads(in clone: MappedClone) -> bool eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Guest]] {
+    match clone.fork_server(BUDGET) {
+        Result::Ok(process) => match process {
+            FaultProcess::FaultServing(server) => {
+                serve(sink server);
+                false
+            }
+            FaultProcess::FaultForkRefused(_) => false,
+            FaultProcess::FaultTouching(supervision) => {
+                let base = clone.base();
+                let right = read_at(base +% 2 *% PAGE) == THIRD_WORD
+                    && read_at(base) == FIRST_WORD
+                    && read_at(base +% 3 *% PAGE) == 0
+                    && block_is(in clone);
+                let reported = match join_fault_server(sink supervision) {
+                    Result::Ok(report) => {
+                        report.stats.faults == 3
+                            && report.stats.continued == 3
+                            && report.order.len() == 3
+                            && report.order.try_get(0) == Option::Some(2)
+                            && report.order.try_get(1) == Option::Some(0)
+                            && report.order.try_get(2) == Option::Some(3)
+                    }
+                    Result::Err(_) => false,
+                };
+                right && reported
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn not_reseeded(in clone: MappedClone) -> bool eff [Ffi[KvmHost], Ffi[LazySys]] {
+    match clone.fork_server(BUDGET) {
+        Result::Err(MappedForkError::NotReseeded) => !clone.is_reseeded(),
+        _ => false,
+    }
+}
+
+fn entropy() -> Option[CloneEntropy] {
+    let bytes = key_bytes(9);
+    supplied_clone_entropy(in bytes.as_slice())
+}
+
+fn retire(sink epoch: ReseededVaultEpoch) {
+    let ReseededVaultEpoch { fresh_sealer, fork_epoch_id: _, entropy: _ } = epoch;
+    fresh_sealer.retire();
+}
+
+// Reseeds `clone` with its ticket, which is used up either way.
+fn reseed(
+    sink ticket: SnapshotResumeTicket,
+    in root: RootKey,
+    inout clone: MappedClone,
+    in snapshot: SealedSnapshot,
+) -> bool eff [Ffi[KvmHost], Ffi[MappedSys]] {
+    match entropy() {
+        Option::Some(entropy) =>
+            match reseed_mapped(sink ticket, in root, inout clone, in snapshot, sink entropy)
+        {
+            Result::Ok(epoch) => {
+                retire(sink epoch);
+                true
+            }
+            Result::Err(refusal) => {
+                let MappedReseedRefusal { error: _, ticket } = refusal;
+                ticket.abandon();
+                false
+            }
+        },
+        Option::None => {
+            ticket.abandon();
+            false
+        }
+    }
+}
+
+// Offers `clone` the ticket of another: it is refused and comes back to
+// reseed `other`, its own clone.
+fn refuses_another_ticket(
+    sink ticket: SnapshotResumeTicket,
+    in root: RootKey,
+    inout clone: MappedClone,
+    inout other: MappedClone,
+    in snapshot: SealedSnapshot,
+) -> bool eff [Ffi[KvmHost], Ffi[MappedSys]] {
+    match entropy() {
+        Option::Some(entropy) =>
+            match reseed_mapped(sink ticket, in root, inout clone, in snapshot, sink entropy)
+        {
+            Result::Ok(epoch) => {
+                retire(sink epoch);
+                false
+            }
+            Result::Err(refusal) => {
+                let MappedReseedRefusal { error: _, ticket } = refusal;
+                let untouched = !clone.is_reseeded();
+                let seeded = reseed(sink ticket, in root, inout other, in snapshot);
+                untouched && seeded
+            }
+        },
+        Option::None => {
+            ticket.abandon();
+            false
+        }
+    }
+}
+
+// The checks on two reseeded clones, as the exit status of the first that
+// fails.
+fn reseeded_clones(inout one: MappedClone, inout two: MappedClone) -> u64
+    eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Guest]] {
+    if !one.is_reseeded() || !block_is(in one) || !block_is(in two) {
+        return 11;
+    }
+    if one.generation() == two.generation() || one.fork_epoch_id() == two.fork_epoch_id() {
+        return 12;
+    }
+    if !guest_reads(in one) {
+        return 13;
+    }
+    // A write stays in its clone: the other maps the snapshot's page.
+    let written = WRITTEN;
+    let _ = Guest::write_word(one.base(), in written, WORD_BYTES);
+    let mut first_page = ChunkSeq::new[u64]();
+    first_page.push(0);
+    match two.prefetch(in first_page.as_slice()) {
+        Result::Ok(_) => {}
+        Result::Err(_) => return 14,
+    }
+    if read_at(one.base()) != WRITTEN || read_at(two.base()) != FIRST_WORD {
+        return 15;
+    }
+    0
+}
+
+// Two clones of `snapshot`, as the exit status of the first check that fails.
+fn clones(in snapshot: SealedSnapshot, inout authority: ForkAuthority, in root: RootKey) -> u64
+    eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys], Ffi[Guest]] {
+    match fork_mapped(in snapshot, inout authority) {
+        Result::Ok(first) => {
+            let MappedForked { clone: one, ticket: first_ticket } = first;
+            let mut one = one;
+            match fork_mapped(in snapshot, inout authority) {
+                Result::Ok(second) => {
+                    let MappedForked { clone: two, ticket: second_ticket } = second;
+                    let mut two = two;
+                    let held = not_reseeded(in one) && one.page_count() == PAGES;
+                    let refused = refuses_another_ticket(
+                        sink second_ticket,
+                        in root,
+                        inout one,
+                        inout two,
+                        in snapshot,
+                    );
+                    let seeded = reseed(sink first_ticket, in root, inout one, in snapshot);
+                    let status = if !held {
+                        5
+                    } else if !refused {
+                        7
+                    } else if !seeded {
+                        9
+                    } else {
+                        reseeded_clones(inout one, inout two)
+                    };
+                    let released = release_mapped_clone(sink one);
+                    if release_mapped_clone(sink two) && released {
+                        status
+                    } else {
+                        16
+                    }
+                }
+                Result::Err(_) => {
+                    first_ticket.abandon();
+                    let _ = release_mapped_clone(sink one);
+                    4
+                }
+            }
+        }
+        // A kernel without minor faults on shmem.
+        Result::Err(MappedForkError::MappedRegion(_)) => 0,
+        Result::Err(_) => 3,
+    }
+}
+
+fn image(sink sealer: Sealer) -> Option[SnapshotImage] {
+    let mut memory = quiesced_memory(GENID_PAGE, GENID_OFFSET, KHZ, DEVICES);
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE, FIRST_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    memory.push_zero_page();
+    let _ = page.try_fill(0, PAGE, THIRD_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    memory.push_zero_page();
+    match quiesce_and_snapshot(sink sealer, sink memory) {
+        Result::Ok(image) => Option::Some(image),
+        Result::Err(refusal) => {
+            let SnapshotRefusal { error: _, sealer } = refusal;
+            sealer.retire();
+            Option::None
+        }
+    }
+}
+
+// A snapshot of one huge page, which a memfd takes only through a mapping.
+fn huge_image(sink sealer: Sealer) -> Option[SnapshotImage] {
+    let mut memory = quiesced_memory(GENID_PAGE, GENID_OFFSET, KHZ, DEVICES);
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE, FIRST_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    memory.push_zero_page();
+    let _ = page.try_fill(0, PAGE, THIRD_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    for _ in 3..HUGE_PAGES {
+        memory.push_zero_page();
+    }
+    match quiesce_and_snapshot(sink sealer, sink memory) {
+        Result::Ok(image) => Option::Some(image),
+        Result::Err(refusal) => {
+            let SnapshotRefusal { error: _, sealer } = refusal;
+            sealer.retire();
+            Option::None
+        }
+    }
+}
+
+// A clone of a huge snapshot reads its pages and its own generation block.
+fn huge_clone(in snapshot: SealedSnapshot, inout authority: ForkAuthority, in root: RootKey) -> u64
+    eff [Ffi[KvmHost], Ffi[MappedSys], Ffi[Guest]] {
+    let forked = match fork_mapped(in snapshot, inout authority) {
+        Result::Ok(forked) => forked,
+        Result::Err(_) => return 21,
+    };
+    let MappedForked { clone: taken, ticket } = forked;
+    let mut clone = taken;
+    let mut wanted = ChunkSeq::new[u64]();
+    wanted.push(0);
+    let status = if !reseed(sink ticket, in root, inout clone, in snapshot) {
+        22
+    } else {
+        match clone.prefetch(in wanted.as_slice()) {
+            Result::Ok(_) =>
+                if read_at(clone.base()) == FIRST_WORD
+                    && read_at(clone.base() +% 2 *% PAGE) == THIRD_WORD
+                    && block_is(in clone)
+            {
+                0
+            } else {
+                23
+            },
+            Result::Err(_) => 24,
+        }
+    };
+    if release_mapped_clone(sink clone) {
+        status
+    } else {
+        25
+    }
+}
+
+// Passes on a host with no huge pages free, where the snapshot is on 4 KiB
+// pages.
+fn huge(inout authority: ForkAuthority, in root: RootKey) -> u64
+    eff [Ffi[KvmHost], Ffi[MappedSys], Ffi[Guest]] {
+    let sealer = match authority.boot_sealer(in root) {
+        Result::Ok(sealer) => sealer,
+        Result::Err(_) => return 17,
+    };
+    let frozen = match huge_image(sink sealer) {
+        Option::Some(frozen) => frozen,
+        Option::None => return 18,
+    };
+    let snapshot = match seal_snapshot(sink frozen, true) {
+        Result::Ok(snapshot) => snapshot,
+        Result::Err(_) => return 19,
+    };
+    let status = if snapshot.is_huge() {
+        huge_clone(in snapshot, inout authority, in root)
+    } else {
+        0
+    };
+    release_snapshot(sink snapshot);
+    status
+}
+
+fn run(in root: RootKey) -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys], Ffi[Guest]] {
+    let mut authority = fork_authority(0xfeed);
+    let sealer = match authority.boot_sealer(in root) {
+        Result::Ok(sealer) => sealer,
+        Result::Err(_) => return 1,
+    };
+    let frozen = match image(sink sealer) {
+        Option::Some(frozen) => frozen,
+        Option::None => return 2,
+    };
+    let snapshot = match seal_snapshot(sink frozen, false) {
+        Result::Ok(snapshot) => snapshot,
+        Result::Err(_) => return 2,
+    };
+    let status = clones(in snapshot, inout authority, in root);
+    release_snapshot(sink snapshot);
+    if status != 0 {
+        return status;
+    }
+    huge(inout authority, in root)
+}
+
+pub fn main() -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys], Ffi[Guest]] {
+    let _ = Guest::alarm(WATCHDOG_SECONDS);
+    let root_bytes = key_bytes(7);
+    match root_key(in root_bytes.as_slice()) {
+        Option::Some(root) => {
+            let status = run(in root);
+            root.retire();
+            status
+        }
+        Option::None => 1,
+    }
+}

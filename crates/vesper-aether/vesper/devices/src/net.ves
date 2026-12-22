@@ -1,0 +1,508 @@
+// The virtio-net device: the frames waiting for the guest and from it, and the
+// queue loops over the network rules.
+use @vesper/aether-net::{
+    NET_CONFIG_BYTES,
+    NET_HDR_BYTES,
+    NET_MAX_MTU,
+    NET_MAX_PAIRS,
+    NET_MIN_MTU,
+    NET_Q_CTRL,
+    NET_Q_RX,
+    NET_Q_TX,
+    NET_QUEUE_SIZE,
+    NET_RX_NO_HEADER,
+    NET_RX_ONE,
+    NET_RX_SMALL,
+    NET_TX_ACCEPT,
+    NetState,
+    NetStats,
+    net_activate,
+    net_active_pairs,
+    net_config,
+    net_control,
+    net_ctrl_queue,
+    net_device_features,
+    net_inject,
+    net_pair_pending,
+    net_queue,
+    net_reset,
+    net_rx_backlog,
+    net_rx_first,
+    net_rx_merged,
+    net_set_link,
+    net_state_new,
+    net_stats,
+    net_take_config_change,
+    net_tx,
+};
+use @vesper/aether-queue::Chain;
+use @vesper/aether-transport::{DeviceFault, MmioError, QueueIo, VirtioDevice};
+
+const VIRTIO_ID_NET: u32 = 1;
+pub const NET_DEVICE_MAC_BYTES: u64 = 6;
+const NET_DEFAULT_PAIRS: u16 = 1;
+const NET_QUEUES_PER_PAIR: u16 = 2;
+const NET_CTRL_QUEUES: u16 = 1;
+// `num_buffers` is the last field of the header, a little-endian u16.
+const NET_NUM_BUFFERS_OFFSET: u64 = 10;
+const NET_BYTE_BITS: u32 = 8;
+const NET_BYTE_MASK: u64 = 255;
+// `net_queue` and `net_control` answer with a kind or an ack in the low byte
+// and a pair or pair count above it.
+const NET_PAYLOAD_SHIFT: u32 = 8;
+
+// A FIFO of whole frames.
+struct FrameQueue {
+    frames: ChunkSeq[Option[ChunkSeq[u8]]],
+    head: u64,
+}
+
+impl FrameQueue {
+    fn len(in self) -> u64 {
+        self.frames.len() -% self.head
+    }
+
+    fn push(inout self.{frames, head}, sink frame: ChunkSeq[u8]) {
+        // Drop the popped entries once they are half the list, so a queue
+        // that never runs empty holds at most twice its frames.
+        if self.head != 0 && self.head >= self.frames.len() -% self.head {
+            let mut live = ChunkSeq::new[Option[ChunkSeq[u8]]]();
+            loop {
+                match self.pop() {
+                    Option::Some(next) => live.push(Option::Some(next)),
+                    Option::None => break,
+                }
+            }
+            self.frames = live;
+            self.head = 0;
+        }
+        self.frames.push(Option::Some(frame));
+    }
+
+    fn pop(inout self.{frames, head}) -> Option[ChunkSeq[u8]] {
+        let taken = match self.frames.try_get_mut(self.head) {
+            Option::Some(slot) => replace(inout slot, Option::None),
+            Option::None => return Option::None,
+        };
+        self.head = self.head +% 1;
+        taken
+    }
+
+    // The oldest frame's length.
+    fn front_len(inout self) -> Option[u64] {
+        match self.frames.try_get_mut(self.head) {
+            Option::Some(slot) => match slot {
+                Option::Some(frame) => Option::Some(frame.len()),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+fn frame_queue() -> FrameQueue {
+    FrameQueue { frames: ChunkSeq::new[Option[ChunkSeq[u8]]](), head: 0 }
+}
+
+fn frame_queues(pairs: u16) -> ChunkSeq[FrameQueue] {
+    let mut queues = ChunkSeq::new[FrameQueue]();
+    for _pair in 0..widen_u64(pairs) {
+        queues.push(frame_queue());
+    }
+    queues
+}
+
+pub struct NetDevice {
+    mtu: u16,
+    state: NetState,
+    queues: u16,
+    // Host frames waiting for the guest, per receive pair.
+    backlog: ChunkSeq[FrameQueue],
+    // Guest frames waiting for the host.
+    transmitted: FrameQueue,
+    // Buffers reused between chains.
+    request: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+}
+
+// A device with this MAC address and MTU, or none for an MTU out of range.
+pub fn net_device(in mac: Slice[u8], mtu: u16) -> Option[NetDevice] {
+    if mtu < NET_MIN_MTU || mtu > NET_MAX_MTU || mac.len() != NET_DEVICE_MAC_BYTES {
+        return Option::None;
+    }
+    Option::Some(
+        NetDevice {
+            mtu,
+            state: net_state_new(in mac, mtu, NET_DEFAULT_PAIRS),
+            queues: NET_QUEUES_PER_PAIR,
+            backlog: frame_queues(NET_DEFAULT_PAIRS),
+            transmitted: frame_queue(),
+            request: ChunkSeq::new[u8](),
+            response: ChunkSeq::new[u8](),
+        },
+    )
+}
+
+// Offers `pairs` queue pairs (and a control queue above one pair), returning
+// the device to its initial state; false for a count out of range.
+pub fn net_device_set_queue_pairs(
+    inout d.{backlog, mtu, queues, state}: NetDevice,
+    pairs: u16,
+) -> bool {
+    if pairs == 0 || pairs > NET_MAX_PAIRS {
+        return false;
+    }
+    let mut config: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    config.resize(NET_CONFIG_BYTES, 0);
+    let _ = net_config(in d.state, inout config[0..NET_CONFIG_BYTES]);
+    d.state = net_state_new(in config[0..NET_DEVICE_MAC_BYTES], d.mtu, pairs);
+    d.queues = if pairs > NET_DEFAULT_PAIRS {
+        NET_QUEUES_PER_PAIR *% pairs +% NET_CTRL_QUEUES
+    } else {
+        NET_QUEUES_PER_PAIR
+    };
+    d.backlog = frame_queues(pairs);
+    true
+}
+
+pub fn net_device_active_pairs(in d: NetDevice) -> u16 {
+    net_active_pairs(in d.state)
+}
+
+pub fn net_device_ctrl_queue(in d: NetDevice) -> Option[u16] {
+    let queue = net_ctrl_queue(in d.state);
+    if queue > widen_u64(wrapping_u16(queue)) {
+        Option::None
+    } else {
+        Option::Some(wrapping_u16(queue))
+    }
+}
+
+pub fn net_device_stats(in d: NetDevice) -> NetStats {
+    net_stats(in d.state)
+}
+
+// Queues a host frame for receive pair `pair`; false when it is dropped.
+pub fn net_device_inject(
+    inout d.{backlog, state}: NetDevice,
+    pair: u16,
+    in frame: Slice[u8],
+) -> bool {
+    if !net_inject(inout d.state, pair, frame.len()) {
+        return false;
+    }
+    let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](frame.len());
+    kept.extend(in frame);
+    match d.backlog.try_get_mut(widen_u64(pair)) {
+        Option::Some(queue) => queue.push(sink kept),
+        Option::None => {},
+    }
+    true
+}
+
+pub fn net_device_backlog_on(in d: NetDevice, pair: u16) -> u64 {
+    net_pair_pending(in d.state, pair)
+}
+
+pub fn net_device_backlog(in d: NetDevice) -> u64 {
+    net_rx_backlog(in d.state)
+}
+
+// The oldest frame the guest transmitted.
+pub fn net_device_take_tx(inout d.{transmitted}: NetDevice) -> Option[ChunkSeq[u8]] {
+    d.transmitted.pop()
+}
+
+pub fn net_device_set_link(inout d.{state.config_changed, state.link_up}: NetDevice, up: bool) {
+    net_set_link(inout d.state, up);
+}
+
+// The receive header (no offloads) for a frame spread over `chains` buffers,
+// then room for the frame.
+fn header_into(inout response: ChunkSeq[u8], chains: u64) {
+    response.truncate(0);
+    response.resize(NET_HDR_BYTES, 0);
+    response.try_set(NET_NUM_BUFFERS_OFFSET, wrapping_u8(chains & NET_BYTE_MASK));
+    response.try_set(
+        NET_NUM_BUFFERS_OFFSET +% 1,
+        wrapping_u8(wrapping_shr_u64(chains, NET_BYTE_BITS) & NET_BYTE_MASK),
+    );
+}
+
+// Takes the oldest frame of `pair` into `response` behind its header.
+fn take_frame(
+    inout backlog: ChunkSeq[FrameQueue],
+    inout response: ChunkSeq[u8],
+    pair: u16,
+    chains: u64,
+) {
+    header_into(inout response, chains);
+    match backlog.try_get_mut(widen_u64(pair)) {
+        Option::Some(queue) => match queue.pop() {
+            Option::Some(frame) => response.extend(in frame.as_slice()),
+            Option::None => {},
+        },
+        Option::None => {},
+    }
+}
+
+// Gives the chains back, newest first, so that they keep their order.
+fn unpop_all(inout io.{head, pending}: QueueIo, inout chains: ChunkSeq[Option[Chain]]) {
+    loop {
+        match chains.pop() {
+            Option::Some(held) => match held {
+                Option::Some(chain) => io.unpop(sink chain),
+                Option::None => {},
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// One control command: the ack byte. The backlogs of the pairs it turned off
+// are emptied.
+fn control(
+    inout state.{
+        active_pairs,
+        backlog,
+        features,
+        max_pairs,
+        stats.ctrl_err,
+        stats.ctrl_ok,
+        stats.rx_dropped_inactive
+    }: NetState,
+    inout frames: ChunkSeq[FrameQueue],
+    in readable: Slice[u8],
+) -> u8 {
+    let got = net_control(inout state, in readable);
+    let pairs = wrapping_shr_u64(got, NET_PAYLOAD_SHIFT);
+    for position in pairs..frames.len() {
+        match frames.try_get_mut(position) {
+            Option::Some(queue) => queue = frame_queue(),
+            Option::None => {},
+        }
+    }
+    wrapping_u8(got & NET_BYTE_MASK)
+}
+
+impl NetDevice {
+    // Delivers the frames waiting for `pair` into the posted buffers.
+    fn receive(
+        inout self.{
+            backlog,
+            response,
+            state.backlog,
+            state.features,
+            state.stats.rx_dropped_small_buffer,
+            state.stats.rx_frames,
+            state.stats.rx_merged
+        },
+        pair: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        loop {
+            let frame_len = match self.backlog.try_get_mut(widen_u64(pair)) {
+                Option::Some(queue) => match queue.front_len() {
+                    Option::Some(length) => length,
+                    Option::None => break,
+                },
+                Option::None => break,
+            };
+            let need = NET_HDR_BYTES +% frame_len;
+            let first = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            let plan = net_rx_first(
+                inout self.state,
+                pair,
+                frame_len,
+                first.readable_len() == 0,
+                first.writable_len(),
+            );
+            if plan == NET_RX_SMALL {
+                self.response.truncate(0);
+                match io.complete(in table, inout memory, sink first, in self.response.as_slice()) {
+                    Result::Ok(_) => continue,
+                    Result::Err(fault) => return Result::Err(fault),
+                }
+            }
+            if plan == NET_RX_NO_HEADER {
+                io.unpop(sink first);
+                return Result::Err(DeviceFault::DeviceProtocol);
+            }
+            if plan == NET_RX_ONE {
+                take_frame(inout self.backlog, inout self.response, pair, 1);
+                match io.complete(in table, inout memory, sink first, in self.response.as_slice()) {
+                    Result::Ok(_) => continue,
+                    Result::Err(fault) => return Result::Err(fault),
+                }
+            }
+            // Mergeable buffers: gather chains until the frame fits.
+            let mut room = first.writable_len();
+            let mut chains = ChunkSeq::new[Option[Chain]]();
+            chains.push(Option::Some(first));
+            while room < need {
+                match io.pop() {
+                    Option::Some(next) => {
+                        if next.readable_len() == 0 && next.writable_len() > 0 {
+                            room = room +% next.writable_len();
+                            chains.push(Option::Some(next));
+                        } else {
+                            io.unpop(sink next);
+                            unpop_all(inout io, inout chains);
+                            return Result::Err(DeviceFault::DeviceProtocol);
+                        }
+                    },
+                    Option::None => break,
+                }
+            }
+            if room < need {
+                unpop_all(inout io, inout chains);
+                break;
+            }
+            let count = chains.len();
+            take_frame(inout self.backlog, inout self.response, pair, count);
+            let length = self.response.len();
+            let mut at: u64 = 0;
+            for position in 0..count {
+                let held = match chains.try_get_mut(position) {
+                    Option::Some(slot) => replace(inout slot, Option::None),
+                    Option::None => Option::None,
+                };
+                match held {
+                    Option::Some(chain) => {
+                        let writable = chain.writable_len();
+                        let take = if writable < length -% at {
+                            writable
+                        } else {
+                            length -% at
+                        };
+                        match io.complete(
+                            in table,
+                            inout memory,
+                            sink chain,
+                            in self.response[at..at +% take],
+                        ) {
+                            Result::Ok(_) => {},
+                            Result::Err(fault) => return Result::Err(fault),
+                        }
+                        at = at +% take;
+                    },
+                    Option::None => {},
+                }
+            }
+            net_rx_merged(inout self.state, pair, count);
+        }
+        Result::Ok(())
+    }
+}
+
+impl VirtioDevice for NetDevice {
+    fn device_type(in self) -> u32 {
+        VIRTIO_ID_NET
+    }
+
+    fn device_features(in self) -> u64 {
+        net_device_features(in self.state)
+    }
+
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]) {
+        for _queue in 0..widen_u64(self.queues) {
+            sizes.push(NET_QUEUE_SIZE);
+        }
+    }
+
+    fn config_len(in self) -> u64 {
+        NET_CONFIG_BYTES
+    }
+
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]) {
+        let mut config: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        config.resize(NET_CONFIG_BYTES, 0);
+        let _ = net_config(in self.state, inout config[0..NET_CONFIG_BYTES]);
+        let have = config.len();
+        if offset <= have && bytes.len() <= have -% offset {
+            let _ = bytes.try_copy_from(0, in config[offset..offset +% bytes.len()]);
+        }
+    }
+
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError] {
+        Result::Err(MmioError::MmioConfigReadOnly)
+    }
+
+    fn activate(inout self, features: u64) {
+        net_activate(inout self.state, features);
+    }
+
+    fn reset(inout self) {
+        net_reset(inout self.state);
+        for position in 0..self.backlog.len() {
+            match self.backlog.try_get_mut(position) {
+                Option::Some(queue) => queue = frame_queue(),
+                Option::None => {},
+            }
+        }
+    }
+
+    fn take_config_change(inout self) -> bool {
+        net_take_config_change(inout self.state)
+    }
+
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        let answer = net_queue(in self.state, queue);
+        let kind = answer & NET_BYTE_MASK;
+        if kind == NET_Q_RX {
+            let pair = wrapping_u16(wrapping_shr_u64(answer, NET_PAYLOAD_SHIFT));
+            return self.receive(pair, inout io, in table, inout memory);
+        }
+        if kind != NET_Q_CTRL && kind != NET_Q_TX {
+            return Result::Err(DeviceFault::DeviceProtocol);
+        }
+        loop {
+            let chain = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            let writable = chain.writable_len();
+            if kind == NET_Q_CTRL && writable == 0 {
+                io.unpop(sink chain);
+                return Result::Err(DeviceFault::DeviceProtocol);
+            }
+            let readable = chain.readable_len();
+            self.request.resize(readable, 0);
+            let _ = chain.read_readable(0, inout self.request[0..readable]);
+            self.response.truncate(0);
+            if kind == NET_Q_CTRL {
+                let ack = control(
+                    inout self.state,
+                    inout self.backlog,
+                    in self.request[0..readable],
+                );
+                self.response.resize(writable -% 1, 0);
+                self.response.push(ack);
+            } else {
+                let queued = self.transmitted.len();
+                if net_tx(inout self.state, in self.request[0..readable], queued) == NET_TX_ACCEPT {
+                    let mut frame: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    let header = NET_HDR_BYTES;
+                    frame.extend(in self.request[header..readable]);
+                    self.transmitted.push(sink frame);
+                }
+            }
+            match io.complete(in table, inout memory, sink chain, in self.response.as_slice()) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+        }
+        Result::Ok(())
+    }
+}

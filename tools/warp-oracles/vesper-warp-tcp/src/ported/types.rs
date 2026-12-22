@@ -1,7 +1,7 @@
 //! The types of the export ABI (`--rust-types crate::ported::types`): the
 //! crate's own public types where their layout is plain words, and
 //! word-only mirrors of the ones that hold arrays, borrowed slices or
-//! `&'static str` (see `vesper/*.ves` for each mirror's counterpart).
+//! `&'static str` (see `packages/vesper-warp-tcp/src/*.ves` for each mirror's counterpart).
 
 pub use crate::cc::{AckedPacket, CongestionEvent, LostPacket, NewReno, RttSample};
 pub use crate::conn::{CloseReason, Config, Event, State, Stats};

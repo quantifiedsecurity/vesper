@@ -1,0 +1,316 @@
+// Snapshot clones that map the snapshot (§37.1.2, §37.1.3): a frozen
+// `SnapshotImage` written once into a sealed memfd, and a `MAP_PRIVATE`
+// mapping of it for each clone, registered for userfaultfd minor faults. A page
+// is mapped in place with `UFFDIO_CONTINUE`, so every clone shares one physical
+// page until it writes it.
+//
+// The linear discipline is `@vesper/aether-fork`'s: a clone serves no page to
+// a guest until `reseed_mapped` has written its generation block and minted its
+// sealer from the root key, the generation id, the epoch and fresh entropy.
+// Linux x86-64.
+use @vesper/aether-core::fork::VmGenId;
+use @vesper/aether-fork::{
+    CloneEntropy,
+    CloneError,
+    ForkAuthority,
+    ForkClone,
+    Forked,
+    ReseedRefusal,
+    ReseededVaultEpoch,
+    RootKey,
+    SnapshotImage,
+    SnapshotResumeTicket,
+    VMGENID_WIRE_BYTES,
+};
+use @vesper/aether-kvm::{
+    GuestMapping,
+    PAGE,
+    RegionError,
+    RegisteredMemory,
+    SnapshotError,
+    map_guest,
+    prefetch_minor,
+    register_memory,
+    release_memory,
+    snapshot_allocate,
+    snapshot_copy_page,
+    snapshot_preferred,
+    snapshot_seal,
+    snapshot_write_page,
+    unmap_guest,
+};
+use @vesper/aether-lazy::{FaultProcess, fork_minor_server};
+
+const EINVAL: u32 = 22;
+
+pub copy enum MappedForkError {
+    MappedFork(CloneError),
+    MappedRegion(RegionError),
+    MappedSnapshot(SnapshotError),
+    // A page could not be written to the memfd; the errno.
+    MappedWrite(u32),
+    // The generation block's page could not be mapped; the errno.
+    MappedPrefetch(u32),
+    // The clone has not been reseeded; no guest may touch its memory yet.
+    NotReseeded,
+}
+
+// A snapshot image in a sealed memfd.
+pub struct SealedSnapshot {
+    image: SnapshotImage,
+    fd: i32,
+    huge: bool,
+}
+
+impl SealedSnapshot {
+    pub fn page_count(in self) -> u64 {
+        self.image.page_count()
+    }
+
+    pub fn is_huge(in self) -> bool {
+        self.huge
+    }
+}
+
+// Writes every page of `image` into the memfd: with `pwrite`, or, because
+// hugetlbfs takes no writes, through a shared mapping at `base` when it is not 0.
+fn write_pages(fd: i32, base: u64, in image: SnapshotImage) -> Result[(), MappedForkError]
+    eff [Ffi[KvmHost]] {
+    let capacity = image.page_count() *% PAGE;
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE, 0);
+    for index in 0..image.page_count() {
+        match image.read_page(index, inout page.as_slice_mut()) {
+            Result::Ok(_) => {}
+            Result::Err(error) => return Result::Err(MappedForkError::MappedFork(error)),
+        }
+        if base == 0 {
+            match snapshot_write_page(fd, index, in page.as_slice()) {
+                Result::Ok(_) => {}
+                Result::Err(errno) => return Result::Err(MappedForkError::MappedWrite(errno)),
+            }
+        } else if !snapshot_copy_page(base, capacity, index, in page.as_slice()) {
+            return Result::Err(MappedForkError::MappedWrite(EINVAL));
+        }
+    }
+    Result::Ok(())
+}
+
+// Fills the memfd of `image`. The writable mapping of a huge one is gone
+// before the caller seals it against writes.
+fn fill_memfd(fd: i32, huge: bool, in image: SnapshotImage) -> Result[(), MappedForkError]
+    eff [Ffi[KvmHost]] {
+    if !huge {
+        return write_pages(fd, 0, in image);
+    }
+    let capacity = image.page_count() *% PAGE;
+    let base = match map_guest(fd, capacity, GuestMapping::SharedWriter) {
+        Result::Ok(base) => base,
+        Result::Err(errno) => return Result::Err(MappedForkError::MappedWrite(errno)),
+    };
+    let written = write_pages(fd, base, in image);
+    let _ = unmap_guest(base, capacity);
+    written
+}
+
+// Writes `image` into a memfd and seals it. With `prefer_huge` the memfd is on
+// 2 MiB pages where the image is a whole number of them and the pool has
+// enough, on 4 KiB pages otherwise; `is_huge` says which.
+pub fn seal_snapshot(
+    sink image: SnapshotImage,
+    prefer_huge: bool,
+) -> Result[SealedSnapshot, MappedForkError] eff [Ffi[KvmHost], Ffi[MappedSys]] {
+    let capacity = image.page_count() *% PAGE;
+    let (fd, huge) = if prefer_huge {
+        match snapshot_preferred(capacity) {
+            Result::Ok(pair) => pair,
+            Result::Err(error) => return Result::Err(MappedForkError::MappedSnapshot(error)),
+        }
+    } else {
+        match snapshot_allocate(capacity, false) {
+            Result::Ok(fd) => (fd, false),
+            Result::Err(error) => return Result::Err(MappedForkError::MappedSnapshot(error)),
+        }
+    };
+    let written = match fill_memfd(fd, huge, in image) {
+        Result::Ok(_) => match snapshot_seal(fd) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(error) => Result::Err(MappedForkError::MappedSnapshot(error)),
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    match written {
+        Result::Ok(_) => Result::Ok(SealedSnapshot { image, fd, huge }),
+        Result::Err(error) => {
+            let _ = MappedSys::close(fd);
+            Result::Err(error)
+        }
+    }
+}
+
+// Closes the memfd. Clones already mapped keep their mappings.
+pub fn release_snapshot(sink snapshot: SealedSnapshot) eff [Ffi[MappedSys]] {
+    let SealedSnapshot { image: _, fd, huge: _ } = snapshot;
+    let _ = MappedSys::close(fd);
+}
+
+// One clone's private mapping of a `SealedSnapshot`.
+pub struct MappedClone {
+    region: RegisteredMemory,
+    // The clone as `@vesper/aether-fork` sees it: it holds the generation
+    // block the ticket wrote.
+    shadow: ForkClone,
+    reseeded: bool,
+}
+
+pub struct MappedForked {
+    pub clone: MappedClone,
+    pub ticket: SnapshotResumeTicket,
+}
+
+impl MappedClone {
+    pub fn fork_epoch_id(in self) -> u64 {
+        self.shadow.fork_epoch_id()
+    }
+
+    pub fn generation(in self) -> VmGenId {
+        self.shadow.generation()
+    }
+
+    pub fn is_reseeded(in self) -> bool {
+        self.reseeded
+    }
+
+    pub fn page_count(in self) -> u64 {
+        self.region.capacity / PAGE
+    }
+
+    // Where the clone's memory starts. No guest may touch it before the clone
+    // is reseeded.
+    pub fn base(in self) -> u64 {
+        self.region.base
+    }
+
+    // Maps the pages listed ahead of the guest; allowed before reseeding,
+    // since it runs no guest code and writes nothing. Gives the pages mapped
+    // and the granules already present.
+    pub fn prefetch(in self, in pages: Slice[u64]) -> Result[(u64, u64), MappedForkError]
+        eff [Ffi[KvmHost]] {
+        match prefetch_minor(
+            self.region.fd,
+            self.region.base,
+            self.region.capacity,
+            self.region.granule,
+            in pages,
+        ) {
+            Result::Ok(counts) => Result::Ok(counts),
+            Result::Err(errno) => Result::Err(MappedForkError::MappedPrefetch(errno)),
+        }
+    }
+
+    // Forks the clone's minor-fault server (see `@vesper/aether-lazy`); the
+    // caller's side is then the guest. Refused until reseeded.
+    pub fn fork_server(in self, fault_budget: u64) -> Result[FaultProcess, MappedForkError]
+        eff [Ffi[KvmHost], Ffi[LazySys]] {
+        if !self.reseeded {
+            return Result::Err(MappedForkError::NotReseeded);
+        }
+        Result::Ok(
+            fork_minor_server(
+                self.region.fd,
+                self.region.base,
+                self.region.capacity,
+                self.region.granule,
+                fault_budget,
+            ),
+        )
+    }
+}
+
+// A new clone mapping and the ticket that must reseed it.
+pub fn fork_mapped(
+    in snapshot: SealedSnapshot,
+    inout authority: ForkAuthority,
+) -> Result[MappedForked, MappedForkError] eff [Ffi[KvmHost]] {
+    let kind = if snapshot.huge {
+        GuestMapping::PrivateCopy
+    } else {
+        GuestMapping::LazyCopy
+    };
+    let capacity = snapshot.image.page_count() *% PAGE;
+    let region = match register_memory(capacity, snapshot.fd, kind) {
+        Result::Ok(region) => region,
+        Result::Err(error) => return Result::Err(MappedForkError::MappedRegion(error)),
+    };
+    match snapshot.image.fork(inout authority) {
+        Result::Ok(forked) => {
+            let Forked { clone: shadow, ticket } = forked;
+            Result::Ok(
+                MappedForked { clone: MappedClone { region, shadow, reseeded: false }, ticket },
+            )
+        }
+        Result::Err(error) => {
+            let _ = release_memory(sink region);
+            Result::Err(MappedForkError::MappedFork(error))
+        }
+    }
+}
+
+// A reseed refused. The ticket comes back unconsumed.
+pub linear struct MappedReseedRefusal {
+    pub error: MappedForkError,
+    pub ticket: SnapshotResumeTicket,
+}
+
+// Writes the clone's generation block into its mapping (copy-on-write: the
+// memfd and the other clones are unchanged) and mints its sealer. The page of
+// the block is mapped first, so nothing can fail once the ticket is used. A
+// ticket for another clone hands itself back.
+pub fn reseed_mapped(
+    sink ticket: SnapshotResumeTicket,
+    in root: RootKey,
+    inout clone: MappedClone,
+    in snapshot: SealedSnapshot,
+    sink entropy: CloneEntropy,
+) -> Result[ReseededVaultEpoch, MappedReseedRefusal] eff [Ffi[KvmHost], Ffi[MappedSys]] {
+    let (page, offset) = snapshot.image.genid_location();
+    let mut wanted = ChunkSeq::new[u64]();
+    wanted.push(page);
+    match clone.prefetch(in wanted.as_slice()) {
+        Result::Ok(_) => {}
+        Result::Err(error) => {
+            entropy.discard();
+            return Result::Err(MappedReseedRefusal { error, ticket });
+        }
+    }
+    let epoch = match ticket.reseed_after_fork(
+        in root,
+        inout clone.shadow,
+        in snapshot.image,
+        sink entropy,
+    ) {
+        Result::Ok(epoch) => epoch,
+        Result::Err(refusal) => {
+            let ReseedRefusal { error, ticket: returned } = refusal;
+            return Result::Err(
+                MappedReseedRefusal {
+                    error: MappedForkError::MappedFork(error),
+                    ticket: returned,
+                },
+            );
+        }
+    };
+    let at = page *% PAGE +% offset;
+    let mut block = ChunkSeq::new[u8]();
+    block.resize(VMGENID_WIRE_BYTES, 0);
+    let _ = clone.shadow.read(in snapshot.image, at, inout block.as_slice_mut());
+    let _ = MappedSys::store_bytes(clone.region.base +% at, in block.as_slice());
+    clone.reseeded = true;
+    Result::Ok(epoch)
+}
+
+// Unmaps the clone and closes its userfaultfd.
+pub fn release_mapped_clone(sink clone: MappedClone) -> bool eff [Ffi[KvmHost]] {
+    let MappedClone { region, shadow: _, reseeded: _ } = clone;
+    release_memory(sink region)
+}

@@ -1,0 +1,245 @@
+// The allowlist, the `ioctl` requests of each architecture's run loop and the
+// program `@vesper/aether-core` compiles from them.
+use @vesper/aether-core::seccomp::{SeccompFault, seccomp_compile};
+
+pub const AUDIT_ARCH_X86_64: u32 = 0xc000003e;
+pub const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7;
+pub const SECCOMP_ACTION_KILL_PROCESS: u32 = 0x80000000;
+pub const SECCOMP_ACTION_KILL_THREAD: u32 = 0;
+pub const SECCOMP_ACTION_ERRNO: u32 = 0x00050000;
+pub const SECCOMP_ACTION_ALLOW: u32 = 0x7fff0000;
+
+pub const KVM_RUN: u32 = 0xae80;
+pub const KVM_GET_ONE_REG: u32 = 0x4010aeab;
+pub const KVM_SET_ONE_REG: u32 = 0x4010aeac;
+pub const KVM_SIGNAL_MSI: u32 = 0x4020aea5;
+pub const KVM_GET_REGS: u32 = 0x8090ae81;
+pub const KVM_SET_REGS: u32 = 0x4090ae82;
+pub const KVM_GET_SREGS: u32 = 0x8138ae83;
+pub const KVM_SET_SREGS: u32 = 0x4138ae84;
+pub const KVM_IRQ_LINE: u32 = 0x4008ae61;
+pub const KVM_GET_DIRTY_LOG: u32 = 0x4010ae42;
+pub const UFFDIO_WAKE: u32 = 0x8010aa02;
+pub const UFFDIO_COPY: u32 = 0xc028aa03;
+pub const UFFDIO_ZEROPAGE: u32 = 0xc020aa04;
+pub const UFFDIO_CONTINUE: u32 = 0xc020aa07;
+
+// The instructions a compiled program has besides one compare per allowed
+// call and per `ioctl` request.
+const FIXED_INSTRUCTIONS: u64 = 9;
+
+pub copy enum SeccompArch {
+    SeccompX86_64,
+    SeccompAarch64,
+}
+
+// The calls a profile names.
+pub copy enum SeccompCall {
+    SysRead,
+    SysWrite,
+    SysReadv,
+    SysWritev,
+    SysPread64,
+    SysPwrite64,
+    SysClose,
+    SysIoctl,
+    SysPpoll,
+    SysEpollPwait,
+    SysEventfd2,
+    SysFutex,
+    SysMmap,
+    SysMunmap,
+    SysMprotect,
+    SysMadvise,
+    SysBrk,
+    SysRtSigreturn,
+    SysRtSigprocmask,
+    SysSigaltstack,
+    SysExit,
+    SysExitGroup,
+    SysClockGettime,
+    SysSchedYield,
+    SysGetrandom,
+    SysGettid,
+    SysTgkill,
+    SysOpenat,
+    SysSocket,
+    SysExecve,
+    SysGetpid,
+    SysPtrace,
+}
+
+// What a call outside the profile gets.
+pub copy enum SeccompAction {
+    ActionKillProcess,
+    // Kills only the calling thread; the process runs on.
+    ActionKillThread,
+    // Fails the call with this errno.
+    ActionErrno(u16),
+}
+
+pub copy enum SeccompProfileError {
+    // `ioctl` is allowed by request only.
+    SeccompIoctlInPlainAllowlist,
+    SeccompBadProgram(SeccompFault),
+}
+
+pub struct SeccompProfile {
+    pub arch: SeccompArch,
+    // The numbers, on `arch`, of the calls that pass.
+    pub allowed: ChunkSeq[u32],
+    pub ioctl_requests: ChunkSeq[u32],
+    pub default_action: SeccompAction,
+}
+
+pub fn seccomp_audit_arch(arch: SeccompArch) -> u32 {
+    match arch {
+        SeccompArch::SeccompX86_64 => AUDIT_ARCH_X86_64,
+        SeccompArch::SeccompAarch64 => AUDIT_ARCH_AARCH64,
+    }
+}
+
+// `x86` on x86-64, `arm` on AArch64.
+fn per_arch(arch: SeccompArch, x86: u32, arm: u32) -> u32 {
+    match arch {
+        SeccompArch::SeccompX86_64 => x86,
+        SeccompArch::SeccompAarch64 => arm,
+    }
+}
+
+// The kernel's number for `call`: the x86-64 table, then the generic one
+// AArch64 uses.
+pub fn seccomp_call_number(call: SeccompCall, arch: SeccompArch) -> u32 {
+    match call {
+        SeccompCall::SysRead => per_arch(arch, 0, 63),
+        SeccompCall::SysWrite => per_arch(arch, 1, 64),
+        SeccompCall::SysReadv => per_arch(arch, 19, 65),
+        SeccompCall::SysWritev => per_arch(arch, 20, 66),
+        SeccompCall::SysPread64 => per_arch(arch, 17, 67),
+        SeccompCall::SysPwrite64 => per_arch(arch, 18, 68),
+        SeccompCall::SysClose => per_arch(arch, 3, 57),
+        SeccompCall::SysIoctl => per_arch(arch, 16, 29),
+        SeccompCall::SysPpoll => per_arch(arch, 271, 73),
+        SeccompCall::SysEpollPwait => per_arch(arch, 281, 22),
+        SeccompCall::SysEventfd2 => per_arch(arch, 290, 19),
+        SeccompCall::SysFutex => per_arch(arch, 202, 98),
+        SeccompCall::SysMmap => per_arch(arch, 9, 222),
+        SeccompCall::SysMunmap => per_arch(arch, 11, 215),
+        SeccompCall::SysMprotect => per_arch(arch, 10, 226),
+        SeccompCall::SysMadvise => per_arch(arch, 28, 233),
+        SeccompCall::SysBrk => per_arch(arch, 12, 214),
+        SeccompCall::SysRtSigreturn => per_arch(arch, 15, 139),
+        SeccompCall::SysRtSigprocmask => per_arch(arch, 14, 135),
+        SeccompCall::SysSigaltstack => per_arch(arch, 131, 132),
+        SeccompCall::SysExit => per_arch(arch, 60, 93),
+        SeccompCall::SysExitGroup => per_arch(arch, 231, 94),
+        SeccompCall::SysClockGettime => per_arch(arch, 228, 113),
+        SeccompCall::SysSchedYield => per_arch(arch, 24, 124),
+        SeccompCall::SysGetrandom => per_arch(arch, 318, 278),
+        SeccompCall::SysGettid => per_arch(arch, 186, 178),
+        SeccompCall::SysTgkill => per_arch(arch, 234, 131),
+        SeccompCall::SysOpenat => per_arch(arch, 257, 56),
+        SeccompCall::SysSocket => per_arch(arch, 41, 198),
+        SeccompCall::SysExecve => per_arch(arch, 59, 221),
+        SeccompCall::SysGetpid => per_arch(arch, 39, 172),
+        SeccompCall::SysPtrace => per_arch(arch, 101, 117),
+    }
+}
+
+fn action_word(action: SeccompAction) -> u32 {
+    match action {
+        SeccompAction::ActionKillProcess => SECCOMP_ACTION_KILL_PROCESS,
+        SeccompAction::ActionKillThread => SECCOMP_ACTION_KILL_THREAD,
+        SeccompAction::ActionErrno(errno) => SECCOMP_ACTION_ERRNO | widen_u32(errno),
+    }
+}
+
+// x86-64: `KVM_RUN`, the register calls, the interrupt line and the dirty log.
+// AArch64: `KVM_RUN`, one register at a time, the interrupt line, MSI and the
+// dirty log. Both: the userfaultfd resolutions.
+pub fn vmm_ioctls(arch: SeccompArch) -> ChunkSeq[u32] {
+    let mut requests = ChunkSeq::new[u32]();
+    requests.push(KVM_RUN);
+    match arch {
+        SeccompArch::SeccompX86_64 => {
+            requests.push(KVM_GET_REGS);
+            requests.push(KVM_SET_REGS);
+            requests.push(KVM_GET_SREGS);
+            requests.push(KVM_SET_SREGS);
+            requests.push(KVM_IRQ_LINE);
+        }
+        SeccompArch::SeccompAarch64 => {
+            requests.push(KVM_GET_ONE_REG);
+            requests.push(KVM_SET_ONE_REG);
+            requests.push(KVM_IRQ_LINE);
+            requests.push(KVM_SIGNAL_MSI);
+        }
+    }
+    requests.push(KVM_GET_DIRTY_LOG);
+    requests.push(UFFDIO_WAKE);
+    requests.push(UFFDIO_COPY);
+    requests.push(UFFDIO_ZEROPAGE);
+    requests.push(UFFDIO_CONTINUE);
+    requests
+}
+
+// The calls the VMM's threads need after setup: memory, I/O on descriptors
+// that are already open, polling, futexes, signals, clocks and exit.
+pub fn vmm_profile(arch: SeccompArch, default_action: SeccompAction) -> SeccompProfile {
+    let mut allowed = ChunkSeq::new[u32]();
+    allowed.push(seccomp_call_number(SeccompCall::SysRead, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysWrite, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysReadv, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysWritev, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysPread64, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysPwrite64, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysClose, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysPpoll, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysEpollPwait, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysEventfd2, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysFutex, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMmap, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMunmap, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMprotect, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMadvise, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysBrk, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysRtSigreturn, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysRtSigprocmask, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysSigaltstack, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysExit, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysExitGroup, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysClockGettime, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysSchedYield, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysGetrandom, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysGettid, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysTgkill, arch));
+    SeccompProfile { arch, allowed, ioctl_requests: vmm_ioctls(arch), default_action }
+}
+
+// The classic BPF program of `profile`, one `struct sock_filter` a word.
+pub fn compile_profile(in profile: SeccompProfile) -> Result[ChunkSeq[u64], SeccompProfileError] {
+    let ioctl = seccomp_call_number(SeccompCall::SysIoctl, profile.arch);
+    for i in 0..profile.allowed.len() {
+        if profile.allowed.try_get(i).unwrap_or(0) == ioctl {
+            return Result::Err(SeccompProfileError::SeccompIoctlInPlainAllowlist);
+        }
+    }
+    let room = profile.allowed.len() +% profile.ioctl_requests.len() +% FIXED_INSTRUCTIONS;
+    let mut program = ChunkSeq::new[u64]();
+    program.resize(room, 0);
+    let compiled = seccomp_compile(
+        seccomp_audit_arch(profile.arch),
+        ioctl,
+        action_word(profile.default_action),
+        in profile.allowed.as_slice(),
+        in profile.ioctl_requests.as_slice(),
+        inout program.as_slice_mut(),
+    );
+    match compiled {
+        Result::Ok(count) => {
+            program.resize(count, 0);
+            Result::Ok(program)
+        }
+        Result::Err(fault) => Result::Err(SeccompProfileError::SeccompBadProgram(fault)),
+    }
+}

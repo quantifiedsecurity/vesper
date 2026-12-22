@@ -1,0 +1,264 @@
+// Core modules: checks 14 and 15.
+use @vesper/wasmtime::{
+    CoreFailure,
+    EngineSettings,
+    StoreLimits,
+    TrapKind,
+    call_function,
+    compile_module,
+    define_extern,
+    exported_extern,
+    function_of,
+    i32_of,
+    i64_of,
+    instantiate_module,
+    memory_size,
+    new_engine,
+    new_memory,
+    new_store,
+    new_values,
+    read_memory,
+    release,
+    set_fuel,
+    set_i32,
+    set_i64,
+    value_at,
+    wat_to_wasm,
+    write_memory,
+};
+
+const FUEL: u64 = 100000;
+const STACK_BYTES: u64 = 1048576;
+const PAGE_BYTES: u64 = 65536;
+const UNLIMITED: i64 = -1;
+const WIDE: u64 = 1099511627776;
+// Where the sums are read from.
+const DATA_AT: u64 = 16;
+
+struct Core {
+    engine: u64,
+    store: u64,
+    context: u64,
+    linker: u64,
+}
+
+fn open() -> Option[Core] eff [Ffi[Wasmtime]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    if engine == 0 {
+        return Option::None;
+    }
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    if store == 0 {
+        return Option::None;
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    Option::Some(
+        Core { engine: engine, store: store, context: context, linker: linker },
+    )
+}
+
+fn close(sink core: Core) eff [Ffi[Wasmtime]] {
+    let Core { engine, store, context: _, linker } = core;
+    Wasmtime::wasmtime_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasm_engine_delete(engine);
+}
+
+fn compiled(engine: u64, in wat: Slice[u8]) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let wasm = match wat_to_wasm(in wat) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return 0,
+    };
+    match compile_module(engine, in wasm.as_slice()) {
+        Result::Ok(module) => module,
+        Result::Err(_) => 0,
+    }
+}
+
+fn exported(context: u64, instance: u64, name: Str) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match exported_extern(context, instance, name) {
+        Option::Some(item) => item,
+        Option::None => 0,
+    }
+}
+
+fn ends_in_nul(in text: Slice[u8]) -> bool {
+    let nul: [u8; 1] = [0];
+    let end = text.len();
+    let last = end -% 1;
+    text[last..end].eq(in nul[0..nul.len()])
+}
+
+// The trap of a call, or `Unnamed` when it succeeded or failed some other way.
+fn trap_of(context: u64, instance: u64, name: Str) -> TrapKind
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = exported(context, instance, name);
+    if item == 0 {
+        return TrapKind::Unnamed;
+    }
+    let failed = call_function(context, function_of(item), 0, 0, 0, 0);
+    release(item);
+    match failed {
+        Option::Some(failure) => {
+            let CoreFailure { trap, message } = failure;
+            let text = message.as_slice();
+            if text.is_empty() || ends_in_nul(in text) {
+                TrapKind::Unnamed
+            } else {
+                trap
+            }
+        },
+        Option::None => TrapKind::Unnamed,
+    }
+}
+
+fn sums(context: u64, instance: u64, memory: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let bytes: [u8; 4] = [1, 2, 3, 4];
+    if !write_memory(context, memory, DATA_AT, in bytes[0..bytes.len()]) {
+        return false;
+    }
+    let sum = exported(context, instance, "sum");
+    let bump = exported(context, instance, "bump");
+    let wide = exported(context, instance, "wide");
+    if sum == 0 || bump == 0 || wide == 0 {
+        return false;
+    }
+    let args = new_values(2);
+    let results = new_values(1);
+    set_i32(value_at(args, 0), 16);
+    set_i32(value_at(args, 1), 4);
+    if call_function(context, function_of(sum), args, 2, results, 1).is_some()
+        || i32_of(results) != 10
+    {
+        return false;
+    }
+    if call_function(context, function_of(bump), args, 1, 0, 0).is_some() {
+        return false;
+    }
+    set_i64(value_at(args, 0), WIDE);
+    set_i64(value_at(args, 1), 5);
+    if call_function(context, function_of(wide), args, 2, results, 1).is_some()
+        || i64_of(results) != WIDE +% 5
+    {
+        return false;
+    }
+    release(args);
+    release(results);
+    release(sum);
+    release(bump);
+    release(wide);
+    match read_memory(context, memory, DATA_AT, 2) {
+        Option::Some(read) => {
+            let wanted: [u8; 2] = [2, 2];
+            read.as_slice().eq(in wanted[0..wanted.len()])
+        },
+        Option::None => false,
+    }
+}
+
+// Accesses that end past the memory are refused.
+fn bounded(context: u64, memory: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let bytes: [u8; 4] = [9; 4];
+    let last = PAGE_BYTES -% 4;
+    write_memory(context, memory, last, in bytes[0..bytes.len()])
+        && !write_memory(context, memory, last +% 1, in bytes[0..bytes.len()])
+        && read_memory(context, memory, last, 4).is_some()
+        && read_memory(context, memory, last, 5).is_none()
+        && read_memory(context, memory, PAGE_BYTES +% 1, 0).is_none()
+}
+
+// An export of the wrong kind is refused, not handed to C.
+fn wrong_kinds(context: u64, instance: u64, memory: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let bytes: [u8; 1] = [0];
+    let function = exported(context, instance, "crash");
+    if function == 0 {
+        return false;
+    }
+    let refused = memory_size(context, function) == 0
+        && read_memory(context, function, 0, 0).is_none()
+        && !write_memory(context, function, 0, in bytes[0..bytes.len()])
+        && memory_size(context, memory) == PAGE_BYTES
+        && function_of(memory) == 0
+        && call_function(context, function_of(memory), 0, 0, 0, 0).is_some();
+    release(function);
+    refused
+}
+
+// Checks 14 and 15: a module over a host memory, its traps and its start.
+pub fn imported_memory(in wat: Slice[u8], in start: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let core = match open() {
+        Option::Some(opened) => opened,
+        Option::None => return 14,
+    };
+    if set_fuel(core.context, FUEL) != 0 {
+        return 14;
+    }
+    let memory = match new_memory(core.context, 1) {
+        Result::Ok(item) => item,
+        Result::Err(_) => return 14,
+    };
+    if define_extern(core.linker, core.context, "env", "memory", memory).is_some() {
+        return 14;
+    }
+    let module = compiled(core.engine, in wat);
+    let instance = match instantiate_module(core.linker, core.context, module) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 14,
+    };
+    if !sums(core.context, instance, memory)
+        || !bounded(core.context, memory)
+        || !wrong_kinds(core.context, instance, memory)
+    {
+        return 14;
+    }
+    match trap_of(core.context, instance, "crash") {
+        TrapKind::Unreachable => {},
+        _ => return 15,
+    }
+    match trap_of(core.context, instance, "spin") {
+        TrapKind::OutOfFuel => {},
+        _ => return 15,
+    }
+    let looping = compiled(core.engine, in start);
+    if set_fuel(core.context, FUEL) != 0 {
+        return 15;
+    }
+    match instantiate_module(core.linker, core.context, looping) {
+        Result::Ok(_) => return 15,
+        Result::Err(failure) => {
+            let CoreFailure { trap, message } = failure;
+            match trap {
+                TrapKind::OutOfFuel => {},
+                _ => return 15,
+            }
+            if message.as_slice().is_empty() {
+                return 15;
+            }
+        },
+    }
+    release(instance);
+    release(memory);
+    Wasmtime::wasmtime_module_delete(looping);
+    Wasmtime::wasmtime_module_delete(module);
+    close(sink core);
+    0
+}

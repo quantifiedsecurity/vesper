@@ -75,7 +75,7 @@ pub struct Launch<P> {
     pub packet: P,
 }
 
-// The Vesper build (a thin wrapper over the Vesper port in vesper/src/).
+// The Vesper build (a thin wrapper over the Vesper port in packages/vesper-warp-wheel/src/).
 #[path = "port/edt.rs"]
 mod imp;
 

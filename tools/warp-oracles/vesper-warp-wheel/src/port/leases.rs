@@ -1,5 +1,5 @@
 //! The Vesper build of [`RetransmitLeases`]: the key index and the wheel
-//! run in `vesper/src/leases.ves` (`LeaseCore`), and this wrapper keeps the
+//! run in `packages/vesper-warp-wheel/src/leases.ves` (`LeaseCore`), and this wrapper keeps the
 //! leases with their keys.
 
 use std::fmt;

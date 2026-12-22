@@ -1,5 +1,5 @@
 //! The Vesper build: every ported function forwards to the Vesper library
-//! `tcp` (`vesper/*.ves`) through the generated binding
+//! `tcp` (`packages/vesper-warp-tcp/src/*.ves`) through the generated binding
 //! (`port/binding.rs`). Only the representation adapters live here:
 //! conversions between the crate's public types and the plain-word types
 //! of the export ABI, and the application of recorded congestion-controller

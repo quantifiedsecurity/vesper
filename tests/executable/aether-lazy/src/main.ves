@@ -1,0 +1,223 @@
+// Touches a lazily served region and checks what each page holds, the order of
+// the faults, the counts, and that a failed session never leaves a touch
+// blocked.
+use @vesper/aether-kvm::{
+    GuestMapping,
+    MissingStep,
+    PAGE,
+    RegisteredMemory,
+    UffdAction,
+    missing_begin,
+    register_memory,
+    release_memory,
+    serve_missing,
+};
+use @vesper/aether-lazy::{
+    FaultProcess,
+    FaultServer,
+    FaultServerError,
+    finish_fault_server,
+    fork_fault_server,
+    join_fault_server,
+    server_record,
+    server_stage,
+};
+
+const PAGES: u64 = 8;
+const ZERO_INDEX: u64 = 3;
+const BAD_INDEX: u64 = 2;
+const WORD_BYTES: u64 = 8;
+// A byte repeated through a word.
+const BYTE_SPREAD: u64 = 0x0101010101010101;
+const ABRUPT_STATUS: i32 = 9;
+const WATCHDOG_SECONDS: u32 = 30;
+
+// What the server does when asked for `BAD_INDEX`.
+enum Behaviour: _ {
+    Serve = 0,
+    GiveUp = 1,
+    Die = 2,
+}
+
+fn serve(sink server: FaultServer, behaviour: u64) eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Faulting]] {
+    let mut state = missing_begin();
+    let mut fill: Option[UffdAction] = Option::None;
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE, 0);
+    let mut served = false;
+    loop {
+        let step = serve_missing(
+            server.session,
+            inout state.{phase, stats.copied, stats.faults, stats.raced, stats.zeroed},
+            fill,
+        );
+        match step {
+            MissingStep::NeedFill(index) => {
+                server_record(in server, index);
+                if index == BAD_INDEX && behaviour == Behaviour::Die {
+                    Faulting::_exit(ABRUPT_STATUS);
+                }
+                if index == BAD_INDEX && behaviour == Behaviour::GiveUp {
+                    break;
+                }
+                if index == ZERO_INDEX {
+                    fill = Option::Some(UffdAction::ZeroPage);
+                } else {
+                    let _ = page.try_fill(0, PAGE, wrapping_u8(index +% 1));
+                    let _ = server_stage(in server, in page.as_slice());
+                    fill = Option::Some(UffdAction::CopyFrom(server.staging_page()));
+                }
+            }
+            MissingStep::Delivered => {
+                fill = Option::None;
+            }
+            MissingStep::Finished => {
+                served = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    finish_fault_server(sink server, state.stats, served);
+}
+
+fn word_of_page(base: u64, index: u64) -> u64 eff [Ffi[Faulting]] {
+    let mut value: u64 = 0;
+    let _ = Faulting::read_word(inout value, base +% index *% PAGE, WORD_BYTES);
+    value
+}
+
+fn expected(index: u64) -> u64 {
+    if index == ZERO_INDEX {
+        0
+    } else {
+        (index +% 1) *% BYTE_SPREAD
+    }
+}
+
+fn touches() -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    order.push(5);
+    order.push(0);
+    order.push(ZERO_INDEX);
+    order.push(7);
+    order
+}
+
+// Every page holds what the source gave, the report counts each fault once and
+// lists them in the order they were touched, and a repeated touch is not a
+// fault.
+fn serves_on_demand(sink region: RegisteredMemory) -> bool
+    eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Faulting]] {
+    let order = touches();
+    match fork_fault_server(region.fd, region.base, region.capacity, PAGES) {
+        FaultProcess::FaultServing(server) => {
+            serve(sink server, Behaviour::Serve);
+            false
+        }
+        FaultProcess::FaultForkRefused(_) => {
+            let _ = release_memory(sink region);
+            false
+        }
+        FaultProcess::FaultTouching(supervision) => {
+            let mut right = true;
+            for at in 0..order.len() {
+                let index = order.try_get(at).unwrap_or(0);
+                right = right && word_of_page(region.base, index) == expected(index);
+            }
+            right = right && word_of_page(region.base, 5) == expected(5);
+            let reported = match join_fault_server(sink supervision) {
+                Result::Ok(report) => {
+                    let mut same = report.order.len() == order.len();
+                    for at in 0..order.len() {
+                        same = same && report.order.try_get(at) == order.try_get(at);
+                    }
+                    same
+                        && report.stats.faults == 4
+                        && report.stats.copied == 3
+                        && report.stats.zeroed == 1
+                        && report.stats.raced == 0
+                }
+                Result::Err(_) => false,
+            };
+            release_memory(sink region) && right && reported
+        }
+    }
+}
+
+// A server that fails at `BAD_INDEX`, or runs out of budget, ends the session
+// with an error and releases the touch that waited on it.
+fn failure_releases_the_touch(sink region: RegisteredMemory, behaviour: u64, budget: u64) -> bool
+    eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Faulting]] {
+    match fork_fault_server(region.fd, region.base, region.capacity, budget) {
+        FaultProcess::FaultServing(server) => {
+            serve(sink server, behaviour);
+            false
+        }
+        FaultProcess::FaultForkRefused(_) => {
+            let _ = release_memory(sink region);
+            false
+        }
+        FaultProcess::FaultTouching(supervision) => {
+            let first = word_of_page(region.base, 0) == expected(0);
+            // Returns once the region is cancelled.
+            let _ = word_of_page(region.base, BAD_INDEX);
+            let rejected = match join_fault_server(sink supervision) {
+                Result::Err(FaultServerError::FaultServerRejected) => true,
+                _ => false,
+            };
+            release_memory(sink region) && first && rejected
+        }
+    }
+}
+
+// A budget outside its bounds forks nothing.
+fn refuses_budgets(in region: RegisteredMemory) -> bool eff [Ffi[KvmHost], Ffi[LazySys]] {
+    let none = match fork_fault_server(region.fd, region.base, region.capacity, 0) {
+        FaultProcess::FaultForkRefused(_) => true,
+        _ => false,
+    };
+    let many = match fork_fault_server(region.fd, region.base, region.capacity, 0x40001) {
+        FaultProcess::FaultForkRefused(_) => true,
+        _ => false,
+    };
+    none && many
+}
+
+pub fn main() -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[Faulting]] {
+    let _ = Faulting::alarm(WATCHDOG_SECONDS);
+    let length = PAGES *% PAGE;
+    let region = match register_memory(length, -1, GuestMapping::LazyAnonymous) {
+        Result::Ok(region) => region,
+        // A kernel without userfaultfd for this process.
+        Result::Err(_) => return 0,
+    };
+    if !refuses_budgets(in region) {
+        return 1;
+    }
+    if !serves_on_demand(sink region) {
+        return 2;
+    }
+    let second = match register_memory(length, -1, GuestMapping::LazyAnonymous) {
+        Result::Ok(region) => region,
+        Result::Err(_) => return 3,
+    };
+    if !failure_releases_the_touch(sink second, Behaviour::GiveUp, PAGES) {
+        return 4;
+    }
+    let third = match register_memory(length, -1, GuestMapping::LazyAnonymous) {
+        Result::Ok(region) => region,
+        Result::Err(_) => return 3,
+    };
+    if !failure_releases_the_touch(sink third, Behaviour::Die, PAGES) {
+        return 5;
+    }
+    let fourth = match register_memory(length, -1, GuestMapping::LazyAnonymous) {
+        Result::Ok(region) => region,
+        Result::Err(_) => return 3,
+    };
+    if !failure_releases_the_touch(sink fourth, Behaviour::Serve, 1) {
+        return 6;
+    }
+    0
+}

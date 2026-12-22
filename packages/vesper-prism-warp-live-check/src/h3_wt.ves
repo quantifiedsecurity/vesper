@@ -1,0 +1,1538 @@
+// Extended CONNECT (RFC 9220), HTTP Datagrams and capsules (RFC 9297) and
+// WebTransport over HTTP/3 between the Vesper client and server over the
+// in-memory stream pair, with and without QUIC DATAGRAM frames.
+use self::h3_link::{
+    FRAME_DATA,
+    FRAME_SETTINGS,
+    ID_ERROR,
+    Link,
+    NO_STREAM,
+    RawClient,
+    SETTINGS_ERROR,
+    STREAM_CONTROL,
+    add_record,
+    connection_code,
+    deliver,
+    deliver_fin,
+    field,
+    get,
+    h3_config,
+    has_field,
+    headers_frame,
+    is_text,
+    link_new,
+    open_control,
+    open_stream,
+    open_with,
+    peer_reset,
+    raw_client,
+    record,
+    serve,
+    static_encoder,
+    step,
+    stopped,
+    wide_limits,
+};
+use @vesper/prism-h3::{
+    ClientError,
+    ConnectionError,
+    DatagramPath,
+    DgramSendPlan,
+    H3ConfigAbi,
+    SendError,
+    SessionError,
+    client_core_close_session,
+    client_core_on_quic_datagram_sent,
+    client_core_send_datagram_prepare,
+    server_core_close_session,
+    server_core_on_leaked,
+    server_core_on_quic_datagram_sent,
+    server_core_send_datagram_prepare,
+};
+use @vesper/prism-h3-warp::application::{
+    headers_new,
+    warp_accept_session,
+    warp_request,
+    warp_response,
+};
+use @vesper/prism-h3-warp::driver::{
+    warp_client_poll,
+    warp_wt_finish,
+    warp_wt_open,
+    warp_wt_read,
+    warp_wt_reset,
+    warp_wt_session_of,
+    warp_wt_stop_sending,
+    warp_wt_write,
+};
+use @vesper/prism-h3-warp::events::{
+    EventBatch,
+    EventKind,
+    EventSpan,
+    event_bytes,
+    next_event,
+    warp_events,
+};
+use @vesper/prism-h3-warp::streams::{WarpError, warp_read, warp_receive};
+use @vesper/prism-h3::capsule::{datagram_type, drain_type};
+use @vesper/prism-h3::server::CODE_INTERNAL_ERROR;
+use @vesper/prism-h3::session::{
+    CODE_DATAGRAM_ERROR,
+    CODE_MESSAGE_ERROR,
+    CODE_REQUEST_REJECTED,
+    CODE_WT_BUFFERED_STREAM_REJECTED,
+    CODE_WT_SESSION_GONE,
+};
+use @vesper/prism-h3::varint::vput;
+
+const SESSIONS: u64 = 4;
+// The largest DATAGRAM frame each side accepts, and the frame type that
+// carries an explicit length.
+const DATAGRAM_LIMIT: u64 = 1200;
+const DATAGRAM_TYPE: u8 = 0x31;
+// The frame type byte a QUIC datagram payload leaves room for.
+const TYPE_LEN: u64 = 1;
+const READ_BYTES: u64 = 4096;
+// More events than any scenario queues at once.
+const MAX_EVENTS: u64 = 64;
+
+const SETTING_ENABLE_CONNECT: u64 = 0x08;
+const SETTING_NO_PRIORITIES: u64 = 0x09;
+const SETTING_H3_DATAGRAM: u64 = 0x33;
+const SETTING_ENABLE_WEBTRANSPORT: u64 = 0x2b603742;
+// The WebTransport max sessions identifiers of drafts 07 and 09.
+const SETTING_MAX_SESSIONS_DRAFT07: u64 = 0xc671706a;
+const SETTING_MAX_SESSIONS: u64 = 0x14e9cd29;
+const NOT_BOOLEAN: u64 = 2;
+const OFFERED_SESSIONS: u64 = 9;
+
+// The signals that open a WebTransport stream: the unidirectional stream
+// type and the bidirectional frame type.
+const UNI_SIGNAL: u64 = 0x54;
+const BIDI_SIGNAL: u64 = 0x41;
+// The signals above as two-byte varints.
+const VARINT_TWO_BYTES: u8 = 0x40;
+const UNI_SIGNAL_BYTE: u8 = 0x54;
+const BIDI_SIGNAL_BYTE: u8 = 0x41;
+
+const CAPSULE_UNKNOWN: u64 = 0x4242;
+// Where the drain stream is cut into two DATA frames.
+const CAPSULE_CUT: u64 = 5;
+const HUGE_CAPSULE: u64 = 1048576;
+const TRUNCATED_LENGTH: u64 = 4;
+
+// A quarter stream ID past the stream ID space.
+const QUARTER_PAST_SPACE: u64 = 1152921504606846976;
+// A session stream no request has used, and more streams naming it than
+// the server holds.
+const ABSENT_SESSION: u64 = 400;
+const HELD_STREAMS: u64 = 17;
+// A unidirectional stream ID, which no session has.
+const NOT_A_SESSION: u64 = 2;
+// Larger than the connection's read buffer.
+const BIG_STREAM: u64 = 40000;
+const BURST: u64 = 20;
+const LONG_REASON: u64 = 1025;
+const BYTE_A: u8 = 97;
+const BAD_REASON_BYTES: u64 = 3;
+// A server that takes a single WebTransport session.
+const SINGLE_SESSION: u64 = 1;
+// The bytes a check writes to a stream before it is reset, and a read
+// buffer that holds them.
+const HELD_BYTES: u64 = 3;
+const SHORT_READ: u64 = 8;
+// A stream's signal, as a two-byte varint, and its one-byte session ID.
+const SIGNAL_BYTES: u64 = 3;
+// A datagram names its session by a quarter of the stream ID.
+const QUARTER_SHIFT: u64 = 2;
+const FIRST_SESSION: u64 = 0;
+const NOT_UTF8: u8 = 0xff;
+
+const OK: u64 = 200;
+const NO_CONTENT: u16 = 204;
+const FORBIDDEN: u16 = 403;
+const APP_CODE: u32 = 7;
+const STOP_CODE: u32 = 9;
+// The HTTP/3 error codes that carry `APP_CODE` and `STOP_CODE` (WebTransport
+// over HTTP/3, "Resetting Data Streams").
+const APP_CODE_ON_WIRE: u64 = 0x52e4a40fa8e2;
+const STOP_CODE_ON_WIRE: u64 = 0x52e4a40fa8e4;
+const CLOSE_CODE: u32 = 0x1234;
+const SECOND_SESSION: u64 = 4;
+
+fn wt_config(sessions: u64) -> H3ConfigAbi {
+    let mut cfg = h3_config();
+    cfg.settings.enable_connect_protocol = true;
+    cfg.settings.h3_datagram = true;
+    cfg.settings.webtransport_max_sessions = Option::Some(sessions);
+    cfg
+}
+
+// A connected pair, with SETTINGS exchanged. Streams stay readable after a
+// reset so that a check can ask the transport for the code.
+fn wt_link(client: H3ConfigAbi, server: H3ConfigAbi, datagrams: bool) -> Link
+    eff [Fail[WarpError]] {
+    let mut l = link_new(client, server, wide_limits());
+    l.cd.io.track_delivery = true;
+    l.sd.io.track_delivery = true;
+    if datagrams {
+        l.cd.io.local_datagram = DATAGRAM_LIMIT;
+        l.cd.io.peer_datagram = DATAGRAM_LIMIT;
+        l.sd.io.local_datagram = DATAGRAM_LIMIT;
+        l.sd.io.peer_datagram = DATAGRAM_LIMIT;
+    }
+    let _ = step(inout l);
+    l
+}
+
+fn session_link() -> Link eff [Fail[WarpError]] {
+    wt_link(wt_config(SESSIONS), wt_config(SESSIONS), true)
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+fn filled(len: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(len, value);
+    bytes
+}
+
+fn varint(value: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let _ = vput(inout bytes, value);
+    bytes
+}
+
+// Write `data` on a stream of one driver's transport and hand it to the
+// other, as a peer that bypasses its own HTTP/3 layer would.
+fn client_raw_write(inout l.{cd.io, sd.io, wire}: Link, id: u64, in data: Slice[u8]) -> bool {
+    deliver(inout l.cd.io, inout l.sd.io, inout l.wire, id, in data)
+}
+
+fn server_raw_write(inout l.{cd.io, sd.io, wire}: Link, id: u64, in data: Slice[u8]) -> bool {
+    deliver(inout l.sd.io, inout l.cd.io, inout l.wire, id, in data)
+}
+
+fn client_raw_finish(inout l.{cd.io, sd.io, wire}: Link, id: u64) -> bool {
+    deliver_fin(inout l.cd.io, inout l.sd.io, inout l.wire, id)
+}
+
+fn server_raw_finish(inout l.{cd.io, sd.io, wire}: Link, id: u64) -> bool {
+    deliver_fin(inout l.sd.io, inout l.cd.io, inout l.wire, id)
+}
+
+// A new stream of the client's transport that opens with `signal` and the
+// session it names.
+fn raw_stream(
+    inout l.{cd.io, sd.io, wire}: Link,
+    uni: bool,
+    signal: u64,
+    session: u64,
+    in rest: Slice[u8],
+) -> u64 {
+    let id = open_stream(inout l.cd.io, uni);
+    let mut bytes = varint(signal);
+    let _ = vput(inout bytes, session);
+    bytes.extend(in rest);
+    if client_raw_write(inout l, id, in bytes.as_slice()) {
+        id
+    } else {
+        NO_STREAM
+    }
+}
+
+// Poll the client once and hand its packet to the server's transport
+// without letting the server read it.
+fn client_send(inout l.{c, cd, sd.io, wire}: Link) -> bool {
+    let n = warp_client_poll(inout l.cd, inout l.c, inout l.wire.as_slice_mut());
+    n > 0 && warp_receive(inout l.sd.io, in l.wire[0..n]) == Result::Ok(())
+}
+
+fn datagram_frame(in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    frame.push(DATAGRAM_TYPE);
+    let _ = vput(inout frame, payload.len());
+    frame.extend(in payload);
+    frame
+}
+
+// A QUIC datagram the client's transport sends outside any session.
+fn raw_datagram(inout l.{sd.io}: Link, in payload: Slice[u8]) -> bool {
+    let frame = datagram_frame(in payload);
+    warp_receive(inout l.sd.io, in frame.as_slice()) == Result::Ok(())
+}
+
+fn datagram_room(peer: u64) -> Option[u64] {
+    if peer == 0 {
+        Option::None
+    } else {
+        Option::Some(peer -% TYPE_LEN)
+    }
+}
+
+// The path an HTTP Datagram of the client took: a QUIC datagram or a
+// capsule on the CONNECT stream.
+fn client_datagram(
+    inout l.{
+        c.conn.cfg.max_frame_payload,
+        c.conn.cfg.max_stream_buffer,
+        c.conn.error,
+        c.conn.r#out,
+        c.conn.peer_settings,
+        c.conn.pool,
+        c.conn.scratch,
+        c.conn.sent_settings,
+        c.conn.sess,
+        cd.io.peer_datagram,
+        sd.io
+    }: Link,
+    session: u64,
+    in payload: Slice[u8],
+) -> Option[DatagramPath] {
+    let room = datagram_room(l.cd.io.peer_datagram);
+    match client_core_send_datagram_prepare(inout l.c, room, session, in payload) {
+        Result::Ok(DgramSendPlan::SendQuic) => {
+            let frame = datagram_frame(in l.c.conn.scratch.as_slice());
+            if warp_receive(inout l.sd.io, in frame.as_slice()) != Result::Ok(()) {
+                return Option::None;
+            }
+            client_core_on_quic_datagram_sent(inout l.c);
+            Option::Some(DatagramPath::QuicDatagram)
+        },
+        Result::Ok(DgramSendPlan::SentCapsule) => Option::Some(DatagramPath::Capsule),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn server_datagram(
+    inout l.{
+        cd.io,
+        s.conn.cfg.max_frame_payload,
+        s.conn.cfg.max_stream_buffer,
+        s.conn.error,
+        s.conn.r#out,
+        s.conn.peer_settings,
+        s.conn.pool,
+        s.conn.scratch,
+        s.conn.sent_settings,
+        s.conn.sess,
+        sd.io.peer_datagram
+    }: Link,
+    session: u64,
+    in payload: Slice[u8],
+) -> Option[DatagramPath] {
+    let room = datagram_room(l.sd.io.peer_datagram);
+    match server_core_send_datagram_prepare(inout l.s, room, session, in payload) {
+        Result::Ok(DgramSendPlan::SendQuic) => {
+            let frame = datagram_frame(in l.s.conn.scratch.as_slice());
+            if warp_receive(inout l.cd.io, in frame.as_slice()) != Result::Ok(()) {
+                return Option::None;
+            }
+            server_core_on_quic_datagram_sent(inout l.s);
+            Option::Some(DatagramPath::QuicDatagram)
+        },
+        Result::Ok(DgramSendPlan::SentCapsule) => Option::Some(DatagramPath::Capsule),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn client_open(
+    inout l.{c.conn.error, c.conn.r#out, c.conn.pool, c.conn.sess, cd.io}: Link,
+    session: u64,
+    bidi: bool,
+) -> Result[u64, SessionError] {
+    warp_wt_open(inout l.cd, inout l.c.conn, session, bidi)
+}
+
+fn server_open(
+    inout l.{s.conn.error, s.conn.r#out, s.conn.pool, s.conn.sess, sd.io}: Link,
+    session: u64,
+    bidi: bool,
+) -> Result[u64, SessionError] {
+    warp_wt_open(inout l.sd, inout l.s.conn, session, bidi)
+}
+
+fn opened(result: Result[u64, SessionError]) -> u64 {
+    match result {
+        Result::Ok(id) => id,
+        Result::Err(_) => NO_STREAM,
+    }
+}
+
+// Queue all of `data` on a WebTransport stream and deliver what the write
+// put on the wire.
+fn client_write(
+    inout l.{
+        c.conn,
+        cd.dec.acknowledged,
+        cd.dec.r#out,
+        cd.dec.table.inserted,
+        cd.enc.r#out,
+        cd.io,
+        sd.io,
+        wire
+    }: Link,
+    id: u64,
+    in data: Slice[u8],
+) -> Result[Unit, SessionError] {
+    match warp_wt_write(inout l.cd, inout l.c.conn, id, in data, inout l.wire.as_slice_mut()) {
+        Result::Ok(t) => {
+            if t.bytes != data.len()
+                || (t.wire > 0
+                    && warp_receive(inout l.sd.io, in l.wire[0..t.wire]) != Result::Ok(()))
+            {
+                return Result::Err(SessionError::Connection);
+            }
+            Result::Ok(())
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn server_write(
+    inout l.{
+        cd.io,
+        s.conn,
+        sd.dec.acknowledged,
+        sd.dec.r#out,
+        sd.dec.table.inserted,
+        sd.enc.r#out,
+        sd.io,
+        wire
+    }: Link,
+    id: u64,
+    in data: Slice[u8],
+) -> Result[Unit, SessionError] {
+    match warp_wt_write(inout l.sd, inout l.s.conn, id, in data, inout l.wire.as_slice_mut()) {
+        Result::Ok(t) => {
+            if t.bytes != data.len()
+                || (t.wire > 0
+                    && warp_receive(inout l.cd.io, in l.wire[0..t.wire]) != Result::Ok(()))
+            {
+                return Result::Err(SessionError::Connection);
+            }
+            Result::Ok(())
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn client_finish(
+    inout l.{
+        c.conn.r#out,
+        c.conn.pool,
+        c.conn.sess.w_flags,
+        c.conn.sess.w_held_q,
+        c.conn.sess.w_id,
+        c.conn.sess.w_session,
+        cd.io
+    }: Link,
+    id: u64,
+) -> bool {
+    warp_wt_finish(inout l.cd, inout l.c.conn, id) == Result::Ok(())
+}
+
+fn server_finish(
+    inout l.{
+        s.conn.r#out,
+        s.conn.pool,
+        s.conn.sess.w_flags,
+        s.conn.sess.w_held_q,
+        s.conn.sess.w_id,
+        s.conn.sess.w_session,
+        sd.io
+    }: Link,
+    id: u64,
+) -> bool {
+    warp_wt_finish(inout l.sd, inout l.s.conn, id) == Result::Ok(())
+}
+
+// Read a stream until its FIN or until nothing more has arrived, and check
+// the bytes and whether the FIN came.
+fn server_reads(
+    inout l.{
+        s.conn.pool,
+        s.conn.scratch,
+        s.conn.sess.w_flags,
+        s.conn.sess.w_held_q,
+        s.conn.sess.w_id,
+        s.conn.sess.w_session,
+        sd.io
+    }: Link,
+    id: u64,
+    in want: Slice[u8],
+    fin: bool,
+) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    let mut buf = filled(READ_BYTES, 0);
+    let mut finished = false;
+    loop {
+        match warp_wt_read(inout l.sd, inout l.s.conn, id, inout buf.as_slice_mut()) {
+            Result::Ok(t) => {
+                got.extend(in buf[0..t.bytes]);
+                if t.fin {
+                    finished = true;
+                    break;
+                }
+                if t.bytes == 0 {
+                    break;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+    }
+    finished == fin && got.as_slice().eq(in want)
+}
+
+fn client_reads(
+    inout l.{
+        c.conn.pool,
+        c.conn.scratch,
+        c.conn.sess.w_flags,
+        c.conn.sess.w_held_q,
+        c.conn.sess.w_id,
+        c.conn.sess.w_session,
+        cd.io
+    }: Link,
+    id: u64,
+    in want: Slice[u8],
+    fin: bool,
+) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    let mut buf = filled(READ_BYTES, 0);
+    let mut finished = false;
+    loop {
+        match warp_wt_read(inout l.cd, inout l.c.conn, id, inout buf.as_slice_mut()) {
+            Result::Ok(t) => {
+                got.extend(in buf[0..t.bytes]);
+                if t.fin {
+                    finished = true;
+                    break;
+                }
+                if t.bytes == 0 {
+                    break;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+    }
+    finished == fin && got.as_slice().eq(in want)
+}
+
+fn drained(
+    inout batch.{
+        http.kinds,
+        http.words,
+        http.wpos,
+        next_http,
+        next_session,
+        sessions.kinds,
+        sessions.words
+    }: EventBatch
+) -> bool {
+    next_event(inout batch).kind == EventKind::NoEvent
+}
+
+fn bytes_are(in batch: EventBatch, part: EventSpan, in want: Slice[u8]) -> bool {
+    let got = event_bytes(in batch, part);
+    got.as_slice().eq(in want)
+}
+
+// Whether the batch holds a stream event for `stream` of `session`.
+fn announces(sink batch: EventBatch, session: u64, stream: u64, bidi: bool) -> bool {
+    let mut events = batch;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            return false;
+        }
+        if e.kind == EventKind::SessionStream
+            && e.id == session
+            && e.stream_id == stream
+            && e.bidi == bidi
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_session(inout l.{c, cd}: Link, in protocol: Str) -> Result[u64, ClientError] {
+    let none = headers_new();
+    warp_request(
+        inout l.cd,
+        inout l.c,
+        in "CONNECT".as_bytes(),
+        in "https".as_bytes(),
+        in "prism.test".as_bytes(),
+        in "/wt".as_bytes(),
+        in protocol.as_bytes(),
+        in none,
+        in "".as_bytes(),
+        false,
+    )
+}
+
+// The server's view of a CONNECT for `protocol`: one event, for this stream.
+fn connect(inout l: Link, in protocol: Str, webtransport: bool) -> Option[u64] {
+    let id = match open_session(inout l, in protocol) {
+        Result::Ok(id) => id,
+        Result::Err(_) => return Option::None,
+    };
+    if !step(inout l) {
+        return Option::None;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    let named = match e.protocol {
+        Option::Some(span) => is_text(in events, span, in protocol),
+        Option::None => false,
+    };
+    if e.kind != EventKind::Connect
+        || e.id != id
+        || e.webtransport != webtransport
+        || !named
+        || !drained(inout events)
+    {
+        return Option::None;
+    }
+    Option::Some(id)
+}
+
+fn accept(inout l.{s, sd.enc, sd.huff}: Link, id: u64) -> bool {
+    let none = headers_new();
+    warp_accept_session(inout l.sd, inout l.s, id, in none) == Result::Ok(())
+}
+
+// Accept `id` and see the client learn of it.
+fn establish(inout l: Link, id: u64) -> bool {
+    if !accept(inout l, id) || !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.c.conn);
+    let e = next_event(inout events);
+    e.kind == EventKind::SessionEstablished && e.id == id && e.status == OK && drained(inout events)
+}
+
+// An established WebTransport session.
+fn session(inout l: Link) -> Option[u64] {
+    let id = match connect(inout l, in "webtransport", true) {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    if establish(inout l, id) {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}
+
+fn close_server(
+    inout l.{
+        s.conn.cmd,
+        s.conn.error,
+        s.conn.r#out,
+        s.conn.pool,
+        s.conn.sess,
+        s.conn.sev,
+        s.conn.stats.responses,
+        s.conn.unparsed,
+        s.r_id,
+        s.r_reply
+    }: Link,
+    id: u64,
+    code: u32,
+    in reason: Slice[u8],
+) -> Result[Option[u64], SendError] {
+    server_core_close_session(inout l.s, id, code, in reason)
+}
+
+fn healthy_pair(in l: Link) -> bool {
+    l.c.conn.error == Option::None && l.s.conn.error == Option::None
+}
+
+fn settings_offer_extended_connect_datagrams_and_webtransport() -> bool eff [Fail[WarpError]] {
+    let l = session_link();
+    let offered = match l.c.conn.peer_settings {
+        Option::Some(p) =>
+            p.enable_connect_protocol
+                && p.h3_datagram
+                && p.webtransport_max_sessions == Option::Some(SESSIONS)
+                && p.no_rfc7540_priorities,
+        Option::None => false,
+    };
+    // Without QUIC DATAGRAM frames, SETTINGS_H3_DATAGRAM is not sent.
+    let plain = wt_link(wt_config(SESSIONS), wt_config(SESSIONS), false);
+    let hidden = match plain.c.conn.peer_settings {
+        Option::Some(p) => !p.h3_datagram,
+        Option::None => false,
+    };
+    offered
+        && hidden
+        && !plain.s.conn.sent_settings.h3_datagram
+        && plain.s.conn.sent_settings.enable_connect_protocol
+}
+
+// Open a raw client's control stream with SETTINGS that hold one pair.
+fn open_settings(inout r.{raw, sd.io, wire}: RawClient, id: u64, value: u64) {
+    let mut payload = varint(id);
+    let _ = vput(inout payload, value);
+    let mut opening = varint(STREAM_CONTROL);
+    add_record(inout opening, FRAME_SETTINGS, in payload.as_slice());
+    let _ = open_with(inout r, true, in opening.as_slice());
+}
+
+// The server's connection error for those SETTINGS.
+fn settings_outcome(id: u64, value: u64) -> u64 eff [Fail[WarpError]] {
+    let mut r = raw_client(h3_config());
+    open_settings(inout r, id, value);
+    connection_code(inout r)
+}
+
+fn offered_sessions(id: u64) -> bool eff [Fail[WarpError]] {
+    let mut r = raw_client(h3_config());
+    open_settings(inout r, id, OFFERED_SESSIONS);
+    if !serve(inout r) {
+        return false;
+    }
+    match r.s.conn.peer_settings {
+        Option::Some(p) => p.webtransport_max_sessions == Option::Some(OFFERED_SESSIONS),
+        Option::None => false,
+    }
+}
+
+fn boolean_settings_other_than_zero_or_one_are_errors() -> bool eff [Fail[WarpError]] {
+    settings_outcome(SETTING_ENABLE_CONNECT, NOT_BOOLEAN) == SETTINGS_ERROR
+        && settings_outcome(SETTING_H3_DATAGRAM, NOT_BOOLEAN) == SETTINGS_ERROR
+        && settings_outcome(SETTING_NO_PRIORITIES, NOT_BOOLEAN) == SETTINGS_ERROR
+        && settings_outcome(SETTING_ENABLE_WEBTRANSPORT, NOT_BOOLEAN) == SETTINGS_ERROR
+        && offered_sessions(SETTING_MAX_SESSIONS_DRAFT07)
+        && offered_sessions(SETTING_MAX_SESSIONS)
+}
+
+fn webtransport_streams_and_quic_datagrams_round_trip() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    // A client bidi stream, a client uni stream and a datagram.
+    let bidi = opened(client_open(inout l, sid, true));
+    if client_write(inout l, bidi, in "ping over wt".as_bytes()) != Result::Ok(())
+        || !client_finish(inout l, bidi)
+    {
+        return false;
+    }
+    let uni = opened(client_open(inout l, sid, false));
+    if client_write(inout l, uni, in "one way".as_bytes()) != Result::Ok(())
+        || !client_finish(inout l, uni)
+        || client_datagram(inout l, sid, in "dgram-c".as_bytes())
+            != Option::Some(DatagramPath::QuicDatagram)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let mut seen_bidi = false;
+    let mut seen_uni = false;
+    let mut seen_dgram = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionStream && e.id == sid && e.stream_id == bidi && e.bidi {
+            seen_bidi = true;
+        } else if e.kind == EventKind::SessionStream
+            && e.id == sid
+            && e.stream_id == uni
+            && !e.bidi
+        {
+            seen_uni = true;
+        } else if e.kind == EventKind::SessionDatagram
+            && e.id == sid
+            && bytes_are(in events, e.body, in "dgram-c".as_bytes())
+        {
+            seen_dgram = true;
+        } else {
+            return false;
+        }
+    }
+    if !seen_bidi
+        || !seen_uni
+        || !seen_dgram
+        || warp_wt_session_of(in l.s.conn, bidi) != Option::Some(sid)
+        || !server_reads(inout l, bidi, in "ping over wt".as_bytes(), true)
+        || !server_reads(inout l, uni, in "one way".as_bytes(), true)
+        || server_write(inout l, bidi, in "pong".as_bytes()) != Result::Ok(())
+        || !server_finish(inout l, bidi)
+    {
+        return false;
+    }
+    // Server-initiated streams and datagrams.
+    let sbidi = opened(server_open(inout l, sid, true));
+    if server_write(inout l, sbidi, in "from server".as_bytes()) != Result::Ok(()) {
+        return false;
+    }
+    let suni = opened(server_open(inout l, sid, false));
+    if server_write(inout l, suni, in "push-ish".as_bytes()) != Result::Ok(())
+        || !server_finish(inout l, suni)
+        || server_datagram(inout l, sid, in "dgram-s".as_bytes())
+            != Option::Some(DatagramPath::QuicDatagram)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let mut announced_bidi = false;
+    let mut announced_uni = false;
+    let mut answered = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout replies);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionStream && e.stream_id == sbidi && e.bidi {
+            announced_bidi = true;
+        } else if e.kind == EventKind::SessionStream && e.stream_id == suni && !e.bidi {
+            announced_uni = true;
+        } else if e.kind == EventKind::SessionDatagram
+            && bytes_are(in replies, e.body, in "dgram-s".as_bytes())
+        {
+            answered = true;
+        }
+    }
+    if !announced_bidi
+        || !announced_uni
+        || !answered
+        || !client_reads(inout l, bidi, in "pong".as_bytes(), true)
+        || !client_reads(inout l, sbidi, in "from server".as_bytes(), false)
+        || !client_reads(inout l, suni, in "push-ish".as_bytes(), true)
+        || client_write(inout l, sbidi, in "reply".as_bytes()) != Result::Ok(())
+    {
+        return false;
+    }
+    // The server closes the session: the client sees the code and reason,
+    // and the open stream is reset with WT_SESSION_GONE.
+    if close_server(inout l, sid, CLOSE_CODE, in "done here".as_bytes()) != Result::Ok(Option::None)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut closing = warp_events(inout l.c.conn);
+    let e = next_event(inout closing);
+    if e.kind != EventKind::SessionClosed
+        || e.id != sid
+        || e.code != widen_u64(CLOSE_CODE)
+        || e.reset != Option::None
+        || !bytes_are(in closing, e.body, in "done here".as_bytes())
+        || peer_reset(inout l.cd.io, sbidi) != Option::Some(CODE_WT_SESSION_GONE)
+        || client_write(inout l, sbidi, in "x".as_bytes())
+            != Result::Err(SessionError::UnknownStream)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let stats = l.s.conn.sess.stats;
+    l.s.r_id.is_empty()
+        && l.s.conn.sess.w_id.is_empty()
+        && stats.sessions == 1
+        && stats.datagrams_received == 1
+        && stats.datagrams_sent == 1
+        && healthy_pair(in l)
+}
+
+fn without_quic_datagrams_http_datagrams_use_capsules() -> bool eff [Fail[WarpError]] {
+    let mut l = wt_link(wt_config(SESSIONS), wt_config(SESSIONS), false);
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if client_datagram(inout l, sid, in "capsule me".as_bytes())
+        != Option::Some(DatagramPath::Capsule)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    if e.kind != EventKind::SessionDatagram
+        || e.id != sid
+        || !bytes_are(in events, e.body, in "capsule me".as_bytes())
+        || !drained(inout events)
+        || server_datagram(inout l, sid, in "back".as_bytes())
+            != Option::Some(DatagramPath::Capsule)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let back = next_event(inout replies);
+    if back.kind != EventKind::SessionDatagram
+        || back.id != sid
+        || !bytes_are(in replies, back.body, in "back".as_bytes())
+        || !drained(inout replies)
+        || client_core_close_session(inout l.c, sid, APP_CODE, in "client bye".as_bytes())
+            != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    // The server is told, and discharges the session with its own close.
+    let mut closing = warp_events(inout l.s.conn);
+    let closed = next_event(inout closing);
+    if closed.kind != EventKind::SessionClosed
+        || closed.id != sid
+        || closed.code != widen_u64(APP_CODE)
+        || closed.reset != Option::None
+        || !bytes_are(in closing, closed.body, in "client bye".as_bytes())
+        || !drained(inout closing)
+    {
+        return false;
+    }
+    let _ = close_server(inout l, sid, 0, in "".as_bytes());
+    step(inout l) && l.s.r_id.is_empty() && l.c.c_id.is_empty()
+}
+
+fn a_tunnel_protocol_carries_http_datagrams_only() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match connect(inout l, in "connect-udp", false) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let mut fields = headers_new();
+    field(inout fields, in "capsule-protocol", in "?1");
+    if warp_accept_session(inout l.sd, inout l.s, sid, in fields) != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let e = next_event(inout replies);
+    // Context ID 0 then a UDP payload: opaque to HTTP Datagrams.
+    if e.kind != EventKind::SessionEstablished
+        || !has_field(in replies, e.headers, in "capsule-protocol", in "?1")
+        || client_datagram(inout l, sid, in "\x00udp".as_bytes()) == Option::None
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let got = next_event(inout events);
+    // A tunnel has no WebTransport streams.
+    if got.kind != EventKind::SessionDatagram
+        || !bytes_are(in events, got.body, in "\x00udp".as_bytes())
+        || server_open(inout l, sid, true) != Result::Err(SessionError::NotWebTransport)
+        || close_server(inout l, sid, 0, in "".as_bytes()) != Result::Ok(Option::None)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut closing = warp_events(inout l.c.conn);
+    let closed = next_event(inout closing);
+    closed.kind == EventKind::SessionClosed
+        && closed.code == 0
+        && closed.reset == Option::None
+        && drained(inout closing)
+}
+
+fn streams_before_acceptance_are_held_then_released() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match connect(inout l, in "webtransport", true) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    // The client knows nothing yet, so a peer racing the response writes
+    // the stream and the datagram itself.
+    let early = raw_stream(inout l, true, UNI_SIGNAL, sid, in "early bytes".as_bytes());
+    let mut quarter = varint(sid >> QUARTER_SHIFT);
+    quarter.extend(in "e".as_bytes());
+    if !raw_datagram(inout l, in quarter.as_slice()) || !step(inout l) {
+        return false;
+    }
+    let mut before = warp_events(inout l.s.conn);
+    if !drained(inout before) || !establish(inout l, sid) {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let mut stream = false;
+    let mut datagram = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionStream && e.stream_id == early && !e.bidi {
+            stream = true;
+        }
+        if e.kind == EventKind::SessionDatagram && bytes_are(in events, e.body, in "e".as_bytes()) {
+            datagram = true;
+        }
+    }
+    stream && datagram && server_reads(inout l, early, in "early bytes".as_bytes(), false)
+}
+
+fn held_stream_bound_and_gone_sessions_are_refused() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    // Streams naming a session that does not exist yet are held up to the
+    // bound, then refused.
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    for i in 0..HELD_STREAMS {
+        let id = raw_stream(inout l, false, BIDI_SIGNAL, ABSENT_SESSION, in "".as_bytes());
+        if i == 0 {
+            first = id;
+        }
+        last = id;
+    }
+    if !step(inout l)
+        || stopped(inout l.cd.io, last) != Option::Some(CODE_WT_BUFFERED_STREAM_REJECTED)
+        || stopped(inout l.cd.io, first) != Option::None
+        || l.s.conn.sess.stats.streams_rejected != 1
+    {
+        return false;
+    }
+    // A request is not a session: a stream that names it is refused.
+    let req = match get(inout l, in "/") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let none = headers_new();
+    if warp_response(inout l.sd, inout l.s, req, NO_CONTENT, in none, in "".as_bytes())
+        != Result::Ok(())
+    {
+        return false;
+    }
+    let late = raw_stream(inout l, false, BIDI_SIGNAL, req, in "".as_bytes());
+    if !step(inout l) || stopped(inout l.cd.io, late) != Option::Some(CODE_WT_SESSION_GONE) {
+        return false;
+    }
+    // A session ID that is not a client bidi stream ID.
+    let _ = raw_stream(inout l, false, BIDI_SIGNAL, NOT_A_SESSION, in "".as_bytes());
+    let _ = step(inout l);
+    l.s.conn.error == Option::Some(ConnectionError::BadStreamId(NOT_A_SESSION))
+        && l.sd.io.closed == Option::Some(ID_ERROR)
+}
+
+fn a_leaked_session_is_detected_and_ends_the_session() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let stream = opened(client_open(inout l, sid, true));
+    if client_write(inout l, stream, in "x".as_bytes()) != Result::Ok(()) || !step(inout l) {
+        return false;
+    }
+    let mut seen = warp_events(inout l.s.conn);
+    let _ = next_event(inout seen);
+    server_core_on_leaked(inout l.s, inout l.sd.dec, sid);
+    if !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.c.conn);
+    let mut closed = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionClosed
+            && e.id == sid
+            && e.code == 0
+            && e.body.len == 0
+            && e.reset == Option::Some(CODE_INTERNAL_ERROR)
+        {
+            closed = true;
+        }
+    }
+    closed
+        && l.s.conn.stats.leaked_responders == 1
+        && peer_reset(inout l.cd.io, sid) == Option::Some(CODE_INTERNAL_ERROR)
+        && peer_reset(inout l.cd.io, stream) == Option::Some(CODE_WT_SESSION_GONE)
+}
+
+fn refusals_and_limits() -> bool eff [Fail[WarpError]] {
+    // Refusing a session with a status is an ordinary response.
+    let mut l = session_link();
+    let sid = match connect(inout l, in "webtransport", true) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let none = headers_new();
+    if warp_response(inout l.sd, inout l.s, sid, FORBIDDEN, in none, in "no".as_bytes())
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let e = next_event(inout replies);
+    if e.kind != EventKind::Response
+        || e.id != sid
+        || e.status != widen_u64(FORBIDDEN)
+        || !is_text(in replies, e.body, in "no")
+        || client_open(inout l, sid, true) != Result::Err(SessionError::NotEstablished)
+        || !step(inout l)
+        || !l.s.r_id.is_empty()
+    {
+        return false;
+    }
+    // An ordinary request cannot be accepted as a session.
+    let mut plain = session_link();
+    let req = match get(inout plain, in "/") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout plain)
+        || warp_accept_session(inout plain.sd, inout plain.s, req, in none)
+            != Result::Err(SendError::NotExtendedConnect)
+    {
+        return false;
+    }
+    // A server that allows one session rejects a second.
+    let mut one = wt_link(wt_config(SINGLE_SESSION), wt_config(SINGLE_SESSION), true);
+    let first = match session(inout one) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let second = match open_session(inout one, in "webtransport") {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    if !step(inout one) {
+        return false;
+    }
+    let mut events = warp_events(inout one.s.conn);
+    let failed = next_event(inout events);
+    if failed.kind != EventKind::RequestFailed
+        || failed.id != second
+        || failed.code != CODE_REQUEST_REJECTED
+        || !drained(inout events)
+    {
+        return false;
+    }
+    // A bad close reason leaves the session open.
+    let bad = filled(BAD_REASON_BYTES, NOT_UTF8);
+    let long = filled(LONG_REASON, BYTE_A);
+    if close_server(inout one, first, 0, in bad.as_slice())
+        != Result::Err(SendError::BadCloseReason)
+        || close_server(inout one, first, 0, in long.as_slice())
+            != Result::Err(SendError::BadCloseReason)
+        || close_server(inout one, first, 0, in "ok".as_bytes()) != Result::Ok(Option::None)
+    {
+        return false;
+    }
+    // The client does not open a session the server did not offer, or
+    // before the server's SETTINGS arrive.
+    let mut unoffered = wt_link(wt_config(SINGLE_SESSION), h3_config(), true);
+    let mut early = link_new(wt_config(SINGLE_SESSION), wt_config(SINGLE_SESSION), wide_limits());
+    open_session(inout unoffered, in "webtransport") == Result::Err(ClientError::Unsupported)
+        && open_session(inout early, in "webtransport") == Result::Err(ClientError::NotReady)
+}
+
+fn webtransport_application_error_codes_cross_the_wire() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let stream = opened(client_open(inout l, sid, true));
+    if client_write(inout l, stream, in "abc".as_bytes()) != Result::Ok(())
+        || !step(inout l)
+        || warp_wt_reset(inout l.cd, inout l.c.conn, stream, APP_CODE) != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    // Bytes the server already held are delivered, then the reset.
+    let mut buf = filled(SHORT_READ, 0);
+    let held = match warp_wt_read(inout l.sd, inout l.s.conn, stream, inout buf.as_slice_mut()) {
+        Result::Ok(t) => t.bytes,
+        Result::Err(_) => 0,
+    };
+    let reset = match warp_wt_read(inout l.sd, inout l.s.conn, stream, inout buf.as_slice_mut()) {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e),
+    };
+    if held != HELD_BYTES || reset != Option::Some(SessionError::StreamReset(APP_CODE_ON_WIRE)) {
+        return false;
+    }
+    // STOP_SENDING from the server fails the client's next write.
+    let stopped_stream = opened(client_open(inout l, sid, true));
+    client_write(inout l, stopped_stream, in "abc".as_bytes()) == Result::Ok(())
+        && step(inout l)
+        && warp_wt_stop_sending(inout l.sd, inout l.s.conn, stopped_stream, STOP_CODE)
+            == Result::Ok(())
+        && step(inout l)
+        && client_write(inout l, stopped_stream, in "more".as_bytes())
+            == Result::Err(SessionError::StreamReset(STOP_CODE_ON_WIRE))
+}
+
+// The code the server reset a CONNECT with these pseudo-headers with, sent
+// past the client's HTTP/3 layer.
+fn raw_connect(inout l: Link, in method: Str) -> Option[u64] {
+    let mut fields = headers_new();
+    field(inout fields, in ":method", in method);
+    field(inout fields, in ":protocol", in "webtransport");
+    field(inout fields, in ":scheme", in "https");
+    field(inout fields, in ":authority", in "a");
+    field(inout fields, in ":path", in "/");
+    let id = open_stream(inout l.cd.io, false);
+    let mut encoder = static_encoder();
+    let frame = headers_frame(inout encoder, id, in fields);
+    if !client_raw_write(inout l, id, in frame.as_slice()) || !step(inout l) {
+        return Option::None;
+    }
+    peer_reset(inout l.cd.io, id)
+}
+
+fn malformed_datagrams_and_capsules() -> bool eff [Fail[WarpError]] {
+    // A quarter stream ID past the stream ID space.
+    let mut past = session_link();
+    let quarter = varint(QUARTER_PAST_SPACE);
+    let _ = raw_datagram(inout past, in quarter.as_slice());
+    let _ = step(inout past);
+    if past.s.conn.error != Option::Some(ConnectionError::Datagram)
+        || past.sd.io.closed != Option::Some(CODE_DATAGRAM_ERROR)
+    {
+        return false;
+    }
+    // A datagram when HTTP Datagrams were never offered.
+    let mut unoffered = wt_link(h3_config(), h3_config(), true);
+    let _ = raw_datagram(inout unoffered, in "\x00\x01\x02".as_bytes());
+    let _ = step(inout unoffered);
+    if unoffered.s.conn.error != Option::Some(ConnectionError::Datagram) {
+        return false;
+    }
+    // A datagram for no session is dropped and counted.
+    let mut dropped = session_link();
+    if !raw_datagram(inout dropped, in "\x09\x01".as_bytes())
+        || !step(inout dropped)
+        || !healthy_pair(in dropped)
+        || dropped.s.conn.sess.stats.datagrams_dropped != 1
+    {
+        return false;
+    }
+    // An oversized DATAGRAM capsule resets the CONNECT stream and ends the
+    // session, which the server still closes.
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let mut capsule = varint(datagram_type());
+    let _ = vput(inout capsule, HUGE_CAPSULE);
+    let frame = record(FRAME_DATA, in capsule.as_slice());
+    if !client_raw_write(inout l, sid, in frame.as_slice()) || !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let mut failed = false;
+    let mut closed = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::RequestFailed && e.code == CODE_DATAGRAM_ERROR {
+            failed = true;
+        }
+        if e.kind == EventKind::SessionClosed && e.reset == Option::Some(CODE_DATAGRAM_ERROR) {
+            closed = true;
+        }
+    }
+    let discharged = match close_server(inout l, sid, 0, in "".as_bytes()) {
+        Result::Ok(Option::Some(_)) => true,
+        _ => false,
+    };
+    if !failed
+        || !closed
+        || !discharged
+        || peer_reset(inout l.cd.io, sid) != Option::Some(CODE_DATAGRAM_ERROR)
+    {
+        return false;
+    }
+    // :protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL, and on a GET
+    // even where it is enabled.
+    let mut plain = wt_link(h3_config(), h3_config(), false);
+    if raw_connect(inout plain, in "CONNECT") != Option::Some(CODE_MESSAGE_ERROR) {
+        return false;
+    }
+    let mut offered = wt_link(wt_config(SESSIONS), wt_config(SESSIONS), false);
+    raw_connect(inout offered, in "GET") == Option::Some(CODE_MESSAGE_ERROR)
+}
+
+fn capsule(inout bytes: ChunkSeq[u8], kind: u64, in value: Slice[u8]) {
+    add_record(inout bytes, kind, in value);
+}
+
+fn drain_and_unknown_capsules() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let mut capsules = ChunkSeq::new[u8]();
+    capsule(inout capsules, CAPSULE_UNKNOWN, in "skip me".as_bytes());
+    capsule(inout capsules, drain_type(), in "".as_bytes());
+    // One capsule stream split over two DATA frames.
+    let cut = CAPSULE_CUT;
+    let len = capsules.len();
+    let mut wire = record(FRAME_DATA, in capsules[0..cut]);
+    add_record(inout wire, FRAME_DATA, in capsules[cut..len]);
+    if !client_raw_write(inout l, sid, in wire.as_slice()) || !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    if e.kind != EventKind::Draining || e.id != sid || !drained(inout events) {
+        return false;
+    }
+    // A FIN on the CONNECT stream ends the session with code 0.
+    if !client_raw_finish(inout l, sid) || !step(inout l) {
+        return false;
+    }
+    let mut closing = warp_events(inout l.s.conn);
+    let closed = next_event(inout closing);
+    if closed.kind != EventKind::SessionClosed
+        || closed.code != 0
+        || closed.reset != Option::None
+        || !drained(inout closing)
+    {
+        return false;
+    }
+    let _ = close_server(inout l, sid, 0, in "".as_bytes());
+    step(inout l) && l.s.r_id.is_empty()
+}
+
+fn large_and_finished_unidirectional_streams_arrive_whole() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    // A payload larger than the read buffer, and a tiny stream whose FIN
+    // arrives in the same read as its header.
+    let mut big = ChunkSeq::new[u8]();
+    for i in 0..BIG_STREAM {
+        big.push(wrapping_u8(i));
+    }
+    let large = raw_stream(inout l, true, UNI_SIGNAL, sid, in big.as_slice());
+    let tiny = raw_stream(inout l, true, UNI_SIGNAL, sid, in "hi".as_bytes());
+    if !client_raw_finish(inout l, large) || !client_raw_finish(inout l, tiny) || !step(inout l) {
+        return false;
+    }
+    let mut seen = warp_events(inout l.s.conn);
+    let mut large_seen = false;
+    let mut tiny_seen = false;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout seen);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionStream && !e.bidi {
+            large_seen = large_seen || e.stream_id == large;
+            tiny_seen = tiny_seen || e.stream_id == tiny;
+        }
+    }
+    large_seen
+        && tiny_seen
+        && server_reads(inout l, large, in big.as_slice(), true)
+        && server_reads(inout l, tiny, in "hi".as_bytes(), true)
+}
+
+fn an_early_stream_racing_its_connect_in_one_poll_is_held() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match open_session(inout l, in "webtransport") {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    // The CONNECT and a stream naming it arrive before the server polls.
+    if !client_send(inout l) {
+        return false;
+    }
+    let early = raw_stream(inout l, true, UNI_SIGNAL, sid, in "race".as_bytes());
+    if !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    if e.kind != EventKind::Connect || e.id != sid || !establish(inout l, sid) {
+        return false;
+    }
+    let released = warp_events(inout l.s.conn);
+    announces(sink released, sid, early, false)
+        && server_reads(inout l, early, in "race".as_bytes(), false)
+        && l.s.conn.sess.stats.streams_rejected == 0
+}
+
+fn a_burst_of_server_streams_does_not_close_the_connection() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    for _ in 0..BURST {
+        let id = opened(server_open(inout l, sid, true));
+        if server_write(inout l, id, in "x".as_bytes()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    if !step(inout l) || !healthy_pair(in l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.c.conn);
+    let mut announced: u64 = 0;
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::SessionStream && e.id == sid {
+            announced = announced +% 1;
+        }
+    }
+    announced == BURST
+}
+
+fn a_truncated_capsule_at_the_servers_fin_is_an_error() -> bool eff [Fail[WarpError]] {
+    let mut l = wt_link(wt_config(SESSIONS), wt_config(SESSIONS), false);
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    // A DATAGRAM capsule that declares more than it holds, then FIN.
+    let mut capsules = varint(datagram_type());
+    let _ = vput(inout capsules, TRUNCATED_LENGTH);
+    capsules.extend(in "ab".as_bytes());
+    let frame = record(FRAME_DATA, in capsules.as_slice());
+    if !server_raw_write(inout l, sid, in frame.as_slice())
+        || !server_raw_finish(inout l, sid)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.c.conn);
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            return false;
+        }
+        if e.kind == EventKind::SessionClosed && e.id == sid {
+            return e.reset == Option::Some(CODE_MESSAGE_ERROR);
+        }
+    }
+    false
+}
+
+fn a_bad_close_reason_leaves_the_client_session_closable() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    let sid = match session(inout l) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let bad = filled(BAD_REASON_BYTES, NOT_UTF8);
+    if client_core_close_session(inout l.c, sid, APP_CODE, in bad.as_slice())
+        != Result::Err(SessionError::BadReason)
+        || client_core_close_session(inout l.c, sid, APP_CODE, in "bye".as_bytes())
+            != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    e.kind == EventKind::SessionClosed
+        && e.id == sid
+        && e.code == widen_u64(APP_CODE)
+        && bytes_are(in events, e.body, in "bye".as_bytes())
+        && close_server(inout l, sid, 0, in "".as_bytes()) != Result::Err(SendError::StreamGone)
+}
+
+// The server's transport reads exactly the signal and the session ID of a
+// stream the client opens.
+fn opens_with(inout l.{c, cd, sd.io, wire}: Link, session: u64, bidi: bool, signal: u8) -> bool {
+    let stream = opened(client_open(inout l, session, bidi));
+    if !client_send(inout l) {
+        return false;
+    }
+    let mut buf = filled(READ_BYTES, 0);
+    let got = warp_read(inout l.sd.io, stream, inout buf.as_slice_mut());
+    let mut want = ChunkSeq::new[u8]();
+    want.push(VARINT_TWO_BYTES);
+    want.push(signal);
+    want.push(wrapping_u8(session));
+    let len = got.len;
+    if len != SIGNAL_BYTES {
+        return false;
+    }
+    buf[0..len].eq(in want.as_slice())
+}
+
+fn stream_headers_have_the_wire_encoding() -> bool eff [Fail[WarpError]] {
+    let mut l = session_link();
+    if session(inout l) != Option::Some(FIRST_SESSION)
+        || session(inout l) != Option::Some(SECOND_SESSION)
+    {
+        return false;
+    }
+    opens_with(inout l, FIRST_SESSION, true, BIDI_SIGNAL_BYTE)
+        && opens_with(inout l, SECOND_SESSION, false, UNI_SIGNAL_BYTE)
+}
+
+// The first WebTransport scenario that does not hold, counted from 1; 0
+// when all of them do.
+pub fn h3_webtransport_failure() -> u64 {
+    handle Fail[WarpError] in {
+        if !settings_offer_extended_connect_datagrams_and_webtransport() {
+            1
+        } else if !boolean_settings_other_than_zero_or_one_are_errors() {
+            2
+        } else if !webtransport_streams_and_quic_datagrams_round_trip() {
+            3
+        } else if !without_quic_datagrams_http_datagrams_use_capsules() {
+            4
+        } else if !a_tunnel_protocol_carries_http_datagrams_only() {
+            5
+        } else if !streams_before_acceptance_are_held_then_released() {
+            6
+        } else if !held_stream_bound_and_gone_sessions_are_refused() {
+            7
+        } else if !a_leaked_session_is_detected_and_ends_the_session() {
+            8
+        } else if !refusals_and_limits() {
+            9
+        } else if !webtransport_application_error_codes_cross_the_wire() {
+            10
+        } else if !malformed_datagrams_and_capsules() {
+            11
+        } else if !drain_and_unknown_capsules() {
+            12
+        } else if !large_and_finished_unidirectional_streams_arrive_whole() {
+            13
+        } else if !an_early_stream_racing_its_connect_in_one_poll_is_held() {
+            14
+        } else if !a_burst_of_server_streams_does_not_close_the_connection() {
+            15
+        } else if !a_truncated_capsule_at_the_servers_fin_is_an_error() {
+            16
+        } else if !a_bad_close_reason_leaves_the_client_session_closable() {
+            17
+        } else if !stream_headers_have_the_wire_encoding() {
+            18
+        } else {
+            0
+        }
+    } with {
+        return code => code,
+        raise(_, _) => 1,
+    }
+}

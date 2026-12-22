@@ -2214,7 +2214,7 @@ fn item_name(in l: L, it: u32) -> u32 {
             Option::Some(e) => e.name,
             Option::None => none(),
         }
-    } else if node.kind == ITEM_CONSTANT {
+    } else if node.kind == ITEM_CONSTANT && constant_at(in l, w(node.node)).public {
         constant_at(in l, w(node.node)).name
     } else {
         none()
@@ -4186,19 +4186,6 @@ fn at_closed_enum(in l: L) -> bool {
     at_text(in l, 0, in "repr") && nth(in l, 1) != k_l_brace()
 }
 
-// One variant of a closed enum: its name, the span of the name, and the
-// discriminant with the span it was written at.
-copy struct Discriminant {
-    name: u32,
-    start: u32,
-    name_end: u32,
-    value_start: u32,
-    value_end: u32,
-    negative: bool,
-    bits: u64,
-    high: u64,
-}
-
 // The width in bits of the fixed-width integer type named at the cursor, 0
 // if it names none, and whether that type is signed.
 fn repr_width(in l: L) -> (u64, bool) {
@@ -4249,12 +4236,43 @@ fn repr_holds(width: u64, signed: bool, neg: bool, bits: u64, high: u64) -> bool
     bits < half || (neg && bits == half)
 }
 
-// `enum Name: repr T { A = 1, B = 2 }`: the rest of the declaration from
-// `repr`. It declares the fieldless enum `Name` and, after it, an `impl`
-// with `to_raw` and `from_raw` built from the discriminants. Each synthesized
-// function, body and expression takes a span of the declaration that no
-// other one has, and none is empty: later passes key bodies and types by
-// span. `to_raw` starts at the representation type and `from_raw` after it.
+// The forms a closed enum variant takes: `Name = value`, `Name(Payload)` or
+// `@sentinel(value) Name`.
+const DISCRIMINANT_VARIANT: u8 = 0;
+const PAYLOAD_VARIANT: u8 = 1;
+const SENTINEL_VARIANT: u8 = 2;
+
+// One variant of a closed enum: its form, its name and the span of the name,
+// the discriminant or sentinel with the span it was written at, and the
+// payload type with its span.
+copy struct Variant {
+    form: u8,
+    name: u32,
+    start: u32,
+    name_end: u32,
+    value: u32,
+    value_start: u32,
+    value_end: u32,
+    negative: bool,
+    bits: u64,
+    high: u64,
+    payload: u32,
+    payload_start: u32,
+    payload_end: u32,
+}
+
+// The name prefix of the constant that records one sentinel of a closed enum
+// for the check that the payload type excludes it: `$sentinel$Name::Variant`,
+// of the representation type.
+const SENTINEL_CONSTANT_PREFIX: Str = "$sentinel$";
+
+// `enum Name: repr T { .. }`: the rest of the declaration from `repr`. Every
+// variant is `V = value`, or one variant is `V(Payload)` and every other is
+// `@sentinel(value) V`. It declares the enum `Name` and, after it, an `impl`
+// with `to_raw` built from the values and, for the first form, `from_raw`.
+// Each synthesized function, body and expression takes a span of the
+// declaration that no other one has, and none is empty: later passes key
+// bodies and types by span.
 fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     bump(inout l);
     let repr_start = cur_start(in l);
@@ -4270,77 +4288,29 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
         );
     }
     expect(inout l, k_l_brace());
-    let mut rows: ChunkSeq[Discriminant] = ChunkSeq::new[Discriminant]();
+    let mut rows: ChunkSeq[Variant] = ChunkSeq::new[Variant]();
     let variants = mark(in l);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
             break;
         }
-        let vstart = cur_start(in l);
-        let vname = upper(inout l);
-        let name_end = l.last;
-        let v = l.ast.variants.alloc(VariantNode { name: vname, fields: 0, named: false });
-        push(inout l, v.raw());
-        if !eat(inout l, k_eq()) {
-            closed_enum_error(
-                inout l,
-                vstart,
-                name_end,
-                in "a closed enum variant needs `= value`",
+        let mut row = closed_variant(inout l);
+        let suffix = type_at(in l.ast, repr).a;
+        check_variant_value(inout l, width, signed, suffix, inout row, in rows.as_slice());
+        let fields = if row.form == PAYLOAD_VARIANT {
+            let fm = mark(in l);
+            let fname = decimal_name(inout l, 0);
+            let f = l.ast.fields.alloc(
+                FieldNode { name: fname, ty: row.payload, modality: MODALITY_NONE, temperature: 0 },
             );
+            push(inout l, f.raw());
+            list_from(inout l, fm)
         } else {
-            let value = expr(inout l);
-            let value_start = espan_start(in l, value);
-            let value_end = espan_end(in l, value);
-            let suffix = type_at(in l.ast, repr).a;
-            let (folds, negative, bits, high) = int_of(in l, value, suffix);
-            if !folds {
-                closed_enum_error(
-                    inout l,
-                    value_start,
-                    value_end,
-                    in "a closed enum discriminant is an integer literal",
-                );
-            } else {
-                if width != 0 && !repr_holds(width, signed, negative, bits, high) {
-                    diag_push_limit(
-                        inout l.p.d,
-                        DISCRIMINANT_RANGE_DIAG,
-                        value_start,
-                        value_end,
-                        in "discriminant outside the range of the closed enum's representation"
-                            .as_bytes(),
-                        max_diagnostics(),
-                    );
-                }
-                for i in 0..rows.len() {
-                    if let Option::Some(row) = rows.try_get(i) {
-                        if row.negative == negative && row.bits == bits && row.high == high {
-                            diag_push_limit(
-                                inout l.p.d,
-                                DUPLICATE_DISCRIMINANT_DIAG,
-                                value_start,
-                                value_end,
-                                in "two variants of a closed enum have the same discriminant"
-                                    .as_bytes(),
-                                max_diagnostics(),
-                            );
-                            break;
-                        }
-                    }
-                }
-                rows.push(Discriminant {
-                    name: vname,
-                    start: n32(vstart),
-                    name_end: n32(name_end),
-                    value_start: n32(value_start),
-                    value_end: n32(value_end),
-                    negative,
-                    bits,
-                    high,
-                });
-            }
-        }
+            0
+        };
+        let v = l.ast.variants.alloc(VariantNode { name: row.name, fields, named: false });
+        push(inout l, v.raw());
+        rows.push(row);
         if !eat(inout l, k_comma()) {
             break;
         }
@@ -4349,6 +4319,7 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     expect(inout l, k_r_brace());
     let vs = list_from(inout l, variants);
     let end = l.last;
+    let sum = closed_enum_form(inout l, start, end, in rows.as_slice());
     let adt = l.ast.adts.alloc(AdtNode {
         name,
         mode,
@@ -4364,9 +4335,7 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     let item = item_node(inout l, ITEM_ADT, adt.raw());
 
     let self_name = l.ast.names.intern(in "self").id();
-    let raw_name = l.ast.names.intern(in "raw").id();
-    let some_name = l.ast.names.intern(in "Option::Some").id();
-    let none_name = l.ast.names.intern(in "Option::None").id();
+    let value_name = l.ast.names.intern(in "value").id();
     let owner = named(inout l, name, 0);
 
     // `fn to_raw(in self) -> T { match self { Name::A => 1, .. } }`
@@ -4374,19 +4343,64 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     for i in 0..rows.len() {
         if let Option::Some(row) = rows.try_get(i) {
             let variant = join_names(inout l, name, in "::", row.name);
-            let pat = mkp(inout l, PAT_CONSTRUCTOR, w(row.start), w(row.name_end), variant, 0, 0);
-            let value = lit_wide(inout l, LIT_INT, row.negative, row.bits, row.high);
-            let body = mk(
-                inout l,
-                EX_LITERAL,
-                w(row.value_start),
-                w(row.value_end),
-                value,
-                none(),
-                none(),
-            );
-            push(inout l, pat);
-            push(inout l, body);
+            if row.form == PAYLOAD_VARIANT {
+                // `Name::P(value) => value`.
+                let binding = mkp(
+                    inout l,
+                    PAT_BIND,
+                    w(row.payload_start),
+                    w(row.payload_end),
+                    value_name,
+                    none(),
+                    none(),
+                );
+                let fm = mark(in l);
+                let fname = decimal_name(inout l, 0);
+                push(inout l, fname);
+                push(inout l, binding);
+                let fields = list_from(inout l, fm);
+                let pat = mkp(
+                    inout l,
+                    PAT_CONSTRUCTOR,
+                    w(row.start),
+                    w(row.payload_end),
+                    variant,
+                    fields,
+                    0,
+                );
+                let body = mk(
+                    inout l,
+                    EX_NAME,
+                    w(row.payload_start),
+                    w(row.payload_end),
+                    value_name,
+                    none(),
+                    none(),
+                );
+                push(inout l, pat);
+                push(inout l, body);
+            } else {
+                let pat = mkp(
+                    inout l,
+                    PAT_CONSTRUCTOR,
+                    w(row.start),
+                    w(row.name_end),
+                    variant,
+                    0,
+                    0,
+                );
+                let value = lit_wide(inout l, LIT_INT, row.negative, row.bits, row.high);
+                // A sentinel's own expression initializes its constant, so
+                // the arm's literal takes the span of the variant's name.
+                let (at_start, at_end) = if row.form == SENTINEL_VARIANT {
+                    (w(row.start), w(row.name_end))
+                } else {
+                    (w(row.value_start), w(row.value_end))
+                };
+                let body = mk(inout l, EX_LITERAL, at_start, at_end, value, none(), none());
+                push(inout l, pat);
+                push(inout l, body);
+            }
         }
     }
     let arm_list = list_from(inout l, arms);
@@ -4411,7 +4425,231 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
         end,
     );
 
-    // `fn from_raw(raw: T) -> Option[Name] { match raw { 1 => Some(..), .. } }`
+    let methods_mark = mark(in l);
+    push(inout l, to_raw);
+    if !sum {
+        let from_raw = closed_from_raw(
+            inout l,
+            name,
+            owner,
+            repr,
+            repr_start,
+            repr_end,
+            close_start,
+            end,
+            in rows.as_slice(),
+        );
+        push(inout l, from_raw);
+    }
+    let methods = list_from(inout l, methods_mark);
+    let block = l.ast.impls.alloc(ImplNode { ty: owner, generics: 0, methods });
+    let conversions = item_node(inout l, ITEM_IMPL, block.raw());
+    l.extra.push(conversions);
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            if row.form == SENTINEL_VARIANT {
+                sentinel_constant(inout l, name, repr, row);
+            }
+        }
+    }
+    item
+}
+
+// One variant of a closed enum.
+fn closed_variant(inout l: L) -> Variant {
+    let vstart = cur_start(in l);
+    let mut row = Variant {
+        form: DISCRIMINANT_VARIANT,
+        name: none(),
+        start: n32(vstart),
+        name_end: n32(vstart),
+        value: none(),
+        value_start: n32(vstart),
+        value_end: n32(vstart),
+        negative: false,
+        bits: 0,
+        high: 0,
+        payload: none(),
+        payload_start: n32(vstart),
+        payload_end: n32(vstart),
+    };
+    if eat(inout l, k_at()) {
+        if !at_text(in l, 0, in "sentinel") {
+            closed_enum_error(
+                inout l,
+                vstart,
+                l.last,
+                in "the only closed enum variant attribute is `@sentinel(value)`",
+            );
+        }
+        bump(inout l);
+        expect(inout l, k_l_paren());
+        row.form = SENTINEL_VARIANT;
+        row.value = expr(inout l);
+        expect(inout l, k_r_paren());
+    }
+    row.start = n32(cur_start(in l));
+    row.name = upper(inout l);
+    row.name_end = n32(l.last);
+    if eat(inout l, k_l_paren()) {
+        if row.form == SENTINEL_VARIANT {
+            closed_enum_error(inout l, vstart, l.last, in "a sentinel variant has no payload");
+        }
+        row.form = PAYLOAD_VARIANT;
+        row.payload_start = n32(cur_start(in l));
+        row.payload = ty(inout l);
+        row.payload_end = n32(l.last);
+        expect(inout l, k_r_paren());
+    } else if eat(inout l, k_eq()) {
+        if row.form == SENTINEL_VARIANT {
+            closed_enum_error(
+                inout l,
+                vstart,
+                l.last,
+                in "a sentinel variant states its value in `@sentinel(value)`",
+            );
+        }
+        row.value = expr(inout l);
+    } else if row.form == DISCRIMINANT_VARIANT {
+        closed_enum_error(inout l, vstart, l.last, in "a closed enum variant needs `= value`");
+    }
+    row
+}
+
+// Folds `row`'s discriminant or sentinel into it and reports one that is not a
+// literal (E0002), that the representation cannot hold (E0228) or that an
+// earlier row of `rows` already has (E0226).
+fn check_variant_value(
+    inout l: L,
+    width: u64,
+    signed: bool,
+    suffix: u32,
+    inout row.{bits, high, negative, value, value_end, value_start}: Variant,
+    in rows: Slice[Variant],
+) {
+    if row.value == none() {
+        return;
+    }
+    let value_start = espan_start(in l, row.value);
+    let value_end = espan_end(in l, row.value);
+    row.value_start = n32(value_start);
+    row.value_end = n32(value_end);
+    let (folds, negative, bits, high) = int_of(in l, row.value, suffix);
+    if !folds {
+        closed_enum_error(
+            inout l,
+            value_start,
+            value_end,
+            in "a closed enum discriminant is an integer literal",
+        );
+        row.value = none();
+        return;
+    }
+    row.negative = negative;
+    row.bits = bits;
+    row.high = high;
+    if width != 0 && !repr_holds(width, signed, negative, bits, high) {
+        diag_push_limit(
+            inout l.p.d,
+            DISCRIMINANT_RANGE_DIAG,
+            value_start,
+            value_end,
+            in "discriminant outside the range of the closed enum's representation".as_bytes(),
+            max_diagnostics(),
+        );
+    }
+    for i in 0..rows.len() {
+        if let Option::Some(other) = rows.try_get(i) {
+            if other.value != none()
+                && other.negative == negative
+                && other.bits == bits
+                && other.high == high
+            {
+                diag_push_limit(
+                    inout l.p.d,
+                    DUPLICATE_DISCRIMINANT_DIAG,
+                    value_start,
+                    value_end,
+                    in "two variants of a closed enum have the same discriminant".as_bytes(),
+                    max_diagnostics(),
+                );
+                break;
+            }
+        }
+    }
+}
+
+// Whether the variants are a sentinel sum, reporting a mix of the two forms or
+// a sum that does not have one payload variant and at least one sentinel.
+fn closed_enum_form(inout l.{p.d}: L, start: u64, end: u64, in rows: Slice[Variant]) -> bool {
+    let mut discriminants: u64 = 0;
+    let mut payloads: u64 = 0;
+    let mut sentinels: u64 = 0;
+    for i in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(i) {
+            if row.form == PAYLOAD_VARIANT {
+                payloads = inc(payloads);
+            } else if row.form == SENTINEL_VARIANT {
+                sentinels = inc(sentinels);
+            } else {
+                discriminants = inc(discriminants);
+            }
+        }
+    }
+    if payloads == 0 && sentinels == 0 {
+        return false;
+    }
+    if payloads != 1 || sentinels == 0 || discriminants != 0 {
+        closed_enum_error(
+            inout l,
+            start,
+            end,
+            in "a sentinel enum has one payload variant and `@sentinel(value)` variants",
+        );
+    }
+    true
+}
+
+// `const $sentinel$Name::V: T = value;`.
+fn sentinel_constant(inout l: L, name: u32, repr: u32, row: Variant) {
+    if row.value == none() {
+        return;
+    }
+    let variant = join_names(inout l, name, in "::", row.name);
+    let prefix = l.ast.names.intern(in SENTINEL_CONSTANT_PREFIX).id();
+    let full = join_names(inout l, prefix, in "", variant);
+    let literal = lit_wide(inout l, 1, row.negative, row.bits, row.high);
+    let id = n32(l.ast.constants.len());
+    l.ast.constants.push(ConstantDecl {
+        name: full,
+        ty: repr,
+        initializer: row.value,
+        literal,
+        untyped: false,
+        public: false,
+        exported: false,
+        start: row.value_start,
+        end: row.value_end,
+    });
+    let item = item_node(inout l, ITEM_CONSTANT, id);
+    l.extra.push(item);
+}
+
+// `fn from_raw(raw: T) -> Option[Name] { match raw { 1 => Some(..), .. } }`
+fn closed_from_raw(
+    inout l: L,
+    name: u32,
+    owner: u32,
+    repr: u32,
+    repr_start: u64,
+    repr_end: u64,
+    close_start: u64,
+    end: u64,
+    in rows: Slice[Variant],
+) -> u32 {
+    let raw_name = l.ast.names.intern(in "raw").id();
+    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let none_name = l.ast.names.intern(in "Option::None").id();
     let arms = mark(in l);
     for i in 0..rows.len() {
         if let Option::Some(row) = rows.try_get(i) {
@@ -4446,7 +4684,7 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     let owner_args = list_from(inout l, owners);
     let option_name = l.ast.names.intern(in "Option").id();
     let option = named(inout l, option_name, owner_args);
-    let from_raw = conversion_fn(
+    conversion_fn(
         inout l,
         in "from_raw",
         ParamNode {
@@ -4462,16 +4700,7 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
         matched,
         repr_end,
         end,
-    );
-
-    let methods_mark = mark(in l);
-    push(inout l, to_raw);
-    push(inout l, from_raw);
-    let methods = list_from(inout l, methods_mark);
-    let block = l.ast.impls.alloc(ImplNode { ty: owner, generics: 0, methods });
-    let conversions = item_node(inout l, ITEM_IMPL, block.raw());
-    l.extra.push(conversions);
-    item
+    )
 }
 
 fn closed_enum_error(inout l.{p.d}: L, start: u64, end: u64, in message: Str) {

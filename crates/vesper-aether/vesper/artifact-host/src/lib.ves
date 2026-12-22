@@ -1,0 +1,113 @@
+// The C library calls of a verified page read (Linux and macOS).
+
+const MODE_KIND_MASK: u64 = 0o170000;
+const MODE_REGULAR: u64 = 0o100000;
+const MODE_WRITE_BITS: u64 = 0o222;
+const EINTR: u32 = 4;
+
+// What the open file is.
+pub copy struct ArtifactFacts {
+    pub regular: bool,
+    // Someone's permissions let it be written.
+    pub writable: bool,
+    // The names the file has.
+    pub links: u64,
+    pub size: u64,
+}
+
+pub copy enum ArtifactOpen {
+    ArtifactOpened(u64),
+    // The system's error number.
+    ArtifactOpenFailed(u32),
+    // The path cannot name a file.
+    ArtifactBadPath,
+}
+
+// Opens `path` for reading; a symbolic link is refused.
+pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
+    let flags = ArtifactFile::O_CLOEXEC | ArtifactFile::O_NOFOLLOW | ArtifactFile::O_NONBLOCK;
+    loop {
+        let (fd, code) = match ArtifactFile::open(in path, flags, 0) {
+            Result::Ok(pair) => pair,
+            Result::Err(_) => return ArtifactOpen::ArtifactBadPath,
+        };
+        if fd >= 0 {
+            return ArtifactOpen::ArtifactOpened(wrapping_u64(widen_i64(fd)));
+        }
+        if code != EINTR {
+            return ArtifactOpen::ArtifactOpenFailed(code);
+        }
+    }
+}
+
+fn descriptor(handle: u64) -> i32 {
+    wrapping_i32(wrapping_i64(handle))
+}
+
+fn word(in st: Stat, at: u64) -> u64 {
+    match at {
+        0 => st.w0,
+        2 => st.w2,
+        3 => st.w3,
+        6 => st.w6,
+        12 => st.w12,
+        _ => 0,
+    }
+}
+
+pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
+    let mut st = Stat {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+        w16: 0,
+        w17: 0,
+    };
+    let (status, code) = ArtifactFile::fstat(descriptor(handle), inout st);
+    if status < 0 {
+        return Result::Err(code);
+    }
+    let mode = wrapping_shr_u64(word(in st, ArtifactFile::MODE_WORD), ArtifactFile::MODE_SHIFT);
+    Result::Ok(
+        ArtifactFacts {
+            regular: (mode & MODE_KIND_MASK) == MODE_REGULAR,
+            writable: (mode & MODE_WRITE_BITS) != 0,
+            links: wrapping_shr_u64(
+                word(in st, ArtifactFile::NLINK_WORD),
+                ArtifactFile::NLINK_SHIFT,
+            )
+                & ArtifactFile::NLINK_MASK,
+            size: word(in st, ArtifactFile::SIZE_WORD),
+        },
+    )
+}
+
+// One read into `buf`: the bytes read, 0 at the end of the file.
+pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
+    loop {
+        let (n, code) = ArtifactFile::read(descriptor(handle), inout buf);
+        if n >= 0 {
+            return Result::Ok(wrapping_u64(n));
+        }
+        if code != EINTR {
+            return Result::Err(code);
+        }
+    }
+}
+
+pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
+    let _ = ArtifactFile::close(descriptor(handle));
+}

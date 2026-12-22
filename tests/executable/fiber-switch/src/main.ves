@@ -1,0 +1,130 @@
+//! The stack switch of @vesper/fiber-abi between `main` and one fiber on a
+//! mapped stack. Each of `main`'s switches carries a number to the fiber,
+//! which answers with the running total. The replay compares what it saw with
+//! data/switch.golden, one `name value` line each.
+
+use @vesper-std/fmt::write_u64;
+use @vesper/fiber-abi::{first_frame, swap_stacks};
+
+const PAGE_BYTES: u64 = 4096;
+const STACK_BYTES: u64 = 65536;
+const PROT_READ_WRITE: i32 = 3;
+const NO_FD: i32 = -1;
+/// What `mmap` returns when it fails: -1 as an address.
+const MAP_FAILED: u64 = 18446744073709551615;
+
+// Words of the control page, which is also the fiber's context.
+const MAIN_SP: u64 = 0;
+const FIBER_SP: u64 = 8;
+/// The fiber's floating-point control word as it last saw it.
+const FIBER_ROUNDING: u64 = 16;
+
+const ROUNDS: u64 = 1000;
+
+// What the replay exits with.
+const EXIT_MISMATCH: u64 = 1;
+const EXIT_NO_MEMORY: u64 = 2;
+
+fn read_word(address: u64) -> u64 eff [Ffi[FiberHost]] {
+    let mut word = 0u64;
+    let _ = FiberHost::load(inout word, address, FiberHost::WORD_BYTES);
+    word
+}
+
+fn write_word(address: u64, word: u64) eff [Ffi[FiberHost]] {
+    let _ = FiberHost::store(address, in word, FiberHost::WORD_BYTES);
+}
+
+/// New zeroed pages, or 0.
+fn map(bytes: u64) -> u64 eff [Ffi[FiberHost]] {
+    let address = FiberHost::mmap(
+        0,
+        bytes,
+        PROT_READ_WRITE,
+        FiberHost::MAP_PRIVATE_ANONYMOUS,
+        NO_FD,
+        0,
+    );
+    if address == MAP_FAILED {
+        return 0;
+    }
+    address
+}
+
+/// The fiber: it rounds toward zero, keeps a running total of the numbers its
+/// switches return and answers each with the total.
+fn fiber(context: u64, arg: u64) -> u64 eff [Ffi[FiberHost], Ffi[Switch], Ffi[Control]] {
+    Control::round_toward_zero();
+    let mut total = 0u64;
+    let mut next = arg;
+    loop {
+        total = total +% next;
+        write_word(context +% FIBER_ROUNDING, Control::rounding());
+        next = swap_stacks(context +% FIBER_SP, read_word(context +% MAIN_SP), total);
+    }
+}
+
+fn line(inout report: ChunkSeq[u8], in name: Str, value: u64) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    write_u64(inout report, value);
+    report.push(b'\n');
+}
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+pub fn main() -> u64 eff [Ffi[FiberHost], Ffi[Switch], Ffi[Control]] {
+    let context = map(PAGE_BYTES);
+    let stack = map(STACK_BYTES);
+    if context == 0 || stack == 0 {
+        return EXIT_NO_MEMORY;
+    }
+    let entry = FiberHost::address_of(fiber);
+    let sp = first_frame(stack +% STACK_BYTES, context, entry);
+    let mut report = ChunkSeq::new[u8]();
+    let frame_context = read_word(sp +% Control::context_offset());
+    let frame_main = read_word(sp +% Control::main_offset());
+    line(inout report, in "frame-context", flag(frame_context == context));
+    line(inout report, in "frame-main", flag(frame_main == entry));
+    write_word(context +% FIBER_SP, sp);
+    let nearest = Control::rounding();
+    // Values held across every switch, so that they live in saved registers.
+    let mut rounds = 0u64;
+    let mut carried = 0u64;
+    let mut sum = 0u64;
+    let mut squares = 0u64;
+    let mut odds = 0u64;
+    let mut evens = 0u64;
+    let mut main_kept = 0u64;
+    let mut fiber_kept = 0u64;
+    for i in 1..ROUNDS +% 1 {
+        let answer = swap_stacks(context +% MAIN_SP, read_word(context +% FIBER_SP), i);
+        rounds = rounds +% 1;
+        sum = sum +% i;
+        squares = squares +% i *% i;
+        if i % 2 == 0 {
+            evens = evens +% i;
+        } else {
+            odds = odds +% i;
+        }
+        carried = carried +% flag(answer == sum);
+        main_kept = main_kept +% flag(Control::rounding() == nearest);
+        fiber_kept = fiber_kept +% flag(read_word(context +% FIBER_ROUNDING) != nearest);
+    }
+    line(inout report, in "rounds", rounds);
+    line(inout report, in "carried", carried);
+    line(inout report, in "sum", sum);
+    line(inout report, in "squares", squares);
+    line(inout report, in "odds", odds);
+    line(inout report, in "evens", evens);
+    line(inout report, in "main-rounding-kept", main_kept);
+    line(inout report, in "fiber-rounding-kept", fiber_kept);
+    let expected = include_str("data/switch.golden");
+    if report.as_slice().eq(in expected.as_bytes()) {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

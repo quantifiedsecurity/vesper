@@ -1,0 +1,1238 @@
+// Two connections over a seeded link that delays, drops, reorders and duplicates, in virtual time:
+// bulk transfers checked byte for byte, loss recovery, flow control and the congestion
+// controller's view of them. Then random segments thrown at a connection in every state.
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+// The scale of the link's probabilities: parts per million.
+const PPM: u64 = 1000000;
+const DEFAULT_LINK_DELAY_NS: u64 = 5000000;
+const DEFAULT_LINK_RATE: u64 = 12500000;
+// Mixed with the link seed into the two initial sequence bases.
+const LISTENER_ISS_SALT: u32 = 1592590336;
+const CONNECTOR_ISS_SALT: u32 = 305419896;
+const CLIENT_PORT: u16 = 40000;
+const SERVER_PORT: u16 = 80;
+// The packets in flight: a slot each, `SLOT_LEN` apart in one buffer.
+const SLOTS: u64 = 1024;
+const SLOT_LEN: u64 = 1100;
+const PATTERN_FIRST_SHIFT: u64 = 13;
+const PATTERN_SECOND_SHIFT: u64 = 7;
+const PATTERN_THIRD_SHIFT: u64 = 17;
+const BULK_BYTES: u64 = 600000;
+
+fn u64_max() -> u64 { 18446744073709551615 }
+
+copy struct LinkConfig {
+    delay_ns: u64,
+    jitter_ns: u64,
+    loss_ppm: u64,
+    dup_ppm: u64,
+    // Serialization rate per direction in bytes a second; 0 is infinite.
+    rate: u64,
+    seed: u64,
+}
+
+fn default_link() -> LinkConfig {
+    LinkConfig {
+        delay_ns: DEFAULT_LINK_DELAY_NS,
+        jitter_ns: 0,
+        loss_ppm: 0,
+        dup_ppm: 0,
+        rate: DEFAULT_LINK_RATE,
+        seed: 1,
+    }
+}
+
+// How the receiving application consumes delivered bytes.
+copy enum ReadPolicy {
+    Immediate,
+    StallUntil(u64),
+    Periodic {
+        interval_ns: u64,
+        chunk: u64,
+    },
+}
+
+struct End {
+    p: Peer,
+    // Local to remote.
+    ips: Ips,
+    // The whole send stream; `send_base` is what has been released from it.
+    send: ChunkSeq[u8],
+    send_base: u64,
+    ring: ChunkSeq[u8],
+    received: ChunkSeq[u8],
+    peer_finished: bool,
+    read: ReadPolicy,
+    errors: u64,
+    next_read_ns: u64,
+}
+
+copy struct Slot {
+    used: bool,
+    at: u64,
+    order: u64,
+    from_a: bool,
+    len: u64,
+}
+
+// Up to three segment numbers; 0 is none.
+copy struct Drops {
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+fn no_drops() -> Drops {
+    Drops { first: 0, second: 0, third: 0 }
+}
+
+struct Link {
+    config: LinkConfig,
+    rng: Rng,
+    slots: ChunkSeq[Slot],
+    arena: ChunkSeq[u8],
+    wire: ChunkSeq[u8],
+    order: u64,
+    busy_a: u64,
+    busy_b: u64,
+    dropped: u64,
+    duplicated: u64,
+    // The data segments of A to drop, by their number from 1.
+    drops: Drops,
+    data_seen: u64,
+    overflowed: bool,
+}
+
+struct Harness {
+    now: u64,
+    a: End,
+    b: End,
+    link: Link,
+    failed: bool,
+}
+
+fn empty_slot() -> Slot {
+    Slot { used: false, at: 0, order: 0, from_a: false, len: 0 }
+}
+
+fn link_new(config: LinkConfig) -> Link {
+    let mut slots: ChunkSeq[Slot] = ChunkSeq::with_capacity[Slot](SLOTS);
+    let mut i: u64 = 0;
+    while i < SLOTS {
+        slots.push(empty_slot());
+        i = i +% 1;
+    }
+    Link {
+        config,
+        rng: rng_new(config.seed),
+        slots,
+        arena: zeroed(SLOTS *% SLOT_LEN),
+        wire: zeroed(SLOT_LEN),
+        order: 0,
+        busy_a: 0,
+        busy_b: 0,
+        dropped: 0,
+        duplicated: 0,
+        drops: no_drops(),
+        data_seen: 0,
+        overflowed: false,
+    }
+}
+
+fn end_new(cfg: Config, ips: Ips) -> End {
+    End {
+        p: peer_new(cfg),
+        ips,
+        send: ChunkSeq::with_capacity[u8](BULK_BYTES),
+        send_base: 0,
+        ring: zeroed(widen_u64(cfg.recv_buffer)),
+        received: ChunkSeq::with_capacity[u8](BULK_BYTES),
+        peer_finished: false,
+        read: ReadPolicy::Immediate,
+        errors: 0,
+        next_read_ns: 0,
+    }
+}
+
+// `b` listens on its port and `a` connects to it at time 0.
+fn harness_new(a: Config, b: Config, config: LinkConfig, ips: Ips) -> Harness {
+    let mut h = Harness {
+        now: 0,
+        a: end_new(a, ips),
+        b: end_new(b, ips_reversed(ips)),
+        link: link_new(config),
+        failed: false,
+    };
+    let seed = config.seed;
+    match tcb_listen(inout h.b.p.tcb, LISTENER_ISS_SALT ^ wrapping_u32(seed)) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            h.failed = true;
+        },
+    }
+    let salt = CONNECTOR_ISS_SALT ^ wrapping_u32(seed >> 32);
+    match tcb_connect(inout h.a.p.tcb, 0, ips, b.local_port, salt) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            h.failed = true;
+        },
+    }
+    h
+}
+
+fn v4_pair() -> Ips {
+    Ips::V4 { src: addr(10, 0, 0, 1), dst: addr(10, 0, 0, 2) }
+}
+
+fn pair(a: Config, b: Config, config: LinkConfig) -> Harness {
+    harness_new(a, b, config, v4_pair())
+}
+
+fn client() -> Config { test_config(CLIENT_PORT) }
+
+fn server() -> Config { test_config(SERVER_PORT) }
+
+fn write_data(inout e: End, n: u64, seed: u64) -> bool {
+    let mut x = seed | 1;
+    let mut i: u64 = 0;
+    while i < n {
+        x = x ^ (x << PATTERN_FIRST_SHIFT);
+        x = x ^ (x >> PATTERN_SECOND_SHIFT);
+        x = x ^ (x << PATTERN_THIRD_SHIFT);
+        e.send.push(wrapping_u8(x));
+        i = i +% 1;
+    }
+    match tcb_write(inout e.p.tcb, n) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn close_end(inout e: End) -> bool {
+    match tcb_close(inout e.p.tcb) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn reclaim(inout e: End) {
+    let mut going = true;
+    while going {
+        match tcb_take_released(inout e.p.tcb) {
+            Option::Some(range) => {
+                let (from, to) = range;
+                e.send_base = to;
+            },
+            Option::None => {
+                going = false;
+            },
+        }
+    }
+    going = true;
+    while going {
+        match tcb_take_event(inout e.p.tcb) {
+            Option::Some(_) => (),
+            Option::None => {
+                going = false;
+            },
+        }
+    }
+}
+
+fn release(inout e: End, n: u64) {
+    match tcb_recv_release(inout e.p.tcb, n) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            e.errors = e.errors +% 1;
+        },
+    }
+}
+
+fn app_read(inout e: End, now: u64) {
+    let unread = tcb_unread(in e.p.tcb);
+    if unread == 0 {
+        return;
+    }
+    let n = match e.read {
+        ReadPolicy::Immediate => unread,
+        ReadPolicy::StallUntil(t) => if now >= t { unread } else { 0 },
+        ReadPolicy::Periodic { interval_ns, chunk } => {
+            if now >= e.next_read_ns {
+                e.next_read_ns = now +% interval_ns;
+                if unread < chunk { unread } else { chunk }
+            } else {
+                0
+            }
+        },
+    };
+    if n > 0 {
+        release(inout e, n);
+    }
+}
+
+fn app_deadline(in e: End) -> u64 {
+    if tcb_unread(in e.p.tcb) == 0 {
+        return u64_max();
+    }
+    match e.read {
+        ReadPolicy::Immediate => u64_max(),
+        ReadPolicy::StallUntil(t) => t,
+        ReadPolicy::Periodic { interval_ns, chunk } => e.next_read_ns,
+    }
+}
+
+fn timer(in e: End) -> u64 {
+    match tcb_poll_timeout(in e.p.tcb) {
+        Option::Some(d) => d,
+        Option::None => u64_max(),
+    }
+}
+
+// Puts `length` bytes of `link.wire` in flight, arriving at `at`.
+fn enqueue(inout link: Link, at: u64, from_a: bool, length: u64) {
+    let mut i: u64 = 0;
+    while i < SLOTS {
+        let slot = link.slots.try_get(i).unwrap_or(empty_slot());
+        if !slot.used {
+            link.order = link.order +% 1;
+            link.slots.try_set(i, Slot { used: true, at, order: link.order, from_a, len: length });
+            let base = i *% SLOT_LEN;
+            copy_bytes(inout link.arena[base..base +% length], in link.wire[0..length]);
+            return;
+        }
+        i = i +% 1;
+    }
+    link.overflowed = true;
+}
+
+// The packet in flight that arrives first, or `SLOTS`.
+fn first_arrival(in link: Link) -> u64 {
+    let mut best = SLOTS;
+    let mut best_at = u64_max();
+    let mut best_order = u64_max();
+    let mut i: u64 = 0;
+    while i < SLOTS {
+        let slot = link.slots.try_get(i).unwrap_or(empty_slot());
+        if slot.used && (slot.at < best_at || (slot.at == best_at && slot.order < best_order)) {
+            best = i;
+            best_at = slot.at;
+            best_order = slot.order;
+        }
+        i = i +% 1;
+    }
+    best
+}
+
+fn targeted(inout link: Link, from_a: bool, length: u64) -> bool {
+    if !from_a || link.drops.first == 0 {
+        return false;
+    }
+    match segment_parse(in link.wire[0..length]) {
+        Result::Ok(s) => {
+            if length == s.header_len || has(s.flags, syn_bit()) {
+                return false;
+            }
+            link.data_seen = link.data_seen +% 1;
+            link.data_seen == link.drops.first
+                || link.data_seen == link.drops.second
+                || link.data_seen == link.drops.third
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Sends everything `e` has ready onto the link.
+fn flush(inout e: End, inout link: Link, now: u64, from_a: bool) -> bool {
+    let mut going = true;
+    while going {
+        let total = e.send.len();
+        match peer_poll_transmit(
+            inout e.p,
+            now,
+            e.send_base,
+            in e.send[e.send_base..total],
+            inout link.wire[0..SLOT_LEN],
+        ) {
+            Result::Ok(Option::Some(sent)) => {
+                let length = sent.len;
+                let drop = targeted(inout link, from_a, length);
+                let busy = if from_a { link.busy_a } else { link.busy_b };
+                let mut depart = if sent.edt_ns > now { sent.edt_ns } else { now };
+                if busy > depart {
+                    depart = busy;
+                }
+                let rate = link.config.rate;
+                let tx_ns = if rate != 0 {
+                    length *% NANOS_PER_SECOND / rate
+                } else {
+                    0
+                };
+                if from_a {
+                    link.busy_a = depart +% tx_ns;
+                } else {
+                    link.busy_b = depart +% tx_ns;
+                }
+                if drop || rng_below(inout link.rng, PPM) < link.config.loss_ppm {
+                    link.dropped = link.dropped +% 1;
+                } else {
+                    let mut copies: u64 = 1;
+                    if rng_below(inout link.rng, PPM) < link.config.dup_ppm {
+                        link.duplicated = link.duplicated +% 1;
+                        copies = 2;
+                    }
+                    let mut c: u64 = 0;
+                    while c < copies {
+                        let jitter = rng_below(inout link.rng, link.config.jitter_ns);
+                        let at = depart +% tx_ns +% link.config.delay_ns +% jitter;
+                        enqueue(inout link, at, from_a, length);
+                        c = c +% 1;
+                    }
+                }
+            },
+            Result::Ok(Option::None) => {
+                going = false;
+            },
+            Result::Err(_) => {
+                return false;
+            },
+        }
+    }
+    reclaim(inout e);
+    true
+}
+
+fn append(inout into: ChunkSeq[u8], in from: Slice[u8]) {
+    let mut i: u64 = 0;
+    while i < from.len() {
+        into.push(byte_at(in from, i));
+        i = i +% 1;
+    }
+}
+
+// Hands the packet in slot `k` to `e`.
+fn arrive(inout e: End, inout link: Link, k: u64, now: u64) {
+    let slot = link.slots.try_get(k).unwrap_or(empty_slot());
+    link.slots.try_set(k, empty_slot());
+    let base = k *% SLOT_LEN;
+    let end = base +% slot.len;
+    let ips_in = ips_reversed(e.ips);
+    let ring_len = e.ring.len();
+    match peer_on_segment(
+        inout e.p,
+        now,
+        ips_in,
+        in link.arena[base..end],
+        inout e.ring[0..ring_len],
+    ) {
+        Result::Ok(r) => {
+            append(
+                inout e.received,
+                in link.arena[base +% r.seg_start..base +% r.seg_start +% r.seg_len],
+            );
+            append(inout e.received, in e.ring[r.ring_start..r.ring_start +% r.ring_len1]);
+            append(inout e.received, in e.ring[0..r.ring_len2]);
+            if r.fin {
+                e.peer_finished = true;
+            }
+        },
+        Result::Err(_) => {
+            e.errors = e.errors +% 1;
+        },
+    }
+    app_read(inout e, now);
+    reclaim(inout e);
+}
+
+fn settle(inout e: End, now: u64) {
+    if timer(in e) <= now {
+        peer_on_timeout(inout e.p, now);
+    }
+    app_read(inout e, now);
+    reclaim(inout e);
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Advances to the next event; false when nothing is pending.
+fn step(inout h: Harness) -> bool {
+    if !flush(inout h.a, inout h.link, h.now, true)
+        || !flush(inout h.b, inout h.link, h.now, false)
+    {
+        h.failed = true;
+        return false;
+    }
+    let k = first_arrival(in h.link);
+    let arrival = if k < SLOTS {
+        h.link.slots.try_get(k).unwrap_or(empty_slot()).at
+    } else {
+        u64_max()
+    };
+    let next = smaller(
+        arrival,
+        smaller(
+            smaller(timer(in h.a), timer(in h.b)),
+            smaller(app_deadline(in h.a), app_deadline(in h.b)),
+        ),
+    );
+    if next == u64_max() {
+        return false;
+    }
+    if next > h.now {
+        h.now = next;
+    }
+    let mut going = true;
+    while going {
+        let first = first_arrival(in h.link);
+        let slot = h.link.slots.try_get(first).unwrap_or(empty_slot());
+        if first >= SLOTS || slot.at > h.now {
+            going = false;
+        } else if slot.from_a {
+            arrive(inout h.b, inout h.link, first, h.now);
+            going = flush(inout h.b, inout h.link, h.now, false);
+        } else {
+            arrive(inout h.a, inout h.link, first, h.now);
+            going = flush(inout h.a, inout h.link, h.now, true);
+        }
+    }
+    settle(inout h.a, h.now);
+    settle(inout h.b, h.now);
+    true
+}
+
+// What `run_until` waits for.
+copy enum Goal {
+    BothEstablished,
+    BothClosed,
+    BFinished,
+    AProbed(u64),
+    BReceived(u64),
+    BReceivedAndNothingInFlight(u64),
+    AInFinWait2,
+    BInCloseWait,
+    AInTimeWait,
+}
+
+fn reached(in h: Harness, goal: Goal) -> bool {
+    match goal {
+        Goal::BothEstablished =>
+            h.a.p.tcb.st == State::Established && h.b.p.tcb.st == State::Established,
+        Goal::BothClosed => h.a.p.tcb.st == State::Closed && h.b.p.tcb.st == State::Closed,
+        Goal::BFinished => h.b.peer_finished,
+        Goal::AProbed(n) => h.a.p.tcb.stats.window_probes >= n,
+        Goal::BReceived(n) => h.b.received.len() == n,
+        Goal::BReceivedAndNothingInFlight(n) =>
+            h.b.received.len() == n && tcb_bytes_in_flight(in h.a.p.tcb) == 0,
+        Goal::AInFinWait2 => h.a.p.tcb.st == State::FinWait2,
+        Goal::BInCloseWait => h.b.p.tcb.st == State::CloseWait,
+        Goal::AInTimeWait => h.a.p.tcb.st == State::TimeWait,
+    }
+}
+
+// Steps until the goal holds or virtual time passes `deadline`.
+fn run_until(inout h: Harness, deadline: u64, goal: Goal) -> bool {
+    let mut going = true;
+    while going && !reached(in h, goal) {
+        if h.now > deadline || !step(inout h) {
+            going = false;
+        }
+    }
+    !h.failed && !h.link.overflowed && reached(in h, goal)
+}
+
+fn established(inout h: Harness) -> bool {
+    run_until(inout h, 30 *% SEC, Goal::BothEstablished)
+}
+
+fn delivered(in received: ChunkSeq[u8], in sent: ChunkSeq[u8]) -> bool {
+    same_bytes(in received[0..received.len()], in sent[0..sent.len()])
+}
+
+// Sends `n` patterned bytes from A to B, closes both ways and checks exact delivery.
+fn transfer(inout h: Harness, n: u64, seed: u64) -> bool {
+    if !established(inout h) || !write_data(inout h.a, n, seed) || !close_end(inout h.a) {
+        return false;
+    }
+    if !run_until(inout h, 600 *% SEC, Goal::BFinished)
+        || !delivered(in h.b.received, in h.a.send)
+    {
+        return false;
+    }
+    if !close_end(inout h.b) {
+        return false;
+    }
+    let deadline = h.now +% 600 *% SEC;
+    // Every send-buffer range was released and no segment was refused.
+    run_until(inout h, deadline, Goal::BothClosed)
+        && h.a.send_base == n
+        && h.a.errors == 0
+        && h.b.errors == 0
+}
+
+fn shifts_are(in e: End, send: u8, receive: u8) -> bool {
+    e.p.tcb.snd_wscale == send && e.p.tcb.rcv_wscale == receive
+}
+
+fn clean_bulk_transfer_and_close() -> bool {
+    let mut h = pair(client(), server(), default_link());
+    transfer(inout h, 500000, 7)
+        && h.a.p.tcb.stats.retransmits == 0
+        && shifts_are(in h.a, 7, 7)
+        && h.a.p.tcb.sack_ok
+        && h.a.p.tcb.ts_ok
+        && h.a.p.tcb.rtt.has_sample
+}
+
+fn lossy_reordering_duplicating_link_delivers_exact_stream() -> bool {
+    let mut seed: u64 = 1;
+    while seed <= 12 {
+        let mut link = default_link();
+        link.delay_ns = 10 *% MS;
+        link.jitter_ns = 8 *% MS;
+        link.loss_ppm = 30000;
+        link.dup_ppm = 20000;
+        link.seed = seed;
+        let mut h = pair(client(), server(), link);
+        if !(transfer(inout h, 300000, seed)
+            && h.link.dropped > 0
+            && h.link.duplicated > 0
+            && h.a.p.tcb.stats.retransmits > 0)
+        {
+            return false;
+        }
+        seed = seed +% 1;
+    }
+    true
+}
+
+fn heavy_loss_without_sack_or_timestamps() -> bool {
+    let mut seed: u64 = 20;
+    while seed <= 25 {
+        let mut a = client();
+        a.sack = false;
+        a.timestamps = false;
+        a.window_scale = Option::None;
+        let mut link = default_link();
+        link.delay_ns = 3 *% MS;
+        link.jitter_ns = 4 *% MS;
+        link.loss_ppm = 80000;
+        link.dup_ppm = 10000;
+        link.seed = seed;
+        let mut h = pair(a, server(), link);
+        if !(transfer(inout h, 150000, seed)
+            && !h.a.p.tcb.sack_ok
+            && !h.b.p.tcb.ts_ok
+            && shifts_are(in h.a, 0, 0))
+        {
+            return false;
+        }
+        seed = seed +% 1;
+    }
+    true
+}
+
+fn zero_window_probing_then_resume() -> bool {
+    let mut b = server();
+    b.recv_buffer = 8192;
+    let mut link = default_link();
+    link.delay_ns = 2 *% MS;
+    let mut h = pair(client(), b, link);
+    h.b.read = ReadPolicy::StallUntil(3 *% SEC);
+    if !(established(inout h) && write_data(inout h.a, 100000, 3) && close_end(inout h.a)) {
+        return false;
+    }
+    if !run_until(inout h, 2 *% SEC, Goal::AProbed(2)) || h.a.p.tcb.snd_wnd != 0 {
+        return false;
+    }
+    // While stalled nothing beyond the receive buffer is ever accepted.
+    let held = h.b.received.len();
+    if held > 8192 || held <= 7168 {
+        return false;
+    }
+    if !run_until(inout h, 120 *% SEC, Goal::BFinished)
+        || !delivered(in h.b.received, in h.a.send)
+    {
+        return false;
+    }
+    // Probing is not loss, and draws no congestion response.
+    h.a.p.tcb.stats.retransmits == 0 && h.a.p.cc.ssthresh == 4294967295
+}
+
+fn slow_reader_with_lossy_link_and_lost_window_updates() -> bool {
+    let mut seed: u64 = 40;
+    while seed <= 44 {
+        let mut b = server();
+        b.recv_buffer = 6000;
+        let mut link = default_link();
+        link.delay_ns = 4 *% MS;
+        link.jitter_ns = 3 *% MS;
+        link.loss_ppm = 50000;
+        link.dup_ppm = 30000;
+        link.seed = seed;
+        let mut h = pair(client(), b, link);
+        h.b.read = ReadPolicy::Periodic { interval_ns: 7 *% MS, chunk: 1500 };
+        if !transfer(inout h, 60000, seed) {
+            return false;
+        }
+        seed = seed +% 1;
+    }
+    true
+}
+
+fn sack_recovery_retransmits_only_missing_ranges() -> bool {
+    let mut a = client();
+    a.initial_window_segments = 20;
+    let mut link = default_link();
+    link.delay_ns = 10 *% MS;
+    let mut h = pair(a, server(), link);
+    if !established(inout h) {
+        return false;
+    }
+    let smss = widen_u64(h.a.p.tcb.smss);
+    // Drop the first transmissions of data segments 3, 4 and 9.
+    h.link.drops = Drops { first: 3, second: 4, third: 9 };
+    let n = smss *% 18;
+    if !(write_data(inout h.a, n, 11) && run_until(inout h, 30 *% SEC, Goal::BReceived(n))) {
+        return false;
+    }
+    let s = h.a.p.tcb.stats;
+    delivered(in h.b.received, in h.a.send)
+        && s.rtos == 0
+        && s.recoveries == 1
+        && s.retransmits == 3
+        && s.retransmitted_bytes == 3 *% smss
+}
+
+fn newreno_fast_retransmit_without_sack() -> bool {
+    let mut a = client();
+    a.sack = false;
+    a.initial_window_segments = 20;
+    let mut link = default_link();
+    link.delay_ns = 10 *% MS;
+    let mut h = pair(a, server(), link);
+    if !established(inout h) {
+        return false;
+    }
+    h.link.drops = Drops { first: 2, second: 6, third: 0 };
+    let n = widen_u64(h.a.p.tcb.smss) *% 16;
+    if !(write_data(inout h.a, n, 12) && run_until(inout h, 30 *% SEC, Goal::BReceived(n))) {
+        return false;
+    }
+    let s = h.a.p.tcb.stats;
+    // A partial ACK retransmits the second hole.
+    delivered(in h.b.received, in h.a.send) && s.rtos == 0 && s.retransmits == 2
+}
+
+fn bidirectional_transfer() -> bool {
+    let mut link = default_link();
+    link.jitter_ns = 5 *% MS;
+    link.loss_ppm = 20000;
+    link.dup_ppm = 10000;
+    link.seed = 99;
+    let mut h = pair(client(), server(), link);
+    if !(established(inout h)
+        && write_data(inout h.a, 120000, 1)
+        && write_data(inout h.b, 90000, 2)
+        && close_end(inout h.a)
+        && close_end(inout h.b))
+    {
+        return false;
+    }
+    run_until(inout h, 300 *% SEC, Goal::BothClosed)
+        && delivered(in h.b.received, in h.a.send)
+        && delivered(in h.a.received, in h.b.send)
+}
+
+fn ipv6_and_tiny_mss_transfer() -> bool {
+    let mut a = client();
+    a.mss = 64;
+    let mut link = default_link();
+    link.jitter_ns = 2 *% MS;
+    link.loss_ppm = 10000;
+    link.seed = 5;
+    let prefix: u64 = 18230571291595767808;
+    let one: u64 = 1;
+    let two: u64 = 2;
+    let ips = Ips::V6 { s0: prefix, s1: one, d0: prefix, d1: two };
+    let mut h = harness_new(a, server(), link, ips);
+    transfer(inout h, 20000, 9) && h.a.p.tcb.smss == 64 - 12
+}
+
+// ---- the controller's view
+
+fn paced_config(port: u16) -> Config {
+    let mut c = test_config(port);
+    c.max_retransmits = 2;
+    c.rto.initial_ns = 100 *% MS;
+    c.rto.min_ns = 50 *% MS;
+    c
+}
+
+fn pacing_delay_is_not_mistaken_for_loss_or_rtt() -> bool {
+    let mut h = pair(paced_config(CLIENT_PORT), paced_config(SERVER_PORT), default_link());
+    h.a.p.pace_ns = 2 *% SEC;
+    // The RTT excludes the 2 s pacing delay; the link's is about 10 ms.
+    run_until(inout h, 30 *% SEC, Goal::BothEstablished)
+        && h.a.p.tcb.stats.rtos == 0
+        && h.a.p.tcb.rtt.srtt_ns < 100 *% MS
+}
+
+fn acked_events_report_post_ack_bytes_in_flight() -> bool {
+    let mut h = pair(paced_config(CLIENT_PORT), paced_config(SERVER_PORT), default_link());
+    if !run_until(inout h, SEC, Goal::BothEstablished) {
+        return false;
+    }
+    h.a.p.acked_events = 0;
+    if !(write_data(inout h.a, 100, 1)
+        && run_until(inout h, 5 *% SEC, Goal::BReceivedAndNothingInFlight(100)))
+    {
+        return false;
+    }
+    // The only outstanding segment is acknowledged: nothing is left in flight.
+    h.a.p.acked_events == 1 && h.a.p.last_acked_flight == 0
+}
+
+// ---- random segments
+
+const FUZZ_SEED: u64 = 2024;
+const FUZZ_SEGMENT_LEN: u64 = 512;
+const FUZZ_SEND_LEN: u64 = 65536;
+const FUZZ_OUT_LEN: u64 = 4096;
+const FUZZ_TRANSMIT_LIMIT: u64 = 64;
+const HALF_SPAN: u32 = 32768;
+const SPAN: u64 = 65536;
+const TIMESTAMP_BASE: u32 = 1879048192;
+
+struct Bombard {
+    rng: Rng,
+    ring: ChunkSeq[u8],
+    send: ChunkSeq[u8],
+    seg: ChunkSeq[u8],
+    sent_segment: ChunkSeq[u8],
+    // Payload bytes the connection delivered.
+    deep: u64,
+    failed: bool,
+}
+
+fn bombard_new() -> Bombard {
+    Bombard {
+        rng: rng_new(FUZZ_SEED),
+        ring: zeroed(widen_u64(TEST_RECV_BUFFER)),
+        send: zeroed(FUZZ_SEND_LEN),
+        seg: zeroed(FUZZ_SEGMENT_LEN),
+        sent_segment: zeroed(FUZZ_OUT_LEN),
+        deep: 0,
+        failed: false,
+    }
+}
+
+fn below32(inout rng: Rng, n: u64) -> u32 {
+    wrapping_u32(rng_below(inout rng, n))
+}
+
+fn near(inout rng: Rng, base: u32) -> u32 {
+    base +% below32(inout rng, SPAN) -% HALF_SPAN
+}
+
+fn random_bytes(inout rng: Rng, inout into: Slice[u8]) {
+    let mut k: u64 = 0;
+    while k < into.len() {
+        into.try_set(k, wrapping_u8(rng_next(inout rng)));
+        k = k +% 1;
+    }
+}
+
+fn random_options(inout rng: Rng, plausible: bool, i: u64, base: u32) -> Opts {
+    let mut o = opts_default();
+    if plausible || rng_below(inout rng, 2) == 0 {
+        o.timestamps = Option::Some(Timestamps { val: TIMESTAMP_BASE +% wrapping_u32(i), ecr: 0 });
+    }
+    if !plausible && rng_below(inout rng, 3) == 0 {
+        o.mss = Option::Some(wrapping_u16(rng_next(inout rng)));
+        o.window_scale = Option::Some(wrapping_u8(rng_below(inout rng, 20)));
+        o.sack_permitted = true;
+    }
+    let blocks = rng_below(inout rng, 4);
+    let mut k: u64 = 0;
+    while k < blocks {
+        let left = base +% below32(inout rng, SPAN);
+        let right = left +% below32(inout rng, 5000);
+        opts_set_blk(inout o, k, Blk { left, right });
+        k = k +% 1;
+    }
+    let stamped = match o.timestamps {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    o.sack_len = wrapping_u8(if stamped && blocks > 3 { 3 } else { blocks });
+    o
+}
+
+fn random_flags(inout rng: Rng, plausible: bool) -> u8 {
+    if plausible {
+        let extra = if rng_below(inout rng, 20) == 0 {
+            fin_bit()
+        } else {
+            0
+        };
+        ack_bit() | (wrapping_u8(rng_next(inout rng)) & (psh_bit() | urg_bit() | extra))
+    } else if rng_below(inout rng, 40) == 0 {
+        wrapping_u8(rng_next(inout rng))
+    } else {
+        // Anything but RST, which would end the run early.
+        wrapping_u8(rng_next(inout rng)) & (255 - 4)
+    }
+}
+
+// A segment with a header the state machine can get far with; 0 when its options do not fit.
+fn craft(inout b: Bombard, in p: Peer, src_port: u16, dst_port: u16, i: u64, length: u64) -> u64 {
+    let rbase = match tcb_recv_next_seq(in p.tcb) {
+        Option::Some(s) => s,
+        Option::None => wrapping_u32(rng_next(inout b.rng)),
+    };
+    let (una, nxt) = tcb_send_seqs(in p.tcb);
+    let plausible = rng_below(inout b.rng, 3) != 0;
+    let o = random_options(inout b.rng, plausible, i, una);
+    let span = if nxt -% una > 1 { nxt -% una } else { 1 };
+    let choice = rng_below(inout b.rng, 4);
+    let seq = if choice == 0 {
+        rbase
+    } else if choice == 1 {
+        rbase +% below32(inout b.rng, 4000) -% 500
+    } else if choice == 2 {
+        near(inout b.rng, una)
+    } else {
+        wrapping_u32(rng_next(inout b.rng))
+    };
+    let ack = if plausible {
+        una +% below32(inout b.rng, widen_u64(span) +% 1)
+    } else {
+        near(inout b.rng, una)
+    };
+    let flags = random_flags(inout b.rng, plausible);
+    let window = if plausible {
+        1000 +% wrapping_u16(rng_below(inout b.rng, 60000))
+    } else {
+        wrapping_u16(rng_next(inout b.rng))
+    };
+    let urgent = wrapping_u16(rng_next(inout b.rng));
+    let h = Hdr { src_port, dst_port, seq, ack, flags, window, urgent };
+    let hl = match write_header(inout b.seg[0..length], h, o) {
+        Result::Ok(n) => n,
+        Result::Err(e) => {
+            if e != WireError::OptionsTooLong {
+                b.failed = true;
+            }
+            0
+        },
+    };
+    if hl == 0 {
+        return 0;
+    }
+    let payload = rng_below(inout b.rng, 200);
+    if hl +% payload < length {
+        hl +% payload
+    } else {
+        length
+    }
+}
+
+// Random segments with matching ports and addresses, so that they reach the state machine,
+// interleaved with transmissions and timers.
+fn bombard(inout b: Bombard, inout p: Peer, ips: Ips, src_port: u16, dst_port: u16, rounds: u64) {
+    let mut now: u64 = 1000000000;
+    let ring_len = widen_u64(p.tcb.cfg.recv_buffer);
+    let mut i: u64 = 0;
+    while i < rounds {
+        let length = 60 +% rng_below(inout b.rng, 300);
+        let mut n = length;
+        if rng_below(inout b.rng, 3) == 0 {
+            random_bytes(inout b.rng, inout b.seg[0..length]);
+        } else {
+            n = craft(inout b, in p, src_port, dst_port, i, length);
+        }
+        if n != 0 {
+            if rng_below(inout b.rng, 10) != 0 {
+                let filled = fill_checksum(ips, inout b.seg[0..n]);
+            }
+            match peer_on_segment(inout p, now, ips, in b.seg[0..n], inout b.ring[0..ring_len]) {
+                Result::Ok(r) => {
+                    b.deep = b.deep +% r.seg_len +% r.ring_len1 +% r.ring_len2;
+                    let unread = tcb_unread(in p.tcb);
+                    match tcb_recv_release(inout p.tcb, unread) {
+                        Result::Ok(_) => (),
+                        Result::Err(_) => {
+                            b.failed = true;
+                        },
+                    }
+                },
+                Result::Err(TcpFail::Wire(_)) => (),
+                Result::Err(TcpFail::NotForThisConnection) => (),
+                Result::Err(_) => {
+                    b.failed = true;
+                },
+            }
+            let base = tcb_acked_offset(in p.tcb);
+            let pending = tcb_written(in p.tcb) -% base;
+            let mut sent: u64 = 0;
+            while sent < FUZZ_TRANSMIT_LIMIT {
+                match peer_poll_transmit(
+                    inout p,
+                    now,
+                    base,
+                    in b.send[0..pending],
+                    inout b.sent_segment[0..FUZZ_OUT_LEN],
+                ) {
+                    Result::Ok(Option::Some(_)) => {
+                        sent = sent +% 1;
+                    },
+                    Result::Ok(Option::None) => {
+                        sent = FUZZ_TRANSMIT_LIMIT;
+                    },
+                    Result::Err(_) => {
+                        b.failed = true;
+                        sent = FUZZ_TRANSMIT_LIMIT;
+                    },
+                }
+            }
+            let mut draining = true;
+            while draining {
+                match tcb_take_released(inout p.tcb) {
+                    Option::Some(_) => (),
+                    Option::None => {
+                        draining = false;
+                    },
+                }
+            }
+            if remainder(i, 7) == 0 {
+                let span: u64 = if rng_below(inout b.rng, 50) == 0 {
+                    2000000000
+                } else {
+                    30000000
+                };
+                now = now +% rng_below(inout b.rng, span);
+                peer_on_timeout(inout p, now);
+            }
+            if remainder(i, 50) == 0
+                && p.tcb.st == State::Established
+                && tcb_written(in p.tcb) -% tcb_acked_offset(in p.tcb) < 30000
+            {
+                let written = tcb_write(inout p.tcb, 1000);
+            }
+        }
+        i = i +% 1;
+    }
+}
+
+fn bombard_listener(inout b: Bombard, listening: bool) {
+    let mut p = peer_new(server());
+    if listening {
+        match tcb_listen(inout p.tcb, 1) {
+            Result::Ok(_) => (),
+            Result::Err(_) => {
+                b.failed = true;
+            },
+        }
+    }
+    bombard(inout b, inout p, v4_pair(), CLIENT_PORT, SERVER_PORT, 3000);
+}
+
+fn bombard_opener(inout b: Bombard) {
+    let mut p = peer_new(client());
+    match tcb_connect(inout p.tcb, 0, v4_pair(), SERVER_PORT, 3) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            b.failed = true;
+        },
+    }
+    bombard(inout b, inout p, ips_reversed(v4_pair()), SERVER_PORT, CLIENT_PORT, 3000);
+}
+
+// Both ends of a harness, bombarded after it reached a state.
+fn bombard_both(inout b: Bombard, inout h: Harness) {
+    let ips = h.a.ips;
+    bombard(inout b, inout h.b.p, ips, CLIENT_PORT, SERVER_PORT, 6000);
+    bombard(inout b, inout h.a.p, ips_reversed(ips), SERVER_PORT, CLIENT_PORT, 6000);
+}
+
+fn seeded(seed: u64) -> Harness {
+    let mut link = default_link();
+    link.seed = seed;
+    pair(client(), server(), link)
+}
+
+fn bombard_established(inout b: Bombard) -> bool {
+    let mut h = seeded(1);
+    if !run_until(inout h, SEC, Goal::BothEstablished) {
+        return false;
+    }
+    bombard_both(inout b, inout h);
+    true
+}
+
+fn bombard_close_wait(inout b: Bombard) -> bool {
+    let mut h = seeded(2);
+    if !(run_until(inout h, SEC, Goal::BothEstablished)
+        && write_data(inout h.a, 5000, 1)
+        && close_end(inout h.a)
+        && run_until(inout h, 10 *% SEC, Goal::AInFinWait2))
+    {
+        return false;
+    }
+    bombard_both(inout b, inout h);
+    true
+}
+
+fn bombard_time_wait(inout b: Bombard) -> bool {
+    let mut h = seeded(3);
+    if !(run_until(inout h, SEC, Goal::BothEstablished)
+        && close_end(inout h.a)
+        && run_until(inout h, 10 *% SEC, Goal::BInCloseWait)
+        && close_end(inout h.b)
+        && run_until(inout h, 10 *% SEC, Goal::AInTimeWait))
+    {
+        return false;
+    }
+    bombard_both(inout b, inout h);
+    true
+}
+
+// A passive end in SYN-RECEIVED.
+fn bombard_syn_received(inout b: Bombard) -> bool {
+    let mut p = peer_new(server());
+    match tcb_listen(inout p.tcb, 5) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    let ips = v4_pair();
+    let h = Hdr {
+        src_port: CLIENT_PORT,
+        dst_port: SERVER_PORT,
+        seq: 9,
+        ack: 0,
+        flags: syn_bit(),
+        window: 100,
+        urgent: 0,
+    };
+    let n = match write_header(inout b.seg[0..FUZZ_SEGMENT_LEN], h, opts_default()) {
+        Result::Ok(length) => length,
+        Result::Err(_) => 0,
+    };
+    let filled = fill_checksum(ips, inout b.seg[0..n]);
+    let ring_len = widen_u64(p.tcb.cfg.recv_buffer);
+    match peer_on_segment(inout p, 0, ips, in b.seg[0..n], inout b.ring[0..ring_len]) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    if p.tcb.st != State::SynReceived {
+        return false;
+    }
+    bombard(inout b, inout p, ips, CLIENT_PORT, SERVER_PORT, 6000);
+    true
+}
+
+fn random_segments_in_every_state_never_fault() -> bool {
+    let mut b = bombard_new();
+    bombard_listener(inout b, false);
+    bombard_listener(inout b, true);
+    bombard_opener(inout b);
+    bombard_opener(inout b);
+    bombard_opener(inout b);
+    if !(bombard_established(inout b)
+        && bombard_close_wait(inout b)
+        && bombard_time_wait(inout b)
+        && bombard_syn_received(inout b))
+    {
+        return false;
+    }
+    // The random segments reached data delivery.
+    !b.failed && b.deep > 10000
+}
+
+fn hostile_mss_and_window_scale_are_clamped() -> bool {
+    let mut p = peer_new(client());
+    match tcb_connect(inout p.tcb, 0, v4_pair(), SERVER_PORT, 3) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    let mut r#out = zeroed(2048);
+    let empty = zeroed(1);
+    let length = match peer_poll_transmit(inout p, 0, 0, in empty[0..0], inout r#out[0..2048]) {
+        Result::Ok(Option::Some(sent)) => sent.len,
+        Result::Ok(Option::None) => 0,
+        Result::Err(_) => 0,
+    };
+    let syn_seq = match segment_parse(in r#out[0..length]) {
+        Result::Ok(s) => s.seq,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    let mut o = opts_default();
+    o.mss = Option::Some(0);
+    o.window_scale = Option::Some(200);
+    let h = Hdr {
+        src_port: SERVER_PORT,
+        dst_port: CLIENT_PORT,
+        seq: 1,
+        ack: syn_seq +% 1,
+        flags: syn_bit() | ack_bit(),
+        window: 65535,
+        urgent: 0,
+    };
+    let ips = ips_reversed(v4_pair());
+    let n = match write_header(inout r#out[0..2048], h, o) {
+        Result::Ok(written) => written,
+        Result::Err(_) => 0,
+    };
+    let filled = fill_checksum(ips, inout r#out[0..n]);
+    let mut ring = zeroed(widen_u64(TEST_RECV_BUFFER));
+    let ring_len = ring.len();
+    match peer_on_segment(inout p, 0, ips, in r#out[0..n], inout ring[0..ring_len]) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    p.tcb.st == State::Established && p.tcb.smss == 64 && p.tcb.snd_wscale == 14
+}
+
+pub fn main() -> u64 {
+    if !clean_bulk_transfer_and_close() {
+        1
+    } else if !lossy_reordering_duplicating_link_delivers_exact_stream() {
+        2
+    } else if !heavy_loss_without_sack_or_timestamps() {
+        3
+    } else if !zero_window_probing_then_resume() {
+        4
+    } else if !slow_reader_with_lossy_link_and_lost_window_updates() {
+        5
+    } else if !sack_recovery_retransmits_only_missing_ranges() {
+        6
+    } else if !newreno_fast_retransmit_without_sack() {
+        7
+    } else if !bidirectional_transfer() {
+        8
+    } else if !ipv6_and_tiny_mss_transfer() {
+        9
+    } else if !pacing_delay_is_not_mistaken_for_loss_or_rtt() {
+        10
+    } else if !acked_events_report_post_ack_bytes_in_flight() {
+        11
+    } else if !random_segments_in_every_state_never_fault() {
+        12
+    } else if !hostile_mss_and_window_scale_are_clamped() {
+        13
+    } else {
+        0
+    }
+}

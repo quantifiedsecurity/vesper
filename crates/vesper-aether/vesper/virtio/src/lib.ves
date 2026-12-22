@@ -1,0 +1,804 @@
+// The packed virtqueue of a device model (virtio §2.8) over a ring of ordinary
+// host bytes, and the guest memory the device may touch.
+//
+// A `GuestAuthorization` is a numeric permission snapshot: ranges of one VM's
+// guest memory, each inside one slot of a validated snapshot (or one region of
+// its RAM), sorted and disjoint. It does not own or pin the memory.
+//
+// `PackedQueue::capture` copies one descriptor chain out of the ring, once,
+// checks all of it, and only then reserves it. The `DescriptorLease` it
+// returns is linear: `complete` gives the chain back to the guest with one used
+// record, and `abandon` leaves its descriptors reserved. Chains complete in the
+// order they were captured. No indirect or in-order feature is negotiated.
+use @vesper/aether-cas::SnapshotMap;
+use @vesper/aether-entropy::gather_entropy;
+use @vesper/aether-snapshot::SnapshotSlot;
+use @vesper/aether-virtqueue::{
+    PackedFault,
+    VQ_BUFFER_WORDS,
+    VQ_DESCRIPTOR_BYTES,
+    VQ_FLAG_AVAIL,
+    VQ_FLAG_NEXT,
+    VQ_FLAG_USED,
+    VQ_FLAG_WRITE,
+    VQ_HIGH_SHIFT,
+    VQ_INDEX_MASK,
+    VQ_LENGTH_MASK,
+    VQ_LOW_SHIFT,
+    VQ_TAIL_OFFSET,
+    VQ_WRAP_BIT,
+    packed_capture,
+};
+
+pub const MAX_QUEUE_SIZE: u64 = 32768;
+// The words of one authorized range: start, end and access.
+const RANGE_WORDS: u64 = 3;
+const RANGE_END: u64 = 1;
+const RANGE_ACCESS: u64 = 2;
+const ACCESS_READ: u64 = 0;
+const ACCESS_WRITE: u64 = 1;
+const ACCESS_READ_WRITE: u64 = 2;
+// The words of one RAM region: its guest address and length.
+const REGION_WORDS: u64 = 2;
+// The words of `packed_capture`'s output before its descriptors, and where
+// each is.
+const WALK_HEADER_WORDS: u64 = 5;
+const WALK_BUFFER_ID: u64 = 0;
+const WALK_READABLE: u64 = 1;
+const WALK_WRITABLE: u64 = 2;
+const WALK_NEXT_INDEX: u64 = 3;
+const WALK_NEXT_WRAP: u64 = 4;
+// A descriptor's words there: ring position, address, length, and the buffer
+// id with the flags above it.
+const WALK_CURSOR: u64 = 0;
+const WALK_ADDRESS: u64 = 1;
+const WALK_LENGTH: u64 = 2;
+const WALK_ID_FLAGS: u64 = 3;
+const WALK_FLAGS_SHIFT: u32 = 16;
+const WALK_FLAGS_MASK: u64 = 65535;
+const ORIGIN_BYTES: u64 = 32;
+// Lease generations stop here rather than wrap.
+const MAX_GENERATION: u64 = 0xffffffffffffffff;
+
+// Flags of a descriptor's `flags` field.
+pub fn flag_next() -> u16 {
+    wrapping_u16(VQ_FLAG_NEXT)
+}
+
+pub fn flag_write() -> u16 {
+    wrapping_u16(VQ_FLAG_WRITE)
+}
+
+pub fn flag_avail() -> u16 {
+    wrapping_u16(VQ_FLAG_AVAIL)
+}
+
+pub fn flag_used() -> u16 {
+    wrapping_u16(VQ_FLAG_USED)
+}
+
+pub copy enum QueueError {
+    // Variant names are shared by a whole linked program, so these say which
+    // fault they are.
+    // A budget is exceeded, or a limit is outside its ceiling.
+    QueueLimit,
+    QueueOverflow,
+    QueueInvalidSize,
+    // The ring or descriptor bytes have the wrong length.
+    QueueRingLength,
+    QueueNotAvailable,
+    QueueIncompleteChain,
+    QueueUnsupportedFlags,
+    QueueEmptyBuffer,
+    QueueReadAfterWrite,
+    QueueUnauthorizedRange,
+    QueueWritableReadonly,
+    QueueOverlappingAuthorization,
+    QueueInvalidBufferId,
+    QueueBufferIdInUse,
+    QueueFull,
+    QueueForeignLease,
+    QueueStaleLease,
+    QueueCompletionOrder,
+    QueueInvalidWrittenLength,
+    QueueIdentityExhausted,
+    // No entropy source gave the queue its identity.
+    QueueNoIdentity,
+    // The ring engine's faults: indirect tables, the split ring's indices and
+    // descriptor links, and `NOTIFICATION_DATA`.
+    QueueIndirectNotNegotiated,
+    QueueIndirectPlacement,
+    QueueIndirectNested,
+    QueueIndirectTableLength,
+    QueueAvailOverrun,
+    QueueInvalidNext,
+    QueueChainLoop,
+    QueueDescriptorInUse,
+    QueueInvalidNotification,
+}
+
+// Hard bounds that supplement the per-chain and validation budgets.
+pub copy struct QueueLimits {
+    pub max_authorized_ranges: u64,
+    pub max_chain_descriptors: u64,
+    pub max_chain_bytes: u64,
+    pub max_work: u64,
+}
+
+pub fn default_queue_limits() -> QueueLimits {
+    QueueLimits {
+        max_authorized_ranges: 256,
+        max_chain_descriptors: 1024,
+        max_chain_bytes: 1024 * 1024,
+        max_work: 1000000,
+    }
+}
+
+fn limit_ceiling() -> QueueLimits {
+    QueueLimits {
+        max_authorized_ranges: 4096,
+        max_chain_descriptors: MAX_QUEUE_SIZE,
+        max_chain_bytes: 64 * 1024 * 1024,
+        max_work: 16777216,
+    }
+}
+
+fn outside(value: u64, ceiling: u64) -> bool {
+    value == 0 || value > ceiling
+}
+
+fn check_limits(limits: QueueLimits) -> bool {
+    let ceiling = limit_ceiling();
+    !outside(limits.max_authorized_ranges, ceiling.max_authorized_ranges)
+        && !outside(limits.max_chain_descriptors, ceiling.max_chain_descriptors)
+        && !outside(limits.max_chain_bytes, ceiling.max_chain_bytes)
+        && !outside(limits.max_work, ceiling.max_work)
+}
+
+fn word_at(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+// Wire fields are encoded little-endian, one by one.
+pub copy struct PackedDescriptor {
+    pub guest_address: u64,
+    pub byte_len: u32,
+    pub buffer_id: u16,
+    pub flags: u16,
+}
+
+// The second word of a descriptor: length, buffer id and flags.
+fn tail_word(descriptor: PackedDescriptor) -> u64 {
+    widen_u64(descriptor.byte_len)
+        | (widen_u64(descriptor.buffer_id) << VQ_LOW_SHIFT)
+        | (widen_u64(descriptor.flags) << VQ_HIGH_SHIFT)
+}
+
+fn write_descriptor(descriptor: PackedDescriptor, at: u64, inout bytes: Slice[u8]) {
+    let _ = bytes.try_write_u64_le(at, descriptor.guest_address);
+    let _ = bytes.try_write_u64_le(at +% VQ_TAIL_OFFSET, tail_word(descriptor));
+}
+
+impl PackedDescriptor {
+    // The 16 wire bytes.
+    pub fn encode(self) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::with_capacity[u8](VQ_DESCRIPTOR_BYTES);
+        bytes.resize(VQ_DESCRIPTOR_BYTES, 0);
+        write_descriptor(self, 0, inout bytes.as_slice_mut());
+        bytes
+    }
+
+    // Phase bits only: queue occupancy and cursor state are also required.
+    pub fn is_available(self, wrap: bool) -> bool {
+        let flags = widen_u64(self.flags);
+        ((flags & VQ_FLAG_AVAIL) != 0) == wrap && ((flags & VQ_FLAG_USED) != 0) != wrap
+    }
+
+    // Phase bits only: zero bytes match `wrap == false`, so this alone does not
+    // show that an outstanding buffer has completed.
+    pub fn is_used(self, wrap: bool) -> bool {
+        let flags = widen_u64(self.flags);
+        ((flags & VQ_FLAG_AVAIL) != 0) == wrap && ((flags & VQ_FLAG_USED) != 0) == wrap
+    }
+}
+
+// Decodes exactly 16 bytes. Flag, chain and access policy are checked by
+// capture, not by this codec, which also reads used descriptors.
+pub fn decode_descriptor(in bytes: Slice[u8]) -> Result[PackedDescriptor, QueueError] {
+    if bytes.len() != VQ_DESCRIPTOR_BYTES {
+        return Result::Err(QueueError::QueueRingLength);
+    }
+    let address = bytes.try_read_u64_le(0).unwrap_or(0);
+    let tail = bytes.try_read_u64_le(VQ_TAIL_OFFSET).unwrap_or(0);
+    Result::Ok(PackedDescriptor {
+        guest_address: address,
+        byte_len: wrapping_u32(tail & VQ_LENGTH_MASK),
+        buffer_id: wrapping_u16(wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK),
+        flags: wrapping_u16(wrapping_shr_u64(tail, VQ_HIGH_SHIFT)),
+    })
+}
+
+pub copy enum DeviceAccess {
+    ReadOnlyAccess,
+    WriteOnlyAccess,
+    ReadWriteAccess,
+}
+
+fn access_word(access: DeviceAccess) -> u64 {
+    match access {
+        DeviceAccess::ReadOnlyAccess => ACCESS_READ,
+        DeviceAccess::WriteOnlyAccess => ACCESS_WRITE,
+        DeviceAccess::ReadWriteAccess => ACCESS_READ_WRITE,
+    }
+}
+
+pub copy struct AuthorizedRange {
+    pub guest_start: u64,
+    pub byte_len: u64,
+    pub access: DeviceAccess,
+}
+
+pub struct GuestAuthorization {
+    vm_id: u64,
+    // `(start, end, access)` per range, in start order.
+    words: ChunkSeq[u64],
+}
+
+// `index` in a ring of `size`, for an index below twice the size.
+fn ring_slot(index: u64, size: u64) -> u64 {
+    if index >= size { index -% size } else { index }
+}
+
+// One step of the validation budget. False once it is spent.
+fn charge(inout work: u64) -> bool {
+    if work == 0 {
+        return false;
+    }
+    work = work -% 1;
+    true
+}
+
+// Inserts a range in start order.
+fn insert_range(inout words: ChunkSeq[u64], start: u64, end: u64, access: u64) {
+    let mut at = words.len();
+    words.resize(at +% RANGE_WORDS, 0);
+    while at > 0 && word_at(in words.as_slice(), at -% RANGE_WORDS) > start {
+        for i in 0..RANGE_WORDS {
+            let moved = word_at(in words.as_slice(), at -% RANGE_WORDS +% i);
+            let _ = words.try_set(at +% i, moved);
+        }
+        at = at -% RANGE_WORDS;
+    }
+    let _ = words.try_set(at, start);
+    let _ = words.try_set(at +% RANGE_END, end);
+    let _ = words.try_set(at +% RANGE_ACCESS, access);
+}
+
+// Whether `[start, end)` lies in one slot of VM `vm_id`, and that slot's
+// permission allows the access. Each slot looked at costs one step.
+fn in_slot(
+    in map: SnapshotMap,
+    vm_id: u64,
+    start: u64,
+    end: u64,
+    access: DeviceAccess,
+    inout work: u64,
+) -> Option[QueueError] {
+    for position in 0..map.slot_count() {
+        if !charge(inout work) {
+            return Option::Some(QueueError::QueueLimit);
+        }
+        match map.slot_at(position) {
+            Option::Some(slot) => {
+                if slot.vm_id == vm_id && slot.guest <= start && end <= slot.guest +% slot.length {
+                    let writes = access_word(access) != ACCESS_READ;
+                    let shared = match slot.shared {
+                        Option::Some(_) => true,
+                        Option::None => false,
+                    };
+                    if writes && shared {
+                        return Option::Some(QueueError::QueueWritableReadonly);
+                    }
+                    return Option::None;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::Some(QueueError::QueueUnauthorizedRange)
+}
+
+// Authorizes `ranges` of VM `vm_id` in a validated snapshot. Every range must
+// fit one slot, even across adjacent slots, and only a private slot may be
+// written.
+pub fn authorize(
+    in map: SnapshotMap,
+    vm_id: u64,
+    in ranges: Slice[AuthorizedRange],
+    limits: QueueLimits,
+) -> Result[GuestAuthorization, QueueError] {
+    if !check_limits(limits) {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    if ranges.is_empty() || ranges.len() > limits.max_authorized_ranges {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    let mut work = limits.max_work;
+    let mut words = ChunkSeq::new[u64]();
+    for range in ranges {
+        if !charge(inout work) {
+            return Result::Err(QueueError::QueueLimit);
+        }
+        if range.byte_len == 0 {
+            return Result::Err(QueueError::QueueEmptyBuffer);
+        }
+        if range.guest_start +% range.byte_len < range.guest_start {
+            return Result::Err(QueueError::QueueOverflow);
+        }
+        let end = range.guest_start +% range.byte_len;
+        match in_slot(in map, vm_id, range.guest_start, end, range.access, inout work) {
+            Option::Some(error) => return Result::Err(error),
+            Option::None => (),
+        }
+        insert_range(inout words, range.guest_start, end, access_word(range.access));
+    }
+    let mut next = RANGE_WORDS;
+    while next < words.len() {
+        if !charge(inout work) {
+            return Result::Err(QueueError::QueueLimit);
+        }
+        if word_at(in words.as_slice(), next -% RANGE_WORDS +% RANGE_END)
+            > word_at(in words.as_slice(), next)
+        {
+            return Result::Err(QueueError::QueueOverlappingAuthorization);
+        }
+        next = next +% RANGE_WORDS;
+    }
+    Result::Ok(GuestAuthorization { vm_id, words })
+}
+
+// Authorizes device read and write access to exactly the RAM of a VM, given as
+// `(address, length)` word pairs in ascending, disjoint order. Every buffer
+// must still fit one region.
+pub fn authorize_ram(
+    vm_id: u64,
+    in layout: Slice[u64],
+    limits: QueueLimits,
+) -> Result[GuestAuthorization, QueueError] {
+    if !check_limits(limits) {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    let regions = layout.len() / REGION_WORDS;
+    if regions == 0 || layout.len() % REGION_WORDS != 0 || regions > limits.max_authorized_ranges {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    let mut words = ChunkSeq::new[u64]();
+    let mut floor: u64 = 0;
+    for region in 0..regions {
+        let start = word_at(in layout, region *% REGION_WORDS);
+        let length = word_at(in layout, region *% REGION_WORDS +% 1);
+        if start +% length < start {
+            return Result::Err(QueueError::QueueOverflow);
+        }
+        if start < floor {
+            return Result::Err(QueueError::QueueOverlappingAuthorization);
+        }
+        floor = start +% length;
+        words.push(start);
+        words.push(floor);
+        words.push(ACCESS_READ_WRITE);
+    }
+    Result::Ok(GuestAuthorization { vm_id, words })
+}
+
+impl GuestAuthorization {
+    pub fn vm_id(in self) -> u64 {
+        self.vm_id
+    }
+}
+
+pub copy struct RingCursor {
+    pub index: u16,
+    pub wrap: bool,
+}
+
+// The cursor `count` descriptors on, in a ring of `size`. `count` is at most
+// `size`.
+fn advance(cursor: RingCursor, count: u64, size: u64) -> RingCursor {
+    let next = widen_u64(cursor.index) +% count;
+    if next >= size {
+        RingCursor { index: wrapping_u16(next -% size), wrap: !cursor.wrap }
+    } else {
+        RingCursor { index: wrapping_u16(next), wrap: cursor.wrap }
+    }
+}
+
+pub copy struct QueueState {
+    pub next_available: RingCursor,
+    pub next_used: RingCursor,
+    pub in_flight_descriptors: u64,
+    pub in_flight_buffers: u64,
+}
+
+// A descriptor of a captured chain, copied from the ring once.
+pub copy struct CapturedDescriptor {
+    pub cursor: RingCursor,
+    pub descriptor: PackedDescriptor,
+}
+
+pub struct CapturedChain {
+    vm_id: u64,
+    descriptors: ChunkSeq[CapturedDescriptor],
+    buffer_id: u16,
+    readable_bytes: u64,
+    writable_bytes: u64,
+}
+
+impl CapturedChain {
+    pub fn vm_id(in self) -> u64 {
+        self.vm_id
+    }
+
+    pub fn descriptor_count(in self) -> u64 {
+        self.descriptors.len()
+    }
+
+    pub fn descriptor_at(in self, position: u64) -> Option[CapturedDescriptor] {
+        self.descriptors.try_get(position)
+    }
+
+    pub fn buffer_id(in self) -> u16 {
+        self.buffer_id
+    }
+
+    pub fn readable_bytes(in self) -> u64 {
+        self.readable_bytes
+    }
+
+    pub fn writable_bytes(in self) -> u64 {
+        self.writable_bytes
+    }
+}
+
+// The reservation of one captured chain.
+pub linear struct DescriptorLease {
+    origin: u64,
+    generation: u64,
+    start: RingCursor,
+    pub chain: CapturedChain,
+}
+
+impl DescriptorLease {
+    // Gives up the chain without completing it. Its descriptors stay reserved.
+    pub fn abandon(sink self) {
+        let DescriptorLease { origin: _, generation: _, start: _, chain: _ } = self;
+    }
+}
+
+// A completion refused. The lease comes back unconsumed.
+pub linear struct CompletionError {
+    pub error: QueueError,
+    pub lease: DescriptorLease,
+}
+
+pub copy struct UsedRecord {
+    pub cursor: RingCursor,
+    pub descriptor: PackedDescriptor,
+    // The whole chain, including the slot the used record is written to.
+    pub skipped_descriptors: u64,
+}
+
+copy struct Reservation {
+    generation: u64,
+    start: RingCursor,
+    count: u64,
+    buffer_id: u16,
+}
+
+// The device side of one packed queue: capture, and completion in order with
+// one used record a chain.
+pub struct PackedQueue {
+    origin: u64,
+    next_generation: u64,
+    size: u64,
+    authorization: GuestAuthorization,
+    limits: QueueLimits,
+    available: RingCursor,
+    used: RingCursor,
+    occupied: u64,
+    // A ring of `size` entries: `buffers` of them from `oldest`.
+    reservations: ChunkSeq[Reservation],
+    oldest: u64,
+    buffers: u64,
+    ids_in_use: ChunkSeq[bool],
+    // `packed_capture`'s output words.
+    walk: ChunkSeq[u64],
+}
+
+// A random queue identity, which tells one queue's leases from another's.
+pub fn queue_identity() -> Option[u64] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut bytes = ChunkSeq::with_capacity[u8](ORIGIN_BYTES);
+    bytes.resize(ORIGIN_BYTES, 0);
+    match gather_entropy(inout bytes.as_slice_mut()) {
+        Option::Some(_) => bytes.try_read_u64_le(0),
+        Option::None => Option::None,
+    }
+}
+
+// A queue of `size` descriptors that may touch what `authorization` allows,
+// which it copies.
+pub fn packed_queue(
+    size: u64,
+    in authorization: GuestAuthorization,
+    limits: QueueLimits,
+) -> Result[PackedQueue, QueueError] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    if !check_limits(limits) {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    if size == 0 || size > MAX_QUEUE_SIZE {
+        return Result::Err(QueueError::QueueInvalidSize);
+    }
+    if authorization.words.len() / RANGE_WORDS > limits.max_authorized_ranges {
+        return Result::Err(QueueError::QueueLimit);
+    }
+    let origin = match queue_identity() {
+        Option::Some(origin) => origin,
+        Option::None => return Result::Err(QueueError::QueueNoIdentity),
+    };
+    let start = RingCursor { index: 0, wrap: true };
+    let empty = Reservation { generation: 0, start, count: 0, buffer_id: 0 };
+    let mut reservations = ChunkSeq::with_capacity[Reservation](size);
+    reservations.resize(size, empty);
+    let mut ids_in_use = ChunkSeq::with_capacity[bool](size);
+    ids_in_use.resize(size, false);
+    let longest = if size < limits.max_chain_descriptors {
+        size
+    } else {
+        limits.max_chain_descriptors
+    };
+    let words = WALK_HEADER_WORDS +% (VQ_BUFFER_WORDS *% longest);
+    let mut walk = ChunkSeq::with_capacity[u64](words);
+    walk.resize(words, 0);
+    let mut words = ChunkSeq::with_capacity[u64](authorization.words.len());
+    words.extend(in authorization.words.as_slice());
+    let authorization = GuestAuthorization { vm_id: authorization.vm_id, words };
+    Result::Ok(PackedQueue {
+        origin,
+        next_generation: 1,
+        size,
+        authorization,
+        limits,
+        available: start,
+        used: start,
+        occupied: 0,
+        reservations,
+        oldest: 0,
+        buffers: 0,
+        ids_in_use,
+        walk,
+    })
+}
+
+fn walk_error(fault: PackedFault) -> QueueError {
+    match fault {
+        PackedFault::Limit => QueueError::QueueLimit,
+        PackedFault::RingOverflow => QueueError::QueueOverflow,
+        PackedFault::Full => QueueError::QueueFull,
+        PackedFault::NotAvailable => QueueError::QueueNotAvailable,
+        PackedFault::IncompleteChain => QueueError::QueueIncompleteChain,
+        PackedFault::UnsupportedFlags => QueueError::QueueUnsupportedFlags,
+        PackedFault::EmptyBuffer => QueueError::QueueEmptyBuffer,
+        PackedFault::ReadAfterWrite => QueueError::QueueReadAfterWrite,
+        PackedFault::UnauthorizedRange => QueueError::QueueUnauthorizedRange,
+    }
+}
+
+fn cursor_of(word: u64) -> RingCursor {
+    RingCursor { index: wrapping_u16(word), wrap: (word & VQ_WRAP_BIT) != 0 }
+}
+
+fn captured(in walk: Slice[u64], position: u64) -> CapturedDescriptor {
+    let at = WALK_HEADER_WORDS +% (position *% VQ_BUFFER_WORDS);
+    let id_flags = word_at(in walk, at +% WALK_ID_FLAGS);
+    CapturedDescriptor {
+        cursor: cursor_of(word_at(in walk, at +% WALK_CURSOR)),
+        descriptor: PackedDescriptor {
+            guest_address: word_at(in walk, at +% WALK_ADDRESS),
+            byte_len: wrapping_u32(word_at(in walk, at +% WALK_LENGTH)),
+            buffer_id: wrapping_u16(id_flags),
+            flags: wrapping_u16(wrapping_shr_u64(id_flags, WALK_FLAGS_SHIFT) & WALK_FLAGS_MASK),
+        },
+    }
+}
+
+impl PackedQueue {
+    pub fn state (in self) -> QueueState {
+        QueueState {
+            next_available: self.available,
+            next_used: self.used,
+            in_flight_descriptors: self.occupied,
+            in_flight_buffers: self.buffers,
+        }
+    }
+
+    fn ring_fits(in self, length: u64) -> bool {
+        length == self.size *% VQ_DESCRIPTOR_BYTES
+    }
+
+    // Captures the next chain. Nothing is reserved unless all of it passes.
+    // Only the last descriptor's buffer id counts (§2.8.6), and it must be
+    // below the queue size and not in flight.
+    pub fn capture(inout self, in ring: Slice[u8]) -> Result[DescriptorLease, QueueError] {
+        if !self.ring_fits(ring.len()) {
+            return Result::Err(QueueError::QueueRingLength);
+        }
+        if self.occupied == self.size {
+            return Result::Err(QueueError::QueueFull);
+        }
+        if self.next_generation == MAX_GENERATION {
+            return Result::Err(QueueError::QueueIdentityExhausted);
+        }
+        let free = self.size -% self.occupied;
+        let walked = packed_capture(
+            in ring,
+            in self.authorization.words.as_slice(),
+            self.size,
+            free,
+            widen_u64(self.available.index),
+            if self.available.wrap { 1 } else { 0 },
+            self.limits.max_chain_descriptors,
+            self.limits.max_chain_bytes,
+            self.limits.max_work,
+            inout self.walk.as_slice_mut(),
+        );
+        let count = match walked {
+            Result::Ok(count) => count,
+            Result::Err(fault) => return Result::Err(walk_error(fault)),
+        };
+        let buffer_id = word_at(in self.walk.as_slice(), WALK_BUFFER_ID);
+        if buffer_id >= self.size {
+            return Result::Err(QueueError::QueueInvalidBufferId);
+        }
+        if self.ids_in_use.try_get(buffer_id) == Option::Some(true) {
+            return Result::Err(QueueError::QueueBufferIdInUse);
+        }
+        let mut descriptors = ChunkSeq::with_capacity[CapturedDescriptor](count);
+        for position in 0..count {
+            descriptors.push(captured(in self.walk.as_slice(), position));
+        }
+        let chain = CapturedChain {
+            vm_id: self.authorization.vm_id,
+            descriptors,
+            buffer_id: wrapping_u16(buffer_id),
+            readable_bytes: word_at(in self.walk.as_slice(), WALK_READABLE),
+            writable_bytes: word_at(in self.walk.as_slice(), WALK_WRITABLE),
+        };
+        let lease = DescriptorLease {
+            origin: self.origin,
+            generation: self.next_generation,
+            start: self.available,
+            chain,
+        };
+        let slot = ring_slot(self.oldest +% self.buffers, self.size);
+        let _ = self.reservations.try_set(
+            slot,
+            Reservation {
+                generation: self.next_generation,
+                start: self.available,
+                count,
+                buffer_id: wrapping_u16(buffer_id),
+            },
+        );
+        self.buffers = self.buffers +% 1;
+        self.available = RingCursor {
+            index: wrapping_u16(word_at(in self.walk.as_slice(), WALK_NEXT_INDEX)),
+            wrap: word_at(in self.walk.as_slice(), WALK_NEXT_WRAP) != 0,
+        };
+        self.occupied = self.occupied +% count;
+        let _ = self.ids_in_use.try_set(buffer_id, true);
+        self.next_generation = self.next_generation +% 1;
+        Result::Ok(lease)
+    }
+
+    // The reservation `position` places after the oldest.
+    fn reservation(in self, position: u64) -> Option[Reservation] {
+        if position >= self.buffers {
+            return Option::None;
+        }
+        self.reservations.try_get(ring_slot(self.oldest +% position, self.size))
+    }
+
+    // Why `lease` cannot complete now, if it cannot.
+    fn refusal(
+        in self,
+        in lease: DescriptorLease,
+        ring_length: u64,
+        written_bytes: u32,
+    ) -> Option[QueueError] {
+        if lease.origin != self.origin {
+            return Option::Some(QueueError::QueueForeignLease);
+        }
+        let mut found = self.buffers;
+        for position in 0..self.buffers {
+            match self.reservation(position) {
+                Option::Some(reservation) => {
+                    if reservation.generation == lease.generation && found == self.buffers {
+                        found = position;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        if found == self.buffers {
+            return Option::Some(QueueError::QueueStaleLease);
+        }
+        if found != 0 {
+            return Option::Some(QueueError::QueueCompletionOrder);
+        }
+        let matches = match self.reservation(0) {
+            Option::Some(reservation) =>
+                reservation.start.index == lease.start.index
+                    && reservation.start.wrap == lease.start.wrap
+                    && reservation.count == lease.chain.descriptors.len()
+                    && reservation.buffer_id == lease.chain.buffer_id,
+            Option::None => false,
+        };
+        if !matches {
+            return Option::Some(QueueError::QueueStaleLease);
+        }
+        if !self.ring_fits(ring_length) {
+            return Option::Some(QueueError::QueueRingLength);
+        }
+        if widen_u64(written_bytes) > lease.chain.writable_bytes {
+            return Option::Some(QueueError::QueueInvalidWrittenLength);
+        }
+        Option::None
+    }
+
+    // Gives the oldest chain back to the guest. It uses the captured chain
+    // only, and every check runs before the ring or the queue changes.
+    // `written_bytes` is the device's statement of what it wrote.
+    pub fn complete(
+        inout self,
+        inout ring: Slice[u8],
+        sink lease: DescriptorLease,
+        written_bytes: u32,
+    ) -> Result[UsedRecord, CompletionError] {
+        match self.refusal(in lease, ring.len(), written_bytes) {
+            Option::Some(error) => {
+                return Result::Err(CompletionError { error, lease });
+            },
+            Option::None => (),
+        }
+        let phase = if self.used.wrap {
+            VQ_FLAG_AVAIL | VQ_FLAG_USED
+        } else {
+            0
+        };
+        let written = if written_bytes != 0 { VQ_FLAG_WRITE } else { 0 };
+        let count = lease.chain.descriptors.len();
+        let buffer_id = lease.chain.buffer_id;
+        let record = UsedRecord {
+            cursor: self.used,
+            skipped_descriptors: count,
+            descriptor: PackedDescriptor {
+                guest_address: 0,
+                byte_len: written_bytes,
+                buffer_id,
+                flags: wrapping_u16(phase | written),
+            },
+        };
+        lease.abandon();
+        write_descriptor(
+            record.descriptor,
+            widen_u64(record.cursor.index) *% VQ_DESCRIPTOR_BYTES,
+            inout ring,
+        );
+        self.oldest = ring_slot(self.oldest +% 1, self.size);
+        self.buffers = self.buffers -% 1;
+        let _ = self.ids_in_use.try_set(widen_u64(buffer_id), false);
+        self.occupied = self.occupied -% count;
+        self.used = advance(self.used, count, self.size);
+        Result::Ok(record)
+    }
+}

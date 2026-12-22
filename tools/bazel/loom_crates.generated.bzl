@@ -20,8 +20,21 @@ LOOM_CRATES = {
         struct(
             name = "artifact_package",
             directory = "vesper/artifact",
-            deps = ["//crates/vesper-loom-cas:codec_package"],
-            vsys = ["stat-linux-x86_64.vsys"],
+            deps = [
+                "//crates/vesper-aether:artifact-host_package",
+                "//crates/vesper-loom-cas:codec_package",
+            ],
+        ),
+        struct(
+            name = "artifact-host_package",
+            directory = "vesper/artifact-host",
+            deps = ["//packages/vesper-std/fs:package"],
+            vsys = [
+                "stat-linux-aarch64.vsys",
+                "stat-linux-x86_64.vsys",
+                "stat-macos-aarch64.vsys",
+                "stat-windows-x86_64.vsys",
+            ],
         ),
         struct(
             name = "block_package",
@@ -32,14 +45,63 @@ LOOM_CRATES = {
             directory = "vesper/boot",
         ),
         struct(
+            name = "cas_package",
+            directory = "vesper/cas",
+            deps = [
+                "//crates/vesper-aether:artifact_package",
+                "//crates/vesper-aether:hotset_package",
+                "//crates/vesper-aether:snapshot_package",
+                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-cas-store:package",
+            ],
+        ),
+        struct(
             name = "core_package",
             directory = "vesper/core",
+        ),
+        struct(
+            name = "devices_package",
+            directory = "vesper/devices",
+            deps = [
+                "//crates/vesper-aether:block_package",
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:memory_package",
+                "//crates/vesper-aether:net_package",
+                "//crates/vesper-aether:queue_package",
+                "//crates/vesper-aether:transport_package",
+                "//crates/vesper-aether:vsock_package",
+            ],
         ),
         struct(
             name = "entropy_package",
             directory = "vesper/entropy",
             deps = [
+                "//crates/vesper-aether:entropy-mix_package",
                 "//crates/vesper-aether:rng_package_x86_64",
+            ],
+        ),
+        struct(
+            name = "entropy-aarch64-linux_package",
+            directory = "vesper/entropy-aarch64-linux",
+            deps = [
+                "//crates/vesper-aether:entropy-mix_package",
+                "//packages/vesper-std/cpu:package",
+            ],
+            vsys = ["aux-linux.vsys"],
+        ),
+        struct(
+            name = "entropy-aarch64-macos_package",
+            directory = "vesper/entropy-aarch64-macos",
+            deps = [
+                "//crates/vesper-aether:entropy-mix_package",
+                "//packages/vesper-std/cpu:package",
+            ],
+            vsys = ["sysctl-macos.vsys"],
+        ),
+        struct(
+            name = "entropy-mix_package",
+            directory = "vesper/entropy-mix",
+            deps = [
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -49,8 +111,6 @@ LOOM_CRATES = {
             directory = "vesper/fork",
             deps = [
                 "//crates/vesper-aether:core_package",
-                "//crates/vesper-aether:entropy_package",
-                "//crates/vesper-aether:rng_package_x86_64",
                 "//packages/vesper-std/hash:package",
             ],
         ),
@@ -89,6 +149,31 @@ LOOM_CRATES = {
             vsys = ["atomic-linux.vsys"],
         ),
         struct(
+            name = "lazy_package",
+            directory = "vesper/lazy",
+            deps = ["//crates/vesper-aether:host_package"],
+            vsys = ["lazy-linux.vsys"],
+        ),
+        struct(
+            name = "mapped_package",
+            directory = "vesper/mapped",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:fork_package",
+                "//crates/vesper-aether:host_package",
+                "//crates/vesper-aether:lazy_package",
+            ],
+            vsys = ["mapped-linux.vsys"],
+        ),
+        struct(
+            name = "memory_package",
+            directory = "vesper/memory",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:virtio_package",
+            ],
+        ),
+        struct(
             name = "mmio_package",
             directory = "vesper/mmio",
         ),
@@ -97,8 +182,43 @@ LOOM_CRATES = {
             directory = "vesper/net",
         ),
         struct(
+            name = "queue_package",
+            directory = "vesper/queue",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:virtio_package",
+                "//crates/vesper-aether:virtqueue_package",
+            ],
+        ),
+        struct(
+            name = "seccomp_package",
+            directory = "vesper/seccomp",
+            deps = ["//crates/vesper-aether:core_package"],
+            vsys = ["seccomp-linux.vsys"],
+        ),
+        struct(
             name = "snapshot_package",
             directory = "vesper/snapshot",
+        ),
+        struct(
+            name = "transport_package",
+            directory = "vesper/transport",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:mmio_package",
+                "//crates/vesper-aether:queue_package",
+                "//crates/vesper-aether:virtio_package",
+            ],
+        ),
+        struct(
+            name = "virtio_package",
+            directory = "vesper/virtio",
+            deps = [
+                "//crates/vesper-aether:cas_package",
+                "//crates/vesper-aether:entropy_package",
+                "//crates/vesper-aether:snapshot_package",
+                "//crates/vesper-aether:virtqueue_package",
+            ],
         ),
         struct(
             name = "virtqueue_package",
@@ -107,6 +227,14 @@ LOOM_CRATES = {
         struct(
             name = "vsock_package",
             directory = "vesper/vsock",
+        ),
+        struct(
+            name = "whpx_package",
+            directory = "vesper/whpx",
+            vsys = [
+                "memory-windows.vsys",
+                "whpx-windows-x86_64.vsys",
+            ],
         ),
     ],
     "crates/vesper-beacon-arrow": [

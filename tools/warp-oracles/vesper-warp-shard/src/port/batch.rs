@@ -1,4 +1,4 @@
-//! The Vesper build of the batch update (`vesper/src/batch.ves`). The
+//! The Vesper build of the batch update (`packages/vesper-warp-shard/src/batch.ves`). The
 //! descriptors are lent as four words each (slot, generation, event kind,
 //! value) from a stack buffer, so a batch allocates nothing.
 
@@ -15,7 +15,7 @@ const DESC_WORDS: usize = 4;
 /// Words of the largest batch.
 const BATCH_WORDS: usize = MAX_BATCH * DESC_WORDS;
 
-/// The event-kind word of a descriptor (`EV_*` in `vesper/src/batch.ves`).
+/// The event-kind word of a descriptor (`EV_*` in `packages/vesper-warp-shard/src/batch.ves`).
 #[repr(u64)]
 #[derive(Clone, Copy)]
 enum EventKind {

@@ -266,7 +266,7 @@ pub struct Expired<T> {
     pub payload: T,
 }
 
-// The Vesper build (a thin wrapper over the Vesper port in vesper/src/:
+// The Vesper build (a thin wrapper over the Vesper port in packages/vesper-warp-wheel/src/:
 // token slab, sink adaptor).
 #[path = "port/wheel.rs"]
 mod imp;

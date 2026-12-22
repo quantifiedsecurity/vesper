@@ -87,7 +87,7 @@ impl Abi for crate::port_types::ForkFault {
             crate::port_types::ForkFault::EmptyImage => {
                 out[0] = 0;
             }
-            crate::port_types::ForkFault::Budget => {
+            crate::port_types::ForkFault::ForkBudget => {
                 out[0] = 1;
             }
             crate::port_types::ForkFault::InvalidLayout => {
@@ -104,7 +104,7 @@ impl Abi for crate::port_types::ForkFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::ForkFault::EmptyImage,
-            1 => crate::port_types::ForkFault::Budget,
+            1 => crate::port_types::ForkFault::ForkBudget,
             2 => crate::port_types::ForkFault::InvalidLayout,
             3 => crate::port_types::ForkFault::TicketMismatch,
             4 => crate::port_types::ForkFault::AlreadyReseeded,
@@ -188,16 +188,16 @@ impl Abi for crate::port_types::MemFault {
             crate::port_types::MemFault::NoRegions => {
                 out[0] = 0;
             }
-            crate::port_types::MemFault::TooManyRegions => {
+            crate::port_types::MemFault::MemTooManyRegions => {
                 out[0] = 1;
             }
             crate::port_types::MemFault::EmptyRegion => {
                 out[0] = 2;
             }
-            crate::port_types::MemFault::Unaligned => {
+            crate::port_types::MemFault::MemUnaligned => {
                 out[0] = 3;
             }
-            crate::port_types::MemFault::Overflow => {
+            crate::port_types::MemFault::MemOverflow => {
                 out[0] = 4;
             }
             crate::port_types::MemFault::Overlap => {
@@ -216,10 +216,10 @@ impl Abi for crate::port_types::MemFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::MemFault::NoRegions,
-            1 => crate::port_types::MemFault::TooManyRegions,
+            1 => crate::port_types::MemFault::MemTooManyRegions,
             2 => crate::port_types::MemFault::EmptyRegion,
-            3 => crate::port_types::MemFault::Unaligned,
-            4 => crate::port_types::MemFault::Overflow,
+            3 => crate::port_types::MemFault::MemUnaligned,
+            4 => crate::port_types::MemFault::MemOverflow,
             5 => crate::port_types::MemFault::Overlap,
             6 => crate::port_types::MemFault::TooLarge,
             7 => crate::port_types::MemFault::OutOfBounds { gpa: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
@@ -284,7 +284,7 @@ impl Abi for crate::port_types::PackedFault {
             crate::port_types::PackedFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::PackedFault::Overflow => {
+            crate::port_types::PackedFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::PackedFault::Full => {
@@ -313,7 +313,7 @@ impl Abi for crate::port_types::PackedFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::PackedFault::Limit,
-            1 => crate::port_types::PackedFault::Overflow,
+            1 => crate::port_types::PackedFault::RingOverflow,
             2 => crate::port_types::PackedFault::Full,
             3 => crate::port_types::PackedFault::NotAvailable,
             4 => crate::port_types::PackedFault::IncompleteChain,
@@ -852,7 +852,7 @@ impl Abi for crate::port_types::VqFault {
             crate::port_types::VqFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::VqFault::Overflow => {
+            crate::port_types::VqFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::VqFault::Full => {
@@ -908,7 +908,7 @@ impl Abi for crate::port_types::VqFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::VqFault::Limit,
-            1 => crate::port_types::VqFault::Overflow,
+            1 => crate::port_types::VqFault::RingOverflow,
             2 => crate::port_types::VqFault::Full,
             3 => crate::port_types::VqFault::IncompleteChain,
             4 => crate::port_types::VqFault::UnsupportedFlags,
@@ -1806,6 +1806,41 @@ unsafe extern "C" {
     fn vesper_aether_vsock_stats(result: *mut u64, st: *mut u64) -> i64;
     fn vesper_aether_vsock_transport_reset(st: *mut u64) -> i64;
     fn vesper_aether_vsock_validate_packet(h: *mut u64, payload_len: i64, guest_cid: i64) -> i64;
+    fn vesper_aether_MMIO_E_CONFIGURED_WHILE_READY() -> i64;
+    fn vesper_aether_MMIO_E_CONFIG_OUT_OF_RANGE() -> i64;
+    fn vesper_aether_MMIO_E_DEVICE_NEEDS_RESET() -> i64;
+    fn vesper_aether_MMIO_E_DRIVER_FAILED() -> i64;
+    fn vesper_aether_MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK() -> i64;
+    fn vesper_aether_MMIO_E_DRIVER_SET_NEEDS_RESET() -> i64;
+    fn vesper_aether_MMIO_E_FEATURES_AFTER_FEATURES_OK() -> i64;
+    fn vesper_aether_MMIO_E_INVALID_QUEUE() -> i64;
+    fn vesper_aether_MMIO_E_INVALID_QUEUE_RESET() -> i64;
+    fn vesper_aether_MMIO_E_INVALID_QUEUE_SIZE() -> i64;
+    fn vesper_aether_MMIO_E_NOTIFY_BEFORE_DRIVER_OK() -> i64;
+    fn vesper_aether_MMIO_E_OUT_OF_WINDOW() -> i64;
+    fn vesper_aether_MMIO_E_QUEUE_NOT_READY() -> i64;
+    fn vesper_aether_MMIO_E_READY_BEFORE_FEATURES_OK() -> i64;
+    fn vesper_aether_MMIO_E_READ_ONLY() -> i64;
+    fn vesper_aether_MMIO_E_STATUS_REGRESSION() -> i64;
+    fn vesper_aether_MMIO_E_UNSUPPORTED() -> i64;
+    fn vesper_aether_MMIO_E_WIDTH() -> i64;
+    fn vesper_aether_MMIO_E_WRITE_ONLY() -> i64;
+    fn vesper_aether_MMIO_FLUSHED_INTERRUPT() -> i64;
+    fn vesper_aether_MMIO_FLUSHED_QUIET() -> i64;
+    fn vesper_aether_MMIO_FLUSH_FAILED() -> i64;
+    fn vesper_aether_VSOCK_ACT_NONE() -> i64;
+    fn vesper_aether_VSOCK_CONN_CONNECTED() -> i64;
+    fn vesper_aether_VSOCK_CONN_CONNECTING() -> i64;
+    fn vesper_aether_VSOCK_CONN_NONE() -> i64;
+    fn vesper_aether_VSOCK_E_NOT_CONNECTED() -> i64;
+    fn vesper_aether_VSOCK_E_NO_SUCH_CONNECTION() -> i64;
+    fn vesper_aether_VSOCK_E_OK() -> i64;
+    fn vesper_aether_VSOCK_E_OUTBOX_FULL() -> i64;
+    fn vesper_aether_VSOCK_E_PORT_IN_USE() -> i64;
+    fn vesper_aether_VSOCK_E_TOO_MANY_CONNECTIONS() -> i64;
+    fn vesper_aether_VSOCK_E_WOULD_BLOCK() -> i64;
+    fn vesper_aether_VSOCK_E_WRONG_TYPE() -> i64;
+    fn vesper_aether_VSOCK_NONE() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `aether`.
@@ -3168,6 +3203,321 @@ pub fn vsock_validate_packet(h: crate::port_types::VsockHeader, payload_len: u64
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_vsock_validate_packet(arg_h.as_mut_ptr(), payload_len as i64, guest_cid as i64) };
     raw != 0
+}
+
+/// Calls `MMIO_E_CONFIGURED_WHILE_READY` of the Vesper library `aether` (`vesper_aether_MMIO_E_CONFIGURED_WHILE_READY`).
+pub fn MMIO_E_CONFIGURED_WHILE_READY() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_CONFIGURED_WHILE_READY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_CONFIGURED_WHILE_READY() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_CONFIG_OUT_OF_RANGE` of the Vesper library `aether` (`vesper_aether_MMIO_E_CONFIG_OUT_OF_RANGE`).
+pub fn MMIO_E_CONFIG_OUT_OF_RANGE() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_CONFIG_OUT_OF_RANGE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_CONFIG_OUT_OF_RANGE() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_DEVICE_NEEDS_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_E_DEVICE_NEEDS_RESET`).
+pub fn MMIO_E_DEVICE_NEEDS_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_DEVICE_NEEDS_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_DEVICE_NEEDS_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_DRIVER_FAILED` of the Vesper library `aether` (`vesper_aether_MMIO_E_DRIVER_FAILED`).
+pub fn MMIO_E_DRIVER_FAILED() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_DRIVER_FAILED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_DRIVER_FAILED() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK` of the Vesper library `aether` (`vesper_aether_MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK`).
+pub fn MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_DRIVER_SET_NEEDS_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_E_DRIVER_SET_NEEDS_RESET`).
+pub fn MMIO_E_DRIVER_SET_NEEDS_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_DRIVER_SET_NEEDS_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_DRIVER_SET_NEEDS_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_FEATURES_AFTER_FEATURES_OK` of the Vesper library `aether` (`vesper_aether_MMIO_E_FEATURES_AFTER_FEATURES_OK`).
+pub fn MMIO_E_FEATURES_AFTER_FEATURES_OK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_FEATURES_AFTER_FEATURES_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_FEATURES_AFTER_FEATURES_OK() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_INVALID_QUEUE` of the Vesper library `aether` (`vesper_aether_MMIO_E_INVALID_QUEUE`).
+pub fn MMIO_E_INVALID_QUEUE() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_INVALID_QUEUE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_INVALID_QUEUE() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_INVALID_QUEUE_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_E_INVALID_QUEUE_RESET`).
+pub fn MMIO_E_INVALID_QUEUE_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_INVALID_QUEUE_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_INVALID_QUEUE_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_INVALID_QUEUE_SIZE` of the Vesper library `aether` (`vesper_aether_MMIO_E_INVALID_QUEUE_SIZE`).
+pub fn MMIO_E_INVALID_QUEUE_SIZE() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_INVALID_QUEUE_SIZE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_INVALID_QUEUE_SIZE() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_NOTIFY_BEFORE_DRIVER_OK` of the Vesper library `aether` (`vesper_aether_MMIO_E_NOTIFY_BEFORE_DRIVER_OK`).
+pub fn MMIO_E_NOTIFY_BEFORE_DRIVER_OK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_NOTIFY_BEFORE_DRIVER_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_NOTIFY_BEFORE_DRIVER_OK() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_OUT_OF_WINDOW` of the Vesper library `aether` (`vesper_aether_MMIO_E_OUT_OF_WINDOW`).
+pub fn MMIO_E_OUT_OF_WINDOW() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_OUT_OF_WINDOW` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_OUT_OF_WINDOW() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_QUEUE_NOT_READY` of the Vesper library `aether` (`vesper_aether_MMIO_E_QUEUE_NOT_READY`).
+pub fn MMIO_E_QUEUE_NOT_READY() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_QUEUE_NOT_READY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_QUEUE_NOT_READY() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_READY_BEFORE_FEATURES_OK` of the Vesper library `aether` (`vesper_aether_MMIO_E_READY_BEFORE_FEATURES_OK`).
+pub fn MMIO_E_READY_BEFORE_FEATURES_OK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_READY_BEFORE_FEATURES_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_READY_BEFORE_FEATURES_OK() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_READ_ONLY` of the Vesper library `aether` (`vesper_aether_MMIO_E_READ_ONLY`).
+pub fn MMIO_E_READ_ONLY() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_READ_ONLY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_READ_ONLY() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_STATUS_REGRESSION` of the Vesper library `aether` (`vesper_aether_MMIO_E_STATUS_REGRESSION`).
+pub fn MMIO_E_STATUS_REGRESSION() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_STATUS_REGRESSION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_STATUS_REGRESSION() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_UNSUPPORTED` of the Vesper library `aether` (`vesper_aether_MMIO_E_UNSUPPORTED`).
+pub fn MMIO_E_UNSUPPORTED() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_UNSUPPORTED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_UNSUPPORTED() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_WIDTH` of the Vesper library `aether` (`vesper_aether_MMIO_E_WIDTH`).
+pub fn MMIO_E_WIDTH() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_WIDTH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_WIDTH() };
+    raw as u64
+}
+
+/// Calls `MMIO_E_WRITE_ONLY` of the Vesper library `aether` (`vesper_aether_MMIO_E_WRITE_ONLY`).
+pub fn MMIO_E_WRITE_ONLY() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_E_WRITE_ONLY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_E_WRITE_ONLY() };
+    raw as u64
+}
+
+/// Calls `MMIO_FLUSHED_INTERRUPT` of the Vesper library `aether` (`vesper_aether_MMIO_FLUSHED_INTERRUPT`).
+pub fn MMIO_FLUSHED_INTERRUPT() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_FLUSHED_INTERRUPT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_FLUSHED_INTERRUPT() };
+    raw as u64
+}
+
+/// Calls `MMIO_FLUSHED_QUIET` of the Vesper library `aether` (`vesper_aether_MMIO_FLUSHED_QUIET`).
+pub fn MMIO_FLUSHED_QUIET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_FLUSHED_QUIET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_FLUSHED_QUIET() };
+    raw as u64
+}
+
+/// Calls `MMIO_FLUSH_FAILED` of the Vesper library `aether` (`vesper_aether_MMIO_FLUSH_FAILED`).
+pub fn MMIO_FLUSH_FAILED() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_FLUSH_FAILED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_FLUSH_FAILED() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_NONE` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_NONE`).
+pub fn VSOCK_ACT_NONE() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_NONE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_NONE() };
+    raw as u64
+}
+
+/// Calls `VSOCK_CONN_CONNECTED` of the Vesper library `aether` (`vesper_aether_VSOCK_CONN_CONNECTED`).
+pub fn VSOCK_CONN_CONNECTED() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_CONN_CONNECTED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_CONN_CONNECTED() };
+    raw as u8
+}
+
+/// Calls `VSOCK_CONN_CONNECTING` of the Vesper library `aether` (`vesper_aether_VSOCK_CONN_CONNECTING`).
+pub fn VSOCK_CONN_CONNECTING() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_CONN_CONNECTING` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_CONN_CONNECTING() };
+    raw as u8
+}
+
+/// Calls `VSOCK_CONN_NONE` of the Vesper library `aether` (`vesper_aether_VSOCK_CONN_NONE`).
+pub fn VSOCK_CONN_NONE() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_CONN_NONE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_CONN_NONE() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_NOT_CONNECTED` of the Vesper library `aether` (`vesper_aether_VSOCK_E_NOT_CONNECTED`).
+pub fn VSOCK_E_NOT_CONNECTED() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_NOT_CONNECTED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_NOT_CONNECTED() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_NO_SUCH_CONNECTION` of the Vesper library `aether` (`vesper_aether_VSOCK_E_NO_SUCH_CONNECTION`).
+pub fn VSOCK_E_NO_SUCH_CONNECTION() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_NO_SUCH_CONNECTION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_NO_SUCH_CONNECTION() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_OK` of the Vesper library `aether` (`vesper_aether_VSOCK_E_OK`).
+pub fn VSOCK_E_OK() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_OK() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_OUTBOX_FULL` of the Vesper library `aether` (`vesper_aether_VSOCK_E_OUTBOX_FULL`).
+pub fn VSOCK_E_OUTBOX_FULL() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_OUTBOX_FULL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_OUTBOX_FULL() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_PORT_IN_USE` of the Vesper library `aether` (`vesper_aether_VSOCK_E_PORT_IN_USE`).
+pub fn VSOCK_E_PORT_IN_USE() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_PORT_IN_USE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_PORT_IN_USE() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_TOO_MANY_CONNECTIONS` of the Vesper library `aether` (`vesper_aether_VSOCK_E_TOO_MANY_CONNECTIONS`).
+pub fn VSOCK_E_TOO_MANY_CONNECTIONS() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_TOO_MANY_CONNECTIONS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_TOO_MANY_CONNECTIONS() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_WOULD_BLOCK` of the Vesper library `aether` (`vesper_aether_VSOCK_E_WOULD_BLOCK`).
+pub fn VSOCK_E_WOULD_BLOCK() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_WOULD_BLOCK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_WOULD_BLOCK() };
+    raw as u8
+}
+
+/// Calls `VSOCK_E_WRONG_TYPE` of the Vesper library `aether` (`vesper_aether_VSOCK_E_WRONG_TYPE`).
+pub fn VSOCK_E_WRONG_TYPE() -> u8 {
+    // SAFETY: `vesper_aether_VSOCK_E_WRONG_TYPE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_E_WRONG_TYPE() };
+    raw as u8
+}
+
+/// Calls `VSOCK_NONE` of the Vesper library `aether` (`vesper_aether_VSOCK_NONE`).
+pub fn VSOCK_NONE() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_NONE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_NONE() };
+    raw as u64
 }
 
 pub const BLK_CONFIG_BYTES: u64 = 60;

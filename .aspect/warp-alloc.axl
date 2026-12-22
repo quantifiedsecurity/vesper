@@ -1,0 +1,71 @@
+"""Check that the warmed Warp TCP, shard and timing-wheel libraries allocate nothing."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/native-package.axl", "build_package", "wasm_compiler")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+
+# One directory per library under _PACKAGES, each the fragments `join.txt` lists with
+# `glue/lib.ves` behind them.
+_PACKAGES = "tests/native/warp-alloc/"
+_LIBRARIES = ["shard", "tcp", "wheel"]
+_DRIVER_PACKAGE = _PACKAGES + "driver"
+_JOIN_LIST = "/join.txt"
+_JOIN_GLUE = "/glue/lib.ves"
+_JOIN_OUTPUT = "/src/lib.ves"
+# The static library the driver's `.vsys` names.
+_LIBRARY_NAME = "warp_alloc"
+_TARGET = "x86_64-unknown-linux-gnu"
+_STACK = "max-wasm-stack=67108864"
+
+def _stage_joined(ctx, root, package):
+    text = ""
+    fragments = [line for line in ctx.std.fs.read_to_string(root + "/" + package + _JOIN_LIST).split("\n") if line]
+    for path in fragments + [package + _JOIN_GLUE]:
+        part = ctx.std.fs.read_to_string(root + "/" + path)
+        text += part if part.endswith("\n") else part + "\n"
+    ctx.std.fs.create_dir_all(root + "/" + package + "/src")
+    ctx.std.fs.write(root + "/" + package + _JOIN_OUTPUT, text)
+
+def _run(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("The Warp allocation check requires Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-warp-alloc-")
+    if ctx.args.stage2:
+        compiler = wasm_compiler(ctx, root, work)
+    else:
+        native = root_path(ctx.std.env.current_dir(), ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+        compiler = struct(native = native)
+    for name in _LIBRARIES:
+        package = _PACKAGES + name
+        _stage_joined(ctx, root, package)
+        directory = work + "/" + name
+        ctx.std.fs.create_dir_all(directory)
+        obj = name + "-library.o"
+        library = ["build", package, "--lib", "--lib-name", _LIBRARY_NAME, "--alloc-stats", "--target", _TARGET, "-o"]
+        if compiler.native:
+            built = directory + "/" + obj
+            check(ctx, compiler.native, library + [built], root, {"VESPER_BUILD_UI": "simple"})
+        else:
+            built = work + "/obj/" + obj
+            check(ctx, compiler.wasmtime, [
+                "run", "-W", _STACK, "--dir", ".::.", "--dir", work + "/obj::/out",
+                "--argv0", "vesper", "--allow-precompiled", compiler.cli,
+            ] + library + ["/out/" + obj], root)
+        check(ctx, "ar", ["rcs", directory + "/lib" + _LIBRARY_NAME + ".a", built], root)
+        driver = directory + "/driver"
+        build_package(ctx, root, work, compiler, "driver-" + name, _DRIVER_PACKAGE, driver, ["-l" + _LIBRARY_NAME], [directory])
+        check(ctx, driver, [], root)
+    return 0
+
+warp_alloc = task(
+    kind = "test-warp-alloc",
+    group = ["acceptance"],
+    summary = "Check that the warmed Warp TCP, shard and timing-wheel libraries allocate nothing",
+    implementation = _run,
+    args = {
+        "compiler": args.string(description = "Native Vesper compiler (default: the one Bazel builds)"),
+        "stage2": args.string(description = "Standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+    },
+)

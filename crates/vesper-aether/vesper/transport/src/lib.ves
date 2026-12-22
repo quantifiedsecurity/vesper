@@ -1,0 +1,836 @@
+// VirtIO 1.2 MMIO transport, version 2 (virtio-v1.2 §4.2.2), over split
+// (§2.7) or packed (§2.8) virtqueues.
+//
+// The register file (every register's decode, the status state machine,
+// feature negotiation and the counters) is `@vesper/aether-mmio`; the rings
+// run on `@vesper/aether-queue`; this side joins them to a device model and
+// guest memory.
+//
+// The device offers `VIRTIO_F_VERSION_1` (required: legacy drivers are
+// refused at `FEATURES_OK`, §3.1.1) and, unless the embedder narrows them,
+// the ring features `RING_PACKED`, `INDIRECT_DESC`, `EVENT_IDX`, `IN_ORDER`,
+// `NOTIFICATION_DATA` and `RING_RESET`. A driver that accepts `RING_PACKED`
+// gets packed queues, otherwise split queues. A malformed chain puts the
+// device into `DEVICE_NEEDS_RESET` (§2.1.2) and raises a configuration
+// interrupt; it is never processed.
+//
+// With `VIRTIO_F_RING_RESET` negotiated, writing 1 to `QueueReset` resets the
+// selected queue on its own (§2.6.1, §4.2.2): the live ring and its captured
+// but uncompleted chains are dropped, and the queue's registers return to
+// their reset values.
+//
+// This is a host model on ordinary bytes. There is no memory ordering with a
+// concurrently running guest, no ioeventfd/irqfd and no KVM wiring; it
+// validates the modelled register and ring protocol only.
+//
+// Guest memory is a region table of `(gpa, offset, len)` triples
+// (`guest_mem_plan`) over one byte slice.
+use @vesper/aether-core::{MemFault, guest_mem_write};
+use @vesper/aether-mmio::{
+    MMIO_CONFIG,
+    MMIO_DO_ACTIVATE,
+    MMIO_DO_CONFIG,
+    MMIO_DO_NOTIFY,
+    MMIO_DO_NOTIFY_DATA,
+    MMIO_DO_QUEUE_RESET,
+    MMIO_DO_READY_OFF,
+    MMIO_DO_READY_ON,
+    MMIO_DO_RESET,
+    MMIO_E_CONFIGURED_WHILE_READY,
+    MMIO_E_CONFIG_OUT_OF_RANGE,
+    MMIO_E_DEVICE_NEEDS_RESET,
+    MMIO_E_DRIVER_FAILED,
+    MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK,
+    MMIO_E_DRIVER_SET_NEEDS_RESET,
+    MMIO_E_FEATURES_AFTER_FEATURES_OK,
+    MMIO_E_INVALID_QUEUE,
+    MMIO_E_INVALID_QUEUE_RESET,
+    MMIO_E_INVALID_QUEUE_SIZE,
+    MMIO_E_NOTIFY_BEFORE_DRIVER_OK,
+    MMIO_E_OUT_OF_WINDOW,
+    MMIO_E_QUEUE_NOT_READY,
+    MMIO_E_READY_BEFORE_FEATURES_OK,
+    MMIO_E_READ_ONLY,
+    MMIO_E_STATUS_REGRESSION,
+    MMIO_E_UNSUPPORTED,
+    MMIO_E_WIDTH,
+    MMIO_E_WRITE_ONLY,
+    MMIO_FLUSHED_INTERRUPT,
+    MMIO_FLUSHED_QUIET,
+    MMIO_FLUSH_FAILED,
+    MMIO_F_EVENT_IDX,
+    MMIO_F_INDIRECT_DESC,
+    MMIO_F_IN_ORDER,
+    MMIO_F_NOTIFICATION_DATA,
+    MMIO_F_RING_PACKED,
+    MMIO_F_RING_RESET,
+    MMIO_KIND_MASK,
+    MMIO_OK,
+    MMIO_PAYLOAD_SHIFT,
+    MMIO_QUEUE_SIZE_BYTES,
+    MMIO_QUEUE_SIZE_HIGH_SHIFT,
+    MMIO_VIRTIO_F_VERSION_1,
+    MmioState,
+    MmioStats,
+    mmio_config_change,
+    mmio_interrupt_status,
+    mmio_negotiated,
+    mmio_queue,
+    mmio_queue_set_ready,
+    mmio_read,
+    mmio_run_check,
+    mmio_run_done,
+    mmio_state_new,
+    mmio_stats,
+    mmio_status,
+    mmio_write,
+};
+use @vesper/aether-queue::{
+    AvailHint,
+    Chain,
+    CompleteFailure,
+    QueueStats,
+    RingFeatures,
+    RingFormat,
+    RingLayout,
+    VirtQueue,
+    ring_features,
+    virt_queue,
+};
+use @vesper/aether-virtio::{QueueError, QueueLimits};
+
+// Every ring feature the transport implements (offered by default).
+pub const TRANSPORT_RING_FEATURES: u64 = MMIO_F_RING_PACKED
+    | MMIO_F_INDIRECT_DESC
+    | MMIO_F_EVENT_IDX
+    | MMIO_F_IN_ORDER
+    | MMIO_F_NOTIFICATION_DATA
+    | MMIO_F_RING_RESET;
+// A `NOTIFICATION_DATA` value (§2.9): the queue index in the low 16 bits, the
+// format's next-available position above them.
+const NOTIFY_QUEUE_MASK: u64 = 65535;
+const NOTIFY_NEXT_SHIFT: u32 = 16;
+// Registers below the configuration space are aligned 32-bit words.
+const REGISTER_BYTES: u64 = 4;
+// In an access result's payload for a bad queue size: the size below, the
+// queue's maximum above.
+const SIZE_MAX_SHIFT: u32 = 32;
+const SIZE_MASK: u64 = 4294967295;
+
+// Why a register access or a queue pass failed.
+pub copy enum MmioError {
+    MmioWidth {
+        offset: u64,
+        len: u64,
+    },
+    MmioOutOfWindow {
+        offset: u64,
+    },
+    MmioReadOnlyRegister {
+        offset: u64,
+    },
+    MmioWriteOnlyRegister {
+        offset: u64,
+    },
+    MmioUnsupportedRegister {
+        offset: u64,
+    },
+    MmioInvalidQueue {
+        index: u32,
+    },
+    MmioInvalidQueueSize {
+        size: u32,
+        max: u16,
+    },
+    MmioConfiguredWhileReady,
+    MmioReadyBeforeFeaturesOk,
+    MmioRingNotInRam,
+    MmioInvalidNotification {
+        value: u32,
+    },
+    MmioInvalidQueueReset {
+        value: u32,
+    },
+    MmioStatusRegression {
+        from: u32,
+        to: u32,
+    },
+    MmioDriverOkWithoutFeaturesOk,
+    MmioDriverSetNeedsReset,
+    MmioFeaturesAfterFeaturesOk,
+    MmioNotifyBeforeDriverOk,
+    MmioQueueNotReady {
+        index: u32,
+    },
+    MmioConfigOutOfRange {
+        offset: u64,
+        len: u64,
+    },
+    MmioConfigReadOnly,
+    // The device hit a malformed chain or failed; it waits for a reset.
+    MmioNeedsReset,
+    // The driver set FAILED; the device does no more work until reset.
+    MmioDriverFailed,
+    MmioQueueFault(QueueError),
+    MmioMemoryFault(MemFault),
+}
+
+// A device-level failure; the transport moves to `DEVICE_NEEDS_RESET`.
+pub copy enum DeviceFault {
+    DeviceQueue(QueueError),
+    DeviceMemory(MemFault),
+    // The guest broke a device-specific rule that cannot be reported in-band.
+    DeviceProtocol,
+}
+
+// One live ring with its captured chains, handed to `VirtioDevice.process`.
+pub struct QueueIo {
+    queue: VirtQueue,
+    // Captured chains not yet popped, oldest first from `head`.
+    pending: ChunkSeq[Option[Chain]],
+    head: u64,
+    completed: u64,
+}
+
+impl QueueIo {
+    fn push(inout self.{head, pending}, sink chain: Chain) {
+        // Drop the popped entries once they are half the list, so a queue
+        // that never runs empty holds at most twice its chains.
+        if self.head != 0 && self.head >= self.pending.len() -% self.head {
+            let mut live = ChunkSeq::new[Option[Chain]]();
+            loop {
+                match self.pop() {
+                    Option::Some(next) => live.push(Option::Some(next)),
+                    Option::None => break,
+                }
+            }
+            self.pending = live;
+            self.head = 0;
+        }
+        self.pending.push(Option::Some(chain));
+    }
+
+    // The oldest available chain. Chains must be completed in this order.
+    pub fn pop(inout self.{head, pending}) -> Option[Chain] {
+        let taken = match self.pending.try_get_mut(self.head) {
+            Option::Some(slot) => replace(inout slot, Option::None),
+            Option::None => return Option::None,
+        };
+        self.head = self.head +% 1;
+        taken
+    }
+
+    // Returns a popped chain to the front, for a receive queue with nothing
+    // to deliver.
+    pub fn unpop(inout self.{head, pending}, sink chain: Chain) {
+        if self.head == 0 {
+            // Nothing was popped since the queue emptied.
+            let mut ahead = ChunkSeq::new[Option[Chain]]();
+            ahead.push(Option::Some(chain));
+            loop {
+                match self.pop() {
+                    Option::Some(next) => ahead.push(Option::Some(next)),
+                    Option::None => break,
+                }
+            }
+            self.pending = ahead;
+            self.head = 0;
+            return;
+        }
+        self.head = self.head -% 1;
+        match self.pending.try_get_mut(self.head) {
+            Option::Some(slot) => {
+                let _ = replace(inout slot, Option::Some(chain));
+            },
+            Option::None => {},
+        }
+    }
+
+    pub fn available(in self) -> u64 {
+        self.pending.len() -% self.head
+    }
+
+    // Entries this queue holds in host memory, popped ones included.
+    pub fn held(in self) -> u64 {
+        self.pending.len()
+    }
+
+    // The ring features this queue runs with.
+    pub fn ring_features(in self) -> RingFeatures {
+        self.queue.features()
+    }
+
+    // Writes `response` into the chain's device-writable buffers in order,
+    // then publishes the used entry. A response longer than the writable
+    // part (or a chain completed out of order) hands the chain back.
+    pub fn complete(
+        inout self,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+        sink chain: Chain,
+        in response: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        let length = response.len();
+        if length > SIZE_MASK {
+            self.unpop(sink chain);
+            return Result::Err(DeviceFault::DeviceQueue(QueueError::QueueOverflow));
+        }
+        let written = wrapping_u32(length);
+        match self.queue.check_completion(in chain, written) {
+            Option::Some(error) => {
+                // Hand the chain back so that the queue stays consistent.
+                self.unpop(sink chain);
+                return Result::Err(DeviceFault::DeviceQueue(error));
+            },
+            Option::None => (),
+        }
+        let mut at: u64 = 0;
+        for position in 0..chain.buffer_count() {
+            if at == length {
+                break;
+            }
+            match chain.buffer_at(position) {
+                Option::Some(buffer) => {
+                    if !buffer.writable {
+                        continue;
+                    }
+                    let room = widen_u64(buffer.len);
+                    let take = if length -% at < room {
+                        length -% at
+                    } else {
+                        room
+                    };
+                    match guest_mem_write(
+                        in table,
+                        buffer.gpa,
+                        in response[at..at +% take],
+                        inout memory,
+                    ) {
+                        Result::Ok(_) => {},
+                        Result::Err(fault) => return Result::Err(DeviceFault::DeviceMemory(fault)),
+                    }
+                    at = at +% take;
+                },
+                Option::None => {},
+            }
+        }
+        match self.queue.complete(in table, inout memory, sink chain, written) {
+            Result::Ok(_) => {},
+            Result::Err(failure) => match failure {
+                CompleteFailure::ChainRejected(rejected) => {
+                    let error = rejected.error;
+                    self.unpop(sink rejected.chain);
+                    return Result::Err(DeviceFault::DeviceQueue(error));
+                },
+                CompleteFailure::UsedRingFault(fault) =>
+                    return Result::Err(
+                        DeviceFault::DeviceMemory(fault),
+                    ),
+            },
+        }
+        self.completed = self.completed +% 1;
+        Result::Ok(())
+    }
+}
+
+// One device type behind the transport.
+pub trait VirtioDevice {
+    // Virtio device id (§5): 1 net, 2 block, 19 vsock.
+    fn device_type(in self) -> u32;
+    // Device-specific feature bits (the transport adds VERSION_1 and the
+    // ring features).
+    fn device_features(in self) -> u64;
+    // Appends the maximum size of each queue, by index.
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]);
+    fn config_len(in self) -> u64;
+    // `offset + bytes.len() <= config_len()` is checked by the transport.
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]);
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError];
+    // The driver set DRIVER_OK with these negotiated features.
+    fn activate(inout self, features: u64);
+    // Status 0 was written: return to the initial state.
+    fn reset(inout self);
+    // True once after the device's configuration changed.
+    fn take_config_change(inout self) -> bool;
+    // Handle available chains of `queue` (after a notification or a poll).
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault];
+}
+
+// One VirtIO MMIO device: the register file plus the device model.
+pub struct MmioTransport[D: VirtioDevice] {
+    pub device: D,
+    vm_id: u64,
+    limits: QueueLimits,
+    ring_features: u64,
+    state: MmioState,
+    active: ChunkSeq[Option[QueueIo]],
+}
+
+// The transport of `device`, offering only the ring features in `offered`
+// (a subset of `TRANSPORT_RING_FEATURES`; other bits are ignored).
+pub fn mmio_transport[D: VirtioDevice](
+    sink device: D,
+    vm_id: u64,
+    limits: QueueLimits,
+    offered: u64,
+) -> MmioTransport[D] {
+    let mut sizes = ChunkSeq::new[u16]();
+    device.queue_max_sizes(inout sizes);
+    // The register file takes each queue's maximum as two bytes.
+    let mut maxes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    maxes.resize(sizes.len() *% MMIO_QUEUE_SIZE_BYTES, 0);
+    let mut active = ChunkSeq::new[Option[QueueIo]]();
+    for i in 0..sizes.len() {
+        let size = widen_u64(sizes.try_get(i).unwrap_or(0));
+        let at = i *% MMIO_QUEUE_SIZE_BYTES;
+        maxes.try_set(at, wrapping_u8(size));
+        maxes.try_set(at +% 1, wrapping_u8(size >> MMIO_QUEUE_SIZE_HIGH_SHIFT));
+        active.push(Option::None);
+    }
+    let state = mmio_state_new(device.device_type(), in maxes.as_slice());
+    MmioTransport {
+        device,
+        vm_id,
+        limits,
+        ring_features: offered & TRANSPORT_RING_FEATURES,
+        state,
+        active,
+    }
+}
+
+pub fn transport_status[D: VirtioDevice](in t: MmioTransport[D]) -> u32 {
+    mmio_status(in t.state)
+}
+
+// The VM this device belongs to.
+pub fn transport_vm_id[D: VirtioDevice](in t: MmioTransport[D]) -> u64 {
+    t.vm_id
+}
+
+pub fn transport_negotiated[D: VirtioDevice](in t: MmioTransport[D]) -> u64 {
+    mmio_negotiated(in t.state)
+}
+
+pub fn transport_offered[D: VirtioDevice](in t: MmioTransport[D]) -> u64 {
+    t.device.device_features() | MMIO_VIRTIO_F_VERSION_1 | t.ring_features
+}
+
+// The ring format negotiated queues use.
+pub fn transport_ring_format[D: VirtioDevice](in t: MmioTransport[D]) -> RingFormat {
+    format_of(mmio_negotiated(in t.state))
+}
+
+fn format_of(negotiated: u64) -> RingFormat {
+    if (negotiated & MMIO_F_RING_PACKED) != 0 {
+        RingFormat::PackedRing
+    } else {
+        RingFormat::SplitRing
+    }
+}
+
+// Counters of queue `index`, once it is ready.
+pub fn transport_queue_stats[D: VirtioDevice](
+    in t: MmioTransport[D],
+    index: u32,
+) -> Option[QueueStats] {
+    match t.active.try_get(widen_u64(index)) {
+        Option::Some(slot) => match slot {
+            Option::Some(io) => Option::Some(io.queue.stats()),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn transport_interrupt_pending[D: VirtioDevice](in t: MmioTransport[D]) -> bool {
+    mmio_interrupt_status(in t.state) != 0
+}
+
+pub fn transport_stats[D: VirtioDevice](in t: MmioTransport[D]) -> MmioStats {
+    mmio_stats(in t.state)
+}
+
+// Raises a configuration interrupt if the device reports a change: call it
+// after changing `t.device` from the host side.
+pub fn transport_check_config[D: VirtioDevice](
+    inout t.{
+        device,
+        state.config_generation,
+        state.interrupt_status,
+        state.stats.interrupts
+    }: MmioTransport[D]
+) {
+    if t.device.take_config_change() {
+        mmio_config_change(inout t.state);
+    }
+}
+
+fn kind_of(result: u64) -> u64 {
+    result & MMIO_KIND_MASK
+}
+
+fn payload_of(result: u64) -> u64 {
+    result >> MMIO_PAYLOAD_SHIFT
+}
+
+// The error an access result names (`offset`, `len` and `value` are the
+// access's own, `from` the status before it).
+fn access_error(result: u64, offset: u64, len: u64, value: u32, from: u32) -> MmioError {
+    let payload = payload_of(result);
+    let kind = kind_of(result);
+    if kind == MMIO_E_WIDTH {
+        MmioError::MmioWidth { offset, len }
+    } else if kind == MMIO_E_OUT_OF_WINDOW {
+        MmioError::MmioOutOfWindow { offset }
+    } else if kind == MMIO_E_READ_ONLY {
+        MmioError::MmioReadOnlyRegister { offset }
+    } else if kind == MMIO_E_WRITE_ONLY {
+        MmioError::MmioWriteOnlyRegister { offset }
+    } else if kind == MMIO_E_UNSUPPORTED {
+        MmioError::MmioUnsupportedRegister { offset }
+    } else if kind == MMIO_E_INVALID_QUEUE {
+        MmioError::MmioInvalidQueue { index: wrapping_u32(payload) }
+    } else if kind == MMIO_E_INVALID_QUEUE_SIZE {
+        MmioError::MmioInvalidQueueSize {
+            size: wrapping_u32(payload & SIZE_MASK),
+            max: wrapping_u16(payload >> SIZE_MAX_SHIFT),
+        }
+    } else if kind == MMIO_E_CONFIGURED_WHILE_READY {
+        MmioError::MmioConfiguredWhileReady
+    } else if kind == MMIO_E_READY_BEFORE_FEATURES_OK {
+        MmioError::MmioReadyBeforeFeaturesOk
+    } else if kind == MMIO_E_STATUS_REGRESSION {
+        MmioError::MmioStatusRegression { from, to: value }
+    } else if kind == MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK {
+        MmioError::MmioDriverOkWithoutFeaturesOk
+    } else if kind == MMIO_E_DRIVER_SET_NEEDS_RESET {
+        MmioError::MmioDriverSetNeedsReset
+    } else if kind == MMIO_E_FEATURES_AFTER_FEATURES_OK {
+        MmioError::MmioFeaturesAfterFeaturesOk
+    } else if kind == MMIO_E_CONFIG_OUT_OF_RANGE {
+        MmioError::MmioConfigOutOfRange { offset, len }
+    } else if kind == MMIO_E_DEVICE_NEEDS_RESET {
+        MmioError::MmioNeedsReset
+    } else if kind == MMIO_E_DRIVER_FAILED {
+        MmioError::MmioDriverFailed
+    } else if kind == MMIO_E_NOTIFY_BEFORE_DRIVER_OK {
+        MmioError::MmioNotifyBeforeDriverOk
+    } else if kind == MMIO_E_QUEUE_NOT_READY {
+        MmioError::MmioQueueNotReady { index: wrapping_u32(payload) }
+    } else {
+        // The one kind left is MMIO_E_INVALID_QUEUE_RESET.
+        MmioError::MmioInvalidQueueReset { value }
+    }
+}
+
+fn device_error(fault: DeviceFault) -> MmioError {
+    match fault {
+        DeviceFault::DeviceQueue(error) => MmioError::MmioQueueFault(error),
+        DeviceFault::DeviceMemory(error) => MmioError::MmioMemoryFault(error),
+        DeviceFault::DeviceProtocol => MmioError::MmioNeedsReset,
+    }
+}
+
+// A driver read of `data.len()` bytes at `offset` in the register window.
+pub fn transport_read[D: VirtioDevice](
+    in t: MmioTransport[D],
+    offset: u64,
+    inout data: Slice[u8],
+) -> Result[(), MmioError] {
+    let len = data.len();
+    let result = mmio_read(
+        in t.state,
+        offset,
+        len,
+        transport_offered(in t),
+        t.device.config_len(),
+    );
+    let kind = kind_of(result);
+    if kind == MMIO_OK {
+        let _ = data.try_write_u32_le(0, wrapping_u32(payload_of(result)));
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_CONFIG {
+        t.device.read_config(offset -% MMIO_CONFIG, inout data);
+        return Result::Ok(());
+    }
+    Result::Err(access_error(result, offset, len, 0, 0))
+}
+
+// Status 0: the device and every queue return to their initial state.
+fn reset[D: VirtioDevice](inout t.{active, device}: MmioTransport[D]) {
+    t.device.reset();
+    for i in 0..t.active.len() {
+        match t.active.try_get_mut(i) {
+            Option::Some(slot) => {
+                let _ = replace(inout slot, Option::None);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Drops the live ring of queue `index` with its uncompleted chains.
+fn drop_ring[D: VirtioDevice](inout t: MmioTransport[D], index: u64) {
+    match t.active.try_get_mut(index) {
+        Option::Some(slot) => {
+            let _ = replace(inout slot, Option::None);
+        },
+        Option::None => {},
+    }
+}
+
+// A driver write. `table` and `memory` are the guest RAM (needed when a queue
+// becomes ready and on notification).
+pub fn transport_write[D: VirtioDevice](
+    inout t: MmioTransport[D],
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[(), MmioError] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let len = data.len();
+    let value = if len == REGISTER_BYTES {
+        data.try_read_u32_le(0).unwrap_or(0)
+    } else {
+        0
+    };
+    let from = mmio_status(in t.state);
+    let offered = transport_offered(in t);
+    let config_len = t.device.config_len();
+    let result = mmio_write(inout t.state, offset, len, value, offered, config_len);
+    let kind = kind_of(result);
+    if kind == MMIO_OK {
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_CONFIG {
+        match t.device.write_config(offset -% MMIO_CONFIG, in data) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+        transport_check_config(inout t);
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_RESET {
+        reset(inout t);
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_ACTIVATE {
+        let negotiated = mmio_negotiated(in t.state);
+        t.device.activate(negotiated);
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_READY_ON {
+        return make_ready(inout t, in table, wrapping_u32(payload_of(result)));
+    }
+    // A queue reset drops the live ring with its uncompleted chains, as
+    // QueueReady=0 does; the register file has reset the registers.
+    if kind == MMIO_DO_READY_OFF || kind == MMIO_DO_QUEUE_RESET {
+        drop_ring(inout t, payload_of(result));
+        return Result::Ok(());
+    }
+    if kind == MMIO_DO_NOTIFY {
+        return run_queue(inout t, in table, inout memory, value, Option::None);
+    }
+    if kind == MMIO_DO_NOTIFY_DATA {
+        // §2.9: the queue index in bits 0..16, then next_idx (split) or
+        // next_off and next_wrap (packed).
+        let index = wrapping_u32(widen_u64(value) & NOTIFY_QUEUE_MASK);
+        let next = wrapping_u16(widen_u64(value) >> NOTIFY_NEXT_SHIFT);
+        let mut hint: Option[AvailHint] = Option::None;
+        match t.active.try_get(widen_u64(index)) {
+            Option::Some(slot) => match slot {
+                Option::Some(io) => match io.queue.hint_from_data(next) {
+                    Result::Ok(found) => {
+                        hint = Option::Some(found);
+                    },
+                    Result::Err(_) =>
+                        return Result::Err(
+                            MmioError::MmioInvalidNotification { value },
+                        ),
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+        return run_queue(inout t, in table, inout memory, index, hint);
+    }
+    Result::Err(access_error(result, offset, len, value, from))
+}
+
+// QueueReady=1 on queue `index`, which the register file accepted: builds the
+// live ring over the registers.
+fn make_ready[D: VirtioDevice](
+    inout t.{active, limits, state}: MmioTransport[D],
+    in table: Slice[u64],
+    index: u32,
+) -> Result[(), MmioError] eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let queue = mmio_queue(in t.state, index);
+    let negotiated = mmio_negotiated(in t.state);
+    let ring = RingLayout {
+        format: format_of(negotiated),
+        size: queue.num,
+        desc: queue.desc,
+        driver: queue.driver,
+        device: queue.device,
+    };
+    let made = virt_queue(ring, ring_features(negotiated), t.limits, in table);
+    match made {
+        Result::Ok(live) => {
+            let io = QueueIo {
+                queue: live,
+                pending: ChunkSeq::new[Option[Chain]](),
+                head: 0,
+                completed: 0,
+            };
+            match t.active.try_get_mut(widen_u64(index)) {
+                Option::Some(slot) => {
+                    let _ = replace(inout slot, Option::Some(io));
+                },
+                Option::None => {},
+            }
+            mmio_queue_set_ready(inout t.state, index);
+            Result::Ok(())
+        },
+        Result::Err(error) => match error {
+            QueueError::QueueInvalidSize => Result::Err(
+                MmioError::MmioInvalidQueueSize { size: widen_u32(queue.num), max: queue.max },
+            ),
+            _ => Result::Err(MmioError::MmioRingNotInRam),
+        },
+    }
+}
+
+// Host-side poll: process queue `index` again (e.g. after the backend has
+// data for a receive queue). Captures newly available chains first.
+pub fn transport_poll[D: VirtioDevice](
+    inout t.{active, device, state}: MmioTransport[D],
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    index: u32,
+) -> Result[(), MmioError] {
+    run_queue(inout t, in table, inout memory, index, Option::None)
+}
+
+fn run_queue[D: VirtioDevice](
+    inout t.{active, device, state}: MmioTransport[D],
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    index: u32,
+    hint: Option[AvailHint],
+) -> Result[(), MmioError] {
+    let check = mmio_run_check(in t.state, index);
+    if check != MMIO_OK {
+        return Result::Err(access_error(check, 0, 0, 0, 0));
+    }
+    let not_ready: Result[(), MmioError] = Result::Err(MmioError::MmioQueueNotReady { index });
+    match t.active.try_get_mut(widen_u64(index)) {
+        Option::Some(slot) => {
+            // The ring comes out of its slot for the pass.
+            match replace(inout slot, Option::None) {
+                Option::Some(taken) => {
+                    let mut io = taken;
+                    let outcome = run_ring(
+                        inout t.device,
+                        inout t.state,
+                        inout io,
+                        in table,
+                        inout memory,
+                        index,
+                        hint,
+                    );
+                    let _ = replace(inout slot, Option::Some(io));
+                    outcome
+                },
+                Option::None => not_ready,
+            }
+        },
+        Option::None => not_ready,
+    }
+}
+
+// One pass over a live ring: capture, let the device work, publish and raise
+// the interrupt.
+fn run_ring[D: VirtioDevice](
+    inout device: D,
+    inout state.{
+        config_generation,
+        interrupt_status,
+        stats.chains_captured,
+        stats.chains_completed,
+        stats.interrupts,
+        stats.interrupts_suppressed,
+        status
+    }: MmioState,
+    inout io: QueueIo,
+    in table: Slice[u64],
+    inout memory: Slice[u8],
+    index: u32,
+    hint: Option[AvailHint],
+) -> Result[(), MmioError] {
+    let mut captured: u64 = 0;
+    let mut failure: Option[QueueError] = Option::None;
+    loop {
+        match io.queue.capture(in table, in memory, hint) {
+            Result::Ok(found) => match found {
+                Option::Some(chain) => {
+                    io.push(sink chain);
+                    captured = captured +% 1;
+                },
+                Option::None => break,
+            },
+            Result::Err(error) => {
+                match error {
+                    QueueError::QueueFull => {},
+                    _ => {
+                        failure = Option::Some(error);
+                    },
+                }
+                break;
+            },
+        }
+    }
+    match failure {
+        Option::Some(error) => {
+            mmio_run_done(inout state, captured, true, 0, MMIO_FLUSHED_QUIET, false, false);
+            return Result::Err(MmioError::MmioQueueFault(error));
+        },
+        Option::None => (),
+    }
+    io.completed = 0;
+    let worked = device.process(wrapping_u16(widen_u64(index)), inout io, in table, inout memory);
+    let completed = io.completed;
+    let flushed = io.queue.flush(in table, inout memory);
+    let mut code = MMIO_FLUSH_FAILED;
+    let mut changed = false;
+    match flushed {
+        Result::Ok(wanted) => {
+            code = if wanted {
+                MMIO_FLUSHED_INTERRUPT
+            } else {
+                MMIO_FLUSHED_QUIET
+            };
+            changed = device.take_config_change();
+        },
+        Result::Err(_) => {},
+    }
+    let failed = match worked {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    mmio_run_done(inout state, captured, false, completed, code, changed, failed);
+    match flushed {
+        Result::Ok(_) => {},
+        Result::Err(fault) => return Result::Err(MmioError::MmioMemoryFault(fault)),
+    }
+    match worked {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(fault) => Result::Err(device_error(fault)),
+    }
+}

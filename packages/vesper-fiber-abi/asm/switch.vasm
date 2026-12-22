@@ -1,0 +1,206 @@
+//! The stack switch of a native fiber.
+//!
+//! `swap_stacks` saves the registers and floating-point control state the C ABI
+//! has a callee preserve onto the running stack, stores that stack pointer,
+//! and restores the same from the stack it loads. The saved frame is ABI v2:
+//! checkpoint images and the unwinder read it.
+module @vesper/fiber_abi::switch;
+
+// An immediate cannot name a layout's size, so the routines below spell these:
+// 80 is the size of `X86Frame` and 192 the size of `ArmFrame`.
+
+// The saved frame of a parked x86-64 context, at its saved stack pointer, and
+// the two words above it that are zero in a new fiber's frame, where they end
+// an unwinder's walk at the top of the stack. A parked context saves the first
+// 64 bytes.
+layout X86Frame (size = 80, align = 8) {
+    mxcsr    @ 0x00 : u32,
+    fcw      @ 0x04 : u16,
+    pad      @ 0x06 : u16,
+    r15      @ 0x08 : u64,
+    r14      @ 0x10 : u64,
+    r13      @ 0x18 : u64,
+    r12      @ 0x20 : u64,
+    rbx      @ 0x28 : u64,
+    rbp      @ 0x30 : u64,
+    ret      @ 0x38 : u64,
+    end_low  @ 0x40 : u64,
+    end_high @ 0x48 : u64,
+}
+
+// The saved frame of a parked AArch64 context. x18 is not touched: Darwin
+// reserves it.
+layout ArmFrame (size = 192, align = 16) {
+    x19  @ 0x00 : u64, x20  @ 0x08 : u64,
+    x21  @ 0x10 : u64, x22  @ 0x18 : u64,
+    x23  @ 0x20 : u64, x24  @ 0x28 : u64,
+    x25  @ 0x30 : u64, x26  @ 0x38 : u64,
+    x27  @ 0x40 : u64, x28  @ 0x48 : u64,
+    x29  @ 0x50 : u64, x30  @ 0x58 : u64,
+    d8   @ 0x60 : u64, d9   @ 0x68 : u64,
+    d10  @ 0x70 : u64, d11  @ 0x78 : u64,
+    d12  @ 0x80 : u64, d13  @ 0x88 : u64,
+    d14  @ 0x90 : u64, d15  @ 0x98 : u64,
+    fpcr @ 0xA0 : u64, fpsr @ 0xA8 : u64,
+    spare_low @ 0xB0 : u64, spare_high @ 0xB8 : u64,
+}
+
+// Switch from the running stack to the parked one at `load_sp`: the running
+// stack pointer goes to the word at `save_sp`, and the switch that parked the
+// loaded stack returns `arg`. `load_sp` came from this routine or from
+// `first_frame`.
+contract swap_stacks(in save_sp : u64, in load_sp : u64, in arg : u64) -> u64;
+// Write the first frame of a fiber on the stack whose 16-byte aligned top is
+// `top`, and return its stack pointer: the first switch to it calls
+// `main(context, arg)` there, which must not return. The fiber starts with the
+// default floating-point environment.
+contract first_frame(in top : u64, in context : u64, in main : u64) -> u64;
+
+@target(arch = x86_64, abi = sysv)
+routine swap_stacks {
+    in save_sp : u64 = rdi
+    in load_sp : u64 = rsi
+    in arg : u64 = rdx
+    clobbers  : [rax]
+    preserves : [rbx, rbp, r12..r15, mxcsr, fcw]
+} {
+@save_current:
+ ~~ rsp                          <- lea.u64 [rsp - X86Frame.ret]
+    [rsp + X86Frame.mxcsr]       <= stmxcsr.u32
+    [rsp + X86Frame.fcw]         <= fnstcw.u16
+    [rsp + X86Frame.r15]         <= mov.u64 r15
+    [rsp + X86Frame.r14]         <= mov.u64 r14
+    [rsp + X86Frame.r13]         <= mov.u64 r13
+    [rsp + X86Frame.r12]         <= mov.u64 r12
+    [rsp + X86Frame.rbx]         <= mov.u64 rbx
+    [rsp + X86Frame.rbp]         <= mov.u64 rbp
+    [save_sp.rdi]                <= mov.u64 rsp
+@restore_target:
+ ~~ rsp                          <- mov.u64 load_sp.rsi
+    mxcsr                        <- ldmxcsr.u32 [rsp + X86Frame.mxcsr]
+    fcw                          <- fldcw.u16 [rsp + X86Frame.fcw]
+    r15                          <- mov.u64 [rsp + X86Frame.r15]
+    r14                          <- mov.u64 [rsp + X86Frame.r14]
+    r13                          <- mov.u64 [rsp + X86Frame.r13]
+    r12                          <- mov.u64 [rsp + X86Frame.r12]
+    rbx                          <- mov.u64 [rsp + X86Frame.rbx]
+    rbp                          <- mov.u64 [rsp + X86Frame.rbp]
+    rax                          <- mov.u64 arg.rdx
+ ~~ rsp                          <- lea.u64 [rsp + X86Frame.ret]
+ >>                              -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine swap_stacks {
+    in save_sp : u64 = x0
+    in load_sp : u64 = x1
+    in arg : u64 = x2
+    clobbers  : [x9, x10]
+    preserves : [x19..x29, d8..d15, fpcr, fpsr]
+} {
+@save_current:
+ ~~ sp                                  <- sub.u64 sp, #192
+    [sp + ArmFrame.x19]                 <= stp.u64 x19, x20
+    [sp + ArmFrame.x21]                 <= stp.u64 x21, x22
+    [sp + ArmFrame.x23]                 <= stp.u64 x23, x24
+    [sp + ArmFrame.x25]                 <= stp.u64 x25, x26
+    [sp + ArmFrame.x27]                 <= stp.u64 x27, x28
+    [sp + ArmFrame.x29]                 <= stp.u64 x29, x30
+    [sp + ArmFrame.d8]                  <= stp.f64 d8, d9
+    [sp + ArmFrame.d10]                 <= stp.f64 d10, d11
+    [sp + ArmFrame.d12]                 <= stp.f64 d12, d13
+    [sp + ArmFrame.d14]                 <= stp.f64 d14, d15
+    x9                                  <- mrs.u64 fpcr
+    x10                                 <- mrs.u64 fpsr
+    [sp + ArmFrame.fpcr]                <= stp.u64 x9, x10
+    x9                                  <- mov.u64 sp
+    [save_sp.x0]                        <= str.u64 x9
+@restore_target:
+ ~~ sp                                  <- mov.u64 load_sp.x1
+    x19, x20                            <- ldp.u64 [sp + ArmFrame.x19]
+    x21, x22                            <- ldp.u64 [sp + ArmFrame.x21]
+    x23, x24                            <- ldp.u64 [sp + ArmFrame.x23]
+    x25, x26                            <- ldp.u64 [sp + ArmFrame.x25]
+    x27, x28                            <- ldp.u64 [sp + ArmFrame.x27]
+    x29, x30                            <- ldp.u64 [sp + ArmFrame.x29]
+    d8, d9                              <- ldp.f64 [sp + ArmFrame.d8]
+    d10, d11                            <- ldp.f64 [sp + ArmFrame.d10]
+    d12, d13                            <- ldp.f64 [sp + ArmFrame.d12]
+    d14, d15                            <- ldp.f64 [sp + ArmFrame.d14]
+    x9, x10                             <- ldp.u64 [sp + ArmFrame.fpcr]
+ !! fpcr                                <- msr fpcr, x9
+ !! fpsr                                <- msr fpsr, x10
+    x0                                  <- mov.u64 arg.x2
+ ~~ sp                                  <- add.u64 sp, #192
+ >>                                     -- ret
+}
+
+// The first switch into the frame returns to `enter` with the context in r12,
+// `main` in rbx, the switch's argument in rax and rsp 16-byte aligned. The
+// frame's first word holds the default MXCSR (0x1F80, round to nearest with
+// every exception masked) and, in its high half, the default x87 control word
+// (0x037F).
+@target(arch = x86_64, abi = sysv)
+routine first_frame {
+    in top : u64 = rdi
+    in context : u64 = rsi
+    in main : u64 = rdx
+    clobbers  : [rax, rcx]
+} {
+@build:
+    rax                          <- lea.u64 [top.rdi - 80]
+    rcx                          <- mov.u64 0x037f00001f80
+    [rax]                        <= mov.u64 rcx
+    [rax + X86Frame.r15]         <= mov.u64 0
+    [rax + X86Frame.r14]         <= mov.u64 0
+    [rax + X86Frame.r13]         <= mov.u64 0
+    [rax + X86Frame.r12]         <= mov.u64 context.rsi
+    [rax + X86Frame.rbx]         <= mov.u64 main.rdx
+    [rax + X86Frame.rbp]         <= mov.u64 0
+    rcx                          <- lea.u64 [rip + enter]
+    [rax + X86Frame.ret]         <= mov.u64 rcx
+    [rax + X86Frame.end_low]     <= mov.u64 0
+    [rax + X86Frame.end_high]    <= mov.u64 0
+ >>                              -- ret
+@enter:
+    rdi                          <- mov.u64 r12
+    rsi                          <- mov.u64 rax
+ >>                              -- call rbx
+@returned:
+ !!                              -- ud2
+}
+
+// The first switch into the frame returns to `enter` with `main` in x19, the
+// context in x20 and the switch's argument in x0. A zero FPCR is the default
+// environment.
+@target(arch = aarch64, abi = aapcs64)
+routine first_frame {
+    in top : u64 = x0
+    in context : u64 = x1
+    in main : u64 = x2
+    clobbers  : [x3, x4]
+} {
+@build:
+    x3                                  <- sub.u64 top.x0, #192
+    [x3 + ArmFrame.x19]                 <= stp.u64 main.x2, context.x1
+    [x3 + ArmFrame.x21]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.x23]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.x25]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.x27]                 <= stp.u64 xzr, xzr
+    x4                                  <- adr.u64 @enter
+    [x3 + ArmFrame.x29]                 <= stp.u64 xzr, x4
+    [x3 + ArmFrame.d8]                  <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.d10]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.d12]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.d14]                 <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.fpcr]                <= stp.u64 xzr, xzr
+    [x3 + ArmFrame.spare_low]           <= stp.u64 xzr, xzr
+    x0                                  <- mov.u64 x3
+ >>                                     -- ret
+@enter:
+    x1                                  <- mov.u64 x0
+    x0                                  <- mov.u64 x20
+ >>                                     -- blr x19
+@returned:
+ !!                                     -- brk #0
+}

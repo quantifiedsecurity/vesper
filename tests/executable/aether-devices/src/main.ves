@@ -1,0 +1,1209 @@
+// Replays the device trace and then checks the constructors' refusals, which
+// the trace does not reach. The exit status is the number of the first check
+// that failed, or 0.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/golden::{
+    Call,
+    Index,
+    append_word,
+    arg,
+    call,
+    call_count,
+    decode_bytes,
+    decode_word,
+    index,
+    matches,
+    name,
+    push_bytes,
+    start_words,
+};
+use @vesper/aether-block::BlkStats;
+use @vesper/aether-core::{MemFault, guest_mem_plan, guest_mem_write};
+use @vesper/aether-devices::{
+    BlockDevice,
+    DiskError,
+    NetDevice,
+    VsockConnKey,
+    VsockConnState,
+    VsockDevice,
+    VsockError,
+    block_capacity_sectors,
+    block_copy_disk,
+    block_copy_durable,
+    block_device,
+    block_set_queues,
+    block_stats,
+    net_device,
+    net_device_active_pairs,
+    net_device_backlog,
+    net_device_backlog_on,
+    net_device_ctrl_queue,
+    net_device_inject,
+    net_device_set_link,
+    net_device_set_queue_pairs,
+    net_device_stats,
+    net_device_take_tx,
+    vsock_device,
+    vsock_device_connect,
+    vsock_device_connection,
+    vsock_device_connections,
+    vsock_device_listen,
+    vsock_device_outbox,
+    vsock_device_recv,
+    vsock_device_recv_message,
+    vsock_device_send,
+    vsock_device_send_message,
+    vsock_device_shutdown,
+    vsock_device_stats,
+    vsock_device_transport_reset,
+};
+use @vesper/aether-mmio::MmioStats;
+use @vesper/aether-net::NetStats;
+use @vesper/aether-queue::{QueueStats, RingFormat};
+use @vesper/aether-transport::{
+    DeviceFault,
+    MmioError,
+    MmioTransport,
+    QueueIo,
+    VirtioDevice,
+    mmio_transport,
+    transport_check_config,
+    transport_interrupt_pending,
+    transport_negotiated,
+    transport_offered,
+    transport_poll,
+    transport_queue_stats,
+    transport_read,
+    transport_ring_format,
+    transport_stats,
+    transport_status,
+    transport_vm_id,
+    transport_write,
+};
+use @vesper/aether-virtio::{QueueError, QueueLimits};
+use @vesper/aether-vsock::{
+    VSOCK_OP_REQUEST,
+    VSOCK_OP_RW,
+    VSOCK_SEQ_EOM,
+    VSOCK_TYPE_SEQPACKET,
+    VsockStats,
+};
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const GOLDEN_PATH: Str = "/tests/executable/aether-devices/data/aether-devices.calls";
+// The guest RAM of the trace: one region at address 0.
+const RAM_BYTES: u64 = 65536;
+const TABLE_WORDS: u64 = 3;
+// The trace records at least this many rows.
+const LEAST_ROWS: u64 = 10000;
+const SECTOR: u64 = 512;
+// What the trace writes when a device has no control queue.
+const NO_CTRL_QUEUE: u64 = 18446744073709551615;
+// The pattern a recorded disk starts with: byte `i` is `i * STEP % MODULUS`.
+const DISK_STEP: u64 = 7;
+const DISK_MODULUS: u64 = 251;
+// The transport's limits, the defaults of the recorded engine.
+const LIMIT_RANGES: u64 = 256;
+const LIMIT_DESCRIPTORS: u64 = 1024;
+const LIMIT_CHAIN_BYTES: u64 = 1048576;
+const LIMIT_WORK: u64 = 1000000;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const WORD_BYTES: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+// The ports the recorded vsock devices listen on: stream, then seqpacket.
+const STREAM_PORT: u32 = 5000;
+const SEQPACKET_PORT: u32 = 5001;
+// Exit statuses.
+const BAD_TRACE: u64 = 1;
+const BAD_SETUP: u64 = 2;
+const BAD_REFUSALS: u64 = 3;
+const BAD_BACKLOG: u64 = 4;
+const BAD_MESSAGES: u64 = 5;
+const REG_QUEUE_SEL: u64 = 0x30;
+// The vsock transmit queue, and `VIRTIO_VSOCK_F_SEQPACKET`.
+const TX_QUEUE: u32 = 1;
+const SEQPACKET_FEATURE: u32 = 2;
+const GUEST_CID: u64 = 3;
+const HOST_CID: u64 = 2;
+const GUEST_PORT: u32 = 9;
+const GUEST_WINDOW: u32 = 65536;
+// A vsock packet header and the offsets of its fields.
+const HEADER_BYTES: u64 = 44;
+const DST_CID_AT: u64 = 8;
+const SRC_PORT_AT: u64 = 16;
+const DST_PORT_AT: u64 = 20;
+const LEN_AT: u64 = 24;
+const TYPE_AT: u64 = 28;
+const OP_AT: u64 = 30;
+const FLAGS_AT: u64 = 32;
+const BUF_ALLOC_AT: u64 = 36;
+// The registers a driver writes to bring one queue up, and their values.
+const REG_DRIVER_FEATURES: u64 = 0x20;
+const REG_DRIVER_FEATURES_SEL: u64 = 0x24;
+const REG_QUEUE_NUM: u64 = 0x38;
+const REG_QUEUE_READY: u64 = 0x44;
+const REG_QUEUE_NOTIFY: u64 = 0x50;
+const REG_STATUS: u64 = 0x70;
+const REG_QUEUE_DESC: u64 = 0x80;
+const REG_QUEUE_DRIVER: u64 = 0x90;
+const REG_QUEUE_DEVICE: u64 = 0xa0;
+const DRIVER_FOUND: u32 = 3;
+const FEATURES_OK: u32 = 11;
+const DRIVER_OK: u32 = 15;
+// VERSION_1 is bit 32: bit 0 of the second feature word.
+const FEATURE_HIGH_WORD: u32 = 1;
+const HOLDER_DEVICE: u32 = 1;
+const HOLDER_QUEUE: u16 = 4;
+const HOLDER_SLOTS: u64 = 4;
+const DESC_AT: u64 = 4096;
+const AVAIL_AT: u64 = 8192;
+const USED_AT: u64 = 12288;
+const BUFFER_AT: u64 = 16384;
+const DESC_BYTES: u64 = 16;
+const DESC_LEN_AT: u64 = 8;
+const AVAIL_IDX_AT: u64 = 2;
+const AVAIL_RING_AT: u64 = 4;
+const AVAIL_ENTRY_BYTES: u64 = 2;
+const BUFFER_BYTES: u32 = 16;
+const BACKLOG_ROUNDS: u64 = 64;
+// Twice the one chain that stays posted, and the one being taken.
+const MOST_HELD: u64 = 3;
+
+fn limits() -> QueueLimits {
+    QueueLimits {
+        max_authorized_ranges: LIMIT_RANGES,
+        max_chain_descriptors: LIMIT_DESCRIPTORS,
+        max_chain_bytes: LIMIT_CHAIN_BYTES,
+        max_work: LIMIT_WORK,
+    }
+}
+
+fn queue_number(error: QueueError) -> u64 {
+    match error {
+        QueueError::QueueLimit => 1,
+        QueueError::QueueOverflow => 2,
+        QueueError::QueueInvalidSize => 3,
+        QueueError::QueueRingLength => 4,
+        QueueError::QueueNotAvailable => 5,
+        QueueError::QueueIncompleteChain => 6,
+        QueueError::QueueUnsupportedFlags => 7,
+        QueueError::QueueEmptyBuffer => 8,
+        QueueError::QueueReadAfterWrite => 9,
+        QueueError::QueueUnauthorizedRange => 10,
+        QueueError::QueueWritableReadonly => 11,
+        QueueError::QueueOverlappingAuthorization => 12,
+        QueueError::QueueInvalidBufferId => 13,
+        QueueError::QueueBufferIdInUse => 14,
+        QueueError::QueueFull => 15,
+        QueueError::QueueForeignLease => 16,
+        QueueError::QueueStaleLease => 17,
+        QueueError::QueueCompletionOrder => 18,
+        QueueError::QueueInvalidWrittenLength => 19,
+        QueueError::QueueIdentityExhausted => 20,
+        QueueError::QueueNoIdentity => 21,
+        QueueError::QueueIndirectNotNegotiated => 22,
+        QueueError::QueueIndirectPlacement => 23,
+        QueueError::QueueIndirectNested => 24,
+        QueueError::QueueIndirectTableLength => 25,
+        QueueError::QueueAvailOverrun => 26,
+        QueueError::QueueInvalidNext => 27,
+        QueueError::QueueChainLoop => 28,
+        QueueError::QueueDescriptorInUse => 29,
+        QueueError::QueueInvalidNotification => 30,
+    }
+}
+
+fn words1(a: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(a);
+    r#out
+}
+
+fn words2(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut r#out = words1(a);
+    r#out.push(b);
+    r#out
+}
+
+fn words3(a: u64, b: u64, c: u64) -> ChunkSeq[u64] {
+    let mut r#out = words2(a, b);
+    r#out.push(c);
+    r#out
+}
+
+fn memory_words(fault: MemFault) -> ChunkSeq[u64] {
+    let mut r#out = words1(24);
+    match fault {
+        MemFault::NoRegions => r#out.push(1),
+        MemFault::MemTooManyRegions => r#out.push(2),
+        MemFault::EmptyRegion => r#out.push(3),
+        MemFault::MemUnaligned => r#out.push(4),
+        MemFault::MemOverflow => r#out.push(5),
+        MemFault::Overlap => r#out.push(6),
+        MemFault::TooLarge => r#out.push(7),
+        MemFault::OutOfBounds { gpa, len } => {
+            r#out.push(8);
+            r#out.push(gpa);
+            r#out.push(len);
+        },
+    }
+    r#out
+}
+
+// The words the trace writes for a refused access.
+fn error_words(error: MmioError) -> ChunkSeq[u64] {
+    match error {
+        MmioError::MmioWidth { offset, len } => words3(1, offset, len),
+        MmioError::MmioOutOfWindow { offset } => words2(2, offset),
+        MmioError::MmioReadOnlyRegister { offset } => words2(3, offset),
+        MmioError::MmioWriteOnlyRegister { offset } => words2(4, offset),
+        MmioError::MmioUnsupportedRegister { offset } => words2(5, offset),
+        MmioError::MmioInvalidQueue { index } => words2(6, widen_u64(index)),
+        MmioError::MmioInvalidQueueSize { size, max } => words3(7, widen_u64(size), widen_u64(max)),
+        MmioError::MmioConfiguredWhileReady => words1(8),
+        MmioError::MmioInvalidQueueReset { value } => words2(9, widen_u64(value)),
+        MmioError::MmioRingNotInRam => words1(10),
+        MmioError::MmioReadyBeforeFeaturesOk => words1(11),
+        MmioError::MmioInvalidNotification { value } => words2(12, widen_u64(value)),
+        MmioError::MmioStatusRegression { from, to } => words3(13, widen_u64(from), widen_u64(to)),
+        MmioError::MmioDriverOkWithoutFeaturesOk => words1(14),
+        MmioError::MmioDriverSetNeedsReset => words1(15),
+        MmioError::MmioFeaturesAfterFeaturesOk => words1(16),
+        MmioError::MmioNotifyBeforeDriverOk => words1(17),
+        MmioError::MmioQueueNotReady { index } => words2(18, widen_u64(index)),
+        MmioError::MmioConfigOutOfRange { offset, len } => words3(19, offset, len),
+        MmioError::MmioConfigReadOnly => words1(20),
+        MmioError::MmioNeedsReset => words1(21),
+        MmioError::MmioDriverFailed => words1(22),
+        MmioError::MmioQueueFault(fault) => words2(23, queue_number(fault)),
+        MmioError::MmioMemoryFault(fault) => memory_words(fault),
+    }
+}
+
+fn vsock_number(error: VsockError) -> u64 {
+    match error {
+        VsockError::VsockInvalidCid => 1,
+        VsockError::VsockPortInUse => 2,
+        VsockError::VsockNoSuchConnection => 3,
+        VsockError::VsockNotConnected => 4,
+        VsockError::VsockTooManyConnections => 5,
+        VsockError::VsockOutboxFull => 6,
+        VsockError::VsockWrongType => 7,
+        VsockError::VsockWouldBlock => 8,
+    }
+}
+
+struct Machine {
+    table: ChunkSeq[u64],
+    memory: ChunkSeq[u8],
+}
+
+struct World {
+    machine: Machine,
+    // At most one device is live.
+    disks: ChunkSeq[MmioTransport[BlockDevice]],
+    nics: ChunkSeq[MmioTransport[NetDevice]],
+    socks: ChunkSeq[MmioTransport[VsockDevice]],
+    pairs: u16,
+    queues: u64,
+}
+
+fn zeroes(length: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, 0);
+    bytes
+}
+
+fn new_machine() -> Option[Machine] {
+    let mut layout = ChunkSeq::new[u64]();
+    layout.push(0);
+    layout.push(RAM_BYTES);
+    let mut table: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    table.resize(TABLE_WORDS, 0);
+    match guest_mem_plan(in layout.as_slice(), inout table.as_slice_mut()) {
+        Result::Ok(_) => Option::Some(Machine { table, memory: zeroes(RAM_BYTES) }),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn new_world() -> Option[World] {
+    let machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        World {
+            machine,
+            disks: ChunkSeq::new[MmioTransport[BlockDevice]](),
+            nics: ChunkSeq::new[MmioTransport[NetDevice]](),
+            socks: ChunkSeq::new[MmioTransport[VsockDevice]](),
+            pairs: 0,
+            queues: 0,
+        },
+    )
+}
+
+fn word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+fn bytes_arg(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_bytes(in text[a..b])
+}
+
+fn is_named(in text: Slice[u8], c: Call, in wanted: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in wanted.as_bytes())
+}
+
+fn expect(in text: Slice[u8], in ix: Index, c: Call, ok: bool, in got: ChunkSeq[u8]) -> bool {
+    matches(in text, in ix, c, ok, in got.as_slice())
+}
+
+fn nothing(in text: Slice[u8], in ix: Index, c: Call, ok: bool) -> bool {
+    let got = ChunkSeq::new[u8]();
+    expect(in text, in ix, c, ok, in got)
+}
+
+fn say_words(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    ok: bool,
+    in values: ChunkSeq[u64],
+) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    let mut count = start_words(inout got);
+    for i in 0..values.len() {
+        append_word(inout got, inout count, values.try_get(i).unwrap_or(0));
+    }
+    expect(in text, in ix, c, ok, in got)
+}
+
+fn say_bytes(in text: Slice[u8], in ix: Index, c: Call, in values: ChunkSeq[u8]) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    push_bytes(inout got, in values.as_slice());
+    expect(in text, in ix, c, true, in got)
+}
+
+fn flag(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+fn digest(in bytes: Slice[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let words = bytes.len() / WORD_BYTES;
+    for i in 0..words {
+        let mut value: u64 = 0;
+        for j in 0..WORD_BYTES {
+            let at = i *% WORD_BYTES +% j;
+            let byte = widen_u64(bytes.try_get(at).unwrap_or(0));
+            value = value | wrapping_shl_u64(byte, wrapping_u32(j *% BITS_PER_BYTE));
+        }
+        hash = (hash ^ value) *% FNV_PRIME;
+    }
+    hash
+}
+
+// The commands every device answers: register accesses, polls and the
+// transport's state.
+fn transport_row[D: VirtioDevice](
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: MmioTransport[D],
+    inout machine: Machine,
+    queues: u64,
+) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    if is_named(in text, c, "wr") {
+        let offset = word(in text, in ix, c, 0);
+        let data = bytes_arg(in text, in ix, c, 1);
+        let size = machine.memory.len();
+        match transport_write(
+            inout t,
+            in machine.table.as_slice(),
+            inout machine.memory[0..size],
+            offset,
+            in data.as_slice(),
+        ) {
+            Result::Ok(_) => nothing(in text, in ix, c, true),
+            Result::Err(error) => say_words(in text, in ix, c, false, in error_words(error)),
+        }
+    } else if is_named(in text, c, "rd") {
+        let offset = word(in text, in ix, c, 0);
+        let len = word(in text, in ix, c, 1);
+        let mut data = zeroes(len);
+        match transport_read(in t, offset, inout data[0..len]) {
+            Result::Ok(_) => say_bytes(in text, in ix, c, in data),
+            Result::Err(error) => say_words(in text, in ix, c, false, in error_words(error)),
+        }
+    } else if is_named(in text, c, "poll") {
+        let queue = wrapping_u32(word(in text, in ix, c, 0));
+        let size = machine.memory.len();
+        match transport_poll(
+            inout t,
+            in machine.table.as_slice(),
+            inout machine.memory[0..size],
+            queue,
+        ) {
+            Result::Ok(_) => nothing(in text, in ix, c, true),
+            Result::Err(error) => say_words(in text, in ix, c, false, in error_words(error)),
+        }
+    } else if is_named(in text, c, "state") {
+        state_row(in text, in ix, c, in t, queues)
+    } else {
+        false
+    }
+}
+
+fn state_row[D: VirtioDevice](
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in t: MmioTransport[D],
+    queues: u64,
+) -> bool {
+    let stats: MmioStats = transport_stats(in t);
+    let mut values = ChunkSeq::new[u64]();
+    values.push(widen_u64(transport_status(in t)));
+    values.push(flag(transport_interrupt_pending(in t)));
+    values.push(transport_negotiated(in t));
+    values.push(transport_offered(in t));
+    values.push(
+        match transport_ring_format(in t) {
+            RingFormat::PackedRing => 1,
+            RingFormat::SplitRing => 0,
+        },
+    );
+    values.push(transport_vm_id(in t));
+    values.push(stats.notifications);
+    values.push(stats.chains_captured);
+    values.push(stats.chains_completed);
+    values.push(stats.interrupts);
+    values.push(stats.rejected_feature_sets);
+    values.push(stats.interrupts_suppressed);
+    for queue in 0..queues {
+        match transport_queue_stats(in t, wrapping_u32(queue)) {
+            Option::Some(found) => push_queue(inout values, found),
+            Option::None => values.push(0),
+        }
+    }
+    say_words(in text, in ix, c, true, in values)
+}
+
+fn push_queue(inout values: ChunkSeq[u64], stats: QueueStats) {
+    values.push(1);
+    values.push(stats.chains);
+    values.push(stats.indirect_chains);
+    values.push(stats.used_entries);
+    values.push(stats.batched);
+    values.push(stats.interrupts_suppressed);
+    values.push(stats.hint_mismatches);
+    values.push(stats.invalid_event_flags);
+}
+
+fn disk_row(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: MmioTransport[BlockDevice],
+) -> bool {
+    if is_named(in text, c, "dstats") {
+        let stats: BlkStats = block_stats(in t.device);
+        let mut values = ChunkSeq::new[u64]();
+        values.push(stats.reads);
+        values.push(stats.writes);
+        values.push(stats.flushes);
+        values.push(stats.io_errors);
+        values.push(stats.unsupported);
+        values.push(stats.discards);
+        values.push(stats.write_zeroes);
+        values.push(stats.q0);
+        values.push(stats.q1);
+        values.push(stats.q2);
+        values.push(stats.q3);
+        values.push(stats.q4);
+        values.push(stats.q5);
+        values.push(stats.q6);
+        values.push(stats.q7);
+        return say_words(in text, in ix, c, true, in values);
+    }
+    // `disk`: digests of the disk and of its durable copy.
+    let bytes = block_capacity_sectors(in t.device) *% SECTOR;
+    let mut disk = zeroes(bytes);
+    let mut durable = zeroes(bytes);
+    if !block_copy_disk(in t.device, 0, inout disk[0..bytes])
+        || !block_copy_durable(in t.device, 0, inout durable[0..bytes])
+    {
+        return false;
+    }
+    let values = words2(digest(in disk.as_slice()), digest(in durable.as_slice()));
+    say_words(in text, in ix, c, true, in values)
+}
+
+fn nic_row(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: MmioTransport[NetDevice],
+    pairs: u16,
+) -> bool {
+    if is_named(in text, c, "inject") {
+        let pair = wrapping_u16(word(in text, in ix, c, 0));
+        let frame = bytes_arg(in text, in ix, c, 1);
+        let kept = net_device_inject(inout t.device, pair, in frame.as_slice());
+        transport_check_config(inout t);
+        say_words(in text, in ix, c, true, in words1(flag(kept)))
+    } else if is_named(in text, c, "take") {
+        let taken = net_device_take_tx(inout t.device);
+        transport_check_config(inout t);
+        match taken {
+            Option::Some(frame) => say_bytes(in text, in ix, c, in frame),
+            Option::None => nothing(in text, in ix, c, false),
+        }
+    } else if is_named(in text, c, "link") {
+        net_device_set_link(inout t.device, word(in text, in ix, c, 0) == 1);
+        transport_check_config(inout t);
+        nothing(in text, in ix, c, true)
+    } else {
+        let stats: NetStats = net_device_stats(in t.device);
+        let mut values = ChunkSeq::new[u64]();
+        values.push(stats.tx_frames);
+        values.push(stats.tx_dropped);
+        values.push(stats.tx_dropped_backlog);
+        values.push(stats.rx_frames);
+        values.push(stats.rx_dropped_backlog);
+        values.push(stats.rx_dropped_small_buffer);
+        values.push(stats.rx_dropped_inactive);
+        values.push(stats.rx_merged);
+        values.push(stats.ctrl_ok);
+        values.push(stats.ctrl_err);
+        values.push(widen_u64(net_device_active_pairs(in t.device)));
+        values.push(net_device_backlog(in t.device));
+        values.push(
+            match net_device_ctrl_queue(in t.device) {
+                Option::Some(queue) => widen_u64(queue),
+                Option::None => NO_CTRL_QUEUE,
+            },
+        );
+        for pair in 0..widen_u64(pairs) {
+            values.push(net_device_backlog_on(in t.device, wrapping_u16(pair)));
+        }
+        say_words(in text, in ix, c, true, in values)
+    }
+}
+
+fn vsock_unit(in text: Slice[u8], in ix: Index, c: Call, result: Result[(), VsockError]) -> bool {
+    match result {
+        Result::Ok(_) => nothing(in text, in ix, c, true),
+        Result::Err(error) => say_words(in text, in ix, c, false, in words1(vsock_number(error))),
+    }
+}
+
+fn vsock_refused(in text: Slice[u8], in ix: Index, c: Call, error: VsockError) -> bool {
+    say_words(in text, in ix, c, false, in words1(vsock_number(error)))
+}
+
+fn key_arg(in text: Slice[u8], in ix: Index, c: Call) -> VsockConnKey {
+    VsockConnKey {
+        guest_port: wrapping_u32(word(in text, in ix, c, 0)),
+        host_port: wrapping_u32(word(in text, in ix, c, 1)),
+    }
+}
+
+fn sock_row(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    inout t: MmioTransport[VsockDevice],
+) -> bool {
+    let answer = if is_named(in text, c, "listen") {
+        let port = wrapping_u32(word(in text, in ix, c, 0));
+        let seqpacket = word(in text, in ix, c, 1) == 1;
+        vsock_unit(in text, in ix, c, vsock_device_listen(inout t.device, port, seqpacket))
+    } else if is_named(in text, c, "connect") {
+        let host = wrapping_u32(word(in text, in ix, c, 0));
+        let guest = wrapping_u32(word(in text, in ix, c, 1));
+        let seqpacket = word(in text, in ix, c, 2) == 1;
+        match vsock_device_connect(inout t.device, host, guest, seqpacket) {
+            Result::Ok(key) => {
+                let values = words2(widen_u64(key.guest_port), widen_u64(key.host_port));
+                say_words(in text, in ix, c, true, in values)
+            },
+            Result::Err(error) => vsock_refused(in text, in ix, c, error),
+        }
+    } else if is_named(in text, c, "recv") {
+        let key = key_arg(in text, in ix, c);
+        match vsock_device_recv(inout t.device, key) {
+            Result::Ok(data) => say_bytes(in text, in ix, c, in data),
+            Result::Err(error) => vsock_refused(in text, in ix, c, error),
+        }
+    } else if is_named(in text, c, "recvm") {
+        let key = key_arg(in text, in ix, c);
+        match vsock_device_recv_message(inout t.device, key) {
+            Result::Ok(found) => {
+                let mut values = ChunkSeq::new[u8]();
+                match found {
+                    Option::Some(message) => {
+                        values.push(
+                            if message.eor { 1 } else { 0 },
+                        );
+                        values.extend(in message.data.as_slice());
+                    },
+                    Option::None => {},
+                }
+                say_bytes(in text, in ix, c, in values)
+            },
+            Result::Err(error) => vsock_refused(in text, in ix, c, error),
+        }
+    } else if is_named(in text, c, "send") {
+        let key = key_arg(in text, in ix, c);
+        let data = bytes_arg(in text, in ix, c, 2);
+        match vsock_device_send(inout t.device, key, in data.as_slice()) {
+            Result::Ok(sent) => say_words(in text, in ix, c, true, in words1(sent)),
+            Result::Err(error) => vsock_refused(in text, in ix, c, error),
+        }
+    } else if is_named(in text, c, "sendm") {
+        let key = key_arg(in text, in ix, c);
+        let data = bytes_arg(in text, in ix, c, 2);
+        let eor = word(in text, in ix, c, 3) == 1;
+        let result = vsock_device_send_message(inout t.device, key, in data.as_slice(), eor);
+        vsock_unit(in text, in ix, c, result)
+    } else if is_named(in text, c, "shutdown") {
+        let key = key_arg(in text, in ix, c);
+        vsock_unit(in text, in ix, c, vsock_device_shutdown(inout t.device, key))
+    } else if is_named(in text, c, "treset") {
+        vsock_device_transport_reset(inout t.device);
+        nothing(in text, in ix, c, true)
+    } else {
+        sock_stats(in text, in ix, c, in t.device)
+    };
+    transport_check_config(inout t);
+    answer
+}
+
+fn sock_stats(in text: Slice[u8], in ix: Index, c: Call, in device: VsockDevice) -> bool {
+    let stats: VsockStats = vsock_device_stats(in device);
+    let mut values = ChunkSeq::new[u64]();
+    values.push(stats.malformed);
+    values.push(stats.spoofed);
+    values.push(stats.resets_sent);
+    values.push(stats.credit_violations);
+    values.push(stats.message_overflows);
+    values.push(stats.packets_rx);
+    values.push(stats.packets_tx);
+    values.push(stats.messages_rx);
+    values.push(stats.messages_tx);
+    values.push(vsock_device_outbox(in device));
+    let keys = vsock_device_connections(in device);
+    for i in 0..keys.len() {
+        match keys.try_get(i) {
+            Option::Some(key) => {
+                values.push(widen_u64(key.guest_port));
+                values.push(widen_u64(key.host_port));
+                values.push(
+                    match vsock_device_connection(in device, key) {
+                        Option::Some(state) => match state {
+                            VsockConnState::VsockConnecting => 1,
+                            VsockConnState::VsockConnected => 2,
+                        },
+                        Option::None => 0,
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+    say_words(in text, in ix, c, true, in values)
+}
+
+fn drop_devices(inout w: World) {
+    w.disks = ChunkSeq::new[MmioTransport[BlockDevice]]();
+    w.nics = ChunkSeq::new[MmioTransport[NetDevice]]();
+    w.socks = ChunkSeq::new[MmioTransport[VsockDevice]]();
+    let size = w.machine.memory.len();
+    w.machine.memory = zeroes(size);
+}
+
+// `blk sectors read_only queues id offered vm`.
+fn new_disk(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
+    let bytes = word(in text, in ix, c, 0) *% SECTOR;
+    let mut disk = zeroes(bytes);
+    for i in 0..bytes {
+        disk.try_set(i, wrapping_u8((i *% DISK_STEP) % DISK_MODULUS));
+    }
+    let read_only = word(in text, in ix, c, 1) == 1;
+    let queues = wrapping_u16(word(in text, in ix, c, 2));
+    let id = bytes_arg(in text, in ix, c, 3);
+    let mut device = match block_device(sink disk, read_only, in id.as_slice()) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    match block_set_queues(inout device, queues) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    w.queues = widen_u64(queues);
+    let offered = word(in text, in ix, c, 4);
+    let vm = word(in text, in ix, c, 5);
+    w.disks.push(mmio_transport(sink device, vm, limits(), offered));
+    true
+}
+
+// `netdev mtu pairs mac offered vm`.
+fn new_nic(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
+    let mtu = wrapping_u16(word(in text, in ix, c, 0));
+    let pairs = wrapping_u16(word(in text, in ix, c, 1));
+    let mac = bytes_arg(in text, in ix, c, 2);
+    let mut device = match net_device(in mac.as_slice(), mtu) {
+        Option::Some(device) => device,
+        Option::None => return false,
+    };
+    if !net_device_set_queue_pairs(inout device, pairs) {
+        return false;
+    }
+    w.pairs = pairs;
+    w.queues = widen_u64(pairs) *% 2 +% flag(pairs > 1);
+    let offered = word(in text, in ix, c, 3);
+    let vm = word(in text, in ix, c, 4);
+    w.nics.push(mmio_transport(sink device, vm, limits(), offered));
+    true
+}
+
+// `vsk cid offered vm`.
+fn new_sock(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
+    let mut device = match vsock_device(word(in text, in ix, c, 0)) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    match vsock_device_listen(inout device, STREAM_PORT, false) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match vsock_device_listen(inout device, SEQPACKET_PORT, true) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    w.queues = 3;
+    let offered = word(in text, in ix, c, 1);
+    let vm = word(in text, in ix, c, 2);
+    w.socks.push(mmio_transport(sink device, vm, limits(), offered));
+    true
+}
+
+fn replay_row(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool
+    eff [
+        Ffi[StdCpu],
+        Ffi[StdFs],
+    ] {
+    if is_named(in text, c, "poke") {
+        let at = word(in text, in ix, c, 0);
+        let data = bytes_arg(in text, in ix, c, 1);
+        let size = w.machine.memory.len();
+        return match guest_mem_write(
+            in w.machine.table.as_slice(),
+            at,
+            in data.as_slice(),
+            inout w.machine.memory[0..size],
+        ) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+    }
+    if is_named(in text, c, "mem") {
+        let values = words1(digest(in w.machine.memory.as_slice()));
+        return say_words(in text, in ix, c, true, in values);
+    }
+    let fresh = is_named(in text, c, "blk")
+        || is_named(in text, c, "netdev")
+        || is_named(in text, c, "vsk");
+    if fresh {
+        drop_devices(inout w);
+        return if is_named(in text, c, "blk") {
+            new_disk(in text, in ix, c, inout w)
+        } else if is_named(in text, c, "netdev") {
+            new_nic(in text, in ix, c, inout w)
+        } else {
+            new_sock(in text, in ix, c, inout w)
+        };
+    }
+    let shared = is_named(in text, c, "wr")
+        || is_named(in text, c, "rd")
+        || is_named(in text, c, "poll")
+        || is_named(in text, c, "state");
+    let queues = w.queues;
+    let pairs = w.pairs;
+    match w.disks.try_get_mut(0) {
+        Option::Some(t) => return if shared {
+            transport_row(in text, in ix, c, inout t, inout w.machine, queues)
+        } else {
+            disk_row(in text, in ix, c, inout t)
+        },
+        Option::None => {},
+    }
+    match w.nics.try_get_mut(0) {
+        Option::Some(t) => return if shared {
+            transport_row(in text, in ix, c, inout t, inout w.machine, queues)
+        } else {
+            nic_row(in text, in ix, c, inout t, pairs)
+        },
+        Option::None => {},
+    }
+    match w.socks.try_get_mut(0) {
+        Option::Some(t) => if shared {
+            transport_row(in text, in ix, c, inout t, inout w.machine, queues)
+        } else {
+            sock_row(in text, in ix, c, inout t)
+        },
+        Option::None => false,
+    }
+}
+
+fn replay(in text: Slice[u8]) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let ix = index(in text);
+    if call_count(in ix) < LEAST_ROWS {
+        return false;
+    }
+    let mut w = match new_world() {
+        Option::Some(world) => world,
+        Option::None => return false,
+    };
+    for k in 0..call_count(in ix) {
+        let c = call(in ix, k);
+        if !replay_row(in text, in ix, c, inout w) {
+            return false;
+        }
+    }
+    true
+}
+
+fn disk_refused(sink disk: ChunkSeq[u8], wanted: u64) -> bool {
+    let id = ChunkSeq::new[u8]();
+    match block_device(sink disk, false, in id.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(error) => wanted == match error {
+            DiskError::DiskEmpty => 1,
+            DiskError::DiskNotSectorMultiple => 2,
+            DiskError::DiskTooLarge => 3,
+            DiskError::DiskQueueCount => 4,
+        },
+    }
+}
+
+fn refusals() -> bool {
+    if !disk_refused(ChunkSeq::new[u8](), 1) || !disk_refused(zeroes(513), 2) {
+        return false;
+    }
+    let id = ChunkSeq::new[u8]();
+    let mut disk = match block_device(zeroes(SECTOR), false, in id.as_slice()) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    for queues in 0..10 {
+        let accepted = match block_set_queues(inout disk, wrapping_u16(queues)) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        if accepted != (queues >= 1 && queues <= 8) {
+            return false;
+        }
+    }
+    // The disk is one sector long.
+    let mut two = zeroes(2);
+    if block_copy_disk(in disk, SECTOR -% 1, inout two[0..2])
+        || !block_copy_disk(in disk, SECTOR -% 2, inout two[0..2])
+    {
+        return false;
+    }
+    let mac = zeroes(6);
+    let short_mac = zeroes(5);
+    if builds_nic(in mac.as_slice(), 67)
+        || builds_nic(in mac.as_slice(), 9001)
+        || builds_nic(in short_mac.as_slice(), 1500)
+    {
+        return false;
+    }
+    let mut nic = match net_device(in mac.as_slice(), 68) {
+        Option::Some(device) => device,
+        Option::None => return false,
+    };
+    if net_device_set_queue_pairs(inout nic, 0) || net_device_set_queue_pairs(inout nic, 9) {
+        return false;
+    }
+    if !net_device_set_queue_pairs(inout nic, 8) {
+        return false;
+    }
+    !builds_sock(2) && !builds_sock(4294967295) && builds_sock(3) && builds_sock(4294967294)
+}
+
+fn builds_nic(in mac: Slice[u8], mtu: u16) -> bool {
+    match net_device(in mac, mtu) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn builds_sock(guest_cid: u64) -> bool {
+    match vsock_device(guest_cid) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// A device that takes one chain each time it runs, so a driver that keeps
+// posting leaves its queue never empty.
+struct Holder {
+    most: u64,
+}
+
+impl VirtioDevice for Holder {
+    fn device_type(in self) -> u32 {
+        HOLDER_DEVICE
+    }
+
+    fn device_features(in self) -> u64 {
+        0
+    }
+
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]) {
+        sizes.push(HOLDER_QUEUE);
+    }
+
+    fn config_len(in self) -> u64 {
+        0
+    }
+
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]) {}
+
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError] {
+        Result::Ok(())
+    }
+
+    fn activate(inout self, features: u64) {}
+
+    fn reset(inout self) {}
+
+    fn take_config_change(inout self) -> bool {
+        false
+    }
+
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        match io.pop() {
+            Option::Some(chain) => {
+                let empty = ChunkSeq::new[u8]();
+                match io.complete(in table, inout memory, sink chain, in empty.as_slice()) {
+                    Result::Ok(_) => {},
+                    Result::Err(fault) => return Result::Err(fault),
+                }
+            },
+            Option::None => {},
+        }
+        if io.held() > self.most {
+            self.most = io.held();
+        }
+        Result::Ok(())
+    }
+}
+
+fn register[D: VirtioDevice](
+    inout transport: MmioTransport[D],
+    inout machine: Machine,
+    offset: u64,
+    value: u32,
+) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut data = zeroes(4);
+    let _ = data.as_slice_mut().try_write_u32_le(0, value);
+    match transport_write(
+        inout transport,
+        in machine.table.as_slice(),
+        inout machine.memory.as_slice_mut(),
+        offset,
+        in data.as_slice(),
+    ) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Puts descriptor `id` in the available ring as its entry `index`.
+fn post(inout machine: Machine, index: u64) {
+    let id = index % HOLDER_SLOTS;
+    let at = DESC_AT +% id *% DESC_BYTES;
+    let mut memory = machine.memory.as_slice_mut();
+    let _ = memory.try_write_u64_le(at, BUFFER_AT);
+    let _ = memory.try_write_u32_le(at +% DESC_LEN_AT, BUFFER_BYTES);
+    let entry = AVAIL_AT +% AVAIL_RING_AT +% id *% AVAIL_ENTRY_BYTES;
+    let _ = memory.try_write_u16_le(entry, wrapping_u16(id));
+    let _ = memory.try_write_u16_le(AVAIL_AT +% AVAIL_IDX_AT, wrapping_u16(index +% 1));
+}
+
+// A queue that always has a posted chain holds a bounded number of entries,
+// however many pass through it.
+fn bounded_backlog() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    let mut transport = mmio_transport(Holder { most: 0 }, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(DESC_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(AVAIL_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(USED_AT))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready {
+        return false;
+    }
+    post(inout machine, 0);
+    for round in 0..BACKLOG_ROUNDS {
+        post(inout machine, round +% 1);
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, 0) {
+            return false;
+        }
+    }
+    transport.device.most > 0 && transport.device.most <= MOST_HELD
+}
+
+// Makes packet number `number` available on the transmit queue: a request to
+// connect, or with a payload byte one whole message.
+fn send_packet(inout machine: Machine, number: u64, payload: Option[u8]) {
+    let id = number % HOLDER_SLOTS;
+    let buffer = BUFFER_AT +% id *% HEADER_BYTES *% 2;
+    let (op, flags, length): (u16, u32, u64) = match payload {
+        Option::Some(_) => (VSOCK_OP_RW, VSOCK_SEQ_EOM, 1),
+        Option::None => (VSOCK_OP_REQUEST, 0, 0),
+    };
+    let mut memory = machine.memory.as_slice_mut();
+    let _ = memory.try_write_u64_le(buffer, GUEST_CID);
+    let _ = memory.try_write_u64_le(buffer +% DST_CID_AT, HOST_CID);
+    let _ = memory.try_write_u32_le(buffer +% SRC_PORT_AT, GUEST_PORT);
+    let _ = memory.try_write_u32_le(buffer +% DST_PORT_AT, SEQPACKET_PORT);
+    let _ = memory.try_write_u32_le(buffer +% LEN_AT, wrapping_u32(length));
+    let _ = memory.try_write_u16_le(buffer +% TYPE_AT, VSOCK_TYPE_SEQPACKET);
+    let _ = memory.try_write_u16_le(buffer +% OP_AT, op);
+    let _ = memory.try_write_u32_le(buffer +% FLAGS_AT, flags);
+    let _ = memory.try_write_u32_le(buffer +% BUF_ALLOC_AT, GUEST_WINDOW);
+    match payload {
+        Option::Some(byte) => {
+            let _ = memory.try_set(buffer +% HEADER_BYTES, byte);
+        },
+        Option::None => {},
+    }
+    let at = DESC_AT +% id *% DESC_BYTES;
+    let _ = memory.try_write_u64_le(at, buffer);
+    let _ = memory.try_write_u32_le(at +% DESC_LEN_AT, wrapping_u32(HEADER_BYTES +% length));
+    let entry = AVAIL_AT +% AVAIL_RING_AT +% id *% AVAIL_ENTRY_BYTES;
+    let _ = memory.try_write_u16_le(entry, wrapping_u16(id));
+    let _ = memory.try_write_u16_le(AVAIL_AT +% AVAIL_IDX_AT, wrapping_u16(number +% 1));
+}
+
+// Whether the oldest message of the connection is the one byte `wanted`.
+fn receives(inout device: VsockDevice, wanted: u8) -> bool {
+    let key = VsockConnKey { guest_port: GUEST_PORT, host_port: SEQPACKET_PORT };
+    match vsock_device_recv_message(inout device, key) {
+        Result::Ok(found) => match found {
+            Option::Some(message) =>
+                message.data.len() == 1 && message.data.try_get(0) == Option::Some(wanted),
+            Option::None => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Messages queued behind taken ones arrive whole and in order.
+fn message_order() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    let mut device = match vsock_device(GUEST_CID) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    match vsock_device_listen(inout device, SEQPACKET_PORT, true) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut transport = mmio_transport(sink device, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, SEQPACKET_FEATURE)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && register(inout transport, inout machine, REG_QUEUE_SEL, TX_QUEUE)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(DESC_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(AVAIL_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(USED_AT))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready {
+        return false;
+    }
+    // The request, then messages 1, 2 and 3.
+    send_packet(inout machine, 0, Option::None);
+    if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+        return false;
+    }
+    for number in 1..4 {
+        send_packet(inout machine, number, Option::Some(wrapping_u8(number)));
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+            return false;
+        }
+    }
+    if !receives(inout transport.device, 1) || !receives(inout transport.device, 2) {
+        return false;
+    }
+    send_packet(inout machine, 4, Option::Some(4));
+    register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE)
+        && receives(inout transport.device, 3)
+        && receives(inout transport.device, 4)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return BAD_SETUP,
+    };
+    let mut path = String::new();
+    path.push_str(in repo.as_str());
+    path.push_str(in GOLDEN_PATH);
+    let trace = handle Fail[IoError] in {
+        let golden = read(in path.as_str());
+        if replay(in golden.as_slice()) {
+            0
+        } else {
+            BAD_TRACE
+        }
+    } with {
+        return status => status,
+        raise(_, _) => BAD_SETUP,
+    };
+    if trace != 0 {
+        return trace;
+    }
+    if !refusals() {
+        return BAD_REFUSALS;
+    }
+    if !bounded_backlog() {
+        return BAD_BACKLOG;
+    }
+    if !message_order() {
+        return BAD_MESSAGES;
+    }
+    0
+}

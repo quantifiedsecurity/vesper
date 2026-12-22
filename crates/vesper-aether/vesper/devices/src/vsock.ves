@@ -1,0 +1,592 @@
+// The virtio-vsock device: the connection rules, the bytes each connection
+// received until the host takes them, and the queue loops.
+use @vesper/aether-transport::{DeviceFault, MmioError, QueueIo, VirtioDevice};
+use @vesper/aether-vsock::{
+    VSOCK_ACT_FULL,
+    VSOCK_ACT_MESSAGE,
+    VSOCK_ACT_MESSAGE_EOR,
+    VSOCK_ACT_NONE,
+    VSOCK_ACT_PARTIAL,
+    VSOCK_ACT_STREAM,
+    VSOCK_CONN_CONNECTED,
+    VSOCK_CONN_CONNECTING,
+    VSOCK_E_NOT_CONNECTED,
+    VSOCK_E_NO_SUCH_CONNECTION,
+    VSOCK_E_OK,
+    VSOCK_E_OUTBOX_FULL,
+    VSOCK_E_PORT_IN_USE,
+    VSOCK_E_TOO_MANY_CONNECTIONS,
+    VSOCK_E_WRONG_TYPE,
+    VSOCK_F_SEQPACKET,
+    VSOCK_HEADER_BYTES,
+    VSOCK_HOST_CID,
+    VSOCK_NONE,
+    VSOCK_OUTBOX_LIMIT,
+    VSOCK_TYPE_SEQPACKET,
+    VSOCK_TYPE_STREAM,
+    VsockState,
+    VsockStats,
+    vsock_activate,
+    vsock_connect,
+    vsock_connection_state,
+    vsock_connections,
+    vsock_event_taken,
+    vsock_events,
+    vsock_forwarded,
+    vsock_guest_packet,
+    vsock_listen,
+    vsock_lookup,
+    vsock_outbox_len,
+    vsock_reset,
+    vsock_rx_fill,
+    vsock_send,
+    vsock_send_message,
+    vsock_shutdown,
+    vsock_state_new,
+    vsock_stats,
+    vsock_transport_reset,
+};
+
+const VIRTIO_ID_VSOCK: u32 = 19;
+const VSOCK_GUEST_CID_LIMIT: u64 = 4294967295;
+const VSOCK_RX_QUEUE: u16 = 0;
+const VSOCK_TX_QUEUE: u16 = 1;
+const VSOCK_EVENT_QUEUE: u16 = 2;
+const VSOCK_DATA_QUEUE_SIZE: u16 = 256;
+const VSOCK_EVENT_QUEUE_SIZE: u16 = 64;
+const VSOCK_CONFIG_BYTES: u64 = 8;
+// An event-queue entry (`struct virtio_vsock_event`: one LE u32 id). The
+// only event, a transport reset, has id 0.
+const VSOCK_EVENT_BYTES: u64 = 4;
+// The largest packet the host sends, header included.
+const VSOCK_PACKET_BYTES: u64 = 4140;
+const VSOCK_BITS_PER_BYTE: u64 = 8;
+// `vsock_guest_packet` answers with the action in the low byte and the slot
+// above it.
+const VSOCK_ACTION_SHIFT: u32 = 8;
+const VSOCK_ACTION_MASK: u64 = 255;
+// `vsock_lookup` packs the connection's type above its slot, and a
+// connection key the guest port above the host port.
+const VSOCK_HALF_SHIFT: u32 = 32;
+const VSOCK_HALF_MASK: u64 = 4294967295;
+
+pub copy enum VsockError {
+    VsockInvalidCid,
+    VsockPortInUse,
+    VsockNoSuchConnection,
+    VsockNotConnected,
+    VsockTooManyConnections,
+    VsockOutboxFull,
+    // A stream call on a seqpacket connection or the reverse, or seqpacket
+    // before the driver negotiated it.
+    VsockWrongType,
+    // The guest's credit or the outbox cannot take the whole message now.
+    VsockWouldBlock,
+}
+
+pub copy struct VsockConnKey {
+    pub guest_port: u32,
+    pub host_port: u32,
+}
+
+pub copy enum VsockConnState {
+    // The host sent a request and waits for the guest's response.
+    VsockConnecting,
+    VsockConnected,
+}
+
+// One reassembled seqpacket message.
+pub struct VsockMessage {
+    pub data: ChunkSeq[u8],
+    // The last packet ended a record.
+    pub eor: bool,
+}
+
+// Bytes the guest sent one connection, kept by slot for the host.
+struct SlotBytes {
+    stream: ChunkSeq[u8],
+    // Whole messages, oldest first from `head`.
+    messages: ChunkSeq[Option[VsockMessage]],
+    head: u64,
+    partial: ChunkSeq[u8],
+}
+
+impl SlotBytes {
+    fn clear(inout self) {
+        self.stream.truncate(0);
+        self.messages = ChunkSeq::new[Option[VsockMessage]]();
+        self.head = 0;
+        self.partial.truncate(0);
+    }
+
+    fn finish_message(inout self.{head, messages, partial}, eor: bool) {
+        // Drop the taken entries once they are half the list.
+        if self.head != 0 && self.head >= self.messages.len() -% self.head {
+            let mut live = ChunkSeq::new[Option[VsockMessage]]();
+            loop {
+                match self.take_message() {
+                    Option::Some(next) => live.push(Option::Some(next)),
+                    Option::None => break,
+                }
+            }
+            self.messages = live;
+            self.head = 0;
+        }
+        let data = replace(inout self.partial, ChunkSeq::new[u8]());
+        self.messages.push(Option::Some(VsockMessage { data, eor }));
+    }
+
+    fn take_message(inout self.{head, messages}) -> Option[VsockMessage] {
+        let taken = match self.messages.try_get_mut(self.head) {
+            Option::Some(slot) => replace(inout slot, Option::None),
+            Option::None => return Option::None,
+        };
+        self.head = self.head +% 1;
+        taken
+    }
+}
+
+fn slot_bytes() -> SlotBytes {
+    SlotBytes {
+        stream: ChunkSeq::new[u8](),
+        messages: ChunkSeq::new[Option[VsockMessage]](),
+        head: 0,
+        partial: ChunkSeq::new[u8](),
+    }
+}
+
+fn reach(inout slots: ChunkSeq[SlotBytes], slot: u64) {
+    while slots.len() <= slot {
+        slots.push(slot_bytes());
+    }
+}
+
+pub struct VsockDevice {
+    guest_cid: u64,
+    state: VsockState,
+    slots: ChunkSeq[SlotBytes],
+    // Buffers reused between chains.
+    request: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+}
+
+// A device for the guest at `guest_cid`. CIDs 0, 1, 2 and `u32::MAX` are
+// reserved, and the upper 32 bits are zero.
+pub fn vsock_device(guest_cid: u64) -> Result[VsockDevice, VsockError] {
+    if guest_cid <= VSOCK_HOST_CID || guest_cid >= VSOCK_GUEST_CID_LIMIT {
+        return Result::Err(VsockError::VsockInvalidCid);
+    }
+    let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    response.resize(VSOCK_PACKET_BYTES, 0);
+    Result::Ok(
+        VsockDevice {
+            guest_cid,
+            state: vsock_state_new(guest_cid),
+            slots: ChunkSeq::new[SlotBytes](),
+            request: ChunkSeq::new[u8](),
+            response,
+        },
+    )
+}
+
+fn error_of(code: u8) -> VsockError {
+    if code == VSOCK_E_PORT_IN_USE {
+        VsockError::VsockPortInUse
+    } else if code == VSOCK_E_NO_SUCH_CONNECTION {
+        VsockError::VsockNoSuchConnection
+    } else if code == VSOCK_E_NOT_CONNECTED {
+        VsockError::VsockNotConnected
+    } else if code == VSOCK_E_TOO_MANY_CONNECTIONS {
+        VsockError::VsockTooManyConnections
+    } else if code == VSOCK_E_OUTBOX_FULL {
+        VsockError::VsockOutboxFull
+    } else if code == VSOCK_E_WRONG_TYPE {
+        VsockError::VsockWrongType
+    } else {
+        VsockError::VsockWouldBlock
+    }
+}
+
+fn result_of(code: u8) -> Result[(), VsockError] {
+    if code == VSOCK_E_OK {
+        Result::Ok(())
+    } else {
+        Result::Err(error_of(code))
+    }
+}
+
+pub fn vsock_device_stats(in d: VsockDevice) -> VsockStats {
+    vsock_stats(in d.state)
+}
+
+// A listener for stream sockets (`seqpacket` false) or seqpacket sockets.
+pub fn vsock_device_listen(
+    inout d.{state.listeners}: VsockDevice,
+    host_port: u32,
+    seqpacket: bool,
+) -> Result[(), VsockError] {
+    result_of(vsock_listen(inout d.state, host_port, type_of(seqpacket)))
+}
+
+fn type_of(seqpacket: bool) -> u16 {
+    if seqpacket {
+        VSOCK_TYPE_SEQPACKET
+    } else {
+        VSOCK_TYPE_STREAM
+    }
+}
+
+pub fn vsock_device_connection(in d: VsockDevice, key: VsockConnKey) -> Option[VsockConnState] {
+    let found = vsock_connection_state(in d.state, key.guest_port, key.host_port);
+    if found == VSOCK_CONN_CONNECTING {
+        Option::Some(VsockConnState::VsockConnecting)
+    } else if found == VSOCK_CONN_CONNECTED {
+        Option::Some(VsockConnState::VsockConnected)
+    } else {
+        Option::None
+    }
+}
+
+pub fn vsock_device_connections(in d: VsockDevice) -> ChunkSeq[VsockConnKey] {
+    let keys = vsock_connections(in d.state);
+    let mut found = ChunkSeq::new[VsockConnKey]();
+    for i in 0..keys.len() {
+        let key = keys.try_get(i).unwrap_or(0);
+        found.push(
+            VsockConnKey {
+                guest_port: wrapping_u32(wrapping_shr_u64(key, VSOCK_HALF_SHIFT)),
+                host_port: wrapping_u32(key),
+            },
+        );
+    }
+    found
+}
+
+pub fn vsock_device_outbox(in d: VsockDevice) -> u64 {
+    vsock_outbox_len(in d.state)
+}
+
+// A host-initiated connection to a guest listener on `guest_port`.
+pub fn vsock_device_connect(
+    inout d.{slots, state}: VsockDevice,
+    host_port: u32,
+    guest_port: u32,
+    seqpacket: bool,
+) -> Result[VsockConnKey, VsockError] {
+    let (code, slot) = vsock_connect(inout d.state, host_port, guest_port, type_of(seqpacket));
+    if code != VSOCK_E_OK {
+        return Result::Err(error_of(code));
+    }
+    reach(inout d.slots, slot);
+    match d.slots.try_get_mut(slot) {
+        Option::Some(bytes) => bytes.clear(),
+        Option::None => {},
+    }
+    Result::Ok(VsockConnKey { guest_port, host_port })
+}
+
+// Connection `key`'s slot, if it has type `kind`.
+fn typed_slot(in state: VsockState, key: VsockConnKey, kind: u16) -> Result[u64, VsockError] {
+    let found = vsock_lookup(in state, key.guest_port, key.host_port);
+    if found == VSOCK_NONE {
+        return Result::Err(VsockError::VsockNoSuchConnection);
+    }
+    if wrapping_u16(wrapping_shr_u64(found, VSOCK_HALF_SHIFT)) != kind {
+        return Result::Err(VsockError::VsockWrongType);
+    }
+    Result::Ok(found & VSOCK_HALF_MASK)
+}
+
+// Takes everything the guest sent on stream `key` and returns its credit.
+pub fn vsock_device_recv(
+    inout d.{slots, state}: VsockDevice,
+    key: VsockConnKey,
+) -> Result[ChunkSeq[u8], VsockError] {
+    let slot = match typed_slot(in d.state, key, VSOCK_TYPE_STREAM) {
+        Result::Ok(slot) => slot,
+        Result::Err(error) => return Result::Err(error),
+    };
+    reach(inout d.slots, slot);
+    let data = match d.slots.try_get_mut(slot) {
+        Option::Some(bytes) => replace(inout bytes.stream, ChunkSeq::new[u8]()),
+        Option::None => ChunkSeq::new[u8](),
+    };
+    vsock_forwarded(inout d.state, key.guest_port, key.host_port, slot, data.len(), false);
+    Result::Ok(data)
+}
+
+// The oldest complete message the guest sent on seqpacket `key`, returning
+// its bytes as credit.
+pub fn vsock_device_recv_message(
+    inout d.{slots, state}: VsockDevice,
+    key: VsockConnKey,
+) -> Result[Option[VsockMessage], VsockError] {
+    let slot = match typed_slot(in d.state, key, VSOCK_TYPE_SEQPACKET) {
+        Result::Ok(slot) => slot,
+        Result::Err(error) => return Result::Err(error),
+    };
+    reach(inout d.slots, slot);
+    let taken = match d.slots.try_get_mut(slot) {
+        Option::Some(bytes) => bytes.take_message(),
+        Option::None => Option::None,
+    };
+    match taken {
+        Option::Some(message) => {
+            vsock_forwarded(
+                inout d.state,
+                key.guest_port,
+                key.host_port,
+                slot,
+                message.data.len(),
+                true,
+            );
+            Result::Ok(Option::Some(message))
+        },
+        Option::None => Result::Ok(Option::None),
+    }
+}
+
+// Queues one whole message on seqpacket `key`, or nothing if the guest's
+// credit or the outbox cannot take all of it now.
+pub fn vsock_device_send_message(
+    inout d.{state}: VsockDevice,
+    key: VsockConnKey,
+    in data: Slice[u8],
+    eor: bool,
+) -> Result[(), VsockError] {
+    result_of(vsock_send_message(inout d.state, key.guest_port, key.host_port, in data, eor))
+}
+
+// Sends up to the guest's credit; the number of bytes queued.
+pub fn vsock_device_send(
+    inout d.{state}: VsockDevice,
+    key: VsockConnKey,
+    in data: Slice[u8],
+) -> Result[u64, VsockError] {
+    let sent = vsock_send(inout d.state, key.guest_port, key.host_port, in data);
+    if (sent & VSOCK_ACT_FULL) != 0 {
+        Result::Err(error_of(wrapping_u8(sent)))
+    } else {
+        Result::Ok(sent)
+    }
+}
+
+// Shuts both directions down; the guest answers with a reset.
+pub fn vsock_device_shutdown(
+    inout d.{state}: VsockDevice,
+    key: VsockConnKey,
+) -> Result[(), VsockError] {
+    result_of(vsock_shutdown(inout d.state, key.guest_port, key.host_port))
+}
+
+// After a snapshot restore or fork: drops every connection and waiting packet
+// and tells the guest.
+pub fn vsock_device_transport_reset(
+    inout d.{
+        slots,
+        state.bytes,
+        state.bytes_head,
+        state.conns,
+        state.events,
+        state.free,
+        state.keys,
+        state.r#out,
+        state.out_head,
+        state.slots
+    }: VsockDevice
+) {
+    vsock_transport_reset(inout d.state);
+    d.slots = ChunkSeq::new[SlotBytes]();
+}
+
+// One guest packet; whether the outbox reached its limit.
+fn guest_packet(
+    inout state: VsockState,
+    inout slots: ChunkSeq[SlotBytes],
+    in bytes: Slice[u8],
+) -> bool {
+    let answer = vsock_guest_packet(inout state, in bytes);
+    let full = (answer & VSOCK_ACT_FULL) != 0;
+    let action = answer & VSOCK_ACTION_MASK;
+    if action == VSOCK_ACT_NONE {
+        return full;
+    }
+    let slot = wrapping_shr_u64(answer & (VSOCK_ACT_FULL -% 1), VSOCK_ACTION_SHIFT);
+    let header = VSOCK_HEADER_BYTES;
+    reach(inout slots, slot);
+    match slots.try_get_mut(slot) {
+        Option::Some(kept) => {
+            if action == VSOCK_ACT_STREAM {
+                kept.stream.extend(in bytes[header..bytes.len()]);
+            } else if action == VSOCK_ACT_PARTIAL {
+                kept.partial.extend(in bytes[header..bytes.len()]);
+            } else if action == VSOCK_ACT_MESSAGE || action == VSOCK_ACT_MESSAGE_EOR {
+                kept.partial.extend(in bytes[header..bytes.len()]);
+                kept.finish_message(action == VSOCK_ACT_MESSAGE_EOR);
+            } else {
+                kept.clear();
+            }
+        },
+        Option::None => {},
+    }
+    full
+}
+
+impl VsockDevice {
+    fn transmit(
+        inout self.{request, response, slots, state},
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        if vsock_outbox_len(in self.state) >= VSOCK_OUTBOX_LIMIT {
+            return Result::Ok(());
+        }
+        loop {
+            let chain = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            let readable = chain.readable_len();
+            self.request.resize(readable, 0);
+            let _ = chain.read_readable(0, inout self.request[0..readable]);
+            let full = guest_packet(
+                inout self.state,
+                inout self.slots,
+                in self.request[0..readable],
+            );
+            match io.complete(in table, inout memory, sink chain, in self.response[0..0]) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+            if full {
+                break;
+            }
+        }
+        Result::Ok(())
+    }
+
+    fn receive(
+        inout self.{response, state},
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        if vsock_outbox_len(in self.state) == 0 {
+            return Result::Ok(());
+        }
+        loop {
+            let chain = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            let room = chain.writable_len();
+            if room < VSOCK_HEADER_BYTES || chain.readable_len() != 0 {
+                io.unpop(sink chain);
+                return Result::Err(DeviceFault::DeviceProtocol);
+            }
+            let packet = VSOCK_PACKET_BYTES;
+            let got = vsock_rx_fill(inout self.state, room, inout self.response[0..packet]);
+            let length = got & (VSOCK_ACT_FULL -% 1);
+            match io.complete(in table, inout memory, sink chain, in self.response[0..length]) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+            if (got & VSOCK_ACT_FULL) == 0 {
+                break;
+            }
+        }
+        Result::Ok(())
+    }
+
+    fn events(
+        inout self.{state},
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        event.resize(VSOCK_EVENT_BYTES, 0);
+        while vsock_events(in self.state) > 0 {
+            let chain = match io.pop() {
+                Option::Some(chain) => chain,
+                Option::None => break,
+            };
+            if chain.writable_len() < VSOCK_EVENT_BYTES {
+                io.unpop(sink chain);
+                return Result::Err(DeviceFault::DeviceProtocol);
+            }
+            match io.complete(in table, inout memory, sink chain, in event.as_slice()) {
+                Result::Ok(_) => {},
+                Result::Err(fault) => return Result::Err(fault),
+            }
+            vsock_event_taken(inout self.state);
+        }
+        Result::Ok(())
+    }
+}
+
+impl VirtioDevice for VsockDevice {
+    fn device_type(in self) -> u32 {
+        VIRTIO_ID_VSOCK
+    }
+
+    fn device_features(in self) -> u64 {
+        VSOCK_F_SEQPACKET
+    }
+
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]) {
+        sizes.push(VSOCK_DATA_QUEUE_SIZE);
+        sizes.push(VSOCK_DATA_QUEUE_SIZE);
+        sizes.push(VSOCK_EVENT_QUEUE_SIZE);
+    }
+
+    fn config_len(in self) -> u64 {
+        VSOCK_CONFIG_BYTES
+    }
+
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]) {
+        for i in 0..bytes.len() {
+            let at = offset +% i;
+            if at < VSOCK_CONFIG_BYTES {
+                let shift = wrapping_u32(at *% VSOCK_BITS_PER_BYTE);
+                bytes.try_set(i, wrapping_u8(wrapping_shr_u64(self.guest_cid, shift)));
+            }
+        }
+    }
+
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError] {
+        Result::Err(MmioError::MmioConfigReadOnly)
+    }
+
+    fn activate(inout self, features: u64) {
+        vsock_activate(inout self.state, features);
+    }
+
+    fn reset(inout self) {
+        vsock_reset(inout self.state);
+        self.slots = ChunkSeq::new[SlotBytes]();
+    }
+
+    fn take_config_change(inout self) -> bool {
+        false
+    }
+
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        if queue == VSOCK_TX_QUEUE {
+            self.transmit(inout io, in table, inout memory)
+        } else if queue == VSOCK_RX_QUEUE {
+            self.receive(inout io, in table, inout memory)
+        } else if queue == VSOCK_EVENT_QUEUE {
+            self.events(inout io, in table, inout memory)
+        } else {
+            Result::Err(DeviceFault::DeviceProtocol)
+        }
+    }
+}

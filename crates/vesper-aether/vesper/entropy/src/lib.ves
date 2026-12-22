@@ -1,21 +1,11 @@
-// The wire order is a presence byte then the source bytes, first the
-// hardware generator and then the OS. Use both whenever both succeeded.
+// Gathers clone entropy on x86_64: RDRAND and the operating system's
+// generator, mixed by `@vesper/aether-entropy-mix`. Where there is no
+// `/dev/urandom` (Windows) the hardware source stands alone.
+use @vesper/aether-entropy-mix::{SOURCE_BYTES, clear, mix_sources, operating_system};
 use @vesper/aether-rng::rng_word;
-use @vesper-std/fs::{IoError, close_reader, open_reader, read_chunk};
-use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
 
-const CONTEXT: Str = "vesper.aether.clone-entropy/1";
-const OS_RANDOM: Str = "/dev/urandom";
-const SOURCE_BYTES: u64 = 32;
-const SOURCE_COUNT: u64 = 2;
 const WORD_BYTES: u64 = 8;
 const BITS_PER_BYTE: u32 = 8;
-
-fn clear(inout bytes: ChunkSeq[u8]) {
-    let length = bytes.len();
-    let _ = bytes.try_fill(0, length, 0);
-    bytes.truncate(0);
-}
 
 fn hardware(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdCpu]] {
     for _ in 0..(SOURCE_BYTES / WORD_BYTES) {
@@ -31,53 +21,10 @@ fn hardware(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdCpu]] {
     true
 }
 
-fn operating_system(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        let mut reader = open_reader(in OS_RANDOM.as_bytes());
-        let n = read_chunk(inout reader, inout bytes, SOURCE_BYTES);
-        close_reader(sink reader);
-        n == SOURCE_BYTES
-    } with {
-        return ok => ok,
-        raise(_error, _) => false,
-    }
-}
-
-fn presence(length: u64) -> Option[u8] {
-    if length == 0 {
-        Option::Some(0)
-    } else if length == SOURCE_BYTES {
-        Option::Some(1)
-    } else {
-        Option::None
-    }
-}
-
 // An absent source is an empty slice. Refuse partial inputs or a short
 // destination without changing any caller-owned bytes.
 pub fn mix_entropy(in hw: Slice[u8], in os: Slice[u8], inout output: Slice[u8]) -> bool {
-    let have_hw = match presence(hw.len()) {
-        Option::Some(tag) => tag,
-        Option::None => return false,
-    };
-    let have_os = match presence(os.len()) {
-        Option::Some(tag) => tag,
-        Option::None => return false,
-    };
-    if output.len() != SOURCE_BYTES || (have_hw == 0 && have_os == 0) {
-        return false;
-    }
-    let mut material = ChunkSeq::with_capacity[u8](SOURCE_COUNT *% (SOURCE_BYTES +% 1));
-    material.push(have_hw);
-    material.extend(in hw);
-    material.push(have_os);
-    material.extend(in os);
-    let digest = blake3_derive_key(in CONTEXT, in material.as_slice());
-    clear(inout material);
-    digest_bytes(digest, inout material);
-    let ok = output.try_copy_from(0, in material.as_slice());
-    clear(inout material);
-    ok
+    mix_sources(in hw, in os, inout output)
 }
 
 pub fn gather_entropy(inout output: Slice[u8]) -> Option[(bool, bool)]

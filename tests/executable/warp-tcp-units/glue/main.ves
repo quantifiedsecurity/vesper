@@ -1,0 +1,611 @@
+// Unit tests of the sequence arithmetic, the RTT estimator, the congestion controller and the wire
+// format, with checksums and parsing checked against hand-built packets whose checksums an
+// independent RFC 1071 implementation computed (the packets of
+// crates/vesper-warp-tcp/fixtures/tcp_fixtures.pcap).
+
+const SCRATCH_LEN: u64 = 512;
+const FIXTURES: u64 = 8;
+const CHECKSUM_HIGH: u64 = 16;
+const CHECKSUM_LOW: u64 = 17;
+const FLIPPED_BIT: u8 = 16;
+const WHOLE_SUM: u16 = 65535;
+const FUZZ_SEED: u64 = 77;
+const FUZZ_ITERATIONS: u64 = 200000;
+const FUZZ_PAYLOAD: u64 = 33;
+
+fn u32_max() -> u32 { 4294967295 }
+
+fn wraparound_ordering() -> bool {
+    let a = u32_max() -% 5;
+    let b = sn_add(a, 10);
+    b == 4
+        && sn_lt(a, b)
+        && sn_gt(b, a)
+        && sn_le(a, a)
+        && sn_ge(a, a)
+        && sn_diff(b, a) == 10
+        && sn_diff(a, b) == -10
+        && sn_in_window(0, a, b)
+        && !sn_in_window(b, a, b)
+}
+
+fn absolute_is(isn: u32, reference: u64, s: u32, expected: u64) -> bool {
+    match seqmap_abs(isn, reference, s) {
+        Option::Some(v) => v == expected,
+        Option::None => false,
+    }
+}
+
+fn lift_absolute_positions() -> bool {
+    let isn = u32_max() -% 1;
+    let far: u64 = 21474836480;
+    let below = match seqmap_abs(isn, 0, u32_max() -% 3) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    seqmap_seq(isn, 0) == isn
+        && seqmap_seq(isn, 3) == 1
+        && absolute_is(isn, 0, 1, 3)
+        && absolute_is(isn, far, seqmap_seq(isn, far +% 7), far +% 7)
+        && absolute_is(isn, far, seqmap_seq(isn, far -% 7), far -% 7)
+        && below
+}
+
+fn rfc6298_formulas_and_backoff() -> bool {
+    let mut e = rtt_new(
+        RtoConfig { initial_ns: 1000, min_ns: 10, max_ns: 100000, granularity_ns: 1 },
+    );
+    if rtt_rto_ns(e) != 1000 {
+        return false;
+    }
+    rtt_sample(inout e, 800);
+    if e.srtt_ns != 800 || e.rttvar_ns != 400 || rtt_rto_ns(e) != 2400 {
+        return false;
+    }
+    rtt_sample(inout e, 400);
+    // RTTVAR = 300 + 100 = 400, SRTT = 700 + 50 = 750.
+    if e.srtt_ns != 750 || e.rttvar_ns != 400 || rtt_rto_ns(e) != 2350 {
+        return false;
+    }
+    rtt_backoff(inout e);
+    if rtt_rto_ns(e) != 4700 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < 40 {
+        rtt_backoff(inout e);
+        i = i +% 1;
+    }
+    if rtt_rto_ns(e) != 100000 {
+        return false;
+    }
+    rtt_sample(inout e, 750);
+    e.min_ns == 400 && rtt_rto_ns(e) < 100000
+}
+
+fn acked(sent_ns: u64, bytes: u32) -> CongestionEvent {
+    CongestionEvent::Acked { packet: AckedPacket { pn: 0, sent_ns, bytes }, bytes_in_flight: 0 }
+}
+
+fn lost(sent_ns: u64) -> CongestionEvent {
+    CongestionEvent::Lost {
+        packet: LostPacket { pn: 0, sent_ns, bytes: 1000 },
+        bytes_in_flight: 3000,
+    }
+}
+
+fn slow_start_then_one_reduction_per_episode() -> bool {
+    let mut cc = newreno_new(1000, 2);
+    newreno_on_event(inout cc, acked(1, 1000), 2);
+    if cc.cwnd != 3000 {
+        return false;
+    }
+    newreno_on_event(inout cc, lost(5), 10);
+    if cc.cwnd != 2000 {
+        return false;
+    }
+    // The same episode.
+    newreno_on_event(inout cc, lost(6), 11);
+    if cc.cwnd != 2000 {
+        return false;
+    }
+    // Sent before recovery: no growth.
+    newreno_on_event(inout cc, acked(9, 1000), 12);
+    if cc.cwnd != 2000 {
+        return false;
+    }
+    // Congestion avoidance.
+    newreno_on_event(inout cc, acked(20, 2000), 30);
+    if cc.cwnd != 3000 {
+        return false;
+    }
+    newreno_on_event(inout cc, CongestionEvent::PersistentCongestion, 40);
+    cc.cwnd == 1000 && cc.ssthresh == 2000 && newreno_schedule_edt(cc, 100, 77) == 77
+}
+
+// RFC 1071 §3: the bytes 00 01 f2 03 f4 f5 f6 f7 sum to ddf2.
+fn rfc1071_numeric_example() -> bool {
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](8);
+    unhex_into(inout b, in "0001f203f4f5f6f7".as_bytes());
+    let folded = fold(sum_bytes(0, in b[0..8]));
+    folded == 56818 && (folded ^ WHOLE_SUM) == 8717
+}
+
+fn same_blk(a: Blk, b: Blk) -> bool {
+    a.left == b.left && a.right == b.right
+}
+
+fn same_timestamps(a: Option[Timestamps], b: Option[Timestamps]) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => x.val == y.val && x.ecr == y.ecr,
+            Option::None => false,
+        },
+        Option::None => match b {
+            Option::Some(_) => false,
+            Option::None => true,
+        },
+    }
+}
+
+fn mss_or_zero(o: Opts) -> u16 {
+    o.mss.unwrap_or(0)
+}
+
+fn shift_or_none(o: Opts) -> u8 {
+    o.window_scale.unwrap_or(255)
+}
+
+fn same_options(a: Opts, b: Opts) -> bool {
+    mss_or_zero(a) == mss_or_zero(b)
+        && shift_or_none(a) == shift_or_none(b)
+        && a.sack_permitted == b.sack_permitted
+        && same_timestamps(a.timestamps, b.timestamps)
+        && a.sack_len == b.sack_len
+        && same_blk(a.b0, b.b0)
+        && same_blk(a.b1, b.b1)
+        && same_blk(a.b2, b.b2)
+        && same_blk(a.b3, b.b3)
+}
+
+fn parsed_options_are(in bytes: Slice[u8], expected: Opts) -> bool {
+    match opts_parse(in bytes) {
+        Result::Ok(o) => same_options(o, expected),
+        Result::Err(_) => false,
+    }
+}
+
+// Writes `o` and parses the bytes back; the encoded length must be `length`.
+fn roundtrip(o: Opts, length: u64) -> bool {
+    let mut buf = zeroed(40);
+    match opts_write(o, inout buf[0..40]) {
+        Result::Ok(n) => n == length && parsed_options_are(in buf[0..n], o),
+        Result::Err(_) => false,
+    }
+}
+
+fn options_roundtrip() -> bool {
+    let mut o = opts_default();
+    o.mss = Option::Some(1460);
+    o.window_scale = Option::Some(7);
+    o.sack_permitted = true;
+    o.timestamps = Option::Some(Timestamps { val: 1, ecr: 2 });
+    if !roundtrip(o, 24) {
+        return false;
+    }
+    let mut s = opts_default();
+    s.timestamps = Option::Some(Timestamps { val: 9, ecr: 8 });
+    s.sack_len = 3;
+    s.b0 = Blk { left: 0, right: 5 };
+    s.b1 = Blk { left: 10, right: 15 };
+    s.b2 = Blk { left: 20, right: 25 };
+    roundtrip(s, 40)
+}
+
+fn refused_as_malformed(in text: Slice[u8]) -> bool {
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](40);
+    unhex_into(inout b, in text);
+    let n = b.len();
+    match opts_parse(in b[0..n]) {
+        Result::Err(WireError::MalformedOption { kind }) => true,
+        Result::Err(_) => false,
+        Result::Ok(_) => false,
+    }
+}
+
+fn malformed_options_are_errors() -> bool {
+    if !(refused_as_malformed(in "02".as_bytes())
+        && refused_as_malformed(in "020300".as_bytes())
+        && refused_as_malformed(in "020400".as_bytes())
+        && refused_as_malformed(in "0302".as_bytes())
+        && refused_as_malformed(in "050900000000000000".as_bytes())
+        && refused_as_malformed(in "0502".as_bytes())
+        && refused_as_malformed(in "080900000000000000".as_bytes())
+        && refused_as_malformed(in "6300".as_bytes())
+        && refused_as_malformed(in "6301".as_bytes())
+        && refused_as_malformed(in "04020402".as_bytes()))
+    {
+        return false;
+    }
+    // Unknown options are skipped; EOL ends the list.
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](8);
+    unhex_into(inout b, in "63040102004d4d".as_bytes());
+    parsed_options_are(in b[0..7], opts_default())
+}
+
+// ---- the packets
+
+fn packet_hex(k: u64) -> Str {
+    if k == 0 {
+        "9c4000500102030400000000a002faf0afaa0000020405b40402080a000010920000000001030307"
+    } else if k == 1 {
+        "00509c40a0b0c0d001020305a012fe884a800000020405b40402080a000010920000000001030307"
+    } else if k == 2 {
+        "9c40005001020305a0b0c0d1801801f6659000000101080a0000109300001092474554202f20485454502f312e310d0a0d0a21"
+    } else if k == 3 {
+        "00509c40a0b0c0d101020318801101fd652900000101080a0000109a00001093"
+    } else if k == 4 {
+        "9c40005001020318a0b0c0d1503001f6b9580005fff4fffd06"
+    } else if k == 5 {
+        "9c400050fffffffe000000005004000027150000"
+    } else if k == 6 {
+        "c35001bb1000000020000000a0100400bb2c00000101051210000100100002001000030010000400"
+    } else {
+        "01bbc350200000001000010050180800960c0000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe"
+    }
+}
+
+fn v6_low(last: u64) -> Ips {
+    let prefix: u64 = 2306139568115548160;
+    let one: u64 = 1;
+    let two: u64 = 2;
+    if last == 1 {
+        Ips::V6 { s0: prefix, s1: one, d0: prefix, d1: two }
+    } else {
+        Ips::V6 { s0: prefix, s1: two, d0: prefix, d1: one }
+    }
+}
+
+fn packet_ips(k: u64) -> Ips {
+    let client = addr(192, 0, 2, 1);
+    let server = addr(198, 51, 100, 7);
+    if k == 6 {
+        v6_low(1)
+    } else if k == 7 {
+        v6_low(2)
+    } else if k == 1 || k == 3 {
+        Ips::V4 { src: server, dst: client }
+    } else {
+        Ips::V4 { src: client, dst: server }
+    }
+}
+
+// The same source with another destination.
+fn other_destination(ips: Ips) -> Ips {
+    let ones: u64 = 72340172838076673;
+    match ips {
+        Ips::V4 { src, dst } => Ips::V4 { src, dst: addr(1, 1, 1, 1) },
+        Ips::V6 { s0, s1, d0, d1 } => Ips::V6 { s0, s1, d0: ones, d1: ones },
+    }
+}
+
+fn packet(k: u64) -> ChunkSeq[u8] {
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](SCRATCH_LEN);
+    unhex_into(inout b, in packet_hex(k).as_bytes());
+    b
+}
+
+fn verifies(ips: Ips, in bytes: Slice[u8]) -> bool {
+    match verify_checksum(ips, in bytes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn stored_checksum(in bytes: Slice[u8]) -> u16 {
+    widen_u16(byte_at(in bytes, CHECKSUM_HIGH)) << 8 | widen_u16(byte_at(in bytes, CHECKSUM_LOW))
+}
+
+fn fixture_checksums_verify_and_recompute() -> bool {
+    let mut k: u64 = 0;
+    while k < FIXTURES {
+        let mut p = packet(k);
+        let n = p.len();
+        let ips = packet_ips(k);
+        if !verifies(ips, in p[0..n]) {
+            return false;
+        }
+        match compute_checksum(ips, in p[0..n]) {
+            Result::Ok(sum) => if sum != stored_checksum(in p[0..n]) {
+                return false;
+            },
+            Result::Err(_) => {
+                return false;
+            },
+        }
+        // The addresses are summed symmetrically; another destination is detected.
+        if !verifies(ips_reversed(ips), in p[0..n])
+            || verifies(other_destination(ips), in p[0..n])
+        {
+            return false;
+        }
+        // A flipped bit is detected.
+        let last = n -% 1;
+        let flipped = byte_at(in p[0..n], last) ^ FLIPPED_BIT;
+        p.try_set(last, flipped);
+        if verifies(ips, in p[0..n]) {
+            return false;
+        }
+        k = k +% 1;
+    }
+    true
+}
+
+fn fixture_known_checksum_values() -> bool {
+    let a = packet(0);
+    let b = packet(1);
+    stored_checksum(in a[0..a.len()]) == 44970 && stored_checksum(in b[0..b.len()]) == 19072
+}
+
+fn parse_packet(k: u64) -> Option[Parsed] {
+    let p = packet(k);
+    match segment_parse(in p[0..p.len()]) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn syn_fields() -> bool {
+    match parse_packet(0) {
+        Option::Some(s) => {
+            let stamps = Option::Some(Timestamps { val: 4242, ecr: 0 });
+            s.src_port == 40000
+                && s.dst_port == 80
+                && s.seq == 16909060
+                && s.flags == syn_bit()
+                && s.window == 64240
+                && mss_or_zero(s.options) == 1460
+                && shift_or_none(s.options) == 7
+                && s.options.sack_permitted
+                && same_timestamps(s.options.timestamps, stamps)
+        },
+        Option::None => false,
+    }
+}
+
+fn data_fields() -> bool {
+    let p = packet(2);
+    let n = p.len();
+    match parse_packet(2) {
+        Option::Some(s) => {
+            let length = n -% s.header_len;
+            // An odd length exercises the checksum padding.
+            same_bytes(in p[s.header_len..n], in "GET / HTTP/1.1\r\n\r\n!".as_bytes())
+                && remainder(length, 2) == 1
+                && has(s.flags, psh_bit())
+                && has(s.flags, ack_bit())
+        },
+        Option::None => false,
+    }
+}
+
+fn control_fields() -> bool {
+    let fin_length = match parse_packet(3) {
+        Option::Some(s) => segment_seq_len(s.flags, 0),
+        Option::None => 0,
+    };
+    let urgent = match parse_packet(4) {
+        Option::Some(s) => s.urgent,
+        Option::None => 0,
+    };
+    let reset = match parse_packet(5) {
+        Option::Some(s) => s.flags == rst_bit() && s.seq == u32_max() -% 1,
+        Option::None => false,
+    };
+    fin_length == 1 && urgent == 5 && reset
+}
+
+fn sack_and_v6_fields() -> bool {
+    let sack = match parse_packet(6) {
+        Option::Some(s) =>
+            s.options.sack_len == 2
+                && same_blk(s.options.b0, Blk { left: 268435712, right: 268435968 })
+                && same_blk(s.options.b1, Blk { left: 268436224, right: 268436480 }),
+        Option::None => false,
+    };
+    let v6 = packet(7);
+    let v6_payload = match parse_packet(7) {
+        Option::Some(s) => v6.len() -% s.header_len,
+        Option::None => 0,
+    };
+    sack && v6_payload == 255
+}
+
+// Packets whose options use the library's own layout are written back byte for byte.
+fn reserializes(k: u64) -> bool {
+    let p = packet(k);
+    let n = p.len();
+    let s = match parse_packet(k) {
+        Option::Some(s) => s,
+        Option::None => {
+            return false;
+        },
+    };
+    let mut o = zeroed(n);
+    let h = Hdr {
+        src_port: s.src_port,
+        dst_port: s.dst_port,
+        seq: s.seq,
+        ack: s.ack,
+        flags: s.flags,
+        window: s.window,
+        urgent: s.urgent,
+    };
+    match write_header(inout o[0..n], h, s.options) {
+        Result::Ok(length) => if length != s.header_len {
+            return false;
+        },
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    copy_bytes(inout o[s.header_len..n], in p[s.header_len..n]);
+    match fill_checksum(packet_ips(k), inout o[0..n]) {
+        Result::Ok(_) => same_bytes(in o[0..n], in p[0..n]),
+        Result::Err(_) => false,
+    }
+}
+
+fn fixtures_reserialize_byte_for_byte() -> bool {
+    reserializes(2) && reserializes(3) && reserializes(5) && reserializes(6) && reserializes(7)
+}
+
+// ---- hostile input
+
+fn every_truncation_is_a_typed_error_or_valid_parse() -> bool {
+    let ips = Ips::V4 { src: addr(1, 2, 3, 4), dst: addr(5, 6, 7, 8) };
+    let mut o = opts_default();
+    o.timestamps = Option::Some(Timestamps { val: 5, ecr: 6 });
+    o.sack_len = 2;
+    o.b0 = Blk { left: 10, right: 20 };
+    o.b1 = Blk { left: 30, right: 40 };
+    let h = Hdr {
+        src_port: 40000,
+        dst_port: 80,
+        seq: 1,
+        ack: 2,
+        flags: ack_bit(),
+        window: 9,
+        urgent: 0,
+    };
+    let mut full = zeroed(SCRATCH_LEN);
+    let length = match write_header(inout full[0..SCRATCH_LEN], h, o) {
+        Result::Ok(hl) => hl +% FUZZ_PAYLOAD,
+        Result::Err(_) => {
+            return false;
+        },
+    };
+    match fill_checksum(ips, inout full[0..length]) {
+        Result::Ok(_) => (),
+        Result::Err(_) => {
+            return false;
+        },
+    }
+    let mut n: u64 = 0;
+    while n <= length {
+        let mut t = zeroed(SCRATCH_LEN);
+        copy_bytes(inout t[0..n], in full[0..n]);
+        let first = segment_parse(in t[0..n]);
+        let checked = verify_checksum(ips, in t[0..n]);
+        if n >= 20 {
+            match fill_checksum(ips, inout t[0..n]) {
+                Result::Ok(_) => (),
+                Result::Err(_) => {
+                    return false;
+                },
+            }
+            match segment_parse(in t[0..n]) {
+                Result::Ok(s) => if s.header_len > n {
+                    return false;
+                },
+                Result::Err(_) => if n >= 64 {
+                    return false;
+                },
+            }
+        } else {
+            match segment_parse(in t[0..n]) {
+                Result::Ok(_) => {
+                    return false;
+                },
+                Result::Err(_) => (),
+            }
+        }
+        // The option list truncated at every byte.
+        let available = length -% 20;
+        let mut cut = if n < available { n } else { available };
+        cut = if cut < 40 { cut } else { 40 };
+        let parsed = opts_parse(in full[20..20 +% cut]);
+        n = n +% 1;
+    }
+    true
+}
+
+fn option_byte(inout rng: Rng) -> u8 {
+    // Biased towards the known kinds and small lengths.
+    let choice = rng_below(inout rng, 4);
+    if choice == 0 {
+        let pick = rng_below(inout rng, 7);
+        if pick < 6 { wrapping_u8(pick) } else { 8 }
+    } else if choice == 1 {
+        wrapping_u8(rng_below(inout rng, 12))
+    } else {
+        wrapping_u8(rng_next(inout rng))
+    }
+}
+
+fn random_option_bytes_never_fault() -> bool {
+    let mut rng = rng_new(FUZZ_SEED);
+    let mut buf = zeroed(40);
+    let mut r#out = zeroed(40);
+    let mut accepted: u64 = 0;
+    let mut i: u64 = 0;
+    while i < FUZZ_ITERATIONS {
+        let n = rng_below(inout rng, 41);
+        let mut k: u64 = 0;
+        while k < n {
+            let b = option_byte(inout rng);
+            buf.try_set(k, b);
+            k = k +% 1;
+        }
+        match opts_parse(in buf[0..n]) {
+            Result::Ok(o) => {
+                if o.sack_len > 4 {
+                    return false;
+                }
+                let written = opts_write(o, inout r#out[0..40]);
+                accepted = accepted +% 1;
+            },
+            Result::Err(_) => (),
+        }
+        i = i +% 1;
+    }
+    accepted > 0 && accepted < FUZZ_ITERATIONS
+}
+
+pub fn main() -> u64 {
+    if !wraparound_ordering() {
+        1
+    } else if !lift_absolute_positions() {
+        2
+    } else if !rfc6298_formulas_and_backoff() {
+        3
+    } else if !slow_start_then_one_reduction_per_episode() {
+        4
+    } else if !rfc1071_numeric_example() {
+        5
+    } else if !options_roundtrip() {
+        6
+    } else if !malformed_options_are_errors() {
+        7
+    } else if !fixture_checksums_verify_and_recompute() {
+        8
+    } else if !fixture_known_checksum_values() {
+        9
+    } else if !syn_fields() {
+        10
+    } else if !data_fields() {
+        11
+    } else if !control_fields() {
+        12
+    } else if !sack_and_v6_fields() {
+        13
+    } else if !fixtures_reserialize_byte_for_byte() {
+        14
+    } else if !every_truncation_is_a_typed_error_or_valid_parse() {
+        15
+    } else if !random_option_bytes_never_fault() {
+        16
+    } else {
+        0
+    }
+}

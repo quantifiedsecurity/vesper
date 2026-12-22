@@ -19,7 +19,7 @@ pub(crate) enum VmGenIdFault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForkFault {
     EmptyImage,
-    Budget,
+    ForkBudget,
     InvalidLayout,
     TicketMismatch,
     AlreadyReseeded,
@@ -29,7 +29,7 @@ impl From<ForkFault> for crate::fork::ForkError {
     fn from(error: ForkFault) -> Self {
         match error {
             ForkFault::EmptyImage => Self::EmptyImage,
-            ForkFault::Budget => Self::Budget,
+            ForkFault::ForkBudget => Self::Budget,
             ForkFault::InvalidLayout => Self::InvalidLayout,
             ForkFault::TicketMismatch => Self::TicketMismatch,
             ForkFault::AlreadyReseeded => Self::AlreadyReseeded,
@@ -245,7 +245,7 @@ impl From<HotFault> for crate::hotset::HotSetError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFault {
     Limit,
-    Overflow,
+    RingOverflow,
     Full,
     NotAvailable,
     IncompleteChain,
@@ -260,7 +260,7 @@ impl From<PackedFault> for crate::virtio::QueueError {
         use crate::virtio::QueueError as Q;
         match e {
             PackedFault::Limit => Q::Limit,
-            PackedFault::Overflow => Q::Overflow,
+            PackedFault::RingOverflow => Q::Overflow,
             PackedFault::Full => Q::Full,
             PackedFault::NotAvailable => Q::NotAvailable,
             PackedFault::IncompleteChain => Q::IncompleteChain,
@@ -276,7 +276,7 @@ impl From<PackedFault> for crate::virtio::QueueError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VqFault {
     Limit,
-    Overflow,
+    RingOverflow,
     Full,
     IncompleteChain,
     UnsupportedFlags,
@@ -300,7 +300,7 @@ impl From<VqFault> for crate::virtio::QueueError {
         use crate::virtio::QueueError as Q;
         match e {
             VqFault::Limit => Q::Limit,
-            VqFault::Overflow => Q::Overflow,
+            VqFault::RingOverflow => Q::Overflow,
             VqFault::Full => Q::Full,
             VqFault::IncompleteChain => Q::IncompleteChain,
             VqFault::UnsupportedFlags => Q::UnsupportedFlags,
@@ -355,10 +355,10 @@ impl From<SeccompFault> for crate::seccomp::SeccompError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemFault {
     NoRegions,
-    TooManyRegions,
+    MemTooManyRegions,
     EmptyRegion,
-    Unaligned,
-    Overflow,
+    MemUnaligned,
+    MemOverflow,
     Overlap,
     TooLarge,
     OutOfBounds { gpa: u64, len: u64 },
@@ -369,10 +369,10 @@ impl From<MemFault> for crate::guest_mem::MemError {
         use crate::guest_mem::MemError as M;
         match e {
             MemFault::NoRegions => M::NoRegions,
-            MemFault::TooManyRegions => M::TooManyRegions,
+            MemFault::MemTooManyRegions => M::TooManyRegions,
             MemFault::EmptyRegion => M::EmptyRegion,
-            MemFault::Unaligned => M::Unaligned,
-            MemFault::Overflow => M::Overflow,
+            MemFault::MemUnaligned => M::Unaligned,
+            MemFault::MemOverflow => M::Overflow,
             MemFault::Overlap => M::Overlap,
             MemFault::TooLarge => M::TooLarge,
             MemFault::OutOfBounds { gpa, len } => M::OutOfBounds { gpa, len },
