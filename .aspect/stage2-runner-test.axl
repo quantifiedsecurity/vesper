@@ -34,8 +34,12 @@ _HANG_SECONDS = "60"
 _NO_TIMEOUT_OS = "macos"
 # The command lines and their outcomes, which
 # `scripts/windows/test-stage2-runner.ps1` runs too. A case passes with its exit
-# status and every `stderr` text, or with `or_stderr` in standard error.
+# status and every `stderr` text, or with `or_stderr` in standard error. With
+# `linux_returns_kib`, the last sample's resident memory is that far under the
+# peak; only Linux measures it.
 _CASES = "cases.json"
+_SAMPLE_MARKER = " rss_kib "
+_PEAK_MARKER = " peak_rss_kib "
 
 _CORPUS = ["fibonacci.ves", "counter.ves", "closures.ves", "fail.ves"]
 # The fewest corpus programs that must build. The rest may decline, and then
@@ -67,6 +71,20 @@ def _run(ctx: TaskContext, program: str, args: list[str], cwd: str, libraries: s
     child = command(ctx, line[0], line[1:], cwd, _library_environment(ctx, libraries))
     return child.stdout("piped").stderr("piped").spawn().wait_with_output()
 
+def _number_after(line: str, marker: str) -> int:
+    return int(line.partition(marker)[2].split()[0])
+
+def _returned_kib(standard_error: str) -> int:
+    """How far the last sample's resident memory is under the peak."""
+    peak = 0
+    last = 0
+    for line in standard_error.split("\n"):
+        if _PEAK_MARKER in line:
+            peak = _number_after(line, _PEAK_MARKER)
+        elif _SAMPLE_MARKER in line:
+            last = _number_after(line, _SAMPLE_MARKER)
+    return peak - last
+
 def _check_cases(ctx: TaskContext, program: str, fixtures: str, libraries: str) -> None:
     for case in json.decode(ctx.std.fs.read_to_string(fixtures + "/" + _CASES)):
         result = _run(ctx, program, case["args"], fixtures, libraries)
@@ -75,6 +93,10 @@ def _check_cases(ctx: TaskContext, program: str, fixtures: str, libraries: str) 
         if not passed and not (other and other in result.stderr):
             ctx.std.io.stderr.write(result.stderr)
             _fail(ctx, "%s: exit %d" % (case["what"], exit_code(result.status)))
+        wanted = case.get("linux_returns_kib")
+        if wanted and ctx.std.env.os() == "linux" and _returned_kib(result.stderr) < wanted:
+            ctx.std.io.stderr.write(result.stderr)
+            _fail(ctx, "%s: %d KiB came back" % (case["what"], _returned_kib(result.stderr)))
 
 def _outcome(ctx: TaskContext, directory: str) -> str:
     """The module written into `directory`, as its hash, or the text of the decline."""

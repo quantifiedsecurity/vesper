@@ -3,9 +3,7 @@
 A native host that runs a Stage 2 core module on shared memories and WASI
 threads. It is a Vesper program over the Wasmtime C API (`@vesper/wasmtime`),
 and its system calls are in `@vesper/stage2-os`, for Linux x86-64, macOS on
-AArch64 and Windows x86-64. On macOS and Windows the Rust crate
-`crates/vesper-stage2-runner` also provides the host, built with
-`cargo build --locked --release -p vesper-stage2-runner`.
+AArch64 and Windows x86-64.
 
 ## How Stage 2 runs as a core module
 
@@ -33,8 +31,10 @@ aspect acceptance test-stage2-runner --seed
 ```
 
 `build-runner` writes `target/stage2-runner/vesper-stage2-runner` with the
-pinned `libwasmtime.so` in `target/stage2-runner/lib`; run it with that
-directory on `LD_LIBRARY_PATH`. `test-stage2-runner` builds the runner and
+pinned Wasmtime library in `target/stage2-runner/lib`; run it with that
+directory on `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS). On Windows,
+build the package with `vesper build` against the import library of the C API
+release that `scripts/windows/wasmtime-c-api.ps1` pins. `test-stage2-runner` builds the runner and
 runs it on the modules under `tests/wasmtime/stage2-runner`. With `--seed` it
 also runs the seed both ways, as a component under the Wasmtime CLI and as a
 core module here, on corpus programs and on `@vesper/stage2` itself, and
