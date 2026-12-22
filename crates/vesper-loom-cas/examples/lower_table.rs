@@ -104,9 +104,9 @@ fn array(name: &str, items: &[u64]) -> String {
     }
     let mut output = head;
     let mut column = WIDTH;
-    for (i, item) in items.iter().enumerate() {
-        let comma = i + 1 < items.len();
-        let width = item.len() + usize::from(comma);
+    // A list broken into rows ends every item, the last one too, with a comma.
+    for item in &items {
+        let width = item.len() + 1;
         if column + 1 + width > WIDTH {
             output.push('\n');
             output.push_str(INDENT);
@@ -116,9 +116,7 @@ fn array(name: &str, items: &[u64]) -> String {
             column += 1;
         }
         output.push_str(item);
-        if comma {
-            output.push(',');
-        }
+        output.push(',');
         column += width;
     }
     output.push_str("\n];\n");

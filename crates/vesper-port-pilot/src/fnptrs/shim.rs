@@ -1,4 +1,4 @@
-//! The crate-provided side of the `.vsys` import in `vesper/fnptrs.ves`
+//! The crate-provided side of the `.vsys` import in `vesper/fnptrs/src/lib.ves`
 //! (`sys library Ops`): a lookup that hands the Vesper library C function
 //! pointers by name, as `dlsym` would.
 

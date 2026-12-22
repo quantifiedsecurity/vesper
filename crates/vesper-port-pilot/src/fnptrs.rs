@@ -1,4 +1,4 @@
-//! The pilot's callback-handle library (`vesper/fnptrs.ves`, #1502),
+//! The pilot's callback-handle library (`vesper/fnptrs/src/lib.ves`, #1502),
 //! Vesper build only: a copy struct holding `.vsys` callback handles (C
 //! function pointers the library looked up through [`shim`]) crosses the
 //! export ABI as opaque [`vesper_port_abi::FnPtr`] words, and Rust hands

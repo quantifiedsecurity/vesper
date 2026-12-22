@@ -55,7 +55,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "kit",
-        Source::Path("vesper/kit.ves"),
+        Source::Path("vesper/kit"),
         Some("crate::kit"),
         "port/kit.rs",
     ),
@@ -90,7 +90,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "fnptrs",
-        Source::Path("vesper/fnptrs.ves"),
+        Source::Path("vesper/fnptrs"),
         None,
         "port/fnptrs.rs",
     ),

@@ -1,4 +1,4 @@
-//! API tests of the pilot's export ABI v2 library (`vesper/kit.ves`, #898).
+//! API tests of the pilot's export ABI v2 library (`vesper/kit/src/lib.ves`, #898).
 //! They use only the public API, so they run unchanged against the Rust
 //! build and, with `--features vesper-port`, against the Vesper build. Each
 //! exported form has its own test, which the divergent build must fail.

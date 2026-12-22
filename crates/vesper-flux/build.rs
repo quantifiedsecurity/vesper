@@ -38,7 +38,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // union: the second set's weights are dropped.
     (
         "union",
-        "            acc = acc_add(acc, cell(in b, wrapping_add(bj, width)));\n",
+        "            acc = acc_add(acc, cell(in b, bj +% width));\n",
         "            acc = acc_add(acc, 0);\n",
     ),
     // filter: `AtLeast` becomes strictly greater.
@@ -106,7 +106,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // right column.
     (
         "circuit",
-        "                width,\n                wrapping_add(ka, 1),\n",
-        "                width,\n                wrapping_add(kb, 1),\n",
+        "                width,\n                ka +% 1,\n",
+        "                width,\n                kb +% 1,\n",
     ),
 ];

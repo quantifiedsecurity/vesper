@@ -798,6 +798,16 @@ LOOM_CRATES = {
             directory = "vesper/math",
         ),
     ],
+    "crates/vesper-port-pilot": [
+        struct(
+            name = "fnptrs_package",
+            directory = "vesper/fnptrs",
+        ),
+        struct(
+            name = "kit_package",
+            directory = "vesper/kit",
+        ),
+    ],
     "crates/vesper-pulse-rt": [
         struct(
             name = "port_package",

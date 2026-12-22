@@ -29,8 +29,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // arithmetic.rs: the full-width residue runs backwards.
     (
         "arithmetic",
-        "return wrapping_sub(end, start);",
-        "return wrapping_sub(start, end);",
+        "return (end -% start);",
+        "return (start -% end);",
     ),
     // paired_difference.rs: a fractional difference reports out of range.
     (

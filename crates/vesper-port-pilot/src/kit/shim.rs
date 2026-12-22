@@ -1,4 +1,4 @@
-//! The crate-provided side of the `.vsys` import in `vesper/kit.ves`
+//! The crate-provided side of the `.vsys` import in `vesper/kit/src/lib.ves`
 //! (`sys library Clock`): a C-ABI function the Vesper object calls. The
 //! generated binding refers to it, so it links with the Vesper object.
 

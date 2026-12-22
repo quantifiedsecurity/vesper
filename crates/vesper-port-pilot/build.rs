@@ -16,7 +16,7 @@ fn main() {
         // thing per exported form, plus one Vesper-side free (a sequence
         // parked in a dropped `Box` is never freed); tests/kit.rs and
         // tests/kit_memory.rs must each catch theirs.
-        let kit = vesper_port_harness::Port::new("kit", "vesper/kit.ves")
+        let kit = vesper_port_harness::Port::new("kit", "vesper/kit")
             .binding("port/kit.rs")
             .rust_types("crate::kit");
         #[cfg(feature = "vesper-port-divergent")]
@@ -49,7 +49,7 @@ fn main() {
             .build();
         // The callback-handle library (#1502): copy structs holding `.vsys`
         // callback handles cross as opaque words. Vesper build only.
-        vesper_port_harness::Port::new("fnptrs", "vesper/fnptrs.ves")
+        vesper_port_harness::Port::new("fnptrs", "vesper/fnptrs")
             .binding("port/fnptrs.rs")
             .build();
     }

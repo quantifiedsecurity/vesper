@@ -1,4 +1,4 @@
-//! The Rust implementation of `vesper/kit.ves`, kept as the reference.
+//! The Rust implementation of `vesper/kit/src/lib.ves`, kept as the reference.
 use super::{Command, KitError, TreeNode};
 use std::collections::VecDeque;
 

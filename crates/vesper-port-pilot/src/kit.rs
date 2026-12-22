@@ -1,4 +1,4 @@
-//! The pilot's export ABI v2 library (`vesper/kit.ves`): sequences and
+//! The pilot's export ABI v2 library (`vesper/kit/src/lib.ves`): sequences and
 //! slices, strings, owned and linear handles, a
 //! recursive enum behind boxes, generic instances and a `.vsys` import, plus
 //! the five "Patterns for Rust APIs" of `docs/maintenance/porting-a-crate.md`

@@ -1,4 +1,4 @@
-//! The callback-handle library (#1502) end to end: `vesper/fnptrs.ves`
+//! The callback-handle library (#1502) end to end: `vesper/fnptrs/src/lib.ves`
 //! linked through the committed `port/fnptrs.rs`. A copy struct holding C
 //! function pointers the library looked up crosses as a result, a lent
 //! mirror and a by-value argument; a lone pointer crosses on its own; and
