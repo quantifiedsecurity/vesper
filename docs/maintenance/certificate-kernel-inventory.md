@@ -45,7 +45,7 @@ The task follows named direct calls, resolves package-local imports and aliases,
 
 ## Independent decoder and rule audit
 
-The manifest supplies the claim and original tables. The receipt supplies a key, tag and payload. [Frame.read_sound and Frame.check_trace](../../lean/KernelReceiptFrame.lean) check key matching, byte ranges, record order and exact consumption. [Stream.accepts_sound](../../lean/KernelReceiptStream.lean) dispatches each claim. The exported [CLI.checkBytes_sound](../../lean/KernelReceiptMain.lean) also checks declared source-axiom pins against the caller’s list. The following table maps each persisted tag to the independent proof.
+The manifest supplies the claim and original tables. The receipt supplies a key, tag and payload. [Frame.read_sound and Frame.check_trace](../../lean/KernelReceiptFrame.lean) check key matching, byte ranges, record order and exact consumption. [Stream.accepts_sound](../../lean/KernelReceiptStream.lean) dispatches each claim. The exported [CLI.checkBytes_sound](../../lean/KernelReceiptMain.lean) also checks declared source-axiom pins against the caller’s list. [main_sound and CLI.run_sound](../../lean/KernelReceiptEntry.lean) prove acceptance for the command entry that native `vesper verify` runs. The following table maps each persisted tag to the independent proof.
 
 | Tag and caller | Decoder and rule coverage |
 | --- | --- |

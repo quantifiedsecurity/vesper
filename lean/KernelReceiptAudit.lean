@@ -1,5 +1,5 @@
 import KernelAcceptance
-import KernelReceiptMain
+import KernelReceiptEntry
 import Lean.Elab.Command
 import Lean.Util.CollectAxioms
 
@@ -51,3 +51,6 @@ elab "#audit_receipt_theorem " id:ident : command => do
 #audit_receipt_theorem Vesper.Kernel.CLI.verify_sound
 
 #audit_receipt_theorem Vesper.Kernel.CLI.checkBytes_sound
+#audit_receipt_theorem Vesper.Kernel.CLI.run_sound
+#audit_receipt_theorem Vesper.Kernel.CLI.readPins_sound
+#audit_receipt_theorem main_sound
