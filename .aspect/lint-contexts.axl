@@ -2,9 +2,6 @@
 
 _IGNIS = "crates/vesper-ignis/vesper/"
 _TESTS = _IGNIS + "tests/"
-_REPLAY = "crates/vesper-ignis/replay/glue/main.ves"
-_GOLDEN = "packages/vesper-test-golden"
-_RECORDING = "crates/vesper-ignis/replay/data/ignis.calls"
 _PILOT = "crates/vesper-port-pilot/vesper/"
 _ANVIL = "packages/vesper-anvil"
 SIMD_SOURCE = ".aspect/fixtures/simd-scalable.ves"
@@ -12,6 +9,8 @@ _SVE_TARGET = "aarch64-unknown-linux-gnu"
 _STD_ENV = "packages/vesper-std/env"
 _STD_FS = "packages/vesper-std/fs"
 _STD_PROCESS = "packages/vesper-std/process"
+# How a planner module names another; a joined unit is one module.
+_PLANNER_IMPORT = "use self::"
 _PROOF_DEPS = [_STD_ENV, _STD_FS, _STD_PROCESS]
 _LIFECYCLE_DEPS = [_IGNIS + "windows", _IGNIS + "shader", "packages/vesper-std/hash", _STD_ENV]
 _LIFECYCLE_CEILING = ["Alloc", "Fail", "Ffi[IgnisWin32]", "Ffi[IgnisDxgi]", "Ffi[PulseSys]", "Ffi[StdEnv]"]
@@ -21,7 +20,7 @@ _ANVIL_SUITES = {
 }
 
 def needs_lint_contexts(files):
-    return any([p in _ANVIL_SUITES or p == SIMD_SOURCE or p == _REPLAY or p.startswith((_TESTS, _PILOT)) for p in files])
+    return any([p in _ANVIL_SUITES or p == SIMD_SOURCE or p.startswith((_TESTS, _PILOT)) for p in files])
 
 def _package(fs, scratch, name, source, deps = [], ceiling = []):
     directory = scratch + "/" + name
@@ -59,6 +58,16 @@ def lint_context_source(path, source):
 def _sources(fs, scratch, paths):
     return "\n".join([fs.read_to_string(scratch + "/" + path) for path in paths])
 
+def _one_module(source):
+    kept = []
+    importing = False
+    for line in source.split("\n"):
+        if importing or line.startswith(_PLANNER_IMPORT):
+            importing = ";" not in line
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
 def stage_lint_contexts(fs, scratch, files, planner, windows):
     result = {}
     for name in ["fnptrs", "kit"]:
@@ -78,32 +87,24 @@ def stage_lint_contexts(fs, scratch, files, planner, windows):
             result[name] = ("", [path])
 
     # The graph proof executable is standalone. The certificate emitter
-    # is joined after the production planner through assemble.ves.
+    # is joined after the production planner.
     proof = _TESTS + "graph_proofs.ves"
     if proof in files:
         _package(fs, scratch, "graph-proofs", fs.read_to_string(scratch + "/" + proof), _PROOF_DEPS)
         result["graph-proofs"] = ("", [proof])
     certs = [_TESTS + "graph_barriers.ves", _TESTS + "graph_certificates.ves"]
     if any([path in files for path in certs]):
-        parts = planner[:planner.index(_IGNIS + "src/assemble.ves") + 1]
-        _package(fs, scratch, "graph-certificates", _sources(fs, scratch, parts + certs), _PROOF_DEPS)
+        source = _one_module(_sources(fs, scratch, planner)) + "\n" + _sources(fs, scratch, certs)
+        _package(fs, scratch, "graph-certificates", source, _PROOF_DEPS)
         result["graph-certificates"] = ("", certs)
-
-    # The Ignis replay glue calls the whole planner, which the test-goldens task
-    # joins ahead of it (.aspect/goldens.axl).
-    if _REPLAY in files:
-        _package(fs, scratch, "ignis-replay", _sources(fs, scratch, planner + [_REPLAY]), [_GOLDEN], ["Fail", "Alloc"])
-        # The glue embeds the recording with include_str, relative to the package root.
-        fs.create_dir_all(scratch + "/ignis-replay/data")
-        fs.copy(scratch + "/" + _RECORDING, scratch + "/ignis-replay/data/ignis.calls")
-        result["ignis-replay"] = ("", [_REPLAY])
 
     # Follow scripts/windows/test-ignis-lifecycle.ps1 including the
     # sibling compute module and the Windows dependencies.
     lifecycle = [_TESTS + "windows_lifecycle.ves", _TESTS + "windows_compute_lifecycle.ves"]
     if any([path in files for path in lifecycle]):
         name = "ignis-lifecycle-acceptance"
-        _package(fs, scratch, name, _sources(fs, scratch, planner + lifecycle), _LIFECYCLE_DEPS, _LIFECYCLE_CEILING)
+        source = _one_module(_sources(fs, scratch, planner)) + "\n" + _sources(fs, scratch, lifecycle)
+        _package(fs, scratch, name, source, _LIFECYCLE_DEPS, _LIFECYCLE_CEILING)
         fs.copy(scratch + "/" + _IGNIS + "windows-acceptance/src/compute.ves", scratch + "/" + name + "/src/compute.ves")
         result[name] = (windows, lifecycle)
 

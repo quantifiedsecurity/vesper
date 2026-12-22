@@ -170,9 +170,9 @@ pub copy struct Dispatch {
 }
 
 pub copy enum Op {
-    Dispatch(Dispatch),
+    RunKernel(Dispatch),
     Fill(Fill),
-    Copy(BufferToBuffer),
+    CopyRange(BufferToBuffer),
     ToImage(ImageTransfer),
     FromImage(ImageTransfer),
     Barrier(Barrier),
@@ -180,6 +180,8 @@ pub copy enum Op {
     SetEvent(EventDeps),
     WaitEvent(EventDeps),
     Render(Rendering),
+    // Runs a recorded secondary command buffer.
+    Execute(u64),
 }
 
 // The commands of one command buffer with the tables they index.
@@ -363,11 +365,18 @@ fn transfer(command: u64, t: ImageTransfer, to_image: bool)
     release(in s);
 }
 
-fn memory_barrier(command: u64, b: Barrier)
+pub fn memory_barrier(command: u64, b: Barrier)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    dependency_of(command, b, 0);
+}
+
+// A memory barrier with the `VkDependencyFlags` in `flags`.
+pub fn dependency_of(command: u64, b: Barrier, flags: u32)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let barrier_at = DependencyInfo::Bytes;
     let mut s = block_new(barrier_at + MemoryBarrier2::Bytes);
     put32(inout s, 0, St::DependencyInfo);
+    put32(inout s, DependencyInfo::DependencyFlags, flags);
     put32(inout s, DependencyInfo::MemoryBarrierCount, 1);
     put64(inout s, DependencyInfo::MemoryBarriers, addr(in s, barrier_at));
     put32(inout s, barrier_at, St::MemoryBarrier2);
@@ -445,6 +454,20 @@ fn dependency_block(deps: Deps, in r: Recording) -> Block
 fn dependency(command: u64, deps: Deps, in r: Recording)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let s = dependency_block(deps, in r);
+    IgnisVk::vkCmdPipelineBarrier2(command, s.base);
+    release(in s);
+}
+
+// Records one image dependency of `command`.
+pub fn image_barrier(command: u64, dep: ImageDep)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let barrier_at = DependencyInfo::Bytes;
+    let mut s = block_new(barrier_at + ImageMemoryBarrier2::Bytes);
+    put32(inout s, 0, St::DependencyInfo);
+    put32(inout s, DependencyInfo::ImageBarrierCount, 1);
+    put64(inout s, DependencyInfo::ImageBarriers, addr(in s, barrier_at));
+    put_image_dep(inout s, barrier_at, dep);
+    flush(in s);
     IgnisVk::vkCmdPipelineBarrier2(command, s.base);
     release(in s);
 }
@@ -540,9 +563,9 @@ fn append_ops(in d: Device, command: u64, in r: Recording)
     for i in 0..r.ops.len() {
         let op = r.ops[i];
         match op {
-            Op::Dispatch(g) => dispatch(in d, command, g, in r.bindings.as_slice()),
+            Op::RunKernel(g) => dispatch(in d, command, g, in r.bindings.as_slice()),
             Op::Fill(f) => fill_buffer(command, f),
-            Op::Copy(c) => copy_buffer(command, c),
+            Op::CopyRange(c) => copy_buffer(command, c),
             Op::ToImage(t) => transfer(command, t, true),
             Op::FromImage(t) => transfer(command, t, false),
             Op::Barrier(b) => memory_barrier(command, b),
@@ -550,8 +573,18 @@ fn append_ops(in d: Device, command: u64, in r: Recording)
             Op::SetEvent(e) => set_event(command, e, in r),
             Op::WaitEvent(e) => wait_event(command, e, in r),
             Op::Render(g) => record_rendering(command, g),
+            Op::Execute(secondary) => execute(command, secondary),
         };
     }
+}
+
+fn execute(command: u64, secondary: u64)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(WORD_BYTES);
+    put64(inout s, 0, secondary);
+    flush(in s);
+    IgnisVk::vkCmdExecuteCommands(command, 1, s.base);
+    release(in s);
 }
 
 fn end_ops(command: u64) eff [Ffi[IgnisVk], Fail[VkError]] {

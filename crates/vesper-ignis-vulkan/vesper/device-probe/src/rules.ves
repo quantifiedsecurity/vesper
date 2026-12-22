@@ -1,0 +1,528 @@
+// The backend's rules for planned work: what it records differently on each
+// queue, and what it refuses before submitting anything.
+
+use @vesper/ignis-vulkan-device::backend::{
+    Backend,
+    Submission,
+    SubmitResult,
+    backend_destroy,
+    backend_open,
+    backend_pending,
+    backend_submit,
+    backend_wait_idle,
+    submission_new,
+};
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Fault, Kind, VkError, internal_status, is_ok, status_ok};
+use @vesper/ignis-vulkan-device::graphics::{
+    COMPARE_LESS,
+    GraphicsDesc,
+    graphics_destroy,
+    graphics_pipeline,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuBuffer,
+    GpuTexture,
+    TextureInfo,
+    buffer_create,
+    buffer_destroy,
+    buffer_read,
+    texture_create,
+    texture_destroy,
+};
+use @vesper/ignis-vulkan-device::work::{
+    CopyWork,
+    DispatchWork,
+    FillWork,
+    Frame,
+    Pass,
+    Work,
+    frame_buffer,
+    frame_new,
+    frame_texture,
+    layout_slot,
+};
+use @vesper/ignis-vulkan::format::Format;
+use @vesper/ignis-vulkan::schedule::StreamRec;
+use @vesper/ignis-vulkan::shader::{Stage, compile_wgsl};
+use @vesper/ignis-vulkan::stream::{BarrierRec, CMD_BARRIERS, CMD_EXECUTE, CMD_SIGNAL, cmd};
+use @vesper/ignis-vulkan::translate::{
+    ACCESS_COPY_DEST,
+    ACCESS_COPY_SOURCE,
+    ACCESS_NO_ACCESS,
+    ACCESS_UNORDERED_ACCESS,
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_UNDEFINED,
+    LAYOUT_UNORDERED_ACCESS,
+    QUEUE_COMPUTE,
+    QUEUE_COPY,
+    QUEUE_DIRECT,
+    SYNC_ALL_SHADING,
+    SYNC_COMPUTE_SHADING,
+    SYNC_COPY,
+    SYNC_NONE,
+    SYNC_SPLIT,
+    SubresourceRange,
+    range_all,
+};
+
+const BYTES: u64 = 256;
+const FILL_WORD: u32 = 0x03030303;
+const FILL_BYTE: u8 = 3;
+const EDGE: u32 = 8;
+const MIPS: u32 = 2;
+const TIMEOUT_NS: u64 = 5000000000;
+const PASS_FILL: u64 = 1;
+const PASS_COPY: u64 = 2;
+// A pass the frame has no work for.
+const PASS_MISSING: u64 = 9;
+// A pipeline and a buffer the frame does not hold.
+const MISSING: u64 = 7;
+const SIGNAL_VALUE: u64 = 1;
+const PLACEHOLDER_SHADER: Str = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }";
+const VERTEX_ENTRY: Str = "vs";
+const FRAGMENT_ENTRY: Str = "fs";
+
+fn buffer_barrier(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> BarrierRec {
+    BarrierRec {
+        texture: false,
+        resource: 0,
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+        layout_before: LAYOUT_UNDEFINED,
+        layout_after: LAYOUT_UNDEFINED,
+        subresources: range_all(),
+    }
+}
+
+// One batch of `count` commands on the frame's only timeline.
+fn one_stream(count: u64) -> StreamRec {
+    StreamRec { timeline: 0, first: 0, count }
+}
+
+// Fills buffer 0, then copies it to buffer 1.
+fn fill_and_copy(inout f.{passes}: Frame) {
+    f.passes.push(Pass {
+        pass: PASS_FILL,
+        work: Work::FillBytes(FillWork { dst: 0, offset: 0, size: BYTES, value: FILL_WORD }),
+    });
+    f.passes.push(Pass {
+        pass: PASS_COPY,
+        work: Work::CopyBytes(CopyWork {
+            src: 0,
+            src_offset: 0,
+            dst: 1,
+            dst_offset: 0,
+            size: BYTES,
+        }),
+    });
+}
+
+// The fill and the copy with a split barrier between them.
+fn split_plan() -> Submission {
+    let mut s = submission_new();
+    s.barriers.push(buffer_barrier(SYNC_COPY, SYNC_SPLIT, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE));
+    s.barriers.push(buffer_barrier(SYNC_SPLIT, SYNC_COPY, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_FILL, 0));
+    s.cmds.push(cmd(CMD_BARRIERS, 0, 1));
+    s.cmds.push(cmd(CMD_BARRIERS, 1, 1));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_COPY, 0));
+    s.cmds.push(cmd(CMD_SIGNAL, 0, SIGNAL_VALUE));
+    let count = s.cmds.len();
+    s.streams.push(one_stream(count));
+    s
+}
+
+// The fill and the copy, with a barrier into every shading stage as well.
+fn shading_plan() -> Submission {
+    let mut s = submission_new();
+    s.barriers.push(buffer_barrier(
+        SYNC_COPY,
+        SYNC_COPY | SYNC_ALL_SHADING,
+        ACCESS_COPY_DEST,
+        ACCESS_COPY_SOURCE,
+    ));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_FILL, 0));
+    s.cmds.push(cmd(CMD_BARRIERS, 0, 1));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_COPY, 0));
+    s.cmds.push(cmd(CMD_SIGNAL, 0, SIGNAL_VALUE));
+    let count = s.cmds.len();
+    s.streams.push(one_stream(count));
+    s
+}
+
+// One pass, then the signal.
+fn pass_plan(pass: u64) -> Submission {
+    let mut s = submission_new();
+    s.cmds.push(cmd(CMD_EXECUTE, pass, 0));
+    s.cmds.push(cmd(CMD_SIGNAL, 0, SIGNAL_VALUE));
+    let count = s.cmds.len();
+    s.streams.push(one_stream(count));
+    s
+}
+
+// One barrier on texture 0, then the signal.
+fn barrier_plan(barrier: BarrierRec) -> Submission {
+    let mut s = submission_new();
+    s.barriers.push(barrier);
+    s.cmds.push(cmd(CMD_BARRIERS, 0, 1));
+    s.cmds.push(cmd(CMD_SIGNAL, 0, SIGNAL_VALUE));
+    let count = s.cmds.len();
+    s.streams.push(one_stream(count));
+    s
+}
+
+// What a submission did on a new backend with one queue of `kind`, waited for
+// before the backend is destroyed. `pending` is the signals left unreported.
+copy struct Outcome {
+    sent: bool,
+    result: SubmitResult,
+    pending: u64,
+}
+
+fn refused(done: Outcome, kind: u32) -> bool {
+    done.sent && done.result.status.kind == kind && !done.result.uncertain && done.pending == 0
+}
+
+fn submit_on(in d: Device, kind: u32, inout f: Frame, in s: Submission) -> Option[Outcome]
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut kinds = ChunkSeq::new[u32]();
+    kinds.push(kind);
+    let mut status = status_ok();
+    match backend_open(in d, kinds.as_slice(), inout status) {
+        Option::Some(backend) => {
+            let mut backend = backend;
+            let result = backend_submit(in d, inout backend, inout f, in s);
+            let pending = backend_pending(in backend);
+            let waited = backend_wait_idle(in d, in backend, TIMEOUT_NS);
+            let destroyed = backend_destroy(in d, sink backend);
+            Option::Some(Outcome { sent: is_ok(waited) && is_ok(destroyed), result, pending })
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn copied(in dest: GpuBuffer) -> bool eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut read = ChunkSeq::new[u8]();
+    read.resize(BYTES, 0);
+    buffer_read(in dest, 0, inout read.as_slice_mut());
+    let mut all = true;
+    for i in 0..read.len() {
+        all = all && read[i] == FILL_BYTE;
+    }
+    all
+}
+
+// The split halves become one barrier on a queue without events, and stages
+// a compute queue lacks are dropped from its barriers.
+fn queue_rules(in d: Device, in source: GpuBuffer, in dest: GpuBuffer) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut split = frame_new();
+    let first = frame_buffer(inout split, in source);
+    let second = frame_buffer(inout split, in dest);
+    fill_and_copy(inout split);
+    let plan = split_plan();
+    let collapsed = match submit_on(in d, QUEUE_COPY, inout split, in plan) {
+        Option::Some(done) =>
+            done.sent
+                && is_ok(done.result.status)
+                && done.result.stats.collapsed_splits == 1
+                && done.result.stats.split_events == 0,
+        Option::None => false,
+    };
+    let collapsed_copy = copied(in dest);
+    let mut shading = frame_new();
+    let third = frame_buffer(inout shading, in source);
+    let fourth = frame_buffer(inout shading, in dest);
+    fill_and_copy(inout shading);
+    let wide = shading_plan();
+    let filtered = match submit_on(in d, QUEUE_COMPUTE, inout shading, in wide) {
+        Option::Some(done) =>
+            done.sent && is_ok(done.result.status) && done.result.stats.filtered_barriers == 1,
+        Option::None => false,
+    };
+    first == 0
+        && second == 1
+        && third == 0
+        && fourth == 1
+        && collapsed
+        && collapsed_copy
+        && filtered
+        && copied(in dest)
+}
+
+fn with_dest(in d: Device, in source: GpuBuffer) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let dest = buffer_create(in d, BYTES, 0);
+                let passed = queue_rules(in d, in source, in dest);
+                buffer_destroy(in d, sink dest);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+pub fn check_queue_rules(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let source = buffer_create(in d, BYTES, 0);
+                let passed = with_dest(in d, in source);
+                buffer_destroy(in d, sink source);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn idle_dispatch(pipeline: u64) -> Work {
+    Work::RunDispatch(DispatchWork { pipeline, first_bind: 0, bind_count: 0, x: 1, y: 1, z: 1 })
+}
+
+// A dispatch on a copy queue, a missing pipeline, a missing buffer and a pass
+// with no work are each refused with nothing submitted.
+pub fn check_refused_work(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut dispatch = frame_new();
+    dispatch.passes.push(Pass { pass: PASS_FILL, work: idle_dispatch(MISSING) });
+    let plan = pass_plan(PASS_FILL);
+    let wrong_queue = match submit_on(in d, QUEUE_COPY, inout dispatch, in plan) {
+        Option::Some(done) =>
+            refused(done, Kind::Work) && done.result.status.detail == Fault::Queue,
+        Option::None => false,
+    };
+    let no_pipeline = match submit_on(in d, QUEUE_DIRECT, inout dispatch, in plan) {
+        Option::Some(done) => refused(done, Kind::Unbound),
+        Option::None => false,
+    };
+    let mut copy = frame_new();
+    copy.passes.push(Pass {
+        pass: PASS_COPY,
+        work: Work::CopyBytes(CopyWork {
+            src: MISSING,
+            src_offset: 0,
+            dst: MISSING,
+            dst_offset: 0,
+            size: BYTES,
+        }),
+    });
+    let copy_plan = pass_plan(PASS_COPY);
+    let no_buffer = match submit_on(in d, QUEUE_DIRECT, inout copy, in copy_plan) {
+        Option::Some(done) => refused(done, Kind::Unbound),
+        Option::None => false,
+    };
+    let empty_plan = pass_plan(PASS_MISSING);
+    let no_work = match submit_on(in d, QUEUE_DIRECT, inout copy, in empty_plan) {
+        Option::Some(done) => refused(done, Kind::Unbound),
+        Option::None => false,
+    };
+    wrong_queue && no_pipeline && no_buffer && no_work
+}
+
+// The layout the frame holds for mip `mip` of its texture 0.
+fn mip_layout(in f: Frame, mip: u32) -> u32 {
+    match f.textures.try_get(0) {
+        Option::Some(texture) => match layout_slot(texture, 0, mip, 0) {
+            Option::Some(slot) => f.layouts.try_get(slot).unwrap_or(0),
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// A barrier whose layout the texture is not in is refused, and a barrier on
+// one mip leaves the other's layout alone.
+fn layout_rules(in d: Device, in target: GpuTexture) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut f = frame_new();
+    let index = frame_texture(inout f, in target);
+    let undefined = mip_layout(in f, 0);
+    let wrong = barrier_plan(BarrierRec {
+        texture: true,
+        resource: 0,
+        sync_before: SYNC_COPY,
+        sync_after: SYNC_COPY,
+        access_before: ACCESS_COPY_SOURCE,
+        access_after: ACCESS_COPY_SOURCE,
+        layout_before: LAYOUT_COPY_SOURCE,
+        layout_after: LAYOUT_COPY_SOURCE,
+        subresources: range_all(),
+    });
+    let mismatched = match submit_on(in d, QUEUE_DIRECT, inout f, in wrong) {
+        Option::Some(done) => refused(done, Kind::LayoutMismatch),
+        Option::None => false,
+    };
+    let kept = mip_layout(in f, 0) == undefined && mip_layout(in f, 1) == undefined;
+    let second_mip = barrier_plan(BarrierRec {
+        texture: true,
+        resource: 0,
+        sync_before: SYNC_NONE,
+        sync_after: SYNC_COMPUTE_SHADING,
+        access_before: ACCESS_NO_ACCESS,
+        access_after: ACCESS_UNORDERED_ACCESS,
+        layout_before: LAYOUT_UNDEFINED,
+        layout_after: LAYOUT_UNORDERED_ACCESS,
+        subresources: SubresourceRange {
+            first_mip: 1,
+            mip_count: 1,
+            first_slice: 0,
+            slice_count: 1,
+            first_plane: 0,
+            plane_count: 1,
+        },
+    });
+    let moved = match submit_on(in d, QUEUE_DIRECT, inout f, in second_mip) {
+        Option::Some(done) => done.sent && is_ok(done.result.status),
+        Option::None => false,
+    };
+    index == 0
+        && mismatched
+        && kept
+        && moved
+        && mip_layout(in f, 0) == undefined
+        && mip_layout(in f, 1) != undefined
+}
+
+pub fn check_layout_rules(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let info = TextureInfo {
+                    width: EDGE,
+                    height: EDGE,
+                    mip_levels: MIPS,
+                    array_layers: 1,
+                    format: Format::Rgba8Unorm,
+                };
+                let target = texture_create(in d, info);
+                let passed = layout_rules(in d, in target);
+                texture_destroy(in d, sink target);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn create_status(in d: Device, format: Format) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let info = TextureInfo {
+                    width: EDGE,
+                    height: EDGE,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    format,
+                };
+                let made = texture_create(in d, info);
+                texture_destroy(in d, sink made);
+                status_ok()
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+// Every format is created or refused as unsupported, and the two every device
+// has are created.
+pub fn check_formats(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut formats = ChunkSeq::new[Format]();
+    formats.push(Format::Rgba8Unorm);
+    formats.push(Format::Bgra8Unorm);
+    formats.push(Format::Rgba8Srgb);
+    formats.push(Format::Rgba16Float);
+    formats.push(Format::Rgba32Float);
+    formats.push(Format::R32Float);
+    formats.push(Format::R32Uint);
+    formats.push(Format::Depth16Unorm);
+    formats.push(Format::Depth32Float);
+    formats.push(Format::Depth24UnormStencil8);
+    formats.push(Format::Depth32FloatStencil8);
+    let mut ok = true;
+    for i in 0..formats.len() {
+        let format = formats.try_get(i).unwrap_or(Format::Rgba8Unorm);
+        let status = create_status(in d, format);
+        ok = ok && (is_ok(status) || status.kind == Kind::UnsupportedFormat);
+    }
+    ok
+        && is_ok(create_status(in d, Format::Rgba8Unorm))
+        && is_ok(create_status(in d, Format::Depth32Float))
+}
+
+// A depth test without a depth attachment is refused before any pipeline is
+// built.
+pub fn check_pipeline_state(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let vertex = compile_wgsl(
+        in PLACEHOLDER_SHADER.as_bytes(),
+        Stage::Vertex,
+        in VERTEX_ENTRY.as_bytes(),
+    );
+    let fragment = compile_wgsl(
+        in PLACEHOLDER_SHADER.as_bytes(),
+        Stage::Fragment,
+        in FRAGMENT_ENTRY.as_bytes(),
+    );
+    let desc = GraphicsDesc {
+        color: Option::Some(Format::Rgba8Unorm),
+        depth: Option::None,
+        depth_test: Option::Some(COMPARE_LESS),
+        depth_write: false,
+        stencil: Option::None,
+    };
+    let built = graphics_pipeline(
+        in d,
+        in vertex,
+        in VERTEX_ENTRY.as_bytes(),
+        in fragment,
+        in FRAGMENT_ENTRY.as_bytes(),
+        desc,
+    );
+    if is_ok(built.status) {
+        graphics_destroy(in d, built.made);
+        false
+    } else {
+        built.status.kind == Kind::InvalidDesc
+    }
+}

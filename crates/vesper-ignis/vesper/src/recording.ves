@@ -6,7 +6,9 @@
 // submission on a timeline finishes its stream first. The Rust
 // `RecordingBackend` keeps the recorded `Submission` history.
 
-copy enum SubmitMode {
+use self::lifecycle::Point;
+
+pub copy enum SubmitMode {
     Accept,
     Reject,
     AcceptUncertain,
@@ -15,8 +17,8 @@ copy enum SubmitMode {
     PanicAfterAcceptance,
 }
 
-copy enum RecordingError {
-    Rejected,
+pub copy enum RecordingError {
+    Declined,
     Uncertain,
     HistoryLimit,
     PendingLimit,
@@ -26,9 +28,9 @@ copy enum RecordingError {
 // What `submit` did: refused (nothing recorded), stalled (uncertain,
 // nothing recorded), or recorded the submission (`panic` asks the wrapper
 // to unwind after acceptance).
-copy enum RecorderVerdict {
-    Refused(RecordingError),
-    Stalled,
+pub copy enum RecorderVerdict {
+    Aborted(RecordingError),
+    Blocked,
     Recorded {
         uncertain: bool,
         panic: bool,
@@ -36,7 +38,7 @@ copy enum RecorderVerdict {
 }
 
 // One submission stream: its timeline and `count` commands from `first`.
-copy struct SimStream {
+pub copy struct SimStream {
     runtime: u64,
     index: u64,
     first: u64,
@@ -44,13 +46,13 @@ copy struct SimStream {
 }
 
 // A command of a stream: a wait, a signal, or other work (neither).
-copy struct SimCmd {
+pub copy struct SimCmd {
     wait: bool,
     signal: bool,
     point: Point,
 }
 
-copy struct ActiveStream {
+pub copy struct ActiveStream {
     runtime: u64,
     index: u64,
     first: u64,
@@ -58,12 +60,12 @@ copy struct ActiveStream {
     cursor: u64,
 }
 
-copy struct ActiveSub {
+pub copy struct ActiveSub {
     first_stream: u64,
     stream_count: u64,
 }
 
-struct Recorder {
+pub struct Recorder {
     history_limit: u64,
     pending_limit: u64,
     work_per_poll: u64,
@@ -164,17 +166,17 @@ pub fn recorder_submit(
     in cmds: Slice[SimCmd],
 ) -> RecorderVerdict {
     if history_len >= r.history_limit {
-        return RecorderVerdict::Refused(RecordingError::HistoryLimit);
+        return RecorderVerdict::Aborted(RecordingError::HistoryLimit);
     }
     if r.active.len() >= r.pending_limit {
-        return RecorderVerdict::Refused(RecordingError::PendingLimit);
+        return RecorderVerdict::Aborted(RecordingError::PendingLimit);
     }
     let mode = pop_mode(inout r);
     if mode == SubmitMode::Reject {
-        return RecorderVerdict::Refused(RecordingError::Rejected);
+        return RecorderVerdict::Aborted(RecordingError::Declined);
     }
     if mode == SubmitMode::StallUncertain {
-        return RecorderVerdict::Stalled;
+        return RecorderVerdict::Blocked;
     }
     let keep: u64 = if mode == SubmitMode::AcceptFirstQueueUncertain {
         if streams.len() > 0 { 1 } else { 0 }
@@ -265,7 +267,7 @@ fn blocked_by_earlier(in r: Recorder, before: u64, runtime: u64, index: u64) -> 
 }
 
 copy enum Step {
-    Idle,
+    Waiting,
     Worked,
     Signaled(Point),
 }
@@ -306,7 +308,7 @@ fn step(inout r: Recorder) -> Step {
             Option::None => (),
         }
     }
-    Step::Idle
+    Step::Waiting
 }
 
 // Runs up to `work_per_poll` steps, reporting at most `max_events` signals,
@@ -320,7 +322,7 @@ pub fn recorder_poll(inout r: Recorder, max_events: u64) -> ChunkSeq[Point] {
         match step(inout r) {
             Step::Signaled(p) => r#out.push(p),
             Step::Worked => (),
-            Step::Idle => {
+            Step::Waiting => {
                 break;
             },
         }

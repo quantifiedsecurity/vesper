@@ -152,7 +152,7 @@ fn opt(s: Option<&str>) -> (bool, &[u8]) {
     (s.is_some(), s.unwrap_or("").as_bytes())
 }
 
-/// A broker address as `Conn::open` takes it.
+/// The `host:port` of a broker, bracketing an IPv6 host.
 pub(crate) fn address(host: &str, port: i32) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")

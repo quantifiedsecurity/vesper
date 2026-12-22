@@ -113,22 +113,21 @@ its 706 record and replay session rows.
 
 ## Libraries joined from fragments
 
-Some libraries are written as several files that are joined as one text
-(`vesper fmt` formats a bounded number of tokens per file), so the files are no
-package a replay can depend on: `crates/vesper-ignis/vesper/src`, and the Warp
-connection-shard, TCP and timing-wheel libraries under
-`packages/vesper-warp-{shard,tcp,wheel}/src`. A replay of such a library holds:
+The Warp connection-shard, TCP and timing-wheel libraries under
+`packages/vesper-warp-{shard,tcp,wheel}/src` are each written as several files
+that are joined as one text (`vesper fmt` formats a bounded number of tokens
+per file), so the files are no package a replay can depend on. A replay of such
+a library holds:
 
 - `join.txt`, the files to join in order, one repository path a line;
 - `glue/main.ves`, the replay glue, which calls the library's functions and
   types by name, as if they were in its own file;
-- `data/<name>.calls` and `mutants.json`, as for any library replay.
+- `mutants.json`, as for any library replay.
 
 `aspect acceptance test-goldens` writes the files of `join.txt` and then
 `glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
 package, and again after it restores a mutated file. A change to a listed
-file selects the replay on a pull request. `.aspect/lint-contexts.axl` lints
-the Ignis glue joined after the planner.
+file selects the replay on a pull request.
 
 The Warp replays, `tests/executable/warp-*`, are written by hand instead of
 recorded. Each is built into an executable whose exit status is the number of
@@ -144,16 +143,20 @@ builds it as a library with `--alloc-stats`, and links it into the driver
 package beside them, which compares the allocations of a run that only warms up
 with those of a run with many more rounds.
 
-The recorder reads the library's types for the replay of a session, so a
-library whose handles hold copy structs or sequences of `bool` needs
-`tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It
-adds `&[repr::T]` arguments, handles whose accessors return `crate::port::ffi`
-types, and glue for such fields. The Ignis recording is
+## Re-recording the Ignis replay
+
+`crates/vesper-ignis/replay` depends on `@vesper/ignis` like any other replay. Its recording and
+glue come from the Rust crate and its tests at the `rust-compiler-final` tag, where the library is
+several files joined as one text. The recorder reads the library's types for the replay of a
+session, so a library whose handles hold copy structs or sequences of `bool` needs
+`tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It adds `&[repr::T]`
+arguments, handles whose accessors return `crate::port::ffi` types, and glue for such fields. At
+that tag, the Ignis recording is
 `cargo test -p vesper-ignis --features vesper-port-abi/record --tests` with
 `VESPER_PORT_RECORD=ignis`, merged without trimming (`vesper-glue merge out.calls raw.calls`; a
-trimmed recording leaves five of the eight mutants alive), and the
-glue comes from `vesper-glue` run on a copy of the crate whose library is the
-joined fragments as one `vesper/src/lib.ves` with every type and field `pub`.
+trimmed recording leaves five of the eight mutants alive), and the glue comes from `vesper-glue` run
+on a copy of the crate whose library is the joined files as one `vesper/src/lib.ves` with every type
+and field `pub`.
 
 ## Mutants
 

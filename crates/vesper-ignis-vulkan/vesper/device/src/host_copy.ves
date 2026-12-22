@@ -1,0 +1,271 @@
+// Direct RGBA8 uploads and downloads with `VK_EXT_host_image_copy`, without an
+// intermediate buffer. The copies need the image in `GENERAL`.
+
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, copy_texel_bytes, vk_format};
+use @vesper/ignis-vulkan::translate::{IMAGE_GENERAL, IMAGE_UNDEFINED};
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::device::{Device, FLAG_HOST_IMAGE_COPY, has_flag};
+use self::error::{
+    Call,
+    Desc,
+    Kind,
+    Missing,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    is_ok,
+    status_ok,
+};
+use self::layout::{
+    FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER,
+    FormatProperties2,
+    FormatProperties3,
+    Header,
+    HostCopyInfo,
+    HostCopyRegion,
+    HostImageLayoutTransitionInfo,
+    ImageSubresourceRange,
+    ImageUsage,
+    St,
+};
+use self::objects::{
+    GpuTexture,
+    texture_create_with,
+    texture_destroy,
+    texture_image,
+    texture_info,
+    texture_info_new,
+    texture_layout,
+    texture_set_layout,
+    texture_usage,
+};
+
+const TRANSITION_COMMAND: Str = "vkTransitionImageLayoutEXT";
+const UPLOAD_COMMAND: Str = "vkCopyMemoryToImageEXT";
+const DOWNLOAD_COMMAND: Str = "vkCopyImageToMemoryEXT";
+
+fn require_support(in d: Device)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !has_flag(in d, FLAG_HOST_IMAGE_COPY) {
+        fail_with[Unit](Kind::Unavailable, Missing::HostImageCopy, 0);
+    }
+    let format = vk_format(Format::Rgba8Unorm);
+    let mut s = block_new(FormatProperties2::Bytes + FormatProperties3::Bytes);
+    let extended: u64 = FormatProperties2::Bytes;
+    put32(inout s, 0, St::FormatProperties2);
+    put64(inout s, Header::PNext, addr(in s, extended));
+    put32(inout s, extended, St::FormatProperties3);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceFormatProperties2(d.physical, format, s.base);
+    pull(inout s);
+    let features = get64(in s, extended + FormatProperties3::OptimalTilingFeatures);
+    release(in s);
+    if (features & FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER) == 0 {
+        fail_with[Unit](Kind::UnsupportedFormat, 0, widen_i64(format));
+    }
+}
+
+// Whether `bytes` is exactly `width` by `height` RGBA8 texels.
+fn matches_extent(width: u32, height: u32, bytes: u64) -> bool {
+    match copy_texel_bytes(Format::Rgba8Unorm, 0) {
+        Option::Some(texel) => {
+            // A texel count above `bytes` cannot match, so the product
+            // below stays far from overflow.
+            let texels = widen_u64(width) *% widen_u64(height);
+            width != 0 && height != 0 && texels <= bytes && texels *% widen_u64(texel) == bytes
+        },
+        Option::None => false,
+    }
+}
+
+fn transition_to_general(in d: Device, image: u64)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let transition = match IgnisVk::load_vkTransitionImageLayoutEXT(
+        d.device,
+        in TRANSITION_COMMAND.as_bytes(),
+    ) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::TransitionImageLayout, 0),
+    };
+    let range: u64 = HostImageLayoutTransitionInfo::SubresourceRange;
+    let mut s = block_new(HostImageLayoutTransitionInfo::Bytes);
+    put32(inout s, 0, St::HostImageLayoutTransitionInfo);
+    put64(inout s, HostImageLayoutTransitionInfo::Image, image);
+    put32(inout s, HostImageLayoutTransitionInfo::OldLayout, IMAGE_UNDEFINED);
+    put32(inout s, HostImageLayoutTransitionInfo::NewLayout, IMAGE_GENERAL);
+    put32(inout s, range + ImageSubresourceRange::AspectMask, ASPECT_COLOR);
+    put32(inout s, range + ImageSubresourceRange::LevelCount, 1);
+    put32(inout s, range + ImageSubresourceRange::LayerCount, 1);
+    flush(in s);
+    let rc = IgnisVk::vkTransitionImageLayoutEXT(transition, d.device, 1, s.base);
+    release(in s);
+    check(rc, Call::TransitionImageLayout);
+}
+
+// A block holding one copy info, one region of the whole image and then room
+// for the texels, which the region points at.
+fn copy_block(kind: u32, region_kind: u32, image: u64, width: u32, height: u32, bytes: u64) -> Block
+    eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let region: u64 = HostCopyInfo::Bytes;
+    let texels = region + HostCopyRegion::Bytes;
+    let mut s = block_new(texels + bytes);
+    put32(inout s, 0, kind);
+    put64(inout s, HostCopyInfo::Image, image);
+    put32(inout s, HostCopyInfo::ImageLayout, IMAGE_GENERAL);
+    put32(inout s, HostCopyInfo::RegionCount, 1);
+    put64(inout s, HostCopyInfo::Regions, addr(in s, region));
+    put32(inout s, region, region_kind);
+    put64(inout s, region + HostCopyRegion::HostPointer, addr(in s, texels));
+    put32(inout s, region + HostCopyRegion::AspectMask, ASPECT_COLOR);
+    put32(inout s, region + HostCopyRegion::LayerCount, 1);
+    put32(inout s, region + HostCopyRegion::Width, width);
+    put32(inout s, region + HostCopyRegion::Height, height);
+    put32(inout s, region + HostCopyRegion::Depth, 1);
+    s
+}
+
+fn texel_offset() -> u64 eff [Fail[ArithOverflow]] {
+    let region: u64 = HostCopyInfo::Bytes;
+    region + HostCopyRegion::Bytes
+}
+
+fn write_texels(in d: Device, image: u64, width: u32, height: u32, in pixels: Slice[u8])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    transition_to_general(in d, image);
+    let copy = match IgnisVk::load_vkCopyMemoryToImageEXT(d.device, in UPLOAD_COMMAND.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::CopyMemoryToImage, 0),
+    };
+    let mut s = copy_block(
+        St::CopyMemoryToImageInfo,
+        St::MemoryToImageCopy,
+        image,
+        width,
+        height,
+        pixels.len(),
+    );
+    put_bytes(inout s, texel_offset(), in pixels);
+    flush(in s);
+    let rc = IgnisVk::vkCopyMemoryToImageEXT(copy, d.device, s.base);
+    release(in s);
+    check(rc, Call::CopyMemoryToImage);
+}
+
+// `write_texels` as a status, so the caller can destroy the texture.
+fn write_status(in d: Device, image: u64, width: u32, height: u32, in pixels: Slice[u8]) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                write_texels(in d, image, width, height, in pixels);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// A `width` by `height` RGBA8 texture holding `pixels`, tightly packed and
+// copied by the host. It is in `GENERAL` and ready for any queue. A device
+// without host image copy is `Kind::Unavailable`.
+pub fn upload_rgba8(in d: Device, width: u32, height: u32, in pixels: Slice[u8]) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !matches_extent(width, height, pixels.len()) {
+        fail_with[Unit](Kind::InvalidDesc, Desc::HostBytes, wrapping_i64(pixels.len()));
+    }
+    require_support(in d);
+    let mut t = texture_create_with(
+        in d,
+        texture_info_new(width, height),
+        ImageUsage::HostTransfer,
+    );
+    let status = write_status(in d, texture_image(in t), width, height, in pixels);
+    if is_ok(status) {
+        let tracked = texture_set_layout(inout t, 0, 0, 0, IMAGE_GENERAL);
+        t
+    } else {
+        texture_destroy(in d, sink t);
+        fail_with(status.kind, status.detail, status.code)
+    }
+}
+
+fn readable(in t: GpuTexture) -> bool {
+    let info = texture_info(in t);
+    let layout = match texture_layout(in t, 0, 0, 0) {
+        Option::Some(value) => value,
+        Option::None => IMAGE_UNDEFINED,
+    };
+    (texture_usage(in t) & ImageUsage::HostTransfer) != 0
+        && info.format == Format::Rgba8Unorm
+        && layout == IMAGE_GENERAL
+}
+
+fn read_texels(in d: Device, image: u64, width: u32, height: u32, inout pixels: Slice[u8])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let copy = match IgnisVk::load_vkCopyImageToMemoryEXT(
+        d.device,
+        in DOWNLOAD_COMMAND.as_bytes(),
+    ) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::CopyImageToMemory, 0),
+    };
+    let s = copy_block(
+        St::CopyImageToMemoryInfo,
+        St::ImageToMemoryCopy,
+        image,
+        width,
+        height,
+        pixels.len(),
+    );
+    flush(in s);
+    let rc = IgnisVk::vkCopyImageToMemoryEXT(copy, d.device, s.base);
+    if rc >= 0 {
+        LibC::bcopy(addr(in s, texel_offset()), inout pixels);
+    }
+    release(in s);
+    check(rc, Call::CopyImageToMemory);
+}
+
+// Reads a texture that `upload_rgba8` returned, or one left as it, into
+// `pixels`, which holds exactly its texels. The caller has waited for every
+// submission that wrote the texture.
+pub fn download_rgba8(in d: Device, in t: GpuTexture, inout pixels: Slice[u8]) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let info = texture_info(in t);
+    if !readable(in t) {
+        return VkError { kind: Kind::InvalidDesc, detail: Desc::HostTexture, code: 0 };
+    }
+    if !matches_extent(info.width, info.height, pixels.len()) {
+        return VkError {
+            kind: Kind::InvalidDesc,
+            detail: Desc::HostBytes,
+            code: wrapping_i64(pixels.len()),
+        };
+    }
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                read_texels(in d, texture_image(in t), info.width, info.height, inout pixels);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}

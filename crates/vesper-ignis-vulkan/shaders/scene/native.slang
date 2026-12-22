@@ -36,7 +36,7 @@ uint lane(uint instance, uint column) {
 
 [shader("compute")]
 [numthreads(BLOCK, 1, 1)]
-void expand(uint3 id : SV_DispatchThreadID) {
+void expandInstances(uint3 id : SV_DispatchThreadID) {
     uint count, stride;
     primitives.GetDimensions(count, stride);
     if (id.x >= count) return;

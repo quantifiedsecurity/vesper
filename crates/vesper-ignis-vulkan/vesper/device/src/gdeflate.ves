@@ -1,0 +1,245 @@
+// Raw GDeflate pages decoded on the GPU. The caller passes the SPIR-V of
+// `shaders/scene/gdeflate.slang`, compiled with `WRITE_TEXTURE` 0 for bytes
+// or 1 for an RGBA8 image, with its entry point named `decompress`. The host
+// reads only the page status words, never the payload of an image decode.
+// The pages have no integrity checksum, so untrusted assets are
+// authenticated before decoding.
+
+use @vesper/ignis-vulkan::translate::IMAGE_GENERAL;
+use self::device::{Device, FLAG_HOST_IMAGE_COPY, has_flag};
+use self::error::{Desc, Kind, VkError, fail_with, internal_status, is_ok, status_ok};
+use self::kernel::{KernelImage, inputs_new, inputs_push, no_image, run_kernel};
+use self::layout::ImageUsage;
+use self::objects::{
+    GpuTexture,
+    texture_create_with,
+    texture_destroy,
+    texture_image,
+    texture_info_new,
+    texture_set_layout,
+    texture_view,
+};
+
+const ENTRY: Str = "decompress";
+const PAGE_BYTES: u64 = 65536;
+// Shader words.
+const WORD: u64 = 4;
+// One word for each of the 32 lanes.
+const MIN_INPUT_BYTES: u64 = 128;
+const MAX_INPUT_BYTES: u64 = 2 * PAGE_BYTES;
+pub const GDEFLATE_MAX_BATCH: u64 = 128;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u32 = 255;
+
+// The pages of one decode, in output order.
+pub struct PageBatch {
+    // The compressed pages back to back.
+    pub input: ChunkSeq[u8],
+    // Four little-endian words per page: the input's start and end words, the
+    // output word and the decoded bytes.
+    pub directory: ChunkSeq[u8],
+    // The decoded bytes of each page.
+    pub sizes: ChunkSeq[u64],
+    // Status and data words of every page.
+    pub output_words: u64,
+}
+
+pub fn batch_new() -> PageBatch {
+    PageBatch {
+        input: ChunkSeq::new[u8](),
+        directory: ChunkSeq::new[u8](),
+        sizes: ChunkSeq::new[u64](),
+        output_words: 0,
+    }
+}
+
+fn data_words(bytes: u64) -> u64 eff [Fail[ArithOverflow]] {
+    (bytes + WORD - 1) / WORD
+}
+
+fn push_word(inout b.{directory}: PageBatch, value: u64) eff [Fail[ArithOverflow]] {
+    let mut rest = wrapping_u32(value);
+    for i in 0..WORD {
+        b.directory.push(narrow_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+fn add_page(inout b: PageBatch, in bytes: Slice[u8], decoded_bytes: u64) eff [Fail[ArithOverflow]] {
+    let first = b.input.len() / WORD;
+    for i in 0..bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(byte) => b.input.push(byte),
+            Option::None => {},
+        };
+    }
+    let end = b.input.len() / WORD;
+    push_word(inout b, first);
+    push_word(inout b, end);
+    push_word(inout b, b.output_words);
+    push_word(inout b, decoded_bytes);
+    b.sizes.push(decoded_bytes);
+    b.output_words = b.output_words + 1 + data_words(decoded_bytes);
+}
+
+// Adds one little-endian, word-aligned raw GDeflate page that decodes to
+// `decoded_bytes` bytes.
+pub fn batch_add(inout b: PageBatch, in bytes: Slice[u8], decoded_bytes: u64) -> VkError {
+    if b.sizes.len() >= GDEFLATE_MAX_BATCH {
+        return VkError { kind: Kind::Limit, detail: Desc::GdeflateBatch, code: 0 };
+    }
+    let len = bytes.len();
+    if decoded_bytes == 0
+        || decoded_bytes > PAGE_BYTES
+        || len < MIN_INPUT_BYTES
+        || len > MAX_INPUT_BYTES
+        || len % WORD != 0
+    {
+        return VkError { kind: Kind::InvalidDesc, detail: Desc::GdeflatePage, code: 0 };
+    }
+    handle Fail[ArithOverflow] in {
+        add_page(inout b, in bytes, decoded_bytes);
+        status_ok()
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn little_word(in data: Slice[u8], at: u64) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut value: u64 = 0;
+    let mut scale: u64 = 1;
+    for i in 0..WORD {
+        value = value + widen_u64(widen_u32(data[at + i])) * scale;
+        scale = scale * (widen_u64(BYTE_MASK) + 1);
+    }
+    value
+}
+
+// Checks every page's status word and copies the decoded bytes to `r#out`.
+fn collect(in b: PageBatch, in raw: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut at: u64 = 0;
+    for page in 0..b.sizes.len() {
+        let size = b.sizes[page];
+        if little_word(in raw, at) != size {
+            return false;
+        }
+        let body = at + WORD;
+        for i in 0..size {
+            r#out.push(raw[body + i]);
+        }
+        at = body + data_words(size) * WORD;
+    }
+    true
+}
+
+fn run_batch(
+    in d: Device,
+    in spirv: Slice[u8],
+    in b: PageBatch,
+    image: KernelImage,
+    inout r#out: ChunkSeq[u8],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    if b.sizes.len() == 0 {
+        return VkError { kind: Kind::Limit, detail: Desc::GdeflateBatch, code: 0 };
+    }
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut inputs = inputs_new();
+            inputs_push(inout inputs, in b.input.as_slice());
+            inputs_push(inout inputs, in b.directory.as_slice());
+            let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let status = run_kernel(
+                in d,
+                in spirv,
+                in ENTRY.as_bytes(),
+                in inputs,
+                b.output_words * WORD,
+                image,
+                narrow_u32(b.sizes.len()),
+                inout raw,
+            );
+            if !is_ok(status) {
+                status
+            } else if collect(in b, in raw.as_slice(), inout r#out) {
+                status_ok()
+            } else {
+                VkError { kind: Kind::InvalidDesc, detail: Desc::GdeflateStream, code: 0 }
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// The pages of a decode, concatenated.
+pub struct Decoded {
+    pub status: VkError,
+    pub bytes: ChunkSeq[u8],
+}
+
+// Decodes every page of `b` with the byte kernel.
+pub fn decompress_pages(in d: Device, in spirv: Slice[u8], in b: PageBatch) -> Decoded
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = run_batch(in d, in spirv, in b, no_image(), inout bytes);
+    Decoded { status, bytes }
+}
+
+fn texel_count(in b: PageBatch) -> Option[u64] eff [Fail[ArithOverflow]] {
+    let mut texels: u64 = 0;
+    for page in 0..b.sizes.len() {
+        match b.sizes.try_get(page) {
+            Option::Some(size) => {
+                if size % WORD != 0 {
+                    return Option::None;
+                }
+                texels = texels + size / WORD;
+            },
+            Option::None => return Option::None,
+        };
+    }
+    Option::Some(texels)
+}
+
+// Decodes the RGBA8 image whose rows the pages of `b` hold in order into a
+// new `width` by `height` texture, with the image kernel. The texture is in
+// `GENERAL`, and can be read with `download_rgba8` where the device has host
+// image copy.
+pub fn decompress_rgba8(
+    in d: Device,
+    in spirv: Slice[u8],
+    in b: PageBatch,
+    width: u32,
+    height: u32,
+) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let wanted = widen_u64(width) *% widen_u64(height);
+    let fits = match texel_count(in b) {
+        Option::Some(texels) => texels == wanted && wanted != 0,
+        Option::None => false,
+    };
+    if !fits {
+        fail_with[Unit](Kind::InvalidDesc, Desc::GdeflateExtent, 0);
+    }
+    let usage: u32 = if has_flag(in d, FLAG_HOST_IMAGE_COPY) {
+        ImageUsage::HostTransfer
+    } else {
+        0
+    };
+    let mut t = texture_create_with(in d, texture_info_new(width, height), usage);
+    let image = KernelImage { image: texture_image(in t), view: texture_view(in t) };
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = run_batch(in d, in spirv, in b, image, inout bytes);
+    if !is_ok(status) {
+        texture_destroy(in d, sink t);
+        return fail_with(status.kind, status.detail, status.code);
+    }
+    let tracked = texture_set_layout(inout t, 0, 0, 0, IMAGE_GENERAL);
+    t
+}

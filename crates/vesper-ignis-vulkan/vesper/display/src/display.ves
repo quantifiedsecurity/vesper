@@ -1,0 +1,235 @@
+// Presenting a finished frame of the scene renderer, and drawing one frame into
+// an image for another process.
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{VkError, internal_status, is_ok};
+use @vesper/ignis-vulkan-device::objects::{
+    CommandAllocator,
+    GpuTexture,
+    allocator_buffer,
+    allocator_create,
+    allocator_destroy,
+    allocator_ensure_buffers,
+    texture_image,
+};
+use @vesper/ignis-vulkan-device::queue::{
+    Barrier,
+    ImageDep,
+    Point,
+    queue_of,
+    record,
+    record_image_dependency,
+    recording_new,
+    submit,
+    timeline_create,
+    timeline_destroy,
+    timeline_wait,
+    wait_idle,
+};
+use @vesper/ignis-vulkan-presentation::layout::QUEUE_FAMILY_FOREIGN;
+use @vesper/ignis-vulkan-presentation::swapchain::{
+    PresentSource,
+    Swapchain,
+    swapchain_present_image,
+};
+use @vesper/ignis-vulkan-render::renderer::{
+    Receipt,
+    Renderer,
+    renderer_create_into,
+    renderer_destroy,
+    renderer_height,
+    renderer_output,
+    renderer_submit,
+    renderer_wait,
+    renderer_width,
+};
+use @vesper/ignis-vulkan-render::status::{RenderStatus, render_ok};
+use @vesper/ignis-vulkan-scene::config::SceneConfig;
+use @vesper/ignis-vulkan-scene::data::Scene;
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    QUEUE_DIRECT,
+    STAGE_ALL_COMMANDS,
+    STAGE_NONE,
+    VK_ACCESS_MEMORY_WRITE,
+    VK_ACCESS_NONE,
+};
+
+// Blits a finished frame to the swapchain and presents it.
+pub fn renderer_present(
+    in d: Device,
+    in r: Renderer,
+    receipt: Receipt,
+    inout chain: Swapchain,
+) -> RenderStatus eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    let image = match renderer_output(in r, receipt, inout status) {
+        Option::Some(texture) => texture.image,
+        Option::None => return status,
+    };
+    let presented = swapchain_present_image(
+        in d,
+        inout chain,
+        PresentSource {
+            image,
+            layout: IMAGE_TRANSFER_SRC_OPTIMAL,
+            width: renderer_width(in r),
+            height: renderer_height(in r),
+            format: Format::Rgba8Unorm,
+        },
+    );
+    if is_ok(presented.status) {
+        RenderStatus::Rendered
+    } else {
+        RenderStatus::DeviceRefused(presented.status)
+    }
+}
+
+// Records `image`'s release from `family` to the foreign queue family, submits
+// it and waits.
+fn submit_release(in d: Device, command: u64, image: u64, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let queue = queue_of(in d, QUEUE_DIRECT);
+                let mut release = recording_new();
+                record_image_dependency(
+                    inout release,
+                    ImageDep {
+                        image,
+                        aspect: ASPECT_COLOR,
+                        base_mip: 0,
+                        mip_count: 1,
+                        base_layer: 0,
+                        layer_count: 1,
+                        old_layout: IMAGE_TRANSFER_SRC_OPTIMAL,
+                        new_layout: IMAGE_GENERAL,
+                        barrier: Barrier {
+                            src_stage: STAGE_ALL_COMMANDS,
+                            src_access: VK_ACCESS_MEMORY_WRITE,
+                            dst_stage: STAGE_NONE,
+                            dst_access: VK_ACCESS_NONE,
+                        },
+                        src_family: queue.family,
+                        dst_family: QUEUE_FAMILY_FOREIGN,
+                    },
+                );
+                let recorded = record(in d, command, in release);
+                if !is_ok(recorded) {
+                    recorded
+                } else {
+                    let timeline = timeline_create(in d);
+                    let done = Point { semaphore: timeline.semaphore, value: 1 };
+                    let waits = ChunkSeq::new[Point]();
+                    let mut signals = ChunkSeq::new[Point]();
+                    signals.push(done);
+                    let mut status = submit(
+                        queue,
+                        command,
+                        in waits.as_slice(),
+                        in signals.as_slice(),
+                    );
+                    if is_ok(status) {
+                        status = timeline_wait(in d, done, timeout_ns);
+                    }
+                    if !is_ok(status) {
+                        // The release may still run; it must end before its
+                        // pool and semaphore are destroyed.
+                        let idle = wait_idle(in d);
+                    }
+                    timeline_destroy(in d, timeline);
+                    status
+                }
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+fn release_with(
+    in d: Device,
+    inout allocator: CommandAllocator,
+    image: u64,
+    timeout_ns: u64,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let made = allocator_ensure_buffers(in d, inout allocator, 1);
+    if !is_ok(made) {
+        return made;
+    }
+    match allocator_buffer(in allocator, 0) {
+        Option::Some(command) => submit_release(in d, command, image, timeout_ns),
+        Option::None => internal_status(),
+    }
+}
+
+// Hands `image` to the foreign queue family, so that another process may read
+// it.
+fn release_to_foreign(in d: Device, image: u64, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut allocator = allocator_create(in d, QUEUE_DIRECT);
+                let status = release_with(in d, inout allocator, image, timeout_ns);
+                allocator_destroy(in d, sink allocator);
+                status
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+// Draws `scene` at `time` into `output` and releases the image to the foreign
+// queue family. `output` is a new image from `export_texture_create` of the
+// configured size; on success `export_frame` hands it on. It is not drawn into
+// again, so its owner may keep reading it.
+pub fn render_export(
+    in d: Device,
+    config: SceneConfig,
+    in scene: Scene,
+    time: f32,
+    timeout_ns: u64,
+    in output: GpuTexture,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create_into(in d, config, in output, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = renderer_submit(in d, inout r, in scene, time);
+            status = frame.status;
+            if render_ok(status) {
+                status = renderer_wait(in d, inout r, frame.receipt, timeout_ns);
+            }
+            let gone = renderer_destroy(in d, sink r);
+            if render_ok(status) && !is_ok(gone) {
+                status = RenderStatus::DeviceRefused(gone);
+            }
+            if render_ok(status) {
+                let released = release_to_foreign(in d, texture_image(in output), timeout_ns);
+                if !is_ok(released) {
+                    status = RenderStatus::DeviceRefused(released);
+                }
+            }
+            status
+        }
+        Option::None => status,
+    }
+}

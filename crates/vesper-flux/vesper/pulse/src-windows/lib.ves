@@ -40,6 +40,9 @@ const ENABLED: i32 = 1;
 const FIONBIO: i32 = -2147195266;
 const WINSOCK_VERSION: u16 = 514;
 const NO_FLAGS: i32 = 0;
+// A `FILETIME` counts 100 ns ticks from 1601, this many seconds before 1970.
+const FILETIME_TICKS_PER_SECOND: u64 = 10000000;
+const FILETIME_TO_UNIX_SECONDS: u64 = 11644473600;
 
 pub struct Socket {
     fd: i32,
@@ -298,20 +301,9 @@ fn prepare(fd: i32) eff [Ffi[FluxTcp], Fail[SocketError]] {
     }
 }
 
-// Connect to one resolved address within `timeout_ms`. Words are the address
-// octets in network order, four for IPv6 and the first alone for IPv4.
-pub fn tcp_open(
-    ipv6: bool,
-    port: u16,
-    scope_id: u32,
-    first: u32,
-    second: u32,
-    third: u32,
-    fourth: u32,
-    timeout_ms: i32,
-) -> i32 eff [Ffi[FluxTcp], Fail[SocketError]] {
-    // Winsock must be started once per process; every start is counted, so
-    // repeating it is harmless.
+// Winsock must be started once per process before it resolves or dials; every
+// start is counted, so repeating it is harmless. Zero is success.
+pub fn tcp_startup() -> u32 eff [Ffi[FluxTcp]] {
     let mut data = WsaData {
         w0: 0,
         w1: 0,
@@ -365,9 +357,31 @@ pub fn tcp_open(
         w49: 0,
         w50: 0,
     };
-    let started = FluxTcp::WSAStartup(WINSOCK_VERSION, inout data);
+    wrapping_u32(FluxTcp::WSAStartup(WINSOCK_VERSION, inout data))
+}
+
+// Seconds since the Unix epoch, for certificate validity.
+pub fn tcp_unix_seconds() -> u64 eff [Ffi[FluxClock], Fail[SocketError]] {
+    let mut ticks: u64 = 0;
+    FluxClock::GetSystemTimeAsFileTime(inout ticks);
+    ticks / FILETIME_TICKS_PER_SECOND -% FILETIME_TO_UNIX_SECONDS
+}
+
+// Connect to one resolved address within `timeout_ms`. Words are the address
+// octets in network order, four for IPv6 and the first alone for IPv4.
+pub fn tcp_open(
+    ipv6: bool,
+    port: u16,
+    scope_id: u32,
+    first: u32,
+    second: u32,
+    third: u32,
+    fourth: u32,
+    timeout_ms: i32,
+) -> i32 eff [Ffi[FluxTcp], Fail[SocketError]] {
+    let started = tcp_startup();
     if started != 0 {
-        Fail::raise(SocketError::SocketIo { errno: wrapping_u32(started) });
+        Fail::raise(SocketError::SocketIo { errno: started });
     }
     let word = FluxTcp::htonl(first);
     let addr = TcpAddress {

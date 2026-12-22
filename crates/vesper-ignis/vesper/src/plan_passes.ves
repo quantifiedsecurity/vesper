@@ -1,3 +1,46 @@
+use self::d3d12::{
+    Layout,
+    access_is_write,
+    access_union,
+    no_access,
+    queue_can_transition,
+    sync_union,
+};
+use self::graph::{Graph, PassInfo, get_use, max_u64, none32};
+use self::plan_order::{
+    Pair,
+    PlanFault,
+    Planner,
+    Rec,
+    Req,
+    SubPos,
+    empty_rec,
+    get32,
+    get_pass,
+    get_queue,
+    get_resource,
+    getb,
+    layout_of,
+    layout_ord,
+    no_sub,
+    seg_at,
+    sort_dedup,
+    sort_seq,
+    state_at,
+};
+use self::plan_state::{
+    ReqEntry,
+    StepOutcome,
+    flat_index,
+    fold_access,
+    fold_sync,
+    process,
+    push_pending,
+    single,
+    split_segments,
+    state_recs,
+};
+
 fn plan_texture(
     inout pl: Planner,
     in g: Graph,
@@ -81,7 +124,7 @@ fn plan_texture(
             plane: first.plane,
         };
         match process(inout pl, in g, p, queue, resource, true, pos, st, req) {
-            StepOutcome::Done(next) => {
+            StepOutcome::Stepped(next) => {
                 pl.states.try_set(widen_u64(index), next);
             },
             StepOutcome::PlanningFailed(f) => {
@@ -90,7 +133,7 @@ fn plan_texture(
         }
         i = j;
     }
-    PlanFault::None
+    PlanFault::NoFault
 }
 
 fn plan_buffer(
@@ -150,7 +193,7 @@ fn plan_buffer(
             };
             let current = state_at(in pl, seg.sid);
             match process(inout pl, in g, p, queue, resource, false, no_sub(), current, req) {
-                StepOutcome::Done(next) => {
+                StepOutcome::Stepped(next) => {
                     pl.states.try_set(widen_u64(seg.sid), next);
                 },
                 StepOutcome::PlanningFailed(f) => {
@@ -175,10 +218,10 @@ fn plan_buffer(
         pl.has_writer.try_set(r, true);
         pl.writer.try_set(r, Rec { pass: p, queue, sync: wsync, access: waccess });
     }
-    PlanFault::None
+    PlanFault::NoFault
 }
 
-fn plan_pass(inout pl: Planner, in g: Graph, p: u32) -> PlanFault {
+pub fn plan_pass(inout pl: Planner, in g: Graph, p: u32) -> PlanFault {
     let pass = get_pass(in g, widen_u64(p));
     let queue = pass.queue;
     let mut touched: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -195,7 +238,7 @@ fn plan_pass(inout pl: Planner, in g: Graph, p: u32) -> PlanFault {
             plan_buffer(inout pl, in g, p, queue, resource, pass)
         };
         match fault {
-            PlanFault::None => (),
+            PlanFault::NoFault => (),
             f => {
                 return f;
             },
@@ -203,7 +246,7 @@ fn plan_pass(inout pl: Planner, in g: Graph, p: u32) -> PlanFault {
         let at = (widen_u64(resource) *% pl.nq) +% widen_u64(queue);
         pl.last_touch.try_set(at, p);
     }
-    PlanFault::None
+    PlanFault::NoFault
 }
 
 copy struct Recency {
@@ -216,7 +259,7 @@ impl Ord for Recency {}
 
 impl Eq for Recency {}
 
-fn plan_final_layouts(inout pl: Planner, in g: Graph) -> PlanFault {
+pub fn plan_final_layouts(inout pl: Planner, in g: Graph) -> PlanFault {
     for r in 0..g.resources.len() {
         let res = get_resource(in g, r);
         if res.texture && res.has_final {
@@ -318,5 +361,5 @@ fn plan_final_layouts(inout pl: Planner, in g: Graph) -> PlanFault {
             }
         }
     }
-    PlanFault::None
+    PlanFault::NoFault
 }

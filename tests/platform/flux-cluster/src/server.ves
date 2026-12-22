@@ -1,0 +1,200 @@
+// The listener: a loopback socket that answers ApiVersions with the versions
+// the client asks about and every other request with `REPLY_BODY`.
+// What a request is answered with, after its correlation id.
+pub const REPLY_BODY: Str = "flux-cluster-reply";
+
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const DEFAULT_PROTOCOL: i32 = 0;
+const NO_FLAGS: i32 = 0;
+// `accept` with no room for the peer's address.
+const NO_ADDRESS: u64 = 0;
+const BACKLOG: i32 = 4;
+// `struct sockaddr_in`'s size.
+const ADDRESS_SIZE: u32 = 16;
+const ADDRESS_PADDING: u64 = 8;
+const LOOPBACK_NET: u8 = 127;
+const LOOPBACK_HOST: u8 = 1;
+// Where `sockaddr_in` holds the port's high and low bytes, as shifts into its
+// first word.
+const PORT_HIGH_SHIFT: u64 = 16;
+const PORT_LOW_SHIFT: u64 = 24;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// The connections the client opens: the first one and the reconnect.
+const CONNECTIONS: u64 = 2;
+// The longest the listener waits for the client to connect or send.
+const WAIT_MILLIS: i32 = 30000;
+const CHUNK: u64 = 4096;
+// A request: its length, then the API key, the version and the correlation id.
+const LENGTH_BYTES: u64 = 4;
+const KEY_AT: u64 = 4;
+const API_KEY_BYTES: u64 = 2;
+const CORRELATION_AT: u64 = 8;
+const CORRELATION_BYTES: u64 = 4;
+const API_VERSIONS: u64 = 18;
+// The ApiVersions reply: an error code, a count, then per API its key and the
+// oldest and newest versions. It offers one API, Metadata.
+const ERROR_BYTES: u64 = 2;
+const COUNT_BYTES: u64 = 4;
+const VERSION_BYTES: u64 = 2;
+const NO_ERROR: u64 = 0;
+const API_COUNT: u64 = 1;
+const METADATA: u64 = 3;
+const METADATA_MIN_VERSION: u64 = 0;
+const METADATA_MAX_VERSION: u64 = 8;
+
+fn readable(fd: u64) -> bool eff [Ffi[Listener]] {
+    let mut item = PollItem { w0: fd | Listener::READABLE_LOW, w1: Listener::READABLE_HIGH };
+    let (ready, _) = Listener::poll_one(inout item, 1, WAIT_MILLIS);
+    ready > 0
+}
+
+// Listen on a port of the loopback interface the system picks: the port, or 0.
+pub fn open_listener(inout fd: u64) -> u64 eff [Ffi[Listener]] {
+    let (socket, _) = Listener::socket(AF_INET, SOCK_STREAM, DEFAULT_PROTOCOL);
+    if socket < 0 {
+        return 0;
+    }
+    fd = widen_u64(wrapping_u32(socket));
+    let mut address = ChunkSeq::new[u8]();
+    // The family word as the host stores it: low byte first.
+    let head = widen_u64(widen_u32(Listener::ADDRESS_HEAD));
+    address.push(wrapping_u8(wrapping_u32(head & BYTE_MASK)));
+    address.push(wrapping_u8(wrapping_u32(head >> BYTE_BITS)));
+    address.push(0);
+    address.push(0);
+    address.push(LOOPBACK_NET);
+    address.push(0);
+    address.push(0);
+    address.push(LOOPBACK_HOST);
+    for _ in 0..ADDRESS_PADDING {
+        address.push(0);
+    }
+    let (bound, _) = Listener::bind(fd, in address.as_slice());
+    let (listening, _) = Listener::listen(fd, BACKLOG);
+    let mut named = SockAddr { w0: 0, w1: 0 };
+    let mut size = ADDRESS_SIZE;
+    let (found, _) = Listener::getsockname(fd, inout named, inout size);
+    if bound != 0 || listening != 0 || found != 0 {
+        return 0;
+    }
+    let high = (named.w0 >> PORT_HIGH_SHIFT) & BYTE_MASK;
+    let low = (named.w0 >> PORT_LOW_SHIFT) & BYTE_MASK;
+    (high << BYTE_BITS) | low
+}
+
+pub fn close_listener(fd: u64) eff [Ffi[Listener]] {
+    let _ = Listener::close_socket(fd);
+}
+
+fn byte_at(in bytes: Slice[u8], at: u64) -> u64 {
+    widen_u64(widen_u32(bytes.try_get(at).unwrap_or(0)))
+}
+
+// The big-endian number of `count` bytes at `at`.
+fn number(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..count {
+        value = (value << BYTE_BITS) | byte_at(in bytes, at +% i);
+    }
+    value
+}
+
+// Append `value` as `width` big-endian bytes.
+fn push_number(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+    let mut left = width;
+    loop {
+        if left == 0 {
+            break;
+        }
+        left = left -% 1;
+        let mut part = value;
+        for _ in 0..left {
+            part = part >> BYTE_BITS;
+        }
+        bytes.push(wrapping_u8(wrapping_u32(part & BYTE_MASK)));
+    }
+}
+
+// What `request` is answered with, after its correlation id.
+fn body_of(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    if number(in request, KEY_AT, API_KEY_BYTES) == API_VERSIONS {
+        push_number(inout body, NO_ERROR, ERROR_BYTES);
+        push_number(inout body, API_COUNT, COUNT_BYTES);
+        push_number(inout body, METADATA, API_KEY_BYTES);
+        push_number(inout body, METADATA_MIN_VERSION, VERSION_BYTES);
+        push_number(inout body, METADATA_MAX_VERSION, VERSION_BYTES);
+    } else {
+        body.extend(in REPLY_BODY.as_bytes());
+    }
+    body
+}
+
+// The reply to `request`: its length, the correlation id and the body.
+fn reply(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let body = body_of(in request);
+    let mut frame = ChunkSeq::new[u8]();
+    push_number(inout frame, CORRELATION_BYTES +% body.len(), LENGTH_BYTES);
+    for i in 0..CORRELATION_BYTES {
+        frame.push(request.try_get(CORRELATION_AT +% i).unwrap_or(0));
+    }
+    frame.extend(in body.as_slice());
+    frame
+}
+
+fn zeroed(length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(length, 0);
+    bytes
+}
+
+// Answer the requests on `fd` until the client closes it. The client waits
+// for each reply before it sends again.
+fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
+    let mut pending = zeroed(0);
+    let mut chunk = zeroed(CHUNK);
+    loop {
+        if !readable(fd) {
+            return false;
+        }
+        let (got, _) = Listener::recv(fd, inout chunk.as_slice_mut(), NO_FLAGS);
+        if got <= 0 {
+            return true;
+        }
+        for i in 0..widen_u64(wrapping_u32(got)) {
+            pending.push(chunk.try_get(i).unwrap_or(0));
+        }
+        if pending.len() >= LENGTH_BYTES
+            && pending.len() >= LENGTH_BYTES +% number(in pending.as_slice(), 0, LENGTH_BYTES)
+        {
+            let frame = reply(in pending.as_slice());
+            let (sent, _) = Listener::send(fd, in frame.as_slice(), NO_FLAGS);
+            if widen_u64(wrapping_u32(sent)) != frame.len() {
+                return false;
+            }
+            pending.clear();
+        }
+    }
+}
+
+// Serve the client's connections in turn.
+pub fn serve(listener: u64) -> bool eff [Ffi[Listener]] {
+    for _ in 0..CONNECTIONS {
+        if !readable(listener) {
+            return false;
+        }
+        let (accepted, _) = Listener::accept(listener, NO_ADDRESS, NO_ADDRESS);
+        if accepted < 0 {
+            return false;
+        }
+        let fd = widen_u64(wrapping_u32(accepted));
+        let answered = answer(fd);
+        let _ = Listener::close_socket(fd);
+        if !answered {
+            return false;
+        }
+    }
+    true
+}

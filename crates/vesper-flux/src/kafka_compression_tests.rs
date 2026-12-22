@@ -352,7 +352,8 @@ const LENGTH_BYTES: usize = size_of::<i32>();
 
 /// Rebuild each request from its input and decode the captured reply.
 fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
-    use super::{Head, KafkaRecord, api, codec, encode_records, version_of};
+    use super::{KafkaRecord, api, codec, encode_records, version_of};
+    use crate::circuit::codec::Head;
     let mut correlation = 0;
     let mut call = |key, encode: &dyn Fn(&Head) -> super::KResult<Vec<u8>>| {
         correlation += 1;

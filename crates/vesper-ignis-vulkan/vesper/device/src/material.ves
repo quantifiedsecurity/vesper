@@ -1,0 +1,372 @@
+// Cooperative material inference: one subgroup multiplies a tile of latent
+// samples by a weight matrix in FP16, adds a bias and saturates. The caller
+// passes the SPIR-V of `shaders/scene/material.slang`, compiled for the
+// device's tile with `ROWS`, `CHANNELS`, `OUTPUTS` and `SUBGROUP`, with its
+// entry point named `decodeMaterial`.
+
+use self::cmem::{Block, addr, block_new, flush, get32, pull, put32, put64, release};
+use self::device::{Device, FLAG_COOPERATIVE_MATRIX, has_flag};
+use self::error::{
+    Call,
+    Desc,
+    Kind,
+    Missing,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    is_ok,
+    status_ok,
+};
+use self::kernel::{inputs_new, inputs_push, no_image, run_kernel};
+use self::layout::{
+    COMPONENT_FLOAT16,
+    COMPONENT_FLOAT32,
+    CooperativeMatrixDeviceProperties,
+    CooperativeMatrixProperties,
+    Header,
+    Properties2,
+    SCOPE_SUBGROUP,
+    SHADER_STAGE_COMPUTE,
+    St,
+    SubgroupProperties,
+    U32_BYTES,
+};
+
+const ENTRY: Str = "decodeMaterial";
+const QUERY_COMMAND: Str = "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR";
+
+// binary32 and binary16 fields.
+const F32_EXPONENT_SHIFT: u32 = 23;
+const F32_EXPONENT_MASK: u32 = 255;
+const F32_MANTISSA_MASK: u32 = 8388607;
+const F32_IMPLICIT_BIT: u32 = 8388608;
+const F32_INFINITY_BITS: u32 = 2139095040;
+const F16_SIGN: u32 = 32768;
+const F16_INFINITY: u32 = 31744;
+const F16_QUIET_NAN: u32 = 512;
+const F16_EXPONENT_SHIFT: u32 = 10;
+// The mantissa bits binary16 drops, and half of the last kept one.
+const DROPPED_BITS: u32 = 13;
+const DROPPED_MASK: u32 = 8191;
+const DROPPED_HALF: u32 = 4096;
+// The sign moves from bit 31 to bit 15.
+const SIGN_SHIFT: u32 = 16;
+// The binary32 exponents at which a value becomes infinite, a normal
+// binary16, or zero.
+const EXPONENT_OVERFLOW: u32 = 143;
+const EXPONENT_NORMAL: u32 = 113;
+const EXPONENT_ZERO: u32 = 102;
+const EXPONENT_REBIAS: u32 = 112;
+// A subnormal binary16 keeps `full >> (SUBNORMAL_SHIFT - exponent)`.
+const SUBNORMAL_SHIFT: u32 = 126;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u32 = 255;
+const F16_BYTES: u64 = 2;
+const F32_BYTES: u64 = 4;
+
+// A row-major batch of `samples` latent rows of `inputs` values, projected to
+// `outputs` values on a subgroup of `subgroup` invocations.
+pub copy struct MaterialTile {
+    pub samples: u32,
+    pub inputs: u32,
+    pub outputs: u32,
+    pub subgroup: u32,
+}
+
+fn supported_stages(in d: Device) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(Properties2::Bytes + CooperativeMatrixDeviceProperties::Bytes);
+    let matrix: u64 = Properties2::Bytes;
+    put32(inout s, 0, St::Properties2);
+    put64(inout s, Header::PNext, addr(in s, matrix));
+    put32(inout s, matrix, St::PhysicalDeviceCooperativeMatrixProperties);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceProperties2(d.physical, s.base);
+    pull(inout s);
+    let stages = get32(in s, matrix + CooperativeMatrixDeviceProperties::SupportedStages);
+    release(in s);
+    stages
+}
+
+fn subgroup_size(in d: Device) -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(Properties2::Bytes + SubgroupProperties::Bytes);
+    let subgroup: u64 = Properties2::Bytes;
+    put32(inout s, 0, St::Properties2);
+    put64(inout s, Header::PNext, addr(in s, subgroup));
+    put32(inout s, subgroup, St::PhysicalDeviceSubgroupProperties);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceProperties2(d.physical, s.base);
+    pull(inout s);
+    let size = get32(in s, subgroup + SubgroupProperties::SubgroupSize);
+    release(in s);
+    size
+}
+
+// Whether entry `at` is a subgroup FP16 by FP16 product accumulated in FP32
+// without saturation.
+fn wanted(in s: Block, at: u64) -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    get32(in s, at + CooperativeMatrixProperties::Scope) == SCOPE_SUBGROUP
+        && get32(in s, at + CooperativeMatrixProperties::AType) == COMPONENT_FLOAT16
+        && get32(in s, at + CooperativeMatrixProperties::BType) == COMPONENT_FLOAT16
+        && get32(in s, at + CooperativeMatrixProperties::CType) == COMPONENT_FLOAT32
+        && get32(in s, at + CooperativeMatrixProperties::ResultType) == COMPONENT_FLOAT32
+        && get32(in s, at + CooperativeMatrixProperties::SaturatingAccumulation) == 0
+}
+
+fn find_shape(in d: Device) -> Option[MaterialTile]
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let query = match IgnisVk::load_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        d.instance,
+        in QUERY_COMMAND.as_bytes(),
+    ) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::CooperativeMatrixProperties, 0),
+    };
+    let mut n = block_new(U32_BYTES);
+    let rc = IgnisVk::vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        query,
+        d.physical,
+        n.base,
+        0,
+    );
+    check(rc, Call::CooperativeMatrixProperties);
+    pull(inout n);
+    let count = widen_u64(get32(in n, 0));
+    release(in n);
+    let mut list = block_new(count * CooperativeMatrixProperties::Bytes + U32_BYTES);
+    for i in 0..count {
+        put32(inout list, i * CooperativeMatrixProperties::Bytes, St::CooperativeMatrixProperties);
+    }
+    flush(in list);
+    let mut m = block_new(U32_BYTES);
+    put32(inout m, 0, narrow_u32(count));
+    flush(in m);
+    let rc = IgnisVk::vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        query,
+        d.physical,
+        m.base,
+        list.base,
+    );
+    release(in m);
+    check(rc, Call::CooperativeMatrixProperties);
+    pull(inout list);
+    let mut found: Option[MaterialTile] = Option::None;
+    for i in 0..count {
+        let at = i * CooperativeMatrixProperties::Bytes;
+        if wanted(in list, at) {
+            found = Option::Some(MaterialTile {
+                samples: get32(in list, at + CooperativeMatrixProperties::MSize),
+                inputs: get32(in list, at + CooperativeMatrixProperties::KSize),
+                outputs: get32(in list, at + CooperativeMatrixProperties::NSize),
+                subgroup: 0,
+            });
+            break;
+        }
+    }
+    release(in list);
+    found
+}
+
+// The FP16 input, FP32 accumulation shape the device supports for compute, or
+// `None` when it has none.
+pub fn material_tile(in d: Device) -> Option[MaterialTile]
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !has_flag(in d, FLAG_COOPERATIVE_MATRIX) {
+        return Option::None;
+    }
+    if (supported_stages(in d) & SHADER_STAGE_COMPUTE) == 0 {
+        return Option::None;
+    }
+    match find_shape(in d) {
+        Option::Some(shape) => Option::Some(MaterialTile {
+            samples: shape.samples,
+            inputs: shape.inputs,
+            outputs: shape.outputs,
+            subgroup: subgroup_size(in d),
+        }),
+        Option::None => Option::None,
+    }
+}
+
+// `value >> by`, rounding to the nearest result and ties to the even one.
+fn shift_to_nearest(value: u32, by: u32) -> u32 {
+    let mut kept = value;
+    let mut guard: u32 = 0;
+    let mut sticky: u32 = 0;
+    for i in 0..widen_u64(by) {
+        sticky = sticky | guard;
+        guard = kept & 1;
+        kept = kept >> 1;
+    }
+    if guard == 1 && (sticky == 1 || (kept & 1) == 1) {
+        kept +% 1
+    } else {
+        kept
+    }
+}
+
+// The binary16 bits nearest to `value`, ties to even.
+pub fn half_bits(value: f32) -> u32 {
+    let bits = value.to_bits();
+    let sign = (bits >> SIGN_SHIFT) & F16_SIGN;
+    let exponent = (bits >> F32_EXPONENT_SHIFT) & F32_EXPONENT_MASK;
+    let mantissa = bits & F32_MANTISSA_MASK;
+    if exponent == F32_EXPONENT_MASK {
+        let payload = if mantissa == 0 {
+            0
+        } else {
+            F16_QUIET_NAN | (mantissa >> DROPPED_BITS)
+        };
+        sign | F16_INFINITY | payload
+    } else if exponent >= EXPONENT_OVERFLOW {
+        sign | F16_INFINITY
+    } else if exponent >= EXPONENT_NORMAL {
+        let base = ((exponent -% EXPONENT_REBIAS) << F16_EXPONENT_SHIFT)
+            | (mantissa >> DROPPED_BITS);
+        let rest = mantissa & DROPPED_MASK;
+        if rest > DROPPED_HALF || (rest == DROPPED_HALF && (base & 1) == 1) {
+            sign | (base +% 1)
+        } else {
+            sign | base
+        }
+    } else if exponent < EXPONENT_ZERO {
+        sign
+    } else {
+        sign | shift_to_nearest(mantissa | F32_IMPLICIT_BIT, SUBNORMAL_SHIFT -% exponent)
+    }
+}
+
+fn push_bytes(inout r#out: ChunkSeq[u8], value: u32, count: u64) {
+    let mut rest = value;
+    for i in 0..count {
+        r#out.push(narrow_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+// The values as binary16 bytes, or `None` if one does not fit.
+fn encode(in values: Slice[f32]) -> Option[ChunkSeq[u8]] eff [Fail[RuntimeError]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..values.len() {
+        let half = half_bits(values[i]);
+        if (half & F16_INFINITY) == F16_INFINITY {
+            return Option::None;
+        }
+        push_bytes(inout r#out, half, F16_BYTES);
+    }
+    Option::Some(r#out)
+}
+
+fn finite(value: f32) -> bool {
+    (value.to_bits() & F32_INFINITY_BITS) != F32_INFINITY_BITS
+}
+
+fn shape_matches(tile: MaterialTile, samples: u64, weights: u64, bias: u64) -> bool {
+    let rows = widen_u64(tile.samples);
+    let inputs = widen_u64(tile.inputs);
+    let outputs = widen_u64(tile.outputs);
+    samples == rows *% inputs && weights == inputs *% outputs && bias == outputs
+}
+
+fn failed(kind: u32, detail: u32) -> VkError {
+    VkError { kind, detail, code: 0 }
+}
+
+fn decode(
+    in d: Device,
+    in spirv: Slice[u8],
+    in samples: Slice[f32],
+    in weights: Slice[f32],
+    in bias: Slice[f32],
+    inout r#out: ChunkSeq[f32],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let tile = match material_tile(in d) {
+        Option::Some(tile) => tile,
+        Option::None => return failed(Kind::Unavailable, Missing::CooperativeMatrix),
+    };
+    if !shape_matches(tile, samples.len(), weights.len(), bias.len()) {
+        return failed(Kind::InvalidDesc, Desc::MaterialShape);
+    }
+    for i in 0..bias.len() {
+        if !finite(bias[i]) {
+            return failed(Kind::InvalidDesc, Desc::MaterialShape);
+        }
+    }
+    let sample_bytes = match encode(in samples) {
+        Option::Some(bytes) => bytes,
+        Option::None => return failed(Kind::InvalidDesc, Desc::MaterialOverflow),
+    };
+    let weight_bytes = match encode(in weights) {
+        Option::Some(bytes) => bytes,
+        Option::None => return failed(Kind::InvalidDesc, Desc::MaterialOverflow),
+    };
+    // Every row of the accumulator starts from the bias.
+    let mut bias_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for row in 0..widen_u64(tile.samples) {
+        for i in 0..bias.len() {
+            push_bytes(inout bias_bytes, bias[i].to_bits(), F32_BYTES);
+        }
+    }
+    let mut inputs = inputs_new();
+    inputs_push(inout inputs, in sample_bytes.as_slice());
+    inputs_push(inout inputs, in weight_bytes.as_slice());
+    inputs_push(inout inputs, in bias_bytes.as_slice());
+    let output_bytes = bias_bytes.len();
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = run_kernel(
+        in d,
+        in spirv,
+        in ENTRY.as_bytes(),
+        in inputs,
+        output_bytes,
+        no_image(),
+        1,
+        inout raw,
+    );
+    if !is_ok(status) {
+        return status;
+    }
+    let data = raw.as_slice();
+    for i in 0..output_bytes / F32_BYTES {
+        r#out.push(f32::from_bits(data.read_u32_le(i * F32_BYTES)));
+    }
+    status_ok()
+}
+
+// The decoded rows, `outputs` values each.
+pub struct Material {
+    pub status: VkError,
+    pub values: ChunkSeq[f32],
+}
+
+// Decodes one tile: `samples` rows of `inputs` latent values, projected by
+// the `inputs` by `outputs` matrix `weights`, with one bias per output. A
+// device without a cooperative matrix tile is `Kind::Unavailable`.
+pub fn decode_material(
+    in d: Device,
+    in spirv: Slice[u8],
+    in samples: Slice[f32],
+    in weights: Slice[f32],
+    in bias: Slice[f32],
+) -> Material eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut values: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    let status = handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                decode(in d, in spirv, in samples, in weights, in bias, inout values)
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    };
+    Material { status, values }
+}

@@ -1,0 +1,240 @@
+// The bottom and top level acceleration structures of the native pass, over
+// buffers the caller places.
+
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
+use self::device::Device;
+use self::error::{Call, Kind, VkError, fail_with};
+use self::layout::St;
+use self::native_layout::{
+    BUILD_ON_DEVICE,
+    BuildGeometryInfo,
+    BuildRange,
+    BuildSizesInfo,
+    FORMAT_R32G32B32_SFLOAT,
+    GEOMETRY_INSTANCES,
+    GEOMETRY_OPAQUE,
+    GEOMETRY_TRIANGLES,
+    GeometryInfo,
+    INDEX_TYPE_NONE,
+    InstancesData,
+    STRUCTURE_BOTTOM_LEVEL,
+    STRUCTURE_TOP_LEVEL,
+    StructureAddressInfo,
+    StructureCreateInfo,
+    TrianglesData,
+};
+use self::pipeline::Created;
+
+const SIZES_COMMAND: Str = "vkGetAccelerationStructureBuildSizesKHR";
+const CREATE_COMMAND: Str = "vkCreateAccelerationStructureKHR";
+const ADDRESS_COMMAND: Str = "vkGetAccelerationStructureDeviceAddressKHR";
+const BUILD_COMMAND: Str = "vkCmdBuildAccelerationStructuresKHR";
+const DESTROY_COMMAND: Str = "vkDestroyAccelerationStructureKHR";
+
+// What a structure holds: triangles with their vertices `stride` bytes apart,
+// or instances at an address.
+pub copy enum Geometry {
+    TriangleMesh(Triangles),
+    Instances(u64),
+}
+
+pub copy struct Triangles {
+    pub vertices: u64,
+    pub stride: u64,
+    pub max_vertex: u32,
+}
+
+pub copy struct BuildSizes {
+    pub structure: u64,
+    pub scratch: u64,
+}
+
+// One structure to build: its geometry, primitive count, handle and scratch.
+pub copy struct Build {
+    pub geometry: Geometry,
+    pub count: u32,
+    pub structure: u64,
+    pub scratch: u64,
+}
+
+fn structure_type(geometry: Geometry) -> u32 {
+    match geometry {
+        Geometry::TriangleMesh(_) => STRUCTURE_BOTTOM_LEVEL,
+        Geometry::Instances(_) => STRUCTURE_TOP_LEVEL,
+    }
+}
+
+fn put_triangles(inout s: Block, at: u64, t: Triangles)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let data = at + GeometryInfo::Data;
+    put32(inout s, at + GeometryInfo::Type, GEOMETRY_TRIANGLES);
+    put32(inout s, at + GeometryInfo::Flags, GEOMETRY_OPAQUE);
+    put32(inout s, data, St::AccelerationStructureGeometryTrianglesData);
+    put32(inout s, data + TrianglesData::VertexFormat, FORMAT_R32G32B32_SFLOAT);
+    put64(inout s, data + TrianglesData::VertexData, t.vertices);
+    put64(inout s, data + TrianglesData::VertexStride, t.stride);
+    put32(inout s, data + TrianglesData::MaxVertex, t.max_vertex);
+    put32(inout s, data + TrianglesData::IndexType, INDEX_TYPE_NONE);
+}
+
+fn put_instances(inout s: Block, at: u64, address: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let data = at + GeometryInfo::Data;
+    put32(inout s, at + GeometryInfo::Type, GEOMETRY_INSTANCES);
+    put32(inout s, data, St::AccelerationStructureGeometryInstancesData);
+    put64(inout s, data + InstancesData::Data, address);
+}
+
+// The build info at 0 of `s` for `geometry`, whose description is at
+// `geometry_at`.
+fn put_build(inout s: Block, geometry: Geometry, geometry_at: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, geometry_at, St::AccelerationStructureGeometry);
+    match geometry {
+        Geometry::TriangleMesh(t) => put_triangles(inout s, geometry_at, t),
+        Geometry::Instances(a) => put_instances(inout s, geometry_at, a),
+    };
+    put32(inout s, 0, St::AccelerationStructureBuildGeometryInfo);
+    put32(inout s, BuildGeometryInfo::Type, structure_type(geometry));
+    put32(inout s, BuildGeometryInfo::GeometryCount, 1);
+    put64(inout s, BuildGeometryInfo::Geometries, addr(in s, geometry_at));
+}
+
+// The bytes a structure of `count` primitives and its build scratch need.
+pub fn build_sizes(in d: Device, geometry: Geometry, count: u32) -> BuildSizes
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkGetAccelerationStructureBuildSizesKHR(
+        d.device,
+        in SIZES_COMMAND.as_bytes(),
+    );
+    let sizes = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let geometry_at = BuildGeometryInfo::Bytes;
+    let count_at = geometry_at + GeometryInfo::Bytes;
+    let info_at = count_at + BuildRange::Bytes;
+    let mut s = block_new(info_at + BuildSizesInfo::Bytes);
+    put_build(inout s, geometry, geometry_at);
+    put32(inout s, count_at, count);
+    put32(inout s, info_at, St::AccelerationStructureBuildSizesInfo);
+    flush(in s);
+    IgnisVk::vkGetAccelerationStructureBuildSizesKHR(
+        sizes,
+        d.device,
+        BUILD_ON_DEVICE,
+        s.base,
+        addr(in s, count_at),
+        addr(in s, info_at),
+    );
+    pull(inout s);
+    let result = BuildSizes {
+        structure: get64(in s, info_at + BuildSizesInfo::StructureSize),
+        scratch: get64(in s, info_at + BuildSizesInfo::ScratchSize),
+    };
+    release(in s);
+    result
+}
+
+// A structure for `geometry` in `size` bytes of `buffer` from `offset`.
+pub fn structure_create(
+    in d: Device,
+    geometry: Geometry,
+    buffer: u64,
+    offset: u64,
+    size: u64,
+) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkCreateAccelerationStructureKHR(
+        d.device,
+        in CREATE_COMMAND.as_bytes(),
+    );
+    let create = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let handle_at = StructureCreateInfo::Bytes;
+    let mut s = block_new(handle_at + StructureAddressInfo::Bytes);
+    put32(inout s, 0, St::AccelerationStructureCreateInfo);
+    put64(inout s, StructureCreateInfo::Buffer, buffer);
+    put64(inout s, StructureCreateInfo::Offset, offset);
+    put64(inout s, StructureCreateInfo::Size, size);
+    put32(inout s, StructureCreateInfo::Type, structure_type(geometry));
+    flush(in s);
+    let rc = IgnisVk::vkCreateAccelerationStructureKHR(
+        create,
+        d.device,
+        s.base,
+        0,
+        addr(in s, handle_at),
+    );
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+pub fn structure_address(in d: Device, structure: u64) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkGetAccelerationStructureDeviceAddressKHR(
+        d.device,
+        in ADDRESS_COMMAND.as_bytes(),
+    );
+    let query = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let mut s = block_new(StructureAddressInfo::Bytes);
+    put32(inout s, 0, St::AccelerationStructureDeviceAddressInfo);
+    put64(inout s, StructureAddressInfo::Structure, structure);
+    flush(in s);
+    let address = IgnisVk::vkGetAccelerationStructureDeviceAddressKHR(query, d.device, s.base);
+    release(in s);
+    address
+}
+
+// Records the build of one structure into `command`.
+pub fn record_build(in d: Device, command: u64, build: Build)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkCmdBuildAccelerationStructuresKHR(
+        d.device,
+        in BUILD_COMMAND.as_bytes(),
+    );
+    let record = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let geometry_at = BuildGeometryInfo::Bytes;
+    let range_at = geometry_at + GeometryInfo::Bytes;
+    // `ppBuildRangeInfos` points at a pointer to the range.
+    let pointer_at = range_at + BuildRange::Bytes;
+    let mut s = block_new(pointer_at + BuildRange::Bytes);
+    put_build(inout s, build.geometry, geometry_at);
+    put64(inout s, BuildGeometryInfo::Destination, build.structure);
+    put64(inout s, BuildGeometryInfo::Scratch, build.scratch);
+    put32(inout s, range_at + BuildRange::PrimitiveCount, build.count);
+    put64(inout s, pointer_at, addr(in s, range_at));
+    flush(in s);
+    IgnisVk::vkCmdBuildAccelerationStructuresKHR(
+        record,
+        command,
+        1,
+        s.base,
+        addr(in s, pointer_at),
+    );
+    release(in s);
+}
+
+// Destroys a structure that no pending command uses; 0 is ignored.
+pub fn structure_destroy(in d: Device, structure: u64) eff [Ffi[IgnisVk]] {
+    if structure == 0 {
+        return;
+    }
+    let load = IgnisVk::load_vkDestroyAccelerationStructureKHR(
+        d.device,
+        in DESTROY_COMMAND.as_bytes(),
+    );
+    match load {
+        Result::Ok(f) => IgnisVk::vkDestroyAccelerationStructureKHR(f, d.device, structure, 0),
+        Result::Err(_) => {},
+    };
+}

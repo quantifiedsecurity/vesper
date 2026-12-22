@@ -1,0 +1,250 @@
+// The client: the pool's name lookup, connect, request, reconnect and errors.
+use @vesper/flux-channel::{
+    ChannelError,
+    Cluster,
+    cluster_any,
+    cluster_close,
+    cluster_connect,
+    cluster_disconnect,
+    cluster_new,
+    cluster_next_id,
+    cluster_request,
+    cluster_set_timeout,
+    routes_bootstrap,
+    routes_connected,
+    routes_new,
+};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper/flux-client::Client;
+use @vesper/flux-pulse::{SocketError, tcp_unix_seconds};
+use @vesper/flux-wire::KwErr;
+use @vesper/flux-wire::kafka_api::req_metadata;
+use self::server::REPLY_BODY;
+
+// A name no resolver knows (RFC 2606), and an address without a port.
+const UNKNOWN_NAME: Str = "flux-broker.invalid:9";
+const NO_PORT: Str = "flux-broker";
+const HOST_PREFIX: Str = "localhost:";
+const CLIENT_ID: Str = "flux-cluster-check";
+// The port argument of a bootstrap address that holds its own port.
+const ADDRESS_HOLDS_PORT: i64 = 0;
+// The cluster authenticates with no mechanism, so it runs no SCRAM rounds.
+const NO_SCRAM_ROUNDS: u64 = 0;
+const TOPIC: Str = "flux-topic";
+const METADATA_VERSION: i64 = 8;
+// The route ids of the first and second bootstrap addresses.
+const FIRST_BOOTSTRAP: i64 = -1000;
+const SECOND_BOOTSTRAP: i64 = -1001;
+const TIMEOUT_MILLIS: i32 = 10000;
+const SHORTER_TIMEOUT_MILLIS: i32 = 5000;
+const MAX_RESPONSE: u64 = 65536;
+// A wall clock reads later than this (2025-06-15).
+const EARLIEST_SECONDS: u64 = 1750000000;
+const DECIMAL: u64 = 10;
+// Exit statuses, one per check.
+const OK: u64 = 0;
+const CLOCK: u64 = 1;
+const LOOKUP: u64 = 2;
+const EXCHANGE: u64 = 3;
+const DISCONNECT: u64 = 4;
+const RECONNECT: u64 = 5;
+const UNRESOLVED: u64 = 6;
+const BAD_ADDRESS: u64 = 7;
+const CHANNEL_FAILED: u64 = 8;
+
+fn say(in line: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in line.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    };
+}
+
+fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    text.push(b'0' +% wrapping_u8(wrapping_u32(value % DECIMAL)));
+}
+
+// `value` in decimal digits.
+pub fn decimal_text(value: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    push_decimal(inout text, value);
+    text
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clock_is_set() -> bool eff [Ffi[FluxClock]] {
+    handle Fail[SocketError] in {
+        tcp_unix_seconds() > EARLIEST_SECONDS
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// One Metadata request to `node`; whether the listener's reply came back.
+fn exchange(inout cluster: Cluster, inout routes: Client, node: i64) -> bool
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let correlation = cluster_next_id(inout cluster, inout routes, node);
+    let request = handle Fail[KwErr] in {
+        req_metadata(METADATA_VERSION, correlation, in CLIENT_ID.as_bytes(), in TOPIC.as_bytes())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    };
+    let body = cluster_request(inout cluster, node, in request.as_slice());
+    same(in body.as_slice(), in REPLY_BODY.as_bytes())
+}
+
+fn is_unresolved(error: ChannelError) -> bool {
+    match error {
+        ChannelError::Unresolved { status: _ } => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_address(error: ChannelError) -> bool {
+    match error {
+        ChannelError::InvalidAddress => true,
+        _ => false,
+    }
+}
+
+// A name that does not resolve fails with the resolver's code.
+fn refuses_unknown_name(inout cluster: Cluster, inout routes: Client) -> bool
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory]
+    ] {
+    handle Fail[ChannelError] in {
+        cluster_connect(inout cluster, inout routes, FIRST_BOOTSTRAP);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => is_unresolved(error),
+    }
+}
+
+fn refuses_missing_port(inout cluster: Cluster) -> bool
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory]
+    ] {
+    let mut routes = routes_new();
+    let _ = routes_bootstrap(inout routes, in NO_PORT.as_bytes(), ADDRESS_HOLDS_PORT);
+    handle Fail[ChannelError] in {
+        cluster_connect(inout cluster, inout routes, FIRST_BOOTSTRAP);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => is_invalid_address(error),
+    }
+}
+
+fn checks(inout cluster: Cluster, inout routes: Client) -> u64
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Ffi[StdFs],
+        Fail[ChannelError]
+    ] {
+    // The first bootstrap name does not resolve; the second one does, and
+    // `localhost` may list an address nothing listens on first.
+    if cluster_any(inout cluster, inout routes) != SECOND_BOOTSTRAP {
+        return LOOKUP;
+    }
+    say("flux-cluster: connected by name\n");
+    if !exchange(inout cluster, inout routes, SECOND_BOOTSTRAP) {
+        return EXCHANGE;
+    }
+    cluster_set_timeout(inout cluster, inout routes, SECOND_BOOTSTRAP, SHORTER_TIMEOUT_MILLIS);
+    say("flux-cluster: request answered\n");
+    cluster_disconnect(inout cluster, inout routes, SECOND_BOOTSTRAP);
+    if routes_connected(in routes, SECOND_BOOTSTRAP) {
+        return DISCONNECT;
+    }
+    if !exchange(inout cluster, inout routes, SECOND_BOOTSTRAP) {
+        return RECONNECT;
+    }
+    say("flux-cluster: reconnected\n");
+    cluster_close(inout cluster);
+    if !refuses_unknown_name(inout cluster, inout routes) {
+        return UNRESOLVED;
+    }
+    if !refuses_missing_port(inout cluster) {
+        return BAD_ADDRESS;
+    }
+    say("flux-cluster: bad addresses refused\n");
+    OK
+}
+
+pub fn run_client(port: u64) -> u64
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Ffi[StdFs]
+    ] {
+    if !clock_is_set() {
+        return CLOCK;
+    }
+    let mut address = ChunkSeq::new[u8]();
+    address.extend(in HOST_PREFIX.as_bytes());
+    let digits = decimal_text(port);
+    address.extend(in digits.as_slice());
+    let mut routes = routes_new();
+    let _ = routes_bootstrap(inout routes, in UNKNOWN_NAME.as_bytes(), ADDRESS_HOLDS_PORT);
+    let _ = routes_bootstrap(inout routes, in address.as_slice(), ADDRESS_HOLDS_PORT);
+    let mut cluster = cluster_new(
+        in CLIENT_ID.as_bytes(),
+        TIMEOUT_MILLIS,
+        Option::None,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        NO_SCRAM_ROUNDS,
+        MAX_RESPONSE,
+    );
+    handle Fail[ChannelError] in {
+        checks(inout cluster, inout routes)
+    } with {
+        return status => status,
+        raise(_, _) => CHANNEL_FAILED,
+    }
+}

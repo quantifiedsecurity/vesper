@@ -10,8 +10,8 @@
 --   lighting, and TBDR tile fusion), with explicit `SyncScope` and `AccessScope`.
 -- * `lowerBarriers` maps each `HazardEdge` to DirectX 12 enhanced barriers
 --   (sync + access scopes), Vulkan 1.4 `VkImageMemoryBarrier2` or paired split
---   `VkEvent` handles (sync + access scopes, matching `SYNC_TABLE`/`ACCESS_TABLE`
---   in `crates/vesper-ignis-vulkan/src/translate.rs`, including
+--   `VkEvent` handles (sync + access scopes, matching `stages`/`accesses`
+--   in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`, including
 --   `VERTEX_ATTRIBUTE_INPUT`), or Metal 4 stage barriers (eliding layout-only
 --   edges while preserving all data hazards).
 -- * `tri_backend_barriers_preserve_hazards` discharges the §41.10 manuscript
@@ -121,7 +121,7 @@ inductive NativeBarrier where
       (afterStages beforeStages : Nat) (elidedLayoutOnly : Bool)
   deriving DecidableEq, Repr
 
-/-- Exact D3D12_BARRIER_SYNC bit values from `crates/vesper-ignis/src/d3d12.rs`. -/
+/-- Exact D3D12_BARRIER_SYNC bit values from `crates/vesper-ignis/vesper/src/d3d12.ves`. -/
 def d3d12SyncBits : SyncScope → Nat
   | .all => 0x1
   | .vertexShading => 0x8
@@ -133,7 +133,7 @@ def d3d12SyncBits : SyncScope → Nat
   | .copy => 0x200
   | .allShading => 0x1000
 
-/-- Exact D3D12_BARRIER_ACCESS bit values from `crates/vesper-ignis/src/d3d12.rs`. -/
+/-- Exact D3D12_BARRIER_ACCESS bit values from `crates/vesper-ignis/vesper/src/d3d12.ves`. -/
 def d3d12AccessBits : AccessScope → Nat
   | .noAccess => 0x80000000
   | .vertexBuffer => 0x1
@@ -149,7 +149,7 @@ def d3d12AccessBits : AccessScope → Nat
   | .copySource => 0x800
 
 /-- Vulkan 1.4 `VkPipelineStageFlags2` masks matching
-    `crates/vesper-ignis-vulkan/src/translate.rs::SYNC_TABLE` (including
+    `stages` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves` (including
     `VERTEX_ATTRIBUTE_INPUT = 0x2000000000` in `.vertexShading` and `.allShading`). -/
 def vkStageMask : SyncScope → Nat
   | .all => 0x10000
@@ -163,7 +163,7 @@ def vkStageMask : SyncScope → Nat
   | .allShading => 0x6000000880
 
 /-- Vulkan 1.4 `VkAccessFlags2` masks matching
-    `crates/vesper-ignis-vulkan/src/translate.rs::ACCESS_TABLE`. -/
+    `accesses` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`. -/
 def vkAccessMask : AccessScope → Nat
   | .noAccess => 0x0
   | .vertexBuffer => 0x4

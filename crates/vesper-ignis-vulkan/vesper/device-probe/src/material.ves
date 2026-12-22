@@ -1,0 +1,73 @@
+// Material inference: the binary16 conversion of the inputs, and the refusals
+// the device gives without running a kernel.
+
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Desc, Kind, Missing, VkError};
+use @vesper/ignis-vulkan-device::material::{decode_material, half_bits, material_tile};
+
+// Whether the binary32 value with bits `from` converts to `to`.
+fn converts(from: u32, to: u32) -> bool {
+    half_bits(f32::from_bits(from)) == to
+}
+
+fn conversions() -> bool {
+    // 0, 1, -2 and the nearest values to a third.
+    converts(0, 0)
+        && converts(0x3f800000, 0x3c00)
+        && converts(0xc0000000, 0xc000)
+        && converts(0x3eaaaaab, 0x3555)
+        // The largest binary16, the tie above it and infinity.
+    && converts(0x477fe000, 0x7bff)
+        && converts(0x477ff000, 0x7c00)
+        && converts(0x7f800000, 0x7c00)
+        && converts(0x7fc00000, 0x7e00)
+        // The smallest normal, the smallest subnormal and the ties below it.
+    && converts(0x38800000, 0x0400)
+        && converts(0x33800000, 1)
+        && converts(0x33000000, 0)
+        && converts(0x33400000, 1)
+        && converts(0x33000001, 1)
+        && converts(0x34200000, 2)
+}
+
+fn refuses(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let tile = material_tile(in d);
+    let none: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    let spirv: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let result = decode_material(
+        in d,
+        in spirv.as_slice(),
+        in none.as_slice(),
+        in none.as_slice(),
+        in none.as_slice(),
+    );
+    match tile {
+        Option::Some(_) =>
+            result.status.kind == Kind::InvalidDesc && result.status.detail == Desc::MaterialShape,
+        Option::None =>
+            result.status.kind == Kind::Unavailable
+                && result.status.detail == Missing::CooperativeMatrix,
+    }
+}
+
+pub fn check_material(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let converted = conversions();
+                let refused = refuses(in d);
+                converted && refused
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}

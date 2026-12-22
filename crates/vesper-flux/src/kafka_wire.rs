@@ -11,15 +11,13 @@
 //! the call with `Error::Kafka("unsupported api version")`.
 #[cfg(test)]
 use super::codec;
-use super::codec::Head;
 use crate::Error;
 use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::io::{Read, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 // ----------------------------------------------------------------------
 // Public configuration
@@ -350,7 +348,7 @@ pub(crate) const VERSIONS: &[(i16, i16, bool)] = &[
     (api::TXN_OFFSET_COMMIT, 3, true),
     (api::SASL_AUTHENTICATE, 1, false),
 ];
-fn version_of(key: i16) -> KResult<(i16, bool)> {
+pub(crate) fn version_of(key: i16) -> KResult<(i16, bool)> {
     VERSIONS
         .iter()
         .find(|(k, _, _)| *k == key)
@@ -366,7 +364,7 @@ fn version_of(key: i16) -> KResult<(i16, bool)> {
 #[derive(Clone)]
 pub(crate) struct ConnSettings {
     pub(crate) client_id: String,
-    pub(crate) timeout: Duration,
+    pub(crate) timeout_ms: i32,
     pub(crate) max_response: usize,
     /// The PEM trust anchors and the name the broker certificate must carry.
     pub(crate) tls: Option<(Arc<Vec<u8>>, Option<String>)>,
@@ -383,9 +381,11 @@ impl ConnSettings {
             None => None,
             Some(t) => Some((trust_anchors(&t.ca_pem)?, t.server_name.clone())),
         };
+        let timeout_ms =
+            i32::try_from(timeout.as_millis()).map_err(|_| Error::Kafka("configuration"))?;
         Ok(Self {
             client_id: client_id.to_string(),
-            timeout,
+            timeout_ms,
             max_response,
             tls,
             sasl: security.sasl.clone(),
@@ -405,20 +405,39 @@ fn trust_anchors(ca_pem: &[u8]) -> Result<Arc<Vec<u8>>, Error> {
 /// accept 4,096 to 16,384.
 const MAX_SCRAM_ROUNDS: u64 = 100_000;
 
-/// One authenticated broker connection: Vesper owns the socket, TLS, SASL
-/// and framing; this holds the channel and the request header settings.
-pub(crate) struct Conn {
-    channel: channel::Channel,
-    settings: ConnSettings,
-}
-impl Drop for Conn {
-    fn drop(&mut self) {
-        channel::channel_close(&mut self.channel);
+/// The broker connections of a client with `settings`: Vesper dials, speaks
+/// TLS and SASL, and frames the requests.
+pub(crate) fn new_cluster(settings: &ConnSettings) -> channel::Cluster {
+    let (mechanism, user, password) = match &settings.sasl {
+        None => (None, &[][..], &[][..]),
+        Some(sasl) => (
+            Some(match sasl.mechanism {
+                SaslMechanism::Plain => channel::vesper__flux_2auth__Mechanism::Plain,
+                SaslMechanism::ScramSha256 => channel::vesper__flux_2auth__Mechanism::Scram256,
+                SaslMechanism::ScramSha512 => channel::vesper__flux_2auth__Mechanism::Scram512,
+            }),
+            sasl.username.as_bytes(),
+            sasl.password.as_bytes(),
+        ),
+    };
+    let mut cluster = channel::cluster_new(
+        settings.client_id.as_bytes(),
+        settings.timeout_ms,
+        mechanism,
+        user,
+        password,
+        MAX_SCRAM_ROUNDS,
+        u64::try_from(settings.max_response).unwrap_or(u64::MAX),
+    );
+    if let Some((pem, name)) = &settings.tls {
+        let name = name.as_deref().unwrap_or("");
+        channel::cluster_secure(&mut cluster, pem, name.as_bytes());
     }
+    cluster
 }
 
 /// Failures of the channel as the client reports them.
-fn channel_fail(e: channel::ChannelError) -> Fail {
+pub(crate) fn channel_fail(e: channel::ChannelError) -> Fail {
     use channel::ChannelError as E;
     use channel::vesper__flux_2auth__AuthError as A;
     use channel::vesper__flux_2pulse__SocketError as S;
@@ -437,6 +456,12 @@ fn channel_fail(e: channel::ChannelError) -> Fail {
             Ok(code) => Fail::Code(code, String::new()),
             Err(_) => Fail::Proto("broker code"),
         },
+        E::NoBroker => Fail::Io("no bootstrap broker".into()),
+        E::UnknownBroker => Fail::Io("unknown broker".into()),
+        E::InvalidAddress => Fail::Io("invalid broker address".into()),
+        E::Unresolved { status } => {
+            Fail::Io(format!("resolve a broker name: resolver error {status}"))
+        }
         E::ChannelWire { .. } => Fail::Proto("response"),
         // A length, size or correlation the broker got wrong is a protocol
         // failure, not a transport one: retrying cannot fix it.
@@ -445,109 +470,6 @@ fn channel_fail(e: channel::ChannelError) -> Fail {
         } => Fail::Proto("response"),
         other => Fail::Io(format!("{other:?}")),
     }
-}
-
-impl Conn {
-    pub(crate) fn open(addr: &str, settings: &ConnSettings) -> KResult<Self> {
-        let mut endpoints = channel::endpoints_new();
-        let resolved = addr
-            .to_socket_addrs()
-            .map_err(|e| Fail::Io(format!("resolve {addr}: {e}")))?;
-        for peer in resolved {
-            let added = match peer {
-                SocketAddr::V4(v4) => endpoints.add(&v4.ip().octets(), v4.port(), 0),
-                SocketAddr::V6(v6) => endpoints.add(&v6.ip().octets(), v6.port(), v6.scope_id()),
-            };
-            added.map_err(channel_fail)?;
-        }
-        let timeout = i32::try_from(settings.timeout.as_millis())
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        let max_response = u64::try_from(settings.max_response)
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        let (mechanism, user, password) = match &settings.sasl {
-            None => (None, &[][..], &[][..]),
-            Some(sasl) => (
-                Some(match sasl.mechanism {
-                    SaslMechanism::Plain => channel::vesper__flux_2auth__Mechanism::Plain,
-                    SaslMechanism::ScramSha256 => channel::vesper__flux_2auth__Mechanism::Scram256,
-                    SaslMechanism::ScramSha512 => channel::vesper__flux_2auth__Mechanism::Scram512,
-                }),
-                sasl.username.as_bytes(),
-                sasl.password.as_bytes(),
-            ),
-        };
-        let client = settings.client_id.as_bytes();
-        let channel = match &settings.tls {
-            None => channel::channel_connect_plain(
-                &endpoints,
-                timeout,
-                client,
-                mechanism,
-                user,
-                password,
-                MAX_SCRAM_ROUNDS,
-                max_response,
-            ),
-            Some((pem, name)) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Fail::Local(Error::Kafka("clock")))?
-                    .as_secs();
-                let host = name.clone().unwrap_or_else(|| host_of(addr).to_string());
-                channel::channel_connect_pem(
-                    &endpoints,
-                    timeout,
-                    host.as_bytes(),
-                    pem,
-                    now,
-                    client,
-                    mechanism,
-                    user,
-                    password,
-                    MAX_SCRAM_ROUNDS,
-                    max_response,
-                )
-            }
-        }
-        .map_err(channel_fail)?;
-        Ok(Self {
-            channel,
-            settings: settings.clone(),
-        })
-    }
-
-    /// Send one request and read its response body (after the header).
-    pub(crate) fn call(
-        &mut self,
-        key: i16,
-        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
-    ) -> KResult<Vec<u8>> {
-        let (version, _) = version_of(key)?;
-        let corr = i32::try_from(self.channel.next_id()).map_err(|_| Fail::Proto("correlation"))?;
-        let frame = encode(&Head {
-            version,
-            corr,
-            cid: &self.settings.client_id,
-        })?;
-        let max = u64::try_from(self.settings.max_response)
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        channel::channel_request(&mut self.channel, &frame, max).map_err(channel_fail)
-    }
-
-    /// Change the read timeout (group joins block for the rebalance).
-    pub(crate) fn set_read_timeout(&mut self, t: Duration) -> KResult<()> {
-        let ms = i32::try_from(t.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
-        channel::channel_set_timeout(&mut self.channel, ms).map_err(channel_fail)
-    }
-}
-
-fn host_of(addr: &str) -> &str {
-    if let Some(rest) = addr.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return &rest[..end];
-    }
-    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
 }
 
 // ----------------------------------------------------------------------
@@ -1458,8 +1380,5 @@ mod tests {
         assert_eq!(r.bytes().unwrap(), &[1, 2]);
         r.tags().unwrap();
         assert_eq!(r.rest(), 0);
-        assert_eq!(host_of("127.0.0.1:9092"), "127.0.0.1");
-        assert_eq!(host_of("[::1]:9092"), "::1");
-        assert_eq!(host_of("broker"), "broker");
     }
 }

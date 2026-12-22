@@ -1,0 +1,352 @@
+// The commands of the native pass, recorded once into a secondary command
+// buffer: expand the instances, build both acceleration structures, then draw
+// the mesh workgroups with ray-queried lighting. With deferred lighting the
+// mesh pass writes albedo and light energy to a material attachment, which a
+// full-screen triangle resolves into the color attachment within the same
+// rendering.
+
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, ASPECT_DEPTH};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+    IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    IMAGE_UNDEFINED,
+    STAGE_COLOR_ATTACHMENT_OUTPUT,
+    STAGE_COMPUTE_SHADER,
+    STAGE_EARLY_FRAGMENT_TESTS,
+    STAGE_FRAGMENT_SHADER,
+    STAGE_LATE_FRAGMENT_TESTS,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ,
+    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+    VK_ACCESS_SHADER_STORAGE_WRITE,
+};
+use self::acceleration::{Build, record_build};
+use self::cmem::{Block, addr, block_new, flush, put32, put64, release};
+use self::device::Device;
+use self::error::{Call, Kind, VkError, check, fail_with};
+use self::layout::{
+    BIND_POINT_COMPUTE,
+    BIND_POINT_GRAPHICS,
+    CommandBufferBeginInfo,
+    LOAD_OP_CLEAR,
+    ONE_F32_BITS,
+    QUEUE_FAMILY_IGNORED,
+    Rect2D,
+    RenderingAttachmentInfo,
+    RenderingInfo,
+    STORE_OP_STORE,
+    St,
+    U32_BYTES,
+    Viewport,
+    WORD_BYTES,
+};
+use self::native_layout::{
+    ACCESS_INPUT_ATTACHMENT_READ,
+    ACCESS_SHADER_READ,
+    ACCESS_STRUCTURE_READ,
+    ACCESS_STRUCTURE_WRITE,
+    BEGIN_INHERITANCE,
+    DEPENDENCY_BY_REGION,
+    DescriptorBindingInfo,
+    IMAGE_RENDERING_LOCAL_READ,
+    InheritanceInfo,
+    STAGE_ACCELERATION_BUILD,
+    STAGE_MESH_SHADER,
+    STORE_OP_DONT_CARE,
+};
+use self::queue::{Barrier, ImageDep, dependency_of, image_barrier, memory_barrier};
+
+const BIND_COMMAND: Str = "vkCmdBindDescriptorBuffersEXT";
+const OFFSETS_COMMAND: Str = "vkCmdSetDescriptorBufferOffsetsEXT";
+const MESH_COMMAND: Str = "vkCmdDrawMeshTasksEXT";
+// The one triangle that covers the viewport for the lighting pass.
+const COVER_VERTICES: u32 = 3;
+// The invocations of one expansion workgroup, the shader's `BLOCK`.
+pub const NATIVE_BLOCK: u32 = 64;
+// The background color as binary32 bits: 0.02, 0.04, 0.08 and 1.
+const BACKGROUND_RED: u32 = 0x3ca3d70a;
+const BACKGROUND_GREEN: u32 = 0x3d23d70a;
+const BACKGROUND_BLUE: u32 = 0x3da3d70a;
+
+// Everything the recording names.
+pub copy struct NativeCommands {
+    pub command: u64,
+    pub layout: u64,
+    pub compute: u64,
+    pub graphics: u64,
+    // The lighting pipeline and its material image and view, each 0 for
+    // forward lighting.
+    pub lighting: u64,
+    pub material_image: u64,
+    pub material_view: u64,
+    pub table_address: u64,
+    pub table_usage: u32,
+    pub count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color_view: u64,
+    pub depth_image: u64,
+    pub depth_view: u64,
+    pub bottom: Build,
+    pub top: Build,
+}
+
+fn begin(command: u64)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let inherit_at = CommandBufferBeginInfo::Bytes;
+    let mut s = block_new(inherit_at + InheritanceInfo::Bytes);
+    put32(inout s, 0, St::CommandBufferBeginInfo);
+    put64(inout s, BEGIN_INHERITANCE, addr(in s, inherit_at));
+    put32(inout s, inherit_at, St::CommandBufferInheritanceInfo);
+    flush(in s);
+    let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
+    release(in s);
+    check(rc, Call::BeginCommandBuffer);
+}
+
+fn bind_table(in d: Device, c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkCmdBindDescriptorBuffersEXT(d.device, in BIND_COMMAND.as_bytes());
+    let bind = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let load = IgnisVk::load_vkCmdSetDescriptorBufferOffsetsEXT(
+        d.device,
+        in OFFSETS_COMMAND.as_bytes(),
+    );
+    let offsets = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    // The buffer index 0 at offset 0, after the binding info.
+    let index_at = DescriptorBindingInfo::Bytes;
+    let offset_at = index_at + WORD_BYTES;
+    let mut s = block_new(offset_at + WORD_BYTES);
+    put32(inout s, 0, St::DescriptorBufferBindingInfo);
+    put64(inout s, DescriptorBindingInfo::Address, c.table_address);
+    put32(inout s, DescriptorBindingInfo::Usage, c.table_usage);
+    flush(in s);
+    IgnisVk::vkCmdBindDescriptorBuffersEXT(bind, c.command, 1, s.base);
+    IgnisVk::vkCmdSetDescriptorBufferOffsetsEXT(
+        offsets,
+        c.command,
+        BIND_POINT_COMPUTE,
+        c.layout,
+        0,
+        1,
+        addr(in s, index_at),
+        addr(in s, offset_at),
+    );
+    IgnisVk::vkCmdSetDescriptorBufferOffsetsEXT(
+        offsets,
+        c.command,
+        BIND_POINT_GRAPHICS,
+        c.layout,
+        0,
+        1,
+        addr(in s, index_at),
+        addr(in s, offset_at),
+    );
+    release(in s);
+}
+
+fn barrier(src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) -> Barrier {
+    Barrier { src_stage, src_access, dst_stage, dst_access }
+}
+
+// The expansion, then the bottom structure over its vertices and the top
+// structure over that, each visible to what reads it next.
+fn record_builds(in d: Device, c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_COMPUTE, c.compute);
+    let groups = (widen_u64(c.count) + widen_u64(NATIVE_BLOCK) -% 1) / widen_u64(NATIVE_BLOCK);
+    IgnisVk::vkCmdDispatch(c.command, narrow_u32(groups), 1, 1);
+    memory_barrier(
+        c.command,
+        barrier(
+            STAGE_COMPUTE_SHADER,
+            VK_ACCESS_SHADER_STORAGE_WRITE,
+            STAGE_ACCELERATION_BUILD | STAGE_MESH_SHADER,
+            ACCESS_SHADER_READ,
+        ),
+    );
+    record_build(in d, c.command, c.bottom);
+    memory_barrier(
+        c.command,
+        barrier(
+            STAGE_ACCELERATION_BUILD,
+            ACCESS_STRUCTURE_WRITE,
+            STAGE_ACCELERATION_BUILD | STAGE_FRAGMENT_SHADER,
+            ACCESS_STRUCTURE_READ,
+        ),
+    );
+    record_build(in d, c.command, c.top);
+    memory_barrier(
+        c.command,
+        barrier(
+            STAGE_ACCELERATION_BUILD,
+            ACCESS_STRUCTURE_WRITE,
+            STAGE_FRAGMENT_SHADER,
+            ACCESS_STRUCTURE_READ,
+        ),
+    );
+}
+
+// The depth and material targets are private and cleared by every draw. Each
+// discard follows the writes of the recording's previous execution.
+fn discard_targets(c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    image_barrier(
+        c.command,
+        ImageDep {
+            image: c.depth_image,
+            aspect: ASPECT_DEPTH,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            old_layout: IMAGE_UNDEFINED,
+            new_layout: IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            barrier: barrier(
+                STAGE_EARLY_FRAGMENT_TESTS | STAGE_LATE_FRAGMENT_TESTS,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+                STAGE_EARLY_FRAGMENT_TESTS | STAGE_LATE_FRAGMENT_TESTS,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ,
+            ),
+            src_family: QUEUE_FAMILY_IGNORED,
+            dst_family: QUEUE_FAMILY_IGNORED,
+        },
+    );
+    if c.material_image == 0 {
+        return;
+    }
+    image_barrier(
+        c.command,
+        ImageDep {
+            image: c.material_image,
+            aspect: ASPECT_COLOR,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            old_layout: IMAGE_UNDEFINED,
+            new_layout: IMAGE_RENDERING_LOCAL_READ,
+            barrier: barrier(
+                STAGE_COLOR_ATTACHMENT_OUTPUT | STAGE_FRAGMENT_SHADER,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+                STAGE_COLOR_ATTACHMENT_OUTPUT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+            ),
+            src_family: QUEUE_FAMILY_IGNORED,
+            dst_family: QUEUE_FAMILY_IGNORED,
+        },
+    );
+}
+
+fn put_attachment(inout s: Block, at: u64, view: u64, layout: u32, store: u32)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::RenderingAttachmentInfo);
+    put64(inout s, at + RenderingAttachmentInfo::View, view);
+    put32(inout s, at + RenderingAttachmentInfo::Layout, layout);
+    put32(inout s, at + RenderingAttachmentInfo::Load, LOAD_OP_CLEAR);
+    put32(inout s, at + RenderingAttachmentInfo::Store, store);
+}
+
+// A color attachment cleared to the background.
+fn put_background(inout s: Block, at: u64, view: u64, layout: u32, store: u32)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put_attachment(inout s, at, view, layout, store);
+    let clear = at + RenderingAttachmentInfo::Clear;
+    put32(inout s, clear, BACKGROUND_RED);
+    put32(inout s, clear + U32_BYTES, BACKGROUND_GREEN);
+    put32(inout s, clear + 2 * U32_BYTES, BACKGROUND_BLUE);
+    put32(inout s, clear + 3 * U32_BYTES, ONE_F32_BITS);
+}
+
+// Resolves the material the mesh pass wrote into the color attachment.
+fn record_lighting(c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    dependency_of(
+        c.command,
+        barrier(
+            STAGE_COLOR_ATTACHMENT_OUTPUT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+            STAGE_FRAGMENT_SHADER,
+            ACCESS_INPUT_ATTACHMENT_READ,
+        ),
+        DEPENDENCY_BY_REGION,
+    );
+    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.lighting);
+    IgnisVk::vkCmdDraw(c.command, COVER_VERTICES, 1, 0, 0);
+}
+
+fn record_draw(in d: Device, c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkCmdDrawMeshTasksEXT(d.device, in MESH_COMMAND.as_bytes());
+    let mesh = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let deferred = c.lighting != 0;
+    let color_count: u32 = if deferred { 2 } else { 1 };
+    // The material attachment, when there is one, then the color attachment.
+    let color_at = RenderingInfo::Bytes;
+    let last_at = color_at + widen_u64(color_count -% 1) * RenderingAttachmentInfo::Bytes;
+    let depth_at = last_at + RenderingAttachmentInfo::Bytes;
+    let viewport_at = depth_at + RenderingAttachmentInfo::Bytes;
+    let scissor_at = viewport_at + Viewport::Bytes;
+    let mut s = block_new(scissor_at + Rect2D::Bytes);
+    put32(inout s, 0, St::RenderingInfo);
+    put32(inout s, RenderingInfo::Width, c.width);
+    put32(inout s, RenderingInfo::Height, c.height);
+    put32(inout s, RenderingInfo::LayerCount, 1);
+    put32(inout s, RenderingInfo::ColorCount, color_count);
+    put64(inout s, RenderingInfo::Color, addr(in s, color_at));
+    put64(inout s, RenderingInfo::Depth, addr(in s, depth_at));
+    if deferred {
+        put_background(
+            inout s,
+            color_at,
+            c.material_view,
+            IMAGE_RENDERING_LOCAL_READ,
+            STORE_OP_DONT_CARE,
+        );
+    }
+    put_background(inout s, last_at, c.color_view, IMAGE_COLOR_ATTACHMENT_OPTIMAL, STORE_OP_STORE);
+    put_attachment(
+        inout s,
+        depth_at,
+        c.depth_view,
+        IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        STORE_OP_DONT_CARE,
+    );
+    put32(inout s, depth_at + RenderingAttachmentInfo::Clear, ONE_F32_BITS);
+    put32(inout s, viewport_at + Viewport::Width, nearest_f32(c.width).to_bits());
+    put32(inout s, viewport_at + Viewport::Height, nearest_f32(c.height).to_bits());
+    put32(inout s, viewport_at + Viewport::MaxDepth, ONE_F32_BITS);
+    put32(inout s, scissor_at + Rect2D::Width, c.width);
+    put32(inout s, scissor_at + Rect2D::Height, c.height);
+    flush(in s);
+    IgnisVk::vkCmdBeginRendering(c.command, s.base);
+    IgnisVk::vkCmdBindPipeline(c.command, BIND_POINT_GRAPHICS, c.graphics);
+    IgnisVk::vkCmdSetViewport(c.command, 0, 1, addr(in s, viewport_at));
+    IgnisVk::vkCmdSetScissor(c.command, 0, 1, addr(in s, scissor_at));
+    IgnisVk::vkCmdDrawMeshTasksEXT(mesh, c.command, c.count, 1, 1);
+    if deferred {
+        record_lighting(c);
+    }
+    IgnisVk::vkCmdEndRendering(c.command);
+    release(in s);
+}
+
+// Records the whole pass into `c.command`, which must not be pending.
+pub fn record_native(in d: Device, c: NativeCommands)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    begin(c.command);
+    bind_table(in d, c);
+    record_builds(in d, c);
+    discard_targets(c);
+    record_draw(in d, c);
+    check(IgnisVk::vkEndCommandBuffer(c.command), Call::EndCommandBuffer);
+}

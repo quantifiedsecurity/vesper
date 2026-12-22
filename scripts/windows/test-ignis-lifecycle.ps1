@@ -69,22 +69,19 @@ $windows = (Join-Path $vesper 'windows').Replace('\', '/')
 $shader = (Join-Path $vesper 'shader').Replace('\', '/')
 $hash = (Join-Path $root 'packages/vesper-std/hash').Replace('\', '/')
 $envPackage = (Join-Path $root 'packages/vesper-std/env').Replace('\', '/')
-$build = Get-Content -Raw -LiteralPath (Join-Path $ignis 'BUILD.bazel')
-$decl = [regex]::Match($build, '(?ms)^SOURCES = \[\r?\n(.*?)^\]')
-if (!$decl.Success) {
-    throw 'Could not read the Ignis planner source order from BUILD.bazel.'
-}
-$names = [regex]::Matches($decl.Groups[1].Value, '"([a-z0-9_]+\.ves)"')
-if ($names.Count -eq 0) {
-    throw 'The Ignis planner source list is empty.'
+# The planner sources are modules of a package. The lifecycle test joins them
+# into one module, without the statements that import one from another.
+$modules = Get-ChildItem -LiteralPath (Join-Path $vesper 'src') -Filter '*.ves' | Where-Object Name -ne 'lib.ves' | Sort-Object Name
+if (!$modules) {
+    throw 'The Ignis planner has no source modules.'
 }
 
 $scratchPrefix = 'vesper-ignis-lifecycle-'
 $scratch = [IO.Directory]::CreateTempSubdirectory($scratchPrefix)
 try {
     $sourceDir = [IO.Directory]::CreateDirectory((Join-Path $scratch.FullName 'src'))
-    $source = foreach ($name in $names) {
-        Get-Content -Raw -LiteralPath (Join-Path $vesper ('src/' + $name.Groups[1].Value))
+    $source = foreach ($module in $modules) {
+        (Get-Content -Raw -LiteralPath $module.FullName) -replace '(?m)^use self::[^;]*;\r?\n', ''
     }
     $fixtures = foreach ($name in @('windows_lifecycle.ves', 'windows_compute_lifecycle.ves')) {
         Get-Content -Raw -LiteralPath (Join-Path $vesper ('tests/' + $name))

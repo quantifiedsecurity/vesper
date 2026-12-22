@@ -1,0 +1,103 @@
+// The connection pool against a loopback listener. The program has two roles:
+// the listener, and the client it starts as `client <port>`.
+use @vesper-std/env::{arg_bytes, current_exe_bytes};
+use @vesper-std/fs::IoError;
+use @vesper-std/process::{arg_bytes as proc_arg, command_path, release, spawn};
+use @vesper/flux-pulse::tcp_startup;
+use self::client::{decimal_text, run_client};
+use self::server::{close_listener, open_listener, serve};
+
+const CLIENT_ROLE: Str = "client";
+const ROLE_ARGUMENT: u64 = 1;
+const PORT_ARGUMENT: u64 = 2;
+const DECIMAL: u64 = 10;
+// Exit statuses of the listener's side.
+const NO_LISTENER: u64 = 100;
+const NO_CLIENT: u64 = 101;
+const UNSERVED: u64 = 102;
+
+fn decimal(in digits: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..digits.len() {
+        let digit = digits.try_get(i).unwrap_or(b'0') -% b'0';
+        value = value *% DECIMAL +% widen_u64(widen_u32(digit));
+    }
+    value
+}
+
+// The path of this program.
+fn own_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        Option::Some(current_exe_bytes())
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Serve the client this program starts as `client <port>` and return the
+// client's exit status. The client's socket timeouts and the listener's
+// waits bound both sides.
+fn listener_side(fd: u64, port: u64) -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[Listener]] {
+    let path = match own_path() {
+        Option::Some(path) => path,
+        Option::None => return NO_CLIENT,
+    };
+    let mut command = command_path(in path.as_slice());
+    proc_arg(inout command, in CLIENT_ROLE.as_bytes());
+    let text = decimal_text(port);
+    proc_arg(inout command, in text.as_slice());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return NO_CLIENT,
+    };
+    let served = serve(fd);
+    let waited = child.wait();
+    release(sink child);
+    let status = match waited {
+        Result::Ok(status) => if status.exited {
+            wrapping_u64(status.code)
+        } else {
+            NO_CLIENT
+        },
+        Result::Err(_) => NO_CLIENT,
+    };
+    if status == 0 && !served {
+        return UNSERVED;
+    }
+    status
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Ffi[Listener],
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory]
+    ] {
+    if let Option::Some(role) = arg_bytes(ROLE_ARGUMENT) {
+        let digits = match arg_bytes(PORT_ARGUMENT) {
+            Option::Some(digits) => digits,
+            Option::None => return NO_CLIENT,
+        };
+        return run_client(decimal(in digits.as_slice()));
+    }
+    // Windows sockets need starting; elsewhere this is 0.
+    if tcp_startup() != 0 {
+        return NO_LISTENER;
+    }
+    let mut fd: u64 = 0;
+    let port = open_listener(inout fd);
+    if port == 0 {
+        return NO_LISTENER;
+    }
+    let status = listener_side(fd, port);
+    close_listener(fd);
+    status
+}

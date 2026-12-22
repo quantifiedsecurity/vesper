@@ -1,0 +1,143 @@
+// The frame graph of @vesper/ignis-vulkan-scene declared to the planner: one
+// direct queue, the plan's resources in order and one pass for each of its
+// passes, so planner pass and resource indices are the graph's own.
+use @vesper/ignis-vulkan-scene::frame::{PlanResource, PlanUse, SPLIT_BARRIERS, ScenePlan};
+use @vesper/ignis-vulkan::translate::{
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_RENDER_TARGET,
+    LAYOUT_UNDEFINED,
+    LAYOUT_UNORDERED_ACCESS,
+};
+use @vesper/ignis::assemble::graph_plan;
+use @vesper/ignis::d3d12::{Layout, QueueKind};
+use @vesper/ignis::graph::{
+    Graph,
+    PassOutcome,
+    QueueOutcome,
+    ResourceOutcome,
+    SubresourceRange,
+    UseDesc,
+    graph_add_buffer,
+    graph_add_pass,
+    graph_add_queue,
+    graph_add_texture,
+    graph_new,
+    max_u64,
+    none32,
+};
+use @vesper/ignis::plan_order::{PlanFault, PlanOut};
+
+// The layouts the scene's frame graph names, as planner values.
+fn planner_layout(raw: u32) -> Option[Layout] {
+    if raw == LAYOUT_UNDEFINED {
+        Option::Some(Layout::Undefined)
+    } else if raw == LAYOUT_UNORDERED_ACCESS {
+        Option::Some(Layout::UnorderedAccess)
+    } else if raw == LAYOUT_RENDER_TARGET {
+        Option::Some(Layout::RenderTarget)
+    } else if raw == LAYOUT_COPY_SOURCE {
+        Option::Some(Layout::CopySource)
+    } else {
+        Option::None
+    }
+}
+
+// Every mip, slice and plane of a texture.
+fn every_subresource() -> SubresourceRange {
+    SubresourceRange {
+        first_mip: 0,
+        mip_count: none32(),
+        first_slice: 0,
+        slice_count: none32(),
+        first_plane: 0,
+        plane_count: none32(),
+    }
+}
+
+// The planner's access of one use: a whole texture, or a whole buffer.
+fn use_desc(use_: PlanUse) -> Option[UseDesc] {
+    let layout = match planner_layout(use_.layout) {
+        Option::Some(layout) => layout,
+        Option::None => return Option::None,
+    };
+    let size: u64 = if use_.has_layout { 0 } else { max_u64() };
+    Option::Some(
+        UseDesc {
+            foreign: false,
+            resource: wrapping_u32(use_.resource),
+            bytes: !use_.has_layout,
+            offset: 0,
+            size,
+            range: every_subresource(),
+            access: use_.access,
+            sync: use_.sync,
+            has_layout: use_.has_layout,
+            layout,
+        },
+    )
+}
+
+fn add_resource(inout g: Graph, resource: PlanResource) -> bool {
+    let added = if resource.texture {
+        graph_add_texture(inout g, 1, 1, 1, Layout::Undefined, false, Layout::Undefined)
+    } else {
+        graph_add_buffer(inout g, resource.bytes)
+    };
+    match added {
+        ResourceOutcome::Added(_) => true,
+        _ => false,
+    }
+}
+
+fn declare(inout g: Graph, in scene: ScenePlan) -> bool {
+    match graph_add_queue(inout g, QueueKind::Direct) {
+        QueueOutcome::Added(_) => {},
+        _ => return false,
+    }
+    for i in 0..scene.resources.len() {
+        let resource = match scene.resources.try_get(i) {
+            Option::Some(resource) => resource,
+            Option::None => return false,
+        };
+        if !add_resource(inout g, resource) {
+            return false;
+        }
+    }
+    let mut descs = ChunkSeq::new[UseDesc]();
+    for i in 0..scene.passes.len() {
+        let pass = match scene.passes.try_get(i) {
+            Option::Some(pass) => pass,
+            Option::None => return false,
+        };
+        descs.clear();
+        for at in 0..pass.use_count {
+            let desc = match scene.uses.try_get(pass.first_use +% at) {
+                Option::Some(use_) => use_desc(use_),
+                Option::None => Option::None,
+            };
+            match desc {
+                Option::Some(desc) => descs.push(desc),
+                Option::None => return false,
+            };
+        }
+        match graph_add_pass(inout g, 0, in descs.as_slice()) {
+            PassOutcome::Added(_) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// The plan of `scene`'s frame graph, or `None` when the planner refuses it.
+pub fn plan_scene(in scene: ScenePlan) -> Option[PlanOut] {
+    let mut g = graph_new();
+    if !declare(inout g, in scene) {
+        return Option::None;
+    }
+    let plan = graph_plan(in g, SPLIT_BARRIERS);
+    if plan.fault == PlanFault::NoFault {
+        Option::Some(plan)
+    } else {
+        Option::None
+    }
+}

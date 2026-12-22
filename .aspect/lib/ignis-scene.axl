@@ -1,0 +1,170 @@
+"""The Ignis Vulkan scene kernels, and the recorded frames of the Vulkan scene executable."""
+
+load("./process.axl", "check", "command", "exit_code")
+
+LANES = 16
+BLOCK = 8
+SCENE_ENTRIES = ["reduce", "motion", "depth", "visibility", "cull", "lighting"]
+
+_IGNIS = "crates/vesper-ignis-vulkan"
+_KERNEL_SOURCES = _IGNIS + "/vesper/scene/data/"
+_SHADERS = _IGNIS + "/shaders/"
+_FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
+_PRESENT = _IGNIS + "/vesper/present"
+# The inputs and expected outputs, described in the README beside them.
+_FRAMES = _IGNIS + "/goldens/scene/"
+_HOST_SHADERS = ["fill", "invert"]
+# One scene each, for the modes that take a single record.
+_SINGLE = ["tail-t0", "tail-t1", "tail-t2", "tail-t4", "empty", "shadow"]
+_REFUSED_SEQUENCES = ["truncated", "capacity", "resolution", "color"]
+_STREAM_MODES = ["--scene-stream", "--scene-epoll"]
+_MAX_SLOTS = 8
+_REFUSED_SLOTS = ["0", "9", "10", "two"]
+# The scene executable's exit codes for input it refuses and for an export the
+# device cannot make.
+_REFUSED = 1
+_UNAVAILABLE = 77
+# An exported frame starts with its plane: width, height, offset and stride.
+_PLANE_HEADER_BYTES = 16
+_PLANE_EXTENT_BYTES = 8
+# Lavapipe exports sync files and DMA-BUFs through this device.
+_UDMABUF = "/dev/udmabuf"
+
+def scene_source(ctx, root, entry):
+    """Composes a scene kernel as vesper/scene/src/shaders.ves does."""
+    path = root + "/" + _KERNEL_SOURCES
+    source = "const LANES: u32 = %du;\nconst BLOCK: u32 = %du;\n" % (LANES, BLOCK)
+    if entry != "reduce":
+        source += ctx.std.fs.read_to_string(path + "tile.wgsl")
+        mode = "read_write" if entry in ["motion", "cull"] else "read"
+        source += "@group(0) @binding(1) var<storage, %s> tiles: array<Tile>;\n" % mode
+        if entry != "cull":
+            source += ctx.std.fs.read_to_string(path + "geometry.wgsl")
+            if entry != "motion":
+                source += ctx.std.fs.read_to_string(path + "primary.wgsl")
+    return source + ctx.std.fs.read_to_string(path + entry + ".wgsl")
+
+def _build(ctx, root, compiler, package, output):
+    check(ctx, compiler, ["build", root + "/" + package, "-o", output], root)
+
+def _modules(ctx, root, compiler, work):
+    # The SPIR-V modules in the scene executable's argument order.
+    frontend = work + "/scene-wgsl"
+    _build(ctx, root, compiler, _FRONTEND, frontend)
+    sources = [("scene_" + entry, scene_source(ctx, root, entry)) for entry in SCENE_ENTRIES]
+    sources += [(entry, ctx.std.fs.read_to_string(root + "/" + _SHADERS + entry + ".wgsl")) for entry in _HOST_SHADERS]
+    modules = []
+    for name, source in sources:
+        path = work + "/" + name + ".wgsl"
+        ctx.std.fs.write(path, source)
+        module = work + "/" + name + ".spv"
+        check(ctx, frontend, [path, module], root)
+        modules.append(module)
+    return modules
+
+def _run(ctx, run, mode, input, extra = [], launcher = [], validate = True, environment = {}):
+    # Runs one mode over a recorded input and returns its exit code. With
+    # `validate`, the run also fails on a missing or reporting validation layer.
+    if ctx.std.fs.exists(run.output):
+        ctx.std.fs.remove_file(run.output)
+    argv = launcher + [run.present, mode, run.frames + input, run.output] + run.modules + extra
+    env = {"VK_DRIVER_FILES": run.driver}
+    env.update(environment)
+    if validate:
+        env.update(run.validation.environment)
+    result = command(ctx, argv[0], argv[1:], run.work, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if validate:
+        # xvfb-run merges its program's standard error into standard output.
+        diagnostics = result.stderr + result.stdout
+        reported = [tag for tag in run.validation.errors if tag in diagnostics]
+        if run.validation.inserted not in diagnostics or reported:
+            ctx.std.io.stderr.write(diagnostics)
+            ctx.std.process.exit(1, "%s %s: validation was missing or reported an error" % (mode, input))
+    return exit_code(result.status)
+
+def _fail(ctx, mode, input, message):
+    ctx.std.process.exit(1, "%s %s: %s" % (mode, input, message))
+
+def _matches(ctx, run, mode, input, expected, extra = [], launcher = [], validate = True, environment = {}):
+    code = _run(ctx, run, mode, input, extra, launcher, validate, environment)
+    if code != 0:
+        _fail(ctx, mode, input, "exit code %d" % code)
+    check(ctx, "cmp", [run.output, run.frames + expected], run.work)
+
+def _refuses(ctx, run, mode, input, extra = [], environment = {}, launcher = []):
+    code = _run(ctx, run, mode, input, extra, launcher, False, environment)
+    if code != _REFUSED or ctx.std.fs.exists(run.output):
+        _fail(ctx, mode, input, "not refused without output (exit code %d)" % code)
+
+def _exports(ctx, run, mode, unavailable_allowed):
+    # An exported frame is its plane followed by the frame a copy read back.
+    code = _run(ctx, run, mode, "tail-t0.in")
+    if unavailable_allowed and code == _UNAVAILABLE and not ctx.std.fs.exists(run.output):
+        ctx.std.io.stdout.write("%s: the device cannot export\n" % mode)
+        return
+    if code != 0:
+        _fail(ctx, mode, "tail-t0.in", "exit code %d" % code)
+    check(ctx, "cmp", ["-n", str(_PLANE_EXTENT_BYTES), run.output, run.frames + "plane-extent.out"], run.work)
+    check(ctx, "cmp", ["-i", "%d:0" % _PLANE_HEADER_BYTES, run.output, run.frames + "tail-t0.out"], run.work)
+
+def check_scene_frames(ctx, root, compiler, work, driver, validation):
+    """Runs the scene executable in every mode against its recorded frames.
+
+    `validation` has the `environment` that loads the validation layer, the
+    loader line that proves it was `inserted` and the `errors` it reports.
+    """
+    present = work + "/ignis-vulkan-present"
+    _build(ctx, root, compiler, _PRESENT, present)
+    run = struct(
+        present = present,
+        modules = _modules(ctx, root, compiler, work),
+        frames = root + "/" + _FRAMES,
+        output = work + "/scene.out",
+        work = work,
+        driver = driver,
+        validation = validation,
+    )
+    xvfb = ["xvfb-run", "-a"]
+    for name in _SINGLE:
+        _matches(ctx, run, "--scene", name + ".in", name + ".out")
+    _matches(ctx, run, "--scene", "viewport.in", "viewport.out")
+    _refuses(ctx, run, "--scene", "refused-single.in")
+
+    # With a slot for every frame no slot is reused. The layer reports hazards
+    # for slots reused after a host wait, so smaller rings run without it.
+    every_slot = [str(_MAX_SLOTS)]
+    _matches(ctx, run, "--scene-sequence", "sequence.in", "sequence.out", every_slot)
+    _matches(ctx, run, "--scene-sequence", "sequence.in", "sequence.out", validate = False)
+    for slots in range(1, _MAX_SLOTS + 1):
+        _matches(ctx, run, "--scene-sequence", "ring.in", "ring.out", [str(slots)], validate = False)
+    for slots in _REFUSED_SLOTS:
+        _refuses(ctx, run, "--scene-sequence", "sequence.in", [slots])
+    for name in _REFUSED_SEQUENCES:
+        _refuses(ctx, run, "--scene-sequence", "refused-sequence-" + name + ".in")
+
+    assets = run.frames + "stream.assets"
+    for mode in _STREAM_MODES:
+        _matches(ctx, run, mode, "stream.in", "stream.out", [assets] + every_slot)
+        _matches(ctx, run, mode, "stream.in", "stream.out", [assets], validate = False)
+        _refuses(ctx, run, mode, "refused-stream-offset.in", [assets])
+        _refuses(ctx, run, mode, "refused-stream-manifest.in", [assets])
+        _refuses(ctx, run, mode, "stream.in", [run.frames + "refused-stream.assets"])
+
+    _matches(ctx, run, "--scene-present", "sequence.in", "sequence.out", launcher = xvfb)
+    _refuses(ctx, run, "--scene-present", "sequence.in", environment = {"DISPLAY": ""})
+
+    _exports(ctx, run, "--scene-opaque-fd", False)
+    _exports(ctx, run, "--scene-dma-buf", True)
+    if ctx.std.fs.exists(_UDMABUF):
+        _matches(ctx, run, "--scene-syncfd", "sequence.in", "sequence.out", every_slot)
+    else:
+        ctx.std.io.stdout.write("--scene-syncfd skipped: the host has no %s\n" % _UDMABUF)
+
+    display = ctx.std.env.var("WAYLAND_DISPLAY")
+    if display:
+        wayland = {"GDK_BACKEND": "wayland", "WAYLAND_DISPLAY": display}
+        _matches(ctx, run, "--scene-wayland", "viewport.in", "viewport.out", environment = wayland, validate = False)
+        _refuses(ctx, run, "--scene-wayland", "viewport.in", environment = {"WAYLAND_DISPLAY": work + "/missing", "WAYLAND_SOCKET": ""})
+    else:
+        ctx.std.io.stdout.write("--scene-wayland skipped: WAYLAND_DISPLAY is not set\n")
+    ctx.std.io.stdout.write("PASS the scene executable matches its recorded frames\n")

@@ -1,0 +1,534 @@
+// Live checks of @vesper/ignis-vulkan-display under an X server. Each check
+// prints one line and the program exits 0 only when every check passed. The
+// Vulkan validation layer (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation)
+// reports its errors on its own; the CI task fails on any of them.
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ignis-vulkan-device::device::{
+    Device,
+    FLAG_DMA_BUF,
+    close,
+    config_default,
+    has_flag,
+    open,
+};
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
+    texture_create,
+    texture_destroy,
+    texture_info_new,
+};
+use @vesper/ignis-vulkan-display::display::{render_export, renderer_present};
+use @vesper/ignis-vulkan-display::notice::{
+    FrameNotice,
+    NoticeExport,
+    frame_notice,
+    notice_close,
+    notice_watch,
+    renderer_exports,
+};
+use @vesper/ignis-vulkan-presentation::dma_buf::{
+    export_frame,
+    export_texture_create,
+    frame_close,
+    frame_stride,
+};
+use @vesper/ignis-vulkan-presentation::swapchain::{
+    Swapchain,
+    swapchain_desc_default,
+    swapchain_destroy,
+    swapchain_new,
+};
+use @vesper/ignis-vulkan-presentation::syncfd::{Exports, exports_open};
+use @vesper/ignis-vulkan-presentation::waiter::{
+    SyncFdWaiter,
+    waiter_close,
+    waiter_new,
+    waiter_poll,
+};
+use @vesper/ignis-vulkan-presentation::xcb::{
+    XcbWindow,
+    window_destroy,
+    window_open,
+    window_read_pixels,
+};
+use @vesper/ignis-vulkan-render::renderer::{
+    Receipt,
+    Renderer,
+    renderer_create,
+    renderer_create_into,
+    renderer_destroy,
+    renderer_pixels,
+    renderer_submit,
+    renderer_visible,
+    renderer_wait,
+};
+use @vesper/ignis-vulkan-render::status::{RenderStatus, render_ok};
+use @vesper/ignis-vulkan-scene::config::{SceneConfig, scene_config};
+use @vesper/ignis-vulkan-scene::data::{Instance, Scene, Triangle, Vec3, scene_ids, scene_new};
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const WIDTH: u32 = 33;
+const HEIGHT: u32 = 17;
+const TIMEOUT_NS: u64 = 30_000_000_000;
+const PIXEL_BYTES: u64 = 4;
+// A present may still be queued when it returns, so the window is read again.
+const DISPLAY_TRIES: u32 = 5000;
+const TOKEN_FIRST: u64 = 7;
+const TOKEN_SECOND: u64 = 9;
+// The second notice is watched only once the first has been reported.
+const WAITER_CAPACITY: u32 = 1;
+
+fn say(in line: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in line.as_bytes());
+        write_stdout(in "\n".as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn expect(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if !passed {
+        let _ = say(in "FAILED:");
+        let _ = say(in name);
+    }
+    passed
+}
+
+fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+// A blue wall behind a small red triangle.
+fn test_scene() -> Option[Scene] {
+    let mut instances = ChunkSeq::new[Instance]();
+    let still = vec3(0.0, 0.0, 0.0);
+    instances.push(
+        Instance {
+            position: vec3(0.0, 0.0, 0.5),
+            velocity: still,
+            first: 0,
+            count: 1,
+            occluder: true,
+        },
+    );
+    instances.push(
+        Instance {
+            position: vec3(0.0, 0.0, 0.25),
+            velocity: still,
+            first: 1,
+            count: 1,
+            occluder: false,
+        },
+    );
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(
+        Triangle {
+            a: vec3(-1.0, -1.0, 0.0),
+            b: vec3(3.0, -1.0, 0.0),
+            c: vec3(-1.0, 3.0, 0.0),
+            albedo: vec3(0.0, 0.0, 1.0),
+        },
+    );
+    triangles.push(
+        Triangle {
+            a: vec3(-0.2, -0.2, 0.0),
+            b: vec3(0.2, -0.2, 0.0),
+            c: vec3(0.0, 0.2, 0.0),
+            albedo: vec3(1.0, 0.0, 0.0),
+        },
+    );
+    let mut ids = scene_ids();
+    match scene_new(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Result::Ok(scene) => Option::Some(scene),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn config() -> SceneConfig {
+    scene_config(WIDTH, HEIGHT, 2, 2)
+}
+
+// Renders one frame and copies its pixels into `pixels`.
+fn reference(in d: Device, in scene: Scene, inout pixels: ChunkSeq[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, config(), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = renderer_submit(in d, inout r, in scene, 0.0);
+            let ok = render_ok(frame.status)
+                && render_ok(renderer_wait(in d, inout r, frame.receipt, TIMEOUT_NS))
+                && render_ok(renderer_pixels(in r, frame.receipt, inout pixels));
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => false,
+    }
+}
+
+// Whether the window comes to hold `expected`.
+fn shows(in window: XcbWindow, in expected: Slice[u8]) -> bool eff [Ffi[IgnisHost], Ffi[LibC]] {
+    let mut tries: u32 = 0;
+    while tries < DISPLAY_TRIES {
+        let read = window_read_pixels(in window);
+        if read.status.kind == Kind::Ok && read.rgba.as_slice().eq(in expected) {
+            return true;
+        }
+        tries = tries +% 1;
+    }
+    false
+}
+
+// Presents a frame of a renderer that keeps color on the GPU, or that also
+// reads it back, and reads the window.
+fn present(
+    in d: Device,
+    in scene: Scene,
+    in window: XcbWindow,
+    inout chain: Swapchain,
+    with_readback: bool,
+    in expected: Slice[u8],
+) -> bool eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, config(), with_readback, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = renderer_submit(in d, inout r, in scene, 0.0);
+            let ok = render_ok(frame.status)
+                && render_ok(renderer_wait(in d, inout r, frame.receipt, TIMEOUT_NS))
+                && render_ok(renderer_present(in d, in r, frame.receipt, inout chain))
+                && shows(in window, in expected);
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => false,
+    }
+}
+
+fn presented(in d: Device, in scene: Scene, in window: XcbWindow, in expected: Slice[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            let mut chain = swapchain_new(in d, in window, swapchain_desc_default());
+            let mut ok = expect(
+                present(in d, in scene, in window, inout chain, false, in expected),
+                in "present: a frame kept on the GPU reaches the window",
+            );
+            ok = expect(
+                present(in d, in scene, in window, inout chain, true, in expected),
+                in "present: a frame with readback reaches the window",
+            )
+                && ok;
+            swapchain_destroy(in d, sink chain);
+            ok
+        } with {
+            return ok => ok,
+            raise(_, _) => expect(false, in "present: the swapchain is created"),
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => expect(false, in "present: the swapchain is created"),
+    }
+}
+
+fn check_present(in d: Device, in scene: Scene, in expected: Slice[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let window = window_open(in "".as_bytes(), WIDTH, HEIGHT);
+                let ok = presented(in d, in scene, in window, in expected);
+                window_destroy(sink window);
+                ok
+            } with {
+                return ok => ok,
+                raise(_, _) => expect(false, in "present: a window is opened"),
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => expect(false, in "present: a window is opened"),
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => expect(false, in "present: a window is opened"),
+    }
+}
+
+// A renderer that draws into an image of the caller's.
+fn lent(in d: Device, in scene: Scene, in output: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create_into(in d, config(), in output, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = renderer_submit(in d, inout r, in scene, 0.0);
+            let mut read = RenderStatus::Rendered;
+            let ok = render_ok(frame.status)
+                && render_ok(renderer_wait(in d, inout r, frame.receipt, TIMEOUT_NS))
+                && renderer_visible(in r, frame.receipt, 0, inout read) == Option::Some(true);
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => false,
+    }
+}
+
+fn check_lent(in d: Device, in scene: Scene) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let output = texture_create(in d, texture_info_new(WIDTH, HEIGHT));
+                let ok = lent(in d, in scene, in output);
+                texture_destroy(in d, sink output);
+                expect(ok, in "lent: a frame is drawn into the caller's image")
+            } with {
+                return ok => ok,
+                raise(_, _) => expect(false, in "lent: the image is created"),
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => expect(false, in "lent: the image is created"),
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => expect(false, in "lent: the image is created"),
+    }
+}
+
+// Draws into an export image and hands it on as a DMA-BUF.
+fn exported(in d: Device, in scene: Scene, in output: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC]] {
+    if !render_ok(render_export(in d, config(), in scene, 0.0, TIMEOUT_NS, in output)) {
+        return false;
+    }
+    handle Fail[VkError] in {
+        let frame = export_frame(in d, in output);
+        let fits = widen_u64(frame_stride(in frame)) >= widen_u64(WIDTH) *% PIXEL_BYTES;
+        frame_close(sink frame);
+        fits
+    } with {
+        return fits => fits,
+        raise(e, k) => false,
+    }
+}
+
+fn check_export(in d: Device, in scene: Scene) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC], Ffi[StdFs]] {
+    if !has_flag(in d, FLAG_DMA_BUF) {
+        return say(in "skipped: dma-buf: cannot export");
+    }
+    handle Fail[VkError] in {
+        let output = export_texture_create(in d, WIDTH, HEIGHT, false);
+        let ok = exported(in d, in scene, in output);
+        texture_destroy(in d, sink output);
+        expect(ok, in "dma-buf: a rendered frame is exported")
+    } with {
+        return ok => ok,
+        raise(e, k) => say(in "skipped: dma-buf: cannot export"),
+    }
+}
+
+// Whether the next completion of `w` is `token` alone.
+fn reports(inout w: SyncFdWaiter, token: u64) -> bool eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    let polled = waiter_poll(inout w, true);
+    polled.status.kind == Kind::Ok
+        && polled.tokens.len() == 1
+        && polled.tokens.try_get(0) == Option::Some(token)
+}
+
+fn closed(in d: Device, inout e: Exports, sink n: FrameNotice) -> bool
+    eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
+    let mut status = VkError { kind: Kind::Ok, detail: 0, code: 0 };
+    match notice_close(in d, inout e, sink n, TIMEOUT_NS, inout status) {
+        Option::Some(again) => closed(in d, inout e, sink again),
+        Option::None => is_ok(status),
+    }
+}
+
+// Two frames in flight on a waiter that holds one notice.
+fn watched(
+    in d: Device,
+    inout r: Renderer,
+    inout w: SyncFdWaiter,
+    inout first: FrameNotice,
+    inout second: FrameNotice,
+    early: Receipt,
+    late: Receipt,
+) -> bool eff [Ffi[IgnisVk], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC], Ffi[StdFs]] {
+    let armed = expect(
+        is_ok(notice_watch(inout first, inout w, TOKEN_FIRST)),
+        in "notice: a frame in flight is watched",
+    );
+    let again = expect(
+        !is_ok(notice_watch(inout first, inout w, TOKEN_FIRST)),
+        in "notice: a notice is watched once",
+    );
+    let full = expect(
+        !is_ok(notice_watch(inout second, inout w, TOKEN_SECOND)),
+        in "notice: a full waiter refuses",
+    );
+    let reported = expect(reports(inout w, TOKEN_FIRST), in "notice: the first frame is reported");
+    let mut pixels = ChunkSeq::new[u8]();
+    let unwaited = expect(
+        !render_ok(renderer_pixels(in r, early, inout pixels)),
+        in "notice: a reported frame is not yet retired",
+    );
+    let retried = expect(
+        is_ok(notice_watch(inout second, inout w, TOKEN_SECOND)) && reports(inout w, TOKEN_SECOND),
+        in "notice: a refused notice is watched again",
+    );
+    let retired = expect(
+        render_ok(renderer_wait(in d, inout r, late, TIMEOUT_NS))
+            && render_ok(renderer_wait(in d, inout r, early, TIMEOUT_NS))
+            && render_ok(renderer_pixels(in r, early, inout pixels)),
+        in "notice: both frames retire",
+    );
+    armed && again && full && reported && unwaited && retried && retired
+}
+
+// Whether a retired frame has no notice. A notice made anyway is closed.
+fn retired_is_refused(in d: Device, in r: Renderer, inout e: Exports, receipt: Receipt) -> bool
+    eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
+    match frame_notice(in d, in r, receipt, inout e) {
+        NoticeExport::Exported(n) => {
+            let _ = closed(in d, inout e, sink n);
+            false
+        },
+        NoticeExport::Unexported(status) => match status {
+            RenderStatus::Stale => true,
+            _ => false,
+        },
+    }
+}
+
+fn noticed(
+    in d: Device,
+    in scene: Scene,
+    inout r: Renderer,
+    inout e: Exports,
+    inout w: SyncFdWaiter,
+) -> bool eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC], Ffi[StdFs]] {
+    let early = renderer_submit(in d, inout r, in scene, 0.0);
+    let late = renderer_submit(in d, inout r, in scene, 1.0);
+    if !render_ok(early.status) || !render_ok(late.status) {
+        return expect(false, in "notice: two frames are submitted");
+    }
+    let ok = match frame_notice(in d, in r, early.receipt, inout e) {
+        NoticeExport::Exported(a) => match frame_notice(in d, in r, late.receipt, inout e) {
+            NoticeExport::Exported(b) => {
+                let mut first = a;
+                let mut second = b;
+                let ran = watched(
+                    in d,
+                    inout r,
+                    inout w,
+                    inout first,
+                    inout second,
+                    early.receipt,
+                    late.receipt,
+                );
+                let gone_first = closed(in d, inout e, sink first);
+                let gone_second = closed(in d, inout e, sink second);
+                expect(
+                    gone_first && gone_second && exports_open(in e) == 0,
+                    in "notice: every export is closed",
+                )
+                    && ran
+            },
+            NoticeExport::Unexported(_) => {
+                let _ = closed(in d, inout e, sink a);
+                expect(false, in "notice: the second frame is exported")
+            },
+        },
+        NoticeExport::Unexported(_) => expect(false, in "notice: the first frame is exported"),
+    };
+    let stale = expect(
+        retired_is_refused(in d, in r, inout e, early.receipt),
+        in "notice: a retired frame has none",
+    );
+    ok && stale
+}
+
+fn check_notice(in d: Device, in scene: Scene) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC], Ffi[StdFs]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, config(), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let mut exports = renderer_exports(in d, in r);
+            let ok = handle Fail[VkError] in {
+                let mut waiter = waiter_new(WAITER_CAPACITY);
+                let ran = noticed(in d, in scene, inout r, inout exports, inout waiter);
+                waiter_close(sink waiter);
+                ran
+            } with {
+                return ran => ran,
+                raise(e, k) => expect(false, in "notice: a waiter is created"),
+            };
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        },
+        Option::None => expect(false, in "notice: the renderer is created"),
+    }
+}
+
+fn checks(in d: Device, in scene: Scene) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC], Ffi[StdFs]] {
+    let mut expected = ChunkSeq::new[u8]();
+    if !expect(reference(in d, in scene, inout expected), in "reference: a frame is read back") {
+        return false;
+    }
+    let mut ok = check_present(in d, in scene, in expected.as_slice());
+    ok = check_lent(in d, in scene) && ok;
+    ok = check_notice(in d, in scene) && ok;
+    check_export(in d, in scene) && ok
+}
+
+fn run() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    let d = open(in config_default());
+    let ok = match test_scene() {
+        Option::Some(scene) => checks(in d, in scene),
+        Option::None => expect(false, in "the test scene is valid"),
+    };
+    close(in d);
+    if ok {
+        let _ = say(in "display: presentation and drawing into a caller's image");
+    }
+    ok
+}
+
+fn main() -> i64
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                if run() { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return status => status,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}

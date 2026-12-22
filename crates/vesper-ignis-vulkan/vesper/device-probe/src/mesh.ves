@@ -1,0 +1,579 @@
+// The native pass: a wall, a smaller triangle in front of it that shadows part
+// of it, and an empty frame, drawn and read back.
+
+use @vesper/ignis-vulkan-device::cmem::push_le32;
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Desc, Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::layout::{ACCESS_HOST_READ, BufferUsage, QUEUE_FAMILY_IGNORED};
+use @vesper/ignis-vulkan-device::native::{
+    InstanceRange,
+    NativeConfig,
+    NativeInputs,
+    NativePass,
+    NativeShaders,
+    buffer_region,
+    native_command,
+    native_create,
+    native_destroy,
+    native_upload,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    CommandAllocator,
+    GpuBuffer,
+    GpuTexture,
+    allocator_buffer,
+    allocator_create,
+    allocator_destroy,
+    allocator_ensure_buffers,
+    buffer_create,
+    buffer_destroy,
+    buffer_handle,
+    buffer_read,
+    buffer_write,
+    texture_create,
+    texture_destroy,
+    texture_image,
+    texture_info_new,
+    texture_view,
+};
+use @vesper/ignis-vulkan-device::queue::{
+    Barrier,
+    ImageDep,
+    ImageTransfer,
+    Op,
+    Point,
+    queue_of,
+    record,
+    record_image_dependency,
+    recording_new,
+    submit,
+    wait_idle,
+};
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    QUEUE_DIRECT,
+    STAGE_COLOR_ATTACHMENT_OUTPUT,
+    STAGE_COPY,
+    STAGE_HOST,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+    VK_ACCESS_NONE,
+    VK_ACCESS_TRANSFER_READ,
+    VK_ACCESS_TRANSFER_WRITE,
+};
+
+const EDGE: u32 = 64;
+const EDGE_U64: u64 = 64;
+const TEXEL_BYTES: u64 = 4;
+const OUTPUT_BYTES: u64 = 16384;
+// The scene tiles of the kernels the probe is given: `LANES` instances of
+// `COLUMNS` words, with the world position and visibility columns.
+const LANES: u64 = 16;
+const COLUMNS: u64 = 19;
+const WORLD_X: u64 = 9;
+const VISIBLE: u64 = 18;
+const TILE_BYTES: u64 = 1216;
+// Two triangles of three `float4` corners and one `float4` albedo.
+const GEOMETRY_BYTES: u64 = 128;
+const FLOAT4_BYTES: u64 = 16;
+const CAPACITY: u32 = 4;
+const TOO_MANY: u32 = 5;
+// Command buffers: one for each frame the pass draws.
+const FRAMES: u64 = 3;
+// binary32 bits of the coordinates.
+const ONE: u32 = 0x3f800000;
+const MINUS_ONE: u32 = 0xbf800000;
+const THREE: u32 = 0x40400000;
+const FIFTH: u32 = 0x3e4ccccd;
+const MINUS_FIFTH: u32 = 0xbe4ccccd;
+const HALF: u32 = 0x3f000000;
+const QUARTER: u32 = 0x3e800000;
+// Pixels, as (column, row): wall alone, wall under the front triangle's
+// shadow, and the front triangle.
+const LIT_COLUMN: u64 = 12;
+const LIT_ROW: u64 = 12;
+const SHADOW_COLUMN: u64 = 36;
+const SHADOW_ROW: u64 = 39;
+const FRONT_COLUMN: u64 = 32;
+const FRONT_ROW: u64 = 32;
+// Blue lit, blue in shadow, red lit and the background, as RGBA channels.
+const LIT_BLUE: u32 = 199;
+const DARK_BLUE: u32 = 38;
+const LIT_RED: u32 = 199;
+const BACKGROUND_RED: u32 = 5;
+const BACKGROUND_GREEN: u32 = 10;
+const BACKGROUND_BLUE: u32 = 20;
+const CHANNEL_TOLERANCE: u32 = 2;
+
+fn put_word(in b: GpuBuffer, at: u64, value: u32) eff [Ffi[LibC], Fail[VkError]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_le32(inout bytes, value);
+    buffer_write(in b, at, in bytes.as_slice());
+}
+
+fn put_float4(in b: GpuBuffer, index: u64, x: u32, y: u32, z: u32, w: u32)
+    eff [Ffi[LibC], Fail[VkError], Fail[ArithOverflow]] {
+    let at = index * FLOAT4_BYTES;
+    put_word(in b, at, x);
+    put_word(in b, at + TEXEL_BYTES, y);
+    put_word(in b, at + 2 * TEXEL_BYTES, z);
+    put_word(in b, at + 3 * TEXEL_BYTES, w);
+}
+
+// A blue triangle covering the view and a small red one, each with its albedo.
+fn write_geometry(in b: GpuBuffer) eff [Ffi[LibC], Fail[VkError], Fail[ArithOverflow]] {
+    put_float4(in b, 0, MINUS_ONE, MINUS_ONE, 0, 0);
+    put_float4(in b, 1, THREE, MINUS_ONE, 0, 0);
+    put_float4(in b, 2, MINUS_ONE, THREE, 0, 0);
+    put_float4(in b, 3, 0, 0, ONE, 0);
+    put_float4(in b, 4, MINUS_FIFTH, MINUS_FIFTH, 0, 0);
+    put_float4(in b, 5, FIFTH, MINUS_FIFTH, 0, 0);
+    put_float4(in b, 6, 0, FIFTH, 0, 0);
+    put_float4(in b, 7, ONE, 0, 0, 0);
+}
+
+// Instance 0 is the wall at depth one half, instance 1 the front triangle at
+// one quarter. Both are visible.
+fn write_tiles(in b: GpuBuffer) eff [Ffi[LibC], Fail[VkError]] {
+    let column = LANES * TEXEL_BYTES;
+    put_word(in b, (WORLD_X + 2) * column, HALF);
+    put_word(in b, (WORLD_X + 2) * column + TEXEL_BYTES, QUARTER);
+    put_word(in b, VISIBLE * column, 1);
+    put_word(in b, VISIBLE * column + TEXEL_BYTES, 1);
+}
+
+fn barrier(src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) -> Barrier {
+    Barrier { src_stage, src_access, dst_stage, dst_access }
+}
+
+fn color_dep(image: u64, old_layout: u32, new_layout: u32, scope: Barrier) -> ImageDep {
+    ImageDep {
+        image,
+        aspect: ASPECT_COLOR,
+        base_mip: 0,
+        mip_count: 1,
+        base_layer: 0,
+        layer_count: 1,
+        old_layout,
+        new_layout,
+        barrier: scope,
+        src_family: QUEUE_FAMILY_IGNORED,
+        dst_family: QUEUE_FAMILY_IGNORED,
+    }
+}
+
+// Runs the pass into the color image and copies it to `output`.
+fn run(in d: Device, command: u64, pass: u64, image: u64, output: u64) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut r = recording_new();
+    record_image_dependency(
+        inout r,
+        color_dep(
+            image,
+            IMAGE_UNDEFINED,
+            IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+            barrier(
+                STAGE_COLOR_ATTACHMENT_OUTPUT,
+                VK_ACCESS_NONE,
+                STAGE_COLOR_ATTACHMENT_OUTPUT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+            ),
+        ),
+    );
+    r.ops.push(Op::Execute(pass));
+    record_image_dependency(
+        inout r,
+        color_dep(
+            image,
+            IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+            IMAGE_TRANSFER_SRC_OPTIMAL,
+            barrier(
+                STAGE_COLOR_ATTACHMENT_OUTPUT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+                STAGE_COPY,
+                VK_ACCESS_TRANSFER_READ,
+            ),
+        ),
+    );
+    r.ops.push(
+        Op::FromImage(
+            ImageTransfer {
+                buffer: output,
+                buffer_offset: 0,
+                image,
+                layout: IMAGE_TRANSFER_SRC_OPTIMAL,
+                aspect: ASPECT_COLOR,
+                mip: 0,
+                layer: 0,
+                width: EDGE,
+                height: EDGE,
+            },
+        ),
+    );
+    r.ops.push(
+        Op::Barrier(
+            barrier(STAGE_COPY, VK_ACCESS_TRANSFER_WRITE, STAGE_HOST, ACCESS_HOST_READ),
+        ),
+    );
+    if !is_ok(record(in d, command, in r)) {
+        return false;
+    }
+    let none: ChunkSeq[Point] = ChunkSeq::new[Point]();
+    let sent = submit(
+        queue_of(in d, QUEUE_DIRECT),
+        command,
+        in none.as_slice(),
+        in none.as_slice(),
+    );
+    is_ok(sent) && is_ok(wait_idle(in d))
+}
+
+fn near(actual: u32, wanted: u32) -> bool {
+    actual +% CHANNEL_TOLERANCE >= wanted && actual <= wanted +% CHANNEL_TOLERANCE
+}
+
+// Whether the texel at (`column`, `row`) has these color channels.
+fn texel(in output: GpuBuffer, column: u64, row: u64, red: u32, green: u32, blue: u32) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut read: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    read.resize(TEXEL_BYTES, 0);
+    buffer_read(in output, (row * EDGE_U64 + column) * TEXEL_BYTES, inout read.as_slice_mut());
+    near(widen_u32(read[0]), red)
+        && near(widen_u32(read[1]), green)
+        && near(widen_u32(read[2]), blue)
+}
+
+fn ranges_of(front: bool, wall: bool) -> ChunkSeq[InstanceRange] {
+    let mut ranges: ChunkSeq[InstanceRange] = ChunkSeq::new[InstanceRange]();
+    if wall {
+        ranges.push(InstanceRange { first: 0, end: 1 });
+    }
+    if front {
+        ranges.push(InstanceRange { first: 1, end: 2 });
+    }
+    ranges
+}
+
+// A command buffer for each frame, since the pool resets none of them alone.
+copy struct Commands {
+    both: u64,
+    wall: u64,
+    empty: u64,
+}
+
+// Draws both triangles, then the wall alone, then nothing.
+fn frames(
+    in d: Device,
+    in p: NativePass,
+    commands: Commands,
+    image: u64,
+    in output: GpuBuffer,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let pass = native_command(in p);
+    let buffer = buffer_handle(in output);
+    let both = ranges_of(true, true);
+    if !is_ok(native_upload(in p, in both.as_slice()))
+        || !run(in d, commands.both, pass, image, buffer)
+    {
+        return false;
+    }
+    let drawn = texel(in output, LIT_COLUMN, LIT_ROW, 0, 0, LIT_BLUE)
+        && texel(in output, SHADOW_COLUMN, SHADOW_ROW, 0, 0, DARK_BLUE)
+        && texel(in output, FRONT_COLUMN, FRONT_ROW, LIT_RED, 0, 0);
+    // The structures are rebuilt: without the front triangle nothing shadows.
+    let wall = ranges_of(false, true);
+    if !is_ok(native_upload(in p, in wall.as_slice()))
+        || !run(in d, commands.wall, pass, image, buffer)
+    {
+        return false;
+    }
+    let lit = texel(in output, SHADOW_COLUMN, SHADOW_ROW, 0, 0, LIT_BLUE)
+        && texel(in output, FRONT_COLUMN, FRONT_ROW, 0, 0, LIT_BLUE);
+    let empty = ranges_of(false, false);
+    if !is_ok(native_upload(in p, in empty.as_slice()))
+        || !run(in d, commands.empty, pass, image, buffer)
+    {
+        return false;
+    }
+    drawn
+        && lit
+        && texel(in output, LIT_COLUMN, LIT_ROW, BACKGROUND_RED, BACKGROUND_GREEN, BACKGROUND_BLUE)
+}
+
+// Too many triangles for the capacity are refused.
+fn refuses(in p: NativePass) -> bool eff [Ffi[LibC]] {
+    let mut ranges: ChunkSeq[InstanceRange] = ChunkSeq::new[InstanceRange]();
+    ranges.push(InstanceRange { first: 0, end: TOO_MANY });
+    let status = native_upload(in p, in ranges.as_slice());
+    status.kind == Kind::InvalidDesc && status.detail == Desc::NativeRanges
+}
+
+fn checked_frames(
+    in d: Device,
+    in p: NativePass,
+    commands: Commands,
+    image: u64,
+    in output: GpuBuffer,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                refuses(in p) && frames(in d, in p, commands, image, in output)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+// The objects the pass draws from and into.
+copy struct Targets {
+    commands: Commands,
+    inputs: NativeInputs,
+    image: u64,
+}
+
+fn with_pass(
+    in d: Device,
+    targets: Targets,
+    in output: GpuBuffer,
+    in shaders: NativeShaders,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let config = NativeConfig { width: EDGE, height: EDGE, triangles: CAPACITY };
+    let mut status = VkError { kind: Kind::Ok, detail: 0, code: 0 };
+    match native_create(in d, config, in shaders, targets.inputs, inout status) {
+        Option::Some(p) => {
+            let ok = checked_frames(in d, in p, targets.commands, targets.image, in output);
+            native_destroy(in d, sink p);
+            ok
+        },
+        Option::None => false,
+    }
+}
+
+// Draws into a color image and a depth image of the view's size.
+fn with_targets(
+    in d: Device,
+    commands: Commands,
+    in tiles: GpuBuffer,
+    in geometry: GpuBuffer,
+    in color: GpuTexture,
+    in output: GpuBuffer,
+    in shaders: NativeShaders,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                write_tiles(in tiles);
+                write_geometry(in geometry);
+                // Both regions come before the depth image, which no raise
+                // may skip.
+                let tile_region = buffer_region(in d, in tiles, TILE_BYTES);
+                let geometry_region = buffer_region(in d, in geometry, GEOMETRY_BYTES);
+                let mut info = texture_info_new(EDGE, EDGE);
+                info.format = Format::Depth32Float;
+                let depth = texture_create(in d, info);
+                let targets = Targets {
+                    commands,
+                    inputs: NativeInputs {
+                        tiles: tile_region,
+                        geometry: geometry_region,
+                        color_view: texture_view(in color),
+                        depth_image: texture_image(in depth),
+                        depth_view: texture_view(in depth),
+                        material_image: 0,
+                        material_view: 0,
+                    },
+                    image: texture_image(in color),
+                };
+                let passed = with_pass(in d, targets, in output, in shaders);
+                texture_destroy(in d, sink depth);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_color(
+    in d: Device,
+    commands: Commands,
+    in tiles: GpuBuffer,
+    in geometry: GpuBuffer,
+    in output: GpuBuffer,
+    in shaders: NativeShaders,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let color = texture_create(in d, texture_info_new(EDGE, EDGE));
+                let passed = with_targets(
+                    in d,
+                    commands,
+                    in tiles,
+                    in geometry,
+                    in color,
+                    in output,
+                    in shaders,
+                );
+                texture_destroy(in d, sink color);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_output(
+    in d: Device,
+    commands: Commands,
+    in tiles: GpuBuffer,
+    in geometry: GpuBuffer,
+    in shaders: NativeShaders,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let output = buffer_create(in d, OUTPUT_BYTES, 0);
+                let passed = with_color(
+                    in d,
+                    commands,
+                    in tiles,
+                    in geometry,
+                    in output,
+                    in shaders,
+                );
+                buffer_destroy(in d, sink output);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_geometry(
+    in d: Device,
+    commands: Commands,
+    in tiles: GpuBuffer,
+    in shaders: NativeShaders,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let geometry = buffer_create(
+                    in d,
+                    GEOMETRY_BYTES,
+                    BufferUsage::ShaderDeviceAddress,
+                );
+                let passed = with_output(in d, commands, in tiles, in geometry, in shaders);
+                buffer_destroy(in d, sink geometry);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_tiles(in d: Device, commands: Commands, in shaders: NativeShaders) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let tiles = buffer_create(in d, TILE_BYTES, BufferUsage::ShaderDeviceAddress);
+                let passed = with_geometry(in d, commands, in tiles, in shaders);
+                buffer_destroy(in d, sink tiles);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn draws(in d: Device, inout a: CommandAllocator, in shaders: NativeShaders) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    if !is_ok(allocator_ensure_buffers(in d, inout a, FRAMES)) {
+        return false;
+    }
+    match allocator_buffer(in a, 0) {
+        Option::Some(both) => match allocator_buffer(in a, 1) {
+            Option::Some(wall) => match allocator_buffer(in a, 2) {
+                Option::Some(empty) => with_tiles(in d, Commands { both, wall, empty }, in shaders),
+                Option::None => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// Whether the native pass, built from `shaders`, draws the expected texels.
+pub fn check_mesh(in d: Device, in shaders: NativeShaders) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut a = allocator_create(in d, QUEUE_DIRECT);
+                let passed = draws(in d, inout a, in shaders);
+                allocator_destroy(in d, sink a);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}

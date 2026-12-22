@@ -16,7 +16,10 @@ use @vesper/flux-pulse::{
     tcp_now_ms,
     tcp_open,
     tcp_sleep_ms,
+    tcp_startup,
+    tcp_unix_seconds,
 };
+use self::resolve::resolve_endpoints;
 pub use @vesper/flux-tls::{TrustStore, trust_store_new, trust_store_anchor, trust_store_crl};
 use @vesper/flux-tls::{
     TlsClient,
@@ -123,6 +126,16 @@ const READ_CHUNK: u64 = 4096;
 
 pub copy enum ChannelError {
     InvalidEndpoint,
+    // A broker address that is not `host:port`.
+    InvalidAddress,
+    // The resolver's error code for a broker name.
+    Unresolved {
+        status: i32,
+    },
+    // No route names this node.
+    UnknownBroker,
+    // There is no broker to try.
+    NoBroker,
     DiscoveryRequired,
     ChannelWire {
         error: KwErr,
@@ -1984,5 +1997,365 @@ fn drive(
             retire(inout channel, false);
             Fail::raise(error)
         },
+    }
+}
+
+// Route ids at or below this name a configured bootstrap address, which holds
+// its own port.
+const BOOTSTRAP_IDS: i64 = -1000;
+const MAX_PORT: u64 = 65535;
+const DECIMAL: u64 = 10;
+
+// The broker connections of one client. A node is dialed on first use and
+// stays connected until a transport failure or a changed address.
+struct Link {
+    node: i64,
+    open: bool,
+    channel: Channel,
+}
+
+pub struct Cluster {
+    links: ChunkSeq[Link],
+    client_id: ChunkSeq[u8],
+    secure: bool,
+    // Empty: the certificate must name the broker's host.
+    server_name: ChunkSeq[u8],
+    anchors: ChunkSeq[u8],
+    mechanism: Option[Mechanism],
+    user: ChunkSeq[u8],
+    password: ChunkSeq[u8],
+    timeout_ms: i32,
+    max_rounds: u64,
+    max_response: u64,
+}
+
+fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in bytes);
+    kept
+}
+
+pub fn cluster_new(
+    in client_id: Slice[u8],
+    timeout_ms: i32,
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64,
+) -> Cluster {
+    Cluster {
+        links: ChunkSeq::new[Link](),
+        client_id: copied(in client_id),
+        secure: false,
+        server_name: ChunkSeq::new[u8](),
+        anchors: ChunkSeq::new[u8](),
+        mechanism,
+        user: copied(in user),
+        password: copied(in password),
+        timeout_ms,
+        max_rounds,
+        max_response,
+    }
+}
+
+// Dial with TLS: the broker certificate chains to one of `anchors` (PEM) and
+// names `server_name`, or the broker's host when that is empty.
+pub fn cluster_secure(
+    inout cluster.{anchors, secure, server_name}: Cluster,
+    in anchors: Slice[u8],
+    in server_name: Slice[u8],
+) {
+    cluster.secure = true;
+    cluster.anchors = copied(in anchors);
+    cluster.server_name = copied(in server_name);
+}
+
+// The open link of `node`, or the link count.
+fn cluster_link(in cluster: Cluster, node: i64) -> u64 {
+    for i in 0..cluster.links.len() {
+        if let Option::Some(link) = cluster.links.try_get(i) {
+            if link.open && link.node == node {
+                return i;
+            }
+        }
+    }
+    cluster.links.len()
+}
+
+fn cluster_drop(inout cluster: Cluster, i: u64) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    if let Option::Some(link) = cluster.links.try_get_mut(i) {
+        if link.open {
+            channel_close(inout link.channel);
+            link.open = false;
+        }
+    }
+}
+
+// Close every connection.
+pub fn cluster_close(inout cluster: Cluster) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    for i in 0..cluster.links.len() {
+        cluster_drop(inout cluster, i);
+    }
+}
+
+// Close the connection of `node`. An unknown node has no route to mark.
+pub fn cluster_disconnect(inout cluster: Cluster, inout routes: Client, node: i64)
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+    let at = cluster_link(in cluster, node);
+    cluster_drop(inout cluster, at);
+    handle Fail[KwErr] in {
+        client_connection(inout routes, node, false);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    };
+}
+
+// The host of `host:port` or `[v6]:port`, and the port.
+fn split_address(in address: Slice[u8], inout host: ChunkSeq[u8]) -> u16 eff [Fail[ChannelError]] {
+    let mut colon = address.len();
+    for i in 0..address.len() {
+        if address.try_get(i).unwrap_or(0) == b':' {
+            colon = i;
+        }
+    }
+    if colon == address.len() || colon +% 1 == address.len() {
+        Fail::raise(ChannelError::InvalidAddress);
+    }
+    let mut port: u64 = 0;
+    for i in colon +% 1..address.len() {
+        let digit = address.try_get(i).unwrap_or(0);
+        if digit < b'0' || digit > b'9' {
+            Fail::raise(ChannelError::InvalidAddress);
+        }
+        port = port *% DECIMAL +% widen_u64(widen_u32(digit -% b'0'));
+        if port > MAX_PORT {
+            Fail::raise(ChannelError::InvalidAddress);
+        }
+    }
+    let mut start: u64 = 0;
+    let mut end = colon;
+    // Brackets mark an IPv6 literal, whose own colons they set apart.
+    let mut inner_colon = false;
+    for i in 0..colon {
+        if address.try_get(i).unwrap_or(0) == b':' {
+            inner_colon = true;
+        }
+    }
+    if inner_colon
+        && address.try_get(0).unwrap_or(0) == b'['
+        && address.try_get(end -% 1).unwrap_or(0) == b']'
+    {
+        start = 1;
+        end = end -% 1;
+    }
+    host.clear();
+    for i in start..end {
+        host.push(address.try_get(i).unwrap_or(0));
+    }
+    wrapping_u16(port)
+}
+
+// A new connection to `node` as `routes` advertises it.
+fn cluster_dial(in cluster: Cluster, in routes: Client, node: i64) -> Channel
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let mut advertised = ChunkSeq::new[u8]();
+    let found: Result[i64, KwErr] = handle Fail[KwErr] in {
+        client_endpoint(in routes, node, inout advertised)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let listed = match found {
+        Result::Ok(port) => port,
+        Result::Err(_) => Fail::raise(ChannelError::UnknownBroker),
+    };
+    let mut host = ChunkSeq::new[u8]();
+    let port = if node <= BOOTSTRAP_IDS {
+        split_address(in advertised.as_slice(), inout host)
+    } else {
+        host.extend(in advertised.as_slice());
+        if listed < 0 || listed > wrapping_i64(MAX_PORT) {
+            Fail::raise(ChannelError::InvalidAddress);
+        }
+        wrapping_u16(wrapping_u64(listed))
+    };
+    let started = tcp_startup();
+    if started != 0 {
+        Fail::raise(lifted(SocketError::SocketIo { errno: started }));
+    }
+    let mut endpoints = endpoints_new();
+    resolve_endpoints(inout endpoints, in host.as_slice(), port);
+    if !cluster.secure {
+        return channel_connect_plain(
+            in endpoints,
+            cluster.timeout_ms,
+            in cluster.client_id.as_slice(),
+            cluster.mechanism,
+            in cluster.user.as_slice(),
+            in cluster.password.as_slice(),
+            cluster.max_rounds,
+            cluster.max_response,
+        );
+    }
+    let clock: Result[u64, SocketError] = handle Fail[SocketError] in {
+        tcp_unix_seconds()
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    let now = match clock {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(lifted(error)),
+    };
+    let name = if cluster.server_name.is_empty() {
+        host
+    } else {
+        copied(in cluster.server_name.as_slice())
+    };
+    channel_connect_pem(
+        in endpoints,
+        cluster.timeout_ms,
+        in name.as_slice(),
+        in cluster.anchors.as_slice(),
+        now,
+        in cluster.client_id.as_slice(),
+        cluster.mechanism,
+        in cluster.user.as_slice(),
+        in cluster.password.as_slice(),
+        cluster.max_rounds,
+        cluster.max_response,
+    )
+}
+
+// Connect `node` unless it is connected. A broker whose advertised address
+// changed is dialed again.
+pub fn cluster_connect(inout cluster: Cluster, inout routes: Client, node: i64)
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let at = cluster_link(in cluster, node);
+    if at < cluster.links.len() {
+        if client_connected(in routes, node) {
+            return;
+        }
+        cluster_drop(inout cluster, at);
+    }
+    let channel = cluster_dial(in cluster, in routes, node);
+    let mut free = cluster.links.len();
+    for i in 0..cluster.links.len() {
+        if let Option::Some(link) = cluster.links.try_get(i) {
+            if !link.open && free == cluster.links.len() {
+                free = i;
+            }
+        }
+    }
+    if free == cluster.links.len() {
+        cluster.links.push(Link { node, open: true, channel });
+    } else if let Option::Some(link) = cluster.links.try_get_mut(free) {
+        link.node = node;
+        link.open = true;
+        link.channel = channel;
+    }
+    handle Fail[KwErr] in {
+        client_connection(inout routes, node, true);
+    } with {
+        return value => value,
+        raise(_, _) => (),
+    };
+}
+
+// The first candidate that connects: a connected broker, then the known
+// brokers, then the bootstrap list.
+pub fn cluster_any(inout cluster: Cluster, inout routes: Client) -> i64
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let candidates = client_candidates(in routes);
+    let mut last = ChannelError::NoBroker;
+    for i in 0..candidates.len() {
+        let node = candidates.try_get(i).unwrap_or(0);
+        let attempt: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            cluster_connect(inout cluster, inout routes, node)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match attempt {
+            Result::Ok(_) => return node,
+            Result::Err(error) => {
+                last = error;
+            },
+        };
+    }
+    Fail::raise(last)
+}
+
+// The correlation id of the next request to `node`, connecting it first.
+pub fn cluster_next_id(inout cluster: Cluster, inout routes: Client, node: i64) -> i64
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    cluster_connect(inout cluster, inout routes, node);
+    let at = cluster_link(in cluster, node);
+    match cluster.links.try_get(at) {
+        Option::Some(link) => channel_next_id(in link.channel),
+        Option::None => Fail::raise(ChannelError::UnknownBroker),
+    }
+}
+
+// Send `request` to the connected `node` and return the reply's body.
+pub fn cluster_request(inout cluster: Cluster, node: i64, in request: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+    let at = cluster_link(in cluster, node);
+    let max_response = cluster.max_response;
+    match cluster.links.try_get_mut(at) {
+        Option::Some(link) => channel_request(inout link.channel, in request, max_response),
+        Option::None => Fail::raise(ChannelError::UnknownBroker),
+    }
+}
+
+// The longest one socket wait on `node` may last from now on.
+pub fn cluster_set_timeout(inout cluster: Cluster, inout routes: Client, node: i64, timeout_ms: i32)
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    cluster_connect(inout cluster, inout routes, node);
+    let at = cluster_link(in cluster, node);
+    if let Option::Some(link) = cluster.links.try_get_mut(at) {
+        channel_set_timeout(inout link.channel, timeout_ms);
     }
 }

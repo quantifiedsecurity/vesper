@@ -1,5 +1,5 @@
 //! `lean/IgnisTriBackendEquiv.lean` (§38.10): verified structurally against
-//! D3D12_BARRIER_SYNC constants (`crates/vesper-ignis/src/d3d12.rs`) and
+//! D3D12_BARRIER_SYNC constants (`crates/vesper-ignis/vesper/src/d3d12.ves`) and
 //! kernel-checked when `VESPER_LEAN` is set.
 use std::{path::PathBuf, process::Command};
 
@@ -45,7 +45,7 @@ fn model_has_no_escape_hatches() {
 #[test]
 fn model_d3d12_sync_bits_match_spec() {
     let text = model();
-    // Matches `vesper_ignis::Sync` bit constants in `crates/vesper-ignis/src/d3d12.rs`.
+    // Matches the sync bit constants in `crates/vesper-ignis/vesper/src/d3d12.ves`.
     let expected: [(&str, u32); 9] = [
         ("all", 0x1),
         ("vertexShading", 0x8),
@@ -69,7 +69,7 @@ fn model_d3d12_sync_bits_match_spec() {
 #[test]
 fn model_d3d12_access_bits_match_spec() {
     let text = model();
-    // Matches `vesper_ignis::Access` bit constants in `crates/vesper-ignis/src/d3d12.rs`.
+    // Matches the access bit constants in `crates/vesper-ignis/vesper/src/d3d12.ves`.
     let expected: [(&str, u32); 12] = [
         ("noAccess", 0x8000_0000),
         ("vertexBuffer", 0x1),
@@ -96,7 +96,7 @@ fn model_d3d12_access_bits_match_spec() {
 #[test]
 fn model_vk_stage_and_access_masks_match_translate() {
     let text = model();
-    // Matches `SYNC_TABLE` in `crates/vesper-ignis-vulkan/src/translate.rs`
+    // Matches `stages` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`
     // (including `VERTEX_ATTRIBUTE_INPUT = 0x20_0000_0000` in VERTEX_SHADING and ALL_SHADING).
     let expected_stages: [(&str, u64); 9] = [
         ("all", 0x10000),
@@ -117,7 +117,7 @@ fn model_vk_stage_and_access_masks_match_translate() {
         );
     }
 
-    // Matches `ACCESS_TABLE` in `crates/vesper-ignis-vulkan/src/translate.rs`.
+    // Matches `accesses` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`.
     let expected_accesses: [(&str, u64); 12] = [
         ("noAccess", 0x0),
         ("vertexBuffer", 0x4),

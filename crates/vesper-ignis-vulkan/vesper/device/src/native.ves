@@ -1,0 +1,731 @@
+// The native visibility and lighting pass: a compute shader expands each
+// instance triangle to world space, acceleration structures are built over
+// the result, and a mesh pipeline draws it with a ray query toward the light.
+// The caller passes the SPIR-V of `../../shaders/scene/native.slang`, built
+// for the descriptor table and with `BLOCK` set to `NATIVE_BLOCK`, its entry
+// points named `expandInstances`, `meshMain` and `illuminate`. Built with
+// `LOCAL_LIGHTING`, the module also has `cover` and `resolveLight`, which
+// defer the ambient and direct light to a second draw of the same rendering.
+//
+// The pass is recorded once into a secondary command buffer that a primary
+// executes. Its color target must be in the color attachment layout then, and
+// one execution must finish before the next is submitted.
+
+use @vesper/ignis-vulkan::format::{Format, vk_format};
+use self::acceleration::{
+    Build,
+    BuildSizes,
+    Geometry,
+    Triangles,
+    build_sizes,
+    structure_address,
+    structure_create,
+    structure_destroy,
+};
+use self::cmem::{addr, block_new, flush, get32, get64, pull, push_le32, put32, put64, release};
+use self::device::{
+    Device,
+    FLAG_BUFFER_DEVICE_ADDRESS,
+    FLAG_DESCRIPTOR_BUFFER,
+    FLAG_LOCAL_READ,
+    FLAG_MESH_SHADER,
+    FLAG_RAY_QUERY,
+    has_flag,
+};
+use self::error::{
+    Call,
+    Desc,
+    Kind,
+    Missing,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    is_ok,
+    status_ok,
+};
+use self::layout::{BufferUsage, ImageUsage, ONE_F32_BITS, Properties2, St, U32_BYTES};
+use self::native_layout::{
+    AccelerationStructureProperties,
+    BufferDeviceAddressInfo,
+    DescriptorBufferProperties,
+    MeshShaderProperties,
+    StructureInstance,
+};
+use self::native_pipeline::{Stages, Targets, lighting_pipeline, mesh_pipeline, native_set_layout};
+use self::native_record::{NativeCommands, record_native};
+use self::native_table::{DescriptorSizes, Region, table_size, write_table};
+use self::objects::{
+    GpuBuffer,
+    GpuTexture,
+    RawBuffer,
+    TextureInfo,
+    buffer_handle,
+    command_buffer_allocate_secondary,
+    pool_create,
+    pool_destroy,
+    raw_buffer_create,
+    raw_buffer_destroy,
+    raw_buffer_write,
+    texture_create_with,
+};
+use self::pipeline::{PIPELINE_DESCRIPTOR_FLAGS, pipeline_layout, pipeline_of, shader_module};
+
+const EXPAND_ENTRY: Str = "expandInstances";
+const MESH_ENTRY: Str = "meshMain";
+const FRAGMENT_ENTRY: Str = "illuminate";
+const COVER_ENTRY: Str = "cover";
+const RESOLVE_ENTRY: Str = "resolveLight";
+const CORNERS: u32 = 3;
+// A `float4` expanded vertex and a `uint2` instance and triangle pair.
+const VERTEX_BYTES: u64 = 16;
+const PAIR_BYTES: u64 = 8;
+// The instance of a pair that draws nothing.
+const INACTIVE_INSTANCE: u32 = 4294967295;
+// Placement of each part of the arena, at least a structure's alignment.
+const ARENA_ALIGNMENT: u64 = 256;
+const ALL_BITS: u64 = 18446744073709551615;
+// An instance's custom index 0 and the mask every ray meets.
+const INDEX_AND_MASK: u32 = 4278190080;
+// The row-major 3 by 4 instance transform.
+const TRANSFORM_ROWS: u64 = 3;
+const TRANSFORM_COLUMNS: u64 = 4;
+const WORD_MASK: u64 = 4294967295;
+const WORD_BITS: u64 = 32;
+
+// The draw's pixel size and the most triangles all instances hold.
+pub copy struct NativeConfig {
+    pub width: u32,
+    pub height: u32,
+    pub triangles: u32,
+}
+
+// The compiled SPIR-V of the stages. `cover` and `resolve` are empty for
+// forward lighting. Deferred lighting takes them, and a `fragment`, from the
+// module built with `LOCAL_LIGHTING`, on a device where
+// `native_deferred_supported`.
+pub struct NativeShaders {
+    pub expand: ChunkSeq[u8],
+    pub mesh: ChunkSeq[u8],
+    pub fragment: ChunkSeq[u8],
+    pub cover: ChunkSeq[u8],
+    pub resolve: ChunkSeq[u8],
+}
+
+// The scene the pass reads: the instance tiles and triangle table as storage
+// buffers with device addresses, the color view it draws into and the image
+// and view of the `Depth32Float` target of the same size it clears. Deferred
+// lighting also clears a material target of that size, made with
+// `native_material_create`; forward lighting takes 0 for it.
+pub copy struct NativeInputs {
+    pub tiles: Region,
+    pub geometry: Region,
+    pub color_view: u64,
+    pub depth_image: u64,
+    pub depth_view: u64,
+    pub material_image: u64,
+    pub material_view: u64,
+}
+
+// The triangles `first..end` that one instance draws.
+pub copy struct InstanceRange {
+    pub first: u32,
+    pub end: u32,
+}
+
+// The Vulkan handles the pass owns; 0 is none.
+copy struct Handles {
+    set_layout: u64,
+    layout: u64,
+    compute: u64,
+    graphics: u64,
+    // 0 for forward lighting.
+    lighting: u64,
+    pool: u64,
+    command: u64,
+    bottom: u64,
+    top: u64,
+    arena: RawBuffer,
+}
+
+// Byte offsets of each part of the arena and its total size.
+copy struct Places {
+    vertices: u64,
+    instance: u64,
+    bottom: u64,
+    top: u64,
+    bottom_scratch: u64,
+    top_scratch: u64,
+    table: u64,
+    bytes: u64,
+}
+
+pub linear struct NativePass {
+    handles: Handles,
+    triangles: u32,
+}
+
+// What the device allows of the native path.
+copy struct Limits {
+    mesh_total: u32,
+    mesh_count: u32,
+    mesh_vertices: u32,
+    primitives: u64,
+    scratch_alignment: u64,
+    table_alignment: u64,
+    sizes: DescriptorSizes,
+}
+
+copy struct Planned {
+    places: Places,
+    table: u64,
+    bottom: BuildSizes,
+    top: BuildSizes,
+    limits: Limits,
+}
+
+// Whether the device can run the native path.
+pub fn native_supported(in d: Device) -> bool {
+    has_flag(in d, FLAG_BUFFER_DEVICE_ADDRESS)
+        && has_flag(in d, FLAG_MESH_SHADER)
+        && has_flag(in d, FLAG_RAY_QUERY)
+        && has_flag(in d, FLAG_DESCRIPTOR_BUFFER)
+}
+
+// Whether the native path can also defer its lighting.
+pub fn native_deferred_supported(in d: Device) -> bool {
+    native_supported(in d) && has_flag(in d, FLAG_LOCAL_READ)
+}
+
+// The material target of a deferred pass of `width` by `height`: albedo and
+// light energy, read back as an input attachment.
+pub fn native_material_create(in d: Device, width: u32, height: u32) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = TextureInfo {
+        width,
+        height,
+        mip_levels: 1,
+        array_layers: 1,
+        format: Format::Rgba16Float,
+    };
+    texture_create_with(in d, info, ImageUsage::InputAttachment)
+}
+
+// The device address range of `size` bytes of a buffer with device addresses.
+fn address_range(in d: Device, buffer: u64, size: u64) -> Region
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(BufferDeviceAddressInfo::Bytes);
+    put32(inout s, 0, St::BufferDeviceAddressInfo);
+    put64(inout s, BufferDeviceAddressInfo::Buffer, buffer);
+    flush(in s);
+    let address = IgnisVk::vkGetBufferDeviceAddress(d.device, s.base);
+    release(in s);
+    Region { address, size }
+}
+
+// The device address range of a buffer created with `ShaderDeviceAddress`.
+pub fn buffer_region(in d: Device, in b: GpuBuffer, size: u64) -> Region
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    address_range(in d, buffer_handle(in b), size)
+}
+
+// As `buffer_region`, for a buffer held as raw handles.
+pub fn raw_buffer_region(in d: Device, b: RawBuffer, size: u64) -> Region
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    address_range(in d, b.buffer, size)
+}
+
+fn limits_of(in d: Device) -> Limits
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mesh_at: u64 = Properties2::Bytes;
+    let structure_at = mesh_at + MeshShaderProperties::Bytes;
+    let table_at = structure_at + AccelerationStructureProperties::Bytes;
+    let mut s = block_new(table_at + DescriptorBufferProperties::Bytes);
+    put32(inout s, 0, St::Properties2);
+    put64(inout s, U32_BYTES * 2, addr(in s, mesh_at));
+    put32(inout s, mesh_at, St::PhysicalDeviceMeshShaderProperties);
+    put64(inout s, mesh_at + U32_BYTES * 2, addr(in s, structure_at));
+    put32(inout s, structure_at, St::PhysicalDeviceAccelerationStructureProperties);
+    put64(inout s, structure_at + U32_BYTES * 2, addr(in s, table_at));
+    put32(inout s, table_at, St::PhysicalDeviceDescriptorBufferProperties);
+    flush(in s);
+    IgnisVk::vkGetPhysicalDeviceProperties2(d.physical, s.base);
+    pull(inout s);
+    let limits = Limits {
+        mesh_total: get32(in s, mesh_at + MeshShaderProperties::MaxTotalCount),
+        mesh_count: get32(in s, mesh_at + MeshShaderProperties::MaxCountX),
+        mesh_vertices: get32(in s, mesh_at + MeshShaderProperties::MaxOutputVertices),
+        primitives: get64(in s, structure_at + AccelerationStructureProperties::MaxPrimitiveCount),
+        scratch_alignment: widen_u64(
+            get32(in s, structure_at + AccelerationStructureProperties::MinScratchAlignment),
+        ),
+        table_alignment: get64(in s, table_at + DescriptorBufferProperties::OffsetAlignment),
+        sizes: DescriptorSizes {
+            storage: get64(in s, table_at + DescriptorBufferProperties::StorageBufferSize),
+            structure: get64(
+                in s,
+                table_at + DescriptorBufferProperties::AccelerationStructureSize,
+            ),
+            input: get64(in s, table_at + DescriptorBufferProperties::InputAttachmentSize),
+        },
+    };
+    release(in s);
+    limits
+}
+
+// `value` rounded up to the power of two `alignment`.
+fn align_up(value: u64, alignment: u64) -> u64 eff [Fail[ArithOverflow]] {
+    (value + alignment - 1) & (ALL_BITS ^ (alignment -% 1))
+}
+
+fn arena_usage() -> u32 {
+    BufferUsage::ShaderDeviceAddress
+        | BufferUsage::AccelerationBuildInput
+        | BufferUsage::AccelerationStorage
+        | BufferUsage::ResourceDescriptorBuffer
+}
+
+fn vertex_geometry(vertices: u64, triangles: u32) -> Geometry {
+    Geometry::TriangleMesh(
+        Triangles { vertices, stride: VERTEX_BYTES, max_vertex: triangles *% CORNERS -% 1 },
+    )
+}
+
+// Where each part goes: the pairs at 0, then the vertices, the instance table,
+// both structures, their scratch and the descriptor table. A scratch or table
+// part keeps room to align its address.
+fn places(
+    planned: Limits,
+    triangles: u32,
+    bottom: BuildSizes,
+    top: BuildSizes,
+    table: u64,
+) -> Places eff [Fail[ArithOverflow]] {
+    let count = widen_u64(triangles);
+    let vertices = align_up(count * PAIR_BYTES, ARENA_ALIGNMENT);
+    let instance = align_up(vertices + count * widen_u64(CORNERS) * VERTEX_BYTES, ARENA_ALIGNMENT);
+    let first = align_up(instance + StructureInstance::Bytes, ARENA_ALIGNMENT);
+    let second = align_up(first + bottom.structure, ARENA_ALIGNMENT);
+    let scratch = align_up(second + top.structure, ARENA_ALIGNMENT);
+    let other = align_up(scratch + bottom.scratch + planned.scratch_alignment, ARENA_ALIGNMENT);
+    let descriptors = align_up(other + top.scratch + planned.scratch_alignment, ARENA_ALIGNMENT);
+    Places {
+        vertices,
+        instance,
+        bottom: first,
+        top: second,
+        bottom_scratch: scratch,
+        top_scratch: other,
+        table: descriptors,
+        bytes: descriptors + table + planned.table_alignment,
+    }
+}
+
+// The shader modules of one pass, destroyed once its pipelines exist.
+copy struct Modules {
+    expand: u64,
+    mesh: u64,
+    fragment: u64,
+    cover: u64,
+    resolve: u64,
+}
+
+fn load_modules(in d: Device, in shaders: NativeShaders, inout m: Modules)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let expand = shader_module(in d, shaders.expand.as_slice());
+    check(expand.rc, Call::CreateShaderModule);
+    m.expand = expand.value;
+    let mesh = shader_module(in d, shaders.mesh.as_slice());
+    check(mesh.rc, Call::CreateShaderModule);
+    m.mesh = mesh.value;
+    let fragment = shader_module(in d, shaders.fragment.as_slice());
+    check(fragment.rc, Call::CreateShaderModule);
+    m.fragment = fragment.value;
+    if shaders.cover.is_empty() {
+        return;
+    }
+    let cover = shader_module(in d, shaders.cover.as_slice());
+    check(cover.rc, Call::CreateShaderModule);
+    m.cover = cover.value;
+    let resolve = shader_module(in d, shaders.resolve.as_slice());
+    check(resolve.rc, Call::CreateShaderModule);
+    m.resolve = resolve.value;
+}
+
+fn destroy_modules(in d: Device, m: Modules) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroyShaderModule(d.device, m.expand, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.mesh, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.fragment, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.cover, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.resolve, 0);
+}
+
+fn make_pipelines(in d: Device, m: Modules, inout h: Handles)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let compute = pipeline_of(
+        in d,
+        m.expand,
+        h.layout,
+        in EXPAND_ENTRY.as_bytes(),
+        PIPELINE_DESCRIPTOR_FLAGS,
+    );
+    check(compute.rc, Call::CreateComputePipeline);
+    h.compute = compute.value;
+    let deferred = m.cover != 0;
+    let targets = Targets {
+        material: if deferred {
+            vk_format(Format::Rgba16Float)
+        } else {
+            0
+        },
+        color: vk_format(Format::Rgba8Unorm),
+        depth: vk_format(Format::Depth32Float),
+    };
+    let graphics = mesh_pipeline(
+        in d,
+        Stages { first: m.mesh, fragment: m.fragment },
+        in MESH_ENTRY.as_bytes(),
+        in FRAGMENT_ENTRY.as_bytes(),
+        h.layout,
+        targets,
+    );
+    check(graphics.rc, Call::CreateGraphicsPipeline);
+    h.graphics = graphics.value;
+    if !deferred {
+        return;
+    }
+    let lighting = lighting_pipeline(
+        in d,
+        Stages { first: m.cover, fragment: m.resolve },
+        in COVER_ENTRY.as_bytes(),
+        in RESOLVE_ENTRY.as_bytes(),
+        h.layout,
+        targets,
+    );
+    check(lighting.rc, Call::CreateGraphicsPipeline);
+    h.lighting = lighting.value;
+}
+
+// The pipelines, the command buffer and the arena layout.
+fn prepare(
+    in d: Device,
+    config: NativeConfig,
+    in shaders: NativeShaders,
+    inout h: Handles,
+) -> Planned eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let deferred = !shaders.cover.is_empty();
+    if !native_supported(in d) || (deferred && !native_deferred_supported(in d)) {
+        return fail_with(Kind::Unavailable, Missing::NativePath, 0);
+    }
+    let limits = limits_of(in d);
+    if config.triangles == 0
+        || config.triangles > limits.mesh_total
+        || config.triangles > limits.mesh_count
+        || widen_u64(config.triangles) > limits.primitives
+        || limits.mesh_vertices < CORNERS
+    {
+        return fail_with(Kind::InvalidDesc, Desc::NativeCapacity, widen_i64(config.triangles));
+    }
+    let set = native_set_layout(in d, deferred);
+    check(set.rc, Call::CreateDescriptorSetLayout);
+    h.set_layout = set.value;
+    let layout = pipeline_layout(in d, set.value);
+    check(layout.rc, Call::CreatePipelineLayout);
+    h.layout = layout.value;
+    let mut modules = Modules { expand: 0, mesh: 0, fragment: 0, cover: 0, resolve: 0 };
+    let built = handle Fail[VkError] in {
+        load_modules(in d, in shaders, inout modules);
+        make_pipelines(in d, modules, inout h);
+        status_ok()
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    };
+    destroy_modules(in d, modules);
+    if !is_ok(built) {
+        return fail_with(built.kind, built.detail, built.code);
+    }
+    h.pool = pool_create(in d, d.direct.index);
+    h.command = command_buffer_allocate_secondary(in d, h.pool);
+    let table = table_size(in d, h.set_layout);
+    let bottom = build_sizes(in d, vertex_geometry(0, config.triangles), config.triangles);
+    let top = build_sizes(in d, Geometry::Instances(0), 1);
+    let places = places(limits, config.triangles, bottom, top, table);
+    Planned { places, table, bottom, top, limits }
+}
+
+fn release_handles(in d: Device, h: Handles) eff [Ffi[IgnisVk]] {
+    structure_destroy(in d, h.top);
+    structure_destroy(in d, h.bottom);
+    if h.pool != 0 {
+        pool_destroy(in d, h.pool);
+    }
+    IgnisVk::vkDestroyPipeline(d.device, h.lighting, 0);
+    IgnisVk::vkDestroyPipeline(d.device, h.graphics, 0);
+    IgnisVk::vkDestroyPipeline(d.device, h.compute, 0);
+    IgnisVk::vkDestroyPipelineLayout(d.device, h.layout, 0);
+    IgnisVk::vkDestroyDescriptorSetLayout(d.device, h.set_layout, 0);
+    raw_buffer_destroy(in d, h.arena);
+}
+
+// The bottom structure placed once under the identity transform.
+fn write_instance(arena: RawBuffer, at: u64, reference: u64)
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for row in 0..TRANSFORM_ROWS {
+        for column in 0..TRANSFORM_COLUMNS {
+            push_le32(inout bytes, if row == column { ONE_F32_BITS } else { 0 });
+        }
+    }
+    push_le32(inout bytes, INDEX_AND_MASK);
+    push_le32(inout bytes, 0);
+    push_le32(inout bytes, narrow_u32(reference & WORD_MASK));
+    push_le32(inout bytes, narrow_u32(reference >> WORD_BITS));
+    raw_buffer_write(arena, at, in bytes.as_slice());
+}
+
+copy struct NativeBuilds {
+    bottom: Build,
+    top: Build,
+}
+
+// Creates the structures in the arena and returns the builds of both.
+fn structures(
+    in d: Device,
+    base: u64,
+    config: NativeConfig,
+    planned: Planned,
+    inout h: Handles,
+) -> NativeBuilds
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = planned.places;
+    let buffer = h.arena.buffer;
+    let align = planned.limits.scratch_alignment;
+    let triangles = vertex_geometry(base + at.vertices, config.triangles);
+    let bottom = structure_create(in d, triangles, buffer, at.bottom, planned.bottom.structure);
+    check(bottom.rc, Call::CreateAccelerationStructure);
+    h.bottom = bottom.value;
+    write_instance(h.arena, at.instance, structure_address(in d, bottom.value));
+    let instances = Geometry::Instances(base + at.instance);
+    let top = structure_create(in d, instances, buffer, at.top, planned.top.structure);
+    check(top.rc, Call::CreateAccelerationStructure);
+    h.top = top.value;
+    NativeBuilds {
+        bottom: Build {
+            geometry: triangles,
+            count: config.triangles,
+            structure: h.bottom,
+            scratch: align_up(base + at.bottom_scratch, align),
+        },
+        top: Build {
+            geometry: instances,
+            count: 1,
+            structure: h.top,
+            scratch: align_up(base + at.top_scratch, align),
+        },
+    }
+}
+
+// The instance and triangle of each drawn triangle, then inactive pairs up to
+// `capacity`.
+fn write_pairs(arena: RawBuffer, capacity: u32, in ranges: Slice[InstanceRange])
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut count: u32 = 0;
+    for i in 0..ranges.len() {
+        let range = ranges[i];
+        for triangle in widen_u64(range.first)..widen_u64(range.end) {
+            if count == capacity {
+                return fail_with(Kind::InvalidDesc, Desc::NativeRanges, widen_i64(capacity));
+            }
+            push_le32(inout bytes, narrow_u32(i));
+            push_le32(inout bytes, narrow_u32(triangle));
+            count = count + 1;
+        }
+    }
+    for i in count..capacity {
+        push_le32(inout bytes, INACTIVE_INSTANCE);
+        push_le32(inout bytes, 0);
+    }
+    raw_buffer_write(arena, 0, in bytes.as_slice());
+}
+
+// Writes the descriptor table into the arena and returns its address.
+fn descriptors(
+    in d: Device,
+    base: u64,
+    inputs: NativeInputs,
+    config: NativeConfig,
+    planned: Planned,
+    h: Handles,
+) -> u64 eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = planned.places;
+    let count = widen_u64(config.triangles);
+    let mut regions: ChunkSeq[Region] = ChunkSeq::new[Region]();
+    regions.push(inputs.tiles);
+    regions.push(inputs.geometry);
+    regions.push(Region { address: base, size: count * PAIR_BYTES });
+    regions.push(
+        Region { address: base + at.vertices, size: count * widen_u64(CORNERS) * VERTEX_BYTES },
+    );
+    let world = structure_address(in d, h.top);
+    let address = align_up(base + at.table, planned.limits.table_alignment);
+    let mut table: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    table.resize(planned.table, 0);
+    write_table(
+        in d,
+        h.set_layout,
+        planned.limits.sizes,
+        in regions.as_slice(),
+        world,
+        inputs.material_view,
+        inout table,
+    );
+    raw_buffer_write(h.arena, address - base, in table.as_slice());
+    address
+}
+
+// Fills the arena and records the pass.
+fn finish(
+    in d: Device,
+    config: NativeConfig,
+    inputs: NativeInputs,
+    planned: Planned,
+    inout h: Handles,
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    h.arena = raw_buffer_create(in d, planned.places.bytes, arena_usage());
+    let region = address_range(in d, h.arena.buffer, h.arena.size);
+    let base = region.address;
+    let none: ChunkSeq[InstanceRange] = ChunkSeq::new[InstanceRange]();
+    write_pairs(h.arena, config.triangles, in none.as_slice());
+    let builds = structures(in d, base, config, planned, inout h);
+    let table = descriptors(in d, base, inputs, config, planned, h);
+    record_native(
+        in d,
+        NativeCommands {
+            command: h.command,
+            layout: h.layout,
+            compute: h.compute,
+            graphics: h.graphics,
+            lighting: h.lighting,
+            material_image: inputs.material_image,
+            material_view: inputs.material_view,
+            table_address: table,
+            table_usage: arena_usage()
+                | BufferUsage::StorageBuffer
+                | BufferUsage::TransferSrc
+                | BufferUsage::TransferDst,
+            count: config.triangles,
+            width: config.width,
+            height: config.height,
+            color_view: inputs.color_view,
+            depth_image: inputs.depth_image,
+            depth_view: inputs.depth_view,
+            bottom: builds.bottom,
+            top: builds.top,
+        },
+    );
+}
+
+// Builds and records the pass, or `None` with the failure in `status`. A
+// device without the native path is `Kind::Unavailable`.
+pub fn native_create(
+    in d: Device,
+    config: NativeConfig,
+    in shaders: NativeShaders,
+    inputs: NativeInputs,
+    inout status: VkError,
+) -> Option[NativePass] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut h = Handles {
+        set_layout: 0,
+        layout: 0,
+        compute: 0,
+        graphics: 0,
+        lighting: 0,
+        pool: 0,
+        command: 0,
+        bottom: 0,
+        top: 0,
+        arena: RawBuffer { buffer: 0, memory: 0, ptr: 0, size: 0 },
+    };
+    status = handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let planned = prepare(in d, config, in shaders, inout h);
+                finish(in d, config, inputs, planned, inout h);
+                status_ok()
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    };
+    if is_ok(status) {
+        Option::Some(NativePass { handles: h, triangles: config.triangles })
+    } else {
+        release_handles(in d, h);
+        Option::None
+    }
+}
+
+// Sets what the next execution draws. No execution may be pending.
+pub fn native_upload(in p: NativePass, in ranges: Slice[InstanceRange]) -> VkError eff [Ffi[LibC]] {
+    raw_native_upload(RawNative { handles: p.handles, triangles: p.triangles }, in ranges)
+}
+
+// The secondary command buffer of the pass.
+pub fn native_command(in p: NativePass) -> u64 {
+    p.handles.command
+}
+
+// Releases the pass. Every execution of it must have finished.
+pub fn native_destroy(in d: Device, sink p: NativePass) eff [Ffi[IgnisVk]] {
+    raw_native_destroy(in d, native_into_raw(sink p));
+}
+
+// The handles of a pass, held by a caller that keeps one for each of its slots
+// and releases each with `raw_native_destroy`.
+pub copy struct RawNative {
+    handles: Handles,
+    triangles: u32,
+}
+
+pub fn native_into_raw(sink p: NativePass) -> RawNative {
+    let NativePass { handles, triangles } = p;
+    RawNative { handles, triangles }
+}
+
+pub fn raw_native_command(p: RawNative) -> u64 {
+    p.handles.command
+}
+
+// As `native_upload`.
+pub fn raw_native_upload(p: RawNative, in ranges: Slice[InstanceRange]) -> VkError eff [Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                write_pairs(p.handles.arena, p.triangles, in ranges);
+                status_ok()
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+pub fn raw_native_destroy(in d: Device, p: RawNative) eff [Ffi[IgnisVk]] {
+    release_handles(in d, p.handles);
+}

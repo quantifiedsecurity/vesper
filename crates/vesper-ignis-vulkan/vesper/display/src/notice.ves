@@ -1,0 +1,120 @@
+// Completion notification of a submitted frame: a `SYNC_FD` of the frame's
+// timeline point, watched on a Pulse driver, so that a caller learns that a
+// frame finished among the completions of its sockets and files.
+//
+// Notifying does not retire the frame: `renderer_wait` does. Every notice is
+// closed before its renderer is destroyed.
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-presentation::error::{Reason, present_error};
+use @vesper/ignis-vulkan-presentation::syncfd::{
+    Closed,
+    Exports,
+    SyncFd,
+    SyncFdKind,
+    SyncFdMode,
+    exports_add_timeline,
+    exports_new,
+    exports_submitted,
+    sync_fd_close,
+    sync_fd_export,
+    sync_fd_kind,
+};
+use @vesper/ignis-vulkan-presentation::waiter::{SyncFdWaiter, waiter_watch};
+use @vesper/ignis-vulkan-render::renderer::{Receipt, Renderer, renderer_signal, renderer_timeline};
+use @vesper/ignis-vulkan-render::status::RenderStatus;
+
+// The index of a renderer's one timeline among its exports.
+const RENDERER_TIMELINE: u64 = 0;
+
+// The export of one submitted frame's timeline point.
+pub linear struct FrameNotice {
+    fd: SyncFd,
+    watched: bool,
+}
+
+// What `frame_notice` made.
+pub enum NoticeExport {
+    Exported(FrameNotice),
+    // `Stale` for a receipt whose frame is not in flight.
+    Unexported(RenderStatus),
+}
+
+// The exports of `r`'s timeline, for `frame_notice`.
+pub fn renderer_exports(in d: Device, in r: Renderer) -> Exports eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    let mut exports = exports_new(in d);
+    match renderer_timeline(in r) {
+        Option::Some(timeline) =>
+            exports_add_timeline(inout exports, timeline.semaphore, timeline.queue),
+        Option::None => {},
+    };
+    exports
+}
+
+fn export_point(in d: Device, inout e: Exports, value: u64) -> NoticeExport
+    eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    handle Fail[VkError] in {
+        let fd = sync_fd_export(in d, inout e, RENDERER_TIMELINE, value, SyncFdMode::Preferred);
+        NoticeExport::Exported(FrameNotice { fd, watched: false })
+    } with {
+        return made => made,
+        raise(error, k) => NoticeExport::Unexported(RenderStatus::DeviceRefused(error)),
+    }
+}
+
+// Exports the point of an in-flight frame of the renderer that `e` was made
+// for.
+pub fn frame_notice(
+    in d: Device,
+    in r: Renderer,
+    receipt: Receipt,
+    inout e: Exports,
+) -> NoticeExport eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    match renderer_signal(in r, receipt) {
+        Option::Some(signal) => if exports_submitted(inout e, RENDERER_TIMELINE, signal.value) {
+            export_point(in d, inout e, signal.value)
+        } else {
+            NoticeExport::Unexported(RenderStatus::Unplanned)
+        },
+        Option::None => NoticeExport::Unexported(RenderStatus::Stale),
+    }
+}
+
+pub fn notice_kind(in n: FrameNotice) -> SyncFdKind {
+    sync_fd_kind(in n.fd)
+}
+
+// Watches the notice on `w`; `waiter_poll` reports `token` once the frame has
+// finished. A notice is watched once. A full waiter refuses it, and it can be
+// watched again when the waiter has room.
+pub fn notice_watch(
+    inout n.{fd, watched}: FrameNotice,
+    inout w: SyncFdWaiter,
+    token: u64,
+) -> VkError eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    if n.watched {
+        return present_error(Kind::InvalidDesc, Reason::AlreadyWatched, 0);
+    }
+    let status = waiter_watch(inout w, in n.fd, token);
+    n.watched = is_ok(status);
+    status
+}
+
+// Releases the export, waiting up to `timeout_ns` for its GPU work. The notice
+// comes back while that work is pending. `status` receives any failure.
+pub fn notice_close(
+    in d: Device,
+    inout e: Exports,
+    sink n: FrameNotice,
+    timeout_ns: u64,
+    inout status: VkError,
+) -> Option[FrameNotice] eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    let FrameNotice { fd, watched } = n;
+    match sync_fd_close(in d, inout e, sink fd, timeout_ns) {
+        Closed::Done(closed) => {
+            status = closed;
+            Option::None
+        },
+        Closed::Pending(again) => Option::Some(FrameNotice { fd: again, watched }),
+    }
+}

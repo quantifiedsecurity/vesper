@@ -97,7 +97,7 @@ pub copy struct BufferRange {
 pub copy enum Bind {
     // Mip 0 and layer 0 of the color plane, or the depth plane.
     ReadTexture(u64),
-    WriteTexture(u64),
+    StorageWrite(u64),
     // The whole buffer.
     WholeBuffer(u64),
     BufferSpan(BufferRange),
@@ -173,6 +173,9 @@ pub copy enum Work {
     CopyBytes(CopyWork),
     CopyTexels(PlaneCopy),
     RunRender(RenderWork),
+    // Executes a secondary command buffer. The resources it uses are named by
+    // the planner's barriers alone, so they stay on one queue.
+    RunCommands(u64),
 }
 
 pub copy struct Pass {
@@ -450,7 +453,7 @@ fn descriptor(
             }
             Binding { kind: want, resource: t.sampled_view, offset: 0, range: 0, layout }
         },
-        Bind::WriteTexture(index) => {
+        Bind::StorageWrite(index) => {
             if want != BindingKind::StorageTexture {
                 fault(Fault::Binding);
             }
@@ -568,7 +571,7 @@ fn dispatch_work(
         };
         r.bindings.push(descriptor(in d, in f, in layouts, bind, want));
     }
-    r.ops.push(Op::Dispatch(Dispatch {
+    r.ops.push(Op::RunKernel(Dispatch {
         pipeline: p.pipeline,
         first,
         count: w.bind_count,
@@ -599,7 +602,7 @@ fn copy_work(in f: Frame, w: CopyWork, inout r: Recording)
     {
         fault(Fault::Overlap);
     }
-    r.ops.push(Op::Copy(BufferToBuffer {
+    r.ops.push(Op::CopyRange(BufferToBuffer {
         src: s.buffer,
         src_offset: w.src_offset,
         dst: t.buffer,
@@ -875,6 +878,7 @@ pub fn record_work(
         Work::CopyBytes(w) => copy_work(in f, w, inout r),
         Work::CopyTexels(w) => plane_work(in f, in layouts, w, family_flags, inout r),
         Work::RunRender(w) => render_work(in f, in layouts, w, kind, inout r),
+        Work::RunCommands(command) => r.ops.push(Op::Execute(command)),
     };
 }
 
@@ -889,6 +893,7 @@ pub fn pass_touches(in f: Frame, p: Pass, inout touches: ChunkSeq[Touch]) {
     match p.work {
         Work::Idle => {},
         Work::RunRender(_) => {},
+        Work::RunCommands(_) => {},
         Work::RunDispatch(w) => {
             for i in 0..w.bind_count {
                 match dispatch_bind(in f, w, i) {

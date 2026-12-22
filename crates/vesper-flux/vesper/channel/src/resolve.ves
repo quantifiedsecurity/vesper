@@ -1,0 +1,66 @@
+// Broker names through the system resolver, as Rust's `ToSocketAddrs` reads
+// them: `getaddrinfo` for stream sockets, every address in the order it gives.
+use self::{ChannelError, Endpoints, endpoints_add};
+
+const SOCK_STREAM: u64 = 1;
+const AF_INET: u64 = 2;
+// Offsets every system shares: `ai_family` and `ai_next` of `struct addrinfo`,
+// the address of `sockaddr_in`, and the address and scope of `sockaddr_in6`.
+const AI_FAMILY_AT: u64 = 4;
+const AI_NEXT_AT: u64 = 40;
+const IPV4_ADDRESS_AT: u64 = 4;
+const IPV6_ADDRESS_AT: u64 = 8;
+const IPV6_SCOPE_AT: u64 = 24;
+const HALF_WORD: u64 = 4;
+const WORD: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// `getaddrinfo` could not be given the name: it holds a NUL byte.
+const UNRESOLVABLE: i32 = -1;
+
+fn read(address: u64, size: u64) -> u64 eff [Ffi[FluxMemory]] {
+    let mut word: u64 = 0;
+    FluxMemory::read_word(inout word, address, size);
+    word
+}
+
+// Append the `count` bytes of a little-endian `word` in memory order.
+fn append(inout bytes: ChunkSeq[u8], word: u64, count: u64) {
+    let mut rest = word;
+    for _ in 0..count {
+        bytes.push(wrapping_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+// Every address of `host`, with `port`.
+pub fn resolve_endpoints(inout endpoints: Endpoints, in host: Slice[u8], port: u16)
+    eff [Ffi[FluxResolve], Ffi[FluxMemory], Fail[ChannelError]] {
+    let hints = Hints { w0: 0, w1: SOCK_STREAM, w2: 0, w3: 0, w4: 0, w5: 0 };
+    let mut head: u64 = 0;
+    // The service "0" names no port: each address takes ours.
+    let status = match FluxResolve::getaddrinfo(in host, in "0".as_bytes(), in hints, inout head) {
+        Result::Ok(code) => code,
+        Result::Err(_) => UNRESOLVABLE,
+    };
+    if status != 0 {
+        Fail::raise(ChannelError::Unresolved { status });
+    }
+    let mut entry = head;
+    while entry != 0 {
+        let family = read(entry +% AI_FAMILY_AT, HALF_WORD);
+        let address = read(entry +% FluxResolve::AI_ADDR_AT, WORD);
+        let mut ip = ChunkSeq::new[u8]();
+        if family == AF_INET {
+            append(inout ip, read(address +% IPV4_ADDRESS_AT, HALF_WORD), HALF_WORD);
+            endpoints_add(inout endpoints, in ip.as_slice(), port, 0);
+        } else if family == FluxResolve::AF_INET6 {
+            append(inout ip, read(address +% IPV6_ADDRESS_AT, WORD), WORD);
+            append(inout ip, read(address +% IPV6_ADDRESS_AT +% WORD, WORD), WORD);
+            let scope = wrapping_u32(read(address +% IPV6_SCOPE_AT, HALF_WORD));
+            endpoints_add(inout endpoints, in ip.as_slice(), port, scope);
+        }
+        entry = read(entry +% AI_NEXT_AT, WORD);
+    }
+    FluxResolve::freeaddrinfo(head);
+}

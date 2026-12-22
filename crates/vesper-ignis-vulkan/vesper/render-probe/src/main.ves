@@ -1,0 +1,856 @@
+// Live checks of @vesper/ignis-vulkan-render: the meshlet scene rendered by
+// compute kernels. Each check prints one line and the program exits 0 only when
+// every check passed. The Vulkan validation layer
+// (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on its
+// own; the CI task fails on any of them. The arguments, when given, are
+// the SPIR-V of the native mesh module's expand, mesh and fragment stages,
+// then of the deferred build's fragment, cover and resolve stages.
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stdout};
+use @vesper/ignis-vulkan-device::device::{Device, Validation, close, config_default, open};
+use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-device::gdeflate::{batch_add, batch_new};
+use @vesper/ignis-vulkan-device::native::{
+    NativeShaders,
+    native_deferred_supported,
+    native_supported,
+};
+use @vesper/ignis-vulkan-render::pages::{PagedScene, scene_from_pages};
+use @vesper/ignis-vulkan-render::renderer::{
+    Receipt,
+    Renderer,
+    Submitted,
+    renderer_create,
+    renderer_create_native,
+    renderer_destroy,
+    renderer_farthest_depth,
+    renderer_pixels,
+    renderer_submit,
+    renderer_visible,
+    renderer_wait,
+};
+use @vesper/ignis-vulkan-render::status::{RenderStatus, render_ok};
+use @vesper/ignis-vulkan-scene::config::{SceneConfig, scene_config};
+use @vesper/ignis-vulkan-scene::data::{
+    Instance,
+    Scene,
+    SceneIds,
+    Triangle,
+    Vec3,
+    scene_ids,
+    scene_new,
+};
+use @vesper/ignis-vulkan-scene::error::SceneError;
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const WIDTH: u32 = 33;
+const HEIGHT: u32 = 17;
+const TIMEOUT_NS: u64 = 30_000_000_000;
+const RGBA_BYTES: u64 = 4;
+const RED: u64 = 0;
+const BLUE: u64 = 2;
+// A channel above this is lit.
+const HALF: u8 = 128;
+// A full tile of instances and one in a second, partial tile.
+const TAIL_INSTANCES: u32 = 17;
+const LAST: u32 = 16;
+// The arguments are the device probe's, the GDeflate byte and image kernels
+// and then the native stages, followed by the deferred lighting build.
+const GDEFLATE_ARGUMENT: u64 = 1;
+const EXPAND_ARGUMENT: u64 = 3;
+const MESH_ARGUMENT: u64 = 4;
+const FRAGMENT_ARGUMENT: u64 = 5;
+const DEFERRED_ARGUMENT: u64 = 6;
+const COVER_ARGUMENT: u64 = 7;
+const RESOLVE_ARGUMENT: u64 = 8;
+// A GDeflate page of one stored block: 32 lanes of words, taken in turn. The
+// first lane starts with the final-block flag, the block type and the length,
+// so its bytes sit above those bits.
+const PAGE_WORDS: u64 = 64;
+const PAGE_LANES: u64 = 32;
+const PAGE_WORD_BYTES: u64 = 4;
+const FINAL_STORED: u32 = 1;
+const STORED_LENGTH_AT: u32 = 3;
+const FIRST_LANE_FACTOR: u64 = 524288;
+const SECOND_ROUND_FACTOR: u64 = 256;
+const LOW_WORD: u64 = 0xffffffff;
+const HIGH_WORD_AT: u64 = 32;
+// A byte short of one packed triangle.
+const PARTIAL_TRIANGLE_BYTES: u64 = 47;
+// How far a channel of the native path may be from the compute path's.
+const CHANNEL_TOLERANCE: u32 = 2;
+// A quiet NaN.
+const NAN_BITS: u32 = 0x7fc00000;
+
+fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+// A blue triangle covering the view.
+fn back() -> Triangle {
+    Triangle {
+        a: vec3(-1.0, -1.0, 0.0),
+        b: vec3(3.0, -1.0, 0.0),
+        c: vec3(-1.0, 3.0, 0.0),
+        albedo: vec3(0.0, 0.0, 1.0),
+    }
+}
+
+// A small red triangle at the centre, its vertices scaled by `scale`.
+fn front(scale: f32) -> Triangle {
+    Triangle {
+        a: vec3(-0.2 * scale, -0.2 * scale, 0.0),
+        b: vec3(0.2 * scale, -0.2 * scale, 0.0),
+        c: vec3(0.0, 0.2 * scale, 0.0),
+        albedo: vec3(1.0, 0.0, 0.0),
+    }
+}
+
+fn wall(count: u32) -> Instance {
+    Instance {
+        position: vec3(0.0, 0.0, 0.5),
+        velocity: vec3(0.0, 0.0, 0.0),
+        first: 0,
+        count,
+        occluder: true,
+    }
+}
+
+fn object(position: Vec3, velocity: Vec3) -> Instance {
+    Instance { position, velocity, first: 1, count: 1, occluder: false }
+}
+
+// Moves from behind the wall to equal to it and then in front of it.
+fn mover() -> Instance {
+    object(vec3(0.0, 0.0, 0.75), vec3(0.0, 0.0, -0.25))
+}
+
+fn say(in line: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in line.as_bytes());
+        write_stdout(in "\n".as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn expect(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if !passed {
+        let _ = say(in "FAILED:");
+        let _ = say(in name);
+    }
+    passed
+}
+
+fn busy(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::Busy => true,
+        _ => false,
+    }
+}
+
+fn stale(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::Stale => true,
+        _ => false,
+    }
+}
+
+fn out_of_frame(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::OutOfFrame => true,
+        _ => false,
+    }
+}
+
+fn not_finite(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::SceneRefused(error) => match error {
+            SceneError::NonFiniteTime => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn settle(in d: Device, inout r: Renderer, receipt: Receipt) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    render_ok(renderer_wait(in d, inout r, receipt, TIMEOUT_NS))
+}
+
+// Submits `scene` at `time` and waits for the frame.
+fn render(in d: Device, inout r: Renderer, in scene: Scene, time: f32) -> Submitted
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut frame = renderer_submit(in d, inout r, in scene, time);
+    if render_ok(frame.status) {
+        frame.status = renderer_wait(in d, inout r, frame.receipt, TIMEOUT_NS);
+    }
+    frame
+}
+
+// Channel `channel` of pixel `pixel` of a finished frame, or 0 when the frame
+// cannot be read.
+fn sample(in r: Renderer, receipt: Receipt, pixel: u64, channel: u64) -> u8 eff [Ffi[LibC]] {
+    let mut pixels = ChunkSeq::new[u8]();
+    if !render_ok(renderer_pixels(in r, receipt, inout pixels)) {
+        return 0;
+    }
+    pixels.try_get(pixel *% RGBA_BYTES +% channel).unwrap_or(0)
+}
+
+fn centre() -> u64 {
+    widen_u64(WIDTH) *% widen_u64(HEIGHT) / 2
+}
+
+// 1 when the instance was accepted, 0 when it was culled and -1 when the frame
+// cannot say.
+fn verdict(in r: Renderer, receipt: Receipt, instance: u32) -> i64 eff [Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_visible(in r, receipt, instance, inout status) {
+        Option::Some(accepted) => if accepted { 1 } else { 0 },
+        Option::None => -1,
+    }
+}
+
+fn depth_is(in r: Renderer, receipt: Receipt, expected: f32) -> bool eff [Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_farthest_depth(in r, receipt, inout status) {
+        Option::Some(depth) => to_bits_f32(depth) == to_bits_f32(expected),
+        Option::None => false,
+    }
+}
+
+// Two slots, motion through the wall, culling, and replacement of the scene.
+fn motion(in d: Device, inout r: Renderer, in scene: Scene, in empty: Scene) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let hidden = renderer_submit(in d, inout r, in scene, 0.0);
+    let equal = renderer_submit(in d, inout r, in scene, 1.0);
+    let mut ok = expect(
+        render_ok(hidden.status) && render_ok(equal.status),
+        in "motion: two frames are accepted",
+    );
+    let mut pixels = ChunkSeq::new[u8]();
+    ok = expect(
+        busy(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a frame in flight is not read",
+    )
+        && ok;
+    ok = expect(
+        busy(renderer_submit(in d, inout r, in scene, 2.0).status),
+        in "motion: a full ring is busy",
+    )
+        && ok;
+    ok = expect(settle(in d, inout r, equal.receipt), in "motion: the second frame finishes") && ok;
+    ok = expect(verdict(in r, equal.receipt, LAST) == 1, in "motion: equal depth is visible") && ok;
+    ok = expect(
+        busy(renderer_submit(in d, inout r, in scene, 2.0).status),
+        in "motion: the next slot stays busy until waited for",
+    )
+        && ok;
+    ok = expect(settle(in d, inout r, hidden.receipt), in "motion: the first frame finishes") && ok;
+    ok = expect(
+        verdict(in r, hidden.receipt, 0) == 1
+            && verdict(in r, hidden.receipt, 1) == 0
+            && verdict(in r, hidden.receipt, LAST) == 0,
+        in "motion: offscreen and hidden instances are culled",
+    )
+        && ok;
+    ok = expect(depth_is(in r, hidden.receipt, 0.5), in "motion: the wall is the farthest") && ok;
+    ok = expect(sample(in r, hidden.receipt, centre(), BLUE) > HALF, in "motion: the wall is blue")
+        && ok;
+    let mut status = RenderStatus::Rendered;
+    let past = renderer_visible(in r, equal.receipt, TAIL_INSTANCES, inout status);
+    ok = expect(out_of_frame(status), in "motion: an instance past the frame is refused") && ok;
+    ok = expect(
+        not_finite(renderer_submit(in d, inout r, in scene, from_bits_f32(NAN_BITS)).status),
+        in "motion: a non-finite time is refused",
+    )
+        && ok;
+    ok = expect(
+        render_ok(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a refused submission keeps the frame",
+    )
+        && ok;
+    let near = renderer_submit(in d, inout r, in scene, 2.0);
+    ok = expect(
+        stale(renderer_wait(in d, inout r, hidden.receipt, 0))
+            && stale(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a reused slot ends its receipt",
+    )
+        && ok;
+    let clear = renderer_submit(in d, inout r, in empty, 0.0);
+    ok = expect(
+        settle(in d, inout r, near.receipt) && settle(in d, inout r, clear.receipt),
+        in "motion: the replaced scenes finish",
+    )
+        && ok;
+    ok = expect(
+        verdict(in r, near.receipt, LAST) == 1 && sample(in r, near.receipt, centre(), RED) > HALF,
+        in "motion: the object passes in front of the wall",
+    )
+        && ok;
+    ok = expect(depth_is(in r, clear.receipt, 1.0), in "motion: an empty scene has clear depth")
+        && ok;
+    ok = expect(
+        sample(in r, clear.receipt, centre(), RED) == 5
+            && sample(in r, clear.receipt, centre(), 1) == 10
+            && sample(in r, clear.receipt, centre(), BLUE) == 20,
+        in "motion: an empty scene has the clear color",
+    )
+        && ok;
+    ok = expect(verdict(in r, clear.receipt, 0) == -1, in "motion: an empty frame has no instances")
+        && ok;
+    let outside = render(in d, inout r, in scene, 4.0);
+    expect(
+        render_ok(outside.status) && verdict(in r, outside.receipt, LAST) == 0,
+        in "motion: an object behind the view is culled",
+    )
+        && ok
+}
+
+// A scene of `instances` and `triangles`, or an empty one when it is refused.
+fn scene_of(
+    inout ids: SceneIds,
+    in instances: Slice[Instance],
+    in triangles: Slice[Triangle],
+) -> Option[Scene] {
+    match scene_new(inout ids, in instances, in triangles) {
+        Result::Ok(scene) => Option::Some(scene),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn check_motion(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    for _ in 1..widen_u64(LAST) {
+        instances.push(object(vec3(2.0, 0.0, 0.0), vec3(0.0, 0.0, -0.25)));
+    }
+    instances.push(mover());
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "motion: the scene is valid"),
+    };
+    let none = ChunkSeq::new[Instance]();
+    let nothing = ChunkSeq::new[Triangle]();
+    let empty = match scene_of(inout ids, in none.as_slice(), in nothing.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "motion: the empty scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    let config = scene_config(WIDTH, HEIGHT, TAIL_INSTANCES, 2);
+    match renderer_create(in d, config, true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let ran = motion(in d, inout r, in scene, in empty);
+            let gone = renderer_destroy(in d, sink r);
+            ran && is_ok(gone)
+        }
+        Option::None => expect(false, in "motion: the renderer is created"),
+    }
+}
+
+// Whether the pyramid's root keeps the depth of an uncovered last column or
+// row: a quad to `right` and from `bottom` leaves a clear edge unless it
+// covers the view.
+fn edge(
+    in d: Device,
+    inout r: Renderer,
+    inout ids: SceneIds,
+    right: f32,
+    bottom: f32,
+    depth: f32,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let a = vec3(-1.0, bottom, 0.0);
+    let b = vec3(right, bottom, 0.0);
+    let c = vec3(right, 1.0, 0.0);
+    let e = vec3(-1.0, 1.0, 0.0);
+    let albedo = back().albedo;
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(2));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(Triangle { a, b, c, albedo });
+    triangles.push(Triangle { a, b: c, c: e, albedo });
+    match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => {
+            let frame = render(in d, inout r, in scene, 0.0);
+            render_ok(frame.status) && depth_is(in r, frame.receipt, depth)
+        }
+        Option::None => false,
+    }
+}
+
+fn check_pyramid(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 1, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let mut ok = expect(
+                edge(in d, inout r, inout ids, 0.95, -1.0, 1.0),
+                in "pyramid: the last column is kept",
+            );
+            ok = expect(
+                edge(in d, inout r, inout ids, 1.0, -0.9, 1.0),
+                in "pyramid: the last row is kept",
+            )
+                && ok;
+            ok = expect(
+                edge(in d, inout r, inout ids, 1.0, -1.0, 0.5),
+                in "pyramid: a covered view has the wall's depth",
+            )
+                && ok;
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "pyramid: the renderer is created"),
+    }
+}
+
+// The blue channel of the wall's centre behind `blocker`.
+fn check_shadow(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    // At z = 0.1 the shadow ray from the centre of the wall hits (-0.2, 0.3).
+    instances.push(object(vec3(-0.2, 0.3, 0.1), vec3(0.0, 0.0, -0.25)));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "shadow: the scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 2, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = render(in d, inout r, in scene, 0.0);
+            let blue = sample(in r, frame.receipt, centre(), BLUE);
+            let ok = expect(
+                render_ok(frame.status) && blue >= 37 && blue <= 39,
+                in "shadow: a secondary ray darkens the receiver",
+            );
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "shadow: the renderer is created"),
+    }
+}
+
+// Whether the frame at `time` culls the blocker and lights the leftmost pixel
+// of the middle row as `lit` says.
+fn leftmost(in d: Device, inout r: Renderer, in scene: Scene, time: f32, lit: bool) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let frame = render(in d, inout r, in scene, time);
+    let pixel = widen_u64(HEIGHT) / 2 *% widen_u64(WIDTH);
+    render_ok(frame.status)
+        && verdict(in r, frame.receipt, 1) == 0
+        && (sample(in r, frame.receipt, pixel, BLUE) > HALF) == lit
+}
+
+fn check_offscreen(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    // At the leftmost pixel the shadow ray crosses x = -1.17 at z = 0.1. The
+    // whole blocker is beyond x = -1, and at time 1 it has left the ray.
+    instances.push(object(vec3(-1.17, 0.3, 0.1), vec3(-1.0, 0.0, 0.0)));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(0.5));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "offscreen: the scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 2, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let mut ok = expect(
+                leftmost(in d, inout r, in scene, 0.0, false),
+                in "offscreen: an occluder outside the view casts a shadow",
+            );
+            ok = expect(
+                leftmost(in d, inout r, in scene, 1.0, true),
+                in "offscreen: the shadow moves away with the occluder",
+            )
+                && ok;
+            ok = expect(
+                leftmost(in d, inout r, in scene, 0.0, false),
+                in "offscreen: the shadow returns",
+            )
+                && ok;
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "offscreen: the renderer is created"),
+    }
+}
+
+// The bytes of the file named by argument `index`.
+fn argument_file(index: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(path) => file_at(in path.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn file_at(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Whether every channel of `pixels` is close to the same one of `expected`.
+fn close_to(in pixels: Slice[u8], in expected: Slice[u8]) -> bool {
+    if pixels.len() != expected.len() || pixels.is_empty() {
+        return false;
+    }
+    for i in 0..pixels.len() {
+        // Widened so that neither bound wraps.
+        let a = widen_u32(pixels.try_get(i).unwrap_or(0));
+        let b = widen_u32(expected.try_get(i).unwrap_or(0));
+        if a > b +% CHANNEL_TOLERANCE || b > a +% CHANNEL_TOLERANCE {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the mesh path's frame of `scene` at `time` matches the compute
+// path's.
+fn agrees(
+    in d: Device,
+    inout native: Renderer,
+    inout portable: Renderer,
+    in scene: Scene,
+    time: f32,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let drawn = render(in d, inout native, in scene, time);
+    let expected = render(in d, inout portable, in scene, time);
+    if !render_ok(drawn.status) || !render_ok(expected.status) {
+        return false;
+    }
+    let mut pixels = ChunkSeq::new[u8]();
+    let mut reference = ChunkSeq::new[u8]();
+    render_ok(renderer_pixels(in native, drawn.receipt, inout pixels))
+        && render_ok(renderer_pixels(in portable, expected.receipt, inout reference))
+        && close_to(in pixels.as_slice(), in reference.as_slice())
+}
+
+// Motion, a repeated frame and a replaced scene on both paths.
+fn compare(
+    in d: Device,
+    inout native: Renderer,
+    inout portable: Renderer,
+    in both: Scene,
+    in alone: Scene,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ok = expect(
+        agrees(in d, inout native, inout portable, in both, 0.0),
+        in "native: the first frame matches",
+    );
+    ok = expect(
+        agrees(in d, inout native, inout portable, in both, 2.0)
+            && agrees(in d, inout native, inout portable, in both, 2.0),
+        in "native: a moved object and its replay match",
+    )
+        && ok;
+    expect(
+        agrees(in d, inout native, inout portable, in alone, 0.0)
+            && agrees(in d, inout native, inout portable, in alone, 0.0),
+        in "native: a replaced scene matches",
+    )
+        && ok
+}
+
+fn with_portable(
+    in d: Device,
+    inout native: Renderer,
+    config: SceneConfig,
+    in both: Scene,
+    in alone: Scene,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, config, true, inout status) {
+        Option::Some(created) => {
+            let mut portable = created;
+            let ok = compare(in d, inout native, inout portable, in both, in alone);
+            let gone = renderer_destroy(in d, sink portable);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "native: the compute renderer is created"),
+    }
+}
+
+fn mesh_frames(in d: Device, in shaders: NativeShaders) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    instances.push(mover());
+    let both = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "native: the scene is valid"),
+    };
+    let mut wall_only = ChunkSeq::new[Instance]();
+    wall_only.push(wall(1));
+    let mut back_only = ChunkSeq::new[Triangle]();
+    back_only.push(back());
+    let alone = match scene_of(inout ids, in wall_only.as_slice(), in back_only.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "native: the second scene is valid"),
+    };
+    let config = scene_config(WIDTH, HEIGHT, 2, 2);
+    let mut status = RenderStatus::Rendered;
+    match renderer_create_native(in d, config, in shaders, true, inout status) {
+        Option::Some(created) => {
+            let mut native = created;
+            let ok = with_portable(in d, inout native, config, in both, in alone);
+            let gone = renderer_destroy(in d, sink native);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "native: the renderer is created"),
+    }
+}
+
+// The mesh path with the stages at the given argument places, `cover` and
+// `resolve` empty for forward lighting.
+fn native_stages(
+    fragment: u64,
+    sink cover: ChunkSeq[u8],
+    sink resolve: ChunkSeq[u8],
+) -> Option[NativeShaders] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let expand = match argument_file(EXPAND_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    let mesh = match argument_file(MESH_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    match argument_file(fragment) {
+        Option::Some(fragment) => Option::Some(
+            NativeShaders { expand, mesh, fragment, cover, resolve },
+        ),
+        Option::None => Option::None,
+    }
+}
+
+fn check_forward(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let none = ChunkSeq::new[u8]();
+    let empty = ChunkSeq::new[u8]();
+    match native_stages(FRAGMENT_ARGUMENT, sink none, sink empty) {
+        Option::Some(shaders) => mesh_frames(in d, in shaders),
+        Option::None => expect(false, in "native: the stages are read"),
+    }
+}
+
+// Deferred lighting on a device of its own without validation, since layers
+// older than 1.3.276 do not know the local reads it uses.
+fn check_deferred() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    match arg_bytes(DEFERRED_ARGUMENT) {
+        Option::Some(_) => {},
+        Option::None => return say(in "native: no deferred kernels given, skipped"),
+    }
+    let cover = match argument_file(COVER_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the cover stage is read"),
+    };
+    let resolve = match argument_file(RESOLVE_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the resolve stage is read"),
+    };
+    let shaders = match native_stages(DEFERRED_ARGUMENT, sink cover, sink resolve) {
+        Option::Some(shaders) => shaders,
+        Option::None => return expect(false, in "native: the deferred stages are read"),
+    };
+    let mut config = config_default();
+    config.validation = Validation::Off;
+    let d = open(in config);
+    let ok = if native_deferred_supported(in d) {
+        mesh_frames(in d, in shaders)
+    } else {
+        say(in "native: the device cannot defer lighting, skipped")
+    };
+    close(in d);
+    ok
+}
+
+fn push_float(inout bytes: ChunkSeq[u8], value: f32) {
+    let at = bytes.len();
+    bytes.resize(at +% PAGE_WORD_BYTES, 0);
+    bytes.try_write_u32_le(at, to_bits_f32(value));
+}
+
+fn push_packed(inout bytes: ChunkSeq[u8], v: Vec3) {
+    push_float(inout bytes, v.x);
+    push_float(inout bytes, v.y);
+    push_float(inout bytes, v.z);
+}
+
+fn packed(t: Triangle) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_packed(inout bytes, t.a);
+    push_packed(inout bytes, t.b);
+    push_packed(inout bytes, t.c);
+    push_packed(inout bytes, t.albedo);
+    bytes
+}
+
+fn or_word(inout page: ChunkSeq[u8], word: u64, bits: u32) {
+    let at = word *% PAGE_WORD_BYTES;
+    let held = page.as_slice().try_read_u32_le(at).unwrap_or(0);
+    page.try_write_u32_le(at, held | bits);
+}
+
+// A page that stores `data`, which holds at most two bytes a lane.
+fn stored_page(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_WORDS *% PAGE_WORD_BYTES, 0);
+    let length = wrapping_u32(data.len());
+    or_word(inout page, 0, FINAL_STORED | (length << STORED_LENGTH_AT));
+    for i in 0..data.len() {
+        let lane = i % PAGE_LANES;
+        let first = if lane == 0 { FIRST_LANE_FACTOR } else { 1 };
+        let round = if i < PAGE_LANES {
+            1
+        } else {
+            SECOND_ROUND_FACTOR
+        };
+        let byte = widen_u64(widen_u32(data.try_get(i).unwrap_or(0)));
+        let bits = byte *% first *% round;
+        or_word(inout page, lane, wrapping_u32(bits & LOW_WORD));
+        or_word(inout page, lane +% PAGE_LANES, wrapping_u32(bits >> HIGH_WORD_AT));
+    }
+    page
+}
+
+// A scene of the wall from one page that stores the first `length` bytes of its
+// triangle.
+fn paged(in d: Device, in kernel: Slice[u8], inout ids: SceneIds, length: u64) -> PagedScene
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut data = packed(back());
+    data.truncate(length);
+    let page = stored_page(in data.as_slice());
+    let mut pages = batch_new();
+    let added = batch_add(inout pages, in page.as_slice(), length);
+    if !is_ok(added) {
+        return PagedScene::PagesNotDecoded(added);
+    }
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    scene_from_pages(in d, in kernel, inout ids, in instances.as_slice(), in pages)
+}
+
+fn draws_page(in d: Device, in scene: Scene) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 1, 1), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = render(in d, inout r, in scene, 0.0);
+            let ok = expect(
+                render_ok(frame.status) && sample(in r, frame.receipt, centre(), BLUE) > HALF,
+                in "pages: a compressed page becomes a rendered scene",
+            );
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "pages: the renderer is created"),
+    }
+}
+
+fn check_pages(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let kernel = match argument_file(GDEFLATE_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return say(in "pages: no compiled kernel given, skipped"),
+    };
+    let mut ids = scene_ids();
+    let whole = packed(back()).len();
+    let partial = match paged(in d, in kernel.as_slice(), inout ids, PARTIAL_TRIANGLE_BYTES) {
+        PagedScene::PagesRefused(error) => error == SceneError::ShortStream,
+        _ => false,
+    };
+    let refused = expect(partial, in "pages: a partial triangle is refused");
+    match paged(in d, in kernel.as_slice(), inout ids, whole) {
+        PagedScene::PagesRead(scene) => draws_page(in d, in scene) && refused,
+        _ => expect(false, in "pages: the page is decoded and read"),
+    }
+}
+
+fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    match arg_bytes(EXPAND_ARGUMENT) {
+        Option::Some(_) => {},
+        Option::None => return say(in "native: no compiled kernels given, skipped"),
+    }
+    if !native_supported(in d) {
+        return say(in "native: the device has no mesh path, skipped");
+    }
+    check_forward(in d)
+}
+
+fn run() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    let d = open(in config_default());
+    let mut ok = check_motion(in d);
+    ok = check_pyramid(in d) && ok;
+    ok = check_shadow(in d) && ok;
+    ok = check_offscreen(in d) && ok;
+    ok = check_pages(in d) && ok;
+    ok = check_native(in d) && ok;
+    close(in d);
+    ok = check_deferred() && ok;
+    if ok {
+        let _ = say(in "render: slots, motion, culling, shadows and the depth pyramid");
+    }
+    ok
+}
+
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                if run() { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return status => status,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}

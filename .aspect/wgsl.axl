@@ -7,6 +7,7 @@ tests/gpu/compute (`aspect ci validate-gpu`).
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/ignis-scene.axl", "BLOCK", "LANES", "SCENE_ENTRIES", "scene_source")
 load("./lib/native-package.axl", "build_package", "package_compiler")
 load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
 
@@ -17,15 +18,11 @@ _GPU = "packages/vesper-gpu-compute"
 _GPU_TEST_SHADERS = "tests/gpu/compute/shaders/"
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
-_SCENE_SHADERS = _IGNIS + "/vesper/scene/data/"
 _PRESENT_PASS = [
     "Vulkan compute, swapchain and X11 readback matched all 4096 pixels",
     "Vertex and fragment pipeline matched 4096 triangle pixels and X11",
     "Depth and stencil pipeline matched 4096 colors, depths, stencil values and X11",
 ]
-_SCENE = ["reduce", "motion", "depth", "visibility", "cull", "lighting"]
-_LANES = 16
-_BLOCK = 8
 _BASE = ["triangle", "depth", "fill", "invert"]
 _SHADERS = _GPU + "/shaders/"
 _MATMUL = "matmul"
@@ -36,10 +33,6 @@ _RUNTIME_VULKAN = "vulkan1.2"
 _LAYER = "VK_LAYER_KHRONOS_validation"
 _LAYER_INSERT = 'Insert instance layer "' + _LAYER + '"'
 _VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
-_REPLAY_PASS = "PASS two reusable scene slots,"
-_RING_PASS = "PASS all 8 ring sizes,"
-_STREAM_PASS = ["PASS Pulse --scene-stream,", "PASS Pulse --scene-epoll,"]
-_SCENE_PRESENT_PASS = "PASS X11 scene replay,"
 _VALIDATOR = "spirv-val"
 _INVALID_EXIT = 1
 _DIAGNOSTIC = "invalid or unsupported WGSL near "
@@ -82,13 +75,13 @@ def _negative_cases(source):
     }
 
 def _layouts():
-    # Host-side records from scene/wire.rs. Keep unused fields and permissions
+    # Host-side records from scene/src/data.ves. Keep unused fields and permissions
     # in the expectation so a shader change cannot redefine the host ABI.
-    stride = _WORD * _LANES
+    stride = _WORD * LANES
     tile = "array %d" % (stride * len(_TILE_FIELDS))
     for i, name in enumerate(_TILE_FIELDS):
         scalar = "u32" if name in _INDICES else "f32"
-        tile += "\n  %d %s %s[%d] stride %d" % (i * stride, name, scalar, _LANES, _WORD)
+        tile += "\n  %d %s %s[%d] stride %d" % (i * stride, name, scalar, LANES, _WORD)
     read = "read " + tile
     write = "read_write " + tile
     bindings = {
@@ -110,12 +103,12 @@ def _layouts():
         "sparse": "compute add 4 4 4\n" + _ADD + "1 %s\n%d %s\n" % (_WRITE_WORDS, _MAX_BINDINGS - 1, _READ_WORDS),
     }
     for name, slots in bindings.items():
-        dims = "%d %d 1" % (_BLOCK, _BLOCK)
+        dims = "%d %d 1" % (BLOCK, BLOCK)
         if name in ["motion", "cull"]:
-            dims = "%d 1 1" % _LANES
+            dims = "%d 1 1" % LANES
         elif name == "fill":
             dims = "64 1 1"
-        key = "scene_" + name if name in _SCENE else name
+        key = "scene_" + name if name in SCENE_ENTRIES else name
         layouts[key] = "compute main " + dims + "\n" + "".join(["%d %s\n" % (i, value) for i, value in enumerate(slots)])
     return layouts
 
@@ -147,21 +140,6 @@ def _frontend(ctx, root, work, compiler):
     build_package(ctx, root, work, compiler, "wgsl", _FRONTEND, cli)
     return cli
 
-def _scene(ctx, root, entry):
-    # Compose the shader exactly as in vesper-ignis-vulkan/src/scene/plan.rs and
-    # vesper-ignis-vulkan/vesper/scene/src/shaders.ves.
-    path = root + "/" + _SCENE_SHADERS
-    source = "const LANES: u32 = %du;\nconst BLOCK: u32 = %du;\n" % (_LANES, _BLOCK)
-    if entry != "reduce":
-        source += ctx.std.fs.read_to_string(path + "tile.wgsl")
-        mode = "read_write" if entry in ["motion", "cull"] else "read"
-        source += "@group(0) @binding(1) var<storage, %s> tiles: array<Tile>;\n" % mode
-        if entry != "cull":
-            source += ctx.std.fs.read_to_string(path + "geometry.wgsl")
-            if entry != "motion":
-                source += ctx.std.fs.read_to_string(path + "primary.wgsl")
-    return source + ctx.std.fs.read_to_string(path + entry + ".wgsl")
-
 def _validate(ctx, root, work, compiler, validator):
     cli = _frontend(ctx, root, work, compiler)
     shaders = root + "/" + _SHADERS
@@ -172,8 +150,8 @@ def _validate(ctx, root, work, compiler, validator):
         sources[stage + "_main"] = common + ctx.std.fs.read_to_string(shaders + "bp_" + stage + ".wgsl")
     for entry in _BASE:
         sources[entry] = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
-    for entry in _SCENE:
-        sources["scene_" + entry] = _scene(ctx, root, entry)
+    for entry in SCENE_ENTRIES:
+        sources["scene_" + entry] = scene_source(ctx, root, entry)
     sources[_LOGICAL] = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
     for entry in _RUNTIME:
         sources[entry] = ctx.std.fs.read_to_string(root + "/" + _GPU_TEST_SHADERS + entry + ".wgsl")
@@ -212,7 +190,7 @@ def _validate(ctx, root, work, compiler, validator):
         "wrong-varying": sources["depth"].replace("return in.color;", "return in.pos;"),
         "wrong-hit-field": sources["scene_depth"].replace("true).depth", "true).color"),
         "wrong-image-format": sources["scene_lighting"].replace("rgba8unorm", "rgba32float"),
-        "zero-tile": sources["scene_motion"].replace("const LANES: u32 = %du;" % _LANES, "const LANES: u32 = 0u;"),
+        "zero-tile": sources["scene_motion"].replace("const LANES: u32 = %du;" % LANES, "const LANES: u32 = 0u;"),
         "invalid-call": sources["scene_motion"].replace("position(t, l)", "position(t, 0.0)"),
         "bad-decimal": sources["depth"].replace("0.25,", "0.25e+,"),
     })
@@ -316,8 +294,8 @@ def _present(ctx):
         graphics.append(module)
     binary = work + "/present"
     build_package(ctx, root, work, compiler, "present", _PRESENT, binary, ["-lvulkan", "-lX11", "-ldl"])
-    golden = _IGNIS + "/tests/goldens/present_triangle.pam"
-    depth = _IGNIS + "/tests/goldens/depth_stencil.pam"
+    golden = _IGNIS + "/goldens/present_triangle.pam"
+    depth = _IGNIS + "/goldens/depth_stencil.pam"
     command = ["xvfb-run", "-a", binary, shader, golden] + graphics + [depth]
     output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), command, _PRESENT_SECONDS, "Vulkan presentation")
     if output.strip() != "\n".join(_PRESENT_PASS):
@@ -326,85 +304,6 @@ def _present(ctx):
     if output.strip() != "\n".join(_PRESENT_PASS + ["PASS Vulkan XCB surfaces"]):
         fail("Missing XCB comparison against the triangle or depth/stencil golden")
     return 0
-
-def _scene_test(ctx):
-    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
-        fail("The standalone scene check needs Linux x86-64")
-    if not ctx.args.driver:
-        fail("Provide --driver with an ICD manifest")
-    root = ctx.std.env.aspect_root_dir()
-    work = scratch_dir(ctx, "vesper-scene-")
-    compiler = package_compiler(ctx, root, work)
-    validator = _validator(ctx)
-    cli = _frontend(ctx, root, work, compiler)
-    layouts = _layouts()
-    for entry in _SCENE + ["fill", "invert"]:
-        if entry in _SCENE:
-            source = _scene(ctx, root, entry)
-            name = "scene_" + entry
-        else:
-            source = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
-            name = entry
-        module = _compile(ctx, root, work, cli, source, name, layout = layouts[name])
-        check(ctx, validator, ["--target-env", _VULKAN, module], root)
-    build_package(ctx, root, work, compiler, "present", _PRESENT, work + "/present", ["-lvulkan", "-lX11", "-ldl"])
-    env = [
-        "VK_LAYER_VALIDATE_SYNC=1",
-        "VESPER_IGNIS_SCENE=" + work,
-        "VESPER_IGNIS_VULKAN_REQUIRE=1",
-        "CARGO_PROFILE_TEST_DEBUG=0",
-    ]
-    cargo = ["cargo", "+1.100.0", "test", "--offline", "-p", "vesper-ignis-vulkan", "--test"]
-    driver = root_path(ctx.std.env.current_dir(), ctx.args.driver)
-    command = env + ["xvfb-run", "-a"] + cargo + [
-        "scene",
-        "--", "--exact", "vesper_scene_matches_ash", "--ignored", "--nocapture",
-    ]
-    output = _vulkan(ctx, root, work, driver, command, _DISPATCH_SECONDS, "Vulkan scene")
-    for marker in ["test vesper_scene_matches_ash ... ok", _REPLAY_PASS, _RING_PASS, _SCENE_PRESENT_PASS] + _STREAM_PASS:
-        if marker not in output:
-            fail("Missing scene oracle comparison: " + marker)
-    require_dma = ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF")
-    if require_dma or ctx.std.env.var("VESPER_IGNIS_VULKAN_CHECK_EXPORTS"):
-        if "PASS opaque memory FD," not in output:
-            fail("Missing Vulkan external image comparison")
-        if "PASS DMA-BUF export," not in output and (require_dma or "PASS DMA-BUF refusal matched ash" not in output):
-            fail("Missing Vulkan DMA-BUF comparison")
-    if ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD"):
-        if "PASS native SYNC_FD notifications," not in output:
-            fail("Missing Vesper native SYNC_FD notification comparison")
-        sync_checks = _vulkan(ctx, root, work, driver, env + cargo + ["syncfd", "--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan sync fd")
-        if "test native_sync_fds_are_polled_from_pulse ... ok" not in sync_checks:
-            fail("Missing ash native SYNC_FD check")
-    if ctx.args.wayland_display:
-        wayland = env + [
-            "env", "-u", "WAYLAND_SOCKET",
-            "VESPER_IGNIS_VULKAN_REQUIRE_WAYLAND=1",
-            "GDK_BACKEND=wayland",
-            "WAYLAND_DISPLAY=" + ctx.args.wayland_display,
-        ] + cargo + [
-            "wayland",
-            "--", "--exact", "gtk_wayland_viewport", "--nocapture",
-        ]
-        result = _vulkan(ctx, root, work, driver, wayland, _DISPATCH_SECONDS, "Vulkan Wayland")
-        if "test gtk_wayland_viewport ... ok" not in result or "PASS GTK Wayland viewport," not in result:
-            fail("Missing Wayland scene oracle comparison")
-    return 0
-
-scene = task(
-    kind = "test-vulkan-scene",
-    group = ["acceptance"],
-    summary = "Compare all six scene kernels, sampled images, visibility and depth against ash",
-    implementation = _scene_test,
-    args = {
-        "compiler": args.string(description = "Path to the native vesper compiler"),
-        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
-        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
-        "validator": args.string(description = "Path to spirv-val (default: PATH)"),
-        "driver": args.string(description = "Path to a Vulkan ICD JSON"),
-        "wayland_display": args.string(description = "Optional Wayland socket for the GTK 4 presentation test"),
-    },
-)
 
 wgsl = task(
     kind = "test-wgsl",

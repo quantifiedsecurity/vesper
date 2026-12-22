@@ -375,6 +375,14 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",
             ],
+            vsys = [
+                "memory-linux.vsys",
+                "memory-macos.vsys",
+                "memory-windows.vsys",
+                "resolve-linux.vsys",
+                "resolve-macos.vsys",
+                "resolve-windows.vsys",
+            ],
         ),
         struct(
             name = "client_package",
@@ -538,6 +546,30 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:core_package",
                 "//crates/vesper-ignis-vulkan:device_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "display_package",
+            directory = "vesper/display",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+            ],
+        ),
+        struct(
+            name = "display-probe_package",
+            directory = "vesper/display-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:display_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
@@ -587,6 +619,28 @@ LOOM_CRATES = {
             name = "registry_package",
             directory = "vesper/registry",
             deps = [
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "render_package",
+            directory = "vesper/render",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//crates/vesper-ignis:port_package",
+                "//crates/vesper-ignis:scene-contract_package",
+            ],
+        ),
+        struct(
+            name = "render-probe_package",
+            directory = "vesper/render-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],

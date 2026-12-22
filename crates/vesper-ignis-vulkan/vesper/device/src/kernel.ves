@@ -1,0 +1,436 @@
+// One dispatch of a compute kernel on the direct queue, waited for: its
+// bindings are read-only storage buffers, one written storage buffer and an
+// optional RGBA8 storage image, in that order. All the buffers are ranges of
+// one host-visible buffer.
+
+use @vesper/ignis-vulkan::format::ASPECT_COLOR;
+use @vesper/ignis-vulkan::shader::BindingKind;
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_UNDEFINED,
+    QUEUE_DIRECT,
+    STAGE_COMPUTE_SHADER,
+    STAGE_HOST,
+    STAGE_NONE,
+    VK_ACCESS_NONE,
+    VK_ACCESS_SHADER_STORAGE_WRITE,
+};
+use self::device::Device;
+use self::error::{VkError, internal_status, is_ok, status_ok};
+use self::layout::{ACCESS_HOST_READ, QUEUE_FAMILY_IGNORED};
+use self::objects::{
+    CommandAllocator,
+    GpuBuffer,
+    allocator_buffer,
+    allocator_create,
+    allocator_destroy,
+    allocator_ensure_buffers,
+    buffer_create,
+    buffer_destroy,
+    buffer_handle,
+    buffer_read,
+    buffer_write,
+};
+use self::pipeline::{ComputePipeline, compute_pipeline, pipeline_destroy};
+use self::queue::{
+    Barrier,
+    Binding,
+    Dispatch,
+    ImageDep,
+    Op,
+    Point,
+    Queue,
+    Timeline,
+    queue_of,
+    record,
+    record_image_dependency,
+    recording_new,
+    submit,
+    timeline_create,
+    timeline_destroy,
+    timeline_wait,
+    wait_idle,
+};
+
+// The largest `minStorageBufferOffsetAlignment` a device may require.
+const OFFSET_ALIGNMENT: u64 = 256;
+const WAIT_TIMEOUT_NS: u64 = 30000000000;
+// The timeline value of the one submission.
+const DONE_VALUE: u64 = 1;
+
+// The read-only inputs of a kernel back to back, with the length of each.
+// No input is empty.
+pub struct KernelInputs {
+    pub bytes: ChunkSeq[u8],
+    pub lengths: ChunkSeq[u64],
+}
+
+pub fn inputs_new() -> KernelInputs {
+    KernelInputs { bytes: ChunkSeq::new[u8](), lengths: ChunkSeq::new[u64]() }
+}
+
+pub fn inputs_push(inout i: KernelInputs, in data: Slice[u8]) {
+    for at in 0..data.len() {
+        match data.try_get(at) {
+            Option::Some(byte) => i.bytes.push(byte),
+            Option::None => {},
+        };
+    }
+    i.lengths.push(data.len());
+}
+
+// The image a kernel writes, or zero handles for none. The image is moved to
+// `GENERAL` before the dispatch.
+pub copy struct KernelImage {
+    pub image: u64,
+    pub view: u64,
+}
+
+pub fn no_image() -> KernelImage {
+    KernelImage { image: 0, view: 0 }
+}
+
+// Where each binding sits in the one buffer: offset and length pairs, the
+// written range last.
+struct Layout {
+    offsets: ChunkSeq[u64],
+    lengths: ChunkSeq[u64],
+    bytes: u64,
+}
+
+fn align(at: u64) -> u64 eff [Fail[ArithOverflow]] {
+    (at + OFFSET_ALIGNMENT - 1) / OFFSET_ALIGNMENT * OFFSET_ALIGNMENT
+}
+
+fn place(inout l: Layout, len: u64) eff [Fail[ArithOverflow]] {
+    let at = align(l.bytes);
+    l.offsets.push(at);
+    l.lengths.push(len);
+    l.bytes = at + len;
+}
+
+fn layout_of(in inputs: KernelInputs, output_bytes: u64) -> Layout
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut l = Layout { offsets: ChunkSeq::new[u64](), lengths: ChunkSeq::new[u64](), bytes: 0 };
+    for i in 0..inputs.lengths.len() {
+        place(inout l, inputs.lengths[i]);
+    }
+    place(inout l, output_bytes);
+    l
+}
+
+fn write_inputs(in buffer: GpuBuffer, in inputs: KernelInputs, in l: Layout)
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let all = inputs.bytes.as_slice();
+    let mut start: u64 = 0;
+    for i in 0..inputs.lengths.len() {
+        let len = inputs.lengths[i];
+        buffer_write(in buffer, l.offsets[i], in all[start..start + len]);
+        start = start + len;
+    }
+}
+
+// Records, submits and waits for the dispatch.
+fn dispatch(
+    in d: Device,
+    command: u64,
+    buffer: u64,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+    queue: Queue,
+    timeline: Timeline,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut r = recording_new();
+    for i in 0..l.offsets.len() {
+        r.bindings.push(Binding {
+            kind: BindingKind::StorageBuffer,
+            resource: buffer,
+            offset: l.offsets[i],
+            range: l.lengths[i],
+            layout: 0,
+        });
+    }
+    if image.image != 0 {
+        record_image_dependency(
+            inout r,
+            ImageDep {
+                image: image.image,
+                aspect: ASPECT_COLOR,
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+                old_layout: IMAGE_UNDEFINED,
+                new_layout: IMAGE_GENERAL,
+                barrier: Barrier {
+                    src_stage: STAGE_NONE,
+                    src_access: VK_ACCESS_NONE,
+                    dst_stage: STAGE_COMPUTE_SHADER,
+                    dst_access: VK_ACCESS_SHADER_STORAGE_WRITE,
+                },
+                src_family: QUEUE_FAMILY_IGNORED,
+                dst_family: QUEUE_FAMILY_IGNORED,
+            },
+        );
+        r.bindings.push(Binding {
+            kind: BindingKind::StorageTexture,
+            resource: image.view,
+            offset: 0,
+            range: 0,
+            layout: IMAGE_GENERAL,
+        });
+    }
+    r.ops.push(Op::RunKernel(Dispatch {
+        pipeline,
+        first: 0,
+        count: r.bindings.len(),
+        groups_x: groups,
+        groups_y: 1,
+        groups_z: 1,
+    }));
+    r.ops.push(Op::Barrier(Barrier {
+        src_stage: STAGE_COMPUTE_SHADER,
+        src_access: VK_ACCESS_SHADER_STORAGE_WRITE,
+        dst_stage: STAGE_HOST,
+        dst_access: ACCESS_HOST_READ,
+    }));
+    let recorded = record(in d, command, in r);
+    if !is_ok(recorded) {
+        return recorded;
+    }
+    let done = Point { semaphore: timeline.semaphore, value: DONE_VALUE };
+    let waits = ChunkSeq::new[Point]();
+    let mut signals = ChunkSeq::new[Point]();
+    signals.push(done);
+    let mut status = submit(queue, command, in waits.as_slice(), in signals.as_slice());
+    if is_ok(status) {
+        status = timeline_wait(in d, done, WAIT_TIMEOUT_NS);
+    }
+    if !is_ok(status) {
+        // The command may still run; it must end before its pool and the
+        // objects it names are destroyed.
+        let idle = wait_idle(in d);
+    }
+    status
+}
+
+// Each linear object has its own helper, which reports failure as a status so
+// that its caller still owns what it made.
+
+fn run_commands(
+    in d: Device,
+    inout a: CommandAllocator,
+    buffer: u64,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let ensured = allocator_ensure_buffers(in d, inout a, 1);
+    if !is_ok(ensured) {
+        return ensured;
+    }
+    let command = match allocator_buffer(in a, 0) {
+        Option::Some(command) => command,
+        Option::None => 0,
+    };
+    let queue = queue_of(in d, QUEUE_DIRECT);
+    let timeline = timeline_create(in d);
+    let status = dispatch(in d, command, buffer, in l, pipeline, image, groups, queue, timeline);
+    timeline_destroy(in d, timeline);
+    status
+}
+
+fn commands_status(
+    in d: Device,
+    inout a: CommandAllocator,
+    buffer: u64,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                run_commands(in d, inout a, buffer, in l, pipeline, image, groups)
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+fn with_allocator(
+    in d: Device,
+    buffer: u64,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut a = allocator_create(in d, QUEUE_DIRECT);
+                let status = commands_status(in d, inout a, buffer, in l, pipeline, image, groups);
+                allocator_destroy(in d, sink a);
+                status
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+fn run_in_buffer(
+    in d: Device,
+    in buffer: GpuBuffer,
+    in inputs: KernelInputs,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+    inout r#out: ChunkSeq[u8],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    write_inputs(in buffer, in inputs, in l);
+    let status = with_allocator(in d, buffer_handle(in buffer), in l, pipeline, image, groups);
+    if !is_ok(status) {
+        return status;
+    }
+    let written = inputs.lengths.len();
+    r#out.resize(l.lengths[written], 0);
+    buffer_read(in buffer, l.offsets[written], inout r#out.as_slice_mut());
+    status_ok()
+}
+
+fn buffer_status(
+    in d: Device,
+    in buffer: GpuBuffer,
+    in inputs: KernelInputs,
+    in l: Layout,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+    inout r#out: ChunkSeq[u8],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                run_in_buffer(
+                    in d,
+                    in buffer,
+                    in inputs,
+                    in l,
+                    pipeline,
+                    image,
+                    groups,
+                    inout r#out,
+                )
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+fn with_buffer(
+    in d: Device,
+    in inputs: KernelInputs,
+    output_bytes: u64,
+    pipeline: ComputePipeline,
+    image: KernelImage,
+    groups: u32,
+    inout r#out: ChunkSeq[u8],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let l = layout_of(in inputs, output_bytes);
+                let buffer = buffer_create(in d, l.bytes, 0);
+                let status = buffer_status(
+                    in d,
+                    in buffer,
+                    in inputs,
+                    in l,
+                    pipeline,
+                    image,
+                    groups,
+                    inout r#out,
+                );
+                buffer_destroy(in d, sink buffer);
+                status
+            } with {
+                return status => status,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+// Runs `groups` workgroups of the kernel `entry` of `spirv` over `inputs`,
+// writing `output_bytes` bytes, which are zero before the dispatch, into
+// `r#out`.
+pub fn run_kernel(
+    in d: Device,
+    in spirv: Slice[u8],
+    in entry: Slice[u8],
+    in inputs: KernelInputs,
+    output_bytes: u64,
+    image: KernelImage,
+    groups: u32,
+    inout r#out: ChunkSeq[u8],
+) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut kinds = ChunkSeq::new[BindingKind]();
+    for i in 0..inputs.lengths.len() {
+        kinds.push(BindingKind::StorageBuffer);
+    }
+    kinds.push(BindingKind::StorageBuffer);
+    if image.image != 0 {
+        kinds.push(BindingKind::StorageTexture);
+    }
+    let built = compute_pipeline(in d, in spirv, in entry, in kinds.as_slice());
+    if !is_ok(built.status) {
+        return built.status;
+    }
+    let status = with_buffer(
+        in d,
+        in inputs,
+        output_bytes,
+        built.made,
+        image,
+        groups,
+        inout r#out,
+    );
+    pipeline_destroy(in d, built.made);
+    status
+}

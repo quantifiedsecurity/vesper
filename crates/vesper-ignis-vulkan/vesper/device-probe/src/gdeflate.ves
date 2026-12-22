@@ -1,0 +1,237 @@
+// GDeflate on the GPU: a stored, a fixed and a dynamic block decoded to bytes,
+// two pages decoded into one image, and the refusal of bad pages. The kernels
+// are the compiled SPIR-V of `shaders/scene/gdeflate.slang`.
+
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Desc, Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::gdeflate::{
+    PageBatch,
+    batch_add,
+    batch_new,
+    decompress_pages,
+    decompress_rgba8,
+};
+use @vesper/ignis-vulkan-device::host_copy::download_rgba8;
+use @vesper/ignis-vulkan-device::objects::texture_destroy;
+use self::host::supports_host_copy;
+
+const PAGE_WORDS: u64 = 64;
+// The word of the dynamic page that ends its codebooks.
+const DYNAMIC_LAST_WORD: u64 = 17;
+const WORD_BYTES: u64 = 4;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u32 = 255;
+
+// Block headers of a GDeflate page, as the bits of its first word.
+const FINAL_STORED: u32 = 1;
+const FINAL_FIXED: u32 = 3;
+const FINAL_DYNAMIC: u32 = 5;
+const STORED_LENGTH_AT: u32 = 3;
+const STORED_BYTE_AT: u32 = 19;
+const LETTER_X: u32 = 120;
+const LETTER_Y: u32 = 121;
+const LETTER_Z: u32 = 122;
+
+// The two pages of the image test, one texel each.
+const LEFT_RED: u32 = 1;
+const LEFT_GREEN: u32 = 2;
+const LEFT_BLUE: u32 = 3;
+const LEFT_ALPHA: u32 = 255;
+const RIGHT_RED: u32 = 251;
+const RIGHT_GREEN: u32 = 3;
+const RIGHT_BLUE: u32 = 6;
+const RIGHT_ALPHA: u32 = 127;
+const TEXEL_BYTES: u64 = 4;
+const IMAGE_BYTES: u64 = 8;
+const RAW_BYTES: u64 = 3;
+const FIXED_BYTES: u64 = 5;
+const DYNAMIC_BYTES: u64 = 1;
+const JUNK_BYTE: u8 = 255;
+const DECODED: Str = "xyzAAAAAA";
+
+// A page with the given words in order from the first, and zeros after.
+fn page(in words: Slice[u32]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..PAGE_WORDS {
+        let mut rest = match words.try_get(i) {
+            Option::Some(word) => word,
+            Option::None => 0,
+        };
+        for b in 0..WORD_BYTES {
+            r#out.push(narrow_u8(rest & BYTE_MASK));
+            rest = rest >> BYTE_BITS;
+        }
+    }
+    r#out
+}
+
+// A final stored block of `RAW_BYTES` bytes, one in each of three lanes.
+fn stored_words() -> ChunkSeq[u32] {
+    let length: u32 = 3;
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    words.push(FINAL_STORED | (length << STORED_LENGTH_AT) | (LETTER_X << STORED_BYTE_AT));
+    words.push(LETTER_Y);
+    words.push(LETTER_Z);
+    words
+}
+
+fn stored_page() -> ChunkSeq[u8] {
+    let words = stored_words();
+    page(in words.as_slice())
+}
+
+// A fixed block: literal A, a match of length 4 at distance 1, end of block.
+fn fixed_words() -> ChunkSeq[u32] {
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    words.push(FINAL_FIXED | (0x8e << 3));
+    words.push(0x20);
+    words
+}
+
+fn fixed_page() -> ChunkSeq[u8] {
+    let words = fixed_words();
+    page(in words.as_slice())
+}
+
+// A dynamic block whose codebooks give A and end of block one bit each. Its
+// length alphabet uses symbols 1 and 18, with zero runs of 65, 138 and 52
+// over the unused symbols, and distance zero has length one.
+fn dynamic_words() -> ChunkSeq[u32] {
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    words.push(FINAL_DYNAMIC | (14 << 13) | (1 << 20) | (54 << 21));
+    words.push(1 << 4);
+    words.push(1 | (1 << 3) | (127 << 4));
+    words.push((1 << 3) | (41 << 4));
+    words.resize(DYNAMIC_LAST_WORD, 0);
+    words.push(1);
+    words
+}
+
+fn dynamic_page() -> ChunkSeq[u8] {
+    let words = dynamic_words();
+    page(in words.as_slice())
+}
+
+// A stored block of one RGBA8 texel.
+fn texel_words(r: u32, g: u32, b: u32, a: u32) -> ChunkSeq[u32] {
+    let length: u32 = 4;
+    let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    words.push(FINAL_STORED | (length << STORED_LENGTH_AT) | (r << STORED_BYTE_AT));
+    words.push(g);
+    words.push(b);
+    words.push(a);
+    words
+}
+
+fn texel_page(r: u32, g: u32, b: u32, a: u32) -> ChunkSeq[u8] {
+    let words = texel_words(r, g, b, a);
+    page(in words.as_slice())
+}
+
+fn image_batch() -> PageBatch {
+    let left = texel_page(LEFT_RED, LEFT_GREEN, LEFT_BLUE, LEFT_ALPHA);
+    let right = texel_page(RIGHT_RED, RIGHT_GREEN, RIGHT_BLUE, RIGHT_ALPHA);
+    let mut b = batch_new();
+    let first = batch_add(inout b, in left.as_slice(), TEXEL_BYTES);
+    let second = batch_add(inout b, in right.as_slice(), TEXEL_BYTES);
+    b
+}
+
+fn check_bytes(in d: Device, in kernel: Slice[u8]) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let raw = stored_page();
+    let fixed = fixed_page();
+    let dynamic = dynamic_page();
+    let mut b = batch_new();
+    let added = is_ok(batch_add(inout b, in raw.as_slice(), RAW_BYTES))
+        && is_ok(batch_add(inout b, in fixed.as_slice(), FIXED_BYTES))
+        && is_ok(batch_add(inout b, in dynamic.as_slice(), DYNAMIC_BYTES));
+    let decoded = decompress_pages(in d, in kernel, in b);
+    added && is_ok(decoded.status) && decoded.bytes.as_slice().eq(in DECODED.as_bytes())
+}
+
+// Whether a batch of the one page of `bytes` is refused by the decoder.
+fn bad_stream(in d: Device, in kernel: Slice[u8], in bytes: Slice[u8], size: u64) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut b = batch_new();
+    let added = batch_add(inout b, in bytes, size);
+    let decoded = decompress_pages(in d, in kernel, in b);
+    is_ok(added)
+        && decoded.status.kind == Kind::InvalidDesc
+        && decoded.status.detail == Desc::GdeflateStream
+}
+
+fn check_refusals(in d: Device, in kernel: Slice[u8]) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let zeros = page(in none.as_slice());
+    let mut junk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    junk.resize(PAGE_WORDS * WORD_BYTES, JUNK_BYTE);
+    let fixed = fixed_page();
+    let mut b = batch_new();
+    let short = batch_add(inout b, in zeros[0..IMAGE_BYTES], DYNAMIC_BYTES);
+    short.detail == Desc::GdeflatePage
+        && bad_stream(in d, in kernel, in junk.as_slice(), DYNAMIC_BYTES)
+        && bad_stream(in d, in kernel, in fixed.as_slice(), TEXEL_BYTES)
+}
+
+// Whether the image of two pages refuses the wrong extent.
+fn wrong_extent(in d: Device, in kernel: Slice[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let b = image_batch();
+    handle Fail[VkError] in {
+        let t = decompress_rgba8(in d, in kernel, in b, 3, 1);
+        texture_destroy(in d, sink t);
+        false
+    } with {
+        return ok => ok,
+        raise(e, k) => e.detail == Desc::GdeflateExtent,
+    }
+}
+
+fn check_image(in d: Device, in kernel: Slice[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let b = image_batch();
+    let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    expected.push(narrow_u8(LEFT_RED));
+    expected.push(narrow_u8(LEFT_GREEN));
+    expected.push(narrow_u8(LEFT_BLUE));
+    expected.push(narrow_u8(LEFT_ALPHA));
+    expected.push(narrow_u8(RIGHT_RED));
+    expected.push(narrow_u8(RIGHT_GREEN));
+    expected.push(narrow_u8(RIGHT_BLUE));
+    expected.push(narrow_u8(RIGHT_ALPHA));
+    let mut back: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    back.resize(IMAGE_BYTES, 0);
+    let readable = supports_host_copy(in d);
+    let t = decompress_rgba8(in d, in kernel, in b, 2, 1);
+    let mut same = true;
+    if readable {
+        let read = download_rgba8(in d, in t, inout back.as_slice_mut());
+        same = is_ok(read) && back.as_slice().eq(in expected.as_slice());
+    }
+    texture_destroy(in d, sink t);
+    same
+}
+
+pub fn check_gdeflate(in d: Device, in bytes_kernel: Slice[u8], in image_kernel: Slice[u8]) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let decoded = check_bytes(in d, in bytes_kernel);
+                let refused = check_refusals(in d, in bytes_kernel)
+                    && wrong_extent(in d, in image_kernel);
+                let image = check_image(in d, in image_kernel);
+                decoded && refused && image
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}

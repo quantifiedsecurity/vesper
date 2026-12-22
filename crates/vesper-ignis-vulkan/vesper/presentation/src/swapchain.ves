@@ -704,16 +704,16 @@ fn wait_previous(in d: Device, inout chain: Swapchain) -> VkError eff [Ffi[Ignis
 // The offset of `VkFormatProperties::linearTilingFeatures`.
 const LINEAR_TILING_FEATURES: u64 = 0;
 
-// What may be blitted to a swapchain image: a color copy source, not of an
-// integer format, whose format can be blitted from.
-fn check_source(in d: Device, in texture: GpuTexture) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
-    let info = texture_info(in texture);
-    if !is_color(info.format) || (texture_usage(in texture) & ImageUsage::TransferSrc) == 0 {
+// What may be blitted to a swapchain image: a color format, not an integer
+// one, that can be blitted from in the tiling whose features are at `tiling`.
+fn check_format(in d: Device, format: Format, tiling: u64) -> VkError
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    if !is_color(format) {
         return present_error(Kind::InvalidDesc, Reason::PresentSource, 0);
     }
     // A blit converts into the normalized swapchain format, which Vulkan
     // allows from float and normalized sources only.
-    let integer = match info.format {
+    let integer = match format {
         Format::R32Uint => true,
         _ => false,
     };
@@ -725,16 +725,10 @@ fn check_source(in d: Device, in texture: GpuTexture) -> VkError eff [Ffi[IgnisW
             let mut s = block_new(FormatProperties::Bytes);
             IgnisWsi::vkGetPhysicalDeviceFormatProperties(
                 d.physical,
-                vk_format(info.format),
+                vk_format(format),
                 addr(in s, 0),
             );
             pull(inout s);
-            // An exportable texture is linear, and each tiling has its own
-            // features.
-            let tiling = match texture_export_memory(in texture) {
-                Option::Some(_) => LINEAR_TILING_FEATURES,
-                Option::None => FormatProperties::OptimalTilingFeatures,
-            };
             let features = get32(in s, tiling);
             release(in s);
             if (features & FORMAT_FEATURE_BLIT_SRC) == 0 {
@@ -1022,34 +1016,46 @@ fn failed(status: VkError) -> Presented {
     Presented { status, index: 0 }
 }
 
-// Acquires an image, blits mip 0 and layer 0 of `texture` (scaled to the
-// swapchain extent, converting the format) into it and presents it. Returns
-// the image index after the copy has finished on the GPU; the presentation
-// may still be queued.
+// A color image to present: a copy source of `format`, `width` by `height`,
+// that is in `layout`.
+pub copy struct PresentSource {
+    pub image: u64,
+    pub layout: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+}
+
+// Acquires an image, blits `source` (scaled to the swapchain extent, converting
+// the format) into it and presents it. Returns the image index after the copy
+// has finished on the GPU; the presentation may still be queued.
 //
-// The texture must be idle (no submitted work uses it), color, and in a
-// defined layout. It is left in `TRANSFER_SRC_OPTIMAL`, which its tracked
-// layout records. A `Pending` status means the copy may still be reading it:
-// present again or destroy the swapchain before reusing the texture.
-pub fn swapchain_present(
+// The image must be idle (no submitted work uses it) and have the transfer
+// source usage. It is left in `TRANSFER_SRC_OPTIMAL` once the copy has been
+// submitted, which `swapchain_presents` counts. A `Pending` status means the
+// copy may still be reading it: present again or destroy the swapchain before
+// reusing the image.
+pub fn swapchain_present_image(
     in d: Device,
     inout chain: Swapchain,
-    inout texture: GpuTexture,
+    source: PresentSource,
 ) -> Presented eff [Ffi[IgnisWsi], Ffi[LibC]] {
-    let source = check_source(in d, in texture);
-    if source.kind != Kind::Ok {
-        return failed(source);
+    let presentable = check_format(in d, source.format, FormatProperties::OptimalTilingFeatures);
+    if presentable.kind != Kind::Ok {
+        return failed(presentable);
+    }
+    present_blit(in d, inout chain, source)
+}
+
+// Acquires, blits and presents a source whose format has been checked.
+fn present_blit(in d: Device, inout chain: Swapchain, source: PresentSource) -> Presented
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    if source.layout == IMAGE_UNDEFINED {
+        return failed(present_error(Kind::InvalidDesc, Reason::UndefinedSource, 0));
     }
     let waited = wait_previous(in d, inout chain);
     if waited.kind != Kind::Ok {
         return failed(waited);
-    }
-    let layout = match texture_layout(in texture, 0, 0, 0) {
-        Option::Some(layout) => layout,
-        Option::None => IMAGE_UNDEFINED,
-    };
-    if layout == IMAGE_UNDEFINED {
-        return failed(present_error(Kind::InvalidDesc, Reason::UndefinedSource, 0));
     }
     let next = acquire(in d, chain.parts.chain, chain.parts.acquire);
     if next.status.kind != Kind::Ok {
@@ -1064,17 +1070,16 @@ pub fn swapchain_present(
         Option::Some(semaphore) => semaphore,
         Option::None => return failed(internal_status()),
     };
-    let info = texture_info(in texture);
     let submitted = record_and_submit(Copy {
         command: chain.parts.command,
         queue: chain.parts.queue,
         fence: chain.parts.fence,
         acquire: chain.parts.acquire,
         rendered,
-        source: texture_image(in texture),
-        source_layout: layout,
-        source_width: info.width,
-        source_height: info.height,
+        source: source.image,
+        source_layout: source.layout,
+        source_width: source.width,
+        source_height: source.height,
         image,
         width: chain.parts.width,
         height: chain.parts.height,
@@ -1082,7 +1087,6 @@ pub fn swapchain_present(
     if submitted.kind != Kind::Ok {
         return failed(submitted);
     }
-    let _ = texture_set_layout(inout texture, 0, 0, 0, IMAGE_TRANSFER_SRC_OPTIMAL);
     chain.in_flight = true;
     chain.presents = chain.presents +% 1;
     let queued = queue_present(chain.parts.queue, chain.parts.chain, rendered, next.index);
@@ -1095,6 +1099,49 @@ pub fn swapchain_present(
         return failed(queued);
     }
     next
+}
+
+// Presents mip 0 and layer 0 of `texture` as `swapchain_present_image` does.
+// The texture must be idle, color, and in a defined layout; its tracked layout
+// records where the copy leaves it.
+pub fn swapchain_present(
+    in d: Device,
+    inout chain: Swapchain,
+    inout texture: GpuTexture,
+) -> Presented eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    if (texture_usage(in texture) & ImageUsage::TransferSrc) == 0 {
+        return failed(present_error(Kind::InvalidDesc, Reason::PresentSource, 0));
+    }
+    let layout = match texture_layout(in texture, 0, 0, 0) {
+        Option::Some(layout) => layout,
+        Option::None => IMAGE_UNDEFINED,
+    };
+    let info = texture_info(in texture);
+    // An exportable texture is linear, and each tiling has its own features.
+    let tiling = match texture_export_memory(in texture) {
+        Option::Some(_) => LINEAR_TILING_FEATURES,
+        Option::None => FormatProperties::OptimalTilingFeatures,
+    };
+    let presentable = check_format(in d, info.format, tiling);
+    if presentable.kind != Kind::Ok {
+        return failed(presentable);
+    }
+    let before = chain.presents;
+    let presented = present_blit(
+        in d,
+        inout chain,
+        PresentSource {
+            image: texture_image(in texture),
+            layout,
+            width: info.width,
+            height: info.height,
+            format: info.format,
+        },
+    );
+    if chain.presents != before {
+        let _ = texture_set_layout(inout texture, 0, 0, 0, IMAGE_TRANSFER_SRC_OPTIMAL);
+    }
+    presented
 }
 
 // Waits for the queue, then destroys the swapchain, its surface and

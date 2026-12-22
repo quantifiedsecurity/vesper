@@ -2,7 +2,8 @@
 // the program exits 0 only when every check passed. The Vulkan validation
 // layer (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on
 // its own; the CI task fails on any of them.
-use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stdout};
 use @vesper/ignis-vulkan-device::device::{
     ANY_MEMORY_TYPE,
     Device,
@@ -23,6 +24,7 @@ use @vesper/ignis-vulkan-device::layout::{
     MemoryProperty,
     QUEUE_FAMILY_IGNORED,
 };
+use @vesper/ignis-vulkan-device::native::NativeShaders;
 use @vesper/ignis-vulkan-device::objects::{
     CommandAllocator,
     GpuBuffer,
@@ -97,7 +99,18 @@ use @vesper/ignis-vulkan::translate::{
     VK_ACCESS_TRANSFER_WRITE,
 };
 use self::frames::check_frames;
+use self::gdeflate::check_gdeflate;
+use self::host::{check_host_copy, supports_host_copy};
+use self::material::check_material;
+use self::mesh::check_mesh;
 use self::render::check_render;
+use self::rules::{
+    check_formats,
+    check_layout_rules,
+    check_pipeline_state,
+    check_queue_rules,
+    check_refused_work,
+};
 
 const EXIT_OK: i64 = 0;
 const EXIT_FAILED: i64 = 1;
@@ -462,7 +475,7 @@ const KERNEL: Str = "@group(0) @binding(0) var<storage, read> source: array<u32>
 const RGBA_BYTES: u64 = 4;
 const BYTE_MAX: u8 = 255;
 
-fn gpu_pattern() -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn gpu_pattern() -> ChunkSeq[u8] {
     let mut data = ChunkSeq::with_capacity[u8](GPU_BYTES);
     let mut next: u8 = 1;
     for i in 0..GPU_BYTES {
@@ -483,7 +496,7 @@ fn to_host(stage: u64) -> Barrier {
 
 // Whether bytes `[at, at + GPU_BYTES)` of the buffer equal `expected`.
 fn gpu_holds(in b: GpuBuffer, at: u64, in expected: Slice[u8]) -> bool
-    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    eff [Ffi[LibC], Fail[VkError]] {
     let mut read = ChunkSeq::new[u8]();
     read.resize(GPU_BYTES, 0);
     buffer_read(in b, at, inout read.as_slice_mut());
@@ -615,7 +628,7 @@ fn run_kernel(
             },
         ),
     );
-    kernel.ops.push(Op::Dispatch(Dispatch {
+    kernel.ops.push(Op::RunKernel(Dispatch {
         pipeline,
         first: 0,
         count: kernel.bindings.len(),
@@ -660,7 +673,11 @@ fn gpu_dispatch(
     q: Queue,
     timeline: Timeline,
 ) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let kernel = compile_wgsl(in KERNEL.as_bytes(), Stage::Compute, in KERNEL_ENTRY.as_bytes());
+    let kernel = compile_wgsl(
+        in KERNEL.as_bytes(),
+        Stage::ComputeShader,
+        in KERNEL_ENTRY.as_bytes(),
+    );
     match kernel.fault {
         ShaderFault::Compiled => {},
         _ => return false,
@@ -694,15 +711,12 @@ fn gpu_round_trip(
     if !is_ok(allocator_ensure_buffers(in d, inout a, 1)) {
         return false;
     }
-    let command = match allocator_buffer(in a, 0) {
-        Option::Some(command) => command,
-        Option::None => 0,
-    };
+    let command = allocator_buffer(in a, 0).unwrap_or(0);
     let buffer = buffer_handle(in b);
     let image = texture_image(in t);
 
     let mut copy = recording_new();
-    copy.ops.push(Op::Copy(BufferToBuffer {
+    copy.ops.push(Op::CopyRange(BufferToBuffer {
         src: buffer,
         src_offset: 0,
         dst: buffer,
@@ -886,6 +900,26 @@ fn check_backend(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]]
     }
 }
 
+// Reports one rule check.
+fn reported(ok: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if ok {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+fn check_rules(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ok = reported(
+        check_queue_rules(in d),
+        in "backend: splits and shading stages follow each queue's abilities",
+    );
+    ok = reported(check_refused_work(in d), in "backend: work it cannot record is refused") && ok;
+    ok = reported(check_layout_rules(in d), in "backend: layouts are checked per mip") && ok;
+    ok = reported(check_formats(in d), in "texture: every format is created or unsupported") && ok;
+    reported(check_pipeline_state(in d), in "graphics: inconsistent state is refused") && ok
+}
+
 fn check_drawing(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
     if check_render(in d) {
         pass(in "graphics: depth and stencil tested draw through the backend")
@@ -894,11 +928,115 @@ fn check_drawing(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]]
     }
 }
 
+fn check_host(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let name = "host image copy: upload and download round trip";
+    if !supports_host_copy(in d) {
+        say(in "host image copy: not supported by this device, skipped")
+    } else if check_host_copy(in d) {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+fn check_materials(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let name = "material: binary16 conversion and typed refusal";
+    if check_material(in d) {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+// The compiled GDeflate kernels are optional arguments.
+const BYTE_KERNEL_ARGUMENT: u64 = 1;
+const IMAGE_KERNEL_ARGUMENT: u64 = 2;
+
+// The bytes of the file the argument names, or `None` when it cannot be read.
+fn file_at(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn check_kernels(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let name = "gdeflate: blocks to bytes and to an image, bad pages refused";
+    let bytes_path = match arg_bytes(BYTE_KERNEL_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return say(in "gdeflate: no compiled kernels given, skipped"),
+    };
+    let image_path = match arg_bytes(IMAGE_KERNEL_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return fail_check(in name),
+    };
+    let bytes_kernel = match file_at(in bytes_path.as_slice()) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    let image_kernel = match file_at(in image_path.as_slice()) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    if check_gdeflate(in d, in bytes_kernel.as_slice(), in image_kernel.as_slice()) {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+// The compiled native-path stages are optional arguments too.
+const EXPAND_ARGUMENT: u64 = 3;
+const MESH_ARGUMENT: u64 = 4;
+const ILLUMINATE_ARGUMENT: u64 = 5;
+
+fn kernel_argument(index: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(path) => file_at(in path.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let name = "native: meshes drawn with ray-queried shadows and rebuilt structures";
+    let expand_path = match arg_bytes(EXPAND_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return say(in "native: no compiled kernels given, skipped"),
+    };
+    let expand = match file_at(in expand_path.as_slice()) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    let mesh = match kernel_argument(MESH_ARGUMENT) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    let fragment = match kernel_argument(ILLUMINATE_ARGUMENT) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    let shaders = NativeShaders {
+        expand,
+        mesh,
+        fragment,
+        cover: ChunkSeq::new[u8](),
+        resolve: ChunkSeq::new[u8](),
+    };
+    if check_mesh(in d, in shaders) {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
 fn run() -> bool
     eff [
         Ffi[IgnisVk],
         Ffi[LibC],
         Ffi[StdFs],
+        Ffi[StdEnv],
         Fail[VkError],
         Fail[RuntimeError],
         Fail[ArithOverflow]
@@ -915,12 +1053,17 @@ fn run() -> bool
     ok = check_allocator(in d, QUEUE_COPY, in "allocator: copy queue") && ok;
     ok = check_queue(in d) && ok;
     ok = check_backend(in d) && ok;
+    ok = check_rules(in d) && ok;
     ok = check_drawing(in d) && ok;
+    ok = check_host(in d) && ok;
+    ok = check_kernels(in d) && ok;
+    ok = check_materials(in d) && ok;
+    ok = check_native(in d) && ok;
     close(in d);
     ok
 }
 
-fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
     handle Fail[VkError] in {
         handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {

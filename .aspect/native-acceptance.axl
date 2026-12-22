@@ -394,9 +394,6 @@ def _lint_exclusions(ctx: TaskContext, root: str):
             exact[entry] = True
     return exact, prefixes
 
-# Replay packages whose glue joins the fragments of a port library (.aspect/goldens.axl).
-_FRAGMENT_REPLAYS = ["crates/vesper-ignis/replay"]
-
 def _lint_groups(ctx, root, files):
     manifests = {p.rpartition("/")[0]: True for p in capture(ctx, "git", ["ls-files", "-z", "--", "*/Loom.toml"], root).split("\x00") if p}
     groups = {}
@@ -408,10 +405,6 @@ def _lint_groups(ctx, root, files):
                 break
             folder = folder.rpartition("/")[0]
         groups.setdefault(folder, []).append(path)
-    # A fragment replay's glue is not a package source: it compiles only joined behind the
-    # library fragments, which lint-contexts.axl stages.
-    for folder in _FRAGMENT_REPLAYS:
-        groups.pop(folder, None)
     return groups
 
 def _lint_reports(ctx, root, wasmtime, target, paths, workers, isolated, profile = ""):
@@ -497,9 +490,11 @@ _STAGE1 = "packages/vesper-compiler"
 
 # These ports are compiled as single libraries, even when they have a
 # manifest. Read build.rs so the source order cannot silently drift.
-_JOINED_PORTS = ["aether", "ignis", "warp-shard", "warp-tcp", "warp-wheel"]
+_JOINED_PORTS = ["aether", "warp-shard", "warp-tcp", "warp-wheel"]
 _PORT_PARTS = "const PARTS: &[&str] = &["
-_IGNIS_SOURCES = "const SOURCES: &[&str] = &["
+# The render-graph planner's modules, which the loose Ignis test programs join.
+_PLANNER_MODULES = "crates/vesper-ignis/vesper/src/*.ves"
+_PLANNER_ROOT = "/lib.ves"
 
 # The Warp port sources are fragments under packages/; the build.rs that lists their order belongs
 # to a crate of the hand-run oracle workspace.
@@ -522,8 +517,7 @@ def _lint_units(ctx, root, groups):
         if prefix[:-1] not in groups and not any([p.startswith(prefix) for p in loose]):
             continue
         build = ctx.std.fs.read_to_string(root + "/" + path + "/build.rs")
-        marker = _IGNIS_SOURCES if port == "ignis" else _PORT_PARTS
-        parts = build.partition(marker)[2].partition("];")[0].strip().removesuffix(",")
+        parts = build.partition(_PORT_PARTS)[2].partition("];")[0].strip().removesuffix(",")
         names = json.try_decode("[" + parts + "]")
         if not names or type(names) != "list":
             fail("cannot read port source order from " + path + "/build.rs")
@@ -557,7 +551,7 @@ def _joined_reports(ctx, root, wasmtime, target, groups, reports, errors):
         folder = scratch + "/" + unit
         ctx.std.fs.create_dir_all(folder + "/src")
         ctx.std.fs.write(folder + "/Loom.toml", manifest)
-        separator = "" if unit == "ignis" else "\n"
+        separator = "\n"
         ctx.std.fs.write(folder + "/src/lib.ves", separator.join(sources))
         _, batch, error = _lint_reports(ctx, scratch, wasmtime, target, [unit], 1, False)[0]
         if error or batch.get("status") != "passed" or len(batch.get("files") or []) != 1:
@@ -587,7 +581,10 @@ def _joined_reports(ctx, root, wasmtime, target, groups, reports, errors):
             base = end + len(separator)
         if any([skip not in assigned for skip in report["skipped"]]):
             errors[paths[0] + " (" + unit + ")"] = "unmapped skipped function in compilation unit"
-    return units.get("ignis", [])
+
+def _planner_sources(ctx, root):
+    listed = capture(ctx, "git", ["ls-files", "--", _PLANNER_MODULES], root).splitlines()
+    return [path for path in listed if not path.endswith(_PLANNER_ROOT)]
 
 _PULSE = "crates/vesper-pulse/vesper"
 
@@ -707,7 +704,8 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
     groups = _lint_groups(ctx, root, files)
     reports = {}
     errors = {}
-    planner = _joined_reports(ctx, root, wasmtime, target, groups, reports, errors)
+    _joined_reports(ctx, root, wasmtime, target, groups, reports, errors)
+    planner = _planner_sources(ctx, root)
     contexts = needs_lint_contexts(files)
     workspace = _host_reports(ctx, root, wasmtime, target, groups, reports, errors, contexts)
     packages = sorted([folder for folder in groups if folder and folder != _STAGE1])
@@ -868,7 +866,7 @@ def _test_lint_contexts(ctx: TaskContext) -> int:
     wasmtime = ctx.std.env.var("WASMTIME_BIN") or capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
     target = _lint_target(ctx, root, cli, wasmtime)
     files = capture(ctx, "git", ["ls-files", "--", "*.ves"], root).splitlines()
-    planner = _lint_units(ctx, root, _lint_groups(ctx, root, files))["ignis"]
+    planner = _planner_sources(ctx, root)
     reports, errors = {}, {}
     scratch = _host_reports(ctx, root, wasmtime, target, {}, reports, errors, True)
     _context_reports(ctx, root, scratch, wasmtime, target, files, planner, _LINT_PACKAGE_WORKERS, reports, errors)

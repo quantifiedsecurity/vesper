@@ -39,6 +39,7 @@ use @vesper/ignis-vulkan::translate::{
     IMAGE_UNDEFINED,
     ImageBarrier2,
     LAYOUT_UNDEFINED,
+    QUEUE_DIRECT,
     QueueCaps,
     REMAINING,
     STAGE_ALL_COMMANDS,
@@ -285,6 +286,71 @@ pub fn backend_new(in d: Device, in kinds: Slice[u32]) -> Backend
         reported: 0,
         lost: false,
     }
+}
+
+// Every timeline of `kinds`, or `status` when one cannot be made.
+fn open_timelines(
+    in d: Device,
+    in kinds: Slice[u32],
+    inout timelines: ChunkSeq[TimelineState],
+    inout status: VkError,
+) eff [Ffi[IgnisVk], Ffi[LibC]] {
+    if kinds.len() == 0 || kinds.len() > MAX_TIMELINES {
+        status = VkError { kind: Kind::Limit, detail: 0, code: 0 };
+        return;
+    }
+    for i in 0..kinds.len() {
+        let kind = match kinds.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => QUEUE_DIRECT,
+        };
+        let failed = handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                handle Fail[VkError] in {
+                    add_timeline(in d, kind, inout timelines);
+                    status_ok()
+                } with {
+                    return made => made,
+                    raise(e, k) => e,
+                }
+            } with {
+                return made => made,
+                raise(_, _) => internal_status(),
+            }
+        } with {
+            return made => made,
+            raise(_, _) => internal_status(),
+        };
+        if !is_ok(failed) {
+            destroy_timelines(in d, in timelines.as_slice());
+            status = failed;
+            return;
+        }
+    }
+}
+
+// As `backend_new`, answering `None` with `status` set instead of raising, for
+// an owner that holds the backend in its own linear state.
+pub fn backend_open(in d: Device, in kinds: Slice[u32], inout status: VkError) -> Option[Backend]
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut timelines = ChunkSeq::new[TimelineState]();
+    let mut opened = status_ok();
+    open_timelines(in d, in kinds, inout timelines, inout opened);
+    if !is_ok(opened) {
+        status = opened;
+        return Option::None;
+    }
+    Option::Some(
+        Backend {
+            timelines,
+            pools: ChunkSeq::new[Pool](),
+            buffers: ChunkSeq::new[Member](),
+            events: ChunkSeq::new[Member](),
+            pending: ChunkSeq::new[Point](),
+            reported: 0,
+            lost: false,
+        },
+    )
 }
 
 // The timeline of planner queue `index`, for code that exports or waits on
@@ -701,12 +767,13 @@ fn work_uses(in f: Frame, work: Work, segment: u64, inout uses: ChunkSeq[Use])
     eff [Fail[ArithOverflow]] {
     match work {
         Work::Idle => {},
+        Work::RunCommands(_) => {},
         Work::RunDispatch(w) => {
             for i in 0..w.bind_count {
                 match dispatch_bind(in f, w, i) {
                     Option::Some(bind) => match bind {
                         Bind::ReadTexture(t) => use_work(segment, t, true, false, inout uses),
-                        Bind::WriteTexture(t) => use_work(segment, t, true, false, inout uses),
+                        Bind::StorageWrite(t) => use_work(segment, t, true, false, inout uses),
                         Bind::WholeBuffer(x) => use_work(segment, x, false, false, inout uses),
                         Bind::BufferSpan(r) =>
                             use_work(segment, r.buffer, false, false, inout uses),

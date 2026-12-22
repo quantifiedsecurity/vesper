@@ -1,0 +1,39 @@
+// A scene read from GDeflate pages of packed triangles, decompressed on the
+// GPU.
+
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-device::gdeflate::{PageBatch, decompress_pages};
+use @vesper/ignis-vulkan-scene::config::PACKED_TRIANGLE_BYTES;
+use @vesper/ignis-vulkan-scene::data::{Instance, Scene, SceneIds, scene_read};
+use @vesper/ignis-vulkan-scene::error::SceneError;
+
+pub enum PagedScene {
+    PagesRead(Scene),
+    PagesNotDecoded(VkError),
+    PagesRefused(SceneError),
+}
+
+// Decodes every page of `pages` with the GDeflate byte kernel `kernel` and
+// reads the triangles they hold end to end.
+pub fn scene_from_pages(
+    in d: Device,
+    in kernel: Slice[u8],
+    inout ids: SceneIds,
+    in instances: Slice[Instance],
+    in pages: PageBatch,
+) -> PagedScene eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let decoded = decompress_pages(in d, in kernel, in pages);
+    if !is_ok(decoded.status) {
+        return PagedScene::PagesNotDecoded(decoded.status);
+    }
+    let length = decoded.bytes.len();
+    if length % PACKED_TRIANGLE_BYTES != 0 {
+        return PagedScene::PagesRefused(SceneError::ShortStream);
+    }
+    let count = wrapping_u32(length / PACKED_TRIANGLE_BYTES);
+    match scene_read(inout ids, in instances, count, in decoded.bytes.as_slice()) {
+        Result::Ok(scene) => PagedScene::PagesRead(scene),
+        Result::Err(error) => PagedScene::PagesRefused(error),
+    }
+}

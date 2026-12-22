@@ -10475,7 +10475,7 @@ A single 4-byte phantom-typed index (`SrvIdx[T]` and `UavIdx[T]`) maps directly 
 
 === 41.9 Vulkan 1.4 (Linux) and Metal 4 (macOS) Native `.vsys` Lowering
 <ch-38-9>
-Modern Vulkan 1.4 and Apple Metal 4 match the explicit allocator, unretained command-buffer, and residency model encoded by Ignis's substructural types. On Linux, `vesper-ignis-vulkan` calls the Vulkan 1.4 C API directly through `sys/vulkan14.vsys` without an `ash` Rust wrapper, loading committed SPIR-V kernels. On macOS, `MTL4CommandBuffer` is queue-decoupled and does not reference-retain encoded buffers or heaps; Vesper's `Mode::Linear` ownership statically prevents premature allocator reset or resource deallocation without runtime reference counting:
+Modern Vulkan 1.4 and Apple Metal 4 match the explicit allocator, unretained command-buffer, and residency model encoded by Ignis's substructural types. On Linux, `@vesper/ignis-vulkan-device` calls the Vulkan C API directly through `.vsys` bindings generated from the Khronos registry, and `@vesper/ignis-vulkan-render` compiles its scene kernels from WGSL with `@vesper/ignis-wgsl`. On macOS, `MTL4CommandBuffer` is queue-decoupled and does not reference-retain encoded buffers or heaps; Vesper's `Mode::Linear` ownership statically prevents premature allocator reset or resource deallocation without runtime reference counting:
 
 ```
 // sys/vulkan14.vsys — Linux and SteamOS Vulkan 1.4.340+ and VK_EXT_descriptor_heap ABI

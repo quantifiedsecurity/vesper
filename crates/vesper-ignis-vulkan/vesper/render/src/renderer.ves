@@ -1,0 +1,651 @@
+// A bounded ring of independently owned frames of the meshlet scene, run by
+// compute kernels through the backend. Create a renderer, submit a scene with
+// an absolute time, then wait for the returned frame before reading it. A full
+// ring answers `Busy` instead of blocking, and a scene stays resident in a
+// slot until another takes its place.
+use @vesper/ignis-vulkan-device::backend::{
+    Backend,
+    Submission,
+    backend_destroy,
+    backend_open,
+    backend_poll,
+    backend_submit,
+    backend_timeline,
+    submission_new,
+};
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{VkError, internal_status, is_ok, status_ok};
+use @vesper/ignis-vulkan-device::native::{InstanceRange, NativeShaders, raw_native_upload};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
+    RawBuffer,
+    RawTexture,
+    raw_buffer_read,
+    raw_buffer_write,
+};
+use @vesper/ignis-vulkan-device::queue::{Point, timeline_wait};
+use @vesper/ignis-vulkan-scene::config::{SceneConfig, WORD_BYTES};
+use @vesper/ignis-vulkan-scene::data::{Scene, frame_params, visible_offset};
+use @vesper/ignis-vulkan-scene::error::SceneError;
+use @vesper/ignis-vulkan-scene::frame::{ScenePlan, scene_plan};
+use @vesper/ignis-vulkan::translate::QUEUE_DIRECT;
+use @vesper/ignis::plan_order::PlanOut;
+use self::graph::plan_scene;
+use self::ring::{
+    Ring,
+    resource_index,
+    ring_destroy,
+    ring_fill,
+    ring_fill_into,
+    ring_fill_native,
+    ring_new,
+};
+use self::status::{RenderStatus, render_ok};
+use self::submission::{plan_submission, signalled};
+
+// The one planner queue of the scene's frame graph.
+const DIRECT: u64 = 0;
+
+copy struct Slot {
+    sequence: u64,
+    resident: u64,
+    // The timeline value of the slot's last frame.
+    value: u64,
+    instances: u32,
+    // Whether `renderer_wait` has seen the slot's last frame finish. Until then
+    // the slot is neither read nor reused.
+    retired: bool,
+}
+
+// A receipt for one use of a slot. It expires when the slot is used again.
+pub copy struct Receipt {
+    pub slot: u64,
+    pub sequence: u64,
+}
+
+fn no_receipt() -> Receipt {
+    Receipt { slot: 0, sequence: 0 }
+}
+
+// What `renderer_submit` did; the receipt is zero unless `status` is
+// `Rendered`.
+pub copy struct Submitted {
+    pub status: RenderStatus,
+    pub receipt: Receipt,
+}
+
+fn refused(status: RenderStatus) -> Submitted {
+    Submitted { status, receipt: no_receipt() }
+}
+
+pub linear struct Renderer {
+    scene: ScenePlan,
+    planned: PlanOut,
+    ring: Ring,
+    backend: Backend,
+    submission: Submission,
+    slots: ChunkSeq[Slot],
+    next: u64,
+    sequence: u64,
+    // The timeline value every frame submitted so far signals.
+    reached: u64,
+}
+
+fn empty_slots(count: u64) -> ChunkSeq[Slot] {
+    let mut slots = ChunkSeq::new[Slot]();
+    for _ in 0..count {
+        slots.push(Slot { sequence: 0, resident: 0, value: 0, instances: 0, retired: true });
+    }
+    slots
+}
+
+// The renderer for `config`, with a CPU-readable copy of every color image
+// when `with_readback`, or `None` with `status` set.
+pub fn renderer_create(
+    in d: Device,
+    config: SceneConfig,
+    with_readback: bool,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let Prepared { scene, planned } = match planned_frame(config, with_readback, false) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
+            return Option::None;
+        },
+    };
+    let mut ring = ring_new();
+    let filled = ring_fill(in d, in scene, config.slots, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, config.slots, inout status)
+}
+
+// As `renderer_create`, drawing visibility and lighting with mesh shading and
+// inline ray queries from `shaders`, the SPIR-V of the scene's native module
+// built for its tile columns. Each slot holds `max_triangles` triangles after
+// instancing. A device without the path is `DeviceRefused`.
+pub fn renderer_create_native(
+    in d: Device,
+    config: SceneConfig,
+    in shaders: NativeShaders,
+    with_readback: bool,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let Prepared { scene, planned } = match planned_frame(config, with_readback, true) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
+            return Option::None;
+        },
+    };
+    let mut ring = ring_new();
+    let filled = ring_fill_native(in d, in scene, config.slots, in shaders, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, config.slots, inout status)
+}
+
+// A renderer of one slot that draws into `output`, a storage image of the
+// configured size that stays the caller's and must outlive the renderer. It
+// keeps no copy of the image.
+pub fn renderer_create_into(
+    in d: Device,
+    config: SceneConfig,
+    in output: GpuTexture,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut one = config;
+    one.slots = 1;
+    let Prepared { scene, planned } = match planned_frame(one, false, false) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
+            return Option::None;
+        },
+    };
+    let mut ring = ring_new();
+    let filled = ring_fill_into(in d, in scene, in output, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, one.slots, inout status)
+}
+
+struct Prepared {
+    scene: ScenePlan,
+    planned: PlanOut,
+}
+
+fn planned_frame(
+    config: SceneConfig,
+    with_readback: bool,
+    mesh: bool,
+) -> Result[Prepared, RenderStatus] {
+    let scene = match scene_plan(config, with_readback, mesh) {
+        Result::Ok(scene) => scene,
+        Result::Err(error) => return Result::Err(RenderStatus::SceneRefused(error)),
+    };
+    match plan_scene(in scene) {
+        Option::Some(planned) => Result::Ok(Prepared { scene, planned }),
+        Option::None => Result::Err(RenderStatus::Unplanned),
+    }
+}
+
+// The renderer over a filled ring, or `None` with the ring destroyed.
+fn opened(
+    in d: Device,
+    sink scene: ScenePlan,
+    sink planned: PlanOut,
+    sink ring: Ring,
+    filled: RenderStatus,
+    slots: u64,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    if !render_ok(filled) {
+        ring_destroy(in d, in ring);
+        status = filled;
+        return Option::None;
+    }
+    let mut kinds = ChunkSeq::new[u32]();
+    kinds.push(QUEUE_DIRECT);
+    let mut made = status_ok();
+    match backend_open(in d, in kinds.as_slice(), inout made) {
+        Option::Some(backend) => Option::Some(
+            Renderer {
+                scene,
+                planned,
+                ring,
+                backend,
+                submission: submission_new(),
+                slots: empty_slots(slots),
+                next: 0,
+                sequence: 0,
+                reached: 0,
+            },
+        ),
+        Option::None => {
+            ring_destroy(in d, in ring);
+            status = RenderStatus::DeviceRefused(made);
+            Option::None
+        },
+    }
+}
+
+// Waits for the device, then destroys everything the renderer owns.
+pub fn renderer_destroy(in d: Device, sink r: Renderer) -> VkError eff [Ffi[IgnisVk]] {
+    let Renderer { scene, planned, ring, backend, submission, slots, next, sequence, reached } = r;
+    let status = backend_destroy(in d, sink backend);
+    ring_destroy(in d, in ring);
+    status
+}
+
+// Reports the backend's finished signals so that its queue of them stays short.
+fn drain(in d: Device, inout b: Backend) eff [Ffi[IgnisVk], Ffi[LibC]] {
+    loop {
+        let step = backend_poll(in d, inout b);
+        if !step.completed {
+            break;
+        }
+    }
+}
+
+fn buffer_of(in r: Renderer, slot: u64, resource: u64) -> Option[RawBuffer] {
+    r.ring.buffers.try_get(resource_index(in r.ring, in r.scene, slot, resource))
+}
+
+fn write(buffer: RawBuffer, in bytes: Slice[u8]) -> VkError eff [Ffi[LibC]] {
+    handle Fail[VkError] in {
+        raw_buffer_write(buffer, 0, in bytes);
+        status_ok()
+    } with {
+        return written => written,
+        raise(e, k) => e,
+    }
+}
+
+// The triangles each instance draws on the mesh path.
+fn instance_ranges(in scene: Scene) -> ChunkSeq[InstanceRange] {
+    let mut ranges = ChunkSeq::new[InstanceRange]();
+    for i in 0..scene.ranges.len() {
+        match scene.ranges.try_get(i) {
+            Option::Some(range) =>
+                ranges.push(InstanceRange { first: range.first, end: range.end }),
+            Option::None => {},
+        }
+    }
+    ranges
+}
+
+// Writes the frame block, and the scene's records when the slot does not hold
+// them.
+fn upload(
+    in r: Renderer,
+    slot: u64,
+    resident: u64,
+    in scene: Scene,
+    in params: Slice[u8],
+) -> RenderStatus eff [Ffi[LibC]] {
+    let block = match buffer_of(in r, slot, r.scene.params) {
+        Option::Some(buffer) => buffer,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    let written = write(block, in params);
+    if !is_ok(written) {
+        return RenderStatus::DeviceRefused(written);
+    }
+    if resident == scene.id {
+        return RenderStatus::Rendered;
+    }
+    if let Option::Some(native) = r.ring.natives.try_get(slot) {
+        let ranged = raw_native_upload(native, in instance_ranges(in scene).as_slice());
+        if !is_ok(ranged) {
+            return RenderStatus::DeviceRefused(ranged);
+        }
+    }
+    let tiles = match buffer_of(in r, slot, r.scene.instances) {
+        Option::Some(buffer) => buffer,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    let triangles = match buffer_of(in r, slot, r.scene.triangles) {
+        Option::Some(buffer) => buffer,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    let tiled = write(tiles, in scene.tile_bytes.as_slice());
+    if !is_ok(tiled) {
+        return RenderStatus::DeviceRefused(tiled);
+    }
+    let listed = write(triangles, in scene.triangle_bytes.as_slice());
+    if !is_ok(listed) {
+        return RenderStatus::DeviceRefused(listed);
+    }
+    RenderStatus::Rendered
+}
+
+// Rewrites the renderer's submission as the slot's frame.
+fn prepare(inout r: Renderer, slot: u64) -> RenderStatus {
+    let count = r.scene.resources.len();
+    let first = slot *% count;
+    let mut bases = ChunkSeq::new[u64]();
+    bases.push(r.reached);
+    let resources = r.ring.resources.as_slice();
+    let placed = handle Fail[ArithOverflow] in {
+        plan_submission(
+            inout r.submission,
+            in r.planned,
+            1,
+            slot *% r.scene.passes.len(),
+            in resources[first..first +% count],
+            in bases.as_slice(),
+        );
+        RenderStatus::Rendered
+    } with {
+        return done => done,
+        raise(_, _) => RenderStatus::DeviceRefused(internal_status()),
+    };
+    placed
+}
+
+// Submits `scene` at `time` in the next slot. It does not block: a slot whose
+// frame has not been waited for answers `Busy`. A submission whose fate is
+// unknown leaves its slot busy.
+pub fn renderer_submit(in d: Device, inout r: Renderer, in scene: Scene, time: f32) -> Submitted
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let params = match frame_params(
+        r.scene.config,
+        in scene,
+        time,
+        r.scene.native != Option::None,
+    ) {
+        Result::Ok(params) => params,
+        Result::Err(error) => return refused(RenderStatus::SceneRefused(error)),
+    };
+    let at = r.next;
+    let slot = match r.slots.try_get(at) {
+        Option::Some(slot) => slot,
+        Option::None => return refused(RenderStatus::Unplanned),
+    };
+    if !slot.retired {
+        return refused(RenderStatus::Busy);
+    }
+    let sequence = r.sequence +% 1;
+    r.sequence = sequence;
+    // The old receipt ends before any write, even when the submission fails.
+    let _ = r.slots.try_set(
+        at,
+        Slot { sequence: 0, resident: 0, value: slot.value, instances: 0, retired: true },
+    );
+    let uploaded = upload(in r, at, slot.resident, in scene, in params.as_slice());
+    if !render_ok(uploaded) {
+        return refused(uploaded);
+    }
+    let prepared = prepare(inout r, at);
+    if !render_ok(prepared) {
+        return refused(prepared);
+    }
+    let result = backend_submit(in d, inout r.backend, inout r.ring.frame, in r.submission);
+    if !is_ok(result.status) {
+        if result.uncertain {
+            let _ = r.slots.try_set(
+                at,
+                Slot { sequence: 0, resident: 0, value: 0, instances: 0, retired: false },
+            );
+        }
+        return refused(RenderStatus::DeviceRefused(result.status));
+    }
+    r.reached = r.reached +% signalled(in r.planned, DIRECT);
+    let _ = r.slots.try_set(
+        at,
+        Slot {
+            sequence,
+            resident: scene.id,
+            value: r.reached,
+            instances: scene.instances,
+            retired: false,
+        },
+    );
+    r.next = if at +% 1 >= r.slots.len() { 0 } else { at +% 1 };
+    Submitted { status: RenderStatus::Rendered, receipt: Receipt { slot: at, sequence } }
+}
+
+fn slot_of(in r: Renderer, receipt: Receipt) -> Option[Slot] {
+    match r.slots.try_get(receipt.slot) {
+        Option::Some(slot) => if slot.sequence == receipt.sequence && receipt.sequence != 0 {
+            Option::Some(slot)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Waits for the frame's work for at most `timeout_ns`; a zero budget polls
+// once. A timeout leaves the frame in flight.
+pub fn renderer_wait(
+    in d: Device,
+    inout r: Renderer,
+    receipt: Receipt,
+    timeout_ns: u64,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let slot = match slot_of(in r, receipt) {
+        Option::Some(slot) => slot,
+        Option::None => return RenderStatus::Stale,
+    };
+    let semaphore = match backend_timeline(in r.backend, DIRECT) {
+        Option::Some(timeline) => timeline.planner.semaphore,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    let waited = timeline_wait(in d, Point { semaphore, value: slot.value }, timeout_ns);
+    if !is_ok(waited) {
+        return RenderStatus::DeviceRefused(waited);
+    }
+    drain(in d, inout r.backend);
+    let _ = r.slots.try_set(
+        receipt.slot,
+        Slot {
+            sequence: slot.sequence,
+            resident: slot.resident,
+            value: slot.value,
+            instances: slot.instances,
+            retired: true,
+        },
+    );
+    RenderStatus::Rendered
+}
+
+// The queue a frame's work runs on and the timeline value it signals.
+pub copy struct FrameSignal {
+    pub queue: u64,
+    pub semaphore: u64,
+    pub value: u64,
+}
+
+// The renderer's queue and timeline, with the value that the last submitted
+// frame signals.
+pub fn renderer_timeline(in r: Renderer) -> Option[FrameSignal] {
+    match backend_timeline(in r.backend, DIRECT) {
+        Option::Some(timeline) => Option::Some(
+            FrameSignal {
+                queue: timeline.queue.raw,
+                semaphore: timeline.planner.semaphore,
+                value: r.reached,
+            },
+        ),
+        Option::None => Option::None,
+    }
+}
+
+// The signal of a frame that has not been waited for.
+pub fn renderer_signal(in r: Renderer, receipt: Receipt) -> Option[FrameSignal] {
+    match slot_of(in r, receipt) {
+        Option::Some(slot) => match renderer_timeline(in r) {
+            Option::Some(timeline) => if slot.retired {
+                Option::None
+            } else {
+                Option::Some(
+                    FrameSignal {
+                        queue: timeline.queue,
+                        semaphore: timeline.semaphore,
+                        value: slot.value,
+                    },
+                )
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The slot of a frame that has been waited for.
+fn finished(in r: Renderer, receipt: Receipt) -> Result[Slot, RenderStatus] {
+    match slot_of(in r, receipt) {
+        Option::Some(slot) => if slot.retired {
+            Result::Ok(slot)
+        } else {
+            Result::Err(RenderStatus::Busy)
+        },
+        Option::None => Result::Err(RenderStatus::Stale),
+    }
+}
+
+// Fills `r#out` from byte `offset` of the plan's resource `resource` in a
+// finished frame's slot.
+fn read(
+    in r: Renderer,
+    slot: u64,
+    resource: u64,
+    offset: u64,
+    inout r#out: Slice[u8],
+) -> RenderStatus eff [Ffi[LibC]] {
+    let buffer = match buffer_of(in r, slot, resource) {
+        Option::Some(buffer) => buffer,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    handle Fail[VkError] in {
+        raw_buffer_read(buffer, offset, inout r#out);
+        RenderStatus::Rendered
+    } with {
+        return done => done,
+        raise(e, k) => RenderStatus::DeviceRefused(e),
+    }
+}
+
+// The color image of a finished frame, which is in the transfer source layout,
+// or `None` with `status` set. A renderer made by `renderer_create_into` draws
+// into the caller's image and has none of its own.
+pub fn renderer_output(
+    in r: Renderer,
+    receipt: Receipt,
+    inout status: RenderStatus,
+) -> Option[RawTexture] {
+    match finished(in r, receipt) {
+        Result::Ok(_) => {},
+        Result::Err(failed) => {
+            status = failed;
+            return Option::None;
+        },
+    }
+    let index = resource_index(in r.ring, in r.scene, receipt.slot, r.scene.output);
+    let texture = r.ring.textures.try_get(index);
+    if texture == Option::None {
+        status = RenderStatus::NoReadback;
+    }
+    texture
+}
+
+// The size of the color images, in pixels.
+pub fn renderer_width(in r: Renderer) -> u32 {
+    r.scene.config.width
+}
+
+pub fn renderer_height(in r: Renderer) -> u32 {
+    r.scene.config.height
+}
+
+// Copies the tightly packed RGBA8 rows of a finished frame into `pixels`,
+// which is resized to hold them.
+pub fn renderer_pixels(
+    in r: Renderer,
+    receipt: Receipt,
+    inout pixels: ChunkSeq[u8],
+) -> RenderStatus eff [Ffi[LibC]] {
+    let readback = match r.scene.readback {
+        Option::Some(readback) => readback,
+        Option::None => return RenderStatus::NoReadback,
+    };
+    match finished(in r, receipt) {
+        Result::Ok(_) => {},
+        Result::Err(status) => return status,
+    }
+    let bytes = match r.scene.resources.try_get(readback) {
+        Option::Some(resource) => resource.bytes,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    pixels.resize(bytes, 0);
+    read(in r, receipt.slot, readback, 0, inout pixels.as_slice_mut())
+}
+
+// Whether the conservative visibility pass accepted `instance` in a finished
+// frame; `status` says why when it is `None`.
+pub fn renderer_visible(
+    in r: Renderer,
+    receipt: Receipt,
+    instance: u32,
+    inout status: RenderStatus,
+) -> Option[bool] eff [Ffi[LibC]] {
+    let slot = match finished(in r, receipt) {
+        Result::Ok(slot) => slot,
+        Result::Err(failed) => {
+            status = failed;
+            return Option::None;
+        },
+    };
+    if instance >= slot.instances {
+        status = RenderStatus::OutOfFrame;
+        return Option::None;
+    }
+    let mut flag = ChunkSeq::new[u8]();
+    flag.resize(1, 0);
+    let done = read(
+        in r,
+        receipt.slot,
+        r.scene.instances,
+        visible_offset(widen_u64(instance)),
+        inout flag.as_slice_mut(),
+    );
+    if !render_ok(done) {
+        status = done;
+        return Option::None;
+    }
+    Option::Some(flag.try_get(0).unwrap_or(0) != 0)
+}
+
+// The root of the max-depth pyramid of a finished frame; a clear pixel has
+// depth 1.
+pub fn renderer_farthest_depth(
+    in r: Renderer,
+    receipt: Receipt,
+    inout status: RenderStatus,
+) -> Option[f32] eff [Ffi[LibC]] {
+    match finished(in r, receipt) {
+        Result::Ok(_) => {},
+        Result::Err(failed) => {
+            status = failed;
+            return Option::None;
+        },
+    }
+    let bytes = match r.scene.resources.try_get(r.scene.pyramid) {
+        Option::Some(resource) => resource.bytes,
+        Option::None => {
+            status = RenderStatus::Unplanned;
+            return Option::None;
+        },
+    };
+    let mut root = ChunkSeq::new[u8]();
+    root.resize(WORD_BYTES, 0);
+    let done = read(
+        in r,
+        receipt.slot,
+        r.scene.pyramid,
+        bytes -% WORD_BYTES,
+        inout root.as_slice_mut(),
+    );
+    if !render_ok(done) {
+        status = done;
+        return Option::None;
+    }
+    Option::Some(from_bits_f32(root.as_slice().try_read_u32_le(0).unwrap_or(0)))
+}

@@ -1,0 +1,188 @@
+// A plan as the queue streams the backend submits. Planner values are relative
+// to one frame, so a caller that replays a plan places its passes, resources
+// and timeline values.
+use @vesper/ignis-vulkan-device::backend::Submission;
+use @vesper/ignis-vulkan::schedule::StreamRec;
+use @vesper/ignis-vulkan::stream::{
+    BarrierRec,
+    CMD_BARRIERS,
+    CMD_EXECUTE,
+    CMD_SIGNAL,
+    CMD_WAIT,
+    Cmd,
+    cmd,
+};
+use @vesper/ignis-vulkan::translate::{
+    LAYOUT_COMMON,
+    LAYOUT_COMPUTE_COMMON,
+    LAYOUT_COMPUTE_COPY_DEST,
+    LAYOUT_COMPUTE_COPY_SOURCE,
+    LAYOUT_COMPUTE_GENERIC_READ,
+    LAYOUT_COMPUTE_SHADER_RESOURCE,
+    LAYOUT_COMPUTE_UNORDERED_ACCESS,
+    LAYOUT_COPY_DEST,
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_DEPTH_STENCIL_READ,
+    LAYOUT_DEPTH_STENCIL_WRITE,
+    LAYOUT_DIRECT_COMMON,
+    LAYOUT_DIRECT_COPY_DEST,
+    LAYOUT_DIRECT_COPY_SOURCE,
+    LAYOUT_DIRECT_GENERIC_READ,
+    LAYOUT_DIRECT_SHADER_RESOURCE,
+    LAYOUT_DIRECT_UNORDERED_ACCESS,
+    LAYOUT_GENERIC_READ,
+    LAYOUT_RENDER_TARGET,
+    LAYOUT_RESOLVE_DEST,
+    LAYOUT_RESOLVE_SOURCE,
+    LAYOUT_SHADER_RESOURCE,
+    LAYOUT_SHADING_RATE_SOURCE,
+    LAYOUT_UNDEFINED,
+    LAYOUT_UNORDERED_ACCESS,
+    SubresourceRange,
+};
+use @vesper/ignis::d3d12::Layout;
+use @vesper/ignis::plan_order::{CmdRec, PlanOut};
+
+// `CmdRec.tag`.
+const TAG_WAIT: u32 = 0;
+const TAG_BARRIERS: u32 = 1;
+const TAG_EXECUTE: u32 = 2;
+
+// The value queue `queue`'s timeline had reached before this frame.
+fn base_of(in bases: Slice[u64], queue: u64) -> u64 {
+    match bases.try_get(queue) {
+        Option::Some(base) => base,
+        Option::None => 0,
+    }
+}
+
+fn command(c: CmdRec, pass_base: u64, in bases: Slice[u64]) -> Cmd {
+    if c.tag == TAG_WAIT {
+        cmd(CMD_WAIT, c.a, base_of(in bases, c.a) +% c.b)
+    } else if c.tag == TAG_BARRIERS {
+        cmd(CMD_BARRIERS, c.a, c.b)
+    } else if c.tag == TAG_EXECUTE {
+        cmd(CMD_EXECUTE, pass_base +% c.a, 0)
+    } else {
+        cmd(CMD_SIGNAL, widen_u64(c.queue), base_of(in bases, widen_u64(c.queue)) +% c.b)
+    }
+}
+
+// The translation table's number for a planner layout.
+fn layout_number(layout: Layout) -> u32 {
+    match layout {
+        Layout::Undefined => LAYOUT_UNDEFINED,
+        Layout::Common => LAYOUT_COMMON,
+        Layout::GenericRead => LAYOUT_GENERIC_READ,
+        Layout::RenderTarget => LAYOUT_RENDER_TARGET,
+        Layout::UnorderedAccess => LAYOUT_UNORDERED_ACCESS,
+        Layout::DepthStencilWrite => LAYOUT_DEPTH_STENCIL_WRITE,
+        Layout::DepthStencilRead => LAYOUT_DEPTH_STENCIL_READ,
+        Layout::ShaderResource => LAYOUT_SHADER_RESOURCE,
+        Layout::CopySource => LAYOUT_COPY_SOURCE,
+        Layout::CopyDest => LAYOUT_COPY_DEST,
+        Layout::ResolveSource => LAYOUT_RESOLVE_SOURCE,
+        Layout::ResolveDest => LAYOUT_RESOLVE_DEST,
+        Layout::ShadingRateSource => LAYOUT_SHADING_RATE_SOURCE,
+        Layout::DirectQueueCommon => LAYOUT_DIRECT_COMMON,
+        Layout::DirectQueueGenericRead => LAYOUT_DIRECT_GENERIC_READ,
+        Layout::DirectQueueUnorderedAccess => LAYOUT_DIRECT_UNORDERED_ACCESS,
+        Layout::DirectQueueShaderResource => LAYOUT_DIRECT_SHADER_RESOURCE,
+        Layout::DirectQueueCopySource => LAYOUT_DIRECT_COPY_SOURCE,
+        Layout::DirectQueueCopyDest => LAYOUT_DIRECT_COPY_DEST,
+        Layout::ComputeQueueCommon => LAYOUT_COMPUTE_COMMON,
+        Layout::ComputeQueueGenericRead => LAYOUT_COMPUTE_GENERIC_READ,
+        Layout::ComputeQueueUnorderedAccess => LAYOUT_COMPUTE_UNORDERED_ACCESS,
+        Layout::ComputeQueueShaderResource => LAYOUT_COMPUTE_SHADER_RESOURCE,
+        Layout::ComputeQueueCopySource => LAYOUT_COMPUTE_COPY_SOURCE,
+        Layout::ComputeQueueCopyDest => LAYOUT_COMPUTE_COPY_DEST,
+    }
+}
+
+// The highest value the plan's own commands signal on `queue`'s timeline.
+fn planned_signals(in plan: PlanOut, queue: u64) -> u64 {
+    let mut highest: u64 = 0;
+    for i in 0..plan.cmds.len() {
+        match plan.cmds.try_get(i) {
+            Option::Some(c) => {
+                let signal = c.tag != TAG_WAIT && c.tag != TAG_BARRIERS && c.tag != TAG_EXECUTE;
+                if signal && widen_u64(c.queue) == queue && c.b > highest {
+                    highest = c.b;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    highest
+}
+
+// The value `queue`'s stream signals when it has finished, counted from the
+// timeline's value before the frame. The planner signals only for work another
+// queue waits for, so every stream ends with a signal of its own.
+pub fn signalled(in plan: PlanOut, queue: u64) -> u64 {
+    planned_signals(in plan, queue) +% 1
+}
+
+// Refills `s` with the plan's streams for `queues` queues. Pass `p` of the
+// plan runs as pass `pass_base + p`, resource `r` is `resources[r]` among the
+// backend frame's buffers or textures, and queue `q` uses timeline `q` with its
+// values after `bases[q]`. Refilling does not grow `s` after the first time.
+pub fn plan_submission(
+    inout s: Submission,
+    in plan: PlanOut,
+    queues: u64,
+    pass_base: u64,
+    in resources: Slice[u64],
+    in bases: Slice[u64],
+) eff [Fail[ArithOverflow]] {
+    s.streams.clear();
+    s.cmds.clear();
+    s.barriers.clear();
+    for queue in 0..queues {
+        let first = s.cmds.len();
+        for i in 0..plan.cmds.len() {
+            match plan.cmds.try_get(i) {
+                Option::Some(c) => {
+                    if widen_u64(c.queue) == queue {
+                        s.cmds.push(command(c, pass_base, in bases));
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        s.cmds.push(cmd(CMD_SIGNAL, queue, base_of(in bases, queue) +% signalled(in plan, queue)));
+        s.streams.push(StreamRec { timeline: queue, first, count: s.cmds.len() - first });
+    }
+    for i in 0..plan.barriers.len() {
+        match plan.barriers.try_get(i) {
+            Option::Some(b) => {
+                let resource = match resources.try_get(widen_u64(b.resource)) {
+                    Option::Some(resource) => resource,
+                    Option::None => widen_u64(b.resource),
+                };
+                let range = b.subresources;
+                s.barriers.push(
+                    BarrierRec {
+                        texture: b.texture,
+                        resource,
+                        sync_before: b.sync_before,
+                        sync_after: b.sync_after,
+                        access_before: b.access_before,
+                        access_after: b.access_after,
+                        layout_before: layout_number(b.layout_before),
+                        layout_after: layout_number(b.layout_after),
+                        subresources: SubresourceRange {
+                            first_mip: range.first_mip,
+                            mip_count: range.mip_count,
+                            first_slice: range.first_slice,
+                            slice_count: range.slice_count,
+                            first_plane: range.first_plane,
+                            plane_count: range.plane_count,
+                        },
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+}

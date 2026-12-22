@@ -1,6 +1,6 @@
 // Window-system integration on Linux LP64. The reusable command and
 // compute objects belong to @vesper/gpu-compute.
-use @vesper/gpu-compute::runtime::{Dev, RTLD_NOW};
+use @vesper/gpu-compute::runtime::{Dev, RTLD_NOW, wait_idle};
 use super::wayland::{Viewport, connect};
 
 pub const EDGE: u32 = 64;
@@ -367,22 +367,25 @@ fn acquire_surface(in d: Dev, inout w: Window, graphics: bool) -> bool eff [Ffi[
         return false;
     }
     w.fence = read64(result, 0);
+    // Validation records the acquisition only of an image the application has
+    // asked about, so ask before the first one.
+    if Wsi::vkGetSwapchainImagesKHR(d.device, w.chain, result, 0) != SUCCESS {
+        return false;
+    }
     next_image(in d, inout w)
 }
 
-// After the first frame, the presentation parameters have overwritten
-// the acquisition scratch block. Restore the fence handle before resetting.
+// The image query and the presentation parameters overwrite the acquisition
+// scratch block, so restore the fence handle before resetting it.
 pub fn next_image(in d: Dev, inout w.{image, index, base, chain, fence}: Window) -> bool
     eff [Ffi[Wsi], Ffi[LibC]] {
     let p = w.base;
     let result = p +% OUTPUT;
-    if w.image != 0 {
-        let mut args = params(0);
-        args.try_write_u64_le(0, w.fence);
-        LibC::memcpy(result, in args.as_slice());
-        if Wsi::vkResetFences(d.device, 1, result) != SUCCESS {
-            return false;
-        }
+    let mut args = params(0);
+    args.try_write_u64_le(0, w.fence);
+    LibC::memcpy(result, in args.as_slice());
+    if Wsi::vkResetFences(d.device, 1, result) != SUCCESS {
+        return false;
     }
     let rc = Wsi::vkAcquireNextImageKHR(d.device, w.chain, TIMEOUT_NS, 0, w.fence, p);
     if rc != SUCCESS && rc != SUBOPTIMAL {
@@ -580,7 +583,11 @@ pub fn release_plane(base: u64, image: u64, cmd: u64, family: u32, foreign: bool
     Wsi::vkCmdPipelineBarrier(cmd, COMPUTE | TRANSFER, BOTTOM, 0, 0, 0, 0, 0, 1, base);
 }
 
-pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Wsi], Ffi[LibC]] {
+pub fn show(in d: Dev, in w: Window) -> bool eff [Ffi[Vk], Ffi[Wsi], Ffi[LibC]] {
+    // The presentation waits on no semaphore. A caller has waited for its
+    // submission, which is enough by the specification, but validation does
+    // not follow a host wait on a timeline, so idle the device as well.
+    wait_idle(in d);
     let mut info = params(PRESENT);
     let chain = w.base +% OUTPUT;
     let index = w.base +% LIST;

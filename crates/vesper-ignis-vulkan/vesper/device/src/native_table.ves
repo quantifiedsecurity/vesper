@@ -1,0 +1,148 @@
+// The descriptor buffer of the native pass: one storage buffer descriptor per
+// table buffer, then the top-level acceleration structure and, for deferred
+// lighting, the material input attachment.
+
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
+use self::device::Device;
+use self::error::{Call, Kind, VkError, fail_with};
+use self::layout::{DESCRIPTOR_STORAGE_BUFFER, DescriptorImageInfo, St, WORD_BYTES};
+use self::native_layout::{
+    DESCRIPTOR_ACCELERATION_STRUCTURE,
+    DESCRIPTOR_INPUT_ATTACHMENT,
+    DescriptorAddressInfo,
+    DescriptorGetInfo,
+    IMAGE_RENDERING_LOCAL_READ,
+};
+use self::native_pipeline::{MATERIAL_BINDING, TABLE_BUFFERS, WORLD_BINDING};
+
+const SIZE_COMMAND: Str = "vkGetDescriptorSetLayoutSizeEXT";
+const OFFSET_COMMAND: Str = "vkGetDescriptorSetLayoutBindingOffsetEXT";
+const DESCRIPTOR_COMMAND: Str = "vkGetDescriptorEXT";
+
+// The bytes of each descriptor kind on this device.
+pub copy struct DescriptorSizes {
+    pub storage: u64,
+    pub structure: u64,
+    pub input: u64,
+}
+
+// An address range a storage buffer descriptor names.
+pub copy struct Region {
+    pub address: u64,
+    pub size: u64,
+}
+
+pub fn table_size(in d: Device, set_layout: u64) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkGetDescriptorSetLayoutSizeEXT(d.device, in SIZE_COMMAND.as_bytes());
+    let query = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let mut s = block_new(WORD_BYTES);
+    IgnisVk::vkGetDescriptorSetLayoutSizeEXT(query, d.device, set_layout, s.base);
+    pull(inout s);
+    let size = get64(in s, 0);
+    release(in s);
+    size
+}
+
+fn binding_offset(in d: Device, set_layout: u64, binding: u32) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkGetDescriptorSetLayoutBindingOffsetEXT(
+        d.device,
+        in OFFSET_COMMAND.as_bytes(),
+    );
+    let query = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    let mut s = block_new(WORD_BYTES);
+    IgnisVk::vkGetDescriptorSetLayoutBindingOffsetEXT(query, d.device, set_layout, binding, s.base);
+    pull(inout s);
+    let offset = get64(in s, 0);
+    release(in s);
+    offset
+}
+
+// Writes the descriptor of `bytes` bytes for the get info at 0 of `s`, whose
+// result goes to `result_at`, into `table` at `offset`.
+fn put_descriptor(
+    in d: Device,
+    inout s: Block,
+    result_at: u64,
+    bytes: u64,
+    offset: u64,
+    inout table: ChunkSeq[u8],
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let load = IgnisVk::load_vkGetDescriptorEXT(d.device, in DESCRIPTOR_COMMAND.as_bytes());
+    let get = match load {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadNativeCommand, 0),
+    };
+    flush(in s);
+    IgnisVk::vkGetDescriptorEXT(get, d.device, s.base, bytes, addr(in s, result_at));
+    pull(inout s);
+    for i in 0..bytes {
+        table.set(offset + i, s.image[result_at + i]);
+    }
+}
+
+fn write_input(in d: Device, set_layout: u64, bytes: u64, view: u64, inout table: ChunkSeq[u8])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let image_at = DescriptorGetInfo::Bytes;
+    let result_at = image_at + DescriptorImageInfo::Bytes;
+    let mut s = block_new(result_at + bytes);
+    put32(inout s, 0, St::DescriptorGetInfo);
+    put32(inout s, DescriptorGetInfo::Type, DESCRIPTOR_INPUT_ATTACHMENT);
+    put64(inout s, DescriptorGetInfo::Data, addr(in s, image_at));
+    put64(inout s, image_at + DescriptorImageInfo::ImageView, view);
+    put32(inout s, image_at + DescriptorImageInfo::ImageLayout, IMAGE_RENDERING_LOCAL_READ);
+    let offset = binding_offset(in d, set_layout, MATERIAL_BINDING);
+    put_descriptor(in d, inout s, result_at, bytes, offset, inout table);
+    release(in s);
+}
+
+// Fills `table`, already sized to the set layout, with the descriptors of the
+// `TABLE_BUFFERS` regions, of the structure at `world` and, unless
+// `material_view` is 0, of that view as an input attachment.
+pub fn write_table(
+    in d: Device,
+    set_layout: u64,
+    sizes: DescriptorSizes,
+    in buffers: Slice[Region],
+    world: u64,
+    material_view: u64,
+    inout table: ChunkSeq[u8],
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let address_at = DescriptorGetInfo::Bytes;
+    let result_at = address_at + DescriptorAddressInfo::Bytes;
+    let largest = if sizes.storage > sizes.structure {
+        sizes.storage
+    } else {
+        sizes.structure
+    };
+    for i in 0..widen_u64(TABLE_BUFFERS) {
+        let mut s = block_new(result_at + largest);
+        put32(inout s, 0, St::DescriptorGetInfo);
+        put32(inout s, DescriptorGetInfo::Type, DESCRIPTOR_STORAGE_BUFFER);
+        put64(inout s, DescriptorGetInfo::Data, addr(in s, address_at));
+        put32(inout s, address_at, St::DescriptorAddressInfo);
+        put64(inout s, address_at + DescriptorAddressInfo::Address, buffers[i].address);
+        put64(inout s, address_at + DescriptorAddressInfo::Range, buffers[i].size);
+        let offset = binding_offset(in d, set_layout, narrow_u32(i));
+        put_descriptor(in d, inout s, result_at, sizes.storage, offset, inout table);
+        release(in s);
+    }
+    let mut s = block_new(result_at + largest);
+    put32(inout s, 0, St::DescriptorGetInfo);
+    put32(inout s, DescriptorGetInfo::Type, DESCRIPTOR_ACCELERATION_STRUCTURE);
+    put64(inout s, DescriptorGetInfo::Data, world);
+    let offset = binding_offset(in d, set_layout, WORLD_BINDING);
+    put_descriptor(in d, inout s, result_at, sizes.structure, offset, inout table);
+    release(in s);
+
+    if material_view != 0 {
+        write_input(in d, set_layout, sizes.input, material_view, inout table);
+    }
+}

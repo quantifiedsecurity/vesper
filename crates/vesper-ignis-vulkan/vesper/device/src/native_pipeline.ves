@@ -1,0 +1,374 @@
+// The descriptor layout and the pipelines of the native pass: the mesh
+// pipeline and, for deferred lighting, a full-screen pipeline that reads the
+// mesh pipeline's material attachment. All use descriptor buffers.
+
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::device::Device;
+use self::layout::{
+    COLOR_COMPONENT_ALL,
+    CULL_NONE,
+    DESCRIPTOR_STORAGE_BUFFER,
+    DYNAMIC_SCISSOR,
+    DYNAMIC_VIEWPORT,
+    DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo,
+    FRONT_FACE_COUNTER_CLOCKWISE,
+    GraphicsPipelineCreateInfo,
+    ONE_F32_BITS,
+    POLYGON_FILL,
+    PipelineColorBlendAttachmentState,
+    PipelineColorBlendStateCreateInfo,
+    PipelineDepthStencilStateCreateInfo,
+    PipelineDynamicStateCreateInfo,
+    PipelineInputAssemblyStateCreateInfo,
+    PipelineMultisampleStateCreateInfo,
+    PipelineRasterizationStateCreateInfo,
+    PipelineRenderingCreateInfo,
+    PipelineShaderStageCreateInfo,
+    PipelineVertexInputStateCreateInfo,
+    PipelineViewportStateCreateInfo,
+    SAMPLE_COUNT_1,
+    SHADER_STAGE_COMPUTE,
+    SHADER_STAGE_FRAGMENT,
+    SHADER_STAGE_VERTEX,
+    St,
+    TOPOLOGY_TRIANGLE_LIST,
+    U32_BYTES,
+    WORD_BYTES,
+};
+use self::native_layout::{
+    DESCRIPTOR_ACCELERATION_STRUCTURE,
+    DESCRIPTOR_INPUT_ATTACHMENT,
+    SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER,
+    SHADER_STAGE_MESH,
+};
+use self::pipeline::{Created, PIPELINE_DESCRIPTOR_FLAGS};
+
+// The storage buffers come first, then the acceleration structure, then, for
+// deferred lighting, the material input attachment.
+pub const TABLE_BUFFERS: u32 = 4;
+pub const WORLD_BINDING: u32 = 4;
+pub const MATERIAL_BINDING: u32 = 5;
+const FORWARD_BINDINGS: u32 = 5;
+const DEFERRED_BINDINGS: u32 = 6;
+// The material attachment, written by the mesh pipeline and read by the
+// lighting pipeline, comes before the color attachment.
+const DEFERRED_ATTACHMENTS: u32 = 2;
+const STAGE_COUNT: u32 = 2;
+const DYNAMIC_STATES: u32 = 2;
+const COMPARE_LESS_OR_EQUAL: u32 = 3;
+
+pub fn native_set_layout(in d: Device, deferred: bool) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let bindings = if deferred {
+        DEFERRED_BINDINGS
+    } else {
+        FORWARD_BINDINGS
+    };
+    let entries_at = DescriptorSetLayoutCreateInfo::Bytes;
+    let handle_at = entries_at + widen_u64(bindings) * DescriptorSetLayoutBinding::Bytes;
+    let mut s = block_new(handle_at + WORD_BYTES);
+    for i in 0..widen_u64(bindings) {
+        let at = entries_at + i * DescriptorSetLayoutBinding::Bytes;
+        let binding = narrow_u32(i);
+        let mut kind: u32 = DESCRIPTOR_STORAGE_BUFFER;
+        let mut stages: u32 = SHADER_STAGE_COMPUTE | SHADER_STAGE_MESH;
+        if binding == WORLD_BINDING {
+            kind = DESCRIPTOR_ACCELERATION_STRUCTURE;
+            stages = SHADER_STAGE_FRAGMENT;
+        } else if binding == MATERIAL_BINDING {
+            kind = DESCRIPTOR_INPUT_ATTACHMENT;
+            stages = SHADER_STAGE_FRAGMENT;
+        }
+        put32(inout s, at, binding);
+        put32(inout s, at + DescriptorSetLayoutBinding::DescriptorType, kind);
+        put32(inout s, at + DescriptorSetLayoutBinding::DescriptorCount, 1);
+        put32(inout s, at + DescriptorSetLayoutBinding::StageFlags, stages);
+    }
+    put32(inout s, 0, St::DescriptorSetLayoutCreateInfo);
+    put32(inout s, DescriptorSetLayoutCreateInfo::Flags, SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER);
+    put32(inout s, DescriptorSetLayoutCreateInfo::BindingCount, bindings);
+    put64(inout s, DescriptorSetLayoutCreateInfo::Bindings, addr(in s, entries_at));
+    flush(in s);
+    let rc = IgnisVk::vkCreateDescriptorSetLayout(
+        d.device,
+        addr(in s, 0),
+        0,
+        addr(in s, handle_at),
+    );
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+// Where each structure of the mesh pipeline's create info sits in one block.
+copy struct Parts {
+    stages: u64,
+    vertex_input: u64,
+    assembly: u64,
+    viewport: u64,
+    raster: u64,
+    multisample: u64,
+    tests: u64,
+    blend: u64,
+    attachment: u64,
+    dynamic: u64,
+    dynamic_states: u64,
+    rendering: u64,
+    color_formats: u64,
+    handle: u64,
+    first_name: u64,
+    fragment_name: u64,
+    bytes: u64,
+}
+
+// The names are those of the first stage, the mesh or the vertex shader, and
+// of the fragment shader.
+fn parts(first_name: u64, fragment_name: u64) -> Parts eff [Fail[ArithOverflow]] {
+    let stages = GraphicsPipelineCreateInfo::Bytes;
+    let vertex_input = stages + widen_u64(STAGE_COUNT) * PipelineShaderStageCreateInfo::Bytes;
+    let assembly = vertex_input + PipelineVertexInputStateCreateInfo::Bytes;
+    let viewport = assembly + PipelineInputAssemblyStateCreateInfo::Bytes;
+    let raster = viewport + PipelineViewportStateCreateInfo::Bytes;
+    let multisample = raster + PipelineRasterizationStateCreateInfo::Bytes;
+    let tests = multisample + PipelineMultisampleStateCreateInfo::Bytes;
+    let blend = tests + PipelineDepthStencilStateCreateInfo::Bytes;
+    let attachment = blend + PipelineColorBlendStateCreateInfo::Bytes;
+    let dynamic = attachment
+        + widen_u64(DEFERRED_ATTACHMENTS) * PipelineColorBlendAttachmentState::Bytes;
+    let dynamic_states = dynamic + PipelineDynamicStateCreateInfo::Bytes;
+    let rendering = dynamic_states + widen_u64(DYNAMIC_STATES) * U32_BYTES;
+    let color_formats = rendering + PipelineRenderingCreateInfo::Bytes;
+    let handle = color_formats + widen_u64(DEFERRED_ATTACHMENTS) * U32_BYTES;
+    let first_at = handle + WORD_BYTES;
+    // Each name keeps the zero byte that ends it.
+    let fragment_at = first_at + first_name + 1;
+    Parts {
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        multisample,
+        tests,
+        blend,
+        attachment,
+        dynamic,
+        dynamic_states,
+        rendering,
+        color_formats,
+        handle,
+        first_name: first_at,
+        fragment_name: fragment_at,
+        bytes: fragment_at + fragment_name + 1,
+    }
+}
+
+fn put_stage(inout s: Block, at: u64, kind: u32, shader: u64, name_at: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::PipelineShaderStageCreateInfo);
+    put32(inout s, at + PipelineShaderStageCreateInfo::Stage, kind);
+    put64(inout s, at + PipelineShaderStageCreateInfo::Module, shader);
+    put64(inout s, at + PipelineShaderStageCreateInfo::Name, name_at);
+}
+
+// Viewport, rasterization, sample and dynamic state, and the depth test when
+// `tests` is set.
+fn put_fixed_state(inout s: Block, at: Parts, tests: bool)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at.viewport, St::PipelineViewportStateCreateInfo);
+    put32(inout s, at.viewport + PipelineViewportStateCreateInfo::ViewportCount, 1);
+    put32(inout s, at.viewport + PipelineViewportStateCreateInfo::ScissorCount, 1);
+    put32(inout s, at.raster, St::PipelineRasterizationStateCreateInfo);
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::PolygonMode, POLYGON_FILL);
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::CullMode, CULL_NONE);
+    put32(
+        inout s,
+        at.raster + PipelineRasterizationStateCreateInfo::FrontFace,
+        FRONT_FACE_COUNTER_CLOCKWISE,
+    );
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::LineWidth, ONE_F32_BITS);
+    put32(inout s, at.multisample, St::PipelineMultisampleStateCreateInfo);
+    put32(inout s, at.multisample + PipelineMultisampleStateCreateInfo::Samples, SAMPLE_COUNT_1);
+    put32(inout s, at.tests, St::PipelineDepthStencilStateCreateInfo);
+    if tests {
+        put32(inout s, at.tests + PipelineDepthStencilStateCreateInfo::DepthTestEnable, 1);
+        put32(inout s, at.tests + PipelineDepthStencilStateCreateInfo::DepthWriteEnable, 1);
+        put32(
+            inout s,
+            at.tests + PipelineDepthStencilStateCreateInfo::DepthCompareOp,
+            COMPARE_LESS_OR_EQUAL,
+        );
+    }
+    put32(inout s, at.dynamic_states, DYNAMIC_VIEWPORT);
+    put32(inout s, at.dynamic_states + U32_BYTES, DYNAMIC_SCISSOR);
+    put32(inout s, at.dynamic, St::PipelineDynamicStateCreateInfo);
+    put32(inout s, at.dynamic + PipelineDynamicStateCreateInfo::Count, DYNAMIC_STATES);
+    put64(
+        inout s,
+        at.dynamic + PipelineDynamicStateCreateInfo::States,
+        addr(in s, at.dynamic_states),
+    );
+}
+
+// The attachment formats of a pipeline: `material` is 0 without deferred
+// lighting, which leaves the color attachment alone.
+pub copy struct Targets {
+    pub material: u32,
+    pub color: u32,
+    pub depth: u32,
+}
+
+// Which of the color attachments a pipeline writes.
+copy enum Writes {
+    MaterialOutput,
+    ColorOutput,
+}
+
+// The blend state and rendering formats of a pipeline that writes `writes` of
+// `targets`.
+fn put_attachments(inout s: Block, at: Parts, targets: Targets, writes: Writes)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let deferred = targets.material != 0;
+    let count = if deferred { DEFERRED_ATTACHMENTS } else { 1 };
+    // The material attachment is the first and the color attachment the last.
+    let written = match writes {
+        Writes::MaterialOutput => 0,
+        Writes::ColorOutput => widen_u64(count) -% 1,
+    };
+    put32(inout s, at.blend, St::PipelineColorBlendStateCreateInfo);
+    put32(
+        inout s,
+        at.attachment
+            + written * PipelineColorBlendAttachmentState::Bytes
+            + PipelineColorBlendAttachmentState::WriteMask,
+        COLOR_COMPONENT_ALL,
+    );
+    put32(inout s, at.blend + PipelineColorBlendStateCreateInfo::Count, count);
+    put64(
+        inout s,
+        at.blend + PipelineColorBlendStateCreateInfo::Attachments,
+        addr(in s, at.attachment),
+    );
+    let mut color_at = at.color_formats;
+    if deferred {
+        put32(inout s, color_at, targets.material);
+        color_at = color_at + U32_BYTES;
+    }
+    put32(inout s, color_at, targets.color);
+    put32(inout s, at.rendering, St::PipelineRenderingCreateInfo);
+    put32(inout s, at.rendering + PipelineRenderingCreateInfo::ColorCount, count);
+    put64(
+        inout s,
+        at.rendering + PipelineRenderingCreateInfo::ColorFormats,
+        addr(in s, at.color_formats),
+    );
+    put32(inout s, at.rendering + PipelineRenderingCreateInfo::DepthFormat, targets.depth);
+}
+
+// The modules of a pipeline's two stages.
+pub copy struct Stages {
+    pub first: u64,
+    pub fragment: u64,
+}
+
+// Writes the create info that both pipelines share around their stages, then
+// creates the pipeline.
+fn create_pipeline(in d: Device, inout s: Block, at: Parts, layout: u64) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, 0, St::GraphicsPipelineCreateInfo);
+    put32(inout s, GraphicsPipelineCreateInfo::Flags, PIPELINE_DESCRIPTOR_FLAGS);
+    put64(inout s, GraphicsPipelineCreateInfo::PNext, addr(in s, at.rendering));
+    put32(inout s, GraphicsPipelineCreateInfo::StageCount, STAGE_COUNT);
+    put64(inout s, GraphicsPipelineCreateInfo::Stages, addr(in s, at.stages));
+    put64(inout s, GraphicsPipelineCreateInfo::Viewport, addr(in s, at.viewport));
+    put64(inout s, GraphicsPipelineCreateInfo::Rasterization, addr(in s, at.raster));
+    put64(inout s, GraphicsPipelineCreateInfo::Multisample, addr(in s, at.multisample));
+    put64(inout s, GraphicsPipelineCreateInfo::DepthStencil, addr(in s, at.tests));
+    put64(inout s, GraphicsPipelineCreateInfo::ColorBlend, addr(in s, at.blend));
+    put64(inout s, GraphicsPipelineCreateInfo::Dynamic, addr(in s, at.dynamic));
+    put64(inout s, GraphicsPipelineCreateInfo::Layout, layout);
+    flush(in s);
+    let rc = IgnisVk::vkCreateGraphicsPipelines(
+        d.device,
+        0,
+        1,
+        addr(in s, 0),
+        0,
+        addr(in s, at.handle),
+    );
+    pull(inout s);
+    Created { rc, value: get64(in s, at.handle) }
+}
+
+// A block holding both entry names and the two stages that use them.
+fn stage_block(
+    at: Parts,
+    kind: u32,
+    stages: Stages,
+    in first_entry: Slice[u8],
+    in fragment_entry: Slice[u8],
+) -> Block eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(at.bytes);
+    put_bytes(inout s, at.first_name, in first_entry);
+    put_bytes(inout s, at.fragment_name, in fragment_entry);
+    let first_name = addr(in s, at.first_name);
+    let fragment_name = addr(in s, at.fragment_name);
+    put_stage(inout s, at.stages, kind, stages.first, first_name);
+    put_stage(
+        inout s,
+        at.stages + PipelineShaderStageCreateInfo::Bytes,
+        SHADER_STAGE_FRAGMENT,
+        stages.fragment,
+        fragment_name,
+    );
+    s
+}
+
+// A pipeline drawing mesh workgroups with a depth test into the material
+// attachment of `targets`, or into the color attachment without one.
+pub fn mesh_pipeline(
+    in d: Device,
+    stages: Stages,
+    in mesh_entry: Slice[u8],
+    in fragment_entry: Slice[u8],
+    layout: u64,
+    targets: Targets,
+) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = parts(mesh_entry.len(), fragment_entry.len());
+    let mut s = stage_block(at, SHADER_STAGE_MESH, stages, in mesh_entry, in fragment_entry);
+    put_fixed_state(inout s, at, true);
+    put_attachments(inout s, at, targets, Writes::MaterialOutput);
+    let created = create_pipeline(in d, inout s, at, layout);
+    release(in s);
+    created
+}
+
+// A pipeline drawing one triangle over the viewport that reads the material
+// attachment of `targets` and writes its color attachment.
+pub fn lighting_pipeline(
+    in d: Device,
+    stages: Stages,
+    in vertex_entry: Slice[u8],
+    in fragment_entry: Slice[u8],
+    layout: u64,
+    targets: Targets,
+) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = parts(vertex_entry.len(), fragment_entry.len());
+    let mut s = stage_block(at, SHADER_STAGE_VERTEX, stages, in vertex_entry, in fragment_entry);
+    put_fixed_state(inout s, at, false);
+    put_attachments(inout s, at, targets, Writes::ColorOutput);
+    put32(inout s, at.vertex_input, St::PipelineVertexInputStateCreateInfo);
+    put32(inout s, at.assembly, St::PipelineInputAssemblyStateCreateInfo);
+    put32(
+        inout s,
+        at.assembly + PipelineInputAssemblyStateCreateInfo::Topology,
+        TOPOLOGY_TRIANGLE_LIST,
+    );
+    put64(inout s, GraphicsPipelineCreateInfo::VertexInput, addr(in s, at.vertex_input));
+    put64(inout s, GraphicsPipelineCreateInfo::InputAssembly, addr(in s, at.assembly));
+    let created = create_pipeline(in d, inout s, at, layout);
+    release(in s);
+    created
+}

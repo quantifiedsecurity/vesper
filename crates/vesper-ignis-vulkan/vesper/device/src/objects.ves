@@ -77,6 +77,7 @@ const U32_BITS: u32 = 32;
 
 // `VkCommandBufferLevel`.
 const COMMAND_BUFFER_PRIMARY: u32 = 0;
+const COMMAND_BUFFER_SECONDARY: u32 = 1;
 
 // Offsets inside the buffer create block.
 enum BufferBlock: _ {
@@ -141,6 +142,22 @@ fn put_sharing(
 // allocates its memory with the device-address flag and needs a device that
 // enabled `bufferDeviceAddress`).
 pub fn buffer_create(in d: Device, size: u64, extra: u32) -> GpuBuffer
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let raw = raw_buffer_create(in d, size, extra);
+    GpuBuffer { buffer: raw.buffer, memory: raw.memory, ptr: raw.ptr, size: raw.size }
+}
+
+// The handles and mapping of a buffer whose owner is a larger object, which
+// releases them with `raw_buffer_destroy`.
+pub copy struct RawBuffer {
+    pub buffer: u64,
+    pub memory: u64,
+    pub ptr: u64,
+    pub size: u64,
+}
+
+// As `buffer_create`, without the linear wrapper.
+pub fn raw_buffer_create(in d: Device, size: u64, extra: u32) -> RawBuffer
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     if size == 0 || size > MAX_BUFFER_BYTES {
         return fail_with(Kind::InvalidDesc, Desc::BufferSize, wrapping_i64(size));
@@ -247,7 +264,7 @@ pub fn buffer_create(in d: Device, size: u64, extra: u32) -> GpuBuffer
         return fail_with(vk_kind(rc), Call::MapMemory, widen_i64(rc));
     }
     LibC::memset(ptr, 0, size);
-    GpuBuffer { buffer, memory, ptr, size }
+    RawBuffer { buffer, memory, ptr, size }
 }
 
 pub fn buffer_handle(in b: GpuBuffer) -> u64 {
@@ -272,8 +289,22 @@ pub fn buffer_write(in b: GpuBuffer, offset: u64, in data: Slice[u8])
     LibC::memcpy(b.ptr +% offset, in data);
 }
 
+// As `buffer_write`.
+pub fn raw_buffer_write(b: RawBuffer, offset: u64, in data: Slice[u8])
+    eff [Ffi[LibC], Fail[VkError]] {
+    in_range(b.size, offset, data.len());
+    LibC::memcpy(b.ptr +% offset, in data);
+}
+
 // Copies from byte `offset` into `r#out`, after the same wait.
 pub fn buffer_read(in b: GpuBuffer, offset: u64, inout r#out: Slice[u8])
+    eff [Ffi[LibC], Fail[VkError]] {
+    in_range(b.size, offset, r#out.len());
+    LibC::bcopy(b.ptr +% offset, inout r#out);
+}
+
+// As `buffer_read`.
+pub fn raw_buffer_read(b: RawBuffer, offset: u64, inout r#out: Slice[u8])
     eff [Ffi[LibC], Fail[VkError]] {
     in_range(b.size, offset, r#out.len());
     LibC::bcopy(b.ptr +% offset, inout r#out);
@@ -283,9 +314,17 @@ pub fn buffer_read(in b: GpuBuffer, offset: u64, inout r#out: Slice[u8])
 // that used it.
 pub fn buffer_destroy(in d: Device, sink b: GpuBuffer) eff [Ffi[IgnisVk]] {
     let GpuBuffer { buffer, memory, ptr, size } = b;
-    IgnisVk::vkUnmapMemory(d.device, memory);
-    IgnisVk::vkDestroyBuffer(d.device, buffer, 0);
-    IgnisVk::vkFreeMemory(d.device, memory, 0);
+    raw_buffer_destroy(in d, RawBuffer { buffer, memory, ptr, size });
+}
+
+// Unmaps and releases a raw buffer; a zero one is ignored.
+pub fn raw_buffer_destroy(in d: Device, b: RawBuffer) eff [Ffi[IgnisVk]] {
+    if b.memory == 0 {
+        return;
+    }
+    IgnisVk::vkUnmapMemory(d.device, b.memory);
+    IgnisVk::vkDestroyBuffer(d.device, b.buffer, 0);
+    IgnisVk::vkFreeMemory(d.device, b.memory, 0);
 }
 
 // The parameters of `texture_create`.
@@ -401,6 +440,12 @@ fn abandon_image(in d: Device, image: u64, memory: u64) eff [Ffi[IgnisVk]] {
 // `Kind::UnsupportedFormat`.
 pub fn texture_create(in d: Device, info: TextureInfo) -> GpuTexture
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    texture_create_with(in d, info, 0)
+}
+
+// As `texture_create`, with the image usages `extra` added.
+pub fn texture_create_with(in d: Device, info: TextureInfo, extra: u32) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let limit = if d.max_image_dimension_2d < MAX_TEXTURE_EXTENT {
         d.max_image_dimension_2d
     } else {
@@ -423,7 +468,7 @@ pub fn texture_create(in d: Device, info: TextureInfo) -> GpuTexture
     {
         return fail_with(Kind::InvalidDesc, Desc::ArrayLayers, wrapping_i64(info.array_layers));
     }
-    let usage = format_usage(in d, info.format);
+    let usage = format_usage(in d, info.format) | extra;
     let attachment = if is_color(info.format) {
         ImageUsage::ColorAttachment
     } else {
@@ -627,13 +672,35 @@ pub fn texture_set_layout(
 // Destroys the views, image and memory. The caller has waited for every
 // submission that used the texture.
 pub fn texture_destroy(in d: Device, sink t: GpuTexture) eff [Ffi[IgnisVk]] {
+    let raw = texture_into_raw(sink t);
+    raw_texture_destroy(in d, raw);
+}
+
+// The handles of a texture whose owner is a larger object, which tracks its
+// layouts and releases it with `raw_texture_destroy`.
+pub copy struct RawTexture {
+    pub image: u64,
+    pub view: u64,
+    pub sampled_view: u64,
+    pub memory: u64,
+}
+
+pub fn texture_into_raw(sink t: GpuTexture) -> RawTexture {
     let GpuTexture { image, view, sampled_view, memory, info, usage, layouts, exportable } = t;
-    if sampled_view != view {
-        IgnisVk::vkDestroyImageView(d.device, sampled_view, 0);
+    RawTexture { image, view, sampled_view, memory }
+}
+
+// Releases a raw texture; a zero one is ignored.
+pub fn raw_texture_destroy(in d: Device, t: RawTexture) eff [Ffi[IgnisVk]] {
+    if t.image == 0 {
+        return;
     }
-    IgnisVk::vkDestroyImageView(d.device, view, 0);
-    IgnisVk::vkDestroyImage(d.device, image, 0);
-    IgnisVk::vkFreeMemory(d.device, memory, 0);
+    if t.sampled_view != t.view {
+        IgnisVk::vkDestroyImageView(d.device, t.sampled_view, 0);
+    }
+    IgnisVk::vkDestroyImageView(d.device, t.view, 0);
+    IgnisVk::vkDestroyImage(d.device, t.image, 0);
+    IgnisVk::vkFreeMemory(d.device, t.memory, 0);
 }
 
 // Offsets inside the command allocator block.
@@ -705,10 +772,21 @@ pub fn pool_reset(in d: Device, pool: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
 // A primary command buffer of `pool`.
 pub fn command_buffer_allocate(in d: Device, pool: u64) -> u64
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    command_buffer_of(in d, pool, COMMAND_BUFFER_PRIMARY)
+}
+
+// A secondary command buffer of `pool`.
+pub fn command_buffer_allocate_secondary(in d: Device, pool: u64) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    command_buffer_of(in d, pool, COMMAND_BUFFER_SECONDARY)
+}
+
+fn command_buffer_of(in d: Device, pool: u64, level: u32) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(PoolBlock::Bytes);
     put32(inout s, PoolBlock::Allocate, St::CommandBufferAllocateInfo);
     put64(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandPool, pool);
-    put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::Level, COMMAND_BUFFER_PRIMARY);
+    put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::Level, level);
     put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandBufferCount, 1);
     flush(in s);
     let rc = IgnisVk::vkAllocateCommandBuffers(

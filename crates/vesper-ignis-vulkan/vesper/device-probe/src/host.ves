@@ -1,0 +1,96 @@
+// Host image copy: an RGBA8 pattern uploaded and read back without a buffer,
+// and the typed refusals. A device without the extension passes.
+
+use @vesper/ignis-vulkan-device::device::{Device, FLAG_HOST_IMAGE_COPY, has_flag};
+use @vesper/ignis-vulkan-device::error::{Desc, Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::host_copy::{download_rgba8, upload_rgba8};
+use @vesper/ignis-vulkan-device::objects::{texture_create, texture_destroy, texture_info_new};
+
+const WIDTH: u32 = 17;
+const HEIGHT: u32 = 9;
+const TEXEL_BYTES: u64 = 4;
+// An extent whose texel count no byte slice can hold.
+const HUGE_EXTENT: u32 = 4294967295;
+const PATTERN_STEP: u64 = 37;
+const PATTERN_PERIOD: u64 = 251;
+
+fn pattern(len: u64) -> ChunkSeq[u8] eff [Fail[ArithOverflow]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..len {
+        r#out.push(narrow_u8(narrow_u32((i * PATTERN_STEP) % PATTERN_PERIOD)));
+    }
+    r#out
+}
+
+// Whether uploading `bytes` bytes as a `width` by `height` texture is
+// `Desc::HostBytes`.
+fn refused(in d: Device, width: u32, height: u32, bytes: u64) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let pixels = pattern(bytes);
+    handle Fail[VkError] in {
+        let t = upload_rgba8(in d, width, height, in pixels.as_slice());
+        texture_destroy(in d, sink t);
+        false
+    } with {
+        return ok => ok,
+        raise(e, k) => e.kind == Kind::InvalidDesc && e.detail == Desc::HostBytes,
+    }
+}
+
+// Whether a texture without host transfer usage refuses the download.
+fn refused_download(in d: Device, len: u64) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut back = pattern(len);
+    let plain = texture_create(in d, texture_info_new(WIDTH, HEIGHT));
+    let status = download_rgba8(in d, in plain, inout back.as_slice_mut());
+    texture_destroy(in d, sink plain);
+    status.kind == Kind::InvalidDesc && status.detail == Desc::HostTexture
+}
+
+fn round_trip(in d: Device) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let len = widen_u64(WIDTH) * widen_u64(HEIGHT) * TEXEL_BYTES;
+    let pixels = pattern(len);
+    // Both buffers exist before the texture, so nothing raises while it is held.
+    let mut back: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    back.resize(len, 0);
+    let mut short: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    short.resize(len - TEXEL_BYTES, 0);
+    let t = upload_rgba8(in d, WIDTH, HEIGHT, in pixels.as_slice());
+    let read = download_rgba8(in d, in t, inout back.as_slice_mut());
+    let cut = download_rgba8(in d, in t, inout short.as_slice_mut());
+    texture_destroy(in d, sink t);
+    is_ok(read)
+        && back.as_slice().eq(in pixels.as_slice())
+        && cut.kind == Kind::InvalidDesc
+        && cut.detail == Desc::HostBytes
+}
+
+pub fn supports_host_copy(in d: Device) -> bool {
+    has_flag(in d, FLAG_HOST_IMAGE_COPY)
+}
+
+pub fn check_host_copy(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let sizes = refused(in d, HUGE_EXTENT, HUGE_EXTENT, TEXEL_BYTES)
+                    && refused(in d, WIDTH, HEIGHT, TEXEL_BYTES)
+                    && refused(in d, 0, HEIGHT, 0);
+                let len = widen_u64(WIDTH) * widen_u64(HEIGHT) * TEXEL_BYTES;
+                let trip = round_trip(in d);
+                let plain = refused_download(in d, len);
+                sizes && trip && plain
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
