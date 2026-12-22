@@ -1,0 +1,167 @@
+// Builds @vesper/nexus-wit-gen and runs it over the recorded worlds and over
+// input it refuses. The exit status is 0, or the number of the step that failed.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/process::{Output, ProcCommand, arg, command, output, success};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const WORLDS: Str = "/tests/executable/nexus-wit-main/data/worlds/";
+const REFUSALS: Str = "/tests/cli/nexus-wit-gen/data/refusals.golden";
+const BROKEN: Str = "/tests/cli/nexus-wit-gen/data/broken.wit";
+const TOOL: Str = "/packages/vesper-nexus-wit-gen";
+const EXECUTABLE: Str = "/nexus-wit-gen";
+const UNKNOWN_WORLD: Str = "nope";
+const EXIT_SETUP: u64 = 1;
+const EXIT_BUILD: u64 = 2;
+const EXIT_BINDINGS: u64 = 3;
+const EXIT_REFUSALS: u64 = 4;
+
+fn joined(in first: Str, in second: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in first);
+    text.push_str(in second);
+    text
+}
+
+// Runs `child`, and answers nothing when it could not run.
+fn ran(sink child: ProcCommand) -> Option[Output] eff [Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        Option::Some[Output](output(sink child))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn holds(in file: Str, in expected: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in file.as_bytes()).as_slice().eq(in expected)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Whether the tool's answer for `source` and `flag` is the file `expected`.
+// Without a source it reads its own plugin world.
+fn binds(in tool: Str, in source: Option[String], in flag: Option[String], in expected: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut child = command(in tool);
+    if let Option::Some(file) = source {
+        arg(inout child, in file.as_str());
+    }
+    if let Option::Some(word) = flag {
+        arg(inout child, in word.as_str());
+    }
+    match ran(sink child) {
+        Option::Some(made) => success(made.status) && holds(in expected, in made.stdout.as_slice()),
+        Option::None => false,
+    }
+}
+
+// The world's source file, or nothing for the one the tool holds itself.
+fn stored(in base: Str, builtin: bool) -> Option[String] {
+    if builtin {
+        return Option::None;
+    }
+    Option::Some(joined(in base, in ".wit"))
+}
+
+fn world(in tool: Str, in repo: Str, in name: Str, builtin: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let folder = joined(in repo, in WORLDS);
+    let base = joined(in folder.as_str(), in name);
+    let traits = joined(in base.as_str(), in ".ves");
+    let hosted = joined(in base.as_str(), in "_bindings.txt");
+    let none: Option[String] = Option::None;
+    binds(in tool, stored(in base.as_str(), builtin), none, in traits.as_str())
+        && binds(
+            in tool,
+            stored(in base.as_str(), builtin),
+            Option::Some(joined(in "--", in "rust")),
+            in hosted.as_str(),
+        )
+}
+
+// What the tool writes to standard error when it refuses, or nothing when it
+// did not refuse.
+fn refusal(in tool: Str, in source: Str, in selector: Option[String]) -> ChunkSeq[u8]
+    eff [Ffi[StdProcess]] {
+    let mut child = command(in tool);
+    arg(inout child, in source);
+    if let Option::Some(word) = selector {
+        arg(inout child, in word.as_str());
+    }
+    let mut said = ChunkSeq::new[u8]();
+    if let Option::Some(made) = ran(sink child) {
+        if success(made.status) == false {
+            said.extend(in made.stderr.as_slice());
+        }
+    }
+    said
+}
+
+fn check(in compiler: Str, in repo: Str, in scratch: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let package = joined(in repo, in TOOL);
+    let tool = joined(in scratch, in EXECUTABLE);
+    let mut build = command(in compiler);
+    arg(inout build, in "build");
+    arg(inout build, in package.as_str());
+    arg(inout build, in "-o");
+    arg(inout build, in tool.as_str());
+    match ran(sink build) {
+        Option::Some(built) => {
+            if success(built.status) == false {
+                return EXIT_BUILD;
+            }
+        },
+        Option::None => return EXIT_BUILD,
+    }
+    let plugin = world(in tool.as_str(), in repo, in "plugin", true);
+    let kv = world(in tool.as_str(), in repo, in "kv", false);
+    let handles = world(in tool.as_str(), in repo, in "handles", false);
+    if !(plugin && kv && handles) {
+        return EXIT_BINDINGS;
+    }
+    let folder = joined(in repo, in WORLDS);
+    let stored = joined(in folder.as_str(), in "kv.wit");
+    let broken = joined(in repo, in BROKEN);
+    let mut said = refusal(
+        in tool.as_str(),
+        in stored.as_str(),
+        Option::Some(joined(in "", in UNKNOWN_WORLD)),
+    );
+    let unselected: Option[String] = Option::None;
+    let second = refusal(in tool.as_str(), in broken.as_str(), unselected);
+    said.extend(in second.as_slice());
+    let expected = joined(in repo, in REFUSALS);
+    if !holds(in expected.as_str(), in said.as_slice()) {
+        return EXIT_REFUSALS;
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in "VESPER") {
+        Option::Some(found) => found,
+        Option::None => return EXIT_SETUP,
+    };
+    let repo = match var(in "VESPER_REPO") {
+        Option::Some(found) => found,
+        Option::None => return EXIT_SETUP,
+    };
+    let parent = match var(in "TMPDIR") {
+        Option::Some(found) => found,
+        Option::None => joined(in "/tmp", in ""),
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return EXIT_SETUP,
+    };
+    let location = path(in scratch);
+    let status = check(in compiler.as_str(), in repo.as_str(), in location.as_str());
+    match close(sink scratch) {
+        Result::Ok(_) => status,
+        Result::Err(_) => EXIT_SETUP,
+    }
+}

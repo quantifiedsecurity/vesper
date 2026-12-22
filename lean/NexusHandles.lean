@@ -36,9 +36,9 @@ namespace Vesper.NexusHandles
 
 def modelId : String := "vesper.nexus.wit-handles-model/1"
 def modelClaim : String :=
-  "model of the generational WIT handle table; not a proof about the Rust implementation"
+  "model of the generational WIT handle table; not a proof about the Vesper implementation"
 
-/-- `u32::MAX`, the Rust lend-count ceiling. -/
+/-- The lend-count ceiling, the largest `u32`. -/
 def borrowMax : Nat := 4294967295
 
 structure Slot where
@@ -56,8 +56,8 @@ structure Handle where
 
 structure Table where
   slots : List Slot
-  /-- Free slot indices; the head is the most recently freed (a stack, like
-  Rust's `Vec::pop`). -/
+  /-- Free slot indices; the head is the most recently freed, so the list is a
+  stack. -/
   free : List Nat
   cap : Nat
   maxGen : Nat

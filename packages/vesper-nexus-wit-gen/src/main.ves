@@ -1,0 +1,180 @@
+// `vesper-nexus-wit-gen [file.wit [world]] [--rust]`: prints the bindings
+// generated for a WIT world, the Vesper traits or with `--rust` the Rust host
+// bindings. Without a file it reads the plugin world that Nexus hosts.
+use @vesper/json-doc::json::{put, put_u64};
+use @vesper-std/fs::{IoError, error_text, read_path, write_stderr};
+use @vesper/nexus::{
+    COLLISION,
+    GeneratedWit,
+    MAX_BINARY,
+    PARSE,
+    TOO_LARGE,
+    UNSUPPORTED,
+    WORLD,
+    wit_bindings,
+    wit_bindings_for,
+    wit_diagnostic,
+    wit_diagnostic_for,
+};
+use @vesper/tool-kit::{
+    Arguments,
+    EXIT_FAILED,
+    EXIT_OK,
+    argument,
+    argument_count,
+    arguments,
+    print,
+    same,
+    starts_with_byte,
+};
+
+const RUST_OPTION: Str = "--rust";
+const OPTION_START: u8 = 45;
+// The status of a file that could not be read.
+const EXIT_UNREADABLE: u64 = 2;
+
+fn complain(in first: Slice[u8], in second: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in first);
+    line.extend(in second);
+    put(inout line, "\n");
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Says why `source` was refused with `status`.
+fn refused(in source: Slice[u8], in world: Str, explicit: bool, status: u64) eff [Ffi[StdFs]] {
+    if status == TOO_LARGE && source.len() > MAX_BINARY {
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout line, "WIT source is ");
+        put_u64(inout line, source.len());
+        put(inout line, " bytes (max ");
+        put_u64(inout line, MAX_BINARY);
+        put(inout line, ")");
+        complain(in line.as_slice(), in "".as_bytes());
+        return;
+    }
+    if status == PARSE || status == WORLD || status == UNSUPPORTED || status == COLLISION {
+        let diagnostic = if explicit {
+            wit_diagnostic_for(in source, in world)
+        } else {
+            wit_diagnostic(in source, in world)
+        };
+        if diagnostic.message.len() > 0 {
+            let prefix = if status == WORLD {
+                "WIT world selection: "
+            } else if status == PARSE {
+                "WIT parse error: "
+            } else {
+                ""
+            };
+            complain(in prefix.as_bytes(), in diagnostic.message.as_slice());
+            return;
+        }
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout line, "WIT generation failed with status ");
+    put_u64(inout line, status);
+    complain(in line.as_slice(), in "".as_bytes());
+}
+
+fn generated(in source: Slice[u8], in world: Str, explicit: bool) -> Result[GeneratedWit, u64] {
+    handle Fail[u64] in {
+        if explicit {
+            Result::Ok[GeneratedWit, u64](wit_bindings_for(in source, in world))
+        } else {
+            Result::Ok[GeneratedWit, u64](wit_bindings(in source, in world))
+        }
+    } with {
+        return v => v,
+        raise(status, _) => Result::Err[GeneratedWit, u64](status),
+    }
+}
+
+fn generate(in source: Slice[u8], in world: Str, explicit: bool, rust: bool) -> u64
+    eff [Ffi[StdFs]] {
+    match generated(in source, in world, explicit) {
+        Result::Ok(made) => {
+            let written = if rust {
+                print(in made.rust.as_slice())
+            } else {
+                print(in made.vesper.as_slice())
+            };
+            if written {
+                EXIT_OK
+            } else {
+                complain(in "writing bindings failed".as_bytes(), in "".as_bytes());
+                EXIT_FAILED
+            }
+        },
+        Result::Err(status) => {
+            refused(in source, in world, explicit, status);
+            EXIT_FAILED
+        },
+    }
+}
+
+fn contents(in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let (bytes, failed) = handle Fail[IoError] in {
+        (read_path(in path), false)
+    } with {
+        return v => v,
+        raise(error, _) => (error_text(error), true),
+    };
+    if failed {
+        return Result::Err(bytes);
+    }
+    Result::Ok(bytes)
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let mut rust = false;
+    let mut path = ChunkSeq::new[u8]();
+    let mut world = ChunkSeq::new[u8]();
+    let mut positional: u64 = 0;
+    for i in 0..argument_count(in args) {
+        let word = argument(in args, i);
+        // Other options are ignored.
+        if starts_with_byte(in word.as_slice(), OPTION_START) {
+            rust = rust || same(in word.as_slice(), in RUST_OPTION.as_bytes());
+        } else {
+            if positional == 0 {
+                path = word;
+            } else if positional == 1 {
+                world = word;
+            }
+            positional = positional +% 1;
+        }
+    }
+    let selector = match String::from_utf8(in world.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => {
+            complain(in "the world selector is not UTF-8".as_bytes(), in "".as_bytes());
+            return EXIT_FAILED;
+        },
+    };
+    let explicit = positional > 1;
+    if positional == 0 {
+        let builtin: Str = include_str("data/plugin.wit");
+        return generate(in builtin.as_bytes(), in selector, explicit, rust);
+    }
+    match contents(in path.as_slice()) {
+        Result::Ok(source) => generate(in source.as_slice(), in selector, explicit, rust),
+        Result::Err(message) => {
+            let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            prefix.extend(in path.as_slice());
+            put(inout prefix, ": ");
+            complain(in prefix.as_slice(), in message.as_slice());
+            EXIT_UNREADABLE
+        },
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    run(in args)
+}

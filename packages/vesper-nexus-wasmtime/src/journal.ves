@@ -1,0 +1,96 @@
+// Records a batch's SimPulse schedule and replays it. The journal is the one
+// the interpreted host writes, so a batch recorded on either host replays on
+// the other.
+use @vesper/nexus::{
+    BOUNDS,
+    BatchJournal,
+    CONFIG,
+    JournalInspection,
+    JournalRun,
+    JournalStep,
+    PluginEvent,
+    journal_admit,
+    journal_choose,
+    journal_dispatched,
+    journal_full,
+    journal_recording,
+    journal_replaying,
+    journal_report,
+    journal_settle,
+    journal_slices,
+    journal_text,
+};
+use self::{NexusHost, job_tenant, nexus_cancel, nexus_dispatch, nexus_progress};
+
+// Dispatches the whole admitted batch in the order `j` chooses. A trace too
+// short for the batch cancels what is left of it.
+fn drive(
+    inout h: NexusHost,
+    inout j: BatchJournal,
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> JournalInspection eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let admitted = nexus_progress(in h);
+    if admitted.epoch != 0 || admitted.remaining != admitted.admitted {
+        return Fail::raise(CONFIG);
+    }
+    for i in 0..admitted.admitted {
+        journal_admit(inout j, i, job_tenant(inout h, i), inout steps);
+    }
+    loop {
+        let choice = journal_choose(inout j, inout steps);
+        let progress = nexus_progress(in h);
+        if progress.remaining == 0 {
+            break;
+        }
+        if journal_slices(in j) >= trace.len() {
+            let _ = nexus_cancel(inout h);
+            return Fail::raise(BOUNDS);
+        }
+        let owner = job_tenant(inout h, choice.job);
+        journal_dispatched(inout j, choice, owner, inout steps);
+        let event = nexus_dispatch(inout h, choice.job);
+        trace.try_set(journal_slices(in j), event);
+        journal_settle(inout j, choice, owner, event, inout steps);
+        if journal_full(in j) {
+            let _ = nexus_cancel(inout h);
+            return Fail::raise(BOUNDS);
+        }
+    }
+    journal_report(in j)
+}
+
+// Runs the admitted batch in an order seeded by `seed`, and answers the journal
+// of that order.
+pub fn nexus_record_journal(
+    inout h: NexusHost,
+    seed: u64,
+    inout trace: Slice[PluginEvent],
+) -> ChunkSeq[u8] eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut j = journal_recording(seed);
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let _ = drive(inout h, inout j, inout trace, inout steps.as_slice_mut());
+    journal_text(sink j)
+}
+
+// Runs the admitted batch in the order `source` recorded.
+pub fn nexus_play_journal(
+    inout h: NexusHost,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+) -> JournalRun eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let result = nexus_inspect_replay(inout h, in source, inout trace, inout steps.as_slice_mut());
+    JournalRun { count: result.count, faults: result.faults, unconsumed: result.unconsumed }
+}
+
+// `nexus_play_journal`, also reporting each transition into `steps`.
+pub fn nexus_inspect_replay(
+    inout h: NexusHost,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> JournalInspection eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut j = journal_replaying(in source);
+    drive(inout h, inout j, inout trace, inout steps)
+}

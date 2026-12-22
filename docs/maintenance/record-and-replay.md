@@ -589,8 +589,9 @@ The recorders are patches to the tag, not part of main:
   in `crates/vesper-cli-tests`.
 - `tools/goldens/rust-nexus-recorder.patch` applies on top of
   `rust-recorder.patch`, applied without `vesper-port-harness/src/lib.rs`,
-  to a checkout of main. It records `vesper-nexus`, whose calls take slices of
-  `repr::` mirrors and run on host and job handles.
+  to a checkout of commit `3065a801`, which holds the `vesper-nexus` crate. It
+  records that crate, whose calls take slices of `repr::` mirrors and run on
+  host and job handles.
 
 To record a library at the tag:
 

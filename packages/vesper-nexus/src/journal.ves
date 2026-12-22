@@ -1,0 +1,613 @@
+// Nexus emits spawns, dispatches, yields and finishes. Replay accepts every
+// SimPulse Journal v1 event so the simulator can report precise mismatches.
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_new,
+    kernel_replay,
+    kernel_spawn,
+    kernel_next_task,
+    kernel_yield_task,
+    kernel_finish,
+    kernel_unconsumed,
+    kernel_mismatch,
+    kernel_is_complete,
+};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    NULL,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    i64_value,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use self::{JournalInspection, JournalRun, JournalStep, PluginEvent};
+use self::batch::{Queue, cancel, step};
+use self::binary::{BAD_VERSION, BOUNDS, CONFIG, INVALID, INVALID_JOURNAL, MAX_BINARY, PREEMPTED};
+use self::instances::Runtime;
+use self::schedule::MAX_JOBS;
+
+const VERSION: u64 = 1;
+const FIRST_TASK: u64 = 1;
+const HEADER_FIELDS: u64 = 3;
+const TASK_FIELDS: u64 = 2;
+const THREE_FIELDS: u64 = 3;
+const IO_COMPLETED_FIELDS: u64 = 4;
+const SCHEDULED_ITEMS: u64 = 2;
+const MIN_ERROR_CODE: i64 = -2147483648;
+const MAX_ERROR_CODE: i64 = 2147483647;
+const J_VERSION_MAX: u64 = 4294967295;
+// EvKind wire values exported by the SimPulse kernel.
+const SPAWN: u64 = 0;
+const DISPATCH: u64 = 1;
+const YIELD: u64 = 2;
+const SLEEP: u64 = 3;
+const SUBMIT_IO: u64 = 4;
+const CLOCK_ADVANCE: u64 = 5;
+const TIMER_ELAPSED: u64 = 6;
+const IO_COMPLETED: u64 = 7;
+const CANCEL_REQUESTED: u64 = 8;
+const FINISH: u64 = 9;
+// The kernel encodes scheduled operations and results as words.
+const SCHEDULED: u64 = 1;
+const SUCCESS: u64 = 0;
+const IO_ERROR: u64 = 1;
+const CANCELLED: u64 = 2;
+// Code::ReplayMismatch from the SimPulse kernel.
+const MISMATCH: u64 = 10;
+const VERSION_KEY: Str = "version";
+const SEED_KEY: Str = "seed";
+const EVENTS_KEY: Str = "events";
+const TASK_KEY: Str = "task";
+const AT_KEY: Str = "at_ns";
+const ROUND_KEY: Str = "round";
+const SPAWN_KEY: Str = "Spawn";
+const DISPATCH_KEY: Str = "Dispatch";
+const YIELD_KEY: Str = "Yield";
+const FINISH_KEY: Str = "Finish";
+const SLEEP_KEY: Str = "Sleep";
+const SUBMIT_IO_KEY: Str = "SubmitIo";
+const CLOCK_ADVANCE_KEY: Str = "ClockAdvance";
+const TIMER_ELAPSED_KEY: Str = "TimerElapsed";
+const IO_COMPLETED_KEY: Str = "IoCompleted";
+const CANCEL_REQUESTED_KEY: Str = "CancelRequested";
+const COMPLETION_KEY: Str = "completion";
+const DEADLINE_KEY: Str = "deadline_ns";
+const FROM_KEY: Str = "from_ns";
+const TO_KEY: Str = "to_ns";
+const SCHEDULED_KEY: Str = "scheduled";
+const RESULT_KEY: Str = "result";
+const SUCCESS_KEY: Str = "Success";
+const ERROR_KEY: Str = "Error";
+const CANCELLED_KEY: Str = "Cancelled";
+const BYTES_KEY: Str = "bytes";
+const CODE_KEY: Str = "code";
+
+fn member(inout dst: ChunkSeq[u8], in key: Str, value: u64) {
+    put(inout dst, in "\"");
+    put(inout dst, in key);
+    put(inout dst, in "\":");
+    put_u64(inout dst, value);
+}
+
+fn header(seed: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    put(inout dst, in "{");
+    member(inout dst, in VERSION_KEY, VERSION);
+    put(inout dst, in ",");
+    member(inout dst, in SEED_KEY, seed);
+    put(inout dst, in ",\"");
+    put(inout dst, in EVENTS_KEY);
+    put(inout dst, in "\":[");
+    dst
+}
+
+fn write_event(in k: Kernel, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+    let e = match k.r#out.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Fail::raise(INVALID)
+    };
+    if e.kind != SPAWN || e.task != FIRST_TASK {
+        put(inout dst, in ",");
+    }
+    put(inout dst, in "{\"");
+    if e.kind == SPAWN {
+        put(inout dst, in SPAWN_KEY);
+    } else if e.kind == DISPATCH {
+        put(inout dst, in DISPATCH_KEY);
+    } else if e.kind == YIELD {
+        put(inout dst, in YIELD_KEY);
+    } else if e.kind == FINISH {
+        put(inout dst, in FINISH_KEY);
+    } else {
+        Fail::raise(INVALID);
+    }
+    put(inout dst, in "\":{");
+    member(inout dst, in TASK_KEY, e.task);
+    put(inout dst, in ",");
+    member(inout dst, in AT_KEY, e.a);
+    if e.kind == DISPATCH {
+        put(inout dst, in ",");
+        member(inout dst, in ROUND_KEY, e.b);
+    }
+    put(inout dst, in "}}");
+}
+
+fn number(in d: Doc, parent: u64, in key: Str) -> u64 eff [Fail[u64]] {
+    match u64_value(in d, unique_field(in d, parent, in key)) {
+        Option::Some(n) => n,
+        Option::None => Fail::raise(INVALID_JOURNAL)
+    }
+}
+
+fn event_type(in d: Doc, id: u64, in key: Str) -> bool {
+    str_is(in d, id, in key.as_bytes())
+}
+
+fn read_result(in d: Doc, id: u64, inout e.{rk, rv}: Ev) eff [Fail[u64]] {
+    if event_type(in d, id, in CANCELLED_KEY) {
+        e.rk = CANCELLED;
+        return;
+    }
+    if entries(in d, id) != 1 {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let tag = entry_key(in d, id, 0);
+    let body = entry_value(in d, id, 0);
+    if event_type(in d, tag, in CANCELLED_KEY) && kind(in d, body) == NULL {
+        e.rk = CANCELLED;
+    } else if entries(in d, body) != 1 {
+        Fail::raise(INVALID_JOURNAL);
+    } else if event_type(in d, tag, in SUCCESS_KEY) {
+        e.rk = SUCCESS;
+        e.rv = number(in d, body, in BYTES_KEY);
+    } else if event_type(in d, tag, in ERROR_KEY) {
+        let code = match i64_value(in d, unique_field(in d, body, in CODE_KEY)) {
+            Option::Some(n) => n,
+            Option::None => return Fail::raise(INVALID_JOURNAL)
+        };
+        if code < MIN_ERROR_CODE || code > MAX_ERROR_CODE {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        e.rk = IO_ERROR;
+        e.rv = wrapping_u64(code);
+    } else {
+        Fail::raise(INVALID_JOURNAL);
+    }
+}
+
+fn read_event(in d: Doc, id: u64) -> Ev eff [Fail[u64]] {
+    if entries(in d, id) != 1 {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let tag = entry_key(in d, id, 0);
+    let body = entry_value(in d, id, 0);
+    let event = if event_type(in d, tag, in SPAWN_KEY) {
+        SPAWN
+    } else if event_type(in d, tag, in DISPATCH_KEY) {
+        DISPATCH
+    } else if event_type(in d, tag, in FINISH_KEY) {
+        FINISH
+    } else if event_type(in d, tag, in YIELD_KEY) {
+        YIELD
+    } else if event_type(in d, tag, in SLEEP_KEY) {
+        SLEEP
+    } else if event_type(in d, tag, in SUBMIT_IO_KEY) {
+        SUBMIT_IO
+    } else if event_type(in d, tag, in CLOCK_ADVANCE_KEY) {
+        CLOCK_ADVANCE
+    } else if event_type(in d, tag, in TIMER_ELAPSED_KEY) {
+        TIMER_ELAPSED
+    } else if event_type(in d, tag, in IO_COMPLETED_KEY) {
+        IO_COMPLETED
+    } else if event_type(in d, tag, in CANCEL_REQUESTED_KEY) {
+        CANCEL_REQUESTED
+    } else {
+        return Fail::raise(INVALID_JOURNAL);
+    };
+    let mut e = Ev { kind: event, task: 0, completion: 0, a: 0, b: 0, rk: 0, rv: 0 };
+    let n = entries(in d, body);
+    if event == CLOCK_ADVANCE {
+        if n != TASK_FIELDS {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        e.a = number(in d, body, in FROM_KEY);
+        e.b = number(in d, body, in TO_KEY);
+        return e;
+    }
+    e.task = number(in d, body, in TASK_KEY);
+    if event == SLEEP || event == SUBMIT_IO || event == TIMER_ELAPSED || event == IO_COMPLETED {
+        e.completion = number(in d, body, in COMPLETION_KEY);
+    }
+    if event == SUBMIT_IO {
+        // serde accepts either omission or explicit null for this Option.
+        if n == TASK_FIELDS {
+            return e;
+        }
+        let scheduled = unique_field(in d, body, in SCHEDULED_KEY);
+        if n != THREE_FIELDS || scheduled == NONE {
+            return Fail::raise(INVALID_JOURNAL);
+        }
+        if kind(in d, scheduled) != NULL {
+            if items(in d, scheduled) != SCHEDULED_ITEMS {
+                return Fail::raise(INVALID_JOURNAL);
+            }
+            e.a = match u64_value(in d, item(in d, scheduled, 0)) {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(INVALID_JOURNAL)
+            };
+            e.b = SCHEDULED;
+            read_result(in d, item(in d, scheduled, 1), inout e);
+        }
+        return e;
+    }
+    let required = if event == DISPATCH || event == SLEEP || event == TIMER_ELAPSED {
+        THREE_FIELDS
+    } else if event == IO_COMPLETED {
+        IO_COMPLETED_FIELDS
+    } else {
+        TASK_FIELDS
+    };
+    if n != required {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    e.a = if event == SLEEP {
+        number(in d, body, in DEADLINE_KEY)
+    } else {
+        number(in d, body, in AT_KEY)
+    };
+    if event == DISPATCH {
+        e.b = number(in d, body, in ROUND_KEY);
+    } else if event == IO_COMPLETED {
+        read_result(in d, unique_field(in d, body, in RESULT_KEY), inout e);
+    }
+    e
+}
+
+fn read(in source: Slice[u8]) -> Kernel eff [Fail[u64]] {
+    if source.len() > MAX_BINARY {
+        return Fail::raise(BOUNDS);
+    }
+    let d = parse(in source);
+    if failed(in d) {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let id = root(in d);
+    if entries(in d, id) != HEADER_FIELDS {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let version = number(in d, id, in VERSION_KEY);
+    if version > J_VERSION_MAX {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    if version != VERSION {
+        return Fail::raise(BAD_VERSION);
+    }
+    let seed = number(in d, id, in SEED_KEY);
+    let sequence = unique_field(in d, id, in EVENTS_KEY);
+    if kind(in d, sequence) != ARRAY {
+        return Fail::raise(INVALID_JOURNAL);
+    }
+    let n = items(in d, sequence);
+    let mut events = ChunkSeq::with_capacity[Ev](n);
+    for i in 0..n {
+        events.push(read_event(in d, item(in d, sequence, i)));
+    }
+    kernel_replay(seed, in events.as_slice())
+}
+
+fn tenant(in q: Queue, job: u64) -> u64 {
+    match q.work.try_get(job) {
+        Option::Some(v) => v.guest.tenant,
+        Option::None => 0,
+    }
+}
+
+// The kernel cursor advances only on success. Capture rejected operations
+// immediately, before another transition can replace the mismatch.
+fn observe(
+    in k: Kernel,
+    inout steps: Slice[JournalStep],
+    at: u64,
+    kind: u64,
+    code: u64,
+    task: u64,
+    job: u64,
+    owner: u64,
+) {
+    if at >= steps.len() {
+        return;
+    }
+    let index = if code == 0 { k.cursor -% 1 } else { k.cursor };
+    let mut step = JournalStep {
+        kind,
+        code,
+        job,
+        tenant: owner,
+        task,
+        round: 0,
+        index,
+        expected: false,
+        expected_kind: 0,
+        expected_task: 0,
+        expected_at_ns: 0,
+        expected_round: 0,
+        expected_completion: 0,
+        expected_result_kind: 0,
+        expected_result_value: 0,
+    };
+    if code == MISMATCH {
+        let actual = kernel_mismatch(in k);
+        step.task = actual.task;
+        step.round = actual.b;
+        if let Option::Some(event) = k.expected.try_get(index) {
+            step.expected = true;
+            step.expected_kind = event.kind;
+            step.expected_task = event.task;
+            step.expected_at_ns = event.a;
+            step.expected_round = event.b;
+            step.expected_completion = event.completion;
+            step.expected_result_kind = event.rk;
+            step.expected_result_value = event.rv;
+        }
+    } else if code == 0 && kind == DISPATCH {
+        if let Option::Some(event) = k.expected.try_get(index) {
+            step.round = event.b;
+        }
+    }
+    steps.try_set(at, step);
+}
+
+// The SimPulse side of one recorded or replayed batch, which the host that
+// runs it drives: admit every job, then until none remain choose a task, note
+// its dispatch, give its job one slice and settle it. A failed transition
+// leaves SimPulse's replay cursor unchanged, so the host still drains every
+// guest, using its usual fallback on each iteration where the simulator cannot
+// dispatch a runnable task.
+pub struct BatchJournal {
+    kernel: Kernel,
+    recording: bool,
+    text: ChunkSeq[u8],
+    // The job each spawned task carries, in task order.
+    tasks: ChunkSeq[u64],
+    faults: u64,
+    steps: u64,
+    slices: u64,
+}
+
+// The task SimPulse chose for the next slice. `job` is `MAX_JOBS`, which no
+// batch holds, when `picked` is false.
+pub copy struct JournalChoice {
+    pub picked: bool,
+    pub task: u64,
+    pub job: u64,
+}
+
+pub fn journal_recording(seed: u64) -> BatchJournal {
+    BatchJournal {
+        kernel: kernel_new(seed),
+        recording: true,
+        text: header(seed),
+        tasks: ChunkSeq::new[u64](),
+        faults: 0,
+        steps: 0,
+        slices: 0,
+    }
+}
+
+pub fn journal_replaying(in source: Slice[u8]) -> BatchJournal eff [Fail[u64]] {
+    BatchJournal {
+        kernel: read(in source),
+        recording: false,
+        text: ChunkSeq::new[u8](),
+        tasks: ChunkSeq::new[u64](),
+        faults: 0,
+        steps: 0,
+        slices: 0,
+    }
+}
+
+// Spawns the task of job `job`, which the host admits in job order.
+pub fn journal_admit(
+    inout j.{kernel, recording, text, tasks, faults, steps}: BatchJournal,
+    job: u64,
+    owner: u64,
+    inout log: Slice[JournalStep],
+) eff [Fail[u64]] {
+    let created = kernel_spawn(inout j.kernel);
+    observe(in j.kernel, inout log, j.steps, SPAWN, created.code, created.value, job, owner);
+    j.steps = j.steps +% 1;
+    if created.code != 0 {
+        j.faults = j.faults +% 1;
+    } else {
+        j.tasks.push(job);
+        if j.recording {
+            write_event(in j.kernel, inout j.text);
+        }
+    }
+}
+
+pub fn journal_choose(
+    inout j.{kernel, tasks, faults, steps}: BatchJournal,
+    inout log: Slice[JournalStep],
+) -> JournalChoice {
+    let next = kernel_next_task(inout j.kernel);
+    if next.code != 0 {
+        observe(in j.kernel, inout log, j.steps, DISPATCH, next.code, next.task, MAX_JOBS, 0);
+        j.steps = j.steps +% 1;
+        j.faults = j.faults +% 1;
+    }
+    let picked = next.code == 0 && next.task >= FIRST_TASK;
+    let job = if picked {
+        j.tasks.try_get(next.task -% FIRST_TASK).unwrap_or(MAX_JOBS)
+    } else {
+        MAX_JOBS
+    };
+    JournalChoice { picked, task: next.task, job }
+}
+
+// Records the dispatch of a chosen task, before its job runs.
+pub fn journal_dispatched(
+    inout j.{kernel, recording, text, steps}: BatchJournal,
+    choice: JournalChoice,
+    owner: u64,
+    inout log: Slice[JournalStep],
+) eff [Fail[u64]] {
+    if choice.picked {
+        observe(in j.kernel, inout log, j.steps, DISPATCH, 0, choice.task, choice.job, owner);
+        j.steps = j.steps +% 1;
+        if j.recording {
+            write_event(in j.kernel, inout j.text);
+        }
+    }
+}
+
+// Takes what the slice after `choice` answered: a preempted job stays ready,
+// and any other leaves the run queue.
+pub fn journal_settle(
+    inout j.{kernel, recording, text, faults, steps, slices}: BatchJournal,
+    choice: JournalChoice,
+    owner: u64,
+    event: PluginEvent,
+    inout log: Slice[JournalStep],
+) eff [Fail[u64]] {
+    j.slices = j.slices +% 1;
+    if !choice.picked {
+        return;
+    }
+    let preempted = event.job == choice.job && event.status == PREEMPTED;
+    let settled = if preempted {
+        kernel_yield_task(inout j.kernel, choice.task, true)
+    } else {
+        kernel_finish(inout j.kernel, choice.task, true)
+    };
+    let kind = if preempted { YIELD } else { FINISH };
+    observe(in j.kernel, inout log, j.steps, kind, settled.code, choice.task, choice.job, owner);
+    j.steps = j.steps +% 1;
+    if settled.code != 0 {
+        j.faults = j.faults +% 1;
+    } else if j.recording {
+        write_event(in j.kernel, inout j.text);
+    }
+}
+
+// The slices settled so far, which is also the next free place in the trace.
+pub fn journal_slices(in j: BatchJournal) -> u64 {
+    j.slices
+}
+
+// Whether the recorded text has passed the longest journal a replay reads.
+pub fn journal_full(in j: BatchJournal) -> bool {
+    j.text.len() > MAX_BINARY
+}
+
+pub fn journal_report(in j: BatchJournal) -> JournalInspection {
+    JournalInspection {
+        count: j.slices,
+        faults: j.faults,
+        unconsumed: kernel_unconsumed(in j.kernel),
+        steps: j.steps,
+        complete: kernel_is_complete(in j.kernel),
+    }
+}
+
+// Ends a recording and answers its text.
+pub fn journal_text(sink j: BatchJournal) -> ChunkSeq[u8] eff [Fail[u64]] {
+    if j.faults != 0 {
+        return Fail::raise(INVALID);
+    }
+    let mut dst = j.text;
+    put(inout dst, in "]}");
+    if dst.len() > MAX_BINARY {
+        return Fail::raise(BOUNDS);
+    }
+    dst
+}
+
+fn run(
+    inout h: Runtime,
+    inout q: Queue,
+    inout j: BatchJournal,
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> JournalInspection eff [Fail[u64]] {
+    if q.progress.epoch != 0 || q.progress.remaining != q.progress.admitted {
+        return Fail::raise(CONFIG);
+    }
+    for i in 0..q.progress.admitted {
+        journal_admit(inout j, i, tenant(in q, i), inout steps);
+    }
+    loop {
+        let choice = journal_choose(inout j, inout steps);
+        if q.progress.remaining == 0 {
+            break;
+        }
+        if journal_slices(in j) >= trace.len() {
+            let _ = cancel(inout h, inout q);
+            return Fail::raise(BOUNDS);
+        }
+        let owner = tenant(in q, choice.job);
+        journal_dispatched(inout j, choice, owner, inout steps);
+        let event = step(inout h, inout q, choice.job);
+        trace.try_set(journal_slices(in j), event);
+        journal_settle(inout j, choice, owner, event, inout steps);
+        if journal_full(in j) {
+            let _ = cancel(inout h, inout q);
+            return Fail::raise(BOUNDS);
+        }
+    }
+    journal_report(in j)
+}
+
+pub fn record(
+    inout h: Runtime,
+    inout q: Queue,
+    seed: u64,
+    inout trace: Slice[PluginEvent],
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut j = journal_recording(seed);
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let _ = run(inout h, inout q, inout j, inout trace, inout steps.as_slice_mut());
+    journal_text(sink j)
+}
+
+pub fn playback(
+    inout h: Runtime,
+    inout q: Queue,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+) -> JournalRun eff [Fail[u64]] {
+    let mut steps = ChunkSeq::new[JournalStep]();
+    let result = inspect_replay(
+        inout h,
+        inout q,
+        in source,
+        inout trace,
+        inout steps.as_slice_mut(),
+    );
+    JournalRun { count: result.count, faults: result.faults, unconsumed: result.unconsumed }
+}
+
+pub fn inspect_replay(
+    inout h: Runtime,
+    inout q: Queue,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> JournalInspection eff [Fail[u64]] {
+    let mut j = journal_replaying(in source);
+    run(inout h, inout q, inout j, inout trace, inout steps)
+}

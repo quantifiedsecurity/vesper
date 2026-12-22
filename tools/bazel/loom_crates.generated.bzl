@@ -777,16 +777,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-nexus": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-json-doc:package",
-                "//packages/vesper-simpulse:package",
-            ],
-        ),
-    ],
     "crates/vesper-port-build": [
         struct(
             name = "app_package",
