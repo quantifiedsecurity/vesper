@@ -59,14 +59,19 @@ use @vesper/flux-client::{
     client_refresh,
     client_retry,
     client_wait_leaders,
+    group_abandon,
+    group_adopt,
     group_commit,
     group_heartbeat,
     group_heartbeat_ack,
     group_join,
+    group_join_reply,
     group_joined,
     group_leave,
     group_new,
     group_poll,
+    group_sync,
+    group_sync_reply,
     group_synced,
     producer_ack,
     producer_active,
@@ -2358,4 +2363,140 @@ pub fn cluster_set_timeout(inout cluster: Cluster, inout routes: Client, node: i
     if let Option::Some(link) = cluster.links.try_get_mut(at) {
         channel_set_timeout(inout link.channel, timeout_ms);
     }
+}
+
+// The group protocol over the pool: one request to the coordinator at `node`
+// per call. The caller finds the coordinator and retries.
+
+// JoinGroup once. True asks for another call: the broker wants the member to
+// join with the id it just gave, or it forgot the member.
+pub fn cluster_group_join(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    node: i64,
+) -> bool
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
+        let reply = cluster_request(inout cluster, node, in frame.as_slice());
+        group_join_reply(inout member, in reply.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// SyncGroup for the generation the join offered. The assignment is staged
+// until `membership_adopt`.
+pub fn cluster_group_sync(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    node: i64,
+)
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let frame = group_sync(inout member, corr, in cluster.client_id.as_slice());
+        let reply = cluster_request(inout cluster, node, in frame.as_slice());
+        group_sync_reply(inout member, in reply.as_slice());
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn cluster_group_heartbeat(
+    inout cluster: Cluster,
+    inout routes: Client,
+    inout member: Member,
+    node: i64,
+)
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let frame = group_heartbeat(in member, corr, in cluster.client_id.as_slice());
+        let reply = cluster_request(inout cluster, node, in frame.as_slice());
+        group_heartbeat_ack(inout member, in reply.as_slice());
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn cluster_group_leave(
+    inout cluster: Cluster,
+    inout routes: Client,
+    in member: Member,
+    node: i64,
+)
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[FluxMemory],
+        Fail[ChannelError]
+    ] {
+    let corr = cluster_next_id(inout cluster, inout routes, node);
+    handle Fail[KwErr] in {
+        let frame = group_leave(in member, corr, in cluster.client_id.as_slice());
+        let reply = cluster_request(inout cluster, node, in frame.as_slice());
+        resp_code(in reply.as_slice());
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// Take up the assignment `cluster_group_sync` staged.
+pub fn membership_adopt(
+    inout m.{
+        accepted,
+        generation,
+        joins,
+        lost,
+        member,
+        owned,
+        pending,
+        pending_generation,
+        rebalance,
+        staged,
+        syncing,
+        synced
+    }: Member,
+) eff [Fail[KwErr]] {
+    group_adopt(inout m);
+}
+
+// Drop a join that failed; the member keeps its id and generation.
+pub fn membership_abandon(inout m.{accepted, joining, pending, syncing, synced}: Member) {
+    group_abandon(inout m);
 }

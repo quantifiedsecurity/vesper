@@ -1,6 +1,7 @@
 //! The runtime over the kernel's drivers. The exit status is 0 when every
 //! driver the host compiles passes.
 use @vesper/pulse::{DriverKind, Preference, driver_kind_compiled};
+use @vesper-test/pulse-native-files::{close_file, data_file, null_file, pipe_holding};
 use @vesper/fiber-abi::{
     RESUME_VALUE,
     entry_park,
@@ -40,18 +41,13 @@ const PARKING_EFFECT: u32 = 7;
 /// Added to a failed check's number for each driver kind tried before.
 const KIND_STRIDE: u64 = 100;
 const NO_DRIVER: u64 = 98;
-const O_RDONLY: i32 = 0;
 const ENTRIES: u32 = 8;
 const BUDGET: u64 = 64;
 const TICKS: u64 = 4;
 
-const NULL_PATH: Str = "/dev/null";
 const PIPED: Str = "abc";
-/// The regular file the test writes and reads back.
-const DATA_PATH: Str = "/tmp/vesper-pulse-native-kernel.dat";
+/// What the regular file holds.
 const DATA: Str = "vesper kernel";
-/// Read and write for its owner.
-const DATA_MODE: i32 = 384;
 
 /// A fiber that reads once into its frame and completes with the count.
 fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
@@ -74,17 +70,6 @@ fn reader(inout rt: NativeRuntime) -> u64 {
     let fiber = fiber_create(inout rt.fibers, address, 0, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
     fiber
-}
-
-fn open_path(in path: Str) -> u64 {
-    match KernelHost::open(in path.as_bytes(), O_RDONLY, 0) {
-        Result::Ok((fd, _errno)) => if fd < 0 {
-            0
-        } else {
-            widen_u64(wrapping_u32(fd))
-        },
-        Result::Err(_) => 0,
-    }
 }
 
 /// Drain the one task spawned on `file` and check the result and the first two
@@ -180,14 +165,7 @@ fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
         }
     };
     let data = DATA.as_bytes();
-    let made = match KernelHost::creat(in DATA_PATH.as_bytes(), DATA_MODE) {
-        Result::Ok((fd, _errno)) => fd,
-        Result::Err(_) => -1,
-    };
-    let _ = KernelHost::write(made, in data);
-    let _ = KernelHost::close(made);
-    let file = open_path(in DATA_PATH);
-    let _ = KernelHost::unlink(in DATA_PATH.as_bytes());
+    let file = data_file(in data);
     if !read_once(
         inout rt,
         inout driver,
@@ -200,20 +178,12 @@ fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
         return 2;
     }
     // The null device reads as end of file.
-    let null = open_path(in NULL_PATH);
+    let null = null_file();
     if !read_once(inout rt, inout driver, null, 1, 0, 0, 0) {
         return 3;
     }
-    let mut ends = ChunkSeq::new[u64]();
-    ends.push(0);
-    if KernelHost::pipe(inout ends.as_slice_mut()) != 0 {
-        return 4;
-    }
-    let pair = ends.try_get(0).unwrap_or(0);
-    let out_end = wrapping_i32(wrapping_u32(pair));
-    let in_end = wrapping_i32(wrapping_u32(pair >> 32));
-    let piped = widen_u64(wrapping_u32(out_end));
-    let _ = KernelHost::write(in_end, in PIPED.as_bytes());
+    let ends = pipe_holding(in PIPED.as_bytes());
+    let piped = ends.read;
     let bytes = PIPED.as_bytes();
     if !read_once(
         inout rt,
@@ -228,8 +198,10 @@ fn checks(kind: DriverKind) -> u64 eff [Fail[RuntimeError]] {
     }
     let failed = cancel_read(inout rt, inout driver, piped);
     runtime_close(sink rt);
-    let _ = KernelHost::close(in_end);
-    let _ = KernelHost::close(out_end);
+    close_file(ends.write);
+    close_file(ends.read);
+    close_file(null);
+    close_file(file);
     if failed != 0 {
         return failed;
     }
@@ -246,6 +218,7 @@ fn every_kind() -> u64 eff [Fail[RuntimeError]] {
     kinds.push(DriverKind::IoUring);
     kinds.push(DriverKind::Epoll);
     kinds.push(DriverKind::Kqueue);
+    kinds.push(DriverKind::Iocp);
     let mut checked = 0u64;
     for i in 0..kinds.len() {
         let kind = kinds.try_get(i).unwrap_or(DriverKind::Iocp);

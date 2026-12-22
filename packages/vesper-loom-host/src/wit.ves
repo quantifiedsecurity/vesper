@@ -1,0 +1,325 @@
+// The values the two interfaces share: how they are written for a guest, and
+// read back from one. Reading answers `None` for a value that does not have
+// the shape asked for, which a component of another type may hand back.
+use @vesper/loom-transport::flat::{DefId, Delimiter, Severity, Span, TokenKind};
+use @vesper/wasmtime::{
+    ValueKind,
+    boxed,
+    element_of,
+    field_name,
+    field_value,
+    kind_of,
+    length_of,
+    new_record,
+    new_values,
+    option_payload,
+    release,
+    scalar_of,
+    set_bytes,
+    set_field_name,
+    set_option,
+    set_scalar,
+    set_variant,
+    string_of,
+    variant_payload,
+};
+use self::bytes::same_bytes;
+
+// Writing.
+
+// The value of field `index` of a record, named `name`.
+pub fn member(record: u64, index: u64, name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_field_name(record, index, in name.as_bytes());
+    field_value(record, index)
+}
+
+pub fn write_u32(value: u64, number: u32) eff [Ffi[WasmtimeMemory]] {
+    set_scalar(value, in ValueKind::U32, widen_u64(number));
+}
+
+pub fn write_text(value: u64, in text: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_bytes(value, in ValueKind::Text, in text);
+}
+
+// A case of an `enum`.
+pub fn write_case(value: u64, name: Str) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_bytes(value, in ValueKind::Enum, in name.as_bytes());
+}
+
+// A new value holding the case `name`, to be owned by another value.
+pub fn boxed_case(name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    write_case(scratch, name);
+    let moved = boxed(scratch);
+    release(scratch);
+    moved
+}
+
+pub fn write_span(value: u64, span: Span) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 3);
+    write_u32(member(value, 0, "file"), span.file);
+    write_u32(member(value, 1, "start"), span.start);
+    write_u32(member(value, 2, "end"), span.end);
+}
+
+pub fn write_option_span(value: u64, span: Option[Span]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut payload: u64 = 0;
+    match span {
+        Option::Some(present) => {
+            let scratch = new_values(1);
+            write_span(scratch, present);
+            payload = boxed(scratch);
+            release(scratch);
+        },
+        Option::None => {},
+    }
+    set_option(value, payload);
+}
+
+pub fn write_option_def(value: u64, def: Option[DefId]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut payload: u64 = 0;
+    match def {
+        Option::Some(present) => {
+            let scratch = new_values(1);
+            new_record(scratch, 2);
+            write_u32(member(scratch, 0, "package"), present.package);
+            write_u32(member(scratch, 1, "item"), present.item);
+            payload = boxed(scratch);
+            release(scratch);
+        },
+        Option::None => {},
+    }
+    set_option(value, payload);
+}
+
+fn delimiter_name(delimiter: Delimiter) -> Str {
+    match delimiter {
+        Delimiter::DParen => "paren",
+        Delimiter::DBracket => "bracket",
+        Delimiter::DBrace => "brace",
+    }
+}
+
+// The `token-kind` variant.
+pub fn write_kind(value: u64, kind: TokenKind) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match kind {
+        TokenKind::TokIdent => set_variant(value, in "ident".as_bytes(), 0),
+        TokenKind::TokPunct => set_variant(value, in "punct".as_bytes(), 0),
+        TokenKind::TokInt => set_variant(value, in "int-literal".as_bytes(), 0),
+        TokenKind::TokString => set_variant(value, in "string-literal".as_bytes(), 0),
+        TokenKind::TokOpen(delimiter) => {
+            let payload = boxed_case(delimiter_name(delimiter));
+            set_variant(value, in "open".as_bytes(), payload);
+        },
+        TokenKind::TokClose(delimiter) => {
+            let payload = boxed_case(delimiter_name(delimiter));
+            set_variant(value, in "close".as_bytes(), payload);
+        },
+    }
+}
+
+// Reading.
+
+pub fn is_record(value: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::Record => true,
+        _ => false,
+    }
+}
+
+// The value of field `index` of a record, when it is named `name`.
+pub fn read_member(record: u64, index: u64, name: Str) -> Option[u64] eff [Ffi[WasmtimeMemory]] {
+    if !is_record(record) || index >= length_of(record) {
+        return Option::None;
+    }
+    let found = field_name(record, index);
+    if !same_bytes(in found.as_slice(), in name.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(field_value(record, index))
+}
+
+// The number of elements of a list.
+pub fn read_list(value: u64) -> Option[u64] eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::List => Option::Some(length_of(value)),
+        _ => Option::None,
+    }
+}
+
+pub fn read_u32(value: u64) -> Option[u32] eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::U32 => Option::Some(wrapping_u32(scalar_of(value))),
+        _ => Option::None,
+    }
+}
+
+pub fn read_u8(value: u64) -> Option[u8] eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::U8 => Option::Some(wrapping_u8(scalar_of(value))),
+        _ => Option::None,
+    }
+}
+
+// Field `index`, named `name`, of a record, as a `u32`.
+pub fn read_number(record: u64, index: u64, name: Str) -> Option[u32] eff [Ffi[WasmtimeMemory]] {
+    match read_member(record, index, name) {
+        Option::Some(value) => read_u32(value),
+        Option::None => Option::None,
+    }
+}
+
+fn case_name(value: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    string_of(value)
+}
+
+fn read_delimiter(value: u64) -> Option[Delimiter] eff [Ffi[WasmtimeMemory]] {
+    if value == 0 {
+        return Option::None;
+    }
+    let found = match kind_of(value) {
+        ValueKind::Enum => case_name(value),
+        _ => ChunkSeq::new[u8](),
+    };
+    let name = found.as_slice();
+    if same_bytes(in name, in "paren".as_bytes()) {
+        Option::Some(Delimiter::DParen)
+    } else if same_bytes(in name, in "bracket".as_bytes()) {
+        Option::Some(Delimiter::DBracket)
+    } else if same_bytes(in name, in "brace".as_bytes()) {
+        Option::Some(Delimiter::DBrace)
+    } else {
+        Option::None
+    }
+}
+
+pub fn read_kind(value: u64) -> Option[TokenKind] eff [Ffi[WasmtimeMemory]] {
+    let found = match kind_of(value) {
+        ValueKind::Variant => case_name(value),
+        _ => ChunkSeq::new[u8](),
+    };
+    let name = found.as_slice();
+    if same_bytes(in name, in "ident".as_bytes()) {
+        Option::Some(TokenKind::TokIdent)
+    } else if same_bytes(in name, in "punct".as_bytes()) {
+        Option::Some(TokenKind::TokPunct)
+    } else if same_bytes(in name, in "int-literal".as_bytes()) {
+        Option::Some(TokenKind::TokInt)
+    } else if same_bytes(in name, in "string-literal".as_bytes()) {
+        Option::Some(TokenKind::TokString)
+    } else if same_bytes(in name, in "open".as_bytes()) {
+        match read_delimiter(variant_payload(value)) {
+            Option::Some(delimiter) => Option::Some(TokenKind::TokOpen(delimiter)),
+            Option::None => Option::None,
+        }
+    } else if same_bytes(in name, in "close".as_bytes()) {
+        match read_delimiter(variant_payload(value)) {
+            Option::Some(delimiter) => Option::Some(TokenKind::TokClose(delimiter)),
+            Option::None => Option::None,
+        }
+    } else {
+        Option::None
+    }
+}
+
+pub fn read_severity(value: u64) -> Option[Severity] eff [Ffi[WasmtimeMemory]] {
+    let found = match kind_of(value) {
+        ValueKind::Enum => case_name(value),
+        _ => ChunkSeq::new[u8](),
+    };
+    let name = found.as_slice();
+    if same_bytes(in name, in "error".as_bytes()) {
+        Option::Some(Severity::SevError)
+    } else if same_bytes(in name, in "warning".as_bytes()) {
+        Option::Some(Severity::SevWarning)
+    } else if same_bytes(in name, in "note".as_bytes()) {
+        Option::Some(Severity::SevNote)
+    } else {
+        Option::None
+    }
+}
+
+fn read_span(value: u64) -> Option[Span] eff [Ffi[WasmtimeMemory]] {
+    let file = match read_number(value, 0, "file") {
+        Option::Some(number) => number,
+        Option::None => return Option::None,
+    };
+    let start = match read_number(value, 1, "start") {
+        Option::Some(number) => number,
+        Option::None => return Option::None,
+    };
+    let end = match read_number(value, 2, "end") {
+        Option::Some(number) => number,
+        Option::None => return Option::None,
+    };
+    Option::Some(Span { file, start, end })
+}
+
+// Field `index`, named `name`, of a record, as a `span`.
+pub fn read_span_member(record: u64, index: u64, name: Str) -> Option[Span]
+    eff [Ffi[WasmtimeMemory]] {
+    match read_member(record, index, name) {
+        Option::Some(value) => read_span(value),
+        Option::None => Option::None,
+    }
+}
+
+// An `option<span>`: the outer `None` is a value of another shape.
+pub fn read_option_span(value: u64) -> Option[Option[Span]] eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::Optional => {
+            let payload = option_payload(value);
+            if payload == 0 {
+                return Option::Some(Option::None);
+            }
+            match read_span(payload) {
+                Option::Some(span) => Option::Some(Option::Some(span)),
+                Option::None => Option::None,
+            }
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn read_option_def(value: u64) -> Option[Option[DefId]] eff [Ffi[WasmtimeMemory]] {
+    match kind_of(value) {
+        ValueKind::Optional => {
+            let payload = option_payload(value);
+            if payload == 0 {
+                return Option::Some(Option::None);
+            }
+            let package = match read_number(payload, 0, "package") {
+                Option::Some(number) => number,
+                Option::None => return Option::None,
+            };
+            let item = match read_number(payload, 1, "item") {
+                Option::Some(number) => number,
+                Option::None => return Option::None,
+            };
+            Option::Some(Option::Some(DefId { package, item }))
+        },
+        _ => Option::None,
+    }
+}
+
+// The bytes of field `index`, named `name`, of a record: a `list<u8>`.
+pub fn read_byte_list(record: u64, index: u64, name: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[WasmtimeMemory]] {
+    let list = match read_member(record, index, name) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let count = match read_list(list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.reserve(count);
+    for i in 0..count {
+        match read_u8(element_of(list, i)) {
+            Option::Some(byte) => bytes.push(byte),
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(bytes)
+}

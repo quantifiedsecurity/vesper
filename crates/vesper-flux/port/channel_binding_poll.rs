@@ -2630,6 +2630,10 @@ unsafe extern "C" {
     fn vesper_flux_channel_cluster_close(cluster: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_connect(cluster: *mut u64, routes: *mut u64, node: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_disconnect(cluster: *mut u64, routes: *mut u64, node: i64) -> i64;
+    fn vesper_flux_channel_cluster_group_heartbeat(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_join(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_leave(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_sync(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_new(result: *mut u64, client_id: *mut u64, timeout_ms: i64, mechanism: *mut u64, user: *mut u64, password: *mut u64, max_rounds: i64, max_response: i64) -> i64;
     fn vesper_flux_channel_cluster_next_id(cluster: *mut u64, routes: *mut u64, node: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_cluster_request(cluster: *mut u64, node: i64, request: *mut u64, fail: *mut u64) -> i64;
@@ -2637,6 +2641,8 @@ unsafe extern "C" {
     fn vesper_flux_channel_cluster_set_timeout(cluster: *mut u64, routes: *mut u64, node: i64, timeout_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_endpoints_add(endpoints: *mut u64, ip: *mut u64, port: i64, scope_id: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_endpoints_new(result: *mut u64) -> i64;
+    fn vesper_flux_channel_membership_abandon(m: *mut u64) -> i64;
+    fn vesper_flux_channel_membership_adopt(m: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_new(result: *mut u64, group: *mut u64, has_instance: i64, instance: *mut u64, session_ms: i64, rebalance_ms: i64, topics: *mut u64, lengths: *mut u64, partitions: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_poll(result: *mut u64, member: *mut u64, cut: i64, published: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_pem_anchors(pem: *mut u64) -> i64;
@@ -3261,6 +3267,62 @@ pub fn cluster_disconnect(cluster: &mut Cluster, routes: &mut vesper__flux_2clie
     { let _ = raw; }
 }
 
+/// Calls `cluster_group_heartbeat` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_heartbeat`).
+pub fn cluster_group_heartbeat(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_heartbeat` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_heartbeat(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_heartbeat"),
+    }
+}
+
+/// Calls `cluster_group_join` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_join`).
+pub fn cluster_group_join(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<bool, ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_join` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_join(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_join"),
+    }
+}
+
+/// Calls `cluster_group_leave` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_leave`).
+pub fn cluster_group_leave(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_leave` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_leave(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_ptr().cast_mut(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_leave"),
+    }
+}
+
+/// Calls `cluster_group_sync` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_sync`).
+pub fn cluster_group_sync(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_sync` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_sync(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_sync"),
+    }
+}
+
 /// Calls `cluster_new` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_new`).
 pub fn cluster_new(client_id: &[u8], timeout_ms: i32, mechanism: Option<vesper__flux_2auth__Mechanism>, user: &[u8], password: &[u8], max_rounds: u64, max_response: u64) -> Cluster {
     let mut result = [0u64; 12];
@@ -3346,6 +3408,29 @@ pub fn endpoints_new() -> Endpoints {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_flux_channel_endpoints_new(result.as_mut_ptr()) };
     unsafe { Endpoints::from_words(&result[0..]) }
+}
+
+/// Calls `membership_abandon` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_abandon`).
+pub fn membership_abandon(m: &mut vesper__flux_2client__Member) -> () {
+    // SAFETY: `vesper_flux_channel_membership_abandon` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_membership_abandon(m.words.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `membership_adopt` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_adopt`).
+pub fn membership_adopt(m: &mut vesper__flux_2client__Member) -> Result<(), vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_membership_adopt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_membership_adopt(m.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_membership_adopt"),
+    }
 }
 
 /// Calls `membership_new` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_new`).
@@ -3960,6 +4045,26 @@ impl Cluster {
     /// `cluster_disconnect` (`vesper_flux_channel_cluster_disconnect`).
     pub fn disconnect(&mut self, routes: &mut vesper__flux_2client__Client, node: i64) -> () {
         cluster_disconnect(self, routes, node)
+    }
+
+    /// `cluster_group_heartbeat` (`vesper_flux_channel_cluster_group_heartbeat`).
+    pub fn group_heartbeat(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_heartbeat(self, routes, member, node)
+    }
+
+    /// `cluster_group_join` (`vesper_flux_channel_cluster_group_join`).
+    pub fn group_join(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<bool, ChannelError> {
+        cluster_group_join(self, routes, member, node)
+    }
+
+    /// `cluster_group_leave` (`vesper_flux_channel_cluster_group_leave`).
+    pub fn group_leave(&mut self, routes: &mut vesper__flux_2client__Client, member: &vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_leave(self, routes, member, node)
+    }
+
+    /// `cluster_group_sync` (`vesper_flux_channel_cluster_group_sync`).
+    pub fn group_sync(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_sync(self, routes, member, node)
     }
 
     /// `cluster_new` (`vesper_flux_channel_cluster_new`).

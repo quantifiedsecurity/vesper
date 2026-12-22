@@ -1,0 +1,426 @@
+// How a run fails: a code, the number that goes with it, and `detail`, a
+// description of the failure written as a record, such as
+// `FuelExhausted { limit: 5 }`.
+use @vesper/loom-transport::flat::{PackedTable, TransportViolation};
+use self::bytes::{byte_at, copy_bytes, push_decimal};
+
+// In the order of the protocol's error codes.
+pub copy enum SandboxCode {
+    ScConfig,
+    ScNotAComponent,
+    ScCompile,
+    ScLink,
+    ScProtocolMismatch,
+    ScFuel,
+    ScMemory,
+    ScTable,
+    ScWallClock,
+    ScTrap,
+    ScTransport,
+    ScOutput,
+    ScHost,
+}
+
+pub copy enum Direction {
+    DirInput,
+    DirOutput,
+}
+
+pub copy struct Violation {
+    pub direction: Direction,
+    pub violation: TransportViolation,
+}
+
+pub struct SandboxError {
+    pub code: SandboxCode,
+    // The limit that was hit, or the guest's protocol version, else 0.
+    pub value: u64,
+    pub detail: ChunkSeq[u8],
+    // Set for `ScTransport`.
+    pub violation: Option[Violation],
+}
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const TAB: u8 = 9;
+const LETTER_N: u8 = 110;
+const LETTER_R: u8 = 114;
+const LETTER_T: u8 = 116;
+
+pub fn push_text(inout r#out: ChunkSeq[u8], text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+// `text` in quotes, with what `Debug` escapes escaped.
+pub fn push_quoted(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    r#out.push(QUOTE);
+    for i in 0..text.len() {
+        let byte = byte_at(in text, i);
+        if byte == QUOTE || byte == BACKSLASH {
+            r#out.push(BACKSLASH);
+            r#out.push(byte);
+        } else if byte == NEWLINE {
+            r#out.push(BACKSLASH);
+            r#out.push(LETTER_N);
+        } else if byte == RETURN {
+            r#out.push(BACKSLASH);
+            r#out.push(LETTER_R);
+        } else if byte == TAB {
+            r#out.push(BACKSLASH);
+            r#out.push(LETTER_T);
+        } else {
+            r#out.push(byte);
+        }
+    }
+    r#out.push(QUOTE);
+}
+
+// The field `name: "text"` of a braced body, after any earlier one.
+pub fn quoted_field(inout body: ChunkSeq[u8], name: Str, in text: Slice[u8]) {
+    if !body.is_empty() {
+        push_text(inout body, ", ");
+    }
+    push_text(inout body, name);
+    push_text(inout body, ": ");
+    push_quoted(inout body, in text);
+}
+
+pub fn number_field(inout body: ChunkSeq[u8], name: Str, value: u64) {
+    if !body.is_empty() {
+        push_text(inout body, ", ");
+    }
+    push_text(inout body, name);
+    push_text(inout body, ": ");
+    push_decimal(inout body, value);
+}
+
+pub fn pair_fields(
+    inout body: ChunkSeq[u8],
+    first: Str,
+    in left: Slice[u8],
+    second: Str,
+    in right: Slice[u8],
+) {
+    quoted_field(inout body, first, in left);
+    quoted_field(inout body, second, in right);
+}
+
+// A body holding one field, for more to be added to.
+pub fn quoted_body(name: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    quoted_field(inout body, name, in text);
+    body
+}
+
+pub fn number_body(name: Str, value: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    number_field(inout body, name, value);
+    body
+}
+
+pub fn pair_body(
+    first: Str,
+    in left: Slice[u8],
+    second: Str,
+    in right: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    pair_fields(inout body, first, in left, second, in right);
+    body
+}
+
+// `name { body }`, or `name` alone when there is no body.
+fn braced(name: Str, in body: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    push_text(inout r#out, name);
+    if !body.is_empty() {
+        push_text(inout r#out, " { ");
+        r#out.extend(in body);
+        push_text(inout r#out, " }");
+    }
+    r#out
+}
+
+pub fn sandbox_error(code: SandboxCode, value: u64, sink detail: ChunkSeq[u8]) -> SandboxError {
+    SandboxError { code, value, detail, violation: Option::None }
+}
+
+// `Config(name { body })`.
+pub fn config_error(name: Str, in body: Slice[u8]) -> SandboxError {
+    let inner = braced(name, in body);
+    let mut detail = ChunkSeq::new[u8]();
+    push_text(inout detail, "Config(");
+    detail.extend(in inner.as_slice());
+    push_text(inout detail, ")");
+    sandbox_error(SandboxCode::ScConfig, 0, sink detail)
+}
+
+// `name { message: "..." }`, for `Compile`, `Link`, `Trap` and `Host`.
+pub fn message_error(code: SandboxCode, name: Str, in message: Slice[u8]) -> SandboxError {
+    let line = one_line(in message);
+    let body = quoted_body("message", in line.as_slice());
+    sandbox_error(code, 0, braced(name, in body.as_slice()))
+}
+
+pub fn host_failure(message: Str) -> SandboxError {
+    message_error(SandboxCode::ScHost, "Host", in message.as_bytes())
+}
+
+// `name { limit: N }`, for the limits that stop a run.
+pub fn limit_error(code: SandboxCode, name: Str, limit: u64) -> SandboxError {
+    let body = number_body("limit", limit);
+    sandbox_error(code, limit, braced(name, in body.as_slice()))
+}
+
+const NANOS_PER_MICRO: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const POINT: u8 = 46;
+const DIGIT_ZERO: u8 = 48;
+
+// A one and then `rest` nanoseconds as digits of the full width of the `unit`
+// nanoseconds one holds, a power of ten.
+fn after_one(unit: u64, rest: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    push_decimal(inout digits, unit +% rest);
+    digits
+}
+
+// `whole` units and `rest` nanoseconds of the next, of `unit` nanoseconds each,
+// as Rust's `Debug` writes a `Duration`: the fraction has no trailing zeros.
+fn push_in_units(inout r#out: ChunkSeq[u8], whole: u64, rest: u64, unit: u64, suffix: Str) {
+    push_decimal(inout r#out, whole);
+    if rest != 0 {
+        let digits = after_one(unit, rest);
+        let mut end = digits.len();
+        while byte_at(in digits.as_slice(), end -% 1) == DIGIT_ZERO {
+            end = end -% 1;
+        }
+        r#out.push(POINT);
+        r#out.extend(in digits.as_slice()[1..end]);
+    }
+    push_text(inout r#out, suffix);
+}
+
+fn push_duration(inout r#out: ChunkSeq[u8], nanos: u64) {
+    if nanos >= NANOS_PER_SECOND {
+        let whole = nanos / NANOS_PER_SECOND;
+        let rest = nanos % NANOS_PER_SECOND;
+        push_in_units(inout r#out, whole, rest, NANOS_PER_SECOND, "s");
+    } else if nanos >= NANOS_PER_MILLI {
+        let whole = nanos / NANOS_PER_MILLI;
+        let rest = nanos % NANOS_PER_MILLI;
+        push_in_units(inout r#out, whole, rest, NANOS_PER_MILLI, "ms");
+    } else if nanos >= NANOS_PER_MICRO {
+        let whole = nanos / NANOS_PER_MICRO;
+        let rest = nanos % NANOS_PER_MICRO;
+        push_in_units(inout r#out, whole, rest, NANOS_PER_MICRO, "µs");
+    } else {
+        push_decimal(inout r#out, nanos);
+        push_text(inout r#out, "ns");
+    }
+}
+
+fn duration_body(nanos: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    push_text(inout body, "limit: ");
+    push_duration(inout body, nanos);
+    body
+}
+
+// `WallClockTimeout { limit: D }`, with the limit as a duration.
+pub fn timeout_error(nanos: u64) -> SandboxError {
+    let body = duration_body(nanos);
+    sandbox_error(SandboxCode::ScWallClock, nanos, braced("WallClockTimeout", in body.as_slice()))
+}
+
+const CAUSES: Str = "\n\nCaused by:\n";
+const NUMBERED_FIRST: Str = "    0: ";
+const CAUSE_SEPARATOR: Str = ": ";
+const CAUSE_INDENT: u64 = 4;
+// The indent of a numbered cause: its right-aligned number, `: ` and all.
+const NUMBERED_INDENT: u64 = 7;
+const SPACE: u8 = 32;
+
+fn starts_at(in text: Slice[u8], at: u64, in wanted: Slice[u8]) -> bool {
+    if wanted.len() > text.len() || at > text.len() -% wanted.len() {
+        return false;
+    }
+    text[at..(at +% wanted.len())].eq(in wanted)
+}
+
+// Where `wanted` first occurs in `text`, or `text.len()`.
+pub fn find(in text: Slice[u8], in wanted: Slice[u8]) -> u64 {
+    for at in 0..text.len() {
+        if starts_at(in text, at, in wanted) {
+            return at;
+        }
+    }
+    text.len()
+}
+
+fn line_end(in text: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    loop {
+        if at >= text.len() || byte_at(in text, at) == NEWLINE {
+            return at;
+        }
+        at = at +% 1;
+    }
+}
+
+// An error message of the C API, which lists what caused an error on lines of
+// its own, on one line as Rust's `{:#}` writes it: `error: cause: cause`.
+pub fn one_line(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let split = find(in message, in CAUSES.as_bytes());
+    r#out.extend(in message[0..split]);
+    if split == message.len() {
+        return r#out;
+    }
+    let block = message[(split +% CAUSES.len())..message.len()];
+    let numbered = starts_at(in block, 0, in NUMBERED_FIRST.as_bytes());
+    let indent = if numbered {
+        NUMBERED_INDENT
+    } else {
+        CAUSE_INDENT
+    };
+    let mut at = 0;
+    loop {
+        if at >= block.len() {
+            break;
+        }
+        let end = line_end(in block, at);
+        // A numbered line starts a cause; any other line continues one.
+        let starts = at == 0
+            || (numbered
+                && at +% NUMBERED_INDENT <= end
+                && byte_at(in block, at +% CAUSE_INDENT) != SPACE);
+        if starts {
+            push_text(inout r#out, CAUSE_SEPARATOR);
+        } else {
+            r#out.push(NEWLINE);
+        }
+        if at +% indent <= end {
+            r#out.extend(in block[(at +% indent)..end]);
+        }
+        at = end +% 1;
+    }
+    r#out
+}
+
+// `name { limit: N, requested: M }`, for a refused growth.
+pub fn growth_error(code: SandboxCode, name: Str, limit: u64, requested: u64) -> SandboxError {
+    let mut body = number_body("limit", limit);
+    number_field(inout body, "requested", requested);
+    sandbox_error(code, limit, braced(name, in body.as_slice()))
+}
+
+pub fn mismatch_error(host: u64, guest: u64) -> SandboxError {
+    let mut body = number_body("host", host);
+    number_field(inout body, "guest", guest);
+    sandbox_error(
+        SandboxCode::ScProtocolMismatch,
+        guest,
+        braced("ProtocolMismatch", in body.as_slice()),
+    )
+}
+
+fn table_name(table: PackedTable) -> Str {
+    match table {
+        PackedTable::PkTokenText => "TokenText",
+        PackedTable::PkTokenScopes => "TokenScopes",
+        PackedTable::PkDiagnosticText => "DiagnosticText",
+    }
+}
+
+fn counted(name: Str, first: Str, a: u64, second: Str, b: u64) -> ChunkSeq[u8] {
+    let mut body = number_body(first, a);
+    number_field(inout body, second, b);
+    braced(name, in body.as_slice())
+}
+
+fn single(name: Str, field: Str, value: u64) -> ChunkSeq[u8] {
+    let body = number_body(field, value);
+    braced(name, in body.as_slice())
+}
+
+fn table_body(table: PackedTable) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    push_text(inout body, "table: ");
+    push_text(inout body, table_name(table));
+    body
+}
+
+fn sliced(name: Str, table: PackedTable, index: u64) -> ChunkSeq[u8] {
+    let mut body = table_body(table);
+    number_field(inout body, "index", index);
+    braced(name, in body.as_slice())
+}
+
+fn violation_text(violation: TransportViolation) -> ChunkSeq[u8] {
+    match violation {
+        TransportViolation::TvTooManyTokens(count, limit) => {
+            counted("TooManyTokens", "count", count, "limit", limit)
+        },
+        TransportViolation::TvTooMuchText(bytes, limit) => {
+            counted("TooMuchText", "bytes", bytes, "limit", limit)
+        },
+        TransportViolation::TvTooManyScopes(token, count, limit) => {
+            let mut body = number_body("token", token);
+            number_field(inout body, "count", count);
+            number_field(inout body, "limit", limit);
+            braced("TooManyScopes", in body.as_slice())
+        },
+        TransportViolation::TvTooManyDiagnostics(count, limit) => {
+            counted("TooManyDiagnostics", "count", count, "limit", limit)
+        },
+        TransportViolation::TvTooManyScopesTotal(count, limit) => {
+            counted("TooManyScopesTotal", "count", count, "limit", limit)
+        },
+        TransportViolation::TvUnbalancedDelimiters(token) => {
+            single("UnbalancedDelimiters", "token", token)
+        },
+        TransportViolation::TvSliceOutOfBounds(table, index) => {
+            sliced("SliceOutOfBounds", table, index)
+        },
+        TransportViolation::TvInvalidUtf8(table, index) => sliced("InvalidUtf8", table, index),
+        TransportViolation::TvTokensInFailure(count) => {
+            single("TokensInFailure", "count", count)
+        },
+    }
+}
+
+pub fn transport_error(direction: Direction, violation: TransportViolation) -> SandboxError {
+    let mut detail = ChunkSeq::new[u8]();
+    push_text(inout detail, "Transport { direction: ");
+    push_text(
+        inout detail,
+        match direction {
+            Direction::DirInput => "Input",
+            Direction::DirOutput => "Output",
+        },
+    );
+    push_text(inout detail, ", violation: ");
+    let inner = violation_text(violation);
+    detail.extend(in inner.as_slice());
+    push_text(inout detail, " }");
+    SandboxError {
+        code: SandboxCode::ScTransport,
+        value: 0,
+        detail,
+        violation: Option::Some(Violation { direction, violation }),
+    }
+}
+
+// `Output(name { body })`.
+pub fn output_error(name: Str, in body: Slice[u8]) -> SandboxError {
+    let inner = braced(name, in body);
+    let mut detail = ChunkSeq::new[u8]();
+    push_text(inout detail, "Output(");
+    detail.extend(in inner.as_slice());
+    push_text(inout detail, ")");
+    sandbox_error(SandboxCode::ScOutput, 0, sink detail)
+}

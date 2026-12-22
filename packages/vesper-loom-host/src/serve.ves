@@ -1,0 +1,729 @@
+// Answers one request of the protocol in protocol.ves. A run request is the
+// component, the output directory, the inputs (guest path, host path), the
+// fifteen limits, the three determinism settings and then the invocation; a
+// quotation request ends with the quotation and its fifteen budgets instead.
+use @vesper/loom-transport::flat::{
+    DefId,
+    Delimiter,
+    Diagnostic,
+    Invocation,
+    Outcome,
+    PROTOCOL_VERSION,
+    PackedTable,
+    Severity,
+    Span,
+    StepKind,
+    Token,
+    TokenKind,
+    TransportLimits,
+    TransportViolation,
+    WIT_PACKAGE,
+};
+use @vesper/loom-transport::quote::{
+    Category,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    PROTOCOL_VERSION as QUOTE_PROTOCOL_VERSION,
+    QuoteError,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+    WIT_PACKAGE as QUOTE_WIT_PACKAGE,
+};
+use self::bytes::{copy_bytes, push_decimal};
+use self::config::{Determinism, InputMount, ResourceLimits, StepConfig};
+use self::error::{Direction, SandboxCode, SandboxError, push_text};
+use self::host::{QuotationFailure, QuotationReport, StepReport, Usage, run_quotation, run_step};
+use self::identity::{COMPILER_NAME, TARGET_NAME, cpu_features, executable_path, mapped_objects};
+use self::protocol::{
+    ABSENT,
+    CATEGORY_EXPR,
+    DELIM_BRACE,
+    DELIM_BRACKET,
+    DELIM_PAREN,
+    DIRECTION_INPUT,
+    DIRECTION_OUTPUT,
+    ITEM_GENERATED_TAG,
+    ITEM_SLOT_TAG,
+    KIND_CLOSE,
+    KIND_IDENT,
+    KIND_INT,
+    KIND_OPEN,
+    KIND_PUNCT,
+    KIND_STRING,
+    MACRO_DERIVE,
+    MACRO_PROC,
+    OP_IDENTITY,
+    OP_QUOTE,
+    OP_RUN,
+    PRESENT,
+    REQUEST_MAGIC,
+    RESPONSE_MAGIC,
+    RESULT_GUEST_ERROR,
+    RESULT_OK,
+    SERVE_VERSION,
+    SEVERITY_ERROR,
+    SEVERITY_NOTE,
+    SEVERITY_WARNING,
+    STATUS_IDENTITY,
+    STATUS_QUOTE,
+    STATUS_REPORT,
+    STATUS_SANDBOX,
+    STEP_BUILD,
+    STEP_DERIVE,
+    STEP_PROC,
+    TABLE_DIAGNOSTIC_TEXT,
+    TABLE_TOKEN_SCOPES,
+    TABLE_TOKEN_TEXT,
+};
+use self::wire::{
+    Cursor,
+    cursor,
+    fail_with,
+    failed,
+    push_blob,
+    push_count,
+    push_u32,
+    push_u64,
+    take_blob,
+    take_bytes,
+    take_string,
+    take_u32,
+    take_u64,
+    take_u8,
+};
+
+// The WIT source of each interface, which a caller digests.
+fn step_wit() -> Str {
+    include_str("wit/sandbox.wit")
+}
+
+fn quotation_wit() -> Str {
+    include_str("wit/quotation.wit")
+}
+
+fn read_count(in request: Slice[u8], inout c: Cursor) -> u64 {
+    widen_u64(take_u32(in request, inout c))
+}
+
+fn read_strings(in request: Slice[u8], inout c: Cursor) -> ChunkSeq[ChunkSeq[u8]] {
+    let count = read_count(in request, inout c);
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..count {
+        if failed(in c) {
+            break;
+        }
+        texts.push(take_string(in request, inout c));
+    }
+    texts
+}
+
+struct Start {
+    component: ChunkSeq[u8],
+    config: StepConfig,
+}
+
+fn read_start(in request: Slice[u8], inout c: Cursor) -> Start {
+    let component = take_blob(in request, inout c);
+    let output_dir = take_string(in request, inout c);
+    let count = read_count(in request, inout c);
+    let mut inputs = ChunkSeq::new[InputMount]();
+    for i in 0..count {
+        if failed(in c) {
+            break;
+        }
+        let guest_path = take_string(in request, inout c);
+        let host_path = take_string(in request, inout c);
+        inputs.push(InputMount { host_path, guest_path });
+    }
+    let fuel = take_u64(in request, inout c);
+    let max_memory_bytes = take_u64(in request, inout c);
+    let max_table_elements = take_u64(in request, inout c);
+    let max_instances = take_u64(in request, inout c);
+    let max_memories = take_u64(in request, inout c);
+    let max_tables = take_u64(in request, inout c);
+    let max_stdio_bytes = take_u64(in request, inout c);
+    let max_output_bytes = take_u64(in request, inout c);
+    let max_output_entries = take_u64(in request, inout c);
+    let wall_clock_ns = take_u64(in request, inout c);
+    let max_tokens = take_u64(in request, inout c);
+    let max_text_bytes = take_u64(in request, inout c);
+    let max_scopes_per_token = take_u64(in request, inout c);
+    let max_total_scopes = take_u64(in request, inout c);
+    let max_diagnostics = take_u64(in request, inout c);
+    let transport = TransportLimits {
+        max_tokens,
+        max_text_bytes,
+        max_scopes_per_token,
+        max_total_scopes,
+        max_diagnostics,
+    };
+    let limits = ResourceLimits {
+        fuel,
+        max_memory_bytes,
+        max_table_elements,
+        max_instances,
+        max_memories,
+        max_tables,
+        max_stdio_bytes,
+        max_output_bytes,
+        max_output_entries,
+        wall_clock_ns,
+        transport,
+    };
+    let guest_wall = take_u64(in request, inout c);
+    let monotonic_ns = take_u64(in request, inout c);
+    let random_seed = take_u64(in request, inout c);
+    let determinism = Determinism { wall_clock_ns: guest_wall, monotonic_ns, random_seed };
+    Start { component, config: StepConfig { inputs, output_dir, limits, determinism } }
+}
+
+fn read_delimiter(tag: u8, inout c: Cursor) -> Delimiter {
+    if tag == DELIM_PAREN {
+        Delimiter::DParen
+    } else if tag == DELIM_BRACKET {
+        Delimiter::DBracket
+    } else {
+        if tag != DELIM_BRACE {
+            fail_with(inout c, "unknown delimiter");
+        }
+        Delimiter::DBrace
+    }
+}
+
+// The kind and delimiter tags of a token.
+fn read_kind(in request: Slice[u8], inout c: Cursor) -> TokenKind {
+    let kind = take_u8(in request, inout c);
+    let delimiter = take_u8(in request, inout c);
+    if kind == KIND_IDENT {
+        TokenKind::TokIdent
+    } else if kind == KIND_PUNCT {
+        TokenKind::TokPunct
+    } else if kind == KIND_INT {
+        TokenKind::TokInt
+    } else if kind == KIND_STRING {
+        TokenKind::TokString
+    } else if kind == KIND_OPEN {
+        TokenKind::TokOpen(read_delimiter(delimiter, inout c))
+    } else if kind == KIND_CLOSE {
+        TokenKind::TokClose(read_delimiter(delimiter, inout c))
+    } else {
+        fail_with(inout c, "unknown token kind");
+        TokenKind::TokIdent
+    }
+}
+
+fn read_span(in request: Slice[u8], inout c: Cursor) -> Span {
+    let file = take_u32(in request, inout c);
+    let start = take_u32(in request, inout c);
+    let end = take_u32(in request, inout c);
+    Span { file, start, end }
+}
+
+fn read_step(in request: Slice[u8], inout c: Cursor) -> StepKind {
+    let tag = take_u8(in request, inout c);
+    if tag == STEP_BUILD {
+        StepKind::StepBuildScript
+    } else if tag == STEP_PROC {
+        StepKind::StepProcMacro
+    } else {
+        if tag != STEP_DERIVE {
+            fail_with(inout c, "unknown step kind");
+        }
+        StepKind::StepDeriveMacro
+    }
+}
+
+fn read_token(in request: Slice[u8], inout c: Cursor) -> Token {
+    let kind = read_kind(in request, inout c);
+    let span = read_span(in request, inout c);
+    let text = take_string(in request, inout c);
+    let count = read_count(in request, inout c);
+    let mut scopes = ChunkSeq::new[u32]();
+    for i in 0..count {
+        if failed(in c) {
+            break;
+        }
+        scopes.push(take_u32(in request, inout c));
+    }
+    let mut pre_resolved: Option[DefId] = Option::None;
+    if take_u8(in request, inout c) != ABSENT {
+        let package = take_u32(in request, inout c);
+        let item = take_u32(in request, inout c);
+        pre_resolved = Option::Some(DefId { package, item });
+    }
+    Token { kind, text, span, scopes, pre_resolved }
+}
+
+fn read_invocation(in request: Slice[u8], inout c: Cursor) -> Invocation {
+    let step = read_step(in request, inout c);
+    let entry = take_string(in request, inout c);
+    let args = read_strings(in request, inout c);
+    let count = read_count(in request, inout c);
+    let mut tokens = ChunkSeq::new[Token]();
+    for i in 0..count {
+        if failed(in c) {
+            break;
+        }
+        tokens.push(read_token(in request, inout c));
+    }
+    Invocation { protocol_version: PROTOCOL_VERSION, step, entry, args, tokens }
+}
+
+fn read_input_token(in request: Slice[u8], inout c: Cursor) -> InputToken {
+    let kind = read_kind(in request, inout c);
+    let mut reported_span: Option[Span] = Option::None;
+    if take_u8(in request, inout c) != ABSENT {
+        reported_span = Option::Some(read_span(in request, inout c));
+    }
+    let text = take_string(in request, inout c);
+    InputToken { kind, text, reported_span }
+}
+
+fn read_quotation_request(in request: Slice[u8], inout c: Cursor) -> QuoteInvocation {
+    let protocol_version = take_u32(in request, inout c);
+    let macro_tag = take_u8(in request, inout c);
+    let kind = if macro_tag == MACRO_PROC {
+        MacroKind::QuoteProc
+    } else {
+        if macro_tag != MACRO_DERIVE {
+            fail_with(inout c, "unknown macro kind");
+        }
+        MacroKind::QuoteDerive
+    };
+    let entry = take_string(in request, inout c);
+    let args = read_strings(in request, inout c);
+    let count = read_count(in request, inout c);
+    let mut slots = ChunkSeq::new[InputSlot]();
+    for i in 0..count {
+        if failed(in c) {
+            break;
+        }
+        if take_u8(in request, inout c) != CATEGORY_EXPR {
+            fail_with(inout c, "unknown slot category");
+        }
+        let length = read_count(in request, inout c);
+        let mut tokens = ChunkSeq::new[InputToken]();
+        for j in 0..length {
+            if failed(in c) {
+                break;
+            }
+            tokens.push(read_input_token(in request, inout c));
+        }
+        slots.push(InputSlot { category: Category::CatExpr, tokens });
+    }
+    QuoteInvocation { protocol_version, kind, entry, args, slots }
+}
+
+fn read_quote_limits(in request: Slice[u8], inout c: Cursor) -> QuoteLimits {
+    let max_slots = take_u64(in request, inout c);
+    let max_input_tokens = take_u64(in request, inout c);
+    let max_input_text_bytes = take_u64(in request, inout c);
+    let max_output_items = take_u64(in request, inout c);
+    let max_slot_occurrences = take_u64(in request, inout c);
+    let max_copied_output_text_bytes = take_u64(in request, inout c);
+    let max_diagnostics = take_u64(in request, inout c);
+    let max_diagnostic_text_bytes = take_u64(in request, inout c);
+    let max_expanded_tokens = take_u64(in request, inout c);
+    let max_expanded_text_bytes = take_u64(in request, inout c);
+    let max_expanded_scopes = take_u64(in request, inout c);
+    let max_depth = take_u64(in request, inout c);
+    let max_record_bytes = take_u64(in request, inout c);
+    let max_invocation_bytes = take_u64(in request, inout c);
+    let max_work = take_u64(in request, inout c);
+    QuoteLimits {
+        max_slots,
+        max_input_tokens,
+        max_input_text_bytes,
+        max_output_items,
+        max_slot_occurrences,
+        max_copied_output_text_bytes,
+        max_diagnostics,
+        max_diagnostic_text_bytes,
+        max_expanded_tokens,
+        max_expanded_text_bytes,
+        max_expanded_scopes,
+        max_depth,
+        max_record_bytes,
+        max_invocation_bytes,
+        max_work,
+    }
+}
+
+fn write_kind(inout r#out: ChunkSeq[u8], kind: TokenKind) {
+    let (tag, delimiter) = match kind {
+        TokenKind::TokIdent => (KIND_IDENT, Delimiter::DParen),
+        TokenKind::TokPunct => (KIND_PUNCT, Delimiter::DParen),
+        TokenKind::TokInt => (KIND_INT, Delimiter::DParen),
+        TokenKind::TokString => (KIND_STRING, Delimiter::DParen),
+        TokenKind::TokOpen(found) => (KIND_OPEN, found),
+        TokenKind::TokClose(found) => (KIND_CLOSE, found),
+    };
+    r#out.push(tag);
+    r#out.push(match delimiter {
+        Delimiter::DParen => DELIM_PAREN,
+        Delimiter::DBracket => DELIM_BRACKET,
+        Delimiter::DBrace => DELIM_BRACE,
+    });
+}
+
+fn write_span_words(inout r#out: ChunkSeq[u8], span: Span) {
+    push_u32(inout r#out, span.file);
+    push_u32(inout r#out, span.start);
+    push_u32(inout r#out, span.end);
+}
+
+fn write_span(inout r#out: ChunkSeq[u8], span: Option[Span]) {
+    match span {
+        Option::Some(present) => {
+            r#out.push(PRESENT);
+            write_span_words(inout r#out, present);
+        },
+        Option::None => r#out.push(ABSENT),
+    }
+}
+
+fn write_claim(inout r#out: ChunkSeq[u8], claim: Option[DefId]) {
+    match claim {
+        Option::Some(def) => {
+            r#out.push(PRESENT);
+            push_u32(inout r#out, def.package);
+            push_u32(inout r#out, def.item);
+        },
+        Option::None => r#out.push(ABSENT),
+    }
+}
+
+fn severity_tag(severity: Severity) -> u8 {
+    match severity {
+        Severity::SevError => SEVERITY_ERROR,
+        Severity::SevWarning => SEVERITY_WARNING,
+        Severity::SevNote => SEVERITY_NOTE,
+    }
+}
+
+fn write_diagnostics(inout r#out: ChunkSeq[u8], in diagnostics: Slice[Diagnostic]) {
+    push_count(inout r#out, diagnostics.len());
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => {
+                r#out.push(severity_tag(d.severity));
+                write_span(inout r#out, d.span);
+                push_blob(inout r#out, in d.message.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_tokens(inout r#out: ChunkSeq[u8], in tokens: Slice[Token]) {
+    push_count(inout r#out, tokens.len());
+    for i in 0..tokens.len() {
+        match tokens.try_get(i) {
+            Option::Some(token) => {
+                write_kind(inout r#out, token.kind);
+                write_span_words(inout r#out, token.span);
+                push_blob(inout r#out, in token.text.as_slice());
+                push_count(inout r#out, token.scopes.len());
+                for j in 0..token.scopes.len() {
+                    match token.scopes.try_get(j) {
+                        Option::Some(mark) => push_u32(inout r#out, mark),
+                        Option::None => {},
+                    }
+                }
+                write_claim(inout r#out, token.pre_resolved);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_items(inout r#out: ChunkSeq[u8], in items: Slice[QuoteItem]) {
+    push_count(inout r#out, items.len());
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(QuoteItem::ItemInputSlot(slot)) => {
+                r#out.push(ITEM_SLOT_TAG);
+                push_u32(inout r#out, slot);
+            },
+            Option::Some(QuoteItem::ItemGenerated(token)) => {
+                r#out.push(ITEM_GENERATED_TAG);
+                write_kind(inout r#out, token.kind);
+                write_span(inout r#out, token.reported_span);
+                write_claim(inout r#out, token.claimed_def);
+                push_blob(inout r#out, in token.text.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn write_header(inout r#out: ChunkSeq[u8], fuel: u64, peak: u64, ok: bool) {
+    r#out.push(STATUS_REPORT);
+    push_u64(inout r#out, fuel);
+    push_u64(inout r#out, peak);
+    r#out.push(if ok { RESULT_OK } else { RESULT_GUEST_ERROR });
+}
+
+fn write_streams(inout r#out: ChunkSeq[u8], in usage: Usage) {
+    push_blob(inout r#out, in usage.stdout.as_slice());
+    push_blob(inout r#out, in usage.stderr.as_slice());
+    push_count(inout r#out, usage.outputs.len());
+    for i in 0..usage.outputs.len() {
+        match usage.outputs.try_get(i) {
+            Option::Some(path) => push_blob(inout r#out, in path.as_slice()),
+            Option::None => {},
+        }
+    }
+}
+
+fn code_tag(code: SandboxCode) -> u8 {
+    match code {
+        SandboxCode::ScConfig => 0,
+        SandboxCode::ScNotAComponent => 1,
+        SandboxCode::ScCompile => 2,
+        SandboxCode::ScLink => 3,
+        SandboxCode::ScProtocolMismatch => 4,
+        SandboxCode::ScFuel => 5,
+        SandboxCode::ScMemory => 6,
+        SandboxCode::ScTable => 7,
+        SandboxCode::ScWallClock => 8,
+        SandboxCode::ScTrap => 9,
+        SandboxCode::ScTransport => 10,
+        SandboxCode::ScOutput => 11,
+        SandboxCode::ScHost => 12,
+    }
+}
+
+fn table_tag(table: PackedTable) -> u64 {
+    match table {
+        PackedTable::PkTokenText => TABLE_TOKEN_TEXT,
+        PackedTable::PkTokenScopes => TABLE_TOKEN_SCOPES,
+        PackedTable::PkDiagnosticText => TABLE_DIAGNOSTIC_TEXT,
+    }
+}
+
+// The number of a transport violation's variant, in declaration order, and up
+// to three of its values.
+fn violation_words(violation: TransportViolation) -> (u8, u64, u64, u64) {
+    match violation {
+        TransportViolation::TvTooManyTokens(count, limit) => (0, count, limit, 0),
+        TransportViolation::TvTooMuchText(bytes, limit) => (1, bytes, limit, 0),
+        TransportViolation::TvTooManyScopes(token, count, limit) => (2, token, count, limit),
+        TransportViolation::TvTooManyDiagnostics(count, limit) => (3, count, limit, 0),
+        TransportViolation::TvTooManyScopesTotal(count, limit) => (4, count, limit, 0),
+        TransportViolation::TvUnbalancedDelimiters(token) => (5, token, 0, 0),
+        TransportViolation::TvSliceOutOfBounds(table, index) => {
+            (6, table_tag(table), index, 0)
+        },
+        TransportViolation::TvInvalidUtf8(table, index) => (7, table_tag(table), index, 0),
+        TransportViolation::TvTokensInFailure(count) => (8, count, 0, 0),
+    }
+}
+
+fn write_sandbox_error(inout r#out: ChunkSeq[u8], in failure: SandboxError) {
+    r#out.push(STATUS_SANDBOX);
+    r#out.push(code_tag(failure.code));
+    push_u64(inout r#out, failure.value);
+    push_blob(inout r#out, in failure.detail.as_slice());
+    match failure.violation {
+        Option::Some(found) => {
+            r#out.push(match found.direction {
+                Direction::DirInput => DIRECTION_INPUT,
+                Direction::DirOutput => DIRECTION_OUTPUT,
+            });
+            let (variant, first, second, third) = violation_words(found.violation);
+            r#out.push(variant);
+            push_u64(inout r#out, first);
+            push_u64(inout r#out, second);
+            push_u64(inout r#out, third);
+        },
+        Option::None => {},
+    }
+}
+
+// The number of a resource, in declaration order.
+fn resource_tag(resource: Resource) -> u8 {
+    match resource {
+        Resource::ResSlots => 0,
+        Resource::ResArguments => 1,
+        Resource::ResTokens => 2,
+        Resource::ResScopes => 3,
+        Resource::ResText => 4,
+        Resource::ResItems => 5,
+        Resource::ResReferences => 6,
+        Resource::ResDiagnostics => 7,
+        Resource::ResDiagnosticText => 8,
+        Resource::ResDepth => 9,
+        Resource::ResRecord => 10,
+        Resource::ResInvocation => 11,
+        Resource::ResWork => 12,
+    }
+}
+
+// The number of a quotation error's variant, in declaration order, and the
+// resource of an exceeded budget.
+fn write_quote_error(inout r#out: ChunkSeq[u8], error: QuoteError) {
+    let (code, resource) = match error {
+        QuoteError::QeInvalidLimits => (0, 0),
+        QuoteError::QeBudget(found) => (1, resource_tag(found)),
+        QuoteError::QeProtocol => (2, 0),
+        QuoteError::QeEntry => (3, 0),
+        QuoteError::QeSlot => (4, 0),
+        QuoteError::QeSlice => (5, 0),
+        QuoteError::QeUtf8 => (6, 0),
+        QuoteError::QeToken => (7, 0),
+        QuoteError::QeDelimiters => (8, 0),
+        QuoteError::QeItemsInFailure => (9, 0),
+    };
+    r#out.push(STATUS_QUOTE);
+    r#out.push(code);
+    r#out.push(resource);
+}
+
+fn identify(inout r#out: ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[StdCpu]] {
+    r#out.push(STATUS_IDENTITY);
+    let executable = executable_path();
+    push_blob(inout r#out, in executable.as_slice());
+    match mapped_objects() {
+        Option::Some(paths) => {
+            r#out.push(PRESENT);
+            push_count(inout r#out, paths.len());
+            for i in 0..paths.len() {
+                match paths.try_get(i) {
+                    Option::Some(path) => push_blob(inout r#out, in path.as_slice()),
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => r#out.push(ABSENT),
+    }
+    // A caller must be able to measure the mapped files here.
+    r#out.push(PRESENT);
+    push_blob(inout r#out, in COMPILER_NAME.as_bytes());
+    push_blob(inout r#out, in TARGET_NAME.as_bytes());
+    let features = cpu_features();
+    push_blob(inout r#out, in features.as_slice());
+    push_blob(inout r#out, in WIT_PACKAGE.as_bytes());
+    push_blob(inout r#out, in step_wit().as_bytes());
+    push_u32(inout r#out, PROTOCOL_VERSION);
+    push_blob(inout r#out, in QUOTE_WIT_PACKAGE.as_bytes());
+    push_blob(inout r#out, in quotation_wit().as_bytes());
+    push_u32(inout r#out, QUOTE_PROTOCOL_VERSION);
+}
+
+fn trailing(in request: Slice[u8], inout c: Cursor) {
+    if c.at != request.len() {
+        fail_with(inout c, "trailing bytes after the request");
+    }
+}
+
+fn run(in request: Slice[u8], inout c: Cursor, inout r#out: ChunkSeq[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs]] {
+    let start = read_start(in request, inout c);
+    let invocation = read_invocation(in request, inout c);
+    trailing(in request, inout c);
+    if failed(in c) {
+        return;
+    }
+    match run_step(in start.component.as_slice(), in start.config, in invocation) {
+        Result::Ok(report) => {
+            write_header(
+                inout r#out,
+                report.usage.fuel_consumed,
+                report.usage.peak_memory_bytes,
+                report.ok,
+            );
+            if report.ok {
+                write_tokens(inout r#out, in report.outcome.tokens.as_slice());
+            }
+            write_diagnostics(inout r#out, in report.outcome.diagnostics.as_slice());
+            write_streams(inout r#out, in report.usage);
+        },
+        Result::Err(failure) => write_sandbox_error(inout r#out, in failure),
+    }
+}
+
+fn quote(in request: Slice[u8], inout c: Cursor, inout r#out: ChunkSeq[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs]] {
+    let start = read_start(in request, inout c);
+    let invocation = read_quotation_request(in request, inout c);
+    let limits = read_quote_limits(in request, inout c);
+    trailing(in request, inout c);
+    if failed(in c) {
+        return;
+    }
+    let report = run_quotation(
+        in start.component.as_slice(),
+        in start.config,
+        in invocation,
+        limits,
+    );
+    match report {
+        Result::Ok(done) => {
+            write_header(
+                inout r#out,
+                done.usage.fuel_consumed,
+                done.usage.peak_memory_bytes,
+                done.ok,
+            );
+            if done.ok {
+                write_items(inout r#out, in done.outcome.items.as_slice());
+            }
+            write_diagnostics(inout r#out, in done.outcome.diagnostics.as_slice());
+            write_streams(inout r#out, in done.usage);
+        },
+        Result::Err(QuotationFailure::FailSandbox(failure)) => {
+            write_sandbox_error(inout r#out, in failure);
+        },
+        Result::Err(QuotationFailure::FailTransport(error)) => {
+            write_quote_error(inout r#out, error);
+        },
+    }
+}
+
+fn unknown_operation(operation: u8) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    push_text(inout message, "unknown operation ");
+    push_decimal(inout message, widen_u64(operation));
+    message
+}
+
+// The response to `request`. `Err` says why a request is malformed; a run that
+// fails is a response.
+pub fn serve(in request: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let mut c = cursor();
+    let magic = take_bytes(in request, inout c, REQUEST_MAGIC.as_bytes().len());
+    let version = take_u32(in request, inout c);
+    let text = magic.as_slice();
+    if failed(in c) || !text.eq(in REQUEST_MAGIC.as_bytes()) || version != SERVE_VERSION {
+        return Result::Err(copy_bytes(in "not a shim request of this version".as_bytes()));
+    }
+    let operation = take_u8(in request, inout c);
+    let mut r#out = ChunkSeq::new[u8]();
+    push_text(inout r#out, RESPONSE_MAGIC);
+    push_u32(inout r#out, SERVE_VERSION);
+    if failed(in c) {
+        return Result::Err(copy_bytes(in "truncated request".as_bytes()));
+    }
+    if operation == OP_IDENTITY {
+        trailing(in request, inout c);
+        if !failed(in c) {
+            identify(inout r#out);
+        }
+    } else if operation == OP_RUN {
+        run(in request, inout c, inout r#out);
+    } else if operation == OP_QUOTE {
+        quote(in request, inout c, inout r#out);
+    } else {
+        return Result::Err(unknown_operation(operation));
+    }
+    if failed(in c) {
+        return Result::Err(copy_bytes(in c.failure.as_bytes()));
+    }
+    Result::Ok(r#out)
+}

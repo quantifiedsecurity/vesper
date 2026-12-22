@@ -377,65 +377,77 @@ impl Client {
     // Group membership (classic protocol)
     // ------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
+    /// One group protocol request to the coordinator of `group`; `what` names
+    /// it if the broker refuses. A transport failure drops the connection and
+    /// the cached coordinator. Not retried here.
+    fn group_call<T>(
+        &mut self,
+        group: &str,
+        what: &str,
+        f: impl FnOnce(
+            &mut channel::Cluster,
+            &mut channel::vesper__flux_2client__Client,
+            i64,
+        ) -> Result<T, channel::ChannelError>,
+    ) -> KResult<T> {
+        let node = self.coordinator(GROUP, group)?;
+        let out = f(&mut self.cluster, &mut self.routes, i64::from(node))
+            .map_err(|e| codec::group_fail(e, what));
+        if let Err(Fail::Io(_) | Fail::Proto(_)) = &out {
+            self.disconnect(node);
+            channel::routes_forget_coordinator(
+                &mut self.routes,
+                i64::from(GROUP),
+                group.as_bytes(),
+            );
+        }
+        out
+    }
+
+    /// JoinGroup once; `true` asks for another call (see
+    /// `cluster_group_join`). The reply may wait for the whole rebalance.
     pub(crate) fn join_group(
         &mut self,
         group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
-        session_timeout: Duration,
         rebalance_timeout: Duration,
-        protocol: &str,
-        metadata: &[u8],
-    ) -> KResult<Joined> {
-        let ms =
-            |d: Duration| i32::try_from(d.as_millis()).map_err(|_| Fail::Local(Error::Overflow));
-        let (st, rt) = (ms(session_timeout)?, ms(rebalance_timeout)?);
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<bool> {
         self.set_read_timeout(GROUP, group, rebalance_timeout + JOIN_SLACK)?;
-        let body = self.coord_call(GROUP, group, api::JOIN_GROUP, |h| {
-            codec::join_group_request(h, group, st, rt, member_id, instance_id, protocol, metadata)
-        })?;
-        codec::join_group(&body)
+        self.group_call(group, "join group", |c, r, node| {
+            channel::cluster_group_join(c, r, member, node)
+        })
     }
 
     pub(crate) fn sync_group(
         &mut self,
         group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
-        assignments: &[(String, Vec<u8>)],
-    ) -> KResult<Vec<u8>> {
-        let body = self.coord_call(GROUP, group, api::SYNC_GROUP, |h| {
-            codec::sync_group_request(h, group, generation, member_id, instance_id, assignments)
-        })?;
-        codec::sync_group(&body)
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<()> {
+        self.group_call(group, "sync group", |c, r, node| {
+            channel::cluster_group_sync(c, r, member, node)
+        })
     }
 
-    /// `Ok(())`, or the broker's code (27 rebalance in progress, 22, 25).
+    /// The broker's rebalance and lost-membership codes set the member's
+    /// flags; other codes fail.
     pub(crate) fn heartbeat(
         &mut self,
         group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &mut channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::HEARTBEAT, |h| {
-            codec::heartbeat_request(h, group, generation, member_id, instance_id)
-        })?;
-        codec::code(&body, "heartbeat")
+        self.group_call(group, "heartbeat", |c, r, node| {
+            channel::cluster_group_heartbeat(c, r, member, node)
+        })
     }
 
     pub(crate) fn leave_group(
         &mut self,
         group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::LEAVE_GROUP, |h| {
-            codec::leave_group_request(h, group, member_id, instance_id)
-        })?;
-        codec::code(&body, "leave group")
+        self.group_call(group, "leave group", |c, r, node| {
+            channel::cluster_group_leave(c, r, member, node)
+        })
     }
 
     // ------------------------------------------------------------------
@@ -507,16 +519,4 @@ impl ProducerLink for Client {
             accept(state, &body)
         })
     }
-}
-
-/// A JoinGroup result.
-#[derive(Debug)]
-pub(crate) struct Joined {
-    pub(crate) generation: i32,
-    pub(crate) member_id: String,
-    pub(crate) leader: String,
-    pub(crate) protocol: String,
-    pub(crate) members: Vec<(String, Vec<u8>)>,
-    /// MEMBER_ID_REQUIRED: join again with `member_id`.
-    pub(crate) retry: bool,
 }

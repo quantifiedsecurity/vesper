@@ -1,0 +1,60 @@
+//! The files a driver reads on Unix, each named by its descriptor.
+
+const O_RDONLY: i32 = 0;
+/// Read and write for its owner.
+const DATA_MODE: i32 = 384;
+const DATA_PATH: Str = "/tmp/vesper-pulse-native-kernel.dat";
+const NULL_PATH: Str = "/dev/null";
+const HALF_BITS: u32 = 32;
+
+/// The two ends of a pipe, both 0 when it could not be made.
+pub struct PipeEnds {
+    pub read: u64,
+    pub write: u64,
+}
+
+fn open_path(in path: Str) -> u64 {
+    match KernelFiles::open(in path.as_bytes(), O_RDONLY, 0) {
+        Result::Ok((fd, _errno)) => if fd < 0 {
+            0
+        } else {
+            widen_u64(wrapping_u32(fd))
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+/// A regular file holding `data`, open for reading and already unlinked.
+pub fn data_file(in data: Slice[u8]) -> u64 eff [Ffi[KernelFiles]] {
+    let made = match KernelFiles::creat(in DATA_PATH.as_bytes(), DATA_MODE) {
+        Result::Ok((fd, _errno)) => fd,
+        Result::Err(_) => -1,
+    };
+    let _ = KernelFiles::write(made, in data);
+    let _ = KernelFiles::close(made);
+    let file = open_path(in DATA_PATH);
+    let _ = KernelFiles::unlink(in DATA_PATH.as_bytes());
+    file
+}
+
+pub fn null_file() -> u64 eff [Ffi[KernelFiles]] {
+    open_path(in NULL_PATH)
+}
+
+/// A pipe with `data` written to it and its write end still open.
+pub fn pipe_holding(in data: Slice[u8]) -> PipeEnds eff [Ffi[KernelFiles]] {
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(0);
+    if KernelFiles::pipe(inout ends.as_slice_mut()) != 0 {
+        return PipeEnds { read: 0, write: 0 };
+    }
+    let pair = ends.try_get(0).unwrap_or(0);
+    let read = widen_u64(wrapping_u32(pair));
+    let write = widen_u64(wrapping_u32(pair >> HALF_BITS));
+    let _ = KernelFiles::write(wrapping_i32(wrapping_u32(write)), in data);
+    PipeEnds { read, write }
+}
+
+pub fn close_file(file: u64) eff [Ffi[KernelFiles]] {
+    let _ = KernelFiles::close(wrapping_i32(wrapping_u32(file)));
+}

@@ -1,0 +1,195 @@
+// What this host is, for a caller that reuses a result only on a host that
+// would compute it the same way: the program it runs, the libraries it maps
+// executable, the processor and the interfaces.
+use @vesper-std/cpu::{x86_cpuid};
+use @vesper-std/fs::{IoError, canonicalize_path, read_path};
+use self::bytes::{byte_at, copy_bytes, same_bytes};
+
+// Reading through this link names the file this process runs.
+const SELF_EXECUTABLE: Str = "/proc/self/exe";
+const SELF_MAPS: Str = "/proc/self/maps";
+// Marks what could not be determined.
+const UNKNOWN: Str = "unknown";
+pub const COMPILER_NAME: Str = "vesper";
+pub const TARGET_NAME: Str = "x86_64-unknown-linux-gnu";
+// The first fields of a line of `maps` are the range and the permissions, and
+// the path follows three more.
+const PERMISSIONS_FIELD: u64 = 1;
+const PATH_FIELD: u64 = 5;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const SLASH: u8 = 47;
+const EXECUTE: u8 = 120;
+const DELETED_SUFFIX: Str = " (deleted)";
+const BASIC_LEAF: u32 = 1;
+const EXTENDED_LEAF: u32 = 7;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_PER_WORD: u32 = 8;
+const HEX_BITS: u32 = 4;
+const HEX_MASK: u32 = 15;
+
+pub fn executable_path() -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        canonicalize_path(in SELF_EXECUTABLE.as_bytes())
+    } with {
+        return v => v,
+        raise(e, _) => copy_bytes(in UNKNOWN.as_bytes()),
+    }
+}
+
+// Where field `wanted` of `line`, split at spaces, starts, or the line's end.
+// The path is the last field, so it keeps any spaces in it.
+fn field_start(in line: Slice[u8], wanted: u64) -> u64 {
+    let mut field: u64 = 0;
+    let mut at: u64 = 0;
+    while at < line.len() {
+        while at < line.len() && byte_at(in line, at) == SPACE {
+            at = at +% 1;
+        }
+        if field == wanted {
+            return at;
+        }
+        while at < line.len() && byte_at(in line, at) != SPACE {
+            at = at +% 1;
+        }
+        field = field +% 1;
+    }
+    line.len()
+}
+
+fn executable_mapping(in line: Slice[u8]) -> bool {
+    let start = field_start(in line, PERMISSIONS_FIELD);
+    let mut at = start;
+    while at < line.len() && byte_at(in line, at) != SPACE {
+        if byte_at(in line, at) == EXECUTE {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn ends_with(in text: Slice[u8], suffix: Str) -> bool {
+    let tail = suffix.as_bytes();
+    text.len() >= tail.len() && same_bytes(in text[(text.len() -% tail.len())..text.len()], in tail)
+}
+
+fn comes_before(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let shorter = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in 0..shorter {
+        let first = byte_at(in left, i);
+        let second = byte_at(in right, i);
+        if first != second {
+            return first < second;
+        }
+    }
+    left.len() < right.len()
+}
+
+// The distinct paths of `found`, sorted. A process maps few files.
+fn sorted_paths(in found: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut last = ChunkSeq::new[u8]();
+    loop {
+        // The smallest path after the last one taken.
+        let mut next = found.len();
+        for i in 0..found.len() {
+            match found.try_get(i) {
+                Option::Some(path) => {
+                    if comes_before(in last.as_slice(), in path.as_slice())
+                        && precedes(in found.as_slice(), i, next)
+                    {
+                        next = i;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        match found.try_get(next) {
+            Option::Some(path) => {
+                last = copy_bytes(in path.as_slice());
+                r#out.push(copy_bytes(in path.as_slice()));
+            },
+            Option::None => return r#out,
+        }
+    }
+}
+
+// Whether path `i` comes before path `j`, or there is no path `j`.
+fn precedes(in found: Slice[ChunkSeq[u8]], i: u64, j: u64) -> bool {
+    match found.try_get(i) {
+        Option::Some(first) => match found.try_get(j) {
+            Option::Some(second) => comes_before(in first.as_slice(), in second.as_slice()),
+            Option::None => true,
+        },
+        Option::None => false,
+    }
+}
+
+// The files mapped executable into this process, sorted, or `None` when one of
+// them cannot be named.
+pub fn mapped_objects() -> Option[ChunkSeq[ChunkSeq[u8]]] eff [Ffi[StdFs]] {
+    let read: Option[ChunkSeq[u8]] = handle Fail[IoError] in {
+        Option::Some(read_path(in SELF_MAPS.as_bytes()))
+    } with {
+        return v => v,
+        raise(e, _) => Option::None,
+    };
+    let maps = match read {
+        Option::Some(text) => text,
+        Option::None => return Option::None,
+    };
+    let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut start: u64 = 0;
+    for end in 0..maps.len() {
+        if maps.try_get(end) != Option::Some(NEWLINE) {
+            continue;
+        }
+        let line = copy_bytes(in maps[start..end]);
+        start = end +% 1;
+        let text = line.as_slice();
+        let path_start = field_start(in text, PATH_FIELD);
+        if !executable_mapping(in text) || path_start >= text.len() {
+            continue;
+        }
+        let path = text[path_start..text.len()];
+        if byte_at(in path, 0) != SLASH {
+            continue;
+        }
+        if ends_with(in path, DELETED_SUFFIX) {
+            return Option::None;
+        }
+        paths.push(copy_bytes(in path));
+    }
+    if paths.is_empty() {
+        Option::None
+    } else {
+        Option::Some(sorted_paths(in paths))
+    }
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], value: u32) {
+    let digits = HEX_DIGITS.as_bytes();
+    for i in 0..HEX_PER_WORD {
+        let shift = (HEX_PER_WORD -% 1 -% i) *% HEX_BITS;
+        let digit = (wrapping_shr_u32(value, shift)) & HEX_MASK;
+        r#out.push(byte_at(in digits, widen_u64(digit)));
+    }
+}
+
+// The processor's feature words, as `cpuid` reports them.
+pub fn cpu_features() -> ChunkSeq[u8] eff [Ffi[StdCpu]] {
+    let (_, _, basic_c, basic_d) = x86_cpuid(BASIC_LEAF, 0);
+    let (_, extended_b, extended_c, extended_d) = x86_cpuid(EXTENDED_LEAF, 0);
+    let mut r#out = copy_bytes(in "x86_64:cpuid=".as_bytes());
+    push_hex(inout r#out, basic_c);
+    push_hex(inout r#out, basic_d);
+    push_hex(inout r#out, extended_b);
+    push_hex(inout r#out, extended_c);
+    push_hex(inout r#out, extended_d);
+    r#out
+}

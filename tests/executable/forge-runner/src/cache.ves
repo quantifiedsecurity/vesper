@@ -1,0 +1,687 @@
+// Execution caching with the real component: hits equal misses, keys bind
+// every execution input, and corrupt or stale entries are refused or
+// repaired.
+use @vesper-std/fs::{IoError, set_permissions, write_path};
+use @vesper/cas-store::store::object_path;
+use @vesper/forge-runner::bytes::{append, contains, copy_bytes, equal, text};
+use @vesper/forge-runner::cas::{publish, put_blob, read_blob};
+use @vesper/forge-runner::error::{ErrorKind, RunnerError};
+use @vesper/forge-runner::identity::{copy_identity, is_complete};
+use @vesper/forge-runner::key::DOMAIN_ARTIFACT;
+use @vesper/forge-runner::measure::hex_of;
+use @vesper/forge-runner::record::{
+    RawRecord,
+    RecordError,
+    RecordErrorKind,
+    RecordLimits,
+    decode_record,
+    encode_record,
+};
+use @vesper/forge-runner::request::{
+    MacroRequest,
+    RunKind,
+    add_arg,
+    add_input,
+    copy_request,
+    default_runner_limits,
+};
+use @vesper/forge-runner::runner::{
+    CachePolicy,
+    CacheStatus,
+    CorruptionPolicy,
+    ExecOptions,
+    MacroRunner,
+    PreparedExecution,
+    default_exec_options,
+    prepare,
+};
+use self::flat::{
+    E_CORRUPT,
+    E_DIVERGENT,
+    E_INCOMPLETE,
+    HIT,
+    MISS,
+    REPAIRED,
+    Ran,
+    UNCACHED,
+    VERIFIED,
+    expand,
+    no_run,
+    open,
+    ran_failure,
+    ran_status,
+    request,
+    run_prepared,
+    template_request,
+    words,
+};
+use self::world::{
+    Tally,
+    World,
+    expect,
+    input_dir,
+    macro_component,
+    new_world,
+    path,
+    quarantined,
+    records,
+    remove_world,
+};
+
+const PURE: Str = "{ let y = hash_into($input); y }";
+const SEEDED: Str = "f($seed, $input)";
+const WRITABLE_MODE: u32 = 420;
+
+fn options(cache: CachePolicy, on_corrupt: CorruptionPolicy) -> ExecOptions {
+    ExecOptions { cache, on_corrupt }
+}
+
+fn rw() -> ExecOptions { default_exec_options() }
+
+fn rerun() -> ExecOptions {
+    options(CachePolicy::CacheReadWrite, CorruptionPolicy::CorruptRerun)
+}
+
+fn uncached() -> ExecOptions {
+    options(CachePolicy::CacheUncached, CorruptionPolicy::CorruptFail)
+}
+
+// The key `request` prepares with `input`, empty when it is refused.
+fn key_of(in runner: MacroRunner, in req: MacroRequest, in input: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    handle Fail[RunnerError] in {
+        let prepared = prepare(in runner, in req, sink words(in input));
+        copy_bytes(in prepared.key.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn differs(
+    inout tally: Tally,
+    in runner: MacroRunner,
+    in base: ChunkSeq[u8],
+    in req: MacroRequest,
+    in input: Str,
+    in label: Str,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let key = key_of(in runner, in req, in input);
+    expect(inout tally, key.len() == 32 && !equal(in key.as_slice(), in base.as_slice()), in label);
+}
+
+fn identity_checks(inout tally: Tally, in runner: MacroRunner) eff [Ffi[StdFs]] {
+    expect(inout tally, is_complete(in runner.identity), in "the measured identity is complete");
+    expect(inout tally, runner.identity.executable.len() == 64, in "the executable digest is hex");
+    expect(
+        inout tally,
+        runner.identity.mapped_objects.len() == 64,
+        in "mapped objects are measured",
+    );
+}
+
+fn miss_then_hit(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    identity_checks(inout tally, in runner);
+    let dir = input_dir(in world, in "pure", in "t.vsp", in PURE);
+    let req = template_request(in component, in dir.as_slice());
+    let first = expand(inout runner, in req, in "1", rw());
+    expect(inout tally, ran_status(in first) == MISS, in "first run is a miss");
+    expect(inout tally, first.executed && first.newly_recorded, in "a miss executes and records");
+    expect(inout tally, first.fuel > 0, in "fuel is metered");
+    expect(inout tally, runner.executions == 1, in "one execution");
+    expect(
+        inout tally,
+        contains(in first.notes.as_slice(), in "tokens".as_bytes()),
+        in "a note names tokens",
+    );
+    expect(
+        inout tally,
+        equal(in first.texts.as_slice(), in "{ let y = hash_into ( 1 ) ; y }".as_bytes()),
+        in "the template expands",
+    );
+    let second = expand(inout runner, in req, in "1", rw());
+    expect(inout tally, ran_status(in second) == HIT, in "second run is a hit");
+    expect(inout tally, !second.executed && !second.newly_recorded, in "a hit does not execute");
+    expect(inout tally, runner.executions == 1, in "a hit counts no execution");
+    expect(inout tally, equal(in second.key.as_slice(), in first.key.as_slice()), in "same key");
+    expect(
+        inout tally,
+        equal(in second.record_id.as_slice(), in first.record_id.as_slice()),
+        in "same record",
+    );
+    expect(inout tally, second.fuel == first.fuel, in "same metering");
+    expect(
+        inout tally,
+        equal(in second.texts.as_slice(), in first.texts.as_slice()),
+        in "same tokens",
+    );
+    // A runner with no state reuses the record from the store.
+    let mut fresh = open(in world);
+    let third = expand(inout fresh, in req, in "1", rw());
+    expect(inout tally, ran_status(in third) == HIT, in "a fresh runner hits");
+    expect(inout tally, fresh.executions == 0, in "a fresh runner executes nothing");
+}
+
+fn keys_bind_inputs(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let dir = input_dir(in world, in "seeded", in "t.vsp", in SEEDED);
+    let base = template_request(in component, in dir.as_slice());
+    let k0 = key_of(in runner, in base, in "a");
+    let again = key_of(in runner, in base, in "a");
+    expect(
+        inout tally,
+        k0.len() == 32 && equal(in k0.as_slice(), in again.as_slice()),
+        in "keys are deterministic",
+    );
+
+    // A custom section: still a valid component, different bytes.
+    let mut extended = copy_bytes(in component);
+    extended.push(0);
+    extended.push(4);
+    extended.push(3);
+    extended.extend(in "vfr".as_bytes());
+    let mut other = copy_request(in base);
+    other.component = extended;
+    differs(inout tally, in runner, in k0, in other, in "a", in "component bytes are keyed");
+    differs(inout tally, in runner, in k0, in base, in "b", in "input tokens are keyed");
+    let mut args = copy_request(in base);
+    add_arg(inout args, in "span=1:2:3");
+    differs(inout tally, in runner, in k0, in args, in "a", in "arguments are keyed");
+    let mut kind = copy_request(in base);
+    kind.kind = RunKind::RunDerive;
+    differs(inout tally, in runner, in k0, in kind, in "a", in "the kind is keyed");
+
+    let changed = input_dir(in world, in "seeded2", in "t.vsp", in "f($seed, $input) ");
+    let input = template_request(in component, in changed.as_slice());
+    differs(inout tally, in runner, in k0, in input, in "a", in "input contents are keyed");
+    let same_contents = input_dir(in world, in "seeded3", in "t.vsp", in SEEDED);
+    let moved = template_request(in component, in same_contents.as_slice());
+    let moved_key = key_of(in runner, in moved, in "a");
+    expect(
+        inout tally,
+        equal(in moved_key.as_slice(), in k0.as_slice()),
+        in "host directories are not keyed",
+    );
+    let mut mount = request(in component, in "template");
+    add_arg(inout mount, in "/in/tpl/t.vsp");
+    add_input(inout mount, in dir.as_slice(), in "/in/other");
+    differs(inout tally, in runner, in k0, in mount, in "a", in "the guest path is keyed");
+
+    let mut seed = copy_request(in base);
+    seed.determinism.random_seed = 1;
+    differs(inout tally, in runner, in k0, in seed, in "a", in "the seed is keyed");
+    let mut clock = copy_request(in base);
+    clock.determinism.wall_clock_ns = 5;
+    differs(inout tally, in runner, in k0, in clock, in "a", in "the clock is keyed");
+    let mut fuel = copy_request(in base);
+    fuel.limits.fuel = fuel.limits.fuel -% 1;
+    differs(inout tally, in runner, in k0, in fuel, in "a", in "fuel is keyed");
+    let mut transport = copy_request(in base);
+    transport.limits.transport.max_tokens = transport.limits.transport.max_tokens -% 1;
+    differs(inout tally, in runner, in k0, in transport, in "a", in "transport limits are keyed");
+    let mut backstop = copy_request(in base);
+    backstop.limits.wall_clock_backstop_ns = backstop.limits.wall_clock_backstop_ns -% 1;
+    differs(inout tally, in runner, in k0, in backstop, in "a", in "the backstop is keyed");
+
+    let mut identity = copy_identity(in runner.identity);
+    identity.executable = text(
+        in "0000000000000000000000000000000000000000000000000000000000000000"
+    );
+    runner.identity = identity;
+    differs(inout tally, in runner, in k0, in base, in "a", in "the host identity is keyed");
+}
+
+fn settings_are_observable(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let dir = input_dir(in world, in "seeded", in "t.vsp", in "hash_into($seed, $clock)");
+    let req = template_request(in component, in dir.as_slice());
+    let one = expand(inout runner, in req, in "", uncached());
+    let two = expand(inout runner, in req, in "", uncached());
+    expect(inout tally, ran_status(in one) == UNCACHED, in "uncached status");
+    expect(
+        inout tally,
+        equal(in one.record_id.as_slice(), in two.record_id.as_slice()),
+        in "runs are deterministic",
+    );
+    expect(inout tally, records(in world) == 0, in "uncached runs publish nothing");
+    expect(
+        inout tally,
+        contains(in one.texts.as_slice(), in ", 0 )".as_bytes()),
+        in "the clock is fixed",
+    );
+
+    let mut seeded = copy_request(in req);
+    seeded.determinism.random_seed = 99;
+    seeded.determinism.wall_clock_ns = 7000000000;
+    let three = expand(inout runner, in seeded, in "", uncached());
+    expect(
+        inout tally,
+        !equal(in three.record_id.as_slice(), in one.record_id.as_slice()),
+        in "settings change output",
+    );
+    expect(
+        inout tally,
+        !equal(in three.texts.as_slice(), in one.texts.as_slice()),
+        in "the seed reaches the guest",
+    );
+    expect(
+        inout tally,
+        contains(in three.texts.as_slice(), in ", 7 )".as_bytes()),
+        in "the clock reaches the guest",
+    );
+
+    let published = expand(inout runner, in req, in "", rw());
+    expect(inout tally, ran_status(in published) == MISS, in "default publishes");
+    let before = runner.executions;
+    let verified = expand(
+        inout runner,
+        in req,
+        in "",
+        options(CachePolicy::CacheVerify, CorruptionPolicy::CorruptFail),
+    );
+    expect(inout tally, ran_status(in verified) == VERIFIED, in "verify status");
+    expect(
+        inout tally,
+        verified.executed && !verified.newly_recorded,
+        in "verify executes without recording",
+    );
+    expect(
+        inout tally,
+        equal(in verified.record_id.as_slice(), in published.record_id.as_slice()),
+        in "verify matches",
+    );
+    expect(inout tally, runner.executions == before +% 1, in "verify counts");
+}
+
+fn incomplete_identity(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let mut identity = copy_identity(in runner.identity);
+    identity.executable = ChunkSeq::new[u8]();
+    runner.identity = identity;
+    let dir = input_dir(in world, in "pure", in "t.vsp", in "hash_into(1)");
+    let req = template_request(in component, in dir.as_slice());
+    let refused = expand(inout runner, in req, in "", rw());
+    expect(
+        inout tally,
+        ran_failure(in refused) == E_INCOMPLETE,
+        in "an incomplete identity refuses the cache",
+    );
+    expect(
+        inout tally,
+        equal(in refused.first_name.as_slice(), in "executable".as_bytes()),
+        in "the missing part is named",
+    );
+    let plain = expand(inout runner, in req, in "", uncached());
+    expect(inout tally, ran_status(in plain) == UNCACHED, in "uncached still runs");
+    expect(inout tally, records(in world) == 0, in "nothing is recorded");
+}
+
+// Makes `path` writable and replaces its contents.
+fn overwrite(in file: Slice[u8], in contents: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    match String::from_utf8(in file) {
+        Option::Some(s) => set_permissions(in s.as_str(), WRITABLE_MODE),
+        Option::None => {},
+    }
+    write_path(in file, in contents.as_bytes());
+}
+
+// The path of a blob in the store.
+fn object_file(in runner: MacroRunner, in id: Slice[u8]) -> ChunkSeq[u8] {
+    object_path(in runner.store.as_slice(), in id)
+}
+
+fn record_file(in runner: MacroRunner, in key: Slice[u8]) -> ChunkSeq[u8] {
+    let hex = hex_of(in key);
+    let mut r#out = copy_bytes(in runner.store.as_slice());
+    append(inout r#out, in "/derivations/v1/");
+    r#out.extend(in hex[0..2]);
+    append(inout r#out, in "/");
+    r#out.extend(in hex.as_slice());
+    r#out
+}
+
+struct Published {
+    req: MacroRequest,
+    prepared: PreparedExecution,
+    first: Ran,
+}
+
+// A first run of a constant template, which records it.
+fn published(
+    inout tally: Tally,
+    inout runner: MacroRunner,
+    in world: World,
+    in component: Slice[u8],
+) -> Published
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[IoError], Fail[RunnerError]] {
+    let dir = input_dir(in world, in "pure", in "t.vsp", in "hash_into(1)");
+    let req = template_request(in component, in dir.as_slice());
+    let prepared = prepare(in runner, in req, sink words(in ""));
+    let first = run_prepared(inout runner, in prepared, rw());
+    expect(inout tally, ran_status(in first) == MISS, in "published: first run is a miss");
+    Published { req, prepared, first }
+}
+
+fn limits_of(in runner: MacroRunner, in req: MacroRequest) -> RecordLimits {
+    RecordLimits {
+        transport: req.limits.transport,
+        max_stdio_bytes: req.limits.max_stdio_bytes,
+        max_record_bytes: runner.caps.max_record_bytes,
+    }
+}
+
+fn stored_bytes(in runner: MacroRunner, in id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    read_blob(in runner.store.as_slice(), in id)
+}
+
+// The raw record stored as `id`, decoded under `limits`.
+fn stored_record(in bytes: Slice[u8], limits: RecordLimits) -> Option[RawRecord] {
+    handle Fail[RecordError] in {
+        Option::Some(decode_record(in bytes, limits))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn put_artifact(in runner: MacroRunner, in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    put_blob(in runner.store.as_slice(), DOMAIN_ARTIFACT, in bytes)
+}
+
+fn record_for(in runner: MacroRunner, in prepared: PreparedExecution, in id: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let _ = publish(in runner.store.as_slice(), in prepared.derivation.as_slice(), in id);
+}
+
+fn seeded_request(in base: MacroRequest, seed: u64) -> MacroRequest {
+    let mut req = copy_request(in base);
+    req.determinism.random_seed = seed;
+    req
+}
+
+// One cached record claiming `fuel` and `memory` for the request seeded with
+// `seed`; the run that follows reads it.
+fn metered(
+    inout runner: MacroRunner,
+    in source: Published,
+    seed: u64,
+    fuel: u64,
+    memory: u64,
+) -> Ran eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let req = seeded_request(in source.req, seed);
+    let prepared = prepare(in runner, in req, sink words(in ""));
+    let bytes = stored_bytes(in runner, in source.first.record_id.as_slice());
+    match stored_record(in bytes.as_slice(), limits_of(in runner, in req)) {
+        Option::Some(found) => {
+            let mut record = found;
+            record.key = copy_bytes(in prepared.key.as_slice());
+            record.fuel_consumed = fuel;
+            record.peak_memory_bytes = memory;
+            let encoded = encode_record(in record);
+            let id = put_artifact(in runner, in encoded.as_slice());
+            record_for(in runner, in prepared, in id.as_slice());
+            run_prepared(inout runner, in prepared, rw())
+        },
+        Option::None => no_run(),
+    }
+}
+
+fn metering_is_bounded(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let source = published(inout tally, inout runner, in world, in component);
+    let fuel = source.req.limits.fuel;
+    let memory = source.req.limits.max_memory_bytes;
+    let within = metered(inout runner, in source, 1, fuel, memory);
+    expect(inout tally, ran_status(in within) == HIT, in "metering at the limits is accepted");
+    let over_fuel = metered(inout runner, in source, 2, fuel +% 1, 0);
+    expect(
+        inout tally,
+        ran_failure(in over_fuel) == E_CORRUPT,
+        in "metered fuel above the request",
+    );
+    let over_memory = metered(inout runner, in source, 3, 0, memory +% 1);
+    expect(
+        inout tally,
+        ran_failure(in over_memory) == E_CORRUPT,
+        in "metered memory above the request",
+    );
+    expect(inout tally, runner.executions == 1, in "cached metering never executes");
+}
+
+fn corrupt_output(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let source = published(inout tally, inout runner, in world, in component);
+    let file = object_file(in runner, in source.first.record_id.as_slice());
+    overwrite(in file.as_slice(), in "VFRX tampered");
+    let refused = run_prepared(inout runner, in source.prepared, rw());
+    expect(inout tally, ran_failure(in refused) == E_CORRUPT, in "a tampered output is refused");
+    let before = runner.executions;
+    let fixed = run_prepared(inout runner, in source.prepared, rerun());
+    expect(inout tally, ran_status(in fixed) == REPAIRED, in "rerun repairs the output");
+    expect(
+        inout tally,
+        equal(in fixed.record_id.as_slice(), in source.first.record_id.as_slice()),
+        in "the repaired output is the same",
+    );
+    expect(inout tally, runner.executions == before +% 1, in "repair executes once");
+    expect(inout tally, quarantined(in world) == 1, in "the tampered object is quarantined");
+    let again = run_prepared(inout runner, in source.prepared, rw());
+    expect(inout tally, ran_status(in again) == HIT, in "a repaired entry hits");
+}
+
+fn corrupt_derivation(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let source = published(inout tally, inout runner, in world, in component);
+    let file = record_file(in runner, in source.prepared.key.as_slice());
+    overwrite(in file.as_slice(), in "VLDR garbage");
+    let refused = run_prepared(inout runner, in source.prepared, rw());
+    expect(inout tally, ran_failure(in refused) == E_CORRUPT, in "a corrupt record is refused");
+    let fixed = run_prepared(inout runner, in source.prepared, rerun());
+    expect(inout tally, ran_status(in fixed) == REPAIRED, in "rerun repairs the record");
+    expect(
+        inout tally,
+        equal(in fixed.record_id.as_slice(), in source.first.record_id.as_slice()),
+        in "the repaired record names the same output",
+    );
+    let again = run_prepared(inout runner, in source.prepared, rw());
+    expect(inout tally, ran_status(in again) == HIT, in "a repaired record hits");
+}
+
+// The result of running a request seeded with `seed` against a record that
+// names `id`.
+fn crossed(inout runner: MacroRunner, in source: Published, seed: u64, in id: Slice[u8]) -> Ran
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let req = seeded_request(in source.req, seed);
+    let prepared = prepare(in runner, in req, sink words(in ""));
+    record_for(in runner, in prepared, in id);
+    run_prepared(inout runner, in prepared, rw())
+}
+
+fn refused_because(in ran: Ran, in reason: Str) -> bool {
+    ran_failure(in ran) == E_CORRUPT && contains(in ran.message.as_slice(), in reason.as_bytes())
+}
+
+fn crossed_records(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let source = published(inout tally, inout runner, in world, in component);
+    let other = seeded_request(in source.req, 5);
+    let other_prepared = prepare(in runner, in other, sink words(in ""));
+    expect(
+        inout tally,
+        !equal(in other_prepared.key.as_slice(), in source.prepared.key.as_slice()),
+        in "another seed has another key",
+    );
+    let wrong = crossed(inout runner, in source, 5, in source.first.record_id.as_slice());
+    expect(
+        inout tally,
+        refused_because(in wrong, in "another execution"),
+        in "a crossed output is refused",
+    );
+    let divergent = run_prepared(inout runner, in other_prepared, rerun());
+    expect(
+        inout tally,
+        ran_failure(in divergent) == E_DIVERGENT,
+        in "a crossed record is never replaced",
+    );
+
+    let garbage = put_artifact(in runner, in "not a record".as_bytes());
+    let junk = crossed(inout runner, in source, 6, in garbage.as_slice());
+    expect(inout tally, refused_because(in junk, in "BadMagic"), in "a junk blob is refused");
+
+    let mut huge: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..(runner.caps.max_record_bytes +% 1) {
+        huge.push(120);
+    }
+    let big_id = put_artifact(in runner, in huge.as_slice());
+    let big = crossed(inout runner, in source, 7, in big_id.as_slice());
+    expect(inout tally, refused_because(in big, in "exceeds"), in "an oversized object is refused");
+
+    let original = run_prepared(inout runner, in source.prepared, rw());
+    expect(inout tally, ran_status(in original) == HIT, in "the original entry is untouched");
+}
+
+fn records_are_bounded(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let source = published(inout tally, inout runner, in world, in component);
+    let bytes = stored_bytes(in runner, in source.first.record_id.as_slice());
+    let mut limits = limits_of(in runner, in source.req);
+    let loose = stored_record(in bytes.as_slice(), limits);
+    expect(inout tally, loose.is_some(), in "the record decodes under its limits");
+    limits.transport.max_tokens = 2;
+    let over = handle Fail[RecordError] in {
+        let _ = decode_record(in bytes.as_slice(), limits);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => match e.kind {
+            RecordErrorKind::RecOverLimit => equal(in e.field.as_slice(), in "tokens".as_bytes()),
+            _ => false,
+        },
+    };
+    expect(inout tally, over, in "a stricter request refuses the record");
+}
+
+// Runs every cache scenario, each in its own world.
+pub fn cache_scenarios(inout tally: Tally)
+    eff [
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Ffi[StdEnv],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let w1 = new_world(in "miss");
+    let component = macro_component(in w1);
+    miss_then_hit(inout tally, in w1, in component.as_slice());
+    remove_world(in w1);
+    let w2 = new_world(in "keys");
+    keys_bind_inputs(inout tally, in w2, in component.as_slice());
+    remove_world(in w2);
+    let w3 = new_world(in "settings");
+    settings_are_observable(inout tally, in w3, in component.as_slice());
+    remove_world(in w3);
+    let w4 = new_world(in "identity");
+    incomplete_identity(inout tally, in w4, in component.as_slice());
+    remove_world(in w4);
+    let w5 = new_world(in "metering");
+    metering_is_bounded(inout tally, in w5, in component.as_slice());
+    remove_world(in w5);
+    let w6 = new_world(in "output");
+    corrupt_output(inout tally, in w6, in component.as_slice());
+    remove_world(in w6);
+    let w7 = new_world(in "derivation");
+    corrupt_derivation(inout tally, in w7, in component.as_slice());
+    remove_world(in w7);
+    let w8 = new_world(in "crossed");
+    crossed_records(inout tally, in w8, in component.as_slice());
+    remove_world(in w8);
+    let w9 = new_world(in "bounded");
+    records_are_bounded(inout tally, in w9, in component.as_slice());
+    remove_world(in w9);
+}

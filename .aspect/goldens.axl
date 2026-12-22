@@ -13,15 +13,16 @@ implementation.
 With `BASE_SHA` set (a pull request), a replay runs only when a file it depends
 on changed since the merge base: its own package, the packages it depends on
 through Loom.toml (the replayed library and the golden library), the Rust of a
-native library it links, or this task.
+native library it links, the sandbox program it runs, or this task.
 The command-line replays always run: they cost seconds and test the compiler.
 Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
-load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool")
+load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
+load("./lib/wasmtime-c-api.axl", "c_api_host", "c_api_libraries")
 
 _GOLDEN_EXTENSIONS = ["*.calls", "*.golden", "*.live"]
 _GOLDEN_DIRECTORY = "/data/"
@@ -70,6 +71,15 @@ _PULSE_RT_LINKED = ["tests/executable/pulse-rt", "tests/executable/pulse-session
 # The Rust compiled into that library. A change to it runs those replays too: their Loom
 # dependency reaches only the runtime's Vesper package.
 _PULSE_RT_SOURCES = ["crates/vesper-fiber-abi", "crates/vesper-port-abi", "crates/vesper-pulse", "crates/vesper-pulse-rt"]
+# The forge-runner replay runs components in the Loom sandbox: the variable it reads the sandbox
+# program from, the package that program is built from, and the pins of the Wasmtime library it
+# links. A change to either runs the replay too: its Loom dependencies do not reach them.
+_SANDBOX_REPLAY = "tests/executable/forge-runner"
+_SANDBOX_PACKAGE = "packages/vesper-loom-step"
+_SANDBOX_PINS = ".aspect/lib/wasmtime-c-api.axl"
+_SANDBOX_VARIABLE = "VESPER_LOOM_STEP"
+_SANDBOX_EXECUTABLE = "/vesper-loom-step"
+_SANDBOX_SCRATCH_PREFIX = "vesper-goldens-sandbox-"
 # Replay packages that drive the compiler as a process. They need the host's
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
@@ -182,6 +192,8 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
         directories = _closure(ctx, root, package)
         if package in _PULSE_RT_LINKED:
             directories = directories + _PULSE_RT_SOURCES
+        if package == _SANDBOX_REPLAY:
+            directories = directories + _closure(ctx, root, _SANDBOX_PACKAGE) + [_SANDBOX_PINS]
         if package.startswith(_WARP_KEYS_LINKED_PREFIXES):
             directories = directories + [WARP_KEYS_DIRECTORY]
         if package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
@@ -221,8 +233,22 @@ def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, w
         argv += [_LINK_SEARCH_FLAG, warp_keys_dir]
     return argv
 
-def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str) -> dict:
+# The environment of the sandbox replay: the program built from the sandbox package with the
+# workspace compiler, and where the loader finds the Wasmtime library it links.
+def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict:
+    work = scratch_dir(ctx, _SANDBOX_SCRATCH_PREFIX)
+    libraries = c_api_libraries(ctx, work)
+    program = work + _SANDBOX_EXECUTABLE
+    built = command(ctx, vesper, ["build", _SANDBOX_PACKAGE, "-o", program, _LINK_SEARCH_FLAG, libraries], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not built.status.success:
+        ctx.std.io.stderr.write(built.stderr)
+        ctx.std.process.exit(1, "%s did not build" % _SANDBOX_PACKAGE)
+    return {_SANDBOX_VARIABLE: program, _LOADER_PATH_VARIABLE: libraries}
+
+def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
+    if package == _SANDBOX_REPLAY:
+        environment.update(sandbox)
     if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
         environment[_CRYPTO_VARIABLE] = crypto_dir
     return environment
@@ -264,7 +290,7 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, warp_keys_dir: str) -> list[str]:
+def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, sandbox: dict, warp_keys_dir: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
     originals = {}
@@ -311,7 +337,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
         ctx,
         run_exes,
         workers,
-        lambda _idx, pair, _log: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair, _log: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, sandbox)).stdout("piped").stderr("piped").spawn(),
     )
     exe_run_by_idx = {pair[0]: exe_run_outputs[pos] for pos, pair in enumerate(run_exes)}
     unit_outputs = run_pool(
@@ -363,7 +389,7 @@ def catch_device_mutants(ctx: TaskContext, vesper: str, root: str, packages: lis
         items += [(package, mutant, closure) for mutant in _load_mutants(ctx, root, package)]
     errors = []
     for wave in _mutant_waves(items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", ""))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", "", "", {}, ""))
     return errors
 
 def _test_goldens(ctx: TaskContext) -> int:
@@ -376,6 +402,9 @@ def _test_goldens(ctx: TaskContext) -> int:
     if base:
         packages = _affected(ctx, root, packages, base)
         ctx.std.io.stdout.write("golden replay: %d of %d package(s) depend on files changed since %s\n" % (len(packages), tracked, base))
+    if _SANDBOX_REPLAY in packages and not c_api_host(ctx):
+        packages = [p for p in packages if p != _SANDBOX_REPLAY]
+        ctx.std.io.stdout.write("golden replay: %s skipped, the sandbox builds on Linux x86-64 only\n" % _SANDBOX_REPLAY)
     vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     workers = memory_capped_workers(ctx, root, _REPLAY_MIB_PER_WORKER, _REPLAY_RESERVE_MIB)
     errors = []
@@ -390,6 +419,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx.defer(lambda: ctx.std.fs.remove_dir_all(warp_keys_dir))
         build_warp_keys(ctx, root, warp_keys_dir)
     native_dir = _build_native_stubs(ctx, root, unit_packages)
+    sandbox = _build_sandbox(ctx, vesper, root) if _SANDBOX_REPLAY in exe_packages else {}
     passed = {}
 
     exe_stages = []
@@ -411,7 +441,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx,
         runnable_exe,
         workers,
-        lambda _idx, item, _log: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, item, _log: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox)).stdout("piped").stderr("piped").spawn(),
     )
     exe_result_by_idx = {item[0]: exe_results[pos] for pos, item in enumerate(runnable_exe)}
     for idx, package in enumerate(exe_packages):
@@ -457,7 +487,7 @@ def _test_goldens(ctx: TaskContext) -> int:
             for mutant in mutants:
                 mutant_items.append((package, mutant, closure))
     for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, warp_keys_dir))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, sandbox, warp_keys_dir))
 
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
     for error in errors:

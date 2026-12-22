@@ -1,0 +1,86 @@
+// The forge runner against the real sandbox shim and the committed macro
+// component: caching, hostile guests and requests, and typed quotations.
+use @vesper-std/fs::{IoError, error_text};
+use @vesper/forge-runner::error::{RunnerError, error_message};
+use self::cache::cache_scenarios;
+use self::hostile::hostile_scenarios;
+use self::quote::quote_scenarios;
+
+// How many expectations each group of scenarios makes, so a scenario that
+// stops running is noticed.
+const EXPECTED: Str = include_str("data/expectations.golden");
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const DIGIT_ZERO: u64 = 48;
+const DECIMAL_BASE: u64 = 10;
+use @vesper/forge-runner::bytes::{append, text};
+use self::world::{Tally, broken, expect, finish, new_tally};
+
+// The count on line `group` of the expectations.
+fn expected(group: u64) -> u64 {
+    let bytes = EXPECTED.as_bytes();
+    let mut line: u64 = 0;
+    let mut counting = false;
+    let mut n: u64 = 0;
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        if b == NEWLINE {
+            line +%= 1;
+            counting = false;
+        } else if b == SPACE {
+            counting = line == group;
+        } else if counting {
+            n = n *% DECIMAL_BASE +% (widen_u64(widen_u32(b)) -% DIGIT_ZERO);
+        }
+    }
+    n
+}
+
+// Why the scenarios stopped early: `what` failed with `detail`.
+fn stopped(in what: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = text(in what);
+    append(inout message, in ": ");
+    message.extend(in detail);
+    message
+}
+
+// Runs every scenario and answers what stopped them early, empty when nothing
+// did. A `raise` arm answers, because what it changes outside itself is lost.
+fn run_all(inout tally: Tally) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    handle Fail[RunnerError] in {
+        handle Fail[IoError] in {
+            cache_scenarios(inout tally);
+            let cached = tally.checks;
+            hostile_scenarios(inout tally);
+            let hostile = tally.checks -% cached;
+            quote_scenarios(inout tally);
+            let quoted = tally.checks -% cached -% hostile;
+            expect(inout tally, cached == expected(0), in "every cache expectation runs");
+            expect(inout tally, hostile == expected(1), in "every hostile expectation runs");
+            expect(inout tally, quoted == expected(2), in "every quotation expectation runs");
+            ChunkSeq::new[u8]()
+        } with {
+            return v => v,
+            raise(e, _k) => {
+                let detail = error_text(e);
+                stopped(in "filesystem", in detail.as_slice())
+            },
+        }
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let detail = error_message(in e);
+            stopped(in "runner", in detail.as_slice())
+        },
+    }
+}
+
+fn main() -> i64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut tally = new_tally();
+    let early = run_all(inout tally);
+    if !early.is_empty() {
+        broken(inout tally.failures, in early.as_slice());
+    }
+    finish(in tally)
+}

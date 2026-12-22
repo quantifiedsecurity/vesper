@@ -8,7 +8,6 @@ use super::codec as k;
 use super::codec::Head;
 #[cfg(feature = "abba-reference")]
 use super::codec::reference as k;
-use super::kafka::KafkaBinding;
 use super::wire::{KafkaCompression, KafkaRecord, ProducerStamp, encode_batch};
 use crate::{FNV_OFFSET, FNV_PRIME};
 use std::collections::BTreeMap;
@@ -64,9 +63,6 @@ struct Canned {
     init: Vec<u8>,
     add_partitions: Vec<u8>,
     list_offsets: Vec<u8>,
-    join: Vec<u8>,
-    sync: Vec<u8>,
-    bindings: Vec<KafkaBinding>,
     offsets: Vec<(String, i32, i64, String)>,
     framed: Vec<u8>,
 }
@@ -173,29 +169,6 @@ fn canned() -> &'static Canned {
         let mut list_offsets = B::default();
         list_offsets.i32(0).i32(1).s(TOPIC).i32(1);
         list_offsets.i32(0).i16(0).i64(-1).i64(8_990).i32(0);
-        let bindings: Vec<KafkaBinding> = (0..3)
-            .map(|p| KafkaBinding {
-                topic: TOPIC.to_string(),
-                partition: p,
-            })
-            .collect();
-        let sub = k::subscription(&bindings).expect("subscription");
-        let mut join = B::default();
-        join.i32(0)
-            .i16(0)
-            .i32(7)
-            .s("range")
-            .s(MEMBER)
-            .s(MEMBER)
-            .i32(2);
-        for m in [MEMBER, "flux-2-0b1c"] {
-            join.s(m).i16(-1).bytes(&sub);
-        }
-        let mut parts = BTreeMap::new();
-        parts.insert(TOPIC.to_string(), vec![0, 2]);
-        let assignment = k::assignment(&parts).expect("assignment");
-        let mut sync = B::default();
-        sync.i32(0).i16(0).bytes(&assignment);
         let offsets = (0..3)
             .map(|p| {
                 (
@@ -221,9 +194,6 @@ fn canned() -> &'static Canned {
             init: init.0,
             add_partitions: add_partitions.0,
             list_offsets: list_offsets.0,
-            join: join.0,
-            sync: sync.0,
-            bindings,
             offsets,
             framed: framed.0,
         }
@@ -265,34 +235,6 @@ pub(crate) fn kafka_wire_rounds(rounds: u64) -> u64 {
             h,
             i64::from(k::find_coordinator(&c.coordinator).expect("coordinator").0),
         );
-        // Group membership.
-        let sub = k::subscription(&c.bindings).expect("subscription");
-        h = fnv(h, &sub);
-        h = fnv(
-            h,
-            &k::join_group_request(hd, GROUP, 30_000, 60_000, MEMBER, None, "range", &sub)
-                .expect(ok),
-        );
-        let joined = k::join_group(&c.join).expect("join");
-        h = n(h, joined.members.len() as i64);
-        let mut parts = BTreeMap::new();
-        parts.insert(TOPIC.to_string(), vec![0, 2]);
-        let asg = k::assignment(&parts).expect("assignment");
-        let assignments = vec![
-            (MEMBER.to_string(), asg.clone()),
-            ("flux-2-0b1c".to_string(), asg),
-        ];
-        h = fnv(
-            h,
-            &k::sync_group_request(hd, GROUP, 7, MEMBER, None, &assignments).expect(ok),
-        );
-        let mine = k::sync_group(&c.sync).expect("sync");
-        h = n(h, k::parse_assignment(&mine).expect("parse").len() as i64);
-        h = fnv(
-            h,
-            &k::heartbeat_request(hd, GROUP, 7, MEMBER, None).expect(ok),
-        );
-        k::code(&c.code, "heartbeat").expect("heartbeat");
         // Positions.
         h = fnv(
             h,

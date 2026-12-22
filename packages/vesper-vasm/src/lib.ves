@@ -13,8 +13,7 @@
 // `role.reg` operand by the routine's ledger, and each parameter's register
 // by the target's calling convention. A symbol an instruction names must be
 // defined by the same file for the same target. `check.ves` checks each
-// routine's write lists, register lists, frame and calls. The hazard sigils
-// are not checked.
+// routine's write lists, hazard sigils, register lists, frame and calls.
 
 use @vesper/asm::{
     ARCH_AARCH64,
@@ -32,6 +31,7 @@ use self::check::{
     FINDING_NONE,
     FINDING_PRESERVE,
     FINDING_RETURN,
+    FINDING_SIGIL,
     FINDING_STACK,
     FINDING_STUB,
     FINDING_SWITCH,
@@ -45,6 +45,10 @@ use self::check::{
     Line,
     Program,
     Routine,
+    SIGIL_CONTROL,
+    SIGIL_FENCE,
+    SIGIL_NONE,
+    SIGIL_STACK,
     Set,
     check,
     new_program,
@@ -741,6 +745,24 @@ fn put_finding(inout m: ChunkSeq[u8], in source: Slice[u8], e: VasmError) {
             put_registers(inout m, e.target, registers);
         }
         put(inout m, in " (E0837)");
+        return;
+    }
+    if e.detail >= FINDING_SIGIL {
+        let sigil = e.detail -% FINDING_SIGIL;
+        put(inout m, in "this statement takes ");
+        put(
+            inout m,
+            in if sigil == SIGIL_CONTROL {
+                "the `>>` sigil"
+            } else if sigil == SIGIL_FENCE {
+                "the `!!` sigil"
+            } else if sigil == SIGIL_STACK {
+                "the `~~` sigil"
+            } else {
+                "no sigil"
+            },
+        );
+        put(inout m, in " (E0838)");
         return;
     }
     put_quoted(inout m, in "routine ", in source, at, in "");
@@ -1535,6 +1557,7 @@ fn parse_blocks(
                     written: no_registers(),
                     calls: false,
                     stores: false,
+                    sigil: SIGIL_NONE,
                 },
             );
             put(inout text, in ":\n");
@@ -1550,6 +1573,7 @@ fn parse_blocks(
                     written: left.written,
                     calls: left.calls,
                     stores: left.stores,
+                    sigil: left.sigil,
                 },
             );
             put(inout text, in "\n");
@@ -2066,6 +2090,7 @@ struct Statement {
     written: ChunkSeq[u64],
     // Whether the spine is `?`, which writes only flags.
     flags_only: bool,
+    sigil: u64,
 }
 
 // What a statement's left side names.
@@ -2073,6 +2098,7 @@ copy struct LeftSide {
     written: Set,
     calls: bool,
     stores: bool,
+    sigil: u64,
 }
 
 fn operand_count(in s: Statement) -> u64 {
@@ -2165,11 +2191,18 @@ fn width_fits(in source: Slice[u8], name: Range, width: u64) -> bool {
     }
 }
 
-// The tokens `from..stop` of one statement, without its hazard sigil.
+// The tokens `from..stop` of one statement, its hazard sigil apart.
 fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) -> Statement
     eff [Fail[VasmError]] {
     let mut i = from;
-    if listed(in source, range_of(token_at(in file, i)), in SIGILS) != NOT_FOUND {
+    let marked = listed(in source, range_of(token_at(in file, i)), in SIGILS);
+    let sigil = if marked == NOT_FOUND {
+        SIGIL_NONE
+    } else {
+        // `SIGILS` lists them in the order of their numbers.
+        SIGIL_CONTROL +% marked
+    };
+    if sigil != SIGIL_NONE {
         i = i +% 1;
     }
     let mut spine = SPINE_WRITE;
@@ -2241,7 +2274,7 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
     if !width_fits(in source, name, width) {
         refuse_token(ERROR_TAG, mnemonic);
     }
-    Statement { spine, mnemonic, name, width, operands, place, written, flags_only }
+    Statement { spine, mnemonic, name, width, operands, place, written, flags_only, sigil }
 }
 
 fn left_side(
@@ -2270,7 +2303,7 @@ fn left_side(
         }
         written = union(written, named);
     }
-    LeftSide { written, calls, stores: s.spine == SPINE_STORE }
+    LeftSide { written, calls, stores: s.spine == SPINE_STORE, sigil: s.sigil }
 }
 
 fn is_register(target: u64, in source: Slice[u8], at: Range) -> bool {

@@ -1,0 +1,119 @@
+// Reading and writing the protocol's integers and strings.
+use self::bytes::{byte_at, copy_bytes};
+
+const BYTE_BITS: u64 = 8;
+const SHORT_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+
+// A place in a request. Once something is missing or wrong, `failure` says
+// what, and every later read answers nothing.
+pub struct Cursor {
+    pub at: u64,
+    pub failure: Str,
+}
+
+pub fn cursor() -> Cursor {
+    Cursor { at: 0, failure: "" }
+}
+
+pub fn failed(in c: Cursor) -> bool {
+    !c.failure.as_bytes().is_empty()
+}
+
+pub fn fail_with(inout c: Cursor, why: Str) {
+    if !failed(in c) {
+        c.failure = why;
+    }
+}
+
+// Whether `count` more bytes are there, and moves past them if so.
+fn advance(in request: Slice[u8], inout c: Cursor, count: u64) -> bool {
+    if failed(in c) || count > request.len() -% c.at {
+        fail_with(inout c, "truncated request");
+        return false;
+    }
+    c.at = c.at +% count;
+    true
+}
+
+pub fn take_bytes(in request: Slice[u8], inout c: Cursor, count: u64) -> ChunkSeq[u8] {
+    let start = c.at;
+    if !advance(in request, inout c, count) {
+        return ChunkSeq::new[u8]();
+    }
+    copy_bytes(in request[start..(start +% count)])
+}
+
+fn take_number(in request: Slice[u8], inout c: Cursor, width: u64) -> u64 {
+    let start = c.at;
+    if !advance(in request, inout c, width) {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for i in 0..width {
+        let shift = wrapping_u32(i *% BYTE_BITS);
+        value = value | wrapping_shl_u64(widen_u64(byte_at(in request, start +% i)), shift);
+    }
+    value
+}
+
+pub fn take_u8(in request: Slice[u8], inout c: Cursor) -> u8 {
+    wrapping_u8(take_number(in request, inout c, 1))
+}
+
+pub fn take_u32(in request: Slice[u8], inout c: Cursor) -> u32 {
+    wrapping_u32(take_number(in request, inout c, SHORT_BYTES))
+}
+
+pub fn take_u64(in request: Slice[u8], inout c: Cursor) -> u64 {
+    take_number(in request, inout c, LONG_BYTES)
+}
+
+// A `u32` length and then that many bytes.
+pub fn take_blob(in request: Slice[u8], inout c: Cursor) -> ChunkSeq[u8] {
+    let count = widen_u64(take_u32(in request, inout c));
+    take_bytes(in request, inout c, count)
+}
+
+// A blob that is UTF-8.
+pub fn take_string(in request: Slice[u8], inout c: Cursor) -> ChunkSeq[u8] {
+    let bytes = take_blob(in request, inout c);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => {},
+        Option::None => fail_with(inout c, "a string is not UTF-8"),
+    }
+    bytes
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
+    for i in 0..width {
+        let shift = wrapping_u32(i *% BYTE_BITS);
+        r#out.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+}
+
+pub fn push_u32(inout r#out: ChunkSeq[u8], value: u32) {
+    push_number(inout r#out, widen_u64(value), SHORT_BYTES);
+}
+
+pub fn push_u64(inout r#out: ChunkSeq[u8], value: u64) {
+    push_number(inout r#out, value, LONG_BYTES);
+}
+
+const LARGEST_COUNT: u64 = 4294967295;
+
+// Every count in a response is bounded by the transport, output or standard
+// output limits, all far below the largest `u32`.
+pub fn push_count(inout r#out: ChunkSeq[u8], count: u64) {
+    let bounded = if count > LARGEST_COUNT {
+        LARGEST_COUNT
+    } else {
+        count
+    };
+    push_u32(inout r#out, wrapping_u32(bounded));
+}
+
+pub fn push_blob(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    push_count(inout r#out, bytes.len());
+    r#out.extend(in bytes);
+}

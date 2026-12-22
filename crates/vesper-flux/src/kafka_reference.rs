@@ -4,15 +4,14 @@
 //! turned into functions of the bytes. The reference of the differential
 //! tests in `kafka_codec.rs` and of the `kafka_wire` ABBA workload.
 #![allow(dead_code)]
-use super::super::client::{Committed, Fetched, Joined};
-use super::super::kafka::KafkaBinding;
+use super::super::client::{Committed, Fetched};
 use super::super::wire::{
     Batch, Fail, KResult, KafkaCompression, KafkaRecord, MALFORMED, ProducerStamp,
     committed_records, compress, decompress,
 };
 use super::{Head, Metadata, address};
 use crate::Error;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn check_code(code: i16, what: &str) -> KResult<()> {
     if code == 0 {
@@ -421,73 +420,6 @@ pub(crate) fn offset_fetch_request(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn join_group_request(
-    h: &Head,
-    group: &str,
-    st: i32,
-    rt: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-    protocol: &str,
-    metadata: &[u8],
-) -> KResult<Vec<u8>> {
-    frame(11, h, false, |w| {
-        w.str(group)?.i32(st).i32(rt).str(member_id)?;
-        w.nstr(instance_id)?;
-        w.str("consumer")?;
-        w.array(1)?.str(protocol)?.bytes(metadata)?;
-        Ok(())
-    })
-}
-
-pub(crate) fn sync_group_request(
-    h: &Head,
-    group: &str,
-    generation: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-    assignments: &[(String, Vec<u8>)],
-) -> KResult<Vec<u8>> {
-    frame(14, h, false, |w| {
-        w.str(group)?.i32(generation).str(member_id)?;
-        w.nstr(instance_id)?;
-        w.array(assignments.len())?;
-        for (m, a) in assignments {
-            w.str(m)?.bytes(a)?;
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn heartbeat_request(
-    h: &Head,
-    group: &str,
-    generation: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-) -> KResult<Vec<u8>> {
-    frame(12, h, false, |w| {
-        w.str(group)?.i32(generation).str(member_id)?;
-        w.nstr(instance_id)?;
-        Ok(())
-    })
-}
-
-pub(crate) fn leave_group_request(
-    h: &Head,
-    group: &str,
-    member_id: &str,
-    instance_id: Option<&str>,
-) -> KResult<Vec<u8>> {
-    frame(13, h, false, |w| {
-        w.str(group)?;
-        w.array(1)?.str(member_id)?;
-        w.nstr(instance_id)?;
-        Ok(())
-    })
-}
-
 pub(crate) fn init_producer_request(h: &Head, txn: Option<&str>, ms: i32) -> KResult<Vec<u8>> {
     frame(22, h, false, |w| {
         w.nstr(txn)?.i32(ms);
@@ -851,48 +783,6 @@ pub(crate) fn offset_fetch(body: &[u8]) -> KResult<BTreeMap<i32, Committed>> {
     Ok(out)
 }
 
-pub(crate) fn join_group(body: &[u8]) -> KResult<Joined> {
-    let mut r = R::new(body, false);
-    r.i32()?;
-    let code = r.i16()?;
-    let generation = r.i32()?;
-    let protocol_name = r.str()?;
-    let leader = r.str()?;
-    let me = r.str()?;
-    let mut members = Vec::new();
-    for _ in 0..r.array()? {
-        let id = r.str()?;
-        r.nstr()?;
-        members.push((id, r.bytes()?.to_vec()));
-    }
-    if code == 79 {
-        return Ok(Joined {
-            generation: -1,
-            member_id: me,
-            leader: String::new(),
-            protocol: protocol_name,
-            members,
-            retry: true,
-        });
-    }
-    check_code(code, "join group")?;
-    Ok(Joined {
-        generation,
-        member_id: me,
-        leader,
-        protocol: protocol_name,
-        members,
-        retry: false,
-    })
-}
-
-pub(crate) fn sync_group(body: &[u8]) -> KResult<Vec<u8>> {
-    let mut r = R::new(body, false);
-    r.i32()?;
-    check_code(r.i16()?, "sync group")?;
-    Ok(r.bytes()?.to_vec())
-}
-
 pub(crate) fn code(body: &[u8], what: &str) -> KResult<()> {
     let mut r = R::new(body, false);
     r.i32()?;
@@ -940,59 +830,6 @@ pub(crate) fn offset_errors(body: &[u8], flex: bool, what: &str) -> KResult<()> 
 // ----------------------------------------------------------------------
 // Consumer protocol (src/kafka_group.rs)
 // ----------------------------------------------------------------------
-
-pub(crate) fn subscription(topics: &[KafkaBinding]) -> KResult<Vec<u8>> {
-    let names: BTreeSet<&str> = topics.iter().map(|t| t.topic.as_str()).collect();
-    let bindings: BTreeSet<(&str, i32)> = topics
-        .iter()
-        .map(|t| (t.topic.as_str(), t.partition))
-        .collect();
-    let mut user = W::new(false);
-    user.array(bindings.len())?;
-    for (t, p) in bindings {
-        user.str(t)?;
-        user.i32(p);
-    }
-    let mut w = W::new(false);
-    w.i16(0);
-    w.array(names.len())?;
-    for n in names {
-        w.str(n)?;
-    }
-    w.bytes(&user.buf)?;
-    Ok(w.buf)
-}
-
-pub(crate) fn assignment(parts: &BTreeMap<String, Vec<i32>>) -> KResult<Vec<u8>> {
-    let mut w = W::new(false);
-    w.i16(0);
-    w.array(parts.len())?;
-    for (t, ps) in parts {
-        w.str(t)?;
-        w.array(ps.len())?;
-        for p in ps {
-            w.i32(*p);
-        }
-    }
-    w.bytes(&[])?;
-    Ok(w.buf)
-}
-
-pub(crate) fn parse_assignment(b: &[u8]) -> KResult<Vec<(String, i32)>> {
-    if b.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut r = R::new(b, false);
-    r.i16()?;
-    let mut out = Vec::new();
-    for _ in 0..r.array()? {
-        let t = r.str()?;
-        for _ in 0..r.array()? {
-            out.push((t.clone(), r.i32()?));
-        }
-    }
-    Ok(out)
-}
 
 // ----------------------------------------------------------------------
 // Record batches (`encode_batch`, `decode_batches`)

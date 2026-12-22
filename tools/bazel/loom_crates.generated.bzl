@@ -337,11 +337,6 @@ LOOM_CRATES = {
                 "//crates/vesper-pulse/vesper:package",
                 "//packages/vesper-fiber-abi:package",
             ],
-            vsys = [
-                "stat-linux-aarch64.vsys",
-                "stat-linux-x86_64.vsys",
-                "stat-macos-aarch64.vsys",
-            ],
         ),
     ],
     "crates/vesper-flux": [

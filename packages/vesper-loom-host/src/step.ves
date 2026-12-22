@@ -1,0 +1,434 @@
+// The `vesper:sandbox@0.1.0` values: an invocation written for the guest, and
+// its packed result read back, bounded and unpacked.
+use @vesper/loom-sandbox::{
+    UNPACK_OK,
+    UNPACK_SLICE_OOB_DIAG_TEXT,
+    UNPACK_SLICE_OOB_TOKEN_SCOPES,
+    UNPACK_SLICE_OOB_TOKEN_TEXT,
+    UNPACK_TOKENS_IN_FAILURE,
+    UNPACK_TOO_MANY_DIAGNOSTICS,
+    UNPACK_TOO_MANY_SCOPES,
+    UNPACK_TOO_MANY_SCOPES_TOTAL,
+    UNPACK_TOO_MANY_TOKENS,
+    UNPACK_TOO_MUCH_TEXT,
+    host_unpack_preflight,
+};
+use @vesper/loom-transport::flat::{
+    DefId,
+    Diagnostic,
+    Invocation,
+    Outcome,
+    PackedTable,
+    Severity,
+    Span,
+    StepKind,
+    Token,
+    TokenKind,
+    TransportLimits,
+    TransportViolation,
+    check_tokens,
+};
+use @vesper/wasmtime::{element_of, new_list, new_record};
+use self::bytes::copy_bytes;
+use self::wit::{
+    member,
+    read_byte_list,
+    read_kind,
+    read_list,
+    read_member,
+    read_number,
+    read_option_def,
+    read_option_span,
+    read_severity,
+    read_span_member,
+    read_u32,
+    write_case,
+    write_kind,
+    write_option_def,
+    write_span,
+    write_text,
+    write_u32,
+};
+
+const INVOCATION_FIELDS: u64 = 5;
+const TOKEN_FIELDS: u64 = 5;
+
+fn step_name(step: StepKind) -> Str {
+    match step {
+        StepKind::StepBuildScript => "build-script",
+        StepKind::StepProcMacro => "proc-macro",
+        StepKind::StepDeriveMacro => "derive-macro",
+    }
+}
+
+fn write_strings(value: u64, in texts: Slice[ChunkSeq[u8]])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_list(value, texts.len());
+    for i in 0..texts.len() {
+        match texts.try_get(i) {
+            Option::Some(text) => write_text(element_of(value, i), in text.as_slice()),
+            Option::None => {},
+        }
+    }
+}
+
+fn write_token(value: u64, in token: Token) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, TOKEN_FIELDS);
+    write_kind(member(value, 0, "kind"), token.kind);
+    write_text(member(value, 1, "text"), in token.text.as_slice());
+    write_span(member(value, 2, "span"), token.span);
+    let scopes = member(value, 3, "scopes");
+    new_list(scopes, token.scopes.len());
+    for i in 0..token.scopes.len() {
+        match token.scopes.try_get(i) {
+            Option::Some(mark) => write_u32(element_of(scopes, i), mark),
+            Option::None => {},
+        }
+    }
+    write_option_def(member(value, 4, "pre-resolved"), token.pre_resolved);
+}
+
+pub fn write_invocation(value: u64, in invocation: Invocation)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, INVOCATION_FIELDS);
+    write_u32(member(value, 0, "protocol-version"), invocation.protocol_version);
+    write_case(member(value, 1, "step"), step_name(invocation.step));
+    write_text(member(value, 2, "entry"), in invocation.entry.as_slice());
+    write_strings(member(value, 3, "args"), in invocation.args.as_slice());
+    let tokens = member(value, 4, "tokens");
+    new_list(tokens, invocation.tokens.len());
+    for i in 0..invocation.tokens.len() {
+        match invocation.tokens.try_get(i) {
+            Option::Some(token) => write_token(element_of(tokens, i), in token),
+            Option::None => {},
+        }
+    }
+}
+
+// `offset..offset + length` in a packed table.
+pub copy struct PackedSlice {
+    pub offset: u32,
+    pub length: u32,
+}
+
+pub copy struct PackedToken {
+    pub kind: TokenKind,
+    pub text: PackedSlice,
+    pub span: Span,
+    pub scopes: PackedSlice,
+    pub pre_resolved: Option[DefId],
+}
+
+pub copy struct PackedDiagnostic {
+    pub severity: Severity,
+    pub message: PackedSlice,
+    pub span: Option[Span],
+}
+
+pub struct PackedResult {
+    pub tokens: ChunkSeq[PackedToken],
+    pub diagnostics: ChunkSeq[PackedDiagnostic],
+    pub text: ChunkSeq[u8],
+    pub scopes: ChunkSeq[u32],
+}
+
+pub fn read_packed_slice(record: u64, index: u64, name: Str) -> Option[PackedSlice]
+    eff [Ffi[WasmtimeMemory]] {
+    let value = match read_member(record, index, name) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let offset = match read_number(value, 0, "offset") {
+        Option::Some(number) => number,
+        Option::None => return Option::None,
+    };
+    let length = match read_number(value, 1, "len") {
+        Option::Some(number) => number,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedSlice { offset, length })
+}
+
+fn read_packed_token(value: u64) -> Option[PackedToken] eff [Ffi[WasmtimeMemory]] {
+    let kind_value = match read_member(value, 0, "kind") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let kind = match read_kind(kind_value) {
+        Option::Some(kind) => kind,
+        Option::None => return Option::None,
+    };
+    let text = match read_packed_slice(value, 1, "text") {
+        Option::Some(slice) => slice,
+        Option::None => return Option::None,
+    };
+    let span = match read_span_member(value, 2, "span") {
+        Option::Some(span) => span,
+        Option::None => return Option::None,
+    };
+    let scopes = match read_packed_slice(value, 3, "scopes") {
+        Option::Some(slice) => slice,
+        Option::None => return Option::None,
+    };
+    let def_value = match read_member(value, 4, "pre-resolved") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let pre_resolved = match read_option_def(def_value) {
+        Option::Some(def) => def,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedToken { kind, text, span, scopes, pre_resolved })
+}
+
+fn read_packed_diagnostic(value: u64) -> Option[PackedDiagnostic] eff [Ffi[WasmtimeMemory]] {
+    let severity_value = match read_member(value, 0, "severity") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let severity = match read_severity(severity_value) {
+        Option::Some(severity) => severity,
+        Option::None => return Option::None,
+    };
+    let message = match read_packed_slice(value, 1, "message") {
+        Option::Some(slice) => slice,
+        Option::None => return Option::None,
+    };
+    let span_value = match read_member(value, 2, "span") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let span = match read_option_span(span_value) {
+        Option::Some(span) => span,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedDiagnostic { severity, message, span })
+}
+
+// The `packed-result` at `value`, or `None` when it has another shape.
+pub fn read_packed(value: u64) -> Option[PackedResult] eff [Ffi[WasmtimeMemory]] {
+    let token_list = match read_member(value, 0, "tokens") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let token_count = match read_list(token_list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut tokens = ChunkSeq::new[PackedToken]();
+    for i in 0..token_count {
+        match read_packed_token(element_of(token_list, i)) {
+            Option::Some(token) => tokens.push(token),
+            Option::None => return Option::None,
+        }
+    }
+    let diagnostic_list = match read_member(value, 1, "diagnostics") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let diagnostic_count = match read_list(diagnostic_list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut diagnostics = ChunkSeq::new[PackedDiagnostic]();
+    for i in 0..diagnostic_count {
+        match read_packed_diagnostic(element_of(diagnostic_list, i)) {
+            Option::Some(diagnostic) => diagnostics.push(diagnostic),
+            Option::None => return Option::None,
+        }
+    }
+    let text = match read_byte_list(value, 2, "text") {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    let scope_list = match read_member(value, 3, "scopes") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let scope_count = match read_list(scope_list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut scopes = ChunkSeq::new[u32]();
+    for i in 0..scope_count {
+        match read_u32(element_of(scope_list, i)) {
+            Option::Some(mark) => scopes.push(mark),
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(PackedResult { tokens, diagnostics, text, scopes })
+}
+
+// The violation a preflight code stands for.
+fn violation_of(code: u8, first: u64, second: u64, limits: TransportLimits) -> TransportViolation {
+    if code == UNPACK_TOKENS_IN_FAILURE {
+        TransportViolation::TvTokensInFailure(first)
+    } else if code == UNPACK_TOO_MANY_TOKENS {
+        TransportViolation::TvTooManyTokens(first, limits.max_tokens)
+    } else if code == UNPACK_TOO_MANY_DIAGNOSTICS {
+        TransportViolation::TvTooManyDiagnostics(first, limits.max_diagnostics)
+    } else if code == UNPACK_SLICE_OOB_TOKEN_TEXT {
+        TransportViolation::TvSliceOutOfBounds(PackedTable::PkTokenText, first)
+    } else if code == UNPACK_SLICE_OOB_TOKEN_SCOPES {
+        TransportViolation::TvSliceOutOfBounds(PackedTable::PkTokenScopes, first)
+    } else if code == UNPACK_TOO_MANY_SCOPES {
+        TransportViolation::TvTooManyScopes(first, second, limits.max_scopes_per_token)
+    } else if code == UNPACK_SLICE_OOB_DIAG_TEXT {
+        TransportViolation::TvSliceOutOfBounds(PackedTable::PkDiagnosticText, first)
+    } else if code == UNPACK_TOO_MUCH_TEXT {
+        TransportViolation::TvTooMuchText(first, limits.max_text_bytes)
+    } else {
+        // `UNPACK_TOO_MANY_SCOPES_TOTAL` is the one code left.
+        TransportViolation::TvTooManyScopesTotal(first, limits.max_total_scopes)
+    }
+}
+
+// Where each token's text and scopes lie, four words a token.
+fn token_slice_words(in packed: PackedResult) -> ChunkSeq[u64] {
+    let mut slices = ChunkSeq::new[u64]();
+    for i in 0..packed.tokens.len() {
+        match packed.tokens.try_get(i) {
+            Option::Some(token) => {
+                slices.push(widen_u64(token.text.offset));
+                slices.push(widen_u64(token.text.length));
+                slices.push(widen_u64(token.scopes.offset));
+                slices.push(widen_u64(token.scopes.length));
+            },
+            Option::None => {},
+        }
+    }
+    slices
+}
+
+// Where each diagnostic's message lies, two words a diagnostic.
+fn diagnostic_slice_words(in packed: PackedResult) -> ChunkSeq[u64] {
+    let mut slices = ChunkSeq::new[u64]();
+    for i in 0..packed.diagnostics.len() {
+        match packed.diagnostics.try_get(i) {
+            Option::Some(diagnostic) => {
+                slices.push(widen_u64(diagnostic.message.offset));
+                slices.push(widen_u64(diagnostic.message.length));
+            },
+            Option::None => {},
+        }
+    }
+    slices
+}
+
+// The sizes and limits of a result, in the order the kernel reads them.
+fn preflight_params(
+    in packed: PackedResult,
+    limits: TransportLimits,
+    failed: bool,
+) -> ChunkSeq[u64] {
+    let mut params = ChunkSeq::new[u64]();
+    params.push(if failed { 1 } else { 0 });
+    params.push(packed.text.len());
+    params.push(packed.scopes.len());
+    params.push(limits.max_tokens);
+    params.push(limits.max_diagnostics);
+    params.push(limits.max_scopes_per_token);
+    params.push(limits.max_text_bytes);
+    params.push(limits.max_total_scopes);
+    params
+}
+
+// Sizes and bounds, checked before anything is copied.
+fn preflight(
+    in packed: PackedResult,
+    limits: TransportLimits,
+    failed: bool,
+) -> Option[TransportViolation] {
+    let token_slices = token_slice_words(in packed);
+    let diagnostic_slices = diagnostic_slice_words(in packed);
+    let params = preflight_params(in packed, limits, failed);
+    let (code, first, second) = host_unpack_preflight(
+        in token_slices.as_slice(),
+        in diagnostic_slices.as_slice(),
+        in params.as_slice(),
+    );
+    if code == UNPACK_OK {
+        Option::None
+    } else {
+        Option::Some(violation_of(code, first, second, limits))
+    }
+}
+
+// The bytes of `slice`, which the preflight has bounded, when they are UTF-8.
+fn text_at(in text: Slice[u8], slice: PackedSlice) -> Option[ChunkSeq[u8]] {
+    let start = widen_u64(slice.offset);
+    let end = start +% widen_u64(slice.length);
+    let bytes = copy_bytes(in text[start..end]);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => Option::Some(bytes),
+        Option::None => Option::None,
+    }
+}
+
+// The tokens and diagnostics of a packed result, checked: a failed result
+// carries no tokens, every slice is in its table and UTF-8, the sizes are
+// within the limits and delimiters are balanced.
+pub fn unpack(
+    in packed: PackedResult,
+    limits: TransportLimits,
+    failed: bool,
+) -> Result[Outcome, TransportViolation] {
+    match preflight(in packed, limits, failed) {
+        Option::Some(violation) => return Result::Err(violation),
+        Option::None => {},
+    }
+    let mut tokens = ChunkSeq::new[Token]();
+    for i in 0..packed.tokens.len() {
+        match packed.tokens.try_get(i) {
+            Option::Some(token) => {
+                let text = match text_at(in packed.text.as_slice(), token.text) {
+                    Option::Some(text) => text,
+                    Option::None => {
+                        return Result::Err(TransportViolation::TvInvalidUtf8(
+                            PackedTable::PkTokenText,
+                            i,
+                        ));
+                    },
+                };
+                let start = widen_u64(token.scopes.offset);
+                let end = start +% widen_u64(token.scopes.length);
+                let mut scopes = ChunkSeq::new[u32]();
+                scopes.extend(in packed.scopes[start..end]);
+                tokens.push(Token {
+                    kind: token.kind,
+                    text,
+                    span: token.span,
+                    scopes,
+                    pre_resolved: token.pre_resolved,
+                });
+            },
+            Option::None => {},
+        }
+    }
+    let mut diagnostics = ChunkSeq::new[Diagnostic]();
+    for i in 0..packed.diagnostics.len() {
+        match packed.diagnostics.try_get(i) {
+            Option::Some(diagnostic) => {
+                let message = match text_at(in packed.text.as_slice(), diagnostic.message) {
+                    Option::Some(text) => text,
+                    Option::None => {
+                        return Result::Err(TransportViolation::TvInvalidUtf8(
+                            PackedTable::PkDiagnosticText,
+                            i,
+                        ));
+                    },
+                };
+                diagnostics.push(Diagnostic {
+                    severity: diagnostic.severity,
+                    message,
+                    span: diagnostic.span,
+                });
+            },
+            Option::None => {},
+        }
+    }
+    match check_tokens(limits, in tokens) {
+        Option::Some(violation) => Result::Err(violation),
+        Option::None => Result::Ok(Outcome { tokens, diagnostics }),
+    }
+}

@@ -1,0 +1,102 @@
+// `vesper-loom-step serve`: one request of `@vesper/loom-host`'s protocol on
+// standard input, one response on standard output. The exit status is 0 for a
+// response, a failed run included, 1 for a request that cannot be served and 2
+// for a wrong command line.
+use @vesper-std/env::{arg_bytes};
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/process::{read_wait, stdin_handle};
+use @vesper/loom-host::serve;
+
+const SERVE_COMMAND: Str = "serve";
+const USAGE: Str = "usage: vesper-loom-step serve\n";
+const PREFIX: Str = "vesper-loom-step: ";
+const EXIT_OK: i32 = 0;
+const EXIT_FAILED: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+// Bytes asked of standard input at a time, and its read's wait (none).
+const STDIN_CHUNK: u64 = 65536;
+const STDIN_WAIT_FOREVER: i64 = -1;
+
+// All of standard input, or false when it cannot be read.
+fn read_stdin(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+    let input = stdin_handle();
+    loop {
+        let at = bytes.len();
+        bytes.resize(at +% STDIN_CHUNK, 0);
+        match read_wait(input, inout bytes[at..bytes.len()], STDIN_WAIT_FOREVER) {
+            Result::Ok(n) => {
+                if n < 0 {
+                    return false;
+                }
+                bytes.truncate(at +% wrapping_u64(n));
+                if n == 0 {
+                    return true;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+    }
+}
+
+fn complain(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in PREFIX.as_bytes());
+    line.extend(in message);
+    line.push(10);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(e, _) => {},
+    }
+}
+
+fn answer(in response: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in response);
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(e, _) => EXIT_FAILED,
+    }
+}
+
+fn serving() -> bool eff [Ffi[StdEnv]] {
+    match arg_bytes(1) {
+        Option::Some(word) => word.as_slice().eq(in SERVE_COMMAND.as_bytes()),
+        Option::None => false,
+    }
+}
+
+pub fn main() -> i32
+    eff [
+        Ffi[StdCpu],
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Ffi[WasiSystem],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory]
+    ] {
+    if !serving() {
+        handle Fail[IoError] in {
+            write_stderr(in USAGE.as_bytes());
+        } with {
+            return v => v,
+            raise(e, _) => {},
+        }
+        return EXIT_USAGE;
+    }
+    let mut request = ChunkSeq::new[u8]();
+    if !read_stdin(inout request) {
+        complain(in "cannot read the request".as_bytes());
+        return EXIT_FAILED;
+    }
+    match serve(in request.as_slice()) {
+        Result::Ok(response) => answer(in response.as_slice()),
+        Result::Err(why) => {
+            complain(in why.as_slice());
+            EXIT_FAILED
+        },
+    }
+}

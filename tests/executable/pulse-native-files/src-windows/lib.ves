@@ -1,0 +1,69 @@
+//! The files a driver reads on Windows, each named by its handle.
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const SHARE_READ_WRITE_DELETE: u32 = 7;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const ATTRIBUTE_NORMAL: u32 = 0x80;
+const FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const DATA_PATH: Str = "vesper-pulse-native-kernel.dat";
+const NULL_PATH: Str = "NUL";
+
+/// The two ends of a pipe, both 0 when it could not be made.
+pub struct PipeEnds {
+    pub read: u64,
+    pub write: u64,
+}
+
+fn open_path(in path: Str, access: u32, disposition: u32, flags: u32) -> u64
+    eff [Ffi[KernelFiles]] {
+    match KernelFiles::CreateFileA(
+        in path.as_bytes(),
+        access,
+        SHARE_READ_WRITE_DELETE,
+        0,
+        disposition,
+        flags,
+        0,
+    ) {
+        Result::Ok(handle) => handle,
+        Result::Err(_) => 0,
+    }
+}
+
+fn write_all(handle: u64, in data: Slice[u8]) eff [Ffi[KernelFiles]] {
+    let mut written = 0u64;
+    let _ = KernelFiles::WriteFile(handle, in data, inout written, 0);
+}
+
+/// A regular file holding `data`, open for overlapped reading and already
+/// deleted, so it goes away when closed.
+pub fn data_file(in data: Slice[u8]) -> u64 eff [Ffi[KernelFiles]] {
+    let made = open_path(in DATA_PATH, GENERIC_WRITE, CREATE_ALWAYS, ATTRIBUTE_NORMAL);
+    write_all(made, in data);
+    let _ = KernelFiles::CloseHandle(made);
+    let file = open_path(in DATA_PATH, GENERIC_READ, OPEN_EXISTING, FLAG_OVERLAPPED);
+    let _ = KernelFiles::DeleteFileA(in DATA_PATH.as_bytes());
+    file
+}
+
+pub fn null_file() -> u64 eff [Ffi[KernelFiles]] {
+    open_path(in NULL_PATH, GENERIC_READ, OPEN_EXISTING, ATTRIBUTE_NORMAL)
+}
+
+/// A pipe with `data` written to it and its write end still open.
+pub fn pipe_holding(in data: Slice[u8]) -> PipeEnds eff [Ffi[KernelFiles]] {
+    let mut read = 0u64;
+    let mut write = 0u64;
+    let (made, _error) = KernelFiles::CreatePipe(inout read, inout write, 0, 0);
+    if made == 0 {
+        return PipeEnds { read: 0, write: 0 };
+    }
+    write_all(write, in data);
+    PipeEnds { read, write }
+}
+
+pub fn close_file(file: u64) eff [Ffi[KernelFiles]] {
+    let _ = KernelFiles::CloseHandle(file);
+}

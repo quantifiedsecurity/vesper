@@ -1,22 +1,29 @@
-"""Check `@vesper/wasmtime` and `@vesper/wasi-host` against the Wasmtime C API.
+"""Check `@vesper/wasmtime`, `@vesper/wasi-host` and `@vesper/loom-host` against
+the Wasmtime C API.
 
 Downloads the pinned C API release, builds each package under `tests/wasmtime`
 with the workspace compiler against its `libwasmtime`, and runs it from the
 workspace root. A program's exit status is the number of the first check that
 fails. The WASI host's program is given a directory tree to guard, with files
-and symbolic links that try to lead out of it. Linux x86-64 only.
+and symbolic links that try to lead out of it, and the sandbox's program an
+input directory and empty output directories. Linux x86-64 only.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries")
 
-# Same release as `WASMTIME_VERSION` in tools/bazel/wasmtime.bzl.
-_RELEASE = "v51.0.1"
-_ARCHIVE = "wasmtime-" + _RELEASE + "-x86_64-linux-c-api"
-_URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + _RELEASE + "/" + _ARCHIVE + ".tar.xz"
-_ARCHIVE_SHA256 = "a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede"
 _BINDINGS_PACKAGE = "tests/wasmtime/components"
 _WASI_PACKAGE = "tests/wasmtime/wasi"
+_LOOM_PACKAGE = "tests/wasmtime/loom"
+# What `tests/wasmtime/loom` reads and writes beneath its scratch directory.
+_LOOM_DIRECTORIES = ["in/empty", "out-0", "out-1", "out-2", "out-3", "out-4"]
+# More bytes than the C API will lift out of a component in one call.
+_BIG_RESULT_BYTES = 3000000
+_LOOM_FILES = {
+    "in/big": "a" * _BIG_RESULT_BYTES,
+    "in/schema": "id: u32\nname: String\n",
+}
 # The files of the tree `tests/wasmtime/wasi` reads, by path beneath it.
 _TREE_FILES = {
     "in/Zed": "z",
@@ -40,16 +47,6 @@ _TREE_LINKS = {
 }
 _LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 
-def _c_api_libraries(ctx: TaskContext, work: str) -> str:
-    """Download and unpack the C API, and return its library directory."""
-    archive = work + "/c-api.tar.xz"
-    check(ctx, "curl", ["-fsSL", _URL, "-o", archive], work)
-    digest = capture(ctx, "sha256sum", [archive], work).split()
-    if not digest or digest[0] != _ARCHIVE_SHA256:
-        ctx.std.process.exit(1, "Wasmtime C API archive checksum mismatch")
-    check(ctx, "tar", ["-xJf", archive, "-C", work], work)
-    return work + "/" + _ARCHIVE + "/lib"
-
 def _wasi_tree(ctx: TaskContext, work: str) -> str:
     """Build the directory tree the WASI host is tested against."""
     tree = work + "/tree"
@@ -62,13 +59,26 @@ def _wasi_tree(ctx: TaskContext, work: str) -> str:
         check(ctx, "ln", ["-s", pointed, tree + "/" + path], work)
     return tree
 
+def _loom_tree(ctx: TaskContext, work: str) -> str:
+    """Build the directories the sandbox is tested with."""
+    tree = work + "/loom-tree"
+    for directory in _LOOM_DIRECTORIES:
+        ctx.std.fs.create_dir_all(tree + "/" + directory)
+    for path, text in _LOOM_FILES.items():
+        ctx.std.fs.write(tree + "/" + path, text)
+    return tree
+
 def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
     work = scratch_dir(ctx, "vesper-wasmtime-c-api-")
-    libraries = _c_api_libraries(ctx, work)
+    libraries = c_api_libraries(ctx, work)
     environment = {_LOADER_PATH_VARIABLE: libraries}
-    runs = {_BINDINGS_PACKAGE: [], _WASI_PACKAGE: [_wasi_tree(ctx, work)]}
+    runs = {
+        _BINDINGS_PACKAGE: [],
+        _WASI_PACKAGE: [_wasi_tree(ctx, work)],
+        _LOOM_PACKAGE: [_loom_tree(ctx, work)],
+    }
     for package, arguments in runs.items():
         program = work + "/" + package.rsplit("/", 1)[1]
         check(ctx, compiler, ["build", root + "/" + package, "-o", program, "--link-search", libraries], root)

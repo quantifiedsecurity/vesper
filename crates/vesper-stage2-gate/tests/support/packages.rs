@@ -613,6 +613,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the grammar parity check in .aspect/frontend-parity.axl",
     ),
     (
+        "vesper-loom-host",
+        "the Loom sandbox host in packages/vesper-loom-host",
+    ),
+    (
+        "vesper-loom-step",
+        "the Loom sandbox step runner in packages/vesper-loom-step",
+    ),
+    (
         "vesper-loom-transport",
         "tests/executable/loom-transport in aspect acceptance test-goldens",
     ),

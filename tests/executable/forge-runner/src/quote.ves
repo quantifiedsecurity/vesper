@@ -1,0 +1,442 @@
+// Typed quotation runs with the real quotation component: keys bind the
+// structured invocation, limits, settings and inputs, a corrupt or special
+// record file is never trusted, and failed guests are not recorded.
+use @vesper-std/fs::{IoError, remove_file, rename_path, set_permissions, write_path};
+use @vesper-std/fs::walk::{entry_count, entry_kind, walk_path};
+use @vesper-std/process::{ProcCommand, arg, arg_bytes, command, release, spawn, success};
+use @vesper/cas-store::store::object_path;
+use @vesper/forge-runner::bytes::{append, contains, copy_bytes, equal, text};
+use @vesper/forge-runner::error::{ErrorKind, RequestReason, RunnerError};
+use @vesper/forge-runner::quote_runner::{
+    PreparedQuote,
+    QuoteRunner,
+    RawQuoteExecution,
+    execute_quote,
+    open_quote_runner,
+    prepare_quote,
+};
+use @vesper/forge-runner::request::{MacroRequest, add_arg, add_input, copy_request};
+use @vesper/forge-runner::runner::{
+    CachePolicy,
+    CorruptionPolicy,
+    ExecOptions,
+    default_exec_options,
+};
+use @vesper/loom-transport::flat::TokenKind;
+use @vesper/loom-transport::quote::{
+    Category,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    PROTOCOL_VERSION,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    default_quote_limits,
+};
+use self::flat::{
+    E_GUEST,
+    E_REQUEST,
+    HIT,
+    MISS,
+    REPAIRED,
+    R_ABOVE_CAP,
+    R_MISMATCH,
+    UNCACHED,
+    VERIFIED,
+    kind_code,
+    reason_code,
+    request,
+    status_code,
+};
+use self::world::{
+    Tally,
+    World,
+    expect,
+    input_dir,
+    new_world,
+    path,
+    quotation_component,
+    records,
+    remove_world,
+};
+
+const WRITABLE_MODE: u32 = 420;
+const SMALLER_WORK: u64 = 15728640;
+const OTHER_SEED: u64 = 7;
+const BUILDER: Str = "vesper-forge-quotation-runner";
+const INVOCATION_INPUT: Str = "quote-invocation";
+const FLAT_INVOCATION_INPUT: Str = "invocation";
+
+struct Quoted {
+    ok: bool,
+    kind: u64,
+    reason: u64,
+    field: ChunkSeq[u8],
+    status: u64,
+    executed: bool,
+    key: ChunkSeq[u8],
+    record_id: ChunkSeq[u8],
+    // The text of the first generated item.
+    first: ChunkSeq[u8],
+}
+
+fn quoted_failure(in e: RunnerError) -> Quoted {
+    Quoted {
+        ok: false,
+        kind: kind_code(e.kind),
+        reason: reason_code(e.reason),
+        field: copy_bytes(in e.field.as_slice()),
+        status: 0,
+        executed: false,
+        key: ChunkSeq::new[u8](),
+        record_id: ChunkSeq::new[u8](),
+        first: ChunkSeq::new[u8](),
+    }
+}
+
+fn first_text(in done: RawQuoteExecution) -> ChunkSeq[u8] {
+    match done.record.outcome.items.try_get(0) {
+        Option::Some(item) => match item {
+            QuoteItem::ItemGenerated(t) => copy_bytes(in t.text.as_slice()),
+            QuoteItem::ItemInputSlot(_) => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn run_quote(inout runner: QuoteRunner, in prepared: PreparedQuote, options: ExecOptions) -> Quoted
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    handle Fail[RunnerError] in {
+        let done = execute_quote(inout runner, in prepared, options);
+        Quoted {
+            ok: true,
+            kind: 0,
+            reason: 0,
+            field: ChunkSeq::new[u8](),
+            status: status_code(done.status),
+            executed: done.executed,
+            key: copy_bytes(in done.key.as_slice()),
+            record_id: copy_bytes(in done.record_id.as_slice()),
+            first: first_text(in done),
+        }
+    } with {
+        return v => v,
+        raise(e, _k) => quoted_failure(in e),
+    }
+}
+
+// One `Expr` slot holding the identifier `word`.
+fn invocation(in req: MacroRequest, in word: Str) -> QuoteInvocation {
+    let mut tokens: ChunkSeq[InputToken] = ChunkSeq::new[InputToken]();
+    tokens.push(sink InputToken {
+        kind: TokenKind::TokIdent,
+        text: text(in word),
+        reported_span: Option::None,
+    });
+    let mut slots: ChunkSeq[InputSlot] = ChunkSeq::new[InputSlot]();
+    slots.push(sink InputSlot { category: Category::CatExpr, tokens });
+    let mut args: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..req.args.len() {
+        match req.args.try_get(i) {
+            Option::Some(a) => args.push(sink copy_bytes(in a.as_slice())),
+            Option::None => {},
+        }
+    }
+    QuoteInvocation {
+        protocol_version: PROTOCOL_VERSION,
+        kind: MacroKind::QuoteProc,
+        entry: copy_bytes(in req.entry.as_slice()),
+        args,
+        slots,
+    }
+}
+
+fn open(in world: World) -> QuoteRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    open_quote_runner(
+        in world.shim.as_slice(),
+        in world.store.as_slice(),
+        in world.scratch.as_slice(),
+    )
+}
+
+fn prepared_of(
+    in runner: QuoteRunner,
+    in req: MacroRequest,
+    in word: Str,
+    limits: QuoteLimits,
+) -> PreparedQuote eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let inv = invocation(in req, in word);
+    prepare_quote(in runner, in req, in inv, limits)
+}
+
+fn has_name(in names: Slice[ChunkSeq[u8]], in name: Str) -> bool {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(n) => {
+                if equal(in n.as_slice(), in name.as_bytes()) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn differs(inout tally: Tally, in a: PreparedQuote, in b: PreparedQuote, in label: Str)
+    eff [Ffi[StdFs]] {
+    expect(inout tally, !equal(in a.key.as_slice(), in b.key.as_slice()), in label);
+}
+
+fn keys_bind_quotations(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let req = request(in component, in "identity");
+    let limits = default_quote_limits();
+    let a = prepared_of(in runner, in req, in "x", limits);
+    expect(
+        inout tally,
+        equal(in a.builder.as_slice(), in BUILDER.as_bytes()),
+        in "the builder is named",
+    );
+    expect(
+        inout tally,
+        has_name(in a.input_names[0..a.input_names.len()], in INVOCATION_INPUT),
+        in "the invocation is an input",
+    );
+    expect(
+        inout tally,
+        !has_name(in a.input_names[0..a.input_names.len()], in FLAT_INVOCATION_INPUT),
+        in "no flat invocation input",
+    );
+    let other = prepared_of(in runner, in req, in "y", limits);
+    differs(inout tally, in a, in other, in "input tokens are keyed");
+    let mut smaller = limits;
+    smaller.max_work = SMALLER_WORK;
+    let budgeted = prepared_of(in runner, in req, in "x", smaller);
+    differs(inout tally, in a, in budgeted, in "budgets are keyed");
+    let mut seeded = copy_request(in req);
+    seeded.determinism.random_seed = OTHER_SEED;
+    let reseeded = prepared_of(in runner, in seeded, in "x", limits);
+    differs(inout tally, in a, in reseeded, in "the seed is keyed");
+
+    let dir = input_dir(in world, in "value", in "value.txt", in "1");
+    let mut file_req = request(in component, in "read-input");
+    add_arg(inout file_req, in "/in/value.txt");
+    add_input(inout file_req, in dir.as_slice(), in "/in");
+    let first = prepared_of(in runner, in file_req, in "x", limits);
+    let one = run_quote(inout runner, in first, default_exec_options());
+    expect(
+        inout tally,
+        one.ok && equal(in one.first.as_slice(), in "1".as_bytes()),
+        in "the input is read",
+    );
+    let value = path(in dir.as_slice(), in "value.txt");
+    write_path(in value.as_slice(), in "2".as_bytes());
+    let next = prepared_of(in runner, in file_req, in "x", limits);
+    differs(inout tally, in first, in next, in "input contents are keyed");
+    let two = run_quote(inout runner, in next, default_exec_options());
+    expect(
+        inout tally,
+        two.ok && equal(in two.first.as_slice(), in "2".as_bytes()),
+        in "the new input is read",
+    );
+
+    let mut entry = invocation(in req, in "x");
+    entry.entry = text(in "other");
+    let refused = handle Fail[RunnerError] in {
+        let _ = prepare_quote(in runner, in req, in entry, limits);
+        false
+    } with {
+        return v => v,
+        raise(e, _k) => kind_code(e.kind) == E_REQUEST && reason_code(e.reason) == R_MISMATCH,
+    };
+    expect(inout tally, refused, in "a mismatched entry is refused");
+}
+
+fn overwrite(in file: Slice[u8], in contents: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    match String::from_utf8(in file) {
+        Option::Some(s) => set_permissions(in s.as_str(), WRITABLE_MODE),
+        Option::None => {},
+    }
+    write_path(in file, in contents.as_bytes());
+}
+
+fn hits_and_repairs(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let req = request(in component, in "identity");
+    let prepared = prepared_of(in runner, in req, in "x", default_quote_limits());
+    let first = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, first.ok && first.status == MISS, in "a quotation misses");
+    let again = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, again.ok && again.status == HIT && !again.executed, in "a quotation hits");
+    expect(
+        inout tally,
+        equal(in again.record_id.as_slice(), in first.record_id.as_slice()),
+        in "same record",
+    );
+    let mut fresh = open(in world);
+    let later = run_quote(inout fresh, in prepared, default_exec_options());
+    expect(inout tally, later.ok && later.status == HIT, in "a fresh runner hits");
+    let uncached = run_quote(
+        inout fresh,
+        in prepared,
+        ExecOptions {
+            cache: CachePolicy::CacheUncached,
+            on_corrupt: CorruptionPolicy::CorruptFail,
+        },
+    );
+    expect(
+        inout tally,
+        uncached.ok && uncached.status == UNCACHED && uncached.executed,
+        in "uncached runs",
+    );
+
+    let file = object_path(in runner.base.store.as_slice(), in first.record_id.as_slice());
+    overwrite(in file.as_slice(), in "corrupt");
+    let refused = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, !refused.ok, in "a corrupt record is refused");
+    let repaired = run_quote(
+        inout runner,
+        in prepared,
+        ExecOptions {
+            cache: CachePolicy::CacheReadWrite,
+            on_corrupt: CorruptionPolicy::CorruptRerun,
+        },
+    );
+    expect(inout tally, repaired.ok && repaired.status == REPAIRED, in "rerun repairs the record");
+    let verified = run_quote(
+        inout runner,
+        in prepared,
+        ExecOptions { cache: CachePolicy::CacheVerify, on_corrupt: CorruptionPolicy::CorruptFail },
+    );
+    expect(inout tally, verified.ok && verified.status == VERIFIED, in "verify reexecutes");
+    expect(inout tally, runner.base.executions == 3, in "three executions");
+
+    let mut tight = open(in world);
+    tight.base.caps.max_fuel = req.limits.fuel -% 1;
+    let bounded = run_quote(inout tight, in prepared, default_exec_options());
+    expect(
+        inout tally,
+        bounded.kind == E_REQUEST
+            && bounded.reason == R_ABOVE_CAP
+            && equal(in bounded.field.as_slice(), in "fuel".as_bytes()),
+        in "runtime caps bound a verified hit",
+    );
+}
+
+fn run_program(sink cmd: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+    match spawn(sink cmd) {
+        Result::Ok(child) => {
+            let mut running = child;
+            let waited = running.wait();
+            release(sink running);
+            match waited {
+                Result::Ok(status) => success(status),
+                Result::Err(_) => false,
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn special_files(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let req = request(in component, in "identity");
+    let prepared = prepared_of(in runner, in req, in "x", default_quote_limits());
+    let first = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, first.ok, in "a record to replace");
+    let file = object_path(in runner.base.store.as_slice(), in first.record_id.as_slice());
+    let external = path(in world.base.as_slice(), in "external-record");
+    rename_path(in file.as_slice(), in external.as_slice());
+    let mut link = command("ln");
+    arg(inout link, in "-s");
+    arg_bytes(inout link, in external.as_slice());
+    arg_bytes(inout link, in file.as_slice());
+    expect(inout tally, run_program(sink link), in "the link is made");
+    let linked = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, !linked.ok, in "a symlinked record is refused");
+    match String::from_utf8(in file.as_slice()) {
+        Option::Some(s) => remove_file(in s.as_str()),
+        Option::None => {},
+    }
+    let mut fifo = command("mkfifo");
+    arg_bytes(inout fifo, in file.as_slice());
+    expect(inout tally, run_program(sink fifo), in "the fifo is made");
+    let piped = run_quote(inout runner, in prepared, default_exec_options());
+    expect(inout tally, !piped.ok, in "a fifo record is refused");
+    expect(inout tally, runner.base.executions == 1, in "special files never execute");
+}
+
+fn refused_guests(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let limits = default_quote_limits();
+    let write = request(in component, in "write-out");
+    let writing = prepared_of(in runner, in write, in "x", limits);
+    let written = run_quote(inout runner, in writing, default_exec_options());
+    expect(inout tally, !written.ok, in "write-out");
+    let fail = request(in component, in "fail");
+    let failing = prepared_of(in runner, in fail, in "x", limits);
+    let failed = run_quote(inout runner, in failing, default_exec_options());
+    expect(inout tally, failed.kind == E_GUEST, in "fail");
+    let diagnostic = request(in component, in "error-diagnostic");
+    let diagnosing = prepared_of(in runner, in diagnostic, in "x", limits);
+    let diagnosed = run_quote(inout runner, in diagnosing, default_exec_options());
+    expect(inout tally, diagnosed.kind == E_GUEST, in "error-diagnostic");
+    expect(inout tally, records(in world) == 0, in "failed quotations publish nothing");
+}
+
+// Runs every quotation scenario, each in its own world.
+pub fn quote_scenarios(inout tally: Tally)
+    eff [
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Ffi[StdEnv],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let w1 = new_world(in "quote-keys");
+    let component = quotation_component(in w1);
+    keys_bind_quotations(inout tally, in w1, in component.as_slice());
+    remove_world(in w1);
+    let w2 = new_world(in "quote-repair");
+    hits_and_repairs(inout tally, in w2, in component.as_slice());
+    remove_world(in w2);
+    let w3 = new_world(in "quote-special");
+    special_files(inout tally, in w3, in component.as_slice());
+    remove_world(in w3);
+    let w4 = new_world(in "quote-failed");
+    refused_guests(inout tally, in w4, in component.as_slice());
+    remove_world(in w4);
+}

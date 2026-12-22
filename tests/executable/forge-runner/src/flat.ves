@@ -1,0 +1,294 @@
+// One flat execution and what a test reads back from it.
+use @vesper/loom-transport::flat::{
+    Invocation,
+    Severity,
+    Span,
+    Token,
+    TokenKind,
+    TransportViolation,
+};
+use @vesper/forge-runner::bytes::{append, copy_bytes, text};
+use @vesper/forge-runner::error::{ErrorKind, RequestReason, RunnerError, SandboxCode};
+use @vesper/forge-runner::record::RawRecord;
+use @vesper/forge-runner::request::{MacroRequest, RunKind, add_arg, add_input, new_request};
+use @vesper/forge-runner::runner::{
+    CacheStatus,
+    ExecOptions,
+    MacroRunner,
+    PreparedExecution,
+    execute,
+    open_runner,
+    prepare,
+};
+use self::world::{World, macro_component};
+
+// The result of preparing and executing a request.
+pub struct Ran {
+    pub ok: bool,
+    pub kind: ErrorKind,
+    pub reason: RequestReason,
+    pub sandbox: SandboxCode,
+    pub violation: Option[TransportViolation],
+    pub field: ChunkSeq[u8],
+    pub value: u64,
+    pub message: ChunkSeq[u8],
+    pub first_name: ChunkSeq[u8],
+    pub diagnostics: u64,
+    pub status: CacheStatus,
+    pub executed: bool,
+    pub newly_recorded: bool,
+    pub key: ChunkSeq[u8],
+    pub record_id: ChunkSeq[u8],
+    pub fuel: u64,
+    // The output token texts joined by spaces.
+    pub texts: ChunkSeq[u8],
+    // The record's diagnostic messages joined by newlines.
+    pub notes: ChunkSeq[u8],
+}
+
+pub fn no_run() -> Ran {
+    Ran {
+        ok: false,
+        kind: ErrorKind::ErrIo,
+        reason: RequestReason::ReqNone,
+        sandbox: SandboxCode::SbNone,
+        violation: Option::None,
+        field: ChunkSeq::new[u8](),
+        value: 0,
+        message: ChunkSeq::new[u8](),
+        first_name: ChunkSeq::new[u8](),
+        diagnostics: 0,
+        status: CacheStatus::StatusUncached,
+        executed: false,
+        newly_recorded: false,
+        key: ChunkSeq::new[u8](),
+        record_id: ChunkSeq::new[u8](),
+        fuel: 0,
+        texts: ChunkSeq::new[u8](),
+        notes: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn failed_run(in e: RunnerError) -> Ran {
+    let mut ran = no_run();
+    ran.kind = e.kind;
+    ran.reason = e.reason;
+    ran.sandbox = e.sandbox;
+    ran.violation = e.violation;
+    ran.field = copy_bytes(in e.field.as_slice());
+    ran.value = e.value;
+    ran.message = copy_bytes(in e.message.as_slice());
+    ran.diagnostics = e.diagnostics.len();
+    match e.names.try_get(0) {
+        Option::Some(name) => ran.first_name = copy_bytes(in name.as_slice()),
+        Option::None => {},
+    }
+    ran
+}
+
+fn join_texts(in record: RawRecord) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..record.outcome.tokens.len() {
+        match record.outcome.tokens.try_get(i) {
+            Option::Some(t) => {
+                if i > 0 {
+                    append(inout r#out, in " ");
+                }
+                r#out.extend(in t.text.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+fn join_notes(in record: RawRecord) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..record.outcome.diagnostics.len() {
+        match record.outcome.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                r#out.extend(in d.message.as_slice());
+                append(inout r#out, in "\n");
+            },
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+pub fn run_prepared(
+    inout runner: MacroRunner,
+    in prepared: PreparedExecution,
+    options: ExecOptions,
+) -> Ran eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    handle Fail[RunnerError] in {
+        let done = execute(inout runner, in prepared, options);
+        let mut ran = no_run();
+        ran.ok = true;
+        ran.status = done.status;
+        ran.executed = done.executed;
+        ran.newly_recorded = done.newly_recorded;
+        ran.key = copy_bytes(in done.key.as_slice());
+        ran.record_id = copy_bytes(in done.record_id.as_slice());
+        ran.fuel = done.record.fuel_consumed;
+        ran.texts = join_texts(in done.record);
+        ran.notes = join_notes(in done.record);
+        ran
+    } with {
+        return v => v,
+        raise(e, _k) => failed_run(in e),
+    }
+}
+
+// Identifier tokens of a source text of words separated by spaces.
+pub fn words(in source: Str) -> ChunkSeq[Token] {
+    let bytes = source.as_bytes();
+    let mut r#out: ChunkSeq[Token] = ChunkSeq::new[Token]();
+    let mut start: u64 = 0;
+    for i in 0..(bytes.len() +% 1) {
+        if i == bytes.len() || bytes.try_get(i).unwrap_or(0) == 32 {
+            if i > start {
+                r#out.push(
+                    sink Token {
+                        kind: TokenKind::TokIdent,
+                        text: copy_bytes(in bytes[start..i]),
+                        span: Span { file: 0, start: wrapping_u32(start), end: wrapping_u32(i) },
+                        scopes: ChunkSeq::new[u32](),
+                        pre_resolved: Option::None,
+                    },
+                );
+            }
+            start = i +% 1;
+        }
+    }
+    r#out
+}
+
+// Prepares `request` with `input` as the macro input and executes it.
+pub fn expand(
+    inout runner: MacroRunner,
+    in request: MacroRequest,
+    in input: Str,
+    options: ExecOptions,
+) -> Ran eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    handle Fail[RunnerError] in {
+        let prepared = prepare(in runner, in request, sink words(in input));
+        run_prepared(inout runner, in prepared, options)
+    } with {
+        return v => v,
+        raise(e, _k) => failed_run(in e),
+    }
+}
+
+pub fn open(in world: World) -> MacroRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    open_runner(in world.shim.as_slice(), in world.store.as_slice(), in world.scratch.as_slice())
+}
+
+// A `proc` request of `entry` against the macro fixture.
+pub fn request(in component: Slice[u8], in entry: Str) -> MacroRequest {
+    new_request(in component, RunKind::RunProc, in entry)
+}
+
+// A `template` request reading `/in/tpl/t.vsp` from `dir`.
+pub fn template_request(in component: Slice[u8], in dir: Slice[u8]) -> MacroRequest {
+    let mut req = request(in component, in "template");
+    add_arg(inout req, in "/in/tpl/t.vsp");
+    add_input(inout req, in dir, in "/in/tpl");
+    req
+}
+
+// Numbers for the enums a test compares.
+pub fn status_code(status: CacheStatus) -> u64 {
+    match status {
+        CacheStatus::StatusHit => 1,
+        CacheStatus::StatusMiss => 2,
+        CacheStatus::StatusRepaired => 3,
+        CacheStatus::StatusVerified => 4,
+        CacheStatus::StatusUncached => 5,
+    }
+}
+
+pub fn kind_code(kind: ErrorKind) -> u64 {
+    match kind {
+        ErrorKind::ErrRequest => 1,
+        ErrorKind::ErrSnapshot => 2,
+        ErrorKind::ErrInputMutated => 3,
+        ErrorKind::ErrSandbox => 4,
+        ErrorKind::ErrGuestFailed => 5,
+        ErrorKind::ErrOutputFiles => 6,
+        ErrorKind::ErrRecordTooLarge => 7,
+        ErrorKind::ErrCorruptCache => 8,
+        ErrorKind::ErrDivergent => 9,
+        ErrorKind::ErrIncompleteIdentity => 10,
+        ErrorKind::ErrIdentityMismatch => 11,
+        ErrorKind::ErrStore => 12,
+        ErrorKind::ErrIo => 13,
+        ErrorKind::ErrQuote => 14,
+    }
+}
+
+pub fn reason_code(reason: RequestReason) -> u64 {
+    match reason {
+        RequestReason::ReqNone => 0,
+        RequestReason::ReqBadEntry => 1,
+        RequestReason::ReqZeroLimit => 2,
+        RequestReason::ReqMount => 3,
+        RequestReason::ReqAboveCap => 4,
+        RequestReason::ReqRecordBound => 5,
+        RequestReason::ReqLayoutOverlap => 6,
+        RequestReason::ReqMismatch => 7,
+    }
+}
+
+pub fn sandbox_number(code: SandboxCode) -> u64 {
+    match code {
+        SandboxCode::SbNone => 0,
+        SandboxCode::SbConfig => 1,
+        SandboxCode::SbNotAComponent => 2,
+        SandboxCode::SbCompile => 3,
+        SandboxCode::SbLink => 4,
+        SandboxCode::SbProtocolMismatch => 5,
+        SandboxCode::SbFuelExhausted => 6,
+        SandboxCode::SbMemoryLimit => 7,
+        SandboxCode::SbTableLimit => 8,
+        SandboxCode::SbWallClock => 9,
+        SandboxCode::SbTrap => 10,
+        SandboxCode::SbTransport => 11,
+        SandboxCode::SbOutput => 12,
+        SandboxCode::SbHost => 13,
+    }
+}
+
+pub const HIT: u64 = 1;
+pub const MISS: u64 = 2;
+pub const REPAIRED: u64 = 3;
+pub const VERIFIED: u64 = 4;
+pub const UNCACHED: u64 = 5;
+
+pub const E_REQUEST: u64 = 1;
+pub const E_SANDBOX: u64 = 4;
+pub const E_GUEST: u64 = 5;
+pub const E_OUTPUT_FILES: u64 = 6;
+pub const E_CORRUPT: u64 = 8;
+pub const E_DIVERGENT: u64 = 9;
+pub const E_INCOMPLETE: u64 = 10;
+
+pub const R_ZERO_LIMIT: u64 = 2;
+pub const R_MOUNT: u64 = 3;
+pub const R_ABOVE_CAP: u64 = 4;
+pub const R_RECORD_BOUND: u64 = 5;
+pub const R_OVERLAP: u64 = 6;
+pub const R_MISMATCH: u64 = 7;
+
+pub const S_FUEL: u64 = 6;
+pub const S_TRAP: u64 = 10;
+pub const S_TRANSPORT: u64 = 11;
+
+pub fn ran_status(in ran: Ran) -> u64 {
+    if ran.ok { status_code(ran.status) } else { 0 }
+}
+
+pub fn ran_failure(in ran: Ran) -> u64 {
+    if ran.ok { 0 } else { kind_code(ran.kind) }
+}

@@ -1,0 +1,511 @@
+// Malformed, oversized and failing guests and requests: the sandbox or the
+// runner rejects each one and publishes nothing.
+use @vesper-std/fs::IoError;
+use @vesper/forge-runner::bytes::{copy_bytes, equal};
+use @vesper/forge-runner::error::RunnerError;
+use @vesper/forge-runner::request::{
+    MacroRequest,
+    add_arg,
+    add_input,
+    copy_request,
+    default_runner_limits,
+    validate_request,
+};
+use @vesper/forge-runner::runner::{
+    CacheStatus,
+    MacroRunner,
+    PreparedExecution,
+    default_exec_options,
+    prepare,
+};
+use @vesper/loom-transport::flat::TransportViolation;
+use self::flat::{
+    E_GUEST,
+    E_OUTPUT_FILES,
+    E_REQUEST,
+    E_SANDBOX,
+    MISS,
+    R_ABOVE_CAP,
+    R_MOUNT,
+    R_OVERLAP,
+    R_RECORD_BOUND,
+    R_ZERO_LIMIT,
+    Ran,
+    S_FUEL,
+    S_TRANSPORT,
+    S_TRAP,
+    expand,
+    open,
+    ran_failure,
+    ran_status,
+    reason_code,
+    request,
+    run_prepared,
+    sandbox_number,
+    template_request,
+    words,
+};
+use self::world::{
+    Tally,
+    World,
+    expect,
+    input_dir,
+    macro_component,
+    new_world,
+    records,
+    remove_world,
+};
+
+const TOKEN_CAP: u64 = 8;
+const WIDE_TOKEN_CAP: u64 = 100000;
+const SPIN_FUEL: u64 = 5000000;
+const STRAY_OUTPUT_ENTRIES: u64 = 4;
+const STRAY_OUTPUT_BYTES: u64 = 1024;
+const TIGHT_RECORD_BYTES: u64 = 1024;
+
+// The transport violations a guest or an input can cause.
+const TOO_MANY_TOKENS: u64 = 1;
+const TOO_MUCH_TEXT: u64 = 2;
+const UNBALANCED: u64 = 6;
+const SLICE_OUT_OF_BOUNDS: u64 = 7;
+const INVALID_UTF8: u64 = 8;
+const TOKENS_IN_FAILURE: u64 = 9;
+
+fn violation_number(in violation: Option[TransportViolation]) -> u64 {
+    match violation {
+        Option::Some(v) => match v {
+            TransportViolation::TvTooManyTokens(_, _) => TOO_MANY_TOKENS,
+            TransportViolation::TvTooMuchText(_, _) => TOO_MUCH_TEXT,
+            TransportViolation::TvUnbalancedDelimiters(_) => UNBALANCED,
+            TransportViolation::TvSliceOutOfBounds(_, _) => SLICE_OUT_OF_BOUNDS,
+            TransportViolation::TvInvalidUtf8(_, _) => INVALID_UTF8,
+            TransportViolation::TvTokensInFailure(_) => TOKENS_IN_FAILURE,
+            _ => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+fn too_many_tokens(in violation: Option[TransportViolation], count: u64, limit: u64) -> bool {
+    match violation {
+        Option::Some(v) => match v {
+            TransportViolation::TvTooManyTokens(c, l) => c == count && l == limit,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn rejected_by_transport(in ran: Ran) -> bool {
+    ran_failure(in ran) == E_SANDBOX && sandbox_number(ran.sandbox) == S_TRANSPORT
+}
+
+fn refused_field(in ran: Ran, reason: u64, in field: Str) -> bool {
+    ran_failure(in ran) == E_REQUEST
+        && reason_code(ran.reason) == reason
+        && equal(in ran.field.as_slice(), in field.as_bytes())
+}
+
+fn run_once(inout runner: MacroRunner, in req: MacroRequest) -> Ran
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    expand(inout runner, in req, in "", default_exec_options())
+}
+
+fn flood(in component: Slice[u8], in count: Str) -> MacroRequest {
+    let mut req = request(in component, in "flood");
+    add_arg(inout req, in count);
+    req.limits.transport.max_tokens = TOKEN_CAP;
+    req
+}
+
+fn guest_rejected(
+    inout tally: Tally,
+    inout runner: MacroRunner,
+    in component: Slice[u8],
+    in entry: Str,
+    violation: u64,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let req = request(in component, in entry);
+    let ran = run_once(inout runner, in req);
+    expect(
+        inout tally,
+        rejected_by_transport(in ran) && violation_number(in ran.violation) == violation,
+        in entry,
+    );
+}
+
+fn packed_results(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let over = flood(in component, in "9");
+    let ran = run_once(inout runner, in over);
+    expect(
+        inout tally,
+        rejected_by_transport(in ran) && too_many_tokens(in ran.violation, 9, TOKEN_CAP),
+        in "too many output tokens",
+    );
+    let at = flood(in component, in "8");
+    let ok = run_once(inout runner, in at);
+    expect(inout tally, ran_status(in ok) == MISS, in "output at the token limit is accepted");
+    expect(inout tally, records(in world) == 1, in "one record at the limit");
+    guest_rejected(inout tally, inout runner, in component, in "alias-bomb", TOO_MANY_TOKENS);
+    guest_rejected(inout tally, inout runner, in component, in "bad-slice", SLICE_OUT_OF_BOUNDS);
+    guest_rejected(inout tally, inout runner, in component, in "bad-utf8", INVALID_UTF8);
+    guest_rejected(
+        inout tally,
+        inout runner,
+        in component,
+        in "error-with-tokens",
+        TOKENS_IN_FAILURE,
+    );
+    guest_rejected(inout tally, inout runner, in component, in "unbalanced", UNBALANCED);
+    // Text amplification is rejected by bytes even under a token limit that
+    // admits it.
+    let mut wide = open(in world);
+    wide.caps.transport.max_tokens = WIDE_TOKEN_CAP;
+    let mut bomb = request(in component, in "alias-bomb");
+    bomb.limits.transport.max_tokens = WIDE_TOKEN_CAP;
+    let amplified = run_once(inout wide, in bomb);
+    expect(
+        inout tally,
+        rejected_by_transport(in amplified)
+            && violation_number(in amplified.violation) == TOO_MUCH_TEXT,
+        in "amplified text is rejected",
+    );
+    expect(inout tally, records(in world) == 1, in "nothing hostile is published");
+}
+
+fn failed_guests(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let fail = request(in component, in "fail");
+    let failed = run_once(inout runner, in fail);
+    expect(inout tally, ran_failure(in failed) == E_GUEST && failed.diagnostics > 0, in "fail");
+    let diagnostic = request(in component, in "error-diagnostic");
+    let reported = run_once(inout runner, in diagnostic);
+    expect(
+        inout tally,
+        ran_failure(in reported) == E_GUEST && reported.diagnostics > 0,
+        in "error-diagnostic",
+    );
+    let panic = request(in component, in "panic");
+    let trapped = run_once(inout runner, in panic);
+    expect(
+        inout tally,
+        ran_failure(in trapped) == E_SANDBOX && sandbox_number(trapped.sandbox) == S_TRAP,
+        in "panic traps",
+    );
+    let mut spin = request(in component, in "spin");
+    spin.limits.fuel = SPIN_FUEL;
+    let exhausted = run_once(inout runner, in spin);
+    expect(
+        inout tally,
+        ran_failure(in exhausted) == E_SANDBOX
+            && sandbox_number(exhausted.sandbox) == S_FUEL
+            && exhausted.value == SPIN_FUEL,
+        in "spin runs out of fuel",
+    );
+    let mut write = request(in component, in "write-out");
+    write.limits.max_output_entries = STRAY_OUTPUT_ENTRIES;
+    write.limits.max_output_bytes = STRAY_OUTPUT_BYTES;
+    let written = run_once(inout runner, in write);
+    expect(
+        inout tally,
+        ran_failure(in written) == E_OUTPUT_FILES
+            && equal(in written.first_name.as_slice(), in "stray.txt".as_bytes()),
+        in "stray output files",
+    );
+    let unknown = request(in component, in "no-such-entry");
+    let missing = run_once(inout runner, in unknown);
+    expect(inout tally, ran_failure(in missing) == E_GUEST, in "no-such-entry");
+    expect(inout tally, records(in world) == 0, in "failed guests publish nothing");
+}
+
+fn accepts(in runner: MacroRunner, in req: MacroRequest) -> bool {
+    handle Fail[RunnerError] in {
+        validate_request(runner.caps, in req);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn argument_bounds(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut runner = open(in world);
+    let mut req = request(in component, in "template");
+    let slots = req.entry.len();
+    req.limits.transport.max_text_bytes = slots;
+    for _ in 0..slots {
+        add_arg(inout req, in "");
+    }
+    expect(inout tally, accepts(in runner, in req), in "one empty argument per entry byte");
+    add_arg(inout req, in "");
+    let many = run_once(inout runner, in req);
+    expect(
+        inout tally,
+        refused_field(in many, R_ABOVE_CAP, in "argument_count"),
+        in "argument count",
+    );
+    let mut long = request(in component, in "template");
+    long.limits.transport.max_text_bytes = slots;
+    add_arg(inout long, in "a");
+    let refused = run_once(inout runner, in long);
+    expect(
+        inout tally,
+        refused_field(in refused, R_ABOVE_CAP, in "invocation_text_bytes"),
+        in "argument bytes",
+    );
+    long.limits.transport.max_text_bytes = slots +% 1;
+    expect(inout tally, accepts(in runner, in long), in "one byte more is accepted");
+    expect(inout tally, runner.executions == 0, in "bounded arguments never execute");
+    expect(inout tally, records(in world) == 0, in "bounded arguments publish nothing");
+}
+
+fn mount_refused(
+    inout tally: Tally,
+    inout runner: MacroRunner,
+    in component: Slice[u8],
+    in host: Slice[u8],
+    in guest: Str,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let mut req = request(in component, in "template");
+    add_input(inout req, in host, in guest);
+    let ran = run_once(inout runner, in req);
+    expect(
+        inout tally,
+        ran_failure(in ran) == E_REQUEST && reason_code(ran.reason) == R_MOUNT,
+        in guest,
+    );
+}
+
+fn request_caps(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let mut big = request(in component, in "template");
+    big.limits.transport.max_tokens = runner.caps.transport.max_tokens +% 1;
+    let tokens = run_once(inout runner, in big);
+    expect(
+        inout tally,
+        refused_field(in tokens, R_ABOVE_CAP, in "transport.max_tokens"),
+        in "tokens above cap",
+    );
+    let mut memory = request(in component, in "template");
+    memory.limits.max_memory_bytes = runner.caps.max_memory_bytes +% 1;
+    let oversized = run_once(inout runner, in memory);
+    expect(
+        inout tally,
+        refused_field(in oversized, R_ABOVE_CAP, in "max_memory_bytes"),
+        in "memory above cap",
+    );
+    let mut zero = request(in component, in "template");
+    zero.limits.fuel = 0;
+    let unfuelled = run_once(inout runner, in zero);
+    expect(inout tally, refused_field(in unfuelled, R_ZERO_LIMIT, in "fuel"), in "zero fuel");
+    let dir = input_dir(in world, in "a", in "t.vsp", in "");
+    let other = input_dir(in world, in "b", in "t.vsp", in "");
+    mount_refused(inout tally, inout runner, in component, in dir.as_slice(), in "/out");
+    mount_refused(inout tally, inout runner, in component, in dir.as_slice(), in "/out/x");
+    mount_refused(inout tally, inout runner, in component, in dir.as_slice(), in "in");
+    mount_refused(inout tally, inout runner, in component, in dir.as_slice(), in "/in/../x");
+    mount_refused(inout tally, inout runner, in component, in dir.as_slice(), in "/");
+    let mut nested = request(in component, in "template");
+    add_input(inout nested, in dir.as_slice(), in "/in/a");
+    add_input(inout nested, in other.as_slice(), in "/in/a/b");
+    let inside = run_once(inout runner, in nested);
+    expect(
+        inout tally,
+        ran_failure(in inside) == E_REQUEST && reason_code(inside.reason) == R_MOUNT,
+        in "nested mounts",
+    );
+    // Inputs may not overlap the store or the scratch area.
+    let mut own = request(in component, in "template");
+    add_input(inout own, in runner.store.as_slice(), in "/in/store");
+    let overlapping = run_once(inout runner, in own);
+    expect(
+        inout tally,
+        ran_failure(in overlapping) == E_REQUEST && reason_code(overlapping.reason) == R_OVERLAP,
+        in "the store is not an input",
+    );
+    let mut around = request(in component, in "template");
+    add_input(inout around, in world.base.as_slice(), in "/in/world");
+    let enclosing = run_once(inout runner, in around);
+    expect(
+        inout tally,
+        ran_failure(in enclosing) == E_REQUEST && reason_code(enclosing.reason) == R_OVERLAP,
+        in "an input holding the store is refused",
+    );
+    // A record bound larger than the cap is refused up front.
+    let mut tight = open(in world);
+    tight.caps.max_record_bytes = TIGHT_RECORD_BYTES;
+    let plain = request(in component, in "template");
+    let bounded = run_once(inout tight, in plain);
+    expect(
+        inout tally,
+        ran_failure(in bounded) == E_REQUEST && reason_code(bounded.reason) == R_RECORD_BOUND,
+        in "record bound above the cap",
+    );
+    expect(inout tally, records(in world) == 0, in "refused requests publish nothing");
+}
+
+fn input_token_limits(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let dir = input_dir(in world, in "t", in "t.vsp", in "$input");
+    let mut req = template_request(in component, in dir.as_slice());
+    req.limits.transport.max_tokens = 2;
+    let ran = expand(inout runner, in req, in "a b c", default_exec_options());
+    expect(
+        inout tally,
+        rejected_by_transport(in ran)
+            && too_many_tokens(in ran.violation, 3, 2)
+            && equal(in ran.field.as_slice(), in "input".as_bytes()),
+        in "too many input tokens",
+    );
+    expect(inout tally, runner.executions == 0, in "over-limit input never executes");
+}
+
+fn revalidation(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let dir = input_dir(in world, in "t", in "t.vsp", in "hash_into(1)");
+    let req = template_request(in component, in dir.as_slice());
+    let prepared = prepare(in runner, in req, sink words(in ""));
+    let mut strict = open(in world);
+    strict.caps.max_memory_bytes = req.limits.max_memory_bytes -% 1;
+    let ran = run_prepared(inout strict, in prepared, default_exec_options());
+    expect(
+        inout tally,
+        refused_field(in ran, R_ABOVE_CAP, in "max_memory_bytes"),
+        in "execute revalidates",
+    );
+    expect(inout tally, records(in world) == 0, in "revalidation publishes nothing");
+}
+
+// Both preparing and executing refuse `field` above a cap of `strict`.
+fn cap_refuses(
+    inout tally: Tally,
+    inout strict: MacroRunner,
+    in req: MacroRequest,
+    in prepared: PreparedExecution,
+    in field: Str,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess]] {
+    let early = expand(inout strict, in req, in "", default_exec_options());
+    expect(inout tally, refused_field(in early, R_ABOVE_CAP, in field), in field);
+    let late = run_prepared(inout strict, in prepared, default_exec_options());
+    expect(inout tally, refused_field(in late, R_ABOVE_CAP, in field), in field);
+}
+
+fn runtime_caps(inout tally: Tally, in world: World, in component: Slice[u8])
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let mut runner = open(in world);
+    let dir = input_dir(in world, in "t", in "t.vsp", in "hash_into(1)");
+    let req = template_request(in component, in dir.as_slice());
+    let prepared = prepare(in runner, in req, sink words(in ""));
+    let first = run_prepared(inout runner, in prepared, default_exec_options());
+    expect(inout tally, ran_status(in first) == MISS, in "a verified entry exists");
+    let l = req.limits;
+    let mut strict = open(in world);
+    strict.caps.max_fuel = l.fuel -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "fuel");
+    strict.caps = default_runner_limits();
+    strict.caps.max_table_elements = l.max_table_elements -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "max_table_elements");
+    strict.caps = default_runner_limits();
+    strict.caps.max_instances = l.max_instances -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "max_instances");
+    strict.caps = default_runner_limits();
+    strict.caps.max_memories = l.max_memories -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "max_memories");
+    strict.caps = default_runner_limits();
+    strict.caps.max_tables = l.max_tables -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "max_tables");
+    strict.caps = default_runner_limits();
+    strict.caps.max_output_entries = l.max_output_entries -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "max_output_entries");
+    strict.caps = default_runner_limits();
+    strict.caps.max_wall_clock_backstop_ns = l.wall_clock_backstop_ns -% 1;
+    cap_refuses(inout tally, inout strict, in req, in prepared, in "wall_clock_backstop");
+    let mut too_large = copy_request(in req);
+    too_large.limits.max_output_bytes = runner.caps.max_output_bytes +% 1;
+    let ran = expand(inout runner, in too_large, in "", default_exec_options());
+    expect(
+        inout tally,
+        refused_field(in ran, R_ABOVE_CAP, in "max_output_bytes"),
+        in "output bytes above cap",
+    );
+    expect(
+        inout tally,
+        runner.executions == 1 && strict.executions == 0,
+        in "only the first run executes",
+    );
+    expect(inout tally, records(in world) == 1, in "only the first run is recorded");
+}
+
+// Runs every hostile scenario, each in its own world.
+pub fn hostile_scenarios(inout tally: Tally)
+    eff [
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdProcess],
+        Ffi[StdEnv],
+        Fail[IoError],
+        Fail[RunnerError]
+    ] {
+    let w1 = new_world(in "packed");
+    let component = macro_component(in w1);
+    packed_results(inout tally, in w1, in component.as_slice());
+    remove_world(in w1);
+    let w2 = new_world(in "failed");
+    failed_guests(inout tally, in w2, in component.as_slice());
+    remove_world(in w2);
+    let w3 = new_world(in "arguments");
+    argument_bounds(inout tally, in w3, in component.as_slice());
+    remove_world(in w3);
+    let w4 = new_world(in "caps");
+    request_caps(inout tally, in w4, in component.as_slice());
+    remove_world(in w4);
+    let w5 = new_world(in "tokens");
+    input_token_limits(inout tally, in w5, in component.as_slice());
+    remove_world(in w5);
+    let w6 = new_world(in "revalidate");
+    revalidation(inout tally, in w6, in component.as_slice());
+    remove_world(in w6);
+    let w7 = new_world(in "runtime");
+    runtime_caps(inout tally, in w7, in component.as_slice());
+    remove_world(in w7);
+}

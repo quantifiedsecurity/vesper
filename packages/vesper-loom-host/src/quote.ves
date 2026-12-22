@@ -1,0 +1,476 @@
+// The `vesper:forge-quote@0.1.0` values: a quotation written for the guest,
+// and its packed result read back, bounded and unpacked.
+use @vesper/loom-sandbox::quote::{
+    ITEM_GENERATED,
+    ITEM_INPUT_SLOT,
+    VALID_TOKEN,
+    VALID_UTF8_ONLY,
+    quote_check_packed,
+};
+use @vesper/loom-transport::flat::{DefId, Diagnostic, Severity, Span, TokenKind};
+use @vesper/loom-transport::quote::{
+    Category,
+    GeneratedToken,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    QuoteError,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+    accounting,
+    limit_words,
+    valid_token,
+    validate_quote_limits,
+};
+use @vesper/wasmtime::{
+    ValueKind,
+    element_of,
+    kind_of,
+    new_list,
+    new_record,
+    string_of,
+    variant_payload,
+};
+use self::bytes::{copy_bytes, same_bytes};
+use self::step::{PackedSlice, read_packed_slice};
+use self::wit::{
+    member,
+    read_byte_list,
+    read_kind,
+    read_list,
+    read_member,
+    read_option_def,
+    read_option_span,
+    read_severity,
+    read_u32,
+    write_case,
+    write_kind,
+    write_option_span,
+    write_text,
+    write_u32,
+};
+
+const INVOCATION_FIELDS: u64 = 5;
+// The work charged for each byte of referenced text, as the kernel charges it.
+const TEXT_WORK_PER_BYTE: u64 = 4;
+const LARGEST: u64 = 18446744073709551615;
+
+fn kind_name(kind: MacroKind) -> Str {
+    match kind {
+        MacroKind::QuoteProc => "proc-macro",
+        MacroKind::QuoteDerive => "derive-macro",
+    }
+}
+
+fn write_input_token(value: u64, in token: InputToken) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 3);
+    write_kind(member(value, 0, "kind"), token.kind);
+    write_text(member(value, 1, "text"), in token.text.as_slice());
+    write_option_span(member(value, 2, "reported-span"), token.reported_span);
+}
+
+fn category_name(category: Category) -> Str {
+    let Category::CatExpr = category;
+    "expr"
+}
+
+fn write_slot(value: u64, in slot: InputSlot) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 2);
+    write_case(member(value, 0, "category"), category_name(slot.category));
+    let tokens = member(value, 1, "tokens");
+    new_list(tokens, slot.tokens.len());
+    for i in 0..slot.tokens.len() {
+        match slot.tokens.try_get(i) {
+            Option::Some(token) => write_input_token(element_of(tokens, i), in token),
+            Option::None => {},
+        }
+    }
+}
+
+pub fn write_quotation(value: u64, in invocation: QuoteInvocation)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, INVOCATION_FIELDS);
+    write_u32(member(value, 0, "protocol-version"), invocation.protocol_version);
+    write_case(member(value, 1, "kind"), kind_name(invocation.kind));
+    write_text(member(value, 2, "entry"), in invocation.entry.as_slice());
+    let args = member(value, 3, "args");
+    new_list(args, invocation.args.len());
+    for i in 0..invocation.args.len() {
+        match invocation.args.try_get(i) {
+            Option::Some(arg) => write_text(element_of(args, i), in arg.as_slice()),
+            Option::None => {},
+        }
+    }
+    let slots = member(value, 4, "slots");
+    new_list(slots, invocation.slots.len());
+    for i in 0..invocation.slots.len() {
+        match invocation.slots.try_get(i) {
+            Option::Some(slot) => write_slot(element_of(slots, i), in slot),
+            Option::None => {},
+        }
+    }
+}
+
+pub copy struct PackedGenerated {
+    pub kind: TokenKind,
+    pub text: PackedSlice,
+    pub reported_span: Option[Span],
+    pub claimed_def: Option[DefId],
+}
+
+pub copy enum PackedItem {
+    PackedToken(PackedGenerated),
+    PackedSlot(u32),
+}
+
+pub copy struct PackedMessage {
+    pub severity: Severity,
+    pub message: PackedSlice,
+    pub reported_span: Option[Span],
+}
+
+pub struct PackedQuotation {
+    pub items: ChunkSeq[PackedItem],
+    pub diagnostics: ChunkSeq[PackedMessage],
+    pub text: ChunkSeq[u8],
+}
+
+fn read_generated(value: u64) -> Option[PackedGenerated] eff [Ffi[WasmtimeMemory]] {
+    let kind_value = match read_member(value, 0, "kind") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let kind = match read_kind(kind_value) {
+        Option::Some(kind) => kind,
+        Option::None => return Option::None,
+    };
+    let text = match read_packed_slice(value, 1, "text") {
+        Option::Some(slice) => slice,
+        Option::None => return Option::None,
+    };
+    let span_value = match read_member(value, 2, "reported-span") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let reported_span = match read_option_span(span_value) {
+        Option::Some(span) => span,
+        Option::None => return Option::None,
+    };
+    let def_value = match read_member(value, 3, "claimed-def") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let claimed_def = match read_option_def(def_value) {
+        Option::Some(def) => def,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedGenerated { kind, text, reported_span, claimed_def })
+}
+
+fn read_item(value: u64) -> Option[PackedItem] eff [Ffi[WasmtimeMemory]] {
+    let case = match kind_of(value) {
+        ValueKind::Variant => string_of(value),
+        _ => return Option::None,
+    };
+    let payload = variant_payload(value);
+    if payload == 0 {
+        return Option::None;
+    }
+    if same_bytes(in case.as_slice(), in "input-slot".as_bytes()) {
+        return match read_u32(payload) {
+            Option::Some(slot) => Option::Some(PackedItem::PackedSlot(slot)),
+            Option::None => Option::None,
+        };
+    }
+    if !same_bytes(in case.as_slice(), in "generated".as_bytes()) {
+        return Option::None;
+    }
+    match read_generated(payload) {
+        Option::Some(token) => Option::Some(PackedItem::PackedToken(token)),
+        Option::None => Option::None,
+    }
+}
+
+fn read_message(value: u64) -> Option[PackedMessage] eff [Ffi[WasmtimeMemory]] {
+    let severity_value = match read_member(value, 0, "severity") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let severity = match read_severity(severity_value) {
+        Option::Some(severity) => severity,
+        Option::None => return Option::None,
+    };
+    let message = match read_packed_slice(value, 1, "message") {
+        Option::Some(slice) => slice,
+        Option::None => return Option::None,
+    };
+    let span_value = match read_member(value, 2, "reported-span") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let reported_span = match read_option_span(span_value) {
+        Option::Some(span) => span,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedMessage { severity, message, reported_span })
+}
+
+// The `packed-result` at `value`, or `None` when it has another shape.
+pub fn read_quotation(value: u64) -> Option[PackedQuotation] eff [Ffi[WasmtimeMemory]] {
+    let item_list = match read_member(value, 0, "items") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let item_count = match read_list(item_list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut items = ChunkSeq::new[PackedItem]();
+    for i in 0..item_count {
+        match read_item(element_of(item_list, i)) {
+            Option::Some(item) => items.push(item),
+            Option::None => return Option::None,
+        }
+    }
+    let diagnostic_list = match read_member(value, 1, "diagnostics") {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let diagnostic_count = match read_list(diagnostic_list) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
+    let mut diagnostics = ChunkSeq::new[PackedMessage]();
+    for i in 0..diagnostic_count {
+        match read_message(element_of(diagnostic_list, i)) {
+            Option::Some(message) => diagnostics.push(message),
+            Option::None => return Option::None,
+        }
+    }
+    let text = match read_byte_list(value, 2, "text") {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    Option::Some(PackedQuotation { items, diagnostics, text })
+}
+
+fn budget(resource: Resource) -> Option[QuoteError] {
+    Option::Some(QuoteError::QeBudget(resource))
+}
+
+fn bytes_of(in text: Slice[u8], slice: PackedSlice) -> Option[ChunkSeq[u8]] {
+    let start = widen_u64(slice.offset);
+    let end = start +% widen_u64(slice.length);
+    if end > text.len() {
+        return Option::None;
+    }
+    Option::Some(copy_bytes(in text[start..end]))
+}
+
+// What the kernel is told of a generated token's text: a coherent token,
+// UTF-8 that is not one, or neither. Text past the work budget is not read.
+fn verdict(in text: ChunkSeq[u8], token: PackedGenerated, spent: u64, max_work: u64) -> u8 {
+    if spent > max_work {
+        return 0;
+    }
+    match bytes_of(in text.as_slice(), token.text) {
+        Option::Some(bytes) => match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(_) => if valid_token(token.kind, in bytes.as_slice()) {
+                VALID_TOKEN
+            } else {
+                VALID_UTF8_ONLY
+            },
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// `spent` and the work of one entry that refers to `length` bytes.
+fn charge(spent: u64, length: u32) -> u64 {
+    // A length fits in 32 bits, so its work cannot overflow.
+    let more = widen_u64(length) *% TEXT_WORK_PER_BYTE +% 1;
+    if spent > LARGEST -% more {
+        LARGEST
+    } else {
+        spent +% more
+    }
+}
+
+// The items of a packed quotation as the kernel reads them, and the work spent
+// on them.
+struct ItemWords {
+    tags: ChunkSeq[u64],
+    values: ChunkSeq[u64],
+    valid: ChunkSeq[u8],
+    spent: u64,
+}
+
+fn item_words(in packed: PackedQuotation, limits: QuoteLimits) -> ItemWords {
+    let mut tags = ChunkSeq::new[u64]();
+    let mut values = ChunkSeq::new[u64]();
+    let mut valid = ChunkSeq::new[u8]();
+    let mut spent: u64 = 0;
+    for i in 0..packed.items.len() {
+        match packed.items.try_get(i) {
+            Option::Some(PackedItem::PackedToken(token)) => {
+                tags.push(ITEM_GENERATED);
+                values.push(widen_u64(token.text.offset));
+                values.push(widen_u64(token.text.length));
+                spent = charge(spent, token.text.length);
+                valid.push(verdict(in packed.text, token, spent, limits.max_work));
+            },
+            Option::Some(PackedItem::PackedSlot(slot)) => {
+                tags.push(ITEM_INPUT_SLOT);
+                values.push(widen_u64(slot));
+                values.push(0);
+                spent = charge(spent, 0);
+                valid.push(0);
+            },
+            Option::None => {},
+        }
+    }
+    ItemWords { tags, values, valid, spent }
+}
+
+// The diagnostics of a packed quotation as the kernel reads them.
+struct DiagnosticWords {
+    slices: ChunkSeq[u64],
+    utf8: ChunkSeq[u8],
+}
+
+// `before` is the work already spent on the items.
+fn diagnostic_words(
+    in packed: PackedQuotation,
+    limits: QuoteLimits,
+    before: u64,
+) -> DiagnosticWords {
+    let mut slices = ChunkSeq::new[u64]();
+    let mut text_checks = ChunkSeq::new[u8]();
+    let mut spent = before;
+    for i in 0..packed.diagnostics.len() {
+        match packed.diagnostics.try_get(i) {
+            Option::Some(entry) => {
+                slices.push(widen_u64(entry.message.offset));
+                slices.push(widen_u64(entry.message.length));
+                spent = charge(spent, entry.message.length);
+                let mut utf8: u8 = 0;
+                if spent <= limits.max_work {
+                    match bytes_of(in packed.text.as_slice(), entry.message) {
+                        Option::Some(bytes) => {
+                            match String::from_utf8(in bytes.as_slice()) {
+                                Option::Some(_) => {
+                                    utf8 = 1;
+                                },
+                                Option::None => {},
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                text_checks.push(utf8);
+            },
+            Option::None => {},
+        }
+    }
+    DiagnosticWords { slices, utf8: text_checks }
+}
+
+// Every budget, slot reference and token text of a packed quotation of an
+// invocation with `slots` input slots, checked before anything is copied.
+fn check(
+    in packed: PackedQuotation,
+    limits: QuoteLimits,
+    slots: u64,
+    failed: bool,
+) -> Option[QuoteError] {
+    if packed.items.len() > limits.max_output_items {
+        return budget(Resource::ResItems);
+    }
+    if packed.diagnostics.len() > limits.max_diagnostics {
+        return budget(Resource::ResDiagnostics);
+    }
+    if limits.max_copied_output_text_bytes > LARGEST -% limits.max_diagnostic_text_bytes {
+        return budget(Resource::ResText);
+    }
+    if packed.text.len() > limits.max_copied_output_text_bytes +% limits.max_diagnostic_text_bytes {
+        return budget(Resource::ResText);
+    }
+    if failed && !packed.items.is_empty() {
+        return Option::Some(QuoteError::QeItemsInFailure);
+    }
+    match validate_quote_limits(limits) {
+        Option::Some(error) => return Option::Some(error),
+        Option::None => {},
+    }
+    let items = item_words(in packed, limits);
+    let diagnostics = diagnostic_words(in packed, limits, items.spent);
+    let words = limit_words(limits);
+    let (code, value) = quote_check_packed(
+        in words.as_slice(),
+        slots,
+        failed,
+        packed.text.len(),
+        in items.tags.as_slice(),
+        in items.values.as_slice(),
+        in items.valid.as_slice(),
+        in diagnostics.slices.as_slice(),
+        in diagnostics.utf8.as_slice(),
+    );
+    accounting(code, value)
+}
+
+// The items and diagnostics of a packed quotation that passes the checks.
+pub fn unpack_quotation(
+    in packed: PackedQuotation,
+    limits: QuoteLimits,
+    slots: u64,
+    failed: bool,
+) -> Result[QuoteOutcome, QuoteError] {
+    match check(in packed, limits, slots, failed) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    let mut items = ChunkSeq::new[QuoteItem]();
+    for i in 0..packed.items.len() {
+        match packed.items.try_get(i) {
+            Option::Some(PackedItem::PackedToken(token)) => {
+                let text = match bytes_of(in packed.text.as_slice(), token.text) {
+                    Option::Some(bytes) => bytes,
+                    Option::None => return Result::Err(QuoteError::QeSlice),
+                };
+                items.push(QuoteItem::ItemGenerated(GeneratedToken {
+                    kind: token.kind,
+                    text,
+                    reported_span: token.reported_span,
+                    claimed_def: token.claimed_def,
+                }));
+            },
+            Option::Some(PackedItem::PackedSlot(slot)) => {
+                items.push(QuoteItem::ItemInputSlot(slot));
+            },
+            Option::None => {},
+        }
+    }
+    let mut diagnostics = ChunkSeq::new[Diagnostic]();
+    for i in 0..packed.diagnostics.len() {
+        match packed.diagnostics.try_get(i) {
+            Option::Some(entry) => {
+                let message = match bytes_of(in packed.text.as_slice(), entry.message) {
+                    Option::Some(bytes) => bytes,
+                    Option::None => return Result::Err(QuoteError::QeSlice),
+                };
+                diagnostics.push(Diagnostic {
+                    severity: entry.severity,
+                    message,
+                    span: entry.reported_span,
+                });
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(QuoteOutcome { items, diagnostics })
+}

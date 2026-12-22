@@ -1,7 +1,6 @@
 //! The Kafka wire codecs over the Vesper port (`vesper/src/kafka_api.ves`,
 //! #1401): one whole request encoder and one whole response decoder per
-//! API, the response header, the consumer protocol's subscription and
-//! assignment, and the record batch framing. Every request function
+//! API, the response header and the record batch framing. Every request function
 //! returns the whole frame (length, header and body); every response
 //! function takes a body after its header. `Conn`, `Client` and
 //! `KafkaGroupSource` keep the sockets, retries and state.
@@ -9,10 +8,9 @@
 //! The Rust codecs these replaced are in `kafka_reference.rs`, the
 //! reference of the differential tests below and of the `kafka_wire` ABBA
 //! workload (feature `abba-reference`).
-use super::client::{Committed, Fetched, Joined};
-use super::kafka::KafkaBinding;
+use super::client::{Committed, Fetched};
 use super::wire::{
-    Fail, KResult, MALFORMED, NO_GENERATION, code, committed_records, decode_batches,
+    Fail, KResult, MALFORMED, channel_fail, code, committed_records, decode_batches,
 };
 use crate::Error;
 use crate::port::binding::{self as port, KwErr};
@@ -84,6 +82,34 @@ pub(crate) fn producer_fail(
         E::WireProtocol(NO_TRANSACTION) => local("no open transaction"),
         E::WireProtocol(PRODUCE_RESPONSE) => Fail::Proto("produce response"),
         other => coded(port_error(other), body, |_| what.to_string()),
+    }
+}
+
+/// The group protocol's refusals, by the reasons `@vesper/flux-client` raises.
+const WRONG_ASSIGNOR: u64 = 41;
+const SUBSCRIPTION_MISMATCH: u64 = 44;
+const OUTSIDE_BINDINGS: u64 = 45;
+
+/// A group request's failure; `what` names the request a broker refused.
+pub(crate) fn group_fail(e: channel::ChannelError, what: &str) -> Fail {
+    use channel::vesper__flux_2wire__KwErr as E;
+    let local = |m| Fail::Local(Error::Kafka(m));
+    if let channel::ChannelError::ChannelWire {
+        error: E::WireProtocol(why),
+    } = &e
+    {
+        match *why {
+            WRONG_ASSIGNOR => return local("group assignor"),
+            SUBSCRIPTION_MISMATCH => {
+                return local("group members subscribe to different bindings");
+            }
+            OUTSIDE_BINDINGS => return local("assignment outside the bindings"),
+            _ => {}
+        }
+    }
+    match channel_fail(e) {
+        Fail::Code(code, _) => Fail::Code(code, what.to_string()),
+        other => other,
     }
 }
 
@@ -306,106 +332,6 @@ pub(crate) fn offset_fetch_request(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn join_group_request(
-    h: &Head,
-    group: &str,
-    session_ms: i32,
-    rebalance_ms: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-    protocol: &str,
-    metadata: &[u8],
-) -> KResult<Vec<u8>> {
-    let (v, c, cid) = hv(h);
-    let (has_instance, instance) = opt(instance_id);
-    enc(port::kw_req_join_group(
-        v,
-        c,
-        cid,
-        group.as_bytes(),
-        i64::from(session_ms),
-        i64::from(rebalance_ms),
-        member_id.as_bytes(),
-        has_instance,
-        instance,
-        protocol.as_bytes(),
-        metadata,
-    ))
-}
-
-pub(crate) fn sync_group_request(
-    h: &Head,
-    group: &str,
-    generation: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-    assignments: &[(String, Vec<u8>)],
-) -> KResult<Vec<u8>> {
-    let (v, c, cid) = hv(h);
-    let (has_instance, instance) = opt(instance_id);
-    let mut data = Vec::new();
-    let mut lens = Vec::with_capacity(assignments.len() * 2);
-    for (m, a) in assignments {
-        data.extend_from_slice(m.as_bytes());
-        data.extend_from_slice(a);
-        lens.push(m.len() as u64);
-        lens.push(a.len() as u64);
-    }
-    enc(port::kw_req_sync_group(
-        v,
-        c,
-        cid,
-        group.as_bytes(),
-        i64::from(generation),
-        member_id.as_bytes(),
-        has_instance,
-        instance,
-        &data,
-        &lens,
-    ))
-}
-
-pub(crate) fn heartbeat_request(
-    h: &Head,
-    group: &str,
-    generation: i32,
-    member_id: &str,
-    instance_id: Option<&str>,
-) -> KResult<Vec<u8>> {
-    let (v, c, cid) = hv(h);
-    let (has_instance, instance) = opt(instance_id);
-    enc(port::kw_req_heartbeat(
-        v,
-        c,
-        cid,
-        group.as_bytes(),
-        i64::from(generation),
-        member_id.as_bytes(),
-        has_instance,
-        instance,
-    ))
-}
-
-pub(crate) fn leave_group_request(
-    h: &Head,
-    group: &str,
-    member_id: &str,
-    instance_id: Option<&str>,
-) -> KResult<Vec<u8>> {
-    let (v, c, cid) = hv(h);
-    let (has_instance, instance) = opt(instance_id);
-    enc(port::kw_req_leave_group(
-        v,
-        c,
-        cid,
-        group.as_bytes(),
-        member_id.as_bytes(),
-        has_instance,
-        instance,
-    ))
-}
-
 pub(crate) fn init_producer_request(
     h: &Head,
     txn: Option<&str>,
@@ -583,23 +509,6 @@ mod coordinator_w {
 }
 /// OffsetFetch: per partition its id, offset and metadata span.
 const OFFSET_FETCH_WORDS: usize = 4;
-/// JoinGroup: the error code, generation, protocol, leader and member id
-/// spans, the member count, then per member its id and metadata spans.
-mod join_w {
-    pub const CODE: usize = 0;
-    pub const GENERATION: usize = 1;
-    pub const PROTOCOL_AT: usize = 2;
-    pub const PROTOCOL_LEN: usize = 3;
-    pub const LEADER_AT: usize = 4;
-    pub const LEADER_LEN: usize = 5;
-    pub const MEMBER_AT: usize = 6;
-    pub const MEMBER_LEN: usize = 7;
-    pub const MEMBERS: usize = 8;
-    pub const FIRST_MEMBER: usize = 9;
-    pub const MEMBER_WORDS: usize = 4;
-}
-/// A consumer protocol assignment: per partition its topic span and id.
-const ASSIGNMENT_WORDS: usize = 3;
 
 /// The body after the response header (`Conn::recv`).
 pub(crate) fn response_body(mut body: Vec<u8>, corr: i32, flex: bool) -> KResult<Vec<u8>> {
@@ -791,46 +700,6 @@ pub(crate) fn offset_fetch(body: &[u8]) -> KResult<BTreeMap<i32, Committed>> {
     Ok(out)
 }
 
-pub(crate) fn join_group(body: &[u8]) -> KResult<Joined> {
-    let w = port::kw_resp_join_group(body).map_err(|e| fail(e, "join group"))?;
-    let n = usize::try_from(w[join_w::MEMBERS]).unwrap_or(0);
-    let members = w[join_w::FIRST_MEMBER..join_w::FIRST_MEMBER + join_w::MEMBER_WORDS * n]
-        .as_chunks::<{ join_w::MEMBER_WORDS }>()
-        .0
-        .iter()
-        .map(|m| (text(body, m[0], m[1]), span(body, m[2], m[3]).to_vec()))
-        .collect();
-    let (error, generation) = (w[join_w::CODE] as i16, w[join_w::GENERATION] as i32);
-    let protocol = text(body, w[join_w::PROTOCOL_AT], w[join_w::PROTOCOL_LEN]);
-    let member_id = text(body, w[join_w::MEMBER_AT], w[join_w::MEMBER_LEN]);
-    if error == code::MEMBER_ID_REQUIRED {
-        return Ok(Joined {
-            generation: NO_GENERATION,
-            member_id,
-            leader: String::new(),
-            protocol,
-            members,
-            retry: true,
-        });
-    }
-    if error != code::NONE {
-        return Err(Fail::Code(error, "join group".to_string()));
-    }
-    Ok(Joined {
-        generation,
-        member_id,
-        leader: text(body, w[join_w::LEADER_AT], w[join_w::LEADER_LEN]),
-        protocol,
-        members,
-        retry: false,
-    })
-}
-
-pub(crate) fn sync_group(body: &[u8]) -> KResult<Vec<u8>> {
-    let w = port::kw_resp_sync_group(body).map_err(|e| fail(e, "sync group"))?;
-    Ok(span(body, w[0], w[1]).to_vec())
-}
-
 /// A body of the throttle time and the error code (Heartbeat, LeaveGroup,
 /// AddOffsetsToTxn, EndTxn).
 pub(crate) fn code(body: &[u8], what: &str) -> KResult<()> {
@@ -854,45 +723,6 @@ pub(crate) fn offset_errors(body: &[u8], flex: bool, what: &str) -> KResult<()> 
 // ----------------------------------------------------------------------
 // Consumer protocol
 // ----------------------------------------------------------------------
-
-/// Consumer protocol subscription (version 0): the topics, with the exact
-/// bindings (topic, partition) as user data, so the leader can check that
-/// every member subscribes to the same bindings.
-pub(crate) fn subscription(topics: &[KafkaBinding]) -> KResult<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut lens = Vec::with_capacity(topics.len());
-    let mut parts = Vec::with_capacity(topics.len());
-    for t in topics {
-        data.extend_from_slice(t.topic.as_bytes());
-        lens.push(t.topic.len() as u64);
-        parts.push(i64::from(t.partition));
-    }
-    enc(port::kw_subscription(&data, &lens, &parts))
-}
-
-/// Consumer protocol assignment (version 0).
-pub(crate) fn assignment(parts: &BTreeMap<String, Vec<i32>>) -> KResult<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut lens = Vec::with_capacity(parts.len());
-    let mut counts = Vec::with_capacity(parts.len());
-    let mut flat = Vec::new();
-    for (t, ps) in parts {
-        data.extend_from_slice(t.as_bytes());
-        lens.push(t.len() as u64);
-        counts.push(ps.len() as u64);
-        flat.extend(ps.iter().map(|p| i64::from(*p)));
-    }
-    enc(port::kw_assignment(&data, &lens, &counts, &flat))
-}
-
-pub(crate) fn parse_assignment(b: &[u8]) -> KResult<Vec<(String, i32)>> {
-    let w = port::kw_parse_assignment(b).map_err(|e| fail(e, ""))?;
-    Ok(w.as_chunks::<ASSIGNMENT_WORDS>()
-        .0
-        .iter()
-        .map(|e| (text(b, e[0], e[1]), e[2] as i32))
-        .collect())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1008,9 +838,6 @@ mod tests {
             let blob = g.bytes(5000);
             let flag = g.below(2) == 0;
             let parts: Vec<i32> = (0..g.below(6)).map(|_| g.i32()).collect();
-            let assignments: Vec<(String, Vec<u8>)> = (0..g.below(4))
-                .map(|_| (g.string(false), g.bytes(100)))
-                .collect();
             let offsets: Vec<(String, i32, i64, String)> = (0..g.below(7))
                 .map(|_| {
                     let t = ["b", "a", "c", "ab", ""][g.below(5) as usize].to_string();
@@ -1065,26 +892,6 @@ mod tests {
             same(
                 &offset_fetch_request(&h, &t, &s2, &parts),
                 &r::offset_fetch_request(&h, &t, &s2, &parts),
-                &c,
-            );
-            same(
-                &join_group_request(&h, &t, p, y, &s2, o1.as_deref(), &cid, &blob),
-                &r::join_group_request(&h, &t, p, y, &s2, o1.as_deref(), &cid, &blob),
-                &c,
-            );
-            same(
-                &sync_group_request(&h, &t, p, &s2, o2.as_deref(), &assignments),
-                &r::sync_group_request(&h, &t, p, &s2, o2.as_deref(), &assignments),
-                &c,
-            );
-            same(
-                &heartbeat_request(&h, &t, p, &s2, o1.as_deref()),
-                &r::heartbeat_request(&h, &t, p, &s2, o1.as_deref()),
-                &c,
-            );
-            same(
-                &leave_group_request(&h, &t, &s2, o2.as_deref()),
-                &r::leave_group_request(&h, &t, &s2, o2.as_deref()),
                 &c,
             );
             same(
@@ -1390,31 +1197,6 @@ mod tests {
         }
         w.i16(if g.below(4) == 0 { 16 } else { 0 });
         out.push(("offset_fetch", w.buf));
-        // JoinGroup.
-        let mut w = W::new(false);
-        w.i32(0)
-            .i16([0, 0, 79, 27][g.below(4) as usize])
-            .i32(g.i32());
-        wstr(&mut w, "range");
-        wstr(&mut w, pick(g));
-        wstr(&mut w, pick(g));
-        let n = g.below(3);
-        w.array(n as usize).unwrap();
-        for _ in 0..n {
-            wstr(&mut w, pick(g));
-            w.nstr(g.opt().as_deref()).unwrap();
-            if g.below(5) == 0 {
-                w.i32(-1);
-            } else {
-                w.bytes(&g.bytes(50)).unwrap();
-            }
-        }
-        out.push(("join_group", w.buf));
-        // SyncGroup.
-        let mut w = W::new(false);
-        w.i32(0).i16(if g.below(4) == 0 { 27 } else { 0 });
-        w.bytes(&g.bytes(60)).unwrap();
-        out.push(("sync_group", w.buf));
         // Heartbeat and the other code-only bodies.
         let mut w = W::new(false);
         w.i32(0).i16(if g.below(2) == 0 { 22 } else { 0 });
@@ -1452,15 +1234,6 @@ mod tests {
                 w.buf,
             ));
         }
-        // An assignment.
-        let mut parts = BTreeMap::new();
-        for _ in 0..g.below(4) {
-            parts
-                .entry(pick(g).to_string())
-                .or_insert_with(Vec::new)
-                .push(g.i32());
-        }
-        out.push(("parse_assignment", r::assignment(&parts).unwrap()));
         out
     }
 
@@ -1520,8 +1293,6 @@ mod tests {
                             same(&find_coordinator(&b), &r::find_coordinator(&b), &c)
                         }
                         "offset_fetch" => same(&offset_fetch(&b), &r::offset_fetch(&b), &c),
-                        "join_group" => same(&join_group(&b), &r::join_group(&b), &c),
-                        "sync_group" => same(&sync_group(&b), &r::sync_group(&b), &c),
                         "code" => same(&code(&b, "heartbeat"), &r::code(&b, "heartbeat"), &c),
                         "init_producer" => same(&init_producer(&b), &r::init_producer(&b), &c),
                         "offset_errors_flex" => same(
@@ -1534,9 +1305,6 @@ mod tests {
                             &r::offset_errors(&b, false, "offset commit"),
                             &c,
                         ),
-                        "parse_assignment" => {
-                            same(&parse_assignment(&b), &r::parse_assignment(&b), &c)
-                        }
                         _ => unreachable!(),
                     }
                     // Any body is also a response with a header.
@@ -1645,33 +1413,5 @@ mod tests {
             b[17..21].copy_from_slice(&crc.to_be_bytes());
         }
         b
-    }
-
-    /// The consumer protocol codecs against the Rust ones.
-    #[test]
-    fn consumer_protocol_matches_the_rust_codecs() {
-        let mut g = Rng::new(3);
-        for case in 0..3000 {
-            let topics: Vec<KafkaBinding> = (0..g.below(9))
-                .map(|_| KafkaBinding {
-                    topic: ["b", "a", "c", "ab", "", "é"][g.below(6) as usize].to_string(),
-                    partition: [0, 1, 2, -1, i32::MAX][g.below(5) as usize],
-                })
-                .collect();
-            let c = format!("case {case} {topics:?}");
-            let sub = subscription(&topics);
-            same(&sub, &r::subscription(&topics), &c);
-            let mut parts = BTreeMap::new();
-            for t in &topics {
-                parts
-                    .entry(t.topic.clone())
-                    .or_insert_with(Vec::new)
-                    .push(t.partition);
-            }
-            let asg = assignment(&parts);
-            same(&asg, &r::assignment(&parts), &c);
-            let asg = asg.unwrap();
-            same(&parse_assignment(&asg), &r::parse_assignment(&asg), &c);
-        }
     }
 }

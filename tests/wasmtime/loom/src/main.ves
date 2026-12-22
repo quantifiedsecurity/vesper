@@ -1,0 +1,615 @@
+// Asks `@vesper/loom-host` to run the sandbox's probe components, as a caller of
+// `vesper-loom-step serve` does, and checks what each limit, refusal and
+// configuration error answers. The exit status is 0, or the number of the
+// first check that failed.
+//
+// The one argument is a scratch directory the caller has filled, as
+// `.aspect/wasmtime-bindings.axl` does: `in`, holding `schema` and the empty
+// directory `empty`, and the empty output directories `out-0` to `out-3`.
+use @vesper-std/env::{arg_bytes};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/loom-host::serve;
+
+const STEP: Str = "crates/vesper-loom-sandbox/fixtures/bin/step.component.wasm";
+const PREVIEW1: Str = "crates/vesper-loom-sandbox/fixtures/bin/step.preview1.wasm";
+const QUOTATION: Str = "crates/vesper-loom-sandbox/fixtures/quotation/bin/quotation.component.wasm";
+
+const OP_RUN: u8 = 2;
+const OP_QUOTE: u8 = 3;
+const STATUS_REPORT: u8 = 1;
+const STATUS_SANDBOX: u8 = 2;
+const STATUS_QUOTE: u8 = 3;
+
+// Where the status, the sandbox error code and the quotation error's resource
+// sit in a response.
+const STATUS_AT: u64 = 8;
+const CODE_AT: u64 = 9;
+const RESOURCE_AT: u64 = 10;
+
+const ERR_CONFIG: u8 = 0;
+const ERR_NOT_A_COMPONENT: u8 = 1;
+const ERR_COMPILE: u8 = 2;
+const ERR_LINK: u8 = 3;
+const ERR_FUEL: u8 = 5;
+const ERR_MEMORY: u8 = 6;
+const ERR_TABLE: u8 = 7;
+const ERR_WALL_CLOCK: u8 = 8;
+const ERR_TRAP: u8 = 9;
+const ERR_TRANSPORT: u8 = 10;
+const ERR_OUTPUT: u8 = 11;
+
+const QUOTE_BUDGET: u8 = 1;
+const QUOTE_SLOT: u8 = 4;
+const QUOTE_UTF8: u8 = 6;
+const QUOTE_ITEMS_IN_FAILURE: u8 = 9;
+
+const BYTE_BITS: u64 = 8;
+const SHORT_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+
+// The limits of a run, in the protocol's order.
+copy struct Limits {
+    fuel: u64,
+    memory: u64,
+    tables: u64,
+    instances: u64,
+    memories: u64,
+    table_count: u64,
+    stdio: u64,
+    output_bytes: u64,
+    output_entries: u64,
+    wall_ns: u64,
+    tokens: u64,
+    text: u64,
+    scopes: u64,
+    total_scopes: u64,
+    diagnostics: u64,
+}
+
+const FUEL: u64 = 1000000000;
+const MEMORY: u64 = 268435456;
+const WALL_NS: u64 = 60000000000;
+const STDIO: u64 = 65536;
+const SLOTS: u64 = 16;
+
+fn roomy() -> Limits {
+    Limits {
+        fuel: FUEL,
+        memory: MEMORY,
+        tables: 100000,
+        instances: 64,
+        memories: 16,
+        table_count: 16,
+        stdio: STDIO,
+        output_bytes: 1048576,
+        output_entries: 100,
+        wall_ns: WALL_NS,
+        tokens: 100000,
+        text: 16777216,
+        scopes: 256,
+        total_scopes: 1048576,
+        diagnostics: 1000,
+    }
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
+    let mut left = value;
+    for _ in 0..width {
+        r#out.push(wrapping_u8(left));
+        left = wrapping_shr_u64(left, BYTE_BITS);
+    }
+}
+
+fn push_u32(inout r#out: ChunkSeq[u8], value: u64) {
+    push_number(inout r#out, value, SHORT_BYTES);
+}
+
+fn push_u64(inout r#out: ChunkSeq[u8], value: u64) {
+    push_number(inout r#out, value, LONG_BYTES);
+}
+
+fn push_blob(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    push_u32(inout r#out, bytes.len());
+    r#out.extend(in bytes);
+}
+
+fn push_text(inout r#out: ChunkSeq[u8], text: Str) {
+    push_blob(inout r#out, in text.as_bytes());
+}
+
+fn joined(in root: Slice[u8], name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in root);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn file(path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path.as_bytes())
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The head of a request: the component, the output directory, the input mounted
+// at `guest` when it is not empty, the limits and the pinned clocks and seed.
+fn head(
+    op: u8,
+    component: Str,
+    in root: Slice[u8],
+    output: Str,
+    guest: Str,
+    in limits: Limits,
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r = ChunkSeq::new[u8]();
+    r.extend(in "VLSQ".as_bytes());
+    push_u32(inout r, 1);
+    r.push(op);
+    let bytes = file(component);
+    push_blob(inout r, in bytes.as_slice());
+    let out_dir = joined(in root, output);
+    push_blob(inout r, in out_dir.as_slice());
+    if guest.as_bytes().is_empty() {
+        push_u32(inout r, 0);
+    } else {
+        push_u32(inout r, 1);
+        push_text(inout r, guest);
+        let host = joined(in root, "/in");
+        push_blob(inout r, in host.as_slice());
+    }
+    push_u64(inout r, limits.fuel);
+    push_u64(inout r, limits.memory);
+    push_u64(inout r, limits.tables);
+    push_u64(inout r, limits.instances);
+    push_u64(inout r, limits.memories);
+    push_u64(inout r, limits.table_count);
+    push_u64(inout r, limits.stdio);
+    push_u64(inout r, limits.output_bytes);
+    push_u64(inout r, limits.output_entries);
+    push_u64(inout r, limits.wall_ns);
+    push_u64(inout r, limits.tokens);
+    push_u64(inout r, limits.text);
+    push_u64(inout r, limits.scopes);
+    push_u64(inout r, limits.total_scopes);
+    push_u64(inout r, limits.diagnostics);
+    push_u64(inout r, 1700000000123456789);
+    push_u64(inout r, 42);
+    push_u64(inout r, 7);
+    r
+}
+
+// The answer to `request`, empty when the request is refused as malformed.
+fn answer(in request: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    match serve(in request.as_slice()) {
+        Result::Ok(response) => response,
+        Result::Err(message) => ChunkSeq::new[u8](),
+    }
+}
+
+// A macro step with no tokens, running `entry` with up to two arguments.
+fn step(
+    component: Str,
+    in root: Slice[u8],
+    output: Str,
+    entry: Str,
+    first: Str,
+    second: Str,
+    in limits: Limits,
+) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let mut r = head(OP_RUN, component, in root, output, "/in", in limits);
+    r.push(1);
+    push_text(inout r, entry);
+    if first.as_bytes().is_empty() {
+        push_u32(inout r, 0);
+    } else if second.as_bytes().is_empty() {
+        push_u32(inout r, 1);
+        push_text(inout r, first);
+    } else {
+        push_u32(inout r, 2);
+        push_text(inout r, first);
+        push_text(inout r, second);
+    }
+    push_u32(inout r, 0);
+    answer(in r)
+}
+
+fn filled(length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..length {
+        bytes.push(FILLER);
+    }
+    bytes
+}
+
+// A macro step writing `TWO_CHUNKS` bytes to a file in its own directory.
+fn two_chunk_write(in root: Slice[u8], in limits: Limits) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let body = filled(TWO_CHUNKS);
+    let mut r = head(OP_RUN, STEP, in root, "/out-4", "/in", in limits);
+    r.push(1);
+    push_text(inout r, "write");
+    push_u32(inout r, 2);
+    push_text(inout r, "/out/chunks");
+    push_blob(inout r, in body.as_slice());
+    push_u32(inout r, 0);
+    answer(in r)
+}
+
+// A quotation of one input slot holding the literal `41`. `slots` limits the
+// number of slots, and every other limit is one the quotation transport takes.
+fn quotation(in root: Slice[u8], entry: Str, slots: u64) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let mut r = head(OP_QUOTE, QUOTATION, in root, "/out-0", "", in limits);
+    push_u32(inout r, 1);
+    r.push(0);
+    push_text(inout r, entry);
+    push_u32(inout r, 0);
+    push_u32(inout r, 1);
+    r.push(0);
+    push_u32(inout r, 1);
+    r.push(2);
+    r.push(0);
+    r.push(0);
+    push_text(inout r, "41");
+    push_u64(inout r, slots);
+    push_u64(inout r, 4096); // input tokens
+    push_u64(inout r, 1048576); // input text bytes
+    push_u64(inout r, 4096); // output items
+    push_u64(inout r, 64); // slot occurrences
+    push_u64(inout r, 1048576); // copied output text bytes
+    push_u64(inout r, 64); // diagnostics
+    push_u64(inout r, 65536); // diagnostic text bytes
+    push_u64(inout r, 65536); // expanded tokens
+    push_u64(inout r, 4194304); // expanded text bytes
+    push_u64(inout r, 1048576); // expanded scopes
+    push_u64(inout r, 64); // depth
+    push_u64(inout r, 4194304); // record bytes
+    push_u64(inout r, 4194304); // invocation bytes
+    push_u64(inout r, 16777216); // work
+    answer(in r)
+}
+
+const PAST_THE_END: u8 = 255;
+
+fn byte(in answer: Slice[u8], at: u64) -> u8 {
+    answer.try_get(at).unwrap_or(PAST_THE_END)
+}
+
+fn holds(in answer: ChunkSeq[u8], part: Str) -> bool {
+    let text = answer.as_slice();
+    let wanted = part.as_bytes();
+    if wanted.len() > text.len() {
+        return false;
+    }
+    let last = text.len() -% wanted.len();
+    for start in 0..(last +% 1) {
+        let end = start +% wanted.len();
+        if text[start..end].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// Where a report's fuel count starts.
+const FUEL_AT: u64 = 9;
+// What the Rust host, on wasmtime-wasi, charged for writing these many bytes.
+// They take two chunks, and more fuel here means `blocking-flush` returned
+// before its write was done.
+const TWO_CHUNKS: u64 = 65537;
+const TWO_CHUNK_FUEL: u64 = 9581;
+const FILLER: u8 = 97;
+
+fn fuel_of(in answer: ChunkSeq[u8]) -> u64 {
+    let mut fuel = 0;
+    let mut shift = 0;
+    for i in 0..LONG_BYTES {
+        let part = widen_u64(byte(in answer.as_slice(), FUEL_AT +% i));
+        fuel = fuel +% wrapping_shl_u64(part, shift);
+        shift = shift +% BYTE_BITS;
+    }
+    fuel
+}
+
+// Whether the guest ran and `answer` holds `part`.
+fn reported(in answer: ChunkSeq[u8], part: Str) -> bool {
+    byte(in answer.as_slice(), STATUS_AT) == STATUS_REPORT && holds(in answer, part)
+}
+
+// Whether the sandbox stopped the run with `code`, saying `part`.
+fn refused(in answer: ChunkSeq[u8], code: u8, part: Str) -> bool {
+    byte(in answer.as_slice(), STATUS_AT) == STATUS_SANDBOX
+        && byte(in answer.as_slice(), CODE_AT) == code
+        && holds(in answer, part)
+}
+
+fn quote_refused(in answer: ChunkSeq[u8], code: u8) -> bool {
+    byte(in answer.as_slice(), STATUS_AT) == STATUS_QUOTE
+        && byte(in answer.as_slice(), CODE_AT) == code
+}
+
+// What the guest is granted: no environment, two preopens, no network, and
+// files only beneath them.
+fn authority(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let granted = step(STEP, in root, "/out-0", "authority", "", "", in limits);
+    if !reported(in granted, "std-env-count:0") || !reported(in granted, "preopen:/out") {
+        return 1;
+    }
+    if holds(in granted, "env:") || !holds(in granted, "cwd:None") {
+        return 2;
+    }
+    let escaped = step(STEP, in root, "/out-0", "read", "/in/../etc/passwd", "", in limits);
+    if !reported(in escaped, "PermissionDenied") {
+        return 3;
+    }
+    let written = step(STEP, in root, "/out-0", "write", "/in/new", "text", in limits);
+    if !reported(in written, "PermissionDenied") {
+        return 4;
+    }
+    let tcp = step(STEP, in root, "/out-0", "tcp-connect", "127.0.0.1:80", "", in limits);
+    let udp = step(STEP, in root, "/out-0", "udp-bind", "", "", in limits);
+    if !reported(in tcp, "access-denied") || !reported(in udp, "access-denied") {
+        return 5;
+    }
+    let dns = step(STEP, in root, "/out-0", "dns", "localhost", "", in limits);
+    if !reported(in dns, "permanent-resolver-failure") {
+        return 6;
+    }
+    0
+}
+
+// Clocks, randomness and fuel are the same on every run, and sleeping only
+// counts against the wall-clock limit.
+fn determinism(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let first = step(STEP, in root, "/out-0", "clock-random", "", "", in limits);
+    let second = step(STEP, in root, "/out-0", "clock-random", "", "", in limits);
+    if !reported(in first, "wall:1700000000.123456789") || !holds(in first, "mono:42") {
+        return 10;
+    }
+    if !first.as_slice().eq(in second.as_slice()) {
+        return 11;
+    }
+    let woke = step(STEP, in root, "/out-0", "sleep", "1", "", in limits);
+    if !reported(in woke, "woke") {
+        return 12;
+    }
+    let mut short = roomy();
+    short.wall_ns = 1500000000;
+    let slept = step(STEP, in root, "/out-0", "sleep", "5", "", in short);
+    if !refused(in slept, ERR_WALL_CLOCK, "WallClockTimeout { limit: 1.5s }") {
+        return 13;
+    }
+    0
+}
+
+fn metering(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let mut scarce = roomy();
+    scarce.fuel = 10000000;
+    let limits = roomy();
+    let spun = step(STEP, in root, "/out-0", "spin", "", "", in scarce);
+    if !refused(in spun, ERR_FUEL, "FuelExhausted { limit: 10000000 }") {
+        return 20;
+    }
+    // The fuel a run reports is enough to repeat it, and half of it is not.
+    let echoed = step(STEP, in root, "/out-0", "echo", "", "", in scarce);
+    if !reported(in echoed, "echo as proc-macro") {
+        return 26;
+    }
+    let mut exact = roomy();
+    exact.fuel = fuel_of(in echoed);
+    let enough = step(STEP, in root, "/out-0", "echo", "", "", in exact);
+    if !reported(in enough, "echo as proc-macro") {
+        return 27;
+    }
+    exact.fuel = exact.fuel / 2;
+    let starved = step(STEP, in root, "/out-0", "echo", "", "", in exact);
+    if !refused(in starved, ERR_FUEL, "FuelExhausted") {
+        return 28;
+    }
+    let chunked = two_chunk_write(in root, in limits);
+    if byte(in chunked.as_slice(), STATUS_AT) != STATUS_REPORT
+        || fuel_of(in chunked) != TWO_CHUNK_FUEL
+    {
+        return 29;
+    }
+    let big = step(STEP, in root, "/out-0", "read", "/in/big", "", in limits);
+    if !refused(in big, ERR_TRAP, "ResultTooLarge { message:") {
+        return 34;
+    }
+    let mut small = roomy();
+    small.memory = 16777216;
+    let grown = step(STEP, in root, "/out-0", "alloc", "", "", in small);
+    if !refused(
+        in grown,
+        ERR_MEMORY,
+        "MemoryLimitExceeded { limit: 16777216, requested: 16908288 }",
+    ) {
+        return 21;
+    }
+    let mut narrow = roomy();
+    narrow.tables = 10;
+    let tabled = step(STEP, in root, "/out-0", "echo", "", "", in narrow);
+    if !refused(in tabled, ERR_TABLE, "TableLimitExceeded { limit: 10, requested: 36 }") {
+        return 22;
+    }
+    let mut one_memory = roomy();
+    one_memory.memories = 0;
+    let unlinked = step(STEP, in root, "/out-0", "echo", "", "", in one_memory);
+    if !refused(in unlinked, ERR_LINK, "resource limit exceeded: memory count too high at 1") {
+        return 23;
+    }
+    let panicked = step(STEP, in root, "/out-0", "panic", "", "", in limits);
+    if !refused(in panicked, ERR_TRAP, ": wasm trap: wasm `unreachable` instruction executed") {
+        return 24;
+    }
+    let flooded = step(STEP, in root, "/out-0", "stdout-flood", "", "", in limits);
+    if !refused(in flooded, ERR_TRAP, "wasm trap") {
+        return 25;
+    }
+    0
+}
+
+// Results a hostile guest packs, refused before they are expanded.
+fn transport(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let bomb = step(STEP, in root, "/out-0", "alias-bomb", "", "", in limits);
+    if !refused(in bomb, ERR_TRANSPORT, "TooMuchText { bytes: 104857600000, limit: 16777216 }") {
+        return 30;
+    }
+    let sliced = step(STEP, in root, "/out-0", "bad-slice", "", "", in limits);
+    if !refused(in sliced, ERR_TRANSPORT, "SliceOutOfBounds { table: TokenText, index: 0 }") {
+        return 31;
+    }
+    let text = step(STEP, in root, "/out-0", "bad-utf8", "", "", in limits);
+    if !refused(in text, ERR_TRANSPORT, "InvalidUtf8") {
+        return 32;
+    }
+    let both = step(STEP, in root, "/out-0", "error-with-tokens", "", "", in limits);
+    if !refused(in both, ERR_TRANSPORT, "TokensInFailure { count: 1 }") {
+        return 33;
+    }
+    0
+}
+
+fn artifacts(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let module = step(PREVIEW1, in root, "/out-0", "echo", "", "", in limits);
+    if !refused(in module, ERR_NOT_A_COMPONENT, "NotAComponent { detected: Preview1Module }") {
+        return 40;
+    }
+    let text = step("Cargo.toml", in root, "/out-0", "echo", "", "", in limits);
+    if !refused(in text, ERR_NOT_A_COMPONENT, "NotAComponent { detected: NotWasm }") {
+        return 41;
+    }
+    let other = step(QUOTATION, in root, "/out-0", "echo", "", "", in limits);
+    if !refused(in other, ERR_LINK, "no exported instance named `vesper:sandbox/step@0.1.0`") {
+        return 42;
+    }
+    0
+}
+
+fn configuration(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let mut unfuelled = roomy();
+    unfuelled.fuel = 0;
+    let zero = step(STEP, in root, "/out-0", "echo", "", "", in unfuelled);
+    if !refused(in zero, ERR_CONFIG, "Config(ZeroLimit { field: \"fuel\" })") {
+        return 50;
+    }
+    let limits = roomy();
+    let overlapping = step(STEP, in root, "/in/empty", "echo", "", "", in limits);
+    if !refused(in overlapping, ERR_CONFIG, "HostPathsOverlap") {
+        return 51;
+    }
+    let missing = step(STEP, in root, "/absent", "echo", "", "", in limits);
+    if !refused(in missing, ERR_CONFIG, "HostPathMissing") {
+        return 52;
+    }
+    0
+}
+
+// What the guest wrote is collected from the output directory and bounded.
+fn outputs(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let limits = roomy();
+    let made = step(STEP, in root, "/out-1", "codegen", "/in/schema", "/out/g.rs", in limits);
+    if !reported(in made, "wrote ") || !holds(in made, "g.rs") {
+        return 60;
+    }
+    let used = step(STEP, in root, "/out-1", "echo", "", "", in limits);
+    if !refused(in used, ERR_CONFIG, "OutputNotEmpty") {
+        return 61;
+    }
+    let mut tiny = roomy();
+    tiny.output_bytes = 2;
+    let long = step(STEP, in root, "/out-2", "write", "/out/a", "hello", in tiny);
+    if !refused(in long, ERR_OUTPUT, "Output(TooManyBytes { bytes: 5, limit: 2 })") {
+        return 62;
+    }
+    let mut none = roomy();
+    none.output_entries = 0;
+    let many = step(STEP, in root, "/out-3", "write", "/out/a", "hello", in none);
+    if !refused(in many, ERR_OUTPUT, "Output(TooManyEntries { count: 1, limit: 0 })") {
+        return 63;
+    }
+    0
+}
+
+fn quotations(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let identity = quotation(in root, "identity", SLOTS);
+    if !reported(in identity, "actual structured guest") {
+        return 70;
+    }
+    let forged = quotation(in root, "forged-slot", SLOTS);
+    if !quote_refused(in forged, QUOTE_SLOT) {
+        return 71;
+    }
+    let text = quotation(in root, "bad-utf8", SLOTS);
+    if !quote_refused(in text, QUOTE_UTF8) {
+        return 72;
+    }
+    let both = quotation(in root, "failure-items", SLOTS);
+    if !quote_refused(in both, QUOTE_ITEMS_IN_FAILURE) {
+        return 73;
+    }
+    let slots = quotation(in root, "identity", 0);
+    if !quote_refused(in slots, QUOTE_BUDGET) || byte(in slots.as_slice(), RESOURCE_AT) != 0 {
+        return 74;
+    }
+    0
+}
+
+fn checks(in root: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
+    let mut failed = authority(in root);
+    if failed == 0 {
+        failed = determinism(in root);
+    }
+    if failed == 0 {
+        failed = metering(in root);
+    }
+    if failed == 0 {
+        failed = transport(in root);
+    }
+    if failed == 0 {
+        failed = artifacts(in root);
+    }
+    if failed == 0 {
+        failed = configuration(in root);
+    }
+    if failed == 0 {
+        failed = outputs(in root);
+    }
+    if failed == 0 {
+        failed = quotations(in root);
+    }
+    failed
+}
+
+pub fn main() -> i32
+    eff [
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[WasiSystem],
+        Ffi[StdCpu],
+    ] {
+    match arg_bytes(1) {
+        Option::Some(root) => checks(in root.as_slice()),
+        Option::None => 99,
+    }
+}

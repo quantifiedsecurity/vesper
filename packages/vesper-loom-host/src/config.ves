@@ -1,0 +1,324 @@
+// What one run may see and use, and the checks a configuration passes before
+// anything runs. A guest sees its declared inputs, which it may only read, one
+// empty output directory at `OUTPUT_GUEST_PATH`, and nothing else of the host.
+use @vesper-std/fs::walk::{entry_count, list_dir_path};
+use @vesper-std/fs::{IoError, canonicalize_path, error_text, is_dir_path};
+use @vesper/loom-sandbox::{
+    LIMIT_OK,
+    LIMIT_ZERO_BACKSTOP,
+    LIMIT_ZERO_FUEL,
+    LIMIT_ZERO_INSTANCES,
+    LIMIT_ZERO_MEMORY,
+    PATH_IS_ROOT,
+    PATH_NOT_ABSOLUTE,
+    PATH_NOT_NORMALIZED,
+    PATH_OK,
+    policy_is_prefix,
+    policy_validate_guest_path,
+    policy_validate_limits,
+};
+use @vesper/loom-transport::flat::{TransportLimits, default_transport_limits};
+use self::bytes::{copy_bytes, same_bytes};
+use self::error::{SandboxError, config_error, pair_body, quoted_body};
+
+// Guest path of the directory a run writes its outputs to.
+pub const OUTPUT_GUEST_PATH: Str = "/out";
+
+const DEFAULT_FUEL: u64 = 50000000;
+const DEFAULT_MEMORY_BYTES: u64 = 67108864;
+const DEFAULT_TABLE_ELEMENTS: u64 = 100000;
+const DEFAULT_INSTANCES: u64 = 32;
+const DEFAULT_MEMORIES: u64 = 8;
+const DEFAULT_TABLES: u64 = 32;
+const DEFAULT_STDIO_BYTES: u64 = 65536;
+const DEFAULT_OUTPUT_BYTES: u64 = 67108864;
+const DEFAULT_OUTPUT_ENTRIES: u64 = 4096;
+const DEFAULT_WALL_CLOCK_NS: u64 = 30000000000;
+const SLASH: u8 = 47;
+
+pub copy struct ResourceLimits {
+    // Wasmtime fuel units, about one for each Wasm instruction executed.
+    pub fuel: u64,
+    // Bytes of all linear memories together.
+    pub max_memory_bytes: u64,
+    // Elements of all tables. Each table may hold its share of this,
+    // `max_table_elements / max_tables`.
+    pub max_table_elements: u64,
+    pub max_instances: u64,
+    pub max_memories: u64,
+    pub max_tables: u64,
+    // Bytes of standard output, and of standard error. A write past this
+    // traps the guest.
+    pub max_stdio_bytes: u64,
+    // Bytes of all files in the output directory, checked after the run.
+    pub max_output_bytes: u64,
+    // Entries in the output directory, checked after the run.
+    pub max_output_entries: u64,
+    // How long the guest may wait for timers in all, in nanoseconds.
+    pub wall_clock_ns: u64,
+    pub transport: TransportLimits,
+}
+
+pub fn default_resource_limits() -> ResourceLimits {
+    ResourceLimits {
+        fuel: DEFAULT_FUEL,
+        max_memory_bytes: DEFAULT_MEMORY_BYTES,
+        max_table_elements: DEFAULT_TABLE_ELEMENTS,
+        max_instances: DEFAULT_INSTANCES,
+        max_memories: DEFAULT_MEMORIES,
+        max_tables: DEFAULT_TABLES,
+        max_stdio_bytes: DEFAULT_STDIO_BYTES,
+        max_output_bytes: DEFAULT_OUTPUT_BYTES,
+        max_output_entries: DEFAULT_OUTPUT_ENTRIES,
+        wall_clock_ns: DEFAULT_WALL_CLOCK_NS,
+        transport: default_transport_limits(),
+    }
+}
+
+// What the guest reads from its clocks and random numbers.
+pub copy struct Determinism {
+    pub wall_clock_ns: u64,
+    pub monotonic_ns: u64,
+    // Seed of `wasi:random`. What it yields is reproducible, so not secret.
+    pub random_seed: u64,
+}
+
+// A directory the guest may read, at the absolute path `guest_path`.
+pub struct InputMount {
+    pub host_path: ChunkSeq[u8],
+    pub guest_path: ChunkSeq[u8],
+}
+
+pub struct StepConfig {
+    pub inputs: ChunkSeq[InputMount],
+    // Must exist, be a directory and be empty.
+    pub output_dir: ChunkSeq[u8],
+    pub limits: ResourceLimits,
+    pub determinism: Determinism,
+}
+
+// A configuration's directories with their links resolved.
+pub struct Layout {
+    pub inputs: ChunkSeq[InputMount],
+    pub output_dir: ChunkSeq[u8],
+}
+
+fn zero_limit(name: Str) -> SandboxError {
+    let body = quoted_body("field", in name.as_bytes());
+    config_error("ZeroLimit", in body.as_slice())
+}
+
+fn check_limits(limits: ResourceLimits) -> Option[SandboxError] {
+    let code = policy_validate_limits(
+        limits.fuel,
+        limits.max_memory_bytes,
+        limits.max_instances,
+        limits.wall_clock_ns == 0,
+    );
+    if code == LIMIT_OK {
+        Option::None
+    } else if code == LIMIT_ZERO_FUEL {
+        Option::Some(zero_limit("fuel"))
+    } else if code == LIMIT_ZERO_MEMORY {
+        Option::Some(zero_limit("max_memory_bytes"))
+    } else if code == LIMIT_ZERO_INSTANCES {
+        Option::Some(zero_limit("max_instances"))
+    } else {
+        Option::Some(zero_limit("wall_clock_backstop"))
+    }
+}
+
+fn guest_error(name: Str, in path: Slice[u8]) -> SandboxError {
+    let body = quoted_body("guest_path", in path);
+    config_error(name, in body.as_slice())
+}
+
+// The text of `bytes`, which the protocol has checked are UTF-8.
+fn text_of(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
+fn check_guest_path(in path: Slice[u8]) -> Option[SandboxError] {
+    let text = text_of(in path);
+    let code = policy_validate_guest_path(in text.as_str());
+    if code == PATH_OK {
+        Option::None
+    } else if code == PATH_NOT_ABSOLUTE {
+        Option::Some(guest_error("GuestPathNotAbsolute", in path))
+    } else if code == PATH_IS_ROOT {
+        Option::Some(config_error("GuestPathIsRoot", in "".as_bytes()))
+    } else {
+        Option::Some(guest_error("GuestPathNotNormalized", in path))
+    }
+}
+
+// Whether the guest path `inner` is `outer` or beneath it.
+fn guest_under(in outer: Slice[u8], in inner: Slice[u8]) -> bool {
+    let first = text_of(in outer);
+    let second = text_of(in inner);
+    policy_is_prefix(in first.as_str(), in second.as_str())
+}
+
+fn nested(in outer: Slice[u8], in inner: Slice[u8]) -> SandboxError {
+    let body = pair_body("outer", in outer, "inner", in inner);
+    config_error("GuestPathsNested", in body.as_slice())
+}
+
+// Input guest paths are normalized, apart from the output's and from each
+// other.
+fn check_guest_paths(in inputs: Slice[InputMount]) -> Option[SandboxError] {
+    let output = OUTPUT_GUEST_PATH.as_bytes();
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(mount) => {
+                let path = mount.guest_path.as_slice();
+                match check_guest_path(in path) {
+                    Option::Some(error) => return Option::Some(error),
+                    Option::None => {},
+                }
+                if guest_under(in path, in output) || guest_under(in output, in path) {
+                    return Option::Some(guest_error("GuestPathOverlapsOutput", in path));
+                }
+                for j in 0..i {
+                    match inputs.try_get(j) {
+                        Option::Some(other) => {
+                            let before = other.guest_path.as_slice();
+                            if guest_under(in before, in path) {
+                                return Option::Some(nested(in before, in path));
+                            }
+                            if guest_under(in path, in before) {
+                                return Option::Some(nested(in path, in before));
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn missing(in path: Slice[u8], in reason: Slice[u8]) -> SandboxError {
+    let body = pair_body("host_path", in path, "reason", in reason);
+    config_error("HostPathMissing", in body.as_slice())
+}
+
+fn host_error_of(name: Str, in path: Slice[u8]) -> SandboxError {
+    let body = quoted_body("host_path", in path);
+    config_error(name, in body.as_slice())
+}
+
+// A path resolved, or, when `ok` is false, why it could not be.
+struct Resolved {
+    ok: bool,
+    text: ChunkSeq[u8],
+}
+
+fn resolve(in path: Slice[u8]) -> Resolved eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Resolved { ok: true, text: canonicalize_path(in path) }
+    } with {
+        return v => v,
+        raise(e, _) => Resolved { ok: false, text: error_text(e) },
+    }
+}
+
+fn canonical_dir(in path: Slice[u8]) -> Result[ChunkSeq[u8], SandboxError] eff [Ffi[StdFs]] {
+    let found = resolve(in path);
+    if !found.ok {
+        return Result::Err(missing(in path, in found.text.as_slice()));
+    }
+    if !is_dir_path(in found.text.as_slice()) {
+        return Result::Err(host_error_of("HostPathNotDirectory", in found.text.as_slice()));
+    }
+    Result::Ok(copy_bytes(in found.text.as_slice()))
+}
+
+// How many entries a directory has, or why it could not be listed.
+struct Counted {
+    ok: bool,
+    count: u64,
+    reason: ChunkSeq[u8],
+}
+
+fn count_entries(in path: Slice[u8]) -> Counted eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let entries = list_dir_path(in path);
+        Counted { ok: true, count: entry_count(in entries), reason: ChunkSeq::new[u8]() }
+    } with {
+        return v => v,
+        raise(e, _) => Counted { ok: false, count: 0, reason: error_text(e) },
+    }
+}
+
+fn check_empty(in path: Slice[u8]) -> Option[SandboxError] eff [Ffi[StdFs]] {
+    let listed = count_entries(in path);
+    if !listed.ok {
+        return Option::Some(missing(in path, in listed.reason.as_slice()));
+    }
+    if listed.count != 0 {
+        return Option::Some(host_error_of("OutputNotEmpty", in path));
+    }
+    Option::None
+}
+
+// Whether the resolved directory `inner` is `outer` or beneath it.
+fn host_under(in outer: Slice[u8], in inner: Slice[u8]) -> bool {
+    let length = outer.len();
+    if length > inner.len() || !same_bytes(in outer, in inner[0..length]) {
+        return false;
+    }
+    length == inner.len()
+        || inner.try_get(length) == Option::Some(SLASH)
+        || (length == 1 && outer.try_get(0) == Option::Some(SLASH))
+}
+
+fn overlap(in input: Slice[u8], in output: Slice[u8]) -> SandboxError {
+    let body = pair_body("input", in input, "output", in output);
+    config_error("HostPathsOverlap", in body.as_slice())
+}
+
+// Checks the limits and paths of `config`.
+pub fn validate(in config: StepConfig) -> Result[Layout, SandboxError] eff [Ffi[StdFs]] {
+    match check_limits(config.limits) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    match check_guest_paths(in config.inputs.as_slice()) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    let output_dir = match canonical_dir(in config.output_dir.as_slice()) {
+        Result::Ok(path) => path,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match check_empty(in output_dir.as_slice()) {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => {},
+    }
+    let mut inputs = ChunkSeq::new[InputMount]();
+    for i in 0..config.inputs.len() {
+        match config.inputs.try_get(i) {
+            Option::Some(mount) => {
+                let host_path = match canonical_dir(in mount.host_path.as_slice()) {
+                    Result::Ok(path) => path,
+                    Result::Err(error) => return Result::Err(error),
+                };
+                if host_under(in output_dir.as_slice(), in host_path.as_slice())
+                    || host_under(in host_path.as_slice(), in output_dir.as_slice())
+                {
+                    return Result::Err(overlap(in host_path.as_slice(), in output_dir.as_slice()));
+                }
+                let guest_path = copy_bytes(in mount.guest_path.as_slice());
+                inputs.push(InputMount { host_path, guest_path });
+            },
+            Option::None => {},
+        }
+    }
+    Result::Ok(Layout { inputs, output_dir })
+}

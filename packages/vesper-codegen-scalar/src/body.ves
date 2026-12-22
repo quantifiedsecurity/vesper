@@ -1109,8 +1109,10 @@ pub const PNODE_BOX: u64 = 6;
 pub const PNODE_PINNED: u64 = 7;
 // Same payload as PNODE_BOX. The scrutinee's owner retains the allocation.
 pub const PNODE_BORROWED_BOX: u64 = 8;
-// A discarded fresh owning tuple, followed by its full drop tree.
+// A discarded owning value, followed by its full drop tree.
 pub const PNODE_DROP: u64 = 9;
+// How many block parameters `body_owned_temporary` follows a value through.
+const MAX_FORWARD_DEPTH: u64 = 32;
 // An enum packed into its payload's niche (`L_NICHE`, #8153): whether the
 // variant has its payload (1 for `Some`, 0 for `None`), then the field count
 // and the fields as `PNODE_FIELDS` has them. The condition reads the one
@@ -4499,7 +4501,7 @@ impl Gen {
         o.push(node);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, binding, false, place, inout o)
+        self.body_pattern(in h, sub, inner, binding, false, false, place, inout o)
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
@@ -4513,16 +4515,25 @@ impl Gen {
         t: u32,
         binding: u64,
         owning_tuple: bool,
+        discards: bool,
         place: bool,
         inout o: ChunkSeq[u64],
     ) -> u64 {
         let bind = binding != NONE64;
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
-            if owning_tuple && type_needs_drop(inout self.ctx, t) {
-                return NONE64;
+            // What `_` discards from a consumed value is freed here: no
+            // name owns it.
+            let freed = discards
+                && bind
+                && type_needs_drop(inout self.ctx, t)
+                && self.body_discard(t, inout o);
+            if !freed {
+                if owning_tuple && bind && type_needs_drop(inout self.ctx, t) {
+                    return NONE64;
+                }
+                o.push(PNODE_NONE);
             }
-            o.push(PNODE_NONE);
             return add(p, PAT_WILD_WORDS);
         }
         if pkind == Pat::Bind {
@@ -4715,7 +4726,7 @@ impl Gen {
             } else {
                 o.push(field_lane);
             }
-            q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, place, inout o);
+            q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, discards, place, inout o);
             if q == NONE64 {
                 break;
             }
@@ -6288,20 +6299,20 @@ impl Gen {
                 }
             } else if pat == Pat::Wild {
                 let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
-                if self.body_matches_owned_tuple(
-                    self.program.function(self.fi),
-                    self.program.op(i.a),
-                    vt,
-                ) {
+                let mut released = self.take_words();
+                if self.body_scrutinee(self.program.function(self.fi), self.program.op(i.a))
+                    && self.body_consumes(self.program.function(self.fi), self.program.op(i.a), vt)
+                    && self.body_discard(vt, inout released)
+                {
                     kind = INST_BIND_FIELDS;
                     extra.push(0);
-                    extra.push(PNODE_DROP);
-                    if !self.body_drop_tree(vt, inout extra) {
-                        return false;
+                    for k in 0..released.len() {
+                        extra.push(u64_at(in released, k));
                     }
                 } else {
                     extra.push(NO_LOCAL);
                 }
+                self.recycle_words(sink released);
             } else if pat == Pat::Literal {
                 // A match arm's literal over a scalar binds nothing, as in
                 // Rust `bind_ir` (#2830).
@@ -6346,14 +6357,17 @@ impl Gen {
                     return false;
                 }
                 let binding = self.program.op(i.a);
+                let discards = self.body_has_wild(inc(i.a), 0)
+                    && self.body_consumes(self.program.function(self.fi), binding, vt);
                 let owning_tuple = pat == Pat::Tuple
-                    && self.body_matches_owned_tuple(self.program.function(self.fi), binding, vt);
+                    && self.body_owns_tuple(self.program.function(self.fi), binding, vt);
                 if self.body_pattern(
                     in h,
                     inc(i.a),
                     vt,
                     binding,
                     owning_tuple,
+                    discards,
                     writable,
                     inout extra,
                 )
@@ -8838,7 +8852,7 @@ impl Gen {
             }
             let vdefault = default_type(inout self.ctx.types, vty);
             let vtext = self.is_text(vdefault);
-            let owning_tuple = self.body_matches_owned_tuple(f, self.program.op(ta), vty);
+            let owning_tuple = self.body_owns_tuple(f, self.program.op(ta), vty);
             let narms = self.program.op(inc(ta));
             o.push(TERM_MATCH);
             o.push(v);
@@ -8922,6 +8936,7 @@ impl Gen {
                         vty,
                         NONE64,
                         owning_tuple,
+                        false,
                         false,
                         inout o,
                     );
@@ -9451,25 +9466,109 @@ impl Gen {
         false
     }
 
-    // A tuple temporary may be consumed by its selected arm only when the
-    // match and the initial binds of its uniquely reached arms are all its
-    // uses. This excludes shared scrutinees, guarded retries and aliases.
-    fn body_fresh_tuple_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
+    // Whether `value` is a temporary nothing else owns: a call, constructor
+    // or tuple makes it, or it is a block parameter every jump passes such a
+    // temporary, as an inlined callee's returns do.
+    fn body_owned_temporary(in self, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        let mut made = false;
+        let mut block: u64 = NONE64;
+        let mut index: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if widen_u64(inst.dest) == value {
+                    let op = inst.op;
+                    if op != Op::Call && op != Op::Data && op != Op::Tuple {
+                        return false;
+                    }
+                    made = true;
+                }
+            }
+            let params = self.body_params_at(row.ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    block = bi;
+                    index = k;
+                }
+            }
+        }
+        if block == NONE64 {
+            return made;
+        }
+        // The entry block's parameters are the function's.
+        if made || block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut enters = false;
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                    enters = true;
+                }
+            }
+            if !enters {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+            if self.body_use_count(f, passed) != 1
+                || !self.body_owned_temporary(f, passed, inc(depth))
+            {
+                return false;
+            }
+            jumps = inc(jumps);
+        }
+        jumps != 0
+    }
+
+    // How many operands of `f` read `value`.
+    fn body_use_count(in self, f: FnRow, value: u64) -> u64 {
+        let mut uses: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                for k in 0..inst.n {
+                    let at = add(inst.a, k);
+                    if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                        uses = inc(uses);
+                    }
+                }
+            }
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                    uses = inc(uses);
+                }
+            }
+        }
+        uses
+    }
+
+    // A temporary may be consumed by its selected arm only when the match
+    // and the initial binds of its uniquely reached arms are all its uses.
+    // This excludes shared scrutinees, guarded retries and aliases.
+    fn body_fresh_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
         let mut owner = NONE64;
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             if block.term == Term::Match && self.program.op(block.ta) == value {
-                if owner != NONE64 || block.ic == 0 {
-                    return false;
-                }
-                let last = self.program.inst(add(block.i0, block.ic) -% 1);
-                if last.op != Op::Tuple || widen_u64(last.dest) != value {
+                if owner != NONE64 {
                     return false;
                 }
                 owner = bi;
             }
         }
-        if owner == NONE64 {
+        if owner == NONE64 || !self.body_owned_temporary(f, value, 0) {
             return false;
         }
         let block = self.program.block(add(f.b0, owner));
@@ -9477,7 +9576,10 @@ impl Gen {
         let mut p = add(block.ta, 2);
         for k in 0..arms {
             let shape = self.program.op(p);
-            if shape != Pat::Tuple && !(shape == Pat::Wild && inc(k) == arms) {
+            if shape != Pat::Tuple
+                && shape != Pat::Constructor
+                && !(shape == Pat::Wild && inc(k) == arms)
+            {
                 return false;
             }
             p = self.body_pattern_end(p, NONE64, 0);
@@ -9509,9 +9611,6 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
                 let inst = self.program.inst(add(row.i0, j));
-                if widen_u64(inst.dest) == value && !(bi == owner && inc(j) == row.ic) {
-                    return false;
-                }
                 let first_bind = j == 0 && word_in(in targets, bi);
                 for k in 0..inst.n {
                     let at = add(inst.a, k);
@@ -9537,19 +9636,97 @@ impl Gen {
         true
     }
 
-    fn body_matches_owned_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
-        if self.ctx.types.node(ty).kind != TyKind::Tuple
-            || !type_needs_drop(inout self.ctx, ty)
-            || contains_box(inout self.ctx, ty)
-        {
+    // Whether `value` is a temporary that one destructuring bind, and
+    // nothing else, takes apart.
+    fn body_fresh_bind(in self, f: FnRow, value: u64) -> bool {
+        if self.body_use_count(f, value) != 1 || !self.body_owned_temporary(f, value, 0) {
             return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if inst.op == Op::Bind && self.program.op(inst.a) == value {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `value` is a tuple its own block builds to match on: the
+    // names its arms bind then own the fields, each through a drop slot.
+    fn body_owns_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if self.ctx.types.node(ty).kind != TyKind::Tuple {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            if block.term == Term::Match && self.program.op(block.ta) == value && block.ic != 0 {
+                let last = self.program.inst(add(block.i0, block.ic) -% 1);
+                if last.op == Op::Tuple && widen_u64(last.dest) == value {
+                    return self.body_consumes(f, value, ty);
+                }
+            }
+        }
+        false
+    }
+
+    // Whether pattern `p` has a `_` anywhere in it.
+    fn body_has_wild(in self, p: u64, depth: u64) -> bool {
+        let kind = self.program.op(p);
+        if kind == Pat::Wild {
+            return true;
+        }
+        if (kind != Pat::Tuple && kind != Pat::Constructor) || depth > MAX_PATTERN_DEPTH {
+            return false;
+        }
+        let tuple = kind == Pat::Tuple;
+        let n = if tuple {
+            self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET))
+        } else {
+            self.program.op(add(p, PAT_CTOR_COUNT_OFFSET))
+        };
+        let mut q = add(
+            p,
+            if tuple {
+                PAT_TUPLE_WORDS
+            } else {
+                PAT_CTOR_WORDS
+            },
+        );
+        for k in 0..n {
+            // A constructor's part follows its field name.
+            if !tuple {
+                q = inc(q);
+            }
+            if self.body_has_wild(q, inc(depth)) {
+                return true;
+            }
+            q = self.body_pattern_end(q, NONE64, inc(depth));
+            if q == NONE64 {
+                break;
+            }
+        }
+        false
+    }
+
+    // Whether the pattern over `value` takes it for good, so that what the
+    // pattern discards is freed where it is discarded.
+    fn body_consumes(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if !type_needs_drop(inout self.ctx, ty) || contains_box(inout self.ctx, ty) {
+            return false;
+        }
+        if !self.body_scrutinee(f, value) {
+            return self.body_fresh_bind(f, value);
         }
         let mut targets = self.take_words();
-        let fresh = self.body_fresh_tuple_match(f, value, inout targets);
+        let fresh = self.body_fresh_match(f, value, inout targets);
         self.recycle_words(sink targets);
-        if !fresh {
-            return false;
-        }
+        fresh && self.body_value_drop_supported(ty)
+    }
+
+    fn body_value_drop_supported(inout self, ty: u32) -> bool {
         let mark = self.layouts.mark();
         let layout = layout_of(
             inout self.layouts,
@@ -9561,6 +9738,24 @@ impl Gen {
         let supported = layout != NONE32 && self.body_tuple_drop_supported(ty, layout);
         self.layouts.reset(mark);
         supported
+    }
+
+    // Plans the release of a discarded value of type `t`; false, planning
+    // nothing, when the drop tree cannot release it.
+    fn body_discard(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
+        if contains_box(inout self.ctx, t) || !self.body_value_drop_supported(t) {
+            return false;
+        }
+        let mut tree = self.take_words();
+        let planned = self.body_drop_tree(t, inout tree);
+        if planned {
+            o.push(PNODE_DROP);
+            for i in 0..tree.len() {
+                o.push(u64_at(in tree, i));
+            }
+        }
+        self.recycle_words(sink tree);
+        planned
     }
 
     // The existing drop tree releases ordinary buffers and strings. Pinned
