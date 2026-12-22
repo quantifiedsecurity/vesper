@@ -107,11 +107,19 @@ def _ports(ctx, workspace, launcher):
             contains("Divergence check did not fail as expected: simpulse port (lib.rs)", result.stderr)
 
     plan_path = "/scripts/port-harness-plan.json"
-    write_fixture(ctx, root + plan_path, ctx.std.fs.read_to_string(workspace.source + plan_path))
+    # The shard that holds SimPulse also runs the ABI tier when it is the first.
+    for path in [plan_path, "/scripts/port-abi-plan.json"]:
+        write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
+    plan = json.decode(ctx.std.fs.read_to_string(root + plan_path))
+    shard = [
+        number
+        for number, suites in enumerate(plan, 1)
+        if any(["vesper-simpulse" in suite["crates"] for suite in suites])
+    ][0]
     ctx.std.fs.write(log, "")
     result = run("simpulse", ["acceptance", "test-port-harness"], env = {
         "VESPER_TEST_PORT_MODE": "normal", "VESPER_PORT_COMPILER": "fixture-compiler",
-        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": "2", "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse",
+        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse",
     })
     equal(len(ctx.std.fs.read_to_string(log).splitlines()), 2)
     contains("Detected divergent simpulse port (lib.rs)", result.stdout)
@@ -161,7 +169,8 @@ def _harness(ctx, workspace, launcher):
 
     output = run().stdout
     equal(ports(output), [item for shard in plan for item in selected(shard)])
-    equal(output.index("abi|test --locked") < output.index("simd test-port|"), True)
+    first = plan[0][0]["task"]
+    equal(output.index("abi|test --locked") < output.index(selected(plan[0])[0] + "|"), True)
     for index, shard in enumerate(plan, start = 1):
         output = run({"VESPER_PORT_HARNESS_SHARD": str(index)}).stdout
         equal(ports(output), selected(shard))
@@ -172,7 +181,7 @@ def _harness(ctx, workspace, launcher):
     abi = run({"VESPER_PORT_HARNESS_SCOPE": "abi"}).stdout
     contains("export ABI tier done", abi)
     equal(ports(abi), [])
-    equal(ports(run({"VESPER_TEST_FAIL_PORT": "simd"}, 27).stdout), ["simd test-port"])
+    equal(ports(run({"VESPER_TEST_FAIL_PORT": first[1]}, 27).stdout), [selected(plan[0])[0]])
     invalid = "must be 1 to " + str(len(plan))
     for variables, error in [
         ({"VESPER_PORT_HARNESS_SHARD": "01"}, invalid),

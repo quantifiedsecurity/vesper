@@ -326,7 +326,7 @@ const SPILL_RESULT: u32 = 12;
 const SPILL_LEFT: u32 = 13;
 const SPILL_RIGHT: u32 = 14;
 const SPILL_THIRD: u32 = 15;
-const ENCODING_ATTEMPTS: u64 = 6;
+const ENCODING_ATTEMPTS: u64 = 7;
 const SCRATCH: u32 = 16;
 const SECOND_SCRATCH: u32 = 17;
 const FP_LEFT: u32 = 16;
@@ -380,6 +380,13 @@ const BRANCH_REGISTER: u32 = 0xd61f0000;
 // Use the same undefined instruction as Cranelift for hosted traps.
 const TRAP_INSTRUCTION: u32 = 0xc11f;
 const SKIP_TRAP_DISPLACEMENT: u32 = 2;
+// A long conditional branch is the opposite condition over an unconditional one.
+const SKIP_BRANCH_DISPLACEMENT: u32 = 2;
+// The byte that tells B.cond from CBZ and CBNZ.
+const OPCODE_BYTE_MASK: u32 = 0xff000000;
+// B.cond conditions pair up by their low bit, and CBZ and CBNZ by bit 24.
+const OPPOSITE_CONDITION: u32 = 1;
+const OPPOSITE_COMPARE_BRANCH: u32 = 0x01000000;
 const SIGNED_DIV_TRAP_DISPLACEMENT: u32 = 4;
 const CSDB: u32 = 0xd503229f;
 const VECTOR_ZERO: u32 = 0x4f00e400;
@@ -674,6 +681,8 @@ copy enum Allocation {
 copy enum Retry {
     Allocate(Allocation),
     LongTables,
+    // A conditional branch's target is past its 1 MiB reach.
+    LongBranches,
     WithoutCalleeRegisters,
     // The prologue reserves one instruction per page of the final frame.
     ProbeSlots(u64),
@@ -3466,6 +3475,26 @@ fn patch_branch(inout output: ChunkSeq[u8], in branch: Branch, target: u64) -> b
     true
 }
 
+// Emit a conditional branch whose target is patched later, and name the
+// instruction that takes the displacement.
+fn push_conditional(inout output: ChunkSeq[u8], instruction: u32, long_branches: bool) -> Branch {
+    if !long_branches {
+        let branch = Branch { offset: output.len(), instruction };
+        push32(inout output, instruction);
+        return branch;
+    }
+    let opposite = if (instruction & OPCODE_BYTE_MASK) == BRANCH_IF_CONDITION {
+        OPPOSITE_CONDITION
+    } else {
+        OPPOSITE_COMPARE_BRANCH
+    };
+    let skip = sh(SKIP_BRANCH_DISPLACEMENT, BRANCH_IMM19_SHIFT);
+    push32(inout output, (instruction ^ opposite) | skip);
+    let branch = Branch { offset: output.len(), instruction: JUMP };
+    push32(inout output, JUMP);
+    branch
+}
+
 fn compare_table_index(inout output: ChunkSeq[u8], index: u32, cases: u64) {
     // The bounds check and the table address both use the low 32 bits.
     match arithmetic_immediate(cases) {
@@ -3617,6 +3646,7 @@ fn encode_target_program(
 ) -> ChunkSeq[u8] {
     let mut allocation = Allocation::RegisterHomes;
     let mut long_tables = false;
+    let mut long_branches = false;
     let mut use_callee_registers = true;
     let mut probe_slots: u64 = 0;
     let mut work = EncodingWork {
@@ -3638,6 +3668,7 @@ fn encode_target_program(
             in words,
             allocation,
             long_tables,
+            long_branches,
             use_callee_registers,
             probe_slots,
             allow_relocations,
@@ -3650,6 +3681,7 @@ fn encode_target_program(
         match retry {
             Option::Some(Retry::Allocate(next)) => allocation = next,
             Option::Some(Retry::LongTables) => long_tables = true,
+            Option::Some(Retry::LongBranches) => long_branches = true,
             Option::Some(Retry::WithoutCalleeRegisters) => use_callee_registers = false,
             Option::Some(Retry::ProbeSlots(pages)) => probe_slots = pages,
             Option::None => {
@@ -3673,6 +3705,7 @@ fn encode_pass(
     in words: Slice[u64],
     allocation: Allocation,
     long_tables: bool,
+    long_branches: bool,
     use_callee_registers: bool,
     probe_slots: u64,
     allow_relocations: bool,
@@ -4705,9 +4738,8 @@ fn encode_pass(
         if r.op == BRANCH_TABLE {
             compare_table_index(inout r#out, lhs, r.right);
             let instruction = BRANCH_IF_CONDITION | HS;
-            let default = Branch { offset: r#out.len(), instruction };
+            let default = push_conditional(inout r#out, instruction, long_branches);
             fixups.push(LabelBranch { branch: default, target: r.extra, block: true });
-            push32(inout r#out, instruction);
             emit_table_lookup(inout r#out, lhs, long_tables);
             let base = r#out.len();
             for case in 0..r.right {
@@ -4731,7 +4763,7 @@ fn encode_pass(
                 Option::None => BRANCH_IF_ZERO | lhs,
             };
             flags_for_next = Option::None;
-            let branch = Branch { offset: r#out.len(), instruction };
+            let branch = push_conditional(inout r#out, instruction, long_branches);
             if r.op != BRANCH_ZERO {
                 fixups.push(LabelBranch { branch, target: r.right, block: r.op == BRANCH_BLOCK });
             } else {
@@ -4742,7 +4774,6 @@ fn encode_pass(
                 }
                 depth = depth +% 1;
             }
-            push32(inout r#out, instruction);
             work.locations.push(UNASSIGNED);
             continue;
         }
@@ -4767,6 +4798,9 @@ fn encode_pass(
                 let target = r#out.len();
                 match branches.try_get(depth) {
                     Option::Some(branch) => if !patch_branch(inout r#out, in branch, target) {
+                        if !long_branches {
+                            retry = Option::Some(Retry::LongBranches);
+                        }
                         return ChunkSeq::new[u8]();
                     },
                     Option::None => return ChunkSeq::new[u8](),
@@ -4969,10 +5003,13 @@ fn encode_pass(
             match fixups.try_get(index) {
                 Option::Some(fixup) => match labels.try_get(fixup.target) {
                     Option::Some(label) => {
-                        if label.address == NO_VALUE
-                            || label.block != fixup.block
-                            || !patch_branch(inout r#out, in fixup.branch, label.address)
-                        {
+                        if label.address == NO_VALUE || label.block != fixup.block {
+                            return ChunkSeq::new[u8]();
+                        }
+                        if !patch_branch(inout r#out, in fixup.branch, label.address) {
+                            if !long_branches {
+                                retry = Option::Some(Retry::LongBranches);
+                            }
                             return ChunkSeq::new[u8]();
                         }
                     },
