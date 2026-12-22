@@ -1,0 +1,244 @@
+// The BPF ELF object of a program (`write_object`): the section, the maps'
+// BTF, the program's `.BTF` and `.BTF.ext` when it needs them, and the flat
+// form `@vesper/ebpf::elf` writes.
+
+use @vesper/ebpf::btf::subprog_starts;
+use @vesper/ebpf::elf::{maps_btf, needs_ext, program_section, write_object as write_flat};
+use @vesper/ebpf::prog::{
+    FN_WORD_ENTRY,
+    FN_WORD_NAME_END,
+    FN_WORD_NAME_START,
+    KF_WORD_NAME_END,
+    KF_WORD_NAME_START,
+    KF_WORD_SLOT,
+    MAP_WORD_FLAGS,
+    MAP_WORD_KERNEL_TYPE,
+    MAP_WORD_KEY_SIZE,
+    MAP_WORD_MAX_ENTRIES,
+    MAP_WORD_VALUE_SIZE,
+    RELOC_WORD_MAP,
+    RELOC_WORD_SLOT,
+};
+use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type};
+use @vesper/ebpf::text::put_u64;
+use self::btf::{ObjectBtf, map_field_pairs, object_btf};
+use self::program::{Program, pool_text};
+use self::reader::BtfError;
+use self::text::{at, bytes_of, text_with};
+
+// `program_section`'s program type codes.
+const SECTION_XDP: u64 = 0;
+const SECTION_SCHED_CLS: u64 = 1;
+const SECTION_TRACEPOINT: u64 = 2;
+const SECTION_KPROBE: u64 = 3;
+// The writer's error codes (`err[0]`).
+const ERROR_MISSING_SLOT: u64 = 1;
+const ERROR_EXT: u64 = 2;
+const ERROR_MISSING_MAP: u64 = 3;
+const ERROR_WORDS: u64 = 2;
+// Words of a map for `maps_btf`, and (field, value) words per field.
+const PAIR_WORDS: u64 = 2;
+const MAP_FIELD_BYTES: u64 = 8;
+
+pub enum ElfError {
+    ElfWrite(ChunkSeq[u8]),
+}
+
+fn section_code(t: ProgramType) -> u64 {
+    match t {
+        ProgramType::Xdp => SECTION_XDP,
+        ProgramType::SchedCls => SECTION_SCHED_CLS,
+        ProgramType::Tracepoint => SECTION_TRACEPOINT,
+        ProgramType::Kprobe => SECTION_KPROBE,
+    }
+}
+
+// The ELF section name of `prog`: its type's prefix and attach target.
+pub fn section_of(in prog: Program) -> ChunkSeq[u8] {
+    program_section(section_code(prog.base.ptype), in prog.attach.as_slice())
+}
+
+struct MapsBtf {
+    btf: ChunkSeq[u8],
+    offsets: ChunkSeq[u64],
+    size: u64,
+}
+
+// The `.maps` BTF of `prog`'s maps.
+fn maps_blob(in prog: Program) -> MapsBtf {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut size: u64 = 0;
+    let ringbuf = widen_u64(map_kernel_type(MapKind::RingBuf));
+    for m in 0..prog.base.map_count() {
+        let name = prog.map_name(m);
+        words.push(names.len());
+        words.push(name.len());
+        words.push(prog.base.map_word(m, MAP_WORD_KERNEL_TYPE));
+        words.push(prog.base.map_word(m, MAP_WORD_KEY_SIZE));
+        words.push(prog.base.map_word(m, MAP_WORD_VALUE_SIZE));
+        words.push(prog.base.map_word(m, MAP_WORD_MAX_ENTRIES));
+        words.push(prog.base.map_word(m, MAP_WORD_FLAGS));
+        let is_ringbuf: u64 = if prog.base.map_word(m, MAP_WORD_KERNEL_TYPE) == ringbuf {
+            1
+        } else {
+            0
+        };
+        words.push(is_ringbuf);
+        names.extend(in name.as_slice());
+        offsets.push(size);
+        let fields = map_field_pairs(in prog, m);
+        size = size +% MAP_FIELD_BYTES *% (fields.len() / PAIR_WORDS);
+    }
+    MapsBtf { btf: maps_btf(in words.as_slice(), in names.as_slice()), offsets, size }
+}
+
+struct Names {
+    strs: ChunkSeq[u8],
+}
+
+impl Names {
+    // Add `s`; returns (start, length).
+    fn add(inout self.{strs}, in s: Slice[u8]) -> (u64, u64) {
+        let start = self.strs.len();
+        self.strs.extend(in s);
+        (start, s.len())
+    }
+}
+
+// The relocatable BPF ELF object of `prog`.
+pub fn write_object(in prog: Program) -> ChunkSeq[u8] eff [Fail[ElfError]] {
+    let section = section_of(in prog);
+    let subprograms = subprog_starts(in prog.base.insns.as_slice()).len();
+    let rich = needs_ext(
+        prog.base.kfunc_count(),
+        prog.relo_count(),
+        prog.line_count(),
+        subprograms,
+    );
+    let mut btf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ext: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut maps_size: u64 = 0;
+    let mut failed = false;
+    let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if rich {
+        match try_object_btf(in prog, in section.as_slice()) {
+            Result::Ok(built) => {
+                btf.extend(in built.btf.as_slice());
+                ext.extend(in built.ext.as_slice());
+                offsets.extend(in built.map_offsets.as_slice());
+                maps_size = built.maps_size;
+            },
+            Result::Err(e) => {
+                let BtfError::BtfBad(m) = e;
+                failed = true;
+                failure = m;
+            },
+        }
+    } else if prog.base.map_count() != 0 {
+        let built = maps_blob(in prog);
+        btf.extend(in built.btf.as_slice());
+        offsets.extend(in built.offsets.as_slice());
+        maps_size = built.size;
+    }
+    let mut names = Names { strs: ChunkSeq::new[u8]() };
+    let (section_at, section_len) = names.add(in section.as_slice());
+    let (license_at, license_len) = names.add(in prog.base.license.as_slice());
+    let (name_at, name_len) = names.add(in prog.base.name.as_slice());
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(section_at);
+    words.push(section_len);
+    words.push(license_at);
+    words.push(license_len);
+    words.push(name_at);
+    words.push(name_len);
+    let rich_word: u64 = if rich { 1 } else { 0 };
+    words.push(rich_word);
+    let failed_word: u64 = if failed { 1 } else { 0 };
+    words.push(failed_word);
+    words.push(maps_size);
+    // only the maps that got an offset
+    let map_count = if prog.base.map_count() < offsets.len() {
+        prog.base.map_count()
+    } else {
+        offsets.len()
+    };
+    words.push(map_count);
+    words.push(prog.base.fn_count());
+    words.push(prog.base.kfunc_count());
+    words.push(prog.base.map_reloc_count());
+    for m in 0..map_count {
+        let map_name = prog.map_name(m);
+        let (start, len) = names.add(in map_name.as_slice());
+        words.push(start);
+        words.push(len);
+        words.push(at(in offsets, m));
+        let fields = map_field_pairs(in prog, m);
+        words.push(fields.len() / PAIR_WORDS);
+    }
+    for f in 0..prog.base.fn_count() {
+        let fname = pool_text(
+            in prog.base,
+            prog.base.fn_word(f, FN_WORD_NAME_START),
+            prog.base.fn_word(f, FN_WORD_NAME_END),
+        );
+        let (start, len) = names.add(in fname.as_slice());
+        words.push(start);
+        words.push(len);
+        words.push(prog.base.fn_word(f, FN_WORD_ENTRY));
+    }
+    for k in 0..prog.base.kfunc_count() {
+        let kname = pool_text(
+            in prog.base,
+            prog.base.kfunc_word(k, KF_WORD_NAME_START),
+            prog.base.kfunc_word(k, KF_WORD_NAME_END),
+        );
+        let (start, len) = names.add(in kname.as_slice());
+        words.push(start);
+        words.push(len);
+        words.push(prog.base.kfunc_word(k, KF_WORD_SLOT));
+    }
+    for r in 0..prog.base.map_reloc_count() {
+        words.push(prog.base.map_reloc_word(r, RELOC_WORD_SLOT));
+        words.push(prog.base.map_reloc_word(r, RELOC_WORD_MAP));
+    }
+    let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ERROR_WORDS {
+        err.push(0);
+    }
+    let bytes = write_flat(
+        in prog.base.insns.as_slice(),
+        in names.strs.as_slice(),
+        in words.as_slice(),
+        in btf.as_slice(),
+        in ext.as_slice(),
+        inout err[0..ERROR_WORDS],
+    );
+    let code = at(in err, 0);
+    let detail = at(in err, 1);
+    if code == ERROR_MISSING_SLOT {
+        let mut m = bytes_of("ELF write: relocation at missing slot ");
+        put_u64(inout m, detail);
+        Fail::raise(ElfError::ElfWrite(m));
+    }
+    if code == ERROR_EXT {
+        Fail::raise(ElfError::ElfWrite(text_with("ELF write: ", in failure.as_slice())));
+    }
+    if code == ERROR_MISSING_MAP {
+        let mut m = bytes_of("ELF write: relocation to missing map ");
+        put_u64(inout m, detail);
+        Fail::raise(ElfError::ElfWrite(m));
+    }
+    bytes
+}
+
+fn try_object_btf(in prog: Program, in section: Slice[u8]) -> Result[ObjectBtf, BtfError] {
+    handle Fail[BtfError] in {
+        Result::Ok[ObjectBtf, BtfError](object_btf(in prog, in section))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ObjectBtf, BtfError](e),
+    }
+}

@@ -21,6 +21,5 @@ packets keeps sending.
 
 ## Tests
 
-`tests/goldens/warp-streams` replays the calls and answers recorded from the Rust `StreamSet` of
-`vesper-warp` (`tools/warp-oracles/warp-streams` records them). `aspect acceptance test-goldens` runs it
-and the mutants in its `mutants.json`.
+`tests/goldens/warp-streams` replays a fixed file of calls and the answers a Rust `StreamSet` gave them.
+`aspect acceptance test-goldens` runs it and the mutants in its `mutants.json`.

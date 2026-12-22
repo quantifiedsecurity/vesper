@@ -38,7 +38,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-beacon", "beacon", VESPER, CRATE_PORT, B),
     ("vesper-bench", "bench", VESPER, CRATE_PORT, B),
     ("vesper-chorus", "chorus", VESPER, None, B),
-    ("vesper-ebpf", "ebpf", VESPER, CRATE_PORT, B),
     ("vesper-flux", "flux", VESPER, None, B),
     ("vesper-forge", "forge", VESPER, None, B),
     (
@@ -156,44 +155,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-simpulse", "simpulse", VESPER, None, B),
     ("vesper-std-driver", "stddriver", VESPER, None, B),
     ("vesper-tensor", "tensor", VESPER, None, B),
-    (
-        "vesper-warp-bbr",
-        "bbr",
-        Source::Path("../../packages/vesper-warp-bbr"),
-        Some("crate::port_types"),
-        B,
-    ),
-    (
-        "vesper-warp-tcp",
-        "tcp",
-        Source::Joined {
-            list: "PARTS",
-            dir: "vesper",
-            suffix: ".ves",
-            sep: "\n",
-        },
-        Some("crate::ported::types"),
-        B,
-    ),
-    (
-        "vesper-warp-wheel",
-        "wheel",
-        Source::Joined {
-            list: "PARTS",
-            dir: "vesper/src",
-            suffix: ".ves",
-            sep: "\n",
-        },
-        Some("crate"),
-        B,
-    ),
-    (
-        "vesper-warp",
-        "warp",
-        Source::Path("../../packages/vesper-warp"),
-        None,
-        B,
-    ),
 ];
 
 /// The string literals of `const <list>` in a build script.

@@ -1,0 +1,999 @@
+// Writing BTF: the type builder, the program's own BTF and `.BTF.ext`
+// (maps, functions, kfunc externs, CO-RE local types and line info), and
+// the steps that need a target's BTF: kfunc ids and CO-RE relocation.
+
+use @vesper/ebpf::btf::{
+    KFUNC_ERR_MISSING_SLOT,
+    KFUNC_ERR_NOT_KFUNC_CALL,
+    KFUNC_OK,
+    c_identifier,
+    encode_aggregate,
+    encode_array,
+    encode_datasec,
+    encode_enum,
+    encode_func,
+    encode_func_proto,
+    encode_header,
+    encode_int,
+    encode_ptr,
+    encode_var,
+    encode_word,
+    func_info_bytes,
+    func_linkage,
+    resolve_kfunc_slot,
+    subprog_starts,
+    type_header,
+};
+use @vesper/ebpf::btf_ext::{build_ext, pack_line};
+use @vesper/ebpf::core::{
+    LOCAL_ENUM_VALUE,
+    LOCAL_ENUM_WORDS,
+    LOCAL_MEMBER_BITFIELD,
+    LOCAL_MEMBER_BIT_OFFSET,
+    LOCAL_MEMBER_BIT_WIDTH,
+    LOCAL_MEMBER_OFFSET,
+    LOCAL_MEMBER_WORDS,
+    LOCAL_NAME_LEN,
+    LOCAL_NODE_COUNT,
+    LOCAL_NODE_FLAG,
+    LOCAL_NODE_NAME,
+    LOCAL_NODE_SIZE,
+    LOCAL_NODE_WORDS,
+    LOCAL_TAG_ARRAY,
+    LOCAL_TAG_ENUM,
+    LOCAL_TAG_INT,
+    LOCAL_TAG_PTR,
+    LOCAL_TAG_STRUCT,
+};
+use @vesper/ebpf::elf::{
+    FIELD_KEY_SIZE,
+    FIELD_MAX_ENTRIES,
+    FIELD_TYPE,
+    FIELD_VALUE_SIZE,
+    map_fields,
+};
+use @vesper/ebpf::insn::RawInsn;
+use @vesper/ebpf::prog::{
+    FN_WORD_ENTRY,
+    FN_WORD_NAME_END,
+    FN_WORD_NAME_START,
+    KF_WORD_NAME_END,
+    KF_WORD_NAME_START,
+    KF_WORD_SLOT,
+    MAP_WORD_FLAGS,
+    MAP_WORD_KERNEL_TYPE,
+    MAP_WORD_KEY_SIZE,
+    MAP_WORD_MAX_ENTRIES,
+    MAP_WORD_VALUE_SIZE,
+};
+use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type};
+use @vesper/ebpf::text::{put, put_bytes, put_u64, same};
+use self::core::{CoreError, kind_needs_local_id, patch};
+use self::program::{
+    LINE_WORD_COLUMN,
+    LINE_WORD_FILE_END,
+    LINE_WORD_FILE_START,
+    LINE_WORD_NUMBER,
+    LINE_WORD_SLOT,
+    LINE_WORD_TEXT_END,
+    LINE_WORD_TEXT_START,
+    Program,
+    pool_text,
+    program_copy,
+};
+use self::reader::{Btf, BtfError};
+use self::text::{at, bytes_copy, bytes_of, text_u64, text_with};
+
+const BTF_HEADER_BYTES: u64 = 24;
+const TYPE_HEADER_BYTES: u64 = 12;
+const VOID_TYPE: u64 = 0;
+const FUNC_EXTERN: u64 = 2;
+const VAR_GLOBAL_ALLOCATED: u64 = 1;
+// One `__uint()` member of a BTF-defined map is a pointer.
+const MAP_FIELD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const INT_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+const SLOT_BYTES: u64 = 8;
+// Words of a `.BTF.ext` record handed to `build_ext`.
+const EXT_RECORD_WORDS: u64 = 4;
+// Words of the local type id in a CO-RE record.
+const CORE_RECORD_TYPE_ID: u64 = 1;
+// `map_fields` writes (field, value) pairs for at most this many fields.
+const MAP_FIELD_PAIRS: u64 = 5;
+const PAIR_WORDS: u64 = 2;
+// The index type of the arrays the local types use.
+const ARRAY_INDEX_NAME: Str = "__ARRAY_SIZE_TYPE__";
+
+pub struct BtfBuilder {
+    types: ChunkSeq[u8],
+    strings: ChunkSeq[u8],
+    // (start, end) of each interned string in `strings`.
+    interned: ChunkSeq[u64],
+    count: u64,
+    // Length of the base's string section for split BTF.
+    str_base: u64,
+}
+
+pub fn btf_builder() -> BtfBuilder {
+    let mut strings: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    strings.push(0);
+    BtfBuilder {
+        types: ChunkSeq::new[u8](),
+        strings,
+        interned: ChunkSeq::new[u64](),
+        count: 0,
+        str_base: 0,
+    }
+}
+
+// A builder for split BTF on top of `base`: new type ids start after the
+// base's last id.
+pub fn btf_builder_split(in base: Btf) -> BtfBuilder {
+    BtfBuilder {
+        types: ChunkSeq::new[u8](),
+        strings: ChunkSeq::new[u8](),
+        interned: ChunkSeq::new[u64](),
+        count: base.table.count,
+        str_base: base.table.strs.len(),
+    }
+}
+
+impl BtfBuilder {
+    // Offset of `s` in the string section (added once).
+    pub fn str_bytes(inout self, in s: Slice[u8]) -> u64 {
+        if s.is_empty() {
+            return 0;
+        }
+        let n = self.interned.len() / PAIR_WORDS;
+        for i in 0..n {
+            let start = at(in self.interned, i *% PAIR_WORDS);
+            let end = at(in self.interned, i *% PAIR_WORDS +% 1);
+            if end -% start == s.len() && self.string_is(start, in s) {
+                return self.str_base +% start;
+            }
+        }
+        let start = self.strings.len();
+        self.strings.extend(in s);
+        self.interned.push(start);
+        self.interned.push(self.strings.len());
+        self.strings.push(0);
+        self.str_base +% start
+    }
+
+    fn string_is(in self, start: u64, in s: Slice[u8]) -> bool {
+        for k in 0..s.len() {
+            if self.strings.try_get(start +% k).unwrap_or(0) != s.try_get(k).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn str(inout self, s: Str) -> u64 {
+        let b = bytes_of(s);
+        self.str_bytes(in b.as_slice())
+    }
+
+    fn append(inout self.{count, types}, in bytes: ChunkSeq[u8]) -> u64 {
+        self.types.extend(in bytes.as_slice());
+        self.count = self.count +% 1;
+        self.count
+    }
+
+    // One little-endian word of type data.
+    pub fn word(inout self.{types}, v: u64) {
+        let b = encode_word(v);
+        self.types.extend(in b.as_slice());
+    }
+
+    // Append a bare type header; returns the new type id.
+    pub fn header(
+        inout self.{count, types},
+        name: u64,
+        kind: u64,
+        vlen: u64,
+        kflag: bool,
+        size_or_type: u64,
+    ) -> u64 {
+        let mut h: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..TYPE_HEADER_BYTES {
+            h.push(0);
+        }
+        type_header(name, kind, vlen, kflag, size_or_type, inout h[0..TYPE_HEADER_BYTES]);
+        self.append(in h)
+    }
+
+    pub fn int(inout self, name: Str, size: u64, signed: bool) -> u64 {
+        let n = self.str(name);
+        let b = encode_int(n, size, signed);
+        self.append(in b)
+    }
+
+    pub fn ptr(inout self.{count, types}, to: u64) -> u64 {
+        let b = encode_ptr(to);
+        self.append(in b)
+    }
+
+    pub fn array(inout self.{count, types}, elem: u64, index: u64, len: u64) -> u64 {
+        let b = encode_array(elem, index, len);
+        self.append(in b)
+    }
+
+    // A struct or union; `names` are string offsets, `offsets` bit offsets
+    // and, with `kflag`, `bits` the bitfield widths (0 for a plain member).
+    pub fn aggregate(
+        inout self.{count, types},
+        name: u64,
+        is_union: bool,
+        kflag: bool,
+        size: u64,
+        in names: ChunkSeq[u64],
+        in types: ChunkSeq[u64],
+        in offsets: ChunkSeq[u64],
+        in bits: ChunkSeq[u64],
+    ) -> u64 {
+        let b = encode_aggregate(
+            name,
+            is_union,
+            kflag,
+            size,
+            in names.as_slice(),
+            in types.as_slice(),
+            in offsets.as_slice(),
+            in bits.as_slice(),
+        );
+        self.append(in b)
+    }
+
+    pub fn enumeration(
+        inout self.{count, types},
+        name: u64,
+        size: u64,
+        in names: ChunkSeq[u64],
+        in values: ChunkSeq[u64],
+    ) -> u64 {
+        let b = encode_enum(name, size, in names.as_slice(), in values.as_slice());
+        self.append(in b)
+    }
+
+    pub fn func_proto(
+        inout self.{count, types},
+        ret: u64,
+        in names: ChunkSeq[u64],
+        in types: ChunkSeq[u64],
+    ) -> u64 {
+        let b = encode_func_proto(ret, in names.as_slice(), in types.as_slice());
+        self.append(in b)
+    }
+
+    pub fn func(inout self, in name: Slice[u8], proto: u64, linkage: u64) -> u64 {
+        let n = self.str_bytes(in name);
+        let b = encode_func(n, proto, linkage);
+        self.append(in b)
+    }
+
+    pub fn var(inout self, in name: Slice[u8], ty: u64, linkage: u64) -> u64 {
+        let n = self.str_bytes(in name);
+        let b = encode_var(n, ty, linkage);
+        self.append(in b)
+    }
+
+    // `ids`, `offsets` and `sizes` describe the variables.
+    pub fn datasec(
+        inout self,
+        name: Str,
+        size: u64,
+        in ids: ChunkSeq[u64],
+        in offsets: ChunkSeq[u64],
+        in sizes: ChunkSeq[u64],
+    ) -> u64 {
+        let n = self.str(name);
+        let b = encode_datasec(
+            n,
+            size,
+            in ids.as_slice(),
+            in offsets.as_slice(),
+            in sizes.as_slice(),
+        );
+        self.append(in b)
+    }
+
+    // The whole blob: header, types, strings.
+    pub fn finish(in self) -> ChunkSeq[u8] {
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..BTF_HEADER_BYTES {
+            r#out.push(0);
+        }
+        encode_header(self.types.len(), self.strings.len(), inout r#out[0..BTF_HEADER_BYTES]);
+        r#out.extend(in self.types.as_slice());
+        r#out.extend(in self.strings.as_slice());
+        r#out
+    }
+}
+
+fn words1(a: u64) -> ChunkSeq[u64] {
+    let mut r: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r.push(a);
+    r
+}
+
+fn words2(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut r = words1(a);
+    r.push(b);
+    r
+}
+
+// Add the function types of `prog`'s subprograms; returns (entry slot, type
+// id) pairs.
+pub fn add_func_types(inout b: BtfBuilder, in prog: Program) -> ChunkSeq[u64] {
+    let int = b.int("int", INT_BYTES, true);
+    let long = b.int("unsigned long long", LONG_BYTES, false);
+    let void_ptr = b.ptr(VOID_TYPE);
+    let ctx_name = b.str("ctx");
+    let main_names = words1(ctx_name);
+    let main_types = words1(void_ptr);
+    let main_proto = b.func_proto(int, in main_names, in main_types);
+    let a1 = b.str("a1");
+    let a2 = b.str("a2");
+    let sub_names = words2(a1, a2);
+    let sub_types = words2(long, void_ptr);
+    let sub_proto = b.func_proto(int, in sub_names, in sub_types);
+    let mut infos: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let starts = subprog_starts(in prog.base.insns.as_slice());
+    for s in 0..starts.len() {
+        let start = at(in starts, s);
+        let mut named = false;
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for f in 0..prog.base.fn_count() {
+            if prog.base.fn_word(f, FN_WORD_ENTRY) == start {
+                name = pool_text(
+                    in prog.base,
+                    prog.base.fn_word(f, FN_WORD_NAME_START),
+                    prog.base.fn_word(f, FN_WORD_NAME_END),
+                );
+                named = true;
+                break;
+            }
+        }
+        if !named {
+            name = if start == 0 {
+                bytes_copy(in prog.base.name.as_slice())
+            } else {
+                text_u64("sub_", start, "")
+            };
+        }
+        let proto = if start == 0 { main_proto } else { sub_proto };
+        let ident = c_identifier(in name.as_slice());
+        let id = b.func(in ident.as_slice(), proto, func_linkage(start));
+        infos.push(start);
+        infos.push(id);
+    }
+    infos
+}
+
+// The program's BTF and `bpf_func_info` records for `BPF_PROG_LOAD`.
+pub struct ProgramBtf {
+    pub btf: ChunkSeq[u8],
+    pub func_info: ChunkSeq[u8],
+}
+
+pub fn program_btf(in prog: Program) -> ProgramBtf {
+    let mut b = btf_builder();
+    let infos = add_func_types(inout b, in prog);
+    ProgramBtf { btf: b.finish(), func_info: func_info_bytes(in infos.as_slice()) }
+}
+
+// `.BTF` and `.BTF.ext` of one program section.
+pub struct ObjectBtf {
+    pub btf: ChunkSeq[u8],
+    pub ext: ChunkSeq[u8],
+    // Byte offset of each map in `.maps`.
+    pub map_offsets: ChunkSeq[u64],
+    pub maps_size: u64,
+    // (entry slot, type id) of each function.
+    pub func_info: ChunkSeq[u64],
+    // Line records: (instruction byte offset, file, text, line and column).
+    pub line_records: ChunkSeq[u64],
+    // CO-RE records: (instruction byte offset, local type id, access, kind).
+    pub core_records: ChunkSeq[u64],
+}
+
+// The (field, value) pairs of a BTF-defined map, in emission order.
+pub fn map_field_pairs(in prog: Program, m: u64) -> ChunkSeq[u64] {
+    let mut buf: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..MAP_FIELD_PAIRS *% PAIR_WORDS {
+        buf.push(0);
+    }
+    let kernel_type = prog.base.map_word(m, MAP_WORD_KERNEL_TYPE);
+    let ringbuf = kernel_type == widen_u64(map_kernel_type(MapKind::RingBuf));
+    let n = map_fields(
+        kernel_type,
+        ringbuf,
+        prog.base.map_word(m, MAP_WORD_KEY_SIZE),
+        prog.base.map_word(m, MAP_WORD_VALUE_SIZE),
+        prog.base.map_word(m, MAP_WORD_MAX_ENTRIES),
+        prog.base.map_word(m, MAP_WORD_FLAGS),
+        inout buf[0..MAP_FIELD_PAIRS *% PAIR_WORDS],
+    );
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n *% PAIR_WORDS {
+        r#out.push(at(in buf, i));
+    }
+    r#out
+}
+
+pub fn map_field_name(field: u64) -> Str {
+    if field == FIELD_TYPE {
+        "type"
+    } else if field == FIELD_KEY_SIZE {
+        "key_size"
+    } else if field == FIELD_VALUE_SIZE {
+        "value_size"
+    } else if field == FIELD_MAX_ENTRIES {
+        "max_entries"
+    } else {
+        "map_flags"
+    }
+}
+
+// Local types already in the builder: each key is the type's subtree with
+// its names inline.
+struct LocalIds {
+    keys: ChunkSeq[u64],
+    // (key start, key end, type id)
+    entries: ChunkSeq[u64],
+    index_type: u64,
+    has_index_type: bool,
+}
+
+// An entry: where its key starts and ends in `keys`, and its type id.
+const ENTRY_WORDS: u64 = 3;
+const ENTRY_KEY_START: u64 = 0;
+const ENTRY_KEY_END: u64 = 1;
+const ENTRY_ID: u64 = 2;
+
+fn push_name(in words: ChunkSeq[u64], in text: ChunkSeq[u8], p: u64, inout key: ChunkSeq[u64]) {
+    let start = at(in words, p);
+    let len = at(in words, p +% LOCAL_NAME_LEN);
+    key.push(len);
+    for k in 0..len {
+        key.push(widen_u64(text.try_get(start +% k).unwrap_or(0)));
+    }
+}
+
+// Append the key of the node at `p`; returns where the next node starts.
+fn node_key(
+    in words: ChunkSeq[u64],
+    in text: ChunkSeq[u8],
+    p: u64,
+    inout key: ChunkSeq[u64],
+) -> u64 {
+    let tag = at(in words, p);
+    key.push(tag);
+    push_name(in words, in text, p +% LOCAL_NODE_NAME, inout key);
+    key.push(at(in words, p +% LOCAL_NODE_SIZE));
+    key.push(at(in words, p +% LOCAL_NODE_FLAG));
+    let count = at(in words, p +% LOCAL_NODE_COUNT);
+    key.push(count);
+    let mut q = p +% LOCAL_NODE_WORDS;
+    if tag == LOCAL_TAG_PTR || tag == LOCAL_TAG_ARRAY {
+        return node_key(in words, in text, q, inout key);
+    }
+    if tag == LOCAL_TAG_ENUM {
+        for i in 0..count {
+            push_name(in words, in text, q, inout key);
+            key.push(at(in words, q +% LOCAL_ENUM_VALUE));
+            q = q +% LOCAL_ENUM_WORDS;
+        }
+        return q;
+    }
+    if tag == LOCAL_TAG_STRUCT {
+        for i in 0..count {
+            push_name(in words, in text, q, inout key);
+            for k in LOCAL_MEMBER_OFFSET..LOCAL_MEMBER_WORDS {
+                key.push(at(in words, q +% k));
+            }
+            q = node_key(in words, in text, q +% LOCAL_MEMBER_WORDS, inout key);
+        }
+    }
+    q
+}
+
+fn name_at(in words: ChunkSeq[u64], in text: ChunkSeq[u8], p: u64) -> ChunkSeq[u8] {
+    let start = at(in words, p);
+    let len = at(in words, p +% LOCAL_NAME_LEN);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..len {
+        r#out.push(text.try_get(start +% k).unwrap_or(0));
+    }
+    r#out
+}
+
+fn words_equal(in a: ChunkSeq[u64], start: u64, end: u64, in b: ChunkSeq[u64]) -> bool {
+    if end -% start != b.len() {
+        return false;
+    }
+    for k in 0..b.len() {
+        if at(in a, start +% k) != at(in b, k) {
+            return false;
+        }
+    }
+    true
+}
+
+impl LocalIds {
+    fn index(inout self.{has_index_type, index_type}, inout b: BtfBuilder) -> u64 {
+        if !self.has_index_type {
+            self.index_type = b.int(ARRAY_INDEX_NAME, INT_BYTES, false);
+            self.has_index_type = true;
+        }
+        self.index_type
+    }
+
+    // The type id of the node at `p`, adding it and what it refers to;
+    // identical types are added once.
+    fn local(
+        inout self,
+        inout b: BtfBuilder,
+        in words: ChunkSeq[u64],
+        in text: ChunkSeq[u8],
+        p: u64,
+    ) -> u64 {
+        let mut key: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let end = node_key(in words, in text, p, inout key);
+        let n = self.entries.len() / ENTRY_WORDS;
+        for i in 0..n {
+            let base = i *% ENTRY_WORDS;
+            if words_equal(
+                in self.keys,
+                at(in self.entries, base +% ENTRY_KEY_START),
+                at(in self.entries, base +% ENTRY_KEY_END),
+                in key,
+            ) {
+                return at(in self.entries, base +% ENTRY_ID);
+            }
+        }
+        let tag = at(in words, p);
+        let size = at(in words, p +% LOCAL_NODE_SIZE);
+        let flag = at(in words, p +% LOCAL_NODE_FLAG);
+        let count = at(in words, p +% LOCAL_NODE_COUNT);
+        let body = p +% LOCAL_NODE_WORDS;
+        let mut id: u64 = 0;
+        if tag == LOCAL_TAG_INT {
+            let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
+            let off = b.str_bytes(in name.as_slice());
+            let bytes = encode_int(off, size, flag != 0);
+            id = b.append(in bytes);
+        } else if tag == LOCAL_TAG_PTR {
+            let to = self.local(inout b, in words, in text, body);
+            id = b.ptr(to);
+        } else if tag == LOCAL_TAG_ARRAY {
+            let elem = self.local(inout b, in words, in text, body);
+            let index = self.index(inout b);
+            id = b.array(elem, index, count);
+        } else if tag == LOCAL_TAG_STRUCT {
+            id = self.aggregate(inout b, in words, in text, p);
+        } else if tag == LOCAL_TAG_ENUM {
+            let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for i in 0..count {
+                let q = body +% i *% LOCAL_ENUM_WORDS;
+                let value_name = name_at(in words, in text, q);
+                names.push(b.str_bytes(in value_name.as_slice()));
+                values.push(at(in words, q +% LOCAL_ENUM_VALUE));
+            }
+            let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
+            let off = b.str_bytes(in name.as_slice());
+            id = b.enumeration(off, size, in names, in values);
+        }
+        let start = self.keys.len();
+        self.keys.extend(in key.as_slice());
+        self.entries.push(start);
+        self.entries.push(self.keys.len());
+        self.entries.push(id);
+        id
+    }
+
+    fn aggregate(
+        inout self,
+        inout b: BtfBuilder,
+        in words: ChunkSeq[u64],
+        in text: ChunkSeq[u8],
+        p: u64,
+    ) -> u64 {
+        let size = at(in words, p +% LOCAL_NODE_SIZE);
+        let is_union = at(in words, p +% LOCAL_NODE_FLAG) != 0;
+        let count = at(in words, p +% LOCAL_NODE_COUNT);
+        // the member types first, then the member names, then the name
+        let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut members: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut q = p +% LOCAL_NODE_WORDS;
+        let mut bitfields = false;
+        for i in 0..count {
+            members.push(q);
+            if at(in words, q +% LOCAL_MEMBER_BITFIELD) != 0 {
+                bitfields = true;
+            }
+            types.push(self.local(inout b, in words, in text, q +% LOCAL_MEMBER_WORDS));
+            let mut skip: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            q = node_key(in words, in text, q +% LOCAL_MEMBER_WORDS, inout skip);
+        }
+        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut widths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            let m = at(in members, i);
+            let member_name = name_at(in words, in text, m);
+            names.push(b.str_bytes(in member_name.as_slice()));
+            if at(in words, m +% LOCAL_MEMBER_BITFIELD) != 0 {
+                offsets.push(at(in words, m +% LOCAL_MEMBER_BIT_OFFSET));
+                widths.push(at(in words, m +% LOCAL_MEMBER_BIT_WIDTH));
+            } else {
+                offsets.push(at(in words, m +% LOCAL_MEMBER_OFFSET) *% BYTE_BITS);
+                widths.push(0);
+            }
+        }
+        if !bitfields {
+            widths = ChunkSeq::new[u64]();
+        }
+        let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
+        let off = b.str_bytes(in name.as_slice());
+        b.aggregate(off, is_union, bitfields, size, in names, in types, in offsets, in widths)
+    }
+}
+
+// The kfunc names in byte order, once each.
+fn kfunc_names_sorted(in prog: Program) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..prog.base.kfunc_count() {
+        let name = pool_text(
+            in prog.base,
+            prog.base.kfunc_word(k, KF_WORD_NAME_START),
+            prog.base.kfunc_word(k, KF_WORD_NAME_END),
+        );
+        let mut place = order.len();
+        let mut seen = false;
+        for i in 0..order.len() {
+            let j = at(in order, i);
+            let other = pool_text(
+                in prog.base,
+                prog.base.kfunc_word(j, KF_WORD_NAME_START),
+                prog.base.kfunc_word(j, KF_WORD_NAME_END),
+            );
+            if same(in name.as_slice(), in other.as_slice()) {
+                seen = true;
+                break;
+            }
+            if bytes_less(in name, in other) {
+                place = i;
+                break;
+            }
+        }
+        if !seen {
+            order.push(k);
+            let mut i = order.len() -% 1;
+            loop {
+                if i <= place {
+                    break;
+                }
+                order.try_set(i, at(in order, i -% 1));
+                i = i -% 1;
+            }
+            order.try_set(place, k);
+        }
+    }
+    order
+}
+
+fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The object BTF of `prog`, whose code lives in section `section`.
+pub fn object_btf(in prog: Program, in section: Slice[u8]) -> ObjectBtf eff [Fail[BtfError]] {
+    let mut b = btf_builder();
+    // maps, encoded as clang encodes `__uint(name, value)` members
+    let int = b.int("int", INT_BYTES, true);
+    let mut ptr_values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ptr_ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut map_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut var_ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut var_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut var_sizes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut total: u64 = 0;
+    for m in 0..prog.base.map_count() {
+        let fields = map_field_pairs(in prog, m);
+        let count = fields.len() / PAIR_WORDS;
+        let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..count {
+            let value = at(in fields, i *% PAIR_WORDS +% 1);
+            let mut id: u64 = 0;
+            let mut found = false;
+            for j in 0..ptr_values.len() {
+                if at(in ptr_values, j) == value {
+                    id = at(in ptr_ids, j);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let arr = b.array(int, int, value);
+                id = b.ptr(arr);
+                ptr_values.push(value);
+                ptr_ids.push(id);
+            }
+            types.push(id);
+            offsets.push(i *% MAP_FIELD_BYTES *% BYTE_BITS);
+        }
+        for i in 0..count {
+            names.push(b.str(map_field_name(at(in fields, i *% PAIR_WORDS))));
+        }
+        let size = MAP_FIELD_BYTES *% count;
+        let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let st = b.aggregate(0, false, false, size, in names, in types, in offsets, in none);
+        let name = prog.map_name(m);
+        let var = b.var(in name.as_slice(), st, VAR_GLOBAL_ALLOCATED);
+        var_ids.push(var);
+        var_offsets.push(total);
+        var_sizes.push(size);
+        map_offsets.push(total);
+        total = total +% size;
+    }
+    if !var_ids.is_empty() {
+        b.datasec(".maps", total, in var_ids, in var_offsets, in var_sizes);
+    }
+    let func_info = add_func_types(inout b, in prog);
+    // kfunc externs: `extern void name(void) __ksym;`
+    let kfuncs = kfunc_names_sorted(in prog);
+    if !kfuncs.is_empty() {
+        let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let proto = b.func_proto(VOID_TYPE, in none, in none);
+        let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut zeros: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..kfuncs.len() {
+            let k = at(in kfuncs, i);
+            let name = pool_text(
+                in prog.base,
+                prog.base.kfunc_word(k, KF_WORD_NAME_START),
+                prog.base.kfunc_word(k, KF_WORD_NAME_END),
+            );
+            ids.push(b.func(in name.as_slice(), proto, FUNC_EXTERN));
+            zeros.push(0);
+        }
+        b.datasec(".ksyms", 0, in ids, in zeros, in zeros);
+    }
+    // CO-RE local types and records
+    let mut core_records: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut locals = LocalIds {
+        keys: ChunkSeq::new[u64](),
+        entries: ChunkSeq::new[u64](),
+        index_type: 0,
+        has_index_type: false,
+    };
+    for i in 0..prog.relo_count() {
+        let spec = prog.relo_spec(i);
+        let root = locals.local(inout b, in spec.words, in spec.text, 0);
+        let access = spec.access_text();
+        let access_off = b.str_bytes(in access.as_slice());
+        core_records.push(prog.relo_slot(i) *% SLOT_BYTES);
+        core_records.push(root);
+        core_records.push(access_off);
+        core_records.push(spec.kind);
+    }
+    let mut line_records: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..prog.line_count() {
+        let line = prog.line_word(i, LINE_WORD_NUMBER);
+        let col = prog.line_word(i, LINE_WORD_COLUMN);
+        let mut packed_line: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        packed_line.push(0);
+        if !pack_line(line, col, inout packed_line[0..1]) {
+            let mut m = text_u64("BTF: line info ", line, ":");
+            put_u64(inout m, col);
+            put(inout m, " out of range");
+            Fail::raise(BtfError::BtfBad(m));
+        }
+        let file = pool_text(
+            in prog.base,
+            prog.line_word(i, LINE_WORD_FILE_START),
+            prog.line_word(i, LINE_WORD_FILE_END),
+        );
+        let text = pool_text(
+            in prog.base,
+            prog.line_word(i, LINE_WORD_TEXT_START),
+            prog.line_word(i, LINE_WORD_TEXT_END),
+        );
+        let file_off = b.str_bytes(in file.as_slice());
+        let text_off = b.str_bytes(in text.as_slice());
+        line_records.push(prog.line_word(i, LINE_WORD_SLOT) *% SLOT_BYTES);
+        line_records.push(file_off);
+        line_records.push(text_off);
+        line_records.push(at(in packed_line, 0));
+    }
+    let sec = b.str_bytes(in section);
+    let mut fi: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..func_info.len() / PAIR_WORDS {
+        fi.push(at(in func_info, i *% PAIR_WORDS) *% SLOT_BYTES);
+        fi.push(at(in func_info, i *% PAIR_WORDS +% 1));
+        fi.push(0);
+        fi.push(0);
+    }
+    let ext = build_ext(
+        sec,
+        in fi.as_slice(),
+        in line_records.as_slice(),
+        in core_records.as_slice(),
+    );
+    ObjectBtf {
+        btf: b.finish(),
+        ext,
+        map_offsets,
+        maps_size: total,
+        func_info,
+        line_records,
+        core_records,
+    }
+}
+
+// The object-BTF type id of each relocation's root type, in relocation
+// order: what `TYPE_ID_LOCAL` evaluates to and what a `TYPE_ID_*`
+// instruction holds before relocation.
+pub fn local_root_ids(in prog: Program) -> ChunkSeq[u64] eff [Fail[BtfError]] {
+    // the ids do not depend on the section name
+    let section = bytes_of("xdp");
+    let built = object_btf(in prog, in section.as_slice());
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..built.core_records.len() / EXT_RECORD_WORDS {
+        ids.push(at(in built.core_records, i *% EXT_RECORD_WORDS +% CORE_RECORD_TYPE_ID));
+    }
+    ids
+}
+
+fn any_needs_local_id(in prog: Program) -> bool {
+    for i in 0..prog.relo_count() {
+        if kind_needs_local_id(prog.relo_kind(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Write each `TYPE_ID_*` relocation's local id into its instruction, so the
+// program agrees with the BTF `object_btf` emits for it.
+pub fn assign_local_ids(inout prog: Program) eff [Fail[BtfError]] {
+    if !any_needs_local_id(in prog) {
+        return;
+    }
+    let ids = local_root_ids(in prog);
+    for r in 0..prog.relo_count() {
+        if !kind_needs_local_id(prog.relo_kind(r)) {
+            continue;
+        }
+        let slot = prog.relo_slot(r);
+        match prog.base.insns.try_get(slot) {
+            Option::Some(i) => {
+                let imm = wrapping_i32(wrapping_u32(at(in ids, r)));
+                prog.base.insns.try_set(
+                    slot,
+                    RawInsn { code: i.code, dst: i.dst, src: i.src, off: i.off, imm },
+                );
+            },
+            Option::None => {
+                Fail::raise(BtfError::BtfBad(text_u64(
+                    "BTF: CO-RE relocation past the end at ",
+                    slot,
+                    "",
+                )));
+            },
+        }
+    }
+}
+
+// `prog` with each kfunc call resolved to its BTF id in `target`.
+pub fn resolve_kfuncs(in prog: Program, in target: Btf) -> Program eff [Fail[BtfError]] {
+    let mut r#out = program_copy(in prog);
+    for k in 0..prog.base.kfunc_count() {
+        let slot = prog.base.kfunc_word(k, KF_WORD_SLOT);
+        let name = pool_text(
+            in prog.base,
+            prog.base.kfunc_word(k, KF_WORD_NAME_START),
+            prog.base.kfunc_word(k, KF_WORD_NAME_END),
+        );
+        let id = match target.func_id_bytes(in name.as_slice()) {
+            Option::Some(id) => id,
+            Option::None => {
+                let mut m = text_with("BTF: kfunc ", in name.as_slice());
+                put(inout m, " is not in the target BTF");
+                Fail::raise(BtfError::BtfBad(m))
+            },
+        };
+        let zero = RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 };
+        let in_bounds = slot < r#out.base.insns.len();
+        let insn = r#out.base.insns.try_get(slot).unwrap_or(zero);
+        let status = resolve_kfunc_slot(in_bounds, widen_u64(insn.code), widen_u64(insn.src), id);
+        if status == KFUNC_OK {
+            let imm = wrapping_i32(wrapping_u32(id));
+            r#out.base.insns.try_set(
+                slot,
+                RawInsn { code: insn.code, dst: insn.dst, src: insn.src, off: 0, imm },
+            );
+        } else if status == KFUNC_ERR_MISSING_SLOT {
+            let mut m = text_with("BTF: kfunc ", in name.as_slice());
+            put(inout m, " at missing slot ");
+            put_u64(inout m, slot);
+            Fail::raise(BtfError::BtfBad(m));
+        } else if status == KFUNC_ERR_NOT_KFUNC_CALL {
+            Fail::raise(BtfError::BtfBad(text_u64("BTF: slot ", slot, " is not a kfunc call")));
+        } else {
+            Fail::raise(BtfError::BtfBad(bytes_of("BTF: BTF id out of range")));
+        }
+    }
+    r#out
+}
+
+fn relocate(
+    inout r#out.{base.insns}: Program,
+    in prog: Program,
+    in vmlinux: Btf,
+    inout modules: ChunkSeq[Btf],
+    in ids: Slice[u64],
+    i: u64,
+) eff [Fail[CoreError]] {
+    let spec = prog.relo_spec(i);
+    let id = ids.try_get(i).unwrap_or(NO_ID);
+    let local = spec.local_value_with(id);
+    let value = spec.target_value_with(in vmlinux, inout modules, id);
+    patch(inout r#out.base.insns, prog.relo_slot(i), local, value);
+}
+
+const NO_ID: u64 = 18446744073709551615;
+
+// `prog` with every relocation applied for the target described by
+// `vmlinux` and, for a root type vmlinux lacks, by `modules` (split BTF on
+// top of it). The result carries the target values and no relocations.
+pub fn core_apply_with_modules(
+    in prog: Program,
+    in vmlinux: Btf,
+    inout modules: ChunkSeq[Btf],
+) -> Program eff [Fail[CoreError]] {
+    let mut r#out = program_copy(in prog);
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if any_needs_local_id(in prog) {
+        match try_local_root_ids(in prog) {
+            Result::Ok(found) => ids = found,
+            Result::Err(e) => {
+                let BtfError::BtfBad(m) = e;
+                Fail::raise(CoreError::CoreBadAccess(m));
+            },
+        }
+    }
+    for i in 0..prog.relo_count() {
+        relocate(inout r#out, in prog, in vmlinux, inout modules, in ids, i);
+    }
+    r#out.clear_relos();
+    r#out
+}
+
+fn try_local_root_ids(in prog: Program) -> Result[ChunkSeq[u64], BtfError] {
+    handle Fail[BtfError] in {
+        Result::Ok[ChunkSeq[u64], BtfError](local_root_ids(in prog))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u64], BtfError](e),
+    }
+}
+
+pub fn core_apply(in prog: Program, in target: Btf) -> Program eff [Fail[CoreError]] {
+    let mut none: ChunkSeq[Btf] = ChunkSeq::new[Btf]();
+    core_apply_with_modules(in prog, in target, inout none)
+}

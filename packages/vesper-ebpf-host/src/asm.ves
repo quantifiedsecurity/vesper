@@ -1,0 +1,437 @@
+// The two-pass assembler: labels, map references, BPF-to-BPF calls,
+// callbacks, kfuncs, CO-RE relocations and source lines.
+
+use @vesper/ebpf::insn::{
+    AluOp,
+    AtomicOp,
+    CallTarget,
+    Endian,
+    Imm64,
+    Insn,
+    JmpOp,
+    Operand,
+    PseudoLd,
+    RawInsn,
+    Size,
+    encode,
+};
+use @vesper/ebpf::prog::{FN_WORD_NAME_END, FN_WORD_NAME_START};
+use @vesper/ebpf::program::{
+    FIXUP_ERR_UNBOUND,
+    FIXUP_OK,
+    FIXUP_STRIDE,
+    LABEL_UNBOUND,
+    MapKind,
+    ProgramType,
+    core_offset_fits_i16,
+    core_value_fits_i32,
+    map_kernel_type,
+    resolve_fixups,
+};
+use @vesper/ebpf::text::{put, put_u64};
+use self::btf::assign_local_ids;
+use self::core::{CoreError, CoreSpec, kind_needs_local_id};
+use self::program::{
+    DEFAULT_LICENSE,
+    LINE_WORDS,
+    LINE_WORD_SLOT,
+    MapDef,
+    Program,
+    find_map,
+    map_error,
+    program_new,
+};
+use self::reader::BtfError;
+use self::text::{at, bytes_of, text_with};
+
+// Words per fixup: slot, whether it patches the 32-bit immediate (calls and
+// callbacks) rather than the jump offset, label.
+const FIXUP_JUMP: u64 = 0;
+const FIXUP_CALL: u64 = 1;
+// Words per pending function: name start, name end, label.
+const FUNCTION_WORDS: u64 = 3;
+// A function record: its name as in `Prog`'s, then its label.
+const FUNCTION_LABEL: u64 = 2;
+
+pub copy struct Label {
+    pub id: u64,
+}
+
+pub enum AsmError {
+    AsmUnboundLabel(u64),
+    AsmLabelBoundTwice(u64),
+    AsmJumpTooFar(u64),
+    AsmUnknownMap(ChunkSeq[u8]),
+    AsmDuplicateMap(ChunkSeq[u8]),
+    AsmBadMap(ChunkSeq[u8]),
+    AsmObjectBtf(ChunkSeq[u8]),
+}
+
+pub fn asm_error_display(in e: AsmError) -> ChunkSeq[u8] {
+    match e {
+        AsmError::AsmUnboundLabel(l) => numbered("label ", l, " never bound"),
+        AsmError::AsmLabelBoundTwice(l) => numbered("label ", l, " bound twice"),
+        AsmError::AsmJumpTooFar(slot) => numbered("jump at slot ", slot, " out of 16-bit range"),
+        AsmError::AsmUnknownMap(m) => text_with("unknown map ", in m.as_slice()),
+        AsmError::AsmDuplicateMap(m) => text_with("duplicate map ", in m.as_slice()),
+        AsmError::AsmBadMap(m) => text_with("invalid map: ", in m.as_slice()),
+        AsmError::AsmObjectBtf(m) => text_with("object BTF: ", in m.as_slice()),
+    }
+}
+
+fn numbered(head: Str, v: u64, tail: Str) -> ChunkSeq[u8] {
+    let mut t = bytes_of(head);
+    put_u64(inout t, v);
+    put(inout t, tail);
+    t
+}
+
+pub struct Asm {
+    program: Program,
+    // Slot of each label, or unbound.
+    labels: ChunkSeq[u64],
+    fixups: ChunkSeq[u64],
+    functions: ChunkSeq[u64],
+}
+
+pub fn asm_new() -> Asm {
+    Asm {
+        program: program_new(),
+        labels: ChunkSeq::new[u64](),
+        fixups: ChunkSeq::new[u64](),
+        functions: ChunkSeq::new[u64](),
+    }
+}
+
+impl Asm {
+    // The current slot index.
+    pub fn pc(in self) -> u64 {
+        self.program.base.insns.len()
+    }
+
+    pub fn label(inout self.{labels}) -> Label {
+        self.labels.push(LABEL_UNBOUND);
+        Label { id: self.labels.len() -% 1 }
+    }
+
+    pub fn bind(inout self, l: Label) eff [Fail[AsmError]] {
+        if at(in self.labels, l.id) != LABEL_UNBOUND {
+            Fail::raise(AsmError::AsmLabelBoundTwice(l.id));
+        }
+        let here = self.pc();
+        self.labels.try_set(l.id, here);
+    }
+
+    // Bind a fresh label here.
+    pub fn here(inout self) -> Label {
+        let l = self.label();
+        let here = self.pc();
+        self.labels.try_set(l.id, here);
+        l
+    }
+
+    // Declare a map; returns its index.
+    pub fn map(inout self.{program.base}, in def: MapDef) -> u64 eff [Fail[AsmError]] {
+        let bad = map_error(in def);
+        if !bad.is_empty() {
+            Fail::raise(AsmError::AsmBadMap(bad));
+        }
+        let index = self.program.base.map_count();
+        if find_map(in self.program.base, in def.name.as_slice()) != index {
+            Fail::raise(AsmError::AsmDuplicateMap(copy_name(in def.name)));
+        }
+        self.program.base.add_map(
+            in def.name.as_slice(),
+            kernel_type(def.kind),
+            def.key_size,
+            def.value_size,
+            def.max_entries,
+            def.flags,
+        );
+        index
+    }
+
+    pub fn map_index(in self, name: Str) -> u64 eff [Fail[AsmError]] {
+        let wanted = bytes_of(name);
+        let index = find_map(in self.program.base, in wanted.as_slice());
+        if index == self.program.base.map_count() {
+            Fail::raise(AsmError::AsmUnknownMap(wanted));
+        }
+        index
+    }
+
+    // The maps declared so far (for the builders).
+    pub fn map_count(in self) -> u64 {
+        self.program.base.map_count()
+    }
+
+    // Word `k` of map `m` (see `prog::MAP_WORDS`).
+    pub fn map_word(in self, m: u64, k: u64) -> u64 {
+        self.program.base.map_word(m, k)
+    }
+
+    // Emit an instruction (jump offsets taken literally).
+    pub fn insn(inout self.{program.base.insns}, i: Insn) {
+        let e = encode(i);
+        self.program.base.insns.push(e.lo);
+        if e.n > 1 {
+            self.program.base.insns.push(e.hi);
+        }
+    }
+
+    // Emit a raw slot (tests build malformed programs with it).
+    pub fn raw(inout self.{program.base.insns}, r: RawInsn) {
+        self.program.base.insns.push(r);
+    }
+
+    pub fn alu64(inout self.{program.base.insns}, op: AluOp, dst: u8, src: Operand) {
+        self.insn(Insn::Alu { wide: true, op, dst, src });
+    }
+
+    pub fn alu32(inout self.{program.base.insns}, op: AluOp, dst: u8, src: Operand) {
+        self.insn(Insn::Alu { wide: false, op, dst, src });
+    }
+
+    pub fn mov64(inout self.{program.base.insns}, dst: u8, src: Operand) {
+        self.alu64(AluOp::Mov, dst, src);
+    }
+
+    pub fn add64(inout self.{program.base.insns}, dst: u8, src: Operand) {
+        self.alu64(AluOp::Add, dst, src);
+    }
+
+    pub fn endian(inout self.{program.base.insns}, kind: Endian, bits: u8, dst: u8) {
+        self.insn(Insn::Endian { kind, bits, dst });
+    }
+
+    pub fn ld_imm64(inout self.{program.base.insns}, dst: u8, v: u64) {
+        self.insn(Insn::LdImm64 { dst, imm: Imm64::Value(v) });
+    }
+
+    // `dst = &map` (relocated to a map fd at load time).
+    pub fn ld_map(inout self, dst: u8, map: u64) {
+        let slot = self.pc();
+        self.program.base.add_map_reloc(slot, map);
+        self.insn(Insn::LdImm64 { dst, imm: Imm64::MapFd(wrapping_i32(wrapping_u32(map))) });
+    }
+
+    pub fn ldx(inout self.{program.base.insns}, size: Size, dst: u8, src: u8, off: i16) {
+        self.insn(Insn::Ldx { size, dst, src, off, sign_extend: false });
+    }
+
+    pub fn stx(inout self.{program.base.insns}, size: Size, dst: u8, off: i16, src: u8) {
+        self.insn(Insn::Stx { size, dst, src, off });
+    }
+
+    pub fn st(inout self.{program.base.insns}, size: Size, dst: u8, off: i16, imm: i32) {
+        self.insn(Insn::St { size, dst, off, imm });
+    }
+
+    pub fn atomic(
+        inout self.{program.base.insns},
+        size: Size,
+        op: AtomicOp,
+        dst: u8,
+        off: i16,
+        src: u8,
+    ) {
+        self.insn(Insn::Atomic { size, op, dst, src, off });
+    }
+
+    pub fn call(inout self.{program.base.insns}, helper: i32) {
+        self.insn(Insn::Call(CallTarget::Helper(helper)));
+    }
+
+    fn fixup(inout self, kind: u64, target: Label) {
+        let slot = self.pc();
+        self.fixups.push(slot);
+        self.fixups.push(kind);
+        self.fixups.push(target.id);
+    }
+
+    // A BPF-to-BPF call to `target`.
+    pub fn call_local(inout self, target: Label) {
+        self.fixup(FIXUP_CALL, target);
+        self.insn(Insn::Call(CallTarget::Local(0)));
+    }
+
+    // `dst = &callback`, the callback argument of `bpf_loop`; the callback
+    // also becomes a subprogram.
+    pub fn ld_func(inout self, dst: u8, callback: Label) {
+        self.fixup(FIXUP_CALL, callback);
+        self.insn(Insn::LdImm64 {
+            dst,
+            imm: Imm64::Pseudo { src: PseudoLd::CallbackFunc, imm_lo: 0, imm_hi: 0 },
+        });
+    }
+
+    // Call the kernel function `name`; its BTF id is written at load time.
+    pub fn call_kfunc(inout self, name: Str) {
+        let slot = self.pc();
+        let text = bytes_of(name);
+        self.program.base.add_kfunc(slot, in text.as_slice());
+        self.insn(Insn::Call(CallTarget::Kfunc(0)));
+    }
+
+    // `dst = <CO-RE value>`: the local value of `spec`, relocated for the
+    // target kernel by the loader (or by `core_apply`).
+    pub fn core(inout self, dst: u8, in spec: CoreSpec) eff [Fail[CoreError]] {
+        // a TYPE_ID_* immediate is the root's id in the object BTF, known
+        // once the program is complete: `finish` fills it in
+        let v = if kind_needs_local_id(spec.kind) {
+            0
+        } else {
+            spec.local_value()
+        };
+        let slot = self.pc();
+        if core_value_fits_i32(v) {
+            self.mov64(dst, Operand::Imm(wrapping_i32(wrapping_u32(v))));
+        } else {
+            self.ld_imm64(dst, v);
+        }
+        self.program.add_relo(slot, in spec);
+    }
+
+    // `dst = *(size *)(src + <CO-RE field offset>)`.
+    pub fn core_ldx(inout self, size: Size, dst: u8, src: u8, in spec: CoreSpec)
+        eff [Fail[CoreError]] {
+        let slot = self.pc();
+        let v = spec.local_value();
+        if !core_offset_fits_i16(v) {
+            let mut m = bytes_of("local offset ");
+            put_u64(inout m, v);
+            put(inout m, " does not fit 16 bits");
+            Fail::raise(CoreError::CoreBadInstruction { slot, detail: m });
+        }
+        self.ldx(size, dst, src, wrapping_i16(wrapping_u16(v)));
+        self.program.add_relo(slot, in spec);
+    }
+
+    // Record a source position for the next instruction.
+    pub fn line(inout self, file: Str, line: u64, col: u64, text: Str) {
+        let slot = self.pc();
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..self.program.line_count() {
+            if self.program.line_word(i, LINE_WORD_SLOT) != slot {
+                for k in 0..LINE_WORDS {
+                    kept.push(self.program.line_word(i, k));
+                }
+            }
+        }
+        let file_bytes = bytes_of(file);
+        let file_at = self.program.base.pool.len();
+        self.program.base.pool.extend(in file_bytes.as_slice());
+        let text_bytes = bytes_of(text);
+        let text_at = self.program.base.pool.len();
+        self.program.base.pool.extend(in text_bytes.as_slice());
+        let end = self.program.base.pool.len();
+        kept.push(slot);
+        kept.push(file_at);
+        kept.push(text_at);
+        kept.push(text_at);
+        kept.push(end);
+        kept.push(line);
+        kept.push(col);
+        self.program.lines = kept;
+    }
+
+    // Name a subprogram entry for ELF symbols.
+    pub fn function(inout self.{functions, program.base.pool}, name: Str, entry: Label) {
+        let text = bytes_of(name);
+        let start = self.program.base.pool.len();
+        self.program.base.pool.extend(in text.as_slice());
+        self.functions.push(start);
+        self.functions.push(self.program.base.pool.len());
+        self.functions.push(entry.id);
+    }
+
+    pub fn exit(inout self.{program.base.insns}) {
+        self.insn(Insn::Exit);
+    }
+
+    // An unconditional jump with a literal slot offset.
+    pub fn ja_raw(inout self.{program.base.insns}, off: i32) {
+        self.insn(Insn::Ja { off });
+    }
+
+    pub fn ja(inout self, target: Label) {
+        self.fixup(FIXUP_JUMP, target);
+        self.insn(Insn::Ja { off: 0 });
+    }
+
+    pub fn jmp(inout self, op: JmpOp, dst: u8, src: Operand, target: Label) {
+        self.fixup(FIXUP_JUMP, target);
+        self.insn(Insn::Jcond { wide: true, op, dst, src, off: 0 });
+    }
+
+    pub fn jmp32(inout self, op: JmpOp, dst: u8, src: Operand, target: Label) {
+        self.fixup(FIXUP_JUMP, target);
+        self.insn(Insn::Jcond { wide: false, op, dst, src, off: 0 });
+    }
+
+    // Resolve labels and produce a program.
+    pub fn finish(sink self, name: Str, ptype: ProgramType) -> Program eff [Fail[AsmError]] {
+        let mut a = self;
+        let n = a.program.base.insns.len();
+        let mut failed: u64 = 0;
+        let status = resolve_fixups(
+            inout a.program.base.insns[0..n],
+            in a.labels.as_slice(),
+            in a.fixups.as_slice(),
+            inout failed,
+        );
+        if status == FIXUP_ERR_UNBOUND {
+            Fail::raise(AsmError::AsmUnboundLabel(failed));
+        }
+        if status != FIXUP_OK {
+            Fail::raise(AsmError::AsmJumpTooFar(failed));
+        }
+        for f in 0..a.functions.len() / FUNCTION_WORDS {
+            let base = f *% FUNCTION_WORDS;
+            let label = at(in a.functions, base +% FUNCTION_LABEL);
+            let entry = at(in a.labels, label);
+            if entry == LABEL_UNBOUND {
+                Fail::raise(AsmError::AsmUnboundLabel(label));
+            }
+            a.program.base.fns.push(at(in a.functions, base +% FN_WORD_NAME_START));
+            a.program.base.fns.push(at(in a.functions, base +% FN_WORD_NAME_END));
+            a.program.base.fns.push(entry);
+        }
+        a.program.base.name = bytes_of(name);
+        a.program.base.ptype = ptype;
+        a.program.base.license = bytes_of(DEFAULT_LICENSE);
+        let mut program = a.into_program();
+        match try_assign_local_ids(inout program) {
+            Result::Ok(u) => (),
+            Result::Err(e) => {
+                let BtfError::BtfBad(m) = e;
+                Fail::raise(AsmError::AsmObjectBtf(m));
+            },
+        }
+        program
+    }
+
+    fn into_program(sink self) -> Program {
+        self.program
+    }
+}
+
+fn try_assign_local_ids(inout program: Program) -> Result[Unit, BtfError] {
+    handle Fail[BtfError] in {
+        assign_local_ids(inout program);
+        Result::Ok[Unit, BtfError](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, BtfError](e),
+    }
+}
+
+fn copy_name(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_slice());
+    r#out
+}
+
+fn kernel_type(kind: MapKind) -> u64 {
+    widen_u64(map_kernel_type(kind))
+}

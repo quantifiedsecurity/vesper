@@ -1,0 +1,503 @@
+// Linear builders for acquired kernel references. A ring reservation or a
+// socket reference is a linear value: the compiler makes the code that holds
+// it end it with a terminal call, which emits the matching helper. `finish`
+// also runs the verifier over every path of the emitted program, `ref.leak`
+// included.
+
+use @vesper/ebpf::helpers::Helper;
+use @vesper/ebpf::insn::{Insn, JmpOp, Operand, Size, reg_is_writable};
+use @vesper/ebpf::prog::{MAP_WORD_KERNEL_TYPE, MAP_WORD_MAX_ENTRIES};
+use @vesper/ebpf::program::{MapKind, ProgramType, map_from_kernel_type};
+use @vesper/ebpf::text::{put, put_u64};
+use @vesper/ebpf::verify::{Verdict, default_policy, verify_with};
+use self::asm::{Asm, AsmError, Label, asm_error_display, asm_new};
+use self::program::{MapDef, Program};
+use self::text::bytes_of;
+
+const R0: u8 = 0;
+const R1: u8 = 1;
+const R2: u8 = 2;
+const R3: u8 = 3;
+const R4: u8 = 4;
+const R5: u8 = 5;
+const R10: u8 = 10;
+// The scratch stack range a socket tuple may occupy.
+const MAX_BPF_STACK: i64 = 512;
+const STACK_ALIGN: i64 = 4;
+const WORD_BYTES: u64 = 4;
+const BYTE_BITS: u32 = 8;
+// `bpf_sock_tuple` sizes in network byte order, without native padding.
+const IPV4_TUPLE_BYTES: u64 = 12;
+const IPV6_TUPLE_BYTES: u64 = 36;
+// `bpf_sk_lookup_tcp`'s "current network namespace".
+const CURRENT_NETNS: u64 = 18446744073709551615;
+const MAX_RECORD_BYTES: u64 = 2147483647;
+// No label.
+const NO_LABEL: u64 = 18446744073709551615;
+// The verifier's instruction index for a finding about no one instruction.
+const NO_INSN: u64 = 18446744073709551615;
+
+pub enum BuildError {
+    BuildAsm(AsmError),
+    BuildInvalid(ChunkSeq[u8]),
+    BuildUnreleased(u64),
+    BuildVerify {
+        insn: u64,
+        rule: ChunkSeq[u8],
+        message: ChunkSeq[u8],
+    },
+}
+
+// The kernel's ringbuf notification flags (0 lets the kernel decide).
+const BPF_RB_ADAPTIVE: i32 = 0;
+const BPF_RB_NO_WAKEUP: i32 = 1;
+const BPF_RB_FORCE_WAKEUP: i32 = 2;
+
+pub copy enum RingbufWakeup {
+    Adaptive,
+    NoWakeup,
+    ForceWakeup,
+}
+
+fn wakeup_flags(w: RingbufWakeup) -> i32 {
+    match w {
+        RingbufWakeup::Adaptive => BPF_RB_ADAPTIVE,
+        RingbufWakeup::NoWakeup => BPF_RB_NO_WAKEUP,
+        RingbufWakeup::ForceWakeup => BPF_RB_FORCE_WAKEUP,
+    }
+}
+
+pub struct SocketTuple {
+    bytes: ChunkSeq[u8],
+}
+
+fn tuple_of(in bytes: Slice[u8], n: u64) -> SocketTuple {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        r#out.push(bytes.try_get(i).unwrap_or(0));
+    }
+    SocketTuple { bytes: r#out }
+}
+
+// The first 12 bytes of `bytes` (zero past its end): source and destination
+// address and port.
+pub fn socket_tuple_ipv4(in bytes: Slice[u8]) -> SocketTuple {
+    tuple_of(in bytes, IPV4_TUPLE_BYTES)
+}
+
+pub fn socket_tuple_ipv6(in bytes: Slice[u8]) -> SocketTuple {
+    tuple_of(in bytes, IPV6_TUPLE_BYTES)
+}
+
+pub struct BpfBuilder {
+    asm: Asm,
+    // Handles not yet ended, counted over emitted branch arms.
+    outstanding: u64,
+}
+
+pub fn builder_new() -> BpfBuilder {
+    BpfBuilder { asm: asm_new(), outstanding: 0 }
+}
+
+// Adopt an assembled prefix; it is verified with the rest at `finish`.
+pub fn builder_from_asm(sink asm: Asm) -> BpfBuilder {
+    BpfBuilder { asm, outstanding: 0 }
+}
+
+// A non-null ring buffer reservation. End it with `submit`, `discard` or
+// `split`.
+pub linear struct BpfRingSlot {
+    pub ptr: u8,
+    pub bytes: u64,
+    // Where a failed reservation skips to, bound after the terminal call.
+    null_end: u64,
+}
+
+// A non-null `sk_lookup_tcp` reference. End it with `release` or `split`.
+pub linear struct BpfSocketRef {
+    pub ptr: u8,
+    null_end: u64,
+}
+
+// After the false arm of a split ring slot: `otherwise` starts the true arm.
+pub linear struct RingElse {
+    yes: Label,
+    join: Label,
+    ptr: u8,
+    bytes: u64,
+    null_end: u64,
+}
+
+pub linear struct SocketElse {
+    yes: Label,
+    join: Label,
+    ptr: u8,
+    null_end: u64,
+}
+
+// After both arms: `join` closes the branch.
+pub linear struct BranchJoin {
+    join: Label,
+    null_end: u64,
+}
+
+fn invalid(message: Str) -> BuildError {
+    BuildError::BuildInvalid(bytes_of(message))
+}
+
+impl BpfBuilder {
+    pub fn outstanding(in self) -> u64 {
+        self.outstanding
+    }
+
+    pub fn map(inout self.{asm}, in def: MapDef) -> Result[u64, BuildError] {
+        match try_map(inout self.asm, in def) {
+            Result::Ok(i) => Result::Ok[u64, BuildError](i),
+            Result::Err(e) => Result::Err[u64, BuildError](BuildError::BuildAsm(e)),
+        }
+    }
+
+    pub fn label(inout self.{asm.labels}) -> Label {
+        self.asm.label()
+    }
+
+    pub fn bind(inout self.{asm}, l: Label) -> Result[Unit, BuildError] {
+        match try_bind(inout self.asm, l) {
+            Result::Ok(u) => Result::Ok[Unit, BuildError](()),
+            Result::Err(e) => Result::Err[Unit, BuildError](BuildError::BuildAsm(e)),
+        }
+    }
+
+    pub fn emit(inout self.{asm.program.base.insns}, i: Insn) {
+        self.asm.insn(i);
+    }
+
+    // The null guard after an acquiring call: skip when `r0` is null, and
+    // keep the pointer in `ptr`. Returns the label of the skip.
+    fn acquire(inout self, ptr: u8) -> u64 {
+        let end = self.asm.label();
+        self.asm.jmp(JmpOp::Eq, R0, Operand::Imm(0), end);
+        if ptr != R0 {
+            self.asm.mov64(ptr, Operand::Reg(R0));
+        }
+        self.outstanding = self.outstanding +% 1;
+        end.id
+    }
+
+    // Emit a reservation and its null guard. `ptr` is a scratch register
+    // (r0..r9), overwritten on success.
+    pub fn reserve_ringbuf(
+        inout self,
+        map: u64,
+        bytes: u64,
+        ptr: u8,
+    ) -> Result[BpfRingSlot, BuildError] {
+        if !reg_is_writable(ptr) {
+            return Result::Err[BpfRingSlot, BuildError](invalid(
+                "r10 cannot hold an acquired reference"
+            ));
+        }
+        if map >= self.asm.map_count() {
+            return Result::Err[BpfRingSlot, BuildError](invalid("unknown ringbuf map"));
+        }
+        let kind = map_from_kernel_type(wrapping_u32(self.asm.map_word(map, MAP_WORD_KERNEL_TYPE)));
+        let ringbuf = match kind {
+            Option::Some(k) => match k {
+                MapKind::RingBuf => true,
+                _ => false,
+            },
+            Option::None => false,
+        };
+        if !ringbuf
+            || bytes == 0
+            || bytes > self.asm.map_word(map, MAP_WORD_MAX_ENTRIES) / 2
+            || bytes > MAX_RECORD_BYTES
+        {
+            return Result::Err[BpfRingSlot, BuildError](invalid(
+                "invalid ringbuf map or record size"
+            ));
+        }
+        self.asm.ld_map(R1, map);
+        self.asm.mov64(R2, Operand::Imm(wrapping_i32(wrapping_u32(bytes))));
+        self.asm.mov64(R3, Operand::Imm(0));
+        self.asm.call(Helper::RingbufReserve);
+        let null_end = self.acquire(ptr);
+        Result::Ok[BpfRingSlot, BuildError](BpfRingSlot { ptr, bytes, null_end })
+    }
+
+    // Look up TCP in the current network namespace. `ctx` must still hold the
+    // XDP context; the 4-byte-aligned scratch stack range at `offset` is
+    // overwritten with the tuple.
+    pub fn sk_lookup_tcp(
+        inout self,
+        ctx: u8,
+        in tuple: SocketTuple,
+        offset: i16,
+        ptr: u8,
+    ) -> Result[BpfSocketRef, BuildError] {
+        if !reg_is_writable(ptr) {
+            return Result::Err[BpfSocketRef, BuildError](invalid(
+                "r10 cannot hold an acquired reference"
+            ));
+        }
+        let len = tuple.bytes.len();
+        let start = widen_i64(offset);
+        let end = start +% wrapping_i64(len);
+        if start < 0 -% MAX_BPF_STACK || start % STACK_ALIGN != 0 || end > 0 {
+            return Result::Err[BpfSocketRef, BuildError](
+                invalid("socket tuple must fit an aligned scratch stack range"),
+            );
+        }
+        for i in 0..len / WORD_BYTES {
+            let mut word: u32 = 0;
+            for k in 0..WORD_BYTES {
+                let byte = widen_u32(tuple.bytes.try_get(i *% WORD_BYTES +% k).unwrap_or(0));
+                word = word | wrapping_shl_u32(byte, wrapping_u32(k) *% BYTE_BITS);
+            }
+            let at = wrapping_i16(wrapping_u16(wrapping_u64(
+                start +% wrapping_i64(i *% WORD_BYTES)
+            )));
+            self.asm.st(Size::W, R10, at, wrapping_i32(word));
+        }
+        self.asm.mov64(R1, Operand::Reg(ctx));
+        self.asm.mov64(R2, Operand::Reg(R10));
+        self.asm.add64(R2, Operand::Imm(wrapping_i32(wrapping_u32(wrapping_u64(start)))));
+        self.asm.mov64(R3, Operand::Imm(wrapping_i32(wrapping_u32(len))));
+        self.asm.ld_imm64(R4, CURRENT_NETNS);
+        self.asm.mov64(R5, Operand::Imm(0));
+        self.asm.call(Helper::SkLookupTcp);
+        let null_end = self.acquire(ptr);
+        Result::Ok[BpfSocketRef, BuildError](BpfSocketRef { ptr, null_end })
+    }
+
+    // A label the builder made and binds once.
+    fn bind_own(inout self.{asm}, id: u64) {
+        let label = Label { id };
+        match try_bind(inout self.asm, label) {
+            Result::Ok(u) => (),
+            Result::Err(e) => (),
+        }
+    }
+
+    fn bind_end(inout self.{asm}, null_end: u64) {
+        if null_end != NO_LABEL {
+            self.bind_own(null_end);
+        }
+    }
+
+    fn end_reference(inout self, ptr: u8, helper: i32, flags: Option[i32], null_end: u64) {
+        self.asm.mov64(R1, Operand::Reg(ptr));
+        match flags {
+            Option::Some(f) => self.asm.mov64(R2, Operand::Imm(f)),
+            Option::None => (),
+        }
+        self.asm.call(helper);
+        self.outstanding = self.outstanding -% 1;
+        self.bind_end(null_end);
+    }
+
+    // Resolve the program and verify it with `PT_REGS_SIZE` `pt_regs`.
+    pub fn finish(
+        sink self,
+        name: Str,
+        ptype: ProgramType,
+        pt_regs: i64,
+    ) -> Result[Program, BuildError] {
+        if self.outstanding != 0 {
+            return Result::Err[Program, BuildError](BuildError::BuildUnreleased(self.outstanding));
+        }
+        let asm = self.into_asm();
+        match try_finish(sink asm, name, ptype) {
+            Result::Err(e) => Result::Err[Program, BuildError](BuildError::BuildAsm(e)),
+            Result::Ok(program) => {
+                let verdict = verify_with(in program.base, pt_regs, default_policy());
+                if verdict.accepted {
+                    Result::Ok[Program, BuildError](program)
+                } else {
+                    Result::Err[Program, BuildError](rejection(sink verdict))
+                }
+            },
+        }
+    }
+
+    fn into_asm(sink self) -> Asm {
+        self.asm
+    }
+}
+
+pub fn rejection(sink v: Verdict) -> BuildError {
+    let mut rule: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    rule.extend(in v.rule.as_slice());
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in v.message.as_slice());
+    BuildError::BuildVerify { insn: v.insn, rule, message }
+}
+
+fn try_map(inout asm: Asm, in def: MapDef) -> Result[u64, AsmError] {
+    handle Fail[AsmError] in {
+        Result::Ok[u64, AsmError](asm.map(in def))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, AsmError](e),
+    }
+}
+
+fn try_bind(inout asm: Asm, l: Label) -> Result[Unit, AsmError] {
+    handle Fail[AsmError] in {
+        asm.bind(l);
+        Result::Ok[Unit, AsmError](())
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Unit, AsmError](e),
+    }
+}
+
+fn try_finish(sink asm: Asm, name: Str, ptype: ProgramType) -> Result[Program, AsmError] {
+    handle Fail[AsmError] in {
+        Result::Ok[Program, AsmError](asm.finish(name, ptype))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Program, AsmError](e),
+    }
+}
+
+impl BpfRingSlot {
+    // Write a scalar field of the record. On an error the slot is unchanged.
+    pub fn store(
+        in self,
+        inout b.{asm.program.base.insns}: BpfBuilder,
+        size: Size,
+        offset: i16,
+        value: Operand,
+    ) -> Result[Unit, BuildError] {
+        let width = size_bytes(size);
+        let at = widen_i64(offset);
+        if at < 0 || wrapping_u64(at) +% width > self.bytes || wrapping_u64(at) % width != 0 {
+            return Result::Err[Unit, BuildError](
+                invalid("ringbuf field is outside the record or misaligned"),
+            );
+        }
+        match value {
+            Operand::Imm(imm) => b.asm.st(size, self.ptr, offset, imm),
+            Operand::Reg(src) => b.asm.stx(size, self.ptr, offset, src),
+        }
+        Result::Ok[Unit, BuildError](())
+    }
+
+    pub fn submit(sink self, inout b: BpfBuilder, flags: RingbufWakeup) {
+        let BpfRingSlot { ptr, bytes, null_end } = self;
+        b.end_reference(ptr, Helper::RingbufSubmit, Option::Some(wakeup_flags(flags)), null_end);
+    }
+
+    pub fn discard(sink self, inout b: BpfBuilder, flags: RingbufWakeup) {
+        let BpfRingSlot { ptr, bytes, null_end } = self;
+        b.end_reference(ptr, Helper::RingbufDiscard, Option::Some(wakeup_flags(flags)), null_end);
+    }
+
+    // Branch on `dst op src`: the returned slot belongs to the false arm,
+    // which ends it before `otherwise` starts the true arm.
+    pub fn split(
+        sink self,
+        inout b.{asm}: BpfBuilder,
+        op: JmpOp,
+        dst: u8,
+        src: Operand,
+    ) -> (BpfRingSlot, RingElse) {
+        let BpfRingSlot { ptr, bytes, null_end } = self;
+        let yes = b.asm.label();
+        let join = b.asm.label();
+        b.asm.jmp(op, dst, src, yes);
+        (
+            BpfRingSlot { ptr, bytes, null_end: NO_LABEL },
+            RingElse { yes, join, ptr, bytes, null_end },
+        )
+    }
+}
+
+impl RingElse {
+    pub fn otherwise(sink self, inout b: BpfBuilder) -> (BpfRingSlot, BranchJoin) {
+        let RingElse { yes, join, ptr, bytes, null_end } = self;
+        b.asm.ja(join);
+        b.bind_own(yes.id);
+        b.outstanding = b.outstanding +% 1;
+        (BpfRingSlot { ptr, bytes, null_end: NO_LABEL }, BranchJoin { join, null_end })
+    }
+}
+
+impl BpfSocketRef {
+    pub fn release(sink self, inout b: BpfBuilder) {
+        let BpfSocketRef { ptr, null_end } = self;
+        b.end_reference(ptr, Helper::SkRelease, Option::None, null_end);
+    }
+
+    pub fn split(
+        sink self,
+        inout b.{asm}: BpfBuilder,
+        op: JmpOp,
+        dst: u8,
+        src: Operand,
+    ) -> (BpfSocketRef, SocketElse) {
+        let BpfSocketRef { ptr, null_end } = self;
+        let yes = b.asm.label();
+        let join = b.asm.label();
+        b.asm.jmp(op, dst, src, yes);
+        (BpfSocketRef { ptr, null_end: NO_LABEL }, SocketElse { yes, join, ptr, null_end })
+    }
+}
+
+impl SocketElse {
+    pub fn otherwise(sink self, inout b: BpfBuilder) -> (BpfSocketRef, BranchJoin) {
+        let SocketElse { yes, join, ptr, null_end } = self;
+        b.asm.ja(join);
+        b.bind_own(yes.id);
+        b.outstanding = b.outstanding +% 1;
+        (BpfSocketRef { ptr, null_end: NO_LABEL }, BranchJoin { join, null_end })
+    }
+}
+
+impl BranchJoin {
+    pub fn join(sink self, inout b.{asm}: BpfBuilder) {
+        let BranchJoin { join, null_end } = self;
+        b.bind_own(join.id);
+        b.bind_end(null_end);
+    }
+}
+
+fn size_bytes(s: Size) -> u64 {
+    match s {
+        Size::B => 1,
+        Size::H => 2,
+        Size::W => 4,
+        Size::DW => 8,
+    }
+}
+
+pub fn build_error_display(in e: BuildError) -> ChunkSeq[u8] {
+    match e {
+        BuildError::BuildAsm(a) => asm_error_display(in a),
+        BuildError::BuildInvalid(m) => {
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            r#out.extend(in m.as_slice());
+            r#out
+        },
+        BuildError::BuildUnreleased(n) => {
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_u64(inout r#out, n);
+            put(inout r#out, " unreleased builder handles (0 dropped)");
+            r#out
+        },
+        BuildError::BuildVerify { insn, rule, message } => {
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if insn != NO_INSN {
+                put(inout r#out, "insn ");
+                put_u64(inout r#out, insn);
+                put(inout r#out, ": ");
+            }
+            put(inout r#out, "[");
+            r#out.extend(in rule.as_slice());
+            put(inout r#out, "] ");
+            r#out.extend(in message.as_slice());
+            r#out
+        },
+    }
+}

@@ -1,22 +1,39 @@
-// `kernel::prepare` of vesper_ebpf (#2833): what a loader does before
-// `BPF_PROG_LOAD`, against the running kernel's BTF
+// What a loader does before `BPF_PROG_LOAD`, against the running kernel's BTF
 // (/sys/kernel/btf/vmlinux). Each CO-RE relocation's target value comes
 // from @vesper/ebpf's matcher (module core.ves) and is patched into its
 // instruction; then each kfunc call's immediate becomes the BTF id of the
 // `FUNC` it names.
 //
 // A relocation whose root type has no candidate in vmlinux is resolved
-// against the kernel modules' split BTF (`host_modules`), as the Rust loader
-// does.
+// against the kernel modules' split BTF (`host_modules`).
 
 use @vesper-std/fs::{IoError, error_text, read_path};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start, list_dir_path};
-use @vesper/ebpf-check::btf::{BtfTable, btf_error, btf_table, btf_table_split, core_relocations};
-use @vesper/ebpf-check::prog::{Prog, word};
-use @vesper/ebpf-check::text::{byte_at, put, put_bytes, put_u64};
-use @vesper/ebpf::btf::{BtfKind, name_span, parse_btf};
+use @vesper/ebpf-check::btf::core_relocations;
+use @vesper/ebpf::btf::{BtfKind, PARSE_FAILED, name_span, parse_btf};
 use @vesper/ebpf::core::{
+    CORE_ACCESS,
+    CORE_BITFIELD,
+    CORE_EMPTY_ACCESS,
+    CORE_ENUMERATOR,
+    CORE_MEMBER,
+    CORE_NEEDS_LOCAL_ID,
+    CORE_NOT_ENUM,
+    CORE_NO_MATCH,
+    CORE_OK,
     CoreReloc,
+    NO_LOCAL_ID,
+    PATCH_BAD_INSN,
+    PATCH_IMM,
+    PATCH_NEXT_IMM,
+    PATCH_OFFSET,
+    PATCH_OK,
+    PATCH_PAST_END,
+    PATCH_VALUE,
+    RESULT_STATUS,
+    VALUES_CODE,
+    VALUES_DETAIL,
+    VALUES_FAILED,
     combine,
     filter_candidates,
     local_value,
@@ -26,6 +43,9 @@ use @vesper/ebpf::core::{
     values_over,
 };
 use @vesper/ebpf::insn::{BpfClass, PseudoCall, RawInsn};
+use @vesper/ebpf::prog::{KF_WORD_NAME_END, KF_WORD_NAME_START, KF_WORD_SLOT, Prog, word};
+use @vesper/ebpf::table::{BtfTable, btf_error, btf_table, btf_table_split};
+use @vesper/ebpf::text::{byte_at, put, put_bytes, put_u64};
 
 // What `prepare` did.
 pub const PREPARED: u64 = 0;
@@ -64,37 +84,9 @@ const RELO_SLOT: u64 = 0;
 const RELO_KIND: u64 = 1;
 const RELO_ACCESS_LEN: u64 = 2;
 const RELO_ACCESS: u64 = 3;
-// core.ves's `local_id` for a relocation without one.
-const NO_LOCAL_ID: u64 = 18446744073709551615;
 
-// core.ves result codes (`port::result`).
-const CORE_OK: u64 = 0;
-const CORE_EMPTY_ACCESS: u64 = 1;
-const CORE_MEMBER: u64 = 2;
-const CORE_ACCESS: u64 = 3;
-const CORE_BITFIELD: u64 = 4;
-const CORE_NOT_ENUM: u64 = 5;
-const CORE_ENUMERATOR: u64 = 6;
-const CORE_NEEDS_LOCAL_ID: u64 = 7;
-const CORE_NO_MATCH: u64 = 8;
-// `values_over` and `patch_insn` result words: the status first, then
-// (failed values) the core.ves code and its detail, or (patch) the new
-// immediate or offset and the next slot's immediate, the detail or the
-// value found.
-const RESULT_STATUS: u64 = 0;
-const VALUES_CODE: u64 = 1;
-const VALUES_DETAIL: u64 = 2;
-const PATCH_VALUE: u64 = 1;
-const PATCH_NEXT_IMM: u64 = 2;
-// `parse_btf`'s first word: 1 when it refused the blob.
+// `parse_btf`'s first word: `PARSE_FAILED` when it refused the blob.
 const PARSE_STATUS: u64 = 0;
-const PARSE_FAILED: u64 = 1;
-const VALUES_FAILED: u64 = 1;
-const PATCH_OK: u64 = 0;
-const PATCH_BAD_INSN: u64 = 1;
-const PATCH_PAST_END: u64 = 1;
-const PATCH_IMM: u64 = 2;
-const PATCH_OFFSET: u64 = 3;
 
 const CALL: u8 = 133;
 const CLASS_MASK: u8 = 7;
@@ -664,8 +656,10 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
 // first `FUNC` of that name in vmlinux.
 fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p: Prepared) {
     for k in 0..prog.kfunc_count() {
-        let slot = prog.kfunc_word(k, 0);
-        let name = prog.pool[prog.kfunc_word(k, 1)..prog.kfunc_word(k, 2)];
+        let slot = prog.kfunc_word(k, KF_WORD_SLOT);
+        let name = prog.pool[
+            prog.kfunc_word(k, KF_WORD_NAME_START)..prog.kfunc_word(k, KF_WORD_NAME_END)
+        ];
         let ids = named(in t, in name, 1);
         let mut found = false;
         let mut id: u64 = 0;

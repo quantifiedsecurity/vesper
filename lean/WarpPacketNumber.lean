@@ -4,10 +4,10 @@
 Model identifier: `vesper.warp.packet-number.a3-model/1`.
 
 This file models `decode_quic_packet_number_rfc9000` from
-`crates/vesper-warp/src/packet_number.rs` over unbounded `Nat`. It is **not** a
+`tools/warp-oracles/vesper-warp/src/packet_number.rs` over unbounded `Nat`. It is **not** a
 proof about the Rust code, its `u64` arithmetic, header-protection removal or
 anything else in the QUIC stack; the Rust crate checks agreement with this
-model on concrete inputs only (`crates/vesper-warp/tests/lean_model.rs`).
+model on concrete inputs only (`tools/warp-oracles/vesper-warp/tests/lean_model.rs`).
 
 The branch structure is RFC 9000 Appendix A.3, with the two signed
 comparisons rewritten so that no natural-number subtraction can truncate:

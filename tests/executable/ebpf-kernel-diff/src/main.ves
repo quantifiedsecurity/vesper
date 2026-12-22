@@ -1,0 +1,94 @@
+// @vesper/ebpf and @vesper/ebpf-host beside the running Linux kernel.
+//
+// On every host: the verifier rejects each program of the rule corpus by the recorded rule, or
+// accepts it. Where `bpf()` is available: the kernel does with each corpus program what the data
+// says, loads every random program the verifier accepts, and `BPF_PROG_TEST_RUN` returns what the
+// interpreter returns. Elsewhere the run prints that the kernel comparison is skipped.
+//
+// The exit status is zero when everything holds, else the sum of the failed checks' bits.
+
+use @vesper/ebpf-host::asm::AsmError;
+use @vesper/ebpf-load::{FAULT_NONE, pin_to_cpu, probe};
+use @vesper/ebpf-test-support::{KERNEL_KPROBE, KERNEL_SCHED_CLS, KERNEL_TRACEPOINT, setting};
+use @vesper/ebpf::program::ProgramType;
+use @vesper/ebpf::text::{put, put_i64};
+use self::corpus::check_corpus;
+use self::random::{compare_type, compare_xdp};
+use self::report::say;
+
+pub const BIT_DATA: u64 = 1;
+pub const BIT_VERDICT: u64 = 2;
+// The kernel does not load a program the verifier accepts.
+pub const BIT_REJECTED: u64 = 4;
+pub const BIT_DIVERGED: u64 = 8;
+// The kernel does not do with a corpus program what the data says.
+pub const BIT_CORPUS_KERNEL: u64 = 16;
+pub const BIT_REACH: u64 = 32;
+
+// No least number of accepted programs.
+const NO_FLOOR: u64 = 0;
+// Per-CPU state needs the test runs on one CPU.
+const TEST_CPU: u64 = 0;
+
+fn value(name: Str) -> u64 {
+    setting(in include_str("data/kernel-diff.golden").as_bytes(), name)
+}
+
+fn compare_random() -> u64 eff [Fail[AsmError], Ffi[EbpfSys], Ffi[StdFs]] {
+    let programs = value("typed-programs");
+    compare_xdp(value("xdp-programs"), value("xdp-both-floor"))
+        | compare_type(
+            ProgramType::SchedCls,
+            "random tc",
+            KERNEL_SCHED_CLS,
+            programs,
+            value("tc-both-floor"),
+        )
+        | compare_type(
+            ProgramType::Tracepoint,
+            "random tracepoint",
+            KERNEL_TRACEPOINT,
+            programs,
+            NO_FLOOR,
+        )
+        | compare_type(ProgramType::Kprobe, "random kprobe", KERNEL_KPROBE, programs, NO_FLOOR)
+}
+
+// Whether the host lets this process use `bpf()`; prints why not.
+fn kernel_available() -> bool eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let fault = probe();
+    if fault.kind == FAULT_NONE {
+        return true;
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout line, "ebpf kernel comparison SKIPPED: bpf() is not available here (errno ");
+    put_i64(inout line, fault.errno);
+    put(inout line, "); only the corpus verdicts are checked");
+    say(in line.as_slice());
+    false
+}
+
+pub fn main() -> u64 {
+    let mut failed: u64 = 0;
+    if value("xdp-programs") == 0 || value("typed-programs") == 0 {
+        failed = BIT_DATA;
+    }
+    let available = kernel_available();
+    if available {
+        match pin_to_cpu(TEST_CPU) {
+            Result::Ok(pinned) => (),
+            Result::Err(fault) => failed = failed | BIT_DATA,
+        }
+    }
+    failed = failed | check_corpus(available, value("corpus-runs-floor"));
+    if available {
+        let random = handle Fail[AsmError] in {
+            compare_random()
+        } with {
+            return v => v,
+            raise(e, _) => BIT_DATA,
+        };
+        failed = failed | random;
+    }
+    failed
+}

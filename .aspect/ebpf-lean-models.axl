@@ -1,0 +1,199 @@
+"""Check the Lean model of the eBPF SYN filter and packet-bounds tracking.
+
+lean/EbpfFirewall.lean models the decision of the XDP SYN flood mitigator and
+the verifier's packet-bounds tracking. This task audits the source as text,
+compiles it (which kernel-checks every proof), audits the `#print axioms`
+report, and compares the Lean file's packet rows, `#eval` results, bounds
+programs and verdicts with tests/goldens/ebpf-host/data/mitigator-model.txt.
+The golden test there runs the same rows through the mitigator program in the
+interpreter and the same programs through the verifier.
+
+The theorems are about the model, not the Vesper code. Lean comes from
+`VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_MODEL = "EbpfFirewall"
+_DATA = "tests/goldens/ebpf-host/data/mitigator-model.txt"
+_AUDITED_THEOREMS = 10
+_AXIOM_PRINT = "\n#print axioms "
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit"]
+_ITEMS = [
+    "theorem syn_mitigator_never_drops_ack_packets",
+    "theorem reads_within_checked_bounds",
+    "theorem drop_iff_spec",
+]
+
+# The byte offsets the model reads: those of `eth_ipv4_tcp` in the wire
+# layout, and the TCP-relative ones of the fields past the IPv4 header.
+_OFFSETS = {
+    "offEtherType": 12,
+    "offProto": 23,
+    "offVerIhl": 14,
+    "offSrc": 26,
+    "offDstPort": 36,
+    "offFlags": 46,
+    "tcpDstPort": 2,
+    "tcpFlags": 12,
+}
+_FIXTURE_DEF = "def fixture"
+_PROGRAMS_DEF = "def boundsPrograms"
+_VERDICTS = "example : boundsPrograms.map (verify init) = ["
+_FIXTURE_LINE = "\"fixture: ["
+_BOUNDS_LINE = "\"bounds: ["
+_REPORT_END = "]\""
+
+def _audit(path: str, source: str) -> list:
+    errors = []
+    for word in _FORBIDDEN:
+        if word in source:
+            errors.append("%s uses %s" % (path, word))
+    for line in source.splitlines():
+        if line.lstrip().startswith("axiom "):
+            errors.append("%s declares an axiom" % path)
+    printed = len(source.split(_AXIOM_PRINT)) - 1
+    if printed != _AUDITED_THEOREMS:
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, printed, _AUDITED_THEOREMS))
+    for item in _ITEMS:
+        if item not in source:
+            errors.append("%s: missing %s" % (path, item))
+    for name, offset in _OFFSETS.items():
+        if "def %s : Nat := %d\n" % (name, offset) not in source:
+            errors.append("%s: %s is not %d" % (path, name, offset))
+    return errors
+
+# The text between the first `[` at or after `marker` and the next `]`.
+def _bracketed(source: str, marker: str) -> str:
+    _, found, rest = source.partition(marker)
+    if not found:
+        fail("Missing " + marker)
+    _, _, rest = rest.partition("[")
+    inner, _, _ = rest.partition("]")
+    return inner
+
+def _number(text: str) -> int:
+    text = text.strip()
+    return int(text, 16) if text.startswith("0x") else int(text)
+
+# The fixture rows as the data file writes them: `a,b,c,d,e;...`.
+def _fixture_rows(source: str) -> str:
+    rows = []
+    for piece in _bracketed(source, _FIXTURE_DEF + " ").split("("):
+        row, found, _ = piece.partition(")")
+        if found:
+            rows.append(",".join([str(_number(field)) for field in row.split(",")]))
+    return ";".join(rows)
+
+# The bounds programs as the data file writes them, one per line.
+def _bounds_programs(source: str) -> list:
+    _, found, rest = source.partition(_PROGRAMS_DEF)
+    if not found:
+        fail("Missing " + _PROGRAMS_DEF)
+    body, _, _ = rest.partition("\n\n")
+    programs = []
+    for line in body.splitlines():
+        _, found, tail = line.partition("[.")
+        if found:
+            inner, _, _ = tail.partition("]")
+            programs.append(";".join([piece.strip().lstrip(".") for piece in inner.split(", ")]))
+    return programs
+
+def _verdicts(source: str) -> list:
+    return _bracketed(source, _VERDICTS[:-1]).split(", ")
+
+# The data file's `fixture`, `codes` and `bounds` lines.
+def _data(text: str):
+    fixture = ""
+    codes = ""
+    bounds = []
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "fixture":
+            fixture = value
+        elif key == "codes":
+            codes = value
+        elif key == "bounds":
+            verdict, _, program = value.partition(" ")
+            bounds.append(struct(accepted = verdict == "1", program = program))
+    return struct(fixture = fixture, codes = codes, bounds = bounds)
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _check_report(ctx: TaskContext, stdout: str, data) -> None:
+    audited = 0
+    codes = None
+    verdicts = None
+    for line in stdout.splitlines():
+        if line.startswith(_FIXTURE_LINE) and line.endswith(_REPORT_END):
+            codes = line[len(_FIXTURE_LINE):-len(_REPORT_END)].replace(" ", "")
+            continue
+        if line.startswith(_BOUNDS_LINE) and line.endswith(_REPORT_END):
+            verdicts = line[len(_BOUNDS_LINE):-len(_REPORT_END)].split(", ")
+            continue
+        if line.endswith(_NO_AXIOMS):
+            audited += 1
+            continue
+        _, found, rest = line.partition(_AXIOM_LIST)
+        if not found or not rest.endswith("]"):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        for axiom in rest[:-1].split(", "):
+            if axiom not in _STANDARD_AXIOMS:
+                ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited += 1
+    if audited != _AUDITED_THEOREMS:
+        ctx.std.process.exit(1, "%s: %d axiom report lines, expected %d" % (_MODEL, audited, _AUDITED_THEOREMS))
+    if codes != data.codes:
+        ctx.std.process.exit(1, "The model's fixture codes %s differ from %s" % (codes, _DATA))
+    if verdicts != ["true" if case.accepted else "false" for case in data.bounds]:
+        ctx.std.process.exit(1, "The model's bounds verdicts differ from " + _DATA)
+
+def _check_ebpf_lean_models(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    path = lean_dir + "/" + _MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(path)
+    data = _data(ctx.std.fs.read_to_string(root + "/" + _DATA))
+    errors = _audit(path, source)
+    if _fixture_rows(source) != data.fixture:
+        errors.append("The fixture rows of %s differ from %s" % (path, _DATA))
+    if _bounds_programs(source) != [case.program for case in data.bounds]:
+        errors.append("The bounds programs of %s differ from %s" % (path, _DATA))
+    if _verdicts(source) != ["true" if case.accepted else "false" for case in data.bounds]:
+        errors.append("The proved verdicts of %s differ from %s" % (path, _DATA))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-ebpf-lean-")
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL + ".olean", _MODEL + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model failed\n%s%s" % (result.stdout, result.stderr))
+    _check_report(ctx, result.stdout, data)
+    ctx.std.io.stdout.write("eBPF Lean model: %d fixture packets and %d bounds programs agree\n" % (len(data.codes.split(",")), len(data.bounds)))
+    return 0
+
+check_ebpf_lean_models = task(
+    kind = "check-ebpf-lean-models",
+    group = ["ci"],
+    summary = "Audit, kernel-check and compare the Lean model of the eBPF filter and verifier bounds",
+    implementation = _check_ebpf_lean_models,
+)

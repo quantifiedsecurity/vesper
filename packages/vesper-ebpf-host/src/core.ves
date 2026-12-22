@@ -1,0 +1,772 @@
+// CO-RE on the program side: an arena of local type descriptions, the
+// relocation specs over them, and applying a spec to a target kernel's
+// BTF. The matching itself is `@vesper/ebpf::core`, which reads a local
+// type as a preorder word tree with its names in a text pool.
+
+use @vesper/ebpf::core::{
+    CORE_ACCESS,
+    CORE_BITFIELD,
+    CORE_EMPTY_ACCESS,
+    CORE_ENUMERATOR,
+    CORE_MEMBER,
+    CORE_NEEDS_LOCAL_ID,
+    CORE_NOT_ENUM,
+    CORE_NO_MATCH,
+    CORE_OK,
+    CoreReloc,
+    LOCAL_NAME_LEN,
+    LOCAL_NODE_NAME,
+    LOCAL_TAG_ARRAY,
+    LOCAL_TAG_ENUM,
+    LOCAL_TAG_INT,
+    LOCAL_TAG_PTR,
+    LOCAL_TAG_STRUCT,
+    LOCAL_TAG_VOID,
+    PATCH_BAD_INSN,
+    PATCH_IMM,
+    PATCH_NEXT_IMM,
+    PATCH_OFFSET,
+    PATCH_OK,
+    PATCH_PAST_END,
+    PATCH_VALUE,
+    RESULT_STATUS,
+    VALUES_CODE,
+    VALUES_DETAIL,
+    VALUES_FOUND,
+    access_string,
+    combine,
+    essential_name_len,
+    filter_candidates,
+    local_type_size,
+    local_value,
+    parse_array_index,
+    patch_insn,
+    values_over,
+};
+use @vesper/ebpf::insn::{BpfClass, RawInsn};
+use @vesper/ebpf::text::{put, put_bytes, put_u64};
+use self::reader::Btf;
+use self::text::{at, bytes_of, same_bytes, text_u64, text_with};
+
+// An arena node: tag, name start, name end, size, flag (signed for an
+// integer, union for an aggregate), length (array) or member count, the
+// pointee, element or first item, and the last item.
+const NODE_WORDS: u64 = 8;
+const N_TAG: u64 = 0;
+const N_NAME_START: u64 = 1;
+const N_NAME_END: u64 = 2;
+const N_SIZE: u64 = 3;
+const N_FLAG: u64 = 4;
+const N_COUNT: u64 = 5;
+const N_FIRST: u64 = 6;
+const N_LAST: u64 = 7;
+
+// A member or enumerator: name start, name end, member type or value,
+// byte offset, whether it is a bitfield, bit offset, bit width, next item.
+const ITEM_WORDS: u64 = 8;
+const I_NAME_START: u64 = 0;
+const I_NAME_END: u64 = 1;
+const I_TYPE: u64 = 2;
+const I_OFFSET: u64 = 3;
+const I_BITFIELD: u64 = 4;
+const I_BIT_OFFSET: u64 = 5;
+const I_BITS: u64 = 6;
+const I_NEXT: u64 = 7;
+
+const NO_ITEM: u64 = 18446744073709551615;
+pub use @vesper/ebpf::core::{NO_LOCAL_ID};
+// `parse_array_index`'s two failures.
+const INDEX_BAD: u64 = 18446744073709551615;
+const INDEX_OUT_OF_RANGE: u64 = 18446744073709551614;
+const PATH_SEPARATOR: u8 = 46;
+const BYTE_BITS: u64 = 8;
+
+pub copy struct TypeId {
+    pub node: u64,
+}
+
+pub struct LocalTypes {
+    nodes: ChunkSeq[u64],
+    items: ChunkSeq[u64],
+    pool: ChunkSeq[u8],
+}
+
+pub enum CoreError {
+    CoreUnknownMember(ChunkSeq[u8]),
+    CoreBadAccess(ChunkSeq[u8]),
+    CoreNoMatch(ChunkSeq[u8]),
+    CoreAmbiguous(ChunkSeq[u8]),
+    CoreBitfield(ChunkSeq[u8]),
+    CoreBadInstruction {
+        slot: u64,
+        detail: ChunkSeq[u8],
+    },
+    CoreLocalMismatch {
+        slot: u64,
+        found: u64,
+        expected: u64,
+    },
+}
+
+// What a relocation computes, relative to a local root type: the kind, the
+// root as the port's word tree and text pool, and the access path (for
+// field kinds the root index, then member or element indexes; `[0]` for
+// type kinds; the enumerator index for enumerator kinds).
+pub struct CoreSpec {
+    pub kind: u64,
+    pub words: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+    pub access: ChunkSeq[u64],
+}
+
+pub fn core_error_display(in e: CoreError) -> ChunkSeq[u8] {
+    match e {
+        CoreError::CoreUnknownMember(m) =>
+            text_with("CO-RE: unknown local member ", in m.as_slice()),
+        CoreError::CoreBadAccess(m) => text_with("CO-RE: bad access: ", in m.as_slice()),
+        CoreError::CoreNoMatch(m) => text_with("CO-RE: no target type matches ", in m.as_slice()),
+        CoreError::CoreAmbiguous(m) =>
+            text_with("CO-RE: candidates disagree for ", in m.as_slice()),
+        CoreError::CoreBitfield(m) => {
+            let mut t = text_with("CO-RE: bitfield ", in m.as_slice());
+            put(inout t, " cannot be loaded");
+            t
+        },
+        CoreError::CoreBadInstruction { slot, detail } => {
+            let mut t = text_u64("CO-RE: instruction ", slot, ": ");
+            put_bytes(inout t, in detail.as_slice());
+            t
+        },
+        CoreError::CoreLocalMismatch { slot, found, expected } => {
+            let mut t = text_u64("CO-RE: instruction ", slot, " holds ");
+            put_u64(inout t, found);
+            put(inout t, ", the local value is ");
+            put_u64(inout t, expected);
+            t
+        },
+    }
+}
+
+pub fn kind_name(kind: u64) -> Str {
+    if kind == CoreReloc::FieldByteOffset {
+        "FieldByteOffset"
+    } else if kind == CoreReloc::FieldByteSize {
+        "FieldByteSize"
+    } else if kind == CoreReloc::FieldExists {
+        "FieldExists"
+    } else if kind == CoreReloc::FieldSigned {
+        "FieldSigned"
+    } else if kind == CoreReloc::FieldLshiftU64 {
+        "FieldLshiftU64"
+    } else if kind == CoreReloc::FieldRshiftU64 {
+        "FieldRshiftU64"
+    } else if kind == CoreReloc::TypeIdLocal {
+        "TypeIdLocal"
+    } else if kind == CoreReloc::TypeIdTarget {
+        "TypeIdTarget"
+    } else if kind == CoreReloc::TypeExists {
+        "TypeExists"
+    } else if kind == CoreReloc::TypeSize {
+        "TypeSize"
+    } else if kind == CoreReloc::EnumvalExists {
+        "EnumvalExists"
+    } else if kind == CoreReloc::EnumvalValue {
+        "EnumvalValue"
+    } else {
+        "TypeMatches"
+    }
+}
+
+pub fn kind_is_field(kind: u64) -> bool {
+    kind <= CoreReloc::FieldRshiftU64
+}
+
+pub fn kind_is_type(kind: u64) -> bool {
+    kind == CoreReloc::TypeIdLocal
+        || kind == CoreReloc::TypeIdTarget
+        || kind == CoreReloc::TypeExists
+        || kind == CoreReloc::TypeSize
+        || kind == CoreReloc::TypeMatches
+}
+
+pub fn kind_is_enumval(kind: u64) -> bool {
+    kind == CoreReloc::EnumvalExists || kind == CoreReloc::EnumvalValue
+}
+
+pub fn kind_needs_local_id(kind: u64) -> bool {
+    kind == CoreReloc::TypeIdLocal || kind == CoreReloc::TypeIdTarget
+}
+
+pub fn local_types() -> LocalTypes {
+    LocalTypes {
+        nodes: ChunkSeq::new[u64](),
+        items: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u8](),
+    }
+}
+
+impl LocalTypes {
+    fn node(
+        inout self.{nodes, pool},
+        tag: u64,
+        name: Str,
+        size: u64,
+        flag: u64,
+        count: u64,
+        first: u64,
+    ) -> TypeId {
+        let id = self.nodes.len() / NODE_WORDS;
+        let start = self.pool.len();
+        self.pool.extend(in name.as_bytes());
+        self.nodes.push(tag);
+        self.nodes.push(start);
+        self.nodes.push(self.pool.len());
+        self.nodes.push(size);
+        self.nodes.push(flag);
+        self.nodes.push(count);
+        self.nodes.push(first);
+        self.nodes.push(NO_ITEM);
+        TypeId { node: id }
+    }
+
+    fn word(in self, t: TypeId, k: u64) -> u64 {
+        at(in self.nodes, t.node *% NODE_WORDS +% k)
+    }
+
+    fn set_word(inout self.{nodes}, t: TypeId, k: u64, v: u64) {
+        self.nodes.try_set(t.node *% NODE_WORDS +% k, v);
+    }
+
+    fn item(in self, i: u64, k: u64) -> u64 {
+        at(in self.items, i *% ITEM_WORDS +% k)
+    }
+
+    pub fn void_type(inout self.{nodes, pool}) -> TypeId {
+        self.node(LOCAL_TAG_VOID, "", 0, 0, 0, NO_ITEM)
+    }
+
+    pub fn int(inout self.{nodes, pool}, name: Str, size: u64, signed: bool) -> TypeId {
+        let flag: u64 = if signed { 1 } else { 0 };
+        self.node(LOCAL_TAG_INT, name, size, flag, 0, NO_ITEM)
+    }
+
+    pub fn ptr(inout self.{nodes, pool}, to: TypeId) -> TypeId {
+        self.node(LOCAL_TAG_PTR, "", 0, 0, 0, to.node)
+    }
+
+    pub fn array(inout self.{nodes, pool}, elem: TypeId, len: u64) -> TypeId {
+        self.node(LOCAL_TAG_ARRAY, "", 0, 0, len, elem.node)
+    }
+
+    pub fn structure(inout self.{nodes, pool}, name: Str, size: u64) -> TypeId {
+        self.node(LOCAL_TAG_STRUCT, name, size, 0, 0, NO_ITEM)
+    }
+
+    pub fn union_type(inout self.{nodes, pool}, name: Str, size: u64) -> TypeId {
+        self.node(LOCAL_TAG_STRUCT, name, size, 1, 0, NO_ITEM)
+    }
+
+    pub fn enumeration(inout self.{nodes, pool}, name: Str, size: u64) -> TypeId {
+        self.node(LOCAL_TAG_ENUM, name, size, 0, 0, NO_ITEM)
+    }
+
+    fn add_item(
+        inout self,
+        owner: TypeId,
+        name: Str,
+        ty: u64,
+        offset: u64,
+        bit_offset: u64,
+        bits: u64,
+    ) {
+        let id = self.items.len() / ITEM_WORDS;
+        let start = self.pool.len();
+        self.pool.extend(in name.as_bytes());
+        self.items.push(start);
+        self.items.push(self.pool.len());
+        self.items.push(ty);
+        self.items.push(offset);
+        let bitfield: u64 = if bits != 0 { 1 } else { 0 };
+        self.items.push(bitfield);
+        let stored: u64 = if bits != 0 { bit_offset } else { 0 };
+        self.items.push(stored);
+        self.items.push(bits);
+        self.items.push(NO_ITEM);
+        let last = self.word(owner, N_LAST);
+        if last == NO_ITEM {
+            self.set_word(owner, N_FIRST, id);
+        } else {
+            self.items.try_set(last *% ITEM_WORDS +% I_NEXT, id);
+        }
+        self.set_word(owner, N_LAST, id);
+        let n = self.word(owner, N_COUNT);
+        self.set_word(owner, N_COUNT, n +% 1);
+    }
+
+    // A struct or union member at byte offset `offset`.
+    pub fn member(inout self, owner: TypeId, name: Str, ty: TypeId, offset: u64) {
+        self.add_item(owner, name, ty.node, offset, 0, 0);
+    }
+
+    // A member at bit offset `bit_offset`, `bits` wide; width 0 is an
+    // ordinary member there.
+    pub fn bit_member(
+        inout self,
+        owner: TypeId,
+        name: Str,
+        ty: TypeId,
+        bit_offset: u64,
+        bits: u64,
+    ) {
+        self.add_item(owner, name, ty.node, bit_offset / BYTE_BITS, bit_offset, bits);
+    }
+
+    pub fn enumerator(inout self, owner: TypeId, name: Str, value: i64) {
+        self.add_item(owner, name, wrapping_u64(value), 0, 0, 0);
+    }
+
+    // The byte size a CO-RE access steps by.
+    pub fn size(in self, t: TypeId) -> u64 {
+        let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut cur = t;
+        loop {
+            if self.word(cur, N_TAG) != LOCAL_TAG_ARRAY {
+                break;
+            }
+            lens.push(self.word(cur, N_COUNT));
+            cur = TypeId { node: self.word(cur, N_FIRST) };
+        }
+        let tag = self.word(cur, N_TAG);
+        local_type_size(tag, self.word(cur, N_SIZE), in lens.as_slice())
+    }
+
+    fn push_name(
+        in self,
+        start: u64,
+        end: u64,
+        inout words: ChunkSeq[u64],
+        inout text: ChunkSeq[u8],
+    ) {
+        words.push(text.len());
+        words.push(end -% start);
+        for k in start..end {
+            text.push(self.pool.try_get(k).unwrap_or(0));
+        }
+    }
+
+    // The port's preorder word tree of `t`.
+    pub fn encode(in self, t: TypeId, inout words: ChunkSeq[u64], inout text: ChunkSeq[u8]) {
+        let tag = self.word(t, N_TAG);
+        let count = self.word(t, N_COUNT);
+        words.push(tag);
+        if tag == LOCAL_TAG_INT || tag == LOCAL_TAG_STRUCT || tag == LOCAL_TAG_ENUM {
+            self.push_name(
+                self.word(t, N_NAME_START),
+                self.word(t, N_NAME_END),
+                inout words,
+                inout text,
+            );
+        } else {
+            words.push(0);
+            words.push(0);
+        }
+        words.push(self.word(t, N_SIZE));
+        words.push(self.word(t, N_FLAG));
+        words.push(count);
+        if tag == LOCAL_TAG_PTR || tag == LOCAL_TAG_ARRAY {
+            self.encode(TypeId { node: self.word(t, N_FIRST) }, inout words, inout text);
+            return;
+        }
+        let mut i = self.word(t, N_FIRST);
+        loop {
+            if i == NO_ITEM {
+                break;
+            }
+            self.push_name(
+                self.item(i, I_NAME_START),
+                self.item(i, I_NAME_END),
+                inout words,
+                inout text,
+            );
+            if tag == LOCAL_TAG_ENUM {
+                words.push(self.item(i, I_TYPE));
+            } else {
+                words.push(self.item(i, I_OFFSET));
+                words.push(self.item(i, I_BITFIELD));
+                words.push(self.item(i, I_BIT_OFFSET));
+                words.push(self.item(i, I_BITS));
+                self.encode(TypeId { node: self.item(i, I_TYPE) }, inout words, inout text);
+            }
+            i = self.item(i, I_NEXT);
+        }
+    }
+
+    // The index of the item of `owner` named `name`, or its item count.
+    fn find_item(in self, owner: TypeId, in name: Slice[u8]) -> (u64, u64) {
+        let mut i = self.word(owner, N_FIRST);
+        let mut index: u64 = 0;
+        loop {
+            if i == NO_ITEM {
+                break;
+            }
+            let start = self.item(i, I_NAME_START);
+            let end = self.item(i, I_NAME_END);
+            let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for k in start..end {
+                own.push(self.pool.try_get(k).unwrap_or(0));
+            }
+            if same_bytes(in own.as_slice(), in name) {
+                return (index, self.item(i, I_TYPE));
+            }
+            index = index +% 1;
+            i = self.item(i, I_NEXT);
+        }
+        (index, NO_ITEM)
+    }
+
+    fn spec_of(in self, kind: u64, root: TypeId, sink access: ChunkSeq[u64]) -> CoreSpec {
+        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.encode(root, inout words, inout text);
+        CoreSpec { kind, words, text, access }
+    }
+
+    // A field relocation for `root.a.b...`; `path` holds the member names
+    // separated by dots, and a decimal component indexes an array.
+    pub fn spec_field(in self, kind: u64, root: TypeId, path: Str) -> CoreSpec
+        eff [Fail[CoreError]] {
+        if !kind_is_field(kind) {
+            let mut m = bytes_of(kind_name(kind));
+            put(inout m, " is not a field kind");
+            Fail::raise(CoreError::CoreBadAccess(m));
+        }
+        let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        access.push(0);
+        let mut bytes = bytes_of(path);
+        let n = bytes.len();
+        let mut cur = root;
+        let mut start: u64 = 0;
+        for end in 0..n +% 1 {
+            if end != n && bytes.try_get(end).unwrap_or(0) != PATH_SEPARATOR {
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let mut part: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for k in start..end {
+                part.push(bytes.try_get(k).unwrap_or(0));
+            }
+            start = end +% 1;
+            let tag = self.word(cur, N_TAG);
+            if tag == LOCAL_TAG_STRUCT {
+                let (index, ty) = self.find_item(cur, in part.as_slice());
+                if ty == NO_ITEM {
+                    Fail::raise(CoreError::CoreUnknownMember(part));
+                }
+                access.push(index);
+                cur = TypeId { node: ty };
+            } else if tag == LOCAL_TAG_ARRAY {
+                let len = self.word(cur, N_COUNT);
+                let i = parse_array_index(in part.as_slice(), len);
+                if i == INDEX_BAD {
+                    Fail::raise(CoreError::CoreBadAccess(text_with(
+                        "array index ",
+                        in part.as_slice(),
+                    )));
+                }
+                if i == INDEX_OUT_OF_RANGE {
+                    let mut m = text_with("index ", in part.as_slice());
+                    put(inout m, " >= ");
+                    put_u64(inout m, len);
+                    Fail::raise(CoreError::CoreBadAccess(m));
+                }
+                access.push(i);
+                cur = TypeId { node: self.word(cur, N_FIRST) };
+            } else {
+                let mut m = bytes_of("");
+                put_bytes(inout m, in part.as_slice());
+                put(inout m, " into a scalar");
+                Fail::raise(CoreError::CoreBadAccess(m));
+            }
+        }
+        if n == 0 {
+            Fail::raise(CoreError::CoreBadAccess(bytes_of("empty field path")));
+        }
+        self.spec_of(kind, root, sink access)
+    }
+
+    pub fn spec_of_type(in self, kind: u64, root: TypeId) -> CoreSpec eff [Fail[CoreError]] {
+        if !kind_is_type(kind) {
+            let mut m = bytes_of(kind_name(kind));
+            put(inout m, " is not a type kind");
+            Fail::raise(CoreError::CoreBadAccess(m));
+        }
+        let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        access.push(0);
+        self.spec_of(kind, root, sink access)
+    }
+
+    pub fn spec_enumval(in self, kind: u64, root: TypeId, name: Str) -> CoreSpec
+        eff [Fail[CoreError]] {
+        if !kind_is_enumval(kind) {
+            let mut m = bytes_of(kind_name(kind));
+            put(inout m, " is not an enumval kind");
+            Fail::raise(CoreError::CoreBadAccess(m));
+        }
+        if self.word(root, N_TAG) != LOCAL_TAG_ENUM {
+            Fail::raise(CoreError::CoreBadAccess(bytes_of("enumval relocation on a non-enum")));
+        }
+        let wanted = bytes_of(name);
+        let (index, value) = self.find_item(root, in wanted.as_slice());
+        if value == NO_ITEM && index == self.word(root, N_COUNT) {
+            Fail::raise(CoreError::CoreUnknownMember(bytes_of(name)));
+        }
+        let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        access.push(index);
+        self.spec_of(kind, root, sink access)
+    }
+}
+
+impl CoreSpec {
+    // The libbpf access string ("0:1:2").
+    pub fn access_text(in self) -> ChunkSeq[u8] {
+        access_string(in self.access.as_slice())
+    }
+
+    // The root type's name (empty for a type without one).
+    pub fn root_name(in self) -> ChunkSeq[u8] {
+        let start = at(in self.words, LOCAL_NODE_NAME);
+        let len = at(in self.words, LOCAL_NODE_NAME +% LOCAL_NAME_LEN);
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in 0..len {
+            r#out.push(self.text.try_get(start +% k).unwrap_or(0));
+        }
+        r#out
+    }
+
+    fn describe(in self) -> ChunkSeq[u8] {
+        let mut t = bytes_of(kind_name(self.kind));
+        put(inout t, " ");
+        let name = self.root_name();
+        put_bytes(inout t, in name.as_slice());
+        put(inout t, ":");
+        let access = self.access_text();
+        put_bytes(inout t, in access.as_slice());
+        t
+    }
+
+    // The error for the matcher's result code `code` (`bad` is the member).
+    fn result_error(in self, code: u64, bad: u64) -> CoreError {
+        if code == CORE_EMPTY_ACCESS {
+            CoreError::CoreBadAccess(bytes_of("empty access"))
+        } else if code == CORE_MEMBER {
+            CoreError::CoreBadAccess(text_u64("member ", bad, ""))
+        } else if code == CORE_ACCESS {
+            CoreError::CoreBadAccess(self.access_text())
+        } else if code == CORE_BITFIELD {
+            CoreError::CoreBitfield(self.describe())
+        } else if code == CORE_NOT_ENUM {
+            CoreError::CoreBadAccess(bytes_of("not an enum"))
+        } else if code == CORE_ENUMERATOR {
+            CoreError::CoreBadAccess(bytes_of("enumerator index"))
+        } else if code == CORE_NEEDS_LOCAL_ID {
+            let mut m = bytes_of(kind_name(self.kind));
+            put(inout m, " needs the local type id of the program BTF");
+            CoreError::CoreBadAccess(m)
+        } else if code == CORE_NO_MATCH {
+            CoreError::CoreNoMatch(self.describe())
+        } else {
+            CoreError::CoreAmbiguous(self.describe())
+        }
+    }
+
+    // The value the instruction holds before relocation, computed from the
+    // local type as clang computes it. The `TYPE_ID_*` kinds need the
+    // root's id in the program's BTF (`NO_LOCAL_ID` otherwise).
+    pub fn local_value_with(in self, local_id: u64) -> u64 eff [Fail[CoreError]] {
+        let mut r#out: u64 = 0;
+        let mut bad: u64 = 0;
+        let code = local_value(
+            self.kind,
+            in self.words.as_slice(),
+            in self.access.as_slice(),
+            local_id,
+            inout r#out,
+            inout bad,
+        );
+        if code != CORE_OK {
+            Fail::raise(self.result_error(code, bad));
+        }
+        r#out
+    }
+
+    pub fn local_value(in self) -> u64 eff [Fail[CoreError]] {
+        self.local_value_with(NO_LOCAL_ID)
+    }
+
+    // The ids in `target` of types with the root's essential name and a
+    // compatible kind, at or above `from`.
+    pub fn candidates(in self, in target: Btf, from: u64) -> ChunkSeq[u64] {
+        let name = self.root_name();
+        let keep = essential_name_len(in name.as_slice());
+        let ids = target.by_name_bytes(in name[0..keep]);
+        filter_candidates(
+            in self.words.as_slice(),
+            in target.table.tab.as_slice(),
+            in target.table.idx.as_slice(),
+            in ids.as_slice(),
+            from,
+        )
+    }
+
+    // The values the candidates of `target` at or above `from` give,
+    // appended to `values`. `combine_values` settles on one.
+    pub fn collect_values(in self, in target: Btf, from: u64, inout values: ChunkSeq[u64])
+        eff [Fail[CoreError]] {
+        let cands = self.candidates(in target, from);
+        let w = values_over(
+            self.kind,
+            in self.words.as_slice(),
+            in self.text.as_slice(),
+            in self.access.as_slice(),
+            in target.table.tab.as_slice(),
+            in target.table.idx.as_slice(),
+            in target.table.strs.as_slice(),
+            in cands.as_slice(),
+        );
+        if at(in w, RESULT_STATUS) != VALUES_FOUND {
+            Fail::raise(self.result_error(at(in w, VALUES_CODE), at(in w, VALUES_DETAIL)));
+        }
+        for i in 1..w.len() {
+            values.push(at(in w, i));
+        }
+    }
+
+    pub fn combine_values(in self, in values: ChunkSeq[u64]) -> u64 eff [Fail[CoreError]] {
+        let mut r#out: u64 = 0;
+        let code = combine(self.kind, in values.as_slice(), inout r#out);
+        if code != CORE_OK {
+            Fail::raise(self.result_error(code, 0));
+        }
+        r#out
+    }
+
+    // The value for the kernel described by `target`.
+    pub fn target_value(in self, in target: Btf) -> u64 eff [Fail[CoreError]] {
+        if self.kind == CoreReloc::TypeIdLocal {
+            return self.local_value();
+        }
+        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.collect_values(in target, 0, inout values);
+        self.combine_values(in values)
+    }
+
+    // The value for `vmlinux`, searching `modules` (split BTF on top of
+    // it) when vmlinux has no candidate. `local_id` is needed by
+    // `TYPE_ID_LOCAL`.
+    pub fn target_value_with(
+        in self,
+        in vmlinux: Btf,
+        inout modules: ChunkSeq[Btf],
+        local_id: u64,
+    ) -> u64 eff [Fail[CoreError]] {
+        if self.kind == CoreReloc::TypeIdLocal {
+            return self.local_value_with(local_id);
+        }
+        let cands = self.candidates(in vmlinux, 0);
+        if !cands.is_empty() || modules.is_empty() {
+            return self.target_value(in vmlinux);
+        }
+        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..modules.len() {
+            match modules.try_get_mut(i) {
+                Option::Some(m) => {
+                    let from = m.base_len;
+                    self.collect_values(in m, from, inout values);
+                },
+                Option::None => (),
+            }
+        }
+        self.combine_values(in values)
+    }
+}
+
+pub fn spec_copy(in s: CoreSpec) -> CoreSpec {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.extend(in s.words.as_slice());
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in s.text.as_slice());
+    let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    access.extend(in s.access.as_slice());
+    CoreSpec { kind: s.kind, words, text, access }
+}
+
+fn patch_detail(detail: u64) -> Str {
+    if detail == PATCH_PAST_END {
+        "past the end"
+    } else if detail == PATCH_IMM {
+        "value does not fit a 32-bit immediate"
+    } else if detail == PATCH_OFFSET {
+        "offset does not fit 16 bits"
+    } else {
+        "unsupported instruction for a CO-RE relocation"
+    }
+}
+
+// Write `value` into the instruction at `slot`, which must hold `expected`.
+pub fn patch(inout insns: ChunkSeq[RawInsn], slot: u64, expected: u64, value: u64)
+    eff [Fail[CoreError]] {
+    let present = slot < insns.len();
+    let zero = RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 };
+    let i = insns.try_get(slot).unwrap_or(zero);
+    let next = insns.try_get(slot +% 1);
+    let has_next = next.is_some();
+    let next_imm: u64 = match next {
+        Option::Some(n) => widen_u64(wrapping_u32(n.imm)),
+        Option::None => 0,
+    };
+    let w = patch_insn(
+        present,
+        widen_u64(i.code),
+        widen_u64(wrapping_u32(i.imm)),
+        widen_u64(wrapping_u16(i.off)),
+        has_next,
+        next_imm,
+        expected,
+        value,
+    );
+    let status = at(in w, RESULT_STATUS);
+    if status == PATCH_OK {
+        let class = i.code & BpfClass::Mask;
+        let first = wrapping_i32(wrapping_u32(at(in w, PATCH_VALUE)));
+        if class == BpfClass::Ld {
+            insns.try_set(
+                slot,
+                RawInsn { code: i.code, dst: i.dst, src: i.src, off: i.off, imm: first },
+            );
+            let hi = insns.try_get(slot +% 1).unwrap_or(zero);
+            let second = wrapping_i32(wrapping_u32(at(in w, PATCH_NEXT_IMM)));
+            insns.try_set(
+                slot +% 1,
+                RawInsn { code: hi.code, dst: hi.dst, src: hi.src, off: hi.off, imm: second },
+            );
+        } else if class == BpfClass::Ldx || class == BpfClass::St || class == BpfClass::Stx {
+            let off = wrapping_i16(wrapping_u16(at(in w, PATCH_VALUE)));
+            insns.try_set(slot, RawInsn { code: i.code, dst: i.dst, src: i.src, off, imm: i.imm });
+        } else {
+            insns.try_set(
+                slot,
+                RawInsn { code: i.code, dst: i.dst, src: i.src, off: i.off, imm: first },
+            );
+        }
+        return;
+    }
+    if status == PATCH_BAD_INSN {
+        Fail::raise(CoreError::CoreBadInstruction {
+            slot,
+            detail: bytes_of(patch_detail(at(in w, PATCH_VALUE))),
+        });
+    }
+    Fail::raise(CoreError::CoreLocalMismatch { slot, found: at(in w, PATCH_VALUE), expected });
+}

@@ -3,7 +3,7 @@ import WarpUmem
 /-!
 Stdin driver for the executable count model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-warp-umem/tests/lean_model.rs` does this):
+Build and run (the Rust test `tools/warp-oracles/vesper-warp-umem/tests/lean_model.rs` does this):
 
 ```sh
 lean -o "$out/WarpUmem.olean" lean/WarpUmem.lean

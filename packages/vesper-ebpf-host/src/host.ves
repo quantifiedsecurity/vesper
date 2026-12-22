@@ -1,0 +1,108 @@
+// The running kernel's BTF, from /sys/kernel/btf.
+
+use @vesper-std/fs::{IoError, error_text, read_path};
+use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start, list_dir_path};
+use @vesper/ebpf::text::{put, same};
+use self::reader::{Btf, BtfError, btf_load, btf_load_split};
+
+const VMLINUX_PATH: Str = "/sys/kernel/btf/vmlinux";
+const BTF_DIR: Str = "/sys/kernel/btf";
+const VMLINUX_NAME: Str = "vmlinux";
+const SLASH: u8 = 47;
+
+// The kernel modules' BTF, each split on top of vmlinux, sorted by name.
+pub struct HostModules {
+    pub btf: ChunkSeq[Btf],
+    // Every name back to back, and where each one ends.
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+}
+
+// The error `what: text`.
+fn io_failure(in what: Slice[u8], in text: ChunkSeq[u8]) -> BtfError {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in what);
+    put(inout m, ": ");
+    m.extend(in text.as_slice());
+    BtfError::BtfBad(m)
+}
+
+// A file read, or the error's text.
+struct HostRead {
+    ok: bool,
+    bytes: ChunkSeq[u8],
+    error: ChunkSeq[u8],
+}
+
+fn read_host(in path: Slice[u8]) -> HostRead eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => HostRead { ok: true, bytes: v, error: ChunkSeq::new[u8]() },
+        raise(e, _) => HostRead { ok: false, bytes: ChunkSeq::new[u8](), error: error_text(e) },
+    }
+}
+
+fn read_file(in path: Slice[u8]) -> ChunkSeq[u8] eff [Fail[BtfError], Ffi[StdFs]] {
+    let read = read_host(in path);
+    if !read.ok {
+        Fail::raise(io_failure(in path, in read.error));
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in read.bytes.as_slice());
+    bytes
+}
+
+pub fn host_vmlinux() -> Btf eff [Fail[BtfError], Ffi[StdFs]] {
+    let bytes = read_file(in VMLINUX_PATH.as_bytes());
+    btf_load(in bytes.as_slice())
+}
+
+// The entries of the BTF directory, or why it cannot be listed.
+struct Listing {
+    ok: bool,
+    entries: Entries,
+    error: ChunkSeq[u8],
+}
+
+fn no_entries() -> Entries {
+    Entries { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64](), kinds: ChunkSeq::new[u32]() }
+}
+
+fn list_btf() -> Listing eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        list_dir_path(in BTF_DIR.as_bytes())
+    } with {
+        return v => Listing { ok: true, entries: v, error: ChunkSeq::new[u8]() },
+        raise(e, _) => Listing { ok: false, entries: no_entries(), error: error_text(e) },
+    }
+}
+
+pub fn host_modules(in vmlinux: Btf) -> HostModules eff [Fail[BtfError], Ffi[StdFs]] {
+    let listed = list_btf();
+    if !listed.ok {
+        Fail::raise(io_failure(in BTF_DIR.as_bytes(), in listed.error));
+    }
+    let mut modules = HostModules {
+        btf: ChunkSeq::new[Btf](),
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+    };
+    // `list_dir_path` sorts by the bytes of the names.
+    for i in 0..entry_count(in listed.entries) {
+        let start = entry_start(in listed.entries, i);
+        let end = entry_end(in listed.entries, i);
+        if same(in listed.entries.bytes[start..end], in VMLINUX_NAME.as_bytes()) {
+            continue;
+        }
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout path, BTF_DIR);
+        path.push(SLASH);
+        path.extend(in listed.entries.bytes[start..end]);
+        let bytes = read_file(in path.as_slice());
+        modules.btf.push(btf_load_split(in bytes.as_slice(), in vmlinux));
+        modules.names.extend(in listed.entries.bytes[start..end]);
+        modules.name_ends.push(modules.names.len());
+    }
+    modules
+}

@@ -1,7 +1,7 @@
 /-!
 # Vesper eBPF XDP SYN-flood filter (design §27.3, §27.4)
 
-A model of the decision made by `crates/vesper-ebpf/src/mitigator.rs`
+A model of the decision made by `packages/vesper-ebpf/src/mitigator.ves`
 (`mitigate_syn_flood`) over a packet given as its list of bytes, and the
 per-source SYN counter it reads and writes.
 
@@ -36,10 +36,11 @@ section.
 
 Counts are natural numbers here; the BPF program uses a 64-bit counter
 that would wrap after 2^64 SYNs from one source, which the model ignores.
-This is not a theorem about the Rust code or the emitted bytecode. A Rust
-test (`crates/vesper-ebpf/tests/lean_model.rs`) compiles this file, checks
-the axiom report, and compares the `#eval` fixture table at the end with
-the interpreter running the real program.
+This is not a theorem about the Vesper code or the emitted bytecode.
+`aspect ci check-ebpf-lean-models` compiles this file, checks the axiom
+report and compares the `#eval` fixture table at the end with
+`tests/goldens/ebpf-host/data/mitigator-model.txt`, whose golden test runs
+the real program in the interpreter over the same packets.
 -/
 
 namespace Vesper.EbpfFirewall
@@ -283,9 +284,9 @@ theorem count_increments_by_one (thr : Nat) (c : Counts) (p : List UInt8)
 Each row: an Ethernet/IPv4/TCP header with the given ether type,
 protocol, flags, source and IHL (IHL above 5 inserts zero option bytes
 before the TCP header), run in sequence through `filter` with threshold 2,
-printing the action code per packet. The Rust test builds the same
-packets, runs them through the real program in the interpreter and
-compares the codes. -/
+printing the action code per packet. The golden test in
+`tests/goldens/ebpf-host` builds the same packets, runs them through the
+real program in the interpreter and compares the codes. -/
 
 def mkPacket (etherType proto flags src ihl : Nat) : List UInt8 :=
   let b (n : Nat) : UInt8 := n.toUInt8
@@ -315,7 +316,7 @@ def runFixture : List Nat :=
 
 /-! ## Packet-bounds tracking (a model of the verifier, XDP)
 
-A model of how the verifier (`crates/vesper-ebpf/src/verifier.rs`, and
+A model of how the verifier (`packages/vesper-ebpf/src/verifier.ves`, and
 the kernel's `find_good_pkt_pointers`/`check_packet_access`) tracks
 packet bounds for straight-line XDP programs: each register is an
 unknown, a scalar with an upper bound, `pkt_end`, or a packet pointer
@@ -335,9 +336,9 @@ natural numbers: the 64-bit wrap the kernel excludes with
   program the model accepts never reads a byte outside
   `[data, data_end)`, for every packet and every initial register file.
 
-`boundsPrograms` are checked by the Rust test against the real verifier
-(and the kernel's, where the host loads programs), which must give the
-same verdicts. -/
+The golden test in `tests/goldens/ebpf-host` assembles `boundsPrograms`
+and checks them with the real verifier, which must give the same
+verdicts. -/
 
 namespace Bounds
 

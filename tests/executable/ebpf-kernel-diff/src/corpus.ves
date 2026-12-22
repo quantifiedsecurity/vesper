@@ -1,0 +1,287 @@
+// The hand-written rule corpus of data/corpus.golden: this verifier's verdict on each program,
+// what the kernel does with it, and for accepted XDP programs a test run beside the interpreter.
+
+use @vesper/ebpf-host::env::{Env, env_new};
+use @vesper/ebpf-host::program::{Program, program_new};
+use @vesper/ebpf-load::{FAULT_REJECTED, Fault, Loaded, close, load_raw, prog_test_run};
+use @vesper/ebpf-test-support::{
+    ASCII_NINE,
+    ASCII_ZERO,
+    LINE_FEED,
+    PT_REGS_BYTES,
+    SPACE,
+    number,
+    same_at,
+};
+use @vesper/ebpf::insn::raw_from_bytes;
+use @vesper/ebpf::program::{ProgramType, prog_from_kernel_type};
+use @vesper/ebpf::text::byte_at;
+use @vesper/ebpf::verify::{Verdict, verify};
+use super::{BIT_CORPUS_KERNEL, BIT_DATA, BIT_DIVERGED, BIT_REACH, BIT_VERDICT};
+use super::report::{complain, say};
+use super::run::same_run;
+
+const COMMENT: u8 = 35;
+const ASCII_LOWER_A: u8 = 97;
+const HEX_LETTERS_FROM: u8 = 10;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const HEX_RADIX: u64 = 16;
+const INSN_BYTES: u64 = 8;
+// The packet of a corpus test run: the bytes 0, 1, 2 and so on.
+const PACKET_BYTES: u64 = 64;
+// What `accept/bpf_loop_count` returns.
+const LOOP_COUNT: u64 = 3;
+
+// What the kernel does with a corpus program.
+const KERNEL_ACCEPTS: u64 = 1;
+const KERNEL_STRICTER: u64 = 2;
+const KERNEL_REJECTS: u64 = 3;
+
+struct Case {
+    name: ChunkSeq[u8],
+    rule: ChunkSeq[u8],
+    kernel: u64,
+    prog: Program,
+}
+
+fn case_new() -> Case {
+    Case { name: ChunkSeq::new[u8](), rule: ChunkSeq::new[u8](), kernel: 0, prog: program_new() }
+}
+
+// The next word of the line that ends at `end`, from `at`.
+fn word(in text: Slice[u8], inout at: u64, end: u64) -> ChunkSeq[u8] {
+    let mut found: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ended = false;
+    for i in at..end {
+        if !ended {
+            let c = byte_at(in text, i);
+            if c != SPACE {
+                found.push(c);
+            } else if found.len() > 0 {
+                ended = true;
+            }
+            at = i +% 1;
+        }
+    }
+    found
+}
+
+fn value(in text: Slice[u8], inout at: u64, end: u64) -> u64 {
+    let digits = word(in text, inout at, end);
+    number(in digits.as_slice(), 0, digits.len())
+}
+
+fn is(in word: ChunkSeq[u8], name: Str) -> bool {
+    let wanted = name.as_bytes();
+    word.len() == wanted.len() && same_at(in word.as_slice(), 0, in wanted)
+}
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= ASCII_ZERO && c <= ASCII_NINE {
+        widen_u64(c -% ASCII_ZERO)
+    } else {
+        widen_u64(c -% ASCII_LOWER_A +% HEX_LETTERS_FROM)
+    }
+}
+
+// Append the instruction slots written in hex.
+fn add_slots(inout prog: Program, in hex: Slice[u8]) {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut high: u64 = 0;
+    let mut half = false;
+    for i in 0..hex.len() {
+        let digit = hex_digit(byte_at(in hex, i));
+        if half {
+            bytes.push(wrapping_u8(high *% HEX_RADIX +% digit));
+            if bytes.len() == INSN_BYTES {
+                prog.base.insns.push(raw_from_bytes(in bytes.as_slice()));
+                bytes.truncate(0);
+            }
+        } else {
+            high = digit;
+        }
+        half = !half;
+    }
+}
+
+// One line of the case being read; false when the line is not understood.
+fn field(
+    inout case: Case,
+    in keyword: ChunkSeq[u8],
+    in text: Slice[u8],
+    inout at: u64,
+    end: u64,
+) -> bool {
+    if is(in keyword, "case") {
+        case = case_new();
+        let name = word(in text, inout at, end);
+        case.name.extend(in name.as_slice());
+    } else if is(in keyword, "rule") {
+        let rule = word(in text, inout at, end);
+        case.rule.extend(in rule.as_slice());
+    } else if is(in keyword, "kernel") {
+        let expected = word(in text, inout at, end);
+        if is(in expected, "accepts") {
+            case.kernel = KERNEL_ACCEPTS;
+        } else if is(in expected, "stricter") {
+            case.kernel = KERNEL_STRICTER;
+        } else if is(in expected, "rejects") {
+            case.kernel = KERNEL_REJECTS;
+        } else {
+            return false;
+        }
+    } else if is(in keyword, "type") {
+        match prog_from_kernel_type(wrapping_u32(value(in text, inout at, end))) {
+            Option::Some(t) => case.prog.base.ptype = t,
+            Option::None => return false,
+        }
+    } else if is(in keyword, "name") {
+        let name = word(in text, inout at, end);
+        case.prog.base.name.extend(in name.as_slice());
+    } else if is(in keyword, "license") {
+        // The rest of the line: a license may be several words.
+        for i in at..end {
+            case.prog.base.license.push(byte_at(in text, i));
+        }
+    } else if is(in keyword, "insns") {
+        let hex = word(in text, inout at, end);
+        add_slots(inout case.prog, in hex.as_slice());
+    } else if is(in keyword, "map") {
+        let name = word(in text, inout at, end);
+        let kernel_type = value(in text, inout at, end);
+        let key = value(in text, inout at, end);
+        let size = value(in text, inout at, end);
+        let entries = value(in text, inout at, end);
+        let flags = value(in text, inout at, end);
+        case.prog.base.add_map(in name.as_slice(), kernel_type, key, size, entries, flags);
+    } else if is(in keyword, "reloc") {
+        let slot = value(in text, inout at, end);
+        let map = value(in text, inout at, end);
+        case.prog.base.add_map_reloc(slot, map);
+    } else if is(in keyword, "fn") {
+        let slot = value(in text, inout at, end);
+        let name = word(in text, inout at, end);
+        case.prog.base.add_function(in name.as_slice(), slot);
+    } else if is(in keyword, "kfunc") {
+        let slot = value(in text, inout at, end);
+        let name = word(in text, inout at, end);
+        case.prog.base.add_kfunc(slot, in name.as_slice());
+    } else {
+        return false;
+    }
+    true
+}
+
+// The corpus writes `-` as the rule of a program the verifier accepts.
+fn expects_acceptance(in case: Case) -> bool {
+    is(in case.rule, "-")
+}
+
+fn check_verdict(in case: Case) -> u64 eff [Ffi[StdFs]] {
+    let verdict = verify(in case.prog.base, wrapping_i64(PT_REGS_BYTES));
+    let rule = case.rule.as_slice();
+    let agrees = if expects_acceptance(in case) {
+        verdict.accepted
+    } else {
+        !verdict.accepted
+            && verdict.rule.len() == rule.len()
+            && same_at(in verdict.rule.as_slice(), 0, in rule)
+    };
+    if agrees {
+        return 0;
+    }
+    complain("verdict differs for", in case.name.as_slice(), in verdict.message.as_slice());
+    BIT_VERDICT
+}
+
+fn test_run(in case: Case, prog_fd: i64) -> u64 eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut packet: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..PACKET_BYTES {
+        packet.push(wrapping_u8(i));
+    }
+    let mut env = env_new(in case.prog, PT_REGS_BYTES);
+    let mut same = false;
+    match prog_test_run(prog_fd, in packet.as_slice()) {
+        Result::Ok(kernel) => match env.run_xdp(in case.prog, in packet.as_slice()) {
+            Result::Ok(ours) => {
+                same = same_run(in kernel, in ours)
+                    && (!is(in case.name, "accept/bpf_loop_count") || ours.ret == LOOP_COUNT);
+            },
+            Result::Err(e) => (),
+        },
+        Result::Err(fault) => (),
+    }
+    if same {
+        return 0;
+    }
+    complain("kernel and interpreter differ on", in case.name.as_slice(), in "".as_bytes());
+    BIT_DIVERGED
+}
+
+fn check_kernel(in case: Case, inout runs: u64) -> u64 eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut failed: u64 = 0;
+    match load_raw(in case.prog.base) {
+        Result::Ok(loaded) => {
+            if case.kernel == KERNEL_REJECTS {
+                complain("the kernel accepts", in case.name.as_slice(), in "".as_bytes());
+                failed = BIT_CORPUS_KERNEL;
+            }
+            if case.kernel == KERNEL_ACCEPTS
+                && case.prog.base.ptype == ProgramType::Xdp
+                && expects_acceptance(in case)
+            {
+                runs = runs +% 1;
+                failed = failed | test_run(in case, loaded.prog_fd);
+            }
+            close(sink loaded);
+        },
+        Result::Err(fault) => {
+            if case.kernel != KERNEL_REJECTS || fault.kind != FAULT_REJECTED {
+                complain(
+                    "the kernel does not load",
+                    in case.name.as_slice(),
+                    in fault.text.as_slice(),
+                );
+                failed = BIT_CORPUS_KERNEL;
+            }
+        },
+    }
+    failed
+}
+
+// The failed bits of the corpus. `with_kernel` also loads and runs the programs.
+pub fn check_corpus(with_kernel: bool, runs_floor: u64) -> u64 eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let text = include_str("data/corpus.golden").as_bytes();
+    let mut case = case_new();
+    let mut failed: u64 = 0;
+    let mut cases: u64 = 0;
+    let mut runs: u64 = 0;
+    let mut start: u64 = 0;
+    for end in 0..text.len() {
+        if byte_at(in text, end) == LINE_FEED {
+            let mut at = start;
+            let keyword = word(in text, inout at, end);
+            if keyword.len() > 0 && byte_at(in keyword.as_slice(), 0) != COMMENT {
+                if is(in keyword, "end") {
+                    cases = cases +% 1;
+                    failed = failed | check_verdict(in case);
+                    if with_kernel {
+                        failed = failed | check_kernel(in case, inout runs);
+                    }
+                } else if !field(inout case, in keyword, in text, inout at, end) {
+                    complain("unknown line in", in case.name.as_slice(), in keyword.as_slice());
+                    failed = failed | BIT_DATA;
+                }
+            }
+            start = end +% 1;
+        }
+    }
+    if cases == 0 {
+        failed = failed | BIT_DATA;
+    }
+    if with_kernel && runs < runs_floor {
+        say(in "too few corpus programs ran in the kernel".as_bytes());
+        failed = failed | BIT_REACH;
+    }
+    failed
+}

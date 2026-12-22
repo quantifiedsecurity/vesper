@@ -1,0 +1,146 @@
+// Module table of @vesper/ebpf: the type table of a BTF blob `parse_btf`
+// accepted (the records, each type id's offset and the string section),
+// standalone or split on top of a base, and the parse errors.
+
+use self::prog::word;
+use self::text::{byte_at, put, put_u64};
+
+const HDR_HDR_LEN: u64 = 4;
+const HDR_STR_OFF: u64 = 16;
+const HDR_STR_LEN: u64 = 20;
+const REC_WORDS: u64 = 7;
+const KIND_STRUCT: u64 = 4;
+const KIND_UNION: u64 = 5;
+const KIND_ENUM: u64 = 6;
+const KIND_FUNC_PROTO: u64 = 13;
+const KIND_DATASEC: u64 = 15;
+const KIND_ENUM64: u64 = 19;
+const U32_BYTES: u64 = 4;
+
+pub struct BtfTable {
+    pub tab: ChunkSeq[u64],
+    pub idx: ChunkSeq[u64],
+    pub strs: ChunkSeq[u8],
+    pub count: u64,
+}
+
+pub fn rd32(in b: Slice[u8], at: u64) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..U32_BYTES {
+        v = v | wrapping_shl_u64(widen_u64(byte_at(in b, at +% i)), wrapping_u32(i *% 8));
+    }
+    v
+}
+
+fn entry_words(kind: u64) -> u64 {
+    if kind == KIND_STRUCT || kind == KIND_UNION {
+        4
+    } else if kind == KIND_ENUM || kind == KIND_ENUM64 || kind == KIND_FUNC_PROTO {
+        2
+    } else if kind == KIND_DATASEC {
+        3
+    } else {
+        0
+    }
+}
+
+// `Btf::parse_with` after the port accepted the blob: the table, the
+// index and the string section.
+pub fn btf_table(in blob: Slice[u8], in w: ChunkSeq[u64]) -> BtfTable {
+    let mut t = BtfTable {
+        tab: ChunkSeq::new[u64](),
+        idx: ChunkSeq::new[u64](),
+        strs: ChunkSeq::new[u8](),
+        count: word(in w, 1),
+    };
+    for i in 0..REC_WORDS {
+        t.tab.push(0);
+    }
+    t.idx.push(0);
+    for i in 2..w.len() {
+        t.tab.push(word(in w, i));
+    }
+    let mut r: u64 = 2;
+    for k in 0..t.count {
+        t.idx.push(REC_WORDS +% r -% 2);
+        let kind = word(in w, r);
+        let n = word(in w, r +% 6);
+        r = r +% REC_WORDS +% entry_words(kind) *% n;
+    }
+    let hdr_len = rd32(in blob, HDR_HDR_LEN);
+    let start = hdr_len +% rd32(in blob, HDR_STR_OFF);
+    let end = start +% rd32(in blob, HDR_STR_LEN);
+    if start <= end && end <= blob.len() {
+        t.strs.extend(in blob[start..end]);
+    }
+    t
+}
+
+// `Btf::parse_split` after the port accepted the blob on top of `base`:
+// the table holds both, so ids continue after the base's and names after
+// the base's string section.
+pub fn btf_table_split(in blob: Slice[u8], in w: ChunkSeq[u64], in base: BtfTable) -> BtfTable {
+    let own = btf_table(in blob, in w);
+    let mut t = BtfTable {
+        tab: ChunkSeq::with_capacity[u64](base.tab.len() +% own.tab.len()),
+        idx: ChunkSeq::with_capacity[u64](base.idx.len() +% own.count),
+        strs: ChunkSeq::with_capacity[u8](base.strs.len() +% own.strs.len()),
+        count: (base.count +% own.count),
+    };
+    t.tab.extend(in base.tab.as_slice());
+    t.idx.extend(in base.idx.as_slice());
+    t.strs.extend(in base.strs.as_slice());
+    // own entries follow the base's table; `own.tab` starts with the
+    // void record every table has
+    let shift = base.tab.len() -% REC_WORDS;
+    let first = REC_WORDS;
+    t.tab.extend(in own.tab[first..own.tab.len()]);
+    for id in 1..(own.count +% 1) {
+        t.idx.push(word(in own.idx, id) +% shift);
+    }
+    t.strs.extend(in own.strs.as_slice());
+    t
+}
+
+pub fn bad(s: Str) -> ChunkSeq[u8] {
+    let mut e: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout e, "BTF: ");
+    put(inout e, s);
+    e
+}
+
+// `Btf::parse` errors ([1, code, x]).
+pub fn btf_error(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let code = word(in w, 1);
+    let x = word(in w, 2);
+    if code == 0 {
+        bad("bad header")
+    } else if code == 1 {
+        let mut e = bad("unsupported version ");
+        put_u64(inout e, x);
+        e
+    } else if code == 2 {
+        bad("header too short")
+    } else if code == 3 {
+        bad("section out of range")
+    } else if code == 4 {
+        bad("string section must start and end with NUL")
+    } else if code == 5 {
+        bad("truncated")
+    } else if code == 6 {
+        let mut e = bad("unknown kind ");
+        put_u64(inout e, x);
+        e
+    } else if code == 7 {
+        let mut e = bad("type ");
+        put_u64(inout e, x);
+        put(inout e, " refers past the type table");
+        e
+    } else if code == 8 {
+        bad("name offset out of range")
+    } else if code == 9 {
+        bad("unterminated name")
+    } else {
+        bad("non-UTF-8 name")
+    }
+}

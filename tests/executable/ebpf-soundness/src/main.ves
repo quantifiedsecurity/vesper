@@ -1,0 +1,206 @@
+// Soundness of @vesper/ebpf. The scalar domain contains every concrete result, and every random
+// program the verifier accepts runs over random packets and map states without a fault the
+// interpreter detects (an access out of its region, an uninitialised read, a use after release or
+// a leaked reference). The sizes of the search are in data/soundness.golden.
+//
+// The exit status is zero when everything holds, else the sum of the failed checks' bits.
+
+use @vesper/ebpf-host::asm::AsmError;
+use @vesper/ebpf-host::env::{Env, InterpError, env_new, skb_test_run};
+use @vesper/ebpf-host::program::Program;
+use @vesper/ebpf-test-support::{
+    KERNEL_KPROBE,
+    KERNEL_SCHED_CLS,
+    KERNEL_TRACEPOINT,
+    PT_REGS_BYTES,
+    Rng,
+    random_bytes,
+    random_packet,
+    random_program,
+    retarget,
+    rng_new,
+    same_at,
+    setting,
+};
+use @vesper/ebpf::program::ProgramType;
+use @vesper/ebpf::verify::{Verdict, verify};
+use self::scalar::{
+    alu_transfers_are_sound,
+    branch_refinement_is_sound,
+    width_conversions_are_sound,
+};
+
+const XDP_SEED: u64 = 11400714819323198485;
+// Seed of the other program types, plus the type's `enum bpf_prog_type` value.
+const TYPED_SEED: u64 = 5242880;
+const XDP_PACKETS: u64 = 12;
+const TYPED_RUNS: u64 = 8;
+
+const BIT_ALU: u64 = 1;
+const BIT_WIDTH: u64 = 2;
+const BIT_BRANCH: u64 = 4;
+const BIT_XDP_FAULT: u64 = 8;
+const BIT_TYPED_FAULT: u64 = 16;
+const BIT_REACH: u64 = 32;
+const BIT_DATA: u64 = 64;
+
+// Whether a run ended in a fault; running out of the instruction budget is not one.
+fn faulted(in e: InterpError) -> bool {
+    match e {
+        InterpError::InsnBudget => false,
+        _ => true,
+    }
+}
+
+fn xdp_faults(in prog: Program, inout env: Env, inout rng: Rng) -> bool {
+    let mut fault = false;
+    for i in 0..XDP_PACKETS {
+        if !fault {
+            let packet = random_packet(inout rng);
+            match env.run_xdp(in prog, in packet.as_slice()) {
+                Result::Ok(r) => (),
+                Result::Err(e) => fault = faulted(in e),
+            }
+        }
+    }
+    fault
+}
+
+// The distinct rules that rejected programs.
+struct Rules {
+    text: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn note_rule(inout rules: Rules, in rule: Slice[u8]) {
+    let mut start: u64 = 0;
+    let mut known = false;
+    for i in 0..rules.ends.len() {
+        let end = rules.ends.try_get(i).unwrap_or(0);
+        if end -% start == rule.len() && same_at(in rules.text.as_slice(), start, in rule) {
+            known = true;
+        }
+        start = end;
+    }
+    if !known {
+        rules.text.extend(in rule);
+        rules.ends.push(rules.text.len());
+    }
+}
+
+// The failed bits of the XDP search.
+fn search_xdp(programs: u64, accepted_floor: u64, rules_floor: u64) -> u64 eff [Fail[AsmError]] {
+    let mut rng = rng_new(XDP_SEED);
+    let mut rules = Rules { text: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    let mut accepted: u64 = 0;
+    let mut failed: u64 = 0;
+    for i in 0..programs {
+        let prog = random_program(inout rng, true);
+        let verdict = verify(in prog.base, wrapping_i64(PT_REGS_BYTES));
+        let mut env = env_new(in prog, PT_REGS_BYTES);
+        env.now_ns = i;
+        let fault = xdp_faults(in prog, inout env, inout rng);
+        if verdict.accepted {
+            accepted = accepted +% 1;
+            if fault {
+                failed = failed | BIT_XDP_FAULT;
+            }
+        } else {
+            note_rule(inout rules, in verdict.rule.as_slice());
+        }
+    }
+    if accepted < accepted_floor || rules.ends.len() < rules_floor {
+        failed = failed | BIT_REACH;
+    }
+    failed
+}
+
+fn typed_fault(in prog: Program, inout env: Env, inout rng: Rng, t: ProgramType) -> bool {
+    let bytes = random_packet(inout rng);
+    let registers = random_bytes(inout rng, PT_REGS_BYTES);
+    match t {
+        ProgramType::SchedCls => {
+            let mut meta = skb_test_run(in bytes.as_slice());
+            meta.mark = wrapping_u32(rng.next());
+            match env.run_skb(in prog, in bytes.as_slice(), meta) {
+                Result::Ok(r) => false,
+                Result::Err(e) => faulted(in e),
+            }
+        },
+        ProgramType::Tracepoint => match env.run_tracepoint(in prog, in bytes.as_slice()) {
+            Result::Ok(r) => false,
+            Result::Err(e) => faulted(in e),
+        },
+        _ => match env.run_kprobe(in prog, in registers.as_slice()) {
+            Result::Ok(r) => false,
+            Result::Err(e) => faulted(in e),
+        },
+    }
+}
+
+// The same property for tc, tracepoint and kprobe programs: the random XDP programs moved to each
+// context layout, run over random packets, records and register files.
+fn search_type(t: ProgramType, code: u64, programs: u64, accepted_floor: u64) -> u64
+    eff [Fail[AsmError]] {
+    let mut rng = rng_new(TYPED_SEED +% code);
+    let mut accepted: u64 = 0;
+    let mut failed: u64 = 0;
+    for i in 0..programs {
+        let generated = random_program(inout rng, true);
+        let prog = retarget(in generated, t);
+        let verdict = verify(in prog.base, wrapping_i64(PT_REGS_BYTES));
+        if verdict.accepted {
+            accepted = accepted +% 1;
+            let mut env = env_new(in prog, PT_REGS_BYTES);
+            env.now_ns = i;
+            for run in 0..TYPED_RUNS {
+                if typed_fault(in prog, inout env, inout rng, t) {
+                    failed = failed | BIT_TYPED_FAULT;
+                }
+            }
+        }
+    }
+    if accepted < accepted_floor {
+        failed = failed | BIT_REACH;
+    }
+    failed
+}
+
+fn value(name: Str) -> u64 {
+    setting(in include_str("data/soundness.golden").as_bytes(), name)
+}
+
+fn search_programs() -> u64 eff [Fail[AsmError]] {
+    let programs = value("typed-programs");
+    let floor = value("typed-accepted-floor");
+    search_xdp(value("xdp-programs"), value("xdp-accepted-floor"), value("xdp-rules-floor"))
+        | search_type(ProgramType::SchedCls, KERNEL_SCHED_CLS, programs, floor)
+        | search_type(ProgramType::Tracepoint, KERNEL_TRACEPOINT, programs, floor)
+        | search_type(ProgramType::Kprobe, KERNEL_KPROBE, programs, floor)
+}
+
+pub fn main() -> u64 {
+    let alu_cases = value("scalar-alu-cases");
+    let width_cases = value("scalar-width-cases");
+    let branch_cases = value("scalar-branch-cases");
+    let mut failed: u64 = 0;
+    if alu_cases == 0 || width_cases == 0 || branch_cases == 0 || value("xdp-programs") == 0 {
+        failed = BIT_DATA;
+    }
+    if !alu_transfers_are_sound(alu_cases) {
+        failed = failed | BIT_ALU;
+    }
+    if !width_conversions_are_sound(width_cases) {
+        failed = failed | BIT_WIDTH;
+    }
+    if !branch_refinement_is_sound(branch_cases) {
+        failed = failed | BIT_BRANCH;
+    }
+    let searched = handle Fail[AsmError] in {
+        search_programs()
+    } with {
+        return v => v,
+        raise(e, _) => BIT_DATA,
+    };
+    failed | searched
+}

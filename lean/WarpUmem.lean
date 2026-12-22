@@ -2,7 +2,7 @@
 # Vesper Warp UMEM frame conservation (design §35.4, theorem 1)
 
 A count model of where AF_XDP UMEM frames are. Each of the eleven locations
-of `crates/vesper-warp-umem` (`Location` there, `Loc` here) holds a natural
+of `tools/warp-oracles/vesper-warp-umem` (`Location` there, `Loc` here) holds a natural
 number of frames, and each modelled transition (`TransitionKind` there,
 `Trans` here, same names and order) moves exactly one frame from one
 location to another, failing when the source is empty.

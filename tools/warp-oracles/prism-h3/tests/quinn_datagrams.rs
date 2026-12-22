@@ -1854,16 +1854,13 @@ mod interop {
         use tls::ChannelVerifyWithStoreError::vesper__warp_2tls__HandshakeError as Handshake;
         use tls::vesper__warp_2tls__HandshakeError::UntrustedCertificate;
 
-        const ROOT: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/rsa-ca.der");
-        const LEAF: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/rsa.der");
+        const ROOT: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa-ca.der");
+        const LEAF: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa.der");
         const TEST_KEY: &[u8] =
             include_bytes!("../../../../crates/vesper-crypto-sys/tests/fixtures/rsa2048.pk8");
-        const CLEAN: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/clean-crl.der");
+        const CLEAN: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/clean-crl.der");
         const REVOKED: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/revoked-crl.der");
+            include_bytes!("../../vesper-warp-tls/tests/fixtures/revoked-crl.der");
         const EXPIRED: u64 = 1_956_528_001;
         let cfg = server_config_with(provider(), LEAF, TEST_KEY, false);
         let verify = |store: &tls::TrustStore, now| {

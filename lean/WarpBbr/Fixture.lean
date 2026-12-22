@@ -3,7 +3,7 @@ import WarpBbr
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-warp-bbr/tests/lean_model.rs`
+Build and run (the Rust test `tools/warp-oracles/vesper-warp-bbr/tests/lean_model.rs`
 does this):
 
 ```sh

@@ -1,10 +1,10 @@
 # Warp TLS in Vesper
 
-`@vesper/warp-tls` is a Vesper implementation of QUIC TLS 1.3 for Vesper Warp. The `vesper-warp-tls` crate's default `vesper-endpoint` feature selects this implementation; the `rustls-compat` feature adds the rustls-based API.
+`@vesper/warp-tls` is a Vesper implementation of QUIC TLS 1.3 for Vesper Warp.
 
 ## Direct use
 
-Loom consumers import `@vesper/warp-tls`. Cargo consumers import `vesper_warp_tls::endpoint`, which the default features provide. The default build omits rustls and the Rust Warp crypto crate; `rustls-compat` adds them. The standalone build links the Vesper implementation to `vesper-crypto-sys` through the generated ABI. Bazel consumers can depend on `//crates/vesper-warp-tls:standalone_port`. Both builds check the committed binding against compiler output.
+Loom consumers import `@vesper/warp-tls`. The Rust crate `vesper-warp-tls` in [`tools/warp-oracles`](../../tools/warp-oracles/README.md) links it through the generated ABI and checks the committed binding against compiler output, for the comparisons with rustls and Quinn, which run by hand. Its default `vesper-endpoint` feature provides `vesper_warp_tls::endpoint` without rustls or the Rust Warp crypto crate; `rustls-compat` adds the rustls-based API.
 
 The handshake check in [`packages/vesper-prism-warp-live-check`](../vesper-prism-warp-live-check/src/handshake.ves) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate, with and without a client certificate, and confirms the handshake with a protected packet. It runs each supported cipher.
 
@@ -362,12 +362,13 @@ For AF_XDP, `@vesper/warp-udp` also exports `xdp_slot`, `xdp_receive` and `xdp_t
 ## Verification
 
 ```
-bazel test --config=stage2-ports //crates/vesper-warp-tls:tls_differential --test_output=errors
+cd tools/warp-oracles
+cargo test -p oracle-warp-tls
 ```
 
-The native test target links the generated Vesper object and bindings only into the differential. It compares parameter wire bytes and errors, replays fragmented CRYPTO input, drives both sides against rustls and exercises key updates. The Quinn tests compare protected packets and exchange a bidirectional stream with an in-memory server endpoint. The harness drops the first request packet and reorders the others. Quinn's ACK triggers a congestion-window reduction and retransmission. The response arrives in reverse order, including a replay. A separate probe test supplies a synthetic ACK after opening both encrypted probes.
+The `differential` suite links the generated Vesper object and bindings. It compares parameter wire bytes and errors, replays fragmented CRYPTO input, drives both sides against rustls and exercises key updates. The Quinn tests compare protected packets and exchange a bidirectional stream with an in-memory server endpoint. The harness drops the first request packet and reorders the others. Quinn's ACK triggers a congestion-window reduction and retransmission. The response arrives in reverse order, including a replay. A separate probe test supplies a synthetic ACK after opening both encrypted probes.
 
-On Linux, `//crates/vesper-warp-tls:retry_differential` forces rustls to request each alternate group with each supported cipher. It also exercises a repeated retry and resumption with a new share while the Vesper client owns the ephemeral key.
+On Linux, the `retry` suite forces rustls to request each alternate group with each supported cipher. It also exercises a repeated retry and resumption with a new share while the Vesper client owns the ephemeral key.
 
 On Linux, loopback tests use real UDP with an independent Quinn endpoint. They drop the first Initial and Finished, recover by timer, validate the server certificate chain and deliver application data. Each cipher is also exercised with Quinn's Retry, checking that the server accepts the echoed address token. The migration test rebinds to a new UDP port, drops a probe, validates the replacement path, changes IDs and checks the old reset token is retired. Socket tests deliver two independent protected connections to one listener on both IPv4 and IPv6. They cover conflicting binds, close and rebind, truncation, zero-length datagrams and nonblocking reads.
 

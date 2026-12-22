@@ -4,7 +4,7 @@
 Model identifier: `vesper.warp.bbr.pacing-model/1`.
 
 This file transcribes the pure integer functions of
-`crates/vesper-warp-bbr/src/pacing.rs` into Lean over `Nat`, with the
+`tools/warp-oracles/vesper-warp-bbr/src/pacing.rs` into Lean over `Nat`, with the
 64-bit saturation made explicit:
 
 * `pacingDelay bytes rate`  ↔ `pacing_delay_ns`   (`ceil(bytes·10⁹ / rate)`,
@@ -37,7 +37,7 @@ It proves, about these Lean definitions:
 
 It is **not** a proof about the Rust code, the BBRv3 state machine (how the
 window and pacing rate are chosen), rate sampling, or real pacing hardware.
-The Rust test `crates/vesper-warp-bbr/tests/lean_model.rs` compares these
+The Rust test `tools/warp-oracles/vesper-warp-bbr/tests/lean_model.rs` compares these
 definitions with the Rust functions on concrete inputs (a differential test,
 not a refinement proof).
 -/

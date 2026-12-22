@@ -1,0 +1,327 @@
+// The programs behind lean/EbpfFirewall.lean's fixtures, run as real BPF.
+// data/mitigator-model.txt mirrors the Lean file's packet rows, the action
+// codes its `#eval` prints, its bounds programs and their verdicts
+// (`aspect ci check-ebpf-lean-models` compares the two).
+//
+//   fixture ether,proto,flags,src,ihl;...
+//   codes 2,2,1,...
+//   bounds 1 ldData 2;...   (1: the model accepts the program)
+
+use @vesper/ebpf-host::asm::{Asm, AsmError, Label, asm_new};
+use @vesper/ebpf-host::env::env_new;
+use @vesper/ebpf-host::mitigator::{
+    MitigatorConfig,
+    build_mitigator_program,
+    default_mitigator_config,
+};
+use @vesper/ebpf-host::program::Program;
+use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, Size};
+use @vesper/ebpf::program::ProgramType;
+use @vesper/ebpf::text::same;
+use @vesper/ebpf::verify::{default_policy, verify_with};
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const SEMICOLON: u8 = 59;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const PT_REGS_SIZE: i64 = 168;
+const ENV_PT_REGS_SIZE: u64 = 168;
+const FIXTURE_THRESHOLD: u64 = 2;
+const FIXTURE_ROWS: u64 = 21;
+const BOUNDS_PROGRAMS: u64 = 7;
+const XDP_PASS: u64 = 2;
+const R0: u8 = 0;
+const R1: u8 = 1;
+const R9: u8 = 9;
+
+fn model_data() -> Str {
+    include_str("data/mitigator-model.txt")
+}
+
+// The index of the first `by` at or after `from` and before `end`, or `end`.
+fn find(in s: Slice[u8], from: u64, end: u64, by: u8) -> u64 {
+    for i in from..end {
+        if s.try_get(i).unwrap_or(0) == by {
+            return i;
+        }
+    }
+    end
+}
+
+fn number(in s: Slice[u8], from: u64, end: u64) -> u64 {
+    let mut r#out: u64 = 0;
+    for i in from..end {
+        let c = s.try_get(i).unwrap_or(0);
+        if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+            r#out = r#out *% 10 +% widen_u64(c -% DIGIT_ZERO);
+        }
+    }
+    r#out
+}
+
+fn numbers(in s: Slice[u8], from: u64, end: u64, by: u8) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at = from;
+    loop {
+        if !(at < end) {
+            break;
+        }
+        let stop = find(in s, at, end, by);
+        r#out.push(number(in s, at, stop));
+        at = stop +% 1;
+    }
+    r#out
+}
+
+// The text of the `n`th line starting with `key` and a space, as a span.
+fn line(key: Str, n: u64) -> (u64, u64) {
+    let s = model_data().as_bytes();
+    let wanted = key.as_bytes();
+    let k = wanted.len();
+    let mut seen: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if !(start < s.len()) {
+            break;
+        }
+        let stop = find(in s, start, s.len(), NEWLINE);
+        if start +% k < stop
+            && same(in s[start..start +% k], in wanted)
+            && s.try_get(start +% k).unwrap_or(0) == SPACE
+        {
+            if seen == n {
+                return (start +% k +% 1, stop);
+            }
+            seen = seen +% 1;
+        }
+        start = stop +% 1;
+    }
+    (0, 0)
+}
+
+fn push_be(inout p: ChunkSeq[u8], v: u64, bytes: u64) {
+    for i in 0..bytes {
+        let shift = wrapping_u32((bytes -% 1 -% i) *% 8);
+        p.push(wrapping_u8(wrapping_shr_u64(v, shift)));
+    }
+}
+
+fn zeros(inout p: ChunkSeq[u8], n: u64) {
+    for i in 0..n {
+        p.push(0);
+    }
+}
+
+// The Lean file's `mkPacket`.
+fn packet(ether: u64, proto: u64, flags: u64, src: u64, ihl: u64) -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..12_u64 {
+        p.push(2);
+    }
+    push_be(inout p, ether, 2);
+    p.push(wrapping_u8(64 +% ihl % 16));
+    zeros(inout p, 8);
+    p.push(wrapping_u8(proto));
+    zeros(inout p, 2);
+    push_be(inout p, src, 4);
+    zeros(inout p, 4);
+    let options = if ihl > 5 { 4 *% (ihl -% 5) } else { 0 };
+    zeros(inout p, options);
+    zeros(inout p, 2);
+    push_be(inout p, 443, 2);
+    zeros(inout p, 8);
+    p.push(80);
+    p.push(wrapping_u8(flags));
+    zeros(inout p, 6);
+    p
+}
+
+// The action codes the mitigator returns for the fixture packets, in one
+// environment, against the codes the Lean model computes.
+fn fixture_ok() -> bool {
+    let defaults = default_mitigator_config();
+    let cfg = MitigatorConfig {
+        pps_threshold: FIXTURE_THRESHOLD,
+        max_sources: defaults.max_sources,
+        ring_bytes: defaults.ring_bytes,
+    };
+    match build_mitigator_program(cfg, PT_REGS_SIZE) {
+        Result::Ok(program) => {
+            let s = model_data().as_bytes();
+            let (from, end) = line("fixture", 0);
+            let (codes_from, codes_end) = line("codes", 0);
+            let codes = numbers(in s, codes_from, codes_end, COMMA);
+            let mut env = env_new(in program, ENV_PT_REGS_SIZE);
+            let mut at = from;
+            let mut rows: u64 = 0;
+            let mut ok = true;
+            loop {
+                if !(at < end) {
+                    break;
+                }
+                let stop = find(in s, at, end, SEMICOLON);
+                let row = numbers(in s, at, stop, COMMA);
+                let p = packet(
+                    row.try_get(0).unwrap_or(0),
+                    row.try_get(1).unwrap_or(0),
+                    row.try_get(2).unwrap_or(0),
+                    row.try_get(3).unwrap_or(0),
+                    row.try_get(4).unwrap_or(0),
+                );
+                match env.run_xdp(in program, in p.as_slice()) {
+                    Result::Ok(done) => {
+                        ok = done.ret == codes.try_get(rows).unwrap_or(0) && ok;
+                    },
+                    Result::Err(e) => {
+                        ok = false;
+                    },
+                }
+                rows = rows +% 1;
+                at = stop +% 1;
+            }
+            ok && rows == FIXTURE_ROWS && codes.len() == FIXTURE_ROWS
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn mnemonic_is(in s: Slice[u8], from: u64, end: u64, name: Str) -> bool {
+    same(in s[from..end], in name.as_bytes())
+}
+
+// One model instruction, `name arg..`. Model registers are BPF registers,
+// and `r9` is the scratch register of the bounds check.
+fn assemble(inout a: Asm, in s: Slice[u8], from: u64, end: u64, past: Label) -> bool
+    eff [Fail[AsmError]] {
+    let name_end = find(in s, from, end, SPACE);
+    let args = numbers(in s, name_end +% 1, end, SPACE);
+    let x = args.try_get(0).unwrap_or(0);
+    let y = args.try_get(1).unwrap_or(0);
+    let z = args.try_get(2).unwrap_or(0);
+    let dst = wrapping_u8(x);
+    let src = wrapping_u8(y);
+    let imm = wrapping_i32(wrapping_u32(y));
+    if mnemonic_is(in s, from, name_end, "ldData") {
+        a.ldx(Size::W, dst, R1, 0);
+    } else if mnemonic_is(in s, from, name_end, "ldDataEnd") {
+        a.ldx(Size::W, dst, R1, 4);
+    } else if mnemonic_is(in s, from, name_end, "movImm") {
+        a.mov64(dst, Operand::Imm(imm));
+    } else if mnemonic_is(in s, from, name_end, "mov") {
+        a.mov64(dst, Operand::Reg(src));
+    } else if mnemonic_is(in s, from, name_end, "addImm") {
+        a.alu64(AluOp::Add, dst, Operand::Imm(imm));
+    } else if mnemonic_is(in s, from, name_end, "andImm") {
+        a.alu64(AluOp::And, dst, Operand::Imm(imm));
+    } else if mnemonic_is(in s, from, name_end, "mulImm") {
+        a.alu64(AluOp::Mul, dst, Operand::Imm(imm));
+    } else if mnemonic_is(in s, from, name_end, "addReg") {
+        a.alu64(AluOp::Add, dst, Operand::Reg(src));
+    } else if mnemonic_is(in s, from, name_end, "exitIfPast") {
+        a.mov64(R9, Operand::Reg(dst));
+        a.alu64(AluOp::Add, R9, Operand::Imm(imm));
+        a.jmp(JmpOp::Gt, R9, Operand::Reg(wrapping_u8(z)), past);
+    } else if mnemonic_is(in s, from, name_end, "ldxb") {
+        a.ldx(Size::B, dst, src, wrapping_i16(wrapping_u16(z)));
+    } else {
+        return false;
+    }
+    true
+}
+
+// The BPF of one bounds program: `r0` is `XDP_PASS` throughout.
+fn bounds_program(from: u64, end: u64) -> Program eff [Fail[AsmError]] {
+    let s = model_data().as_bytes();
+    let mut a = asm_new();
+    let past = a.label();
+    a.mov64(R0, Operand::Imm(wrapping_i32(wrapping_u32(XDP_PASS))));
+    let mut at = from;
+    let mut known = true;
+    loop {
+        if !(at < end) {
+            break;
+        }
+        let stop = find(in s, at, end, SEMICOLON);
+        known = assemble(inout a, in s, at, stop, past) && known;
+        at = stop +% 1;
+    }
+    a.bind(past);
+    a.exit();
+    let mut program = a.finish("bounds", ProgramType::Xdp);
+    program.base.license.clear();
+    program.base.license.extend(in "GPL".as_bytes());
+    if !known {
+        program.base.insns.clear();
+    }
+    program
+}
+
+// The packet lengths an accepted program runs over.
+fn push_lengths(inout r#out: ChunkSeq[u64]) {
+    r#out.push(0);
+    r#out.push(14);
+    r#out.push(33);
+    r#out.push(34);
+    r#out.push(35);
+    r#out.push(60);
+    r#out.push(74);
+    r#out.push(128);
+}
+
+// The verifier reaches the model's verdict, rejecting on a memory rule, and
+// an accepted program runs without a fault on packets of every length.
+fn bounds_ok(n: u64) -> bool eff [Fail[AsmError]] {
+    let s = model_data().as_bytes();
+    let (from, end) = line("bounds", n);
+    if from == end {
+        return false;
+    }
+    let accepted = number(in s, from, from +% 1) == 1;
+    let program = bounds_program(from +% 2, end);
+    if program.base.insns.is_empty() {
+        return false;
+    }
+    let verdict = verify_with(in program.base, PT_REGS_SIZE, default_policy());
+    if verdict.accepted != accepted {
+        return false;
+    }
+    if !accepted {
+        let rule = verdict.rule.as_slice();
+        return rule.len() > 4 && same(in rule[0..4], in "mem.".as_bytes());
+    }
+    let mut lengths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    push_lengths(inout lengths);
+    let mut ok = true;
+    for k in 0..lengths.len() {
+        let length = lengths.try_get(k).unwrap_or(0);
+        let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for b in 0..length {
+            p.push(wrapping_u8(b *% 37 +% 5));
+        }
+        let mut env = env_new(in program, ENV_PT_REGS_SIZE);
+        match env.run_xdp(in program, in p.as_slice()) {
+            Result::Ok(done) => {
+                ok = done.ret == XDP_PASS && ok;
+            },
+            Result::Err(e) => {
+                ok = false;
+            },
+        }
+    }
+    ok
+}
+
+pub fn model_ok() -> bool {
+    handle Fail[AsmError] in {
+        let mut ok = fixture_ok();
+        for n in 0..BOUNDS_PROGRAMS {
+            ok = bounds_ok(n) && ok;
+        }
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}

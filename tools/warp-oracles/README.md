@@ -1,21 +1,34 @@
 # Warp test oracles
 
-Rust peers that check the Vesper Prism HTTP/3 endpoint against independent implementations: the
-Rust Warp endpoint (`vesper-warp`, `vesper-warp-shard`, `vesper-warp-umem`) and `quinn-proto`. They
-run by hand. This directory is a Cargo workspace of its own, with its own `Cargo.lock`. The root
-workspace does not list it, and no Bazel target, CI job, Aspect task or flip gate builds or runs
-it, so the root `Cargo.lock` and the Bazel graph do not carry `quinn-proto`.
+The Rust Warp stack and the Rust peers that check the Vesper Warp and Prism HTTP/3 libraries against
+independent implementations. They run by hand. This directory is a Cargo workspace of its own, with
+its own `Cargo.lock`. The root workspace does not list it, and no Bazel target, CI job or flip gate
+builds or runs it, so the root `Cargo.lock` and the Bazel graph do not carry `quinn-proto`.
 
-| Crate | Oracle for | Vesper implementation |
-| --- | --- | --- |
-| `prism-h3` (`oracle-prism-h3`) | the Rust Warp endpoint and `quinn-proto` as peers of the Prism H3 endpoint, and the adapter that serves HTTP/3 over the Rust Warp endpoint | `crates/vesper-prism-h3/vesper` (the `vesper-endpoint` feature) |
-| `warp-streams` (`oracle-warp-streams`) | the Rust `StreamSet` of `vesper-warp`: a recorder that drives it with a seeded generator and writes the calls and answers | `packages/vesper-warp-streams`, replayed by `tests/goldens/warp-streams` |
+## Crates
+
+| Crate | What it is |
+| --- | --- |
+| `vesper-warp` | the Rust Warp QUIC endpoint and its packet, recovery and stream layers over `packages/vesper-warp` and `packages/vesper-warp-streams` |
+| `vesper-warp-bbr`, `-crypto`, `-tls`, `-umem` | the Rust hosts of the Vesper packages of the same names |
+| `vesper-warp-shard`, `-tcp`, `-wheel` | connection tiles and RSS steering, the sans-I/O TCP endpoint and the timing wheel; their Vesper sources are in each crate's `vesper/` directory |
+| `prism-h3` (`oracle-prism-h3`) | the Rust Warp endpoint and `quinn-proto` as peers of the Prism H3 endpoint, and the adapter that serves HTTP/3 over the Rust Warp endpoint |
+| `warp-tls` (`oracle-warp-tls`) | rustls, `quinn-proto` and the Rust Warp stack as peers of the Vesper TLS, BBR, cache and retry libraries |
+
+## Suites
 
 | Suite | What it compares |
 | --- | --- |
-| `quinn_datagrams` | QUIC DATAGRAM frames (RFC 9221) and HTTP/3 datagram scheduling against `quinn-proto` |
-| `warp_prism` | request, response, stream-scheduling and priority behavior against the Rust Warp endpoint |
-| `warp_webtransport` | WebTransport sessions and streams against the Rust Warp endpoint |
+| `oracle-prism-h3` `quinn_datagrams` | QUIC DATAGRAM frames (RFC 9221) and HTTP/3 datagram scheduling against `quinn-proto` |
+| `oracle-prism-h3` `warp_prism` | request, response, stream-scheduling and priority behavior against the Rust Warp endpoint |
+| `oracle-prism-h3` `warp_webtransport` | WebTransport sessions and streams against the Rust Warp endpoint |
+| `oracle-warp-tls` `differential` | the Vesper TLS 1.3 handshake and QUIC packet paths against rustls and `quinn-proto` |
+| `oracle-warp-tls` `bbr` | the Vesper scheduler against Warp's `QuicBbr` adapter |
+| `oracle-warp-tls` `cache` | allocations of the Vesper packet loop (Linux) |
+| `oracle-warp-tls` `retry` | Retry and resumption with a rustls server (Linux) |
+
+The tests of each Warp crate are its own checks. The divergence tests (`tests/divergence.rs`) run
+when their variables name a test binary built with `--features vesper-port-divergent`.
 
 ## Run
 
@@ -24,28 +37,17 @@ cd tools/warp-oracles
 cargo +1.100.0 test --locked
 ```
 
-`vesper-prism-h3` builds its Vesper package from its build script, so `VESPER_PORT_COMPILER` must
-name a `vesper` binary (for example the bootstrap compiler or `bazel build //:vesper_shipped`; see
-`docs/maintenance/porting-a-crate.md`).
+The build scripts compile the Vesper packages, so `VESPER_PORT_COMPILER` must name a `vesper` binary
+(for example the bootstrap compiler or `bazel build //:vesper_shipped`; see
+`docs/maintenance/porting-a-crate.md`). The committed bindings are the shipped compiler's. With another
+compiler, set `VESPER_PORT_BLESS=1` and discard the rewritten `port/*.rs` files afterwards.
 
-Run them when you change the Vesper endpoint, its HTTP/3 framing or its scheduling, and compare
-the verdicts. `crates/vesper-prism-h3/interop` also depends on `oracle-prism-h3` for its Warp
-software NIC peer.
-
-## Record the stream-layer golden
-
-```sh
-cd tools/warp-oracles
-cargo +1.100.0 run -p oracle-warp-streams -- ../../tests/goldens/warp-streams/data/warp-streams.calls
-```
-
-Optional arguments after the output path set the number of connections and the operations per connection (30 and 300 by default, which meet the replay's coverage floors).
-`aspect acceptance test-goldens` replays the file against `@vesper/warp-streams` and requires every
-recorded answer to match.
+Run the suites when you change the Vesper libraries they cover, and compare the verdicts.
+`crates/vesper-prism-h3/interop` also uses `oracle-prism-h3` for its Warp software NIC peer.
 
 ## Rules
 
 - Do not add this workspace to the root `Cargo.toml`, and do not give a crate here a Bazel target or
   a workflow.
-- Keep the fixture paths in the tests pointing at `crates/vesper-prism-h3/tests`,
-  `crates/vesper-warp-tls/tests` and `crates/vesper-crypto-sys/tests`.
+- Keep the fixture paths in the tests pointing at `vesper-warp-tls/tests`, `crates/vesper-prism-h3/tests`,
+  `crates/vesper-chorus/tests` and `crates/vesper-crypto-sys/tests`.

@@ -1,0 +1,323 @@
+// A program and its maps (`Program`, `MapDef`): what the assembler builds
+// and the ELF writer, the loader and the interpreter environment read.
+
+use @vesper/ebpf::insn::RawInsn;
+use @vesper/ebpf::prog::{MAP_WORD_NAME_END, MAP_WORD_NAME_START, Prog, prog_new, word};
+use @vesper/ebpf::program::{
+    MAP_ARRAY_KEY_SIZE,
+    MAP_KEY_SIZE,
+    MAP_OK,
+    MAP_PROG_ARRAY_VALUE_SIZE,
+    MAP_RINGBUF_BYTES,
+    MAP_RINGBUF_SIZES,
+    MAP_ZERO_SIZE,
+    MapKind,
+    ProgramType,
+    map_kernel_type,
+    map_validate,
+};
+use @vesper/ebpf::text::{put, put_debug_str, same};
+use self::core::CoreSpec;
+use self::text::{bytes_copy, bytes_of, words_copy};
+
+// A program array's key (an index) and value (a program fd) sizes.
+const U32_MAX: u64 = 4294967295;
+const PROG_ARRAY_KEY_SIZE: u64 = 4;
+const PROG_ARRAY_VALUE_SIZE: u64 = 4;
+// The license the assembler gives a program.
+pub const DEFAULT_LICENSE: Str = "Dual MIT/GPL";
+
+// Words per line record: slot, file start, file end, text start, text end,
+// line, column. Strings live in the program's pool.
+pub const LINE_WORDS: u64 = 7;
+pub const LINE_WORD_SLOT: u64 = 0;
+pub const LINE_WORD_FILE_START: u64 = 1;
+pub const LINE_WORD_FILE_END: u64 = 2;
+pub const LINE_WORD_TEXT_START: u64 = 3;
+pub const LINE_WORD_TEXT_END: u64 = 4;
+pub const LINE_WORD_NUMBER: u64 = 5;
+pub const LINE_WORD_COLUMN: u64 = 6;
+
+pub struct MapDef {
+    pub name: ChunkSeq[u8],
+    pub kind: MapKind,
+    pub key_size: u64,
+    pub value_size: u64,
+    pub max_entries: u64,
+    pub flags: u64,
+}
+
+pub fn map_def(
+    name: Str,
+    kind: MapKind,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+) -> MapDef {
+    MapDef { name: bytes_of(name), kind, key_size, value_size, max_entries, flags: 0 }
+}
+
+pub fn ringbuf_def(name: Str, bytes: u64) -> MapDef {
+    map_def(name, MapKind::RingBuf, 0, 0, bytes)
+}
+
+// A program array of `slots` tail-call targets.
+pub fn prog_array_def(name: Str, slots: u64) -> MapDef {
+    map_def(name, MapKind::ProgArray, PROG_ARRAY_KEY_SIZE, PROG_ARRAY_VALUE_SIZE, slots)
+}
+
+// Words per relocation record: slot, kind, then the start and length of the
+// root's word tree and of the access path in `relo_words`, and of the root's
+// names in `relo_text`.
+const RELO_WORDS: u64 = 8;
+const R_SLOT: u64 = 0;
+const R_KIND: u64 = 1;
+const R_TREE_AT: u64 = 2;
+const R_TREE_LEN: u64 = 3;
+const R_ACCESS_AT: u64 = 4;
+const R_ACCESS_LEN: u64 = 5;
+const R_TEXT_AT: u64 = 6;
+const R_TEXT_LEN: u64 = 7;
+
+pub struct Program {
+    // Name, type, slots, license, maps, map relocations, subprogram
+    // symbols and kfunc calls.
+    pub base: Prog,
+    // Attach target appended to the ELF section name (empty: none).
+    pub attach: ChunkSeq[u8],
+    // Source line records, sorted by slot.
+    pub lines: ChunkSeq[u64],
+    // CO-RE relocation records and the pools they index.
+    pub relos: ChunkSeq[u64],
+    pub relo_words: ChunkSeq[u64],
+    pub relo_text: ChunkSeq[u8],
+}
+
+pub fn program_new() -> Program {
+    Program {
+        base: prog_new(),
+        attach: ChunkSeq::new[u8](),
+        lines: ChunkSeq::new[u64](),
+        relos: ChunkSeq::new[u64](),
+        relo_words: ChunkSeq::new[u64](),
+        relo_text: ChunkSeq::new[u8](),
+    }
+}
+
+// The bytes of the pool from `start` to `end`.
+pub fn pool_text(in p: Prog, start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in start..end {
+        r#out.push(p.pool.try_get(k).unwrap_or(0));
+    }
+    r#out
+}
+
+impl Program {
+    pub fn relo_count(in self) -> u64 {
+        self.relos.len() / RELO_WORDS
+    }
+
+    pub fn relo_slot(in self, i: u64) -> u64 {
+        word(in self.relos, i *% RELO_WORDS +% R_SLOT)
+    }
+
+    pub fn relo_kind(in self, i: u64) -> u64 {
+        word(in self.relos, i *% RELO_WORDS +% R_KIND)
+    }
+
+    // A copy of the spec of relocation `i`.
+    pub fn relo_spec(in self, i: u64) -> CoreSpec {
+        let base = i *% RELO_WORDS;
+        let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let tree_at = word(in self.relos, base +% R_TREE_AT);
+        for k in 0..word(in self.relos, base +% R_TREE_LEN) {
+            words.push(word(in self.relo_words, tree_at +% k));
+        }
+        let mut access: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let access_at = word(in self.relos, base +% R_ACCESS_AT);
+        for k in 0..word(in self.relos, base +% R_ACCESS_LEN) {
+            access.push(word(in self.relo_words, access_at +% k));
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let text_at = word(in self.relos, base +% R_TEXT_AT);
+        for k in 0..word(in self.relos, base +% R_TEXT_LEN) {
+            text.push(self.relo_text.try_get(text_at +% k).unwrap_or(0));
+        }
+        CoreSpec { kind: self.relo_kind(i), words, text, access }
+    }
+
+    // Record a CO-RE relocation of the instruction at `slot`.
+    pub fn add_relo(inout self.{relos, relo_words, relo_text}, slot: u64, in spec: CoreSpec) {
+        self.relos.push(slot);
+        self.relos.push(spec.kind);
+        self.relos.push(self.relo_words.len());
+        self.relos.push(spec.words.len());
+        self.relo_words.extend(in spec.words.as_slice());
+        self.relos.push(self.relo_words.len());
+        self.relos.push(spec.access.len());
+        self.relo_words.extend(in spec.access.as_slice());
+        self.relos.push(self.relo_text.len());
+        self.relos.push(spec.text.len());
+        self.relo_text.extend(in spec.text.as_slice());
+    }
+
+    pub fn clear_relos(inout self.{relos, relo_words, relo_text}) {
+        self.relos = ChunkSeq::new[u64]();
+        self.relo_words = ChunkSeq::new[u64]();
+        self.relo_text = ChunkSeq::new[u8]();
+    }
+
+    pub fn line_count(in self) -> u64 {
+        self.lines.len() / LINE_WORDS
+    }
+
+    pub fn line_word(in self, i: u64, k: u64) -> u64 {
+        word(in self.lines, i *% LINE_WORDS +% k)
+    }
+
+    pub fn map_name(in self, m: u64) -> ChunkSeq[u8] {
+        pool_text(
+            in self.base,
+            self.base.map_word(m, MAP_WORD_NAME_START),
+            self.base.map_word(m, MAP_WORD_NAME_END),
+        )
+    }
+
+    // Set the program's name.
+    pub fn set_name(inout self.{base.name}, in name: Slice[u8]) {
+        self.base.name = bytes_copy(in name);
+    }
+
+    pub fn set_attach(inout self.{attach}, name: Str) {
+        self.attach = bytes_of(name);
+    }
+}
+
+// The index of the map named `name`, or the map count.
+pub fn find_map(in p: Prog, in name: Slice[u8]) -> u64 {
+    for m in 0..p.map_count() {
+        let own = pool_text(
+            in p,
+            p.map_word(m, MAP_WORD_NAME_START),
+            p.map_word(m, MAP_WORD_NAME_END),
+        );
+        if same(in own.as_slice(), in name) {
+            return m;
+        }
+    }
+    p.map_count()
+}
+
+// `BPF_OBJ_NAME_LEN`: a map name holds at most 15 bytes and a NUL.
+const MAP_NAME_LIMIT: u64 = 16;
+const ASCII_END: u8 = 128;
+// A name the library accepts, for the rules that do not concern the name.
+const ANY_NAME: Str = "m";
+
+fn name_allowed(in name: Slice[u8]) -> bool {
+    if name.is_empty() || name.len() >= MAP_NAME_LIMIT {
+        return false;
+    }
+    for i in 0..name.len() {
+        if name.try_get(i).unwrap_or(0) >= ASCII_END {
+            return false;
+        }
+    }
+    true
+}
+
+// Kernel `map_alloc_check` rules for the supported kinds: the message of
+// the rule that fails, or an empty text.
+pub fn map_error(in def: MapDef) -> ChunkSeq[u8] {
+    if !name_allowed(in def.name) {
+        let mut m = bytes_of("map name ");
+        put_debug_str(inout m, in def.name.as_slice());
+        put(inout m, " must be 1..=15 ASCII bytes");
+        return m;
+    }
+    // The rules below read 32-bit fields, as the kernel's `map_create` attribute does.
+    if def.key_size > U32_MAX || def.value_size > U32_MAX || def.max_entries > U32_MAX {
+        return bytes_of("map key size, value size and max_entries must fit in 32 bits");
+    }
+    let code = map_validate(
+        in ANY_NAME,
+        def.kind,
+        wrapping_u32(def.key_size),
+        wrapping_u32(def.value_size),
+        wrapping_u32(def.max_entries),
+    );
+    bytes_of(map_rule(code))
+}
+
+fn map_rule(code: u64) -> Str {
+    if code == MAP_OK {
+        ""
+    } else if code == MAP_RINGBUF_SIZES {
+        "ringbuf key and value size must be 0"
+    } else if code == MAP_RINGBUF_BYTES {
+        "ringbuf size must be a power of two >= 4096"
+    } else if code == MAP_ZERO_SIZE {
+        "max_entries and value_size must be nonzero"
+    } else if code == MAP_ARRAY_KEY_SIZE {
+        "array maps have 4-byte keys"
+    } else if code == MAP_PROG_ARRAY_VALUE_SIZE {
+        "program arrays have 4-byte values"
+    } else if code == MAP_KEY_SIZE {
+        "key size must be 1..=512"
+    } else {
+        "value size too large"
+    }
+}
+
+pub fn kernel_type_of(kind: MapKind) -> u64 {
+    widen_u64(map_kernel_type(kind))
+}
+
+fn insns_copy(in s: Slice[RawInsn]) -> ChunkSeq[RawInsn] {
+    let mut r#out: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    for i in 0..s.len() {
+        match s.try_get(i) {
+            Option::Some(r) => r#out.push(r),
+            Option::None => (),
+        }
+    }
+    r#out
+}
+
+fn bytes_clone(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    bytes_copy(in s.as_slice())
+}
+
+fn words_clone(in s: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    words_copy(in s.as_slice())
+}
+
+pub fn prog_copy(in p: Prog) -> Prog {
+    Prog {
+        name: bytes_clone(in p.name),
+        ptype: p.ptype,
+        insns: insns_copy(in p.insns),
+        license: bytes_clone(in p.license),
+        pool: bytes_clone(in p.pool),
+        maps: words_clone(in p.maps),
+        fns: words_clone(in p.fns),
+        kfuncs: words_clone(in p.kfuncs),
+        map_relocs: words_clone(in p.map_relocs),
+        core_count: p.core_count,
+        core: words_clone(in p.core),
+        core_strs: bytes_clone(in p.core_strs),
+        core_ids: words_clone(in p.core_ids),
+    }
+}
+
+pub fn program_copy(in p: Program) -> Program {
+    Program {
+        base: prog_copy(in p.base),
+        attach: bytes_clone(in p.attach),
+        lines: words_clone(in p.lines),
+        relos: words_clone(in p.relos),
+        relo_words: words_clone(in p.relo_words),
+        relo_text: bytes_clone(in p.relo_text),
+    }
+}

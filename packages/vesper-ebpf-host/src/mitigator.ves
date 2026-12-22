@@ -1,0 +1,93 @@
+// The SYN flood mitigator as a verified program. The instructions come from
+// `@vesper/ebpf::mitigator`; this adds its maps, license and verification.
+
+use @vesper/ebpf::insn::{RawInsn, raw_zero};
+use @vesper/ebpf::mitigator::build_mitigator;
+use @vesper/ebpf::program::{MapKind, ProgramType};
+use @vesper/ebpf::verify::{default_policy, verify_with};
+use self::asm::{Asm, AsmError, asm_new};
+use self::builder::{BuildError, rejection};
+use self::program::{Program, map_def, ringbuf_def};
+
+const PROGRAM_NAME: Str = "mitigate_syn_flood";
+// Index of the per-source SYN counter map and of the alert ring buffer in
+// the program's maps.
+pub const COUNTS_MAP: u64 = 0;
+pub const ALERTS_MAP: u64 = 1;
+// Counter map key (the source address) and value (the SYN count) sizes.
+const COUNT_KEY_SIZE: u64 = 4;
+const COUNT_VALUE_SIZE: u64 = 8;
+// Words of map relocations the generator fills: three (slot, map) pairs.
+const RELOC_PAIRS: u64 = 3;
+const RELOC_STRIDE: u64 = 2;
+const DEFAULT_PPS_THRESHOLD: u64 = 64;
+const DEFAULT_MAX_SOURCES: u32 = 65536;
+const DEFAULT_RING_BYTES: u32 = 65536;
+
+pub copy struct MitigatorConfig {
+    // SYNs per source allowed before dropping.
+    pub pps_threshold: u64,
+    // Capacity of the per-source counter map.
+    pub max_sources: u32,
+    // Ring buffer size in bytes (a power of two, at least 4096).
+    pub ring_bytes: u32,
+}
+
+pub fn default_mitigator_config() -> MitigatorConfig {
+    MitigatorConfig {
+        pps_threshold: DEFAULT_PPS_THRESHOLD,
+        max_sources: DEFAULT_MAX_SOURCES,
+        ring_bytes: DEFAULT_RING_BYTES,
+    }
+}
+
+fn assemble(cfg: MitigatorConfig) -> Program eff [Fail[AsmError]] {
+    let mut relocs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..RELOC_PAIRS *% RELOC_STRIDE {
+        relocs.push(0);
+    }
+    let mut error: u64 = 0;
+    let words = relocs.len();
+    let insns = build_mitigator(
+        cfg.pps_threshold,
+        cfg.max_sources,
+        cfg.ring_bytes,
+        inout relocs[0..words],
+        inout error,
+    );
+    let mut a = asm_new();
+    // `map` refuses the sizes the generator reports in `error`.
+    let counts = map_def(
+        "syn_counts",
+        MapKind::PerCpuHash,
+        COUNT_KEY_SIZE,
+        COUNT_VALUE_SIZE,
+        widen_u64(cfg.max_sources),
+    );
+    a.map(in counts);
+    let alerts = ringbuf_def("syn_alerts", widen_u64(cfg.ring_bytes));
+    a.map(in alerts);
+    for i in 0..insns.len() {
+        a.raw(insns.try_get(i).unwrap_or(raw_zero()));
+    }
+    let mut program = a.finish(PROGRAM_NAME, ProgramType::Xdp);
+    program.base.map_relocs.extend(in relocs.as_slice());
+    program
+}
+
+// Assemble and verify the mitigator. `pt_regs` is the target's
+// `struct pt_regs` size.
+pub fn build_mitigator_program(cfg: MitigatorConfig, pt_regs: i64) -> Result[Program, BuildError] {
+    handle Fail[AsmError] in {
+        let program = assemble(cfg);
+        let verdict = verify_with(in program.base, pt_regs, default_policy());
+        if verdict.accepted {
+            Result::Ok[Program, BuildError](program)
+        } else {
+            Result::Err[Program, BuildError](rejection(sink verdict))
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Program, BuildError](BuildError::BuildAsm(e)),
+    }
+}

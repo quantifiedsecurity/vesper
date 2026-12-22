@@ -1,0 +1,799 @@
+// A seeded generator of random XDP programs, biased towards programs that are close to
+// verifiable, with random packets for them.
+
+use @vesper/ebpf-host::asm::{Asm, AsmError, Label, asm_new};
+use @vesper/ebpf-host::program::{Program, map_def, program_copy, ringbuf_def};
+use @vesper/ebpf::insn::{
+    AluOp,
+    AtomicOp,
+    Endian,
+    JmpOp,
+    Operand,
+    Size,
+    raw_from_bytes,
+    raw_to_bytes,
+    size_bytes,
+};
+use @vesper/ebpf::program::{MapKind, ProgramType};
+use @vesper/ebpf::text::{byte_at, udiv, urem};
+
+// xorshift64*.
+const RNG_SHIFT_A: u32 = 12;
+const RNG_SHIFT_B: u32 = 25;
+const RNG_SHIFT_C: u32 = 27;
+const RNG_MULTIPLIER: u64 = 2685821657736338717;
+const PERCENT: u64 = 100;
+
+// Registers.
+pub const R0: u8 = 0;
+pub const R1: u8 = 1;
+pub const R2: u8 = 2;
+pub const R3: u8 = 3;
+pub const R4: u8 = 4;
+pub const R5: u8 = 5;
+pub const R6: u8 = 6;
+pub const R7: u8 = 7;
+pub const R8: u8 = 8;
+pub const R9: u8 = 9;
+pub const R10: u8 = 10;
+
+// Helper ids (`enum bpf_func_id`).
+const MAP_LOOKUP_ELEM: i32 = 1;
+const MAP_UPDATE_ELEM: i32 = 2;
+const KTIME_GET_NS: i32 = 5;
+const GET_PRANDOM_U32: i32 = 7;
+const GET_SMP_PROCESSOR_ID: i32 = 8;
+const RINGBUF_RESERVE: i32 = 131;
+const RINGBUF_SUBMIT: i32 = 132;
+const RINGBUF_DISCARD: i32 = 133;
+
+// The maps: a hash of u32 to u64, an array of 16-byte values and a ring buffer.
+const HASH_KEY_BYTES: u64 = 4;
+const HASH_VALUE_BYTES: u64 = 8;
+const HASH_ENTRIES: u64 = 64;
+const ARRAY_VALUE_BYTES: u64 = 16;
+const ARRAY_ENTRIES: u64 = 4;
+const RING_BYTES: u64 = 4096;
+
+// `struct xdp_md` offsets of `data` and `data_end`, and those of `__sk_buff`.
+const XDP_DATA: i16 = 0;
+const XDP_DATA_END: i16 = 4;
+const SKB_DATA: i16 = 76;
+const TRACEPOINT_BASE: i16 = 8;
+// `BPF_LDX | BPF_MEM | BPF_W`.
+const CODE_LDX_W: u8 = 97;
+const INSN_BYTES: u64 = 8;
+const BYTE: u64 = 256;
+const OFF_AT: u64 = 2;
+
+// The largest number of bytes of a packet the program checks, and of a packet.
+const CHECKED_LIMIT: u64 = 70;
+const PACKET_LIMIT: u64 = 100;
+// An Ethernet, IPv4 and TCP header, and the fields that make a packet one.
+const HEADERS_BYTES: u64 = 54;
+const ETHERTYPE_HI: u64 = 12;
+const ETHERTYPE_LO: u64 = 13;
+const ETHERTYPE_IPV4_HI: u8 = 8;
+const IP_PROTOCOL_AT: u64 = 23;
+const PROTOCOL_TCP: u8 = 6;
+
+// XDP actions.
+const XDP_PASS: i32 = 2;
+const XDP_ACTIONS: u64 = 4;
+// The items in one program.
+const ITEMS: u64 = 14;
+const PROGRAM_NAME: Str = "fuzz";
+
+pub struct Rng {
+    pub seed: u64,
+}
+
+pub fn rng_new(seed: u64) -> Rng {
+    Rng { seed }
+}
+
+impl Rng {
+    pub fn next(inout self) -> u64 {
+        let mut x = self.seed;
+        x = x ^ (x >> RNG_SHIFT_A);
+        x = x ^ wrapping_shl_u64(x, RNG_SHIFT_B);
+        x = x ^ (x >> RNG_SHIFT_C);
+        self.seed = x;
+        x *% RNG_MULTIPLIER
+    }
+
+    // Below `n` (which is not zero).
+    pub fn below(inout self, n: u64) -> u64 {
+        let v = self.next();
+        urem(v, n)
+    }
+
+    pub fn chance(inout self, pct: u64) -> bool {
+        self.below(PERCENT) < pct
+    }
+}
+
+fn scalar_reg(i: u64) -> u8 {
+    if i == 0 {
+        R0
+    } else if i == 1 {
+        R5
+    } else if i == 2 {
+        R7
+    } else if i == 3 {
+        R8
+    } else {
+        R9
+    }
+}
+
+const SCALAR_REGS: u64 = 5;
+
+fn pick_scalar(inout rng: Rng) -> u8 {
+    scalar_reg(rng.below(SCALAR_REGS))
+}
+
+fn pick_stored(inout rng: Rng) -> u8 {
+    scalar_reg(2 +% rng.below(3))
+}
+
+const ALU_CHOICES: u64 = 13;
+
+fn alu_op(i: u64) -> AluOp {
+    if i == 0 {
+        AluOp::Add
+    } else if i == 1 {
+        AluOp::Sub
+    } else if i == 2 {
+        AluOp::Mul
+    } else if i == 3 {
+        AluOp::Div
+    } else if i == 4 {
+        AluOp::Or
+    } else if i == 5 {
+        AluOp::And
+    } else if i == 6 {
+        AluOp::Lsh
+    } else if i == 7 {
+        AluOp::Rsh
+    } else if i == 8 {
+        AluOp::Mod
+    } else if i == 9 {
+        AluOp::Xor
+    } else if i == 10 {
+        AluOp::Mov
+    } else if i == 11 {
+        AluOp::Arsh
+    } else {
+        AluOp::Neg
+    }
+}
+
+const JMP_CHOICES: u64 = 11;
+
+pub fn jmp_op(i: u64) -> JmpOp {
+    if i == 0 {
+        JmpOp::Eq
+    } else if i == 1 {
+        JmpOp::Gt
+    } else if i == 2 {
+        JmpOp::Ge
+    } else if i == 3 {
+        JmpOp::Set
+    } else if i == 4 {
+        JmpOp::Ne
+    } else if i == 5 {
+        JmpOp::SGt
+    } else if i == 6 {
+        JmpOp::SGe
+    } else if i == 7 {
+        JmpOp::Lt
+    } else if i == 8 {
+        JmpOp::Le
+    } else if i == 9 {
+        JmpOp::SLt
+    } else {
+        JmpOp::SLe
+    }
+}
+
+const SIZE_CHOICES: u64 = 4;
+
+fn size_of_choice(i: u64) -> Size {
+    if i == 0 {
+        Size::B
+    } else if i == 1 {
+        Size::H
+    } else if i == 2 {
+        Size::W
+    } else {
+        Size::DW
+    }
+}
+
+fn pick_size(inout rng: Rng) -> Size {
+    size_of_choice(rng.below(SIZE_CHOICES))
+}
+
+fn is_shift(op: AluOp) -> bool {
+    match op {
+        AluOp::Lsh => true,
+        AluOp::Rsh => true,
+        AluOp::Arsh => true,
+        _ => false,
+    }
+}
+
+fn is_division(op: AluOp) -> bool {
+    match op {
+        AluOp::Div => true,
+        AluOp::Mod => true,
+        _ => false,
+    }
+}
+
+fn is_negate(op: AluOp) -> bool {
+    match op {
+        AluOp::Neg => true,
+        _ => false,
+    }
+}
+
+fn immediate(inout rng: Rng) -> i32 {
+    let kind = rng.below(6);
+    if kind == 0 {
+        0
+    } else if kind == 1 {
+        1
+    } else if kind == 2 {
+        -1
+    } else if kind == 3 {
+        wrapping_i32(wrapping_u32(rng.below(64)))
+    } else if kind == 4 {
+        wrapping_i32(wrapping_u32(rng.below(65536)))
+    } else {
+        wrapping_i32(wrapping_u32(rng.next()))
+    }
+}
+
+fn low_i16(v: u64) -> i16 {
+    wrapping_i16(wrapping_u16(v))
+}
+
+// The stack slot `-8 * (1 + i)`.
+fn stack_slot(i: u64) -> i16 {
+    low_i16(0 -% (8 *% (1 +% i)))
+}
+
+fn alu(inout asm: Asm, wide: bool, op: AluOp, dst: u8, src: Operand) {
+    if wide {
+        asm.alu64(op, dst, src);
+    } else {
+        asm.alu32(op, dst, src);
+    }
+}
+
+// Reload `r2 = data` and `r3 = data_end` from the context in r6 and check `checked` bytes of the
+// packet, else leave through `out`.
+fn reload_packet(inout asm: Asm, checked: i32, leave: Label) {
+    asm.ldx(Size::W, R2, R6, XDP_DATA);
+    asm.ldx(Size::W, R3, R6, XDP_DATA_END);
+    asm.mov64(R4, Operand::Reg(R2));
+    asm.add64(R4, Operand::Imm(checked));
+    asm.jmp(JmpOp::Gt, R4, Operand::Reg(R3), leave);
+    asm.mov64(R5, Operand::Imm(checked));
+}
+
+struct Shape {
+    checked: u64,
+    leave: Label,
+    hash: u64,
+    array: u64,
+    ring: u64,
+    nondeterministic: bool,
+}
+
+fn alu_item(inout rng: Rng, inout asm: Asm, d: u8) {
+    let op = alu_op(rng.below(ALU_CHOICES));
+    let wide = rng.chance(70);
+    if is_negate(op) {
+        alu(inout asm, wide, op, d, Operand::Imm(0));
+    } else if rng.chance(60) {
+        let mut i = immediate(inout rng);
+        if is_shift(op) && rng.chance(90) {
+            let width: u64 = if wide { 64 } else { 32 };
+            i = wrapping_i32(wrapping_u32(urem(widen_u64(wrapping_u32(i)), width)));
+        }
+        if is_division(op) && i == 0 && rng.chance(90) {
+            i = 3;
+        }
+        alu(inout asm, wide, op, d, Operand::Imm(i));
+    } else {
+        let s = pick_scalar(inout rng);
+        alu(inout asm, wide, op, d, Operand::Reg(s));
+    }
+}
+
+fn endian_item(inout rng: Rng, inout asm: Asm, d: u8) {
+    let which = rng.below(3);
+    let kind = if which == 0 {
+        Endian::ToBe
+    } else if which == 1 {
+        Endian::ToLe
+    } else {
+        Endian::Swap
+    };
+    let width = rng.below(3);
+    let bits: u8 = if width == 0 {
+        16
+    } else if width == 1 {
+        32
+    } else {
+        64
+    };
+    asm.endian(kind, bits, d);
+}
+
+// A packet load, sometimes past the checked range.
+fn packet_load(inout rng: Rng, inout asm: Asm, in shape: Shape, d: u8) {
+    let size = pick_size(inout rng);
+    let off = if rng.chance(85) {
+        low_i16(rng.below(if shape.checked == 0 { 1 } else { shape.checked }))
+    } else {
+        low_i16(rng.below(80))
+    };
+    asm.ldx(size, d, R2, off);
+}
+
+fn packet_store(inout rng: Rng, inout asm: Asm, in shape: Shape, d: u8) {
+    let size = pick_size(inout rng);
+    let off = low_i16(rng.below(shape.checked +% 4));
+    asm.stx(size, R2, off, d);
+}
+
+fn stack_store(inout rng: Rng, inout asm: Asm, d: u8) {
+    let size = pick_size(inout rng);
+    let slot = stack_slot(rng.below(6));
+    let skew: u64 = if rng.chance(80) { 0 } else { rng.below(8) };
+    let off = slot +% low_i16(skew);
+    if rng.chance(50) {
+        asm.stx(size, R10, off, d);
+    } else {
+        let value = immediate(inout rng);
+        asm.st(size, R10, off, value);
+    }
+}
+
+fn stack_load(inout rng: Rng, inout asm: Asm, d: u8) {
+    let size = pick_size(inout rng);
+    let slot = stack_slot(rng.below(6));
+    asm.ldx(size, d, R10, slot);
+}
+
+const MASK_CHOICES: u64 = 6;
+
+fn mask_choice(i: u64) -> i32 {
+    if i == 0 {
+        7
+    } else if i == 1 {
+        15
+    } else if i == 2 {
+        63
+    } else if i == 3 {
+        255
+    } else if i == 4 {
+        65535
+    } else {
+        -1
+    }
+}
+
+fn size_for_bytes(n: u64) -> Size {
+    if n == 1 {
+        Size::B
+    } else if n == 2 {
+        Size::H
+    } else if n == 4 {
+        Size::W
+    } else {
+        Size::DW
+    }
+}
+
+// A packet access at a variable offset with its own bounds check.
+fn variable_load(inout rng: Rng, inout asm: Asm, d: u8) eff [Fail[AsmError]] {
+    let skip = asm.label();
+    let mask = mask_choice(rng.below(MASK_CHOICES));
+    let which = rng.below(4);
+    let n: u64 = if which == 0 {
+        1
+    } else if which == 1 {
+        2
+    } else if which == 2 {
+        4
+    } else {
+        8
+    };
+    asm.mov64(R4, Operand::Reg(d));
+    asm.alu64(AluOp::And, R4, Operand::Imm(mask));
+    asm.add64(R4, Operand::Reg(R2));
+    asm.mov64(R1, Operand::Reg(R4));
+    let checked_bytes = if rng.chance(85) { n } else { n -% 1 };
+    asm.add64(R1, Operand::Imm(wrapping_i32(wrapping_u32(checked_bytes))));
+    asm.jmp(JmpOp::Gt, R1, Operand::Reg(R3), skip);
+    asm.ldx(size_for_bytes(n), d, R4, 0);
+    asm.bind(skip);
+}
+
+// A map lookup with a stack key, sometimes without the null check.
+fn lookup_item(inout rng: Rng, inout asm: Asm, in shape: Shape, d: u8) eff [Fail[AsmError]] {
+    let use_array = rng.chance(40);
+    let map = if use_array { shape.array } else { shape.hash };
+    asm.stx(Size::W, R10, -4, d);
+    asm.ld_map(R1, map);
+    asm.mov64(R2, Operand::Reg(R10));
+    asm.add64(R2, Operand::Imm(-4));
+    asm.call(MAP_LOOKUP_ELEM);
+    let skip = asm.label();
+    if rng.chance(92) {
+        asm.jmp(JmpOp::Eq, R0, Operand::Imm(0), skip);
+    }
+    let value_bytes: u64 = if use_array {
+        ARRAY_VALUE_BYTES
+    } else {
+        HASH_VALUE_BYTES
+    };
+    let size = pick_size(inout rng);
+    let off = if rng.chance(85) {
+        low_i16(rng.below(value_bytes -% widen_u64(size_bytes(size)) +% 1))
+    } else {
+        low_i16(rng.below(24))
+    };
+    let v = pick_stored(inout rng);
+    let access = rng.below(3);
+    if access == 0 {
+        asm.ldx(size, v, R0, off);
+    } else if access == 1 {
+        asm.stx(size, R0, off, v);
+    } else {
+        let width = if rng.below(2) == 0 { Size::W } else { Size::DW };
+        let at = if rng.chance(90) { 0 } else { off };
+        let fetch = rng.chance(50);
+        asm.atomic(width, AtomicOp::Add { fetch }, R0, at, v);
+    }
+    asm.bind(skip);
+    asm.mov64(R0, Operand::Reg(R7));
+    reload_packet(inout asm, wrapping_i32(wrapping_u32(shape.checked)), shape.leave);
+}
+
+// A hash update from a key and a value on the stack.
+fn update_item(inout rng: Rng, inout asm: Asm, in shape: Shape, d: u8) {
+    asm.stx(Size::W, R10, -4, d);
+    let value = pick_scalar(inout rng);
+    asm.stx(Size::DW, R10, -16, value);
+    asm.ld_map(R1, shape.hash);
+    asm.mov64(R2, Operand::Reg(R10));
+    asm.add64(R2, Operand::Imm(-4));
+    asm.mov64(R3, Operand::Reg(R10));
+    asm.add64(R3, Operand::Imm(-16));
+    asm.mov64(R4, Operand::Imm(0));
+    asm.call(MAP_UPDATE_ELEM);
+    reload_packet(inout asm, wrapping_i32(wrapping_u32(shape.checked)), shape.leave);
+}
+
+// A ring buffer record reserved, filled and released, which is sometimes forgotten.
+fn ring_item(inout rng: Rng, inout asm: Asm, in shape: Shape) eff [Fail[AsmError]] {
+    let which = rng.below(3);
+    let size: u64 = if which == 0 {
+        8
+    } else if which == 1 {
+        16
+    } else {
+        24
+    };
+    asm.ld_map(R1, shape.ring);
+    asm.mov64(R2, Operand::Imm(wrapping_i32(wrapping_u32(size))));
+    asm.mov64(R3, Operand::Imm(0));
+    asm.call(RINGBUF_RESERVE);
+    let skip = asm.label();
+    if rng.chance(95) {
+        asm.jmp(JmpOp::Eq, R0, Operand::Imm(0), skip);
+    }
+    let off = if rng.chance(90) {
+        low_i16(8 *% rng.below(udiv(size, 8)))
+    } else {
+        low_i16(size)
+    };
+    let v = pick_stored(inout rng);
+    asm.stx(Size::DW, R0, off, v);
+    let release = rng.below(20);
+    if release < 18 {
+        asm.mov64(R1, Operand::Reg(R0));
+        asm.mov64(R2, Operand::Imm(0));
+        asm.call(
+            if release < 12 {
+                RINGBUF_SUBMIT
+            } else {
+                RINGBUF_DISCARD
+            }
+        );
+    }
+    asm.bind(skip);
+    asm.mov64(R0, Operand::Reg(R8));
+    reload_packet(inout asm, wrapping_i32(wrapping_u32(shape.checked)), shape.leave);
+}
+
+fn helper_item(inout rng: Rng, inout asm: Asm, in shape: Shape) {
+    if shape.nondeterministic {
+        asm.call(
+            if rng.chance(50) {
+                GET_PRANDOM_U32
+            } else {
+                KTIME_GET_NS
+            }
+        );
+    } else {
+        asm.call(GET_SMP_PROCESSOR_ID);
+    }
+    asm.mov64(R9, Operand::Reg(R0));
+    reload_packet(inout asm, wrapping_i32(wrapping_u32(shape.checked)), shape.leave);
+}
+
+// A loop that counts to a small bound.
+fn loop_item(inout rng: Rng, inout asm: Asm, d: u8) {
+    let n = wrapping_i32(wrapping_u32(rng.below(6) +% 1));
+    asm.mov64(R4, Operand::Imm(0));
+    let head = asm.here();
+    asm.add64(d, Operand::Reg(R4));
+    asm.add64(R4, Operand::Imm(1));
+    asm.jmp(JmpOp::Lt, R4, Operand::Imm(n), head);
+}
+
+fn item(inout rng: Rng, inout asm: Asm, in shape: Shape) eff [Fail[AsmError]] {
+    let d = pick_scalar(inout rng);
+    let kind = rng.below(20);
+    if kind <= 4 {
+        alu_item(inout rng, inout asm, d);
+    } else if kind == 5 {
+        endian_item(inout rng, inout asm, d);
+    } else if kind == 6 || kind == 7 {
+        packet_load(inout rng, inout asm, in shape, d);
+    } else if kind == 8 {
+        packet_store(inout rng, inout asm, in shape, d);
+    } else if kind == 9 {
+        stack_store(inout rng, inout asm, d);
+    } else if kind == 10 {
+        stack_load(inout rng, inout asm, d);
+    } else if kind == 11 {
+        variable_load(inout rng, inout asm, d);
+    } else if kind == 12 || kind == 13 {
+        lookup_item(inout rng, inout asm, in shape, d);
+    } else if kind == 14 {
+        update_item(inout rng, inout asm, in shape, d);
+    } else if kind == 15 || kind == 16 {
+        ring_item(inout rng, inout asm, in shape);
+    } else if kind == 17 {
+        helper_item(inout rng, inout asm, in shape);
+    } else if kind == 18 {
+        // Spill and refill the packet pointer.
+        asm.stx(Size::DW, R10, -48, R2);
+        asm.ldx(Size::DW, R2, R10, -48);
+    } else {
+        loop_item(inout rng, inout asm, d);
+    }
+}
+
+// Forward jumps that are still open, with the items left before each is bound.
+struct Open {
+    labels: ChunkSeq[u64],
+    left: ChunkSeq[u64],
+}
+
+fn close_due(inout asm: Asm, inout open: Open) eff [Fail[AsmError]] {
+    let mut labels: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut left: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..open.labels.len() {
+        let id = open.labels.try_get(i).unwrap_or(0);
+        let remaining = open.left.try_get(i).unwrap_or(0);
+        if remaining == 0 {
+            asm.bind(Label { id });
+        } else {
+            labels.push(id);
+            left.push(remaining -% 1);
+        }
+    }
+    open.labels = labels;
+    open.left = left;
+}
+
+fn forward_jump(inout rng: Rng, inout asm: Asm, inout open: Open) {
+    let l = asm.label();
+    let op = jmp_op(rng.below(JMP_CHOICES));
+    let a = pick_scalar(inout rng);
+    if rng.chance(50) {
+        let b = immediate(inout rng);
+        if rng.chance(20) {
+            asm.jmp32(op, a, Operand::Imm(b), l);
+        } else {
+            asm.jmp(op, a, Operand::Imm(b), l);
+        }
+    } else {
+        let b = pick_scalar(inout rng);
+        asm.jmp(op, a, Operand::Reg(b), l);
+    }
+    open.labels.push(l.id);
+    open.left.push(rng.below(4));
+}
+
+// A random XDP program over the three maps. `nondeterministic` allows the helpers whose results
+// differ between the kernel and the interpreter.
+pub fn random_program(inout rng: Rng, nondeterministic: bool) -> Program eff [Fail[AsmError]] {
+    let mut asm = asm_new();
+    let counts = map_def("counts", MapKind::Hash, HASH_KEY_BYTES, HASH_VALUE_BYTES, HASH_ENTRIES);
+    let hash = asm.map(in counts);
+    let values = map_def(
+        "arr",
+        MapKind::ArrayMap,
+        HASH_KEY_BYTES,
+        ARRAY_VALUE_BYTES,
+        ARRAY_ENTRIES,
+    );
+    let array = asm.map(in values);
+    let records = ringbuf_def("ring", RING_BYTES);
+    let ring = asm.map(in records);
+    let leave = asm.label();
+    let checked = rng.below(CHECKED_LIMIT);
+    let shape = Shape { checked, leave, hash, array, ring, nondeterministic };
+    asm.mov64(R6, Operand::Reg(R1));
+    reload_packet(inout asm, wrapping_i32(wrapping_u32(checked)), leave);
+    for r in 0..SCALAR_REGS {
+        if rng.chance(97) {
+            let v = immediate(inout rng);
+            asm.mov64(scalar_reg(r), Operand::Imm(v));
+        }
+    }
+    let mut open = Open { labels: ChunkSeq::new[u64](), left: ChunkSeq::new[u64]() };
+    for i in 0..ITEMS {
+        item(inout rng, inout asm, in shape);
+        close_due(inout asm, inout open);
+        if rng.chance(15) {
+            forward_jump(inout rng, inout asm, inout open);
+        }
+    }
+    for i in 0..open.labels.len() {
+        let id = open.labels.try_get(i).unwrap_or(0);
+        asm.bind(Label { id });
+    }
+    // Return an XDP action derived from the state.
+    if rng.chance(50) {
+        let action = wrapping_i32(wrapping_u32(rng.below(XDP_ACTIONS)));
+        asm.mov64(R0, Operand::Imm(action));
+    } else {
+        asm.alu64(AluOp::And, R0, Operand::Imm(3));
+    }
+    asm.exit();
+    asm.bind(leave);
+    asm.mov64(R0, Operand::Imm(XDP_PASS));
+    asm.exit();
+    asm.finish(PROGRAM_NAME, ProgramType::Xdp)
+}
+
+// A random packet, half of the long ones with plausible Ethernet, IPv4 and TCP headers.
+pub fn random_packet(inout rng: Rng) -> ChunkSeq[u8] {
+    let n = rng.below(PACKET_LIMIT);
+    let mut p: ChunkSeq[u8] = random_bytes(inout rng, n);
+    if n >= HEADERS_BYTES && rng.chance(50) {
+        p.try_set(ETHERTYPE_HI, ETHERTYPE_IPV4_HI);
+        p.try_set(ETHERTYPE_LO, 0);
+        p.try_set(IP_PROTOCOL_AT, PROTOCOL_TCP);
+    }
+    p
+}
+
+pub fn random_bytes(inout rng: Rng, n: u64) -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        p.push(wrapping_u8(rng.next()));
+    }
+    p
+}
+
+// Where the loads of `data` and `data_end` go in the context of `t`. For the tracing types the
+// loads become plain scalar reads at valid offsets, so that packet accesses turn into scalar
+// dereferences.
+fn moved_offset(t: ProgramType, off: i16) -> i16 {
+    match t {
+        ProgramType::SchedCls => SKB_DATA +% off,
+        ProgramType::Tracepoint => TRACEPOINT_BASE +% off,
+        _ => off,
+    }
+}
+
+// The same program as another program type.
+pub fn retarget(in prog: Program, t: ProgramType) -> Program {
+    let mut p = program_copy(in prog);
+    p.base.ptype = t;
+    for i in 0..p.base.insns.len() {
+        match p.base.insns.try_get(i) {
+            Option::Some(r) => {
+                let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                for k in 0..INSN_BYTES {
+                    bytes.push(0);
+                }
+                raw_to_bytes(r, inout bytes[0..INSN_BYTES]);
+                let code = bytes.try_get(0).unwrap_or(0);
+                let registers = bytes.try_get(1).unwrap_or(0);
+                let low = widen_u64(bytes.try_get(OFF_AT).unwrap_or(0));
+                let high = widen_u64(bytes.try_get(OFF_AT +% 1).unwrap_or(0));
+                let off = low_i16(high *% BYTE +% low);
+                if code == CODE_LDX_W
+                    && registers >> 4 == R6
+                    && (off == XDP_DATA || off == XDP_DATA_END)
+                {
+                    let moved = wrapping_u16(moved_offset(t, off));
+                    bytes.try_set(OFF_AT, wrapping_u8(widen_u64(moved)));
+                    bytes.try_set(OFF_AT +% 1, wrapping_u8(udiv(widen_u64(moved), BYTE)));
+                    let changed = raw_from_bytes(in bytes[0..INSN_BYTES]);
+                    p.base.insns.try_set(i, changed);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    p
+}
+
+pub const LINE_FEED: u8 = 10;
+pub const SPACE: u8 = 32;
+pub const ASCII_ZERO: u8 = 48;
+pub const ASCII_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+
+// `struct pt_regs` of x86_64.
+pub const PT_REGS_BYTES: u64 = 168;
+
+// `enum bpf_prog_type` of the program types that are not XDP.
+pub const KERNEL_KPROBE: u64 = 2;
+pub const KERNEL_SCHED_CLS: u64 = 3;
+pub const KERNEL_TRACEPOINT: u64 = 5;
+
+// Whether `b` stands at `at` in `a`, which reaches that far.
+pub fn same_at(in a: Slice[u8], at: u64, in b: Slice[u8]) -> bool {
+    let mut equal = true;
+    for i in 0..b.len() {
+        if byte_at(in a, at +% i) != byte_at(in b, i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+// The decimal digits of `text[from..to]` as a number.
+pub fn number(in text: Slice[u8], from: u64, to: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in from..to {
+        if byte_at(in text, i) >= ASCII_ZERO && byte_at(in text, i) <= ASCII_NINE {
+            value = value *% DECIMAL +% widen_u64(byte_at(in text, i) -% ASCII_ZERO);
+        }
+    }
+    value
+}
+
+// The number after `name` on its line of a `name value` data file, or zero.
+pub fn setting(in text: Slice[u8], name: Str) -> u64 {
+    let wanted = name.as_bytes();
+    let mut start: u64 = 0;
+    let mut found: u64 = 0;
+    for end in 0..text.len() {
+        if byte_at(in text, end) == LINE_FEED {
+            if end > start +% wanted.len()
+                && byte_at(in text, start +% wanted.len()) == SPACE
+                && same_at(in text, start, in wanted)
+            {
+                found = number(in text, start +% wanted.len() +% 1, end);
+            }
+            start = end +% 1;
+        }
+    }
+    found
+}

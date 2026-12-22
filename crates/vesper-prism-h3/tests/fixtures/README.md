@@ -1,7 +1,7 @@
 # vesper-prism-h3 test fixtures
 
 * `test-ca.der`, `server.der`, `server.key.der`: copies of the Warp test PKI
-  (`crates/vesper-warp/tests/fixtures`). Test-only keys; the server certificate names `warp.test`.
+  (`tools/warp-oracles/vesper-warp/tests/fixtures`). Test-only keys; the server certificate names `warp.test`.
 * `qifs/`: a subset of the QPACK offline-interop corpus,
   <https://github.com/qpackers/qifs>, fetched 2026-11-13 from the `master`
   branch through `raw.githubusercontent.com` (the GitHub API was not

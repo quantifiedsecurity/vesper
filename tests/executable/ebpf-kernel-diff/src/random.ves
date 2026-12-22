@@ -1,0 +1,186 @@
+// Random programs: every one this verifier accepts, the kernel loads, and its test runs agree
+// with the interpreter (map state evolving on both sides).
+
+use @vesper/ebpf-host::asm::AsmError;
+use @vesper/ebpf-host::env::{Env, SkbMeta, env_new, skb_ctx, skb_meta, skb_test_run};
+use @vesper/ebpf-host::program::Program;
+use @vesper/ebpf-load::{
+    Fault,
+    Loaded,
+    RUNTIME_FAULT_INVALID,
+    close,
+    load_raw,
+    prog_test_run,
+    prog_test_run_ctx,
+};
+use @vesper/ebpf-test-support::{
+    PT_REGS_BYTES,
+    Rng,
+    random_packet,
+    random_program,
+    retarget,
+    rng_new,
+};
+use @vesper/ebpf::program::ProgramType;
+use @vesper/ebpf::verify::{Verdict, verify};
+use super::{BIT_DIVERGED, BIT_REACH, BIT_REJECTED};
+use super::report::{complain, counts, program_number, say};
+use super::run::{pad_to_ethernet, same_run};
+
+const XDP_SEED: u64 = 1311768467463790321;
+// Seed of the other program types, plus the type's `enum bpf_prog_type` value.
+const TYPED_SEED: u64 = 2119630848;
+const XDP_PACKETS: u64 = 8;
+const TC_PACKETS: u64 = 6;
+
+struct Tally {
+    both: u64,
+    kernel_only: u64,
+    neither: u64,
+    runs: u64,
+    failed: u64,
+}
+
+fn tally_new() -> Tally {
+    Tally { both: 0, kernel_only: 0, neither: 0, runs: 0, failed: 0 }
+}
+
+fn diverged(inout tally: Tally, index: u64) eff [Ffi[StdFs]] {
+    let which = program_number(index);
+    complain("kernel and interpreter differ on", in which.as_slice(), in "".as_bytes());
+    tally.failed = tally.failed | BIT_DIVERGED;
+}
+
+fn refused(inout tally: Tally, index: u64, in fault: Fault) eff [Ffi[StdFs]] {
+    let which = program_number(index);
+    complain("accepted here but not by the kernel:", in which.as_slice(), in fault.text.as_slice());
+    tally.failed = tally.failed | BIT_REJECTED;
+}
+
+fn run_xdp_packets(in prog: Program, prog_fd: i64, inout rng: Rng, inout tally: Tally, index: u64)
+    eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut env = env_new(in prog, PT_REGS_BYTES);
+    for run in 0..XDP_PACKETS {
+        let mut packet = random_packet(inout rng);
+        pad_to_ethernet(inout packet);
+        let mut same = false;
+        match prog_test_run(prog_fd, in packet.as_slice()) {
+            Result::Ok(kernel) => match env.run_xdp(in prog, in packet.as_slice()) {
+                Result::Ok(ours) => same = same_run(in kernel, in ours),
+                Result::Err(e) => (),
+            },
+            Result::Err(fault) => (),
+        }
+        if same {
+            tally.runs = tally.runs +% 1;
+        } else {
+            diverged(inout tally, index);
+        }
+    }
+}
+
+// tc programs take a `struct __sk_buff` with the mark and priority set.
+fn run_tc_packets(in prog: Program, prog_fd: i64, inout rng: Rng, inout tally: Tally, index: u64)
+    eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut env = env_new(in prog, PT_REGS_BYTES);
+    for run in 0..TC_PACKETS {
+        let mut packet = random_packet(inout rng);
+        pad_to_ethernet(inout packet);
+        let mut meta = skb_test_run(in packet.as_slice());
+        meta.mark = wrapping_u32(rng.next());
+        meta.priority = wrapping_u32(rng.next());
+        let mut given = skb_meta();
+        given.mark = meta.mark;
+        given.priority = meta.priority;
+        let ctx = skb_ctx(given, 0);
+        let mut same = false;
+        let mut refused_input = false;
+        match prog_test_run_ctx(prog_fd, in packet.as_slice(), true, in ctx.as_slice()) {
+            Result::Ok(kernel) => match env.run_skb(in prog, in packet.as_slice(), meta) {
+                Result::Ok(ours) => same = same_run(in kernel, in ours),
+                Result::Err(e) => (),
+            },
+            // The kernel refuses some short IP packets.
+            Result::Err(fault) => refused_input = fault.kind == RUNTIME_FAULT_INVALID,
+        }
+        if same {
+            tally.runs = tally.runs +% 1;
+        } else if !refused_input {
+            diverged(inout tally, index);
+        }
+    }
+}
+
+// The failed bits of the random XDP programs.
+pub fn compare_xdp(programs: u64, both_floor: u64) -> u64
+    eff [Fail[AsmError], Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut rng = rng_new(XDP_SEED);
+    let mut tally = tally_new();
+    for i in 0..programs {
+        let prog = random_program(inout rng, false);
+        let mine = verify(in prog.base, wrapping_i64(PT_REGS_BYTES));
+        match load_raw(in prog.base) {
+            Result::Ok(loaded) => {
+                if mine.accepted {
+                    tally.both = tally.both +% 1;
+                    run_xdp_packets(in prog, loaded.prog_fd, inout rng, inout tally, i);
+                } else {
+                    tally.kernel_only = tally.kernel_only +% 1;
+                }
+                close(sink loaded);
+            },
+            Result::Err(fault) => {
+                if mine.accepted {
+                    refused(inout tally, i, in fault);
+                } else {
+                    tally.neither = tally.neither +% 1;
+                }
+            },
+        }
+    }
+    counts("random xdp", tally.both, tally.kernel_only, tally.neither, tally.runs);
+    if tally.both < both_floor {
+        say(in "too few random xdp programs accepted by both".as_bytes());
+        return tally.failed | BIT_REACH;
+    }
+    tally.failed
+}
+
+// The failed bits of the random XDP programs moved to another program type's context. Only tc
+// programs have test runs.
+pub fn compare_type(t: ProgramType, label: Str, code: u64, programs: u64, both_floor: u64) -> u64
+    eff [Fail[AsmError], Ffi[EbpfSys], Ffi[StdFs]] {
+    let mut rng = rng_new(TYPED_SEED +% code);
+    let mut tally = tally_new();
+    for i in 0..programs {
+        let generated = random_program(inout rng, false);
+        let prog = retarget(in generated, t);
+        let mine = verify(in prog.base, wrapping_i64(PT_REGS_BYTES));
+        match load_raw(in prog.base) {
+            Result::Ok(loaded) => {
+                if mine.accepted {
+                    tally.both = tally.both +% 1;
+                    if t == ProgramType::SchedCls {
+                        run_tc_packets(in prog, loaded.prog_fd, inout rng, inout tally, i);
+                    }
+                } else {
+                    tally.kernel_only = tally.kernel_only +% 1;
+                }
+                close(sink loaded);
+            },
+            Result::Err(fault) => {
+                if mine.accepted {
+                    refused(inout tally, i, in fault);
+                } else {
+                    tally.neither = tally.neither +% 1;
+                }
+            },
+        }
+    }
+    counts(label, tally.both, tally.kernel_only, tally.neither, tally.runs);
+    if tally.both < both_floor {
+        say(in "too few programs of this type accepted by both".as_bytes());
+        return tally.failed | BIT_REACH;
+    }
+    tally.failed
+}

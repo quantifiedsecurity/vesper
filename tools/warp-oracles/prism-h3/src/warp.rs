@@ -131,7 +131,7 @@ impl<B: XskBackend, R: WarpResponder, T: TxTap> Transport for WarpTransport<'_, 
                 &mut self.peers.next_bidi
             };
             let id = stream_id(peer, uni, *next);
-            if streams.recv_stream(id).is_some() {
+            if streams.recv_state(id).is_some() {
                 *next += 1;
                 return Some(id);
             }

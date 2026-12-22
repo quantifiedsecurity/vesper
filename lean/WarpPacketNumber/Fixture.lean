@@ -3,7 +3,7 @@ import WarpPacketNumber
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-The Rust test `crates/vesper-warp/tests/lean_model.rs` compiles
+The Rust test `tools/warp-oracles/vesper-warp/tests/lean_model.rs` compiles
 `lean/WarpPacketNumber.lean` to an `.olean` and runs this file with
 `LEAN_PATH` pointing at it. Each input line is `largest truncated nbits` in
 decimal, where `largest` is `-` when no packet was received in the space. Each

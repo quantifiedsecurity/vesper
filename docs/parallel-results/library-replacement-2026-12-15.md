@@ -56,13 +56,13 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`warp-tls`](../../crates/vesper-warp-tls/) | `handshake`, `params`, `zero_rtt` | `warp` | [config](../../crates/vesper-warp-tls/flip-gate.json) |
-| [`warp`](../../crates/vesper-warp/) | `ack_tracking`, `endpoint`, `endpoint_zero_alloc`, `frames`, `handshake_endpoint`, `headers`, `lean_model`, `lifecycle_endpoint`, `lifecycle_frames`, `lifecycle_rest`, `pacing_lead`, `packet_number`, `quinn_interop`, `recovery`, `review_fixes`, `stream_endpoint`, `stream_limits`, `stream_zero_alloc`, `streams`, `tcp_bbr`, `zero_alloc` | — | — |
-| [`warp-crypto`](../../crates/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
-| [`warp-bbr`](../../crates/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
-| [`warp-shard`](../../crates/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
-| [`warp-wheel`](../../crates/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
-| [`warp-tcp`](../../crates/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
+| [`warp-tls`](../../tools/warp-oracles/vesper-warp-tls/) | `handshake`, `params`, `zero_rtt` | `warp` | — |
+| [`warp`](../../tools/warp-oracles/vesper-warp/) | `ack_tracking`, `endpoint`, `endpoint_zero_alloc`, `frames`, `handshake_endpoint`, `headers`, `lean_model`, `lifecycle_endpoint`, `lifecycle_frames`, `lifecycle_rest`, `pacing_lead`, `packet_number`, `quinn_interop`, `recovery`, `review_fixes`, `stream_endpoint`, `stream_limits`, `stream_zero_alloc`, `streams`, `tcp_bbr`, `zero_alloc` | — | — |
+| [`warp-crypto`](../../tools/warp-oracles/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
+| [`warp-bbr`](../../tools/warp-oracles/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
+| [`warp-shard`](../../tools/warp-oracles/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
+| [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
+| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
 
 - **warp-tls** — Compare transcripts, parameters and replay decisions against rustls. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper-test/warp-retry`, `@vesper/chorus-warp`, `@vesper/flux-tls`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`.
 - **warp** — Replay endpoint events, recovery and stream scheduling against Warp and Quinn. Retain allocation and Lean checks. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper/chorus-warp`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`, `@vesper/warp-streams`, `@vesper/warp-streams-replay`, `@vesper/warp-tls`.
@@ -177,6 +177,6 @@ Trace replay and dirty-page comparisons need live Intel PT and Arm CoreSight cap
 Software ring checks leave native AF_XDP zero-copy, queue affinity and completion ownership unqualified. 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`warp-umem`](../../crates/vesper-warp-umem/) | `abba`, `config`, `divergence`, `lean_model`, `rings`, `soft_nic`, `zero_alloc` | `warp` | — |
+| [`warp-umem`](../../tools/warp-oracles/vesper-warp-umem/) | `abba`, `config`, `divergence`, `lean_model`, `rings`, `soft_nic`, `zero_alloc` | `warp` | — |
 
 - **warp-umem** — Compare descriptor ownership and packet bytes on simulated and live rings. Loom callers include `@vesper/chorus-warp`, `@vesper/sim-driver`, `@vesper/warp-xdp`.

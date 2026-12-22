@@ -1,0 +1,882 @@
+//! The session runner through its C entry points: a scripted fiber parks on
+//! yields, reads and operations nobody handles, logs every resume it gets and
+//! exits with a hash of its data frame.
+
+// Fiber ABI v2: operations, exit statuses, resume kinds and context offsets.
+const OP_YIELD: u64 = 2;
+const OP_READ: u64 = 3;
+const OP_NOBODY_HANDLES: u64 = 9;
+const EXIT_COMPLETE: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const EXIT_CANCELLED: u64 = 2;
+const EXIT_ABI_VIOLATION: u64 = 3;
+const EXIT_UNKNOWN: u64 = 7;
+const VALUE: u64 = 0;
+const ERROR: u64 = 1;
+const CTX_EVIDENCE: u64 = 48;
+const CTX_DATA_BASE: u64 = 56;
+const CTX_DATA_LEN: u64 = 64;
+const CTX_PARK_EVIDENCE: u64 = 72;
+const CTX_PARK_OP: u64 = 80;
+const CTX_PARK_ARG0: u64 = 88;
+const CTX_PARK_ARG1: u64 = 96;
+const CTX_RESULT: u64 = 160;
+const EVIDENCE_SLOTS: u64 = 8;
+const SIGNAL_VALUE: u64 = 8;
+const SIGNAL_DATA_BASE: u64 = 16;
+const KIND_MASK: u64 = 4294967295;
+const WORD_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const BYTE_STRIDE: u64 = 256;
+
+// The errnos a refused read or an unknown operation resumes with.
+const EBADF: u64 = 9;
+const EFAULT: u64 = 14;
+const EINVAL: u64 = 22;
+const ENOSYS: u64 = 38;
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const HASH: u8 = 35;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const TEN: u64 = 10;
+const HEX_RADIX: u64 = 16;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const BYTE_BITS: u32 = 8;
+/// `pipe` fills one word: the read end in its low half, the write end above.
+const FD_BITS: u32 = 32;
+/// `setenv` replaces a variable that is set.
+const OVERWRITE: i32 = 1;
+/// The exit status of a session that fails.
+const FAILED_SESSION: i32 = 1;
+/// The `=` before the bytes of a set variable in data/driver.golden.
+const SET_MARK_BYTES: u64 = 1;
+/// A variable that is not set, and a value a session refuses, in that file.
+const UNSET_VARIABLE: Str = "-";
+const REFUSED: Str = "refused";
+
+/// A script's operation is its code and two arguments, at these words.
+const OP_ARG0: u64 = 1;
+const OP_ARG1: u64 = 2;
+const OP_WORDS: u64 = 3;
+/// A logged resume is its kind and its value.
+const RESUME_WORDS: u64 = 2;
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+// Descriptors the replay holds. A scripted fiber reads which script it runs from
+// `SCRIPT_FD` and writes the resumes it gets to `LOG_FD`.
+const STDIN_FD: i32 = 0;
+const STDOUT_FD: i32 = 1;
+const STDERR_FD: i32 = 2;
+const SCRIPT_FD: i32 = 100;
+const LOG_FD: i32 = 101;
+
+const O_RDONLY: i32 = 0;
+/// Read and write for its owner.
+const FILE_MODE: i32 = 384;
+const F_SETFL: i32 = 4;
+/// `O_NONBLOCK` of Linux and of macOS together: each ignores the other's bit
+/// when it sets a descriptor's flags.
+const O_NONBLOCK: i64 = 2052;
+const PRODUCER_DELAY_MICROSECONDS: u32 = 50000;
+const EVENTFD_COUNT: u32 = 5;
+const READ_CHUNK: u64 = 4096;
+
+const FRAME_BYTES: u32 = 64;
+const ONE_SLOT: u32 = 1;
+
+// How a case provides the session's input.
+const INPUT_MISSING: u64 = 0;
+const INPUT_REGULAR: u64 = 1;
+const INPUT_PIPE: u64 = 2;
+const INPUT_NULL: u64 = 3;
+/// Standard input is what the replay put on `STDIN_FD` itself.
+const INPUT_READY: u64 = 4;
+
+const INPUT: Str = "hello pulse runtime";
+const PRODUCED: Str = "hello pulse";
+const NULL_PATH: Str = "/dev/null";
+const PATH_PREFIX: Str = "/tmp/vesper-pulse-session-";
+const DRIVER_VARIABLE: Str = "VESPER_PULSE_DRIVER";
+const DESCRIPTOR: Str = "{\"result\":{\"name\":\"result\",\"offset\":0,\"shape\":{\"Product\":[{\"name\":\"word\",\"offset\":0,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":32}}},{\"name\":\"set\",\"offset\":8,\"shape\":\"Bool\"}]}},\"failures\":[{\"name\":\"Short\",\"offset\":0,\"shape\":{\"Integer\":{\"signed\":true,\"bits\":16}}}]}";
+const BAD_DESCRIPTOR: Str = "{\"result\":";
+const RESULT_LINE: Str = "{\"set\":true,\"word\":1819043176}\n";
+const FAILURE_PREFIX: Str = "Pulse session failed: ";
+const FIBER_PREFIX: Str = "native fiber ";
+
+/// The exit status of a session whose fiber hashed an untouched frame.
+const UNTOUCHED_FRAME: i32 = 1190987810;
+/// The negated exit status of the sessions that read `INPUT` into their frame.
+const READ_FRAME_NEGATED: i32 = 1849638157;
+
+// The scripts, numbered as the cases that run them.
+const CASE_FILE: u64 = 0;
+const CASE_PIPE: u64 = 1;
+const CASE_NULL: u64 = 2;
+const CASE_MISSING: u64 = 3;
+const CASE_BAD_READS: u64 = 4;
+const CASE_UNHANDLED: u64 = 5;
+const CASE_FAILED: u64 = 6;
+const CASE_CANCELLED: u64 = 7;
+const CASE_ABI: u64 = 8;
+const CASE_UNKNOWN_STATUS: u64 = 9;
+const CASE_TYPED_RESULT: u64 = 10;
+const CASE_TYPED_FAILURE: u64 = 11;
+const CASE_BAD_DESCRIPTOR: u64 = 12;
+const CASE_COUNT: u64 = 13;
+const SCRIPT_NONBLOCKING: u64 = 13;
+const SCRIPT_COUNTER: u64 = 14;
+const SCRIPT_YIELD: u64 = 15;
+
+// What the replay exits with: a case's number plus one, then these.
+const FAILED_NONBLOCKING: u64 = 20;
+const FAILED_COUNTER: u64 = 21;
+const FAILED_CANONICAL: u64 = 22;
+const FAILED_REFUSALS: u64 = 23;
+/// Plus the line of data/driver.golden.
+const FAILED_DRIVER_LINE: u64 = 100;
+/// The golden holds more refused values than this.
+const LEAST_REFUSALS: u64 = 10;
+
+struct Script {
+    ops: ChunkSeq[u64],
+    status: u64,
+    result: u64,
+}
+
+/// What a run shows from outside.
+struct Seen {
+    status: i32,
+    line: ChunkSeq[u8],
+    errors: ChunkSeq[u8],
+    resumes: ChunkSeq[u64],
+}
+
+fn golden() -> Str {
+    include_str("data/driver.golden")
+}
+
+fn op(inout ops: ChunkSeq[u64], code: u64, arg0: u64, arg1: u64) {
+    ops.push(code);
+    ops.push(arg0);
+    ops.push(arg1);
+}
+
+fn script_of(id: u64) -> Script {
+    let mut ops = ChunkSeq::new[u64]();
+    let mut status = EXIT_COMPLETE;
+    let mut result = 7u64;
+    if id == CASE_FILE || id == CASE_PIPE {
+        op(inout ops, OP_YIELD, 0, 0);
+        op(inout ops, OP_READ, 7, 0);
+        op(inout ops, OP_READ, 100, 7);
+        op(inout ops, OP_READ, 64, 0);
+        op(inout ops, OP_YIELD, 0, 0);
+    } else if id == CASE_NULL || id == CASE_MISSING {
+        op(inout ops, OP_READ, 8, 0);
+    } else if id == CASE_BAD_READS {
+        op(inout ops, OP_READ, 0, 0);
+        op(inout ops, OP_READ, 8, 60);
+        op(inout ops, OP_READ, 4097, 0);
+        op(inout ops, OP_READ, 8, 18446744073709551615);
+    } else if id == CASE_UNHANDLED {
+        op(inout ops, OP_NOBODY_HANDLES, 0, 0);
+    } else if id == CASE_FAILED {
+        status = EXIT_FAILED;
+        result = 1;
+    } else if id == CASE_CANCELLED {
+        status = EXIT_CANCELLED;
+        result = 0;
+    } else if id == CASE_ABI {
+        status = EXIT_ABI_VIOLATION;
+        result = 0;
+    } else if id == CASE_UNKNOWN_STATUS {
+        status = EXIT_UNKNOWN;
+        result = 0;
+    } else if id == CASE_TYPED_RESULT {
+        op(inout ops, OP_READ, 16, 0);
+        result = 0;
+    } else if id == CASE_TYPED_FAILURE {
+        op(inout ops, OP_READ, 16, 0);
+        status = EXIT_FAILED;
+        result = 1;
+    } else if id == CASE_BAD_DESCRIPTOR {
+        result = 0;
+    } else if id == SCRIPT_NONBLOCKING {
+        op(inout ops, OP_READ, 5, 0);
+        op(inout ops, OP_READ, 32, 5);
+        op(inout ops, OP_READ, 32, 0);
+        result = 1;
+    } else if id == SCRIPT_COUNTER {
+        op(inout ops, OP_READ, 8, 0);
+        result = 1;
+    } else {
+        op(inout ops, OP_YIELD, 0, 0);
+        result = 1;
+    }
+    Script { ops, status, result }
+}
+
+fn zeroed(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _i in 0..count {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn push_all(inout target: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for i in 0..bytes.len() {
+        target.push(bytes.try_get(i).unwrap_or(0));
+    }
+}
+
+fn bytes_of(text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_all(inout bytes, in text.as_bytes());
+    bytes
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i).unwrap_or(0) != right.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn word_bytes(word: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut rest = word;
+    for _i in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+    bytes
+}
+
+/// The little-endian word of `bytes` at `at`.
+fn word_at(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut word = 0u64;
+    let mut i = WORD_BYTES;
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = i -% 1;
+        word = word *% BYTE_STRIDE +% widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+    }
+    word
+}
+
+fn sys_dup(fd: i32) -> i32 eff [Ffi[SessionHost]] {
+    let (value, _) = SessionHost::dup(fd);
+    value
+}
+
+fn sys_fork() -> i32 eff [Ffi[SessionHost]] {
+    let (value, _) = SessionHost::fork();
+    value
+}
+
+fn sys_eventfd(count: u32) -> i32 eff [Ffi[SessionHost]] {
+    let (value, _) = SessionHost::eventfd(count, 0);
+    value
+}
+
+fn sys_getpid() -> i32 eff [Ffi[SessionHost]] {
+    let (value, _) = SessionHost::getpid();
+    value
+}
+
+fn sys_read(fd: i32, inout buf: Slice[u8]) -> i64 eff [Ffi[SessionHost]] {
+    let (value, _) = SessionHost::read(fd, inout buf);
+    value
+}
+
+fn sys_open(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
+    match SessionHost::open(in path.as_slice(), O_RDONLY, 0) {
+        Result::Ok((value, _e)) => value,
+        Result::Err(_) => -1,
+    }
+}
+
+fn sys_creat(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
+    match SessionHost::creat(in path.as_slice(), FILE_MODE) {
+        Result::Ok((value, _e)) => value,
+        Result::Err(_) => -1,
+    }
+}
+
+/// Remove `path`. A CStr call that reports `errno` reads only through `match`.
+fn sys_unlink(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
+    match SessionHost::unlink(in path.as_slice()) {
+        Result::Ok((value, _e)) => value,
+        Result::Err(_) => -1,
+    }
+}
+
+fn sys_setenv(in value: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
+    match SessionHost::setenv(in DRIVER_VARIABLE.as_bytes(), in value.as_slice(), OVERWRITE) {
+        Result::Ok((value, _e)) => value,
+        Result::Err(_) => -1,
+    }
+}
+
+fn sys_unsetenv() -> i32 eff [Ffi[SessionHost]] {
+    match SessionHost::unsetenv(in DRIVER_VARIABLE.as_bytes()) {
+        Result::Ok((value, _e)) => value,
+        Result::Err(_) => -1,
+    }
+}
+
+/// A path of this run's own, with no NUL.
+fn temporary(name: Str) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = wrapping_u64(widen_i64(sys_getpid()));
+    loop {
+        digits.push(wrapping_u8(widen_u64(DIGIT_ZERO) +% rest % TEN));
+        rest = rest / TEN;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut path = ChunkSeq::new[u8]();
+    push_all(inout path, in PATH_PREFIX.as_bytes());
+    push_all(inout path, in digits.as_slice());
+    push_all(inout path, in name.as_bytes());
+    path
+}
+
+fn write_to(fd: i32, in bytes: Slice[u8]) eff [Ffi[SessionHost]] {
+    let _ = SessionHost::write(fd, in bytes);
+}
+
+/// Move `fd` to the number `to`.
+fn put(fd: i32, to: i32) eff [Ffi[SessionHost]] {
+    if fd != to {
+        let _ = SessionHost::dup2(fd, to);
+        let _ = SessionHost::close(fd);
+    }
+}
+
+fn read_all(fd: i32) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
+    let mut all = ChunkSeq::new[u8]();
+    let mut chunk = zeroed(READ_CHUNK);
+    loop {
+        let count = sys_read(fd, inout chunk.as_slice_mut());
+        if count <= 0 {
+            break;
+        }
+        for i in 0..wrapping_u64(count) {
+            all.push(chunk.try_get(i).unwrap_or(0));
+        }
+    }
+    all
+}
+
+/// The content of the file at `path`, which is then removed.
+fn take_file(in path: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
+    let fd = sys_open(in path);
+    let bytes = read_all(fd);
+    let _ = SessionHost::close(fd);
+    let _ = sys_unlink(in path);
+    bytes
+}
+
+fn load_word(address: u64) -> u64 eff [Ffi[SessionHost]] {
+    let mut word = 0u64;
+    let _ = SessionHost::load(inout word, address, WORD_BYTES);
+    word
+}
+
+fn store_word(address: u64, word: u64) eff [Ffi[SessionHost]] {
+    let _ = SessionHost::store(address, in word, WORD_BYTES);
+}
+
+/// The fiber a session runs: it performs its script's operations, logs what
+/// each resume carried and ends with the script's status.
+fn scripted(ctx: u64, arg: u64) -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let mut name = zeroed(WORD_BYTES);
+    let _ = sys_read(SCRIPT_FD, inout name.as_slice_mut());
+    let script = script_of(word_at(in name.as_slice(), 0));
+    let identity = load_word(load_word(load_word(ctx +% CTX_EVIDENCE) +% EVIDENCE_SLOTS));
+    let mut base = load_word(ctx +% CTX_DATA_BASE);
+    let mut at = 0u64;
+    loop {
+        if at >= script.ops.len() {
+            break;
+        }
+        store_word(ctx +% CTX_PARK_EVIDENCE, identity);
+        store_word(ctx +% CTX_PARK_OP, script.ops.try_get(at).unwrap_or(0));
+        store_word(ctx +% CTX_PARK_ARG0, script.ops.try_get(at +% OP_ARG0).unwrap_or(0));
+        store_word(ctx +% CTX_PARK_ARG1, script.ops.try_get(at +% OP_ARG1).unwrap_or(0));
+        let signal = PulseRun::vesper_fiber_park(ctx);
+        if signal == 0 {
+            return EXIT_ABI_VIOLATION;
+        }
+        base = load_word(signal +% SIGNAL_DATA_BASE);
+        let kind = word_bytes(load_word(signal) & KIND_MASK);
+        let value = word_bytes(load_word(signal +% SIGNAL_VALUE));
+        write_to(LOG_FD, in kind.as_slice());
+        write_to(LOG_FD, in value.as_slice());
+        at = at +% OP_WORDS;
+    }
+    let mut result = script.result;
+    if script.status == EXIT_COMPLETE {
+        let mut frame = zeroed(load_word(ctx +% CTX_DATA_LEN));
+        let _ = SessionHost::copy_out(base, inout frame.as_slice_mut());
+        let mut hash = FNV_OFFSET;
+        for i in 0..frame.len() {
+            hash = (hash ^ widen_u64(frame.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+        }
+        result = result ^ hash;
+    }
+    store_word(ctx +% CTX_RESULT, result);
+    script.status
+}
+
+/// Put a case's input on standard input.
+fn provide(input: u64) eff [Ffi[SessionHost]] {
+    if input == INPUT_REGULAR {
+        let path = temporary("-in");
+        let made = sys_creat(in path);
+        write_to(made, in INPUT.as_bytes());
+        let _ = SessionHost::close(made);
+        put(sys_open(in path), STDIN_FD);
+        let _ = sys_unlink(in path);
+    } else if input == INPUT_PIPE {
+        let mut ends = ChunkSeq::new[u64]();
+        ends.push(0);
+        let _ = SessionHost::pipe(inout ends.as_slice_mut());
+        let pair = ends.try_get(0).unwrap_or(0);
+        let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
+        write_to(writer, in INPUT.as_bytes());
+        let _ = SessionHost::close(writer);
+        put(wrapping_i32(wrapping_u32(pair)), STDIN_FD);
+    } else if input == INPUT_NULL {
+        put(sys_open(in bytes_of(NULL_PATH)), STDIN_FD);
+    }
+}
+
+/// Run script `id` through the entry point a compiled `main` calls, over
+/// `input`, with standard output and error captured.
+fn observe(id: u64, input: u64, in descriptor: Slice[u8]) -> Seen
+    eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let script_path = temporary("-script");
+    let log_path = temporary("-log");
+    let line_path = temporary("-out");
+    let errors_path = temporary("-err");
+
+    let name = word_bytes(id);
+    let made = sys_creat(in script_path);
+    write_to(made, in name.as_slice());
+    let _ = SessionHost::close(made);
+    put(sys_open(in script_path), SCRIPT_FD);
+    let _ = sys_unlink(in script_path);
+    put(sys_creat(in log_path), LOG_FD);
+
+    let stdin = sys_dup(STDIN_FD);
+    let stdout = sys_dup(STDOUT_FD);
+    let stderr = sys_dup(STDERR_FD);
+    provide(input);
+    put(sys_creat(in line_path), STDOUT_FD);
+    put(sys_creat(in errors_path), STDERR_FD);
+
+    let reads = if input == INPUT_MISSING { 0u32 } else { 1u32 };
+    let status = if descriptor.is_empty() {
+        PulseRun::vesper_pulse_run_v2(scripted, FRAME_BYTES, ONE_SLOT, reads)
+    } else {
+        PulseRun::vesper_pulse_run_typed_v2(scripted, FRAME_BYTES, ONE_SLOT, reads, in descriptor)
+    };
+
+    put(stdin, STDIN_FD);
+    put(stdout, STDOUT_FD);
+    put(stderr, STDERR_FD);
+    let _ = SessionHost::close(SCRIPT_FD);
+    let _ = SessionHost::close(LOG_FD);
+
+    let log = take_file(in log_path);
+    let mut resumes = ChunkSeq::new[u64]();
+    let mut at = 0u64;
+    loop {
+        if at >= log.len() {
+            break;
+        }
+        resumes.push(word_at(in log.as_slice(), at));
+        at = at +% WORD_BYTES;
+    }
+    let line = take_file(in line_path);
+    let errors = take_file(in errors_path);
+    Seen { status, line, errors, resumes }
+}
+
+/// Fiber ids differ between two runs: the digits after `FIBER_PREFIX` as `#`.
+fn without_fiber_id(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let prefix = FIBER_PREFIX.as_bytes();
+    let mut shown = ChunkSeq::new[u8]();
+    let mut matched = 0u64;
+    let mut in_id = false;
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if in_id && byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+            continue;
+        }
+        in_id = false;
+        shown.push(byte);
+        if matched < prefix.len() && byte == prefix.try_get(matched).unwrap_or(0) {
+            matched = matched +% 1;
+        } else {
+            matched = 0;
+        }
+        if matched == prefix.len() {
+            shown.push(HASH);
+            in_id = true;
+            matched = 0;
+        }
+    }
+    shown
+}
+
+/// Whether the run failed with `message`, as a session reports a failure.
+fn failed_with(in seen: Seen, in message: Slice[u8]) -> bool {
+    let mut want = ChunkSeq::new[u8]();
+    push_all(inout want, in FAILURE_PREFIX.as_bytes());
+    push_all(inout want, in message);
+    want.push(NEWLINE);
+    let shown = without_fiber_id(in seen.errors.as_slice());
+    seen.status == FAILED_SESSION && same(in shown.as_slice(), in want.as_slice())
+}
+
+fn input_of(id: u64) -> u64 {
+    if id == CASE_FILE
+        || id == CASE_BAD_READS
+        || id == CASE_TYPED_RESULT
+        || id == CASE_TYPED_FAILURE
+    {
+        INPUT_REGULAR
+    } else if id == CASE_PIPE {
+        INPUT_PIPE
+    } else if id == CASE_NULL {
+        INPUT_NULL
+    } else {
+        INPUT_MISSING
+    }
+}
+
+fn descriptor_of(id: u64) -> Str {
+    if id == CASE_TYPED_RESULT || id == CASE_TYPED_FAILURE {
+        DESCRIPTOR
+    } else if id == CASE_BAD_DESCRIPTOR {
+        BAD_DESCRIPTOR
+    } else {
+        ""
+    }
+}
+
+/// What a case's failure says, or nothing for a session that ends by itself.
+fn message_of(id: u64) -> Str {
+    if id == CASE_FAILED {
+        "native fiber # failed with code 1"
+    } else if id == CASE_CANCELLED {
+        "session did not return normally"
+    } else if id == CASE_ABI {
+        "native fiber # violated the ABI (status 3)"
+    } else if id == CASE_UNKNOWN_STATUS {
+        "native fiber # violated the ABI (status 7)"
+    } else if id == CASE_TYPED_FAILURE {
+        "Fail[Short] 25960"
+    } else if id == CASE_BAD_DESCRIPTOR {
+        "invalid session output descriptor: EOF while parsing a value"
+    } else {
+        ""
+    }
+}
+
+fn status_of(id: u64) -> i32 {
+    if id == CASE_FILE || id == CASE_PIPE {
+        0 -% READ_FRAME_NEGATED
+    } else if id == CASE_TYPED_RESULT {
+        0
+    } else {
+        UNTOUCHED_FRAME
+    }
+}
+
+fn resume(inout resumes: ChunkSeq[u64], kind: u64, value: u64) {
+    resumes.push(kind);
+    resumes.push(value);
+}
+
+/// The `(kind, value)` of every resume a case's fiber gets.
+fn resumes_of(id: u64) -> ChunkSeq[u64] {
+    let mut resumes = ChunkSeq::new[u64]();
+    if id == CASE_FILE || id == CASE_PIPE {
+        resume(inout resumes, VALUE, 0);
+        resume(inout resumes, VALUE, 7);
+        resume(inout resumes, ERROR, EFAULT);
+        resume(inout resumes, VALUE, 12);
+        resume(inout resumes, VALUE, 0);
+    } else if id == CASE_NULL {
+        resume(inout resumes, VALUE, 0);
+    } else if id == CASE_MISSING {
+        resume(inout resumes, ERROR, EBADF);
+    } else if id == CASE_BAD_READS {
+        resume(inout resumes, VALUE, 0);
+        resume(inout resumes, ERROR, EFAULT);
+        resume(inout resumes, ERROR, EINVAL);
+        resume(inout resumes, ERROR, EFAULT);
+    } else if id == CASE_UNHANDLED {
+        resume(inout resumes, ERROR, ENOSYS);
+    } else if id == CASE_TYPED_RESULT || id == CASE_TYPED_FAILURE {
+        resume(inout resumes, VALUE, 16);
+    }
+    resumes
+}
+
+fn same_words(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i).unwrap_or(0) != right.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the case ends, prints and resumes as recorded.
+fn check_case(id: u64) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let descriptor = descriptor_of(id);
+    let seen = observe(id, input_of(id), in descriptor.as_bytes());
+    let message = message_of(id);
+    let ended = if message.as_bytes().is_empty() {
+        seen.errors.len() == 0 && seen.status == status_of(id)
+    } else {
+        failed_with(in seen, in message.as_bytes())
+    };
+    let line = if id == CASE_TYPED_RESULT {
+        RESULT_LINE
+    } else {
+        ""
+    };
+    let want = resumes_of(id);
+    ended
+        && same(in seen.line.as_slice(), in line.as_bytes())
+        && same_words(in seen.resumes, in want)
+}
+
+/// An inherited nonblocking standard input with nothing to read yet: the runner
+/// waits for the producer instead of failing the read.
+fn check_nonblocking() -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(0);
+    let _ = SessionHost::pipe(inout ends.as_slice_mut());
+    let pair = ends.try_get(0).unwrap_or(0);
+    let reader = wrapping_i32(wrapping_u32(pair));
+    let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
+    let _ = SessionHost::fcntl(reader, F_SETFL, O_NONBLOCK);
+    let producer = sys_fork();
+    if producer == 0 {
+        let _ = SessionHost::close(reader);
+        let _ = SessionHost::usleep(PRODUCER_DELAY_MICROSECONDS);
+        write_to(writer, in PRODUCED.as_bytes());
+        let _ = SessionHost::exit_now(0);
+    }
+    let _ = SessionHost::close(writer);
+    let stdin = sys_dup(STDIN_FD);
+    put(reader, STDIN_FD);
+    let seen = observe(SCRIPT_NONBLOCKING, INPUT_READY, in "".as_bytes());
+    put(stdin, STDIN_FD);
+    let _ = SessionHost::waitpid(producer, 0, 0);
+    let mut want = ChunkSeq::new[u64]();
+    resume(inout want, VALUE, 5);
+    resume(inout want, VALUE, 6);
+    resume(inout want, VALUE, 0);
+    seen.errors.len() == 0 && same_words(in seen.resumes, in want)
+}
+
+/// A descriptor that can seek but cannot be read at an offset (an eventfd) is
+/// read in order: only a regular file is read positionally.
+fn check_counter() -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let stdin = sys_dup(STDIN_FD);
+    put(sys_eventfd(EVENTFD_COUNT), STDIN_FD);
+    let seen = observe(SCRIPT_COUNTER, INPUT_READY, in "".as_bytes());
+    put(stdin, STDIN_FD);
+    let mut want = ChunkSeq::new[u64]();
+    resume(inout want, VALUE, WORD_BYTES);
+    seen.errors.len() == 0 && same_words(in seen.resumes, in want)
+}
+
+fn hex_digit(byte: u8) -> u64 {
+    if byte >= LOWER_A {
+        widen_u64(byte) -% widen_u64(LOWER_A) +% TEN
+    } else {
+        widen_u64(byte) -% widen_u64(DIGIT_ZERO)
+    }
+}
+
+/// The bytes the hex text `text` from `from` spells.
+fn unhex(in text: Slice[u8], from: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut at = from;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        let high = hex_digit(text.try_get(at).unwrap_or(0));
+        let low = hex_digit(text.try_get(at +% 1).unwrap_or(0));
+        bytes.push(wrapping_u8(high *% HEX_RADIX +% low));
+        at = at +% HEX_DIGITS_PER_BYTE;
+    }
+    bytes
+}
+
+fn set_driver(in value: ChunkSeq[u8]) eff [Ffi[SessionHost]] {
+    let _ = sys_setenv(in value);
+}
+
+/// A session of one yield, with standard input missing.
+fn drive() -> Seen eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    observe(SCRIPT_YIELD, INPUT_MISSING, in "".as_bytes())
+}
+
+fn ran(in seen: Seen) -> bool {
+    seen.errors.len() == 0 && seen.resumes.len() == RESUME_WORDS
+}
+
+fn refused_as_not_built(in seen: Seen, name: Str) -> bool {
+    let mut message = ChunkSeq::new[u8]();
+    push_all(inout message, in "pulse driver ".as_bytes());
+    push_all(inout message, in name.as_bytes());
+    push_all(inout message, in " is not available on this OS".as_bytes());
+    failed_with(in seen, in message.as_slice())
+}
+
+/// Whether the session with `VESPER_PULSE_DRIVER` set to the driver `name`
+/// runs on the hosts that have it and is refused on the others.
+fn check_canonical(name: Str, built: bool) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    set_driver(in bytes_of(name));
+    let seen = drive();
+    if !built {
+        return refused_as_not_built(in seen, name);
+    }
+    ran(in seen)
+}
+
+/// Every value of data/driver.golden: 0, or what the replay exits with.
+fn check_drivers() -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    set_driver(in bytes_of("kqueue"));
+    let macos = ran(in drive());
+    let canonical = check_canonical("auto", true)
+        && check_canonical("epoll", !macos)
+        && check_canonical("kqueue", macos)
+        && check_canonical("iocp", false);
+    if !canonical {
+        return FAILED_CANONICAL;
+    }
+    // A sandbox may withhold io_uring from a Linux that has it.
+    set_driver(in bytes_of("io_uring"));
+    let ring = drive();
+    let ring_named = if macos {
+        refused_as_not_built(in ring, "io_uring")
+    } else {
+        ring.status != FAILED_SESSION || ring.errors.len() != 0
+    };
+    if !ring_named {
+        return FAILED_CANONICAL;
+    }
+
+    let text = golden().as_bytes();
+    let mut start = 0u64;
+    let mut line = 0u64;
+    let mut refusals = 0u64;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        // The three fields of the line, split at its spaces.
+        let mut value = ChunkSeq::new[u8]();
+        let mut outcome = ChunkSeq::new[u8]();
+        let mut detail = ChunkSeq::new[u8]();
+        let mut field = 0u64;
+        for at in start..i {
+            let byte = text.try_get(at).unwrap_or(0);
+            if byte == SPACE {
+                field = field +% 1;
+            } else if field == 0 {
+                value.push(byte);
+            } else if field == 1 {
+                outcome.push(byte);
+            } else {
+                detail.push(byte);
+            }
+        }
+        start = i +% 1;
+        line = line +% 1;
+        if !check_line(in value, in outcome, in detail, inout refusals) {
+            return FAILED_DRIVER_LINE +% line;
+        }
+    }
+    if refusals <= LEAST_REFUSALS {
+        return FAILED_REFUSALS;
+    }
+    0
+}
+
+/// One line of the golden: the variable (`-` unset, else `=` and its bytes in
+/// hex), then `driver` and the driver it names or `refused` and the message.
+fn check_line(
+    in value: ChunkSeq[u8],
+    in outcome: ChunkSeq[u8],
+    in detail: ChunkSeq[u8],
+    inout refusals: u64,
+) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    if same(in outcome.as_slice(), in REFUSED.as_bytes()) {
+        let bytes = unhex(in value.as_slice(), SET_MARK_BYTES);
+        set_driver(in bytes);
+        let seen = drive();
+        let message = unhex(in detail.as_slice(), 0);
+        refusals = refusals +% 1;
+        return failed_with(in seen, in message.as_slice()) && seen.resumes.len() == 0;
+    }
+    set_driver(in detail);
+    let canonical = drive();
+    if same(in value.as_slice(), in UNSET_VARIABLE.as_bytes()) {
+        let _ = sys_unsetenv();
+    } else {
+        let bytes = unhex(in value.as_slice(), SET_MARK_BYTES);
+        set_driver(in bytes);
+    }
+    let seen = drive();
+    seen.status == canonical.status
+        && same(in seen.errors.as_slice(), in canonical.errors.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
+    let _ = sys_unsetenv();
+    for id in 0..CASE_COUNT {
+        if !check_case(id) {
+            return id +% 1;
+        }
+    }
+    if !check_nonblocking() {
+        return FAILED_NONBLOCKING;
+    }
+    set_driver(in bytes_of("kqueue"));
+    let macos = ran(in drive());
+    let _ = sys_unsetenv();
+    if !macos && !check_counter() {
+        return FAILED_COUNTER;
+    }
+    check_drivers()
+}

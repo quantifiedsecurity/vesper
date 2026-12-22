@@ -1,0 +1,721 @@
+// The interpreter environment against the recorded results: maps, ring
+// buffers, helpers, tail calls, kfunc loops, faults and contexts.
+
+use @vesper/ebpf-host::asm::{Asm, AsmError, asm_new};
+use @vesper/ebpf-host::env::{
+    Env,
+    InterpError,
+    RunResult,
+    SkbMeta,
+    TailCallError,
+    Task,
+    env_clone,
+    env_new,
+    interp_error_display,
+    listening_socket,
+    skb_test_run,
+    tail_call_error_display,
+    task_named,
+};
+use @vesper/ebpf-host::program::{Program, map_def, map_error, prog_array_def, ringbuf_def};
+use @vesper/ebpf-host::ring::{RingBufReader, ringbuf_reader};
+use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, RawInsn, Size};
+use @vesper/ebpf::program::{MapKind, ProgramType};
+use @vesper/ebpf::text::{put, put_u64, same};
+use self::support::{hex, matches};
+
+const R0: u8 = 0;
+const R1: u8 = 1;
+const R2: u8 = 2;
+const R3: u8 = 3;
+const R4: u8 = 4;
+const R5: u8 = 5;
+const R6: u8 = 6;
+const R10: u8 = 10;
+const PT_REGS_SIZE: u64 = 168;
+const PACKET_BYTES: u8 = 20;
+const RING_PREFIX: u64 = 256;
+const TASK_RING_PREFIX: u64 = 96;
+const FAULT_BUDGET: u64 = 100;
+const UNKNOWN_OPCODE: u8 = 255;
+
+fn reg(r: u8) -> Operand {
+    Operand::Reg(r)
+}
+
+fn imm(v: i32) -> Operand {
+    Operand::Imm(v)
+}
+
+// Call helper `id` and keep its result at `r10 + at`.
+fn stored_call(inout a: Asm, id: i32, at: i16) eff [Fail[AsmError]] {
+    a.call(id);
+    a.stx(Size::DW, R10, at, R0);
+}
+
+fn update_hash(inout a: Asm, h: u64, key: i32) eff [Fail[AsmError]] {
+    a.st(Size::W, R10, -60, key);
+    a.ld_map(R1, h);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-60));
+    a.mov64(R3, reg(R10));
+    a.add64(R3, imm(-16));
+    a.mov64(R4, imm(0));
+    a.call(2);
+}
+
+// Stores hash keys out of order; 256 is first byte-wise (its low byte is zero).
+fn keys_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let h_def = map_def("k", MapKind::Hash, 4, 8, 16);
+    let h = a.map(in h_def);
+    a.st(Size::DW, R10, -16, 1);
+    update_hash(inout a, h, 5);
+    update_hash(inout a, h, 9);
+    update_hash(inout a, h, 1);
+    update_hash(inout a, h, 256);
+    update_hash(inout a, h, 7);
+    update_hash(inout a, h, 2);
+    update_hash(inout a, h, 3);
+    a.mov64(R0, imm(2));
+    a.exit();
+    a.finish("keys", ProgramType::Xdp)
+}
+
+// `map_keys` lists a map's keys in byte order.
+fn keys_are_sorted() -> bool eff [Fail[AsmError]] {
+    let p = keys_program();
+    let mut env = env_new(in p, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let ran = match env.run_xdp(in p, in packet.as_slice()) {
+        Result::Ok(r) => true,
+        Result::Err(e) => false,
+    };
+    let keys = keys_of(in env, 0);
+    ran && same(in keys.as_slice(), in SORTED_KEYS.as_bytes())
+}
+
+const SORTED_KEYS: Str = "00010000,01000000,02000000,03000000,05000000,07000000,09000000";
+
+fn state_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let h_def = map_def("h", MapKind::Hash, 4, 8, 4);
+    let h = a.map(in h_def);
+    let arr_def = map_def("arr", MapKind::ArrayMap, 4, 8, 2);
+    let arr = a.map(in arr_def);
+    let rb_def = ringbuf_def("rb", 4096);
+    let rb = a.map(in rb_def);
+    let jt_def = prog_array_def("jt", 2);
+    let jt = a.map(in jt_def);
+    let skip = a.label();
+    a.mov64(R6, reg(R1));
+    stored_call(inout a, 5, -8);
+    stored_call(inout a, 7, -16);
+    stored_call(inout a, 8, -24);
+    stored_call(inout a, 5, -32);
+    stored_call(inout a, 7, -40);
+    stored_call(inout a, 8, -48);
+    stored_call(inout a, 5, -56);
+    a.ld_map(R1, rb);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-56));
+    a.mov64(R3, imm(56));
+    a.mov64(R4, imm(0));
+    a.call(130);
+    update_hash(inout a, h, 1);
+    update_hash(inout a, h, 2);
+    update_hash(inout a, h, 1);
+    a.st(Size::W, R10, -60, 1);
+    a.ld_map(R1, h);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-60));
+    a.call(1);
+    a.jmp(JmpOp::Eq, R0, imm(0), skip);
+    a.ldx(Size::DW, R1, R0, 0);
+    a.add64(R1, imm(1));
+    a.stx(Size::DW, R0, 0, R1);
+    a.bind(skip);
+    a.st(Size::W, R10, -64, 1);
+    a.ld_map(R1, arr);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-64));
+    a.mov64(R3, reg(R10));
+    a.add64(R3, imm(-24));
+    a.mov64(R4, imm(0));
+    a.call(2);
+    a.mov64(R1, reg(R6));
+    a.mov64(R2, imm(2));
+    a.call(44);
+    a.mov64(R1, reg(R6));
+    a.ld_map(R2, jt);
+    a.mov64(R3, imm(0));
+    a.call(12);
+    a.mov64(R0, imm(3));
+    a.exit();
+    a.finish("state", ProgramType::Xdp)
+}
+
+// A map field one past what 32 bits hold, which truncates to 8.
+const OVERSIZED: u64 = 4294967304;
+
+fn marker(map: Str, ptype: ProgramType) -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let def = map_def(map, MapKind::ArrayMap, 4, 8, 2);
+    a.map(in def);
+    let end = a.label();
+    a.ldx(Size::W, R2, R1, 0);
+    a.ldx(Size::W, R3, R1, 4);
+    a.mov64(R4, reg(R2));
+    a.add64(R4, imm(1));
+    a.jmp(JmpOp::Gt, R4, reg(R3), end);
+    a.st(Size::B, R2, 0, 127);
+    a.bind(end);
+    a.mov64(R0, imm(2));
+    a.exit();
+    a.finish("marker", ptype)
+}
+
+fn task_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let def = ringbuf_def("rb", 4096);
+    let rb = a.map(in def);
+    a.call(14);
+    a.stx(Size::DW, R10, -32, R0);
+    a.call(15);
+    a.stx(Size::DW, R10, -24, R0);
+    a.mov64(R1, reg(R10));
+    a.add64(R1, imm(-16));
+    a.mov64(R2, imm(16));
+    a.call(16);
+    a.ld_map(R1, rb);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-32));
+    a.mov64(R3, imm(32));
+    a.mov64(R4, imm(0));
+    a.call(130);
+    a.ld_map(R1, rb);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-16));
+    a.mov64(R3, imm(4));
+    a.call(16);
+    a.mov64(R0, imm(0));
+    a.exit();
+    a.finish("task", ProgramType::Kprobe)
+}
+
+fn socket_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let miss = a.label();
+    a.st(Size::W, R10, -12, 16777226);
+    a.st(Size::W, R10, -8, 16777226);
+    a.st(Size::W, R10, -4, 1342182964);
+    a.mov64(R2, reg(R10));
+    a.add64(R2, imm(-12));
+    a.mov64(R3, imm(12));
+    a.mov64(R4, imm(-1));
+    a.mov64(R5, imm(0));
+    a.call(84);
+    a.jmp(JmpOp::Eq, R0, imm(0), miss);
+    a.mov64(R1, reg(R0));
+    a.call(86);
+    a.mov64(R0, imm(1));
+    a.exit();
+    a.bind(miss);
+    a.mov64(R0, imm(0));
+    a.exit();
+    a.finish("socket", ProgramType::Xdp)
+}
+
+fn loop_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let top = a.label();
+    let done = a.label();
+    a.mov64(R1, reg(R10));
+    a.add64(R1, imm(-8));
+    a.mov64(R2, imm(0));
+    a.mov64(R3, imm(5));
+    a.call_kfunc("bpf_iter_num_new");
+    a.mov64(R6, imm(0));
+    a.bind(top);
+    a.mov64(R1, reg(R10));
+    a.add64(R1, imm(-8));
+    a.call_kfunc("bpf_iter_num_next");
+    a.jmp(JmpOp::Eq, R0, imm(0), done);
+    a.ldx(Size::W, R1, R0, 0);
+    a.alu64(AluOp::Add, R6, reg(R1));
+    a.ja(top);
+    a.bind(done);
+    a.mov64(R1, reg(R10));
+    a.add64(R1, imm(-8));
+    a.call_kfunc("bpf_iter_num_destroy");
+    a.mov64(R0, reg(R6));
+    a.exit();
+    a.finish("loop", ProgramType::Xdp)
+}
+
+fn fault_program(which: u64) -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let def = ringbuf_def("rb", 4096);
+    let rb = a.map(in def);
+    if which == 0 {
+        a.mov64(R0, reg(R5));
+    } else if which == 1 {
+        a.mov64(R1, imm(5));
+        a.ldx(Size::W, R0, R1, 0);
+    } else if which == 2 {
+        a.ldx(Size::DW, R0, R10, 8);
+    } else if which == 3 {
+        a.ldx(Size::DW, R0, R10, -8);
+    } else if which == 4 {
+        a.ld_map(R1, rb);
+        a.mov64(R2, imm(8));
+        a.mov64(R3, imm(0));
+        a.call(131);
+        a.mov64(R0, imm(0));
+    } else if which == 5 {
+        let top = a.label();
+        a.bind(top);
+        a.ja(top);
+    } else if which == 6 {
+        a.mov64(R0, imm(0));
+    } else if which == 7 {
+        a.mov64(R1, imm(5));
+        a.call(1);
+    } else if which == 8 {
+        a.ldx(Size::W, R0, R1, 8);
+    } else if which == 9 {
+        a.st(Size::W, R1, 0, 1);
+    } else {
+        a.call(9999);
+    }
+    if which != 6 {
+        a.exit();
+    }
+    a.finish("fault", ProgramType::Xdp)
+}
+
+fn skb_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.ldx(Size::W, R2, R1, 0);
+    a.stx(Size::W, R1, 8, R2);
+    a.ldx(Size::W, R0, R1, 16);
+    a.exit();
+    a.finish("skb", ProgramType::SchedCls)
+}
+
+fn record_program(ptype: ProgramType, at: i16) -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.ldx(Size::DW, R0, R1, at);
+    a.exit();
+    a.finish("rec", ptype)
+}
+
+fn counting(n: u8, from: u8) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        r#out.push(from +% i);
+    }
+    r#out
+}
+
+fn field(inout m: ChunkSeq[u8], name: Str, v: u64) {
+    put(inout m, name);
+    put_u64(inout m, v);
+}
+
+// The recorded text of a run.
+fn run_text(r: Result[RunResult, InterpError]) -> ChunkSeq[u8] {
+    match r {
+        Result::Ok(done) => {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            field(inout m, "ret=", done.ret);
+            field(inout m, " insns=", done.insns);
+            field(inout m, " tails=", widen_u64(done.tail_calls));
+            put(inout m, " packet=");
+            let packet = hex(in done.packet);
+            m.extend(in packet.as_slice());
+            put(inout m, " ctx=");
+            let ctx = hex(in done.ctx);
+            m.extend(in ctx.as_slice());
+            m
+        },
+        Result::Err(e) => interp_error_display(in e),
+    }
+}
+
+fn ran(name: Str, r: Result[RunResult, InterpError]) -> bool {
+    let text = run_text(r);
+    matches(name, in text)
+}
+
+fn installed(name: Str, r: Result[Unit, TailCallError]) -> bool {
+    match r {
+        Result::Ok(u) => {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout m, "Ok(())");
+            matches(name, in m)
+        },
+        Result::Err(e) => matches(name, in tail_call_error_display(in e)),
+    }
+}
+
+fn number_is(name: Str, v: u64) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout m, v);
+    matches(name, in m)
+}
+
+fn text_is(name: Str, value: Str) -> bool {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout m, value);
+    matches(name, in m)
+}
+
+fn prefix_hex(in data: ChunkSeq[u8], n: u64) -> ChunkSeq[u8] {
+    let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    head.extend(in data[0..n]);
+    hex(in head)
+}
+
+fn keys_of(in env: Env, map: u64) -> ChunkSeq[u8] {
+    let keys = env.map_keys(map);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..keys.len() / 4 {
+        if i > 0 {
+            put(inout r#out, ",");
+        }
+        let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        one.extend(in keys[i *% 4..i *% 4 +% 4]);
+        let h = hex(in one);
+        r#out.extend(in h.as_slice());
+    }
+    r#out
+}
+
+fn value_is(name: Str, in env: Env, map: u64, key: u8) -> bool {
+    let mut k: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    k.push(key);
+    for i in 0..3_u64 {
+        k.push(0);
+    }
+    match env.map_get(map, in k.as_slice()) {
+        Option::Some(v) => matches(name, in hex(in v)),
+        Option::None => false,
+    }
+}
+
+fn record_names(consumer: u64) -> Str {
+    if consumer == 64 {
+        "e.record.64"
+    } else if consumer == 128 {
+        "e.record.128"
+    } else {
+        "e.record.192"
+    }
+}
+
+fn map_checks(in env: Env) -> bool {
+    let keys0 = keys_of(in env, 0);
+    let keys1 = keys_of(in env, 1);
+    let mut ok = matches("e.keys0", in keys0);
+    ok = matches("e.keys1", in keys1) && ok;
+    ok = value_is("e.value0.0", in env, 0, 1) && ok;
+    ok = value_is("e.value0.1", in env, 0, 2) && ok;
+    ok = value_is("e.value1.0", in env, 1, 0) && ok;
+    ok = value_is("e.value1.1", in env, 1, 1) && ok;
+    let mut absent: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    absent.push(9);
+    for i in 0..3_u64 {
+        absent.push(0);
+    }
+    let gone = match env.map_get(0, in absent.as_slice()) {
+        Option::Some(v) => false,
+        Option::None => true,
+    };
+    ok && gone
+}
+
+fn ring_checks(in env: Env) -> bool {
+    match env.ring(2) {
+        Option::Some(ring) => {
+            let mut ok = matches("e.ring", in prefix_hex(in ring.data, RING_PREFIX));
+            let mut positions: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_u64(inout positions, ring.producer);
+            put(inout positions, " ");
+            put_u64(inout positions, ring.consumer);
+            ok = matches("e.producer", in positions) && ok;
+            match ringbuf_reader(ring.data.len(), ring.consumer, ring.producer) {
+                Result::Ok(reader) => {
+                    let mut reader = reader;
+                    let mut read: u64 = 0;
+                    loop {
+                        let next = reader.next_record(in ring.data.as_slice());
+                        match next {
+                            Result::Ok(found) => match found {
+                                Option::Some(payload) => {
+                                    read = read +% 1;
+                                    let name = record_names(reader.consumer);
+                                    ok = matches(name, in hex(in payload)) && ok;
+                                },
+                                Option::None => break,
+                            },
+                            Result::Err(e) => {
+                                ok = false;
+                                break;
+                            },
+                        }
+                    }
+                    ok && read == 3
+                },
+                Result::Err(e) => false,
+            }
+        },
+        Option::None => false,
+    }
+}
+
+// With the marker at index 0: installing at index 1 and replacing index 0 keeps one copy of the
+// target each, and removing index 1 keeps one.
+fn pools_hold_installed_targets(inout env: Env, in marker_p: Program) -> bool {
+    let one = marker_p.base.insns.len();
+    let mut ok = env.tail_call_slots() == one;
+    ok = accepted(env.install_tail_call(3, 1, in marker_p)) && ok;
+    ok = accepted(env.install_tail_call(3, 0, in marker_p)) && ok;
+    ok = env.tail_call_slots() == one +% one && ok;
+    ok = env.remove_tail_call(3, 1) && ok;
+    env.tail_call_slots() == one && ok
+}
+
+fn accepted(r: Result[Unit, TailCallError]) -> bool {
+    match r {
+        Result::Ok(u) => true,
+        Result::Err(e) => false,
+    }
+}
+
+// Fields past 32 bits are refused rather than truncated.
+fn oversized_maps_refused() -> bool {
+    let value = map_def("big", MapKind::ArrayMap, 4, OVERSIZED, 1);
+    let entries = map_def("big", MapKind::ArrayMap, 4, 8, OVERSIZED);
+    !map_error(in value).is_empty() && !map_error(in entries).is_empty()
+}
+
+fn returning(value: i32) -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.mov64(R0, imm(value));
+    a.exit();
+    a.finish("returning", ProgramType::Xdp)
+}
+
+fn undecodable_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.raw(RawInsn { code: UNKNOWN_OPCODE, dst: 0, src: 0, off: 0, imm: 0 });
+    a.exit();
+    a.finish("undecodable", ProgramType::Xdp)
+}
+
+fn returns(r: Result[RunResult, InterpError], value: u64) -> bool {
+    match r {
+        Result::Ok(done) => done.ret == value,
+        Result::Err(e) => false,
+    }
+}
+
+// The decoded code one run leaves is used only for a run of the same slots.
+fn reruns_follow_the_program() -> bool eff [Fail[AsmError]] {
+    let one = returning(1);
+    let two = returning(2);
+    let bad = undecodable_program();
+    let mut env = env_new(in one, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let mut ok = returns(env.run_xdp(in one, in packet.as_slice()), 1);
+    ok = returns(env.run_xdp(in one, in packet.as_slice()), 1) && ok;
+    ok = returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok;
+    let mut copy = env_clone(in env);
+    ok = returns(copy.run_xdp(in one, in packet.as_slice()), 1) && ok;
+    ok = returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok;
+    let refused = run_text(env.run_xdp(in bad, in packet.as_slice()));
+    let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout expected, "Decode(\"insn 0: invalid opcode 0xff\")");
+    ok = same(in refused.as_slice(), in expected.as_slice()) && ok;
+    returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok
+}
+
+fn state_checks() -> bool eff [Fail[AsmError]] {
+    let p = state_program();
+    let mut env = env_new(in p, PT_REGS_SIZE);
+    env.cpu = 3;
+    env.now_ns = 123456789;
+    env.task = task_named("tester", 7, 8);
+    env.task.uid = 9;
+    env.task.gid = 10;
+    let packet = counting(PACKET_BYTES, 1);
+    let mut ok = ran("e.state", env.run_xdp(in p, in packet.as_slice()));
+    let marker_p = marker("arr", ProgramType::Xdp);
+    ok = installed("e.tail.ok", env.install_tail_call(3, 0, in marker_p)) && ok;
+    ok = installed("e.tail.kind", env.install_tail_call(0, 0, in marker_p)) && ok;
+    ok = installed("e.tail.range", env.install_tail_call(3, 5, in marker_p)) && ok;
+    let wrong = marker("arr", ProgramType::SchedCls);
+    ok = installed("e.tail.type", env.install_tail_call(3, 1, in wrong)) && ok;
+    let other = marker("other", ProgramType::Xdp);
+    ok = installed("e.tail.map", env.install_tail_call(3, 1, in other)) && ok;
+    ok = pools_hold_installed_targets(inout env, in marker_p) && ok;
+    let mut copy = env_clone(in env);
+    ok = ran("e.state.tail", env.run_xdp(in p, in packet.as_slice())) && ok;
+    let first = env.remove_tail_call(3, 0);
+    let second = env.remove_tail_call(3, 0);
+    ok = first && !second && ok;
+    ok = env.tail_call_slots() == 0 && ok;
+    ok = ran("e.state.removed", env.run_xdp(in p, in packet.as_slice())) && ok;
+    ok = ran("e.clone", copy.run_xdp(in p, in packet.as_slice())) && ok;
+    ok = number_is("e.prandom", env.prandom_state) && ok;
+    ok = oversized_maps_refused() && ok;
+    ok = reruns_follow_the_program() && ok;
+    ok = keys_are_sorted() && ok;
+    ok = map_checks(in env) && ok;
+    ring_checks(in env) && ok
+}
+
+fn task_checks() -> bool eff [Fail[AsmError]] {
+    let tp = task_program();
+    let mut env = env_new(in tp, PT_REGS_SIZE);
+    env.task = task_named("a_very_long_task_name", 7, 8);
+    env.task.uid = 9;
+    env.task.gid = 10;
+    let mut regs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..PT_REGS_SIZE {
+        regs.push(0);
+    }
+    let mut ok = ran("e.task", env.run_kprobe(in tp, in regs.as_slice()));
+    match env.ring(0) {
+        Option::Some(ring) => {
+            ok = matches("e.task.ring", in prefix_hex(in ring.data, TASK_RING_PREFIX)) && ok;
+            ok = number_is("e.task.producer", ring.producer) && ok;
+            ok
+        },
+        Option::None => false,
+    }
+}
+
+fn socket_checks() -> bool eff [Fail[AsmError]] {
+    let s = socket_program();
+    let mut env = env_new(in s, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let mut ok = ran("e.sock.miss", env.run_xdp(in s, in packet.as_slice()));
+    let mut daddr: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    daddr.push(10);
+    daddr.push(0);
+    daddr.push(0);
+    daddr.push(1);
+    let mut dport: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    dport.push(0);
+    dport.push(80);
+    env.sockets.push(listening_socket(in daddr.as_slice(), in dport.as_slice()));
+    ok = ran("e.sock.hit", env.run_xdp(in s, in packet.as_slice())) && ok;
+    let l = loop_program();
+    let mut looping = env_new(in l, PT_REGS_SIZE);
+    ran("e.loop", looping.run_xdp(in l, in packet.as_slice())) && ok
+}
+
+fn fault_name(which: u64) -> Str {
+    if which == 0 {
+        "e.fault0"
+    } else if which == 1 {
+        "e.fault1"
+    } else if which == 2 {
+        "e.fault2"
+    } else if which == 3 {
+        "e.fault3"
+    } else if which == 4 {
+        "e.fault4"
+    } else if which == 5 {
+        "e.fault5"
+    } else if which == 6 {
+        "e.fault6"
+    } else if which == 7 {
+        "e.fault7"
+    } else if which == 8 {
+        "e.fault8"
+    } else if which == 9 {
+        "e.fault9"
+    } else {
+        "e.fault10"
+    }
+}
+
+fn fault_checks() -> bool eff [Fail[AsmError]] {
+    let packet = counting(PACKET_BYTES, 1);
+    let mut ok = true;
+    for which in 0..11_u64 {
+        let f = fault_program(which);
+        let mut env = env_new(in f, PT_REGS_SIZE);
+        env.insn_budget = FAULT_BUDGET;
+        ok = ran(fault_name(which), env.run_xdp(in f, in packet.as_slice())) && ok;
+    }
+    ok
+}
+
+fn context_checks() -> bool eff [Fail[AsmError]] {
+    let k = skb_program();
+    let mut env = env_new(in k, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let mut meta = skb_test_run(in packet.as_slice());
+    meta.cb0 = 1;
+    meta.cb1 = 2;
+    meta.cb2 = 3;
+    meta.cb3 = 4;
+    meta.cb4 = 5;
+    meta.mark = 7;
+    let mut ok = ran("e.skb", env.run_skb(in k, in packet.as_slice(), meta));
+    ok = ran("e.skb.wrong", env.run_xdp(in k, in packet.as_slice())) && ok;
+    let mut class: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout class, widen_u64(meta.pkt_type));
+    put(inout class, " ");
+    put_u64(inout class, widen_u64(meta.protocol));
+    ok = matches("e.skb.class", in class) && ok;
+    let record = counting(16, 0);
+    let t = record_program(ProgramType::Tracepoint, 8);
+    let mut trace = env_new(in t, PT_REGS_SIZE);
+    ok = ran("e.trace", trace.run_tracepoint(in t, in record.as_slice())) && ok;
+    let c = record_program(ProgramType::Tracepoint, 0);
+    let mut common = env_new(in c, PT_REGS_SIZE);
+    ok = ran("e.trace.common", common.run_tracepoint(in c, in record.as_slice())) && ok;
+    let mut long: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..9000_u64 {
+        long.push(0);
+    }
+    let mut again = env_new(in t, PT_REGS_SIZE);
+    ok = ran("e.trace.long", again.run_tracepoint(in t, in long.as_slice())) && ok;
+    let kp = record_program(ProgramType::Kprobe, 0);
+    let mut kenv = env_new(in kp, PT_REGS_SIZE);
+    let mut regs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..PT_REGS_SIZE {
+        regs.push(wrapping_u8(i));
+    }
+    ok = ran("e.kprobe", kenv.run_kprobe(in kp, in regs.as_slice())) && ok;
+    let mut short: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    short.extend(in regs[0..10]);
+    let mut senv = env_new(in kp, PT_REGS_SIZE);
+    ran("e.kprobe.size", senv.run_kprobe(in kp, in short.as_slice())) && ok
+}
+
+pub fn env_ok() -> bool {
+    handle Fail[AsmError] in {
+        let mut ok = state_checks();
+        ok = task_checks() && ok;
+        ok = socket_checks() && ok;
+        context_checks() && ok
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+pub fn fault_ok() -> bool {
+    handle Fail[AsmError] in {
+        fault_checks()
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}

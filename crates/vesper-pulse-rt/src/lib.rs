@@ -12,24 +12,12 @@
 
 use vesper_fiber_abi::fiber::EntryFn;
 #[cfg(test)]
-use vesper_fiber_abi::{abi, escrow, evidence, fiber};
+use vesper_fiber_abi::{abi, fiber};
 
 #[cfg(windows)]
 mod input_windows;
-#[cfg(test)]
-mod output;
 mod port;
 mod session_api;
-#[cfg(test)]
-mod session_differential;
-
-// The compiler's fiber-abi crate instantiates this adapter against the seed.
-// The tests compile the identical ownership protocol against the port-backed
-// scheduler and drivers as the reference the Vesper runner is checked against.
-// The adapter finds `abi`, `escrow` and `fiber` at the crate root.
-#[cfg(test)]
-#[path = "../../vesper-fiber-abi/src/pulse.rs"]
-pub mod pulse;
 
 /// Run one compiled session to completion. The result follows the platform's
 /// integer main convention. A read takes input from the process's stdin. The

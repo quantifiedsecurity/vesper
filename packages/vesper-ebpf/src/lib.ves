@@ -1,0 +1,1197 @@
+// @vesper/ebpf: the eBPF instruction codec (insn.ves), the wire structs
+// (wire.ves), the tnum and interval domain with the verifier's domain
+// functions (scalar.ves), the concrete ALU semantics (concrete.ves), the
+// interpreter (interp.ves), the helper tables (helpers.ves), the map and
+// program kinds (program.ves), the stack bound (callgraph.ves), the
+// verifier (verifier.ves), the BTF reader (btf.ves), the CO-RE matcher
+// (core.ves), the `.BTF.ext` readers (btf_ext.ves) and the ELF writer and
+// reader (elf.ves).
+//
+// The flat exports are named `<module>_<fn>`.
+use self::insn::{
+    AluOp,
+    AtomicOp,
+    DecodeError,
+    Encoded,
+    Endian,
+    Insn,
+    JmpOp,
+    RawInsn,
+    Size,
+    atomic_fetches,
+    decode,
+    decode_all,
+    encode,
+    insn_slots as insn_slots_impl,
+    jmp_negate,
+    jmp_swap,
+    raw_class,
+    raw_from_bytes,
+    raw_to_bytes,
+    reg_is_valid,
+    reg_is_writable,
+    size_bytes,
+    size_from_bytes,
+    slots_from_bytes,
+    slots_to_bytes,
+};
+use self::btf::{
+    c_identifier,
+    encode_aggregate,
+    encode_array,
+    encode_datasec,
+    encode_enum,
+    encode_func,
+    encode_func_proto,
+    encode_header,
+    encode_int,
+    encode_ptr,
+    encode_var,
+    encode_word,
+    func_id,
+    func_info_bytes,
+    func_linkage,
+    parse_btf,
+    rd32,
+    resolve_kfunc_slot,
+    subprog_starts,
+    type_header,
+};
+use self::btf_ext::{build_ext, local_type_words, maps_from_btf, pack_line, parse_ext};
+use self::callgraph::check_stack;
+use self::common::sext_const;
+use self::concrete::{alu_concrete, cmp_concrete, endian};
+use self::core::{
+    access_string,
+    combine,
+    essential_name_len,
+    field_value_word,
+    filter_candidates,
+    find_member_slice,
+    is_valid_kind,
+    kind_compatible_tags,
+    kind_flags,
+    local_type_size,
+    local_value,
+    names_match_slices,
+    parse_array_index,
+    patch_insn,
+    size_of,
+    skip_mods,
+    target_value,
+    types_match,
+    values_over,
+};
+use self::elf::{
+    apply_reloc,
+    byte_offset_to_slot,
+    classify_reloc,
+    cstr_len,
+    find_u64,
+    map_fields,
+    map_struct_size,
+    maps_btf,
+    needs_ext,
+    parse_maps_btf,
+    parse_section,
+    program_section,
+    read_object_next_reloc,
+    read_object_section_relocs,
+    read_object_table,
+    section_name_index,
+    slot_byte_offset,
+    subprog_is_global,
+    subprog_symbol_spans,
+    write_object,
+};
+use self::helpers::{allowed, gpl_compatible, name_index};
+use self::interp::{
+    Mach,
+    clone_mach,
+    map_has,
+    map_key_spans,
+    map_value,
+    new_env,
+    ringbuf_next_record,
+    ringbuf_reader_check,
+    run_program,
+    skb_test_run_class,
+    skb_to_ctx,
+    task_comm,
+};
+use self::mitigator::{Decision, build_mitigator, reference_decision};
+use self::program::{
+    MapKind,
+    ProgramType,
+    core_offset_fits_i16,
+    core_value_fits_i32,
+    kernel_has_callbacks,
+    kernel_map_value_len,
+    kernel_name_valid,
+    kernel_parse_possible_cpus,
+    kernel_relocate_maps,
+    kernel_sanitize_prog_name,
+    map_from_kernel_type,
+    map_is_array,
+    map_kernel_type,
+    map_validate,
+    prog_from_kernel_type,
+    prog_has_packet,
+    prog_is_tracing,
+    prog_kernel_type,
+    resolve_fixups,
+};
+use self::scalar::{
+    Scalar,
+    Tnum,
+    refine_jmp,
+    scalar_add,
+    scalar_alu,
+    scalar_and,
+    scalar_arsh,
+    scalar_as_const,
+    scalar_contains,
+    scalar_hull,
+    scalar_includes,
+    scalar_konst,
+    scalar_lsh,
+    scalar_meet,
+    scalar_mul,
+    scalar_normalize,
+    scalar_or,
+    scalar_rsh,
+    scalar_sext,
+    scalar_srange,
+    scalar_sub,
+    scalar_truncate,
+    scalar_unknown_bits,
+    scalar_urange,
+    scalar_xor,
+    scalar_zext32,
+    sext_imm,
+    tnum_add,
+    tnum_and,
+    tnum_arsh,
+    tnum_contains,
+    tnum_includes,
+    tnum_intersect,
+    tnum_is_const,
+    tnum_lsh,
+    tnum_or,
+    tnum_range,
+    tnum_rsh,
+    tnum_sub,
+    tnum_truncate,
+    tnum_umax,
+    tnum_umin,
+    tnum_xor,
+};
+use self::verifier::{
+    Outcome,
+    Pools,
+    byte_mask,
+    is_or_null_tag,
+    new_pools,
+    null_id_for_tag,
+    round_stack,
+    verify_program,
+};
+use self::wire::{
+    EthIpv4TcpWire,
+    SynDropAlertWire,
+    WireError,
+    alert_decode,
+    alert_encode_into,
+    eth_decode,
+    eth_encode_into,
+};
+
+// insn.rs
+
+pub fn insn_decode(pc: usize, len: usize, lo: RawInsn, hi: RawInsn) -> Insn
+    eff [Fail[DecodeError]] {
+    decode(pc, len, lo, hi)
+}
+
+pub fn insn_decode_all(in slots: Slice[RawInsn]) -> ChunkSeq[Insn] eff [Fail[DecodeError]] {
+    decode_all(in slots)
+}
+
+pub fn insn_encode(i: Insn) -> Encoded {
+    encode(i)
+}
+
+pub fn insn_slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
+    slots_to_bytes(in slots)
+}
+
+pub fn insn_slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[DecodeError]] {
+    slots_from_bytes(in bytes)
+}
+
+pub fn insn_raw_to_bytes(r: RawInsn, inout b: Slice[u8]) {
+    raw_to_bytes(r, inout b)
+}
+
+pub fn insn_raw_from_bytes(in b: Slice[u8]) -> RawInsn {
+    raw_from_bytes(in b)
+}
+
+pub fn insn_raw_class(r: RawInsn) -> u8 {
+    raw_class(r)
+}
+
+pub fn insn_jmp_negate(op: JmpOp) -> JmpOp {
+    jmp_negate(op)
+}
+
+pub fn insn_jmp_swap(op: JmpOp) -> JmpOp {
+    jmp_swap(op)
+}
+
+pub fn insn_size_bytes(s: Size) -> u32 {
+    size_bytes(s)
+}
+
+pub fn insn_size_from_bytes(n: u32) -> Option[Size] {
+    size_from_bytes(n)
+}
+
+pub fn insn_atomic_fetches(op: AtomicOp) -> bool {
+    atomic_fetches(op)
+}
+
+pub fn insn_reg_is_valid(n: u8) -> bool {
+    reg_is_valid(n)
+}
+
+pub fn insn_reg_is_writable(n: u8) -> bool {
+    reg_is_writable(n)
+}
+
+pub fn insn_slots(i: Insn) -> usize {
+    insn_slots_impl(i)
+}
+
+// scalar.rs: Tnum
+
+pub fn tnum_range_of(min: u64, max: u64) -> Tnum {
+    tnum_range(min, max)
+}
+
+pub fn tnum_contains_value(t: Tnum, v: u64) -> bool {
+    tnum_contains(t, v)
+}
+
+pub fn tnum_includes_tnum(t: Tnum, other: Tnum) -> bool {
+    tnum_includes(t, other)
+}
+
+pub fn tnum_add_of(a: Tnum, b: Tnum) -> Tnum {
+    tnum_add(a, b)
+}
+
+pub fn tnum_sub_of(a: Tnum, b: Tnum) -> Tnum {
+    tnum_sub(a, b)
+}
+
+pub fn tnum_and_of(a: Tnum, b: Tnum) -> Tnum {
+    tnum_and(a, b)
+}
+
+pub fn tnum_or_of(a: Tnum, b: Tnum) -> Tnum {
+    tnum_or(a, b)
+}
+
+pub fn tnum_xor_of(a: Tnum, b: Tnum) -> Tnum {
+    tnum_xor(a, b)
+}
+
+pub fn tnum_lsh_of(a: Tnum, s: u32) -> Tnum {
+    tnum_lsh(a, s)
+}
+
+pub fn tnum_is_const_of(t: Tnum) -> bool {
+    tnum_is_const(t)
+}
+
+pub fn tnum_umin_of(t: Tnum) -> u64 {
+    tnum_umin(t)
+}
+
+pub fn tnum_umax_of(t: Tnum) -> u64 {
+    tnum_umax(t)
+}
+
+pub fn scalar_konst_of(v: u64) -> Scalar {
+    scalar_konst(v)
+}
+
+pub fn scalar_as_const_of(s: Scalar) -> Option[u64] {
+    scalar_as_const(s)
+}
+
+pub fn tnum_rsh_of(a: Tnum, s: u32) -> Tnum {
+    tnum_rsh(a, s)
+}
+
+pub fn tnum_arsh_of(a: Tnum, s: u32) -> Tnum {
+    tnum_arsh(a, s)
+}
+
+pub fn tnum_intersect_of(a: Tnum, b: Tnum) -> Option[Tnum] {
+    tnum_intersect(a, b)
+}
+
+pub fn tnum_truncate_of(a: Tnum, width: u32) -> Tnum {
+    tnum_truncate(a, width)
+}
+
+// scalar.rs: Scalar
+
+pub fn scalar_urange_of(min: u64, max: u64) -> Scalar {
+    scalar_urange(min, max)
+}
+
+pub fn scalar_srange_of(min: i64, max: i64) -> Scalar {
+    scalar_srange(min, max)
+}
+
+pub fn scalar_unknown_bits_of(width: u32) -> Scalar {
+    scalar_unknown_bits(width)
+}
+
+pub fn scalar_contains_value(s: Scalar, v: u64) -> bool {
+    scalar_contains(s, v)
+}
+
+pub fn scalar_includes_scalar(s: Scalar, other: Scalar) -> bool {
+    scalar_includes(s, other)
+}
+
+pub fn scalar_normalize_of(s: Scalar) -> Option[Scalar] {
+    scalar_normalize(s)
+}
+
+pub fn scalar_add_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_add(a, b)
+}
+
+pub fn scalar_sub_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_sub(a, b)
+}
+
+pub fn scalar_mul_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_mul(a, b)
+}
+
+pub fn scalar_and_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_and(a, b)
+}
+
+pub fn scalar_or_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_or(a, b)
+}
+
+pub fn scalar_xor_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_xor(a, b)
+}
+
+pub fn scalar_lsh_of(a: Scalar, s: u32) -> Scalar {
+    scalar_lsh(a, s)
+}
+
+pub fn scalar_rsh_of(a: Scalar, s: u32) -> Scalar {
+    scalar_rsh(a, s)
+}
+
+pub fn scalar_arsh_of(a: Scalar, s: u32) -> Scalar {
+    scalar_arsh(a, s)
+}
+
+pub fn scalar_zext32_of(a: Scalar) -> Scalar {
+    scalar_zext32(a)
+}
+
+pub fn scalar_truncate_of(a: Scalar, width: u32) -> Scalar {
+    scalar_truncate(a, width)
+}
+
+pub fn scalar_sext_of(a: Scalar, width: u32) -> Scalar {
+    scalar_sext(a, width)
+}
+
+pub fn scalar_hull_of(a: Scalar, b: Scalar) -> Scalar {
+    scalar_hull(a, b)
+}
+
+pub fn scalar_meet_of(a: Scalar, b: Scalar) -> Option[Scalar] {
+    scalar_meet(a, b)
+}
+
+pub fn scalar_sext_const(c: u64, width: u32) -> u64 {
+    sext_const(c, widen_u64(width))
+}
+
+// verifier.rs: the domain functions
+
+pub fn verifier_scalar_alu(op: AluOp, wide: bool, a: Scalar, b: Scalar) -> Scalar {
+    scalar_alu(op, wide, a, b)
+}
+
+pub fn verifier_refine_jmp(
+    op: JmpOp,
+    wide: bool,
+    a: Scalar,
+    b: Scalar,
+    holds: bool,
+) -> Option[(Scalar, Scalar)] {
+    refine_jmp(op, wide, a, b, holds)
+}
+
+pub fn verifier_sext_imm(imm: i32, width: u32) -> u64 {
+    sext_imm(imm, width)
+}
+
+// interp.rs: concrete semantics
+
+pub fn interp_alu_concrete(op: AluOp, wide: bool, a: u64, b: u64) -> u64 {
+    alu_concrete(op, wide, a, b)
+}
+
+pub fn interp_cmp_concrete(op: JmpOp, wide: bool, a: u64, b: u64) -> bool {
+    cmp_concrete(op, wide, a, b)
+}
+
+pub fn interp_endian(kind: Endian, width: u8, v: u64) -> u64 {
+    endian(kind, width, v)
+}
+
+// helpers.rs
+
+pub fn helpers_allowed(prog_type: ProgramType, id: i32) -> bool {
+    allowed(prog_type, id)
+}
+
+pub fn helpers_gpl_compatible(in license: Str) -> bool {
+    gpl_compatible(in license)
+}
+
+pub fn helpers_name_index(id: i32) -> u64 {
+    name_index(id)
+}
+
+// program.rs
+
+pub fn program_map_kernel_type(k: MapKind) -> u32 {
+    map_kernel_type(k)
+}
+
+pub fn program_map_from_kernel_type(t: u32) -> Option[MapKind] {
+    map_from_kernel_type(t)
+}
+
+pub fn program_map_is_array(k: MapKind) -> bool {
+    map_is_array(k)
+}
+
+pub fn program_prog_kernel_type(p: ProgramType) -> u32 {
+    prog_kernel_type(p)
+}
+
+pub fn program_prog_from_kernel_type(t: u32) -> Option[ProgramType] {
+    prog_from_kernel_type(t)
+}
+
+pub fn program_has_packet(p: ProgramType) -> bool {
+    prog_has_packet(p)
+}
+
+pub fn program_is_tracing(p: ProgramType) -> bool {
+    prog_is_tracing(p)
+}
+
+pub fn program_map_validate(
+    in name: Str,
+    kind: MapKind,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> u64 {
+    map_validate(in name, kind, key_size, value_size, max_entries)
+}
+
+pub fn program_resolve_fixups(
+    inout slots: Slice[RawInsn],
+    in labels: Slice[u64],
+    in fixups: Slice[u64],
+    inout err_val: u64,
+) -> u64 {
+    resolve_fixups(inout slots, in labels, in fixups, inout err_val)
+}
+
+pub fn program_core_value_fits_i32(v: u64) -> bool {
+    core_value_fits_i32(v)
+}
+
+pub fn program_core_offset_fits_i16(v: u64) -> bool {
+    core_offset_fits_i16(v)
+}
+
+pub fn program_kernel_name_valid(in name: Str) -> bool {
+    kernel_name_valid(in name)
+}
+
+pub fn program_kernel_relocate_maps(
+    inout slots: Slice[RawInsn],
+    in reloc_slots: Slice[u64],
+    in reloc_maps: Slice[u64],
+    in fds: Slice[i32],
+    inout err_val: u64,
+) -> u64 {
+    kernel_relocate_maps(inout slots, in reloc_slots, in reloc_maps, in fds, inout err_val)
+}
+
+pub fn program_kernel_parse_possible_cpus(in s: Str, inout out_count: u64) -> bool {
+    kernel_parse_possible_cpus(in s, inout out_count)
+}
+
+pub fn program_kernel_map_value_len(map_type: u32, value_size: u32, cpus: u64) -> u64 {
+    kernel_map_value_len(map_type, value_size, cpus)
+}
+
+pub fn program_kernel_sanitize_prog_name(in name: Str) -> ChunkSeq[u8] {
+    kernel_sanitize_prog_name(in name)
+}
+
+pub fn program_kernel_has_callbacks(in slots: Slice[RawInsn]) -> bool {
+    kernel_has_callbacks(in slots)
+}
+
+// callgraph.rs
+
+pub fn callgraph_check_stack(
+    in ids: Slice[u64],
+    in frames: Slice[u32],
+    in calls: Slice[u64],
+    in indirect: Slice[u64],
+    root: u64,
+    limit: u32,
+    max_frames: u64,
+) -> ChunkSeq[u64] {
+    check_stack(in ids, in frames, in calls, in indirect, root, limit, max_frames)
+}
+
+// verifier.rs
+
+pub fn verifier_new_pools() -> Pools { new_pools() }
+
+pub fn verifier_verify(
+    in slots: Slice[RawInsn],
+    ptype: ProgramType,
+    pt_regs: i64,
+    gpl: bool,
+    in maps: Slice[u64],
+    in kfuncs: Slice[u64],
+    in text: Slice[u8],
+    max_insns: u64,
+    max_states: u64,
+    widen_loops: bool,
+    inout pools: Pools,
+) -> Outcome {
+    verify_program(
+        in slots,
+        ptype,
+        pt_regs,
+        gpl,
+        in maps,
+        in kfuncs,
+        in text,
+        max_insns,
+        max_states,
+        widen_loops,
+        inout pools,
+    )
+}
+
+// wire.ves: the encoders write into a buffer the caller lends (one struct
+// in, the bytes out in place).
+
+pub fn wire_eth_encode_into(w: EthIpv4TcpWire, inout r#out: Slice[u8]) {
+    eth_encode_into(w, inout r#out);
+}
+
+pub fn wire_eth_decode(in s: Slice[u8]) -> EthIpv4TcpWire eff [Fail[WireError]] {
+    eth_decode(in s)
+}
+
+pub fn wire_alert_encode_into(w: SynDropAlertWire, inout r#out: Slice[u8]) {
+    alert_encode_into(w, inout r#out);
+}
+
+pub fn wire_alert_decode(in s: Slice[u8]) -> SynDropAlertWire eff [Fail[WireError]] {
+    alert_decode(in s)
+}
+
+// mitigator.rs: the reference model, with the frame decoded in Vesper.
+
+pub fn mitigator_reference_decision(
+    in packet: Slice[u8],
+    prior_count: Option[u64],
+    threshold: u64,
+) -> Decision {
+    reference_decision(in packet, prior_count, threshold)
+}
+
+pub fn mitigator_build(
+    pps_threshold: u64,
+    max_sources: u32,
+    ring_bytes: u32,
+    inout relocs_out: Slice[u64],
+    inout err_code: u64,
+) -> ChunkSeq[RawInsn] {
+    build_mitigator(pps_threshold, max_sources, ring_bytes, inout relocs_out, inout err_code)
+}
+
+// btf.rs
+
+pub fn btf_parse(
+    in btf: Slice[u8],
+    split: bool,
+    base_types: u64,
+    in base_strings: Slice[u8],
+) -> ChunkSeq[u64] {
+    parse_btf(in btf, split, base_types, in base_strings)
+}
+
+pub fn btf_skip_mods(in tab: Slice[u64], in idx: Slice[u64], id: u64) -> u64 {
+    skip_mods(in tab, in idx, id)
+}
+
+pub fn btf_size_of(in tab: Slice[u64], in idx: Slice[u64], id: u64, inout out_size: u64) -> bool {
+    let (ok, sz) = size_of(in tab, in idx, id, 0);
+    out_size = sz;
+    ok
+}
+
+// core.rs
+
+pub fn core_local_value(
+    kind: u64,
+    in lt: Slice[u64],
+    in access: Slice[u64],
+    local_id: u64,
+) -> ChunkSeq[u64] {
+    let mut r#out: u64 = 0;
+    let mut bad: u64 = 0;
+    let code = local_value(kind, in lt, in access, local_id, inout r#out, inout bad);
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(code);
+    w.push(r#out);
+    w.push(bad);
+    w
+}
+
+pub fn core_candidates(
+    in lt: Slice[u64],
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in ids: Slice[u64],
+    from: u64,
+) -> ChunkSeq[u64] {
+    filter_candidates(in lt, in tab, in idx, in ids, from)
+}
+
+pub fn core_values(
+    kind: u64,
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    in access: Slice[u64],
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    in cands: Slice[u64],
+) -> ChunkSeq[u64] {
+    values_over(kind, in lt, in ltext, in access, in tab, in idx, in strs, in cands)
+}
+
+// `CoreSpec::target_value_with` without split modules, in one call: the
+// result code, with the value and the bad member index in `value` and `bad`.
+pub fn core_target_value(
+    kind: u64,
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    in access: Slice[u32],
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    in ids: Slice[u32],
+    inout value: u64,
+    inout bad: u64,
+) -> u64 {
+    target_value(
+        kind,
+        in lt,
+        in ltext,
+        in access,
+        in tab,
+        in idx,
+        in strs,
+        in ids,
+        0,
+        inout value,
+        inout bad,
+    )
+}
+
+pub fn core_combine(kind: u64, in values: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out: u64 = 0;
+    let code = combine(kind, in values, inout r#out);
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(code);
+    w.push(r#out);
+    w
+}
+
+pub fn core_patch(
+    present: bool,
+    code: u64,
+    imm: u64,
+    off: u64,
+    has_next: bool,
+    next_imm: u64,
+    expected: u64,
+    value: u64,
+) -> ChunkSeq[u64] {
+    patch_insn(present, code, imm, off, has_next, next_imm, expected, value)
+}
+
+pub fn core_essential_name_len(in n: Slice[u8]) -> u64 {
+    essential_name_len(in n)
+}
+
+pub fn core_names_match(in local: Slice[u8], in target: Slice[u8]) -> bool {
+    names_match_slices(in local, in target)
+}
+
+pub fn core_kind_compatible(local_tag: u64, local_union: bool, target_kind: u64) -> bool {
+    kind_compatible_tags(local_tag, local_union, target_kind)
+}
+
+pub fn core_field_value(
+    kind: u64,
+    bits: u64,
+    width: u64,
+    size: u64,
+    signed: bool,
+    inout dst: Slice[u64],
+) -> u64 {
+    field_value_word(kind, bits, width, size, signed, inout dst)
+}
+
+// btf_ext.rs
+
+pub fn btf_ext_parse(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    in ext: Slice[u8],
+    in section: Slice[u8],
+) -> ChunkSeq[u64] {
+    parse_ext(in tab, in idx, in strs, in ext, in section)
+}
+
+pub fn btf_ext_local_type(in tab: Slice[u64], in idx: Slice[u64], id: u64) -> ChunkSeq[u64] {
+    local_type_words(in tab, in idx, id)
+}
+
+pub fn btf_ext_maps_from_btf(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+) -> ChunkSeq[u64] {
+    maps_from_btf(in tab, in idx, in strs)
+}
+
+// interp.rs
+
+pub fn interp_new_env(in maps: Slice[u64]) -> Mach {
+    new_env(in maps)
+}
+
+pub fn interp_clone(in m: Mach) -> Mach {
+    clone_mach(in m)
+}
+
+pub fn interp_map_has(in m: Mach, map: u64, in key: Slice[u8]) -> bool {
+    map_has(in m, map, in key)
+}
+
+pub fn interp_map_value(in m: Mach, map: u64, in key: Slice[u8]) -> ChunkSeq[u8] {
+    map_value(in m, map, in key)
+}
+
+pub fn interp_map_key_spans(in m: Mach, map: u64) -> ChunkSeq[u64] {
+    map_key_spans(in m, map)
+}
+
+pub fn interp_skb_test_run_class(in packet: Slice[u8]) -> u64 {
+    skb_test_run_class(in packet)
+}
+
+pub fn interp_skb_to_ctx(in fields: Slice[u64], inout ctx: Slice[u8]) {
+    skb_to_ctx(in fields, inout ctx)
+}
+
+pub fn interp_task_comm(in comm: Slice[u8], inout r#out: Slice[u8]) {
+    task_comm(in comm, inout r#out)
+}
+
+pub fn interp_ringbuf_reader_check(data_len: u64, consumer: u64, producer: u64) -> u64 {
+    ringbuf_reader_check(data_len, consumer, producer)
+}
+
+pub fn interp_ringbuf_next_record(
+    in data: Slice[u8],
+    inout consumer: u64,
+    producer: u64,
+    inout status: u64,
+) -> ChunkSeq[u8] {
+    ringbuf_next_record(in data, inout consumer, producer, inout status)
+}
+
+pub fn interp_run(
+    in slots: Slice[RawInsn],
+    in kf: Slice[u64],
+    ptype: u64,
+    input: u64,
+    in pkt: Slice[u8],
+    in ctx: Slice[u8],
+    in cfg: Slice[u64],
+    in maps: Slice[u64],
+    nmain: u64,
+    in tails: Slice[u64],
+    in tslots: Slice[RawInsn],
+    in taux: Slice[u64],
+    reuse: bool,
+    inout m: Mach,
+) {
+    run_program(
+        in slots,
+        in kf,
+        ptype,
+        input,
+        in pkt,
+        in ctx,
+        in cfg,
+        in maps,
+        nmain,
+        in tails,
+        in tslots,
+        in taux,
+        reuse,
+        inout m,
+    )
+}
+
+// elf.rs
+
+pub fn elf_maps_btf(in maps: Slice[u64], in names: Slice[u8]) -> ChunkSeq[u8] {
+    maps_btf(in maps, in names)
+}
+
+pub fn elf_parse_maps_btf(in btf: Slice[u8], inout out_maps: ChunkSeq[u64]) -> u64 {
+    parse_maps_btf(in btf, inout out_maps)
+}
+
+pub fn elf_parse_section(in name: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    parse_section(in name, inout r#out)
+}
+
+pub fn elf_program_section(prog_type: u64, in attach: Slice[u8]) -> ChunkSeq[u8] {
+    program_section(prog_type, in attach)
+}
+
+pub fn elf_needs_ext(
+    kfuncs_len: u64,
+    core_relos_len: u64,
+    lines_len: u64,
+    subprog_count: u64,
+) -> bool {
+    needs_ext(kfuncs_len, core_relos_len, lines_len, subprog_count)
+}
+
+pub fn elf_map_fields(
+    kind_type: u64,
+    is_ringbuf: bool,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+    flags: u64,
+    inout dst: Slice[u64],
+) -> u64 {
+    map_fields(kind_type, is_ringbuf, key_size, value_size, max_entries, flags, inout dst)
+}
+
+pub fn elf_section_name_index(prog_type: u64) -> u64 {
+    section_name_index(prog_type)
+}
+
+pub fn elf_apply_reloc(inout insns: Slice[RawInsn], off: u64, kind: u64, map_idx: u64) -> u64 {
+    apply_reloc(inout insns, off, kind, map_idx)
+}
+
+pub fn elf_subprog_symbol_spans(
+    in starts: Slice[u64],
+    insn_count: u64,
+    inout spans_out: Slice[u64],
+) {
+    subprog_symbol_spans(in starts, insn_count, inout spans_out)
+}
+
+pub fn elf_cstr_len(in bytes: Slice[u8]) -> u64 {
+    cstr_len(in bytes)
+}
+
+pub fn elf_find_u64(in hay: Slice[u64], needle: u64, inout idx_out: Slice[u64]) -> bool {
+    find_u64(in hay, needle, inout idx_out)
+}
+
+pub fn elf_classify_reloc(
+    r_type: u64,
+    has_symbol: bool,
+    sym_undefined: bool,
+    sym_in_maps: bool,
+) -> u64 {
+    classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps)
+}
+
+pub fn elf_write_object(
+    in insns: Slice[RawInsn],
+    in strs: Slice[u8],
+    in words: Slice[u64],
+    in btf: Slice[u8],
+    in ext: Slice[u8],
+    inout err: Slice[u64],
+) -> ChunkSeq[u8] {
+    write_object(in insns, in strs, in words, in btf, in ext, inout err)
+}
+
+pub fn elf_read_object_table(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    read_object_table(in bytes)
+}
+
+pub fn elf_read_object_next_reloc(in table: Slice[u64], section: u64) -> u64 {
+    read_object_next_reloc(in table, section)
+}
+
+pub fn elf_read_object_section_relocs(
+    in bytes: Slice[u8],
+    in table: Slice[u64],
+    rel_section: u64,
+) -> ChunkSeq[u64] {
+    read_object_section_relocs(in bytes, in table, rel_section)
+}
+
+pub fn elf_slot_byte_offset(slot: u64) -> u64 {
+    slot_byte_offset(slot)
+}
+
+pub fn elf_byte_offset_to_slot(addr: u64) -> u64 {
+    byte_offset_to_slot(addr)
+}
+
+pub fn elf_subprog_is_global(index_or_addr: u64) -> bool {
+    subprog_is_global(index_or_addr)
+}
+
+pub fn elf_map_struct_size(field_count: u64) -> u64 {
+    map_struct_size(field_count)
+}
+
+pub fn btf_subprog_starts(in slots: Slice[RawInsn]) -> ChunkSeq[u64] {
+    subprog_starts(in slots)
+}
+
+pub fn btf_c_identifier(in s: Slice[u8]) -> ChunkSeq[u8] {
+    c_identifier(in s)
+}
+
+pub fn btf_func_info_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
+    func_info_bytes(in words)
+}
+
+pub fn btf_encode_header(type_len: u64, str_len: u64, inout dst: Slice[u8]) {
+    encode_header(type_len, str_len, inout dst)
+}
+
+pub fn btf_type_header(
+    name: u64,
+    kind: u64,
+    vlen: u64,
+    kflag: bool,
+    size_or_type: u64,
+    inout dst: Slice[u8],
+) {
+    type_header(name, kind, vlen, kflag, size_or_type, inout dst)
+}
+
+pub fn btf_encode_enum(
+    name: u64,
+    size: u64,
+    in names: Slice[u64],
+    in vals: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_enum(name, size, in names, in vals)
+}
+
+pub fn btf_encode_aggregate(
+    name: u64,
+    is_union: bool,
+    kflag: bool,
+    size: u64,
+    in names: Slice[u64],
+    in types: Slice[u64],
+    in offsets: Slice[u64],
+    in bitfields: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_aggregate(name, is_union, kflag, size, in names, in types, in offsets, in bitfields)
+}
+
+pub fn btf_encode_func_proto(
+    ret: u64,
+    in names: Slice[u64],
+    in types: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_func_proto(ret, in names, in types)
+}
+
+pub fn btf_encode_datasec(
+    name: u64,
+    size: u64,
+    in var_ids: Slice[u64],
+    in offsets: Slice[u64],
+    in sizes: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_datasec(name, size, in var_ids, in offsets, in sizes)
+}
+
+pub fn btf_encode_int(name: u64, size: u64, signed: bool) -> ChunkSeq[u8] {
+    encode_int(name, size, signed)
+}
+
+pub fn btf_encode_array(elem: u64, index: u64, len: u64) -> ChunkSeq[u8] {
+    encode_array(elem, index, len)
+}
+
+pub fn btf_encode_var(name: u64, ty: u64, linkage: u64) -> ChunkSeq[u8] {
+    encode_var(name, ty, linkage)
+}
+
+pub fn btf_encode_ptr(to: u64) -> ChunkSeq[u8] {
+    encode_ptr(to)
+}
+
+pub fn btf_encode_func(name: u64, proto: u64, linkage: u64) -> ChunkSeq[u8] {
+    encode_func(name, proto, linkage)
+}
+
+pub fn btf_rd32(in b: Slice[u8], at: u64, inout out_val: Slice[u64]) -> bool {
+    rd32(in b, at, inout out_val)
+}
+
+pub fn btf_encode_word(v: u64) -> ChunkSeq[u8] {
+    encode_word(v)
+}
+
+pub fn btf_func_id(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in candidate_ids: Slice[u64],
+    inout out_id: Slice[u64],
+) -> bool {
+    func_id(in tab, in idx, in candidate_ids, inout out_id)
+}
+
+pub fn btf_resolve_kfunc_slot(in_bounds: bool, code: u64, src: u64, id: u64) -> u64 {
+    resolve_kfunc_slot(in_bounds, code, src, id)
+}
+
+pub fn btf_func_linkage(start: u64) -> u64 {
+    func_linkage(start)
+}
+
+pub fn btf_ext_build_ext(
+    sec: u64,
+    in fi: Slice[u64],
+    in lines: Slice[u64],
+    in core: Slice[u64],
+) -> ChunkSeq[u8] {
+    build_ext(sec, in fi, in lines, in core)
+}
+
+pub fn btf_ext_pack_line(line: u64, col: u64, inout packed_out: Slice[u64]) -> bool {
+    pack_line(line, col, inout packed_out)
+}
+
+pub fn verifier_round_stack(d: u64) -> u64 {
+    round_stack(d)
+}
+
+pub fn verifier_byte_mask(first: u64, n: u64) -> u64 {
+    byte_mask(first, n)
+}
+
+pub fn verifier_reg_is_or_null(tag: u64) -> bool {
+    is_or_null_tag(tag)
+}
+
+pub fn verifier_reg_null_id(tag: u64, id: u64) -> u64 {
+    null_id_for_tag(tag, id)
+}
+
+pub fn core_access_string(in access: Slice[u64]) -> ChunkSeq[u8] {
+    access_string(in access)
+}
+
+pub fn core_kind_flags(code: u64) -> u64 {
+    kind_flags(code)
+}
+
+pub fn core_local_type_size(base_tag: u64, base_size: u64, in array_lens: Slice[u64]) -> u64 {
+    local_type_size(base_tag, base_size, in array_lens)
+}
+
+pub fn core_parse_array_index(in s: Slice[u8], len: u64) -> u64 {
+    parse_array_index(in s, len)
+}
+
+pub fn core_find_member(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    in name: Slice[u8],
+    depth: u64,
+    inout member_out: Slice[u64],
+) -> bool {
+    find_member_slice(in tab, in idx, in strs, id, in name, depth, inout member_out)
+}
+
+pub fn core_types_match(
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    p: u64,
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    behind_ptr: bool,
+    depth: u64,
+) -> bool {
+    types_match(in lt, in ltext, p, in tab, in idx, in strs, id, behind_ptr, depth)
+}
+
+pub fn core_is_valid_kind(c: u64) -> bool {
+    is_valid_kind(c)
+}

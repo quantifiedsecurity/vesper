@@ -1,0 +1,68 @@
+// The kernel ring buffer byte layout (`kernel/bpf/ringbuf.c`) and a consumer
+// over a data area, which reads the interpreter's rings and kernel rings
+// mapped into memory alike.
+
+use @vesper/ebpf::interp::{
+    RINGBUF_CHECK_BAD_SIZE,
+    RINGBUF_CHECK_OK,
+    RINGBUF_STATUS_NONE,
+    RINGBUF_STATUS_SOME,
+    ringbuf_next_record,
+    ringbuf_reader_check,
+};
+
+// A record is an 8-byte header (the length with the busy and discard bits,
+// then the page offset) and the payload, padded to 8 bytes.
+pub use @vesper/ebpf::interp::{RINGBUF_BUSY_BIT, RINGBUF_DISCARD_BIT, RINGBUF_HDR_SZ};
+
+pub copy enum RingReadError {
+    // The data area length is not a power of two.
+    RingBadSize,
+    // The consumer is ahead of the producer, or a record is longer than the
+    // data area.
+    RingCorrupt,
+}
+
+pub copy struct RingBufReader {
+    pub consumer: u64,
+    pub producer: u64,
+}
+
+pub fn ringbuf_reader(
+    data_len: u64,
+    consumer: u64,
+    producer: u64,
+) -> Result[RingBufReader, RingReadError] {
+    let status = ringbuf_reader_check(data_len, consumer, producer);
+    if status == RINGBUF_CHECK_OK {
+        Result::Ok[RingBufReader, RingReadError](RingBufReader { consumer, producer })
+    } else if status == RINGBUF_CHECK_BAD_SIZE {
+        Result::Err[RingBufReader, RingReadError](RingReadError::RingBadSize)
+    } else {
+        Result::Err[RingBufReader, RingReadError](RingReadError::RingCorrupt)
+    }
+}
+
+impl RingBufReader {
+    // The next committed record's payload, skipping discarded ones; none at
+    // a record that is still busy.
+    pub fn next_record(
+        inout self.{consumer, producer},
+        in data: Slice[u8],
+    ) -> Result[Option[ChunkSeq[u8]], RingReadError] {
+        let mut status: u64 = 0;
+        let payload = ringbuf_next_record(
+            in data,
+            inout self.consumer,
+            self.producer,
+            inout status,
+        );
+        if status == RINGBUF_STATUS_NONE {
+            Result::Ok[Option[ChunkSeq[u8]], RingReadError](Option::None)
+        } else if status == RINGBUF_STATUS_SOME {
+            Result::Ok[Option[ChunkSeq[u8]], RingReadError](Option::Some(payload))
+        } else {
+            Result::Err[Option[ChunkSeq[u8]], RingReadError](RingReadError::RingCorrupt)
+        }
+    }
+}

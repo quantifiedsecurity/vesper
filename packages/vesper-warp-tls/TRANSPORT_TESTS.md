@@ -1,8 +1,8 @@
 # Transport comparison inventory
 
 The Prism endpoint and the installed QUIC endpoint share Vesper
-wire codecs. The installed endpoint drives TLS, streams and I/O
-from Rust. The Vesper application entry point is the default
+wire codecs. The Rust Warp endpoint in `tools/warp-oracles` drives
+TLS, streams and I/O from Rust. The Vesper application entry point is the default
 `vesper-endpoint` feature of `vesper-prism-h3`.
 The Rust Warp endpoint and Quinn comparisons of the H3 suites are the manual
 oracle workspace `tools/warp-oracles/prism-h3`.
@@ -30,7 +30,8 @@ The `rustls-compat` feature adds the rustls API.
 The left column names the Rust tests under each crate's `tests/`
 unless a different directory is shown. Vesper files ending in
 `.ves` are in the corresponding Loom package. `port/` here means
-`vesper-warp-tls/port/`. H3 comparisons below use
+the suites in `tools/warp-oracles/warp-tls/tests/`, which run by
+hand like the rest of the Warp crates. H3 comparisons below use
 `vesper-prism-h3/tests/`.
 
 | Rust suite | Vesper coverage and remaining checks |
