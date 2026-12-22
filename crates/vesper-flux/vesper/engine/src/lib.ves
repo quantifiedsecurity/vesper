@@ -3,11 +3,34 @@
 // takes one delta per input each tick and returns the change of the output,
 // keeping the integral of every node. Every tick is bounded by the circuit's
 // limits and commits only when all of it succeeds.
+//
+// An executor either takes deltas (`tick`) or, once `bind_sources` gives it a
+// CDC policy, takes change-record batches (`ingest_cdc`) and tracks every
+// source partition's next offset. `checkpoint` writes the integrals, the tick
+// count and the offsets into one image, and `restore_checkpoint` reads it
+// back into an executor of the same circuit and policy.
 
+use @vesper-std/hash-sys::hash;
+use @vesper-std/hash::blake3::Digest;
 use @vesper/flux::{
+    CdcErr,
     CircErr,
+    CpErr,
+    ZAcc,
     ZErr,
+    cdc_encode_header,
+    cdc_ingest,
+    cdc_validate_policy,
     ci_assemble,
+    cp_check,
+    cp_count_rows,
+    cp_head,
+    cp_identity,
+    cp_image,
+    cp_sets,
+    cp_validate_offsets,
+    zacc_finish,
+    zacc_new,
     zs_consolidate,
     zs_copy_check,
     zs_filter,
@@ -23,6 +46,7 @@ const TAG_FILTER: u64 = 1;
 const TAG_MAP: u64 = 2;
 const TAG_UNION: u64 = 3;
 const TAG_JOIN: u64 = 4;
+const TAG_EXCHANGE: u64 = 5;
 // Tags of a differentiated node, `depth, tag, arguments`. An applied
 // operator's arguments are its node's.
 const D_DELTA: u64 = 0;
@@ -38,6 +62,59 @@ const NODE_HEADER: u64 = 2;
 const PRIOR_ARGUMENT: u64 = 2;
 // Words of one field of a map: its kind and its column or constant.
 const FIELD_WORDS: u64 = 2;
+
+// The weights a source binding accepts: -1 and 1 only, or any nonzero one.
+pub const WEIGHT_UNIT: u64 = 0;
+pub const WEIGHT_NON_ZERO: u64 = 1;
+
+// Bytes of a change record ahead of its row, and of one cell of the row.
+const CDC_HEADER_BYTES: u64 = 32;
+const CELL_BYTES: u64 = 8;
+// Hard caps of a CDC policy: bindings, and one batch's records and bytes.
+const MAX_BINDINGS: u64 = 1024;
+const MAX_BATCH_RECORDS: u64 = 65536;
+const MAX_BATCH_BYTES: u64 = 8388608;
+
+// The words of a bound source, as the checkpoint image holds it: the batch
+// byte limit, the record limit, the binding count, then `BINDING_WORDS` per
+// binding. An executor with no source holds no words.
+const SOURCE_MAX_BYTES: u64 = 0;
+const SOURCE_MAX_RECORDS: u64 = 1;
+const SOURCE_COUNT: u64 = 2;
+const SOURCE_BINDINGS: u64 = 3;
+const BINDING_PARTITION: u64 = 0;
+const BINDING_SCHEMA: u64 = 1;
+const BINDING_INPUT: u64 = 2;
+const BINDING_FIRST_LSN: u64 = 3;
+const BINDING_WEIGHTS: u64 = 4;
+const BINDING_NEXT: u64 = 5;
+const BINDING_WORDS: u64 = 6;
+// Words of one binding in a policy: a source's, without the next offset.
+const POLICY_BINDING_WORDS: u64 = 5;
+
+// Hard caps of `CheckpointLimits`.
+const MIN_IMAGE_BYTES: u64 = 64;
+const MAX_IMAGE_BYTES: u64 = 67108864;
+const MAX_TOTAL_ROWS: u64 = 1000000;
+const MAX_TOTAL_CELLS: u64 = 4000000;
+const MAX_IMAGE_NODES: u64 = 65536;
+const MAX_IMAGE_NODE_WIDTH: u64 = 1024;
+const MAX_IMAGE_WORK: u64 = 16000000;
+// An image's trailing digest.
+const DIGEST_BYTES: u64 = 32;
+// The identity digest's differentiated-node tags and source tags.
+const DIGEST_DELTA: u64 = 0;
+const DIGEST_PREVIOUS: u64 = 1;
+const DIGEST_APPLY: u64 = 2;
+const DIGEST_SUM3: u64 = 3;
+const SOURCE_NONE: u64 = 0;
+const SOURCE_BOUND: u64 = 1;
+// The head `cp_head` returns: the cursor after it, the ticks, the source
+// tag, then a bound source's words.
+const HEAD_CURSOR: u64 = 0;
+const HEAD_TICKS: u64 = 1;
+const HEAD_TAG: u64 = 2;
+const HEAD_SOURCE: u64 = 3;
 
 // The predicates of a filter.
 pub const EQUAL: u64 = 0;
@@ -85,6 +162,43 @@ pub copy enum FluxError {
     SchemaMismatch,
     InputMismatch,
     UnknownNode,
+    // A tick on a source-bound executor, a batch on an unbound one, or a
+    // binding after the first tick.
+    SourceMode,
+    CdcPolicyBounds,
+    CdcPartitionUnordered,
+    CdcEmptyBatch,
+    CdcByteLimit,
+    CdcRecordLimit,
+    CdcHeaderTruncated,
+    CdcRowTruncated,
+    CdcUnknownPartition,
+    CdcSchemaId,
+    CdcReservedFlags,
+    CdcBadWeight,
+    CdcSourceOffset,
+    ImageConfig,
+    ImageGraph,
+    ImageByteLimit,
+    ImageTruncated,
+    ImageChecksum,
+    ImageVersion,
+    ImageIdentity,
+    ImageSourceTag,
+    ImageSourceLimit,
+    ImageSourcePolicy,
+    ImageWeightPolicy,
+    ImageNodeCount,
+    ImageRowSchema,
+    ImageStateLimit,
+    ImageNoncanonical,
+    ImageTrailing,
+    ImageOffsetCount,
+    ImageOffsetRegression,
+    ImageOffsetTicks,
+    ImageInitialState,
+    ImageNodeSchema,
+    ImageInconsistent,
 }
 
 // Rows of `width` columns, each followed by its nonzero weight, strictly
@@ -490,6 +604,7 @@ pub struct Circuit {
     words: ChunkSeq[u64],
     starts: ChunkSeq[u64],
     widths: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
     inputs: ChunkSeq[u64],
     output: u64,
     // Every node's differentiated index, then the differentiated records.
@@ -516,6 +631,7 @@ pub fn finish(in b: CircuitBuilder, output: CircuitNode) -> Circuit eff [Fail[Fl
         words: words_of(in b.words.as_slice()),
         starts: words_of(in b.starts.as_slice()),
         widths: words_of(in b.widths.as_slice()),
+        depths: words_of(in b.depths.as_slice()),
         inputs: words_of(in b.inputs.as_slice()),
         output: node,
         plan,
@@ -712,11 +828,12 @@ pub fn batch(in c: Circuit, in inputs: ZSets) -> ZSet eff [Fail[FluxError]] {
     output_of(width, in values.cells.as_slice()[start..end], c.limits)
 }
 
-// A running circuit and the integral of every node.
+// A running circuit, the integral of every node and, once bound, the source.
 pub struct Executor {
     circuit: Circuit,
     prior: ZSets,
     ticks: u64,
+    source: ChunkSeq[u64],
 }
 
 pub fn executor(sink c: Circuit) -> Executor {
@@ -725,7 +842,7 @@ pub fn executor(sink c: Circuit) -> Executor {
     for node in 0..node_count(in c) {
         append(inout prior, item(in c.widths.as_slice(), node), in none.as_slice());
     }
-    Executor { circuit: c, prior, ticks: 0 }
+    Executor { circuit: c, prior, ticks: 0, source: ChunkSeq::new[u64]() }
 }
 
 pub fn ticks(in e: Executor) -> u64 {
@@ -795,8 +912,16 @@ fn evaluate(in c: Circuit, in prior: ZSets, in deltas: ZSets, inout budget: u64)
 }
 
 // Take one delta per input and return the change of the output. Nothing of
-// the executor changes unless the whole tick succeeds.
+// the executor changes unless the whole tick succeeds. A source-bound
+// executor takes `ingest_cdc` batches instead.
 pub fn tick(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
+    if e.source.len() > 0 {
+        Fail::raise(FluxError::SourceMode);
+    }
+    advance(inout e, in deltas)
+}
+
+fn advance(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
     validate(in e.circuit, in deltas);
     let limits = e.circuit.limits;
     let mut budget = limits.max_work;
@@ -834,4 +959,767 @@ pub fn tick(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
     e.prior = next;
     e.ticks = e.ticks +% 1;
     r#out
+}
+
+// ---------------------------------------------------------------------
+// CDC sources
+
+// One source partition: its schema, the input it feeds, its first offset and
+// the weights it may carry (`WEIGHT_UNIT` or `WEIGHT_NON_ZERO`).
+pub copy struct SourceBinding {
+    pub partition_id: u32,
+    pub schema_id: u16,
+    pub input: u64,
+    pub first_lsn: u64,
+    pub weights: u64,
+}
+
+// The batch limits and the bindings, in ascending partition order. Offsets
+// are consecutive record numbers per partition, and every record is a
+// 32-byte header followed by its input's row of signed little-endian cells.
+pub struct CdcPolicy {
+    max_batch_bytes: u64,
+    max_records: u64,
+    bindings: ChunkSeq[u64],
+}
+
+pub fn cdc_policy(max_batch_bytes: u64, max_records: u64) -> CdcPolicy {
+    CdcPolicy { max_batch_bytes, max_records, bindings: ChunkSeq::new[u64]() }
+}
+
+pub fn cdc_bind(inout p: CdcPolicy, binding: SourceBinding) {
+    p.bindings.push(widen_u64(binding.partition_id));
+    p.bindings.push(widen_u64(binding.schema_id));
+    p.bindings.push(binding.input);
+    p.bindings.push(binding.first_lsn);
+    p.bindings.push(binding.weights);
+}
+
+pub copy struct CdcHeader {
+    pub source_lsn: u64,
+    pub event_ts_ms: i64,
+    pub z_weight: i64,
+    pub partition_id: u32,
+    pub schema_id: u16,
+    pub flags: u16,
+}
+
+// What one batch changed.
+pub struct Ingested {
+    pub delta: ZSet,
+    pub records: u64,
+    pub max_event_ts_ms: i64,
+}
+
+fn cdc_error(error: CdcErr) -> FluxError {
+    match error {
+        CdcErr::Work => FluxError::WorkLimit,
+        CdcErr::Rows => FluxError::RowLimit,
+        CdcErr::Overflow => FluxError::SumOverflow,
+        CdcErr::Records => FluxError::CdcRecordLimit,
+        CdcErr::TruncatedHeader => FluxError::CdcHeaderTruncated,
+        CdcErr::Partition => FluxError::CdcUnknownPartition,
+        CdcErr::Schema => FluxError::CdcSchemaId,
+        CdcErr::Flags => FluxError::CdcReservedFlags,
+        CdcErr::Weight => FluxError::CdcBadWeight,
+        CdcErr::Offset => FluxError::CdcSourceOffset,
+        CdcErr::TruncatedRow => FluxError::CdcRowTruncated,
+        CdcErr::PolicyLimit => FluxError::CdcPolicyBounds,
+        CdcErr::PolicySchema => FluxError::SchemaMismatch,
+        CdcErr::PartitionOrder => FluxError::CdcPartitionUnordered,
+        _ => FluxError::CdcHeaderTruncated,
+    }
+}
+
+// The input and partition columns of a source's bindings, checked against the
+// circuit.
+fn check_policy(
+    in c: Circuit,
+    max_batch_bytes: u64,
+    max_records: u64,
+    in words: Slice[u64],
+    stride: u64,
+) eff [Fail[FluxError]] {
+    let mut inputs = ChunkSeq::new[u64]();
+    let mut partitions = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    while at < words.len() {
+        inputs.push(item(in words, at +% BINDING_INPUT));
+        partitions.push(item(in words, at +% BINDING_PARTITION));
+        at = at +% stride;
+    }
+    handle Fail[CdcErr] in {
+        cdc_validate_policy(
+            max_records,
+            max_batch_bytes,
+            c.limits.max_input_entries,
+            c.inputs.len(),
+            in inputs.as_slice(),
+            in partitions.as_slice(),
+            MAX_BINDINGS,
+            MAX_BATCH_RECORDS,
+            MAX_BATCH_BYTES,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(cdc_error(error)),
+    }
+}
+
+// Bind the sources, once, before the first tick.
+pub fn bind_sources(inout e: Executor, in policy: CdcPolicy) eff [Fail[FluxError]] {
+    if e.ticks != 0 || e.source.len() > 0 {
+        Fail::raise(FluxError::SourceMode);
+    }
+    let words = policy.bindings.as_slice();
+    check_policy(
+        in e.circuit,
+        policy.max_batch_bytes,
+        policy.max_records,
+        in words,
+        POLICY_BINDING_WORDS,
+    );
+    let mut source = ChunkSeq::new[u64]();
+    source.push(policy.max_batch_bytes);
+    source.push(policy.max_records);
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    while at < words.len() {
+        count = count +% 1;
+        at = at +% POLICY_BINDING_WORDS;
+    }
+    source.push(count);
+    at = 0;
+    while at < words.len() {
+        source.extend(in words[at..(at +% POLICY_BINDING_WORDS)]);
+        source.push(item(in words, at +% BINDING_FIRST_LSN));
+        at = at +% POLICY_BINDING_WORDS;
+    }
+    e.source = source;
+}
+
+// Where binding `index` starts in a source's words.
+fn binding_at(index: u64) -> u64 {
+    SOURCE_BINDINGS +% index *% BINDING_WORDS
+}
+
+// The binding of a partition: where it starts in the source's words.
+fn find_binding(in source: Slice[u64], partition: u64) -> Option[u64] {
+    for i in 0..item(in source, SOURCE_COUNT) {
+        let at = binding_at(i);
+        if item(in source, at +% BINDING_PARTITION) == partition {
+            return Option::Some(at);
+        }
+    }
+    Option::None
+}
+
+pub fn next_source_lsn(in e: Executor, partition_id: u32) -> Option[u64] {
+    match find_binding(in e.source.as_slice(), widen_u64(partition_id)) {
+        Option::Some(at) => Option::Some(item(in e.source.as_slice(), at +% BINDING_NEXT)),
+        Option::None => Option::None,
+    }
+}
+
+// The bytes of one record that the policy and the schema accept. A later
+// offset than the next one is allowed here; `ingest_cdc` requires them in
+// order.
+pub fn encode_cdc_record(in e: Executor, header: CdcHeader, in row: Slice[i64]) -> ChunkSeq[u8]
+    eff [Fail[FluxError]] {
+    if e.source.len() == 0 {
+        Fail::raise(FluxError::SourceMode);
+    }
+    let source = e.source.as_slice();
+    let at = match find_binding(in source, widen_u64(header.partition_id)) {
+        Option::Some(found) => found,
+        Option::None => Fail::raise(FluxError::CdcUnknownPartition),
+    };
+    if widen_u64(header.schema_id) != item(in source, at +% BINDING_SCHEMA) {
+        Fail::raise(FluxError::CdcSchemaId);
+    }
+    if widen_u64(header.flags) != 0 {
+        Fail::raise(FluxError::CdcReservedFlags);
+    }
+    let weight = header.z_weight;
+    if weight == 0
+        || (item(in source, at +% BINDING_WEIGHTS) == WEIGHT_UNIT && weight != 1 && weight != -1)
+    {
+        Fail::raise(FluxError::CdcBadWeight);
+    }
+    let width = item(in e.circuit.inputs.as_slice(), item(in source, at +% BINDING_INPUT));
+    if row.len() != width {
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    if header.source_lsn == 18446744073709551615 {
+        Fail::raise(FluxError::SumOverflow);
+    }
+    let size = width *% CELL_BYTES +% CDC_HEADER_BYTES;
+    if size > item(in source, SOURCE_MAX_BYTES) {
+        Fail::raise(FluxError::CdcByteLimit);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](size);
+    let head = cdc_encode_header(
+        header.source_lsn,
+        header.event_ts_ms,
+        header.z_weight,
+        widen_u64(header.partition_id),
+        widen_u64(header.schema_id),
+        widen_u64(header.flags),
+    );
+    r#out.extend(in head.as_slice());
+    for i in 0..width {
+        let cell = wrapping_u64(row.try_get(i).unwrap_or(0));
+        for k in 0..CELL_BYTES {
+            r#out.push(wrapping_u8(wrapping_shr_u64(cell, k *% 8) & 255));
+        }
+    }
+    r#out
+}
+
+// Decode a whole batch, then run one tick on it. The offsets advance only if
+// all of it succeeds. An empty batch, a duplicated, skipped or reordered
+// offset and unknown flags are errors.
+pub fn ingest_cdc(inout e: Executor, in bytes: Slice[u8]) -> Ingested
+    eff [Ffi[Blake3], Fail[FluxError]] {
+    if e.source.len() == 0 {
+        Fail::raise(FluxError::SourceMode);
+    }
+    if bytes.len() == 0 {
+        Fail::raise(FluxError::CdcEmptyBatch);
+    }
+    let source = e.source.as_slice();
+    if bytes.len() > item(in source, SOURCE_MAX_BYTES) {
+        Fail::raise(FluxError::CdcByteLimit);
+    }
+    let count = item(in source, SOURCE_COUNT);
+    let mut partitions = ChunkSeq::new[u64]();
+    let mut binds = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let at = binding_at(i);
+        let input = item(in source, at +% BINDING_INPUT);
+        partitions.push(item(in source, at +% BINDING_PARTITION));
+        binds.push(item(in source, at +% BINDING_SCHEMA));
+        binds.push(input);
+        let unit: u64 = if item(in source, at +% BINDING_WEIGHTS) == WEIGHT_UNIT {
+            1
+        } else {
+            0
+        };
+        binds.push(unit);
+        binds.push(item(in e.circuit.inputs.as_slice(), input));
+        next.push(item(in source, at +% BINDING_NEXT));
+    }
+    let limits = e.circuit.limits;
+    for i in 0..e.circuit.inputs.len() {
+        if item(in e.circuit.inputs.as_slice(), i) > limits.max_columns {
+            Fail::raise(FluxError::ColumnLimit);
+        }
+    }
+    // The row table's hash key is the batch's own digest: rows chosen to
+    // collide under one key change the key, and no result depends on it.
+    let key = hash(in bytes);
+    let mut rows = zacc_new(in e.circuit.inputs.as_slice(), limits.max_rows, key.w0, key.w1);
+    let mut budget = limits.max_work;
+    let mut stats = ChunkSeq::new[i64]();
+    handle Fail[CdcErr] in {
+        cdc_ingest(
+            inout rows,
+            in bytes,
+            in partitions.as_slice(),
+            in binds.as_slice(),
+            inout next,
+            item(in source, SOURCE_MAX_RECORDS),
+            inout budget,
+            inout stats,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(cdc_error(error)),
+    };
+    let deltas = finished(in rows, in e.circuit.inputs.as_slice());
+    let delta = advance(inout e, in deltas);
+    for i in 0..count {
+        e.source.try_set(binding_at(i) +% BINDING_NEXT, item(in next.as_slice(), i));
+    }
+    Ingested {
+        delta,
+        records: wrapping_u64(stats.as_slice().try_get(0).unwrap_or(0)),
+        max_event_ts_ms: stats.as_slice().try_get(1).unwrap_or(0),
+    }
+}
+
+// Every input's consolidated set.
+fn finished(in rows: ZAcc, in widths: Slice[u64]) -> ZSets eff [Fail[FluxError]] {
+    let mut sets = zsets_new();
+    for input in 0..widths.len() {
+        let cells = handle Fail[ZErr] in {
+            zacc_finish(in rows, input)
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(kernel_error(error)),
+        };
+        append(inout sets, item(in widths, input), in cells.as_slice());
+    }
+    sets
+}
+
+// ---------------------------------------------------------------------
+// checkpoints
+
+// Ceilings of one checkpoint image and of the work to check it.
+pub copy struct CheckpointLimits {
+    pub max_bytes: u64,
+    pub max_total_rows: u64,
+    pub max_total_cells: u64,
+    pub max_nodes: u64,
+    pub max_sources: u64,
+    pub max_work: u64,
+}
+
+pub fn default_checkpoint_limits() -> CheckpointLimits {
+    CheckpointLimits {
+        max_bytes: 16777216,
+        max_total_rows: 100000,
+        max_total_cells: 1000000,
+        max_nodes: 4096,
+        max_sources: 1024,
+        max_work: 4000000,
+    }
+}
+
+fn check_limits(limits: CheckpointLimits) eff [Fail[FluxError]] {
+    if limits.max_bytes < MIN_IMAGE_BYTES
+        || limits.max_bytes > MAX_IMAGE_BYTES
+        || limits.max_total_rows > MAX_TOTAL_ROWS
+        || limits.max_total_cells > MAX_TOTAL_CELLS
+        || limits.max_nodes == 0
+        || limits.max_nodes > MAX_IMAGE_NODES
+        || limits.max_sources > MAX_BINDINGS
+        || limits.max_work > MAX_IMAGE_WORK
+    {
+        Fail::raise(FluxError::ImageConfig);
+    }
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn image_error(error: CpErr) -> FluxError {
+    match error {
+        CpErr::Work => FluxError::WorkLimit,
+        CpErr::Overflow => FluxError::SumOverflow,
+        CpErr::Bytes => FluxError::ImageByteLimit,
+        CpErr::Truncated => FluxError::ImageTruncated,
+        CpErr::Checksum => FluxError::ImageChecksum,
+        CpErr::Version => FluxError::ImageVersion,
+        CpErr::Identity => FluxError::ImageIdentity,
+        CpErr::SourceTag => FluxError::ImageSourceTag,
+        CpErr::Sources => FluxError::ImageSourceLimit,
+        CpErr::WeightPolicy => FluxError::ImageWeightPolicy,
+        CpErr::NodeCount => FluxError::ImageNodeCount,
+        CpErr::RowSchema => FluxError::ImageRowSchema,
+        CpErr::State => FluxError::ImageStateLimit,
+        CpErr::Noncanonical => FluxError::ImageNoncanonical,
+        CpErr::Trailing => FluxError::ImageTrailing,
+        CpErr::OffsetCount => FluxError::ImageOffsetCount,
+        CpErr::OffsetRegression => FluxError::ImageOffsetRegression,
+        CpErr::OffsetTickCount => FluxError::ImageOffsetTicks,
+        _ => FluxError::ImageVersion,
+    }
+}
+
+// The words of one operator: its node tag and arguments.
+fn push_operator(inout words: ChunkSeq[u64], tag: u64, in arguments: Slice[u64]) {
+    words.push(tag);
+    let count = if tag == TAG_INPUT {
+        1
+    } else if tag == TAG_FILTER || tag == TAG_JOIN {
+        4
+    } else if tag == TAG_MAP {
+        FIELD_WORDS +% item(in arguments, 1) *% FIELD_WORDS
+    } else {
+        FIELD_WORDS
+    };
+    words.extend(in arguments[0..count]);
+}
+
+// The words the identity digest covers: the circuit's limits, inputs, nodes
+// and differentiated nodes, and the source's policy.
+fn identity_words(in c: Circuit, in source: Slice[u64]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(c.limits.max_columns);
+    words.push(c.limits.max_input_entries);
+    words.push(c.limits.max_rows);
+    words.push(c.limits.max_nodes);
+    words.push(c.limits.max_depth);
+    words.push(c.limits.max_work);
+    words.push(c.limits.max_product);
+    words.push(c.limits.max_output);
+    words.push(c.output);
+    words.push(c.inputs.len());
+    words.extend(in c.inputs.as_slice());
+    let nodes = node_count(in c);
+    words.push(nodes);
+    let records = c.words.as_slice();
+    for node in 0..nodes {
+        words.push(item(in c.widths.as_slice(), node));
+        words.push(item(in c.depths.as_slice(), node));
+        let at = item(in c.starts.as_slice(), node);
+        let from = at +% NODE_HEADER;
+        push_operator(inout words, item(in records, at), in records[from..records.len()]);
+    }
+    let plan = c.plan.as_slice();
+    words.push(differentiated_node_count(in c));
+    let mut at = nodes;
+    while at < plan.len() {
+        words.push(item(in plan, at));
+        let tag = item(in plan, at +% 1);
+        let from = at +% NODE_HEADER;
+        if tag == D_DELTA {
+            words.push(DIGEST_DELTA);
+            words.push(item(in plan, from));
+        } else if tag == D_PREVIOUS {
+            words.push(DIGEST_PREVIOUS);
+            words.push(item(in plan, from));
+        } else if tag == D_SUM3 {
+            words.push(DIGEST_SUM3);
+            words.extend(in plan[from..(from +% 3)]);
+        } else {
+            words.push(DIGEST_APPLY);
+            let operator = if tag == D_EXCHANGE {
+                TAG_EXCHANGE
+            } else {
+                tag -% PRIOR_ARGUMENT
+            };
+            push_operator(inout words, operator, in plan[from..plan.len()]);
+        }
+        at = at +% record_words(in plan, at);
+    }
+    words.push(nodes);
+    words.extend(in plan[0..nodes]);
+    if source.len() == 0 {
+        words.push(SOURCE_NONE);
+    } else {
+        words.push(SOURCE_BOUND);
+        words.push(item(in source, SOURCE_MAX_BYTES));
+        words.push(item(in source, SOURCE_MAX_RECORDS));
+        let count = item(in source, SOURCE_COUNT);
+        words.push(count);
+        for i in 0..count {
+            let at = binding_at(i);
+            words.extend(in source[at..(at +% POLICY_BINDING_WORDS)]);
+        }
+    }
+    words
+}
+
+fn identity(
+    in c: Circuit,
+    in source: Slice[u64],
+    limits: CheckpointLimits,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[FluxError]] {
+    let mut wide = false;
+    for node in 0..node_count(in c) {
+        if item(in c.widths.as_slice(), node) > MAX_IMAGE_NODE_WIDTH {
+            wide = true;
+        }
+    }
+    let sources = if source.len() == 0 {
+        0
+    } else {
+        item(in source, SOURCE_COUNT)
+    };
+    if node_count(in c) > limits.max_nodes
+        || differentiated_node_count(in c) > limits.max_nodes
+        || wide
+        || sources > limits.max_sources
+    {
+        Fail::raise(FluxError::ImageGraph);
+    }
+    let words = identity_words(in c, in source);
+    handle Fail[CpErr] in {
+        cp_identity(in words.as_slice(), inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    }
+}
+
+// Row and cell ceilings over all integrals.
+fn check_totals(in sets: ZSets, limits: CheckpointLimits) eff [Fail[FluxError]] {
+    let mut dims = ChunkSeq::new[u64]();
+    for i in 0..zsets_count(in sets) {
+        dims.push(rows_of(in sets, i));
+        dims.push(width_of(in sets, i));
+    }
+    handle Fail[CpErr] in {
+        cp_count_rows(in dims.as_slice(), limits.max_total_rows, limits.max_total_cells)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    }
+}
+
+// The offsets are consistent with the number of ticks: each tick took at
+// least one record and at most the record limit.
+fn check_offsets(in source: Slice[u64], ticks: u64) eff [Fail[FluxError]] {
+    let mut first = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    for i in 0..item(in source, SOURCE_COUNT) {
+        let at = binding_at(i);
+        first.push(item(in source, at +% BINDING_FIRST_LSN));
+        next.push(item(in source, at +% BINDING_NEXT));
+    }
+    handle Fail[CpErr] in {
+        cp_validate_offsets(
+            in first.as_slice(),
+            in next.as_slice(),
+            ticks,
+            item(in source, SOURCE_MAX_RECORDS),
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    }
+}
+
+fn same_words(in a: Slice[i64], in b: Slice[i64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every derived integral is the operator applied to its operands' integrals.
+// Input and exchange integrals are received, not derived.
+fn validate_state(
+    in c: Circuit,
+    in prior: ZSets,
+    ticks: u64,
+    in source: Slice[u64],
+    limits: CheckpointLimits,
+    inout budget: u64,
+) eff [Fail[FluxError]] {
+    check_totals(in prior, limits);
+    if ticks == 0 && prior.cells.len() > 0 {
+        Fail::raise(FluxError::ImageInitialState);
+    }
+    if source.len() > 0 {
+        let bindings = SOURCE_BINDINGS;
+        check_policy(
+            in c,
+            item(in source, SOURCE_MAX_BYTES),
+            item(in source, SOURCE_MAX_RECORDS),
+            in source[bindings..source.len()],
+            BINDING_WORDS,
+        );
+        check_offsets(in source, ticks);
+    }
+    let evaluation = Limits {
+        max_columns: c.limits.max_columns,
+        max_input_entries: c.limits.max_input_entries,
+        max_rows: smaller(c.limits.max_rows, limits.max_total_rows),
+        max_nodes: c.limits.max_nodes,
+        max_depth: c.limits.max_depth,
+        max_work: c.limits.max_work,
+        max_product: c.limits.max_product,
+        max_output: c.limits.max_output,
+    };
+    let words = c.words.as_slice();
+    for node in 0..node_count(in c) {
+        charge(1, inout budget);
+        let width = width_of(in prior, node);
+        if width != item(in c.widths.as_slice(), node)
+            || rows_of(in prior, node) > c.limits.max_rows
+        {
+            Fail::raise(FluxError::ImageNodeSchema);
+        }
+        let at = item(in c.starts.as_slice(), node);
+        let tag = item(in words, at);
+        if tag != TAG_INPUT && tag != TAG_EXCHANGE {
+            let from = at +% NODE_HEADER;
+            let (got, cells) = apply(
+                tag,
+                in words[from..words.len()],
+                in prior,
+                evaluation,
+                inout budget,
+            );
+            let start = start_of(in prior, node);
+            let end = item(in prior.ends.as_slice(), node);
+            if got != width
+                || !same_words(in cells.as_slice(), in prior.cells.as_slice()[start..end])
+            {
+                Fail::raise(FluxError::ImageInconsistent);
+            }
+        }
+    }
+    if rows_of(in prior, c.output) > c.limits.max_output {
+        Fail::raise(FluxError::OutputLimit);
+    }
+}
+
+// One image of the integrals, the tick count and the source offsets. The
+// state is checked first, so an image that is written can be restored under
+// the same limits.
+pub fn checkpoint(in e: Executor, limits: CheckpointLimits) -> ChunkSeq[u8]
+    eff [Ffi[Blake3], Fail[FluxError]] {
+    check_limits(limits);
+    let mut budget = smaller(limits.max_work, e.circuit.limits.max_work);
+    let id = identity(in e.circuit, in e.source.as_slice(), limits, inout budget);
+    validate_state(
+        in e.circuit,
+        in e.prior,
+        e.ticks,
+        in e.source.as_slice(),
+        limits,
+        inout budget,
+    );
+    let mut counts = ChunkSeq::new[u64]();
+    for node in 0..zsets_count(in e.prior) {
+        counts.push(rows_of(in e.prior, node));
+    }
+    handle Fail[CpErr] in {
+        cp_image(
+            in id.as_slice(),
+            e.ticks,
+            in e.source.as_slice(),
+            in e.circuit.widths.as_slice(),
+            in counts.as_slice(),
+            in e.prior.cells.as_slice(),
+            limits.max_bytes,
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    }
+}
+
+// The head of a checked body: cursor, ticks, source tag and source words.
+fn read_head(
+    in body: Slice[u8],
+    in expected: Slice[u8],
+    max_sources: u64,
+    inout budget: u64,
+) -> ChunkSeq[u64] eff [Fail[FluxError]] {
+    handle Fail[CpErr] in {
+        cp_head(in body, in expected, max_sources, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    }
+}
+
+// A checked body's integrals, per node its row count then its cells.
+fn read_sets(
+    in body: Slice[u8],
+    cursor: u64,
+    in c: Circuit,
+    limits: CheckpointLimits,
+    inout budget: u64,
+) -> ZSets eff [Fail[FluxError]] {
+    let words = handle Fail[CpErr] in {
+        cp_sets(
+            in body,
+            cursor,
+            in c.widths.as_slice(),
+            c.limits.max_rows,
+            limits.max_nodes,
+            limits.max_total_rows,
+            limits.max_total_cells,
+            inout budget,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    };
+    let mut sets = zsets_new();
+    let mut at: u64 = 0;
+    for node in 0..node_count(in c) {
+        let width = item(in c.widths.as_slice(), node);
+        let cells = words.as_slice().try_get(at).unwrap_or(0);
+        let length = wrapping_u64(cells) *% (width +% 1);
+        let from = at +% 1;
+        append(inout sets, width, in words.as_slice()[from..(from +% length)]);
+        at = from +% length;
+    }
+    sets
+}
+
+// Whether the policy of the image's source words is the executor's. The next
+// offsets are not part of the policy.
+fn same_policy(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() == 0 {
+        return true;
+    }
+    for i in 0..SOURCE_BINDINGS {
+        if item(in a, i) != item(in b, i) {
+            return false;
+        }
+    }
+    for b_index in 0..item(in a, SOURCE_COUNT) {
+        let at = binding_at(b_index);
+        for k in 0..POLICY_BINDING_WORDS {
+            if item(in a, at +% k) != item(in b, at +% k) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Restore an image into an executor of the identical circuit, limits and
+// bound policy. Every check comes before any change: on an error the live
+// state and offsets stay.
+pub fn restore_checkpoint(inout e: Executor, in image: Slice[u8], limits: CheckpointLimits)
+    eff [Ffi[Blake3], Fail[FluxError]] {
+    check_limits(limits);
+    if image.len() > limits.max_bytes {
+        Fail::raise(FluxError::ImageByteLimit);
+    }
+    handle Fail[CpErr] in {
+        cp_check(in image)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(image_error(error)),
+    };
+    let body = image[0..(image.len() -% DIGEST_BYTES)];
+    let mut budget = smaller(limits.max_work, e.circuit.limits.max_work);
+    let expected = identity(in e.circuit, in e.source.as_slice(), limits, inout budget);
+    let head = read_head(in body, in expected.as_slice(), limits.max_sources, inout budget);
+    let ticks = item(in head.as_slice(), HEAD_TICKS);
+    let mut source = ChunkSeq::new[u64]();
+    if item(in head.as_slice(), HEAD_TAG) != SOURCE_NONE {
+        let after_head = HEAD_SOURCE;
+        source.extend(in head.as_slice()[after_head..head.len()]);
+        let bindings = SOURCE_BINDINGS;
+        check_policy(
+            in e.circuit,
+            item(in source.as_slice(), SOURCE_MAX_BYTES),
+            item(in source.as_slice(), SOURCE_MAX_RECORDS),
+            in source.as_slice()[bindings..source.len()],
+            BINDING_WORDS,
+        );
+    }
+    if !same_policy(in source.as_slice(), in e.source.as_slice()) {
+        Fail::raise(FluxError::ImageSourcePolicy);
+    }
+    let cursor = item(in head.as_slice(), HEAD_CURSOR);
+    let prior = read_sets(in body, cursor, in e.circuit, limits, inout budget);
+    validate_state(in e.circuit, in prior, ticks, in source.as_slice(), limits, inout budget);
+    e.prior = prior;
+    e.ticks = ticks;
+    e.source = source;
 }

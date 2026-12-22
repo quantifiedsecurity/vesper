@@ -1,0 +1,521 @@
+// The Flux engine gives each recorded case of CDC sources and checkpoints its
+// recorded answer: the same bindings and refusals, the same record bytes, the
+// same change and offsets after every batch, byte-identical checkpoint images
+// and the same answer to restoring whole and altered images.
+
+use @vesper/flux-codec-text::{digest, next_line, put_word, same};
+use @vesper/flux-engine::{
+    AT_LEAST,
+    CdcHeader,
+    CdcPolicy,
+    CheckpointLimits,
+    Circuit,
+    CircuitBuilder,
+    CircuitNode,
+    EQUAL,
+    Executor,
+    FluxError,
+    Limits,
+    SourceBinding,
+    ZSet,
+    ZSets,
+    bind_sources,
+    cdc_bind,
+    cdc_policy,
+    checkpoint,
+    circuit_builder,
+    encode_cdc_record,
+    equijoin,
+    executor,
+    filter,
+    finish,
+    ingest_cdc,
+    input,
+    map,
+    materialized,
+    next_source_lsn,
+    restore_checkpoint,
+    tick,
+    ticks,
+    union,
+    zset_len,
+    zsets_new,
+    zsets_push,
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const MAX_STATUS: u64 = 255;
+// The operator kinds of a case.
+const FILTER: u8 = 0;
+const MAP: u8 = 1;
+const UNION: u8 = 2;
+const INPUTS: u64 = 2;
+// The steps.
+const BIND: u8 = 0;
+const TICK: u8 = 1;
+const BATCH: u8 = 2;
+const ENCODE: u8 = 3;
+const CHECKPOINT: u8 = 4;
+const RESTORE: u8 = 5;
+// The answer's tags.
+const ACCEPTED: u8 = 0;
+const REFUSED: u8 = 1;
+// The builder's origin.
+const ORIGIN: u64 = 1;
+
+// The bytes of a case, read in order.
+struct Reader {
+    at: u64,
+}
+
+fn byte(in case: Slice[u8], inout r: Reader) -> u8 {
+    let value = case.try_get(r.at).unwrap_or(0);
+    r.at = r.at +% 1;
+    value
+}
+
+fn word(in case: Slice[u8], inout r: Reader) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% widen_u64(byte(in case, inout r));
+    }
+    value
+}
+
+fn read_limits(in case: Slice[u8], inout r: Reader) -> Limits {
+    let max_columns = word(in case, inout r);
+    let max_input_entries = word(in case, inout r);
+    let max_rows = word(in case, inout r);
+    let max_nodes = word(in case, inout r);
+    let max_depth = word(in case, inout r);
+    let max_work = word(in case, inout r);
+    let max_product = word(in case, inout r);
+    let max_output = word(in case, inout r);
+    Limits {
+        max_columns,
+        max_input_entries,
+        max_rows,
+        max_nodes,
+        max_depth,
+        max_work,
+        max_product,
+        max_output,
+    }
+}
+
+fn read_cells(in case: Slice[u8], inout r: Reader, count: u64) -> ChunkSeq[i64] {
+    let mut cells = ChunkSeq::new[i64]();
+    for i in 0..count {
+        cells.push(wrapping_i64(word(in case, inout r)));
+    }
+    cells
+}
+
+fn read_set(in case: Slice[u8], inout r: Reader) -> ZSet {
+    let width = word(in case, inout r);
+    let rows = word(in case, inout r);
+    let cells = read_cells(in case, inout r, rows *% (width +% 1));
+    ZSet { width, cells }
+}
+
+// The code of a refusal in the recorded answers.
+fn code(error: FluxError) -> u8 {
+    match error {
+        FluxError::WorkLimit => 1,
+        FluxError::RowLimit => 2,
+        FluxError::SumOverflow => 3,
+        FluxError::ProductLimit => 4,
+        FluxError::ColumnLimit => 5,
+        FluxError::EntryLimit => 6,
+        FluxError::NodeLimit => 7,
+        FluxError::DepthLimit => 8,
+        FluxError::DiffNodeLimit => 9,
+        FluxError::DiffDepthLimit => 10,
+        FluxError::OutputLimit => 11,
+        FluxError::SchemaMismatch => 12,
+        FluxError::InputMismatch => 13,
+        FluxError::UnknownNode => 14,
+        FluxError::SourceMode => 15,
+        FluxError::CdcPolicyBounds => 16,
+        FluxError::CdcPartitionUnordered => 17,
+        FluxError::CdcEmptyBatch => 18,
+        FluxError::CdcByteLimit => 19,
+        FluxError::CdcRecordLimit => 20,
+        FluxError::CdcHeaderTruncated => 21,
+        FluxError::CdcRowTruncated => 22,
+        FluxError::CdcUnknownPartition => 23,
+        FluxError::CdcSchemaId => 24,
+        FluxError::CdcReservedFlags => 25,
+        FluxError::CdcBadWeight => 26,
+        FluxError::CdcSourceOffset => 27,
+        FluxError::ImageConfig => 28,
+        FluxError::ImageGraph => 29,
+        FluxError::ImageByteLimit => 30,
+        FluxError::ImageTruncated => 31,
+        FluxError::ImageChecksum => 32,
+        FluxError::ImageVersion => 33,
+        FluxError::ImageIdentity => 34,
+        FluxError::ImageSourceTag => 35,
+        FluxError::ImageSourceLimit => 36,
+        FluxError::ImageSourcePolicy => 37,
+        FluxError::ImageWeightPolicy => 38,
+        FluxError::ImageNodeCount => 39,
+        FluxError::ImageRowSchema => 40,
+        FluxError::ImageStateLimit => 41,
+        FluxError::ImageNoncanonical => 42,
+        FluxError::ImageTrailing => 43,
+        FluxError::ImageOffsetCount => 44,
+        FluxError::ImageOffsetRegression => 45,
+        FluxError::ImageOffsetTicks => 46,
+        FluxError::ImageInitialState => 47,
+        FluxError::ImageNodeSchema => 48,
+        FluxError::ImageInconsistent => 49,
+    }
+}
+
+fn put_refusal(inout r#out: ChunkSeq[u8], error: FluxError) {
+    r#out.push(REFUSED);
+    r#out.push(code(error));
+}
+
+// A refusal's two bytes.
+fn refusal(error: FluxError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_refusal(inout r#out, error);
+    r#out
+}
+
+fn accepted() -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ACCEPTED);
+    r#out
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    put_word(inout r#out, set.width);
+    put_word(inout r#out, zset_len(in set));
+    for i in 0..set.cells.len() {
+        put_word(inout r#out, wrapping_u64(set.cells.as_slice().try_get(i).unwrap_or(0)));
+    }
+}
+
+fn read_bytes(in case: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let length = word(in case, inout r);
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        bytes.push(byte(in case, inout r));
+    }
+    bytes
+}
+
+// Add the case's two inputs and operators to `b`.
+fn build(in case: Slice[u8], inout r: Reader, inout b: CircuitBuilder) eff [Fail[FluxError]] {
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..INPUTS {
+        let width = word(in case, inout r);
+        input(inout b, width);
+        widths.push(width);
+    }
+    let count = word(in case, inout r);
+    for n in 0..count {
+        let kind = byte(in case, inout r);
+        let x = word(in case, inout r);
+        let wx = widths.as_slice().try_get(x).unwrap_or(0);
+        let first = CircuitNode { origin: ORIGIN, index: x };
+        let width = if kind == FILTER {
+            let at_least = word(in case, inout r);
+            let column = word(in case, inout r);
+            let value = wrapping_i64(word(in case, inout r));
+            let predicate = if at_least == 1 { AT_LEAST } else { EQUAL };
+            filter(inout b, first, predicate, column, value);
+            wx
+        } else if kind == MAP {
+            let fields = word(in case, inout r);
+            let cells = read_cells(in case, inout r, fields +% fields);
+            map(inout b, first, in cells.as_slice());
+            fields
+        } else if kind == UNION {
+            let y = word(in case, inout r);
+            union(inout b, first, CircuitNode { origin: ORIGIN, index: y });
+            wx
+        } else {
+            let y = word(in case, inout r);
+            let ka = word(in case, inout r);
+            let kb = word(in case, inout r);
+            equijoin(inout b, first, CircuitNode { origin: ORIGIN, index: y }, ka, kb);
+            wx +% widths.as_slice().try_get(y).unwrap_or(0)
+        };
+        widths.push(width);
+    }
+}
+
+// The circuit of the case, from `at`.
+fn circuit(in case: Slice[u8], at: u64) -> Circuit eff [Fail[FluxError]] {
+    let mut r = Reader { at };
+    let limits = read_limits(in case, inout r);
+    let mut b = circuit_builder(ORIGIN, limits);
+    build(in case, inout r, inout b);
+    let output = word(in case, inout r);
+    finish(in b, CircuitNode { origin: ORIGIN, index: output })
+}
+
+// Move past the circuit of a case.
+fn skip_circuit(in case: Slice[u8], inout r: Reader) eff [Fail[FluxError]] {
+    let limits = read_limits(in case, inout r);
+    let mut b = circuit_builder(ORIGIN, limits);
+    build(in case, inout r, inout b);
+    word(in case, inout r);
+}
+
+fn read_policy(in case: Slice[u8], inout r: Reader) -> CdcPolicy {
+    let max_batch_bytes = word(in case, inout r);
+    let max_records = word(in case, inout r);
+    let mut policy = cdc_policy(max_batch_bytes, max_records);
+    let count = word(in case, inout r);
+    for i in 0..count {
+        let partition = word(in case, inout r);
+        let schema = word(in case, inout r);
+        let input = word(in case, inout r);
+        let first_lsn = word(in case, inout r);
+        let weights = word(in case, inout r);
+        cdc_bind(
+            inout policy,
+            SourceBinding {
+                partition_id: wrapping_u32(partition),
+                schema_id: wrapping_u16(schema),
+                input,
+                first_lsn,
+                weights,
+            },
+        );
+    }
+    policy
+}
+
+fn read_checkpoint_limits(in case: Slice[u8], inout r: Reader) -> CheckpointLimits {
+    let max_bytes = word(in case, inout r);
+    let max_total_rows = word(in case, inout r);
+    let max_total_cells = word(in case, inout r);
+    let max_nodes = word(in case, inout r);
+    let max_sources = word(in case, inout r);
+    let max_work = word(in case, inout r);
+    CheckpointLimits {
+        max_bytes,
+        max_total_rows,
+        max_total_cells,
+        max_nodes,
+        max_sources,
+        max_work,
+    }
+}
+
+// The tick count, the output integral and each partition's next offset.
+fn put_state(inout r#out: ChunkSeq[u8], in e: Executor, in partitions: Slice[u64]) {
+    put_word(inout r#out, ticks(in e));
+    let output = materialized(in e);
+    put_set(inout r#out, in output);
+    for i in 0..partitions.len() {
+        let partition = wrapping_u32(partitions.try_get(i).unwrap_or(0));
+        match next_source_lsn(in e, partition) {
+            Option::Some(next) => {
+                r#out.push(1);
+                put_word(inout r#out, next);
+            },
+            Option::None => r#out.push(0),
+        }
+    }
+}
+
+fn bound(inout e: Executor, in policy: CdcPolicy) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        bind_sources(inout e, in policy);
+        accepted()
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn ticked(inout e: Executor, in deltas: ZSets) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        let change = tick(inout e, in deltas);
+        let mut r#out = accepted();
+        put_set(inout r#out, in change);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn ingested(inout e: Executor, in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let result = ingest_cdc(inout e, in bytes);
+        let mut r#out = accepted();
+        put_set(inout r#out, in result.delta);
+        put_word(inout r#out, result.records);
+        put_word(inout r#out, wrapping_u64(result.max_event_ts_ms));
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn encoded(in e: Executor, header: CdcHeader, in row: Slice[i64]) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        let bytes = encode_cdc_record(in e, header, in row);
+        let mut r#out = accepted();
+        r#out.extend(in bytes.as_slice());
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn saved(in e: Executor, limits: CheckpointLimits) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let image = checkpoint(in e, limits);
+        let mut r#out = accepted();
+        r#out.extend(in image.as_slice());
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn restored(inout e: Executor, in image: Slice[u8], limits: CheckpointLimits) -> ChunkSeq[u8]
+    eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        restore_checkpoint(inout e, in image, limits);
+        accepted()
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// Run one step and give its answer.
+fn step(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout e: Executor,
+    in policy: CdcPolicy,
+    limits: CheckpointLimits,
+    circuit_at: u64,
+) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[FluxError]] {
+    let kind = byte(in case, inout r);
+    if kind == BIND {
+        bound(inout e, in policy)
+    } else if kind == TICK {
+        let count = word(in case, inout r);
+        let mut deltas = zsets_new();
+        for i in 0..count {
+            let set = read_set(in case, inout r);
+            zsets_push(inout deltas, in set);
+        }
+        ticked(inout e, in deltas)
+    } else if kind == BATCH {
+        let bytes = read_bytes(in case, inout r);
+        ingested(inout e, in bytes.as_slice())
+    } else if kind == ENCODE {
+        let source_lsn = word(in case, inout r);
+        let event_ts_ms = wrapping_i64(word(in case, inout r));
+        let z_weight = wrapping_i64(word(in case, inout r));
+        let partition = word(in case, inout r);
+        let schema = word(in case, inout r);
+        let flags = word(in case, inout r);
+        let width = word(in case, inout r);
+        let row = read_cells(in case, inout r, width);
+        let header = CdcHeader {
+            source_lsn,
+            event_ts_ms,
+            z_weight,
+            partition_id: wrapping_u32(partition),
+            schema_id: wrapping_u16(schema),
+            flags: wrapping_u16(flags),
+        };
+        encoded(in e, header, in row.as_slice())
+    } else if kind == CHECKPOINT {
+        saved(in e, limits)
+    } else if kind == RESTORE {
+        let image = read_bytes(in case, inout r);
+        restored(inout e, in image.as_slice(), limits)
+    } else {
+        let again = circuit(in case, circuit_at);
+        e = executor(sink again);
+        if byte(in case, inout r) == 1 {
+            bound(inout e, in policy)
+        } else {
+            accepted()
+        }
+    }
+}
+
+// Everything that happens to one case.
+fn trace_of(in case: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[FluxError]] {
+    let mut r = Reader { at: 0 };
+    let circuit_at = r.at;
+    skip_circuit(in case, inout r);
+    let policy = read_policy(in case, inout r);
+    let limits = read_checkpoint_limits(in case, inout r);
+    let count = word(in case, inout r);
+    let mut partitions = ChunkSeq::new[u64]();
+    for i in 0..count {
+        partitions.push(word(in case, inout r));
+    }
+    let steps = word(in case, inout r);
+    let first = circuit(in case, circuit_at);
+    let mut exec = executor(sink first);
+    let mut trace = ChunkSeq::new[u8]();
+    for i in 0..steps {
+        let answer = step(in case, inout r, inout exec, in policy, limits, circuit_at);
+        trace.extend(in answer.as_slice());
+        put_state(inout trace, in exec, in partitions.as_slice());
+    }
+    trace
+}
+
+fn answer(in case: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let trace = trace_of(in case);
+        digest(in trace.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay() -> u64 eff [Ffi[Blake3]] {
+    let text = include_str("data/state.golden").as_bytes();
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        let got = answer(in case.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    0
+}
+
+// The exit status of the first mismatch: its case number, capped so that it
+// never wraps to a passing zero.
+pub fn main() -> u64 eff [Ffi[Blake3]] {
+    let failed = replay();
+    if failed > MAX_STATUS {
+        MAX_STATUS
+    } else {
+        failed
+    }
+}
