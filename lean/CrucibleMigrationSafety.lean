@@ -380,7 +380,8 @@ theorem allOnesHeader_signed_and_crc_unsigned :
   rw [migrated_batch_header_stats_exact]
   rfl
 
-/-- Matches `crates/vesper-ffi/tests/wire.rs` (`base_offset = -123_456`, `crc = 0x12345678`). -/
+/-- Matches the record batch header of `tests/executable/bridge/src/views.ves`
+(`base_offset = -123_456`, `crc = 0x12345678`). -/
 def wireTestNegHeader : KafkaBatchWireHeader :=
   { baseOffset           := I64be.ofInt (-123456) (by decide) (by decide)
   , batchLength          := ⟨0, by decide⟩

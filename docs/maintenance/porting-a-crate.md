@@ -242,7 +242,7 @@ Everything else is refused, with a message that names the function:
 - any other effect, including capability effects and unlabeled rows
 - closures and region handles
 - generic user types
-- `.vsys` imports for targets `vesper-ffi` has no ABI for (for example
+- `.vsys` imports for targets the `.vsys` contract has no ABI for (for example
   `x86_64-apple-darwin`)
 
 ## Patterns for Rust APIs

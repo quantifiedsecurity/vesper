@@ -17,7 +17,26 @@ The runtime of Vesper Bridge, the foreign function interface (manuscript section
 - `clayout`: the C program that probes a struct's layout, and the comparison of its output with the
   wire layout.
 
-Every limit and refusal is a value: nothing here traps on input.
+Every limit and refusal is a value: nothing here traps on input. [SYS-SPECS.md](SYS-SPECS.md)
+covers the descriptor contract, the boundary checks and the descriptor identity.
+
+## Wire layouts
+
+A layout rejects unsupported fields, invalid integer widths, duplicate names, missing or
+recursive structs, implicit internal or tail padding, size overflow and excessive depth or
+expansion. Supported fields are signed and unsigned 8-, 16-, 32- and 64-bit integers, fixed byte
+arrays, explicit padding and nested wire structs. Bools, sparse enums and pointers are refused.
+
+- A native-endian integer is naturally aligned, so a `u32` needs four-byte alignment, and any gap
+  is an explicit `ZeroPad[N]`.
+- An explicit little- or big-endian integer is byte-aligned: its operations assemble the bytes,
+  so a packed header such as Kafka's 61-byte record batch header reads at any address.
+- A nested struct keeps its own alignment. Arrays and padding have alignment one.
+
+`initialize_wire` zeroes the header, including every `ZeroPad`, and leaves the payload alone.
+Views of foreign bytes keep their padding and `semantic_eq` ignores it; `view_validate_padding`
+is the separate canonical-encoding check. Integer writes reject truncation and signedness changes
+before they modify memory. This is not a general C ABI layout engine.
 
 `tests/executable/bridge` builds the package into an executable that replays the descriptors,
 boundary reports, layouts and identifier checks recorded in `data/*.golden`, and runs the view,

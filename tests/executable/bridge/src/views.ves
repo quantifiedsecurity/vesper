@@ -44,6 +44,8 @@ use self::text::{Tally, expect, is, put, put_hex};
 
 const ASCII_DOT: u8 = 46;
 // The Kafka record batch header: its size and the offset of each field.
+const TCP_HEADER_SIZE: u64 = 20;
+const TCP_OFFSETS: Str = "0,2,4,8,12,13,14,16,18";
 const KAFKA_SIZE: u64 = 61;
 const KAFKA_OFFSETS: Str = "0,8,12,16,17,21,23,27,35,43,51,53,57";
 const KAFKA_PACKET: u64 = 68;
@@ -834,6 +836,71 @@ fn refinements(inout tally: Tally) eff [Ffi[StdFs]] {
     }
 }
 
+fn tcp_wire(inout d: Declarations) {
+    record(inout d, in "TcpHeaderWire");
+    number_field(inout d, in "src_port", unsigned_integer(16, Endian::Big));
+    number_field(inout d, in "dst_port", unsigned_integer(16, Endian::Big));
+    number_field(inout d, in "seq", unsigned_integer(32, Endian::Big));
+    number_field(inout d, in "ack", unsigned_integer(32, Endian::Big));
+    number_field(inout d, in "data_offset", unsigned_integer(8, Endian::Big));
+    number_field(inout d, in "flags", unsigned_integer(8, Endian::Big));
+    number_field(inout d, in "window", unsigned_integer(16, Endian::Big));
+    number_field(inout d, in "checksum", unsigned_integer(16, Endian::Big));
+    number_field(inout d, in "urgent", unsigned_integer(16, Endian::Big));
+}
+
+// The TCP header of a captured SYN, read through its wire layout. The offsets are the ones
+// `@vesper/warp-tcp` parses at.
+fn tcp_header(inout tally: Tally) eff [Ffi[BridgeMemory], Ffi[StdFs]] {
+    let mut d = declarations_new();
+    tcp_wire(inout d);
+    let header: [u8; 20] = [
+        156, 64, 0, 80, 1, 2, 3, 4, 0, 0, 0, 0, 160, 2, 250, 240, 175, 170, 0, 0,
+    ];
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..TCP_HEADER_SIZE {
+        bytes.push(header[i]);
+    }
+    match compile(in d, in "TcpHeaderWire".as_bytes()) {
+        Result::Err(_) => expect(inout tally, in "TCP header layout", false),
+        Result::Ok(layout) => {
+            expect(inout tally, in "TCP header size", layout.size == TCP_HEADER_SIZE);
+            let offsets = offsets_of(in layout);
+            expect(
+                inout tally,
+                in "TCP header offsets",
+                is(in offsets.as_slice(), in TCP_OFFSETS),
+            );
+            match view_wire(in layout, in bytes.as_slice()) {
+                Result::Err(_) => expect(inout tally, in "TCP header view", false),
+                Result::Ok(view) => {
+                    let port = view_read_u64(
+                        in layout,
+                        view,
+                        in bytes.as_slice(),
+                        in "src_port".as_bytes(),
+                    );
+                    expect(inout tally, in "TCP source port", read_u64_is(port, 40000));
+                    let seq = view_read_u64(
+                        in layout,
+                        view,
+                        in bytes.as_slice(),
+                        in "seq".as_bytes(),
+                    );
+                    expect(inout tally, in "TCP sequence number", read_u64_is(seq, 16909060));
+                    let window = view_read_u64(
+                        in layout,
+                        view,
+                        in bytes.as_slice(),
+                        in "window".as_bytes(),
+                    );
+                    expect(inout tally, in "TCP window", read_u64_is(window, 64240));
+                },
+            }
+        },
+    }
+}
+
 pub fn views(inout tally: Tally)
     eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut d = declarations_new();
@@ -861,4 +928,5 @@ pub fn views(inout tally: Tally)
     budgets(inout tally);
     artifacts(inout tally);
     refinements(inout tally);
+    tcp_header(inout tally);
 }
