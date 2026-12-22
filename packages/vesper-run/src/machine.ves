@@ -509,10 +509,6 @@ copy struct Kt {
     // The stack depth of the handler when captured: the coordinate of the
     // frames in the snapshot, which `depth` (kept current) can leave behind.
     snap_depth: u64,
-    // How many closure capture slots (`clos_cells`) existed when captured:
-    // the ones below it were made by the saved frames (or earlier), the ones
-    // from it up belong to the clause and its callees.
-    clos_end: u64,
 }
 
 pub struct M {
@@ -612,6 +608,11 @@ pub struct M {
     clos_cells: ChunkSeq[u64],
     clos_seg_starts: ChunkSeq[u64],
     clos_seg_counts: ChunkSeq[u64],
+    // Who holds the places of a written capture: `HOLDER_STACK`, the serial
+    // of the continuation whose snapshot has them, or `HOLDER_DROPPED`.
+    clos_holders: ChunkSeq[u64],
+    // The capture slots that are written captures.
+    clos_writers: ChunkSeq[u64],
     // Evidence entries, bound function values and the last handler serial.
     evs: ChunkSeq[Ev],
     bounds: ChunkSeq[Bd],
@@ -801,6 +802,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         clos_cells: ChunkSeq::new[u64](),
         clos_seg_starts: ChunkSeq::new[u64](),
         clos_seg_counts: ChunkSeq::new[u64](),
+        clos_holders: ChunkSeq::new[u64](),
+        clos_writers: ChunkSeq::new[u64](),
         evs: ChunkSeq::new[Ev](),
         bounds: ChunkSeq::new[Bd](),
         h_serial: 0,
@@ -1038,6 +1041,11 @@ pub const ARG_WORDS: u64 = 4;
 // serial in the high half.
 const CONT_SERIAL: u64 = 4294967296;
 const CONT_INDEX_MASK: u64 = 4294967295;
+// A written capture's holder (`clos_holders`) when its places are on the
+// stack, and when a clause or return frame discarded them. Any other value is
+// the serial, from 1, of the continuation whose snapshot has them.
+const HOLDER_STACK: u64 = 0;
+const HOLDER_DROPPED: u64 = 18446744073709551615;
 
 pub fn site_word(in machine: M, at: u64) -> u64 {
     u64_at(in machine.sites, at)
@@ -1465,6 +1473,7 @@ fn install(inout machine: M) {
 // installed, over a copy of its captured environment
 // (`snapshot_environment`); the handler's captures are released.
 fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
+    hold_writers(inout machine, handler, HOLDER_DROPPED);
     machine.vals.truncate(handler.val_base);
     machine.env.truncate(handler.env_base);
     machine.cells.truncate(handler.cell_base);
@@ -1827,7 +1836,6 @@ fn kt_at(in machine: M, index: u64) -> Kt {
             taken: false,
             host: 0,
             snap_depth: 0,
-            clos_end: 0,
         },
     }
 }
@@ -1885,8 +1893,8 @@ fn capture(inout machine: M, found: u64) -> Val {
         taken: false,
         host: 0,
         snap_depth: found,
-        clos_end: machine.clos_cells.len(),
     });
+    hold_writers(inout machine, handler, machine.k_serial);
     for i in found..machine.stack.len() {
         machine.k_frames.push(stack_at(in machine, i));
     }
@@ -1907,6 +1915,98 @@ fn capture(inout machine: M, found: u64) -> Val {
         machine.k_hvals.push(val_at(in machine.hcap_vals, i));
     }
     Val { tag: T_CONT, payload: add(index, machine.k_serial *% CONT_SERIAL), sym: 0 }
+}
+
+// Whether written capture `slot` names a cell from `cell_base` up, or a path
+// in the segments from `seg_base` up.
+fn writes_from(in machine: M, slot: u64, cell_base: u64, seg_base: u64) -> bool {
+    u64_at(in machine.clos_cells, slot) -% 1 >= cell_base
+        || (u64_at(in machine.clos_seg_counts, slot) != 0
+            && u64_at(in machine.clos_seg_starts, slot) >= seg_base)
+}
+
+// The places from `handler`'s levels up are about to leave the stack: the
+// written captures on the stack that name them are held by `holder`.
+fn hold_writers(inout machine: M, handler: Fr, holder: u64) {
+    for i in 0..machine.clos_writers.len() {
+        let slot = u64_at(in machine.clos_writers, i);
+        if u64_at(in machine.clos_holders, slot) == HOLDER_STACK
+            && writes_from(in machine, slot, handler.cell_base, handler.seg_base)
+        {
+            let ok = machine.clos_holders.try_set(slot, holder);
+        }
+    }
+}
+
+fn continuation_index(in machine: M, serial: u64) -> u64 {
+    for i in 0..machine.conts.len() {
+        if kt_at(in machine, i).serial == serial {
+            return i;
+        }
+    }
+    NONE64
+}
+
+// The index of continuation `serial` when its clause frames are in the
+// snapshot of continuation `host`, directly or through others, or NONE64.
+fn hosted_in(in machine: M, serial: u64, host: u64) -> u64 {
+    let found = continuation_index(in machine, serial);
+    let mut at = found;
+    while at != NONE64 {
+        let above = kt_at(in machine, at).host;
+        if above == host {
+            return found;
+        }
+        at = continuation_index(in machine, above);
+    }
+    NONE64
+}
+
+// Continuation `k`'s frames are going back on the stack, `saved_cells` cells
+// and `saved_segs` segments moved by the deltas: the written captures that
+// name them move too. `k`'s own captures return to the stack. A continuation
+// held in `k`'s frames keeps the places above its handler in the coordinates
+// it captured them in, so only those below it move.
+fn move_writers(
+    inout machine: M,
+    k: Kt,
+    saved_cells: u64,
+    saved_segs: u64,
+    cell_delta: u64,
+    seg_delta: u64,
+) {
+    for i in 0..machine.clos_writers.len() {
+        let slot = u64_at(in machine.clos_writers, i);
+        let holder = u64_at(in machine.clos_holders, slot);
+        if holder == HOLDER_STACK || holder == HOLDER_DROPPED {
+            continue;
+        }
+        let mut cell_stop = add(k.cell_base, saved_cells);
+        let mut seg_stop = add(k.seg_base, saved_segs);
+        if holder == k.serial {
+            let ok = machine.clos_holders.try_set(slot, HOLDER_STACK);
+        } else {
+            let inner = hosted_in(in machine, holder, k.serial);
+            if inner == NONE64 {
+                continue;
+            }
+            cell_stop = kt_at(in machine, inner).cell_base;
+            seg_stop = kt_at(in machine, inner).seg_base;
+        }
+        let cell = u64_at(in machine.clos_cells, slot) -% 1;
+        if cell >= k.cell_base && cell < cell_stop {
+            let ok = machine.clos_cells.try_set(slot, inc(add(cell, cell_delta)));
+        }
+        // The segments of the path move on their own account: a root cell
+        // below the handler can carry a path made inside the activation.
+        let seg_start = u64_at(in machine.clos_seg_starts, slot);
+        if u64_at(in machine.clos_seg_counts, slot) != 0
+            && seg_start >= k.seg_base
+            && seg_start < seg_stop
+        {
+            let ok_seg = machine.clos_seg_starts.try_set(slot, add(seg_start, seg_delta));
+        }
+    }
 }
 
 fn same_frame(lhs: Fr, rhs: Fr) -> bool {
@@ -2032,31 +2132,14 @@ fn resume_cont(inout machine: M, cont: Val) {
         }
         machine.env.push(env_entry);
     }
-    // A lent closure that writes a caller's name holds that name's cell and
-    // segments (`clos_cells`); the ones the saved frames made, inside the
-    // restored range, move too. A closure made by the clause after the
-    // capture keeps its places, even where their numbers fall in that range.
-    let saved_cells = cell_end -% k.cell_start;
-    let saved_segs = seg_end -% k.seg_start;
-    for i in 0..k.clos_end {
-        let shared = u64_at(in machine.clos_cells, i);
-        if shared == 0 {
-            continue;
-        }
-        let cell = shared -% 1;
-        // The segments of the path move on their own account: a root cell
-        // below the handler can carry a path made inside the activation.
-        if cell >= k.cell_base && cell < add(k.cell_base, saved_cells) {
-            let ok = machine.clos_cells.try_set(i, inc(add(cell, cell_delta)));
-        }
-        let seg_start = u64_at(in machine.clos_seg_starts, i);
-        if u64_at(in machine.clos_seg_counts, i) != 0
-            && seg_start >= k.seg_base
-            && seg_start < add(k.seg_base, saved_segs)
-        {
-            let ok_seg = machine.clos_seg_starts.try_set(i, add(seg_start, seg_delta));
-        }
-    }
+    move_writers(
+        inout machine,
+        k,
+        cell_end -% k.cell_start,
+        seg_end -% k.seg_start,
+        cell_delta,
+        seg_delta,
+    );
     // Continuations captured inside this one's frames (a nested handler's
     // clause that performed to this handler) have live positions that moved
     // with them: the stack depth of their handler, the frame below it and the
@@ -5803,6 +5886,14 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
     for i in 0..cap_count {
         let shared = u64_at(in machine.clos_cells, add(cap_start, i));
         if shared != 0 {
+            if u64_at(in machine.clos_holders, add(cap_start, i)) != HOLDER_STACK {
+                decline(
+                    inout machine,
+                    "a lent closure called while its caller is suspended",
+                    NONE32,
+                );
+                return;
+            }
             let seg_start = machine.segs.len();
             let from = u64_at(in machine.clos_seg_starts, add(cap_start, i));
             for j in 0..u64_at(in machine.clos_seg_counts, add(cap_start, i)) {
@@ -8397,6 +8488,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
                     machine.clos_names.push(name);
                     machine.clos_vals.push(value);
                     if capture_written(in machine, at, name) {
+                        machine.clos_writers.push(machine.clos_cells.len());
                         machine.clos_cells.push(inc(env_entry.cell));
                         machine.clos_seg_starts.push(env_entry.seg_start);
                         machine.clos_seg_counts.push(env_entry.seg_count);
@@ -8405,6 +8497,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
                         machine.clos_seg_starts.push(0);
                         machine.clos_seg_counts.push(0);
                     }
+                    machine.clos_holders.push(HOLDER_STACK);
                 }
             }
         }

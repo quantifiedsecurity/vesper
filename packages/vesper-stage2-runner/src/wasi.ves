@@ -1,0 +1,561 @@
+// The WASI 0.2 imports of a Stage 2 core module, in the lowered canonical ABI
+// of wasi:filesystem@0.2.0 and wasi:io/streams@0.2.0. Each handler takes the
+// call's arguments and writes its results through the guest's memory.
+use self::files::{
+    ERROR_IO,
+    STDERR_HANDLE,
+    STDOUT_HANDLE,
+    Status,
+    drop_handle,
+    handle_kind,
+    insert_handle,
+    last_error,
+    make_directory,
+    move_path,
+    next_entry,
+    open_path,
+    path_of,
+    preopen_handle,
+    read_entries,
+    remove_directory,
+    remove_file,
+    resolve,
+    status_of,
+    directory_path,
+    file_descriptor,
+};
+use @vesper/wasmtime::{allocate, release, word_at, write_bytes};
+use self::guest::{
+    Call,
+    answer,
+    argument,
+    guest_alloc,
+    guest_copy,
+    guest_copy_from,
+    put_byte,
+    put_u32,
+    put_u64,
+    read_guest,
+    wide_argument,
+};
+use self::memory::{STDERR_FD, STDOUT_FD, write_all};
+use self::record::{
+    ENV_WORDS,
+    PAIR_WORDS,
+    PREOPEN_WORDS,
+    RUN_ARGS,
+    RUN_ARG_COUNT,
+    RUN_ENV,
+    RUN_ENV_COUNT,
+    RUN_PREOPENS,
+    RUN_PREOPEN_COUNT,
+    WORD,
+    field,
+};
+
+// Offsets inside the canonical-ABI results.
+const PAYLOAD_32: u32 = 4;
+const PAYLOAD_64: u32 = 8;
+const RESULT_OK: u8 = 0;
+const RESULT_ERR: u8 = 1;
+const OPTION_NONE: u8 = 0;
+const OPTION_SOME: u8 = 1;
+// `stream-error::closed`.
+const STREAM_CLOSED: u32 = 1;
+// A `list<string>` element, an environment pair and a preopen entry.
+const STRING_BYTES: u32 = 8;
+const PAIR_BYTES: u32 = 16;
+const PREOPEN_BYTES: u32 = 12;
+const WORD_ALIGN: u32 = 4;
+// `read-result`: the pointer, the length, then whether the file ended.
+const READ_EOF: u32 = 12;
+// `read-directory-entry`'s entry: whether there is one, its type and name.
+const ENTRY_NAME: u32 = 12;
+const ENTRY_NAME_BYTES: u32 = 16;
+// `descriptor-stat` fields, from the result's start.
+const STAT_TYPE: u32 = 8;
+const STAT_LINKS: u32 = 16;
+const STAT_SIZE: u32 = 24;
+const STAT_ATIME: u32 = 32;
+const STAT_MTIME: u32 = 56;
+const STAT_CTIME: u32 = 80;
+const DATETIME_SECONDS: u32 = 8;
+const DATETIME_NANOS: u32 = 16;
+const SIGN_BIT: u64 = 9223372036854775808;
+// `path-flags` bit 0: follow symbolic links.
+const SYMLINK_FOLLOW: u32 = 1;
+
+// The imports, as `wasi` calls them.
+pub const OP_GET_ARGUMENTS: u64 = 1;
+pub const OP_GET_ENVIRONMENT: u64 = 2;
+pub const OP_INITIAL_CWD: u64 = 3;
+pub const OP_GET_DIRECTORIES: u64 = 4;
+pub const OP_GET_STDOUT: u64 = 5;
+pub const OP_GET_STDERR: u64 = 6;
+pub const OP_WRITE_STREAM: u64 = 7;
+pub const OP_DROP: u64 = 8;
+pub const OP_OPEN_AT: u64 = 9;
+pub const OP_READ: u64 = 10;
+pub const OP_WRITE: u64 = 11;
+pub const OP_STAT: u64 = 12;
+pub const OP_STAT_AT: u64 = 13;
+pub const OP_SYNC: u64 = 14;
+pub const OP_CREATE_DIRECTORY: u64 = 15;
+pub const OP_REMOVE_DIRECTORY: u64 = 16;
+pub const OP_UNLINK_FILE: u64 = 17;
+pub const OP_RENAME: u64 = 18;
+pub const OP_READ_DIRECTORY: u64 = 19;
+pub const OP_NEXT_ENTRY: u64 = 20;
+pub const LAST_WASI_OP: u64 = 20;
+
+fn status_error(inout call: Call, ret: u32, code: u8) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    put_byte(inout call, ret, RESULT_ERR);
+    put_byte(inout call, ret +% PAYLOAD_64, code);
+}
+
+// `result<_, error-code>` at `ret`.
+fn unit_result(inout call: Call, ret: u32, in done: Result[bool, u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match done {
+        Result::Ok(_) => {
+            put_byte(inout call, ret, RESULT_OK);
+        },
+        Result::Err(code) => {
+            put_byte(inout call, ret, RESULT_ERR);
+            put_byte(inout call, ret +% 1, code);
+        },
+    }
+}
+
+// `result<u32 handle, error-code>` at `ret`.
+fn handle_result(inout call: Call, ret: u32, in done: Result[u32, u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    match done {
+        Result::Ok(handle) => {
+            put_byte(inout call, ret, RESULT_OK);
+            put_u32(inout call, ret +% PAYLOAD_32, handle);
+        },
+        Result::Err(code) => {
+            put_byte(inout call, ret, RESULT_ERR);
+            put_byte(inout call, ret +% PAYLOAD_32, code);
+        },
+    }
+}
+
+// An `option<datetime>`; a time before the epoch is none.
+fn datetime(inout call: Call, at: u32, seconds: u64, nanos: u32)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    if seconds >= SIGN_BIT {
+        put_byte(inout call, at, OPTION_NONE);
+        return;
+    }
+    put_byte(inout call, at, OPTION_SOME);
+    put_u64(inout call, at +% DATETIME_SECONDS, seconds);
+    put_u32(inout call, at +% DATETIME_NANOS, nanos);
+}
+
+fn status_result(inout call: Call, ret: u32, in found: Result[Status, u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    match found {
+        Result::Ok(status) => {
+            put_byte(inout call, ret, RESULT_OK);
+            put_byte(inout call, ret +% STAT_TYPE, status.kind);
+            put_u64(inout call, ret +% STAT_LINKS, 1);
+            put_u64(inout call, ret +% STAT_SIZE, status.size);
+            datetime(inout call, ret +% STAT_ATIME, status.atime_seconds, status.atime_nanos);
+            datetime(inout call, ret +% STAT_MTIME, status.mtime_seconds, status.mtime_nanos);
+            datetime(inout call, ret +% STAT_CTIME, status.mtime_seconds, status.mtime_nanos);
+        },
+        Result::Err(code) => {
+            status_error(inout call, ret, code);
+        },
+    }
+}
+
+// The path at `at` in the guest, resolved under the directory `handle`.
+fn path_under(inout call: Call, handle: u32, at: u32, bytes: u32) -> Result[u64, u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let path = read_guest(inout call, at, bytes);
+    match directory_path(call.run, handle) {
+        Result::Ok(base) => {
+            let text = path.as_slice();
+            let found = resolve(base, in text);
+            release(base);
+            found
+        },
+        Result::Err(code) => Result::Err(code),
+    }
+}
+
+// Writes the address and length of a copy of the host string at `source` to
+// `at`.
+fn put_string(inout call: Call, at: u32, source: u64, bytes: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let copy = guest_copy_from(inout call, source, bytes);
+    put_u32(inout call, at, copy);
+    put_u32(inout call, at +% PAYLOAD_32, wrapping_u32(bytes));
+}
+
+fn get_arguments(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let ret = argument(in call, 0);
+    let count = field(call.run, RUN_ARG_COUNT);
+    let args = field(call.run, RUN_ARGS);
+    let list = guest_alloc(inout call, wrapping_u32(count) *% STRING_BYTES, WORD_ALIGN);
+    for index in 0..count {
+        let pair = args +% index *% PAIR_WORDS *% WORD;
+        put_string(
+            inout call,
+            list +% wrapping_u32(index) *% STRING_BYTES,
+            word_at(pair),
+            word_at(pair +% WORD),
+        );
+    }
+    put_u32(inout call, ret, list);
+    put_u32(inout call, ret +% PAYLOAD_32, wrapping_u32(count));
+}
+
+fn get_environment(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let ret = argument(in call, 0);
+    let count = field(call.run, RUN_ENV_COUNT);
+    let env = field(call.run, RUN_ENV);
+    let list = guest_alloc(inout call, wrapping_u32(count) *% PAIR_BYTES, WORD_ALIGN);
+    for index in 0..count {
+        let quad = env +% index *% ENV_WORDS *% WORD;
+        let at = list +% wrapping_u32(index) *% PAIR_BYTES;
+        put_string(inout call, at, word_at(quad), word_at(quad +% WORD));
+        put_string(
+            inout call,
+            at +% STRING_BYTES,
+            word_at(quad +% 2 *% WORD),
+            word_at(quad +% 3 *% WORD),
+        );
+    }
+    put_u32(inout call, ret, list);
+    put_u32(inout call, ret +% PAYLOAD_32, wrapping_u32(count));
+}
+
+fn get_directories(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let ret = argument(in call, 0);
+    let count = field(call.run, RUN_PREOPEN_COUNT);
+    let preopens = field(call.run, RUN_PREOPENS);
+    let list = guest_alloc(inout call, wrapping_u32(count) *% PREOPEN_BYTES, WORD_ALIGN);
+    for index in 0..count {
+        let entry = preopens +% index *% PREOPEN_WORDS *% WORD;
+        let handle = preopen_handle(call.run, word_at(entry));
+        let at = list +% wrapping_u32(index) *% PREOPEN_BYTES;
+        put_u32(inout call, at, handle);
+        put_string(
+            inout call,
+            at +% PAYLOAD_32,
+            word_at(entry +% WORD),
+            word_at(entry +% 2 *% WORD),
+        );
+    }
+    put_u32(inout call, ret, list);
+    put_u32(inout call, ret +% PAYLOAD_32, wrapping_u32(count));
+}
+
+fn write_stream(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let handle = argument(in call, 0);
+    let bytes = read_guest(inout call, argument(in call, 1), argument(in call, 2));
+    let ret = argument(in call, 3);
+    let fd = if handle_kind(call.run, handle) == STDERR_HANDLE {
+        STDERR_FD
+    } else {
+        STDOUT_FD
+    };
+    let length = bytes.len();
+    let copy = allocate(1, length +% 1);
+    let text = bytes.as_slice();
+    write_bytes(copy, in text);
+    let written = write_all(fd, copy, length);
+    release(copy);
+    put_byte(inout call, ret, if written { RESULT_OK } else { RESULT_ERR });
+    if !written {
+        put_u32(inout call, ret +% PAYLOAD_32, STREAM_CLOSED);
+    }
+}
+
+fn open_at(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, path-flags, path, length, open-flags, descriptor-flags, ret)
+    let handle = argument(in call, 0);
+    let found = path_under(inout call, handle, argument(in call, 2), argument(in call, 3));
+    let done = match found {
+        Result::Ok(path) => open_path(call.run, path, argument(in call, 4), argument(in call, 5)),
+        Result::Err(code) => Result::Err(code),
+    };
+    handle_result(inout call, argument(in call, 6), in done);
+}
+
+fn read_file(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, length, offset, ret)
+    let bytes = wide_argument(in call, 1);
+    let offset = wide_argument(in call, 2);
+    let ret = argument(in call, 3);
+    let mut code: u8 = 0;
+    let mut buffer: u64 = 0;
+    let mut got: u64 = 0;
+    let mut failed = false;
+    match file_descriptor(call.run, argument(in call, 0)) {
+        Result::Ok(fd) => {
+            buffer = allocate(1, bytes +% 1);
+            let count = if buffer == 0 {
+                0 -% 1
+            } else {
+                Stage2Libc::pread(fd, buffer, bytes, wrapping_i64(offset))
+            };
+            if count < 0 {
+                failed = true;
+                code = last_error();
+            } else {
+                got = wrapping_u64(count);
+            }
+        },
+        Result::Err(found) => {
+            failed = true;
+            code = found;
+        },
+    }
+    if failed {
+        put_byte(inout call, ret, RESULT_ERR);
+        put_byte(inout call, ret +% PAYLOAD_32, code);
+    } else {
+        let copy = guest_copy_from(inout call, buffer, got);
+        put_byte(inout call, ret, RESULT_OK);
+        put_u32(inout call, ret +% PAYLOAD_32, copy);
+        put_u32(inout call, ret +% PAYLOAD_64, wrapping_u32(got));
+        put_byte(inout call, ret +% READ_EOF, if got == 0 { 1 } else { 0 });
+    }
+    release(buffer);
+}
+
+// Writes all of `bytes` at `offset` of `fd`.
+fn write_at(fd: i32, address: u64, bytes: u64, offset: u64) -> Result[bool, u8]
+    eff [Ffi[Stage2Libc]] {
+    let mut done: u64 = 0;
+    while done < bytes {
+        let wrote = Stage2Libc::pwrite(
+            fd,
+            address +% done,
+            bytes -% done,
+            wrapping_i64(offset +% done),
+        );
+        if wrote < 0 {
+            return Result::Err(last_error());
+        }
+        if wrote == 0 {
+            return Result::Err(ERROR_IO);
+        }
+        done = done +% wrapping_u64(wrote);
+    }
+    Result::Ok(true)
+}
+
+fn write_file(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, pointer, length, offset, ret)
+    let bytes = read_guest(inout call, argument(in call, 1), argument(in call, 2));
+    let offset = wide_argument(in call, 3);
+    let ret = argument(in call, 4);
+    let length = bytes.len();
+    let done = match file_descriptor(call.run, argument(in call, 0)) {
+        Result::Ok(fd) => {
+            let copy = allocate(1, length +% 1);
+            let text = bytes.as_slice();
+            write_bytes(copy, in text);
+            let written = write_at(fd, copy, length, offset);
+            release(copy);
+            written
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    match done {
+        Result::Ok(_) => {
+            put_byte(inout call, ret, RESULT_OK);
+            put_u64(inout call, ret +% PAYLOAD_64, length);
+        },
+        Result::Err(code) => {
+            status_error(inout call, ret, code);
+        },
+    }
+}
+
+fn stat(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let ret = argument(in call, 1);
+    let found = match path_of(call.run, argument(in call, 0)) {
+        Result::Ok(path) => {
+            let status = status_of(path, true);
+            release(path);
+            status
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    status_result(inout call, ret, in found);
+}
+
+fn stat_at(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, path-flags, path, length, ret)
+    let follow = (argument(in call, 1) & SYMLINK_FOLLOW) != 0;
+    let found = match path_under(
+        inout call,
+        argument(in call, 0),
+        argument(in call, 2),
+        argument(in call, 3),
+    ) {
+        Result::Ok(path) => {
+            let status = status_of(path, follow);
+            release(path);
+            status
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    status_result(inout call, argument(in call, 4), in found);
+}
+
+fn sync(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let done = match file_descriptor(call.run, argument(in call, 0)) {
+        Result::Ok(fd) => {
+            if Stage2Libc::fsync(fd) != 0 {
+                Result::Err(last_error())
+            } else {
+                Result::Ok(true)
+            }
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    unit_result(inout call, argument(in call, 1), in done);
+}
+
+fn change_path(inout call: Call, op: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, path, length, ret)
+    let done = match path_under(
+        inout call,
+        argument(in call, 0),
+        argument(in call, 1),
+        argument(in call, 2),
+    ) {
+        Result::Ok(path) => {
+            let changed = if op == OP_CREATE_DIRECTORY {
+                make_directory(path)
+            } else if op == OP_REMOVE_DIRECTORY {
+                remove_directory(path)
+            } else {
+                remove_file(path)
+            };
+            release(path);
+            changed
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    unit_result(inout call, argument(in call, 3), in done);
+}
+
+fn rename(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // (self, path, length, new directory, new path, length, ret)
+    let from = path_under(
+        inout call,
+        argument(in call, 0),
+        argument(in call, 1),
+        argument(in call, 2),
+    );
+    let done = match from {
+        Result::Ok(old) => {
+            let to = path_under(
+                inout call,
+                argument(in call, 3),
+                argument(in call, 4),
+                argument(in call, 5),
+            );
+            let moved = match to {
+                Result::Ok(new) => {
+                    let result = move_path(old, new);
+                    release(new);
+                    result
+                },
+                Result::Err(code) => Result::Err(code),
+            };
+            release(old);
+            moved
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    unit_result(inout call, argument(in call, 6), in done);
+}
+
+fn read_directory(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let done = match path_of(call.run, argument(in call, 0)) {
+        Result::Ok(path) => {
+            let found = read_entries(call.run, path);
+            release(path);
+            found
+        },
+        Result::Err(code) => Result::Err(code),
+    };
+    handle_result(inout call, argument(in call, 1), in done);
+}
+
+fn next_directory_entry(inout call: Call)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let ret = argument(in call, 1);
+    match next_entry(call.run, argument(in call, 0)) {
+        Result::Ok(found) => match found {
+            Option::Some(entry) => {
+                let name = guest_copy_from(inout call, entry.name, entry.bytes);
+                put_byte(inout call, ret, RESULT_OK);
+                put_byte(inout call, ret +% PAYLOAD_32, OPTION_SOME);
+                put_byte(inout call, ret +% PAYLOAD_64, entry.kind);
+                put_u32(inout call, ret +% ENTRY_NAME, name);
+                put_u32(inout call, ret +% ENTRY_NAME_BYTES, wrapping_u32(entry.bytes));
+            },
+            Option::None => {
+                put_byte(inout call, ret, RESULT_OK);
+                put_byte(inout call, ret +% PAYLOAD_32, OPTION_NONE);
+            },
+        },
+        Result::Err(code) => {
+            put_byte(inout call, ret, RESULT_ERR);
+            put_byte(inout call, ret +% PAYLOAD_32, code);
+        },
+    }
+}
+
+pub fn serve(inout call: Call, op: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    if op == OP_GET_ARGUMENTS {
+        get_arguments(inout call);
+    } else if op == OP_GET_ENVIRONMENT {
+        get_environment(inout call);
+    } else if op == OP_INITIAL_CWD {
+        let ret = argument(in call, 0);
+        put_byte(inout call, ret, OPTION_NONE);
+    } else if op == OP_GET_DIRECTORIES {
+        get_directories(inout call);
+    } else if op == OP_GET_STDOUT {
+        answer(in call, insert_handle(call.run, STDOUT_HANDLE, 0, 0, 0));
+    } else if op == OP_GET_STDERR {
+        answer(in call, insert_handle(call.run, STDERR_HANDLE, 0, 0, 0));
+    } else if op == OP_WRITE_STREAM {
+        write_stream(inout call);
+    } else if op == OP_DROP {
+        drop_handle(call.run, argument(in call, 0));
+    } else if op == OP_OPEN_AT {
+        open_at(inout call);
+    } else if op == OP_READ {
+        read_file(inout call);
+    } else if op == OP_WRITE {
+        write_file(inout call);
+    } else if op == OP_STAT {
+        stat(inout call);
+    } else if op == OP_STAT_AT {
+        stat_at(inout call);
+    } else if op == OP_SYNC {
+        sync(inout call);
+    } else if op == OP_CREATE_DIRECTORY || op == OP_REMOVE_DIRECTORY || op == OP_UNLINK_FILE {
+        change_path(inout call, op);
+    } else if op == OP_RENAME {
+        rename(inout call);
+    } else if op == OP_READ_DIRECTORY {
+        read_directory(inout call);
+    } else if op == OP_NEXT_ENTRY {
+        next_directory_entry(inout call);
+    }
+}

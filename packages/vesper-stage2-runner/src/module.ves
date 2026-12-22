@@ -1,0 +1,250 @@
+// Reading a WebAssembly binary far enough to find the core module to run and
+// whether it spawns threads.
+
+const PREAMBLE_BYTES: u64 = 8;
+// The component section of a core module, and the module section of imports.
+const CORE_MODULE_SECTION: u8 = 1;
+const IMPORT_SECTION: u8 = 2;
+const LEB_BITS: u32 = 7;
+const LEB_MORE: u8 = 128;
+const LEB_VALUE: u8 = 127;
+const LEB_MAX_BYTES: u64 = 10;
+// The kinds of an import.
+const IMPORT_FUNCTION: u8 = 0;
+const IMPORT_TABLE: u8 = 1;
+const IMPORT_MEMORY: u8 = 2;
+const IMPORT_GLOBAL: u8 = 3;
+const IMPORT_TAG: u8 = 4;
+// The flags of a table's or a memory's limits.
+const HAS_MAXIMUM: u8 = 1;
+const HAS_PAGE_SIZE: u8 = 8;
+
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+struct Leb {
+    value: u64,
+    next: u64,
+}
+
+fn byte_of(in bytes: Slice[u8], at: u64) -> u8 {
+    if let Option::Some(byte) = bytes.try_get(at) {
+        byte
+    } else {
+        0
+    }
+}
+
+fn leb(in bytes: Slice[u8], at: u64) -> Option[Leb] {
+    let mut value: u64 = 0;
+    let mut shift: u32 = 0;
+    for used in 0..LEB_MAX_BYTES {
+        let here = at +% used;
+        if here >= bytes.len() {
+            return Option::None;
+        }
+        let byte = byte_of(in bytes, here);
+        value = value | wrapping_shl_u64(widen_u64(byte & LEB_VALUE), shift);
+        if (byte & LEB_MORE) == 0 {
+            return Option::Some(Leb { value, next: here +% 1 });
+        }
+        shift = shift +% LEB_BITS;
+    }
+    Option::None
+}
+
+// Whether `bytes` starts a core module: the magic and the version 1.
+fn is_core_module(in bytes: Slice[u8]) -> bool {
+    bytes.len() >= PREAMBLE_BYTES
+        && byte_of(in bytes, 0) == 0
+        && byte_of(in bytes, 1) == 97
+        && byte_of(in bytes, 2) == 115
+        && byte_of(in bytes, 3) == 109
+        && byte_of(in bytes, 4) == 1
+        && byte_of(in bytes, 5) == 0
+        && byte_of(in bytes, 6) == 0
+        && byte_of(in bytes, 7) == 0
+}
+
+// The next section from `at`: its id and the span of its contents.
+struct Section {
+    id: u8,
+    span: Span,
+}
+
+fn section(in bytes: Slice[u8], at: u64) -> Option[Section] {
+    let id = byte_of(in bytes, at);
+    match leb(in bytes, at +% 1) {
+        Option::Some(size) => {
+            if size.value > bytes.len() -% size.next {
+                return Option::None;
+            }
+            Option::Some(
+                Section { id, span: Span { start: size.next, end: size.next +% size.value } },
+            )
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The first core module of a component, or all of a bare core module.
+pub fn first_core_module(in bytes: Slice[u8]) -> Option[Span] {
+    if is_core_module(in bytes) {
+        return Option::Some(Span { start: 0, end: bytes.len() });
+    }
+    let mut at = PREAMBLE_BYTES;
+    while at < bytes.len() {
+        match section(in bytes, at) {
+            Option::Some(found) => {
+                if found.id == CORE_MODULE_SECTION {
+                    return Option::Some(found.span);
+                }
+                at = found.span.end;
+            },
+            Option::None => {
+                return Option::None;
+            },
+        }
+    }
+    Option::None
+}
+
+fn is_name(in bytes: Slice[u8], in span: Span, name: Str) -> bool {
+    let text = name.as_bytes();
+    if span.end -% span.start != text.len() {
+        return false;
+    }
+    for at in 0..text.len() {
+        if byte_of(in bytes, span.start +% at) != byte_of(in text, at) {
+            return false;
+        }
+    }
+    true
+}
+
+fn name_at(in bytes: Slice[u8], at: u64) -> Option[Span] {
+    match leb(in bytes, at) {
+        Option::Some(size) => {
+            if size.value > bytes.len() -% size.next {
+                return Option::None;
+            }
+            Option::Some(Span { start: size.next, end: size.next +% size.value })
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Where the limits starting at `at` end.
+fn after_limits(in bytes: Slice[u8], at: u64) -> Option[u64] {
+    let flags = byte_of(in bytes, at);
+    let mut next = at +% 1;
+    let mut numbers: u64 = 1;
+    if (flags & HAS_MAXIMUM) != 0 {
+        numbers = numbers +% 1;
+    }
+    if (flags & HAS_PAGE_SIZE) != 0 {
+        numbers = numbers +% 1;
+    }
+    for _ in 0..numbers {
+        match leb(in bytes, next) {
+            Option::Some(number) => {
+                next = number.next;
+            },
+            Option::None => {
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(next)
+}
+
+// Where the description of an import of `kind` starting at `at` ends.
+fn after_import(in bytes: Slice[u8], kind: u8, at: u64) -> Option[u64] {
+    if kind == IMPORT_FUNCTION {
+        return match leb(in bytes, at) {
+            Option::Some(index) => Option::Some(index.next),
+            Option::None => Option::None,
+        };
+    }
+    if kind == IMPORT_MEMORY {
+        return after_limits(in bytes, at);
+    }
+    // A table's element type and a global's value type are one byte for every
+    // type the compiler emits.
+    if kind == IMPORT_TABLE {
+        return after_limits(in bytes, at +% 1);
+    }
+    if kind == IMPORT_GLOBAL {
+        return Option::Some(at +% 2);
+    }
+    if kind == IMPORT_TAG {
+        return match leb(in bytes, at +% 1) {
+            Option::Some(index) => Option::Some(index.next),
+            Option::None => Option::None,
+        };
+    }
+    Option::None
+}
+
+// Whether the import section at `span` imports `module`.`name`. A section
+// this cannot read counts as one that does.
+fn section_imports(in bytes: Slice[u8], in span: Span, module: Str, name: Str) -> bool {
+    let count = match leb(in bytes, span.start) {
+        Option::Some(found) => found,
+        Option::None => {
+            return true;
+        },
+    };
+    let mut at = count.next;
+    for _ in 0..count.value {
+        let from = match name_at(in bytes, at) {
+            Option::Some(found) => found,
+            Option::None => {
+                return true;
+            },
+        };
+        let field = match name_at(in bytes, from.end) {
+            Option::Some(found) => found,
+            Option::None => {
+                return true;
+            },
+        };
+        if is_name(in bytes, in from, module) && is_name(in bytes, in field, name) {
+            return true;
+        }
+        let kind = byte_of(in bytes, field.end);
+        match after_import(in bytes, kind, field.end +% 1) {
+            Option::Some(next) => {
+                at = next;
+            },
+            Option::None => {
+                return true;
+            },
+        }
+    }
+    false
+}
+
+// Whether the core module `bytes` imports `module`.`name`.
+pub fn module_imports(in bytes: Slice[u8], module: Str, name: Str) -> bool {
+    if !is_core_module(in bytes) {
+        return true;
+    }
+    let mut at = PREAMBLE_BYTES;
+    while at < bytes.len() {
+        match section(in bytes, at) {
+            Option::Some(found) => {
+                if found.id == IMPORT_SECTION {
+                    return section_imports(in bytes, in found.span, module, name);
+                }
+                at = found.span.end;
+            },
+            Option::None => {
+                return true;
+            },
+        }
+    }
+    false
+}

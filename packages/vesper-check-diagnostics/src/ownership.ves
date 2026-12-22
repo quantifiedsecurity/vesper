@@ -1624,6 +1624,9 @@ fn wide_read(in ck: Ck, method: u32) -> bool {
         || is_method(in ck, method, "try_read_u64_be")
 }
 
+// An atomic load takes an index and a memory order.
+const ATOMIC_LOAD_ARGS: u32 = 2;
+
 // Builtin queries which take a shared receiver and return an independent
 // value. A non-copy element view and mutable element access keep their
 // conservative loan checks.
@@ -1665,6 +1668,15 @@ pub fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
     }
     // `seq::Wide` reads of a byte sequence or slice return an integer.
     if seq && ex.n == 1 && wide_read(in ck, method) {
+        return true;
+    }
+    // An atomic load returns an integer, or `None` out of range.
+    if seq
+        && ex.n == ATOMIC_LOAD_ARGS
+        && (is_method(in ck, method, "try_atomic_load")
+            || is_method(in ck, method, "try_atomic_load_u32")
+            || is_method(in ck, method, "try_atomic_load_u64"))
+    {
         return true;
     }
     // The searches of a byte sequence or slice return an independent position.
@@ -2558,6 +2570,11 @@ fn disjoint_field_arg(
             return false;
         }
     }
+    // A view (`o.text.as_slice()`) borrows the field it is taken of.
+    let viewed = shared_view_base(in ck, place_id);
+    if viewed != NONE32 {
+        place_id = viewed;
+    }
     let mut receiver_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut arg_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let receiver_root = field_chain(in ck, receiver_id, inout receiver_path);
@@ -2629,6 +2646,43 @@ fn disjoint_match_arg(
     true
 }
 
+// Whether `arg` calls a function that returns a copy keeping no view and
+// every argument of it that names the lent binding is another field of it
+// (`n.props.push(init_props(c, inout n.flags))`): those loans end before the
+// reserved receiver activates.
+fn disjoint_function_arg(
+    inout ck: Ck,
+    in uses: NameUses,
+    receiver_id: u32,
+    arg: Ex,
+    arg_id: u32,
+) -> bool {
+    let root = place_root(in ck, receiver_id);
+    let ty = ex_type(in ck, arg_id);
+    let callee = ck.ex(arg.x);
+    if root == NONE32
+        || ty == NONE32
+        || mode_at(in ck, ty, arg.start) != TyMode::Copy
+        || borrows_view(in ck, arg_id)
+        || indexed_name_inside(in ck, in uses, root, callee.start, callee.end)
+    {
+        return false;
+    }
+    for k in 0..widen_u64(arg.n) {
+        let inner = arg_at(in ck, widen_u64(arg.a) +% k);
+        if widen_u64(inner.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(inner.expr);
+        if indexed_name_inside(in ck, in uses, root, x.start, x.end)
+            && !disjoint_field_arg(inout ck, in uses, receiver_id, x, inner.expr)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether the argument `arg` (`arg_id`) of a method call on the field place
 // `receiver_id` is a method call whose `in` receiver is a field place disjoint
 // from it (`self.out.extend(in self.section.as_slice())`) and whose own
@@ -2644,6 +2698,9 @@ fn disjoint_method_arg(
         return false;
     }
     let first = ck.ex(arg.x);
+    if first.kind == E_NAME {
+        return disjoint_function_arg(inout ck, in uses, receiver_id, arg, arg_id);
+    }
     if first.kind != E_FIELD {
         return false;
     }
@@ -4385,13 +4442,55 @@ fn move_conflicts(
             return true;
         }
     } else if !terminal
-        && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e)
+        && names_binding_overlapping(in ck, root, site, resumes_at(in ck, e), reach, moved, e)
     {
         return true;
     }
     // A place given a new value in the move's own block has one again when a
     // loop around the block repeats.
     move_blocked(in ck, e, root, terminal, scope, end, loops && reinit == NONE32)
+}
+
+// Where execution goes on after the move `e`: past the loop when the move
+// lies in the operand of a `break`, which leaves it, else right after it.
+fn resumes_at(in ck: Ck, e: u32) -> u64 {
+    let moved = ck.ex(e);
+    // The innermost `break` or loop around the move, then the innermost loop
+    // around that `break`.
+    let inner = innermost_exit(in ck, moved.start, moved.end, e);
+    if inner == NONE32 {
+        return moved.end;
+    }
+    let exit = ck.ex(inner);
+    if exit.kind != E_BREAK {
+        return moved.end;
+    }
+    let left = innermost_exit(in ck, exit.start, exit.end, inner);
+    if left == NONE32 || ck.ex_kind(left) == E_BREAK {
+        return moved.end;
+    }
+    ck.ex(left).end
+}
+
+// The smallest `break`, `loop` or `for` around `start..end` other than the
+// expression `of`, or NONE32.
+fn innermost_exit(in ck: Ck, start: u64, end: u64, of: u32) -> u32 {
+    let mut found = NONE32;
+    let mut width = NONE64;
+    let mut next = ck.next_enclosing(0, start, end);
+    while next < ck.exs.len() {
+        let i = next;
+        next = ck.next_enclosing(i +% 1, start, end);
+        let x = ck.ex(wrapping_u32(i));
+        if wrapping_u32(i) == of || x.start > start || x.end < end {
+            continue;
+        }
+        if (x.kind == E_BREAK || x.kind == E_LOOP || x.kind == E_FOR) && x.end -% x.start < width {
+            width = x.end -% x.start;
+            found = wrapping_u32(i);
+        }
+    }
+    found
 }
 
 // Whether `site` is the binder of the element a lent `for` loop binds.
@@ -5073,13 +5172,13 @@ fn loop_body_of(lp: Ex) -> u32 {
     if lp.kind == E_FOR { lp.z } else { lp.x }
 }
 
-// The end of the first `break` or `return` expression statement that follows
+// The end of the first `break` or `return` expression statement at or after
 // the statement `at` of the block `blk` (its tail counts as the last
-// statement), `NONE64` when none does; a `break` there leaves the loop being
-// checked when `breaks` holds.
+// statement, and a move in its operand runs before it), `NONE64` when none
+// is; a `break` there leaves the loop being checked when `breaks` holds.
 fn exit_end(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> u64 {
     let count = widen_u64(blk.n);
-    for j in (at +% 1)..count {
+    for j in at..count {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
             Option::None => return NONE64,
@@ -5089,7 +5188,7 @@ fn exit_end(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> u64 {
             return x.end;
         }
     }
-    if at < count && blk.x != NONE32 {
+    if blk.x != NONE32 {
         let x = ck.ex(blk.x);
         if x.kind == E_RETURN || (x.kind == E_BREAK && breaks) {
             return x.end;

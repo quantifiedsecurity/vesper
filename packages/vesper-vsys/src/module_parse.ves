@@ -5,6 +5,7 @@ use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_ir::{
     SYS_NONE,
     SysAlias,
+    SysCName,
     SysConst,
     SysEnum,
     SysErrorContract,
@@ -76,7 +77,11 @@ const AT_RETAINS: u64 = 2048;
 const AT_ONCE: u64 = 4096;
 const AT_MAP_BASE: u64 = 8192;
 const AT_MAP_LENGTH: u64 = 16384;
-const AT_PARAMETER: u64 = AT_LENGTH
+const AT_VESPER_ONLY: u64 = 32768;
+// The attributes that say what C calls a declaration.
+const AT_C_NAME: u64 = AT_LINK_NAME | AT_VESPER_ONLY;
+const AT_PARAMETER: u64 = AT_LINK_NAME
+    | AT_LENGTH
     | AT_USERDATA
     | AT_RETAINS
     | AT_ONCE
@@ -135,6 +140,7 @@ copy struct Mark {
     params: u64,
     types: u64,
     exprs: u64,
+    c_names: u64,
 }
 
 fn end_token() -> SysToken {
@@ -716,6 +722,8 @@ fn attribute_bit(in p: Parser, name: SysName) -> u64 {
         AT_MAP_BASE
     } else if text_is(in p, name, in "map_len_bytes") {
         AT_MAP_LENGTH
+    } else if text_is(in p, name, in "vesper_only") {
+        AT_VESPER_ONLY
     } else {
         0
     }
@@ -803,6 +811,22 @@ fn allow(in p: Parser, attributes: Attributes, allowed: u64) eff [Fail[ModuleErr
     if excess != attributes.seen {
         refuse(SysRefusal::YrMisplacedAttribute, here(in p))
     }
+}
+
+// Records what C calls the declaration named `name`, when `attributes` say.
+fn note_c_name(inout p: Parser, name: SysName, attributes: Attributes) {
+    let span = here(in p);
+    if (attributes.seen & AT_C_NAME) == 0 {
+        return ();
+    }
+    p.ir.c_names.push(
+        SysCName {
+            at: name.start,
+            spelled: attributes.link_name,
+            vesper_only: (attributes.seen & AT_VESPER_ONLY) != 0,
+            span,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1126,7 @@ fn parse_parameter(inout p: Parser) eff [Fail[ModuleError]] {
         param.mode = mode;
     }
     param.name = take_word(inout p);
+    note_c_name(inout p, param.name, attributes);
     expect_punct(inout p, SysPunct::YpColon);
     param.ty = parse_parameter_type(inout p);
     param.length = attributes.length;
@@ -1209,6 +1234,7 @@ fn parse_function(inout p: Parser, attributes: Attributes, group: u64) eff [Fail
     let mut fun = blank_fun(here(in p));
     expect_word(inout p, in "fn");
     fun.name = take_word(inout p);
+    note_c_name(inout p, fun.name, attributes);
     fun.link_name = attributes.link_name;
     fun.slot_expr = attributes.slot;
     fun.optional = (attributes.seen & AT_OPTIONAL) != 0;
@@ -1301,20 +1327,22 @@ fn parse_link(inout p: Parser) eff [Fail[ModuleError]] {
     p.ir.links.push(link);
 }
 
-fn parse_alias(inout p: Parser) eff [Fail[ModuleError]] {
+fn parse_alias(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
     expect_word(inout p, in "type");
     let span = here(in p);
     let name = take_word(inout p);
+    note_c_name(inout p, name, attributes);
     expect_punct(inout p, SysPunct::YpAssign);
     let ty = parse_c_type(inout p);
     expect_punct(inout p, SysPunct::YpSemicolon);
     p.ir.aliases.push(SysAlias { name, ty, span });
 }
 
-fn parse_constant(inout p: Parser) eff [Fail[ModuleError]] {
+fn parse_constant(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
     expect_word(inout p, in "const");
     let span = here(in p);
     let name = take_word(inout p);
+    note_c_name(inout p, name, attributes);
     expect_punct(inout p, SysPunct::YpColon);
     let ty = parse_c_type(inout p);
     expect_punct(inout p, SysPunct::YpAssign);
@@ -1323,10 +1351,11 @@ fn parse_constant(inout p: Parser) eff [Fail[ModuleError]] {
     p.ir.consts.push(SysConst { name, ty, expr, value: zero_int(), span });
 }
 
-fn parse_enumeration(inout p: Parser, flags: bool) eff [Fail[ModuleError]] {
+fn parse_enumeration(inout p: Parser, outer: Attributes, flags: bool) eff [Fail[ModuleError]] {
     let _ = advance(inout p);
     let span = here(in p);
     let name = take_word(inout p);
+    note_c_name(inout p, name, outer);
     expect_punct(inout p, SysPunct::YpColon);
     let ty = parse_c_type(inout p);
     expect_punct(inout p, SysPunct::YpLeftBrace);
@@ -1336,12 +1365,13 @@ fn parse_enumeration(inout p: Parser, flags: bool) eff [Fail[ModuleError]] {
             break;
         }
         let attributes = parse_attributes(inout p);
-        allow(in p, attributes, 0);
+        allow(in p, attributes, AT_C_NAME);
         let variant_span = here(in p);
         let variant = take_word(inout p);
         expect_punct(inout p, SysPunct::YpAssign);
         let expr = parse_expression(inout p, false);
         if attributes.active {
+            note_c_name(inout p, variant, attributes);
             p.ir.variants
                 .push(SysVariant { name: variant, expr, value: zero_int(), span: variant_span });
         }
@@ -1382,12 +1412,13 @@ fn parse_structure(inout p: Parser, attributes: Attributes) eff [Fail[ModuleErro
     let span = here(in p);
     let name = take_word(inout p);
     let kind = if union {
-        allow(in p, attributes, AT_SIZE | AT_ALIGN);
+        allow(in p, attributes, AT_SIZE | AT_ALIGN | AT_C_NAME);
         SysStructKind::YsCUnion
     } else {
-        allow(in p, attributes, AT_SIZE | AT_ALIGN | AT_PACKED);
+        allow(in p, attributes, AT_SIZE | AT_ALIGN | AT_PACKED | AT_C_NAME);
         SysStructKind::YsCStruct
     };
+    note_c_name(inout p, name, attributes);
     expect_punct(inout p, SysPunct::YpLeftBrace);
     let start = p.ir.fields.len();
     loop {
@@ -1395,12 +1426,13 @@ fn parse_structure(inout p: Parser, attributes: Attributes) eff [Fail[ModuleErro
             break;
         }
         let field_attributes = parse_attributes(inout p);
-        allow(in p, field_attributes, AT_OFFSET);
+        allow(in p, field_attributes, AT_OFFSET | AT_C_NAME);
         let field_span = here(in p);
         let field = take_word(inout p);
         expect_punct(inout p, SysPunct::YpColon);
         let ty = parse_field_type(inout p);
         if field_attributes.active {
+            note_c_name(inout p, field, field_attributes);
             p.ir.fields.push(
                 SysField {
                     name: field,
@@ -1425,18 +1457,20 @@ fn parse_structure(inout p: Parser, attributes: Attributes) eff [Fail[ModuleErro
 fn parse_opaque(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
     expect_word(inout p, in "opaque");
     if eat_word(inout p, in "type") {
-        allow(in p, attributes, 0);
+        allow(in p, attributes, AT_C_NAME);
         let span = here(in p);
         let name = take_word(inout p);
+        note_c_name(inout p, name, attributes);
         expect_punct(inout p, SysPunct::YpSemicolon);
         p.ir.opaques.push(SysOpaque { name, span });
         return ();
     }
     expect_word(inout p, in "c");
     expect_word(inout p, in "struct");
-    allow(in p, attributes, 0);
+    allow(in p, attributes, AT_C_NAME);
     let span = here(in p);
     let name = take_word(inout p);
+    note_c_name(inout p, name, attributes);
     let mut decl = blank_struct(name, SysStructKind::YsOpaqueStruct, attributes, span);
     expect_punct(inout p, SysPunct::YpLeftParen);
     expect_word(inout p, in "size");
@@ -1498,7 +1532,8 @@ fn parse_sentinels(inout p: Parser, inout below: bool, inout sentinels: SysRange
     expect_punct(inout p, SysPunct::YpRightParen);
 }
 
-fn parse_resource(inout p: Parser, modality: SysModality, span: SysSpan) eff [Fail[ModuleError]] {
+fn parse_resource(inout p: Parser, attributes: Attributes, modality: SysModality, span: SysSpan)
+    eff [Fail[ModuleError]] {
     expect_word(inout p, in "extern");
     let mapping = eat_word(inout p, in "mapping");
     if !mapping {
@@ -1518,6 +1553,7 @@ fn parse_resource(inout p: Parser, modality: SysModality, span: SysSpan) eff [Fa
         drop_fn: SYS_NONE,
         span,
     };
+    note_c_name(inout p, resource.name, attributes);
     if !mapping {
         expect_punct(inout p, SysPunct::YpColon);
         resource.ty = parse_c_type(inout p);
@@ -1530,10 +1566,12 @@ fn parse_resource(inout p: Parser, modality: SysModality, span: SysSpan) eff [Fa
     p.ir.resources.push(resource);
 }
 
-fn parse_signature(inout p: Parser, callback: bool) eff [Fail[ModuleError]] {
+fn parse_signature(inout p: Parser, attributes: Attributes, callback: bool)
+    eff [Fail[ModuleError]] {
     let _ = advance(inout p);
     let span = here(in p);
     let name = take_word(inout p);
+    note_c_name(inout p, name, attributes);
     let (params, variadic_from) = parse_parameters(inout p);
     if variadic_from != SYS_NONE {
         return refuse(SysRefusal::YrSyntax, span);
@@ -1557,7 +1595,7 @@ fn parse_methods(inout p: Parser, group: u64, interface: bool) -> SysRange eff [
             if interface {
                 AT_SLOT | AT_LINK_NAME
             } else {
-                AT_OPTIONAL | AT_LINK_NAME
+                AT_OPTIONAL | AT_C_NAME
             },
         );
         let mark = mark_tables(in p);
@@ -1567,6 +1605,7 @@ fn parse_methods(inout p: Parser, group: u64, interface: bool) -> SysRange eff [
             p.ir.params.truncate(mark.params);
             p.ir.types.truncate(mark.types);
             p.ir.exprs.truncate(mark.exprs);
+            p.ir.c_names.truncate(mark.c_names);
         }
     }
     SysRange { start, count: p.ir.funs.len() -% start }
@@ -1621,7 +1660,7 @@ fn parse_declaration(inout p: Parser, attributes: Attributes) eff [Fail[ModuleEr
     } else if at_word(in p, in "opaque") {
         parse_opaque(inout p, attributes);
     } else if at_word(in p, in "fn") {
-        allow(in p, attributes, AT_LINK_NAME);
+        allow(in p, attributes, AT_C_NAME);
         parse_function(inout p, attributes, SYS_NONE);
     } else if at_word(in p, in "interface") || at_word(in p, in "dynload") {
         parse_group(inout p, attributes, no_modality(), span);
@@ -1630,25 +1669,26 @@ fn parse_declaration(inout p: Parser, attributes: Attributes) eff [Fail[ModuleEr
         if at_word(in p, in "interface") {
             parse_group(inout p, attributes, modality, span);
         } else {
-            allow(in p, attributes, 0);
-            parse_resource(inout p, modality, span);
+            allow(in p, attributes, AT_LINK_NAME);
+            parse_resource(inout p, attributes, modality, span);
         }
-    } else {
+    } else if at_word(in p, in "link") {
         allow(in p, attributes, 0);
-        if at_word(in p, in "link") {
-            parse_link(inout p);
-        } else if at_word(in p, in "type") {
-            parse_alias(inout p);
+        parse_link(inout p);
+    } else {
+        allow(in p, attributes, AT_C_NAME);
+        if at_word(in p, in "type") {
+            parse_alias(inout p, attributes);
         } else if at_word(in p, in "const") {
-            parse_constant(inout p);
+            parse_constant(inout p, attributes);
         } else if at_word(in p, in "enum") {
-            parse_enumeration(inout p, false);
+            parse_enumeration(inout p, attributes, false);
         } else if at_word(in p, in "flags") {
-            parse_enumeration(inout p, true);
+            parse_enumeration(inout p, attributes, true);
         } else if at_word(in p, in "fnptr") {
-            parse_signature(inout p, false);
+            parse_signature(inout p, attributes, false);
         } else if at_word(in p, in "callback") {
-            parse_signature(inout p, true);
+            parse_signature(inout p, attributes, true);
         } else {
             return refuse(SysRefusal::YrExpectedItem, span);
         }
@@ -1673,6 +1713,7 @@ fn mark_tables(in p: Parser) -> Mark {
         params: p.ir.params.len(),
         types: p.ir.types.len(),
         exprs: p.ir.exprs.len(),
+        c_names: p.ir.c_names.len(),
     }
 }
 
@@ -1788,6 +1829,7 @@ fn parse_item(inout p: Parser) eff [Fail[ModuleError]] {
         p.ir.params.truncate(mark.params);
         p.ir.types.truncate(mark.types);
         p.ir.exprs.truncate(mark.exprs);
+        p.ir.c_names.truncate(mark.c_names);
     }
 }
 

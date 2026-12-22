@@ -1,0 +1,571 @@
+// `vesper-stage2-runner [options] <module.wasm> [args...]`: runs a Stage 2
+// core module (or the first core module of a component) with shared memories
+// and WASI threads. The guest's arguments are the module path and everything
+// after it.
+//
+// `--dir HOST=GUEST` (repeatable), `--env KEY=VALUE`, `--max-threads N`,
+// `--entry EXPORT`, `--memory-reservation BYTES`, `--no-epoch-interrupts`
+// (no epoch checks: faster for a threaded module, but a trap no longer stops
+// the threads still running), `--cache` (use Wasmtime's local compilation
+// cache), `--huge-pages` (ask Linux for transparent huge pages on the shared
+// heap), `--report` (print peak RSS and times to stderr), `--sample-ms N`
+// (print wall time, CPU time and current RSS as the run goes).
+// `--rebuild HOST_MODULE GUEST_OUTPUT` checks a compiler self-build against
+// its input, then runs it again without repeating Wasmtime compilation.
+// `--next-stage HOST_MODULE GUEST_OUTPUT` also accepts changed compiler
+// sources: when the bytes differ it compiles and runs the new module.
+// A module written as text (`.wat`) is accepted too.
+use self::host::{Options, Prepared, Report, execute, prepare, release_prepared};
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper/wasmtime::{allocate, bytes_at, release, wat_to_wasm, word_at, write_word};
+use self::memory::{append, append_number, append_signed, append_str, c_copy, half_at, say};
+use self::module::first_core_module;
+use self::record::{
+    ENV_WORDS,
+    PAIR_WORDS,
+    PREOPEN_WORDS,
+    RUN_ARGS,
+    RUN_ARG_COUNT,
+    RUN_BYTES,
+    RUN_ENTRY,
+    RUN_ENTRY_BYTES,
+    RUN_ENV,
+    RUN_ENV_COUNT,
+    RUN_LOCK,
+    RUN_PREOPENS,
+    RUN_PREOPEN_COUNT,
+    WORD,
+    field,
+    new_lock,
+    set_field,
+};
+
+const USAGE: Str = "usage: vesper-stage2-runner [--dir HOST=GUEST] [--env K=V] [--max-threads N] [--entry EXPORT] [--memory-reservation BYTES] [--no-epoch-interrupts] [--cache] [--huge-pages] [--report] [--sample-ms N] [--rebuild|--next-stage HOST_MODULE GUEST_OUTPUT] <module.wasm> [args...]";
+const NAME: Str = "vesper-stage2-runner: ";
+const DEFAULT_ENTRY: Str = "wasi:cli/run@0.2.0#run";
+const DEFAULT_MAX_THREADS: u64 = 64;
+const FAILURE: u64 = 2;
+const EXIT_MASK: u64 = 255;
+const EQUALS: u8 = 61;
+const OPEN_PARENTHESIS: u8 = 40;
+const SEMICOLON: u8 = 59;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const MODE_NONE: u64 = 0;
+const MODE_REBUILD: u64 = 1;
+const MODE_NEXT_STAGE: u64 = 2;
+const REBUILD_ARGUMENTS: u64 = 4;
+const O_RDONLY: i32 = 0;
+const READ_CHUNK: u64 = 1048576;
+
+struct Command {
+    mode: u64,
+    // The `HOST_MODULE` and `GUEST_OUTPUT` of `--rebuild` or `--next-stage`.
+    host_module: ChunkSeq[u8],
+    guest_output: ChunkSeq[u8],
+    module: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+}
+
+fn line_of(words: Str) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    append_str(inout line, words);
+    line
+}
+
+fn matches(in word: Slice[u8], text: Str) -> bool {
+    word.eq(in text.as_bytes())
+}
+
+fn argument_bytes(index: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(bytes) => bytes,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn number(in text: Slice[u8]) -> Option[u64] {
+    if text.is_empty() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for byte in text {
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return Option::None;
+        }
+        value = value *% DECIMAL +% widen_u64(byte -% DIGIT_ZERO);
+    }
+    Option::Some(value)
+}
+
+// Splits `text` at its first `=` into two C copies, in `record` at `at`.
+fn put_pair(record: u64, at: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeMemory]] {
+    let mut split: u64 = 0;
+    let mut found = false;
+    for index in 0..text.len() {
+        if let Option::Some(byte) = text.try_get(index) {
+            if byte == EQUALS {
+                split = index;
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return false;
+    }
+    let before = text[0..split];
+    let after = text[split +% 1..text.len()];
+    set_field(record, at, c_copy(in before));
+    set_field(record, at +% WORD, before.len());
+    set_field(record, at +% 2 *% WORD, c_copy(in after));
+    set_field(record, at +% 3 *% WORD, after.len());
+    true
+}
+
+// Grows the array of records named by `array_field` and `count_field` by one
+// record of `words` words and answers its address.
+fn add_record(run: u64, array_field: u64, count_field: u64, words: u64) -> u64
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let count = field(run, count_field);
+    let bytes = (count +% 1) *% words *% WORD;
+    set_field(run, array_field, Stage2Libc::realloc(field(run, array_field), bytes));
+    set_field(run, count_field, count +% 1);
+    field(run, array_field) +% count *% words *% WORD
+}
+
+fn add_preopen(run: u64, in text: Slice[u8]) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let pair = allocate(ENV_WORDS, WORD);
+    if !put_pair(pair, 0, in text) {
+        release(pair);
+        return false;
+    }
+    let record = add_record(run, RUN_PREOPENS, RUN_PREOPEN_COUNT, PREOPEN_WORDS);
+    write_word(record, word_at(pair));
+    write_word(record +% WORD, word_at(pair +% 2 *% WORD));
+    write_word(record +% 2 *% WORD, word_at(pair +% 3 *% WORD));
+    release(pair);
+    true
+}
+
+// Sets the guest's arguments to the C copies of `words`.
+fn add_argument(run: u64, in word: Slice[u8]) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let record = add_record(run, RUN_ARGS, RUN_ARG_COUNT, PAIR_WORDS);
+    write_word(record, c_copy(in word));
+    write_word(record +% WORD, word.len());
+}
+
+// The `errno` text of the last failed call on `path`.
+fn io_failure(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let error = half_at(Stage2Libc::errno_address());
+    let message = Stage2Libc::strerror(wrapping_i32(widen_u64(error)));
+    let words = bytes_at(message, Stage2Libc::strlen(message));
+    let mut line = ChunkSeq::new[u8]();
+    append(inout line, in path);
+    append_str(inout line, ": ");
+    let text = words.as_slice();
+    append(inout line, in text);
+    append_str(inout line, " (os error ");
+    append_number(inout line, widen_u64(error));
+    append_str(inout line, ")");
+    line
+}
+
+fn read_file(in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let name = c_copy(in path);
+    let fd = Stage2Libc::open(name, O_RDONLY, 0);
+    release(name);
+    if fd < 0 {
+        return Result::Err(io_failure(in path));
+    }
+    let buffer = allocate(1, READ_CHUNK);
+    let mut bytes = ChunkSeq::new[u8]();
+    loop {
+        let got = Stage2Libc::read(fd, buffer, READ_CHUNK);
+        if got < 0 {
+            let message = io_failure(in path);
+            release(buffer);
+            let _ = Stage2Libc::close(fd);
+            return Result::Err(message);
+        }
+        if got == 0 {
+            break;
+        }
+        let part = bytes_at(buffer, wrapping_u64(got));
+        for byte in part.as_slice() {
+            bytes.push(byte);
+        }
+    }
+    release(buffer);
+    let _ = Stage2Libc::close(fd);
+    Result::Ok(bytes)
+}
+
+fn print_report(in report: Report, in prepared: Prepared, compiled: bool)
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    // Only the first report includes the time spent compiling the module.
+    let compile_millis = if compiled { prepared.compile_millis } else { 0 };
+    let compile_cpu = if compiled {
+        prepared.compile_cpu_millis
+    } else {
+        0
+    };
+    let mut line = line_of(NAME);
+    append_str(inout line, "exit ");
+    append_signed(inout line, report.exit);
+    append_str(inout line, " threads ");
+    append_number(inout line, report.threads_started);
+    append_str(inout line, " peak_rss_kib ");
+    append_number(inout line, report.peak_rss_kib);
+    append_str(inout line, " elapsed_ms ");
+    append_number(inout line, report.elapsed_millis +% compile_millis);
+    append_str(inout line, " compile_ms ");
+    append_number(inout line, compile_millis);
+    append_str(inout line, " execution_cpu_ms ");
+    append_number(inout line, report.execution_cpu_millis);
+    append_str(inout line, " compile_cpu_ms ");
+    append_number(inout line, compile_cpu);
+    let text = line.as_slice();
+    say(in text);
+}
+
+fn run_once(
+    run: u64,
+    in prepared: Prepared,
+    in options: Options,
+    compiled: bool,
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    match execute(run, in prepared, in options) {
+        Result::Ok(report) => {
+            if options.report {
+                print_report(in report, in prepared, compiled);
+            }
+            Result::Ok(report.exit)
+        },
+        Result::Err(message) => Result::Err(message),
+    }
+}
+
+// The arguments of the second run of `--rebuild`: the host module, the guest
+// package, the guest output and the entry.
+fn rebuild_arguments(run: u64, in command: Command, package: ChunkSeq[u8], entry: ChunkSeq[u8])
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    set_field(run, RUN_ARG_COUNT, 0);
+    let host_module = command.host_module.as_slice();
+    add_argument(run, in host_module);
+    let package_words = package.as_slice();
+    add_argument(run, in package_words);
+    let output = command.guest_output.as_slice();
+    add_argument(run, in output);
+    let entry_words = entry.as_slice();
+    add_argument(run, in entry_words);
+}
+
+fn core_of(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    match first_core_module(in bytes) {
+        Option::Some(span) => {
+            let mut core = ChunkSeq::new[u8]();
+            for byte in bytes[span.start..span.end] {
+                core.push(byte);
+            }
+            Option::Some(core)
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn same_bytes(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    left.len() == right.len() && left.eq(in right)
+}
+
+fn arguments_word(run: u64, index: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let record = field(run, RUN_ARGS) +% index *% PAIR_WORDS *% WORD;
+    bytes_at(word_at(record), word_at(record +% WORD))
+}
+
+fn run_program(run: u64, in command: Command, in options: Options) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let path = command.module.as_slice();
+    let bytes = match read_file(in path) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => {
+            return Result::Err(message);
+        },
+    };
+    let written = bytes.as_slice();
+    let parsed = match binary_of(in written) {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            return Result::Err(message);
+        },
+    };
+    let image = parsed.as_slice();
+    let core = match core_of(in image) {
+        Option::Some(core) => core,
+        Option::None => {
+            return Result::Err(line_of("no core module in the input"));
+        },
+    };
+    let mut package = ChunkSeq::new[u8]();
+    let mut entry = ChunkSeq::new[u8]();
+    if command.mode != MODE_NONE {
+        if field(run, RUN_ARG_COUNT) != REBUILD_ARGUMENTS {
+            let mut line = line_of(
+                if command.mode == MODE_REBUILD {
+                    "--rebuild"
+                } else {
+                    "--next-stage"
+                }
+            );
+            append_str(inout line, " needs PACKAGE OUTPUT ENTRY after the module");
+            return Result::Err(line);
+        }
+        package = arguments_word(run, 1);
+        entry = arguments_word(run, 3);
+    }
+    let core_words = core.as_slice();
+    let mut prepared = match prepare(in options, in core_words) {
+        Result::Ok(found) => found,
+        Result::Err(message) => {
+            return Result::Err(message);
+        },
+    };
+    let first = run_once(run, in prepared, in options, true);
+    if command.mode == MODE_NONE {
+        release_prepared(in prepared);
+        return first;
+    }
+    match first {
+        Result::Ok(exit) => {
+            if exit != 0 {
+                release_prepared(in prepared);
+                return Result::Ok(exit);
+            }
+        },
+        Result::Err(message) => {
+            release_prepared(in prepared);
+            return Result::Err(message);
+        },
+    }
+    // Reuse only executable code. Compare the entire file, including any
+    // component wrapper, before starting a second run with fresh guest state.
+    rebuild_arguments(run, in command, package, entry);
+    let output = command.host_module.as_slice();
+    let rebuilt = match read_file(in output) {
+        Result::Ok(rebuilt) => rebuilt,
+        Result::Err(message) => {
+            release_prepared(in prepared);
+            return Result::Err(message);
+        },
+    };
+    let rebuilt_words = rebuilt.as_slice();
+    let mut compiled = false;
+    if !same_bytes(in written, in rebuilt_words) {
+        if command.mode != MODE_NEXT_STAGE {
+            release_prepared(in prepared);
+            let mut line = line_of("fixed-point mismatch between ");
+            append(inout line, in path);
+            append_str(inout line, " and ");
+            append(inout line, in output);
+            return Result::Err(line);
+        }
+        release_prepared(in prepared);
+        let assembled = match binary_of(in rebuilt_words) {
+            Result::Ok(found) => found,
+            Result::Err(message) => {
+                return Result::Err(message);
+            },
+        };
+        let assembled_words = assembled.as_slice();
+        let next = match core_of(in assembled_words) {
+            Option::Some(found) => found,
+            Option::None => {
+                return Result::Err(line_of("no core module in the rebuilt compiler"));
+            },
+        };
+        let next_words = next.as_slice();
+        prepared = match prepare(in options, in next_words) {
+            Result::Ok(found) => found,
+            Result::Err(message) => {
+                return Result::Err(message);
+            },
+        };
+        compiled = true;
+    }
+    let second = run_once(run, in prepared, in options, compiled);
+    release_prepared(in prepared);
+    second
+}
+
+// A module written as text (`.wat`) is assembled; a binary is returned as it
+// is.
+fn binary_of(in bytes: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let text = match bytes.try_get(0) {
+        Option::Some(first) => first == OPEN_PARENTHESIS || first == SEMICOLON,
+        Option::None => false,
+    };
+    if text {
+        return wat_to_wasm(in bytes);
+    }
+    let mut copy = ChunkSeq::new[u8]();
+    append(inout copy, in bytes);
+    Result::Ok(copy)
+}
+
+struct Parsed {
+    command: Command,
+    options: Options,
+}
+
+fn parse(run: u64) -> Result[Parsed, ChunkSeq[u8]]
+    eff [Ffi[StdEnv], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mut options = Options {
+        memory_reservation: 0,
+        cache: false,
+        huge_pages: false,
+        epoch_interrupts: true,
+        max_threads: DEFAULT_MAX_THREADS,
+        sample_millis: 0,
+        report: false,
+    };
+    let mut mode = MODE_NONE;
+    let mut host_module = ChunkSeq::new[u8]();
+    let mut guest_output = ChunkSeq::new[u8]();
+    let mut entry = line_of(DEFAULT_ENTRY);
+    let count = arg_count();
+    let mut at: u64 = 1;
+    while at < count {
+        let word = argument_bytes(at);
+        let text = word.as_slice();
+        at = at +% 1;
+        let takes_value = matches(in text, "--dir")
+            || matches(in text, "--env")
+            || matches(in text, "--max-threads")
+            || matches(in text, "--entry")
+            || matches(in text, "--memory-reservation")
+            || matches(in text, "--sample-ms")
+            || matches(in text, "--rebuild")
+            || matches(in text, "--next-stage");
+        if takes_value && at >= count {
+            return Result::Err(line_of(USAGE));
+        }
+        let value = if takes_value {
+            argument_bytes(at)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        let given = value.as_slice();
+        if matches(in text, "--dir") {
+            if !add_preopen(run, in given) {
+                return Result::Err(line_of("--dir wants HOST=GUEST"));
+            }
+        } else if matches(in text, "--env") {
+            let record = add_record(run, RUN_ENV, RUN_ENV_COUNT, ENV_WORDS);
+            if !put_pair(record, 0, in given) {
+                return Result::Err(line_of("--env wants KEY=VALUE"));
+            }
+        } else if matches(in text, "--max-threads") {
+            match number(in given) {
+                Option::Some(limit) => {
+                    options.max_threads = limit;
+                },
+                Option::None => {
+                    return Result::Err(line_of(USAGE));
+                },
+            }
+        } else if matches(in text, "--entry") {
+            entry = ChunkSeq::new[u8]();
+            append(inout entry, in given);
+        } else if matches(in text, "--memory-reservation") {
+            match number(in given) {
+                Option::Some(bytes) => {
+                    options.memory_reservation = bytes;
+                },
+                Option::None => {
+                    return Result::Err(line_of(USAGE));
+                },
+            }
+        } else if matches(in text, "--sample-ms") {
+            match number(in given) {
+                Option::Some(millis) => {
+                    if millis == 0 {
+                        return Result::Err(line_of(USAGE));
+                    }
+                    options.sample_millis = millis;
+                },
+                Option::None => {
+                    return Result::Err(line_of(USAGE));
+                },
+            }
+        } else if matches(in text, "--rebuild") || matches(in text, "--next-stage") {
+            if mode != MODE_NONE || at +% 1 >= count {
+                return Result::Err(line_of(USAGE));
+            }
+            mode = if matches(in text, "--rebuild") {
+                MODE_REBUILD
+            } else {
+                MODE_NEXT_STAGE
+            };
+            host_module = argument_bytes(at);
+            guest_output = argument_bytes(at +% 1);
+            at = at +% 2;
+            continue;
+        } else if matches(in text, "--no-epoch-interrupts") {
+            options.epoch_interrupts = false;
+        } else if matches(in text, "--cache") {
+            options.cache = true;
+        } else if matches(in text, "--huge-pages") {
+            options.huge_pages = true;
+        } else if matches(in text, "--report") {
+            options.report = true;
+        } else {
+            add_argument(run, in text);
+            while at < count {
+                let rest = argument_bytes(at);
+                let rest_words = rest.as_slice();
+                add_argument(run, in rest_words);
+                at = at +% 1;
+            }
+            let mut module = ChunkSeq::new[u8]();
+            append(inout module, in text);
+            return Result::Ok(
+                Parsed {
+                    command: Command { mode, host_module, guest_output, module, entry },
+                    options,
+                },
+            );
+        }
+        if takes_value {
+            at = at +% 1;
+        }
+    }
+    Result::Err(line_of(USAGE))
+}
+
+fn main() -> u64 eff [Ffi[StdEnv], Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let run = allocate(1, RUN_BYTES);
+    set_field(run, RUN_LOCK, new_lock());
+    let outcome = match parse(run) {
+        Result::Ok(parsed) => {
+            let entry = parsed.command.entry.as_slice();
+            set_field(run, RUN_ENTRY, c_copy(in entry));
+            set_field(run, RUN_ENTRY_BYTES, entry.len());
+            run_program(run, in parsed.command, in parsed.options)
+        },
+        Result::Err(message) => Result::Err(message),
+    };
+    match outcome {
+        Result::Ok(exit) => exit & EXIT_MASK,
+        Result::Err(message) => {
+            let mut line = line_of(NAME);
+            let words = message.as_slice();
+            append(inout line, in words);
+            let text = line.as_slice();
+            say(in text);
+            FAILURE
+        },
+    }
+}

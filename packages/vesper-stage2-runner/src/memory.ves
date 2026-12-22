@@ -1,0 +1,118 @@
+// Bytes and words in C memory, and writing to the standard streams.
+use @vesper/wasmtime::{allocate, byte_at, release, write_bytes};
+
+const WORD_BYTES: u64 = 8;
+const HALF_BYTES: u64 = 4;
+const NUL: u8 = 0;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_PREFIX: Str = "0x";
+const DECIMAL_BASE: u64 = 10;
+const HEX_DIGIT_BITS: u32 = 4;
+const HEX_DIGIT_MASK: u64 = 15;
+const HEX_TOP_SHIFT: u32 = 60;
+const MINUS: u8 = 45;
+const NEWLINE: u8 = 10;
+const SIGN_BIT: u64 = 9223372036854775808;
+
+pub const STDOUT_FD: i32 = 1;
+pub const STDERR_FD: i32 = 2;
+
+// A C copy of `bytes` with a NUL after it: free it with `release`.
+pub fn c_copy(in bytes: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let address = allocate(1, bytes.len() +% 1);
+    write_bytes(address, in bytes);
+    address
+}
+
+pub fn c_length(address: u64) -> u64 eff [Ffi[Stage2Libc]] {
+    Stage2Libc::strlen(address)
+}
+
+pub fn half_at(address: u64) -> u32 eff [Ffi[Stage2Libc]] {
+    let mut half = Half { value: 0 };
+    let _ = Stage2Libc::read_half(inout half, address, HALF_BYTES);
+    half.value
+}
+
+pub fn write_half(address: u64, value: u32) eff [Ffi[Stage2Libc]] {
+    let half = Half { value };
+    let _ = Stage2Libc::write_half(address, in half, HALF_BYTES);
+}
+
+pub fn append(inout text: ChunkSeq[u8], in bytes: Slice[u8]) {
+    for byte in bytes {
+        text.push(byte);
+    }
+}
+
+pub fn append_str(inout text: ChunkSeq[u8], words: Str) {
+    let bytes = words.as_bytes();
+    for at in 0..bytes.len() {
+        if let Option::Some(byte) = bytes.try_get(at) {
+            text.push(byte);
+        }
+    }
+}
+
+fn digit(inout text: ChunkSeq[u8], value: u64) {
+    if let Option::Some(byte) = HEX_DIGITS.as_bytes().try_get(value) {
+        text.push(byte);
+    }
+}
+
+pub fn append_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_number(inout text, value / DECIMAL_BASE);
+    }
+    digit(inout text, value % DECIMAL_BASE);
+}
+
+// `0x` and the digits of `value`.
+pub fn append_hex(inout text: ChunkSeq[u8], value: u64) {
+    append_str(inout text, HEX_PREFIX);
+    let mut shift = HEX_TOP_SHIFT;
+    while shift > 0 && wrapping_shr_u64(value, shift) == 0 {
+        shift = shift -% HEX_DIGIT_BITS;
+    }
+    loop {
+        digit(inout text, wrapping_shr_u64(value, shift) & HEX_DIGIT_MASK);
+        if shift == 0 {
+            break;
+        }
+        shift = shift -% HEX_DIGIT_BITS;
+    }
+}
+
+// `value` as a two's complement number.
+pub fn append_signed(inout text: ChunkSeq[u8], value: u64) {
+    if value >= SIGN_BIT {
+        text.push(MINUS);
+        append_number(inout text, 0 -% value);
+    } else {
+        append_number(inout text, value);
+    }
+}
+
+// Writes all of the `length` bytes at `address`. False when the stream fails.
+pub fn write_all(fd: i32, address: u64, length: u64) -> bool eff [Ffi[Stage2Libc]] {
+    let mut done: u64 = 0;
+    while done < length {
+        let wrote = Stage2Libc::write(fd, address +% done, length -% done);
+        if wrote <= 0 {
+            return false;
+        }
+        done = done +% wrapping_u64(wrote);
+    }
+    true
+}
+
+// Writes `text` and a newline to standard error.
+pub fn say(in text: Slice[u8]) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mut line = ChunkSeq::new[u8]();
+    append(inout line, in text);
+    line.push(NEWLINE);
+    let bytes = line.as_slice();
+    let address = c_copy(in bytes);
+    let _ = write_all(STDERR_FD, address, bytes.len());
+    release(address);
+}

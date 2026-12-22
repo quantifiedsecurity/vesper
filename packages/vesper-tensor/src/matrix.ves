@@ -409,11 +409,60 @@ fn f32_row_lanes(in row: Slice[u8], in x: Slice[f32]) -> f32
     l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + tail
 }
 
+// The bytes and elements of half a lane group, which is one vector. The vector
+// kernel reads at the loop counter times `LANE_GROUP_BYTES`, plus a half.
+const VECTOR_BYTES: u64 = 16;
+const VECTOR_LANES: u64 = 4;
+
+// `f32_row_lanes` with lanes 0 to 3 in one vector and 4 to 7 in another. The
+// products and both sums run in the same order, so the bits are the same.
+fn f32_row_vector(in row: Slice[u8], in x: Slice[f32]) -> f32
+    eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let mut low = Vec::splat[f32, 4](0.0);
+    let mut high = Vec::splat[f32, 4](0.0);
+    for g in u64_zero()..n / LANES {
+        let i = LANES *% g;
+        let at = LANE_GROUP_BYTES *% g;
+        low = Vec::add(low, Vec::mul(Vec::load[f32, 4](in row, at), Vec::load[f32, 4](in x, i)));
+        high = Vec::add(
+            high,
+            Vec::mul(
+                Vec::load[f32, 4](in row, at +% VECTOR_BYTES),
+                Vec::load[f32, 4](in x, i +% VECTOR_LANES),
+            ),
+        );
+    }
+    let mut tail: f32 = 0.0;
+    for i in n / LANES * LANES..n {
+        tail = tail + from_bits_f32(row.read_u32_le(F32_BYTES *% i)) * x[i];
+    }
+    Vec::extract(low, 0)
+        + Vec::extract(low, 1)
+        + Vec::extract(low, 2)
+        + Vec::extract(low, 3)
+        + Vec::extract(high, 0)
+        + Vec::extract(high, 1)
+        + Vec::extract(high, 2)
+        + Vec::extract(high, 3)
+        + tail
+}
+
+// The lane kernel's row, in vectors where the CPU has them.
+fn f32_row_wide(in row: Slice[u8], in x: Slice[f32]) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if Isa::supported[Baseline128]() {
+        f32_row_vector(in row, in x)
+    } else {
+        f32_row_lanes(in row, in x)
+    }
+}
+
 // `row . x`, where `row` holds `x.len()` little-endian FP32 elements.
 pub fn f32_row(kernel: Kernel, in row: Slice[u8], in x: Slice[f32]) -> f32
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if lanes(kernel) {
-        f32_row_lanes(in row, in x)
+        f32_row_wide(in row, in x)
     } else {
         f32_row_scalar(in row, in x)
     }
@@ -478,10 +527,10 @@ fn f32_block(kernel: Kernel, in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
     if lanes(kernel) {
         let stride = F32_BYTES *% x.len();
         RowBlock {
-            r0: f32_row_lanes(in rows[0..stride], in x),
-            r1: f32_row_lanes(in rows[stride..2 *% stride], in x),
-            r2: f32_row_lanes(in rows[2 *% stride..3 *% stride], in x),
-            r3: f32_row_lanes(in rows[3 *% stride..4 *% stride], in x),
+            r0: f32_row_wide(in rows[0..stride], in x),
+            r1: f32_row_wide(in rows[stride..2 *% stride], in x),
+            r2: f32_row_wide(in rows[2 *% stride..3 *% stride], in x),
+            r3: f32_row_wide(in rows[3 *% stride..4 *% stride], in x),
         }
     } else {
         f32_rows_scalar(in rows, in x)

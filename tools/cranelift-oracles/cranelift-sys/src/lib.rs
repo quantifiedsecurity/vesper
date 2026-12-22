@@ -393,9 +393,9 @@ thread_local! {
 /// list is `Send`.
 static WORKER_EDITED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Mark the calling thread as one of a host's `parallel_for` workers
-/// (crates/vesper-stage2-runner): the builders it edits are parked by the
-/// next `vcl_builder_new` of any thread, not of its own.
+/// Mark the calling thread as one of a host's `parallel_for` workers: the
+/// builders it edits are parked by the next `vcl_builder_new` of any thread,
+/// not of its own.
 pub fn mark_worker_thread() {
     WORKER_THREAD.with(|w| w.set(true));
 }

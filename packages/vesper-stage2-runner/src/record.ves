@@ -1,0 +1,102 @@
+// The records every thread of a run shares, in C memory: the run's record,
+// whose words are at the offsets below, and the lock that guards the ones a
+// thread may change.
+use @vesper/wasmtime::{allocate, release, word_at, write_word};
+
+pub const WORD: u64 = 8;
+
+pub const RUN_ENGINE: u64 = 0;
+pub const RUN_MODULE: u64 = 8;
+pub const RUN_LINKER: u64 = 16;
+pub const RUN_LOCK: u64 = 24;
+pub const RUN_THREADED: u64 = 32;
+pub const RUN_MAX_THREADS: u64 = 40;
+pub const RUN_NEXT_TID: u64 = 48;
+pub const RUN_ABORTED: u64 = 56;
+// The first failure's message, 0 when there is none.
+pub const RUN_TRAP: u64 = 64;
+pub const RUN_TRAP_BYTES: u64 = 72;
+pub const RUN_WORKERS: u64 = 80;
+pub const RUN_WORKER_COUNT: u64 = 88;
+pub const RUN_WORKER_ROOM: u64 = 96;
+// The shared memory handles, 0 when the module imports none.
+pub const RUN_WORLD: u64 = 104;
+pub const RUN_SLABS: u64 = 112;
+// The module that reaches the world memory for the host (see abort.ves).
+pub const RUN_WAKER: u64 = 120;
+// The guest's arguments: (address, length) pairs.
+pub const RUN_ARGS: u64 = 128;
+pub const RUN_ARG_COUNT: u64 = 136;
+// The guest's variables: (name, length, value, length) quads.
+pub const RUN_ENV: u64 = 144;
+pub const RUN_ENV_COUNT: u64 = 152;
+// The preopened directories: (host path as a C string, guest name, length).
+pub const RUN_PREOPENS: u64 = 160;
+pub const RUN_PREOPEN_COUNT: u64 = 168;
+pub const RUN_HANDLES: u64 = 176;
+pub const RUN_HANDLE_COUNT: u64 = 184;
+pub const RUN_HANDLE_ROOM: u64 = 192;
+pub const RUN_EXIT: u64 = 200;
+pub const RUN_ENTRY: u64 = 208;
+pub const RUN_ENTRY_BYTES: u64 = 216;
+// Whether the world memory is indexed by 64 bits.
+pub const RUN_WIDE: u64 = 224;
+pub const RUN_BYTES: u64 = 232;
+
+pub const PAIR_WORDS: u64 = 2;
+pub const ENV_WORDS: u64 = 4;
+pub const PREOPEN_WORDS: u64 = 3;
+
+// pthread_mutex_t of glibc is 40 bytes on x86-64 and 48 on AArch64.
+const MUTEX_BYTES: u64 = 64;
+
+pub fn field(record: u64, offset: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(record +% offset)
+}
+
+pub fn set_field(record: u64, offset: u64, value: u64) eff [Ffi[WasmtimeMemory]] {
+    write_word(record +% offset, value);
+}
+
+pub fn new_lock() -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mutex = allocate(1, MUTEX_BYTES);
+    let _ = Stage2Libc::pthread_mutex_init(mutex, 0);
+    mutex
+}
+
+pub fn lock(run: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let _ = Stage2Libc::pthread_mutex_lock(field(run, RUN_LOCK));
+}
+
+pub fn unlock(run: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let _ = Stage2Libc::pthread_mutex_unlock(field(run, RUN_LOCK));
+}
+
+// Room for one more record of `record_bytes` in the array at `array_field`,
+// whose count and room are the fields named; answers its address. The lock
+// must be held.
+pub fn push_record(
+    run: u64,
+    array_field: u64,
+    count_field: u64,
+    room_field: u64,
+    record_bytes: u64,
+) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let count = field(run, count_field);
+    let room = field(run, room_field);
+    if count == room {
+        let more = if room == 0 {
+            FIRST_ROOM
+        } else {
+            room *% GROWTH
+        };
+        let array = Stage2Libc::realloc(field(run, array_field), more *% record_bytes);
+        set_field(run, array_field, array);
+        set_field(run, room_field, more);
+    }
+    set_field(run, count_field, count +% 1);
+    field(run, array_field) +% count *% record_bytes
+}
+
+const FIRST_ROOM: u64 = 8;
+const GROWTH: u64 = 2;

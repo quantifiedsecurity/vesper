@@ -1,0 +1,168 @@
+// Runs the compiler named by $VESPER on the `[vsys.<name>]` fixtures of tests/fixtures/sys_modules and compares
+// each command's success and a line of its output with the case's.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{open, path};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+const FIXTURE_DIRECTORY: Str = "/tests/fixtures/sys_modules/";
+const EXECUTABLE_FILE: Str = "/exe";
+const CHECK_COMMAND: Str = "check";
+const RUN_COMMAND: Str = "run";
+const BUILD_COMMAND: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether `text` holds `part`.
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% part.len() +% 1) {
+        let mut at: u64 = 0;
+        while at < part.len()
+            && text.try_get(start +% at).unwrap_or(0) == part.try_get(at).unwrap_or(1)
+        {
+            at = at +% 1;
+        }
+        if at == part.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// Runs `command` on `fixture` and answers whether it succeeds as `succeeds` says and prints `line`.
+fn command_matches(
+    in compiler: Str,
+    in repo: Str,
+    in command: Str,
+    in fixture: Str,
+    succeeds: bool,
+    in line: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut executable = String::new();
+    executable.push_str(in dir.as_str());
+    executable.push_str(in EXECUTABLE_FILE);
+    let mut good = set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+        == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in command) == Result::Ok(());
+    good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    if command == BUILD_COMMAND {
+        good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let succeeded = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    succeeded == succeeds
+        && (holds(in output.stdout_bytes.as_slice(), in line.as_bytes())
+            || holds(in output.stderr_bytes.as_slice(), in line.as_bytes()))
+}
+
+fn expect(
+    inout failures: u64,
+    in compiler: Str,
+    in repo: Str,
+    in command: Str,
+    in fixture: Str,
+    succeeds: bool,
+    in line: Str,
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !command_matches(in compiler, in repo, in command, in fixture, succeeds, in line) {
+        failures = failures +% 1;
+        say(in "differs: ");
+        say(in command);
+        say(in " ");
+        say(in fixture);
+        say(in "\n");
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let c = compiler.as_str();
+    let r = repo.as_str();
+    let mut failures: u64 = 0;
+    // Constants of the package's own module, chosen by `@cfg`, and of another
+    // package's public module.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "constants", true, in "checked");
+    expect(inout failures, in c, in r, in RUN_COMMAND, in "constants", true, in "");
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "constants", true, in "");
+    // A refused module stops both commands.
+    let refusal = "vsys.os 'sys/os.vsys': refused at line 3: E0842";
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "refused", false, in refusal);
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "refused", false, in "");
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

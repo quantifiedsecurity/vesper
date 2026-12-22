@@ -1,4 +1,4 @@
-use super::hosted::emit_hosted_entry;
+use super::hosted::{emit_hosted_entry, names_verified_effect};
 use super::jit::{jit_package, run_stream_source};
 use super::verified_emit::park_emit_request;
 // `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
@@ -294,6 +294,52 @@ fn emit_native_from_root(
     0
 }
 
+// The module emitter's verified object for the checked source file
+// `source`, written at `request_path`: the exit status of its verification,
+// or none when that emitter cannot lower the program.
+fn emit_verified_module(
+    inout s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in scratch: Slice[u8],
+    in request_path: Slice[u8],
+    inout ui: BuildUi,
+) -> Option[i64] eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress]] {
+    let main_status = check_main(inout s, in o, in source, true, false, inout ui);
+    if main_status != 0 {
+        return Option::Some(main_status);
+    }
+    let root = package_new(in scratch, in source)?;
+    let plan_path = beside(in request_path, in LINK_SUFFIX);
+    remove_file_quietly(in plan_path.as_slice());
+    let mut status: Option[i64] = Option::None;
+    match park_emit_request(in o, in root.as_slice(), in triple, in request_path, false) {
+        Result::Ok(reason) => {
+            if reason == OBJECT_BUILT && apply_target_features(in o, in triple, in request_path) {
+                let built = object_from_request(in request_path);
+                if built.reason == OBJECT_BUILT {
+                    status = Option::Some(0);
+                } else if built.reason == OBJECT_FINDINGS {
+                    print(stderr_stream(), in built.error.as_slice());
+                    status = Option::Some(VERIFICATION_FAILED);
+                }
+            }
+        },
+        Result::Err(problem) => status = Option::Some(error(in problem.as_slice())),
+    }
+    package_remove(in root.as_slice());
+    let lowered = match status {
+        Option::Some(code) => code == 0,
+        Option::None => false,
+    };
+    if !lowered {
+        remove_file_quietly(in request_path);
+        remove_file_quietly(in plan_path.as_slice());
+    }
+    status
+}
+
 fn emit_native_checked(
     inout s: HostSession,
     in o: Options,
@@ -337,6 +383,21 @@ fn emit_native_checked(
         );
     }
     if !clif && held && is(in o, slot_entry(), in BUILD_ENTRY) {
+        // A capability effect implies a verifier, which only the module
+        // emitter runs. The hosted lowering keeps what that emitter refuses.
+        if names_verified_effect(in source) {
+            if let Option::Some(status) = emit_verified_module(
+                inout s,
+                in o,
+                in source,
+                in triple.as_slice(),
+                in scratch.as_slice(),
+                in request_path.as_slice(),
+                inout ui,
+            ) {
+                return status;
+            }
+        }
         if let Option::Some(status) = emit_hosted_entry(
             inout s,
             in o,

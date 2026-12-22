@@ -82,6 +82,8 @@ pub const HANDLER_FACTS: u64 = 6003937447104102728;
 pub const POOL_HANDLER_FACTS: u64 = 5498700876204622152;
 // A graph the program does not hold.
 const NO_GRAPH: u64 = 18446744073709551615;
+// How many locals in a row may pass a continuation on before it is called.
+const CONTINUATION_ALIAS_DEPTH: u64 = 64;
 // How many graphs deep a call inlines its callee's graph: the walk's
 // `inline_depth` limit (`call_function_into`).
 const INLINE_DEPTH: u64 = 64;
@@ -106,6 +108,11 @@ const EFFECT_ROW_MASK: u64 = 2147483647;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
+
+// A `Fail` instance's or handler's type name (or type id) sits below its
+// capability label (symbol + 1, 0 for none).
+pub const FAIL_LABEL_SHIFT: u32 = 32;
+pub const FAIL_NAME_MASK: u64 = 4294967295;
 
 // A raise taken by a handler in scope rather than the function's own
 // failure exit: the handler's depth (0 the outermost) above this base.
@@ -143,7 +150,8 @@ pub copy struct HandlerRow {
     nargs: u64,
     // the first argument's type name (0 for one that is not a plain name)
     arg: u32,
-    labelled: bool,
+    // the capability's label symbol + 1, 0 for an unlabelled handler
+    label: u32,
     stateful: bool,
     region: bool,
     body: u64,
@@ -357,7 +365,12 @@ fn read_row(
             arg = a;
         }
     }
-    let labelled = reader.word(in bytes) != 0;
+    let label_name = read_text(inout reader, in bytes, inout names);
+    let label = if names.spells(label_name, in "".as_bytes()) {
+        0
+    } else {
+        label_name +% 1
+    };
     let stateful = reader.word(in bytes) != 0;
     let region = reader.word(in bytes) != 0;
     let body = read_graph(inout reader, in bytes, inout names, named);
@@ -405,7 +418,7 @@ fn read_row(
         effect,
         nargs,
         arg,
-        labelled,
+        label,
         stateful,
         region,
         body,
@@ -527,7 +540,7 @@ fn handler_row_none() -> HandlerRow {
         effect: 0,
         nargs: 0,
         arg: 0,
-        labelled: true,
+        label: 0,
         stateful: true,
         region: true,
         body: NO_GRAPH,
@@ -882,8 +895,10 @@ impl Gen {
 
     // The handler in scope that takes a raise of type `t` (#2657): the
     // innermost whose `Fail` argument names it, as `HANDLER_BASE` plus its
-    // depth; NONE64 when none does.
-    pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32) -> u64 {
+    // depth; NONE64 when none does. A raise on the capability labelled
+    // `label` (symbol + 1) takes only a handler with that label; an
+    // unlabelled one (0) takes any.
+    pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32, label: u64) -> u64 {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         if n.kind != TyKind::Named || n.n != 0 {
@@ -895,7 +910,11 @@ impl Gen {
                 break;
             }
             k = k -% 1;
-            if widen_u64(n.name) == u64_at(in self.hstack, k) {
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0
+                && widen_u64(n.name) == (entry & FAIL_NAME_MASK)
+                && (label == 0 || entry >> FAIL_LABEL_SHIFT == label)
+            {
                 return add(HANDLER_BASE, k);
             }
         }
@@ -1204,7 +1223,6 @@ impl Gen {
         if fail {
             if r.nargs != 1
                 || r.arg == 0
-                || r.labelled
                 || r.stateful
                 || r.region
                 || r.body == NO_GRAPH
@@ -1349,7 +1367,7 @@ impl Gen {
         // The handled body, with this handler in scope.
         let handled = self.handled_type(r);
         let handled_name = widen_u64(self.ctx.types.node(handled).name);
-        self.hstack.push(handled_name);
+        self.hstack.push(handled_name | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
         // The handled body shares its aliased locals with the enclosing graph.
         // A move through the lexical name must clear the outer slot even when
         // the enclosing graph renamed it.
@@ -1361,7 +1379,7 @@ impl Gen {
             return self.handle_refused(HANDLE_BODY_GRAPH);
         }
         // The `return` clause.
-        if !self.body_nested(r.ret_graph, ret_base, in h, inout builtin_calls, inout extra) {
+        if !self.body_return_clause(r, ret_base, in h, inout builtin_calls, inout extra) {
             return self.handle_refused(HANDLE_RETURN_GRAPH);
         }
         true
@@ -1389,14 +1407,17 @@ impl Gen {
     }
 
     // Whether a handler of an effect other than `Fail` is one the plan
-    // takes: no type arguments, region or dispatch by label;
+    // takes: at most one type argument, no region or dispatch by label;
     // a `return` pattern that binds a name or nothing, or for a state the
     // pair `(value, state)`; each clause's patterns names or wildcards.
     fn effect_handler_shape(in self, r: HandlerRow) -> bool {
-        if r.nargs != 0
+        // One type argument, a plain named type, tells a generic effect's
+        // instances apart.
+        if r.nargs > 1
+            || (r.nargs == 1 && r.arg == 0)
             || r.region
             || r.body == NO_GRAPH
-            || (r.labelled && !self.constant_handler_body(r.body))
+            || (r.label != 0 && !self.constant_handler_body(r.body))
             || r.ret_graph == NO_GRAPH
             || r.op_n == 0
         {
@@ -1501,8 +1522,8 @@ impl Gen {
             );
             let cont_name = self.op_pattern_name(op, op.pat_n -% 1);
             extra.push(cont_name);
-            // A clause that holds a handler, or a loop, is the walk's alone.
-            if self.graph_cyclic(op.graph) || self.graph_has_handle(op.graph) {
+            // A clause with a loop has no plan.
+            if self.graph_cyclic(op.graph) {
                 return self.handle_refused(HANDLE_NESTED_SHAPE);
             }
             let outer_cont = self.bound_cont;
@@ -1532,10 +1553,34 @@ impl Gen {
         if !ok {
             return self.handle_refused(HANDLE_BODY_GRAPH);
         }
-        if !self.body_nested(r.ret_graph, ret_base, in h, inout builtin_calls, inout extra) {
+        if !self.body_return_clause(r, ret_base, in h, inout builtin_calls, inout extra) {
             return self.handle_refused(HANDLE_RETURN_GRAPH);
         }
         true
+    }
+
+    // The `return` clause's graph. A name its pattern binds hides a
+    // continuation of an enclosing clause that has the same name.
+    fn body_return_clause(
+        inout self,
+        r: HandlerRow,
+        base: u64,
+        in h: Header,
+        inout builtin_calls: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let outer_cont = self.bound_cont;
+        let binds_value = r.ret_kind == PATTERN_BIND
+            || (r.ret_kind == PATTERN_PAIR && r.ret_first_kind == PATTERN_BIND);
+        let binds_state = r.ret_kind == PATTERN_PAIR && r.ret_state_kind == PATTERN_BIND;
+        if (binds_value && widen_u64(r.ret_name) == outer_cont)
+            || (binds_state && widen_u64(r.ret_state_name) == outer_cont)
+        {
+            self.bound_cont = NO_LOCAL;
+        }
+        let planned = self.body_nested(r.ret_graph, base, in h, inout builtin_calls, inout extra);
+        self.bound_cont = outer_cont;
+        planned
     }
 
     // Whether graph `fi` has a block on a cycle (`Layout::cyclic`).
@@ -1543,20 +1588,6 @@ impl Gen {
         let f = self.program.function(fi);
         let l = layout(in self.program, f);
         !l.cyclic.is_empty()
-    }
-
-    // Whether graph `fi` holds a handler.
-    fn graph_has_handle(in self, fi: u64) -> bool {
-        let f = self.program.function(fi);
-        for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            for ii in 0..row.ic {
-                if self.program.inst(add(row.i0, ii)).op == Op::Handle {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     // Whether the callee `callee` of a call is operation `op` of `effect`
@@ -1630,10 +1661,11 @@ impl Gen {
 
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
-    // effect, which must hold a clause for the operation): its depth on the
+    // effect, which must hold a clause for the operation; for a call with
+    // the type argument named `arg`, of that instance): its depth on the
     // handler stack, the operation's index in its clauses and whether the
     // call forwards through a helper. Both indices are NONE64 without a handler.
-    pub fn effect_site(in self, callee: u32) -> (u64, u64, bool) {
+    pub fn effect_site(in self, callee: u32, arg: u32) -> (u64, u64, bool) {
         let mut k = self.hstack.len();
         if k == 0 {
             return (NONE64, NONE64, false);
@@ -1649,6 +1681,9 @@ impl Gen {
                 continue;
             }
             let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if arg != 0 && r.nargs != 0 && r.arg != arg {
+                continue;
+            }
             for j in 0..r.op_n {
                 if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
                     return (k, j, operation != callee);
@@ -1656,6 +1691,39 @@ impl Gen {
             }
         }
         (NONE64, NONE64, false)
+    }
+
+    // The name of the one type argument the call `i` is written with: 0 for
+    // none, NONE32 for any other list.
+    pub fn call_type_arg(inout self.{ctx.types, program}, i: InstRow) -> u32 {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        if ntypes == 0 {
+            return 0;
+        }
+        let t = default_type(inout self.ctx.types, n32(self.program.op(inc(after))));
+        let node = self.ctx.types.node(t);
+        if ntypes != 1 || node.kind != TyKind::Named || node.n != 0 {
+            return NONE32;
+        }
+        node.name
+    }
+
+    // Whether the stack holds handlers of two instances of the generic
+    // effect `r` handles: a call without a type argument then names neither.
+    fn instances_differ(in self, r: HandlerRow) -> bool {
+        for k in 0..self.hstack.len() {
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0 {
+                continue;
+            }
+            let other = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if other.effect == r.effect && other.arg != r.arg {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether a handler of effect `name` is on the handler stack.
@@ -1673,7 +1741,7 @@ impl Gen {
 
     // The depth `effect_site` finds, NONE64 for none.
     pub fn effect_depth(in self, callee: u32) -> u64 {
-        let (depth, index, forwarded) = self.effect_site(callee);
+        let (depth, index, forwarded) = self.effect_site(callee, 0);
         depth
     }
 
@@ -1696,11 +1764,16 @@ impl Gen {
         let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
         let cap = self.program.op(add(inc(after), ntypes));
-        if ntypes != 0 || cap != 0 {
-            return false;
-        }
         let entry = u64_at(in self.hstack, depth);
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+        // A type argument names an instance of a generic effect
+        // (`effect_site` matched it); a generic operation has no plan.
+        if cap != 0
+            || (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
+            || (ntypes == 0 && self.instances_differ(r))
+        {
+            return false;
+        }
         let op = self.handler_op(add(r.op_a, index));
         let tail = if r.stateful { 2 } else { 1 };
         if nargs != (op.pat_n -% tail) || !effect_word(self.body_lane(i.ty)) {
@@ -1733,21 +1806,36 @@ impl Gen {
     }
 
     // Whether the callee of the indirect call `i` is a read of the
-    // continuation the clause being planned binds (`bound_cont`).
+    // continuation the clause being planned binds (`bound_cont`), or of a
+    // local bound once to such a read (`let j = k;`).
     pub fn resume_callee(in self, i: InstRow) -> bool {
         if self.bound_cont == NO_LOCAL {
             return false;
         }
         let f = self.program.function(self.fi);
-        let def = self.body_def_index(f, self.program.op(i.a));
-        if def == NONE64 {
-            return false;
+        let mut value = self.program.op(i.a);
+        for _ in 0..CONTINUATION_ALIAS_DEPTH {
+            let def = self.body_def_index(f, value);
+            if def == NONE64 {
+                return false;
+            }
+            let d = self.program.inst(def);
+            if d.op != Op::Read
+                || self.program.path(self.program.op(inc(d.a))).n != 0
+                || self.program.op(add(d.a, READ_PROJECTIONS)) != 0
+            {
+                return false;
+            }
+            let name = self.program.op(d.a);
+            if name == self.bound_cont {
+                return true;
+            }
+            value = bound_once(in self.program, f, name);
+            if value == NONE64 {
+                return false;
+            }
         }
-        let d = self.program.inst(def);
-        d.op == Op::Read
-            && self.program.op(d.a) == self.bound_cont
-            && self.program.path(self.program.op(inc(d.a))).n == 0
-            && self.program.op(add(d.a, READ_PROJECTIONS)) == 0
+        false
     }
 
     // Whether the call at instruction `x` of graph `f` is the clause's tail:

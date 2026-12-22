@@ -1,0 +1,543 @@
+// `vesper vsys verify-headers`: for every `[vsys.<name>]` table of a package
+// that names `headers`, writes the module's C11 probe (@vesper/vsys::
+// module_probe) and has a C compiler parse it. `check` and `build` never run a
+// C compiler; this command is for CI.
+use @vesper-std/fs::{IoError, error_text, read_path, write_stderr, write_stdout};
+use @vesper-std/process::{
+    arg_bytes,
+    close_input,
+    command_path,
+    pipe_input,
+    release,
+    send_input,
+    spawn,
+    success,
+};
+use @vesper-std/toml::{Doc, parse};
+use @vesper/driver::eq;
+use @vesper/vsys::module_dump::describe_refusal;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_probe::{SysProbe, is_header_name, probe_module};
+use @vesper/vsys::module_target::{SysTarget, target_of};
+use self::build::host_triple;
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const VERIFY_HEADERS: Str = "verify-headers";
+const TARGET_OPTION: Str = "--target";
+const COMPILER_OPTION: Str = "--cc";
+const COMPILER_ARGUMENT_OPTION: Str = "--cc-arg";
+const PRINT_OPTION: Str = "--print";
+const DEFAULT_COMPILER: Str = "clang";
+const DEFAULT_PACKAGE: Str = ".";
+const MANIFEST_SUFFIX: Str = "/Loom.toml";
+const KEY_PACKAGE: Str = "package";
+const KEY_NAME: Str = "name";
+const KEY_DEPENDENCIES: Str = "dependencies";
+const KEY_VSYS: Str = "vsys";
+const KEY_PATH: Str = "path";
+const KEY_HEADERS: Str = "headers";
+// Rust's RISC-V triple names the extensions; clang's does not.
+const RUST_RISCV: Str = "riscv64gc-";
+const CLANG_RISCV: Str = "riscv64-";
+const AT_SIGN: u8 = 64;
+const SEPARATOR: u8 = 47;
+const HYPHEN: u8 = 45;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+// The most packages a name is looked for in.
+const MAX_PACKAGES: u64 = 4096;
+// How long the compiler has to take the probe on its standard input.
+const INPUT_MILLIS: u64 = 60000;
+const USAGE: Str = "Usage: vesper vsys verify-headers [PACKAGE] [options]\n\nCheck each `[vsys.<name>]` module of a package that names `headers` against those C headers. PACKAGE is a directory with a Loom.toml, or the `@scope/name` of the current package or one of its path dependencies (default: .).\n\nOptions:\n  --target <triple>  Target to check (default: host). Its headers come from the C compiler\n  --cc <path>        C compiler that takes clang's options (default: clang)\n  --cc-arg <arg>     Passed to the compiler, such as --sysroot=DIR (repeatable)\n  --print            Print each probe and compile nothing\n";
+
+struct Options {
+    package: ChunkSeq[u8],
+    target: ChunkSeq[u8],
+    compiler: ChunkSeq[u8],
+    compiler_args: ChunkSeq[ChunkSeq[u8]],
+    print: bool,
+}
+
+struct VsysModule {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+    headers: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_number(inout text_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout text_out, value / DECIMAL);
+    }
+    text_out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    copy
+}
+
+fn joined(in directory: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if path.try_get(0).unwrap_or(0) != SEPARATOR {
+        result.extend(in directory);
+        result.push(SEPARATOR);
+    }
+    result.extend(in path);
+    result
+}
+
+// `vesper: vsys: <subject>: <message>` on standard error.
+fn report(in subject: Slice[u8], in message: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout line, "vesper: vsys: ");
+    line.extend(in subject);
+    put(inout line, ": ");
+    line.extend(in message);
+    put(inout line, "\n");
+    write_stderr(in line.as_slice());
+    EXIT_FAILED
+}
+
+// The bytes of the file at `path`, or why it could not be read.
+fn read_file(in path: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let (bytes, failed) = handle Fail[IoError] in {
+        (read_path(in path), false)
+    } with {
+        return v => v,
+        raise(error, _) => (error_text(error), true),
+    };
+    if failed {
+        return Result::Err(bytes);
+    }
+    Result::Ok(bytes)
+}
+
+fn manifest_of(in directory: Slice[u8]) -> Result[Doc, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = copy_of(in directory);
+    put(inout path, MANIFEST_SUFFIX);
+    let bytes = read_file(in path.as_slice())?;
+    let doc = parse(in bytes.as_slice());
+    let message = doc.error_text();
+    if !message.is_empty() {
+        return Result::Err(message);
+    }
+    Result::Ok(doc)
+}
+
+fn string_at(in doc: Doc, table: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    match doc.field(table, key) {
+        Option::Some(value) => doc.string_bytes(value),
+        Option::None => Option::None,
+    }
+}
+
+fn table_at(in doc: Doc, in key: Str) -> Option[u32] {
+    match doc.root_id() {
+        Option::Some(root) => doc.field(root, key),
+        Option::None => Option::None,
+    }
+}
+
+fn names_package(in doc: Doc, in name: Slice[u8]) -> bool {
+    match table_at(in doc, KEY_PACKAGE) {
+        Option::Some(package) => match string_at(in doc, package, KEY_NAME) {
+            Option::Some(found) => found.as_slice().eq(in name),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// Appends the directories of the path dependencies of the manifest `doc` at
+// `directory`.
+fn push_dependencies(inout pending: ChunkSeq[ChunkSeq[u8]], in doc: Doc, in directory: Slice[u8]) {
+    let table = match table_at(in doc, KEY_DEPENDENCIES) {
+        Option::Some(t) => t,
+        Option::None => return (),
+    };
+    let mut i: u64 = 0;
+    loop {
+        let entry = match doc.entry_value(table, i) {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        i = i +% 1;
+        match string_at(in doc, entry, KEY_PATH) {
+            Option::Some(path) => {
+                let dependency = joined(in directory, in path.as_slice());
+                pending.push(sink dependency);
+            },
+            Option::None => (),
+        }
+    }
+}
+
+// The directory of the package `package` names: itself, or for `@scope/name`
+// the one of that name among the current package's path dependencies.
+fn package_directory(in package: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if package.try_get(0).unwrap_or(0) != AT_SIGN {
+        return Option::Some(copy_of(in package));
+    }
+    let mut pending: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    pending.push(copy_of(in DEFAULT_PACKAGE.as_bytes()));
+    let mut seen: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= pending.len() || at >= MAX_PACKAGES {
+            return Option::None;
+        }
+        let directory = match pending.try_get(at) {
+            Option::Some(d) => copy_of(in d.as_slice()),
+            Option::None => return Option::None,
+        };
+        at = at +% 1;
+        let doc = match manifest_of(in directory.as_slice()) {
+            Result::Ok(d) => d,
+            Result::Err(_) => continue,
+        };
+        if names_package(in doc, in package) {
+            return Option::Some(directory);
+        }
+        // A package is reached by many paths; its name is visited once.
+        let name = match table_at(in doc, KEY_PACKAGE) {
+            Option::Some(table) => match string_at(in doc, table, KEY_NAME) {
+                Option::Some(n) => n,
+                Option::None => continue,
+            },
+            Option::None => continue,
+        };
+        let mut visited = false;
+        for i in 0..seen.len() {
+            match seen.try_get(i) {
+                Option::Some(other) => if other.as_slice().eq(in name.as_slice()) {
+                    visited = true;
+                },
+                Option::None => (),
+            }
+        }
+        if !visited {
+            seen.push(sink name);
+            push_dependencies(inout pending, in doc, in directory.as_slice());
+        }
+    }
+}
+
+// The `[vsys.<name>]` tables of `doc` that name headers; an error names what
+// is wrong with one.
+fn modules_of(in doc: Doc) -> Result[ChunkSeq[VsysModule], ChunkSeq[u8]] {
+    let mut modules: ChunkSeq[VsysModule] = ChunkSeq::new[VsysModule]();
+    let table = match table_at(in doc, KEY_VSYS) {
+        Option::Some(t) => t,
+        Option::None => return Result::Ok(modules),
+    };
+    let mut i: u64 = 0;
+    loop {
+        let (name, entry) = match (doc.entry_name(table, i), doc.entry_value(table, i)) {
+            (Option::Some(n), Option::Some(e)) => (n, e),
+            _ => break,
+        };
+        i = i +% 1;
+        let listed = match doc.field(entry, KEY_HEADERS) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        let values = match doc.array_values(listed) {
+            Option::Some(v) => v,
+            Option::None =>
+                return Result::Err(copy_of(in "`headers` must be an array of strings".as_bytes())),
+        };
+        let mut headers: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        for h in 0..values.len() {
+            let header = match values.try_get(h) {
+                Option::Some(value) => doc.string_bytes(value),
+                Option::None => Option::None,
+            };
+            match header {
+                Option::Some(bytes) => {
+                    if !is_header_name(in bytes.as_slice()) {
+                        return Result::Err(copy_of(
+                            in "a header must be a relative path such as \"sys/stat.h\"".as_bytes()
+                        ));
+                    }
+                    headers.push(sink bytes);
+                },
+                Option::None =>
+                    return Result::Err(copy_of(
+                        in "`headers` must be an array of strings".as_bytes()
+                    )),
+            }
+        }
+        if headers.is_empty() {
+            continue;
+        }
+        let path = match string_at(in doc, entry, KEY_PATH) {
+            Option::Some(p) => p,
+            Option::None =>
+                return Result::Err(copy_of(in "a `[vsys.<name>]` table needs a `path`".as_bytes())),
+        };
+        modules.push(VsysModule { name, path, headers });
+    }
+    Result::Ok(modules)
+}
+
+// The probe of `source`, or what it was refused for.
+fn probe_of(
+    in source: Slice[u8],
+    target: SysTarget,
+    in headers: Slice[ChunkSeq[u8]],
+) -> Result[SysProbe, ChunkSeq[u8]] {
+    let (probe, refusal) = handle Fail[ModuleError] in {
+        (probe_module(in source, target, in headers), ChunkSeq::new[u8]())
+    } with {
+        return v => v,
+        raise(error, _) => (
+            SysProbe { text: ChunkSeq::new[u8](), checks: 0, unchecked: ChunkSeq::new[u8]() },
+            describe_refusal(in source, error),
+        ),
+    };
+    if !refusal.is_empty() {
+        return Result::Err(refusal);
+    }
+    Result::Ok(probe)
+}
+
+// `--target=<triple>` as clang spells `triple`.
+fn clang_target(in triple: Slice[u8]) -> ChunkSeq[u8] {
+    let mut argument: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout argument, "--target=");
+    let riscv = RUST_RISCV.as_bytes();
+    if triple.len() > riscv.len() && triple[0..riscv.len()].eq(in riscv) {
+        put(inout argument, CLANG_RISCV);
+        argument.extend(in triple[riscv.len()..triple.len()]);
+    } else {
+        argument.extend(in triple);
+    }
+    argument
+}
+
+// Whether the C compiler accepts the probe; it prints its own diagnostics.
+fn compile(in options: Options, in directory: Slice[u8], in text: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in options.compiler.as_slice());
+    if !options.target.is_empty() {
+        let target = clang_target(in options.target.as_slice());
+        arg_bytes(inout c, in target.as_slice());
+    }
+    arg_bytes(inout c, in "-std=c11".as_bytes());
+    arg_bytes(inout c, in "-fsyntax-only".as_bytes());
+    // Headers the package carries are found from its directory.
+    arg_bytes(inout c, in "-I".as_bytes());
+    arg_bytes(inout c, in directory);
+    for i in 0..options.compiler_args.len() {
+        match options.compiler_args.try_get(i) {
+            Option::Some(extra) => arg_bytes(inout c, in extra.as_slice()),
+            Option::None => (),
+        }
+    }
+    arg_bytes(inout c, in "-x".as_bytes());
+    arg_bytes(inout c, in "c".as_bytes());
+    arg_bytes(inout c, in "-".as_bytes());
+    let _ = pipe_input(inout c);
+    match spawn(sink c) {
+        Result::Ok(child) => {
+            let mut child = child;
+            // A compiler that stops reading early says why itself.
+            let _ = send_input(inout child, in text, INPUT_MILLIS);
+            close_input(inout child);
+            let waited = child.wait();
+            release(sink child);
+            match waited {
+                Result::Ok(status) => success(status),
+                Result::Err(_) => false,
+            }
+        },
+        Result::Err(error) => {
+            let message = error_text(error);
+            let _ = report(in options.compiler.as_slice(), in message.as_slice());
+            false
+        },
+    }
+}
+
+fn verify_module(
+    in options: Options,
+    in directory: Slice[u8],
+    in module: VsysModule,
+    target: SysTarget,
+    in triple: Slice[u8],
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = joined(in directory, in module.path.as_slice());
+    let source = match read_file(in path.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => return report(in path.as_slice(), in message.as_slice()),
+    };
+    let probe = match probe_of(in source.as_slice(), target, in module.headers.as_slice()) {
+        Result::Ok(p) => p,
+        Result::Err(message) => return report(in path.as_slice(), in message.as_slice()),
+    };
+    if options.print {
+        write_stdout(in probe.text.as_slice());
+        return EXIT_OK;
+    }
+    let passed = compile(in options, in directory, in probe.text.as_slice());
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout line, "sys::");
+    line.extend(in module.name.as_slice());
+    put(inout line, " on ");
+    line.extend(in triple);
+    if !passed {
+        put(inout line, ": the headers were not verified");
+        return report(in path.as_slice(), in line.as_slice());
+    }
+    put(inout line, ": ");
+    put_number(inout line, probe.checks);
+    put(inout line, " checks passed\n");
+    let skipped = probe.unchecked.as_slice();
+    let mut start: u64 = 0;
+    for i in 0..skipped.len() {
+        if skipped.try_get(i).unwrap_or(0) == 10 {
+            put(inout line, "  not checked: ");
+            line.extend(in skipped[start..(i +% 1)]);
+            start = i +% 1;
+        }
+    }
+    write_stdout(in line.as_slice());
+    EXIT_OK
+}
+
+fn verify(in options: Options) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let triple = if options.target.is_empty() {
+        host_triple()
+    } else {
+        copy_of(in options.target.as_slice())
+    };
+    let target = match String::from_utf8(in triple.as_slice()) {
+        Option::Some(name) => target_of(name.as_str()),
+        Option::None => Option::None,
+    };
+    let target = match target {
+        Option::Some(t) => t,
+        Option::None => return report(in triple.as_slice(), in "unknown target".as_bytes()),
+    };
+    let package = options.package.as_slice();
+    let directory = match package_directory(in package) {
+        Option::Some(d) => d,
+        Option::None =>
+            return report(
+                in package,
+                in "no path dependency of the current package has this name".as_bytes(),
+            ),
+    };
+    let doc = match manifest_of(in directory.as_slice()) {
+        Result::Ok(d) => d,
+        Result::Err(message) => return report(in package, in message.as_slice()),
+    };
+    let modules = match modules_of(in doc) {
+        Result::Ok(m) => m,
+        Result::Err(message) => return report(in package, in message.as_slice()),
+    };
+    if modules.is_empty() {
+        return report(in package, in "no `[vsys.<name>]` table names `headers`".as_bytes());
+    }
+    let mut status = EXIT_OK;
+    for i in 0..modules.len() {
+        match modules.try_get(i) {
+            Option::Some(module) => {
+                let verified = verify_module(
+                    in options,
+                    in directory.as_slice(),
+                    in module,
+                    target,
+                    in triple.as_slice(),
+                );
+                if verified != EXIT_OK {
+                    status = verified;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    status
+}
+
+// The value after the option at `i`.
+fn value_after(in args: Slice[ChunkSeq[u8]], i: u64) -> Option[ChunkSeq[u8]] {
+    match args.try_get(i +% 1) {
+        Option::Some(value) => Option::Some(copy_of(in value.as_slice())),
+        Option::None => Option::None,
+    }
+}
+
+// `vesper vsys ...` over the arguments after `vsys`.
+pub fn run_vsys(in args: Slice[ChunkSeq[u8]]) -> u64
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for i in 0..args.len() {
+        match args.try_get(i) {
+            Option::Some(a) => {
+                if eq(in a.as_slice(), in "--help") || eq(in a.as_slice(), in "-h") {
+                    write_stdout(in USAGE.as_bytes());
+                    return EXIT_OK;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    let verifies = match args.try_get(0) {
+        Option::Some(subcommand) => eq(in subcommand.as_slice(), in VERIFY_HEADERS),
+        Option::None => false,
+    };
+    if !verifies {
+        write_stderr(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let mut options = Options {
+        package: ChunkSeq::new[u8](),
+        target: ChunkSeq::new[u8](),
+        compiler: copy_of(in DEFAULT_COMPILER.as_bytes()),
+        compiler_args: ChunkSeq::new[ChunkSeq[u8]](),
+        print: false,
+    };
+    let mut i: u64 = 1;
+    loop {
+        let argument = match args.try_get(i) {
+            Option::Some(a) => copy_of(in a.as_slice()),
+            Option::None => break,
+        };
+        let word = argument.as_slice();
+        if eq(in word, in PRINT_OPTION) {
+            options.print = true;
+        } else if eq(in word, in TARGET_OPTION)
+            || eq(in word, in COMPILER_OPTION)
+            || eq(in word, in COMPILER_ARGUMENT_OPTION)
+        {
+            let value = match value_after(in args, i) {
+                Option::Some(v) => v,
+                Option::None => return report(in word, in "needs a value".as_bytes()),
+            };
+            if eq(in word, in TARGET_OPTION) {
+                options.target = value;
+            } else if eq(in word, in COMPILER_OPTION) {
+                options.compiler = value;
+            } else {
+                options.compiler_args.push(sink value);
+            }
+            i = i +% 1;
+        } else {
+            if word.try_get(0).unwrap_or(0) == HYPHEN || !options.package.is_empty() {
+                return report(in word, in "unexpected argument".as_bytes());
+            }
+            options.package = argument;
+        }
+        i = i +% 1;
+    }
+    if options.package.is_empty() {
+        options.package = copy_of(in DEFAULT_PACKAGE.as_bytes());
+    }
+    verify(in options)
+}

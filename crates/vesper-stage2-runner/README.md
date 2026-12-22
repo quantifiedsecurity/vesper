@@ -1,7 +1,8 @@
 # vesper-stage2-runner
 
 A native host that runs a Stage 2 core module on shared memories and WASI
-threads.
+threads. On Linux the bootstrap task and CI use the Vesper host,
+`packages/vesper-stage2-runner`; this crate is the host on macOS and Windows.
 
 ## How Stage 2 runs as a core module
 

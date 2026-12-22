@@ -2531,7 +2531,8 @@ pub struct Body {
     // name, entry block, handler depth and number of values it takes.
     cont_name: ChunkSeq[u64],
     cont_entry: ChunkSeq[u32],
-    cont_depth: ChunkSeq[u64],
+    cont_sel: ChunkSeq[u32],
+    cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
@@ -11823,18 +11824,26 @@ impl Body {
             self.bind_name(inout b, cont_name, tag);
             self.cont_name.push(cont_name);
             self.cont_entry.push(entry.id);
-            self.cont_depth.push(depth);
+            // The handler's selector and id, for a resumption emitted while
+            // the handler is set aside.
+            self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
+            self.cont_id.push(at64(in self.hid.as_slice(), depth));
             self.cont_params.push(if stateful { 2 } else { 1 });
             bound = true;
         }
         let back = w.at;
         w.at = clause;
+        // The clause was planned with the handlers outside this one in scope:
+        // a handler it holds stands on those, whatever this perform is under.
+        let aside = self.set_aside_handlers(depth);
         let r#out = self.nested(inout b, inout m, inout w);
+        self.restore_handlers(in aside);
         w.at = back;
         if bound {
             let _ = self.cont_name.pop();
             let _ = self.cont_entry.pop();
-            let _ = self.cont_depth.pop();
+            let _ = self.cont_sel.pop();
+            let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
         }
         swap(inout names, inout self.snames);
@@ -11872,14 +11881,13 @@ impl Body {
     fn resume(
         inout self.{
             call_args,
-            cont_depth,
             cont_entry,
+            cont_id,
             cont_name,
             cont_params,
-            hid,
+            cont_sel,
             hret_block,
             hret_owner,
-            hsel,
             values
         },
         inout b.{raw}: Builder,
@@ -11895,7 +11903,6 @@ impl Body {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
-        let depth = at64(in self.cont_depth.as_slice(), at);
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
@@ -11906,13 +11913,13 @@ impl Body {
             switch_to_block(inout b, unreachable);
             param
         } else {
-            let selector = Var { id: at32(in self.hsel.as_slice(), depth) };
+            let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
             let current = use_var(inout b, selector);
             let saved = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
             ins_stack_store(inout b, current, saved, 0);
             let returned = create_block(inout b);
             let param = append_block_param(inout b, returned, lane_type(lane));
-            let id = at64(in self.hid.as_slice(), depth);
+            let id = at64(in self.cont_id.as_slice(), at);
             let mut index: u64 = 0;
             for j in 0..self.hret_owner.len() {
                 if at64(in self.hret_owner.as_slice(), j) == id {
@@ -12671,7 +12678,8 @@ pub fn emit_session_body_words_why(
         handler_ids: 0,
         cont_name: ChunkSeq::new[u64](),
         cont_entry: ChunkSeq::new[u32](),
-        cont_depth: ChunkSeq::new[u64](),
+        cont_sel: ChunkSeq::new[u32](),
+        cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),
         discard: invalid(),
         session,

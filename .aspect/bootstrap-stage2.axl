@@ -1,13 +1,27 @@
 """Run Stage 2 with the pinned Wasmtime CLI, or across worker counts on the threaded host."""
 
+load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries")
 
 _VERSION = "51.0.1"
 _TARGET = "@wasmtime//:wasmtime"
-_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|exe-builder-core|verify|worker-bootstrap|refresh-seed|port-builder-memory> ..."
+_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|exe-builder-core|verify|build-runner|worker-bootstrap|refresh-seed|port-builder-memory> ..."
 
 _STAGE2_PACKAGE = "packages/vesper-stage2"
+
+# The threaded host, `build-runner`'s default output directory, and where it
+# keeps the `libwasmtime` it links.
+_RUNNER_PACKAGE = "packages/vesper-stage2-runner"
+_RUNNER_NAME = "vesper-stage2-runner"
+_RUNNER_DIRECTORY = "target/stage2-runner"
+# The Cargo build of crates/vesper-stage2-runner, the host where the Vesper one
+# does not build (macOS and Windows).
+_CARGO_RUNNER = "target/release/vesper-stage2-runner"
+_RUNNER_LIBRARIES = "lib"
+_WASMTIME_LIBRARY = "libwasmtime.so"
+_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 
 def _parent(path: str) -> str:
     return path.rpartition("/")[0] or ("/" if path.startswith("/") else ".")
@@ -154,6 +168,9 @@ def _stage2(ctx: TaskContext) -> int:
         if not command(ctx, "cmp", ["-s", "--", original, stage3], cwd).status().success:
             ctx.std.process.exit(1, "stage2 fixed-point mismatch: %s differs from %s" % (original, stage3))
         ctx.std.io.stdout.write("== Stage 2 fixed-point verified under %s: stage2 == stage3 (%d bytes)\n" % (version, ctx.std.fs.metadata(stage3).size))
+    elif mode == "build-runner" and len(values) <= 2:
+        directory = root_path(cwd, values[0]) if values else root + "/" + _RUNNER_DIRECTORY
+        _build_runner(ctx, root, directory, root_path(cwd, values[1]) if len(values) == 2 else None)
     elif mode == "worker-bootstrap" and len(values) in [2, 3]:
         work = root_path(cwd, values[2]) if len(values) == 3 else root + "/target/bootstrap-stage2"
         _worker_bootstrap(ctx, root, cwd, values[0], values[1], work, "1")
@@ -236,6 +253,24 @@ _THREAD_ENV = "VESPER_STAGE2_THREADS=" + str(int(_WORKER_WIDTHS[-1]) - 1)
 _JOBS_ENV = "VESPER_STAGE2_JOBS="
 _REUSE_BUILDER = "--reuse"
 
+def _build_runner(ctx: TaskContext, root: str, directory: str, compiler: str | None):
+    """Build the threaded host and put the `libwasmtime` it links beside it."""
+    work = scratch_dir(ctx, "vesper-stage2-runner-")
+    libraries = c_api_libraries(ctx, work)
+    ctx.std.fs.create_dir_all(directory + "/" + _RUNNER_LIBRARIES)
+    ctx.std.fs.copy(libraries + "/" + _WASMTIME_LIBRARY, directory + "/" + _RUNNER_LIBRARIES + "/" + _WASMTIME_LIBRARY)
+    vesper = compiler or executable(ctx, root, VESPER)
+    runner = directory + "/" + _RUNNER_NAME
+    check(ctx, vesper, ["build", root + "/" + _RUNNER_PACKAGE, "-o", runner, "--link-search", libraries], root)
+    ctx.std.io.stdout.write(runner + "\n")
+
+def _runner_environment(ctx: TaskContext, runner: str) -> dict[str, str]:
+    libraries = _parent(runner) + "/" + _RUNNER_LIBRARIES
+    if not ctx.std.fs.exists(libraries + "/" + _WASMTIME_LIBRARY):
+        return {}
+    inherited = ctx.std.env.var(_LOADER_PATH_VARIABLE)
+    return {_LOADER_PATH_VARIABLE: libraries + (":" + inherited if inherited else "")}
+
 def _run_worker_stages(ctx: TaskContext, runner: str, root: str, cwd: str, source: str, output: str, final: str, count: str, syms: str, reuse: bool):
     directory = _parent(output)
     _prepare_output(ctx, cwd, output)
@@ -254,7 +289,7 @@ def _run_worker_stages(ctx: TaskContext, runner: str, root: str, cwd: str, sourc
         "--env", _JOBS_ENV + count,
         "--next-stage" if reuse else "--rebuild", output, "/out/" + final.rpartition("/")[2],
         "--report", source, _STAGE2_PACKAGE, "/out/" + output.rpartition("/")[2], "main",
-    ], cwd).status()
+    ], cwd, _runner_environment(ctx, runner)).status()
     _check_output(ctx, output)
     if not reuse and not _same(ctx, cwd, source, output):
         ctx.std.process.exit(1, "worker bootstrap fixed-point mismatch between builder and stage 2 in " + directory)
@@ -268,7 +303,9 @@ def _worker_bootstrap(ctx: TaskContext, root: str, cwd: str, seed: str, count: s
     if count not in _WORKER_WIDTHS and count != _ALL_WIDTHS:
         ctx.std.process.exit(2, "worker-bootstrap expects SEED|--reuse {1|2|4|all} [WORK]")
     reuse = seed == _REUSE_BUILDER
-    runner = ctx.std.env.var("VESPER_STAGE2_RUNNER") or root + "/target/release/vesper-stage2-runner"
+    built = root + "/" + _RUNNER_DIRECTORY + "/" + _RUNNER_NAME
+    fallback = built if _executable(ctx, built) else root + "/" + _CARGO_RUNNER
+    runner = ctx.std.env.var("VESPER_STAGE2_RUNNER") or fallback
     runner = root_path(cwd, runner)
     wide = _wide_options(ctx)
     stage_a = work + "/stage2_a.wasm"

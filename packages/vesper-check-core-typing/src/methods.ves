@@ -49,7 +49,7 @@ use self::exprs::{
     trait_call_index,
     trait_method,
 };
-use self::floats::{float_to_integer, integer_after};
+use self::floats::{float_to_integer, integer_after, integer_kind, is_wide};
 use self::intrinsics::paths_overlap;
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::opfacts::{array_element, mark_narrow, mark_partial, place_root};
@@ -97,7 +97,7 @@ const OP_PUSH_CHAR: u8 = 7;
 const OP_CLEAR: u8 = 8;
 const OP_RESERVE: u8 = 9;
 
-// The sequence operations (`seq::SeqOp`); the atomic ones are checked elsewhere.
+// The sequence operations (`seq::SeqOp`).
 const SEQ_LEN: u8 = 20;
 const SEQ_PUSH: u8 = 21;
 const SEQ_POP: u8 = 22;
@@ -131,13 +131,25 @@ const SEQ_FIND_NOT_IN: u8 = 46;
 const SEQ_EQ_IGNORE_ASCII_CASE: u8 = 47;
 const SEQ_MAKE_ASCII_LOWERCASE: u8 = 48;
 const SEQ_WIDE: u8 = 49;
-const SEQ_ATOMIC: u8 = 50;
+// `try_atomic_load` of an element.
+const SEQ_ATOMIC_LOAD: u8 = 50;
+// `try_atomic_load_u32` and `_u64`.
 const SEQ_BYTE_LOAD: u8 = 51;
 const SEQ_SWAP: u8 = 52;
+// `try_atomic_store` and its `_u32` and `_u64` forms.
+const SEQ_ATOMIC_STORE: u8 = 53;
+// The value operand of an atomic store, between its index and its order.
+const ATOMIC_STORE_VALUE: u64 = 1;
+const ATOMIC_LOAD_ARGS: u32 = 2;
+const ATOMIC_STORE_ARGS: u32 = 3;
 // `xs.swap(i, j)` takes two indices.
 const SWAP_INDEX_ARGS: u64 = 2;
 const LOAD_U32: Str = "try_atomic_load_u32";
 const LOAD_U64: Str = "try_atomic_load_u64";
+const ATOMIC_LOAD: Str = "try_atomic_load";
+const ATOMIC_STORE: Str = "try_atomic_store";
+const STORE_U32: Str = "try_atomic_store_u32";
+const STORE_U64: Str = "try_atomic_store_u64";
 const LOAD_RELAXED: Str = "MemoryOrder::Relaxed";
 const LOAD_ACQUIRE: Str = "MemoryOrder::Acquire";
 const LOAD_SEQCST: Str = "MemoryOrder::SeqCst";
@@ -928,12 +940,20 @@ fn shared_op(in ck: Ck, method: u32) -> SeqOp {
             WIDE_U64
         };
         SeqOp { code: SEQ_BYTE_LOAD, total: true, bytes, write: false }
-    } else if is_method(in ck, method, "try_atomic_load")
-        || is_method(in ck, method, "try_atomic_store")
-        || is_method(in ck, method, "try_atomic_store_u32")
-        || is_method(in ck, method, "try_atomic_store_u64")
+    } else if is_method(in ck, method, ATOMIC_LOAD) {
+        seq_op(SEQ_ATOMIC_LOAD, false)
+    } else if is_method(in ck, method, ATOMIC_STORE)
+        || is_method(in ck, method, STORE_U32)
+        || is_method(in ck, method, STORE_U64)
     {
-        seq_op(SEQ_ATOMIC, false)
+        let bytes = if is_method(in ck, method, STORE_U32) {
+            WIDE_U32
+        } else if is_method(in ck, method, STORE_U64) {
+            WIDE_U64
+        } else {
+            0
+        };
+        SeqOp { code: SEQ_ATOMIC_STORE, total: true, bytes, write: true }
     } else {
         wide_op(in ck, method)
     }
@@ -1083,7 +1103,11 @@ fn seq_fallible(op: SeqOp) -> bool {
 
 fn seq_arity(op: SeqOp) -> u32 {
     let c = op.code;
-    if c == SEQ_LEN || c == SEQ_POP || c == SEQ_LAST || c == SEQ_CLEAR || c == SEQ_SUM_BE16 {
+    if c == SEQ_ATOMIC_LOAD {
+        ATOMIC_LOAD_ARGS
+    } else if c == SEQ_ATOMIC_STORE {
+        ATOMIC_STORE_ARGS
+    } else if c == SEQ_LEN || c == SEQ_POP || c == SEQ_LAST || c == SEQ_CLEAR || c == SEQ_SUM_BE16 {
         0
     } else if c == SEQ_PUSH
         || c == SEQ_GET
@@ -1130,6 +1154,7 @@ fn seq_mutates(op: SeqOp) -> bool {
         || c == SEQ_EXTEND_FROM_WITHIN
         || c == SEQ_EXTEND_REVERSED
         || (c == SEQ_WIDE && op.write)
+        || c == SEQ_ATOMIC_STORE
 }
 
 // `SeqOp::byte_scan`.
@@ -1158,7 +1183,9 @@ fn seq_index_arg(op: SeqOp, i: u64) -> bool {
         || c == SEQ_COPY_FROM
         || c == SEQ_RESIZE
         || c == SEQ_WIDE
-        || c == SEQ_BYTE_LOAD;
+        || c == SEQ_BYTE_LOAD
+        || c == SEQ_ATOMIC_LOAD
+        || c == SEQ_ATOMIC_STORE;
     (first && i == 0)
         || (c == SEQ_SWAP && i < SWAP_INDEX_ARGS)
         || (c == SEQ_COPY_WITHIN && i < 3)
@@ -1456,7 +1483,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     let get_mut = is_checked_index_mut(in ck, callee.y)
         || is_method(in ck, callee.y, "try_get_mut");
-    if op.code == OP_NONE || op.code == SEQ_ATOMIC || (get_mut && !viewed) {
+    if op.code == OP_NONE || (get_mut && !viewed) {
         ck.skip = true;
         return typed_as(hole);
     }
@@ -1496,12 +1523,29 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let misuse = elem_known
         && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear && !generic_element));
-    if elem_known && (c == SEQ_WIDE || c == SEQ_BYTE_LOAD || byte_scan(op)) {
+    let byte_store = c == SEQ_ATOMIC_STORE && op.bytes != 0;
+    if elem_known && (c == SEQ_WIDE || c == SEQ_BYTE_LOAD || byte_store || byte_scan(op)) {
         let defaulted = default_type(inout ck.ctx.types, elem_ty);
         if !is_named(in ck, defaulted, known.u8_) {
             fail(
                 inout ck,
                 "E1525 '$n' reads and writes bytes, so it needs a ChunkSeq[u8] or Slice[u8], found element type '$t'",
+                w(callee.y),
+                w(elem_ty),
+                0,
+                ex.start,
+                ex.end,
+            );
+        }
+    }
+    let element_atomic = (c == SEQ_ATOMIC_LOAD || c == SEQ_ATOMIC_STORE) && op.bytes == 0;
+    if elem_known && element_atomic {
+        let defaulted = default_type(inout ck.ctx.types, elem_ty);
+        let kind = integer_kind(in ck, defaulted);
+        if kind == NONE32 || is_wide(in ck, kind) {
+            fail(
+                inout ck,
+                "E1525 '$n' requires a single-word integer element type, found '$t'",
                 w(callee.y),
                 w(elem_ty),
                 0,
@@ -1603,44 +1647,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 named(inout ck, known.bool_)
             };
             arg_of_type(inout ck, arg.expr, want);
-        } else if c == SEQ_BYTE_LOAD && i == 1 {
+        } else if (c == SEQ_BYTE_LOAD || c == SEQ_ATOMIC_LOAD) && i == 1 {
+            memory_order(inout ck, arg, callee.y, false);
+        } else if c == SEQ_ATOMIC_STORE && i == w(arity) -% 1 {
+            memory_order(inout ck, arg, callee.y, true);
+        } else if byte_store && i == ATOMIC_STORE_VALUE {
             by_value(inout ck, arg);
-            let order = ck.ex(arg.expr);
-            if order.kind != E_NAME
-                || !(is_method(in ck, order.x, LOAD_RELAXED)
-                    || is_method(in ck, order.x, LOAD_ACQUIRE)
-                    || is_method(in ck, order.x, LOAD_SEQCST))
-            {
-                if order.kind == E_NAME
-                    && (is_method(in ck, order.x, ORDER_RELEASE)
-                        || is_method(in ck, order.x, ORDER_ACQREL))
-                {
-                    fail(
-                        inout ck,
-                        "E0820 '$n' cannot use '$n'",
-                        w(callee.y),
-                        w(order.x),
-                        0,
-                        order.start,
-                        order.end,
-                    );
-                } else {
-                    fail(
-                        inout ck,
-                        "E0820 the memory order of '$n' must be a literal 'MemoryOrder'",
-                        w(callee.y),
-                        0,
-                        0,
-                        order.start,
-                        order.end,
-                    );
-                    help(
-                        inout ck,
-                        "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
-                    );
-                }
-            }
-            expr(inout ck, arg.expr);
+            let int_ty = wide_type(inout ck, op);
+            arg_of_type(inout ck, arg.expr, int_ty);
         } else if c == SEQ_WIDE && i == 1 {
             by_value(inout ck, arg);
             let int_ty = wide_type(inout ck, op);
@@ -1692,12 +1706,59 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     } else if (c == SEQ_WIDE && !op.write) || c == SEQ_BYTE_LOAD {
         let int_ty = wide_type(inout ck, op);
         option_of(inout ck, int_ty)
+    } else if c == SEQ_ATOMIC_LOAD {
+        option_of(inout ck, elem_ty)
+    } else if c == SEQ_ATOMIC_STORE {
+        named(inout ck, known.bool_)
     } else if c == SEQ_WIDE && op.total {
         named(inout ck, known.bool_)
     } else {
         ck.ctx.types.unit
     };
     typed_as(result)
+}
+
+// The order argument of an atomic `method`: a literal `MemoryOrder` that a
+// load (`store` false) or a store may use (manuscript section 14.4).
+fn memory_order(inout ck: Ck, arg: Arg, method: u32, store: bool) {
+    by_value(inout ck, arg);
+    let order = ck.ex(arg.expr);
+    let refused = if store { LOAD_ACQUIRE } else { ORDER_RELEASE };
+    let allowed = if store { ORDER_RELEASE } else { LOAD_ACQUIRE };
+    if order.kind != E_NAME
+        || !(is_method(in ck, order.x, LOAD_RELAXED)
+            || is_method(in ck, order.x, allowed)
+            || is_method(in ck, order.x, LOAD_SEQCST))
+    {
+        if order.kind == E_NAME
+            && (is_method(in ck, order.x, refused) || is_method(in ck, order.x, ORDER_ACQREL))
+        {
+            fail(
+                inout ck,
+                "E0820 '$n' cannot use '$n'",
+                w(method),
+                w(order.x),
+                0,
+                order.start,
+                order.end,
+            );
+        } else {
+            fail(
+                inout ck,
+                "E0820 the memory order of '$n' must be a literal 'MemoryOrder'",
+                w(method),
+                0,
+                0,
+                order.start,
+                order.end,
+            );
+            help(
+                inout ck,
+                "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
+            );
+        }
+    }
+    expr(inout ck, arg.expr);
 }
 
 // `Wide::int_type`.

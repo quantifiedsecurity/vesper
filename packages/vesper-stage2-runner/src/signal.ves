@@ -1,0 +1,137 @@
+// The trap protocol's side of the world memory: the words of the control page
+// that the host stores, and the wake-up of the threads parked on them. C has
+// no atomic notify, so a small module imports the world memory and does both.
+use self::record::{RUN_ENGINE, RUN_LINKER, RUN_THREADED, RUN_WAKER, RUN_WIDE, field};
+use @vesper/wasmtime::{
+    allocate,
+    call_function,
+    compile_module,
+    function_of,
+    instantiate_module,
+    new_values,
+    release,
+    set_i32,
+    set_i64,
+    wat_to_wasm,
+};
+
+// The words of the control page, at the bottom of the world memory.
+const CTL_EPOCH: u32 = 64;
+const CTL_ACTIVE_WORKERS: u32 = 128;
+const CTL_TRAP_FLAG: u32 = 192;
+const CTL_SHUTDOWN: u32 = 200;
+const CTL_POOL_STOP: u32 = 408;
+// The world memory is imported under this name.
+const EXTERN_BYTES: u64 = 32;
+const VALUE_BYTES: u64 = 32;
+// Far enough ahead that the waker never reaches it.
+const NEVER: u64 = 4611686018427387904;
+
+const WAKER_TEXT: Str = "(module (import \"env\" \"mem_world\" (memory 0 65536 shared)) (func (export \"store\") (param i32 i32) local.get 0 local.get 1 i32.atomic.store) (func (export \"add\") (param i32 i32) local.get 0 local.get 1 i32.atomic.rmw.add drop) (func (export \"notify\") (param i32) local.get 0 i32.const -1 memory.atomic.notify drop))";
+const WAKER_TEXT_64: Str = "(module (import \"env\" \"mem_world\" (memory i64 0 281474976710656 shared)) (func (export \"store\") (param i64 i32) local.get 0 local.get 1 i32.atomic.store) (func (export \"add\") (param i64 i32) local.get 0 local.get 1 i32.atomic.rmw.add drop) (func (export \"notify\") (param i64) local.get 0 i32.const -1 memory.atomic.notify drop))";
+
+const STORE_EXPORT: Str = "store";
+const ADD_EXPORT: Str = "add";
+const NOTIFY_EXPORT: Str = "notify";
+
+// What the host has to tell the guest.
+pub enum Signal {
+    // A thread trapped.
+    Trapped,
+    // Thread 0 returned: parked workers must return.
+    Shutdown,
+    // Only wake parked threads.
+    Wake,
+}
+
+// The waker's module for a run whose world memory has this index width, 0
+// when Wasmtime refuses it.
+pub fn compile_waker(engine: u64, wide: bool) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let text = if wide { WAKER_TEXT_64 } else { WAKER_TEXT };
+    match wat_to_wasm(in text.as_bytes()) {
+        Result::Ok(binary) => {
+            let bytes = binary.as_slice();
+            match compile_module(engine, in bytes) {
+                Result::Ok(module) => module,
+                Result::Err(_) => 0,
+            }
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+struct Waker {
+    store: u64,
+    context: u64,
+    instance: u64,
+    wide: bool,
+}
+
+fn invoke(in waker: Waker, name: Str, address: u32, value: u32, nargs: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = allocate(1, EXTERN_BYTES);
+    if Wasmtime::wasmtime_instance_export_get(
+        waker.context,
+        waker.instance,
+        in name.as_bytes(),
+        item,
+    )
+        != 0
+    {
+        let args = new_values(nargs);
+        if waker.wide {
+            set_i64(args, widen_u64(address));
+        } else {
+            set_i32(args, address);
+        }
+        if nargs > 1 {
+            set_i32(args +% VALUE_BYTES, value);
+        }
+        let _ = call_function(waker.context, function_of(item), args, nargs, 0, 0);
+        release(args);
+    }
+    release(item);
+}
+
+fn send(run: u64, in signal: Signal, in waker: Waker) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match signal {
+        Signal::Trapped => {
+            invoke(in waker, STORE_EXPORT, CTL_TRAP_FLAG, 1, 2);
+        },
+        Signal::Shutdown => {
+            invoke(in waker, STORE_EXPORT, CTL_SHUTDOWN, 1, 2);
+            // What the backend's `vesper_pool_stop` does, for a run whose
+            // thread 0 trapped before it could call it: the pool's workers
+            // wait on the epoch word and leave only when it changes with the
+            // stop word set.
+            invoke(in waker, STORE_EXPORT, CTL_POOL_STOP, 1, 2);
+            invoke(in waker, ADD_EXPORT, CTL_EPOCH, 1, 2);
+        },
+        Signal::Wake => {},
+    }
+    invoke(in waker, NOTIFY_EXPORT, CTL_ACTIVE_WORKERS, 0, 1);
+    invoke(in waker, NOTIFY_EXPORT, CTL_EPOCH, 0, 1);
+}
+
+// Sends `signal` to the threads of a run that has a world memory. Any thread
+// may call it: each call has its own store.
+pub fn signal_guest(run: u64, in signal: Signal) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let module = field(run, RUN_WAKER);
+    if module == 0 {
+        return;
+    }
+    let store = Wasmtime::wasmtime_store_new(field(run, RUN_ENGINE), 0, 0);
+    if store == 0 {
+        return;
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    if field(run, RUN_THREADED) != 0 {
+        Wasmtime::wasmtime_context_set_epoch_deadline(context, NEVER);
+    }
+    if let Result::Ok(instance) = instantiate_module(field(run, RUN_LINKER), context, module) {
+        let waker = Waker { store, context, instance, wide: field(run, RUN_WIDE) != 0 };
+        send(run, in signal, in waker);
+        release(instance);
+    }
+    Wasmtime::wasmtime_store_delete(store);
+}

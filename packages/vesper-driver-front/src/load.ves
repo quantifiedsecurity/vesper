@@ -79,6 +79,12 @@ use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
 use @vesper/vsys::{declares_assembly, error_message, parse_library};
 use @vesper/vsys::lexer::{VsysError, default_limits};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_dump::describe_refusal;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_parse::declares_sys_module;
+use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession};
@@ -125,6 +131,7 @@ use @vesper/loom-calculus::loader::{
     ERROR_SUBJECT_START,
     ERROR_WORDS,
     LoadedManifest,
+    MODULE_WORDS,
     parse_manifest,
     version_matches,
 };
@@ -513,7 +520,7 @@ fn path_error(
     in written: Slice[u8],
     in why: Str,
 ) {
-    refused_file(inout l, in shown, field, in written, in why.as_bytes());
+    refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_bytes());
 }
 
 // The manifest error `<field> '<written>': <why>` of a package file the
@@ -521,12 +528,12 @@ fn path_error(
 fn refused_file(
     inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
     in shown: Slice[u8],
-    field: Str,
+    in field: Slice[u8],
     in written: Slice[u8],
     in why: Slice[u8],
 ) {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in field.as_bytes());
+    message.extend(in field);
     message.extend(in " '".as_bytes());
     message.extend(in written);
     message.extend(in "': ".as_bytes());
@@ -598,7 +605,7 @@ fn library_text(
         put_line(inout why, lowered.line);
         why.extend(in ": ".as_bytes());
         why.extend(in lowered.message.as_slice());
-        refused_file(inout l, in shown, field, in written, in why.as_slice());
+        refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
     }
     text = lowered.text;
@@ -1317,7 +1324,7 @@ fn library_error(
     if why.is_empty() {
         return ();
     }
-    refused_file(inout l, in shown, field, in file, in why.as_slice());
+    refused_file(inout l, in shown, in field.as_bytes(), in file, in why.as_slice());
 }
 
 // The `.vsys` library names (`vsys_names`), over @vesper/vsys:
@@ -1358,6 +1365,210 @@ fn vsys_names(inout l: Ld, t: u64, in text: Slice[u8], pkg: u64, names: bool) ->
         VSYS_STATIC
     } else {
         VSYS_DYNAMIC
+    }
+}
+
+// ---------------------------------------------------------- `[vsys]`
+
+// The module path segment every `[vsys.<name>]` mounts under.
+const SYS_SEGMENT: Str = "sys";
+const MODULE_FIELD_PREFIX: Str = "vsys.";
+const VISIBILITY_PRIVATE: Str = "private";
+const VISIBILITY_PUBLIC: Str = "pub";
+const ISOLATION_DIRECT: Str = "direct";
+const ISOLATION_OPPORTUNISTIC: Str = "mpk_opportunistic";
+const ISOLATION_REQUIRED: Str = "mpk_required";
+const MODULE_NAME_INVALID: Str = "a module name is a lower-case identifier";
+const BAD_VISIBILITY: Str = "visibility is \"private\" or \"pub\"";
+const BAD_ISOLATION: Str = "isolation is \"direct\", \"mpk_opportunistic\" or \"mpk_required\"";
+const NOT_SYS_MODULE: Str = "expected a file that opens with `sys module`";
+const MODULE_TAKEN: Str = "a source file already declares this module";
+const NO_MODULE_TARGET: Str = "`sys module` files are not read for this target";
+// The words of `LoadedManifest.modules` that hold each range's start.
+const WORD_NAME: u64 = 0;
+const WORD_PATH: u64 = 2;
+const WORD_VISIBILITY: u64 = 4;
+const WORD_ISOLATION: u64 = 6;
+const WASI_TRIPLE: Str = "wasm32-wasip2";
+
+// The range of `m.pool` that words `at` and `at + 1` of `m.modules` name.
+fn module_text(in m: LoadedManifest, at: u64) -> ChunkSeq[u8] {
+    let start = word_at(in m.modules.as_slice(), at);
+    let end = word_at(in m.modules.as_slice(), inc(at));
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in m.pool.as_slice()[start..end]);
+    text
+}
+
+// Whether a module from `first` on has the path `sys::name`.
+fn declares_module(in l: Ld, first: u64, in name: Slice[u8]) -> bool {
+    for r in first..l.mods.len() / MODULE {
+        let at = r *% MODULE;
+        if w(in l.mods.as_slice(), at +% MOD_SEGS) != 2 {
+            continue;
+        }
+        let seg = w(in l.mods.as_slice(), at +% MOD_FIRST_SEG) *% RANGE;
+        let head = tx(in l, w(in l.segs.as_slice(), seg), w(in l.segs.as_slice(), inc(seg)));
+        let last = seg +% RANGE;
+        let tail = tx(in l, w(in l.segs.as_slice(), last), w(in l.segs.as_slice(), inc(last)));
+        if eq(in head.as_slice(), in SYS_SEGMENT.as_bytes()) && eq(in tail.as_slice(), in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The module `sys::name` of package `index`, with source `text`, shown as the
+// `.vsys` file it was read from.
+fn add_sys_module(
+    inout l.{files, mods, segs, t}: Ld,
+    index: u64,
+    in name: Slice[u8],
+    in shown_file: Slice[u8],
+    in text: Slice[u8],
+) {
+    let first_seg = l.segs.len() / RANGE;
+    let (ss, se) = keep(inout l, in SYS_SEGMENT.as_bytes());
+    l.segs.push(ss);
+    l.segs.push(se);
+    let (ns, ne) = keep(inout l, in name);
+    l.segs.push(ns);
+    l.segs.push(ne);
+    let (ds, de) = keep(inout l, in shown_file);
+    let (ts, te) = keep(inout l, in text);
+    let nf = l.files.len() / FILE;
+    let base = if nf == 0 {
+        0
+    } else {
+        let last = (nf -% 1) *% FILE;
+        let lb = w(in l.files.as_slice(), last +% FILE_BASE);
+        let lts = w(in l.files.as_slice(), last +% FILE_TEXT);
+        let lte = w(in l.files.as_slice(), last +% FILE_TEXT_END);
+        ((lb +% (lte -% lts)) +% 1)
+    };
+    l.files.push(ds);
+    l.files.push(de);
+    l.files.push(ts);
+    l.files.push(te);
+    l.files.push(base);
+    l.mods.push(index);
+    l.mods.push(nf);
+    l.mods.push(first_seg);
+    l.mods.push(2);
+}
+
+// The declarations of a `sys module` source, or the text of its refusal.
+enum SysSource {
+    SysDeclarations(ChunkSeq[u8]),
+    SysRefused(ChunkSeq[u8]),
+}
+
+fn sys_declarations(in text: Slice[u8], target: SysTarget) -> SysSource {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in text, target);
+        SysSource::SysDeclarations(declarations_source(in ir))
+    } with {
+        return v => v,
+        raise(error, _) => SysSource::SysRefused(describe_refusal(in text, error)),
+    }
+}
+
+// Reads each `[vsys.<name>]` of package `index` for the selected target and
+// mounts its declarations as `sys::<name>`.
+fn mount_sys_modules(
+    inout l: Ld,
+    in m: LoadedManifest,
+    index: u64,
+    first_module: u64,
+    in dir: Slice[u8],
+    in shown: Slice[u8],
+    in nshown: Slice[u8],
+) eff [Ffi[StdFs]] {
+    for k in 0..m.modules.len() / MODULE_WORDS {
+        let at = k *% MODULE_WORDS;
+        let name = module_text(in m, at +% WORD_NAME);
+        let path = module_text(in m, at +% WORD_PATH);
+        let visibility = module_text(in m, at +% WORD_VISIBILITY);
+        let isolation = module_text(in m, at +% WORD_ISOLATION);
+        let mut field: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        field.extend(in MODULE_FIELD_PREFIX.as_bytes());
+        field.extend(in name.as_slice());
+        let ps = path.as_slice();
+        let why = if !is_module_segment(in name.as_slice()) {
+            Option::Some(MODULE_NAME_INVALID)
+        } else if !visibility.is_empty()
+            && !eq(in visibility.as_slice(), in VISIBILITY_PRIVATE.as_bytes())
+            && !eq(in visibility.as_slice(), in VISIBILITY_PUBLIC.as_bytes())
+        {
+            Option::Some(BAD_VISIBILITY)
+        } else if !isolation.is_empty()
+            && !eq(in isolation.as_slice(), in ISOLATION_DIRECT.as_bytes())
+            && !eq(in isolation.as_slice(), in ISOLATION_OPPORTUNISTIC.as_bytes())
+            && !eq(in isolation.as_slice(), in ISOLATION_REQUIRED.as_bytes())
+        {
+            Option::Some(BAD_ISOLATION)
+        } else if !ends_with(in ps, in ".vsys".as_bytes()) {
+            Option::Some(NOT_VSYS)
+        } else if !plain_relative(in ps, l.windows) {
+            Option::Some(NOT_RELATIVE)
+        } else if declares_module(in l, first_module, in name.as_slice()) {
+            Option::Some(MODULE_TAKEN)
+        } else {
+            Option::None
+        };
+        if let Option::Some(message) = why {
+            refused_file(inout l, in shown, in field.as_slice(), in ps, in message.as_bytes());
+            continue;
+        }
+        let file = join(in dir, in ps, l.windows);
+        if !is_file_path(in file.as_slice()) {
+            refused_file(inout l, in shown, in field.as_slice(), in ps, in NO_FILE.as_bytes());
+            continue;
+        }
+        let text = read_text(inout l, in file.as_slice());
+        if l.failed {
+            return;
+        }
+        if !declares_sys_module(in text.as_slice()) {
+            let message = NOT_SYS_MODULE.as_bytes();
+            refused_file(inout l, in shown, in field.as_slice(), in ps, in message);
+            continue;
+        }
+        if l.host == no_target() {
+            continue;
+        }
+        let triple = if l.wasi {
+            WASI_TRIPLE
+        } else {
+            target_triple(l.host)
+        };
+        let target = match sys_target(triple) {
+            Option::Some(t) => t,
+            Option::None => {
+                let message = NO_MODULE_TARGET.as_bytes();
+                refused_file(inout l, in shown, in field.as_slice(), in ps, in message);
+                continue;
+            },
+        };
+        match sys_declarations(in text.as_slice(), target) {
+            SysSource::SysDeclarations(source) => {
+                let mut file_shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                file_shown.extend(in nshown);
+                push_path(inout file_shown, in ps, l.windows);
+                let shown_file = display(in file_shown.as_slice());
+                add_sys_module(
+                    inout l,
+                    index,
+                    in name.as_slice(),
+                    in shown_file.as_slice(),
+                    in source.as_slice(),
+                );
+            },
+            SysSource::SysRefused(refusal) => {
+                let why = refusal.as_slice();
+                refused_file(inout l, in shown, in field.as_slice(), in ps, in why);
+            },
+        }
     }
 }
 
@@ -2229,6 +2440,10 @@ fn package_with_buffers(
         message.extend(in "a package has one root module, found ".as_bytes());
         message.extend(in root_names.as_slice());
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+    }
+    mount_sys_modules(inout l, in lm, index, first_module, in dir, in shown, in nshown.as_slice());
+    if l.failed {
+        return 0;
     }
     let end_module = l.mods.len() / MODULE;
     let (ns, ne2) = keep(inout l, in name);

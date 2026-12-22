@@ -21,7 +21,7 @@ symlinks out of that preopen. The harness and vesper_port.bzl run the result
 
 With `threads` set the rule builds a threaded core module instead: Stage 2
 writes the module with a shared memory import and the worker pool
-(`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it.
+(`VESPER_STAGE2_THREADS`), and packages/vesper-stage2-runner runs it.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
@@ -288,7 +288,7 @@ stage2_port_builder = rule(
         "threads": attr.int(
             default = 0,
             doc = "Worker threads beside the main one: builds a threaded core module " +
-                  "(VESPER_STAGE2_THREADS) for crates/vesper-stage2-runner instead of a " +
+                  "(VESPER_STAGE2_THREADS) for packages/vesper-stage2-runner instead of a " +
                   "component, so `out` is that " +
                   "module and `precompiled` is unused. A heap above 65536 pages is a shared 64-bit one, with a " +
                   "32-bit window per thread for the canonical ABI (#6991). 0 builds the component.",

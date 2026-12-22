@@ -1,0 +1,187 @@
+// Runs `vsys verify-headers` of the compiler named by $VESPER on the fixtures
+// of tests/fixtures/vsys_verify and compares each run's success and a part of
+// its output with the case's.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 4194304;
+const FIXTURE_DIRECTORY: Str = "/tests/fixtures/vsys_verify/";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether `text` holds `part`.
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% part.len() +% 1) {
+        let mut at: u64 = 0;
+        while at < part.len()
+            && text.try_get(start +% at).unwrap_or(0) == part.try_get(at).unwrap_or(1)
+        {
+            at = at +% 1;
+        }
+        if at == part.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_word(inout spec.{process}: CommandSpec, in word: Str) -> bool {
+    word == "" || add_arg(inout spec, in word) == Result::Ok(())
+}
+
+// One run of `vsys verify-headers` from the fixture `directory`: the package
+// argument, up to two further words, whether it succeeds, and a part of what
+// it prints.
+copy struct Case {
+    directory: Str,
+    package: Str,
+    option: Str,
+    value: Str,
+    succeeds: bool,
+    part: Str,
+}
+
+fn matches(in compiler: Str, in repo: Str, case: Case) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut directory = String::new();
+    directory.push_str(in repo);
+    directory.push_str(in FIXTURE_DIRECTORY);
+    directory.push_str(in case.directory);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = match var(in PATH_VARIABLE) {
+        Option::Some(value) =>
+            set_env(inout spec, in PATH_VARIABLE, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    };
+    good = good && add_word(inout spec, in "vsys");
+    good = good && add_word(inout spec, in "verify-headers");
+    good = good && add_word(inout spec, in case.package);
+    good = good && add_word(inout spec, in "--cc");
+    good = good && add_word(inout spec, in "cc");
+    good = good && add_word(inout spec, in case.option);
+    good = good && add_word(inout spec, in case.value);
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let succeeded = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    succeeded == case.succeeds
+        && (holds(in output.stdout_bytes.as_slice(), in case.part.as_bytes())
+            || holds(in output.stderr_bytes.as_slice(), in case.part.as_bytes()))
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let cases: [Case; 6] = [
+        // The C compiler accepts every check.
+        Case {
+            directory: "agrees",
+            package: ".",
+            option: "",
+            value: "",
+            succeeds: true,
+            part: "sys::os on ",
+        },
+        Case {
+            directory: "agrees",
+            package: ".",
+            option: "--print",
+            value: "",
+            succeeds: true,
+            part: "_Static_assert(_Generic(&getpid, int (*)(void): 1, default: 0)",
+        },
+        // A wrong constant fails, and the compiler says which.
+        Case {
+            directory: "disagrees",
+            package: ".",
+            option: "",
+            value: "",
+            succeeds: false,
+            part: "O_CLOEXEC value",
+        },
+        // A package is found by name among the current one's dependencies.
+        Case {
+            directory: "named",
+            package: "@vesper-test/vsys-verify-agrees",
+            option: "",
+            value: "",
+            succeeds: true,
+            part: "sys::os on ",
+        },
+        Case {
+            directory: "named",
+            package: ".",
+            option: "",
+            value: "",
+            succeeds: false,
+            part: "no `[vsys.<name>]` table names `headers`",
+        },
+        Case {
+            directory: "agrees",
+            package: ".",
+            option: "--target",
+            value: "vax-dec-vms",
+            succeeds: false,
+            part: "unknown target",
+        },
+    ];
+    let mut failures: u64 = 0;
+    for case in cases {
+        if !matches(in compiler.as_str(), in repo.as_str(), case) {
+            failures = failures +% 1;
+            say(in "differs: ");
+            say(in case.directory);
+            say(in " ");
+            say(in case.part);
+            say(in "\n");
+        }
+    }
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

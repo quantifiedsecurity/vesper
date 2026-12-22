@@ -5,9 +5,10 @@
 //! call: `in` when it only reads the name, `inout` when its body writes it
 //! (an assignment, an `inout` argument or an `inout` receiver). The checker
 //! accepts such a closure over a `let mut` local or an `inout` parameter and
-//! the evaluator writes through to the caller's place. The Wasm backend
-//! passes each written capture as a cell that the call writes back; native
-//! builds decline these closures until their backend carries captured places.
+//! the evaluator writes through to the caller's place, and native builds
+//! capture that place. The Wasm backend passes each written capture as a cell
+//! that the call writes back, so it declines a written capture in a program
+//! with a handler.
 
 mod support;
 use std::{
@@ -428,11 +429,11 @@ fn main() -> u64 {
     );
 }
 
-/// A writer shares the caller's cells by number, which a resumed
-/// continuation moves: a program with a handler is not certified for one.
+/// A handled abort keeps the writes of the closures called before it.
 #[test]
-fn writer_in_a_program_with_handlers_is_not_certified() {
-    let source = r#"copy struct Refusal { code: i64 }
+fn writer_in_a_program_with_a_fail_handler() {
+    runs(
+        r#"copy struct Refusal { code: i64 }
 fn refuse(code: i64) -> i64 eff [Fail[Refusal]] {
     if code > 5 { Fail::raise(Refusal { code }); }
     code
@@ -443,15 +444,175 @@ fn main() -> i64 {
     apply(|x: u64| { t = x; x });
     handle Fail[Refusal] in { refuse(30) } with { return result => result, raise(error, _) => 41 }
 }
-"#;
-    let temp = Temp::new(source);
+"#,
+        41,
+    );
+}
+
+/// An operation the closure performs captures the frames that hold the
+/// written name, and the clause resumes them at another depth.
+#[test]
+fn writer_that_performs_an_operation() {
+    runs(
+        r#"effect Ask { fn ask(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64 eff [Ask]) -> u64 eff [Ask] { wrapping_add(f(1), f(2)) }
+fn body() -> u64 eff [Ask] {
+    let mut t = 0;
+    let r = apply(|x: u64| { t = wrapping_add(t, Ask::ask(x)); x });
+    wrapping_add(wrapping_mul(t, 10), r)
+}
+fn main() -> u64 {
+    handle Ask in { body() } with {
+        return result => result,
+        ask(x, resume) => { let held = 100; let answer = resume(wrapping_add(x, held)); answer },
+    }
+}
+"#,
+        2033,
+    );
+}
+
+/// A writer lent across an operation of the callee still writes the name.
+#[test]
+fn writer_called_before_and_after_a_resume() {
+    runs(
+        r#"effect Ask { fn ask(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+    let a = f(1);
+    let b = Ask::ask(0);
+    wrapping_add(wrapping_add(a, b), f(2))
+}
+fn body() -> u64 eff [Ask] {
+    let mut t = 0;
+    let r = apply(|x: u64| { t = wrapping_add(t, x); t });
+    wrapping_add(wrapping_mul(t, 100), r)
+}
+fn main() -> u64 {
+    handle Ask in { body() } with {
+        return result => result,
+        ask(x, resume) => { let held = 7; let answer = resume(wrapping_add(x, held)); answer },
+    }
+}
+"#,
+        311,
+    );
+}
+
+/// A clause performs to an outer handler before it resumes.
+#[test]
+fn writer_across_nested_handlers() {
+    runs(
+        r#"effect Inner { fn inner(x: u64) -> u64; }
+effect Outer { fn outer(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64) -> u64 eff [Inner] {
+    let a = f(1);
+    let b = Inner::inner(0);
+    wrapping_add(wrapping_add(a, b), f(2))
+}
+fn body() -> u64 eff [Inner] {
+    let mut t = 0;
+    let r = apply(|x: u64| { t = wrapping_add(t, x); t });
+    wrapping_add(wrapping_mul(t, 100), r)
+}
+fn main() -> u64 {
+    handle Outer in {
+        handle Inner in { body() } with {
+            return result => result,
+            inner(x, resume) => { let held = 5; let got = Outer::outer(x); let answer = resume(wrapping_add(got, held)); answer },
+        }
+    } with {
+        return result => result,
+        outer(x, resume) => { let extra = 2; let more = 3; let answer = resume(wrapping_add(x, wrapping_add(extra, more))); answer },
+    }
+}
+"#,
+        314,
+    );
+}
+
+/// A name declared between two handlers moves with the outer resume.
+#[test]
+fn writer_of_a_name_between_handlers() {
+    runs(
+        r#"effect Inner { fn inner(x: u64) -> u64; }
+effect Outer { fn outer(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64) -> u64 eff [Inner] {
+    let a = f(1);
+    let b = Inner::inner(0);
+    wrapping_add(wrapping_add(a, b), f(2))
+}
+fn middle() -> u64 eff [Outer] {
+    let mut mid = 0;
+    let r = handle Inner in { apply(|x: u64| { mid = wrapping_add(mid, x); mid }) } with {
+        return result => result,
+        inner(x, resume) => { let held = 5; let got = Outer::outer(x); let answer = resume(wrapping_add(got, held)); answer },
+    };
+    wrapping_add(wrapping_mul(mid, 100), r)
+}
+fn main() -> u64 {
+    handle Outer in { middle() } with {
+        return result => result,
+        outer(x, resume) => { let extra = 2; let more = 3; let answer = resume(wrapping_add(x, wrapping_add(extra, more))); answer },
+    }
+}
+"#,
+        314,
+    );
+}
+
+/// Names declared inside and outside the handled body.
+#[test]
+fn writer_of_names_on_both_sides_of_a_handler() {
+    runs(
+        r#"effect Ask { fn ask(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+    let a = f(1);
+    let b = Ask::ask(0);
+    wrapping_add(wrapping_add(a, b), f(2))
+}
+fn main() -> u64 {
+    let mut total = 0;
+    let v = handle Ask in {
+        let mut inside = 0;
+        let r = apply(|x: u64| { inside = wrapping_add(inside, x); total = wrapping_add(total, x); x });
+        wrapping_add(r, wrapping_mul(inside, 100))
+    } with {
+        return result => result,
+        ask(x, resume) => { let held = 9; let answer = resume(wrapping_add(x, held)); answer },
+    };
+    wrapping_add(v, wrapping_mul(total, 1000))
+}
+"#,
+        3312,
+    );
+}
+
+/// While a clause runs, the frames that hold a written name are suspended:
+/// calling the writer then declines.
+#[test]
+fn writer_called_by_a_clause_is_declined() {
+    let temp = Temp::new(
+        r#"effect Run { fn run(f: fn(u64) -> u64) -> u64; }
+fn body() -> u64 eff [Run] {
+    let mut t = 0;
+    let r = Run::run(|x: u64| { t = x; x });
+    wrapping_add(r, t)
+}
+fn main() -> u64 {
+    handle Run in { body() } with {
+        return result => result,
+        run(f, resume) => { let v = f(5); resume(v) },
+    }
+}
+"#,
+    );
     let out = support::vesper()
         .arg("run")
         .arg(temp.source())
         .output()
         .unwrap();
     assert!(
-        !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "41",
+        !out.status.success(),
         "declining is the only safe answer here"
     );
 }
@@ -489,6 +650,44 @@ fn main() -> u64 {
     wrapping_add(wrapping_add(a, k), s.n)
 }
 "#,
+    );
+}
+
+/// The write would reach the caller only when the call returns, so Wasm
+/// refuses it where a handler could look first.
+#[test]
+fn wasm_declines_a_writer_in_a_program_with_handlers() {
+    let temp = Temp::new(
+        r#"effect Ask { fn ask(x: u64) -> u64; }
+fn apply(f: fn(u64) -> u64) -> u64 eff [Ask] {
+    let a = f(1);
+    let b = Ask::ask(0);
+    wrapping_add(wrapping_add(a, b), f(2))
+}
+fn main() -> u64 {
+    let mut total = 0;
+    let v = handle Ask in {
+        let mut inside = 0;
+        let r = apply(|x: u64| { inside = wrapping_add(inside, x); total = wrapping_add(total, x); x });
+        wrapping_add(r, wrapping_mul(inside, 100))
+    } with {
+        return result => result,
+        ask(x, resume) => { let held = 9; let answer = resume(wrapping_add(x, held)); answer },
+    };
+    wrapping_add(v, wrapping_mul(total, 1000))
+}
+"#,
+    );
+    let out = support::vesper()
+        .arg("build")
+        .arg(temp.source())
+        .args(["--target", "wasm32-wasip2", "-o"])
+        .arg(temp.0.join("out.wasm"))
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "Wasm built a writer beside a handler"
     );
 }
 

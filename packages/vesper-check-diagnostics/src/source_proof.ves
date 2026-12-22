@@ -162,6 +162,12 @@ const USIZE_NAME: Str = "usize";
 const ISIZE_NAME: Str = "isize";
 const U16_NAME: Str = "u16";
 const U32_NAME: Str = "u32";
+const WIDEN_U16: Str = "widen_u16";
+const WIDEN_U32: Str = "widen_u32";
+const WIDEN_U64: Str = "widen_u64";
+const WIDEN_I16: Str = "widen_i16";
+const WIDEN_I32: Str = "widen_i32";
+const WIDEN_I64: Str = "widen_i64";
 const U64_NAME: Str = "u64";
 const I8_NAME: Str = "i8";
 const I16_NAME: Str = "i16";
@@ -7198,6 +7204,73 @@ fn worker_call(
 
 // `wrapping_add`, `wrapping_sub` and `wrapping_mul` are the only builtins
 // with a symbolic model.
+// The integer type a `widen_*` builtin returns, or no type.
+fn widening_shape(in a: Ast, callee: u32) -> Shape {
+    if named(in a, callee, in WIDEN_U16) {
+        return integer(KIND_UNSIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WIDEN_U32) {
+        return integer(KIND_UNSIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WIDEN_U64) {
+        return integer(KIND_UNSIGNED, DOUBLE_BITS);
+    }
+    if named(in a, callee, in WIDEN_I16) {
+        return integer(KIND_SIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WIDEN_I32) {
+        return integer(KIND_SIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WIDEN_I64) {
+        return integer(KIND_SIGNED, DOUBLE_BITS);
+    }
+    unknown_shape()
+}
+
+// The one argument extended to `target`: a signed value by its top bit, an
+// unsigned one by zeros. A conversion that could change the value declines.
+fn widening_call(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    target: Shape,
+    depth: u64,
+) -> Val {
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, unknown_shape(), depth);
+    if p.declined
+        || value.width >= target.width
+        || (value.kind != KIND_UNSIGNED && value.kind != KIND_SIGNED)
+        || (value.kind == KIND_SIGNED && target.kind != KIND_SIGNED)
+    {
+        return unknown();
+    }
+    let narrow = match term_of(in p, value) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    bits.extend(in narrow.bits.as_slice());
+    let fill = if value.kind == KIND_SIGNED {
+        match narrow.bits.try_get(narrow.bits.len() -% 1) {
+            Option::Some(top) => top,
+            Option::None => return unknown(),
+        }
+    } else {
+        p.ctx.falsity
+    };
+    for i in value.width..target.width {
+        bits.push(fill);
+    }
+    let wide = term(target.kind, sink bits, narrow.defined);
+    intern(inout p, in wide)
+}
+
 fn builtin_call(
     in a: Ast,
     inout p: Prover,
@@ -7213,6 +7286,10 @@ fn builtin_call(
     }
     if named(in a, callee.a, in BOX_NEW) {
         return cell_new(in a, inout p, inout fr, in entry, e, BOX_LABEL, depth);
+    }
+    let target = widening_shape(in a, callee.a);
+    if typed(target) && list_len(in a, e.c) == 1 {
+        return widening_call(in a, inout p, inout fr, in entry, e, target, depth);
     }
     let op = match op_of(in a, callee.a) {
         Option::Some(v) => v,

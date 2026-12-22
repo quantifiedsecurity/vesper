@@ -64,6 +64,10 @@ use @vesper/sugar::driver::{
     public_helper,
 };
 use @vesper/vasm::{is_assembly_path, lower};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
 use self::secret_prelude::append_secret_operations;
@@ -496,6 +500,24 @@ struct Manifest {
     // `[verify] trusted`: the hex digests of the trusted axioms the
     // package's sources may state (§4.5).
     trusted: ChunkSeq[ChunkSeq[u8]],
+    // `[vsys.<name>]`: the `sys module` files the package mounts.
+    modules: ChunkSeq[SysModuleSpec],
+}
+
+// One `[vsys.<name>]` of a manifest: the module `sys::<name>` and its `.vsys`
+// path.
+struct SysModuleSpec {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+// A module `mount_sys_modules` read for a target: its package, name, `.vsys`
+// path and the source of its declarations.
+struct MountedModule {
+    pkg: u64,
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+    source: ChunkSeq[u8],
 }
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
@@ -581,6 +603,46 @@ fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[Chunk
     }
 }
 
+const MANIFEST_MODULES_HEADER: Str = "[vsys]";
+const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
+const MANIFEST_MODULES_SECTION: u8 = 4;
+const MANIFEST_MODULE_SECTION: u8 = 5;
+const MANIFEST_PATH_KEY: Str = "path";
+const CLOSE_BRACKET: u8 = 93;
+const EQUALS_BYTE: u8 = 61;
+
+// The range of the quoted value of `path` in the inline table of
+// `text[start..end]`, and whether it has one.
+fn inline_path(in text: Slice[u8], start: u64, end: u64) -> (u64, u64, bool) {
+    let key = MANIFEST_PATH_KEY.len();
+    let mut at = start;
+    loop {
+        if at >= end {
+            return (0, 0, false);
+        }
+        if (at +% key) <= end
+            && eq_bytes(in text[at..(at +% key)], in MANIFEST_PATH_KEY.as_bytes())
+        {
+            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
+            if equals < end {
+                let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
+                if ok {
+                    return (a, z, true);
+                }
+            }
+        }
+        at = at +% 1;
+    }
+}
+
+fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in path: Slice[u8]) {
+    let mut name_copy = ChunkSeq::new[u8]();
+    name_copy.extend(in name);
+    let mut path_copy = ChunkSeq::new[u8]();
+    path_copy.extend(in path);
+    modules.push(SysModuleSpec { name: name_copy, path: path_copy });
+}
+
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
@@ -589,6 +651,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut vasm = ChunkSeq::new[ChunkSeq[u8]]();
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut modules = ChunkSeq::new[SysModuleSpec]();
+    let mut module_name = ChunkSeq::new[u8]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -609,6 +673,17 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 sec = 2;
             } else if eq_bytes(in line, in MANIFEST_VERIFY_HEADER.as_bytes()) {
                 sec = MANIFEST_VERIFY_SECTION;
+            } else if eq_bytes(in line, in MANIFEST_MODULES_HEADER.as_bytes()) {
+                sec = MANIFEST_MODULES_SECTION;
+            } else if starts_with(in line, in MANIFEST_MODULE_PREFIX.as_bytes())
+                && line.len() > MANIFEST_MODULE_PREFIX.len()
+                && byte_at(in line, line.len() -% 1) == CLOSE_BRACKET
+            {
+                sec = MANIFEST_MODULE_SECTION;
+                let start = MANIFEST_MODULE_PREFIX.len();
+                let end = line.len() -% 1;
+                module_name.clear();
+                module_name.extend(in line[start..end]);
             } else {
                 sec = 0;
             }
@@ -642,6 +717,23 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     pos = read_object_list(in text, eq +% 1, inout trusted);
                 }
             }
+        } else if sec == MANIFEST_MODULE_SECTION || sec == MANIFEST_MODULES_SECTION {
+            let eq = find_byte(in text, la, lz, EQUALS_BYTE);
+            if eq < lz {
+                let (ka, kz) = trim_range(in text, la, eq);
+                if sec == MANIFEST_MODULES_SECTION {
+                    // `name = { path = "..." }`.
+                    let (qa, qz, found) = inline_path(in text, eq +% 1, lz);
+                    if found {
+                        push_module(inout modules, in text[ka..kz], in text[qa..qz]);
+                    }
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
+                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
+                    if ok {
+                        push_module(inout modules, in module_name.as_slice(), in text[a..z]);
+                    }
+                }
+            }
         } else if sec == 2 {
             let eq = find_byte(in text, la, lz, 61);
             if eq < lz {
@@ -651,30 +743,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
-                let mut p_idx = eq +% 1;
-                let mut found_path = false;
-                let mut pa: u64 = 0;
-                let mut pz: u64 = 0;
-                loop {
-                    if p_idx >= lz {
-                        break;
-                    }
-                    if (p_idx +% 4) <= lz
-                        && eq_bytes(in text[p_idx..(p_idx +% 4)], in "path".as_bytes())
-                    {
-                        let peq = find_byte(in text, p_idx +% 4, lz, 61);
-                        if peq < lz {
-                            let (qa, qz, qok) = parse_quoted(in text, peq +% 1, lz);
-                            if qok {
-                                pa = qa;
-                                pz = qz;
-                                found_path = true;
-                                break;
-                            }
-                        }
-                    }
-                    p_idx = p_idx +% 1;
-                }
+                let (pa, pz, found_path) = inline_path(in text, eq +% 1, lz);
                 if found_path {
                     let mut dn = ChunkSeq::new[u8]();
                     dn.extend(in text[da..dz]);
@@ -694,7 +763,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
             vsys.push(sink copy);
         }
     }
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted }
+    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -817,11 +886,15 @@ struct PkgNode {
     object_paths: ChunkSeq[ChunkSeq[u8]],
     // The manifest's `[verify] trusted` digests, as written.
     trusted_pins: ChunkSeq[ChunkSeq[u8]],
+    // The manifest's `[vsys.<name>]` modules, `path` joined to the package
+    // directory.
+    modules: ChunkSeq[SysModuleSpec],
 }
 
 pub struct PackageGraph {
     root: ChunkSeq[u8],
     packages: ChunkSeq[PkgNode],
+    mounted: ChunkSeq[MountedModule],
 }
 
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
@@ -831,6 +904,7 @@ pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
         Option::Some(_) => Option::Some(PackageGraph {
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
+            mounted: ChunkSeq::new[MountedModule](),
         }),
         Option::None => Option::None,
     }
@@ -853,6 +927,79 @@ fn copy_byte_seqs(in src: Slice[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
     copy
 }
 
+fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
+    let mut copy = ChunkSeq::with_capacity[SysModuleSpec](src.len());
+    for i in 0..src.len() {
+        if let Option::Some(m) = src.try_get(i) {
+            copy.push(
+                SysModuleSpec { name: copy_bytes_seq(in m.name), path: copy_bytes_seq(in m.path) },
+            );
+        }
+    }
+    copy
+}
+
+// Reads every package's `[vsys.<name>]` modules for the target `triple` and
+// records the source of their declarations. False when one does not read;
+// `check` reports why.
+pub fn mount_sys_modules(
+    inout graph.{packages, mounted}: PackageGraph,
+    in triple: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let name = match String::from_utf8(in triple) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for pi in 0..graph.packages.len() {
+        if let Option::Some(pkg) = graph.packages.try_get(pi) {
+            for i in 0..pkg.modules.len() {
+                if let Option::Some(spec) = pkg.modules.try_get(i) {
+                    let module = match mount_module(in spec, pi, name.as_str()) {
+                        Option::Some(m) => m,
+                        Option::None => return false,
+                    };
+                    graph.mounted.push(sink module);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[MountedModule]
+    eff [Ffi[StdFs]] {
+    let target = match sys_target(triple) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let text = match try_read_file(in spec.path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let source = match sys_declarations(in text.as_slice(), target) {
+        Option::Some(source) => source,
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        MountedModule {
+            pkg,
+            name: copy_bytes_seq(in spec.name),
+            path: copy_bytes_seq(in spec.path),
+            source,
+        },
+    )
+}
+
+fn sys_declarations(in text: Slice[u8], target: SysTarget) -> Option[ChunkSeq[u8]] {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in text, target);
+        Option::Some(declarations_source(in ir))
+    } with {
+        return v => v,
+        raise(_error, _) => Option::None,
+    }
+}
+
 // `graph` rebuilt from fresh allocations, so that a caller can place the
 // copy in a chosen region of Stage 2's heap and free what discovery left.
 pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
@@ -871,12 +1018,24 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                     vsys_paths: copy_byte_seqs(in p.vsys_paths.as_slice()),
                     object_paths: copy_byte_seqs(in p.object_paths.as_slice()),
                     trusted_pins: copy_byte_seqs(in p.trusted_pins.as_slice()),
+                    modules: copy_modules(in p.modules.as_slice()),
                 });
             },
             Option::None => {},
         }
     }
-    PackageGraph { root: copy_bytes_seq(in graph.root), packages }
+    let mut mounted = ChunkSeq::with_capacity[MountedModule](graph.mounted.len());
+    for module in graph.mounted.as_slice() {
+        mounted.push(
+            MountedModule {
+                pkg: module.pkg,
+                name: copy_bytes_seq(in module.name),
+                path: copy_bytes_seq(in module.path),
+                source: copy_bytes_seq(in module.source),
+            },
+        );
+    }
+    PackageGraph { root: copy_bytes_seq(in graph.root), packages, mounted }
 }
 
 // `path` with `@TARGET@`, `@OS@` and `@ARCH@` replaced for wasm32-wasip2,
@@ -1244,6 +1403,17 @@ fn load_pkg_graph(
             Option::None => {},
         }
     }
+    let mut modules = ChunkSeq::new[SysModuleSpec]();
+    for mi in 0..manifest.modules.len() {
+        if let Option::Some(m) = manifest.modules.try_get(mi) {
+            modules.push(
+                SysModuleSpec {
+                    name: copy_bytes_seq(in m.name),
+                    path: join_path(in norm.as_slice(), in m.path.as_slice()),
+                },
+            );
+        }
+    }
     let mut name_copy = ChunkSeq::new[u8]();
     name_copy.extend(in manifest.name.as_slice());
     let mut dir_copy = ChunkSeq::new[u8]();
@@ -1259,6 +1429,7 @@ fn load_pkg_graph(
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+        modules: ChunkSeq::new[SysModuleSpec](),
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
@@ -1295,6 +1466,7 @@ fn load_pkg_graph(
             vsys_paths,
             object_paths,
             trusted_pins: manifest.trusted,
+            modules,
         },
     );
     Option::Some(idx)
@@ -1923,6 +2095,7 @@ fn standard_dependency(
     if !eq_bytes(in manifest.name.as_slice(), in name)
         || !manifest.vsys.is_empty()
         || !manifest.objects.is_empty()
+        || !manifest.modules.is_empty()
     {
         return Option::None;
     }
@@ -4280,6 +4453,15 @@ fn encode_graph_with_overlays(
             inout files,
             inout mods,
         );
+        add_sys_modules(
+            inout index,
+            pi,
+            in dir.as_slice(),
+            in graph.mounted.as_slice(),
+            inout base_off,
+            inout files,
+            inout mods,
+        );
         if next_edit < edits.len() {
             base_off = first_base;
             let owned_end = if pi == 0 { mods.len() } else { override_end };
@@ -4401,6 +4583,43 @@ fn encode_graph_with_overlays(
     )
 }
 
+// The module path segment every mounted `[vsys.<name>]` sits under.
+const SYS_SEGMENT: Str = "sys";
+
+// The package's mounted `sys` modules, after its source files.
+fn add_sys_modules(
+    inout index: ModuleKeys,
+    pkg_idx: u64,
+    in pkg_dir: Slice[u8],
+    in mounted: Slice[MountedModule],
+    inout base_off: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+) eff [Ffi[StdFs]] {
+    for module in mounted {
+        if module.pkg != pkg_idx {
+            continue;
+        }
+        let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut head = ChunkSeq::new[u8]();
+        head.extend(in SYS_SEGMENT.as_bytes());
+        segs.push(sink head);
+        segs.push(sink copy_bytes_seq(in module.name));
+        collect_mod_files(
+            inout index,
+            pkg_idx,
+            in pkg_dir,
+            in pkg_dir,
+            in segs,
+            in module.path.as_slice(),
+            sink copy_bytes_seq(in module.source),
+            inout base_off,
+            inout files,
+            inout mods,
+        );
+    }
+}
+
 // The one-module package of a standalone build, entirely in memory. Keep
 // the caller's opened file and path. Do not enumerate sibling sources or
 // accidentally discover a scratch directory's package or dependencies.
@@ -4429,6 +4648,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+        modules: ChunkSeq::new[SysModuleSpec](),
     });
     let mut files = ChunkSeq::new[FileEntry]();
     let mut display = ChunkSeq::new[u8]();
@@ -6373,6 +6593,7 @@ test {
             vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
             object_paths: ChunkSeq::new[ChunkSeq[u8]](),
             trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+            modules: ChunkSeq::new[SysModuleSpec](),
         }
     }
 

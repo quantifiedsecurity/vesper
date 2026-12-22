@@ -1,0 +1,1045 @@
+// The C11 probe of a `sys module` file: `_Static_assert` checks that the
+// headers the package names agree with what the module declares on one
+// target. A C compiler only has to parse it (`-fsyntax-only`), so it serves a
+// cross target as well as the host.
+//
+// Sizes, alignments, offsets and values come from the checked `SysModuleIr`.
+// Signatures need each type as the source writes it, because `c_long` and
+// `i64` are different C types of one width, so they are spelled from the
+// parsed `SysModuleIr`, whose tables have the same indices.
+use self::module_check::read_sys_module;
+use self::module_error::{ModuleError, SysRefusal, refuse_name};
+use self::module_eval::divide;
+use self::module_ir::{
+    SYS_NONE,
+    SysErrorContract,
+    SysFun,
+    SysInt,
+    SysLengthUnit,
+    SysModuleIr,
+    SysName,
+    SysParameter,
+    SysScalar,
+    SysStructKind,
+    SysTypeKind,
+    alias_at,
+    c_name_of,
+    const_at,
+    enum_at,
+    field_at,
+    fun_at,
+    group_at,
+    no_name,
+    no_span,
+    opaque_at,
+    param_at,
+    resource_at,
+    signature_at,
+    struct_at,
+    type_at,
+    variant_at,
+};
+use self::module_names::{
+    find_alias,
+    find_enum,
+    find_group,
+    find_opaque,
+    find_resource,
+    find_signature,
+    find_struct,
+};
+use self::module_parse::parse_declarations;
+use self::module_target::{SysOs, SysTarget, pointer_bytes, scalar_bytes, scalar_is_signed};
+
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_SPACE: u8 = 32;
+const ASCII_PAREN_OPEN: u8 = 40;
+const ASCII_PAREN_CLOSE: u8 = 41;
+const ASCII_STAR: u8 = 42;
+const ASCII_PLUS: u8 = 43;
+const ASCII_COMMA: u8 = 44;
+const ASCII_HYPHEN: u8 = 45;
+const ASCII_DOT: u8 = 46;
+const ASCII_SLASH: u8 = 47;
+const ASCII_BRACKET_OPEN: u8 = 91;
+const ASCII_BRACKET_CLOSE: u8 = 93;
+// The sizes of `bool`, `c_bool32` and the floating types.
+const BOOL_BYTES: u64 = 1;
+const C_BOOL32_BYTES: u64 = 4;
+const F32_BYTES: u64 = 4;
+const F64_BYTES: u64 = 8;
+// How deeply a signature's types may refer to one another.
+const MAX_SIGNATURE_DEPTH: u64 = 64;
+
+// What a `_Generic` alternative may spell a returned string as: C returns
+// `char *` as often as `const char *`.
+copy enum Constness {
+    AsDeclared,
+    AsMutable,
+}
+
+pub struct SysProbe {
+    // The C source.
+    pub text: ChunkSeq[u8],
+    // The `_Static_assert`s in `text`.
+    pub checks: u64,
+    // One line per declaration that has no check.
+    pub unchecked: ChunkSeq[u8],
+}
+
+struct Writer {
+    // `typedef`s of the module's `fnptr` and `callback` types.
+    types: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+    unchecked: ChunkSeq[u8],
+    checks: u64,
+    // Whether signature `i` has its `typedef`.
+    defined: ChunkSeq[bool],
+    // Arguments being joined, so a nested signature does not split a line.
+    depth: u64,
+}
+
+copy struct Module {
+    target: SysTarget,
+}
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+fn put_number(inout text_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        let (higher, _digit) = divide(value, DECIMAL);
+        put_number(inout text_out, higher);
+    }
+    let (_higher, digit) = divide(value, DECIMAL);
+    text_out.push(ASCII_ZERO +% wrapping_u8(digit));
+}
+
+// `value` as a C constant of its own sign. The least `i64` has no literal, so
+// a negative value is written as one more than it, less one.
+fn put_literal(inout text_out: ChunkSeq[u8], value: SysInt) {
+    if value.negative {
+        put(inout text_out, "(-");
+        put_number(inout text_out, value.magnitude -% 1);
+        put(inout text_out, "LL - 1)");
+    } else {
+        put_number(inout text_out, value.magnitude);
+        put(inout text_out, "ULL");
+    }
+}
+
+fn is_letter(byte: u8) -> bool {
+    (byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z)
+        || (byte >= ASCII_LOWER_A && byte <= ASCII_LOWER_Z)
+        || byte == ASCII_UNDERSCORE
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= ASCII_ZERO && byte <= ASCII_NINE
+}
+
+// Which bytes a spelling handed to C may hold.
+copy enum Spelling {
+    // A function, constant or variant.
+    SpellIdentifier,
+    // A struct member: `a.b[0]`.
+    SpellMember,
+    // A type: `struct stat`, `void (*)(int)`.
+    SpellType,
+}
+
+fn spells_c(in text: Slice[u8], spelling: Spelling) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if is_letter(byte) || (i > 0 && is_digit(byte)) {
+            continue;
+        }
+        let allowed = match spelling {
+            Spelling::SpellIdentifier => false,
+            Spelling::SpellMember =>
+                i > 0
+                    && (byte == ASCII_DOT
+                        || byte == ASCII_BRACKET_OPEN
+                        || byte == ASCII_BRACKET_CLOSE),
+            Spelling::SpellType =>
+                byte == ASCII_SPACE
+                    || byte == ASCII_STAR
+                    || byte == ASCII_PAREN_OPEN
+                    || byte == ASCII_PAREN_CLOSE
+                    || byte == ASCII_COMMA
+                    || byte == ASCII_BRACKET_OPEN
+                    || byte == ASCII_BRACKET_CLOSE
+                    || byte == ASCII_DOT
+                    || is_digit(byte),
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `header` is a relative path `#include <...>` can name.
+pub fn is_header_name(in header: Slice[u8]) -> bool {
+    if header.is_empty() || header.try_get(0).unwrap_or(0) == ASCII_SLASH {
+        return false;
+    }
+    let mut previous: u8 = 0;
+    for i in 0..header.len() {
+        let byte = header.try_get(i).unwrap_or(0);
+        let allowed = is_letter(byte)
+            || is_digit(byte)
+            || byte == ASCII_DOT
+            || byte == ASCII_SLASH
+            || byte == ASCII_HYPHEN
+            || byte == ASCII_PLUS;
+        if !allowed || (byte == ASCII_DOT && previous == ASCII_DOT) {
+            return false;
+        }
+        previous = byte;
+    }
+    true
+}
+
+// Appends what C calls the declaration named `name`: its `@link_name`, else
+// its own name.
+fn put_c_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName, spelling: Spelling)
+    eff [Fail[ModuleError]] {
+    let given = c_name_of(in ir, name);
+    let used = if given.spelled.end > given.spelled.start {
+        given.spelled
+    } else {
+        name
+    };
+    if !spells_c(in ir.arena[used.start..used.end], spelling) {
+        return refuse_name(SysRefusal::YrCName, given.span, used);
+    }
+    put_name(inout text_out, in ir, used);
+}
+
+fn has_c_name(in ir: SysModuleIr, name: SysName) -> bool {
+    let given = c_name_of(in ir, name).spelled;
+    given.end > given.start
+}
+
+// The C type of a fixed-width scalar or a C scalar alias.
+fn c_scalar(scalar: SysScalar) -> Str {
+    match scalar {
+        SysScalar::YcU8 => "uint8_t",
+        SysScalar::YcU16 => "uint16_t",
+        SysScalar::YcU32 => "uint32_t",
+        SysScalar::YcU64 => "uint64_t",
+        SysScalar::YcUsize | SysScalar::YcCSize => "size_t",
+        SysScalar::YcI8 => "int8_t",
+        SysScalar::YcI16 => "int16_t",
+        SysScalar::YcI32 => "int32_t",
+        SysScalar::YcI64 => "int64_t",
+        SysScalar::YcIsize | SysScalar::YcCSsize => "ptrdiff_t",
+        SysScalar::YcCUchar => "unsigned char",
+        SysScalar::YcCUshort => "unsigned short",
+        SysScalar::YcCUint => "unsigned int",
+        SysScalar::YcCUlong => "unsigned long",
+        SysScalar::YcCWchar => "wchar_t",
+        SysScalar::YcCChar => "char",
+        SysScalar::YcCSchar => "signed char",
+        SysScalar::YcCShort => "short",
+        SysScalar::YcCInt => "int",
+        SysScalar::YcCLong => "long",
+    }
+}
+
+// Appends the C type of the written type `ty`. `bytes` says a `@len_bytes`
+// couples it, so a slice is C's `void *`. Qualifiers follow what they qualify
+// (`char const *`), so that nesting them reads right.
+fn put_type(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    module: Module,
+    ty: u64,
+    bytes: bool,
+    constness: Constness,
+) eff [Fail[ModuleError]] {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => put(inout text_out, c_scalar(node.scalar)),
+        SysTypeKind::YtFloat32 => put(inout text_out, "float"),
+        SysTypeKind::YtFloat64 => put(inout text_out, "double"),
+        SysTypeKind::YtBool => put(inout text_out, "_Bool"),
+        SysTypeKind::YtCBool32 => put(
+            inout text_out,
+            if module.target.os == SysOs::YoWindows {
+                "int"
+            } else {
+                "uint32_t"
+            },
+        ),
+        SysTypeKind::YtUnit | SysTypeKind::YtCVoid => put(inout text_out, "void"),
+        SysTypeKind::YtForeignWord => put(inout text_out, "uintptr_t"),
+        SysTypeKind::YtNamed
+        | SysTypeKind::YtOpaque
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags
+        | SysTypeKind::YtStruct
+        | SysTypeKind::YtResource
+        | SysTypeKind::YtMapping
+        | SysTypeKind::YtSignature
+        | SysTypeKind::YtGroup =>
+            put_named(inout w, inout text_out, in ir, module, node.name, constness),
+        SysTypeKind::YtForeignPtr => {
+            put_type(
+                inout w,
+                inout text_out,
+                in ir,
+                module,
+                node.inner,
+                bytes,
+                Constness::AsDeclared,
+            );
+            put_pointer(inout text_out, true, constness);
+        },
+        SysTypeKind::YtForeignMutPtr => {
+            put_type(
+                inout w,
+                inout text_out,
+                in ir,
+                module,
+                node.inner,
+                bytes,
+                Constness::AsDeclared,
+            );
+            put_pointer(inout text_out, false, constness);
+        },
+        SysTypeKind::YtPointerConst | SysTypeKind::YtPointerMut | SysTypeKind::YtPointerOut => {
+            let pointee = type_at(in ir, node.inner);
+            if pointee.kind == SysTypeKind::YtSlice {
+                if bytes {
+                    put(inout text_out, "void");
+                } else {
+                    put_type(
+                        inout w,
+                        inout text_out,
+                        in ir,
+                        module,
+                        pointee.inner,
+                        false,
+                        Constness::AsDeclared,
+                    );
+                }
+            } else {
+                put_type(
+                    inout w,
+                    inout text_out,
+                    in ir,
+                    module,
+                    node.inner,
+                    bytes,
+                    Constness::AsDeclared,
+                );
+            }
+            put_pointer(inout text_out, node.kind == SysTypeKind::YtPointerConst, constness);
+        },
+        SysTypeKind::YtCStr => {
+            put(inout text_out, "char");
+            put_pointer(inout text_out, true, constness);
+        },
+        SysTypeKind::YtCWStr => {
+            put(inout text_out, "wchar_t");
+            put_pointer(inout text_out, true, constness);
+        },
+        SysTypeKind::YtCStrArray => put(inout text_out, "char const * const *"),
+        SysTypeKind::YtMappingSized => put(inout text_out, "void *"),
+        SysTypeKind::YtOption
+        | SysTypeKind::YtValidated
+        | SysTypeKind::YtAssumeValid
+        | SysTypeKind::YtRawEnum
+        | SysTypeKind::YtRefined =>
+            put_type(inout w, inout text_out, in ir, module, node.inner, bytes, constness),
+        // A slice or an array stands only behind a pointer or in a field.
+        SysTypeKind::YtSlice | SysTypeKind::YtArray =>
+            put_type(inout w, inout text_out, in ir, module, node.inner, bytes, constness),
+    }
+}
+
+fn put_pointer(inout text_out: ChunkSeq[u8], constant: bool, constness: Constness) {
+    if constant && constness == Constness::AsDeclared {
+        put(inout text_out, " const *");
+    } else {
+        put(inout text_out, " *");
+    }
+}
+
+// The C type a declared name stands for.
+fn put_named(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    module: Module,
+    name: SysName,
+    constness: Constness,
+) eff [Fail[ModuleError]] {
+    match find_alias(in ir, name) {
+        Option::Some(i) => {
+            let alias = alias_at(in ir, i);
+            if has_c_name(in ir, alias.name) {
+                put_c_name(inout text_out, in ir, alias.name, Spelling::SpellType);
+            } else {
+                put_type(inout w, inout text_out, in ir, module, alias.ty, false, constness);
+            }
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_opaque(in ir, name) {
+        Option::Some(i) => {
+            put_c_name(inout text_out, in ir, opaque_at(in ir, i).name, Spelling::SpellType);
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_enum(in ir, name) {
+        Option::Some(i) => {
+            let item = enum_at(in ir, i);
+            if has_c_name(in ir, item.name) {
+                put_c_name(inout text_out, in ir, item.name, Spelling::SpellType);
+            } else {
+                put_type(inout w, inout text_out, in ir, module, item.ty, false, constness);
+            }
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_struct(in ir, name) {
+        Option::Some(i) => {
+            put_c_name(inout text_out, in ir, struct_at(in ir, i).name, Spelling::SpellType);
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_resource(in ir, name) {
+        Option::Some(i) => {
+            let item = resource_at(in ir, i);
+            if has_c_name(in ir, item.name) {
+                put_c_name(inout text_out, in ir, item.name, Spelling::SpellType);
+            } else if item.mapping {
+                put(inout text_out, "void *");
+            } else {
+                put_type(inout w, inout text_out, in ir, module, item.ty, false, constness);
+            }
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_signature(in ir, name) {
+        Option::Some(i) => {
+            put_signature(inout w, inout text_out, in ir, module, i);
+            return ();
+        },
+        Option::None => (),
+    }
+    match find_group(in ir, name) {
+        Option::Some(i) => {
+            put_c_name(inout text_out, in ir, group_at(in ir, i).name, Spelling::SpellType);
+            put(inout text_out, " *");
+            return ();
+        },
+        Option::None => (),
+    }
+    refuse_name(SysRefusal::YrUnknownName, no_span(), name)
+}
+
+// The function pointer type of signature `i`: its `@link_name`, else a
+// `typedef` written ahead of the checks.
+fn put_signature(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    module: Module,
+    i: u64,
+) eff [Fail[ModuleError]] {
+    let signature = signature_at(in ir, i);
+    if has_c_name(in ir, signature.name) {
+        put_c_name(inout text_out, in ir, signature.name, Spelling::SpellType);
+        return ();
+    }
+    if !w.defined.try_get(i).unwrap_or(true) {
+        if w.depth >= MAX_SIGNATURE_DEPTH {
+            return refuse_name(SysRefusal::YrNestingTooDeep, signature.span, signature.name);
+        }
+        w.depth = w.depth +% 1;
+        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout line, "typedef ");
+        put_type(
+            inout w,
+            inout line,
+            in ir,
+            module,
+            signature.result,
+            false,
+            Constness::AsDeclared,
+        );
+        put(inout line, " (*vesper_signature_");
+        put_number(inout line, i);
+        put(inout line, ")(");
+        put_parameter_list(
+            inout w,
+            inout line,
+            in ir,
+            module,
+            signature.params.start,
+            signature.params.count,
+        );
+        put(inout line, ");\n");
+        w.depth = w.depth -% 1;
+        let _ = w.defined.try_set(i, true);
+        w.types.extend(in line.as_slice());
+    }
+    put(inout text_out, "vesper_signature_");
+    put_number(inout text_out, i);
+}
+
+// The C type of a parameter: its `@link_name`, else what its type gives.
+fn put_parameter_type(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    module: Module,
+    param: SysParameter,
+) eff [Fail[ModuleError]] {
+    if has_c_name(in ir, param.name) {
+        put_c_name(inout text_out, in ir, param.name, Spelling::SpellType);
+    } else {
+        put_type(
+            inout w,
+            inout text_out,
+            in ir,
+            module,
+            param.ty,
+            param.length == SysLengthUnit::YnBytes,
+            Constness::AsDeclared,
+        );
+    }
+}
+
+fn put_parameter_list(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    module: Module,
+    start: u64,
+    count: u64,
+) eff [Fail[ModuleError]] {
+    if count == 0 {
+        put(inout text_out, "void");
+        return ();
+    }
+    for i in 0..count {
+        if i > 0 {
+            put(inout text_out, ", ");
+        }
+        put_parameter_type(inout w, inout text_out, in ir, module, param_at(in ir, start +% i));
+    }
+}
+
+// `_Static_assert(<condition>, "<message>");`, the message being
+// `<owner><separator><member> <what>`.
+fn put_assertion(
+    inout w.{body, checks}: Writer,
+    in condition: Slice[u8],
+    in ir: SysModuleIr,
+    owner: SysName,
+    member: SysName,
+    in what: Str,
+) {
+    put(inout w.body, "_Static_assert(");
+    w.body.extend(in condition);
+    put(inout w.body, ", \"");
+    put_name(inout w.body, in ir, owner);
+    if member.end > member.start {
+        put(inout w.body, ".");
+        put_name(inout w.body, in ir, member);
+    }
+    put(inout w.body, " ");
+    put(inout w.body, what);
+    put(inout w.body, "\");\n");
+    w.checks = w.checks +% 1;
+}
+
+fn note_unchecked(inout w.{unchecked}: Writer, in ir: SysModuleIr, name: SysName, in why: Str) {
+    put_name(inout w.unchecked, in ir, name);
+    put(inout w.unchecked, ": ");
+    put(inout w.unchecked, why);
+    put(inout w.unchecked, "\n");
+}
+
+fn vesper_only(in ir: SysModuleIr, name: SysName) -> bool {
+    c_name_of(in ir, name).vesper_only
+}
+
+fn no_member() -> SysName { no_name() }
+
+// The bytes a field of the checked type `ty` holds.
+fn type_bytes(in ir: SysModuleIr, module: Module, ty: u64) -> u64 {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => scalar_bytes(node.scalar, module.target),
+        SysTypeKind::YtFloat32 => F32_BYTES,
+        SysTypeKind::YtFloat64 => F64_BYTES,
+        SysTypeKind::YtBool => BOOL_BYTES,
+        SysTypeKind::YtCBool32 => C_BOOL32_BYTES,
+        SysTypeKind::YtArray => node.length *% type_bytes(in ir, module, node.inner),
+        SysTypeKind::YtStruct => struct_at(in ir, node.item).size,
+        SysTypeKind::YtEnum | SysTypeKind::YtFlags =>
+            type_bytes(in ir, module, enum_at(in ir, node.item).ty),
+        SysTypeKind::YtResource => type_bytes(in ir, module, resource_at(in ir, node.item).ty),
+        SysTypeKind::YtRawEnum | SysTypeKind::YtOption => type_bytes(in ir, module, node.inner),
+        _ => pointer_bytes(module.target),
+    }
+}
+
+// `<measure> == <value>`.
+fn equals(in measure: Slice[u8], value: u64) -> ChunkSeq[u8] {
+    let mut condition: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    condition.extend(in measure);
+    put(inout condition, " == ");
+    put_number(inout condition, value);
+    condition
+}
+
+// `<operator>(<operand>)`.
+fn applied(in operator: Str, in operand: Slice[u8]) -> ChunkSeq[u8] {
+    let mut measure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout measure, operator);
+    put(inout measure, "(");
+    measure.extend(in operand);
+    put(inout measure, ")");
+    measure
+}
+
+fn put_structs(inout w.{body, checks, unchecked}: Writer, in ir: SysModuleIr, module: Module)
+    eff [Fail[ModuleError]] {
+    for i in 0..ir.structs.len() {
+        let item = struct_at(in ir, i);
+        if vesper_only(in ir, item.name) {
+            note_unchecked(inout w, in ir, item.name, "@vesper_only struct");
+            continue;
+        }
+        let mut type_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_c_name(inout type_name, in ir, item.name, Spelling::SpellType);
+        let size = applied("sizeof", in type_name.as_slice());
+        let condition = equals(in size.as_slice(), item.size);
+        put_assertion(inout w, in condition.as_slice(), in ir, item.name, no_member(), "size");
+        let align = applied("_Alignof", in type_name.as_slice());
+        let condition = equals(in align.as_slice(), item.align);
+        put_assertion(inout w, in condition.as_slice(), in ir, item.name, no_member(), "align");
+        if item.kind == SysStructKind::YsOpaqueStruct {
+            continue;
+        }
+        for f in item.fields.start..(item.fields.start +% item.fields.count) {
+            let field = field_at(in ir, f);
+            // Padding and reserved tails are spelled with a leading `_`; C
+            // gives them names of its own, or none.
+            let padding = ir.arena.try_get(field.name.start).unwrap_or(0) == ASCII_UNDERSCORE
+                && !has_c_name(in ir, field.name);
+            if padding || vesper_only(in ir, field.name) {
+                continue;
+            }
+            let mut place: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            place.extend(in type_name.as_slice());
+            put(inout place, ", ");
+            put_c_name(inout place, in ir, field.name, Spelling::SpellMember);
+            let offset = applied("offsetof", in place.as_slice());
+            let condition = equals(in offset.as_slice(), field.offset);
+            put_assertion(
+                inout w,
+                in condition.as_slice(),
+                in ir,
+                item.name,
+                field.name,
+                "offset",
+            );
+            let mut access: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout access, "((");
+            access.extend(in type_name.as_slice());
+            put(inout access, " *)0)->");
+            put_c_name(inout access, in ir, field.name, Spelling::SpellMember);
+            let size = applied("sizeof", in access.as_slice());
+            let condition = equals(in size.as_slice(), type_bytes(in ir, module, field.ty));
+            put_assertion(inout w, in condition.as_slice(), in ir, item.name, field.name, "size");
+        }
+    }
+}
+
+// That C's `name` has the value `value` of the carrier `ty`: equal in the
+// carrier, so that C's sign convention does not matter, and equal in C's own
+// type, so that no bits are lost.
+fn value_condition(
+    inout w: Writer,
+    in written: SysModuleIr,
+    module: Module,
+    ty: u64,
+    name: SysName,
+    value: SysInt,
+) -> ChunkSeq[u8] eff [Fail[ModuleError]] {
+    let mut c_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_c_name(inout c_name, in written, name, Spelling::SpellIdentifier);
+    let mut carrier: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_type(inout w, inout carrier, in written, module, ty, false, Constness::AsDeclared);
+    let mut condition: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout condition, "(");
+    condition.extend(in carrier.as_slice());
+    put(inout condition, ")(");
+    condition.extend(in c_name.as_slice());
+    put(inout condition, ") == (");
+    condition.extend(in carrier.as_slice());
+    put(inout condition, ")");
+    put_literal(inout condition, value);
+    put(inout condition, " && (");
+    condition.extend(in c_name.as_slice());
+    put(inout condition, ") == (__typeof__(");
+    condition.extend(in c_name.as_slice());
+    put(inout condition, "))");
+    put_literal(inout condition, value);
+    condition
+}
+
+fn put_values(inout w: Writer, in ir: SysModuleIr, in written: SysModuleIr, module: Module)
+    eff [Fail[ModuleError]] {
+    for i in 0..ir.consts.len() {
+        let item = const_at(in ir, i);
+        if vesper_only(in ir, item.name) {
+            note_unchecked(inout w, in ir, item.name, "@vesper_only constant");
+            continue;
+        }
+        let condition = value_condition(
+            inout w,
+            in written,
+            module,
+            item.ty,
+            item.name,
+            item.value,
+        );
+        put_assertion(inout w, in condition.as_slice(), in ir, item.name, no_member(), "value");
+    }
+    for i in 0..ir.enums.len() {
+        let item = enum_at(in ir, i);
+        if vesper_only(in ir, item.name) {
+            note_unchecked(inout w, in ir, item.name, "@vesper_only values");
+            continue;
+        }
+        for v in item.variants.start..(item.variants.start +% item.variants.count) {
+            let variant = variant_at(in ir, v);
+            if vesper_only(in ir, variant.name) {
+                note_unchecked(inout w, in ir, variant.name, "@vesper_only value");
+                continue;
+            }
+            let condition = value_condition(
+                inout w,
+                in written,
+                module,
+                item.ty,
+                variant.name,
+                variant.value,
+            );
+            put_assertion(
+                inout w,
+                in condition.as_slice(),
+                in ir,
+                item.name,
+                variant.name,
+                "value",
+            );
+        }
+    }
+}
+
+// The `type` aliases and resources that name a C type keep its width, and an
+// alias its sign.
+fn put_named_types(
+    inout w.{body, checks}: Writer,
+    in ir: SysModuleIr,
+    in written: SysModuleIr,
+    module: Module,
+) eff [Fail[ModuleError]] {
+    for i in 0..ir.aliases.len() {
+        let alias = alias_at(in ir, i);
+        if !has_c_name(in ir, alias.name) {
+            continue;
+        }
+        let node = type_at(in ir, alias.ty);
+        let mut c_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_c_name(inout c_name, in ir, alias.name, Spelling::SpellType);
+        let size = applied("sizeof", in c_name.as_slice());
+        let condition = equals(in size.as_slice(), type_bytes(in ir, module, alias.ty));
+        put_assertion(inout w, in condition.as_slice(), in ir, alias.name, no_member(), "size");
+        if node.kind == SysTypeKind::YtInteger {
+            let mut sign: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout sign, "((");
+            sign.extend(in c_name.as_slice());
+            put(inout sign, ")-1 < (");
+            sign.extend(in c_name.as_slice());
+            put(inout sign, ")0)");
+            put(
+                inout sign,
+                if scalar_is_signed(node.scalar, module.target) {
+                    " == 1"
+                } else {
+                    " == 0"
+                },
+            );
+            put_assertion(inout w, in sign.as_slice(), in ir, alias.name, no_member(), "sign");
+        }
+    }
+    for i in 0..ir.resources.len() {
+        let item = resource_at(in ir, i);
+        if item.mapping || !has_c_name(in ir, item.name) {
+            continue;
+        }
+        let mut c_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_c_name(inout c_name, in ir, item.name, Spelling::SpellType);
+        let size = applied("sizeof", in c_name.as_slice());
+        let condition = equals(in size.as_slice(), type_bytes(in ir, module, item.ty));
+        put_assertion(inout w, in condition.as_slice(), in ir, item.name, no_member(), "size");
+    }
+}
+
+fn returns_string(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtCStr | SysTypeKind::YtCWStr => true,
+        SysTypeKind::YtOption | SysTypeKind::YtValidated | SysTypeKind::YtAssumeValid =>
+            returns_string(in ir, node.inner),
+        _ => false,
+    }
+}
+
+// Appends the type C returns from `fun`: `raw = T` when it gives one, else
+// what its error contract or its result says.
+fn put_return_type(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+    constness: Constness,
+) eff [Fail[ModuleError]] {
+    if fun.raw != SYS_NONE {
+        put_type(inout w, inout text_out, in written, module, fun.raw, false, constness);
+        return ();
+    }
+    let unit = type_at(in written, fun.result).kind == SysTypeKind::YtUnit;
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => put(inout text_out, "int"),
+        SysErrorContract::YeNegErrno => put(inout text_out, "ptrdiff_t"),
+        SysErrorContract::YeTotal =>
+            put_type(inout w, inout text_out, in written, module, fun.result, false, constness),
+        SysErrorContract::YeErrno | SysErrorContract::YeWin32Error => if unit {
+            put(inout text_out, "int");
+        } else {
+            put_type(inout w, inout text_out, in written, module, fun.result, false, constness);
+        },
+    }
+}
+
+// Whether Vesper discards what C returns: a total function with no result and
+// no `raw =`.
+fn discards_return(in written: SysModuleIr, fun: SysFun) -> bool {
+    fun.raw == SYS_NONE
+        && fun.contract == SysErrorContract::YeTotal
+        && type_at(in written, fun.result).kind == SysTypeKind::YtUnit
+}
+
+// The return type of a call of `fun` with its `fixed` parameters, which is
+// whatever C declares: `__typeof__(name(*(__typeof__(T) *)0, ...))`.
+fn put_called_type(
+    inout w: Writer,
+    inout text_out: ChunkSeq[u8],
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+    symbol: SysName,
+    fixed: u64,
+) eff [Fail[ModuleError]] {
+    put(inout text_out, "__typeof__(");
+    put_name(inout text_out, in written, symbol);
+    put(inout text_out, "(");
+    for i in 0..fixed {
+        if i > 0 {
+            put(inout text_out, ", ");
+        }
+        put(inout text_out, "*(__typeof__(");
+        put_parameter_type(
+            inout w,
+            inout text_out,
+            in written,
+            module,
+            param_at(in written, fun.params.start +% i),
+        );
+        put(inout text_out, ") *)0");
+    }
+    put(inout text_out, "))");
+}
+
+// `<return> (*)(<parameters>): 1, `, one alternative of a `_Generic`.
+fn put_alternative(
+    inout w: Writer,
+    inout condition: ChunkSeq[u8],
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+    symbol: SysName,
+    constness: Constness,
+) eff [Fail[ModuleError]] {
+    let variadic = fun.variadic_from != SYS_NONE;
+    let fixed = if variadic {
+        fun.variadic_from
+    } else {
+        fun.params.count
+    };
+    if discards_return(in written, fun) {
+        put_called_type(inout w, inout condition, in written, module, fun, symbol, fixed);
+    } else {
+        put_return_type(inout w, inout condition, in written, module, fun, constness);
+    }
+    put(inout condition, " (*)(");
+    put_parameter_list(inout w, inout condition, in written, module, fun.params.start, fixed);
+    if variadic {
+        put(inout condition, ", ...");
+    }
+    put(inout condition, "): 1, ");
+}
+
+fn put_function(
+    inout w: Writer,
+    in ir: SysModuleIr,
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+) eff [Fail[ModuleError]] {
+    if vesper_only(in ir, fun.name) {
+        note_unchecked(inout w, in ir, fun.name, "@vesper_only function");
+        return ();
+    }
+    let symbol = if fun.link_name.end > fun.link_name.start {
+        fun.link_name
+    } else {
+        fun.name
+    };
+    if !spells_c(in ir.arena[symbol.start..symbol.end], Spelling::SpellIdentifier) {
+        return refuse_name(SysRefusal::YrCName, fun.span, symbol);
+    }
+    let mut condition: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout condition, "_Generic(&");
+    put_name(inout condition, in ir, symbol);
+    put(inout condition, ", ");
+    put_alternative(
+        inout w,
+        inout condition,
+        in written,
+        module,
+        fun,
+        symbol,
+        Constness::AsDeclared,
+    );
+    if fun.raw == SYS_NONE && returns_string(in written, fun.result) {
+        put_alternative(
+            inout w,
+            inout condition,
+            in written,
+            module,
+            fun,
+            symbol,
+            Constness::AsMutable,
+        );
+    }
+    put(inout condition, "default: 0)");
+    put_assertion(inout w, in condition.as_slice(), in ir, fun.name, no_member(), "signature");
+    // A spelling `@link_name` gives a parameter keeps the declared width.
+    for i in 0..fun.params.count {
+        let param = param_at(in written, fun.params.start +% i);
+        if !has_c_name(in written, param.name) {
+            continue;
+        }
+        let mut c_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_c_name(inout c_name, in written, param.name, Spelling::SpellType);
+        let size = applied("sizeof", in c_name.as_slice());
+        let checked = param_at(in ir, fun.params.start +% i);
+        let condition = equals(in size.as_slice(), type_bytes(in ir, module, checked.ty));
+        put_assertion(inout w, in condition.as_slice(), in ir, fun.name, param.name, "size");
+    }
+}
+
+fn put_functions(inout w: Writer, in ir: SysModuleIr, in written: SysModuleIr, module: Module)
+    eff [Fail[ModuleError]] {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in written, i);
+        if fun.group != SYS_NONE && group_at(in ir, fun.group).interface {
+            note_unchecked(inout w, in ir, fun.name, "COM method, reached through a vtable");
+            continue;
+        }
+        put_function(inout w, in ir, in written, module, fun);
+    }
+}
+
+// The probe of the `sys module` in `source` on `target`, which includes each
+// of `headers` in turn. Every header is one `is_header_name` accepts.
+pub fn probe_module(
+    in source: Slice[u8],
+    target: SysTarget,
+    in headers: Slice[ChunkSeq[u8]],
+) -> SysProbe eff [Fail[ModuleError]] {
+    let ir = read_sys_module(in source, target);
+    let written = parse_declarations(in source, target);
+    let module = Module { target };
+    let mut defined: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _ in 0..ir.signatures.len() {
+        defined.push(false);
+    }
+    let mut w = Writer {
+        types: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+        unchecked: ChunkSeq::new[u8](),
+        checks: 0,
+        defined,
+        depth: 0,
+    };
+    put_structs(inout w, in ir, module);
+    put_values(inout w, in ir, in written, module);
+    put_named_types(inout w, in ir, in written, module);
+    put_functions(inout w, in ir, in written, module);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text, "/* Written by `vesper vsys verify-headers` for `sys module ");
+    put_name(inout text, in ir, ir.name);
+    put(inout text, "`. */\n");
+    put(inout text, "#define _GNU_SOURCE 1\n#define _DARWIN_C_SOURCE 1\n");
+    put(inout text, "#include <stddef.h>\n#include <stdint.h>\n");
+    for i in 0..headers.len() {
+        match headers.try_get(i) {
+            Option::Some(header) => {
+                put(inout text, "#include <");
+                text.extend(in header.as_slice());
+                put(inout text, ">\n");
+            },
+            Option::None => (),
+        }
+    }
+    let Writer { types, body, unchecked, checks, defined: _, depth: _ } = w;
+    text.extend(in types.as_slice());
+    text.extend(in body.as_slice());
+    SysProbe { text, checks, unchecked }
+}

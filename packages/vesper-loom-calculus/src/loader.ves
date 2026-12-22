@@ -34,6 +34,10 @@ pub struct LoadedManifest {
     pub vsys: ChunkSeq[u64],
     // How many paths of `vsys` are `.vsys` files; the rest are `.vasm`.
     pub vsys_files: u64,
+    // The `[vsys.<name>]` tables in name order: `MODULE_WORDS` words each,
+    // the ranges in `pool` of the name, `path`, `visibility` and
+    // `isolation`. An absent key's range is empty.
+    pub modules: ChunkSeq[u64],
     pub objects: ChunkSeq[u64],
     pub deps: ChunkSeq[u64],
     // The validation errors of a manifest that decodes but is invalid, in
@@ -333,11 +337,20 @@ const PACKAGE: u64 = 1;
 const FEATURE: u64 = 2;
 const DEPENDENCY: u64 = 3;
 const SANDBOX: u64 = 4;
+const MODULE: u64 = 5;
 
 const TOP_PACKAGE: u64 = 0;
 const TOP_FEATURES: u64 = 1;
 const TOP_DEPENDENCIES: u64 = 2;
 const TOP_SANDBOX: u64 = 3;
+const TOP_MODULES: u64 = 4;
+const TOP_KEYS: u64 = 5;
+const MOD_PATH: u64 = 0;
+const MOD_VISIBILITY: u64 = 1;
+const MOD_ISOLATION: u64 = 2;
+const MOD_KEYS: u64 = 3;
+// The words of one `LoadedManifest.modules` row.
+pub const MODULE_WORDS: u64 = 8;
 const PKG_NAME: u64 = 0;
 const PKG_VERSION: u64 = 1;
 const PKG_CEILING: u64 = 2;
@@ -361,7 +374,11 @@ const SB_READS: u64 = 1;
 const SB_NETWORK: u64 = 2;
 
 fn key_count(kind: u64) -> u64 {
-    if kind == TOP || kind == FEATURE {
+    if kind == TOP {
+        TOP_KEYS
+    } else if kind == MODULE {
+        MOD_KEYS
+    } else if kind == FEATURE {
         4
     } else if kind == PACKAGE {
         PACKAGE_KEYS
@@ -380,8 +397,18 @@ fn key_name(kind: u64, x: u64) -> Str {
             "features"
         } else if x == TOP_DEPENDENCIES {
             "dependencies"
+        } else if x == TOP_MODULES {
+            "vsys"
         } else {
             "build-sandbox"
+        }
+    } else if kind == MODULE {
+        if x == MOD_PATH {
+            "path"
+        } else if x == MOD_VISIBILITY {
+            "visibility"
+        } else {
+            "isolation"
         }
     } else if kind == PACKAGE {
         if x == PKG_NAME {
@@ -756,6 +783,7 @@ fn failed() -> LoadedManifest {
         ceiling: ChunkSeq::new[u64](),
         vsys: ChunkSeq::new[u64](),
         vsys_files: 0,
+        modules: ChunkSeq::new[u64](),
         objects: ChunkSeq::new[u64](),
         deps: ChunkSeq::new[u64](),
         errors: ChunkSeq::new[u64](),
@@ -771,6 +799,34 @@ fn paths(inout e.{ok, pool}: Enc, in j: Slice[u8], i: u64) -> ChunkSeq[u64] {
         let (s, t) = string(inout e, in j, w(in xs.as_slice(), x));
         r#out.push(s);
         r#out.push(t);
+    }
+    r#out
+}
+
+// The `LoadedManifest.modules` rows of the `[vsys]` object at `i`.
+fn module_rows(inout e.{ok, pool}: Enc, in j: Slice[u8], i: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if i == MISSING {
+        return r#out;
+    }
+    let pairs = entries(in j, i);
+    let count = wrapping_shr_u64(pairs.len(), 1);
+    for m in 0..count {
+        let (start, end) = string(inout e, in j, w(in pairs.as_slice(), m *% 2));
+        r#out.push(start);
+        r#out.push(end);
+        let values = fields(in j, w(in pairs.as_slice(), inc(m *% 2)), MODULE);
+        for k in 0..MOD_KEYS {
+            let at_value = w(in values.as_slice(), k);
+            if at_value == MISSING || is_null(in j, at_value) {
+                r#out.push(0);
+                r#out.push(0);
+            } else {
+                let (a, b) = string(inout e, in j, at_value);
+                r#out.push(a);
+                r#out.push(b);
+            }
+        }
     }
     r#out
 }
@@ -811,6 +867,7 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
     let vsys_files = vsys.len() / PATH_WORDS;
     vsys.extend(in vasm.as_slice());
     let objects = paths(inout e, in j, w(in pkg.as_slice(), PKG_OBJECTS));
+    let modules = module_rows(inout e, in j, w(in top.as_slice(), TOP_MODULES));
     // features: name, enables_effects, deps, features, sys_deps
     let feats = entries(in j, w(in top.as_slice(), TOP_FEATURES));
     let nfeat = wrapping_shr_u64(feats.len(), 1);
@@ -915,6 +972,7 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
         ceiling,
         vsys,
         vsys_files,
+        modules,
         objects,
         deps,
         errors: ChunkSeq::new[u64](),

@@ -1,0 +1,235 @@
+// What one host call sees of its caller: the arguments and results of the
+// call, the guest's linear memory and its allocator.
+use self::memory::{append_hex, append_str, c_copy, write_half};
+use @vesper/wasmtime::{
+    allocate,
+    byte_at,
+    bytes_at,
+    call_function,
+    function_of,
+    i32_of,
+    i64_of,
+    new_values,
+    release,
+    set_i32,
+    shared_memory_of,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+
+pub const MEMORY_EXPORT: Str = "memory";
+const REALLOC_EXPORT: Str = "cabi_realloc";
+const NO_MEMORY: Str = "the module exports no `memory`";
+const NO_REALLOC: Str = "the module exports no `cabi_realloc`";
+const OUT_OF_BOUNDS_START: Str = "guest pointer ";
+const OUT_OF_BOUNDS_END: Str = " is out of bounds";
+// `wasmtime_extern_t`: its kind, then the handle of what it names.
+const EXTERN_BYTES: u64 = 32;
+const EXTERN_HANDLE: u64 = 8;
+const EXTERN_MEMORY: u8 = 3;
+// `wasmtime_val_t`.
+pub const VALUE_BYTES: u64 = 32;
+const REALLOC_PARAMS: u64 = 4;
+const BYTE_ALIGN: u32 = 1;
+
+pub struct Call {
+    pub run: u64,
+    pub caller: u64,
+    pub context: u64,
+    pub args: u64,
+    pub results: u64,
+    // The trap this call ends in, 0 while it succeeds.
+    pub trap: u64,
+}
+
+struct Span {
+    base: u64,
+    size: u64,
+}
+
+pub fn fail(inout trap: u64, in message: Slice[u8]) eff [Ffi[Wasmtime]] {
+    if trap == 0 {
+        trap = Wasmtime::wasmtime_trap_new(in message);
+    }
+}
+
+fn fail_with(inout trap: u64, message: Str) eff [Ffi[Wasmtime]] {
+    fail(inout trap, in message.as_bytes());
+}
+
+pub fn argument(in call: Call, index: u64) -> u32 eff [Ffi[WasmtimeMemory]] {
+    i32_of(call.args +% index *% VALUE_BYTES)
+}
+
+pub fn wide_argument(in call: Call, index: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    i64_of(call.args +% index *% VALUE_BYTES)
+}
+
+pub fn answer(in call: Call, value: u32) eff [Ffi[WasmtimeMemory]] {
+    set_i32(call.results, value);
+}
+
+fn export_item(in call: Call, name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = allocate(1, EXTERN_BYTES);
+    if Wasmtime::wasmtime_caller_export_get(call.caller, in name.as_bytes(), item) == 0 {
+        release(item);
+        return 0;
+    }
+    item
+}
+
+fn drop_item(item: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasmtime_extern_delete(item);
+    release(item);
+}
+
+fn guest_memory(inout call: Call) -> Span eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = export_item(in call, MEMORY_EXPORT);
+    if item == 0 {
+        fail_with(inout call.trap, NO_MEMORY);
+        return Span { base: 0, size: 0 };
+    }
+    let shared = shared_memory_of(item);
+    let span = if shared != 0 {
+        Span {
+            base: Wasmtime::wasmtime_sharedmemory_data(shared),
+            size: Wasmtime::wasmtime_sharedmemory_data_size(shared),
+        }
+    } else if byte_at(item) == EXTERN_MEMORY {
+        Span {
+            base: Wasmtime::wasmtime_memory_data(call.context, item +% EXTERN_HANDLE),
+            size: Wasmtime::wasmtime_memory_data_size(call.context, item +% EXTERN_HANDLE),
+        }
+    } else {
+        fail_with(inout call.trap, NO_MEMORY);
+        Span { base: 0, size: 0 }
+    };
+    drop_item(item);
+    span
+}
+
+// The host address of the `bytes` bytes at `at` of the guest's memory, 0 (with
+// the trap set) when they do not all lie inside it.
+fn guest_address(inout call: Call, at: u32, bytes: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let span = guest_memory(inout call);
+    if span.base == 0 {
+        return 0;
+    }
+    let start = widen_u64(at);
+    if start > span.size || bytes > span.size -% start {
+        let mut message = ChunkSeq::new[u8]();
+        append_str(inout message, OUT_OF_BOUNDS_START);
+        append_hex(inout message, start);
+        message.push(43);
+        append_hex(inout message, bytes);
+        append_str(inout message, OUT_OF_BOUNDS_END);
+        let text = message.as_slice();
+        fail(inout call.trap, in text);
+        return 0;
+    }
+    span.base +% start
+}
+
+pub fn read_guest(inout call: Call, at: u32, bytes: u32) -> ChunkSeq[u8]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let address = guest_address(inout call, at, widen_u64(bytes));
+    if address == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    bytes_at(address, widen_u64(bytes))
+}
+
+pub fn put_bytes(inout call: Call, at: u32, in bytes: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let address = guest_address(inout call, at, bytes.len());
+    if address != 0 {
+        write_bytes(address, in bytes);
+    }
+}
+
+// Copies the `bytes` bytes of host memory at `source` to the guest.
+pub fn put_from(inout call: Call, at: u32, source: u64, bytes: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let address = guest_address(inout call, at, bytes);
+    if address != 0 && bytes > 0 {
+        let _ = Stage2Libc::copy(address, source, bytes);
+    }
+}
+
+pub fn put_byte(inout call: Call, at: u32, value: u8) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let address = guest_address(inout call, at, 1);
+    if address != 0 {
+        write_byte(address, value);
+    }
+}
+
+pub fn put_u32(inout call: Call, at: u32, value: u32)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let address = guest_address(inout call, at, 4);
+    if address != 0 {
+        write_half(address, value);
+    }
+}
+
+pub fn put_u64(inout call: Call, at: u32, value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let address = guest_address(inout call, at, 8);
+    if address != 0 {
+        write_word(address, value);
+    }
+}
+
+// Memory for `bytes` bytes from the guest's `cabi_realloc`, which may grow the
+// guest's memory.
+pub fn guest_alloc(inout call: Call, bytes: u32, align: u32) -> u32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if call.trap != 0 {
+        return 0;
+    }
+    let item = export_item(in call, REALLOC_EXPORT);
+    if item == 0 {
+        fail_with(inout call.trap, NO_REALLOC);
+        return 0;
+    }
+    let args = new_values(REALLOC_PARAMS);
+    set_i32(args, 0);
+    set_i32(args +% VALUE_BYTES, 0);
+    set_i32(args +% 2 *% VALUE_BYTES, align);
+    set_i32(args +% 3 *% VALUE_BYTES, bytes);
+    let result = new_values(1);
+    let failed = call_function(call.context, function_of(item), args, REALLOC_PARAMS, result, 1);
+    let address = match failed {
+        Option::Some(failure) => {
+            let text = failure.message.as_slice();
+            fail(inout call.trap, in text);
+            0
+        },
+        Option::None => i32_of(result),
+    };
+    release(args);
+    release(result);
+    drop_item(item);
+    address
+}
+
+// A copy of `bytes` in the guest.
+pub fn guest_copy(inout call: Call, in bytes: Slice[u8]) -> u32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let address = guest_alloc(inout call, wrapping_u32(bytes.len()), BYTE_ALIGN);
+    if call.trap == 0 {
+        put_bytes(inout call, address, in bytes);
+    }
+    address
+}
+
+// A copy of `bytes` bytes of host memory at `source` in the guest.
+pub fn guest_copy_from(inout call: Call, source: u64, bytes: u64) -> u32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let address = guest_alloc(inout call, wrapping_u32(bytes), BYTE_ALIGN);
+    if call.trap == 0 {
+        put_from(inout call, address, source, bytes);
+    }
+    address
+}

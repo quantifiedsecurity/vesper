@@ -1,0 +1,1178 @@
+// Running a core module: thread 0, the `wasi:thread-spawn` workers and the
+// trap protocol. Each thread has its own store and instance of the module.
+// The instances share the memories the module imports; a memory the module
+// defines is fresh for each thread.
+use self::signal::{Signal, compile_waker, signal_guest};
+use @vesper/wasmtime::{
+    CoreFailure,
+    allocate,
+    byte_at,
+    bytes_at,
+    call_function,
+    compile_module,
+    define_extern,
+    error_message,
+    function_of,
+    i32_of,
+    i64_of,
+    instantiate_module,
+    new_values,
+    release,
+    set_i32,
+    shared_memory_extern,
+    word_at,
+    write_word,
+};
+use self::files::drop_handles;
+use self::guest::{Call, answer, argument, fail};
+use self::memory::{append, append_hex, append_number, append_signed, append_str, c_copy, say};
+use self::module::module_imports;
+use self::process::{Usage, current_rss_kib, now_millis, usage};
+use self::record::{
+    RUN_ABORTED,
+    RUN_ENGINE,
+    RUN_ENTRY,
+    RUN_ENTRY_BYTES,
+    RUN_EXIT,
+    RUN_HANDLES,
+    RUN_HANDLE_COUNT,
+    RUN_HANDLE_ROOM,
+    RUN_LINKER,
+    RUN_LOCK,
+    RUN_MAX_THREADS,
+    RUN_MODULE,
+    RUN_NEXT_TID,
+    RUN_SLABS,
+    RUN_THREADED,
+    RUN_TRAP,
+    RUN_TRAP_BYTES,
+    RUN_WAKER,
+    RUN_WIDE,
+    RUN_WORKERS,
+    RUN_WORKER_COUNT,
+    RUN_WORKER_ROOM,
+    RUN_WORLD,
+    field,
+    lock,
+    push_record,
+    set_field,
+    unlock,
+};
+use self::wasi::{
+    OP_CREATE_DIRECTORY,
+    OP_DROP,
+    OP_GET_ARGUMENTS,
+    OP_GET_DIRECTORIES,
+    OP_GET_ENVIRONMENT,
+    OP_GET_STDERR,
+    OP_GET_STDOUT,
+    OP_INITIAL_CWD,
+    OP_NEXT_ENTRY,
+    OP_OPEN_AT,
+    OP_READ,
+    OP_READ_DIRECTORY,
+    OP_REMOVE_DIRECTORY,
+    OP_RENAME,
+    OP_STAT,
+    OP_STAT_AT,
+    OP_SYNC,
+    OP_UNLINK_FILE,
+    OP_WRITE,
+    OP_WRITE_STREAM,
+    serve,
+};
+
+pub const ENV_MODULE: Str = "env";
+pub const MEM_WORLD: Str = "mem_world";
+// A threaded module's single shared memory, which is the world memory.
+pub const MEM_SINGLE: Str = "memory";
+pub const MEM_SLABS: Str = "mem_slabs";
+pub const THREAD_SPAWN_MODULE: Str = "wasi";
+pub const THREAD_SPAWN_IMPORT: Str = "thread-spawn";
+const DECOMMIT_IMPORT: Str = "vesper_mem_decommit";
+const THREAD_START_EXPORT: Str = "wasi_thread_start";
+// The export thread 0 calls after its entry returns, to stop the module's own
+// worker pool.
+const POOL_STOP_EXPORT: Str = "vesper_pool_stop";
+const ENVIRONMENT: Str = "wasi:cli/environment@0.2.0";
+const PREOPENS: Str = "wasi:filesystem/preopens@0.2.0";
+const TYPES: Str = "wasi:filesystem/types@0.2.0";
+const STDOUT: Str = "wasi:cli/stdout@0.2.0";
+const STDERR: Str = "wasi:cli/stderr@0.2.0";
+const STREAMS: Str = "wasi:io/streams@0.2.0";
+
+// The `decommit` memory selectors.
+const DECOMMIT_WORLD: u64 = 0;
+const DECOMMIT_SLABS: u64 = 1;
+const PAGE_BYTES: u64 = 65536;
+const SPAWN_FAILED: u32 = 4294967295;
+const FIRST_WORKER_TID: u64 = 1;
+// The stack of each worker and of thread 0: Stage 2 recurses deeply.
+const THREAD_STACK_BYTES: u64 = 16777216;
+// How many engine epochs a store may run before it traps: the first
+// increment is the abort signal.
+const EPOCH_TRAP_TICKS: u64 = 1;
+// How long thread 0's return waits for workers to notice the shutdown flag
+// before the host interrupts them.
+const SHUTDOWN_GRACE_MILLIS: u64 = 5000;
+// How often the host repeats the wake-up of an aborted run.
+const ABORT_NUDGE_MICROS: u32 = 5000;
+const JOIN_POLL_MICROS: u32 = 1000;
+const HUGE_PAGE_BATCH: u64 = 33554432;
+const MADV_DONTNEED: i32 = 4;
+const MADV_HUGEPAGE: i32 = 14;
+// `pthread_attr_t` of glibc is 56 bytes on x86-64 and 64 on AArch64.
+const ATTRIBUTE_BYTES: u64 = 64;
+
+// A thread's record: the run, its id and the argument it starts with.
+const THREAD_RUN: u64 = 0;
+const THREAD_TID: u64 = 8;
+const THREAD_START: u64 = 16;
+const THREAD_BYTES: u64 = 24;
+
+// What a host function is called with: the run and which import it is.
+const IMPORT_RUN: u64 = 0;
+const IMPORT_OP: u64 = 8;
+const IMPORT_BYTES: u64 = 16;
+// The imports `build_linker` defines.
+const IMPORT_COUNT: u64 = 24;
+const OP_DECOMMIT: u64 = 100;
+const OP_SPAWN: u64 = 101;
+
+// `wasm_valkind_t`.
+const KIND_I32: u8 = 0;
+const KIND_I64: u8 = 1;
+const WIDE_LETTER: u8 = 73;
+const POINTER_BYTES: u64 = 8;
+const VALUE_BYTES: u64 = 32;
+const EXTERN_BYTES: u64 = 32;
+const EXTERNTYPE_MEMORY: u8 = 3;
+// `wasmtime_val_t`'s kind of an i64.
+const CORE_I64: u8 = 1;
+const SIGN_EXTEND: u64 = 2147483648;
+const HIGH_HALF: u64 = 18446744069414584320;
+
+// What a run is asked to do.
+pub copy struct Options {
+    // 0 when the module's memory is left at Wasmtime's reservation.
+    memory_reservation: u64,
+    cache: bool,
+    huge_pages: bool,
+    epoch_interrupts: bool,
+    max_threads: u64,
+    // How often to sample the run, 0 for never.
+    sample_millis: u64,
+    report: bool,
+}
+
+// A compiled module with fixed engine settings.
+pub struct Prepared {
+    pub engine: u64,
+    pub module: u64,
+    pub threaded: bool,
+    pub compile_millis: u64,
+    pub compile_cpu_millis: u64,
+}
+
+fn text_of(words: Str) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    append_str(inout text, words);
+    text
+}
+
+fn engine_config(in options: Options, threaded: bool) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let config = Wasmtime::wasm_config_new();
+    if config == 0 {
+        return 0;
+    }
+    Wasmtime::wasmtime_config_wasm_threads_set(config, 1);
+    Wasmtime::wasmtime_config_shared_memory_set(config, 1);
+    Wasmtime::wasmtime_config_wasm_multi_memory_set(config, 1);
+    Wasmtime::wasmtime_config_wasm_tail_call_set(config, 1);
+    Wasmtime::wasmtime_config_wasm_gc_set(config, 1);
+    // The epoch interrupt is the trap protocol's stop for running threads: a
+    // module that never spawns one needs no epoch checks, which cost speed in
+    // every loop and call.
+    Wasmtime::wasmtime_config_epoch_interruption_set(config, if threaded { 1 } else { 0 });
+    Wasmtime::wasmtime_config_parallel_compilation_set(config, 1);
+    if options.cache {
+        let error = Wasmtime::wasmtime_config_cache_config_load(config, 0);
+        if error != 0 {
+            let mut line = text_of(CACHE_UNAVAILABLE);
+            let message = error_message(error);
+            let words = message.as_slice();
+            append(inout line, in words);
+            let text = line.as_slice();
+            say(in text);
+        }
+    }
+    if options.memory_reservation != 0 {
+        Wasmtime::wasmtime_config_memory_reservation_set(config, options.memory_reservation);
+    }
+    config
+}
+
+const CACHE_UNAVAILABLE: Str = "vesper-stage2-runner: cache unavailable: ";
+
+// Compiles the core module `bytes`.
+pub fn prepare(in options: Options, in bytes: Slice[u8]) -> Result[Prepared, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let started = now_millis();
+    let cpu_start = usage().cpu_millis;
+    let threaded = options.epoch_interrupts
+        && module_imports(in bytes, THREAD_SPAWN_MODULE, THREAD_SPAWN_IMPORT);
+    let config = engine_config(in options, threaded);
+    let engine = if config == 0 {
+        0
+    } else {
+        Wasmtime::wasm_engine_new_with_config(config)
+    };
+    if engine == 0 {
+        return Result::Err(text_of("engine: Wasmtime refused the configuration"));
+    }
+    match compile_module(engine, in bytes) {
+        Result::Ok(module) => {
+            Result::Ok(
+                Prepared {
+                    engine,
+                    module,
+                    threaded,
+                    compile_millis: now_millis() -% started,
+                    compile_cpu_millis: usage().cpu_millis -% cpu_start,
+                },
+            )
+        },
+        Result::Err(message) => {
+            Wasmtime::wasm_engine_delete(engine);
+            let mut line = text_of("module: ");
+            let words = message.as_slice();
+            append(inout line, in words);
+            Result::Err(line)
+        },
+    }
+}
+
+pub fn release_prepared(in prepared: Prepared) eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_module_delete(prepared.module);
+    Wasmtime::wasm_engine_delete(prepared.engine);
+}
+
+// ---------------------------------------------------------------------------
+// Shared memories and the linker.
+
+// The name of an import, as C holds it: its size and data.
+fn name_bytes(name: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(word_at(name +% WORD_BYTES), word_at(name))
+}
+
+const WORD_BYTES: u64 = 8;
+
+// The type of the shared memory the module imports as `env`.`name`, 0 when it
+// imports none. It lives in `imports`.
+fn memory_import(in imports: ByteVector, name: Str) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for index in 0..imports.size {
+        let import_type = word_at(imports.data +% index *% POINTER_BYTES);
+        let module = name_bytes(Wasmtime::wasm_importtype_module(import_type));
+        let field_name = name_bytes(Wasmtime::wasm_importtype_name(import_type));
+        let module_words = module.as_slice();
+        let field_words = field_name.as_slice();
+        if !module_words.eq(in ENV_MODULE.as_bytes()) || !field_words.eq(in name.as_bytes()) {
+            continue;
+        }
+        let kind = Wasmtime::wasm_importtype_type(import_type);
+        if Wasmtime::wasm_externtype_kind(kind) != EXTERNTYPE_MEMORY {
+            continue;
+        }
+        let memory_type = Wasmtime::wasm_externtype_as_memorytype_const(kind);
+        if Wasmtime::wasmtime_memorytype_isshared(memory_type) != 0 {
+            return memory_type;
+        }
+    }
+    0
+}
+
+fn new_shared_memory(engine: u64, memory_type: u64) -> Result[u64, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if memory_type == 0 {
+        return Result::Ok(0);
+    }
+    let mut memory = OutWord { value: 0 };
+    let error = Wasmtime::wasmtime_sharedmemory_new(engine, memory_type, inout memory);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    Result::Ok(memory.value)
+}
+
+// Creates the run's shared memories from the module's imports.
+fn create_memories(run: u64) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = field(run, RUN_ENGINE);
+    let mut imports = ByteVector { size: 0, data: 0 };
+    Wasmtime::wasmtime_module_imports(field(run, RUN_MODULE), inout imports);
+    let mut world_type = memory_import(in imports, MEM_WORLD);
+    if world_type == 0 {
+        world_type = memory_import(in imports, MEM_SINGLE);
+    }
+    let slabs_type = memory_import(in imports, MEM_SLABS);
+    let wide = world_type != 0 && Wasmtime::wasmtime_memorytype_is64(world_type) != 0;
+    set_field(run, RUN_WIDE, if wide { 1 } else { 0 });
+    let failure = match new_shared_memory(engine, world_type) {
+        Result::Ok(world) => {
+            set_field(run, RUN_WORLD, world);
+            match new_shared_memory(engine, slabs_type) {
+                Result::Ok(slabs) => {
+                    set_field(run, RUN_SLABS, slabs);
+                    Option::None
+                },
+                Result::Err(message) => Option::Some(message),
+            }
+        },
+        Result::Err(message) => Option::Some(message),
+    };
+    Wasmtime::wasm_importtype_vec_delete(inout imports);
+    failure
+}
+
+fn value_type(letter: u8) -> u64 eff [Ffi[Wasmtime]] {
+    Wasmtime::wasm_valtype_new(
+        if letter == WIDE_LETTER {
+            KIND_I64
+        } else {
+            KIND_I32
+        }
+    )
+}
+
+// A vector of value types, one for each letter of `letters`: `i` is i32 and
+// `I` is i64. C takes it over.
+fn fill_types(inout vector: ByteVector, letters: Str) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let words = letters.as_bytes();
+    let count = words.len();
+    let array = allocate(1, (count +% 1) *% POINTER_BYTES);
+    for at in 0..count {
+        if let Option::Some(letter) = words.try_get(at) {
+            write_word(array +% at *% POINTER_BYTES, value_type(letter));
+        }
+    }
+    Wasmtime::wasm_valtype_vec_new(inout vector, count, array);
+    release(array);
+}
+
+// Defines the import `module`.`name` of the signature `params` to `results`,
+// served by `host_call` as the import `op`.
+fn define(
+    run: u64,
+    records: u64,
+    inout used: u64,
+    inout failure: Option[ChunkSeq[u8]],
+    module: Str,
+    name: Str,
+    params: Str,
+    results: Str,
+    op: u64,
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let data = records +% used *% IMPORT_BYTES;
+    used = used +% 1;
+    set_field(data, IMPORT_RUN, run);
+    set_field(data, IMPORT_OP, op);
+    let mut param_types = ByteVector { size: 0, data: 0 };
+    let mut result_types = ByteVector { size: 0, data: 0 };
+    fill_types(inout param_types, params);
+    fill_types(inout result_types, results);
+    let function_type = Wasmtime::wasm_functype_new(inout param_types, inout result_types);
+    let error = Wasmtime::wasmtime_linker_define_func(
+        field(run, RUN_LINKER),
+        in module.as_bytes(),
+        in name.as_bytes(),
+        function_type,
+        host_call,
+        data,
+        0,
+    );
+    Wasmtime::wasm_functype_delete(function_type);
+    if error != 0 {
+        failure = Option::Some(error_message(error));
+    }
+}
+
+// Defines the imports and the shared memories of a run, in `records` of one
+// per import.
+fn build_linker(run: u64, records: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = field(run, RUN_ENGINE);
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    set_field(run, RUN_LINKER, linker);
+    let mut used: u64 = 0;
+    let mut failure: Option[ChunkSeq[u8]] = Option::None;
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        ENVIRONMENT,
+        "get-arguments",
+        "i",
+        "",
+        OP_GET_ARGUMENTS,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        ENVIRONMENT,
+        "get-environment",
+        "i",
+        "",
+        OP_GET_ENVIRONMENT,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        ENVIRONMENT,
+        "initial-cwd",
+        "i",
+        "",
+        OP_INITIAL_CWD,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        PREOPENS,
+        "get-directories",
+        "i",
+        "",
+        OP_GET_DIRECTORIES,
+    );
+    define(run, records, inout used, inout failure, STDOUT, "get-stdout", "", "i", OP_GET_STDOUT);
+    define(run, records, inout used, inout failure, STDERR, "get-stderr", "", "i", OP_GET_STDERR);
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        STREAMS,
+        "[method]output-stream.blocking-write-and-flush",
+        "iiii",
+        "",
+        OP_WRITE_STREAM,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        STREAMS,
+        "[resource-drop]output-stream",
+        "i",
+        "",
+        OP_DROP,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[resource-drop]descriptor",
+        "i",
+        "",
+        OP_DROP,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[resource-drop]directory-entry-stream",
+        "i",
+        "",
+        OP_DROP,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.open-at",
+        "iiiiiii",
+        "",
+        OP_OPEN_AT,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.read",
+        "iIIi",
+        "",
+        OP_READ,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.write",
+        "iiiIi",
+        "",
+        OP_WRITE,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.stat",
+        "ii",
+        "",
+        OP_STAT,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.stat-at",
+        "iiiii",
+        "",
+        OP_STAT_AT,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.sync",
+        "ii",
+        "",
+        OP_SYNC,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.create-directory-at",
+        "iiii",
+        "",
+        OP_CREATE_DIRECTORY,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.remove-directory-at",
+        "iiii",
+        "",
+        OP_REMOVE_DIRECTORY,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.unlink-file-at",
+        "iiii",
+        "",
+        OP_UNLINK_FILE,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.rename-at",
+        "iiiiiii",
+        "",
+        OP_RENAME,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]descriptor.read-directory",
+        "ii",
+        "",
+        OP_READ_DIRECTORY,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        TYPES,
+        "[method]directory-entry-stream.read-directory-entry",
+        "ii",
+        "",
+        OP_NEXT_ENTRY,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        ENV_MODULE,
+        DECOMMIT_IMPORT,
+        "iii",
+        "",
+        OP_DECOMMIT,
+    );
+    define(
+        run,
+        records,
+        inout used,
+        inout failure,
+        THREAD_SPAWN_MODULE,
+        THREAD_SPAWN_IMPORT,
+        "i",
+        "i",
+        OP_SPAWN,
+    );
+    if let Option::Some(message) = failure {
+        return Option::Some(message);
+    }
+    let store = Wasmtime::wasmtime_store_new(engine, 0, 0);
+    let context = Wasmtime::wasmtime_store_context(store);
+    let refused = define_memories(run, context);
+    Wasmtime::wasmtime_store_delete(store);
+    refused
+}
+
+fn define_memory(run: u64, context: u64, name: Str, memory: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if memory == 0 {
+        return Option::None;
+    }
+    let item = shared_memory_extern(memory);
+    let failure = define_extern(field(run, RUN_LINKER), context, ENV_MODULE, name, item);
+    release(item);
+    failure
+}
+
+fn define_memories(run: u64, context: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = field(run, RUN_WORLD);
+    if let Option::Some(message) = define_memory(run, context, MEM_WORLD, world) {
+        return Option::Some(message);
+    }
+    if let Option::Some(message) = define_memory(run, context, MEM_SINGLE, world) {
+        return Option::Some(message);
+    }
+    define_memory(run, context, MEM_SLABS, field(run, RUN_SLABS))
+}
+
+// ---------------------------------------------------------------------------
+// The host functions.
+
+fn decommit(inout call: Call) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let which = widen_u64(argument(in call, 0));
+    let offset = widen_u64(argument(in call, 1));
+    let length = widen_u64(argument(in call, 2));
+    let memory = if which == DECOMMIT_WORLD {
+        field(call.run, RUN_WORLD)
+    } else if which == DECOMMIT_SLABS {
+        field(call.run, RUN_SLABS)
+    } else {
+        0
+    };
+    let mut message = text_of("decommit: ");
+    if which != DECOMMIT_WORLD && which != DECOMMIT_SLABS {
+        append_str(inout message, "no memory ");
+        append_signed(inout message, sign_extended(which));
+    } else if memory == 0 {
+        append_str(inout message, "module has no memory ");
+        append_number(inout message, which);
+    } else if offset % PAGE_BYTES != 0 || length % PAGE_BYTES != 0 {
+        append_range(inout message, offset, length);
+        append_str(inout message, " is not page-aligned");
+    } else if offset +% length > Wasmtime::wasmtime_sharedmemory_data_size(memory) {
+        append_range(inout message, offset, length);
+        append_str(inout message, " is past the memory");
+    } else {
+        if length > 0 {
+            let start = Wasmtime::wasmtime_sharedmemory_data(memory) +% offset;
+            if Stage2Libc::madvise(start, length, MADV_DONTNEED) != 0 {
+                let _ = Stage2Libc::fill(start, 0, length);
+            }
+        }
+        return;
+    }
+    let text = message.as_slice();
+    fail(inout call.trap, in text);
+}
+
+fn append_range(inout message: ChunkSeq[u8], offset: u64, length: u64) {
+    append_hex(inout message, offset);
+    message.push(43);
+    append_hex(inout message, length);
+}
+
+fn sign_extended(value: u64) -> u64 {
+    if value >= SIGN_EXTEND {
+        value | HIGH_HALF
+    } else {
+        value
+    }
+}
+
+// Every import of the module calls this: `env` names the run and the import.
+pub fn host_call(env: u64, caller: u64, args: u64, nargs: u64, results: u64, nresults: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let run = field(env, IMPORT_RUN);
+    let op = field(env, IMPORT_OP);
+    let mut call = Call {
+        run,
+        caller,
+        context: Wasmtime::wasmtime_caller_context(caller),
+        args,
+        results,
+        trap: 0,
+    };
+    if op == OP_SPAWN {
+        let tid = spawn_worker(run, argument(in call, 0));
+        answer(in call, tid);
+    } else if op == OP_DECOMMIT {
+        decommit(inout call);
+    } else {
+        serve(inout call, op);
+    }
+    call.trap
+}
+
+// ---------------------------------------------------------------------------
+// Threads.
+
+// Records the first failure, tells the guest through the control page, wakes
+// parked threads and interrupts running ones. Thread 0 may be parked on a
+// word only a dead worker would have written: the notify wakes it, and the
+// epoch interrupts it the moment it runs Wasm again.
+fn abort(run: u64, in message: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    lock(run);
+    if field(run, RUN_TRAP) == 0 {
+        set_field(run, RUN_TRAP, c_copy(in message));
+        set_field(run, RUN_TRAP_BYTES, message.len());
+    }
+    set_field(run, RUN_ABORTED, 1);
+    unlock(run);
+    signal_guest(run, in Signal::Trapped);
+    if field(run, RUN_THREADED) != 0 {
+        Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+    }
+}
+
+fn aborted(run: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    lock(run);
+    let found = field(run, RUN_ABORTED) != 0;
+    unlock(run);
+    found
+}
+
+fn fail_thread(run: u64, tid: u64, in message: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mut line = text_of("thread ");
+    append_number(inout line, tid);
+    append_str(inout line, " trapped: ");
+    append(inout line, in message);
+    let text = line.as_slice();
+    abort(run, in text);
+}
+
+fn export_of(context: u64, instance: u64, in name: Slice[u8]) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = allocate(1, EXTERN_BYTES);
+    if Wasmtime::wasmtime_instance_export_get(context, instance, in name, item) == 0 {
+        release(item);
+        return 0;
+    }
+    item
+}
+
+// Calls a function with `nargs` values, answering the message of a failure.
+fn call_export(
+    context: u64,
+    item: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match call_function(context, function_of(item), args, nargs, results, nresults) {
+        Option::Some(failure) => Option::Some(failure.message),
+        Option::None => Option::None,
+    }
+}
+
+fn result_count(context: u64, item: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let function = function_of(item);
+    if function == 0 {
+        return 0;
+    }
+    let function_type = Wasmtime::wasmtime_func_type(context, function);
+    let count = word_at(Wasmtime::wasm_functype_results(function_type));
+    Wasmtime::wasm_functype_delete(function_type);
+    count
+}
+
+// Thread 0: the entry, then the module's own pool stop. The entry's first
+// result is the exit status.
+fn run_entry(run: u64, context: u64, instance: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let entry = bytes_at(field(run, RUN_ENTRY), field(run, RUN_ENTRY_BYTES));
+    let name = entry.as_slice();
+    let item = export_of(context, instance, in name);
+    if item == 0 || function_of(item) == 0 {
+        let mut message = text_of("the module exports no `");
+        append(inout message, in name);
+        append_str(inout message, "`");
+        release(item);
+        return Option::Some(message);
+    }
+    let count = result_count(context, item);
+    let results = new_values(count +% 1);
+    let failure = call_export(context, item, 0, 0, results, count);
+    release(item);
+    let found = match failure {
+        Option::Some(message) => Option::Some(message),
+        Option::None => {
+            let exit = if count == 0 {
+                0
+            } else if byte_at(results) == CORE_I64 {
+                i64_of(results)
+            } else {
+                sign_extended(widen_u64(i32_of(results)))
+            };
+            set_field(run, RUN_EXIT, exit);
+            stop_pool(context, instance)
+        },
+    };
+    release(results);
+    found
+}
+
+fn stop_pool(context: u64, instance: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = export_of(context, instance, in POOL_STOP_EXPORT.as_bytes());
+    if item == 0 || function_of(item) == 0 {
+        release(item);
+        return Option::None;
+    }
+    let failure = call_export(context, item, 0, 0, 0, 0);
+    release(item);
+    failure
+}
+
+fn run_worker(context: u64, instance: u64, tid: u64, start: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let item = export_of(context, instance, in THREAD_START_EXPORT.as_bytes());
+    if item == 0 || function_of(item) == 0 {
+        release(item);
+        return Option::Some(text_of("the module exports no `wasi_thread_start`"));
+    }
+    let args = new_values(2);
+    set_i32(args, wrapping_u32(tid));
+    set_i32(args +% VALUE_BYTES, wrapping_u32(start));
+    let failure = call_export(context, item, args, 2, 0, 0);
+    release(args);
+    release(item);
+    failure
+}
+
+// Runs one thread to its end. Any failure aborts the whole run.
+fn run_thread(run: u64, tid: u64, start: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let store = Wasmtime::wasmtime_store_new(field(run, RUN_ENGINE), 0, 0);
+    if store == 0 {
+        fail_thread(run, tid, in "Wasmtime made no store".as_bytes());
+        return;
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    if field(run, RUN_THREADED) != 0 {
+        Wasmtime::wasmtime_context_set_epoch_deadline(context, EPOCH_TRAP_TICKS);
+    }
+    let failure = match instantiate_module(
+        field(run, RUN_LINKER),
+        context,
+        field(run, RUN_MODULE),
+    ) {
+        Result::Ok(instance) => {
+            let outcome = if tid == 0 {
+                run_entry(run, context, instance)
+            } else {
+                run_worker(context, instance, tid, start)
+            };
+            release(instance);
+            outcome
+        },
+        Result::Err(found) => Option::Some(found.message),
+    };
+    if let Option::Some(message) = failure {
+        let text = message.as_slice();
+        fail_thread(run, tid, in text);
+    }
+    Wasmtime::wasmtime_store_delete(store);
+}
+
+pub fn thread_main(record: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let run = field(record, THREAD_RUN);
+    let tid = field(record, THREAD_TID);
+    let start = field(record, THREAD_START);
+    release(record);
+    run_thread(run, tid, start);
+    0
+}
+
+// Starts a thread of the run on a large stack, 0 when the system refuses.
+fn start_thread(run: u64, tid: u64, start: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let record = allocate(1, THREAD_BYTES);
+    set_field(record, THREAD_RUN, run);
+    set_field(record, THREAD_TID, tid);
+    set_field(record, THREAD_START, start);
+    let attributes = allocate(1, ATTRIBUTE_BYTES);
+    let _ = Stage2Libc::pthread_attr_init(attributes);
+    let _ = Stage2Libc::pthread_attr_setstacksize(attributes, THREAD_STACK_BYTES);
+    let mut thread = Word { value: 0 };
+    let refused = Stage2Libc::pthread_create(inout thread, attributes, thread_main, record);
+    let _ = Stage2Libc::pthread_attr_destroy(attributes);
+    release(attributes);
+    if refused != 0 {
+        release(record);
+        return 0;
+    }
+    thread.value
+}
+
+// `wasi:thread-spawn`: starts a worker, or answers `SPAWN_FAILED`.
+fn spawn_worker(run: u64, start: u32) -> u32 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    lock(run);
+    let tid = field(run, RUN_NEXT_TID);
+    let mut answer_ = SPAWN_FAILED;
+    if field(run, RUN_ABORTED) == 0 && tid -% FIRST_WORKER_TID < field(run, RUN_MAX_THREADS) {
+        let thread = start_thread(run, tid, widen_u64(start));
+        if thread != 0 {
+            let at = push_record(
+                run,
+                RUN_WORKERS,
+                RUN_WORKER_COUNT,
+                RUN_WORKER_ROOM,
+                POINTER_BYTES,
+            );
+            write_word(at, thread);
+            set_field(run, RUN_NEXT_TID, tid +% 1);
+            answer_ = wrapping_u32(tid);
+        }
+    }
+    unlock(run);
+    answer_
+}
+
+fn pop_worker(run: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    lock(run);
+    let count = field(run, RUN_WORKER_COUNT);
+    let thread = if count == 0 {
+        0
+    } else {
+        set_field(run, RUN_WORKER_COUNT, count -% 1);
+        word_at(field(run, RUN_WORKERS) +% (count -% 1) *% POINTER_BYTES)
+    };
+    unlock(run);
+    thread
+}
+
+// Asks parked workers to return after thread 0 has, gives them the grace
+// period, then interrupts any still running, and joins all.
+fn shutdown_workers(run: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    signal_guest(run, in Signal::Shutdown);
+    let deadline = now_millis() +% SHUTDOWN_GRACE_MILLIS;
+    loop {
+        let thread = pop_worker(run);
+        if thread == 0 {
+            break;
+        }
+        while Stage2Libc::pthread_tryjoin_np(thread, 0) != 0 {
+            if now_millis() >= deadline && !aborted(run) {
+                // A worker that ignored the flag: interrupt it.
+                lock(run);
+                set_field(run, RUN_ABORTED, 1);
+                unlock(run);
+                Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+                signal_guest(run, in Signal::Wake);
+            }
+            let _ = Stage2Libc::usleep(JOIN_POLL_MICROS);
+        }
+    }
+}
+
+// Transparent huge pages for the growing world memory, in batches so that
+// small growth costs no call. It is advice only.
+fn advise_growth(run: u64, inout advised: u64)
+    eff [Ffi[Wasmtime], Ffi[Stage2Libc], Ffi[WasmtimeMemory]] {
+    let world = field(run, RUN_WORLD);
+    if world == 0 {
+        return;
+    }
+    let size = Wasmtime::wasmtime_sharedmemory_data_size(world);
+    if size -% advised < HUGE_PAGE_BATCH {
+        return;
+    }
+    let data = Wasmtime::wasmtime_sharedmemory_data(world);
+    let _ = Stage2Libc::madvise(data +% advised, size -% advised, MADV_HUGEPAGE);
+    advised = size;
+}
+
+// What a finished run reports.
+pub struct Report {
+    pub exit: u64,
+    pub threads_started: u64,
+    pub peak_rss_kib: u64,
+    pub elapsed_millis: u64,
+    pub execution_cpu_millis: u64,
+}
+
+fn watch_entry(run: u64, thread: u64, in options: Options, started: u64, cpu_start: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mut advised: u64 = 0;
+    let mut next_sample = options.sample_millis;
+    while Stage2Libc::pthread_tryjoin_np(thread, 0) != 0 {
+        if options.huge_pages {
+            advise_growth(run, inout advised);
+        }
+        // Once a thread has trapped, thread 0 may be about to park: a notify
+        // or an epoch bump that landed just before it parked is lost, so
+        // repeat both until it returns.
+        if aborted(run) {
+            signal_guest(run, in Signal::Wake);
+            Wasmtime::wasmtime_engine_increment_epoch(field(run, RUN_ENGINE));
+        }
+        if options.sample_millis != 0 {
+            let wall = now_millis() -% started;
+            if wall >= next_sample {
+                next_sample = wall +% options.sample_millis;
+                print_sample(wall, usage().cpu_millis -% cpu_start, current_rss_kib());
+            }
+        }
+        let _ = Stage2Libc::usleep(ABORT_NUDGE_MICROS);
+    }
+}
+
+fn print_sample(wall: u64, cpu: u64, rss: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let mut line = text_of("vesper-stage2-runner: sample elapsed_ms ");
+    append_number(inout line, wall);
+    append_str(inout line, " cpu_ms ");
+    append_number(inout line, cpu);
+    append_str(inout line, " rss_kib ");
+    append_number(inout line, rss);
+    let text = line.as_slice();
+    say(in text);
+}
+
+fn reset_run(run: u64, in prepared: Prepared, in options: Options) eff [Ffi[WasmtimeMemory]] {
+    set_field(run, RUN_ENGINE, prepared.engine);
+    set_field(run, RUN_MODULE, prepared.module);
+    set_field(run, RUN_THREADED, if prepared.threaded { 1 } else { 0 });
+    set_field(run, RUN_MAX_THREADS, options.max_threads);
+    set_field(run, RUN_NEXT_TID, FIRST_WORKER_TID);
+    set_field(run, RUN_ABORTED, 0);
+    set_field(run, RUN_TRAP, 0);
+    set_field(run, RUN_TRAP_BYTES, 0);
+    set_field(run, RUN_WORKERS, 0);
+    set_field(run, RUN_WORKER_COUNT, 0);
+    set_field(run, RUN_WORKER_ROOM, 0);
+    set_field(run, RUN_WORLD, 0);
+    set_field(run, RUN_SLABS, 0);
+    set_field(run, RUN_WAKER, 0);
+    set_field(run, RUN_HANDLES, 0);
+    set_field(run, RUN_HANDLE_COUNT, 0);
+    set_field(run, RUN_HANDLE_ROOM, 0);
+    set_field(run, RUN_EXIT, 0);
+}
+
+fn end_run(run: u64, records: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    drop_handles(run);
+    let linker = field(run, RUN_LINKER);
+    if linker != 0 {
+        Wasmtime::wasmtime_linker_delete(linker);
+    }
+    for memory in 0..2 {
+        let found = field(run, if memory == 0 { RUN_WORLD } else { RUN_SLABS });
+        if found != 0 {
+            Wasmtime::wasmtime_sharedmemory_delete(found);
+        }
+    }
+    let waker = field(run, RUN_WAKER);
+    if waker != 0 {
+        Wasmtime::wasmtime_module_delete(waker);
+    }
+    release(records);
+    release(field(run, RUN_WORKERS));
+    release(field(run, RUN_TRAP));
+}
+
+// Runs a prepared module once, on fresh shared memories, handles and threads.
+// `run` holds the guest's arguments, variables, preopens and entry.
+pub fn execute(run: u64, in prepared: Prepared, in options: Options) -> Result[Report, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[Stage2Libc]] {
+    let started = now_millis();
+    let cpu_start = usage().cpu_millis;
+    reset_run(run, in prepared, in options);
+    let records = allocate(IMPORT_COUNT, IMPORT_BYTES);
+    if let Option::Some(message) = create_memories(run) {
+        end_run(run, records);
+        return Result::Err(message);
+    }
+    if let Option::Some(message) = build_linker(run, records) {
+        let mut line = text_of("linker: ");
+        let words = message.as_slice();
+        append(inout line, in words);
+        end_run(run, records);
+        return Result::Err(line);
+    }
+    if field(run, RUN_WORLD) != 0 {
+        set_field(run, RUN_WAKER, compile_waker(prepared.engine, field(run, RUN_WIDE) != 0));
+    }
+    let entry_thread = start_thread(run, 0, 0);
+    if entry_thread == 0 {
+        end_run(run, records);
+        return Result::Err(text_of("spawn thread 0 failed"));
+    }
+    watch_entry(run, entry_thread, in options, started, cpu_start);
+    shutdown_workers(run);
+    let trap = field(run, RUN_TRAP);
+    let outcome = if trap != 0 {
+        Result::Err(bytes_at(trap, field(run, RUN_TRAP_BYTES)))
+    } else {
+        Result::Ok(
+            Report {
+                exit: field(run, RUN_EXIT),
+                threads_started: field(run, RUN_NEXT_TID) -% FIRST_WORKER_TID,
+                peak_rss_kib: usage().peak_rss_kib,
+                elapsed_millis: now_millis() -% started,
+                execution_cpu_millis: usage().cpu_millis -% cpu_start,
+            },
+        )
+    };
+    end_run(run, records);
+    outcome
+}

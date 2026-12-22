@@ -39,6 +39,7 @@
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{
+    FAIL_NAME,
     TyKind,
     Vars,
     bind_type_parameters,
@@ -102,6 +103,8 @@ use super::fields::NODE_STR;
 use super::handlers::{
     CLOSURE_TARGET,
     CallSlots,
+    FAIL_LABEL_SHIFT,
+    FAIL_NAME_MASK,
     HANDLER_BASE,
     HANDLER_HOME,
     bound_once,
@@ -3068,6 +3071,7 @@ impl Gen {
         inout self,
         effects: u32,
         tail_ok: bool,
+        generic_ok: bool,
         inout fails: ChunkSeq[u64],
     ) -> (bool, u64) {
         let mut plain = true;
@@ -3080,15 +3084,14 @@ impl Gen {
             let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
             let eff_name = eff.name;
             let ops_s = self.ops;
-            if eff_name == ops_s.fail_ && eff.label == 0 && eff.n == 1 {
-                // `native::fail_only`'s `Fail[E]`: a failure exit.
+            if eff_name == ops_s.fail_ && eff.n == 1 {
+                // `native::fail_only`'s `Fail[E]`: a failure exit, under the
+                // label a labelled capability names.
                 let e = u32_at(in self.ctx.types.items, widen_u64(eff.a));
-                fails.push(widen_u64(default_type(inout self.ctx.types, e)));
-            } else if eff_name == ops_s.fail_ && eff.label != 0 && eff.n == 1 {
-                // A handler's lexical capability (#2657): a nested
-                // graph raises to the handler in scope; `body`
-                // refuses it.
-                captures = inc(captures);
+                fails.push(
+                    widen_u64(default_type(inout self.ctx.types, e))
+                        | wrapping_shl_u64(widen_u64(eff.label), FAIL_LABEL_SHIFT)
+                );
             } else if eff.n == 0
                 && self.ctx.names.has_prefix(eff_name, in FOREIGN_EFFECT_PREFIX.as_bytes())
             {
@@ -3097,9 +3100,12 @@ impl Gen {
                 // A handler's graph sees it under the function's
                 // capability label (`$fncap:f:i`, the checker's
                 // `handler_effects`), which changes nothing here.
-            } else if eff.n == 0 && self.effect_in_scope(eff_name) {
+            } else if (eff.n == 0 || (eff.n == 1 && generic_ok)) && self.effect_in_scope(eff_name) {
                 // An effect a handler in scope takes (#6683): its operations
-                // are performed at the handler (`INST_PERFORM`).
+                // are performed at the handler (`INST_PERFORM`). A graph
+                // planned here may name a generic effect's instance; a
+                // function called directly may not, since no such helper is
+                // expanded in its caller.
             } else if eff.n == 0 && self.is_session_effect(eff_name) {
                 // A bound Pulse/Source session effect: its operations park
                 // the fiber (`INST_SESSION_PARK`).
@@ -3139,7 +3145,7 @@ impl Gen {
         let result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
         let tail_ok = worker_loop_name(in self.ctx.names, f.name);
-        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, inout fails);
+        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, false, inout fails);
         let mut plain = eff_plain;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -3180,7 +3186,12 @@ impl Gen {
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
         let tail_ok = worker_loop_name(in self.ctx.names, f.name);
-        let (eff_plain, eff_captures) = self.body_header_effects(effects, tail_ok, inout h.fails);
+        let (eff_plain, eff_captures) = self.body_header_effects(
+            effects,
+            tail_ok,
+            true,
+            inout h.fails,
+        );
         h.plain = eff_plain;
         h.captures = eff_captures;
         i = add(i, 2);
@@ -4209,7 +4220,7 @@ impl Gen {
         }
         // A handler in scope takes the raise first (#2657).
         let named = self.ctx.types.named0(ty_name);
-        let handled = self.handled_raise(named);
+        let handled = self.handled_raise(named, 0);
         if handled != NONE64 {
             index = handled;
             ty = named;
@@ -4267,8 +4278,10 @@ impl Gen {
     // `instance_capability_key` selects: with an explicit type argument the
     // innermost handler of that type, else the last `Fail` instance of it;
     // without one, by name: the innermost handler, else the row's last
-    // `Fail` instance. False for a labelled capability, an instance of
-    // another type than the error's, or an error of any other shape.
+    // `Fail` instance. A raise on a labelled capability takes the innermost
+    // handler with that label, else the last `Fail` instance of that label
+    // and type. False for an instance of another type than the error's, or
+    // an error of any other shape.
     fn body_raise_call(
         inout self,
         in h: Header,
@@ -4282,7 +4295,7 @@ impl Gen {
         let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
         let cap = self.program.op(add(inc(after), ntypes));
-        if nargs != 1 || ntypes > 1 || cap != 0 {
+        if nargs != 1 || ntypes > 1 {
             return false;
         }
         let base = add(i.a, CALL_ARGS);
@@ -4294,7 +4307,9 @@ impl Gen {
         }
         let t = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let mut index = NONE64;
-        if ntypes == 1 {
+        if cap != 0 {
+            index = self.labelled_instance(in h, t, cap);
+        } else if ntypes == 1 {
             let named = default_type(inout self.ctx.types, n32(self.program.op(inc(after))));
             if named != t {
                 return false;
@@ -4304,13 +4319,13 @@ impl Gen {
                     index = k;
                 }
             }
-            let handled = self.handled_raise(t);
+            let handled = self.handled_raise(t, 0);
             if handled != NONE64 {
                 index = handled;
             }
         } else if !self.hstack.is_empty() {
             let top = self.hstack.len() -% 1;
-            if self.handled_raise(t) != add(HANDLER_BASE, top) {
+            if self.handled_raise(t, 0) != add(HANDLER_BASE, top) {
                 return false;
             }
             index = add(HANDLER_BASE, top);
@@ -4405,6 +4420,24 @@ impl Gen {
         inline_callee_in(in self.fn_by_name, name)
     }
 
+    // Where a `Fail` instance of type `t` under `label` goes: the handler in
+    // scope that takes it (#2657), else the last of the function's own
+    // instances of that type and, for a labelled one, that label.
+    fn labelled_instance(inout self.{ctx.types, hstack}, in h: Header, t: u32, label: u64) -> u64 {
+        let handled = self.handled_raise(t, label);
+        if handled != NONE64 {
+            return handled;
+        }
+        let mut index = NONE64;
+        for j in 0..h.fails.len() {
+            let own = u64_at(in h.fails, j);
+            if n32(own & FAIL_NAME_MASK) == t && (label == 0 || own >> FAIL_LABEL_SHIFT == label) {
+                index = j;
+            }
+        }
+        index
+    }
+
     // A `fail_only` callee's record and re-raise (`call_function_into`,
     // `reraise_status`): the record's size (`fail_record_size`: a tag
     // word and the largest payload), then for each of the callee's `Fail`
@@ -4422,18 +4455,9 @@ impl Gen {
         extra.push(callee_fails.len());
         let mut payload = RECORD_WORD;
         for k in 0..callee_fails.len() {
-            let t = n32(u64_at(in callee_fails, k));
-            let mut index = NONE64;
-            for j in 0..h.fails.len() {
-                if n32(u64_at(in h.fails, j)) == t {
-                    index = j;
-                }
-            }
-            // A handler in scope takes the raise first (#2657).
-            let handled = self.handled_raise(t);
-            if handled != NONE64 {
-                index = handled;
-            }
+            let instance = u64_at(in callee_fails, k);
+            let t = n32(instance & FAIL_NAME_MASK);
+            let index = self.labelled_instance(in h, t, instance >> FAIL_LABEL_SHIFT);
             if index == NONE64 {
                 return false;
             }
@@ -6637,7 +6661,11 @@ impl Gen {
         } else if i.op == Op::Call && self.effect_depth(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_PERFORM;
             let callee_sym = n32(self.program.op(i.a));
-            let (depth, index, forwarded) = self.effect_site(callee_sym);
+            let type_arg = self.call_type_arg(i);
+            let (depth, index, forwarded) = self.effect_site(callee_sym, type_arg);
+            if depth == NONE64 {
+                return false;
+            }
             if !self.body_perform(
                 in h,
                 i,
@@ -6713,7 +6741,8 @@ impl Gen {
         } else if i.op == Op::Indirect && self.site_target != 0 {
             // `invoke_tag` with one target (#5717): a direct call of the
             // function, in a dispatch block. Its arguments are scalars read
-            // `in`, and it neither fails nor writes a stored result.
+            // `in`, and it writes no stored result. A target that fails is
+            // called as a `fail_only` callee is, its failure raised again.
             kind = INST_CALL;
             indirect = true;
             callee_value = self.body_value(in h, self.program.op(i.a));
@@ -6731,14 +6760,19 @@ impl Gen {
                 inout ch_fails,
             );
             let may_fail = !ch_fails.is_empty();
-            self.recycle_words(sink ch_fails);
             let n = self.program.op(inc(i.a));
-            if !ch_plain || may_fail || self.body_never(ch_result) {
+            if !ch_plain || self.body_never(ch_result) {
                 return false;
+            }
+            if may_fail {
+                kind = INST_FAIL_CALL;
             }
             let product = self.body_lane(i.ty) == LANE_PRODUCT;
             extra.push(call);
             if self.body_has_inout(i, n) {
+                if may_fail {
+                    return false;
+                }
                 kind = INST_INOUT_CALL;
                 if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                     return false;
@@ -6770,6 +6804,10 @@ impl Gen {
                     }
                 );
             }
+            if may_fail && !self.body_reraise(in h, in ch_fails, inout extra) {
+                return false;
+            }
+            self.recycle_words(sink ch_fails);
         } else if i.op == Op::Call {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
@@ -12605,7 +12643,8 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
 }
 
 // Whether function `f` is `native::inline_function_param`'s: a function with
-// an empty effect row that takes a function value and does not return one
+// an effect row of foreign effects and `Fail` instances only (or an empty one)
+// that takes a function value and does not return one
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
 // bounds), as the walk inlines it. The workers prelude's `parallel_for` has a
 // row variable and counts too (`worker_loop_name`, #7144).
@@ -12640,7 +12679,11 @@ fn inline_function_param(
     }
     for k in 0..widen_u64(row.n) {
         let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
-        if eff.label != 0 || !ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+        // A `Fail` is raised through the caller's own instances.
+        let fails = eff.n == 1 && ctx.names.spells(eff.name, in FAIL_NAME.as_bytes());
+        if eff.label != 0
+            || !(fails || ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()))
+        {
             return false;
         }
     }
