@@ -247,13 +247,7 @@ impl KafkaConnection {
         partition: i32,
         records: Vec<KafkaRecord>,
     ) -> Result<i64, Error> {
-        let batch = self.run(|_| {
-            super::wire::encode_batch(
-                &records,
-                self.cfg.compression,
-                super::wire::ProducerStamp::NONE,
-            )
-        })?;
+        let batch = self.run(|_| super::wire::encode_batch(&records, self.cfg.compression))?;
         self.run(|c| c.produce(topic, partition, None, &batch))
     }
 

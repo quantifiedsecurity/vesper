@@ -3,7 +3,7 @@
 //! producer; [`Client`] makes its requests.
 use super::client::{Client, GroupOffsets};
 use super::codec;
-use super::wire::{Fail, KResult, KafkaCompression, KafkaRecord, compress, encode_records};
+use super::wire::{Fail, KResult, KafkaCompression, KafkaRecord, Packed};
 use crate::Error;
 use crate::port::channel_binding as channel;
 use std::time::Duration;
@@ -61,24 +61,28 @@ impl ProducerState {
     ) -> KResult<Vec<u8>> {
         client.register_partition(&mut self.core, topic, partition)?;
         let count = i64::try_from(records.len()).map_err(|_| Fail::Local(Error::Overflow))?;
-        let base_ts = records.iter().map(|r| r.timestamp).min().unwrap_or(0);
-        let max_ts = records.iter().map(|r| r.timestamp).max().unwrap_or(0);
-        let payload = if records.is_empty() {
-            Vec::new()
-        } else {
-            compress(self.compression, &encode_records(records, base_ts)?)?
-        };
+        let packed = Packed::new(records)?;
+        let codec = i64::from(self.compression.code());
+        let refused = |e| codec::producer_fail(e, &[], "producer");
+        let payload = channel::payload_of(
+            &packed.data,
+            &packed.meta,
+            &packed.sizes,
+            codec,
+            packed.base_ts,
+        )
+        .map_err(refused)?;
         channel::transaction_prepare(
             &mut self.core,
             topic.as_bytes(),
             i64::from(partition),
             &payload,
-            i64::from(self.compression.code()),
+            codec,
             count,
-            base_ts,
-            max_ts,
+            packed.base_ts,
+            packed.max_ts,
         )
-        .map_err(|e| codec::producer_fail(e, &[], "producer"))
+        .map_err(refused)
     }
 
     /// Deliver a prepared batch.

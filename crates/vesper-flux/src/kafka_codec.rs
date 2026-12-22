@@ -34,6 +34,7 @@ const NOT_TRANSACTIONAL: u64 = 11;
 const TRANSACTION_OPEN: u64 = 12;
 const NO_TRANSACTION: u64 = 13;
 const PRODUCE_RESPONSE: u64 = 15;
+const ZSTD_ENCODE: u64 = 16;
 
 /// Why a reply the broker accepted cannot be read, by the reasons the Vesper
 /// decoders raise.
@@ -93,6 +94,7 @@ pub(crate) fn producer_fail(
         E::WireProtocol(TRANSACTION_OPEN) => local("transaction already open"),
         E::WireProtocol(NO_TRANSACTION) => local("no open transaction"),
         E::WireProtocol(PRODUCE_RESPONSE) => Fail::Proto("produce response"),
+        E::WireProtocol(ZSTD_ENCODE) => local("zstd"),
         other => coded(port_error(other), body, |_| what.to_string()),
     }
 }

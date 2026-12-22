@@ -404,138 +404,69 @@ pub(crate) fn channel_fail(e: channel::ChannelError) -> Fail {
 // Record batches
 // ----------------------------------------------------------------------
 
-/// Bytes of a varint at most.
-const MAX_VARINT_BYTES: usize = 10;
-/// Encoded bytes a record takes at most beyond its key, value and header
-/// bytes: six varints (length, timestamp, offset, key, value and header
-/// count) and the attributes byte; and two varints per header.
-const RECORD_OVERHEAD_BYTES: usize = 6 * MAX_VARINT_BYTES + 1;
-const HEADER_OVERHEAD_BYTES: usize = 2 * MAX_VARINT_BYTES;
-/// `kw_encode_records`' words per record: timestamp, key length, value
+/// `@vesper/flux-client`'s words per record: timestamp, key length, value
 /// length and header count.
 const META_WORDS: usize = 4;
 
-/// The attribute bit of a transactional batch.
-const ATTR_TRANSACTIONAL: i16 = 1 << 4;
-
-/// Producer identity stamped on a batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProducerStamp {
-    pub(crate) id: i64,
-    pub(crate) epoch: i16,
-    pub(crate) sequence: i32,
-    pub(crate) transactional: bool,
-}
-impl ProducerStamp {
-    pub(crate) const NONE: Self = Self {
-        id: -1,
-        epoch: -1,
-        sequence: -1,
-        transactional: false,
-    };
+/// Records packed as the Vesper batch encoders read them
+/// (`vesper/client/src/encode.ves`), with their first and last timestamps.
+pub(crate) struct Packed {
+    pub(crate) data: Vec<u8>,
+    pub(crate) meta: Vec<i64>,
+    pub(crate) sizes: Vec<i64>,
+    pub(crate) base_ts: i64,
+    pub(crate) max_ts: i64,
 }
 
-/// The records of one batch in the v2 record format, offset deltas
-/// `0..records.len()`: packed here and encoded by the Vesper port
-/// (`kw_encode_records`, vesper/src/kafka_wire.ves).
-pub(crate) fn encode_records(records: &[KafkaRecord], base_ts: i64) -> KResult<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut meta = Vec::with_capacity(records.len() * META_WORDS);
-    let mut hdr = Vec::new();
-    // Every varint takes at most 10 bytes: per record the length,
-    // timestamp, offset, key, value and header-count varints and the
-    // attributes byte, and two varints per header.
-    let mut bound = 0usize;
-    let len_of = |b: &[u8]| i64::try_from(b.len()).map_err(|_| Fail::Local(Error::Overflow));
-    for r in records {
-        meta.push(r.timestamp);
-        for field in [&r.key, &r.value] {
-            match field {
-                None => meta.push(NULL_LENGTH),
-                Some(b) => {
-                    meta.push(len_of(b)?);
-                    data.extend_from_slice(b);
+impl Packed {
+    pub(crate) fn new(records: &[KafkaRecord]) -> KResult<Self> {
+        let len_of = |b: &[u8]| i64::try_from(b.len()).map_err(|_| Fail::Local(Error::Overflow));
+        let mut out = Self {
+            data: Vec::new(),
+            meta: Vec::with_capacity(records.len() * META_WORDS),
+            sizes: Vec::new(),
+            base_ts: records.iter().map(|r| r.timestamp).min().unwrap_or(0),
+            max_ts: records.iter().map(|r| r.timestamp).max().unwrap_or(0),
+        };
+        for r in records {
+            out.meta.push(r.timestamp);
+            for field in [&r.key, &r.value] {
+                match field {
+                    None => out.meta.push(NULL_LENGTH),
+                    Some(b) => {
+                        out.meta.push(len_of(b)?);
+                        out.data.extend_from_slice(b);
+                    }
                 }
             }
+            out.meta.push(r.headers.len() as i64);
+            for (k, v) in &r.headers {
+                out.sizes.push(len_of(k.as_bytes())?);
+                out.sizes.push(len_of(v)?);
+                out.data.extend_from_slice(k.as_bytes());
+                out.data.extend_from_slice(v);
+            }
         }
-        meta.push(r.headers.len() as i64);
-        for (k, v) in &r.headers {
-            hdr.push(len_of(k.as_bytes())?);
-            hdr.push(len_of(v)?);
-            data.extend_from_slice(k.as_bytes());
-            data.extend_from_slice(v);
-        }
-        bound += RECORD_OVERHEAD_BYTES + HEADER_OVERHEAD_BYTES * r.headers.len();
+        Ok(out)
     }
-    let mut out = vec![0u8; bound + data.len()];
-    let n = crate::port::binding::kw_encode_records(
-        &data,
-        &meta,
-        &hdr,
-        records.len() as u64,
-        base_ts,
-        &mut out,
-    );
-    let n = usize::try_from(n).map_err(|_| Fail::Local(Error::Overflow))?;
-    if n > out.len() {
-        return Err(Fail::Local(Error::Overflow));
-    }
-    out.truncate(n);
-    Ok(out)
 }
 
-/// Encode a v2 record batch (base offset 0).
+/// A v2 record batch (base offset 0) of a producer without an identity.
 pub(crate) fn encode_batch(
     records: &[KafkaRecord],
     compression: KafkaCompression,
-    stamp: ProducerStamp,
 ) -> KResult<Vec<u8>> {
-    if records.is_empty() {
-        return Err(Fail::Local(Error::Kafka("empty batch")));
-    }
-    let count = i32::try_from(records.len()).map_err(|_| Fail::Local(Error::Overflow))?;
-    let base_ts = records.iter().map(|r| r.timestamp).min().unwrap_or(0);
-    let max_ts = records.iter().map(|r| r.timestamp).max().unwrap_or(0);
-    let raw = encode_records(records, base_ts)?;
-    let payload = compress(compression, &raw)?;
-    let mut attributes = compression.code();
-    if stamp.transactional {
-        attributes |= ATTR_TRANSACTIONAL;
-    }
-    // The frame carries its CRC-32C, computed in the port.
-    crate::port::binding::kw_batch_frame(
-        &payload,
-        i64::from(attributes),
-        i64::from(count),
-        base_ts,
-        max_ts,
-        stamp.id,
-        i64::from(stamp.epoch),
-        i64::from(stamp.sequence),
+    let p = Packed::new(records)?;
+    channel::batch_of(
+        &p.data,
+        &p.meta,
+        &p.sizes,
+        i64::from(compression.code()),
+        p.base_ts,
+        p.max_ts,
     )
-    .map_err(|_| Fail::Local(Error::Overflow))
+    .map_err(|e| super::codec::producer_fail(e, &[], "producer"))
 }
-
-// ----------------------------------------------------------------------
-// Compression
-// ----------------------------------------------------------------------
-
-pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
-    use crate::port::binding as port;
-    Ok(match codec {
-        KafkaCompression::None => raw.to_vec(),
-        KafkaCompression::Gzip => port::kw_gzip_encode(raw),
-        KafkaCompression::Snappy => port::kw_snappy_encode(raw),
-        KafkaCompression::Lz4 => port::kw_lz4_encode(raw),
-        KafkaCompression::Zstd => {
-            port::kw_zstd_encode(raw).map_err(|_| Fail::Local(Error::Kafka("zstd")))?
-        }
-    })
-}
-
-// ----------------------------------------------------------------------
-// Fetch filtering
-// ----------------------------------------------------------------------
 
 #[cfg(test)]
 #[path = "kafka_compression_tests.rs"]
@@ -617,7 +548,7 @@ mod tests {
     #[test]
     fn encoded_batches_carry_the_crc32c() {
         let records: Vec<_> = (0..40).map(rec).collect();
-        let batch = encode_batch(&records, KafkaCompression::None, ProducerStamp::NONE).unwrap();
+        let batch = encode_batch(&records, KafkaCompression::None).unwrap();
         let stored = u32::from_be_bytes(batch[TEST_CRC_AT].try_into().unwrap());
         assert_eq!(stored, crc32c::crc32c(&batch[TEST_ATTRIBUTES_AT..]));
     }

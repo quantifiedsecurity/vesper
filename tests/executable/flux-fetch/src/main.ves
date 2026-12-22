@@ -1,17 +1,11 @@
 // The Fetch decoder gives each recorded reply its recorded answer: the same
 // records in every codec, the same hidden aborted transactions and the same
-// refusals of damaged batches. Records the Vesper encoders write in each
-// codec come back whole.
+// refusals of damaged batches. The Produce encoder writes the recorded batch
+// in each codec, and its records come back whole.
 
 use @vesper/flux-client::{Fetched, client_fetch};
+use @vesper/flux-client::encode::records_batch;
 use @vesper/flux-codec-text::{digest, next_line, put_word, repeated, same};
-use @vesper/flux-compression::CompressionError;
-use @vesper/flux-compression::gzip::gzip_encode;
-use @vesper/flux-compression::lz4::encode_frame;
-use @vesper/flux-compression::snappy::encode_xerial;
-use @vesper/flux-compression::zstd::zstd_encode;
-use @vesper/flux-records::batch_frame;
-use @vesper/flux-records::kafka_wire::encode_records;
 use @vesper/flux-wire::KwErr;
 
 const WORD_BYTES: u64 = 8;
@@ -36,11 +30,7 @@ const MAX_DECODED: u64 = 1048576;
 // The exit statuses of a replay whose round trip fails, or that disagrees with
 // a recorded case (that case's number past this one).
 const EXIT_ROUND_TRIP: u64 = 1;
-// Compression codec ids of a batch's attributes.
-const NO_CODEC: i64 = 0;
-const GZIP_CODEC: i64 = 1;
-const SNAPPY_CODEC: i64 = 2;
-const LZ4_CODEC: i64 = 3;
+// Compression codec ids of a batch's attributes, from none to zstd.
 const CODECS: i64 = 5;
 // The round trip's records: an index as the key, three batch texts as the
 // value (null every thirteenth) and one header naming the index.
@@ -48,8 +38,6 @@ const RECORDS: u64 = 2048;
 const NULL_EVERY: u64 = 13;
 const VALUE_TEXTS: u64 = 3;
 const HEADER_NAME: Str = "trace";
-// Bytes a record takes at most beyond its key, value and header.
-const RECORD_ROOM: u64 = 96;
 
 fn word_at(in bytes: Slice[u8], start: u64) -> u64 {
     let mut value: u64 = 0;
@@ -196,8 +184,15 @@ fn key_of(index: u64) -> ChunkSeq[u8] {
     key
 }
 
-// The records in the v2 record format.
-fn encoded_records() -> ChunkSeq[u8] {
+// The records as the batch encoder reads them: their bytes, four words a
+// record (timestamp, key length, value length, header count) and two a header.
+struct Packed {
+    data: ChunkSeq[u8],
+    meta: ChunkSeq[i64],
+    sizes: ChunkSeq[i64],
+}
+
+fn packed_records() -> Packed {
     let value = repeated(VALUE_TEXTS);
     let mut data = ChunkSeq::new[u8]();
     let mut meta = ChunkSeq::new[i64]();
@@ -219,34 +214,7 @@ fn encoded_records() -> ChunkSeq[u8] {
         data.extend(in HEADER_NAME.as_bytes());
         put_word(inout data, i);
     }
-    let mut r#out = ChunkSeq::new[u8]();
-    r#out.resize(data.len() +% RECORDS *% RECORD_ROOM, 0);
-    let size = encode_records(
-        in data.as_slice(),
-        in meta.as_slice(),
-        in sizes.as_slice(),
-        RECORDS,
-        0,
-        inout r#out.as_slice_mut(),
-    );
-    r#out.truncate(if size <= r#out.len() { size } else { 0 });
-    r#out
-}
-
-fn packed(codec: i64, in raw: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
-    if codec == GZIP_CODEC {
-        gzip_encode(in raw)
-    } else if codec == SNAPPY_CODEC {
-        encode_xerial(in raw)
-    } else if codec == LZ4_CODEC {
-        encode_frame(in raw)
-    } else if codec == NO_CODEC {
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.extend(in raw);
-        bytes
-    } else {
-        zstd_encode(in raw)
-    }
+    Packed { data, meta, sizes }
 }
 
 // A Fetch v11 reply holding `batch` for partition 0 of the topic "t".
@@ -324,26 +292,20 @@ fn read_back(in reply: Slice[u8]) -> bool eff [Fail[KwErr]] {
     all_records(in fetched)
 }
 
-fn codec_round_trips(codec: i64, in raw: Slice[u8]) -> bool {
-    handle Fail[CompressionError] in {
-        let payload = packed(codec, in raw);
-        handle Fail[KwErr] in {
-            let batch = batch_frame(
-                in payload.as_slice(),
-                codec,
-                wrapping_i64(RECORDS),
-                0,
-                wrapping_i64(RECORDS -% 1),
-                -1,
-                -1,
-                -1,
-            );
-            let reply = reply_of(in batch.as_slice());
-            read_back(in reply.as_slice())
-        } with {
-            return value => value,
-            raise(_, _) => false,
-        }
+// The encoder writes the recorded batch, and a Fetch of it reads the records.
+fn codec_round_trips(codec: i64, in records: Packed, in expected: Slice[u8]) -> bool {
+    handle Fail[KwErr] in {
+        let batch = records_batch(
+            in records.data.as_slice(),
+            in records.meta.as_slice(),
+            in records.sizes.as_slice(),
+            codec,
+            0,
+            wrapping_i64(RECORDS -% 1),
+        );
+        let written = digest(in batch.as_slice());
+        let reply = reply_of(in batch.as_slice());
+        same(in written.as_slice(), in expected) && read_back(in reply.as_slice())
     } with {
         return value => value,
         raise(_, _) => false,
@@ -351,18 +313,21 @@ fn codec_round_trips(codec: i64, in raw: Slice[u8]) -> bool {
 }
 
 fn every_codec_round_trips() -> bool {
-    let raw = encoded_records();
-    let mut codec = NO_CODEC;
+    let text = include_str("data/batches.golden").as_bytes();
+    let records = packed_records();
+    let mut at: u64 = 0;
+    let mut codec: i64 = 0;
     loop {
         if codec == CODECS {
             break;
         }
-        if !codec_round_trips(codec, in raw.as_slice()) {
+        let expected = next_line(in text, inout at);
+        if !codec_round_trips(codec, in records, in expected.as_slice()) {
             return false;
         }
         codec = codec +% 1;
     }
-    true
+    at == text.len()
 }
 
 pub fn main() -> u64 {

@@ -2976,6 +2976,7 @@ unsafe extern "C" {
     fn vesper_flux_channel_vesper__flux_2tls__TlsClient_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2tls__record__RecordKey_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__warp_2tls__schedule__HandshakeKeys_drop(value: *mut u64) -> i64;
+    fn vesper_flux_channel_batch_of(data: *mut u64, meta: *mut u64, sizes: *mut u64, codec: i64, base_ts: i64, max_ts: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_channel_add_partition(channel: *mut u64, routes: *mut u64, producer: *mut u64, topic: *mut u64, partition: i64, cid: *mut u64, max_response: i64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_channel_authenticate(channel: *mut u64, mechanism: *mut u64, correlation: i64, client: *mut u64, user: *mut u64, password: *mut u64, max_rounds: i64, max_response: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_channel_call(channel: *mut u64, request: *mut u64, max_response: i64, fail: *mut u64) -> i64;
@@ -3058,6 +3059,7 @@ unsafe extern "C" {
     fn vesper_flux_channel_membership_adopt(m: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_new(result: *mut u64, group: *mut u64, has_instance: i64, instance: *mut u64, session_ms: i64, rebalance_ms: i64, topics: *mut u64, lengths: *mut u64, partitions: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_poll(result: *mut u64, member: *mut u64, cut: i64, published: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_payload_of(data: *mut u64, meta: *mut u64, sizes: *mut u64, codec: i64, base_ts: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_pem_anchors(pem: *mut u64) -> i64;
     fn vesper_flux_channel_refusal_new(result: *mut u64) -> i64;
     fn vesper_flux_channel_routes_bootstrap(routes: *mut u64, host: *mut u64, port: i64) -> i64;
@@ -3103,6 +3105,20 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_flux_channel_live_allocations() }
+}
+
+/// Calls `batch_of` of the Vesper library `flux_channel` (`vesper_flux_channel_batch_of`).
+pub fn batch_of(data: &[u8], meta: &[i64], sizes: &[i64], codec: i64, base_ts: i64, max_ts: i64) -> Result<Vec<u8>, vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_batch_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(meta, |view_meta| vesper_port_abi::with_slice(sizes, |view_sizes| unsafe { vesper_flux_channel_batch_of(view_data, view_meta, view_sizes, codec as i64, base_ts as i64, max_ts as i64, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_batch_of"),
+    }
 }
 
 /// Calls `channel_add_partition` of the Vesper library `flux_channel` (`vesper_flux_channel_channel_add_partition`).
@@ -4244,6 +4260,20 @@ pub fn membership_poll(member: &vesper__flux_2client__Member, cut: u64, publishe
         0 => Ok(<vesper__flux_2client__GroupAction as Abi>::get(&result[0..])),
         1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_channel_membership_poll"),
+    }
+}
+
+/// Calls `payload_of` of the Vesper library `flux_channel` (`vesper_flux_channel_payload_of`).
+pub fn payload_of(data: &[u8], meta: &[i64], sizes: &[i64], codec: i64, base_ts: i64) -> Result<Vec<u8>, vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_payload_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(meta, |view_meta| vesper_port_abi::with_slice(sizes, |view_sizes| unsafe { vesper_flux_channel_payload_of(view_data, view_meta, view_sizes, codec as i64, base_ts as i64, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_payload_of"),
     }
 }
 

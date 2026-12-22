@@ -57,7 +57,7 @@ const REPLAY_LEADER: i64 = 1;
 
 /// Rebuild each request from its input and read the captured reply.
 fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
-    use super::{KafkaRecord, encode_records};
+    use super::{KafkaRecord, Packed};
     use crate::port::channel_binding as channel;
     let cid = REPLAY_CLIENT.as_bytes();
     let topic = REPLAY_TOPIC.as_bytes();
@@ -98,7 +98,15 @@ fn exercise_broker(mut exchange: impl FnMut(&[u8]) -> Vec<u8>) {
             timestamp: REPLAY_TIMESTAMP,
             ..Default::default()
         };
-        let raw = encode_records(std::slice::from_ref(&record), REPLAY_TIMESTAMP).unwrap();
+        let packed = Packed::new(std::slice::from_ref(&record)).unwrap();
+        let raw = channel::payload_of(
+            &packed.data,
+            &packed.meta,
+            &packed.sizes,
+            i64::from(super::KafkaCompression::None.code()),
+            REPLAY_TIMESTAMP,
+        )
+        .unwrap();
         let payload = (codec.encode)(&raw);
         let batch = binding::kw_batch_frame(
             &payload,
