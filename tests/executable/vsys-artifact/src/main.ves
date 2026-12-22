@@ -1,0 +1,224 @@
+// Each case of the golden is a header `=== <name>`, a Loom.lock on one line,
+// request lines, a `---` line and the recorded answer. The answer's first line
+// is the lock as it is read back, or why it is refused; then one line per
+// request. A request is `check <package> <module> <target> <kind> <archive>
+// <bytes>` or `name <library> <target>`. The exit status is the number of cases
+// whose answer differs; each of those is printed.
+use @vesper-std/process::{stdout_handle, write_all};
+use @vesper/loom-admission::vsys_artifact::{check_vsys_artifact, static_archive_name};
+use @vesper/loom-calculus::lock_json::solution_from_json;
+use @vesper/manifest-core::vsys_artifacts::{
+    KIND_BUNDLED,
+    KIND_STATIC,
+    VsysArtifact,
+    vsys_artifacts,
+};
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const HEADER: Str = "=== ";
+const SEPARATOR: Str = "---";
+const CHECK: Str = "check";
+const NAME: Str = "name";
+const ADMITTED: Str = "admitted";
+// The fields of a `check` request after the word itself, and of a `name` one.
+const CHECK_FIELDS: u64 = 6;
+const NAME_FIELDS: u64 = 2;
+// The golden records at least this many cases.
+const LEAST_CASES: u64 = 14;
+// The exit statuses that are not a count of differing cases.
+const TOO_FEW_CASES: u64 = 250;
+const MOST_DIFFERENCES: u64 = 249;
+
+fn golden() -> Str {
+    include_str("data/vsys-artifact.golden")
+}
+
+// The end of the line starting at `start`.
+fn line_end(in text: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < text.len() && text.try_get(at).unwrap_or(NEWLINE) != NEWLINE {
+        at = at +% 1;
+    }
+    at
+}
+
+fn begins(in text: Slice[u8], start: u64, end: u64, in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if end -% start < bytes.len() {
+        return false;
+    }
+    text[start..(start +% bytes.len())].eq(in bytes)
+}
+
+fn is_line(in text: Slice[u8], start: u64, end: u64, in line: Str) -> bool {
+    end -% start == line.len() && begins(in text, start, end, in line)
+}
+
+// The space-separated fields of `text[start..end]`: their starts and ends.
+fn fields(in text: Slice[u8], start: u64, end: u64) -> ChunkSeq[u64] {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut from = start;
+    let mut at = start;
+    while at <= end {
+        if at == end || text.try_get(at).unwrap_or(SPACE) == SPACE {
+            spans.push(from);
+            spans.push(at);
+            from = at +% 1;
+        }
+        at = at +% 1;
+    }
+    spans
+}
+
+fn field(in spans: Slice[u64], i: u64) -> (u64, u64) {
+    (spans.try_get(i *% 2).unwrap_or(0), spans.try_get((i *% 2) +% 1).unwrap_or(0))
+}
+
+// The answer to the request line `text[start..end]`.
+fn answer_request(
+    in text: Slice[u8],
+    start: u64,
+    end: u64,
+    in rows: ChunkSeq[VsysArtifact],
+    inout r#out: ChunkSeq[u8],
+) {
+    let spans = fields(in text, start, end);
+    let count = spans.len() / 2;
+    let (ws, we) = field(in spans.as_slice(), 0);
+    if is_line(in text, ws, we, in CHECK) && count == CHECK_FIELDS +% 1 {
+        let (ps, pe) = field(in spans.as_slice(), 1);
+        let (ms, me) = field(in spans.as_slice(), 2);
+        let (ts, te) = field(in spans.as_slice(), 3);
+        let (ks, ke) = field(in spans.as_slice(), 4);
+        let (as_, ae) = field(in spans.as_slice(), 5);
+        let (bs, be) = field(in spans.as_slice(), 6);
+        let kind = if is_line(in text, ks, ke, in KIND_BUNDLED) {
+            KIND_BUNDLED
+        } else {
+            KIND_STATIC
+        };
+        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if check_vsys_artifact(
+            in rows.as_slice(),
+            in text[ps..pe],
+            in text[ms..me],
+            in text[ts..te],
+            in kind,
+            in text[as_..ae],
+            in text[bs..be],
+            inout error,
+        ) {
+            r#out.extend(in ADMITTED.as_bytes());
+        } else {
+            r#out.extend(in error.as_slice());
+        }
+    } else if is_line(in text, ws, we, in NAME) && count == NAME_FIELDS +% 1 {
+        let (ls, le) = field(in spans.as_slice(), 1);
+        let (ts, te) = field(in spans.as_slice(), 2);
+        let name = static_archive_name(in text[ls..le], in text[ts..te]);
+        r#out.extend(in name.as_slice());
+    }
+    r#out.push(NEWLINE);
+}
+
+struct Case {
+    name_start: u64,
+    name_end: u64,
+    lock_start: u64,
+    lock_end: u64,
+    requests_end: u64,
+    expected_start: u64,
+    expected_end: u64,
+}
+
+// The case whose header line starts at `start`.
+fn case_at(in text: Slice[u8], start: u64) -> Case {
+    let header_end = line_end(in text, start);
+    let lock_start = header_end +% 1;
+    let lock_end = line_end(in text, lock_start);
+    let mut at = lock_end +% 1;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if is_line(in text, at, end, in SEPARATOR) {
+            break;
+        }
+        at = end +% 1;
+    }
+    let requests_end = at;
+    let expected_start = line_end(in text, at) +% 1;
+    let mut next = expected_start;
+    while next < text.len() {
+        let end = line_end(in text, next);
+        if begins(in text, next, end, in HEADER) {
+            break;
+        }
+        next = end +% 1;
+    }
+    Case {
+        name_start: start +% HEADER.len(),
+        name_end: header_end,
+        lock_start,
+        lock_end,
+        requests_end,
+        expected_start,
+        expected_end: next,
+    }
+}
+
+fn answer(in text: Slice[u8], in case: Case) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let (ok, lock) = solution_from_json(in text[case.lock_start..case.lock_end]);
+    if !ok {
+        r#out.extend(in lock.as_slice());
+        r#out.push(NEWLINE);
+        return r#out;
+    }
+    let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
+    let mut refused: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !vsys_artifacts(in lock.as_slice(), inout rows, inout refused) {
+        r#out.extend(in refused.as_slice());
+        r#out.push(NEWLINE);
+        return r#out;
+    }
+    r#out.extend(in lock.as_slice());
+    r#out.push(NEWLINE);
+    let mut at = case.lock_end +% 1;
+    while at < case.requests_end {
+        let end = line_end(in text, at);
+        answer_request(in text, at, end, in rows, inout r#out);
+        at = end +% 1;
+    }
+    r#out
+}
+
+pub fn main() -> u64 eff [Ffi[StdProcess]] {
+    let text = golden().as_bytes();
+    let mut cases: u64 = 0;
+    let mut differences: u64 = 0;
+    let mut start: u64 = 0;
+    let mut printed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    while start < text.len() {
+        let case = case_at(in text, start);
+        let got = answer(in text, in case);
+        let want = text[case.expected_start..case.expected_end];
+        cases = cases +% 1;
+        if !got.as_slice().eq(in want) {
+            differences = differences +% 1;
+            printed.extend(in HEADER.as_bytes());
+            printed.extend(in text[case.name_start..case.name_end]);
+            printed.push(NEWLINE);
+            printed.extend(in got.as_slice());
+        }
+        start = case.expected_end;
+    }
+    let out_handle = stdout_handle();
+    let _ = write_all(out_handle, in printed.as_slice());
+    if cases < LEAST_CASES {
+        TOO_FEW_CASES
+    } else if differences > MOST_DIFFERENCES {
+        MOST_DIFFERENCES
+    } else {
+        differences
+    }
+}

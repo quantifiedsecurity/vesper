@@ -1,0 +1,242 @@
+// The `vsys_artifact` rows of a Loom.lock: the BLAKE3 digest of each foreign
+// archive a `sys module` links. `vsys_artifacts` reads and validates the rows
+// of the canonical text `solution_from_json` returns.
+use @vesper/tool-kit::{byte_at, push_decimal, same};
+use self::json_text::{NONE, decode_string, elements, member_start, string_end};
+
+// The archive kinds a row records, as `link static` and `link bundled` name
+// them.
+pub const KIND_STATIC: Str = "static";
+pub const KIND_BUNDLED: Str = "bundled";
+// The hex digits of a BLAKE3 digest.
+pub const DIGEST_HEX_DIGITS: u64 = 64;
+
+const MEMBER_ARTIFACTS: Str = "vsys_artifact";
+const MEMBER_PACKAGES: Str = "packages";
+const MEMBER_MANIFEST: Str = "manifest";
+const MEMBER_PACKAGE_TABLE: Str = "package";
+const MEMBER_NAME: Str = "name";
+const MEMBER_PACKAGE: Str = "package";
+const MEMBER_MODULE: Str = "module";
+const MEMBER_TARGET: Str = "target";
+const MEMBER_KIND: Str = "kind";
+const MEMBER_ARCHIVE: Str = "archive";
+const MEMBER_BLAKE3: Str = "blake3";
+
+// What the problem functions return for a row without one.
+const NO_PROBLEM: Str = "";
+const ROW_PREFIX: Str = "vsys_artifact ";
+const ROW_SEPARATOR: Str = ": ";
+const UNSELECTED_PACKAGE: Str = "the lock selects no package of this name";
+const BAD_MODULE: Str = "a module name is a lower-case identifier";
+const BAD_TARGET: Str = "a target is a triple of lower-case letters, digits, `-`, `_` and `.`";
+const BAD_KIND: Str = "kind is \"static\" or \"bundled\"";
+const BAD_ARCHIVE: Str = "an archive is a file name without a directory";
+const BAD_DIGEST: Str = "blake3 is 64 lower-case hex digits";
+const PLACEHOLDER_DIGEST: Str = "blake3 is a placeholder, not a digest";
+const DUPLICATE_ROW: Str = "a second row for this archive";
+
+const CURRENT_DIRECTORY: Str = ".";
+const PARENT_DIRECTORY: Str = "..";
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
+const DOT: u8 = 46;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const LOWER_Z: u8 = 122;
+
+// One row: the package and its module, the target, the link kind, the
+// archive's file name and the hex digest of its bytes.
+pub struct VsysArtifact {
+    pub package: ChunkSeq[u8],
+    pub module: ChunkSeq[u8],
+    pub target: ChunkSeq[u8],
+    pub kind: ChunkSeq[u8],
+    pub archive: ChunkSeq[u8],
+    pub blake3: ChunkSeq[u8],
+}
+
+fn text_member(in t: Slice[u8], obj: u64, in name: Str) -> ChunkSeq[u8] {
+    let at = member_start(in t, obj, in name);
+    if at == NONE {
+        return ChunkSeq::new[u8]();
+    }
+    decode_string(in t, at, string_end(in t, at))
+}
+
+fn is_lower(c: u8) -> bool {
+    c >= LOWER_A && c <= LOWER_Z
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= DIGIT_ZERO && c <= DIGIT_NINE
+}
+
+fn is_module_name(in name: Slice[u8]) -> bool {
+    if name.is_empty() || !is_lower(byte_at(in name, 0)) {
+        return false;
+    }
+    for i in 1..name.len() {
+        let c = byte_at(in name, i);
+        if !is_lower(c) && !is_digit(c) && c != UNDERSCORE {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_target(in target: Slice[u8]) -> bool {
+    for i in 0..target.len() {
+        let c = byte_at(in target, i);
+        if !is_lower(c) && !is_digit(c) && c != HYPHEN && c != UNDERSCORE && c != DOT {
+            return false;
+        }
+    }
+    !target.is_empty()
+}
+
+fn is_file_name(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let c = byte_at(in name, i);
+        if c == SLASH || c == BACKSLASH || c == 0 {
+            return false;
+        }
+    }
+    !name.is_empty()
+        && !same(in name, in CURRENT_DIRECTORY.as_bytes())
+        && !same(in name, in PARENT_DIRECTORY.as_bytes())
+}
+
+// Why `digest` is not a recorded digest, or `NO_PROBLEM`.
+fn digest_problem(in digest: Slice[u8]) -> Str {
+    if digest.len() != DIGEST_HEX_DIGITS {
+        return BAD_DIGEST;
+    }
+    let mut zeros: u64 = 0;
+    for i in 0..digest.len() {
+        let c = byte_at(in digest, i);
+        if !is_digit(c) && !(c >= LOWER_A && c <= LOWER_F) {
+            return BAD_DIGEST;
+        }
+        if c == DIGIT_ZERO {
+            zeros = zeros +% 1;
+        }
+    }
+    if zeros == DIGEST_HEX_DIGITS {
+        PLACEHOLDER_DIGEST
+    } else {
+        NO_PROBLEM
+    }
+}
+
+// Whether the solution `t` selects a package of this name.
+fn selects_package(in t: Slice[u8], in name: Slice[u8]) -> bool {
+    let at = member_start(in t, 0, in MEMBER_PACKAGES);
+    if at == NONE {
+        return false;
+    }
+    let spans = elements(in t, at);
+    for i in 0..spans.len() / 2 {
+        let selection = spans.try_get(i *% 2).unwrap_or(NONE);
+        let manifest = member_start(in t, selection, in MEMBER_MANIFEST);
+        if manifest == NONE {
+            continue;
+        }
+        let table = member_start(in t, manifest, in MEMBER_PACKAGE_TABLE);
+        if table == NONE {
+            continue;
+        }
+        let found = text_member(in t, table, in MEMBER_NAME);
+        if same(in found.as_slice(), in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the object `obj` of `t` has the string member `name` with `value`.
+fn has_member(in t: Slice[u8], obj: u64, in name: Str, in value: Slice[u8]) -> bool {
+    let found = text_member(in t, obj, in name);
+    same(in found.as_slice(), in value)
+}
+
+// Whether one of the first `count` rows at `spans` names the same archive as
+// `row`.
+fn recorded(in t: Slice[u8], in spans: Slice[u64], count: u64, in row: VsysArtifact) -> bool {
+    for i in 0..count {
+        let obj = spans.try_get(i *% 2).unwrap_or(NONE);
+        if has_member(in t, obj, in MEMBER_PACKAGE, in row.package.as_slice())
+            && has_member(in t, obj, in MEMBER_MODULE, in row.module.as_slice())
+            && has_member(in t, obj, in MEMBER_TARGET, in row.target.as_slice())
+            && has_member(in t, obj, in MEMBER_ARCHIVE, in row.archive.as_slice())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Why `row`, which follows the first `count` rows at `spans`, is not valid, or
+// `NO_PROBLEM`.
+fn row_problem(in t: Slice[u8], in spans: Slice[u64], count: u64, in row: VsysArtifact) -> Str {
+    if !selects_package(in t, in row.package.as_slice()) {
+        return UNSELECTED_PACKAGE;
+    }
+    if !is_module_name(in row.module.as_slice()) {
+        return BAD_MODULE;
+    }
+    if !is_target(in row.target.as_slice()) {
+        return BAD_TARGET;
+    }
+    let kind = row.kind.as_slice();
+    if !same(in kind, in KIND_STATIC.as_bytes()) && !same(in kind, in KIND_BUNDLED.as_bytes()) {
+        return BAD_KIND;
+    }
+    if !is_file_name(in row.archive.as_slice()) {
+        return BAD_ARCHIVE;
+    }
+    if recorded(in t, in spans, count, in row) {
+        return DUPLICATE_ROW;
+    }
+    digest_problem(in row.blake3.as_slice())
+}
+
+// Appends the rows of the canonical solution `t` to `rows`. False at the
+// first row that is not valid, with `vsys_artifact N: <why>` in `message`
+// (N counts from 0).
+pub fn vsys_artifacts(
+    in t: Slice[u8],
+    inout rows: ChunkSeq[VsysArtifact],
+    inout message: ChunkSeq[u8],
+) -> bool {
+    let at = member_start(in t, 0, in MEMBER_ARTIFACTS);
+    if at == NONE {
+        return true;
+    }
+    let spans = elements(in t, at);
+    for i in 0..spans.len() / 2 {
+        let obj = spans.try_get(i *% 2).unwrap_or(NONE);
+        let row = VsysArtifact {
+            package: text_member(in t, obj, in MEMBER_PACKAGE),
+            module: text_member(in t, obj, in MEMBER_MODULE),
+            target: text_member(in t, obj, in MEMBER_TARGET),
+            kind: text_member(in t, obj, in MEMBER_KIND),
+            archive: text_member(in t, obj, in MEMBER_ARCHIVE),
+            blake3: text_member(in t, obj, in MEMBER_BLAKE3),
+        };
+        let problem = row_problem(in t, in spans.as_slice(), i, in row);
+        if !problem.as_bytes().is_empty() {
+            message.extend(in ROW_PREFIX.as_bytes());
+            push_decimal(inout message, i);
+            message.extend(in ROW_SEPARATOR.as_bytes());
+            message.extend(in problem.as_bytes());
+            return false;
+        }
+        rows.push(sink row);
+    }
+    true
+}

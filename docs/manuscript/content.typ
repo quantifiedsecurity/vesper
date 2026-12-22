@@ -322,7 +322,7 @@ Item           ::= Vis? ( StructDecl | EnumDecl | QuotientDecl | TypeAliasDecl
                         | EffectDecl | TraitDecl | ImplDecl | ModelDecl
                         | MeasureDecl | SugarDecl | MacroDecl | FnDecl
                         | GenFnDecl | ConstDecl )
-                 | EffectAliasDecl | ItemSugar ;
+                 | EffectAliasDecl | CapabilityDecl | ItemSugar ;
 ItemSugar      ::= LowerIdent PhraseHead* SugarGroup ;   (* `test "name" { ... }` *)
 Vis            ::= 'pub' ;
 
@@ -375,6 +375,7 @@ TypeAliasDecl  ::= 'type' UpperIdent TypeParams? '=' Type ';' ;
 EffectDecl     ::= ModeSpec? 'effect' UpperIdent TypeParams? '{' EffectOp* '}' ;
 EffectAliasDecl::= 'effect' 'alias' UpperIdent '=' '[' EffectAliasRow? ']' ';' ;
 EffectAliasRow ::= EffInst ( ',' EffInst )* ','? ;
+CapabilityDecl ::= 'pub' 'capability' UpperIdent '=' EffInst ';' ;
 EffectOp       ::= 'fn' LowerIdent TypeParams? '(' ParamList? ')' ( '->' Type )? ';' ;
 
 TraitDecl      ::= 'trait' UpperIdent TypeParams? '{' TraitItem* '}' ;
@@ -686,6 +687,8 @@ In the second form, one variant `V(P)` carries a payload and every other is `@se
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. An unsuffixed float literal has type `f32` where its context expects `f32` and `f64` otherwise. In an `f32` context it rounds from the decimal literal's `f64` value. An explicit `f32` suffix rounds directly from the decimal value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The inherent forms `x.to_bits()` and `f32::from_bits(bits)` or `f64::from_bits(bits)` use the corresponding unsigned kind, `u32` or `u64`. They preserve every bit, including the sign of zero and NaN payloads. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction for `|x| < 2^20 * pi/2` and fall back to 1344-bit Payne-Hanek range reduction for `|x| >= 2^20 * pi/2`, preserving <= 1 ulp accuracy across all finite `f64` and `f32` arguments and IEEE 754 special values. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
 
 *Effect-row aliases.* `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` names a closed row in the declaring module. Use its name as a row entry, as in `eff [CheckEff | r]`. Expansion preserves the order, labels and type arguments of the member instances. An alias may reference later aliases in its module, and `effect alias Pure = [];` expands to no instances. Alias references take no label or arguments. Duplicate names, recursive expansions and using a row alias as a single `handle` effect are errors.
+
+*Capability aliases.* `pub capability Fs = Ffi[os];` in a package's root module gives the foreign module `os` a domain name that other packages import. The target is `Ffi[module]` or another capability of the same module, as in `pub capability Disk = Fs;`. After `use @vesper-std/fs::{Fs};`, the row `eff [Fs]` means `eff [Ffi[os]]`; `pub use` re-exports the name. A capability takes no label or type arguments, stands only in an effect row or a manifest's capability strings, and is not a type. A private `capability`, one outside the root module and any other target are errors.
 
 *Associated type projections.* `[T as Trait[U]]::Assoc` selects the associated type named by that trait and its arguments for `T`. The current frontend also accepts the legacy `<T as Trait[U]>::Assoc` spelling. The bracketed form can appear within another type, as in `[[T as Trait[U]]::Assoc; 4]`.
 
@@ -3155,6 +3158,33 @@ A private import with `as` can alias a submodule when lookup finds no item with 
 *Re-exports.* `pub use` binds names like `use` and exposes them as items of the importing module; chains of re-exports resolve to the original item. A library package exports the `pub` functions of its root module, so re-exporting a submodule or dependency function from the root (`pub use self::frontier::{advance, merge as frontier_merge};`) exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. Each re-exported item has one exported name; re-exporting it twice from the root raises `E0113`. Non-re-exported submodule items stay internal under collision-free internal names.
 
 Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (unpacked source Merkle digest), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows), `effective_capabilities` (verified transitive effect set), and `provenance` (Sigstore Rekor index, `Lila` builder signatures, and `.olean` certificate digest).
+
+A top-level `vsys_artifact` array records the digest of each prebuilt foreign archive that a `sys module` (`[vsys.<name>]`) links. Each row names the `package` and its `module`, the `target` triple, the `kind` (`static` or `bundled`), the `archive` file name and the `blake3` digest of the file's bytes, as 64 lower-case hex digits. `vesper resolve --locked` refuses a row that names a package the lock does not select, a path in place of a file name, a placeholder of all zeros, or an archive that already has a row. `check_vsys_artifact` of `@vesper/loom-admission` admits archive bytes only when a row records their digest.
+
+```json
+"vsys_artifact": [
+  {
+    "package": "@vesper/lz4-sys",
+    "module": "lz4",
+    "target": "x86_64-unknown-linux-gnu",
+    "kind": "static",
+    "archive": "liblz4.a",
+    "blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  }
+]
+```
+
+`vesper audit` reports what each capability alias in a locked manifest stands for. It reads the root module (`src/lib.ves`, else `src/main.ves`) of each root package beside the snapshot and of each package reached from it by `path` dependencies. A capability string of a package's ceiling, dependency grants or features that names a capability of that package or of one it depends on is listed under `capabilities` with the leaves `Ffi[@package::module]` it grants. When several of those packages declare the name, all their leaves are listed.
+
+```json
+"capabilities": [
+  {
+    "package": "@acme/app",
+    "capability": "Fs",
+    "grants": ["Ffi[@vesper-std/fs::os]"]
+  }
+]
+```
 
 === 11.4 `vesper` Toolchain CLI Surface
 <ch-10-4>

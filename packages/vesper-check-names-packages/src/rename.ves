@@ -23,6 +23,7 @@ use @vesper/ast::{
     EffectNode,
     EffectsNode,
     ExprNode,
+    FFI_EFFECT_NAME,
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
     FieldNode,
@@ -54,6 +55,7 @@ use @vesper/ast::{
     TypeNode,
     VariantNode,
     WhereNode,
+    capability_leaf,
     expr_at,
     generic_default_effects,
     generic_default_type,
@@ -84,6 +86,7 @@ use self::state::{
     kind_has,
     kind_associated,
     kind_type,
+    mod_path_len,
     kind_trait,
     kind_value,
     mark_const_symbol,
@@ -524,6 +527,9 @@ fn store(
 
 const ARRAY_TYPE_LIMIT: u64 = 65536;
 const ARRAY_LENGTH_ERROR: u32 = 221;
+// The code of a misplaced or misused capability, that of the parser's row
+// alias errors.
+const CAPABILITY_ERROR: u32 = 2;
 
 fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Option[u64] {
     let resolved = if sym_path_split(in loader, source) < sym_len(in loader, source) {
@@ -758,12 +764,76 @@ pub fn effects(inout loader: St, inout ast: Ast, effects_id: u32, start: u32, en
     }
 }
 
+// The `Ffi` module of an imported capability that `name` binds here, else
+// `ast_none()`. A capability of this module was expanded at lowering.
+fn capability_of(in loader: St, name: u32) -> u32 {
+    match loader.names.get(name) {
+        Option::Some(binding) => loader.capabilities.get(binding.definition).unwrap_or(ast_none()),
+        Option::None => ast_none(),
+    }
+}
+
+// The type argument of `Ffi[module]` as the parser lowers it: a lower-case
+// module is a row of that one variable, an upper-case one a named type.
+fn ffi_argument(
+    inout loader: St,
+    inout ast.{effects, lists, names, types}: Ast,
+    module: u32,
+) -> u32 {
+    let lower = is_lower_case(sym_byte(in loader, module, 0));
+    let module_sym = back(inout loader, inout ast, module);
+    if !lower {
+        return ast.types
+            .alloc(TypeNode { kind: TYPE_NAMED, a: module_sym, b: 0, c: 0, d: 0 })
+            .raw();
+    }
+    let instances = ast.lists.alloc(ListRef { first: 0, len: 0 }).raw();
+    let row = ast.effects.alloc(EffectsNode { instances, tail: module_sym }).raw();
+    ast.types.alloc(TypeNode { kind: TYPE_ROW, a: row, b: 0, c: 0, d: 0 }).raw()
+}
+
+fn is_lower_case(byte: u8) -> bool {
+    byte >= b'a' && byte <= b'z'
+}
+
+// Makes the row entry `effect_id`, which names a capability, `Ffi[module]`.
+fn substitute_capability(
+    inout loader: St,
+    inout ast: Ast,
+    effect_id: u32,
+    module: u32,
+    start: u32,
+    end: u32,
+) {
+    let mut node = effect_at(in ast, effect_id);
+    if node.label != ast_none() || list_len(in ast, node.args) != 0 {
+        err(inout loader, CAPABILITY_ERROR, start, end);
+        loader.err_msg.push_str(in "a capability takes no label or type arguments");
+        emit(inout loader, file(in loader));
+        return;
+    }
+    let leaf = ffi_argument(inout loader, inout ast, module);
+    let first = n32(ast.pool.len());
+    ast.pool.push(leaf);
+    node.args = ast.lists.alloc(ListRef { first, len: 1 }).raw();
+    let ffi = intern_str(inout loader, in FFI_EFFECT_NAME);
+    node.name = back(inout loader, inout ast, ffi);
+    ast.effect_nodes.set(idx_from_raw[EffectNode](effect_id), node);
+}
+
 fn one_effect(inout loader: St, inout ast: Ast, effect_id: u32, start: u32, end: u32) {
     if effect_id == ast_none() {
         return;
     }
     let mut node = effect_at(in ast, effect_id);
     let name = tr(inout loader, in ast, node.name);
+    if definition(in loader, start, end) == none() && !has(in loader.types, name) {
+        let module = capability_of(in loader, name);
+        if module != ast_none() {
+            substitute_capability(inout loader, inout ast, effect_id, module, start, end);
+            return;
+        }
+    }
     if !has(in loader.types, name) || definition(in loader, start, end) != none() {
         let new_name = type_name(inout loader, name, start, end);
         if new_name != name {
@@ -1276,6 +1346,14 @@ pub fn type_alias(inout loader: St, inout ast: Ast, i: u64) {
     let old_name = alias.name;
     let new_name = own_name(inout loader, inout ast, old_name);
     alias.name = new_name;
+    // Auditors read a package's capabilities from its root module.
+    if capability_leaf(in ast, alias.ty) != ast_none()
+        && mod_path_len(in loader, loader.cur_module) != 0
+    {
+        err(inout loader, CAPABILITY_ERROR, alias.start, alias.end);
+        loader.err_msg.push_str(in "a capability is declared in the package's root module");
+        emit(inout loader, file(in loader));
+    }
     let mark = loader.types.len();
     for pi in 0..list_len(in ast, alias.params) {
         let param = list_at(in ast, alias.params, pi);

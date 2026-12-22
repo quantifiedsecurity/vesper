@@ -1,0 +1,189 @@
+// The foreign authority behind capability aliases. A manifest may name a
+// capability that a package declares (`pub capability Fs = Ffi[os];`); the
+// audit expands every such name to the canonical `Ffi[@package::module]`
+// leaves, so a domain name never hides which C module a package may call.
+//
+// A declared name stands for the aliases of the package itself and of every
+// package it depends on, directly or not. When several of them declare the
+// name, the package gets all their leaves.
+
+const LEAF_OPEN: Str = "Ffi[";
+const LEAF_SEPARATOR: Str = "::";
+const LEAF_CLOSE: Str = "]";
+
+// A `capability` that `package` declares over its `[vsys.<module>]`.
+pub struct CapabilityAlias {
+    pub package: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub module: ChunkSeq[u8],
+}
+
+// What a package's manifest says: its dependencies and the capability
+// strings of its ceiling, its dependency grants and its features.
+pub struct PackageAuthority {
+    pub name: ChunkSeq[u8],
+    pub deps: ChunkSeq[ChunkSeq[u8]],
+    pub declared: ChunkSeq[ChunkSeq[u8]],
+}
+
+// One declared name of `package` that is an alias, with its leaves in the
+// order of the aliases.
+pub struct CapabilityRow {
+    pub package: ChunkSeq[u8],
+    pub capability: ChunkSeq[u8],
+    pub leaves: ChunkSeq[ChunkSeq[u8]],
+}
+
+fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_of(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+fn contains(in list: Slice[ChunkSeq[u8]], in text: Slice[u8]) -> bool {
+    for i in 0..list.len() {
+        if let Option::Some(item) = list.try_get(i) {
+            if equal(in item.as_slice(), in text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds `from`'s direct dependencies to `seen`.
+fn add_deps(
+    in packages: Slice[PackageAuthority],
+    in from: Slice[u8],
+    inout seen: ChunkSeq[ChunkSeq[u8]],
+) {
+    for p in 0..packages.len() {
+        if let Option::Some(package) = packages.try_get(p) {
+            if equal(in package.name.as_slice(), in from) {
+                for d in 0..package.deps.len() {
+                    if let Option::Some(dep) = package.deps.try_get(d) {
+                        if !contains(in seen.as_slice(), in dep.as_slice()) {
+                            seen.push(copy_of(in dep.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The names of package `from` and of every package it depends on.
+fn closure(in packages: Slice[PackageAuthority], in from: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut seen: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    seen.push(copy_of(in from));
+    let mut next: u64 = 0;
+    while next < seen.len() {
+        let mut current: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if let Option::Some(name) = seen.try_get(next) {
+            current.extend(in name.as_slice());
+        }
+        add_deps(in packages, in current.as_slice(), inout seen);
+        next = next +% 1;
+    }
+    seen
+}
+
+fn leaf_of(in alias: CapabilityAlias) -> ChunkSeq[u8] {
+    let mut leaf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    leaf.extend(in LEAF_OPEN.as_bytes());
+    leaf.extend(in alias.package.as_slice());
+    leaf.extend(in LEAF_SEPARATOR.as_bytes());
+    leaf.extend(in alias.module.as_slice());
+    leaf.extend(in LEAF_CLOSE.as_bytes());
+    leaf
+}
+
+fn add_leaf(inout leaves: ChunkSeq[ChunkSeq[u8]], in alias: CapabilityAlias) {
+    let leaf = leaf_of(in alias);
+    if !contains(in leaves.as_slice(), in leaf.as_slice()) {
+        leaves.push(sink leaf);
+    }
+}
+
+// The leaves of the declared name `capability` of a package that sees
+// `visible`.
+fn leaves_of(
+    in aliases: Slice[CapabilityAlias],
+    in visible: ChunkSeq[ChunkSeq[u8]],
+    in capability: Slice[u8],
+) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut leaves: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..aliases.len() {
+        if let Option::Some(alias) = aliases.try_get(i) {
+            if equal(in alias.name.as_slice(), in capability)
+                && contains(in visible.as_slice(), in alias.package.as_slice())
+            {
+                add_leaf(inout leaves, in alias);
+            }
+        }
+    }
+    leaves
+}
+
+// A row for every declared name of `package` that is an alias.
+fn package_rows(
+    in packages: Slice[PackageAuthority],
+    in aliases: Slice[CapabilityAlias],
+    in package: PackageAuthority,
+    inout rows: ChunkSeq[CapabilityRow],
+) {
+    let visible = closure(in packages, in package.name.as_slice());
+    let mut done: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for d in 0..package.declared.len() {
+        if let Option::Some(capability) = package.declared.try_get(d) {
+            if !contains(in done.as_slice(), in capability.as_slice()) {
+                done.push(copy_of(in capability.as_slice()));
+                add_row(inout rows, in aliases, in visible, in package, in capability.as_slice());
+            }
+        }
+    }
+}
+
+fn add_row(
+    inout rows: ChunkSeq[CapabilityRow],
+    in aliases: Slice[CapabilityAlias],
+    in visible: ChunkSeq[ChunkSeq[u8]],
+    in package: PackageAuthority,
+    in capability: Slice[u8],
+) {
+    let leaves = leaves_of(in aliases, in visible, in capability);
+    if !leaves.is_empty() {
+        rows.push(CapabilityRow {
+            package: copy_of(in package.name.as_slice()),
+            capability: copy_of(in capability),
+            leaves,
+        });
+    }
+}
+
+// The rows of every package, in the order of `packages` and of each one's
+// declarations.
+pub fn expand_capabilities(
+    in packages: Slice[PackageAuthority],
+    in aliases: Slice[CapabilityAlias],
+) -> ChunkSeq[CapabilityRow] {
+    let mut rows: ChunkSeq[CapabilityRow] = ChunkSeq::new[CapabilityRow]();
+    for p in 0..packages.len() {
+        if let Option::Some(package) = packages.try_get(p) {
+            package_rows(in packages, in aliases, in package, inout rows);
+        }
+    }
+    rows
+}

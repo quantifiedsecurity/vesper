@@ -14,11 +14,12 @@
 // comma or the closing bracket.
 //
 // The struct and field tables of the manifest are manifest_toml's; the
-// solution's own four structs are numbered after them.
+// solution's own structs are numbered after them.
 use self::manifest_toml::{
     S_MANIFEST,
     S_FEATURE,
     S_DEPENDENCY,
+    S_VSYS_MODULE,
     T_STRING,
     T_NAME,
     T_VERSION,
@@ -33,6 +34,7 @@ use self::manifest_toml::{
     T_OPT_U32,
     T_FEATURES,
     T_DEPENDENCIES,
+    T_VSYS_MODULES,
     T_STRUCT,
     T_OPT_STRUCT,
     struct_name,
@@ -58,20 +60,32 @@ use @vesper/serde::lemire::decode_bits;
 use @vesper/serde::pow5::pow5_table;
 use self::semver_text::{SCmp, requirement_result, version_result};
 
-// The solution's structs, after manifest_toml's eight.
-pub const S_SOLUTION: u64 = 8;
-pub const S_ROOT: u64 = 9;
-pub const S_SELECTION: u64 = 10;
-pub const S_SYSSEL: u64 = 11;
+// The solution's structs, numbered after manifest_toml's.
+pub const S_SOLUTION: u64 = 9;
+pub const S_ROOT: u64 = 10;
+pub const S_SELECTION: u64 = 11;
+pub const S_SYSSEL: u64 = 12;
 // `vesper-loom-solver`'s `Catalog`, which `vesper resolve --catalog` reads.
-pub const S_CATALOG: u64 = 12;
+pub const S_CATALOG: u64 = 13;
+// One `vsys_artifact` row of a solution: the digest of a foreign archive a
+// `sys module` links (lock_artifacts).
+pub const S_VSYS_ARTIFACT: u64 = 14;
 
-// Their field types, after manifest_toml's.
-const T_U32: u64 = 14;
-const T_ROOTS: u64 = 15;
-const T_SELECTIONS: u64 = 16;
-const T_SYSSELS: u64 = 17;
-const T_MANIFESTS: u64 = 18;
+// Their field types, numbered apart from manifest_toml's.
+const T_U32: u64 = 20;
+const T_ROOTS: u64 = 21;
+const T_SELECTIONS: u64 = 22;
+const T_SYSSELS: u64 = 23;
+const T_MANIFESTS: u64 = 24;
+const T_VSYS_ARTIFACTS: u64 = 25;
+
+// The fields of a solution, in declaration order, and how many there are.
+const SOLUTION_SYSTEM_PACKAGES: u64 = 3;
+const SOLUTION_VSYS_ARTIFACT: u64 = 4;
+const SOLUTION_FIELDS: u64 = 5;
+const VSYS_ARTIFACT_FIELDS: u64 = 6;
+// The JSON of an empty array.
+const EMPTY_ARRAY_BYTES: u64 = 2;
 
 // What `at` gives past the end (`peek` returning `None`).
 pub const EOF: u64 = 256;
@@ -1081,6 +1095,8 @@ fn kname(k: u64) -> Str {
         "SystemSelection"
     } else if k == S_CATALOG {
         "Catalog"
+    } else if k == S_VSYS_ARTIFACT {
+        "VsysArtifact"
     } else {
         struct_name(k)
     }
@@ -1088,7 +1104,9 @@ fn kname(k: u64) -> Str {
 
 fn kcount(k: u64) -> u64 {
     if k == S_SOLUTION {
-        4
+        SOLUTION_FIELDS
+    } else if k == S_VSYS_ARTIFACT {
+        VSYS_ARTIFACT_FIELDS
     } else if k == S_ROOT {
         3
     } else if k == S_SELECTION || k == S_SYSSEL {
@@ -1108,8 +1126,24 @@ fn kfield(k: u64, i: u64) -> Str {
             "roots"
         } else if i == 2 {
             "packages"
-        } else {
+        } else if i == SOLUTION_SYSTEM_PACKAGES {
             "system_packages"
+        } else {
+            "vsys_artifact"
+        }
+    } else if k == S_VSYS_ARTIFACT {
+        if i == 0 {
+            "package"
+        } else if i == 1 {
+            "module"
+        } else if i == 2 {
+            "target"
+        } else if i == 3 {
+            "kind"
+        } else if i == 4 {
+            "archive"
+        } else {
+            "blake3"
         }
     } else if k == S_ROOT {
         if i == 0 {
@@ -1144,9 +1178,13 @@ fn ktype(k: u64, i: u64) -> u64 {
             T_ROOTS
         } else if i == 2 {
             T_SELECTIONS
-        } else {
+        } else if i == SOLUTION_SYSTEM_PACKAGES {
             T_SYSSELS
+        } else {
+            T_VSYS_ARTIFACTS
         }
+    } else if k == S_VSYS_ARTIFACT {
+        if i == 0 { T_NAME } else { T_STRING }
     } else if k == S_ROOT {
         if i == 0 {
             T_NAME
@@ -1179,7 +1217,9 @@ fn ktype(k: u64, i: u64) -> u64 {
 // `#[serde(default)]` on field i.
 fn kdefault(k: u64, i: u64) -> bool {
     if k == S_SOLUTION {
-        i == 3
+        i == SOLUTION_SYSTEM_PACKAGES || i == SOLUTION_VSYS_ARTIFACT
+    } else if k == S_VSYS_ARTIFACT {
+        false
     } else if k == S_ROOT {
         i == 2
     } else if k == S_SELECTION {
@@ -1206,18 +1246,27 @@ fn absent_ok(k: u64, i: u64) -> bool {
 }
 
 fn put_kdefault(inout r#out: ChunkSeq[u8], t: u64) {
-    if t == T_SYSSELS {
+    if t == T_SYSSELS || t == T_VSYS_ARTIFACTS {
         put(inout r#out, "[]");
     } else {
         let _ = put_default(inout r#out, t);
     }
 }
 
+// Whether an absent field i is left out of the written form.
 fn kskippable(k: u64, i: u64) -> bool {
+    if k == S_SOLUTION {
+        return i == SOLUTION_VSYS_ARTIFACT;
+    }
     k < S_SOLUTION && skippable(k, i)
 }
 
+// `serde(skip_serializing_if)`: a solution without archives keeps its
+// written form.
 fn kskipped(k: u64, i: u64, in json: Slice[u8]) -> bool {
+    if k == S_SOLUTION {
+        return i == SOLUTION_VSYS_ARTIFACT && json.len() == EMPTY_ARRAY_BYTES;
+    }
     k < S_SOLUTION && skipped(k, i, in json)
 }
 
@@ -1563,8 +1612,14 @@ fn value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     if ty == T_OPT_U32 || ty == T_U32 {
         return num_value(inout j, in t, true);
     }
-    if ty == T_FEATURES || ty == T_DEPENDENCIES {
-        return map_value(inout j, in t, ty == T_DEPENDENCIES);
+    if ty == T_FEATURES {
+        return map_value(inout j, in t, S_FEATURE);
+    }
+    if ty == T_DEPENDENCIES {
+        return map_value(inout j, in t, S_DEPENDENCY);
+    }
+    if ty == T_VSYS_MODULES {
+        return map_value(inout j, in t, S_VSYS_MODULE);
     }
     if ty == T_ROOTS {
         return struct_seq_value(inout j, in t, S_ROOT);
@@ -1577,6 +1632,9 @@ fn value(inout j: J, in t: Slice[u8], ty: u64) -> bool {
     }
     if ty == T_MANIFESTS {
         return struct_seq_value(inout j, in t, S_MANIFEST);
+    }
+    if ty == T_VSYS_ARTIFACTS {
+        return struct_seq_value(inout j, in t, S_VSYS_ARTIFACT);
     }
     strings_value(inout j, in t, ty)
 }
@@ -1831,13 +1889,13 @@ struct MapEntries {
     scratch: ChunkSeq[u8],
 }
 
-// BTreeMap<String, Feature> and BTreeMap<PackageName, Dependency>: sorted
-// by key, a repeated key keeping its last value.
-fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
+// BTreeMap<String, Feature>, BTreeMap<PackageName, Dependency> and
+// BTreeMap<String, VsysModule>: sorted by key, a repeated key keeping its last
+// value. `k` is the struct of the values.
+fn map_value(inout j: J, in t: Slice[u8], k: u64) -> bool {
     if !open(inout j, in t, Ch::LBrace, "a map") {
         return false;
     }
-    let k = if deps { S_DEPENDENCY } else { S_FEATURE };
     // Entries: key offset and length (in j.st), JSON start and end (in
     // `scratch`).
     let mut entries = MapEntries { q: ChunkSeq::new[u64](), scratch: ChunkSeq::new[u8]() };
@@ -1855,7 +1913,7 @@ fn map_value(inout j: J, in t: Slice[u8], deps: bool) -> bool {
         if !ok {
             return map_failed(inout j, in t);
         }
-        if deps && !name_ok(in j.st.as_slice(), a, b) {
+        if k == S_DEPENDENCY && !name_ok(in j.st.as_slice(), a, b) {
             name_error(inout j, a, b);
             return map_failed(inout j, in t);
         }

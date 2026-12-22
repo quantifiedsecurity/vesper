@@ -12,12 +12,16 @@ use @vesper/front::lex::max_tokens;
 use @vesper/front::parse::hard_depth;
 use self::{
     Ast,
+    CAPABILITY_TYPE_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
     ExprNode,
+    FFI_EFFECT_NAME,
+    TypeAliasNode,
     TypeNode,
     expr_at,
+    ffi_module,
     list_at,
     list_len,
     none,
@@ -31,6 +35,7 @@ use self::lower::{
     list_from,
     mark,
     n32,
+    named,
     push,
     saturating_add_u64,
     u32_at,
@@ -97,7 +102,8 @@ pub fn expand_effect_aliases(inout l: L) {
     let ok = alias_rows(inout l, inout e)
         && alias_names_free(inout l, in e)
         && alias_handlers_free(inout l, in e)
-        && expand_alias_rows(inout l, inout e);
+        && expand_alias_rows(inout l, inout e)
+        && capability_targets(inout l);
     if ok {
         expand_module_rows(inout l, inout e);
     }
@@ -134,6 +140,7 @@ fn alias_names_free(
                 row: none(),
                 start: decl.start,
                 end: decl.end,
+                capability: none(),
             };
             alias_error(inout l, site, in "duplicate effect name");
             return false;
@@ -157,6 +164,7 @@ fn alias_handlers_free(
                     row: none(),
                     start: expr.start,
                     end: expr.end,
+                    capability: none(),
                 };
                 alias_error(inout l, site, in "an effect-row alias names a row");
                 return false;
@@ -177,9 +185,61 @@ fn expand_alias_rows(inout l: L, inout e: EffectAliasExpansion) -> bool {
     true
 }
 
+// Gives each capability's type alias its `Ffi[module]` leaf, which a
+// capability of another capability reaches through the expanded row.
+fn capability_targets(inout l: L) -> bool {
+    let mut ok = true;
+    for i in 0..l.aliases.len() {
+        let alias = alias_at(in l, i);
+        if alias.capability != none() {
+            ok = capability_target(inout l, alias) && ok;
+        }
+    }
+    ok
+}
+
+fn capability_target(inout l: L, alias: EffectAlias) -> bool {
+    let entries = row_at(in l.ast, alias.row).instances;
+    if list_len(in l.ast, entries) == 1 {
+        let effect = effect_at(in l.ast, list_at(in l.ast, entries, 0));
+        let ffi = l.ast.names.intern(in FFI_EFFECT_NAME).id();
+        if effect.name == ffi && effect.label == none() && list_len(in l.ast, effect.args) == 1 {
+            let module = list_at(in l.ast, effect.args, 0);
+            if ffi_module(in l.ast, module) != none() {
+                carry_leaf(inout l, alias.capability, module);
+                return true;
+            }
+        }
+    }
+    alias_error(
+        inout l,
+        alias,
+        in "a capability names `Ffi[module]` or a capability of this module",
+    );
+    false
+}
+
+fn carry_leaf(inout l: L, carrier: u32, module: u32) {
+    let id = idx_from_raw[TypeAliasNode](carrier);
+    if let Option::Some(mut node) = l.ast.type_aliases.get(id) {
+        let marker = l.ast.names.intern(in CAPABILITY_TYPE_NAME).id();
+        let m = mark(in l);
+        push(inout l, module);
+        let leaves = list_from(inout l, m);
+        node.ty = named(inout l, marker, leaves);
+        l.ast.type_aliases.set(id, node);
+    }
+}
+
 // Expands every row of the module, stopping at the first error.
 fn expand_module_rows(inout l: L, inout e: EffectAliasExpansion) {
-    let whole = EffectAlias { name: none(), row: none(), start: 0, end: n32(l.last) };
+    let whole = EffectAlias {
+        name: none(),
+        row: none(),
+        start: 0,
+        end: n32(l.last),
+        capability: none(),
+    };
     for i in 0..l.ast.effects.len() {
         if !expand_effect_row(inout l, inout e, n32(i), whole, 0) {
             return;
@@ -191,7 +251,8 @@ fn expand_module_rows(inout l: L, inout e: EffectAliasExpansion) {
 fn alias_at(in l: L, i: u64) -> EffectAlias {
     match l.aliases.try_get(i) {
         Option::Some(alias) => alias,
-        Option::None => EffectAlias { name: none(), row: none(), start: 0, end: 0 },
+        Option::None =>
+            EffectAlias { name: none(), row: none(), start: 0, end: 0, capability: none() },
     }
 }
 

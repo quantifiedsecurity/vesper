@@ -1,0 +1,295 @@
+// Runs the compiler named by $VESPER on the fixtures of tests/fixtures/capability_aliases and compares
+// each command's success and a line of its output with the case's. An `audit` case runs the
+// `vesper-audit` tool, which the program builds with the same compiler first.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{open, path};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
+const NO_TEST_CACHE_VALUE: Str = "1";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const TOOL_BUILD_TIMEOUT_MS: u64 = 900000;
+const TOOL_PACKAGE: Str = "/packages/vesper-tool-audit";
+const TOOL_FILE: Str = "/vesper-audit";
+const CAPTURE_BYTES: u64 = 4194304;
+const FIXTURE_DIRECTORY: Str = "/tests/fixtures/capability_aliases/";
+const EXECUTABLE_FILE: Str = "/exe";
+const AUDIT_COMMAND: Str = "audit";
+const LOCK_FILE: Str = "/Loom.lock";
+const CATALOG_FILE: Str = "audit/catalog.json";
+const POLICY_FILE: Str = "audit/policy.json";
+const CATALOG_FLAG: Str = "--catalog";
+const POLICY_FLAG: Str = "--policy";
+const PASSES: Str = "passes";
+const NO_TEXT: Str = "-";
+const BUILD_COMMAND: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+const EXIT_PASSED: u64 = 0;
+const LINE_END: u8 = b'\n';
+const SPACE: u8 = b' ';
+const EXIT_FAILED: u64 = 1;
+
+// One case of the golden.
+struct Case {
+    command: String,
+    fixture: String,
+    succeeds: bool,
+    text: String,
+}
+
+fn golden() -> Str {
+    include_str("data/capability-aliases.golden")
+}
+
+// The index of the first `byte` of `text` from `start`, else its length.
+fn find(in text: Slice[u8], start: u64, byte: u8) -> u64 {
+    let mut at = start;
+    while at < text.len() && text.try_get(at).unwrap_or(byte) != byte {
+        at = at +% 1;
+    }
+    at
+}
+
+fn word(in text: Slice[u8]) -> String {
+    let mut r#out = String::new();
+    if let Option::Some(part) = String::from_utf8(in text) {
+        r#out.push_str(in part.as_str());
+    }
+    r#out
+}
+
+// `first`, `second` and `third`, appended to `text`.
+fn join_into(inout text: String, in first: Str, in second: Str, in third: Str) {
+    text.push_str(in first);
+    text.push_str(in second);
+    text.push_str(in third);
+}
+
+// The case of one golden line.
+fn case_of(in line: Slice[u8]) -> Case {
+    let command_end = find(in line, 0, SPACE);
+    let fixture_end = find(in line, command_end +% 1, SPACE);
+    let outcome_end = find(in line, fixture_end +% 1, SPACE);
+    let outcome = word(in line[(fixture_end +% 1)..outcome_end]);
+    Case {
+        command: word(in line[0..command_end]),
+        fixture: word(in line[(command_end +% 1)..fixture_end]),
+        succeeds: outcome.as_str() == PASSES,
+        text: word(in line[(outcome_end +% 1)..line.len()]),
+    }
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether `text` holds `part`.
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% part.len() +% 1) {
+        let mut at: u64 = 0;
+        while at < part.len()
+            && text.try_get(start +% at).unwrap_or(0) == part.try_get(at).unwrap_or(1)
+        {
+            at = at +% 1;
+        }
+        if at == part.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// Builds the audit tool at `tool`, working in `dir`.
+fn build_tool(in compiler: Str, in repo: Str, in dir: Str, in tool: Str) -> bool
+    eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+    ] {
+    let limits = Limits {
+        timeout_ms: TOOL_BUILD_TIMEOUT_MS,
+        capture_bytes_per_stream: CAPTURE_BYTES,
+    };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in TOOL_PACKAGE);
+    let mut good = pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in BUILD_COMMAND) == Result::Ok(());
+    good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+    good = good && add_arg(inout spec, in tool) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) => status.exited && status.code == 0,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Runs `command` on `fixture` and answers whether it succeeds as `succeeds` says and prints `line`.
+fn command_matches(
+    in compiler: Str,
+    in tool: Str,
+    in repo: Str,
+    in command: Str,
+    in fixture: Str,
+    succeeds: bool,
+    in line: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut program = String::new();
+    if command == AUDIT_COMMAND {
+        program.push_str(in tool);
+    } else {
+        program.push_str(in compiler);
+    }
+    let mut spec = match prepare(in program.as_str(), in dir.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut package = String::new();
+    join_into(inout package, in repo, in FIXTURE_DIRECTORY, in fixture);
+    let mut executable = String::new();
+    executable.push_str(in dir.as_str());
+    executable.push_str(in EXECUTABLE_FILE);
+    let mut good = set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+        == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    if command == AUDIT_COMMAND {
+        // The tool reads the fixture's lock with the shared catalog and policy.
+        let mut lock = String::new();
+        lock.push_str(in package.as_str());
+        lock.push_str(in LOCK_FILE);
+        let mut catalog = String::new();
+        join_into(inout catalog, in repo, in FIXTURE_DIRECTORY, in CATALOG_FILE);
+        let mut policy = String::new();
+        join_into(inout policy, in repo, in FIXTURE_DIRECTORY, in POLICY_FILE);
+        good = good && add_arg(inout spec, in lock.as_str()) == Result::Ok(());
+        good = good && add_arg(inout spec, in CATALOG_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in catalog.as_str()) == Result::Ok(());
+        good = good && add_arg(inout spec, in POLICY_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in policy.as_str()) == Result::Ok(());
+    } else {
+        good = good && add_arg(inout spec, in command) == Result::Ok(());
+        good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    }
+    if command == BUILD_COMMAND {
+        good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let succeeded = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    succeeded == succeeds
+        && (line == NO_TEXT
+            || holds(in output.stdout_bytes.as_slice(), in line.as_bytes())
+            || holds(in output.stderr_bytes.as_slice(), in line.as_bytes()))
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let tool_scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let tool_dir = path(in tool_scratch);
+    let mut tool = String::new();
+    tool.push_str(in tool_dir.as_str());
+    tool.push_str(in TOOL_FILE);
+    if !build_tool(in compiler.as_str(), in repo.as_str(), in tool_dir.as_str(), in tool.as_str()) {
+        say(in "vesper-audit did not build\n");
+        return EXIT_FAILED;
+    }
+    let cases = golden().as_bytes();
+    let mut failures: u64 = 0;
+    let mut start: u64 = 0;
+    while start < cases.len() {
+        let end = find(in cases, start, LINE_END);
+        let case = case_of(in cases[start..end]);
+        let passed = command_matches(
+            in compiler.as_str(),
+            in tool.as_str(),
+            in repo.as_str(),
+            in case.command.as_str(),
+            in case.fixture.as_str(),
+            case.succeeds,
+            in case.text.as_str(),
+        );
+        if !passed {
+            failures = failures +% 1;
+            say(in "differs: ");
+            say(in case.command.as_str());
+            say(in " ");
+            say(in case.fixture.as_str());
+            say(in "\n");
+        }
+        start = end +% 1;
+    }
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}
