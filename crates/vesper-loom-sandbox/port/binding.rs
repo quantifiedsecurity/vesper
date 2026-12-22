@@ -273,3 +273,49 @@ pub fn transport_check_tokens(words: &[u64], max_tokens: u64, max_scopes_per_tok
     let raw = vesper_port_abi::with_slice(words, |view_words| unsafe { vesper_loom_sandbox_transport_check_tokens(result.as_mut_ptr(), view_words, max_tokens as i64, max_scopes_per_token as i64, max_total_scopes as i64, max_text_bytes as i64) });
     <(u8, u64, u64) as Abi>::get(&result[0..])
 }
+
+pub const ARTIFACT_COMPONENT: u8 = 0;
+
+pub const ARTIFACT_CORE_MODULE: u8 = 2;
+
+pub const ARTIFACT_NOT_WASM: u8 = 3;
+
+pub const ARTIFACT_PREVIEW1: u8 = 1;
+
+pub const LIMIT_OK: u8 = 0;
+
+pub const LIMIT_ZERO_BACKSTOP: u8 = 4;
+
+pub const LIMIT_ZERO_FUEL: u8 = 1;
+
+pub const LIMIT_ZERO_INSTANCES: u8 = 3;
+
+pub const LIMIT_ZERO_MEMORY: u8 = 2;
+
+pub const PATH_IS_ROOT: u8 = 2;
+
+pub const PATH_NOT_ABSOLUTE: u8 = 1;
+
+pub const PATH_NOT_NORMALIZED: u8 = 3;
+
+pub const PATH_OK: u8 = 0;
+
+pub const UNPACK_OK: u8 = 0;
+
+pub const UNPACK_SLICE_OOB_DIAG_TEXT: u8 = 7;
+
+pub const UNPACK_SLICE_OOB_TOKEN_SCOPES: u8 = 5;
+
+pub const UNPACK_SLICE_OOB_TOKEN_TEXT: u8 = 4;
+
+pub const UNPACK_TOKENS_IN_FAILURE: u8 = 1;
+
+pub const UNPACK_TOO_MANY_DIAGNOSTICS: u8 = 3;
+
+pub const UNPACK_TOO_MANY_SCOPES: u8 = 6;
+
+pub const UNPACK_TOO_MANY_SCOPES_TOTAL: u8 = 9;
+
+pub const UNPACK_TOO_MANY_TOKENS: u8 = 2;
+
+pub const UNPACK_TOO_MUCH_TEXT: u8 = 8;

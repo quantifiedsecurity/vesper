@@ -3463,3 +3463,11 @@ pub fn x86_decode(bytes: &[u8], bitness: u64, ip: u64, w: &mut [u64]) -> u64 {
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(w, |view_w| unsafe { vesper_chrono_x86_decode(view_bytes, bitness as i64, ip as i64, view_w) }));
     raw as u64
 }
+
+pub const DELTA_EPOCH_MISMATCH: u32 = 3;
+
+pub const DELTA_NO_KEYFRAME: u32 = 1;
+
+pub const DELTA_OK: u32 = 0;
+
+pub const DELTA_SHAPE_MISMATCH: u32 = 2;

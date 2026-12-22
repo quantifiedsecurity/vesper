@@ -547,6 +547,20 @@ impl Abi for vesper__prism_2h3_2endpoint__early__Flight {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__prism_2h3_2warp__streams__PeerStop { pub id: u64, pub code: u64 }
+
+impl Abi for vesper__prism_2h3_2warp__streams__PeerStop {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.id, &mut out[0..]);
+        Abi::put(&self.code, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__prism_2h3_2warp__streams__PeerStop { id: Abi::get(&words[0..]), code: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__prism_2h3_2warp__streams__Stream { pub id: u64, pub start: u64, pub bits: u64, pub storage: u64, pub retired: bool, pub rx: vesper__warp__RecvSt, pub advertised: u64, pub flags: vesper__warp__RecvFlags, pub reset_code: u64, pub readable_signalled: bool, pub want_writable: bool, pub blocked_at: Option<u64>, pub requested_stop: bool, pub pending: u64, pub unacked: u64, pub sent: u64, pub credit: u64, pub fin: bool, pub stop: Option<u64>, pub urgency: u8, pub incremental: bool }
 
 impl Abi for vesper__prism_2h3_2warp__streams__Stream {
@@ -3224,15 +3238,15 @@ impl<'a> ChannelRef<'a> {
 /// Owned handle of a Vesper `EarlyTransport` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_EarlyTransport_drop`.
 pub struct EarlyTransport {
-    words: [u64; 102],
+    words: [u64; 104],
 }
 
 impl EarlyTransport {
     /// # Safety
     /// `words` must hold a `EarlyTransport` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 102];
-        owned.copy_from_slice(&words[..102]);
+        let mut owned = [0u64; 104];
+        owned.copy_from_slice(&words[..104]);
         Self { words: owned }
     }
 
@@ -3282,46 +3296,46 @@ impl<'a> EarlyTransportRef<'a> {
     }
     pub fn streams(&self) -> vesper__prism_2h3_2warp__streams__WarpTransportRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[3..54] }
+        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[3..56] }
     }
     pub fn numbers(&self) -> vesper__warp_2tls__space__ReceiveSpaceRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__space__ReceiveSpaceRef { words: &w[54..97] }
+        vesper__warp_2tls__space__ReceiveSpaceRef { words: &w[56..99] }
     }
     pub fn frames(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[97]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[99]) }
     }
     pub fn sent(&self) -> vesper_port_abi::SeqRef<'a, vesper__prism_2h3_2endpoint__early__Flight> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[98]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[100]) }
     }
     pub fn payload(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[99]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[101]) }
     }
     pub fn last_ns(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[100..])
+        <u64 as Abi>::get(&w[102..])
     }
     pub fn in_flight(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[101..])
+        <u64 as Abi>::get(&w[103..])
     }
 }
 
 /// Owned handle of a Vesper `Endpoint` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Endpoint_drop`.
 pub struct Endpoint {
-    words: [u64; 361],
+    words: [u64; 363],
 }
 
 impl Endpoint {
     /// # Safety
     /// `words` must hold a `Endpoint` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 361];
-        owned.copy_from_slice(&words[..361]);
+        let mut owned = [0u64; 363];
+        owned.copy_from_slice(&words[..363]);
         Self { words: owned }
     }
 
@@ -3391,23 +3405,23 @@ impl<'a> EndpointRef<'a> {
     }
     pub fn streams(&self) -> vesper__prism_2h3_2warp__streams__WarpTransportRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[306..357] }
+        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[306..359] }
     }
     pub fn now_ns(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[357..])
+        <u64 as Abi>::get(&w[359..])
     }
     pub fn datagram(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[358]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[360]) }
     }
     pub fn queued(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[359..])
+        <bool as Abi>::get(&w[361..])
     }
     pub fn incoming(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[360..])
+        <u64 as Abi>::get(&w[362..])
     }
 }
 
@@ -3876,15 +3890,15 @@ impl<'a> vesper__prism_2h3_2warp__protected__PacketIoRef<'a> {
 /// Owned handle of a Vesper `vesper__prism_2h3_2warp__streams__WarpTransport` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_vesper__prism_2h3_2warp__streams__WarpTransport_drop`.
 pub struct vesper__prism_2h3_2warp__streams__WarpTransport {
-    words: [u64; 51],
+    words: [u64; 53],
 }
 
 impl vesper__prism_2h3_2warp__streams__WarpTransport {
     /// # Safety
     /// `words` must hold a `vesper__prism_2h3_2warp__streams__WarpTransport` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 51];
-        owned.copy_from_slice(&words[..51]);
+        let mut owned = [0u64; 53];
+        owned.copy_from_slice(&words[..53]);
         Self { words: owned }
     }
 
@@ -4067,6 +4081,14 @@ impl<'a> vesper__prism_2h3_2warp__streams__WarpTransportRef<'a> {
     pub fn head(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[50..])
+    }
+    pub fn peer_stops(&self) -> vesper_port_abi::SeqRef<'a, vesper__prism_2h3_2warp__streams__PeerStop> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
+    }
+    pub fn next_peer_stop(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[52..])
     }
 }
 
@@ -6024,7 +6046,7 @@ impl EarlyTransport {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &EarlyTransportTree) -> Self {
-        let mut words = [0u64; 102];
+        let mut words = [0u64; 104];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_early_transport(tree, &mut words) };
@@ -6038,18 +6060,18 @@ impl EarlyTransport {
 }
 
 /// # Safety
-/// `w` holds 102 zeroed words; the value written there owns what it allocates.
+/// `w` holds 104 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_early_transport(tree: &EarlyTransportTree, w: &mut [u64]) {
     Abi::put(&tree.active, &mut w[0..]);
     w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.local) };
     w[2] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.random) };
-    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[3..54]) };
-    unsafe { encode_vesper__warp_2tls__space___receive_space(&tree.numbers, &mut w[54..97]) };
-    w[97] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.frames) };
-    w[98] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.sent) };
-    w[99] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
-    Abi::put(&tree.last_ns, &mut w[100..]);
-    Abi::put(&tree.in_flight, &mut w[101..]);
+    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[3..56]) };
+    unsafe { encode_vesper__warp_2tls__space___receive_space(&tree.numbers, &mut w[56..99]) };
+    w[99] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.frames) };
+    w[100] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.sent) };
+    w[101] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
+    Abi::put(&tree.last_ns, &mut w[102..]);
+    Abi::put(&tree.in_flight, &mut w[103..]);
 }
 
 /// An owned Rust tree of a Vesper `Endpoint` value (export ABI v4): `Endpoint::encode`
@@ -6096,7 +6118,7 @@ impl Endpoint {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &EndpointTree) -> Self {
-        let mut words = [0u64; 361];
+        let mut words = [0u64; 363];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_endpoint(tree, &mut words) };
@@ -6110,7 +6132,7 @@ impl Endpoint {
 }
 
 /// # Safety
-/// `w` holds 361 zeroed words; the value written there owns what it allocates.
+/// `w` holds 363 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_endpoint(tree: &EndpointTree, w: &mut [u64]) {
     Abi::put(&tree.confirmed, &mut w[0..]);
     Abi::put(&tree.unconfirmed_writes, &mut w[1..]);
@@ -6120,11 +6142,11 @@ unsafe fn encode_endpoint(tree: &EndpointTree, w: &mut [u64]) {
     unsafe { encode_vesper__prism_2h3_2warp__protected___packet_io(&tree.io, &mut w[54..271]) };
     unsafe { encode_vesper__warp_2tls__update___one_rtt(&tree.keys, &mut w[271..305]) };
     Abi::put(&tree.update_interval, &mut w[305..]);
-    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[306..357]) };
-    Abi::put(&tree.now_ns, &mut w[357..]);
-    w[358] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.datagram) };
-    Abi::put(&tree.queued, &mut w[359..]);
-    Abi::put(&tree.incoming, &mut w[360..]);
+    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[306..359]) };
+    Abi::put(&tree.now_ns, &mut w[359..]);
+    w[360] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.datagram) };
+    Abi::put(&tree.queued, &mut w[361..]);
+    Abi::put(&tree.incoming, &mut w[362..]);
 }
 
 /// An owned Rust tree of a Vesper `Listener` value (export ABI v4): `Listener::encode`
@@ -6510,6 +6532,8 @@ pub struct vesper__prism_2h3_2warp__streams__WarpTransportTree {
     pub contents: Vec<u8>,
     pub dropped: u64,
     pub head: u64,
+    pub peer_stops: Vec<vesper__prism_2h3_2warp__streams__PeerStop>,
+    pub next_peer_stop: u64,
 }
 
 impl vesper__prism_2h3_2warp__streams__WarpTransportRef<'_> {
@@ -6553,6 +6577,8 @@ impl vesper__prism_2h3_2warp__streams__WarpTransportRef<'_> {
             contents: self.contents().to_vec(),
             dropped: self.dropped(),
             head: self.head(),
+            peer_stops: self.peer_stops().to_vec(),
+            next_peer_stop: self.next_peer_stop(),
         }
     }
 }
@@ -6561,7 +6587,7 @@ impl vesper__prism_2h3_2warp__streams__WarpTransport {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__prism_2h3_2warp__streams__WarpTransportTree) -> Self {
-        let mut words = [0u64; 51];
+        let mut words = [0u64; 53];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(tree, &mut words) };
@@ -6575,7 +6601,7 @@ impl vesper__prism_2h3_2warp__streams__WarpTransport {
 }
 
 /// # Safety
-/// `w` holds 51 zeroed words; the value written there owns what it allocates.
+/// `w` holds 53 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__prism_2h3_2warp__streams___warp_transport(tree: &vesper__prism_2h3_2warp__streams__WarpTransportTree, w: &mut [u64]) {
     Abi::put(&tree.server, &mut w[0..]);
     Abi::put(&tree.local, &mut w[1..]);
@@ -6614,6 +6640,8 @@ unsafe fn encode_vesper__prism_2h3_2warp__streams___warp_transport(tree: &vesper
     w[48] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.contents) };
     Abi::put(&tree.dropped, &mut w[49..]);
     Abi::put(&tree.head, &mut w[50..]);
+    w[51] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.peer_stops) };
+    Abi::put(&tree.next_peer_stop, &mut w[52..]);
 }
 
 /// An owned Rust tree of a Vesper `vesper__warp_2tls__Reassembler` value (export ABI v4): `vesper__warp_2tls__Reassembler::encode`
@@ -8073,6 +8101,14 @@ pub mod repr {
         pub wire: vesper_port_abi::Word<u32>,
     }
 
+    /// Mirror of the Vesper copy struct `vesper__prism_2h3_2warp__streams__PeerStop` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__prism_2h3_2warp__streams__PeerStop {
+        pub id: u64,
+        pub code: u64,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__prism_2h3_2warp__streams__Stream` (30 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8881,6 +8917,34 @@ impl repr::vesper__prism_2h3_2endpoint__early__Flight {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> vesper__prism_2h3_2endpoint__early__Flight {
         <vesper__prism_2h3_2endpoint__early__Flight as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `vesper__prism_2h3_2warp__streams__PeerStop` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__prism_2h3_2warp__streams__PeerStop>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::vesper__prism_2h3_2warp__streams__PeerStop>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2warp__streams__PeerStop, id) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2warp__streams__PeerStop, code) == 1 * 8);
+};
+
+// SAFETY: `repr::vesper__prism_2h3_2warp__streams__PeerStop` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__prism_2h3_2warp__streams__PeerStop {
+    const WORDS: usize = 2;
+}
+
+impl repr::vesper__prism_2h3_2warp__streams__PeerStop {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__prism_2h3_2warp__streams__PeerStop) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__prism_2h3_2warp__streams__PeerStop {
+        <vesper__prism_2h3_2warp__streams__PeerStop as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -10271,6 +10335,7 @@ const _: () = assert!(<u16 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__crypto__CryptoError as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__prism_2h3_2endpoint__early__Flight as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__prism_2h3_2warp__streams__PeerStop as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__prism_2h3_2warp__streams__Stream as Abi>::WORDS == 30);
 const _: () = assert!(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__prism_2h3__TransportError as Abi>::WORDS == 2);
@@ -11306,7 +11371,7 @@ pub enum EarlyStartError {
 
 /// Calls `early_start` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_start`).
 pub fn early_start(c: &mut Channel, tls: &QuicTls, local: &[u8], slots: u64) -> Result<EarlyTransport, EarlyStartError> {
-    let mut result = [0u64; 102];
+    let mut result = [0u64; 104];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_early_start` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -11380,7 +11445,7 @@ pub enum EndpointAttachError {
 
 /// Calls `endpoint_attach` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_attach`).
 pub fn endpoint_attach(state: &mut QuicTls, local: &[u8], source: &[u8], destination: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, EndpointAttachError> {
-    let mut result = [0u64; 361];
+    let mut result = [0u64; 363];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_endpoint_attach` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12535,7 +12600,7 @@ pub enum ScheduledAttachError {
 
 /// Calls `scheduled_attach` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_scheduled_attach`).
 pub fn scheduled_attach(c: &mut Channel, tls: &mut QuicTls, local: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, ScheduledAttachError> {
-    let mut result = [0u64; 361];
+    let mut result = [0u64; 363];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_scheduled_attach` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -12572,7 +12637,7 @@ pub enum ScheduledAttachEarlyError {
 
 /// Calls `scheduled_attach_early` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_scheduled_attach_early`).
 pub fn scheduled_attach_early(c: &mut Channel, tls: &mut QuicTls, early: &mut EarlyTransport, local: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, ScheduledAttachEarlyError> {
-    let mut result = [0u64; 361];
+    let mut result = [0u64; 363];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_scheduled_attach_early` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
