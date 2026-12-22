@@ -26,8 +26,6 @@ STAGE2_OBJECTS = [
     "kit",
     "pilot",
     "port_build",
-    "response",
-    "target",
     "quarry",
     "stddriver",
     "gauge",

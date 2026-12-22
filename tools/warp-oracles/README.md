@@ -55,4 +55,3 @@ Run the suites when you change the Vesper libraries they cover, and compare the 
   a workflow.
 - Keep the fixture paths in the tests pointing at `vesper-warp-tls/tests`, `vesper-prism-h3/tests`,
   `tests/executable/chorus-warp/data/pki` and `crates/vesper-crypto-sys/tests`.
-- Keep the fixture paths in the tests pointing at `vesper-warp-tls/tests`, `vesper-prism-h3/tests`,
