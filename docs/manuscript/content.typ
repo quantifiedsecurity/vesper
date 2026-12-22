@@ -1670,7 +1670,7 @@ fn write_partition_ids(in ids: Slice[Uuid], inout buf: ByteSlice) -> Result[usiz
 
 + *Bounded Generics by Monomorphization:* Trait bounds on functions, inherent `impl` blocks, and type parameters (`fn max[T: Ord]`, `where K: Ord`, `T: mod copy + Ord`, `struct CacheBTree[K: Ord, V]`) are discharged statically. A bound is a solver assumption inside a generic body. Each call site resolves the bound under its lexical `use model` scopes, and the selected evidence flows to nested instances using that bound, as in `write_partition_ids` above. Each instance becomes a private specialized copy, so backends and Lean extraction receive concrete code without runtime dictionaries. Missing or ambiguous conformances are reported at the instance. The compiler rejects polymorphic recursion requiring unboundedly many instances; Second-class `dyn Trait` parameters are the one dictionary-passing exception (next item); first-class `dyn` values and bounded functions used as values remain outside this mechanism.
 
-  The core traits are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. Derivation resolves the declarations in `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) by definition identity. A local trait with the same spelling cannot redirect a derived conformance.
+  The core traits are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. Derivation resolves the declarations in `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) by definition identity. A local trait with the same spelling cannot redirect a derived conformance. `@derive(Arbitrary)`, which structs and enums accept, derives the generator of property tests (#link(<ch-21-2>)[Section 22.2]).
 
 + *Second-Class Trait Objects (`in dyn`, `inout dyn`, `sink dyn`):* Unboxed, `dyn Trait[args]` is admitted only as the whole type of an `in`, `inout` or `sink` parameter of a function or inherent method (the boxed form `Box[dyn Trait[args]]` of the next item is a first-class type); it is never a result, a field, a `let` annotation, a type argument, a closure or trait-method parameter, or an `out` parameter (E0632). Inside the body the parameter may appear only as a method receiver, as the first argument of a trait path call, or as a direct argument for another `dyn` parameter; binding, storing, returning, capturing it or passing it to a non-`dyn` parameter is E0631. Calls on the parameter are typed by the trait's signature as for a bounded parameter, so the trait methods' effects flow to the caller exactly as a static call's would, but the function is compiled once rather than per implementing type.
   A trait is *object safe* when it declares no associated types and each method has no type parameters, takes `self` first by `in`, `inout` or `sink`, mentions `Self` nowhere else, and has a closed effect row after the object's trait arguments are substituted (E0630). A method may perform any effect a static call may: `Fail[E]`, the capability effects, `Ffi[Lib]` and handler effects (`Net`, `Storage`, user effects). The object type carries the row of its trait's methods, so a call through an object adds the called method's row to the caller's exactly as a static call does, and a caller whose row lacks it is refused (E0401). A method's handler effects are discharged by the handlers in scope at the call, not where the object was built: an object boxed outside any handler may be called later under one. A call site coerces a concrete `T` to `dyn Trait[args]` by selecting `T: Trait[args]` under its lexical `use model` scopes, as for a static bound (E0608 when none exists); the type must be known at that site, after monomorphization of the enclosing function (E0633). A program has one vtable per object type and implementing type, so coercing the same type to the same object under two different conformances is refused (E0633), and so is a vtable whose slot would pass a function value, in `self` or another parameter or the result (E0630). A `dyn` parameter forwarded to another `dyn` parameter keeps its vtable and must name the same instantiated trait (E0608). A `sink dyn` parameter accepts only types of mode at most `affine`; `in` and `inout` objects may borrow linear values.
@@ -4705,7 +4705,7 @@ ABI `vesper.native.export-abi/4`, which a library opts into with `@export(abi 4)
 === 16.7 Hermetic Structured Assembly (`.vasm`): Visual Dataflow, Static ABI Verification, and Direct Encoding
 <ch-15-7>
 
-*Status:* Partly implemented. `vesper check` and `vesper build` read the `[package] vasm` files. Each file becomes the foreign library its `module` line names, with each layout as a wire struct and each contract as an operation, and `@vesper/asm` encodes its `x86_64` (`sysv` for Linux, `win64` for Windows) and AArch64 (`aapcs64`) routines. A routine is emitted only when Vesper calls it. `vesper run` refuses a program that calls one. The toolchain refuses these forms: a symbol outside the routine that names it, `@export`, `export @label:`, `address`, `extern`, `@const_time`, a layout with `: wire`, a layout field, parameter or result of a type other than the integers and `usize` (a parameter may also point to a layout, and a result may be `Unit`), more parameters than the convention passes in registers, a layout passed by pointer with a field narrower than eight bytes or an alignment above eight, and a width tag the instruction does not take. It accepts and does not check hazard sigils, write lists, `clobbers`, `preserves`, `frame`, `#` unwind tags, contract properties, `@naked` and `@align`. It raises none of `E0836` to `E0840`: a refused file is a package error that names the line. The rest of this section is the design. Packages can also carry assembly as `objects` entries built by the host system toolchain (#link(<ch-15-3>)[Section 16.3]).
+*Status:* Partly implemented. `vesper check` and `vesper build` read the `[package] vasm` files. Each file becomes the foreign library its `module` line names, with each layout as a wire struct and each contract as an operation, and `@vesper/asm` encodes its `x86_64` (`sysv` for Linux, `win64` for Windows) and AArch64 (`aapcs64`) routines. Every routine of a listed file is emitted into an object of that file: its name is a hidden symbol, or an exported one under `@export`, a block written `export @label:` is a symbol too, `address NAME = TARGET;` is the operation that returns the address of either, and routines of one file jump to and call each other. `extern NAME = self::path::to::function;` names a function of the package for `call` and `jmp`; it takes and returns integers (or returns `Unit`), with no generics or effects. `@align` sets a symbol's alignment. `vesper run`, `vesper jit` and `vesper build --lib` refuse a program that calls into a `.vasm` file. The toolchain refuses these forms: a symbol that no routine, exported label or `extern` of the file names, an `extern` path into another package, `@const_time`, a layout with `: wire`, a layout field, parameter or result of a type other than the integers and `usize` (a parameter may also point to a layout, and a result may be `Unit`), more parameters than the convention passes in registers, a layout passed by pointer with a field narrower than eight bytes or an alignment above eight, and a width tag the instruction does not take. It accepts and does not check hazard sigils, write lists, `clobbers`, `preserves`, `frame`, `#` unwind tags, contract properties and `@naked`. It raises none of `E0836` to `E0840`: a refused file is a package error that names the line. The rest of this section is the design. Packages can also carry assembly as `objects` entries built by the host system toolchain (#link(<ch-15-3>)[Section 16.3]).
 
 *Scope:* This section specifies the `.vasm` structured assembly storage format, its two-token line-oriented grammar, static register-clobber and layout-offset verification rules, how Vesper code and `.vasm` routines call each other, and direct in-process encoding through `@vesper/native-backend`. The Lean 4 model in `lean/VasmClobberSafety.lean` covers the register-preservation rules over a basic-block graph (#link(<sec:vasm-lean>)[model and proofs]). It does not cover instruction encoding or the per-ISA instruction tables.
 
@@ -6576,45 +6576,102 @@ Adopting Vesper in existing C and Rust codebases requires incremental module-by-
 
 During incremental migration from C or Rust, `@differential_shadow` executes the legacy foreign function inside #link(<ch-15-4>)[Section 16.4]'s 1.5 ns Hardware MPK/PKRU sandbox side-by-side with the migrated Vesper function across millions of concolic fuzz inputs, verifying bit-identical outputs and buffer mutations before retiring legacy code. For Vesper's own compiler and runtime differential testing, `crates/vesper-oracles` (`*42` arithmetic, resource, Lean, and lexer oracles) remains intentionally written in Rust so oracle bugs do not correlate with the self-hosted Vesper implementation.
 
-=== 22.2 Unified `ChoiceTape` Property Suites and Concolic `SimPulse` Fuzzing
+=== 22.2 `ChoiceTape` Property Tests and `Arbitrary`
 <ch-21-2>
-Crucible exposes `linear effect FuzzSource` (`q = linear`) backed by a monotone `ChoiceTape`. Because `FuzzSource` composes with `Region` and `SimPulse`, a single `@fuzz_prop` target works as a unit property test (`vesper test`), a coverage-guided concolic fuzzer (`vesper fuzz`), and a deterministic concurrency schedule explorer:
+A property test states something that holds for every input. `vesper test` draws inputs, runs the test on each, and reduces a failing input to a small one before it reports it. Three things make a test a property: value parameters, `@test_case` pins (#link(<ch-anvil-1>)[Section 26.1]), and drawing from the choice tape, which a test does when it is marked `@fuzz_prop` or has `FuzzSource` in its effect row.
 
 ```
-// Structured input generator drawing from Crucible's shortlex-shrinkable ChoiceTape:
+@derive(Arbitrary)
+struct Write {
+    key: u8,
+    value: u32,
+}
+
+@derive(Arbitrary)
+enum Record {
+    Put(Write),
+    Commit,
+}
+
+// The writes a log makes durable: those before its last commit.
+fn committed(in log: ChunkSeq[Record], upto: u64) -> u64 {
+    let mut durable: u64 = 0;
+    let mut staged: u64 = 0;
+    for i in 0..upto {
+        match log.try_get(i) {
+            Option::Some(record) => match record {
+                Record::Put(_) => {
+                    staged = staged +% 1;
+                },
+                Record::Commit => {
+                    durable = durable +% staged;
+                    staged = 0;
+                },
+            },
+            Option::None => {},
+        };
+    }
+    durable
+}
+
+// A later crash never loses a committed write.
+@fuzz_prop(cases = 500)
+fn prop_commits_stay_durable(in log: ChunkSeq[Record]) -> bool eff [FuzzSource] {
+    let crash = FuzzSource::draw_u64_bounded(log.len());
+    let later = FuzzSource::draw_u64_bounded(log.len());
+    FuzzSource::assume_guard(crash <= later);
+    committed(in log, crash) <= committed(in log, later)
+}
+
+// A wrong claim: every write is durable.
+@fuzz_prop
+fn prop_every_write_is_durable(in log: ChunkSeq[Record]) -> bool {
+    committed(in log, log.len()) == log.len()
+}
+```
+
+==== The choice tape
+
+Every drawn value comes from a `ChoiceTape`, a sequence of 64-bit choices. `FuzzSource` is the effect that reads it:
+
+```
 linear effect FuzzSource {
     fn draw_u64_bounded(max_inclusive: u64) -> u64;
-    fn draw_bytes[r: Region](in arena: RegionCap[r], max_len: usize) -> RegionSlice[r, u8];
+    fn draw_schedule(max_inclusive: u64) -> u64;
     fn assume_guard(cond: bool) -> Unit;
 }
-
-trait Arbitrary[r: Region] {
-    fn arbitrary(in arena: RegionCap[r]) -> Self eff [r: Region, FuzzSource];
-}
-
-// Combined stateful WAL + crash-recovery fuzz property (`0` global heap churn, shrinks inputs & schedules!):
-@fuzz_prop(concolic = true, max_runs = 1_000_000)
-fn prop_wal_crash_recovery_idempotent[P: IsaProfile]()
-    -> Result[Unit, WalError] eff [FuzzSource, Isa[P], Fail[WalError]]
-{
-    Region::scoped(256.kib(), |cap scratch| {
-        let raw_payload = FuzzSource::draw_bytes(in scratch, 4096);
-        let crash_after_sqe = FuzzSource::draw_u64_bounded(8);
-        let schedule_seed = FuzzSource::draw_u64_bounded(0xFFFF_FFFF_FFFF_FFFF);
-
-        // Runs unmodified production WAL commit under SimPulse with injected NVMe torn-write fault:
-        let sim_outcome = SimPulse::run_seeded(schedule_seed, crash_after_sqe, || {
-            let mut store = MemNvmeStorage::with_region(in scratch);
-            let tx: WriteTxn = store.begin_txn(4096);
-            match store.stage_and_commit_checked[P](sink tx, in raw_payload) {
-                Ok(receipt) => store.verify_recovered_slot(receipt.wal_slot, in raw_payload),
-                Err(_io_fault) => store.verify_zero_orphaned_pages(),
-            }
-        });
-        sim_outcome
-    })
-}
 ```
+
+`draw_u64_bounded` returns a value from `0` to `max_inclusive`. `draw_schedule` does the same on a second channel, for choices about interleaving, so that shrinking a value does not move a schedule choice. `assume_guard(false)` discards the case. A test that calls these operations declares `FuzzSource` in its row; the runner adds it to a property's row when the test only takes parameters.
+
+==== `Arbitrary`
+
+A type that has a drawn value conforms to `Arbitrary`, and `arbitrary_value` returns one:
+
+```
+trait Arbitrary {
+    fn arbitrary() -> Self eff [FuzzSource];
+}
+
+fn arbitrary_value[T: Arbitrary]() -> T eff [FuzzSource];
+```
+
+The integer scalars up to 64 bits (`u8` to `u64`, `i8` to `i64`), `bool`, `String` (ASCII text), `Option[T]`, `Result[T, E]`, tuples of two to four elements and `ChunkSeq[T]` conform. `@derive(Arbitrary)` gives a struct or an enum its conformance: each field is drawn in order, and an enum draws the variant first. A type parameter that a field mentions must conform, and a field whose type does not conform is `E0616`. A recursive enum lists its non-recursive variants first when drawing, so that a choice of `0` ends the recursion. A type can instead implement the trait itself, to draw only the values that its invariants allow. A module that declares its own `Arbitrary`, `FuzzSource` or `arbitrary_value` gets none of these items.
+
+==== Running, shrinking and reports
+
+A property parameter is `name: Type`, with an `in`, `inout` or `sink` marker or none, and `Type` conforms to `Arbitrary`; a property has no type parameters. `vesper test` runs 64 cases, or the `cases` of the attribute. A new draw over a wide range often takes an edge: `0`, the maximum or a small number. A case fails when it returns `false` or `Err(_)`, or stops with an error. A discarded case, or one that runs out of fuel, does not count, and a property whose every case is discarded fails.
+
+A failing tape is shrunk in shortlex order: runs of choices are removed, which drops sequence elements and fields, and single choices are lowered toward `0`. Every candidate is a tape, so every shrunk input is one that the generators can draw, including inputs of a hand-written `Arbitrary`. The report shows the arguments drawn from the smallest failing tape and writes a replay capsule:
+
+```
+wal.ves:44:1: FAIL prop_every_write_is_durable (property 'prop_every_write_is_durable' returned false; counterexample=([Put(Write { key: 0, value: 0 })])) [crucible]
+  replay capsule: target/anvil/prop_every_write_is_durable.vchrono
+```
+
+A property with no parameters reports its choices instead. `@test_case` pins apply to properties whose parameters are all scalars and that draw nothing else.
+
+`vesper fuzz` does not run `@fuzz_prop` targets (#link("https://github.com/robot-head/vesper/issues/8961")[issue 8961]).
 
 === 22.3 Incremental Rust/C Migration (`vesper migrate`) and MPK Differential Shadowing
 <ch-21-3>
@@ -7455,7 +7512,7 @@ Anvil groups source tests by signature and defines two further scopes for public
     [Shared JIT module + guarded `VirtualArena` (`--engines all` parity)],
     [`ObligationLedger` zero-leak diff (`SecretSlot`, `Session`, `IoUring`); CAS `VerdictKey` cache.],
     [*2. Property (`Property`)*],
-    [`1+` value params or `@test_case(...)` pins],
+    [`1+` value params, `@test_case(...)` pins, `@fuzz_prop`, or `FuzzSource` in the row],
     [*Crucible* `ChoiceTape` + coverage solver + shortlex shrinker],
     [Replays `@test_case` pins first; seals shrunk `.vchrono` capsule on failure.],
     [*3. Simulation (`SimPulse`)*],

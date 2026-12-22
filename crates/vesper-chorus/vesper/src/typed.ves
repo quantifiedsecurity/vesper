@@ -1,0 +1,1896 @@
+// Module typed of @vesper/chorus (see lib.ves): linear typed sessions.
+//
+// A protocol is a value whose type is built from `Send`, `Recv`, `Select`,
+// `Offer`, `Broadcast`, `Gather`, `Act`, `Rec`, `Var`, `Outer` and `End`.
+// Every operation consumes the session and returns it at the next state, so
+// an operation the protocol does not allow has no method to call. `bind` also
+// checks that the protocol is the choreography's projection for the role, and
+// the monitor checks every frame on both sides, so a peer that does not use
+// these types is refused at the receiving boundary.
+//
+// A `Session`, `Choice`, `RawSession` and `Fault` are linear. A `Session` ends
+// with `close` at `End`; `abandon` gives one up before that, which the auditor
+// counts as a leak and the transport reports to the peer. A step that fails
+// returns a `Fault`, which `into_error` counts as handled.
+//
+// Sessions never block. `poll` returns the session when nothing has arrived,
+// and `recv` treats that as the network failure `WouldBlock`.
+use self::{C};
+use self::choreography::{rejected, role_count, role_index};
+use self::display::{parse_error_text, projection_error_text, render_local};
+use self::local::{alpha_eq, choice, l_action, l_msg, l_rec, l_var};
+use self::project::project_role;
+use self::session::{
+    Auditor,
+    EpFrameStatus,
+    EpPreRecvStatus,
+    EpSendOut,
+    EpSendStatus,
+    Mon,
+    MonStatus,
+    StepErr,
+    auditor_closed,
+    auditor_dup,
+    auditor_faulted,
+    auditor_leak_bytes,
+    auditor_opened,
+    mon_ep_on_frame_bytes,
+    mon_ep_pre_recv_at,
+    mon_ep_send,
+    mon_ep_send_at,
+    mon_expected,
+    mon_is_end,
+    mon_on_action,
+    mon_on_recv,
+    mon_on_send,
+    mon_parsed,
+    mon_role_id,
+    mon_violation,
+};
+use self::simnet::{
+    SimNetCore,
+    SimRecv,
+    simnet_core_abandon,
+    simnet_core_post,
+    simnet_core_rx,
+    simnet_core_try_recv,
+};
+use self::util::{Ascii, add, intern_str, intern_tb, none, setw, sw, tb_str, tb_u64};
+
+// The longest text payload `decode_text` accepts, in bytes.
+const MAX_TEXT_LEN: u64 = 4096;
+const U64_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+// The shift that brings the most significant byte of a `u64` to the bottom.
+const TOP_BYTE_SHIFT: u64 = 56;
+const DECIMAL: u64 = 10;
+
+// The lead bytes of UTF-8 characters of each width, and the range of the bytes
+// that continue them. Four leads narrow the second byte.
+const UTF8_ASCII_END: u8 = 128u8;
+const UTF8_TWO_FIRST: u8 = 194u8;
+const UTF8_TWO_LAST: u8 = 223u8;
+const UTF8_THREE_FIRST: u8 = 224u8;
+const UTF8_THREE_LAST: u8 = 239u8;
+const UTF8_FOUR_FIRST: u8 = 240u8;
+const UTF8_FOUR_LAST: u8 = 244u8;
+const UTF8_SURROGATE_LEAD: u8 = 237u8;
+const UTF8_CONTINUATION_FIRST: u8 = 128u8;
+const UTF8_CONTINUATION_LAST: u8 = 191u8;
+const UTF8_THREE_FIRST_SECOND_LOW: u8 = 160u8;
+const UTF8_SURROGATE_SECOND_HIGH: u8 = 159u8;
+const UTF8_FOUR_FIRST_SECOND_LOW: u8 = 144u8;
+const UTF8_FOUR_LAST_SECOND_HIGH: u8 = 143u8;
+
+// ------------------------------------------------------------------ errors
+
+pub enum NetFail: _ {
+    None = 0,
+    WouldBlock = 1,
+    PeerGone = 2,
+    Closed = 3,
+    Timeout = 4,
+    Crashed = 5,
+    Shutdown = 6,
+    Malformed = 7,
+}
+
+pub enum ErrorKind: _ {
+    Projection = 0,
+    UnknownRole = 1,
+    TypestateMismatch = 2,
+    ProtocolViolation = 3,
+    Misrouted = 4,
+    Decode = 5,
+    Net = 6,
+}
+
+// What went wrong. `subject` is the role (or the message label of a decode
+// error). `first` is the expected state, the projection, the decode reason or
+// the projection error; `second` is what was found, or the protocol type.
+pub struct ChorusError {
+    pub kind: u64,
+    pub net: u64,
+    pub channel: u64,
+    pub subject: ChunkSeq[u8],
+    pub first: ChunkSeq[u8],
+    pub second: ChunkSeq[u8],
+}
+
+pub fn no_error(kind: u64) -> ChorusError {
+    ChorusError {
+        kind,
+        net: NetFail::None,
+        channel: 0,
+        subject: ChunkSeq::new[u8](),
+        first: ChunkSeq::new[u8](),
+        second: ChunkSeq::new[u8](),
+    }
+}
+
+fn put(inout o: ChunkSeq[u8], in s: Str) {
+    o.extend(in s.as_bytes());
+}
+
+fn put_bytes(inout o: ChunkSeq[u8], in b: ChunkSeq[u8]) {
+    o.extend(in b.as_slice());
+}
+
+fn put_number(inout o: ChunkSeq[u8], x: u64) {
+    if x >= DECIMAL {
+        put_number(inout o, x / DECIMAL);
+    }
+    o.push(wrapping_u8(Ascii::Zero +% x % DECIMAL));
+}
+
+fn net_fail_name(net: u64) -> Str {
+    if net == NetFail::WouldBlock {
+        "WouldBlock"
+    } else if net == NetFail::PeerGone {
+        "PeerGone"
+    } else if net == NetFail::Closed {
+        "Closed"
+    } else if net == NetFail::Timeout {
+        "Timeout"
+    } else if net == NetFail::Crashed {
+        "Crashed"
+    } else if net == NetFail::Shutdown {
+        "Shutdown"
+    } else {
+        "Malformed"
+    }
+}
+
+// Appends the sentence that describes `e`.
+pub fn error_text(in e: ChorusError, inout o: ChunkSeq[u8]) {
+    if e.kind == ErrorKind::Projection {
+        put_bytes(inout o, in e.first);
+    } else if e.kind == ErrorKind::UnknownRole {
+        put(inout o, "role `");
+        put_bytes(inout o, in e.subject);
+        put(inout o, "` is not declared");
+    } else if e.kind == ErrorKind::TypestateMismatch {
+        put(inout o, "session type for `");
+        put_bytes(inout o, in e.subject);
+        put(inout o, "` is `");
+        put_bytes(inout o, in e.second);
+        put(inout o, "` but the choreography projects `");
+        put_bytes(inout o, in e.first);
+        put(inout o, "`");
+    } else if e.kind == ErrorKind::ProtocolViolation {
+        put(inout o, "`");
+        put_bytes(inout o, in e.subject);
+        put(inout o, "` expected ");
+        put_bytes(inout o, in e.first);
+        put(inout o, ", found ");
+        put_bytes(inout o, in e.second);
+    } else if e.kind == ErrorKind::Misrouted {
+        put(inout o, "frame misrouted on channel ");
+        put_number(inout o, e.channel);
+    } else if e.kind == ErrorKind::Decode {
+        put(inout o, "cannot decode `");
+        put_bytes(inout o, in e.subject);
+        put(inout o, "`: ");
+        put_bytes(inout o, in e.first);
+    } else {
+        put(inout o, "network failure: ");
+        put(inout o, net_fail_name(e.net));
+    }
+}
+
+// ------------------------------------------------------------------ frames
+
+// One message on the wire. `seq` counts from 0 for each channel, sender and
+// receiver.
+pub struct Frame {
+    pub channel: u64,
+    pub from: u64,
+    pub to: u64,
+    pub seq: u64,
+    pub label: ChunkSeq[u8],
+    pub payload: ChunkSeq[u8],
+    pub body: ChunkSeq[u8],
+}
+
+// A frame with an empty body, which the caller fills.
+pub fn frame(channel: u64, from: u64, to: u64, seq: u64, in label: Str, in payload: Str) -> Frame {
+    let mut f = empty_frame();
+    f.channel = channel;
+    f.from = from;
+    f.to = to;
+    f.seq = seq;
+    put(inout f.label, label);
+    put(inout f.payload, payload);
+    f
+}
+
+pub fn empty_frame() -> Frame {
+    Frame {
+        channel: 0,
+        from: 0,
+        to: 0,
+        seq: 0,
+        label: ChunkSeq::new[u8](),
+        payload: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+    }
+}
+
+// ------------------------------------------------------------------ transports
+
+// Carries frames keyed by channel, sender and receiver; frames of different
+// keys are unordered. `post` and `take` answer a `NetFail` code.
+pub trait Transport {
+    fn post(inout self, sink f: Frame) -> u64;
+    // Writes the next frame for the key into `slot` and answers `None`, or
+    // answers `WouldBlock` when none has arrived.
+    fn take(inout self, channel: u64, from: u64, to: u64, inout slot: Frame) -> u64;
+    // The end `me` of `channel` was given up or faulted.
+    fn abandon(inout self, channel: u64, me: u64);
+    // The end `me` of `channel` closed at `End`.
+    fn finish(inout self, channel: u64, me: u64);
+}
+
+// A frame a `MemoryNet` holds; `at` is where its label, payload type and body
+// start in the net's bytes.
+pub copy struct Queued {
+    channel: u64,
+    from: u64,
+    to: u64,
+    seq: u64,
+    at: u64,
+    label_len: u64,
+    payload_len: u64,
+    body_len: u64,
+}
+
+// An in-memory transport. Frames of one key arrive in the order sent.
+pub struct MemoryNet {
+    queued: ChunkSeq[Queued],
+    taken: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+    gone_channel: ChunkSeq[u64],
+    gone_role: ChunkSeq[u64],
+    waiting: u64,
+    closed: bool,
+}
+
+pub fn memory_net() -> MemoryNet {
+    MemoryNet {
+        queued: ChunkSeq::new[Queued](),
+        taken: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+        gone_channel: ChunkSeq::new[u64](),
+        gone_role: ChunkSeq::new[u64](),
+        waiting: 0,
+        closed: false,
+    }
+}
+
+fn gone(in net: MemoryNet, channel: u64, role: u64) -> bool {
+    let mut found = false;
+    for i in 0..net.gone_channel.len() {
+        if net.gone_channel.try_get(i).unwrap_or(0) == channel
+            && net.gone_role.try_get(i).unwrap_or(0) == role
+        {
+            found = true;
+        }
+    }
+    found
+}
+
+// Queues a frame as it is, which models a peer that does not use the typed
+// sessions.
+pub fn inject(inout net.{bytes, queued, taken, waiting}: MemoryNet, sink f: Frame) {
+    let at = net.bytes.len();
+    put_bytes(inout net.bytes, in f.label);
+    put_bytes(inout net.bytes, in f.payload);
+    put_bytes(inout net.bytes, in f.body);
+    net.queued.push(Queued {
+        channel: f.channel,
+        from: f.from,
+        to: f.to,
+        seq: f.seq,
+        at,
+        label_len: f.label.len(),
+        payload_len: f.payload.len(),
+        body_len: f.body.len(),
+    });
+    net.taken.push(0);
+    net.waiting = net.waiting +% 1;
+}
+
+pub fn shutdown(inout net.{closed}: MemoryNet) {
+    net.closed = true;
+}
+
+// Frames sent but never received.
+pub fn undelivered(in net: MemoryNet) -> u64 {
+    net.waiting
+}
+
+fn copy_range(in from: Slice[u8], at: u64, len: u64, inout o: ChunkSeq[u8]) {
+    o.clear();
+    for i in 0..len {
+        o.push(from.try_get(add(at, i)).unwrap_or(0));
+    }
+}
+
+impl Transport for MemoryNet {
+    fn post(inout self, sink f: Frame) -> u64 {
+        if self.closed {
+            return NetFail::Closed;
+        }
+        if gone(in self, f.channel, f.to) {
+            return NetFail::PeerGone;
+        }
+        inject(inout self, sink f);
+        NetFail::None
+    }
+
+    fn take(inout self, channel: u64, from: u64, to: u64, inout slot: Frame) -> u64 {
+        for i in 0..self.queued.len() {
+            match self.queued.try_get(i) {
+                Option::Some(q) => {
+                    if sw(in self.taken, i) == 0
+                        && q.channel == channel
+                        && q.from == from
+                        && q.to == to
+                    {
+                        slot.channel = q.channel;
+                        slot.from = q.from;
+                        slot.to = q.to;
+                        slot.seq = q.seq;
+                        copy_range(in self.bytes.as_slice(), q.at, q.label_len, inout slot.label);
+                        let payload_at = add(q.at, q.label_len);
+                        copy_range(
+                            in self.bytes.as_slice(),
+                            payload_at,
+                            q.payload_len,
+                            inout slot.payload,
+                        );
+                        let body_at = add(payload_at, q.payload_len);
+                        copy_range(in self.bytes.as_slice(), body_at, q.body_len, inout slot.body);
+                        setw(inout self.taken, i, 1);
+                        self.waiting = self.waiting -% 1;
+                        if self.waiting == 0 {
+                            self.queued.clear();
+                            self.taken.clear();
+                            self.bytes.clear();
+                        }
+                        return NetFail::None;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if gone(in self, channel, from) {
+            NetFail::PeerGone
+        } else if self.closed {
+            NetFail::Closed
+        } else {
+            NetFail::WouldBlock
+        }
+    }
+
+    fn abandon(inout self, channel: u64, me: u64) {
+        self.gone_channel.push(channel);
+        self.gone_role.push(me);
+    }
+
+    fn finish(inout self, channel: u64, me: u64) {}
+}
+
+// The simulated network carries the frames of a session, so typed sessions
+// run under the SimPulse scheduler of @vesper/chorus-sim.
+impl Transport for SimNetCore {
+    fn post(inout self, sink f: Frame) -> u64 {
+        let sent = simnet_core_post(
+            inout self,
+            f.channel,
+            f.from,
+            f.to,
+            f.seq,
+            in f.label.as_slice(),
+            in f.payload.as_slice(),
+            in f.body.as_slice(),
+        );
+        if sent == 0 {
+            NetFail::None
+        } else {
+            NetFail::PeerGone
+        }
+    }
+
+    fn take(inout self, channel: u64, from: u64, to: u64, inout slot: Frame) -> u64 {
+        let got = simnet_core_try_recv(inout self, channel, from, to);
+        if got == SimRecv::Empty {
+            return NetFail::WouldBlock;
+        }
+        if got == SimRecv::PeerGone {
+            return NetFail::PeerGone;
+        }
+        slot.channel = channel;
+        slot.from = from;
+        slot.to = to;
+        slot.seq = simnet_core_rx(in self, inout slot.label, inout slot.payload, inout slot.body);
+        NetFail::None
+    }
+
+    fn abandon(inout self, channel: u64, me: u64) {
+        simnet_core_abandon(inout self, channel, me);
+    }
+
+    fn finish(inout self, channel: u64, me: u64) {}
+}
+
+// ------------------------------------------------------------------ messages
+
+// A role of the choreography, as a type.
+pub trait RoleName {
+    fn role(self) -> Str;
+}
+
+// A local action of the choreography, as a type.
+pub trait ActionName {
+    fn action(self) -> Str;
+}
+
+// A message label and the payload type the choreography writes for it (empty
+// for `L()`).
+pub trait Label {
+    fn label(self) -> Str;
+    fn payload(self) -> Str;
+}
+
+// How a message's value is carried. `decode` writes the reason into `why`
+// when the body does not hold a value.
+pub trait Codec[V] {
+    fn encode(self, in value: V, inout o: ChunkSeq[u8]);
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[V];
+}
+
+// The value of a message without a payload.
+pub copy struct Unit {}
+
+// A message without a payload has an empty body.
+pub fn decode_unit(in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[Unit] {
+    if !body.is_empty() {
+        put_number(inout why, body.len());
+        put(inout why, " trailing bytes");
+        return Option::None;
+    }
+    Option::Some(Unit {})
+}
+
+// Eight bytes, most significant first.
+pub fn encode_u64(value: u64, inout o: ChunkSeq[u8]) {
+    let mut left = value;
+    for i in 0..U64_BYTES {
+        o.push(wrapping_u8(left >> TOP_BYTE_SHIFT));
+        left = left << BYTE_BITS;
+    }
+}
+
+pub fn decode_u64(in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+    if body.len() != U64_BYTES {
+        put(inout why, "expected ");
+        put_number(inout why, U64_BYTES);
+        put(inout why, " bytes, got ");
+        put_number(inout why, body.len());
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..U64_BYTES {
+        value = value << BYTE_BITS | widen_u64(body.try_get(i).unwrap_or(0));
+    }
+    Option::Some(value)
+}
+
+// UTF-8 text of at most `MAX_TEXT_LEN` bytes.
+pub fn encode_text(in value: Str, inout o: ChunkSeq[u8]) {
+    put(inout o, value);
+}
+
+pub fn decode_text(in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[String] {
+    if body.len() > MAX_TEXT_LEN {
+        put_number(inout why, body.len());
+        put(inout why, " bytes exceeds ");
+        put_number(inout why, MAX_TEXT_LEN);
+        return Option::None;
+    }
+    match String::from_utf8(in body) {
+        Option::Some(s) => Option::Some(s),
+        Option::None => {
+            utf8_error(in body, inout why);
+            Option::None
+        },
+    }
+}
+
+fn byte_at(in body: Slice[u8], i: u64) -> u8 {
+    body.try_get(i).unwrap_or(0)
+}
+
+// The number of bytes the character led by `lead` takes, or 0 when no
+// character starts with it.
+fn utf8_width(lead: u8) -> u64 {
+    if lead < UTF8_ASCII_END {
+        1
+    } else if lead >= UTF8_TWO_FIRST && lead <= UTF8_TWO_LAST {
+        2
+    } else if lead >= UTF8_THREE_FIRST && lead <= UTF8_THREE_LAST {
+        3
+    } else if lead >= UTF8_FOUR_FIRST && lead <= UTF8_FOUR_LAST {
+        4
+    } else {
+        0
+    }
+}
+
+// Whether `b` may be byte `k` of a character led by `lead`. The second byte of
+// some leads has a narrower range, which rules out overlong forms, surrogates
+// and values past 0x10FFFF.
+fn utf8_follows(lead: u8, k: u64, b: u8) -> bool {
+    let mut low: u8 = UTF8_CONTINUATION_FIRST;
+    let mut high: u8 = UTF8_CONTINUATION_LAST;
+    if k == 1 {
+        if lead == UTF8_THREE_FIRST {
+            low = UTF8_THREE_FIRST_SECOND_LOW;
+        }
+        if lead == UTF8_SURROGATE_LEAD {
+            high = UTF8_SURROGATE_SECOND_HIGH;
+        }
+        if lead == UTF8_FOUR_FIRST {
+            low = UTF8_FOUR_FIRST_SECOND_LOW;
+        }
+        if lead == UTF8_FOUR_LAST {
+            high = UTF8_FOUR_LAST_SECOND_HIGH;
+        }
+    }
+    b >= low && b <= high
+}
+
+// Says where `body` stops being UTF-8.
+fn utf8_error(in body: Slice[u8], inout why: ChunkSeq[u8]) {
+    let mut at: u64 = 0;
+    loop {
+        if at >= body.len() {
+            return;
+        }
+        let lead = byte_at(in body, at);
+        let width = utf8_width(lead);
+        let mut good: u64 = 1;
+        while good < width
+            && at +% good < body.len()
+            && utf8_follows(lead, good, byte_at(in body, at +% good))
+        {
+            good = good +% 1;
+        }
+        if width == 0 || good < width {
+            if width != 0 && at +% good >= body.len() {
+                put(inout why, "incomplete utf-8 byte sequence from index ");
+            } else {
+                put(inout why, "invalid utf-8 sequence of ");
+                put_number(inout why, good);
+                put(inout why, " bytes from index ");
+            }
+            put_number(inout why, at);
+            return;
+        }
+        at = at +% width;
+    }
+}
+
+// A message in a protocol: its kind `K`, which is a `Label` and a `Codec[V]`,
+// and the type `V` of its value.
+pub copy struct Msg[K, V] {
+    pub kind: K,
+}
+
+// ------------------------------------------------------------------ protocols
+
+// What `describe` carries while it builds the local type of a protocol: the
+// number of enclosing `Rec`s, and why it failed.
+pub struct Describe {
+    depth: u64,
+    failed: bool,
+    why: ChunkSeq[u8],
+}
+
+// A protocol type describes itself as a local session type of `c`.
+pub trait Protocol {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64;
+}
+
+// The branches of a choice: one triple of label, payload type and
+// continuation each.
+pub trait Arms {
+    fn arms(self, inout c: C, inout cx: Describe);
+}
+
+// The roles of a fan-out, in order.
+pub trait RoleList {
+    // The local type that sends to, or receives from, each role in turn and
+    // then continues as `next`.
+    fn wrap(
+        self,
+        inout c: C,
+        inout cx: Describe,
+        send: bool,
+        label: u64,
+        payload: u64,
+        next: u64,
+    ) -> u64;
+    // The index of each role in the monitor's role table.
+    fn ids(self, inout m: Mon, inout o: ChunkSeq[u64]);
+}
+
+pub copy struct End {}
+
+pub copy struct Send[To, M, N] {
+    pub to: To,
+    pub msg: M,
+    pub next: N,
+}
+
+pub copy struct Recv[Peer, M, N] {
+    pub from: Peer,
+    pub msg: M,
+    pub next: N,
+}
+
+// One labelled branch: message `msg`, then protocol `next`.
+pub copy struct Branch[M, N] {
+    pub msg: M,
+    pub next: N,
+}
+
+// A list of branches: `Choose { first: Branch {..}, rest: .. }`, ending in
+// `NoArm`.
+pub copy struct Choose[B, R] {
+    pub first: B,
+    pub rest: R,
+}
+
+pub copy struct NoArm {}
+
+// A choice this role makes towards `to`.
+pub copy struct Select[To, L] {
+    pub to: To,
+    pub arms: L,
+}
+
+// A choice `from` makes.
+pub copy struct Offer[Peer, L] {
+    pub from: Peer,
+    pub arms: L,
+}
+
+// A list of roles: `Roles { first: .., rest: .. }`, ending in `NoRole`.
+pub copy struct Roles[R, T] {
+    pub first: R,
+    pub rest: T,
+}
+
+pub copy struct NoRole {}
+
+// The same message to every role of `to`, in order.
+pub copy struct Broadcast[Tos, M, N] {
+    pub to: Tos,
+    pub msg: M,
+    pub next: N,
+}
+
+// One message from every role of `from`, in order.
+pub copy struct Gather[Froms, M, N] {
+    pub from: Froms,
+    pub msg: M,
+    pub next: N,
+}
+
+// A local action, then `next`.
+pub copy struct Act[A, N] {
+    pub action: A,
+    pub next: N,
+}
+
+// `rec` binder.
+pub copy struct Rec[B] {
+    pub body: B,
+}
+
+// Back to the innermost enclosing `Rec`.
+pub copy struct Var {}
+
+// The `Var` of an outer `Rec`: `Outer { var: Var {} }` is the second
+// innermost.
+pub copy struct Outer[V] {
+    pub var: V,
+}
+
+// The empty recursion environment of a session that is in no `Rec`.
+pub copy struct Nil {}
+
+// Unknown roles make the description fail.
+fn role_of(in c: C, inout cx.{failed, why}: Describe, in name: Str) -> u64 {
+    let r = role_index(in c, in name.as_bytes());
+    if r == role_count(in c) && !cx.failed {
+        cx.failed = true;
+        put(inout cx.why, name);
+    }
+    r
+}
+
+impl Protocol for End {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        c.l_end
+    }
+}
+
+impl [To: RoleName + copy, K: Label + copy, V, N: Protocol + copy] Protocol for Send[
+    To,
+    Msg[K, V],
+    N,
+] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let peer = role_of(in c, inout cx, self.to.role());
+        let label = intern_str(inout c, self.msg.kind.label());
+        let payload = intern_str(inout c, self.msg.kind.payload());
+        let next = self.next.describe(inout c, inout cx);
+        l_msg(inout c, true, peer, label, payload, next)
+    }
+}
+
+impl [Peer: RoleName + copy, K: Label + copy, V, N: Protocol + copy] Protocol for Recv[
+    Peer,
+    Msg[K, V],
+    N,
+] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let peer = role_of(in c, inout cx, self.from.role());
+        let label = intern_str(inout c, self.msg.kind.label());
+        let payload = intern_str(inout c, self.msg.kind.payload());
+        let next = self.next.describe(inout c, inout cx);
+        l_msg(inout c, false, peer, label, payload, next)
+    }
+}
+
+impl Arms for NoArm {
+    fn arms(self, inout c: C, inout cx: Describe) {}
+}
+
+impl [K: Label + copy, V, N: Protocol + copy, R: Arms + copy] Arms for Choose[
+    Branch[Msg[K, V], N],
+    R,
+] {
+    fn arms(self, inout c: C, inout cx: Describe) {
+        let label = intern_str(inout c, self.first.msg.kind.label());
+        let payload = intern_str(inout c, self.first.msg.kind.payload());
+        let next = self.first.next.describe(inout c, inout cx);
+        c.tmp.push(label);
+        c.tmp.push(payload);
+        c.tmp.push(next);
+        self.rest.arms(inout c, inout cx);
+    }
+}
+
+// One branch is a plain send or receive, as in projection.
+impl [To: RoleName + copy, L: Arms + copy] Protocol for Select[To, L] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let peer = role_of(in c, inout cx, self.to.role());
+        let from = c.tmp.len();
+        self.arms.arms(inout c, inout cx);
+        choice(inout c, true, peer, from)
+    }
+}
+
+impl [Peer: RoleName + copy, L: Arms + copy] Protocol for Offer[Peer, L] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let peer = role_of(in c, inout cx, self.from.role());
+        let from = c.tmp.len();
+        self.arms.arms(inout c, inout cx);
+        choice(inout c, false, peer, from)
+    }
+}
+
+impl RoleList for NoRole {
+    fn wrap(
+        self,
+        inout c: C,
+        inout cx: Describe,
+        send: bool,
+        label: u64,
+        payload: u64,
+        next: u64,
+    ) -> u64 {
+        next
+    }
+
+    fn ids(self, inout m: Mon, inout o: ChunkSeq[u64]) {}
+}
+
+impl [R: RoleName + copy, T: RoleList + copy] RoleList for Roles[R, T] {
+    fn wrap(
+        self,
+        inout c: C,
+        inout cx: Describe,
+        send: bool,
+        label: u64,
+        payload: u64,
+        next: u64,
+    ) -> u64 {
+        let peer = role_of(in c, inout cx, self.first.role());
+        let after = self.rest.wrap(inout c, inout cx, send, label, payload, next);
+        l_msg(inout c, send, peer, label, payload, after)
+    }
+
+    fn ids(self, inout m: Mon, inout o: ChunkSeq[u64]) {
+        let r = mon_role_id(in m, self.first.role());
+        o.push(r);
+        self.rest.ids(inout m, inout o);
+    }
+}
+
+impl [Tos: RoleList + copy, K: Label + copy, V, N: Protocol + copy] Protocol for Broadcast[
+    Tos,
+    Msg[K, V],
+    N,
+] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let label = intern_str(inout c, self.msg.kind.label());
+        let payload = intern_str(inout c, self.msg.kind.payload());
+        let next = self.next.describe(inout c, inout cx);
+        self.to.wrap(inout c, inout cx, true, label, payload, next)
+    }
+}
+
+impl [Froms: RoleList + copy, K: Label + copy, V, N: Protocol + copy] Protocol for Gather[
+    Froms,
+    Msg[K, V],
+    N,
+] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let label = intern_str(inout c, self.msg.kind.label());
+        let payload = intern_str(inout c, self.msg.kind.payload());
+        let next = self.next.describe(inout c, inout cx);
+        self.from.wrap(inout c, inout cx, false, label, payload, next)
+    }
+}
+
+impl [A: ActionName + copy, N: Protocol + copy] Protocol for Act[A, N] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let name = intern_str(inout c, self.action.action());
+        let next = self.next.describe(inout c, inout cx);
+        l_action(inout c, name, next)
+    }
+}
+
+// The name of the recursion variable bound at `depth`.
+fn var_name(inout c: C, depth: u64) -> u64 {
+    c.tb.clear();
+    tb_str(inout c, "#");
+    tb_u64(inout c, depth);
+    intern_tb(inout c)
+}
+
+impl [B: Protocol + copy] Protocol for Rec[B] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        let var = var_name(inout c, cx.depth);
+        cx.depth = cx.depth +% 1;
+        let body = self.body.describe(inout c, inout cx);
+        cx.depth = cx.depth -% 1;
+        l_rec(inout c, var, body)
+    }
+}
+
+// How many `Rec`s a variable skips.
+pub trait Index {
+    fn index(self) -> u64;
+}
+
+impl Index for Var {
+    fn index(self) -> u64 {
+        0
+    }
+}
+
+impl [V: Index + copy] Index for Outer[V] {
+    fn index(self) -> u64 {
+        1 +% self.var.index()
+    }
+}
+
+fn describe_var(inout c: C, inout cx.{depth, failed, why}: Describe, index: u64) -> u64 {
+    if index < cx.depth {
+        let var = var_name(inout c, cx.depth -% 1 -% index);
+        return l_var(inout c, var);
+    }
+    if !cx.failed {
+        cx.failed = true;
+        put(inout cx.why, "Var<");
+        put_number(inout cx.why, index);
+        put(inout cx.why, "> outside of ");
+        put_number(inout cx.why, cx.depth);
+        put(inout cx.why, " enclosing Rec");
+    }
+    c.l_end
+}
+
+impl Protocol for Var {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        describe_var(inout c, inout cx, 0)
+    }
+}
+
+impl [V: Index + copy] Protocol for Outer[V] {
+    fn describe(self, inout c: C, inout cx: Describe) -> u64 {
+        describe_var(inout c, inout cx, self.index())
+    }
+}
+
+// ------------------------------------------------------------------ endpoints
+
+// A frame that arrives early is held until the protocol reaches it, as a row
+// of words: whether the row is in use, where its label starts in the line's
+// bytes, and the lengths of its label, payload type and body.
+enum HeldWord: _ {
+    Used = 0,
+    At = 1,
+    Label = 2,
+    Payload = 3,
+    Body = 4,
+    Stride = 5,
+}
+
+// What a bound session owns: the monitor of its role, the frames that arrived
+// early, the frame being received and the failure of the last step.
+pub struct Line {
+    channel: u64,
+    me: u64,
+    monitor: Mon,
+    role: ChunkSeq[u8],
+    held: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+    current: Frame,
+    failure: ChorusError,
+}
+
+fn open_line(channel: u64, me: u64, sink monitor: Mon, in role: Str) -> Line {
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, role);
+    Line {
+        channel,
+        me,
+        monitor,
+        role: name,
+        held: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+        current: empty_frame(),
+        failure: no_error(ErrorKind::Net),
+    }
+}
+
+// The monitor's refusal of the last step.
+fn violation(in m: Mon, in role: ChunkSeq[u8]) -> ChorusError {
+    let mut e = no_error(ErrorKind::ProtocolViolation);
+    put_bytes(inout e.subject, in role);
+    mon_violation(in m, inout e.first, inout e.second);
+    e
+}
+
+// What the protocol expects next.
+fn expected_state(inout m: Mon, inout o: ChunkSeq[u8]) {
+    mon_expected(inout m);
+    let mut found = ChunkSeq::new[u8]();
+    mon_violation(in m, inout o, inout found);
+}
+
+// A refusal for `found`, against what the protocol expects now.
+fn refusal(inout m: Mon, in role: ChunkSeq[u8], in found: ChunkSeq[u8]) -> ChorusError {
+    let mut e = no_error(ErrorKind::ProtocolViolation);
+    put_bytes(inout e.subject, in role);
+    expected_state(inout m, inout e.first);
+    put_bytes(inout e.second, in found);
+    e
+}
+
+fn net_error(net: u64) -> ChorusError {
+    let mut e = no_error(ErrorKind::Net);
+    e.net = net;
+    e
+}
+
+fn unknown_role(in name: Str) -> ChorusError {
+    let mut e = no_error(ErrorKind::UnknownRole);
+    put(inout e.subject, name);
+    e
+}
+
+// Sends one message to `to`; on failure the reason is in `line.failure`.
+fn line_send[V, K: Label + copy, T: Transport](
+    inout line.{channel, failure, me, monitor, role}: Line,
+    inout net: T,
+    in to: Str,
+    msg: K,
+    in value: V,
+) -> bool where K: Codec[V] {
+    let status = mon_ep_send(inout line.monitor, to, msg.label(), msg.payload());
+    if status.status == EpSendStatus::UnknownRole {
+        line.failure = unknown_role(to);
+        return false;
+    }
+    finish_send(inout line, inout net, status, msg, in value)
+}
+
+// Posts the frame the monitor accepted, or records why it refused.
+fn finish_send[V, K: Label + copy, T: Transport](
+    inout line.{channel, failure, me, monitor, role}: Line,
+    inout net: T,
+    status: EpSendOut,
+    msg: K,
+    in value: V,
+) -> bool where K: Codec[V] {
+    if status.status == EpSendStatus::Ok {
+        let mut f = frame(
+            line.channel,
+            line.me,
+            status.peer,
+            status.seq,
+            msg.label(),
+            msg.payload(),
+        );
+        msg.encode(in value, inout f.body);
+        let sent = net.post(sink f);
+        if sent == NetFail::None {
+            return true;
+        }
+        line.failure = net_error(sent);
+    } else if status.status == EpSendStatus::ProtocolViolation {
+        line.failure = violation(in line.monitor, in line.role);
+    } else {
+        line.failure = net_error(NetFail::Closed);
+    }
+    false
+}
+
+// Makes the held frame of `slot` the current one.
+fn unhold(inout line.{bytes, current.body, current.label, current.payload, held}: Line, slot: u64) {
+    let row = slot *% HeldWord::Stride;
+    let at = sw(in line.held, add(row, HeldWord::At));
+    let label_len = sw(in line.held, add(row, HeldWord::Label));
+    let payload_len = sw(in line.held, add(row, HeldWord::Payload));
+    let body_len = sw(in line.held, add(row, HeldWord::Body));
+    copy_range(in line.bytes.as_slice(), at, label_len, inout line.current.label);
+    let payload_at = add(at, label_len);
+    copy_range(in line.bytes.as_slice(), payload_at, payload_len, inout line.current.payload);
+    copy_range(
+        in line.bytes.as_slice(),
+        add(payload_at, payload_len),
+        body_len,
+        inout line.current.body,
+    );
+    setw(inout line.held, add(row, HeldWord::Used), 0);
+}
+
+// The first row that is not in use, or one past the last.
+fn free_slot(in held: ChunkSeq[u64]) -> u64 {
+    let rows = held.len() / HeldWord::Stride;
+    let mut slot = rows;
+    for i in 0..rows {
+        if slot == rows && sw(in held, i *% HeldWord::Stride) == 0 {
+            slot = i;
+        }
+    }
+    slot
+}
+
+fn hold(inout line.{bytes, current.body, current.label, current.payload, held}: Line, slot: u64) {
+    let rows = line.held.len() / HeldWord::Stride;
+    let mut in_use = false;
+    for i in 0..rows {
+        if sw(in line.held, i *% HeldWord::Stride) != 0 {
+            in_use = true;
+        }
+    }
+    if !in_use {
+        line.bytes.clear();
+    }
+    if slot == rows {
+        for _ in 0..HeldWord::Stride {
+            line.held.push(0);
+        }
+    }
+    let row = slot *% HeldWord::Stride;
+    setw(inout line.held, add(row, HeldWord::Used), 1);
+    setw(inout line.held, add(row, HeldWord::At), line.bytes.len());
+    setw(inout line.held, add(row, HeldWord::Label), line.current.label.len());
+    setw(inout line.held, add(row, HeldWord::Payload), line.current.payload.len());
+    setw(inout line.held, add(row, HeldWord::Body), line.current.body.len());
+    put_bytes(inout line.bytes, in line.current.label);
+    put_bytes(inout line.bytes, in line.current.payload);
+    put_bytes(inout line.bytes, in line.current.body);
+}
+
+pub enum Arrival: _ {
+    Arrived = 0,
+    Nothing = 1,
+    Broken = 2,
+}
+
+// Receives the next message from `from` into `line.current`, checking it
+// against the monitor. Frames that arrive early are held.
+fn line_poll[T: Transport](
+    inout line: Line,
+    inout net: T,
+    inout audit.{duplicates_discarded}: Auditor,
+    in from: Str,
+) -> u64 {
+    let peer = mon_role_id(in line.monitor, from);
+    if peer == none() {
+        line.failure = unknown_role(from);
+        return Arrival::Broken;
+    }
+    poll_from(inout line, inout net, inout audit, peer)
+}
+
+// `line_poll` from the role with index `peer`.
+fn poll_from[T: Transport](
+    inout line.{bytes, channel, current, failure, held, me, monitor, role}: Line,
+    inout net: T,
+    inout audit.{duplicates_discarded}: Auditor,
+    peer: u64,
+) -> u64 {
+    let pre = mon_ep_pre_recv_at(inout line.monitor, peer);
+    if pre.status == EpPreRecvStatus::Hit {
+        unhold(inout line, pre.slot);
+        return Arrival::Arrived;
+    }
+    if pre.status == EpPreRecvStatus::ProtocolViolation {
+        line.failure = violation(in line.monitor, in line.role);
+        return Arrival::Broken;
+    }
+    loop {
+        let got = net.take(line.channel, pre.peer, line.me, inout line.current);
+        if got == NetFail::WouldBlock {
+            return Arrival::Nothing;
+        }
+        if got != NetFail::None {
+            line.failure = net_error(got);
+            return Arrival::Broken;
+        }
+        let slot = free_slot(in line.held);
+        let result = mon_ep_on_frame_bytes(
+            inout line.monitor,
+            line.channel,
+            line.me,
+            pre.peer,
+            line.current.channel,
+            line.current.from,
+            line.current.to,
+            line.current.seq,
+            in line.current.label.as_slice(),
+            in line.current.payload.as_slice(),
+            slot,
+        );
+        if result == EpFrameStatus::AcceptedNow {
+            return Arrival::Arrived;
+        }
+        if result == EpFrameStatus::Misrouted {
+            line.failure = no_error(ErrorKind::Misrouted);
+            line.failure.channel = line.current.channel;
+            return Arrival::Broken;
+        }
+        if result == EpFrameStatus::Buffered {
+            hold(inout line, slot);
+        } else if result == EpFrameStatus::Duplicate {
+            auditor_dup(inout audit);
+        } else {
+            line.failure = violation(in line.monitor, in line.role);
+            return Arrival::Broken;
+        }
+    }
+    Arrival::Nothing
+}
+
+fn same_bytes(in a: Slice[u8], in b: Str) -> bool {
+    let want = b.as_bytes();
+    if a.len() != want.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+fn carries[K: Label + copy](in f: Frame, msg: K) -> bool {
+    same_bytes(in f.label.as_slice(), msg.label())
+        && same_bytes(in f.payload.as_slice(), msg.payload())
+}
+
+// The value of the current frame as a `msg`; on failure the reason is in
+// `line.failure`.
+fn line_decode[V, K: Label + copy](inout line.{current, failure}: Line, msg: Msg[K, V]) -> Option[V]
+    where K: Codec[V] {
+    let mut e = no_error(ErrorKind::Decode);
+    put_bytes(inout e.subject, in line.current.label);
+    if !carries(in line.current, msg.kind) {
+        put(inout e.first, "expected ");
+        put(inout e.first, msg.kind.label());
+        put(inout e.first, "(");
+        put(inout e.first, msg.kind.payload());
+        put(inout e.first, ")");
+        line.failure = e;
+        return Option::None;
+    }
+    match msg.kind.decode(in line.current.body.as_slice(), inout e.first) {
+        Option::Some(value) => Option::Some(value),
+        Option::None => {
+            line.failure = e;
+            Option::None
+        },
+    }
+}
+
+// ------------------------------------------------------------------ faults
+
+// A session that failed. `into_error` hands the error to the recovery code and
+// counts the session as handled; `abandon_fault` leaks it.
+pub linear struct Fault {
+    error: ChorusError,
+    channel: u64,
+    role: ChunkSeq[u8],
+    state: ChunkSeq[u8],
+}
+
+// Appends the sentence that describes the fault.
+pub fn fault_text(in f: Fault, inout o: ChunkSeq[u8]) {
+    error_text(in f.error, inout o);
+}
+
+pub fn fault_kind(in f: Fault) -> u64 {
+    f.error.kind
+}
+
+pub fn into_error(sink f: Fault, inout audit.{faulted}: Auditor) -> ChorusError {
+    let Fault { error, channel, role, state } = f;
+    auditor_faulted(inout audit);
+    error
+}
+
+pub fn abandon_fault(
+    sink f: Fault,
+    inout audit.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+) {
+    let Fault { error, channel, role, state } = f;
+    auditor_leak_bytes(inout audit, channel, in role.as_slice(), in state.as_slice());
+}
+
+fn fault[T: Transport](sink line: Line, inout net: T) -> Fault {
+    let Line { channel, me, monitor, role, held, bytes, current, failure } = line;
+    net.abandon(channel, me);
+    let mut m = monitor;
+    let mut state = ChunkSeq::new[u8]();
+    expected_state(inout m, inout state);
+    Fault { error: failure, channel, role, state }
+}
+
+fn leak[T: Transport](
+    sink line: Line,
+    inout net: T,
+    inout audit.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+    in state: ChunkSeq[u8],
+) {
+    let Line { channel, me, monitor, role, held, bytes, current, failure } = line;
+    net.abandon(channel, me);
+    auditor_leak_bytes(inout audit, channel, in role.as_slice(), in state.as_slice());
+}
+
+// ------------------------------------------------------------------ sessions
+
+// One role's end of a channel, at protocol state `P` with recursion
+// environment `E`.
+pub linear struct Session[P, E] {
+    line: Line,
+    proto: P,
+    env: E,
+}
+
+pub linear enum Bound[P] {
+    Attached(Session[P, Nil]),
+    Rejected(ChorusError),
+}
+
+pub linear enum Step[P, E] {
+    Advanced(Session[P, E]),
+    Broke(Fault),
+}
+
+pub linear enum Received[V, P, E] {
+    Got(V, Session[P, E]),
+    RecvFailed(Fault),
+}
+
+// The answer of a non-blocking receive; `Empty` returns the session as it was.
+pub linear enum Polled[V, P, E, Q] {
+    Ready(V, Session[P, E]),
+    Empty(Session[Q, E]),
+    PollFailed(Fault),
+}
+
+// Binds `role`'s end of `channel`, checking that `proto` is the projection of
+// the choreography `c` for that role.
+pub fn bind[P: Protocol + copy](
+    proto: P,
+    in role: Str,
+    channel: u64,
+    inout c: C,
+    inout audit.{opened}: Auditor,
+) -> Bound[P] {
+    if rejected(in c) {
+        let mut e = no_error(ErrorKind::Projection);
+        parse_error_text(in c, inout e.first);
+        return Bound::Rejected(e);
+    }
+    let me = role_index(in c, in role.as_bytes());
+    if me == role_count(in c) {
+        return Bound::Rejected(unknown_role(role));
+    }
+    let mut cx = Describe { depth: 0, failed: false, why: ChunkSeq::new[u8]() };
+    let written = proto.describe(inout c, inout cx);
+    let projected = project_role(inout c, me);
+    if c.failed {
+        let mut e = no_error(ErrorKind::Projection);
+        projection_error_text(in c, inout e.first);
+        return Bound::Rejected(e);
+    }
+    if cx.failed {
+        let mut e = no_error(ErrorKind::UnknownRole);
+        put_bytes(inout e.subject, in cx.why);
+        return Bound::Rejected(e);
+    }
+    if !alpha_eq(inout c, projected, written) {
+        let mut e = no_error(ErrorKind::TypestateMismatch);
+        put(inout e.subject, role);
+        render_local(in c, projected, inout e.first);
+        render_local(in c, written, inout e.second);
+        return Bound::Rejected(e);
+    }
+    let monitor = mon_parsed(inout c, role);
+    if monitor.status != MonStatus::Ok {
+        let mut e = no_error(ErrorKind::Projection);
+        projection_error_text(in c, inout e.first);
+        return Bound::Rejected(e);
+    }
+    auditor_opened(inout audit);
+    let line = open_line(channel, me, sink monitor, role);
+    Bound::Attached(Session { line, proto, env: Nil {} })
+}
+
+pub fn channel[P, E](in s: Session[P, E]) -> u64 {
+    s.line.channel
+}
+
+// Gives the session up before `End`, which the auditor counts as a leak.
+pub fn abandon[P: copy, E: copy, T: Transport](
+    sink s: Session[P, E],
+    inout net: T,
+    inout audit.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+) {
+    let Session { line, proto, env } = s;
+    let mut l = line;
+    let mut state = ChunkSeq::new[u8]();
+    expected_state(inout l.monitor, inout state);
+    leak(sink l, inout net, inout audit, in state);
+}
+
+impl [To: RoleName + copy, K: Label + copy, V, N: copy, E: copy] Session[
+    Send[To, Msg[K, V], N],
+    E,
+] {
+    pub fn send[T: Transport](sink self, inout net: T, in value: V) -> Step[N, E]
+        where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        if line_send(inout l, inout net, proto.to.role(), proto.msg.kind, in value) {
+            Step::Advanced(Session { line: l, proto: proto.next, env })
+        } else {
+            Step::Broke(fault(sink l, inout net))
+        }
+    }
+}
+
+impl [Peer: RoleName + copy, K: Label + copy, V, N: copy, E: copy] Session[
+    Recv[Peer, Msg[K, V], N],
+    E,
+] {
+    // Receives without waiting.
+    pub fn poll[T: Transport](
+        sink self,
+        inout net: T,
+        inout audit.{duplicates_discarded}: Auditor,
+    ) -> Polled[V, N, E, Recv[Peer, Msg[K, V], N]] where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let arrived = line_poll(inout l, inout net, inout audit, proto.from.role());
+        if arrived == Arrival::Nothing {
+            return Polled::Empty(Session { line: l, proto, env });
+        }
+        if arrived == Arrival::Arrived {
+            match line_decode(inout l, proto.msg) {
+                Option::Some(v) => {
+                    return Polled::Ready(v, Session { line: l, proto: proto.next, env });
+                },
+                Option::None => {},
+            }
+        }
+        Polled::PollFailed(fault(sink l, inout net))
+    }
+
+    // Receives the message that has arrived; none is the failure `WouldBlock`.
+    pub fn recv[T: Transport](
+        sink self,
+        inout net: T,
+        inout audit.{duplicates_discarded}: Auditor,
+    ) -> Received[V, N, E] where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let arrived = line_poll(inout l, inout net, inout audit, proto.from.role());
+        if arrived == Arrival::Nothing {
+            l.failure = net_error(NetFail::WouldBlock);
+        }
+        if arrived == Arrival::Arrived {
+            match line_decode(inout l, proto.msg) {
+                Option::Some(v) => {
+                    return Received::Got(v, Session { line: l, proto: proto.next, env });
+                },
+                Option::None => {},
+            }
+        }
+        Received::RecvFailed(fault(sink l, inout net))
+    }
+}
+
+impl [To: RoleName + copy, K: Label + copy, V, N: copy, R: copy, E: copy] Session[
+    Select[To, Choose[Branch[Msg[K, V], N], R]],
+    E,
+] {
+    // Selects the first branch of the list.
+    pub fn select[T: Transport](sink self, inout net: T, in value: V) -> Step[N, E]
+        where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let arm = proto.arms.first;
+        if line_send(inout l, inout net, proto.to.role(), arm.msg.kind, in value) {
+            Step::Advanced(Session { line: l, proto: arm.next, env })
+        } else {
+            Step::Broke(fault(sink l, inout net))
+        }
+    }
+
+    // Passes over the first branch, so that `select` chooses a later one.
+    pub fn skip(sink self) -> Session[Select[To, R], E] {
+        let Session { line, proto, env } = self;
+        Session { line, proto: Select { to: proto.to, arms: proto.arms.rest }, env }
+    }
+}
+
+// A received choice that is not matched against its branch list `L` yet.
+pub linear struct Choice[L, E] {
+    line: Line,
+    arms: L,
+    env: E,
+}
+
+// One step of matching a choice: the first branch of the list, or the rest.
+pub linear enum Case[V, N, R, E] {
+    This(V, Session[N, E]),
+    Other(Choice[R, E]),
+    CaseFailed(Fault),
+}
+
+pub linear enum Offered[L, E] {
+    Chosen(Choice[L, E]),
+    OfferFailed(Fault),
+}
+
+pub linear enum PolledChoice[L, E, Q] {
+    ChoiceReady(Choice[L, E]),
+    ChoiceEmpty(Session[Q, E]),
+    ChoiceFailed(Fault),
+}
+
+impl [Peer: RoleName + copy, L: copy, E: copy] Session[Offer[Peer, L], E] {
+    pub fn poll_offer[T: Transport](
+        sink self,
+        inout net: T,
+        inout audit.{duplicates_discarded}: Auditor,
+    ) -> PolledChoice[L, E, Offer[Peer, L]] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let arrived = line_poll(inout l, inout net, inout audit, proto.from.role());
+        if arrived == Arrival::Nothing {
+            PolledChoice::ChoiceEmpty(Session { line: l, proto, env })
+        } else if arrived == Arrival::Arrived {
+            PolledChoice::ChoiceReady(Choice { line: l, arms: proto.arms, env })
+        } else {
+            PolledChoice::ChoiceFailed(fault(sink l, inout net))
+        }
+    }
+
+    pub fn offer[T: Transport](
+        sink self,
+        inout net: T,
+        inout audit.{duplicates_discarded}: Auditor,
+    ) -> Offered[L, E] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let arrived = line_poll(inout l, inout net, inout audit, proto.from.role());
+        if arrived == Arrival::Nothing {
+            l.failure = net_error(NetFail::WouldBlock);
+        }
+        if arrived == Arrival::Arrived {
+            Offered::Chosen(Choice { line: l, arms: proto.arms, env })
+        } else {
+            Offered::OfferFailed(fault(sink l, inout net))
+        }
+    }
+}
+
+// Appends the label the peer selected.
+pub fn chosen_label[L, E](in choice: Choice[L, E], inout o: ChunkSeq[u8]) {
+    put_bytes(inout o, in choice.line.current.label);
+}
+
+impl [K: Label + copy, V, N: copy, R: copy, E: copy] Choice[Choose[Branch[Msg[K, V], N], R], E] {
+    // Whether the selected branch is the first one of the list.
+    pub fn split[T: Transport](sink self, inout net: T) -> Case[V, N, R, E] where K: Codec[V] {
+        let Choice { line, arms, env } = self;
+        let mut l = line;
+        let arm = arms.first;
+        if !carries(in l.current, arm.msg.kind) {
+            return Case::Other(Choice { line: l, arms: arms.rest, env });
+        }
+        match line_decode(inout l, arm.msg) {
+            Option::Some(v) => Case::This(v, Session { line: l, proto: arm.next, env }),
+            Option::None => Case::CaseFailed(fault(sink l, inout net)),
+        }
+    }
+}
+
+impl [E: copy] Choice[NoArm, E] {
+    // No branch matched, which a bound session cannot reach.
+    pub fn exhausted[T: Transport](sink self, inout net: T) -> Fault {
+        let Choice { line, arms, env } = self;
+        let mut l = line;
+        let mut found = ChunkSeq::new[u8]();
+        put(inout found, "label ");
+        put_bytes(inout found, in l.current.label);
+        l.failure = refusal(inout l.monitor, in l.role, in found);
+        fault(sink l, inout net)
+    }
+}
+
+// Gives a choice up unmatched, which the auditor counts as a leak.
+pub fn abandon_choice[L: copy, E: copy, T: Transport](
+    sink choice: Choice[L, E],
+    inout net: T,
+    inout audit.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+) {
+    let Choice { line, arms, env } = choice;
+    let mut state = ChunkSeq::new[u8]();
+    put(inout state, "unmatched choice ");
+    put_bytes(inout state, in line.current.label);
+    leak(sink line, inout net, inout audit, in state);
+}
+
+impl [Tos: RoleList + copy, K: Label + copy, V, N: copy, E: copy] Session[
+    Broadcast[Tos, Msg[K, V], N],
+    E,
+] {
+    pub fn broadcast[T: Transport](sink self, inout net: T, in value: V) -> Step[N, E]
+        where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let mut peers = ChunkSeq::new[u64]();
+        proto.to.ids(inout l.monitor, inout peers);
+        for i in 0..peers.len() {
+            if !send_to(
+                inout l,
+                inout net,
+                peers.try_get(i).unwrap_or(0),
+                proto.msg.kind,
+                in value,
+            ) {
+                let f = fault(sink l, inout net);
+                return Step::Broke(f);
+            }
+        }
+        Step::Advanced(Session { line: l, proto: proto.next, env })
+    }
+}
+
+// `line_send` to the role with index `peer`.
+fn send_to[V, K: Label + copy, T: Transport](
+    inout line.{channel, failure, me, monitor, role}: Line,
+    inout net: T,
+    peer: u64,
+    msg: K,
+    in value: V,
+) -> bool where K: Codec[V] {
+    let status = mon_ep_send_at(inout line.monitor, peer, msg.label(), msg.payload());
+    finish_send(inout line, inout net, status, msg, in value)
+}
+
+impl [Froms: RoleList + copy, K: Label + copy, V: copy, N: copy, E: copy] Session[
+    Gather[Froms, Msg[K, V], N],
+    E,
+] {
+    // Receives one value from every role in order, appending them to `o`.
+    pub fn gather[T: Transport](
+        sink self,
+        inout net: T,
+        inout audit.{duplicates_discarded}: Auditor,
+        inout o: ChunkSeq[V],
+    ) -> Step[N, E] where K: Codec[V] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let mut peers = ChunkSeq::new[u64]();
+        proto.from.ids(inout l.monitor, inout peers);
+        for i in 0..peers.len() {
+            let arrived = poll_from(inout l, inout net, inout audit, peers.try_get(i).unwrap_or(0));
+            if arrived == Arrival::Nothing {
+                l.failure = net_error(NetFail::WouldBlock);
+            }
+            if arrived != Arrival::Arrived {
+                let f = fault(sink l, inout net);
+                return Step::Broke(f);
+            }
+            match line_decode(inout l, proto.msg) {
+                Option::Some(v) => o.push(v),
+                Option::None => {
+                    let f = fault(sink l, inout net);
+                    return Step::Broke(f);
+                },
+            }
+        }
+        Step::Advanced(Session { line: l, proto: proto.next, env })
+    }
+}
+
+impl [A: ActionName + copy, N: copy, E: copy] Session[Act[A, N], E] {
+    // Records that the local action ran.
+    pub fn act(sink self) -> Session[N, E] {
+        let Session { line, proto, env } = self;
+        let mut l = line;
+        let _ = mon_on_action(inout l.monitor, proto.action.action());
+        Session { line: l, proto: proto.next, env }
+    }
+}
+
+impl [B: copy, E: copy] Session[Rec[B], E] {
+    pub fn enter(sink self) -> Session[B, (B, E)] {
+        let Session { line, proto, env } = self;
+        Session { line, proto: proto.body, env: (proto.body, env) }
+    }
+}
+
+impl [B: copy, E: copy] Session[Var, (B, E)] {
+    // Jumps back to the innermost enclosing `Rec`.
+    pub fn repeat(sink self) -> Session[B, (B, E)] {
+        let Session { line, proto, env } = self;
+        let (body, outer) = env;
+        Session { line, proto: body, env: (body, outer) }
+    }
+}
+
+impl [V: copy, B: copy, E: copy] Session[Outer[V], (B, E)] {
+    // Leaves the innermost `Rec`.
+    pub fn pop(sink self) -> Session[V, E] {
+        let Session { line, proto, env } = self;
+        let (body, outer) = env;
+        Session { line, proto: proto.var, env: outer }
+    }
+}
+
+impl [E: copy] Session[End, E] {
+    pub fn close[T: Transport](sink self, inout net: T, inout audit.{closed}: Auditor) {
+        let Session { line, proto, env } = self;
+        let Line { channel, me, monitor, role, held, bytes, current, failure } = line;
+        net.finish(channel, me);
+        auditor_closed(inout audit);
+    }
+}
+
+// ------------------------------------------------------------------ raw sessions
+
+// A monitored linear owner for callers that move frames themselves and report
+// each one. Its exits are `raw_close` at `End`, `raw_fault` and `raw_abandon`.
+pub linear struct RawSession {
+    channel: u64,
+    monitor: Mon,
+    role: ChunkSeq[u8],
+    failure: ChorusError,
+}
+
+pub linear enum Opened {
+    RawOpen(RawSession),
+    RawRefused(ChorusError),
+}
+
+pub linear enum Closed {
+    RawDone,
+    StillOpen(RawSession),
+}
+
+// Why a `RawSession` was given up through `raw_fault`.
+pub enum FaultReason: _ {
+    Net = 0,
+    Violation = 1,
+    Crash = 2,
+    Superseded = 3,
+}
+
+pub fn raw_open(inout c: C, in role: Str, channel: u64, inout audit.{opened}: Auditor) -> Opened {
+    let me = role_index(in c, in role.as_bytes());
+    if me == role_count(in c) {
+        return Opened::RawRefused(unknown_role(role));
+    }
+    let monitor = mon_parsed(inout c, role);
+    if monitor.status != MonStatus::Ok {
+        let mut e = no_error(ErrorKind::Projection);
+        projection_error_text(in c, inout e.first);
+        return Opened::RawRefused(e);
+    }
+    auditor_opened(inout audit);
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, role);
+    Opened::RawOpen(RawSession {
+        channel,
+        monitor,
+        role: name,
+        failure: no_error(ErrorKind::ProtocolViolation),
+    })
+}
+
+fn raw_step(inout s.{failure, monitor, role}: RawSession, step: u64) -> bool {
+    if step != StepErr::Ok {
+        s.failure = violation(in s.monitor, in s.role);
+    }
+    step == StepErr::Ok
+}
+
+// Each reports one step; a refused one leaves the reason in `raw_error`.
+pub fn raw_send(
+    inout s.{failure, monitor, role}: RawSession,
+    peer: u64,
+    in label: Str,
+    in payload: Str,
+) -> bool {
+    let step = mon_on_send(inout s.monitor, peer, label, payload);
+    raw_step(inout s, step)
+}
+
+pub fn raw_recv(
+    inout s.{failure, monitor, role}: RawSession,
+    peer: u64,
+    in label: Str,
+    in payload: Str,
+) -> bool {
+    let step = mon_on_recv(inout s.monitor, peer, label, payload);
+    raw_step(inout s, step)
+}
+
+pub fn raw_action(inout s.{failure, monitor, role}: RawSession, in name: Str) -> bool {
+    let step = mon_on_action(inout s.monitor, name);
+    raw_step(inout s, step)
+}
+
+pub fn raw_error(in s: RawSession, inout o: ChunkSeq[u8]) {
+    error_text(in s.failure, inout o);
+}
+
+pub fn raw_is_end(in s: RawSession) -> bool {
+    mon_is_end(in s.monitor)
+}
+
+pub fn raw_channel(in s: RawSession) -> u64 {
+    s.channel
+}
+
+// Closes at `End`; elsewhere the session comes back, with the refusal in
+// `raw_error`.
+pub fn raw_close(sink s: RawSession, inout audit.{closed}: Auditor) -> Closed {
+    let RawSession { channel, monitor, role, failure } = s;
+    let mut m = monitor;
+    if mon_is_end(in m) {
+        auditor_closed(inout audit);
+        Closed::RawDone
+    } else {
+        let mut found = ChunkSeq::new[u8]();
+        put(inout found, "close");
+        let e = refusal(inout m, in role, in found);
+        Closed::StillOpen(RawSession { channel, monitor: m, role, failure: e })
+    }
+}
+
+// The recovery exit: abandons the exchange.
+pub fn raw_fault(sink s: RawSession, inout audit.{faulted}: Auditor, reason: u64) {
+    let RawSession { channel, monitor, role, failure } = s;
+    auditor_faulted(inout audit);
+}
+
+pub fn raw_abandon(
+    sink s: RawSession,
+    inout audit.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+) {
+    let RawSession { channel, monitor, role, failure } = s;
+    let mut m = monitor;
+    let mut state = ChunkSeq::new[u8]();
+    expected_state(inout m, inout state);
+    auditor_leak_bytes(inout audit, channel, in role.as_slice(), in state.as_slice());
+}

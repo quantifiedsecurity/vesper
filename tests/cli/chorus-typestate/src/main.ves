@@ -1,0 +1,130 @@
+// `vesper check` on the typed session programs, one per case. A case the
+// checker refuses with a diagnostic names its code. A method the protocol
+// state does not have, and a session passed where another state is expected,
+// are refused without a rendered diagnostic, so those cases require only that
+// the check fails.
+//
+// The exit status is 0 when every case answers as stated.
+use @vesper-std/bytes::views::{find};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPOSITORY_VARIABLE: Str = "VESPER_REPO";
+const TIMEOUT_MS: u64 = 300000;
+const CAPTURE_BYTES: u64 = 1048576;
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const CASES: Str = "tests/fixtures/chorus_typestate/";
+const FAILED: u64 = 1;
+
+// What the control case prints: no diagnostics.
+const NO_DIAGNOSTICS: Str = "[]\n";
+
+pub copy enum Answer {
+    Accepted,
+    Refused,
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn check(in compiler: Str, in repository: Str, in case: Str) -> Option[Captured]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repository, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut dir = String::new();
+    dir.push_str(in CASES);
+    dir.push_str(in case);
+    if !(arg(inout spec, in CHECK) && arg(inout spec, in dir.as_str()) && arg(inout spec, in JSON))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Whether the check of `case` answers `answer` and, when `code` is not empty,
+// reports it.
+fn answers(
+    in compiler: Str,
+    in repository: Str,
+    in case: Str,
+    answer: Answer,
+    in code: Str,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = match check(in compiler, in repository, in case) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    let stdout = output.stdout_bytes.as_slice();
+    let good = status.exited && !output.truncated && match answer {
+        Answer::Accepted => status.code == 0 && stdout.eq(in NO_DIAGNOSTICS.as_bytes()),
+        Answer::Refused =>
+            status.code != 0 && (code.is_empty() || find(in stdout, in code.as_bytes()).is_some()),
+    };
+    if !good {
+        write_stderr(in "typestate mismatch: ".as_bytes());
+        write_stderr(in case.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        write_stderr(in stdout);
+        write_stderr(in output.stderr_bytes.as_slice());
+    }
+    good
+}
+
+fn cases(in compiler: Str, in repository: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut good = answers(in compiler, in repository, in "control", Answer::Accepted, in "");
+    good = answers(in compiler, in repository, in "wrong_message", Answer::Refused, in "E0200")
+        && good;
+    good = answers(in compiler, in repository, in "reused", Answer::Refused, in "E0303") && good;
+    good = answers(in compiler, in repository, in "dropped", Answer::Refused, in "E0302") && good;
+    good = answers(in compiler, in repository, in "fault_dropped", Answer::Refused, in "E0302")
+        && good;
+    good = answers(in compiler, in repository, in "wrong_state", Answer::Refused, in "") && good;
+    good = answers(in compiler, in repository, in "receive_first", Answer::Refused, in "") && good;
+    answers(in compiler, in repository, in "close_early", Answer::Refused, in "") && good
+}
+
+fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repository = match var(in REPOSITORY_VARIABLE) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    handle Fail[IoError] in {
+        if cases(in compiler.as_str(), in repository.as_str()) {
+            0
+        } else {
+            FAILED
+        }
+    } with {
+        return status => status,
+        raise(error, _k) => FAILED,
+    }
+}

@@ -773,6 +773,39 @@ fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
+const VASM_OBJECT_INFIX: Str = ".vasm";
+const VASM_OBJECT_SUFFIX: Str = ".o";
+const VASM_ASCII_DIGIT_0: u8 = 48;
+const VASM_ASCII_DIGIT_9: u8 = 57;
+
+fn assembled_beside(in file: Slice[u8], in object: Slice[u8]) -> bool {
+    let infix = VASM_OBJECT_INFIX.as_bytes();
+    let suffix = VASM_OBJECT_SUFFIX.as_bytes();
+    let file_len = file.len();
+    let obj_len = object.len();
+    if file_len <= obj_len +% infix.len() +% suffix.len() {
+        return false;
+    }
+    if !file[0..obj_len].eq(in object) {
+        return false;
+    }
+    let infix_end = obj_len +% infix.len();
+    if !file[obj_len..infix_end].eq(in infix) {
+        return false;
+    }
+    let digits_end = file_len -% suffix.len();
+    if !file[digits_end..file_len].eq(in suffix) {
+        return false;
+    }
+    for i in infix_end..digits_end {
+        let b = byte_of(in file, i);
+        if b < VASM_ASCII_DIGIT_0 || b > VASM_ASCII_DIGIT_9 {
+            return false;
+        }
+    }
+    true
+}
+
 fn ends_with(in s: Slice[u8], in suffix: Str) -> bool {
     let p = suffix.as_bytes();
     if s.len() < p.len() {
@@ -952,10 +985,22 @@ fn link_pulse_session(
     in object: Slice[u8],
     in path: Slice[u8],
     in runtime: Slice[u8],
+    in plan: Slice[u8],
     mode: u64,
 ) -> u64 eff [Ffi[StdFs], NativeProcess, Fail[IoError]] {
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
+    let mut at: u64 = 0;
+    while at < plan.len() {
+        let end = line_end(in plan, at);
+        let line = plan[at..end];
+        if starts_with(in line, PLAN_OBJECT) {
+            let prefix_len = PLAN_OBJECT.len();
+            let line_len = line.len();
+            arg_bytes(inout command, in line[prefix_len..line_len]);
+        }
+        at = end +% 1;
+    }
     arg_bytes(inout command, in runtime);
     if mode != LINK_MODE_UNIX {
         arg_bytes(inout command, in "-liconv".as_bytes());
@@ -1465,7 +1510,9 @@ fn link(
             package_object(in linker, in object, in file, in NO_TARGET_FLAG.as_bytes(), index)
         };
         index = index +% 1;
-        if ours {
+        // An object the exe builder assembled beside the program's is this
+        // build's to remove, as a compiled one is.
+        if ours || assembled_beside(in file, in object) {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
@@ -1816,7 +1863,9 @@ fn link_windows(
             )
         };
         index = index +% 1;
-        if ours {
+        // An object the exe builder assembled beside the program's is this
+        // build's to remove, as a compiled one is.
+        if ours || assembled_beside(in file, in object) {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
@@ -2394,6 +2443,7 @@ fn build_executable(
                 in object.as_slice(),
                 in path.as_slice(),
                 in runtime.as_slice(),
+                in plan.as_slice(),
                 mode,
             )
         }

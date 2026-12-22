@@ -1,0 +1,273 @@
+// Measuring the host identity: the running executable and the shim's, their
+// executable file mappings, and what the shim reports about its build.
+use @vesper-std/env::current_exe_bytes;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/hash-sys::derive_key_hash;
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use self::bytes::{byte_at, copy_bytes, equal, push_u64, starts_with, text};
+use self::identity::{HostIdentity, RUNNER_VERSION, UNKNOWN};
+use self::key::sorted_order;
+use self::record::RECORD_SCHEMA_VERSION;
+use self::shim::ShimIdentity;
+
+// BLAKE3 derive-key contexts of the executable and mapped-object digests.
+const EXECUTABLE_CONTEXT: Str = "vesper-forge-runner 2026-11 executable";
+const MAPPED_OBJECTS_CONTEXT: Str = "vesper-forge-runner 2026-11 mapped-objects";
+const MAPPED_OBJECT_CONTEXT: Str = "vesper-forge-runner 2026-11 mapped-object";
+
+const SELF_EXE: Str = "/proc/self/exe";
+const SELF_MAPS: Str = "/proc/self/maps";
+// How the executables were located.
+const EXECUTABLE_SOURCE: Str = "/proc/self/exe and the shim's";
+// The label where `/proc/self/exe` cannot be read, as on macOS.
+const CURRENT_EXE_SOURCE: Str = "current_exe and the shim's";
+const DELETED_SUFFIX: Str = " (deleted)";
+const DIGEST_BYTES: u64 = 32;
+// The fields of a maps line before the path: address, permissions, offset,
+// device and inode.
+const MAPS_PERMS_FIELD: u64 = 1;
+const MAPS_FIELDS_BEFORE_PATH: u64 = 5;
+const EXECUTE_PERMISSION: u8 = 120;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const SLASH: u8 = 47;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_BASE: u8 = 16;
+
+// The bytes of a file, or nothing when it cannot be read.
+fn file_bytes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn keyed(in context: Str, in material: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let _ = derive_key_hash(in context.as_bytes(), in material, DIGEST_BYTES, inout r#out);
+    r#out
+}
+
+pub fn hex_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let b = byte_at(in bytes, i);
+        r#out.push(byte_at(in digits, widen_u64(b / HEX_BASE)));
+        r#out.push(byte_at(in digits, widen_u64(b % HEX_BASE)));
+    }
+    r#out
+}
+
+// The digest of the executable at `path`, or empty.
+pub fn executable_digest(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3]] {
+    match file_bytes(in path) {
+        Option::Some(bytes) => keyed(in EXECUTABLE_CONTEXT, in bytes.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn is_blank(c: u8) -> bool {
+    c == SPACE || c == TAB
+}
+
+// The path of an executable file mapping of one maps line, or nothing.
+fn mapped_path(in line: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut field: u64 = 0;
+    let mut executable = false;
+    let mut at: u64 = 0;
+    while at < line.len() {
+        while at < line.len() && is_blank(byte_at(in line, at)) {
+            at = at +% 1;
+        }
+        let start = at;
+        while at < line.len() && !is_blank(byte_at(in line, at)) {
+            at = at +% 1;
+        }
+        if at == start {
+            break;
+        }
+        if field == MAPS_PERMS_FIELD {
+            for i in start..at {
+                if byte_at(in line, i) == EXECUTE_PERMISSION {
+                    executable = true;
+                }
+            }
+        }
+        if field >= MAPS_FIELDS_BEFORE_PATH {
+            if field > MAPS_FIELDS_BEFORE_PATH {
+                path.push(SPACE);
+            }
+            path.extend(in line[start..at]);
+        }
+        field = field +% 1;
+    }
+    if !executable || path.is_empty() || byte_at(in path.as_slice(), 0) != SLASH {
+        path.truncate(0);
+    }
+    path
+}
+
+// Adds this process's executable file mappings; false when they cannot be
+// listed.
+fn own_mappings(inout paths: ChunkSeq[ChunkSeq[u8]]) -> bool eff [Ffi[StdFs]] {
+    let maps = match file_bytes(in SELF_MAPS.as_bytes()) {
+        Option::Some(m) => m,
+        Option::None => return false,
+    };
+    let mut start: u64 = 0;
+    for i in 0..(maps.len() +% 1) {
+        if i == maps.len() || byte_at(in maps.as_slice(), i) == NEWLINE {
+            let path = mapped_path(in maps[start..i]);
+            if path.len() > 0 {
+                paths.push(sink path);
+            }
+            start = i +% 1;
+        }
+    }
+    true
+}
+
+fn is_deleted(in path: Slice[u8]) -> bool {
+    let suffix = DELETED_SUFFIX.as_bytes();
+    if suffix.len() > path.len() {
+        return false;
+    }
+    starts_with(in path[(path.len() -% suffix.len())..path.len()], in suffix)
+}
+
+// Adds one mapping to `listing`; false when it cannot be read back.
+fn list_mapping(in path: Slice[u8], inout listing: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    if is_deleted(in path) {
+        return false;
+    }
+    let bytes = match file_bytes(in path) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    push_u64(inout listing, path.len());
+    listing.extend(in path);
+    let digest = keyed(in MAPPED_OBJECT_CONTEXT, in bytes.as_slice());
+    listing.extend(in digest.as_slice());
+    true
+}
+
+// The digest over `(path, bytes)` of every distinct mapping in `paths`, in
+// path order, or empty when one of them cannot be read.
+fn mappings_digest(in paths: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut listing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if paths.is_empty() {
+        return listing;
+    }
+    let order = sorted_order(in paths);
+    let mut previous: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..order.len() {
+        match paths.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(path) => {
+                if !equal(in path.as_slice(), in previous.as_slice()) {
+                    if !list_mapping(in path.as_slice(), inout listing) {
+                        return ChunkSeq::new[u8]();
+                    }
+                    previous = copy_bytes(in path.as_slice());
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let digest = keyed(in MAPPED_OBJECTS_CONTEXT, in listing.as_slice());
+    hex_of(in digest.as_slice())
+}
+
+fn known(in value: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    if equal(in value.as_slice(), in UNKNOWN.as_bytes()) {
+        ChunkSeq::new[u8]()
+    } else {
+        copy_bytes(in value.as_slice())
+    }
+}
+
+fn digest_of(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in source), inout r#out);
+    r#out
+}
+
+// The hex of the unkeyed BLAKE3 of an interface's source.
+fn source_digest(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let digest = digest_of(in source);
+    hex_of(in digest.as_slice())
+}
+
+// The path of the running executable, empty when it cannot be found.
+fn current_executable() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The identity of a runner whose shim describes itself as `shim`.
+pub fn measure_identity(in shim: ShimIdentity) -> HostIdentity
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Blake3]] {
+    let mapped_self = executable_digest(in SELF_EXE.as_bytes());
+    let by_path = mapped_self.is_empty();
+    let own = if by_path {
+        let path = current_executable();
+        executable_digest(in path.as_slice())
+    } else {
+        mapped_self
+    };
+    let source = if by_path {
+        CURRENT_EXE_SOURCE
+    } else {
+        EXECUTABLE_SOURCE
+    };
+    let theirs = executable_digest(in shim.executable.as_slice());
+    let executable = if own.is_empty() || theirs.is_empty() {
+        ChunkSeq::new[u8]()
+    } else {
+        let mut both = copy_bytes(in own.as_slice());
+        both.extend(in theirs.as_slice());
+        let digest = keyed(in EXECUTABLE_CONTEXT, in both.as_slice());
+        hex_of(in digest.as_slice())
+    };
+    let mut paths: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let listed = shim.mapped_present && own_mappings(inout paths);
+    if listed {
+        for i in 0..shim.mapped.len() {
+            match shim.mapped.try_get(i) {
+                Option::Some(path) => paths.push(sink copy_bytes(in path.as_slice())),
+                Option::None => {},
+            }
+        }
+    }
+    let mapped_objects = if listed {
+        mappings_digest(in paths)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    HostIdentity {
+        runner_version: text(in RUNNER_VERSION),
+        executable,
+        executable_source: text(in source),
+        mapped_objects,
+        mapped_objects_required: shim.mapped_required,
+        rustc: known(in shim.rustc),
+        host_target: known(in shim.target),
+        cpu_features: copy_bytes(in shim.cpu_features.as_slice()),
+        wit_package: copy_bytes(in shim.wit_package.as_slice()),
+        wit_digest: source_digest(in shim.wit_source.as_slice()),
+        protocol_version: shim.protocol_version,
+        record_schema: widen_u64(RECORD_SCHEMA_VERSION),
+        quote_wit_package: copy_bytes(in shim.quote_wit_package.as_slice()),
+        quote_wit_digest: source_digest(in shim.quote_wit_source.as_slice()),
+        quote_protocol_version: shim.quote_protocol_version,
+    }
+}

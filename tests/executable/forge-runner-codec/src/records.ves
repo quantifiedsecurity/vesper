@@ -1,0 +1,323 @@
+// Flat and quotation record decoding against the recorded results: every
+// truncation and byte change of a record, and the limits that refuse it.
+use @vesper/forge-runner::bytes::{append, copy_bytes, equal, push_decimal, text};
+use @vesper/forge-runner::quote_record::{
+    QuoteRecordError,
+    decode_quote_record,
+    encode_quote_record,
+    quote_record_error_name,
+};
+use @vesper/forge-runner::record::{
+    RecordError,
+    RecordErrorKind,
+    RecordLimits,
+    decode_record,
+    encode_record,
+    record_error_name,
+};
+use @vesper/loom-transport::flat::{Diagnostic, Severity, TransportLimits};
+use @vesper/loom-transport::quote::{QuoteError, QuoteLimits, Resource, default_quote_limits};
+use self::check::{Tally, same};
+use self::lines::{field, field_number, is_word, line_end, push_hex, rest, unhex};
+use self::summary::{flat_digest, quote_digest};
+
+// Fields of a `qlimits` line: the slot and stdio bounds, then the budgets.
+const SLOTS_FIELD: u64 = 1;
+const STDIO_FIELD: u64 = 2;
+const BUDGET_FIELD: u64 = 3;
+
+pub copy struct QuoteBounds {
+    pub limits: QuoteLimits,
+    pub slots: u64,
+    pub stdio: u64,
+}
+
+fn spaces(inout r#out: ChunkSeq[u8], in word: ChunkSeq[u8]) {
+    append(inout r#out, in " ");
+    if word.len() == 0 {
+        append(inout r#out, in "-");
+    }
+    r#out.extend(in word.as_slice());
+}
+
+fn underscored(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..value.len() {
+        let b = value.try_get(i).unwrap_or(0);
+        if b == 32 {
+            append(inout r#out, in "_");
+        } else {
+            r#out.push(b);
+        }
+    }
+    r#out
+}
+
+fn record_failure(in e: RecordError) -> ChunkSeq[u8] {
+    let mut r#out = text(in "e ");
+    append(inout r#out, in record_error_name(e.kind));
+    let declared = match e.kind {
+        RecordErrorKind::RecLength => e.declared,
+        _ => false,
+    };
+    let name = if declared {
+        text(in "declared")
+    } else {
+        underscored(in e.field.as_slice())
+    };
+    spaces(inout r#out, in name);
+    let second = match e.kind {
+        RecordErrorKind::RecLength => if e.declared { e.limit } else { 0 },
+        _ => e.limit,
+    };
+    append(inout r#out, in " ");
+    push_decimal(inout r#out, e.count);
+    append(inout r#out, in " ");
+    push_decimal(inout r#out, second);
+    r#out
+}
+
+fn flat_result(in bytes: Slice[u8], limits: RecordLimits) -> ChunkSeq[u8] {
+    handle Fail[RecordError] in {
+        let record = decode_record(in bytes, limits);
+        let again = encode_record(in record);
+        let mut r#out = text(in "ok ");
+        if !equal(in again.as_slice(), in bytes) {
+            r#out = text(in "reencoded differently ");
+        }
+        let digest = flat_digest(in record);
+        r#out.extend(in digest.as_slice());
+        r#out
+    } with {
+        return v => v,
+        raise(e, _k) => record_failure(in e),
+    }
+}
+
+fn resource_index(resource: Resource) -> u64 {
+    match resource {
+        Resource::ResSlots => 0,
+        Resource::ResArguments => 1,
+        Resource::ResTokens => 2,
+        Resource::ResScopes => 3,
+        Resource::ResText => 4,
+        Resource::ResItems => 5,
+        Resource::ResReferences => 6,
+        Resource::ResDiagnostics => 7,
+        Resource::ResDiagnosticText => 8,
+        Resource::ResDepth => 9,
+        Resource::ResRecord => 10,
+        Resource::ResInvocation => 11,
+        Resource::ResWork => 12,
+    }
+}
+
+fn transport_name(error: QuoteError) -> ChunkSeq[u8] {
+    match error {
+        QuoteError::QeBudget(resource) => {
+            let mut r#out = text(in "Budget");
+            push_decimal(inout r#out, resource_index(resource));
+            r#out
+        },
+        QuoteError::QeInvalidLimits => text(in "InvalidLimits"),
+        QuoteError::QeProtocol => text(in "Protocol"),
+        QuoteError::QeEntry => text(in "Entry"),
+        QuoteError::QeSlot => text(in "Slot"),
+        QuoteError::QeSlice => text(in "Slice"),
+        QuoteError::QeUtf8 => text(in "Utf8"),
+        QuoteError::QeToken => text(in "Token"),
+        QuoteError::QeDelimiters => text(in "Delimiters"),
+        QuoteError::QeItemsInFailure => text(in "ItemsInFailure"),
+    }
+}
+
+pub fn quote_failure_name(error: QuoteRecordError) -> ChunkSeq[u8] {
+    match error {
+        QuoteRecordError::QrTransport(inner) => transport_name(inner),
+        _ => text(in quote_record_error_name(error)),
+    }
+}
+
+fn quote_result(in bytes: Slice[u8], bounds: QuoteBounds) -> ChunkSeq[u8] {
+    handle Fail[QuoteRecordError] in {
+        let record = decode_quote_record(in bytes, bounds.limits, bounds.slots, bounds.stdio);
+        let again = encode_quote_record(in record, bounds.limits, bounds.slots, bounds.stdio);
+        let mut r#out = text(in "ok ");
+        if !equal(in again.as_slice(), in bytes) {
+            r#out = text(in "reencoded differently ");
+        }
+        let digest = quote_digest(in record);
+        r#out.extend(in digest.as_slice());
+        r#out
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let mut r#out = text(in "e ");
+            let name = quote_failure_name(e);
+            r#out.extend(in name.as_slice());
+            r#out
+        },
+    }
+}
+
+fn record_limits(in line: Slice[u8]) -> RecordLimits {
+    RecordLimits {
+        transport: TransportLimits {
+            max_tokens: field_number(in line, 1),
+            max_text_bytes: field_number(in line, 2),
+            max_scopes_per_token: field_number(in line, 3),
+            max_total_scopes: field_number(in line, 4),
+            max_diagnostics: field_number(in line, 5),
+        },
+        max_stdio_bytes: field_number(in line, 6),
+        max_record_bytes: field_number(in line, 7),
+    }
+}
+
+fn quote_bounds(in line: Slice[u8]) -> QuoteBounds {
+    let mut limits = default_quote_limits();
+    limits.max_slots = field_number(in line, BUDGET_FIELD);
+    limits.max_input_tokens = field_number(in line, BUDGET_FIELD +% 1);
+    limits.max_input_text_bytes = field_number(in line, BUDGET_FIELD +% 2);
+    limits.max_output_items = field_number(in line, BUDGET_FIELD +% 3);
+    limits.max_slot_occurrences = field_number(in line, BUDGET_FIELD +% 4);
+    limits.max_copied_output_text_bytes = field_number(in line, BUDGET_FIELD +% 5);
+    limits.max_diagnostics = field_number(in line, BUDGET_FIELD +% 6);
+    limits.max_diagnostic_text_bytes = field_number(in line, BUDGET_FIELD +% 7);
+    limits.max_expanded_tokens = field_number(in line, BUDGET_FIELD +% 8);
+    limits.max_expanded_text_bytes = field_number(in line, BUDGET_FIELD +% 9);
+    limits.max_expanded_scopes = field_number(in line, BUDGET_FIELD +% 10);
+    limits.max_depth = field_number(in line, BUDGET_FIELD +% 11);
+    limits.max_record_bytes = field_number(in line, BUDGET_FIELD +% 12);
+    limits.max_invocation_bytes = field_number(in line, BUDGET_FIELD +% 13);
+    limits.max_work = field_number(in line, BUDGET_FIELD +% 14);
+    QuoteBounds {
+        limits,
+        slots: field_number(in line, SLOTS_FIELD),
+        stdio: field_number(in line, STDIO_FIELD),
+    }
+}
+
+// The base bytes changed as an operation line says, and the recorded result.
+struct Case {
+    bytes: ChunkSeq[u8],
+    expected: ChunkSeq[u8],
+}
+
+fn mutate(in op: ChunkSeq[u8], in line: Slice[u8], in base: ChunkSeq[u8]) -> Case {
+    if is_word(in op, in "t") {
+        let end = field_number(in line, 1);
+        Case { bytes: copy_bytes(in base[0..end]), expected: rest(in line, 2) }
+    } else if is_word(in op, in "m") {
+        let offset = field_number(in line, 1);
+        let value = field_number(in line, 2);
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for i in 0..base.len() {
+            if i == offset {
+                bytes.push(wrapping_u8(value));
+            } else {
+                bytes.push(base.try_get(i).unwrap_or(0));
+            }
+        }
+        Case { bytes, expected: rest(in line, 3) }
+    } else if is_word(in op, in "a") {
+        let mut bytes = copy_bytes(in base.as_slice());
+        let tail = field(in line, 1);
+        let extra = unhex(in tail);
+        bytes.extend(in extra.as_slice());
+        Case { bytes, expected: rest(in line, 2) }
+    } else {
+        Case { bytes: copy_bytes(in base.as_slice()), expected: rest(in line, 1) }
+    }
+}
+
+pub fn flat_records(inout tally: Tally, in golden: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut limits = record_limits(in "".as_bytes());
+    let mut base: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    let mut number: u64 = 0;
+    while start < golden.len() {
+        let end = line_end(in golden, start);
+        let line = golden[start..end];
+        number +%= 1;
+        let op = field(in line, 0);
+        if is_word(in op, in "limits") {
+            limits = record_limits(in line);
+        } else if is_word(in op, in "base") {
+            let digits = field(in line, 2);
+            base = unhex(in digits);
+        } else {
+            let case = mutate(in op, in line, in base);
+            let got = flat_result(in case.bytes.as_slice(), limits);
+            same(inout tally, in "records", number, in got.as_slice(), in case.expected.as_slice());
+        }
+        start = end +% 1;
+    }
+}
+
+// A record whose diagnostic is an error is never encoded.
+fn refuses_error(in bytes: Slice[u8], bounds: QuoteBounds) -> ChunkSeq[u8] {
+    handle Fail[QuoteRecordError] in {
+        let mut record = decode_quote_record(in bytes, bounds.limits, bounds.slots, bounds.stdio);
+        let mut diagnostics = ChunkSeq::new[Diagnostic]();
+        for i in 0..record.outcome.diagnostics.len() {
+            match record.outcome.diagnostics.try_get(i) {
+                Option::Some(d) => {
+                    let severity = if i == 0 {
+                        Severity::SevError
+                    } else {
+                        d.severity
+                    };
+                    diagnostics.push(
+                        sink Diagnostic {
+                            severity,
+                            message: copy_bytes(in d.message.as_slice()),
+                            span: d.span,
+                        },
+                    );
+                },
+                Option::None => {},
+            }
+        }
+        record.outcome.diagnostics = diagnostics;
+        let _ = encode_quote_record(in record, bounds.limits, bounds.slots, bounds.stdio);
+        text(in "encoded")
+    } with {
+        return v => v,
+        raise(e, _k) => quote_failure_name(e),
+    }
+}
+
+pub fn quote_records(inout tally: Tally, in golden: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut bounds = quote_bounds(in "".as_bytes());
+    let mut base: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut first_bounds = bounds;
+    let mut start: u64 = 0;
+    let mut number: u64 = 0;
+    while start < golden.len() {
+        let end = line_end(in golden, start);
+        let line = golden[start..end];
+        number +%= 1;
+        let op = field(in line, 0);
+        if is_word(in op, in "qlimits") {
+            bounds = quote_bounds(in line);
+        } else if is_word(in op, in "base") {
+            let digits = field(in line, 2);
+            base = unhex(in digits);
+            if first.len() == 0 {
+                first = copy_bytes(in base.as_slice());
+                first_bounds = bounds;
+            }
+        } else if is_word(in op, in "encode_error_diagnostic") {
+            let got = refuses_error(in first.as_slice(), first_bounds);
+            let expected = field(in line, 1);
+            same(inout tally, in "quotes", number, in got.as_slice(), in expected.as_slice());
+        } else {
+            let case = mutate(in op, in line, in base);
+            let got = quote_result(in case.bytes.as_slice(), bounds);
+            same(inout tally, in "quotes", number, in got.as_slice(), in case.expected.as_slice());
+        }
+        start = end +% 1;
+    }
+}

@@ -130,16 +130,52 @@ pub fn auditor_leak(
     in role: Str,
     in state: Str,
 ) {
+    auditor_leak_bytes(inout a, channel, in role.as_bytes(), in state.as_bytes());
+}
+
+pub fn auditor_leak_bytes(
+    inout a.{
+        leak_chan,
+        leak_role_len,
+        leak_role_off,
+        leak_state_len,
+        leak_state_off,
+        leaked,
+        txt
+    }: Auditor,
+    channel: u64,
+    in role: Slice[u8],
+    in state: Slice[u8],
+) {
     a.leaked = a.leaked +% 1;
     a.leak_chan.push(channel);
     let ro = a.txt.len();
     a.leak_role_off.push(ro);
     a.leak_role_len.push(role.len());
-    a.txt.extend(in role.as_bytes());
+    a.txt.extend(in role);
     let so = a.txt.len();
     a.leak_state_off.push(so);
     a.leak_state_len.push(state.len());
-    a.txt.extend(in state.as_bytes());
+    a.txt.extend(in state);
+}
+
+// Appends the role and the protocol state of leak record `i`, which is below
+// the leaked count, and returns its channel.
+pub fn auditor_leak_at(
+    in a: Auditor,
+    i: u64,
+    inout role: ChunkSeq[u8],
+    inout state: ChunkSeq[u8],
+) -> u64 {
+    let ro = sw(in a.leak_role_off, i);
+    for k in 0..sw(in a.leak_role_len, i) {
+        role.push(sb(in a.txt, add(ro, k)));
+    }
+    let so = sw(in a.leak_state_off, i);
+    for k in 0..sw(in a.leak_state_len, i) {
+        state.push(sb(in a.txt, add(so, k)));
+    }
+    sw(in a.leak_chan, i)
 }
 
 pub fn auditor_counts(in a: Auditor) -> AuditOut {
@@ -667,6 +703,12 @@ pub fn mon_expected(inout m: Mon) {
     m.err_a = ea;
 }
 
+// Appends what the last refused step expected and what it found.
+pub fn mon_violation(in m: Mon, inout expected: ChunkSeq[u8], inout found: ChunkSeq[u8]) {
+    expected.extend(in m.err_a.as_slice());
+    found.extend(in m.err_b.as_slice());
+}
+
 pub fn mon_role_bytes(inout m.{err_a, role_sym, sy_len, sy_off, sy_txt}: Mon) {
     m.err_a.clear();
     let rsym = m.role_sym;
@@ -827,6 +869,11 @@ pub fn mon_ep_send(inout m: Mon, in to_name: Str, in label: Str, in payload: Str
         m.err_a.extend(in to_name.as_bytes());
         return EpSendOut { status: EpSendStatus::UnknownRole, peer: 0, seq: 0 };
     }
+    mon_ep_send_at(inout m, peer, in label, in payload)
+}
+
+// `mon_ep_send` to the role with index `peer`.
+pub fn mon_ep_send_at(inout m: Mon, peer: u64, in label: Str, in payload: Str) -> EpSendOut {
     if step_slice(inout m, true, peer, in label.as_bytes(), in payload.as_bytes()) != StepErr::Ok {
         return EpSendOut { status: EpSendStatus::ProtocolViolation, peer, seq: 0 };
     }
@@ -870,6 +917,11 @@ pub fn mon_ep_pre_recv(inout m: Mon, in from_name: Str) -> EpPreRecvOut {
         m.err_a.extend(in from_name.as_bytes());
         return EpPreRecvOut { status: EpPreRecvStatus::UnknownRole, peer: 0, slot: 0 };
     }
+    mon_ep_pre_recv_at(inout m, peer)
+}
+
+// `mon_ep_pre_recv` from the role with index `peer`.
+pub fn mon_ep_pre_recv_at(inout m: Mon, peer: u64) -> EpPreRecvOut {
     let want = sw(in m.recv_seq, peer);
     let idx = reorder_find(in m, peer, want);
     if idx == none() {
@@ -900,6 +952,35 @@ pub fn mon_ep_on_frame(
     in f_pty: Str,
     next_slot: u64,
 ) -> u64 {
+    mon_ep_on_frame_bytes(
+        inout m,
+        chan,
+        me,
+        exp_from,
+        f_chan,
+        f_from,
+        f_to,
+        f_seq,
+        in f_label.as_bytes(),
+        in f_pty.as_bytes(),
+        next_slot,
+    )
+}
+
+// `mon_ep_on_frame` for a label and payload type held as bytes.
+pub fn mon_ep_on_frame_bytes(
+    inout m: Mon,
+    chan: u64,
+    me: u64,
+    exp_from: u64,
+    f_chan: u64,
+    f_from: u64,
+    f_to: u64,
+    f_seq: u64,
+    in f_label: Slice[u8],
+    in f_pty: Slice[u8],
+    next_slot: u64,
+) -> u64 {
     if f_chan != chan || f_to != me || f_from != exp_from {
         return EpFrameStatus::Misrouted;
     }
@@ -920,15 +1001,13 @@ pub fn mon_ep_on_frame(
     }
     if f_seq == want {
         setw(inout m.recv_seq, exp_from, inc(want));
-        if step_slice(inout m, false, exp_from, in f_label.as_bytes(), in f_pty.as_bytes())
-            != StepErr::Ok
-        {
+        if step_slice(inout m, false, exp_from, in f_label, in f_pty) != StepErr::Ok {
             return EpFrameStatus::ProtocolViolation;
         }
         return EpFrameStatus::AcceptedNow;
     }
-    let lsym = m_intern(inout m, in f_label.as_bytes());
-    let psym = m_intern(inout m, in f_pty.as_bytes());
+    let lsym = m_intern(inout m, in f_label);
+    let psym = m_intern(inout m, in f_pty);
     m.reorder.push(exp_from);
     m.reorder.push(f_seq);
     m.reorder.push(next_slot);

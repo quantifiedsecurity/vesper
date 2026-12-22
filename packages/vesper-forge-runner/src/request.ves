@@ -1,0 +1,640 @@
+// What to execute: one macro component invocation with declared inputs,
+// deterministic settings and explicit budgets.
+use @vesper/loom-transport::flat::{TransportLimits, default_transport_limits};
+use @vesper/forge-runner-kernels::{
+    forge_admits_metering,
+    forge_guest_path_ok,
+    forge_metadata_check,
+    forge_mount_overlaps,
+    forge_preflight_text_sum,
+    forge_request_limits_check,
+    forge_wall_clock_backstop_ok,
+    forge_worst_case_record,
+};
+use self::bytes::{copy_bytes, copy_strings, equal, lengths_of, text};
+use self::error::{ErrorKind, RequestReason, RunnerError, failure, mount_failure, request_failure};
+
+// Longest exported entry point name a request may name.
+pub const MAX_ENTRY_BYTES: u64 = 256;
+pub const MAX_COMPONENT_BYTES: u64 = 16777216;
+pub const MAX_INPUTS: u64 = 32;
+pub const MAX_INPUT_PATH_BYTES: u64 = 4096;
+// The guest path of the one writable directory.
+pub const OUTPUT_GUEST_PATH: Str = "/out";
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+// The sandbox's own defaults (`vesper_loom_sandbox::ResourceLimits`).
+const SANDBOX_FUEL: u64 = 50000000;
+const SANDBOX_MEMORY_BYTES: u64 = 67108864;
+const SANDBOX_TABLE_ELEMENTS: u64 = 100000;
+const SANDBOX_INSTANCES: u64 = 32;
+const SANDBOX_MEMORIES: u64 = 8;
+const SANDBOX_TABLES: u64 = 32;
+const SANDBOX_STDIO_BYTES: u64 = 65536;
+const SANDBOX_OUTPUT_BYTES: u64 = 67108864;
+const SANDBOX_OUTPUT_ENTRIES: u64 = 4096;
+const SANDBOX_BACKSTOP_NS: u64 = 30000000000;
+
+// The runner's caps beyond the sandbox's.
+const CAP_TOKENS: u64 = 65536;
+const CAP_TEXT_BYTES: u64 = 1048576;
+const CAP_SCOPES_PER_TOKEN: u64 = 64;
+const CAP_TOTAL_SCOPES: u64 = 65536;
+const CAP_DIAGNOSTICS: u64 = 256;
+const CAP_RECORD_BYTES: u64 = 8388608;
+const CAP_FUEL: u64 = 2000000000;
+
+// Widths of a flat raw record's entries (see record.ves).
+pub const RECORD_HEADER_BYTES: u64 = 80;
+pub const RECORD_TOKEN_BYTES: u64 = 31;
+pub const RECORD_DIAGNOSTIC_BYTES: u64 = 18;
+pub const RECORD_SCOPE_BYTES: u64 = 4;
+pub const RECORD_TEXT_SECTIONS: u64 = 2;
+pub const RECORD_STDIO_STREAMS: u64 = 2;
+
+// Status codes of the request kernels.
+const META_OK: u8 = 0;
+const META_ERR_COMPONENT_BYTES: u8 = 1;
+const META_ERR_INPUT_COUNT: u8 = 2;
+const PREFLIGHT_OK: u8 = 0;
+const PREFLIGHT_ERR_ARG_COUNT: u8 = 1;
+const LIMITS_PER_CHECK: u64 = 7;
+const ZERO_FIELDS: u64 = 4;
+const LIMITS_ACCEPTED: u8 = 0;
+const PATH_OK: u8 = 0;
+const PATH_NOT_ABSOLUTE: u8 = 1;
+const PATH_IS_ROOT: u8 = 2;
+
+// The two macro step kinds. Build scripts are not macro executions.
+pub copy enum RunKind {
+    RunProc,
+    RunDerive,
+}
+
+pub fn run_kind_name(kind: RunKind) -> Str {
+    match kind {
+        RunKind::RunProc => "proc-macro",
+        RunKind::RunDerive => "derive-macro",
+    }
+}
+
+// A read-only host directory snapshotted into the CAS and mounted at
+// `guest_path`.
+pub struct InputMount {
+    pub host_path: ChunkSeq[u8],
+    pub guest_path: ChunkSeq[u8],
+}
+
+pub copy struct Determinism {
+    pub wall_clock_ns: u64,
+    pub monotonic_ns: u64,
+    pub random_seed: u64,
+}
+
+pub copy struct ResourceLimits {
+    pub fuel: u64,
+    pub max_memory_bytes: u64,
+    pub max_table_elements: u64,
+    pub max_instances: u64,
+    pub max_memories: u64,
+    pub max_tables: u64,
+    pub max_stdio_bytes: u64,
+    pub max_output_bytes: u64,
+    pub max_output_entries: u64,
+    pub wall_clock_backstop_ns: u64,
+    pub transport: TransportLimits,
+}
+
+// Upper bounds a runner accepts for any request. They bound host allocation.
+pub copy struct RunnerLimits {
+    pub transport: TransportLimits,
+    pub max_memory_bytes: u64,
+    pub max_stdio_bytes: u64,
+    pub max_record_bytes: u64,
+    pub max_fuel: u64,
+    pub max_table_elements: u64,
+    pub max_instances: u64,
+    pub max_memories: u64,
+    pub max_tables: u64,
+    pub max_output_bytes: u64,
+    pub max_output_entries: u64,
+    pub max_wall_clock_backstop_ns: u64,
+}
+
+pub fn default_runner_limits() -> RunnerLimits {
+    RunnerLimits {
+        transport: TransportLimits {
+            max_tokens: CAP_TOKENS,
+            max_text_bytes: CAP_TEXT_BYTES,
+            max_scopes_per_token: CAP_SCOPES_PER_TOKEN,
+            max_total_scopes: CAP_TOTAL_SCOPES,
+            max_diagnostics: CAP_DIAGNOSTICS,
+        },
+        max_memory_bytes: SANDBOX_MEMORY_BYTES,
+        max_stdio_bytes: SANDBOX_STDIO_BYTES,
+        max_record_bytes: CAP_RECORD_BYTES,
+        max_fuel: CAP_FUEL,
+        max_table_elements: SANDBOX_TABLE_ELEMENTS,
+        max_instances: SANDBOX_INSTANCES,
+        max_memories: SANDBOX_MEMORIES,
+        max_tables: SANDBOX_TABLES,
+        max_output_bytes: SANDBOX_OUTPUT_BYTES,
+        max_output_entries: SANDBOX_OUTPUT_ENTRIES,
+        max_wall_clock_backstop_ns: SANDBOX_BACKSTOP_NS,
+    }
+}
+
+// One macro execution request.
+pub struct MacroRequest {
+    // Exact `wasm32-wasip2` component bytes.
+    pub component: ChunkSeq[u8],
+    pub kind: RunKind,
+    // Exported entry point name.
+    pub entry: ChunkSeq[u8],
+    pub args: ChunkSeq[ChunkSeq[u8]],
+    pub inputs: ChunkSeq[InputMount],
+    pub limits: ResourceLimits,
+    pub determinism: Determinism,
+}
+
+// The budgets a new request starts with: the runner's default caps, one
+// output entry and no output bytes.
+pub fn default_request_limits() -> ResourceLimits {
+    let caps = default_runner_limits();
+    ResourceLimits {
+        fuel: caps.max_fuel,
+        max_memory_bytes: caps.max_memory_bytes,
+        max_table_elements: SANDBOX_TABLE_ELEMENTS,
+        max_instances: SANDBOX_INSTANCES,
+        max_memories: SANDBOX_MEMORIES,
+        max_tables: SANDBOX_TABLES,
+        max_stdio_bytes: caps.max_stdio_bytes,
+        max_output_bytes: 0,
+        max_output_entries: 1,
+        wall_clock_backstop_ns: SANDBOX_BACKSTOP_NS,
+        transport: caps.transport,
+    }
+}
+
+pub fn new_request(in component: Slice[u8], kind: RunKind, in entry: Str) -> MacroRequest {
+    MacroRequest {
+        component: copy_bytes(in component),
+        kind,
+        entry: text(in entry),
+        args: ChunkSeq::new[ChunkSeq[u8]](),
+        inputs: ChunkSeq::new[InputMount](),
+        limits: default_request_limits(),
+        determinism: Determinism { wall_clock_ns: 0, monotonic_ns: 0, random_seed: 0 },
+    }
+}
+
+pub fn add_arg(inout req.{args}: MacroRequest, in value: Str) {
+    req.args.push(sink text(in value));
+}
+
+pub fn add_input(inout req.{inputs}: MacroRequest, in host: Slice[u8], in guest: Str) {
+    req.inputs.push(sink InputMount { host_path: copy_bytes(in host), guest_path: text(in guest) });
+}
+
+pub fn copy_inputs(in inputs: ChunkSeq[InputMount]) -> ChunkSeq[InputMount] {
+    let mut r#out: ChunkSeq[InputMount] = ChunkSeq::new[InputMount]();
+    for i in 0..inputs.len() {
+        match inputs.try_get(i) {
+            Option::Some(m) => r#out.push(sink InputMount {
+                host_path: copy_bytes(in m.host_path.as_slice()),
+                guest_path: copy_bytes(in m.guest_path.as_slice()),
+            }),
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+pub fn copy_request(in req: MacroRequest) -> MacroRequest {
+    MacroRequest {
+        component: copy_bytes(in req.component.as_slice()),
+        kind: req.kind,
+        entry: copy_bytes(in req.entry.as_slice()),
+        args: copy_strings(in req.args),
+        inputs: copy_inputs(in req.inputs),
+        limits: req.limits,
+        determinism: req.determinism,
+    }
+}
+
+pub fn admits_metering(limits: ResourceLimits, fuel: u64, peak: u64) -> bool {
+    forge_admits_metering(fuel, limits.fuel, peak, limits.max_memory_bytes)
+}
+
+fn utf8(in b: Slice[u8]) -> Option[String] {
+    String::from_utf8(in b)
+}
+
+// Bound data before hashing a component, copying names or resolving paths.
+pub fn validate_metadata(in req: MacroRequest) eff [Fail[RunnerError]] {
+    let entry = match utf8(in req.entry.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(request_failure(RequestReason::ReqBadEntry, in "entry", 0, 0)),
+    };
+    let code = forge_metadata_check(
+        req.component.len(),
+        MAX_COMPONENT_BYTES,
+        req.inputs.len(),
+        MAX_INPUTS,
+        in entry.as_str(),
+        MAX_ENTRY_BYTES,
+    );
+    if code == META_ERR_COMPONENT_BYTES {
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in "component_bytes",
+            req.component.len(),
+            MAX_COMPONENT_BYTES,
+        ));
+    }
+    if code == META_ERR_INPUT_COUNT {
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in "input_count",
+            req.inputs.len(),
+            MAX_INPUTS,
+        ));
+    }
+    if code != META_OK {
+        Fail::raise(request_failure(RequestReason::ReqBadEntry, in "entry", 0, 0));
+    }
+    for i in 0..req.inputs.len() {
+        match req.inputs.try_get(i) {
+            Option::Some(input) => {
+                let mut longest = input.host_path.len();
+                if input.guest_path.len() > longest {
+                    longest = input.guest_path.len();
+                }
+                if longest > MAX_INPUT_PATH_BYTES {
+                    Fail::raise(request_failure(
+                        RequestReason::ReqAboveCap,
+                        in "input_path_bytes",
+                        longest,
+                        MAX_INPUT_PATH_BYTES,
+                    ));
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Each argument occupies at least one slot even when empty. Bound both the
+// slot count and the byte sum before copying into an invocation.
+pub fn preflight(caps: RunnerLimits, in req: MacroRequest) eff [Fail[RunnerError]] {
+    validate_metadata(in req);
+    let mut max_text = req.limits.transport.max_text_bytes;
+    if caps.transport.max_text_bytes < max_text {
+        max_text = caps.transport.max_text_bytes;
+    }
+    let lengths = lengths_of(in req.args);
+    let mut total = req.entry.len();
+    for i in 0..lengths.len() {
+        total = total +% lengths.try_get(i).unwrap_or(0);
+    }
+    let code = forge_preflight_text_sum(req.entry.len(), in lengths.as_slice(), max_text);
+    if code == PREFLIGHT_ERR_ARG_COUNT {
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in "argument_count",
+            req.args.len(),
+            max_text,
+        ));
+    }
+    if code != PREFLIGHT_OK {
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in "invocation_text_bytes",
+            total,
+            max_text,
+        ));
+    }
+}
+
+// The name of the field a limit check refused: `block` 0 bounds the data
+// the runner holds, block 1 the execution.
+fn limit_field(block: u64, index: u64) -> Str {
+    if block == 0 {
+        if index == 0 {
+            "transport.max_tokens"
+        } else if index == 1 {
+            "transport.max_text_bytes"
+        } else if index == 2 {
+            "transport.max_scopes_per_token"
+        } else if index == 3 {
+            "transport.max_total_scopes"
+        } else if index == 4 {
+            "transport.max_diagnostics"
+        } else if index == 5 {
+            "max_memory_bytes"
+        } else {
+            "max_stdio_bytes"
+        }
+    } else if index == 0 {
+        "fuel"
+    } else if index == 1 {
+        "max_table_elements"
+    } else if index == 2 {
+        "max_instances"
+    } else if index == 3 {
+        "max_memories"
+    } else if index == 4 {
+        "max_tables"
+    } else if index == 5 {
+        "max_output_entries"
+    } else {
+        "max_output_bytes"
+    }
+}
+
+fn zero_field(index: u64) -> Str {
+    if index == 0 {
+        "fuel"
+    } else if index == 1 {
+        "max_memory_bytes"
+    } else if index == 2 {
+        "max_instances"
+    } else {
+        "wall_clock_backstop"
+    }
+}
+
+fn word(in pairs: Slice[u64], i: u64) -> u64 {
+    pairs.try_get(i).unwrap_or(0)
+}
+
+const LIMIT_PAIR_STRIDE: u64 = 2;
+const LIMIT_VALUE_OFFSET: u64 = 0;
+const LIMIT_CAP_OFFSET: u64 = 1;
+const LIMIT_FIELD_0: u64 = 0;
+const LIMIT_FIELD_1: u64 = 1;
+const LIMIT_FIELD_2: u64 = 2;
+const LIMIT_FIELD_3: u64 = 3;
+const LIMIT_FIELD_4: u64 = 4;
+const LIMIT_FIELD_5: u64 = 5;
+const LIMIT_FIELD_6: u64 = 6;
+
+fn pair_value(in pairs: Slice[u64], field: u64) -> u64 {
+    word(in pairs, field *% LIMIT_PAIR_STRIDE +% LIMIT_VALUE_OFFSET)
+}
+
+fn pair_cap(in pairs: Slice[u64], field: u64) -> u64 {
+    word(in pairs, field *% LIMIT_PAIR_STRIDE +% LIMIT_CAP_OFFSET)
+}
+
+// `block` of seven (value, cap) pairs.
+fn check_limits(limits: ResourceLimits, block: u64, in pairs: Slice[u64]) eff [Fail[RunnerError]] {
+    let code = forge_request_limits_check(
+        limits.fuel == 0,
+        limits.max_memory_bytes == 0,
+        limits.max_instances == 0,
+        limits.wall_clock_backstop_ns == 0,
+        pair_value(in pairs, LIMIT_FIELD_0),
+        pair_cap(in pairs, LIMIT_FIELD_0),
+        pair_value(in pairs, LIMIT_FIELD_1),
+        pair_cap(in pairs, LIMIT_FIELD_1),
+        pair_value(in pairs, LIMIT_FIELD_2),
+        pair_cap(in pairs, LIMIT_FIELD_2),
+        pair_value(in pairs, LIMIT_FIELD_3),
+        pair_cap(in pairs, LIMIT_FIELD_3),
+        pair_value(in pairs, LIMIT_FIELD_4),
+        pair_cap(in pairs, LIMIT_FIELD_4),
+        pair_value(in pairs, LIMIT_FIELD_5),
+        pair_cap(in pairs, LIMIT_FIELD_5),
+        pair_value(in pairs, LIMIT_FIELD_6),
+        pair_cap(in pairs, LIMIT_FIELD_6),
+    );
+    if code == LIMITS_ACCEPTED {
+        return;
+    }
+    let index = widen_u64(code) -% 1;
+    if index < ZERO_FIELDS {
+        Fail::raise(request_failure(RequestReason::ReqZeroLimit, in zero_field(index), 0, 0));
+    }
+    let field = index -% ZERO_FIELDS;
+    if field >= LIMITS_PER_CHECK {
+        Fail::raise(request_failure(RequestReason::ReqAboveCap, in "limits", widen_u64(code), 0));
+    }
+    Fail::raise(request_failure(
+        RequestReason::ReqAboveCap,
+        in limit_field(block, field),
+        pair_value(in pairs, field),
+        pair_cap(in pairs, field),
+    ));
+}
+
+// Guest paths are absolute, normalized and apart from the output mount and
+// from each other.
+fn check_mounts(in req: MacroRequest) eff [Fail[RunnerError]] {
+    let mut seen: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..req.inputs.len() {
+        match req.inputs.try_get(i) {
+            Option::Some(input) => {
+                let guest = match utf8(in input.guest_path.as_slice()) {
+                    Option::Some(s) => s,
+                    Option::None => Fail::raise(mount_failure(
+                        in input.guest_path.as_slice(),
+                        in "not normalized",
+                    )),
+                };
+                let code = forge_guest_path_ok(in guest.as_str());
+                if code == PATH_NOT_ABSOLUTE {
+                    Fail::raise(mount_failure(in input.guest_path.as_slice(), in "not absolute"));
+                }
+                if code == PATH_IS_ROOT {
+                    Fail::raise(mount_failure(in input.guest_path.as_slice(), in "is the root"));
+                }
+                if code != PATH_OK {
+                    Fail::raise(mount_failure(in input.guest_path.as_slice(), in "not normalized"));
+                }
+                if forge_mount_overlaps(in guest.as_str(), in OUTPUT_GUEST_PATH) {
+                    Fail::raise(mount_failure(
+                        in input.guest_path.as_slice(),
+                        in "overlaps the output mount",
+                    ));
+                }
+                for j in 0..seen.len() {
+                    match seen.try_get(j) {
+                        Option::Some(other) => {
+                            match utf8(in other.as_slice()) {
+                                Option::Some(o) => {
+                                    if forge_mount_overlaps(in o.as_str(), in guest.as_str()) {
+                                        let mut e = mount_failure(
+                                            in input.guest_path.as_slice(),
+                                            in "nests with ",
+                                        );
+                                        e.message.extend(in other.as_slice());
+                                        Fail::raise(sink e);
+                                    }
+                                },
+                                Option::None => {},
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                seen.push(sink copy_bytes(in input.guest_path.as_slice()));
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// The largest flat record the limits allow, or none when it overflows.
+pub fn worst_case_record(transport: TransportLimits, max_stdio_bytes: u64) -> Option[u64] {
+    let mut worst: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    worst.push(0);
+    if forge_worst_case_record(
+        RECORD_HEADER_BYTES,
+        RECORD_TOKEN_BYTES,
+        RECORD_DIAGNOSTIC_BYTES,
+        RECORD_SCOPE_BYTES,
+        RECORD_TEXT_SECTIONS,
+        RECORD_STDIO_STREAMS,
+        transport.max_tokens,
+        transport.max_diagnostics,
+        transport.max_total_scopes,
+        transport.max_text_bytes,
+        max_stdio_bytes,
+        inout worst[0..1],
+    ) {
+        Option::Some(worst.try_get(0).unwrap_or(0))
+    } else {
+        Option::None
+    }
+}
+
+// Check limits and the sandbox's mount layout rules before snapshot or cache
+// lookup, even for a request prepared by another runner.
+pub fn validate_request(caps: RunnerLimits, in req: MacroRequest) eff [Fail[RunnerError]] {
+    preflight(caps, in req);
+    check_mounts(in req);
+    let l = req.limits;
+    let t = l.transport;
+    let c = caps.transport;
+    // Each requested budget beside its cap.
+    let held = [
+        t.max_tokens,
+        c.max_tokens,
+        t.max_text_bytes,
+        c.max_text_bytes,
+        t.max_scopes_per_token,
+        c.max_scopes_per_token,
+        t.max_total_scopes,
+        c.max_total_scopes,
+        t.max_diagnostics,
+        c.max_diagnostics,
+        l.max_memory_bytes,
+        caps.max_memory_bytes,
+        l.max_stdio_bytes,
+        caps.max_stdio_bytes,
+    ];
+    let execution = [
+        l.fuel,
+        caps.max_fuel,
+        l.max_table_elements,
+        caps.max_table_elements,
+        l.max_instances,
+        caps.max_instances,
+        l.max_memories,
+        caps.max_memories,
+        l.max_tables,
+        caps.max_tables,
+        l.max_output_entries,
+        caps.max_output_entries,
+        l.max_output_bytes,
+        caps.max_output_bytes,
+    ];
+    check_limits(l, 0, in held[0..held.len()]);
+    check_limits(l, 1, in execution[0..execution.len()]);
+    if !forge_wall_clock_backstop_ok(
+        l.wall_clock_backstop_ns / NANOS_PER_SECOND,
+        l.wall_clock_backstop_ns % NANOS_PER_SECOND,
+        caps.max_wall_clock_backstop_ns / NANOS_PER_SECOND,
+        caps.max_wall_clock_backstop_ns % NANOS_PER_SECOND,
+    ) {
+        Fail::raise(request_failure(
+            RequestReason::ReqAboveCap,
+            in "wall_clock_backstop",
+            l.wall_clock_backstop_ns,
+            caps.max_wall_clock_backstop_ns,
+        ));
+    }
+    // Even at the caps, a maximal record must stay storable.
+    match worst_case_record(t, l.max_stdio_bytes) {
+        Option::Some(worst) => {
+            if worst > caps.max_record_bytes {
+                Fail::raise(request_failure(
+                    RequestReason::ReqRecordBound,
+                    in "record_bytes",
+                    worst,
+                    caps.max_record_bytes,
+                ));
+            }
+        },
+        Option::None => Fail::raise(request_failure(
+            RequestReason::ReqRecordBound,
+            in "record_bytes",
+            0,
+            caps.max_record_bytes,
+        )),
+    }
+}
+
+// The canonical host directory a session granted at a guest path.
+pub struct MountGrant {
+    pub guest: ChunkSeq[u8],
+    pub host: ChunkSeq[u8],
+}
+
+// The directories one level of an expansion chain may mount.
+pub struct MountGrants {
+    pub entries: ChunkSeq[MountGrant],
+}
+
+pub fn no_grants() -> MountGrants {
+    MountGrants { entries: ChunkSeq::new[MountGrant]() }
+}
+
+pub fn add_grant(inout grants: MountGrants, in guest: Slice[u8], in host: Slice[u8]) {
+    grants.entries.push(sink MountGrant { guest: copy_bytes(in guest), host: copy_bytes(in host) });
+}
+
+fn grant_permits(in grants: MountGrants, in guest: Slice[u8], in host: Slice[u8]) -> bool {
+    for i in 0..grants.entries.len() {
+        match grants.entries.try_get(i) {
+            Option::Some(g) => {
+                if equal(in g.guest.as_slice(), in guest) && equal(in g.host.as_slice(), in host) {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// Whether every level of the chain granted `host` at `guest`.
+pub fn chain_permits(
+    in chain: ChunkSeq[MountGrants],
+    in guest: Slice[u8],
+    in host: Slice[u8],
+) -> bool {
+    for i in 0..chain.len() {
+        match chain.try_get(i) {
+            Option::Some(grants) => {
+                if !grant_permits(in grants, in guest, in host) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}

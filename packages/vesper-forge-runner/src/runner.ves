@@ -1,0 +1,828 @@
+// The execution layer: snapshot, key, verified lookup, sandboxed run and
+// no-replace publication of raw, untrusted wire output.
+//
+// Nothing here knows about hygiene or authority. What is cached is a
+// `RawRecord`: an untrusted, bounded result that every use re-imports through
+// a fresh session.
+use @vesper/loom-transport::flat::{
+    Diagnostic,
+    Invocation,
+    PROTOCOL_VERSION,
+    Severity,
+    StepKind,
+    Token,
+    check_invocation,
+};
+use @vesper-std/fs::{IoError, canonicalize_path, create_dir_all_path, error_text, process_id};
+use @vesper-std/process::monotonic_nanos;
+use self::bytes::{copy_bytes, copy_strings, equal, text};
+use self::cas::{
+    blob_id,
+    id_text,
+    ingest_dir,
+    is_artifact_blob,
+    lookup,
+    materialize,
+    open_store,
+    publish,
+    put_blob,
+    read_blob,
+    verify,
+};
+use self::error::{
+    ErrorKind,
+    RequestReason,
+    RunnerError,
+    SandboxCode,
+    failure,
+    failure_with,
+    mount_failure,
+};
+use self::identity::{HostIdentity, copy_identity, is_complete, missing};
+use self::key::{
+    DOMAIN_ARTIFACT,
+    DOMAIN_SOURCE,
+    canonical_invocation,
+    derivation_key,
+    encode_derivation,
+    execution_derivation,
+    sorted_order,
+};
+use self::measure::{executable_digest, measure_identity};
+use self::record::{
+    RawRecord,
+    RecordError,
+    RecordLimits,
+    decode_record,
+    encode_record,
+    encoded_len,
+    record_error_name,
+};
+use self::request::{
+    InputMount,
+    MacroRequest,
+    MountGrants,
+    RunKind,
+    RunnerLimits,
+    admits_metering,
+    copy_request,
+    default_runner_limits,
+    validate_request,
+};
+use self::scratch::{child, create_fresh, io_failure, push_number, remove_run, within};
+use self::shim::{RunConfig, RunReport, ShimIdentity, shim_identity, shim_run};
+
+const RUN_PREFIX: Str = "macro-run-";
+// Attempts at a fresh run directory name before giving up.
+const SCRATCH_DIR_ATTEMPTS: u64 = 16;
+// The run directory mounted as the guest output directory.
+pub const OUTPUT_DIR: Str = "out";
+// Prefix of the run directory each input snapshot is materialized into,
+// followed by its mount index.
+pub const INPUT_DIR_PREFIX: Str = "in-";
+
+// How the execution cache is used.
+pub copy enum CachePolicy {
+    // Reuse a verified hit; otherwise execute and publish.
+    CacheReadWrite,
+    // Always execute; an existing record must name the identical output, and
+    // a missing one is published.
+    CacheVerify,
+    // Execute without reading or writing records. The only policy available
+    // when the host identity is incomplete.
+    CacheUncached,
+}
+
+// What to do with a corrupt, dangling, stale or inconsistent entry.
+pub copy enum CorruptionPolicy {
+    // Report `ErrCorruptCache` and execute nothing.
+    CorruptFail,
+    // Execute again. Storing the true bytes makes the store quarantine a
+    // corrupt object or record and publish the verified one. A well-formed
+    // record naming different output is never replaced.
+    CorruptRerun,
+}
+
+pub copy struct ExecOptions {
+    pub cache: CachePolicy,
+    pub on_corrupt: CorruptionPolicy,
+}
+
+pub fn default_exec_options() -> ExecOptions {
+    ExecOptions { cache: CachePolicy::CacheReadWrite, on_corrupt: CorruptionPolicy::CorruptFail }
+}
+
+// How a raw execution result was obtained.
+pub copy enum CacheStatus {
+    // Verified hit; nothing executed.
+    StatusHit,
+    // No record existed; executed and published.
+    StatusMiss,
+    // A corrupt entry was found; executed again.
+    StatusRepaired,
+    // Executed under `CacheVerify` and matched or published.
+    StatusVerified,
+    // Executed under `CacheUncached`; nothing recorded.
+    StatusUncached,
+}
+
+// Executes macro components against one CAS store and scratch area.
+pub struct MacroRunner {
+    pub store: ChunkSeq[u8],
+    pub scratch: ChunkSeq[u8],
+    pub identity: HostIdentity,
+    // The `vesper-loom-step` executable the shim reported, which is what runs
+    // components, and its digest when it was measured.
+    pub shim_executable: ChunkSeq[u8],
+    pub shim_digest: ChunkSeq[u8],
+    pub caps: RunnerLimits,
+    // Guest executions started.
+    pub executions: u64,
+    // Run directories named.
+    pub runs: u64,
+}
+
+// Snapshots, key and resolved host paths of one execution. Nothing has run.
+pub struct PreparedExecution {
+    pub request: MacroRequest,
+    pub invocation: Invocation,
+    pub identity: HostIdentity,
+    pub component: ChunkSeq[u8],
+    pub invocation_id: ChunkSeq[u8],
+    // Guest paths and snapshot trees, in guest path order.
+    pub guests: ChunkSeq[ChunkSeq[u8]],
+    pub trees: ChunkSeq[ChunkSeq[u8]],
+    // The canonical derivation encoding and its key.
+    pub derivation: ChunkSeq[u8],
+    pub key: ChunkSeq[u8],
+}
+
+// One raw execution: untrusted output and how it was obtained.
+pub struct RawExecution {
+    pub status: CacheStatus,
+    pub executed: bool,
+    // Whether this call created the record.
+    pub newly_recorded: bool,
+    pub key: ChunkSeq[u8],
+    // The Artifact blob of the raw record.
+    pub record_id: ChunkSeq[u8],
+    pub record: RawRecord,
+}
+
+// A verified cache entry.
+struct Found {
+    id: ChunkSeq[u8],
+    record: RawRecord,
+}
+
+// The result of looking up an execution: a verified entry, or whether a
+// corrupt one was passed over.
+struct Looked {
+    found: Option[Found],
+    repaired: bool,
+}
+
+fn canonical_path(in operation: Str, in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[RunnerError]] {
+    handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(io_failure(in operation, in path, e)),
+    }
+}
+
+pub fn overlap_failure(in input: Slice[u8], in area: Slice[u8]) -> RunnerError {
+    let mut e = failure(ErrorKind::ErrRequest);
+    e.reason = RequestReason::ReqLayoutOverlap;
+    e.field = copy_bytes(in input);
+    e.message = copy_bytes(in area);
+    e
+}
+
+fn overlaps(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    within(in a, in b) || within(in b, in a)
+}
+
+// Opens a runner over the store at `store` and the scratch area at
+// `scratch`, running components with the shim at `shim`.
+pub fn open_runner(in shim: Slice[u8], in store: Slice[u8], in scratch: Slice[u8]) -> MacroRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let root = open_store(in store);
+    handle Fail[IoError] in {
+        create_dir_all_path(in scratch);
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(io_failure(in "create scratch", in scratch, e)),
+    }
+    let area = canonical_path(in "canonicalize scratch", in scratch);
+    if overlaps(in area.as_slice(), in root.as_slice()) {
+        Fail::raise(overlap_failure(in area.as_slice(), in root.as_slice()));
+    }
+    let described = shim_identity(in shim);
+    let identity = measure_identity(in described);
+    let shim_digest = executable_digest(in described.executable.as_slice());
+    MacroRunner {
+        store: root,
+        scratch: area,
+        identity,
+        shim_executable: copy_bytes(in described.executable.as_slice()),
+        shim_digest,
+        caps: default_runner_limits(),
+        executions: 0,
+        runs: 0,
+    }
+}
+
+pub fn step_of(kind: RunKind) -> StepKind {
+    match kind {
+        RunKind::RunProc => StepKind::StepProcMacro,
+        RunKind::RunDerive => StepKind::StepDeriveMacro,
+    }
+}
+
+fn invocation_of(in request: MacroRequest, sink tokens: ChunkSeq[Token]) -> Invocation {
+    Invocation {
+        protocol_version: PROTOCOL_VERSION,
+        step: step_of(request.kind),
+        entry: copy_bytes(in request.entry.as_slice()),
+        args: copy_strings(in request.args),
+        tokens,
+    }
+}
+
+fn input_failure(in guest: Slice[u8], in reason: Slice[u8]) -> RunnerError {
+    let mut e = failure_with(ErrorKind::ErrSnapshot, in reason);
+    e.field = copy_bytes(in guest);
+    e
+}
+
+// The canonical host directory of one input, within the grants and apart
+// from the store and the scratch area.
+fn resolve_input(
+    in runner: MacroRunner,
+    in input: InputMount,
+    in grants: ChunkSeq[MountGrants],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+    let host = handle Fail[IoError] in {
+        canonicalize_path(in input.host_path.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let detail = error_text(e);
+            Fail::raise(input_failure(in input.guest_path.as_slice(), in detail.as_slice()))
+        },
+    };
+    if !self::request::chain_permits(
+        in grants,
+        in input.guest_path.as_slice(),
+        in host.as_slice(),
+    ) {
+        Fail::raise(
+            mount_failure(
+                in input.guest_path.as_slice(),
+                in "input directory is outside the expansion chain's grants",
+            ),
+        );
+    }
+    if overlaps(in host.as_slice(), in runner.store.as_slice()) {
+        Fail::raise(overlap_failure(in host.as_slice(), in runner.store.as_slice()));
+    }
+    if overlaps(in host.as_slice(), in runner.scratch.as_slice()) {
+        Fail::raise(overlap_failure(in host.as_slice(), in runner.scratch.as_slice()));
+    }
+    host
+}
+
+fn snapshot(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    handle Fail[RunnerError] in {
+        ingest_dir(in store, DOMAIN_SOURCE, in host)
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(input_failure(in guest, in e.message.as_slice())),
+    }
+}
+
+// Ingests `host` twice; the passes must agree, or the input was changing
+// while it was read and no snapshot is labeled immutable.
+fn snapshot_stable(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let first = snapshot(in store, in host, in guest);
+    let second = snapshot(in store, in host, in guest);
+    if !equal(in first.as_slice(), in second.as_slice()) {
+        Fail::raise(input_failure(
+            in guest,
+            in "input changed while it was snapshotted".as_bytes(),
+        ));
+    }
+    first
+}
+
+fn transport_failure(in invocation: Invocation, in request: MacroRequest) eff [Fail[RunnerError]] {
+    match check_invocation(request.limits.transport, in invocation) {
+        Option::Some(violation) => {
+            let mut e = failure(ErrorKind::ErrSandbox);
+            e.sandbox = SandboxCode::SbTransport;
+            e.field = text(in "input");
+            e.violation = Option::Some(violation);
+            Fail::raise(sink e);
+        },
+        Option::None => {},
+    }
+}
+
+// Validates the request, snapshots the component, the canonical invocation
+// and every input, and computes the execution key. Every input must be within
+// the grants of every level of `grants`.
+pub fn prepare_with_grants(
+    in runner: MacroRunner,
+    in request: MacroRequest,
+    sink tokens: ChunkSeq[Token],
+    in grants: ChunkSeq[MountGrants],
+) -> PreparedExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    validate_request(runner.caps, in request);
+    let invocation = invocation_of(in request, sink tokens);
+    transport_failure(in invocation, in request);
+    let mut hosts: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..request.inputs.len() {
+        match request.inputs.try_get(i) {
+            Option::Some(input) => hosts.push(sink resolve_input(in runner, in input, in grants)),
+            Option::None => {},
+        }
+    }
+    let store = copy_bytes(in runner.store.as_slice());
+    let component = put_blob(in store.as_slice(), DOMAIN_ARTIFACT, in request.component.as_slice());
+    let encoded = canonical_invocation(in invocation);
+    let invocation_id = put_blob(in store.as_slice(), DOMAIN_SOURCE, in encoded.as_slice());
+    let mut guests: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut trees: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..request.inputs.len() {
+        match request.inputs.try_get(i) {
+            Option::Some(input) => {
+                let host = match hosts.try_get(i) {
+                    Option::Some(h) => copy_bytes(in h.as_slice()),
+                    Option::None => ChunkSeq::new[u8](),
+                };
+                let tree = snapshot_stable(
+                    in store.as_slice(),
+                    in host.as_slice(),
+                    in input.guest_path.as_slice(),
+                );
+                guests.push(sink copy_bytes(in input.guest_path.as_slice()));
+                trees.push(sink tree);
+            },
+            Option::None => {},
+        }
+    }
+    // Preopen order is observable, so mounts are exposed in the key's order.
+    let order = sorted_order(in guests);
+    let sorted_guests = pick(in guests.as_slice(), in order.as_slice());
+    let sorted_trees = pick(in trees.as_slice(), in order.as_slice());
+    let derivation = execution_derivation(
+        in request,
+        in runner.identity,
+        in component.as_slice(),
+        in invocation_id.as_slice(),
+        in sorted_guests,
+        in sorted_trees,
+    );
+    let inputs = encode_derivation(in derivation);
+    let key = derivation_key(in inputs.as_slice());
+    PreparedExecution {
+        request: copy_request(in request),
+        invocation,
+        identity: copy_identity(in runner.identity),
+        component,
+        invocation_id,
+        guests: sorted_guests,
+        trees: sorted_trees,
+        derivation: inputs,
+        key,
+    }
+}
+
+// Raw runs use mounts supplied directly by their trusted host.
+pub fn prepare(
+    in runner: MacroRunner,
+    in request: MacroRequest,
+    sink tokens: ChunkSeq[Token],
+) -> PreparedExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let grants = ChunkSeq::new[MountGrants]();
+    prepare_with_grants(in runner, in request, sink tokens, in grants)
+}
+
+fn pick(in list: Slice[ChunkSeq[u8]], in order: Slice[u64]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..order.len() {
+        match list.try_get(order.try_get(i).unwrap_or(0)) {
+            Option::Some(s) => r#out.push(sink copy_bytes(in s.as_slice())),
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+fn record_limits(in request: MacroRequest, caps: RunnerLimits) -> RecordLimits {
+    RecordLimits {
+        transport: request.limits.transport,
+        max_stdio_bytes: request.limits.max_stdio_bytes,
+        max_record_bytes: caps.max_record_bytes,
+    }
+}
+
+fn corrupt(in prefix: Str, in id: Slice[u8], in detail: Slice[u8]) -> RunnerError {
+    let mut message = text(in prefix);
+    if id.len() > 0 {
+        message.extend(in " ".as_bytes());
+        let name = id_text(in id);
+        message.extend(in name.as_slice());
+    }
+    message.extend(in ": ".as_bytes());
+    message.extend(in detail);
+    failure_with(ErrorKind::ErrCorruptCache, in message.as_slice())
+}
+
+// `None` on a miss; the record for a fully verified entry; an
+// `ErrCorruptCache` failure for anything corrupt, dangling, stale or
+// inconsistent.
+fn lookup_verified(in runner: MacroRunner, in prepared: PreparedExecution) -> Option[Found]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    let store = copy_bytes(in runner.store.as_slice());
+    let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let id = handle Fail[RunnerError] in {
+        lookup(in store.as_slice(), in prepared.derivation.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(
+            corrupt(in "execution record", in none.as_slice(), in e.message.as_slice()),
+        ),
+    };
+    if id.is_empty() {
+        return Option::None;
+    }
+    if !is_artifact_blob(in id.as_slice(), DOMAIN_ARTIFACT) {
+        let name = id_text(in id.as_slice());
+        let mut message = text(in "record names ");
+        message.extend(in name.as_slice());
+        message.extend(in ", not an artifact blob".as_bytes());
+        Fail::raise(failure_with(ErrorKind::ErrCorruptCache, in message.as_slice()));
+    }
+    // Rehashed while streaming, so an oversized object is refused unread.
+    let size = handle Fail[RunnerError] in {
+        verify(in store.as_slice(), in id.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(
+            corrupt(in "raw output", in id.as_slice(), in e.message.as_slice()),
+        ),
+    };
+    if size > runner.caps.max_record_bytes {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_number(inout detail, size);
+        detail.extend(in " bytes exceeds ".as_bytes());
+        push_number(inout detail, runner.caps.max_record_bytes);
+        Fail::raise(corrupt(in "raw output", in id.as_slice(), in detail.as_slice()));
+    }
+    let bytes = handle Fail[RunnerError] in {
+        read_blob(in store.as_slice(), in id.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(
+            corrupt(in "raw output", in id.as_slice(), in e.message.as_slice()),
+        ),
+    };
+    let limits = record_limits(in prepared.request, runner.caps);
+    let record = handle Fail[RecordError] in {
+        decode_record(in bytes.as_slice(), limits)
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(
+            corrupt(in "raw output", in id.as_slice(), in record_error_name(e.kind).as_bytes()),
+        ),
+    };
+    if !equal(in record.key.as_slice(), in prepared.key.as_slice()) {
+        Fail::raise(
+            corrupt(
+                in "raw output",
+                in id.as_slice(),
+                in "belongs to another execution".as_bytes(),
+            ),
+        );
+    }
+    if !admits_metering(prepared.request.limits, record.fuel_consumed, record.peak_memory_bytes) {
+        Fail::raise(
+            failure_with(
+                ErrorKind::ErrCorruptCache,
+                in "raw record metering exceeds the request".as_bytes(),
+            ),
+        );
+    }
+    Option::Some(Found { id, record })
+}
+
+// A fresh run directory under the scratch area.
+fn run_directory(inout runner.{runs, scratch}: MacroRunner) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    for _ in 0..SCRATCH_DIR_ATTEMPTS {
+        let mut name = text(in RUN_PREFIX);
+        push_number(inout name, widen_u64(process_id()));
+        name.extend(in "-".as_bytes());
+        push_number(inout name, runner.runs);
+        runner.runs +%= 1;
+        name.extend(in "-".as_bytes());
+        push_number(inout name, monotonic_nanos().unwrap_or(0));
+        let path = child(in runner.scratch.as_slice(), in name.as_slice());
+        if create_fresh(in path.as_slice()) {
+            return path;
+        }
+    }
+    Fail::raise(
+        failure_with(ErrorKind::ErrIo, in "no fresh run directory in the scratch area".as_bytes()),
+    )
+}
+
+pub fn has_error(in diagnostics: ChunkSeq[Diagnostic]) -> bool {
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => {
+                if match d.severity {
+                    Severity::SevError => true,
+                    _ => false,
+                }
+                {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn mutated(in guest: Slice[u8]) -> RunnerError {
+    let mut e = failure(ErrorKind::ErrInputMutated);
+    e.field = copy_bytes(in guest);
+    e
+}
+
+// The directory input `i` is materialized into.
+pub fn input_directory(in dir: Slice[u8], i: u64) -> ChunkSeq[u8] {
+    let mut name = text(in INPUT_DIR_PREFIX);
+    push_number(inout name, i);
+    child(in dir, in name.as_slice())
+}
+
+// Every materialized input still holds its snapshot.
+pub fn check_inputs(
+    in store: Slice[u8],
+    in guests: ChunkSeq[ChunkSeq[u8]],
+    in trees: ChunkSeq[ChunkSeq[u8]],
+    in dir: Slice[u8],
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    for i in 0..guests.len() {
+        match guests.try_get(i) {
+            Option::Some(guest) => {
+                let host = input_directory(in dir, i);
+                let after = handle Fail[RunnerError] in {
+                    ingest_dir(in store, DOMAIN_SOURCE, in host.as_slice())
+                } with {
+                    return v => v,
+                    raise(_, _) => Fail::raise(mutated(in guest.as_slice())),
+                };
+                let same = match trees.try_get(i) {
+                    Option::Some(tree) => equal(in after.as_slice(), in tree.as_slice()),
+                    Option::None => false,
+                };
+                if !same {
+                    Fail::raise(mutated(in guest.as_slice()));
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Runs the component in the fresh directory `dir` against fresh
+// materializations of the snapshots and a fresh, empty `/out`.
+fn run_in(
+    inout runner.{executions, shim_digest, shim_executable, store}: MacroRunner,
+    in prepared: PreparedExecution,
+    in dir: Slice[u8],
+) -> RawRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let store = copy_bytes(in runner.store.as_slice());
+    let output = child(in dir, in OUTPUT_DIR.as_bytes());
+    let _ = create_fresh(in output.as_slice());
+    let mut guests: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut hosts: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..prepared.guests.len() {
+        let dest = input_directory(in dir, i);
+        match prepared.trees.try_get(i) {
+            Option::Some(tree) =>
+                materialize(in store.as_slice(), in tree.as_slice(), in dest.as_slice(), in dir),
+            Option::None => {},
+        }
+        match prepared.guests.try_get(i) {
+            Option::Some(guest) => guests.push(sink copy_bytes(in guest.as_slice())),
+            Option::None => {},
+        }
+        hosts.push(sink dest);
+    }
+    let config = RunConfig {
+        r#out: output,
+        guests,
+        hosts,
+        limits: prepared.request.limits,
+        determinism: prepared.request.determinism,
+    };
+    runner.executions +%= 1;
+    let report = shim_run(
+        in runner.shim_executable.as_slice(),
+        in prepared.request.component.as_slice(),
+        in config,
+        in prepared.invocation,
+    );
+    // The key names the shim measured when the runner opened.
+    let now = executable_digest(in runner.shim_executable.as_slice());
+    if !equal(in now.as_slice(), in runner.shim_digest.as_slice()) {
+        Fail::raise(failure(ErrorKind::ErrIdentityMismatch));
+    }
+    let RunReport {
+        fuel,
+        peak_memory,
+        ok,
+        outcome,
+        stdout: standard,
+        stderr: errors,
+        outputs,
+    } = report;
+    if !ok || has_error(in outcome.diagnostics) {
+        let mut e = failure(ErrorKind::ErrGuestFailed);
+        e.diagnostics = outcome.diagnostics;
+        Fail::raise(sink e);
+    }
+    if outputs.len() > 0 {
+        let mut e = failure(ErrorKind::ErrOutputFiles);
+        e.names = outputs;
+        Fail::raise(sink e);
+    }
+    check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
+    RawRecord {
+        key: copy_bytes(in prepared.key.as_slice()),
+        fuel_consumed: fuel,
+        peak_memory_bytes: peak_memory,
+        outcome,
+        stdout: standard,
+        stderr: errors,
+    }
+}
+
+fn run(inout runner: MacroRunner, in prepared: PreparedExecution) -> RawRecord
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let dir = run_directory(inout runner);
+    let record = handle Fail[RunnerError] in {
+        run_in(inout runner, in prepared, in dir.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            remove_run(in dir.as_slice());
+            Fail::raise(sink e)
+        },
+    };
+    remove_run(in dir.as_slice());
+    record
+}
+
+// The record's bytes, which a later hit must accept.
+fn publishable(in record: RawRecord, in request: MacroRequest, caps: RunnerLimits) -> ChunkSeq[u8]
+    eff [Fail[RunnerError]] {
+    let len = encoded_len(in record);
+    if len > caps.max_record_bytes {
+        let mut e = failure(ErrorKind::ErrRecordTooLarge);
+        e.value = len;
+        e.cap = caps.max_record_bytes;
+        Fail::raise(sink e);
+    }
+    let bytes = encode_record(in record);
+    let limits = record_limits(in request, caps);
+    handle Fail[RecordError] in {
+        let _ = decode_record(in bytes.as_slice(), limits);
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let mut message = text(in "raw record does not round-trip: ");
+            message.extend(in record_error_name(e.kind).as_bytes());
+            let mut failed = failure_with(ErrorKind::ErrSandbox, in message.as_slice());
+            failed.sandbox = SandboxCode::SbHost;
+            Fail::raise(sink failed)
+        },
+    }
+    bytes
+}
+
+// The raw result for `prepared`, from a verified record or by executing it.
+// On any failure nothing is published.
+pub fn execute(
+    inout runner: MacroRunner,
+    in prepared: PreparedExecution,
+    options: ExecOptions,
+) -> RawExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let mine = self::identity::same_identity(in prepared.identity, in runner.identity);
+    if !mine {
+        Fail::raise(failure(ErrorKind::ErrIdentityMismatch));
+    }
+    // The executing runner's caps bound allocation, whichever runner (or
+    // earlier cap setting) prepared the request.
+    validate_request(runner.caps, in prepared.request);
+    let cached = match options.cache {
+        CachePolicy::CacheUncached => false,
+        _ => true,
+    };
+    if cached && !is_complete(in runner.identity) {
+        let mut e = failure(ErrorKind::ErrIncompleteIdentity);
+        e.names = missing(in runner.identity);
+        Fail::raise(sink e);
+    }
+    let looked = if cached {
+        handle Fail[RunnerError] in {
+            let found = lookup_verified(in runner, in prepared);
+            Looked { found, repaired: false }
+        } with {
+            return v => v,
+            raise(e, _k) => {
+                match options.on_corrupt {
+                    CorruptionPolicy::CorruptFail => Fail::raise(sink e),
+                    CorruptionPolicy::CorruptRerun =>
+                        Looked { found: Option::None, repaired: true },
+                }
+            },
+        }
+    } else {
+        Looked { found: Option::None, repaired: false }
+    };
+    let Looked { found: existing, repaired } = looked;
+    let reuse = match options.cache {
+        CachePolicy::CacheReadWrite => true,
+        _ => false,
+    };
+    let previous = match existing {
+        Option::Some(found) => {
+            if reuse {
+                let Found { id, record } = found;
+                return RawExecution {
+                    status: CacheStatus::StatusHit,
+                    executed: false,
+                    newly_recorded: false,
+                    key: copy_bytes(in prepared.key.as_slice()),
+                    record_id: id,
+                    record,
+                };
+            }
+            copy_bytes(in found.id.as_slice())
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let record = run(inout runner, in prepared);
+    let bytes = publishable(in record, in prepared.request, runner.caps);
+    let record_id = blob_id(DOMAIN_ARTIFACT, in bytes.as_slice());
+    let mut newly_recorded = false;
+    if cached {
+        if previous.len() > 0 && !equal(in previous.as_slice(), in record_id.as_slice()) {
+            let mut message = text(in "recorded ");
+            let old = id_text(in previous.as_slice());
+            message.extend(in old.as_slice());
+            message.extend(in ", executed ".as_bytes());
+            let new = id_text(in record_id.as_slice());
+            message.extend(in new.as_slice());
+            Fail::raise(failure_with(ErrorKind::ErrDivergent, in message.as_slice()));
+        }
+        let store = copy_bytes(in runner.store.as_slice());
+        let _ = put_blob(in store.as_slice(), DOMAIN_ARTIFACT, in bytes.as_slice());
+        newly_recorded = publish(
+            in store.as_slice(),
+            in prepared.derivation.as_slice(),
+            in record_id.as_slice(),
+        );
+    }
+    let status = match options.cache {
+        CachePolicy::CacheUncached => CacheStatus::StatusUncached,
+        CachePolicy::CacheVerify => if repaired {
+            CacheStatus::StatusRepaired
+        } else {
+            CacheStatus::StatusVerified
+        },
+        CachePolicy::CacheReadWrite => if repaired {
+            CacheStatus::StatusRepaired
+        } else {
+            CacheStatus::StatusMiss
+        },
+    };
+    RawExecution {
+        status,
+        executed: true,
+        newly_recorded,
+        key: copy_bytes(in prepared.key.as_slice()),
+        record_id,
+        record,
+    }
+}

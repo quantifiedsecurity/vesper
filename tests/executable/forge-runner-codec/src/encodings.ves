@@ -1,0 +1,519 @@
+// Invocation encodings and execution keys against the recorded bytes.
+use @vesper-std/fs::{IoError, create_dir_all_path, process_id, read_path, write_path};
+use @vesper-std/env::var_bytes;
+use @vesper-std/process::monotonic_nanos;
+use @vesper/forge-runner::bytes::{append, copy_bytes, push_decimal, text};
+use @vesper/forge-runner::cas::open_store;
+use @vesper/forge-runner::error::{RunnerError, error_message};
+use @vesper/forge-runner::identity::{HostIdentity, copy_identity};
+use @vesper/forge-runner::key::canonical_invocation;
+use @vesper/forge-runner::quote_key::canonical_quote_invocation;
+use @vesper/forge-runner::quote_record::QuoteRecordError;
+use @vesper/forge-runner::quote_runner::{QuoteRunner, prepare_quote};
+use @vesper/forge-runner::request::{
+    MacroRequest,
+    RunKind,
+    add_arg,
+    add_input,
+    copy_request,
+    default_runner_limits,
+    new_request,
+};
+use @vesper/forge-runner::runner::{MacroRunner, prepare};
+use @vesper/forge-runner::scratch::{child, remove_run};
+use @vesper/loom-transport::flat::{
+    DefId,
+    Delimiter,
+    Invocation,
+    PROTOCOL_VERSION,
+    Span,
+    StepKind,
+    Token,
+    TokenKind,
+};
+use @vesper/loom-transport::quote::{
+    Category,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    QuoteInvocation,
+    QuoteLimits,
+    default_quote_limits,
+};
+use self::check::{Tally, same};
+use self::lines::{field, field_number, is_word, line_end, push_hex, rest, unhex};
+use self::records::quote_failure_name;
+
+const MACRO_FIXTURE: Str = "crates/vesper-forge-runner/fixtures/bin/macro.component.wasm";
+const QUOTATION_FIXTURE: Str = "crates/vesper-loom-sandbox/fixtures/quotation/bin/quotation.component.wasm";
+const WORLD_PREFIX: Str = "/vesper-forge-codec-";
+const SMALLER_WORK: u64 = 15728640;
+// Control characters, quotes, backslashes and text beyond ASCII.
+const ODD_TEXT: Str = "\u{0}\u{1}\u{8}\t\n\u{b}\u{c}\r\u{1f} \"\\/\u{7f}é😀\u{2028}";
+
+fn token(
+    kind: TokenKind,
+    in body: Str,
+    start: u32,
+    in scopes: ChunkSeq[u32],
+    claim: Option[DefId],
+) -> Token {
+    let bytes = body.as_bytes();
+    Token {
+        kind,
+        text: copy_bytes(in bytes),
+        span: Span { file: 2, start, end: start +% wrapping_u32(bytes.len()) },
+        scopes: copy_scopes(in scopes),
+        pre_resolved: claim,
+    }
+}
+
+fn copy_scopes(in scopes: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..scopes.len() {
+        r#out.push(scopes.try_get(i).unwrap_or(0));
+    }
+    r#out
+}
+
+fn no_scopes() -> ChunkSeq[u32] {
+    ChunkSeq::new[u32]()
+}
+
+// Every token kind; the first carries the odd text the encodings escape.
+fn all_tokens() -> ChunkSeq[Token] {
+    let mut three: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    three.push(1);
+    three.push(2);
+    three.push(3);
+    let mut four: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    four.push(4);
+    let mut r#out: ChunkSeq[Token] = ChunkSeq::new[Token]();
+    let claim = Option::Some(DefId { package: 7, item: 9 });
+    let mut first = token(TokenKind::TokIdent, in ODD_TEXT, 0, in three, claim);
+    first.span.end = 7;
+    r#out.push(sink first);
+    let none: Option[DefId] = Option::None;
+    r#out.push(sink token(TokenKind::TokOpen(Delimiter::DParen), in "(", 7, in no_scopes(), none));
+    r#out.push(sink token(TokenKind::TokOpen(Delimiter::DBracket), in "[", 8, in four, none));
+    r#out.push(sink token(TokenKind::TokOpen(Delimiter::DBrace), in "{", 9, in no_scopes(), none));
+    r#out.push(sink token(TokenKind::TokInt, in "42", 10, in no_scopes(), none));
+    r#out.push(sink token(TokenKind::TokPunct, in ",", 12, in no_scopes(), none));
+    r#out.push(sink token(TokenKind::TokString, in "\"s\"", 13, in no_scopes(), none));
+    r#out.push(
+        sink token(TokenKind::TokClose(Delimiter::DBrace), in "}", 16, in no_scopes(), none)
+    );
+    r#out.push(
+        sink token(TokenKind::TokClose(Delimiter::DBracket), in "]", 17, in no_scopes(), none)
+    );
+    r#out.push(
+        sink token(TokenKind::TokClose(Delimiter::DParen), in ")", 18, in no_scopes(), none)
+    );
+    r#out
+}
+
+fn flat_invocation(index: u64) -> Invocation {
+    let mut args: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    if index == 0 {
+        Invocation {
+            protocol_version: PROTOCOL_VERSION,
+            step: StepKind::StepProcMacro,
+            entry: text(in "identity"),
+            args,
+            tokens: ChunkSeq::new[Token](),
+        }
+    } else {
+        args.push(sink text(in ODD_TEXT));
+        args.push(sink ChunkSeq::new[u8]());
+        Invocation {
+            protocol_version: PROTOCOL_VERSION,
+            step: StepKind::StepDeriveMacro,
+            entry: text(in ODD_TEXT),
+            args,
+            tokens: all_tokens(),
+        }
+    }
+}
+
+fn input_token(kind: TokenKind, in body: Str, span: Option[Span]) -> InputToken {
+    InputToken { kind, text: text(in body), reported_span: span }
+}
+
+fn slot(sink tokens: ChunkSeq[InputToken]) -> InputSlot {
+    InputSlot { category: Category::CatExpr, tokens }
+}
+
+fn one_token(kind: TokenKind, in body: Str) -> ChunkSeq[InputToken] {
+    let mut r#out: ChunkSeq[InputToken] = ChunkSeq::new[InputToken]();
+    r#out.push(sink input_token(kind, in body, Option::None));
+    r#out
+}
+
+fn base_quote() -> QuoteInvocation {
+    let mut slots: ChunkSeq[InputSlot] = ChunkSeq::new[InputSlot]();
+    slots.push(sink slot(one_token(TokenKind::TokIdent, in "x")));
+    QuoteInvocation {
+        protocol_version: 1,
+        kind: MacroKind::QuoteProc,
+        entry: text(in "identity"),
+        args: ChunkSeq::new[ChunkSeq[u8]](),
+        slots,
+    }
+}
+
+// The recorded quotation invocation `index` and its budgets.
+fn quote_invocation(index: u64) -> QuoteInvocation {
+    let mut inv = base_quote();
+    if index == 1 {
+        inv.kind = MacroKind::QuoteDerive;
+        inv.args.push(sink text(in "a"));
+        inv.args.push(sink ChunkSeq::new[u8]());
+        inv.args.push(sink text(in "é😀"));
+        let mut braces: ChunkSeq[InputToken] = ChunkSeq::new[InputToken]();
+        braces.push(
+            sink input_token(
+                TokenKind::TokOpen(Delimiter::DBrace),
+                in "{",
+                Option::Some(Span { file: 3, start: 4, end: 5 }),
+            ),
+        );
+        braces.push(sink input_token(TokenKind::TokString, in "\"\"", Option::None));
+        braces.push(sink input_token(TokenKind::TokClose(Delimiter::DBrace), in "}", Option::None));
+        inv.slots.push(sink slot(sink braces));
+    } else if index == 2 {
+        inv.slots.push(sink slot(one_token(TokenKind::TokIdent, in "x")));
+    } else if index == 3 {
+        inv.args.push(sink text(in "x"));
+    } else if index == 4 {
+        inv.slots = ChunkSeq::new[InputSlot]();
+    } else if index == 5 {
+        inv.protocol_version = 2;
+    } else if index == 6 {
+        inv.entry = ChunkSeq::new[u8]();
+    } else if index == 7 {
+        let mut slots: ChunkSeq[InputSlot] = ChunkSeq::new[InputSlot]();
+        slots.push(sink slot(one_token(TokenKind::TokIdent, in "")));
+        inv.slots = slots;
+    } else if index == 8 {
+        let mut slots: ChunkSeq[InputSlot] = ChunkSeq::new[InputSlot]();
+        slots.push(sink slot(one_token(TokenKind::TokOpen(Delimiter::DParen), in "(")));
+        inv.slots = slots;
+    }
+    inv
+}
+
+fn quote_budgets(index: u64) -> QuoteLimits {
+    let mut limits = default_quote_limits();
+    if index == 9 {
+        limits.max_invocation_bytes = 1;
+    } else if index == 10 {
+        limits.max_work = 1;
+    }
+    limits
+}
+
+fn hexed(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_hex(inout r#out, in bytes);
+    r#out
+}
+
+fn quote_encoding(index: u64) -> ChunkSeq[u8] {
+    handle Fail[QuoteRecordError] in {
+        let inv = quote_invocation(index);
+        let bytes = canonical_quote_invocation(in inv, quote_budgets(index));
+        hexed(in bytes.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let mut r#out = text(in "e ");
+            let name = quote_failure_name(e);
+            r#out.extend(in name.as_slice());
+            r#out
+        },
+    }
+}
+
+fn flat_encoding(index: u64) -> ChunkSeq[u8] {
+    handle Fail[RunnerError] in {
+        let bytes = canonical_invocation(in flat_invocation(index));
+        hexed(in bytes.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let detail = error_message(in e);
+            copy_bytes(in detail.as_slice())
+        },
+    }
+}
+
+// A store, a scratch area and the inputs the recorded keys were made with.
+struct Workspace {
+    base: ChunkSeq[u8],
+    repository: ChunkSeq[u8],
+}
+
+fn environment(in name: Str, in fallback: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => value,
+        Option::None => text(in fallback),
+    }
+}
+
+fn new_workspace() -> Workspace eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let mut base = environment(in "TMPDIR", in "/tmp");
+    append(inout base, in WORLD_PREFIX);
+    push_decimal(inout base, widen_u64(process_id()));
+    append(inout base, in "-");
+    push_decimal(inout base, monotonic_nanos().unwrap_or(0));
+    create_dir_all_path(in base.as_slice());
+    Workspace { base, repository: environment(in "VESPER_REPO", in ".") }
+}
+
+fn directory(in space: Workspace, in name: Str) -> ChunkSeq[u8] {
+    child(in space.base.as_slice(), in name.as_bytes())
+}
+
+fn input(in space: Workspace, in name: Str, in file: Str, in contents: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let dir = directory(in space, in name);
+    create_dir_all_path(in dir.as_slice());
+    let target = child(in dir.as_slice(), in file.as_bytes());
+    write_path(in target.as_slice(), in contents.as_bytes());
+    dir
+}
+
+fn component(in space: Workspace, in fixture: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let file = child(in space.repository.as_slice(), in fixture.as_bytes());
+    read_path(in file.as_slice())
+}
+
+fn runner(in space: Workspace, in name: Str, sink identity: HostIdentity) -> MacroRunner
+    eff [Ffi[StdFs], Ffi[CasSys], Fail[RunnerError]] {
+    let store = directory(in space, in name);
+    let root = open_store(in store.as_slice());
+    let scratch = directory(in space, in "scratch");
+    MacroRunner {
+        store: root,
+        scratch,
+        identity,
+        shim_executable: ChunkSeq::new[u8](),
+        shim_digest: ChunkSeq::new[u8](),
+        caps: default_runner_limits(),
+        executions: 0,
+        runs: 0,
+    }
+}
+
+// The synthetic identity of the recorded flat keys.
+fn flat_identity() -> HostIdentity {
+    HostIdentity {
+        runner_version: text(in "0.1.0"),
+        executable: text(in "executable-digest"),
+        executable_source: text(in "/proc/self/exe"),
+        mapped_objects: text(in "mapped-digest"),
+        mapped_objects_required: true,
+        rustc: text(in "rustc 1.0 \"quoted\""),
+        host_target: text(in "x86_64-unknown-linux-gnu"),
+        cpu_features: text(in "avx2,sse4.2"),
+        wit_package: text(in "vesper:sandbox@0.1.0"),
+        wit_digest: text(in "wit-digest"),
+        protocol_version: 1,
+        record_schema: 1,
+        quote_wit_package: ChunkSeq::new[u8](),
+        quote_wit_digest: ChunkSeq::new[u8](),
+        quote_protocol_version: 1,
+    }
+}
+
+fn flat_request(in space: Workspace, index: u64, in component: Slice[u8]) -> MacroRequest
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let tpl = input(in space, in "tpl", in "t.vsp", in "hash_into(1)");
+    let mut base = new_request(in component, RunKind::RunProc, in "template");
+    add_arg(inout base, in "/in/tpl/t.vsp");
+    add_input(inout base, in tpl.as_slice(), in "/in/tpl");
+    if index == 1 {
+        let mut derive = new_request(in component, RunKind::RunDerive, in "other");
+        add_arg(inout derive, in "a b");
+        add_arg(inout derive, in "é");
+        derive.determinism.random_seed = 3;
+        derive.determinism.wall_clock_ns = 4;
+        derive.determinism.monotonic_ns = 5;
+        derive
+    } else if index == 2 {
+        let mut tight = copy_request(in base);
+        tight.limits.fuel = tight.limits.fuel -% 1;
+        tight.limits.max_memory_bytes = tight.limits.max_memory_bytes -% 1;
+        tight.limits.max_table_elements = tight.limits.max_table_elements -% 1;
+        tight.limits.max_instances = tight.limits.max_instances -% 1;
+        tight.limits.max_memories = tight.limits.max_memories -% 1;
+        tight.limits.max_tables = tight.limits.max_tables -% 1;
+        tight.limits.max_stdio_bytes = tight.limits.max_stdio_bytes -% 1;
+        tight.limits.max_output_bytes = tight.limits.max_output_bytes +% 1;
+        tight.limits.max_output_entries = tight.limits.max_output_entries +% 1;
+        tight.limits.wall_clock_backstop_ns = tight.limits.wall_clock_backstop_ns -% 1;
+        tight.limits.transport.max_tokens = tight.limits.transport.max_tokens -% 1;
+        tight.limits.transport.max_text_bytes = tight.limits.transport.max_text_bytes -% 1;
+        tight.limits.transport.max_scopes_per_token = tight.limits.transport.max_scopes_per_token
+            -% 1;
+        tight.limits.transport.max_total_scopes = tight.limits.transport.max_total_scopes -% 1;
+        tight.limits.transport.max_diagnostics = tight.limits.transport.max_diagnostics -% 1;
+        tight
+    } else if index == 3 {
+        let a = input(in space, in "a", in "a.txt", in "a");
+        let b = input(in space, in "b", in "b.txt", in "b");
+        let mut mounts = new_request(in component, RunKind::RunProc, in "template");
+        add_input(inout mounts, in b.as_slice(), in "/in/b");
+        add_input(inout mounts, in a.as_slice(), in "/in/a");
+        mounts
+    } else {
+        base
+    }
+}
+
+fn flat_key(in space: Workspace, index: u64, in component: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[IoError]] {
+    handle Fail[RunnerError] in {
+        let store = runner(in space, in "store", flat_identity());
+        let req = flat_request(in space, index, in component);
+        let tokens = if index == 1 {
+            all_tokens()
+        } else {
+            ChunkSeq::new[Token]()
+        };
+        let prepared = prepare(in store, in req, sink tokens);
+        hexed(in prepared.key.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let detail = error_message(in e);
+            copy_bytes(in detail.as_slice())
+        },
+    }
+}
+
+// The request and budgets of the recorded quotation key `index`.
+struct Keyed {
+    req: MacroRequest,
+    limits: QuoteLimits,
+}
+
+fn keyed(in space: Workspace, index: u64, in component: Slice[u8]) -> Keyed
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut req = new_request(in component, RunKind::RunProc, in "identity");
+    let mut limits = default_quote_limits();
+    if index == 1 {
+        limits.max_work = SMALLER_WORK;
+    } else if index == 2 {
+        req.determinism.random_seed = 7;
+    } else if index == 3 {
+        req.limits.fuel = req.limits.fuel -% 1;
+    } else if index == 4 {
+        let value = input(in space, in "value", in "value.txt", in "1");
+        req = new_request(in component, RunKind::RunProc, in "read-input");
+        add_arg(inout req, in "/in/value.txt");
+        add_input(inout req, in value.as_slice(), in "/in");
+    }
+    Keyed { req, limits }
+}
+
+fn quoted_for(in req: MacroRequest) -> QuoteInvocation {
+    let mut inv = base_quote();
+    inv.entry = copy_bytes(in req.entry.as_slice());
+    for i in 0..req.args.len() {
+        match req.args.try_get(i) {
+            Option::Some(a) => inv.args.push(sink copy_bytes(in a.as_slice())),
+            Option::None => {},
+        }
+    }
+    inv
+}
+
+fn quote_key(
+    in space: Workspace,
+    in identity: HostIdentity,
+    index: u64,
+    in component: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[IoError]] {
+    handle Fail[RunnerError] in {
+        let base = runner(in space, in "qstore", copy_identity(in identity));
+        let quoting = QuoteRunner { base, caps: default_quote_limits() };
+        let case = keyed(in space, index, in component);
+        let inv = quoted_for(in case.req);
+        let prepared = prepare_quote(in quoting, in case.req, in inv, case.limits);
+        hexed(in prepared.key.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let detail = error_message(in e);
+            copy_bytes(in detail.as_slice())
+        },
+    }
+}
+
+fn record_identity(inout identity: HostIdentity, in name: ChunkSeq[u8], sink value: ChunkSeq[u8]) {
+    if is_word(in name, in "runner_version") {
+        identity.runner_version = value;
+    } else if is_word(in name, in "executable") {
+        identity.executable = value;
+    } else if is_word(in name, in "executable_source") {
+        identity.executable_source = value;
+    } else if is_word(in name, in "mapped_objects") {
+        identity.mapped_objects = value;
+    } else if is_word(in name, in "rustc") {
+        identity.rustc = value;
+    } else if is_word(in name, in "host_target") {
+        identity.host_target = value;
+    } else if is_word(in name, in "cpu_features") {
+        identity.cpu_features = value;
+    } else if is_word(in name, in "wit_package") {
+        identity.wit_package = value;
+    } else if is_word(in name, in "wit_digest") {
+        identity.wit_digest = value;
+    } else if is_word(in name, in "quote_wit_digest") {
+        identity.quote_wit_digest = value;
+    }
+}
+
+pub fn encodings(inout tally: Tally, in golden: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let space = new_workspace();
+    let macro_bytes = component(in space, in MACRO_FIXTURE);
+    let quotation_bytes = component(in space, in QUOTATION_FIXTURE);
+    let mut identity = flat_identity();
+    let mut start: u64 = 0;
+    let mut number: u64 = 0;
+    while start < golden.len() {
+        let end = line_end(in golden, start);
+        let line = golden[start..end];
+        number +%= 1;
+        let op = field(in line, 0);
+        let index = field_number(in line, 1);
+        if is_word(in op, in "vfqi") {
+            let got = quote_encoding(index);
+            let expected = rest(in line, 2);
+            same(inout tally, in "encodings", number, in got.as_slice(), in expected.as_slice());
+        } else if is_word(in op, in "json") {
+            let got = flat_encoding(index);
+            let expected = field(in line, 2);
+            same(inout tally, in "encodings", number, in got.as_slice(), in expected.as_slice());
+        } else if is_word(in op, in "key") {
+            let got = flat_key(in space, index, in macro_bytes.as_slice());
+            let expected = field(in line, 2);
+            same(inout tally, in "encodings", number, in got.as_slice(), in expected.as_slice());
+        } else if is_word(in op, in "identity") {
+            let name = field(in line, 1);
+            let digits = field(in line, 2);
+            record_identity(inout identity, in name, unhex(in digits));
+        } else if is_word(in op, in "identity_numbers") {
+            identity.protocol_version = field_number(in line, 1);
+            identity.record_schema = field_number(in line, 2);
+        } else if is_word(in op, in "qkey") {
+            let got = quote_key(in space, in identity, index, in quotation_bytes.as_slice());
+            let expected = field(in line, 2);
+            same(inout tally, in "encodings", number, in got.as_slice(), in expected.as_slice());
+        }
+        start = end +% 1;
+    }
+    remove_run(in space.base.as_slice());
+}

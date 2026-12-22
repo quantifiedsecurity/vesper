@@ -1,0 +1,200 @@
+// What the object of a `.vasm` file defines: for each target, a symbol for
+// each routine, each exported label inside one and each `address`, with the
+// code of each and the fields of that code that name another symbol.
+
+use @vesper/asm::Fixup;
+
+pub copy struct Symbol {
+    // The name, a range of `Assembly.names`.
+    pub name_start: u64,
+    pub name_end: u64,
+    // The code, a range of `Assembly.code`.
+    pub code_start: u64,
+    pub code_end: u64,
+    pub target: u64,
+    // Whether the symbol leaves the linked program; otherwise it is hidden.
+    pub exported: bool,
+    pub align: u64,
+}
+
+pub copy struct Reference {
+    // The symbol whose code holds the field, and the field's offset in it.
+    pub symbol: u64,
+    pub offset: u64,
+    // An `@vesper/asm` FIXUP_* kind.
+    pub kind: u64,
+    // The name referred to, a range of `Assembly.names`.
+    pub name_start: u64,
+    pub name_end: u64,
+    // The routine's name in the source and its line, for a refusal.
+    pub source_start: u64,
+    pub source_end: u64,
+    pub line: u64,
+}
+
+// A function `extern NAME = self::path::to::function;` names. Both are ranges
+// of `Assembly.names`, the path without its `self::`.
+pub copy struct Import {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub path_start: u64,
+    pub path_end: u64,
+}
+
+pub struct Assembly {
+    pub imports: ChunkSeq[Import],
+    pub names: ChunkSeq[u8],
+    pub code: ChunkSeq[u8],
+    pub symbols: ChunkSeq[Symbol],
+    pub references: ChunkSeq[Reference],
+}
+
+pub fn new_assembly() -> Assembly {
+    Assembly {
+        imports: ChunkSeq::new[Import](),
+        names: ChunkSeq::new[u8](),
+        code: ChunkSeq::new[u8](),
+        symbols: ChunkSeq::new[Symbol](),
+        references: ChunkSeq::new[Reference](),
+    }
+}
+
+pub const NO_SYMBOL: u64 = 18446744073709551615;
+
+fn spells(in assembly: Assembly, start: u64, end: u64, in name: Slice[u8]) -> bool {
+    if (end -% start) != name.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if assembly.names.try_get(start +% i).unwrap_or(0) != name.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The symbol of `target` named `name`, or NO_SYMBOL.
+pub fn symbol_named(in assembly: Assembly, target: u64, in name: Slice[u8]) -> u64 {
+    for i in 0..assembly.symbols.len() {
+        match assembly.symbols.try_get(i) {
+            Option::Some(s) =>
+                if s.target == target && spells(in assembly, s.name_start, s.name_end, in name)
+            {
+                return i;
+            },
+            Option::None => {},
+        }
+    }
+    NO_SYMBOL
+}
+
+// The import named `name`, or NO_SYMBOL.
+pub fn import_named(in assembly: Assembly, in name: Slice[u8]) -> u64 {
+    for i in 0..assembly.imports.len() {
+        match assembly.imports.try_get(i) {
+            Option::Some(f) => if spells(in assembly, f.name_start, f.name_end, in name) {
+                return i;
+            },
+            Option::None => {},
+        }
+    }
+    NO_SYMBOL
+}
+
+pub fn add_import(
+    inout assembly.{imports, names}: Assembly,
+    in name: Slice[u8],
+    in path: Slice[u8],
+) {
+    let name_start = assembly.names.len();
+    assembly.names.extend(in name);
+    let path_start = assembly.names.len();
+    assembly.names.extend(in path);
+    assembly.imports.push(
+        Import { name_start, name_end: path_start, path_start, path_end: assembly.names.len() },
+    );
+}
+
+// Whether `reference` names a symbol of the target of the code it is in, or
+// an import.
+pub fn resolves(in assembly: Assembly, reference: Reference) -> bool {
+    let target = match assembly.symbols.try_get(reference.symbol) {
+        Option::Some(s) => s.target,
+        Option::None => return false,
+    };
+    let name = name_of(in assembly, reference.name_start, reference.name_end);
+    symbol_named(in assembly, target, in name.as_slice()) != NO_SYMBOL
+        || import_named(in assembly, in name.as_slice()) != NO_SYMBOL
+}
+
+// A copy of the name `start..end` of `assembly.names`.
+pub fn name_of(in assembly: Assembly, start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    for i in start..end {
+        name.push(assembly.names.try_get(i).unwrap_or(0));
+    }
+    name
+}
+
+// Define `name` as `code`; answers the symbol's index.
+pub fn add_symbol(
+    inout assembly.{code, names, symbols}: Assembly,
+    in name: Slice[u8],
+    target: u64,
+    exported: bool,
+    align: u64,
+    in code: Slice[u8],
+) -> u64 {
+    let name_start = assembly.names.len();
+    assembly.names.extend(in name);
+    let code_start = assembly.code.len();
+    assembly.code.extend(in code);
+    assembly.symbols.push(
+        Symbol {
+            name_start,
+            name_end: assembly.names.len(),
+            code_start,
+            code_end: assembly.code.len(),
+            target,
+            exported,
+            align,
+        },
+    );
+    assembly.symbols.len() -% 1
+}
+
+// Record the fixups of the bytes `from..to` of a routine, which are the code
+// of `symbol`. `text` is the assembly they were read from.
+pub fn add_references(
+    inout assembly.{names, references}: Assembly,
+    symbol: u64,
+    in fixups: Slice[Fixup],
+    from: u64,
+    to: u64,
+    in text: Slice[u8],
+    source_start: u64,
+    source_end: u64,
+    line: u64,
+) {
+    for i in 0..fixups.len() {
+        match fixups.try_get(i) {
+            Option::Some(f) => if f.offset >= from && f.offset < to {
+                let name_start = assembly.names.len();
+                assembly.names.extend(in text[f.symbol_start..f.symbol_end]);
+                assembly.references.push(
+                    Reference {
+                        symbol,
+                        offset: f.offset -% from,
+                        kind: f.kind,
+                        name_start,
+                        name_end: assembly.names.len(),
+                        source_start,
+                        source_end,
+                        line,
+                    },
+                );
+            },
+            Option::None => {},
+        }
+    }
+}

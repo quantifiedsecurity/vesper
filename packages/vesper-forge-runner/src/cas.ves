@@ -1,0 +1,148 @@
+// The runner's use of the loom CAS store: each call answers its payload or
+// raises an `ErrStore` failure with the store's message.
+use @vesper/cas-store::{
+    is_ok,
+    store_ingest_dir,
+    store_lookup_derivation,
+    store_materialize,
+    store_open,
+    store_publish_derivation,
+    store_put_blob,
+    store_read,
+    store_verify,
+};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/cas-store::report::{error_text_of, push_id};
+use @vesper/loom-cas-codec::id::context;
+use self::bytes::{byte_at, copy_bytes, cursor, take_u64};
+use self::error::{ErrorKind, RunnerError, failure_with};
+
+// Object id tags and width: domain, kind and a 32-byte digest.
+pub const OBJECT_ID_BYTES: u64 = 34;
+pub const KIND_BLOB: u8 = 1;
+// Writes are flushed to stable storage.
+const DURABLE: bool = true;
+// Materialized files are reflinked where possible, else copied, and every
+// clone is rehashed.
+const REFLINK_OR_COPY: u8 = 0;
+const VERIFY_REFLINKS: bool = true;
+// The store's error code of a record naming different output.
+const E_DERIVATION_CONFLICT: u8 = 12;
+
+fn payload(in reply: Slice[u8]) -> ChunkSeq[u8] {
+    copy_bytes(in reply[0..(reply.len() -% 1)])
+}
+
+fn checked(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+    if !is_ok(in reply) {
+        let message = error_text_of(in reply);
+        Fail::raise(failure_with(ErrorKind::ErrStore, in message.as_slice()));
+    }
+    payload(in reply)
+}
+
+// The first object id of a payload.
+fn first_id(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+    let body = checked(in reply);
+    if body.len() < OBJECT_ID_BYTES {
+        Fail::raise(
+            failure_with(ErrorKind::ErrStore, in "the store answered no object id".as_bytes()),
+        );
+    }
+    copy_bytes(in body[0..OBJECT_ID_BYTES])
+}
+
+// The id a blob of `domain` holding `bytes` has.
+pub fn blob_id(domain: u8, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(domain);
+    r#out.push(KIND_BLOB);
+    digest_bytes(blake3_derive_key(in context(domain, KIND_BLOB), in bytes), inout r#out);
+    r#out
+}
+
+// The text of an id, as the store writes it.
+pub fn id_text(in id: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout r#out, in id);
+    r#out
+}
+
+pub fn is_artifact_blob(in id: Slice[u8], artifact: u8) -> bool {
+    id.len() == OBJECT_ID_BYTES && byte_at(in id, 0) == artifact && byte_at(in id, 1) == KIND_BLOB
+}
+
+// Opens (creating if necessary) the store and answers its canonical root.
+pub fn open_store(in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Fail[RunnerError]] {
+    let reply = store_open(in root, DURABLE);
+    checked(in reply.as_slice())
+}
+
+pub fn put_blob(in root: Slice[u8], domain: u8, in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_put_blob(in root, DURABLE, domain, in bytes);
+    first_id(in reply.as_slice())
+}
+
+pub fn ingest_dir(in root: Slice[u8], domain: u8, in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_ingest_dir(in root, DURABLE, domain, in path);
+    first_id(in reply.as_slice())
+}
+
+pub fn materialize(in root: Slice[u8], in tree: Slice[u8], in dest: Slice[u8], in parent: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_materialize(
+        in root,
+        DURABLE,
+        in tree,
+        in dest,
+        in parent,
+        REFLINK_OR_COPY,
+        VERIFY_REFLINKS,
+    );
+    let _ = checked(in reply.as_slice());
+}
+
+// The output the record of the derivation `enc` names, or an empty id.
+pub fn lookup(in root: Slice[u8], in enc: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_lookup_derivation(in root, in enc);
+    let body = checked(in reply.as_slice());
+    if body.len() <= OBJECT_ID_BYTES || byte_at(in body.as_slice(), 0) == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    copy_bytes(in body[1..(1 +% OBJECT_ID_BYTES)])
+}
+
+// Records that the derivation `enc` produced `id`; answers whether the record
+// is new. A record naming other output is an `ErrDivergent` failure.
+pub fn publish(in root: Slice[u8], in enc: Slice[u8], in id: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_publish_derivation(in root, DURABLE, in enc, in id);
+    if !is_ok(in reply.as_slice())
+        && byte_at(in reply.as_slice(), reply.len() -% 1) == E_DERIVATION_CONFLICT
+    {
+        let message = error_text_of(in reply.as_slice());
+        Fail::raise(failure_with(ErrorKind::ErrDivergent, in message.as_slice()));
+    }
+    let body = checked(in reply.as_slice());
+    // The derivation key, then whether the record is new.
+    byte_at(in body.as_slice(), body.len() -% 1) != 0
+}
+
+// Rehashes an object and answers its size.
+pub fn verify(in root: Slice[u8], in id: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_verify(in root, in id);
+    let body = checked(in reply.as_slice());
+    let mut c = cursor(0);
+    take_u64(in body.as_slice(), inout c)
+}
+
+pub fn read_blob(in root: Slice[u8], in id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    let reply = store_read(in root, in id, KIND_BLOB);
+    checked(in reply.as_slice())
+}

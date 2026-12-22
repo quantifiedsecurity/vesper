@@ -161,6 +161,7 @@ const PRECOMPILED_EXTENSION: Str = ".cwasm";
 const GUEST_ROOT: Str = "/w";
 const GUEST_ROOT_PREFIX: Str = "/w/";
 const GUEST_OUT: Str = "/o";
+const GUEST_OUT_PREFIX: Str = "/o/";
 const GUEST_SEPARATOR: Str = "::";
 const EXE_ARGV0: Str = "exe-builder";
 const OBJECT_NAME: Str = "shipped.o";
@@ -202,7 +203,8 @@ const PHASE_APPLY: Str = "inline-apply";
 const CURSOR_SUFFIX: Str = ".instance-cursor";
 const INSTANCES_SUFFIX: Str = ".instances";
 
-// The link plan: `lib <name> <s|d>` and `obj /w/<path>` lines.
+// The link plan: `lib <name> <s|d>` lines and `obj <path>` lines, an object
+// of the tree (`/w/`) or one the builder wrote (`/o/`).
 const PLAN_LIBRARY: Str = "lib ";
 const PLAN_OBJECT: Str = "obj ";
 const PLAN_STATIC: u8 = 115;
@@ -1180,7 +1182,12 @@ struct Plan {
     object_ends: ChunkSeq[u64],
 }
 
-fn parse_plan(in text: Slice[u8], in root: Slice[u8], inout plan: Plan) -> bool eff [Ffi[StdFs]] {
+fn parse_plan(
+    in text: Slice[u8],
+    in root: Slice[u8],
+    in scratch: Slice[u8],
+    inout plan: Plan,
+) -> bool eff [Ffi[StdFs]] {
     let end = text.len();
     let mut start: u64 = 0;
     while start < end {
@@ -1220,14 +1227,23 @@ fn parse_plan(in text: Slice[u8], in root: Slice[u8], inout plan: Plan) -> bool 
             plan.statics.push(byte_at(in mode, 0) == PLAN_STATIC);
         } else if starts_with(in line, PLAN_OBJECT) {
             let path = line[prefix_len(in PLAN_OBJECT)..line.len()];
-            if !starts_with(in path, GUEST_ROOT_PREFIX) {
-                return fail_with("link plan object is not under /w: ", in path);
+            let written = starts_with(in path, GUEST_OUT_PREFIX);
+            if !written && !starts_with(in path, GUEST_ROOT_PREFIX) {
+                return fail_with("link plan object is not under /w or /o: ", in path);
             }
-            let relative = path[prefix_len(in GUEST_ROOT_PREFIX)..path.len()];
+            let relative = if written {
+                path[prefix_len(in GUEST_OUT_PREFIX)..path.len()]
+            } else {
+                path[prefix_len(in GUEST_ROOT_PREFIX)..path.len()]
+            };
             if !valid_plan_path(in relative) {
                 return fail_with("link plan object escapes the tree: ", in path);
             }
-            plan.objects.extend(in root);
+            if written {
+                plan.objects.extend(in scratch);
+            } else {
+                plan.objects.extend(in root);
+            }
             plan.objects.push(SLASH);
             plan.objects.extend(in relative);
             plan.object_ends.push(plan.objects.len());
@@ -1477,7 +1493,12 @@ fn run_exe(
         objects: ChunkSeq::new[u8](),
         object_ends: ChunkSeq::new[u64](),
     };
-    if !parse_plan(in plan_text.as_slice(), in job.root.as_slice(), inout plan) {
+    if !parse_plan(
+        in plan_text.as_slice(),
+        in job.root.as_slice(),
+        in job.scratch.as_slice(),
+        inout plan,
+    ) {
         return false;
     }
     let linked_directory = joined(in stage, LINKED_DIRECTORY);

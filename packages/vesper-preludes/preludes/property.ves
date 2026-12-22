@@ -1,0 +1,167 @@
+// The property test built-ins (manuscript §22.2): the `FuzzSource` choice tape,
+// the `Arbitrary` trait and its conformances for the built-in types. A module
+// that names them and declares none of them gets these items, with a derived
+// conformance per `@derive(Arbitrary)`.
+
+// A sequence draws another element while its choice out of this bound is not 0.
+const ARBITRARY_CONTINUE_BOUND: u64 = 7;
+// `Option` and `Result` draw `None` or `Err` when their choice out of this
+// bound is 0.
+const ARBITRARY_PRESENCE_BOUND: u64 = 3;
+// The greatest byte a drawn `String` holds.
+const ARBITRARY_ASCII_MAX: u64 = 127;
+
+// Each operation reads the next choice of a `ChoiceTape`. `draw_schedule` reads
+// a channel apart from the value draws, so that replaying or shrinking values
+// does not move a schedule choice. `assume_guard(false)` discards the case.
+linear effect FuzzSource {
+    fn draw_u64_bounded(max_inclusive: u64) -> u64;
+    fn draw_schedule(max_inclusive: u64) -> u64;
+    fn assume_guard(cond: bool) -> Unit;
+}
+
+trait Arbitrary {
+    fn arbitrary() -> Self eff [FuzzSource];
+}
+
+// `T`'s value: the type a caller names, or the one its context asks for.
+fn arbitrary_value[T: Arbitrary]() -> T eff [FuzzSource] {
+    T::arbitrary()
+}
+
+impl Arbitrary for u8 {
+    fn arbitrary() -> u8 eff [FuzzSource] {
+        wrapping_u8(FuzzSource::draw_u64_bounded(255))
+    }
+}
+
+impl Arbitrary for u16 {
+    fn arbitrary() -> u16 eff [FuzzSource] {
+        wrapping_u16(FuzzSource::draw_u64_bounded(65535))
+    }
+}
+
+impl Arbitrary for u32 {
+    fn arbitrary() -> u32 eff [FuzzSource] {
+        wrapping_u32(FuzzSource::draw_u64_bounded(4294967295))
+    }
+}
+
+impl Arbitrary for u64 {
+    fn arbitrary() -> u64 eff [FuzzSource] {
+        FuzzSource::draw_u64_bounded(18446744073709551615)
+    }
+}
+
+// A signed draw is a zigzag word: the low bit is the sign, so a smaller choice
+// is a value closer to zero.
+impl Arbitrary for i8 {
+    fn arbitrary() -> i8 eff [FuzzSource] {
+        let z = FuzzSource::draw_u64_bounded(255);
+        let half = wrapping_i8(wrapping_shr_u64(z, 1));
+        if (z & 1) == 0 { half } else { -1 -% half }
+    }
+}
+
+impl Arbitrary for i16 {
+    fn arbitrary() -> i16 eff [FuzzSource] {
+        let z = FuzzSource::draw_u64_bounded(65535);
+        let half = wrapping_i16(wrapping_shr_u64(z, 1));
+        if (z & 1) == 0 { half } else { -1 -% half }
+    }
+}
+
+impl Arbitrary for i32 {
+    fn arbitrary() -> i32 eff [FuzzSource] {
+        let z = FuzzSource::draw_u64_bounded(4294967295);
+        let half = wrapping_i32(wrapping_shr_u64(z, 1));
+        if (z & 1) == 0 { half } else { -1 -% half }
+    }
+}
+
+impl Arbitrary for i64 {
+    fn arbitrary() -> i64 eff [FuzzSource] {
+        let z = FuzzSource::draw_u64_bounded(18446744073709551615);
+        let half = wrapping_i64(wrapping_shr_u64(z, 1));
+        if (z & 1) == 0 { half } else { -1 -% half }
+    }
+}
+
+impl Arbitrary for bool {
+    fn arbitrary() -> bool eff [FuzzSource] {
+        FuzzSource::draw_u64_bounded(1) == 1
+    }
+}
+
+// ASCII text.
+impl Arbitrary for String {
+    fn arbitrary() -> String eff [FuzzSource] {
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        while FuzzSource::draw_u64_bounded(ARBITRARY_CONTINUE_BOUND) != 0 {
+            bytes.push(wrapping_u8(FuzzSource::draw_u64_bounded(ARBITRARY_ASCII_MAX)));
+        }
+        match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(text) => text,
+            Option::None => String::new(),
+        }
+    }
+}
+
+impl [T: Arbitrary] Arbitrary for Option[T] {
+    fn arbitrary() -> Option[T] eff [FuzzSource] {
+        if FuzzSource::draw_u64_bounded(ARBITRARY_PRESENCE_BOUND) == 0 {
+            Option::None
+        } else {
+            Option::Some(arbitrary_value[T]())
+        }
+    }
+}
+
+impl [T: Arbitrary, E: Arbitrary] Arbitrary for Result[T, E] {
+    fn arbitrary() -> Result[T, E] eff [FuzzSource] {
+        if FuzzSource::draw_u64_bounded(ARBITRARY_PRESENCE_BOUND) == 0 {
+            Result::Err(arbitrary_value[E]())
+        } else {
+            Result::Ok(arbitrary_value[T]())
+        }
+    }
+}
+
+impl [A: Arbitrary, B: Arbitrary] Arbitrary for (A, B) {
+    fn arbitrary() -> (A, B) eff [FuzzSource] {
+        let a = arbitrary_value[A]();
+        let b = arbitrary_value[B]();
+        (a, b)
+    }
+}
+
+impl [A: Arbitrary, B: Arbitrary, C: Arbitrary] Arbitrary for (A, B, C) {
+    fn arbitrary() -> (A, B, C) eff [FuzzSource] {
+        let a = arbitrary_value[A]();
+        let b = arbitrary_value[B]();
+        let c = arbitrary_value[C]();
+        (a, b, c)
+    }
+}
+
+impl [A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary] Arbitrary for (A, B, C, D) {
+    fn arbitrary() -> (A, B, C, D) eff [FuzzSource] {
+        let a = arbitrary_value[A]();
+        let b = arbitrary_value[B]();
+        let c = arbitrary_value[C]();
+        let d = arbitrary_value[D]();
+        (a, b, c, d)
+    }
+}
+
+// Elements follow one another, each after a choice to continue, so that a
+// shrunk tape drops whole elements.
+impl [T: Arbitrary] Arbitrary for ChunkSeq[T] {
+    fn arbitrary() -> ChunkSeq[T] eff [FuzzSource] {
+        let mut items: ChunkSeq[T] = ChunkSeq::new[T]();
+        while FuzzSource::draw_u64_bounded(ARBITRARY_CONTINUE_BOUND) != 0 {
+            items.push(arbitrary_value[T]());
+        }
+        items
+    }
+}

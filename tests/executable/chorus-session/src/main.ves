@@ -1,0 +1,1859 @@
+// The typed sessions of @vesper/chorus over its in-memory transport: a two
+// buyer exchange, refused bindings, misbehaving peers, given up sessions,
+// recursion, fan-out and local actions. A check that fails stops the program
+// with its number as the exit status; a step that fails where it must not
+// stops it with a trap.
+use @vesper/chorus::{C};
+use @vesper/chorus-sim::error::RunFault;
+use @vesper/chorus-sim::journal::{copy_journal, same_journal};
+use @vesper/chorus-sim::roles::{RoleStep, SimRoles, replay_roles, run_roles};
+use @vesper/chorus::choreography::parsed;
+use @vesper/chorus::session::{Auditor, auditor_counts, auditor_leak_at, auditor_new};
+use @vesper/chorus::simnet::{SimNetCore, simnet_core_new};
+use @vesper/chorus::typed::{
+    Act,
+    ActionName,
+    Bound,
+    Branch,
+    Broadcast,
+    Case,
+    Choice,
+    Choose,
+    ChorusError,
+    Closed,
+    Codec,
+    End,
+    ErrorKind,
+    Fault,
+    Gather,
+    Label,
+    MemoryNet,
+    Msg,
+    NetFail,
+    Nil,
+    NoArm,
+    NoRole,
+    Offer,
+    Offered,
+    Opened,
+    Outer,
+    Polled,
+    PolledChoice,
+    Rec,
+    Received,
+    Recv,
+    RoleName,
+    Roles,
+    Select,
+    Send,
+    Session,
+    Step,
+    Unit,
+    Var,
+    abandon,
+    abandon_choice,
+    abandon_fault,
+    bind,
+    chosen_label,
+    decode_text,
+    decode_u64,
+    decode_unit,
+    encode_text,
+    encode_u64,
+    error_text,
+    frame,
+    inject,
+    into_error,
+    memory_net,
+    raw_abandon,
+    raw_close,
+    raw_error,
+    raw_open,
+    shutdown,
+    undelivered,
+};
+
+const TWO_BUYER: Str = "roles B1, B2, S;\nB1 -> S: Title(String);\nS -> B1: Quote(u64);\nS -> B2: Quote(u64);\nB1 -> B2: Share(u64);\nB2 -> S {\n    Ok() {\n        B2 -> S: Address(String);\n        S -> B2: Date(u64);\n    }\n    Quit() { }\n}\n";
+
+const STREAM: Str = "roles P, C;\nrec X {\n    P -> C {\n        Item(u64) { continue X; }\n        Stop() { }\n    }\n}\n";
+
+const NESTED: Str = "roles P, C;\nrec X {\n    rec Y {\n        P -> C {\n            More(u64) { continue Y; }\n            Again() { continue X; }\n            Stop() { }\n        }\n    }\n}\n";
+
+const FAN: Str = "roles H, W1, W2;\nH -> W1: Job(u64);\nH -> W2: Job(u64);\nW1 -> H: Done(u64);\nW2 -> H: Done(u64);\nW1: flush;\n";
+
+const TITLE: Str = "Types and Programming Languages";
+const ADDRESS: Str = "1 Loop";
+const DATE: u64 = 20261112;
+const ITEMS: u64 = 100;
+const ITEM_SUM: u64 = 4950;
+
+pub copy struct RB1 {}
+pub copy struct RB2 {}
+pub copy struct RS {}
+pub copy struct RP {}
+pub copy struct RC {}
+pub copy struct RH {}
+pub copy struct RW1 {}
+pub copy struct RW2 {}
+pub copy struct Nobody {}
+
+impl RoleName for RB1 {
+    fn role(self) -> Str {
+        "B1"
+    }
+}
+
+impl RoleName for RB2 {
+    fn role(self) -> Str {
+        "B2"
+    }
+}
+
+impl RoleName for RS {
+    fn role(self) -> Str {
+        "S"
+    }
+}
+
+impl RoleName for RP {
+    fn role(self) -> Str {
+        "P"
+    }
+}
+
+impl RoleName for RC {
+    fn role(self) -> Str {
+        "C"
+    }
+}
+
+impl RoleName for RH {
+    fn role(self) -> Str {
+        "H"
+    }
+}
+
+impl RoleName for RW1 {
+    fn role(self) -> Str {
+        "W1"
+    }
+}
+
+impl RoleName for RW2 {
+    fn role(self) -> Str {
+        "W2"
+    }
+}
+
+impl RoleName for Nobody {
+    fn role(self) -> Str {
+        "Z"
+    }
+}
+
+pub copy struct Flush {}
+impl ActionName for Flush {
+    fn action(self) -> Str {
+        "flush"
+    }
+}
+
+pub copy struct Title {}
+impl Label for Title {
+    fn label(self) -> Str {
+        "Title"
+    }
+
+    fn payload(self) -> Str {
+        "String"
+    }
+}
+
+impl Codec[String] for Title {
+    fn encode(self, in value: String, inout o: ChunkSeq[u8]) {
+        encode_text(in value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[String] {
+        decode_text(in body, inout why)
+    }
+}
+
+pub copy struct Address {}
+impl Label for Address {
+    fn label(self) -> Str {
+        "Address"
+    }
+
+    fn payload(self) -> Str {
+        "String"
+    }
+}
+
+impl Codec[String] for Address {
+    fn encode(self, in value: String, inout o: ChunkSeq[u8]) {
+        encode_text(in value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[String] {
+        decode_text(in body, inout why)
+    }
+}
+
+pub copy struct Quote {}
+impl Label for Quote {
+    fn label(self) -> Str {
+        "Quote"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Quote {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Share {}
+impl Label for Share {
+    fn label(self) -> Str {
+        "Share"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Share {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Date {}
+impl Label for Date {
+    fn label(self) -> Str {
+        "Date"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Date {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Item {}
+impl Label for Item {
+    fn label(self) -> Str {
+        "Item"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Item {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct More {}
+impl Label for More {
+    fn label(self) -> Str {
+        "More"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for More {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Job {}
+impl Label for Job {
+    fn label(self) -> Str {
+        "Job"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Job {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Done {}
+impl Label for Done {
+    fn label(self) -> Str {
+        "Done"
+    }
+
+    fn payload(self) -> Str {
+        "u64"
+    }
+}
+
+impl Codec[u64] for Done {
+    fn encode(self, in value: u64, inout o: ChunkSeq[u8]) {
+        encode_u64(value, inout o);
+    }
+
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[u64] {
+        decode_u64(in body, inout why)
+    }
+}
+
+pub copy struct Yes {}
+impl Label for Yes {
+    fn label(self) -> Str {
+        "Ok"
+    }
+
+    fn payload(self) -> Str {
+        ""
+    }
+}
+
+impl Codec[Unit] for Yes {
+    fn encode(self, in value: Unit, inout o: ChunkSeq[u8]) {}
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[Unit] {
+        decode_unit(in body, inout why)
+    }
+}
+
+pub copy struct Quit {}
+impl Label for Quit {
+    fn label(self) -> Str {
+        "Quit"
+    }
+
+    fn payload(self) -> Str {
+        ""
+    }
+}
+
+impl Codec[Unit] for Quit {
+    fn encode(self, in value: Unit, inout o: ChunkSeq[u8]) {}
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[Unit] {
+        decode_unit(in body, inout why)
+    }
+}
+
+pub copy struct Again {}
+impl Label for Again {
+    fn label(self) -> Str {
+        "Again"
+    }
+
+    fn payload(self) -> Str {
+        ""
+    }
+}
+
+impl Codec[Unit] for Again {
+    fn encode(self, in value: Unit, inout o: ChunkSeq[u8]) {}
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[Unit] {
+        decode_unit(in body, inout why)
+    }
+}
+
+pub copy struct Stop {}
+impl Label for Stop {
+    fn label(self) -> Str {
+        "Stop"
+    }
+
+    fn payload(self) -> Str {
+        ""
+    }
+}
+
+impl Codec[Unit] for Stop {
+    fn encode(self, in value: Unit, inout o: ChunkSeq[u8]) {}
+    fn decode(self, in body: Slice[u8], inout why: ChunkSeq[u8]) -> Option[Unit] {
+        decode_unit(in body, inout why)
+    }
+}
+
+fn title_msg() -> Msg[Title, String] {
+    Msg { kind: Title {} }
+}
+
+fn address_msg() -> Msg[Address, String] {
+    Msg { kind: Address {} }
+}
+
+fn quote_msg() -> Msg[Quote, u64] {
+    Msg { kind: Quote {} }
+}
+
+fn share_msg() -> Msg[Share, u64] {
+    Msg { kind: Share {} }
+}
+
+fn date_msg() -> Msg[Date, u64] {
+    Msg { kind: Date {} }
+}
+
+fn item_msg() -> Msg[Item, u64] {
+    Msg { kind: Item {} }
+}
+
+fn more_msg() -> Msg[More, u64] {
+    Msg { kind: More {} }
+}
+
+fn job_msg() -> Msg[Job, u64] {
+    Msg { kind: Job {} }
+}
+
+fn done_msg() -> Msg[Done, u64] {
+    Msg { kind: Done {} }
+}
+
+fn yes_msg() -> Msg[Yes, Unit] {
+    Msg { kind: Yes {} }
+}
+
+fn quit_msg() -> Msg[Quit, Unit] {
+    Msg { kind: Quit {} }
+}
+
+fn again_msg() -> Msg[Again, Unit] {
+    Msg { kind: Again {} }
+}
+
+fn stop_msg() -> Msg[Stop, Unit] {
+    Msg { kind: Stop {} }
+}
+
+// Stops the program with a trap: the recursion never returns.
+fn stop[T](at: u64) -> T {
+    stop(at)
+}
+
+fn bound[P: copy](sink b: Bound[P], at: u64) -> Session[P, Nil] {
+    match b {
+        Bound::Attached(s) => s,
+        Bound::Rejected(e) => stop(at),
+    }
+}
+
+fn stepped[P: copy, E: copy](sink st: Step[P, E], inout audit: Auditor, at: u64) -> Session[P, E] {
+    match st {
+        Step::Advanced(s) => s,
+        Step::Broke(f) => {
+            abandon_fault(sink f, inout audit);
+            stop(at)
+        },
+    }
+}
+
+fn got[V, P: copy, E: copy](
+    sink r: Received[V, P, E],
+    inout audit: Auditor,
+    at: u64,
+) -> (V, Session[P, E]) {
+    match r {
+        Received::Got(v, s) => (v, s),
+        Received::RecvFailed(f) => {
+            abandon_fault(sink f, inout audit);
+            stop(at)
+        },
+    }
+}
+
+fn bytes_are(in got: ChunkSeq[u8], in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if got.len() != bytes.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..bytes.len() {
+        if got.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+fn error_is(in e: ChorusError, in want: Str) -> bool {
+    let mut o = ChunkSeq::new[u8]();
+    error_text(in e, inout o);
+    bytes_are(in o, in want)
+}
+
+fn text(in s: Str) -> String {
+    match String::from_utf8(in s.as_bytes()) {
+        Option::Some(t) => t,
+        Option::None => stop(0),
+    }
+}
+
+fn counts_are(in audit: Auditor, opened: u64, closed: u64, faulted: u64, leaked: u64) -> bool {
+    let c = auditor_counts(in audit);
+    c.opened == opened && c.closed == closed && c.faulted == faulted && c.leaked == leaked
+}
+
+// ------------------------------------------------------------- two buyers
+
+fn b1_proto()
+    -> Send[RS, Msg[Title, String], Recv[RS, Msg[Quote, u64], Send[RB2, Msg[Share, u64], End]]] {
+    Send {
+        to: RS {},
+        msg: title_msg(),
+        next: Recv {
+            from: RS {},
+            msg: quote_msg(),
+            next: Send { to: RB2 {}, msg: share_msg(), next: End {} },
+        },
+    }
+}
+
+fn b2_proto()
+    -> Recv[
+        RS,
+        Msg[Quote, u64],
+        Recv[
+            RB1,
+            Msg[Share, u64],
+            Select[
+                RS,
+                Choose[
+                    Branch[
+                        Msg[Yes, Unit],
+                        Send[RS, Msg[Address, String], Recv[RS, Msg[Date, u64], End]],
+                    ],
+                    Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                ],
+            ],
+        ],
+    ] {
+    Recv {
+        from: RS {},
+        msg: quote_msg(),
+        next: Recv {
+            from: RB1 {},
+            msg: share_msg(),
+            next: Select {
+                to: RS {},
+                arms: Choose {
+                    first: Branch {
+                        msg: yes_msg(),
+                        next: Send {
+                            to: RS {},
+                            msg: address_msg(),
+                            next: Recv { from: RS {}, msg: date_msg(), next: End {} },
+                        },
+                    },
+                    rest: Choose {
+                        first: Branch { msg: quit_msg(), next: End {} },
+                        rest: NoArm {},
+                    },
+                },
+            },
+        },
+    }
+}
+
+fn s_proto()
+    -> Recv[
+        RB1,
+        Msg[Title, String],
+        Send[
+            RB1,
+            Msg[Quote, u64],
+            Send[
+                RB2,
+                Msg[Quote, u64],
+                Offer[
+                    RB2,
+                    Choose[
+                        Branch[
+                            Msg[Yes, Unit],
+                            Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]],
+                        ],
+                        Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                    ],
+                ],
+            ],
+        ],
+    ] {
+    Recv {
+        from: RB1 {},
+        msg: title_msg(),
+        next: Send {
+            to: RB1 {},
+            msg: quote_msg(),
+            next: Send {
+                to: RB2 {},
+                msg: quote_msg(),
+                next: Offer {
+                    from: RB2 {},
+                    arms: Choose {
+                        first: Branch {
+                            msg: yes_msg(),
+                            next: Recv {
+                                from: RB2 {},
+                                msg: address_msg(),
+                                next: Send { to: RB2 {}, msg: date_msg(), next: End {} },
+                            },
+                        },
+                        rest: Choose {
+                            first: Branch { msg: quit_msg(), next: End {} },
+                            rest: NoArm {},
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+// The seller after the quotes: it serves the branch the second buyer chose.
+fn serve(
+    sink st: Offered[
+        Choose[
+            Branch[Msg[Yes, Unit], Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]]],
+            Choose[Branch[Msg[Quit, Unit], End], NoArm],
+        ],
+        Nil,
+    ],
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) -> bool {
+    match st {
+        Offered::Chosen(c) => match c.split(inout net) {
+            Case::This(_, s) => {
+                let nested1 = s.recv(inout net, inout audit);
+                let (address, s) = got(sink nested1, inout audit, 1);
+                if !bytes_are_text(in address, in ADDRESS) {
+                    stop[u64](2);
+                }
+                let s = stepped(s.send(inout net, in DATE), inout audit, 3);
+                s.close(inout net, inout audit);
+                true
+            },
+            Case::Other(rest) => match rest.split(inout net) {
+                Case::This(_, s) => {
+                    s.close(inout net, inout audit);
+                    false
+                },
+                Case::Other(none) => {
+                    abandon_fault(none.exhausted(inout net), inout audit);
+                    stop(4)
+                },
+                Case::CaseFailed(f) => {
+                    abandon_fault(sink f, inout audit);
+                    stop(5)
+                },
+            },
+            Case::CaseFailed(f) => {
+                abandon_fault(sink f, inout audit);
+                stop(6)
+            },
+        },
+        Offered::OfferFailed(f) => {
+            abandon_fault(sink f, inout audit);
+            stop(7)
+        },
+    }
+}
+
+fn bytes_are_text(in got: String, in want: Str) -> bool {
+    let g = got.as_bytes();
+    let w = want.as_bytes();
+    if g.len() != w.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..w.len() {
+        if g.try_get(i).unwrap_or(0) != w.try_get(i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+// Runs the three roles in turn over one network. Returns whether the second
+// buyer accepted, after checking that every session closed.
+fn two_buyer(price: u64, budget: u64, at: u64) -> bool {
+    let mut c = parsed(in TWO_BUYER);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let b1 = bound(bind(b1_proto(), in "B1", 7, inout c, inout audit), at);
+    let b2 = bound(bind(b2_proto(), in "B2", 7, inout c, inout audit), at);
+    let s = bound(bind(s_proto(), in "S", 7, inout c, inout audit), at);
+
+    let title = text(in TITLE);
+    let b1 = stepped(b1.send(inout net, in title), inout audit, at);
+    let nested2 = s.recv(inout net, inout audit);
+    let (asked, s) = got(sink nested2, inout audit, at);
+    let s = stepped(s.send(inout net, in price), inout audit, at);
+    let s = stepped(s.send(inout net, in price), inout audit, at);
+    let nested3 = b1.recv(inout net, inout audit);
+    let (quote, b1) = got(sink nested3, inout audit, at);
+    let b1 = stepped(b1.send(inout net, in quote / 2), inout audit, at);
+    b1.close(inout net, inout audit);
+    let nested4 = b2.recv(inout net, inout audit);
+    let (q, b2) = got(sink nested4, inout audit, at);
+    let nested5 = b2.recv(inout net, inout audit);
+    let (share, b2) = got(sink nested5, inout audit, at);
+    let accepted = q -% share <= budget;
+    let served = if accepted {
+        let b2 = stepped(b2.select(inout net, in Unit {}), inout audit, at);
+        let address = text(in ADDRESS);
+        let b2 = stepped(b2.send(inout net, in address), inout audit, at);
+        let nested6 = s.offer(inout net, inout audit);
+        let served = serve(sink nested6, inout net, inout audit);
+        let nested7 = b2.recv(inout net, inout audit);
+        let (date, b2) = got(sink nested7, inout audit, at);
+        b2.close(inout net, inout audit);
+        if date != DATE {
+            stop[u64](at);
+        }
+        served
+    } else {
+        let quitting = b2.skip();
+        let b2 = stepped(quitting.select(inout net, in Unit {}), inout audit, at);
+        b2.close(inout net, inout audit);
+        let nested8 = s.offer(inout net, inout audit);
+        serve(sink nested8, inout net, inout audit)
+    };
+    if !bytes_are_text(in asked, in TITLE) || quote != price || served != accepted {
+        stop[u64](at);
+    }
+    if !counts_are(in audit, 3, 3, 0, 0) || undelivered(in net) != 0 {
+        stop[u64](at);
+    }
+    accepted
+}
+
+// ------------------------------------------------------------- refused bindings
+
+fn refused_with[P: copy](
+    sink b: Bound[P],
+    kind: u64,
+    in want: Str,
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) -> bool {
+    match b {
+        Bound::Attached(s) => {
+            abandon(sink s, inout net, inout audit);
+            false
+        },
+        Bound::Rejected(e) => e.kind == kind && error_is(in e, in want),
+    }
+}
+
+fn refusals() -> u64 {
+    let mut c = parsed(in TWO_BUYER);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    // The second buyer's protocol bound for the first.
+    let wrong = bind(b2_proto(), in "B1", 1, inout c, inout audit);
+    match wrong {
+        Bound::Attached(s) => {
+            abandon(sink s, inout net, inout audit);
+            return 10;
+        },
+        Bound::Rejected(e) => {
+            if e.kind != ErrorKind::TypestateMismatch || !bytes_are(in e.subject, in "B1") {
+                return 11;
+            }
+        },
+    }
+    // Swapped message order.
+    let swapped = Recv {
+        from: RS {},
+        msg: quote_msg(),
+        next: Send {
+            to: RS {},
+            msg: title_msg(),
+            next: Send { to: RB2 {}, msg: share_msg(), next: End {} },
+        },
+    };
+    let attempt1 = bind(swapped, in "B1", 1, inout c, inout audit);
+    if !refused_with(
+        sink attempt1,
+        ErrorKind::TypestateMismatch,
+        in "session type for `B1` is `S?Quote(u64); S!Title(String); B2!Share(u64); end` but the choreography projects `S!Title(String); S?Quote(u64); B2!Share(u64); end`",
+        inout net,
+        inout audit,
+    ) {
+        return 12;
+    }
+    let ghost = Send { to: Nobody {}, msg: title_msg(), next: End {} };
+    let attempt2 = bind(ghost, in "B1", 1, inout c, inout audit);
+    if !refused_with(
+        sink attempt2,
+        ErrorKind::UnknownRole,
+        in "role `Z` is not declared",
+        inout net,
+        inout audit,
+    ) {
+        return 13;
+    }
+    let attempt3 = bind(End {}, in "B9", 1, inout c, inout audit);
+    if !refused_with(
+        sink attempt3,
+        ErrorKind::UnknownRole,
+        in "role `B9` is not declared",
+        inout net,
+        inout audit,
+    ) {
+        return 14;
+    }
+    let attempt4 = bind(Var {}, in "B1", 1, inout c, inout audit);
+    if !refused_with(
+        sink attempt4,
+        ErrorKind::UnknownRole,
+        in "role `Var<0> outside of 0 enclosing Rec` is not declared",
+        inout net,
+        inout audit,
+    ) {
+        return 15;
+    }
+    if !counts_are(in audit, 0, 0, 0, 0) {
+        return 16;
+    }
+    0
+}
+
+// ------------------------------------------------------------- misbehaving peers
+
+fn failed_with[V: copy, P: copy, E: copy](
+    sink r: Received[V, P, E],
+    in want: Str,
+    kind: u64,
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) -> bool {
+    match r {
+        Received::Got(_, s) => {
+            abandon(sink s, inout net, inout audit);
+            false
+        },
+        Received::RecvFailed(f) => {
+            let e = into_error(sink f, inout audit);
+            e.kind == kind && error_is(in e, in want)
+        },
+    }
+}
+
+fn failed_with_text[P: copy, E: copy](
+    sink r: Received[String, P, E],
+    in want: Str,
+    kind: u64,
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) -> bool {
+    match r {
+        Received::Got(_, s) => {
+            abandon(sink s, inout net, inout audit);
+            false
+        },
+        Received::RecvFailed(f) => {
+            let e = into_error(sink f, inout audit);
+            e.kind == kind && error_is(in e, in want)
+        },
+    }
+}
+
+fn title_frame(channel: u64) -> @vesper/chorus::typed::Frame {
+    let mut f = frame(channel, 0, 2, 0, in "Title", in "String");
+    let title = text(in TITLE);
+    encode_text(in title, inout f.body);
+    f
+}
+
+fn misbehaving() -> u64 {
+    let mut c = parsed(in TWO_BUYER);
+    let mut audit = auditor_new();
+    // The seller expects Title(String) from B1. A raw peer sends Quote.
+    let mut net = memory_net();
+    let s = bound(bind(s_proto(), in "S", 3, inout c, inout audit), 20);
+    let mut quote = frame(3, 0, 2, 0, in "Quote", in "u64");
+    encode_u64(5, inout quote.body);
+    inject(inout net, sink quote);
+    let nested201 = s.recv(inout net, inout audit);
+    if !failed_with_text(
+        sink nested201,
+        in "`S` expected receive Title(String) from B1, found receive Quote(u64) from B1",
+        ErrorKind::ProtocolViolation,
+        inout net,
+        inout audit,
+    ) {
+        return 21;
+    }
+    // Right label, malformed payload.
+    let mut net = memory_net();
+    let s = bound(bind(s_proto(), in "S", 3, inout c, inout audit), 22);
+    let mut broken = frame(3, 0, 2, 0, in "Title", in "String");
+    broken.body.push(255u8);
+    broken.body.push(254u8);
+    inject(inout net, sink broken);
+    let nested202 = s.recv(inout net, inout audit);
+    if !failed_with_text(
+        sink nested202,
+        in "cannot decode `Title`: invalid utf-8 sequence of 1 bytes from index 0",
+        ErrorKind::Decode,
+        inout net,
+        inout audit,
+    ) {
+        return 23;
+    }
+    // The second buyer offers a label the protocol does not have.
+    let mut net = memory_net();
+    let s = bound(bind(s_proto(), in "S", 3, inout c, inout audit), 24);
+    inject(inout net, title_frame(3));
+    let nested9 = s.recv(inout net, inout audit);
+    let (asked, s) = got(sink nested9, inout audit, 25);
+    let s = stepped(s.send(inout net, in 1u64), inout audit, 26);
+    let s = stepped(s.send(inout net, in 1u64), inout audit, 27);
+    inject(inout net, frame(3, 1, 2, 0, in "Maybe", in ""));
+    match s.offer(inout net, inout audit) {
+        Offered::Chosen(choice) => {
+            abandon_choice(sink choice, inout net, inout audit);
+            return 28;
+        },
+        Offered::OfferFailed(f) => {
+            let e = into_error(sink f, inout audit);
+            if e.kind != ErrorKind::ProtocolViolation
+                || !bytes_are(in e.first, in "offer Ok|Quit with B2")
+            {
+                return 29;
+            }
+        },
+    }
+    // A replayed frame is discarded by its sequence number.
+    let mut net = memory_net();
+    let s = bound(bind(s_proto(), in "S", 4, inout c, inout audit), 30);
+    inject(inout net, title_frame(4));
+    let nested10 = s.recv(inout net, inout audit);
+    let (asked, s) = got(sink nested10, inout audit, 31);
+    let s = stepped(s.send(inout net, in 1u64), inout audit, 32);
+    let s = stepped(s.send(inout net, in 1u64), inout audit, 33);
+    inject(inout net, title_frame(4));
+    inject(inout net, frame(4, 1, 2, 0, in "Quit", in ""));
+    let nested11 = s.offer(inout net, inout audit);
+    if serve(sink nested11, inout net, inout audit) {
+        return 34;
+    }
+    let counts = auditor_counts(in audit);
+    if counts.duplicates_discarded != 0 || counts.faulted != 3 || counts.leaked != 0 {
+        return 35;
+    }
+    0
+}
+
+// ------------------------------------------------------------- given up sessions
+
+fn leak_is(in audit: Auditor, i: u64, in role: Str, in state: Str) -> bool {
+    let mut r = ChunkSeq::new[u8]();
+    let mut s = ChunkSeq::new[u8]();
+    let _ = auditor_leak_at(in audit, i, inout r, inout s);
+    bytes_are(in r, in role) && bytes_are(in s, in state)
+}
+
+fn given_up() -> u64 {
+    let mut c = parsed(in TWO_BUYER);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let b1 = bound(bind(b1_proto(), in "B1", 9, inout c, inout audit), 40);
+    let s = bound(bind(s_proto(), in "S", 9, inout c, inout audit), 41);
+    abandon(sink b1, inout net, inout audit);
+    let nested203 = s.recv(inout net, inout audit);
+    if !failed_with_text(
+        sink nested203,
+        in "network failure: PeerGone",
+        ErrorKind::Net,
+        inout net,
+        inout audit,
+    ) {
+        return 42;
+    }
+    if auditor_counts(in audit).leaked != 1
+        || !leak_is(in audit, 0, in "B1", in "send Title(String) to S")
+    {
+        return 43;
+    }
+    // A fault given up without handing its error to a handler is a leak too.
+    let b1 = bound(bind(b1_proto(), in "B1", 10, inout c, inout audit), 44);
+    shutdown(inout net);
+    let title = text(in "x");
+    match b1.send(inout net, in title) {
+        Step::Advanced(s) => {
+            abandon(sink s, inout net, inout audit);
+            return 45;
+        },
+        Step::Broke(f) => abandon_fault(sink f, inout audit),
+    }
+    if auditor_counts(in audit).leaked != 2 {
+        return 46;
+    }
+    // Raw sessions: closing early returns the owner; giving it up leaks.
+    match raw_open(inout c, in "B1", 11, inout audit) {
+        Opened::RawRefused(_) => return 47,
+        Opened::RawOpen(raw) => match raw_close(sink raw, inout audit) {
+            Closed::RawDone => return 48,
+            Closed::StillOpen(raw) => {
+                let mut o = ChunkSeq::new[u8]();
+                raw_error(in raw, inout o);
+                raw_abandon(sink raw, inout audit);
+                if !bytes_are(in o, in "`B1` expected send Title(String) to S, found close") {
+                    return 49;
+                }
+            },
+        },
+    }
+    if auditor_counts(in audit).leaked != 3 {
+        return 50;
+    }
+    0
+}
+
+// ------------------------------------------------------------- recursion
+
+fn p_loop()
+    -> Rec[
+        Select[
+            RC,
+            Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]],
+        ],
+    ] {
+    Rec {
+        body: Select {
+            to: RC {},
+            arms: Choose {
+                first: Branch { msg: item_msg(), next: Var {} },
+                rest: Choose { first: Branch { msg: stop_msg(), next: End {} }, rest: NoArm {} },
+            },
+        },
+    }
+}
+
+fn c_loop()
+    -> Rec[
+        Offer[RP, Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]]],
+    ] {
+    Rec {
+        body: Offer {
+            from: RP {},
+            arms: Choose {
+                first: Branch { msg: item_msg(), next: Var {} },
+                rest: Choose { first: Branch { msg: stop_msg(), next: End {} }, rest: NoArm {} },
+            },
+        },
+    }
+}
+
+// Sends the items from `i` on, then stops.
+fn produce(
+    sink s: Session[
+        Select[
+            RC,
+            Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]],
+        ],
+        (
+            Select[
+                RC,
+                Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]],
+            ],
+            Nil,
+        ),
+    ],
+    i: u64,
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) {
+    if i < ITEMS {
+        let s = stepped(s.select(inout net, in i), inout audit, 60);
+        produce(sink s.repeat(), i +% 1, inout net, inout audit);
+    } else {
+        let s = s.skip();
+        let s = stepped(s.select(inout net, in Unit {}), inout audit, 61);
+        s.close(inout net, inout audit);
+    }
+}
+
+// Adds up the items until the stop.
+fn consume(
+    sink s: Session[
+        Offer[RP, Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]]],
+        (
+            Offer[
+                RP,
+                Choose[Branch[Msg[Item, u64], Var], Choose[Branch[Msg[Stop, Unit], End], NoArm]],
+            ],
+            Nil,
+        ),
+    ],
+    sum: u64,
+    inout net: MemoryNet,
+    inout audit: Auditor,
+) -> u64 {
+    match s.offer(inout net, inout audit) {
+        Offered::Chosen(c) => match c.split(inout net) {
+            Case::This(item, next) =>
+                consume(sink next.repeat(), sum +% item, inout net, inout audit),
+            Case::Other(rest) => match rest.split(inout net) {
+                Case::This(_, end) => {
+                    end.close(inout net, inout audit);
+                    sum
+                },
+                Case::Other(none) => {
+                    abandon_fault(none.exhausted(inout net), inout audit);
+                    stop(62)
+                },
+                Case::CaseFailed(f) => {
+                    abandon_fault(sink f, inout audit);
+                    stop(63)
+                },
+            },
+            Case::CaseFailed(f) => {
+                abandon_fault(sink f, inout audit);
+                stop(64)
+            },
+        },
+        Offered::OfferFailed(f) => {
+            abandon_fault(sink f, inout audit);
+            stop(65)
+        },
+    }
+}
+
+fn recursion() -> u64 {
+    let mut c = parsed(in STREAM);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let p = bound(bind(p_loop(), in "P", 1, inout c, inout audit), 66);
+    let q = bound(bind(c_loop(), in "C", 1, inout c, inout audit), 67);
+    produce(sink p.enter(), 0, inout net, inout audit);
+    if consume(sink q.enter(), 0, inout net, inout audit) != ITEM_SUM {
+        return 68;
+    }
+    if !counts_are(in audit, 2, 2, 0, 0) || undelivered(in net) != 0 {
+        return 69;
+    }
+    0
+}
+
+// Leaving an inner `rec` for the outer one.
+fn nested() -> u64 {
+    let mut c = parsed(in NESTED);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let inner = Select {
+        to: RC {},
+        arms: Choose {
+            first: Branch { msg: more_msg(), next: Var {} },
+            rest: Choose {
+                first: Branch { msg: again_msg(), next: Outer { var: Var {} } },
+                rest: Choose { first: Branch { msg: stop_msg(), next: End {} }, rest: NoArm {} },
+            },
+        },
+    };
+    let p = bound(bind(Rec { body: Rec { body: inner } }, in "P", 1, inout c, inout audit), 70);
+    let p = p.enter();
+    let p = p.enter();
+    let p = stepped(p.select(inout net, in 1u64), inout audit, 71);
+    let p = p.repeat();
+    let p = p.skip();
+    let p = stepped(p.select(inout net, in Unit {}), inout audit, 72);
+    let p = p.pop();
+    let p = p.repeat();
+    let p = p.enter();
+    let p = stepped(p.select(inout net, in 2u64), inout audit, 73);
+    let p = p.repeat();
+    let p = p.skip();
+    let p = p.skip();
+    let p = stepped(p.select(inout net, in Unit {}), inout audit, 74);
+    p.close(inout net, inout audit);
+    if !counts_are(in audit, 1, 1, 0, 0) || undelivered(in net) != 4 {
+        return 75;
+    }
+    0
+}
+
+// ------------------------------------------------------------- fan-out and actions
+
+fn fan_out() -> u64 {
+    let mut c = parsed(in FAN);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let workers = Roles { first: RW1 {}, rest: Roles { first: RW2 {}, rest: NoRole {} } };
+    let hub = Broadcast {
+        to: workers,
+        msg: job_msg(),
+        next: Gather { from: workers, msg: done_msg(), next: End {} },
+    };
+    let w1 = Recv {
+        from: RH {},
+        msg: job_msg(),
+        next: Send { to: RH {}, msg: done_msg(), next: Act { action: Flush {}, next: End {} } },
+    };
+    let w2 = Recv {
+        from: RH {},
+        msg: job_msg(),
+        next: Send { to: RH {}, msg: done_msg(), next: End {} },
+    };
+    let h = bound(bind(hub, in "H", 1, inout c, inout audit), 80);
+    let w1 = bound(bind(w1, in "W1", 1, inout c, inout audit), 81);
+    let w2 = bound(bind(w2, in "W2", 1, inout c, inout audit), 82);
+    let h = stepped(h.broadcast(inout net, in 21u64), inout audit, 83);
+    // A poll before the answers arrive gives the session back.
+    let nested12 = w1.recv(inout net, inout audit);
+    let (a, w1) = got(sink nested12, inout audit, 84);
+    let nested13 = w2.recv(inout net, inout audit);
+    let (b, w2) = got(sink nested13, inout audit, 85);
+    // The second worker answers first; the hub still reads them in order.
+    let w2 = stepped(w2.send(inout net, in b *% 2), inout audit, 86);
+    w2.close(inout net, inout audit);
+    let w1 = stepped(w1.send(inout net, in a), inout audit, 87);
+    w1.act().close(inout net, inout audit);
+    let mut answers = ChunkSeq::new[u64]();
+    let nested101 = h.gather(inout net, inout audit, inout answers);
+    let h = stepped(sink nested101, inout audit, 88);
+    h.close(inout net, inout audit);
+    if answers.len() != 2
+        || answers.try_get(0).unwrap_or(0) != 21
+        || answers.try_get(1).unwrap_or(0) != 42
+    {
+        return 89;
+    }
+    if !counts_are(in audit, 3, 3, 0, 0) || undelivered(in net) != 0 {
+        return 90;
+    }
+    0
+}
+
+// An early frame is held until the protocol reaches it, and `poll` returns the
+// session while nothing has arrived.
+fn reorder() -> u64 {
+    let mut c = parsed(in TWO_BUYER);
+    let mut net = memory_net();
+    let mut audit = auditor_new();
+    let b2 = bound(bind(b2_proto(), in "B2", 5, inout c, inout audit), 91);
+    let b2 = match b2.poll(inout net, inout audit) {
+        Polled::Empty(s) => s,
+        Polled::Ready(_, s) => {
+            abandon(sink s, inout net, inout audit);
+            return 92;
+        },
+        Polled::PollFailed(f) => {
+            abandon_fault(sink f, inout audit);
+            return 93;
+        },
+    };
+    let mut quote = frame(5, 2, 1, 0, in "Quote", in "u64");
+    encode_u64(100, inout quote.body);
+    inject(inout net, sink quote);
+    let mut share = frame(5, 0, 1, 0, in "Share", in "u64");
+    encode_u64(50, inout share.body);
+    inject(inout net, sink share);
+    let nested14 = b2.recv(inout net, inout audit);
+    let (q, b2) = got(sink nested14, inout audit, 94);
+    let nested15 = b2.recv(inout net, inout audit);
+    let (s, b2) = got(sink nested15, inout audit, 95);
+    abandon(sink b2, inout net, inout audit);
+    if q != 100 || s != 50 {
+        return 96;
+    }
+    if !leak_is(in audit, 0, in "B2", in "select Ok|Quit with S") {
+        return 97;
+    }
+    0
+}
+
+// ------------------------------------------------- under the simulated scheduler
+
+const SIM_SEEDS: u64 = 300;
+const SIM_STEPS: u64 = 100000;
+const SIM_MIN_LATENCY_NS: u64 = 1000;
+const SIM_MAX_LATENCY_NS: u64 = 50000;
+const SIM_DUPLICATE_PER_MILLE: u64 = 300;
+const SIM_CHANNEL: u64 = 1;
+const PRICE: u64 = 100;
+const RICH: u64 = 60;
+const POOR: u64 = 10;
+
+// The role numbers of a run.
+const BUYER: u64 = 0;
+const SECOND_BUYER: u64 = 1;
+
+// How the first buyer behaves: it plays its part, never takes a session, or
+// gives its session up after one step.
+const PLAYS: u64 = 0;
+const ABSENT: u64 = 1;
+const QUITS: u64 = 2;
+
+linear enum Buyer {
+    Ordering(
+        Session[
+            Send[
+                RS,
+                Msg[Title, String],
+                Recv[RS, Msg[Quote, u64], Send[RB2, Msg[Share, u64], End]],
+            ],
+            Nil,
+        ]
+    ),
+    Quoted(Session[Recv[RS, Msg[Quote, u64], Send[RB2, Msg[Share, u64], End]], Nil]),
+    Gone,
+}
+
+linear enum Second {
+    Asking(
+        Session[
+            Recv[
+                RS,
+                Msg[Quote, u64],
+                Recv[
+                    RB1,
+                    Msg[Share, u64],
+                    Select[
+                        RS,
+                        Choose[
+                            Branch[
+                                Msg[Yes, Unit],
+                                Send[RS, Msg[Address, String], Recv[RS, Msg[Date, u64], End]],
+                            ],
+                            Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                        ],
+                    ],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Sharing(
+        u64,
+        Session[
+            Recv[
+                RB1,
+                Msg[Share, u64],
+                Select[
+                    RS,
+                    Choose[
+                        Branch[
+                            Msg[Yes, Unit],
+                            Send[RS, Msg[Address, String], Recv[RS, Msg[Date, u64], End]],
+                        ],
+                        Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                    ],
+                ],
+            ],
+            Nil,
+        ],
+    ),
+    Waiting(Session[Recv[RS, Msg[Date, u64], End], Nil]),
+    Left,
+}
+
+linear enum Seller {
+    Listening(
+        Session[
+            Recv[
+                RB1,
+                Msg[Title, String],
+                Send[
+                    RB1,
+                    Msg[Quote, u64],
+                    Send[
+                        RB2,
+                        Msg[Quote, u64],
+                        Offer[
+                            RB2,
+                            Choose[
+                                Branch[
+                                    Msg[Yes, Unit],
+                                    Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]],
+                                ],
+                                Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Offered(
+        Session[
+            Offer[
+                RB2,
+                Choose[
+                    Branch[
+                        Msg[Yes, Unit],
+                        Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]],
+                    ],
+                    Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Shipping(Session[Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]], Nil]),
+    Closed,
+}
+
+linear struct Shop {
+    buyer: Buyer,
+    second: Second,
+    seller: Seller,
+    audit: Auditor,
+    budget: u64,
+    behaviour: u64,
+    steps: u64,
+    // Why the last failed step failed.
+    failure: u64,
+}
+
+// The outcome of a failed step, which counts its fault as handled.
+fn failed(sink f: Fault, inout audit: Auditor, inout failure: u64) -> u64 {
+    let e = into_error(sink f, inout audit);
+    failure = e.net;
+    RoleStep::Failed
+}
+
+fn buyer_step(
+    sink at: Buyer,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Buyer, u64) {
+    match at {
+        Buyer::Ordering(s) => {
+            let title = text(in TITLE);
+            match s.send(inout net, in title) {
+                Step::Advanced(s) => (Buyer::Quoted(s), RoleStep::Progress),
+                Step::Broke(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+            }
+        },
+        Buyer::Quoted(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(quote, s) => match s.send(inout net, in quote / 2) {
+                Step::Advanced(s) => {
+                    s.close(inout net, inout audit);
+                    (Buyer::Gone, RoleStep::Done)
+                },
+                Step::Broke(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Buyer::Quoted(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+        },
+        Buyer::Gone => (Buyer::Gone, RoleStep::Done),
+    }
+}
+
+// The second buyer accepts when its share fits its budget.
+fn second_step(
+    sink at: Second,
+    budget: u64,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Second, u64) {
+    match at {
+        Second::Asking(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(quote, s) => (Second::Sharing(quote, s), RoleStep::Progress),
+            Polled::Empty(s) => (Second::Asking(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Sharing(quote, s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(share, s) => {
+                if quote -% share <= budget {
+                    let accepted = s.select(inout net, in Unit {});
+                    match accepted {
+                        Step::Advanced(s) => {
+                            let address = text(in ADDRESS);
+                            match s.send(inout net, in address) {
+                                Step::Advanced(s) => (Second::Waiting(s), RoleStep::Progress),
+                                Step::Broke(f) =>
+                                    (Second::Left, failed(sink f, inout audit, inout failure)),
+                            }
+                        },
+                        Step::Broke(f) =>
+                            (Second::Left, failed(sink f, inout audit, inout failure)),
+                    }
+                } else {
+                    let quitting = s.skip();
+                    let refused = quitting.select(inout net, in Unit {});
+                    match refused {
+                        Step::Advanced(s) => {
+                            s.close(inout net, inout audit);
+                            (Second::Left, RoleStep::Done)
+                        },
+                        Step::Broke(f) =>
+                            (Second::Left, failed(sink f, inout audit, inout failure)),
+                    }
+                }
+            },
+            Polled::Empty(s) => (Second::Sharing(quote, s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Waiting(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(date, s) => {
+                s.close(inout net, inout audit);
+                (
+                    Second::Left,
+                    if date == DATE {
+                        RoleStep::Done
+                    } else {
+                        RoleStep::Failed
+                    },
+                )
+            },
+            Polled::Empty(s) => (Second::Waiting(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Left => (Second::Left, RoleStep::Done),
+    }
+}
+
+fn answer_choice(
+    sink choice: Choice[
+        Choose[
+            Branch[Msg[Yes, Unit], Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]]],
+            Choose[Branch[Msg[Quit, Unit], End], NoArm],
+        ],
+        Nil,
+    ],
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Seller, u64) {
+    match choice.split(inout net) {
+        Case::This(_, s) => (Seller::Shipping(s), RoleStep::Progress),
+        Case::Other(rest) => match rest.split(inout net) {
+            Case::This(_, s) => {
+                s.close(inout net, inout audit);
+                (Seller::Closed, RoleStep::Done)
+            },
+            Case::Other(none) => {
+                let f = none.exhausted(inout net);
+                (Seller::Closed, failed(sink f, inout audit, inout failure))
+            },
+            Case::CaseFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Case::CaseFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+    }
+}
+
+fn seller_step(
+    sink at: Seller,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Seller, u64) {
+    match at {
+        Seller::Listening(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(heard, s) => match s.send(inout net, in PRICE) {
+                Step::Advanced(s) => match s.send(inout net, in PRICE) {
+                    Step::Advanced(s) => (Seller::Offered(s), RoleStep::Progress),
+                    Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+                },
+                Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Seller::Listening(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Offered(s) => match s.poll_offer(inout net, inout audit) {
+            PolledChoice::ChoiceReady(choice) =>
+                answer_choice(sink choice, inout net, inout audit, inout failure),
+            PolledChoice::ChoiceEmpty(s) => (Seller::Offered(s), RoleStep::Blocked),
+            PolledChoice::ChoiceFailed(f) =>
+                (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Shipping(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(heard, s) => match s.send(inout net, in DATE) {
+                Step::Advanced(s) => {
+                    s.close(inout net, inout audit);
+                    (Seller::Closed, RoleStep::Done)
+                },
+                Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Seller::Shipping(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Closed => (Seller::Closed, RoleStep::Done),
+    }
+}
+
+// Gives up whatever `at` still holds.
+fn drop_buyer(sink at: Buyer, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Buyer::Ordering(s) => abandon(sink s, inout net, inout audit),
+        Buyer::Quoted(s) => abandon(sink s, inout net, inout audit),
+        Buyer::Gone => {},
+    }
+}
+
+fn drop_second(sink at: Second, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Second::Asking(s) => abandon(sink s, inout net, inout audit),
+        Second::Sharing(_, s) => abandon(sink s, inout net, inout audit),
+        Second::Waiting(s) => abandon(sink s, inout net, inout audit),
+        Second::Left => {},
+    }
+}
+
+fn drop_seller(sink at: Seller, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Seller::Listening(s) => abandon(sink s, inout net, inout audit),
+        Seller::Offered(s) => abandon(sink s, inout net, inout audit),
+        Seller::Shipping(s) => abandon(sink s, inout net, inout audit),
+        Seller::Closed => {},
+    }
+}
+
+// Each step moves a role's program out of the shop, leaving the ended state in
+// its place, and puts what the step answers back.
+impl SimRoles for Shop {
+    fn count(in self) -> u64 {
+        3
+    }
+
+    fn step(inout self, i: u64, inout net: SimNetCore) -> u64 {
+        if i == BUYER {
+            if self.behaviour == QUITS {
+                self.steps = self.steps +% 1;
+                if self.steps == 1 {
+                    return RoleStep::Progress;
+                }
+                let at = replace(inout self.buyer, sink Buyer::Gone);
+                drop_buyer(sink at, inout net, inout self.audit);
+                return RoleStep::Done;
+            }
+            let at = replace(inout self.buyer, sink Buyer::Gone);
+            let (next, outcome) = buyer_step(
+                sink at,
+                inout net,
+                inout self.audit,
+                inout self.failure,
+            );
+            let ended = replace(inout self.buyer, sink next);
+            drop_buyer(sink ended, inout net, inout self.audit);
+            return outcome;
+        }
+        if i == SECOND_BUYER {
+            let at = replace(inout self.second, sink Second::Left);
+            let (next, outcome) = second_step(
+                sink at,
+                self.budget,
+                inout net,
+                inout self.audit,
+                inout self.failure,
+            );
+            let ended = replace(inout self.second, sink next);
+            drop_second(sink ended, inout net, inout self.audit);
+            return outcome;
+        }
+        let at = replace(inout self.seller, sink Seller::Closed);
+        let (next, outcome) = seller_step(sink at, inout net, inout self.audit, inout self.failure);
+        let ended = replace(inout self.seller, sink next);
+        drop_seller(sink ended, inout net, inout self.audit);
+        outcome
+    }
+}
+
+fn sim_net(seed: u64) -> SimNetCore {
+    simnet_core_new(seed, SIM_MIN_LATENCY_NS, SIM_MAX_LATENCY_NS, SIM_DUPLICATE_PER_MILLE)
+}
+
+// A shop whose present roles have bound their sessions.
+fn shop(behaviour: u64, budget: u64) -> Shop {
+    let mut c = parsed(in TWO_BUYER);
+    let mut audit = auditor_new();
+    let buyer = if behaviour == ABSENT {
+        Buyer::Gone
+    } else {
+        Buyer::Ordering(bound(bind(b1_proto(), in "B1", SIM_CHANNEL, inout c, inout audit), 80))
+    };
+    let second = if behaviour == QUITS {
+        Second::Left
+    } else {
+        Second::Asking(bound(bind(b2_proto(), in "B2", SIM_CHANNEL, inout c, inout audit), 81))
+    };
+    let seller = Seller::Listening(
+        bound(bind(s_proto(), in "S", SIM_CHANNEL, inout c, inout audit), 82),
+    );
+    Shop { buyer, second, seller, audit, budget, behaviour, steps: 0, failure: NetFail::None }
+}
+
+// Gives up what the shop still holds and answers its auditor's counts.
+fn finish_shop(sink s: Shop, inout net: SimNetCore) -> (Auditor, u64) {
+    let Shop { buyer, second, seller, audit, budget, behaviour, steps, failure } = s;
+    let mut a = audit;
+    drop_buyer(sink buyer, inout net, inout a);
+    drop_second(sink second, inout net, inout a);
+    drop_seller(sink seller, inout net, inout a);
+    (a, failure)
+}
+
+// The two buyers under reordered and duplicated frames, and again along the
+// recorded journal.
+fn scheduled() -> bool {
+    let mut duplicates: u64 = 0;
+    let mut good = true;
+    for seed in 0..SIM_SEEDS {
+        let budget = if seed % 2 == 0 { RICH } else { POOR };
+        let mut net = sim_net(seed);
+        let mut roles = shop(PLAYS, budget);
+        let run = run_roles(seed, inout net, inout roles, SIM_STEPS);
+        let (audit, _) = finish_shop(sink roles, inout net);
+        duplicates = duplicates +% auditor_counts(in audit).duplicates_discarded;
+        good = good
+            && run.error.fault == RunFault::None
+            && counts_are(in audit, 3, 3, 0, 0)
+            && run.stats.delivered +% run.stats.undelivered >= run.stats.sent;
+        let mut again_net = sim_net(seed);
+        let mut again_roles = shop(PLAYS, budget);
+        let again = replay_roles(in run.journal, inout again_net, inout again_roles, SIM_STEPS);
+        let (replayed, _) = finish_shop(sink again_roles, inout again_net);
+        good = good
+            && again.error.fault == RunFault::None
+            && counts_are(in replayed, 3, 3, 0, 0)
+            && same_journal(in again.journal, in run.journal)
+            && again.end_ns == run.end_ns;
+    }
+    good && duplicates > 0
+}
+
+// A journal with one event too many is refused.
+fn overlong_journal() -> bool {
+    let mut net = sim_net(3);
+    let mut roles = shop(PLAYS, RICH);
+    let run = run_roles(3, inout net, inout roles, SIM_STEPS);
+    let (_, _) = finish_shop(sink roles, inout net);
+    let mut journal = copy_journal(in run.journal);
+    match journal.events.try_get(journal.events.len() -% 1) {
+        Option::Some(last) => journal.events.push(last),
+        Option::None => return false,
+    }
+    let mut again_net = sim_net(3);
+    let mut again_roles = shop(PLAYS, RICH);
+    let again = replay_roles(in journal, inout again_net, inout again_roles, SIM_STEPS);
+    let (_, _) = finish_shop(sink again_roles, inout again_net);
+    again.error.fault == RunFault::Unconsumed && again.error.value == 1
+}
+
+// The first buyer never takes its part: the others wait for ever.
+fn deadlocked() -> bool {
+    let mut net = sim_net(1);
+    let mut roles = shop(ABSENT, 0);
+    let run = run_roles(5, inout net, inout roles, SIM_STEPS);
+    let (audit, _) = finish_shop(sink roles, inout net);
+    run.error.fault == RunFault::Deadlock
+        && run.blocked.len() == 2
+        && run.blocked.try_get(0).unwrap_or(0) == 1
+        && run.blocked.try_get(1).unwrap_or(0) == 2
+        && auditor_counts(in audit).leaked == 2
+}
+
+// The first buyer gives its session up, which wakes the waiting seller.
+fn abandoned_peer() -> bool {
+    let mut good = true;
+    for seed in 0..50 {
+        let mut net = sim_net(seed);
+        let mut roles = shop(QUITS, 0);
+        let run = run_roles(seed, inout net, inout roles, SIM_STEPS);
+        let (_, failure) = finish_shop(sink roles, inout net);
+        good = good
+            && run.error.fault == RunFault::Role
+            && run.error.value == 2
+            && failure == NetFail::PeerGone;
+    }
+    good
+}
+
+fn simulated() -> u64 {
+    if !scheduled() {
+        80
+    } else if !overlong_journal() {
+        83
+    } else if !deadlocked() {
+        84
+    } else if !abandoned_peer() {
+        85
+    } else {
+        0
+    }
+}
+
+fn main() -> u64 {
+    if !two_buyer(100, 60, 8) {
+        return 8;
+    }
+    if two_buyer(100, 10, 9) {
+        return 9;
+    }
+    let mut failed = refusals();
+    if failed == 0 {
+        failed = misbehaving();
+    }
+    if failed == 0 {
+        failed = given_up();
+    }
+    if failed == 0 {
+        failed = recursion();
+    }
+    if failed == 0 {
+        failed = nested();
+    }
+    if failed == 0 {
+        failed = fan_out();
+    }
+    if failed == 0 {
+        failed = reorder();
+    }
+    if failed == 0 {
+        failed = simulated();
+    }
+    failed
+}

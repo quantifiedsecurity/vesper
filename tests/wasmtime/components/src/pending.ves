@@ -1,0 +1,216 @@
+// Calls that yield: checks 16 to 18.
+use @vesper/wasmtime::{
+    EngineSettings,
+    Pending,
+    StoreLimits,
+    TrapKind,
+    ValueKind,
+    cancel,
+    compile_component,
+    error_message,
+    exported_function,
+    finish_call,
+    finish_instantiate,
+    new_engine,
+    new_store,
+    new_values,
+    poll,
+    release,
+    scalar_of,
+    set_fuel,
+    set_scalar,
+    start_call,
+    start_instantiate,
+    trap_kind,
+    wat_to_wasm,
+    yield_at_epoch,
+    yield_every,
+};
+
+const FUEL: u64 = 100000000;
+const SMALL_FUEL: u64 = 50000;
+const YIELD_FUEL: u64 = 10000;
+const STACK_BYTES: u64 = 1048576;
+const UNLIMITED: i64 = -1;
+const TURNS: u64 = 100000;
+const ENDLESS: u64 = 4294967295;
+// A call of `TURNS` turns that yields every `YIELD_FUEL` polls at least this
+// often.
+const FEWEST_POLLS: u64 = 10;
+// More polls than any call here needs.
+const MOST_POLLS: u64 = 100000;
+
+struct Loops {
+    engine: u64,
+    store: u64,
+    context: u64,
+    component: u64,
+    linker: u64,
+}
+
+fn open(in wat: Slice[u8], epochs: bool) -> Option[Loops] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let engine = new_engine(
+        in EngineSettings {
+            consume_fuel: true,
+            epoch_interruption: epochs,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+    );
+    let wasm = match wat_to_wasm(in wat) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return Option::None,
+    };
+    let component = match compile_component(engine, in wasm.as_slice()) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return Option::None,
+    };
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    if store == 0 {
+        return Option::None;
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    if set_fuel(context, FUEL) != 0 {
+        return Option::None;
+    }
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    Option::Some(
+        Loops {
+            engine: engine,
+            store: store,
+            context: context,
+            component: component,
+            linker: linker,
+        },
+    )
+}
+
+fn close(sink loops: Loops) eff [Ffi[Wasmtime]] {
+    let Loops { engine, store, context: _, component, linker } = loops;
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasmtime_component_delete(component);
+    Wasmtime::wasm_engine_delete(engine);
+}
+
+// Polls a call to its end. Answers the number of polls.
+fn drive(in pending: Pending) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut polls: u64 = 0;
+    while polls < MOST_POLLS {
+        polls = polls +% 1;
+        if poll(in pending) {
+            return polls;
+        }
+    }
+    polls
+}
+
+fn instantiated(in loops: Loops) -> Option[ComponentFunction]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let pending = start_instantiate(loops.linker, loops.context, loops.component);
+    let _ = drive(in pending);
+    match finish_instantiate(sink pending) {
+        Result::Ok(instance) => exported_function(loops.context, in instance, "", "count"),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn traps_out_of_fuel(error: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if error == 0 {
+        return false;
+    }
+    let message = error_message(error);
+    match trap_kind(in message.as_slice()) {
+        TrapKind::OutOfFuel => true,
+        _ => false,
+    }
+}
+
+// Checks 16 and 17: a call that yields on fuel, one cancelled part way, and
+// one that runs out of fuel.
+fn on_fuel(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let loops = match open(in wat, false) {
+        Option::Some(opened) => opened,
+        Option::None => return 16,
+    };
+    if yield_every(loops.context, YIELD_FUEL) != 0 {
+        return 16;
+    }
+    let count = match instantiated(in loops) {
+        Option::Some(found) => found,
+        Option::None => return 16,
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    set_scalar(args, in ValueKind::U32, TURNS);
+    let pending = start_call(loops.context, in count, args, 1, results, 1);
+    let polls = drive(in pending);
+    if finish_call(sink pending) != 0 || scalar_of(results) != TURNS || polls < FEWEST_POLLS {
+        return 16;
+    }
+    if set_fuel(loops.context, SMALL_FUEL) != 0 {
+        return 17;
+    }
+    set_scalar(args, in ValueKind::U32, ENDLESS);
+    let starved = start_call(loops.context, in count, args, 1, results, 1);
+    let _ = drive(in starved);
+    if !traps_out_of_fuel(finish_call(sink starved)) {
+        return 17;
+    }
+    release(args);
+    release(results);
+    close(sink loops);
+    0
+}
+
+// Check 18: a call that yields when the epoch moves, and one cancelled.
+fn on_epochs(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let loops = match open(in wat, true) {
+        Option::Some(opened) => opened,
+        Option::None => return 18,
+    };
+    Wasmtime::wasmtime_context_set_epoch_deadline(loops.context, 1);
+    yield_at_epoch(loops.context, 1);
+    let count = match instantiated(in loops) {
+        Option::Some(found) => found,
+        Option::None => return 18,
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    set_scalar(args, in ValueKind::U32, TURNS);
+    let pending = start_call(loops.context, in count, args, 1, results, 1);
+    // The epoch has passed the deadline, so the call yields once and then,
+    // with the epoch still, finishes.
+    Wasmtime::wasmtime_engine_increment_epoch(loops.engine);
+    let polls = drive(in pending);
+    if finish_call(sink pending) != 0 || scalar_of(results) != TURNS || polls != 2 {
+        return 18;
+    }
+    set_scalar(args, in ValueKind::U32, ENDLESS);
+    let endless = start_call(loops.context, in count, args, 1, results, 1);
+    Wasmtime::wasmtime_engine_increment_epoch(loops.engine);
+    if poll(in endless) {
+        return 18;
+    }
+    cancel(sink endless);
+    release(args);
+    release(results);
+    close(sink loops);
+    0
+}
+
+pub fn yielding(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let fuel = on_fuel(in wat);
+    if fuel != 0 {
+        return fuel;
+    }
+    on_epochs(in wat)
+}

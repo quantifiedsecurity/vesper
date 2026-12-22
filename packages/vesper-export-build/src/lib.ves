@@ -71,7 +71,7 @@ use @vesper/stage2::{
     sugar_policy_exports_valid,
 };
 use @vesper/stage2::collect::{CollectedProgram, ConstInfo, FnInfo, ParamInfo, collect_program};
-use @vesper/vasm::{is_assembly_path, lower};
+use @vesper/vasm::{assemble_file, is_assembly_path, lower, name_of};
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
@@ -2042,7 +2042,10 @@ fn foreign_inputs_of(
 // static or dynamic) or `obj <path>` (an object, C or assembly source to
 // compile first, in link order).
 const PLAN_LIB: Str = "lib ";
-const PLAN_OBJECT: Str = "obj ";
+pub const PLAN_OBJECT: Str = "obj ";
+// `vasm <triple> <path>`: a `.vasm` file for the exe builder to assemble into
+// an object of its own, which takes the line's place as an `obj` line.
+pub const PLAN_ASSEMBLY: Str = "vasm ";
 const PLAN_STATIC: u8 = 115;
 const PLAN_DYNAMIC: u8 = 100;
 const PLAN_SPACE: u8 = 32;
@@ -2115,6 +2118,8 @@ struct StaticImport {
     library: ChunkSeq[u8],
     link: ChunkSeq[u8],
     provider: ChunkSeq[u8],
+    // Whether the library is a `.vasm` file of `provider`.
+    assembly: bool,
 }
 
 // Reuse the exact descriptors the checker read. foreign_inputs_with_discovery
@@ -2132,6 +2137,32 @@ fn static_imports(
     }
     for i in 0..sources.len() {
         if let Option::Some(source) = sources.try_get(i) {
+            let d = match scan_descriptor(in source.text) {
+                Option::Some(d) => d,
+                Option::None => continue,
+            };
+            let mut provider = ChunkSeq::new[u8]();
+            let mut assembly = false;
+            let mut first = start;
+            for j in 0..packages.len() {
+                if let Option::Some(p) = packages.try_get(j) {
+                    let end = add(first, p.vsys.len());
+                    if first <= i && i < end {
+                        let written = token(in p.vsys.as_slice(), i -% first);
+                        assembly = is_assembly_path(in written.as_slice());
+                        if assembly || !p.objects.is_empty() {
+                            provider.extend(in p.name.as_slice());
+                        }
+                        break;
+                    }
+                    first = end;
+                }
+            }
+            if assembly {
+                let link = ChunkSeq::new[u8]();
+                imports.push(StaticImport { library: d.name, link, provider, assembly });
+                continue;
+            }
             let link = match library_link(in source.text) {
                 Option::Some(l) => l,
                 Option::None => continue,
@@ -2139,23 +2170,7 @@ fn static_imports(
             if !link.statically || same_bytes(in link.name, CPU_LINK_NAME) {
                 continue;
             }
-            let d = match scan_descriptor(in source.text) {
-                Option::Some(d) => d,
-                Option::None => continue,
-            };
-            let mut provider = ChunkSeq::new[u8]();
-            let mut first = start;
-            for j in 0..packages.len() {
-                if let Option::Some(p) = packages.try_get(j) {
-                    let end = add(first, p.vsys.len());
-                    if first <= i && i < end && !p.objects.is_empty() {
-                        provider.extend(in p.name.as_slice());
-                        break;
-                    }
-                    first = end;
-                }
-            }
-            imports.push(StaticImport { library: d.name, link: link.name, provider });
+            imports.push(StaticImport { library: d.name, link: link.name, provider, assembly });
         }
     }
     imports
@@ -2164,6 +2179,23 @@ fn static_imports(
 const JIT_LIBRARY: Str = "jit: library ";
 const OBJECTS_PROVIDER: Str = " is provided by the objects of ";
 const BUILD_OBJECTS: Str = " (`[package] objects`), which only `vesper build` links; build an executable instead";
+
+const LIB_LIBRARY: Str = "build --lib: library ";
+const ASSEMBLY_PROVIDER: Str = " is assembly of ";
+const BUILD_ASSEMBLY: Str = " (`[package] vasm`), which only `vesper build` links; build an executable instead";
+
+fn put_assembly_refusal(
+    inout err: ChunkSeq[u8],
+    in prefix: Str,
+    in library: ChunkSeq[u8],
+    in package: ChunkSeq[u8],
+) {
+    err.extend(in prefix.as_bytes());
+    err.extend(in library.as_slice());
+    err.extend(in ASSEMBLY_PROVIDER.as_bytes());
+    err.extend(in package.as_slice());
+    err.extend(in BUILD_ASSEMBLY.as_bytes());
+}
 
 // As in host_symbols, visit the called names in order. A dependency's
 // assembly or C objects are linked only by build, never by the evaluator.
@@ -2178,6 +2210,10 @@ fn object_error(
             if let Option::Some(lib) = imports.try_get(j) {
                 if !same_seq(in lib.library, in name) {
                     continue;
+                }
+                if lib.assembly {
+                    put_assembly_refusal(inout err, in JIT_LIBRARY, in name, in lib.provider);
+                    return true;
                 }
                 // The last provider of a link name wins (Imports::provide_by_objects).
                 let mut k = imports.len();
@@ -2209,6 +2245,213 @@ pub fn jit_object_error(
     let packages = discovered_native_packages(in graph);
     let imports = static_imports(in packages.as_slice(), in sources.as_slice());
     object_error(in imports.as_slice(), in called, inout err)
+}
+
+// Refuse a library build that calls into a `.vasm` library: nothing links
+// the file's object into the library.
+pub fn library_assembly_error(
+    in graph: PackageGraph,
+    in sources: ChunkSeq[ForeignSource],
+    in called: ChunkSeq[ChunkSeq[u8]],
+    inout err: ChunkSeq[u8],
+) -> bool {
+    let packages = discovered_native_packages(in graph);
+    let imports = static_imports(in packages.as_slice(), in sources.as_slice());
+    for i in 0..called.len() {
+        let name = token(in called.as_slice(), i);
+        for j in 0..imports.len() {
+            if let Option::Some(lib) = imports.try_get(j) {
+                if lib.assembly && same_seq(in lib.library, in name) {
+                    put_assembly_refusal(inout err, in LIB_LIBRARY, in name, in lib.provider);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a package of `graph` lists `.vasm` files, whose routines an
+// executable links whether or not it calls a foreign library.
+pub fn graph_has_assembly(in graph: PackageGraph) -> bool {
+    let packages = discovered_native_packages(in graph);
+    for i in 0..packages.len() {
+        if let Option::Some(p) = packages.try_get(i) {
+            for k in 0..p.vsys.len() {
+                let path = token(in p.vsys.as_slice(), k);
+                if is_assembly_path(in path.as_slice()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// `bind <name> <function> <path>`: the function of the program that
+// `extern <name> = ..;` of the `.vasm` file at `path` names. The exe builder
+// exports it under EXTERN_SYMBOL_PREFIX and its name.
+pub const PLAN_BIND: Str = "bind ";
+pub const EXTERN_SYMBOL_PREFIX: Str = "__vesper_vasm__";
+const PATH_SEPARATOR: Str = "::";
+const NAME_SEPARATOR: Str = "__";
+const ESCAPED_UNDERSCORE: Str = "_1";
+const ESCAPED_HYPHEN: Str = "_2";
+const BYTE_AT_SIGN: u8 = 64;
+const BYTE_SLASH: u8 = 47;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_HYPHEN: u8 = 45;
+const BYTE_COLON: u8 = 58;
+
+// The functions the `.vasm` files of a program name, one a line, and the
+// link plan's lines that bind them.
+pub struct ExternBindings {
+    pub functions: ChunkSeq[u8],
+    pub lines: ChunkSeq[u8],
+}
+
+pub fn no_bindings() -> ExternBindings {
+    ExternBindings { functions: ChunkSeq::new[u8](), lines: ChunkSeq::new[u8]() }
+}
+
+// Append `text` as the program writes it in a function's name.
+fn put_escaped(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == BYTE_UNDERSCORE {
+            r#out.extend(in ESCAPED_UNDERSCORE.as_bytes());
+        } else if c == BYTE_HYPHEN {
+            r#out.extend(in ESCAPED_HYPHEN.as_bytes());
+        } else {
+            r#out.push(c);
+        }
+    }
+}
+
+// The program's name of `self::<path>` in the package `package`: the item
+// itself in the root module of the root package, and otherwise the package's
+// scope and name, the modules and the item (@vesper/check-names-packages
+// `module_prefix`).
+fn function_name(in package: Slice[u8], root: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let mut nested = false;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
+            nested = true;
+        }
+    }
+    if root && !nested {
+        name.extend(in path);
+        return name;
+    }
+    let mut start: u64 = 0;
+    while start < package.len() && package.try_get(start).unwrap_or(0) == BYTE_AT_SIGN {
+        start = start +% 1;
+    }
+    let mut slash = package.len();
+    for i in start..package.len() {
+        if slash == package.len() && package.try_get(i).unwrap_or(0) == BYTE_SLASH {
+            slash = i;
+        }
+    }
+    if slash == package.len() {
+        name.extend(in NAME_SEPARATOR.as_bytes());
+        put_escaped(inout name, in package);
+    } else {
+        put_escaped(inout name, in package[start..slash]);
+        name.extend(in NAME_SEPARATOR.as_bytes());
+        put_escaped(inout name, in package[(slash +% 1)..package.len()]);
+    }
+    name.extend(in NAME_SEPARATOR.as_bytes());
+    let mut from: u64 = 0;
+    let mut i: u64 = 0;
+    while i < path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
+            put_escaped(inout name, in path[from..i]);
+            name.extend(in NAME_SEPARATOR.as_bytes());
+            i = i +% PATH_SEPARATOR.as_bytes().len();
+            from = i;
+        } else {
+            i = i +% 1;
+        }
+    }
+    put_escaped(inout name, in path[from..path.len()]);
+    name
+}
+
+fn read_bytes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// Record what the `extern` lines of the `.vasm` file at `path` name. A file
+// that does not assemble records nothing: the exe builder reports it.
+fn bind_externs(
+    inout bindings: ExternBindings,
+    in package: Slice[u8],
+    root: bool,
+    in path: Slice[u8],
+) eff [Ffi[StdFs]] {
+    let source = match read_bytes(in path) {
+        Option::Some(s) => s,
+        Option::None => return,
+    };
+    let file = assemble_file(in source.as_slice());
+    if !file.ok {
+        return;
+    }
+    for i in 0..file.assembly.imports.len() {
+        if let Option::Some(import) = file.assembly.imports.try_get(i) {
+            let written = name_of(in file.assembly, import.name_start, import.name_end);
+            let spelled = name_of(in file.assembly, import.path_start, import.path_end);
+            let function = function_name(in package, root, in spelled.as_slice());
+            bindings.lines.extend(in PLAN_BIND.as_bytes());
+            bindings.lines.extend(in written.as_slice());
+            bindings.lines.push(PLAN_SPACE);
+            bindings.lines.extend(in function.as_slice());
+            bindings.lines.push(PLAN_SPACE);
+            bindings.lines.extend(in path);
+            bindings.lines.push(PLAN_NEWLINE);
+            bindings.functions.push(PLAN_NEWLINE);
+            bindings.functions.extend(in function.as_slice());
+        }
+    }
+}
+
+// What the `.vasm` files of `graph`'s packages name for the target of `os`
+// and `triple`. Each function starts a new line, to follow the entry's.
+pub fn extern_bindings(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in triple: Slice[u8],
+) -> ExternBindings eff [Ffi[StdFs]] {
+    let mut bindings = no_bindings();
+    let target = match target_for(in os, in triple) {
+        Option::Some(t) => t,
+        Option::None => return bindings,
+    };
+    let packages = discovered_native_packages(in graph);
+    for pi in 0..packages.len() {
+        if let Option::Some(package) = packages.try_get(pi) {
+            for vi in 0..package.vsys.len() {
+                let path = expand_path(in token(in package.vsys.as_slice(), vi), in target);
+                if is_assembly_path(in path.as_slice()) && is_file_path(in path.as_slice()) {
+                    // The first package of the graph is the root.
+                    bind_externs(
+                        inout bindings,
+                        in package.name.as_slice(),
+                        pi == 0,
+                        in path.as_slice(),
+                    );
+                }
+            }
+        }
+    }
+    bindings
 }
 
 // Whether `libs` has the name `name`.
@@ -2379,6 +2622,32 @@ fn link_plan(
                         }
                     }
                     plan.extend(in PLAN_OBJECT.as_bytes());
+                    plan.extend(in path.as_slice());
+                    plan.push(PLAN_NEWLINE);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    // Every routine of a listed `.vasm` file is linked.
+    for pi in 0..packages.len() {
+        match packages.try_get(pi) {
+            Option::Some(package) => {
+                for vi in 0..package.vsys.len() {
+                    let path = expand_path(in token(in package.vsys.as_slice(), vi), in target);
+                    if !is_assembly_path(in path.as_slice()) || !is_file_path(in path.as_slice()) {
+                        continue;
+                    }
+                    // A file name must never introduce another plan record.
+                    for k in 0..path.len() {
+                        if path.try_get(k).unwrap_or(PLAN_NEWLINE) == PLAN_NEWLINE {
+                            plan.extend(in PLAN_UNRESOLVED.as_bytes());
+                            return plan;
+                        }
+                    }
+                    plan.extend(in PLAN_ASSEMBLY.as_bytes());
+                    plan.extend(in target.triple.as_slice());
+                    plan.push(PLAN_SPACE);
                     plan.extend(in path.as_slice());
                     plan.push(PLAN_NEWLINE);
                 }

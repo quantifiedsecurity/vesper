@@ -1,0 +1,154 @@
+// Component calls that hand control back to the host. After `yield_every` or
+// `yield_at_epoch`, a store runs only these: `start_instantiate` and
+// `start_call` begin, each `poll` runs the guest to its next yield, and
+// `finish_instantiate` or `finish_call` takes the outcome. The linker, the
+// component, the argument and result values and the store must stay alive
+// until then, and a store runs one pending call at a time.
+use self::error::{error_message, host_error};
+use self::memory::{WORD_BYTES, allocate, release, word_at, write_word};
+
+// A pending call's memory: the error Wasmtime writes, then the function it
+// reads or the instance it writes, then whether the call has finished.
+const SLOT_WORDS: u64 = 6;
+const SLOT_HANDLE: u64 = 8;
+const SLOT_DONE: u64 = 40;
+const DONE: u64 = 1;
+// Where the words after the store's number lie in `wasmtime_component_func_t`,
+// which begins as `wasmtime_component_instance_t` does.
+const INDEX_WORD: u64 = 8;
+const PRIVATE_INDEX_WORD: u64 = 16;
+const PRIVATE_POINTER_WORD: u64 = 24;
+const BITS_PER_HALF: u32 = 32;
+
+pub struct Pending {
+    future: u64,
+    slot: u64,
+}
+
+// Yields about every `fuel` units. The engine must count fuel. Answers the
+// error, 0 on success.
+pub fn yield_every(context: u64, fuel: u64) -> u64 eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_context_fuel_async_yield_interval(context, fuel)
+}
+
+// Yields when the engine's epoch passes the store's deadline, and moves the
+// deadline `ticks` further. The engine must have epoch interruption.
+pub fn yield_at_epoch(context: u64, ticks: u64) eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_context_epoch_deadline_async_yield_and_update(context, ticks);
+}
+
+pub fn start_instantiate(linker: u64, context: u64, component: u64) -> Pending
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let slot = allocate(SLOT_WORDS, WORD_BYTES);
+    let future = Wasmtime::wasmtime_component_linker_instantiate_async(
+        linker,
+        context,
+        component,
+        slot +% SLOT_HANDLE,
+        slot,
+    );
+    Pending { future, slot }
+}
+
+// Calls `function` on the `nargs` values at `args`, to leave `nresults` values
+// at `results`.
+pub fn start_call(
+    context: u64,
+    in function: ComponentFunction,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> Pending eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let slot = allocate(SLOT_WORDS, WORD_BYTES);
+    let handle = slot +% SLOT_HANDLE;
+    let index = wrapping_u64(function.index);
+    let private_index = wrapping_u64(function.private_index);
+    write_word(handle, function.store_id);
+    write_word(
+        handle +% INDEX_WORD,
+        index | wrapping_shl_u64(wrapping_u64(function.pad), BITS_PER_HALF),
+    );
+    write_word(
+        handle +% PRIVATE_INDEX_WORD,
+        private_index | wrapping_shl_u64(wrapping_u64(function.pointer_pad), BITS_PER_HALF),
+    );
+    write_word(handle +% PRIVATE_POINTER_WORD, function.private_pointer);
+    let future = Wasmtime::wasmtime_component_func_call_async(
+        handle,
+        context,
+        args,
+        nargs,
+        results,
+        nresults,
+        slot,
+    );
+    Pending { future, slot }
+}
+
+fn finished(slot: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    word_at(slot +% SLOT_DONE) != 0
+}
+
+// Runs the guest until it yields or finishes. True once it has finished.
+pub fn poll(in pending: Pending) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if finished(pending.slot) {
+        return true;
+    }
+    if Wasmtime::wasmtime_call_future_poll(pending.future) == 0 {
+        return false;
+    }
+    write_word(pending.slot +% SLOT_DONE, DONE);
+    true
+}
+
+// Drops a pending call, finished or not.
+pub fn cancel(sink pending: Pending) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Pending { future, slot } = pending;
+    Wasmtime::wasmtime_call_future_delete(future);
+    let error = word_at(slot);
+    if error != 0 {
+        Wasmtime::wasmtime_error_delete(error);
+    }
+    release(slot);
+}
+
+// The error of a call, 0 on success. A call that has not finished is
+// cancelled, and answers an error.
+pub fn finish_call(sink pending: Pending) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Pending { future, slot } = pending;
+    Wasmtime::wasmtime_call_future_delete(future);
+    let done = finished(slot);
+    let mut error = word_at(slot);
+    release(slot);
+    if !done && error == 0 {
+        error = host_error("the call was cancelled before it finished");
+    }
+    error
+}
+
+pub fn finish_instantiate(sink pending: Pending) -> Result[ComponentInstance, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Pending { future, slot } = pending;
+    Wasmtime::wasmtime_call_future_delete(future);
+    let done = finished(slot);
+    let error = word_at(slot);
+    let store_id = word_at(slot +% SLOT_HANDLE);
+    let rest = word_at(slot +% SLOT_HANDLE +% INDEX_WORD);
+    release(slot);
+    if error != 0 {
+        return Result::Err(error_message(error));
+    }
+    if !done {
+        return Result::Err(
+            error_message(host_error("instantiating was cancelled before it finished")),
+        );
+    }
+    Result::Ok(
+        ComponentInstance {
+            store_id,
+            index: wrapping_u32(rest),
+            pad: wrapping_u32(wrapping_shr_u64(rest, BITS_PER_HALF)),
+        },
+    )
+}

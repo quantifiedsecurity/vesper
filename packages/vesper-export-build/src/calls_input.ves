@@ -61,7 +61,16 @@ use @vesper/stage2::ffi::{jit_calls_checked, jit_imports, object_cpu_refusal};
 use @vesper/stage2::loader::PackageGraph;
 use @vesper/stage2::region_flow::builtin_region;
 use @vesper/stage2::typecheck::sort_spans;
-use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for};
+use self::{
+    ExternBindings,
+    extern_bindings,
+    foreign_inputs_with_discovery,
+    graph_has_assembly,
+    jit_object_error,
+    library_assembly_error,
+    link_plan_for,
+    no_bindings,
+};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
@@ -730,6 +739,33 @@ fn calls_input_of(
             };
         },
     };
+    // A function `extern` names is compiled with the entry, though no Vesper
+    // code need call it.
+    let bindings = if object_walk && !library {
+        bindings_of(in graph, in os, in triple)
+    } else {
+        no_bindings()
+    };
+    let refused = extern_refusal(in lw, in bindings.functions.as_slice());
+    if !refused.is_empty() {
+        return CallsInput {
+            declined: CALLS_FRONT_END,
+            err: refused,
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
+            det_float: false,
+            verified: false,
+            verifier_source: ChunkSeq::new[u8](),
+            foreign: false,
+            libraries: ChunkSeq::new[ChunkSeq[u8]](),
+            links: ChunkSeq::new[u8](),
+            entry_flags_at: 0,
+            region_entry: false,
+        };
+    }
+    let mut all_roots = ChunkSeq::new[u8]();
+    all_roots.extend(in roots);
+    all_roots.extend(in bindings.functions.as_slice());
     profile_heap(profile, in "encode_calls_input");
     let mut input = calls_input_from_lowered(
         in verifier_path,
@@ -737,7 +773,7 @@ fn calls_input_of(
         in policy,
         inout lw,
         in os,
-        in roots,
+        in all_roots.as_slice(),
         optimize,
         library,
         // Only the comparison with Rust's calls input declines a handler.
@@ -766,14 +802,25 @@ fn calls_input_of(
     }
     profile_heap(profile, in "plan_link_inputs");
     // A program that calls foreign operations links its host libraries and
-    // the objects of the packages that provide them.
-    if !input.libraries.is_empty() {
-        match graph {
-            Option::Some(g) =>
-                input.links = link_plan_for(in g, in os, in triple, in input.libraries),
-            Option::None => {},
-        }
+    // the objects of the packages that provide them, and an executable the
+    // objects of its packages' `.vasm` files.
+    match graph {
+        Option::Some(g) => {
+            if !input.libraries.is_empty()
+                || (object_walk && !library && graph_has_assembly(in g))
+            {
+                input.links = link_plan_for(in g, in os, in triple, in input.libraries);
+            }
+            if library
+                && input.declined == CALLS_OK
+                && library_assembly_error(in g, in sources, in input.libraries, inout input.err)
+            {
+                input.declined = CALLS_FRONT_END;
+            }
+        },
+        Option::None => {},
     }
+    input.links.extend(in bindings.lines.as_slice());
     let before_gates = input.links.len();
     if !foreign_gate_plan(inout lw.foreign, inout input.links) {
         input.declined = CALLS_FRONT_END;
@@ -1042,6 +1089,76 @@ fn region_executable(in lw: Lowered, entry: u32) -> bool {
 }
 
 const NEWLINE: u8 = 10;
+
+const NO_EXTERN_FUNCTION: Str = "`extern` names no function of the program: ";
+const EXTERN_SIGNATURE: Str = "a function `extern` names takes and returns integers (or returns Unit), with no generics or effects: ";
+
+fn bindings_of(
+    in graph: Option[PackageGraph],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+) -> ExternBindings eff [Ffi[StdFs]] {
+    match graph {
+        Option::Some(g) => extern_bindings(in g, in os, in triple),
+        Option::None => no_bindings(),
+    }
+}
+
+// Whether the function `name` can be called from assembly: the C convention
+// passes its parameters and result as the compiled function takes them.
+fn extern_callable(in lw: Lowered, name: u32) -> bool {
+    let f = match lw.low.ast.fns.try_get(lw.low.ast.fn_index(name)) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let effects = lw.low.ctx.types.row(f.effects);
+    if f.generic_count != 0 || effects.n != 0 || effects.tail != 0 {
+        return false;
+    }
+    let k = lw.low.ctx.world.k;
+    for i in 0..f.param_count {
+        match lw.low.ast.pms.try_get(f.param_start +% i) {
+            Option::Some(param) => if !k.is_integer(lw.low.ctx.types.name(param.ty)) {
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    let result = lw.low.ctx.types.name(f.result);
+    let empty_tuple = lw.low.ctx.types.kind(f.result) == TyKind::Tuple
+        && lw.low.ctx.types.arity(f.result) == 0;
+    k.is_integer(result) || result == k.unit || empty_tuple
+}
+
+// Why one of `functions` (each on a new line) cannot be called from
+// assembly; empty when all can.
+fn extern_refusal(in lw: Lowered, in functions: Slice[u8]) -> ChunkSeq[u8] {
+    let mut refused = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..(functions.len() +% 1) {
+        if i < functions.len() && functions.try_get(i).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        if i > start {
+            let function = functions[start..i];
+            let name = lw.low.ctx.names.lookup(in function);
+            let found = name != NO_NAME && lw.low.ast.fn_index(name) != NONE64;
+            if !found || !extern_callable(in lw, name) {
+                let why = if found {
+                    EXTERN_SIGNATURE
+                } else {
+                    NO_EXTERN_FUNCTION
+                };
+                refused.extend(in why.as_bytes());
+                refused.extend(in function);
+                return refused;
+            }
+        }
+        start = i +% 1;
+    }
+    refused
+}
+
 // The calls task flags (@vesper/codegen-calls data.ves `Task`).
 const TASK_OPTIMIZE: u64 = 1;
 const TASK_LIBRARY: u64 = 4;

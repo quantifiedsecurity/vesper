@@ -17,6 +17,7 @@ can fail.
 | RISC-V interrupt controllers against QEMU (`@vesper/silicon-host`) | register scripts and what QEMU 8.2.2 printed for them; the devicetrees of the three boards; the bare-metal interpreter that runs a script on QEMU | `tests/executable/silicon-aia`, built into an executable |
 | Accessor generator and register hazard checker (`@vesper/silicon-host`) | the generated accessor modules of four RP2040 peripherals; the digest and length of the findings of a trace over every register of the device; the vendor SVD | `tests/executable/silicon-pac`, built into an executable |
 | Hardware models (`@vesper/silicon-host`): SVD registers, SPI typestate, DMA, caches, page frames and interrupt masking | the digest and length of the transcript of each scripted section; the SVD files and devicetree the scripts read | `tests/executable/silicon-models`, built into an executable |
+| Quarry storage (`@vesper/quarry-store` and the catalog, store log, tree and transaction table packages under it) | scripts for each package's probe, the store's opening with crash images written in by `poke` lines, and the transcript of each | `tests/executable/quarry-store`, built into an executable that builds the probes with `$VESPER` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`

@@ -1,0 +1,713 @@
+// Raw typed quotation runs. A cache hit carries no host or approval
+// authority.
+use @vesper/loom-transport::flat::Token;
+use @vesper-std/fs::{IoError, kind_file, process_id, read_nofollow_limit, symlink_metadata_path};
+use @vesper/cas-store::store::object_path;
+use @vesper/loom-transport::quote::{
+    Category,
+    InputSlot,
+    InputToken,
+    MacroKind,
+    PROTOCOL_VERSION,
+    QuoteError,
+    QuoteInvocation,
+    QuoteLimits,
+    WIT_PACKAGE,
+    check_quote_invocation,
+    default_quote_limits,
+    validate_quote_limits,
+};
+use self::bytes::{copy_bytes, copy_strings, decimal, equal, text};
+use self::cas::{blob_id, id_text, is_artifact_blob, lookup, materialize, publish, put_blob};
+use self::error::{ErrorKind, RequestReason, RunnerError, failure, failure_with, quote_failure};
+use self::identity::{HostIdentity, copy_identity, is_complete, key_options, missing, same_identity};
+use self::key::{
+    DOMAIN_ARTIFACT,
+    DOMAIN_SOURCE,
+    Derivation,
+    add_input_object,
+    add_option,
+    derivation_key,
+    encode_derivation,
+    input_name,
+    mount_input_name,
+    new_derivation,
+};
+use self::measure::{executable_digest, hex_of};
+use self::quote_key::{QUOTE_KEY_SCHEMA_VERSION, QUOTE_PROFILE, canonical_quote_invocation};
+use self::quote_record::{
+    QUOTE_RECORD_SCHEMA_VERSION,
+    QuoteRecord,
+    QuoteRecordError,
+    decode_quote_record,
+    encode_quote_record,
+    quote_record_error_name,
+};
+use self::request::{
+    MacroRequest,
+    MountGrants,
+    RunKind,
+    RunnerLimits,
+    admits_metering,
+    copy_request,
+    validate_request,
+};
+use self::runner::{
+    CachePolicy,
+    CacheStatus,
+    CorruptionPolicy,
+    ExecOptions,
+    MacroRunner,
+    OUTPUT_DIR,
+    check_inputs,
+    has_error,
+    input_directory,
+    open_runner,
+    prepare_with_grants,
+};
+use self::scratch::{child, create_fresh, io_failure, push_number, remove_run};
+use self::shim::{QuoteReport, RunConfig, shim_quote};
+
+// Builder name and version of the quotation execution key.
+const QUOTE_RUNNER_NAME: Str = "vesper-forge-quotation-runner";
+const QUOTE_RUNNER_VERSION: Str = "1";
+// The derivation input naming the canonical quotation invocation.
+const QUOTE_INVOCATION_INPUT: Str = "quote-invocation";
+// A quotation run directory, followed by the process id and a counter.
+const QUOTE_RUN_PREFIX: Str = "quote-";
+// Attempts at a fresh run directory name before giving up.
+const RUN_DIRECTORY_ATTEMPTS: u64 = 32;
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+pub struct QuoteRunner {
+    pub base: MacroRunner,
+    // Upper bounds on the quotation budgets of any request.
+    pub caps: QuoteLimits,
+}
+
+pub struct PreparedQuote {
+    pub request: MacroRequest,
+    pub invocation: QuoteInvocation,
+    pub identity: HostIdentity,
+    pub limits: QuoteLimits,
+    pub component: ChunkSeq[u8],
+    // Guest paths and snapshot trees, in guest path order.
+    pub guests: ChunkSeq[ChunkSeq[u8]],
+    pub trees: ChunkSeq[ChunkSeq[u8]],
+    // The canonical derivation encoding, its key, and the names of its
+    // options and inputs.
+    pub derivation: ChunkSeq[u8],
+    pub key: ChunkSeq[u8],
+    pub input_names: ChunkSeq[ChunkSeq[u8]],
+    pub builder: ChunkSeq[u8],
+}
+
+pub struct RawQuoteExecution {
+    pub status: CacheStatus,
+    pub executed: bool,
+    pub newly_recorded: bool,
+    pub key: ChunkSeq[u8],
+    pub record_id: ChunkSeq[u8],
+    pub record: QuoteRecord,
+}
+
+struct QuoteFound {
+    id: ChunkSeq[u8],
+    record: QuoteRecord,
+}
+
+// The result of looking up a quotation: a verified entry, or whether a
+// corrupt one was passed over.
+struct QuoteLooked {
+    found: Option[QuoteFound],
+    repaired: bool,
+}
+
+pub fn open_quote_runner(
+    in shim: Slice[u8],
+    in store: Slice[u8],
+    in scratch: Slice[u8],
+) -> QuoteRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    QuoteRunner { base: open_runner(in shim, in store, in scratch), caps: default_quote_limits() }
+}
+
+pub fn set_quote_caps(inout runner.{caps}: QuoteRunner, caps: QuoteLimits) eff [Fail[RunnerError]] {
+    match validate_quote_limits(caps) {
+        Option::Some(error) => Fail::raise(quote_failure(error)),
+        Option::None => {},
+    }
+    runner.caps = caps;
+}
+
+fn request_refused(reason: RequestReason, in message: Str) -> RunnerError {
+    let mut e = failure_with(ErrorKind::ErrRequest, in message.as_bytes());
+    e.reason = reason;
+    e
+}
+
+fn kind_matches(kind: RunKind, quoted: MacroKind) -> bool {
+    match kind {
+        RunKind::RunProc => match quoted {
+            MacroKind::QuoteProc => true,
+            MacroKind::QuoteDerive => false,
+        },
+        RunKind::RunDerive => match quoted {
+            MacroKind::QuoteProc => false,
+            MacroKind::QuoteDerive => true,
+        },
+    }
+}
+
+fn same_args(in a: Slice[ChunkSeq[u8]], in b: Slice[ChunkSeq[u8]]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let same = match a.try_get(i) {
+            Option::Some(x) => match b.try_get(i) {
+                Option::Some(y) => equal(in x.as_slice(), in y.as_slice()),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+fn within_caps(limits: QuoteLimits, caps: QuoteLimits) -> bool {
+    limits.max_slots <= caps.max_slots
+        && limits.max_input_tokens <= caps.max_input_tokens
+        && limits.max_input_text_bytes <= caps.max_input_text_bytes
+        && limits.max_output_items <= caps.max_output_items
+        && limits.max_slot_occurrences <= caps.max_slot_occurrences
+        && limits.max_copied_output_text_bytes <= caps.max_copied_output_text_bytes
+        && limits.max_diagnostics <= caps.max_diagnostics
+        && limits.max_diagnostic_text_bytes <= caps.max_diagnostic_text_bytes
+        && limits.max_expanded_tokens <= caps.max_expanded_tokens
+        && limits.max_expanded_text_bytes <= caps.max_expanded_text_bytes
+        && limits.max_expanded_scopes <= caps.max_expanded_scopes
+        && limits.max_depth <= caps.max_depth
+        && limits.max_record_bytes <= caps.max_record_bytes
+        && limits.max_invocation_bytes <= caps.max_invocation_bytes
+        && limits.max_work <= caps.max_work
+}
+
+fn check(
+    in runner: QuoteRunner,
+    in request: MacroRequest,
+    in invocation: QuoteInvocation,
+    limits: QuoteLimits,
+) eff [Fail[RunnerError]] {
+    match check_quote_invocation(limits, in invocation) {
+        Option::Some(error) => Fail::raise(quote_failure(error)),
+        Option::None => {},
+    }
+    validate_request(runner.base.caps, in request);
+    if !equal(in request.entry.as_slice(), in invocation.entry.as_slice())
+        || !same_args(in request.args.as_slice(), in invocation.args.as_slice())
+        || !kind_matches(request.kind, invocation.kind)
+    {
+        Fail::raise(
+            request_refused(RequestReason::ReqMismatch, in "invocation/request mismatch"),
+        );
+    }
+    if !within_caps(limits, runner.caps) {
+        Fail::raise(request_refused(RequestReason::ReqAboveCap, in "limits exceed runner caps"));
+    }
+}
+
+pub fn copy_quote_invocation(in inv: QuoteInvocation) -> QuoteInvocation {
+    let mut slots: ChunkSeq[InputSlot] = ChunkSeq::new[InputSlot]();
+    for i in 0..inv.slots.len() {
+        match inv.slots.try_get(i) {
+            Option::Some(slot) => {
+                let mut tokens: ChunkSeq[InputToken] = ChunkSeq::new[InputToken]();
+                for j in 0..slot.tokens.len() {
+                    match slot.tokens.try_get(j) {
+                        Option::Some(t) => tokens.push(
+                            sink InputToken {
+                                kind: t.kind,
+                                text: copy_bytes(in t.text.as_slice()),
+                                reported_span: t.reported_span,
+                            },
+                        ),
+                        Option::None => {},
+                    }
+                }
+                slots.push(sink InputSlot { category: slot.category, tokens });
+            },
+            Option::None => {},
+        }
+    }
+    QuoteInvocation {
+        protocol_version: inv.protocol_version,
+        kind: inv.kind,
+        entry: copy_bytes(in inv.entry.as_slice()),
+        args: copy_strings(in inv.args),
+        slots,
+    }
+}
+
+// The JSON object members `"name":value` of the budgets, in declaration order.
+fn member(inout json: ChunkSeq[u8], in name: Str, value: u64) {
+    json.extend(in "\"".as_bytes());
+    json.extend(in name.as_bytes());
+    json.extend(in "\":".as_bytes());
+    let digits = decimal(value);
+    json.extend(in digits.as_slice());
+}
+
+fn separated_member(inout json: ChunkSeq[u8], in name: Str, value: u64) {
+    json.extend(in ",".as_bytes());
+    member(inout json, in name, value);
+}
+
+fn limits_json(limits: QuoteLimits) -> ChunkSeq[u8] {
+    let mut json = text(in "{");
+    member(inout json, in "max_slots", limits.max_slots);
+    separated_member(inout json, in "max_input_tokens", limits.max_input_tokens);
+    separated_member(inout json, in "max_input_text_bytes", limits.max_input_text_bytes);
+    separated_member(inout json, in "max_output_items", limits.max_output_items);
+    separated_member(inout json, in "max_slot_occurrences", limits.max_slot_occurrences);
+    separated_member(
+        inout json,
+        in "max_copied_output_text_bytes",
+        limits.max_copied_output_text_bytes,
+    );
+    separated_member(inout json, in "max_diagnostics", limits.max_diagnostics);
+    separated_member(inout json, in "max_diagnostic_text_bytes", limits.max_diagnostic_text_bytes);
+    separated_member(inout json, in "max_expanded_tokens", limits.max_expanded_tokens);
+    separated_member(inout json, in "max_expanded_text_bytes", limits.max_expanded_text_bytes);
+    separated_member(inout json, in "max_expanded_scopes", limits.max_expanded_scopes);
+    separated_member(inout json, in "max_depth", limits.max_depth);
+    separated_member(inout json, in "max_record_bytes", limits.max_record_bytes);
+    separated_member(inout json, in "max_invocation_bytes", limits.max_invocation_bytes);
+    separated_member(inout json, in "max_work", limits.max_work);
+    json.extend(in "}".as_bytes());
+    json
+}
+
+fn runtime_json(in request: MacroRequest) -> ChunkSeq[u8] {
+    let l = request.limits;
+    let t = l.transport;
+    let mut json = text(in "{");
+    member(inout json, in "fuel", l.fuel);
+    separated_member(inout json, in "max_memory_bytes", l.max_memory_bytes);
+    separated_member(inout json, in "max_table_elements", l.max_table_elements);
+    separated_member(inout json, in "max_instances", l.max_instances);
+    separated_member(inout json, in "max_memories", l.max_memories);
+    separated_member(inout json, in "max_tables", l.max_tables);
+    separated_member(inout json, in "max_stdio_bytes", l.max_stdio_bytes);
+    separated_member(inout json, in "max_output_bytes", l.max_output_bytes);
+    separated_member(inout json, in "max_output_entries", l.max_output_entries);
+    json.extend(in ",\"wall_clock_backstop\":{".as_bytes());
+    member(inout json, in "secs", l.wall_clock_backstop_ns / NANOS_PER_SECOND);
+    separated_member(inout json, in "nanos", l.wall_clock_backstop_ns % NANOS_PER_SECOND);
+    json.extend(in "},\"transport\":{".as_bytes());
+    member(inout json, in "max_tokens", t.max_tokens);
+    separated_member(inout json, in "max_text_bytes", t.max_text_bytes);
+    separated_member(inout json, in "max_scopes_per_token", t.max_scopes_per_token);
+    separated_member(inout json, in "max_total_scopes", t.max_total_scopes);
+    separated_member(inout json, in "max_diagnostics", t.max_diagnostics);
+    json.extend(in "}}".as_bytes());
+    json
+}
+
+fn determinism_json(in request: MacroRequest) -> ChunkSeq[u8] {
+    let d = request.determinism;
+    let mut json = text(in "{");
+    member(inout json, in "wall_clock_ns", d.wall_clock_ns);
+    separated_member(inout json, in "monotonic_ns", d.monotonic_ns);
+    separated_member(inout json, in "random_seed", d.random_seed);
+    json.extend(in "}".as_bytes());
+    json
+}
+
+fn option(
+    inout d.{option_keys, option_values}: Derivation,
+    in name: Str,
+    sink value: ChunkSeq[u8],
+) {
+    add_option(inout d, text(in name), sink value);
+}
+
+// The inputs of a quotation's execution key.
+fn quote_derivation(
+    in identity: HostIdentity,
+    in request: MacroRequest,
+    limits: QuoteLimits,
+    in component: Slice[u8],
+    in invocation: Slice[u8],
+    in guests: Slice[ChunkSeq[u8]],
+    in trees: Slice[ChunkSeq[u8]],
+) -> Derivation {
+    let mut d = new_derivation(in QUOTE_RUNNER_NAME.as_bytes(), in QUOTE_RUNNER_VERSION.as_bytes());
+    key_options(in identity, inout d.option_keys, inout d.option_values);
+    option(inout d, in "quote.key-schema", decimal(QUOTE_KEY_SCHEMA_VERSION));
+    option(inout d, in "quote.profile", text(in QUOTE_PROFILE));
+    option(inout d, in "quote.wit-package", text(in WIT_PACKAGE));
+    option(inout d, in "quote.wit-blake3", copy_bytes(in identity.quote_wit_digest.as_slice()));
+    option(inout d, in "quote.protocol", decimal(widen_u64(PROTOCOL_VERSION)));
+    option(inout d, in "quote.record-schema", decimal(widen_u64(QUOTE_RECORD_SCHEMA_VERSION)));
+    option(inout d, in "quote.limits", limits_json(limits));
+    option(inout d, in "quote.runtime", runtime_json(in request));
+    option(inout d, in "quote.determinism", determinism_json(in request));
+    add_input_object(inout d, input_name(0), in component);
+    add_input_object(inout d, text(in QUOTE_INVOCATION_INPUT), in invocation);
+    for i in 0..guests.len() {
+        match guests.try_get(i) {
+            Option::Some(guest) => match trees.try_get(i) {
+                Option::Some(tree) => {
+                    add_input_object(
+                        inout d,
+                        mount_input_name(in guest.as_slice()),
+                        in tree.as_slice(),
+                    );
+                },
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    d
+}
+
+fn record_failure(error: QuoteRecordError) -> RunnerError {
+    match error {
+        QuoteRecordError::QrTransport(inner) => quote_failure(inner),
+        other => failure_with(ErrorKind::ErrQuote, in quote_record_error_name(other).as_bytes()),
+    }
+}
+
+pub fn prepare_quote_with_grants(
+    in runner: QuoteRunner,
+    in request: MacroRequest,
+    in invocation: QuoteInvocation,
+    limits: QuoteLimits,
+    in grants: ChunkSeq[MountGrants],
+) -> PreparedQuote eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    check(in runner, in request, in invocation, limits);
+    // The whole structured encoding is bounded before any snapshot or copy.
+    let canonical = handle Fail[QuoteRecordError] in {
+        canonical_quote_invocation(in invocation, limits)
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(record_failure(e)),
+    };
+    // Only the verified snapshots of the flat preparation are reused, never
+    // its key or flat invocation.
+    let flat = prepare_with_grants(
+        in runner.base,
+        in request,
+        sink ChunkSeq::new[Token](),
+        in grants,
+    );
+    let store = copy_bytes(in runner.base.store.as_slice());
+    let invocation_id = put_blob(in store.as_slice(), DOMAIN_SOURCE, in canonical.as_slice());
+    let derivation = quote_derivation(
+        in runner.base.identity,
+        in request,
+        limits,
+        in flat.component.as_slice(),
+        in invocation_id.as_slice(),
+        in flat.guests.as_slice(),
+        in flat.trees.as_slice(),
+    );
+    let encoded = encode_derivation(in derivation);
+    let key = derivation_key(in encoded.as_slice());
+    PreparedQuote {
+        request: copy_request(in request),
+        invocation: copy_quote_invocation(in invocation),
+        identity: copy_identity(in runner.base.identity),
+        limits,
+        component: copy_bytes(in flat.component.as_slice()),
+        guests: copy_strings(in flat.guests),
+        trees: copy_strings(in flat.trees),
+        derivation: encoded,
+        key,
+        input_names: copy_strings(in derivation.input_names),
+        builder: copy_bytes(in derivation.builder.as_slice()),
+    }
+}
+
+pub fn prepare_quote(
+    in runner: QuoteRunner,
+    in request: MacroRequest,
+    in invocation: QuoteInvocation,
+    limits: QuoteLimits,
+) -> PreparedQuote eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    let grants = ChunkSeq::new[MountGrants]();
+    prepare_quote_with_grants(in runner, in request, in invocation, limits, in grants)
+}
+
+fn corrupt(in message: Str) -> RunnerError {
+    failure_with(ErrorKind::ErrCorruptCache, in message.as_bytes())
+}
+
+fn lookup_record(in runner: QuoteRunner, in prepared: PreparedQuote) -> Option[QuoteFound]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    let id = lookup(in runner.base.store.as_slice(), in prepared.derivation.as_slice());
+    if id.is_empty() {
+        return Option::None;
+    }
+    if !is_artifact_blob(in id.as_slice(), DOMAIN_ARTIFACT) {
+        Fail::raise(corrupt(in "not an artifact blob"));
+    }
+    let path = object_path(in runner.base.store.as_slice(), in id.as_slice());
+    let cap = prepared.limits.max_record_bytes;
+    // A link or a FIFO is refused before it is opened.
+    let kind = handle Fail[IoError] in {
+        let m = symlink_metadata_path(in path.as_slice());
+        m.kind
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(io_failure(in "inspect", in path.as_slice(), e)),
+    };
+    if kind != kind_file() {
+        Fail::raise(corrupt(in "raw object kind/size"));
+    }
+    let opened = handle Fail[IoError] in {
+        read_nofollow_limit(in path.as_slice(), cap +% 1)
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(io_failure(in "read", in path.as_slice(), e)),
+    };
+    if !opened.id.regular || opened.id.size > cap || opened.bytes.len() > cap {
+        Fail::raise(corrupt(in "raw object kind/size"));
+    }
+    let actual = blob_id(DOMAIN_ARTIFACT, in opened.bytes.as_slice());
+    if !equal(in actual.as_slice(), in id.as_slice()) {
+        Fail::raise(corrupt(in "raw object hash"));
+    }
+    let record = handle Fail[QuoteRecordError] in {
+        decode_quote_record(
+            in opened.bytes.as_slice(),
+            prepared.limits,
+            prepared.invocation.slots.len(),
+            prepared.request.limits.max_stdio_bytes,
+        )
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(record_failure(e)),
+    };
+    if !equal(in record.key.as_slice(), in prepared.key.as_slice()) {
+        Fail::raise(corrupt(in "raw record execution key"));
+    }
+    if !admits_metering(prepared.request.limits, record.fuel_consumed, record.peak_memory_bytes) {
+        Fail::raise(corrupt(in "raw record metering exceeds the request"));
+    }
+    Option::Some(QuoteFound { id, record })
+}
+
+fn quote_directory(inout runner.{runs, scratch}: MacroRunner) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[RunnerError]] {
+    for _ in 0..RUN_DIRECTORY_ATTEMPTS {
+        let mut name = text(in QUOTE_RUN_PREFIX);
+        push_number(inout name, widen_u64(process_id()));
+        name.extend(in "-".as_bytes());
+        push_number(inout name, runner.runs);
+        runner.runs +%= 1;
+        let path = child(in runner.scratch.as_slice(), in name.as_slice());
+        if create_fresh(in path.as_slice()) {
+            return path;
+        }
+    }
+    Fail::raise(request_refused(RequestReason::ReqNone, in "scratch collisions"))
+}
+
+fn run_in(
+    inout runner.{executions, shim_digest, shim_executable, store}: MacroRunner,
+    in prepared: PreparedQuote,
+    in dir: Slice[u8],
+) -> QuoteRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let store = copy_bytes(in runner.store.as_slice());
+    let output = child(in dir, in OUTPUT_DIR.as_bytes());
+    let _ = create_fresh(in output.as_slice());
+    let mut guests: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut hosts: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..prepared.guests.len() {
+        let dest = input_directory(in dir, i);
+        match prepared.trees.try_get(i) {
+            Option::Some(tree) =>
+                materialize(in store.as_slice(), in tree.as_slice(), in dest.as_slice(), in dir),
+            Option::None => {},
+        }
+        match prepared.guests.try_get(i) {
+            Option::Some(guest) => guests.push(sink copy_bytes(in guest.as_slice())),
+            Option::None => {},
+        }
+        hosts.push(sink dest);
+    }
+    let config = RunConfig {
+        r#out: output,
+        guests,
+        hosts,
+        limits: prepared.request.limits,
+        determinism: prepared.request.determinism,
+    };
+    runner.executions +%= 1;
+    let report = shim_quote(
+        in runner.shim_executable.as_slice(),
+        in prepared.request.component.as_slice(),
+        in config,
+        in prepared.invocation,
+        prepared.limits,
+    );
+    let now = executable_digest(in runner.shim_executable.as_slice());
+    if !equal(in now.as_slice(), in runner.shim_digest.as_slice()) {
+        Fail::raise(failure(ErrorKind::ErrIdentityMismatch));
+    }
+    let QuoteReport {
+        fuel,
+        peak_memory,
+        ok,
+        outcome,
+        stdout: standard,
+        stderr: errors,
+        outputs,
+    } = report;
+    if !ok || has_error(in outcome.diagnostics) {
+        let mut e = failure(ErrorKind::ErrGuestFailed);
+        e.diagnostics = outcome.diagnostics;
+        Fail::raise(sink e);
+    }
+    if outputs.len() > 0 {
+        let mut e = failure(ErrorKind::ErrOutputFiles);
+        e.names = outputs;
+        Fail::raise(sink e);
+    }
+    check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
+    QuoteRecord {
+        key: copy_bytes(in prepared.key.as_slice()),
+        fuel_consumed: fuel,
+        peak_memory_bytes: peak_memory,
+        outcome,
+        stdout: standard,
+        stderr: errors,
+    }
+}
+
+fn run(inout runner: QuoteRunner, in prepared: PreparedQuote) -> QuoteRecord
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    let dir = quote_directory(inout runner.base);
+    let record = handle Fail[RunnerError] in {
+        run_in(inout runner.base, in prepared, in dir.as_slice())
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            remove_run(in dir.as_slice());
+            Fail::raise(sink e)
+        },
+    };
+    remove_run(in dir.as_slice());
+    record
+}
+
+// The raw result for `prepared`, from a verified record or by executing it.
+pub fn execute_quote(
+    inout runner: QuoteRunner,
+    in prepared: PreparedQuote,
+    options: ExecOptions,
+) -> RawQuoteExecution
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    if !same_identity(in prepared.identity, in runner.base.identity) {
+        Fail::raise(failure(ErrorKind::ErrIdentityMismatch));
+    }
+    check(in runner, in prepared.request, in prepared.invocation, prepared.limits);
+    let cached = match options.cache {
+        CachePolicy::CacheUncached => false,
+        _ => true,
+    };
+    if cached && !is_complete(in runner.base.identity) {
+        let mut e = failure(ErrorKind::ErrIncompleteIdentity);
+        e.names = missing(in runner.base.identity);
+        Fail::raise(sink e);
+    }
+    let looked = if cached {
+        handle Fail[RunnerError] in {
+            let found = lookup_record(in runner, in prepared);
+            QuoteLooked { found, repaired: false }
+        } with {
+            return v => v,
+            raise(e, _k) => {
+                match options.on_corrupt {
+                    CorruptionPolicy::CorruptFail => Fail::raise(sink e),
+                    CorruptionPolicy::CorruptRerun => {
+                        QuoteLooked { found: Option::None, repaired: true }
+                    },
+                }
+            },
+        }
+    } else {
+        QuoteLooked { found: Option::None, repaired: false }
+    };
+    let QuoteLooked { found: existing, repaired } = looked;
+    let reuse = match options.cache {
+        CachePolicy::CacheReadWrite => true,
+        _ => false,
+    };
+    let previous = match existing {
+        Option::Some(found) => {
+            if reuse {
+                let QuoteFound { id, record } = found;
+                return RawQuoteExecution {
+                    status: CacheStatus::StatusHit,
+                    executed: false,
+                    newly_recorded: false,
+                    key: copy_bytes(in prepared.key.as_slice()),
+                    record_id: id,
+                    record,
+                };
+            }
+            copy_bytes(in found.id.as_slice())
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let record = run(inout runner, in prepared);
+    let bytes = handle Fail[QuoteRecordError] in {
+        encode_quote_record(
+            in record,
+            prepared.limits,
+            prepared.invocation.slots.len(),
+            prepared.request.limits.max_stdio_bytes,
+        )
+    } with {
+        return v => v,
+        raise(e, _k) => Fail::raise(record_failure(e)),
+    };
+    let record_id = blob_id(DOMAIN_ARTIFACT, in bytes.as_slice());
+    let mut newly_recorded = false;
+    if cached {
+        if previous.len() > 0 && !equal(in previous.as_slice(), in record_id.as_slice()) {
+            Fail::raise(failure(ErrorKind::ErrDivergent));
+        }
+        let store = copy_bytes(in runner.base.store.as_slice());
+        let _ = put_blob(in store.as_slice(), DOMAIN_ARTIFACT, in bytes.as_slice());
+        newly_recorded = publish(
+            in store.as_slice(),
+            in prepared.derivation.as_slice(),
+            in record_id.as_slice(),
+        );
+    }
+    let status = if !cached {
+        CacheStatus::StatusUncached
+    } else if repaired {
+        CacheStatus::StatusRepaired
+    } else if reuse {
+        CacheStatus::StatusMiss
+    } else {
+        CacheStatus::StatusVerified
+    };
+    RawQuoteExecution {
+        status,
+        executed: true,
+        newly_recorded,
+        key: copy_bytes(in prepared.key.as_slice()),
+        record_id,
+        record,
+    }
+}

@@ -1,0 +1,446 @@
+// The wrappers of properties that draw from a `ChoiceTape` (manuscript §22.2):
+// those with a parameter that is not a scalar and those whose row holds
+// `FuzzSource`. A wrapper draws each argument as
+// an `Arbitrary` value and calls the test, so that the whole case is one
+// function of the tape. It is appended to the source, which leaves every byte
+// of the source where it was.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{Ast, FnNode, ParamNode, list_at, list_len};
+use @vesper/test-runner::source::{discover_input, function_of, name_bytes, signature_of};
+use @vesper/test-runner::util::push_decimal;
+use super::tests::{
+    Discovery,
+    KIND_PROPERTY,
+    ROW_ENTRY_END,
+    ROW_ENTRY_START,
+    ROW_ITEM,
+    ROW_KIND,
+    ROW_WORDS,
+    discover_unit,
+};
+
+// The function that draws the arguments and calls the test, and the one that
+// draws them and returns them, for the counterexample.
+pub const PROPERTY_WRAPPER: Str = "vesper_property_";
+pub const DRAWN_WRAPPER: Str = "vesper_drawn_";
+
+const FUZZ_SOURCE: Str = "FuzzSource";
+const FUZZ_PROP_MARKER: Str = "@fuzz_prop";
+const TEST_MARKER: Str = "@test";
+// A function so named is a test without an attribute (discover.ves).
+const LEGACY_TEST_PREFIX: Str = "test_";
+// The mode a parameter has when none is written.
+const PASS_IN: Str = "in";
+const EFFECT_KEYWORD: Str = "eff";
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const CLOSE_PAREN: u8 = 41;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// The wrappers to append and the names of the tests they wrap, one per line.
+pub struct Wrappers {
+    text: ChunkSeq[u8],
+    names: ChunkSeq[u8],
+}
+
+pub fn no_wrappers() -> Wrappers {
+    Wrappers { text: ChunkSeq::new[u8](), names: ChunkSeq::new[u8]() }
+}
+
+// Whether the source may hold a test: what the wrappers are worth looking for in.
+pub fn may_hold_properties(in source: Slice[u8]) -> bool {
+    holds(in source, in TEST_MARKER.as_bytes())
+        || holds(in source, in FUZZ_PROP_MARKER.as_bytes())
+        || holds(in source, in LEGACY_TEST_PREFIX.as_bytes())
+}
+
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if text.len() < part.len() {
+        return false;
+    }
+    for at in 0..((text.len() -% part.len()) +% 1) {
+        if matches_at(in text, at, in part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_at(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if (at +% part.len()) > text.len() {
+        return false;
+    }
+    for i in 0..part.len() {
+        if text.try_get(at +% i) != part.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == UNDERSCORE
+}
+
+fn put(inout into: ChunkSeq[u8], in text: Str) {
+    into.extend(in text.as_bytes());
+}
+
+// `text` without blanks at either end.
+fn trimmed(in text: Slice[u8]) -> (u64, u64) {
+    let mut from: u64 = 0;
+    let mut to = text.len();
+    while from < to && is_blank(text.try_get(from).unwrap_or(0)) {
+        from = from +% 1;
+    }
+    while to > from && is_blank(text.try_get(to -% 1).unwrap_or(0)) {
+        to = to -% 1;
+    }
+    (from, to)
+}
+
+fn is_scalar_type(in text: Slice[u8]) -> bool {
+    same(in text, in "u8")
+        || same(in text, in "u16")
+        || same(in text, in "u32")
+        || same(in text, in "u64")
+        || same(in text, in "i8")
+        || same(in text, in "i16")
+        || same(in text, in "i32")
+        || same(in text, in "i64")
+        || same(in text, in "bool")
+}
+
+fn same(in text: Slice[u8], in word: Str) -> bool {
+    text.len() == word.len() && matches_at(in text, 0, in word.as_bytes())
+}
+
+// A parameter as written: the call marker (`in`, `sink`, `inout`, or none)
+// and its type.
+struct Parameter {
+    marker: ChunkSeq[u8],
+    ty: ChunkSeq[u8],
+}
+
+// The word at `from`, as a range.
+fn word_end(in text: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < text.len() && is_word(text.try_get(at).unwrap_or(0)) {
+        at = at +% 1;
+    }
+    at
+}
+
+// `in x: T` as its marker and type, or None when the text is not of that shape.
+fn parameter_of(in text: Slice[u8]) -> Option[Parameter] {
+    let (start, stop) = trimmed(in text);
+    let mut at = start;
+    let mut marker = ChunkSeq::new[u8]();
+    loop {
+        let end = word_end(in text, at);
+        let word = text[at..end];
+        if same(in word, in "in") || same(in word, in "sink") || same(in word, in "inout") {
+            marker.extend(in word);
+        } else if !same(in word, in "mut") {
+            break;
+        }
+        at = end;
+        while at < stop && is_blank(text.try_get(at).unwrap_or(0)) {
+            at = at +% 1;
+        }
+    }
+    while at < stop && text.try_get(at) != Option::Some(COLON) {
+        at = at +% 1;
+    }
+    if at >= stop {
+        return Option::None;
+    }
+    let rest = text[(at +% 1)..stop];
+    let (from, to) = trimmed(in rest);
+    let mut ty = ChunkSeq::new[u8]();
+    ty.extend(in rest[from..to]);
+    Option::Some(Parameter { marker, ty })
+}
+
+// The `[` of the signature's effect row, after the keyword `eff`.
+fn effect_row_at(in signature: Slice[u8]) -> Option[u64] {
+    for at in 0..signature.len() {
+        if !matches_at(in signature, at, in EFFECT_KEYWORD.as_bytes()) {
+            continue;
+        }
+        if at != 0 && is_word(signature.try_get(at -% 1).unwrap_or(0)) {
+            continue;
+        }
+        let mut next = at +% EFFECT_KEYWORD.len();
+        while next < signature.len() && is_blank(signature.try_get(next).unwrap_or(0)) {
+            next = next +% 1;
+        }
+        if signature.try_get(next) == Option::Some(OPEN_BRACKET) {
+            return Option::Some(next);
+        }
+    }
+    Option::None
+}
+
+// The signature with `FuzzSource` in its effect row.
+fn drawing_signature(in signature: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    if holds(in signature, in FUZZ_SOURCE.as_bytes()) {
+        r#out.extend(in signature);
+        return r#out;
+    }
+    let open = match effect_row_at(in signature) {
+        Option::Some(open) => open,
+        Option::None => {
+            let mut cut = signature.len();
+            for at in 0..signature.len() {
+                if at != 0 && is_word(signature.try_get(at -% 1).unwrap_or(0)) {
+                    continue;
+                }
+                let is_where = matches_at(in signature, at, in "where".as_bytes())
+                    && (at +% 5 >= signature.len()
+                        || !is_word(signature.try_get(at +% 5).unwrap_or(0)));
+                let is_ensures = matches_at(in signature, at, in "ensures".as_bytes())
+                    && (at +% 7 >= signature.len()
+                        || !is_word(signature.try_get(at +% 7).unwrap_or(0)));
+                if is_where || is_ensures {
+                    cut = at;
+                    while cut > 0 && is_blank(signature.try_get(cut -% 1).unwrap_or(0)) {
+                        cut = cut -% 1;
+                    }
+                    break;
+                }
+            }
+            r#out.extend(in signature[0..cut]);
+            put(inout r#out, " eff [FuzzSource]");
+            r#out.extend(in signature[cut..signature.len()]);
+            return r#out;
+        },
+    };
+    r#out.extend(in signature[0..(open +% 1)]);
+    let mut next = open +% 1;
+    while next < signature.len() && is_blank(signature.try_get(next).unwrap_or(0)) {
+        next = next +% 1;
+    }
+    put(inout r#out, "FuzzSource");
+    if signature.try_get(next) != Option::Some(CLOSE_BRACKET) {
+        put(inout r#out, ", ");
+    }
+    r#out.extend(in signature[(open +% 1)..signature.len()]);
+    r#out
+}
+
+// The `let` of argument `index`.
+fn put_draw(inout into: ChunkSeq[u8], in parameter: Parameter, index: u64) {
+    put(inout into, "    let ");
+    if same(in parameter.marker.as_slice(), in "inout") {
+        put(inout into, "mut ");
+    }
+    put(inout into, "a");
+    push_decimal(inout into, index);
+    put(inout into, ": ");
+    into.extend(in parameter.ty.as_slice());
+    put(inout into, " = arbitrary_value();\n");
+}
+
+// The parameters of `f`, or None when one is not written `name: Type`.
+fn parameters_of(in source: Slice[u8], in a: Ast, f: FnNode) -> Option[ChunkSeq[Parameter]] {
+    let mut parameters = ChunkSeq::new[Parameter]();
+    for i in 0..list_len(in a, f.params) {
+        let param = a.params.get_or(
+            idx_from_raw[ParamNode](list_at(in a, f.params, i)),
+            ParamNode {
+                name: 0,
+                pass: 0,
+                projections: 0,
+                projection_passes: 0,
+                ty: 0,
+                start: 0,
+                end: 0,
+            },
+        );
+        let from = widen_u64(param.start);
+        let to = widen_u64(param.end);
+        if from > to || to > source.len() {
+            return Option::None;
+        }
+        parameters.push(parameter_of(in source[from..to])?);
+    }
+    Option::Some(parameters)
+}
+
+// The wrappers of the property test `f`, appended to `wrappers` when it draws.
+fn wrap_test(in source: Slice[u8], in a: Ast, f: FnNode, inout wrappers: Wrappers) {
+    if list_len(in a, f.generics) != 0 {
+        return;
+    }
+    let name = name_bytes(in a, f.name);
+    let signature = match signature_of(in source, in name.as_slice(), widen_u64(f.start)) {
+        Option::Some(s) => s,
+        Option::None => return,
+    };
+    let parameters = match parameters_of(in source, in a, f) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    let mut draws = holds(in signature.as_slice(), in FUZZ_SOURCE.as_bytes());
+    for i in 0..parameters.len() {
+        match parameters.try_get(i) {
+            Option::Some(p) => {
+                let borrowed = p.marker.is_empty() || same(in p.marker.as_slice(), in PASS_IN);
+                if !borrowed || !is_scalar_type(in p.ty.as_slice()) {
+                    draws = true;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    if !draws {
+        return;
+    }
+    wrappers.names.extend(in name.as_slice());
+    wrappers.names.push(NEWLINE);
+    let sig = drawing_signature(in signature.as_slice());
+    put(inout wrappers.text, "\nfn ");
+    put(inout wrappers.text, PROPERTY_WRAPPER);
+    wrappers.text.extend(in name.as_slice());
+    put(inout wrappers.text, "()");
+    // A unit signature starts at the keyword.
+    wrappers.text.push(SPACE);
+    wrappers.text.extend(in sig.as_slice());
+    put(inout wrappers.text, " {\n");
+    let count = parameters.len();
+    for i in 0..count {
+        match parameters.try_get(i) {
+            Option::Some(p) => put_draw(inout wrappers.text, in p, i),
+            Option::None => {},
+        };
+    }
+    put(inout wrappers.text, "    ");
+    wrappers.text.extend(in name.as_slice());
+    put(inout wrappers.text, "(");
+    for i in 0..count {
+        if i != 0 {
+            put(inout wrappers.text, ", ");
+        }
+        if let Option::Some(p) = parameters.try_get(i) {
+            if !p.marker.is_empty() {
+                wrappers.text.extend(in p.marker.as_slice());
+                wrappers.text.push(SPACE);
+            }
+        }
+        put(inout wrappers.text, "a");
+        push_decimal(inout wrappers.text, i);
+    }
+    put(inout wrappers.text, ")\n}\n");
+    if count == 0 {
+        return;
+    }
+    put(inout wrappers.text, "\nfn ");
+    put(inout wrappers.text, DRAWN_WRAPPER);
+    wrappers.text.extend(in name.as_slice());
+    // One argument is paired with a unit, so that every counterexample renders
+    // as a tuple.
+    put(inout wrappers.text, "() -> (");
+    for i in 0..count {
+        if i != 0 {
+            put(inout wrappers.text, ", ");
+        }
+        if let Option::Some(p) = parameters.try_get(i) {
+            wrappers.text.extend(in p.ty.as_slice());
+        }
+    }
+    if count == 1 {
+        put(inout wrappers.text, ", ()");
+    }
+    put(inout wrappers.text, ") eff [FuzzSource] {\n");
+    for i in 0..count {
+        match parameters.try_get(i) {
+            Option::Some(p) => put_draw(inout wrappers.text, in p, i),
+            Option::None => {},
+        };
+    }
+    put(inout wrappers.text, "    (");
+    for i in 0..count {
+        if i != 0 {
+            put(inout wrappers.text, ", ");
+        }
+        put(inout wrappers.text, "a");
+        push_decimal(inout wrappers.text, i);
+    }
+    if count == 1 {
+        put(inout wrappers.text, ", ()");
+    }
+    put(inout wrappers.text, ")\n}\n");
+}
+
+// The wrappers of the discovered properties of `a`, whose source is `source`.
+pub fn wrappers_of(in source: Slice[u8], in a: Ast, in rows: Slice[u64]) -> Wrappers {
+    let mut wrappers = no_wrappers();
+    let total = rows.len() / ROW_WORDS;
+    for t in 0..total {
+        let at = t *% ROW_WORDS;
+        let item = rows.try_get(at +% ROW_ITEM).unwrap_or(0);
+        let f = match function_of(in a, item) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        if rows.try_get(at +% ROW_KIND) != Option::Some(KIND_PROPERTY) {
+            continue;
+        }
+        wrap_test(in source, in a, f, inout wrappers);
+    }
+    wrappers
+}
+
+// `wrappers_of` of a source that has not been discovered yet, as a package's
+// file is before the load.
+pub fn source_wrappers(in source: Slice[u8], in a: Ast) -> Wrappers {
+    if !may_hold_properties(in source) {
+        return no_wrappers();
+    }
+    let none = ChunkSeq::new[u64]();
+    let names = ChunkSeq::new[u8]();
+    let input = discover_input(in source, in a, in none.as_slice(), in names.as_slice());
+    match discover_unit(in input.as_slice(), in a) {
+        Discovery::FoundUnit(_, rows, _) => wrappers_of(in source, in a, in rows.as_slice()),
+        _ => no_wrappers(),
+    }
+}
+
+// Whether `entry` is one of the names, one per line.
+pub fn is_wrapped(in names: Slice[u8], in entry: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..names.len() {
+        if names.try_get(i) != Option::Some(NEWLINE) {
+            continue;
+        }
+        let name = names[start..i];
+        if name.len() == entry.len() && matches_at(in name, 0, in entry) {
+            return true;
+        }
+        start = i +% 1;
+    }
+    false
+}

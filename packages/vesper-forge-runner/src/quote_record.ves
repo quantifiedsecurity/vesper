@@ -1,0 +1,496 @@
+// The raw record of one structured quotation, "VFRQ" schema 1:
+//
+//   magic "VFRQ" | schema u32 | key [32] | fuel u64 | peak-memory u64
+//   | items u32 | diagnostics u32 | stdout u32 | stderr u32
+//   | item*        tag 1: input slot u32
+//                  tag 0: kind u8, delim u8, has-span u8, span 3*u32,
+//                         has-claim u8, claim 2*u32, text-len u32, text
+//   | diagnostic*  severity u8, has-span u8, span 3*u32, text-len u32, text
+//   | stdout | stderr
+use @vesper/loom-transport::flat::{DefId, Diagnostic, Severity, Span, TokenKind};
+use @vesper/forge-runner-kernels::{
+    forge_quote_preflight_work,
+    forge_vfrq_check_header,
+    forge_vfrq_check_optional_claim,
+    forge_vfrq_check_optional_span,
+    forge_vfrq_write_header,
+};
+use @vesper/forge-runner-kernels::wire_codec::{
+    VFRQ_COUNT_DIAGNOSTICS,
+    VFRQ_COUNT_FUEL,
+    VFRQ_COUNT_ITEMS,
+    VFRQ_COUNT_PEAK_MEMORY,
+    VFRQ_COUNT_STDERR,
+    VFRQ_COUNT_STDOUT,
+    VFRQ_OUT_COUNTS_MIN,
+};
+use @vesper/loom-transport::quote::{
+    GeneratedToken,
+    QuoteError,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+    check_quote_outcome,
+    valid_token,
+    validate_quote_limits,
+};
+use self::bytes::{Cursor, copy_bytes, cursor, push_u32, take_bytes, take_u32, take_u8};
+use self::record::{
+    ABSENT,
+    KEY_BYTES,
+    KEY_OFFSET,
+    PRESENT,
+    kind_of_tags,
+    kind_tags,
+    push_claim,
+    push_span,
+    severity_of_tag,
+    severity_tag,
+    take_span,
+};
+
+pub const QUOTE_RECORD_SCHEMA_VERSION: u32 = 1;
+const HEADER_BYTES: u64 = 72;
+const SPAN_BYTES: u64 = 12;
+const CLAIM_BYTES: u64 = 8;
+const INPUT_SLOT_ITEM_BYTES: u64 = 5;
+const GENERATED_ITEM_FIXED_BYTES: u64 = 29;
+const DIAGNOSTIC_FIXED_BYTES: u64 = 18;
+const GENERATED_ITEM_TAG: u8 = 0;
+const INPUT_SLOT_ITEM_TAG: u8 = 1;
+const OK: u8 = 0;
+const ERR_RECORD_BUDGET: u8 = 1;
+const ERR_TRUNCATED: u8 = 2;
+const ERR_BAD_MAGIC: u8 = 3;
+const ERR_VERSION: u8 = 4;
+const ERR_OVER_ITEMS: u8 = 5;
+const ERR_OVER_DIAGS: u8 = 6;
+const ERR_OVER_STDOUT: u8 = 7;
+const ERR_OVER_STDERR: u8 = 8;
+const ERR_WORK_BUDGET: u8 = 10;
+const WORK_OK: u8 = 0;
+const WORK_OVERFLOW: u8 = 1;
+const OPTION_BAD_TAG: u8 = 1;
+const OPTION_NON_CANONICAL: u8 = 2;
+
+pub struct QuoteRecord {
+    pub key: ChunkSeq[u8],
+    pub fuel_consumed: u64,
+    pub peak_memory_bytes: u64,
+    pub outcome: QuoteOutcome,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+}
+
+pub copy enum QuoteRecordError {
+    QrTransport(QuoteError),
+    QrTruncated,
+    QrMagic,
+    QrVersion,
+    QrTag,
+    QrNonCanonical,
+    QrLength,
+    QrErrorDiagnostic,
+}
+
+fn budget(resource: Resource) -> QuoteRecordError {
+    QuoteRecordError::QrTransport(QuoteError::QeBudget(resource))
+}
+
+fn bound(n: u64, cap: u64, resource: Resource) eff [Fail[QuoteRecordError]] {
+    if n > cap {
+        Fail::raise(budget(resource));
+    }
+}
+
+fn add(a: u64, b: u64) -> u64 eff [Fail[QuoteRecordError]] {
+    if a > (18446744073709551615 -% b) {
+        Fail::raise(QuoteRecordError::QrLength);
+    }
+    a +% b
+}
+
+fn preflight_work(bytes: u64, nodes: u64, limits: QuoteLimits) eff [Fail[QuoteRecordError]] {
+    let code = forge_quote_preflight_work(bytes, nodes, limits.max_work);
+    if code == WORK_OK {
+        return;
+    }
+    if code == WORK_OVERFLOW {
+        Fail::raise(QuoteRecordError::QrLength);
+    }
+    Fail::raise(budget(Resource::ResWork));
+}
+
+fn has_error_diagnostic(in diagnostics: Slice[Diagnostic]) -> bool {
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => match d.severity {
+                Severity::SevError => return true,
+                _ => {},
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn encoded_size(in r: QuoteRecord) -> u64 eff [Fail[QuoteRecordError]] {
+    let mut n = add(HEADER_BYTES, add(r.stdout.len(), r.stderr.len()));
+    for i in 0..r.outcome.items.len() {
+        match r.outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemInputSlot(_) => n = add(n, INPUT_SLOT_ITEM_BYTES),
+                QuoteItem::ItemGenerated(t) => {
+                    n = add(n, add(GENERATED_ITEM_FIXED_BYTES, t.text.len()));
+                },
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.diagnostics.len() {
+        match r.outcome.diagnostics.try_get(i) {
+            Option::Some(d) => n = add(n, add(DIAGNOSTIC_FIXED_BYTES, d.message.len())),
+            Option::None => {},
+        }
+    }
+    n
+}
+
+fn push_optional_span(inout r#out: ChunkSeq[u8], span: Option[Span]) {
+    match span {
+        Option::Some(s) => {
+            r#out.push(PRESENT);
+            push_span(inout r#out, s);
+        },
+        Option::None => {
+            r#out.push(ABSENT);
+            for i in 0..SPAN_BYTES {
+                r#out.push(0);
+            }
+        },
+    }
+}
+
+fn push_optional_claim(inout r#out: ChunkSeq[u8], claim: Option[DefId]) {
+    match claim {
+        Option::Some(d) => {
+            r#out.push(PRESENT);
+            push_claim(inout r#out, d);
+        },
+        Option::None => {
+            r#out.push(ABSENT);
+            for i in 0..CLAIM_BYTES {
+                r#out.push(0);
+            }
+        },
+    }
+}
+
+pub fn encode_quote_record(
+    in r: QuoteRecord,
+    limits: QuoteLimits,
+    slots: u64,
+    max_stdio: u64,
+) -> ChunkSeq[u8] eff [Fail[QuoteRecordError]] {
+    match check_quote_outcome(limits, in r.outcome, slots, false) {
+        Option::Some(e) => Fail::raise(QuoteRecordError::QrTransport(e)),
+        Option::None => {},
+    }
+    if has_error_diagnostic(in r.outcome.diagnostics.as_slice()) {
+        Fail::raise(QuoteRecordError::QrErrorDiagnostic);
+    }
+    bound(r.stdout.len(), max_stdio, Resource::ResRecord);
+    bound(r.stderr.len(), max_stdio, Resource::ResRecord);
+    let n = encoded_size(in r);
+    bound(n, limits.max_record_bytes, Resource::ResRecord);
+    preflight_work(n, r.outcome.items.len() +% r.outcome.diagnostics.len(), limits);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.resize(HEADER_BYTES, 0);
+    let wrote = forge_vfrq_write_header(
+        in r.key.as_slice(),
+        r.fuel_consumed,
+        r.peak_memory_bytes,
+        r.outcome.items.len(),
+        r.outcome.diagnostics.len(),
+        r.stdout.len(),
+        r.stderr.len(),
+        inout r#out[0..HEADER_BYTES],
+    );
+    if !wrote {
+        Fail::raise(QuoteRecordError::QrLength);
+    }
+    for i in 0..r.outcome.items.len() {
+        match r.outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemInputSlot(slot) => {
+                    r#out.push(INPUT_SLOT_ITEM_TAG);
+                    push_u32(inout r#out, widen_u64(slot));
+                },
+                QuoteItem::ItemGenerated(t) => {
+                    r#out.push(GENERATED_ITEM_TAG);
+                    let (k, d) = kind_tags(t.kind);
+                    r#out.push(k);
+                    r#out.push(d);
+                    push_optional_span(inout r#out, t.reported_span);
+                    push_optional_claim(inout r#out, t.claimed_def);
+                    push_u32(inout r#out, t.text.len());
+                    r#out.extend(in t.text.as_slice());
+                },
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.diagnostics.len() {
+        match r.outcome.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                r#out.push(severity_tag(d.severity));
+                push_optional_span(inout r#out, d.span);
+                push_u32(inout r#out, d.message.len());
+                r#out.extend(in d.message.as_slice());
+            },
+            Option::None => {},
+        }
+    }
+    r#out.extend(in r.stdout.as_slice());
+    r#out.extend(in r.stderr.as_slice());
+    r#out
+}
+
+fn option_status(code: u8) eff [Fail[QuoteRecordError]] {
+    if code == OK {
+        return;
+    }
+    if code == OPTION_BAD_TAG {
+        Fail::raise(QuoteRecordError::QrTag);
+    }
+    if code == OPTION_NON_CANONICAL {
+        Fail::raise(QuoteRecordError::QrNonCanonical);
+    }
+    Fail::raise(QuoteRecordError::QrTruncated);
+}
+
+fn checked(c: Cursor) eff [Fail[QuoteRecordError]] {
+    if !c.ok {
+        Fail::raise(QuoteRecordError::QrTruncated);
+    }
+}
+
+fn read_optional_span(in b: Slice[u8], inout c: Cursor) -> Option[Span]
+    eff [Fail[QuoteRecordError]] {
+    option_status(forge_vfrq_check_optional_span(in b, c.at));
+    let flag = take_u8(in b, inout c);
+    let span = take_span(in b, inout c);
+    checked(c);
+    if flag == PRESENT {
+        Option::Some(span)
+    } else {
+        Option::None
+    }
+}
+
+fn read_optional_claim(in b: Slice[u8], inout c: Cursor) -> Option[DefId]
+    eff [Fail[QuoteRecordError]] {
+    option_status(forge_vfrq_check_optional_claim(in b, c.at));
+    let flag = take_u8(in b, inout c);
+    let package = wrapping_u32(take_u32(in b, inout c));
+    let item_id = wrapping_u32(take_u32(in b, inout c));
+    checked(c);
+    if flag == PRESENT {
+        Option::Some(DefId { package, item: item_id })
+    } else {
+        Option::None
+    }
+}
+
+// A length-prefixed UTF-8 string.
+fn read_string(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[u8] eff [Fail[QuoteRecordError]] {
+    let n = take_u32(in b, inout c);
+    let body = take_bytes(in b, inout c, n);
+    checked(c);
+    match String::from_utf8(in body.as_slice()) {
+        Option::Some(_) => {},
+        Option::None => Fail::raise(QuoteRecordError::QrTransport(QuoteError::QeUtf8)),
+    }
+    body
+}
+
+fn read_item(in b: Slice[u8], inout c: Cursor) -> QuoteItem eff [Fail[QuoteRecordError]] {
+    let tag = take_u8(in b, inout c);
+    checked(c);
+    if tag == INPUT_SLOT_ITEM_TAG {
+        let slot = wrapping_u32(take_u32(in b, inout c));
+        checked(c);
+        return QuoteItem::ItemInputSlot(slot);
+    }
+    if tag != GENERATED_ITEM_TAG {
+        Fail::raise(QuoteRecordError::QrTag);
+    }
+    let k = take_u8(in b, inout c);
+    let d = take_u8(in b, inout c);
+    checked(c);
+    let kind = match kind_of_tags(k, d) {
+        Option::Some(kind) => kind,
+        Option::None => Fail::raise(QuoteRecordError::QrTag),
+    };
+    let reported_span = read_optional_span(in b, inout c);
+    let claimed_def = read_optional_claim(in b, inout c);
+    let body = read_string(in b, inout c);
+    QuoteItem::ItemGenerated(GeneratedToken { kind, text: body, reported_span, claimed_def })
+}
+
+fn read_diagnostic(in b: Slice[u8], inout c: Cursor) -> Diagnostic eff [Fail[QuoteRecordError]] {
+    let tag = take_u8(in b, inout c);
+    checked(c);
+    let severity = match severity_of_tag(tag) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(QuoteRecordError::QrTag),
+    };
+    let span = read_optional_span(in b, inout c);
+    let message = read_string(in b, inout c);
+    Diagnostic { severity, message, span }
+}
+
+fn check_header(
+    in bytes: Slice[u8],
+    limits: QuoteLimits,
+    max_stdio: u64,
+    inout counts: ChunkSeq[u64],
+) eff [Fail[QuoteRecordError]] {
+    let code = forge_vfrq_check_header(
+        in bytes,
+        limits.max_record_bytes,
+        limits.max_output_items,
+        limits.max_diagnostics,
+        max_stdio,
+        limits.max_work,
+        inout counts[0..VFRQ_OUT_COUNTS_MIN],
+    );
+    if code == OK {
+        return;
+    }
+    if code == ERR_RECORD_BUDGET {
+        Fail::raise(budget(Resource::ResRecord));
+    }
+    if code == ERR_TRUNCATED {
+        Fail::raise(QuoteRecordError::QrTruncated);
+    }
+    if code == ERR_BAD_MAGIC {
+        Fail::raise(QuoteRecordError::QrMagic);
+    }
+    if code == ERR_VERSION {
+        Fail::raise(QuoteRecordError::QrVersion);
+    }
+    if code == ERR_OVER_ITEMS {
+        Fail::raise(budget(Resource::ResItems));
+    }
+    if code == ERR_OVER_DIAGS {
+        Fail::raise(budget(Resource::ResDiagnostics));
+    }
+    if code == ERR_OVER_STDOUT || code == ERR_OVER_STDERR {
+        Fail::raise(budget(Resource::ResRecord));
+    }
+    if code == ERR_WORK_BUDGET {
+        Fail::raise(budget(Resource::ResWork));
+    }
+    Fail::raise(QuoteRecordError::QrLength);
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Walk the body once, bounding every count and byte total before any value is
+// kept.
+fn scan(in bytes: Slice[u8], limits: QuoteLimits, slots: u64, in counts: ChunkSeq[u64])
+    eff [Fail[QuoteRecordError]] {
+    let mut c = cursor(HEADER_BYTES);
+    let mut generated: u64 = 0;
+    let mut refs: u64 = 0;
+    for i in 0..word(in counts.as_slice(), VFRQ_COUNT_ITEMS) {
+        match read_item(in bytes, inout c) {
+            QuoteItem::ItemInputSlot(n) => {
+                if widen_u64(n) >= slots {
+                    Fail::raise(QuoteRecordError::QrTransport(QuoteError::QeSlot));
+                }
+                refs = add(refs, 1);
+                bound(refs, limits.max_slot_occurrences, Resource::ResReferences);
+            },
+            QuoteItem::ItemGenerated(t) => {
+                generated = add(generated, t.text.len());
+                bound(generated, limits.max_copied_output_text_bytes, Resource::ResText);
+                if !valid_token(t.kind, in t.text.as_slice()) {
+                    Fail::raise(QuoteRecordError::QrTransport(QuoteError::QeToken));
+                }
+            },
+        }
+    }
+    let mut messages: u64 = 0;
+    for i in 0..word(in counts.as_slice(), VFRQ_COUNT_DIAGNOSTICS) {
+        let d = read_diagnostic(in bytes, inout c);
+        match d.severity {
+            Severity::SevError => Fail::raise(QuoteRecordError::QrErrorDiagnostic),
+            _ => {},
+        }
+        messages = add(messages, d.message.len());
+        bound(messages, limits.max_diagnostic_text_bytes, Resource::ResDiagnosticText);
+    }
+    let stdout = take_bytes(in bytes, inout c, word(in counts.as_slice(), VFRQ_COUNT_STDOUT));
+    let stderr = take_bytes(in bytes, inout c, word(in counts.as_slice(), VFRQ_COUNT_STDERR));
+    checked(c);
+    if c.at != bytes.len() {
+        Fail::raise(QuoteRecordError::QrNonCanonical);
+    }
+}
+
+pub fn decode_quote_record(
+    in bytes: Slice[u8],
+    limits: QuoteLimits,
+    slots: u64,
+    max_stdio: u64,
+) -> QuoteRecord eff [Fail[QuoteRecordError]] {
+    match validate_quote_limits(limits) {
+        Option::Some(e) => Fail::raise(QuoteRecordError::QrTransport(e)),
+        Option::None => {},
+    }
+    bound(slots, limits.max_slots, Resource::ResSlots);
+    let mut counts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    counts.resize(VFRQ_OUT_COUNTS_MIN, 0);
+    check_header(in bytes, limits, max_stdio, inout counts);
+    let key_start = KEY_OFFSET;
+    let key_end = KEY_OFFSET +% KEY_BYTES;
+    let digest = copy_bytes(in bytes[key_start..key_end]);
+    scan(in bytes, limits, slots, in counts);
+    let mut c = cursor(HEADER_BYTES);
+    let mut items: ChunkSeq[QuoteItem] = ChunkSeq::new[QuoteItem]();
+    for i in 0..word(in counts.as_slice(), VFRQ_COUNT_ITEMS) {
+        items.push(sink read_item(in bytes, inout c));
+    }
+    let mut diagnostics: ChunkSeq[Diagnostic] = ChunkSeq::new[Diagnostic]();
+    for i in 0..word(in counts.as_slice(), VFRQ_COUNT_DIAGNOSTICS) {
+        diagnostics.push(sink read_diagnostic(in bytes, inout c));
+    }
+    let stdout = take_bytes(in bytes, inout c, word(in counts.as_slice(), VFRQ_COUNT_STDOUT));
+    let stderr = take_bytes(in bytes, inout c, word(in counts.as_slice(), VFRQ_COUNT_STDERR));
+    QuoteRecord {
+        key: digest,
+        fuel_consumed: word(in counts.as_slice(), VFRQ_COUNT_FUEL),
+        peak_memory_bytes: word(in counts.as_slice(), VFRQ_COUNT_PEAK_MEMORY),
+        outcome: QuoteOutcome { items, diagnostics },
+        stdout,
+        stderr,
+    }
+}
+
+pub fn quote_record_error_name(error: QuoteRecordError) -> Str {
+    match error {
+        QuoteRecordError::QrTransport(_) => "Transport",
+        QuoteRecordError::QrTruncated => "Truncated",
+        QuoteRecordError::QrMagic => "Magic",
+        QuoteRecordError::QrVersion => "Version",
+        QuoteRecordError::QrTag => "Tag",
+        QuoteRecordError::QrNonCanonical => "NonCanonical",
+        QuoteRecordError::QrLength => "Length",
+        QuoteRecordError::QrErrorDiagnostic => "ErrorDiagnostic",
+    }
+}

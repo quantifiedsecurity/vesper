@@ -1,9 +1,10 @@
 // The lowering of data/switch.vasm, a fiber switch for x86-64 and AArch64,
-// is data/switch.golden. Each refused file answers the line and message of
-// its first error.
+// is data/switch.golden, and what the object of data/symbols.vasm defines is
+// data/symbols.golden. Each refused file answers the line and message of its
+// first error.
 
 test {
-    use self::{Lowered, lower};
+    use self::{Assembly, Lowered, assemble_file, lower, name_of};
 
     fn switch_source() -> Str {
         include_str("data/switch.vasm")
@@ -11,6 +12,111 @@ test {
 
     fn switch_library() -> Str {
         include_str("data/switch.golden")
+    }
+
+    fn symbols_source() -> Str {
+        include_str("data/symbols.vasm")
+    }
+
+    fn symbols_listing() -> Str {
+        include_str("data/symbols.golden")
+    }
+
+    const DECIMAL_RADIX: u64 = 10;
+    const ASCII_ZERO: u8 = 48;
+    const HEX_RADIX: u64 = 16;
+
+    fn put_digits(inout r#out: ChunkSeq[u8], value: u64) {
+        if value >= DECIMAL_RADIX {
+            put_digits(inout r#out, value / DECIMAL_RADIX);
+        }
+        r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL_RADIX));
+    }
+
+    fn put_hex(inout r#out: ChunkSeq[u8], byte: u8) {
+        let digits = "0123456789abcdef".as_bytes();
+        let value = widen_u64(byte);
+        r#out.push(digits.try_get(value / HEX_RADIX).unwrap_or(0));
+        r#out.push(digits.try_get(value % HEX_RADIX).unwrap_or(0));
+    }
+
+    fn put_name(inout r#out: ChunkSeq[u8], in assembly: Assembly, start: u64, end: u64) {
+        r#out.extend(in assembly.names[start..end]);
+    }
+
+    // One line per symbol, `target name linkage align code`, then one per
+    // field of its code that names a symbol, `offset kind name`.
+    fn listing(in assembly: Assembly) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        for i in 0..assembly.symbols.len() {
+            let symbol = match assembly.symbols.try_get(i) {
+                Option::Some(s) => s,
+                Option::None => continue,
+            };
+            put_digits(inout r#out, symbol.target);
+            r#out.extend(in " ".as_bytes());
+            put_name(inout r#out, in assembly, symbol.name_start, symbol.name_end);
+            let linkage = if symbol.exported {
+                " export "
+            } else {
+                " hidden "
+            };
+            r#out.extend(in linkage.as_bytes());
+            put_digits(inout r#out, symbol.align);
+            r#out.extend(in " ".as_bytes());
+            for k in symbol.code_start..symbol.code_end {
+                put_hex(inout r#out, assembly.code.try_get(k).unwrap_or(0));
+            }
+            r#out.extend(in "\n".as_bytes());
+            for k in 0..assembly.references.len() {
+                let reference = match assembly.references.try_get(k) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                if reference.symbol == i {
+                    r#out.extend(in "  ".as_bytes());
+                    put_digits(inout r#out, reference.offset);
+                    r#out.extend(in " ".as_bytes());
+                    put_digits(inout r#out, reference.kind);
+                    r#out.extend(in " ".as_bytes());
+                    put_name(inout r#out, in assembly, reference.name_start, reference.name_end);
+                    r#out.extend(in "\n".as_bytes());
+                }
+            }
+        }
+        r#out
+    }
+
+    fn test_symbols_match_golden() -> bool {
+        let assembled = assemble_file(in symbols_source().as_bytes());
+        assembled.ok
+            && listing(in assembled.assembly).as_slice().eq(in symbols_listing().as_bytes())
+    }
+
+    fn test_extern_names_a_function_of_the_package() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\nextern park = self::fiber::park;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp park\n}";
+        let file = assemble_file(in source.as_bytes());
+        if !file.ok || file.assembly.imports.len() != 1 {
+            return false;
+        }
+        match file.assembly.imports.try_get(0) {
+            Option::Some(import) => {
+                let name = name_of(in file.assembly, import.name_start, import.name_end);
+                let path = name_of(in file.assembly, import.path_start, import.path_end);
+                name.as_slice().eq(in "park".as_bytes())
+                    && path.as_slice().eq(in "fiber::park".as_bytes())
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_symbols_library_declares_addresses() -> bool {
+        let lowered = lower(in symbols_source().as_bytes());
+        let want = "    @cfg(arch = \"aarch64\")\n    fn landed_address() -> ForeignVal[u64];\n}\n"
+            .as_bytes();
+        lowered.ok
+            && lowered.text.len() > want.len()
+            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
     }
 
     // Whether `source` is refused at `line` with `message`.
@@ -34,7 +140,18 @@ test {
     // @case destination("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrax <- add.u64 rcx, rdx\n>> -- ret\n}", 5, "`rcx` writes its first operand")
     // @case width("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrax <- mov.u64 eax\n>> -- ret\n}", 5, "`eax` does not have the statement's width")
     // @case target("module a::m;\ncontract f() -> Unit;\n@target(arch = riscv64, abi = lp64d)\nroutine f {} {\n>> -- ret\n}", 3, "the targets are x86_64 (sysv, win64) and aarch64 (aapcs64)")
-    // @case outside("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp park\n}", 4, "routine `f` names a symbol outside itself")
+    // @case outside("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp park\n}", 4, "routine `f` names a symbol the file does not define")
+    // @case other_target("module a::m;\ncontract f() -> Unit;\ncontract g() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp g\n}\n@target(arch = aarch64, abi = aapcs64)\nroutine g {} {\n>> -- ret\n}", 5, "routine `f` names a symbol the file does not define")
+    // @case first_label("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nexport @x:\n>> -- ret\n}", 5, "exported label `x` needs instructions both before it and after it")
+    // @case last_label("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\nexport @x:\n}", 6, "exported label `x` needs instructions both before it and after it")
+    // @case label_taken("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\nexport @f:\n>> -- ret\n}", 4, "`f` is declared twice")
+    // @case align("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\n@align(3)\nroutine f {} {\n>> -- ret\n}", 4, "`3` is not a power of two")
+    // @case address_unknown("module a::m;\naddress a = nothing;", 2, "unknown name `nothing`")
+    // @case address_taken("module a::m;\ncontract f() -> Unit;\naddress f = f;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 3, "`f` is declared twice")
+    // @case import_outside("module a::m;\nextern park = crate::park;", 2, "unexpected `crate`")
+    // @case import_member("module a::m;\nextern park = self::park.later;", 2, "unexpected `park.later`")
+    // @case import_twice("module a::m;\nextern park = self::a;\nextern park = self::b;", 3, "`park` is declared twice")
+    // @case import_taken("module a::m;\ncontract f() -> Unit;\nextern f = self::a;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 5, "`f` is declared twice")
     // @case byte_store("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi in b : u64 = rsi } {\n[rdi] <= mov.u8 rsi\n>> -- ret\n}", 5, "`mov.u8` has a width that is not supported")
     // @case float_load("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\nx9 <- ldr.u32 [sp]\nd0 <- ldr.u32 [sp]\n>> -- ret\n}", 6, "`d0` does not have the statement's width")
     // @case pointer_align("module a::m;\nlayout P (size = 8, align = 16) { a @ 0 : u64 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its alignment can be at most 8")

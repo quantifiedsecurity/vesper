@@ -1,0 +1,185 @@
+// The canonical quotation invocation (`VFQI`) bytes, which the execution key
+// covers. Slot boundaries and categories are part of them.
+use @vesper/loom-sandbox::quote_invocation_size;
+use @vesper/forge-runner-kernels::{
+    forge_quote_invocation_budget_ok,
+    forge_vfqi_write_header,
+    forge_vfqi_write_slot_header,
+    forge_vfqi_write_string,
+    forge_vfqi_write_token,
+};
+use @vesper/loom-transport::quote::{
+    Category,
+    MacroKind,
+    QuoteError,
+    QuoteInvocation,
+    QuoteLimits,
+    Resource,
+    check_quote_invocation,
+};
+use self::bytes::lengths_of;
+use self::quote_record::QuoteRecordError;
+use self::record::kind_tags;
+
+pub const QUOTE_KEY_SCHEMA_VERSION: u64 = 1;
+pub const QUOTE_PROFILE: Str = "vesper:forge-quote@0.1.0/expr-quotation/1";
+
+// Macro kind tags.
+const PROC_MACRO_TAG: u8 = 0;
+const DERIVE_MACRO_TAG: u8 = 1;
+// Slot category tags.
+const EXPR_CATEGORY_TAG: u8 = 0;
+// Verdicts of the budget kernel.
+const BUDGET_OK: u8 = 0;
+const BUDGET_ERR_INVOCATION: u8 = 1;
+
+// The position after a write, which a kernel reports as 0 when it refuses.
+fn advanced(at: u64) -> u64 eff [Fail[QuoteRecordError]] {
+    if at == 0 {
+        Fail::raise(QuoteRecordError::QrLength);
+    }
+    at
+}
+
+fn put_string(in value: Slice[u8], at: u64, inout dst: ChunkSeq[u8]) -> u64
+    eff [Fail[QuoteRecordError]] {
+    let len = dst.len();
+    match String::from_utf8(in value) {
+        Option::Some(s) => advanced(forge_vfqi_write_string(in s.as_str(), at, inout dst[0..len])),
+        Option::None => Fail::raise(QuoteRecordError::QrTransport(QuoteError::QeUtf8)),
+    }
+}
+
+// The text length of every slot token, in order.
+fn token_lengths(in inv: QuoteInvocation) -> ChunkSeq[u64] {
+    let mut text_lens = ChunkSeq::new[u64]();
+    for i in 0..inv.slots.len() {
+        match inv.slots.try_get(i) {
+            Option::Some(slot) => {
+                for j in 0..slot.tokens.len() {
+                    match slot.tokens.try_get(j) {
+                        Option::Some(token) => text_lens.push(token.text.len()),
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    text_lens
+}
+
+// The length of the encoding of `inv`, within the invocation and work budgets.
+fn sized(in inv: QuoteInvocation, limits: QuoteLimits) -> u64 eff [Fail[QuoteRecordError]] {
+    let arg_lens = lengths_of(in inv.args);
+    let text_lens = token_lengths(in inv);
+    let (ok, len) = quote_invocation_size(
+        inv.entry.len(),
+        in arg_lens.as_slice(),
+        inv.slots.len(),
+        in text_lens.as_slice(),
+    );
+    if !ok {
+        Fail::raise(
+            QuoteRecordError::QrTransport(QuoteError::QeBudget(Resource::ResInvocation)),
+        );
+    }
+    let verdict = forge_quote_invocation_budget_ok(
+        len,
+        limits.max_invocation_bytes,
+        limits.max_work,
+    );
+    if verdict != BUDGET_OK {
+        let resource = if verdict == BUDGET_ERR_INVOCATION {
+            Resource::ResInvocation
+        } else {
+            Resource::ResWork
+        };
+        Fail::raise(QuoteRecordError::QrTransport(QuoteError::QeBudget(resource)));
+    }
+    len
+}
+
+// The `VFQI` bytes of a checked invocation.
+pub fn canonical_quote_invocation(in inv: QuoteInvocation, limits: QuoteLimits) -> ChunkSeq[u8]
+    eff [Fail[QuoteRecordError]] {
+    match check_quote_invocation(limits, in inv) {
+        Option::Some(error) => Fail::raise(QuoteRecordError::QrTransport(error)),
+        Option::None => {},
+    }
+    let len = sized(in inv, limits);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.resize(len, 0);
+    let kind = match inv.kind {
+        MacroKind::QuoteProc => PROC_MACRO_TAG,
+        MacroKind::QuoteDerive => DERIVE_MACRO_TAG,
+    };
+    let mut at = advanced(
+        forge_vfqi_write_header(kind, inv.slots.len(), inv.args.len(), inout r#out[0..len]),
+    );
+    at = put_string(in inv.entry.as_slice(), at, inout r#out);
+    for i in 0..inv.args.len() {
+        match inv.args.try_get(i) {
+            Option::Some(arg) => {
+                at = put_string(in arg.as_slice(), at, inout r#out);
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..inv.slots.len() {
+        match inv.slots.try_get(i) {
+            Option::Some(slot) => {
+                let Category::CatExpr = slot.category;
+                at = advanced(
+                    forge_vfqi_write_slot_header(
+                        EXPR_CATEGORY_TAG,
+                        slot.tokens.len(),
+                        at,
+                        inout r#out[0..len],
+                    ),
+                );
+                for j in 0..slot.tokens.len() {
+                    match slot.tokens.try_get(j) {
+                        Option::Some(token) => {
+                            let (tag, delimiter) = kind_tags(token.kind);
+                            let (has_span, file, start, end) = match token.reported_span {
+                                Option::Some(s) => (
+                                    true,
+                                    widen_u64(s.file),
+                                    widen_u64(s.start),
+                                    widen_u64(s.end),
+                                ),
+                                Option::None => (false, 0, 0, 0),
+                            };
+                            match String::from_utf8(in token.text.as_slice()) {
+                                Option::Some(s) => {
+                                    at = advanced(
+                                        forge_vfqi_write_token(
+                                            tag,
+                                            delimiter,
+                                            has_span,
+                                            file,
+                                            start,
+                                            end,
+                                            in s.as_str(),
+                                            at,
+                                            inout r#out[0..len],
+                                        ),
+                                    );
+                                },
+                                Option::None => {
+                                    Fail::raise(
+                                        QuoteRecordError::QrTransport(QuoteError::QeUtf8),
+                                    );
+                                },
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    r#out
+}

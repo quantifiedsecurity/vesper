@@ -1,0 +1,174 @@
+// The recorded summary of a decoded record, and its digest.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/forge-runner::bytes::{append, copy_bytes, push_decimal};
+use @vesper/forge-runner::quote_record::QuoteRecord;
+use @vesper/forge-runner::record::RawRecord;
+use @vesper/loom-transport::flat::{DefId, Delimiter, Diagnostic, Severity, Span, TokenKind};
+use @vesper/loom-transport::quote::QuoteItem;
+use self::lines::push_hex;
+
+const DIGEST_BYTES: u64 = 8;
+
+fn delimiter_code(delimiter: Delimiter) -> Str {
+    match delimiter {
+        Delimiter::DParen => "1",
+        Delimiter::DBracket => "2",
+        Delimiter::DBrace => "3",
+    }
+}
+
+fn push_delimited(inout r#out: ChunkSeq[u8], in family: Str, delimiter: Delimiter) {
+    append(inout r#out, in family);
+    append(inout r#out, in delimiter_code(delimiter));
+}
+
+fn push_kind(inout r#out: ChunkSeq[u8], kind: TokenKind) {
+    match kind {
+        TokenKind::TokIdent => append(inout r#out, in "0.0"),
+        TokenKind::TokPunct => append(inout r#out, in "1.0"),
+        TokenKind::TokInt => append(inout r#out, in "2.0"),
+        TokenKind::TokString => append(inout r#out, in "3.0"),
+        TokenKind::TokOpen(d) => push_delimited(inout r#out, in "4.", d),
+        TokenKind::TokClose(d) => push_delimited(inout r#out, in "5.", d),
+    }
+}
+
+fn push_span(inout r#out: ChunkSeq[u8], s: Span) {
+    push_decimal(inout r#out, widen_u64(s.file));
+    append(inout r#out, in ".");
+    push_decimal(inout r#out, widen_u64(s.start));
+    append(inout r#out, in ".");
+    push_decimal(inout r#out, widen_u64(s.end));
+}
+
+fn push_optional_span(inout r#out: ChunkSeq[u8], s: Option[Span]) {
+    match s {
+        Option::Some(span) => push_span(inout r#out, span),
+        Option::None => append(inout r#out, in "-"),
+    }
+}
+
+fn push_claim(inout r#out: ChunkSeq[u8], claim: Option[DefId]) {
+    match claim {
+        Option::Some(d) => {
+            push_decimal(inout r#out, widen_u64(d.package));
+            append(inout r#out, in ".");
+            push_decimal(inout r#out, widen_u64(d.item));
+        },
+        Option::None => append(inout r#out, in "-"),
+    }
+}
+
+fn severity_code(severity: Severity) -> Str {
+    match severity {
+        Severity::SevError => "d0:",
+        Severity::SevWarning => "d1:",
+        Severity::SevNote => "d2:",
+    }
+}
+
+fn push_diagnostics(inout r#out: ChunkSeq[u8], in diagnostics: ChunkSeq[Diagnostic]) {
+    for i in 0..diagnostics.len() {
+        match diagnostics.try_get(i) {
+            Option::Some(d) => {
+                append(inout r#out, in severity_code(d.severity));
+                push_hex(inout r#out, in d.message.as_slice());
+                append(inout r#out, in ":");
+                push_optional_span(inout r#out, d.span);
+                append(inout r#out, in ";");
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn push_header(inout r#out: ChunkSeq[u8], fuel: u64, memory: u64) {
+    push_decimal(inout r#out, fuel);
+    append(inout r#out, in ",");
+    push_decimal(inout r#out, memory);
+    append(inout r#out, in ";");
+}
+
+fn push_tail(
+    inout r#out: ChunkSeq[u8],
+    in standard: Slice[u8],
+    in errors: Slice[u8],
+    in key: Slice[u8],
+) {
+    append(inout r#out, in "o");
+    push_hex(inout r#out, in standard);
+    append(inout r#out, in ";e");
+    push_hex(inout r#out, in errors);
+    append(inout r#out, in ";k");
+    push_hex(inout r#out, in key);
+}
+
+fn digest(in summary: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut hashed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in summary.as_slice()), inout hashed);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_hex(inout r#out, in hashed[0..DIGEST_BYTES]);
+    r#out
+}
+
+pub fn flat_digest(in r: RawRecord) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_header(inout s, r.fuel_consumed, r.peak_memory_bytes);
+    for i in 0..r.outcome.tokens.len() {
+        match r.outcome.tokens.try_get(i) {
+            Option::Some(t) => {
+                append(inout s, in "t");
+                push_kind(inout s, t.kind);
+                append(inout s, in ":");
+                push_hex(inout s, in t.text.as_slice());
+                append(inout s, in ":");
+                push_span(inout s, t.span);
+                append(inout s, in ":");
+                for j in 0..t.scopes.len() {
+                    if j > 0 {
+                        append(inout s, in ".");
+                    }
+                    push_decimal(inout s, widen_u64(t.scopes.try_get(j).unwrap_or(0)));
+                }
+                append(inout s, in ":");
+                push_claim(inout s, t.pre_resolved);
+                append(inout s, in ";");
+            },
+            Option::None => {},
+        }
+    }
+    push_diagnostics(inout s, in r.outcome.diagnostics);
+    push_tail(inout s, in r.stdout.as_slice(), in r.stderr.as_slice(), in r.key.as_slice());
+    digest(in s)
+}
+
+pub fn quote_digest(in r: QuoteRecord) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_header(inout s, r.fuel_consumed, r.peak_memory_bytes);
+    for i in 0..r.outcome.items.len() {
+        match r.outcome.items.try_get(i) {
+            Option::Some(item) => match item {
+                QuoteItem::ItemGenerated(t) => {
+                    append(inout s, in "g");
+                    push_kind(inout s, t.kind);
+                    append(inout s, in ":");
+                    push_hex(inout s, in t.text.as_slice());
+                    append(inout s, in ":");
+                    push_optional_span(inout s, t.reported_span);
+                    append(inout s, in ":");
+                    push_claim(inout s, t.claimed_def);
+                    append(inout s, in ";");
+                },
+                QuoteItem::ItemInputSlot(n) => {
+                    append(inout s, in "s");
+                    push_decimal(inout s, widen_u64(n));
+                    append(inout s, in ";");
+                },
+            },
+            Option::None => {},
+        }
+    }
+    push_diagnostics(inout s, in r.outcome.diagnostics);
+    push_tail(inout s, in r.stdout.as_slice(), in r.stderr.as_slice(), in r.key.as_slice());
+    digest(in s)
+}

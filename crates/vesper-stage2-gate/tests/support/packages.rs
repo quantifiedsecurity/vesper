@@ -589,6 +589,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "native fiber stack switching in packages/vesper-fiber-abi",
     ),
     (
+        "vesper-forge-runner",
+        "tests/executable/forge-runner-codec in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-grammar-check",
         "the grammar parity check in .aspect/frontend-parity.axl",
     ),

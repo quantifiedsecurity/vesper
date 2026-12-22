@@ -1,0 +1,471 @@
+// The execution key: a loom CAS derivation binding everything that can change
+// what a macro component observably returns.
+//
+//   output_domain   = Artifact
+//   builder         = "vesper-forge-runner"
+//   builder_version = the runner version
+//   options:
+//     vfr.key-schema / vfr.step / vfr.network
+//     host.*, sandbox.*, vfr.record-schema       (the host identity)
+//     determinism.{wall-clock-ns,monotonic-ns,random-seed}
+//     limits.{fuel,...,wall-clock-backstop-ns}
+//     limits.transport.{max-tokens,...}
+//   inputs:
+//     component          Artifact blob of the exact component bytes
+//     invocation         Source blob of the canonical invocation JSON
+//                        (step kind, entry, args, input token text/kinds/spans)
+//     mount:<guest path> Source tree of each input snapshot
+//
+// Nothing about approval is in the key: registry, environments, graph,
+// policies, ceilings and component bindings are rechecked by every session.
+use @vesper/loom-transport::flat::{Delimiter, Invocation, Span, StepKind, Token, TokenKind};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use @vesper/forge-runner-kernels::{
+    forge_base_option_key,
+    forge_determinism_option_key,
+    forge_format_mount_input,
+    forge_input_name,
+    forge_json_escape_bytes,
+    forge_json_escape_len,
+    forge_limit_option_key,
+    forge_network_denied_value,
+    forge_runner_name,
+};
+use @vesper/forge-runner-kernels::key_options::{
+    DET_OPT_MONOTONIC,
+    DET_OPT_WALL_CLOCK,
+    LIMIT_OPT_FUEL,
+    LIMIT_OPT_MAX_INSTANCES,
+    LIMIT_OPT_MAX_MEMORIES,
+    LIMIT_OPT_MAX_MEMORY_BYTES,
+    LIMIT_OPT_MAX_OUTPUT_BYTES,
+    LIMIT_OPT_MAX_OUTPUT_ENTRIES,
+    LIMIT_OPT_MAX_STDIO_BYTES,
+    LIMIT_OPT_MAX_TABLES,
+    LIMIT_OPT_MAX_TABLE_ELEMENTS,
+    LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN,
+    LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES,
+    LIMIT_OPT_TRANSPORT_MAX_TOKENS,
+    LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES,
+    LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS,
+};
+use @vesper/loom-cas-codec::DrvErr;
+use @vesper/loom-cas-codec::drv::drv_encode_into;
+use @vesper/loom-cas-codec::id::DERIVATION_CONTEXT;
+use self::bytes::{append, copy_bytes, decimal, less, push_decimal, text};
+use self::error::{ErrorKind, RunnerError, failure_with};
+use self::identity::{HostIdentity, key_options};
+use self::request::{Determinism, MacroRequest, ResourceLimits, run_kind_name};
+
+pub const KEY_SCHEMA_VERSION: u64 = 1;
+// The store's domain tag of an artifact.
+pub const DOMAIN_ARTIFACT: u8 = 3;
+pub const DOMAIN_SOURCE: u8 = 1;
+const KEY_NAME_BYTES: u64 = 64;
+const MOUNT_PREFIX_BYTES: u64 = 6;
+const LIMIT_OPTIONS: u8 = 15;
+const DETERMINISM_OPTIONS: u8 = 3;
+
+fn buffer(n: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.resize(n, 0);
+    r#out
+}
+
+fn runner_name() -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_runner_name(inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+fn network_value() -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_network_denied_value(inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+fn base_name(index: u8) -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_base_option_key(index, inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+fn determinism_name(index: u8) -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_determinism_option_key(index, inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+fn limit_name(index: u8) -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_limit_option_key(index, inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+// The derivation input naming the component, or (`index` 1) the invocation.
+pub fn input_name(index: u8) -> ChunkSeq[u8] {
+    let mut r#out = buffer(KEY_NAME_BYTES);
+    let n = forge_input_name(index, inout r#out[0..KEY_NAME_BYTES]);
+    r#out.truncate(n);
+    r#out
+}
+
+// The derivation input naming the snapshot mounted at `guest`.
+pub fn mount_input_name(in guest: Slice[u8]) -> ChunkSeq[u8] {
+    let n = MOUNT_PREFIX_BYTES +% guest.len();
+    let mut r#out = buffer(n);
+    match String::from_utf8(in guest) {
+        Option::Some(s) => {
+            let written = forge_format_mount_input(in s.as_str(), inout r#out[0..n]);
+            r#out.truncate(written);
+        },
+        Option::None => r#out.truncate(0),
+    }
+    r#out
+}
+
+// The inputs of a derivation, in the order their callers add them.
+pub struct Derivation {
+    pub builder: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub option_keys: ChunkSeq[ChunkSeq[u8]],
+    pub option_values: ChunkSeq[ChunkSeq[u8]],
+    pub input_names: ChunkSeq[ChunkSeq[u8]],
+    // 34-byte object ids, one per input.
+    pub input_ids: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub fn new_derivation(in builder: Slice[u8], in version: Slice[u8]) -> Derivation {
+    Derivation {
+        builder: copy_bytes(in builder),
+        version: copy_bytes(in version),
+        option_keys: ChunkSeq::new[ChunkSeq[u8]](),
+        option_values: ChunkSeq::new[ChunkSeq[u8]](),
+        input_names: ChunkSeq::new[ChunkSeq[u8]](),
+        input_ids: ChunkSeq::new[ChunkSeq[u8]](),
+    }
+}
+
+pub fn add_option(
+    inout d.{option_keys, option_values}: Derivation,
+    sink key: ChunkSeq[u8],
+    sink value: ChunkSeq[u8],
+) {
+    d.option_keys.push(sink key);
+    d.option_values.push(sink value);
+}
+
+pub fn add_input_object(
+    inout d.{input_ids, input_names}: Derivation,
+    sink name: ChunkSeq[u8],
+    in id: Slice[u8],
+) {
+    d.input_names.push(sink name);
+    d.input_ids.push(sink copy_bytes(in id));
+}
+
+// The indices of `names` in byte order.
+pub fn sorted_order(in names: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut used: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    used.resize(names.len(), 0);
+    for pass in 0..names.len() {
+        let mut best: u64 = names.len();
+        for i in 0..names.len() {
+            if used.try_get(i).unwrap_or(1) == 0 {
+                if best == names.len() {
+                    best = i;
+                } else {
+                    match names.try_get(i) {
+                        Option::Some(a) => match names.try_get(best) {
+                            Option::Some(b) => {
+                                if less(in a.as_slice(), in b.as_slice()) {
+                                    best = i;
+                                }
+                            },
+                            Option::None => {},
+                        },
+                        Option::None => {},
+                    }
+                }
+            }
+        }
+        used.try_set(best, 1);
+        order.push(best);
+    }
+    order
+}
+
+fn push_part(
+    inout strs: ChunkSeq[u8],
+    inout ends: ChunkSeq[u64],
+    in list: Slice[ChunkSeq[u8]],
+    i: u64,
+) {
+    match list.try_get(i) {
+        Option::Some(s) => strs.extend(in s.as_slice()),
+        Option::None => {},
+    }
+    ends.push(strs.len());
+}
+
+// The canonical encoding of the derivation: options and inputs in byte order
+// of their names.
+pub fn encode_derivation(in d: Derivation) -> ChunkSeq[u8] eff [Fail[RunnerError]] {
+    let mut strs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    strs.extend(in d.builder.as_slice());
+    ends.push(strs.len());
+    strs.extend(in d.version.as_slice());
+    ends.push(strs.len());
+    let options = sorted_order(in d.option_keys);
+    for i in 0..options.len() {
+        let at = options.try_get(i).unwrap_or(0);
+        push_part(inout strs, inout ends, in d.option_keys.as_slice(), at);
+        push_part(inout strs, inout ends, in d.option_values.as_slice(), at);
+    }
+    let inputs = sorted_order(in d.input_names);
+    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..inputs.len() {
+        let at = inputs.try_get(i).unwrap_or(0);
+        push_part(inout strs, inout ends, in d.input_names.as_slice(), at);
+        match d.input_ids.try_get(at) {
+            Option::Some(id) => ids.extend(in id.as_slice()),
+            Option::None => {},
+        }
+    }
+    let mut info: u64 = 0;
+    handle Fail[DrvErr] in {
+        drv_encode_into(
+            DOMAIN_ARTIFACT,
+            false,
+            options.len(),
+            inputs.len(),
+            in strs.as_slice(),
+            in ends.as_slice(),
+            in ids.as_slice(),
+            inout info,
+        )
+    } with {
+        return v => v,
+        raise(_e, _k) => Fail::raise(failure_with(
+            ErrorKind::ErrStore,
+            in "invalid derivation inputs".as_bytes(),
+        )),
+    }
+}
+
+// The 32-byte derivation key of an encoding.
+pub fn derivation_key(in enc: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3_derive_key(in DERIVATION_CONTEXT, in enc), inout r#out);
+    r#out
+}
+
+fn push_determinism(inout d.{option_keys, option_values}: Derivation, det: Determinism) {
+    for i in 0..DETERMINISM_OPTIONS {
+        let value = if i == DET_OPT_WALL_CLOCK {
+            det.wall_clock_ns
+        } else if i == DET_OPT_MONOTONIC {
+            det.monotonic_ns
+        } else {
+            det.random_seed
+        };
+        add_option(inout d, determinism_name(i), decimal(value));
+    }
+}
+
+// The value of limit option `index` (the order of the kernel's names).
+pub fn limit_value(l: ResourceLimits, index: u8) -> u64 {
+    if index == LIMIT_OPT_FUEL {
+        l.fuel
+    } else if index == LIMIT_OPT_MAX_MEMORY_BYTES {
+        l.max_memory_bytes
+    } else if index == LIMIT_OPT_MAX_TABLE_ELEMENTS {
+        l.max_table_elements
+    } else if index == LIMIT_OPT_MAX_INSTANCES {
+        l.max_instances
+    } else if index == LIMIT_OPT_MAX_MEMORIES {
+        l.max_memories
+    } else if index == LIMIT_OPT_MAX_TABLES {
+        l.max_tables
+    } else if index == LIMIT_OPT_MAX_STDIO_BYTES {
+        l.max_stdio_bytes
+    } else if index == LIMIT_OPT_MAX_OUTPUT_BYTES {
+        l.max_output_bytes
+    } else if index == LIMIT_OPT_MAX_OUTPUT_ENTRIES {
+        l.max_output_entries
+    } else if index == LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS {
+        l.wall_clock_backstop_ns
+    } else if index == LIMIT_OPT_TRANSPORT_MAX_TOKENS {
+        l.transport.max_tokens
+    } else if index == LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES {
+        l.transport.max_text_bytes
+    } else if index == LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN {
+        l.transport.max_scopes_per_token
+    } else if index == LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES {
+        l.transport.max_total_scopes
+    } else {
+        l.transport.max_diagnostics
+    }
+}
+
+// The key inputs of one flat execution. `mounts` are the guest paths and
+// `trees` their snapshot ids.
+pub fn execution_derivation(
+    in req: MacroRequest,
+    in identity: HostIdentity,
+    in component: Slice[u8],
+    in invocation: Slice[u8],
+    in mounts: ChunkSeq[ChunkSeq[u8]],
+    in trees: ChunkSeq[ChunkSeq[u8]],
+) -> Derivation {
+    let name = runner_name();
+    let mut d = new_derivation(in name.as_slice(), in identity.runner_version.as_slice());
+    add_option(inout d, base_name(0), decimal(KEY_SCHEMA_VERSION));
+    add_option(inout d, base_name(1), text(in run_kind_name(req.kind)));
+    add_option(inout d, base_name(2), network_value());
+    key_options(in identity, inout d.option_keys, inout d.option_values);
+    push_determinism(inout d, req.determinism);
+    for i in 0..LIMIT_OPTIONS {
+        add_option(inout d, limit_name(i), decimal(limit_value(req.limits, i)));
+    }
+    add_input_object(inout d, input_name(0), in component);
+    add_input_object(inout d, input_name(1), in invocation);
+    for i in 0..mounts.len() {
+        match mounts.try_get(i) {
+            Option::Some(guest) => match trees.try_get(i) {
+                Option::Some(tree) => add_input_object(
+                    inout d,
+                    mount_input_name(in guest.as_slice()),
+                    in tree.as_slice(),
+                ),
+                Option::None => {},
+            },
+            Option::None => {},
+        }
+    }
+    d
+}
+
+// A JSON string: quoted and escaped as `serde_json` does.
+pub fn push_json_string(inout r#out: ChunkSeq[u8], in value: Slice[u8]) eff [Fail[RunnerError]] {
+    let s = match String::from_utf8(in value) {
+        Option::Some(s) => s,
+        Option::None =>
+            Fail::raise(failure_with(ErrorKind::ErrStore, in "a string is not UTF-8".as_bytes())),
+    };
+    let n = forge_json_escape_len(in s.as_str());
+    let mut escaped = buffer(n);
+    let written = forge_json_escape_bytes(in s.as_str(), inout escaped[0..n]);
+    escaped.truncate(written);
+    append(inout r#out, in "\"");
+    r#out.extend(in escaped.as_slice());
+    append(inout r#out, in "\"");
+}
+
+fn delimiter_name(d: Delimiter) -> Str {
+    match d {
+        Delimiter::DParen => "Paren",
+        Delimiter::DBracket => "Bracket",
+        Delimiter::DBrace => "Brace",
+    }
+}
+
+fn push_kind(inout r#out: ChunkSeq[u8], kind: TokenKind) {
+    match kind {
+        TokenKind::TokIdent => append(inout r#out, in "\"Ident\""),
+        TokenKind::TokPunct => append(inout r#out, in "\"Punct\""),
+        TokenKind::TokInt => append(inout r#out, in "\"IntLiteral\""),
+        TokenKind::TokString => append(inout r#out, in "\"StringLiteral\""),
+        TokenKind::TokOpen(d) => {
+            append(inout r#out, in "{\"Open\":\"");
+            append(inout r#out, in delimiter_name(d));
+            append(inout r#out, in "\"}");
+        },
+        TokenKind::TokClose(d) => {
+            append(inout r#out, in "{\"Close\":\"");
+            append(inout r#out, in delimiter_name(d));
+            append(inout r#out, in "\"}");
+        },
+    }
+}
+
+fn push_token(inout r#out: ChunkSeq[u8], in t: Token) eff [Fail[RunnerError]] {
+    append(inout r#out, in "{\"kind\":");
+    push_kind(inout r#out, t.kind);
+    append(inout r#out, in ",\"text\":");
+    push_json_string(inout r#out, in t.text.as_slice());
+    append(inout r#out, in ",\"span\":{\"file\":");
+    push_decimal(inout r#out, widen_u64(t.span.file));
+    append(inout r#out, in ",\"start\":");
+    push_decimal(inout r#out, widen_u64(t.span.start));
+    append(inout r#out, in ",\"end\":");
+    push_decimal(inout r#out, widen_u64(t.span.end));
+    append(inout r#out, in "},\"scopes\":[");
+    for i in 0..t.scopes.len() {
+        if i > 0 {
+            append(inout r#out, in ",");
+        }
+        push_decimal(inout r#out, widen_u64(t.scopes.try_get(i).unwrap_or(0)));
+    }
+    append(inout r#out, in "],\"pre_resolved\":");
+    match t.pre_resolved {
+        Option::Some(def) => {
+            append(inout r#out, in "{\"package\":");
+            push_decimal(inout r#out, widen_u64(def.package));
+            append(inout r#out, in ",\"item\":");
+            push_decimal(inout r#out, widen_u64(def.item));
+            append(inout r#out, in "}");
+        },
+        Option::None => append(inout r#out, in "null"),
+    }
+    append(inout r#out, in "}");
+}
+
+fn step_name(step: StepKind) -> Str {
+    match step {
+        StepKind::StepBuildScript => "BuildScript",
+        StepKind::StepProcMacro => "ProcMacro",
+        StepKind::StepDeriveMacro => "DeriveMacro",
+    }
+}
+
+// Canonical bytes of an invocation: its JSON with fields in declaration
+// order.
+pub fn canonical_invocation(in inv: Invocation) -> ChunkSeq[u8] eff [Fail[RunnerError]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append(inout r#out, in "{\"protocol_version\":");
+    push_decimal(inout r#out, widen_u64(inv.protocol_version));
+    append(inout r#out, in ",\"step\":\"");
+    append(inout r#out, in step_name(inv.step));
+    append(inout r#out, in "\",\"entry\":");
+    push_json_string(inout r#out, in inv.entry.as_slice());
+    append(inout r#out, in ",\"args\":[");
+    for i in 0..inv.args.len() {
+        if i > 0 {
+            append(inout r#out, in ",");
+        }
+        match inv.args.try_get(i) {
+            Option::Some(a) => push_json_string(inout r#out, in a.as_slice()),
+            Option::None => {},
+        }
+    }
+    append(inout r#out, in "],\"tokens\":[");
+    for i in 0..inv.tokens.len() {
+        if i > 0 {
+            append(inout r#out, in ",");
+        }
+        match inv.tokens.try_get(i) {
+            Option::Some(t) => push_token(inout r#out, in t),
+            Option::None => {},
+        }
+    }
+    append(inout r#out, in "]}");
+    r#out
+}

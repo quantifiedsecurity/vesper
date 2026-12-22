@@ -1,0 +1,165 @@
+// Host implementation identity. A raw execution is reusable only on a host
+// that would execute it the same way: the same runner and shim builds (the
+// shim links Wasmtime, so its executable digest covers the engine and its
+// compiler), the same dynamically mapped code, compiler, target and CPU
+// features, and the same guest interface and record encoding.
+//
+// `missing` reports what could not be measured; an identity with anything
+// missing only permits uncached execution. The identity is conditional local
+// evidence, not an attestation.
+use self::bytes::{copy_bytes, decimal, equal, text};
+
+// The builder version bound into every execution key.
+pub const RUNNER_VERSION: Str = "0.1.0";
+// Marks a value the host could not determine.
+pub const UNKNOWN: Str = "unknown";
+
+pub struct HostIdentity {
+    pub runner_version: ChunkSeq[u8],
+    // BLAKE3 over the runner's and the shim's executable digests; empty when
+    // either cannot be read.
+    pub executable: ChunkSeq[u8],
+    // The shim binary the executable digest was taken from.
+    pub executable_source: ChunkSeq[u8],
+    // Digest over the shim's executable file mappings; empty when it cannot
+    // be measured.
+    pub mapped_objects: ChunkSeq[u8],
+    pub mapped_objects_required: bool,
+    pub rustc: ChunkSeq[u8],
+    pub host_target: ChunkSeq[u8],
+    pub cpu_features: ChunkSeq[u8],
+    pub wit_package: ChunkSeq[u8],
+    pub wit_digest: ChunkSeq[u8],
+    pub protocol_version: u64,
+    pub record_schema: u64,
+    pub quote_wit_package: ChunkSeq[u8],
+    pub quote_wit_digest: ChunkSeq[u8],
+    pub quote_protocol_version: u64,
+}
+
+pub fn copy_identity(in id: HostIdentity) -> HostIdentity {
+    HostIdentity {
+        runner_version: copy_bytes(in id.runner_version.as_slice()),
+        executable: copy_bytes(in id.executable.as_slice()),
+        executable_source: copy_bytes(in id.executable_source.as_slice()),
+        mapped_objects: copy_bytes(in id.mapped_objects.as_slice()),
+        mapped_objects_required: id.mapped_objects_required,
+        rustc: copy_bytes(in id.rustc.as_slice()),
+        host_target: copy_bytes(in id.host_target.as_slice()),
+        cpu_features: copy_bytes(in id.cpu_features.as_slice()),
+        wit_package: copy_bytes(in id.wit_package.as_slice()),
+        wit_digest: copy_bytes(in id.wit_digest.as_slice()),
+        protocol_version: id.protocol_version,
+        record_schema: id.record_schema,
+        quote_wit_package: copy_bytes(in id.quote_wit_package.as_slice()),
+        quote_wit_digest: copy_bytes(in id.quote_wit_digest.as_slice()),
+        quote_protocol_version: id.quote_protocol_version,
+    }
+}
+
+// Whether two identities would produce the same execution keys and record
+// the same host.
+pub fn same_identity(in a: HostIdentity, in b: HostIdentity) -> bool {
+    equal(in a.runner_version.as_slice(), in b.runner_version.as_slice())
+        && equal(in a.executable.as_slice(), in b.executable.as_slice())
+        && equal(in a.executable_source.as_slice(), in b.executable_source.as_slice())
+        && equal(in a.mapped_objects.as_slice(), in b.mapped_objects.as_slice())
+        && a.mapped_objects_required == b.mapped_objects_required
+        && equal(in a.rustc.as_slice(), in b.rustc.as_slice())
+        && equal(in a.host_target.as_slice(), in b.host_target.as_slice())
+        && equal(in a.cpu_features.as_slice(), in b.cpu_features.as_slice())
+        && equal(in a.wit_package.as_slice(), in b.wit_package.as_slice())
+        && equal(in a.wit_digest.as_slice(), in b.wit_digest.as_slice())
+        && a.protocol_version == b.protocol_version
+        && a.record_schema == b.record_schema
+        && equal(in a.quote_wit_package.as_slice(), in b.quote_wit_package.as_slice())
+        && equal(in a.quote_wit_digest.as_slice(), in b.quote_wit_digest.as_slice())
+        && a.quote_protocol_version == b.quote_protocol_version
+}
+
+// Names of the parts that could not be measured.
+pub fn missing(in id: HostIdentity) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    if id.executable.is_empty() {
+        r#out.push(sink text(in "executable"));
+    }
+    if id.mapped_objects_required && id.mapped_objects.is_empty() {
+        r#out.push(sink text(in "mapped_objects"));
+    }
+    if id.rustc.is_empty() {
+        r#out.push(sink text(in "rustc"));
+    }
+    if id.host_target.is_empty() {
+        r#out.push(sink text(in "host_target"));
+    }
+    r#out
+}
+
+pub fn is_complete(in id: HostIdentity) -> bool {
+    let parts = missing(in id);
+    parts.is_empty()
+}
+
+fn or_unknown(in value: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    if value.is_empty() {
+        text(in UNKNOWN)
+    } else {
+        copy_bytes(in value.as_slice())
+    }
+}
+
+fn option(
+    inout keys: ChunkSeq[ChunkSeq[u8]],
+    inout values: ChunkSeq[ChunkSeq[u8]],
+    in key: Str,
+    sink value: ChunkSeq[u8],
+) {
+    keys.push(sink text(in key));
+    values.push(sink value);
+}
+
+// The identity's derivation options.
+pub fn key_options(
+    in id: HostIdentity,
+    inout keys: ChunkSeq[ChunkSeq[u8]],
+    inout values: ChunkSeq[ChunkSeq[u8]],
+) {
+    option(
+        inout keys,
+        inout values,
+        in "host.cpu-features",
+        copy_bytes(
+            in id.cpu_features.as_slice(),
+        ),
+    );
+    option(inout keys, inout values, in "host.executable", or_unknown(in id.executable));
+    option(inout keys, inout values, in "host.mapped-objects", or_unknown(in id.mapped_objects));
+    option(inout keys, inout values, in "host.rustc", or_unknown(in id.rustc));
+    option(inout keys, inout values, in "host.target", or_unknown(in id.host_target));
+    option(
+        inout keys,
+        inout values,
+        in "host.runner-version",
+        copy_bytes(
+            in id.runner_version.as_slice(),
+        ),
+    );
+    option(inout keys, inout values, in "sandbox.protocol", decimal(id.protocol_version));
+    option(
+        inout keys,
+        inout values,
+        in "sandbox.wit-blake3",
+        copy_bytes(
+            in id.wit_digest.as_slice(),
+        ),
+    );
+    option(
+        inout keys,
+        inout values,
+        in "sandbox.wit-package",
+        copy_bytes(
+            in id.wit_package.as_slice(),
+        ),
+    );
+    option(inout keys, inout values, in "vfr.record-schema", decimal(id.record_schema));
+}

@@ -1,0 +1,856 @@
+// The client of `vesper-loom-step serve`, the sandbox shim that runs a
+// component for one request. The protocol is described in
+// `crates/vesper-loom-sandbox/src/shim.rs`.
+use @vesper/loom-transport::flat::{
+    DefId,
+    Diagnostic,
+    Invocation,
+    Outcome,
+    PackedTable,
+    StepKind,
+    Token,
+    TransportViolation,
+};
+use @vesper-std/fs::{IoError, error_text};
+use @vesper-std/process::{
+    arg as proc_arg,
+    capture,
+    command_path,
+    release,
+    spawn,
+    stderr as child_stderr,
+    stderr_stream,
+    stdio,
+    stdout as child_stdout,
+    stdout_stream,
+    success,
+};
+use @vesper/loom-transport::quote::{
+    Category,
+    GeneratedToken,
+    MacroKind,
+    QuoteError,
+    QuoteInvocation,
+    QuoteItem,
+    QuoteLimits,
+    QuoteOutcome,
+    Resource,
+};
+use self::bytes::{
+    Cursor,
+    copy_bytes,
+    cursor,
+    push_blob,
+    push_u32,
+    push_u64,
+    take_blob,
+    take_u32,
+    take_u64,
+    take_u8,
+    text,
+};
+use self::error::{ErrorKind, RunnerError, SandboxCode, failure, failure_with};
+use self::record::{kind_of_tags, kind_tags, severity_of_tag, take_span};
+use self::request::{Determinism, ResourceLimits};
+
+const SERVE_ARGUMENT: Str = "serve";
+const REQUEST_MAGIC: Str = "VLSQ";
+const RESPONSE_MAGIC: Str = "VLSR";
+const PROTOCOL: u64 = 1;
+// How long the request may take to reach the shim, which reads all of it
+// before it does anything.
+const SEND_MILLIS: u64 = 600000;
+
+// Operations.
+const OP_IDENTITY: u8 = 1;
+const OP_RUN: u8 = 2;
+const OP_QUOTE: u8 = 3;
+
+// Response statuses.
+const STATUS_IDENTITY: u8 = 0;
+const STATUS_REPORT: u8 = 1;
+const STATUS_SANDBOX: u8 = 2;
+const STATUS_QUOTE: u8 = 3;
+
+const RESULT_OK: u8 = 0;
+
+// Step, macro kind and slot category tags.
+const STEP_BUILD: u8 = 0;
+const STEP_PROC: u8 = 1;
+const STEP_DERIVE: u8 = 2;
+const MACRO_PROC: u8 = 0;
+const MACRO_DERIVE: u8 = 1;
+const CATEGORY_EXPR: u8 = 0;
+
+const ABSENT: u8 = 0;
+const PRESENT: u8 = 1;
+const ITEM_GENERATED: u8 = 0;
+const ITEM_SLOT: u8 = 1;
+
+// Sandbox error codes (`shim.rs`, `ERR_*`).
+const ERR_CONFIG: u8 = 0;
+const ERR_NOT_A_COMPONENT: u8 = 1;
+const ERR_COMPILE: u8 = 2;
+const ERR_LINK: u8 = 3;
+const ERR_PROTOCOL_MISMATCH: u8 = 4;
+const ERR_FUEL: u8 = 5;
+const ERR_MEMORY: u8 = 6;
+const ERR_TABLE: u8 = 7;
+const ERR_WALL_CLOCK: u8 = 8;
+const ERR_TRAP: u8 = 9;
+const ERR_TRANSPORT: u8 = 10;
+const ERR_OUTPUT: u8 = 11;
+
+const DIRECTION_INPUT: u8 = 0;
+
+// Quotation error codes, and the codes of its resources in the order of
+// `Resource`.
+const QUOTE_INVALID_LIMITS: u8 = 0;
+const QUOTE_BUDGET: u8 = 1;
+const QUOTE_PROTOCOL: u8 = 2;
+const QUOTE_ENTRY: u8 = 3;
+const QUOTE_SLOT: u8 = 4;
+const QUOTE_SLICE: u8 = 5;
+const QUOTE_UTF8: u8 = 6;
+const QUOTE_TOKEN: u8 = 7;
+const QUOTE_DELIMITERS: u8 = 8;
+const QUOTE_ITEMS_IN_FAILURE: u8 = 9;
+// The table of a packed transport violation; any other code is the diagnostic text.
+const TABLE_TOKEN_TEXT: u64 = 0;
+const TABLE_TOKEN_SCOPES: u64 = 1;
+// Transport violations in declaration order; any other is tokens in a failure.
+const VIOLATION_TOO_MANY_TOKENS: u8 = 0;
+const VIOLATION_TOO_MUCH_TEXT: u8 = 1;
+const VIOLATION_TOO_MANY_SCOPES: u8 = 2;
+const VIOLATION_TOO_MANY_DIAGNOSTICS: u8 = 3;
+const VIOLATION_TOO_MANY_SCOPES_TOTAL: u8 = 4;
+const VIOLATION_UNBALANCED_DELIMITERS: u8 = 5;
+const VIOLATION_SLICE_OUT_OF_BOUNDS: u8 = 6;
+const VIOLATION_INVALID_UTF8: u8 = 7;
+// Quotation budget resources in declaration order; any other is work.
+const RESOURCE_SLOTS: u8 = 0;
+const RESOURCE_ARGUMENTS: u8 = 1;
+const RESOURCE_TOKENS: u8 = 2;
+const RESOURCE_SCOPES: u8 = 3;
+const RESOURCE_TEXT: u8 = 4;
+const RESOURCE_ITEMS: u8 = 5;
+const RESOURCE_REFERENCES: u8 = 6;
+const RESOURCE_DIAGNOSTICS: u8 = 7;
+const RESOURCE_DIAGNOSTIC_TEXT: u8 = 8;
+const RESOURCE_DEPTH: u8 = 9;
+const RESOURCE_RECORD: u8 = 10;
+const RESOURCE_INVOCATION: u8 = 11;
+
+// What the shim measured about itself.
+pub struct ShimIdentity {
+    pub executable: ChunkSeq[u8],
+    pub mapped_present: bool,
+    pub mapped: ChunkSeq[ChunkSeq[u8]],
+    pub mapped_required: bool,
+    pub rustc: ChunkSeq[u8],
+    pub target: ChunkSeq[u8],
+    pub cpu_features: ChunkSeq[u8],
+    pub wit_package: ChunkSeq[u8],
+    pub wit_source: ChunkSeq[u8],
+    pub protocol_version: u64,
+    pub quote_wit_package: ChunkSeq[u8],
+    pub quote_wit_source: ChunkSeq[u8],
+    pub quote_protocol_version: u64,
+}
+
+// One component run: where it writes, what it reads and its budgets.
+pub struct RunConfig {
+    pub r#out: ChunkSeq[u8],
+    pub guests: ChunkSeq[ChunkSeq[u8]],
+    pub hosts: ChunkSeq[ChunkSeq[u8]],
+    pub limits: ResourceLimits,
+    pub determinism: Determinism,
+}
+
+// What a completed run reported. `ok` is false for the guest's own error
+// result, which carries diagnostics only.
+pub struct RunReport {
+    pub fuel: u64,
+    pub peak_memory: u64,
+    pub ok: bool,
+    pub outcome: Outcome,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+    pub outputs: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub struct QuoteReport {
+    pub fuel: u64,
+    pub peak_memory: u64,
+    pub ok: bool,
+    pub outcome: QuoteOutcome,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+    pub outputs: ChunkSeq[ChunkSeq[u8]],
+}
+
+// A shim that could not be run or whose answer is not a response.
+fn host_failure(in message: Slice[u8]) -> RunnerError {
+    let mut e = failure_with(ErrorKind::ErrSandbox, in message);
+    e.sandbox = SandboxCode::SbHost;
+    e
+}
+
+fn host_error(in message: Str) -> RunnerError {
+    host_failure(in message.as_bytes())
+}
+
+fn spawn_failure(e: IoError) -> RunnerError eff [Ffi[StdFs]] {
+    let mut message = text(in "cannot run the sandbox shim: ");
+    let detail = error_text(e);
+    message.extend(in detail.as_slice());
+    host_failure(in message.as_slice())
+}
+
+// Runs `program serve`, writes `request` to it and returns its whole answer.
+fn exchange(in program: Slice[u8], in request: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut command = command_path(in program);
+    proc_arg(inout command, in SERVE_ARGUMENT);
+    command.pipe_input();
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), capture());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => Fail::raise(spawn_failure(e)),
+    };
+    // A shim that exits early closes its input; its error output says why.
+    let mut sent: u64 = 0;
+    while sent < request.len() {
+        match child.send_input(in request[sent..request.len()], SEND_MILLIS) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    break;
+                }
+                sent = sent +% n;
+            },
+            Result::Err(_) => break,
+        }
+    }
+    child.close_input();
+    let waited = child.wait();
+    let r#out = child_stdout(in child);
+    let err = child_stderr(in child);
+    release(sink child);
+    let exited_well = match waited {
+        Result::Ok(status) => success(status),
+        Result::Err(_) => false,
+    };
+    if !exited_well || sent != request.len() {
+        let mut message = text(in "the sandbox shim failed: ");
+        message.extend(in err.as_slice());
+        Fail::raise(host_failure(in message.as_slice()));
+    }
+    r#out
+}
+
+fn new_request_bytes(operation: u8) -> ChunkSeq[u8] {
+    let mut r#out = text(in REQUEST_MAGIC);
+    push_u32(inout r#out, PROTOCOL);
+    r#out.push(operation);
+    r#out
+}
+
+// The position and status of a response, after its magic and version.
+fn open_response(in response: Slice[u8], inout c: Cursor) -> u8 eff [Fail[RunnerError]] {
+    let magic = RESPONSE_MAGIC.as_bytes();
+    for i in 0..magic.len() {
+        if take_u8(in response, inout c) != magic.try_get(i).unwrap_or(0) {
+            Fail::raise(host_error(in "the sandbox shim answered with another protocol"));
+        }
+    }
+    if take_u32(in response, inout c) != PROTOCOL {
+        Fail::raise(host_error(in "the sandbox shim answered with another protocol"));
+    }
+    take_u8(in response, inout c)
+}
+
+// Refuses an answer that is short or has bytes left over.
+fn close_response(in response: Slice[u8], c: Cursor) eff [Fail[RunnerError]] {
+    if !c.ok || c.at != response.len() {
+        Fail::raise(host_error(in "the sandbox shim answered with a malformed response"));
+    }
+}
+
+fn take_flag(in b: Slice[u8], inout c: Cursor) -> bool {
+    take_u8(in b, inout c) != ABSENT
+}
+
+fn take_strings(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[ChunkSeq[u8]] {
+    let count = take_u32(in b, inout c);
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for _ in 0..count {
+        if !c.ok {
+            break;
+        }
+        r#out.push(sink take_blob(in b, inout c));
+    }
+    r#out
+}
+
+pub fn shim_identity(
+    in program: Slice[u8],
+) -> ShimIdentity eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    let request = new_request_bytes(OP_IDENTITY);
+    let response = exchange(in program, in request.as_slice());
+    let b = response.as_slice();
+    let mut c = cursor(0);
+    if open_response(in b, inout c) != STATUS_IDENTITY {
+        Fail::raise(host_error(in "the sandbox shim did not describe itself"));
+    }
+    let executable = take_blob(in b, inout c);
+    let mapped_present = take_flag(in b, inout c);
+    let mapped = if mapped_present {
+        take_strings(in b, inout c)
+    } else {
+        ChunkSeq::new[ChunkSeq[u8]]()
+    };
+    let mapped_required = take_flag(in b, inout c);
+    let rustc = take_blob(in b, inout c);
+    let target = take_blob(in b, inout c);
+    let cpu_features = take_blob(in b, inout c);
+    let wit_package = take_blob(in b, inout c);
+    let wit_source = take_blob(in b, inout c);
+    let protocol_version = take_u32(in b, inout c);
+    let quote_wit_package = take_blob(in b, inout c);
+    let quote_wit_source = take_blob(in b, inout c);
+    let quote_protocol_version = take_u32(in b, inout c);
+    close_response(in b, c);
+    ShimIdentity {
+        executable,
+        mapped_present,
+        mapped,
+        mapped_required,
+        rustc,
+        target,
+        cpu_features,
+        wit_package,
+        wit_source,
+        protocol_version,
+        quote_wit_package,
+        quote_wit_source,
+        quote_protocol_version,
+    }
+}
+
+fn push_strings(inout r#out: ChunkSeq[u8], in list: Slice[ChunkSeq[u8]]) {
+    push_u32(inout r#out, list.len());
+    for i in 0..list.len() {
+        match list.try_get(i) {
+            Option::Some(s) => push_blob(inout r#out, in s.as_slice()),
+            Option::None => {},
+        }
+    }
+}
+
+// The component, output directory, mounts, limits and determinism of a run.
+fn push_config(inout r#out: ChunkSeq[u8], in component: Slice[u8], in config: RunConfig) {
+    push_blob(inout r#out, in component);
+    push_blob(inout r#out, in config.r#out.as_slice());
+    push_u32(inout r#out, config.guests.len());
+    for i in 0..config.guests.len() {
+        match config.guests.try_get(i) {
+            Option::Some(guest) => push_blob(inout r#out, in guest.as_slice()),
+            Option::None => {},
+        }
+        match config.hosts.try_get(i) {
+            Option::Some(host) => push_blob(inout r#out, in host.as_slice()),
+            Option::None => {},
+        }
+    }
+    let l = config.limits;
+    push_u64(inout r#out, l.fuel);
+    push_u64(inout r#out, l.max_memory_bytes);
+    push_u64(inout r#out, l.max_table_elements);
+    push_u64(inout r#out, l.max_instances);
+    push_u64(inout r#out, l.max_memories);
+    push_u64(inout r#out, l.max_tables);
+    push_u64(inout r#out, l.max_stdio_bytes);
+    push_u64(inout r#out, l.max_output_bytes);
+    push_u64(inout r#out, l.max_output_entries);
+    push_u64(inout r#out, l.wall_clock_backstop_ns);
+    push_u64(inout r#out, l.transport.max_tokens);
+    push_u64(inout r#out, l.transport.max_text_bytes);
+    push_u64(inout r#out, l.transport.max_scopes_per_token);
+    push_u64(inout r#out, l.transport.max_total_scopes);
+    push_u64(inout r#out, l.transport.max_diagnostics);
+    push_u64(inout r#out, config.determinism.wall_clock_ns);
+    push_u64(inout r#out, config.determinism.monotonic_ns);
+    push_u64(inout r#out, config.determinism.random_seed);
+}
+
+fn push_token(inout r#out: ChunkSeq[u8], in t: Token) {
+    let (kind, delimiter) = kind_tags(t.kind);
+    r#out.push(kind);
+    r#out.push(delimiter);
+    push_u32(inout r#out, widen_u64(t.span.file));
+    push_u32(inout r#out, widen_u64(t.span.start));
+    push_u32(inout r#out, widen_u64(t.span.end));
+    push_blob(inout r#out, in t.text.as_slice());
+    push_u32(inout r#out, t.scopes.len());
+    for i in 0..t.scopes.len() {
+        push_u32(inout r#out, widen_u64(t.scopes.try_get(i).unwrap_or(0)));
+    }
+    match t.pre_resolved {
+        Option::Some(d) => {
+            r#out.push(PRESENT);
+            push_u32(inout r#out, widen_u64(d.package));
+            push_u32(inout r#out, widen_u64(d.item));
+        },
+        Option::None => r#out.push(ABSENT),
+    }
+}
+
+fn push_invocation(inout r#out: ChunkSeq[u8], in inv: Invocation) {
+    r#out.push(
+        match inv.step {
+            StepKind::StepBuildScript => STEP_BUILD,
+            StepKind::StepProcMacro => STEP_PROC,
+            StepKind::StepDeriveMacro => STEP_DERIVE,
+        },
+    );
+    push_blob(inout r#out, in inv.entry.as_slice());
+    push_strings(inout r#out, in inv.args.as_slice());
+    push_u32(inout r#out, inv.tokens.len());
+    for i in 0..inv.tokens.len() {
+        match inv.tokens.try_get(i) {
+            Option::Some(t) => push_token(inout r#out, in t),
+            Option::None => {},
+        }
+    }
+}
+
+fn push_quote_invocation(inout r#out: ChunkSeq[u8], in inv: QuoteInvocation) {
+    push_u32(inout r#out, widen_u64(inv.protocol_version));
+    r#out.push(
+        match inv.kind {
+            MacroKind::QuoteProc => MACRO_PROC,
+            MacroKind::QuoteDerive => MACRO_DERIVE,
+        },
+    );
+    push_blob(inout r#out, in inv.entry.as_slice());
+    push_strings(inout r#out, in inv.args.as_slice());
+    push_u32(inout r#out, inv.slots.len());
+    for i in 0..inv.slots.len() {
+        match inv.slots.try_get(i) {
+            Option::Some(slot) => {
+                let Category::CatExpr = slot.category;
+                r#out.push(CATEGORY_EXPR);
+                push_u32(inout r#out, slot.tokens.len());
+                for j in 0..slot.tokens.len() {
+                    match slot.tokens.try_get(j) {
+                        Option::Some(t) => {
+                            let (kind, delimiter) = kind_tags(t.kind);
+                            r#out.push(kind);
+                            r#out.push(delimiter);
+                            match t.reported_span {
+                                Option::Some(s) => {
+                                    r#out.push(PRESENT);
+                                    push_u32(inout r#out, widen_u64(s.file));
+                                    push_u32(inout r#out, widen_u64(s.start));
+                                    push_u32(inout r#out, widen_u64(s.end));
+                                },
+                                Option::None => r#out.push(ABSENT),
+                            }
+                            push_blob(inout r#out, in t.text.as_slice());
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn push_quote_limits(inout r#out: ChunkSeq[u8], limits: QuoteLimits) {
+    push_u64(inout r#out, limits.max_slots);
+    push_u64(inout r#out, limits.max_input_tokens);
+    push_u64(inout r#out, limits.max_input_text_bytes);
+    push_u64(inout r#out, limits.max_output_items);
+    push_u64(inout r#out, limits.max_slot_occurrences);
+    push_u64(inout r#out, limits.max_copied_output_text_bytes);
+    push_u64(inout r#out, limits.max_diagnostics);
+    push_u64(inout r#out, limits.max_diagnostic_text_bytes);
+    push_u64(inout r#out, limits.max_expanded_tokens);
+    push_u64(inout r#out, limits.max_expanded_text_bytes);
+    push_u64(inout r#out, limits.max_expanded_scopes);
+    push_u64(inout r#out, limits.max_depth);
+    push_u64(inout r#out, limits.max_record_bytes);
+    push_u64(inout r#out, limits.max_invocation_bytes);
+    push_u64(inout r#out, limits.max_work);
+}
+
+fn packed_table(code: u64) -> PackedTable {
+    if code == TABLE_TOKEN_TEXT {
+        PackedTable::PkTokenText
+    } else if code == TABLE_TOKEN_SCOPES {
+        PackedTable::PkTokenScopes
+    } else {
+        PackedTable::PkDiagnosticText
+    }
+}
+
+fn violation_of(variant: u8, a: u64, b: u64, d: u64) -> TransportViolation {
+    if variant == VIOLATION_TOO_MANY_TOKENS {
+        TransportViolation::TvTooManyTokens(a, b)
+    } else if variant == VIOLATION_TOO_MUCH_TEXT {
+        TransportViolation::TvTooMuchText(a, b)
+    } else if variant == VIOLATION_TOO_MANY_SCOPES {
+        TransportViolation::TvTooManyScopes(a, b, d)
+    } else if variant == VIOLATION_TOO_MANY_DIAGNOSTICS {
+        TransportViolation::TvTooManyDiagnostics(a, b)
+    } else if variant == VIOLATION_TOO_MANY_SCOPES_TOTAL {
+        TransportViolation::TvTooManyScopesTotal(a, b)
+    } else if variant == VIOLATION_UNBALANCED_DELIMITERS {
+        TransportViolation::TvUnbalancedDelimiters(a)
+    } else if variant == VIOLATION_SLICE_OUT_OF_BOUNDS {
+        TransportViolation::TvSliceOutOfBounds(packed_table(a), b)
+    } else if variant == VIOLATION_INVALID_UTF8 {
+        TransportViolation::TvInvalidUtf8(packed_table(a), b)
+    } else {
+        TransportViolation::TvTokensInFailure(a)
+    }
+}
+
+fn sandbox_code(code: u8) -> SandboxCode {
+    if code == ERR_CONFIG {
+        SandboxCode::SbConfig
+    } else if code == ERR_NOT_A_COMPONENT {
+        SandboxCode::SbNotAComponent
+    } else if code == ERR_COMPILE {
+        SandboxCode::SbCompile
+    } else if code == ERR_LINK {
+        SandboxCode::SbLink
+    } else if code == ERR_PROTOCOL_MISMATCH {
+        SandboxCode::SbProtocolMismatch
+    } else if code == ERR_FUEL {
+        SandboxCode::SbFuelExhausted
+    } else if code == ERR_MEMORY {
+        SandboxCode::SbMemoryLimit
+    } else if code == ERR_TABLE {
+        SandboxCode::SbTableLimit
+    } else if code == ERR_WALL_CLOCK {
+        SandboxCode::SbWallClock
+    } else if code == ERR_TRAP {
+        SandboxCode::SbTrap
+    } else if code == ERR_TRANSPORT {
+        SandboxCode::SbTransport
+    } else if code == ERR_OUTPUT {
+        SandboxCode::SbOutput
+    } else {
+        SandboxCode::SbHost
+    }
+}
+
+// The failure a `STATUS_SANDBOX` response carries. A transport violation on
+// the input direction has `field` "input", on the output direction "output".
+fn sandbox_failure(in b: Slice[u8], inout c: Cursor) -> RunnerError {
+    let code = take_u8(in b, inout c);
+    let value = take_u64(in b, inout c);
+    let detail = take_blob(in b, inout c);
+    let mut e = failure_with(ErrorKind::ErrSandbox, in detail.as_slice());
+    e.sandbox = sandbox_code(code);
+    e.value = value;
+    if code == ERR_TRANSPORT {
+        let direction = take_u8(in b, inout c);
+        let variant = take_u8(in b, inout c);
+        let first = take_u64(in b, inout c);
+        let second = take_u64(in b, inout c);
+        let third = take_u64(in b, inout c);
+        e.field = text(
+            in if direction == DIRECTION_INPUT {
+                "input"
+            } else {
+                "output"
+            },
+        );
+        e.violation = Option::Some(violation_of(variant, first, second, third));
+    }
+    e
+}
+
+fn resource_at(index: u8) -> Resource {
+    if index == RESOURCE_SLOTS {
+        Resource::ResSlots
+    } else if index == RESOURCE_ARGUMENTS {
+        Resource::ResArguments
+    } else if index == RESOURCE_TOKENS {
+        Resource::ResTokens
+    } else if index == RESOURCE_SCOPES {
+        Resource::ResScopes
+    } else if index == RESOURCE_TEXT {
+        Resource::ResText
+    } else if index == RESOURCE_ITEMS {
+        Resource::ResItems
+    } else if index == RESOURCE_REFERENCES {
+        Resource::ResReferences
+    } else if index == RESOURCE_DIAGNOSTICS {
+        Resource::ResDiagnostics
+    } else if index == RESOURCE_DIAGNOSTIC_TEXT {
+        Resource::ResDiagnosticText
+    } else if index == RESOURCE_DEPTH {
+        Resource::ResDepth
+    } else if index == RESOURCE_RECORD {
+        Resource::ResRecord
+    } else if index == RESOURCE_INVOCATION {
+        Resource::ResInvocation
+    } else {
+        Resource::ResWork
+    }
+}
+
+fn quote_error_of(code: u8, resource: u8) -> Option[QuoteError] {
+    if code == QUOTE_INVALID_LIMITS {
+        Option::Some(QuoteError::QeInvalidLimits)
+    } else if code == QUOTE_BUDGET {
+        Option::Some(QuoteError::QeBudget(resource_at(resource)))
+    } else if code == QUOTE_PROTOCOL {
+        Option::Some(QuoteError::QeProtocol)
+    } else if code == QUOTE_ENTRY {
+        Option::Some(QuoteError::QeEntry)
+    } else if code == QUOTE_SLOT {
+        Option::Some(QuoteError::QeSlot)
+    } else if code == QUOTE_SLICE {
+        Option::Some(QuoteError::QeSlice)
+    } else if code == QUOTE_UTF8 {
+        Option::Some(QuoteError::QeUtf8)
+    } else if code == QUOTE_TOKEN {
+        Option::Some(QuoteError::QeToken)
+    } else if code == QUOTE_DELIMITERS {
+        Option::Some(QuoteError::QeDelimiters)
+    } else if code == QUOTE_ITEMS_IN_FAILURE {
+        Option::Some(QuoteError::QeItemsInFailure)
+    } else {
+        Option::None
+    }
+}
+
+fn take_diagnostics(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[Diagnostic] {
+    let count = take_u32(in b, inout c);
+    let mut r#out: ChunkSeq[Diagnostic] = ChunkSeq::new[Diagnostic]();
+    for _ in 0..count {
+        if !c.ok {
+            break;
+        }
+        let tag = take_u8(in b, inout c);
+        let severity = match severity_of_tag(tag) {
+            Option::Some(s) => s,
+            Option::None => {
+                c.ok = false;
+                break;
+            },
+        };
+        let span = if take_flag(in b, inout c) {
+            Option::Some(take_span(in b, inout c))
+        } else {
+            Option::None
+        };
+        let message = take_blob(in b, inout c);
+        r#out.push(sink Diagnostic { severity, message, span });
+    }
+    r#out
+}
+
+fn take_claim(in b: Slice[u8], inout c: Cursor) -> Option[DefId] {
+    if take_flag(in b, inout c) {
+        Option::Some(
+            DefId {
+                package: wrapping_u32(take_u32(in b, inout c)),
+                item: wrapping_u32(take_u32(in b, inout c)),
+            },
+        )
+    } else {
+        Option::None
+    }
+}
+
+fn take_words(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[u32] {
+    let count = take_u32(in b, inout c);
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for _ in 0..count {
+        if !c.ok {
+            break;
+        }
+        r#out.push(wrapping_u32(take_u32(in b, inout c)));
+    }
+    r#out
+}
+
+fn take_tokens(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[Token] {
+    let count = take_u32(in b, inout c);
+    let mut r#out: ChunkSeq[Token] = ChunkSeq::new[Token]();
+    for _ in 0..count {
+        if !c.ok {
+            break;
+        }
+        let tag = take_u8(in b, inout c);
+        let delimiter = take_u8(in b, inout c);
+        let kind = match kind_of_tags(tag, delimiter) {
+            Option::Some(k) => k,
+            Option::None => {
+                c.ok = false;
+                break;
+            },
+        };
+        let span = take_span(in b, inout c);
+        let text = take_blob(in b, inout c);
+        let scopes = take_words(in b, inout c);
+        let pre_resolved = take_claim(in b, inout c);
+        r#out.push(sink Token { kind, text, span, scopes, pre_resolved });
+    }
+    r#out
+}
+
+fn take_items(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[QuoteItem] {
+    let count = take_u32(in b, inout c);
+    let mut r#out: ChunkSeq[QuoteItem] = ChunkSeq::new[QuoteItem]();
+    for _ in 0..count {
+        if !c.ok {
+            break;
+        }
+        let tag = take_u8(in b, inout c);
+        if tag == ITEM_SLOT {
+            r#out.push(sink QuoteItem::ItemInputSlot(wrapping_u32(take_u32(in b, inout c))));
+        } else if tag == ITEM_GENERATED {
+            let kind_tag = take_u8(in b, inout c);
+            let delimiter = take_u8(in b, inout c);
+            let kind = match kind_of_tags(kind_tag, delimiter) {
+                Option::Some(k) => k,
+                Option::None => {
+                    c.ok = false;
+                    break;
+                },
+            };
+            let reported_span = if take_flag(in b, inout c) {
+                Option::Some(take_span(in b, inout c))
+            } else {
+                Option::None
+            };
+            let claimed_def = take_claim(in b, inout c);
+            let text = take_blob(in b, inout c);
+            r#out.push(
+                sink QuoteItem::ItemGenerated(
+                    GeneratedToken { kind, text, reported_span, claimed_def },
+                ),
+            );
+        } else {
+            c.ok = false;
+            break;
+        }
+    }
+    r#out
+}
+
+// Runs a flat macro step. A sandbox refusal is an `ErrSandbox` failure.
+pub fn shim_run(
+    in program: Slice[u8],
+    in component: Slice[u8],
+    in config: RunConfig,
+    in invocation: Invocation,
+) -> RunReport eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut request = new_request_bytes(OP_RUN);
+    push_config(inout request, in component, in config);
+    push_invocation(inout request, in invocation);
+    let response = exchange(in program, in request.as_slice());
+    let b = response.as_slice();
+    let mut c = cursor(0);
+    let status = open_response(in b, inout c);
+    if status == STATUS_SANDBOX {
+        let e = sandbox_failure(in b, inout c);
+        close_response(in b, c);
+        Fail::raise(sink e);
+    }
+    if status != STATUS_REPORT {
+        Fail::raise(host_error(in "the sandbox shim answered with no report"));
+    }
+    let fuel = take_u64(in b, inout c);
+    let peak_memory = take_u64(in b, inout c);
+    let ok = take_u8(in b, inout c) == RESULT_OK;
+    let tokens = if ok {
+        take_tokens(in b, inout c)
+    } else {
+        ChunkSeq::new[Token]()
+    };
+    let diagnostics = take_diagnostics(in b, inout c);
+    let r#out = take_blob(in b, inout c);
+    let err = take_blob(in b, inout c);
+    let outputs = take_strings(in b, inout c);
+    close_response(in b, c);
+    RunReport {
+        fuel,
+        peak_memory,
+        ok,
+        outcome: Outcome { tokens, diagnostics },
+        stdout: r#out,
+        stderr: err,
+        outputs,
+    }
+}
+
+// Runs a typed quotation. A transport refusal of the result is an `ErrQuote`
+// failure.
+pub fn shim_quote(
+    in program: Slice[u8],
+    in component: Slice[u8],
+    in config: RunConfig,
+    in invocation: QuoteInvocation,
+    limits: QuoteLimits,
+) -> QuoteReport eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    let mut request = new_request_bytes(OP_QUOTE);
+    push_config(inout request, in component, in config);
+    push_quote_invocation(inout request, in invocation);
+    push_quote_limits(inout request, limits);
+    let response = exchange(in program, in request.as_slice());
+    let b = response.as_slice();
+    let mut c = cursor(0);
+    let status = open_response(in b, inout c);
+    if status == STATUS_SANDBOX {
+        let e = sandbox_failure(in b, inout c);
+        close_response(in b, c);
+        Fail::raise(sink e);
+    }
+    if status == STATUS_QUOTE {
+        let code = take_u8(in b, inout c);
+        let resource = take_u8(in b, inout c);
+        close_response(in b, c);
+        match quote_error_of(code, resource) {
+            Option::Some(error) => {
+                let mut e = failure(ErrorKind::ErrQuote);
+                e.quote = Option::Some(error);
+                Fail::raise(sink e);
+            },
+            Option::None => Fail::raise(host_error(in "the sandbox shim ran out of memory")),
+        }
+    }
+    if status != STATUS_REPORT {
+        Fail::raise(host_error(in "the sandbox shim answered with no report"));
+    }
+    let fuel = take_u64(in b, inout c);
+    let peak_memory = take_u64(in b, inout c);
+    let ok = take_u8(in b, inout c) == RESULT_OK;
+    let items = if ok {
+        take_items(in b, inout c)
+    } else {
+        ChunkSeq::new[QuoteItem]()
+    };
+    let diagnostics = take_diagnostics(in b, inout c);
+    let r#out = take_blob(in b, inout c);
+    let err = take_blob(in b, inout c);
+    let outputs = take_strings(in b, inout c);
+    close_response(in b, c);
+    QuoteReport {
+        fuel,
+        peak_memory,
+        ok,
+        outcome: QuoteOutcome { items, diagnostics },
+        stdout: r#out,
+        stderr: err,
+        outputs,
+    }
+}

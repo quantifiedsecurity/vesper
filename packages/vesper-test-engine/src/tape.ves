@@ -1,0 +1,577 @@
+// The run of a property that draws from a `ChoiceTape` (manuscript §22.2): the
+// evaluator stops at each unhandled `FuzzSource` operation, the runner answers
+// it from the tape, and a failing tape is shrunk before it is reported. Value
+// and schedule choices are separate channels, so that shrinking a value does
+// not move a schedule choice.
+
+use @vesper-std/bytes::push_u64_le;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/run::{
+    K_U64,
+    M,
+    RUN_OK,
+    STOP_CALL,
+    STOP_DECLINED,
+    STOP_ERROR,
+    Val,
+    int_val,
+    name_of,
+    resume_operation,
+    task_begin,
+    task_continue,
+    task_items,
+    task_result,
+    task_start,
+    unit,
+};
+use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
+use @vesper/run-input::bindings::empty_bindings;
+use @vesper/test-runner::util::push_decimal;
+use super::property::{
+    DEFAULT_PROPERTY_CASES,
+    DEFAULT_PROPERTY_SEED,
+    DEFAULT_SHRINK_MAX_RUNS,
+    PropertyResult,
+    Rng,
+    contains_bytes,
+    push_str,
+    rng_below_inclusive,
+    rng_next,
+};
+use super::verdicts::{
+    VERDICT_PROPERTY,
+    VerdictCache,
+    key_name,
+    key_new,
+    lookup,
+    put_number,
+    put_part,
+    store,
+};
+
+const FUZZ_EFFECT: Str = "FuzzSource";
+const DRAW_VALUE: Str = "draw_u64_bounded";
+const DRAW_SCHEDULE: Str = "draw_schedule";
+const ASSUME_GUARD: Str = "assume_guard";
+
+// Past this many choices of a channel every draw is 0, which ends every
+// sequence and recursion.
+const CHOICE_LIMIT: u64 = 4096;
+// A fresh draw over a wide range takes one of the edges one time in
+// `EDGE_ODDS` each: 0, the maximum, or a small value.
+const EDGE_ODDS: u64 = 8;
+const EDGE_ZERO: u64 = 0;
+const EDGE_MAXIMUM: u64 = 1;
+const EDGE_SMALL: u64 = 2;
+const SMALL_VALUE_MAX: u64 = 16;
+// The schedule channel's seed is the case's, moved apart.
+const SCHEDULE_SALT: u64 = 0x5c4ed01e5c4ed01e;
+// The cases a property may discard, per case it asks for.
+const DISCARDS_PER_CASE: u64 = 10;
+// The largest run of choices a shrink step removes at once.
+const DELETE_LIMIT: u64 = 8;
+// A signed draw's low bit is its sign, so a choice also shrinks in steps of 2.
+const ZIGZAG_STRIDE: u64 = 2;
+// The result text of a property that does not hold.
+const FALSE_RESULT: Str = "false";
+const ERR_PREFIX: Str = "Err(";
+// How the drawn wrapper ends the tuple of a single argument, and the
+// parenthesis that stays.
+const UNIT_PAIR_END: Str = ", ())";
+const CLOSE_PAREN: Str = ")";
+
+// How one tape ended.
+const END_RETURNED: u64 = 0;
+const END_FAILED: u64 = 1;
+const END_FUEL: u64 = 2;
+const END_DISCARDED: u64 = 3;
+const END_DECLINED: u64 = 4;
+
+struct TapeRun {
+    end: u64,
+    // The result of a run that returned, else its error.
+    message: ChunkSeq[u8],
+    values: ChunkSeq[u64],
+    schedule: ChunkSeq[u64],
+    // The result with its sequences written out, of a run asked for it.
+    items: ChunkSeq[u8],
+}
+
+// A run that stopped before it returned.
+fn stopped(end: u64, sink values: ChunkSeq[u64], sink schedule: ChunkSeq[u64]) -> TapeRun {
+    TapeRun { end, message: ChunkSeq::new[u8](), values, schedule, items: ChunkSeq::new[u8]() }
+}
+
+// A fresh choice in `0..=max`, weighted toward the edges of a wide range.
+fn fresh(inout rng: Rng, max: u64) -> u64 {
+    if max <= SMALL_VALUE_MAX {
+        return rng_below_inclusive(inout rng, max);
+    }
+    let edge = rng_below_inclusive(inout rng, EDGE_ODDS -% 1);
+    if edge == EDGE_ZERO {
+        0
+    } else if edge == EDGE_MAXIMUM {
+        max
+    } else if edge == EDGE_SMALL {
+        rng_below_inclusive(inout rng, SMALL_VALUE_MAX)
+    } else {
+        rng_below_inclusive(inout rng, max)
+    }
+}
+
+// The next choice of a channel: replayed, fresh, or 0 past the end of a replay.
+fn choose(
+    inout rng: Rng,
+    in replay: Slice[u64],
+    random: bool,
+    max: u64,
+    inout tape: ChunkSeq[u64],
+) -> u64 {
+    let at = tape.len();
+    if at >= CHOICE_LIMIT {
+        return 0;
+    }
+    let value = if at < replay.len() {
+        let kept = replay.try_get(at).unwrap_or(0);
+        if kept < max { kept } else { max }
+    } else if random {
+        fresh(inout rng, max)
+    } else {
+        0
+    };
+    tape.push(value);
+    value
+}
+
+fn argument(in machine: M) -> u64 {
+    match machine.arg_vals.try_get(0) {
+        Option::Some(value) => value.payload,
+        Option::None => 0,
+    }
+}
+
+fn run_tape(
+    in bytes: Slice[u8],
+    in values: Slice[u64],
+    in schedule: Slice[u64],
+    seed: u64,
+    random: bool,
+    written: bool,
+) -> TapeRun {
+    let mut machine = task_begin(in bytes, in FUZZ_EFFECT.as_bytes());
+    let mut value_rng = Rng { word: seed };
+    let mut schedule_rng = Rng { word: seed ^ SCHEDULE_SALT };
+    let mut drawn = ChunkSeq::new[u64]();
+    let mut slept = ChunkSeq::new[u64]();
+    let mut status = task_start(inout machine);
+    loop {
+        if status != STOP_CALL {
+            break;
+        }
+        let op = machine.foreign_op;
+        if op == name_of(in machine, in DRAW_VALUE.as_bytes()) {
+            let max = argument(in machine);
+            let value = choose(inout value_rng, in values, random, max, inout drawn);
+            resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+        } else if op == name_of(in machine, in DRAW_SCHEDULE.as_bytes()) {
+            let max = argument(in machine);
+            let value = choose(inout schedule_rng, in schedule, random, max, inout slept);
+            resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+        } else if op == name_of(in machine, in ASSUME_GUARD.as_bytes()) {
+            if argument(in machine) == 0 {
+                return stopped(END_DISCARDED, sink drawn, sink slept);
+            }
+            resume_operation(inout machine, unit());
+        } else {
+            return stopped(END_DECLINED, sink drawn, sink slept);
+        }
+        status = task_continue(inout machine);
+    }
+    if status == STOP_DECLINED {
+        return stopped(END_DECLINED, sink drawn, sink slept);
+    }
+    let items = if written && status != STOP_ERROR {
+        task_items(in machine)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let answer = task_result(inout machine);
+    let end = if status == STOP_ERROR || answer.status != RUN_OK {
+        if contains_bytes(in answer.message.as_slice(), in "fuel".as_bytes()) {
+            END_FUEL
+        } else {
+            END_FAILED
+        }
+    } else {
+        END_RETURNED
+    };
+    TapeRun { end, message: answer.message, values: drawn, schedule: slept, items }
+}
+
+// Why the run fails the property, or None when it holds: an error, `false` or
+// an `Err` value.
+fn failure(in run: TapeRun, in entry: Str) -> Option[ChunkSeq[u8]] {
+    let mut message = ChunkSeq::new[u8]();
+    if run.end == END_FAILED {
+        message.extend(in run.message.as_slice());
+        return Option::Some(message);
+    }
+    if run.end != END_RETURNED {
+        return Option::None;
+    }
+    let result = run.message.as_slice();
+    let returned_false = result.len() == FALSE_RESULT.len()
+        && contains_bytes(in result, in FALSE_RESULT.as_bytes());
+    let returned_error = result.len() > ERR_PREFIX.len()
+        && contains_bytes(in result[0..ERR_PREFIX.len()], in ERR_PREFIX.as_bytes());
+    if !returned_false && !returned_error {
+        return Option::None;
+    }
+    push_str(inout message, in "property '");
+    push_str(inout message, in entry);
+    push_str(inout message, in "' returned ");
+    message.extend(in result);
+    Option::Some(message)
+}
+
+fn copy_words(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in words);
+    copy
+}
+
+// Shorter first, then smaller at the first word that differs: the order every
+// accepted shrink step goes down.
+fn smaller(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len();
+    }
+    for i in 0..a.len() {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+struct Shrink {
+    values: ChunkSeq[u64],
+    message: ChunkSeq[u8],
+    runs: u64,
+}
+
+// Whether the tape `values` still fails and is smaller than the best: it
+// becomes the best. Shrinking keeps the case's schedule choices.
+fn accept(
+    in bytes: Slice[u8],
+    in entry: Str,
+    in schedule: Slice[u64],
+    in values: Slice[u64],
+    inout best: Shrink,
+) -> bool {
+    if best.runs >= DEFAULT_SHRINK_MAX_RUNS {
+        return false;
+    }
+    best.runs = best.runs +% 1;
+    let run = run_tape(in bytes, in values, in schedule, 0, false, false);
+    match failure(in run, in entry) {
+        Option::Some(message) => {
+            if !smaller(in run.values.as_slice(), in best.values.as_slice()) {
+                return false;
+            }
+            best.values = copy_words(in run.values.as_slice());
+            best.message = message;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn word_of(in tape: Shrink, at: u64) -> u64 {
+    tape.values.try_get(at).unwrap_or(0)
+}
+
+fn with_word(in words: Slice[u64], at: u64, value: u64) -> ChunkSeq[u64] {
+    let mut copy = copy_words(in words);
+    let _ = copy.try_set(at, value);
+    copy
+}
+
+// Removes runs of choices, the longest first: a sequence element or a field is
+// a run of them.
+fn delete_runs(
+    in bytes: Slice[u8],
+    in entry: Str,
+    in schedule: Slice[u64],
+    inout best: Shrink,
+) -> bool {
+    let mut improved = false;
+    let mut size = DELETE_LIMIT;
+    while size != 0 {
+        let mut at: u64 = 0;
+        while (at +% size) <= best.values.len() {
+            let mut shorter = ChunkSeq::new[u64]();
+            shorter.extend(in best.values.as_slice()[0..at]);
+            shorter.extend(in best.values.as_slice()[(at +% size)..best.values.len()]);
+            if accept(in bytes, in entry, in schedule, in shorter.as_slice(), inout best) {
+                improved = true;
+            } else {
+                at = at +% 1;
+            }
+        }
+        size = size -% 1;
+    }
+    improved
+}
+
+// Lowers the choice at `at`: to 0, else by binary search over all values and
+// then over those of the same parity (the sign of a zigzag word).
+fn lower_word(
+    in bytes: Slice[u8],
+    in entry: Str,
+    in schedule: Slice[u64],
+    at: u64,
+    inout best: Shrink,
+) -> bool {
+    let start = word_of(in best, at);
+    if start == 0 {
+        return false;
+    }
+    let zeroed = with_word(in best.values.as_slice(), at, 0);
+    if accept(in bytes, in entry, in schedule, in zeroed.as_slice(), inout best) {
+        return true;
+    }
+    let mut improved = false;
+    for stride in 1..(ZIGZAG_STRIDE +% 1) {
+        if at >= best.values.len() {
+            break;
+        }
+        let parity = word_of(in best, at) % stride;
+        let mut low: u64 = 0;
+        let mut high = word_of(in best, at) / stride;
+        loop {
+            if (high -% low) <= 1
+                || best.runs >= DEFAULT_SHRINK_MAX_RUNS
+                || at >= best.values.len()
+            {
+                break;
+            }
+            let mid = low +% wrapping_shr_u64(high -% low, 1);
+            let candidate = with_word(in best.values.as_slice(), at, (mid *% stride) +% parity);
+            if accept(in bytes, in entry, in schedule, in candidate.as_slice(), inout best) {
+                improved = true;
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+    }
+    let last = word_of(in best, at);
+    if last != 0 {
+        let lower = with_word(in best.values.as_slice(), at, last -% 1);
+        if accept(in bytes, in entry, in schedule, in lower.as_slice(), inout best) {
+            improved = true;
+        }
+    }
+    improved
+}
+
+fn shrink(in bytes: Slice[u8], in entry: Str, in schedule: Slice[u64], inout best: Shrink) {
+    loop {
+        let mut improved = delete_runs(in bytes, in entry, in schedule, inout best);
+        let mut at: u64 = 0;
+        while at < best.values.len() {
+            if lower_word(in bytes, in entry, in schedule, at, inout best) {
+                improved = true;
+            }
+            at = at +% 1;
+        }
+        if !improved || best.runs >= DEFAULT_SHRINK_MAX_RUNS {
+            break;
+        }
+    }
+}
+
+fn put_words(inout message: ChunkSeq[u8], in words: Slice[u64]) {
+    for i in 0..words.len() {
+        if i != 0 {
+            push_str(inout message, in ", ");
+        }
+        push_decimal(inout message, words.try_get(i).unwrap_or(0));
+    }
+}
+
+// `; counterexample=(..)`: the drawn arguments of the shrunk tape, or the
+// choices when the property takes none.
+fn put_counterexample(
+    inout message: ChunkSeq[u8],
+    in drawn: Option[ChunkSeq[u8]],
+    in schedule: Slice[u64],
+    in best: Shrink,
+) {
+    if let Option::Some(bytes) = drawn {
+        let run = run_tape(
+            in bytes.as_slice(),
+            in best.values.as_slice(),
+            in schedule,
+            0,
+            false,
+            true,
+        );
+        if run.end == END_RETURNED {
+            push_str(inout message, in "; counterexample=");
+            let value = run.items.as_slice();
+            let paired = value.len() > UNIT_PAIR_END.len()
+                && contains_bytes(
+                    in value[(value.len() -% UNIT_PAIR_END.len())..value.len()],
+                    in UNIT_PAIR_END.as_bytes(),
+                );
+            if paired {
+                message.extend(in value[0..(value.len() -% UNIT_PAIR_END.len())]);
+                push_str(inout message, in CLOSE_PAREN);
+            } else {
+                message.extend(in value);
+            }
+            return;
+        }
+    }
+    push_str(inout message, in "; choices=[");
+    put_words(inout message, in best.values.as_slice());
+    push_str(inout message, in "]");
+}
+
+fn ir_bytes(inout l: L, in entry: Str, fuel: u64) -> Option[ChunkSeq[u8]] {
+    let bindings = empty_bindings();
+    match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => Option::Some(bytes),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn failed(sink message: ChunkSeq[u8]) -> PropertyResult {
+    PropertyResult::PropertyDone(
+        false,
+        message,
+        false,
+        ChunkSeq::new[u8](),
+        ChunkSeq::new[u8](),
+        false,
+    )
+}
+
+// Runs the property `entry`, whose counterexample `drawn` renders.
+pub fn run_tape_property(
+    inout l: L,
+    in entry: Str,
+    in name: Str,
+    in drawn: Str,
+    cases_n: u64,
+    fuel: u64,
+    in pins: Slice[u8],
+    in cache: VerdictCache,
+) -> PropertyResult eff [Ffi[StdFs]] {
+    if pins.try_read_u64_le(0).unwrap_or(0) != 0 {
+        let mut message = ChunkSeq::new[u8]();
+        push_str(
+            inout message,
+            in "@test_case pins take scalar parameters; this property draws its arguments from a ChoiceTape",
+        );
+        return failed(sink message);
+    }
+    let bytes = match ir_bytes(inout l, in entry, fuel) {
+        Option::Some(b) => b,
+        Option::None => return PropertyResult::PropertyDeclined,
+    };
+    let renderer = ir_bytes(inout l, in drawn, fuel);
+    let mut verdict_name = String::new();
+    if !cache.dir.is_empty() && !cache.declarations.is_empty() {
+        let mut key = key_new(VERDICT_PROPERTY);
+        put_part(inout key, in entry.as_bytes());
+        put_number(inout key, cases_n);
+        put_number(inout key, fuel);
+        put_part(inout key, in pins);
+        let code = entry_code_bytes(inout l, in entry);
+        put_part(inout key, in code.as_slice());
+        put_part(inout key, in cache.declarations.as_slice());
+        verdict_name = key_name(in key.as_slice());
+        if let Option::Some(message) = lookup(in cache.dir.as_slice(), in verdict_name.as_str()) {
+            return PropertyResult::PropertyCached(message);
+        }
+    }
+    let wanted = if cases_n > 0 {
+        cases_n
+    } else {
+        DEFAULT_PROPERTY_CASES
+    };
+    let attempts = wanted *% (DISCARDS_PER_CASE +% 1);
+    let none = ChunkSeq::new[u64]();
+    let mut seeds = Rng { word: DEFAULT_PROPERTY_SEED };
+    let mut passed: u64 = 0;
+    let mut discarded: u64 = 0;
+    for _ in 0..attempts {
+        if passed >= wanted {
+            break;
+        }
+        let seed = rng_next(inout seeds);
+        let run = run_tape(
+            in bytes.as_slice(),
+            in none.as_slice(),
+            in none.as_slice(),
+            seed,
+            true,
+            false,
+        );
+        if run.end == END_DECLINED {
+            return PropertyResult::PropertyDeclined;
+        }
+        if run.end == END_DISCARDED || run.end == END_FUEL {
+            discarded = discarded +% 1;
+            continue;
+        }
+        let message = match failure(in run, in name) {
+            Option::Some(message) => message,
+            Option::None => {
+                passed = passed +% 1;
+                continue;
+            },
+        };
+        let mut best = Shrink { values: copy_words(in run.values.as_slice()), message, runs: 0 };
+        shrink(in bytes.as_slice(), in name, in run.schedule.as_slice(), inout best);
+        let mut report = ChunkSeq::new[u8]();
+        report.extend(in best.message.as_slice());
+        put_counterexample(inout report, in renderer, in run.schedule.as_slice(), in best);
+        let mut tape = ChunkSeq::new[u8]();
+        for i in 0..best.values.len() {
+            push_u64_le(inout tape, best.values.try_get(i).unwrap_or(0));
+        }
+        for i in 0..run.schedule.len() {
+            push_u64_le(inout tape, run.schedule.try_get(i).unwrap_or(0));
+        }
+        return PropertyResult::PropertyDone(false, report, false, ChunkSeq::new[u8](), tape, true);
+    }
+    let mut message = ChunkSeq::new[u8]();
+    if passed == 0 {
+        push_str(inout message, in "property '");
+        push_str(inout message, in name);
+        push_str(inout message, in "' was never checked: all ");
+        push_decimal(inout message, discarded);
+        push_str(inout message, in " drawn case(s) were discarded or exhausted the fuel limit");
+        return failed(sink message);
+    }
+    push_str(inout message, in "ok (");
+    push_decimal(inout message, passed);
+    push_str(inout message, in " case(s))");
+    if !verdict_name.is_empty() {
+        store(in cache.dir.as_slice(), in verdict_name.as_str(), in message.as_slice());
+    }
+    PropertyResult::PropertyDone(
+        true,
+        message,
+        false,
+        ChunkSeq::new[u8](),
+        ChunkSeq::new[u8](),
+        false,
+    )
+}

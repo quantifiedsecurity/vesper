@@ -1,0 +1,169 @@
+// Failures of the execution layer. Hygiene and authority outcomes are not
+// errors here: they belong to the expansion session that uses a record.
+use @vesper/loom-transport::flat::{Diagnostic, TransportViolation};
+use @vesper/loom-transport::quote::QuoteError;
+use self::bytes::{copy_bytes, decimal};
+
+pub copy enum ErrorKind {
+    // The request was refused before touching inputs or the cache (`reason`).
+    ErrRequest,
+    // An input could not be snapshotted, or changed while it was read.
+    ErrSnapshot,
+    // A materialized input changed during execution.
+    ErrInputMutated,
+    // The sandbox refused or stopped the run (`sandbox`).
+    ErrSandbox,
+    // The guest returned `error`, or a success carrying an error diagnostic.
+    ErrGuestFailed,
+    // Macros return tokens only; files left in `/out` are rejected.
+    ErrOutputFiles,
+    // The encoded raw output exceeds the runner's record bound.
+    ErrRecordTooLarge,
+    // A cache entry is corrupt, dangling, stale or inconsistent.
+    ErrCorruptCache,
+    // A recorded execution differs from a fresh one. Records are never
+    // replaced.
+    ErrDivergent,
+    // The host identity is incomplete; only uncached runs are possible.
+    ErrIncompleteIdentity,
+    // A prepared execution from a runner with another identity.
+    ErrIdentityMismatch,
+    ErrStore,
+    ErrIo,
+    // A quotation failed its transport checks (`quote`).
+    ErrQuote,
+}
+
+pub copy enum RequestReason {
+    ReqNone,
+    ReqBadEntry,
+    ReqZeroLimit,
+    ReqMount,
+    ReqAboveCap,
+    ReqRecordBound,
+    ReqLayoutOverlap,
+    ReqMismatch,
+}
+
+pub copy enum SandboxCode {
+    SbNone,
+    SbConfig,
+    SbNotAComponent,
+    SbCompile,
+    SbLink,
+    SbProtocolMismatch,
+    SbFuelExhausted,
+    SbMemoryLimit,
+    SbTableLimit,
+    SbWallClock,
+    SbTrap,
+    SbTransport,
+    SbOutput,
+    SbHost,
+}
+
+// One failure. Fields that do not belong to `kind` are empty or zero.
+pub struct RunnerError {
+    pub kind: ErrorKind,
+    pub reason: RequestReason,
+    // The limit field or record field an error names, or a guest path.
+    pub field: ChunkSeq[u8],
+    pub value: u64,
+    pub cap: u64,
+    pub message: ChunkSeq[u8],
+    // Guest diagnostics of `ErrGuestFailed`.
+    pub diagnostics: ChunkSeq[Diagnostic],
+    // Output paths of `ErrOutputFiles`, missing identity parts of
+    // `ErrIncompleteIdentity`.
+    pub names: ChunkSeq[ChunkSeq[u8]],
+    pub sandbox: SandboxCode,
+    pub violation: Option[TransportViolation],
+    pub quote: Option[QuoteError],
+}
+
+pub fn failure(kind: ErrorKind) -> RunnerError {
+    RunnerError {
+        kind,
+        reason: RequestReason::ReqNone,
+        field: ChunkSeq::new[u8](),
+        value: 0,
+        cap: 0,
+        message: ChunkSeq::new[u8](),
+        diagnostics: ChunkSeq::new[Diagnostic](),
+        names: ChunkSeq::new[ChunkSeq[u8]](),
+        sandbox: SandboxCode::SbNone,
+        violation: Option::None,
+        quote: Option::None,
+    }
+}
+
+pub fn failure_with(kind: ErrorKind, in message: Slice[u8]) -> RunnerError {
+    let mut e = failure(kind);
+    e.message = copy_bytes(in message);
+    e
+}
+
+pub fn request_failure(reason: RequestReason, in field: Str, value: u64, cap: u64) -> RunnerError {
+    let mut e = failure(ErrorKind::ErrRequest);
+    e.reason = reason;
+    e.field = copy_bytes(in field.as_bytes());
+    e.value = value;
+    e.cap = cap;
+    e
+}
+
+pub fn mount_failure(in guest: Slice[u8], in message: Str) -> RunnerError {
+    let mut e = failure(ErrorKind::ErrRequest);
+    e.reason = RequestReason::ReqMount;
+    e.field = copy_bytes(in guest);
+    e.message = copy_bytes(in message.as_bytes());
+    e
+}
+
+pub fn quote_failure(error: QuoteError) -> RunnerError {
+    let mut e = failure(ErrorKind::ErrQuote);
+    e.quote = Option::Some(error);
+    e
+}
+
+fn kind_name(kind: ErrorKind) -> Str {
+    match kind {
+        ErrorKind::ErrRequest => "invalid request",
+        ErrorKind::ErrSnapshot => "input snapshot failed",
+        ErrorKind::ErrInputMutated => "input mutated during run",
+        ErrorKind::ErrSandbox => "sandbox",
+        ErrorKind::ErrGuestFailed => "guest failed",
+        ErrorKind::ErrOutputFiles => "output files written",
+        ErrorKind::ErrRecordTooLarge => "record too large",
+        ErrorKind::ErrCorruptCache => "corrupt cache entry",
+        ErrorKind::ErrDivergent => "divergent execution",
+        ErrorKind::ErrIncompleteIdentity => "incomplete host identity",
+        ErrorKind::ErrIdentityMismatch => "host identity mismatch",
+        ErrorKind::ErrStore => "store",
+        ErrorKind::ErrIo => "i/o",
+        ErrorKind::ErrQuote => "quotation transport",
+    }
+}
+
+// The message of a failure, for people.
+pub fn error_message(in e: RunnerError) -> ChunkSeq[u8] {
+    let mut r#out = copy_bytes(in kind_name(e.kind).as_bytes());
+    if e.field.len() > 0 {
+        r#out.extend(in " ".as_bytes());
+        r#out.extend(in e.field.as_slice());
+    }
+    if e.message.len() > 0 {
+        r#out.extend(in ": ".as_bytes());
+        r#out.extend(in e.message.as_slice());
+    }
+    if e.value != 0 || e.cap != 0 {
+        r#out.extend(in " (".as_bytes());
+        let value = decimal(e.value);
+        r#out.extend(in value.as_slice());
+        r#out.extend(in " of ".as_bytes());
+        let cap = decimal(e.cap);
+        r#out.extend(in cap.as_slice());
+        r#out.extend(in ")".as_bytes());
+    }
+    r#out
+}

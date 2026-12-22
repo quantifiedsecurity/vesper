@@ -66,6 +66,214 @@ const JIT_ENGINE: &str = "jit";
 const EVALUATOR_ENGINE: &str = "evaluator";
 const FALLBACK_KEY: &str = ",\"fallback_reason\":\"";
 
+/// Properties over `Arbitrary` values and a `ChoiceTape` (manuscript §22.2),
+/// which the reference compiler does not have: each source with the arguments
+/// after `vesper test`, the files it is written to, and the exit status, stdout
+/// and stderr of `vesper test`. A failing property reports its shrunk
+/// counterexample.
+const ARBITRARY_CASES: &[ArbitraryCase] = &[
+    ArbitraryCase {
+        target: "arbitrary_properties.ves",
+        files: &[(
+            "arbitrary_properties.ves",
+            r#"@derive(Arbitrary)
+struct Order {
+    qty: u8,
+    note: String,
+    tags: (i64, Option[bool]),
+}
+
+@derive(Arbitrary)
+struct Batch {
+    orders: ChunkSeq[Order],
+}
+
+@derive(Arbitrary)
+enum Shape {
+    Dot,
+    Line(u64),
+    Named { width: u16 },
+}
+
+test {
+    @test
+    fn small_total(in b: Batch) -> bool {
+        let mut total: u64 = 0;
+        for i in 0..b.orders.len() {
+            total = total +% match b.orders.try_get(i) {
+                Option::Some(o) => widen_u64(o.qty),
+                Option::None => 0,
+            };
+        }
+        total < 300
+    }
+
+    @test
+    fn short_line(s: Shape) -> bool {
+        match s {
+            Shape::Dot => true,
+            Shape::Line(n) => n < 50,
+            Shape::Named { width } => width < 50,
+        }
+    }
+
+    @test
+    fn ordered(in xs: ChunkSeq[u64]) -> Result[bool, u64] {
+        for i in 1..xs.len() {
+            if xs.try_get(i -% 1).unwrap_or(0) > xs.try_get(i).unwrap_or(0) {
+                return Result::Err(i);
+            }
+        }
+        Result::Ok(true)
+    }
+
+    @test
+    fn signed(x: i64, o: Option[i32]) -> bool {
+        match o {
+            Option::Some(v) => x > -100 || v == 0,
+            Option::None => true,
+        }
+    }
+
+    @fuzz_prop(cases = 20)
+    fn drawn() -> bool eff [FuzzSource] {
+        let n = FuzzSource::draw_u64_bounded(100);
+        FuzzSource::assume_guard(n > 3);
+        n > 3 && n < 101 && FuzzSource::draw_schedule(5) < 6
+    }
+}
+"#,
+        )],
+        stdout: "arbitrary_properties.ves:21:5: FAIL small_total (property 'small_total' returned false; counterexample=(Batch { orders: [Order { note: \"\", qty: 210, tags: (0, None) }, Order { note: \"\", qty: 90, tags: (0, None) }] })) [crucible]\n  replay capsule: target/anvil/small_total.vchrono\narbitrary_properties.ves:33:5: FAIL short_line (property 'short_line' returned false; counterexample=(Line(50))) [crucible]\n  replay capsule: target/anvil/short_line.vchrono\narbitrary_properties.ves:42:5: FAIL ordered (property 'ordered' returned Err(1); counterexample=([1, 0])) [crucible]\n  replay capsule: target/anvil/ordered.vchrono\narbitrary_properties.ves:52:5: FAIL signed (property 'signed' returned false; counterexample=(-100, Some(-1))) [crucible]\n  replay capsule: target/anvil/signed.vchrono\narbitrary_properties.ves:60:5: PASS drawn (ok (20 case(s))) [crucible]\ntests: 1 passed, 4 failed (0 file error(s))\n",
+        stderr: "vesper: 4 test(s) failed (0 file error(s))\n",
+    },
+    ArbitraryCase {
+        target: "arbitrary_package",
+        files: &[
+            (
+                "arbitrary_package/Loom.toml",
+                r#"[package]
+name = "@probe/arbitrary-package"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+capability_ceiling = ["Fail"]
+"#,
+            ),
+            (
+                "arbitrary_package/src/lib.ves",
+                r#"@derive(Arbitrary)
+pub enum Shape {
+    Dot,
+    Line(u64),
+}
+
+pub fn length(in s: Shape) -> u64 {
+    match s {
+        Shape::Dot => 0,
+        Shape::Line(n) => n,
+    }
+}
+
+test {
+    @test
+    fn short(in s: Shape) -> bool {
+        length(in s) < 70
+    }
+
+    @test
+    fn known() -> bool {
+        length(Shape::Line(3)) == 3
+    }
+}
+"#,
+            ),
+        ],
+        stdout: "src/lib.ves:15:5: FAIL short (property 'short' returned false; counterexample=(Line(70))) [crucible]\n  replay capsule: arbitrary_package/target/anvil/src_lib_ves__short.vchrono\nsrc/lib.ves:20:5: PASS known (ok) [evaluator]\ntests: 1 passed, 1 failed (0 file error(s))\n",
+        stderr: "vesper: 1 test(s) failed (0 file error(s))\n",
+    },
+    // A legacy `test_*` property, a parameter only a derived type mentions, a
+    // failure that takes no choices, and an explicitly borrowed scalar.
+    ArbitraryCase {
+        target: "arbitrary_edges.ves",
+        files: &[(
+            "arbitrary_edges.ves",
+            r#"@derive(Arbitrary)
+struct Marker[T] {
+    flag: bool,
+}
+
+struct Opaque {
+    value: u64,
+}
+
+@derive(Arbitrary)
+struct Tagged {
+    marker: Marker[Opaque],
+}
+
+fn test_draws() -> bool eff [FuzzSource] {
+    false
+}
+
+test {
+    @test
+    fn marked(in t: Tagged) -> bool {
+        !t.marker.flag
+    }
+
+    @test(cases = 1)
+    fn fails() -> bool {
+        false
+    }
+
+    @test_case(0)
+    fn borrowed(in x: u64) -> bool {
+        x == x
+    }
+}
+"#,
+        )],
+        stdout: "arbitrary_edges.ves:15:1: FAIL test_draws (property 'test_draws' returned false; choices=[]) [crucible]\n  replay capsule: target/anvil/test_draws.vchrono\narbitrary_edges.ves:20:5: FAIL marked (property 'marked' returned false; counterexample=(Tagged { marker: Marker { flag: true } })) [crucible]\n  replay capsule: target/anvil/marked.vchrono\narbitrary_edges.ves:25:5: FAIL fails (property 'fails' returned false; counterexample=()) [crucible]\n  pin regression: @test_case()\n  replay capsule: target/anvil/fails.vchrono\narbitrary_edges.ves:30:5: PASS borrowed (ok (64 case(s))) [crucible]\ntests: 1 passed, 3 failed (0 file error(s))\n",
+        stderr: "vesper: 3 test(s) failed (0 file error(s))\n",
+    },
+    ArbitraryCase {
+        target: "arbitrary_rejected.ves",
+        files: &[(
+            "arbitrary_rejected.ves",
+            r#"struct Id {
+    value: u64,
+}
+
+@derive(Arbitrary)
+struct Order {
+    id: Id,
+}
+
+test {
+    @test
+    fn always(o: Order) -> bool {
+        true
+    }
+}
+"#,
+        )],
+        stdout: "arbitrary_rejected.ves: FAIL: 1 semantic error(s); first: E0616 cannot derive Arbitrary for 'Order': field 'id' of type Id does not conform to Arbitrary (derive or write Arbitrary for it first)\ntests: 0 passed, 0 failed (1 file error(s))\n",
+        stderr: "vesper: 0 test(s) failed (1 file error(s))\n",
+    },
+];
+/// The `VESPER_TEST_ENGINE_ONLY` value that runs just [`ARBITRARY_CASES`].
+const ARBITRARY_SELECTOR: &str = "arbitrary";
+/// The exit status of each of [`ARBITRARY_CASES`]: one test or file fails.
+const ARBITRARY_EXIT: u64 = 1;
+
+struct ArbitraryCase {
+    target: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    stdout: &'static str,
+    stderr: &'static str,
+}
+
 /// Sources whose answers are not the reference compiler's, which has the bug each
 /// one covers (so they have no recorded answer): the source's name, its text
 /// and the stdout `vesper test` prints for it (all tests pass).
@@ -650,6 +858,31 @@ fn cli_test_engine_answers_as_recorded() {
                 "vesper test {name} answered:\n{}\nexpected stdout:\n{stdout}",
                 show(&ours)
             );
+        }
+        if only.is_none() || only.as_deref() == Some(ARBITRARY_SELECTOR) {
+            for case in ARBITRARY_CASES {
+                for (name, text) in case.files {
+                    let path = work.join(name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+                let argv = ["vesper", "test", case.target, "--no-cache"]
+                    .map(String::from)
+                    .to_vec();
+                let ours = cli
+                    .prepared
+                    .answer(&argv, &work)
+                    .unwrap_or_else(|e| panic!("vesper test {} trapped: {e}", case.target));
+                assert!(
+                    ours.code == ARBITRARY_EXIT
+                        && ours.stdout == case.stdout.as_bytes()
+                        && ours.stderr == case.stderr.as_bytes(),
+                    "vesper test {} answered:\n{}\nexpected stdout:\n{}",
+                    case.target,
+                    show(&ours),
+                    case.stdout
+                );
+            }
         }
         if only.is_none() || only.as_deref() == Some("budget_gate") {
             let budget_source = r#"

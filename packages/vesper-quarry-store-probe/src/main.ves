@@ -2,6 +2,9 @@
 // line, on the store over a simulated device and prints what each one did,
 // then the state of the store and of the device.
 //
+//   poke FILE OFFSET HEX          write bytes into the `data` or `wal` file
+//                                 of the medium and sync it; prints nothing
+//                                 and does not count as a line
 //   image DATA WAL                load the files DATA and WAL (`-`: empty)
 //                                 as the medium of a fresh device
 //   open POOL PAGES LOG_BYTES     open and recover the store
@@ -133,6 +136,12 @@ const STORE_ID: u64 = 1;
 const USAGE: Str = "usage: vesper-quarry-store-probe SCRIPT\n";
 
 const CMD_IMAGE: Str = "image";
+const CMD_POKE: Str = "poke";
+// The words of `poke FILE OFFSET HEX`, and the FILE that names the log.
+const POKE_FILE: u64 = 1;
+const POKE_OFFSET: u64 = 2;
+const POKE_HEX: u64 = 3;
+const POKE_WAL: Str = "wal";
 const CMD_OPEN: Str = "open";
 const CMD_CHECKPOINT: Str = "checkpoint";
 const CMD_BEGIN: Str = "begin";
@@ -1121,6 +1130,37 @@ fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[
     true
 }
 
+// The bytes a hexadecimal word spells.
+fn hex_bytes(in token: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i = 0u64;
+    while i +% 1 < token.len() {
+        bytes.push(wrapping_u8(
+            hex_value(token.try_get(i).unwrap_or(0)) *% HEX_RADIX
+                +% hex_value(token.try_get(i +% 1).unwrap_or(0))
+        ));
+        i = i +% HEX_PER_BYTE;
+    }
+    bytes
+}
+
+// `poke FILE OFFSET HEX`: a piece of the medium a script builds in place.
+fn poke(inout w: World, in words: Slice[ChunkSeq[u8]]) eff [Ffi[QuarryOs]] {
+    let file = if word_is(in words, POKE_FILE, in POKE_WAL) {
+        FileId::Wal
+    } else {
+        FileId::Data
+    };
+    let empty = ChunkSeq::new[u8]();
+    let bytes = match words.try_get(POKE_HEX) {
+        Option::Some(token) => hex_bytes(in token),
+        Option::None => empty,
+    };
+    let offset = word_number(in words, POKE_OFFSET);
+    let _ = device_write_at(inout w.store.core.dev, file, offset, in bytes.as_slice());
+    let _ = device_sync(inout w.store.core.dev, file);
+}
+
 fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> World
     eff [Ffi[StdFs], Ffi[QuarryOs]] {
     let mut w = w;
@@ -1222,12 +1262,18 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[QuarryOs]] {
         lines.push(sink line);
     }
     let mut world = blank_world();
+    let mut pokes = 0u64;
     for i in 0..lines.len() {
         match lines.try_get(i) {
             Option::Some(l) => {
                 let split = split_words(in l.as_slice());
                 let words = split.as_slice();
-                push_decimal(inout text, i +% 1);
+                if word_is(in words, 0, in CMD_POKE) {
+                    poke(inout world, in words);
+                    pokes = pokes +% 1;
+                    continue;
+                }
+                push_decimal(inout text, i +% 1 -% pokes);
                 text.push(SPACE);
                 match words.try_get(0) {
                     Option::Some(w) => text.extend(in w.as_slice()),

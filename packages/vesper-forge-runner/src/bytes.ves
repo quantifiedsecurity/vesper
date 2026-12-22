@@ -1,0 +1,199 @@
+// Byte strings and the little-endian fields of the runner's encodings.
+
+pub const U32_BYTES: u64 = 4;
+pub const U64_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const ASCII_ZERO: u64 = 48;
+
+pub fn copy_bytes(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in s);
+    r#out
+}
+
+pub fn text(in s: Str) -> ChunkSeq[u8] {
+    copy_bytes(in s.as_bytes())
+}
+
+pub fn copy_strings(in list: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..list.len() {
+        match list.try_get(i) {
+            Option::Some(s) => r#out.push(sink copy_bytes(in s.as_slice())),
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+pub fn copy_words(in s: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..s.len() {
+        r#out.push(s.try_get(i).unwrap_or(0));
+    }
+    r#out
+}
+
+pub fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `a` sorts before `b` as byte strings.
+pub fn less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let mut n = a.len();
+    if b.len() < n {
+        n = b.len();
+    }
+    for i in 0..n {
+        let x = byte_at(in a, i);
+        let y = byte_at(in b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn starts_with(in s: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if prefix.len() > s.len() {
+        return false;
+    }
+    equal(in s[0..prefix.len()], in prefix)
+}
+
+pub fn contains(in s: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > s.len() {
+        return false;
+    }
+    for at in 0..(s.len() -% part.len() +% 1) {
+        if starts_with(in s[at..s.len()], in part) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn append(inout r#out: ChunkSeq[u8], in s: Str) {
+    r#out.extend(in s.as_bytes());
+}
+
+// The length of each string, in order.
+pub fn lengths_of(in items: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..items.len() {
+        match items.try_get(i) {
+            Option::Some(item) => r#out.push(item.len()),
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+// The decimal digits of `value`. The divisors are literals: dividing by a named
+// constant counts as a division that can fail.
+pub fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        push_decimal(inout r#out, value / 10);
+    }
+    r#out.push(wrapping_u8(ASCII_ZERO +% value % 10));
+}
+
+pub fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout r#out, value);
+    r#out
+}
+
+pub fn push_u32(inout r#out: ChunkSeq[u8], value: u64) {
+    push_le(inout r#out, value, U32_BYTES);
+}
+
+pub fn push_u64(inout r#out: ChunkSeq[u8], value: u64) {
+    push_le(inout r#out, value, U64_BYTES);
+}
+
+fn push_le(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
+    for k in 0..width {
+        r#out.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(k *% BYTE_BITS))));
+    }
+}
+
+// A `u32` length and then the bytes.
+pub fn push_blob(inout r#out: ChunkSeq[u8], in s: Slice[u8]) {
+    push_u32(inout r#out, s.len());
+    r#out.extend(in s);
+}
+
+// A read position: `ok` turns false at the first read past the end, and every
+// read after it answers zero or nothing.
+pub copy struct Cursor {
+    pub at: u64,
+    pub ok: bool,
+}
+
+pub fn cursor(at: u64) -> Cursor {
+    Cursor { at, ok: true }
+}
+
+pub fn has(in b: Slice[u8], c: Cursor, n: u64) -> bool {
+    c.ok && c.at <= b.len() && n <= (b.len() -% c.at)
+}
+
+pub fn take_u8(in b: Slice[u8], inout c: Cursor) -> u8 {
+    if !has(in b, c, 1) {
+        c.ok = false;
+        return 0;
+    }
+    let v = byte_at(in b, c.at);
+    c.at = c.at +% 1;
+    v
+}
+
+fn take_le(in b: Slice[u8], inout c: Cursor, width: u64) -> u64 {
+    if !has(in b, c, width) {
+        c.ok = false;
+        return 0;
+    }
+    let mut v: u64 = 0;
+    for k in 0..width {
+        let part = widen_u64(byte_at(in b, c.at +% k));
+        v = v | wrapping_shl_u64(part, wrapping_u32(k *% BYTE_BITS));
+    }
+    c.at = c.at +% width;
+    v
+}
+
+pub fn take_u32(in b: Slice[u8], inout c: Cursor) -> u64 {
+    take_le(in b, inout c, U32_BYTES)
+}
+
+pub fn take_u64(in b: Slice[u8], inout c: Cursor) -> u64 {
+    take_le(in b, inout c, U64_BYTES)
+}
+
+pub fn take_bytes(in b: Slice[u8], inout c: Cursor, n: u64) -> ChunkSeq[u8] {
+    if !has(in b, c, n) {
+        c.ok = false;
+        return ChunkSeq::new[u8]();
+    }
+    let r#out = copy_bytes(in b[c.at..(c.at +% n)]);
+    c.at = c.at +% n;
+    r#out
+}
+
+pub fn take_blob(in b: Slice[u8], inout c: Cursor) -> ChunkSeq[u8] {
+    let n = take_u32(in b, inout c);
+    take_bytes(in b, inout c, n)
+}

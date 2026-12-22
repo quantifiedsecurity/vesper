@@ -1,0 +1,704 @@
+// Bounded binary encoding of one raw, untrusted macro execution.
+//
+// A record holds exactly what the guest returned on the wire (tokens with
+// their untrusted spans, scope marks and `pre-resolved` claims, plus notes and
+// warnings), the guest's captured stdout and stderr and its metering, all
+// bound to the execution key it was produced under. It never holds host
+// scopes, expansion ids, splice handles, resolutions or audits: every session
+// that uses the record recreates them.
+//
+//   magic "VFRX" | schema u32 | key [32] | fuel u64 | peak-memory u64
+//   | tokens u32 | diagnostics u32 | scopes u32 | text u32 | stdout u32 | stderr u32
+//   | token*      kind u8, delim u8, span 3*u32, text-len u32, scopes-len u32,
+//                 has-claim u8, claim 2*u32                         (31 bytes)
+//   | diagnostic* severity u8, has-span u8, span 3*u32, text-len u32 (18 bytes)
+//   | scope*      u32
+//   | text        token texts then diagnostic messages, in order
+//   | stdout | stderr
+//
+// All integers are little-endian. Decoding checks the header counts against
+// the request's limits and the exact total length before building any per-token
+// value, so a hostile or corrupt record cannot amplify allocation. A decoded
+// record must re-encode to the same bytes, which makes the encoding canonical.
+use @vesper/loom-transport::flat::{
+    DefId,
+    Delimiter,
+    Diagnostic,
+    Outcome,
+    Severity,
+    Span,
+    Token,
+    TokenKind,
+    TransportLimits,
+    TransportViolation,
+    check_outcome,
+};
+use @vesper/forge-runner-kernels::{
+    forge_record_encoded_len,
+    forge_tag_kind_id,
+    forge_tag_severity_id,
+    forge_vfrx_check_header,
+    forge_vfrx_validate_entries,
+    forge_vfrx_write_header,
+};
+use @vesper/forge-runner-kernels::wire_codec::{
+    VFRX_COUNT_DIAGNOSTICS,
+    VFRX_COUNT_FUEL,
+    VFRX_COUNT_PEAK_MEMORY,
+    VFRX_COUNT_SCOPES,
+    VFRX_COUNT_STDERR,
+    VFRX_COUNT_STDOUT,
+    VFRX_COUNT_TEXT,
+    VFRX_COUNT_TOKENS,
+    VFRX_OUT_COUNTS_MIN,
+    VFRX_OUT_DETAIL_MIN,
+    VFRX_REFUSAL_BOUND,
+    VFRX_REFUSAL_FOUND,
+};
+use self::bytes::{Cursor, copy_bytes, cursor, equal, push_u32, take_bytes, take_u32, take_u8, text};
+use self::request::{
+    RECORD_DIAGNOSTIC_BYTES,
+    RECORD_HEADER_BYTES,
+    RECORD_SCOPE_BYTES,
+    RECORD_TOKEN_BYTES,
+};
+
+// Version of the raw record encoding (bound into every execution key).
+pub const RECORD_SCHEMA_VERSION: u32 = 1;
+pub const KEY_BYTES: u64 = 32;
+// Where the execution key starts: after the magic and schema.
+pub const KEY_OFFSET: u64 = 8;
+
+// Token kind, delimiter and severity tags.
+pub const IDENT_TAG: u8 = 0;
+pub const PUNCT_TAG: u8 = 1;
+pub const INT_LITERAL_TAG: u8 = 2;
+pub const STRING_LITERAL_TAG: u8 = 3;
+pub const OPEN_TAG: u8 = 4;
+pub const CLOSE_TAG: u8 = 5;
+pub const PAREN_TAG: u8 = 0;
+pub const BRACKET_TAG: u8 = 1;
+pub const BRACE_TAG: u8 = 2;
+pub const ERROR_SEVERITY_TAG: u8 = 0;
+pub const WARNING_SEVERITY_TAG: u8 = 1;
+pub const NOTE_SEVERITY_TAG: u8 = 2;
+
+// Presence flag of an optional span or claim.
+pub const ABSENT: u8 = 0;
+pub const PRESENT: u8 = 1;
+const SPAN_BYTES: u64 = 12;
+const CLAIM_BYTES: u64 = 8;
+
+// Lengths of the kernels' out-slices.
+
+// Status codes of the header check.
+const OK: u8 = 0;
+const ERR_TOO_LARGE: u8 = 1;
+const ERR_TRUNCATED: u8 = 2;
+const ERR_BAD_MAGIC: u8 = 3;
+const ERR_SCHEMA: u8 = 4;
+const ERR_OVER_TOKENS: u8 = 5;
+const ERR_OVER_DIAGS: u8 = 6;
+const ERR_OVER_SCOPES: u8 = 7;
+const ERR_OVER_TEXT: u8 = 8;
+const ERR_OVER_STDOUT: u8 = 9;
+const ERR_OVER_STDERR: u8 = 10;
+// Status codes of the entry check.
+const ENT_BAD_TOKEN_KIND: u8 = 1;
+const ENT_OVER_SCOPES_PER_TOKEN: u8 = 2;
+const ENT_BAD_CLAIM_TAG: u8 = 3;
+const ENT_BAD_SEVERITY_TAG: u8 = 4;
+const ENT_ERROR_DIAGNOSTIC: u8 = 5;
+const ENT_BAD_DIAG_SPAN_TAG: u8 = 6;
+const ENT_TOTAL_SCOPES: u8 = 7;
+const ENT_TOTAL_TEXT: u8 = 8;
+const ENT_OVER_TOKEN_TEXT: u8 = 9;
+const ENT_OVER_DIAG_TEXT: u8 = 10;
+
+// One raw execution as stored in the CAS.
+pub struct RawRecord {
+    // The execution key this record was produced under (32 bytes).
+    pub key: ChunkSeq[u8],
+    pub fuel_consumed: u64,
+    pub peak_memory_bytes: u64,
+    // Untrusted wire output. Failed guests are not recorded, so it has no
+    // error diagnostics.
+    pub outcome: Outcome,
+    pub stdout: ChunkSeq[u8],
+    pub stderr: ChunkSeq[u8],
+}
+
+// Bounds every record must satisfy, derived from the request.
+pub copy struct RecordLimits {
+    pub transport: TransportLimits,
+    pub max_stdio_bytes: u64,
+    pub max_record_bytes: u64,
+}
+
+// Why bytes are not a valid record.
+pub copy enum RecordErrorKind {
+    RecTooLarge,
+    RecTruncated,
+    RecBadMagic,
+    RecSchema,
+    // A count exceeds the request's limits (`field`, `count`, `limit`).
+    RecOverLimit,
+    // Declared lengths do not add up to the record size (`count` is the size,
+    // `limit` the declared total when `declared`).
+    RecLength,
+    // Per-entry lengths disagree with the header totals (`field`).
+    RecTotals,
+    // A tag is not one of its kind (`field`, entry `count`).
+    RecBadTag,
+    RecInvalidUtf8,
+    // The decoded outcome violates the transport limits or nests badly.
+    RecTransport,
+    // An error diagnostic in a stored success.
+    RecErrorDiagnostic,
+    // The bytes decode but are not the canonical encoding.
+    RecNonCanonical,
+}
+
+pub struct RecordError {
+    pub kind: RecordErrorKind,
+    pub field: ChunkSeq[u8],
+    pub count: u64,
+    pub limit: u64,
+    pub declared: bool,
+    pub violation: Option[TransportViolation],
+}
+
+fn refused(kind: RecordErrorKind, in field: Str, count: u64, limit: u64) -> RecordError {
+    RecordError {
+        kind,
+        field: text(in field),
+        count,
+        limit,
+        declared: false,
+        violation: Option::None,
+    }
+}
+
+fn plain(kind: RecordErrorKind) -> RecordError {
+    refused(kind, in "", 0, 0)
+}
+
+pub fn record_error_name(kind: RecordErrorKind) -> Str {
+    match kind {
+        RecordErrorKind::RecTooLarge => "TooLarge",
+        RecordErrorKind::RecTruncated => "Truncated",
+        RecordErrorKind::RecBadMagic => "BadMagic",
+        RecordErrorKind::RecSchema => "Schema",
+        RecordErrorKind::RecOverLimit => "OverLimit",
+        RecordErrorKind::RecLength => "Length",
+        RecordErrorKind::RecTotals => "Totals",
+        RecordErrorKind::RecBadTag => "BadTag",
+        RecordErrorKind::RecInvalidUtf8 => "InvalidUtf8",
+        RecordErrorKind::RecTransport => "Transport",
+        RecordErrorKind::RecErrorDiagnostic => "ErrorDiagnostic",
+        RecordErrorKind::RecNonCanonical => "NonCanonical",
+    }
+}
+
+// The kind and delimiter tags of a token kind.
+pub fn kind_tags(kind: TokenKind) -> (u8, u8) {
+    match kind {
+        TokenKind::TokIdent => (IDENT_TAG, PAREN_TAG),
+        TokenKind::TokPunct => (PUNCT_TAG, PAREN_TAG),
+        TokenKind::TokInt => (INT_LITERAL_TAG, PAREN_TAG),
+        TokenKind::TokString => (STRING_LITERAL_TAG, PAREN_TAG),
+        TokenKind::TokOpen(d) => (OPEN_TAG, delimiter_tag(d)),
+        TokenKind::TokClose(d) => (CLOSE_TAG, delimiter_tag(d)),
+    }
+}
+
+fn delimiter_tag(d: Delimiter) -> u8 {
+    match d {
+        Delimiter::DParen => PAREN_TAG,
+        Delimiter::DBracket => BRACKET_TAG,
+        Delimiter::DBrace => BRACE_TAG,
+    }
+}
+
+// The kernel's token-kind ids, as `forge_tag_kind_id` answers them.
+const KIND_ID_IDENT: u8 = 0;
+const KIND_ID_PUNCT: u8 = 1;
+const KIND_ID_INT: u8 = 2;
+const KIND_ID_STRING: u8 = 3;
+const KIND_ID_OPEN_PAREN: u8 = 4;
+const KIND_ID_OPEN_BRACKET: u8 = 5;
+const KIND_ID_OPEN_BRACE: u8 = 6;
+const KIND_ID_CLOSE_PAREN: u8 = 7;
+const KIND_ID_CLOSE_BRACKET: u8 = 8;
+const KIND_ID_CLOSE_BRACE: u8 = 9;
+
+pub fn kind_of_tags(kind: u8, delim: u8) -> Option[TokenKind] {
+    let id = forge_tag_kind_id(kind, delim);
+    if id == KIND_ID_IDENT {
+        Option::Some(TokenKind::TokIdent)
+    } else if id == KIND_ID_PUNCT {
+        Option::Some(TokenKind::TokPunct)
+    } else if id == KIND_ID_INT {
+        Option::Some(TokenKind::TokInt)
+    } else if id == KIND_ID_STRING {
+        Option::Some(TokenKind::TokString)
+    } else if id == KIND_ID_OPEN_PAREN {
+        Option::Some(TokenKind::TokOpen(Delimiter::DParen))
+    } else if id == KIND_ID_OPEN_BRACKET {
+        Option::Some(TokenKind::TokOpen(Delimiter::DBracket))
+    } else if id == KIND_ID_OPEN_BRACE {
+        Option::Some(TokenKind::TokOpen(Delimiter::DBrace))
+    } else if id == KIND_ID_CLOSE_PAREN {
+        Option::Some(TokenKind::TokClose(Delimiter::DParen))
+    } else if id == KIND_ID_CLOSE_BRACKET {
+        Option::Some(TokenKind::TokClose(Delimiter::DBracket))
+    } else if id == KIND_ID_CLOSE_BRACE {
+        Option::Some(TokenKind::TokClose(Delimiter::DBrace))
+    } else {
+        Option::None
+    }
+}
+
+pub fn severity_tag(s: Severity) -> u8 {
+    match s {
+        Severity::SevError => ERROR_SEVERITY_TAG,
+        Severity::SevWarning => WARNING_SEVERITY_TAG,
+        Severity::SevNote => NOTE_SEVERITY_TAG,
+    }
+}
+
+pub fn severity_of_tag(tag: u8) -> Option[Severity] {
+    let id = forge_tag_severity_id(tag);
+    if id == ERROR_SEVERITY_TAG {
+        Option::Some(Severity::SevError)
+    } else if id == WARNING_SEVERITY_TAG {
+        Option::Some(Severity::SevWarning)
+    } else if id == NOTE_SEVERITY_TAG {
+        Option::Some(Severity::SevNote)
+    } else {
+        Option::None
+    }
+}
+
+pub fn push_span(inout r#out: ChunkSeq[u8], s: Span) {
+    push_u32(inout r#out, widen_u64(s.file));
+    push_u32(inout r#out, widen_u64(s.start));
+    push_u32(inout r#out, widen_u64(s.end));
+}
+
+pub fn push_claim(inout r#out: ChunkSeq[u8], d: DefId) {
+    push_u32(inout r#out, widen_u64(d.package));
+    push_u32(inout r#out, widen_u64(d.item));
+}
+
+fn push_zeros(inout r#out: ChunkSeq[u8], n: u64) {
+    for i in 0..n {
+        r#out.push(0);
+    }
+}
+
+// Total bytes of the token texts and diagnostic messages, and of the scopes.
+fn totals(in o: Outcome) -> (u64, u64) {
+    let mut words: u64 = 0;
+    let mut scopes: u64 = 0;
+    for i in 0..o.tokens.len() {
+        match o.tokens.try_get(i) {
+            Option::Some(t) => {
+                words = words +% t.text.len();
+                scopes = scopes +% t.scopes.len();
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..o.diagnostics.len() {
+        match o.diagnostics.try_get(i) {
+            Option::Some(d) => words = words +% d.message.len(),
+            Option::None => {},
+        }
+    }
+    (words, scopes)
+}
+
+// The exact encoded size, computed without encoding.
+pub fn encoded_len(in r: RawRecord) -> u64 {
+    let (words, scopes) = totals(in r.outcome);
+    forge_record_encoded_len(
+        RECORD_HEADER_BYTES,
+        RECORD_TOKEN_BYTES,
+        RECORD_DIAGNOSTIC_BYTES,
+        RECORD_SCOPE_BYTES,
+        r.outcome.tokens.len(),
+        r.outcome.diagnostics.len(),
+        scopes,
+        words,
+        r.stdout.len(),
+        r.stderr.len(),
+    )
+}
+
+// Canonical encoding. Callers check `encoded_len` against their bound first;
+// every count is bounded by the sandbox's transport and stdio limits.
+pub fn encode_record(in r: RawRecord) -> ChunkSeq[u8] {
+    let (words, scopes) = totals(in r.outcome);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.resize(RECORD_HEADER_BYTES, 0);
+    let wrote = forge_vfrx_write_header(
+        in r.key.as_slice(),
+        r.fuel_consumed,
+        r.peak_memory_bytes,
+        r.outcome.tokens.len(),
+        r.outcome.diagnostics.len(),
+        scopes,
+        words,
+        r.stdout.len(),
+        r.stderr.len(),
+        inout r#out[0..RECORD_HEADER_BYTES],
+    );
+    if !wrote {
+        return ChunkSeq::new[u8]();
+    }
+    for i in 0..r.outcome.tokens.len() {
+        match r.outcome.tokens.try_get(i) {
+            Option::Some(t) => {
+                let (k, d) = kind_tags(t.kind);
+                r#out.push(k);
+                r#out.push(d);
+                push_span(inout r#out, t.span);
+                push_u32(inout r#out, t.text.len());
+                push_u32(inout r#out, t.scopes.len());
+                match t.pre_resolved {
+                    Option::Some(def) => {
+                        r#out.push(PRESENT);
+                        push_claim(inout r#out, def);
+                    },
+                    Option::None => {
+                        r#out.push(ABSENT);
+                        push_zeros(inout r#out, CLAIM_BYTES);
+                    },
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.diagnostics.len() {
+        match r.outcome.diagnostics.try_get(i) {
+            Option::Some(d) => {
+                r#out.push(severity_tag(d.severity));
+                match d.span {
+                    Option::Some(s) => {
+                        r#out.push(PRESENT);
+                        push_span(inout r#out, s);
+                    },
+                    Option::None => {
+                        r#out.push(ABSENT);
+                        push_zeros(inout r#out, SPAN_BYTES);
+                    },
+                }
+                push_u32(inout r#out, d.message.len());
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.tokens.len() {
+        match r.outcome.tokens.try_get(i) {
+            Option::Some(t) => {
+                for j in 0..t.scopes.len() {
+                    push_u32(inout r#out, widen_u64(t.scopes.try_get(j).unwrap_or(0)));
+                }
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.tokens.len() {
+        match r.outcome.tokens.try_get(i) {
+            Option::Some(t) => r#out.extend(in t.text.as_slice()),
+            Option::None => {},
+        }
+    }
+    for i in 0..r.outcome.diagnostics.len() {
+        match r.outcome.diagnostics.try_get(i) {
+            Option::Some(d) => r#out.extend(in d.message.as_slice()),
+            Option::None => {},
+        }
+    }
+    r#out.extend(in r.stdout.as_slice());
+    r#out.extend(in r.stderr.as_slice());
+    r#out
+}
+
+fn zeroes(n: u64) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r#out.resize(n, 0);
+    r#out
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn check_header(in bytes: Slice[u8], limits: RecordLimits, inout counts: ChunkSeq[u64])
+    eff [Fail[RecordError]] {
+    let t = limits.transport;
+    let code = forge_vfrx_check_header(
+        in bytes,
+        limits.max_record_bytes,
+        t.max_tokens,
+        t.max_diagnostics,
+        t.max_total_scopes,
+        t.max_text_bytes,
+        limits.max_stdio_bytes,
+        inout counts[0..VFRX_OUT_COUNTS_MIN],
+    );
+    let first = word(in counts.as_slice(), VFRX_REFUSAL_FOUND);
+    if code == OK {
+        return;
+    }
+    if code == ERR_TOO_LARGE {
+        Fail::raise(refused(
+            RecordErrorKind::RecTooLarge,
+            in "",
+            bytes.len(),
+            limits.max_record_bytes,
+        ));
+    }
+    if code == ERR_TRUNCATED {
+        Fail::raise(plain(RecordErrorKind::RecTruncated));
+    }
+    if code == ERR_BAD_MAGIC {
+        Fail::raise(plain(RecordErrorKind::RecBadMagic));
+    }
+    if code == ERR_SCHEMA {
+        Fail::raise(refused(RecordErrorKind::RecSchema, in "", first, 0));
+    }
+    if code == ERR_OVER_TOKENS {
+        Fail::raise(refused(RecordErrorKind::RecOverLimit, in "tokens", first, t.max_tokens));
+    }
+    if code == ERR_OVER_DIAGS {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "diagnostics",
+            first,
+            t.max_diagnostics,
+        ));
+    }
+    if code == ERR_OVER_SCOPES {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "scopes",
+            first,
+            t.max_total_scopes,
+        ));
+    }
+    if code == ERR_OVER_TEXT {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "text",
+            first,
+            word(in counts.as_slice(), VFRX_REFUSAL_BOUND),
+        ));
+    }
+    if code == ERR_OVER_STDOUT {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "stdout",
+            first,
+            limits.max_stdio_bytes,
+        ));
+    }
+    if code == ERR_OVER_STDERR {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "stderr",
+            first,
+            limits.max_stdio_bytes,
+        ));
+    }
+    let mut error = refused(RecordErrorKind::RecLength, in "record", bytes.len(), 0);
+    if first != 0 {
+        error.declared = true;
+        error.limit = word(in counts.as_slice(), VFRX_REFUSAL_BOUND);
+    }
+    Fail::raise(sink error);
+}
+
+fn check_entries(in bytes: Slice[u8], limits: RecordLimits, in counts: ChunkSeq[u64])
+    eff [Fail[RecordError]] {
+    let t = limits.transport;
+    let mut detail = zeroes(VFRX_OUT_DETAIL_MIN);
+    let code = forge_vfrx_validate_entries(
+        in bytes,
+        word(in counts.as_slice(), VFRX_COUNT_TOKENS),
+        word(in counts.as_slice(), VFRX_COUNT_DIAGNOSTICS),
+        word(in counts.as_slice(), VFRX_COUNT_SCOPES),
+        word(in counts.as_slice(), VFRX_COUNT_TEXT),
+        t.max_scopes_per_token,
+        t.max_text_bytes,
+        inout detail[0..VFRX_OUT_DETAIL_MIN],
+    );
+    let first = word(in detail.as_slice(), VFRX_REFUSAL_FOUND);
+    if code == OK {
+        return;
+    }
+    if code == ENT_BAD_TOKEN_KIND {
+        Fail::raise(refused(RecordErrorKind::RecBadTag, in "token kind", first, 0));
+    }
+    if code == ENT_OVER_SCOPES_PER_TOKEN {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "scopes per token",
+            first,
+            t.max_scopes_per_token,
+        ));
+    }
+    if code == ENT_BAD_CLAIM_TAG {
+        Fail::raise(refused(RecordErrorKind::RecBadTag, in "claim", first, 0));
+    }
+    if code == ENT_BAD_SEVERITY_TAG {
+        Fail::raise(refused(RecordErrorKind::RecBadTag, in "severity", first, 0));
+    }
+    if code == ENT_ERROR_DIAGNOSTIC {
+        Fail::raise(plain(RecordErrorKind::RecErrorDiagnostic));
+    }
+    if code == ENT_BAD_DIAG_SPAN_TAG {
+        Fail::raise(refused(RecordErrorKind::RecBadTag, in "diagnostic span", first, 0));
+    }
+    if code == ENT_TOTAL_SCOPES {
+        Fail::raise(refused(RecordErrorKind::RecTotals, in "scopes", 0, 0));
+    }
+    if code == ENT_TOTAL_TEXT {
+        Fail::raise(refused(RecordErrorKind::RecTotals, in "text", 0, 0));
+    }
+    if code == ENT_OVER_TOKEN_TEXT {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "token text",
+            first,
+            t.max_text_bytes,
+        ));
+    }
+    if code == ENT_OVER_DIAG_TEXT {
+        Fail::raise(refused(
+            RecordErrorKind::RecOverLimit,
+            in "diagnostic text",
+            first,
+            t.max_text_bytes,
+        ));
+    }
+    Fail::raise(plain(RecordErrorKind::RecTruncated));
+}
+
+pub fn take_span(in b: Slice[u8], inout c: Cursor) -> Span {
+    Span {
+        file: wrapping_u32(take_u32(in b, inout c)),
+        start: wrapping_u32(take_u32(in b, inout c)),
+        end: wrapping_u32(take_u32(in b, inout c)),
+    }
+}
+
+// The next `n` text bytes, which must be UTF-8 (`index` names the entry).
+fn take_text(in b: Slice[u8], inout c: Cursor, n: u64, index: u64) -> ChunkSeq[u8]
+    eff [Fail[RecordError]] {
+    let bytes = take_bytes(in b, inout c, n);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => {},
+        Option::None => Fail::raise(refused(RecordErrorKind::RecInvalidUtf8, in "", index, 0)),
+    }
+    bytes
+}
+
+// Strict, bounded decoding, in the order of the checks above.
+pub fn decode_record(in bytes: Slice[u8], limits: RecordLimits) -> RawRecord
+    eff [Fail[RecordError]] {
+    let mut counts = zeroes(VFRX_OUT_COUNTS_MIN);
+    check_header(in bytes, limits, inout counts);
+    let fuel_consumed = word(in counts.as_slice(), VFRX_COUNT_FUEL);
+    let peak_memory_bytes = word(in counts.as_slice(), VFRX_COUNT_PEAK_MEMORY);
+    let n_tokens = word(in counts.as_slice(), VFRX_COUNT_TOKENS);
+    let n_diags = word(in counts.as_slice(), VFRX_COUNT_DIAGNOSTICS);
+    let n_scopes = word(in counts.as_slice(), VFRX_COUNT_SCOPES);
+    let n_stdout = word(in counts.as_slice(), VFRX_COUNT_STDOUT);
+    let n_stderr = word(in counts.as_slice(), VFRX_COUNT_STDERR);
+    let key_start = KEY_OFFSET;
+    let key_end = KEY_OFFSET +% KEY_BYTES;
+    let digest = copy_bytes(in bytes[key_start..key_end]);
+
+    check_entries(in bytes, limits, in counts);
+
+    // Every size is now known to be within the limits.
+    let scopes_at = RECORD_HEADER_BYTES
+        +% (n_tokens *% RECORD_TOKEN_BYTES)
+        +% (n_diags *% RECORD_DIAGNOSTIC_BYTES);
+    let mut scope_cursor = cursor(scopes_at);
+    let mut text_cursor = cursor(scopes_at +% (n_scopes *% RECORD_SCOPE_BYTES));
+    let mut c = cursor(RECORD_HEADER_BYTES);
+    let mut tokens: ChunkSeq[Token] = ChunkSeq::new[Token]();
+    for index in 0..n_tokens {
+        let k = take_u8(in bytes, inout c);
+        let d = take_u8(in bytes, inout c);
+        let span = take_span(in bytes, inout c);
+        let text_len = take_u32(in bytes, inout c);
+        let scope_len = take_u32(in bytes, inout c);
+        let has = take_u8(in bytes, inout c);
+        let package = wrapping_u32(take_u32(in bytes, inout c));
+        let item = wrapping_u32(take_u32(in bytes, inout c));
+        let kind = match kind_of_tags(k, d) {
+            Option::Some(kind) => kind,
+            Option::None =>
+                Fail::raise(refused(RecordErrorKind::RecBadTag, in "token kind", index, 0)),
+        };
+        let mut scopes: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for j in 0..scope_len {
+            scopes.push(wrapping_u32(take_u32(in bytes, inout scope_cursor)));
+        }
+        let words = take_text(in bytes, inout text_cursor, text_len, index);
+        let pre_resolved = if has == PRESENT {
+            Option::Some(DefId { package, item })
+        } else {
+            Option::None
+        };
+        tokens.push(sink Token { kind, text: words, span, scopes, pre_resolved });
+    }
+    let mut diagnostics: ChunkSeq[Diagnostic] = ChunkSeq::new[Diagnostic]();
+    for index in 0..n_diags {
+        let tag = take_u8(in bytes, inout c);
+        let has = take_u8(in bytes, inout c);
+        let span = take_span(in bytes, inout c);
+        let len = take_u32(in bytes, inout c);
+        let severity = match severity_of_tag(tag) {
+            Option::Some(s) => s,
+            Option::None =>
+                Fail::raise(refused(RecordErrorKind::RecBadTag, in "severity", index, 0)),
+        };
+        let message = take_text(in bytes, inout text_cursor, len, n_tokens +% index);
+        let located = if has == PRESENT {
+            Option::Some(span)
+        } else {
+            Option::None
+        };
+        diagnostics.push(sink Diagnostic { severity, message, span: located });
+    }
+    let stdout = take_bytes(in bytes, inout text_cursor, n_stdout);
+    let stderr = take_bytes(in bytes, inout text_cursor, n_stderr);
+    let outcome = Outcome { tokens, diagnostics };
+    match check_outcome(limits.transport, in outcome) {
+        Option::Some(violation) => {
+            let mut error = plain(RecordErrorKind::RecTransport);
+            error.violation = Option::Some(violation);
+            Fail::raise(sink error);
+        },
+        Option::None => {},
+    }
+    let record = RawRecord {
+        key: digest,
+        fuel_consumed,
+        peak_memory_bytes,
+        outcome,
+        stdout,
+        stderr,
+    };
+    let again = encode_record(in record);
+    if !equal(in again.as_slice(), in bytes) {
+        Fail::raise(plain(RecordErrorKind::RecNonCanonical));
+    }
+    record
+}

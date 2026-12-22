@@ -1,0 +1,506 @@
+// The objects of a program's `.vasm` files. The link plan names each file as
+// `vasm <triple> <path>` (@vesper/export-build `link_plan`); here the file is
+// assembled for the triple into an object beside the program's, and the line
+// becomes that object's `obj <path>`. A `bind` line names the function of the
+// program that one of the file's `extern` names refers to.
+
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/asm::{
+    FIXUP_ARM64_BRANCH,
+    FIXUP_ARM64_PAGE,
+    FIXUP_ARM64_PAGE_OFFSET,
+    FIXUP_X86_BRANCH,
+    FIXUP_X86_PCREL,
+};
+use @vesper/cranelift-native::api::{
+    FuncId,
+    Module,
+    call_conv_default,
+    declare_function,
+    define_function_bytes,
+    func_word,
+    linkage_export,
+    linkage_hidden,
+    linkage_import,
+    module_error_text,
+    module_finish,
+    module_new,
+    module_new_error,
+    object_bytes,
+    reloc_target_function,
+    sig_new,
+};
+use @vesper/cranelift-native::codes::RelocKind;
+use @vesper/cranelift-native::reloc::{REL32_ADDEND, kind_word};
+use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, PLAN_ASSEMBLY, PLAN_BIND, PLAN_OBJECT};
+use @vesper/vasm::{
+    Assembly,
+    NO_SYMBOL,
+    Reference,
+    assemble_file,
+    import_named,
+    name_of,
+    symbol_named,
+    triple_target,
+};
+
+const MODULE_NAME: Str = "vasm";
+const OBJECT_INFIX: Str = ".vasm";
+const OBJECT_SUFFIX: Str = ".o";
+const LINE_END: u8 = 10;
+const SPACE: u8 = 32;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+// A Mach-O header starts with this word; `ld64` may move apart or drop the
+// code of symbols while the header's flags say each starts a subsection,
+// which the pieces of a routine with exported labels do not.
+const MACHO_MAGIC: u64 = 0xfeedfacf;
+const MACHO_FLAGS_AT: u64 = 24;
+const MACHO_WORD_BYTES: u64 = 4;
+
+const UNREADABLE: Str = "cannot read ";
+const REFUSED_LINE: Str = ": line ";
+const REFUSED_WHY: Str = ": ";
+const NO_OBJECT: Str = "no object for ";
+const UNWRITABLE: Str = "cannot write the object of ";
+
+// What one `extern` name of a file refers to: ranges of `Bindings.text`.
+copy struct Binding {
+    name_start: u64,
+    name_end: u64,
+    function_start: u64,
+    function_end: u64,
+    path_start: u64,
+    path_end: u64,
+}
+
+struct Bindings {
+    text: ChunkSeq[u8],
+    rows: ChunkSeq[Binding],
+}
+
+// The `bind` lines of `plan`: `bind <name> <function> <path>`.
+fn bindings_in(in plan: Slice[u8]) -> Bindings {
+    let mut text = ChunkSeq::new[u8]();
+    let mut rows = ChunkSeq::new[Binding]();
+    let mut at: u64 = 0;
+    while at < plan.len() {
+        let end = find(in plan, at, LINE_END);
+        let line = plan[at..end];
+        at = end +% 1;
+        if !starts_with(in line, in PLAN_BIND) {
+            continue;
+        }
+        let name_at = PLAN_BIND.as_bytes().len();
+        let first = find(in line, name_at, SPACE);
+        let second = find(in line, first +% 1, SPACE);
+        if second >= line.len() {
+            continue;
+        }
+        let name_start = text.len();
+        text.extend(in line[name_at..first]);
+        let function_start = text.len();
+        text.extend(in line[(first +% 1)..second]);
+        let path_start = text.len();
+        text.extend(in line[(second +% 1)..line.len()]);
+        rows.push(
+            Binding {
+                name_start,
+                name_end: function_start,
+                function_start,
+                function_end: path_start,
+                path_start,
+                path_end: text.len(),
+            },
+        );
+    }
+    Bindings { text, rows }
+}
+
+fn text_is(in text: ChunkSeq[u8], start: u64, end: u64, in want: Slice[u8]) -> bool {
+    if (end -% start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if text.try_get(start +% i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The symbol of the function that `name` of the file at `path` binds, or
+// nothing when no line binds it.
+fn bound_symbol(in bindings: Bindings, in path: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut symbol = ChunkSeq::new[u8]();
+    for i in 0..bindings.rows.len() {
+        if let Option::Some(row) = bindings.rows.try_get(i) {
+            if text_is(in bindings.text, row.name_start, row.name_end, in name)
+                && text_is(in bindings.text, row.path_start, row.path_end, in path)
+            {
+                symbol.extend(in EXTERN_SYMBOL_PREFIX.as_bytes());
+                for k in row.function_start..row.function_end {
+                    symbol.push(bindings.text.try_get(k).unwrap_or(0));
+                }
+                return symbol;
+            }
+        }
+    }
+    symbol
+}
+
+// The functions the `bind` lines of `plan` name, each once.
+pub fn bound_functions(in plan: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let bindings = bindings_in(in plan);
+    let mut functions = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..bindings.rows.len() {
+        if let Option::Some(row) = bindings.rows.try_get(i) {
+            // An earlier line may bind the same function.
+            let mut seen = false;
+            for k in 0..i {
+                if let Option::Some(other) = bindings.rows.try_get(k) {
+                    if same_function(in bindings.text, row, other) {
+                        seen = true;
+                    }
+                }
+            }
+            if !seen {
+                let mut function = ChunkSeq::new[u8]();
+                for k in row.function_start..row.function_end {
+                    function.push(bindings.text.try_get(k).unwrap_or(0));
+                }
+                functions.push(sink function);
+            }
+        }
+    }
+    functions
+}
+
+// Whether two rows bind the same function.
+fn same_function(in text: ChunkSeq[u8], a: Binding, b: Binding) -> bool {
+    if (a.function_end -% a.function_start) != (b.function_end -% b.function_start) {
+        return false;
+    }
+    for i in 0..(a.function_end -% a.function_start) {
+        if text.try_get(a.function_start +% i).unwrap_or(0)
+            != text.try_get(b.function_start +% i).unwrap_or(0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The link plan with each `.vasm` line replaced by its object, or why one
+// could not be made.
+pub struct AssembledPlan {
+    pub ok: bool,
+    pub links: ChunkSeq[u8],
+    pub error: ChunkSeq[u8],
+}
+
+fn starts_with(in text: Slice[u8], in word: Str) -> bool {
+    let want = word.as_bytes();
+    if text.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if text.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(in text: Slice[u8], from: u64, byte: u8) -> u64 {
+    for i in from..text.len() {
+        if text.try_get(i).unwrap_or(0) == byte {
+            return i;
+        }
+    }
+    text.len()
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_number(inout r#out, value / DECIMAL);
+    }
+    r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn said(in what: Str, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in what.as_bytes());
+    message.extend(in path);
+    message
+}
+
+fn refused(sink error: ChunkSeq[u8]) -> AssembledPlan {
+    AssembledPlan { ok: false, links: ChunkSeq::new[u8](), error }
+}
+
+fn kind_of(fixup: u64) -> RelocKind {
+    if fixup == FIXUP_X86_BRANCH {
+        RelocKind::X86CallPltRel4
+    } else if fixup == FIXUP_X86_PCREL {
+        RelocKind::X86PcRel4
+    } else if fixup == FIXUP_ARM64_BRANCH {
+        RelocKind::Arm64Call
+    } else if fixup == FIXUP_ARM64_PAGE {
+        RelocKind::Arm64AdrPrelPgHi21
+    } else {
+        RelocKind::Arm64AddAbsLo12
+    }
+}
+
+// An x86-64 field is relative to its end, four bytes after its start.
+fn addend_of(fixup: u64) -> u64 {
+    if fixup == FIXUP_X86_BRANCH || fixup == FIXUP_X86_PCREL {
+        REL32_ADDEND
+    } else {
+        0
+    }
+}
+
+// Declare each symbol of `target` in order and define its code, which runs
+// on into the next symbol's where its routine has exported labels.
+fn define_symbols(
+    inout m: Module,
+    in assembly: Assembly,
+    target: u64,
+    in bindings: Bindings,
+    in path: Slice[u8],
+) -> bool {
+    let sig = sig_new(inout m, call_conv_default());
+    let mut ids = ChunkSeq::new[FuncId]();
+    // Each symbol's relocation word, by symbol index.
+    let mut words = ChunkSeq::new[u64]();
+    words.resize(assembly.symbols.len(), 0);
+    for i in 0..assembly.symbols.len() {
+        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
+            if symbol.target == target {
+                let linkage = if symbol.exported {
+                    linkage_export()
+                } else {
+                    linkage_hidden()
+                };
+                let name = name_of(in assembly, symbol.name_start, symbol.name_end);
+                let id = declare_function(inout m, in name.as_slice(), linkage, sig);
+                ids.push(id);
+                let _ = words.try_set(i, func_word(id));
+            }
+        }
+    }
+    // The relocation word of each import a binding names, by import index.
+    let mut import_words = ChunkSeq::new[u64]();
+    let mut import_bound = ChunkSeq::new[bool]();
+    for i in 0..assembly.imports.len() {
+        let mut word: u64 = 0;
+        let mut bound = false;
+        if let Option::Some(import) = assembly.imports.try_get(i) {
+            let name = name_of(in assembly, import.name_start, import.name_end);
+            let symbol = bound_symbol(in bindings, in path, in name.as_slice());
+            if !symbol.is_empty() {
+                let id = declare_function(inout m, in symbol.as_slice(), linkage_import(), sig);
+                word = func_word(id);
+                bound = true;
+            }
+        }
+        import_words.push(word);
+        import_bound.push(bound);
+    }
+    let mut next: u64 = 0;
+    for i in 0..assembly.symbols.len() {
+        let symbol = match assembly.symbols.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if symbol.target != target {
+            continue;
+        }
+        let id = match ids.try_get(next) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        next = next +% 1;
+        let mut relocs = ChunkSeq::new[u64]();
+        for k in 0..assembly.references.len() {
+            let reference = match assembly.references.try_get(k) {
+                Option::Some(r) => r,
+                Option::None => continue,
+            };
+            if reference.symbol != i {
+                continue;
+            }
+            let name = name_of(in assembly, reference.name_start, reference.name_end);
+            let to = symbol_named(in assembly, target, in name.as_slice());
+            let mut word = words.try_get(to).unwrap_or(0);
+            if to == NO_SYMBOL {
+                let import = import_named(in assembly, in name.as_slice());
+                if !import_bound.try_get(import).unwrap_or(false) {
+                    return false;
+                }
+                word = import_words.try_get(import).unwrap_or(0);
+            }
+            relocs.push(reference.offset);
+            relocs.push(kind_word(kind_of(reference.kind)));
+            relocs.push(reloc_target_function());
+            relocs.push(word);
+            relocs.push(addend_of(reference.kind));
+        }
+        if !define_function_bytes(
+            inout m,
+            id,
+            symbol.align,
+            in assembly.code[symbol.code_start..symbol.code_end],
+            in relocs.as_slice(),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clear_macho_flags(inout bytes: ChunkSeq[u8]) {
+    let magic = match bytes.as_slice().try_read_u32_le(0) {
+        Option::Some(word) => widen_u64(word),
+        Option::None => 0,
+    };
+    if magic != MACHO_MAGIC {
+        return;
+    }
+    for i in 0..MACHO_WORD_BYTES {
+        let _ = bytes.try_set(MACHO_FLAGS_AT +% i, 0);
+    }
+}
+
+fn has_target(in assembly: Assembly, target: u64) -> bool {
+    for i in 0..assembly.symbols.len() {
+        if let Option::Some(symbol) = assembly.symbols.try_get(i) {
+            if symbol.target == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The object of `assembly`'s symbols of `target`; empty, with the reason in
+// `error`, when the module refused one.
+fn object_of(
+    in triple: Slice[u8],
+    in assembly: Assembly,
+    target: u64,
+    in bindings: Bindings,
+    in path: Slice[u8],
+    inout error: ChunkSeq[u8],
+) -> ChunkSeq[u8] {
+    let mut m = match module_new(in triple, in "".as_bytes(), in MODULE_NAME.as_bytes()) {
+        Option::Some(module) => module,
+        Option::None => {
+            error = module_new_error(in triple);
+            return ChunkSeq::new[u8]();
+        },
+    };
+    if !define_symbols(inout m, in assembly, target, in bindings, in path) {
+        error = module_error_text(in m);
+        return ChunkSeq::new[u8]();
+    }
+    match module_finish(sink m) {
+        Option::Some(object) => {
+            let mut bytes = object_bytes(sink object);
+            clear_macho_flags(inout bytes);
+            bytes
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn read_source(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+fn write_object(in path: Slice[u8], in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in bytes);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+// Assemble the `.vasm` files of `plan`, writing the objects beside `object`.
+pub fn assemble_plan(in object: Slice[u8], in plan: Slice[u8]) -> AssembledPlan eff [Ffi[StdFs]] {
+    let bindings = bindings_in(in plan);
+    let mut links = ChunkSeq::new[u8]();
+    let mut objects: u64 = 0;
+    let mut at: u64 = 0;
+    while at < plan.len() {
+        let end = find(in plan, at, LINE_END);
+        let line = plan[at..end];
+        at = end +% 1;
+        if starts_with(in line, in PLAN_BIND) {
+            continue;
+        }
+        if !starts_with(in line, in PLAN_ASSEMBLY) {
+            links.extend(in line);
+            links.push(LINE_END);
+            continue;
+        }
+        let triple_at = PLAN_ASSEMBLY.as_bytes().len();
+        let space = find(in line, triple_at, SPACE);
+        let triple = line[triple_at..space];
+        let path = line[(space +% 1)..line.len()];
+        let source = match read_source(in path) {
+            Option::Some(s) => s,
+            Option::None => return refused(said(in UNREADABLE, in path)),
+        };
+        let file = assemble_file(in source.as_slice());
+        if !file.ok {
+            let mut error = said(in PLAN_ASSEMBLY, in path);
+            error.extend(in REFUSED_LINE.as_bytes());
+            put_number(inout error, file.line);
+            error.extend(in REFUSED_WHY.as_bytes());
+            error.extend(in file.message.as_slice());
+            return refused(sink error);
+        }
+        let target = triple_target(in triple);
+        if !has_target(in file.assembly, target) {
+            continue;
+        }
+        let mut why = ChunkSeq::new[u8]();
+        let bytes = object_of(
+            in triple,
+            in file.assembly,
+            target,
+            in bindings,
+            in path,
+            inout why,
+        );
+        if bytes.is_empty() {
+            let mut error = said(in NO_OBJECT, in path);
+            error.extend(in REFUSED_WHY.as_bytes());
+            error.extend(in why.as_slice());
+            return refused(sink error);
+        }
+        let mut made = ChunkSeq::new[u8]();
+        made.extend(in object);
+        made.extend(in OBJECT_INFIX.as_bytes());
+        put_number(inout made, objects);
+        made.extend(in OBJECT_SUFFIX.as_bytes());
+        objects = objects +% 1;
+        if !write_object(in made.as_slice(), in bytes.as_slice()) {
+            return refused(said(in UNWRITABLE, in path));
+        }
+        links.extend(in PLAN_OBJECT.as_bytes());
+        links.extend(in made.as_slice());
+        links.push(LINE_END);
+    }
+    AssembledPlan { ok: true, links, error: ChunkSeq::new[u8]() }
+}

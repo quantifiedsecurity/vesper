@@ -12,8 +12,9 @@ use @vesper/native-lib::verification::VERIFY_SOURCE;
 // back, asks native-lib's executable mode for the object (the entry
 // exported as `main`, every other instance local), and writes the object
 // there, or an empty file when native-lib refused it.
+use self::assembly::{assemble_plan, bound_functions};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
-use @vesper/export-build::{link_target_known, plan_unresolved, target_os};
+use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, link_target_known, plan_unresolved, target_os};
 use @vesper/export-build::calls_input::{
     CALLS_OK,
     CallsInput,
@@ -114,7 +115,7 @@ const SOURCE_LOCATIONS: u64 = 1;
 // `vesper build` optimizes unless `--no-opt` is given; a schema program's
 // request (`lowered_request_step`) is the optimized build's.
 const OPTIMIZE: bool = true;
-// The request names one export: the entry.
+// The export of the entry, before those of the functions assembly names.
 const ONE_EXPORT: u64 = 1;
 
 // What `object_from_request` did: an `OBJECT_*` reason (or `STEP_IO`) and,
@@ -174,9 +175,21 @@ pub fn request_of(
         SOURCE_LOCATIONS
     };
     put_word(inout q, options);
-    put_word(inout q, ONE_EXPORT);
+    // The entry, and each function a `.vasm` file names, as (function,
+    // symbol) pairs.
+    let bound = bound_functions(in calls.links.as_slice());
+    put_word(inout q, ONE_EXPORT +% bound.len());
     put_bytes(inout q, in entry);
     put_bytes(inout q, in entry);
+    for i in 0..bound.len() {
+        if let Option::Some(function) = bound.try_get(i) {
+            let mut symbol = ChunkSeq::new[u8]();
+            symbol.extend(in EXTERN_SYMBOL_PREFIX.as_bytes());
+            symbol.extend(in function.as_slice());
+            put_bytes(inout q, in function.as_slice());
+            put_bytes(inout q, in symbol.as_slice());
+        }
+    }
     put_calls_wire(inout q, in calls);
     if calls.verified {
         put_bytes(inout q, in calls.verifier_source.as_slice());
@@ -244,9 +257,14 @@ pub fn park_calls(
         }
     }
     // A program that calls foreign operations is linked with its host
-    // libraries and package objects: the plan goes beside the object.
+    // libraries and package objects: the plan goes beside the object, once
+    // the `.vasm` files it names are assembled.
+    let planned = assemble_plan(in object, in calls.links.as_slice());
+    if !planned.ok {
+        return park(in object, in planned.error.as_slice(), OBJECT_FOREIGN);
+    }
     let link_path = beside(in object, in LINK_SUFFIX);
-    let parked = park(in link_path.as_slice(), in calls.links.as_slice(), OBJECT_BUILT);
+    let parked = park(in link_path.as_slice(), in planned.links.as_slice(), OBJECT_BUILT);
     if parked != OBJECT_BUILT {
         return parked;
     }

@@ -54,10 +54,19 @@ use @vesper/driver-front::host::{
 };
 use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
 use @vesper/forge-engine::policy::checked_regions;
+use @vesper/place-ir-lower::lower::L;
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
 use @vesper/test-runner::fingerprint::source_digest;
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
 use @vesper/test-runner::util::{location, push_decimal};
+use self::arbitrary::{
+    DRAWN_WRAPPER,
+    PROPERTY_WRAPPER,
+    is_wrapped,
+    may_hold_properties,
+    source_wrappers,
+    wrappers_of,
+};
 use self::capsule::{seal, suite_directory};
 use self::doctest::run_doctest_file;
 use self::evaluate::{
@@ -110,6 +119,7 @@ use self::source::{
     source_path,
     walk_sources,
 };
+use self::tape::run_tape_property;
 use self::tests::{
     BUDGET_MAX_CYCLES,
     BUDGET_MAX_STACK,
@@ -325,6 +335,37 @@ fn case_prefix(
 
 // The checks of the module `ast` of `text` without its `expect_error`
 // functions (`drop` lists their items).
+// The entry of the wrapper `prefix` of the test `name`, qualified as the
+// test's own entry is.
+fn entry_bytes(in entry_prefix: Slice[u8], in prefix: Str, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut entry = ChunkSeq::new[u8]();
+    if entry_prefix.is_empty() {
+        entry.extend(in prefix.as_bytes());
+        entry.extend(in name);
+    } else {
+        entry.extend(in entry_prefix);
+        push_escaped(inout entry, in prefix.as_bytes());
+        push_escaped(inout entry, in name);
+    }
+    entry
+}
+
+fn wrapped_entry(in entry_prefix: Slice[u8], in prefix: Str, in name: Slice[u8]) -> Option[String] {
+    String::from_utf8(in entry_bytes(in entry_prefix, in prefix, in name).as_slice())
+}
+
+// The program of a standalone file the plain front end could not lower. A
+// property that draws also takes the plain conformance module and element
+// views, which its `Arbitrary` conformances use.
+fn lowered_fallback(in text: Str, in negatives: Slice[u64], drawing: bool) -> Option[(L, String)] {
+    let parsed = parse_without(in text, in negatives, ITEM_NONE);
+    if drawing {
+        lowered_package_pass(in text, in parsed)
+    } else {
+        lowered_pass_two(in text, in parsed)
+    }
+}
+
 fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
     if drop.is_empty() {
         return check_module(in text, in ast);
@@ -579,6 +620,24 @@ fn file_step(
         },
         Discovery::FoundOtherMode => return FileStep::StepDeclined,
     };
+    // A property that draws gets its wrappers appended, which leaves every byte
+    // of the source where it was.
+    let wrappers = wrappers_of(in text.as_bytes(), in ast, in rows.as_slice());
+    let drawing = !wrappers.text.is_empty();
+    let written_len = text.len();
+    let mut drawn_text = String::new();
+    if drawing {
+        drawn_text.push_str(in text);
+        match String::from_utf8(in wrappers.text.as_slice()) {
+            Option::Some(appended) => drawn_text.push_str(in appended.as_str()),
+            Option::None => return FileStep::StepDeclined,
+        };
+        if diagnostic_count(in parse_for(in drawn_text.as_str(), true)) != 0 {
+            return FileStep::StepDeclined;
+        }
+    }
+    let text = if drawing { drawn_text.as_str() } else { text };
+    let ast = if drawing { parse_tests(in text) } else { ast };
     let name_bytes = names.as_slice();
     let total = rows.len() / ROW_WORDS;
     let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -692,6 +751,9 @@ fn file_step(
                     in case_names.as_slice(),
                     start,
                 );
+                if drawing && start >= written_len {
+                    shown.extend(in "a property's parameters: ".as_bytes());
+                }
                 shown.extend(
                     in diagnostic_text(
                         count,
@@ -735,14 +797,9 @@ fn file_step(
         }
         match lowered_program(in text, in negatives.as_slice()) {
             Option::Some(l) => l,
-            Option::None =>
-                match lowered_pass_two(
-                    in text,
-                    in parse_without(in text, in negatives.as_slice(), ITEM_NONE),
-                )
-            {
-                Option::Some((l, pass_two_text)) => {
-                    joined = pass_two_text;
+            Option::None => match lowered_fallback(in text, in negatives.as_slice(), drawing) {
+                Option::Some((l, pass_text)) => {
+                    joined = pass_text;
                     l
                 },
                 Option::None => return FileStep::StepDeclined,
@@ -804,14 +861,37 @@ fn file_step(
             prop_name.extend(in name_bytes[name_start..entry_start]);
             let pin_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
             let pin_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
-            match run_property(
-                inout program,
-                in entry.as_str(),
-                cases_n,
-                o.fuel,
-                in specs[pin_start..pin_end],
-                in verdicts,
-            ) {
+            let plain = name_bytes[entry_start..entry_end];
+            let answer = if is_wrapped(in wrappers.names.as_slice(), in plain) {
+                let wrapper = match wrapped_entry(in entry_prefix, in PROPERTY_WRAPPER, in plain) {
+                    Option::Some(w) => w,
+                    Option::None => return FileStep::StepDeclined,
+                };
+                let drawn = match wrapped_entry(in entry_prefix, in DRAWN_WRAPPER, in plain) {
+                    Option::Some(w) => w,
+                    Option::None => return FileStep::StepDeclined,
+                };
+                run_tape_property(
+                    inout program,
+                    in wrapper.as_str(),
+                    in entry.as_str(),
+                    in drawn.as_str(),
+                    cases_n,
+                    o.fuel,
+                    in specs[pin_start..pin_end],
+                    in verdicts,
+                )
+            } else {
+                run_property(
+                    inout program,
+                    in entry.as_str(),
+                    cases_n,
+                    o.fuel,
+                    in specs[pin_start..pin_end],
+                    in verdicts,
+                )
+            };
+            match answer {
                 PropertyResult::PropertyDeclined => return FileStep::StepDeclined,
                 PropertyResult::PropertyCached(message) => {
                     cases.push(Case {
@@ -833,12 +913,12 @@ fn file_step(
                         capsule: ChunkSeq::new[u8](),
                     });
                 },
-                PropertyResult::PropertyDone(passed, message, has_pin, pin, tape) => {
+                PropertyResult::PropertyDone(passed, message, has_pin, pin, tape, replayable) => {
                     // A failing property leaves its shrunk counterexample sealed
                     // as a replay capsule.
                     let mut capsule: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     let mut has_capsule = false;
-                    if has_pin {
+                    if replayable {
                         let dir = suite_directory(
                             in o.path.as_slice(),
                             is_dir_path(in o.path.as_slice()),
@@ -1285,20 +1365,35 @@ fn case_overlays(
                 Source::SourceNotUtf8 => continue,
             },
         };
-        if !contains(in text.as_bytes(), in CASE_MARKER.as_bytes()) {
+        let has_cases = contains(in text.as_bytes(), in CASE_MARKER.as_bytes());
+        if !has_cases && !may_hold_properties(in text.as_bytes()) {
             continue;
         }
-        let ast = parse_tests(in text.as_str());
-        if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
-            if !cases.rows.is_empty() {
-                overlays.push(SourceOverlay {
-                    path: join(in root, in display, false),
-                    text: cases.text,
-                });
-                let mut shown_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                shown_name.extend(in display);
-                wrapped.push(WrappedFile { display: shown_name, text });
+        let mut overlay = ChunkSeq::new[u8]();
+        let mut changed = false;
+        overlay.extend(in text.as_bytes());
+        if has_cases {
+            let ast = parse_tests(in text.as_str());
+            if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
+                if !cases.rows.is_empty() {
+                    overlay = cases.text;
+                    changed = true;
+                }
             }
+        }
+        if let Option::Some(expanded) = String::from_utf8(in overlay.as_slice()) {
+            let ast = parse_tests(in expanded.as_str());
+            let drawn = source_wrappers(in expanded.as_bytes(), in ast);
+            if !drawn.text.is_empty() {
+                overlay.extend(in drawn.text.as_slice());
+                changed = true;
+            }
+        }
+        if changed {
+            overlays.push(SourceOverlay { path: join(in root, in display, false), text: overlay });
+            let mut shown_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            shown_name.extend(in display);
+            wrapped.push(WrappedFile { display: shown_name, text });
         }
     }
     (overlays, wrapped)

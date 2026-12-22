@@ -21,7 +21,10 @@ use @vesper/ast::{
     BoundNode,
     ConfNode,
     EffectDeclNode,
+    EffectNode,
+    ExprNode,
     FieldNode,
+    FnNode,
     GenericNode,
     ItemNode,
     TraitNode,
@@ -41,15 +44,25 @@ use @vesper/check-collect::{
     core_trait_scope,
     core_trait_suffix,
     may_name_builtins,
+    may_name_property,
     may_name_telemetrable,
     name_is,
     name_text,
     needs_other_frontend_with_builtins,
     needs_other_frontend_with_builtins_and_tensors,
+    property_prelude,
     telemetrable_prelude,
     word32,
 };
-use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT, T_NAMED, T_TUPLE};
+use @vesper/check-collect::codes::{
+    I_ADT,
+    I_CONFORMANCE,
+    I_EFFECT,
+    I_FN,
+    I_TRAIT,
+    T_NAMED,
+    T_TUPLE,
+};
 use @vesper/check-collect::trace::{declares_telemetrable_trait, names_telemetrable};
 
 // The traits (`builtin_traits::TRAITS`), by `trait_index`.
@@ -70,6 +83,15 @@ const MAX_TUPLE: u64 = 4;
 // (`builtin_traits::OFFSET`, `HASH_MIX`).
 const HASH_OFFSET: Str = "14695981039346656037";
 const HASH_MIX: Str = "vesper_builtin_hash_mix";
+
+// The names of the property test built-ins (@vesper/preludes `property`).
+const ARBITRARY: Str = "Arbitrary";
+const FUZZ_SOURCE: Str = "FuzzSource";
+const FUZZ_SOURCE_PATH: Str = "FuzzSource::";
+const ARBITRARY_VALUE: Str = "arbitrary_value";
+
+// The `@vesper/ast` expression kind of a name.
+const EXPR_NAME: u8 = 2;
 
 // The struct's `memo_state`: unvisited, not conforming (also while the struct
 // is on the path), conforming.
@@ -117,6 +139,9 @@ copy struct Derived {
 pub struct Injection {
     // The module's source with the builtin items after it.
     text: String,
+    // Whether the property built-ins are among them, so that the module's
+    // `Arbitrary` derive requests are stripped.
+    property: bool,
     // The request span of each derived conformance, in the order their text
     // follows the fixed prelude (`start`, `end` pairs).
     spans: ChunkSeq[u32],
@@ -141,6 +166,8 @@ pub struct ModuleInjection {
     padded: String,
     // The request span of each derived conformance, as in `Injection`.
     spans: ChunkSeq[u32],
+    // As in `Injection`.
+    property: bool,
     // The length of the joined sources: spans from here are builtin.
     user_len: u64,
 }
@@ -416,6 +443,504 @@ fn wanted(in a: Ast) -> bool {
         }
     }
     names_hold_builtin(in a)
+}
+
+// ---------------------------------------------------------------- property
+
+// Whether the module declares a name of the property built-ins itself, so that
+// none of them is injected.
+fn declares_property(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind == I_ADT {
+            let name = adt_at(in a, it.node).name;
+            if name_is(in a, name, ARBITRARY) || name_is(in a, name, FUZZ_SOURCE) {
+                return true;
+            }
+        }
+        if it.kind == I_TRAIT {
+            if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](it.node)) {
+                if name_is(in a, t.name, ARBITRARY) {
+                    return true;
+                }
+            }
+        }
+        if it.kind == I_EFFECT {
+            if let Option::Some(e) = a.effect_decls.get(idx_from_raw[EffectDeclNode](it.node)) {
+                if name_is(in a, e.name, FUZZ_SOURCE) {
+                    return true;
+                }
+            }
+        }
+        if it.kind == I_FN {
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](it.node)) {
+                if name_is(in a, f.name, ARBITRARY_VALUE) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the module uses a property built-in it does not declare: a bound,
+// conformance or derive of `Arbitrary`, a `FuzzSource` row or operation, or a
+// call of `arbitrary_value`.
+fn property_wanted(in a: Ast) -> bool {
+    if declares_property(in a) {
+        return false;
+    }
+    for i in 0..a.trait_refs.len() {
+        let r = trait_ref_at(in a, wrapping_u32(i));
+        if r.package == none() && name_is(in a, r.name, ARBITRARY) {
+            return true;
+        }
+    }
+    for i in 0..a.effect_nodes.len() {
+        if let Option::Some(e) = a.effect_nodes.get(idx_from_raw[EffectNode](wrapping_u32(i))) {
+            if name_is(in a, e.name, FUZZ_SOURCE) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        if let Option::Some(e) = a.exprs.get(idx_from_raw[ExprNode](wrapping_u32(i))) {
+            if e.kind != EXPR_NAME {
+                continue;
+            }
+            if name_is(in a, e.a, ARBITRARY_VALUE) {
+                return true;
+            }
+            let text = name_text(in a, e.a);
+            if starts_with_text(in text.as_bytes(), in FUZZ_SOURCE_PATH) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// An empty canonical impl of `Arbitrary`: what `@derive(Arbitrary)` asks for.
+fn is_arbitrary_request(in a: Ast, c: ConfNode) -> bool {
+    if c.model != none() || list_len(in a, c.methods) != 0 || list_len(in a, c.assoc) != 0 {
+        return false;
+    }
+    let r = trait_ref_at(in a, c.trait_ref);
+    r.package == none() && name_is(in a, r.name, ARBITRARY) && list_len(in a, r.args) == 0
+}
+
+// The `Arbitrary` derivations of a module: the requests' errors, else the
+// structs and enums (`AdtNode` ids) to derive for, in request order.
+struct Arbitraries {
+    errors: DeriveErrors,
+    adts: ChunkSeq[u32],
+}
+
+fn no_arbitraries() -> Arbitraries {
+    Arbitraries { errors: errors_new(), adts: ChunkSeq::new[u32]() }
+}
+
+// The module's structs and enums without row parameters, the types with a
+// written `Arbitrary` impl and the accepted derive requests.
+struct ArbRules {
+    adts: ChunkSeq[u32],
+    written: ChunkSeq[u32],
+    requested: ChunkSeq[u32],
+    // The request conformances, whose targets are `requested`.
+    requests: ChunkSeq[u32],
+}
+
+fn arb_adt_named(in a: Ast, in rules: ArbRules, name: u32) -> Option[u64] {
+    for i in 0..rules.adts.len() {
+        if adt_at(in a, word32(in rules.adts, i)).name == name {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// The fields of every variant of `adt`, in order.
+fn all_fields(in a: Ast, adt: AdtNode) -> ChunkSeq[u32] {
+    let mut fields = ChunkSeq::new[u32]();
+    for v in 0..list_len(in a, adt.variants) {
+        let list = variant_at(in a, list_at(in a, adt.variants, v)).fields;
+        for i in 0..list_len(in a, list) {
+            fields.push(list_at(in a, list, i));
+        }
+    }
+    fields
+}
+
+// A type with a built-in `Arbitrary` conformance and no type arguments.
+fn drawn_leaf(in a: Ast, sym: u32) -> bool {
+    is_scalar(in a, sym)
+        || name_is(in a, sym, "u16")
+        || name_is(in a, sym, "i8")
+        || name_is(in a, sym, "i16")
+        || name_is(in a, sym, "i32")
+        || name_is(in a, sym, "String")
+}
+
+// The type arguments a built-in generic conformance takes, or 0 when the name
+// has none.
+fn drawn_arity(in a: Ast, sym: u32) -> u64 {
+    if name_is(in a, sym, "Option") || name_is(in a, sym, "ChunkSeq") {
+        1
+    } else if name_is(in a, sym, "Result") {
+        2
+    } else {
+        0
+    }
+}
+
+// Whether `ty`, written in a declaration with `generics`, is drawable. A type
+// on the path of its own check is taken to be: a recursive value ends where a
+// sequence or an `Option` does.
+fn drawable(
+    in a: Ast,
+    in rules: ArbRules,
+    ty: u32,
+    generics: u32,
+    inout seen: ChunkSeq[u8],
+) -> bool {
+    let n = type_at(in a, ty);
+    if n.kind == T_TUPLE {
+        let count = list_len(in a, n.a);
+        if count < MIN_TUPLE || count > MAX_TUPLE {
+            return false;
+        }
+        for i in 0..count {
+            if !drawable(in a, in rules, list_at(in a, n.a, i), generics, inout seen) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n.kind != T_NAMED {
+        return false;
+    }
+    let args = list_len(in a, n.b);
+    if args == 0 {
+        match generic_named(in a, generics, n.a) {
+            Option::Some(_) => return true,
+            Option::None => (),
+        }
+        if drawn_leaf(in a, n.a) {
+            return true;
+        }
+    }
+    let arity = drawn_arity(in a, n.a);
+    if arity != 0 {
+        if args != arity {
+            return false;
+        }
+        for i in 0..args {
+            if !drawable(in a, in rules, list_at(in a, n.b, i), generics, inout seen) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for i in 0..rules.written.len() {
+        let c = conf_at(in a, word32(in rules.written, i));
+        let head = type_at(in a, c.self_ty);
+        if head.kind == T_NAMED && head.a == n.a {
+            return true;
+        }
+    }
+    let at = match arb_adt_named(in a, in rules, n.a) {
+        Option::Some(at) => at,
+        Option::None => return false,
+    };
+    let adt_id = word32(in rules.adts, at);
+    if !is_listed_id(in rules.requested.as_slice(), adt_id) {
+        return false;
+    }
+    let adt = adt_at(in a, adt_id);
+    // Only a parameter a field mentions is bounded by `Arbitrary`.
+    for i in 0..args {
+        let drawn = field_mentions(
+            in a,
+            adt,
+            generic_at(in a, list_at(in a, adt.generics, i)).name,
+        );
+        if drawn && !drawable(in a, in rules, list_at(in a, n.b, i), generics, inout seen) {
+            return false;
+        }
+    }
+    if seen.try_get(at) != Option::Some(MEMO_NEW) {
+        return seen.try_get(at) == Option::Some(MEMO_YES);
+    }
+    let _ = seen.try_set(at, MEMO_YES);
+    let fields = all_fields(in a, adt);
+    for i in 0..fields.len() {
+        let field = field_at(in a, word32(in fields, i));
+        if !drawable(in a, in rules, field.ty, adt.generics, inout seen) {
+            let _ = seen.try_set(at, MEMO_NO);
+            return false;
+        }
+    }
+    true
+}
+
+fn is_listed_id(in ids: Slice[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+// The `AdtNode` id a derive request targets: a struct or enum of the module
+// written with all its parameters in order, and no where clause.
+fn arbitrary_target(in a: Ast, in rules: ArbRules, c: ConfNode) -> Option[u32] {
+    let n = type_at(in a, c.self_ty);
+    if n.kind != T_NAMED || list_len(in a, c.wheres) != 0 {
+        return Option::None;
+    }
+    let at = arb_adt_named(in a, in rules, n.a)?;
+    let adt_id = word32(in rules.adts, at);
+    let adt = adt_at(in a, adt_id);
+    let count = list_len(in a, adt.generics);
+    if list_len(in a, n.b) != count || list_len(in a, c.generics) != count {
+        return Option::None;
+    }
+    for i in 0..count {
+        let arg = type_at(in a, list_at(in a, n.b, i));
+        let g = generic_at(in a, list_at(in a, c.generics, i));
+        if arg.kind != T_NAMED || list_len(in a, arg.b) != 0 || arg.a != g.name {
+            return Option::None;
+        }
+    }
+    Option::Some(adt_id)
+}
+
+fn arbitrary_derivable(in a: Ast) -> Arbitraries {
+    let mut rules = ArbRules {
+        adts: ChunkSeq::new[u32](),
+        written: ChunkSeq::new[u32](),
+        requested: ChunkSeq::new[u32](),
+        requests: ChunkSeq::new[u32](),
+    };
+    let mut result = no_arbitraries();
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind == I_ADT {
+            if !has_row_generic(in a, adt_at(in a, it.node)) {
+                rules.adts.push(it.node);
+            }
+        } else if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            let r = trait_ref_at(in a, c.trait_ref);
+            if c.model == none()
+                && r.package == none()
+                && name_is(in a, r.name, ARBITRARY)
+                && !is_arbitrary_request(in a, c)
+            {
+                rules.written.push(it.node);
+            }
+        }
+    }
+    // Every request's target first: a field of one derived type may be another.
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind != I_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, it.node);
+        if !is_arbitrary_request(in a, c) {
+            continue;
+        }
+        match arbitrary_target(in a, in rules, c) {
+            Option::Some(adt_id) => {
+                rules.requested.push(adt_id);
+                rules.requests.push(it.node);
+            },
+            Option::None => {
+                let mut message = String::new();
+                message.push_str(in "an empty `impl Arbitrary for ");
+                put_type(inout message, in a, c.self_ty);
+                message.push_str(
+                    in "` derives Arbitrary, which needs a struct or enum of this package with all its parameters in order and no where clause; write the `arbitrary` method otherwise"
+                );
+                add_error(inout result.errors, c.start, c.end, in message);
+            },
+        }
+    }
+    for i in 0..rules.requests.len() {
+        let c = conf_at(in a, word32(in rules.requests, i));
+        let adt_id = word32(in rules.requested, i);
+        let adt = adt_at(in a, adt_id);
+        let fields = all_fields(in a, adt);
+        let mut seen = ChunkSeq::new[u8]();
+        seen.resize(rules.adts.len(), MEMO_NEW);
+        let mut bad: Option[FieldNode] = Option::None;
+        for j in 0..fields.len() {
+            let field = field_at(in a, word32(in fields, j));
+            if !drawable(in a, in rules, field.ty, adt.generics, inout seen) {
+                bad = Option::Some(field);
+                break;
+            }
+        }
+        if let Option::Some(f) = bad {
+            let mut message = String::new();
+            message.push_str(in "cannot derive Arbitrary for '");
+            put_name(inout message, in a, adt.name);
+            message.push_str(in "': field '");
+            put_name(inout message, in a, f.name);
+            message.push_str(in "' of type ");
+            put_type(inout message, in a, f.ty);
+            message.push_str(
+                in " does not conform to Arbitrary (derive or write Arbitrary for it first)"
+            );
+            add_error(inout result.errors, c.start, c.end, in message);
+        } else {
+            result.adts.push(adt_id);
+        }
+    }
+    result
+}
+
+// `let fN: T = arbitrary_value();` for each field, then the value of `vid`
+// built from them.
+fn put_drawn_variant(inout text: String, in a: Ast, adt: AdtNode, vid: u32) {
+    let variant = variant_at(in a, vid);
+    let count = list_len(in a, variant.fields);
+    for i in 0..count {
+        text.push_str(in "let f");
+        put_decimal(inout text, i);
+        text.push_str(in ": ");
+        put_type(inout text, in a, field_at(in a, list_at(in a, variant.fields, i)).ty);
+        text.push_str(in " = arbitrary_value(); ");
+    }
+    put_name(inout text, in a, adt.name);
+    if adt.is_enum {
+        text.push_str(in "::");
+        put_name(inout text, in a, variant.name);
+        if count == 0 {
+            return;
+        }
+    }
+    let named = variant.named;
+    text.push_str(in if named { " { " } else { "(" });
+    for i in 0..count {
+        if i != 0 {
+            text.push_str(in ", ");
+        }
+        if named {
+            put_name(inout text, in a, field_at(in a, list_at(in a, variant.fields, i)).name);
+            text.push_str(in ": ");
+        }
+        text.push_str(in "f");
+        put_decimal(inout text, i);
+    }
+    text.push_str(in if named { " }" } else { ")" });
+}
+
+// Whether a field of variant `vid` names the enum itself.
+fn recursive_variant(in a: Ast, adt: AdtNode, vid: u32) -> bool {
+    let fields = variant_at(in a, vid).fields;
+    for i in 0..list_len(in a, fields) {
+        if mentions_name(in a, field_at(in a, list_at(in a, fields, i)).ty, adt.name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The derived `Arbitrary` impl of `adt`. An enum draws its variant first; the
+// variants that do not contain the enum come first, so that the smallest
+// choice ends a recursion.
+// The variants as a generator lists them: those that do not recurse first.
+fn drawn_order(in a: Ast, adt: AdtNode) -> ChunkSeq[u32] {
+    let mut order = ChunkSeq::new[u32]();
+    for recursive in 0..2 {
+        for i in 0..list_len(in a, adt.variants) {
+            let vid = list_at(in a, adt.variants, i);
+            if recursive_variant(in a, adt, vid) == (recursive == 1) {
+                order.push(vid);
+            }
+        }
+    }
+    order
+}
+
+// Whether a field of `adt` names the type parameter `name`.
+fn field_mentions(in a: Ast, adt: AdtNode, name: u32) -> bool {
+    let fields = all_fields(in a, adt);
+    for j in 0..fields.len() {
+        if mentions_name(in a, field_at(in a, word32(in fields, j)).ty, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn put_arbitrary(inout text: String, in a: Ast, adt: AdtNode) {
+    text.push_str(in "impl");
+    put_generics(inout text, in a, adt);
+    text.push_str(in " Arbitrary for ");
+    put_struct_type(inout text, in a, adt);
+    let mut first = true;
+    for i in 0..list_len(in a, adt.generics) {
+        let g = generic_at(in a, list_at(in a, adt.generics, i));
+        if field_mentions(in a, adt, g.name) {
+            text.push_str(in if first { " where " } else { ", " });
+            first = false;
+            put_name(inout text, in a, g.name);
+            text.push_str(in ": Arbitrary");
+        }
+    }
+    text.push_str(in " { fn arbitrary() -> ");
+    put_struct_type(inout text, in a, adt);
+    text.push_str(in " eff [FuzzSource] { ");
+    let order = drawn_order(in a, adt);
+    if !adt.is_enum || order.len() == 1 {
+        put_drawn_variant(inout text, in a, adt, word32(in order, 0));
+    } else {
+        text.push_str(in "let tag = FuzzSource::draw_u64_bounded(");
+        put_decimal(inout text, order.len() -% 1);
+        text.push_str(in "); ");
+        for k in 0..order.len() {
+            if (k +% 1) != order.len() {
+                text.push_str(in "if tag == ");
+                put_decimal(inout text, k);
+                text.push_str(in " ");
+            }
+            text.push_str(in "{ ");
+            put_drawn_variant(inout text, in a, adt, word32(in order, k));
+            text.push_str(in " }");
+            if (k +% 1) != order.len() {
+                text.push_str(in " else ");
+            }
+        }
+    }
+    text.push_str(in " } }\n");
+}
+
+const DECIMAL_BASE: u64 = 10;
+
+fn put_decimal(inout text: String, value: u64) {
+    if value >= DECIMAL_BASE {
+        put_decimal(inout text, value / DECIMAL_BASE);
+    }
+    let digit = value % DECIMAL_BASE;
+    text.push_str(in "0123456789"[digit..(digit +% 1)]);
+}
+
+// The property built-ins and the derived conformances of `adts`.
+fn property_items(in a: Ast, in adts: Slice[u32]) -> String {
+    let mut text = String::new();
+    text.push_str(in property_prelude());
+    for i in 0..adts.len() {
+        put_arbitrary(inout text, in a, adt_at(in a, adts.try_get(i).unwrap_or(0)));
+    }
+    text
+}
+
+fn no_derivation() -> Derivation {
+    Derivation { errors: errors_new(), derived: ChunkSeq::new[Derived](), unsupported: false }
 }
 
 // ---------------------------------------------------------------- types
@@ -1186,30 +1711,56 @@ fn derived_items(
 // What the builtin prelude means for the module `source`: injected, rejected
 // by a derive request, or not asked for (or outside what is ported).
 pub fn builtins_of(in source: Str) -> Builtins {
-    if !may_name_builtins(in source) {
+    let named = may_name_builtins(in source);
+    if !named && !may_name_property(in source) {
         return telemetrable_of(in source);
     }
     let a = lower_source(in source).ast;
-    if !wanted(in a) {
+    let builtin = named && wanted(in a);
+    let property = property_wanted(in a);
+    if !builtin && !property {
         return telemetrable_of(in source);
     }
-    if needs_other_frontend_with_builtins(in source, in a) {
+    if builtin && needs_other_frontend_with_builtins(in source, in a) {
         return Builtins::NotInjected;
     }
-    let derivation = derivable(in a);
+    let derivation = if builtin {
+        derivable(in a)
+    } else {
+        no_derivation()
+    };
+    let drawable = if property {
+        arbitrary_derivable(in a)
+    } else {
+        no_arbitraries()
+    };
     if !derivation.errors.starts.is_empty() {
         return Builtins::Rejected(derivation.errors);
     }
-    if derivation.unsupported || !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
+    if !drawable.errors.starts.is_empty() {
+        return Builtins::Rejected(drawable.errors);
+    }
+    if derivation.unsupported
+        || !a.m_uses.is_empty()
+        || ((builtin || !drawable.adts.is_empty()) && a.type_aliases.len() != 0)
+    {
         return Builtins::NotInjected;
     }
     let mut text = String::new();
     text.push_str(in source);
     text.push_str(in "\n");
     let mut spans = ChunkSeq::new[u32]();
-    let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
-    text.push_str(in tail.as_str());
-    Builtins::Injected(Injection { text, spans, user_len: source.len() })
+    if property {
+        let drawn = property_items(in a, in drawable.adts.as_slice());
+        text.push_str(in drawn.as_str());
+    }
+    if builtin {
+        let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
+        text.push_str(in tail.as_str());
+    } else if names_telemetrable(in a) && !declares_telemetrable_trait(in a) {
+        text.push_str(in telemetrable_prelude());
+    }
+    Builtins::Injected(Injection { text, property, spans, user_len: source.len() })
 }
 
 // Align the injected items with their positions in the joined source.
@@ -1220,7 +1771,12 @@ const BLANK_BLOCK: Str = "                                                      
 // without growing either result as the prelude is appended.
 const BLANK_PAGE_BYTES: u64 = 4096;
 
-fn injected_module(in source: Str, in tail: Str, sink spans: ChunkSeq[u32]) -> ModuleBuiltins {
+fn injected_module(
+    in source: Str,
+    in tail: Str,
+    sink spans: ChunkSeq[u32],
+    property: bool,
+) -> ModuleBuiltins {
     let length = source.len() +% 1;
     let capacity = length +% tail.len();
     let mut text = String::with_capacity(capacity);
@@ -1242,7 +1798,13 @@ fn injected_module(in source: Str, in tail: Str, sink spans: ChunkSeq[u32]) -> M
     }
     padded.push_str(in BLANK_BLOCK[0..(length -% padded.len())]);
     padded.push_str(in tail);
-    ModuleBuiltins::Injected(ModuleInjection { text, padded, spans, user_len: source.len() })
+    ModuleBuiltins::Injected(ModuleInjection {
+        text,
+        padded,
+        spans,
+        property,
+        user_len: source.len(),
+    })
 }
 
 // `builtins_of` for the merged module `a` of a package whose joined sources
@@ -1251,40 +1813,68 @@ fn injected_module(in source: Str, in tail: Str, sink spans: ChunkSeq[u32]) -> M
 // `source`. A module that asks for no builtin trait gets the `Telemetrable`
 // prelude instead when it names the trait (`telemetrable_in_module`).
 pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
-    if !may_name_builtins(in source) || !wanted(in a) {
+    let builtin = may_name_builtins(in source) && wanted(in a);
+    let property = may_name_property(in source) && property_wanted(in a);
+    if !builtin && !property {
         return telemetrable_in_module(in source, in a);
     }
     // A tensor module is lowered by `tensor_types` before the builtin items
     // are injected, as Rust does (`checked_package_injected`): its wire structs
     // and tensor names are not a reason to leave the builtins out.
     let telemetry = names_telemetrable(in a) && !declares_telemetrable_trait(in a);
-    if needs_other_frontend_with_builtins_and_tensors(in source, in a, telemetry) {
+    if builtin && needs_other_frontend_with_builtins_and_tensors(in source, in a, telemetry) {
         return ModuleBuiltins::NotInjected;
     }
-    let derivation = derivable(in a);
+    let derivation = if builtin {
+        derivable(in a)
+    } else {
+        no_derivation()
+    };
+    let drawable = if property {
+        arbitrary_derivable(in a)
+    } else {
+        no_arbitraries()
+    };
     if !derivation.errors.starts.is_empty() {
         return ModuleBuiltins::Rejected(derivation.errors);
     }
-    if derivation.unsupported || !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
+    if !drawable.errors.starts.is_empty() {
+        return ModuleBuiltins::Rejected(drawable.errors);
+    }
+    if derivation.unsupported
+        || !a.m_uses.is_empty()
+        || ((builtin || !drawable.adts.is_empty()) && a.type_aliases.len() != 0)
+    {
         return ModuleBuiltins::NotInjected;
     }
     let mut spans = ChunkSeq::new[u32]();
-    let mut tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
+    let mut tail = if property {
+        property_items(in a, in drawable.adts.as_slice())
+    } else {
+        String::new()
+    };
+    if builtin {
+        let rest = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
+        tail.push_str(in rest.as_str());
+    }
     if telemetry {
         tail.push_str(in telemetrable_prelude());
     }
-    injected_module(in source, in tail.as_str(), sink spans)
+    injected_module(in source, in tail.as_str(), sink spans, property)
 }
 
 // The items of `a` but for its requests for a builtin conformance: the
 // derived conformances answer them.
-pub fn request_free_items(in a: Ast) -> ChunkSeq[u32] {
+pub fn request_free_items(in a: Ast, property: bool) -> ChunkSeq[u32] {
     let mut items = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
         let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
-        if it.kind == I_CONFORMANCE && is_request(in a, conf_at(in a, it.node)) {
-            continue;
+        if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            if is_request(in a, c) || (property && is_arbitrary_request(in a, c)) {
+                continue;
+            }
         }
         items.push(id);
     }
@@ -1307,7 +1897,12 @@ fn telemetrable_of(in source: Str) -> Builtins {
     text.push_str(in source);
     text.push_str(in "\n");
     text.push_str(in telemetrable_prelude());
-    Builtins::Injected(Injection { text, spans: ChunkSeq::new[u32](), user_len: source.len() })
+    Builtins::Injected(Injection {
+        text,
+        property: false,
+        spans: ChunkSeq::new[u32](),
+        user_len: source.len(),
+    })
 }
 
 // `telemetrable_of` for the merged module `a` of a package whose joined
@@ -1322,7 +1917,7 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if !names_telemetrable(in a) || declares_telemetrable_trait(in a) {
         return ModuleBuiltins::NotInjected;
     }
-    injected_module(in source, in telemetrable_prelude(), sink ChunkSeq::new[u32]())
+    injected_module(in source, in telemetrable_prelude(), sink ChunkSeq::new[u32](), false)
 }
 
 // ---------------------------------------------------------------- lowering
@@ -1335,15 +1930,22 @@ const NO_ITEM: u64 = 18446744073709551615;
 // (`builtin_traits::prelude` strips them) and each derived conformance written
 // at the span of the request it answers. The second answer is the index of the
 // first builtin item among the module's items.
-pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u64) {
+pub fn lowered_injection(
+    sink lowered: Ast,
+    in spans: ChunkSeq[u32],
+    property: bool,
+) -> (Ast, u64) {
     let mut a = lowered;
     let mut items = ChunkSeq::new[u32]();
     let mut builtin_from = NO_ITEM;
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
         let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
-        if it.kind == I_CONFORMANCE && is_request(in a, conf_at(in a, it.node)) {
-            continue;
+        if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            if is_request(in a, c) || (property && is_arbitrary_request(in a, c)) {
+                continue;
+            }
         }
         if it.kind == I_ADT
             && builtin_from == NO_ITEM

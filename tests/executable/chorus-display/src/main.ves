@@ -1,8 +1,8 @@
 // Replays the golden of the @vesper/chorus front end: each recorded source
 // is parsed, projected, checked for duality and explored again, and the text
 // of the answers must be the recorded one. The hand-written cases cover
-// endpoints that no projection produces, sources too large to record and the
-// projection examples of the Lean models.
+// endpoints that no projection produces, sources too large to record, a choice
+// of many arms and the projection examples of the Lean models.
 // The exit status is the number of the first failed check, 0 when all pass.
 use @vesper/chorus::{C};
 use @vesper-test/golden::{arg, call, call_count, decode_bytes, index, matches, push_bytes};
@@ -51,6 +51,10 @@ const CHOICES: u64 = 40;
 const OPEN_BLOCKS: u64 = 2000;
 const MESSAGES_WITHIN: u64 = 250;
 const MESSAGES_PAST: u64 = 260;
+// The arms of the wide choice, which a sort slower than `n log n` cannot
+// finish in the replay's time, and the digits of its labels.
+const WIDE_ARMS: u64 = 20000;
+const LABEL_DIGITS: u64 = 5;
 
 // Choreographies the Lean duality models state, as source.
 const HEARTBEAT_LOOP: Str = "roles Leader, Follower;\nrec Loop { Leader -> Follower {\n    AppendEntries() { Follower -> Leader: Accept(); continue Loop; }\n    Stop() { }\n} }";
@@ -65,6 +69,7 @@ const BAD_ENDPOINTS: u64 = 2;
 const BAD_LIMITS: u64 = 3;
 const BAD_SIZES: u64 = 4;
 const BAD_MODELS: u64 = 5;
+const BAD_WIDE: u64 = 6;
 
 fn add_text(inout o: ChunkSeq[u8], in s: Str) {
     o.extend(in s.as_bytes());
@@ -77,17 +82,20 @@ fn add_number(inout o: ChunkSeq[u8], x: u64) {
     o.push(wrapping_u8(Ascii::Zero +% (x % DECIMAL)));
 }
 
-fn is_text(in got: ChunkSeq[u8], in want: Str) -> bool {
-    let bytes = want.as_bytes();
-    if got.len() != bytes.len() {
+fn same_bytes(in got: Slice[u8], in want: Slice[u8]) -> bool {
+    if got.len() != want.len() {
         return false;
     }
-    for i in 0..bytes.len() {
-        if got.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+    for i in 0..want.len() {
+        if got.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
             return false;
         }
     }
     true
+}
+
+fn is_text(in got: ChunkSeq[u8], in want: Str) -> bool {
+    same_bytes(in got.as_slice(), in want.as_bytes())
 }
 
 fn explore_line(inout c: C, inout o: ChunkSeq[u8]) {
@@ -317,6 +325,53 @@ fn sizes() -> bool {
     oversize && too_large && too_deep && too_long && within_ok
 }
 
+// Appends the label of arm `i`, `L` and its number in `LABEL_DIGITS` digits.
+fn add_label(inout o: ChunkSeq[u8], i: u64) {
+    add_text(inout o, "L");
+    let mut bound: u64 = 1;
+    for _ in 1..LABEL_DIGITS {
+        bound = bound *% DECIMAL;
+        if i < bound {
+            add_text(inout o, "0");
+        }
+    }
+    add_number(inout o, i);
+}
+
+// Whether role `r` of `c` projects to `head` and the arms in label order.
+fn sorted_choice(inout c: C, r: u64, in head: Str) -> bool {
+    let l = role_projection(inout c, r);
+    if unprojected(in c) {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    render_local(in c, l, inout got);
+    let mut want = ChunkSeq::new[u8]();
+    add_text(inout want, head);
+    for i in 0..WIDE_ARMS {
+        add_text(inout want, if i == 0 { " { " } else { ", " });
+        add_label(inout want, i);
+        add_text(inout want, "(): end");
+    }
+    add_text(inout want, " }");
+    same_bytes(in got.as_slice(), in want.as_slice())
+}
+
+// A choice whose labels arrive in descending order projects sorted.
+fn wide() -> bool {
+    let mut source = ChunkSeq::new[u8]();
+    add_text(inout source, "roles A, B; A -> B {\n");
+    for i in 0..WIDE_ARMS {
+        add_label(inout source, WIDE_ARMS -% 1 -% i);
+        add_text(inout source, "() { }\n");
+    }
+    add_text(inout source, "}");
+    let mut c = parsed_bytes(in source.as_slice());
+    !rejected(in c)
+        && sorted_choice(inout c, 0, in "select B")
+        && sorted_choice(inout c, 1, in "offer A")
+}
+
 // Whether the first two roles of `source` project to dual local types.
 fn first_two_dual(in source: Str) -> bool {
     let mut c = parsed(in source);
@@ -428,6 +483,8 @@ pub fn main() -> u64 {
         BAD_SIZES
     } else if !models() {
         BAD_MODELS
+    } else if !wide() {
+        BAD_WIDE
     } else {
         0
     }

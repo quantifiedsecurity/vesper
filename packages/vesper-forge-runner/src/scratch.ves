@@ -1,0 +1,128 @@
+// The runner's scratch area: fresh run directories, their removal, and the
+// layout rule that keeps the store, the scratch area and inputs apart.
+use @vesper-std/fs::{
+    IoError,
+    already_exists,
+    create_dir,
+    error_text,
+    kind_dir,
+    remove_dir_all,
+    set_permissions,
+};
+use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, walk_path};
+use self::bytes::{byte_at, copy_bytes, push_decimal, starts_with, text};
+use self::error::{ErrorKind, RunnerError, failure_with};
+
+// Owner read, write and search, which cleanup gives every directory.
+const OWNER_RWX: u32 = 448;
+const SEPARATOR: u8 = 47;
+
+// Whether `path` is `area` or inside it, comparing whole components.
+pub fn within(in path: Slice[u8], in area: Slice[u8]) -> bool {
+    if !starts_with(in path, in area) {
+        return false;
+    }
+    if path.len() == area.len() {
+        return true;
+    }
+    byte_at(in path, area.len()) == SEPARATOR
+        || (area.len() > 0 && byte_at(in area, area.len() -% 1) == SEPARATOR)
+}
+
+pub fn child(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = copy_bytes(in dir);
+    r#out.push(SEPARATOR);
+    r#out.extend(in name);
+    r#out
+}
+
+pub fn io_failure(in operation: Str, in path: Slice[u8], e: IoError) -> RunnerError
+    eff [Ffi[StdFs]] {
+    let mut message = text(in operation);
+    message.extend(in " ".as_bytes());
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    let detail = error_text(e);
+    message.extend(in detail.as_slice());
+    failure_with(ErrorKind::ErrIo, in message.as_slice())
+}
+
+fn not_text(in path: Slice[u8]) -> RunnerError {
+    let mut message = text(in "path is not UTF-8: ");
+    message.extend(in path);
+    failure_with(ErrorKind::ErrIo, in message.as_slice())
+}
+
+// Creates `path`, which must not exist; false when it does.
+pub fn create_fresh(in path: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[RunnerError]] {
+    match String::from_utf8(in path) {
+        Option::Some(s) => {
+            handle Fail[IoError] in {
+                create_dir(in s.as_str());
+                true
+            } with {
+                return v => v,
+                raise(e, _k) => {
+                    if e.kind != already_exists() {
+                        Fail::raise(io_failure(in "create directory", in path, e));
+                    }
+                    false
+                },
+            }
+        },
+        Option::None => Fail::raise(not_text(in path)),
+    }
+}
+
+// A decimal appended to `name`.
+pub fn push_number(inout name: ChunkSeq[u8], value: u64) {
+    push_decimal(inout name, value);
+}
+
+fn chmod(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    match String::from_utf8(in path) {
+        Option::Some(s) => {
+            handle Fail[IoError] in {
+                set_permissions(in s.as_str(), OWNER_RWX);
+            } with {
+                return v => v,
+                raise(_, _) => (),
+            }
+        },
+        Option::None => (),
+    }
+}
+
+// Makes every directory under `root` writable, as materialized inputs may be
+// read-only.
+fn make_writable(in root: Slice[u8]) eff [Ffi[StdFs]] {
+    chmod(in root);
+    handle Fail[IoError] in {
+        let entries = walk_path(in root);
+        for i in 0..entry_count(in entries) {
+            if entry_kind(in entries, i) == kind_dir() {
+                let path = entry_join(in root, in entries, i);
+                chmod(in path.as_slice());
+            }
+        }
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Removes a run directory; a failure leaves it for the next cleanup.
+pub fn remove_run(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    make_writable(in path);
+    match String::from_utf8(in path) {
+        Option::Some(s) => {
+            handle Fail[IoError] in {
+                remove_dir_all(in s.as_str());
+            } with {
+                return v => v,
+                raise(_, _) => (),
+            }
+        },
+        Option::None => (),
+    }
+}
