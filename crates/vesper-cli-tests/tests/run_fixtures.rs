@@ -24,6 +24,7 @@ const FIXTURE_ROOT: &str = "tests/run";
 /// Every family and the number of fixtures it holds. A lost file fails the
 /// count, as `converted.json` does for tests/vesper.
 const FAMILIES: &[(&str, usize)] = &[
+    ("beacon_prelude", 2),
     ("continuation_fission", 1),
     ("out_destinations", 16),
     ("run_sites", 1),
