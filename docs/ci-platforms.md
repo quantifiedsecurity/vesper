@@ -166,6 +166,10 @@ The native jobs run only host-specific coverage, with Cargo and the linked
 Every step after the link sees the linked `vesper` as `VESPER_PORT_COMPILER`
 and runs it as `VESPER_NATIVE_BINARY` for the executable checks.
 
+A failed check does not skip the ones after it. Each step after `vesper`
+starts runs while the job is not cancelled and the link succeeded, and the job
+fails if any step fails, so one approved run reports every check.
+
 A pull request that changes only documentation, or only paths listed in
 `host_independent_paths` of `scripts/ci/platform_test_profiles.json`, skips
 the macOS and Windows jobs. Add a path to that list only when no macOS or
