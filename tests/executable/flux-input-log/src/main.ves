@@ -1,0 +1,477 @@
+// The input log gives each recorded case of appends, reads, reopens and
+// damaged files its recorded answer, and writes the recorded file bytes.
+
+use @vesper-std/fs::{IoError, append_path, exists, process_id, read_path, remove_file, write_path};
+use @vesper/flux-codec-text::{digest, next_line, put_word, same};
+use @vesper/flux-engine::{ZSet, ZSets, zset_len, zsets_count, zsets_get, zsets_new, zsets_push};
+use @vesper/flux-input-log::{
+    InputLog,
+    LogError,
+    LogLimits,
+    log_append,
+    log_close,
+    log_create,
+    log_inputs,
+    log_len,
+    log_open,
+    log_read,
+    log_recovery,
+    log_width,
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const MAX_STATUS: u64 = 255;
+const DECIMAL: u64 = 10;
+// The steps.
+const APPEND: u8 = 0;
+const READ: u8 = 1;
+const REOPEN: u8 = 2;
+const TRUNCATE: u8 = 3;
+const FLIP: u8 = 4;
+const EXTEND: u8 = 5;
+const CREATE_AGAIN: u8 = 6;
+// The answer's tags.
+const ACCEPTED: u8 = 0;
+const REFUSED: u8 = 1;
+// A replay that could not set up its file.
+const BROKEN: u64 = 254;
+
+// The bytes of a case, read in order.
+struct Reader {
+    at: u64,
+}
+
+fn byte(in case: Slice[u8], inout r: Reader) -> u8 {
+    let value = case.try_get(r.at).unwrap_or(0);
+    r.at = r.at +% 1;
+    value
+}
+
+fn word(in case: Slice[u8], inout r: Reader) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% widen_u64(byte(in case, inout r));
+    }
+    value
+}
+
+fn read_bytes(in case: Slice[u8], inout r: Reader, length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    for i in 0..length {
+        bytes.push(byte(in case, inout r));
+    }
+    bytes
+}
+
+fn read_limits(in case: Slice[u8], inout r: Reader) -> LogLimits {
+    let max_inputs = word(in case, inout r);
+    let max_columns = word(in case, inout r);
+    let max_frame_bytes = word(in case, inout r);
+    let max_rows_per_frame = word(in case, inout r);
+    let max_epochs = word(in case, inout r);
+    LogLimits { max_inputs, max_columns, max_frame_bytes, max_rows_per_frame, max_epochs }
+}
+
+fn read_set(in case: Slice[u8], inout r: Reader) -> ZSet {
+    let width = word(in case, inout r);
+    let rows = word(in case, inout r);
+    let count = rows *% (width +% 1);
+    let mut cells = ChunkSeq::with_capacity[i64](count);
+    for i in 0..count {
+        cells.push(wrapping_i64(word(in case, inout r)));
+    }
+    ZSet { width, cells }
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    put_word(inout r#out, set.width);
+    put_word(inout r#out, zset_len(in set));
+    for i in 0..set.cells.len() {
+        put_word(inout r#out, wrapping_u64(set.cells.as_slice().try_get(i).unwrap_or(0)));
+    }
+}
+
+// The code of a refusal in the recorded answers.
+fn code(error: LogError) -> u8 {
+    match error {
+        LogError::LogConfig => 1,
+        LogError::LogInputs => 2,
+        LogError::LogColumns => 3,
+        LogError::LogExists => 4,
+        LogError::LogMissing => 5,
+        LogError::LogIo => 6,
+        LogError::LogHeader => 7,
+        LogError::LogEpochs => 8,
+        LogError::LogFrameBytes => 9,
+        LogError::LogCorrupt => 10,
+        LogError::LogTruncated => 11,
+        LogError::LogPastEnd => 12,
+        LogError::LogInputCount => 13,
+        LogError::LogSchema => 14,
+        LogError::LogOverflow => 15,
+        LogError::LogRows => 16,
+        LogError::LogFrame => 17,
+        LogError::LogEpoch => 18,
+        LogError::LogNoncanonical => 19,
+    }
+}
+
+fn refusal(error: LogError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(REFUSED);
+    r#out.push(code(error));
+    r#out
+}
+
+// The whole file, or nothing when there is none.
+fn file_bytes(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if !exists(path) {
+        return ChunkSeq::new[u8]();
+    }
+    handle Fail[IoError] in {
+        read_path(in path.as_bytes())
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn put_file(inout trace: ChunkSeq[u8], in path: Str) eff [Ffi[StdFs]] {
+    let bytes = file_bytes(path);
+    put_word(inout trace, bytes.len());
+    trace.extend(in bytes.as_slice());
+}
+
+fn appended(inout log: InputLog, in deltas: ZSets) -> ChunkSeq[u8]
+    eff [Ffi[QuarryOs], Ffi[Blake3]] {
+    handle Fail[LogError] in {
+        let epoch = log_append(inout log, in deltas);
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.push(ACCEPTED);
+        put_word(inout r#out, epoch);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn read_back(in log: InputLog, epoch: u64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Ffi[Blake3]] {
+    handle Fail[LogError] in {
+        let sets = log_read(in log, epoch);
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.push(ACCEPTED);
+        for i in 0..zsets_count(in sets) {
+            let set = zsets_get(in sets, i);
+            put_set(inout r#out, in set);
+        }
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// Creating over an existing log.
+fn created_again(in path: Str, in widths: Slice[u64], limits: LogLimits) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    handle Fail[LogError] in {
+        let log = log_create(path, in widths, limits);
+        log_close(sink log);
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.push(ACCEPTED);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn kind_at(in case: Slice[u8], in r: Reader) -> u8 {
+    case.try_get(r.at).unwrap_or(0)
+}
+
+// The steps that use the open log, until one that needs it closed.
+fn session(
+    sink log: InputLog,
+    in case: Slice[u8],
+    inout r: Reader,
+    inout done: u64,
+    steps: u64,
+    in path: Str,
+    in widths: Slice[u64],
+    created: LogLimits,
+    inout trace: ChunkSeq[u8],
+) eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    let mut open = log;
+    while done < steps {
+        let kind = kind_at(in case, in r);
+        if kind != APPEND && kind != READ && kind != CREATE_AGAIN {
+            break;
+        }
+        r.at = r.at +% 1;
+        done = done +% 1;
+        if kind == APPEND {
+            let count = word(in case, inout r);
+            let mut deltas = zsets_new();
+            for i in 0..count {
+                let set = read_set(in case, inout r);
+                zsets_push(inout deltas, in set);
+            }
+            let answer = appended(inout open, in deltas);
+            trace.extend(in answer.as_slice());
+        } else if kind == READ {
+            let epoch = word(in case, inout r);
+            let answer = read_back(in open, epoch);
+            trace.extend(in answer.as_slice());
+        } else {
+            let answer = created_again(path, in widths, created);
+            trace.extend(in answer.as_slice());
+        }
+        put_file(inout trace, path);
+    }
+    log_close(sink open);
+}
+
+// Create the log, then run the steps that use it. The refusal's code, or zero.
+fn first_session(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout done: u64,
+    steps: u64,
+    in path: Str,
+    in widths: Slice[u64],
+    limits: LogLimits,
+    inout trace: ChunkSeq[u8],
+) -> u8 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    handle Fail[LogError] in {
+        let log = log_create(path, in widths, limits);
+        trace.push(ACCEPTED);
+        session(
+            sink log,
+            in case,
+            inout r,
+            inout done,
+            steps,
+            path,
+            in widths,
+            limits,
+            inout trace,
+        );
+        0
+    } with {
+        return value => value,
+        raise(error, _) => code(error),
+    }
+}
+
+// Reopen under `current`, then run the steps that use the log. The refusal's
+// code, or zero.
+fn reopened(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout done: u64,
+    steps: u64,
+    in path: Str,
+    in widths: Slice[u64],
+    created: LogLimits,
+    current: LogLimits,
+    inout trace: ChunkSeq[u8],
+) -> u8 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    handle Fail[LogError] in {
+        let log = log_open(path, current);
+        trace.push(ACCEPTED);
+        let recovery = log_recovery(in log);
+        put_word(inout trace, recovery.epochs);
+        put_word(inout trace, recovery.truncated_bytes);
+        put_word(inout trace, log_inputs(in log));
+        for i in 0..log_inputs(in log) {
+            put_word(inout trace, log_width(in log, i));
+        }
+        put_file(inout trace, path);
+        session(
+            sink log,
+            in case,
+            inout r,
+            inout done,
+            steps,
+            path,
+            in widths,
+            created,
+            inout trace,
+        );
+        0
+    } with {
+        return value => value,
+        raise(error, _) => code(error),
+    }
+}
+
+// Damage the file as a step says.
+fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if kind == TRUNCATE {
+        let keep = word(in case, inout r);
+        let bytes = file_bytes(path);
+        let end = if keep < bytes.len() {
+            keep
+        } else {
+            bytes.len()
+        };
+        write_path(in path.as_bytes(), in bytes.as_slice()[0..end]);
+    } else if kind == FLIP {
+        let at = word(in case, inout r);
+        let bit = word(in case, inout r);
+        let mut bytes = file_bytes(path);
+        let value = bytes.as_slice().try_get(at).unwrap_or(0);
+        bytes.try_set(at, value ^ wrapping_u8(wrapping_shl_u64(1, bit)));
+        write_path(in path.as_bytes(), in bytes.as_slice());
+    } else if kind == EXTEND {
+        let length = word(in case, inout r);
+        let extra = read_bytes(in case, inout r, length);
+        append_path(in path.as_bytes(), in extra.as_slice());
+    } else {
+        remove_file(path);
+    }
+}
+
+fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        damage(kind, in case, inout r, path);
+        0
+    } with {
+        return value => value,
+        raise(_, _) => BROKEN,
+    }
+}
+
+// Everything that happens to one case.
+fn trace_of(in case: Slice[u8], in path: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    let mut r = Reader { at: 0 };
+    let limits = read_limits(in case, inout r);
+    let inputs = word(in case, inout r);
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..inputs {
+        widths.push(word(in case, inout r));
+    }
+    let steps = word(in case, inout r);
+    let mut trace = ChunkSeq::new[u8]();
+    let mut done: u64 = 0;
+    let first = first_session(
+        in case,
+        inout r,
+        inout done,
+        steps,
+        path,
+        in widths.as_slice(),
+        limits,
+        inout trace,
+    );
+    if first != 0 {
+        trace.push(REFUSED);
+        trace.push(first);
+    }
+    while done < steps {
+        let kind = byte(in case, inout r);
+        done = done +% 1;
+        if kind == REOPEN {
+            let current = read_limits(in case, inout r);
+            let refused = reopened(
+                in case,
+                inout r,
+                inout done,
+                steps,
+                path,
+                in widths.as_slice(),
+                limits,
+                current,
+                inout trace,
+            );
+            if refused != 0 {
+                trace.push(REFUSED);
+                trace.push(refused);
+                put_file(inout trace, path);
+            }
+        } else if kind == CREATE_AGAIN {
+            let answer = created_again(path, in widths.as_slice(), limits);
+            trace.extend(in answer.as_slice());
+            put_file(inout trace, path);
+        } else if damaged(kind, in case, inout r, path) != 0 {
+            break;
+        } else {
+            trace.push(ACCEPTED);
+            put_file(inout trace, path);
+        }
+    }
+    trace
+}
+
+fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    loop {
+        digits.push(b'0' +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        bytes.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+fn remove_old(in path: Str) eff [Ffi[StdFs]] {
+    if exists(path) {
+        handle Fail[IoError] in {
+            remove_file(path)
+        } with {
+            return value => value,
+            raise(_, _) => {},
+        }
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay(in path: Str) -> u64 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    let text = include_str("data/log.golden").as_bytes();
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        remove_old(path);
+        let trace = trace_of(in case.as_slice(), path);
+        let got = digest(in trace.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    remove_old(path);
+    0
+}
+
+// The exit status of the first mismatch: its case number, capped so that it
+// never wraps to a passing zero. The log lives in a file of this process.
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "/tmp/flux-input-log-replay-".as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    let failed = match String::from_utf8(in name.as_slice()) {
+        Option::Some(path) => replay(path.as_str()),
+        Option::None => BROKEN,
+    };
+    if failed > MAX_STATUS {
+        MAX_STATUS
+    } else {
+        failed
+    }
+}

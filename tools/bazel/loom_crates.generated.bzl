@@ -86,6 +86,16 @@ LOOM_CRATES = {
             directory = "vesper/ingestion-kernel",
         ),
         struct(
+            name = "input-log_package",
+            directory = "vesper/input-log",
+            deps = [
+                "//crates/vesper-flux:engine_package",
+                "//crates/vesper-flux:port_package",
+                "//packages/vesper-quarry-os:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "pulse_package",
             directory = "vesper/pulse",
             deps = ["//crates/vesper-pulse/vesper:package"],

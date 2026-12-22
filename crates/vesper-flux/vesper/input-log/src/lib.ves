@@ -1,0 +1,614 @@
+// @vesper/flux-input-log: a durable, replayable input log, one frame per epoch
+// in one append-only file.
+//
+// The file is a header (`VFLUXIL1`, version, flags, input count, every input
+// width, then a BLAKE3 checksum of those bytes), then frames. A frame is the
+// payload length (u32 LE), the payload (the epoch number, then per input its
+// row count and canonical rows: i64 LE cells and an i64 LE weight) and a
+// BLAKE3 checksum over the length and payload. The epoch number is the frame's
+// position, so it is the source offset that a sink commits with its outputs.
+//
+// `log_append` writes one frame and syncs the file before returning, so an
+// acknowledged epoch survives a crash. `log_open` scans every frame: an
+// incomplete or checksum-failing last frame is a torn append and is cut off
+// durably; a bad frame followed by more bytes is corruption and an error.
+// Reads check the checksum again and decode within the log's limits. A log
+// has one writer: two processes appending to the same path is not detected.
+
+use @vesper-std/fs::{IoError, already_exists, create_new, exists};
+use @vesper/flux::{LogErr, log_decode, log_frame, log_frame_ok, log_header};
+use @vesper/flux-engine::{ZSet, ZSets, zset_len, zsets_count, zsets_get, zsets_new, zsets_push};
+use @vesper/quarry-os::{
+    os_close,
+    os_is_separator,
+    os_length,
+    os_open_directory,
+    os_open_file,
+    os_read,
+    os_seek,
+    os_separator,
+    os_set_len,
+    os_sync,
+    os_syncs_directories,
+    os_write,
+};
+
+// The header's fixed part (magic, version, flags and input count), and where
+// its count starts.
+const FIXED_BYTES: u64 = 16;
+const COUNT_AT: u64 = 12;
+// Bytes of one width in the header, of a frame's length field, of a digest,
+// of a frame's epoch and of one input's row count.
+const WIDTH_BYTES: u64 = 4;
+const LEN_BYTES: u64 = 4;
+const SUM: u64 = 32;
+const EPOCH_BYTES: u64 = 8;
+const COUNT_BYTES: u64 = 4;
+const CELL_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+// Hard caps of `LogLimits`.
+const MAX_INPUTS: u64 = 1024;
+const MAX_COLUMNS: u64 = 1024;
+const MIN_FRAME_BYTES: u64 = 16;
+const MAX_FRAME_BYTES: u64 = 67108864;
+const MAX_EPOCHS: u64 = 4294967296;
+// Bytes asked of one read call.
+const READ_BYTES: u64 = 65536;
+
+// Bounds of one log.
+pub copy struct LogLimits {
+    pub max_inputs: u64,
+    pub max_columns: u64,
+    pub max_frame_bytes: u64,
+    pub max_rows_per_frame: u64,
+    pub max_epochs: u64,
+}
+
+pub fn default_log_limits() -> LogLimits {
+    LogLimits {
+        max_inputs: 64,
+        max_columns: 32,
+        max_frame_bytes: 1048576,
+        max_rows_per_frame: 16384,
+        max_epochs: 1048576,
+    }
+}
+
+pub copy enum LogError {
+    LogConfig,
+    LogInputs,
+    LogColumns,
+    LogExists,
+    LogMissing,
+    LogIo,
+    LogHeader,
+    LogEpochs,
+    LogFrameBytes,
+    LogCorrupt,
+    LogTruncated,
+    LogPastEnd,
+    LogInputCount,
+    LogSchema,
+    LogOverflow,
+    LogRows,
+    LogFrame,
+    LogEpoch,
+    LogNoncanonical,
+}
+
+// What `log_open` found: the durable epochs, and the bytes of a torn final
+// append that it cut off.
+pub copy struct LogRecovery {
+    pub epochs: u64,
+    pub truncated_bytes: u64,
+}
+
+// An open log. Close it with `log_close`.
+pub struct InputLog {
+    file: i64,
+    widths: ChunkSeq[u64],
+    limits: LogLimits,
+    // Every frame's offset and payload length.
+    offsets: ChunkSeq[u64],
+    lengths: ChunkSeq[u64],
+    end: u64,
+    truncated: u64,
+}
+
+fn item(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn check_limits(limits: LogLimits) eff [Fail[LogError]] {
+    if limits.max_inputs == 0
+        || limits.max_inputs > MAX_INPUTS
+        || limits.max_columns > MAX_COLUMNS
+        || limits.max_frame_bytes < MIN_FRAME_BYTES
+        || limits.max_frame_bytes > MAX_FRAME_BYTES
+        || limits.max_epochs > MAX_EPOCHS
+    {
+        Fail::raise(LogError::LogConfig);
+    }
+}
+
+fn frame_error(error: LogErr) -> LogError {
+    match error {
+        LogErr::Overflow => LogError::LogOverflow,
+        LogErr::Schema => LogError::LogSchema,
+        LogErr::Rows => LogError::LogRows,
+        LogErr::FrameBytes => LogError::LogFrameBytes,
+        LogErr::Frame => LogError::LogFrame,
+        LogErr::Epoch => LogError::LogEpoch,
+        LogErr::Noncanonical => LogError::LogNoncanonical,
+    }
+}
+
+// Fill `buf` from the file position. Whether the file held that many bytes.
+fn fill(file: i64, inout buf: ChunkSeq[u8]) -> bool eff [Ffi[QuarryOs]] {
+    let count = buf.len();
+    let mut got: u64 = 0;
+    while got < count {
+        let n = match os_read(file, inout buf[got..count]) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 0,
+        };
+        if n == 0 {
+            return false;
+        }
+        got = got +% n;
+    }
+    true
+}
+
+// Read `count` bytes at `at`.
+fn read_at(file: i64, at: u64, count: u64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[LogError]] {
+    match os_seek(file, at) {
+        Result::Ok(_) => {},
+        Result::Err(_) => Fail::raise(LogError::LogIo),
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    bytes.resize(count, 0);
+    if !fill(file, inout bytes) {
+        Fail::raise(LogError::LogTruncated);
+    }
+    bytes
+}
+
+// Write `data` at `at`. Whether all of it was written.
+fn write_at(file: i64, at: u64, in data: Slice[u8]) -> bool eff [Ffi[QuarryOs]] {
+    match os_seek(file, at) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut done: u64 = 0;
+    while done < data.len() {
+        match os_write(file, in data[done..data.len()]) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    return false;
+                }
+                done = done +% n;
+            },
+            Result::Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn synced(file: i64) -> bool eff [Ffi[QuarryOs]] {
+    match os_sync(file) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// The directory of `path`: what is before its last separator, or `.`.
+fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end: u64 = 0;
+    let mut found = false;
+    for i in 0..path.len() {
+        if os_is_separator(path.try_get(i).unwrap_or(0)) {
+            end = i;
+            found = true;
+        }
+    }
+    let mut parent = ChunkSeq::new[u8]();
+    if !found {
+        parent.push(b'.');
+    } else if end == 0 {
+        parent.push(os_separator());
+    } else {
+        parent.extend(in path[0..end]);
+    }
+    parent
+}
+
+// Make the new file's name durable, where directories are flushed.
+fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[LogError]] {
+    if !os_syncs_directories() {
+        return;
+    }
+    let parent = parent_of(in path);
+    let directory = match os_open_directory(in parent.as_slice()) {
+        Result::Ok(handle) => handle,
+        Result::Err(_) => Fail::raise(LogError::LogIo),
+    };
+    let done = synced(directory);
+    os_close(directory);
+    if !done {
+        Fail::raise(LogError::LogIo);
+    }
+}
+
+fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[LogError]] {
+    match os_open_file(in path) {
+        Result::Ok(file) => file,
+        Result::Err(_) => Fail::raise(LogError::LogIo),
+    }
+}
+
+// Create the file holding `header`. Fails when the path exists.
+fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[LogError]] {
+    handle Fail[IoError] in {
+        create_new(path, in header)
+    } with {
+        return value => value,
+        raise(error, _) => {
+            if error.kind == already_exists() {
+                Fail::raise(LogError::LogExists);
+            }
+            Fail::raise(LogError::LogIo)
+        },
+    }
+}
+
+fn header_of(in widths: Slice[u64]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    log_header(in widths)
+}
+
+// A new, empty log for inputs of these widths. Fails when the path exists.
+pub fn log_create(in path: Str, in widths: Slice[u64], limits: LogLimits) -> InputLog
+    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    check_limits(limits);
+    if widths.len() == 0 || widths.len() > limits.max_inputs {
+        Fail::raise(LogError::LogInputs);
+    }
+    for i in 0..widths.len() {
+        if item(in widths, i) > limits.max_columns {
+            Fail::raise(LogError::LogColumns);
+        }
+    }
+    let header = header_of(in widths);
+    create_file(path, in header.as_slice());
+    let file = opened(in path.as_bytes());
+    if !synced(file) {
+        os_close(file);
+        Fail::raise(LogError::LogIo);
+    }
+    let done = handle Fail[LogError] in {
+        sync_directory(in path.as_bytes());
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !done {
+        os_close(file);
+        Fail::raise(LogError::LogIo);
+    }
+    let mut columns = ChunkSeq::new[u64]();
+    columns.extend(in widths);
+    InputLog {
+        file,
+        widths: columns,
+        limits,
+        offsets: ChunkSeq::new[u64](),
+        lengths: ChunkSeq::new[u64](),
+        end: header.len(),
+        truncated: 0,
+    }
+}
+
+fn little(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..count {
+        let byte = widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, i *% BYTE_BITS);
+    }
+    value
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The widths of the header at the start of `file`, checked against its
+// checksum.
+fn read_header(file: i64, limits: LogLimits) -> ChunkSeq[u64]
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    let fixed = handle Fail[LogError] in {
+        read_at(file, 0, FIXED_BYTES)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(LogError::LogHeader),
+    };
+    let magic = "VFLUXIL1".as_bytes();
+    let mut known = ChunkSeq::new[u8]();
+    known.extend(in magic);
+    known.push(1);
+    known.push(0);
+    known.push(0);
+    known.push(0);
+    let fixed_end = COUNT_AT;
+    if !same_bytes(in fixed.as_slice()[0..fixed_end], in known.as_slice()) {
+        Fail::raise(LogError::LogHeader);
+    }
+    let count = little(in fixed.as_slice(), COUNT_AT, COUNT_BYTES);
+    if count == 0 || count > limits.max_inputs {
+        Fail::raise(LogError::LogInputs);
+    }
+    let rest_bytes = WIDTH_BYTES *% count +% SUM;
+    let rest = handle Fail[LogError] in {
+        read_at(file, FIXED_BYTES, rest_bytes)
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(LogError::LogHeader),
+    };
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let width = little(in rest.as_slice(), i *% WIDTH_BYTES, WIDTH_BYTES);
+        if width > limits.max_columns {
+            Fail::raise(LogError::LogColumns);
+        }
+        widths.push(width);
+    }
+    let expected = header_of(in widths.as_slice());
+    let mut found = ChunkSeq::new[u8]();
+    found.extend(in fixed.as_slice());
+    found.extend(in rest.as_slice());
+    if !same_bytes(in expected.as_slice(), in found.as_slice()) {
+        Fail::raise(LogError::LogHeader);
+    }
+    widths
+}
+
+// One input's rows of a decoded frame: a row count, then cells and weights.
+fn sets_of(in words: Slice[i64], in widths: Slice[u64]) -> ZSets {
+    let mut sets = zsets_new();
+    let mut at: u64 = 0;
+    for i in 0..widths.len() {
+        let width = item(in widths, i);
+        let rows = wrapping_u64(words.try_get(at).unwrap_or(0));
+        let length = rows *% (width +% 1);
+        let from = at +% 1;
+        let mut cells = ChunkSeq::with_capacity[i64](length);
+        cells.extend(in words[from..(from +% length)]);
+        zsets_push(inout sets, in ZSet { width, cells });
+        at = from +% length;
+    }
+    sets
+}
+
+// Decode a checked payload of `epoch`.
+fn decoded(in payload: Slice[u8], epoch: u64, in widths: Slice[u64], limits: LogLimits) -> ZSets
+    eff [Fail[LogError]] {
+    let words = handle Fail[LogErr] in {
+        log_decode(in payload, epoch, in widths, limits.max_rows_per_frame)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(frame_error(error)),
+    };
+    sets_of(in words.as_slice(), in widths)
+}
+
+// Whether a frame starts at `at`: its payload length, or nothing when the
+// file ends there or in a torn append.
+fn scan_frame(
+    file: i64,
+    at: u64,
+    length: u64,
+    epoch: u64,
+    in widths: Slice[u64],
+    limits: LogLimits,
+) -> Option[u64] eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    if length -% at < LEN_BYTES {
+        return Option::None;
+    }
+    let field = read_at(file, at, LEN_BYTES);
+    let payload = little(in field.as_slice(), 0, LEN_BYTES);
+    let total = LEN_BYTES +% payload +% SUM;
+    // A length field is written whole before its payload, so a torn append
+    // keeps a true length. An oversized one is a frame written under larger
+    // limits, or corruption: neither may be cut off.
+    if payload > limits.max_frame_bytes {
+        Fail::raise(LogError::LogFrameBytes);
+    }
+    if length -% at < total {
+        return Option::None;
+    }
+    let body = read_at(file, at +% LEN_BYTES, payload +% SUM);
+    if !log_frame_ok(in body.as_slice(), payload) {
+        if length -% at == total {
+            return Option::None;
+        }
+        Fail::raise(LogError::LogCorrupt);
+    }
+    // A frame with a good checksum must also decode.
+    let _sets = decoded(in body.as_slice()[0..payload], epoch, in widths, limits);
+    Option::Some(payload)
+}
+
+// Every frame of an open file, then the torn tail cut off.
+fn scan(file: i64, limits: LogLimits) -> InputLog eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    let length = match os_length(file) {
+        Result::Ok(n) => n,
+        Result::Err(_) => Fail::raise(LogError::LogIo),
+    };
+    let widths = read_header(file, limits);
+    let mut end = FIXED_BYTES +% WIDTH_BYTES *% widths.len() +% SUM;
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut lengths = ChunkSeq::new[u64]();
+    let mut truncated: u64 = 0;
+    while end != length {
+        match scan_frame(file, end, length, offsets.len(), in widths.as_slice(), limits) {
+            Option::Some(payload) => {
+                if offsets.len() >= limits.max_epochs {
+                    Fail::raise(LogError::LogEpochs);
+                }
+                offsets.push(end);
+                lengths.push(payload);
+                end = end +% LEN_BYTES +% payload +% SUM;
+            },
+            Option::None => {
+                truncated = length -% end;
+                match os_set_len(file, end) {
+                    Result::Ok(_) => {},
+                    Result::Err(_) => Fail::raise(LogError::LogIo),
+                }
+                if !synced(file) {
+                    Fail::raise(LogError::LogIo);
+                }
+                break;
+            },
+        }
+    }
+    InputLog { file, widths, limits, offsets, lengths, end, truncated }
+}
+
+// Open an existing log, check every frame and cut off a torn final append.
+pub fn log_open(in path: Str, limits: LogLimits) -> InputLog
+    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    check_limits(limits);
+    if !exists(path) {
+        Fail::raise(LogError::LogMissing);
+    }
+    let file = opened(in path.as_bytes());
+    handle Fail[LogError] in {
+        scan(file, limits)
+    } with {
+        return value => value,
+        raise(error, _) => {
+            os_close(file);
+            Fail::raise(error)
+        },
+    }
+}
+
+pub fn log_close(sink log: InputLog) eff [Ffi[QuarryOs]] {
+    os_close(log.file);
+}
+
+pub fn log_recovery(in log: InputLog) -> LogRecovery {
+    LogRecovery { epochs: log.offsets.len(), truncated_bytes: log.truncated }
+}
+
+// Durable epochs.
+pub fn log_len(in log: InputLog) -> u64 {
+    log.offsets.len()
+}
+
+pub fn log_inputs(in log: InputLog) -> u64 {
+    log.widths.len()
+}
+
+pub fn log_width(in log: InputLog, index: u64) -> u64 {
+    item(in log.widths.as_slice(), index)
+}
+
+// The frame of one epoch of these deltas. Only what the codec reaches is
+// copied: it fails at the first input of another width, the first whose rows
+// overflow or pass the row limit, or after the first that takes the payload
+// over the byte limit.
+fn frame_of(in log: InputLog, epoch: u64, in deltas: ZSets) -> ChunkSeq[u8]
+    eff [Ffi[Blake3], Fail[LogError]] {
+    let inputs = zsets_count(in deltas);
+    let mut schema_at = inputs;
+    let mut counts = ChunkSeq::new[u64]();
+    let mut cells = ChunkSeq::new[i64]();
+    let mut rows: u64 = 0;
+    let mut bytes = EPOCH_BYTES;
+    for i in 0..inputs {
+        let set = zsets_get(in deltas, i);
+        let width = item(in log.widths.as_slice(), i);
+        if set.width != width {
+            schema_at = i;
+            break;
+        }
+        let count = zset_len(in set);
+        counts.push(count);
+        let total = rows +% count;
+        if total < rows || total > log.limits.max_rows_per_frame {
+            break;
+        }
+        rows = total;
+        cells.extend(in set.cells.as_slice());
+        bytes = bytes +% COUNT_BYTES +% set.cells.len() *% CELL_BYTES;
+        if bytes > log.limits.max_frame_bytes {
+            break;
+        }
+    }
+    let taken = counts.len();
+    for i in taken..inputs {
+        counts.push(0);
+    }
+    handle Fail[LogErr] in {
+        log_frame(
+            epoch,
+            schema_at,
+            in cells.as_slice(),
+            in counts.as_slice(),
+            in log.widths.as_slice(),
+            log.limits.max_rows_per_frame,
+            log.limits.max_frame_bytes,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(frame_error(error)),
+    }
+}
+
+// Append one epoch and sync it. Returns the new epoch's number.
+pub fn log_append(inout log: InputLog, in deltas: ZSets) -> u64
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    let epoch = log.offsets.len();
+    if epoch >= log.limits.max_epochs {
+        Fail::raise(LogError::LogEpochs);
+    }
+    if zsets_count(in deltas) != log.widths.len() {
+        Fail::raise(LogError::LogInputCount);
+    }
+    let frame = frame_of(in log, epoch, in deltas);
+    if !write_at(log.file, log.end, in frame.as_slice()) || !synced(log.file) {
+        // Leave the file as the last durable state; a reopen cuts any tail.
+        let _ = os_set_len(log.file, log.end);
+        Fail::raise(LogError::LogIo);
+    }
+    log.offsets.push(log.end);
+    log.lengths.push(frame.len() -% LEN_BYTES -% SUM);
+    log.end = log.end +% frame.len();
+    epoch
+}
+
+// Read and check one epoch's deltas.
+pub fn log_read(in log: InputLog, epoch: u64) -> ZSets
+    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    if epoch >= log.offsets.len() {
+        Fail::raise(LogError::LogPastEnd);
+    }
+    let at = item(in log.offsets.as_slice(), epoch);
+    let payload = item(in log.lengths.as_slice(), epoch);
+    let body = read_at(log.file, at +% LEN_BYTES, payload +% SUM);
+    if !log_frame_ok(in body.as_slice(), payload) {
+        Fail::raise(LogError::LogCorrupt);
+    }
+    decoded(in body.as_slice()[0..payload], epoch, in log.widths.as_slice(), log.limits)
+}
