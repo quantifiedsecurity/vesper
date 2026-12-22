@@ -1,0 +1,710 @@
+// Concolic search (manuscript §22.1): a run records the expression of each
+// branch it takes on a drawn choice (@vesper/run sym.ves). For a branch, the
+// path to it and the branch's other direction become a bit-vector circuit,
+// and a satisfying assignment of the choices is a new tape to run. The
+// circuit is @vesper/sundance's and so is the SAT search.
+
+use @vesper/cert::bitvec::{BIT_AND, BIT_OR, BIT_XOR, false_wire};
+use @vesper/run::{
+    B_ADD,
+    B_AND,
+    B_BAND,
+    B_BOR,
+    B_BSHL,
+    B_BSHR,
+    B_BXOR,
+    B_DIV,
+    B_EQ,
+    B_GE,
+    B_GT,
+    B_LAND,
+    B_LE,
+    B_LOR,
+    B_LT,
+    B_MUL,
+    B_NE,
+    B_OR,
+    B_REM,
+    B_SHL,
+    B_SHR,
+    B_SUB,
+    B_WADD,
+    B_WMUL,
+    B_WSHL,
+    B_WSHR,
+    B_WSUB,
+    B_XOR,
+    K_I16,
+    K_I32,
+    K_I64,
+    K_I8,
+    K_U16,
+    K_U32,
+    K_U8,
+    SYM_CAST,
+    SYM_CONST,
+    SYM_DRAW,
+    SYM_INV,
+    SYM_NEG,
+    SYM_NODE_WORDS,
+    SYM_NOT,
+    SYM_STEP_WORDS,
+    T_BOOL,
+};
+use @vesper/sundance::aig::{cone, encode};
+use @vesper/sundance::bitvec::{
+    Builder,
+    add_wrapping,
+    bitwise,
+    equal,
+    new as builder_new,
+    signed_less,
+    unsigned_less,
+    wrapping_product,
+    wrapping_shift,
+};
+use @vesper/sundance::cdcl::{SAT, search_circuit};
+
+// The draws a search solves for, the first ones of a tape: one bit of a set
+// each.
+const MAX_SYMBOLIC_DRAWS: u64 = 64;
+// The new tapes one run yields, and the tries at one direction of one branch.
+const MAX_CANDIDATES: u64 = 16;
+const TRIES_PER_DIRECTION: u64 = 2;
+// Larger circuits are not solved.
+const MAX_CIRCUIT_GATES: u64 = 40000;
+// The propagation steps the SAT search may take.
+const SOLVER_BUDGET: u64 = 2000000;
+
+// The widths of the machine's integer kinds; a `bool` is one bit.
+const WIDTH_BOOL: u64 = 1;
+const WIDTH_8: u64 = 8;
+const WIDTH_16: u64 = 16;
+const WIDTH_32: u64 = 32;
+const WIDTH_64: u64 = 64;
+
+// The words of a node: `op, kind, a, b, k`.
+const NODE_KIND: u64 = 1;
+const NODE_A: u64 = 2;
+const NODE_B: u64 = 3;
+const NODE_K: u64 = 4;
+// The words of a path step: `node, taken, site`.
+const STEP_TAKEN: u64 = 1;
+const STEP_SITE: u64 = 2;
+
+// The first literal of the first input.
+const FIRST_LITERAL: u64 = 2;
+// The largest choice bound.
+const MAX_WORD: u64 = 18446744073709551615;
+
+// The tapes the search found: tape `i` is `words[ends[i - 1]..ends[i]]`.
+pub struct Candidates {
+    words: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn at(in xs: Slice[u64], i: u64) -> u64 {
+    xs.try_get(i).unwrap_or(0)
+}
+
+fn node_word(in nodes: Slice[u64], node: u64, field: u64) -> u64 {
+    // Node numbers start at 1.
+    at(in nodes, ((node -% 1) *% SYM_NODE_WORDS) +% field)
+}
+
+fn kind_of(in nodes: Slice[u64], node: u64) -> u8 {
+    wrapping_u8(node_word(in nodes, node, NODE_KIND))
+}
+
+fn op_of(in nodes: Slice[u64], node: u64) -> u64 {
+    node_word(in nodes, node, 0)
+}
+
+fn compares(op: u64) -> bool {
+    op >= widen_u64(B_EQ) && op <= widen_u64(B_GE)
+}
+
+fn width_of_kind(kind: u8) -> u64 {
+    if kind == K_U8 || kind == K_I8 {
+        WIDTH_8
+    } else if kind == K_U16 || kind == K_I16 {
+        WIDTH_16
+    } else if kind == K_U32 || kind == K_I32 {
+        WIDTH_32
+    } else if kind == T_BOOL {
+        WIDTH_BOOL
+    } else {
+        WIDTH_64
+    }
+}
+
+fn signed_kind(kind: u8) -> bool {
+    kind == K_I64 || kind == K_I8 || kind == K_I16 || kind == K_I32
+}
+
+// The width of a node's own value.
+fn width_of(in nodes: Slice[u64], node: u64) -> u64 {
+    if compares(op_of(in nodes, node)) {
+        WIDTH_BOOL
+    } else {
+        width_of_kind(kind_of(in nodes, node))
+    }
+}
+
+// Per node, the set of draws its value depends on. Operands have lower
+// numbers than the nodes that use them.
+fn dependencies(in nodes: Slice[u64]) -> ChunkSeq[u64] {
+    let mut sets = ChunkSeq::new[u64]();
+    // Node 0 is no node.
+    sets.push(0);
+    let count = nodes.len() / SYM_NODE_WORDS;
+    for node in 1..(count +% 1) {
+        let op = op_of(in nodes, node);
+        let set = if op == SYM_DRAW {
+            let index = node_word(in nodes, node, NODE_K);
+            if index < MAX_SYMBOLIC_DRAWS {
+                1 << index
+            } else {
+                0
+            }
+        } else if op == SYM_CONST {
+            0
+        } else {
+            at(in sets.as_slice(), node_word(in nodes, node, NODE_A))
+                | at(in sets.as_slice(), node_word(in nodes, node, NODE_B))
+        };
+        sets.push(set);
+    }
+    sets
+}
+
+// The circuit of one query: the builder, its constant wire and the input
+// literals and widths of the solved draws.
+struct Circuit {
+    graph: Builder,
+    zero: u64,
+    // Per draw below `MAX_SYMBOLIC_DRAWS`: its first input's number and its
+    // width, 0 when it is not solved for.
+    starts: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    // Per node: where its bits start in `bits`.
+    offsets: ChunkSeq[u64],
+    bits: ChunkSeq[u64],
+}
+
+fn bit_length(value: u64) -> u64 {
+    WIDTH_64 -% widen_u64(leading_zeros_u64(value))
+}
+
+fn negated(literal: u64) -> u64 {
+    literal ^ 1
+}
+
+fn constant(zero: u64, value: u64, width: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let set = (wrapping_shr_u64(value, wrapping_u32(i)) & 1) == 1;
+        bits.push(if set { negated(zero) } else { zero });
+    }
+    bits
+}
+
+// `bits` cut or extended to `width`, by sign when `signed`.
+fn extended(in bits: Slice[u64], signed: bool, zero: u64, width: u64) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    let fill = if signed && !bits.is_empty() {
+        at(in bits, bits.len() -% 1)
+    } else {
+        zero
+    };
+    for i in 0..width {
+        result.push(if i < bits.len() { at(in bits, i) } else { fill });
+    }
+    result
+}
+
+fn one_bit(literal: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    bits.push(literal);
+    bits
+}
+
+fn inverted(in bits: Slice[u64]) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..bits.len() {
+        result.push(negated(bits.try_get(i).unwrap_or(0)));
+    }
+    result
+}
+
+fn subtract(
+    inout graph: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    zero: u64,
+) -> Option[ChunkSeq[u64]] {
+    let minus_b = inverted(in b.as_slice());
+    let sum = add_wrapping(inout graph, in a, in minus_b)?;
+    let one = constant(zero, 1, a.len());
+    add_wrapping(inout graph, in sum, in one)
+}
+
+fn all_of(inout graph: Builder, a: u64, b: u64) -> Option[u64] {
+    let left = one_bit(a);
+    let right = one_bit(b);
+    let both = bitwise(inout graph, in left, in right, BIT_AND)?;
+    both.try_get(0)
+}
+
+// `cond ? yes : no` per bit.
+fn chosen(
+    inout graph: Builder,
+    cond: u64,
+    in yes: Slice[u64],
+    in no: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..yes.len() {
+        let taken = all_of(inout graph, cond, yes.try_get(i).unwrap_or(0))?;
+        let other = all_of(inout graph, negated(cond), no.try_get(i).unwrap_or(0))?;
+        let either = all_of(inout graph, negated(taken), negated(other))?;
+        result.push(negated(either));
+    }
+    Option::Some(result)
+}
+
+// The quotient or remainder of an unsigned restoring division. A zero
+// divisor needs no case: the run fails on it.
+fn divided(
+    inout graph: Builder,
+    in a: Slice[u64],
+    in b: Slice[u64],
+    zero: u64,
+    remainder: bool,
+) -> Option[ChunkSeq[u64]] {
+    let width = a.len();
+    if width >= WIDTH_64 {
+        // The partial remainder needs one bit more than the words hold.
+        return Option::None;
+    }
+    let wide = width +% 1;
+    let divisor = extended(in b, false, zero, wide);
+    let mut rest = constant(zero, 0, wide);
+    let mut quotient = constant(zero, 0, width);
+    for step in 0..width {
+        let bit = (width -% 1) -% step;
+        let mut shifted = ChunkSeq::new[u64]();
+        shifted.push(a.try_get(bit).unwrap_or(0));
+        shifted.extend(in rest.as_slice()[0..width]);
+        let below = unsigned_less(
+            inout graph,
+            in extended(in shifted.as_slice(), false, zero, wide),
+            in extended(in divisor.as_slice(), false, zero, wide),
+        )?;
+        let reduced = subtract(inout graph, in shifted, in divisor, zero)?;
+        rest = chosen(inout graph, below, in shifted.as_slice(), in reduced.as_slice())?;
+        let _ = quotient.try_set(bit, negated(below));
+    }
+    if remainder {
+        Option::Some(extended(in rest.as_slice(), false, zero, width))
+    } else {
+        Option::Some(quotient)
+    }
+}
+
+// A shift by a constant count, wrapping at the width.
+fn shifted(in value: Slice[u64], count: u64, leftward: bool, fill: u64) -> ChunkSeq[u64] {
+    let width = value.len();
+    let by = if width == 0 { 0 } else { count % width };
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let bit = if leftward {
+            if i >= by { at(in value, i -% by) } else { fill }
+        } else if (i +% by) < width {
+            at(in value, i +% by)
+        } else {
+            fill
+        };
+        result.push(bit);
+    }
+    result
+}
+
+// The bits of a solved draw over its inputs: a true input keeps the run's bit,
+// so a choice the constraints leave free stays as it was (the search sets an
+// unconstrained input true).
+fn drawn_bits(start: u64, width: u64, value: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..width {
+        let input = (start +% i) *% FIRST_LITERAL;
+        let set = (wrapping_shr_u64(value, wrapping_u32(i)) & 1) == 1;
+        bits.push(if set { input } else { negated(input) });
+    }
+    bits
+}
+
+fn node_bits(in circuit: Circuit, in nodes: Slice[u64], node: u64) -> ChunkSeq[u64] {
+    let start = circuit.offsets.try_get(node).unwrap_or(0);
+    let width = width_of(in nodes, node);
+    let mut bits = ChunkSeq::new[u64]();
+    bits.extend(in circuit.bits.as_slice()[start..(start +% width)]);
+    bits
+}
+
+// An operand of a node computing in `kind`.
+fn operand_bits(in circuit: Circuit, in nodes: Slice[u64], node: u64, kind: u8) -> ChunkSeq[u64] {
+    let own = node_bits(in circuit, in nodes, node);
+    let signed = signed_kind(kind_of(in nodes, node)) && !compares(op_of(in nodes, node));
+    extended(in own.as_slice(), signed, circuit.zero, width_of_kind(kind))
+}
+
+fn is_shift(op: u8) -> bool {
+    op == B_SHL || op == B_SHR || op == B_WSHL || op == B_WSHR || op == B_BSHL || op == B_BSHR
+}
+
+// The bits of a binary node, or None when the circuit does not model it.
+fn binary_bits(inout circuit: Circuit, in nodes: Slice[u64], node: u64) -> Option[ChunkSeq[u64]] {
+    let op = wrapping_u8(op_of(in nodes, node));
+    let kind = kind_of(in nodes, node);
+    let zero = circuit.zero;
+    let left = node_word(in nodes, node, NODE_A);
+    let right = node_word(in nodes, node, NODE_B);
+    let a = operand_bits(in circuit, in nodes, left, kind);
+    let b = operand_bits(in circuit, in nodes, right, kind);
+    if op == B_ADD || op == B_WADD {
+        return add_wrapping(inout circuit.graph, in a, in b);
+    }
+    if op == B_SUB || op == B_WSUB {
+        return subtract(inout circuit.graph, in a, in b, zero);
+    }
+    if op == B_MUL || op == B_WMUL {
+        // A constant as the second operand keeps the circuit to its set bits.
+        let product = if op_of(in nodes, left) == SYM_CONST {
+            wrapping_product(inout circuit.graph, in b, in a)?
+        } else {
+            wrapping_product(inout circuit.graph, in a, in b)?
+        };
+        let mut bits = ChunkSeq::new[u64]();
+        bits.extend(in product.bits.as_slice());
+        return Option::Some(bits);
+    }
+    if op == B_DIV || op == B_REM {
+        return divided(inout circuit.graph, in a.as_slice(), in b.as_slice(), zero, op == B_REM);
+    }
+    if is_shift(op) {
+        let leftward = op == B_SHL || op == B_WSHL || op == B_BSHL;
+        let arithmetic = !leftward && signed_kind(kind);
+        if op_of(in nodes, right) == SYM_CONST {
+            let fill = if arithmetic {
+                a.try_get(a.len() -% 1).unwrap_or(zero)
+            } else {
+                zero
+            };
+            let count = node_word(in nodes, right, NODE_K);
+            return Option::Some(shifted(in a.as_slice(), count, leftward, fill));
+        }
+        if arithmetic {
+            return Option::None;
+        }
+        return wrapping_shift(inout circuit.graph, in a, in b, leftward);
+    }
+    if op == B_AND || op == B_BAND || op == B_LAND {
+        return bitwise(inout circuit.graph, in a, in b, BIT_AND);
+    }
+    if op == B_OR || op == B_BOR || op == B_LOR {
+        return bitwise(inout circuit.graph, in a, in b, BIT_OR);
+    }
+    if op == B_XOR || op == B_BXOR {
+        return bitwise(inout circuit.graph, in a, in b, BIT_XOR);
+    }
+    if op == B_EQ || op == B_NE {
+        let same = equal(inout circuit.graph, in a, in b)?;
+        return Option::Some(one_bit(if op == B_EQ { same } else { negated(same) }));
+    }
+    // The orderings, as `x < y` or its negation.
+    let swapped = op == B_GT || op == B_LE;
+    let below = if signed_kind(kind) {
+        if swapped {
+            signed_less(inout circuit.graph, in b, in a)?
+        } else {
+            signed_less(inout circuit.graph, in a, in b)?
+        }
+    } else if swapped {
+        unsigned_less(inout circuit.graph, in b, in a)?
+    } else {
+        unsigned_less(inout circuit.graph, in a, in b)?
+    };
+    let holds = if op == B_LT || op == B_GT {
+        below
+    } else {
+        negated(below)
+    };
+    Option::Some(one_bit(holds))
+}
+
+// Builds the bits of `node`, whose operands are built.
+fn build_node(
+    inout circuit: Circuit,
+    in nodes: Slice[u64],
+    node: u64,
+    in values: Slice[u64],
+) -> bool {
+    let op = op_of(in nodes, node);
+    let kind = kind_of(in nodes, node);
+    let width = width_of(in nodes, node);
+    let zero = circuit.zero;
+    let bits = if op == SYM_DRAW {
+        let index = node_word(in nodes, node, NODE_K);
+        let solved = circuit.widths.try_get(index).unwrap_or(0);
+        if solved == 0 {
+            constant(zero, at(in values, index), width)
+        } else {
+            let start = circuit.starts.try_get(index).unwrap_or(0);
+            let drawn = drawn_bits(start, solved, at(in values, index));
+            extended(in drawn.as_slice(), false, zero, width)
+        }
+    } else if op == SYM_CONST {
+        constant(zero, node_word(in nodes, node, NODE_K), width)
+    } else {
+        let a = node_word(in nodes, node, NODE_A);
+        if op == SYM_CAST {
+            let own = node_bits(in circuit, in nodes, a);
+            let signed = signed_kind(kind_of(in nodes, a)) && !compares(op_of(in nodes, a));
+            extended(in own.as_slice(), signed, zero, width)
+        } else if op == SYM_NOT || op == SYM_INV {
+            let own = node_bits(in circuit, in nodes, a);
+            inverted(in own.as_slice())
+        } else if op == SYM_NEG {
+            let own = node_bits(in circuit, in nodes, a);
+            let nothing = constant(zero, 0, own.len());
+            match subtract(inout circuit.graph, in nothing, in own, zero) {
+                Option::Some(result) => result,
+                Option::None => return false,
+            }
+        } else {
+            match binary_bits(inout circuit, in nodes, node) {
+                Option::Some(result) => result,
+                Option::None => return false,
+            }
+        }
+    };
+    if bits.len() != width {
+        return false;
+    }
+    let _ = circuit.offsets.try_set(node, circuit.bits.len());
+    circuit.bits.extend(in bits.as_slice());
+    true
+}
+
+// The nodes the constraints `steps` use, as a flag per node.
+fn needed_nodes(in nodes: Slice[u64], in path: Slice[u64], in steps: Slice[u64]) -> ChunkSeq[bool] {
+    let count = nodes.len() / SYM_NODE_WORDS;
+    let mut needed = ChunkSeq::new[bool]();
+    needed.resize(count +% 1, false);
+    for i in 0..steps.len() {
+        let node = at(in path, at(in steps, i) *% SYM_STEP_WORDS);
+        let _ = needed.try_set(node, true);
+    }
+    let mut node = count;
+    while node != 0 {
+        if needed.try_get(node).unwrap_or(false) {
+            let op = op_of(in nodes, node);
+            if op != SYM_DRAW && op != SYM_CONST {
+                let _ = needed.try_set(node_word(in nodes, node, NODE_A), true);
+                let _ = needed.try_set(node_word(in nodes, node, NODE_B), true);
+            }
+        }
+        node = node -% 1;
+    }
+    needed
+}
+
+// The choices satisfying `steps` (step indices of `path`, the last one taken
+// the other way), over the draws in `solved`; None when there are none or the
+// circuit does not model them.
+fn solve(
+    in nodes: Slice[u64],
+    in path: Slice[u64],
+    in steps: Slice[u64],
+    solved: u64,
+    in values: Slice[u64],
+    in bounds: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    let mut starts = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    let mut inputs: u64 = 0;
+    for index in 0..MAX_SYMBOLIC_DRAWS {
+        let wanted = (wrapping_shr_u64(solved, wrapping_u32(index)) & 1) == 1;
+        let length = bit_length(at(in bounds, index));
+        let width = if !wanted || length == 0 { 0 } else { length };
+        starts.push(inputs +% 1);
+        widths.push(width);
+        inputs = inputs +% width;
+    }
+    if inputs == 0 {
+        return Option::None;
+    }
+    let mut graph = builder_new(inputs)?;
+    // `x & !x`, the constant false wire, has to be the first gate.
+    let x = one_bit(FIRST_LITERAL);
+    let not_x = one_bit(negated(FIRST_LITERAL));
+    let _ = bitwise(inout graph, in x, in not_x, BIT_AND)?;
+    let zero = false_wire(graph.inputs, in graph.left, in graph.right)?;
+    let count = nodes.len() / SYM_NODE_WORDS;
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.resize(count +% 1, 0);
+    let mut circuit = Circuit { graph, zero, starts, widths, offsets, bits: ChunkSeq::new[u64]() };
+    let needed = needed_nodes(in nodes, in path, in steps);
+    for node in 1..(count +% 1) {
+        if !needed.try_get(node).unwrap_or(false) {
+            continue;
+        }
+        if !build_node(inout circuit, in nodes, node, in values)
+            || circuit.graph.left.len() > MAX_CIRCUIT_GATES
+        {
+            return Option::None;
+        }
+    }
+    let mut goal = negated(zero);
+    let last = steps.len() -% 1;
+    for i in 0..steps.len() {
+        let step = at(in steps, i) *% SYM_STEP_WORDS;
+        let bits = node_bits(in circuit, in nodes, at(in path, step));
+        let holds = bits.try_get(0)?;
+        let taken = at(in path, step +% STEP_TAKEN) == 1;
+        let wanted = if i == last { !taken } else { taken };
+        let literal = if wanted { holds } else { negated(holds) };
+        goal = all_of(inout circuit.graph, goal, literal)?;
+    }
+    // Each solved draw stays within its bound.
+    for index in 0..MAX_SYMBOLIC_DRAWS {
+        let width = circuit.widths.try_get(index).unwrap_or(0);
+        let bound = at(in bounds, index);
+        if width == 0
+            || (width < WIDTH_64 && bound == (wrapping_shl_u64(1, wrapping_u32(width)) -% 1))
+            || bound == MAX_WORD
+        {
+            continue;
+        }
+        let start = circuit.starts.try_get(index).unwrap_or(0);
+        let drawn = drawn_bits(start, width, at(in values, index));
+        let limit = constant(zero, bound, width);
+        let above = unsigned_less(inout circuit.graph, in limit, in drawn)?;
+        goal = all_of(inout circuit.graph, goal, negated(above))?;
+    }
+    let sliced = cone(inputs, in circuit.graph.left, in circuit.graph.right, goal)?;
+    // `encode` asserts the negation of the literal it is given.
+    let cnf = encode(inputs, in sliced.left, in sliced.right, negated(sliced.root))?;
+    let answer = search_circuit(in cnf.literals, in cnf.offsets, cnf.variables, SOLVER_BUDGET);
+    if answer.status != SAT {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    result.extend(in values);
+    for index in 0..MAX_SYMBOLIC_DRAWS {
+        let width = circuit.widths.try_get(index).unwrap_or(0);
+        if width == 0 {
+            continue;
+        }
+        let start = circuit.starts.try_get(index).unwrap_or(0);
+        let mut value: u64 = 0;
+        for i in 0..width {
+            // Variable numbers start at 1; input `n` is variable `n`. A true
+            // input keeps the run's bit (`drawn_bits`).
+            let kept = answer.model.try_get((start +% i) -% 1).unwrap_or(1) == 1;
+            let old = (wrapping_shr_u64(at(in values, index), wrapping_u32(i)) & 1) == 1;
+            let bit: u64 = if old == kept { 1 } else { 0 };
+            value = value | wrapping_shl_u64(bit, wrapping_u32(i));
+        }
+        let _ = result.try_set(index, value);
+    }
+    Option::Some(result)
+}
+
+// The draws the constraints of step `target` involve, and the earlier steps
+// that share them, ending with `target`.
+fn slice_path(
+    in path: Slice[u64],
+    in sets: Slice[u64],
+    target: u64,
+    inout solved: u64,
+) -> ChunkSeq[u64] {
+    solved = at(in sets, at(in path, target *% SYM_STEP_WORDS));
+    let mut taken = ChunkSeq::new[bool]();
+    taken.resize(target, false);
+    loop {
+        let mut grew = false;
+        for i in 0..target {
+            if taken.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            let set = at(in sets, at(in path, i *% SYM_STEP_WORDS));
+            if (set & solved) != 0 {
+                let _ = taken.try_set(i, true);
+                solved = solved | set;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut steps = ChunkSeq::new[u64]();
+    for i in 0..target {
+        if taken.try_get(i).unwrap_or(false) {
+            steps.push(i);
+        }
+    }
+    steps.push(target);
+    steps
+}
+
+// New tapes for a run that recorded `nodes` and `path` while drawing `values`,
+// each within its bound of `bounds`. Later branches come first: they are the
+// deepest.
+pub fn candidates(
+    in nodes: Slice[u64],
+    in path: Slice[u64],
+    in values: Slice[u64],
+    in bounds: Slice[u64],
+) -> Candidates {
+    let mut found = Candidates { words: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
+    let sets = dependencies(in nodes);
+    let count = path.len() / SYM_STEP_WORDS;
+    let mut tried = ChunkSeq::new[u64]();
+    let mut target = count;
+    while target != 0 && found.ends.len() < MAX_CANDIDATES {
+        target = target -% 1;
+        let at_step = target *% SYM_STEP_WORDS;
+        if at(in sets.as_slice(), at(in path, at_step)) == 0 {
+            continue;
+        }
+        // One word per site and direction tried.
+        let direction = (at(in path, at_step +% STEP_SITE) << 1)
+            | at(in path, at_step +% STEP_TAKEN);
+        let mut tries: u64 = 0;
+        for i in 0..tried.len() {
+            if at(in tried.as_slice(), i) == direction {
+                tries = tries +% 1;
+            }
+        }
+        if tries >= TRIES_PER_DIRECTION {
+            continue;
+        }
+        tried.push(direction);
+        let mut solved: u64 = 0;
+        let steps = slice_path(in path, in sets.as_slice(), target, inout solved);
+        if let Option::Some(tape) = solve(
+            in nodes,
+            in path,
+            in steps.as_slice(),
+            solved,
+            in values,
+            in bounds,
+        ) {
+            found.words.extend(in tape.as_slice());
+            found.ends.push(found.words.len());
+        }
+    }
+    found
+}

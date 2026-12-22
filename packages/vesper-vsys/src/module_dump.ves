@@ -1,0 +1,586 @@
+// The text of a `SysModuleIr`, and of a refusal: one line per declaration, with
+// every constant's value and every struct's layout.
+use self::module_error::{ModuleError, refusal_code, refusal_text};
+use self::module_eval::divide;
+use self::module_ir::{
+    SYS_NONE,
+    SysErrorContract,
+    SysExprKind,
+    SysFun,
+    SysInt,
+    SysLengthUnit,
+    SysLinkKind,
+    SysModality,
+    SysMode,
+    SysModuleIr,
+    SysName,
+    SysRange,
+    SysStructKind,
+    SysTypeKind,
+    const_at,
+    enum_at,
+    expr_at,
+    field_at,
+    fun_at,
+    group_at,
+    opaque_at,
+    param_at,
+    resource_at,
+    sentinel_at,
+    signature_at,
+    struct_at,
+    type_at,
+    variant_at,
+};
+use self::module_lex::tokenize;
+use self::module_target::scalar_name;
+
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NEWLINE: u8 = 10;
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+fn put_number(inout text_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        let (higher, _digit) = divide(value, DECIMAL);
+        put_number(inout text_out, higher);
+    }
+    let (_higher, digit) = divide(value, DECIMAL);
+    text_out.push(ASCII_ZERO +% wrapping_u8(digit));
+}
+
+fn put_integer(inout text_out: ChunkSeq[u8], value: SysInt) {
+    if value.negative {
+        put(inout text_out, "-");
+    }
+    put_number(inout text_out, value.magnitude);
+}
+
+fn put_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, ty: u64) {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => put(inout text_out, scalar_name(node.scalar)),
+        SysTypeKind::YtFloat32 => put(inout text_out, "f32"),
+        SysTypeKind::YtFloat64 => put(inout text_out, "f64"),
+        SysTypeKind::YtBool => put(inout text_out, "bool"),
+        SysTypeKind::YtCBool32 => put(inout text_out, "c_bool32"),
+        SysTypeKind::YtUnit => put(inout text_out, "Unit"),
+        SysTypeKind::YtCVoid => put(inout text_out, "c_void"),
+        SysTypeKind::YtForeignWord => put(inout text_out, "ForeignWord"),
+        SysTypeKind::YtNamed
+        | SysTypeKind::YtOpaque
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags
+        | SysTypeKind::YtStruct
+        | SysTypeKind::YtResource
+        | SysTypeKind::YtMapping
+        | SysTypeKind::YtSignature
+        | SysTypeKind::YtGroup => put_name(inout text_out, in ir, node.name),
+        SysTypeKind::YtForeignPtr => put_wrapped(inout text_out, in ir, "ForeignPtr[", node.inner),
+        SysTypeKind::YtForeignMutPtr =>
+            put_wrapped(inout text_out, in ir, "ForeignMutPtr[", node.inner),
+        SysTypeKind::YtOption => put_wrapped(inout text_out, in ir, "Option[", node.inner),
+        SysTypeKind::YtValidated => put_wrapped(inout text_out, in ir, "Validated[", node.inner),
+        SysTypeKind::YtAssumeValid =>
+            put_wrapped(inout text_out, in ir, "AssumeValid[", node.inner),
+        SysTypeKind::YtRawEnum => put_wrapped(inout text_out, in ir, "RawEnum[", node.inner),
+        SysTypeKind::YtSlice => put_wrapped(inout text_out, in ir, "[", node.inner),
+        SysTypeKind::YtPointerConst => {
+            put(inout text_out, "*const ");
+            put_type(inout text_out, in ir, node.inner);
+        },
+        SysTypeKind::YtPointerMut => {
+            put(inout text_out, "*mut ");
+            put_type(inout text_out, in ir, node.inner);
+        },
+        SysTypeKind::YtPointerOut => {
+            put(inout text_out, "*out ");
+            put_type(inout text_out, in ir, node.inner);
+        },
+        SysTypeKind::YtArray => {
+            put(inout text_out, "[");
+            put_type(inout text_out, in ir, node.inner);
+            put(inout text_out, "; ");
+            put_number(inout text_out, node.length);
+            put(inout text_out, "]");
+        },
+        SysTypeKind::YtCStr => put(inout text_out, "CStr"),
+        SysTypeKind::YtCWStr => put(inout text_out, "CWStr"),
+        SysTypeKind::YtCStrArray => put(inout text_out, "CStrArray"),
+        SysTypeKind::YtMappingSized => {
+            put_type(inout text_out, in ir, node.inner);
+            put(
+                inout text_out,
+                if node.in_bytes {
+                    "[bytes = "
+                } else {
+                    "[elems = "
+                },
+            );
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, "]");
+        },
+        SysTypeKind::YtRefined => {
+            put(inout text_out, "(");
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ": ");
+            put_type(inout text_out, in ir, node.inner);
+            put(inout text_out, " where ");
+            put_expr(inout text_out, in ir, node.value);
+            put(inout text_out, ")");
+        },
+    }
+}
+
+fn put_wrapped(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in open: Str, inner: u64) {
+    put(inout text_out, open);
+    put_type(inout text_out, in ir, inner);
+    put(inout text_out, "]");
+}
+
+fn operator_text(kind: SysExprKind) -> Str {
+    match kind {
+        SysExprKind::YxAdd => " + ",
+        SysExprKind::YxSub => " - ",
+        SysExprKind::YxMul => " * ",
+        SysExprKind::YxDiv => " / ",
+        SysExprKind::YxRem => " % ",
+        SysExprKind::YxBitAnd => " & ",
+        SysExprKind::YxBitOr => " | ",
+        SysExprKind::YxBitXor => " ^ ",
+        SysExprKind::YxShl => " << ",
+        SysExprKind::YxShr => " >> ",
+        SysExprKind::YxEq => " == ",
+        SysExprKind::YxNe => " != ",
+        SysExprKind::YxLt => " < ",
+        SysExprKind::YxLe => " <= ",
+        SysExprKind::YxGt => " > ",
+        SysExprKind::YxGe => " >= ",
+        SysExprKind::YxAnd => " && ",
+        SysExprKind::YxOr => " || ",
+        _ => "",
+    }
+}
+
+// An expression, with every operation in parentheses.
+fn put_expr(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, expr: u64) {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxLiteral => put_number(inout text_out, node.value),
+        SysExprKind::YxIdent => put_name(inout text_out, in ir, node.name),
+        SysExprKind::YxSizeOf => {
+            put(inout text_out, "sizeof(");
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ")");
+        },
+        SysExprKind::YxAlignOf => {
+            put(inout text_out, "alignof(");
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ")");
+        },
+        SysExprKind::YxOffsetOf => {
+            put(inout text_out, "offsetof(");
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ", ");
+            put_name(inout text_out, in ir, node.field);
+            put(inout text_out, ")");
+        },
+        SysExprKind::YxNegate => {
+            put(inout text_out, "-");
+            put_expr(inout text_out, in ir, node.lhs);
+        },
+        SysExprKind::YxInvert | SysExprKind::YxNot => {
+            put(inout text_out, "!");
+            put_expr(inout text_out, in ir, node.lhs);
+        },
+        SysExprKind::YxCast => {
+            put(inout text_out, "(");
+            put_expr(inout text_out, in ir, node.lhs);
+            put(inout text_out, " as ");
+            put(inout text_out, scalar_name(node.scalar));
+            put(inout text_out, ")");
+        },
+        SysExprKind::YxIsNone => {
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ".is_none()");
+        },
+        SysExprKind::YxIsSome => {
+            put_name(inout text_out, in ir, node.name);
+            put(inout text_out, ".is_some()");
+        },
+        _ => {
+            put(inout text_out, "(");
+            put_expr(inout text_out, in ir, node.lhs);
+            put(inout text_out, operator_text(node.kind));
+            put_expr(inout text_out, in ir, node.rhs);
+            put(inout text_out, ")");
+        },
+    }
+}
+
+fn put_modality(inout text_out: ChunkSeq[u8], modality: SysModality) {
+    if modality.linear {
+        put(inout text_out, " linear");
+    }
+    if modality.affine {
+        put(inout text_out, " affine");
+    }
+    put(
+        inout text_out,
+        if modality.portable {
+            " portable"
+        } else {
+            " pinned"
+        },
+    );
+    put(
+        inout text_out,
+        if modality.contended {
+            " contended"
+        } else {
+            " uncontended"
+        },
+    );
+}
+
+fn mode_text(mode: SysMode) -> Str {
+    match mode {
+        SysMode::YmUnmoded => "",
+        SysMode::YmIn => "in ",
+        SysMode::YmInout => "inout ",
+        SysMode::YmOut => "out ",
+        SysMode::YmSink => "sink ",
+        SysMode::YmNocapture => "nocapture ",
+        SysMode::YmRetain => "retain ",
+    }
+}
+
+fn put_parameters(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    range: SysRange,
+    variadic: u64,
+) {
+    put(inout text_out, "(");
+    for i in 0..range.count {
+        if i != 0 {
+            put(inout text_out, ", ");
+        }
+        if i == variadic {
+            put(inout text_out, "..., ");
+        }
+        let param = param_at(in ir, range.start +% i);
+        if param.length != SysLengthUnit::YnUncoupled {
+            put(
+                inout text_out,
+                if param.length == SysLengthUnit::YnBytes {
+                    "@len_bytes("
+                } else {
+                    "@len_elems("
+                },
+            );
+            put_number(inout text_out, param.length_param);
+            put(inout text_out, ") ");
+        }
+        if param.userdata_param != SYS_NONE {
+            put(inout text_out, "@userdata(");
+            put_number(inout text_out, param.userdata_param);
+            put(inout text_out, ") ");
+        }
+        if param.retains {
+            put(inout text_out, "@retains ");
+        }
+        if param.once {
+            put(inout text_out, "@once ");
+        }
+        if param.map_base {
+            put(inout text_out, "@map_base ");
+        }
+        if param.map_length_param != SYS_NONE {
+            put(inout text_out, "@map_len_bytes(");
+            put_number(inout text_out, param.map_length_param);
+            put(inout text_out, ") ");
+        }
+        put(inout text_out, mode_text(param.mode));
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        put_type(inout text_out, in ir, param.ty);
+    }
+    put(inout text_out, ")");
+}
+
+fn contract_text(contract: SysErrorContract) -> Str {
+    match contract {
+        SysErrorContract::YeTotal => "",
+        SysErrorContract::YeErrno => " @errno",
+        SysErrorContract::YeDirectErrno => " @direct_errno",
+        SysErrorContract::YeNegErrno => " @neg_errno",
+        SysErrorContract::YeWin32Error => " @win32_error",
+    }
+}
+
+fn put_function(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, "fn ");
+    put_name(inout text_out, in ir, fun.name);
+    if fun.link_name.end != 0 {
+        put(inout text_out, " link_name=");
+        put_name(inout text_out, in ir, fun.link_name);
+    }
+    if fun.slot != SYS_NONE {
+        put(inout text_out, " slot=");
+        put_number(inout text_out, fun.slot);
+    }
+    if fun.optional {
+        put(inout text_out, " optional");
+    }
+    put_parameters(inout text_out, in ir, fun.params, fun.variadic_from);
+    put(inout text_out, " -> ");
+    put_type(inout text_out, in ir, fun.result);
+    put(inout text_out, contract_text(fun.contract));
+    if fun.zero_first {
+        put(inout text_out, " zero_first");
+    }
+    if fun.raw != SYS_NONE {
+        put(inout text_out, " raw=");
+        put_type(inout text_out, in ir, fun.raw);
+    }
+    if fun.when != SYS_NONE {
+        put(inout text_out, " when=");
+        put_expr(inout text_out, in ir, fun.when);
+    }
+    put(inout text_out, "\n");
+}
+
+fn link_text(kind: SysLinkKind) -> Str {
+    match kind {
+        SysLinkKind::YlSystem => "system",
+        SysLinkKind::YlDynamic => "dynamic",
+        SysLinkKind::YlStatic => "static",
+        SysLinkKind::YlFramework => "framework",
+        SysLinkKind::YlWasmImport => "wasm_import",
+        SysLinkKind::YlBundled => "bundled",
+        SysLinkKind::YlNoLink => "none",
+    }
+}
+
+fn put_declared_types(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
+    for i in 0..ir.opaques.len() {
+        put(inout text_out, "opaque type ");
+        put_name(inout text_out, in ir, opaque_at(in ir, i).name);
+        put(inout text_out, "\n");
+    }
+    for i in 0..ir.consts.len() {
+        let item = const_at(in ir, i);
+        put(inout text_out, "const ");
+        put_name(inout text_out, in ir, item.name);
+        put(inout text_out, ": ");
+        put_type(inout text_out, in ir, item.ty);
+        put(inout text_out, " = ");
+        put_integer(inout text_out, item.value);
+        put(inout text_out, "\n");
+    }
+    for i in 0..ir.enums.len() {
+        let item = enum_at(in ir, i);
+        put(inout text_out, if item.flags { "flags " } else { "enum " });
+        put_name(inout text_out, in ir, item.name);
+        put(inout text_out, ": ");
+        put_type(inout text_out, in ir, item.ty);
+        put(inout text_out, "\n");
+        for v in item.variants.start..(item.variants.start +% item.variants.count) {
+            let variant = variant_at(in ir, v);
+            put(inout text_out, "  ");
+            put_name(inout text_out, in ir, variant.name);
+            put(inout text_out, " = ");
+            put_integer(inout text_out, variant.value);
+            put(inout text_out, "\n");
+        }
+    }
+    for i in 0..ir.structs.len() {
+        let item = struct_at(in ir, i);
+        put(
+            inout text_out,
+            match item.kind {
+                SysStructKind::YsCStruct => "c struct ",
+                SysStructKind::YsCUnion => "c union ",
+                SysStructKind::YsOpaqueStruct => "opaque c struct ",
+            },
+        );
+        put_name(inout text_out, in ir, item.name);
+        put(inout text_out, " size=");
+        put_number(inout text_out, item.size);
+        put(inout text_out, " align=");
+        put_number(inout text_out, item.align);
+        put(inout text_out, "\n");
+        for f in item.fields.start..(item.fields.start +% item.fields.count) {
+            let field = field_at(in ir, f);
+            put(inout text_out, "  ");
+            put_name(inout text_out, in ir, field.name);
+            put(inout text_out, ": ");
+            put_type(inout text_out, in ir, field.ty);
+            put(inout text_out, " @");
+            put_number(inout text_out, field.offset);
+            put(inout text_out, "\n");
+        }
+    }
+}
+
+pub fn describe(in ir: SysModuleIr) -> ChunkSeq[u8] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text_out, "module ");
+    put_name(inout text_out, in ir, ir.name);
+    put(inout text_out, "\n");
+    for i in 0..ir.links.len() {
+        match ir.links.try_get(i) {
+            Option::Some(link) => {
+                put(inout text_out, "link ");
+                put(inout text_out, link_text(link.kind));
+                if link.name.end != 0 {
+                    put(inout text_out, " ");
+                    put_name(inout text_out, in ir, link.name);
+                }
+                if link.pkg_config.end != 0 {
+                    put(inout text_out, " pkg_config=");
+                    put_name(inout text_out, in ir, link.pkg_config);
+                }
+                if link.soname.end != 0 {
+                    put(inout text_out, " soname=");
+                    put_name(inout text_out, in ir, link.soname);
+                }
+                put(inout text_out, "\n");
+            },
+            Option::None => (),
+        }
+    }
+    put_declared_types(inout text_out, in ir);
+    for i in 0..ir.resources.len() {
+        let item = resource_at(in ir, i);
+        put(
+            inout text_out,
+            if item.mapping {
+                "mapping "
+            } else {
+                "resource "
+            },
+        );
+        put_name(inout text_out, in ir, item.name);
+        if !item.mapping {
+            put(inout text_out, ": ");
+            put_type(inout text_out, in ir, item.ty);
+        }
+        put_modality(inout text_out, item.modality);
+        put(inout text_out, if item.below { " invalid<" } else { " invalid=" });
+        for s in 0..item.sentinels.count {
+            if s != 0 {
+                put(inout text_out, ",");
+            }
+            put_integer(inout text_out, sentinel_at(in ir, item.sentinels.start +% s).value);
+        }
+        if item.drop_fn != SYS_NONE {
+            put(inout text_out, " drop=");
+            put_name(inout text_out, in ir, item.drop_name);
+        }
+        put(inout text_out, "\n");
+    }
+    for i in 0..ir.signatures.len() {
+        let item = signature_at(in ir, i);
+        put(inout text_out, if item.callback { "callback " } else { "fnptr " });
+        put_name(inout text_out, in ir, item.name);
+        put_parameters(inout text_out, in ir, item.params, SYS_NONE);
+        put(inout text_out, " -> ");
+        put_type(inout text_out, in ir, item.result);
+        put(inout text_out, "\n");
+    }
+    for i in 0..ir.groups.len() {
+        let item = group_at(in ir, i);
+        put(
+            inout text_out,
+            if item.interface {
+                "interface "
+            } else {
+                "dynload "
+            },
+        );
+        put_name(inout text_out, in ir, item.name);
+        if item.interface {
+            if item.base != SYS_NONE {
+                put(inout text_out, " : ");
+                put_name(inout text_out, in ir, item.base_name);
+            }
+            put(inout text_out, " iid=");
+            put_name(inout text_out, in ir, item.iid);
+            put_modality(inout text_out, item.modality);
+            if item.system_abi {
+                put(inout text_out, " system");
+            }
+        }
+        put(inout text_out, "\n");
+        for m in item.methods.start..(item.methods.start +% item.methods.count) {
+            put(inout text_out, "  ");
+            put_function(inout text_out, in ir, fun_at(in ir, m));
+        }
+    }
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        if fun.group == SYS_NONE {
+            put_function(inout text_out, in ir, fun);
+        }
+    }
+    for i in 0..ir.excluded.len() {
+        match ir.excluded.try_get(i) {
+            Option::Some(item) => {
+                put(inout text_out, "excluded ");
+                put_name(inout text_out, in ir, item.name);
+                put(inout text_out, "\n");
+            },
+            Option::None => (),
+        }
+    }
+    text_out
+}
+
+// Appends the name `error` is about. The names of a module are ranges of the
+// arena its tokens were read into, which reading them again rebuilds.
+fn put_refused_name(inout text_out: ChunkSeq[u8], in source: Slice[u8], name: SysName) {
+    handle Fail[ModuleError] in {
+        let lexed = tokenize(in source);
+        put(inout text_out, " `");
+        text_out.extend(in lexed.arena[name.start..name.end]);
+        put(inout text_out, "`");
+    } with {
+        return done => done,
+        raise(_refused, _) => (),
+    }
+}
+
+// `refused at line L: E0845 the layout does not match the assertion`, with the
+// name the refusal is about.
+pub fn describe_refusal(in source: Slice[u8], error: ModuleError) -> ChunkSeq[u8] {
+    let mut line: u64 = 1;
+    for i in 0..error.span.start {
+        if source.try_get(i).unwrap_or(0) == ASCII_NEWLINE {
+            line = line +% 1;
+        }
+    }
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout text_out, "refused at line ");
+    put_number(inout text_out, line);
+    put(inout text_out, ": ");
+    let code = refusal_code(error.refusal);
+    if code != "" {
+        put(inout text_out, code);
+        put(inout text_out, " ");
+    }
+    put(inout text_out, refusal_text(error.refusal));
+    if error.name.end > error.name.start {
+        put_refused_name(inout text_out, in source, error.name);
+    }
+    put(inout text_out, "\n");
+    text_out
+}

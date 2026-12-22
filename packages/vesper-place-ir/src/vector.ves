@@ -1,5 +1,5 @@
 //! Decode the vector pool labels shared by the native backends.
-use @vesper/check-data::util::{add, inc, u8_at};
+use @vesper/check-data::util::{add, inc, push_decimal, u8_at};
 
 const NONE64: u64 = 18446744073709551615;
 // The label's parts, in order.
@@ -19,6 +19,8 @@ const IO_MASKED: Str = ", masked: ";
 const IO_SUFFIX: Str = " })";
 const IO_TRUE: Str = "true";
 const IO_FALSE: Str = "false";
+// What a hoisted row's label puts before the label it hoisted.
+const HOISTED_OPEN: Str = "Hoisted(";
 // The element codes `ELEM_NAMES` numbers, and their lane widths in bytes.
 pub const ELEM_F32: u64 = 4;
 pub const ELEM_U8: u64 = 0;
@@ -319,11 +321,19 @@ pub fn lane_op(in text: ChunkSeq[u8]) -> Option[LaneOp] {
     Option::Some(LaneOp { intrinsic, elem, lanes, scalable, constants })
 }
 
+// A guarded access's label is the same inside `Hoisted(..)`.
 pub fn slice_op(in text: ChunkSeq[u8]) -> Option[SliceOp] {
-    if !vector_matches_at(in text, 0, in IO_PREFIX) {
+    let hoisted = vector_matches_at(in text, 0, in HOISTED_OPEN);
+    let from = if hoisted {
+        pattern_len(in HOISTED_OPEN)
+    } else {
+        0
+    };
+    let to = if hoisted { text.len() -% 1 } else { text.len() };
+    if !vector_matches_at(in text, from, in IO_PREFIX) {
         return Option::None;
     }
-    let elem_from = pattern_len(in IO_PREFIX);
+    let elem_from = add(from, pattern_len(in IO_PREFIX));
     let lanes_at = vector_find(in text, elem_from, in LABEL_LANES);
     let store_at = vector_find(in text, elem_from, in IO_STORE);
     let masked_at = vector_find(in text, elem_from, in IO_MASKED);
@@ -338,7 +348,7 @@ pub fn slice_op(in text: ChunkSeq[u8]) -> Option[SliceOp] {
     );
     let store = vector_bool(in text, add(store_at, pattern_len(in IO_STORE)), masked_at);
     let masked_from = add(masked_at, pattern_len(in IO_MASKED));
-    let suffix_at = text.len() -% pattern_len(in IO_SUFFIX);
+    let suffix_at = to -% pattern_len(in IO_SUFFIX);
     if !vector_matches_at(in text, suffix_at, in IO_SUFFIX) || masked_from > suffix_at {
         return Option::None;
     }
@@ -348,4 +358,64 @@ pub fn slice_op(in text: ChunkSeq[u8]) -> Option[SliceOp] {
     }
 
     Option::Some(SliceOp { elem, lanes, scalable, store, masked })
+}
+
+// A `bounds_hoist` row (`PoolKind::Hoisted`) of a vector load from a slice,
+// or a store to one, labels it with `HOISTED_SLICE_IO` plus a code of its
+// element, the log2 of its lanes and whether it stores. The access is
+// unmasked and fixed-width, and the guard before its loop checks its range.
+pub const HOISTED_SLICE_IO: u64 = 128;
+const HOISTED_ELEM_STEP: u64 = 16;
+// The codes of one lane count: a load and a store.
+const HOISTED_LANES_STEP: u64 = 2;
+
+pub fn hoisted_slice_code(elem: u64, lanes: u64, store: u64) -> u64 {
+    let mut log2: u64 = 0;
+    while wrapping_shl_u64(1, log2) < lanes {
+        log2 = log2 +% 1;
+    }
+    HOISTED_SLICE_IO +% (elem *% HOISTED_ELEM_STEP) +% (log2 *% HOISTED_LANES_STEP) +% store
+}
+
+pub fn hoisted_slice_op(code: u64) -> SliceOp {
+    let rest = code -% HOISTED_SLICE_IO;
+    let shape = rest % HOISTED_ELEM_STEP;
+    SliceOp {
+        elem: rest / HOISTED_ELEM_STEP,
+        lanes: wrapping_shl_u64(1, shape / HOISTED_LANES_STEP),
+        scalable: Scalable::Fixed,
+        store: shape % HOISTED_LANES_STEP,
+        masked: 0,
+    }
+}
+
+// The `index`th of the space-separated `ELEM_NAMES`, appended to `text`.
+fn put_elem_name(inout text: ChunkSeq[u8], index: u64) {
+    let mut word: u64 = 0;
+    for i in 0..pattern_len(in ELEM_NAMES) {
+        let byte = pattern_byte(in ELEM_NAMES, i);
+        if byte == NAME_SEPARATOR {
+            word = word +% 1;
+        } else if word == index {
+            text.push(byte);
+        }
+    }
+}
+
+// The hoisted row's label as the other sequence rows spell theirs:
+// `Hoisted(Vector(SliceIo { .. }))`.
+pub fn hoisted_slice_label(code: u64, inout text: ChunkSeq[u8]) {
+    let io = hoisted_slice_op(code);
+    text.extend(in HOISTED_OPEN.as_bytes());
+    text.extend(in IO_PREFIX.as_bytes());
+    put_elem_name(inout text, io.elem);
+    text.extend(in LABEL_LANES.as_bytes());
+    push_decimal(inout text, io.lanes);
+    text.extend(in IO_STORE.as_bytes());
+    let store = if io.store != 0 { IO_TRUE } else { IO_FALSE };
+    text.extend(in store.as_bytes());
+    text.extend(in IO_MASKED.as_bytes());
+    text.extend(in IO_FALSE.as_bytes());
+    text.extend(in IO_SUFFIX.as_bytes());
+    text.push(CLOSE_PAREN);
 }

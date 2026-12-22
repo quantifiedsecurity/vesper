@@ -1146,7 +1146,16 @@ pub struct Fuzzer {
     cur: ChunkSeq[u64],
     seed: u64,
     solver_run: bool,
+    // Tapes the wrapper found by its own search (`fuzzer_suggest`): tape `i`
+    // is `suggested[suggested_off[i]..suggested_off[i + 1]]`, run once each
+    // in order.
+    suggested: ChunkSeq[u64],
+    suggested_off: ChunkSeq[u64],
+    suggested_next: u64,
 }
+
+// Past this many suggested tapes further ones are dropped.
+const MAX_SUGGESTED: u64 = 4096;
 
 pub fn fuzzer_new(
     seed: u64,
@@ -1159,6 +1168,8 @@ pub fn fuzzer_new(
     c_off.push(0);
     let mut c_cmp_off: ChunkSeq[u64] = ChunkSeq::new[u64]();
     c_cmp_off.push(0);
+    let mut suggested_off: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    suggested_off.push(0);
     Fuzzer {
         rng: Rng { word: seed },
         max_execs,
@@ -1188,6 +1199,9 @@ pub fn fuzzer_new(
         cur: ChunkSeq::new[u64](),
         seed: 0,
         solver_run: false,
+        suggested: ChunkSeq::new[u64](),
+        suggested_off,
+        suggested_next: 0,
     }
 }
 
@@ -1695,6 +1709,16 @@ pub fn fuzzer_next(inout f: Fuzzer) -> bool {
         if !f.budget_left() {
             break false;
         }
+        if f.suggested_next < (f.suggested_off.len() -% 1) {
+            let start = at(in f.suggested_off.as_slice(), f.suggested_next);
+            let end = at(in f.suggested_off.as_slice(), inc(f.suggested_next));
+            f.suggested_next = inc(f.suggested_next);
+            f.cur.clear();
+            f.cur.extend(in f.suggested.as_slice()[start..end]);
+            f.stats.solver_runs = inc(f.stats.solver_runs);
+            f.hand_out(true);
+            break true;
+        }
         if f.in_solver {
             if f.k < f.order.len() {
                 let row = at(in f.order.as_slice(), f.k);
@@ -1733,6 +1757,34 @@ pub fn fuzzer_next(inout f: Fuzzer) -> bool {
             }
         }
     }
+}
+
+// Queues `words` to be run next, unless it was queued before.
+pub fn fuzzer_suggest(inout f.{suggested, suggested_off}: Fuzzer, in words: Slice[u64]) {
+    let count = f.suggested_off.len() -% 1;
+    if count >= MAX_SUGGESTED {
+        return;
+    }
+    for i in 0..count {
+        let start = at(in f.suggested_off.as_slice(), i);
+        let end = at(in f.suggested_off.as_slice(), inc(i));
+        if (end -% start) != words.len() {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..words.len() {
+            if at(in f.suggested.as_slice(), start +% j) != at(in words, j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return;
+        }
+    }
+    f.suggested.extend(in words);
+    let end = f.suggested.len();
+    f.suggested_off.push(end);
 }
 
 pub fn fuzzer_candidate(in f: Fuzzer) -> ChunkSeq[u64] {

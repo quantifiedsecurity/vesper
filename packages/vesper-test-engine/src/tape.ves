@@ -18,15 +18,24 @@ use @vesper/run::{
     name_of,
     resume_operation,
     task_begin,
+    task_branch,
+    task_comparisons,
     task_continue,
+    task_edges,
     task_items,
+    task_nodes,
+    task_path,
+    task_probe,
     task_result,
+    task_return_branch,
     task_start,
+    task_symbolic,
     unit,
 };
 use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
+use super::concolic::candidates;
 use super::evaluate::{ERR_PREFIX, lowered_package_pass, lowered_program, parse_tests};
 use super::property::{
     DEFAULT_PROPERTY_CASES,
@@ -98,6 +107,21 @@ struct TapeRun {
     schedule: ChunkSeq[u64],
     // The result with its sequences written out, of a run asked for it.
     items: ChunkSeq[u8],
+    // The transitions and comparisons of a run asked to record them.
+    edges: ChunkSeq[u64],
+    comparisons: ChunkSeq[u64],
+    // The symbolic record of a run asked for it (`task_nodes`, `task_path`).
+    nodes: ChunkSeq[u64],
+    path: ChunkSeq[u64],
+}
+
+// What a run records besides its result.
+enum Record: _ {
+    Nothing,
+    Items,
+    Feedback,
+    // Feedback, with the draws symbolic.
+    Symbolic,
 }
 
 // A run that stopped before it returned.
@@ -114,6 +138,10 @@ fn stopped(
         maxes,
         schedule,
         items: ChunkSeq::new[u8](),
+        edges: ChunkSeq::new[u64](),
+        comparisons: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[u64](),
+        path: ChunkSeq::new[u64](),
     }
 }
 
@@ -184,9 +212,12 @@ fn run_tape(
     in values: Slice[u64],
     in schedule: Slice[u64],
     draws: Draws,
-    written: bool,
+    record: u64,
 ) -> TapeRun {
     let mut machine = task_begin(in bytes, in FUZZ_EFFECT.as_bytes());
+    if record == Record::Feedback || record == Record::Symbolic {
+        task_probe(inout machine);
+    }
     let mut value_rng = Rng { word: draws.seed };
     let mut schedule_rng = Rng { word: draws.schedule_seed };
     let mut drawn = ChunkSeq::new[u64]();
@@ -202,10 +233,14 @@ fn run_tape(
             let max = argument(in machine);
             let at = drawn.len();
             let value = choose(inout value_rng, in values, draws.random, max, inout drawn);
+            let mut answer = int_val(K_U64, widen_i128(value));
             if drawn.len() != at {
                 bounds.push(max);
+                if record == Record::Symbolic {
+                    answer = task_symbolic(inout machine, at, answer);
+                }
             }
-            resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+            resume_operation(inout machine, answer);
         } else if op == name_of(in machine, in DRAW_SCHEDULE.as_bytes()) {
             let max = argument(in machine);
             let value = choose(
@@ -217,8 +252,15 @@ fn run_tape(
             );
             resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
         } else if op == name_of(in machine, in ASSUME_GUARD.as_bytes()) {
+            // A branch of the run: the search can satisfy a guard that failed.
+            if let Option::Some(condition) = machine.arg_vals.try_get(0) {
+                task_branch(inout machine, condition, ASSUME_SITE);
+            }
             if argument(in machine) == 0 {
-                return stopped(END_DISCARDED, sink drawn, sink bounds, sink slept);
+                let mut run = stopped(END_DISCARDED, sink drawn, sink bounds, sink slept);
+                run.nodes = task_nodes(in machine);
+                run.path = task_path(in machine);
+                return run;
             }
             resume_operation(inout machine, unit());
         } else {
@@ -229,7 +271,7 @@ fn run_tape(
     if status == STOP_DECLINED {
         return stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
     }
-    let items = if written && status != STOP_ERROR {
+    let items = if record == Record::Items && status != STOP_ERROR {
         task_items(in machine)
     } else {
         ChunkSeq::new[u8]()
@@ -244,7 +286,22 @@ fn run_tape(
     } else {
         END_RETURNED
     };
-    TapeRun { end, message: answer.message, values: drawn, maxes: bounds, schedule: slept, items }
+    if end == END_RETURNED {
+        // A property fails on `false`: the search can satisfy its negation.
+        task_return_branch(inout machine, RETURN_SITE);
+    }
+    TapeRun {
+        end,
+        message: answer.message,
+        values: drawn,
+        maxes: bounds,
+        schedule: slept,
+        items,
+        edges: task_edges(in machine),
+        comparisons: task_comparisons(in machine),
+        nodes: task_nodes(in machine),
+        path: task_path(in machine),
+    }
 }
 
 // Why the run fails the property, or None when it holds: an error, `false` or
@@ -297,30 +354,41 @@ fn smaller(in a: Slice[u64], in b: Slice[u64]) -> bool {
 
 struct Shrink {
     values: ChunkSeq[u64],
+    schedule: ChunkSeq[u64],
     message: ChunkSeq[u8],
     runs: u64,
 }
 
-// Whether the tape `values` still fails and is smaller than the best: it
-// becomes the best. Shrinking keeps the case's schedule choices.
+// The two channels of a tape.
+enum Channel: _ {
+    Values,
+    Schedule,
+}
+
+// Whether the tape still fails and is smaller than the best, by its value
+// choices and then by its schedule choices: it becomes the best.
 fn accept(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
     in values: Slice[u64],
+    in schedule: Slice[u64],
     inout best: Shrink,
 ) -> bool {
     if best.runs >= DEFAULT_SHRINK_MAX_RUNS {
         return false;
     }
     best.runs = best.runs +% 1;
-    let run = run_tape(in bytes, in values, in schedule, draws_of(0, false), false);
+    let run = run_tape(in bytes, in values, in schedule, draws_of(0, false), Record::Nothing);
     match failure(in run, in entry) {
         Option::Some(message) => {
-            if !smaller(in run.values.as_slice(), in best.values.as_slice()) {
+            let shorter = smaller(in run.values.as_slice(), in best.values.as_slice());
+            let longer = smaller(in best.values.as_slice(), in run.values.as_slice());
+            let earlier = smaller(in run.schedule.as_slice(), in best.schedule.as_slice());
+            if !(shorter || (!longer && earlier)) {
                 return false;
             }
             best.values = copy_words(in run.values.as_slice());
+            best.schedule = copy_words(in run.schedule.as_slice());
             best.message = message;
             true
         },
@@ -328,8 +396,20 @@ fn accept(
     }
 }
 
-fn word_of(in tape: Shrink, at: u64) -> u64 {
-    tape.values.try_get(at).unwrap_or(0)
+fn channel_len(in tape: Shrink, channel: u64) -> u64 {
+    if channel == Channel::Schedule {
+        tape.schedule.len()
+    } else {
+        tape.values.len()
+    }
+}
+
+fn word_of(in tape: Shrink, channel: u64, at: u64) -> u64 {
+    if channel == Channel::Schedule {
+        tape.schedule.try_get(at).unwrap_or(0)
+    } else {
+        tape.values.try_get(at).unwrap_or(0)
+    }
 }
 
 fn with_word(in words: Slice[u64], at: u64, value: u64) -> ChunkSeq[u64] {
@@ -338,14 +418,28 @@ fn with_word(in words: Slice[u64], at: u64, value: u64) -> ChunkSeq[u64] {
     copy
 }
 
-// Removes runs of choices, the longest first: a sequence element or a field is
-// a run of them.
-fn delete_runs(
+// `accept` of the best tape with one choice replaced.
+fn accept_word(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
+    channel: u64,
+    at: u64,
+    value: u64,
     inout best: Shrink,
 ) -> bool {
+    let mut values = copy_words(in best.values.as_slice());
+    let mut schedule = copy_words(in best.schedule.as_slice());
+    if channel == Channel::Schedule {
+        schedule = with_word(in best.schedule.as_slice(), at, value);
+    } else {
+        values = with_word(in best.values.as_slice(), at, value);
+    }
+    accept(in bytes, in entry, in values.as_slice(), in schedule.as_slice(), inout best)
+}
+
+// Removes runs of choices, the longest first: a sequence element or a field is
+// a run of them.
+fn delete_runs(in bytes: Slice[u8], in entry: Str, inout best: Shrink) -> bool {
     let mut improved = false;
     let mut size = DELETE_LIMIT;
     while size != 0 {
@@ -354,7 +448,14 @@ fn delete_runs(
             let mut shorter = ChunkSeq::new[u64]();
             shorter.extend(in best.values.as_slice()[0..at]);
             shorter.extend(in best.values.as_slice()[(at +% size)..best.values.len()]);
-            if accept(in bytes, in entry, in schedule, in shorter.as_slice(), inout best) {
+            let schedule = copy_words(in best.schedule.as_slice());
+            if accept(
+                in bytes,
+                in entry,
+                in shorter.as_slice(),
+                in schedule.as_slice(),
+                inout best,
+            ) {
                 improved = true;
             } else {
                 at = at +% 1;
@@ -370,36 +471,33 @@ fn delete_runs(
 fn lower_word(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
+    channel: u64,
     at: u64,
     inout best: Shrink,
 ) -> bool {
-    let start = word_of(in best, at);
-    if start == 0 {
+    if word_of(in best, channel, at) == 0 {
         return false;
     }
-    let zeroed = with_word(in best.values.as_slice(), at, 0);
-    if accept(in bytes, in entry, in schedule, in zeroed.as_slice(), inout best) {
+    if accept_word(in bytes, in entry, channel, at, 0, inout best) {
         return true;
     }
     let mut improved = false;
     for stride in 1..(ZIGZAG_STRIDE +% 1) {
-        if at >= best.values.len() {
+        if at >= channel_len(in best, channel) {
             break;
         }
-        let parity = word_of(in best, at) % stride;
+        let parity = word_of(in best, channel, at) % stride;
         let mut low: u64 = 0;
-        let mut high = word_of(in best, at) / stride;
+        let mut high = word_of(in best, channel, at) / stride;
         loop {
             if (high -% low) <= 1
                 || best.runs >= DEFAULT_SHRINK_MAX_RUNS
-                || at >= best.values.len()
+                || at >= channel_len(in best, channel)
             {
                 break;
             }
             let mid = low +% wrapping_shr_u64(high -% low, 1);
-            let candidate = with_word(in best.values.as_slice(), at, (mid *% stride) +% parity);
-            if accept(in bytes, in entry, in schedule, in candidate.as_slice(), inout best) {
+            if accept_word(in bytes, in entry, channel, at, (mid *% stride) +% parity, inout best) {
                 improved = true;
                 high = mid;
             } else {
@@ -407,25 +505,26 @@ fn lower_word(
             }
         }
     }
-    let last = word_of(in best, at);
+    let last = word_of(in best, channel, at);
     if last != 0 {
-        let lower = with_word(in best.values.as_slice(), at, last -% 1);
-        if accept(in bytes, in entry, in schedule, in lower.as_slice(), inout best) {
+        if accept_word(in bytes, in entry, channel, at, last -% 1, inout best) {
             improved = true;
         }
     }
     improved
 }
 
-fn shrink(in bytes: Slice[u8], in entry: Str, in schedule: Slice[u64], inout best: Shrink) {
+fn shrink(in bytes: Slice[u8], in entry: Str, inout best: Shrink) {
     loop {
-        let mut improved = delete_runs(in bytes, in entry, in schedule, inout best);
-        let mut at: u64 = 0;
-        while at < best.values.len() {
-            if lower_word(in bytes, in entry, in schedule, at, inout best) {
-                improved = true;
+        let mut improved = delete_runs(in bytes, in entry, inout best);
+        for channel in Channel::Values..(Channel::Schedule +% 1) {
+            let mut at: u64 = 0;
+            while at < channel_len(in best, channel) {
+                if lower_word(in bytes, in entry, channel, at, inout best) {
+                    improved = true;
+                }
+                at = at +% 1;
             }
-            at = at +% 1;
         }
         if !improved || best.runs >= DEFAULT_SHRINK_MAX_RUNS {
             break;
@@ -450,7 +549,7 @@ fn shown_arguments(
     in schedule: Slice[u64],
     draws: Draws,
 ) -> Option[ChunkSeq[u8]] {
-    let run = run_tape(in bytes, in values, in schedule, draws, true);
+    let run = run_tape(in bytes, in values, in schedule, draws, Record::Items);
     if run.end != END_RETURNED {
         return Option::None;
     }
@@ -475,26 +574,38 @@ fn shown_arguments(
 fn put_counterexample(
     inout message: ChunkSeq[u8],
     in drawn: Option[ChunkSeq[u8]],
-    in schedule: Slice[u64],
     in best: Shrink,
 ) {
+    let mut shown = false;
     if let Option::Some(bytes) = drawn {
-        let shown = shown_arguments(
+        let arguments = shown_arguments(
             in bytes.as_slice(),
             in best.values.as_slice(),
-            in schedule,
+            in best.schedule.as_slice(),
             draws_of(0, false),
         );
-        if let Option::Some(text) = shown {
+        if let Option::Some(text) = arguments {
             push_str(inout message, in "; counterexample=");
             message.extend(in text.as_slice());
-            return;
+            shown = true;
         }
     }
-    push_str(inout message, in "; choices=[");
-    put_words(inout message, in best.values.as_slice());
-    push_str(inout message, in "]");
+    if !shown {
+        push_str(inout message, in "; choices=[");
+        put_words(inout message, in best.values.as_slice());
+        push_str(inout message, in "]");
+    }
+    if !best.schedule.is_empty() {
+        push_str(inout message, in "; schedule=[");
+        put_words(inout message, in best.schedule.as_slice());
+        push_str(inout message, in "]");
+    }
 }
+
+// The path sites of `assume_guard` and of the returned `bool`, above every
+// block and pattern.
+const ASSUME_SITE: u64 = 4294967296;
+const RETURN_SITE: u64 = 4294967297;
 
 // How a case of the fuzzer ended.
 pub const CASE_PASSED: u64 = 0;
@@ -512,6 +623,14 @@ pub struct TapeCase {
     words: ChunkSeq[u64],
     // The bound of each word.
     maxes: ChunkSeq[u64],
+    // The run's block transitions and comparisons (`task_edges`,
+    // `task_comparisons`).
+    edges: ChunkSeq[u64],
+    comparisons: ChunkSeq[u64],
+    // The tapes a solving run's branches ask for, back to back, and where
+    // each ends.
+    solved: ChunkSeq[u64],
+    solved_ends: ChunkSeq[u64],
 }
 
 // The draws that replay `words`, then draw from `seed` when `random`.
@@ -542,12 +661,18 @@ pub fn fuzz_case(
     in words: Slice[u64],
     seed: u64,
     random: bool,
+    solve: bool,
 ) -> TapeCase {
     let draws = fuzz_draws(in words, seed, random);
     let schedule_seed = draws.schedule_seed;
     let values = value_words(in words);
     let none = ChunkSeq::new[u64]();
-    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, false);
+    let record = if solve {
+        Record::Symbolic
+    } else {
+        Record::Feedback
+    };
+    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, record);
     let mut tape = ChunkSeq::new[u64]();
     let mut maxes = ChunkSeq::new[u64]();
     tape.push(schedule_seed);
@@ -568,7 +693,34 @@ pub fn fuzz_case(
             Option::None => CASE_PASSED,
         }
     };
-    TapeCase { status, message, words: tape, maxes }
+    let mut solved = ChunkSeq::new[u64]();
+    let mut solved_ends = ChunkSeq::new[u64]();
+    if solve && status != CASE_DECLINED {
+        let found = candidates(
+            in run.nodes.as_slice(),
+            in run.path.as_slice(),
+            in run.values.as_slice(),
+            in run.maxes.as_slice(),
+        );
+        let mut start: u64 = 0;
+        for i in 0..found.ends.len() {
+            let end = found.ends.try_get(i).unwrap_or(start);
+            solved.push(schedule_seed);
+            solved.extend(in found.words.as_slice()[start..end]);
+            solved_ends.push(solved.len());
+            start = end;
+        }
+    }
+    TapeCase {
+        solved,
+        solved_ends,
+        status,
+        message,
+        words: tape,
+        maxes,
+        edges: copy_words(in run.edges.as_slice()),
+        comparisons: copy_words(in run.comparisons.as_slice()),
+    }
 }
 
 // The arguments the tape `words` draws, for a counterexample; empty when the
@@ -678,7 +830,7 @@ pub fn run_tape_property(
             in none.as_slice(),
             in none.as_slice(),
             draws_of(seed, true),
-            false,
+            Record::Nothing,
         );
         if run.end == END_DECLINED {
             return PropertyResult::PropertyDeclined;
@@ -694,17 +846,22 @@ pub fn run_tape_property(
                 continue;
             },
         };
-        let mut best = Shrink { values: copy_words(in run.values.as_slice()), message, runs: 0 };
-        shrink(in bytes.as_slice(), in name, in run.schedule.as_slice(), inout best);
+        let mut best = Shrink {
+            values: copy_words(in run.values.as_slice()),
+            schedule: copy_words(in run.schedule.as_slice()),
+            message,
+            runs: 0,
+        };
+        shrink(in bytes.as_slice(), in name, inout best);
         let mut report = ChunkSeq::new[u8]();
         report.extend(in best.message.as_slice());
-        put_counterexample(inout report, in renderer, in run.schedule.as_slice(), in best);
+        put_counterexample(inout report, in renderer, in best);
         let mut tape = ChunkSeq::new[u8]();
         for i in 0..best.values.len() {
             push_u64_le(inout tape, best.values.try_get(i).unwrap_or(0));
         }
-        for i in 0..run.schedule.len() {
-            push_u64_le(inout tape, run.schedule.try_get(i).unwrap_or(0));
+        for i in 0..best.schedule.len() {
+            push_u64_le(inout tape, best.schedule.try_get(i).unwrap_or(0));
         }
         return PropertyResult::PropertyDone(false, report, false, ChunkSeq::new[u8](), tape, true);
     }

@@ -1,0 +1,654 @@
+// The constant expressions and C layouts of a `SysModuleIr` whose type names
+// are resolved. A constant may take the size of a struct and a struct may size
+// an array by a constant, so both are evaluated on demand, each once, and a
+// declaration that needs itself is refused.
+use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
+use self::module_ir::{
+    SYS_NONE,
+    SysEnum,
+    SysExpr,
+    SysExprKind,
+    SysInt,
+    SysModuleIr,
+    SysName,
+    SysScalar,
+    SysSpan,
+    SysStruct,
+    SysStructKind,
+    SysTypeKind,
+    const_at,
+    enum_at,
+    expr_at,
+    field_at,
+    resource_at,
+    struct_at,
+    type_at,
+    variant_at,
+    zero_int,
+};
+use self::module_names::{
+    find_alias,
+    find_const,
+    find_enum,
+    find_field,
+    find_resource,
+    find_signature,
+    find_struct,
+    find_variant,
+    same_name,
+    scalar_named,
+};
+use self::module_target::{SysTarget, pointer_bytes, resolve_scalar, scalar_bytes, scalar_is_signed};
+
+// How deeply the evaluation of one declaration may call for another.
+const MAX_EVALUATION_DEPTH: u64 = 128;
+const MAX_STRUCT_BYTES: u64 = 2147483648;
+const BYTE_BITS: u64 = 8;
+const WORD_BITS: u64 = 64;
+const ALL_ONES: u64 = 18446744073709551615;
+const HIGH_BIT: u64 = 9223372036854775808;
+const FLOAT32_BYTES: u64 = 4;
+const FLOAT64_BYTES: u64 = 8;
+const BOOL32_BYTES: u64 = 4;
+
+const UNSEEN: u8 = 0;
+const VISITING: u8 = 1;
+const DONE: u8 = 2;
+
+// The width and signedness an expression is evaluated in.
+pub copy struct SysWidth {
+    pub bits: u64,
+    pub signed: bool,
+}
+
+pub copy struct SysLayout {
+    pub size: u64,
+    pub align: u64,
+}
+
+pub struct Evaluator {
+    pub ir: SysModuleIr,
+    pub target: SysTarget,
+    constants: ChunkSeq[u8],
+    variants: ChunkSeq[u8],
+    structs: ChunkSeq[u8],
+    depth: u64,
+}
+
+fn states(count: u64) -> ChunkSeq[u8] {
+    let mut states: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    states.resize(count, UNSEEN);
+    states
+}
+
+pub fn new_evaluator(sink ir: SysModuleIr, target: SysTarget) -> Evaluator {
+    let constants = states(ir.consts.len());
+    let variants = states(ir.variants.len());
+    let structs = states(ir.structs.len());
+    Evaluator { ir, target, constants, variants, structs, depth: 0 }
+}
+
+fn state_of(in states: Slice[u8], i: u64) -> u8 {
+    states.try_get(i).unwrap_or(UNSEEN)
+}
+
+fn mark(inout states: ChunkSeq[u8], i: u64, state: u8) {
+    let _ = states.try_set(i, state);
+}
+
+fn enter(inout depth: u64, span: SysSpan) eff [Fail[ModuleError]] {
+    if depth >= MAX_EVALUATION_DEPTH {
+        return refuse(SysRefusal::YrNestingTooDeep, span);
+    }
+    depth = depth +% 1;
+}
+
+fn leave(inout depth: u64) {
+    depth = depth -% 1;
+}
+
+// The quotient and remainder of `value` by `divisor`, which is not zero, by
+// long division: `/` and `%` carry a `Fail` row of their own.
+pub fn divide(value: u64, divisor: u64) -> (u64, u64) {
+    let mut quotient: u64 = 0;
+    let mut rest: u64 = 0;
+    for step in 0..WORD_BITS {
+        let bit = wrapping_u32(WORD_BITS -% 1 -% step);
+        let carried = rest >= HIGH_BIT;
+        rest = wrapping_shl_u64(rest, 1) | (wrapping_shr_u64(value, bit) & 1);
+        if carried || rest >= divisor {
+            rest = rest -% divisor;
+            quotient = quotient | wrapping_shl_u64(1, bit);
+        }
+    }
+    (quotient, rest)
+}
+
+fn quotient(value: u64, divisor: u64) -> u64 {
+    let (quotient, _rest) = divide(value, divisor);
+    quotient
+}
+
+fn remainder(value: u64, divisor: u64) -> u64 {
+    let (_quotient, rest) = divide(value, divisor);
+    rest
+}
+
+// ---------------------------------------------------------------------------
+// Sign and magnitude arithmetic over the values a C integer type can hold.
+
+fn integer(negative: bool, magnitude: u64) -> SysInt {
+    SysInt { negative: negative && magnitude != 0, magnitude }
+}
+
+pub fn low_bits(bits: u64) -> u64 {
+    if bits >= WORD_BITS {
+        ALL_ONES
+    } else {
+        wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
+    }
+}
+
+// The two's complement word of `value`.
+pub fn to_word(value: SysInt) -> u64 {
+    if value.negative {
+        0 -% value.magnitude
+    } else {
+        value.magnitude
+    }
+}
+
+// The value the low `width.bits` bits of `word` stand for.
+fn from_word(word: u64, width: SysWidth) -> SysInt {
+    let mask = low_bits(width.bits);
+    let low = word & mask;
+    let sign = (mask >> 1) +% 1;
+    if width.signed && (low & sign) != 0 {
+        integer(true, (mask -% low) +% 1)
+    } else {
+        integer(false, low)
+    }
+}
+
+pub fn fits(value: SysInt, width: SysWidth) -> bool {
+    let mask = low_bits(width.bits);
+    if width.signed {
+        let half = mask >> 1;
+        if value.negative {
+            value.magnitude <= half +% 1
+        } else {
+            value.magnitude <= half
+        }
+    } else {
+        !value.negative && value.magnitude <= mask
+    }
+}
+
+fn add(a: SysInt, b: SysInt, span: SysSpan) -> SysInt eff [Fail[ModuleError]] {
+    if a.negative == b.negative {
+        if a.magnitude > ALL_ONES -% b.magnitude {
+            return refuse(SysRefusal::YrConstOverflow, span);
+        }
+        let sum = a.magnitude +% b.magnitude;
+        if a.negative && sum > HIGH_BIT {
+            return refuse(SysRefusal::YrConstOverflow, span);
+        }
+        integer(a.negative, sum)
+    } else if a.magnitude >= b.magnitude {
+        integer(a.negative, a.magnitude -% b.magnitude)
+    } else {
+        integer(b.negative, b.magnitude -% a.magnitude)
+    }
+}
+
+fn negate(a: SysInt, span: SysSpan) -> SysInt eff [Fail[ModuleError]] {
+    if !a.negative && a.magnitude > HIGH_BIT {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    integer(!a.negative, a.magnitude)
+}
+
+fn multiply(a: SysInt, b: SysInt, span: SysSpan) -> SysInt eff [Fail[ModuleError]] {
+    if b.magnitude != 0 && a.magnitude > quotient(ALL_ONES, b.magnitude) {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    let product = a.magnitude *% b.magnitude;
+    let negative = a.negative != b.negative;
+    if negative && product > HIGH_BIT {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    integer(negative, product)
+}
+
+fn shift_left(a: SysInt, by: SysInt, span: SysSpan) -> SysInt eff [Fail[ModuleError]] {
+    if by.negative || by.magnitude >= WORD_BITS {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    let amount = wrapping_u32(by.magnitude);
+    if a.magnitude > wrapping_shr_u64(ALL_ONES, amount) {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    let shifted = wrapping_shl_u64(a.magnitude, amount);
+    if a.negative && shifted > HIGH_BIT {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    integer(a.negative, shifted)
+}
+
+// An arithmetic shift: a negative value rounds toward negative infinity.
+fn shift_right(a: SysInt, by: SysInt, span: SysSpan) -> SysInt eff [Fail[ModuleError]] {
+    if by.negative || by.magnitude >= WORD_BITS {
+        return refuse(SysRefusal::YrConstOverflow, span);
+    }
+    let amount = wrapping_u32(by.magnitude);
+    if a.negative {
+        integer(true, wrapping_shr_u64(a.magnitude -% 1, amount) +% 1)
+    } else {
+        integer(false, wrapping_shr_u64(a.magnitude, amount))
+    }
+}
+
+fn combine(kind: SysExprKind, a: SysInt, b: SysInt, width: SysWidth, span: SysSpan) -> SysInt
+    eff [Fail[ModuleError]] {
+    let word = SysWidth { bits: WORD_BITS, signed: width.signed };
+    match kind {
+        SysExprKind::YxAdd => add(a, b, span),
+        SysExprKind::YxSub => {
+            let opposite = integer(!b.negative, b.magnitude);
+            add(a, opposite, span)
+        },
+        SysExprKind::YxMul => multiply(a, b, span),
+        SysExprKind::YxDiv | SysExprKind::YxRem => {
+            if b.magnitude == 0 {
+                return refuse(SysRefusal::YrConstDivisionByZero, span);
+            }
+            if kind == SysExprKind::YxDiv {
+                let magnitude = quotient(a.magnitude, b.magnitude);
+                let negative = a.negative != b.negative;
+                if negative && magnitude > HIGH_BIT {
+                    return refuse(SysRefusal::YrConstOverflow, span);
+                }
+                integer(negative, magnitude)
+            } else {
+                integer(a.negative, remainder(a.magnitude, b.magnitude))
+            }
+        },
+        SysExprKind::YxBitAnd => from_word(to_word(a) & to_word(b), word),
+        SysExprKind::YxBitOr => from_word(to_word(a) | to_word(b), word),
+        SysExprKind::YxBitXor => from_word(to_word(a) ^ to_word(b), word),
+        SysExprKind::YxShl => shift_left(a, b, span),
+        SysExprKind::YxShr => shift_right(a, b, span),
+        _ => refuse(SysRefusal::YrExpectedExpression, span),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types.
+
+pub fn width_of(in e: Evaluator, scalar: SysScalar) -> SysWidth {
+    SysWidth {
+        bits: scalar_bytes(scalar, e.target) *% BYTE_BITS,
+        signed: scalar_is_signed(scalar, e.target),
+    }
+}
+
+// The width of the integer type `ty`, which must be one.
+pub fn integer_width(in e: Evaluator, ty: u64) -> SysWidth eff [Fail[ModuleError]] {
+    let node = type_at(in e.ir, ty);
+    if node.kind != SysTypeKind::YtInteger {
+        return refuse(SysRefusal::YrNotAnInteger, node.span);
+    }
+    width_of(in e, node.scalar)
+}
+
+fn index_width(in e: Evaluator) -> SysWidth {
+    width_of(in e, SysScalar::YcUsize)
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation.
+
+pub fn constant_value(inout e: Evaluator, index: u64) -> SysInt eff [Fail[ModuleError]] {
+    let constant = const_at(in e.ir, index);
+    let state = state_of(in e.constants.as_slice(), index);
+    if state == DONE {
+        return constant.value;
+    }
+    if state == VISITING {
+        return refuse_name(SysRefusal::YrConstCycle, constant.span, constant.name);
+    }
+    mark(inout e.constants, index, VISITING);
+    enter(inout e.depth, constant.span);
+    let width = integer_width(in e, constant.ty);
+    let value = evaluate(inout e, constant.expr, width, SYS_NONE);
+    if !fits(value, width) {
+        return refuse_name(SysRefusal::YrConstRange, constant.span, constant.name);
+    }
+    leave(inout e.depth);
+    mark(inout e.constants, index, DONE);
+    let mut updated = constant;
+    updated.value = value;
+    let _ = e.ir.consts.try_set(index, updated);
+    value
+}
+
+// The value of variant `index` of `owner`, whose expression may name the other
+// variants of `owner`.
+pub fn variant_value(inout e: Evaluator, owner: u64, index: u64) -> SysInt eff [Fail[ModuleError]] {
+    let variant = variant_at(in e.ir, index);
+    let state = state_of(in e.variants.as_slice(), index);
+    if state == DONE {
+        return variant.value;
+    }
+    if state == VISITING {
+        return refuse_name(SysRefusal::YrConstCycle, variant.span, variant.name);
+    }
+    mark(inout e.variants, index, VISITING);
+    enter(inout e.depth, variant.span);
+    let enumeration = enum_at(in e.ir, owner);
+    let width = integer_width(in e, enumeration.ty);
+    let value = evaluate(inout e, variant.expr, width, owner);
+    if !fits(value, width) {
+        return refuse_name(SysRefusal::YrConstRange, variant.span, variant.name);
+    }
+    leave(inout e.depth);
+    mark(inout e.variants, index, DONE);
+    let mut updated = variant;
+    updated.value = value;
+    let _ = e.ir.variants.try_set(index, updated);
+    value
+}
+
+// An identifier: a variant of the enclosing enum `owner`, else a constant.
+fn named_value(inout e: Evaluator, name: SysName, owner: u64, span: SysSpan) -> SysInt
+    eff [Fail[ModuleError]] {
+    if owner != SYS_NONE {
+        let enumeration = enum_at(in e.ir, owner);
+        match find_variant(in e.ir, enumeration.variants, name) {
+            Option::Some(index) => return variant_value(inout e, owner, index),
+            Option::None => (),
+        }
+    }
+    match find_const(in e.ir, name) {
+        Option::Some(index) => constant_value(inout e, index),
+        Option::None => refuse_name(SysRefusal::YrUnknownName, span, name),
+    }
+}
+
+pub fn evaluate(inout e: Evaluator, expr: u64, width: SysWidth, owner: u64) -> SysInt
+    eff [Fail[ModuleError]] {
+    let node = expr_at(in e.ir, expr);
+    match node.kind {
+        SysExprKind::YxLiteral => integer(false, node.value),
+        SysExprKind::YxIdent => named_value(inout e, node.name, owner, node.span),
+        SysExprKind::YxSizeOf => {
+            let layout = named_layout(inout e, node.name, node.span);
+            integer(false, layout.size)
+        },
+        SysExprKind::YxAlignOf => {
+            let layout = named_layout(inout e, node.name, node.span);
+            integer(false, layout.align)
+        },
+        SysExprKind::YxOffsetOf => integer(false, offset_of(inout e, node)),
+        SysExprKind::YxNegate => {
+            let operand = evaluate(inout e, node.lhs, width, owner);
+            negate(operand, node.span)
+        },
+        SysExprKind::YxInvert => {
+            let operand = evaluate(inout e, node.lhs, width, owner);
+            from_word(to_word(operand) ^ ALL_ONES, width)
+        },
+        SysExprKind::YxCast => {
+            let operand = evaluate(inout e, node.lhs, width, owner);
+            let target = width_of(in e, node.scalar);
+            from_word(to_word(operand), target)
+        },
+        _ => {
+            let a = evaluate(inout e, node.lhs, width, owner);
+            let b = evaluate(inout e, node.rhs, width, owner);
+            combine(node.kind, a, b, width, node.span)
+        },
+    }
+}
+
+// An expression that counts bytes or elements.
+pub fn evaluate_count(inout e: Evaluator, expr: u64) -> u64 eff [Fail[ModuleError]] {
+    let width = index_width(in e);
+    let value = evaluate(inout e, expr, width, SYS_NONE);
+    let span = expr_at(in e.ir, expr).span;
+    if !fits(value, width) {
+        return refuse(SysRefusal::YrConstRange, span);
+    }
+    value.magnitude
+}
+
+// ---------------------------------------------------------------------------
+// Layout.
+
+fn pointer_layout(in e: Evaluator) -> SysLayout {
+    let bytes = pointer_bytes(e.target);
+    SysLayout { size: bytes, align: bytes }
+}
+
+fn scalar_layout(in e: Evaluator, scalar: SysScalar) -> SysLayout {
+    let bytes = scalar_bytes(scalar, e.target);
+    SysLayout { size: bytes, align: bytes }
+}
+
+fn square(bytes: u64) -> SysLayout {
+    SysLayout { size: bytes, align: bytes }
+}
+
+// The layout of a value of type `ty` as a struct field or an array element.
+pub fn type_layout(inout e: Evaluator, ty: u64) -> SysLayout eff [Fail[ModuleError]] {
+    let node = type_at(in e.ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => scalar_layout(in e, node.scalar),
+        SysTypeKind::YtFloat32 => square(FLOAT32_BYTES),
+        SysTypeKind::YtFloat64 => square(FLOAT64_BYTES),
+        SysTypeKind::YtBool => square(1),
+        SysTypeKind::YtCBool32 => square(BOOL32_BYTES),
+        SysTypeKind::YtForeignWord
+        | SysTypeKind::YtForeignPtr
+        | SysTypeKind::YtForeignMutPtr
+        | SysTypeKind::YtSignature => pointer_layout(in e),
+        SysTypeKind::YtOption => {
+            let inner = type_at(in e.ir, node.inner);
+            match inner.kind {
+                SysTypeKind::YtForeignPtr
+                | SysTypeKind::YtForeignMutPtr
+                | SysTypeKind::YtSignature => pointer_layout(in e),
+                _ => refuse(SysRefusal::YrFieldType, node.span),
+            }
+        },
+        SysTypeKind::YtEnum | SysTypeKind::YtFlags => {
+            let carrier = enum_at(in e.ir, node.item).ty;
+            type_layout(inout e, carrier)
+        },
+        SysTypeKind::YtRawEnum => type_layout(inout e, node.inner),
+        SysTypeKind::YtStruct => struct_layout(inout e, node.item),
+        SysTypeKind::YtArray => {
+            enter(inout e.depth, node.span);
+            let element = type_layout(inout e, node.inner);
+            leave(inout e.depth);
+            let count = evaluate_count(inout e, node.value);
+            if count == 0 {
+                return refuse(SysRefusal::YrFieldType, node.span);
+            }
+            if element.size > quotient(MAX_STRUCT_BYTES, count) {
+                return refuse(SysRefusal::YrLayoutOverflow, node.span);
+            }
+            let mut array = node;
+            array.length = count;
+            let _ = e.ir.types.try_set(ty, array);
+            SysLayout { size: element.size *% count, align: element.align }
+        },
+        _ => refuse(SysRefusal::YrFieldType, node.span),
+    }
+}
+
+// The layout `sizeof` and `alignof` give a type name.
+fn named_layout(inout e: Evaluator, name: SysName, span: SysSpan) -> SysLayout
+    eff [Fail[ModuleError]] {
+    match scalar_named(in e.ir, name) {
+        Option::Some(scalar) => return scalar_layout(in e, scalar),
+        Option::None => (),
+    }
+    match find_struct(in e.ir, name) {
+        Option::Some(index) => return struct_layout(inout e, index),
+        Option::None => (),
+    }
+    match find_enum(in e.ir, name) {
+        Option::Some(index) => {
+            let carrier = enum_at(in e.ir, index).ty;
+            return type_layout(inout e, carrier);
+        },
+        Option::None => (),
+    }
+    match find_alias(in e.ir, name) {
+        Option::Some(index) => {
+            let ty = e.ir.aliases.try_get(index);
+            match ty {
+                Option::Some(alias) => return type_layout(inout e, alias.ty),
+                Option::None => (),
+            }
+        },
+        Option::None => (),
+    }
+    match find_resource(in e.ir, name) {
+        Option::Some(index) => {
+            let resource = resource_at(in e.ir, index);
+            if !resource.mapping {
+                return type_layout(inout e, resource.ty);
+            }
+        },
+        Option::None => (),
+    }
+    match find_signature(in e.ir, name) {
+        Option::Some(_) => return pointer_layout(in e),
+        Option::None => (),
+    }
+    refuse_name(SysRefusal::YrUnknownName, span, name)
+}
+
+fn offset_of(inout e: Evaluator, node: SysExpr) -> u64 eff [Fail[ModuleError]] {
+    let index = match find_struct(in e.ir, node.name) {
+        Option::Some(index) => index,
+        Option::None => return refuse_name(SysRefusal::YrUnknownName, node.span, node.name),
+    };
+    let _ = struct_layout(inout e, index);
+    let fields = struct_at(in e.ir, index).fields;
+    match find_field(in e.ir, fields, node.field) {
+        Option::Some(field) => field_at(in e.ir, field).offset,
+        Option::None => refuse_name(SysRefusal::YrUnknownName, node.span, node.field),
+    }
+}
+
+fn is_power_of_two(value: u64) -> bool {
+    value != 0 && (value & (value -% 1)) == 0
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    (value +% (align -% 1)) & (ALL_ONES ^ (align -% 1))
+}
+
+// The `@align` or `@packed` value of `expr`, a power of two.
+fn alignment(inout e: Evaluator, expr: u64) -> u64 eff [Fail[ModuleError]] {
+    let value = evaluate_count(inout e, expr);
+    if !is_power_of_two(value) || value > MAX_STRUCT_BYTES {
+        return refuse(SysRefusal::YrAlignment, expr_at(in e.ir, expr).span);
+    }
+    value
+}
+
+fn set_layout(inout structs: ChunkSeq[SysStruct], index: u64, layout: SysLayout) {
+    match structs.try_get(index) {
+        Option::Some(decl) => {
+            let mut updated = decl;
+            updated.size = layout.size;
+            updated.align = layout.align;
+            let _ = structs.try_set(index, updated);
+        },
+        Option::None => (),
+    }
+}
+
+pub fn struct_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[ModuleError]] {
+    let decl = struct_at(in e.ir, index);
+    let state = state_of(in e.structs.as_slice(), index);
+    if state == DONE {
+        return SysLayout { size: decl.size, align: decl.align };
+    }
+    if state == VISITING {
+        return refuse_name(SysRefusal::YrLayoutCycle, decl.span, decl.name);
+    }
+    mark(inout e.structs, index, VISITING);
+    enter(inout e.depth, decl.span);
+    let layout = if decl.kind == SysStructKind::YsOpaqueStruct {
+        let size = evaluate_count(inout e, decl.size_expr);
+        let align = alignment(inout e, decl.align_expr);
+        if size == 0 || size > MAX_STRUCT_BYTES || (size & (align -% 1)) != 0 {
+            return refuse_name(SysRefusal::YrAlignment, decl.span, decl.name);
+        }
+        SysLayout { size, align }
+    } else {
+        field_layout(inout e, index)
+    };
+    leave(inout e.depth);
+    set_layout(inout e.ir.structs, index, layout);
+    mark(inout e.structs, index, DONE);
+    layout
+}
+
+fn field_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[ModuleError]] {
+    let decl = struct_at(in e.ir, index);
+    if decl.fields.count == 0 {
+        return refuse_name(SysRefusal::YrLayoutSize, decl.span, decl.name);
+    }
+    let union = decl.kind == SysStructKind::YsCUnion;
+    let packed = if decl.packed_expr == SYS_NONE {
+        MAX_STRUCT_BYTES
+    } else {
+        alignment(inout e, decl.packed_expr)
+    };
+    let mut cursor: u64 = 0;
+    let mut widest: u64 = 1;
+    for i in decl.fields.start..(decl.fields.start +% decl.fields.count) {
+        let field = field_at(in e.ir, i);
+        let layout = type_layout(inout e, field.ty);
+        let align = if layout.align > packed {
+            packed
+        } else {
+            layout.align
+        };
+        let offset = if union { 0 } else { align_up(cursor, align) };
+        if offset > MAX_STRUCT_BYTES || layout.size > MAX_STRUCT_BYTES -% offset {
+            return refuse_name(SysRefusal::YrLayoutOverflow, field.span, field.name);
+        }
+        if field.offset_expr != SYS_NONE && evaluate_count(inout e, field.offset_expr) != offset {
+            return refuse_name(SysRefusal::YrLayoutAssertion, field.span, field.name);
+        }
+        let mut updated = field;
+        updated.offset = offset;
+        let _ = e.ir.fields.try_set(i, updated);
+        let end = offset +% layout.size;
+        if end > cursor {
+            cursor = end;
+        }
+        if align > widest {
+            widest = align;
+        }
+    }
+    if decl.align_expr != SYS_NONE {
+        let requested = alignment(inout e, decl.align_expr);
+        if requested < widest {
+            return refuse_name(SysRefusal::YrLayoutAssertion, decl.span, decl.name);
+        }
+        widest = requested;
+    }
+    let size = align_up(cursor, widest);
+    if decl.size_expr != SYS_NONE && evaluate_count(inout e, decl.size_expr) != size {
+        return refuse_name(SysRefusal::YrLayoutAssertion, decl.span, decl.name);
+    }
+    SysLayout { size, align: widest }
+}

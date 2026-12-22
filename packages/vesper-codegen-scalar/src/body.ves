@@ -65,6 +65,7 @@ use @vesper/codegen-seq::{
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
     ATOMIC_CAS,
     ATOMIC_LOAD,
@@ -207,6 +208,89 @@ pub const INST_READ_MOVED: u64 = 82;
 // (`drop_temporaries`, #2653): the words of an instruction with no
 // operands whose `dest` is the temporary's value.
 pub const INST_DROP_TEMP: u64 = 83;
+// An owned temporary a failure must free (its value index, its drop tree as
+// the operands), and the pop of that many after the instruction.
+const INST_ARM_TEMP: u64 = 161;
+const INST_DISARM_TEMPS: u64 = 162;
+// Marks of one temporary's instructions: reached while it is still pending,
+// after it was consumed or dropped, or dropped there.
+const PENDING_LIVE: u64 = 1;
+const PENDING_DEAD: u64 = 2;
+const PENDING_DROP: u64 = 4;
+
+// The pending temporaries of one function (`body_abort_temps`). Instruction
+// slots number the function's instructions block by block from `bases`.
+struct PendingTemps {
+    bases: ChunkSeq[u64],
+    // Per slot: its last entry plus one in `entries`, (value index, previous
+    // entry) pairs.
+    heads: ChunkSeq[u64],
+    entries: ChunkSeq[u64],
+    // Scratch of the temporary being walked: per slot marks and the slots
+    // marked, per block the walk that entered it, the queued (block, start)
+    // pairs, where its walks past a use start, and the slots it is pending at.
+    marks: ChunkSeq[u64],
+    touched: ChunkSeq[u64],
+    seen: ChunkSeq[u64],
+    walk: u64,
+    blocks: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    live: ChunkSeq[u64],
+}
+
+fn pending_temps() -> PendingTemps {
+    PendingTemps {
+        bases: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[u64](),
+        entries: ChunkSeq::new[u64](),
+        marks: ChunkSeq::new[u64](),
+        touched: ChunkSeq::new[u64](),
+        seen: ChunkSeq::new[u64](),
+        walk: 0,
+        blocks: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[u64](),
+    }
+}
+
+impl PendingTemps {
+    fn clear_marks(inout self.{ends, live, marks, touched}) {
+        for k in 0..self.touched.len() {
+            set(inout self.marks, u64_at(in self.touched, k), 0);
+        }
+        self.touched.clear();
+        self.ends.clear();
+        self.live.clear();
+    }
+
+    fn mark(inout self.{marks, touched}, slot: u64, mark: u64) {
+        let marked = u64_at(in self.marks, slot);
+        if marked == 0 {
+            self.touched.push(slot);
+        }
+        set(inout self.marks, slot, marked | mark);
+    }
+
+    fn start_walk(inout self.{blocks, starts, walk}) {
+        self.walk = inc(self.walk);
+        self.blocks.clear();
+        self.starts.clear();
+    }
+
+    fn queue(inout self.{blocks, starts}, block: u64, start: u64) {
+        self.blocks.push(block);
+        self.starts.push(start);
+    }
+
+    fn add(inout self.{entries, heads}, slot: u64, index: u64) {
+        self.entries.push(index);
+        self.entries.push(u64_at(in self.heads, slot));
+        set(inout self.heads, slot, self.entries.len() / 2);
+    }
+}
+
 // The plan header's runtime word (after the returned words): the body
 // frees sequences, so an object's runtime must be defined before the
 // first free.
@@ -558,6 +642,7 @@ const BYTES_EQ_LABEL: Str = "BytesEq";
 // result is the sum's word.
 const SEQ_SUM_BE16: u64 = 71;
 const VECTOR_PREFIX: Str = "Vector(";
+const HOISTED_VECTOR_PREFIX: Str = "Hoisted(Vector(";
 const SUM_BE16_LABEL: Str = "SumBe16";
 const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
 const BYTES_CMP_LABEL: Str = "BytesCmp";
@@ -1487,6 +1572,10 @@ pub fn seq_pool_label(inout names: Names, kind: u64, label: u32) -> u32 {
     }
     let access = widen_u64(label);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if access >= HOISTED_SLICE_IO {
+        hoisted_slice_label(access, inout text);
+        return names.intern(in text.as_slice());
+    }
     text.extend(in HOISTED_PREFIX.as_bytes());
     if access == HOISTED_ACCESS_GET {
         text.extend(in "Get".as_bytes());
@@ -2273,6 +2362,13 @@ impl Gen {
         lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
     }
 
+    // An owning sequence is its header's handle, one word, which moves into
+    // the caller's storage as a product does.
+    fn body_is_sequence(in self, t: u32) -> bool {
+        let n = self.ctx.types.node(t);
+        n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.chunk_seq
+    }
+
     // A nested graph runs in this same native frame. A copy aggregate is
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
@@ -2387,18 +2483,22 @@ impl Gen {
         }
         // Preserve the graph and its instruction numbers, which index
         // call slots, aliases and closure targets. Restore each changed
-        // word on either success or refusal before planning another site.
+        // word and row on either success or refusal before planning another
+        // site. A row goes back as the record the table held, not a copy:
+        // Stage 2 stores a record by address, and a copy made here is freed
+        // when `body_plans_why` resets the heap after this function.
         let mut saved = self.take_words();
+        let mut originals = ChunkSeq::new[InstRow]();
         // The generic names are dead once inference is complete.
-        let mut types = names;
-        types.clear();
+        self.inline_types = names;
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
                 let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                types.push(inst.ty);
+                let original = self.program.inst(pos);
+                originals.push(original);
+                let mut inst = original;
                 inst.ty = substitute(inout self.ctx.types, inst.ty, in vars);
                 let _ = self.program.insts.try_set(pos, inst);
                 self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
@@ -2424,15 +2524,16 @@ impl Gen {
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
-                let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                inst.ty = u32_at(in types, index);
-                let _ = self.program.insts.try_set(pos, inst);
+                match originals.try_get(index) {
+                    Option::Some(original) => {
+                        let _ = self.program.insts.try_set(add(block.i0, j), original);
+                    },
+                    Option::None => {},
+                }
                 index = inc(index);
             }
         }
         self.recycle_words(sink saved);
-        self.inline_types = types;
         ok
     }
 
@@ -2443,13 +2544,6 @@ impl Gen {
         in vars: Vars,
         inout saved: ChunkSeq[u64],
     ) {
-        // A range outside the program's operand words is a corrupt
-        // instruction row (#9004): it has nothing to substitute, and a walk
-        // over it does not end.
-        let words = self.program.ops.len();
-        if start > words || count > words -% start {
-            return;
-        }
         for at in start..add(start, count) {
             if self.program.tag(at) == Tag::Type {
                 let original = self.program.op(at);
@@ -2521,7 +2615,8 @@ impl Gen {
             // and moves the result into caller storage. Require a lexical
             // handler for every ordinary effect before passing an owning product.
             if (!handler_inline && !fn_inline)
-                || self.body_lane(result_def) != LANE_PRODUCT
+                || (self.body_lane(result_def) != LANE_PRODUCT
+                    && !self.body_is_sequence(result_def))
                 || self.body_is_slice(result_def)
                 || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
             {
@@ -2551,12 +2646,13 @@ impl Gen {
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
                 && (self.body_inline_type(param_ty)
-                    || ((worker || handler_inline)
+                    || ((worker || handler_inline || fn_inline)
                         && pass == PASS_IN
                         && self.body_lane(param_ty) == LANE_PRODUCT)
-                    || (handler_inline
+                    || ((handler_inline || fn_inline)
                         && pass == PASS_SINK
-                        && self.body_lane(param_def) == LANE_PRODUCT));
+                        && self.body_lane(param_def) == LANE_PRODUCT)
+                    || (fn_inline && self.body_is_sequence(param_def)));
             let scalar_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.inline_scalar_loan(in h, at, param_def);
@@ -7096,8 +7192,21 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
-        if (slice || chunk) && self.ctx.names.has_prefix(label, in VECTOR_PREFIX.as_bytes()) {
-            return self.body_seq_vector(in h, label, n, kept, chunk, receiver, in ops, inout extra);
+        let guarded = self.ctx.names.has_prefix(label, in HOISTED_VECTOR_PREFIX.as_bytes());
+        if (slice || chunk)
+            && (guarded || self.ctx.names.has_prefix(label, in VECTOR_PREFIX.as_bytes()))
+        {
+            return self.body_seq_vector(
+                in h,
+                label,
+                guarded,
+                n,
+                kept,
+                chunk,
+                receiver,
+                in ops,
+                inout extra,
+            );
         }
         let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
             || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
@@ -9321,24 +9430,13 @@ impl Gen {
             if ii == AT_ENTRY {
                 return self.temp_refused(TEMP_AT_ENTRY);
             }
-            if !self.body_seq_type(t) {
-                // A struct whose fields own memory is dropped through its
-                // fields' drop tree (`drop_in_place`), as a replaced field is
-                // (quarry's `Rel`).
-                tree.clear();
-                if self.body_lane(t) != LANE_PRODUCT || !self.body_temp_tree(t, inout tree) {
-                    return self.temp_refused(TEMP_NOT_SEQ);
-                }
-            } else {
-                let seq = default_type(inout self.ctx.types, t);
-                if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                    // Aggregate elements use the sequence's drop tree.
-                    // Unplanned layouts stay with the walk.
-                    tree.clear();
-                    if !self.body_temp_tree(t, inout tree) {
-                        return self.temp_refused(TEMP_ELEMENTS);
-                    }
-                }
+            if !self.body_temp_supported(t, inout tree) {
+                let detail = if self.body_seq_type(t) {
+                    TEMP_ELEMENTS
+                } else {
+                    TEMP_NOT_SEQ
+                };
+                return self.temp_refused(detail);
             }
             let row = self.program.block(add(f.b0, bi));
             if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
@@ -9350,6 +9448,21 @@ impl Gen {
         }
         self.recycle_words(sink tree);
         true
+    }
+
+    // Whether the plan can drop a temporary of type `t`: a sequence whose
+    // elements are scalars or have a drop tree, or a value in memory dropped
+    // through its fields' tree (`drop_in_place`), as a replaced field is
+    // (quarry's `Rel`).
+    fn body_temp_supported(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        tree.clear();
+        if self.body_seq_type(t) {
+            let seq = default_type(inout self.ctx.types, t);
+            // Unplanned element layouts stay with the walk.
+            return self.body_register(self.ctx.types.arg(seq, 0))
+                || self.body_temp_tree(t, inout tree);
+        }
+        self.body_lane(t) == LANE_PRODUCT && self.body_temp_tree(t, inout tree)
     }
 
     // The drop tree for an owned temporary. Scalar sequence elements
@@ -9367,6 +9480,328 @@ impl Gen {
         let seq = default_type(inout self.ctx.types, t);
         let elem = self.ctx.types.arg(seq, 0);
         self.body_register(elem) || self.body_seq_node(seq, inout tree)
+    }
+
+    // The owned temporaries still pending at each instruction that can leave
+    // the function by a failure (#9106). A temporary is pending from its
+    // definition to its first use or drop; a `sink` move out of a drop slot
+    // defines one too.
+    fn body_abort_temps(inout self, f: FnRow, in h: Header, inout found: PendingTemps) {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            found.bases.push(found.marks.len());
+            found.seen.push(0);
+            for _ in 0..row.ic {
+                found.marks.push(0);
+                found.heads.push(0);
+            }
+        }
+        let mut tree = self.take_words();
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            // The entry block's parameters are the function's.
+            if bi != 0 {
+                let params = self.body_params_at(row.ha);
+                for k in 0..self.program.op(params) {
+                    let value = self.program.op(add(inc(params), k));
+                    let index = self.body_droppable(in h, value, inout tree);
+                    if index != NONE64 && self.body_pending_value(in h, f, value, 0) {
+                        self.body_pending_uses(f, value, index, bi, 0, inout found);
+                    }
+                }
+            }
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let inst = self.program.inst(x);
+                let value = widen_u64(inst.dest);
+                let index = self.body_droppable(in h, value, inout tree);
+                if index != NONE64 && self.body_makes_owned(in h, f, x) {
+                    self.body_pending_uses(f, value, index, bi, inc(ii), inout found);
+                }
+            }
+        }
+        self.recycle_words(sink tree);
+    }
+
+    // The value index of `value` when it owns memory the plan can drop, else
+    // NONE64.
+    fn body_droppable(inout self, in h: Header, value: u64, inout tree: ChunkSeq[u64]) -> u64 {
+        let index = self.body_value(in h, value);
+        if index == NONE64 {
+            return NONE64;
+        }
+        let t = n32(u64_at(in h.vty, index));
+        if type_needs_drop(inout self.ctx, t) && self.body_temp_supported(t, inout tree) {
+            index
+        } else {
+            NONE64
+        }
+    }
+
+    // Whether instruction `x` makes a value nothing else owns: a call,
+    // constructor, tuple or `ChunkSeq::with_capacity` result, or a local
+    // moved out of its drop slot.
+    fn body_makes_owned(inout self, in h: Header, f: FnRow, x: u64) -> bool {
+        let op = self.program.inst(x).op;
+        op == Op::Call
+            || op == Op::Data
+            || op == Op::Tuple
+            || self.body_allocates(x)
+            || self.body_moved_read(in h, f, x)
+    }
+
+    // Whether `value` is a temporary still owned where it is defined: an
+    // instruction of `body_makes_owned` defines it, or it is a block
+    // parameter every jump passes such a temporary, as an inlined callee's
+    // returns do.
+    fn body_pending_value(inout self, in h: Header, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        let mut block: u64 = NONE64;
+        let mut index: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                if widen_u64(self.program.inst(x).dest) == value {
+                    return self.body_makes_owned(in h, f, x);
+                }
+            }
+            let params = self.body_params_at(row.ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    block = bi;
+                    index = k;
+                }
+            }
+        }
+        // The entry block's parameters are the function's.
+        if block == NONE64 || block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut enters = false;
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                    enters = true;
+                }
+            }
+            if !enters {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+            if self.body_operand_uses(f, passed) != 1
+                || !self.body_pending_value(in h, f, passed, inc(depth))
+            {
+                return false;
+            }
+            jumps = inc(jumps);
+        }
+        jumps != 0
+    }
+
+    // Whether `x` is a `ChunkSeq::with_capacity`, whose result owns storage.
+    fn body_allocates(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
+        let inst = self.program.inst(x);
+        if inst.op != Op::Seq {
+            return false;
+        }
+        let row = self.program.pool_row(self.program.op(inst.a));
+        seq_pool_label(inout self.ctx.names, row.kind, row.label) == self.ops.seq_with_capacity
+    }
+
+    // Whether `x` moves a whole local out of its drop slot, which leaves
+    // the slot empty.
+    fn body_moved_read(inout self, in h: Header, f: FnRow, x: u64) -> bool {
+        let inst = self.program.inst(x);
+        if inst.op != Op::Read || self.program.op(add(inst.a, READ_PASS)) != PASS_SINK {
+            return false;
+        }
+        let root = self.program.op(inst.a);
+        if self.body_drop_bit(root) == 0 || self.program.path(self.program.op(inc(inst.a))).n != 0 {
+            return false;
+        }
+        let local = self.body_local(in h, root);
+        if local == NONE64 || self.split_of(local) != NONE64 {
+            return false;
+        }
+        if self.body_lane(self.body_local_type(in h, local)) != LANE_PRODUCT {
+            return true;
+        }
+        let dest = widen_u64(inst.dest);
+        let at = self.table_def(f, dest);
+        !(at != NONE64 && self.array_in_place(f, at)) && !self.split_source(dest)
+    }
+
+    // Whether the operands at `a` (of an instruction or a terminator) read
+    // `value`.
+    fn body_reads_value(in self, a: u64, n: u64, value: u64) -> bool {
+        for k in 0..n {
+            let at = add(a, k);
+            if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Records where temporary `value` (value index `index`), defined just
+    // before instruction `def_at` of block `def_block`, is still pending.
+    fn body_pending_uses(
+        in self,
+        f: FnRow,
+        value: u64,
+        index: u64,
+        def_block: u64,
+        def_at: u64,
+        inout found.{
+            bases,
+            blocks,
+            ends,
+            entries,
+            heads,
+            live,
+            marks,
+            seen,
+            starts,
+            touched,
+            walk
+        }: PendingTemps,
+    ) {
+        found.clear_marks();
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = k *% TEMP_WORDS;
+            if u64_at(in self.temps, add(at, 2)) == index {
+                let bi = u64_at(in self.temps, at);
+                let ii = u64_at(in self.temps, inc(at));
+                // The definition's own drop leaves nothing pending.
+                if bi == def_block && inc(ii) == def_at {
+                    return;
+                }
+                found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DROP);
+            }
+        }
+        // Pending: every path from the definition to its first use or drop.
+        found.start_walk();
+        found.queue(def_block, def_at);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let bi = u64_at(in found.blocks, next);
+            let first = u64_at(in found.starts, next);
+            next = inc(next);
+            let row = self.program.block(add(f.b0, bi));
+            // Coming around to the definition: only what precedes it.
+            let around = next != 1 && bi == def_block;
+            let end = if !around {
+                row.ic
+            } else if def_at != 0 {
+                def_at -% 1
+            } else {
+                0
+            };
+            let mut stopped = false;
+            for ii in first..end {
+                let slot = add(u64_at(in found.bases, bi), ii);
+                let inst = self.program.inst(add(row.i0, ii));
+                let dropped = (u64_at(in found.marks, slot) & PENDING_DROP) != 0;
+                let used = self.body_reads_value(inst.a, inst.n, value);
+                // A temporary lent to an instruction that drops it
+                // afterwards is still owned while that instruction runs.
+                if dropped || !used {
+                    let op = inst.op;
+                    if op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple {
+                        found.live.push(slot);
+                        found.mark(slot, PENDING_LIVE);
+                    }
+                }
+                if used || dropped {
+                    found.ends.push(bi);
+                    found.ends.push(inc(ii));
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped || around {
+                continue;
+            }
+            if self.body_reads_value(row.ta, row.tn, value) {
+                found.ends.push(bi);
+                found.ends.push(row.ic);
+                continue;
+            }
+            self.body_queue_successors(row.ta, row.tn, inout found);
+        }
+        // A value nothing uses is dropped, or discarded, where it is made.
+        if found.live.is_empty() || self.body_operand_uses(f, value) == 0 {
+            return;
+        }
+        // A use or drop on any path to an instruction excludes it: the value
+        // may no longer be there.
+        found.start_walk();
+        for k in 0..found.ends.len() / 2 {
+            found.queue(u64_at(in found.ends, k *% 2), u64_at(in found.ends, inc(k *% 2)));
+        }
+        let ends = found.blocks.len();
+        next = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let bi = u64_at(in found.blocks, next);
+            let first = u64_at(in found.starts, next);
+            let around = next >= ends && bi == def_block;
+            next = inc(next);
+            let row = self.program.block(add(f.b0, bi));
+            let end = if !around {
+                row.ic
+            } else if def_at != 0 {
+                def_at -% 1
+            } else {
+                0
+            };
+            for ii in first..end {
+                found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DEAD);
+            }
+            if !around {
+                self.body_queue_successors(row.ta, row.tn, inout found);
+            }
+        }
+        for k in 0..found.live.len() {
+            let slot = u64_at(in found.live, k);
+            if (u64_at(in found.marks, slot) & PENDING_DEAD) == 0 {
+                found.add(slot, index);
+            }
+        }
+    }
+
+    // Queues each block the terminator words at `ta` enter that the walk has
+    // not entered yet.
+    fn body_queue_successors(
+        in self,
+        ta: u64,
+        tn: u64,
+        inout found.{blocks, seen, starts, walk}: PendingTemps,
+    ) {
+        for k in 0..tn {
+            let at = add(ta, k);
+            if self.program.tag(at) == Tag::Block {
+                let to = self.program.op(at);
+                if u64_at(in found.seen, to) != found.walk {
+                    set(inout found.seen, to, found.walk);
+                    found.queue(to, 0);
+                }
+            }
+        }
     }
 
     // How many temporaries are dropped in block `bi` (after instruction
@@ -11046,7 +11481,11 @@ impl Gen {
             return false;
         }
         self.body_tmc_plan(f, in h);
-        if !releases.is_empty() {
+        let mut pending = pending_temps();
+        if !h.fails.is_empty() || self.nested_depth != 0 {
+            self.body_abort_temps(f, in h, inout pending);
+        }
+        if !releases.is_empty() || !pending.entries.is_empty() {
             // A step leaves the box's drops to nobody.
             self.tmc = ChunkSeq::new[u64]();
         }
@@ -11098,6 +11537,30 @@ impl Gen {
                 let x = add(row.i0, ii);
                 if self.tmc_role(x) == TMC_DROPPED {
                     continue;
+                }
+                let mut held: u64 = 0;
+                let mut entry = if pending.entries.is_empty() {
+                    0
+                } else {
+                    u64_at(in pending.heads, add(u64_at(in pending.bases, bi), ii))
+                };
+                loop {
+                    if entry == 0 {
+                        break;
+                    }
+                    let at = (entry -% 1) *% 2;
+                    let index = u64_at(in pending.entries, at);
+                    entry = u64_at(in pending.entries, inc(at));
+                    tree.clear();
+                    let _ = self.body_temp_tree(n32(u64_at(in h.vty, index)), inout tree);
+                    block_words.push(INST_ARM_TEMP);
+                    block_words.push(index);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(tree.len());
+                    block_words.extend(in tree.as_slice());
+                    held = inc(held);
+                    replayed = inc(replayed);
                 }
                 let inst_op = self.program.inst(x).op;
                 if inst_op == Op::Call {
@@ -11191,6 +11654,14 @@ impl Gen {
                 }
                 if armed != 0 {
                     disarm_boxes(armed, inout block_words);
+                    replayed = inc(replayed);
+                }
+                if held != 0 {
+                    block_words.push(INST_DISARM_TEMPS);
+                    block_words.push(held);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(0);
                     replayed = inc(replayed);
                 }
                 if inst_op == Op::Project {

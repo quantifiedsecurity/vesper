@@ -194,7 +194,7 @@ use @vesper/front::parse::{
     wrapping_update_kind,
 };
 use @vesper/front::tree::{Event, NodeKind};
-use @vesper/front::util::{byte_string_byte, character_scalar, integer_suffix_start};
+use @vesper/front::util::{byte_string_byte, character_scalar, integer_bound, integer_suffix_start};
 use @vesper/front::words::{
     derive_bit,
     is_argument_word,
@@ -1511,6 +1511,32 @@ fn literal(inout l: L) -> u32 {
         decode_string(in l.text, tstart(in l, i), tend(in l, i), inout l.buf);
         let s = intern_buf(inout l);
         lit(inout l, 4, false, widen_u64(s))
+    } else if k == k_lower() && nth(in l, 1) == k_colon_colon() {
+        // `u64::MAX` and the other bounds of the integer kinds.
+        let kind_at = idx(in l, 0);
+        let name_at = idx(in l, 2);
+        match integer_bound(
+            in l.p.src.as_slice(),
+            tstart(in l, kind_at),
+            tend(in l, kind_at),
+            tstart(in l, name_at),
+            tend(in l, name_at),
+        ) {
+            Option::Some(bound) => {
+                bump(inout l);
+                bump(inout l);
+                bump(inout l);
+                // As for a written value, only a positive one past
+                // `i128::MAX` is a WideInt.
+                let class = if bound.hi >= HI_I128_MIN && !bound.negative {
+                    LIT_WIDE_INT
+                } else {
+                    1
+                };
+                lit_wide(inout l, class, bound.negative, bound.lo, bound.hi)
+            },
+            Option::None => none(),
+        }
     } else {
         none()
     }
@@ -8073,6 +8099,8 @@ fn primary(inout l: L) -> u32 {
     {
         return inline_generator(inout l);
     }
+    // A bound's kind is its first word.
+    let head_end = tend(in l, idx(in l, 0));
     let li = literal(inout l);
     if li != none() {
         let end = l.last;
@@ -8085,18 +8113,23 @@ fn primary(inout l: L) -> u32 {
             let operand = mk(inout l, 1, start, start, li, none(), none());
             return mk(inout l, 10, start, end, op, operand, none());
         }
-        if token_kind == k_suffixed_int() || token_kind == k_suffixed_float() {
-            let suffix = if token_kind == k_suffixed_int() {
-                integer_suffix_start(in l.p.src.as_slice(), start, end)
+        if token_kind == k_suffixed_int()
+            || token_kind == k_suffixed_float()
+            || token_kind == k_lower()
+        {
+            let kind = if token_kind == k_lower() {
+                intern_text(inout l, start, head_end)
+            } else if token_kind == k_suffixed_int() {
+                let suffix = integer_suffix_start(in l.p.src.as_slice(), start, end);
+                intern_text(inout l, suffix, end)
             } else {
-                end -% 3
+                intern_text(inout l, end -% 3, end)
             };
-            let kind = intern_text(inout l, suffix, end);
             l.buf.clear();
-            if token_kind == k_suffixed_int() {
-                l.buf.push_str(INTEGER_LITERAL_PREFIX);
-            } else {
+            if token_kind == k_suffixed_float() {
                 l.buf.push_str("nearest_");
+            } else {
+                l.buf.push_str(INTEGER_LITERAL_PREFIX);
             }
             push_name(inout l, kind);
             let op = intern_buf(inout l);
@@ -8472,6 +8505,9 @@ fn pattern_atom(inout l: L) -> u32 {
         return mkp(inout l, 2, start, end, temporary, none(), none());
     }
     let token_kind = kind(in l);
+    let head = idx(in l, 0);
+    let head_start = tstart(in l, head);
+    let head_end = tend(in l, head);
     let li = literal(inout l);
     if li != none() {
         let v = if negative { negate(inout l, li) } else { li };
@@ -8486,6 +8522,8 @@ fn pattern_atom(inout l: L) -> u32 {
         } else if token_kind == k_suffixed_float() {
             let float_suffix_length: u64 = 3;
             intern_text(inout l, end -% float_suffix_length, end)
+        } else if token_kind == k_lower() {
+            intern_text(inout l, head_start, head_end)
         } else {
             none()
         };

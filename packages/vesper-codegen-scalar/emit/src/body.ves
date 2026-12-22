@@ -633,6 +633,12 @@ const SEQ_SUM_BE16: u64 = 71;
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 const SEQ_VECTOR: u64 = 76;
+// The masked word of `SEQ_VECTOR` (codegen-scalar `vectors.ves`): an
+// unmasked access checked here, a masked one, and an unmasked one whose
+// range a `bounds_hoist` guard already checked.
+const VECTOR_CHECKED: u64 = 0;
+const VECTOR_MASKED: u64 = 1;
+const VECTOR_GUARDED: u64 = 2;
 const VECTOR_PAYLOAD: u64 = 3;
 const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
@@ -862,6 +868,11 @@ const INST_FREE_BOX_VALUE: u64 = 151;
 const INST_ARM_BOX_LOCAL: u64 = 152;
 const INST_ARM_BOX_VALUE: u64 = 153;
 const INST_DISARM_BOXES: u64 = 154;
+const INST_ARM_TEMP: u64 = 161;
+const INST_DISARM_TEMPS: u64 = 162;
+// The words of one armed temporary: its value id, then where its drop tree
+// starts in `abort_trees` and how long it is.
+const ABORT_TEMP_WORDS: u64 = 3;
 const INST_EXIT_JOIN: u64 = 155;
 const INST_SESSION_PARK: u64 = 156;
 
@@ -2374,6 +2385,9 @@ pub struct Body {
     // Live whole boxes at the enclosing instructions, from outermost
     // graph to innermost. Each failure edge emits its own cleanup.
     abort_boxes: ChunkSeq[u32],
+    // The owned temporaries a failure frees, and their drop trees.
+    abort_temps: ChunkSeq[u64],
+    abort_trees: ChunkSeq[u64],
     abort_failed: bool,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
@@ -5148,6 +5162,28 @@ impl Body {
     // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
     // reads, dropped through its vtable and freed (`emit_drop_boxed`).
     fn abort_drops(inout self, inout b: Builder, inout m: Module) {
+        for k in 0..self.abort_temps.len() / ABORT_TEMP_WORDS {
+            let at = k *% ABORT_TEMP_WORDS;
+            let value = Value { id: wrapping_u32(at64(in self.abort_temps.as_slice(), at)) };
+            let start = at64(in self.abort_temps.as_slice(), at +% 1);
+            let len = at64(in self.abort_temps.as_slice(), at +% 2);
+            // A value the plan keeps nowhere is left to leak.
+            if is_invalid(value) {
+                continue;
+            }
+            self.ensure_runtime(inout m);
+            if len == 0 {
+                seq_free(inout self.call_args, inout b, inout m, value);
+            } else {
+                let mut tree = checkout(inout self.free_words);
+                for j in 0..len {
+                    tree.push(at64(in self.abort_trees.as_slice(), start +% j));
+                }
+                let mut pos: u64 = 0;
+                emit_drop_tree_words(in tree.as_slice(), inout pos, inout b, inout m, value);
+                recycle(inout self.free_words, sink tree);
+            }
+        }
         for k in 0..self.abort_boxes.len() {
             let ptr = Value { id: at32(in self.abort_boxes.as_slice(), k) };
             if !self.box_free(inout b, inout m, ptr) {
@@ -6061,7 +6097,8 @@ impl Body {
             let elem = wrapping_u32(w.next());
             let lanes = wrapping_u32(w.next());
             let store = w.next() != 0;
-            let masked = w.next() != 0;
+            let check = w.next();
+            let masked = check == VECTOR_MASKED;
             let stride = w.next();
             let (handle, start, len) = if chunk {
                 self.chunk_view(inout b, x)
@@ -6070,14 +6107,12 @@ impl Body {
             };
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let base = self.seq_elem_addr(inout b, handle, start, zero, stride);
-            let (available, full) = vector_slice_full(
-                inout self.vector_batch,
-                inout b,
-                y,
-                len,
-                lanes,
-            );
-            if !masked {
+            let (available, full) = if check == VECTOR_GUARDED {
+                (Value { id: invalid() }, Value { id: invalid() })
+            } else {
+                vector_slice_full(inout self.vector_batch, inout b, y, len, lanes)
+            };
+            if check == VECTOR_CHECKED {
                 let index = w.next();
                 let size = w.next();
                 let tag = w.next();
@@ -7872,6 +7907,25 @@ impl Body {
             }
             for _ in 0..dest {
                 let _ = self.abort_boxes.pop();
+            }
+            return true;
+        }
+        if kind == INST_ARM_TEMP {
+            self.abort_temps.push(widen_u64(self.value(dest).id));
+            self.abort_temps.push(self.abort_trees.len());
+            self.abort_temps.push(ops.len());
+            self.abort_trees.extend(in ops.as_slice());
+            return true;
+        }
+        if kind == INST_DISARM_TEMPS {
+            if dest == 0 || dest *% ABORT_TEMP_WORDS > self.abort_temps.len() {
+                return false;
+            }
+            for _ in 0..dest {
+                let _ = self.abort_temps.pop();
+                let start = self.abort_temps.pop();
+                let _ = self.abort_temps.pop();
+                self.abort_trees.truncate(start.unwrap_or(0));
             }
             return true;
         }
@@ -10415,13 +10469,17 @@ impl Body {
             }
             let ic = w.next();
             let abort_depth = self.abort_boxes.len();
+            let temp_depth = self.abort_temps.len();
             for j in 0..ic {
                 if !self.inst(inout b, inout m, inout w) {
                     return false;
                 }
                 self.abort_drop = Value { id: invalid() };
             }
-            if self.abort_failed || self.abort_boxes.len() != abort_depth {
+            if self.abort_failed
+                || self.abort_boxes.len() != abort_depth
+                || self.abort_temps.len() != temp_depth
+            {
                 return false;
             }
             if !self.preheader_views(inout b, bi) {
@@ -12503,6 +12561,8 @@ pub fn emit_session_body_words_why(
         fail_lane,
         abort_drop: Value { id: invalid() },
         abort_boxes: ChunkSeq::new[u32](),
+        abort_temps: ChunkSeq::new[u64](),
+        abort_trees: ChunkSeq::new[u64](),
         abort_failed: false,
         sret,
         homes,

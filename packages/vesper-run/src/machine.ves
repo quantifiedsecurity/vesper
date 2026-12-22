@@ -154,6 +154,7 @@ use self::observe::{
     obs_new,
     obs_selects,
 };
+use self::probe::{PROBE_EQ, record_comparison, record_edge};
 use self::regions::{
     Rb,
     RegionBuffer,
@@ -165,6 +166,16 @@ use self::regions::{
     value_layout_size,
 };
 use self::softfloat::{equal32, equal64};
+use self::sym::{
+    SYM_CAST,
+    SYM_INV,
+    SYM_NEG,
+    SYM_NOT,
+    binary as shadow_binary,
+    pattern as sym_pattern,
+    step as sym_step,
+    unary as shadow_unary,
+};
 use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
 use self::vector::{vector_io, vector_op};
 use self::wide::{
@@ -326,6 +337,9 @@ pub const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const DYN_FORWARD: u64 = 1;
 const DYN_VTABLE: u64 = 2;
 
+// Marks a comparison site as a pattern's rather than an instruction's.
+const PATTERN_SITES: u64 = 2147483648;
+
 // A type's integer kind is not known yet / it has none.
 const TK_UNSEEN: u8 = 254;
 const TK_NONE: u8 = 255;
@@ -333,6 +347,8 @@ const TK_NONE: u8 = 255;
 pub copy struct Val {
     tag: u8,
     payload: u64,
+    // The expression node that computes the value (sym.ves), or 0.
+    sym: u32,
 }
 
 copy struct Agg {
@@ -683,6 +699,15 @@ pub struct M {
     // library's (`Runtime::begin_external`).
     task_host: bool,
     task_effects: ChunkSeq[u32],
+    // `vesper fuzz` (probe.ves): the block transitions and comparisons of
+    // this run, recorded while `probing`.
+    probing: bool,
+    probe_hits: ChunkSeq[u32],
+    probe_records: ChunkSeq[u64],
+    // The expression nodes of the values computed from drawn choices, and the
+    // branches taken on them (sym.ves).
+    sym_nodes: ChunkSeq[u64],
+    sym_path: ChunkSeq[u64],
 }
 
 fn fr_zero() -> Fr {
@@ -702,11 +727,11 @@ fn fr_zero() -> Fr {
 }
 
 pub fn undef() -> Val {
-    Val { tag: T_UNDEF, payload: 0 }
+    Val { tag: T_UNDEF, payload: 0, sym: 0 }
 }
 
 pub fn unit() -> Val {
-    Val { tag: T_TUPLE, payload: NONE64 }
+    Val { tag: T_TUPLE, payload: NONE64, sym: 0 }
 }
 
 pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
@@ -831,6 +856,11 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         foreign_op: 0,
         task_host: false,
         task_effects: ChunkSeq::new[u32](),
+        probing: false,
+        probe_hits: ChunkSeq::new[u32](),
+        probe_records: ChunkSeq::new[u64](),
+        sym_nodes: ChunkSeq::new[u64](),
+        sym_path: ChunkSeq::new[u64](),
     }
 }
 
@@ -1876,7 +1906,7 @@ fn capture(inout machine: M, found: u64) -> Val {
         machine.k_hnames.push(u32_at(in machine.hcap_names, i));
         machine.k_hvals.push(val_at(in machine.hcap_vals, i));
     }
-    Val { tag: T_CONT, payload: add(index, machine.k_serial *% CONT_SERIAL) }
+    Val { tag: T_CONT, payload: add(index, machine.k_serial *% CONT_SERIAL), sym: 0 }
 }
 
 fn same_frame(lhs: Fr, rhs: Fr) -> bool {
@@ -2302,7 +2332,16 @@ fn coerce(inout machine: M, value: Val, ty: u32) -> Val {
         // `value_kind` knows no 128-bit value: it stays as it is.
         return value;
     }
-    Val { tag: kind, payload: wrap(kind, exact(value.tag, value.payload)) }
+    let mut result = Val {
+        tag: kind,
+        payload: wrap(kind, exact(value.tag, value.payload)),
+        sym: 0,
+    };
+    if kind == value.tag {
+        result.sym = value.sym;
+        return result;
+    }
+    shadow_unary(inout machine, SYM_CAST, value, result)
 }
 
 // Whether `ty` is `f32` (`FloatKind::from_type`).
@@ -2313,11 +2352,11 @@ fn is_f32(in machine: M, ty: u32) -> bool {
 }
 
 fn f64_val(x: f64) -> Val {
-    Val { tag: T_F64, payload: to_bits_f64(x) }
+    Val { tag: T_F64, payload: to_bits_f64(x), sym: 0 }
 }
 
 fn f32_val(x: f32) -> Val {
-    Val { tag: T_F32, payload: widen_u64(to_bits_f32(x)) }
+    Val { tag: T_F32, payload: widen_u64(to_bits_f32(x)), sym: 0 }
 }
 
 fn f64_of(value: Val) -> f64 {
@@ -2339,7 +2378,7 @@ fn is_float(value: Val) -> bool {
 fn wide_val(inout machine.{wides}: M, signed: bool, pattern: u128) -> Val {
     let index = machine.wides.len();
     machine.wides.push(pattern);
-    Val { tag: if signed { W_I128 } else { W_U128 }, payload: index }
+    Val { tag: if signed { W_I128 } else { W_U128 }, payload: index, sym: 0 }
 }
 
 fn wide_pattern(in machine: M, value: Val) -> u128 {
@@ -3425,7 +3464,7 @@ pub fn make(inout machine.{heap, kids}: M, tag: u8, ctor: u32, kid_start: u64) -
     }
     let heap_index = machine.heap.len();
     machine.heap.push(Agg { ctor, kid_start, kid_count });
-    Val { tag, payload: heap_index }
+    Val { tag, payload: heap_index, sym: 0 }
 }
 
 pub fn push_kid(inout machine.{kid_names, kids}: M, name: u32, value: Val) {
@@ -4037,7 +4076,7 @@ fn bind_element_view(inout machine: M, at: u64) {
     let mut start: u64 = 0;
     if base.tag == T_SLICE {
         let view = sl_at(in machine, base.payload);
-        seq = Val { tag: T_SEQ, payload: view.seq };
+        seq = Val { tag: T_SEQ, payload: view.seq, sym: 0 };
         start = view.start;
     } else if base.tag != T_SEQ {
         fail(inout machine, "an element view's receiver is not a sequence");
@@ -4060,6 +4099,36 @@ fn bind_element_view(inout machine: M, at: u64) {
     } else {
         machine.env.push(bound);
     }
+}
+
+// An integer comparison of the instruction `site`, for a probing run.
+fn probe_compare(inout machine.{probe_records}: M, site: u64, op: u8, lhs: Val, rhs: Val) {
+    if op < B_EQ || op > B_GE || lhs.tag > K_I32 || rhs.tag > K_I32 {
+        return;
+    }
+    let kind = widen_u64(op -% B_EQ);
+    record_comparison(inout machine, site, kind, lhs.payload, rhs.payload);
+}
+
+// An integer literal pattern compares the value with the literal. Its site
+// is the pattern's offset, moved above every instruction id.
+fn probe_pattern(
+    inout machine.{probe_records, program, sym_nodes, sym_path}: M,
+    at: u64,
+    body_at: u64,
+    value: Val,
+) {
+    let site = PATTERN_SITES | at;
+    if value.tag == T_BOOL {
+        sym_step(inout machine, value.sym, value.payload != 0, site);
+        return;
+    }
+    if value.tag > K_I32 || machine.program.op(body_at) != widen_u64(Lit::Int) {
+        return;
+    }
+    let literal = machine.program.op(inc(body_at));
+    record_comparison(inout machine, site, PROBE_EQ, value.payload, literal);
+    sym_pattern(inout machine, value, literal, site);
 }
 
 // Whether literal words `at` (kind, lo, hi) match `value` (`bind_pattern`).
@@ -4113,6 +4182,9 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
         return true;
     }
     if kind == widen_u64(Pat::Literal) {
+        if machine.probing {
+            probe_pattern(inout machine, at, body_at, value);
+        }
         return literal_matches(in machine, body_at, value);
     }
     if kind == widen_u64(Pat::Tuple) {
@@ -4603,11 +4675,11 @@ const OBS_SERIAL_KEY: Str = "\",\"serial\":";
 // ----- operators ---------------------------------------------------------------
 
 pub fn int_val(kind: u8, value: i128) -> Val {
-    Val { tag: kind, payload: wrap(kind, value) }
+    Val { tag: kind, payload: wrap(kind, value), sym: 0 }
 }
 
 pub fn bool_val(value: bool) -> Val {
-    Val { tag: T_BOOL, payload: if value { 1 } else { 0 } }
+    Val { tag: T_BOOL, payload: if value { 1 } else { 0 }, sym: 0 }
 }
 
 // `binary`; the failure code in `failure`.
@@ -4746,13 +4818,13 @@ fn flush_val(in machine: M, inst_id: u64, value: Val) -> Val {
         && (value.payload & F64_EXPONENT) == 0
         && (value.payload & F64_FRACTION) != 0
     {
-        return Val { tag: T_F64, payload: value.payload & F64_SIGN };
+        return Val { tag: T_F64, payload: value.payload & F64_SIGN, sym: 0 };
     }
     if value.tag == T_F32
         && (value.payload & F32_EXPONENT) == 0
         && (value.payload & F32_FRACTION) != 0
     {
-        return Val { tag: T_F32, payload: value.payload & F32_SIGN };
+        return Val { tag: T_F32, payload: value.payload & F32_SIGN, sym: 0 };
     }
     value
 }
@@ -4767,13 +4839,13 @@ fn canonical_val(in machine: M, value: Val) -> Val {
         && (value.payload & F64_EXPONENT) == F64_EXPONENT
         && (value.payload & F64_FRACTION) != 0
     {
-        return Val { tag: T_F64, payload: F64_CANONICAL_NAN };
+        return Val { tag: T_F64, payload: F64_CANONICAL_NAN, sym: 0 };
     }
     if value.tag == T_F32
         && (value.payload & F32_EXPONENT) == F32_EXPONENT
         && (value.payload & F32_FRACTION) != 0
     {
-        return Val { tag: T_F32, payload: F32_CANONICAL_NAN };
+        return Val { tag: T_F32, payload: F32_CANONICAL_NAN, sym: 0 };
     }
     value
 }
@@ -4781,6 +4853,18 @@ fn canonical_val(in machine: M, value: Val) -> Val {
 // `binary_at`: `binary` under instruction `inst_id`'s float mode. The
 // arithmetic operators canonicalise; `%` (a library call) does not.
 fn binary_at(
+    inout machine: M,
+    inst_id: u64,
+    code: u64,
+    lhs: Val,
+    rhs: Val,
+    inout failure: u8,
+) -> Val {
+    let result = binary_moded(inout machine, inst_id, code, lhs, rhs, inout failure);
+    shadow_binary(inout machine, wrapping_u8(code), lhs, rhs, result)
+}
+
+fn binary_moded(
     inout machine: M,
     inst_id: u64,
     code: u64,
@@ -4805,6 +4889,26 @@ fn binary_at(
 // reinterpretation is exact; a conversion between `f32` and `f64`
 // canonicalises; `-x` is a sign-bit operation.
 fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure: u8) -> Val {
+    let result = unary_moded(inout machine, inst_id, code, value, inout failure);
+    if value.sym == 0 {
+        return result;
+    }
+    // The operators with a symbolic form; a saturating conversion has none.
+    let op = if code == U_NOT {
+        SYM_NOT
+    } else if code == U_INV {
+        SYM_INV
+    } else if code == U_NEG {
+        SYM_NEG
+    } else if code >= U_CONV && code < U_FLOAT && (code -% U_CONV) / CONV_STRIDE != C_SATURATING {
+        SYM_CAST
+    } else {
+        return result;
+    };
+    shadow_unary(inout machine, op, value, result)
+}
+
+fn unary_moded(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure: u8) -> Val {
     if !machine.float_modes {
         return unary(inout machine, code, value, inout failure);
     }
@@ -4934,10 +5038,10 @@ fn float_unary(
     if op == FC_TO_BITS {
         // The operand's own bits as the kind's bits integer (u32, u64).
         if value.tag == T_F64 && kind == FK_F64 {
-            return Val { tag: K_U64, payload: value.payload };
+            return Val { tag: K_U64, payload: value.payload, sym: 0 };
         }
         if value.tag == T_F32 && kind == FK_F32 {
-            return Val { tag: K_U32, payload: value.payload };
+            return Val { tag: K_U32, payload: value.payload, sym: 0 };
         }
         if is_float(value) {
             decline(inout machine, "a mismatched float bit reinterpretation", NONE32);
@@ -4951,9 +5055,9 @@ fn float_unary(
         return undef();
     }
     if kind == FK_F32 {
-        return Val { tag: T_F32, payload: value.payload & F32_BITS };
+        return Val { tag: T_F32, payload: value.payload & F32_BITS, sym: 0 };
     }
-    Val { tag: T_F64, payload: value.payload }
+    Val { tag: T_F64, payload: value.payload, sym: 0 }
 }
 
 // `float_to_integer_checked`: the float truncated toward zero, or an
@@ -5002,10 +5106,10 @@ fn unary(inout machine: M, code: u64, value: Val, inout failure: u8) -> Val {
         return float_unary(inout machine, code, value);
     }
     if code == U_NEG && value.tag == T_F64 {
-        return Val { tag: T_F64, payload: value.payload ^ F64_SIGN };
+        return Val { tag: T_F64, payload: value.payload ^ F64_SIGN, sym: 0 };
     }
     if code == U_NEG && value.tag == T_F32 {
-        return Val { tag: T_F32, payload: value.payload ^ F32_SIGN };
+        return Val { tag: T_F32, payload: value.payload ^ F32_SIGN, sym: 0 };
     }
     if code >= U_CONV && is_float(value) && (code -% U_CONV) / CONV_STRIDE == C_NARROW {
         // A checked float-to-integer conversion (`float_to_integer_checked`).
@@ -5344,7 +5448,7 @@ fn element_place(
             let mut start: u64 = 0;
             if base.tag == T_SLICE {
                 let view = sl_at(in machine, base.payload);
-                seq = Val { tag: T_SEQ, payload: view.seq };
+                seq = Val { tag: T_SEQ, payload: view.seq, sym: 0 };
                 start = view.start;
             } else if base.tag != T_SEQ {
                 return NONE64;
@@ -5502,7 +5606,7 @@ fn atomic_call(inout machine: M, code: u64) {
     let operand = if machine.arg_vals.len() > 1 {
         val_at(in machine.arg_vals, 1)
     } else {
-        Val { tag: T_BOOL, payload: 0 }
+        Val { tag: T_BOOL, payload: 0, sym: 0 }
     };
     if code == AT_LOAD {
         machine.ret_value = old;
@@ -5536,6 +5640,7 @@ fn atomic_call(inout machine: M, code: u64) {
         return;
     }
     let mut updated = old;
+    updated.sym = 0;
     if old.tag == T_BOOL {
         if operand.tag != T_BOOL {
             fail(inout machine, "atomic operation on a non-integer cell");
@@ -5684,7 +5789,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 }
             }
             let cell = machine.cells.len();
-            machine.cells.push(Val { tag: T_VTAB, payload: vtable });
+            machine.cells.push(Val { tag: T_VTAB, payload: vtable, sym: 0 });
             dyn_entries.push(En {
                 name: n32(site_word(in machine, row) -% 1),
                 cell,
@@ -5946,11 +6051,11 @@ fn step(inout machine: M) {
             // then a signed 128-bit pattern.
             let negative_word = (lo >> 63) == 1;
             if hi == 0 && !negative_word {
-                result = Val { tag: K_I64, payload: lo };
+                result = Val { tag: K_I64, payload: lo, sym: 0 };
             } else if hi == NONE64 && negative_word {
-                result = Val { tag: K_I64, payload: lo };
+                result = Val { tag: K_I64, payload: lo, sym: 0 };
             } else if hi == 0 {
-                result = Val { tag: K_U64, payload: lo };
+                result = Val { tag: K_U64, payload: lo, sym: 0 };
             } else {
                 let pattern = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
                 result = wide_val(inout machine, true, pattern);
@@ -5962,7 +6067,7 @@ fn step(inout machine: M) {
         } else if kind == widen_u64(Lit::Bool) {
             result = bool_val(lo != 0);
         } else if kind == widen_u64(Lit::Float) {
-            result = Val { tag: T_F64, payload: lo };
+            result = Val { tag: T_F64, payload: lo, sym: 0 };
         } else if kind == widen_u64(Lit::ByteString) {
             result = byte_string(inout machine, n32(lo));
         } else {
@@ -5973,7 +6078,7 @@ fn step(inout machine: M) {
         let path = machine.program.op(inc(operand_at));
         let bound_index = binding(in machine, root);
         if path == 0 && bound_index == NONE64 && fn_index(in machine, root) != NONE64 {
-            result = Val { tag: T_FN, payload: w(root) };
+            result = Val { tag: T_FN, payload: w(root), sym: 0 };
         } else {
             if bound_index == NONE64 {
                 fail_sym(inout machine, "undefined IR place '", root, "'");
@@ -6108,14 +6213,11 @@ fn step(inout machine: M) {
         if machine.failed {
             return;
         }
-        result = binary_at(
-            inout machine,
-            inst_id,
-            u64_at(in machine.aux, inst_id),
-            lhs,
-            rhs,
-            inout failure,
-        );
+        let code = u64_at(in machine.aux, inst_id);
+        result = binary_at(inout machine, inst_id, code, lhs, rhs, inout failure);
+        if machine.probing {
+            probe_compare(inout machine, inst_id, wrapping_u8(code), lhs, rhs);
+        }
     } else if op == Op::Tuple {
         let n = machine.program.op(operand_at);
         let kid_start = machine.kids.len();
@@ -6207,7 +6309,11 @@ fn step(inout machine: M) {
             push_kid(
                 inout machine,
                 machine.vtab_sym,
-                Val { tag: T_VTAB, payload: site_word(in machine, add(box_site, SB_VTABLE)) },
+                Val {
+                    tag: T_VTAB,
+                    payload: site_word(in machine, add(box_site, SB_VTABLE)),
+                    sym: 0,
+                },
             );
         }
         result = make(inout machine, T_DATA, machine.ctx.world.k.box_, kid_start);
@@ -6378,8 +6484,16 @@ fn step(inout machine: M) {
     set_val(inout machine, w(inst.dest), coerced);
 }
 
-// A block's terminator.
+// A block's terminator, and the transition it takes to the next block.
 fn terminate(inout machine: M, block: BlockRow) {
+    let from = machine.frame.block;
+    take_terminator(inout machine, block);
+    if machine.probing && block.term != Term::Return && machine.frame.block != from {
+        record_edge(inout machine, from, machine.frame.block);
+    }
+}
+
+fn take_terminator(inout machine: M, block: BlockRow) {
     let term_at = block.ta;
     let fn_info = func(in machine, machine.frame.func_index);
     if block.term == Term::Return {
@@ -6431,6 +6545,9 @@ fn terminate(inout machine: M, block: BlockRow) {
         if value.tag != T_BOOL {
             fail(inout machine, "IR branch condition must be bool");
             return;
+        }
+        if value.sym != 0 {
+            sym_step(inout machine, value.sym, value.payload != 0, machine.frame.block);
         }
         let target = if value.payload != 0 {
             machine.program.op(inc(term_at))
@@ -6920,13 +7037,13 @@ fn sl_at(in machine: M, id: u64) -> Sl {
 pub fn new_seq(inout machine.{seqs, seq_items}: M) -> Val {
     let id = machine.seqs.len();
     machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0, buffer: NONE64 });
-    Val { tag: T_SEQ, payload: id }
+    Val { tag: T_SEQ, payload: id, sym: 0 }
 }
 
 pub fn new_slice(inout machine.{slices}: M, view: Sl) -> Val {
     let id = machine.slices.len();
     machine.slices.push(view);
-    Val { tag: T_SLICE, payload: id }
+    Val { tag: T_SLICE, payload: id, sym: 0 }
 }
 
 // Element `i` of a view.
@@ -7050,7 +7167,7 @@ pub fn option_val(
 }
 
 pub fn u64_val(n: u64) -> Val {
-    Val { tag: K_U64, payload: n }
+    Val { tag: K_U64, payload: n, sym: 0 }
 }
 
 // ----- strings -----------------------------------------------------------------
@@ -7071,7 +7188,7 @@ pub fn str_at(in machine: M, id: u64) -> Sr {
 pub fn new_str(inout machine.{strs, str_bytes}: M, at: u64) -> Val {
     let id = machine.strs.len();
     machine.strs.push(Sr { at, len: machine.str_bytes.len() -% at });
-    Val { tag: T_STR, payload: id }
+    Val { tag: T_STR, payload: id, sym: 0 }
 }
 
 // Appends the bytes of string value `text` to `str_bytes`.
@@ -7106,7 +7223,7 @@ fn byte_string(inout machine: M, sym: u32) -> Val {
                 | (cont & UTF8_CONT_MASK);
             i = inc(i);
         }
-        push_item(inout machine, seq.payload, Val { tag: K_U8, payload: byte });
+        push_item(inout machine, seq.payload, Val { tag: K_U8, payload: byte, sym: 0 });
         count = inc(count);
     }
     new_slice(inout machine, Sl { seq: seq.payload, start: 0, len: count })
@@ -7116,7 +7233,7 @@ fn lit_str(inout machine.{lit_strs, str_bytes, strs, ctx.names}: M, sym: u32) ->
     let index = w(sym);
     let cached = u64_at(in machine.lit_strs, index);
     if cached != 0 {
-        return Val { tag: T_STR, payload: cached -% 1 };
+        return Val { tag: T_STR, payload: cached -% 1, sym: 0 };
     }
     let at = machine.str_bytes.len();
     let text_start = machine.ctx.names.start(sym);
@@ -7295,7 +7412,11 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         }
         let inside = i < range.len;
         let byte = if inside {
-            Val { tag: K_U8, payload: widen_u64(u8_at(in machine.str_bytes, add(range.at, i))) }
+            Val {
+                tag: K_U8,
+                payload: widen_u64(u8_at(in machine.str_bytes, add(range.at, i))),
+                sym: 0,
+            }
         } else {
             unit()
         };
@@ -7314,7 +7435,7 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         let bytes = new_seq(inout machine);
         for i in 0..range.len {
             let byte = widen_u64(u8_at(in machine.str_bytes, add(range.at, i)));
-            push_item(inout machine, bytes.payload, Val { tag: K_U8, payload: byte });
+            push_item(inout machine, bytes.payload, Val { tag: K_U8, payload: byte, sym: 0 });
         }
         return new_slice(inout machine, Sl { seq: bytes.payload, start: 0, len: range.len });
     }
@@ -7347,7 +7468,7 @@ fn str_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         }
         let id = machine.strs.len();
         machine.strs.push(Sr { at: add(range.at, lo), len: hi -% lo });
-        return Val { tag: T_STR, payload: id };
+        return Val { tag: T_STR, payload: id, sym: 0 };
     }
     if code == SQ_STR_PUSH_STR {
         if arg1.tag != T_STR {
@@ -7753,7 +7874,7 @@ fn wide_op(inout machine: M, form: u64, inout oob: bool) -> Val {
                 let byte_index = if big { (n -% 1) -% k } else { k };
                 let shift_by = wrapping_u32(byte_index *% BITS_PER_BYTE);
                 let byte = wrapping_shr_u64(value, shift_by) & BYTE_MASK;
-                set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte });
+                set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte, sym: 0 });
             }
         }
         if total {
@@ -7783,7 +7904,7 @@ fn wide_op(inout machine: M, form: u64, inout oob: bool) -> Val {
     } else {
         K_U64
     };
-    let read = Val { tag: kind, payload: value };
+    let read = Val { tag: kind, payload: value, sym: 0 };
     if total {
         return option_val(inout machine, inside, read);
     }
@@ -8188,11 +8309,11 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
             ev_start: start,
             ev_count: count,
         });
-        return Val { tag: T_CLOS, payload: id };
+        return Val { tag: T_CLOS, payload: id, sym: 0 };
     }
     let id = machine.bounds.len();
     machine.bounds.push(Bd { callee, ev_start: start, ev_count: count });
-    Val { tag: T_BOUND, payload: id }
+    Val { tag: T_BOUND, payload: id, sym: 0 }
 }
 
 fn bd_at(in machine: M, id: u64) -> Bd {
@@ -8302,7 +8423,7 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
         ev_count: machine.evs.len() -% ev_start,
     });
     suspend(inout machine, inst.dest, inst.ty);
-    machine.ret_value = Val { tag: T_CLOS, payload: id };
+    machine.ret_value = Val { tag: T_CLOS, payload: id, sym: 0 };
     machine.control = C_RET;
 }
 

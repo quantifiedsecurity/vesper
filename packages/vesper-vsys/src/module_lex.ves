@@ -1,0 +1,279 @@
+// The tokens of a `sys module` file.
+use self::lexer::{VsysError, is_ident_cont, is_ident_start, is_ws, lex_number, manifest_escape};
+use self::module_error::{ModuleError, SysRefusal, refuse};
+use self::module_ir::{SysName, SysSpan, no_name};
+
+pub const MAX_SOURCE_BYTES: u64 = 262144;
+pub const MAX_TOKENS: u64 = 65536;
+pub const MAX_NAME_BYTES: u64 = 128;
+pub const MAX_STRING_BYTES: u64 = 4096;
+
+const ASCII_NEWLINE: u8 = 10;
+const ASCII_SPACE: u8 = 32;
+const ASCII_QUOTE: u8 = 34;
+const ASCII_AFTER_PRINTABLE: u64 = 127;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_SLASH: u8 = 47;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_DOT: u8 = 46;
+const ELLIPSIS_BYTES: u64 = 3;
+
+pub copy enum SysTokenKind {
+    YkWord,
+    YkText,
+    YkInteger,
+    YkPunct,
+    YkEnd,
+}
+
+pub copy enum SysPunct {
+    YpNothing,
+    YpLeftBrace,
+    YpRightBrace,
+    YpLeftParen,
+    YpRightParen,
+    YpLeftBracket,
+    YpRightBracket,
+    YpComma,
+    YpSemicolon,
+    YpColon,
+    YpAssign,
+    YpAt,
+    YpDot,
+    YpEllipsis,
+    YpArrow,
+    YpPlus,
+    YpMinus,
+    YpStar,
+    YpSlash,
+    YpPercent,
+    YpAmpersand,
+    YpPipe,
+    YpCaret,
+    YpBang,
+    YpLess,
+    YpGreater,
+    YpLessEqual,
+    YpGreaterEqual,
+    YpEqual,
+    YpNotEqual,
+    YpAndAnd,
+    YpOrOr,
+    YpShiftLeft,
+    YpShiftRight,
+}
+
+pub copy struct SysToken {
+    pub kind: SysTokenKind,
+    pub punct: SysPunct,
+    // The arena range of a word or string.
+    pub text: SysName,
+    // The value of an integer.
+    pub value: u64,
+    pub span: SysSpan,
+}
+
+pub struct SysTokens {
+    pub tokens: ChunkSeq[SysToken],
+    pub arena: ChunkSeq[u8],
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+// The two-byte operator starting with `first`, `second`, if they make one.
+fn double_punct(first: u8, second: u8) -> SysPunct {
+    match (first, second) {
+        (45, 62) => SysPunct::YpArrow,
+        (61, 61) => SysPunct::YpEqual,
+        (33, 61) => SysPunct::YpNotEqual,
+        (60, 61) => SysPunct::YpLessEqual,
+        (62, 61) => SysPunct::YpGreaterEqual,
+        (38, 38) => SysPunct::YpAndAnd,
+        (124, 124) => SysPunct::YpOrOr,
+        (60, 60) => SysPunct::YpShiftLeft,
+        (62, 62) => SysPunct::YpShiftRight,
+        _ => SysPunct::YpNothing,
+    }
+}
+
+fn single_punct(byte: u8) -> SysPunct {
+    match byte {
+        123 => SysPunct::YpLeftBrace,
+        125 => SysPunct::YpRightBrace,
+        40 => SysPunct::YpLeftParen,
+        41 => SysPunct::YpRightParen,
+        91 => SysPunct::YpLeftBracket,
+        93 => SysPunct::YpRightBracket,
+        44 => SysPunct::YpComma,
+        59 => SysPunct::YpSemicolon,
+        58 => SysPunct::YpColon,
+        61 => SysPunct::YpAssign,
+        64 => SysPunct::YpAt,
+        46 => SysPunct::YpDot,
+        43 => SysPunct::YpPlus,
+        45 => SysPunct::YpMinus,
+        42 => SysPunct::YpStar,
+        47 => SysPunct::YpSlash,
+        37 => SysPunct::YpPercent,
+        38 => SysPunct::YpAmpersand,
+        124 => SysPunct::YpPipe,
+        94 => SysPunct::YpCaret,
+        33 => SysPunct::YpBang,
+        60 => SysPunct::YpLess,
+        62 => SysPunct::YpGreater,
+        _ => SysPunct::YpNothing,
+    }
+}
+
+fn token(kind: SysTokenKind, start: u64, end: u64) -> SysToken {
+    SysToken {
+        kind,
+        punct: SysPunct::YpNothing,
+        text: no_name(),
+        value: 0,
+        span: SysSpan { start, end },
+    }
+}
+
+fn punct_token(punct: SysPunct, start: u64, end: u64) -> SysToken {
+    SysToken {
+        kind: SysTokenKind::YkPunct,
+        punct,
+        text: no_name(),
+        value: 0,
+        span: SysSpan { start, end },
+    }
+}
+
+// The integer literal at `start` and the byte after it, as `.vsys` v1 reads it.
+fn integer(in source: Slice[u8], start: u64) -> (u64, u64) eff [Fail[ModuleError]] {
+    let found = handle Fail[VsysError] in {
+        let (value, end) = lex_number(in source, start);
+        Option::Some((value, end))
+    } with {
+        return v => v,
+        raise(_refused, _) => Option::None,
+    };
+    match found {
+        Option::Some(number) => number,
+        Option::None => refuse(SysRefusal::YrBadInteger, SysSpan { start, end: start +% 1 }),
+    }
+}
+
+pub fn tokenize(in source: Slice[u8]) -> SysTokens eff [Fail[ModuleError]] {
+    let n = source.len();
+    if n > MAX_SOURCE_BYTES {
+        return refuse(SysRefusal::YrSourceTooLarge, SysSpan { start: 0, end: n });
+    }
+    let mut tokens: ChunkSeq[SysToken] = ChunkSeq::new[SysToken]();
+    let mut arena: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= n {
+            break;
+        }
+        let byte = byte_at(in source, at);
+        if is_ws(byte) {
+            at = at +% 1;
+            continue;
+        }
+        if byte == ASCII_SLASH && byte_at(in source, at +% 1) == ASCII_SLASH {
+            loop {
+                if at >= n || byte_at(in source, at) == ASCII_NEWLINE {
+                    break;
+                }
+                at = at +% 1;
+            }
+            continue;
+        }
+        if tokens.len() >= MAX_TOKENS {
+            return refuse(SysRefusal::YrTooManyTokens, SysSpan { start: at, end: at });
+        }
+        let start = at;
+        if is_ident_start(byte) {
+            at = at +% 1;
+            loop {
+                if at >= n || !is_ident_cont(byte_at(in source, at)) {
+                    break;
+                }
+                at = at +% 1;
+            }
+            if (at -% start) > MAX_NAME_BYTES {
+                return refuse(SysRefusal::YrSyntax, SysSpan { start, end: at });
+            }
+            let first = arena.len();
+            arena.extend(in source[start..at]);
+            let mut word = token(SysTokenKind::YkWord, start, at);
+            word.text = SysName { start: first, end: arena.len() };
+            tokens.push(word);
+        } else if byte >= ASCII_ZERO && byte <= ASCII_NINE {
+            let (value, end) = integer(in source, start);
+            at = end;
+            let mut number = token(SysTokenKind::YkInteger, start, at);
+            number.value = value;
+            tokens.push(number);
+        } else if byte == ASCII_QUOTE {
+            at = at +% 1;
+            let first = arena.len();
+            let mut closed = false;
+            loop {
+                if at >= n {
+                    break;
+                }
+                let raw = byte_at(in source, at);
+                if raw == ASCII_QUOTE {
+                    at = at +% 1;
+                    closed = true;
+                    break;
+                }
+                let (scalar, next) = if raw == ASCII_BACKSLASH {
+                    match manifest_escape(in source, at +% 1) {
+                        Option::Some(escape) => escape,
+                        Option::None =>
+                            return refuse(SysRefusal::YrBadString, SysSpan { start, end: at }),
+                    }
+                } else {
+                    (widen_u64(raw), at +% 1)
+                };
+                if scalar < widen_u64(ASCII_SPACE) || scalar >= ASCII_AFTER_PRINTABLE {
+                    return refuse(SysRefusal::YrBadString, SysSpan { start, end: next });
+                }
+                if (arena.len() -% first) >= MAX_STRING_BYTES {
+                    return refuse(SysRefusal::YrBadString, SysSpan { start, end: at });
+                }
+                arena.push(wrapping_u8(scalar));
+                at = next;
+            }
+            if !closed {
+                return refuse(SysRefusal::YrBadString, SysSpan { start, end: at });
+            }
+            let mut text = token(SysTokenKind::YkText, start, at);
+            text.text = SysName { start: first, end: arena.len() };
+            tokens.push(text);
+        } else if byte == ASCII_DOT
+            && byte_at(in source, at +% 1) == ASCII_DOT
+            && byte_at(in source, at +% 2) == ASCII_DOT
+        {
+            at = at +% ELLIPSIS_BYTES;
+            tokens.push(punct_token(SysPunct::YpEllipsis, start, at));
+        } else {
+            let pair = double_punct(byte, byte_at(in source, at +% 1));
+            if pair != SysPunct::YpNothing {
+                at = at +% 2;
+                tokens.push(punct_token(pair, start, at));
+            } else {
+                let punct = single_punct(byte);
+                if punct == SysPunct::YpNothing {
+                    return refuse(SysRefusal::YrBadByte, SysSpan { start, end: start +% 1 });
+                }
+                at = at +% 1;
+                tokens.push(punct_token(punct, start, at));
+            }
+        }
+    }
+    tokens.push(token(SysTokenKind::YkEnd, at, at));
+    SysTokens { tokens, arena }
+}

@@ -65,6 +65,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
     cmd_build,
@@ -141,9 +142,9 @@ use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
-// Set (non-empty), `check` and the other passes print why they declined after
-// `NOT_YET`: the explanation of a decline for a survey, not part of its answer.
-const DECLINE_WHY_VARIABLE: Str = "VESPER_DECLINE_WHY";
+// With `DECLINE_WHY_VARIABLE` set (non-empty), `check` and the other passes print
+// why they declined after `NOT_YET`: the explanation of a decline for a survey,
+// not part of its answer.
 const DECLINE_WHY_SEPARATOR: Str = ": ";
 const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
@@ -328,6 +329,11 @@ pub fn dh_set_diagnostic_dawn(inout s.{diagnostic_dawn}: HostSession, dawn: Opti
     s.diagnostic_dawn = dawn;
 }
 
+// Keep why the load is declined in the session's text (`dh_text`).
+pub fn dh_set_explain(inout s.{explain}: HostSession) {
+    s.explain = true;
+}
+
 // Leave reporting of the package's load and check diagnostics to the caller.
 pub fn dh_set_quiet(inout s.{quiet}: HostSession) {
     s.quiet = true;
@@ -348,6 +354,25 @@ pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
 // Whether the loaded package carries `.vsys` libraries.
 pub fn dh_has_vsys(in s: HostSession) -> bool {
     s.vsys
+}
+
+// A root module that declares its libraries only in `// @export vsys`
+// directives has `.vsys` libraries too, as a native build reads it. A
+// directive the Bridge checker cannot take leaves the session as it is.
+pub fn dh_adopt_inline_imports(inout s.{graph, inline_vsys, vsys, vsys_target}: HostSession) {
+    if s.vsys {
+        return;
+    }
+    let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
+    if let Option::Some(texts) = direct_inline_sources(
+        in root,
+        in target_triple(s.vsys_target).as_bytes(),
+    ) {
+        if !texts.is_empty() {
+            s.vsys = true;
+            s.inline_vsys = texts;
+        }
+    }
 }
 
 // `text` on stdout (1) or stderr (2); a failed write is dropped
@@ -3021,7 +3046,9 @@ fn take_mirror(
     false
 }
 
-fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+fn session_vsys_sources(
+    in s.{graph, inline_vsys, vsys_target}: HostSession
+) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
     if s.inline_vsys.is_empty() {
         return Option::Some(imports);
@@ -3171,6 +3198,7 @@ fn vsys_run(
         command,
         exclusive,
         graph,
+        inline_vsys,
         include_tests,
         json,
         merged,
@@ -3200,9 +3228,18 @@ fn vsys_run(
 // error) or the checker declines or reports diagnostics for. It takes the
 // merged module out of the session.
 fn check_libraries(
-    inout s.{retry_package_check, explain, text, graph, merged, vsys_target, pairs}: HostSession
+    inout s.{
+        retry_package_check,
+        explain,
+        text,
+        graph,
+        inline_vsys,
+        merged,
+        vsys_target,
+        pairs
+    }: HostSession
 ) -> i64 eff [Ffi[StdFs]] {
-    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
+    let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };

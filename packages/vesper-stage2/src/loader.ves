@@ -28,6 +28,9 @@ use @vesper/check-data::util::{
     stage2_heap_room,
     stage2_heap_swap,
     stage2_lanes,
+    stage2_map,
+    stage2_release_map,
+    stage2_scratch_map,
     take_vector,
     work_vectors,
 };
@@ -2857,6 +2860,8 @@ fn scan_lexical_preludes(
     }
 }
 
+const PRELUDE_LANE_BYTES: u64 = 512 * 1024 * 1024;
+
 fn gather_preludes(in mods: Slice[ModEntry], workers: bool) -> PreludeMasks {
     let mut masks = empty_prelude_masks();
     if stage2_lanes() <= 1 || mods.len() < MIN_PREFLIGHT_MODULES {
@@ -2865,14 +2870,21 @@ fn gather_preludes(in mods: Slice[ModEntry], workers: bool) -> PreludeMasks {
         }
         return masks;
     }
-    let mut parts = ChunkSeq::with_capacity[Option[PreludeMasks]](mods.len());
-    for i in 0..mods.len() {
-        if workers {
-            parts.push(sink scan_threaded_preludes(in mods, i));
-        } else {
-            parts.push(sink scan_prelude_module(in mods, i));
-        }
-    }
+    let (parts, ceiling) = if workers {
+        stage2_scratch_map[Slice[ModEntry], PreludeMasks](
+            in mods,
+            mods.len(),
+            PRELUDE_LANE_BYTES,
+            scan_threaded_preludes,
+        )
+    } else {
+        stage2_scratch_map[Slice[ModEntry], PreludeMasks](
+            in mods,
+            mods.len(),
+            PRELUDE_LANE_BYTES,
+            scan_prelude_module,
+        )
+    };
     for i in 0..mods.len() {
         if let Option::Some(slot) = parts.try_get(i) {
             if let Option::Some(part) = slot {
@@ -2884,6 +2896,7 @@ fn gather_preludes(in mods: Slice[ModEntry], workers: bool) -> PreludeMasks {
             merge_preludes(inout masks, scan_preludes(in m.text.as_slice(), workers));
         }
     }
+    stage2_release_map(ceiling);
     masks
 }
 
@@ -5601,10 +5614,12 @@ fn inspect_one(in mods: Slice[ModEntry], index: u64) -> Option[SugarModuleSurfac
     Option::None
 }
 
+const SURFACE_LANE_BYTES: u64 = 384 * 1024 * 1024;
+
 fn inspect_modules(
     inout mods: ChunkSeq[ModEntry],
     in near: Slice[bool],
-) -> ChunkSeq[Option[SugarModuleSurface]] {
+) -> (ChunkSeq[Option[SugarModuleSurface]], u64) {
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get_mut(i) {
             let flags = m.preflight.load(MemoryOrder::Relaxed);
@@ -5618,13 +5633,14 @@ fn inspect_modules(
         }
     }
     if stage2_lanes() <= 1 || mods.len() < MIN_PREFLIGHT_MODULES {
-        return ChunkSeq::new[Option[SugarModuleSurface]]();
+        return (ChunkSeq::new[Option[SugarModuleSurface]](), 0);
     }
-    let mut surfaces = ChunkSeq::with_capacity[Option[SugarModuleSurface]](mods.len());
-    for i in 0..mods.len() {
-        surfaces.push(sink inspect_one(in mods.as_slice(), i));
-    }
-    surfaces
+    stage2_scratch_map[Slice[ModEntry], SugarModuleSurface](
+        in mods.as_slice(),
+        mods.len(),
+        SURFACE_LANE_BYTES,
+        inspect_one,
+    )
 }
 
 copy struct SugarUse {
@@ -5721,7 +5737,7 @@ fn prepare_sugar_graph_in_scratch(
     let mut sugar_policy_words = storage;
     let mut sugar_scopes = ChunkSeq::new[u8]();
     if possible_sugar {
-        let surfaces = inspect_modules(inout mods, in near_sugar.as_slice());
+        let (surfaces, ceiling) = inspect_modules(inout mods, in near_sugar.as_slice());
         for module in 0..mods.len() {
             let mut import_text = ChunkSeq::new[u8]();
             let mut usage = SugarUse { surface: false, imported: false, shadowed: false };
@@ -5757,6 +5773,9 @@ fn prepare_sugar_graph_in_scratch(
             }
             imports.push(sink import_text);
             uses.push(usage);
+        }
+        if ceiling != 0 {
+            stage2_release_map(ceiling);
         }
         if !catalogue.is_empty() {
             let mut index = ChunkSeq::new[u8]();

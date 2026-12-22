@@ -1,0 +1,183 @@
+// The symbolic shadow of a run, for concolic search (`vesper fuzz`). A value
+// computed from a drawn choice carries the number of the expression node that
+// computes it (`Val.sym`, 0 for a concrete value), and each branch on such a
+// value is recorded with the direction it took.
+
+use super::arith::{
+    B_ADD,
+    B_AND,
+    B_BAND,
+    B_BOR,
+    B_BSHL,
+    B_BSHR,
+    B_BXOR,
+    B_DIV,
+    B_EQ,
+    B_GE,
+    B_LOR,
+    B_MUL,
+    B_OR,
+    B_REM,
+    B_SHL,
+    B_SHR,
+    B_SUB,
+    B_WADD,
+    B_WMUL,
+    B_WSHL,
+    B_WSHR,
+    B_WSUB,
+    B_XOR,
+    K_I32,
+    K_I64,
+    is_signed,
+};
+use super::machine::{M, T_BOOL, Val};
+
+// An expression node is `op, kind, a, b, k`: `op` is a binary operator code
+// (`B_*`) or one of these, `kind` the integer kind of its operands (or
+// `T_BOOL`), `a` and `b` operand nodes and `k` a constant.
+pub const SYM_NODE_WORDS: u64 = 5;
+// `k` is the number of the draw the value is.
+pub const SYM_DRAW: u64 = 100;
+// `k` is the value's bit pattern.
+pub const SYM_CONST: u64 = 101;
+// `a` converted to `kind`, extended by the signedness of its own kind.
+pub const SYM_CAST: u64 = 102;
+// Boolean not, bitwise not and negation of `a`.
+pub const SYM_NOT: u64 = 103;
+pub const SYM_INV: u64 = 104;
+pub const SYM_NEG: u64 = 105;
+
+// A path step is `node, taken, site`.
+pub const SYM_STEP_WORDS: u64 = 3;
+
+// Past these a run's values are concrete and its branches unrecorded.
+const MAX_NODES: u64 = 65536;
+const MAX_STEPS: u64 = 1024;
+
+fn node(inout machine.{sym_nodes}: M, op: u64, kind: u64, a: u32, b: u32, k: u64) -> u32 {
+    let count = machine.sym_nodes.len() / SYM_NODE_WORDS;
+    if count >= MAX_NODES {
+        return 0;
+    }
+    machine.sym_nodes.push(op);
+    machine.sym_nodes.push(kind);
+    machine.sym_nodes.push(widen_u64(a));
+    machine.sym_nodes.push(widen_u64(b));
+    machine.sym_nodes.push(k);
+    // Node numbers start at 1.
+    wrapping_u32(count +% 1)
+}
+
+// The node of `value`: its own, or a constant of its bit pattern.
+fn operand(inout machine.{sym_nodes}: M, value: Val) -> u32 {
+    if value.sym != 0 {
+        return value.sym;
+    }
+    node(inout machine, SYM_CONST, widen_u64(value.tag), 0, 0, value.payload)
+}
+
+fn scalar(value: Val) -> bool {
+    value.tag <= K_I32 || value.tag == T_BOOL
+}
+
+// Division and remainder are solved for unsigned operands only, and the other
+// operators outside this list are left concrete.
+fn modeled(op: u8, kind: u8) -> bool {
+    if op == B_ADD || op == B_SUB || op == B_MUL || op == B_WADD || op == B_WSUB || op == B_WMUL {
+        return true;
+    }
+    if op == B_DIV || op == B_REM {
+        return !is_signed(kind);
+    }
+    if op == B_SHL || op == B_SHR || op == B_WSHL || op == B_WSHR || op == B_BSHL || op == B_BSHR {
+        return true;
+    }
+    if op == B_AND || op == B_OR || op == B_XOR || op == B_BAND || op == B_BOR || op == B_BXOR {
+        return true;
+    }
+    op >= B_EQ && op <= B_LOR
+}
+
+fn shifts(op: u8) -> bool {
+    op == B_SHL || op == B_SHR || op == B_WSHL || op == B_WSHR || op == B_BSHL || op == B_BSHR
+}
+
+// `result` of `lhs op rhs`, carrying its expression when an operand does.
+pub fn binary(inout machine.{sym_nodes}: M, op: u8, lhs: Val, rhs: Val, result: Val) -> Val {
+    if lhs.sym == 0 && rhs.sym == 0 {
+        return result;
+    }
+    if !scalar(lhs) || !scalar(rhs) || !scalar(result) {
+        return result;
+    }
+    // The kind the machine computes in: the left operand's for a shift, else
+    // the one that is not the literal default.
+    let kind = if lhs.tag == T_BOOL {
+        T_BOOL
+    } else if shifts(op) || lhs.tag != K_I64 {
+        lhs.tag
+    } else {
+        rhs.tag
+    };
+    if !modeled(op, kind) {
+        return result;
+    }
+    let a = operand(inout machine, lhs);
+    let b = operand(inout machine, rhs);
+    let mut shadowed = result;
+    shadowed.sym = node(inout machine, widen_u64(op), widen_u64(kind), a, b, 0);
+    shadowed
+}
+
+// `result` of the unary operator `op` (`SYM_NOT`, `SYM_INV`, `SYM_NEG` or
+// `SYM_CAST`) on `value`.
+pub fn unary(inout machine.{sym_nodes}: M, op: u64, value: Val, result: Val) -> Val {
+    if value.sym == 0 || !scalar(result) {
+        return result;
+    }
+    let mut shadowed = result;
+    shadowed.sym = node(inout machine, op, widen_u64(result.tag), value.sym, 0, 0);
+    shadowed
+}
+
+// The drawn `value` as the symbolic draw `index`.
+pub fn draw(inout machine.{sym_nodes}: M, index: u64, value: Val) -> Val {
+    let mut shadowed = value;
+    shadowed.sym = node(inout machine, SYM_DRAW, widen_u64(value.tag), 0, 0, index);
+    shadowed
+}
+
+// A branch of the block or pattern `site` on the expression `condition`.
+pub fn step(inout machine.{sym_path}: M, condition: u32, taken: bool, site: u64) {
+    if condition == 0 || machine.sym_path.len() / SYM_STEP_WORDS >= MAX_STEPS {
+        return;
+    }
+    machine.sym_path.push(widen_u64(condition));
+    machine.sym_path.push(if taken { 1 } else { 0 });
+    machine.sym_path.push(site);
+}
+
+// A test of the symbolic `value` against an integer pattern's bits.
+pub fn pattern(inout machine.{sym_nodes, sym_path}: M, value: Val, literal: u64, site: u64) {
+    if value.sym == 0 {
+        return;
+    }
+    let constant = node(inout machine, SYM_CONST, widen_u64(value.tag), 0, 0, literal);
+    let kind = widen_u64(value.tag);
+    let equals = node(inout machine, widen_u64(B_EQ), kind, value.sym, constant, 0);
+    step(inout machine, equals, value.payload == literal, site);
+}
+
+// The expression nodes and the path of a probing run.
+pub fn nodes(in machine: M) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.extend(in machine.sym_nodes.as_slice());
+    words
+}
+
+pub fn path(in machine: M) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.extend(in machine.sym_path.as_slice());
+    words
+}

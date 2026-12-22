@@ -252,6 +252,103 @@ pub fn integer_suffix_start(in src: Slice[u8], start: u64, end: u64) -> u64 {
     end
 }
 
+// The width in bits of the integer kind spelled `at..end` (`u8` to `u128`,
+// `usize` and their signed counterparts).
+const BYTE_SPELLING_BYTES: u64 = 2;
+const NARROW_SPELLING_BYTES: u64 = 3;
+const WIDE_SPELLING_BYTES: u64 = 4;
+const BYTE_KIND_BITS: u64 = 8;
+const HALF_KIND_BITS: u64 = 16;
+const WORD_KIND_BITS: u64 = 32;
+const LONG_KIND_BITS: u64 = 64;
+pub const WIDE_KIND_BITS: u64 = 128;
+const SPELLS_ONE: u8 = 49;
+const SPELLS_THREE: u8 = 51;
+
+pub fn integer_kind_bits(in src: Slice[u8], at: u64, end: u64) -> u64 {
+    let len = end -% at;
+    if len == BYTE_SPELLING_BYTES {
+        BYTE_KIND_BITS
+    } else if len == NARROW_SPELLING_BYTES {
+        let digit = byte(in src, inc(at));
+        if digit == SPELLS_ONE {
+            HALF_KIND_BITS
+        } else if digit == SPELLS_THREE {
+            WORD_KIND_BITS
+        } else {
+            LONG_KIND_BITS
+        }
+    } else if len == WIDE_SPELLING_BYTES {
+        WIDE_KIND_BITS
+    } else {
+        LONG_KIND_BITS
+    }
+}
+
+// The value of `u64::MAX`, `i8::MIN` and the other bounds of the integer
+// kinds: the two words of its magnitude, and whether it is negative.
+pub copy struct IntegerBound {
+    pub lo: u64,
+    pub hi: u64,
+    pub negative: bool,
+}
+
+// "MAX" and "MIN" as little-endian words.
+const BOUND_NAME_BYTES: u64 = 3;
+const NAMES_MAX: u64 = 0x58414d;
+const NAMES_MIN: u64 = 0x4e494d;
+const SPELLS_SIGNED: u8 = 105;
+
+const ALL_ONES: u64 = 18446744073709551615;
+
+// The two words of the `bits`-bit number whose bits are all set.
+fn all_set(bits: u64) -> (u64, u64) {
+    let low = if bits >= LONG_KIND_BITS {
+        ALL_ONES
+    } else {
+        shl(1, narrow(bits)) -% 1
+    };
+    let high = if bits > LONG_KIND_BITS {
+        ALL_ONES >>% narrow(WIDE_KIND_BITS -% bits)
+    } else {
+        0
+    };
+    (low, high)
+}
+
+// The bound that the kind spelled `kind..kind_end` and the name spelled
+// `name..name_end` make, or `None` when they are not an integer kind and
+// `MAX` or `MIN`.
+pub fn integer_bound(
+    in src: Slice[u8],
+    kind: u64,
+    kind_end: u64,
+    name: u64,
+    name_end: u64,
+) -> Option[IntegerBound] {
+    if integer_suffix_end(in src, kind) != kind_end || add(name, BOUND_NAME_BYTES) != name_end {
+        return Option::None;
+    }
+    let spelled = word_at(in src, name, BOUND_NAME_BYTES);
+    if spelled != NAMES_MAX && spelled != NAMES_MIN {
+        return Option::None;
+    }
+    let signed = byte(in src, kind) == SPELLS_SIGNED;
+    let bits = integer_kind_bits(in src, kind, kind_end);
+    // A signed bound keeps the top bit for the sign: its maximum is every
+    // bit below it, and the magnitude of its minimum is one more.
+    let (lo, hi) = all_set(if signed { bits -% 1 } else { bits });
+    if spelled == NAMES_MAX {
+        return Option::Some(IntegerBound { lo, hi, negative: false });
+    }
+    if !signed {
+        return Option::Some(IntegerBound { lo: 0, hi: 0, negative: false });
+    }
+    let lo_up = lo +% 1;
+    let hi_up = if lo_up == 0 { hi +% 1 } else { hi };
+    Option::Some(IntegerBound { lo: lo_up, hi: hi_up, negative: true })
+}
+
 pub fn float_suffix_end(in src: Slice[u8], at: u64) -> u64 {
     let suffix = word_at(in src, at, 3);
     let binary32: u64 = 0x323366;

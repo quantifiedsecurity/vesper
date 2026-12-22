@@ -27,6 +27,7 @@ use @vesper/crucible::{
     fuzzer_observe,
     fuzzer_seed,
     fuzzer_stats,
+    fuzzer_suggest,
     shrinker_best,
     shrinker_candidate,
     shrinker_new,
@@ -42,6 +43,7 @@ use self::service::{
     CallStatus,
     CoverageRun,
     Outcome,
+    TapeAnswer,
     TapeStatus,
     coverage_run,
     eval,
@@ -52,7 +54,9 @@ use self::service::{
 use self::source::{
     DEFAULT_MAX_DRAWS,
     MAX_TAPE_LEN,
+    Probe,
     Source,
+    probe_cmp,
     probe_edge,
     probe_features,
     source_is_random,
@@ -66,6 +70,13 @@ use self::source::{
 // What the campaign configures besides the plan (`FuzzConfig::default()`).
 const INITIAL_RANDOM: u64 = 64;
 const MAX_SOLVER_CANDIDATES: u64 = 256;
+// The words of one transition (`slot, hits`) and of one comparison
+// (`site, kind, lhs, rhs`) in a tape case's answer.
+const EDGE_WORDS: u64 = 2;
+const COMPARISON_WORDS: u64 = 4;
+// The tape runs a campaign solves, and those of them that were discarded.
+const MAX_SOLVES: u64 = 128;
+const MAX_DISCARDED_SOLVES: u64 = 16;
 // The shrinker's run budget (`ShrinkConfig::default()`).
 const SHRINK_MAX_RUNS: u64 = 20000;
 // The longest class of an evaluator error kept in a failure kind.
@@ -761,9 +772,28 @@ fn contract_native(
     }
 }
 
+// Feeds the evaluator's block transitions and comparisons of one tape case to
+// the fuzzer, as the native path feeds its coverage counters.
+fn observe_tape(inout probe: Probe, in answer: TapeAnswer) {
+    let edges = answer.edges.len() / EDGE_WORDS;
+    for i in 0..edges {
+        let slot = answer.edges.try_get(i *% EDGE_WORDS).unwrap_or(0);
+        let hits = answer.edges.try_get((i *% EDGE_WORDS) +% 1).unwrap_or(0);
+        probe_edge(inout probe, slot, hits);
+    }
+    let comparisons = answer.comparisons.len() / COMPARISON_WORDS;
+    for i in 0..comparisons {
+        let at = i *% COMPARISON_WORDS;
+        let site = answer.comparisons.try_get(at).unwrap_or(0);
+        let kind = answer.comparisons.try_get(at +% 1).unwrap_or(0);
+        let lhs = answer.comparisons.try_get(at +% 2).unwrap_or(0);
+        let rhs = answer.comparisons.try_get(at +% 3).unwrap_or(0);
+        let _ = probe_cmp(inout probe, site, kind, lhs, rhs);
+    }
+}
+
 // One run of a tape target: the compiler draws the choices and answers how
-// the case ended. The number of choices stands for coverage, which the
-// evaluator does not report.
+// the case ended.
 fn tape_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate: Fate)
     eff [Ffi[StdFs], Ffi[StdProcess]] {
     let prefix = source_prefix(in src);
@@ -774,13 +804,14 @@ fn tape_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate
         source_seed(in src),
         source_is_random(in src),
         false,
+        false,
     );
     if answer.status == TapeStatus::Broken {
         set_panic(inout fate, in answer.message.as_slice());
         return;
     }
     source_record(inout src, in answer.words.as_slice(), in answer.maxes.as_slice());
-    probe_edge(inout src.probe, answer.words.len(), 1);
+    observe_tape(inout src.probe, in answer);
     if answer.status == TapeStatus::Discarded {
         set_invalid(inout fate, Invalid::Rejected);
     } else if answer.status == TapeStatus::Failed {
@@ -872,6 +903,33 @@ fn keep(
     );
 }
 
+// Concolic search of one tape run: the compiler replays it with the draws
+// symbolic and solves its branches, and the fuzzer runs each tape it finds.
+fn suggest_solved(
+    inout c: Compiler,
+    in plan: Plan,
+    inout f.{suggested, suggested_off}: Fuzzer,
+    in src: Source,
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let answer = tape_case(
+        inout c,
+        in plan.name.as_slice(),
+        in src.realized.as_slice(),
+        source_seed(in src),
+        false,
+        false,
+        true,
+    );
+    let mut start: u64 = 0;
+    for i in 0..answer.solved_ends.len() {
+        let end = answer.solved_ends.try_get(i).unwrap_or(start);
+        if start <= end && end <= answer.solved.len() {
+            fuzzer_suggest(inout f, in answer.solved.as_slice()[start..end]);
+        }
+        start = end;
+    }
+}
+
 // Run the campaign: `Fuzzer` picks every run, this loop runs the property.
 pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value]) -> Report
     eff [Ffi[StdFs], Ffi[StdProcess]] {
@@ -893,6 +951,9 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
         detail: ChunkSeq::new[u8](),
         found_at: 0,
     };
+    let solving = plan.tape && !plan.random;
+    let mut solves: u64 = 0;
+    let mut discarded_solves: u64 = 0;
     loop {
         if !fuzzer_next(inout machine) {
             break;
@@ -908,6 +969,17 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
             features = probe_features(in run.src.probe, true);
         }
         let observed = fuzzer_observe(inout machine, run.fate.verdict, in features.as_slice());
+        // A run that reached new code, and a few an `assume_guard` discarded,
+        // are solved for the branches they did not take.
+        let discarded = run.fate.verdict == Verdict::Invalid
+            && discarded_solves < MAX_DISCARDED_SOLVES;
+        if solving && solves < MAX_SOLVES && (observed == Observed::NewCoverage || discarded) {
+            solves = solves +% 1;
+            if discarded {
+                discarded_solves = discarded_solves +% 1;
+            }
+            suggest_solved(inout c, in plan, inout machine, in run.src);
+        }
         if observed == Observed::NewCoverage {
             keep(inout machine, in run.src);
         } else if observed == Observed::Failure {

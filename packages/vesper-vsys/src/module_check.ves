@@ -1,0 +1,1150 @@
+// `read_sys_module`: the `SysModuleIr` of a `sys module` file on one target.
+// Every name resolves, every constant has its value, every `c struct` its
+// layout, and every declaration keeps the rules its callers rely on: a value C
+// may write is one Vesper can hold, and every slice has its length.
+use self::{is_bare_link_name, is_pkg_config};
+use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
+use self::module_eval::{
+    Evaluator,
+    SysWidth,
+    constant_value,
+    evaluate,
+    evaluate_count,
+    fits,
+    integer_width,
+    low_bits,
+    new_evaluator,
+    struct_layout,
+    to_word,
+    type_layout,
+    variant_value,
+    width_of,
+};
+use self::module_ir::{
+    SYS_NONE,
+    SysAlias,
+    SysErrorContract,
+    SysExprKind,
+    SysFun,
+    SysGroup,
+    SysLengthUnit,
+    SysLinkKind,
+    SysMode,
+    SysModuleIr,
+    SysName,
+    SysParameter,
+    SysRange,
+    SysScalar,
+    SysSpan,
+    SysStructKind,
+    SysTypeKind,
+    SysTypeNode,
+    alias_at,
+    const_at,
+    enum_at,
+    expr_at,
+    field_at,
+    fun_at,
+    group_at,
+    opaque_at,
+    param_at,
+    resource_at,
+    sentinel_at,
+    signature_at,
+    struct_at,
+    type_at,
+    variant_at,
+};
+use self::module_names::{
+    find_alias,
+    find_const,
+    find_enum,
+    find_group,
+    find_opaque,
+    find_parameter,
+    find_resource,
+    find_signature,
+    find_struct,
+    name_is,
+    same_name,
+    scalar_named,
+};
+use self::module_parse::parse_declarations;
+use self::module_target::{SysTarget, resolve_scalar};
+
+const WORD_BITS: u64 = 64;
+const ALL_ONES: u64 = 18446744073709551615;
+// An interface id is 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12.
+const IID_BYTES: u64 = 36;
+const IID_FIRST_HYPHEN: u64 = 8;
+const IID_SECOND_HYPHEN: u64 = 13;
+const IID_THIRD_HYPHEN: u64 = 18;
+const IID_FOURTH_HYPHEN: u64 = 23;
+const ASCII_HYPHEN: u8 = 45;
+// How deeply struct and alias chains are followed.
+const MAX_CHAIN: u64 = 128;
+
+// ---------------------------------------------------------------------------
+// Declared names.
+
+fn is_reserved_name(in ir: SysModuleIr, name: SysName) -> bool {
+    scalar_named(in ir, name).is_some()
+        || name_is(in ir, name, in "f32")
+        || name_is(in ir, name, in "f64")
+        || name_is(in ir, name, in "bool")
+        || name_is(in ir, name, in "c_bool32")
+        || name_is(in ir, name, in "c_void")
+        || name_is(in ir, name, in "ForeignWord")
+        || name_is(in ir, name, in "ForeignPtr")
+        || name_is(in ir, name, in "ForeignMutPtr")
+        || name_is(in ir, name, in "Option")
+        || name_is(in ir, name, in "Unit")
+        || name_is(in ir, name, in "CStr")
+        || name_is(in ir, name, in "CWStr")
+        || name_is(in ir, name, in "CStrArray")
+        || name_is(in ir, name, in "Validated")
+        || name_is(in ir, name, in "AssumeValid")
+        || name_is(in ir, name, in "RawEnum")
+}
+
+// Adds `name` to the names of one namespace, refusing a repeat.
+fn declare(in ir: SysModuleIr, inout names: ChunkSeq[SysName], name: SysName, span: SysSpan)
+    eff [Fail[ModuleError]] {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(other) => if same_name(in ir, other, name) {
+                return refuse_name(SysRefusal::YrDuplicateName, span, name);
+            },
+            Option::None => (),
+        }
+    }
+    names.push(name);
+}
+
+fn declare_type(in ir: SysModuleIr, inout names: ChunkSeq[SysName], name: SysName, span: SysSpan)
+    eff [Fail[ModuleError]] {
+    if is_reserved_name(in ir, name) {
+        return refuse_name(SysRefusal::YrDuplicateName, span, name);
+    }
+    declare(in ir, inout names, name, span);
+}
+
+fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
+    let mut types: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+    for i in 0..ir.aliases.len() {
+        let item = alias_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.opaques.len() {
+        let item = opaque_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.enums.len() {
+        let item = enum_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.structs.len() {
+        let item = struct_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.resources.len() {
+        let item = resource_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.signatures.len() {
+        let item = signature_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    for i in 0..ir.groups.len() {
+        let item = group_at(in ir, i);
+        declare_type(in ir, inout types, item.name, item.span);
+    }
+    let mut values: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+    for i in 0..ir.consts.len() {
+        let item = const_at(in ir, i);
+        declare(in ir, inout values, item.name, item.span);
+    }
+    for i in 0..ir.funs.len() {
+        let item = fun_at(in ir, i);
+        if item.group == SYS_NONE {
+            declare(in ir, inout values, item.name, item.span);
+        }
+    }
+    check_member_names(in ir);
+}
+
+// Variants, fields, parameters and methods are unique in their declaration.
+fn check_member_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
+    for i in 0..ir.enums.len() {
+        let range = enum_at(in ir, i).variants;
+        let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+        for v in range.start..(range.start +% range.count) {
+            let item = variant_at(in ir, v);
+            declare(in ir, inout names, item.name, item.span);
+        }
+    }
+    for i in 0..ir.structs.len() {
+        let range = struct_at(in ir, i).fields;
+        let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+        for f in range.start..(range.start +% range.count) {
+            let item = field_at(in ir, f);
+            declare(in ir, inout names, item.name, item.span);
+        }
+    }
+    for i in 0..ir.funs.len() {
+        check_parameter_names(in ir, fun_at(in ir, i).params);
+    }
+    for i in 0..ir.signatures.len() {
+        check_parameter_names(in ir, signature_at(in ir, i).params);
+    }
+    for i in 0..ir.groups.len() {
+        let range = group_at(in ir, i).methods;
+        let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+        for m in range.start..(range.start +% range.count) {
+            let item = fun_at(in ir, m);
+            declare(in ir, inout names, item.name, item.span);
+        }
+    }
+}
+
+fn check_parameter_names(in ir: SysModuleIr, range: SysRange) eff [Fail[ModuleError]] {
+    let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+    for i in range.start..(range.start +% range.count) {
+        let item = param_at(in ir, i);
+        declare(in ir, inout names, item.name, item.span);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type names.
+
+fn set_type(inout types: ChunkSeq[SysTypeNode], i: u64, node: SysTypeNode) {
+    let _ = types.try_set(i, node);
+}
+
+// What the name of the `Named` type `node` declares.
+fn named_type(in ir: SysModuleIr, node: SysTypeNode) -> SysTypeNode eff [Fail[ModuleError]] {
+    let mut resolved = node;
+    match find_opaque(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = SysTypeKind::YtOpaque;
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    match find_enum(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = if enum_at(in ir, item).flags {
+                SysTypeKind::YtFlags
+            } else {
+                SysTypeKind::YtEnum
+            };
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    match find_struct(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = SysTypeKind::YtStruct;
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    match find_resource(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = if resource_at(in ir, item).mapping {
+                SysTypeKind::YtMapping
+            } else {
+                SysTypeKind::YtResource
+            };
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    match find_signature(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = SysTypeKind::YtSignature;
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    match find_group(in ir, node.name) {
+        Option::Some(item) => {
+            resolved.kind = SysTypeKind::YtGroup;
+            resolved.item = item;
+            return resolved;
+        },
+        Option::None => (),
+    }
+    refuse_name(SysRefusal::YrUnknownName, node.span, node.name)
+}
+
+// The type an alias stands for, through any chain of aliases.
+fn alias_target(in ir: SysModuleIr, start: SysAlias) -> SysTypeNode eff [Fail[ModuleError]] {
+    let mut alias = start;
+    for _ in 0..MAX_CHAIN {
+        let node = type_at(in ir, alias.ty);
+        if node.kind != SysTypeKind::YtNamed {
+            return node;
+        }
+        match find_alias(in ir, node.name) {
+            Option::Some(next) => alias = alias_at(in ir, next),
+            Option::None => return named_type(in ir, node),
+        }
+    }
+    refuse_name(SysRefusal::YrAliasCycle, start.span, start.name)
+}
+
+// Gives every C scalar alias its width and every type name what it declares.
+fn resolve_types(inout ir: SysModuleIr, target: SysTarget) eff [Fail[ModuleError]] {
+    for i in 0..ir.types.len() {
+        let mut node = type_at(in ir, i);
+        if node.kind == SysTypeKind::YtInteger {
+            node.scalar = resolve_scalar(node.scalar, target);
+            set_type(inout ir.types, i, node);
+        }
+    }
+    for i in 0..ir.types.len() {
+        let node = type_at(in ir, i);
+        if node.kind == SysTypeKind::YtNamed {
+            let resolved = match find_alias(in ir, node.name) {
+                Option::Some(item) => {
+                    let mut stands = alias_target(in ir, alias_at(in ir, item));
+                    stands.span = node.span;
+                    stands
+                },
+                Option::None => named_type(in ir, node),
+            };
+            set_type(inout ir.types, i, resolved);
+        }
+    }
+    for i in 0..ir.exprs.len() {
+        let mut node = expr_at(in ir, i);
+        if node.kind == SysExprKind::YxCast {
+            node.scalar = resolve_scalar(node.scalar, target);
+            let _ = ir.exprs.try_set(i, node);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values.
+
+fn require_integer(in e: Evaluator, ty: u64) eff [Fail[ModuleError]] {
+    let _ = integer_width(in e, ty);
+}
+
+fn evaluate_enums(inout e: Evaluator) eff [Fail[ModuleError]] {
+    for i in 0..e.ir.enums.len() {
+        let item = enum_at(in e.ir, i);
+        let width = integer_width(in e, item.ty);
+        if item.flags && width.signed {
+            return refuse_name(SysRefusal::YrUnsignedCarrier, item.span, item.name);
+        }
+        let range = item.variants;
+        for v in range.start..(range.start +% range.count) {
+            let value = variant_value(inout e, i, v);
+            if !item.flags {
+                for earlier in range.start..v {
+                    let other = variant_at(in e.ir, earlier);
+                    if to_word(other.value) == to_word(value) {
+                        let variant = variant_at(in e.ir, v);
+                        return refuse_name(
+                            SysRefusal::YrDuplicateDiscriminant,
+                            variant.span,
+                            variant.name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A sentinel is a bit pattern of its carrier: `-1` names all ones in an
+// unsigned carrier too.
+fn evaluate_sentinels(inout e: Evaluator, range: SysRange, width: SysWidth)
+    eff [Fail[ModuleError]] {
+    let signed = SysWidth { bits: width.bits, signed: true };
+    let unsigned = SysWidth { bits: width.bits, signed: false };
+    for i in range.start..(range.start +% range.count) {
+        let mut sentinel = sentinel_at(in e.ir, i);
+        let value = evaluate(inout e, sentinel.expr, width, SYS_NONE);
+        if !fits(value, signed) && !fits(value, unsigned) {
+            return refuse(SysRefusal::YrConstRange, expr_at(in e.ir, sentinel.expr).span);
+        }
+        sentinel.value = value;
+        let _ = e.ir.sentinels.try_set(i, sentinel);
+    }
+}
+
+fn evaluate_declarations(inout e: Evaluator) eff [Fail[ModuleError]] {
+    for i in 0..e.ir.consts.len() {
+        let _ = constant_value(inout e, i);
+    }
+    evaluate_enums(inout e);
+    for i in 0..e.ir.structs.len() {
+        let _ = struct_layout(inout e, i);
+    }
+    for i in 0..e.ir.resources.len() {
+        let item = resource_at(in e.ir, i);
+        let width = if item.mapping {
+            width_of(in e, SysScalar::YcUsize)
+        } else {
+            integer_width(in e, item.ty)
+        };
+        evaluate_sentinels(inout e, item.sentinels, width);
+    }
+    // Array lengths of types no struct reaches.
+    for i in 0..e.ir.types.len() {
+        let node = type_at(in e.ir, i);
+        if node.kind == SysTypeKind::YtArray && node.length == 0 {
+            let _ = type_layout(inout e, i);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which values need validation before Vesper can hold them.
+
+// Whether some bit pattern C can put in a value of type `ty` is not a value of
+// the Vesper type. A `c union` reads each arm through a checked method, so it
+// is total whatever its arms hold.
+fn partial(in ir: SysModuleIr, ty: u64, depth: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtBool
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtResource
+        | SysTypeKind::YtMapping
+        | SysTypeKind::YtForeignPtr
+        | SysTypeKind::YtForeignMutPtr
+        | SysTypeKind::YtSignature => true,
+        SysTypeKind::YtArray => partial(in ir, node.inner, depth +% 1),
+        SysTypeKind::YtStruct => {
+            let decl = struct_at(in ir, node.item);
+            if decl.kind != SysStructKind::YsCStruct || depth >= MAX_CHAIN {
+                return false;
+            }
+            for i in decl.fields.start..(decl.fields.start +% decl.fields.count) {
+                if partial(in ir, field_at(in ir, i).ty, depth +% 1) {
+                    return true;
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameters.
+
+fn is_integer(in ir: SysModuleIr, ty: u64) -> bool {
+    type_at(in ir, ty).kind == SysTypeKind::YtInteger
+}
+
+fn is_pointer_kind(kind: SysTypeKind) -> bool {
+    kind == SysTypeKind::YtPointerConst
+        || kind == SysTypeKind::YtPointerMut
+        || kind == SysTypeKind::YtPointerOut
+}
+
+// The pointer type a parameter of type `ty` passes, bare or in an `Option`.
+fn pointer_of(in ir: SysModuleIr, ty: u64) -> Option[SysTypeNode] {
+    let node = type_at(in ir, ty);
+    if is_pointer_kind(node.kind) {
+        return Option::Some(node);
+    }
+    if node.kind == SysTypeKind::YtOption {
+        let inner = type_at(in ir, node.inner);
+        if is_pointer_kind(inner.kind) {
+            return Option::Some(inner);
+        }
+    }
+    Option::None
+}
+
+// What may be behind a pointer: the value, or each element of a slice.
+fn check_pointee(in ir: SysModuleIr, pointer: SysTypeNode, span: SysSpan) eff [Fail[ModuleError]] {
+    let mut pointee = type_at(in ir, pointer.inner);
+    let mut ty = pointer.inner;
+    if pointee.kind == SysTypeKind::YtSlice {
+        ty = pointee.inner;
+        pointee = type_at(in ir, ty);
+    }
+    match pointee.kind {
+        SysTypeKind::YtInteger
+        | SysTypeKind::YtFloat32
+        | SysTypeKind::YtFloat64
+        | SysTypeKind::YtBool
+        | SysTypeKind::YtCBool32
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags
+        | SysTypeKind::YtStruct
+        | SysTypeKind::YtResource
+        | SysTypeKind::YtForeignWord
+        | SysTypeKind::YtForeignPtr
+        | SysTypeKind::YtForeignMutPtr
+        | SysTypeKind::YtSignature
+        | SysTypeKind::YtCVoid
+        | SysTypeKind::YtOpaque => (),
+        SysTypeKind::YtOption => {
+            let inner = type_at(in ir, pointee.inner);
+            if inner.kind != SysTypeKind::YtResource
+                && inner.kind != SysTypeKind::YtForeignPtr
+                && inner.kind != SysTypeKind::YtForeignMutPtr
+                && inner.kind != SysTypeKind::YtSignature
+            {
+                return refuse(SysRefusal::YrParameterType, span);
+            }
+        },
+        _ => return refuse(SysRefusal::YrParameterType, span),
+    }
+    if pointer.kind == SysTypeKind::YtPointerConst {
+        return ();
+    }
+    // C writes this memory, so every bit pattern it can write must be a value.
+    match pointee.kind {
+        SysTypeKind::YtResource
+        | SysTypeKind::YtForeignPtr
+        | SysTypeKind::YtForeignMutPtr
+        | SysTypeKind::YtSignature => refuse(SysRefusal::YrNonTotalResult, span),
+        SysTypeKind::YtBool | SysTypeKind::YtEnum | SysTypeKind::YtStruct => {
+            if partial(in ir, ty, 0) {
+                refuse(SysRefusal::YrUnvalidatedWrite, span)
+            }
+        },
+        _ => (),
+    }
+}
+
+fn check_mode(expected: SysMode, mode: SysMode, span: SysSpan) eff [Fail[ModuleError]] {
+    if mode != expected {
+        refuse(SysRefusal::YrParameterMode, span)
+    }
+}
+
+fn check_borrow_mode(mode: SysMode, span: SysSpan) eff [Fail[ModuleError]] {
+    if mode != SysMode::YmUnmoded && mode != SysMode::YmIn {
+        refuse(SysRefusal::YrParameterMode, span)
+    }
+}
+
+// The mode a parameter's type allows. `userdata` marks the context pointer of
+// an `@userdata` callback, which is passed unmoded. A pointer C passes to a
+// `signature` may be unmoded: the Vesper function receives the address.
+fn check_parameter_type(in ir: SysModuleIr, param: SysParameter, userdata: bool, signature: bool)
+    eff [Fail[ModuleError]] {
+    let span = param.span;
+    let mut node = type_at(in ir, param.ty);
+    let optional = node.kind == SysTypeKind::YtOption;
+    if optional {
+        node = type_at(in ir, node.inner);
+    }
+    match node.kind {
+        SysTypeKind::YtPointerConst | SysTypeKind::YtPointerMut | SysTypeKind::YtPointerOut => {
+            if userdata {
+                let pointee = type_at(in ir, node.inner);
+                if (pointee.kind != SysTypeKind::YtCVoid
+                    && !(pointee.kind == SysTypeKind::YtInteger
+                        && pointee.scalar == SysScalar::YcU8))
+                    || node.kind == SysTypeKind::YtPointerOut
+                {
+                    return refuse(SysRefusal::YrUserdataCoupling, span);
+                }
+                check_borrow_mode(param.mode, span);
+            } else {
+                let expected = if node.kind == SysTypeKind::YtPointerConst {
+                    SysMode::YmIn
+                } else if node.kind == SysTypeKind::YtPointerMut {
+                    SysMode::YmInout
+                } else {
+                    SysMode::YmOut
+                };
+                if !(signature && param.mode == SysMode::YmUnmoded) {
+                    check_mode(expected, param.mode, span);
+                }
+                check_pointee(in ir, node, span);
+            }
+        },
+        SysTypeKind::YtResource => {
+            if param.mode == SysMode::YmOut
+                || param.mode == SysMode::YmNocapture
+                || param.mode == SysMode::YmRetain
+                || optional
+            {
+                return refuse(SysRefusal::YrParameterMode, span);
+            }
+        },
+        SysTypeKind::YtMapping => {
+            if optional
+                || (param.mode != SysMode::YmUnmoded
+                    && param.mode != SysMode::YmIn
+                    && param.mode != SysMode::YmInout
+                    && param.mode != SysMode::YmSink)
+            {
+                return refuse(SysRefusal::YrParameterMode, span);
+            }
+        },
+        SysTypeKind::YtSignature => {
+            let callback = signature_at(in ir, node.item).callback;
+            if param.mode != SysMode::YmUnmoded
+                && !(callback
+                    && (param.mode == SysMode::YmNocapture || param.mode == SysMode::YmRetain))
+            {
+                return refuse(SysRefusal::YrParameterMode, span);
+            }
+        },
+        SysTypeKind::YtCStr | SysTypeKind::YtCWStr => check_borrow_mode(param.mode, span),
+        SysTypeKind::YtCStrArray => {
+            if optional {
+                return refuse(SysRefusal::YrParameterType, span);
+            }
+            check_borrow_mode(param.mode, span);
+        },
+        SysTypeKind::YtForeignPtr | SysTypeKind::YtForeignMutPtr =>
+            check_borrow_mode(param.mode, span),
+        SysTypeKind::YtInteger
+        | SysTypeKind::YtFloat32
+        | SysTypeKind::YtFloat64
+        | SysTypeKind::YtBool
+        | SysTypeKind::YtCBool32
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtFlags
+        | SysTypeKind::YtForeignWord => {
+            if optional {
+                return refuse(SysRefusal::YrParameterType, span);
+            }
+            check_mode(SysMode::YmUnmoded, param.mode, span);
+        },
+        SysTypeKind::YtStruct => {
+            if optional || struct_at(in ir, node.item).kind == SysStructKind::YsOpaqueStruct {
+                return refuse(SysRefusal::YrParameterType, span);
+            }
+            check_mode(SysMode::YmUnmoded, param.mode, span);
+        },
+        _ => return refuse(SysRefusal::YrParameterType, span),
+    }
+}
+
+// The parameter `name` of the list `range`, which must be an integer or an
+// `inout` pointer to one.
+fn length_parameter(in ir: SysModuleIr, range: SysRange, name: SysName, span: SysSpan) -> u64
+    eff [Fail[ModuleError]] {
+    let index = match find_parameter(in ir, range, name) {
+        Option::Some(index) => index,
+        Option::None => return refuse_name(SysRefusal::YrLengthCoupling, span, name),
+    };
+    let target = param_at(in ir, index);
+    let node = type_at(in ir, target.ty);
+    let counts = node.kind == SysTypeKind::YtInteger
+        || (node.kind == SysTypeKind::YtPointerMut
+            && target.mode == SysMode::YmInout
+            && is_integer(in ir, node.inner));
+    if !counts {
+        return refuse_name(SysRefusal::YrLengthCoupling, span, name);
+    }
+    index
+}
+
+// Resolves `@len_*`, `@userdata` and `@map_len_bytes` to the parameters they
+// name, and keeps each parameter's rules.
+// Whether a parameter of `range` passes the one at `index` to its callback.
+fn is_userdata(in ir: SysModuleIr, range: SysRange, index: u64) -> bool {
+    for i in range.start..(range.start +% range.count) {
+        let param = param_at(in ir, i);
+        if param.userdata_param != SYS_NONE && range.start +% param.userdata_param == index {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
+    eff [Fail[ModuleError]] {
+    let end = range.start +% range.count;
+    for i in range.start..end {
+        let mut param = param_at(in ir, i);
+        if param.userdata_name.end != 0 {
+            let context = match find_parameter(in ir, range, param.userdata_name) {
+                Option::Some(index) => index,
+                Option::None =>
+                    return refuse_name(
+                        SysRefusal::YrUserdataCoupling,
+                        param.span,
+                        param.userdata_name,
+                    ),
+            };
+            let node = type_at(in ir, param.ty);
+            let callback = node.kind == SysTypeKind::YtSignature
+                && signature_at(in ir, node.item).callback;
+            if !callback || context == i || is_userdata(in ir, range, context) {
+                return refuse(SysRefusal::YrUserdataCoupling, param.span);
+            }
+            param.userdata_param = context -% range.start;
+            let _ = ir.params.try_set(i, param);
+        }
+    }
+    for i in range.start..end {
+        let mut param = param_at(in ir, i);
+        check_parameter_type(in ir, param, is_userdata(in ir, range, i), signature);
+        let pointer = pointer_of(in ir, param.ty);
+        let slice = match pointer {
+            Option::Some(node) => type_at(in ir, node.inner).kind == SysTypeKind::YtSlice,
+            Option::None => false,
+        };
+        if slice != (param.length != SysLengthUnit::YnUncoupled) {
+            return refuse(SysRefusal::YrLengthCoupling, param.span);
+        }
+        if slice {
+            let index = length_parameter(in ir, range, param.length_name, param.span);
+            param.length_param = index -% range.start;
+        }
+        let kind = type_at(in ir, param.ty).kind;
+        if param.retains
+            && !(pointer.is_some()
+                || kind == SysTypeKind::YtForeignPtr
+                || kind == SysTypeKind::YtForeignMutPtr)
+        {
+            return refuse(SysRefusal::YrMisplacedAttribute, param.span);
+        }
+        if param.once && param.mode != SysMode::YmRetain {
+            return refuse(SysRefusal::YrMisplacedAttribute, param.span);
+        }
+        let mapping = kind == SysTypeKind::YtMapping;
+        if param.map_base && !(mapping && param.mode == SysMode::YmSink) {
+            return refuse(SysRefusal::YrMisplacedAttribute, param.span);
+        }
+        if param.map_length_name.end != 0 {
+            if !param.map_base {
+                return refuse(SysRefusal::YrMisplacedAttribute, param.span);
+            }
+            let index = length_parameter(in ir, range, param.map_length_name, param.span);
+            param.map_length_param = index -% range.start;
+        }
+        let _ = ir.params.try_set(i, param);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results and error contracts.
+
+// What a result of type `ty` may be: total, an `Option`, or wrapped in
+// `Validated` or `AssumeValid`.
+fn check_result(in ir: SysModuleIr, ty: u64, params: SysRange) eff [Fail[ModuleError]] {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtUnit
+        | SysTypeKind::YtInteger
+        | SysTypeKind::YtFloat32
+        | SysTypeKind::YtFloat64
+        | SysTypeKind::YtCBool32
+        | SysTypeKind::YtFlags
+        | SysTypeKind::YtForeignWord => (),
+        SysTypeKind::YtBool
+        | SysTypeKind::YtEnum
+        | SysTypeKind::YtResource
+        | SysTypeKind::YtMapping
+        | SysTypeKind::YtForeignPtr
+        | SysTypeKind::YtForeignMutPtr
+        | SysTypeKind::YtSignature
+        | SysTypeKind::YtCStr
+        | SysTypeKind::YtCWStr
+        | SysTypeKind::YtMappingSized => return refuse(SysRefusal::YrNonTotalResult, node.span),
+        SysTypeKind::YtStruct => {
+            if struct_at(in ir, node.item).kind == SysStructKind::YsOpaqueStruct {
+                return refuse(SysRefusal::YrParameterType, node.span);
+            }
+            if partial(in ir, ty, 0) {
+                return refuse(SysRefusal::YrNonTotalResult, node.span);
+            }
+        },
+        SysTypeKind::YtOption => {
+            let inner = type_at(in ir, node.inner);
+            match inner.kind {
+                SysTypeKind::YtResource
+                | SysTypeKind::YtForeignPtr
+                | SysTypeKind::YtForeignMutPtr
+                | SysTypeKind::YtSignature
+                | SysTypeKind::YtCStr
+                | SysTypeKind::YtCWStr => (),
+                SysTypeKind::YtMappingSized => check_mapping_size(in ir, inner, params),
+                _ => return refuse(SysRefusal::YrParameterType, node.span),
+            }
+        },
+        SysTypeKind::YtValidated | SysTypeKind::YtAssumeValid => {
+            let inner = type_at(in ir, node.inner);
+            match inner.kind {
+                SysTypeKind::YtBool
+                | SysTypeKind::YtEnum
+                | SysTypeKind::YtResource
+                | SysTypeKind::YtForeignPtr
+                | SysTypeKind::YtForeignMutPtr
+                | SysTypeKind::YtSignature
+                | SysTypeKind::YtStruct => (),
+                SysTypeKind::YtMappingSized => check_mapping_size(in ir, inner, params),
+                SysTypeKind::YtRefined => {
+                    if !is_integer(in ir, inner.inner) {
+                        return refuse(SysRefusal::YrNotAnInteger, inner.span);
+                    }
+                    check_predicate(in ir, inner.value, inner.name, params, false);
+                },
+                _ => return refuse(SysRefusal::YrParameterType, node.span),
+            }
+        },
+        _ => return refuse(SysRefusal::YrParameterType, node.span),
+    }
+}
+
+fn check_mapping_size(in ir: SysModuleIr, sized: SysTypeNode, params: SysRange)
+    eff [Fail[ModuleError]] {
+    if type_at(in ir, sized.inner).kind != SysTypeKind::YtMapping {
+        return refuse(SysRefusal::YrParameterType, sized.span);
+    }
+    match find_parameter(in ir, params, sized.name) {
+        Option::Some(index) => if !is_integer(in ir, param_at(in ir, index).ty) {
+            return refuse_name(SysRefusal::YrLengthCoupling, sized.span, sized.name);
+        },
+        Option::None => return refuse_name(SysRefusal::YrLengthCoupling, sized.span, sized.name),
+    }
+}
+
+// Every name in the predicate is `binder`, a parameter, a constant, or
+// `errno` where `errno_known`.
+fn check_predicate(
+    in ir: SysModuleIr,
+    expr: u64,
+    binder: SysName,
+    params: SysRange,
+    errno_known: bool,
+) eff [Fail[ModuleError]] {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxLiteral => (),
+        SysExprKind::YxIdent | SysExprKind::YxIsNone | SysExprKind::YxIsSome => {
+            let known = same_name(in ir, node.name, binder)
+                || (errno_known && name_is(in ir, node.name, in "errno"))
+                || find_parameter(in ir, params, node.name).is_some()
+                || find_const(in ir, node.name).is_some();
+            let binder_word = binder.end == 0 && name_is(in ir, node.name, in "ret");
+            if !known && !binder_word {
+                return refuse_name(SysRefusal::YrPredicateName, node.span, node.name);
+            }
+        },
+        SysExprKind::YxSizeOf | SysExprKind::YxAlignOf | SysExprKind::YxOffsetOf => (),
+        SysExprKind::YxNegate | SysExprKind::YxInvert | SysExprKind::YxNot | SysExprKind::YxCast =>
+            check_predicate(in ir, node.lhs, binder, params, errno_known),
+        _ => {
+            check_predicate(in ir, node.lhs, binder, params, errno_known);
+            check_predicate(in ir, node.rhs, binder, params, errno_known);
+        },
+    }
+}
+
+// Whether the predicate names the C result.
+fn reads_result(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxIdent | SysExprKind::YxIsNone | SysExprKind::YxIsSome =>
+            name_is(in ir, node.name, in "ret"),
+        SysExprKind::YxLiteral
+        | SysExprKind::YxSizeOf
+        | SysExprKind::YxAlignOf
+        | SysExprKind::YxOffsetOf => false,
+        SysExprKind::YxNegate | SysExprKind::YxInvert | SysExprKind::YxNot | SysExprKind::YxCast =>
+            reads_result(in ir, node.lhs),
+        _ => reads_result(in ir, node.lhs) || reads_result(in ir, node.rhs),
+    }
+}
+
+// Whether the predicate asks `ret.is_none()` or `ret.is_some()`.
+fn tests_presence(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxIsNone | SysExprKind::YxIsSome => true,
+        SysExprKind::YxNegate | SysExprKind::YxInvert | SysExprKind::YxNot | SysExprKind::YxCast =>
+            tests_presence(in ir, node.lhs),
+        SysExprKind::YxLiteral
+        | SysExprKind::YxIdent
+        | SysExprKind::YxSizeOf
+        | SysExprKind::YxAlignOf
+        | SysExprKind::YxOffsetOf => false,
+        _ => tests_presence(in ir, node.lhs) || tests_presence(in ir, node.rhs),
+    }
+}
+
+// Whether the type at `ty` and `result` are integers of one width.
+fn same_width(in e: Evaluator, ty: u64, result: SysTypeNode) -> bool {
+    let node = type_at(in e.ir, ty);
+    node.kind == SysTypeKind::YtInteger
+        && result.kind == SysTypeKind::YtInteger
+        && width_of(in e, node.scalar).bits == width_of(in e, result.scalar).bits
+}
+
+fn check_contract(in e: Evaluator, fun: SysFun) eff [Fail[ModuleError]] {
+    let span = fun.span;
+    let conditional = fun.contract == SysErrorContract::YeErrno
+        || fun.contract == SysErrorContract::YeWin32Error;
+    let result = type_at(in e.ir, fun.result);
+    let unit = result.kind == SysTypeKind::YtUnit;
+    if fun.zero_first && fun.contract != SysErrorContract::YeErrno {
+        return refuse(SysRefusal::YrErrorContractForm, span);
+    }
+    if conditional {
+        // A result that is not `Unit` may name the word C returns only to read
+        // it as an integer of the same width: `raw = isize` for a `usize`.
+        if fun.when == SYS_NONE
+            || (fun.raw != SYS_NONE && !unit && !same_width(in e, fun.raw, result))
+        {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        check_predicate(
+            in e.ir,
+            fun.when,
+            SysName { start: 0, end: 0 },
+            fun.params,
+            fun.contract == SysErrorContract::YeErrno,
+        );
+        if unit && fun.raw == SYS_NONE && reads_result(in e.ir, fun.when) {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        if tests_presence(in e.ir, fun.when) && result.kind != SysTypeKind::YtOption {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        if fun.raw != SYS_NONE {
+            let raw = type_at(in e.ir, fun.raw);
+            if raw.kind != SysTypeKind::YtInteger && raw.kind != SysTypeKind::YtCBool32 {
+                return refuse(SysRefusal::YrErrorContractForm, span);
+            }
+        }
+        return ();
+    }
+    if fun.when != SYS_NONE || fun.raw != SYS_NONE {
+        return refuse(SysRefusal::YrErrorContractForm, span);
+    }
+    if fun.contract == SysErrorContract::YeDirectErrno && !unit {
+        return refuse(SysRefusal::YrErrorContractForm, span);
+    }
+    if fun.contract == SysErrorContract::YeNegErrno {
+        // C returns a signed word the size of a pointer.
+        let pointer = width_of(in e, SysScalar::YcIsize);
+        if result.kind != SysTypeKind::YtInteger {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        let width = width_of(in e, result.scalar);
+        if !width.signed || width.bits != pointer.bits {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+    }
+}
+
+fn check_functions(inout e: Evaluator) eff [Fail[ModuleError]] {
+    for i in 0..e.ir.funs.len() {
+        let fun = fun_at(in e.ir, i);
+        check_parameters(inout e.ir, fun.params, false);
+        check_result(in e.ir, fun.result, fun.params);
+        check_contract(in e, fun);
+    }
+    for i in 0..e.ir.signatures.len() {
+        let signature = signature_at(in e.ir, i);
+        check_parameters(inout e.ir, signature.params, true);
+        check_result(in e.ir, signature.result, signature.params);
+    }
+}
+
+// Whether `fun` consumes resource `resource` and takes nothing else.
+fn finalizes(in ir: SysModuleIr, fun: SysFun, resource: u64) -> bool {
+    if fun.params.count != 1 || fun.variadic_from != SYS_NONE {
+        return false;
+    }
+    let param = param_at(in ir, fun.params.start);
+    let node = type_at(in ir, param.ty);
+    param.mode == SysMode::YmSink && node.kind == SysTypeKind::YtResource && node.item == resource
+}
+
+fn check_drops(inout ir: SysModuleIr) eff [Fail[ModuleError]] {
+    for i in 0..ir.resources.len() {
+        let mut resource = resource_at(in ir, i);
+        if resource.drop_name.end == 0 {
+            continue;
+        }
+        for f in 0..ir.funs.len() {
+            let fun = fun_at(in ir, f);
+            if fun.group == SYS_NONE
+                && same_name(in ir, fun.name, resource.drop_name)
+                && finalizes(in ir, fun, i)
+            {
+                resource.drop_fn = f;
+            }
+        }
+        if resource.drop_fn == SYS_NONE {
+            return refuse_name(SysRefusal::YrDropFunction, resource.span, resource.drop_name);
+        }
+        let _ = ir.resources.try_set(i, resource);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables of function pointers.
+
+fn hex_digit(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)
+}
+
+fn is_interface_id(in ir: SysModuleIr, iid: SysName) -> bool {
+    if iid.end -% iid.start != IID_BYTES {
+        return false;
+    }
+    for i in 0..IID_BYTES {
+        let byte = ir.arena.try_get(iid.start +% i).unwrap_or(0);
+        let hyphen = i == IID_FIRST_HYPHEN
+            || i == IID_SECOND_HYPHEN
+            || i == IID_THIRD_HYPHEN
+            || i == IID_FOURTH_HYPHEN;
+        if hyphen != (byte == ASCII_HYPHEN) || (!hyphen && !hex_digit(byte)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_bases(inout ir: SysModuleIr) eff [Fail[ModuleError]] {
+    for i in 0..ir.groups.len() {
+        let mut group = group_at(in ir, i);
+        if !group.interface {
+            continue;
+        }
+        if !is_interface_id(in ir, group.iid) {
+            return refuse_name(SysRefusal::YrInterfaceId, group.span, group.name);
+        }
+        if group.base_name.end != 0 {
+            match find_group(in ir, group.base_name) {
+                Option::Some(base) => {
+                    if !group_at(in ir, base).interface {
+                        return refuse_name(
+                            SysRefusal::YrInterfaceBase,
+                            group.span,
+                            group.base_name,
+                        );
+                    }
+                    group.base = base;
+                },
+                Option::None =>
+                    return refuse_name(SysRefusal::YrUnknownName, group.span, group.base_name),
+            }
+            let _ = ir.groups.try_set(i, group);
+        }
+    }
+}
+
+// The slots of `group` and its bases, refusing a base chain that loops.
+// How many methods of `group` and its bases are in `slot`.
+fn slot_uses(in ir: SysModuleIr, group: SysGroup, slot: u64) -> u64 eff [Fail[ModuleError]] {
+    let mut uses: u64 = 0;
+    let mut current = group;
+    for _ in 0..MAX_CHAIN {
+        let range = current.methods;
+        for m in range.start..(range.start +% range.count) {
+            if fun_at(in ir, m).slot == slot {
+                uses = uses +% 1;
+            }
+        }
+        if current.base == SYS_NONE {
+            return uses;
+        }
+        current = group_at(in ir, current.base);
+    }
+    refuse_name(SysRefusal::YrInterfaceBase, group.span, group.name)
+}
+
+fn check_slots(in ir: SysModuleIr, group: SysGroup) eff [Fail[ModuleError]] {
+    let range = group.methods;
+    for m in range.start..(range.start +% range.count) {
+        let fun = fun_at(in ir, m);
+        if slot_uses(in ir, group, fun.slot) != 1 {
+            return refuse_name(SysRefusal::YrInterfaceSlot, fun.span, fun.name);
+        }
+    }
+}
+
+fn check_groups(inout e: Evaluator) eff [Fail[ModuleError]] {
+    resolve_bases(inout e.ir);
+    for i in 0..e.ir.groups.len() {
+        let group = group_at(in e.ir, i);
+        if !group.interface {
+            continue;
+        }
+        let range = group.methods;
+        for m in range.start..(range.start +% range.count) {
+            let mut fun = fun_at(in e.ir, m);
+            if fun.slot_expr == SYS_NONE {
+                return refuse_name(SysRefusal::YrInterfaceSlot, fun.span, fun.name);
+            }
+            fun.slot = evaluate_count(inout e, fun.slot_expr);
+            let _ = e.ir.funs.try_set(m, fun);
+        }
+    }
+    for i in 0..e.ir.groups.len() {
+        let group = group_at(in e.ir, i);
+        if group.interface {
+            check_slots(in e.ir, group);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Links.
+
+fn check_links(in ir: SysModuleIr) eff [Fail[ModuleError]] {
+    for i in 0..ir.links.len() {
+        let link = match ir.links.try_get(i) {
+            Option::Some(link) => link,
+            Option::None => continue,
+        };
+        let named = link.kind != SysLinkKind::YlBundled && link.kind != SysLinkKind::YlNoLink;
+        if !named {
+            continue;
+        }
+        let name = ir.arena[link.name.start..link.name.end];
+        let valid = if link.kind == SysLinkKind::YlWasmImport {
+            !name.is_empty()
+        } else {
+            is_bare_link_name(in name)
+        };
+        if !valid {
+            return refuse_name(SysRefusal::YrLinkName, link.span, link.name);
+        }
+        if link.pkg_config.end != 0
+            && !is_pkg_config(in ir.arena[link.pkg_config.start..link.pkg_config.end])
+        {
+            return refuse_name(SysRefusal::YrLinkOption, link.span, link.pkg_config);
+        }
+        if link.soname.end != 0
+            && !is_bare_link_name(in ir.arena[link.soname.start..link.soname.end])
+        {
+            return refuse_name(SysRefusal::YrLinkName, link.span, link.soname);
+        }
+    }
+}
+
+// The module `source` declares on `target`, or the first refusal.
+pub fn read_sys_module(in source: Slice[u8], target: SysTarget) -> SysModuleIr
+    eff [Fail[ModuleError]] {
+    let mut ir = parse_declarations(in source, target);
+    check_names(in ir);
+    check_links(in ir);
+    resolve_types(inout ir, target);
+    let mut e = new_evaluator(sink ir, target);
+    evaluate_declarations(inout e);
+    check_functions(inout e);
+    check_drops(inout e.ir);
+    check_groups(inout e);
+    let Evaluator { ir: checked, target: _, constants: _, variants: _, structs: _, depth: _ } = e;
+    checked
+}

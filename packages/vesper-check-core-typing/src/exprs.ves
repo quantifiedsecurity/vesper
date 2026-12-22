@@ -7844,13 +7844,22 @@ fn non_copy_view(inout ck: Ck, ex: Ex, element: u32) -> u32 {
     result
 }
 
+// Whether `name` is a constant of the module.
+fn constant_named(in ck: Ck, name: u32) -> bool {
+    let index = fn_index(in ck, name);
+    index != NONE32 && ck.fsig(index).constant
+}
+
 // A `for` over a shared whole view of a place: the view's copy elements
 // are read by index (`Plan::View`); the place is lent for the loop.
 fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = shared_view_base(in ck, ex.x);
     let root = place_root(in ck, base);
-    if root == NONE32 || lookup(in ck, root) == NONE32 {
+    // A constant's view (`TABLE.as_bytes()`) is of static data, which nothing
+    // changes: there is no place to lend, and its elements are read by value.
+    let constant = root != NONE32 && lookup(in ck, root) == NONE32 && constant_named(in ck, root);
+    if root == NONE32 || lookup(in ck, root) == NONE32 && !constant {
         ck.skip = true;
         return hole;
     }
@@ -7860,6 +7869,14 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let element = seq_elem(in ck, actual);
+    if constant {
+        if unresolved(in ck.ctx.types, element) || mode(in ck, element) != TyMode::Copy {
+            ck.skip = true;
+            return hole;
+        }
+        let set = ck.shared_view_args.try_set(w(ex.x), true);
+        return for_body(inout ck, ex, element);
+    }
     // An affine element is lent as an `in` element view, which is sound for
     // a view of an `in` parameter's place: it cannot change during the loop
     // (the reference checker binds such a view to a hidden binding and lends from that).

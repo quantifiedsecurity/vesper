@@ -1,0 +1,1835 @@
+// The parser of a `sys module` file: the declarations whose `@cfg` holds on
+// the target become the tables of a `SysModuleIr`. A declaration that is left
+// out is still parsed, so a syntax error in it is refused on every target.
+use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
+use self::module_ir::{
+    SYS_NONE,
+    SysAlias,
+    SysConst,
+    SysEnum,
+    SysErrorContract,
+    SysExcluded,
+    SysExpr,
+    SysExprKind,
+    SysField,
+    SysFun,
+    SysGroup,
+    SysLengthUnit,
+    SysLink,
+    SysLinkKind,
+    SysModality,
+    SysMode,
+    SysModuleIr,
+    SysName,
+    SysOpaque,
+    SysParameter,
+    SysRange,
+    SysResource,
+    SysScalar,
+    SysSentinel,
+    SysSignature,
+    SysSpan,
+    SysStruct,
+    SysStructKind,
+    SysTypeKind,
+    SysTypeNode,
+    SysVariant,
+    blank_fun,
+    blank_param,
+    new_expr,
+    new_ir,
+    new_type,
+    no_modality,
+    no_name,
+    no_span,
+    zero_int,
+};
+use self::module_lex::{SysPunct, SysToken, SysTokenKind, tokenize};
+use self::module_names::{name_is, scalar_named, spells};
+use self::module_target::{
+    SysTarget,
+    arch_name,
+    environment_name,
+    family_name,
+    os_name,
+    pointer_bits,
+};
+
+// How deeply `@cfg` blocks, types, predicates and expressions may nest.
+const MAX_DEPTH: u64 = 64;
+// The operators one expression may hold, which bounds the depth of its tree.
+const MAX_OPERATORS: u64 = 256;
+
+// The attributes, as bits of `Attributes.seen`.
+const AT_CFG: u64 = 1;
+const AT_LINK_NAME: u64 = 2;
+const AT_SIZE: u64 = 4;
+const AT_ALIGN: u64 = 8;
+const AT_PACKED: u64 = 16;
+const AT_OFFSET: u64 = 32;
+const AT_ABI: u64 = 64;
+const AT_OPTIONAL: u64 = 128;
+const AT_SLOT: u64 = 256;
+const AT_LENGTH: u64 = 512;
+const AT_USERDATA: u64 = 1024;
+const AT_RETAINS: u64 = 2048;
+const AT_ONCE: u64 = 4096;
+const AT_MAP_BASE: u64 = 8192;
+const AT_MAP_LENGTH: u64 = 16384;
+const AT_PARAMETER: u64 = AT_LENGTH
+    | AT_USERDATA
+    | AT_RETAINS
+    | AT_ONCE
+    | AT_MAP_BASE
+    | AT_MAP_LENGTH;
+
+// The levels of the binary operators, loosest first.
+const LEVEL_PIPE: u64 = 0;
+const LEVEL_CARET: u64 = 1;
+const LEVEL_AMPERSAND: u64 = 2;
+const LEVEL_SHIFT: u64 = 3;
+const LEVEL_SUM: u64 = 4;
+const LEVEL_PRODUCT: u64 = 5;
+const LEVELS: u64 = 6;
+
+copy struct Attributes {
+    seen: u64,
+    active: bool,
+    cfg: SysSpan,
+    link_name: SysName,
+    size: u64,
+    align: u64,
+    packed: u64,
+    offset: u64,
+    slot: u64,
+    length: SysLengthUnit,
+    length_name: SysName,
+    userdata: SysName,
+    map_length: SysName,
+}
+
+struct Parser {
+    tokens: ChunkSeq[SysToken],
+    at: u64,
+    target: SysTarget,
+    ir: SysModuleIr,
+    depth: u64,
+    operators: u64,
+}
+
+// The lengths of the tables a declaration adds to.
+copy struct Mark {
+    links: u64,
+    aliases: u64,
+    opaques: u64,
+    consts: u64,
+    enums: u64,
+    variants: u64,
+    structs: u64,
+    fields: u64,
+    resources: u64,
+    sentinels: u64,
+    signatures: u64,
+    groups: u64,
+    funs: u64,
+    params: u64,
+    types: u64,
+    exprs: u64,
+}
+
+fn end_token() -> SysToken {
+    SysToken {
+        kind: SysTokenKind::YkEnd,
+        punct: SysPunct::YpNothing,
+        text: no_name(),
+        value: 0,
+        span: no_span(),
+    }
+}
+
+fn peek(in p: Parser, ahead: u64) -> SysToken {
+    p.tokens.try_get(p.at +% ahead).unwrap_or(end_token())
+}
+
+fn current(in p: Parser) -> SysToken {
+    peek(in p, 0)
+}
+
+fn here(in p: Parser) -> SysSpan {
+    current(in p).span
+}
+
+fn advance(inout p: Parser) -> SysToken {
+    let token = current(in p);
+    if token.kind != SysTokenKind::YkEnd {
+        p.at = p.at +% 1;
+    }
+    token
+}
+
+fn text_is(in p: Parser, name: SysName, in word: Str) -> bool {
+    name_is(in p.ir, name, in word)
+}
+
+fn word_ahead(in p: Parser, ahead: u64, in word: Str) -> bool {
+    let token = peek(in p, ahead);
+    token.kind == SysTokenKind::YkWord && text_is(in p, token.text, in word)
+}
+
+fn at_word(in p: Parser, in word: Str) -> bool {
+    word_ahead(in p, 0, in word)
+}
+
+fn eat_word(inout p: Parser, in word: Str) -> bool {
+    if at_word(in p, in word) {
+        let _ = advance(inout p);
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_word(inout p: Parser, in word: Str) eff [Fail[ModuleError]] {
+    if !eat_word(inout p, in word) {
+        refuse(SysRefusal::YrSyntax, here(in p))
+    }
+}
+
+fn punct_ahead(in p: Parser, ahead: u64, punct: SysPunct) -> bool {
+    let token = peek(in p, ahead);
+    token.kind == SysTokenKind::YkPunct && token.punct == punct
+}
+
+fn at_punct(in p: Parser, punct: SysPunct) -> bool {
+    punct_ahead(in p, 0, punct)
+}
+
+fn eat_punct(inout p: Parser, punct: SysPunct) -> bool {
+    if at_punct(in p, punct) {
+        let _ = advance(inout p);
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_punct(inout p: Parser, punct: SysPunct) eff [Fail[ModuleError]] {
+    if !eat_punct(inout p, punct) {
+        refuse(SysRefusal::YrExpectedPunct, here(in p))
+    }
+}
+
+fn take_word(inout p: Parser) -> SysName eff [Fail[ModuleError]] {
+    let token = current(in p);
+    if token.kind != SysTokenKind::YkWord {
+        return refuse(SysRefusal::YrExpectedWord, token.span);
+    }
+    let _ = advance(inout p);
+    token.text
+}
+
+fn take_text(inout p: Parser) -> SysName eff [Fail[ModuleError]] {
+    let token = current(in p);
+    if token.kind != SysTokenKind::YkText {
+        return refuse(SysRefusal::YrExpectedText, token.span);
+    }
+    let _ = advance(inout p);
+    token.text
+}
+
+fn enter(inout depth: u64, span: SysSpan) eff [Fail[ModuleError]] {
+    if depth >= MAX_DEPTH {
+        return refuse(SysRefusal::YrNestingTooDeep, span);
+    }
+    depth = depth +% 1;
+}
+
+fn leave(inout depth: u64) {
+    depth = depth -% 1;
+}
+
+// ---------------------------------------------------------------------------
+// Scalars and expressions.
+
+fn scalar_of(in p: Parser, name: SysName) -> Option[SysScalar] {
+    scalar_named(in p.ir, name)
+}
+
+fn add_expr(inout exprs: ChunkSeq[SysExpr], node: SysExpr) -> u64 {
+    let index = exprs.len();
+    exprs.push(node);
+    index
+}
+
+fn count_operator(inout p: Parser) eff [Fail[ModuleError]] {
+    if p.operators >= MAX_OPERATORS {
+        return refuse(SysRefusal::YrNestingTooDeep, here(in p));
+    }
+    p.operators = p.operators +% 1;
+}
+
+fn level_operator(punct: SysPunct, level: u64) -> Option[SysExprKind] {
+    match punct {
+        SysPunct::YpPipe => if level == LEVEL_PIPE {
+            Option::Some(SysExprKind::YxBitOr)
+        } else {
+            Option::None
+        },
+        SysPunct::YpCaret => if level == LEVEL_CARET {
+            Option::Some(SysExprKind::YxBitXor)
+        } else {
+            Option::None
+        },
+        SysPunct::YpAmpersand => if level == LEVEL_AMPERSAND {
+            Option::Some(SysExprKind::YxBitAnd)
+        } else {
+            Option::None
+        },
+        SysPunct::YpShiftLeft => if level == LEVEL_SHIFT {
+            Option::Some(SysExprKind::YxShl)
+        } else {
+            Option::None
+        },
+        SysPunct::YpShiftRight => if level == LEVEL_SHIFT {
+            Option::Some(SysExprKind::YxShr)
+        } else {
+            Option::None
+        },
+        SysPunct::YpPlus => if level == LEVEL_SUM {
+            Option::Some(SysExprKind::YxAdd)
+        } else {
+            Option::None
+        },
+        SysPunct::YpMinus => if level == LEVEL_SUM {
+            Option::Some(SysExprKind::YxSub)
+        } else {
+            Option::None
+        },
+        SysPunct::YpStar => if level == LEVEL_PRODUCT {
+            Option::Some(SysExprKind::YxMul)
+        } else {
+            Option::None
+        },
+        SysPunct::YpSlash => if level == LEVEL_PRODUCT {
+            Option::Some(SysExprKind::YxDiv)
+        } else {
+            Option::None
+        },
+        SysPunct::YpPercent => if level == LEVEL_PRODUCT {
+            Option::Some(SysExprKind::YxRem)
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+fn comparison_operator(punct: SysPunct) -> Option[SysExprKind] {
+    match punct {
+        SysPunct::YpEqual => Option::Some(SysExprKind::YxEq),
+        SysPunct::YpNotEqual => Option::Some(SysExprKind::YxNe),
+        SysPunct::YpLess => Option::Some(SysExprKind::YxLt),
+        SysPunct::YpLessEqual => Option::Some(SysExprKind::YxLe),
+        SysPunct::YpGreater => Option::Some(SysExprKind::YxGt),
+        SysPunct::YpGreaterEqual => Option::Some(SysExprKind::YxGe),
+        _ => Option::None,
+    }
+}
+
+fn binary(
+    inout exprs: ChunkSeq[SysExpr],
+    kind: SysExprKind,
+    lhs: u64,
+    rhs: u64,
+    span: SysSpan,
+) -> u64 {
+    let mut node = new_expr(kind, span);
+    node.lhs = lhs;
+    node.rhs = rhs;
+    add_expr(inout exprs, node)
+}
+
+fn unary(inout exprs: ChunkSeq[SysExpr], kind: SysExprKind, operand: u64, span: SysSpan) -> u64 {
+    let mut node = new_expr(kind, span);
+    node.lhs = operand;
+    add_expr(inout exprs, node)
+}
+
+// A constant expression, or a predicate, which may compare and combine them.
+fn parse_expression(inout p: Parser, predicate: bool) -> u64 eff [Fail[ModuleError]] {
+    p.operators = 0;
+    if predicate {
+        parse_disjunction(inout p)
+    } else {
+        parse_cast(inout p, false)
+    }
+}
+
+fn parse_disjunction(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let at = here(in p);
+    enter(inout p.depth, at);
+    let mut left = parse_conjunction(inout p);
+    loop {
+        let span = here(in p);
+        if !eat_punct(inout p, SysPunct::YpOrOr) {
+            break;
+        }
+        count_operator(inout p);
+        let right = parse_conjunction(inout p);
+        left = binary(inout p.ir.exprs, SysExprKind::YxOr, left, right, span);
+    }
+    leave(inout p.depth);
+    left
+}
+
+fn parse_conjunction(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let mut left = parse_comparison(inout p);
+    loop {
+        let span = here(in p);
+        if !eat_punct(inout p, SysPunct::YpAndAnd) {
+            break;
+        }
+        count_operator(inout p);
+        let right = parse_comparison(inout p);
+        left = binary(inout p.ir.exprs, SysExprKind::YxAnd, left, right, span);
+    }
+    left
+}
+
+fn parse_comparison(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let left = parse_cast(inout p, true);
+    let token = current(in p);
+    if token.kind != SysTokenKind::YkPunct {
+        return left;
+    }
+    match comparison_operator(token.punct) {
+        Option::Some(kind) => {
+            let _ = advance(inout p);
+            count_operator(inout p);
+            let right = parse_cast(inout p, true);
+            binary(inout p.ir.exprs, kind, left, right, token.span)
+        },
+        Option::None => left,
+    }
+}
+
+fn parse_cast(inout p: Parser, predicate: bool) -> u64 eff [Fail[ModuleError]] {
+    let value = parse_level(inout p, LEVEL_PIPE, predicate);
+    let span = here(in p);
+    if !eat_word(inout p, in "as") {
+        return value;
+    }
+    let name = take_word(inout p);
+    match scalar_of(in p, name) {
+        Option::Some(scalar) => {
+            let mut node = new_expr(SysExprKind::YxCast, span);
+            node.lhs = value;
+            node.scalar = scalar;
+            add_expr(inout p.ir.exprs, node)
+        },
+        Option::None => refuse(SysRefusal::YrNotAnInteger, span),
+    }
+}
+
+fn parse_level(inout p: Parser, level: u64, predicate: bool) -> u64 eff [Fail[ModuleError]] {
+    if level == LEVELS {
+        return parse_unary(inout p, predicate);
+    }
+    let mut left = parse_level(inout p, level +% 1, predicate);
+    loop {
+        let token = current(in p);
+        if token.kind != SysTokenKind::YkPunct {
+            break;
+        }
+        match level_operator(token.punct, level) {
+            Option::Some(kind) => {
+                let _ = advance(inout p);
+                count_operator(inout p);
+                let right = parse_level(inout p, level +% 1, predicate);
+                left = binary(inout p.ir.exprs, kind, left, right, token.span);
+            },
+            Option::None => break,
+        }
+    }
+    left
+}
+
+fn parse_unary(inout p: Parser, predicate: bool) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    let negate = eat_punct(inout p, SysPunct::YpMinus);
+    if negate || eat_punct(inout p, SysPunct::YpBang) {
+        count_operator(inout p);
+        let operand = parse_unary(inout p, predicate);
+        let kind = if negate {
+            SysExprKind::YxNegate
+        } else if predicate {
+            SysExprKind::YxNot
+        } else {
+            SysExprKind::YxInvert
+        };
+        return unary(inout p.ir.exprs, kind, operand, span);
+    }
+    parse_primary(inout p, predicate)
+}
+
+fn parse_primary(inout p: Parser, predicate: bool) -> u64 eff [Fail[ModuleError]] {
+    let token = current(in p);
+    if token.kind == SysTokenKind::YkInteger {
+        let _ = advance(inout p);
+        let mut node = new_expr(SysExprKind::YxLiteral, token.span);
+        node.value = token.value;
+        return add_expr(inout p.ir.exprs, node);
+    }
+    if eat_punct(inout p, SysPunct::YpLeftParen) {
+        let at = here(in p);
+        enter(inout p.depth, at);
+        let inner = if predicate {
+            parse_disjunction(inout p)
+        } else {
+            parse_cast(inout p, false)
+        };
+        leave(inout p.depth);
+        expect_punct(inout p, SysPunct::YpRightParen);
+        return inner;
+    }
+    if token.kind != SysTokenKind::YkWord {
+        return refuse(SysRefusal::YrExpectedExpression, token.span);
+    }
+    let _ = advance(inout p);
+    let size = text_is(in p, token.text, in "sizeof");
+    let align = text_is(in p, token.text, in "alignof");
+    let offset = text_is(in p, token.text, in "offsetof");
+    if (size || align || offset) && at_punct(in p, SysPunct::YpLeftParen) {
+        expect_punct(inout p, SysPunct::YpLeftParen);
+        let kind = if size {
+            SysExprKind::YxSizeOf
+        } else if align {
+            SysExprKind::YxAlignOf
+        } else {
+            SysExprKind::YxOffsetOf
+        };
+        let mut node = new_expr(kind, token.span);
+        node.name = take_word(inout p);
+        if offset {
+            expect_punct(inout p, SysPunct::YpComma);
+            node.field = take_word(inout p);
+        }
+        expect_punct(inout p, SysPunct::YpRightParen);
+        return add_expr(inout p.ir.exprs, node);
+    }
+    let mut node = new_expr(SysExprKind::YxIdent, token.span);
+    node.name = token.text;
+    if predicate && eat_punct(inout p, SysPunct::YpDot) {
+        let method = take_word(inout p);
+        if text_is(in p, method, in "is_none") {
+            node.kind = SysExprKind::YxIsNone;
+        } else if text_is(in p, method, in "is_some") {
+            node.kind = SysExprKind::YxIsSome;
+        } else {
+            return refuse(SysRefusal::YrPredicateName, token.span);
+        }
+        expect_punct(inout p, SysPunct::YpLeftParen);
+        expect_punct(inout p, SysPunct::YpRightParen);
+    }
+    add_expr(inout p.ir.exprs, node)
+}
+
+// ---------------------------------------------------------------------------
+// `@cfg`.
+
+fn cfg_value_known(in p: Parser, key: SysName, value: SysName) -> Option[bool] {
+    let target = p.target;
+    if text_is(in p, key, in "os") {
+        if !(text_is(in p, value, in "linux")
+            || text_is(in p, value, in "macos")
+            || text_is(in p, value, in "windows")
+            || text_is(in p, value, in "freebsd")
+            || text_is(in p, value, in "wasip2")
+            || text_is(in p, value, in "none"))
+        {
+            return Option::None;
+        }
+        Option::Some(text_is(in p, value, in os_name(target.os)))
+    } else if text_is(in p, key, in "arch") {
+        if !(text_is(in p, value, in "x86_64")
+            || text_is(in p, value, in "aarch64")
+            || text_is(in p, value, in "riscv64")
+            || text_is(in p, value, in "wasm32"))
+        {
+            return Option::None;
+        }
+        Option::Some(text_is(in p, value, in arch_name(target.arch)))
+    } else if text_is(in p, key, in "family") {
+        if !(text_is(in p, value, in "unix")
+            || text_is(in p, value, in "windows")
+            || text_is(in p, value, in "wasm")
+            || text_is(in p, value, in "freestanding"))
+        {
+            return Option::None;
+        }
+        Option::Some(text_is(in p, value, in family_name(target.os)))
+    } else if text_is(in p, key, in "env") {
+        if !(text_is(in p, value, in "gnu")
+            || text_is(in p, value, in "musl")
+            || text_is(in p, value, in "msvc")
+            || text_is(in p, value, in "darwin")
+            || text_is(in p, value, in ""))
+        {
+            return Option::None;
+        }
+        Option::Some(text_is(in p, value, in environment_name(target.environment)))
+    } else if text_is(in p, key, in "endian") {
+        if !(text_is(in p, value, in "little") || text_is(in p, value, in "big")) {
+            return Option::None;
+        }
+        // Every target of the toolchain is little-endian.
+        Option::Some(text_is(in p, value, in "little"))
+    } else {
+        Option::None
+    }
+}
+
+fn known_cfg_key(in p: Parser, key: SysName) -> bool {
+    text_is(in p, key, in "os")
+        || text_is(in p, key, in "arch")
+        || text_is(in p, key, in "family")
+        || text_is(in p, key, in "env")
+        || text_is(in p, key, in "ptr_width")
+        || text_is(in p, key, in "endian")
+}
+
+const CFG_POINTER_32: u64 = 32;
+const CFG_POINTER_64: u64 = 64;
+
+// `all(...)`, `any(...)`, `not(...)` or `key = value`, evaluated on the target.
+fn parse_predicate(inout p: Parser) -> bool eff [Fail[ModuleError]] {
+    let at = here(in p);
+    enter(inout p.depth, at);
+    let span = here(in p);
+    let key = take_word(inout p);
+    let all = text_is(in p, key, in "all");
+    let any = text_is(in p, key, in "any");
+    let holds = if all || any || text_is(in p, key, in "not") {
+        expect_punct(inout p, SysPunct::YpLeftParen);
+        let mut holds = all;
+        let mut count: u64 = 0;
+        loop {
+            if at_punct(in p, SysPunct::YpRightParen) && count > 0 {
+                break;
+            }
+            let operand = parse_predicate(inout p);
+            count = count +% 1;
+            holds = if all {
+                holds && operand
+            } else {
+                holds || operand
+            };
+            if !eat_punct(inout p, SysPunct::YpComma) {
+                break;
+            }
+        }
+        expect_punct(inout p, SysPunct::YpRightParen);
+        if all || any {
+            holds
+        } else {
+            if count != 1 {
+                return refuse(SysRefusal::YrSyntax, span);
+            }
+            !holds
+        }
+    } else {
+        if !known_cfg_key(in p, key) {
+            return refuse_name(SysRefusal::YrUnknownCfgKey, span, key);
+        }
+        expect_punct(inout p, SysPunct::YpAssign);
+        let token = current(in p);
+        if text_is(in p, key, in "ptr_width") {
+            let _ = advance(inout p);
+            if token.kind != SysTokenKind::YkInteger
+                || (token.value != CFG_POINTER_32 && token.value != CFG_POINTER_64)
+            {
+                return refuse(SysRefusal::YrUnknownCfgValue, token.span);
+            }
+            token.value == pointer_bits(p.target)
+        } else {
+            let value = take_text(inout p);
+            match cfg_value_known(in p, key, value) {
+                Option::Some(holds) => holds,
+                Option::None =>
+                    return refuse_name(SysRefusal::YrUnknownCfgValue, token.span, value),
+            }
+        }
+    };
+    leave(inout p.depth);
+    holds
+}
+
+// ---------------------------------------------------------------------------
+// Attributes.
+
+fn no_attributes() -> Attributes {
+    Attributes {
+        seen: 0,
+        active: true,
+        cfg: no_span(),
+        link_name: no_name(),
+        size: SYS_NONE,
+        align: SYS_NONE,
+        packed: SYS_NONE,
+        offset: SYS_NONE,
+        slot: SYS_NONE,
+        length: SysLengthUnit::YnUncoupled,
+        length_name: no_name(),
+        userdata: no_name(),
+        map_length: no_name(),
+    }
+}
+
+fn attribute_bit(in p: Parser, name: SysName) -> u64 {
+    if text_is(in p, name, in "cfg") {
+        AT_CFG
+    } else if text_is(in p, name, in "link_name") {
+        AT_LINK_NAME
+    } else if text_is(in p, name, in "size") {
+        AT_SIZE
+    } else if text_is(in p, name, in "align") {
+        AT_ALIGN
+    } else if text_is(in p, name, in "packed") {
+        AT_PACKED
+    } else if text_is(in p, name, in "offset") {
+        AT_OFFSET
+    } else if text_is(in p, name, in "abi") {
+        AT_ABI
+    } else if text_is(in p, name, in "optional") {
+        AT_OPTIONAL
+    } else if text_is(in p, name, in "slot") {
+        AT_SLOT
+    } else if text_is(in p, name, in "len_elems") || text_is(in p, name, in "len_bytes") {
+        AT_LENGTH
+    } else if text_is(in p, name, in "userdata") {
+        AT_USERDATA
+    } else if text_is(in p, name, in "retains") {
+        AT_RETAINS
+    } else if text_is(in p, name, in "once") {
+        AT_ONCE
+    } else if text_is(in p, name, in "map_base") {
+        AT_MAP_BASE
+    } else if text_is(in p, name, in "map_len_bytes") {
+        AT_MAP_LENGTH
+    } else {
+        0
+    }
+}
+
+fn parse_argument_name(inout p: Parser) -> SysName eff [Fail[ModuleError]] {
+    expect_punct(inout p, SysPunct::YpLeftParen);
+    let name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpRightParen);
+    name
+}
+
+fn parse_argument_expression(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    expect_punct(inout p, SysPunct::YpLeftParen);
+    let value = parse_expression(inout p, false);
+    expect_punct(inout p, SysPunct::YpRightParen);
+    value
+}
+
+fn parse_attributes(inout p: Parser) -> Attributes eff [Fail[ModuleError]] {
+    let mut attributes = no_attributes();
+    loop {
+        if !at_punct(in p, SysPunct::YpAt) {
+            break;
+        }
+        let span = here(in p);
+        let _ = advance(inout p);
+        let name = take_word(inout p);
+        let bit = attribute_bit(in p, name);
+        if bit == 0 {
+            return refuse_name(SysRefusal::YrUnknownAttribute, span, name);
+        }
+        if bit != AT_CFG && (attributes.seen & bit) != 0 {
+            return refuse_name(SysRefusal::YrDuplicateAttribute, span, name);
+        }
+        attributes.seen = attributes.seen | bit;
+        if bit == AT_CFG {
+            expect_punct(inout p, SysPunct::YpLeftParen);
+            let start = here(in p).start;
+            let holds = parse_predicate(inout p);
+            let end = here(in p).start;
+            expect_punct(inout p, SysPunct::YpRightParen);
+            attributes.active = attributes.active && holds;
+            attributes.cfg = SysSpan { start, end };
+        } else if bit == AT_LINK_NAME {
+            expect_punct(inout p, SysPunct::YpLeftParen);
+            attributes.link_name = take_text(inout p);
+            expect_punct(inout p, SysPunct::YpRightParen);
+        } else if bit == AT_SIZE {
+            attributes.size = parse_argument_expression(inout p);
+        } else if bit == AT_ALIGN {
+            attributes.align = parse_argument_expression(inout p);
+        } else if bit == AT_PACKED {
+            attributes.packed = parse_argument_expression(inout p);
+        } else if bit == AT_OFFSET {
+            attributes.offset = parse_argument_expression(inout p);
+        } else if bit == AT_ABI {
+            expect_punct(inout p, SysPunct::YpLeftParen);
+            let abi = take_text(inout p);
+            if !text_is(in p, abi, in "system") {
+                return refuse(SysRefusal::YrMisplacedAttribute, span);
+            }
+            expect_punct(inout p, SysPunct::YpRightParen);
+        } else if bit == AT_SLOT {
+            attributes.slot = parse_argument_expression(inout p);
+        } else if bit == AT_LENGTH {
+            attributes.length = if text_is(in p, name, in "len_bytes") {
+                SysLengthUnit::YnBytes
+            } else {
+                SysLengthUnit::YnElements
+            };
+            attributes.length_name = parse_argument_name(inout p);
+        } else if bit == AT_USERDATA {
+            attributes.userdata = parse_argument_name(inout p);
+        } else if bit == AT_MAP_LENGTH {
+            attributes.map_length = parse_argument_name(inout p);
+        }
+    }
+    attributes
+}
+
+// Refuses an attribute outside `allowed`; `@cfg` applies everywhere.
+fn allow(in p: Parser, attributes: Attributes, allowed: u64) eff [Fail[ModuleError]] {
+    let excess = attributes.seen & (allowed | AT_CFG);
+    if excess != attributes.seen {
+        refuse(SysRefusal::YrMisplacedAttribute, here(in p))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types.
+
+fn add_type(inout types: ChunkSeq[SysTypeNode], node: SysTypeNode) -> u64 {
+    let index = types.len();
+    types.push(node);
+    index
+}
+
+fn wrap_type(
+    inout types: ChunkSeq[SysTypeNode],
+    kind: SysTypeKind,
+    inner: u64,
+    span: SysSpan,
+) -> u64 {
+    let mut node = new_type(kind, span);
+    node.inner = inner;
+    add_type(inout types, node)
+}
+
+fn scalar_type(inout types: ChunkSeq[SysTypeNode], scalar: SysScalar, span: SysSpan) -> u64 {
+    let mut node = new_type(SysTypeKind::YtInteger, span);
+    node.scalar = scalar;
+    add_type(inout types, node)
+}
+
+fn builtin_kind(in p: Parser, name: SysName) -> Option[SysTypeKind] {
+    if text_is(in p, name, in "f32") {
+        Option::Some(SysTypeKind::YtFloat32)
+    } else if text_is(in p, name, in "f64") {
+        Option::Some(SysTypeKind::YtFloat64)
+    } else if text_is(in p, name, in "bool") {
+        Option::Some(SysTypeKind::YtBool)
+    } else if text_is(in p, name, in "c_bool32") {
+        Option::Some(SysTypeKind::YtCBool32)
+    } else if text_is(in p, name, in "c_void") {
+        Option::Some(SysTypeKind::YtCVoid)
+    } else if text_is(in p, name, in "ForeignWord") {
+        Option::Some(SysTypeKind::YtForeignWord)
+    } else {
+        Option::None
+    }
+}
+
+// A scalar, a built-in, `ForeignPtr[T]`, `ForeignMutPtr[T]` or a name.
+fn parse_c_type(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let at = here(in p);
+    enter(inout p.depth, at);
+    let token = current(in p);
+    if token.kind != SysTokenKind::YkWord {
+        return refuse(SysRefusal::YrExpectedType, token.span);
+    }
+    let _ = advance(inout p);
+    let name = token.text;
+    let mutable = text_is(in p, name, in "ForeignMutPtr");
+    let index = if mutable || text_is(in p, name, in "ForeignPtr") {
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let inner = parse_c_type(inout p);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        let kind = if mutable {
+            SysTypeKind::YtForeignMutPtr
+        } else {
+            SysTypeKind::YtForeignPtr
+        };
+        wrap_type(inout p.ir.types, kind, inner, token.span)
+    } else {
+        match scalar_of(in p, name) {
+            Option::Some(scalar) => scalar_type(inout p.ir.types, scalar, token.span),
+            Option::None => {
+                let kind = builtin_kind(in p, name).unwrap_or(SysTypeKind::YtNamed);
+                let mut node = new_type(kind, token.span);
+                node.name = name;
+                add_type(inout p.ir.types, node)
+            },
+        }
+    };
+    leave(inout p.depth);
+    index
+}
+
+// What a pointer or a slice points at: a C type, or `Option[...]` of one.
+fn parse_pointee(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    if at_word(in p, in "Option") && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        let _ = advance(inout p);
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let inner = parse_c_type(inout p);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        return wrap_type(inout p.ir.types, SysTypeKind::YtOption, inner, span);
+    }
+    parse_c_type(inout p)
+}
+
+fn parse_pointer(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    expect_punct(inout p, SysPunct::YpStar);
+    let kind = if eat_word(inout p, in "const") {
+        SysTypeKind::YtPointerConst
+    } else if eat_word(inout p, in "mut") {
+        SysTypeKind::YtPointerMut
+    } else if eat_word(inout p, in "out") {
+        SysTypeKind::YtPointerOut
+    } else {
+        return refuse(SysRefusal::YrExpectedType, span);
+    };
+    let inner = if eat_punct(inout p, SysPunct::YpLeftBracket) {
+        let element = parse_pointee(inout p);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        wrap_type(inout p.ir.types, SysTypeKind::YtSlice, element, span)
+    } else {
+        parse_pointee(inout p)
+    };
+    wrap_type(inout p.ir.types, kind, inner, span)
+}
+
+fn string_kind(in p: Parser) -> Option[SysTypeKind] {
+    if at_word(in p, in "CStr") {
+        Option::Some(SysTypeKind::YtCStr)
+    } else if at_word(in p, in "CWStr") {
+        Option::Some(SysTypeKind::YtCWStr)
+    } else if at_word(in p, in "CStrArray") {
+        Option::Some(SysTypeKind::YtCStrArray)
+    } else {
+        Option::None
+    }
+}
+
+// `Name[bytes = n]` or `Name[elems = n]` after the name `inner`.
+fn parse_mapping_size(inout p: Parser, inner: u64, span: SysSpan) -> u64 eff [Fail[ModuleError]] {
+    if !eat_punct(inout p, SysPunct::YpLeftBracket) {
+        return inner;
+    }
+    let bytes = eat_word(inout p, in "bytes");
+    if !bytes {
+        expect_word(inout p, in "elems");
+    }
+    expect_punct(inout p, SysPunct::YpAssign);
+    let mut node = new_type(SysTypeKind::YtMappingSized, span);
+    node.inner = inner;
+    node.name = take_word(inout p);
+    node.in_bytes = bytes;
+    expect_punct(inout p, SysPunct::YpRightBracket);
+    add_type(inout p.ir.types, node)
+}
+
+fn parse_parameter_type(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    if at_punct(in p, SysPunct::YpStar) {
+        return parse_pointer(inout p);
+    }
+    if at_word(in p, in "Option") && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        let _ = advance(inout p);
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let inner = if at_punct(in p, SysPunct::YpStar) {
+            parse_pointer(inout p)
+        } else {
+            parse_parameter_type_in_option(inout p)
+        };
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        return wrap_type(inout p.ir.types, SysTypeKind::YtOption, inner, span);
+    }
+    parse_parameter_type_in_option(inout p)
+}
+
+fn parse_parameter_type_in_option(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    match string_kind(in p) {
+        Option::Some(kind) => {
+            let _ = advance(inout p);
+            add_type(inout p.ir.types, new_type(kind, span))
+        },
+        Option::None => parse_c_type(inout p),
+    }
+}
+
+fn parse_field_type(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let at = here(in p);
+    enter(inout p.depth, at);
+    let span = here(in p);
+    let index = if eat_punct(inout p, SysPunct::YpLeftBracket) {
+        let element = parse_field_type(inout p);
+        expect_punct(inout p, SysPunct::YpSemicolon);
+        let length = parse_expression(inout p, false);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        let mut node = new_type(SysTypeKind::YtArray, span);
+        node.inner = element;
+        node.value = length;
+        add_type(inout p.ir.types, node)
+    } else if at_word(in p, in "Option") && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        parse_pointee(inout p)
+    } else if at_word(in p, in "RawEnum") && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        let _ = advance(inout p);
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let inner = parse_c_type(inout p);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        wrap_type(inout p.ir.types, SysTypeKind::YtRawEnum, inner, span)
+    } else {
+        parse_c_type(inout p)
+    };
+    leave(inout p.depth);
+    index
+}
+
+// The argument of `Validated[...]` and `AssumeValid[...]`.
+fn parse_validated(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    if eat_punct(inout p, SysPunct::YpLeftParen) {
+        let binder = take_word(inout p);
+        expect_punct(inout p, SysPunct::YpColon);
+        let scalar = parse_c_type(inout p);
+        expect_word(inout p, in "where");
+        let predicate = parse_expression(inout p, true);
+        expect_punct(inout p, SysPunct::YpRightParen);
+        let mut node = new_type(SysTypeKind::YtRefined, span);
+        node.name = binder;
+        node.inner = scalar;
+        node.value = predicate;
+        return add_type(inout p.ir.types, node);
+    }
+    let inner = parse_c_type(inout p);
+    parse_mapping_size(inout p, inner, span)
+}
+
+fn parse_result_type(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    let span = here(in p);
+    if eat_word(inout p, in "Unit") {
+        return add_type(inout p.ir.types, new_type(SysTypeKind::YtUnit, span));
+    }
+    let assumed = at_word(in p, in "AssumeValid");
+    if (assumed || at_word(in p, in "Validated")) && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        let _ = advance(inout p);
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let inner = parse_validated(inout p);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        let kind = if assumed {
+            SysTypeKind::YtAssumeValid
+        } else {
+            SysTypeKind::YtValidated
+        };
+        return wrap_type(inout p.ir.types, kind, inner, span);
+    }
+    if at_word(in p, in "Option") && punct_ahead(in p, 1, SysPunct::YpLeftBracket) {
+        let _ = advance(inout p);
+        expect_punct(inout p, SysPunct::YpLeftBracket);
+        let value = parse_parameter_type_in_option(inout p);
+        let inner = parse_mapping_size(inout p, value, span);
+        expect_punct(inout p, SysPunct::YpRightBracket);
+        return wrap_type(inout p.ir.types, SysTypeKind::YtOption, inner, span);
+    }
+    let value = parse_c_type(inout p);
+    parse_mapping_size(inout p, value, span)
+}
+
+// `-> T`, or `Unit` where there is none.
+fn parse_result(inout p: Parser) -> u64 eff [Fail[ModuleError]] {
+    if eat_punct(inout p, SysPunct::YpArrow) {
+        parse_result_type(inout p)
+    } else {
+        let span = here(in p);
+        add_type(inout p.ir.types, new_type(SysTypeKind::YtUnit, span))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations.
+
+fn mode_of(in p: Parser) -> SysMode {
+    if at_word(in p, in "in") {
+        SysMode::YmIn
+    } else if at_word(in p, in "inout") {
+        SysMode::YmInout
+    } else if at_word(in p, in "out") {
+        SysMode::YmOut
+    } else if at_word(in p, in "sink") {
+        SysMode::YmSink
+    } else if at_word(in p, in "nocapture") {
+        SysMode::YmNocapture
+    } else if at_word(in p, in "retain") {
+        SysMode::YmRetain
+    } else {
+        SysMode::YmUnmoded
+    }
+}
+
+fn parse_parameter(inout p: Parser) eff [Fail[ModuleError]] {
+    let attributes = parse_attributes(inout p);
+    allow(in p, attributes, AT_PARAMETER);
+    if (attributes.seen & AT_CFG) != 0 {
+        return refuse(SysRefusal::YrMisplacedAttribute, here(in p));
+    }
+    let mut param = blank_param(here(in p));
+    let mode = mode_of(in p);
+    if mode != SysMode::YmUnmoded && peek(in p, 1).kind == SysTokenKind::YkWord {
+        let _ = advance(inout p);
+        param.mode = mode;
+    }
+    param.name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpColon);
+    param.ty = parse_parameter_type(inout p);
+    param.length = attributes.length;
+    param.length_name = attributes.length_name;
+    param.userdata_name = attributes.userdata;
+    param.retains = (attributes.seen & AT_RETAINS) != 0;
+    param.once = (attributes.seen & AT_ONCE) != 0;
+    param.map_base = (attributes.seen & AT_MAP_BASE) != 0;
+    param.map_length_name = attributes.map_length;
+    p.ir.params.push(param);
+}
+
+// `( params )`; answers the parameters and the number of fixed ones of a
+// variadic list.
+fn parse_parameters(inout p: Parser) -> (SysRange, u64) eff [Fail[ModuleError]] {
+    expect_punct(inout p, SysPunct::YpLeftParen);
+    let start = p.ir.params.len();
+    let mut variadic_from = SYS_NONE;
+    loop {
+        if eat_punct(inout p, SysPunct::YpRightParen) {
+            break;
+        }
+        let span = here(in p);
+        if eat_punct(inout p, SysPunct::YpEllipsis) {
+            if variadic_from != SYS_NONE || p.ir.params.len() == start {
+                return refuse(SysRefusal::YrSyntax, span);
+            }
+            variadic_from = p.ir.params.len() -% start;
+        } else {
+            parse_parameter(inout p);
+        }
+        if !eat_punct(inout p, SysPunct::YpComma) {
+            expect_punct(inout p, SysPunct::YpRightParen);
+            break;
+        }
+    }
+    let count = p.ir.params.len() -% start;
+    if variadic_from == count {
+        return refuse(SysRefusal::YrSyntax, here(in p));
+    }
+    (SysRange { start, count }, variadic_from)
+}
+
+fn contract_of(in p: Parser, name: SysName) -> Option[SysErrorContract] {
+    if text_is(in p, name, in "errno") {
+        Option::Some(SysErrorContract::YeErrno)
+    } else if text_is(in p, name, in "direct_errno") {
+        Option::Some(SysErrorContract::YeDirectErrno)
+    } else if text_is(in p, name, in "neg_errno") {
+        Option::Some(SysErrorContract::YeNegErrno)
+    } else if text_is(in p, name, in "win32_error") {
+        Option::Some(SysErrorContract::YeWin32Error)
+    } else {
+        Option::None
+    }
+}
+
+// The arguments of an error contract: `zero_first`, `when = p`, `raw = T`.
+// What an error attribute's parentheses hold.
+copy struct ContractArguments {
+    zero_first: bool,
+    when: u64,
+    raw: u64,
+}
+
+fn parse_contract_arguments(inout p: Parser) -> ContractArguments eff [Fail[ModuleError]] {
+    let mut arguments = ContractArguments { zero_first: false, when: SYS_NONE, raw: SYS_NONE };
+    if !eat_punct(inout p, SysPunct::YpLeftParen) {
+        return arguments;
+    }
+    loop {
+        if eat_punct(inout p, SysPunct::YpRightParen) {
+            break;
+        }
+        let span = here(in p);
+        if eat_word(inout p, in "zero_first") {
+            if arguments.zero_first {
+                return refuse(SysRefusal::YrErrorContractForm, span);
+            }
+            arguments.zero_first = true;
+        } else if eat_word(inout p, in "when") {
+            expect_punct(inout p, SysPunct::YpAssign);
+            if arguments.when != SYS_NONE {
+                return refuse(SysRefusal::YrErrorContractForm, span);
+            }
+            arguments.when = parse_expression(inout p, true);
+        } else if eat_word(inout p, in "raw") {
+            expect_punct(inout p, SysPunct::YpAssign);
+            if arguments.raw != SYS_NONE {
+                return refuse(SysRefusal::YrErrorContractForm, span);
+            }
+            arguments.raw = parse_c_type(inout p);
+        } else {
+            return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        if !eat_punct(inout p, SysPunct::YpComma) {
+            expect_punct(inout p, SysPunct::YpRightParen);
+            break;
+        }
+    }
+    arguments
+}
+
+fn parse_function(inout p: Parser, attributes: Attributes, group: u64) eff [Fail[ModuleError]] {
+    let mut fun = blank_fun(here(in p));
+    expect_word(inout p, in "fn");
+    fun.name = take_word(inout p);
+    fun.link_name = attributes.link_name;
+    fun.slot_expr = attributes.slot;
+    fun.optional = (attributes.seen & AT_OPTIONAL) != 0;
+    fun.group = group;
+    let (params, variadic_from) = parse_parameters(inout p);
+    fun.params = params;
+    fun.variadic_from = variadic_from;
+    fun.result = parse_result(inout p);
+    if at_punct(in p, SysPunct::YpAt) {
+        let span = here(in p);
+        let _ = advance(inout p);
+        let name = take_word(inout p);
+        match contract_of(in p, name) {
+            Option::Some(contract) => fun.contract = contract,
+            Option::None => return refuse_name(SysRefusal::YrUnknownAttribute, span, name),
+        }
+        let arguments = parse_contract_arguments(inout p);
+        fun.zero_first = arguments.zero_first;
+        fun.when = arguments.when;
+        fun.raw = arguments.raw;
+    }
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.funs.push(fun);
+}
+
+fn link_kind(in p: Parser, name: SysName) -> Option[SysLinkKind] {
+    if text_is(in p, name, in "system") {
+        Option::Some(SysLinkKind::YlSystem)
+    } else if text_is(in p, name, in "dynamic") {
+        Option::Some(SysLinkKind::YlDynamic)
+    } else if text_is(in p, name, in "static") {
+        Option::Some(SysLinkKind::YlStatic)
+    } else if text_is(in p, name, in "framework") {
+        Option::Some(SysLinkKind::YlFramework)
+    } else if text_is(in p, name, in "wasm_import") {
+        Option::Some(SysLinkKind::YlWasmImport)
+    } else if text_is(in p, name, in "bundled") {
+        Option::Some(SysLinkKind::YlBundled)
+    } else if text_is(in p, name, in "none") {
+        Option::Some(SysLinkKind::YlNoLink)
+    } else {
+        Option::None
+    }
+}
+
+fn parse_link(inout p: Parser) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "link");
+    let span = here(in p);
+    let word = take_word(inout p);
+    let kind = match link_kind(in p, word) {
+        Option::Some(kind) => kind,
+        Option::None => return refuse_name(SysRefusal::YrLinkName, span, word),
+    };
+    let mut link = SysLink {
+        kind,
+        name: no_name(),
+        pkg_config: no_name(),
+        soname: no_name(),
+        span,
+    };
+    if kind != SysLinkKind::YlBundled && kind != SysLinkKind::YlNoLink {
+        link.name = take_text(inout p);
+    }
+    if eat_punct(inout p, SysPunct::YpLeftParen) {
+        if kind != SysLinkKind::YlDynamic {
+            return refuse(SysRefusal::YrLinkOption, span);
+        }
+        loop {
+            if eat_punct(inout p, SysPunct::YpRightParen) {
+                break;
+            }
+            let option = here(in p);
+            let key = take_word(inout p);
+            expect_punct(inout p, SysPunct::YpAssign);
+            let value = take_text(inout p);
+            if text_is(in p, key, in "pkg_config") && link.pkg_config.end == 0 {
+                link.pkg_config = value;
+            } else if text_is(in p, key, in "soname") && link.soname.end == 0 {
+                link.soname = value;
+            } else {
+                return refuse_name(SysRefusal::YrLinkOption, option, key);
+            }
+            if !eat_punct(inout p, SysPunct::YpComma) {
+                expect_punct(inout p, SysPunct::YpRightParen);
+                break;
+            }
+        }
+    }
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.links.push(link);
+}
+
+fn parse_alias(inout p: Parser) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "type");
+    let span = here(in p);
+    let name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpAssign);
+    let ty = parse_c_type(inout p);
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.aliases.push(SysAlias { name, ty, span });
+}
+
+fn parse_constant(inout p: Parser) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "const");
+    let span = here(in p);
+    let name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpColon);
+    let ty = parse_c_type(inout p);
+    expect_punct(inout p, SysPunct::YpAssign);
+    let expr = parse_expression(inout p, false);
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.consts.push(SysConst { name, ty, expr, value: zero_int(), span });
+}
+
+fn parse_enumeration(inout p: Parser, flags: bool) eff [Fail[ModuleError]] {
+    let _ = advance(inout p);
+    let span = here(in p);
+    let name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpColon);
+    let ty = parse_c_type(inout p);
+    expect_punct(inout p, SysPunct::YpLeftBrace);
+    let start = p.ir.variants.len();
+    loop {
+        if eat_punct(inout p, SysPunct::YpRightBrace) {
+            break;
+        }
+        let attributes = parse_attributes(inout p);
+        allow(in p, attributes, 0);
+        let variant_span = here(in p);
+        let variant = take_word(inout p);
+        expect_punct(inout p, SysPunct::YpAssign);
+        let expr = parse_expression(inout p, false);
+        if attributes.active {
+            p.ir.variants
+                .push(SysVariant { name: variant, expr, value: zero_int(), span: variant_span });
+        }
+        if !eat_punct(inout p, SysPunct::YpComma) {
+            expect_punct(inout p, SysPunct::YpRightBrace);
+            break;
+        }
+    }
+    let variants = SysRange { start, count: p.ir.variants.len() -% start };
+    p.ir.enums.push(SysEnum { name, ty, flags, variants, span });
+}
+
+fn blank_struct(
+    name: SysName,
+    kind: SysStructKind,
+    attributes: Attributes,
+    span: SysSpan,
+) -> SysStruct {
+    SysStruct {
+        name,
+        kind,
+        fields: SysRange { start: 0, count: 0 },
+        size_expr: attributes.size,
+        align_expr: attributes.align,
+        packed_expr: attributes.packed,
+        size: 0,
+        align: 0,
+        span,
+    }
+}
+
+fn parse_structure(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "c");
+    let union = eat_word(inout p, in "union");
+    if !union {
+        expect_word(inout p, in "struct");
+    }
+    let span = here(in p);
+    let name = take_word(inout p);
+    let kind = if union {
+        allow(in p, attributes, AT_SIZE | AT_ALIGN);
+        SysStructKind::YsCUnion
+    } else {
+        allow(in p, attributes, AT_SIZE | AT_ALIGN | AT_PACKED);
+        SysStructKind::YsCStruct
+    };
+    expect_punct(inout p, SysPunct::YpLeftBrace);
+    let start = p.ir.fields.len();
+    loop {
+        if eat_punct(inout p, SysPunct::YpRightBrace) {
+            break;
+        }
+        let field_attributes = parse_attributes(inout p);
+        allow(in p, field_attributes, AT_OFFSET);
+        let field_span = here(in p);
+        let field = take_word(inout p);
+        expect_punct(inout p, SysPunct::YpColon);
+        let ty = parse_field_type(inout p);
+        if field_attributes.active {
+            p.ir.fields.push(
+                SysField {
+                    name: field,
+                    ty,
+                    offset_expr: field_attributes.offset,
+                    offset: 0,
+                    span: field_span,
+                },
+            );
+        }
+        if !eat_punct(inout p, SysPunct::YpComma) {
+            expect_punct(inout p, SysPunct::YpRightBrace);
+            break;
+        }
+    }
+    let mut decl = blank_struct(name, kind, attributes, span);
+    decl.fields = SysRange { start, count: p.ir.fields.len() -% start };
+    p.ir.structs.push(decl);
+}
+
+// `opaque type Name;` or `opaque c struct Name (size = S, align = A);`.
+fn parse_opaque(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "opaque");
+    if eat_word(inout p, in "type") {
+        allow(in p, attributes, 0);
+        let span = here(in p);
+        let name = take_word(inout p);
+        expect_punct(inout p, SysPunct::YpSemicolon);
+        p.ir.opaques.push(SysOpaque { name, span });
+        return ();
+    }
+    expect_word(inout p, in "c");
+    expect_word(inout p, in "struct");
+    allow(in p, attributes, 0);
+    let span = here(in p);
+    let name = take_word(inout p);
+    let mut decl = blank_struct(name, SysStructKind::YsOpaqueStruct, attributes, span);
+    expect_punct(inout p, SysPunct::YpLeftParen);
+    expect_word(inout p, in "size");
+    expect_punct(inout p, SysPunct::YpAssign);
+    decl.size_expr = parse_expression(inout p, false);
+    expect_punct(inout p, SysPunct::YpComma);
+    expect_word(inout p, in "align");
+    expect_punct(inout p, SysPunct::YpAssign);
+    decl.align_expr = parse_expression(inout p, false);
+    let _ = eat_punct(inout p, SysPunct::YpComma);
+    expect_punct(inout p, SysPunct::YpRightParen);
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.structs.push(decl);
+}
+
+// The modality words before `extern` or `interface`.
+fn parse_modality(inout p: Parser) -> SysModality {
+    let mut modality = no_modality();
+    if eat_word(inout p, in "linear") {
+        modality.linear = true;
+    } else if eat_word(inout p, in "affine") {
+        modality.affine = true;
+    }
+    if eat_word(inout p, in "portable") {
+        modality.portable = true;
+    } else {
+        let _ = eat_word(inout p, in "pinned");
+    }
+    if eat_word(inout p, in "contended") {
+        modality.contended = true;
+    } else {
+        let _ = eat_word(inout p, in "uncontended");
+    }
+    modality
+}
+
+// `invalid = v`, `invalid = [a, b]` or `invalid = < n`.
+fn parse_sentinels(inout p: Parser, inout below: bool, inout sentinels: SysRange)
+    eff [Fail[ModuleError]] {
+    expect_punct(inout p, SysPunct::YpLeftParen);
+    expect_word(inout p, in "invalid");
+    expect_punct(inout p, SysPunct::YpAssign);
+    let start = p.ir.sentinels.len();
+    if eat_punct(inout p, SysPunct::YpLeftBracket) {
+        loop {
+            let expr = parse_expression(inout p, false);
+            p.ir.sentinels.push(SysSentinel { expr, value: zero_int() });
+            if !eat_punct(inout p, SysPunct::YpComma) || at_punct(in p, SysPunct::YpRightBracket) {
+                break;
+            }
+        }
+        expect_punct(inout p, SysPunct::YpRightBracket);
+    } else {
+        below = eat_punct(inout p, SysPunct::YpLess);
+        let expr = parse_expression(inout p, false);
+        p.ir.sentinels.push(SysSentinel { expr, value: zero_int() });
+    }
+    sentinels = SysRange { start, count: p.ir.sentinels.len() -% start };
+    expect_punct(inout p, SysPunct::YpRightParen);
+}
+
+fn parse_resource(inout p: Parser, modality: SysModality, span: SysSpan) eff [Fail[ModuleError]] {
+    expect_word(inout p, in "extern");
+    let mapping = eat_word(inout p, in "mapping");
+    if !mapping {
+        expect_word(inout p, in "resource");
+    }
+    if !modality.linear && !modality.affine {
+        return refuse(SysRefusal::YrSyntax, span);
+    }
+    let mut resource = SysResource {
+        name: take_word(inout p),
+        modality,
+        mapping,
+        ty: SYS_NONE,
+        sentinels: SysRange { start: 0, count: 0 },
+        below: false,
+        drop_name: no_name(),
+        drop_fn: SYS_NONE,
+        span,
+    };
+    if !mapping {
+        expect_punct(inout p, SysPunct::YpColon);
+        resource.ty = parse_c_type(inout p);
+    }
+    parse_sentinels(inout p, inout resource.below, inout resource.sentinels);
+    if !mapping && eat_word(inout p, in "drop") {
+        resource.drop_name = take_word(inout p);
+    }
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.resources.push(resource);
+}
+
+fn parse_signature(inout p: Parser, callback: bool) eff [Fail[ModuleError]] {
+    let _ = advance(inout p);
+    let span = here(in p);
+    let name = take_word(inout p);
+    let (params, variadic_from) = parse_parameters(inout p);
+    if variadic_from != SYS_NONE {
+        return refuse(SysRefusal::YrSyntax, span);
+    }
+    let result = parse_result(inout p);
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    p.ir.signatures.push(SysSignature { name, callback, params, result, span });
+}
+
+fn parse_methods(inout p: Parser, group: u64, interface: bool) -> SysRange eff [Fail[ModuleError]] {
+    expect_punct(inout p, SysPunct::YpLeftBrace);
+    let start = p.ir.funs.len();
+    loop {
+        if eat_punct(inout p, SysPunct::YpRightBrace) {
+            break;
+        }
+        let attributes = parse_attributes(inout p);
+        allow(
+            in p,
+            attributes,
+            if interface {
+                AT_SLOT | AT_LINK_NAME
+            } else {
+                AT_OPTIONAL | AT_LINK_NAME
+            },
+        );
+        let mark = mark_tables(in p);
+        parse_function(inout p, attributes, group);
+        if !attributes.active {
+            p.ir.funs.truncate(mark.funs);
+            p.ir.params.truncate(mark.params);
+            p.ir.types.truncate(mark.types);
+            p.ir.exprs.truncate(mark.exprs);
+        }
+    }
+    SysRange { start, count: p.ir.funs.len() -% start }
+}
+
+fn parse_group(inout p: Parser, attributes: Attributes, modality: SysModality, span: SysSpan)
+    eff [Fail[ModuleError]] {
+    let interface = eat_word(inout p, in "interface");
+    if !interface {
+        expect_word(inout p, in "dynload");
+    }
+    allow(in p, attributes, if interface { AT_ABI } else { 0 });
+    let mut group = SysGroup {
+        name: take_word(inout p),
+        interface,
+        modality,
+        base_name: no_name(),
+        base: SYS_NONE,
+        iid: no_name(),
+        system_abi: (attributes.seen & AT_ABI) != 0,
+        methods: SysRange { start: 0, count: 0 },
+        span,
+    };
+    if interface {
+        if eat_punct(inout p, SysPunct::YpColon) {
+            group.base_name = take_word(inout p);
+        }
+        expect_punct(inout p, SysPunct::YpLeftParen);
+        expect_word(inout p, in "iid");
+        expect_punct(inout p, SysPunct::YpAssign);
+        group.iid = take_text(inout p);
+        expect_punct(inout p, SysPunct::YpRightParen);
+    }
+    let index = p.ir.groups.len();
+    group.methods = parse_methods(inout p, index, interface);
+    p.ir.groups.push(group);
+}
+
+fn starts_modality(in p: Parser) -> bool {
+    at_word(in p, in "linear")
+        || at_word(in p, in "affine")
+        || at_word(in p, in "portable")
+        || at_word(in p, in "pinned")
+        || at_word(in p, in "contended")
+        || at_word(in p, in "uncontended")
+}
+
+fn parse_declaration(inout p: Parser, attributes: Attributes) eff [Fail[ModuleError]] {
+    let span = here(in p);
+    if at_word(in p, in "c") {
+        parse_structure(inout p, attributes);
+    } else if at_word(in p, in "opaque") {
+        parse_opaque(inout p, attributes);
+    } else if at_word(in p, in "fn") {
+        allow(in p, attributes, AT_LINK_NAME);
+        parse_function(inout p, attributes, SYS_NONE);
+    } else if at_word(in p, in "interface") || at_word(in p, in "dynload") {
+        parse_group(inout p, attributes, no_modality(), span);
+    } else if starts_modality(in p) {
+        let modality = parse_modality(inout p);
+        if at_word(in p, in "interface") {
+            parse_group(inout p, attributes, modality, span);
+        } else {
+            allow(in p, attributes, 0);
+            parse_resource(inout p, modality, span);
+        }
+    } else {
+        allow(in p, attributes, 0);
+        if at_word(in p, in "link") {
+            parse_link(inout p);
+        } else if at_word(in p, in "type") {
+            parse_alias(inout p);
+        } else if at_word(in p, in "const") {
+            parse_constant(inout p);
+        } else if at_word(in p, in "enum") {
+            parse_enumeration(inout p, false);
+        } else if at_word(in p, in "flags") {
+            parse_enumeration(inout p, true);
+        } else if at_word(in p, in "fnptr") {
+            parse_signature(inout p, false);
+        } else if at_word(in p, in "callback") {
+            parse_signature(inout p, true);
+        } else {
+            return refuse(SysRefusal::YrExpectedItem, span);
+        }
+    }
+}
+
+fn mark_tables(in p: Parser) -> Mark {
+    Mark {
+        links: p.ir.links.len(),
+        aliases: p.ir.aliases.len(),
+        opaques: p.ir.opaques.len(),
+        consts: p.ir.consts.len(),
+        enums: p.ir.enums.len(),
+        variants: p.ir.variants.len(),
+        structs: p.ir.structs.len(),
+        fields: p.ir.fields.len(),
+        resources: p.ir.resources.len(),
+        sentinels: p.ir.sentinels.len(),
+        signatures: p.ir.signatures.len(),
+        groups: p.ir.groups.len(),
+        funs: p.ir.funs.len(),
+        params: p.ir.params.len(),
+        types: p.ir.types.len(),
+        exprs: p.ir.exprs.len(),
+    }
+}
+
+// The names declared since `mark`.
+fn declared_since(in ir: SysModuleIr, mark: Mark) -> ChunkSeq[SysName] {
+    let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+    for i in mark.aliases..ir.aliases.len() {
+        match ir.aliases.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.opaques..ir.opaques.len() {
+        match ir.opaques.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.consts..ir.consts.len() {
+        match ir.consts.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.enums..ir.enums.len() {
+        match ir.enums.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.structs..ir.structs.len() {
+        match ir.structs.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.resources..ir.resources.len() {
+        match ir.resources.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.signatures..ir.signatures.len() {
+        match ir.signatures.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.groups..ir.groups.len() {
+        match ir.groups.try_get(i) {
+            Option::Some(item) => names.push(item.name),
+            Option::None => (),
+        }
+    }
+    for i in mark.funs..ir.funs.len() {
+        match ir.funs.try_get(i) {
+            Option::Some(item) => {
+                if item.group == SYS_NONE {
+                    names.push(item.name);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    names
+}
+
+fn parse_item(inout p: Parser) eff [Fail[ModuleError]] {
+    let attributes = parse_attributes(inout p);
+    let mark = mark_tables(in p);
+    if at_punct(in p, SysPunct::YpLeftBrace) {
+        if attributes.seen != AT_CFG {
+            return refuse(SysRefusal::YrMisplacedAttribute, here(in p));
+        }
+        let at = here(in p);
+        enter(inout p.depth, at);
+        expect_punct(inout p, SysPunct::YpLeftBrace);
+        loop {
+            if eat_punct(inout p, SysPunct::YpRightBrace) {
+                break;
+            }
+            if current(in p).kind == SysTokenKind::YkEnd {
+                return refuse(SysRefusal::YrExpectedPunct, here(in p));
+            }
+            parse_item(inout p);
+        }
+        leave(inout p.depth);
+    } else {
+        parse_declaration(inout p, attributes);
+    }
+    if !attributes.active {
+        // The declarations go, and their names are kept with the `@cfg`.
+        let names = declared_since(in p.ir, mark);
+        for i in 0..names.len() {
+            match names.try_get(i) {
+                Option::Some(name) => p.ir.excluded.push(SysExcluded { name, cfg: attributes.cfg }),
+                Option::None => (),
+            }
+        }
+        p.ir.links.truncate(mark.links);
+        p.ir.aliases.truncate(mark.aliases);
+        p.ir.opaques.truncate(mark.opaques);
+        p.ir.consts.truncate(mark.consts);
+        p.ir.enums.truncate(mark.enums);
+        p.ir.variants.truncate(mark.variants);
+        p.ir.structs.truncate(mark.structs);
+        p.ir.fields.truncate(mark.fields);
+        p.ir.resources.truncate(mark.resources);
+        p.ir.sentinels.truncate(mark.sentinels);
+        p.ir.signatures.truncate(mark.signatures);
+        p.ir.groups.truncate(mark.groups);
+        p.ir.funs.truncate(mark.funs);
+        p.ir.params.truncate(mark.params);
+        p.ir.types.truncate(mark.types);
+        p.ir.exprs.truncate(mark.exprs);
+    }
+}
+
+// Whether `source` opens as a `sys module` file.
+pub fn declares_sys_module(in source: Slice[u8]) -> bool {
+    handle Fail[ModuleError] in {
+        let lexed = tokenize(in source);
+        let first = lexed.tokens.try_get(0).unwrap_or(end_token());
+        let second = lexed.tokens.try_get(1).unwrap_or(end_token());
+        first.kind == SysTokenKind::YkWord
+            && second.kind == SysTokenKind::YkWord
+            && spells(in lexed.arena, first.text, in "sys")
+            && spells(in lexed.arena, second.text, in "module")
+    } with {
+        return v => v,
+        raise(_refused, _) => false
+    }
+}
+
+// The declarations of `source` whose `@cfg` holds on `target`, unresolved.
+pub fn parse_declarations(in source: Slice[u8], target: SysTarget) -> SysModuleIr
+    eff [Fail[ModuleError]] {
+    let lexed = tokenize(in source);
+    let mut p = Parser {
+        tokens: lexed.tokens,
+        at: 0,
+        target,
+        ir: new_ir(sink lexed.arena),
+        depth: 0,
+        operators: 0,
+    };
+    let header = here(in p);
+    if !(eat_word(inout p, in "sys") && eat_word(inout p, in "module")) {
+        return refuse(SysRefusal::YrExpectedHeader, header);
+    }
+    p.ir.name = take_word(inout p);
+    expect_punct(inout p, SysPunct::YpSemicolon);
+    loop {
+        if current(in p).kind == SysTokenKind::YkEnd {
+            break;
+        }
+        parse_item(inout p);
+    }
+    p.ir
+}

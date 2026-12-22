@@ -13,6 +13,7 @@ use @vesper/check-data::names::{Names, names_sized};
 use @vesper/check-data::types::{TyKind, Types, debug_type, default_type};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/place-ir::vector::{HOISTED_SLICE_IO, Scalable, hoisted_slice_code, slice_op};
 use self::fun::{add, inc, n32, u32_at, u64_at, w};
 use self::words::{Ascii, SeqWord, Word};
 
@@ -238,10 +239,29 @@ fn pattern_names(in p: Program, at: u64, inout r#out: ChunkSeq[u32], depth: u64)
     x
 }
 
+// The class of a vector load or store of a slice: only an unmasked one of
+// a fixed width has a range a guard can cover.
+fn vector_class(in names: Names, label: u32) -> u64 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    names.write(label, inout text);
+    let io = match slice_op(in text) {
+        Option::Some(io) => io,
+        Option::None => return SeqWord::Any,
+    };
+    if io.scalable != Scalable::Fixed || io.masked != 0 {
+        return SeqWord::MaskedVector;
+    }
+    let code = hoisted_slice_code(io.elem, io.lanes, io.store);
+    add(SeqWord::Vector, code -% HOISTED_SLICE_IO)
+}
+
 // `seq_word` of words.rs, from a pool row.
 pub fn seq_class(in p: Program, in names: Names, pool: u64) -> u64 {
     let row = p.pool_row(pool);
     if row.kind == POOL_HOISTED {
+        if widen_u64(row.label) >= HOISTED_SLICE_IO {
+            return SeqWord::HoistedVector;
+        }
         if row.label >= 32 {
             return add(SeqWord::HoistedWide, w(row.label) -% 32);
         }
@@ -251,6 +271,9 @@ pub fn seq_class(in p: Program, in names: Names, pool: u64) -> u64 {
         return SeqWord::Guard;
     }
     let s = row.label;
+    if names.has_prefix(s, in "Vector(".as_bytes()) {
+        return vector_class(in names, s);
+    }
     if names.spells(s, in "New".as_bytes())
         || names.spells(s, in "WithCapacity".as_bytes())
         || names.spells(s, in "Swap".as_bytes())

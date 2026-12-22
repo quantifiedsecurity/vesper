@@ -1,0 +1,149 @@
+// Each case of the golden is a header `=== <name> <target triple>`, a module's
+// source, a `---` line and the recorded answer. The exit status is the number
+// of cases whose answer differs; each of those is printed.
+use @vesper-std/process::{stdout_handle, write_all};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_dump::{describe, describe_refusal};
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_target::{SysTarget, target_of};
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const HEADER: Str = "=== ";
+const SEPARATOR: Str = "---";
+// The golden records at least this many cases.
+const LEAST_CASES: u64 = 44;
+// The exit statuses that are not a count of differing cases.
+const TOO_FEW_CASES: u64 = 250;
+const MOST_DIFFERENCES: u64 = 249;
+
+fn golden() -> Str {
+    include_str("data/vsys-module.golden")
+}
+
+// The end of the line starting at `start`.
+fn line_end(in text: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < text.len() && text.try_get(at).unwrap_or(NEWLINE) != NEWLINE {
+        at = at +% 1;
+    }
+    at
+}
+
+fn begins(in text: Slice[u8], start: u64, end: u64, in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if end -% start < bytes.len() {
+        return false;
+    }
+    text[start..(start +% bytes.len())].eq(in bytes)
+}
+
+struct Case {
+    name_start: u64,
+    name_end: u64,
+    target_end: u64,
+    source_start: u64,
+    source_end: u64,
+    expected_start: u64,
+    expected_end: u64,
+}
+
+// The case whose header line starts at `start`.
+fn case_at(in text: Slice[u8], start: u64) -> Case {
+    let header_end = line_end(in text, start);
+    let name_start = start +% HEADER.len();
+    let mut name_end = name_start;
+    while name_end < header_end && text.try_get(name_end).unwrap_or(SPACE) != SPACE {
+        name_end = name_end +% 1;
+    }
+    let source_start = header_end +% 1;
+    let mut at = source_start;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if end -% at == SEPARATOR.len() && begins(in text, at, end, in SEPARATOR) {
+            break;
+        }
+        at = end +% 1;
+    }
+    let source_end = at;
+    let expected_start = line_end(in text, at) +% 1;
+    let mut next = expected_start;
+    while next < text.len() {
+        let end = line_end(in text, next);
+        if begins(in text, next, end, in HEADER) {
+            break;
+        }
+        next = end +% 1;
+    }
+    Case {
+        name_start,
+        name_end,
+        target_end: header_end,
+        source_start,
+        source_end,
+        expected_start,
+        expected_end: next,
+    }
+}
+
+fn answer(in source: Slice[u8], target: SysTarget) -> ChunkSeq[u8] {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        describe(in ir)
+    } with {
+        return text => text,
+        raise(error, _) => describe_refusal(in source, error),
+    }
+}
+
+fn show(in text: Slice[u8]) eff [Ffi[StdProcess]] {
+    match write_all(stdout_handle(), in text) {
+        Result::Ok(_) => (),
+        Result::Err(_) => (),
+    }
+}
+
+// Whether the case's answer is the recorded one.
+fn check(in text: Slice[u8], in c: Case) -> bool eff [Ffi[StdProcess]] {
+    let triple = text[(c.name_end +% 1)..c.target_end];
+    let got = match String::from_utf8(in triple) {
+        Option::Some(name) => match target_of(in name.as_str()) {
+            Option::Some(target) => answer(in text[c.source_start..c.source_end], target),
+            Option::None => ChunkSeq::new[u8](),
+        },
+        Option::None => ChunkSeq::new[u8](),
+    };
+    if got.as_slice().eq(in text[c.expected_start..c.expected_end]) {
+        return true;
+    }
+    show(in "case ".as_bytes());
+    show(in text[c.name_start..c.target_end]);
+    show(in "\n".as_bytes());
+    show(in got.as_slice());
+    show(in "end of case\n".as_bytes());
+    false
+}
+
+pub fn main() -> u64 eff [Ffi[StdProcess]] {
+    let text = golden().as_bytes();
+    let mut at: u64 = 0;
+    let mut cases: u64 = 0;
+    let mut differences: u64 = 0;
+    while at < text.len() {
+        let end = line_end(in text, at);
+        if begins(in text, at, end, in HEADER) {
+            let c = case_at(in text, at);
+            cases = cases +% 1;
+            if !check(in text, in c) && differences < MOST_DIFFERENCES {
+                differences = differences +% 1;
+            }
+            at = c.expected_end;
+        } else {
+            at = end +% 1;
+        }
+    }
+    if cases < LEAST_CASES {
+        return TOO_FEW_CASES;
+    }
+    differences
+}

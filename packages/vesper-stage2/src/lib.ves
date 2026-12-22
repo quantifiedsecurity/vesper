@@ -44,6 +44,9 @@ use @vesper/check-data::util::{
     stage2_heap_swap,
     stage2_lanes,
     stage2_limit_lanes,
+    stage2_map,
+    stage2_release_map,
+    stage2_scratch_map,
     take_vector,
     u32_at,
     u64_at,
@@ -2398,6 +2401,8 @@ fn foreign_handled_effects(in a: Ast, in names: Slice[u32]) -> ChunkSeq[ChunkSeq
 // module. An effect two other modules declare is left alone.
 // A declaration `import_handled_effects` copies: effect `decl` of module
 // `owner`, into module `module`.
+const MODULE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
 struct EffectImport {
     module: u64,
     owner: u64,
@@ -2414,10 +2419,12 @@ fn rescanned_effects(in ast: Ast) -> ChunkSeq[ChunkSeq[u8]] {
 fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
     // Every owner is found before any module gains a copy, so a copy never
     // makes the effect look declared twice to a later module.
-    let mut names = ChunkSeq::with_capacity[Option[ChunkSeq[u32]]](mods.len());
-    for i in 0..mods.len() {
-        names.push(sink scan_handlers(in mods.as_slice(), i));
-    }
+    let (names, ceiling) = stage2_scratch_map[Slice[AssembledModule], ChunkSeq[u32]](
+        in mods.as_slice(),
+        mods.len(),
+        MODULE_SCAN_BYTES,
+        scan_handlers,
+    );
     let mut imports = ChunkSeq::new[EffectImport]();
     for i in 0..mods.len() {
         // The module stays borrowed: binding the element by value would copy its
@@ -2460,6 +2467,7 @@ fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
             }
         }
     }
+    stage2_release_map(ceiling);
     for n in 0..imports.len() {
         let EffectImport { module: i, owner, decl } = match imports.try_get(n) {
             Option::Some(v) => v,
@@ -2533,9 +2541,12 @@ fn prepare_modules(
     // The ordered pass owns all mutations and the first diagnostic.
     let mut fission = ChunkSeq::new[Option[bool]]();
     if stage2_lanes() > 1 {
-        for i in 0..mods.len() {
-            fission.push(sink scan_fission(in mods.as_slice(), i));
-        }
+        fission = stage2_map[Slice[AssembledModule], bool](
+            in mods.as_slice(),
+            mods.len(),
+            MODULE_SCAN_BYTES,
+            scan_fission,
+        );
     }
     for i in 0..mods.len() {
         if fission.try_get(i) == Option::Some(Option::Some(false)) {

@@ -1,0 +1,79 @@
+// The feedback of one run for `vesper fuzz`: the block transitions it took
+// and the integer comparisons it made, recorded only while the machine is
+// probing.
+
+use super::machine::M;
+
+// Transitions are counted in a table of this many slots (a power of two);
+// two transitions that share a slot count as one.
+pub const PROBE_EDGE_SLOTS: u64 = 8192;
+// The words of one recorded comparison: its site, its kind, `lhs` and `rhs`.
+pub const PROBE_COMPARISON_WORDS: u64 = 4;
+// The comparison kinds: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+pub const PROBE_EQ: u64 = 0;
+// A run keeps this many comparisons, and this many of one site.
+const MAX_COMPARISONS: u64 = 256;
+const SITE_COMPARISONS: u64 = 4;
+// Spreads the source block over the table before the target is added.
+const EDGE_MIX: u64 = 2654435761;
+
+pub fn enable(inout machine.{probing, probe_hits, probe_records}: M) {
+    machine.probing = true;
+    machine.probe_hits.clear();
+    for _ in 0..PROBE_EDGE_SLOTS {
+        machine.probe_hits.push(0u32);
+    }
+    machine.probe_records.clear();
+}
+
+// The transition from block `from` to block `to`.
+pub fn record_edge(inout machine.{probe_hits}: M, from: u64, to: u64) {
+    let slot = ((from *% EDGE_MIX) ^ to) & (PROBE_EDGE_SLOTS -% 1);
+    let hits = machine.probe_hits.try_get(slot).unwrap_or(0u32);
+    let _ = machine.probe_hits.try_set(slot, hits +% 1u32);
+}
+
+pub fn record_comparison(
+    inout machine.{probe_records}: M,
+    site: u64,
+    kind: u64,
+    lhs: u64,
+    rhs: u64,
+) {
+    let count = machine.probe_records.len() / PROBE_COMPARISON_WORDS;
+    if count >= MAX_COMPARISONS {
+        return;
+    }
+    let mut here: u64 = 0;
+    for i in 0..count {
+        if machine.probe_records.try_get(i *% PROBE_COMPARISON_WORDS).unwrap_or(0) == site {
+            here = here +% 1;
+        }
+    }
+    if here >= SITE_COMPARISONS {
+        return;
+    }
+    machine.probe_records.push(site);
+    machine.probe_records.push(kind);
+    machine.probe_records.push(lhs);
+    machine.probe_records.push(rhs);
+}
+
+// The slots the run hit, as `(slot, hits)` pairs.
+pub fn edges(in machine: M) -> ChunkSeq[u64] {
+    let mut pairs = ChunkSeq::new[u64]();
+    for slot in 0..machine.probe_hits.len() {
+        let hits = machine.probe_hits.try_get(slot).unwrap_or(0u32);
+        if hits != 0u32 {
+            pairs.push(slot);
+            pairs.push(widen_u64(hits));
+        }
+    }
+    pairs
+}
+
+pub fn comparisons(in machine: M) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.extend(in machine.probe_records.as_slice());
+    words
+}

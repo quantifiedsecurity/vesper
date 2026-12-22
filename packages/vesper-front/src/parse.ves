@@ -149,10 +149,13 @@ use self::lex::{
 };
 use self::tree::{Event, NodeKind};
 use self::util::{
+    WIDE_KIND_BITS,
     add,
     byte,
     hex_value,
     inc,
+    integer_bound,
+    integer_kind_bits,
     integer_radix,
     integer_suffix_start,
     max64,
@@ -796,45 +799,6 @@ fn negated_int_exceeds_i128(in p: P, i: u64) -> bool {
     }
 }
 
-// The width of the integer kind a suffixed Int token spells, from the
-// suffix length: `u8`, `u16`/`u32`/`u64`, `u128`, `usize`.
-const SUFFIX_BYTE_WIDTH: u64 = 8;
-const SUFFIX_HALF_WIDTH: u64 = 16;
-const SUFFIX_WORD_WIDTH: u64 = 32;
-const SUFFIX_LONG_WIDTH: u64 = 64;
-const SUFFIX_USIZE_WIDTH: u64 = 64;
-const SUFFIX_WIDE_WIDTH: u64 = 128;
-// The suffix lengths (`u8`, `u16`, `u128`) and the ASCII digits that tell
-// `16` and `32` from `64`.
-const SUFFIX_BYTE_LEN: u64 = 2;
-const SUFFIX_NARROW_LEN: u64 = 3;
-const SUFFIX_WIDE_LEN: u64 = 4;
-const SUFFIX_DIGIT_ONE: u8 = 49;
-const SUFFIX_DIGIT_THREE: u8 = 51;
-
-fn suffix_bits(in src: Slice[u8], at: u64, end: u64) -> u64 {
-    let len = end -% at;
-    if len == SUFFIX_BYTE_LEN {
-        SUFFIX_BYTE_WIDTH
-    } else if len == SUFFIX_NARROW_LEN {
-        let digit = byte(in src, inc(at));
-        if digit == SUFFIX_DIGIT_ONE {
-            SUFFIX_HALF_WIDTH
-        } else if digit == SUFFIX_DIGIT_THREE {
-            SUFFIX_WORD_WIDTH
-        } else {
-            SUFFIX_LONG_WIDTH
-        }
-    } else if len == SUFFIX_WIDE_LEN {
-        SUFFIX_WIDE_WIDTH
-    } else {
-        SUFFIX_USIZE_WIDTH
-    }
-}
-
-// `suffixed_int_fits` (parser.rs): whether suffixed Int token `i` is one of
-// its kind's values, as written or negated. A magnitude past `u128` was
-// already reported and counts as fitting.
 fn suffixed_int_fits(in p: P, i: u64, negated: bool) -> bool {
     let src = p.src.as_slice();
     let start = tstart(in p, i);
@@ -844,7 +808,7 @@ fn suffixed_int_fits(in p: P, i: u64, negated: bool) -> bool {
         Option::Some(m) => m,
         Option::None => return true,
     };
-    let bits = suffix_bits(in src, at, end);
+    let bits = integer_kind_bits(in src, at, end);
     let signed = byte(in src, at) == 105;
     let one = widen_u128(1);
     if negated {
@@ -856,7 +820,7 @@ fn suffixed_int_fits(in p: P, i: u64, negated: bool) -> bool {
     } else if signed {
         magnitude < one <<% narrow(bits -% 1)
     } else {
-        bits == SUFFIX_WIDE_WIDTH || magnitude < one <<% narrow(bits)
+        bits == WIDE_KIND_BITS || magnitude < one <<% narrow(bits)
     }
 }
 
@@ -925,6 +889,25 @@ fn literal(inout p: P) -> (u8, u64) {
             err(inout p, in "invalid string escape");
         }
         (l_string(), 0)
+    } else if k == k_lower() && nth(in p, 1) == k_colon_colon() {
+        // `u64::MAX` and the other bounds of the integer kinds.
+        let kind_at = idx(in p, 0);
+        let name_at = idx(in p, 2);
+        match integer_bound(
+            in p.src.as_slice(),
+            tstart(in p, kind_at),
+            tend(in p, kind_at),
+            tstart(in p, name_at),
+            tend(in p, name_at),
+        ) {
+            Option::Some(bound) => {
+                bump(inout p);
+                bump(inout p);
+                bump(inout p);
+                (l_int(), bound.lo)
+            },
+            Option::None => (0, 0),
+        }
     } else {
         (0, 0)
     }
@@ -4807,6 +4790,7 @@ fn primary_inner(inout p: P) -> Ex {
                 || k == k_byte()
                 || k == k_suffixed_int()
                 || k == k_suffixed_float()
+                || k == k_lower()
             {
                 x_unary()
             } else if lit == l_int() {
@@ -5684,8 +5668,6 @@ const NO_GROUP: u32 = 4294967295;
 // The level of the pipeline operators `|>` and `|?>`.
 const PIPELINE: u64 = 3;
 
-const NO_TOKEN: u64 = 18446744073709551615;
-
 // Whether token `i` is spelled `w` (`Parser::text`).
 fn tok_is(in p: P, i: u64, in w: Str) -> bool {
     let s = tstart(in p, i);
@@ -5753,15 +5735,15 @@ fn group_end_of(in p: P, i: u64) -> u32 {
 
 // `Parser::after_phrase_group`: the first non-trivia token after the group
 // opened at `open`, or u64::MAX when the group is not closed.
-fn after_phrase_group(in p: P, open: u64) -> u64 {
+fn after_phrase_group(in p: P, open: u64) -> Option[u64] {
     let close = group_end_of(in p, open);
     if close == NO_GROUP {
-        return NO_TOKEN;
+        return Option::None;
     }
     let mut j = inc(widen_u64(close));
     loop {
         if j >= p.ntok || !trivia_kind(tk(in p, j)) {
-            return j;
+            return Option::Some(j);
         }
         j = inc(j);
     }
@@ -6107,10 +6089,9 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
     let mut next = idx(in p, inc(ghost));
     let mut last = word;
     if tk(in p, next) == k_l_paren() {
-        let after = after_phrase_group(in p, next);
-        if after == NO_TOKEN {
+        let Option::Some(after) = after_phrase_group(in p, next) else {
             return false;
-        }
+        };
         last = widen_u64(group_end_of(in p, next));
         next = after;
     }
@@ -6322,10 +6303,9 @@ fn at_bracketed_head_word(in p: P) -> bool {
         if tk(in p, next) != k_l_bracket() {
             break;
         }
-        let after = after_phrase_group(in p, next);
-        if after == NO_TOKEN {
+        let Option::Some(after) = after_phrase_group(in p, next) else {
             return false;
-        }
+        };
         next = after;
     }
     let k = tk(in p, next);

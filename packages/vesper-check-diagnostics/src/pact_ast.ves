@@ -162,6 +162,7 @@ pub const GENERATED_PREFIX: Str = "impl$";
 // The segments of an impl key around a type's arguments (`key_segment`).
 const KEY_ARGS_OPEN: Str = "-0-";
 const KEY_ARGS_SEPARATOR: Str = "-1-";
+const KEY_ARGS_ANY: Str = "*";
 const KEY_ARGS_CLOSE: Str = "-2";
 const TUPLE_KEY_TAG: Str = "3-0-";
 const FUNCTION_KEY_TAG: Str = "7-";
@@ -501,6 +502,18 @@ fn clone_type_list(inout a: Ast, inout cl: AstCloner, list: u32) -> u32 {
     a.finish_list(items_mark)
 }
 
+// The key of a generic conformance's bindings, which serve the trait at any
+// arguments: `Trait<*>.Self`. `false` for an unsupported spelling.
+fn push_any_args_key(in a: Ast, trait_name: u32, self_ty: u32, inout r#out: String) -> bool {
+    let trait_text = text_of(in a, trait_name);
+    r#out.push_str(in trait_text.as_str());
+    r#out.push_str(in KEY_ARGS_OPEN);
+    r#out.push_str(in KEY_ARGS_ANY);
+    r#out.push_str(in KEY_ARGS_CLOSE);
+    r#out.push_str(in ".");
+    push_key_segment(in a, self_ty, inout r#out)
+}
+
 fn push_trait_self_key(
     in a: Ast,
     trait_name: u32,
@@ -528,8 +541,9 @@ fn push_trait_self_key(
 
 // The type the projection `t` (`n`) names: the conformance's own binding for
 // its `Self::A`, a bounded type parameter's associated type binding, else the
-// binding of the canonical conformance of the trait to the (normalized) self
-// type. A projection that is none of those is left in place and refuses the copy.
+// binding of the canonical conformance of the trait, at the projection's
+// arguments, to the (normalized) self type. A projection that is none of those
+// is left in place and refuses the copy.
 fn resolve_projection(inout a: Ast, inout cl: AstCloner, t: u32, n: TypeNode) -> u32 {
     let self_node = list_at(in a, n.b, PROJECTION_SELF);
     let trait_node = type_at(in a, list_at(in a, n.b, PROJECTION_TRAIT));
@@ -587,6 +601,21 @@ fn resolve_projection(inout a: Ast, inout cl: AstCloner, t: u32, n: TypeNode) ->
                 }
             }
         }
+        // Only a generic conformance can serve arguments it does not spell; the
+        // key on `Self` alone may name a conformance at other arguments.
+        let mut any_key = String::new();
+        if push_any_args_key(in a, trait_name, self_ty, inout any_key) {
+            let any_sym = a.names.intern(in any_key.as_str()).id();
+            let any_at = cl.env_at(trait_name, any_sym, assoc);
+            if any_at != NO_REWRITE {
+                let found_ty = u32_at(in cl.env_ty, any_at);
+                if found_ty != none() {
+                    return found_ty;
+                }
+            }
+        }
+        cl.refused = true;
+        return t;
     }
     let mut key = String::new();
     if !push_key_segment(in a, self_ty, inout key) {
@@ -1851,6 +1880,33 @@ fn projections_supported(in a: Ast) -> bool {
     true
 }
 
+// Enters a binding under a key several conformances share; a key they bind to
+// different types names none.
+fn bind_shared(
+    inout b.{names}: Ast,
+    in a: Ast,
+    inout env.{env_assoc, env_key, env_trait, env_ty}: AstCloner,
+    trait_name: u32,
+    key: u32,
+    bind: AssocBindNode,
+    ty_sym: u32,
+) {
+    let at = env.env_at(trait_name, key, bind.name);
+    if at == NO_REWRITE {
+        env.bind(trait_name, key, bind.name, bind.ty);
+        return;
+    }
+    let existing_ty = u32_at(in env.env_ty, at);
+    if existing_ty != none() {
+        let mut existing_key = String::new();
+        if !push_key_segment(in a, existing_ty, inout existing_key)
+            || b.names.intern(in existing_key.as_str()).id() != ty_sym
+        {
+            let _ = env.env_ty.try_set(at, none());
+        }
+    }
+}
+
 // The bindings of the conformances `conformances` (by item node), entered in
 // `env` for the canonical ones. `false` when a spelling is unsupported, a
 // trait has two canonical conformances to one type at the same arguments, or a
@@ -1912,19 +1968,14 @@ fn collect_bindings(
                     }
                     env.bind(r.name, full_key_sym, bind.name, bind.ty);
                     if full_key_sym != self_key_sym {
-                        let bare_at = env.env_at(r.name, self_key_sym, bind.name);
-                        if bare_at == NO_REWRITE {
-                            env.bind(r.name, self_key_sym, bind.name, bind.ty);
-                        } else {
-                            let existing_ty = u32_at(in env.env_ty, bare_at);
-                            if existing_ty != none() {
-                                let mut existing_key = String::new();
-                                if !push_key_segment(in a, existing_ty, inout existing_key)
-                                    || b.names.intern(in existing_key.as_str()).id() != ty_sym
-                                {
-                                    let _ = env.env_ty.try_set(bare_at, none());
-                                }
+                        bind_shared(inout b, in a, inout env, r.name, self_key_sym, bind, ty_sym);
+                        if list_len(in a, c.generics) != 0 {
+                            let mut any_key = String::new();
+                            if !push_any_args_key(in a, r.name, c.self_ty, inout any_key) {
+                                return false;
                             }
+                            let any_sym = b.names.intern(in any_key.as_str()).id();
+                            bind_shared(inout b, in a, inout env, r.name, any_sym, bind, ty_sym);
                         }
                     }
                 } else if at != NO_REWRITE {

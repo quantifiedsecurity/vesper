@@ -16,12 +16,9 @@ use @vesper/check-data::world::{World, vector_words};
 const WIDE_INTEGER_BYTES: u64 = 16;
 const NONE32: u32 = 4294967295;
 
-// No layout (`Layout::of` returned `Err`).
-pub const NO_SIZE: u64 = 18446744073709551615;
-
 pub struct Sizes {
-    // type id -> 0 unknown, else size + 1 (NO_SIZE + 1 wraps to 0, so a
-    // failure is kept in `failed`)
+    // type id -> 0 unknown, else size + 1; a type with no layout is marked
+    // in `failed`
     memo: ChunkSeq[u64],
     failed: ChunkSeq[bool],
     seen: ChunkSeq[u32],
@@ -39,25 +36,26 @@ fn max_u64(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
 }
 
-// `Layout::of(world, ty).map(|l| l.size)`, or NO_SIZE.
+// `Layout::of(world, ty).map(|l| l.size)`; `None` when the type has no
+// layout.
 pub fn layout_size(
     inout sizes: Sizes,
     inout types: Types,
     in names: Names,
     in world: World,
     ty: u32,
-) -> u64 {
+) -> Option[u64] {
     let defaulted = default_type(inout types, ty);
     let slot = w(defaulted);
     if slot < sizes.memo.len() {
         let cached = u64_at(in sizes.memo, slot);
         if cached != 0 {
-            return cached -% 1;
+            return Option::Some(cached -% 1);
         }
         match sizes.failed.try_get(slot) {
             Option::Some(failed) => {
                 if failed {
-                    return NO_SIZE;
+                    return Option::None;
                 }
             }
             Option::None => {}
@@ -70,10 +68,13 @@ pub fn layout_size(
         sizes.memo.resize(new_len, 0);
         sizes.failed.resize(new_len, false);
     }
-    if size == NO_SIZE {
-        let ok = sizes.failed.try_set(slot, true);
-    } else {
-        let ok = sizes.memo.try_set(slot, inc(size));
+    match size {
+        Option::Some(bytes) => {
+            let ok = sizes.memo.try_set(slot, inc(bytes));
+        },
+        Option::None => {
+            let ok = sizes.failed.try_set(slot, true);
+        },
     }
     size
 }
@@ -85,10 +86,10 @@ fn build(
     in world: World,
     ty: u32,
     depth: u64,
-) -> u64 {
+) -> Option[u64] {
     let known = world.k;
     if depth > 128 {
-        return NO_SIZE;
+        return Option::None;
     }
     let node = types.node(ty);
     let name = if node.kind == TyKind::Named {
@@ -97,7 +98,7 @@ fn build(
         0
     };
     if node.kind == TyKind::Named && known.is_wide(name) {
-        return WIDE_INTEGER_BYTES;
+        return Option::Some(WIDE_INTEGER_BYTES);
     }
     let scalar = node.kind == TyKind::Lit
         || node.kind == TyKind::Fn
@@ -108,59 +109,58 @@ fn build(
         || (world.box_active && node.kind == TyKind::Named && name == known.box_ && node.n == 1)
         || ty == types.unit;
     if scalar {
-        return 8;
+        return Option::Some(8);
     }
     // A trait object is the pair `{data, vtable}`; a slice is the view
     // `{handle, start, len}`.
     if node.kind == TyKind::Named && name == known.dyn_ && node.n == 1 {
-        return 16;
+        return Option::Some(16);
     }
     if node.kind == TyKind::Named && name == known.slice && node.n == 1 {
-        return 24;
+        return Option::Some(24);
     }
     if node.kind == TyKind::Tuple {
         let mut offset: i64 = 0;
         for i in 0..w(node.n) {
             let field_ty = u32_at(in types.items, add(w(node.a), i));
-            let field_size = build(
+            let Option::Some(field_size) = build(
                 inout sizes,
                 inout types,
                 in names,
                 in world,
                 field_ty,
                 inc(depth),
-            );
-            if field_size == NO_SIZE {
-                return NO_SIZE;
-            }
+            ) else {
+                return Option::None;
+            };
             offset = offset +% widen_i64(wrapping_i32(n32(field_size)));
             if !fits_i32(offset) {
-                return NO_SIZE;
+                return Option::None;
             }
         }
-        return max_u64(widen_u64(wrapping_u32(wrapping_i32(offset))), 8);
+        return Option::Some(max_u64(widen_u64(wrapping_u32(wrapping_i32(offset))), 8));
     }
     let words = vector_words(in types, in names, known, ty);
     if words != 0 {
-        return w(words) *% 8;
+        return Option::Some(w(words) *% 8);
     }
     if node.kind == TyKind::Named && node.n == 0 && (name == known.string || name == known.str_) {
-        return 24;
+        return Option::Some(24);
     }
     if node.kind != TyKind::Named {
-        return NO_SIZE;
+        return Option::None;
     }
     let adt_index = world.lookup(name);
     if adt_index == NONE32 {
-        return NO_SIZE;
+        return Option::None;
     }
     let adt = world.adt(adt_index);
     if adt.gn != node.n {
-        return NO_SIZE;
+        return Option::None;
     }
     for i in 0..sizes.seen.len() {
         if u32_at(in sizes.seen, i) == ty {
-            return NO_SIZE;
+            return Option::None;
         }
     }
     sizes.seen.push(ty);
@@ -172,25 +172,24 @@ fn build(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let field_ty = substitute(inout types, field.ty, in vars);
-            let field_size = build(
+            let Option::Some(field_size) = build(
                 inout sizes,
                 inout types,
                 in names,
                 in world,
                 field_ty,
                 inc(depth),
-            );
-            if field_size == NO_SIZE {
-                return NO_SIZE;
-            }
+            ) else {
+                return Option::None;
+            };
             offset = offset +% widen_i64(wrapping_i32(n32(field_size)));
             if !fits_i32(offset) {
-                return NO_SIZE;
+                return Option::None;
             }
         }
         size = max_u64(size, widen_u64(wrapping_u32(wrapping_i32(offset))));
     }
     let last = sizes.seen.len() -% 1;
     sizes.seen.truncate(last);
-    size
+    Option::Some(size)
 }

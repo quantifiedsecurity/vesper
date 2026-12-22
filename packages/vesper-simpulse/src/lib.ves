@@ -962,6 +962,18 @@ pub fn kernel_complete_io(inout k: Kernel, completion: u64, rk: u64, rv: u64) ->
 // Deliver everything due, then dispatch one runnable task (see
 // `Simulator::next_task` in src/ported.rs).
 pub fn kernel_next_task(inout k: Kernel) -> Next {
+    next_task_by(inout k, false, 0)
+}
+
+// `kernel_next_task`, with the ready task named by `choice` instead of the
+// seeded generator: the choice taken modulo the number of tasks left to run
+// in this round. A property passes `FuzzSource::draw_schedule`, so that a
+// failing schedule shrinks and replays.
+pub fn kernel_next_task_choosing(inout k: Kernel, choice: u64) -> Next {
+    next_task_by(inout k, true, choice)
+}
+
+fn next_task_by(inout k: Kernel, chosen: bool, choice: u64) -> Next {
     k.begin();
     let mut next = Next {
         code: Code::Ok,
@@ -1037,14 +1049,18 @@ pub fn kernel_next_task(inout k: Kernel) -> Next {
     let mut rng = k.rng;
     let mut selected: u64 = 0;
     if count > 0 {
-        let threshold = rem(0 -% count, count);
         let mut index: u64 = 0;
-        loop {
-            rng = rng +% SplitMix::Gamma;
-            let value = random(rng);
-            if value >= threshold {
-                index = rem(value, count);
-                break;
+        if chosen {
+            index = rem(choice, count);
+        } else {
+            let threshold = rem(0 -% count, count);
+            loop {
+                rng = rng +% SplitMix::Gamma;
+                let value = random(rng);
+                if value >= threshold {
+                    index = rem(value, count);
+                    break;
+                }
             }
         }
         selected = if reset {
@@ -1393,6 +1409,19 @@ test {
         fen_add(inout weights, 1, 1);
         fen_prefix(in weights.as_slice(), size) == size
             && fen_select(in weights.as_slice(), rank) == expected
+    }
+
+    // A named choice picks the ready task, modulo the tasks left in the round.
+    // @case odd_choice(3, 2)
+    // @case first_task(0, 1)
+    fn test_choice_names_the_task(choice: u64, expected: u64) -> bool {
+        let mut kernel = kernel_new(0);
+        let first = kernel_spawn(inout kernel).value;
+        kernel_spawn(inout kernel);
+        let picked = kernel_next_task_choosing(inout kernel, choice);
+        kernel_yield_task(inout kernel, picked.task, true);
+        let other = kernel_next_task_choosing(inout kernel, choice);
+        first == 1 && picked.task == expected && other.task != expected && other.task != 0
     }
 
     fn test_heap_orders_equal_deadlines_by_completion() -> bool {

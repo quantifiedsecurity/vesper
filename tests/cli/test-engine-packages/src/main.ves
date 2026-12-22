@@ -1,0 +1,158 @@
+// Runs `vesper test` of the compiler named by $VESPER on tests/fixtures/test_engine_sugar: one
+// module declares a sugar, another uses it, and the declaring module's test has a `@case` row. The
+// run must pass. The same run with an option the engine does not take must be refused and, with
+// $VESPER_DECLINE_WHY set, say why.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const WHY_VARIABLE: Str = "VESPER_DECLINE_WHY";
+const WHY_VALUE: Str = "1";
+const TIMEOUT_MS: u64 = 300000;
+const CAPTURE_BYTES: u64 = 1048576;
+const PACKAGE: Str = "/tests/fixtures/test_engine_sugar";
+const TEST_COMMAND: Str = "test";
+const NO_CACHE_FLAG: Str = "--no-cache";
+const UNSUPPORTED_FLAG: Str = "--link-search";
+// The reason the engine must give for the refusal.
+const EXPECTED_REASON: Str = "an option or path this engine does not take";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+// What a run answered: its exit code, and whether its error output gives the reason.
+copy struct Answer {
+    code: i64,
+    explained: bool,
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at +% part.len() <= text.len() {
+        let mut same: u64 = 0;
+        while same < part.len()
+            && text.try_get(at +% same).unwrap_or(0) == part.try_get(same).unwrap_or(1)
+        {
+            same = same +% 1;
+        }
+        if same == part.len() {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// Tests the package at `package` with `compiler`, adding `extra` and its value when not empty.
+fn answer(in compiler: Str, in package: Str, in extra: Str, in value: Str) -> Option[Answer]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in package, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut good = set_env(inout spec, in WHY_VARIABLE, in WHY_VALUE) == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in TEST_COMMAND) == Result::Ok(());
+    good = good && add_arg(inout spec, in package) == Result::Ok(());
+    good = good && add_arg(inout spec, in NO_CACHE_FLAG) == Result::Ok(());
+    if !extra.as_bytes().is_empty() {
+        good = good && add_arg(inout spec, in extra) == Result::Ok(());
+        good = good && add_arg(inout spec, in value) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    let captured = match run(sink spec) {
+        Result::Ok(captured) => captured,
+        Result::Err(_) => return Option::None,
+    };
+    match captured.completion {
+        Completion::Exited(status) => if status.exited {
+            let explained = contains(
+                in captured.stderr_bytes.as_slice(),
+                in EXPECTED_REASON.as_bytes(),
+            );
+            Option::Some(Answer { code: status.code, explained })
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+fn expect(held: bool, in what: Str) -> u64 eff [Ffi[StdFs]] {
+    if held {
+        return 0;
+    }
+    say(in "wrong answer: ");
+    say(in what);
+    say(in "\n");
+    1
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let mut package = String::new();
+    package.push_str(in repo.as_str());
+    package.push_str(in PACKAGE);
+    let ran = answer(in compiler.as_str(), in package.as_str(), in "", in "");
+    let passed = match ran {
+        Option::Some(ran) => ran.code == 0,
+        Option::None => false,
+    };
+    let mut failures = expect(passed, in "the tests of the sugar package");
+    let refused = answer(
+        in compiler.as_str(),
+        in package.as_str(),
+        in UNSUPPORTED_FLAG,
+        in package.as_str(),
+    );
+    let explained = match refused {
+        Option::Some(refused) => refused.code != 0 && refused.explained,
+        Option::None => false,
+    };
+    failures = failures +% expect(explained, in "the reason for a refusal");
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

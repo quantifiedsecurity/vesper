@@ -409,6 +409,7 @@ unsafe extern "C" {
     fn vesper_simpulse_kernel_mismatch(result: *mut u64, k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_new(result: *mut u64, seed: i64) -> i64;
     fn vesper_simpulse_kernel_next_task(result: *mut u64, k: *mut u64) -> i64;
+    fn vesper_simpulse_kernel_next_task_choosing(result: *mut u64, k: *mut u64, choice: i64) -> i64;
     fn vesper_simpulse_kernel_now_ns(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_out_at(result: *mut u64, k: *mut u64, i: i64) -> i64;
     fn vesper_simpulse_kernel_out_len(k: *mut u64) -> i64;
@@ -521,6 +522,16 @@ pub fn kernel_next_task(k: &mut Kernel) -> Next {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_simpulse_kernel_next_task(result.as_mut_ptr(), k.words.as_mut_ptr()) };
+    <Next as Abi>::get(&result[0..])
+}
+
+/// Calls `kernel_next_task_choosing` of the Vesper library `simpulse` (`vesper_simpulse_kernel_next_task_choosing`).
+pub fn kernel_next_task_choosing(k: &mut Kernel, choice: u64) -> Next {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_simpulse_kernel_next_task_choosing` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_next_task_choosing(result.as_mut_ptr(), k.words.as_mut_ptr(), choice as i64) };
     <Next as Abi>::get(&result[0..])
 }
 
@@ -755,6 +766,11 @@ impl Kernel {
     /// `kernel_next_task` (`vesper_simpulse_kernel_next_task`).
     pub fn next_task(&mut self) -> Next {
         kernel_next_task(self)
+    }
+
+    /// `kernel_next_task_choosing` (`vesper_simpulse_kernel_next_task_choosing`).
+    pub fn next_task_choosing(&mut self, choice: u64) -> Next {
+        kernel_next_task_choosing(self, choice)
     }
 
     /// `kernel_now_ns` (`vesper_simpulse_kernel_now_ns`).
