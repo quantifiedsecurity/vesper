@@ -34,11 +34,11 @@ Models of three Chrono claims, with what is proved about each model:
   the captured base: `restore_rejects_relocation` and
   `restore_at_captured_base`.
 
-These are theorems about these models only, not about the Rust crate
-`crates/vesper-chrono`. Its tests replay a real SimPulse recording and check
-the same properties at run time, and `tests/lean_model.rs` compares
-`checkLog` with the Rust `ObligationLineage` on generated logs through
-`lean/ChronoReplay/Fixture.lean`.
+These are theorems about these models only, not about `@vesper/chrono`.
+`aspect ci check-chrono-lean-models` compares `checkLog` with a reference on
+generated logs through `lean/ChronoReplay/Fixture.lean`, and
+`tests/executable/chrono-lineage-model` compares the package's
+`ObligationLineage` with the same reference on the same logs.
 -/
 
 set_option backward.split false
@@ -47,7 +47,7 @@ namespace Vesper.ChronoReplay
 
 def modelId : String := "vesper.chrono.replay-model/1"
 def modelClaim : String :=
-  "interaction-tree replay, snapshot fold and lineage log models; not a proof about the Rust implementation"
+  "interaction-tree replay, snapshot fold and lineage log models; not a proof about Chrono's implementation"
 
 /-! ## Replay determinism -/
 

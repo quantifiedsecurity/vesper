@@ -371,8 +371,8 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
      and hand the object to the crate's build script with
      `build_script_data` plus `VESPER_PORT_OBJECT` and
      `VESPER_PORT_GENERATED_BINDING` in `build_script_env`, both
-     `"$(execpath ...)"`. `crates/vesper-chrono/BUILD.bazel` and
-     `crates/vesper-port-build/BUILD.bazel` show this. Run
+     `"$(execpath ...)"`. `crates/vesper-port-build/BUILD.bazel` shows
+     this. Run
      `aspect maintenance bazel sync-build-files` for a new crate.
    - Cargo: `aspect acceptance test-port-harness` runs the suites in
      `scripts/port-harness-plan.json`. The `Vesper ports` jobs of the

@@ -1,0 +1,220 @@
+use @vesper/chrono::lineage::{
+    HopKind,
+    ObligationHop,
+    ObligationLineage,
+    audit_complete,
+    hop_channel_handoff,
+    hop_leak,
+    hop_mint,
+    hop_projection,
+    hop_sink_move,
+    hop_unpack_discharge,
+    new_lineage,
+    record,
+    status,
+};
+
+// The generator, its seed and its shares are those of
+// .aspect/chrono-lean-models.axl, so both checks see the same logs.
+const LCG_MULTIPLIER: u64 = 6364136223846793005;
+const LCG_INCREMENT: u64 = 1442695040888963407;
+const LCG_OUTPUT_SHIFT: u64 = 33;
+const SEED: u64 = 3941214221;
+const CASES: u64 = 2000;
+const MAX_HOPS: u64 = 12;
+const PERCENT: u64 = 100;
+const MINT_SHARE: u64 = 30;
+const FIRST_MINT_SHARE: u64 = 80;
+const DOUBLE_MINT_SHARE: u64 = 33;
+const LEAST_OF_EACH: u64 = 200;
+
+// The non-mint hops, in the order a draw picks them.
+const HOP_KINDS: u64 = 5;
+const HOP_MOVE: u64 = 0;
+const HOP_PROJECTION: u64 = 1;
+const HOP_HANDOFF: u64 = 2;
+const HOP_DISCHARGE: u64 = 3;
+const HOP_LEAK: u64 = 4;
+const HOP_MINT: u64 = 5;
+const PLACE: u64 = 1;
+const FIBER: u64 = 2;
+
+// ObligationStatus of @vesper/chrono::lineage.
+const LIVE: u32 = 0;
+const DISCHARGED: u32 = 1;
+const LEAKED: u32 = 2;
+
+const PASSED: u64 = 0;
+const VERDICTS_DIFFER: u64 = 1;
+const TOO_FEW: u64 = 2;
+
+// `value % n` for a nonzero `n`, by shift and subtract: a native build takes
+// no u64 remainder by a runtime value.
+fn remainder(value: u64, n: u64) -> u64 {
+    let mut left = value;
+    let mut step = n;
+    while step <= left >> 1 {
+        step = step +% step;
+    }
+    while step >= n {
+        if left >= step {
+            left = left -% step;
+        }
+        step = step >> 1;
+    }
+    left
+}
+
+fn draw(inout state: u64, below: u64) -> u64 {
+    state = state *% LCG_MULTIPLIER +% LCG_INCREMENT;
+    remainder(state >> LCG_OUTPUT_SHIFT, below)
+}
+
+fn kind_of(hop: u64) -> HopKind {
+    if hop == HOP_MINT {
+        hop_mint(0)
+    } else if hop == HOP_MOVE {
+        hop_sink_move()
+    } else if hop == HOP_PROJECTION {
+        hop_projection(PLACE)
+    } else if hop == HOP_HANDOFF {
+        hop_channel_handoff(FIBER)
+    } else if hop == HOP_DISCHARGE {
+        hop_unpack_discharge()
+    } else {
+        hop_leak()
+    }
+}
+
+// The next log, as parallel hop and id sequences.
+fn next_log(inout state: u64, inout hops: ChunkSeq[u64], inout ids: ChunkSeq[u64]) {
+    let length = 1 +% draw(inout state, MAX_HOPS);
+    let mut minted: u64 = 0;
+    for _ in 0..length {
+        let share = draw(inout state, PERCENT);
+        if share < MINT_SHARE || (minted == 0 && share < FIRST_MINT_SHARE) {
+            minted = minted +% 1;
+            hops.push(HOP_MINT);
+            ids.push(minted);
+        } else if share < DOUBLE_MINT_SHARE && minted > 0 {
+            let again = draw(inout state, minted);
+            hops.push(HOP_MINT);
+            ids.push(1 +% again);
+        } else {
+            let target = draw(inout state, minted +% 1);
+            let hop = draw(inout state, HOP_KINDS);
+            hops.push(hop);
+            ids.push(1 +% target);
+        }
+    }
+}
+
+// The bit of an id in a set of ids.
+fn bit(id: u64) -> u64 {
+    let mut b: u64 = 1;
+    for _ in 0..id {
+        b = b +% b;
+    }
+    b
+}
+
+// What the reference rules leave of an accepted log: the highest minted id,
+// and the sets of ids that reached `discharge` and `leak`.
+copy struct Verdict {
+    ok: bool,
+    minted: u64,
+    discharged: u64,
+    leaked: u64,
+}
+
+// The reference rules: minted ids count up from 1, every other hop names a
+// live obligation, and `discharge` and `leak` end it.
+fn reference(in hops: Slice[u64], in ids: Slice[u64]) -> Verdict {
+    let mut v = Verdict { ok: true, minted: 0, discharged: 0, leaked: 0 };
+    for i in 0..hops.len() {
+        let hop = hops.try_get(i).unwrap_or(0);
+        let id = ids.try_get(i).unwrap_or(0);
+        if hop == HOP_MINT {
+            if id != v.minted +% 1 {
+                v.ok = false;
+                break;
+            }
+            v.minted = id;
+        } else if id > v.minted || (v.discharged | v.leaked) & bit(id) != 0 {
+            v.ok = false;
+            break;
+        } else if hop == HOP_DISCHARGE {
+            v.discharged = v.discharged | bit(id);
+        } else if hop == HOP_LEAK {
+            v.leaked = v.leaked | bit(id);
+        }
+    }
+    v
+}
+
+fn recorded(in hops: Slice[u64], in ids: Slice[u64], inout l: ObligationLineage) -> bool {
+    for i in 0..hops.len() {
+        let hop = ObligationHop {
+            lamport_seq: i +% 1,
+            fiber_id: 0,
+            source_span_id: 0,
+            kind: kind_of(hops.try_get(i).unwrap_or(0)),
+        };
+        if record(inout l, ids.try_get(i).unwrap_or(0), hop) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn statuses_agree(in l: ObligationLineage, want: Verdict) -> bool {
+    for i in 0..want.minted {
+        let id = i +% 1;
+        let expected = if want.discharged & bit(id) != 0 {
+            DISCHARGED
+        } else if want.leaked & bit(id) != 0 {
+            LEAKED
+        } else {
+            LIVE
+        };
+        match status(in l, id) {
+            Result::Ok(got) => {
+                if got != expected {
+                    return false;
+                }
+            }
+            Result::Err(_) => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 {
+    let mut state = SEED;
+    let mut accepted: u64 = 0;
+    let mut rejected: u64 = 0;
+    for _ in 0..CASES {
+        let mut hops: ChunkSeq[u64] = ChunkSeq::new();
+        let mut ids: ChunkSeq[u64] = ChunkSeq::new();
+        next_log(inout state, inout hops, inout ids);
+        let want = reference(in hops.as_slice(), in ids.as_slice());
+        let mut l = new_lineage();
+        if recorded(in hops.as_slice(), in ids.as_slice(), inout l) != want.ok {
+            return VERDICTS_DIFFER;
+        }
+        if want.ok {
+            if !audit_complete(in l) || !statuses_agree(in l, want) {
+                return VERDICTS_DIFFER;
+            }
+            accepted = accepted +% 1;
+        } else {
+            rejected = rejected +% 1;
+        }
+    }
+    if accepted < LEAST_OF_EACH || rejected < LEAST_OF_EACH {
+        return TOO_FEW;
+    }
+    PASSED
+}

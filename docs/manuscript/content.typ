@@ -7017,7 +7017,7 @@ theorem reverse_watch_finds_latest_mutation (xs : List Nat) (t h : Nat)
 
 === 23.5 Self-Hosted Reverse-Watchpoint Indexer and Obligation Lineage Engine (`@vesper/chrono`)
 <ch-22-5>
-`@vesper/chrono` (`crates/vesper-chrono/vesper`) separates portable effect-boundary recording from OS-specific hardware tracing. The `EvidenceVector` flight-log recorder, `O(log N)` backward `inout` mutation index (`reverse_watch_finds_latest_mutation`), and `Mode::Linear` obligation lineage tracker (`Mint -> SinkMove -> ChannelHandoff -> UnpackDischarge`) run portably across Linux, macOS, Windows, and `SimPulse`; hardware instruction-flow capture (Intel PT / Arm CoreSight via `perf_event_open`), `ptrace`, and `userfaultfd` copy-on-write snapshot epochs bind through Linux `.vsys` interfaces when kernel permissions allow.
+`@vesper/chrono` (`packages/vesper-chrono`) separates portable effect-boundary recording from OS-specific hardware tracing. The `EvidenceVector` flight-log recorder, `O(log N)` backward `inout` mutation index (`reverse_watch_finds_latest_mutation`), and `Mode::Linear` obligation lineage tracker (`Mint -> SinkMove -> ChannelHandoff -> UnpackDischarge`) run portably across Linux, macOS, Windows, and `SimPulse`; hardware instruction-flow capture (Intel PT / Arm CoreSight via `perf_event_open`), `ptrace`, and `userfaultfd` copy-on-write snapshot epochs bind through Linux `.vsys` interfaces when kernel permissions allow.
 
 
 == 24. Vesper Metronome: Hardware PMU Microbenchmarking and Gates

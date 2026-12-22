@@ -1,0 +1,829 @@
+// `.vchrono` crash bundles: serialized, redacted, and authenticated recordings.
+use @vesper-std/hash::blake3::{blake3_keyed, digest_byte, digest_bytes};
+use super::redact::{
+    RedactionEntry,
+    RedactionPolicy,
+    scrub_image,
+    scrub_metadata,
+    scrub_record,
+    verify_absent,
+};
+use super::ring::{
+    FlightEvent,
+    FlightRecorder,
+    SnapshotImage,
+    events,
+    first_retained_seq,
+    snapshots,
+};
+use super::wire::{
+    EventHeader,
+    decode_inout_write,
+    decode_obligation_record,
+    digest_bytes as wire_digest_bytes,
+    effect_inout_write,
+    effect_obligation,
+    effect_scheduler,
+    effect_snapshot,
+    encode_event_header,
+    header_bytes,
+    inout_write_bytes,
+    obligation_record_bytes,
+    op_tag_digest,
+    reserved_effect_base,
+};
+
+// The smallest bundle that can be opened: the magic and the 32-byte MAC.
+const MIN_BUNDLE_BYTES: u64 = 40;
+const MAC_BYTES: u64 = 32;
+
+pub copy struct BundleLimits {
+    pub max_bytes: u64,
+    pub max_records: u64,
+    pub max_payload: u64,
+    pub max_snapshots: u64,
+    pub max_image: u64,
+    pub max_metadata: u64,
+    pub max_redactions: u64,
+}
+
+pub fn default_limits() -> BundleLimits {
+    BundleLimits {
+        max_bytes: 268435456,
+        max_records: 4194304,
+        max_payload: 1048576,
+        max_snapshots: 4096,
+        max_image: 67108864,
+        max_metadata: 1048576,
+        max_redactions: 4194304,
+    }
+}
+
+pub struct Bundle {
+    pub metadata: ChunkSeq[u8],
+    pub first_seq: u64,
+    pub next_seq: u64,
+    pub evicted_records: u64,
+    pub records: ChunkSeq[FlightEvent],
+    pub snapshots: ChunkSeq[SnapshotImage],
+    pub redactions: ChunkSeq[RedactionEntry],
+}
+
+// BundleError codes:
+// 0 = Ok
+// 1 = TooLarge
+// 2 = Truncated
+// 3 = BadMagic
+// 4 = UnsupportedVersion
+// 5 = UnsupportedFlags
+// 6 = Authentication
+// 7 = LimitExceeded
+// 8 = TrailingBytes
+// 9 = Malformed
+// 10 = RedactionSurvived
+
+pub fn byte_at(in b: Slice[u8], i: u64) -> u8 {
+    match b.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn push_u32_le(inout r#out: ChunkSeq[u8], v: u32) {
+    let w = widen_u64(v);
+    r#out.push(wrapping_u8(w & 255));
+    r#out.push(wrapping_u8(wrapping_shr_u64(w, 8) & 255));
+    r#out.push(wrapping_u8(wrapping_shr_u64(w, 16) & 255));
+    r#out.push(wrapping_u8(wrapping_shr_u64(w, 24) & 255));
+}
+
+fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 8 {
+            break;
+        }
+        r#out.push(wrapping_u8(
+            wrapping_shr_u64(v, wrapping_u32(i *% 8)) & 255,
+        ));
+        i = i +% 1;
+    }
+}
+
+fn push_slice(inout r#out: ChunkSeq[u8], in s: Slice[u8]) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= s.len() {
+            break;
+        }
+        r#out.push(byte_at(in s, i));
+        i = i +% 1;
+    }
+}
+
+pub fn read_u32_le(in b: Slice[u8], off: u64) -> u32 {
+    match b.try_read_u32_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn read_u64_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn reverse_events(inout src: ChunkSeq[FlightEvent]) -> ChunkSeq[FlightEvent] {
+    let mut rev: ChunkSeq[FlightEvent] = ChunkSeq::new();
+    loop {
+        match src.pop() {
+            Option::Some(e) => rev.push(sink e),
+            Option::None => break,
+        }
+    }
+    rev
+}
+
+fn reverse_snapshots(inout src: ChunkSeq[SnapshotImage]) -> ChunkSeq[SnapshotImage] {
+    let mut rev: ChunkSeq[SnapshotImage] = ChunkSeq::new();
+    loop {
+        match src.pop() {
+            Option::Some(s) => rev.push(sink s),
+            Option::None => break,
+        }
+    }
+    rev
+}
+
+pub fn capture_bundle(
+    in recorder: FlightRecorder,
+    in policy: RedactionPolicy,
+    in metadata_in: Slice[u8],
+) -> Bundle {
+    let mut redactions: ChunkSeq[RedactionEntry] = ChunkSeq::new();
+    let mut metadata: ChunkSeq[u8] = ChunkSeq::new();
+    push_slice(inout metadata, in metadata_in);
+    scrub_metadata(in policy, inout metadata, inout redactions);
+
+    let mut raw_evs = events(in recorder);
+    let mut rev_evs = reverse_events(inout raw_evs);
+    let mut records: ChunkSeq[FlightEvent] = ChunkSeq::new();
+    loop {
+        match rev_evs.pop() {
+            Option::Some(ev_in) => {
+                let mut ev = ev_in;
+                scrub_record(
+                    in policy,
+                    ev.lamport_seq,
+                    ev.effect_id,
+                    ev.op_tag,
+                    ev.digest,
+                    inout ev.payload,
+                    inout redactions,
+                );
+                records.push(sink ev);
+            }
+            Option::None => break,
+        }
+    }
+
+    let mut raw_snaps = snapshots(in recorder);
+    let mut rev_snaps = reverse_snapshots(inout raw_snaps);
+    let mut snaps: ChunkSeq[SnapshotImage] = ChunkSeq::new();
+    loop {
+        match rev_snaps.pop() {
+            Option::Some(sn_in) => {
+                let mut sn = sn_in;
+                scrub_image(in policy, sn.epoch_id, inout sn.image, inout redactions);
+                snaps.push(sink sn);
+            }
+            Option::None => break,
+        }
+    }
+
+    Bundle {
+        metadata,
+        first_seq: first_retained_seq(in recorder),
+        next_seq: recorder.next_seq,
+        evicted_records: recorder.evicted_records,
+        records,
+        snapshots: snaps,
+        redactions,
+    }
+}
+
+pub fn seal_bundle(in bundle: Bundle, in key: Slice[u8]) -> Result[ChunkSeq[u8], u32] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    // MAGIC "VCHRONO1"
+    r#out.push(86);
+    r#out.push(67);
+    r#out.push(72);
+    r#out.push(82);
+    r#out.push(79);
+    r#out.push(78);
+    r#out.push(79);
+    r#out.push(49);
+    // version = 1, flags = 0
+    push_u32_le(inout r#out, 1);
+    push_u32_le(inout r#out, 0);
+    let mlen = bundle.metadata.as_slice().len();
+    if mlen > 4294967295 {
+        return Result::Err(7);
+    }
+    push_u32_le(inout r#out, wrapping_u32(mlen));
+    push_slice(inout r#out, in bundle.metadata.as_slice());
+    push_u64_le(inout r#out, bundle.first_seq);
+    push_u64_le(inout r#out, bundle.next_seq);
+    push_u64_le(inout r#out, bundle.evicted_records);
+
+    let rcount = bundle.records.as_slice().len();
+    if rcount > 4294967295 {
+        return Result::Err(7);
+    }
+    push_u32_le(inout r#out, wrapping_u32(rcount));
+    let recs = bundle.records.as_slice();
+    let mut ri: u64 = 0;
+    loop {
+        if ri >= rcount {
+            break;
+        }
+        match recs.try_get(ri) {
+            Option::Some(rec) => {
+                let plen = rec.payload.as_slice().len();
+                if plen > 4294967295 {
+                    return Result::Err(7);
+                }
+                let op_tag = if rec.digest {
+                    rec.op_tag | op_tag_digest()
+                } else {
+                    rec.op_tag
+                };
+                let hdr = encode_event_header(EventHeader {
+                    lamport_seq: rec.lamport_seq,
+                    fiber_id: rec.fiber_id,
+                    ipt_tsc_anchor: rec.time_ns,
+                    effect_id: rec.effect_id,
+                    op_tag,
+                    payload_byte_len: wrapping_u32(plen),
+                });
+                push_slice(inout r#out, in hdr.as_slice());
+                push_slice(inout r#out, in rec.payload.as_slice());
+            }
+            Option::None => {}
+        }
+        ri = ri +% 1;
+    }
+
+    let scount = bundle.snapshots.as_slice().len();
+    if scount > 4294967295 {
+        return Result::Err(7);
+    }
+    push_u32_le(inout r#out, wrapping_u32(scount));
+    let snaps = bundle.snapshots.as_slice();
+    let mut si: u64 = 0;
+    loop {
+        if si >= scount {
+            break;
+        }
+        match snaps.try_get(si) {
+            Option::Some(sn) => {
+                let ilen = sn.image.as_slice().len();
+                if ilen > 4294967295 {
+                    return Result::Err(7);
+                }
+                push_u32_le(inout r#out, sn.epoch_id);
+                push_u64_le(inout r#out, sn.start_lamport_seq);
+                push_u64_le(inout r#out, sn.time_ns);
+                push_u32_le(inout r#out, wrapping_u32(ilen));
+                push_slice(inout r#out, in sn.image.as_slice());
+            }
+            Option::None => {}
+        }
+        si = si +% 1;
+    }
+
+    let red_count = bundle.redactions.as_slice().len();
+    if red_count > 4294967295 {
+        return Result::Err(7);
+    }
+    push_u32_le(inout r#out, wrapping_u32(red_count));
+    let reds = bundle.redactions.as_slice();
+    let mut rdi: u64 = 0;
+    loop {
+        if rdi >= red_count {
+            break;
+        }
+        match reds.try_get(rdi) {
+            Option::Some(e) => {
+                r#out.push(e.target_tag);
+                push_u64_le(inout r#out, e.target_val);
+                push_u32_le(inout r#out, e.offset);
+                push_u32_le(inout r#out, e.len);
+            }
+            Option::None => {}
+        }
+        rdi = rdi +% 1;
+    }
+
+    match blake3_keyed(in key, in r#out.as_slice()) {
+        Option::Some(mac) => {
+            digest_bytes(mac, inout r#out);
+            Result::Ok(r#out)
+        }
+        Option::None => Result::Err(6),
+    }
+}
+
+pub fn export_bundle(
+    in recorder: FlightRecorder,
+    in policy: RedactionPolicy,
+    in metadata: Slice[u8],
+    in key: Slice[u8],
+) -> Result[ChunkSeq[u8], u32] {
+    let b = capture_bundle(in recorder, in policy, in metadata);
+    match seal_bundle(in b, in key) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(bytes) => match verify_absent(in policy, in bytes.as_slice()) {
+            Option::Some(_) => Result::Err(10),
+            Option::None => Result::Ok(bytes),
+        },
+    }
+}
+
+fn slice_copy(in src: Slice[u8], start: u64, len: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        r#out.push(byte_at(in src, start +% i));
+        i = i +% 1;
+    }
+    r#out
+}
+
+// What went wrong in `open_bundle_detail`, written to its `detail` word.
+// Code 4 (UnsupportedVersion) and 5 (UnsupportedFlags): the value read.
+// Code 7 (LimitExceeded): which limit, as one of the `LIMIT_` numbers.
+pub const LIMIT_METADATA: u64 = 1;
+pub const LIMIT_RECORDS: u64 = 2;
+pub const LIMIT_PAYLOAD: u64 = 3;
+pub const LIMIT_SNAPSHOTS: u64 = 4;
+pub const LIMIT_IMAGE: u64 = 5;
+pub const LIMIT_REDACTIONS: u64 = 6;
+// Code 9 (Malformed): which check, as one of the `MALFORMED_` numbers, in the
+// order `validate` makes them.
+pub const MALFORMED_FIRST_SEQ: u64 = 1;
+pub const MALFORMED_RECORD_RANGE: u64 = 2;
+pub const MALFORMED_NOT_CONSECUTIVE: u64 = 3;
+pub const MALFORMED_TIME_BACKWARDS: u64 = 4;
+pub const MALFORMED_DIGEST_SIZE: u64 = 5;
+pub const MALFORMED_INOUT_SIZE: u64 = 6;
+pub const MALFORMED_INOUT_PAYLOAD: u64 = 7;
+pub const MALFORMED_OBLIGATION_SIZE: u64 = 8;
+pub const MALFORMED_OBLIGATION_PAYLOAD: u64 = 9;
+pub const MALFORMED_HOP_KIND: u64 = 10;
+pub const MALFORMED_SNAPSHOT_MARKER_SIZE: u64 = 11;
+pub const MALFORMED_SCHEDULER_DIGEST: u64 = 12;
+pub const MALFORMED_RESERVED_EFFECT: u64 = 13;
+pub const MALFORMED_SNAPSHOT_ZERO: u64 = 14;
+pub const MALFORMED_SNAPSHOT_AFTER: u64 = 15;
+pub const MALFORMED_SNAPSHOT_ORDER: u64 = 16;
+pub const MALFORMED_SNAPSHOT_MARKER: u64 = 17;
+pub const MALFORMED_REDACTION_RECORD: u64 = 18;
+pub const MALFORMED_REDACTION_SNAPSHOT: u64 = 19;
+pub const MALFORMED_REDACTION_RANGE: u64 = 21;
+pub const MALFORMED_REDACTION_TARGET: u64 = 22;
+
+const CODE_MALFORMED: u32 = 9;
+const HOP_TAG_MINT: u8 = 0;
+const HOP_TAG_SINK_MOVE: u8 = 1;
+const HOP_TAG_CHANNEL_HANDOFF: u8 = 2;
+const HOP_TAG_UNPACK_DISCHARGE: u8 = 3;
+const HOP_TAG_PROJECTION: u8 = 4;
+const HOP_TAG_LEAK: u8 = 5;
+const SNAPSHOT_MARKER_BYTES: u64 = 4;
+const TAG_RECORD: u8 = 0;
+const TAG_SNAPSHOT: u8 = 1;
+const TAG_METADATA: u8 = 2;
+const MASK_BYTE: u64 = 255;
+const BITS_PER_BYTE: u32 = 8;
+
+// `HopKind::from_record` accepts the tag: 0, 2 and 4 carry an `aux`, 1, 3 and 5
+// must have none.
+fn hop_kind_valid(tag: u8, aux: u64) -> bool {
+    if tag == HOP_TAG_MINT || tag == HOP_TAG_CHANNEL_HANDOFF || tag == HOP_TAG_PROJECTION {
+        return true;
+    }
+    (tag == HOP_TAG_SINK_MOVE || tag == HOP_TAG_UNPACK_DISCHARGE || tag == HOP_TAG_LEAK) && aux == 0
+}
+
+fn malformed(inout detail: u64, what: u64) -> u32 {
+    detail = what;
+    CODE_MALFORMED
+}
+
+// The little-endian bytes of `epoch` are exactly the four bytes of `payload`.
+fn marker_payload_is(in payload: Slice[u8], epoch: u32) -> bool {
+    let word = widen_u64(epoch);
+    if payload.len() != SNAPSHOT_MARKER_BYTES {
+        return false;
+    }
+    for i in 0..SNAPSHOT_MARKER_BYTES {
+        let want = wrapping_u8(
+            wrapping_shr_u64(word, wrapping_u32(i *% widen_u64(BITS_PER_BYTE))) & MASK_BYTE
+        );
+        if byte_at(in payload, i) != want {
+            return false;
+        }
+    }
+    true
+}
+
+// The record with sequence `seq`, if retained.
+fn record_index(in b: Bundle, seq: u64) -> Option[u64] {
+    if seq < b.first_seq {
+        return Option::None;
+    }
+    let index = seq -% b.first_seq;
+    if index >= b.records.as_slice().len() {
+        return Option::None;
+    }
+    Option::Some(index)
+}
+
+fn validate_bundle(in b: Bundle, inout detail: u64) -> u32 {
+    if b.first_seq == 0 || b.evicted_records != (b.first_seq -% 1) {
+        return malformed(inout detail, MALFORMED_FIRST_SEQ);
+    }
+    let recs = b.records.as_slice();
+    let count = recs.len();
+    if (b.first_seq +% count) != b.next_seq {
+        return malformed(inout detail, MALFORMED_RECORD_RANGE);
+    }
+    let mut last_time: u64 = 0;
+    for i in 0..count {
+        match recs.try_get(i) {
+            Option::Some(rec) => {
+                let payload = rec.payload.as_slice();
+                if rec.lamport_seq != (b.first_seq +% i) {
+                    return malformed(inout detail, MALFORMED_NOT_CONSECUTIVE);
+                }
+                if rec.time_ns < last_time {
+                    return malformed(inout detail, MALFORMED_TIME_BACKWARDS);
+                }
+                last_time = rec.time_ns;
+                if rec.digest && payload.len() != wire_digest_bytes() {
+                    return malformed(inout detail, MALFORMED_DIGEST_SIZE);
+                }
+                if rec.effect_id == effect_inout_write() {
+                    if payload.len() != inout_write_bytes() || rec.digest {
+                        return malformed(inout detail, MALFORMED_INOUT_SIZE);
+                    }
+                    match decode_inout_write(in payload) {
+                        Option::Some(_) => {}
+                        Option::None => return malformed(inout detail, MALFORMED_INOUT_PAYLOAD),
+                    }
+                } else if rec.effect_id == effect_obligation() {
+                    if payload.len() != obligation_record_bytes() || rec.digest {
+                        return malformed(inout detail, MALFORMED_OBLIGATION_SIZE);
+                    }
+                    match decode_obligation_record(in payload) {
+                        Option::Some(decoded) => {
+                            if !hop_kind_valid(decoded.hop_kind_tag, decoded.aux) {
+                                return malformed(inout detail, MALFORMED_HOP_KIND);
+                            }
+                        }
+                        Option::None =>
+                            return malformed(inout detail, MALFORMED_OBLIGATION_PAYLOAD),
+                    }
+                } else if rec.effect_id == effect_snapshot() {
+                    if payload.len() != SNAPSHOT_MARKER_BYTES || rec.digest {
+                        return malformed(inout detail, MALFORMED_SNAPSHOT_MARKER_SIZE);
+                    }
+                } else if rec.effect_id == effect_scheduler() {
+                    if rec.digest {
+                        return malformed(inout detail, MALFORMED_SCHEDULER_DIGEST);
+                    }
+                } else if rec.effect_id >= reserved_effect_base() {
+                    return malformed(inout detail, MALFORMED_RESERVED_EFFECT);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    let snaps = b.snapshots.as_slice();
+    let mut previous_epoch: u32 = 0;
+    let mut previous_start: u64 = 0;
+    for i in 0..snaps.len() {
+        match snaps.try_get(i) {
+            Option::Some(s) => {
+                if s.epoch_id == 0 || s.start_lamport_seq == 0 {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_ZERO);
+                }
+                if s.start_lamport_seq >= b.next_seq {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_AFTER);
+                }
+                if i > 0
+                    && (s.epoch_id <= previous_epoch || s.start_lamport_seq <= previous_start)
+                {
+                    return malformed(inout detail, MALFORMED_SNAPSHOT_ORDER);
+                }
+                match record_index(in b, s.start_lamport_seq) {
+                    Option::Some(at) => match recs.try_get(at) {
+                        Option::Some(marker) => {
+                            if marker.effect_id != effect_snapshot()
+                                || !marker_payload_is(in marker.payload.as_slice(), s.epoch_id)
+                            {
+                                return malformed(inout detail, MALFORMED_SNAPSHOT_MARKER);
+                            }
+                        }
+                        Option::None => {}
+                    },
+                    Option::None => {}
+                }
+                previous_epoch = s.epoch_id;
+                previous_start = s.start_lamport_seq;
+            }
+            Option::None => {}
+        }
+    }
+    let reds = b.redactions.as_slice();
+    for i in 0..reds.len() {
+        match reds.try_get(i) {
+            Option::Some(e) => {
+                let mut target_len: u64 = 0;
+                if e.target_tag == TAG_RECORD {
+                    match record_index(in b, e.target_val) {
+                        Option::Some(at) => match recs.try_get(at) {
+                            Option::Some(r) => {
+                                target_len = r.payload.as_slice().len();
+                            }
+                            Option::None => {}
+                        },
+                        Option::None => return malformed(inout detail, MALFORMED_REDACTION_RECORD),
+                    }
+                } else if e.target_tag == TAG_SNAPSHOT {
+                    let mut found = false;
+                    for k in 0..snaps.len() {
+                        match snaps.try_get(k) {
+                            Option::Some(s) => {
+                                if !found && widen_u64(s.epoch_id) == e.target_val {
+                                    found = true;
+                                    target_len = s.image.as_slice().len();
+                                }
+                            }
+                            Option::None => {}
+                        }
+                    }
+                    if !found {
+                        return malformed(inout detail, MALFORMED_REDACTION_SNAPSHOT);
+                    }
+                } else if e.target_tag == TAG_METADATA {
+                    target_len = b.metadata.as_slice().len();
+                }
+                let end = widen_u64(e.offset) +% widen_u64(e.len);
+                if e.len == 0 || end > target_len {
+                    return malformed(inout detail, MALFORMED_REDACTION_RANGE);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    0
+}
+
+// `open_bundle` and, in `detail`, why it failed: the version or flags read
+// (codes 4 and 5), the `LIMIT_` number (code 7) or the `MALFORMED_` number
+// (code 9); 0 otherwise.
+pub fn open_bundle_detail(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+    inout detail: u64,
+) -> Result[Bundle, u32] {
+    detail = 0;
+    if bytes.len() > limits.max_bytes {
+        return Result::Err(1);
+    }
+    if bytes.len() < MIN_BUNDLE_BYTES {
+        return Result::Err(2);
+    }
+    if byte_at(in bytes, 0) != 86
+        || byte_at(in bytes, 1) != 67
+        || byte_at(in bytes, 2) != 72
+        || byte_at(in bytes, 3) != 82
+        || byte_at(in bytes, 4) != 79
+        || byte_at(in bytes, 5) != 78
+        || byte_at(in bytes, 6) != 79
+        || byte_at(in bytes, 7) != 49
+    {
+        return Result::Err(3);
+    }
+    let body_len = bytes.len() -% MAC_BYTES;
+    let body = slice_copy(in bytes, 0, body_len);
+    match blake3_keyed(in key, in body.as_slice()) {
+        Option::None => return Result::Err(6),
+        Option::Some(mac) => {
+            let mut mi: u64 = 0;
+            loop {
+                if mi >= MAC_BYTES {
+                    break;
+                }
+                if digest_byte(mac, mi) != Option::Some(byte_at(in bytes, body_len +% mi)) {
+                    return Result::Err(6);
+                }
+                mi = mi +% 1;
+            }
+        }
+    }
+
+    let bs = body.as_slice();
+    let mut at: u64 = 8;
+    if (body_len -% at) < 4 {
+        return Result::Err(2);
+    }
+    let version = read_u32_le(in bs, at);
+    at = at +% 4;
+    if version != 1 {
+        detail = widen_u64(version);
+        return Result::Err(4);
+    }
+    if (body_len -% at) < 4 {
+        return Result::Err(2);
+    }
+    let flags = read_u32_le(in bs, at);
+    at = at +% 4;
+    if flags != 0 {
+        detail = widen_u64(flags);
+        return Result::Err(5);
+    }
+    if (body_len -% at) < 4 {
+        return Result::Err(2);
+    }
+    let mlen = widen_u64(read_u32_le(in bs, at));
+    at = at +% 4;
+    if mlen > limits.max_metadata {
+        detail = LIMIT_METADATA;
+        return Result::Err(7);
+    }
+    if (body_len -% at) < mlen {
+        return Result::Err(2);
+    }
+    let metadata = slice_copy(in bs, at, mlen);
+    at = at +% mlen;
+
+    if (body_len -% at) < 28 {
+        return Result::Err(2);
+    }
+    let first_seq = read_u64_le(in bs, at);
+    let next_seq = read_u64_le(in bs, at +% 8);
+    let evicted_records = read_u64_le(in bs, at +% 16);
+    let rcount = widen_u64(read_u32_le(in bs, at +% 24));
+    at = at +% 28;
+    if rcount > limits.max_records {
+        detail = LIMIT_RECORDS;
+        return Result::Err(7);
+    }
+
+    let mut records: ChunkSeq[FlightEvent] = ChunkSeq::new();
+    let mut ri: u64 = 0;
+    loop {
+        if ri >= rcount {
+            break;
+        }
+        if (body_len -% at) < header_bytes() {
+            return Result::Err(2);
+        }
+        let h_slice = slice_copy(in bs, at, header_bytes());
+        at = at +% header_bytes();
+        let lamport_seq = read_u64_le(in h_slice.as_slice(), 0);
+        let fiber_id = read_u64_le(in h_slice.as_slice(), 8);
+        let time_ns = read_u64_le(in h_slice.as_slice(), 16);
+        let effect_id = wrapping_u16(widen_u64(read_u32_le(in h_slice.as_slice(), 24)) & 65535);
+        let raw_op = wrapping_u16(
+            wrapping_shr_u64(widen_u64(read_u32_le(in h_slice.as_slice(), 24)), 16) & 65535,
+        );
+        let plen = widen_u64(read_u32_le(in h_slice.as_slice(), 28));
+        if plen > limits.max_payload {
+            detail = LIMIT_PAYLOAD;
+            return Result::Err(7);
+        }
+        if (body_len -% at) < plen {
+            return Result::Err(2);
+        }
+        let payload = slice_copy(in bs, at, plen);
+        at = at +% plen;
+        let digest_bit = op_tag_digest();
+        records.push(FlightEvent {
+            lamport_seq,
+            fiber_id,
+            time_ns,
+            effect_id,
+            op_tag: raw_op & wrapping_u16(65535 -% widen_u64(digest_bit)),
+            digest: (raw_op & digest_bit) != 0,
+            payload,
+        });
+        ri = ri +% 1;
+    }
+
+    if (body_len -% at) < 4 {
+        return Result::Err(2);
+    }
+    let scount = widen_u64(read_u32_le(in bs, at));
+    at = at +% 4;
+    if scount > limits.max_snapshots {
+        detail = LIMIT_SNAPSHOTS;
+        return Result::Err(7);
+    }
+    let mut snaps: ChunkSeq[SnapshotImage] = ChunkSeq::new();
+    let mut si: u64 = 0;
+    loop {
+        if si >= scount {
+            break;
+        }
+        if (body_len -% at) < 24 {
+            return Result::Err(2);
+        }
+        let epoch_id = read_u32_le(in bs, at);
+        let start_seq = read_u64_le(in bs, at +% 4);
+        let time_ns = read_u64_le(in bs, at +% 12);
+        let ilen = widen_u64(read_u32_le(in bs, at +% 20));
+        at = at +% 24;
+        if ilen > limits.max_image {
+            detail = LIMIT_IMAGE;
+            return Result::Err(7);
+        }
+        if (body_len -% at) < ilen {
+            return Result::Err(2);
+        }
+        let img = slice_copy(in bs, at, ilen);
+        at = at +% ilen;
+        snaps.push(SnapshotImage { epoch_id, start_lamport_seq: start_seq, time_ns, image: img });
+        si = si +% 1;
+    }
+
+    if (body_len -% at) < 4 {
+        return Result::Err(2);
+    }
+    let red_count = widen_u64(read_u32_le(in bs, at));
+    at = at +% 4;
+    if red_count > limits.max_redactions {
+        detail = LIMIT_REDACTIONS;
+        return Result::Err(7);
+    }
+    let mut reds: ChunkSeq[RedactionEntry] = ChunkSeq::new();
+    let mut rdi: u64 = 0;
+    loop {
+        if rdi >= red_count {
+            break;
+        }
+        if (body_len -% at) < 9 {
+            return Result::Err(2);
+        }
+        let tag = byte_at(in bs, at);
+        let val = read_u64_le(in bs, at +% 1);
+        if tag > 2 || (tag == 1 && val > 4294967295) || (tag == 2 && val != 0) {
+            detail = MALFORMED_REDACTION_TARGET;
+            return Result::Err(9);
+        }
+        if (body_len -% at) < 17 {
+            return Result::Err(2);
+        }
+        let off = read_u32_le(in bs, at +% 9);
+        let len = read_u32_le(in bs, at +% 13);
+        at = at +% 17;
+        reds.push(RedactionEntry { target_tag: tag, target_val: val, offset: off, len });
+        rdi = rdi +% 1;
+    }
+    if at != body_len {
+        return Result::Err(8);
+    }
+
+    let bundle = Bundle {
+        metadata,
+        first_seq,
+        next_seq,
+        evicted_records,
+        records,
+        snapshots: snaps,
+        redactions: reds,
+    };
+    let verr = validate_bundle(in bundle, inout detail);
+    if verr != 0 {
+        return Result::Err(verr);
+    }
+    Result::Ok(bundle)
+}
+
+pub fn open_bundle(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+) -> Result[Bundle, u32] {
+    let mut detail: u64 = 0;
+    open_bundle_detail(in bytes, in key, limits, inout detail)
+}

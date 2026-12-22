@@ -3,7 +3,7 @@ import ChronoReplay
 /-!
 Stdin driver for the lineage log model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-chrono/tests/lean_model.rs` does this):
+Build and run (`aspect ci check-chrono-lean-models` does this):
 
 ```sh
 lean -o "$out/ChronoReplay.olean" lean/ChronoReplay.lean

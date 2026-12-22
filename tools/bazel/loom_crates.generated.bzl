@@ -243,44 +243,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-chrono/vesper": [
-        struct(
-            name = "package",
-            directory = "",
-            deps = [
-                "//crates/vesper-chrono/vesper:arena_package",
-                "//crates/vesper-chrono/vesper:bundle_package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-        struct(
-            name = "arena_package",
-            directory = "arena",
-        ),
-        struct(
-            name = "bundle_package",
-            directory = "bundle",
-            deps = ["//packages/vesper-std/hash:package"],
-        ),
-        struct(
-            name = "watch_package",
-            directory = "watch",
-            vsys = [
-                "syscall-linux-aarch64.vsys",
-                "syscall-linux-x86_64.vsys",
-                "watch-linux.vsys",
-            ],
-        ),
-        struct(
-            name = "write-watch_package",
-            directory = "write-watch",
-            deps = [
-                "//crates/vesper-chrono/vesper:arena_package",
-                "//crates/vesper-chrono/vesper:watch_package",
-            ],
-            vsys = ["watch-linux.vsys"],
-        ),
-    ],
     "crates/vesper-ffi": [
         struct(
             name = "port_package",
