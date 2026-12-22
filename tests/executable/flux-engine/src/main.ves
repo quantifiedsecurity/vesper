@@ -1,0 +1,454 @@
+// The Flux engine gives each recorded case its recorded answer: the same
+// consolidated sets and sums, the same circuits, the same output and integral
+// after every tick, the same batch evaluation and the same refusals.
+
+use @vesper/flux-codec-text::{digest, next_line, put_word, same};
+use @vesper/flux-engine::{
+    AT_LEAST,
+    Circuit,
+    CircuitBuilder,
+    CircuitNode,
+    EQUAL,
+    Executor,
+    FluxError,
+    Limits,
+    ZSet,
+    ZSets,
+    batch,
+    circuit_builder,
+    default_limits,
+    differentiated_node_count,
+    equijoin,
+    executor,
+    filter,
+    finish,
+    input,
+    map,
+    materialized,
+    node_count,
+    tick,
+    ticks,
+    union,
+    zset_consolidate,
+    zset_empty,
+    zset_len,
+    zset_plus,
+    zsets_new,
+    zsets_push,
+};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+// The case kinds.
+const SUMS: u8 = 1;
+// The operator kinds of a circuit case.
+const FILTER: u8 = 0;
+const MAP: u8 = 1;
+const UNION: u8 = 2;
+const INPUTS: u64 = 2;
+const TICKS: u64 = 4;
+// The answer's tags.
+const ACCEPTED: u8 = 0;
+const REFUSED: u8 = 1;
+const NO_OUTPUT: u8 = 2;
+// The builder's origin.
+const ORIGIN: u64 = 1;
+
+// The bytes of a case, read in order.
+struct Reader {
+    at: u64,
+}
+
+fn byte(in case: Slice[u8], inout r: Reader) -> u8 {
+    let value = case.try_get(r.at).unwrap_or(0);
+    r.at = r.at +% 1;
+    value
+}
+
+fn word(in case: Slice[u8], inout r: Reader) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        value = value *% BYTE_VALUES +% widen_u64(byte(in case, inout r));
+    }
+    value
+}
+
+fn read_limits(in case: Slice[u8], inout r: Reader) -> Limits {
+    let max_columns = word(in case, inout r);
+    let max_input_entries = word(in case, inout r);
+    let max_rows = word(in case, inout r);
+    let max_nodes = word(in case, inout r);
+    let max_depth = word(in case, inout r);
+    let max_work = word(in case, inout r);
+    let max_product = word(in case, inout r);
+    let max_output = word(in case, inout r);
+    Limits {
+        max_columns,
+        max_input_entries,
+        max_rows,
+        max_nodes,
+        max_depth,
+        max_work,
+        max_product,
+        max_output,
+    }
+}
+
+fn read_cells(in case: Slice[u8], inout r: Reader, count: u64) -> ChunkSeq[i64] {
+    let mut cells = ChunkSeq::new[i64]();
+    for i in 0..count {
+        cells.push(wrapping_i64(word(in case, inout r)));
+    }
+    cells
+}
+
+fn read_set(in case: Slice[u8], inout r: Reader) -> ZSet {
+    let width = word(in case, inout r);
+    let rows = word(in case, inout r);
+    let cells = read_cells(in case, inout r, rows *% (width +% 1));
+    ZSet { width, cells }
+}
+
+fn code(error: FluxError) -> u8 {
+    match error {
+        FluxError::WorkLimit => 1,
+        FluxError::RowLimit => 2,
+        FluxError::SumOverflow => 3,
+        FluxError::ProductLimit => 4,
+        FluxError::ColumnLimit => 5,
+        FluxError::EntryLimit => 6,
+        FluxError::NodeLimit => 7,
+        FluxError::DepthLimit => 8,
+        FluxError::DiffNodeLimit => 9,
+        FluxError::DiffDepthLimit => 10,
+        FluxError::OutputLimit => 11,
+        FluxError::SchemaMismatch => 12,
+        FluxError::InputMismatch => 13,
+        FluxError::UnknownNode => 14,
+    }
+}
+
+fn put_refusal(inout r#out: ChunkSeq[u8], error: FluxError) {
+    r#out.push(REFUSED);
+    r#out.push(code(error));
+}
+
+fn put_set(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    put_word(inout r#out, set.width);
+    put_word(inout r#out, zset_len(in set));
+    for i in 0..set.cells.len() {
+        put_word(inout r#out, wrapping_u64(set.cells.as_slice().try_get(i).unwrap_or(0)));
+    }
+}
+
+fn put_answer(inout r#out: ChunkSeq[u8], in set: ZSet) {
+    r#out.push(ACCEPTED);
+    put_set(inout r#out, in set);
+}
+
+// A refusal's two bytes.
+fn refusal(error: FluxError) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_refusal(inout r#out, error);
+    r#out
+}
+
+fn consolidated(width: u64, in cells: Slice[i64], rows: u64, limits: Limits) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        let set = zset_consolidate(width, in cells, rows, limits);
+        let mut r#out = ChunkSeq::new[u8]();
+        put_answer(inout r#out, in set);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn added(in a: ZSet, in b: ZSet, limits: Limits) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        let sum = zset_plus(in a, in b, limits);
+        let mut r#out = ChunkSeq::new[u8]();
+        put_answer(inout r#out, in sum);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+fn sums(in case: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let limits = read_limits(in case, inout r);
+    let width = word(in case, inout r);
+    let rows = word(in case, inout r);
+    let cells = read_cells(in case, inout r, rows *% (width +% 1));
+    let a = read_set(in case, inout r);
+    let b = read_set(in case, inout r);
+    let c = read_set(in case, inout r);
+    let mut trace = consolidated(width, in cells.as_slice(), rows, limits);
+    let first = added(in a, in b, limits);
+    trace.extend(in first.as_slice());
+    let second = added(in a, in c, limits);
+    trace.extend(in second.as_slice());
+    trace
+}
+
+// Append the operator the case holds next to `builder`, and give the new
+// node's width.
+fn apply_operator(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout b: CircuitBuilder,
+    in widths: ChunkSeq[u64],
+) -> u64 eff [Fail[FluxError]] {
+    let kind = byte(in case, inout r);
+    let x = word(in case, inout r);
+    let wx = widths.as_slice().try_get(x).unwrap_or(0);
+    let first = CircuitNode { origin: ORIGIN, index: x };
+    if kind == FILTER {
+        let column = word(in case, inout r);
+        let at_least = word(in case, inout r);
+        let value = wrapping_i64(word(in case, inout r));
+        let predicate = if at_least == 1 { AT_LEAST } else { EQUAL };
+        filter(inout b, first, predicate, column, value);
+        wx
+    } else if kind == MAP {
+        let count = word(in case, inout r);
+        let fields = read_cells(in case, inout r, count +% count);
+        map(inout b, first, in fields.as_slice());
+        count
+    } else if kind == UNION {
+        let y = word(in case, inout r);
+        union(inout b, first, CircuitNode { origin: ORIGIN, index: y });
+        wx
+    } else {
+        let y = word(in case, inout r);
+        let ka = word(in case, inout r);
+        let kb = word(in case, inout r);
+        equijoin(inout b, first, CircuitNode { origin: ORIGIN, index: y }, ka, kb);
+        wx +% widths.as_slice().try_get(y).unwrap_or(0)
+    }
+}
+
+// Add the case's two inputs and operators to `b`. A refused one ends the
+// case's operators, and is recorded in `trace`. The result is the node count.
+fn build(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout b: CircuitBuilder,
+    inout widths: ChunkSeq[u64],
+    in input_widths: Slice[u64],
+    inout trace: ChunkSeq[u8],
+) {
+    for i in 0..INPUTS {
+        let width = input_widths.try_get(i).unwrap_or(0);
+        let refusal = add_input(inout b, width);
+        if refusal != 0 {
+            trace.push(REFUSED);
+            trace.push(refusal);
+            word(in case, inout r);
+            return;
+        }
+        widths.push(width);
+    }
+    let count = word(in case, inout r);
+    for i in 0..count {
+        let (width, refusal) = add_operator(in case, inout r, inout b, in widths);
+        if refusal != 0 {
+            trace.push(REFUSED);
+            trace.push(refusal);
+        } else {
+            widths.push(width);
+        }
+    }
+}
+
+// The refusal of an input, or zero.
+fn add_input(inout b: CircuitBuilder, width: u64) -> u8 {
+    handle Fail[FluxError] in {
+        input(inout b, width);
+        0
+    } with {
+        return value => value,
+        raise(error, _) => code(error),
+    }
+}
+
+// The new node's width and no refusal, or the refusal.
+fn add_operator(
+    in case: Slice[u8],
+    inout r: Reader,
+    inout b: CircuitBuilder,
+    in widths: ChunkSeq[u64],
+) -> (u64, u8) {
+    handle Fail[FluxError] in {
+        let width = apply_operator(in case, inout r, inout b, in widths);
+        (width, 0)
+    } with {
+        return value => value,
+        raise(error, _) => (0, code(error)),
+    }
+}
+
+// The sum of a running total and a delta, or the total when they do not add.
+fn accumulate(in total: ZSet, in delta: ZSet) -> ZSet {
+    handle Fail[FluxError] in {
+        zset_plus(in total, in delta, default_limits())
+    } with {
+        return value => value,
+        raise(_, _) => {
+            let mut cells = ChunkSeq::new[i64]();
+            cells.extend(in total.cells.as_slice());
+            ZSet { width: total.width, cells }
+        },
+    }
+}
+
+fn copy_of(in set: ZSet) -> ZSet {
+    let mut cells = ChunkSeq::new[i64]();
+    cells.extend(in set.cells.as_slice());
+    ZSet { width: set.width, cells }
+}
+
+fn batch_answer(in c: Circuit, in first: ZSet, in second: ZSet) -> ChunkSeq[u8] {
+    let mut inputs = zsets_new();
+    zsets_push(inout inputs, in first);
+    zsets_push(inout inputs, in second);
+    handle Fail[FluxError] in {
+        let result = batch(in c, in inputs);
+        let mut r#out = ChunkSeq::new[u8]();
+        put_answer(inout r#out, in result);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// The answer of one tick: its output or refusal. The second value says
+// whether it committed.
+fn tick_answer(inout e: Executor, in deltas: ZSets) -> (ChunkSeq[u8], bool) {
+    handle Fail[FluxError] in {
+        let change = tick(inout e, in deltas);
+        let mut r#out = ChunkSeq::new[u8]();
+        put_answer(inout r#out, in change);
+        (r#out, true)
+    } with {
+        return value => value,
+        raise(error, _) => (refusal(error), false),
+    }
+}
+
+// Run the case's four ticks on `running`, with `whole` for batch evaluation.
+fn run(
+    in case: Slice[u8],
+    inout r: Reader,
+    sink running: Circuit,
+    in whole: Circuit,
+    in input_widths: Slice[u64],
+    inout trace: ChunkSeq[u8],
+) eff [Fail[FluxError]] {
+    let mut exec = executor(sink running);
+    let mut first = zset_empty(input_widths.try_get(0).unwrap_or(0), default_limits());
+    let mut second = zset_empty(input_widths.try_get(1).unwrap_or(0), default_limits());
+    for t in 0..TICKS {
+        let count = word(in case, inout r);
+        let mut deltas = zsets_new();
+        let mut left = zset_empty(0, default_limits());
+        let mut right = zset_empty(0, default_limits());
+        for i in 0..count {
+            let set = read_set(in case, inout r);
+            zsets_push(inout deltas, in set);
+            if i == 0 {
+                left = copy_of(in set);
+            } else {
+                right = copy_of(in set);
+            }
+        }
+        let (answer, committed) = tick_answer(inout exec, in deltas);
+        trace.extend(in answer.as_slice());
+        put_word(inout trace, ticks(in exec));
+        let state = materialized(in exec);
+        put_set(inout trace, in state);
+        if committed {
+            first = accumulate(in first, in left);
+            second = accumulate(in second, in right);
+        }
+        let whole_answer = batch_answer(in whole, in first, in second);
+        trace.extend(in whole_answer.as_slice());
+    }
+}
+
+fn circuit(in case: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let limits = read_limits(in case, inout r);
+    let mut input_widths = ChunkSeq::new[u64]();
+    for i in 0..INPUTS {
+        input_widths.push(word(in case, inout r));
+    }
+    let mut b = circuit_builder(ORIGIN, limits);
+    let mut widths = ChunkSeq::new[u64]();
+    let mut trace = ChunkSeq::new[u8]();
+    build(in case, inout r, inout b, inout widths, in input_widths.as_slice(), inout trace);
+    let output = word(in case, inout r);
+    if widths.is_empty() {
+        trace.push(NO_OUTPUT);
+        return trace;
+    }
+    let node = CircuitNode { origin: ORIGIN, index: output };
+    let ran = evaluated(in case, r.at, in b, node, in input_widths.as_slice());
+    trace.extend(in ran.as_slice());
+    trace
+}
+
+// The circuit's size and its four ticks, or the refusal to finish it.
+fn evaluated(
+    in case: Slice[u8],
+    at: u64,
+    in b: CircuitBuilder,
+    node: CircuitNode,
+    in input_widths: Slice[u64],
+) -> ChunkSeq[u8] {
+    handle Fail[FluxError] in {
+        let running = finish(in b, node);
+        let whole = finish(in b, node);
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.push(ACCEPTED);
+        put_word(inout r#out, node_count(in running));
+        put_word(inout r#out, differentiated_node_count(in running));
+        let mut r = Reader { at };
+        run(in case, inout r, sink running, in whole, in input_widths, inout r#out);
+        r#out
+    } with {
+        return value => value,
+        raise(error, _) => refusal(error),
+    }
+}
+
+// The number of the first case answered differently, or zero.
+fn replay() -> u64 {
+    let text = include_str("data/engine.golden").as_bytes();
+    let mut at: u64 = 0;
+    let mut case_number: u64 = 0;
+    loop {
+        if at >= text.len() {
+            break;
+        }
+        case_number = case_number +% 1;
+        let case = next_line(in text, inout at);
+        let expected = next_line(in text, inout at);
+        let mut r = Reader { at: 0 };
+        let kind = byte(in case.as_slice(), inout r);
+        let trace = if kind == SUMS {
+            sums(in case.as_slice(), inout r)
+        } else {
+            circuit(in case.as_slice(), inout r)
+        };
+        let got = digest(in trace.as_slice());
+        if !same(in got.as_slice(), in expected.as_slice()) {
+            return case_number;
+        }
+    }
+    0
+}
+
+pub fn main() -> u64 { replay() }

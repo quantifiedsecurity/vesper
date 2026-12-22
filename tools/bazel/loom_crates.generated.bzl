@@ -73,6 +73,11 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/hash:package"],
         ),
         struct(
+            name = "engine_package",
+            directory = "vesper/engine",
+            deps = ["//crates/vesper-flux:port_package"],
+        ),
+        struct(
             name = "ingestion-kernel_package",
             directory = "vesper/ingestion-kernel",
         ),

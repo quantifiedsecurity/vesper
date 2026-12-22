@@ -1,0 +1,837 @@
+// @vesper/flux-engine: incremental view maintenance over Z-sets. A circuit is
+// an append-only, typed DAG of operators over input streams. Its executor
+// takes one delta per input each tick and returns the change of the output,
+// keeping the integral of every node. Every tick is bounded by the circuit's
+// limits and commits only when all of it succeeds.
+
+use @vesper/flux::{
+    CircErr,
+    ZErr,
+    ci_assemble,
+    zs_consolidate,
+    zs_copy_check,
+    zs_filter,
+    zs_join,
+    zs_map,
+    zs_union3,
+};
+
+// Node tags of a circuit's records, as `ci_assemble` reads them: a node is
+// `tag, width, arguments`.
+const TAG_INPUT: u64 = 0;
+const TAG_FILTER: u64 = 1;
+const TAG_MAP: u64 = 2;
+const TAG_UNION: u64 = 3;
+const TAG_JOIN: u64 = 4;
+// Tags of a differentiated node, `depth, tag, arguments`. An applied
+// operator's arguments are its node's.
+const D_DELTA: u64 = 0;
+const D_PREVIOUS: u64 = 1;
+const D_SUM3: u64 = 2;
+const D_FILTER: u64 = 3;
+const D_MAP: u64 = 4;
+const D_UNION: u64 = 5;
+const D_JOIN: u64 = 6;
+const D_EXCHANGE: u64 = 7;
+// Words ahead of a record's arguments.
+const NODE_HEADER: u64 = 2;
+const PRIOR_ARGUMENT: u64 = 2;
+// Words of one field of a map: its kind and its column or constant.
+const FIELD_WORDS: u64 = 2;
+
+// The predicates of a filter.
+pub const EQUAL: u64 = 0;
+pub const AT_LEAST: u64 = 1;
+// The fields of a map.
+pub const COLUMN: u64 = 0;
+pub const CONSTANT: u64 = 1;
+
+pub copy struct Limits {
+    pub max_columns: u64,
+    pub max_input_entries: u64,
+    pub max_rows: u64,
+    pub max_nodes: u64,
+    pub max_depth: u64,
+    pub max_work: u64,
+    pub max_product: u64,
+    pub max_output: u64,
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_columns: 32,
+        max_input_entries: 4096,
+        max_rows: 4096,
+        max_nodes: 1024,
+        max_depth: 128,
+        max_work: 1000000,
+        max_product: 100000,
+        max_output: 4096,
+    }
+}
+
+pub copy enum FluxError {
+    WorkLimit,
+    RowLimit,
+    SumOverflow,
+    ProductLimit,
+    ColumnLimit,
+    EntryLimit,
+    NodeLimit,
+    DepthLimit,
+    DiffNodeLimit,
+    DiffDepthLimit,
+    OutputLimit,
+    SchemaMismatch,
+    InputMismatch,
+    UnknownNode,
+}
+
+// Rows of `width` columns, each followed by its nonzero weight, strictly
+// ascending.
+pub struct ZSet {
+    pub width: u64,
+    pub cells: ChunkSeq[i64],
+}
+
+// Several sets in one buffer: an executor's inputs, integrals and the values
+// of one tick.
+pub struct ZSets {
+    cells: ChunkSeq[i64],
+    ends: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+}
+
+pub fn zsets_new() -> ZSets {
+    ZSets { cells: ChunkSeq::new(), ends: ChunkSeq::new(), widths: ChunkSeq::new() }
+}
+
+pub fn zsets_count(in sets: ZSets) -> u64 {
+    sets.widths.len()
+}
+
+fn item(in words: Slice[u64], index: u64) -> u64 {
+    words.try_get(index).unwrap_or(0)
+}
+
+fn append(inout sets: ZSets, width: u64, in cells: Slice[i64]) {
+    sets.cells.extend(in cells);
+    sets.widths.push(width);
+    sets.ends.push(sets.cells.len());
+}
+
+pub fn zsets_push(inout sets: ZSets, in set: ZSet) {
+    append(inout sets, set.width, in set.cells.as_slice());
+}
+
+// How many rows of `width` columns and a weight `length` cells hold. It
+// counts instead of dividing, which could trap.
+fn rows_in(length: u64, width: u64) -> u64 {
+    let stride = width +% 1;
+    let mut rows: u64 = 0;
+    let mut left = length;
+    while stride != 0 && left >= stride {
+        left = left -% stride;
+        rows = rows +% 1;
+    }
+    rows
+}
+
+fn width_of(in sets: ZSets, index: u64) -> u64 {
+    item(in sets.widths.as_slice(), index)
+}
+
+fn start_of(in sets: ZSets, index: u64) -> u64 {
+    if index == 0 {
+        0
+    } else {
+        item(in sets.ends.as_slice(), index -% 1)
+    }
+}
+
+fn rows_of(in sets: ZSets, index: u64) -> u64 {
+    let cells = item(in sets.ends.as_slice(), index) -% start_of(in sets, index);
+    rows_in(cells, width_of(in sets, index))
+}
+
+fn cells_of(in cells: Slice[i64]) -> ChunkSeq[i64] {
+    let mut r#out = ChunkSeq::with_capacity[i64](cells.len());
+    r#out.extend(in cells);
+    r#out
+}
+
+pub fn zsets_get(in sets: ZSets, index: u64) -> ZSet {
+    let start = start_of(in sets, index);
+    let end = item(in sets.ends.as_slice(), index);
+    ZSet { width: width_of(in sets, index), cells: cells_of(in sets.cells.as_slice()[start..end]) }
+}
+
+pub fn zset_len(in set: ZSet) -> u64 {
+    rows_in(set.cells.len(), set.width)
+}
+
+fn kernel_error(error: ZErr) -> FluxError {
+    match error {
+        ZErr::Work => FluxError::WorkLimit,
+        ZErr::Rows => FluxError::RowLimit,
+        ZErr::Overflow => FluxError::SumOverflow,
+        ZErr::Product => FluxError::ProductLimit,
+        ZErr::Columns => FluxError::ColumnLimit,
+        ZErr::InputEntries => FluxError::EntryLimit,
+    }
+}
+
+fn planner_error(error: CircErr) -> FluxError {
+    match error {
+        CircErr::DiffNodes => FluxError::DiffNodeLimit,
+        CircErr::DiffDepth => FluxError::DiffDepthLimit,
+        CircErr::Overflow => FluxError::SumOverflow,
+        CircErr::Nodes => FluxError::NodeLimit,
+        CircErr::Depth => FluxError::DepthLimit,
+        _ => FluxError::UnknownNode,
+    }
+}
+
+// The set of no rows.
+pub fn zset_empty(width: u64, limits: Limits) -> ZSet eff [Fail[FluxError]] {
+    if width > limits.max_columns {
+        Fail::raise(FluxError::ColumnLimit);
+    }
+    ZSet { width, cells: ChunkSeq::new() }
+}
+
+// The canonical set of `entries` rows of `width` columns, each followed by
+// its weight, in any order and with repeats.
+pub fn zset_consolidate(width: u64, in cells: Slice[i64], entries: u64, limits: Limits) -> ZSet
+    eff [Fail[FluxError]] {
+    if entries > limits.max_input_entries {
+        Fail::raise(FluxError::EntryLimit);
+    }
+    if width > limits.max_columns {
+        Fail::raise(FluxError::ColumnLimit);
+    }
+    if cells.len() != entries *% (width +% 1) {
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    let mut budget = limits.max_work;
+    handle Fail[ZErr] in {
+        let merged = zs_consolidate(
+            width,
+            in cells,
+            entries,
+            limits.max_columns,
+            limits.max_rows,
+            inout budget,
+        );
+        ZSet { width, cells: merged }
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kernel_error(error)),
+    }
+}
+
+fn charge(count: u64, inout budget: u64) eff [Fail[FluxError]] {
+    if budget < count {
+        Fail::raise(FluxError::WorkLimit);
+    }
+    budget = budget -% count;
+}
+
+// The sum of up to three sets of one width. A lone set with rows is charged
+// and copied.
+fn sum(
+    width: u64,
+    in a: Slice[i64],
+    in b: Slice[i64],
+    in c: Slice[i64],
+    limits: Limits,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[FluxError]] {
+    let na = rows_in(a.len(), width);
+    let nb = rows_in(b.len(), width);
+    let nc = rows_in(c.len(), width);
+    let mut filled: u64 = 0;
+    if na != 0 {
+        filled = filled +% 1;
+    }
+    if nb != 0 {
+        filled = filled +% 1;
+    }
+    if nc != 0 {
+        filled = filled +% 1;
+    }
+    handle Fail[ZErr] in {
+        if filled <= 1 {
+            let rows = na +% nb +% nc;
+            zs_copy_check(width, rows, limits.max_columns, limits.max_rows, inout budget);
+            if na != 0 {
+                cells_of(in a)
+            } else if nb != 0 {
+                cells_of(in b)
+            } else {
+                cells_of(in c)
+            }
+        } else {
+            zs_union3(
+                width,
+                in a,
+                na,
+                in b,
+                nb,
+                in c,
+                nc,
+                limits.max_columns,
+                limits.max_rows,
+                inout budget,
+            )
+        }
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kernel_error(error)),
+    }
+}
+
+fn copied(width: u64, in a: Slice[i64], limits: Limits, inout budget: u64) -> ChunkSeq[i64]
+    eff [Fail[FluxError]] {
+    let none = ChunkSeq::new[i64]();
+    sum(width, in a, in none.as_slice(), in none.as_slice(), limits, inout budget)
+}
+
+// The sum of two sets.
+pub fn zset_plus(in a: ZSet, in b: ZSet, limits: Limits) -> ZSet eff [Fail[FluxError]] {
+    let mut budget = limits.max_work;
+    let none = ChunkSeq::new[i64]();
+    if a.width != b.width {
+        copied(a.width, in a.cells.as_slice(), limits, inout budget);
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    let cells = sum(
+        a.width,
+        in a.cells.as_slice(),
+        in b.cells.as_slice(),
+        in none.as_slice(),
+        limits,
+        inout budget,
+    );
+    ZSet { width: a.width, cells }
+}
+
+// A node of one builder. `origin` is the builder's, so that a node of
+// another builder is refused.
+pub copy struct CircuitNode {
+    pub origin: u64,
+    pub index: u64,
+}
+
+pub struct CircuitBuilder {
+    origin: u64,
+    limits: Limits,
+    words: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+    inputs: ChunkSeq[u64],
+}
+
+// An empty builder. Builders whose nodes could be confused take different
+// `origin`s.
+pub fn circuit_builder(origin: u64, limits: Limits) -> CircuitBuilder {
+    CircuitBuilder {
+        origin,
+        limits,
+        words: ChunkSeq::new(),
+        starts: ChunkSeq::new(),
+        widths: ChunkSeq::new(),
+        depths: ChunkSeq::new(),
+        inputs: ChunkSeq::new(),
+    }
+}
+
+fn node_of(in b: CircuitBuilder, id: CircuitNode) -> u64 eff [Fail[FluxError]] {
+    if id.origin != b.origin || id.index >= b.widths.len() {
+        Fail::raise(FluxError::UnknownNode);
+    }
+    id.index
+}
+
+fn node_width(in b: CircuitBuilder, index: u64) -> u64 {
+    item(in b.widths.as_slice(), index)
+}
+
+fn node_depth(in b: CircuitBuilder, index: u64) -> u64 {
+    item(in b.depths.as_slice(), index)
+}
+
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// Record a node's header; its arguments follow.
+fn open_node(inout b: CircuitBuilder, tag: u64, width: u64, depth: u64) -> CircuitNode
+    eff [Fail[FluxError]] {
+    if b.widths.len() >= b.limits.max_nodes {
+        Fail::raise(FluxError::NodeLimit);
+    }
+    if width > b.limits.max_columns {
+        Fail::raise(FluxError::ColumnLimit);
+    }
+    if depth > b.limits.max_depth {
+        Fail::raise(FluxError::DepthLimit);
+    }
+    let id = CircuitNode { origin: b.origin, index: b.widths.len() };
+    b.starts.push(b.words.len());
+    b.words.push(tag);
+    b.words.push(width);
+    b.widths.push(width);
+    b.depths.push(depth);
+    id
+}
+
+pub fn input(inout b: CircuitBuilder, width: u64) -> CircuitNode eff [Fail[FluxError]] {
+    let slot = b.inputs.len();
+    let id = open_node(inout b, TAG_INPUT, width, 1);
+    b.words.push(slot);
+    b.inputs.push(width);
+    id
+}
+
+// The rows whose `column` is equal to (`EQUAL`) or at least (`AT_LEAST`)
+// `value`.
+pub fn filter(
+    inout b: CircuitBuilder,
+    of: CircuitNode,
+    kind: u64,
+    column: u64,
+    value: i64,
+) -> CircuitNode eff [Fail[FluxError]] {
+    let a = node_of(in b, of);
+    let width = node_width(in b, a);
+    if column >= width {
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    let depth = node_depth(in b, a) +% 1;
+    let id = open_node(inout b, TAG_FILTER, width, depth);
+    b.words.push(a);
+    b.words.push(kind);
+    b.words.push(column);
+    b.words.push(wrapping_u64(value));
+    id
+}
+
+// One output column per (kind, value) pair of `fields`: `COLUMN` takes that
+// input column, `CONSTANT` is that value.
+pub fn map(inout b: CircuitBuilder, of: CircuitNode, in fields: Slice[i64]) -> CircuitNode
+    eff [Fail[FluxError]] {
+    let a = node_of(in b, of);
+    let count = rows_in(fields.len(), FIELD_WORDS -% 1);
+    if count > b.limits.max_columns {
+        Fail::raise(FluxError::ColumnLimit);
+    }
+    for f in 0..count {
+        let at = f *% FIELD_WORDS;
+        if wrapping_u64(fields.try_get(at).unwrap_or(0)) == COLUMN
+            && wrapping_u64(fields.try_get(at +% 1).unwrap_or(0)) >= node_width(in b, a)
+        {
+            Fail::raise(FluxError::SchemaMismatch);
+        }
+    }
+    let depth = node_depth(in b, a) +% 1;
+    let id = open_node(inout b, TAG_MAP, count, depth);
+    b.words.push(a);
+    b.words.push(count);
+    for i in 0..count *% FIELD_WORDS {
+        b.words.push(wrapping_u64(fields.try_get(i).unwrap_or(0)));
+    }
+    id
+}
+
+pub fn union(inout b: CircuitBuilder, first: CircuitNode, second: CircuitNode) -> CircuitNode
+    eff [Fail[FluxError]] {
+    let x = node_of(in b, first);
+    let y = node_of(in b, second);
+    let width = node_width(in b, x);
+    if width != node_width(in b, y) {
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    let depth = larger(node_depth(in b, x), node_depth(in b, y)) +% 1;
+    let id = open_node(inout b, TAG_UNION, width, depth);
+    b.words.push(x);
+    b.words.push(y);
+    id
+}
+
+// Rows of `first` and `second` whose columns `ka` and `kb` are equal,
+// concatenated.
+pub fn equijoin(
+    inout b: CircuitBuilder,
+    first: CircuitNode,
+    second: CircuitNode,
+    ka: u64,
+    kb: u64,
+) -> CircuitNode eff [Fail[FluxError]] {
+    let x = node_of(in b, first);
+    let y = node_of(in b, second);
+    let wx = node_width(in b, x);
+    let wy = node_width(in b, y);
+    if ka >= wx || kb >= wy {
+        Fail::raise(FluxError::SchemaMismatch);
+    }
+    let depth = larger(node_depth(in b, x), node_depth(in b, y)) +% 1;
+    let id = open_node(inout b, TAG_JOIN, wx +% wy, depth);
+    b.words.push(x);
+    b.words.push(y);
+    b.words.push(ka);
+    b.words.push(kb);
+    id
+}
+
+pub struct Circuit {
+    limits: Limits,
+    words: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    inputs: ChunkSeq[u64],
+    output: u64,
+    // Every node's differentiated index, then the differentiated records.
+    plan: ChunkSeq[u64],
+}
+
+fn words_of(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](words.len());
+    r#out.extend(in words);
+    r#out
+}
+
+// The circuit that computes `output`, differentiated.
+pub fn finish(in b: CircuitBuilder, output: CircuitNode) -> Circuit eff [Fail[FluxError]] {
+    let node = node_of(in b, output);
+    let plan = handle Fail[CircErr] in {
+        ci_assemble(in b.words.as_slice(), b.widths.len(), b.limits.max_nodes, b.limits.max_depth)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(planner_error(error)),
+    };
+    Circuit {
+        limits: b.limits,
+        words: words_of(in b.words.as_slice()),
+        starts: words_of(in b.starts.as_slice()),
+        widths: words_of(in b.widths.as_slice()),
+        inputs: words_of(in b.inputs.as_slice()),
+        output: node,
+        plan,
+    }
+}
+
+pub fn node_count(in c: Circuit) -> u64 {
+    c.widths.len()
+}
+
+// The words of one differentiated record from `at`.
+fn record_words(in plan: Slice[u64], at: u64) -> u64 {
+    let tag = item(in plan, at +% 1);
+    let arguments = if tag == D_DELTA || tag == D_PREVIOUS {
+        1
+    } else if tag == D_SUM3 {
+        3
+    } else if tag == D_FILTER || tag == D_JOIN {
+        4
+    } else if tag == D_MAP {
+        FIELD_WORDS +% item(in plan, at +% NODE_HEADER +% 1) *% FIELD_WORDS
+    } else {
+        FIELD_WORDS
+    };
+    NODE_HEADER +% arguments
+}
+
+pub fn differentiated_node_count(in c: Circuit) -> u64 {
+    let plan = c.plan.as_slice();
+    let mut at = node_count(in c);
+    let mut count: u64 = 0;
+    while at < plan.len() {
+        at = at +% record_words(in plan, at);
+        count = count +% 1;
+    }
+    count
+}
+
+fn validate(in c: Circuit, in inputs: ZSets) eff [Fail[FluxError]] {
+    if zsets_count(in inputs) != c.inputs.len() {
+        Fail::raise(FluxError::InputMismatch);
+    }
+    for i in 0..c.inputs.len() {
+        if width_of(in inputs, i) != item(in c.inputs.as_slice(), i) {
+            Fail::raise(FluxError::SchemaMismatch);
+        }
+        if rows_of(in inputs, i) > c.limits.max_rows {
+            Fail::raise(FluxError::RowLimit);
+        }
+    }
+}
+
+// The cells of set `index`.
+fn view_copy(in sets: ZSets, index: u64, limits: Limits, inout budget: u64) -> ChunkSeq[i64]
+    eff [Fail[FluxError]] {
+    let start = start_of(in sets, index);
+    let end = item(in sets.ends.as_slice(), index);
+    copied(width_of(in sets, index), in sets.cells.as_slice()[start..end], limits, inout budget)
+}
+
+// Apply the operator of tag `tag` (a node tag) whose arguments are
+// `arguments`, to earlier values.
+fn apply(
+    tag: u64,
+    in arguments: Slice[u64],
+    in values: ZSets,
+    limits: Limits,
+    inout budget: u64,
+) -> (u64, ChunkSeq[i64]) eff [Fail[FluxError]] {
+    let a = item(in arguments, 0);
+    let wa = width_of(in values, a);
+    let sa = start_of(in values, a);
+    let ea = item(in values.ends.as_slice(), a);
+    let na = rows_of(in values, a);
+    if tag == TAG_FILTER {
+        let cells = handle Fail[ZErr] in {
+            zs_filter(
+                wa,
+                in values.cells.as_slice()[sa..ea],
+                na,
+                item(in arguments, 1),
+                item(in arguments, 2),
+                wrapping_i64(item(in arguments, 3)),
+                limits.max_columns,
+                limits.max_rows,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(kernel_error(error)),
+        };
+        (wa, cells)
+    } else if tag == TAG_MAP {
+        let count = item(in arguments, 1);
+        let mut fields = ChunkSeq::new[i64]();
+        for i in 0..count *% FIELD_WORDS {
+            fields.push(wrapping_i64(item(in arguments, FIELD_WORDS +% i)));
+        }
+        let cells = handle Fail[ZErr] in {
+            zs_map(
+                wa,
+                in values.cells.as_slice()[sa..ea],
+                na,
+                in fields.as_slice(),
+                count,
+                limits.max_columns,
+                limits.max_rows,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(kernel_error(error)),
+        };
+        (count, cells)
+    } else if tag == TAG_UNION {
+        let b = item(in arguments, 1);
+        let sb = start_of(in values, b);
+        let eb = item(in values.ends.as_slice(), b);
+        let none = ChunkSeq::new[i64]();
+        let cells = sum(
+            wa,
+            in values.cells.as_slice()[sa..ea],
+            in values.cells.as_slice()[sb..eb],
+            in none.as_slice(),
+            limits,
+            inout budget,
+        );
+        (wa, cells)
+    } else {
+        let b = item(in arguments, 1);
+        let wb = width_of(in values, b);
+        let sb = start_of(in values, b);
+        let eb = item(in values.ends.as_slice(), b);
+        let cells = handle Fail[ZErr] in {
+            zs_join(
+                wa,
+                in values.cells.as_slice()[sa..ea],
+                na,
+                wb,
+                in values.cells.as_slice()[sb..eb],
+                rows_of(in values, b),
+                item(in arguments, 2),
+                item(in arguments, 3),
+                limits.max_columns,
+                limits.max_product,
+                limits.max_rows,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(kernel_error(error)),
+        };
+        (wa +% wb, cells)
+    }
+}
+
+fn output_of(width: u64, in cells: Slice[i64], limits: Limits) -> ZSet eff [Fail[FluxError]] {
+    if rows_in(cells.len(), width) > limits.max_output {
+        Fail::raise(FluxError::OutputLimit);
+    }
+    ZSet { width, cells: cells_of(in cells) }
+}
+
+// The output of the whole inputs, evaluated from scratch on the circuit's
+// own operators.
+pub fn batch(in c: Circuit, in inputs: ZSets) -> ZSet eff [Fail[FluxError]] {
+    validate(in c, in inputs);
+    let mut budget = c.limits.max_work;
+    let words = c.words.as_slice();
+    let mut values = zsets_new();
+    for node in 0..node_count(in c) {
+        charge(1, inout budget);
+        let at = item(in c.starts.as_slice(), node);
+        let tag = item(in words, at);
+        if tag == TAG_INPUT {
+            let slot = item(in words, at +% NODE_HEADER);
+            let cells = view_copy(in inputs, slot, c.limits, inout budget);
+            append(inout values, width_of(in inputs, slot), in cells.as_slice());
+        } else {
+            let from = at +% NODE_HEADER;
+            let (width, cells) = apply(
+                tag,
+                in words[from..words.len()],
+                in values,
+                c.limits,
+                inout budget,
+            );
+            append(inout values, width, in cells.as_slice());
+        }
+    }
+    let width = width_of(in values, c.output);
+    let start = start_of(in values, c.output);
+    let end = item(in values.ends.as_slice(), c.output);
+    output_of(width, in values.cells.as_slice()[start..end], c.limits)
+}
+
+// A running circuit and the integral of every node.
+pub struct Executor {
+    circuit: Circuit,
+    prior: ZSets,
+    ticks: u64,
+}
+
+pub fn executor(sink c: Circuit) -> Executor {
+    let mut prior = zsets_new();
+    let none = ChunkSeq::new[i64]();
+    for node in 0..node_count(in c) {
+        append(inout prior, item(in c.widths.as_slice(), node), in none.as_slice());
+    }
+    Executor { circuit: c, prior, ticks: 0 }
+}
+
+pub fn ticks(in e: Executor) -> u64 {
+    e.ticks
+}
+
+// The integral of the output node.
+pub fn materialized(in e: Executor) -> ZSet {
+    zsets_get(in e.prior, e.circuit.output)
+}
+
+// The values of every differentiated node for these input deltas.
+fn evaluate(in c: Circuit, in prior: ZSets, in deltas: ZSets, inout budget: u64) -> ZSets
+    eff [Fail[FluxError]] {
+    let plan = c.plan.as_slice();
+    let mut values = zsets_new();
+    let mut at = node_count(in c);
+    while at < plan.len() {
+        charge(1, inout budget);
+        let tag = item(in plan, at +% 1);
+        let from = at +% NODE_HEADER;
+        if tag == D_DELTA {
+            let slot = item(in plan, from);
+            let cells = view_copy(in deltas, slot, c.limits, inout budget);
+            append(inout values, width_of(in deltas, slot), in cells.as_slice());
+        } else if tag == D_PREVIOUS {
+            let node = item(in plan, from);
+            let cells = view_copy(in prior, node, c.limits, inout budget);
+            append(inout values, width_of(in prior, node), in cells.as_slice());
+        } else if tag == D_EXCHANGE {
+            let a = item(in plan, from);
+            let cells = view_copy(in values, a, c.limits, inout budget);
+            append(inout values, width_of(in values, a), in cells.as_slice());
+        } else if tag == D_SUM3 {
+            let a = item(in plan, from);
+            let b = item(in plan, from +% 1);
+            let d = item(in plan, from +% PRIOR_ARGUMENT);
+            let width = width_of(in values, a);
+            let sa = start_of(in values, a);
+            let ea = item(in values.ends.as_slice(), a);
+            let sb = start_of(in values, b);
+            let eb = item(in values.ends.as_slice(), b);
+            let sd = start_of(in values, d);
+            let ed = item(in values.ends.as_slice(), d);
+            let cells = sum(
+                width,
+                in values.cells.as_slice()[sa..ea],
+                in values.cells.as_slice()[sb..eb],
+                in values.cells.as_slice()[sd..ed],
+                c.limits,
+                inout budget,
+            );
+            append(inout values, width, in cells.as_slice());
+        } else {
+            let (width, cells) = apply(
+                tag -% PRIOR_ARGUMENT,
+                in plan[from..plan.len()],
+                in values,
+                c.limits,
+                inout budget,
+            );
+            append(inout values, width, in cells.as_slice());
+        }
+        at = at +% record_words(in plan, at);
+    }
+    values
+}
+
+// Take one delta per input and return the change of the output. Nothing of
+// the executor changes unless the whole tick succeeds.
+pub fn tick(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
+    validate(in e.circuit, in deltas);
+    let limits = e.circuit.limits;
+    let mut budget = limits.max_work;
+    let values = evaluate(in e.circuit, in e.prior, in deltas, inout budget);
+    let plan = e.circuit.plan.as_slice();
+    let mut next = zsets_new();
+    for node in 0..node_count(in e.circuit) {
+        let delta = item(in plan, node);
+        let width = width_of(in e.prior, node);
+        let sp = start_of(in e.prior, node);
+        let ep = item(in e.prior.ends.as_slice(), node);
+        let sd = start_of(in values, delta);
+        let ed = item(in values.ends.as_slice(), delta);
+        let none = ChunkSeq::new[i64]();
+        if width_of(in values, delta) != width {
+            Fail::raise(FluxError::SchemaMismatch);
+        }
+        let cells = sum(
+            width,
+            in e.prior.cells.as_slice()[sp..ep],
+            in values.cells.as_slice()[sd..ed],
+            in none.as_slice(),
+            limits,
+            inout budget,
+        );
+        append(inout next, width, in cells.as_slice());
+    }
+    let output = e.circuit.output;
+    let change = item(in plan, output);
+    let cells = view_copy(in values, change, limits, inout budget);
+    let r#out = output_of(width_of(in values, change), in cells.as_slice(), limits);
+    if rows_of(in next, output) > limits.max_output {
+        Fail::raise(FluxError::OutputLimit);
+    }
+    e.prior = next;
+    e.ticks = e.ticks +% 1;
+    r#out
+}
