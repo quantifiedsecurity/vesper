@@ -94,7 +94,7 @@ test {
     }
 
     fn test_extern_names_a_function_of_the_package() -> bool {
-        let source = "module a::m;\ncontract f() -> Unit;\nextern park = self::fiber::park;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp park\n}";
+        let source = "module a::m;\ncontract f() -> Unit;\nextern park = self::fiber::park;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [caller_saved] } {\n>> -- jmp park\n}";
         let file = assemble_file(in source.as_bytes());
         if !file.ok || file.assembly.imports.len() != 1 {
             return false;
@@ -155,6 +155,26 @@ test {
     // @case byte_store("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi in b : u64 = rsi } {\n[rdi] <= mov.u8 rsi\n>> -- ret\n}", 5, "`mov.u8` has a width that is not supported")
     // @case float_load("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\nx9 <- ldr.u32 [sp]\nd0 <- ldr.u32 [sp]\n>> -- ret\n}", 6, "`d0` does not have the statement's width")
     // @case pointer_align("module a::m;\nlayout P (size = 8, align = 16) { a @ 0 : u64 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its alignment can be at most 8")
+    // @case writes_missing("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\nrax <- add.u64 rax, 1\n>> -- ret\n}", 5, "the left side of this statement names exactly `rax, flags` (E0837)")
+    // @case writes_extra("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\nrax, flags <- mov.u64 1\n>> -- ret\n}", 5, "the left side of this statement names exactly `rax` (E0837)")
+    // @case writes_none("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n? pause\n>> -- ret\n}", 5, "this statement writes no register, so its left side names none (E0837)")
+    // @case writes_call("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax] } {\nrax <- call f\n>> -- ret\n}", 5, "the left side of a call is `caller_saved` (E0837)")
+    // @case clobber("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrcx <- mov.u64 1\n>> -- ret\n}", 6, "routine `f` changes `rcx`, which is neither an output nor in its `clobbers` (E0839)")
+    // @case callee_saved("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rbx] } {\nrbx <- mov.u64 1\n>> -- ret\n}", 6, "routine `f` does not preserve `rbx` (E0839)")
+    // @case pinned("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x28] } {\nx28 <- mov.u64 #1\n>> -- ret\n}", 6, "routine `f` does not preserve `x28` (E0839)")
+    // @case narrow_restore("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rbx\nebx <- mov.u32 1\nrbx <- mov.u64 [rsp]\n~~ rsp, flags <- add.u64 rsp, 8\n>> -- ret\n}", 9, "routine `f` changes `flags`, which is neither an output nor in its `clobbers` (E0839)")
+    // @case lost_save("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rbx\nebx <- mov.u32 1\n[rsp] <= mov.u32 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
+    // @case overlapping_store("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [flags] } {\n-- push rbx\nebx <- mov.u32 1\n[rsp - 4] <= add.u64 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
+    // @case loop_path("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rcx, flags] } {\n-- push rbx\n@again:\nrbx <- mov.u64 rcx\nrcx, flags <- sub.u64 rcx, 1\n>> -- j.nz @again\n>> -- ret\n}", 10, "routine `f` does not preserve `rbx` (E0839)")
+    // @case stack("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rax\n>> -- ret\n}", 6, "routine `f` leaves the stack pointer moved (E0839)")
+    // @case misaligned("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> caller_saved <- call f\n>> -- ret\n}", 5, "routine `f` makes this call with the stack not 16-byte aligned")
+    // @case lost_return("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x16, x17] } {\n>> caller_saved <- bl f\n>> -- ret\n}", 6, "routine `f` does not return to its caller\'s address (E0839)")
+    // @case stub_returns("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : entry_stub } {\n>> -- ret\n}", 5, "routine `f` is an entry stub, so every path in it ends in a trap")
+    // @case switch_contract("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : context_switch } {\n>> -- ret\n}", 4, "routine `f` needs both `switches_stack = true` and `frame : context_switch`, or neither")
+    // @case switch_ledger("module a::m;\ncontract f() -> Unit switches_stack = true;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 4, "routine `f` needs both `switches_stack = true` and `frame : context_switch`, or neither")
+    // @case switch_slot("module a::m;\ncontract f(a : u64, b : u64) -> Unit switches_stack = true;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi in b : u64 = rsi frame : context_switch } {\n[rdi] <= mov.u64 rbx\nrbx <- mov.u64 [rsi + 8]\n~~ rsp <- mov.u64 rsi\n>> -- ret\n}", 8, "routine `f` does not save `rbx, rbp, r12, r13, r14, r15` to one frame and reload it from the same slot of another (E0839)")
+    // @case listed_name("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, x9] } {\n>> -- ret\n}", 4, "unknown name `x9`")
+    // @case frame_word("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : standard } {\n>> -- ret\n}", 4, "`standard` is not supported yet")
     fn test_refuses(in source: Str, line: u64, in message: Str) -> bool {
         refuses(in source, line, in message)
     }

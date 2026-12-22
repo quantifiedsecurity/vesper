@@ -100,6 +100,13 @@ const MOVZ: u64 = 0xd2800000;
 const MOVN: u64 = 0x92800000;
 const MOVK: u64 = 0xf2800000;
 const WIDE_STEPS: u64 = 4;
+const WIDE_STEPS_32: u64 = 2;
+// The bit that makes a data-processing opcode 64-bit (`sf`). The opcodes
+// above have it set; clearing it gives the `w` register form.
+const SF_BIT: u64 = 0x80000000;
+const LOW_32: u64 = 0xffffffff;
+const SIGN_BIT_32: u64 = 0x80000000;
+const HALF_BITS: u32 = 32;
 
 const B: u64 = 0x14000000;
 const BL: u64 = 0x94000000;
@@ -136,6 +143,27 @@ fn is_x(in op: Operand) -> bool {
 
 fn is_x_or_sp(in op: Operand) -> bool {
     op.kind == OPERAND_REG && (op.class == CLASS_GPR || op.class == CLASS_SP) && op.bits == BITS_64
+}
+
+// A `w` register, or `wzr`.
+fn is_w(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_GPR && op.bits == BITS_32
+}
+
+// `opcode` in the width of the general register `op`.
+fn sized(opcode: u64, in op: Operand) -> u64 {
+    if op.bits == BITS_32 {
+        opcode ^ SF_BIT
+    } else {
+        opcode
+    }
+}
+
+// Whether the immediate `value` fits a `w` register: 32 bits, or a negative
+// number that `i32` holds.
+fn fits_w(value: u64) -> bool {
+    let high = wrapping_shr_u64(value, HALF_BITS);
+    high == 0 || (high == LOW_32 && (value & SIGN_BIT_32) != 0)
 }
 
 fn is_sp(in op: Operand) -> bool {
@@ -307,7 +335,7 @@ fn arithmetic_imm(inout r#out: Output, opcode: u64, rd: u64, rn: u64, value: u64
 
 // `mov` of a register, `sp` or an immediate one `movz` or `movn` holds.
 fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
-    if is_x_or_sp(in dst) && is_x_or_sp(in src) {
+    if (is_x_or_sp(in dst) && is_x_or_sp(in src)) || (is_w(in dst) && is_w(in src)) {
         if is_sp(in dst) || is_sp(in src) {
             if is_zero(in dst) || is_zero(in src) {
                 return ERROR_BAD_OPERANDS;
@@ -316,27 +344,35 @@ fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
         }
         put_word(
             inout r#out.code,
-            ORR_REG | (src.reg << RM_SHIFT) | (A64_REG_31 << RN_SHIFT) | dst.reg,
+            sized(ORR_REG, in dst) | (src.reg << RM_SHIFT) | (A64_REG_31 << RN_SHIFT) | dst.reg,
         );
         return ERROR_NONE;
     }
-    if !is_x(in dst) || src.kind != OPERAND_IMM {
+    if (!is_x(in dst) && !is_w(in dst)) || src.kind != OPERAND_IMM {
         return ERROR_BAD_OPERANDS;
     }
-    for i in 0..WIDE_STEPS {
+    let word = is_w(in dst);
+    if word && !fits_w(src.value) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    let value = if word { src.value & LOW_32 } else { src.value };
+    let steps = if word { WIDE_STEPS_32 } else { WIDE_STEPS };
+    for i in 0..steps {
         let shift = wrapping_u32(i *% IMM16_BITS);
-        let part = low_bits(wrapping_shr_u64(src.value, shift), IMM16_BITS);
-        if wrapping_shl_u64(part, shift) == src.value {
-            put_word(inout r#out.code, MOVZ | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
+        let part = low_bits(wrapping_shr_u64(value, shift), IMM16_BITS);
+        if wrapping_shl_u64(part, shift) == value {
+            let opcode = sized(MOVZ, in dst);
+            put_word(inout r#out.code, opcode | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
             return ERROR_NONE;
         }
     }
-    let inverted = src.value ^ ALL_ONES;
-    for i in 0..WIDE_STEPS {
+    let inverted = value ^ (if word { LOW_32 } else { ALL_ONES });
+    for i in 0..steps {
         let shift = wrapping_u32(i *% IMM16_BITS);
         let part = low_bits(wrapping_shr_u64(inverted, shift), IMM16_BITS);
         if wrapping_shl_u64(part, shift) == inverted {
-            put_word(inout r#out.code, MOVN | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
+            let opcode = sized(MOVN, in dst);
+            put_word(inout r#out.code, opcode | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
             return ERROR_NONE;
         }
     }
@@ -346,14 +382,20 @@ fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
 // `movk`: replace one 16-bit chunk of a register, keeping the others. The
 // immediate is that chunk in its place, as `mov` writes one.
 fn movk(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
-    if !is_x(in dst) || src.kind != OPERAND_IMM {
+    if (!is_x(in dst) && !is_w(in dst)) || src.kind != OPERAND_IMM {
         return ERROR_BAD_OPERANDS;
     }
-    for i in 0..WIDE_STEPS {
+    let steps = if is_w(in dst) {
+        WIDE_STEPS_32
+    } else {
+        WIDE_STEPS
+    };
+    for i in 0..steps {
         let shift = wrapping_u32(i *% IMM16_BITS);
         let part = low_bits(wrapping_shr_u64(src.value, shift), IMM16_BITS);
         if wrapping_shl_u64(part, shift) == src.value {
-            put_word(inout r#out.code, MOVK | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
+            let opcode = sized(MOVK, in dst);
+            put_word(inout r#out.code, opcode | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
             return ERROR_NONE;
         }
     }
@@ -364,7 +406,8 @@ fn add_sub(inout r#out: Output, subtract: bool, label: u64, in ops: ChunkSeq[Ope
     let dst = ops.try_get(0).unwrap_or(no_operand());
     let left = ops.try_get(1).unwrap_or(no_operand());
     let right = ops.try_get(2).unwrap_or(no_operand());
-    if ops.len() != 3 || !is_x_or_sp(in dst) || !is_x_or_sp(in left) {
+    let wide = is_x_or_sp(in dst) && is_x_or_sp(in left);
+    if ops.len() != 3 || !(wide || (is_w(in dst) && is_w(in left))) {
         return ERROR_BAD_OPERANDS;
     }
     if right.kind == OPERAND_IMM {
@@ -372,11 +415,11 @@ fn add_sub(inout r#out: Output, subtract: bool, label: u64, in ops: ChunkSeq[Ope
             return ERROR_BAD_OPERANDS;
         }
         let opcode = if subtract { SUB_IMM } else { ADD_IMM };
-        return arithmetic_imm(inout r#out, opcode, dst.reg, left.reg, right.value);
+        return arithmetic_imm(inout r#out, sized(opcode, in dst), dst.reg, left.reg, right.value);
     }
     if right.kind == OPERAND_SYM && (right.flags & FLAG_LO12) != 0 && !subtract {
         // The low 12 bits of a symbol's address, after `adrp`.
-        if label != NO_LABEL || is_zero(in dst) || is_zero(in left) {
+        if label != NO_LABEL || !wide || is_zero(in dst) || is_zero(in left) {
             return ERROR_BAD_OPERANDS;
         }
         r#out.fixups.push(
@@ -390,10 +433,11 @@ fn add_sub(inout r#out: Output, subtract: bool, label: u64, in ops: ChunkSeq[Ope
         return arithmetic_imm(inout r#out, ADD_IMM, dst.reg, left.reg, 0);
     }
     // The shifted-register form reads register 31 as `xzr`, not `sp`.
-    if is_sp(in dst) || is_sp(in left) || !is_x(in right) {
+    let third = if wide { is_x(in right) } else { is_w(in right) };
+    if is_sp(in dst) || is_sp(in left) || !third {
         return ERROR_BAD_OPERANDS;
     }
-    let opcode = if subtract { SUB_REG } else { ADD_REG };
+    let opcode = sized(if subtract { SUB_REG } else { ADD_REG }, in dst);
     put_word(inout r#out.code, opcode | (right.reg << RM_SHIFT) | (left.reg << RN_SHIFT) | dst.reg);
     ERROR_NONE
 }
@@ -622,18 +666,29 @@ pub fn encode(
         return ERROR_NONE;
     }
     if is_word(in text, start, end, "cmp") {
-        if !is_x_or_sp(in first) || (second.kind == OPERAND_IMM && is_zero(in first)) {
+        if (!is_x_or_sp(in first) && !is_w(in first))
+            || (second.kind == OPERAND_IMM && is_zero(in first))
+        {
             return ERROR_BAD_OPERANDS;
         }
         if second.kind == OPERAND_IMM {
-            return arithmetic_imm(inout r#out, SUBS_IMM, A64_REG_31, first.reg, second.value);
+            let opcode = sized(SUBS_IMM, in first);
+            return arithmetic_imm(inout r#out, opcode, A64_REG_31, first.reg, second.value);
         }
-        if is_sp(in first) || !is_x(in second) {
+        let other = if is_w(in first) {
+            is_w(in second)
+        } else {
+            is_x(in second)
+        };
+        if is_sp(in first) || !other {
             return ERROR_BAD_OPERANDS;
         }
         put_word(
             inout r#out.code,
-            SUBS_REG | (second.reg << RM_SHIFT) | (first.reg << RN_SHIFT) | A64_REG_31,
+            sized(SUBS_REG, in first)
+                | (second.reg << RM_SHIFT)
+                | (first.reg << RN_SHIFT)
+                | A64_REG_31,
         );
         return ERROR_NONE;
     }

@@ -62,7 +62,7 @@ use self::room::{
     room_new,
     scratch,
 };
-use self::temps::{graph_temporaries, mark_memory};
+use self::temps::{graph_temporaries, mark_memory, seq_borrows};
 pub use self::temps::{
     enum_words_none,
     type_holds_sequence,
@@ -1324,11 +1324,11 @@ fn pattern_binds(in p: Program, pattern: u64, inout r#out: ChunkSeq[u32]) {
 
 // The operand word positions of an instruction's argument list at `list_at`
 // (count, then 4 words per argument: pass, value, place root, path).
-fn arg_count(in p: Program, list_at: u64) -> u64 {
+pub fn arg_count(in p: Program, list_at: u64) -> u64 {
     p.op(list_at)
 }
 
-fn arg_word(list_at: u64, j: u64, slot: u64) -> u64 {
+pub fn arg_word(list_at: u64, j: u64, slot: u64) -> u64 {
     add(add(inc(list_at), j *% 4), slot)
 }
 
@@ -1342,7 +1342,7 @@ fn args_at(op: u8, operands: u64) -> u64 {
 }
 
 // `ir_inline::operands` of the instruction at global index `ii`.
-fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
+pub fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
     let inst = p.inst(ii);
     let operands = inst.a;
     let op = inst.op;
@@ -3643,8 +3643,14 @@ fn replace_step(
     }
 }
 
-// `fip::replace_drops` of a top-level graph: the (block, index) of every
-// write that frees what it replaces, as 1 by graph instruction.
+// What `replace_drops` says of a write: the place holds a value the write
+// frees, or a field some path may have moved out, which is safe to free only
+// where a move leaves the place empty.
+pub const REPLACE_HELD: u8 = 1;
+pub const REPLACE_MOVED_FIELD: u8 = 2;
+
+// `fip::replace_drops` of a top-level graph: what each write that frees what
+// it replaces replaces, by graph instruction.
 pub fn replace_drops(
     in e: Env,
     inout c: Ctx,
@@ -3758,14 +3764,17 @@ pub fn replace_drops(
             let ii = add(blk.i0, i);
             let inst = p.inst(ii);
             if inst.op == Op::Write && n32(p.op(inc(inst.a))) == e.s_eq {
-                let root = place_root(inout c.names, n32(p.op(inst.a)));
+                let place = n32(p.op(inst.a));
+                let root = place_root(inout c.names, place);
                 let li = syms.local_of(root);
                 if li != NONE32_64 {
                     let ci = u64_at(in cidx, li);
                     if u8_at(in borrowed, li) != 0
                         || (ci != NONE32_64 && u8_at(in state, ci) == 0)
                     {
-                        set8(inout r#out, ii -% g.i0, 1);
+                        set8(inout r#out, ii -% g.i0, REPLACE_HELD);
+                    } else if ci != NONE32_64 && has_dot(in c.names, place) {
+                        set8(inout r#out, ii -% g.i0, REPLACE_MOVED_FIELD);
                     }
                 }
             }
@@ -3875,7 +3884,7 @@ fn sole_jump(in uses: Uses, v: u64) -> bool {
 }
 
 // Whether the defaulted type is a scalar name with no arguments.
-fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
+pub fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
     let defaulted = default_type(inout c.types, ty);
     let node = c.types.node(defaulted);
     node.kind == TyKind::Named
@@ -3991,6 +4000,7 @@ pub fn temporary_drops(
                 set8(inout produced, dest, 1);
             }
             borrows.clear();
+            let mut until = i;
             if inst.op == Op::Bind && p.op(inc(operands)) == Pat::Wild {
                 // A wildcard takes no ownership. Count the read as a borrow
                 // so an owned temporary is released after its last use.
@@ -4002,13 +4012,8 @@ pub fn temporary_drops(
                         borrows.push(n32(p.op(arg_word(at, j, 1))));
                     }
                 }
-            } else if inst.op == Op::Seq && scalar_result(in e, inout c, inst.ty) {
-                let at = inc(operands);
-                for j in 0..arg_count(in p, at) {
-                    if p.op(arg_word(at, j, 0)) == 0 && p.op(arg_word(at, j, 2)) == 0 {
-                        borrows.push(n32(p.op(arg_word(at, j, 1))));
-                    }
-                }
+            } else if inst.op == Op::Seq {
+                until = seq_borrows(in e, inout c, in p, in g, b, i, inout borrows);
             }
             ops.clear();
             push_operands(in p, ii, inout ops);
@@ -4026,7 +4031,7 @@ pub fn temporary_drops(
             for x in 0..borrows.len() {
                 let v = w(u32_at(in borrows, x));
                 if v < nv {
-                    uses.add_borrow(v, b, i);
+                    uses.add_borrow(v, b, until);
                 }
             }
             for y in 0..ops.len() {
@@ -5363,7 +5368,7 @@ fn function_decisions(
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
         for i in 0..blk.ic {
-            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) != 0 {
+            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) == REPLACE_HELD {
                 put(inout o, "replace ");
                 push_decimal(inout o, b);
                 o.push(32);

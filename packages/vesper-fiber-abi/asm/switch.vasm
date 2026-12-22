@@ -1,4 +1,5 @@
-//! The stack switch of a native fiber.
+//! The stack switch of a native fiber, the park entry generated code calls and
+//! the first function a fiber runs.
 //!
 //! `swap_stacks` saves the registers and floating-point control state the C ABI
 //! has a callee preserve onto the running stack, stores that stack pointer,
@@ -45,16 +46,63 @@ layout ArmFrame (size = 192, align = 16) {
     spare_low @ 0xB0 : u64, spare_high @ 0xB8 : u64,
 }
 
+// A fiber's context (fiber ABI v2), which generated code, the resumer and the
+// routines here share. `magic_version` holds the magic `VFIB` (0x42494656)
+// and, above it, the ABI version 2. `state` is 1 while the fiber runs, 2
+// while it is parked and 3 once its entry has returned.
+layout Context (size = 192, align = 8) {
+    magic_version    @ 0x00 : u64,
+    state            @ 0x08 : u32,
+    flags            @ 0x0C : u32,
+    generation       @ 0x10 : u64,
+    fiber_id         @ 0x18 : u64,
+    saved_sp         @ 0x20 : u64,
+    scheduler_sp     @ 0x28 : u64,
+    evidence         @ 0x30 : u64,
+    data_base        @ 0x38 : u64,
+    data_len         @ 0x40 : u64,
+    park_evidence    @ 0x48 : u64,
+    park_op          @ 0x50 : u32,
+    park_flags       @ 0x54 : u32,
+    park_arg0        @ 0x58 : u64,
+    park_arg1        @ 0x60 : u64,
+    resume_kind      @ 0x68 : u32,
+    resume_reserved  @ 0x6C : u32,
+    resume_value     @ 0x70 : u64,
+    resume_data_base @ 0x78 : u64,
+    resume_evidence  @ 0x80 : u64,
+    entry            @ 0x88 : u64,
+    entry_arg        @ 0x90 : u64,
+    exit_status      @ 0x98 : u64,
+    result           @ 0xA0 : u64,
+    stack_base       @ 0xA8 : u64,
+    stack_len        @ 0xB0 : u64,
+    padding          @ 0xB8 : u64,
+}
+
 // Switch from the running stack to the parked one at `load_sp`: the running
 // stack pointer goes to the word at `save_sp`, and the switch that parked the
 // loaded stack returns `arg`. `load_sp` came from this routine or from
 // `first_frame`.
-contract swap_stacks(in save_sp : u64, in load_sp : u64, in arg : u64) -> u64;
+contract swap_stacks(in save_sp : u64, in load_sp : u64, in arg : u64) -> u64
+    switches_stack = true;
 // Write the first frame of a fiber on the stack whose 16-byte aligned top is
 // `top`, and return its stack pointer: the first switch to it calls
 // `main(context, arg)` there, which must not return. The fiber starts with the
 // default floating-point environment.
 contract first_frame(in top : u64, in context : u64, in main : u64) -> u64;
+// Park the running fiber of the context at `ctx`, which holds the park
+// request, and return the address of its resume signal once it is resumed.
+// The switch passes the resume signal's address back. Return 0 without
+// switching when `ctx` is null or is not a running context of this ABI, or
+// when its generation cannot advance.
+contract vesper_fiber_park(in ctx : u64) -> u64;
+// The first function of a fiber, which `first_frame` is given: call the
+// context's `entry(ctx, entry_arg)`, record its status and the exited state,
+// and switch back to the resumer for good.
+contract fiber_main(in ctx : u64, in arg : u64) -> Unit;
+
+address fiber_main_address = fiber_main;
 
 @target(arch = x86_64, abi = sysv)
 routine swap_stacks {
@@ -63,6 +111,7 @@ routine swap_stacks {
     in arg : u64 = rdx
     clobbers  : [rax]
     preserves : [rbx, rbp, r12..r15, mxcsr, fcw]
+    frame     : context_switch
 } {
 @save_current:
  ~~ rsp                          <- lea.u64 [rsp - X86Frame.ret]
@@ -97,6 +146,7 @@ routine swap_stacks {
     in arg : u64 = x2
     clobbers  : [x9, x10]
     preserves : [x19..x29, d8..d15, fpcr, fpsr]
+    frame     : context_switch
 } {
 @save_current:
  ~~ sp                                  <- sub.u64 sp, #192
@@ -165,7 +215,7 @@ routine first_frame {
 @enter:
     rdi                          <- mov.u64 r12
     rsi                          <- mov.u64 rax
- >>                              -- call rbx
+ >> caller_saved         <- call rbx
 @returned:
  !!                              -- ud2
 }
@@ -200,7 +250,120 @@ routine first_frame {
 @enter:
     x1                                  <- mov.u64 x0
     x0                                  <- mov.u64 x20
- >>                                     -- blr x19
+ >> caller_saved                         <- blr x19
 @returned:
  !!                                     -- brk #0
+}
+
+// Park has no frame of its own: it tail-jumps into the switch with the stack
+// pointer it was called with, so the saved frame's return address is the call
+// site in the parking code and an unwinder walks a parked stack with the
+// parking code's unwind tables alone.
+@target(arch = x86_64, abi = sysv)
+@export
+routine vesper_fiber_park {
+    in ctx : u64 = rdi
+    clobbers : [rax, rdx, rsi, rdi, flags]
+} {
+@check:
+    ?                       test.u64 ctx.rdi, ctx.rdi
+ >>                      -- j.z     @refuse
+    rax                  <- mov.u64 0x0000000242494656
+    ?                       cmp.u64 [ctx.rdi + Context.magic_version], rax
+ >>                      -- j.nz    @refuse
+    eax                  <- mov.u32 [ctx.rdi + Context.state]
+    ?                       cmp.u32 eax, 1
+ >>                      -- j.nz    @refuse
+    rax                  <- mov.u64 [ctx.rdi + Context.generation]
+    rax, flags           <- add.u64 rax, 1
+ >>                      -- j.z     @refuse
+    [ctx.rdi + Context.generation] <= mov.u64 rax
+    [ctx.rdi + Context.state]      <= mov.u32 2
+    rsi                  <- mov.u64 [ctx.rdi + Context.scheduler_sp]
+    rdi                  <- lea.u64 [ctx.rdi + Context.saved_sp]
+    edx, flags           <- xor.u32 edx, edx
+ >>                      -- jmp     swap_stacks
+@refuse:
+    eax, flags           <- xor.u32 eax, eax
+ >>                      -- ret
+}
+
+// `#32` is `Context.saved_sp`: an immediate cannot name a layout's offset.
+@target(arch = aarch64, abi = aapcs64)
+@export
+routine vesper_fiber_park {
+    in ctx : u64 = x0
+    clobbers : [x1, x2, x9, x10, flags]
+} {
+@check:
+ >>                      -- cbz     ctx.x0, @refuse
+    x9                   <- mov.u64 #0x4656
+    x9                   <- movk.u64 #0x42490000
+    x9                   <- movk.u64 #0x200000000
+    x10                  <- ldr.u64 [ctx.x0 + Context.magic_version]
+    ?                       cmp.u64 x10, x9
+ >>                      -- b.ne    @refuse
+    x10                  <- ldr.u32 [ctx.x0 + Context.state]
+    ?                       cmp.u64 x10, #1
+ >>                      -- b.ne    @refuse
+    x10                  <- ldr.u64 [ctx.x0 + Context.generation]
+    x10                  <- add.u64 x10, #1
+ >>                      -- cbz     x10, @refuse
+    [ctx.x0 + Context.generation] <= str.u64 x10
+    x9                   <- mov.u64 #2
+    [ctx.x0 + Context.state]      <= str.u32 x9
+    x1                   <- ldr.u64 [ctx.x0 + Context.scheduler_sp]
+    x0                   <- add.u64 ctx.x0, #32
+    x2                   <- mov.u64 #0
+ >>                      -- b       swap_stacks
+@refuse:
+    x0                   <- mov.u64 #0
+ >>                      -- ret
+}
+
+// The entry keeps the stack 16-byte aligned at its call, and the word the
+// last switch saves the dead stack pointer in is on this stack.
+@target(arch = x86_64, abi = sysv)
+routine fiber_main {
+    in ctx : u64 = rdi
+    in arg : u64 = rsi
+    clobbers : [rax, rdx, r12, flags]
+} {
+@start:
+    r12                  <- mov.u64 ctx.rdi
+    rsp, flags           <- sub.u64 rsp, 8
+    rsi                  <- mov.u64 [r12 + Context.entry_arg]
+    rax                  <- mov.u64 [r12 + Context.entry]
+ >> caller_saved         <- call    rax
+    [r12 + Context.exit_status] <= mov.u64 rax
+    [r12 + Context.state]       <= mov.u32 3
+    rdi                  <- mov.u64 rsp
+    rsi                  <- mov.u64 [r12 + Context.scheduler_sp]
+    edx, flags           <- xor.u32 edx, edx
+ >> caller_saved         <- call    swap_stacks
+@returned:
+ !!                      -- ud2
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine fiber_main {
+    in ctx : u64 = x0
+    in arg : u64 = x1
+    clobbers : [x2, x9, x19, flags]
+} {
+@start:
+    x19                  <- mov.u64 ctx.x0
+    x1                   <- ldr.u64 [x19 + Context.entry_arg]
+    x9                   <- ldr.u64 [x19 + Context.entry]
+ >> caller_saved         <- blr     x9
+    [x19 + Context.exit_status] <= str.u64 x0
+    x9                   <- mov.u64 #3
+    [x19 + Context.state]       <= str.u32 x9
+    sp                   <- sub.u64 sp, #16
+    x0                   <- mov.u64 sp
+    x1                   <- ldr.u64 [x19 + Context.scheduler_sp]
+    x2                   <- mov.u64 #0
+ >> caller_saved         <- bl      swap_stacks
+@returned:
+ !!                      -- brk     #0
 }

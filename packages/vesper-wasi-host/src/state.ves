@@ -1,0 +1,304 @@
+// The state of one run, as words of C memory that the host functions reach
+// through their data word.
+use @vesper/wasmtime::{allocate, bytes_at, release, word_at, write_bytes, write_word};
+use self::os::{O_DIRECTORY, close_file, failed, open_path};
+
+pub const WALL_NS: u64 = 0;
+pub const MONOTONIC_NS: u64 = 8;
+// The SplitMix64 states of the secure and insecure streams.
+pub const SECURE_STATE: u64 = 16;
+pub const INSECURE_STATE: u64 = 24;
+// The two words `insecure-seed` answers.
+pub const SEED_FIRST: u64 = 32;
+pub const SEED_SECOND: u64 = 40;
+// Each captured stream is its buffer, then the bytes written.
+pub const STDOUT: u64 = 48;
+pub const STDERR: u64 = 64;
+pub const STREAM_LENGTH: u64 = 8;
+pub const STDIO_CAPACITY: u64 = 80;
+// 1 once the guest has called `exit`, then whether it reported success.
+pub const EXITED: u64 = 88;
+pub const EXIT_OK: u64 = 96;
+// The addresses of the tables, and how many identities and preopens are used.
+pub const DESCRIPTORS: u64 = 104;
+pub const STREAMS: u64 = 112;
+pub const LISTINGS: u64 = 120;
+pub const IDENTITIES: u64 = 128;
+pub const IDENTITY_COUNT: u64 = 136;
+pub const PREOPENS: u64 = 144;
+pub const PREOPEN_COUNT: u64 = 152;
+// The milliseconds the guest may sleep, those it has, and 1 once it asked for
+// more.
+const SLEEP_LIMIT: u64 = 160;
+const SLEPT: u64 = 168;
+const OVERSLEPT: u64 = 176;
+const STATE_WORDS: u64 = 23;
+pub const NANOS_PER_MILLI: u64 = 1000000;
+pub const WORD: u64 = 8;
+
+// An open descriptor. `KIND` is 0 in a free slot.
+pub const DESCRIPTOR_SLOTS: u64 = 1024;
+pub const DESCRIPTOR_BYTES: u64 = 32;
+pub const DESCRIPTOR_KIND: u64 = 0;
+pub const DESCRIPTOR_FILE: u64 = 8;
+// The `OPEN_` modes it was opened under.
+pub const DESCRIPTOR_MODE: u64 = 16;
+// 1 beneath a preopen the guest may change.
+pub const DESCRIPTOR_WRITABLE: u64 = 24;
+pub const KIND_FREE: u64 = 0;
+pub const KIND_FILE: u64 = 1;
+pub const KIND_DIRECTORY: u64 = 2;
+pub const OPEN_READ: u64 = 1;
+pub const OPEN_WRITE: u64 = 2;
+
+// A stream over a file. `STREAM_KIND` is 0 in a free slot.
+pub const STREAM_SLOTS: u64 = 1024;
+pub const STREAM_BYTES: u64 = 64;
+pub const STREAM_KIND: u64 = 0;
+pub const STREAM_FILE: u64 = 8;
+pub const STREAM_POSITION: u64 = 16;
+pub const STREAM_STATE: u64 = 24;
+pub const STREAM_BUFFER: u64 = 32;
+pub const STREAM_FILLED: u64 = 40;
+pub const STREAM_TAKEN: u64 = 48;
+// The bytes a pending read asked for, or the errno of a failed operation.
+pub const STREAM_WANTED: u64 = 56;
+
+// A sorted directory listing. `LISTING_USED` is 0 in a free slot.
+pub const LISTING_SLOTS: u64 = 256;
+pub const LISTING_BYTES: u64 = 40;
+pub const LISTING_USED: u64 = 0;
+pub const LISTING_COUNT: u64 = 8;
+pub const LISTING_NEXT: u64 = 16;
+pub const LISTING_ENTRIES: u64 = 24;
+// 1 while a name that is not UTF-8 is still to be reported.
+pub const LISTING_INVALID: u64 = 32;
+// An entry is the address and length of its name, and its `MODE_` type.
+pub const ENTRY_BYTES: u64 = 24;
+pub const ENTRY_NAME: u64 = 0;
+pub const ENTRY_LENGTH: u64 = 8;
+pub const ENTRY_KIND: u64 = 16;
+
+// The files a run has asked the identity of, each a device and an inode.
+pub const IDENTITY_SLOTS: u64 = 4096;
+pub const IDENTITY_BYTES: u64 = 16;
+
+pub const PREOPEN_SLOTS: u64 = 64;
+pub const PREOPEN_BYTES: u64 = 32;
+pub const PREOPEN_FILE: u64 = 0;
+pub const PREOPEN_WRITABLE: u64 = 8;
+pub const PREOPEN_NAME: u64 = 16;
+pub const PREOPEN_LENGTH: u64 = 24;
+
+// SplitMix64 (Vigna's splitmix64.c).
+const GAMMA: u64 = 11400714819323198485;
+const FIRST_MIX: u64 = 13787848793156543929;
+const SECOND_MIX: u64 = 10723151780598845931;
+const FIRST_SHIFT: u32 = 30;
+const SECOND_SHIFT: u32 = 27;
+const THIRD_SHIFT: u32 = 31;
+
+pub copy struct WasiConfig {
+    wall_clock_ns: u64,
+    monotonic_ns: u64,
+    random_seed: u64,
+    // Bytes of standard output, and of standard error, a run may write.
+    max_stdio_bytes: u64,
+    // How long, in all, the guest may wait for timers.
+    max_sleep_ns: u64,
+}
+
+// The next number of the SplitMix64 stream whose state is at `address`.
+pub fn next_random(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let state = word_at(address) +% GAMMA;
+    write_word(address, state);
+    let first = (state ^ wrapping_shr_u64(state, FIRST_SHIFT)) *% FIRST_MIX;
+    let second = (first ^ wrapping_shr_u64(first, SECOND_SHIFT)) *% SECOND_MIX;
+    second ^ wrapping_shr_u64(second, THIRD_SHIFT)
+}
+
+// The state of a run, 0 when C has no memory. Delete it with `delete_wasi`
+// after the store.
+pub fn new_wasi(in config: WasiConfig) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let data = allocate(STATE_WORDS, WORD);
+    if data == 0 {
+        return 0;
+    }
+    let stdout = allocate(config.max_stdio_bytes +% 1, 1);
+    let stderr = allocate(config.max_stdio_bytes +% 1, 1);
+    let descriptors = allocate(DESCRIPTOR_SLOTS, DESCRIPTOR_BYTES);
+    let streams = allocate(STREAM_SLOTS, STREAM_BYTES);
+    let listings = allocate(LISTING_SLOTS, LISTING_BYTES);
+    let identities = allocate(IDENTITY_SLOTS, IDENTITY_BYTES);
+    let preopens = allocate(PREOPEN_SLOTS, PREOPEN_BYTES);
+    write_word(data +% STDOUT, stdout);
+    write_word(data +% STDERR, stderr);
+    write_word(data +% DESCRIPTORS, descriptors);
+    write_word(data +% STREAMS, streams);
+    write_word(data +% LISTINGS, listings);
+    write_word(data +% IDENTITIES, identities);
+    write_word(data +% PREOPENS, preopens);
+    if stdout == 0
+        || stderr == 0
+        || descriptors == 0
+        || streams == 0
+        || listings == 0
+        || identities == 0
+        || preopens == 0
+    {
+        delete_wasi(data);
+        return 0;
+    }
+    write_word(data +% WALL_NS, config.wall_clock_ns);
+    write_word(data +% MONOTONIC_NS, config.monotonic_ns);
+    // The seed gives each stream its own state, so that what one reads does
+    // not move another.
+    write_word(data +% SEED_FIRST, config.random_seed);
+    let secure = next_random(data +% SEED_FIRST);
+    let insecure = next_random(data +% SEED_FIRST);
+    let high = next_random(data +% SEED_FIRST);
+    let low = next_random(data +% SEED_FIRST);
+    write_word(data +% SECURE_STATE, secure);
+    write_word(data +% INSECURE_STATE, insecure);
+    write_word(data +% SEED_FIRST, low);
+    write_word(data +% SEED_SECOND, high);
+    write_word(data +% STDIO_CAPACITY, config.max_stdio_bytes);
+    write_word(data +% SLEEP_LIMIT, config.max_sleep_ns / NANOS_PER_MILLI);
+    data
+}
+
+// Gives the guest the directory `host` under the name `guest`, to read, or to
+// change too when `writable`. Directories are listed to the guest in the order
+// they are added. False when `host` cannot be opened or there is no room.
+pub fn preopen(data: u64, in host: Slice[u8], in guest: Slice[u8], writable: bool) -> bool
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let count = word_at(data +% PREOPEN_COUNT);
+    if count >= PREOPEN_SLOTS {
+        return false;
+    }
+    let file = open_path(in host, O_DIRECTORY);
+    if failed(file) {
+        return false;
+    }
+    let name = allocate(guest.len() +% 1, 1);
+    if name == 0 {
+        close_file(file);
+        return false;
+    }
+    write_bytes(name, in guest);
+    let slot = word_at(data +% PREOPENS) +% count *% PREOPEN_BYTES;
+    write_word(slot +% PREOPEN_FILE, file);
+    write_word(slot +% PREOPEN_WRITABLE, if writable { 1 } else { 0 });
+    write_word(slot +% PREOPEN_NAME, name);
+    write_word(slot +% PREOPEN_LENGTH, guest.len());
+    write_word(data +% PREOPEN_COUNT, count +% 1);
+    true
+}
+
+pub fn close_descriptor(data: u64, slot: u64) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let entry = word_at(data +% DESCRIPTORS) +% slot *% DESCRIPTOR_BYTES;
+    if word_at(entry +% DESCRIPTOR_KIND) != KIND_FREE {
+        close_file(word_at(entry +% DESCRIPTOR_FILE));
+        write_word(entry +% DESCRIPTOR_KIND, KIND_FREE);
+    }
+}
+
+pub fn close_stream(data: u64, slot: u64) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let entry = word_at(data +% STREAMS) +% slot *% STREAM_BYTES;
+    if word_at(entry +% STREAM_KIND) != KIND_FREE {
+        close_file(word_at(entry +% STREAM_FILE));
+        release(word_at(entry +% STREAM_BUFFER));
+        write_word(entry +% STREAM_BUFFER, 0);
+        write_word(entry +% STREAM_KIND, KIND_FREE);
+    }
+}
+
+pub fn close_listing(data: u64, slot: u64) eff [Ffi[WasmtimeMemory]] {
+    let listing = word_at(data +% LISTINGS) +% slot *% LISTING_BYTES;
+    if word_at(listing +% LISTING_USED) != 0 {
+        let entries = word_at(listing +% LISTING_ENTRIES);
+        for i in 0..word_at(listing +% LISTING_COUNT) {
+            release(word_at(entries +% i *% ENTRY_BYTES +% ENTRY_NAME));
+        }
+        release(entries);
+        write_word(listing +% LISTING_USED, 0);
+    }
+}
+
+// Closes what the guest left open.
+fn close_all(data: u64) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    if word_at(data +% DESCRIPTORS) != 0 {
+        for slot in 0..DESCRIPTOR_SLOTS {
+            close_descriptor(data, slot);
+        }
+    }
+    if word_at(data +% STREAMS) != 0 {
+        for slot in 0..STREAM_SLOTS {
+            close_stream(data, slot);
+        }
+    }
+    if word_at(data +% LISTINGS) != 0 {
+        for slot in 0..LISTING_SLOTS {
+            close_listing(data, slot);
+        }
+    }
+    for i in 0..word_at(data +% PREOPEN_COUNT) {
+        let slot = word_at(data +% PREOPENS) +% i *% PREOPEN_BYTES;
+        close_file(word_at(slot +% PREOPEN_FILE));
+        release(word_at(slot +% PREOPEN_NAME));
+    }
+}
+
+pub fn delete_wasi(data: u64) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    close_all(data);
+    release(word_at(data +% STDOUT));
+    release(word_at(data +% STDERR));
+    release(word_at(data +% DESCRIPTORS));
+    release(word_at(data +% STREAMS));
+    release(word_at(data +% LISTINGS));
+    release(word_at(data +% IDENTITIES));
+    release(word_at(data +% PREOPENS));
+    release(data);
+}
+
+fn captured(data: u64, stream: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(word_at(data +% stream), word_at(data +% stream +% STREAM_LENGTH))
+}
+
+pub fn captured_stdout(data: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    captured(data, STDOUT)
+}
+
+pub fn captured_stderr(data: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    captured(data, STDERR)
+}
+
+// Whether the guest called `exit`, which ends its call with a trap.
+pub fn exit_requested(data: u64) -> Option[bool] eff [Ffi[WasmtimeMemory]] {
+    if word_at(data +% EXITED) == 0 {
+        return Option::None;
+    }
+    Option::Some(word_at(data +% EXIT_OK) != 0)
+}
+
+// Waits `millis` milliseconds. No time passes and no clock moves: the wait is
+// only counted, and false once the guest has asked for more than it may.
+pub fn sleep(data: u64, millis: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    if millis == 0 {
+        return true;
+    }
+    // Each wait and the total stay far below the largest number.
+    let total = word_at(data +% SLEPT) +% millis;
+    write_word(data +% SLEPT, total);
+    if total > word_at(data +% SLEEP_LIMIT) {
+        write_word(data +% OVERSLEPT, 1);
+        return false;
+    }
+    true
+}
+
+// Whether the guest asked to wait for longer than `max_sleep_ns`, which ended
+// its call with a trap.
+pub fn overslept(data: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    word_at(data +% OVERSLEPT) != 0
+}

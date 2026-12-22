@@ -1,0 +1,828 @@
+//! The fibers of one host thread, which a scheduler drives by handle: it makes
+//! a fiber and an evidence vector, starts, resumes or cancels the fiber, reads
+//! its park request and moves bytes through its data frame. The `entry_*`
+//! calls are the fiber's side: an entry parks, reads and writes its frame and
+//! reports a result through the context address it is given.
+//!
+//! A handle is never reused within its `Fibers`, and 0 names nothing. Fiber
+//! ids and evidence identities are unique within their `Fibers` too. A fiber
+//! that is not destroyed keeps its memory.
+
+use self::{fiber_main, first_frame, park, swap_stacks};
+
+/// What a start, resume or cancel reports.
+pub const KIND_PARKED: u64 = 1;
+pub const KIND_EXITED: u64 = 2;
+pub const KIND_FAULT: u64 = 3;
+
+/// How `fiber_resume` answers a park.
+pub const RESUME_VALUE: u64 = 0;
+pub const RESUME_ERROR: u64 = 1;
+pub const RESUME_CANCELLED: u64 = 2;
+
+/// `fiber_word` indices.
+pub const WORD_STATE: u64 = 0;
+pub const WORD_FIBER_ID: u64 = 1;
+pub const WORD_GENERATION: u64 = 2;
+pub const WORD_OP: u64 = 3;
+pub const WORD_FLAGS: u64 = 4;
+pub const WORD_ARG0: u64 = 5;
+pub const WORD_ARG1: u64 = 6;
+pub const WORD_EVIDENCE_DEPTH: u64 = 7;
+pub const WORD_DATA_LEN: u64 = 8;
+pub const WORD_EXIT_STATUS: u64 = 9;
+pub const WORD_RESULT: u64 = 10;
+pub const WORD_STACK_BASE: u64 = 11;
+pub const WORD_STACK_TOP: u64 = 12;
+/// How often an exited fiber parked.
+pub const WORD_PARKS: u64 = 13;
+
+/// A context's state, as `WORD_STATE` answers it.
+pub const STATE_CREATED: u64 = 0;
+pub const STATE_RUNNING: u64 = 1;
+pub const STATE_PARKED: u64 = 2;
+pub const STATE_EXITED: u64 = 3;
+
+/// The exit status of an entry.
+pub const EXIT_COMPLETE: u64 = 0;
+pub const EXIT_FAILED: u64 = 1;
+pub const EXIT_CANCELLED: u64 = 2;
+pub const EXIT_ABI_VIOLATION: u64 = 3;
+
+/// A `WORD_STATE` or `WORD_EVIDENCE_DEPTH` with no answer, what `entry_park`
+/// returns when it cannot park, and the depth that answers whichever handler
+/// the park named.
+pub const NONE: u64 = 18446744073709551615;
+
+/// What a call that succeeds returns, and the errno of the others.
+pub const OK: u64 = 0;
+pub const EFAULT: u64 = 14;
+pub const EINVAL: u64 = 22;
+
+/// The stack of a fiber made with no size.
+pub const DEFAULT_STACK_BYTES: u64 = 262144;
+const MIN_STACK_PAGES: u64 = 4;
+/// Sizes above this are refused before any arithmetic on them: 256 TiB.
+const MAX_BYTES: u64 = 281474976710656;
+
+const PROT_NONE: i32 = 0;
+const PROT_READ_WRITE: i32 = 3;
+const NO_FD: i32 = -1;
+/// What `mmap` returns when it fails: -1 as an address.
+const MAP_FAILED: u64 = 18446744073709551615;
+
+const WORD_BYTES: u64 = 8;
+const HALF_RANGE: u64 = 4294967296;
+const HALF_MASK: u64 = 4294967295;
+
+// The fields of a context, by their offsets; asm/switch.vasm lays them out.
+const AT_MAGIC_VERSION: u64 = 0;
+const AT_STATE: u64 = 8;
+const AT_GENERATION: u64 = 16;
+const AT_FIBER_ID: u64 = 24;
+const AT_SAVED_SP: u64 = 32;
+const AT_SCHEDULER_SP: u64 = 40;
+const AT_EVIDENCE: u64 = 48;
+const AT_DATA_BASE: u64 = 56;
+const AT_DATA_LEN: u64 = 64;
+const AT_PARK_EVIDENCE: u64 = 72;
+const AT_PARK_OP: u64 = 80;
+const AT_PARK_ARG0: u64 = 88;
+const AT_PARK_ARG1: u64 = 96;
+const AT_RESUME: u64 = 104;
+const AT_RESUME_VALUE: u64 = 112;
+const AT_RESUME_DATA_BASE: u64 = 120;
+const AT_RESUME_EVIDENCE: u64 = 128;
+const AT_ENTRY: u64 = 136;
+const AT_ENTRY_ARG: u64 = 144;
+const AT_EXIT_STATUS: u64 = 152;
+const AT_RESULT: u64 = 160;
+const AT_STACK_BASE: u64 = 168;
+const AT_STACK_LEN: u64 = 176;
+
+/// `VFIB` and, above it, ABI version 2.
+const CONTEXT_MAGIC_VERSION: u64 = 9702032982;
+const ABI_VERSION: u64 = 2;
+/// The stack is pinned and the switch frame holds the floating-point control
+/// state.
+const CONTEXT_FLAGS: u64 = 3;
+
+// An evidence vector: a header of its ABI version, length and slot address,
+// then one slot per handler.
+const EVIDENCE_HEADER_BYTES: u64 = 16;
+const EVIDENCE_SLOT_BYTES: u64 = 32;
+const AT_EVIDENCE_SLOTS: u64 = 8;
+const AT_SLOT_EFFECT: u64 = 8;
+
+const PHASE_FREE: u64 = 0;
+const PHASE_CREATED: u64 = 1;
+const PHASE_PARKED: u64 = 2;
+const PHASE_EXITED: u64 = 3;
+
+/// Why the last call failed; `fiber_last_error` spells it.
+pub const ERROR_NONE: u64 = 0;
+pub const ERROR_NULL_ENTRY: u64 = 1;
+pub const ERROR_UNKNOWN_EVIDENCE: u64 = 2;
+pub const ERROR_TOO_BIG: u64 = 3;
+pub const ERROR_NOT_WAITING: u64 = 4;
+pub const ERROR_NOT_PARKED: u64 = 5;
+pub const ERROR_UNKNOWN_RESUME: u64 = 6;
+pub const ERROR_WRONG_EVIDENCE: u64 = 7;
+pub const ERROR_NOTHING_TO_CANCEL: u64 = 8;
+pub const ERROR_UNKNOWN_FIBER: u64 = 9;
+pub const ERROR_STACK_TOO_SMALL: u64 = 10;
+pub const ERROR_UNALIGNED_BASE: u64 = 11;
+pub const ERROR_BASE_IN_USE: u64 = 12;
+pub const ERROR_OUT_OF_MEMORY: u64 = 13;
+
+copy struct Record {
+    handle: u64,
+    phase: u64,
+    fiber_id: u64,
+    ctx: u64,
+    map: u64,
+    map_len: u64,
+    stack_base: u64,
+    stack_len: u64,
+    data: u64,
+    data_len: u64,
+    evidence: u64,
+    parks: u64,
+    status: u64,
+    result: u64,
+}
+
+copy struct Evidence {
+    handle: u64,
+    header: u64,
+    len: u64,
+    // The handle's share, if it is not freed, and one per fiber.
+    shares: u64,
+    freed: bool,
+}
+
+pub struct Fibers {
+    records: ChunkSeq[Record],
+    free: ChunkSeq[u64],
+    evidence: ChunkSeq[Evidence],
+    /// The last handle, fiber id and evidence identity issued.
+    serial: u64,
+    identity: u64,
+    error: u64,
+    abandoned: u64,
+}
+
+pub fn fibers_new() -> Fibers {
+    Fibers {
+        records: ChunkSeq::new[Record](),
+        free: ChunkSeq::new[u64](),
+        evidence: ChunkSeq::new[Evidence](),
+        serial: 0,
+        identity: 0,
+        error: ERROR_NONE,
+        abandoned: 0,
+    }
+}
+
+/// The reason of the last call that returned 0 or `KIND_FAULT`.
+pub fn fiber_last_error(in fibers: Fibers) -> Str {
+    let error = fibers.error;
+    if error == ERROR_NULL_ENTRY {
+        "fiber entry is null"
+    } else if error == ERROR_UNKNOWN_EVIDENCE {
+        "unknown evidence handle"
+    } else if error == ERROR_TOO_BIG {
+        "fiber size does not fit this machine"
+    } else if error == ERROR_NOT_WAITING {
+        "fiber is not waiting to start"
+    } else if error == ERROR_NOT_PARKED {
+        "fiber is not parked"
+    } else if error == ERROR_UNKNOWN_RESUME {
+        "unknown resume kind or depth"
+    } else if error == ERROR_WRONG_EVIDENCE {
+        "resume rejected: wrong evidence"
+    } else if error == ERROR_NOTHING_TO_CANCEL {
+        "fiber has nothing to cancel"
+    } else if error == ERROR_UNKNOWN_FIBER {
+        "unknown or busy fiber handle"
+    } else if error == ERROR_STACK_TOO_SMALL {
+        "fiber stack must be at least four pages"
+    } else if error == ERROR_UNALIGNED_BASE {
+        "fixed stack base must be a non-null multiple of the page size"
+    } else if error == ERROR_BASE_IN_USE {
+        "fixed stack address range is in use"
+    } else if error == ERROR_OUT_OF_MEMORY {
+        "out of memory"
+    } else {
+        ""
+    }
+}
+
+/// Fibers destroyed while parked again after their cancellation resume: their
+/// linear obligations were not discharged.
+pub fn fiber_abandoned(in fibers: Fibers) -> u64 {
+    fibers.abandoned
+}
+
+fn read_word(address: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut word = 0u64;
+    let _ = FiberSys::load(inout word, address, WORD_BYTES);
+    word
+}
+
+fn write_word(address: u64, word: u64) eff [Ffi[FiberSys]] {
+    let _ = FiberSys::store(address, in word, WORD_BYTES);
+}
+
+fn read_half(address: u64) -> u64 eff [Ffi[FiberSys]] {
+    read_word(address) & HALF_MASK
+}
+
+fn page_bytes() -> u64 eff [Ffi[FiberSys]] {
+    FiberSys::sysconf(FiberSys::PAGE_SIZE_NAME)
+}
+
+fn next_serial(inout fibers: Fibers) -> u64 {
+    fibers.serial = fibers.serial +% 1;
+    fibers.serial
+}
+
+// ---------------------------------------------------------------- stacks
+
+// A reservation, from low to high: one page for the context, a guard page
+// and the stack.
+copy struct Stack {
+    map: u64,
+    map_len: u64,
+    base: u64,
+    len: u64,
+}
+
+/// The reservation a stack of `stack_bytes` usable bytes takes (0 is the
+/// default), or the error.
+fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
+    let bytes = if stack_bytes == 0 {
+        DEFAULT_STACK_BYTES
+    } else {
+        stack_bytes
+    };
+    if bytes > MAX_BYTES {
+        return Result::Err(ERROR_TOO_BIG);
+    }
+    // A page size is a power of two, so masking with its negation rounds up.
+    let len = (bytes +% page -% 1) & (0 -% page);
+    if len < MIN_STACK_PAGES *% page {
+        return Result::Err(ERROR_STACK_TOO_SMALL);
+    }
+    Result::Ok(Stack { map: 0, map_len: len +% page +% page, base: 0, len })
+}
+
+fn reserve(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
+    let exact = if at == 0 {
+        0i32
+    } else {
+        FiberSys::MAP_EXACT_FLAG
+    };
+    let (map, errno) = FiberSys::mmap(
+        at,
+        plan.map_len,
+        PROT_NONE,
+        FiberSys::MAP_STACK_FLAGS | exact,
+        NO_FD,
+        0,
+    );
+    if map == MAP_FAILED {
+        let error = if widen_u64(errno) == FiberSys::EEXIST {
+            ERROR_BASE_IN_USE
+        } else {
+            ERROR_OUT_OF_MEMORY
+        };
+        return Result::Err(error);
+    }
+    if at != 0 && map != at {
+        let _ = FiberSys::munmap(map, plan.map_len);
+        return Result::Err(ERROR_BASE_IN_USE);
+    }
+    let base = map +% page +% page;
+    let (context_page, _) = FiberSys::mprotect(map, page, PROT_READ_WRITE);
+    let (usable, _) = FiberSys::mprotect(base, plan.len, PROT_READ_WRITE);
+    if context_page != 0 || usable != 0 {
+        let _ = FiberSys::munmap(map, plan.map_len);
+        return Result::Err(ERROR_OUT_OF_MEMORY);
+    }
+    Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
+}
+
+/// An address free to hold a fixed stack of `stack_bytes` (0 is the default
+/// size), or 0. Another mapping may take it before it is used: then making
+/// the fiber fails.
+pub fn fiber_free_fixed_base(inout fibers: Fibers, stack_bytes: u64) -> u64 eff [Ffi[FiberSys]] {
+    let page = page_bytes();
+    let probe = match stack_plan(stack_bytes, page) {
+        Result::Ok(plan) => reserve(plan, 0, page),
+        Result::Err(error) => Result::Err(error),
+    };
+    match probe {
+        Result::Ok(stack) => {
+            let _ = FiberSys::munmap(stack.map, stack.map_len);
+            stack.map
+        },
+        Result::Err(error) => {
+            fibers.error = error;
+            0
+        },
+    }
+}
+
+// ---------------------------------------------------------------- evidence
+
+fn evidence_slot_of(in fibers: Fibers, handle: u64) -> u64 {
+    for i in 0..fibers.evidence.len() {
+        match fibers.evidence.try_get(i) {
+            Option::Some(found) => {
+                if found.handle == handle && !found.freed && handle != 0 {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE
+}
+
+fn evidence_at(in fibers: Fibers, index: u64) -> Evidence {
+    match fibers.evidence.try_get(index) {
+        Option::Some(found) => found,
+        Option::None => Evidence { handle: 0, header: 0, len: 0, shares: 0, freed: true },
+    }
+}
+
+fn release_share(inout fibers: Fibers, index: u64) eff [Ffi[FiberSys]] {
+    let mut vector = evidence_at(in fibers, index);
+    vector.shares = vector.shares -% 1;
+    if vector.shares == 0 {
+        FiberSys::free(vector.header);
+        vector.header = 0;
+        vector.handle = 0;
+    }
+    let _ = fibers.evidence.try_set(index, vector);
+}
+
+/// An evidence vector with one parking installation per effect number,
+/// outermost first. Returns its handle, or 0.
+pub fn evidence_new(inout fibers: Fibers, in effects: Slice[u32]) -> u64 eff [Ffi[FiberSys]] {
+    let len = effects.len();
+    if len > HALF_MASK {
+        fibers.error = ERROR_TOO_BIG;
+        return 0;
+    }
+    let header = FiberSys::calloc(1, EVIDENCE_HEADER_BYTES +% len *% EVIDENCE_SLOT_BYTES);
+    if header == 0 {
+        fibers.error = ERROR_OUT_OF_MEMORY;
+        return 0;
+    }
+    let slots = header +% EVIDENCE_HEADER_BYTES;
+    write_word(header, ABI_VERSION +% len *% HALF_RANGE);
+    write_word(header +% AT_EVIDENCE_SLOTS, slots);
+    for depth in 0..len {
+        let slot = slots +% depth *% EVIDENCE_SLOT_BYTES;
+        fibers.identity = fibers.identity +% 1;
+        write_word(slot, fibers.identity);
+        let effect = widen_u64(effects.try_get(depth).unwrap_or(0));
+        write_word(slot +% AT_SLOT_EFFECT, effect +% depth *% HALF_RANGE);
+    }
+    let handle = next_serial(inout fibers);
+    let vector = Evidence { handle, header, len, shares: 1, freed: false };
+    for i in 0..fibers.evidence.len() {
+        if evidence_at(in fibers, i).shares == 0 {
+            let _ = fibers.evidence.try_set(i, vector);
+            return handle;
+        }
+    }
+    fibers.evidence.push(vector);
+    handle
+}
+
+/// Release an evidence handle. Fibers made with it keep their share.
+pub fn evidence_free(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys]] {
+    let index = evidence_slot_of(in fibers, handle);
+    if index == NONE {
+        return EINVAL;
+    }
+    let mut vector = evidence_at(in fibers, index);
+    vector.freed = true;
+    let _ = fibers.evidence.try_set(index, vector);
+    release_share(inout fibers, index);
+    OK
+}
+
+fn identity_at(header: u64, depth: u64) -> u64 eff [Ffi[FiberSys]] {
+    let slots = read_word(header +% AT_EVIDENCE_SLOTS);
+    read_word(slots +% depth *% EVIDENCE_SLOT_BYTES)
+}
+
+// ---------------------------------------------------------------- fibers
+
+fn free_record() -> Record {
+    Record {
+        handle: 0,
+        phase: PHASE_FREE,
+        fiber_id: 0,
+        ctx: 0,
+        map: 0,
+        map_len: 0,
+        stack_base: 0,
+        stack_len: 0,
+        data: 0,
+        data_len: 0,
+        evidence: 0,
+        parks: 0,
+        status: 0,
+        result: 0,
+    }
+}
+
+// A handle holds its record's index in its low half and its serial number,
+// which is never reused, above it.
+fn index_of(handle: u64) -> u64 {
+    handle & HALF_MASK
+}
+
+fn record_of(in fibers: Fibers, handle: u64) -> Record {
+    match fibers.records.try_get(index_of(handle)) {
+        Option::Some(found) => if found.handle == handle && handle != 0 {
+            found
+        } else {
+            free_record()
+        },
+        Option::None => free_record(),
+    }
+}
+
+/// Make a fiber that will run `entry(ctx, arg)`, the address of a C function
+/// that returns an exit status. `stack_bytes` 0 is the default stack size, and
+/// `fixed_base` 0 lets the system place the stack. Returns the fiber's handle,
+/// or 0.
+pub fn fiber_create(
+    inout fibers: Fibers,
+    entry: u64,
+    arg: u64,
+    evidence: u64,
+    stack_bytes: u64,
+    data_bytes: u64,
+    fixed_base: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    if entry == 0 {
+        fibers.error = ERROR_NULL_ENTRY;
+        return 0;
+    }
+    let vector_index = evidence_slot_of(in fibers, evidence);
+    if vector_index == NONE {
+        fibers.error = ERROR_UNKNOWN_EVIDENCE;
+        return 0;
+    }
+    if data_bytes > MAX_BYTES {
+        fibers.error = ERROR_TOO_BIG;
+        return 0;
+    }
+    let page = page_bytes();
+    if fixed_base & (page -% 1) != 0 {
+        fibers.error = ERROR_UNALIGNED_BASE;
+        return 0;
+    }
+    let reserved = match stack_plan(stack_bytes, page) {
+        Result::Ok(plan) => reserve(plan, fixed_base, page),
+        Result::Err(error) => Result::Err(error),
+    };
+    let stack = match reserved {
+        Result::Ok(stack) => stack,
+        Result::Err(error) => {
+            fibers.error = error;
+            return 0;
+        },
+    };
+    let mut data = 0u64;
+    if data_bytes != 0 {
+        data = FiberSys::calloc(1, data_bytes);
+        if data == 0 {
+            let _ = FiberSys::munmap(stack.map, stack.map_len);
+            fibers.error = ERROR_OUT_OF_MEMORY;
+            return 0;
+        }
+    }
+    let mut vector = evidence_at(in fibers, vector_index);
+    vector.shares = vector.shares +% 1;
+    let _ = fibers.evidence.try_set(vector_index, vector);
+    let serial = next_serial(inout fibers);
+    let ctx = stack.map;
+    write_word(ctx +% AT_MAGIC_VERSION, CONTEXT_MAGIC_VERSION);
+    write_word(ctx +% AT_STATE, STATE_CREATED +% CONTEXT_FLAGS *% HALF_RANGE);
+    write_word(ctx +% AT_FIBER_ID, serial);
+    write_word(ctx +% AT_EVIDENCE, vector.header);
+    write_word(ctx +% AT_DATA_BASE, data);
+    write_word(ctx +% AT_DATA_LEN, data_bytes);
+    write_word(ctx +% AT_ENTRY, entry);
+    write_word(ctx +% AT_ENTRY_ARG, arg);
+    write_word(ctx +% AT_STACK_BASE, stack.base);
+    write_word(ctx +% AT_STACK_LEN, stack.len);
+    write_word(ctx +% AT_SAVED_SP, first_frame(stack.base +% stack.len, ctx, fiber_main()));
+    let mut index = fibers.records.len();
+    let mut reused = false;
+    match fibers.free.pop() {
+        Option::Some(found) => {
+            index = found;
+            reused = true;
+        },
+        Option::None => {},
+    }
+    let handle = serial *% HALF_RANGE +% index;
+    let record = Record {
+        handle,
+        phase: PHASE_CREATED,
+        fiber_id: serial,
+        ctx,
+        map: stack.map,
+        map_len: stack.map_len,
+        stack_base: stack.base,
+        stack_len: stack.len,
+        data,
+        data_len: data_bytes,
+        evidence: vector_index,
+        parks: 0,
+        status: 0,
+        result: 0,
+    };
+    if reused {
+        let _ = fibers.records.try_set(index, record);
+    } else {
+        fibers.records.push(record);
+    }
+    handle
+}
+
+fn release_stack(record: Record) eff [Ffi[FiberSys]] {
+    let _ = FiberSys::munmap(record.map, record.map_len);
+}
+
+/// Switch onto the fiber's stack until it parks or exits, answering its park
+/// with `kind`, `value` and `identity`.
+fn run(inout fibers: Fibers, record: Record, kind: u64, value: u64, identity: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let ctx = record.ctx;
+    write_word(ctx +% AT_RESUME, kind);
+    write_word(ctx +% AT_RESUME_VALUE, value);
+    write_word(ctx +% AT_RESUME_DATA_BASE, record.data);
+    write_word(ctx +% AT_RESUME_EVIDENCE, identity);
+    write_word(ctx +% AT_STATE, STATE_RUNNING +% CONTEXT_FLAGS *% HALF_RANGE);
+    write_word(ctx +% AT_GENERATION, read_word(ctx +% AT_GENERATION) +% 1);
+    let _ = swap_stacks(ctx +% AT_SCHEDULER_SP, read_word(ctx +% AT_SAVED_SP), ctx +% AT_RESUME);
+    let mut after = record;
+    if read_half(ctx +% AT_STATE) == STATE_PARKED {
+        after.phase = PHASE_PARKED;
+        after.parks = after.parks +% 1;
+        let _ = fibers.records.try_set(index_of(record.handle), after);
+        return KIND_PARKED;
+    }
+    after.phase = PHASE_EXITED;
+    after.status = read_word(ctx +% AT_EXIT_STATUS);
+    after.result = read_word(ctx +% AT_RESULT);
+    release_stack(record);
+    let _ = fibers.records.try_set(index_of(record.handle), after);
+    KIND_EXITED
+}
+
+/// Start a created fiber. Returns a `KIND_*`.
+pub fn fiber_begin(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED {
+        fibers.error = ERROR_NOT_WAITING;
+        return KIND_FAULT;
+    }
+    run(inout fibers, record, 0, 0, 0)
+}
+
+/// Answer a park with a value, an errno or a cancellation, naming the parked
+/// handler by its depth, or `NONE` for whichever handler the park named. A
+/// rejected resume leaves the fiber parked. Returns a `KIND_*`.
+pub fn fiber_resume(inout fibers: Fibers, handle: u64, kind: u64, value: u64, depth: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        fibers.error = ERROR_NOT_PARKED;
+        return KIND_FAULT;
+    }
+    let parked = read_word(record.ctx +% AT_PARK_EVIDENCE);
+    let vector = evidence_at(in fibers, record.evidence);
+    let known = depth == NONE || depth < vector.len;
+    if !known || kind > RESUME_CANCELLED {
+        fibers.error = ERROR_UNKNOWN_RESUME;
+        return KIND_FAULT;
+    }
+    if depth != NONE && identity_at(vector.header, depth) != parked {
+        fibers.error = ERROR_WRONG_EVIDENCE;
+        return KIND_FAULT;
+    }
+    let carried = if kind == RESUME_CANCELLED { 0 } else { value };
+    run(inout fibers, record, kind, carried, parked)
+}
+
+/// Cancel: a created fiber exits without running, a parked one takes its
+/// cancellation edge and may park again. Returns a `KIND_*`.
+pub fn fiber_cancel(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let record = record_of(in fibers, handle);
+    if record.phase == PHASE_CREATED {
+        let mut exited = record;
+        exited.phase = PHASE_EXITED;
+        exited.status = EXIT_CANCELLED;
+        release_stack(record);
+        let _ = fibers.records.try_set(index_of(handle), exited);
+        return KIND_EXITED;
+    }
+    if record.phase != PHASE_PARKED {
+        fibers.error = ERROR_NOTHING_TO_CANCEL;
+        return KIND_FAULT;
+    }
+    let parked = read_word(record.ctx +% AT_PARK_EVIDENCE);
+    run(inout fibers, record, RESUME_CANCELLED, 0, parked)
+}
+
+/// Drop a fiber. A parked one gets one best-effort cancellation resume first;
+/// if it parks again it is counted as abandoned. Returns `OK` or `EINVAL`.
+pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut record = record_of(in fibers, handle);
+    if record.phase == PHASE_FREE {
+        fibers.error = ERROR_UNKNOWN_FIBER;
+        return EINVAL;
+    }
+    if record.phase == PHASE_PARKED {
+        let parked = read_word(record.ctx +% AT_PARK_EVIDENCE);
+        if run(inout fibers, record, RESUME_CANCELLED, 0, parked) == KIND_PARKED {
+            fibers.abandoned = fibers.abandoned +% 1;
+        }
+        record = record_of(in fibers, handle);
+    }
+    if record.phase != PHASE_EXITED {
+        release_stack(record);
+    }
+    if record.data != 0 {
+        FiberSys::free(record.data);
+    }
+    release_share(inout fibers, record.evidence);
+    let index = index_of(handle);
+    let _ = fibers.records.try_set(index, free_record());
+    fibers.free.push(index);
+    OK
+}
+
+/// One number about a fiber; see the `WORD_*` indices. An unknown handle
+/// answers `NONE` to `WORD_STATE` and 0 to the rest.
+pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    let phase = record.phase;
+    if phase == PHASE_FREE {
+        return if which == WORD_STATE { NONE } else { 0 };
+    }
+    let parked = phase == PHASE_PARKED;
+    let exited = phase == PHASE_EXITED;
+    let ctx = record.ctx;
+    if which == WORD_STATE {
+        if phase == PHASE_CREATED {
+            STATE_CREATED
+        } else if parked {
+            STATE_PARKED
+        } else {
+            STATE_EXITED
+        }
+    } else if which == WORD_FIBER_ID {
+        record.fiber_id
+    } else if which == WORD_DATA_LEN {
+        record.data_len
+    } else if parked && which == WORD_GENERATION {
+        read_word(ctx +% AT_GENERATION)
+    } else if parked && which == WORD_OP {
+        read_half(ctx +% AT_PARK_OP)
+    } else if parked && which == WORD_FLAGS {
+        read_word(ctx +% AT_PARK_OP) / HALF_RANGE
+    } else if parked && which == WORD_ARG0 {
+        read_word(ctx +% AT_PARK_ARG0)
+    } else if parked && which == WORD_ARG1 {
+        read_word(ctx +% AT_PARK_ARG1)
+    } else if which == WORD_EVIDENCE_DEPTH {
+        if parked {
+            let vector = evidence_at(in fibers, record.evidence);
+            let identity = read_word(ctx +% AT_PARK_EVIDENCE);
+            for depth in 0..vector.len {
+                if identity_at(vector.header, depth) == identity {
+                    return depth;
+                }
+            }
+        }
+        NONE
+    } else if exited && which == WORD_EXIT_STATUS {
+        record.status
+    } else if exited && which == WORD_RESULT {
+        record.result
+    } else if exited && which == WORD_PARKS {
+        record.parks
+    } else if !exited && which == WORD_STACK_BASE {
+        record.stack_base
+    } else if !exited && which == WORD_STACK_TOP {
+        record.stack_base +% record.stack_len
+    } else {
+        0
+    }
+}
+
+fn within(offset: u64, len: u64, frame: u64) -> bool {
+    offset <= frame && len <= frame -% offset
+}
+
+/// Copy the data frame's bytes at `offset` into `buf`: `OK`, `EFAULT` when
+/// they are not all in the frame, or `EINVAL` for an unknown handle.
+pub fn fiber_data_read(in fibers: Fibers, handle: u64, offset: u64, inout buf: Slice[u8]) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase == PHASE_FREE {
+        return EINVAL;
+    }
+    if !within(offset, buf.len(), record.data_len) {
+        return EFAULT;
+    }
+    if !buf.is_empty() {
+        let _ = FiberSys::copy_out(record.data +% offset, inout buf);
+    }
+    OK
+}
+
+/// Copy `bytes` into the data frame at `offset`, which the fiber sees when it
+/// runs: `OK`, `EFAULT`, or `EINVAL` for an exited or unknown fiber.
+pub fn fiber_data_write(in fibers: Fibers, handle: u64, offset: u64, in bytes: Slice[u8]) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED && record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    if !within(offset, bytes.len(), record.data_len) {
+        return EFAULT;
+    }
+    if !bytes.is_empty() {
+        let _ = FiberSys::copy_in(record.data +% offset, in bytes);
+    }
+    OK
+}
+
+// ---------------------------------------------------------------- the entry
+
+/// Park the running fiber on the handler at `depth` with operation `op`.
+/// Returns the `RESUME_*` kind it was resumed with, or `NONE` when it cannot
+/// park; the entry then exits with status `EXIT_ABI_VIOLATION`.
+pub fn entry_park(ctx: u64, depth: u64, op: u64, arg0: u64, arg1: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch]] {
+    let header = read_word(ctx +% AT_EVIDENCE);
+    let len = read_word(header) / HALF_RANGE;
+    if op > HALF_MASK || depth >= len {
+        return NONE;
+    }
+    let identity = identity_at(header, depth);
+    write_word(ctx +% AT_PARK_EVIDENCE, identity);
+    write_word(ctx +% AT_PARK_OP, op);
+    write_word(ctx +% AT_PARK_ARG0, arg0);
+    write_word(ctx +% AT_PARK_ARG1, arg1);
+    let signal = park(ctx);
+    if signal == 0 || read_word(ctx +% AT_RESUME_EVIDENCE) != identity {
+        return NONE;
+    }
+    read_half(ctx +% AT_RESUME)
+}
+
+/// The value or errno of the last resume.
+pub fn entry_resume_value(ctx: u64) -> u64 eff [Ffi[FiberSys]] {
+    read_word(ctx +% AT_RESUME_VALUE)
+}
+
+/// Set the result word the exit reports.
+pub fn entry_set_result(ctx: u64, result: u64) eff [Ffi[FiberSys]] {
+    write_word(ctx +% AT_RESULT, result);
+}
+
+/// `fiber_data_read` from inside the fiber.
+pub fn entry_data_read(ctx: u64, offset: u64, inout buf: Slice[u8]) -> u64 eff [Ffi[FiberSys]] {
+    if !within(offset, buf.len(), read_word(ctx +% AT_DATA_LEN)) {
+        return EFAULT;
+    }
+    if !buf.is_empty() {
+        let _ = FiberSys::copy_out(read_word(ctx +% AT_DATA_BASE) +% offset, inout buf);
+    }
+    OK
+}
+
+/// `fiber_data_write` from inside the fiber.
+pub fn entry_data_write(ctx: u64, offset: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[FiberSys]] {
+    if !within(offset, bytes.len(), read_word(ctx +% AT_DATA_LEN)) {
+        return EFAULT;
+    }
+    if !bytes.is_empty() {
+        let _ = FiberSys::copy_in(read_word(ctx +% AT_DATA_BASE) +% offset, in bytes);
+    }
+    OK
+}

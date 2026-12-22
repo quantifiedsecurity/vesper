@@ -1,0 +1,198 @@
+// Linear memories under one byte budget. Wasmtime's store limiter bounds each
+// memory by itself, so an engine made here makes the memories itself: what all
+// of them hold together stays within the budget, and the budget remembers the
+// most they held and the last request it refused. Memories are anonymous
+// mappings, so this needs Linux.
+//
+// A budget serves one engine, on one thread, and must outlive it.
+use self::engine::{EngineSettings, configured};
+use self::error::host_error;
+use self::memory::{WORD_BYTES, allocate, release, word_at, write_word};
+
+// The words of a budget.
+const LIMIT: u64 = 0;
+const USED: u64 = 8;
+const PEAK: u64 = 16;
+// 1 once a request was refused, then the total it asked for.
+const REFUSED: u64 = 24;
+const REQUESTED: u64 = 32;
+// The `wasmtime_memory_creator_t` the configuration copies.
+const CREATOR: u64 = 40;
+const CREATOR_ENV: u64 = 40;
+const CREATOR_MAKE: u64 = 48;
+const BUDGET_WORDS: u64 = 8;
+
+// The words of one memory.
+const BUDGET: u64 = 0;
+const BASE: u64 = 8;
+const SIZE: u64 = 16;
+const CAPACITY: u64 = 24;
+const MAPPED: u64 = 32;
+const MEMORY_WORDS: u64 = 5;
+
+// `wasmtime_memory_request_t`.
+const REQUEST_MINIMUM: u64 = 8;
+const REQUEST_RESERVED: u64 = 24;
+const REQUEST_GUARD: u64 = 32;
+// `wasmtime_linear_memory_t`.
+const ANSWER_ENV: u64 = 0;
+const ANSWER_BASE: u64 = 8;
+const ANSWER_GROW: u64 = 16;
+const ANSWER_FINALIZE: u64 = 24;
+
+// Linux: no access, read and write, and a private anonymous mapping that
+// reserves no swap.
+const PROTECT_NONE: i32 = 0;
+const PROTECT_READ_WRITE: i32 = 3;
+const MAP_FLAGS: i32 = 16418;
+const NO_FILE: i32 = -1;
+// What `mmap` answers when it fails: -1.
+const MAP_FAILED: u64 = 18446744073709551615;
+const LARGEST: u64 = 18446744073709551615;
+
+// The sum, or the largest number when it does not fit.
+fn add_capped(left: u64, right: u64) -> u64 {
+    if left > LARGEST -% right {
+        LARGEST
+    } else {
+        left +% right
+    }
+}
+
+// Takes `bytes` more from the budget, or records the refusal.
+fn charge(budget: u64, bytes: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    let used = word_at(budget +% USED);
+    let limit = word_at(budget +% LIMIT);
+    if bytes > limit || used > limit -% bytes {
+        write_word(budget +% REFUSED, 1);
+        write_word(budget +% REQUESTED, add_capped(used, bytes));
+        return false;
+    }
+    let total = used +% bytes;
+    write_word(budget +% USED, total);
+    if total > word_at(budget +% PEAK) {
+        write_word(budget +% PEAK, total);
+    }
+    true
+}
+
+fn refund(budget: u64, bytes: u64) eff [Ffi[WasmtimeMemory]] {
+    write_word(budget +% USED, word_at(budget +% USED) -% bytes);
+}
+
+fn open_up(base: u64, bytes: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    bytes == 0 || WasmtimeMemory::mprotect(base, bytes, PROTECT_READ_WRITE) == 0
+}
+
+fn memory_base(env: u64, size: u64, capacity: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    write_word(size, word_at(env +% SIZE));
+    write_word(capacity, word_at(env +% CAPACITY));
+    word_at(env +% BASE)
+}
+
+fn memory_grow(env: u64, new_size: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
+    let size = word_at(env +% SIZE);
+    if new_size <= size {
+        return 0;
+    }
+    if new_size > word_at(env +% CAPACITY) {
+        return host_error("memory grows beyond its reservation");
+    }
+    let budget = word_at(env +% BUDGET);
+    let more = new_size -% size;
+    if !charge(budget, more) {
+        return host_error("memory limit exceeded");
+    }
+    if !open_up(word_at(env +% BASE), new_size) {
+        refund(budget, more);
+        return host_error("cannot grow a memory");
+    }
+    write_word(env +% SIZE, new_size);
+    0
+}
+
+fn memory_drop(env: u64) eff [Ffi[WasmtimeMemory]] {
+    refund(word_at(env +% BUDGET), word_at(env +% SIZE));
+    let _ = WasmtimeMemory::munmap(word_at(env +% BASE), word_at(env +% MAPPED));
+    release(env);
+}
+
+fn memory_make(budget: u64, request: u64, answer: u64) -> u64
+    eff [Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
+    let minimum = word_at(request +% REQUEST_MINIMUM);
+    let reserved = word_at(request +% REQUEST_RESERVED);
+    let capacity = if reserved > minimum {
+        reserved
+    } else {
+        minimum
+    };
+    let mapped = add_capped(capacity, word_at(request +% REQUEST_GUARD));
+    if !charge(budget, minimum) {
+        return host_error("memory limit exceeded");
+    }
+    let env = allocate(MEMORY_WORDS, WORD_BYTES);
+    // An empty mapping is refused, so a memory that can hold nothing still
+    // maps a page.
+    let length = if mapped == 0 { 1 } else { mapped };
+    let base = WasmtimeMemory::mmap(0, length, PROTECT_NONE, MAP_FLAGS, NO_FILE, 0);
+    if env == 0 || base == MAP_FAILED || !open_up(base, minimum) {
+        if env != 0 {
+            release(env);
+        }
+        if base != MAP_FAILED {
+            let _ = WasmtimeMemory::munmap(base, length);
+        }
+        refund(budget, minimum);
+        return host_error("cannot map a memory");
+    }
+    write_word(env +% BUDGET, budget);
+    write_word(env +% BASE, base);
+    write_word(env +% SIZE, minimum);
+    write_word(env +% CAPACITY, capacity);
+    write_word(env +% MAPPED, length);
+    write_word(answer +% ANSWER_ENV, env);
+    write_word(answer +% ANSWER_BASE, Wasmtime::memory_base_address(memory_base, 0, 0));
+    write_word(answer +% ANSWER_GROW, Wasmtime::memory_grower_address(memory_grow, 0, 0));
+    write_word(answer +% ANSWER_FINALIZE, Wasmtime::memory_finalizer_address(memory_drop, 0, 0));
+    0
+}
+
+// A budget of `limit` bytes, 0 when C has no memory.
+pub fn new_memory_budget(limit: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let budget = allocate(BUDGET_WORDS, WORD_BYTES);
+    if budget != 0 {
+        write_word(budget +% LIMIT, limit);
+    }
+    budget
+}
+
+pub fn delete_memory_budget(budget: u64) eff [Ffi[WasmtimeMemory]] {
+    release(budget);
+}
+
+// An engine as `new_engine` makes it, whose memories draw on `budget`. 0 when
+// Wasmtime refuses it.
+pub fn new_budgeted_engine(in settings: EngineSettings, budget: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let config = configured(in settings);
+    if config == 0 {
+        return 0;
+    }
+    write_word(budget +% CREATOR_ENV, budget);
+    write_word(budget +% CREATOR_MAKE, Wasmtime::memory_maker_address(memory_make, 0, 0));
+    Wasmtime::wasmtime_config_host_memory_creator_set(config, budget +% CREATOR);
+    Wasmtime::wasm_engine_new_with_config(config)
+}
+
+// The most the memories of `budget` held at once, in bytes.
+pub fn memory_peak(budget: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(budget +% PEAK)
+}
+
+// The total that the last refused request asked for, if one was.
+pub fn memory_refused(budget: u64) -> Option[u64] eff [Ffi[WasmtimeMemory]] {
+    if word_at(budget +% REFUSED) == 0 {
+        return Option::None;
+    }
+    Option::Some(word_at(budget +% REQUESTED))
+}

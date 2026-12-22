@@ -15,10 +15,22 @@ use @vesper/chrono-tracked::{TrackedError, new_unarmed, tracked_close};
 
 const STDOUT: i32 = 1;
 const SIGSEGV: i32 = 11;
+const PROT_NONE: i32 = 0;
+const PROT_READ_WRITE: i32 = 3;
+const NO_FILE: i32 = -1;
+// Where the page that no region holds is mapped: away from the registry and
+// from where `mmap` places memory.
+const STRAY_PAGE: u64 = 270582939648;
 // The bits of a `waitpid` status that hold the signal that ended the child.
 const ENDING_SIGNAL: u64 = 127;
 // What ends a child that faults for ever.
 const HANG_SECONDS: u32 = 10;
+// The status of a child that could not be run or waited for.
+const NOT_RUN: u64 = 18446744073709551615;
+// How a repairing handler ends a child that gave it the wrong address.
+const WRONG_ADDRESS: i32 = 9;
+// Room for any `struct sigaction`.
+const ACTION_BYTES: u64 = 160;
 const PASSED: Str = "region fault checks passed\n";
 const OK: u64 = 0;
 const WORD_BYTES: u64 = 8;
@@ -205,37 +217,133 @@ fn sent_signal_still_ends_the_process() -> bool eff [Ffi[TrackedSys], Ffi[Thread
 // A handler of the program's own that returns.
 fn earlier(sig: i32) {}
 
-// In a child of its own, so that the handler is there before the region's: a
-// sent `SIGSEGV` reaches it, and writes are still tracked afterwards.
+// What a child of its own does with a handler it installs first.
+enum Scenario {
+    SentSignal,
+    RepairedFault,
+    OneDelivery,
+}
+
+// The status of a child that runs `scenario`, or all bits set when it could
+// not be run. A child has no handler but the parent's, and the parent has made
+// no region yet.
+fn in_child(scenario: Scenario) -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let child = ThreadSys::fork();
+    if child == 0 {
+        let _ = ThreadSys::alarm(HANG_SECONDS);
+        let failed = match scenario {
+            Scenario::SentSignal => tracked_after_a_sent_signal(),
+            Scenario::RepairedFault => tracked_after_a_repaired_fault(),
+            Scenario::OneDelivery => killed_after_one_delivery(),
+        };
+        ThreadSys::leave(wrapping_i32(wrapping_i64(failed)));
+    }
+    let mut status: u64 = 0;
+    if child > 0 && ThreadSys::waitpid(child, inout status, 0) == child {
+        status
+    } else {
+        NOT_RUN
+    }
+}
+
+// Whether a store into an armed region is still recorded.
+fn still_tracks(region: u64) -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let _ = ThreadSys::memset(region_base(region), 1, 1);
+    let mut pages = list(1);
+    region_take_dirty(region, inout pages) == OK && pages.len() == 1
+}
+
+fn armed_region(inout region: u64) -> bool eff [Ffi[TrackedSys]] {
+    region_new(region_page_size(), inout region) == OK && region_arm(region) == OK
+}
+
+// A sent `SIGSEGV` reaches the earlier handler, and writes are still tracked.
 fn tracked_after_a_sent_signal() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     let _ = ThreadSys::signal(SIGSEGV, earlier);
-    let _ = ThreadSys::alarm(HANG_SECONDS);
     let mut region: u64 = 0;
-    if region_new(region_page_size(), inout region) != OK || region_arm(region) != OK {
+    if !armed_region(inout region) {
         return 1;
     }
     let _ = ThreadSys::raise(SIGSEGV);
-    let _ = ThreadSys::memset(region_base(region), 1, 1);
-    let mut pages = list(1);
-    if region_take_dirty(region, inout pages) != OK || pages.len() != 1 {
-        return 2;
-    }
-    0
+    if still_tracks(region) { 0 } else { 2 }
 }
 
-fn earlier_handler_keeps_tracking() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    let child = ThreadSys::fork();
-    if child == 0 {
-        ThreadSys::leave(wrapping_i32(wrapping_i64(tracked_after_a_sent_signal())));
+// An earlier handler that repairs a fault at `STRAY_PAGE`, and nothing else.
+fn repair(sig: i32, info: u64, context: u64) eff [Ffi[ThreadSys]] {
+    if word(info +% ThreadSys::SI_ADDR_AT) != STRAY_PAGE {
+        ThreadSys::leave(WRONG_ADDRESS);
     }
-    let mut status: u64 = 0;
-    child > 0 && ThreadSys::waitpid(child, inout status, 0) == child && status == 0
+    let _ = ThreadSys::mprotect(STRAY_PAGE, WORD_BYTES, PROT_READ_WRITE);
+}
+
+// An earlier handler that repairs nothing.
+fn give_up(sig: i32, info: u64, context: u64) {}
+
+fn map_stray_page() -> bool eff [Ffi[ThreadSys]] {
+    ThreadSys::mmap(STRAY_PAGE, WORD_BYTES, PROT_NONE, ThreadSys::MAP_PAGE, NO_FILE, 0)
+        == STRAY_PAGE
+}
+
+// A fault that is not a region's reaches the earlier handler with its address;
+// the store then succeeds, and writes are still tracked without arming again.
+fn tracked_after_a_repaired_fault() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    // Linux raises `SIGSEGV` for a protected page, macOS `SIGBUS`.
+    let _ = ThreadSys::signal_full(SIGSEGV, repair);
+    let _ = ThreadSys::signal_full(ThreadSys::SIGBUS, repair);
+    let mut region: u64 = 0;
+    if !armed_region(inout region) || !map_stray_page() {
+        return 1;
+    }
+    let _ = ThreadSys::memset(STRAY_PAGE, 1, 1);
+    if still_tracks(region) { 0 } else { 2 }
+}
+
+// Give the handler of `sig` one delivery, as `SA_RESETHAND` does.
+fn once(sig: i32, action: u64) -> bool eff [Ffi[ThreadSys]] {
+    let _ = ThreadSys::signal_full(sig, give_up);
+    if ThreadSys::sigaction_raw(sig, 0, action) != 0 {
+        return false;
+    }
+    let mut flags: u64 = 0;
+    let flags_at = action +% ThreadSys::SA_FLAGS_AT;
+    ThreadSys::load_word(flags_at, inout flags, ThreadSys::SA_FLAGS_BYTES);
+    let wanted = flags | ThreadSys::SA_RESETHAND;
+    ThreadSys::store_word(in wanted, flags_at, ThreadSys::SA_FLAGS_BYTES);
+    ThreadSys::sigaction_raw(sig, action, 0) == 0
+}
+
+// A handler for one delivery that repairs nothing gets one: the fault then
+// ends the process. Returns only when that does not happen.
+fn killed_after_one_delivery() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let action = ThreadSys::malloc(ACTION_BYTES);
+    if !once(SIGSEGV, action) || !once(ThreadSys::SIGBUS, action) {
+        return 1;
+    }
+    let mut region: u64 = 0;
+    if !armed_region(inout region) || !map_stray_page() {
+        return 2;
+    }
+    let _ = ThreadSys::memset(STRAY_PAGE, 1, 1);
+    3
+}
+
+fn ended_by_a_fault(status: u64) -> bool {
+    let ending = status & ENDING_SIGNAL;
+    status != NOT_RUN
+        && (ending == wrapping_u64(widen_i64(SIGSEGV))
+            || ending == wrapping_u64(widen_i64(ThreadSys::SIGBUS)))
 }
 
 fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
-    // First: its child must install its own handler before any region exists.
-    if !earlier_handler_keeps_tracking() {
+    // First: each child must install its own handler before any region exists.
+    if in_child(Scenario::SentSignal) != 0 {
         return 4;
+    }
+    if in_child(Scenario::RepairedFault) != 0 {
+        return 5;
+    }
+    if !ended_by_a_fault(in_child(Scenario::OneDelivery)) {
+        return 6;
     }
     if !simultaneous_faults_are_exact() {
         return 1;

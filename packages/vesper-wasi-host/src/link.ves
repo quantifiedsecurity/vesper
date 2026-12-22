@@ -1,0 +1,752 @@
+// The linker's definitions. An interface that another one uses a resource of
+// declares that resource again, with the same type.
+use @vesper/wasmtime::{linker_instance};
+use self::answers::{
+    DESCRIPTOR,
+    DIRECTORY_STREAM,
+    INPUT_STREAM,
+    IO_ERROR,
+    NETWORK,
+    OUTPUT_STREAM,
+    POLLABLE,
+    TERMINAL_INPUT,
+    TERMINAL_OUTPUT,
+};
+use self::files::{
+    append_via_stream,
+    get_directories,
+    get_flags,
+    metadata_hash,
+    metadata_hash_at,
+    open_at,
+    read_via_stream,
+    stat_at,
+    stat_descriptor,
+    write_via_stream,
+};
+use self::io::{
+    drop_resource,
+    input_read,
+    output_blocking_flush,
+    output_check_write,
+    output_write,
+    poll_all,
+    pollable_block,
+    stream_subscribe,
+};
+use self::listing::{read_directory, read_directory_entry};
+use self::sockets::{create_socket, instance_network, resolve_addresses};
+use self::system::{
+    empty_list,
+    exit,
+    get_stderr,
+    get_stdin,
+    get_stdout,
+    insecure_bytes,
+    insecure_seed,
+    insecure_u64,
+    monotonic_now,
+    monotonic_resolution,
+    nothing,
+    secure_bytes,
+    secure_u64,
+    subscribe_duration,
+    subscribe_instant,
+    wall_now,
+    wall_resolution,
+};
+
+// Whether an addition to the linker worked. Deletes its error.
+fn kept(error: u64) -> bool eff [Ffi[Wasmtime]] {
+    if error == 0 {
+        return true;
+    }
+    Wasmtime::wasmtime_error_delete(error);
+    false
+}
+
+// The definitions of the interface `name`, or 0.
+fn interface(linker: u64, name: Str) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match linker_instance(linker, name) {
+        Result::Ok(instance) => instance,
+        Result::Err(_) => 0,
+    }
+}
+
+fn close(instance: u64) eff [Ffi[Wasmtime]] {
+    Wasmtime::wasmtime_component_linker_instance_delete(instance);
+}
+
+fn resource(instance: u64, name: Str, ty: u32, data: u64) -> bool eff [Ffi[Wasmtime]] {
+    let resource_type = Wasmtime::wasmtime_component_resource_type_new_host(ty);
+    let error = Wasmtime::wasmtime_component_linker_instance_add_resource(
+        instance,
+        in name.as_bytes(),
+        resource_type,
+        drop_resource,
+        data,
+        0,
+    );
+    Wasmtime::wasmtime_component_resource_type_delete(resource_type);
+    kept(error)
+}
+
+fn io(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let errors = interface(linker, "wasi:io/error@0.2.12");
+    if errors == 0 {
+        return false;
+    }
+    let mut ok = resource(errors, "error", IO_ERROR, data);
+    close(errors);
+    let polls = interface(linker, "wasi:io/poll@0.2.12");
+    if polls == 0 {
+        return false;
+    }
+    ok = resource(polls, "pollable", POLLABLE, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            polls,
+            in "[method]pollable.block".as_bytes(),
+            pollable_block,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            polls,
+            in "poll".as_bytes(),
+            poll_all,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(polls);
+    streams(linker, data) && ok
+}
+
+fn streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = interface(linker, "wasi:io/streams@0.2.12");
+    if api == 0 {
+        return false;
+    }
+    let mut ok = resource(api, "input-stream", INPUT_STREAM, data);
+    ok = resource(api, "output-stream", OUTPUT_STREAM, data) && ok;
+    ok = resource(api, "error", IO_ERROR, data) && ok;
+    ok = resource(api, "pollable", POLLABLE, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]input-stream.read".as_bytes(),
+            input_read,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]input-stream.subscribe".as_bytes(),
+            stream_subscribe,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.check-write".as_bytes(),
+            output_check_write,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.write".as_bytes(),
+            output_write,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.blocking-flush".as_bytes(),
+            output_blocking_flush,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            api,
+            in "[method]output-stream.subscribe".as_bytes(),
+            stream_subscribe,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(api);
+    ok
+}
+
+fn cli(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let environment = interface(linker, "wasi:cli/environment@0.2.12");
+    if environment == 0 {
+        return false;
+    }
+    let mut ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            environment,
+            in "get-environment".as_bytes(),
+            empty_list,
+            data,
+            0,
+        ),
+    );
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            environment,
+            in "get-arguments".as_bytes(),
+            empty_list,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            environment,
+            in "initial-cwd".as_bytes(),
+            nothing,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(environment);
+    let exits = interface(linker, "wasi:cli/exit@0.2.12");
+    if exits == 0 {
+        return false;
+    }
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            exits,
+            in "exit".as_bytes(),
+            exit,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(exits);
+    standard_streams(linker, data) && terminals(linker, data) && ok
+}
+
+fn standard_streams(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let stdin = interface(linker, "wasi:cli/stdin@0.2.12");
+    if stdin == 0 {
+        return false;
+    }
+    let mut ok = resource(stdin, "input-stream", INPUT_STREAM, data);
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stdin,
+            in "get-stdin".as_bytes(),
+            get_stdin,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stdin);
+    let stdout = interface(linker, "wasi:cli/stdout@0.2.12");
+    if stdout == 0 {
+        return false;
+    }
+    ok = resource(stdout, "output-stream", OUTPUT_STREAM, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stdout,
+            in "get-stdout".as_bytes(),
+            get_stdout,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stdout);
+    let stderr = interface(linker, "wasi:cli/stderr@0.2.12");
+    if stderr == 0 {
+        return false;
+    }
+    ok = resource(stderr, "output-stream", OUTPUT_STREAM, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stderr,
+            in "get-stderr".as_bytes(),
+            get_stderr,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stderr);
+    ok
+}
+
+fn terminals(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let input = interface(linker, "wasi:cli/terminal-input@0.2.12");
+    if input == 0 {
+        return false;
+    }
+    let mut ok = resource(input, "terminal-input", TERMINAL_INPUT, data);
+    close(input);
+    let output = interface(linker, "wasi:cli/terminal-output@0.2.12");
+    if output == 0 {
+        return false;
+    }
+    ok = resource(output, "terminal-output", TERMINAL_OUTPUT, data) && ok;
+    close(output);
+    let stdin = interface(linker, "wasi:cli/terminal-stdin@0.2.12");
+    if stdin == 0 {
+        return false;
+    }
+    ok = resource(stdin, "terminal-input", TERMINAL_INPUT, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stdin,
+            in "get-terminal-stdin".as_bytes(),
+            nothing,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stdin);
+    let stdout = interface(linker, "wasi:cli/terminal-stdout@0.2.12");
+    if stdout == 0 {
+        return false;
+    }
+    ok = resource(stdout, "terminal-output", TERMINAL_OUTPUT, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stdout,
+            in "get-terminal-stdout".as_bytes(),
+            nothing,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stdout);
+    let stderr = interface(linker, "wasi:cli/terminal-stderr@0.2.12");
+    if stderr == 0 {
+        return false;
+    }
+    ok = resource(stderr, "terminal-output", TERMINAL_OUTPUT, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            stderr,
+            in "get-terminal-stderr".as_bytes(),
+            nothing,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(stderr);
+    ok
+}
+
+fn clocks(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let monotonic = interface(linker, "wasi:clocks/monotonic-clock@0.2.12");
+    if monotonic == 0 {
+        return false;
+    }
+    let mut ok = resource(monotonic, "pollable", POLLABLE, data);
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            monotonic,
+            in "now".as_bytes(),
+            monotonic_now,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            monotonic,
+            in "resolution".as_bytes(),
+            monotonic_resolution,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            monotonic,
+            in "subscribe-instant".as_bytes(),
+            subscribe_instant,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            monotonic,
+            in "subscribe-duration".as_bytes(),
+            subscribe_duration,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(monotonic);
+    let wall = interface(linker, "wasi:clocks/wall-clock@0.2.12");
+    if wall == 0 {
+        return false;
+    }
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            wall,
+            in "now".as_bytes(),
+            wall_now,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            wall,
+            in "resolution".as_bytes(),
+            wall_resolution,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(wall);
+    ok
+}
+
+fn random(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let secure = interface(linker, "wasi:random/random@0.2.12");
+    if secure == 0 {
+        return false;
+    }
+    let mut ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            secure,
+            in "get-random-bytes".as_bytes(),
+            secure_bytes,
+            data,
+            0,
+        ),
+    );
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            secure,
+            in "get-random-u64".as_bytes(),
+            secure_u64,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(secure);
+    let insecure = interface(linker, "wasi:random/insecure@0.2.12");
+    if insecure == 0 {
+        return false;
+    }
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            insecure,
+            in "get-insecure-random-bytes".as_bytes(),
+            insecure_bytes,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            insecure,
+            in "get-insecure-random-u64".as_bytes(),
+            insecure_u64,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(insecure);
+    let seed = interface(linker, "wasi:random/insecure-seed@0.2.12");
+    if seed == 0 {
+        return false;
+    }
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            seed,
+            in "insecure-seed".as_bytes(),
+            insecure_seed,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(seed);
+    ok
+}
+
+fn directories(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let types = interface(linker, "wasi:filesystem/types@0.2.12");
+    if types == 0 {
+        return false;
+    }
+    let mut ok = resource(types, "descriptor", DESCRIPTOR, data);
+    ok = resource(types, "directory-entry-stream", DIRECTORY_STREAM, data) && ok;
+    ok = resource(types, "input-stream", INPUT_STREAM, data) && ok;
+    ok = resource(types, "output-stream", OUTPUT_STREAM, data) && ok;
+    ok = resource(types, "error", IO_ERROR, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.open-at".as_bytes(),
+            open_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.read-via-stream".as_bytes(),
+            read_via_stream,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.write-via-stream".as_bytes(),
+            write_via_stream,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.append-via-stream".as_bytes(),
+            append_via_stream,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.get-flags".as_bytes(),
+            get_flags,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.stat".as_bytes(),
+            stat_descriptor,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.stat-at".as_bytes(),
+            stat_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.metadata-hash".as_bytes(),
+            metadata_hash,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.metadata-hash-at".as_bytes(),
+            metadata_hash_at,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]descriptor.read-directory".as_bytes(),
+            read_directory,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            types,
+            in "[method]directory-entry-stream.read-directory-entry".as_bytes(),
+            read_directory_entry,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(types);
+    let preopens = interface(linker, "wasi:filesystem/preopens@0.2.12");
+    if preopens == 0 {
+        return false;
+    }
+    ok = resource(preopens, "descriptor", DESCRIPTOR, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            preopens,
+            in "get-directories".as_bytes(),
+            get_directories,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(preopens);
+    ok
+}
+
+// An interface that only names the network.
+fn names_network(linker: u64, name: Str, data: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let api = interface(linker, name);
+    if api == 0 {
+        return false;
+    }
+    let ok = resource(api, "network", NETWORK, data);
+    close(api);
+    ok
+}
+
+fn sockets(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut ok = names_network(linker, "wasi:sockets/network@0.2.12", data)
+        && names_network(linker, "wasi:sockets/tcp@0.2.12", data)
+        && names_network(linker, "wasi:sockets/udp@0.2.12", data);
+    let given = interface(linker, "wasi:sockets/instance-network@0.2.12");
+    if given == 0 {
+        return false;
+    }
+    ok = resource(given, "network", NETWORK, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            given,
+            in "instance-network".as_bytes(),
+            instance_network,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(given);
+    let tcp = interface(linker, "wasi:sockets/tcp-create-socket@0.2.12");
+    if tcp == 0 {
+        return false;
+    }
+    ok = resource(tcp, "network", NETWORK, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            tcp,
+            in "create-tcp-socket".as_bytes(),
+            create_socket,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(tcp);
+    let udp = interface(linker, "wasi:sockets/udp-create-socket@0.2.12");
+    if udp == 0 {
+        return false;
+    }
+    ok = resource(udp, "network", NETWORK, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            udp,
+            in "create-udp-socket".as_bytes(),
+            create_socket,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(udp);
+    let names = interface(linker, "wasi:sockets/ip-name-lookup@0.2.12");
+    if names == 0 {
+        return false;
+    }
+    ok = resource(names, "network", NETWORK, data) && ok;
+    ok = kept(
+        Wasmtime::wasmtime_component_linker_instance_add_func(
+            names,
+            in "resolve-addresses".as_bytes(),
+            resolve_addresses,
+            data,
+            0,
+        ),
+    )
+        && ok;
+    close(names);
+    ok
+}
+
+// Defines WASI for `component` in `linker`, with the state `data` of
+// `new_wasi`. False when Wasmtime refuses a definition.
+pub fn define_wasi(linker: u64, component: u64, data: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let ok = io(linker, data)
+        && cli(linker, data)
+        && clocks(linker, data)
+        && random(linker, data)
+        && directories(linker, data)
+        && sockets(linker, data);
+    ok
+        && kept(
+            Wasmtime::wasmtime_component_linker_define_unknown_imports_as_traps(linker, component),
+        )
+}

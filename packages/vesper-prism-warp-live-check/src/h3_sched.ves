@@ -1,0 +1,998 @@
+// RFC 9218 priorities in the response scheduler, streaming request bodies
+// with back-pressure, the per-connection request memory budget and interim
+// responses, between the Vesper client and server over the in-memory stream
+// pair.
+use self::h3_link::{
+    ASCII_ZERO,
+    DECIMAL_BASE,
+    FRAME_HEADERS,
+    ID_ERROR,
+    Link,
+    MAX_EVENTS,
+    client_raw_finish,
+    client_raw_write,
+    client_send,
+    connection_code,
+    control_opening,
+    drained,
+    field,
+    h3_config,
+    has_field,
+    headers_frame,
+    is_text,
+    link_new,
+    open_stream,
+    open_with,
+    peer_reset,
+    raw_client,
+    send,
+    serve,
+    static_encoder,
+    step,
+    stopped,
+    tracked_link,
+    wide_limits,
+    write,
+};
+use @vesper/prism-h3::{
+    ClientError,
+    ConnectionError,
+    H3ConfigAbi,
+    MessageError,
+    Priority,
+    PriorityUpdate,
+    SendError,
+    client_core_cancel,
+    client_core_finish_body,
+    client_core_send_body,
+    client_core_update_priority,
+    h3_priority_update_encode,
+    server_core_buffered_request_bytes,
+    server_core_priority,
+    server_core_read_body_post,
+    server_core_read_body_pre,
+    server_core_reset_request,
+    server_core_send_interim,
+    server_core_take_trailers,
+};
+use @vesper/prism-h3-warp::application::{HeaderList, headers_new, warp_request, warp_response};
+use @vesper/prism-h3-warp::driver::warp_server_poll;
+use @vesper/prism-h3-warp::events::{EventKind, event_bytes, next_event, warp_events};
+use @vesper/prism-h3-warp::streams::{WarpError, warp_control, warp_receive};
+use @vesper/prism-h3::session::{CODE_EXCESSIVE_LOAD, CODE_MESSAGE_ERROR, CODE_NO_ERROR};
+use @vesper/warp::{FrameErr, FrameW, PktType, frame_parse_at};
+
+const OK: u64 = 200;
+const CONTENT_LENGTH: Str = "content-length";
+// The words a field's lengths and sensitivity take in the core's field list.
+const META_STRIDE: u64 = 3;
+const OK_STATUS: u16 = 200;
+const CREATED: u16 = 201;
+const TOO_LARGE: u16 = 413;
+const CONTINUE: u16 = 100;
+const SWITCHING: u16 = 101;
+const EARLY_HINTS: u16 = 103;
+// More packets than any response here needs.
+const MAX_PACKETS: u64 = 4000;
+// Client-initiated bidirectional streams are those with these low bits.
+const STREAM_KIND_MASK: u64 = 3;
+
+// Body sizes large enough that the scheduler sends many packets.
+const URGENCY_BODY: u64 = 60000;
+const SHARED_BODY: u64 = 40000;
+const UPDATED_BODY: u64 = 30000;
+const QUANTUM: u64 = 4096;
+
+const WINDOW: u64 = 16384;
+const SMALL_WINDOW: u64 = 4096;
+// A window smaller than the trailers that follow the body.
+const TRAILER_WINDOW: u64 = 32;
+const TRAILER_BYTES: u64 = 200;
+const TRAILER_FILL: u8 = 97;
+const ROOMY_BUFFER: u64 = 1048576;
+// What a server may hold beyond the window: the frame header of a chunk.
+const WINDOW_SLACK: u64 = 64;
+const UPLOAD_BYTES: u64 = 200000;
+const UPLOAD_CHUNK: u64 = 10000;
+const READ_STEP: u64 = 3000;
+const SHORT_READ: u64 = 64;
+const TRAILER_READ: u64 = 16;
+// Reads that are more than a finished upload needs.
+const READ_TURNS: u64 = 1000;
+const TRAILER_TURNS: u64 = 20;
+const DECLARED_BYTES: u64 = 10;
+const EARLY_BYTES: u64 = 1000;
+
+// Three uploads, each sent in two halves, under a budget that holds less
+// than two whole bodies.
+const BUDGET: u64 = 100000;
+const UPLOADS: u64 = 3;
+const UPLOAD_HALF: u64 = 30000;
+const BUDGET_TURNS: u64 = 10;
+
+// Uploads cancelled before their end, more than the server's stream limit.
+const CANCELLED: u64 = 200;
+const CANCELLED_LENGTH: u64 = 1000;
+// A stream buffer that refuses a body of this size.
+const SMALL_STREAM_BUFFER: u64 = 64;
+const REFUSED_BYTES: u64 = 128;
+
+// The priorities of the checks, as RFC 9218 urgencies.
+const URGENT: u8 = 1;
+const DEFAULT_URGENCY: u8 = 3;
+const LAZY: u8 = 6;
+const LAST: u8 = 7;
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+fn ramp(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..len {
+        bytes.push(wrapping_u8(i));
+    }
+    bytes
+}
+
+fn repeated(len: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(len, value);
+    bytes
+}
+
+fn append_number(inout bytes: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_number(inout bytes, value / DECIMAL_BASE);
+    }
+    bytes.push(wrapping_u8(ASCII_ZERO +% value % DECIMAL_BASE));
+}
+
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    append_number(inout digits, value);
+    digits
+}
+
+fn server_link(server: H3ConfigAbi) -> Link eff [Fail[WarpError]] {
+    let mut l = tracked_link(h3_config(), server);
+    let _ = step(inout l);
+    l
+}
+
+fn streaming_config(window: u64) -> H3ConfigAbi {
+    let mut cfg = h3_config();
+    cfg.streaming_request_bodies = true;
+    cfg.stream_body_window = window;
+    cfg.max_connection_buffer = ROOMY_BUFFER;
+    cfg
+}
+
+fn get_with_priority(inout l.{c, cd}: Link, in path: Str, in priority: Str) -> u64 {
+    let mut extra = headers_new();
+    field(inout extra, in "priority", in priority);
+    match send(inout l, in "GET", in path.as_bytes(), in extra, in "".as_bytes()) {
+        Option::Some(id) => id,
+        Option::None => 0,
+    }
+}
+
+fn plain_get(inout l.{c, cd}: Link, in path: Str) -> u64 {
+    let extra = headers_new();
+    match send(inout l, in "GET", in path.as_bytes(), in extra, in "".as_bytes()) {
+        Option::Some(id) => id,
+        Option::None => 0,
+    }
+}
+
+// A POST whose body follows in chunks. `length` is its content-length, or
+// zero for none.
+fn post(
+    inout l.{c, cd}: Link,
+    in path: Slice[u8],
+    length: u64,
+    in priority: Str,
+) -> Result[u64, ClientError] {
+    let mut extra = headers_new();
+    if length != 0 {
+        let digits = decimal(length);
+        extra.bytes.extend(in CONTENT_LENGTH.as_bytes());
+        extra.bytes.extend(in digits.as_slice());
+        extra.meta.push(CONTENT_LENGTH.as_bytes().len());
+        extra.meta.push(digits.len());
+        extra.meta.push(0);
+    }
+    if !priority.as_bytes().is_empty() {
+        field(inout extra, in "priority", in priority);
+    }
+    warp_request(
+        inout l.cd,
+        inout l.c,
+        in "POST".as_bytes(),
+        in "https".as_bytes(),
+        in "prism.test".as_bytes(),
+        in path,
+        in "".as_bytes(),
+        in extra,
+        in "".as_bytes(),
+        true,
+    )
+}
+
+fn opened_post(inout l.{c, cd}: Link, in path: Str, length: u64) -> u64 {
+    match post(inout l, in path.as_bytes(), length, in "") {
+        Result::Ok(id) => id,
+        Result::Err(_) => 0,
+    }
+}
+
+fn upload(
+    inout l.{
+        c.c_flags,
+        c.c_id,
+        c.conn.cfg.max_stream_buffer,
+        c.conn.pool,
+        c.conn.r#out,
+        c.conn.scratch
+    }: Link,
+    id: u64,
+    in data: Slice[u8],
+) -> bool {
+    client_core_send_body(inout l.c, id, in data) == Result::Ok(())
+}
+
+fn finish_upload(inout l.{c.c_flags, c.c_id, c.conn.r#out}: Link, id: u64) -> bool {
+    client_core_finish_body(inout l.c, id) == Result::Ok(())
+}
+
+fn respond(
+    inout l.{s, sd.dec, sd.enc, sd.huff}: Link,
+    id: u64,
+    status: u16,
+    in body: Slice[u8],
+) -> bool {
+    let none = headers_new();
+    warp_response(inout l.sd, inout l.s, id, status, in none, in body) == Result::Ok(())
+}
+
+fn reset(
+    inout l.{
+        s.conn.cmd,
+        s.conn.pool.chunk_cls,
+        s.conn.pool.chunk_end,
+        s.conn.pool.chunk_next,
+        s.conn.pool.chunk_start,
+        s.conn.pool.free_heads,
+        s.conn.pool.q_free,
+        s.conn.pool.q_head,
+        s.conn.pool.q_len,
+        s.conn.pool.q_tail,
+        s.conn.r#out,
+        s.conn.sess.h_flags,
+        s.conn.sess.h_id,
+        s.conn.sess.h_rest_q,
+        s.conn.sess.h_session,
+        s.conn.sess.pd_q,
+        s.conn.sess.pd_session,
+        s.conn.sess.s_flags,
+        s.conn.sess.s_id,
+        s.conn.sess.stats.streams_rejected,
+        s.conn.sess.w_flags,
+        s.conn.sess.w_held_q,
+        s.conn.sess.w_id,
+        s.conn.sess.w_session,
+        s.conn.sev,
+        s.conn.stats.resets_sent,
+        s.conn.unb_kind,
+        s.conn.unb_stream,
+        s.conn.unparsed,
+        s.r_body_q,
+        s.r_flags,
+        s.r_id,
+        s.r_phase,
+        s.r_reply,
+        sd.dec
+    }: Link,
+    id: u64,
+) {
+    server_core_reset_request(inout l.s, inout l.sd.dec, id, CODE_NO_ERROR);
+}
+
+// Let the server send all it has queued and list, in wire order, the stream
+// of every STREAM frame that carries bytes of a request stream. The client
+// returns flow control credit but reads nothing until the next `step`.
+fn send_order(inout l.{s, sd, cd.io, wire}: Link) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for _ in 0..MAX_PACKETS {
+        let n = warp_server_poll(inout l.sd, inout l.s, inout l.wire.as_slice_mut());
+        if n == 0 {
+            break;
+        }
+        handle Fail[FrameErr] in {
+            let mut at: u64 = 0;
+            while at < n {
+                let frame = frame_parse_at(in l.wire[0..n], at, PktType::OneRtt);
+                at = frame.end;
+                match frame.f {
+                    FrameW::Stream { stream_id, data, .. } => {
+                        if (stream_id & STREAM_KIND_MASK) == 0 && data.len > 0 {
+                            order.push(stream_id);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        } with {
+            return value => value,
+            raise(_, _) => order.clear(),
+        }
+        if warp_receive(inout l.cd.io, in l.wire[0..n]) != Result::Ok(()) {
+            order.clear();
+            break;
+        }
+        let m = warp_control(inout l.cd.io, inout l.wire.as_slice_mut());
+        if m > 0 && warp_receive(inout l.sd.io, in l.wire[0..m]) != Result::Ok(()) {
+            order.clear();
+            break;
+        }
+    }
+    order
+}
+
+// Where a stream first and last appears in the wire order.
+copy struct Turns {
+    found: bool,
+    first: u64,
+    last: u64,
+}
+
+fn turns(in order: Slice[u64], id: u64) -> Turns {
+    let mut seen = Turns { found: false, first: 0, last: 0 };
+    for i in 0..order.len() {
+        if order.try_get(i) == Option::Some(id) {
+            if !seen.found {
+                seen.found = true;
+                seen.first = i;
+            }
+            seen.last = i;
+        }
+    }
+    seen
+}
+
+// Whether the client receives `count` responses, each with the whole body.
+fn client_receives(inout l: Link, count: u64, len: u64) -> bool {
+    if !step(inout l) {
+        return false;
+    }
+    let want = ramp(len);
+    let mut replies = warp_events(inout l.c.conn);
+    for _ in 0..count {
+        let e = next_event(inout replies);
+        if e.kind != EventKind::Response {
+            return false;
+        }
+        let body = event_bytes(in replies, e.body);
+        if !body.as_slice().eq(in want.as_slice()) {
+            return false;
+        }
+    }
+    drained(inout replies)
+}
+
+fn has_priority(in l: Link, id: u64, urgency: u8, incremental: bool) -> bool {
+    let p = server_core_priority(in l.s, id);
+    p.urgency == urgency && p.incremental == incremental
+}
+
+// Drain the server's events, which must be requests, and answer each.
+fn answer_all(inout l.{s, sd.dec, sd.enc, sd.huff}: Link, count: u64, len: u64) -> bool {
+    let body = ramp(len);
+    let mut requests = warp_events(inout l.s.conn);
+    for _ in 0..count {
+        let e = next_event(inout requests);
+        if e.kind != EventKind::Request || !respond(inout l, e.id, OK_STATUS, in body.as_slice()) {
+            return false;
+        }
+    }
+    drained(inout requests)
+}
+
+fn urgency_orders_responses_and_non_incremental_ones_run_to_completion() -> bool
+    eff [Fail[WarpError]] {
+    let mut l = server_link(h3_config());
+    let low = get_with_priority(inout l, in "/low", in "u=6");
+    let plain = plain_get(inout l, in "/d");
+    let high = get_with_priority(inout l, in "/high", in "u=1");
+    if !step(inout l)
+        || !has_priority(in l, high, URGENT, false)
+        || !has_priority(in l, plain, DEFAULT_URGENCY, false)
+        || !has_priority(in l, low, LAZY, false)
+        || !answer_all(inout l, 3, URGENCY_BODY)
+    {
+        return false;
+    }
+    let order = send_order(inout l);
+    let h = turns(in order.as_slice(), high);
+    let d = turns(in order.as_slice(), plain);
+    let w = turns(in order.as_slice(), low);
+    h.found
+        && d.found
+        && w.found
+        && h.first == 0
+        && h.last < d.first
+        && d.last < w.first
+        && client_receives(inout l, 3, URGENCY_BODY)
+}
+
+fn incremental_responses_of_one_urgency_share_capacity() -> bool eff [Fail[WarpError]] {
+    let mut cfg = h3_config();
+    cfg.incremental_quantum = QUANTUM;
+    let mut l = server_link(cfg);
+    let a = get_with_priority(inout l, in "/a", in "u=2, i");
+    let b = get_with_priority(inout l, in "/b", in "i, u=2");
+    let late = get_with_priority(inout l, in "/c", in "u=4");
+    if !step(inout l) || !answer_all(inout l, 3, SHARED_BODY) {
+        return false;
+    }
+    let order = send_order(inout l);
+    let first = turns(in order.as_slice(), a);
+    let second = turns(in order.as_slice(), b);
+    let last = turns(in order.as_slice(), late);
+    // The two of one urgency interleave: each starts before the other ends.
+    first.found
+        && second.found
+        && last.found
+        && first.first < second.last
+        && second.first < first.last
+        && first.last < last.first
+        && second.last < last.first
+        && client_receives(inout l, 3, SHARED_BODY)
+}
+
+fn priority_update_overrides_the_header() -> bool eff [Fail[WarpError]] {
+    let mut l = server_link(h3_config());
+    let first = get_with_priority(inout l, in "/1", in "u=0");
+    let second = get_with_priority(inout l, in "/2", in "u=5");
+    let urgent = Priority { urgency: 0, incremental: false };
+    let lazy = Priority { urgency: LAST, incremental: false };
+    if client_core_update_priority(inout l.c, second, urgent) != Result::Ok(())
+        || client_core_update_priority(inout l.c, first, lazy) != Result::Ok(())
+        || !step(inout l)
+        || !has_priority(in l, second, 0, false)
+        || !has_priority(in l, first, LAST, false)
+        || l.s.conn.stats.priority_updates != 2
+        || !answer_all(inout l, 2, UPDATED_BODY)
+    {
+        return false;
+    }
+    let order = send_order(inout l);
+    let one = turns(in order.as_slice(), first);
+    let two = turns(in order.as_slice(), second);
+    one.found && two.found && two.last < one.first
+}
+
+// The server's connection error after a raw client's control stream sends
+// one PRIORITY_UPDATE.
+fn update_outcome(push: bool, element_id: u64) -> u64 eff [Fail[WarpError]] {
+    let mut r = raw_client(h3_config());
+    let mut bytes = control_opening();
+    let update = PriorityUpdate {
+        push,
+        element_id,
+        priority: Priority { urgency: URGENT, incremental: false },
+    };
+    let frame = h3_priority_update_encode(update);
+    bytes.extend(in frame.as_slice());
+    let _ = open_with(inout r, true, in bytes.as_slice());
+    connection_code(inout r)
+}
+
+fn bad_priority_updates_are_connection_errors() -> bool eff [Fail[WarpError]] {
+    // A server-initiated or unidirectional element ID, and a push ID when
+    // push is never enabled.
+    if update_outcome(false, 1) != ID_ERROR
+        || update_outcome(false, 3) != ID_ERROR
+        || update_outcome(false, 2) != ID_ERROR
+        || update_outcome(true, 0) != ID_ERROR
+    {
+        return false;
+    }
+    // PRIORITY_UPDATE on a request stream.
+    let mut r = raw_client(h3_config());
+    let id = open_stream(inout r.raw, false);
+    let frame = h3_priority_update_encode(PriorityUpdate {
+        push: false,
+        element_id: id,
+        priority: Priority { urgency: URGENT, incremental: false },
+    });
+    let _ = write(inout r, id, in frame.as_slice());
+    serve(inout r) && match r.s.conn.error {
+        Option::Some(ConnectionError::FrameUnexpected { .. }) => true,
+        _ => false,
+    }
+}
+
+fn streaming_bodies_are_pulled_under_a_window() -> bool eff [Fail[WarpError]] {
+    let mut l = server_link(streaming_config(WINDOW));
+    let id = opened_post(inout l, in "/upload", UPLOAD_BYTES);
+    let data = ramp(UPLOAD_BYTES);
+    let chunk = UPLOAD_CHUNK;
+    let mut at: u64 = 0;
+    while at < UPLOAD_BYTES {
+        if !upload(inout l, id, in data[at..at +% chunk]) {
+            return false;
+        }
+        at = at +% chunk;
+    }
+    if !finish_upload(inout l, id) || !step(inout l) {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let head = next_event(inout events);
+    if head.kind != EventKind::StreamingRequest
+        || head.id != id
+        || !is_text(in events, head.method, in "POST")
+        || head.content_length != Option::Some(UPLOAD_BYTES)
+    {
+        return false;
+    }
+    // Unread, the server holds at most the window; flow control keeps the
+    // rest with the client.
+    for _ in 0..TRAILER_TURNS {
+        if !step(inout l) {
+            return false;
+        }
+    }
+    if server_core_buffered_request_bytes(in l.s) > WINDOW +% WINDOW_SLACK {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    for _ in 0..READ_TURNS {
+        let part = match server_core_read_body_pre(inout l.s, id, READ_STEP) {
+            Result::Ok(part) => part,
+            Result::Err(_) => return false,
+        };
+        got.extend(in l.s.conn.scratch[0..part.len]);
+        server_core_read_body_post(inout l.s, id);
+        if server_core_buffered_request_bytes(in l.s) > WINDOW +% WINDOW_SLACK {
+            return false;
+        }
+        if part.end {
+            break;
+        }
+        if !step(inout l) {
+            return false;
+        }
+    }
+    let _ = warp_events(inout l.s.conn);
+    if !got.as_slice().eq(in data.as_slice())
+        || !respond(inout l, id, CREATED, in "".as_bytes())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let e = next_event(inout replies);
+    e.kind == EventKind::Response
+        && e.status == widen_u64(CREATED)
+        && step(inout l)
+        && l.s.r_id.is_empty()
+}
+
+// Whether the next server event hands out a streaming request for `id`.
+fn handed_out(inout l.{s.conn.hev, s.conn.sev}: Link, id: u64) -> bool {
+    let mut events = warp_events(inout l.s.conn);
+    for _ in 0..MAX_EVENTS {
+        let e = next_event(inout events);
+        if e.kind == EventKind::NoEvent {
+            break;
+        }
+        if e.kind == EventKind::StreamingRequest {
+            return e.id == id;
+        }
+    }
+    false
+}
+
+// Trailers the client writes past its own HTTP/3 layer, then FIN.
+fn raw_trailers(
+    inout l.{c, cd, sd.io, wire}: Link,
+    id: u64,
+    in name: Str,
+    in value: Slice[u8],
+) -> u64 {
+    let mut fields = headers_new();
+    fields.bytes.extend(in name.as_bytes());
+    fields.bytes.extend(in value);
+    fields.meta.push(name.as_bytes().len());
+    fields.meta.push(value.len());
+    fields.meta.push(0);
+    let mut encoder = static_encoder();
+    let frame = headers_frame(inout encoder, id, in fields);
+    // Flush the body the client queued before writing after it.
+    let _ = client_send(inout l);
+    if client_raw_write(inout l, id, in frame.as_slice()) && client_raw_finish(inout l, id) {
+        frame.len()
+    } else {
+        0
+    }
+}
+
+// Whether the server holds exactly one trailer of this name and value.
+fn trailer_is(
+    inout l.{
+        s.conn.hev.bytes,
+        s.conn.hev.meta,
+        s.conn.pool,
+        s.conn.scratch,
+        s.r_id,
+        s.r_trl_q
+    }: Link,
+    id: u64,
+    in name: Str,
+    in value: Slice[u8],
+) -> bool {
+    let trailers = server_core_take_trailers(inout l.s, id);
+    if trailers.count != 1 {
+        return false;
+    }
+    let meta = trailers.meta_off *% META_STRIDE;
+    let start = trailers.byte_off;
+    let name_len = l.s.conn.hev.meta.try_get(meta).unwrap_or(0);
+    let value_len = l.s.conn.hev.meta.try_get(meta +% 1).unwrap_or(0);
+    let middle = start +% name_len;
+    let end = middle +% value_len;
+    l.s.conn.hev.bytes[start..middle].eq(in name.as_bytes())
+        && l.s.conn.hev.bytes[middle..end].eq(in value)
+}
+
+fn streaming_body_errors_and_early_responses() -> bool eff [Fail[WarpError]] {
+    // A content-length the body does not meet.
+    let mut short = server_link(streaming_config(SMALL_WINDOW));
+    let id = opened_post(inout short, in "/x", DECLARED_BYTES);
+    if !upload(inout short, id, in "short".as_bytes())
+        || !finish_upload(inout short, id)
+        || !step(inout short)
+        || !handed_out(inout short, id)
+    {
+        return false;
+    }
+    // The bytes may be readable before the FIN is checked.
+    let _ = server_core_read_body_pre(inout short.s, id, SHORT_READ);
+    server_core_read_body_post(inout short.s, id);
+    if !step(inout short)
+        || server_core_read_body_pre(inout short.s, id, SHORT_READ)
+            != Result::Err(SendError::StreamGone)
+        || peer_reset(inout short.cd.io, id) != Option::Some(CODE_MESSAGE_ERROR)
+    {
+        return false;
+    }
+    // Trailers after a streaming body.
+    let mut l = server_link(streaming_config(SMALL_WINDOW));
+    let traced = opened_post(inout l, in "/t", 0);
+    if !upload(inout l, traced, in "abc".as_bytes())
+        || raw_trailers(inout l, traced, in "x-sum", in "6".as_bytes()) == 0
+        || !step(inout l)
+        || !handed_out(inout l, traced)
+    {
+        return false;
+    }
+    let part = match server_core_read_body_pre(inout l.s, traced, TRAILER_READ) {
+        Result::Ok(part) => part,
+        Result::Err(_) => return false,
+    };
+    if !l.s.conn.scratch[0..part.len].eq(in "abc".as_bytes())
+        || !part.end
+        || !trailer_is(inout l, traced, in "x-sum", in "6".as_bytes())
+    {
+        return false;
+    }
+    // Answering before the body ends stops the upload with H3_NO_ERROR.
+    let mut early = server_link(streaming_config(SMALL_WINDOW));
+    let cut = opened_post(inout early, in "/early", 0);
+    let body = ramp(EARLY_BYTES);
+    if !upload(inout early, cut, in body.as_slice())
+        || !step(inout early)
+        || !handed_out(inout early, cut)
+        || !respond(inout early, cut, TOO_LARGE, in "".as_bytes())
+        || !step(inout early)
+        || stopped(inout early.cd.io, cut) != Option::Some(CODE_NO_ERROR)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout early.c.conn);
+    let e = next_event(inout replies);
+    e.kind == EventKind::Response
+        && e.status == widen_u64(TOO_LARGE)
+        && step(inout early)
+        && early.s.r_id.is_empty()
+}
+
+fn upload_path(i: u64) -> ChunkSeq[u8] {
+    let mut path = text(in "/");
+    append_number(inout path, i);
+    path
+}
+
+// Open an upload of two halves and queue the first.
+fn half_upload(inout l.{c, cd}: Link, i: u64, in half: Slice[u8]) -> Option[u64] {
+    let path = upload_path(i);
+    match post(inout l, in path.as_slice(), 2 *% UPLOAD_HALF, in "") {
+        Result::Ok(id) => if upload(inout l, id, in half) {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn rest_of_upload(
+    inout l.{
+        c.c_flags,
+        c.c_id,
+        c.conn.cfg.max_stream_buffer,
+        c.conn.pool,
+        c.conn.r#out,
+        c.conn.scratch
+    }: Link,
+    id: u64,
+    in half: Slice[u8],
+) -> bool {
+    upload(inout l, id, in half) && finish_upload(inout l, id)
+}
+
+fn whole_bodies_that_cannot_fit_the_connection_budget_do_not_deadlock() -> bool
+    eff [Fail[WarpError]] {
+    let mut cfg = h3_config();
+    cfg.max_connection_buffer = BUDGET;
+    let mut l = server_link(cfg);
+    let half = ramp(UPLOAD_HALF);
+    let first = half_upload(inout l, 0, in half.as_slice()).unwrap_or(0);
+    let second = half_upload(inout l, 1, in half.as_slice()).unwrap_or(0);
+    let newest = half_upload(inout l, 2, in half.as_slice()).unwrap_or(0);
+    if !step(inout l)
+        || !rest_of_upload(inout l, first, in half.as_slice())
+        || !rest_of_upload(inout l, second, in half.as_slice())
+        || !rest_of_upload(inout l, newest, in half.as_slice())
+    {
+        return false;
+    }
+    // The newest upload is reset; the others finish within the budget.
+    let mut first_delivered: u64 = 0;
+    let mut second_delivered: u64 = 0;
+    let mut reset_uploads: u64 = 0;
+    for _ in 0..BUDGET_TURNS {
+        if !step(inout l) {
+            return false;
+        }
+        let mut events = warp_events(inout l.s.conn);
+        for _ in 0..MAX_EVENTS {
+            let e = next_event(inout events);
+            if e.kind == EventKind::NoEvent {
+                break;
+            }
+            if e.kind == EventKind::Request && (e.id == first || e.id == second) {
+                if server_core_buffered_request_bytes(in l.s) > BUDGET {
+                    return false;
+                }
+                if e.id == first {
+                    first_delivered = first_delivered +% 1;
+                } else {
+                    second_delivered = second_delivered +% 1;
+                }
+                reset(inout l, e.id);
+            } else if e.kind == EventKind::RequestFailed
+                && e.id == newest
+                && e.code == CODE_EXCESSIVE_LOAD
+            {
+                reset_uploads = reset_uploads +% 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    first != second
+        && second != newest
+        && first_delivered == 1
+        && second_delivered == 1
+        && reset_uploads == 1
+        && l.s.conn.stats.budget_resets == 1
+        && l.s.conn.error == Option::None
+}
+
+fn send_interim(
+    inout l.{s, sd.enc, sd.huff}: Link,
+    id: u64,
+    status: u16,
+    in fields: HeaderList,
+) -> Result[Unit, SendError] {
+    server_core_send_interim(
+        inout l.s,
+        inout l.sd.enc,
+        in l.sd.huff,
+        id,
+        status,
+        in fields.bytes.as_slice(),
+        in fields.meta.as_slice(),
+    )
+}
+
+fn invalid_status(result: Result[Unit, SendError]) -> bool {
+    match result {
+        Result::Err(SendError::InvalidResponse(MessageError::InvalidStatus)) => true,
+        _ => false,
+    }
+}
+
+fn interim_responses_precede_the_final_one() -> bool eff [Fail[WarpError]] {
+    let mut l = server_link(h3_config());
+    let id = plain_get(inout l, in "/");
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let request = next_event(inout requests);
+    if request.kind != EventKind::Request || request.id != id {
+        return false;
+    }
+    let mut hints = headers_new();
+    field(inout hints, in "link", in "</style.css>; rel=preload");
+    let none = headers_new();
+    let mut pseudo = headers_new();
+    field(inout pseudo, in ":status", in "100");
+    let refused = match send_interim(inout l, id, CONTINUE, in pseudo) {
+        Result::Err(SendError::InvalidResponse(_)) => true,
+        _ => false,
+    };
+    if send_interim(inout l, id, EARLY_HINTS, in hints) != Result::Ok(())
+        || !invalid_status(send_interim(inout l, id, SWITCHING, in none))
+        || !invalid_status(send_interim(inout l, id, OK_STATUS, in none))
+        || !refused
+        || !respond(inout l, id, OK_STATUS, in "final".as_bytes())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let interim = next_event(inout replies);
+    if interim.kind != EventKind::Interim
+        || interim.id != id
+        || interim.status != widen_u64(EARLY_HINTS)
+        || !has_field(in replies, interim.headers, in "link", in "</style.css>; rel=preload")
+    {
+        return false;
+    }
+    let last = next_event(inout replies);
+    last.kind == EventKind::Response
+        && last.status == OK
+        && is_text(in replies, last.body, in "final")
+        && drained(inout replies)
+        && l.s.conn.stats.interim_responses == 1
+}
+
+fn reset_uploads_release_their_priority_entries() -> bool eff [Fail[WarpError]] {
+    // Untracked streams are retired as they end, so that the server keeps
+    // offering new ones.
+    let mut l = link_new(h3_config(), h3_config(), wide_limits());
+    if !step(inout l) {
+        return false;
+    }
+    let mut failed: u64 = 0;
+    for i in 0..CANCELLED {
+        let path = upload_path(i);
+        let id = match post(inout l, in path.as_slice(), CANCELLED_LENGTH, in "u=1") {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        if !upload(inout l, id, in "part".as_bytes()) || !step(inout l) {
+            return false;
+        }
+        client_core_cancel(inout l.c, inout l.cd.dec, id);
+        if !step(inout l) {
+            return false;
+        }
+        let mut events = warp_events(inout l.s.conn);
+        for _ in 0..MAX_EVENTS {
+            let e = next_event(inout events);
+            if e.kind == EventKind::NoEvent {
+                break;
+            }
+            if e.kind != EventKind::RequestFailed || e.id != id {
+                return false;
+            }
+            failed = failed +% 1;
+        }
+    }
+    failed == CANCELLED && l.s.r_id.is_empty() && l.s.conn.prio_id.is_empty()
+}
+
+fn trailers_larger_than_the_body_window_still_arrive() -> bool eff [Fail[WarpError]] {
+    let mut l = server_link(streaming_config(TRAILER_WINDOW));
+    let id = opened_post(inout l, in "/t", 0);
+    // Handed out first, so the window applies to what follows.
+    if !step(inout l) || !handed_out(inout l, id) || !upload(inout l, id, in "abc".as_bytes()) {
+        return false;
+    }
+    let value = repeated(TRAILER_BYTES, TRAILER_FILL);
+    let block = raw_trailers(inout l, id, in "x-checksum", in value.as_slice());
+    if block <= TRAILER_WINDOW || !step(inout l) {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    for _ in 0..TRAILER_TURNS {
+        let part = match server_core_read_body_pre(inout l.s, id, TRAILER_READ) {
+            Result::Ok(part) => part,
+            Result::Err(_) => return false,
+        };
+        got.extend(in l.s.conn.scratch[0..part.len]);
+        server_core_read_body_post(inout l.s, id);
+        if part.end {
+            return got.as_slice().eq(in "abc".as_bytes())
+                && trailer_is(inout l, id, in "x-checksum", in value.as_slice());
+        }
+        if !step(inout l) {
+            return false;
+        }
+    }
+    false
+}
+
+fn an_upload_over_the_stream_buffer_is_refused_whole() -> bool eff [Fail[WarpError]] {
+    let mut client = h3_config();
+    client.max_stream_buffer = SMALL_STREAM_BUFFER;
+    let mut l = tracked_link(client, h3_config());
+    if !step(inout l) {
+        return false;
+    }
+    let id = opened_post(inout l, in "/big", 0);
+    let body = ramp(REFUSED_BYTES);
+    if client_core_send_body(inout l.c, id, in body.as_slice())
+        != Result::Err(ClientError::BufferFull)
+        || !finish_upload(inout l, id)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let e = next_event(inout events);
+    e.kind == EventKind::Request && e.body.len == 0 && drained(inout events)
+}
+
+// The first scheduling or body scenario that does not hold, counted from 1;
+// 0 when all of them do.
+pub fn h3_schedule_failure() -> u64 {
+    handle Fail[WarpError] in {
+        if !urgency_orders_responses_and_non_incremental_ones_run_to_completion() {
+            1
+        } else if !incremental_responses_of_one_urgency_share_capacity() {
+            2
+        } else if !priority_update_overrides_the_header() {
+            3
+        } else if !bad_priority_updates_are_connection_errors() {
+            4
+        } else if !streaming_bodies_are_pulled_under_a_window() {
+            5
+        } else if !streaming_body_errors_and_early_responses() {
+            6
+        } else if !whole_bodies_that_cannot_fit_the_connection_budget_do_not_deadlock() {
+            7
+        } else if !interim_responses_precede_the_final_one() {
+            8
+        } else if !reset_uploads_release_their_priority_entries() {
+            9
+        } else if !trailers_larger_than_the_body_window_still_arrive() {
+            10
+        } else if !an_upload_over_the_stream_buffer_is_refused_whole() {
+            11
+        } else {
+            0
+        }
+    } with {
+        return code => code,
+        raise(_, _) => 1,
+    }
+}

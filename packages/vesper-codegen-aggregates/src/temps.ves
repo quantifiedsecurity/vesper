@@ -3,19 +3,38 @@
 // temporaries are entries tbase[fi]..tbase[fi]+tcount[fi] of `EnumWords`'
 // (block, instruction or `AT_ENTRY`, value).
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::util::{add, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::types::{TyKind, Types, default_type};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
+use @vesper/check-data::world::World;
 use @vesper/place-ir::Program;
+use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::{
     EnumWords,
     Env,
     FN_FIP,
+    G,
     NONE32_64,
+    REPLACE_HELD,
     Syms,
+    arg_count,
+    arg_word,
     env_new,
     graph_of,
     holds_sequence,
     needs_drop,
+    push_operands,
     replace_drops,
+    scalar_result,
     seq_drop_plan,
     set8,
     syms_new,
@@ -96,10 +115,17 @@ pub fn graph_temporaries(
             for bi in 0..g.nb {
                 let blk = p.block(add(g.b0, bi));
                 for ii in 0..blk.ic {
-                    if u8_at(in replaced, add(blk.i0 -% g.i0, ii)) != 0 {
+                    let found = u8_at(in replaced, add(blk.i0 -% g.i0, ii));
+                    if found != 0 {
                         r#out.rep.push(fi);
                         r#out.rep.push(bi);
-                        r#out.rep.push(ii);
+                        r#out.rep.push(
+                            if found == REPLACE_HELD {
+                                ii
+                            } else {
+                                add(ii, MOVED_FIELD_INST)
+                            },
+                        );
                     }
                 }
             }
@@ -124,6 +150,8 @@ pub fn graph_temporaries(
 const REPLACE_WORDS: u64 = 3;
 const REPLACE_BLOCK: u64 = 1;
 const REPLACE_INST: u64 = 2;
+// Added to the instruction word of a `REPLACE_MOVED_FIELD` entry.
+const MOVED_FIELD_INST: u64 = 4294967296;
 
 impl EnumWords {
     // Whether the temporaries of the graphs were computed (an input with
@@ -156,6 +184,12 @@ impl EnumWords {
         false
     }
 
+    // Whether that instruction writes a field some path may have moved out
+    // (`REPLACE_MOVED_FIELD`).
+    pub fn replaced_moved_field(in self, fi: u64, bi: u64, ii: u64) -> bool {
+        self.replaced(fi, bi, add(ii, MOVED_FIELD_INST))
+    }
+
     // Temporary `k` of function `fi`: its block, the instruction it is
     // dropped after (`AT_ENTRY`: at the block's entry) and its value.
     pub fn temporary(in self, fi: u64, k: u64) -> (u64, u64, u64) {
@@ -181,4 +215,125 @@ pub fn mark_memory(in syms: Syms, inout memory: ChunkSeq[u8], sym: u32) {
     if li != NONE32_64 {
         set8(inout memory, li, 1);
     }
+}
+
+// Whether `ty` is a `Str` or `Slice` view.
+fn view_result(inout types: Types, in world: World, ty: u32) -> bool {
+    let defaulted = default_type(inout types, ty);
+    let node = types.node(defaulted);
+    let known = world.k;
+    node.kind == TyKind::Named
+        && ((node.n == 0 && node.name == known.str_) || (node.n == 1 && node.name == known.slice))
+}
+
+fn mentions(in values: ChunkSeq[u32], value: u32) -> bool {
+    for i in 0..values.len() {
+        if u32_at(in values, i) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// The last instruction of block `b` that reads the view instruction `i`
+// makes, directly or through a further view; `NONE32_64` when the view may
+// be held past the block or by anything but a reader. `read` is scratch.
+fn view_end(
+    in e: Env,
+    inout c: Ctx,
+    in p: Program,
+    in g: G,
+    b: u64,
+    i: u64,
+    inout read: ChunkSeq[u32],
+) -> u64 {
+    let blk = p.block(add(g.b0, b));
+    let view = p.inst(add(blk.i0, i)).dest;
+    read.clear();
+    for other in 0..g.nb {
+        let row = p.block(add(g.b0, other));
+        if other != b {
+            for k in 0..row.ic {
+                push_operands(in p, add(row.i0, k), inout read);
+            }
+        }
+        if row.term == Term::Jump {
+            for k in 0..p.op(add(row.ta, 1)) {
+                read.push(n32(p.op(add(add(row.ta, 2), k))));
+            }
+        } else {
+            let at = u64_at(in g.ta, other);
+            for k in 0..u64_at(in g.tn, other) {
+                read.push(u32_at(in g.tv, add(at, k)));
+            }
+        }
+    }
+    if mentions(in read, view) {
+        return NONE32_64;
+    }
+    let mut end = i;
+    for j in add(i, 1)..blk.ic {
+        let at = add(blk.i0, j);
+        read.clear();
+        push_operands(in p, at, inout read);
+        if !mentions(in read, view) {
+            continue;
+        }
+        let user = p.inst(at);
+        let mut last = j;
+        if user.op == Op::Seq && view_result(inout c.types, in c.world, user.ty) {
+            last = view_end(in e, inout c, in p, in g, b, j, inout read);
+            if last == NONE32_64 {
+                return NONE32_64;
+            }
+        } else if user.op == Op::Seq || user.op == Op::Call || user.op == Op::Indirect {
+            // A scalar or unit result cannot hold the view.
+            if !scalar_result(in e, inout c, user.ty)
+                && default_type(inout c.types, user.ty) != c.types.unit
+            {
+                return NONE32_64;
+            }
+        } else if user.op != Op::Bind || p.op(inc(user.a)) != Pat::Wild {
+            return NONE32_64;
+        }
+        if last > end {
+            end = last;
+        }
+    }
+    end
+}
+
+// Pushes what `Seq` instruction `i` of block `b` borrows and returns the
+// instruction of the block the borrow lasts through: its own for a scalar
+// result, and the view's last reader for a view result.
+pub fn seq_borrows(
+    in e: Env,
+    inout c: Ctx,
+    in p: Program,
+    in g: G,
+    b: u64,
+    i: u64,
+    inout borrows: ChunkSeq[u32],
+) -> u64 {
+    let blk = p.block(add(g.b0, b));
+    let inst = p.inst(add(blk.i0, i));
+    let mut until = i;
+    if !scalar_result(in e, inout c, inst.ty) {
+        if !view_result(inout c.types, in c.world, inst.ty) {
+            return i;
+        }
+        let mut read = take_vector[u32](inout c.types.work.ids);
+        until = view_end(in e, inout c, in p, in g, b, i, inout read);
+        return_vector(inout c.types.work.ids, sink read);
+        if until == NONE32_64 {
+            return i;
+        }
+    }
+    let at = inc(inst.a);
+    for j in 0..arg_count(in p, at) {
+        if p.op(arg_word(at, j, 0)) == 0 && p.op(arg_word(at, j, 2)) == 0 {
+            borrows.push(n32(p.op(arg_word(at, j, 1))));
+        }
+    }
+    until
 }

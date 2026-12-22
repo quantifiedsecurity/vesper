@@ -1,0 +1,148 @@
+// Memories under one byte budget: check 19.
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    call_function,
+    compile_module,
+    delete_memory_budget,
+    exported_extern,
+    function_of,
+    i32_of,
+    instantiate_module,
+    memory_peak,
+    memory_refused,
+    new_budgeted_engine,
+    new_memory_budget,
+    new_store,
+    new_values,
+    release,
+    set_i32,
+    wat_to_wasm,
+};
+
+const STACK_BYTES: u64 = 1048576;
+const UNLIMITED: i64 = -1;
+const PAGE_BYTES: u64 = 65536;
+// Two pages: one memory may grow once, and no other fits beside it.
+const BUDGET_BYTES: u64 = 131072;
+const REFUSED_GROWTH: u32 = 4294967295;
+
+struct Budgeted {
+    budget: u64,
+    engine: u64,
+    store: u64,
+    context: u64,
+    linker: u64,
+}
+
+fn open() -> Option[Budgeted] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let budget = new_memory_budget(BUDGET_BYTES);
+    if budget == 0 {
+        return Option::None;
+    }
+    let engine = new_budgeted_engine(
+        in EngineSettings {
+            consume_fuel: false,
+            epoch_interruption: false,
+            max_wasm_stack_bytes: STACK_BYTES,
+        },
+        budget,
+    );
+    if engine == 0 {
+        return Option::None;
+    }
+    let store = new_store(
+        engine,
+        in StoreLimits {
+            memory_bytes: UNLIMITED,
+            table_elements: UNLIMITED,
+            instances: UNLIMITED,
+            tables: UNLIMITED,
+            memories: UNLIMITED,
+        },
+    );
+    if store == 0 {
+        return Option::None;
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    let linker = Wasmtime::wasmtime_linker_new(engine);
+    Option::Some(
+        Budgeted { budget: budget, engine: engine, store: store, context: context, linker: linker },
+    )
+}
+
+fn close(sink world: Budgeted) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Budgeted { budget, engine, store, context: _, linker } = world;
+    Wasmtime::wasmtime_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    Wasmtime::wasm_engine_delete(engine);
+    delete_memory_budget(budget);
+}
+
+// An instance of the module `wat` describes, 0 when it cannot be made.
+fn instance_of(in world: Budgeted, in wat: Slice[u8]) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let wasm = match wat_to_wasm(in wat) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return 0,
+    };
+    let module = match compile_module(world.engine, in wasm.as_slice()) {
+        Result::Ok(compiled) => compiled,
+        Result::Err(_) => return 0,
+    };
+    let made = instantiate_module(world.linker, world.context, module);
+    Wasmtime::wasmtime_module_delete(module);
+    match made {
+        Result::Ok(instance) => instance,
+        Result::Err(_) => 0,
+    }
+}
+
+// What growing the memory by one page answers.
+fn grow(context: u64, function: u64) -> u32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let args = new_values(1);
+    let results = new_values(1);
+    set_i32(args, 1);
+    let failed = call_function(context, function, args, 1, results, 1).is_some();
+    let answer = if failed { 0 } else { i32_of(results) };
+    release(args);
+    release(results);
+    answer
+}
+
+pub fn budgeted(in grower: Slice[u8], in large: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let world = match open() {
+        Option::Some(opened) => opened,
+        Option::None => return 19,
+    };
+    let instance = instance_of(in world, in grower);
+    if instance == 0 || memory_peak(world.budget) != PAGE_BYTES {
+        return 19;
+    }
+    let item = match exported_extern(world.context, instance, "grow") {
+        Option::Some(found) => found,
+        Option::None => return 19,
+    };
+    // One page more fits, and answers the size before; the next does not.
+    if grow(world.context, function_of(item)) != 1
+        || grow(world.context, function_of(item)) != REFUSED_GROWTH
+    {
+        return 19;
+    }
+    release(item);
+    release(instance);
+    if memory_peak(world.budget) != BUDGET_BYTES {
+        return 19;
+    }
+    let wanted = BUDGET_BYTES +% PAGE_BYTES;
+    if memory_refused(world.budget) != Option::Some(wanted) {
+        return 19;
+    }
+    // Another memory does not fit beside the first.
+    if instance_of(in world, in large) != 0 {
+        return 19;
+    }
+    close(sink world);
+    0
+}

@@ -1,0 +1,265 @@
+// Linux x86-64 system calls. A call answers its result, or `0 -% errno`, which
+// `failed` tells apart.
+use self::state::{WORD};
+use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_bytes, write_word};
+
+// System call numbers.
+const SYS_PREAD: u64 = 17;
+const SYS_PWRITE: u64 = 18;
+const SYS_CLOSE: u64 = 3;
+const SYS_FSTAT: u64 = 5;
+const SYS_WRITE: u64 = 1;
+const SYS_LSEEK: u64 = 8;
+const SYS_DUP: u64 = 32;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_OPENAT2: u64 = 437;
+// `openat2`'s directory for a path relative to the working directory, -100.
+const AT_WORKING_DIRECTORY: u64 = 18446744073709551516;
+
+// `open` flags.
+pub const O_RDONLY: u64 = 0;
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 64;
+pub const O_EXCL: u64 = 128;
+// Opening a FIFO or a device must not wait for its other end.
+pub const O_NONBLOCK: u64 = 2048;
+pub const O_TRUNC: u64 = 512;
+pub const O_DIRECTORY: u64 = 65536;
+pub const O_NOFOLLOW: u64 = 131072;
+pub const O_CLOEXEC: u64 = 524288;
+pub const O_PATH: u64 = 2097152;
+// The permissions of a file a guest creates, before the umask: 0o666.
+const CREATE_MODE: u64 = 438;
+
+// `openat2` resolve flags: no path component may leave the directory, and no
+// magic link under `/proc` is followed.
+const RESOLVE_NO_MAGICLINKS: u64 = 2;
+const RESOLVE_BENEATH: u64 = 8;
+// `struct open_how` is three words.
+const OPEN_HOW_WORDS: u64 = 3;
+const RESOLVE_AT: u64 = 16;
+// A concurrent rename can make `openat2` ask to be called again.
+const OPEN_ATTEMPTS: u32 = 4;
+const SEEK_END: u64 = 2;
+
+// Errno values are below this, so a result within it of the top is a failure.
+const MOST_ERRNO: u64 = 4095;
+// -1, which a failed C call answers.
+const C_FAILURE: u64 = 18446744073709551615;
+const ERRNO_MASK: u64 = 4294967295;
+const AGAIN: u64 = 11;
+pub const INVALID_ARGUMENT: u64 = 22;
+pub const NO_MEMORY: u64 = 12;
+
+// `struct stat` of x86-64.
+pub const STAT_BYTES: u64 = 144;
+const STAT_DEVICE: u64 = 0;
+const STAT_INODE: u64 = 8;
+const STAT_LINKS: u64 = 16;
+const STAT_MODE: u64 = 24;
+const STAT_SIZE: u64 = 48;
+const MODE_TYPE_MASK: u64 = 61440;
+pub const MODE_SOCKET: u64 = 49152;
+pub const MODE_SYMLINK: u64 = 40960;
+pub const MODE_REGULAR: u64 = 32768;
+pub const MODE_BLOCK: u64 = 24576;
+pub const MODE_DIRECTORY: u64 = 16384;
+pub const MODE_CHARACTER: u64 = 8192;
+pub const MODE_FIFO: u64 = 4096;
+
+pub copy struct Stat {
+    device: u64,
+    inode: u64,
+    links: u64,
+    // One of the `MODE_` types.
+    kind: u64,
+    size: u64,
+}
+
+pub fn failed(result: u64) -> bool {
+    result > C_FAILURE -% MOST_ERRNO
+}
+
+pub fn errno_of(result: u64) -> u64 {
+    0 -% result
+}
+
+fn system(number: u64, first: u64, second: u64, third: u64, fourth: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let result = WasiSystem::syscall(number, first, second, third, fourth);
+    if result != C_FAILURE {
+        return result;
+    }
+    0 -% (word_at(WasiSystem::errno_location()) & ERRNO_MASK)
+}
+
+// A NUL-terminated copy of the `length` bytes at `data`, 0 when they hold a NUL
+// or C has no memory. Released by the caller.
+pub fn c_string(data: u64, length: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    if holds_nul(data, length) {
+        return 0;
+    }
+    let copy = allocate(length +% 1, 1);
+    if copy != 0 && length != 0 {
+        WasiSystem::memcpy(copy, data, length);
+    }
+    copy
+}
+
+fn holds_nul(data: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    for i in 0..length {
+        if byte_at(data +% i) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Opens the NUL-terminated `path` beneath the directory `directory`. The kernel
+// refuses a path that leaves it, by `..`, an absolute path or a symbolic link,
+// with `EXDEV`.
+pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let how = allocate(OPEN_HOW_WORDS, WORD);
+    if how == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    // `openat2` accepts no `O_NONBLOCK` with `O_PATH`, which never waits.
+    let waits = if (flags & O_PATH) != 0 { 0 } else { O_NONBLOCK };
+    write_word(how, flags | O_CLOEXEC | waits);
+    write_word(
+        how +% WORD,
+        if (flags & O_CREAT) != 0 {
+            CREATE_MODE
+        } else {
+            0
+        },
+    );
+    write_word(how +% RESOLVE_AT, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
+    let mut result = 0 -% AGAIN;
+    let mut attempts = 0;
+    while attempts < OPEN_ATTEMPTS && result == 0 -% AGAIN {
+        result = system(SYS_OPENAT2, directory, path, how, OPEN_HOW_WORDS *% WORD);
+        attempts = attempts +% 1;
+    }
+    release(how);
+    result
+}
+
+// Opens a path the host chose, following its links. `0 -% errno` when it
+// cannot.
+pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let copy = allocate(path.len() +% 1, 1);
+    if copy == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_bytes(copy, in path);
+    let how = allocate(OPEN_HOW_WORDS, WORD);
+    if how == 0 {
+        release(copy);
+        return 0 -% NO_MEMORY;
+    }
+    write_word(how, flags | O_CLOEXEC);
+    let result = system(SYS_OPENAT2, AT_WORKING_DIRECTORY, copy, how, OPEN_HOW_WORDS *% WORD);
+    release(how);
+    release(copy);
+    result
+}
+
+pub fn close_file(file: u64) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let _ = system(SYS_CLOSE, file, 0, 0, 0);
+}
+
+pub fn duplicate(file: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_DUP, file, 0, 0, 0)
+}
+
+fn two_bytes(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    word_at(address) & ERRNO_MASK
+}
+
+// The metadata of an open file, `O_PATH` ones too. `None` when it cannot be
+// read.
+pub fn stat_of(file: u64) -> Option[Stat] eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(STAT_BYTES, 1);
+    if buffer == 0 {
+        return Option::None;
+    }
+    let result = system(SYS_FSTAT, file, buffer, 0, 0);
+    let found = Stat {
+        device: word_at(buffer +% STAT_DEVICE),
+        inode: word_at(buffer +% STAT_INODE),
+        links: word_at(buffer +% STAT_LINKS),
+        kind: two_bytes(buffer +% STAT_MODE) & MODE_TYPE_MASK,
+        size: word_at(buffer +% STAT_SIZE),
+    };
+    release(buffer);
+    if failed(result) {
+        Option::None
+    } else {
+        Option::Some(found)
+    }
+}
+
+pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_PREAD, file, buffer, length, offset)
+}
+
+pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_PWRITE, file, buffer, length, offset)
+}
+
+// Writes at the end of the file. A run is one thread, so nothing moves the end
+// between the two calls.
+pub fn write_at_end(file: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    let end = system(SYS_LSEEK, file, 0, SEEK_END, 0);
+    if failed(end) {
+        return end;
+    }
+    system(SYS_WRITE, file, buffer, length, 0)
+}
+
+// Fills `buffer` with the next `linux_dirent64` records of a directory and
+// answers their bytes, 0 at the end.
+pub fn directory_records(file: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    system(SYS_GETDENTS64, file, buffer, length, 0)
+}
+
+// The `error-code` of `wasi:filesystem` for a Linux errno. `EXDEV` (18) is a
+// path that left its directory.
+pub fn error_code(errno: u64) -> Str {
+    match errno {
+        1 => "not-permitted",
+        2 => "no-entry",
+        4 => "interrupted",
+        5 => "io",
+        9 => "bad-descriptor",
+        12 => "insufficient-memory",
+        13 => "access",
+        16 => "busy",
+        17 => "exist",
+        18 => "not-permitted",
+        20 => "not-directory",
+        21 => "is-directory",
+        22 => "invalid",
+        27 => "file-too-large",
+        28 => "insufficient-space",
+        29 => "invalid-seek",
+        31 => "too-many-links",
+        32 => "pipe",
+        36 => "name-too-long",
+        39 => "not-empty",
+        40 => "loop",
+        75 => "overflow",
+        84 => "illegal-byte-sequence",
+        95 => "unsupported",
+        114 => "already",
+        115 => "in-progress",
+        _ => "io",
+    }
+}

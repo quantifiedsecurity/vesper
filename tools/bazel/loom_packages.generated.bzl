@@ -384,6 +384,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-warp-xdp",
     "packages/vesper-warp-xdp-codec",
     "packages/vesper-warp-xdp-redirect",
+    "packages/vesper-wasi-host",
     "packages/vesper-wasm-backend",
     "packages/vesper-wasm-input",
     "packages/vesper-wasmtime",

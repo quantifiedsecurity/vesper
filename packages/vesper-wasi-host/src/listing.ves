@@ -1,0 +1,440 @@
+// `read-directory`: a directory is read whole and its names are sorted as
+// bytes before the guest sees the first. A name that is not UTF-8 is reported
+// as an error after the others.
+use @vesper/wasmtime::{
+    ValueKind,
+    allocate,
+    boxed,
+    byte_at,
+    field_value,
+    host_error,
+    new_record,
+    new_values,
+    release,
+    set_bytes,
+    set_field_name,
+    set_option,
+    set_result,
+    bytes_at,
+    word_at,
+    write_byte,
+    write_word,
+};
+use self::answers::{DESCRIPTOR, DIRECTORY_STREAM, answer_error, give_ok, rep_of};
+use self::files::{descriptor, not_a_descriptor, type_name};
+use self::os::{
+    MODE_BLOCK,
+    MODE_CHARACTER,
+    MODE_DIRECTORY,
+    MODE_FIFO,
+    MODE_REGULAR,
+    MODE_SOCKET,
+    MODE_SYMLINK,
+    O_DIRECTORY,
+    O_NOFOLLOW,
+    O_PATH,
+    close_file,
+    directory_records,
+    errno_of,
+    error_code,
+    failed,
+    open_beneath,
+    stat_of,
+};
+use self::reps::{LISTING_REPS, slot_of};
+use self::state::{
+    WORD,
+    DESCRIPTOR_FILE,
+    DESCRIPTOR_KIND,
+    ENTRY_BYTES,
+    ENTRY_KIND,
+    ENTRY_LENGTH,
+    ENTRY_NAME,
+    KIND_DIRECTORY,
+    LISTINGS,
+    LISTING_BYTES,
+    LISTING_COUNT,
+    LISTING_ENTRIES,
+    LISTING_INVALID,
+    LISTING_NEXT,
+    LISTING_SLOTS,
+    LISTING_USED,
+};
+
+// `linux_dirent64`: the record's length, its type and its name.
+const RECORD_LENGTH_AT: u64 = 16;
+const RECORD_KIND_AT: u64 = 18;
+const RECORD_NAME_AT: u64 = 19;
+const RECORDS_BYTES: u64 = 4096;
+const BYTE_VALUES: u64 = 256;
+// The largest C `int`; a word above it holds a negative one.
+const INT_MAX: u64 = 2147483647;
+// `.` and the NUL that ends it.
+const DOT_PATH_BYTES: u64 = 2;
+const DT_FIFO: u64 = 1;
+const DT_CHARACTER: u64 = 2;
+const DT_DIRECTORY: u64 = 4;
+const DT_BLOCK: u64 = 6;
+const DT_REGULAR: u64 = 8;
+const DT_LINK: u64 = 10;
+const DT_SOCKET: u64 = 12;
+const DOT: u8 = 46;
+const FIRST_ENTRIES: u64 = 16;
+const MOST_ENTRIES: u64 = 65536;
+
+// UTF-8 lead bytes: the first byte of each sequence length, and the range a
+// continuation byte takes.
+const ASCII_END: u64 = 128;
+const TWO_BYTES: u64 = 194;
+const THREE_BYTES: u64 = 224;
+const FOUR_BYTES: u64 = 240;
+const LEAD_END: u64 = 245;
+const CONTINUATION: u64 = 128;
+const CONTINUATION_END: u64 = 192;
+// The second byte is narrower after these leads: no overlong forms, no
+// surrogates and nothing past U+10FFFF.
+const SURROGATE_LEAD: u64 = 237;
+const AFTER_SURROGATE_LEAD_END: u64 = 160;
+const AFTER_THREE_FIRST: u64 = 160;
+const AFTER_FOUR_FIRST: u64 = 144;
+const LAST_FOUR_LEAD: u64 = 244;
+const AFTER_LAST_FOUR_END: u64 = 144;
+
+fn at(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    widen_u64(byte_at(address))
+}
+
+fn valid_utf8(address: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    let mut i: u64 = 0;
+    while i < length {
+        let lead = at(address +% i);
+        let mut more: u64 = 0;
+        let mut low = CONTINUATION;
+        let mut high = CONTINUATION_END;
+        if lead < ASCII_END {
+            more = 0;
+        } else if lead < TWO_BYTES || lead >= LEAD_END {
+            return false;
+        } else if lead < THREE_BYTES {
+            more = 1;
+        } else if lead < FOUR_BYTES {
+            more = 2;
+            if lead == THREE_BYTES {
+                low = AFTER_THREE_FIRST;
+            }
+            if lead == SURROGATE_LEAD {
+                high = AFTER_SURROGATE_LEAD_END;
+            }
+        } else {
+            more = 3;
+            if lead == FOUR_BYTES {
+                low = AFTER_FOUR_FIRST;
+            }
+            if lead == LAST_FOUR_LEAD {
+                high = AFTER_LAST_FOUR_END;
+            }
+        }
+        if more >= length -% i {
+            return false;
+        }
+        for k in 0..more {
+            let byte = at(address +% i +% 1 +% k);
+            let floor = if k == 0 { low } else { CONTINUATION };
+            let end = if k == 0 { high } else { CONTINUATION_END };
+            if byte < floor || byte >= end {
+                return false;
+            }
+        }
+        i = i +% more +% 1;
+    }
+    true
+}
+
+fn mode_of(kind: u64) -> u64 {
+    if kind == DT_DIRECTORY {
+        MODE_DIRECTORY
+    } else if kind == DT_REGULAR {
+        MODE_REGULAR
+    } else if kind == DT_LINK {
+        MODE_SYMLINK
+    } else if kind == DT_CHARACTER {
+        MODE_CHARACTER
+    } else if kind == DT_BLOCK {
+        MODE_BLOCK
+    } else if kind == DT_FIFO {
+        MODE_FIFO
+    } else if kind == DT_SOCKET {
+        MODE_SOCKET
+    } else {
+        0
+    }
+}
+
+// The `MODE_` type of an entry whose file system does not say it in its record.
+fn kind_of_name(directory: u64, name: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let file = open_beneath(directory, name, O_PATH | O_NOFOLLOW);
+    if failed(file) {
+        return 0;
+    }
+    let kind = match stat_of(file) {
+        Option::Some(found) => found.kind,
+        Option::None => 0,
+    };
+    close_file(file);
+    kind
+}
+
+// Whether the name of an entry is `.` or `..`.
+fn is_dot_name(name: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    if length == 1 {
+        return byte_at(name) == DOT;
+    }
+    length == 2 && byte_at(name) == DOT && byte_at(name +% 1) == DOT
+}
+
+// Whether the entry at `first` sorts before the one at `second`.
+fn before(first: u64, second: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let first_length = word_at(first +% ENTRY_LENGTH);
+    let second_length = word_at(second +% ENTRY_LENGTH);
+    let shared = if first_length < second_length {
+        first_length
+    } else {
+        second_length
+    };
+    let order = WasiSystem::memcmp(
+        word_at(first +% ENTRY_NAME),
+        word_at(second +% ENTRY_NAME),
+        shared,
+    );
+    if order == 0 {
+        return first_length < second_length;
+    }
+    // `memcmp` answers a negative `int` when the first is less.
+    order > INT_MAX
+}
+
+fn swap_entries(first: u64, second: u64) eff [Ffi[WasmtimeMemory]] {
+    let mut offset: u64 = 0;
+    while offset < ENTRY_BYTES {
+        let kept = word_at(first +% offset);
+        write_word(first +% offset, word_at(second +% offset));
+        write_word(second +% offset, kept);
+        offset = offset +% WORD;
+    }
+}
+
+// Restores the heap below `root` among the first `count` entries.
+fn sift(entries: u64, root: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let mut parent = root;
+    while parent *% 2 +% 1 < count {
+        let mut child = parent *% 2 +% 1;
+        if child +% 1 < count
+            && before(entries +% child *% ENTRY_BYTES, entries +% (child +% 1) *% ENTRY_BYTES)
+        {
+            child = child +% 1;
+        }
+        let above = entries +% parent *% ENTRY_BYTES;
+        let below = entries +% child *% ENTRY_BYTES;
+        if !before(above, below) {
+            return;
+        }
+        swap_entries(above, below);
+        parent = child;
+    }
+}
+
+fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    if count < 2 {
+        return;
+    }
+    let mut root = wrapping_shr_u64(count, 1);
+    while root > 0 {
+        root = root -% 1;
+        sift(entries, root, count);
+    }
+    let mut last = count -% 1;
+    while last > 0 {
+        swap_entries(entries, entries +% last *% ENTRY_BYTES);
+        sift(entries, 0, last);
+        last = last -% 1;
+    }
+}
+
+// Reads the directory `file` into the listing at `listing`. False when it
+// cannot be held.
+fn collect(file: u64, listing: u64, records: u64) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let mut capacity = FIRST_ENTRIES;
+    let mut entries = allocate(capacity, ENTRY_BYTES);
+    write_word(listing +% LISTING_ENTRIES, entries);
+    let mut count: u64 = 0;
+    let mut filled = directory_records(file, records, RECORDS_BYTES);
+    while entries != 0 && !failed(filled) && filled != 0 {
+        let mut offset: u64 = 0;
+        while offset < filled {
+            let record = records +% offset;
+            let high = at(record +% RECORD_LENGTH_AT +% 1);
+            let length = at(record +% RECORD_LENGTH_AT) +% high *% BYTE_VALUES;
+            let name = record +% RECORD_NAME_AT;
+            let name_length = WasiSystem::strlen(name);
+            offset = offset +% length;
+            if !is_dot_name(name, name_length) {
+                if !valid_utf8(name, name_length) {
+                    write_word(listing +% LISTING_INVALID, 1);
+                } else {
+                    if count == capacity {
+                        if capacity >= MOST_ENTRIES {
+                            return false;
+                        }
+                        let wider = allocate(capacity *% 2, ENTRY_BYTES);
+                        if wider == 0 {
+                            return false;
+                        }
+                        WasiSystem::memcpy(wider, entries, count *% ENTRY_BYTES);
+                        release(entries);
+                        entries = wider;
+                        capacity = capacity *% 2;
+                        write_word(listing +% LISTING_ENTRIES, entries);
+                    }
+                    let copy = allocate(name_length +% 1, 1);
+                    if copy == 0 {
+                        return false;
+                    }
+                    WasiSystem::memcpy(copy, name, name_length);
+                    let mut kind = mode_of(at(record +% RECORD_KIND_AT));
+                    if kind == 0 {
+                        kind = kind_of_name(file, copy);
+                    }
+                    let entry = entries +% count *% ENTRY_BYTES;
+                    write_word(entry +% ENTRY_NAME, copy);
+                    write_word(entry +% ENTRY_LENGTH, name_length);
+                    write_word(entry +% ENTRY_KIND, kind);
+                    count = count +% 1;
+                    write_word(listing +% LISTING_COUNT, count);
+                }
+            }
+        }
+        filled = directory_records(file, records, RECORDS_BYTES);
+    }
+    if entries == 0 || failed(filled) {
+        return false;
+    }
+    sort_entries(entries, count);
+    true
+}
+
+fn free_listing(data: u64) -> Option[u64] eff [Ffi[WasmtimeMemory]] {
+    for slot in 0..LISTING_SLOTS {
+        if word_at(word_at(data +% LISTINGS) +% slot *% LISTING_BYTES) == 0 {
+            return Option::Some(slot);
+        }
+    }
+    Option::None
+}
+
+pub fn read_directory(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let entry = descriptor(data, context, args);
+    if entry == 0 {
+        return not_a_descriptor();
+    }
+    if word_at(entry +% DESCRIPTOR_KIND) != KIND_DIRECTORY {
+        answer_error(results, "not-directory");
+        return 0;
+    }
+    let slot = match free_listing(data) {
+        Option::Some(found) => found,
+        Option::None => {
+            return host_error("too many directories are being listed");
+        },
+    };
+    // A descriptor of its own, so that reading starts from the top.
+    let here = allocate(DOT_PATH_BYTES, 1);
+    let records = allocate(RECORDS_BYTES, 1);
+    if here == 0 || records == 0 {
+        release(here);
+        release(records);
+        return host_error("no memory to list a directory");
+    }
+    write_byte(here, DOT);
+    let file = open_beneath(word_at(entry +% DESCRIPTOR_FILE), here, O_DIRECTORY);
+    release(here);
+    if failed(file) {
+        release(records);
+        answer_error(results, error_code(errno_of(file)));
+        return 0;
+    }
+    let listing = word_at(data +% LISTINGS) +% slot *% LISTING_BYTES;
+    write_word(listing +% LISTING_USED, 1);
+    write_word(listing +% LISTING_COUNT, 0);
+    write_word(listing +% LISTING_NEXT, 0);
+    write_word(listing +% LISTING_INVALID, 0);
+    let held = collect(file, listing, records);
+    close_file(file);
+    release(records);
+    if !held {
+        return host_error("a directory is too large to list");
+    }
+    give_ok(context, results, DIRECTORY_STREAM, LISTING_REPS +% wrapping_u32(slot))
+}
+
+// `ok(some(entry))`, then `ok(none)` for ever.
+pub fn read_directory_entry(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let rep = match rep_of(context, args, DIRECTORY_STREAM) {
+        Option::Some(found) => found,
+        Option::None => {
+            return host_error("not a directory stream of this host");
+        },
+    };
+    let slot = match slot_of(rep, LISTING_REPS) {
+        Option::Some(found) => found,
+        Option::None => {
+            return host_error("not a directory stream of this host");
+        },
+    };
+    let listing = word_at(data +% LISTINGS) +% slot *% LISTING_BYTES;
+    let next = word_at(listing +% LISTING_NEXT);
+    if next >= word_at(listing +% LISTING_COUNT) {
+        if word_at(listing +% LISTING_INVALID) != 0 {
+            write_word(listing +% LISTING_INVALID, 0);
+            answer_error(results, "illegal-byte-sequence");
+            return 0;
+        }
+        let none = new_values(1);
+        set_option(none, 0);
+        set_result(results, true, boxed(none));
+        release(none);
+        return 0;
+    }
+    write_word(listing +% LISTING_NEXT, next +% 1);
+    let entry = word_at(listing +% LISTING_ENTRIES) +% next *% ENTRY_BYTES;
+    let record = new_values(1);
+    new_record(record, 2);
+    set_field_name(record, 0, in "type".as_bytes());
+    set_field_name(record, 1, in "name".as_bytes());
+    let kind = type_name(word_at(entry +% ENTRY_KIND));
+    set_bytes(field_value(record, 0), in ValueKind::Enum, in kind.as_bytes());
+    let name = bytes_at(word_at(entry +% ENTRY_NAME), word_at(entry +% ENTRY_LENGTH));
+    set_bytes(field_value(record, 1), in ValueKind::Text, in name);
+    let some = new_values(1);
+    set_option(some, boxed(record));
+    set_result(results, true, boxed(some));
+    release(some);
+    release(record);
+    0
+}

@@ -1,0 +1,160 @@
+//! A fiber over a context of fiber ABI v2: its entry parks `PARKS` times, and
+//! `main` resumes it with a value each time until it returns. The replay
+//! compares what it saw with data/park.golden, one `name value` line each.
+
+use @vesper-std/fmt::write_u64;
+use @vesper/fiber-abi::{fiber_main, first_frame, park, swap_stacks};
+
+const PAGE_BYTES: u64 = 4096;
+const STACK_BYTES: u64 = 65536;
+const PROT_READ_WRITE: i32 = 3;
+const NO_FD: i32 = -1;
+/// What `mmap` returns when it fails: -1 as an address.
+const MAP_FAILED: u64 = 18446744073709551615;
+const U64_MAX: u64 = 18446744073709551615;
+
+// The fields of a context that the replay touches, by their offsets.
+const MAGIC_VERSION: u64 = 0;
+const STATE: u64 = 8;
+const GENERATION: u64 = 16;
+const SAVED_SP: u64 = 32;
+const SCHEDULER_SP: u64 = 40;
+const PARK_ARG0: u64 = 88;
+const RESUME: u64 = 104;
+const RESUME_VALUE: u64 = 112;
+const ENTRY: u64 = 136;
+const ENTRY_ARG: u64 = 144;
+const EXIT_STATUS: u64 = 152;
+
+// `VFIB` and, above it, ABI version 2.
+const CONTEXT_MAGIC_VERSION: u64 = 9702032982;
+const RUNNING: u64 = 1;
+const PARKED: u64 = 2;
+const EXITED: u64 = 3;
+
+/// The times the entry parks.
+const PARKS: u64 = 3;
+/// What the resume of park `i` carries, per `i`.
+const RESUME_STEP: u64 = 100;
+/// The entry argument, which the entry adds to the sum it returns.
+const ENTRY_VALUE: u64 = 1;
+
+// What the replay exits with.
+const EXIT_MISMATCH: u64 = 1;
+const EXIT_NO_MEMORY: u64 = 2;
+
+fn read_word(address: u64) -> u64 eff [Ffi[FiberHost]] {
+    let mut word = 0u64;
+    let _ = FiberHost::load(inout word, address, FiberHost::WORD_BYTES);
+    word
+}
+
+fn write_word(address: u64, word: u64) eff [Ffi[FiberHost]] {
+    let _ = FiberHost::store(address, in word, FiberHost::WORD_BYTES);
+}
+
+/// The 32-bit state of the context at `ctx`, whose word holds the flags above
+/// it.
+fn state (ctx: u64) -> u64 eff [Ffi[FiberHost]] {
+    read_word(ctx +% STATE) & 4294967295
+}
+
+/// New zeroed pages, or 0.
+fn map(bytes: u64) -> u64 eff [Ffi[FiberHost]] {
+    let address = FiberHost::mmap(
+        0,
+        bytes,
+        PROT_READ_WRITE,
+        FiberHost::MAP_PRIVATE_ANONYMOUS,
+        NO_FD,
+        0,
+    );
+    if address == MAP_FAILED {
+        return 0;
+    }
+    address
+}
+
+/// The fiber's entry: park `PARKS` times, asking with the number of the park,
+/// and return the entry argument plus what the resumes carried, or 0 when a
+/// park did not return the resume signal's address.
+fn entry(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberHost], Ffi[Switch]] {
+    let mut sum = arg;
+    for i in 1..PARKS +% 1 {
+        write_word(ctx +% PARK_ARG0, i);
+        let signal = park(ctx);
+        if signal != ctx +% RESUME {
+            return 0;
+        }
+        sum = sum +% read_word(ctx +% RESUME_VALUE);
+    }
+    sum
+}
+
+fn line(inout report: ChunkSeq[u8], in name: Str, value: u64) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    write_u64(inout report, value);
+    report.push(b'\n');
+}
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+pub fn main() -> u64 eff [Ffi[FiberHost], Ffi[Switch]] {
+    let ctx = map(PAGE_BYTES);
+    let stack = map(STACK_BYTES);
+    if ctx == 0 || stack == 0 {
+        return EXIT_NO_MEMORY;
+    }
+    let mut report = ChunkSeq::new[u8]();
+    // Park refuses, on this stack, what is not a running context.
+    line(inout report, in "refused-null", flag(park(0) == 0));
+    write_word(ctx +% MAGIC_VERSION, CONTEXT_MAGIC_VERSION +% 1);
+    write_word(ctx +% STATE, RUNNING);
+    line(inout report, in "refused-magic", flag(park(ctx) == 0 && state (ctx) == RUNNING));
+    write_word(ctx +% MAGIC_VERSION, CONTEXT_MAGIC_VERSION);
+    write_word(ctx +% STATE, PARKED);
+    line(inout report, in "refused-not-running", flag(park(ctx) == 0 && state (ctx) == PARKED));
+    write_word(ctx +% STATE, RUNNING);
+    write_word(ctx +% GENERATION, U64_MAX);
+    line(
+        inout report,
+        in "refused-last-generation",
+        flag(park(ctx) == 0 && state (ctx) == RUNNING && read_word(ctx +% GENERATION) == U64_MAX),
+    );
+    write_word(ctx +% GENERATION, 0);
+    write_word(ctx +% ENTRY, FiberHost::address_of(entry));
+    write_word(ctx +% ENTRY_ARG, ENTRY_VALUE);
+    write_word(ctx +% SAVED_SP, first_frame(stack +% STACK_BYTES, ctx, fiber_main()));
+    let mut parks = 0u64;
+    let mut signals = 0u64;
+    let mut resumed = 0u64;
+    loop {
+        write_word(ctx +% STATE, RUNNING);
+        let _ = swap_stacks(ctx +% SCHEDULER_SP, read_word(ctx +% SAVED_SP), ctx +% RESUME);
+        if state (ctx) != PARKED {
+            break;
+        }
+        parks = parks +% 1;
+        signals = signals +% flag(read_word(ctx +% PARK_ARG0) == parks);
+        let value = parks *% RESUME_STEP;
+        write_word(ctx +% RESUME_VALUE, value);
+        resumed = resumed +% value;
+        // Resuming takes the next generation, as parking did.
+        write_word(ctx +% GENERATION, read_word(ctx +% GENERATION) +% 1);
+    }
+    line(inout report, in "parks", parks);
+    line(inout report, in "signals", signals);
+    line(inout report, in "resumed", resumed);
+    line(inout report, in "status", read_word(ctx +% EXIT_STATUS));
+    line(inout report, in "state-exited", flag(state (ctx) == EXITED));
+    line(inout report, in "generation", read_word(ctx +% GENERATION));
+    let expected = include_str("data/park.golden");
+    if report.as_slice().eq(in expected.as_bytes()) {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

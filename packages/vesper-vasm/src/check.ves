@@ -1,0 +1,1548 @@
+// The register checks of `.vasm` routines (manuscript §16.7): every statement
+// names what its instruction writes, every exit of a routine finds its
+// registers as its ledger says, and every call finds the stack aligned.
+//
+// The checks read the assembly text each routine is lowered to. They follow
+// what each register and each stored slot holds along the routine's control
+// flow, and assume that stores through one base address do not touch what was
+// stored through another.
+
+use @vesper/asm::{
+    ARCH_AARCH64,
+    ARCH_X86_64,
+    CLASS_GPR,
+    CLASS_SP,
+    FLAG_GS,
+    FLAG_PRE_INDEX,
+    FLAG_RIP,
+    NO_REG,
+    OPERAND_IMM,
+    OPERAND_MEM,
+    OPERAND_REG,
+    OPERAND_SYM,
+    Operand,
+    no_operand,
+    operands,
+    register_info,
+    word_end,
+};
+
+// A location is a general register by its number (AArch64 `sp` is 31), a
+// vector register after those, or one of the named states below.
+const GENERAL: u64 = 32;
+const VECTORS: u64 = 32;
+const LOCATION_FLAGS: u64 = 64;
+const LOCATION_MXCSR: u64 = 65;
+const LOCATION_FCW: u64 = 66;
+const LOCATION_FPCR: u64 = 67;
+const LOCATION_FPSR: u64 = 68;
+const LOCATION_PKRU: u64 = 69;
+const LOCATION_DIT: u64 = 70;
+const LOCATIONS: u64 = 71;
+// Not a register: whether the stack's alignment on entry is known.
+const LOCATION_ALIGNED: u64 = 71;
+const REGISTER_CELLS: u64 = 72;
+// Stored slots a routine's state keeps at once.
+const SLOTS: u64 = 64;
+const STRIDE: u64 = REGISTER_CELLS + SLOTS;
+const NAMED_STATES: Str = "flags mxcsr fcw fpcr fpsr pkru dit";
+
+const X86_RAX: u64 = 0;
+const X86_RSP: u64 = 4;
+const A64_SP: u64 = 31;
+const A64_LR: u64 = 30;
+const A64_X0: u64 = 0;
+// The registers a linker's veneer may change between a call and its callee.
+const A64_VENEER: Str = "x16 x17 lr";
+// `register_info` identifiers are this far apart by class.
+const CLASS_STRIDE: u64 = 256;
+
+pub const FRAME_ORDINARY: u64 = 0;
+pub const FRAME_SWITCH: u64 = 1;
+pub const FRAME_STUB: u64 = 2;
+
+// The target numbers, as `lib.ves` names them.
+const TARGET_SYSV: u64 = 0;
+const TARGET_WIN64: u64 = 1;
+const TARGET_AAPCS64: u64 = 2;
+
+const SYSV_CALLEE: Str = "rbx rbp r12..r15";
+const WIN64_CALLEE: Str = "rbx rbp rsi rdi r12..r15 xmm6..xmm15";
+const AAPCS64_CALLEE: Str = "x19..x29 d8..d15";
+const SYSV_CALLER: Str = "rax rcx rdx rsi rdi r8..r11 xmm0..xmm15 flags";
+const WIN64_CALLER: Str = "rax rcx rdx r8..r11 xmm0..xmm5 flags";
+const AAPCS64_CALLER: Str = "x0..x18 x30 d0..d7 d16..d31 flags";
+// The list word that stands for every register the ABI lets a callee write.
+const CALLER_SAVED_WORD: Str = "caller_saved";
+
+const BITS_1: u64 = 1;
+const BITS_16: u64 = 16;
+const BITS_32: u64 = 32;
+const BITS_64: u64 = 64;
+const BITS_128: u64 = 128;
+const BYTE_BITS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+// What `call` pushes, so that far off 16-byte alignment `rsp` is on entry.
+const X86_RETURN_ADDRESS: u64 = 8;
+const STACK_ALIGN: u64 = 16;
+// The bytes above the stack pointer a Win64 callee may write.
+const WIN64_SHADOW: u64 = 32;
+const SIGN_BIT: u64 = 9223372036854775808;
+
+const ASCII_SPACE: u8 = 32;
+const ASCII_DOT: u8 = 46;
+const ASCII_COLON: u8 = 58;
+const ASCII_ZERO: u8 = 48;
+const ASCII_LOWER_B: u8 = 98;
+const ASCII_LOWER_J: u8 = 106;
+const DECIMAL: u64 = 10;
+const RANGE_DOTS: u64 = 2;
+const NOT_FOUND: u64 = 18446744073709551615;
+
+// What a cell holds: nothing known, the value a register had on entry (plus
+// `at`), or `width` bits read from `slot` bytes past the address register
+// `reg` had on entry (plus `at`).
+const DIRTY: u64 = 0;
+const ENTRY: u64 = 1;
+const LOADED: u64 = 2;
+
+// A register's value, or a stored slot: `bytes` at `address` past the entry
+// value of the register `root` (`bytes` 0 for no slot), which the store
+// spelled `offset` bytes past its base register.
+copy struct Cell {
+    kind: u64,
+    reg: u64,
+    at: u64,
+    slot: u64,
+    width: u64,
+    root: u64,
+    address: u64,
+    offset: u64,
+    bytes: u64,
+}
+
+// A set of locations: general registers and named states in `low`, vector
+// registers in `vector`.
+pub copy struct Set {
+    pub low: u64,
+    pub vector: u64,
+}
+
+pub const LINE_INSTRUCTION: u64 = 0;
+pub const LINE_LABEL: u64 = 1;
+pub const LINE_EXPORT: u64 = 2;
+
+// One line of a routine's assembly, with what its statement names as written.
+pub copy struct Line {
+    pub kind: u64,
+    // Its text, a range of `Program.text`: a label's name, or an instruction.
+    pub start: u64,
+    pub end: u64,
+    pub source_line: u64,
+    pub written: Set,
+    // Whether the statement's left side is `caller_saved`, and whether it
+    // stores to memory.
+    pub calls: bool,
+    pub stores: bool,
+}
+
+pub copy struct Routine {
+    pub target: u64,
+    // The name, a range of `Program.text` and of the source.
+    pub name_start: u64,
+    pub name_end: u64,
+    pub source_start: u64,
+    pub source_end: u64,
+    pub source_line: u64,
+    pub first: u64,
+    pub count: u64,
+    pub outputs: Set,
+    pub clobbers: Set,
+    pub preserves: Set,
+    pub frame: u64,
+}
+
+// Every routine of a file.
+pub struct Program {
+    pub routines: ChunkSeq[Routine],
+    pub lines: ChunkSeq[Line],
+    pub text: ChunkSeq[u8],
+}
+
+pub const FINDING_NONE: u64 = 0;
+pub const FINDING_WRITES: u64 = 1;
+pub const FINDING_PRESERVE: u64 = 2;
+pub const FINDING_CLOBBER: u64 = 3;
+pub const FINDING_SWITCH: u64 = 4;
+pub const FINDING_STACK: u64 = 5;
+pub const FINDING_RETURN: u64 = 6;
+pub const FINDING_ALIGN: u64 = 7;
+pub const FINDING_STUB: u64 = 8;
+pub const FINDING_CALL_WRITES: u64 = 9;
+
+// The first thing wrong: the line, the routine, and the registers at fault.
+pub copy struct Finding {
+    pub kind: u64,
+    pub source_line: u64,
+    pub source_start: u64,
+    pub source_end: u64,
+    pub target: u64,
+    pub registers: Set,
+}
+
+pub fn new_program() -> Program {
+    Program {
+        routines: ChunkSeq::new[Routine](),
+        lines: ChunkSeq::new[Line](),
+        text: ChunkSeq::new[u8](),
+    }
+}
+
+// ------------------------------------------------------------- sets
+
+pub fn no_registers() -> Set {
+    Set { low: 0, vector: 0 }
+}
+
+fn bit(n: u64) -> u64 {
+    let mut b: u64 = 1;
+    for _ in 0..n {
+        b = b *% 2;
+    }
+    b
+}
+
+fn only(location: u64) -> Set {
+    if location < GENERAL {
+        Set { low: bit(location), vector: 0 }
+    } else if location < LOCATION_FLAGS {
+        Set { low: 0, vector: bit(location -% GENERAL) }
+    } else if location < LOCATIONS {
+        Set { low: bit(GENERAL +% (location -% LOCATION_FLAGS)), vector: 0 }
+    } else {
+        no_registers()
+    }
+}
+
+pub fn union(a: Set, b: Set) -> Set {
+    Set { low: a.low | b.low, vector: a.vector | b.vector }
+}
+
+fn both(a: Set, b: Set) -> Set {
+    Set { low: a.low & b.low, vector: a.vector & b.vector }
+}
+
+fn without(a: Set, b: Set) -> Set {
+    Set { low: a.low & (a.low ^ b.low), vector: a.vector & (a.vector ^ b.vector) }
+}
+
+fn is_empty(a: Set) -> bool {
+    a.low == 0 && a.vector == 0
+}
+
+fn same_set(a: Set, b: Set) -> bool {
+    a.low == b.low && a.vector == b.vector
+}
+
+fn has(a: Set, location: u64) -> bool {
+    !is_empty(both(a, only(location)))
+}
+
+fn arch_of(target: u64) -> u64 {
+    if target == TARGET_AAPCS64 {
+        ARCH_AARCH64
+    } else {
+        ARCH_X86_64
+    }
+}
+
+fn stack_pointer(arch: u64) -> u64 {
+    if arch == ARCH_X86_64 { X86_RSP } else { A64_SP }
+}
+
+// The location of register number `reg` of `class`, or NOT_FOUND for none
+// (`xzr`).
+fn location_of(arch: u64, reg: u64, class: u64) -> u64 {
+    if reg == NO_REG {
+        NOT_FOUND
+    } else if class == CLASS_SP {
+        A64_SP
+    } else if class == CLASS_GPR {
+        if arch == ARCH_AARCH64 && reg == A64_SP {
+            NOT_FOUND
+        } else {
+            reg
+        }
+    } else {
+        GENERAL +% reg
+    }
+}
+
+fn byte_of(in text: Slice[u8], i: u64) -> u8 {
+    text.try_get(i).unwrap_or(0)
+}
+
+fn is_text(in text: Slice[u8], in word: Str) -> bool {
+    text.eq(in word.as_bytes())
+}
+
+// The position of `text` among the space-separated words of `list`, or
+// NOT_FOUND.
+fn place_of(in text: Slice[u8], in list: Str) -> u64 {
+    let words = list.as_bytes();
+    let mut index: u64 = 0;
+    let mut from: u64 = 0;
+    let mut i: u64 = 0;
+    while i <= words.len() {
+        if i == words.len() || byte_of(in words, i) == ASCII_SPACE {
+            if words[from..i].eq(in text) {
+                return index;
+            }
+            index = index +% 1;
+            from = i +% 1;
+        }
+        i = i +% 1;
+    }
+    NOT_FOUND
+}
+
+// The location a register or named state spells, or NOT_FOUND.
+fn location_named(arch: u64, in name: Slice[u8]) -> u64 {
+    let state = place_of(in name, in NAMED_STATES);
+    if state != NOT_FOUND {
+        return LOCATION_FLAGS +% state;
+    }
+    let (id, _) = register_info(arch, in name);
+    if id == NO_REG {
+        NOT_FOUND
+    } else {
+        location_of(arch, id % CLASS_STRIDE, id / CLASS_STRIDE)
+    }
+}
+
+// The registers one word of a register list names: a register, a named state,
+// a range (`r12..r15`) or `caller_saved`. Empty when it names none.
+pub fn register_set(target: u64, in word: Slice[u8]) -> Set {
+    let arch = arch_of(target);
+    if is_text(in word, in CALLER_SAVED_WORD) {
+        return caller_saved(target);
+    }
+    let mut dots = word.len();
+    for i in 1..word.len() {
+        if dots == word.len()
+            && byte_of(in word, i -% 1) == ASCII_DOT
+            && byte_of(in word, i) == ASCII_DOT
+        {
+            dots = i -% 1;
+        }
+    }
+    if dots == word.len() {
+        let location = location_named(arch, in word);
+        return if location == NOT_FOUND {
+            no_registers()
+        } else {
+            only(location)
+        };
+    }
+    let first = location_named(arch, in word[0..dots]);
+    let last = location_named(arch, in word[(dots +% RANGE_DOTS)..word.len()]);
+    let mut set = no_registers();
+    if first != NOT_FOUND
+        && last != NOT_FOUND
+        && first <= last
+        && last < LOCATION_FLAGS
+        && (first < GENERAL) == (last < GENERAL)
+    {
+        for location in first..(last +% 1) {
+            set = union(set, only(location));
+        }
+    }
+    set
+}
+
+fn set_of_list(target: u64, in list: Str) -> Set {
+    let words = list.as_bytes();
+    let mut set = no_registers();
+    let mut from: u64 = 0;
+    let mut i: u64 = 0;
+    while i <= words.len() {
+        if i == words.len() || byte_of(in words, i) == ASCII_SPACE {
+            set = union(set, register_set(target, in words[from..i]));
+            from = i +% 1;
+        }
+        i = i +% 1;
+    }
+    set
+}
+
+// The registers the ABI of `target` lets a callee write.
+fn caller_saved(target: u64) -> Set {
+    set_of_list(
+        target,
+        in if target == TARGET_SYSV {
+            SYSV_CALLER
+        } else if target == TARGET_WIN64 {
+            WIN64_CALLER
+        } else {
+            AAPCS64_CALLER
+        },
+    )
+}
+
+// The registers the ABI of `target` has a callee preserve, apart from the
+// stack pointer.
+fn callee_saved(target: u64) -> Set {
+    set_of_list(
+        target,
+        in if target == TARGET_SYSV {
+            SYSV_CALLEE
+        } else if target == TARGET_WIN64 {
+            WIN64_CALLEE
+        } else {
+            AAPCS64_CALLEE
+        },
+    )
+}
+
+// The register a routine of `target` returns an integer in.
+pub fn result_register(target: u64) -> Set {
+    only(
+        if target == TARGET_AAPCS64 {
+            A64_X0
+        } else {
+            X86_RAX
+        },
+    )
+}
+
+fn width_of(arch: u64, location: u64) -> u64 {
+    if location == LOCATION_MXCSR || location == LOCATION_PKRU || location == LOCATION_DIT {
+        BITS_32
+    } else if location == LOCATION_FCW {
+        BITS_16
+    } else if location == LOCATION_FLAGS {
+        BITS_1
+    } else if location >= GENERAL && location < LOCATION_FLAGS && arch == ARCH_X86_64 {
+        BITS_128
+    } else {
+        BITS_64
+    }
+}
+
+// ------------------------------------------------------------- state
+
+fn unknown() -> Cell {
+    Cell {
+        kind: DIRTY,
+        reg: 0,
+        at: 0,
+        slot: 0,
+        width: 0,
+        root: 0,
+        address: 0,
+        offset: 0,
+        bytes: 0,
+    }
+}
+
+fn entry_value(location: u64) -> Cell {
+    let mut cell = unknown();
+    cell.kind = ENTRY;
+    cell.reg = location;
+    cell
+}
+
+fn same_cell(a: Cell, b: Cell) -> bool {
+    a.kind == b.kind
+        && a.reg == b.reg
+        && a.at == b.at
+        && a.slot == b.slot
+        && a.width == b.width
+        && a.root == b.root
+        && a.address == b.address
+        && a.offset == b.offset
+        && a.bytes == b.bytes
+}
+
+fn get(in state: Slice[Cell], i: u64) -> Cell {
+    state.try_get(i).unwrap_or(unknown())
+}
+
+fn put(inout state: ChunkSeq[Cell], i: u64, cell: Cell) {
+    let _ = state.try_set(i, cell);
+}
+
+fn value(in state: Slice[Cell], location: u64) -> Cell {
+    if location >= LOCATIONS {
+        unknown()
+    } else {
+        get(in state, location)
+    }
+}
+
+fn assign(inout state: ChunkSeq[Cell], location: u64, cell: Cell) {
+    if location < LOCATIONS {
+        put(inout state, location, cell);
+    }
+}
+
+fn dirty(inout state: ChunkSeq[Cell], location: u64) {
+    assign(inout state, location, unknown());
+}
+
+fn dirty_set(inout state: ChunkSeq[Cell], set: Set) {
+    for location in 0..LOCATIONS {
+        if has(set, location) {
+            dirty(inout state, location);
+        }
+    }
+}
+
+// The state at a place control reaches from outside the routine.
+fn fresh(inout state: ChunkSeq[Cell], aligned: bool) {
+    for i in 0..STRIDE {
+        put(inout state, i, unknown());
+    }
+    for location in 0..LOCATIONS {
+        put(inout state, location, entry_value(location));
+    }
+    if aligned {
+        put(inout state, LOCATION_ALIGNED, entry_value(LOCATION_ALIGNED));
+    }
+}
+
+// The number of significant bits of a value.
+fn significant(arch: u64, cell: Cell) -> u64 {
+    if cell.kind == ENTRY {
+        width_of(arch, cell.reg)
+    } else {
+        cell.width
+    }
+}
+
+// `cell` moved through `bits` bits.
+fn moved(arch: u64, cell: Cell, bits: u64) -> Cell {
+    if cell.kind != DIRTY && significant(arch, cell) <= bits {
+        cell
+    } else {
+        unknown()
+    }
+}
+
+// Whether the slot `slot` overlaps `bytes` at `address` from `root`.
+fn overlaps(slot: Cell, root: u64, address: u64, bytes: u64) -> bool {
+    slot.bytes != 0
+        && slot.root == root
+        && (slot.address -% address < bytes || address -% slot.address < slot.bytes)
+}
+
+// Store `held` at `offset` past the address `base`.
+fn store(inout state: ChunkSeq[Cell], arch: u64, base: Cell, offset: u64, bits: u64, held: Cell) {
+    let root = base.reg;
+    let address = base.at +% offset;
+    let bytes = bits / BYTE_BITS;
+    let mut free = NOT_FOUND;
+    for i in REGISTER_CELLS..STRIDE {
+        let mut cell = get(in state.as_slice(), i);
+        if overlaps(cell, root, address, bytes) {
+            cell.bytes = 0;
+            put(inout state, i, cell);
+        }
+        if cell.bytes == 0 && free == NOT_FOUND {
+            free = i;
+        }
+    }
+    if free != NOT_FOUND {
+        let mut slot = moved(arch, held, bits);
+        slot.root = root;
+        slot.address = address;
+        slot.offset = offset;
+        slot.bytes = bytes;
+        put(inout state, free, slot);
+    }
+}
+
+// The `bits` read at `offset` past the address in `base`.
+fn load(in state: Slice[Cell], arch: u64, base: Cell, offset: u64, bits: u64) -> Cell {
+    if base.kind != ENTRY {
+        return unknown();
+    }
+    let address = base.at +% offset;
+    let bytes = bits / BYTE_BITS;
+    for i in REGISTER_CELLS..STRIDE {
+        let cell = get(in state, i);
+        if overlaps(cell, base.reg, address, bytes) {
+            if cell.address != address || cell.bytes != bytes {
+                return unknown();
+            }
+            let mut held = cell;
+            held.root = 0;
+            held.address = 0;
+            held.offset = 0;
+            held.bytes = 0;
+            return held;
+        }
+    }
+    let mut read = unknown();
+    read.kind = LOADED;
+    read.reg = base.reg;
+    read.at = base.at;
+    read.slot = offset;
+    read.width = bits;
+    read
+}
+
+// The base of a memory operand, when the checks can follow it.
+fn base_value(in state: Slice[Cell], arch: u64, in op: Operand) -> Cell {
+    if op.index != NO_REG || op.end != 0 || (op.flags & (FLAG_GS | FLAG_RIP)) != 0 {
+        unknown()
+    } else {
+        value(in state, location_of(arch, op.reg, op.class))
+    }
+}
+
+fn load_operand(in state: Slice[Cell], arch: u64, in op: Operand, offset: u64, bits: u64) -> Cell {
+    let base = base_value(in state, arch, in op);
+    load(in state, arch, base, offset, bits)
+}
+
+fn store_operand(
+    inout state: ChunkSeq[Cell],
+    arch: u64,
+    in op: Operand,
+    offset: u64,
+    bits: u64,
+    held: Cell,
+) {
+    let base = base_value(in state.as_slice(), arch, in op);
+    if base.kind == ENTRY {
+        store(inout state, arch, base, offset, bits, held);
+    }
+}
+
+fn adjust(inout state: ChunkSeq[Cell], location: u64, by: u64) {
+    let mut cell = value(in state.as_slice(), location);
+    if cell.kind == ENTRY {
+        cell.at = cell.at +% by;
+        assign(inout state, location, cell);
+    } else {
+        dirty(inout state, location);
+    }
+}
+
+// Meet `from` into the state of line `to`; true when it changed.
+fn meet(
+    inout states: ChunkSeq[Cell],
+    inout seen: ChunkSeq[bool],
+    to: u64,
+    in from: ChunkSeq[Cell],
+) -> bool {
+    let base = to *% STRIDE;
+    if !seen.try_get(to).unwrap_or(true) {
+        for i in 0..STRIDE {
+            put(inout states, base +% i, get(in from.as_slice(), i));
+        }
+        let _ = seen.try_set(to, true);
+        return true;
+    }
+    let mut changed = false;
+    for i in 0..REGISTER_CELLS {
+        let old = get(in states.as_slice(), base +% i);
+        if old.kind != DIRTY && !same_cell(old, get(in from.as_slice(), i)) {
+            put(inout states, base +% i, unknown());
+            changed = true;
+        }
+    }
+    for i in REGISTER_CELLS..STRIDE {
+        let mut old = get(in states.as_slice(), base +% i);
+        if old.bytes == 0 {
+            continue;
+        }
+        let mut kept = false;
+        for k in REGISTER_CELLS..STRIDE {
+            if same_cell(old, get(in from.as_slice(), k)) {
+                kept = true;
+            }
+        }
+        if !kept {
+            old.bytes = 0;
+            put(inout states, base +% i, old);
+            changed = true;
+        }
+    }
+    changed
+}
+
+// ------------------------------------------------------------- instructions
+
+// One instruction: its mnemonic and operands.
+struct Instruction {
+    name_end: u64,
+    ops: ChunkSeq[Operand],
+}
+
+fn parse(arch: u64, in text: Slice[u8]) -> Instruction {
+    let name_end = word_end(in text, 0, text.len());
+    let mut ops = ChunkSeq::new[Operand]();
+    let _ = operands(arch, in text, name_end, text.len(), inout ops);
+    Instruction { name_end, ops }
+}
+
+fn op_at(in ins: Instruction, i: u64) -> Operand {
+    ins.ops.try_get(i).unwrap_or(no_operand())
+}
+
+fn register_location(arch: u64, in op: Operand) -> u64 {
+    if op.kind == OPERAND_REG {
+        location_of(arch, op.reg, op.class)
+    } else {
+        NOT_FOUND
+    }
+}
+
+fn named_operand(arch: u64, in text: Slice[u8], in op: Operand) -> u64 {
+    if op.kind == OPERAND_SYM {
+        location_named(arch, in text[op.start..op.end])
+    } else {
+        register_location(arch, in op)
+    }
+}
+
+const X86_ARITHMETIC: Str = "add or adc sbb and sub xor";
+const X86_MOVES: Str = "mov lea movaps movups movdqa movdqu pop";
+const X86_FLAG_TESTS: Str = "cmp test";
+const A64_WRITERS: Str = "mov movk mrs add sub ldr adr adrp";
+
+fn writes_of_word(target: u64, in word: Str) -> Set {
+    set_of_list(target, in word)
+}
+
+// What the instruction writes, apart from what `call`, `push`, `pop` and a
+// writeback do to the stack pointer or a base register, which their spelling
+// shows.
+fn writes(target: u64, in text: Slice[u8], in ins: Instruction) -> Set {
+    let arch = arch_of(target);
+    let name = text[0..ins.name_end];
+    let first = op_at(in ins, 0);
+    let first_location = register_location(arch, in first);
+    let destination = if first_location == NOT_FOUND {
+        no_registers()
+    } else {
+        only(first_location)
+    };
+    if arch == ARCH_X86_64 {
+        if place_of(in name, in X86_ARITHMETIC) != NOT_FOUND {
+            union(destination, only(LOCATION_FLAGS))
+        } else if place_of(in name, in X86_MOVES) != NOT_FOUND {
+            destination
+        } else if place_of(in name, in X86_FLAG_TESTS) != NOT_FOUND {
+            only(LOCATION_FLAGS)
+        } else if is_text(in name, in "ldmxcsr") {
+            only(LOCATION_MXCSR)
+        } else if is_text(in name, in "fldcw") {
+            only(LOCATION_FCW)
+        } else if is_text(in name, in "cpuid") {
+            writes_of_word(target, in "rax rbx rcx rdx")
+        } else if is_text(in name, in "rdtsc") || is_text(in name, in "rdpkru") {
+            writes_of_word(target, in "rax rdx")
+        } else if is_text(in name, in "wrpkru") {
+            only(LOCATION_PKRU)
+        } else {
+            no_registers()
+        }
+    } else if place_of(in name, in A64_WRITERS) != NOT_FOUND {
+        destination
+    } else if is_text(in name, in "ldp") {
+        let second = register_location(arch, in op_at(in ins, 1));
+        if second == NOT_FOUND {
+            destination
+        } else {
+            union(destination, only(second))
+        }
+    } else if is_text(in name, in "msr") {
+        let system = named_operand(arch, in text, in first);
+        if system == NOT_FOUND {
+            no_registers()
+        } else {
+            only(system)
+        }
+    } else if is_text(in name, in "cmp") {
+        only(LOCATION_FLAGS)
+    } else {
+        no_registers()
+    }
+}
+
+fn is_call(in name: Slice[u8]) -> bool {
+    is_text(in name, in "call") || is_text(in name, in "bl") || is_text(in name, in "blr")
+}
+
+fn is_return(in name: Slice[u8]) -> bool {
+    is_text(in name, in "ret")
+}
+
+fn is_trap(in name: Slice[u8]) -> bool {
+    is_text(in name, in "ud2") || is_text(in name, in "brk")
+}
+
+fn is_jump(arch: u64, in name: Slice[u8]) -> bool {
+    if arch == ARCH_X86_64 {
+        is_text(in name, in "jmp")
+    } else {
+        is_text(in name, in "b") || is_text(in name, in "br")
+    }
+}
+
+fn is_branch(arch: u64, in name: Slice[u8]) -> bool {
+    if arch == ARCH_X86_64 {
+        byte_of(in name, 0) == ASCII_LOWER_J && !is_text(in name, in "jmp")
+    } else {
+        is_text(in name, in "cbz")
+            || is_text(in name, in "cbnz")
+            || (byte_of(in name, 0) == ASCII_LOWER_B && byte_of(in name, 1) == ASCII_DOT)
+    }
+}
+
+// ------------------------------------------------------------- lookup
+
+fn routine_at(in program: Program, i: u64) -> Routine {
+    program.routines
+        .try_get(i)
+        .unwrap_or(
+            Routine {
+                target: 0,
+                name_start: 0,
+                name_end: 0,
+                source_start: 0,
+                source_end: 0,
+                source_line: 0,
+                first: 0,
+                count: 0,
+                outputs: no_registers(),
+                clobbers: no_registers(),
+                preserves: no_registers(),
+                frame: FRAME_ORDINARY,
+            },
+        )
+}
+
+fn line_at(in program: Program, i: u64) -> Line {
+    program.lines
+        .try_get(i)
+        .unwrap_or(
+            Line {
+                kind: LINE_LABEL,
+                start: 0,
+                end: 0,
+                source_line: 0,
+                written: no_registers(),
+                calls: false,
+                stores: false,
+            },
+        )
+}
+
+// The line of the routine, counted from its first, that the label `name`
+// starts, or NOT_FOUND.
+fn label_line(in program: Program, routine: Routine, in name: Slice[u8]) -> u64 {
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind != LINE_INSTRUCTION && program.text[line.start..line.end].eq(in name) {
+            return i;
+        }
+    }
+    NOT_FOUND
+}
+
+// What a jump or call to the symbol `name` may write: what the routine of
+// that name or exported label declares, or else what the ABI allows.
+fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
+    for r in 0..program.routines.len() {
+        let routine = routine_at(in program, r);
+        if routine.target != target {
+            continue;
+        }
+        let mut found = program.text[routine.name_start..routine.name_end].eq(in name);
+        for i in 0..routine.count {
+            let line = line_at(in program, routine.first +% i);
+            if line.kind == LINE_EXPORT && program.text[line.start..line.end].eq(in name) {
+                found = true;
+            }
+        }
+        if found {
+            return union(routine.clobbers, routine.outputs);
+        }
+    }
+    caller_saved(target)
+}
+
+// ------------------------------------------------------------- transfer
+
+// Where control goes after a line.
+copy struct Flow {
+    falls: bool,
+    // The line a jump goes to, counted from the routine's first, or NOT_FOUND.
+    jumps: u64,
+    // The first thing wrong on the line.
+    wrong: u64,
+    registers: Set,
+}
+
+fn onward() -> Flow {
+    Flow { falls: true, jumps: NOT_FOUND, wrong: FINDING_NONE, registers: no_registers() }
+}
+
+fn stops(wrong: u64, registers: Set) -> Flow {
+    Flow { falls: false, jumps: NOT_FOUND, wrong, registers }
+}
+
+// The registers a switch has not saved to one frame and reloaded from the
+// same slot of another.
+fn unswitched(in state: Slice[Cell], arch: u64, preserves: Set) -> Set {
+    let mut wrong = no_registers();
+    let mut old_root = NOT_FOUND;
+    let mut old_address: u64 = 0;
+    let mut new_root = NOT_FOUND;
+    let mut new_at: u64 = 0;
+    for location in 0..LOCATIONS {
+        if !has(preserves, location) {
+            continue;
+        }
+        let held = value(in state, location);
+        let width = width_of(arch, location);
+        if held.kind != LOADED
+            || held.width < width
+            || (new_root != NOT_FOUND && (held.reg != new_root || held.at != new_at))
+        {
+            wrong = union(wrong, only(location));
+            continue;
+        }
+        let mut saved = false;
+        for i in REGISTER_CELLS..STRIDE {
+            let cell = get(in state, i);
+            if cell.bytes *% BYTE_BITS < width
+                || cell.kind != ENTRY
+                || cell.reg != location
+                || cell.at != 0
+                || cell.offset != held.slot
+            {
+                continue;
+            }
+            let base = cell.address -% cell.offset;
+            if old_root == NOT_FOUND || (cell.root == old_root && base == old_address) {
+                old_root = cell.root;
+                old_address = base;
+                saved = true;
+            }
+        }
+        if saved {
+            new_root = held.reg;
+            new_at = held.at;
+        } else {
+            wrong = union(wrong, only(location));
+        }
+    }
+    wrong
+}
+
+// The condition at a return or a tail jump, which may write `target`.
+fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Cell) -> Flow {
+    let arch = arch_of(routine.target);
+    let none = no_registers();
+    let stack = stack_pointer(arch);
+    if routine.frame == FRAME_STUB {
+        return stops(FINDING_STUB, none);
+    }
+    let mut changed = no_registers();
+    for location in 0..LOCATIONS {
+        let link = arch == ARCH_AARCH64 && location == A64_LR;
+        if location != stack
+            && !link
+            && !same_cell(value(in state, location), entry_value(location))
+        {
+            changed = union(changed, only(location));
+        }
+    }
+    let mut ignored = only(stack);
+    if arch == ARCH_AARCH64 {
+        ignored = union(ignored, only(A64_LR));
+    }
+    let listed = union(routine.outputs, routine.clobbers);
+    let preserved = union(
+        routine.preserves,
+        without(callee_saved(routine.target), routine.outputs),
+    );
+    if routine.frame == FRAME_SWITCH {
+        let lost = unswitched(in state, arch, preserved);
+        if !is_empty(lost) {
+            return stops(FINDING_SWITCH, lost);
+        }
+        let extra = without(without(changed, preserved), listed);
+        return stops(
+            if is_empty(extra) {
+                FINDING_NONE
+            } else {
+                FINDING_CLOBBER
+            },
+            extra,
+        );
+    }
+    let all = union(changed, without(target, ignored));
+    let broken = both(all, preserved);
+    if !is_empty(broken) {
+        return stops(FINDING_PRESERVE, broken);
+    }
+    let extra = without(all, listed);
+    if !is_empty(extra) {
+        return stops(FINDING_CLOBBER, extra);
+    }
+    if !same_cell(value(in state, stack), entry_value(stack)) {
+        return stops(FINDING_STACK, only(stack));
+    }
+    if arch == ARCH_AARCH64 && !same_cell(return_address, entry_value(A64_LR)) {
+        return stops(FINDING_RETURN, only(A64_LR));
+    }
+    stops(FINDING_NONE, none)
+}
+
+fn call(inout state: ChunkSeq[Cell], routine: Routine, written: Set) -> Flow {
+    let arch = arch_of(routine.target);
+    let stack = value(in state.as_slice(), stack_pointer(arch));
+    let mut flow = onward();
+    let entry_align = if arch == ARCH_X86_64 {
+        X86_RETURN_ADDRESS
+    } else {
+        0
+    };
+    if get(in state.as_slice(), LOCATION_ALIGNED).kind == ENTRY
+        && stack.kind == ENTRY
+        && ((stack.at +% entry_align) % STACK_ALIGN) != 0
+    {
+        flow.wrong = FINDING_ALIGN;
+    }
+    // The callee writes below the stack pointer, above it what Win64 gives it,
+    // and whatever memory it was passed.
+    let limit = stack.at
+        +% (
+            if routine.target == TARGET_WIN64 {
+                WIN64_SHADOW
+            } else {
+                0
+            }
+        );
+    for i in REGISTER_CELLS..STRIDE {
+        let mut cell = get(in state.as_slice(), i);
+        let kept = stack.kind == ENTRY
+            && cell.root == stack.reg
+            && (cell.address -% limit) < SIGN_BIT;
+        if !kept {
+            cell.bytes = 0;
+            put(inout state, i, cell);
+        }
+    }
+    dirty_set(inout state, written);
+    if arch == ARCH_AARCH64 {
+        dirty_set(inout state, set_of_list(routine.target, in A64_VENEER));
+    }
+    flow
+}
+
+// The bytes a write to the memory operand `memory` covers: its `ptr` size,
+// or else the width of the register `source`, which an immediate lacks.
+fn stored_bits(in memory: Operand, in source: Operand) -> u64 {
+    if memory.bits != 0 {
+        memory.bits
+    } else {
+        source.bits
+    }
+}
+
+fn step_x86(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins: Instruction) {
+    let arch = ARCH_X86_64;
+    let name = text[0..ins.name_end];
+    let first = op_at(in ins, 0);
+    let second = op_at(in ins, 1);
+    let destination = register_location(arch, in first);
+    let source = register_location(arch, in second);
+    if is_text(in name, in "mov")
+        || is_text(in name, in "movaps")
+        || is_text(in name, in "movups")
+        || is_text(in name, in "movdqa")
+        || is_text(in name, in "movdqu")
+    {
+        let vector = !is_text(in name, in "mov");
+        if first.kind == OPERAND_MEM {
+            let bits = if vector {
+                BITS_128
+            } else {
+                stored_bits(in first, in second)
+            };
+            let held = value(in state.as_slice(), source);
+            store_operand(inout state, arch, in first, first.value, bits, held);
+        } else if second.kind == OPERAND_MEM {
+            let bits = if vector { BITS_128 } else { first.bits };
+            let held = load_operand(in state.as_slice(), arch, in second, second.value, bits);
+            assign(inout state, destination, held);
+        } else {
+            let held = moved(arch, value(in state.as_slice(), source), first.bits);
+            assign(inout state, destination, held);
+        }
+    } else if is_text(in name, in "lea") {
+        let mut address = base_value(in state.as_slice(), arch, in second);
+        if address.kind == ENTRY && first.bits == BITS_64 {
+            address.at = address.at +% second.value;
+        } else {
+            address = unknown();
+        }
+        assign(inout state, destination, address);
+    } else if place_of(in name, in X86_ARITHMETIC) != NOT_FOUND {
+        let immediate = second.kind == OPERAND_IMM && first.bits == BITS_64;
+        if first.kind == OPERAND_MEM {
+            let bits = stored_bits(in first, in second);
+            store_operand(inout state, arch, in first, first.value, bits, unknown());
+        } else if immediate && is_text(in name, in "add") {
+            adjust(inout state, destination, second.value);
+        } else if immediate && is_text(in name, in "sub") {
+            adjust(inout state, destination, 0 -% second.value);
+        } else {
+            dirty(inout state, destination);
+        }
+        dirty(inout state, LOCATION_FLAGS);
+    } else if is_text(in name, in "push") {
+        let held = value(in state.as_slice(), destination);
+        adjust(inout state, X86_RSP, 0 -% WORD_BYTES);
+        let stack = value(in state.as_slice(), X86_RSP);
+        if stack.kind == ENTRY {
+            store(inout state, arch, stack, 0, BITS_64, held);
+        }
+    } else if is_text(in name, in "pop") {
+        let stack = value(in state.as_slice(), X86_RSP);
+        let held = load(in state.as_slice(), arch, stack, 0, BITS_64);
+        adjust(inout state, X86_RSP, WORD_BYTES);
+        assign(inout state, destination, held);
+    } else if is_text(in name, in "stmxcsr") || is_text(in name, in "fnstcw") {
+        let location = if is_text(in name, in "stmxcsr") {
+            LOCATION_MXCSR
+        } else {
+            LOCATION_FCW
+        };
+        let held = value(in state.as_slice(), location);
+        store_operand(inout state, arch, in first, first.value, width_of(arch, location), held);
+    } else if is_text(in name, in "ldmxcsr") || is_text(in name, in "fldcw") {
+        let location = if is_text(in name, in "ldmxcsr") {
+            LOCATION_MXCSR
+        } else {
+            LOCATION_FCW
+        };
+        let bits = width_of(arch, location);
+        let held = load_operand(in state.as_slice(), arch, in first, first.value, bits);
+        assign(inout state, location, held);
+    } else if is_text(in name, in "rdpkru") {
+        let held = value(in state.as_slice(), LOCATION_PKRU);
+        dirty_set(inout state, writes(target, in text, in ins));
+        assign(inout state, X86_RAX, held);
+    } else if is_text(in name, in "wrpkru") {
+        let held = moved(arch, value(in state.as_slice(), X86_RAX), BITS_64);
+        assign(inout state, LOCATION_PKRU, held);
+    } else {
+        dirty_set(inout state, writes(target, in text, in ins));
+    }
+}
+
+// The address a load or store of a pair or one register uses, after moving
+// the base for `[..]!` and `[..], #n`.
+fn step_memory(inout state: ChunkSeq[Cell], in text: Slice[u8], in ins: Instruction) {
+    let arch = ARCH_AARCH64;
+    let name = text[0..ins.name_end];
+    let pair = is_text(in name, in "stp") || is_text(in name, in "ldp");
+    let loads = is_text(in name, in "ldr") || is_text(in name, in "ldp");
+    let registers = if pair { 2 } else { 1 };
+    let memory = op_at(in ins, registers);
+    let base = location_of(arch, memory.reg, memory.class);
+    let pre = (memory.flags & FLAG_PRE_INDEX) != 0;
+    if pre {
+        adjust(inout state, base, memory.value);
+    }
+    let mut offset = if pre { 0 } else { memory.value };
+    for i in 0..registers {
+        let op = op_at(in ins, i);
+        let location = register_location(arch, in op);
+        if loads {
+            let held = load_operand(in state.as_slice(), arch, in memory, offset, op.bits);
+            assign(inout state, location, held);
+        } else {
+            let held = value(in state.as_slice(), location);
+            store_operand(inout state, arch, in memory, offset, op.bits, held);
+        }
+        offset = offset +% (op.bits / BYTE_BITS);
+    }
+    let after = op_at(in ins, registers +% 1);
+    if after.kind == OPERAND_IMM {
+        adjust(inout state, base, after.value);
+    }
+}
+
+fn step_a64(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins: Instruction) {
+    let arch = ARCH_AARCH64;
+    let name = text[0..ins.name_end];
+    let first = op_at(in ins, 0);
+    let second = op_at(in ins, 1);
+    let destination = register_location(arch, in first);
+    if is_text(in name, in "stp")
+        || is_text(in name, in "ldp")
+        || is_text(in name, in "str")
+        || is_text(in name, in "ldr")
+    {
+        step_memory(inout state, in text, in ins);
+    } else if is_text(in name, in "mov") {
+        let source = register_location(arch, in second);
+        let held = moved(arch, value(in state.as_slice(), source), first.bits);
+        assign(inout state, destination, held);
+    } else if is_text(in name, in "mrs") {
+        let source = named_operand(arch, in text, in second);
+        let held = value(in state.as_slice(), source);
+        assign(inout state, destination, held);
+    } else if is_text(in name, in "msr") {
+        let system = named_operand(arch, in text, in first);
+        let source = register_location(arch, in second);
+        let held = value(in state.as_slice(), source);
+        assign(inout state, system, moved(arch, held, BITS_64));
+    } else if is_text(in name, in "add") || is_text(in name, in "sub") {
+        let third = op_at(in ins, 2);
+        let source = register_location(arch, in second);
+        let held = value(in state.as_slice(), source);
+        if third.kind == OPERAND_IMM && first.bits == BITS_64 && held.kind == ENTRY {
+            assign(inout state, destination, held);
+            let by = if is_text(in name, in "add") {
+                third.value
+            } else {
+                0 -% third.value
+            };
+            adjust(inout state, destination, by);
+        } else {
+            dirty(inout state, destination);
+        }
+    } else {
+        dirty_set(inout state, writes(target, in text, in ins));
+    }
+}
+
+// The label an instruction takes the address of, or NOT_FOUND.
+fn address_taken(
+    in program: Program,
+    routine: Routine,
+    in text: Slice[u8],
+    in ins: Instruction,
+) -> u64 {
+    let name = text[0..ins.name_end];
+    if !is_text(in name, in "lea") && !is_text(in name, in "adr") {
+        return NOT_FOUND;
+    }
+    let op = op_at(in ins, 1);
+    if op.end == 0 {
+        NOT_FOUND
+    } else {
+        label_line(in program, routine, in text[op.start..op.end])
+    }
+}
+
+// Carry `state` across line `i` of the routine.
+fn step(inout state: ChunkSeq[Cell], in program: Program, routine: Routine, i: u64) -> Flow {
+    let line = line_at(in program, routine.first +% i);
+    if line.kind != LINE_INSTRUCTION {
+        return onward();
+    }
+    let arch = arch_of(routine.target);
+    let text = program.text[line.start..line.end];
+    let ins = parse(arch, in text);
+    let name = text[0..ins.name_end];
+    let first = op_at(in ins, 0);
+    if is_trap(in name) {
+        return stops(FINDING_NONE, no_registers());
+    }
+    if is_return(in name) {
+        let through = register_location(arch, in first);
+        let return_address = value(
+            in state,
+            if through == NOT_FOUND {
+                A64_LR
+            } else {
+                through
+            },
+        );
+        return exit(in state.as_slice(), routine, no_registers(), return_address);
+    }
+    let symbol = if first.kind == OPERAND_SYM {
+        text[first.start..first.end]
+    } else {
+        text[0..0]
+    };
+    if is_call(in name) {
+        let written = if first.kind == OPERAND_SYM {
+            target_writes(in program, routine.target, in symbol)
+        } else {
+            caller_saved(routine.target)
+        };
+        return call(inout state, routine, written);
+    }
+    let local = if first.kind == OPERAND_SYM {
+        label_line(in program, routine, in symbol)
+    } else {
+        NOT_FOUND
+    };
+    if is_jump(arch, in name) {
+        if local != NOT_FOUND {
+            return Flow {
+                falls: false,
+                jumps: local,
+                wrong: FINDING_NONE,
+                registers: no_registers(),
+            };
+        }
+        let written = if first.kind == OPERAND_SYM {
+            target_writes(in program, routine.target, in symbol)
+        } else {
+            caller_saved(routine.target)
+        };
+        let return_address = value(in state.as_slice(), A64_LR);
+        return exit(in state.as_slice(), routine, written, return_address);
+    }
+    if is_branch(arch, in name) {
+        // A conditional branch stays in the routine; its label is its last
+        // operand.
+        let last = op_at(in ins, ins.ops.len() -% 1);
+        let mut flow = onward();
+        if last.kind == OPERAND_SYM {
+            flow.jumps = label_line(in program, routine, in text[last.start..last.end]);
+        }
+        return flow;
+    }
+    if arch == ARCH_X86_64 {
+        step_x86(inout state, routine.target, in text, in ins);
+    } else {
+        step_a64(inout state, routine.target, in text, in ins);
+    }
+    onward()
+}
+
+// ------------------------------------------------------------- routines
+
+// The first line that does not name what its instruction writes.
+fn check_writes(in program: Program, routine: Routine) -> Finding {
+    let arch = arch_of(routine.target);
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind != LINE_INSTRUCTION {
+            continue;
+        }
+        let text = program.text[line.start..line.end];
+        let ins = parse(arch, in text);
+        let calls = is_call(in text[0..ins.name_end]);
+        let mut want = writes(routine.target, in text, in ins);
+        // A store has no place to name the flags it sets.
+        if line.stores {
+            want = without(want, only(LOCATION_FLAGS));
+        }
+        if calls != line.calls || (calls && !is_empty(line.written)) {
+            let kind = if calls {
+                FINDING_CALL_WRITES
+            } else {
+                FINDING_WRITES
+            };
+            return finding(routine, line.source_line, kind, want);
+        }
+        if !same_set(want, line.written) {
+            return finding(routine, line.source_line, FINDING_WRITES, want);
+        }
+    }
+    finding(routine, 0, FINDING_NONE, no_registers())
+}
+
+fn finding(routine: Routine, source_line: u64, kind: u64, registers: Set) -> Finding {
+    Finding {
+        kind,
+        source_line,
+        source_start: routine.source_start,
+        source_end: routine.source_end,
+        target: routine.target,
+        registers,
+    }
+}
+
+// The state on entry to each line of a routine, and whether it has one yet.
+struct Lines {
+    states: ChunkSeq[Cell],
+    seen: ChunkSeq[bool],
+}
+
+fn unseen(count: u64) -> Lines {
+    let mut lines = Lines { states: ChunkSeq::new[Cell](), seen: ChunkSeq::new[bool]() };
+    for _ in 0..count {
+        lines.seen.push(false);
+        for _ in 0..STRIDE {
+            lines.states.push(unknown());
+        }
+    }
+    lines
+}
+
+// Every line's state on entry, then the first exit or call that is wrong.
+fn check_flow(in program: Program, routine: Routine) -> Finding {
+    let arch = arch_of(routine.target);
+    let mut state = ChunkSeq::new[Cell]();
+    for _ in 0..STRIDE {
+        state.push(unknown());
+    }
+    let mut entry = unseen(routine.count);
+    // Control enters at the start, at each exported label, and at each label
+    // whose address the routine takes.
+    if routine.count != 0 {
+        fresh(inout state, routine.frame != FRAME_STUB);
+        let _ = meet(inout entry.states, inout entry.seen, 0, in state);
+    }
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind == LINE_EXPORT {
+            fresh(inout state, true);
+            let _ = meet(inout entry.states, inout entry.seen, i, in state);
+        } else if line.kind == LINE_INSTRUCTION {
+            let text = program.text[line.start..line.end];
+            let ins = parse(arch, in text);
+            let label = address_taken(in program, routine, in text, in ins);
+            if label != NOT_FOUND {
+                fresh(inout state, false);
+                let _ = meet(inout entry.states, inout entry.seen, label, in state);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..routine.count {
+            if !entry.seen.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            for k in 0..STRIDE {
+                put(inout state, k, get(in entry.states.as_slice(), (i *% STRIDE) +% k));
+            }
+            let flow = step(inout state, in program, routine, i);
+            if flow.falls
+                && (i +% 1) < routine.count
+                && meet(inout entry.states, inout entry.seen, i +% 1, in state)
+            {
+                changed = true;
+            }
+            if flow.jumps != NOT_FOUND
+                && meet(inout entry.states, inout entry.seen, flow.jumps, in state)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        // A line nothing reaches is checked as if entered from outside.
+        for i in 0..routine.count {
+            if !changed && !entry.seen.try_get(i).unwrap_or(true) {
+                fresh(inout state, false);
+                changed = meet(inout entry.states, inout entry.seen, i, in state);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..routine.count {
+        for k in 0..STRIDE {
+            put(inout state, k, get(in entry.states.as_slice(), (i *% STRIDE) +% k));
+        }
+        let flow = step(inout state, in program, routine, i);
+        if flow.wrong != FINDING_NONE {
+            let line = line_at(in program, routine.first +% i);
+            return finding(routine, line.source_line, flow.wrong, flow.registers);
+        }
+    }
+    finding(routine, 0, FINDING_NONE, no_registers())
+}
+
+// The first thing wrong in the program's routines.
+pub fn check(in program: Program) -> Finding {
+    for r in 0..program.routines.len() {
+        let routine = routine_at(in program, r);
+        let written = check_writes(in program, routine);
+        if written.kind != FINDING_NONE {
+            return written;
+        }
+        let flow = check_flow(in program, routine);
+        if flow.kind != FINDING_NONE {
+            return flow;
+        }
+    }
+    Finding {
+        kind: FINDING_NONE,
+        source_line: 0,
+        source_start: 0,
+        source_end: 0,
+        target: 0,
+        registers: no_registers(),
+    }
+}
+
+// ------------------------------------------------------------- names
+
+fn put_text(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn put_index(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        put_index(inout r#out, value / DECIMAL);
+    }
+    r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn put_word_of(inout r#out: ChunkSeq[u8], in list: Str, index: u64) {
+    let words = list.as_bytes();
+    let mut current: u64 = 0;
+    for i in 0..words.len() {
+        if byte_of(in words, i) == ASCII_SPACE {
+            current = current +% 1;
+        } else if current == index {
+            r#out.push(byte_of(in words, i));
+        }
+    }
+}
+
+const X86_NAMES: Str = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15";
+
+fn put_location(inout r#out: ChunkSeq[u8], arch: u64, location: u64) {
+    if location >= LOCATION_FLAGS {
+        put_word_of(inout r#out, in NAMED_STATES, location -% LOCATION_FLAGS);
+    } else if location >= GENERAL {
+        put_text(inout r#out, in if arch == ARCH_X86_64 { "xmm" } else { "d" });
+        put_index(inout r#out, location -% GENERAL);
+    } else if arch == ARCH_X86_64 {
+        put_word_of(inout r#out, in X86_NAMES, location);
+    } else if location == A64_SP {
+        put_text(inout r#out, in "sp");
+    } else {
+        put_text(inout r#out, in "x");
+        put_index(inout r#out, location);
+    }
+}
+
+// The names of the registers of `set`, in backticks.
+pub fn put_registers(inout r#out: ChunkSeq[u8], target: u64, set: Set) {
+    let arch = arch_of(target);
+    let mut any = false;
+    put_text(inout r#out, in "`");
+    for location in 0..LOCATIONS {
+        if has(set, location) {
+            if any {
+                put_text(inout r#out, in ", ");
+            }
+            any = true;
+            put_location(inout r#out, arch, location);
+        }
+    }
+    put_text(inout r#out, in "`");
+}

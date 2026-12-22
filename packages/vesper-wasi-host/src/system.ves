@@ -1,0 +1,317 @@
+// `wasi:cli`, `wasi:clocks`, `wasi:random` and the preopened directories.
+use @vesper/wasmtime::{
+    ValueKind,
+    boxed,
+    element_of,
+    field_value,
+    host_error,
+    new_list,
+    new_record,
+    new_tuple,
+    new_values,
+    release,
+    result_is_ok,
+    scalar_of,
+    set_field_name,
+    set_option,
+    set_scalar,
+    word_at,
+    write_word,
+};
+use self::answers::{
+    INPUT_STREAM,
+    OUTPUT_STREAM,
+    POLLABLE,
+    READY,
+    answer_empty_list,
+    answer_none,
+    answer_u64,
+    give,
+    set_number,
+};
+use self::reps::{CLOCK_REPS, STDERR_STREAM, STDIN_STREAM, STDOUT_STREAM};
+use self::state::{
+    EXITED,
+    EXIT_OK,
+    INSECURE_STATE,
+    MONOTONIC_NS,
+    NANOS_PER_MILLI,
+    SECURE_STATE,
+    SEED_FIRST,
+    SEED_SECOND,
+    WALL_NS,
+    next_random,
+};
+
+// The most bytes one call may ask for, as wasmtime-wasi allows.
+const MOST_RANDOM_BYTES: u64 = 67108864;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const HIGH_HALF: u32 = 32;
+const LOW_BYTE: u64 = 255;
+const CLOCK_RESOLUTION_NS: u64 = 1;
+// The longest timer a pollable can name.
+const MAX_TIMER_MILLIS: u64 = 2147483647;
+
+// `get-environment`, `get-arguments` and `get-directories`.
+pub fn empty_list(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    answer_empty_list(results);
+    0
+}
+
+// `initial-cwd` and the three terminals: there is none.
+pub fn nothing(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer_none(results);
+    0
+}
+
+pub fn exit(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_word(data +% EXITED, 1);
+    write_word(data +% EXIT_OK, if result_is_ok(args) { 1 } else { 0 });
+    host_error("the guest called exit")
+}
+
+pub fn get_stdin(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    give(context, results, INPUT_STREAM, STDIN_STREAM)
+}
+
+pub fn get_stdout(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    give(context, results, OUTPUT_STREAM, STDOUT_STREAM)
+}
+
+pub fn get_stderr(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    give(context, results, OUTPUT_STREAM, STDERR_STREAM)
+}
+
+pub fn monotonic_now(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer_u64(results, word_at(data +% MONOTONIC_NS));
+    0
+}
+
+pub fn monotonic_resolution(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer_u64(results, CLOCK_RESOLUTION_NS);
+    0
+}
+
+// A pollable for a timer of `nanos`, in whole milliseconds, rounded up.
+fn give_timer(context: u64, results: u64, nanos: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let part = if nanos % NANOS_PER_MILLI == 0 { 0 } else { 1 };
+    let millis = nanos / NANOS_PER_MILLI +% part;
+    let kept = if millis > MAX_TIMER_MILLIS {
+        MAX_TIMER_MILLIS
+    } else {
+        millis
+    };
+    let rep = if kept == 0 {
+        READY
+    } else {
+        CLOCK_REPS +% wrapping_u32(kept)
+    };
+    give(context, results, POLLABLE, rep)
+}
+
+pub fn subscribe_duration(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    give_timer(context, results, scalar_of(args))
+}
+
+// The monotonic clock stands still, so an instant is as far off as when the
+// run started.
+pub fn subscribe_instant(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let now = word_at(data +% MONOTONIC_NS);
+    let when = scalar_of(args);
+    give_timer(context, results, if when > now { when -% now } else { 0 })
+}
+
+pub fn set_datetime(value: u64, nanos: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 2);
+    set_field_name(value, 0, in "seconds".as_bytes());
+    set_field_name(value, 1, in "nanoseconds".as_bytes());
+    set_scalar(field_value(value, 0), in ValueKind::U64, nanos / NANOS_PER_SECOND);
+    set_scalar(field_value(value, 1), in ValueKind::U32, nanos % NANOS_PER_SECOND);
+}
+
+pub fn wall_now(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_datetime(results, word_at(data +% WALL_NS));
+    0
+}
+
+pub fn wall_resolution(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    set_datetime(results, CLOCK_RESOLUTION_NS);
+    0
+}
+
+// `count` bytes of the stream at `state`. Each byte is the low byte of the high
+// half of one number, as `wasmtime-wasi` draws it from a generator.
+fn random_bytes(state: u64, count: u64, results: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if count > MOST_RANDOM_BYTES {
+        return host_error("too many random bytes asked for");
+    }
+    new_list(results, count);
+    for i in 0..count {
+        let byte = wrapping_shr_u64(next_random(state), HIGH_HALF) & LOW_BYTE;
+        set_number(results, i, in ValueKind::U8, byte);
+    }
+    0
+}
+
+pub fn secure_bytes(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    random_bytes(data +% SECURE_STATE, scalar_of(args), results)
+}
+
+pub fn insecure_bytes(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    random_bytes(data +% INSECURE_STATE, scalar_of(args), results)
+}
+
+pub fn secure_u64(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer_u64(results, next_random(data +% SECURE_STATE));
+    0
+}
+
+pub fn insecure_u64(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    answer_u64(results, next_random(data +% INSECURE_STATE));
+    0
+}
+
+pub fn insecure_seed(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_tuple(results, 2);
+    set_number(results, 0, in ValueKind::U64, word_at(data +% SEED_FIRST));
+    set_number(results, 1, in ValueKind::U64, word_at(data +% SEED_SECOND));
+    0
+}

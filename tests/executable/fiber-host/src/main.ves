@@ -1,0 +1,399 @@
+//! A host of @vesper/fiber-abi: its entry yields, asks to read `READ_LEN`
+//! bytes into its data frame and reports their little-endian value plus its
+//! argument. The replay compares what it saw with data/host.golden, one
+//! `name value` line each.
+
+use @vesper-std/fmt::write_u64;
+use @vesper/fiber-abi::{
+    EFAULT,
+    EINVAL,
+    EXIT_ABI_VIOLATION,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    EXIT_FAILED,
+    Fibers,
+    KIND_EXITED,
+    KIND_FAULT,
+    KIND_PARKED,
+    NONE,
+    OK,
+    RESUME_CANCELLED,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    STATE_CREATED,
+    STATE_EXITED,
+    WORD_ARG0,
+    WORD_ARG1,
+    WORD_DATA_LEN,
+    WORD_EVIDENCE_DEPTH,
+    WORD_EXIT_STATUS,
+    WORD_FIBER_ID,
+    WORD_GENERATION,
+    WORD_OP,
+    WORD_PARKS,
+    WORD_RESULT,
+    WORD_STACK_BASE,
+    WORD_STACK_TOP,
+    WORD_STATE,
+    entry_data_read,
+    entry_data_write,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_abandoned,
+    fiber_begin,
+    fiber_cancel,
+    fiber_create,
+    fiber_data_read,
+    fiber_data_write,
+    fiber_destroy,
+    fiber_free_fixed_base,
+    fiber_last_error,
+    fiber_resume,
+    fiber_word,
+    fibers_new,
+};
+
+/// The effect number of the handlers installed.
+const EFFECT: u32 = 7;
+const OP_YIELD: u64 = 0;
+const OP_READ: u64 = 1;
+/// Bytes the entry asks to read into the frame, and where.
+const READ_LEN: u64 = 4;
+const READ_AT: u64 = 8;
+const FRAME_BYTES: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+/// The bytes the host writes, little-endian, and the entry's argument.
+const READ_VALUE: u8 = 41;
+const ENTRY_VALUE: u64 = 1;
+/// A depth past every handler installed.
+const NO_HANDLER: u64 = 2;
+/// An argument that makes the entry park again when it is cancelled.
+const PARKS_AGAIN: u64 = 1000;
+/// A stack of fewer than the four pages a fiber needs.
+const SMALL_STACK_BYTES: u64 = 1;
+/// A fixed base that is not a multiple of any page size.
+const ODD_BASE: u64 = 4097;
+
+// What the replay exits with.
+const EXIT_MISMATCH: u64 = 1;
+
+/// Park and name the exit a failed park or an errno or cancellation takes, or
+/// `EXIT_COMPLETE` to go on.
+fn step(ctx: u64, arg: u64, op: u64, arg0: u64, arg1: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    let kind = entry_park(ctx, 0, op, arg0, arg1);
+    if kind == RESUME_VALUE {
+        EXIT_COMPLETE
+    } else if kind == RESUME_ERROR {
+        entry_set_result(ctx, entry_resume_value(ctx));
+        EXIT_FAILED
+    } else if kind == RESUME_CANCELLED {
+        if arg == PARKS_AGAIN {
+            let _ = entry_park(ctx, 0, OP_YIELD, 0, 0);
+        }
+        EXIT_CANCELLED
+    } else {
+        EXIT_ABI_VIOLATION
+    }
+}
+
+fn entry(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    // A park that names no handler is refused without switching.
+    if entry_park(ctx, NO_HANDLER, OP_YIELD, 0, 0) != NONE {
+        return EXIT_ABI_VIOLATION;
+    }
+    let first = step(ctx, arg, OP_YIELD, 0, 0);
+    if first != EXIT_COMPLETE {
+        return first;
+    }
+    let second = step(ctx, arg, OP_READ, READ_LEN, READ_AT);
+    if second != EXIT_COMPLETE {
+        return second;
+    }
+    let mut read = bytes_of(READ_LEN);
+    if entry_data_read(ctx, READ_AT, inout read.as_slice_mut()) != OK {
+        return EXIT_ABI_VIOLATION;
+    }
+    let sum = le_value(in read) +% arg;
+    entry_set_result(ctx, sum);
+    let mut result = bytes_of(WORD_BYTES);
+    let _ = result.try_set(0, wrapping_u8(sum));
+    if entry_data_write(ctx, 0, in result.as_slice()) != OK {
+        return EXIT_ABI_VIOLATION;
+    }
+    EXIT_COMPLETE
+}
+
+fn bytes_of(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn le_value(in bytes: ChunkSeq[u8]) -> u64 {
+    let mut value = 0u64;
+    let mut scale = 1u64;
+    for i in 0..bytes.len() {
+        value = value +% widen_u64(bytes.try_get(i).unwrap_or(0)) *% scale;
+        scale = scale *% BYTE_RADIX;
+    }
+    value
+}
+
+fn line(inout report: ChunkSeq[u8], in name: Str, value: u64) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    write_u64(inout report, value);
+    report.push(b'\n');
+}
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+fn evidence(inout fibers: Fibers, handlers: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut effects = ChunkSeq::new[u32]();
+    for _ in 0..handlers {
+        effects.push(EFFECT);
+    }
+    evidence_new(inout fibers, in effects.as_slice())
+}
+
+fn create(inout fibers: Fibers, arg: u64, vector: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    fiber_create(inout fibers, FiberEntry::address_of(entry), arg, vector, 0, FRAME_BYTES, 0)
+}
+
+fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
+    eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let vector = evidence(inout fibers, 1);
+    let fiber = create(inout fibers, ENTRY_VALUE, vector);
+    line(inout report, in "created", flag(fiber != 0));
+    // The fiber keeps its share of the vector.
+    line(inout report, in "evidence-freed", flag(evidence_free(inout fibers, vector) == OK));
+    line(
+        inout report,
+        in "state-created",
+        flag(fiber_word(in fibers, fiber, WORD_STATE) == STATE_CREATED),
+    );
+    let id = fiber_word(in fibers, fiber, WORD_FIBER_ID);
+    let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
+    let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
+    line(inout report, in "stack-bytes", top -% base);
+    line(inout report, in "begin-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
+    line(inout report, in "first-op", fiber_word(in fibers, fiber, WORD_OP));
+    line(inout report, in "first-depth", fiber_word(in fibers, fiber, WORD_EVIDENCE_DEPTH));
+    let generation = fiber_word(in fibers, fiber, WORD_GENERATION);
+    line(
+        inout report,
+        in "wrong-depth",
+        flag(fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 1) == KIND_FAULT),
+    );
+    line(
+        inout report,
+        in "wrong-kind",
+        flag(fiber_resume(inout fibers, fiber, NONE, 0, 0) == KIND_FAULT),
+    );
+    line(
+        inout report,
+        in "still-parked",
+        flag(fiber_word(in fibers, fiber, WORD_GENERATION) == generation),
+    );
+    line(
+        inout report,
+        in "resume-parked",
+        flag(fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 0) == KIND_PARKED),
+    );
+    line(inout report, in "second-op", fiber_word(in fibers, fiber, WORD_OP));
+    line(inout report, in "read-len", fiber_word(in fibers, fiber, WORD_ARG0));
+    line(inout report, in "read-at", fiber_word(in fibers, fiber, WORD_ARG1));
+    let mut bytes = bytes_of(READ_LEN);
+    let _ = bytes.try_set(0, READ_VALUE);
+    line(
+        inout report,
+        in "write-outside",
+        flag(fiber_data_write(in fibers, fiber, FRAME_BYTES, in bytes.as_slice()) == EFAULT),
+    );
+    line(
+        inout report,
+        in "write-inside",
+        flag(fiber_data_write(in fibers, fiber, READ_AT, in bytes.as_slice()) == OK),
+    );
+    line(
+        inout report,
+        in "resume-exited",
+        flag(fiber_resume(inout fibers, fiber, RESUME_VALUE, READ_LEN, NONE) == KIND_EXITED),
+    );
+    line(
+        inout report,
+        in "complete",
+        flag(fiber_word(in fibers, fiber, WORD_EXIT_STATUS) == EXIT_COMPLETE),
+    );
+    line(inout report, in "result", fiber_word(in fibers, fiber, WORD_RESULT));
+    line(inout report, in "parks", fiber_word(in fibers, fiber, WORD_PARKS));
+    line(inout report, in "same-id", flag(fiber_word(in fibers, fiber, WORD_FIBER_ID) == id));
+    line(inout report, in "data-len", fiber_word(in fibers, fiber, WORD_DATA_LEN));
+    let mut read = bytes_of(WORD_BYTES);
+    let status = fiber_data_read(in fibers, fiber, 0, inout read.as_slice_mut());
+    line(inout report, in "read-status", status);
+    line(inout report, in "read-back", le_value(in read));
+    line(
+        inout report,
+        in "read-outside",
+        flag(fiber_data_read(in fibers, fiber, FRAME_BYTES, inout read.as_slice_mut()) == EFAULT),
+    );
+    line(
+        inout report,
+        in "write-exited",
+        flag(fiber_data_write(in fibers, fiber, 0, in bytes.as_slice()) == EINVAL),
+    );
+    line(inout report, in "begin-again", flag(fiber_begin(inout fibers, fiber) == KIND_FAULT));
+    reason(inout report, in "begin-reason", in fibers);
+    line(inout report, in "destroyed", flag(fiber_destroy(inout fibers, fiber) == OK));
+    line(inout report, in "state-gone", flag(fiber_word(in fibers, fiber, WORD_STATE) == NONE));
+    line(inout report, in "destroy-again", flag(fiber_destroy(inout fibers, fiber) == EINVAL));
+}
+
+fn reason(inout report: ChunkSeq[u8], in name: Str, in fibers: Fibers) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    report.extend(in fiber_last_error(in fibers).as_bytes());
+    report.push(b'\n');
+}
+
+fn errors_and_cancellation(inout fibers: Fibers, inout report: ChunkSeq[u8])
+    eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let vector = evidence(inout fibers, 2);
+    let failed = create(inout fibers, 0, vector);
+    let _ = fiber_begin(inout fibers, failed);
+    // Depth 1 is a handler, but not the one the fiber parked on.
+    line(
+        inout report,
+        in "other-handler",
+        flag(fiber_resume(inout fibers, failed, RESUME_VALUE, 0, 1) == KIND_FAULT),
+    );
+    reason(inout report, in "other-reason", in fibers);
+    line(
+        inout report,
+        in "error-exited",
+        flag(fiber_resume(inout fibers, failed, RESUME_ERROR, EINVAL, 0) == KIND_EXITED),
+    );
+    line(
+        inout report,
+        in "error-status",
+        flag(fiber_word(in fibers, failed, WORD_EXIT_STATUS) == EXIT_FAILED),
+    );
+    line(inout report, in "error-result", fiber_word(in fibers, failed, WORD_RESULT));
+
+    let parked = create(inout fibers, 0, vector);
+    let _ = fiber_begin(inout fibers, parked);
+    line(
+        inout report,
+        in "cancel-parked",
+        flag(fiber_cancel(inout fibers, parked) == KIND_EXITED),
+    );
+    line(
+        inout report,
+        in "cancel-status",
+        flag(fiber_word(in fibers, parked, WORD_EXIT_STATUS) == EXIT_CANCELLED),
+    );
+    line(inout report, in "cancel-exited", flag(fiber_cancel(inout fibers, parked) == KIND_FAULT));
+    reason(inout report, in "cancel-reason", in fibers);
+
+    let unstarted = create(inout fibers, 0, vector);
+    line(
+        inout report,
+        in "cancel-unstarted",
+        flag(fiber_cancel(inout fibers, unstarted) == KIND_EXITED),
+    );
+    line(
+        inout report,
+        in "unstarted-status",
+        flag(fiber_word(in fibers, unstarted, WORD_EXIT_STATUS) == EXIT_CANCELLED),
+    );
+    line(
+        inout report,
+        in "unstarted-state",
+        flag(fiber_word(in fibers, unstarted, WORD_STATE) == STATE_EXITED),
+    );
+
+    let dropped = create(inout fibers, 0, vector);
+    let _ = fiber_begin(inout fibers, dropped);
+    line(inout report, in "destroy-parked", flag(fiber_destroy(inout fibers, dropped) == OK));
+    line(inout report, in "abandoned", fiber_abandoned(in fibers));
+    let stubborn = create(inout fibers, PARKS_AGAIN, vector);
+    let _ = fiber_begin(inout fibers, stubborn);
+    line(inout report, in "destroy-stubborn", flag(fiber_destroy(inout fibers, stubborn) == OK));
+    line(inout report, in "abandoned", fiber_abandoned(in fibers));
+    // A destroyed fiber's handle names nothing, even once its place is taken.
+    let next = create(inout fibers, 0, vector);
+    line(
+        inout report,
+        in "stale-handle",
+        flag(next != stubborn && fiber_word(in fibers, stubborn, WORD_STATE) == NONE),
+    );
+    let _ = fiber_destroy(inout fibers, next);
+    let _ = fiber_destroy(inout fibers, failed);
+    let _ = fiber_destroy(inout fibers, parked);
+    let _ = fiber_destroy(inout fibers, unstarted);
+    let _ = evidence_free(inout fibers, vector);
+}
+
+fn bad_arguments(inout fibers: Fibers, inout report: ChunkSeq[u8])
+    eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let missing = create(inout fibers, 0, 0);
+    line(inout report, in "no-evidence", flag(missing == 0));
+    reason(inout report, in "no-evidence-reason", in fibers);
+    let vector = evidence(inout fibers, 1);
+    line(
+        inout report,
+        in "no-entry",
+        flag(fiber_create(inout fibers, 0, 0, vector, 0, 0, 0) == 0),
+    );
+    reason(inout report, in "no-entry-reason", in fibers);
+    let address = FiberEntry::address_of(entry);
+    line(
+        inout report,
+        in "small-stack",
+        flag(fiber_create(inout fibers, address, 0, vector, SMALL_STACK_BYTES, 0, 0) == 0),
+    );
+    reason(inout report, in "small-stack-reason", in fibers);
+    line(
+        inout report,
+        in "odd-base",
+        flag(fiber_create(inout fibers, address, 0, vector, 0, 0, ODD_BASE) == 0),
+    );
+    reason(inout report, in "odd-base-reason", in fibers);
+    let at = fiber_free_fixed_base(inout fibers, 0);
+    let fixed = fiber_create(inout fibers, address, 0, vector, 0, 0, at);
+    let low = fiber_word(in fibers, fixed, WORD_STACK_BASE);
+    let high = fiber_word(in fibers, fixed, WORD_STACK_TOP);
+    line(inout report, in "fixed", flag(at != 0 && fixed != 0 && at <= low && low < high));
+    line(
+        inout report,
+        in "base-in-use",
+        flag(fiber_create(inout fibers, address, 0, vector, 0, 0, at) == 0),
+    );
+    let _ = fiber_destroy(inout fibers, fixed);
+    line(inout report, in "freed", flag(evidence_free(inout fibers, vector) == OK));
+    line(inout report, in "freed-again", flag(evidence_free(inout fibers, vector) == EINVAL));
+}
+
+pub fn main() -> u64 eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let mut fibers = fibers_new();
+    let mut report = ChunkSeq::new[u8]();
+    parks(inout fibers, inout report);
+    errors_and_cancellation(inout fibers, inout report);
+    bad_arguments(inout fibers, inout report);
+    let expected = include_str("data/host.golden");
+    if report.as_slice().eq(in expected.as_bytes()) {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

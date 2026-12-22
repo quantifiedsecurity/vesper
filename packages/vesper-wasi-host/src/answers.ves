@@ -1,0 +1,128 @@
+// The values host functions answer with, and the resources they hand out.
+use @vesper/wasmtime::{
+    HostResource,
+    ValueKind,
+    boxed,
+    element_of,
+    take_host_resource,
+    new_list,
+    new_values,
+    release,
+    set_bytes,
+    set_host_resource,
+    set_option,
+    set_result,
+    set_scalar,
+    set_variant,
+};
+
+// The host's numbers for the resource types.
+pub const IO_ERROR: u32 = 1;
+pub const POLLABLE: u32 = 2;
+pub const INPUT_STREAM: u32 = 3;
+pub const OUTPUT_STREAM: u32 = 4;
+pub const TERMINAL_INPUT: u32 = 5;
+pub const TERMINAL_OUTPUT: u32 = 6;
+pub const DESCRIPTOR: u32 = 7;
+pub const DIRECTORY_STREAM: u32 = 8;
+pub const NETWORK: u32 = 9;
+// The rep of a pollable. Every one of them is ready.
+pub const READY: u32 = 0;
+
+// Hands the guest an `own` of the resource `rep` of type `ty`. Answers the
+// error, 0 on success.
+pub fn give(context: u64, value: u64, ty: u32, rep: u32) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let made = HostResource { rep, ty, owned: true };
+    set_host_resource(context, value, in made)
+}
+
+// The rep of the resource of type `ty` in `value`, or `None` for anything else.
+// The read releases the handle, so a value is read once.
+pub fn rep_of(context: u64, value: u64, ty: u32) -> Option[u32]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match take_host_resource(context, value) {
+        Option::Some(found) => {
+            if found.ty == ty {
+                Option::Some(found.rep)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn answer_u64(value: u64, bits: u64) eff [Ffi[WasmtimeMemory]] {
+    set_scalar(value, in ValueKind::U64, bits);
+}
+
+// `ok`, with no payload.
+pub fn answer_done(value: u64) eff [Ffi[WasmtimeMemory]] {
+    set_result(value, true, 0);
+}
+
+pub fn answer_none(value: u64) eff [Ffi[WasmtimeMemory]] {
+    set_option(value, 0);
+}
+
+pub fn answer_empty_list(value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_list(value, 0);
+}
+
+// `err(closed)`, as a stream that has ended answers.
+pub fn answer_closed(value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    set_variant(scratch, in "closed".as_bytes(), 0);
+    set_result(value, false, boxed(scratch));
+    release(scratch);
+}
+
+// `ok(number)`.
+pub fn answer_ok_u64(value: u64, bits: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    answer_u64(scratch, bits);
+    set_result(value, true, boxed(scratch));
+    release(scratch);
+}
+
+// The element `index` of a list of numbers.
+pub fn set_number(list: u64, index: u64, in kind: ValueKind, bits: u64) eff [Ffi[WasmtimeMemory]] {
+    set_scalar(element_of(list, index), in kind, bits);
+}
+
+// `err(code)`, a case of an `error-code` enum.
+pub fn answer_error(value: u64, code: Str) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    set_bytes(scratch, in ValueKind::Enum, in code.as_bytes());
+    set_result(value, false, boxed(scratch));
+    release(scratch);
+}
+
+// `ok(own)` of the resource `rep` of type `ty`. Answers the error, 0 on
+// success.
+pub fn give_ok(context: u64, value: u64, ty: u32, rep: u32) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let scratch = new_values(1);
+    let error = give(context, scratch, ty, rep);
+    if error == 0 {
+        set_result(value, true, boxed(scratch));
+    }
+    release(scratch);
+    error
+}
+
+// `err(last-operation-failed(error))`, as a stream whose file failed answers.
+pub fn answer_stream_failed(context: u64, value: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let inner = new_values(1);
+    let error = give(context, inner, IO_ERROR, READY);
+    if error == 0 {
+        let scratch = new_values(1);
+        set_variant(scratch, in "last-operation-failed".as_bytes(), boxed(inner));
+        set_result(value, false, boxed(scratch));
+        release(scratch);
+    }
+    release(inner);
+    error
+}

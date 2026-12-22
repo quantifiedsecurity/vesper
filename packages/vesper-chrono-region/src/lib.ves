@@ -8,11 +8,12 @@
 // or foreign code, are tracked like any other. A kernel copy into an armed
 // page (`read(2)`) fails with `EFAULT` instead of faulting.
 //
-// A fault outside every region goes to the action that was installed before,
-// which holds the signals until the next `region_arm` or `region_take_dirty`:
-// until then a store into an armed page reaches that action too
-// (https://github.com/robot-head/vesper/issues/9145). A signal that was
-// sent is delivered to that action and the signals are taken back at once.
+// A fault outside every region, and a signal that was sent, go to the action
+// that was installed before. Its handler is called from inside this module's,
+// which stays installed, so regions keep being tracked whatever the handler
+// does with its own fault. The call leaves the signal unblocked and applies no
+// mask of the earlier action's. An earlier action that is the default one is
+// restored, which ends the process.
 //
 // The handler finds the live regions in a registry at a fixed address: a
 // signal handler receives nothing but the fault. It takes no lock.
@@ -50,17 +51,19 @@ const NO_FILE: i32 = -1;
 const REGISTRY_ADDRESS: u64 = 268435456000;
 const REGISTRY_BYTES: u64 = 1048576;
 // Registry offsets: the state word, the number of slots ever used, the signal
-// actions that were there before and this module's own, whether a fault has
-// restored an earlier one, the mutex for slot claims and the slots.
+// actions that were there before, room to build this module's own, the mutex
+// for slot claims and the slots.
 const STATE_AT: u64 = 0;
 const USED_AT: u64 = 8;
 const PREVIOUS_SEGV_AT: u64 = 16;
 const PREVIOUS_BUS_AT: u64 = 176;
 const OWN_SEGV_AT: u64 = 336;
 const OWN_BUS_AT: u64 = 496;
-const RESTORED_AT: u64 = 656;
 const MUTEX_AT: u64 = 704;
 const SLOTS_AT: u64 = 896;
+// The handler words of `struct sigaction` that are not functions: the default
+// action is 0, and this one ignores the signal.
+const IGNORE_HANDLER: u64 = 1;
 // A slot: the region's first byte (0 when free), its length, its page size
 // and the address of its dirty map (one byte per page).
 const SLOT_BYTES: u64 = 32;
@@ -169,35 +172,51 @@ fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
     false
 }
 
-// Pass a fault that is not a region's on: restore the action that was there
-// before and return, which runs the faulting instruction again, now into that
-// action. The next `region_arm` or `region_take_dirty` takes the signals back.
-fn hand_on(sig: i32) eff [Ffi[TrackedSys]] {
-    let at = if sig == TrackedSys::SIGSEGV {
+// Give the signal to the action that was installed before.
+fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], Ffi[Chain]] {
+    let previous = REGISTRY_ADDRESS +% if sig == TrackedSys::SIGSEGV {
         PREVIOUS_SEGV_AT
     } else {
         PREVIOUS_BUS_AT
     };
-    let _ = TrackedSys::sigaction_raw(sig, REGISTRY_ADDRESS +% at, 0);
-    store(REGISTRY_ADDRESS +% RESTORED_AT, 1);
+    let handler = load(previous);
+    if handler > IGNORE_HANDLER {
+        let mut flags: u64 = 0;
+        TrackedSys::load_word(
+            previous +% TrackedSys::SA_FLAGS_AT,
+            inout flags,
+            TrackedSys::SA_FLAGS_BYTES,
+        );
+        // A handler for one delivery: the default action has the next one.
+        if (flags & TrackedSys::SA_RESETHAND) != 0 {
+            store(previous, 0);
+        }
+        Chain::call_previous(handler, sig, info, context);
+        return;
+    }
+    if sent && handler == IGNORE_HANDLER {
+        return;
+    }
+    // The default action, or a fault that was to be ignored, which the kernel
+    // does not allow: restore it. The faulting instruction runs again, into
+    // it; a sent signal has to be sent again.
+    let _ = TrackedSys::sigaction_raw(sig, previous, 0);
+    if sent {
+        let _ = TrackedSys::raise(sig);
+    }
 }
 
-// Async-signal-safe: loads, stores, `memset`, `mprotect` and, for a signal
-// that is not a region's, `sigaction` and `raise`.
-fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys]] {
-    // A sent signal has no instruction to run again: send it once more, to the
-    // earlier action, and take the signal back when that action returns.
-    if is_sent(info) {
-        hand_on(sig);
-        let _ = TrackedSys::raise(sig);
-        let _ = retake_signals();
-        return;
+// Async-signal-safe: loads, stores, `memset`, `mprotect`, the earlier handler
+// and, for an earlier default action, `sigaction` and `raise`.
+fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys], Ffi[Chain]] {
+    let sent = is_sent(info);
+    if !sent {
+        let address = load(info +% TrackedSys::SI_ADDR_AT);
+        if is_protection(sig, info) && !is_fetch(context, address) && service(address) {
+            return;
+        }
     }
-    let address = load(info +% TrackedSys::SI_ADDR_AT);
-    if is_protection(sig, info) && !is_fetch(context, address) && service(address) {
-        return;
-    }
-    hand_on(sig);
+    hand_on(sig, info, context, sent);
 }
 
 // ------------------------------------------------------------ installation
@@ -221,16 +240,12 @@ fn install(sig: i32, previous: u64, own: u64) -> u64 eff [Ffi[TrackedSys]] {
     let flags_at = own +% TrackedSys::SA_FLAGS_AT;
     let mut flags: u64 = 0;
     TrackedSys::load_word(flags_at, inout flags, TrackedSys::SA_FLAGS_BYTES);
-    // Without `SA_NODEFER`, and with the signal in the mask `signal` sets,
-    // `on_fault` could not deliver a sent signal again before it takes the
-    // signal back.
+    // Without `SA_NODEFER`, and with the signal in the mask `signal` sets, an
+    // earlier handler that leaves by `longjmp` would leave it blocked, and
+    // every later write to an armed page would end the process.
     let _ = TrackedSys::memset(own +% SA_MASK_AT, 0, TrackedSys::SA_FLAGS_AT -% SA_MASK_AT);
     let wanted = flags | (TrackedSys::SA_SIGINFO | TrackedSys::SA_ONSTACK | TrackedSys::SA_NODEFER);
     let _ = TrackedSys::store_word(flags_at, in wanted, TrackedSys::SA_FLAGS_BYTES);
-    take_signal(sig, own)
-}
-
-fn take_signal(sig: i32, own: u64) -> u64 eff [Ffi[TrackedSys]] {
     let (set, error) = TrackedSys::sigaction_raw(sig, own, 0);
     if set != 0 {
         return widen_u64(error);
@@ -253,19 +268,6 @@ fn install_handlers() -> u64 eff [Ffi[TrackedSys]] {
         REGISTRY_ADDRESS +% PREVIOUS_BUS_AT,
         REGISTRY_ADDRESS +% OWN_BUS_AT,
     )
-}
-
-// Take the signals back after a fault that was not a region's handed them on.
-fn retake_signals() -> u64 eff [Ffi[TrackedSys]] {
-    if load(REGISTRY_ADDRESS +% RESTORED_AT) == 0 {
-        return OK;
-    }
-    store(REGISTRY_ADDRESS +% RESTORED_AT, 0);
-    let segv = take_signal(TrackedSys::SIGSEGV, REGISTRY_ADDRESS +% OWN_SEGV_AT);
-    if segv != OK {
-        return segv;
-    }
-    take_signal(TrackedSys::SIGBUS, REGISTRY_ADDRESS +% OWN_BUS_AT)
 }
 
 // Wait for the thread that mapped the registry to finish installing.
@@ -465,10 +467,6 @@ fn protect(address: u64, len: u64, prot: i32) -> u64 eff [Ffi[TrackedSys]] {
 
 // Start an epoch: forget every recorded write and track from now.
 pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
-    let retaken = retake_signals();
-    if retaken != OK {
-        return retaken;
-    }
     let pages = page_count(handle);
     let dirty = load(load(handle +% REGION_SLOT) +% SLOT_DIRTY);
     keep_faults(handle, dirty, pages);
@@ -486,12 +484,6 @@ pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
 pub fn region_take_dirty(handle: u64, inout pages: ChunkSeq[u64]) -> u64 eff [Ffi[TrackedSys]] {
     if load(handle +% REGION_ARMED) == 0 {
         return region_arm(handle);
-    }
-    // An earlier handler that recovered from a fault outside every region
-    // still holds the signals.
-    let retaken = retake_signals();
-    if retaken != OK {
-        return retaken;
     }
     let base = region_base(handle);
     let page = load(handle +% REGION_PAGE);

@@ -677,6 +677,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-vasm", "tests/executable/asm-1"),
     ("vesper-vault", H3_BUILDS),
     (
+        "vesper-wasi-host",
+        "deterministic WASI 0.2 host in packages/vesper-wasi-host",
+    ),
+    (
         "vesper-wasmtime",
         "standalone Wasmtime C API bindings in packages/vesper-wasmtime",
     ),

@@ -1,8 +1,10 @@
-"""Check `@vesper/wasmtime` against the real Wasmtime C API.
+"""Check `@vesper/wasmtime` and `@vesper/wasi-host` against the Wasmtime C API.
 
-Downloads the pinned C API release, builds `tests/wasmtime/components` with the
-workspace compiler against its `libwasmtime`, and runs it. The program's exit
-status is the number of the first check that fails. Linux x86-64 only.
+Downloads the pinned C API release, builds each package under `tests/wasmtime`
+with the workspace compiler against its `libwasmtime`, and runs it from the
+workspace root. A program's exit status is the number of the first check that
+fails. The WASI host's program is given a directory tree to guard, with files
+and symbolic links that try to lead out of it. Linux x86-64 only.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
@@ -13,7 +15,27 @@ _RELEASE = "v51.0.1"
 _ARCHIVE = "wasmtime-" + _RELEASE + "-x86_64-linux-c-api"
 _URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + _RELEASE + "/" + _ARCHIVE + ".tar.xz"
 _ARCHIVE_SHA256 = "a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede"
-_PACKAGE = "tests/wasmtime/components"
+_BINDINGS_PACKAGE = "tests/wasmtime/components"
+_WASI_PACKAGE = "tests/wasmtime/wasi"
+# The files of the tree `tests/wasmtime/wasi` reads, by path beneath it.
+_TREE_FILES = {
+    "in/Zed": "z",
+    "in/schema.txt": "alpha: u32\nbeta: string\n",
+    "in/sub/deep.txt": "deep",
+    "outside/secret": "SECRET",
+}
+_TREE_DIRECTORIES = ["in/sub", "out", "outside"]
+# Its symbolic links, by path, to what each points at. A target that starts with
+# `@` is absolute, beneath the tree itself.
+_TREE_LINKS = {
+    "in/link-absolute": "@outside/secret",
+    "in/link-dots": "sub/../schema.txt",
+    "in/link-inside": "schema.txt",
+    "in/link-outside": "../outside/secret",
+    "in/link-proc": "/proc/self/environ",
+    "in/loop": "loop",
+    "out/link-escape": "../outside/created",
+}
 _LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 
 def _c_api_libraries(ctx: TaskContext, work: str) -> str:
@@ -26,25 +48,39 @@ def _c_api_libraries(ctx: TaskContext, work: str) -> str:
     check(ctx, "tar", ["-xJf", archive, "-C", work], work)
     return work + "/" + _ARCHIVE + "/lib"
 
+def _wasi_tree(ctx: TaskContext, work: str) -> str:
+    """Build the directory tree the WASI host is tested against."""
+    tree = work + "/tree"
+    for directory in _TREE_DIRECTORIES:
+        ctx.std.fs.create_dir_all(tree + "/" + directory)
+    for path, text in _TREE_FILES.items():
+        ctx.std.fs.write(tree + "/" + path, text)
+    for path, target in _TREE_LINKS.items():
+        pointed = tree + "/" + target[1:] if target.startswith("@") else target
+        check(ctx, "ln", ["-s", pointed, tree + "/" + path], work)
+    return tree
+
 def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
     work = scratch_dir(ctx, "vesper-wasmtime-c-api-")
     libraries = _c_api_libraries(ctx, work)
-    program = work + "/components"
-    check(ctx, compiler, ["build", root + "/" + _PACKAGE, "-o", program, "--link-search", libraries], root)
     environment = {_LOADER_PATH_VARIABLE: libraries}
-    status = command(ctx, program, [], root, environment).status()
-    if not status.success:
-        ctx.std.io.stderr.write("wasmtime bindings: check %d failed\n" % exit_code(status))
-        return 1
+    runs = {_BINDINGS_PACKAGE: [], _WASI_PACKAGE: [_wasi_tree(ctx, work)]}
+    for package, arguments in runs.items():
+        program = work + "/" + package.rsplit("/", 1)[1]
+        check(ctx, compiler, ["build", root + "/" + package, "-o", program, "--link-search", libraries], root)
+        status = command(ctx, program, arguments, root, environment).status()
+        if not status.success:
+            ctx.std.io.stderr.write("wasmtime bindings: %s check %d failed\n" % (package, exit_code(status)))
+            return 1
     ctx.std.io.stdout.write("wasmtime bindings: every check passed\n")
     return 0
 
 test_wasmtime_bindings = task(
     kind = "test-wasmtime-bindings",
     group = ["acceptance"],
-    summary = "Run the @vesper/wasmtime checks against the pinned Wasmtime C API",
+    summary = "Run the Wasmtime package checks against the pinned C API",
     implementation = _test_wasmtime_bindings,
     args = {"compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler.")},
 )

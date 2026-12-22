@@ -10,9 +10,9 @@
 // Every instruction is checked by assembling it for the routine's target, a
 // `role.reg` operand by the routine's ledger, and each parameter's register
 // by the target's calling convention. A symbol an instruction names must be
-// defined by the same file for the same target. The hazard sigils, the write
-// lists of instructions and the `clobbers` and `preserves` lists are not
-// checked.
+// defined by the same file for the same target. `check.ves` checks each
+// routine's write lists, register lists, frame and calls. The hazard sigils
+// are not checked.
 
 use @vesper/asm::{
     ARCH_AARCH64,
@@ -22,6 +22,35 @@ use @vesper/asm::{
     assemble,
     error_text,
     register_info,
+};
+use self::check::{
+    FINDING_ALIGN,
+    FINDING_CALL_WRITES,
+    FINDING_CLOBBER,
+    FINDING_NONE,
+    FINDING_PRESERVE,
+    FINDING_RETURN,
+    FINDING_STACK,
+    FINDING_STUB,
+    FINDING_SWITCH,
+    FINDING_WRITES,
+    FRAME_ORDINARY,
+    FRAME_STUB,
+    FRAME_SWITCH,
+    LINE_EXPORT,
+    LINE_INSTRUCTION,
+    LINE_LABEL,
+    Line,
+    Program,
+    Routine,
+    Set,
+    check,
+    new_program,
+    no_registers,
+    put_registers,
+    register_set,
+    result_register,
+    union,
 };
 use self::symbols::{add_import, add_references, add_symbol, new_assembly, resolves};
 pub use self::symbols::{
@@ -57,6 +86,9 @@ const ERROR_TAG: u64 = 18;
 const ERROR_POINTER_ALIGN: u64 = 19;
 const ERROR_LABEL: u64 = 20;
 const ERROR_ALIGNMENT: u64 = 21;
+const ERROR_FRAME: u64 = 22;
+// A routine whose registers or stack the checks refuse.
+const ERROR_CHECK: u64 = 23;
 
 // The scalar types of fields, parameters and results: unsigned then signed
 // integers, each in order of size, then `usize`.
@@ -136,6 +168,16 @@ const CONTROL_16: Str = "fnstcw fldcw";
 const VECTOR_MOVES: Str = "movaps movups movdqa movdqu";
 const SIGILS: Str = ">> !! ~~";
 const ROLE_KINDS: Str = "in out inout pin scratch";
+// The positions of `out` and `scratch` in ROLE_KINDS.
+const ROLE_OUT: u64 = 1;
+const ROLE_SCRATCH: u64 = 4;
+const FLAGS_ONLY: Str = "?";
+const FLAGS_WORD: Str = "flags";
+const CALL_LIST: Str = "caller_saved";
+const FRAME_CONTEXT_SWITCH: Str = "context_switch";
+const FRAME_ENTRY_STUB: Str = "entry_stub";
+const SWITCHES_PROPERTY: Str = "switches_stack";
+const TRUE_WORD: Str = "true";
 const REGISTER_LISTS: Str = "clobbers preserves";
 
 const ASCII_COLON: u8 = 58;
@@ -161,8 +203,14 @@ copy struct VasmError {
     // The range of the source the message names.
     start: u64,
     end: u64,
-    // The assembler's error, for ERROR_ASSEMBLY.
+    // The assembler's error, for ERROR_ASSEMBLY, or the check's finding, for
+    // ERROR_CHECK.
     detail: u64,
+    // The target of a check's finding, and its registers as the two halves of
+    // a `Set`.
+    target: u64,
+    low: u64,
+    vector: u64,
 }
 
 copy struct Range {
@@ -197,12 +245,24 @@ copy struct Contract {
     count: u64,
     result: u64,
     line: u64,
+    // Whether it says `switches_stack = true`.
+    switches: bool,
 }
 
 // A ledger entry: the role `name` of register `register`.
 copy struct Role {
     name: Range,
     register: Range,
+    // Its position in ROLE_KINDS.
+    kind: u64,
+}
+
+// A routine's ledger: its roles, its register lists and its frame.
+struct Ledger {
+    roles: ChunkSeq[Role],
+    clobbers: Set,
+    preserves: Set,
+    frame: u64,
 }
 
 // `address name = target;`
@@ -219,11 +279,13 @@ copy struct Exported {
 }
 
 // The assembly text of a routine's blocks for one target: the source line of
-// each of its lines, and the labels it exports.
+// each of its lines, the labels it exports, and what the checks read, with
+// ranges of `text`.
 struct Blocks {
     text: ChunkSeq[u8],
     lines: ChunkSeq[u64],
     exports: ChunkSeq[Exported],
+    checked: ChunkSeq[Line],
 }
 
 // The `@` attributes of a routine.
@@ -251,6 +313,7 @@ struct File {
     functions: ChunkSeq[u8],
     addresses: ChunkSeq[Address],
     assembly: Assembly,
+    program: Program,
 }
 
 // What the object of a file defines, or the line and message of its first
@@ -312,6 +375,7 @@ pub fn assemble_file(in source: Slice[u8]) -> AssembledFile {
             functions: _,
             addresses: _,
             assembly,
+            program: _,
         } = file;
         AssembledFile { ok: true, assembly, line: 0, message: ChunkSeq::new[u8]() }
     } with {
@@ -365,7 +429,11 @@ pub fn triple_target(in triple: Slice[u8]) -> u64 {
 // ---------------------------------------------------------- errors
 
 fn fail[T](code: u64, line: u64, at: Range) -> T eff [Fail[VasmError]] {
-    Fail::raise(VasmError { code, line, start: at.start, end: at.end, detail: 0 })
+    Fail::raise(plain_error(code, line, at))
+}
+
+fn plain_error(code: u64, line: u64, at: Range) -> VasmError {
+    VasmError { code, line, start: at.start, end: at.end, detail: 0, target: 0, low: 0, vector: 0 }
 }
 
 fn fail_token[T](code: u64, token: Token) -> T eff [Fail[VasmError]] {
@@ -374,7 +442,7 @@ fn fail_token[T](code: u64, token: Token) -> T eff [Fail[VasmError]] {
 
 // `fail` and `fail_token` where no value is wanted.
 fn refuse(code: u64, line: u64, at: Range) eff [Fail[VasmError]] {
-    Fail::raise(VasmError { code, line, start: at.start, end: at.end, detail: 0 });
+    Fail::raise(plain_error(code, line, at));
 }
 
 fn refuse_token(code: u64, token: Token) eff [Fail[VasmError]] {
@@ -485,10 +553,62 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
         put(inout m, in "the targets are x86_64 (sysv, win64) and aarch64 (aapcs64)");
     } else if e.code == ERROR_PARAMETERS {
         put_quoted(inout m, in "", in source, at, in " has more parameters than registers");
+    } else if e.code == ERROR_FRAME {
+        put_quoted(
+            inout m,
+            in "routine ",
+            in source,
+            at,
+            in " needs both `switches_stack = true` and `frame : context_switch`, or neither",
+        );
+    } else if e.code == ERROR_CHECK {
+        put_finding(inout m, in source, e);
     } else {
         put(inout m, in "a file starts with `module package::name;`");
     }
     Lowered { ok: false, text: ChunkSeq::new[u8](), line: e.line, message: m }
+}
+
+// The message of a check's finding.
+fn put_finding(inout m: ChunkSeq[u8], in source: Slice[u8], e: VasmError) {
+    let at = Range { start: e.start, end: e.end };
+    let registers = Set { low: e.low, vector: e.vector };
+    if e.detail == FINDING_CALL_WRITES {
+        put(inout m, in "the left side of a call is `caller_saved` (E0837)");
+        return;
+    }
+    if e.detail == FINDING_WRITES {
+        if e.low == 0 && e.vector == 0 {
+            put(inout m, in "this statement writes no register, so its left side names none");
+        } else {
+            put(inout m, in "the left side of this statement names exactly ");
+            put_registers(inout m, e.target, registers);
+        }
+        put(inout m, in " (E0837)");
+        return;
+    }
+    put_quoted(inout m, in "routine ", in source, at, in "");
+    if e.detail == FINDING_PRESERVE {
+        put(inout m, in " does not preserve ");
+        put_registers(inout m, e.target, registers);
+        put(inout m, in " (E0839)");
+    } else if e.detail == FINDING_CLOBBER {
+        put(inout m, in " changes ");
+        put_registers(inout m, e.target, registers);
+        put(inout m, in ", which is neither an output nor in its `clobbers` (E0839)");
+    } else if e.detail == FINDING_SWITCH {
+        put(inout m, in " does not save ");
+        put_registers(inout m, e.target, registers);
+        put(inout m, in " to one frame and reload it from the same slot of another (E0839)");
+    } else if e.detail == FINDING_STACK {
+        put(inout m, in " leaves the stack pointer moved (E0839)");
+    } else if e.detail == FINDING_RETURN {
+        put(inout m, in " does not return to its caller's address (E0839)");
+    } else if e.detail == FINDING_ALIGN {
+        put(inout m, in " makes this call with the stack not 16-byte aligned");
+    } else if e.detail == FINDING_STUB {
+        put(inout m, in " is an entry stub, so every path in it ends in a trap");
+    }
 }
 
 // ---------------------------------------------------------- tokens
@@ -893,15 +1013,20 @@ fn parse_contract(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
     if result == NO_SCALAR && !is(in source, ty, in "Unit") {
         refuse_token(ERROR_UNSUPPORTED, ty);
     }
+    let mut switches = false;
     loop {
         if eat(inout file, in source, in ";") {
             break;
         }
-        let _ = word(inout file);
+        let property = word(inout file);
         expect(inout file, in source, in "=");
-        let _ = take(inout file);
+        let held = take(inout file);
+        if is(in source, property, in SWITCHES_PROPERTY) {
+            switches = is(in source, held, in TRUE_WORD);
+        }
     }
-    file.contracts.push(Contract { name: range_of(name), first, count, result, line: name.line });
+    file.contracts
+        .push(Contract { name: range_of(name), first, count, result, line: name.line, switches });
 }
 
 // ---------------------------------------------------------- routines
@@ -1012,17 +1137,49 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     }
 }
 
+// The registers the list after `[` names, up to `]`.
+fn parse_registers(
+    inout file: File,
+    in source: Slice[u8],
+    in roles: Slice[Role],
+    target: u64,
+) -> Set eff [Fail[VasmError]] {
+    let mut set = no_registers();
+    loop {
+        if eat(inout file, in source, in "]") {
+            break;
+        }
+        let token = word(inout file);
+        let name = without_role(in source, in roles, target, token);
+        let named = register_set(target, in source[name.start..name.end]);
+        if named.low == 0 && named.vector == 0 {
+            refuse_token(ERROR_UNKNOWN_NAME, token);
+        }
+        set = union(set, named);
+        if !eat(inout file, in source, in ",") {
+            expect(inout file, in source, in "]");
+            break;
+        }
+    }
+    set
+}
+
 // The ledger: `kind name : type = register`, the register lists and the
 // frame.
-fn parse_ledger(inout file: File, in source: Slice[u8]) -> ChunkSeq[Role] eff [Fail[VasmError]] {
+fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
+    eff [Fail[VasmError]] {
     let mut roles = ChunkSeq::new[Role]();
+    let mut clobbers = no_registers();
+    let mut preserves = no_registers();
+    let mut frame = FRAME_ORDINARY;
     expect(inout file, in source, in "{");
     loop {
         if eat(inout file, in source, in "}") {
             break;
         }
         let kind = word(inout file);
-        if listed(in source, range_of(kind), in ROLE_KINDS) != NOT_FOUND {
+        let role = listed(in source, range_of(kind), in ROLE_KINDS);
+        if role != NOT_FOUND {
             let name = word(inout file);
             expect(inout file, in source, in ":");
             loop {
@@ -1034,14 +1191,28 @@ fn parse_ledger(inout file: File, in source: Slice[u8]) -> ChunkSeq[Role] eff [F
                 }
             }
             let register = word(inout file);
-            roles.push(Role { name: range_of(name), register: range_of(register) });
+            roles.push(
+                Role { name: range_of(name), register: range_of(register), kind: role },
+            );
         } else if listed(in source, range_of(kind), in REGISTER_LISTS) != NOT_FOUND {
             expect(inout file, in source, in ":");
             expect(inout file, in source, in "[");
-            skip_past(inout file, in source, in "[", in "]");
+            let set = parse_registers(inout file, in source, in roles.as_slice(), target);
+            if is(in source, kind, in "clobbers") {
+                clobbers = union(clobbers, set);
+            } else {
+                preserves = union(preserves, set);
+            }
         } else if is(in source, kind, in "frame") {
             expect(inout file, in source, in ":");
-            let _ = word(inout file);
+            let written = word(inout file);
+            frame = if is(in source, written, in FRAME_CONTEXT_SWITCH) {
+                FRAME_SWITCH
+            } else if is(in source, written, in FRAME_ENTRY_STUB) {
+                FRAME_STUB
+            } else {
+                fail_token(ERROR_UNSUPPORTED, written)
+            };
             if eat(inout file, in source, in "(") {
                 skip_past(inout file, in source, in "(", in ")");
             }
@@ -1049,7 +1220,7 @@ fn parse_ledger(inout file: File, in source: Slice[u8]) -> ChunkSeq[Role] eff [F
             refuse_token(ERROR_SYNTAX, kind);
         }
     }
-    roles
+    Ledger { roles, clobbers, preserves, frame }
 }
 
 fn role_named(in source: Slice[u8], in roles: Slice[Role], name: Range) -> u64 {
@@ -1134,6 +1305,7 @@ fn parse_blocks(
     let mut text = ChunkSeq::new[u8]();
     let mut lines = ChunkSeq::new[u64]();
     let mut exports = ChunkSeq::new[Exported]();
+    let mut checked = ChunkSeq::new[Line]();
     expect(inout file, in source, in "{");
     loop {
         let first = peek(in file);
@@ -1156,15 +1328,39 @@ fn parse_blocks(
                 skip_past(inout file, in source, in "[", in "]");
             }
             expect(inout file, in source, in ":");
+            let start = text.len();
             put_range(inout text, in source, range_of(label));
+            checked.push(
+                Line {
+                    kind: if exported { LINE_EXPORT } else { LINE_LABEL },
+                    start,
+                    end: text.len(),
+                    source_line: first.line,
+                    written: no_registers(),
+                    calls: false,
+                    stores: false,
+                },
+            );
             put(inout text, in ":\n");
         } else {
-            statement(inout file, in source, in roles, target, inout text);
+            let start = text.len();
+            let left = statement(inout file, in source, in roles, target, inout text);
+            checked.push(
+                Line {
+                    kind: LINE_INSTRUCTION,
+                    start,
+                    end: text.len(),
+                    source_line: first.line,
+                    written: left.written,
+                    calls: left.calls,
+                    stores: left.stores,
+                },
+            );
             put(inout text, in "\n");
         }
         lines.push(first.line);
     }
-    Blocks { text, lines, exports }
+    Blocks { text, lines, exports, checked }
 }
 
 fn emit_routine(
@@ -1176,13 +1372,16 @@ fn emit_routine(
     exported: bool,
     align: u64,
 ) eff [Fail[VasmError]] {
-    let roles = parse_ledger(inout file, in source);
+    let ledger = parse_ledger(inout file, in source, target);
     let contract = match file.contracts.try_get(index) {
         Option::Some(c) => c,
         Option::None => return fail_token(ERROR_NO_CONTRACT, name),
     };
-    check_bindings(in file, in source, in roles.as_slice(), contract, target);
-    let blocks = parse_blocks(inout file, in source, in roles.as_slice(), target);
+    if ledger.frame != FRAME_STUB && (ledger.frame == FRAME_SWITCH) != contract.switches {
+        refuse_token(ERROR_FRAME, name);
+    }
+    check_bindings(in file, in source, in ledger.roles.as_slice(), contract, target);
+    let blocks = parse_blocks(inout file, in source, in ledger.roles.as_slice(), target);
     let done = assemble(arch_of(target), in blocks.text.as_slice());
     if done.error != ERROR_NONE {
         let line = if done.line == 0 {
@@ -1190,13 +1389,9 @@ fn emit_routine(
         } else {
             blocks.lines.try_get(done.line -% 1).unwrap_or(name.line)
         };
-        Fail::raise(VasmError {
-            code: ERROR_ASSEMBLY,
-            line,
-            start: name.start,
-            end: name.end,
-            detail: done.error,
-        });
+        let mut refused = plain_error(ERROR_ASSEMBLY, line, range_of(name));
+        refused.detail = done.error;
+        Fail::raise(refused);
     }
     // The routine's symbol covers the code up to its first exported label,
     // and each exported label's the code up to the next. The pieces are
@@ -1249,6 +1444,7 @@ fn emit_routine(
         from = to;
         next = next +% 1;
     }
+    add_routine(inout file.program, in source, in ledger, in blocks, name, contract, target);
     put_function(
         inout file.functions,
         in file.params.as_slice(),
@@ -1256,6 +1452,63 @@ fn emit_routine(
         in source,
         contract,
         target,
+    );
+}
+
+// What the checks read of one routine for one target.
+fn add_routine(
+    inout program: Program,
+    in source: Slice[u8],
+    in ledger: Ledger,
+    in blocks: Blocks,
+    name: Token,
+    contract: Contract,
+    target: u64,
+) {
+    let mut outputs = if contract.result == NO_SCALAR {
+        no_registers()
+    } else {
+        result_register(target)
+    };
+    let mut clobbers = ledger.clobbers;
+    for i in 0..ledger.roles.len() {
+        if let Option::Some(role) = ledger.roles.try_get(i) {
+            let held = register_set(target, in source[role.register.start..role.register.end]);
+            if role.kind == ROLE_OUT {
+                outputs = union(outputs, held);
+            } else if role.kind == ROLE_SCRATCH {
+                clobbers = union(clobbers, held);
+            }
+        }
+    }
+    let name_start = program.text.len();
+    program.text.extend(in source[name.start..name.end]);
+    let base = program.text.len();
+    program.text.extend(in blocks.text.as_slice());
+    let first = program.lines.len();
+    for i in 0..blocks.checked.len() {
+        if let Option::Some(line) = blocks.checked.try_get(i) {
+            let mut moved = line;
+            moved.start = base +% line.start;
+            moved.end = base +% line.end;
+            program.lines.push(moved);
+        }
+    }
+    program.routines.push(
+        Routine {
+            target,
+            name_start,
+            name_end: base,
+            source_start: name.start,
+            source_end: name.end,
+            source_line: name.line,
+            first,
+            count: blocks.checked.len(),
+            outputs,
+            clobbers,
+            preserves: ledger.preserves,
+            frame: ledger.frame,
+        },
     );
 }
 
@@ -1327,13 +1580,9 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
             }
             let done = assemble(arch_of(target), in text.as_slice());
             if done.error != ERROR_NONE {
-                Fail::raise(VasmError {
-                    code: ERROR_ASSEMBLY,
-                    line: address.line,
-                    start: address.name.start,
-                    end: address.name.end,
-                    detail: done.error,
-                });
+                let mut refused = plain_error(ERROR_ASSEMBLY, address.line, address.name);
+                refused.detail = done.error;
+                Fail::raise(refused);
             }
             let symbol = add_symbol(
                 inout file.assembly,
@@ -1470,6 +1719,16 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
             }
         }
     }
+    let found = check(in file.program);
+    if found.kind != FINDING_NONE {
+        let at = Range { start: found.source_start, end: found.source_end };
+        let mut refused = plain_error(ERROR_CHECK, found.source_line, at);
+        refused.detail = found.kind;
+        refused.target = found.target;
+        refused.low = found.registers.low;
+        refused.vector = found.registers.vector;
+        Fail::raise(refused);
+    }
 }
 
 fn parse_address(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
@@ -1550,6 +1809,7 @@ fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
         functions: ChunkSeq::new[u8](),
         addresses: ChunkSeq::new[Address](),
         assembly: new_assembly(),
+        program: new_program(),
     };
     parse_file(inout file, in source);
     file
@@ -1607,6 +1867,15 @@ struct Statement {
     place: Range,
     // The words left of `<-`.
     written: ChunkSeq[u64],
+    // Whether the spine is `?`, which writes only flags.
+    flags_only: bool,
+}
+
+// What a statement's left side names.
+copy struct LeftSide {
+    written: Set,
+    calls: bool,
+    stores: bool,
 }
 
 fn operand_count(in s: Statement) -> u64 {
@@ -1710,7 +1979,8 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
     let mut place = Range { start: 0, end: 0 };
     let mut written = ChunkSeq::new[u64]();
     let first = token_at(in file, i);
-    if is(in source, first, in "?") || is(in source, first, in "--") {
+    let flags_only = is(in source, first, in FLAGS_ONLY);
+    if flags_only || is(in source, first, in "--") {
         spine = SPINE_NONE;
         i = i +% 1;
     } else if starts_place(in file, in source, i) {
@@ -1774,7 +2044,36 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
     if !width_fits(in source, name, width) {
         refuse_token(ERROR_TAG, mnemonic);
     }
-    Statement { spine, mnemonic, name, width, operands, place, written }
+    Statement { spine, mnemonic, name, width, operands, place, written, flags_only }
+}
+
+fn left_side(
+    in file: File,
+    in source: Slice[u8],
+    in roles: Slice[Role],
+    target: u64,
+    in s: Statement,
+) -> LeftSide eff [Fail[VasmError]] {
+    let mut written = if s.flags_only {
+        register_set(target, in FLAGS_WORD.as_bytes())
+    } else {
+        no_registers()
+    };
+    let mut calls = false;
+    for i in 0..s.written.len() {
+        let token = token_at(in file, s.written.try_get(i).unwrap_or(0));
+        if is(in source, token, in CALL_LIST) {
+            calls = true;
+            continue;
+        }
+        let name = without_role(in source, in roles, target, token);
+        let named = register_set(target, in source[name.start..name.end]);
+        if named.low == 0 && named.vector == 0 {
+            refuse_token(ERROR_UNKNOWN_NAME, token);
+        }
+        written = union(written, named);
+    }
+    LeftSide { written, calls, stores: s.spine == SPINE_STORE }
 }
 
 fn is_register(target: u64, in source: Slice[u8], at: Range) -> bool {
@@ -2172,15 +2471,15 @@ fn put_statement(
     }
 }
 
-// Read the statement at the cursor, the tokens of one line, and append its
-// assembly to `text`.
+// Read the statement at the cursor, the tokens of one line, append its
+// assembly to `text` and return what its left side names.
 fn statement(
     inout file: File,
     in source: Slice[u8],
     in roles: Slice[Role],
     target: u64,
     inout text: ChunkSeq[u8],
-) eff [Fail[VasmError]] {
+) -> LeftSide eff [Fail[VasmError]] {
     let from = file.pos;
     let line = peek(in file).line;
     while peek(in file).kind != TOKEN_END
@@ -2202,15 +2501,14 @@ fn statement(
     let s = parse_statement(in file, in source, from, stop);
     handle Fail[VasmError] in {
         put_statement(inout text, in file, in source, in roles, target, in s);
+        left_side(in file, in source, in roles, target, in s)
     } with {
         return v => v,
         // Errors without a line of their own are of this statement.
-        raise(e, _) => Fail::raise(VasmError {
-            code: e.code,
-            line,
-            start: e.start,
-            end: e.end,
-            detail: e.detail,
-        }),
+        raise(e, _) => {
+            let mut refused = e;
+            refused.line = line;
+            Fail::raise(refused)
+        },
     }
 }

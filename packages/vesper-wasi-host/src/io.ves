@@ -1,0 +1,329 @@
+// `wasi:io`: pollables, which are ready once waited on, and the three standard
+// streams.
+// Standard input has ended. Standard output and error are kept in memory and
+// trap the guest that writes past their capacity.
+use @vesper/wasmtime::{
+    element_of,
+    host_error,
+    take_host_resource,
+    length_of,
+    new_list,
+    scalar_of,
+    value_at,
+    word_at,
+    write_byte,
+    write_word,
+    ValueKind,
+};
+use self::answers::{
+    INPUT_STREAM,
+    OUTPUT_STREAM,
+    POLLABLE,
+    READY,
+    answer_closed,
+    answer_done,
+    answer_ok_u64,
+    give,
+    rep_of,
+    set_number,
+};
+use self::reps::{CLOCK_REPS, POLLABLE_REPS, STDERR_STREAM, STDOUT_STREAM, STREAM_REPS, slot_of};
+use self::state::{
+    STDERR,
+    STDIO_CAPACITY,
+    STDOUT,
+    STREAM_LENGTH,
+    close_descriptor,
+    close_listing,
+    close_stream,
+    sleep,
+};
+use self::reps::{DESCRIPTOR_REPS, LISTING_REPS};
+use self::streams::{
+    file_blocking_flush,
+    file_check_write,
+    file_read,
+    file_write,
+    stream_at,
+    stream_ready,
+};
+
+// Where the length of a read and the bytes of a write lie, after the stream.
+const LENGTH_ARGUMENT: u64 = 1;
+const BYTES_ARGUMENT: u64 = 1;
+
+fn not_a_resource() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("not a resource of this host")
+}
+
+// The state's offset of the standard stream `rep` names, or 0.
+fn standard_output(rep: u32) -> u64 {
+    if rep == STDOUT_STREAM {
+        STDOUT
+    } else if rep == STDERR_STREAM {
+        STDERR
+    } else {
+        0
+    }
+}
+
+// The rep of the output stream in `value`, or 0.
+fn output_of(context: u64, value: u64) -> u32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    rep_of(context, value, OUTPUT_STREAM).unwrap_or(0)
+}
+
+// The file stream that `rep` names, or 0 for a standard stream and any other.
+fn file_stream(data: u64, rep: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    match slot_of(rep, STREAM_REPS) {
+        Option::Some(slot) => stream_at(data, slot),
+        Option::None => 0,
+    }
+}
+
+// Closes what a resource the guest drops held open.
+pub fn drop_resource(data: u64, context: u64, rep: u32) -> u64
+    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    match slot_of(rep, DESCRIPTOR_REPS) {
+        Option::Some(slot) => {
+            close_descriptor(data, slot);
+        },
+        Option::None => {},
+    }
+    match slot_of(rep, STREAM_REPS) {
+        Option::Some(slot) => {
+            close_stream(data, slot);
+        },
+        Option::None => {},
+    }
+    match slot_of(rep, LISTING_REPS) {
+        Option::Some(slot) => {
+            close_listing(data, slot);
+        },
+        Option::None => {},
+    }
+    0
+}
+
+// The milliseconds the pollable `value` still has to wait: none for the
+// standard streams and for a file stream, which finishes what it was asked.
+// `None` for anything that is not a pollable.
+fn wait_of(data: u64, context: u64, value: u64) -> Option[u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let rep = match rep_of(context, value, POLLABLE) {
+        Option::Some(found) => found,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    if rep >= CLOCK_REPS {
+        return Option::Some(widen_u64(rep -% CLOCK_REPS));
+    }
+    match slot_of(rep, POLLABLE_REPS) {
+        Option::Some(slot) => {
+            stream_ready(stream_at(data, slot));
+        },
+        Option::None => {},
+    }
+    Option::Some(0)
+}
+
+fn slept_too_long() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("the guest waited for longer than it may")
+}
+
+pub fn pollable_block(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    match wait_of(data, context, args) {
+        Option::Some(millis) => if !sleep(data, millis) {
+            return slept_too_long();
+        },
+        Option::None => {
+            return not_a_resource();
+        },
+    }
+    0
+}
+
+// The pollables that are ready first: all that need no wait, or, when every
+// one is a timer, the shortest after waiting for it.
+pub fn poll_all(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let count = length_of(args);
+    let mut waits = ChunkSeq::new[u64]();
+    let mut shortest: u64 = 0;
+    for i in 0..count {
+        let millis = match wait_of(data, context, element_of(args, i)) {
+            Option::Some(found) => found,
+            Option::None => {
+                return not_a_resource();
+            },
+        };
+        if i == 0 || millis < shortest {
+            shortest = millis;
+        }
+        waits.push(millis);
+    }
+    if !sleep(data, shortest) {
+        return slept_too_long();
+    }
+    let mut ready: u64 = 0;
+    for i in 0..count {
+        if waits.try_get(i) == Option::Some(shortest) {
+            ready = ready +% 1;
+        }
+    }
+    new_list(results, ready);
+    let mut at: u64 = 0;
+    for i in 0..count {
+        if waits.try_get(i) == Option::Some(shortest) {
+            set_number(results, at, in ValueKind::U32, i);
+            at = at +% 1;
+        }
+    }
+    0
+}
+
+// `subscribe` of either kind of stream.
+pub fn stream_subscribe(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let rep = match take_host_resource(context, args) {
+        Option::Some(found) => found.rep,
+        Option::None => {
+            return not_a_resource();
+        },
+    };
+    let pollable = match slot_of(rep, STREAM_REPS) {
+        Option::Some(_) => POLLABLE_REPS +% (rep -% STREAM_REPS),
+        Option::None => READY,
+    };
+    give(context, results, POLLABLE, pollable)
+}
+
+pub fn input_read(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let rep = match rep_of(context, args, INPUT_STREAM) {
+        Option::Some(found) => found,
+        Option::None => {
+            return not_a_resource();
+        },
+    };
+    let stream = file_stream(data, rep);
+    if stream != 0 {
+        return file_read(context, stream, scalar_of(value_at(args, LENGTH_ARGUMENT)), results);
+    }
+    // Standard input has ended.
+    answer_closed(results);
+    0
+}
+
+pub fn output_check_write(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_check_write(context, file, results);
+    }
+    let stream = standard_output(rep);
+    if stream == 0 {
+        return not_a_resource();
+    }
+    let used = word_at(data +% stream +% STREAM_LENGTH);
+    let capacity = word_at(data +% STDIO_CAPACITY);
+    if used < capacity {
+        answer_ok_u64(results, capacity -% used);
+    } else {
+        answer_closed(results);
+    }
+    0
+}
+
+pub fn output_write(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_write(context, file, value_at(args, BYTES_ARGUMENT), results);
+    }
+    let stream = standard_output(rep);
+    if stream == 0 {
+        return not_a_resource();
+    }
+    let bytes = value_at(args, BYTES_ARGUMENT);
+    let count = length_of(bytes);
+    let used = word_at(data +% stream +% STREAM_LENGTH);
+    let capacity = word_at(data +% STDIO_CAPACITY);
+    if used > capacity || count > capacity -% used {
+        return host_error("write beyond the capacity of standard output");
+    }
+    let buffer = word_at(data +% stream);
+    for i in 0..count {
+        let byte = wrapping_u8(scalar_of(element_of(bytes, i)));
+        write_byte(buffer +% used +% i, byte);
+    }
+    write_word(data +% stream +% STREAM_LENGTH, used +% count);
+    answer_done(results);
+    0
+}
+
+pub fn output_blocking_flush(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_blocking_flush(context, file, results);
+    }
+    if standard_output(rep) == 0 {
+        return not_a_resource();
+    }
+    answer_done(results);
+    0
+}

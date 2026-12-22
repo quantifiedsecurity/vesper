@@ -90,13 +90,17 @@ const EXPECTED_VALUE: u8 = 9;
 const INVALID_ESCAPE: u8 = 10;
 const INVALID_NUMBER: u8 = 11;
 const OUT_OF_RANGE: u8 = 12;
-const CONTROL: u8 = 13;
-const KEY_STRING: u8 = 14;
-const LONE_SURROGATE: u8 = 15;
-const TRAILING_COMMA: u8 = 16;
-const TRAILING_CHARS: u8 = 17;
-const END_OF_HEX: u8 = 18;
-const RECURSION: u8 = 19;
+const INVALID_UNICODE: u8 = 13;
+const CONTROL: u8 = 14;
+const KEY_STRING: u8 = 15;
+const LONE_SURROGATE: u8 = 16;
+const TRAILING_COMMA: u8 = 17;
+const TRAILING_CHARS: u8 = 18;
+const END_OF_HEX: u8 = 19;
+const RECURSION: u8 = 20;
+
+// The first byte that is not ASCII: a string holding one is checked as UTF-8.
+const FIRST_NON_ASCII: u8 = 128;
 
 pub struct Doc {
     kind: ChunkSeq[u8],
@@ -345,6 +349,8 @@ fn string(
     inout cursor.{pos}: P,
 ) -> u64 {
     let start = doc.pool.len();
+    let opened = cursor.pos;
+    let mut non_ascii = false;
     loop {
         if cursor.pos >= text.len() {
             return fail(inout doc, EOF_STRING, cursor.pos);
@@ -354,6 +360,7 @@ fn string(
         if c == QUOTE {
             break;
         }
+        non_ascii = non_ascii || c >= FIRST_NON_ASCII;
         if c < SPACE {
             return fail(inout doc, CONTROL, cursor.pos);
         }
@@ -422,7 +429,20 @@ fn string(
             return fail(inout doc, INVALID_ESCAPE, cursor.pos);
         }
     }
+    // serde_json checks a string once its closing quote is read. Escapes are
+    // ASCII, so the bytes between the quotes decide it.
+    if non_ascii && !is_utf8(in text[opened..cursor.pos -% 1]) {
+        return fail(inout doc, INVALID_UNICODE, cursor.pos);
+    }
     node(inout doc, STRING, start, doc.pool.len() -% start)
+}
+
+fn is_utf8(in bytes: Slice[u8]) -> bool {
+    // The name keeps the native build from leaking the string (#9150).
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text.len() == bytes.len(),
+        Option::None => false,
+    }
 }
 
 // `deserialize_any` into a `Value`.
@@ -801,6 +821,8 @@ pub fn put_error(inout r#out: ChunkSeq[u8], in doc: Doc, in text: Slice[u8]) {
         put(inout r#out, in "invalid number");
     } else if code == OUT_OF_RANGE {
         put(inout r#out, in "number out of range");
+    } else if code == INVALID_UNICODE {
+        put(inout r#out, in "invalid unicode code point");
     } else if code == CONTROL {
         put(inout r#out, in "control character (\\u0000-\\u001F) found while parsing a string");
     } else if code == KEY_STRING {
@@ -933,5 +955,22 @@ test {
             }
         }
         !failed(in d)
+    }
+}
+
+test {
+    // Whether the one JSON string holding the byte `inner` is refused.
+    fn refuses_lone_byte(inner: u8) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        text.push(QUOTE);
+        text.push(inner);
+        text.push(QUOTE);
+        let doc = parse(in text.as_slice());
+        failed(in doc)
+    }
+
+    fn test_strings_must_be_utf8() -> bool {
+        // A lead byte with no continuation, and a continuation byte alone.
+        refuses_lone_byte(200) && refuses_lone_byte(128) && !refuses_lone_byte(65)
     }
 }
