@@ -549,11 +549,16 @@ const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
 const WARP_TLS: &str = "the transport dependencies in crates/vesper-warp-tls";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
+const CHRONO_TRACKED_HOST: &str = "the tracked arena host checks in .aspect/host-packages.axl";
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-asm",
+        "standalone package tests in packages/vesper-asm",
+    ),
     (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
@@ -569,6 +574,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-chorus-sim",
         "tests/executable/chorus-sim-1 to chorus-sim-4",
     ),
+    ("vesper-chrono-region", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-region-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-async", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-async-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-check", CHRONO_TRACKED_HOST),
     (
         "vesper-cli-platform",
         "@vesper/cli builds the platform bindings",

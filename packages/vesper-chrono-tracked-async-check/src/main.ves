@@ -1,0 +1,271 @@
+// The live checks of the asynchronous tracked arena.
+use @vesper/chrono-tracked::{
+    TrackedError,
+    TrackedCheckpoint,
+    MECHANISM_MPROTECT,
+    tracked_base,
+    tracked_read,
+    tracked_write,
+    tracked_serviced_faults,
+    tracked_release,
+    tracked_shard,
+    tracked_shared_with,
+    tracked_view_delta,
+    tracked_view_keyframe,
+};
+use @vesper/chrono-tracked-async::{
+    AsyncTrackedArena,
+    async_apply,
+    async_capture,
+    async_checkpoint,
+    async_checkpoint_shared,
+    async_close,
+    async_restore,
+    new_async_tracked,
+};
+use @vesper/chrono::ring::{FlightRecorder, new_recorder, small_config};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "asynchronous tracked arena checks passed\n";
+const SKIP: i64 = 77;
+const SHARDS: u64 = 4;
+const SHARD: u64 = 131072;
+const HEADER_ALLOWANCE: u64 = 128;
+const INDEX_BYTES: u64 = 4;
+const KEYFRAME_INTERVAL: u64 = 3;
+// Every other page of these is written: more runs than one scan batch.
+const RUN_PAGES: u64 = 300;
+
+fn poke(in tracked: AsyncTrackedArena, offset: u64, byte: u8)
+    eff [Ffi[TrackedSys], Ffi[AsyncRawSys]] {
+    let _ = AsyncRawSys::memset(tracked_base(in tracked.arena) +% offset, widen_i32(byte), 1);
+}
+
+fn one(byte: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(byte);
+    bytes
+}
+
+fn last_byte(in tracked: AsyncTrackedArena) -> u8 eff [Ffi[TrackedSys]] {
+    match tracked_read(in tracked.arena, tracked.arena.len -% 1, 1) {
+        Result::Ok(bytes) => bytes.try_get(0).unwrap_or(0),
+        Result::Err(_) => 0,
+    }
+}
+
+fn all_zero(in tracked: AsyncTrackedArena) -> bool eff [Ffi[TrackedSys]] {
+    match tracked_read(in tracked.arena, 0, tracked.arena.len) {
+        Result::Ok(bytes) => {
+            for i in 0..bytes.len() {
+                if bytes.try_get(i).unwrap_or(1) != 0 {
+                    return false;
+                }
+            }
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Write every other page: the shard per page is reported once each, and the
+// next epoch is clean without a fault the process serviced.
+fn disjoint_runs_past_one_scan_batch(page: u64) -> bool eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    let mut tracked = match new_async_tracked(RUN_PAGES *% page, page) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = run_rounds(inout tracked, page);
+    async_close(sink tracked);
+    passed
+}
+
+fn run_rounds(inout tracked: AsyncTrackedArena, page: u64) -> bool
+    eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    let byte = one(1);
+    for i in 0..RUN_PAGES / 2 {
+        match tracked_write(in tracked.arena, i *% 2 *% page, in byte.as_slice()) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+    }
+    let delta = match async_checkpoint(inout tracked) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if delta.shard_ids.len() != RUN_PAGES / 2 {
+        return false;
+    }
+    for i in 0..RUN_PAGES / 2 {
+        if widen_u64(delta.shard_ids.try_get(i).unwrap_or(0)) != i *% 2 {
+            return false;
+        }
+    }
+    match async_checkpoint(inout tracked) {
+        Result::Ok(quiet) =>
+            quiet.shard_ids.is_empty() && tracked_serviced_faults(in tracked.arena) == 0,
+        Result::Err(_) => false,
+    }
+}
+
+fn shard_byte(in view: TrackedCheckpoint, index: u64, at: u64) -> u8 eff [Ffi[TrackedSys]] {
+    match tracked_shard(in view, index) {
+        Result::Ok(found) => match found {
+            Option::Some(bytes) => bytes.try_get(at).unwrap_or(0),
+            Option::None => 0,
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+fn epochs_and_replay(page: u64) -> bool eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
+    let mut tracked = match new_async_tracked(SHARDS *% SHARD -% 1, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = shared_rounds(inout tracked, page);
+    async_close(sink tracked);
+    passed
+}
+
+fn shared_rounds(inout tracked: AsyncTrackedArena, page: u64) -> bool
+    eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
+    let initial = match async_checkpoint_shared(inout tracked) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = initial.dirty.is_empty() && second_round(inout tracked, page, in initial);
+    tracked_release(sink initial);
+    passed
+}
+
+fn second_round(inout tracked: AsyncTrackedArena, page: u64, in initial: TrackedCheckpoint) -> bool
+    eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
+    let length = tracked.arena.len;
+    poke(in tracked, 0, 1);
+    poke(in tracked, 0, 0);
+    poke(in tracked, length -% 1, 42);
+    // Two pages of one more shard, which is reported once.
+    let mut pair = ChunkSeq::new[u8]();
+    pair.push(3);
+    pair.push(4);
+    match tracked_write(in tracked.arena, SHARD +% page -% 1, in pair.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let second = match async_checkpoint_shared(inout tracked) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = replay_round(inout tracked, page, in initial, in second);
+    tracked_release(sink second);
+    passed
+}
+
+fn replay_round(
+    inout tracked: AsyncTrackedArena,
+    page: u64,
+    in initial: TrackedCheckpoint,
+    in second: TrackedCheckpoint,
+) -> bool eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    let delta = match tracked_view_delta(in second) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if delta.shard_ids.len() != 3
+        || delta.shard_ids.try_get(0).unwrap_or(9) != 0
+        || delta.shard_ids.try_get(1).unwrap_or(9) != 1
+        || delta.shard_ids.try_get(2).unwrap_or(9) != 3
+        || tracked_shared_with(in second, in initial) != 1
+        || shard_byte(in initial, 1, page) != 0
+    {
+        return false;
+    }
+    let quiet = match async_checkpoint_shared(inout tracked) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let clean = tracked_shared_with(in quiet, in second) == SHARDS && quiet.dirty.is_empty();
+    tracked_release(sink quiet);
+    if !clean {
+        return false;
+    }
+    let key = match tracked_view_keyframe(in initial) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match async_restore(inout tracked, in key) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    if !all_zero(in tracked) {
+        return false;
+    }
+    match async_apply(inout tracked, in delta) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    if last_byte(in tracked) != 42 {
+        return false;
+    }
+    match async_checkpoint(inout tracked) {
+        Result::Ok(after) => after.shard_ids.is_empty() && capture_round(inout tracked),
+        Result::Err(_) => false,
+    }
+}
+
+fn capture_round(inout tracked: AsyncTrackedArena) -> bool eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    let mut config = small_config();
+    config.snapshot_slots = SHARDS;
+    config.snapshot_image_bytes = SHARDS *% (SHARD +% INDEX_BYTES) +% HEADER_ALLOWANCE;
+    let mut recorder = match new_recorder(config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let key = match async_capture(inout tracked, inout recorder, 0, KEYFRAME_INTERVAL) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let byte = one(5);
+    match tracked_write(in tracked.arena, SHARD, in byte.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let next = match async_capture(inout tracked, inout recorder, 1, KEYFRAME_INTERVAL) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    key.image.keyframe
+        && !next.image.keyframe
+        && next.image.shard_ids.len() == 1
+        && tracked_serviced_faults(in tracked.arena) == 0
+}
+
+fn run() -> i64 eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
+    let page = AsyncRawSys::getpagesize();
+    let size = wrapping_u64(widen_i64(page));
+    match new_async_tracked(size, size) {
+        Result::Ok(probe) => async_close(sink probe),
+        Result::Err(_) => return SKIP,
+    }
+    if !disjoint_runs_past_one_scan_batch(size) {
+        return 1;
+    }
+    if !epochs_and_replay(size) {
+        return 2;
+    }
+    0
+}
+
+fn main() -> i64 eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
+    let status = run();
+    if status != 0 {
+        return status;
+    }
+    let (written, _) = AsyncRawSys::write(STDOUT, in PASSED.as_bytes());
+    if written == wrapping_i64(PASSED.len()) {
+        0
+    } else {
+        1
+    }
+}

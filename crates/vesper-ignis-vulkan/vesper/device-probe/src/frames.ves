@@ -1,0 +1,464 @@
+// A planned two-queue frame through the backend: a dispatch and a split
+// barrier on the direct queue, then copies on the compute queue that wait for
+// it.
+
+use @vesper/ignis-vulkan-device::backend::{
+    Backend,
+    Submission,
+    backend_destroy,
+    backend_new,
+    backend_pending,
+    backend_poll,
+    backend_submit,
+    backend_wait_idle,
+    submission_new,
+};
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuBuffer,
+    GpuTexture,
+    buffer_create,
+    buffer_destroy,
+    buffer_read,
+    buffer_write,
+    texture_create,
+    texture_destroy,
+    texture_info_new,
+};
+use @vesper/ignis-vulkan-device::pipeline::{ComputePipeline, compute_pipeline, pipeline_destroy};
+use @vesper/ignis-vulkan-device::queue::wait_idle;
+use @vesper/ignis-vulkan-device::work::{
+    Bind,
+    CopyWork,
+    DispatchWork,
+    Frame,
+    Pass,
+    PlaneCopy,
+    Work,
+    frame_buffer,
+    frame_new,
+    frame_pipeline,
+    frame_texture,
+};
+use @vesper/ignis-vulkan::schedule::StreamRec;
+use @vesper/ignis-vulkan::shader::{ShaderFault, Stage, compile_wgsl};
+use @vesper/ignis-vulkan::stream::{
+    BarrierRec,
+    CMD_BARRIERS,
+    CMD_EXECUTE,
+    CMD_SIGNAL,
+    CMD_WAIT,
+    cmd,
+};
+use @vesper/ignis-vulkan::translate::{
+    ACCESS_COPY_DEST,
+    ACCESS_COPY_SOURCE,
+    ACCESS_NO_ACCESS,
+    ACCESS_UNORDERED_ACCESS,
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_UNDEFINED,
+    LAYOUT_UNORDERED_ACCESS,
+    QUEUE_COMPUTE,
+    QUEUE_DIRECT,
+    SYNC_COMPUTE_SHADING,
+    SYNC_COPY,
+    SYNC_NONE,
+    SYNC_SPLIT,
+    range_all,
+};
+
+// The kernel's buffers hold `HALF_BYTES` each; the output buffer has the
+// inverted words in its first half and the copied texels in its second.
+const HALF_BYTES: u64 = 256;
+const OUTPUT_BYTES: u64 = 512;
+const EDGE: u32 = 8;
+const SEED_STEP: u8 = 11;
+const TOP_BYTE: u8 = 255;
+const TEXEL_BYTES: u64 = 4;
+const TIMEOUT_NS: u64 = 5000000000;
+const ROUNDS: u64 = 3;
+const DIRECT_TIMELINE: u64 = 0;
+const COMPUTE_TIMELINE: u64 = 1;
+const PASS_DISPATCH: u64 = 1;
+const PASS_TEXELS: u64 = 2;
+const PASS_COPY: u64 = 3;
+const ENTRY: Str = "main";
+// The kernel leaves binding 2 unbound, so what a dispatch names there is
+// ignored, even a resource the frame does not have.
+const IGNORED_RESOURCE: u64 = 99;
+const KERNEL: Str = "@group(0) @binding(0) var<storage, read> source: array<u32>; @group(0) @binding(1) var<storage, read_write> inverted: array<u32>; @group(0) @binding(3) var target: texture_storage_2d<rgba8unorm, write>; @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) { let at = id.y * 8u + id.x; inverted[at] = source[at] ^ 4294967295u; textureStore(target, vec2<i32>(id.xy), vec4<f32>(1.0, 0.0, 1.0, 1.0)); }";
+
+fn buffer_barrier(resource: u64, sync: u32, access_before: u32, access_after: u32) -> BarrierRec {
+    BarrierRec {
+        texture: false,
+        resource,
+        sync_before: sync,
+        sync_after: sync,
+        access_before,
+        access_after,
+        layout_before: LAYOUT_UNDEFINED,
+        layout_after: LAYOUT_UNDEFINED,
+        subresources: range_all(),
+    }
+}
+
+fn texture_barrier(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+) -> BarrierRec {
+    BarrierRec {
+        texture: true,
+        resource: 0,
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+        layout_before,
+        layout_after,
+        subresources: range_all(),
+    }
+}
+
+// Frame `round` of the plan; each signals `round` on both timelines. Buffer 0
+// is the input, 1 the output and 2 the second copy; texture 0 is the target.
+fn planned(round: u64) -> Submission eff [Fail[ArithOverflow]] {
+    let mut s = submission_new();
+    // The texture is discarded into general use.
+    s.barriers.push(texture_barrier(
+        SYNC_NONE,
+        SYNC_COMPUTE_SHADING,
+        ACCESS_NO_ACCESS,
+        ACCESS_UNORDERED_ACCESS,
+        LAYOUT_UNDEFINED,
+        LAYOUT_UNORDERED_ACCESS,
+    ));
+    // The split halves of its move to a copy source.
+    s.barriers.push(texture_barrier(
+        SYNC_COMPUTE_SHADING,
+        SYNC_SPLIT,
+        ACCESS_UNORDERED_ACCESS,
+        ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_COPY_SOURCE,
+    ));
+    s.barriers.push(texture_barrier(
+        SYNC_SPLIT,
+        SYNC_COPY,
+        ACCESS_UNORDERED_ACCESS,
+        ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_COPY_SOURCE,
+    ));
+    // The second half of the output is read back by a copy.
+    s.barriers.push(buffer_barrier(1, SYNC_COPY, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE));
+
+    s.cmds.push(cmd(CMD_BARRIERS, 0, 1));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_DISPATCH, 0));
+    s.cmds.push(cmd(CMD_BARRIERS, 1, 1));
+    s.cmds.push(cmd(CMD_BARRIERS, 2, 1));
+    s.cmds.push(cmd(CMD_SIGNAL, DIRECT_TIMELINE, round));
+    let direct = s.cmds.len();
+    s.cmds.push(cmd(CMD_WAIT, DIRECT_TIMELINE, round));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_TEXELS, 0));
+    s.cmds.push(cmd(CMD_BARRIERS, 3, 1));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_COPY, 0));
+    s.cmds.push(cmd(CMD_SIGNAL, COMPUTE_TIMELINE, round));
+    let rest = s.cmds.len() - direct;
+    s.streams.push(StreamRec { timeline: DIRECT_TIMELINE, first: 0, count: direct });
+    s.streams.push(StreamRec { timeline: COMPUTE_TIMELINE, first: direct, count: rest });
+    s
+}
+
+fn add_work(inout f: Frame, pipeline: u64) eff [Fail[ArithOverflow]] {
+    f.binds.push(Bind::WholeBuffer(0));
+    f.binds.push(Bind::WholeBuffer(1));
+    f.binds.push(Bind::WholeBuffer(IGNORED_RESOURCE));
+    f.binds.push(Bind::WriteTexture(0));
+    f.passes.push(Pass {
+        pass: PASS_DISPATCH,
+        work: Work::RunDispatch(DispatchWork {
+            pipeline,
+            first_bind: 0,
+            bind_count: f.binds.len(),
+            x: 1,
+            y: 1,
+            z: 1,
+        }),
+    });
+    f.passes.push(Pass {
+        pass: PASS_TEXELS,
+        work: Work::CopyTexels(PlaneCopy { src: 0, plane: 0, mip: 0, dst: 1, offset: HALF_BYTES }),
+    });
+    f.passes.push(Pass {
+        pass: PASS_COPY,
+        work: Work::CopyBytes(CopyWork {
+            src: 1,
+            src_offset: HALF_BYTES,
+            dst: 2,
+            dst_offset: 0,
+            size: HALF_BYTES,
+        }),
+    });
+}
+
+fn seed() -> ChunkSeq[u8] eff [Fail[ArithOverflow]] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut next: u8 = 1;
+    for i in 0..HALF_BYTES {
+        data.push(next);
+        next = next +% SEED_STEP;
+    }
+    data
+}
+
+fn holds(in b: GpuBuffer, at: u64, in expected: Slice[u8]) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut read = ChunkSeq::new[u8]();
+    read.resize(expected.len(), 0);
+    buffer_read(in b, at, inout read.as_slice_mut());
+    read.as_slice().eq(in expected)
+}
+
+fn results(in output: GpuBuffer, in second: GpuBuffer) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let input = seed();
+    let mut inverted = ChunkSeq::new[u8]();
+    for i in 0..input.len() {
+        inverted.push(TOP_BYTE - input[i]);
+    }
+    let mut painted = ChunkSeq::new[u8]();
+    painted.resize(HALF_BYTES, 0);
+    for i in 0..HALF_BYTES {
+        // Red and blue are full, green is empty and alpha is full.
+        if i % TEXEL_BYTES != 1 {
+            painted.set(i, TOP_BYTE);
+        }
+    }
+    holds(in output, 0, in inverted.as_slice())
+        && holds(in output, HALF_BYTES, in painted.as_slice())
+        && holds(in second, 0, in painted.as_slice())
+}
+
+// Submits `ROUNDS` frames, waiting for each, and checks what was recorded and
+// that both planner signals of each are reported in order.
+fn submit_rounds(in d: Device, inout backend: Backend, inout f: Frame) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[ArithOverflow]] {
+    let mut ok = true;
+    for i in 0..ROUNDS {
+        let round = i + 1;
+        let plan = planned(round);
+        let sent = backend_submit(in d, inout backend, inout f, in plan);
+        ok = ok && is_ok(sent.status) && !sent.uncertain;
+        ok = ok && sent.stats.split_events == 1 && sent.stats.narrowed_buffer_barriers == 1;
+        let waited = backend_wait_idle(in d, in backend, TIMEOUT_NS);
+        ok = ok && is_ok(waited) && backend_pending(in backend) == 2;
+        // Each frame discards the texture. Synchronization validation sees the
+        // earlier frame's use end at a device wait, not at a timeline wait.
+        ok = ok && is_ok(wait_idle(in d));
+        let first = backend_poll(in d, inout backend);
+        let second = backend_poll(in d, inout backend);
+        let third = backend_poll(in d, inout backend);
+        ok = ok && first.completed && second.completed && !third.completed;
+        ok = ok && first.point.value == round && second.point.value == round;
+    }
+    // A signal that does not advance is refused without submitting anything.
+    let stale = planned(1);
+    let refused = backend_submit(in d, inout backend, inout f, in stale);
+    ok && !is_ok(refused.status) && !refused.uncertain
+}
+
+fn run_rounds(in d: Device, inout backend: Backend, inout f: Frame) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[ArithOverflow] in {
+        submit_rounds(in d, inout backend, inout f)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn with_backend(in d: Device, inout f: Frame) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut kinds = ChunkSeq::new[u32]();
+    kinds.push(QUEUE_DIRECT);
+    kinds.push(QUEUE_COMPUTE);
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut backend = backend_new(in d, in kinds.as_slice());
+                let ran = run_rounds(in d, inout backend, inout f);
+                let destroyed = backend_destroy(in d, sink backend);
+                ran && is_ok(destroyed)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_objects(
+    in d: Device,
+    in input: GpuBuffer,
+    in output: GpuBuffer,
+    in second: GpuBuffer,
+    in target: GpuTexture,
+    pipeline: ComputePipeline,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let data = seed();
+    buffer_write(in input, 0, in data.as_slice());
+    let kernel = compile_wgsl(in KERNEL.as_bytes(), Stage::Compute, in ENTRY.as_bytes());
+    let mut f = frame_new();
+    let input_index = frame_buffer(inout f, in input);
+    let output_index = frame_buffer(inout f, in output);
+    let second_index = frame_buffer(inout f, in second);
+    let target_index = frame_texture(inout f, in target);
+    let pipeline_index = frame_pipeline(inout f, pipeline, in kernel.bindings.as_slice());
+    add_work(inout f, pipeline_index);
+    let numbered = input_index == 0 && output_index == 1 && second_index == 2 && target_index == 0;
+    numbered && with_backend(in d, inout f) && results(in output, in second)
+}
+
+// Each helper owns one linear object and handles its own errors, so the
+// caller's objects are never skipped by a raise.
+fn with_pipeline(
+    in d: Device,
+    in input: GpuBuffer,
+    in output: GpuBuffer,
+    in second: GpuBuffer,
+    in target: GpuTexture,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let kernel = compile_wgsl(in KERNEL.as_bytes(), Stage::Compute, in ENTRY.as_bytes());
+    let built = compute_pipeline(
+        in d,
+        in kernel.spirv.as_slice(),
+        in ENTRY.as_bytes(),
+        in kernel.bindings.as_slice(),
+    );
+    if !is_ok(built.status) {
+        return false;
+    }
+    let passed = handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                with_objects(in d, in input, in output, in second, in target, built.made)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    pipeline_destroy(in d, built.made);
+    passed
+}
+
+fn with_target(
+    in d: Device,
+    in input: GpuBuffer,
+    in output: GpuBuffer,
+    in second: GpuBuffer,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let target = texture_create(in d, texture_info_new(EDGE, EDGE));
+                let passed = with_pipeline(in d, in input, in output, in second, in target);
+                texture_destroy(in d, sink target);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_second(in d: Device, in input: GpuBuffer, in output: GpuBuffer) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let second = buffer_create(in d, HALF_BYTES, 0);
+                let passed = with_target(in d, in input, in output, in second);
+                buffer_destroy(in d, sink second);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_output(in d: Device, in input: GpuBuffer) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let output = buffer_create(in d, OUTPUT_BYTES, 0);
+                let passed = with_second(in d, in input, in output);
+                buffer_destroy(in d, sink output);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+// Whether the planned frame ran as planned.
+pub fn check_frames(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let input = buffer_create(in d, HALF_BYTES, 0);
+                let passed = with_output(in d, in input);
+                buffer_destroy(in d, sink input);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}

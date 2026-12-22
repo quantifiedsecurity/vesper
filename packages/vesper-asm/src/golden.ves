@@ -1,0 +1,179 @@
+// The assembler's bytes against LLVM's (llvm-mc), recorded in
+// data/*.golden: a function's statements separated by `;`, a tab, and the
+// bytes in hex. Fixups and refusals are checked directly.
+
+test {
+    use self::{Assembled, assemble};
+    use self::emit::{
+        ERROR_BAD_OPERANDS,
+        ERROR_DUPLICATE_LABEL,
+        ERROR_EMPTY,
+        ERROR_NONE,
+        ERROR_OUT_OF_RANGE,
+        ERROR_UNKNOWN_INSTRUCTION,
+        ERROR_UNKNOWN_LABEL,
+        FIXUP_ARM64_BRANCH,
+        FIXUP_ARM64_PAGE,
+        FIXUP_ARM64_PAGE_OFFSET,
+        FIXUP_X86_BRANCH,
+        FIXUP_X86_PCREL,
+    };
+    use self::scan::{ARCH_AARCH64, ARCH_X86_64, at};
+
+    const TAB: u8 = 9;
+    const NEWLINE: u8 = 10;
+    const HEX: Str = "0123456789abcdef";
+    const HEX_BASE: u64 = 16;
+
+    fn x86_data() -> Str {
+        include_str("data/x86_64.golden")
+    }
+
+    fn a64_data() -> Str {
+        include_str("data/aarch64.golden")
+    }
+
+    fn hex_matches(in code: ChunkSeq[u8], in want: Slice[u8]) -> bool {
+        if (code.len() *% 2) != want.len() {
+            return false;
+        }
+        let digits = HEX.as_bytes();
+        for i in 0..code.len() {
+            let byte = widen_u64(code.try_get(i).unwrap_or(0));
+            if at(in digits, byte / HEX_BASE) != at(in want, i *% 2)
+                || at(in digits, byte % HEX_BASE) != at(in want, (i *% 2) +% 1)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The first position of `c` in `data` from `from`, or the length.
+    fn next(in data: Slice[u8], from: u64, c: u8) -> u64 {
+        let mut i = from;
+        while i < data.len() && at(in data, i) != c {
+            i = i +% 1;
+        }
+        i
+    }
+
+    // Every case of a golden file assembles to its bytes, and there is at
+    // least one.
+    fn replays(arch: u64, in data: Slice[u8]) -> bool {
+        let mut i: u64 = 0;
+        let mut cases: u64 = 0;
+        while i < data.len() {
+            let tab = next(in data, i, TAB);
+            let end = next(in data, tab, NEWLINE);
+            if tab >= end {
+                return false;
+            }
+            let done = assemble(arch, in data[i..tab]);
+            if done.error != ERROR_NONE || !hex_matches(in done.code, in data[(tab +% 1)..end]) {
+                return false;
+            }
+            cases = cases +% 1;
+            i = end +% 1;
+        }
+        cases > 0
+    }
+
+    fn refuses(arch: u64, in source: Str, error: u64, line: u64) -> bool {
+        let done = assemble(arch, in source.as_bytes());
+        done.error == error && done.line == line
+    }
+
+    // Whether fixup `index` is `kind` at `offset`, naming `symbol`.
+    fn fixup(
+        in done: Assembled,
+        in source: Str,
+        index: u64,
+        offset: u64,
+        kind: u64,
+        in symbol: Str,
+    ) -> bool {
+        match done.fixups.try_get(index) {
+            Option::Some(f) =>
+                f.offset == offset
+                    && f.kind == kind
+                    && source.as_bytes()[f.symbol_start..f.symbol_end].eq(in symbol.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_x86_64_matches_llvm() -> bool {
+        replays(ARCH_X86_64, in x86_data().as_bytes())
+    }
+
+    fn test_aarch64_matches_llvm() -> bool {
+        replays(ARCH_AARCH64, in a64_data().as_bytes())
+    }
+
+    fn test_comments_and_blank_lines() -> bool {
+        let source = "// entry; not a statement\n\n  ret // done; still one\n";
+        let done = assemble(ARCH_X86_64, in source.as_bytes());
+        done.error == ERROR_NONE && hex_matches(in done.code, in "c3".as_bytes())
+    }
+
+    fn test_x86_64_fixups() -> bool {
+        let source = "call park\njmp switch\nlea rax, [rip + start]";
+        let done = assemble(ARCH_X86_64, in source.as_bytes());
+        done.error == ERROR_NONE
+            && done.fixups.len() == 3
+            && fixup(in done, in source, 0, 1, FIXUP_X86_BRANCH, in "park")
+            && fixup(in done, in source, 1, 6, FIXUP_X86_BRANCH, in "switch")
+            && fixup(in done, in source, 2, 13, FIXUP_X86_PCREL, in "start")
+    }
+
+    fn test_aarch64_fixups() -> bool {
+        let source = "bl park\nb switch\nadrp x0, start\nadd x0, x0, :lo12:start";
+        let done = assemble(ARCH_AARCH64, in source.as_bytes());
+        done.error == ERROR_NONE
+            && done.fixups.len() == 4
+            && fixup(in done, in source, 0, 0, FIXUP_ARM64_BRANCH, in "park")
+            && fixup(in done, in source, 1, 4, FIXUP_ARM64_BRANCH, in "switch")
+            && fixup(in done, in source, 2, 8, FIXUP_ARM64_PAGE, in "start")
+            && fixup(in done, in source, 3, 12, FIXUP_ARM64_PAGE_OFFSET, in "start")
+    }
+
+    // @case unknown(0, in "nop\nfrob rax", 1, 2)
+    // @case operands(0, in "push eax", 2, 1)
+    // @case widths(0, in "mov rax, ebx", 2, 1)
+    // @case unclosed(0, in "mov rax, [rsp", 2, 1)
+    // @case no_base(0, in "mov rax, [8]", 2, 1)
+    // @case immediate(0, in "add rax, 0x100000000", 3, 1)
+    // @case missing_label(0, in "jz nowhere", 4, 1)
+    // @case twice(0, in "a:\nret\na:", 5, 3)
+    // @case empty(0, in "// nothing", 6, 0)
+    // @case pair_offset(1, in "stp x0, x1, [sp, #4]", 3, 1)
+    // @case w_register(1, in "br w0", 2, 1)
+    // @case sp_register(1, in "add x0, sp, x1", 2, 1)
+    // @case two_halfwords(1, in "mov x0, #0x10001", 3, 1)
+    // @case missing_target(1, in "cbz x0, nowhere", 4, 1)
+    // @case too_large(0, in "mov rax, 18446744073709551616", 2, 1)
+    // @case local_target(0, in "jmp 1f", 4, 1)
+    // @case local_branch(1, in "b 2b", 4, 1)
+    // @case zero_add(1, in "add x0, xzr, #1", 2, 1)
+    // @case zero_compare(1, in "cmp xzr, #1", 2, 1)
+    // @case zero_move(1, in "mov sp, xzr", 2, 1)
+    // @case float_base(1, in "ldr x0, [d1]", 2, 1)
+    // @case writeback_single(1, in "ldr x0, [x0], #8", 2, 1)
+    // @case writeback_pre(1, in "str w1, [x1, #-4]!", 2, 1)
+    // @case writeback_pair(1, in "stp x0, x1, [x0, #16]!", 2, 1)
+    // @case writeback_second(1, in "ldp x1, x0, [x0], #16", 2, 1)
+    // @case load_twice(1, in "ldp x0, x0, [x1]", 2, 1)
+    // @case load_twice_float(1, in "ldp d0, d0, [x1]", 2, 1)
+    fn test_refuses(arch: u64, in source: Str, error: u64, line: u64) -> bool {
+        refuses(arch, in source, error, line)
+    }
+
+    fn test_error_codes_are_the_cases() -> bool {
+        ERROR_UNKNOWN_INSTRUCTION == 1
+            && ERROR_BAD_OPERANDS == 2
+            && ERROR_OUT_OF_RANGE == 3
+            && ERROR_UNKNOWN_LABEL == 4
+            && ERROR_DUPLICATE_LABEL == 5
+            && ERROR_EMPTY == 6
+    }
+}

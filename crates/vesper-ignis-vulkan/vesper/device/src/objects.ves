@@ -327,6 +327,8 @@ pub linear struct GpuTexture {
     info: TextureInfo,
     usage: u32,
     layouts: ChunkSeq[u32],
+    // The memory was allocated for export to another API.
+    exportable: bool,
 }
 
 // The image usages `format` supports with optimal tiling on this device,
@@ -541,7 +543,31 @@ pub fn texture_create(in d: Device, info: TextureInfo) -> GpuTexture
         * widen_u64(plane_count(info.format));
     let mut layouts: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
     layouts.resize(count, IMAGE_UNDEFINED);
-    GpuTexture { image, view, sampled_view, memory, info, usage, layouts }
+    GpuTexture { image, view, sampled_view, memory, info, usage, layouts, exportable: false }
+}
+
+// A single-mip, single-layer color texture over an image, view and exportable
+// memory that the caller made and bound for this device, which the texture
+// then owns. `usage` is the image's.
+pub fn texture_adopt_exportable(
+    image: u64,
+    view: u64,
+    memory: u64,
+    info: TextureInfo,
+    usage: u32,
+) -> GpuTexture {
+    let mut layouts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    layouts.push(IMAGE_UNDEFINED);
+    GpuTexture { image, view, sampled_view: view, memory, info, usage, layouts, exportable: true }
+}
+
+// The memory of an exportable texture, or `None`.
+pub fn texture_export_memory(in t: GpuTexture) -> Option[u64] {
+    if t.exportable {
+        Option::Some(t.memory)
+    } else {
+        Option::None
+    }
 }
 
 pub fn texture_image(in t: GpuTexture) -> u64 {
@@ -601,7 +627,7 @@ pub fn texture_set_layout(
 // Destroys the views, image and memory. The caller has waited for every
 // submission that used the texture.
 pub fn texture_destroy(in d: Device, sink t: GpuTexture) eff [Ffi[IgnisVk]] {
-    let GpuTexture { image, view, sampled_view, memory, info, usage, layouts } = t;
+    let GpuTexture { image, view, sampled_view, memory, info, usage, layouts, exportable } = t;
     if sampled_view != view {
         IgnisVk::vkDestroyImageView(d.device, sampled_view, 0);
     }
@@ -634,6 +660,20 @@ pub linear struct CommandAllocator {
 pub fn allocator_create(in d: Device, kind: u32) -> CommandAllocator
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let family = family_for(in d, kind).index;
+    let pool = pool_create(in d, family);
+    CommandAllocator {
+        pool,
+        family,
+        kind,
+        buffers: ChunkSeq::new[u64](),
+        events: ChunkSeq::new[u64](),
+    }
+}
+
+// A command pool of queue family `family`. Its owner destroys it with
+// `pool_destroy`.
+pub fn pool_create(in d: Device, family: u32) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(PoolBlock::Bytes);
     put32(inout s, PoolBlock::CreateInfo, St::CommandPoolCreateInfo);
     put32(inout s, PoolBlock::CreateInfo + CommandPoolCreateInfo::Flags, COMMAND_POOL_TRANSIENT);
@@ -648,16 +688,67 @@ pub fn allocator_create(in d: Device, kind: u32) -> CommandAllocator
     pull(inout s);
     let pool = get64(in s, PoolBlock::Handle);
     release(in s);
-    if rc < 0 {
-        return fail_with(vk_kind(rc), Call::CreateCommandPool, widen_i64(rc));
-    }
-    CommandAllocator {
-        pool,
-        family,
-        kind,
-        buffers: ChunkSeq::new[u64](),
-        events: ChunkSeq::new[u64](),
-    }
+    check(rc, Call::CreateCommandPool);
+    pool
+}
+
+// Frees the pool and its command buffers, which must not be pending.
+pub fn pool_destroy(in d: Device, pool: u64) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroyCommandPool(d.device, pool, 0);
+}
+
+// Returns every command buffer of the pool for reuse.
+pub fn pool_reset(in d: Device, pool: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
+    check(IgnisVk::vkResetCommandPool(d.device, pool, 0), Call::ResetCommandPool);
+}
+
+// A primary command buffer of `pool`.
+pub fn command_buffer_allocate(in d: Device, pool: u64) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(PoolBlock::Bytes);
+    put32(inout s, PoolBlock::Allocate, St::CommandBufferAllocateInfo);
+    put64(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandPool, pool);
+    put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::Level, COMMAND_BUFFER_PRIMARY);
+    put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandBufferCount, 1);
+    flush(in s);
+    let rc = IgnisVk::vkAllocateCommandBuffers(
+        d.device,
+        addr(in s, PoolBlock::Allocate),
+        addr(in s, PoolBlock::Handle),
+    );
+    pull(inout s);
+    let handle = get64(in s, PoolBlock::Handle);
+    release(in s);
+    check(rc, Call::AllocateCommandBuffers);
+    handle
+}
+
+// An event for a split barrier.
+pub fn event_create(in d: Device) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = block_new(PoolBlock::Bytes);
+    put32(inout s, PoolBlock::Event, St::EventCreateInfo);
+    flush(in s);
+    let rc = IgnisVk::vkCreateEvent(
+        d.device,
+        addr(in s, PoolBlock::Event),
+        0,
+        addr(in s, PoolBlock::Handle),
+    );
+    pull(inout s);
+    let handle = get64(in s, PoolBlock::Handle);
+    release(in s);
+    check(rc, Call::CreateEvent);
+    handle
+}
+
+// Resets an event on the host; no pending command may use it.
+pub fn event_reset(in d: Device, event: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
+    check(IgnisVk::vkResetEvent(d.device, event), Call::ResetEvent);
+}
+
+pub fn event_destroy(in d: Device, event: u64) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroyEvent(d.device, event, 0);
 }
 
 pub fn allocator_kind(in a: CommandAllocator) -> u32 {
@@ -707,25 +798,7 @@ pub fn allocator_ensure_buffers(in d: Device, inout a: CommandAllocator, n: u64)
 fn ensure_buffers(in d: Device, inout a: CommandAllocator, n: u64)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     while a.buffers.len() < n {
-        let mut s = block_new(PoolBlock::Bytes);
-        put32(inout s, PoolBlock::Allocate, St::CommandBufferAllocateInfo);
-        put64(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandPool, a.pool);
-        put32(
-            inout s,
-            PoolBlock::Allocate + CommandBufferAllocateInfo::Level,
-            COMMAND_BUFFER_PRIMARY,
-        );
-        put32(inout s, PoolBlock::Allocate + CommandBufferAllocateInfo::CommandBufferCount, 1);
-        flush(in s);
-        let rc = IgnisVk::vkAllocateCommandBuffers(
-            d.device,
-            addr(in s, PoolBlock::Allocate),
-            addr(in s, PoolBlock::Handle),
-        );
-        pull(inout s);
-        let handle = get64(in s, PoolBlock::Handle);
-        release(in s);
-        check(rc, Call::AllocateCommandBuffers);
+        let handle = command_buffer_allocate(in d, a.pool);
         a.buffers.push(handle);
     }
 }
@@ -760,23 +833,11 @@ fn make_events(in d: Device, inout a: CommandAllocator, n: u64)
         raise_error(Kind::Limit, Desc::EventCount, wrapping_i64(n));
     }
     while a.events.len() < n {
-        let mut s = block_new(PoolBlock::Bytes);
-        put32(inout s, PoolBlock::Event, St::EventCreateInfo);
-        flush(in s);
-        let rc = IgnisVk::vkCreateEvent(
-            d.device,
-            addr(in s, PoolBlock::Event),
-            0,
-            addr(in s, PoolBlock::Handle),
-        );
-        pull(inout s);
-        let handle = get64(in s, PoolBlock::Handle);
-        release(in s);
-        check(rc, Call::CreateEvent);
+        let handle = event_create(in d);
         a.events.push(handle);
     }
     for i in 0..n {
-        check(IgnisVk::vkResetEvent(d.device, a.events[i]), Call::ResetEvent);
+        event_reset(in d, a.events[i]);
     }
 }
 
@@ -801,9 +862,9 @@ pub fn allocator_destroy(in d: Device, sink a: CommandAllocator) eff [Ffi[IgnisV
     let CommandAllocator { pool, family, kind, buffers, events } = a;
     for i in 0..events.len() {
         match events.try_get(i) {
-            Option::Some(event) => IgnisVk::vkDestroyEvent(d.device, event, 0),
+            Option::Some(event) => event_destroy(in d, event),
             Option::None => {},
         }
     }
-    IgnisVk::vkDestroyCommandPool(d.device, pool, 0);
+    pool_destroy(in d, pool);
 }

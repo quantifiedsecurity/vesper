@@ -1,0 +1,525 @@
+// The harness of the in-memory HTTP/3 checks: the Vesper driver over two
+// Warp stream transports joined by one packet buffer, with no sockets and
+// no packet protection. A raw link swaps one driver for a bare transport, so
+// a check can write bytes no HTTP/3 peer would send.
+use @vesper/prism-h3::{
+    ClientCore,
+    EncoderCore,
+    H3ConfigAbi,
+    Huff,
+    ServerCore,
+    Settings,
+    EncoderConfig,
+    client_core_new,
+    encoder_core_new,
+    huff_new,
+    server_core_new,
+};
+use @vesper/prism-h3-warp::application::{HeaderList, headers_add, headers_new, warp_request};
+use @vesper/prism-h3-warp::driver::{Driver, driver_new, warp_client_poll, warp_server_poll};
+use @vesper/prism-h3-warp::events::{EventBatch, EventSpan, Fields, event_bytes, next_field};
+use @vesper/prism-h3-warp::streams::{
+    WarpError,
+    WarpTransport,
+    transport,
+    warp_accept,
+    warp_control,
+    warp_finish,
+    warp_open,
+    warp_read,
+    warp_receive,
+    warp_write,
+};
+use @vesper/prism-h3::core::{FLUSH_STATUS_RESET, connection_error_code};
+use @vesper/prism-h3::encoder::{enc_apply_peer_settings, enc_encode};
+use @vesper/prism-h3::frame::{settings_default, settings_write};
+use @vesper/prism-h3::varint::{put_record, put_varint_record, vput};
+use @vesper/warp::PeerParams;
+
+const BIDI_STREAMS: u64 = 64;
+const UNI_STREAMS: u64 = 16;
+// A transport keeps one slot for every stream the peer may open, and opens
+// its own out of what is left.
+const SLOTS: u64 = 2 * (BIDI_STREAMS + UNI_STREAMS);
+pub const STREAM_WINDOW: u64 = 65536;
+const CONNECTION_WINDOW: u64 = 4194304;
+pub const PACKET: u64 = 1200;
+const TURNS: u64 = 4000;
+// Large enough for any request or response a scenario reads from a raw link.
+const DISCARD_BYTES: u64 = 4096;
+
+const FIELD_SECTION: u64 = 16384;
+const TABLE_CAPACITY: u64 = 4096;
+const BLOCKED_STREAMS: u64 = 16;
+const ENTRY_SHARE: u64 = 192;
+const OUTSTANDING_SECTIONS: u64 = 256;
+
+pub const ASCII_ZERO: u64 = 48;
+pub const DECIMAL_BASE: u64 = 10;
+
+// HTTP/3 frame and stream types a raw peer writes.
+pub const FRAME_DATA: u64 = 0x00;
+pub const FRAME_HEADERS: u64 = 0x01;
+pub const FRAME_CANCEL_PUSH: u64 = 0x03;
+pub const FRAME_GOAWAY: u64 = 0x07;
+pub const FRAME_MAX_PUSH_ID: u64 = 0x0d;
+pub const STREAM_CONTROL: u64 = 0x00;
+pub const STREAM_PUSH: u64 = 0x01;
+pub const STREAM_QPACK_ENCODER: u64 = 0x02;
+pub const STREAM_QPACK_DECODER: u64 = 0x03;
+
+pub copy struct Limits {
+    stream_window: u64,
+    client_uni: u64,
+    server_uni: u64,
+    packet: u64,
+}
+
+pub fn wide_limits() -> Limits {
+    Limits {
+        stream_window: STREAM_WINDOW,
+        client_uni: UNI_STREAMS,
+        server_uni: UNI_STREAMS,
+        packet: PACKET,
+    }
+}
+
+fn params(window: u64, uni: u64) -> PeerParams {
+    PeerParams {
+        initial_max_data: CONNECTION_WINDOW,
+        initial_max_stream_data_bidi_local: window,
+        initial_max_stream_data_bidi_remote: window,
+        initial_max_stream_data_uni: window,
+        initial_max_streams_bidi: BIDI_STREAMS,
+        initial_max_streams_uni: uni,
+    }
+}
+
+pub fn h3_config() -> H3ConfigAbi {
+    H3ConfigAbi {
+        settings: Settings {
+            qpack_max_table_capacity: TABLE_CAPACITY,
+            qpack_blocked_streams: BLOCKED_STREAMS,
+            max_field_section_size: Option::Some(FIELD_SECTION),
+            enable_connect_protocol: false,
+            h3_datagram: false,
+            webtransport_max_sessions: Option::None,
+            no_rfc7540_priorities: true,
+        },
+        encoder: encoder_config(),
+        max_frame_payload: 32768,
+        max_body_bytes: 1048576,
+        max_concurrent_requests: 64,
+        max_peer_uni_streams: 8,
+        max_blocked_bytes: 65536,
+        max_stream_buffer: 2097152,
+        streaming_request_bodies: false,
+        stream_body_window: 65536,
+        max_connection_buffer: 4194304,
+        incremental_quantum: 16384,
+        work_conserving: false,
+    }
+}
+
+fn encoder_config() -> EncoderConfig {
+    EncoderConfig {
+        max_table_capacity: TABLE_CAPACITY,
+        max_entry_share: ENTRY_SHARE,
+        max_outstanding_sections: OUTSTANDING_SECTIONS,
+    }
+}
+
+fn packet_buffer(len: u64) -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(len, 0);
+    wire
+}
+
+pub struct Link {
+    cd: Driver,
+    c: ClientCore,
+    sd: Driver,
+    s: ServerCore,
+    wire: ChunkSeq[u8],
+}
+
+pub fn link_new(client: H3ConfigAbi, server: H3ConfigAbi, limits: Limits) -> Link
+    eff [Fail[WarpError]] {
+    // Each side advertises the full stream count and starts out allowed
+    // what `limits` gives it.
+    let full = params(limits.stream_window, UNI_STREAMS);
+    let client_io = transport(false, full, params(limits.stream_window, limits.client_uni), SLOTS);
+    let server_io = transport(true, full, params(limits.stream_window, limits.server_uni), SLOTS);
+    Link {
+        cd: driver_new(sink client_io, client),
+        c: client_core_new(client),
+        sd: driver_new(sink server_io, server),
+        s: server_core_new(server),
+        wire: packet_buffer(limits.packet),
+    }
+}
+
+// Exchange packets until neither side has anything to send. False when a
+// transport refused a packet or the exchange never settled.
+pub fn step(inout l.{c, cd, s, sd, wire}: Link) -> bool {
+    for _ in 0..TURNS {
+        let n = warp_client_poll(inout l.cd, inout l.c, inout l.wire.as_slice_mut());
+        if n > 0 && warp_receive(inout l.sd.io, in l.wire[0..n]) != Result::Ok(()) {
+            return false;
+        }
+        let m = warp_server_poll(inout l.sd, inout l.s, inout l.wire.as_slice_mut());
+        if m > 0 && warp_receive(inout l.cd.io, in l.wire[0..m]) != Result::Ok(()) {
+            return false;
+        }
+        if n == 0 && m == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn healthy(in l: Link) -> bool {
+    l.c.conn.error == Option::None && l.s.conn.error == Option::None
+}
+
+pub fn send(
+    inout l.{c, cd}: Link,
+    in method: Str,
+    in path: Slice[u8],
+    in extra: HeaderList,
+    in body: Slice[u8],
+) -> Option[u64] {
+    match warp_request(
+        inout l.cd,
+        inout l.c,
+        in method.as_bytes(),
+        in "https".as_bytes(),
+        in "prism.test".as_bytes(),
+        in path,
+        in "".as_bytes(),
+        in extra,
+        in body,
+        false,
+    ) {
+        Result::Ok(id) => Option::Some(id),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn get(inout l.{c, cd}: Link, in path: Str) -> Option[u64] {
+    let extra = headers_new();
+    send(inout l, in "GET", in path.as_bytes(), in extra, in "".as_bytes())
+}
+
+pub fn is_text(in batch: EventBatch, part: EventSpan, in want: Str) -> bool {
+    let got = event_bytes(in batch, part);
+    got.as_slice().eq(in want.as_bytes())
+}
+
+// Whether the fields at `cursor` carry `name` with `value`.
+pub fn has_field(in batch: EventBatch, cursor: Fields, in name: Str, in value: Str) -> bool {
+    let mut rest = cursor;
+    while rest.count > 0 {
+        let field = match next_field(in batch, inout rest) {
+            Option::Some(f) => f,
+            Option::None => return false,
+        };
+        let got_name = event_bytes(in batch, field.name);
+        let got_value = event_bytes(in batch, field.value);
+        if got_name.as_slice().eq(in name.as_bytes())
+            && got_value.as_slice().eq(in value.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_name(in batch: EventBatch, cursor: Fields, in name: Str) -> bool {
+    let mut rest = cursor;
+    while rest.count > 0 {
+        let field = match next_field(in batch, inout rest) {
+            Option::Some(f) => f,
+            Option::None => return false,
+        };
+        let got = event_bytes(in batch, field.name);
+        if got.as_slice().eq(in name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn field(inout h: HeaderList, in name: Str, in value: Str) {
+    headers_add(inout h, in name.as_bytes(), in value.as_bytes(), false);
+}
+
+// A client that writes raw bytes to a Vesper server.
+pub struct RawClient {
+    raw: WarpTransport,
+    sd: Driver,
+    s: ServerCore,
+    wire: ChunkSeq[u8],
+}
+
+pub fn raw_client(cfg: H3ConfigAbi) -> RawClient eff [Fail[WarpError]] {
+    let full = params(STREAM_WINDOW, UNI_STREAMS);
+    let server_io = transport(true, full, full, SLOTS);
+    let mut raw = transport(false, full, full, SLOTS);
+    // Nothing is acknowledged, so a stream the server stopped stays
+    // readable here instead of being dropped.
+    raw.track_delivery = true;
+    RawClient {
+        raw,
+        sd: driver_new(sink server_io, cfg),
+        s: server_core_new(cfg),
+        wire: packet_buffer(PACKET),
+    }
+}
+
+// Poll the server and hand what it sends to the raw side until both are
+// quiet, or the server closed the connection.
+pub fn serve(inout r.{raw, s, sd, wire}: RawClient) -> bool {
+    for _ in 0..TURNS {
+        let m = warp_server_poll(inout r.sd, inout r.s, inout r.wire.as_slice_mut());
+        if r.sd.io.closed != Option::None {
+            return true;
+        }
+        if m > 0 && warp_receive(inout r.raw, in r.wire[0..m]) != Result::Ok(()) {
+            return false;
+        }
+        let n = warp_control(inout r.raw, inout r.wire.as_slice_mut());
+        if n > 0 && warp_receive(inout r.sd.io, in r.wire[0..n]) != Result::Ok(()) {
+            return false;
+        }
+        if m == 0 && n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Write all of `data` on one stream of the raw side and deliver it.
+fn deliver(
+    inout from: WarpTransport,
+    inout to: WarpTransport,
+    inout wire: ChunkSeq[u8],
+    id: u64,
+    in data: Slice[u8],
+) -> bool {
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let sent = warp_write(inout from, id, in data[at..data.len()], inout wire.as_slice_mut());
+        if sent.len == 0 || warp_receive(inout to, in wire[0..sent.used]) != Result::Ok(()) {
+            return false;
+        }
+        at = at +% sent.len;
+    }
+    true
+}
+
+fn deliver_fin(
+    inout from: WarpTransport,
+    inout to: WarpTransport,
+    inout wire: ChunkSeq[u8],
+    id: u64,
+) -> bool {
+    warp_finish(inout from, id);
+    let n = warp_control(inout from, inout wire.as_slice_mut());
+    n > 0 && warp_receive(inout to, in wire[0..n]) == Result::Ok(())
+}
+
+// A new stream of the raw client, or a number no stream has.
+pub fn open_stream(inout t: WarpTransport, uni: bool) -> u64 {
+    match warp_open(inout t, uni) {
+        Result::Ok(id) => id,
+        Result::Err(_) => NO_STREAM,
+    }
+}
+
+pub const NO_STREAM: u64 = 18446744073709551615;
+
+pub fn write(inout r.{raw, sd.io, wire}: RawClient, id: u64, in data: Slice[u8]) -> bool {
+    deliver(inout r.raw, inout r.sd.io, inout r.wire, id, in data)
+}
+
+pub fn finish(inout r.{raw, sd.io, wire}: RawClient, id: u64) -> bool {
+    deliver_fin(inout r.raw, inout r.sd.io, inout r.wire, id)
+}
+
+// Open a unidirectional or request stream carrying `data`.
+pub fn open_with(inout r.{raw, sd.io, wire}: RawClient, uni: bool, in data: Slice[u8]) -> u64 {
+    let id = open_stream(inout r.raw, uni);
+    if id != NO_STREAM && write(inout r, id, in data) {
+        id
+    } else {
+        NO_STREAM
+    }
+}
+
+// A control stream's first bytes: its type and default SETTINGS.
+pub fn control_opening() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let _ = vput(inout bytes, STREAM_CONTROL);
+    let _ = settings_write(settings_default(), inout bytes);
+    bytes
+}
+
+pub fn open_control(inout r.{raw, sd.io, wire}: RawClient) -> u64 {
+    let bytes = control_opening();
+    open_with(inout r, true, in bytes.as_slice())
+}
+
+pub fn record(ty: u64, in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let _ = put_record(inout bytes, ty, in payload);
+    bytes
+}
+
+pub fn add_record(inout bytes: ChunkSeq[u8], ty: u64, in payload: Slice[u8]) {
+    let _ = put_record(inout bytes, ty, in payload);
+}
+
+pub fn add_varint_record(inout bytes: ChunkSeq[u8], ty: u64, value: u64) {
+    let _ = put_varint_record(inout bytes, ty, value);
+}
+
+// The error code of the server's connection error, which the transport
+// must be closed with. 0 when there is none.
+pub fn connection_code(inout r: RawClient) -> u64 {
+    if !serve(inout r) {
+        return 0;
+    }
+    match r.s.conn.error {
+        Option::Some(e) => {
+            let code = connection_error_code(e);
+            if r.sd.io.closed == Option::Some(code) {
+                code
+            } else {
+                0
+            }
+        },
+        Option::None => 0,
+    }
+}
+
+// The code the peer reset its half of `id` with.
+pub fn peer_reset(inout t: WarpTransport, id: u64) -> Option[u64] {
+    let mut sink_bytes = packet_buffer(DISCARD_BYTES);
+    let read = warp_read(inout t, id, inout sink_bytes.as_slice_mut());
+    read.reset
+}
+
+// The code of the STOP_SENDING the peer sent for our half of `id`.
+pub fn stopped(inout t: WarpTransport, id: u64) -> Option[u64] {
+    let mut wire = packet_buffer(PACKET);
+    let sent = warp_write(inout t, id, in "x".as_bytes(), inout wire.as_slice_mut());
+    if sent.status == FLUSH_STATUS_RESET {
+        Option::Some(sent.code)
+    } else {
+        Option::None
+    }
+}
+
+// A server that writes raw bytes to a Vesper client. It has sent SETTINGS.
+pub struct RawServer {
+    raw: WarpTransport,
+    cd: Driver,
+    c: ClientCore,
+    control: u64,
+    wire: ChunkSeq[u8],
+}
+
+pub fn raw_server(cfg: H3ConfigAbi) -> RawServer eff [Fail[WarpError]] {
+    let full = params(STREAM_WINDOW, UNI_STREAMS);
+    let client_io = transport(false, full, full, SLOTS);
+    let mut r = RawServer {
+        raw: transport(true, full, full, SLOTS),
+        cd: driver_new(sink client_io, cfg),
+        c: client_core_new(cfg),
+        control: NO_STREAM,
+        wire: packet_buffer(PACKET),
+    };
+    r.control = open_stream(inout r.raw, true);
+    let bytes = control_opening();
+    let _ = server_write(inout r, r.control, in bytes.as_slice());
+    r
+}
+
+pub fn server_write(inout r.{cd.io, raw, wire}: RawServer, id: u64, in data: Slice[u8]) -> bool {
+    deliver(inout r.raw, inout r.cd.io, inout r.wire, id, in data)
+}
+
+pub fn server_finish(inout r.{cd.io, raw, wire}: RawServer, id: u64) -> bool {
+    deliver_fin(inout r.raw, inout r.cd.io, inout r.wire, id)
+}
+
+// Poll the client and hand what it sends to the raw side until both are quiet.
+pub fn drive(inout r.{c, cd, raw, wire}: RawServer) -> bool {
+    for _ in 0..TURNS {
+        let n = warp_client_poll(inout r.cd, inout r.c, inout r.wire.as_slice_mut());
+        if n > 0 && warp_receive(inout r.raw, in r.wire[0..n]) != Result::Ok(()) {
+            return false;
+        }
+        while warp_accept(inout r.raw) != Option::None {}
+        let m = warp_control(inout r.raw, inout r.wire.as_slice_mut());
+        if m > 0 && warp_receive(inout r.cd.io, in r.wire[0..m]) != Result::Ok(()) {
+            return false;
+        }
+        if n == 0 && m == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// A QPACK encoder that believes the decoder allows `capacity` bytes of
+// dynamic table and `blocked` blocked streams.
+pub struct RawEncoder {
+    core: EncoderCore,
+    huff: Huff,
+}
+
+pub fn raw_encoder(blocked: u64) -> RawEncoder {
+    let mut core = encoder_core_new(encoder_config());
+    enc_apply_peer_settings(inout core, TABLE_CAPACITY, blocked);
+    RawEncoder { core, huff: huff_new() }
+}
+
+// An encoder that leaves the dynamic table alone.
+pub fn static_encoder() -> RawEncoder {
+    RawEncoder { core: encoder_core_new(encoder_config()), huff: huff_new() }
+}
+
+// The field section of `fields` for `stream`, as a HEADERS frame.
+pub fn headers_frame(
+    inout e.{core, huff}: RawEncoder,
+    stream: u64,
+    in fields: HeaderList,
+) -> ChunkSeq[u8] {
+    let block = enc_encode(
+        inout e.core,
+        in e.huff,
+        stream,
+        in fields.bytes.as_slice(),
+        in fields.meta.as_slice(),
+    );
+    record(FRAME_HEADERS, in block.as_slice())
+}
+
+// The encoder stream so far: its type and the instructions.
+pub fn encoder_stream(in e: RawEncoder) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let _ = vput(inout bytes, STREAM_QPACK_ENCODER);
+    bytes.extend(in e.core.r#out.as_slice());
+    bytes
+}
+
+// Whether a HEADERS frame from `headers_frame` needs dynamic table entries:
+// its field section's Required Insert Count is nonzero.
+pub fn needs_table(in frame: ChunkSeq[u8]) -> bool {
+    frame.try_get(FIELD_SECTION_AT).unwrap_or(0) != 0
+}
+
+// A HEADERS frame's type byte and its one-byte length.
+const FIELD_SECTION_AT: u64 = 2;

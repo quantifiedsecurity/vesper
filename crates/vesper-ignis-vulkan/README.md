@@ -162,12 +162,14 @@ checks its tables against the linked emitters.
 ## Vesper packages
 
 `vesper/core` holds the device-free logic and `vesper/device` the Vulkan
-instance, device, buffers, textures and command allocators. `vesper/scene`
+instance, device, buffers, textures, command allocators, compute and graphics
+pipelines and the backend that submits planned frames. `vesper/scene`
 holds the meshlet scene: host records, compute kernels and the frame
 declaration the planner orders. `vesper/stream` reads scene and compressed
 page data through Pulse over io_uring or epoll, or into registered 2 MiB
-pages. Their tests, the device probe and the stream probe run under
-`aspect ci test-vulkan-anvil` on lavapipe.
+pages. `vesper/presentation` holds swapchains, sync fds with their Pulse
+waiter and DMA-BUF export. Their tests and the device, stream and
+presentation probes run under `aspect ci test-vulkan-anvil` on lavapipe.
 
 ## Verification
 

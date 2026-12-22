@@ -1,0 +1,255 @@
+// The live checks of the region fault handler. Each exits the program with its
+// number when it fails.
+use @vesper/chrono-region::{
+    REGION_CAPACITY,
+    REGION_LIMIT,
+    region_arm,
+    region_base,
+    region_faults,
+    region_free,
+    region_new,
+    region_page_size,
+    region_take_dirty,
+};
+use @vesper/chrono-tracked::{TrackedError, new_unarmed, tracked_close};
+
+const STDOUT: i32 = 1;
+const SIGSEGV: i32 = 11;
+// The bits of a `waitpid` status that hold the signal that ended the child.
+const ENDING_SIGNAL: u64 = 127;
+// What ends a child that faults for ever.
+const HANG_SECONDS: u32 = 10;
+const PASSED: Str = "region fault checks passed\n";
+const OK: u64 = 0;
+const WORD_BYTES: u64 = 8;
+const WRITERS: u64 = 8;
+const PAGES: u64 = 64;
+const ROUNDS: u64 = 20;
+// A shard size that is a whole number of pages on every host.
+const SHARD: u64 = 16384;
+// What every writer of a round shares.
+const JOB_BYTES: u64 = 24;
+const JOB_GATE: u64 = 0;
+const JOB_BASE: u64 = 8;
+const JOB_PAGE: u64 = 16;
+
+fn word(address: u64) -> u64 eff [Ffi[ThreadSys]] {
+    let mut value: u64 = 0;
+    ThreadSys::load_word(address, inout value, WORD_BYTES);
+    value
+}
+
+fn put(address: u64, value: u64) eff [Ffi[ThreadSys]] {
+    // The imports store bytes: write the word low byte first.
+    for i in 0..WORD_BYTES {
+        let byte = wrapping_shr_u64(value, wrapping_u32(i *% WORD_BYTES)) & 255;
+        let _ = ThreadSys::memset(address +% i, wrapping_i32(wrapping_i64(byte)), 1);
+    }
+}
+
+// Wait for the gate, then store into every page of the region.
+fn writer(job: u64) -> u64 eff [Ffi[ThreadSys]] {
+    while word(job +% JOB_GATE) == 0 {
+        let _ = ThreadSys::sched_yield();
+    }
+    let base = word(job +% JOB_BASE);
+    let page = word(job +% JOB_PAGE);
+    for i in 0..PAGES {
+        let _ = ThreadSys::memset(base +% i *% page, 1, 1);
+    }
+    0
+}
+
+fn list(capacity: u64) -> ChunkSeq[u64] {
+    ChunkSeq::with_capacity[u64](capacity)
+}
+
+// Run the writers together; false when one could not be started or joined.
+fn race(job: u64) -> bool eff [Ffi[ThreadSys]] {
+    put(job +% JOB_GATE, 0);
+    let mut threads = list(WRITERS);
+    for _ in 0..WRITERS {
+        let mut tid: u64 = 0;
+        if ThreadSys::pthread_create(inout tid, 0, writer, job) != 0 {
+            break;
+        }
+        threads.push(tid);
+    }
+    put(job +% JOB_GATE, 1);
+    let mut joined = threads.len() == WRITERS;
+    for tid in threads.as_slice() {
+        let mut result: u64 = 0;
+        joined = ThreadSys::pthread_join(tid, inout result) == 0 && joined;
+    }
+    joined
+}
+
+fn every_page(in pages: Slice[u64]) -> bool {
+    if pages.len() != PAGES {
+        return false;
+    }
+    for i in 0..PAGES {
+        if pages.try_get(i).unwrap_or(PAGES) != i {
+            return false;
+        }
+    }
+    true
+}
+
+fn rounds(region: u64, job: u64) -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    if region_arm(region) != OK {
+        return false;
+    }
+    for round in 0..ROUNDS {
+        if !race(job) || region_faults(region) != (round +% 1) *% PAGES {
+            return false;
+        }
+        let mut pages = list(PAGES);
+        if region_take_dirty(region, inout pages) != OK || !every_page(in pages.as_slice()) {
+            return false;
+        }
+    }
+    region_faults(region) == ROUNDS *% PAGES
+}
+
+// Each page counts one fault an epoch, however many threads fault on it.
+fn simultaneous_faults_are_exact() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let page = region_page_size();
+    let mut region: u64 = 0;
+    if region_new(PAGES *% page, inout region) != OK {
+        return false;
+    }
+    let job = ThreadSys::malloc(JOB_BYTES);
+    put(job +% JOB_BASE, region_base(region));
+    put(job +% JOB_PAGE, page);
+    let passed = rounds(region, job);
+    ThreadSys::free(job);
+    let _ = region_free(region);
+    passed
+}
+
+fn fill(inout held: ChunkSeq[u64]) -> u64 eff [Ffi[TrackedSys]] {
+    let page = region_page_size();
+    for _ in 0..(REGION_CAPACITY +% 1) {
+        let mut region: u64 = 0;
+        let status = region_new(page, inout region);
+        if status != OK {
+            return status;
+        }
+        held.push(region);
+    }
+    OK
+}
+
+fn arena_is_refused() -> bool eff [Ffi[TrackedSys]] {
+    match new_unarmed(SHARD, SHARD) {
+        Result::Ok(arena) => {
+            tracked_close(sink arena);
+            false
+        },
+        Result::Err(error) => match error {
+            TrackedError::TrackedRegionLimit { limit } => limit == REGION_CAPACITY,
+            _ => false,
+        },
+    }
+}
+
+// One region past the limit is refused by name, and a freed slot is taken
+// again.
+fn the_limit_is_reported() -> bool eff [Ffi[TrackedSys]] {
+    let mut held = list(REGION_CAPACITY);
+    let mut passed = fill(inout held) == REGION_LIMIT
+        && held.len() == REGION_CAPACITY
+        && arena_is_refused();
+    match held.pop() {
+        Option::Some(region) => {
+            let _ = region_free(region);
+        },
+        Option::None => {
+            passed = false;
+        },
+    }
+    passed = passed && match new_unarmed(SHARD, SHARD) {
+        Result::Ok(arena) => {
+            tracked_close(sink arena);
+            true
+        },
+        Result::Err(_) => false,
+    };
+    for region in held.as_slice() {
+        let _ = region_free(region);
+    }
+    passed
+}
+
+// With the handlers installed, a `SIGSEGV` that `raise` sends still ends a
+// process that had no handler of its own.
+fn sent_signal_still_ends_the_process() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let mut region: u64 = 0;
+    if region_new(region_page_size(), inout region) != OK {
+        return false;
+    }
+    let child = ThreadSys::fork();
+    if child == 0 {
+        let _ = ThreadSys::raise(SIGSEGV);
+        ThreadSys::leave(0);
+    }
+    let mut status: u64 = 0;
+    let passed = child > 0
+        && ThreadSys::waitpid(child, inout status, 0) == child
+        && (status & ENDING_SIGNAL) == wrapping_u64(widen_i64(SIGSEGV));
+    let _ = region_free(region);
+    passed
+}
+
+// A handler of the program's own that returns.
+fn earlier(sig: i32) {}
+
+// In a child of its own, so that the handler is there before the region's: a
+// sent `SIGSEGV` reaches it, and writes are still tracked afterwards.
+fn tracked_after_a_sent_signal() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let _ = ThreadSys::signal(SIGSEGV, earlier);
+    let _ = ThreadSys::alarm(HANG_SECONDS);
+    let mut region: u64 = 0;
+    if region_new(region_page_size(), inout region) != OK || region_arm(region) != OK {
+        return 1;
+    }
+    let _ = ThreadSys::raise(SIGSEGV);
+    let _ = ThreadSys::memset(region_base(region), 1, 1);
+    let mut pages = list(1);
+    if region_take_dirty(region, inout pages) != OK || pages.len() != 1 {
+        return 2;
+    }
+    0
+}
+
+fn earlier_handler_keeps_tracking() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let child = ThreadSys::fork();
+    if child == 0 {
+        ThreadSys::leave(wrapping_i32(wrapping_i64(tracked_after_a_sent_signal())));
+    }
+    let mut status: u64 = 0;
+    child > 0 && ThreadSys::waitpid(child, inout status, 0) == child && status == 0
+}
+
+fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    // First: its child must install its own handler before any region exists.
+    if !earlier_handler_keeps_tracking() {
+        return 4;
+    }
+    if !simultaneous_faults_are_exact() {
+        return 1;
+    }
+    if !the_limit_is_reported() {
+        return 2;
+    }
+    if !sent_signal_still_ends_the_process() {
+        return 3;
+    }
+    let (written, _) = ThreadSys::write(STDOUT, in PASSED.as_bytes());
+    if written == wrapping_i64(PASSED.len()) {
+        0
+    } else {
+        1
+    }
+}

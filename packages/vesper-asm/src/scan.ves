@@ -1,0 +1,631 @@
+// The text of one instruction: words, numbers and operands, for both
+// architectures.
+
+pub const ARCH_X86_64: u64 = 0;
+pub const ARCH_AARCH64: u64 = 1;
+
+// Operand kinds.
+pub const OPERAND_NONE: u64 = 0;
+pub const OPERAND_REG: u64 = 1;
+pub const OPERAND_IMM: u64 = 2;
+pub const OPERAND_MEM: u64 = 3;
+pub const OPERAND_SYM: u64 = 4;
+// Text that is no operand.
+pub const OPERAND_BAD: u64 = 5;
+
+// Register classes.
+pub const CLASS_GPR: u64 = 0;
+// An x86-64 XMM register.
+pub const CLASS_XMM: u64 = 1;
+// An AArch64 `d` register.
+pub const CLASS_FP: u64 = 2;
+// AArch64 `sp`/`wsp`, which shares register number 31 with `xzr`.
+pub const CLASS_SP: u64 = 3;
+
+// Operand flags.
+pub const FLAG_GS: u64 = 1;
+pub const FLAG_RIP: u64 = 2;
+// `[..]!`
+pub const FLAG_PRE_INDEX: u64 = 4;
+// `:lo12:symbol`
+pub const FLAG_LO12: u64 = 8;
+
+// A register number that names no register.
+pub const NO_REG: u64 = 255;
+// AArch64 register number 31: `sp` or `xzr` by context.
+pub const A64_REG_31: u64 = 31;
+const A64_FRAME_POINTER: u64 = 29;
+const A64_LINK_REGISTER: u64 = 30;
+// x86-64 registers r8 to r15 are numbered 8 to 15.
+const X86_FIRST_NUMBERED: u64 = 8;
+const X86_REGISTERS: u64 = 16;
+// `rsp` cannot be an index.
+const X86_STACK_POINTER: u64 = 4;
+
+pub const BITS_8: u64 = 8;
+pub const BITS_16: u64 = 16;
+pub const BITS_32: u64 = 32;
+pub const BITS_64: u64 = 64;
+pub const BITS_128: u64 = 128;
+
+const ASCII_TAB: u8 = 9;
+const ASCII_SPACE: u8 = 32;
+const ASCII_BANG: u8 = 33;
+const ASCII_HASH: u8 = 35;
+const ASCII_DOLLAR: u8 = 36;
+const ASCII_STAR: u8 = 42;
+const ASCII_PLUS: u8 = 43;
+const ASCII_COMMA: u8 = 44;
+const ASCII_MINUS: u8 = 45;
+const ASCII_DOT: u8 = 46;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_COLON: u8 = 58;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_OPEN_BRACKET: u8 = 91;
+const ASCII_CLOSE_BRACKET: u8 = 93;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_F: u8 = 102;
+const ASCII_LOWER_X: u8 = 120;
+const ASCII_LOWER_Z: u8 = 122;
+const DECIMAL: u64 = 10;
+const HEXADECIMAL: u64 = 16;
+const ASCII_LOWER_B: u8 = 98;
+// The bytes of `0x`.
+const HEX_PREFIX_BYTES: u64 = 2;
+const U64_MAX: u64 = 18446744073709551615;
+// The largest values another digit may follow: `U64_MAX` over the base.
+const LAST_DECIMAL_PREFIX: u64 = 1844674407370955161;
+const LAST_HEX_PREFIX: u64 = 1152921504606846975;
+// The magnitude of the smallest 64-bit signed number.
+const MOST_NEGATIVE: u64 = 9223372036854775808;
+
+pub copy struct Operand {
+    kind: u64,
+    // A register, or a memory operand's base (NO_REG for none).
+    reg: u64,
+    class: u64,
+    // A register's width, or a memory operand's `ptr` size (0 when unsized).
+    bits: u64,
+    // An immediate or displacement, two's complement.
+    value: u64,
+    flags: u64,
+    // A memory operand's x86-64 index register (NO_REG for none) and the
+    // number it is multiplied by.
+    index: u64,
+    scale: u64,
+    // A symbol's range in the source.
+    start: u64,
+    end: u64,
+}
+
+pub fn no_operand() -> Operand {
+    Operand {
+        kind: OPERAND_NONE,
+        reg: NO_REG,
+        class: CLASS_GPR,
+        bits: 0,
+        value: 0,
+        flags: 0,
+        index: NO_REG,
+        scale: 1,
+        start: 0,
+        end: 0,
+    }
+}
+
+pub fn at(in text: Slice[u8], i: u64) -> u8 {
+    text.try_get(i).unwrap_or(0)
+}
+
+// Whether `text[start..end]` is `word`.
+pub fn is_word(in text: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    let want = word.as_bytes();
+    if end < start || (end -% start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if at(in text, start +% i) != at(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The position of `text[start..end]` among the space-separated words of
+// `list`, or NO_REG.
+pub fn word_index(in text: Slice[u8], start: u64, end: u64, in list: Str) -> u64 {
+    let words = list.as_bytes();
+    let mut index: u64 = 0;
+    let mut from: u64 = 0;
+    let mut i: u64 = 0;
+    while i <= words.len() {
+        if i == words.len() || at(in words, i) == ASCII_SPACE {
+            if (i -% from) == (end -% start) {
+                let mut same = true;
+                for k in 0..(end -% start) {
+                    if at(in words, from +% k) != at(in text, start +% k) {
+                        same = false;
+                    }
+                }
+                if same {
+                    return index;
+                }
+            }
+            index = index +% 1;
+            from = i +% 1;
+        }
+        i = i +% 1;
+    }
+    NO_REG
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= ASCII_ZERO && c <= ASCII_NINE
+}
+
+pub fn is_word_byte(c: u8) -> bool {
+    is_digit(c)
+        || (c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z)
+        || (c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z)
+        || c == ASCII_UNDERSCORE
+        || c == ASCII_DOT
+        || c == ASCII_DOLLAR
+}
+
+pub fn skip_spaces(in text: Slice[u8], from: u64, end: u64) -> u64 {
+    let mut i = from;
+    while i < end && (at(in text, i) == ASCII_SPACE || at(in text, i) == ASCII_TAB) {
+        i = i +% 1;
+    }
+    i
+}
+
+// The end of the word starting at `from`.
+pub fn word_end(in text: Slice[u8], from: u64, end: u64) -> u64 {
+    let mut i = from;
+    while i < end && is_word_byte(at(in text, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+// The number spelled by `text[start..end]`: decimal, or hexadecimal after
+// `0x`. None when it is not a number or does not fit a `u64`.
+pub fn number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let mut i = start;
+    let mut base = DECIMAL;
+    if (end -% start) > HEX_PREFIX_BYTES
+        && at(in text, start) == ASCII_ZERO
+        && at(in text, start +% 1) == ASCII_LOWER_X
+    {
+        base = HEXADECIMAL;
+        i = start +% HEX_PREFIX_BYTES;
+    }
+    if i >= end {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    while i < end {
+        let c = at(in text, i);
+        let mut digit: u64 = 0;
+        if is_digit(c) {
+            digit = widen_u64(c) -% widen_u64(ASCII_ZERO);
+        } else if base == HEXADECIMAL && c >= ASCII_LOWER_A && c <= ASCII_LOWER_F {
+            digit = (widen_u64(c) -% widen_u64(ASCII_LOWER_A)) +% DECIMAL;
+        } else {
+            return Option::None;
+        }
+        let limit = if base == HEXADECIMAL {
+            LAST_HEX_PREFIX
+        } else {
+            LAST_DECIMAL_PREFIX
+        };
+        if value > limit || (value *% base) > (U64_MAX -% digit) {
+            return Option::None;
+        }
+        value = (value *% base) +% digit;
+        i = i +% 1;
+    }
+    Option::Some(value)
+}
+
+// Whether `text[start..end]` refers to a numeric label: `2f` for the next
+// label `2`, `2b` for the previous one.
+pub fn is_local_reference(in text: Slice[u8], start: u64, end: u64) -> bool {
+    if end <= (start +% 1) {
+        return false;
+    }
+    let direction = at(in text, end -% 1);
+    if direction != ASCII_LOWER_F && direction != ASCII_LOWER_B {
+        return false;
+    }
+    for i in start..(end -% 1) {
+        if !is_digit(at(in text, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// `prefix` followed by a register number below `count`, or NO_REG.
+fn numbered(in text: Slice[u8], start: u64, end: u64, in prefix: Str, count: u64) -> u64 {
+    let n = prefix.as_bytes().len();
+    if (end -% start) <= n || !is_word(in text, start, start +% n, in prefix) {
+        return NO_REG;
+    }
+    match number(in text, start +% n, end) {
+        Option::Some(v) => if v < count { v } else { NO_REG },
+        Option::None => NO_REG,
+    }
+}
+
+// The x86-64 register `text[start..end]` names, or `no_operand()`.
+fn x86_register(in text: Slice[u8], start: u64, end: u64) -> Operand {
+    let mut op = no_operand();
+    op.kind = OPERAND_REG;
+    op.bits = BITS_64;
+    op.reg = word_index(in text, start, end, "rax rcx rdx rbx rsp rbp rsi rdi");
+    if op.reg != NO_REG {
+        return op;
+    }
+    op.bits = BITS_32;
+    op.reg = word_index(in text, start, end, "eax ecx edx ebx esp ebp esi edi");
+    if op.reg != NO_REG {
+        return op;
+    }
+    let xmm = numbered(in text, start, end, "xmm", X86_REGISTERS);
+    if xmm != NO_REG {
+        op.reg = xmm;
+        op.class = CLASS_XMM;
+        op.bits = BITS_128;
+        return op;
+    }
+    if at(in text, start) == at(in "r".as_bytes(), 0) {
+        let mut last = end;
+        op.bits = BITS_64;
+        if at(in text, end -% 1) == at(in "d".as_bytes(), 0) {
+            last = end -% 1;
+            op.bits = BITS_32;
+        }
+        let n = numbered(in text, start, last, "r", X86_REGISTERS);
+        if n != NO_REG && n >= X86_FIRST_NUMBERED {
+            op.reg = n;
+            return op;
+        }
+    }
+    no_operand()
+}
+
+// The AArch64 register `text[start..end]` names, or `no_operand()`.
+fn a64_register(in text: Slice[u8], start: u64, end: u64) -> Operand {
+    let mut op = no_operand();
+    op.kind = OPERAND_REG;
+    op.bits = BITS_64;
+    if is_word(in text, start, end, "sp") {
+        op.reg = A64_REG_31;
+        op.class = CLASS_SP;
+        return op;
+    }
+    if is_word(in text, start, end, "xzr") {
+        op.reg = A64_REG_31;
+        return op;
+    }
+    if is_word(in text, start, end, "wzr") {
+        op.reg = A64_REG_31;
+        op.bits = BITS_32;
+        return op;
+    }
+    if is_word(in text, start, end, "fp") {
+        op.reg = A64_FRAME_POINTER;
+        return op;
+    }
+    if is_word(in text, start, end, "lr") {
+        op.reg = A64_LINK_REGISTER;
+        return op;
+    }
+    op.reg = numbered(in text, start, end, "x", A64_REG_31);
+    if op.reg != NO_REG {
+        return op;
+    }
+    op.reg = numbered(in text, start, end, "w", A64_REG_31);
+    if op.reg != NO_REG {
+        op.bits = BITS_32;
+        return op;
+    }
+    op.reg = numbered(in text, start, end, "d", A64_REG_31 +% 1);
+    if op.reg != NO_REG {
+        op.class = CLASS_FP;
+        return op;
+    }
+    no_operand()
+}
+
+pub fn register(arch: u64, in text: Slice[u8], start: u64, end: u64) -> Operand {
+    if end <= start {
+        return no_operand();
+    }
+    if arch == ARCH_X86_64 {
+        x86_register(in text, start, end)
+    } else {
+        a64_register(in text, start, end)
+    }
+}
+
+fn bad() -> Operand {
+    let mut op = no_operand();
+    op.kind = OPERAND_BAD;
+    op
+}
+
+// The number at `from`, negated after `-`, and where it ends.
+fn signed_number(in text: Slice[u8], from: u64, end: u64) -> (Option[u64], u64) {
+    let mut i = from;
+    let mut negative = false;
+    if i < end && at(in text, i) == ASCII_MINUS {
+        negative = true;
+        i = skip_spaces(in text, i +% 1, end);
+    }
+    let stop = word_end(in text, i, end);
+    match number(in text, i, stop) {
+        Option::Some(v) => if negative && v > MOST_NEGATIVE {
+            (Option::None, stop)
+        } else if negative {
+            (Option::Some(0 -% v), stop)
+        } else {
+            (Option::Some(v), stop)
+        },
+        Option::None => (Option::None, stop),
+    }
+}
+
+// Whether `scale` is one an index may be multiplied by.
+fn is_scale(scale: u64) -> bool {
+    scale == 1 || scale == 2 || scale == 4 || scale == 8
+}
+
+// The memory operand after `[`, up to `]`: a base register or `rip`, on
+// x86-64 an index register (`rsi*8`), then displacements (and, after `rip`,
+// a symbol). AArch64 separates them with a comma and may write `#`.
+fn memory(arch: u64, in text: Slice[u8], from: u64, end: u64, size: u64) -> (Operand, u64) {
+    let mut op = no_operand();
+    op.kind = OPERAND_MEM;
+    op.bits = size;
+    let mut i = skip_spaces(in text, from, end);
+    let mut sign: u8 = ASCII_PLUS;
+    while i < end && at(in text, i) != ASCII_CLOSE_BRACKET {
+        if at(in text, i) == ASCII_HASH {
+            i = skip_spaces(in text, i +% 1, end);
+        }
+        if at(in text, i) == ASCII_MINUS {
+            sign = ASCII_MINUS;
+            i = skip_spaces(in text, i +% 1, end);
+            if at(in text, i) == ASCII_HASH {
+                return (bad(), end);
+            }
+        }
+        let stop = word_end(in text, i, end);
+        if stop == i {
+            return (bad(), end);
+        }
+        let reg = register(arch, in text, i, stop);
+        let mut after = stop;
+        if reg.kind == OPERAND_REG {
+            if sign == ASCII_MINUS || reg.bits != BITS_64 {
+                return (bad(), end);
+            }
+            let star = skip_spaces(in text, stop, end);
+            let scaled = arch == ARCH_X86_64 && at(in text, star) == ASCII_STAR;
+            if !scaled && op.reg == NO_REG {
+                op.reg = reg.reg;
+                op.class = reg.class;
+            } else if arch == ARCH_X86_64 && op.index == NO_REG {
+                op.index = reg.reg;
+                if scaled {
+                    let digits = skip_spaces(in text, star +% 1, end);
+                    after = word_end(in text, digits, end);
+                    op.scale = number(in text, digits, after).unwrap_or(0);
+                }
+            } else {
+                return (bad(), end);
+            }
+        } else if arch == ARCH_X86_64 && is_word(in text, i, stop, "rip") {
+            op.flags = op.flags | FLAG_RIP;
+        } else {
+            match number(in text, i, stop) {
+                Option::Some(v) => {
+                    if sign == ASCII_MINUS {
+                        op.value = op.value -% v;
+                    } else {
+                        op.value = op.value +% v;
+                    }
+                },
+                Option::None => {
+                    let named = !is_digit(at(in text, i)) || is_local_reference(in text, i, stop);
+                    if (op.flags & FLAG_RIP) == 0 || sign == ASCII_MINUS || op.end != 0 || !named {
+                        return (bad(), end);
+                    }
+                    op.start = i;
+                    op.end = stop;
+                },
+            }
+        }
+        i = skip_spaces(in text, after, end);
+        sign = ASCII_PLUS;
+        let c = at(in text, i);
+        if i < end && (c == ASCII_PLUS || c == ASCII_COMMA) {
+            i = skip_spaces(in text, i +% 1, end);
+        } else if i < end && c == ASCII_MINUS {
+            sign = ASCII_MINUS;
+            i = skip_spaces(in text, i +% 1, end);
+        }
+    }
+    if i >= end {
+        return (bad(), end);
+    }
+    if op.index == X86_STACK_POINTER && op.scale == 1 && op.reg != NO_REG {
+        // `rsp` goes in the base, which the sum does not mind.
+        op.index = op.reg;
+        op.reg = X86_STACK_POINTER;
+    }
+    if !is_scale(op.scale)
+        || (arch == ARCH_X86_64 && op.index == X86_STACK_POINTER)
+        || (op.index != NO_REG && (op.reg == NO_REG || (op.flags & FLAG_RIP) != 0))
+    {
+        return (bad(), end);
+    }
+    i = skip_spaces(in text, i +% 1, end);
+    if i < end && at(in text, i) == ASCII_BANG {
+        op.flags = op.flags | FLAG_PRE_INDEX;
+        i = i +% 1;
+    }
+    (op, i)
+}
+
+// The `ptr` size a size keyword names, or 0.
+fn size_keyword(in text: Slice[u8], start: u64, end: u64) -> u64 {
+    if is_word(in text, start, end, "byte") {
+        BITS_8
+    } else if is_word(in text, start, end, "word") {
+        BITS_16
+    } else if is_word(in text, start, end, "dword") {
+        BITS_32
+    } else if is_word(in text, start, end, "qword") {
+        BITS_64
+    } else if is_word(in text, start, end, "xmmword") {
+        BITS_128
+    } else {
+        0
+    }
+}
+
+// The operand at `from` and the position after it.
+fn operand(arch: u64, in text: Slice[u8], from: u64, end: u64) -> (Operand, u64) {
+    let i = skip_spaces(in text, from, end);
+    if i >= end {
+        return (bad(), end);
+    }
+    let c = at(in text, i);
+    if c == ASCII_OPEN_BRACKET {
+        return memory(arch, in text, i +% 1, end, 0);
+    }
+    if arch == ARCH_AARCH64 && c == ASCII_COLON {
+        // `:lo12:symbol`
+        let name = skip_spaces(in text, i +% 1, end);
+        let stop = word_end(in text, name, end);
+        if !is_word(in text, name, stop, "lo12") || at(in text, stop) != ASCII_COLON {
+            return (bad(), end);
+        }
+        let symbol = stop +% 1;
+        let last = word_end(in text, symbol, end);
+        if last == symbol {
+            return (bad(), end);
+        }
+        let mut op = no_operand();
+        op.kind = OPERAND_SYM;
+        op.flags = FLAG_LO12;
+        op.start = symbol;
+        op.end = last;
+        return (op, last);
+    }
+    if c == ASCII_HASH || c == ASCII_MINUS || is_digit(c) {
+        let digits = if c == ASCII_HASH {
+            skip_spaces(in text, i +% 1, end)
+        } else {
+            i
+        };
+        let (value, stop) = signed_number(in text, digits, end);
+        return match value {
+            Option::Some(v) => {
+                let mut op = no_operand();
+                op.kind = OPERAND_IMM;
+                op.value = v;
+                (op, stop)
+            },
+            Option::None => {
+                // A numeric local label reference such as `2f`.
+                let mut op = no_operand();
+                op.kind = OPERAND_SYM;
+                op.start = digits;
+                op.end = stop;
+                if c == ASCII_MINUS
+                    || c == ASCII_HASH
+                    || !is_local_reference(in text, digits, stop)
+                {
+                    (bad(), end)
+                } else {
+                    (op, stop)
+                }
+            },
+        };
+    }
+    let stop = word_end(in text, i, end);
+    if stop == i {
+        return (bad(), end);
+    }
+    let size = size_keyword(in text, i, stop);
+    if arch == ARCH_X86_64 && size != 0 {
+        let ptr = skip_spaces(in text, stop, end);
+        let ptr_end = word_end(in text, ptr, end);
+        if !is_word(in text, ptr, ptr_end, "ptr") {
+            return (bad(), end);
+        }
+        let (op, after) = operand(arch, in text, ptr_end, end);
+        if op.kind != OPERAND_MEM {
+            return (bad(), end);
+        }
+        let mut sized = op;
+        sized.bits = size;
+        return (sized, after);
+    }
+    if arch == ARCH_X86_64 && is_word(in text, i, stop, "gs") && at(in text, stop) == ASCII_COLON {
+        let (op, after) = operand(arch, in text, stop +% 1, end);
+        if op.kind != OPERAND_MEM {
+            return (bad(), end);
+        }
+        let mut segment = op;
+        segment.flags = segment.flags | FLAG_GS;
+        return (segment, after);
+    }
+    let reg = register(arch, in text, i, stop);
+    if reg.kind == OPERAND_REG {
+        return (reg, stop);
+    }
+    let mut op = no_operand();
+    op.kind = OPERAND_SYM;
+    op.start = i;
+    op.end = stop;
+    (op, stop)
+}
+
+// The operands of `text[from..end]`, separated by commas. False when one
+// does not parse.
+pub fn operands(
+    arch: u64,
+    in text: Slice[u8],
+    from: u64,
+    end: u64,
+    inout r#out: ChunkSeq[Operand],
+) -> bool {
+    let mut i = skip_spaces(in text, from, end);
+    if i >= end {
+        return true;
+    }
+    loop {
+        let (op, after) = operand(arch, in text, i, end);
+        if op.kind == OPERAND_BAD {
+            return false;
+        }
+        r#out.push(op);
+        i = skip_spaces(in text, after, end);
+        if i >= end {
+            return true;
+        }
+        if at(in text, i) != ASCII_COMMA {
+            return false;
+        }
+        i = i +% 1;
+    }
+}

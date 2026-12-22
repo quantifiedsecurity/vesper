@@ -3,21 +3,36 @@
 // Callers hold linear objects across these calls, so every operation that can
 // fail returns a `VkError` status (`Kind::Ok` on success) instead of raising.
 
+use @vesper/ignis-vulkan::shader::BindingKind;
 use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
 use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
 use self::device::{Device, family_for};
-use self::error::{Call, Kind, VkError, check, internal_status, status_ok, vk_kind};
+use self::error::{
+    Call,
+    Kind,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    is_ok,
+    status_ok,
+    vk_kind,
+};
+use self::graphics::{Rendering, record_rendering};
 use self::layout::{
+    BIND_POINT_COMPUTE,
     BufferCopy,
     BufferImageCopy,
+    BufferMemoryBarrier2,
     COMMAND_BUFFER_ONE_TIME,
     CommandBufferBeginInfo,
     CommandBufferSubmitInfo,
     DependencyInfo,
+    DescriptorBufferInfo,
+    DescriptorImageInfo,
     Header,
     ImageMemoryBarrier2,
     MemoryBarrier2,
-    QUEUE_FAMILY_IGNORED,
     SEMAPHORE_TYPE_TIMELINE,
     SemaphoreCreateInfo,
     SemaphoreSubmitInfo,
@@ -26,10 +41,14 @@ use self::layout::{
     St,
     SubmitInfo2,
     WORD_BYTES,
+    WriteDescriptorSet,
 };
+use self::pipeline::{ComputePipeline, descriptor_type};
+
+const PUSH_COMMAND: Str = "vkCmdPushDescriptorSetKHR";
 
 // `VK_TIMEOUT`, a success code that means the wait did not finish.
-const VK_TIMEOUT: i32 = 2;
+pub const VK_TIMEOUT: i32 = 2;
 
 // A queue of one planner kind.
 pub copy struct Queue {
@@ -86,24 +105,110 @@ pub copy struct ImageTransfer {
     pub height: u32,
 }
 
-// A layout change of one mip level of one layer.
-pub copy struct Transition {
+// A buffer range's dependency. `size` may be `VK_WHOLE_SIZE`; the queue
+// families are both `QUEUE_FAMILY_IGNORED` unless ownership moves.
+pub copy struct BufferDep {
+    pub buffer: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub barrier: Barrier,
+    pub src_family: u32,
+    pub dst_family: u32,
+}
+
+// A dependency of an image subresource range, with its layout change. The
+// counts may be `VK_REMAINING_MIP_LEVELS` and `VK_REMAINING_ARRAY_LAYERS`.
+pub copy struct ImageDep {
     pub image: u64,
     pub aspect: u32,
-    pub mip: u32,
-    pub layer: u32,
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
     pub old_layout: u32,
     pub new_layout: u32,
     pub barrier: Barrier,
+    pub src_family: u32,
+    pub dst_family: u32,
+}
+
+// The dependencies `buffers[first_buffer..][..buffer_count]` and
+// `images[first_image..][..image_count]` of a recording.
+pub copy struct Deps {
+    pub first_buffer: u64,
+    pub buffer_count: u64,
+    pub first_image: u64,
+    pub image_count: u64,
+}
+
+// The half of a split barrier that sets or waits for `event`.
+pub copy struct EventDeps {
+    pub event: u64,
+    pub deps: Deps,
+}
+
+// A descriptor of a dispatch: `range` bytes of a buffer from `offset`, or an
+// image view in `layout`. `Unbound` leaves its binding index empty.
+pub copy struct Binding {
+    pub kind: BindingKind,
+    pub resource: u64,
+    pub offset: u64,
+    pub range: u64,
+    pub layout: u32,
+}
+
+// A dispatch of `groups_x` by `groups_y` by `groups_z` workgroups. Its
+// descriptors are `bindings[first..first + count]` of the submission, pushed
+// at binding 0 onwards.
+pub copy struct Dispatch {
+    pub pipeline: ComputePipeline,
+    pub first: u64,
+    pub count: u64,
+    pub groups_x: u32,
+    pub groups_y: u32,
+    pub groups_z: u32,
 }
 
 pub copy enum Op {
+    Dispatch(Dispatch),
     Fill(Fill),
     Copy(BufferToBuffer),
     ToImage(ImageTransfer),
     FromImage(ImageTransfer),
     Barrier(Barrier),
-    Transition(Transition),
+    Dependency(Deps),
+    SetEvent(EventDeps),
+    WaitEvent(EventDeps),
+    Render(Rendering),
+}
+
+// The commands of one command buffer with the tables they index.
+pub struct Recording {
+    pub ops: ChunkSeq[Op],
+    pub bindings: ChunkSeq[Binding],
+    pub buffers: ChunkSeq[BufferDep],
+    pub images: ChunkSeq[ImageDep],
+}
+
+pub fn recording_new() -> Recording {
+    Recording {
+        ops: ChunkSeq::new[Op](),
+        bindings: ChunkSeq::new[Binding](),
+        buffers: ChunkSeq::new[BufferDep](),
+        images: ChunkSeq::new[ImageDep](),
+    }
+}
+
+// Appends a `Dependency` of one image range.
+pub fn record_image_dependency(inout r: Recording, dep: ImageDep) eff [Fail[ArithOverflow]] {
+    let first = r.images.len();
+    r.images.push(dep);
+    r.ops.push(Op::Dependency(Deps {
+        first_buffer: 0,
+        buffer_count: 0,
+        first_image: first,
+        image_count: 1,
+    }));
 }
 
 // The first queue of the family that serves planner queue kind `kind`.
@@ -275,34 +380,151 @@ fn memory_barrier(command: u64, b: Barrier)
     release(in s);
 }
 
-fn transition(command: u64, t: Transition)
-    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let barrier_at = DependencyInfo::Bytes;
-    let mut s = block_new(barrier_at + ImageMemoryBarrier2::Bytes);
+fn put_buffer_dep(inout s: Block, at: u64, d: BufferDep)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::BufferMemoryBarrier2);
+    put64(inout s, at + BufferMemoryBarrier2::SrcStage, d.barrier.src_stage);
+    put64(inout s, at + BufferMemoryBarrier2::SrcAccess, d.barrier.src_access);
+    put64(inout s, at + BufferMemoryBarrier2::DstStage, d.barrier.dst_stage);
+    put64(inout s, at + BufferMemoryBarrier2::DstAccess, d.barrier.dst_access);
+    put32(inout s, at + BufferMemoryBarrier2::SrcQueueFamily, d.src_family);
+    put32(inout s, at + BufferMemoryBarrier2::DstQueueFamily, d.dst_family);
+    put64(inout s, at + BufferMemoryBarrier2::Buffer, d.buffer);
+    put64(inout s, at + BufferMemoryBarrier2::Offset, d.offset);
+    put64(inout s, at + BufferMemoryBarrier2::Size, d.size);
+}
+
+fn put_image_dep(inout s: Block, at: u64, d: ImageDep)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::ImageMemoryBarrier2);
+    put64(inout s, at + ImageMemoryBarrier2::SrcStage, d.barrier.src_stage);
+    put64(inout s, at + ImageMemoryBarrier2::SrcAccess, d.barrier.src_access);
+    put64(inout s, at + ImageMemoryBarrier2::DstStage, d.barrier.dst_stage);
+    put64(inout s, at + ImageMemoryBarrier2::DstAccess, d.barrier.dst_access);
+    put32(inout s, at + ImageMemoryBarrier2::OldLayout, d.old_layout);
+    put32(inout s, at + ImageMemoryBarrier2::NewLayout, d.new_layout);
+    put32(inout s, at + ImageMemoryBarrier2::SrcQueueFamily, d.src_family);
+    put32(inout s, at + ImageMemoryBarrier2::DstQueueFamily, d.dst_family);
+    put64(inout s, at + ImageMemoryBarrier2::Image, d.image);
+    put32(inout s, at + ImageMemoryBarrier2::Aspect, d.aspect);
+    put32(inout s, at + ImageMemoryBarrier2::BaseMip, d.base_mip);
+    put32(inout s, at + ImageMemoryBarrier2::MipCount, d.mip_count);
+    put32(inout s, at + ImageMemoryBarrier2::BaseLayer, d.base_layer);
+    put32(inout s, at + ImageMemoryBarrier2::LayerCount, d.layer_count);
+}
+
+// A `VkDependencyInfo` with its barrier arrays. The caller releases it.
+fn dependency_block(deps: Deps, in r: Recording) -> Block
+    eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let buffers_at = DependencyInfo::Bytes;
+    let images_at = buffers_at + deps.buffer_count * BufferMemoryBarrier2::Bytes;
+    let mut s = block_new(images_at + deps.image_count * ImageMemoryBarrier2::Bytes);
     put32(inout s, 0, St::DependencyInfo);
-    put32(inout s, DependencyInfo::ImageBarrierCount, 1);
-    put64(inout s, DependencyInfo::ImageBarriers, addr(in s, barrier_at));
-    put32(inout s, barrier_at, St::ImageMemoryBarrier2);
-    put64(inout s, barrier_at + ImageMemoryBarrier2::SrcStage, t.barrier.src_stage);
-    put64(inout s, barrier_at + ImageMemoryBarrier2::SrcAccess, t.barrier.src_access);
-    put64(inout s, barrier_at + ImageMemoryBarrier2::DstStage, t.barrier.dst_stage);
-    put64(inout s, barrier_at + ImageMemoryBarrier2::DstAccess, t.barrier.dst_access);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::OldLayout, t.old_layout);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::NewLayout, t.new_layout);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::SrcQueueFamily, QUEUE_FAMILY_IGNORED);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::DstQueueFamily, QUEUE_FAMILY_IGNORED);
-    put64(inout s, barrier_at + ImageMemoryBarrier2::Image, t.image);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::Aspect, t.aspect);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::BaseMip, t.mip);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::MipCount, 1);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::BaseLayer, t.layer);
-    put32(inout s, barrier_at + ImageMemoryBarrier2::LayerCount, 1);
+    put32(inout s, DependencyInfo::BufferBarrierCount, narrow_u32(deps.buffer_count));
+    put64(inout s, DependencyInfo::BufferBarriers, addr(in s, buffers_at));
+    put32(inout s, DependencyInfo::ImageBarrierCount, narrow_u32(deps.image_count));
+    put64(inout s, DependencyInfo::ImageBarriers, addr(in s, images_at));
+    for i in 0..deps.buffer_count {
+        put_buffer_dep(
+            inout s,
+            buffers_at + i * BufferMemoryBarrier2::Bytes,
+            r.buffers[deps.first_buffer + i],
+        );
+    }
+    for i in 0..deps.image_count {
+        put_image_dep(
+            inout s,
+            images_at + i * ImageMemoryBarrier2::Bytes,
+            r.images[deps.first_image + i],
+        );
+    }
     flush(in s);
+    s
+}
+
+fn dependency(command: u64, deps: Deps, in r: Recording)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let s = dependency_block(deps, in r);
     IgnisVk::vkCmdPipelineBarrier2(command, s.base);
     release(in s);
 }
 
-fn record(command: u64, in ops: Slice[Op])
+fn set_event(command: u64, e: EventDeps, in r: Recording)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let s = dependency_block(e.deps, in r);
+    IgnisVk::vkCmdSetEvent2(command, e.event, s.base);
+    release(in s);
+}
+
+fn wait_event(command: u64, e: EventDeps, in r: Recording)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let s = dependency_block(e.deps, in r);
+    let mut events = block_new(WORD_BYTES);
+    put64(inout events, 0, e.event);
+    flush(in events);
+    IgnisVk::vkCmdWaitEvents2(command, 1, events.base, s.base);
+    release(in events);
+    release(in s);
+}
+
+// Pushes `bindings[i]` at binding `i` of set 0.
+fn push_descriptors(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let push = match IgnisVk::load_vkCmdPushDescriptorSetKHR(d.device, in PUSH_COMMAND.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadPushDescriptor, 0),
+    };
+    let infos_at = bindings.len() * WriteDescriptorSet::Bytes;
+    let mut s = block_new(infos_at + bindings.len() * DescriptorBufferInfo::Bytes);
+    let mut count: u64 = 0;
+    for i in 0..bindings.len() {
+        let binding = bindings[i];
+        match descriptor_type(binding.kind) {
+            Option::Some(kind) => {
+                let at = count * WriteDescriptorSet::Bytes;
+                let info_at = infos_at + count * DescriptorBufferInfo::Bytes;
+                put32(inout s, at, St::WriteDescriptorSet);
+                put32(inout s, at + WriteDescriptorSet::DstBinding, narrow_u32(i));
+                put32(inout s, at + WriteDescriptorSet::DescriptorCount, 1);
+                put32(inout s, at + WriteDescriptorSet::DescriptorType, kind);
+                if binding.kind == BindingKind::StorageBuffer {
+                    put64(inout s, info_at + DescriptorBufferInfo::Buffer, binding.resource);
+                    put64(inout s, info_at + DescriptorBufferInfo::Offset, binding.offset);
+                    put64(inout s, info_at + DescriptorBufferInfo::Range, binding.range);
+                    put64(inout s, at + WriteDescriptorSet::BufferInfo, addr(in s, info_at));
+                } else {
+                    put64(inout s, info_at + DescriptorImageInfo::ImageView, binding.resource);
+                    put32(inout s, info_at + DescriptorImageInfo::ImageLayout, binding.layout);
+                    put64(inout s, at + WriteDescriptorSet::ImageInfo, addr(in s, info_at));
+                }
+                count = count +% 1;
+            },
+            Option::None => {},
+        };
+    }
+    flush(in s);
+    IgnisVk::vkCmdPushDescriptorSetKHR(
+        push,
+        command,
+        BIND_POINT_COMPUTE,
+        g.pipeline.layout,
+        0,
+        narrow_u32(count),
+        s.base,
+    );
+    release(in s);
+}
+
+fn dispatch(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    IgnisVk::vkCmdBindPipeline(command, BIND_POINT_COMPUTE, g.pipeline.pipeline);
+    if g.count > 0 {
+        push_descriptors(in d, command, g, in bindings[g.first..g.first + g.count]);
+    }
+    IgnisVk::vkCmdDispatch(command, g.groups_x, g.groups_y, g.groups_z);
+}
+
+fn begin_ops(command: u64)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(CommandBufferBeginInfo::Bytes);
     put32(inout s, 0, St::CommandBufferBeginInfo);
@@ -311,19 +533,29 @@ fn record(command: u64, in ops: Slice[Op])
     let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
     release(in s);
     check(rc, Call::BeginCommandBuffer);
-    for i in 0..ops.len() {
-        let op = ops[i];
+}
+
+fn append_ops(in d: Device, command: u64, in r: Recording)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..r.ops.len() {
+        let op = r.ops[i];
         match op {
+            Op::Dispatch(g) => dispatch(in d, command, g, in r.bindings.as_slice()),
             Op::Fill(f) => fill_buffer(command, f),
             Op::Copy(c) => copy_buffer(command, c),
             Op::ToImage(t) => transfer(command, t, true),
             Op::FromImage(t) => transfer(command, t, false),
             Op::Barrier(b) => memory_barrier(command, b),
-            Op::Transition(t) => transition(command, t),
+            Op::Dependency(deps) => dependency(command, deps, in r),
+            Op::SetEvent(e) => set_event(command, e, in r),
+            Op::WaitEvent(e) => wait_event(command, e, in r),
+            Op::Render(g) => record_rendering(command, g),
         };
     }
-    let ended = IgnisVk::vkEndCommandBuffer(command);
-    check(ended, Call::EndCommandBuffer);
+}
+
+fn end_ops(command: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
+    check(IgnisVk::vkEndCommandBuffer(command), Call::EndCommandBuffer);
 }
 
 fn put_point(inout s: Block, at: u64, p: Point) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
@@ -333,22 +565,26 @@ fn put_point(inout s: Block, at: u64, p: Point) eff [Fail[RuntimeError], Fail[Ar
     put64(inout s, at + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
 }
 
-fn submit_recorded(queue: Queue, command: u64, in waits: Slice[Point], signal: Point)
+fn submit_batch(queue: Queue, command: u64, in waits: Slice[Point], in signals: Slice[Point])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let command_at = SubmitInfo2::Bytes;
-    let signal_at = command_at + CommandBufferSubmitInfo::Bytes;
-    let waits_at = signal_at + SemaphoreSubmitInfo::Bytes;
+    let signals_at = command_at + CommandBufferSubmitInfo::Bytes;
+    let waits_at = signals_at + signals.len() * SemaphoreSubmitInfo::Bytes;
     let mut s = block_new(waits_at + waits.len() * SemaphoreSubmitInfo::Bytes);
     put32(inout s, 0, St::SubmitInfo2);
     put32(inout s, SubmitInfo2::WaitCount, narrow_u32(waits.len()));
     put64(inout s, SubmitInfo2::Waits, addr(in s, waits_at));
-    put32(inout s, SubmitInfo2::CommandBufferCount, 1);
-    put64(inout s, SubmitInfo2::CommandBuffers, addr(in s, command_at));
-    put32(inout s, SubmitInfo2::SignalCount, 1);
-    put64(inout s, SubmitInfo2::Signals, addr(in s, signal_at));
-    put32(inout s, command_at, St::CommandBufferSubmitInfo);
-    put64(inout s, command_at + CommandBufferSubmitInfo::CommandBuffer, command);
-    put_point(inout s, signal_at, signal);
+    if command != 0 {
+        put32(inout s, SubmitInfo2::CommandBufferCount, 1);
+        put64(inout s, SubmitInfo2::CommandBuffers, addr(in s, command_at));
+        put32(inout s, command_at, St::CommandBufferSubmitInfo);
+        put64(inout s, command_at + CommandBufferSubmitInfo::CommandBuffer, command);
+    }
+    put32(inout s, SubmitInfo2::SignalCount, narrow_u32(signals.len()));
+    put64(inout s, SubmitInfo2::Signals, addr(in s, signals_at));
+    for i in 0..signals.len() {
+        put_point(inout s, signals_at + i * SemaphoreSubmitInfo::Bytes, signals[i]);
+    }
     for i in 0..waits.len() {
         put_point(inout s, waits_at + i * SemaphoreSubmitInfo::Bytes, waits[i]);
     }
@@ -368,21 +604,85 @@ pub fn wait_idle(in d: Device) -> VkError eff [Ffi[IgnisVk]] {
     }
 }
 
-// Records `ops` into `command`, which must not be pending, and submits it to
-// `queue`. It runs after every point in `waits` and signals `signal`.
+// Starts recording into `command`, which must not be pending.
+pub fn record_begin(command: u64) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                begin_ops(command);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// Adds the operations of `r` to a command buffer being recorded.
+pub fn record_append(in d: Device, command: u64, in r: Recording) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                append_ops(in d, command, in r);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+pub fn record_end(command: u64) -> VkError eff [Ffi[IgnisVk]] {
+    handle Fail[VkError] in {
+        end_ops(command);
+        status_ok()
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+// Records `r` into `command`, which must not be pending.
+pub fn record(in d: Device, command: u64, in r: Recording) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = record_begin(command);
+    if is_ok(status) {
+        status = record_append(in d, command, in r);
+    }
+    if is_ok(status) {
+        status = record_end(command);
+    }
+    status
+}
+
+// Submits the recorded `command` to `queue`, or only the semaphore operations
+// when `command` is 0. It runs after every point in `waits` and signals every
+// point in `signals`.
 pub fn submit(
-    in d: Device,
     queue: Queue,
     command: u64,
-    in ops: Slice[Op],
     in waits: Slice[Point],
-    signal: Point,
+    in signals: Slice[Point],
 ) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             handle Fail[VkError] in {
-                record(command, in ops);
-                submit_recorded(queue, command, in waits, signal);
+                submit_batch(queue, command, in waits, in signals);
                 status_ok()
             } with {
                 return status => status,

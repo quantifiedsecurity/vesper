@@ -1,0 +1,673 @@
+// Graphics pipelines for dynamic rendering and the recording of one draw.
+//
+// A graphics pipeline takes its positions from the vertex index, draws a
+// triangle list without culling and binds no descriptors. Its attachments and
+// depth and stencil state are described by a `GraphicsDesc`.
+
+use @vesper/ignis-vulkan::format::{Format, has_stencil, is_color, vk_format};
+use @vesper/ignis-vulkan::shader::{CompiledShader, ShaderFault, Stage};
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::device::Device;
+use self::error::{Call, Desc, Kind, VkError, internal_status, status_ok, vk_kind};
+use self::layout::{
+    BIND_POINT_GRAPHICS,
+    COLOR_COMPONENT_ALL,
+    CULL_NONE,
+    DYNAMIC_SCISSOR,
+    DYNAMIC_STENCIL_REFERENCE,
+    DYNAMIC_VIEWPORT,
+    FRONT_FACE_COUNTER_CLOCKWISE,
+    GraphicsPipelineCreateInfo,
+    LOAD_OP_CLEAR,
+    LOAD_OP_LOAD,
+    ONE_F32_BITS,
+    POLYGON_FILL,
+    PipelineColorBlendAttachmentState,
+    PipelineColorBlendStateCreateInfo,
+    PipelineDepthStencilStateCreateInfo,
+    PipelineDynamicStateCreateInfo,
+    PipelineInputAssemblyStateCreateInfo,
+    PipelineLayoutCreateInfo,
+    PipelineMultisampleStateCreateInfo,
+    PipelineRasterizationStateCreateInfo,
+    PipelineRenderingCreateInfo,
+    PipelineShaderStageCreateInfo,
+    PipelineVertexInputStateCreateInfo,
+    PipelineViewportStateCreateInfo,
+    Rect2D,
+    RenderingAttachmentInfo,
+    RenderingInfo,
+    SAMPLE_COUNT_1,
+    SHADER_STAGE_FRAGMENT,
+    SHADER_STAGE_VERTEX,
+    STENCIL_FACE_FRONT_AND_BACK,
+    STORE_OP_STORE,
+    St,
+    StencilOpState,
+    TOPOLOGY_TRIANGLE_LIST,
+    U32_BYTES,
+    Viewport,
+    WORD_BYTES,
+};
+use self::pipeline::{Created, shader_module};
+
+// Fragments that pass the stencil test `compare` against the reference apply
+// `pass`; the others keep their stencil value.
+pub copy struct StencilState {
+    pub compare: u32,
+    pub pass: u32,
+}
+
+pub copy struct GraphicsDesc {
+    pub color: Option[Format],
+    pub depth: Option[Format],
+    // The depth test's compare op; `None` turns the test off.
+    pub depth_test: Option[u32],
+    pub depth_write: bool,
+    pub stencil: Option[StencilState],
+}
+
+// `VkCompareOp` and `VkStencilOp` values a `GraphicsDesc` takes.
+pub const COMPARE_LESS: u32 = 1;
+pub const COMPARE_EQUAL: u32 = 2;
+pub const COMPARE_LESS_OR_EQUAL: u32 = 3;
+pub const COMPARE_GREATER: u32 = 4;
+pub const COMPARE_ALWAYS: u32 = 7;
+pub const STENCIL_KEEP: u32 = 0;
+pub const STENCIL_REPLACE: u32 = 2;
+
+const STENCIL_MASK_ALL: u32 = 0xff;
+// A vertex and a fragment stage.
+const STAGE_COUNT: u32 = 2;
+// The viewport and the scissor, then the stencil reference.
+const VIEW_STATES: u32 = 2;
+const MAX_DYNAMIC_STATES: u64 = 4;
+
+// One RGBA8 color attachment and no depth.
+pub fn graphics_desc_new() -> GraphicsDesc {
+    GraphicsDesc {
+        color: Option::Some(Format::Rgba8Unorm),
+        depth: Option::None,
+        depth_test: Option::None,
+        depth_write: false,
+        stencil: Option::None,
+    }
+}
+
+// It is a copy handle: its owner destroys it once no submission that names it
+// is pending.
+pub copy struct GraphicsPipeline {
+    pub pipeline: u64,
+    pub layout: u64,
+    pub desc: GraphicsDesc,
+}
+
+// What `graphics_pipeline` made. The handles are 0 unless `status` is `Ok`.
+pub copy struct MadeGraphics {
+    pub status: VkError,
+    pub made: GraphicsPipeline,
+}
+
+fn no_graphics(status: VkError, desc: GraphicsDesc) -> MadeGraphics {
+    MadeGraphics { status, made: GraphicsPipeline { pipeline: 0, layout: 0, desc } }
+}
+
+fn invalid(detail: u32) -> VkError {
+    VkError { kind: Kind::InvalidDesc, detail, code: 0 }
+}
+
+fn has_state(desc: GraphicsDesc) -> bool {
+    match desc.stencil {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// The first rule `desc` breaks.
+fn check_desc(desc: GraphicsDesc) -> VkError {
+    let color_is_color = match desc.color {
+        Option::Some(f) => is_color(f),
+        Option::None => true,
+    };
+    let depth_is_depth = match desc.depth {
+        Option::Some(f) => !is_color(f),
+        Option::None => true,
+    };
+    if !color_is_color || !depth_is_depth {
+        return invalid(Desc::AttachmentFormat);
+    }
+    if desc.color == Option::None && desc.depth == Option::None {
+        return invalid(Desc::NoAttachment);
+    }
+    if desc.depth == Option::None && (desc.depth_test != Option::None || has_state(desc)) {
+        return invalid(Desc::DepthState);
+    }
+    let stencil_plane = match desc.depth {
+        Option::Some(f) => has_stencil(f),
+        Option::None => false,
+    };
+    if has_state(desc) && !stencil_plane {
+        return invalid(Desc::DepthState);
+    }
+    status_ok()
+}
+
+// Both modules are compiled for their stage and declare no descriptors.
+fn check_shader(in shader: CompiledShader, stage: Stage) -> bool {
+    shader.fault == ShaderFault::Compiled && shader.stage == stage && shader.bindings.len() == 0
+}
+
+fn failed_at(rc: i32, call: u32, desc: GraphicsDesc) -> MadeGraphics {
+    no_graphics(VkError { kind: vk_kind(rc), detail: call, code: widen_i64(rc) }, desc)
+}
+
+// The layout of a pipeline without descriptors.
+fn empty_layout(in d: Device) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let handle_at = PipelineLayoutCreateInfo::Bytes;
+    let mut s = block_new(handle_at + WORD_BYTES);
+    put32(inout s, 0, St::PipelineLayoutCreateInfo);
+    flush(in s);
+    let rc = IgnisVk::vkCreatePipelineLayout(d.device, addr(in s, 0), 0, addr(in s, handle_at));
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+// Where each structure of a graphics pipeline's create info sits in one block.
+copy struct Parts {
+    stages: u64,
+    vertex_input: u64,
+    assembly: u64,
+    viewport: u64,
+    raster: u64,
+    multisample: u64,
+    tests: u64,
+    blend: u64,
+    attachment: u64,
+    dynamic: u64,
+    dynamic_states: u64,
+    rendering: u64,
+    color_format: u64,
+    handle: u64,
+    vertex_name: u64,
+    fragment_name: u64,
+    bytes: u64,
+}
+
+fn parts(vertex_name: u64, fragment_name: u64) -> Parts eff [Fail[ArithOverflow]] {
+    let stages = GraphicsPipelineCreateInfo::Bytes;
+    let vertex_input = stages + widen_u64(STAGE_COUNT) * PipelineShaderStageCreateInfo::Bytes;
+    let assembly = vertex_input + PipelineVertexInputStateCreateInfo::Bytes;
+    let viewport = assembly + PipelineInputAssemblyStateCreateInfo::Bytes;
+    let raster = viewport + PipelineViewportStateCreateInfo::Bytes;
+    let multisample = raster + PipelineRasterizationStateCreateInfo::Bytes;
+    let tests = multisample + PipelineMultisampleStateCreateInfo::Bytes;
+    let blend = tests + PipelineDepthStencilStateCreateInfo::Bytes;
+    let attachment = blend + PipelineColorBlendStateCreateInfo::Bytes;
+    let dynamic = attachment + PipelineColorBlendAttachmentState::Bytes;
+    let dynamic_states = dynamic + PipelineDynamicStateCreateInfo::Bytes;
+    let rendering = dynamic_states + MAX_DYNAMIC_STATES * U32_BYTES;
+    let color_format = rendering + PipelineRenderingCreateInfo::Bytes;
+    let handle = color_format + WORD_BYTES;
+    let vertex_at = handle + WORD_BYTES;
+    // Each name keeps the zero byte that ends it.
+    let fragment_at = vertex_at + vertex_name + 1;
+    Parts {
+        stages,
+        vertex_input,
+        assembly,
+        viewport,
+        raster,
+        multisample,
+        tests,
+        blend,
+        attachment,
+        dynamic,
+        dynamic_states,
+        rendering,
+        color_format,
+        handle,
+        vertex_name: vertex_at,
+        fragment_name: fragment_at,
+        bytes: fragment_at + fragment_name + 1,
+    }
+}
+
+fn put_stage(inout s: Block, at: u64, kind: u32, shader: u64, name_at: u64)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::PipelineShaderStageCreateInfo);
+    put32(inout s, at + PipelineShaderStageCreateInfo::Stage, kind);
+    put64(inout s, at + PipelineShaderStageCreateInfo::Module, shader);
+    put64(inout s, at + PipelineShaderStageCreateInfo::Name, name_at);
+}
+
+// Failing the stencil or depth test keeps the stencil value.
+fn put_face(inout s: Block, at: u64, state: StencilState)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at + StencilOpState::PassOp, state.pass);
+    put32(inout s, at + StencilOpState::CompareOp, state.compare);
+    put32(inout s, at + StencilOpState::CompareMask, STENCIL_MASK_ALL);
+    put32(inout s, at + StencilOpState::WriteMask, STENCIL_MASK_ALL);
+}
+
+fn put_tests(inout s: Block, at: u64, desc: GraphicsDesc)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::PipelineDepthStencilStateCreateInfo);
+    let mut compare = COMPARE_ALWAYS;
+    match desc.depth_test {
+        Option::Some(op) => {
+            compare = op;
+            put32(inout s, at + PipelineDepthStencilStateCreateInfo::DepthTestEnable, 1);
+            if desc.depth_write {
+                put32(inout s, at + PipelineDepthStencilStateCreateInfo::DepthWriteEnable, 1);
+            }
+        },
+        Option::None => {},
+    };
+    put32(inout s, at + PipelineDepthStencilStateCreateInfo::DepthCompareOp, compare);
+    match desc.stencil {
+        Option::Some(state) => put_stencil(inout s, at, state),
+        Option::None => {},
+    };
+}
+
+fn put_stencil(inout s: Block, at: u64, state: StencilState)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at + PipelineDepthStencilStateCreateInfo::StencilTestEnable, 1);
+    put_face(inout s, at + PipelineDepthStencilStateCreateInfo::Front, state);
+    put_face(inout s, at + PipelineDepthStencilStateCreateInfo::Back, state);
+}
+
+// The viewport and scissor, and the stencil reference of a stencil pipeline,
+// are set when a draw is recorded.
+fn put_dynamic(inout s: Block, at: Parts, desc: GraphicsDesc)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at.dynamic_states, DYNAMIC_VIEWPORT);
+    put32(inout s, at.dynamic_states + U32_BYTES, DYNAMIC_SCISSOR);
+    let mut count: u32 = VIEW_STATES;
+    if has_state(desc) {
+        put32(
+            inout s,
+            at.dynamic_states + widen_u64(VIEW_STATES) * U32_BYTES,
+            DYNAMIC_STENCIL_REFERENCE,
+        );
+        count = count +% 1;
+    }
+    put32(inout s, at.dynamic, St::PipelineDynamicStateCreateInfo);
+    put32(inout s, at.dynamic + PipelineDynamicStateCreateInfo::Count, count);
+    put64(
+        inout s,
+        at.dynamic + PipelineDynamicStateCreateInfo::States,
+        addr(in s, at.dynamic_states),
+    );
+}
+
+fn put_color_format(inout s: Block, at: Parts, f: Format)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at.color_format, vk_format(f));
+    put32(inout s, at.rendering + PipelineRenderingCreateInfo::ColorCount, 1);
+    put64(
+        inout s,
+        at.rendering + PipelineRenderingCreateInfo::ColorFormats,
+        addr(in s, at.color_format),
+    );
+}
+
+fn put_formats(inout s: Block, at: Parts, desc: GraphicsDesc)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at.rendering, St::PipelineRenderingCreateInfo);
+    match desc.color {
+        Option::Some(f) => put_color_format(inout s, at, f),
+        Option::None => {},
+    };
+    match desc.depth {
+        Option::Some(f) => {
+            put32(inout s, at.rendering + PipelineRenderingCreateInfo::DepthFormat, vk_format(f));
+            if has_stencil(f) {
+                put32(
+                    inout s,
+                    at.rendering + PipelineRenderingCreateInfo::StencilFormat,
+                    vk_format(f),
+                );
+            }
+        },
+        Option::None => {},
+    };
+}
+
+fn create(
+    in d: Device,
+    vs: u64,
+    in vertex_entry: Slice[u8],
+    fs: u64,
+    in fragment_entry: Slice[u8],
+    layout: u64,
+    desc: GraphicsDesc,
+) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = parts(vertex_entry.len(), fragment_entry.len());
+    let mut s = block_new(at.bytes);
+    put_bytes(inout s, at.vertex_name, in vertex_entry);
+    put_bytes(inout s, at.fragment_name, in fragment_entry);
+    let vertex_name = addr(in s, at.vertex_name);
+    let fragment_name = addr(in s, at.fragment_name);
+    put_stage(inout s, at.stages, SHADER_STAGE_VERTEX, vs, vertex_name);
+    put_stage(
+        inout s,
+        at.stages + PipelineShaderStageCreateInfo::Bytes,
+        SHADER_STAGE_FRAGMENT,
+        fs,
+        fragment_name,
+    );
+    put32(inout s, at.vertex_input, St::PipelineVertexInputStateCreateInfo);
+    put32(inout s, at.assembly, St::PipelineInputAssemblyStateCreateInfo);
+    put32(
+        inout s,
+        at.assembly + PipelineInputAssemblyStateCreateInfo::Topology,
+        TOPOLOGY_TRIANGLE_LIST,
+    );
+    put32(inout s, at.viewport, St::PipelineViewportStateCreateInfo);
+    put32(inout s, at.viewport + PipelineViewportStateCreateInfo::ViewportCount, 1);
+    put32(inout s, at.viewport + PipelineViewportStateCreateInfo::ScissorCount, 1);
+    put32(inout s, at.raster, St::PipelineRasterizationStateCreateInfo);
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::PolygonMode, POLYGON_FILL);
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::CullMode, CULL_NONE);
+    put32(
+        inout s,
+        at.raster + PipelineRasterizationStateCreateInfo::FrontFace,
+        FRONT_FACE_COUNTER_CLOCKWISE,
+    );
+    put32(inout s, at.raster + PipelineRasterizationStateCreateInfo::LineWidth, ONE_F32_BITS);
+    put32(inout s, at.multisample, St::PipelineMultisampleStateCreateInfo);
+    put32(inout s, at.multisample + PipelineMultisampleStateCreateInfo::Samples, SAMPLE_COUNT_1);
+    put_tests(inout s, at.tests, desc);
+    put32(inout s, at.blend, St::PipelineColorBlendStateCreateInfo);
+    put32(
+        inout s,
+        at.attachment + PipelineColorBlendAttachmentState::WriteMask,
+        COLOR_COMPONENT_ALL,
+    );
+    let colors: u32 = match desc.color {
+        Option::Some(_) => 1,
+        Option::None => 0,
+    };
+    put32(inout s, at.blend + PipelineColorBlendStateCreateInfo::Count, colors);
+    put64(
+        inout s,
+        at.blend + PipelineColorBlendStateCreateInfo::Attachments,
+        addr(in s, at.attachment),
+    );
+    put_dynamic(inout s, at, desc);
+    put_formats(inout s, at, desc);
+    put32(inout s, 0, St::GraphicsPipelineCreateInfo);
+    put64(inout s, GraphicsPipelineCreateInfo::PNext, addr(in s, at.rendering));
+    put32(inout s, GraphicsPipelineCreateInfo::StageCount, STAGE_COUNT);
+    put64(inout s, GraphicsPipelineCreateInfo::Stages, addr(in s, at.stages));
+    put64(inout s, GraphicsPipelineCreateInfo::VertexInput, addr(in s, at.vertex_input));
+    put64(inout s, GraphicsPipelineCreateInfo::InputAssembly, addr(in s, at.assembly));
+    put64(inout s, GraphicsPipelineCreateInfo::Viewport, addr(in s, at.viewport));
+    put64(inout s, GraphicsPipelineCreateInfo::Rasterization, addr(in s, at.raster));
+    put64(inout s, GraphicsPipelineCreateInfo::Multisample, addr(in s, at.multisample));
+    if desc.depth != Option::None {
+        put64(inout s, GraphicsPipelineCreateInfo::DepthStencil, addr(in s, at.tests));
+    }
+    put64(inout s, GraphicsPipelineCreateInfo::ColorBlend, addr(in s, at.blend));
+    put64(inout s, GraphicsPipelineCreateInfo::Dynamic, addr(in s, at.dynamic));
+    put64(inout s, GraphicsPipelineCreateInfo::Layout, layout);
+    flush(in s);
+    let rc = IgnisVk::vkCreateGraphicsPipelines(
+        d.device,
+        0,
+        1,
+        addr(in s, 0),
+        0,
+        addr(in s, at.handle),
+    );
+    pull(inout s);
+    let value = get64(in s, at.handle);
+    release(in s);
+    Created { rc, value }
+}
+
+fn build(
+    in d: Device,
+    in vertex: CompiledShader,
+    in vertex_entry: Slice[u8],
+    in fragment: CompiledShader,
+    in fragment_entry: Slice[u8],
+    desc: GraphicsDesc,
+) -> MadeGraphics eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let layout = empty_layout(in d);
+    if layout.rc < 0 {
+        return failed_at(layout.rc, Call::CreatePipelineLayout, desc);
+    }
+    let vs = shader_module(in d, vertex.spirv.as_slice());
+    let fs = shader_module(in d, fragment.spirv.as_slice());
+    let mut made = Created { rc: vs.rc, value: 0 };
+    let mut call = Call::CreateShaderModule;
+    if vs.rc >= 0 && fs.rc >= 0 {
+        made = create(
+            in d,
+            vs.value,
+            in vertex_entry,
+            fs.value,
+            in fragment_entry,
+            layout.value,
+            desc,
+        );
+        call = Call::CreateGraphicsPipeline;
+    } else if vs.rc >= 0 {
+        made.rc = fs.rc;
+    }
+    IgnisVk::vkDestroyShaderModule(d.device, vs.value, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, fs.value, 0);
+    if made.rc < 0 {
+        IgnisVk::vkDestroyPipelineLayout(d.device, layout.value, 0);
+        return failed_at(made.rc, call, desc);
+    }
+    MadeGraphics {
+        status: status_ok(),
+        made: GraphicsPipeline { pipeline: made.value, layout: layout.value, desc },
+    }
+}
+
+pub fn graphics_pipeline(
+    in d: Device,
+    in vertex: CompiledShader,
+    in vertex_entry: Slice[u8],
+    in fragment: CompiledShader,
+    in fragment_entry: Slice[u8],
+    desc: GraphicsDesc,
+) -> MadeGraphics eff [Ffi[IgnisVk], Ffi[LibC]] {
+    if !check_shader(in vertex, Stage::Vertex) || !check_shader(in fragment, Stage::Fragment) {
+        return no_graphics(invalid(Desc::ShaderStages), desc);
+    }
+    let status = check_desc(desc);
+    if status.kind != Kind::Ok {
+        return no_graphics(status, desc);
+    }
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            build(in d, in vertex, in vertex_entry, in fragment, in fragment_entry, desc)
+        } with {
+            return made => made,
+            raise(_, _) => no_graphics(internal_status(), desc),
+        }
+    } with {
+        return made => made,
+        raise(_, _) => no_graphics(internal_status(), desc),
+    }
+}
+
+pub fn graphics_destroy(in d: Device, p: GraphicsPipeline) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroyPipeline(d.device, p.pipeline, 0);
+    IgnisVk::vkDestroyPipelineLayout(d.device, p.layout, 0);
+}
+
+pub copy struct ClearColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+// An attachment is loaded unless it is cleared, and always stored.
+pub copy struct ColorAttachment {
+    pub view: u64,
+    pub layout: u32,
+    pub clear: Option[ClearColor],
+}
+
+pub copy struct DepthAttachment {
+    pub view: u64,
+    pub depth_layout: u32,
+    // Set when the format has a stencil plane.
+    pub stencil_layout: Option[u32],
+    pub clear_depth: Option[f32],
+    pub clear_stencil: Option[u32],
+}
+
+// One draw of `vertices` by `instances` with a graphics pipeline over the
+// `width` by `height` area of its attachments.
+pub copy struct Rendering {
+    pub pipeline: u64,
+    pub color: Option[ColorAttachment],
+    pub depth: Option[DepthAttachment],
+    pub width: u32,
+    pub height: u32,
+    pub vertices: u32,
+    pub instances: u32,
+    // Set when the pipeline tests the stencil.
+    pub stencil_reference: Option[u32],
+}
+
+fn put_attachment(inout s: Block, at: u64, view: u64, layout: u32, clear: bool)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::RenderingAttachmentInfo);
+    put64(inout s, at + RenderingAttachmentInfo::View, view);
+    put32(inout s, at + RenderingAttachmentInfo::Layout, layout);
+    let load = if clear { LOAD_OP_CLEAR } else { LOAD_OP_LOAD };
+    put32(inout s, at + RenderingAttachmentInfo::Load, load);
+    put32(inout s, at + RenderingAttachmentInfo::Store, STORE_OP_STORE);
+}
+
+fn put_color(inout s: Block, at: u64, c: ColorAttachment)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    match c.clear {
+        Option::Some(value) => {
+            put_attachment(inout s, at, c.view, c.layout, true);
+            let clear = at + RenderingAttachmentInfo::Clear;
+            put32(inout s, clear, value.r.to_bits());
+            put32(inout s, clear + U32_BYTES, value.g.to_bits());
+            put32(inout s, clear + 2 * U32_BYTES, value.b.to_bits());
+            put32(inout s, clear + 3 * U32_BYTES, value.a.to_bits());
+        },
+        Option::None => put_attachment(inout s, at, c.view, c.layout, false),
+    };
+}
+
+fn put_color_target(inout s: Block, at: u64, c: ColorAttachment)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put_color(inout s, at, c);
+    put32(inout s, RenderingInfo::ColorCount, 1);
+    put64(inout s, RenderingInfo::Color, addr(in s, at));
+}
+
+// The clear value of a depth or stencil attachment.
+copy struct DepthStencilClear {
+    depth_bits: u32,
+    stencil: u32,
+}
+
+fn put_clear(inout s: Block, at: u64, clears: DepthStencilClear)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at + RenderingAttachmentInfo::Clear, clears.depth_bits);
+    put32(inout s, at + RenderingAttachmentInfo::Clear + U32_BYTES, clears.stencil);
+}
+
+fn put_stencil_attachment(
+    inout s: Block,
+    at: u64,
+    view: u64,
+    layout: u32,
+    cleared: bool,
+    clears: DepthStencilClear,
+) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put_attachment(inout s, at, view, layout, cleared);
+    put_clear(inout s, at, clears);
+    put64(inout s, RenderingInfo::Stencil, addr(in s, at));
+}
+
+// The depth attachment, and the stencil attachment when there is one. The
+// clear value of both is the depth, then the stencil.
+fn put_depth(inout s: Block, depth_at: u64, stencil_at: u64, d: DepthAttachment)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut depth_bits = ONE_F32_BITS;
+    let mut clears_depth = false;
+    match d.clear_depth {
+        Option::Some(value) => {
+            depth_bits = value.to_bits();
+            clears_depth = true;
+        },
+        Option::None => {},
+    };
+    let mut stencil: u32 = 0;
+    let mut clears_stencil = false;
+    match d.clear_stencil {
+        Option::Some(value) => {
+            stencil = value;
+            clears_stencil = true;
+        },
+        Option::None => {},
+    };
+    let clears = DepthStencilClear { depth_bits, stencil };
+    put_attachment(inout s, depth_at, d.view, d.depth_layout, clears_depth);
+    put_clear(inout s, depth_at, clears);
+    put64(inout s, RenderingInfo::Depth, addr(in s, depth_at));
+    match d.stencil_layout {
+        Option::Some(layout) =>
+            put_stencil_attachment(inout s, stencil_at, d.view, layout, clears_stencil, clears),
+        Option::None => {},
+    };
+}
+
+pub fn record_rendering(command: u64, g: Rendering)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let color_at = RenderingInfo::Bytes;
+    let depth_at = color_at + RenderingAttachmentInfo::Bytes;
+    let stencil_at = depth_at + RenderingAttachmentInfo::Bytes;
+    let viewport_at = stencil_at + RenderingAttachmentInfo::Bytes;
+    let scissor_at = viewport_at + Viewport::Bytes;
+    let mut s = block_new(scissor_at + Rect2D::Bytes);
+    put32(inout s, 0, St::RenderingInfo);
+    put32(inout s, RenderingInfo::Width, g.width);
+    put32(inout s, RenderingInfo::Height, g.height);
+    put32(inout s, RenderingInfo::LayerCount, 1);
+    match g.color {
+        Option::Some(c) => put_color_target(inout s, color_at, c),
+        Option::None => {},
+    };
+    match g.depth {
+        Option::Some(d) => put_depth(inout s, depth_at, stencil_at, d),
+        Option::None => {},
+    };
+    put32(inout s, viewport_at + Viewport::Width, nearest_f32(g.width).to_bits());
+    put32(inout s, viewport_at + Viewport::Height, nearest_f32(g.height).to_bits());
+    put32(inout s, viewport_at + Viewport::MaxDepth, ONE_F32_BITS);
+    put32(inout s, scissor_at + Rect2D::Width, g.width);
+    put32(inout s, scissor_at + Rect2D::Height, g.height);
+    flush(in s);
+    IgnisVk::vkCmdBeginRendering(command, addr(in s, 0));
+    IgnisVk::vkCmdBindPipeline(command, BIND_POINT_GRAPHICS, g.pipeline);
+    IgnisVk::vkCmdSetViewport(command, 0, 1, addr(in s, viewport_at));
+    IgnisVk::vkCmdSetScissor(command, 0, 1, addr(in s, scissor_at));
+    match g.stencil_reference {
+        Option::Some(reference) =>
+            IgnisVk::vkCmdSetStencilReference(command, STENCIL_FACE_FRONT_AND_BACK, reference),
+        Option::None => {},
+    };
+    IgnisVk::vkCmdDraw(command, g.vertices, g.instances, 0, 0);
+    IgnisVk::vkCmdEndRendering(command);
+    release(in s);
+}

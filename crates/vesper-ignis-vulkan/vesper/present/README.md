@@ -5,7 +5,8 @@ These Vesper packages drive Vulkan directly. `registry` generates the Vulkan com
 The registry tool reads a trusted Khronos vk.xml and generates 51 Linux LP64 command signatures for WSI, graphics and memory plus 47 compute callbacks and their typed loader functions. It checks parameter widths and requires every selected command. The GPU compute package owns instance and device selection, queues, buffers, descriptors, compute pipelines and timeline submission. The Xlib, XCB and Wayland profiles request a queue that supports graphics and compute.
 
 Run the built registry tool with `vk.xml wsi.vsys vk.vsys` to generate
-both files. Omitting the third argument keeps the WSI-only mode.
+both files. Omitting the third argument keeps the WSI-only mode. A fourth and
+a fifth argument write the bindings of `../device` and `../presentation`.
 Compute commands use the optional dynamic loader. The runtime borrows
 scalar outputs and allocates one pipeline, command buffer or descriptor
 set per call. Binding descriptor sets passes a const array address.

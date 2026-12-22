@@ -247,6 +247,28 @@ pub fn group_index_accept(inout index: GroupIndex, in bytes: Slice[u8]) eff [Fai
     accept(inout index, in bytes)
 }
 
+pub fn group_epochs(in index: GroupIndex) -> u64 {
+    index.generations.len()
+}
+
+// The durable length of the index file; anything after it is a torn append.
+pub fn group_keep(in index: GroupIndex) -> u64 {
+    index.keep
+}
+
+pub fn group_span(in index: GroupIndex, epoch: u64, binding: u64) -> GroupSpan
+    eff [Fail[IndexError]] {
+    if binding >= index.count || epoch >= index.generations.len() {
+        Fail::raise(IndexError::BindingIndex);
+    }
+    span_at(in index.spans.as_slice(), epoch *% index.count +% binding)
+}
+
+// Where the last epoch that owned the binding ended.
+pub fn group_latest(in index: GroupIndex, binding: u64) -> Option[Position] eff [Fail[IndexError]] {
+    latest_owned(in index, binding)
+}
+
 // Prefer the last owned position on a tie so an unpublished local epoch
 // survives a rejoin, even if later epochs did not own this binding.
 pub fn group_resume(
@@ -1056,11 +1078,28 @@ pub struct Member {
     member: ChunkSeq[u8],
     generation: i64,
     owned: ChunkSeq[u64],
+    // A join in progress: the member id it joins with, the generation and
+    // bindings the broker offered, and the leader's assignments. They replace
+    // the member's own only when it adopts them.
+    pending: ChunkSeq[u8],
+    pending_generation: i64,
+    staged: ChunkSeq[u64],
+    assignments: ChunkSeq[u8],
+    assignment_lens: ChunkSeq[u64],
+    accepted: bool,
     joining: bool,
     syncing: bool,
+    // The SyncGroup reply was accepted, so there is an assignment to adopt.
+    synced: bool,
     rebalance: bool,
     lost: bool,
     joins: u64,
+}
+
+fn copied_words(in words: Slice[u64]) -> ChunkSeq[u64] {
+    let mut data = ChunkSeq::new[u64]();
+    data.extend(in words);
+    data
 }
 
 fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
@@ -1118,29 +1157,46 @@ pub fn group_new(
         member: ChunkSeq::new[u8](),
         generation: -1,
         owned: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u8](),
+        pending_generation: -1,
+        staged: ChunkSeq::new[u64](),
+        assignments: ChunkSeq::new[u8](),
+        assignment_lens: ChunkSeq::new[u64](),
+        accepted: false,
         joining: false,
         syncing: false,
+        synced: false,
         rebalance: true,
         lost: false,
         joins: 0,
     }
 }
 
+// The first call of a join starts from the member's own id; a repeated call
+// (a retry, the broker's challenge, or a rejoin after a SyncGroup that
+// failed) keeps the id of the join in progress, until the member adopts or
+// abandons it.
 pub fn group_join(
     inout m.{
         group,
         session_ms,
         rebalance_ms,
         member,
+        pending,
         has_instance,
         instance,
         subscription,
+        accepted,
         joining,
-        syncing
+        syncing,
+        synced
     }: Member,
     corr: i64,
     in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    if !m.joining && !m.syncing {
+        m.pending = copied(in m.member.as_slice());
+    }
     let request = kw_req_join_group(
         JOIN_VERSION,
         corr,
@@ -1148,14 +1204,16 @@ pub fn group_join(
         in m.group.as_slice(),
         m.session_ms,
         m.rebalance_ms,
-        in m.member.as_slice(),
+        in m.pending.as_slice(),
         m.has_instance,
         in m.instance.as_slice(),
         in ASSIGNOR.as_bytes(),
         in m.subscription.as_slice(),
     );
+    m.accepted = false;
     m.joining = true;
     m.syncing = false;
+    m.synced = false;
     request
 }
 
@@ -1164,14 +1222,10 @@ struct SyncAssignments {
     lens: ChunkSeq[u64],
 }
 
-// Returns the next request: another JoinGroup for the broker's member-id
-// challenge, otherwise SyncGroup (only the leader sends assignments).
-pub fn group_joined(
-    inout m: Member,
-    in reply: Slice[u8],
-    corr: i64,
-    in cid: Slice[u8],
-) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+// Take a JoinGroup reply. True asks for another join, for the broker's
+// member-id challenge or after it forgot the member; false means the
+// generation is offered and `group_sync` is next.
+pub fn group_join_reply(inout m: Member, in reply: Slice[u8]) -> bool eff [Fail[KwErr]] {
     if !m.joining {
         Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
     }
@@ -1181,12 +1235,12 @@ pub fn group_joined(
     let size = wrapping_u64(words.try_get(MEMBER_LEN).unwrap_or(0));
     let member = reply[start..start +% size];
     if code == MEMBER_REQUIRED {
-        m.member = copied(in member);
-        return group_join(inout m, corr, in cid);
+        m.pending = copied(in member);
+        return true;
     }
-    if code == UNKNOWN_MEMBER && m.member.try_get(0) != Option::None {
-        m.member.clear();
-        return group_join(inout m, corr, in cid);
+    if code == UNKNOWN_MEMBER && m.pending.try_get(0) != Option::None {
+        m.pending.clear();
+        return true;
     }
     if code != 0 {
         Fail::raise(KwErr::BrokerCode { code, at: 0, len: 0 });
@@ -1211,39 +1265,151 @@ pub fn group_joined(
             inout assignments.lens,
         );
     }
-    let generation = words.try_get(JOIN_GENERATION).unwrap_or(-1);
+    m.assignments = copied(in assignments.data.as_slice());
+    m.assignment_lens = copied_words(in assignments.lens.as_slice());
+    m.pending = copied(in member);
+    m.pending_generation = words.try_get(JOIN_GENERATION).unwrap_or(-1);
+    m.accepted = true;
+    false
+}
+
+pub fn group_sync(
+    inout m.{
+        accepted,
+        assignment_lens,
+        assignments,
+        group,
+        has_instance,
+        instance,
+        joining,
+        pending,
+        pending_generation,
+        syncing,
+        synced
+    }: Member,
+    corr: i64,
+    in cid: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    if !m.accepted {
+        Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
+    }
     let request = kw_req_sync_group(
         SYNC_VERSION,
         corr,
         in cid,
         in m.group.as_slice(),
-        generation,
-        in member,
+        m.pending_generation,
+        in m.pending.as_slice(),
         m.has_instance,
         in m.instance.as_slice(),
-        in assignments.data.as_slice(),
-        in assignments.lens.as_slice(),
+        in m.assignments.as_slice(),
+        in m.assignment_lens.as_slice(),
     );
-    m.member = copied(in member);
-    m.generation = generation;
     m.joining = false;
     m.syncing = true;
+    m.synced = false;
     request
 }
 
-pub fn group_synced(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] {
+// Returns the next request: another JoinGroup, otherwise SyncGroup (only the
+// leader sends assignments).
+pub fn group_joined(
+    inout m: Member,
+    in reply: Slice[u8],
+    corr: i64,
+    in cid: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    if group_join_reply(inout m, in reply) {
+        return group_join(inout m, corr, in cid);
+    }
+    group_sync(inout m, corr, in cid)
+}
+
+// Take a SyncGroup reply. The assignment is staged until `group_adopt`.
+pub fn group_sync_reply(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] {
     if !m.syncing {
         Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
     }
     let span = kw_resp_sync_group(in reply);
     let start = wrapping_u64(span.try_get(0).unwrap_or(0));
     let len = wrapping_u64(span.try_get(1).unwrap_or(0));
-    let owned = owned_bindings(in m, in reply[start..start +% len]);
-    m.owned = owned;
+    let staged = owned_bindings(in m, in reply[start..start +% len]);
+    m.staged = staged;
+    m.synced = true;
+}
+
+// Make the offered membership the member's own.
+pub fn group_adopt(
+    inout m.{
+        accepted,
+        generation,
+        joins,
+        lost,
+        member,
+        owned,
+        pending,
+        pending_generation,
+        rebalance,
+        staged,
+        syncing,
+        synced
+    }: Member,
+) eff [Fail[KwErr]] {
+    if !m.synced {
+        Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
+    }
+    m.member = copied(in m.pending.as_slice());
+    m.generation = m.pending_generation;
+    m.owned = copied_words(in m.staged.as_slice());
+    m.accepted = false;
     m.syncing = false;
+    m.synced = false;
     m.rebalance = false;
     m.lost = false;
     m.joins = m.joins +% 1;
+}
+
+// Drop a join that failed: the member keeps its own id and generation.
+pub fn group_abandon(inout m.{accepted, joining, pending, syncing, synced}: Member) {
+    m.pending.clear();
+    m.accepted = false;
+    m.joining = false;
+    m.syncing = false;
+    m.synced = false;
+}
+
+pub fn group_synced(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] {
+    group_sync_reply(inout m, in reply);
+    group_adopt(inout m);
+}
+
+pub fn member_generation(in m: Member) -> i64 {
+    m.generation
+}
+
+pub fn member_id(in m: Member) -> ChunkSeq[u8] {
+    copied(in m.member.as_slice())
+}
+
+// The indices of the bindings the member owns, and of those a join offers.
+pub fn member_owned(in m: Member) -> ChunkSeq[u64] {
+    copied_words(in m.owned.as_slice())
+}
+
+pub fn member_staged(in m: Member) -> ChunkSeq[u64] {
+    copied_words(in m.staged.as_slice())
+}
+
+pub fn member_rebalance(in m: Member) -> bool {
+    m.rebalance
+}
+
+pub fn member_lost(in m: Member) -> bool {
+    m.lost
+}
+
+pub fn member_joins(in m: Member) -> u64 {
+    m.joins
 }
 
 pub fn group_heartbeat(in m: Member, corr: i64, in cid: Slice[u8]) -> ChunkSeq[u8]

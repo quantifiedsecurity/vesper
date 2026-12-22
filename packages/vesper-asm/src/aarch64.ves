@@ -1,0 +1,617 @@
+// AArch64 instructions in GNU syntax.
+
+use self::emit::{
+    ERROR_BAD_OPERANDS,
+    ERROR_NONE,
+    ERROR_OUT_OF_RANGE,
+    ERROR_UNKNOWN_INSTRUCTION,
+    ERROR_UNKNOWN_LABEL,
+    FIXUP_ARM64_BRANCH,
+    FIXUP_ARM64_PAGE,
+    FIXUP_ARM64_PAGE_OFFSET,
+    Fixup,
+    NO_LABEL,
+    Output,
+    PATCH_ARM64_ADR,
+    PATCH_ARM64_IMM19,
+    PATCH_ARM64_IMM26,
+    Pending,
+    fits_signed,
+    fits_unsigned,
+    low_bits,
+    put_word,
+};
+use self::scan::{
+    A64_REG_31,
+    BITS_32,
+    BITS_64,
+    CLASS_FP,
+    CLASS_GPR,
+    CLASS_SP,
+    FLAG_LO12,
+    FLAG_PRE_INDEX,
+    NO_REG,
+    OPERAND_IMM,
+    OPERAND_MEM,
+    OPERAND_REG,
+    OPERAND_SYM,
+    Operand,
+    is_word,
+    no_operand,
+    word_index,
+};
+
+const LINK_REGISTER: u64 = 30;
+const WORD_BYTES: u64 = 4;
+const DOUBLEWORD_BYTES: u64 = 8;
+// The sizes as powers of two.
+const WORD_SHIFT: u32 = 2;
+const DOUBLEWORD_SHIFT: u32 = 3;
+const ALL_ONES: u64 = 18446744073709551615;
+
+// Field positions.
+const RN_SHIFT: u64 = 5;
+const RT2_SHIFT: u64 = 10;
+const IMM7_SHIFT: u64 = 15;
+const IMM9_SHIFT: u64 = 12;
+const IMM12_SHIFT: u64 = 10;
+const IMM16_SHIFT: u64 = 5;
+const HW_SHIFT: u64 = 21;
+const RM_SHIFT: u64 = 16;
+
+const IMM7_BITS: u64 = 7;
+const IMM9_BITS: u64 = 9;
+const IMM12_BITS: u64 = 12;
+const IMM16_BITS: u64 = 16;
+
+// `stp`/`ldp`: post-index, signed offset and pre-index forms.
+const PAIR_POST: u64 = 0;
+const PAIR_OFFSET: u64 = 1;
+const PAIR_PRE: u64 = 2;
+const STP_X_POST: u64 = 0xa8800000;
+const STP_X_OFFSET: u64 = 0xa9000000;
+const STP_X_PRE: u64 = 0xa9800000;
+const STP_D_POST: u64 = 0x6c800000;
+const STP_D_OFFSET: u64 = 0x6d000000;
+const STP_D_PRE: u64 = 0x6d800000;
+const PAIR_LOAD: u64 = 0x00400000;
+
+// `str`: the scaled unsigned-offset form, and the form with a signed
+// 9-bit offset (unscaled, or pre- or post-indexed).
+const STR_X_SCALED: u64 = 0xf9000000;
+const STR_W_SCALED: u64 = 0xb9000000;
+const STR_D_SCALED: u64 = 0xfd000000;
+const STR_X_UNSCALED: u64 = 0xf8000000;
+const STR_W_UNSCALED: u64 = 0xb8000000;
+const STR_D_UNSCALED: u64 = 0xfc000000;
+const SINGLE_LOAD: u64 = 0x00400000;
+const INDEX_PRE: u64 = 0x00000c00;
+const INDEX_POST: u64 = 0x00000400;
+
+const ADD_IMM: u64 = 0x91000000;
+const SUB_IMM: u64 = 0xd1000000;
+const SUBS_IMM: u64 = 0xf1000000;
+const IMM_SHIFT_12: u64 = 0x00400000;
+const ADD_REG: u64 = 0x8b000000;
+const SUB_REG: u64 = 0xcb000000;
+const SUBS_REG: u64 = 0xeb000000;
+const ORR_REG: u64 = 0xaa000000;
+const MOVZ: u64 = 0xd2800000;
+const MOVN: u64 = 0x92800000;
+const WIDE_STEPS: u64 = 4;
+
+const B: u64 = 0x14000000;
+const BL: u64 = 0x94000000;
+const B_COND: u64 = 0x54000000;
+const CBZ_X: u64 = 0xb4000000;
+const CBZ_W: u64 = 0x34000000;
+const CBNZ_BIT: u64 = 0x01000000;
+const BR: u64 = 0xd61f0000;
+const BLR: u64 = 0xd63f0000;
+const RET: u64 = 0xd65f0000;
+const ADR: u64 = 0x10000000;
+const ADRP: u64 = 0x90000000;
+
+const MRS: u64 = 0xd5300000;
+const MSR: u64 = 0xd5100000;
+// The system register fields of `mrs`/`msr` (op0 to op2), in place.
+const FPCR: u64 = 0x000b4400;
+const FPSR: u64 = 0x000b4420;
+
+const NOP: u64 = 0xd503201f;
+const YIELD: u64 = 0xd503203f;
+const ISB: u64 = 0xd5033fdf;
+const DMB_ISH: u64 = 0xd5033bbf;
+const DSB_SY: u64 = 0xd5033f9f;
+const BRK: u64 = 0xd4200000;
+
+// Condition names in the order of their numbers.
+const CONDITIONS: Str = "b.eq b.ne b.hs b.lo b.mi b.pl b.vs b.vc b.hi b.ls b.ge b.lt b.gt b.le";
+
+fn is_x(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_GPR && op.bits == BITS_64
+}
+
+fn is_x_or_sp(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && (op.class == CLASS_GPR || op.class == CLASS_SP) && op.bits == BITS_64
+}
+
+fn is_sp(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_SP
+}
+
+// `xzr`: where an instruction reads register 31 as `sp`, it has no encoding.
+fn is_zero(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_GPR && op.reg == A64_REG_31
+}
+
+// A memory operand's base is an x register or sp.
+fn has_base(in op: Operand) -> bool {
+    op.kind == OPERAND_MEM
+        && (op.class == CLASS_SP
+            || (op.class == CLASS_GPR && op.reg != NO_REG && op.reg != A64_REG_31))
+}
+
+// Whether `value` is the general register that `memory` uses as its base.
+// Writing that base back while transferring it is unpredictable.
+fn is_base(in value: Operand, in memory: Operand) -> bool {
+    value.class == CLASS_GPR && memory.class == CLASS_GPR && value.reg == memory.reg
+}
+
+// `stp`/`ldp` of two x or two d registers: `[base, #imm]`, `[base, #imm]!`
+// or `[base], #imm`.
+fn pair(inout r#out: Output, load: bool, in ops: ChunkSeq[Operand]) -> u64 {
+    let first = ops.try_get(0).unwrap_or(no_operand());
+    let second = ops.try_get(1).unwrap_or(no_operand());
+    let memory = ops.try_get(2).unwrap_or(no_operand());
+    let after = ops.try_get(3).unwrap_or(no_operand());
+    let doubles = first.class == CLASS_FP;
+    let registers = if doubles {
+        first.kind == OPERAND_REG && second.kind == OPERAND_REG && second.class == CLASS_FP
+    } else {
+        is_x(in first) && is_x(in second)
+    };
+    if !registers || !has_base(in memory) {
+        return ERROR_BAD_OPERANDS;
+    }
+    let mut form = PAIR_OFFSET;
+    let mut offset = memory.value;
+    if ops.len() == 4 {
+        if after.kind != OPERAND_IMM || memory.value != 0 || (memory.flags & FLAG_PRE_INDEX) != 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        form = PAIR_POST;
+        offset = after.value;
+    } else if ops.len() != 3 {
+        return ERROR_BAD_OPERANDS;
+    } else if (memory.flags & FLAG_PRE_INDEX) != 0 {
+        form = PAIR_PRE;
+    }
+    // Loading both values into one register is unpredictable too.
+    if load && first.reg == second.reg {
+        return ERROR_BAD_OPERANDS;
+    }
+    if form != PAIR_OFFSET && (is_base(in first, in memory) || is_base(in second, in memory)) {
+        return ERROR_BAD_OPERANDS;
+    }
+    if (offset & (DOUBLEWORD_BYTES -% 1)) != 0 {
+        return ERROR_OUT_OF_RANGE;
+    }
+    // An arithmetic shift of the two's complement offset by 3.
+    let scaled = wrapping_u64(wrapping_shr_i64(wrapping_i64(offset), DOUBLEWORD_SHIFT));
+    if !fits_signed(scaled, IMM7_BITS) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    let mut opcode = if form == PAIR_POST {
+        if doubles { STP_D_POST } else { STP_X_POST }
+    } else if form == PAIR_PRE {
+        if doubles { STP_D_PRE } else { STP_X_PRE }
+    } else if doubles {
+        STP_D_OFFSET
+    } else {
+        STP_X_OFFSET
+    };
+    if load {
+        opcode = opcode | PAIR_LOAD;
+    }
+    put_word(
+        inout r#out.code,
+        opcode
+            | (low_bits(scaled, IMM7_BITS) << IMM7_SHIFT)
+            | (second.reg << RT2_SHIFT)
+            | (memory.reg << RN_SHIFT)
+            | first.reg,
+    );
+    ERROR_NONE
+}
+
+// `str`/`ldr` of one x, w or d register.
+fn single(inout r#out: Output, load: bool, in ops: ChunkSeq[Operand]) -> u64 {
+    let value = ops.try_get(0).unwrap_or(no_operand());
+    let memory = ops.try_get(1).unwrap_or(no_operand());
+    let after = ops.try_get(2).unwrap_or(no_operand());
+    if value.kind != OPERAND_REG || value.class == CLASS_SP || !has_base(in memory) {
+        return ERROR_BAD_OPERANDS;
+    }
+    let double = value.class == CLASS_FP;
+    let word = value.bits == BITS_32;
+    let size = if word { WORD_BYTES } else { DOUBLEWORD_BYTES };
+    let mut scaled = if double {
+        STR_D_SCALED
+    } else if word {
+        STR_W_SCALED
+    } else {
+        STR_X_SCALED
+    };
+    let mut unscaled = if double {
+        STR_D_UNSCALED
+    } else if word {
+        STR_W_UNSCALED
+    } else {
+        STR_X_UNSCALED
+    };
+    if load {
+        scaled = scaled | SINGLE_LOAD;
+        unscaled = unscaled | SINGLE_LOAD;
+    }
+    let registers = (memory.reg << RN_SHIFT) | value.reg;
+    let mut index: u64 = 0;
+    let mut offset = memory.value;
+    if ops.len() == 3 {
+        if after.kind != OPERAND_IMM || memory.value != 0 || (memory.flags & FLAG_PRE_INDEX) != 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        index = INDEX_POST;
+        offset = after.value;
+    } else if ops.len() != 2 {
+        return ERROR_BAD_OPERANDS;
+    } else if (memory.flags & FLAG_PRE_INDEX) != 0 {
+        index = INDEX_PRE;
+    }
+    if index != 0 && is_base(in value, in memory) {
+        return ERROR_BAD_OPERANDS;
+    }
+    // The access size as a power of two.
+    let size_log = if word { WORD_SHIFT } else { DOUBLEWORD_SHIFT };
+    let units = wrapping_shr_u64(offset, size_log);
+    if index == 0 && (offset & (size -% 1)) == 0 && fits_unsigned(units, IMM12_BITS) {
+        put_word(inout r#out.code, scaled | (units << IMM12_SHIFT) | registers);
+        return ERROR_NONE;
+    }
+    if !fits_signed(offset, IMM9_BITS) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    put_word(
+        inout r#out.code,
+        unscaled | index | (low_bits(offset, IMM9_BITS) << IMM9_SHIFT) | registers,
+    );
+    ERROR_NONE
+}
+
+// An `add`, `sub` or `cmp` immediate: 12 bits, optionally shifted by 12.
+fn arithmetic_imm(inout r#out: Output, opcode: u64, rd: u64, rn: u64, value: u64) -> u64 {
+    let registers = (rn << RN_SHIFT) | rd;
+    if fits_unsigned(value, IMM12_BITS) {
+        put_word(inout r#out.code, opcode | (value << IMM12_SHIFT) | registers);
+        return ERROR_NONE;
+    }
+    let high = value >> IMM12_BITS;
+    if low_bits(value, IMM12_BITS) != 0 || !fits_unsigned(high, IMM12_BITS) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    put_word(inout r#out.code, opcode | IMM_SHIFT_12 | (high << IMM12_SHIFT) | registers);
+    ERROR_NONE
+}
+
+// `mov` of a register, `sp` or an immediate one `movz` or `movn` holds.
+fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
+    if is_x_or_sp(in dst) && is_x_or_sp(in src) {
+        if is_sp(in dst) || is_sp(in src) {
+            if is_zero(in dst) || is_zero(in src) {
+                return ERROR_BAD_OPERANDS;
+            }
+            return arithmetic_imm(inout r#out, ADD_IMM, dst.reg, src.reg, 0);
+        }
+        put_word(
+            inout r#out.code,
+            ORR_REG | (src.reg << RM_SHIFT) | (A64_REG_31 << RN_SHIFT) | dst.reg,
+        );
+        return ERROR_NONE;
+    }
+    if !is_x(in dst) || src.kind != OPERAND_IMM {
+        return ERROR_BAD_OPERANDS;
+    }
+    for i in 0..WIDE_STEPS {
+        let shift = wrapping_u32(i *% IMM16_BITS);
+        let part = low_bits(wrapping_shr_u64(src.value, shift), IMM16_BITS);
+        if wrapping_shl_u64(part, shift) == src.value {
+            put_word(inout r#out.code, MOVZ | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
+            return ERROR_NONE;
+        }
+    }
+    let inverted = src.value ^ ALL_ONES;
+    for i in 0..WIDE_STEPS {
+        let shift = wrapping_u32(i *% IMM16_BITS);
+        let part = low_bits(wrapping_shr_u64(inverted, shift), IMM16_BITS);
+        if wrapping_shl_u64(part, shift) == inverted {
+            put_word(inout r#out.code, MOVN | (i << HW_SHIFT) | (part << IMM16_SHIFT) | dst.reg);
+            return ERROR_NONE;
+        }
+    }
+    ERROR_OUT_OF_RANGE
+}
+
+fn add_sub(inout r#out: Output, subtract: bool, label: u64, in ops: ChunkSeq[Operand]) -> u64 {
+    let dst = ops.try_get(0).unwrap_or(no_operand());
+    let left = ops.try_get(1).unwrap_or(no_operand());
+    let right = ops.try_get(2).unwrap_or(no_operand());
+    if ops.len() != 3 || !is_x_or_sp(in dst) || !is_x_or_sp(in left) {
+        return ERROR_BAD_OPERANDS;
+    }
+    if right.kind == OPERAND_IMM {
+        if is_zero(in dst) || is_zero(in left) {
+            return ERROR_BAD_OPERANDS;
+        }
+        let opcode = if subtract { SUB_IMM } else { ADD_IMM };
+        return arithmetic_imm(inout r#out, opcode, dst.reg, left.reg, right.value);
+    }
+    if right.kind == OPERAND_SYM && (right.flags & FLAG_LO12) != 0 && !subtract {
+        // The low 12 bits of a symbol's address, after `adrp`.
+        if label != NO_LABEL || is_zero(in dst) || is_zero(in left) {
+            return ERROR_BAD_OPERANDS;
+        }
+        r#out.fixups.push(
+            Fixup {
+                offset: r#out.code.len(),
+                kind: FIXUP_ARM64_PAGE_OFFSET,
+                symbol_start: right.start,
+                symbol_end: right.end,
+            },
+        );
+        return arithmetic_imm(inout r#out, ADD_IMM, dst.reg, left.reg, 0);
+    }
+    // The shifted-register form reads register 31 as `xzr`, not `sp`.
+    if is_sp(in dst) || is_sp(in left) || !is_x(in right) {
+        return ERROR_BAD_OPERANDS;
+    }
+    let opcode = if subtract { SUB_REG } else { ADD_REG };
+    put_word(inout r#out.code, opcode | (right.reg << RM_SHIFT) | (left.reg << RN_SHIFT) | dst.reg);
+    ERROR_NONE
+}
+
+// A branch to a label (patched later) or, for `b` and `bl`, a symbol.
+fn branch(
+    inout r#out: Output,
+    opcode: u64,
+    patch: u64,
+    in target: Operand,
+    label: u64,
+    statement: u64,
+) -> u64 {
+    if target.kind != OPERAND_SYM || target.flags != 0 {
+        return ERROR_BAD_OPERANDS;
+    }
+    let offset = r#out.code.len();
+    put_word(inout r#out.code, opcode);
+    if label != NO_LABEL {
+        r#out.pending.push(
+            Pending { offset, end: r#out.code.len(), patch, label, statement },
+        );
+    } else if patch == PATCH_ARM64_IMM26 {
+        r#out.fixups.push(
+            Fixup {
+                offset,
+                kind: FIXUP_ARM64_BRANCH,
+                symbol_start: target.start,
+                symbol_end: target.end,
+            },
+        );
+    } else {
+        return ERROR_UNKNOWN_LABEL;
+    }
+    ERROR_NONE
+}
+
+fn system_register(in text: Slice[u8], in op: Operand) -> u64 {
+    if op.kind != OPERAND_SYM {
+        0
+    } else if is_word(in text, op.start, op.end, "fpcr") {
+        FPCR
+    } else if is_word(in text, op.start, op.end, "fpsr") {
+        FPSR
+    } else {
+        0
+    }
+}
+
+// An instruction with no operands, or 0.
+fn plain(in text: Slice[u8], start: u64, end: u64) -> u64 {
+    if is_word(in text, start, end, "nop") {
+        NOP
+    } else if is_word(in text, start, end, "yield") {
+        YIELD
+    } else if is_word(in text, start, end, "isb") {
+        ISB
+    } else {
+        0
+    }
+}
+
+// Encode the instruction whose mnemonic is `text[start..end]`. `label` is
+// the label a symbol operand names (NO_LABEL for an outside symbol).
+pub fn encode(
+    in text: Slice[u8],
+    start: u64,
+    end: u64,
+    in ops: ChunkSeq[Operand],
+    label: u64,
+    statement: u64,
+    inout r#out: Output,
+) -> u64 {
+    let count = ops.len();
+    let first = ops.try_get(0).unwrap_or(no_operand());
+    let second = ops.try_get(1).unwrap_or(no_operand());
+    let fixed = plain(in text, start, end);
+    if fixed != 0 {
+        if count != 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_word(inout r#out.code, fixed);
+        return ERROR_NONE;
+    }
+    let dmb = is_word(in text, start, end, "dmb");
+    if dmb || is_word(in text, start, end, "dsb") {
+        let option = if dmb { "ish" } else { "sy" };
+        if count != 1
+            || first.kind != OPERAND_SYM
+            || !is_word(in text, first.start, first.end, in option)
+        {
+            return ERROR_BAD_OPERANDS;
+        }
+        let barrier = if dmb { DMB_ISH } else { DSB_SY };
+        put_word(inout r#out.code, barrier);
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "stp") {
+        return pair(inout r#out, false, in ops);
+    }
+    if is_word(in text, start, end, "ldp") {
+        return pair(inout r#out, true, in ops);
+    }
+    if is_word(in text, start, end, "str") {
+        return single(inout r#out, false, in ops);
+    }
+    if is_word(in text, start, end, "ldr") {
+        return single(inout r#out, true, in ops);
+    }
+    if is_word(in text, start, end, "add") {
+        return add_sub(inout r#out, false, label, in ops);
+    }
+    if is_word(in text, start, end, "sub") {
+        return add_sub(inout r#out, true, label, in ops);
+    }
+    if is_word(in text, start, end, "ret") {
+        if count > 1 || (count == 1 && !is_x(in first)) {
+            return ERROR_BAD_OPERANDS;
+        }
+        let through = if count == 1 { first.reg } else { LINK_REGISTER };
+        put_word(inout r#out.code, RET | (through << RN_SHIFT));
+        return ERROR_NONE;
+    }
+    let br = is_word(in text, start, end, "br");
+    if br || is_word(in text, start, end, "blr") {
+        if count != 1 || !is_x(in first) {
+            return ERROR_BAD_OPERANDS;
+        }
+        let opcode = if br { BR } else { BLR };
+        put_word(inout r#out.code, opcode | (first.reg << RN_SHIFT));
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "brk") {
+        if count != 1 || first.kind != OPERAND_IMM || !fits_unsigned(first.value, IMM16_BITS) {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_word(inout r#out.code, BRK | (first.value << IMM16_SHIFT));
+        return ERROR_NONE;
+    }
+    let b = is_word(in text, start, end, "b");
+    if b || is_word(in text, start, end, "bl") {
+        if count != 1 {
+            return ERROR_BAD_OPERANDS;
+        }
+        let opcode = if b { B } else { BL };
+        return branch(inout r#out, opcode, PATCH_ARM64_IMM26, in first, label, statement);
+    }
+    let condition = word_index(in text, start, end, CONDITIONS);
+    if condition != NO_REG {
+        if count != 1 {
+            return ERROR_BAD_OPERANDS;
+        }
+        return branch(
+            inout r#out,
+            B_COND | condition,
+            PATCH_ARM64_IMM19,
+            in first,
+            label,
+            statement,
+        );
+    }
+    let cbz = is_word(in text, start, end, "cbz");
+    if cbz || is_word(in text, start, end, "cbnz") {
+        if count != 2 || first.kind != OPERAND_REG || first.class != CLASS_GPR {
+            return ERROR_BAD_OPERANDS;
+        }
+        let mut opcode = if first.bits == BITS_64 { CBZ_X } else { CBZ_W };
+        if !cbz {
+            opcode = opcode | CBNZ_BIT;
+        }
+        return branch(
+            inout r#out,
+            opcode | first.reg,
+            PATCH_ARM64_IMM19,
+            in second,
+            label,
+            statement,
+        );
+    }
+    if is_word(in text, start, end, "adr") {
+        if count != 2 || !is_x(in first) || label == NO_LABEL {
+            return ERROR_BAD_OPERANDS;
+        }
+        return branch(inout r#out, ADR | first.reg, PATCH_ARM64_ADR, in second, label, statement);
+    }
+    if is_word(in text, start, end, "adrp") {
+        if count != 2 || !is_x(in first) || second.kind != OPERAND_SYM || label != NO_LABEL {
+            return ERROR_BAD_OPERANDS;
+        }
+        r#out.fixups.push(
+            Fixup {
+                offset: r#out.code.len(),
+                kind: FIXUP_ARM64_PAGE,
+                symbol_start: second.start,
+                symbol_end: second.end,
+            },
+        );
+        put_word(inout r#out.code, ADRP | first.reg);
+        return ERROR_NONE;
+    }
+    if count != 2 {
+        return ERROR_UNKNOWN_INSTRUCTION;
+    }
+    if is_word(in text, start, end, "mov") {
+        return mov(inout r#out, in first, in second);
+    }
+    if is_word(in text, start, end, "mrs") {
+        let register = system_register(in text, in second);
+        if !is_x(in first) || register == 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_word(inout r#out.code, MRS | register | first.reg);
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "msr") {
+        let register = system_register(in text, in first);
+        if !is_x(in second) || register == 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_word(inout r#out.code, MSR | register | second.reg);
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "cmp") {
+        if !is_x_or_sp(in first) || (second.kind == OPERAND_IMM && is_zero(in first)) {
+            return ERROR_BAD_OPERANDS;
+        }
+        if second.kind == OPERAND_IMM {
+            return arithmetic_imm(inout r#out, SUBS_IMM, A64_REG_31, first.reg, second.value);
+        }
+        if is_sp(in first) || !is_x(in second) {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_word(
+            inout r#out.code,
+            SUBS_REG | (second.reg << RM_SHIFT) | (first.reg << RN_SHIFT) | A64_REG_31,
+        );
+        return ERROR_NONE;
+    }
+    ERROR_UNKNOWN_INSTRUCTION
+}

@@ -1,0 +1,922 @@
+// The resources, pipelines and work of one frame, and the recording of one
+// pass's work.
+//
+// A frame holds copies of the handles of resources its caller owns, indexed as
+// the planner numbers them: `buffers[i]` is planner buffer `i` and
+// `textures[i]` planner texture `i`. The caller keeps the owners alive and
+// destroys nothing a pending submission names. The frame tracks every texture
+// subresource's layout and each resource's owning queue family across
+// submissions.
+
+use @vesper/ignis-vulkan::format::{
+    Format,
+    aspect,
+    copy_texel_bytes,
+    has_stencil,
+    is_color,
+    plane_count,
+};
+use @vesper/ignis-vulkan::ownership::Owner;
+use @vesper/ignis-vulkan::ranges::{Bytes, Touch, bytes_whole};
+use @vesper/ignis-vulkan::shader::BindingKind;
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+    IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    IMAGE_GENERAL,
+    IMAGE_SHADER_READ_ONLY_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    QUEUE_COPY,
+    QUEUE_DIRECT,
+    QUEUE_FLAG_GRAPHICS,
+};
+use self::device::Device;
+use self::error::{Fault, Kind, VkError, raise_error};
+use self::graphics::{
+    ClearColor,
+    ColorAttachment,
+    DepthAttachment,
+    GraphicsDesc,
+    GraphicsPipeline,
+    Rendering,
+    STENCIL_KEEP,
+    graphics_desc_new,
+};
+use self::layout::{ImageUsage, WHOLE_SIZE};
+use self::objects::{
+    GpuBuffer,
+    GpuTexture,
+    buffer_handle,
+    buffer_size,
+    texture_image,
+    texture_info,
+    texture_layout,
+    texture_sampled_view,
+    texture_set_layout,
+    texture_usage,
+    texture_view,
+};
+use self::pipeline::ComputePipeline;
+use self::queue::{Binding, BufferToBuffer, Dispatch, Fill, ImageTransfer, Op, Recording};
+
+// `vkCmdFillBuffer` sizes and offsets, and plane copy offsets, are multiples
+// of this.
+const BUFFER_WORD_BYTES: u64 = 4;
+
+// The largest vertex and instance counts of one draw.
+const MAX_DRAW_VERTICES: u32 = 16777216;
+const MAX_DRAW_INSTANCES: u32 = 65536;
+
+pub copy struct BufferRef {
+    pub buffer: u64,
+    pub size: u64,
+}
+
+pub copy struct TextureRef {
+    pub image: u64,
+    pub view: u64,
+    pub sampled_view: u64,
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub layers: u32,
+    pub usage: u32,
+    // Where the texture's layouts start in `Frame.layouts`.
+    pub first_slot: u64,
+}
+
+// `size` bytes at `offset` of buffer `buffer`.
+pub copy struct BufferRange {
+    pub buffer: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+// A push descriptor of a dispatch, by planner resource index.
+pub copy enum Bind {
+    // Mip 0 and layer 0 of the color plane, or the depth plane.
+    ReadTexture(u64),
+    WriteTexture(u64),
+    // The whole buffer.
+    WholeBuffer(u64),
+    BufferSpan(BufferRange),
+}
+
+// A dispatch of pipeline `pipeline` with `binds[first_bind..][..bind_count]`.
+pub copy struct DispatchWork {
+    pub pipeline: u64,
+    pub first_bind: u64,
+    pub bind_count: u64,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+// `size` bytes of `value` words; a size of `VK_WHOLE_SIZE` fills the buffer.
+pub copy struct FillWork {
+    pub dst: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub value: u32,
+}
+
+pub copy struct CopyWork {
+    pub src: u64,
+    pub src_offset: u64,
+    pub dst: u64,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
+// Layer 0 of `mip` of one plane of a texture (plane 1 is stencil), tightly
+// packed, to `dst` at `offset`.
+pub copy struct PlaneCopy {
+    pub src: u64,
+    pub plane: u32,
+    pub mip: u32,
+    pub dst: u64,
+    pub offset: u64,
+}
+
+// The color attachment of a draw, cleared to `clear` when it is set.
+pub copy struct ColorTarget {
+    pub texture: u64,
+    pub clear: Option[ClearColor],
+}
+
+// The depth and stencil attachment of a draw. `clear_stencil` needs a format
+// with a stencil plane.
+pub copy struct DepthTarget {
+    pub texture: u64,
+    pub clear_depth: Option[f32],
+    pub clear_stencil: Option[u32],
+}
+
+// A draw of graphics pipeline `pipeline` into mip 0 and layer 0 of its
+// attachments, whose formats match the pipeline's.
+pub copy struct RenderWork {
+    pub pipeline: u64,
+    pub color: Option[ColorTarget],
+    pub depth: Option[DepthTarget],
+    pub vertices: u32,
+    pub instances: u32,
+    pub stencil_reference: u32,
+}
+
+// The GPU work of one planned pass.
+pub copy enum Work {
+    // A pass that exists only for its synchronization.
+    Idle,
+    RunDispatch(DispatchWork),
+    FillBytes(FillWork),
+    CopyBytes(CopyWork),
+    CopyTexels(PlaneCopy),
+    RunRender(RenderWork),
+}
+
+pub copy struct Pass {
+    pub pass: u64,
+    pub work: Work,
+}
+
+// A compute pipeline and the run `kinds[first_kind..][..kind_count]` of its
+// declared bindings.
+pub copy struct FramePipeline {
+    pub pipeline: ComputePipeline,
+    pub first_kind: u64,
+    pub kind_count: u64,
+}
+
+pub struct Frame {
+    pub buffers: ChunkSeq[BufferRef],
+    pub textures: ChunkSeq[TextureRef],
+    // One `VkImageLayout` per subresource, the layout after all work submitted
+    // so far.
+    pub layouts: ChunkSeq[u32],
+    pub pipelines: ChunkSeq[FramePipeline],
+    pub graphics: ChunkSeq[GraphicsPipeline],
+    pub kinds: ChunkSeq[BindingKind],
+    pub binds: ChunkSeq[Bind],
+    pub passes: ChunkSeq[Pass],
+    // The owning queue families under exclusive sharing.
+    pub owners: ChunkSeq[Owner],
+}
+
+pub fn frame_new() -> Frame {
+    Frame {
+        buffers: ChunkSeq::new[BufferRef](),
+        textures: ChunkSeq::new[TextureRef](),
+        layouts: ChunkSeq::new[u32](),
+        pipelines: ChunkSeq::new[FramePipeline](),
+        graphics: ChunkSeq::new[GraphicsPipeline](),
+        kinds: ChunkSeq::new[BindingKind](),
+        binds: ChunkSeq::new[Bind](),
+        passes: ChunkSeq::new[Pass](),
+        owners: ChunkSeq::new[Owner](),
+    }
+}
+
+// Adds a buffer and returns its planner index.
+pub fn frame_buffer(inout f: Frame, in b: GpuBuffer) -> u64 {
+    let index = f.buffers.len();
+    f.buffers.push(BufferRef { buffer: buffer_handle(in b), size: buffer_size(in b) });
+    index
+}
+
+// The index of a subresource's layout in `Frame.layouts`.
+pub fn layout_slot(t: TextureRef, plane: u32, mip: u32, layer: u32) -> Option[u64] {
+    if plane < plane_count(t.format) && mip < t.mips && layer < t.layers {
+        let row = widen_u64(layer) +% widen_u64(t.layers) *% widen_u64(plane);
+        Option::Some(t.first_slot +% widen_u64(mip) +% widen_u64(t.mips) *% row)
+    } else {
+        Option::None
+    }
+}
+
+// Adds a texture with its tracked layouts and returns its planner index.
+pub fn frame_texture(inout f: Frame, in t: GpuTexture) -> u64 {
+    let info = texture_info(in t);
+    let index = f.textures.len();
+    let first_slot = f.layouts.len();
+    for plane in 0..plane_count(info.format) {
+        for layer in 0..info.array_layers {
+            for mip in 0..info.mip_levels {
+                let layout = match texture_layout(in t, plane, mip, layer) {
+                    Option::Some(layout) => layout,
+                    Option::None => 0,
+                };
+                f.layouts.push(layout);
+            }
+        }
+    }
+    f.textures.push(TextureRef {
+        image: texture_image(in t),
+        view: texture_view(in t),
+        sampled_view: texture_sampled_view(in t),
+        format: info.format,
+        width: info.width,
+        height: info.height,
+        mips: info.mip_levels,
+        layers: info.array_layers,
+        usage: texture_usage(in t),
+        first_slot,
+    });
+    index
+}
+
+// Writes texture `index`'s tracked layouts back to its owner; false when the
+// frame has no such texture.
+pub fn frame_store_layouts(in f: Frame, index: u64, inout t: GpuTexture) -> bool {
+    let entry = match f.textures.try_get(index) {
+        Option::Some(entry) => entry,
+        Option::None => return false,
+    };
+    let mut stored = true;
+    for plane in 0..plane_count(entry.format) {
+        for layer in 0..entry.layers {
+            for mip in 0..entry.mips {
+                let slot = match layout_slot(entry, plane, mip, layer) {
+                    Option::Some(slot) => slot,
+                    Option::None => 0,
+                };
+                let layout = match f.layouts.try_get(slot) {
+                    Option::Some(layout) => layout,
+                    Option::None => 0,
+                };
+                stored = texture_set_layout(inout t, plane, mip, layer, layout) && stored;
+            }
+        }
+    }
+    stored
+}
+
+// Adds a pipeline with the bindings its shader reflected and returns its
+// index.
+pub fn frame_pipeline(inout f: Frame, p: ComputePipeline, in kinds: Slice[BindingKind]) -> u64 {
+    let index = f.pipelines.len();
+    let first_kind = f.kinds.len();
+    for i in 0..kinds.len() {
+        match kinds.try_get(i) {
+            Option::Some(kind) => f.kinds.push(kind),
+            Option::None => {},
+        };
+    }
+    f.pipelines.push(FramePipeline { pipeline: p, first_kind, kind_count: kinds.len() });
+    index
+}
+
+// Adds a graphics pipeline and returns its index.
+pub fn frame_graphics(inout f: Frame, p: GraphicsPipeline) -> u64 {
+    let index = f.graphics.len();
+    f.graphics.push(p);
+    index
+}
+
+// The work of pass `pass`, if the frame has any.
+pub fn frame_work(in f: Frame, pass: u64) -> Option[Work] {
+    for i in 0..f.passes.len() {
+        match f.passes.try_get(i) {
+            Option::Some(p) => {
+                if p.pass == pass {
+                    return Option::Some(p.work);
+                }
+            },
+            Option::None => {},
+        };
+    }
+    Option::None
+}
+
+fn fault(code: u32) eff [Fail[VkError]] {
+    raise_error(Kind::Work, code, 0);
+}
+
+fn unbound(index: u64) eff [Fail[VkError]] {
+    raise_error(Kind::Unbound, 0, wrapping_i64(index));
+}
+
+pub fn frame_buffer_ref(in f: Frame, index: u64) -> BufferRef eff [Fail[VkError]] {
+    match f.buffers.try_get(index) {
+        Option::Some(b) => b,
+        Option::None => {
+            unbound(index);
+            BufferRef { buffer: 0, size: 0 }
+        },
+    }
+}
+
+pub fn frame_texture_ref(in f: Frame, index: u64) -> TextureRef eff [Fail[VkError]] {
+    match f.textures.try_get(index) {
+        Option::Some(t) => t,
+        Option::None => {
+            unbound(index);
+            TextureRef {
+                image: 0,
+                view: 0,
+                sampled_view: 0,
+                format: Format::Rgba8Unorm,
+                width: 0,
+                height: 0,
+                mips: 0,
+                layers: 0,
+                usage: 0,
+                first_slot: 0,
+            }
+        },
+    }
+}
+
+// The buffer of `index` with `[offset, offset + size)` checked against its
+// size; `offset`, and the size when `whole_words`, are multiples of `align`.
+fn span(in f: Frame, index: u64, offset: u64, size: u64, align: u64, whole_words: bool) -> BufferRef
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    let b = frame_buffer_ref(in f, index);
+    if size == 0 || offset > b.size || size > b.size -% offset {
+        fault(Fault::Range);
+    }
+    // Both alignments are powers of two.
+    let skew = offset & (align -% 1);
+    let odd = size & (BUFFER_WORD_BYTES -% 1);
+    if skew != 0 || (whole_words && odd != 0) {
+        fault(Fault::Alignment);
+    }
+    b
+}
+
+// The tracked layout of mip `mip`, layer 0 of `plane`, which must be one of
+// `first` to `third`.
+fn required(
+    in layouts: Slice[u32],
+    t: TextureRef,
+    plane: u32,
+    mip: u32,
+    first: u32,
+    second: u32,
+    third: u32,
+) -> u32 eff [Fail[VkError]] {
+    let slot = match layout_slot(t, plane, mip, 0) {
+        Option::Some(slot) => slot,
+        Option::None => {
+            fault(Fault::Range);
+            0
+        },
+    };
+    let actual = match layouts.try_get(slot) {
+        Option::Some(layout) => layout,
+        Option::None => 0,
+    };
+    if actual != first && actual != second && actual != third {
+        raise_error(Kind::LayoutMismatch, 0, widen_i64(actual));
+    }
+    actual
+}
+
+fn shader_readable(in layouts: Slice[u32], t: TextureRef) -> u32 eff [Fail[VkError]] {
+    required(
+        in layouts,
+        t,
+        0,
+        0,
+        IMAGE_SHADER_READ_ONLY_OPTIMAL,
+        IMAGE_GENERAL,
+        IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    )
+}
+
+fn storage_bytes(in d: Device, size: u64) eff [Fail[VkError], Fail[ArithOverflow]] {
+    if size > widen_u64(d.max_storage_buffer_range) {
+        fault(Fault::Range);
+    }
+}
+
+// The descriptor of `bind` for a binding the shader declares as `want`.
+fn descriptor(
+    in d: Device,
+    in f: Frame,
+    in layouts: Slice[u32],
+    bind: Bind,
+    want: BindingKind,
+) -> Binding eff [Fail[VkError], Fail[ArithOverflow]] {
+    match bind {
+        Bind::ReadTexture(index) => {
+            if want != BindingKind::SampledTexture {
+                fault(Fault::Binding);
+            }
+            let t = frame_texture_ref(in f, index);
+            let layout = shader_readable(in layouts, t);
+            if (t.usage & ImageUsage::Sampled) == 0 {
+                fault(Fault::Usage);
+            }
+            Binding { kind: want, resource: t.sampled_view, offset: 0, range: 0, layout }
+        },
+        Bind::WriteTexture(index) => {
+            if want != BindingKind::StorageTexture {
+                fault(Fault::Binding);
+            }
+            let t = frame_texture_ref(in f, index);
+            let layout = required(
+                in layouts,
+                t,
+                0,
+                0,
+                IMAGE_GENERAL,
+                IMAGE_GENERAL,
+                IMAGE_GENERAL,
+            );
+            if (t.usage & ImageUsage::Storage) == 0 {
+                fault(Fault::Usage);
+            }
+            Binding { kind: want, resource: t.view, offset: 0, range: 0, layout }
+        },
+        Bind::WholeBuffer(index) => {
+            if want != BindingKind::StorageBuffer {
+                fault(Fault::Binding);
+            }
+            let b = frame_buffer_ref(in f, index);
+            storage_bytes(in d, b.size);
+            Binding { kind: want, resource: b.buffer, offset: 0, range: WHOLE_SIZE, layout: 0 }
+        },
+        Bind::BufferSpan(range) => {
+            if want != BindingKind::StorageBuffer {
+                fault(Fault::Binding);
+            }
+            let align = d.min_storage_buffer_offset_alignment;
+            let least = if align == 0 { 1 } else { align };
+            let b = span(in f, range.buffer, range.offset, range.size, least, false);
+            storage_bytes(in d, range.size);
+            Binding {
+                kind: want,
+                resource: b.buffer,
+                offset: range.offset,
+                range: range.size,
+                layout: 0,
+            }
+        },
+    }
+}
+
+// The bind of slot `slot` of a dispatch, or `None` where its pipeline leaves
+// that index unbound.
+pub fn dispatch_bind(in f: Frame, w: DispatchWork, slot: u64) -> Option[Bind] {
+    match f.pipelines.try_get(w.pipeline) {
+        Option::Some(p) => match f.kinds.try_get(p.first_kind +% slot) {
+            Option::Some(kind) => if kind == BindingKind::Unbound {
+                Option::None
+            } else {
+                f.binds.try_get(w.first_bind +% slot)
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn dispatch_work(
+    in d: Device,
+    in f: Frame,
+    in layouts: Slice[u32],
+    w: DispatchWork,
+    kind: u32,
+    inout r: Recording,
+) eff [Fail[VkError], Fail[ArithOverflow]] {
+    if kind == QUEUE_COPY {
+        fault(Fault::Queue);
+    }
+    let p = match f.pipelines.try_get(w.pipeline) {
+        Option::Some(p) => p,
+        Option::None => {
+            unbound(w.pipeline);
+            FramePipeline {
+                pipeline: ComputePipeline { pipeline: 0, layout: 0, set_layout: 0 },
+                first_kind: 0,
+                kind_count: 0,
+            }
+        },
+    };
+    if p.kind_count != w.bind_count {
+        fault(Fault::Binding);
+    }
+    if w.x == 0
+        || w.y == 0
+        || w.z == 0
+        || w.x > d.max_compute_groups_x
+        || w.y > d.max_compute_groups_y
+        || w.z > d.max_compute_groups_z
+    {
+        fault(Fault::Groups);
+    }
+    let first = r.bindings.len();
+    for i in 0..w.bind_count {
+        let want = match f.kinds.try_get(p.first_kind + i) {
+            Option::Some(want) => want,
+            Option::None => BindingKind::Unbound,
+        };
+        // The bind at an index the shader leaves unbound names nothing.
+        if want == BindingKind::Unbound {
+            r.bindings.push(
+                Binding { kind: want, resource: 0, offset: 0, range: 0, layout: 0 },
+            );
+            continue;
+        }
+        let bind = match f.binds.try_get(w.first_bind + i) {
+            Option::Some(bind) => bind,
+            Option::None => {
+                fault(Fault::Binding);
+                Bind::WholeBuffer(0)
+            },
+        };
+        r.bindings.push(descriptor(in d, in f, in layouts, bind, want));
+    }
+    r.ops.push(Op::Dispatch(Dispatch {
+        pipeline: p.pipeline,
+        first,
+        count: w.bind_count,
+        groups_x: w.x,
+        groups_y: w.y,
+        groups_z: w.z,
+    }));
+}
+
+fn fill_work(in f: Frame, w: FillWork, inout r: Recording)
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    let b = if w.size == WHOLE_SIZE && w.offset == 0 {
+        frame_buffer_ref(in f, w.dst)
+    } else {
+        span(in f, w.dst, w.offset, w.size, BUFFER_WORD_BYTES, true)
+    };
+    r.ops.push(Op::Fill(Fill { buffer: b.buffer, offset: w.offset, bytes: w.size, word: w.value }));
+}
+
+fn copy_work(in f: Frame, w: CopyWork, inout r: Recording)
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    let s = span(in f, w.src, w.src_offset, w.size, 1, false);
+    let t = span(in f, w.dst, w.dst_offset, w.size, 1, false);
+    // Both ranges lie inside their buffers, so the sums cannot wrap.
+    if s.buffer == t.buffer
+        && w.src_offset < w.dst_offset +% w.size
+        && w.dst_offset < w.src_offset +% w.size
+    {
+        fault(Fault::Overlap);
+    }
+    r.ops.push(Op::Copy(BufferToBuffer {
+        src: s.buffer,
+        src_offset: w.src_offset,
+        dst: t.buffer,
+        dst_offset: w.dst_offset,
+        bytes: w.size,
+    }));
+}
+
+pub fn mip_extent(extent: u32, mip: u32) -> u32 {
+    let mut shifted = extent;
+    for i in 0..mip {
+        shifted = shifted >> 1;
+    }
+    if shifted == 0 { 1 } else { shifted }
+}
+
+// Bytes a tight copy of one texel of a plane takes.
+fn texel_bytes(t: TextureRef, plane: u32) -> u64 eff [Fail[VkError]] {
+    match copy_texel_bytes(t.format, plane) {
+        Option::Some(texel) => widen_u64(texel),
+        Option::None => {
+            fault(Fault::Format);
+            0
+        },
+    }
+}
+
+// Bytes a tight copy of one mip of a plane takes.
+fn plane_bytes(t: TextureRef, plane: u32, mip: u32) -> u64
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    if mip >= t.mips {
+        fault(Fault::Range);
+    }
+    let texel = texel_bytes(t, plane);
+    widen_u64(mip_extent(t.width, mip)) * widen_u64(mip_extent(t.height, mip)) * texel
+}
+
+fn plane_work(
+    in f: Frame,
+    in layouts: Slice[u32],
+    w: PlaneCopy,
+    family_flags: u32,
+    inout r: Recording,
+) eff [Fail[VkError], Fail[ArithOverflow]] {
+    let t = frame_texture_ref(in f, w.src);
+    let layout = required(
+        in layouts,
+        t,
+        w.plane,
+        w.mip,
+        IMAGE_TRANSFER_SRC_OPTIMAL,
+        IMAGE_GENERAL,
+        IMAGE_GENERAL,
+    );
+    if !is_color(t.format) && (family_flags & QUEUE_FLAG_GRAPHICS) == 0 {
+        fault(Fault::Queue);
+    }
+    let plane_aspect = match aspect(t.format, w.plane) {
+        Option::Some(bits) => bits,
+        Option::None => {
+            fault(Fault::Format);
+            0
+        },
+    };
+    let bytes = plane_bytes(t, w.plane, w.mip);
+    // A copy starts at a multiple of the texel size and of a word.
+    let texel = texel_bytes(t, w.plane);
+    let align = if texel > BUFFER_WORD_BYTES {
+        texel
+    } else {
+        BUFFER_WORD_BYTES
+    };
+    let b = span(in f, w.dst, w.offset, bytes, align, false);
+    r.ops.push(Op::FromImage(ImageTransfer {
+        buffer: b.buffer,
+        buffer_offset: w.offset,
+        image: t.image,
+        layout,
+        aspect: plane_aspect,
+        mip: w.mip,
+        layer: 0,
+        width: mip_extent(t.width, w.mip),
+        height: mip_extent(t.height, w.mip),
+    }));
+}
+
+// The size of mip 0 of a texture.
+copy struct Extent {
+    width: u32,
+    height: u32,
+}
+
+// The layouts an attachment may be in: written, or only tested.
+fn attachment_layout(in layouts: Slice[u32], t: TextureRef, plane: u32, writes: bool) -> u32
+    eff [Fail[VkError]] {
+    let tested = if writes {
+        IMAGE_GENERAL
+    } else {
+        IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    };
+    required(
+        in layouts,
+        t,
+        plane,
+        0,
+        IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        IMAGE_GENERAL,
+        tested,
+    )
+}
+
+fn color_attachment(
+    in f: Frame,
+    in layouts: Slice[u32],
+    c: ColorTarget,
+    format: Format,
+) -> ColorAttachment eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, c.texture);
+    let layout = required(
+        in layouts,
+        t,
+        0,
+        0,
+        IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+        IMAGE_GENERAL,
+        IMAGE_GENERAL,
+    );
+    if t.format != format {
+        fault(Fault::Format);
+    }
+    // A clear color is floating point, which an integer image reads as bits.
+    if t.format == Format::R32Uint && c.clear != Option::None {
+        fault(Fault::Format);
+    }
+    ColorAttachment { view: t.view, layout, clear: c.clear }
+}
+
+fn depth_attachment(
+    in f: Frame,
+    in layouts: Slice[u32],
+    d: DepthTarget,
+    format: Format,
+    desc: GraphicsDesc,
+) -> DepthAttachment eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, d.texture);
+    if t.format != format {
+        fault(Fault::Format);
+    }
+    let writes_depth = d.clear_depth != Option::None || desc.depth_write;
+    let depth_layout = attachment_layout(in layouts, t, 0, writes_depth);
+    let mut stencil_layout: Option[u32] = Option::None;
+    if has_stencil(format) {
+        let replaces = match desc.stencil {
+            Option::Some(state) => state.pass != STENCIL_KEEP,
+            Option::None => false,
+        };
+        let writes = d.clear_stencil != Option::None || replaces;
+        stencil_layout = Option::Some(attachment_layout(in layouts, t, 1, writes));
+    } else if d.clear_stencil != Option::None {
+        fault(Fault::Format);
+    }
+    DepthAttachment {
+        view: t.view,
+        depth_layout,
+        stencil_layout,
+        clear_depth: d.clear_depth,
+        clear_stencil: d.clear_stencil,
+    }
+}
+
+fn render_work(in f: Frame, in layouts: Slice[u32], w: RenderWork, kind: u32, inout r: Recording)
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    if kind != QUEUE_DIRECT {
+        fault(Fault::Queue);
+    }
+    let pipeline = match f.graphics.try_get(w.pipeline) {
+        Option::Some(p) => p,
+        Option::None => {
+            unbound(w.pipeline);
+            GraphicsPipeline { pipeline: 0, layout: 0, desc: graphics_desc_new() }
+        },
+    };
+    if w.vertices > MAX_DRAW_VERTICES || w.instances == 0 || w.instances > MAX_DRAW_INSTANCES {
+        fault(Fault::Range);
+    }
+    let mut extent: Option[Extent] = Option::None;
+    let mut color: Option[ColorAttachment] = Option::None;
+    match w.color {
+        Option::Some(c) => match pipeline.desc.color {
+            Option::Some(format) => {
+                color = Option::Some(color_attachment(in f, in layouts, c, format));
+                extent = Option::Some(extent_of(in f, c.texture));
+            },
+            Option::None => fault(Fault::Format),
+        },
+        Option::None => {
+            if pipeline.desc.color != Option::None {
+                fault(Fault::Format);
+            }
+        },
+    };
+    let mut depth: Option[DepthAttachment] = Option::None;
+    match w.depth {
+        Option::Some(d) => match pipeline.desc.depth {
+            Option::Some(format) => {
+                depth = Option::Some(
+                    depth_attachment(in f, in layouts, d, format, pipeline.desc),
+                );
+                let size = extent_of(in f, d.texture);
+                match extent {
+                    Option::Some(other) => {
+                        if other.width != size.width || other.height != size.height {
+                            fault(Fault::Range);
+                        }
+                    },
+                    Option::None => {},
+                };
+                extent = Option::Some(size);
+            },
+            Option::None => fault(Fault::Format),
+        },
+        Option::None => {
+            if pipeline.desc.depth != Option::None {
+                fault(Fault::Format);
+            }
+        },
+    };
+    let size = match extent {
+        Option::Some(size) => size,
+        // A pipeline has an attachment, so this draw names one.
+        Option::None => {
+            fault(Fault::Format);
+            Extent { width: 0, height: 0 }
+        },
+    };
+    let stencil_reference = match pipeline.desc.stencil {
+        Option::Some(_) => Option::Some(w.stencil_reference),
+        Option::None => Option::None,
+    };
+    r.ops.push(Op::Render(Rendering {
+        pipeline: pipeline.pipeline,
+        color,
+        depth,
+        width: size.width,
+        height: size.height,
+        vertices: w.vertices,
+        instances: w.instances,
+        stencil_reference,
+    }));
+}
+
+fn extent_of(in f: Frame, index: u64) -> Extent eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, index);
+    Extent { width: t.width, height: t.height }
+}
+
+// Appends the operations of `work` for a queue of planner kind `kind` whose
+// family has `family_flags`, checking them against the frame and the layouts
+// at this point of the submission.
+pub fn record_work(
+    in d: Device,
+    in f: Frame,
+    in layouts: Slice[u32],
+    work: Work,
+    kind: u32,
+    family_flags: u32,
+    inout r: Recording,
+) eff [Fail[VkError], Fail[ArithOverflow]] {
+    match work {
+        Work::Idle => {},
+        Work::RunDispatch(w) => dispatch_work(in d, in f, in layouts, w, kind, inout r),
+        Work::FillBytes(w) => fill_work(in f, w, inout r),
+        Work::CopyBytes(w) => copy_work(in f, w, inout r),
+        Work::CopyTexels(w) => plane_work(in f, in layouts, w, family_flags, inout r),
+        Work::RunRender(w) => render_work(in f, in layouts, w, kind, inout r),
+    };
+}
+
+fn touch(pass: u64, buffer: u64, offset: u64, size: u64) -> Touch {
+    Touch { pass, buffer, range: Bytes { offset, size } }
+}
+
+// Appends the byte ranges of buffers that pass `p` touches, for narrowing
+// buffer barriers.
+pub fn pass_touches(in f: Frame, p: Pass, inout touches: ChunkSeq[Touch]) {
+    let whole = bytes_whole();
+    match p.work {
+        Work::Idle => {},
+        Work::RunRender(_) => {},
+        Work::RunDispatch(w) => {
+            for i in 0..w.bind_count {
+                match dispatch_bind(in f, w, i) {
+                    Option::Some(bind) => match bind {
+                        Bind::WholeBuffer(b) =>
+                            touches.push(Touch { pass: p.pass, buffer: b, range: whole }),
+                        Bind::BufferSpan(range) => touches.push(
+                            touch(p.pass, range.buffer, range.offset, range.size),
+                        ),
+                        _ => {},
+                    },
+                    Option::None => {},
+                };
+            }
+        },
+        Work::FillBytes(w) => {
+            let range = if w.size == WHOLE_SIZE {
+                whole
+            } else {
+                Bytes { offset: w.offset, size: w.size }
+            };
+            touches.push(Touch { pass: p.pass, buffer: w.dst, range });
+        },
+        Work::CopyBytes(w) => {
+            touches.push(touch(p.pass, w.src, w.src_offset, w.size));
+            touches.push(touch(p.pass, w.dst, w.dst_offset, w.size));
+        },
+        // An out-of-range copy is rejected when it is recorded.
+        Work::CopyTexels(w) => touches.push(Touch { pass: p.pass, buffer: w.dst, range: whole }),
+    };
+}

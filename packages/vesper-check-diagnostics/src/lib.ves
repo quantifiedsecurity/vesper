@@ -8026,8 +8026,7 @@ test {
     fn test_element_projection_does_not_move_owned_field() -> bool {
         let source = "struct Item { log: ChunkSeq[u64] }\nfn take(in items: ChunkSeq[Item], i: u64) -> ChunkSeq[u64] eff [Fail[RuntimeError]] { items[i].log }";
         match checked_fields_deferred(in source) {
-            DeferredFields::Complete(CheckedFields::Declined(why)) =>
-                why.as_slice().eq(in "ownership-move".as_bytes()),
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
             _ => false,
         }
     }
@@ -8548,6 +8547,43 @@ test {
             )
             && clean_through_ownership(
                 in "struct Row { key: String } impl Row { fn inspect(in self) {} } fn scan(in rows: ChunkSeq[Row]) { for row in rows { row.inspect(); } }"
+            )
+    }
+
+    fn test_borrowed_fields_are_not_moved_out() -> bool {
+        has_single_error(
+            in "struct Holder { bytes: ChunkSeq[u8] } fn steal(holder: Holder) -> ChunkSeq[u8] { holder.bytes }",
+            in "E0305",
+        )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn steal(inout holder: Holder) -> ChunkSeq[u8] { let taken = holder.bytes; taken }",
+                in "E0305",
+            )
+            && has_single_error(
+                in "struct Inner { bytes: ChunkSeq[u8] } struct Outer { inner: Inner } fn steal(o: Outer) -> ChunkSeq[u8] { return o.inner.bytes; }",
+                in "E0305",
+            )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn scan(in rows: ChunkSeq[Holder], inout dest: ChunkSeq[u8]) { for row in rows { dest = row.bytes; } }",
+                in "E0305",
+            )
+            && clean_through_ownership(
+                in "struct Holder { bytes: ChunkSeq[u8], n: u64 } fn read(holder: Holder) -> u64 { holder.bytes.len() +% holder.n }"
+            )
+    }
+
+    fn test_partially_moved_local_is_not_read_again() -> bool {
+        has_single_error(
+            in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(c: bool, sink h: Holder) -> u64 { if c { take(sink h.bytes); } h.bytes.len() }",
+            in "E0303",
+        )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn f(sink h: Holder) -> u64 { let taken = h.bytes; if h.bytes.len() == 0 { 1 } else { taken.len() } }",
+                in "E0303",
+            )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(sink h: Holder) { for i in 0..2 { take(sink h.bytes); } }",
+                in "E0312",
             )
     }
 

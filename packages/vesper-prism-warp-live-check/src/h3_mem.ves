@@ -1,0 +1,630 @@
+// HTTP/3 requests and responses over in-memory streams: the exchanges a
+// server and a client of this stack complete, and how they end early.
+use self::h3_link::{
+    ASCII_ZERO,
+    DECIMAL_BASE,
+    Link,
+    Limits,
+    field,
+    get,
+    h3_config,
+    has_field,
+    has_name,
+    healthy,
+    is_text,
+    link_new,
+    open_stream,
+    peer_reset,
+    headers_frame,
+    send,
+    static_encoder,
+    step,
+    wide_limits,
+};
+use @vesper/prism-h3::{
+    SendError,
+    client_core_cancel,
+    server_core_finish_response,
+    server_core_on_leaked,
+    server_core_reset_request,
+    server_core_send_data,
+    server_core_send_headers,
+    server_core_shutdown,
+};
+use @vesper/prism-h3-warp::application::{headers_new, warp_response};
+use @vesper/prism-h3-warp::events::{EventKind, event_bytes, next_event, warp_events};
+use @vesper/prism-h3-warp::streams::{WarpError, warp_finish, warp_receive, warp_write};
+use @vesper/prism-h3::server::CODE_INTERNAL_ERROR;
+use @vesper/prism-h3::session::{CODE_REQUEST_CANCELLED, CODE_REQUEST_REJECTED};
+
+const OK: u16 = 200;
+const NO_CONTENT: u16 = 204;
+const SWITCHING_PROTOCOLS: u16 = 101;
+const ITEMS: u64 = 20;
+const UPLOAD_BYTES: u64 = 5000;
+const UPLOAD_BYTE: u8 = 7;
+const HEAD_BODY_BYTES: u64 = 42;
+// The request stream that follows the client's first one.
+const NEXT_REQUEST: u64 = 4;
+// SETTINGS_QPACK_BLOCKED_STREAMS of `h3_config`.
+const BLOCKED_LIMIT: u64 = 16;
+
+// Flow control tight enough that a large body crosses in many small
+// packets and waits for new credit.
+const SLOW_WINDOW: u64 = 512;
+const SLOW_PACKET: u64 = 64;
+const SLOW_BODY_BYTES: u64 = 20000;
+
+// The response budget of a server that cannot hold a whole 190-byte body
+// with its header section.
+const SMALL_BUFFER: u64 = 200;
+const BIG_BODY_BYTES: u64 = 190;
+const SMALL_BODY_BYTES: u64 = 40;
+
+// MAX_STREAMS for unidirectional streams, raising the limit to 3.
+const MAX_STREAMS_UNI_THREE: Str = "\x13\x03";
+const CRITICAL_STREAMS: u64 = 3;
+
+fn link() -> Link eff [Fail[WarpError]] {
+    link_new(h3_config(), h3_config(), wide_limits())
+}
+
+fn filled(len: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(len, value);
+    bytes
+}
+
+fn ramp(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..len {
+        bytes.push(wrapping_u8(i));
+    }
+    bytes
+}
+
+fn request_and_response_round_trip() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    let id = match get(inout l, in "/hello?x=1") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let req = next_event(inout requests);
+    let authority = match req.authority {
+        Option::Some(span) => is_text(in requests, span, in "prism.test"),
+        Option::None => false,
+    };
+    if req.kind != EventKind::Request
+        || req.id != id
+        || !is_text(in requests, req.method, in "GET")
+        || !is_text(in requests, req.path, in "/hello?x=1")
+        || !authority
+    {
+        return false;
+    }
+    let mut fields = headers_new();
+    field(inout fields, in "content-type", in "text/plain");
+    if warp_response(inout l.sd, inout l.s, id, OK, in fields, in "hi there".as_bytes())
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    reply.kind == EventKind::Response
+        && reply.id == id
+        && reply.status == widen_u64(OK)
+        && is_text(in replies, reply.body, in "hi there")
+        && has_field(in replies, reply.headers, in "content-type", in "text/plain")
+        && healthy(in l)
+}
+
+fn item_path(i: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in "/items/".as_bytes());
+    path.push(wrapping_u8(ASCII_ZERO +% i / DECIMAL_BASE));
+    path.push(wrapping_u8(ASCII_ZERO +% i % DECIMAL_BASE));
+    path
+}
+
+fn many_requests_share_the_dynamic_table() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    // Until SETTINGS arrive the client's table capacity is zero.
+    if !step(inout l) {
+        return false;
+    }
+    for i in 0..ITEMS {
+        let mut extra = headers_new();
+        field(inout extra, in "user-agent", in "vesper-test/1.0");
+        field(inout extra, in "x-tenant", in "acme");
+        let path = item_path(i);
+        if send(inout l, in "GET", in path.as_slice(), in extra, in "".as_bytes()) == Option::None {
+            return false;
+        }
+    }
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let mut tenant = headers_new();
+    field(inout tenant, in "x-tenant", in "acme");
+    for _ in 0..ITEMS {
+        let req = next_event(inout requests);
+        if req.kind != EventKind::Request
+            || !has_field(in requests, req.headers, in "x-tenant", in "acme")
+        {
+            return false;
+        }
+        let path = event_bytes(in requests, req.path);
+        if warp_response(inout l.sd, inout l.s, req.id, OK, in tenant, in path.as_slice())
+            != Result::Ok(())
+        {
+            return false;
+        }
+    }
+    if !step(inout l) {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    for _ in 0..ITEMS {
+        let reply = next_event(inout replies);
+        let body = event_bytes(in replies, reply.body);
+        if reply.kind != EventKind::Response
+            || body.len() < "/items/".as_bytes().len()
+            || !body[0.. "/items/".as_bytes().len()].eq(in "/items/".as_bytes())
+        {
+            return false;
+        }
+    }
+    // The server's encoder inserted fields once and referenced them later,
+    // and the client's requests used the table too.
+    let stats = l.sd.enc.stats;
+    stats.inserts > 0
+        && stats.dynamic_refs > stats.inserts
+        && stats.blocking_sections <= BLOCKED_LIMIT
+        && stats.literals > 0
+        && l.sd.dec.table.inserted > 0
+        && healthy(in l)
+}
+
+fn streaming_response_carries_trailers_after_a_post_body() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    let body = filled(UPLOAD_BYTES, UPLOAD_BYTE);
+    let none = headers_new();
+    let id = match send(inout l, in "POST", in "/upload".as_bytes(), in none, in body.as_slice()) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let req = next_event(inout requests);
+    let uploaded = event_bytes(in requests, req.body);
+    if req.kind != EventKind::Request
+        || req.content_length != Option::Some(UPLOAD_BYTES)
+        || !uploaded.as_slice().eq(in body.as_slice())
+    {
+        return false;
+    }
+    if server_core_send_headers(
+        inout l.s,
+        inout l.sd.enc,
+        in l.sd.huff,
+        id,
+        OK,
+        in none.bytes.as_slice(),
+        in none.meta.as_slice(),
+        false,
+        0,
+        0,
+    )
+        != Result::Ok(())
+        || server_core_send_data(inout l.s, id, in "part one, ".as_bytes()) != Result::Ok(())
+        || server_core_send_data(inout l.s, id, in "part two".as_bytes()) != Result::Ok(())
+    {
+        return false;
+    }
+    let mut trailers = headers_new();
+    field(inout trailers, in "x-checksum", in "abc");
+    if server_core_finish_response(
+        inout l.s,
+        inout l.sd.enc,
+        inout l.sd.dec,
+        in l.sd.huff,
+        id,
+        in trailers.bytes.as_slice(),
+        in trailers.meta.as_slice(),
+    )
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    reply.kind == EventKind::Response
+        && is_text(in replies, reply.body, in "part one, part two")
+        && reply.trailers.count == 1
+        && has_field(in replies, reply.trailers, in "x-checksum", in "abc")
+}
+
+fn invalid(sent: Result[Unit, SendError]) -> bool {
+    match sent {
+        Result::Err(SendError::InvalidResponse(_)) => true,
+        _ => false,
+    }
+}
+
+fn head_and_bodyless_statuses() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    let none = headers_new();
+    let head = match send(inout l, in "HEAD", in "/doc".as_bytes(), in none, in "".as_bytes()) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let representation = filled(HEAD_BODY_BYTES, 1);
+    if warp_response(inout l.sd, inout l.s, head, OK, in none, in representation.as_slice())
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    if reply.kind != EventKind::Response
+        || reply.body.len != 0
+        || !has_field(in replies, reply.headers, in "content-length", in "42")
+    {
+        return false;
+    }
+    // A 204 with a body and an informational status are refused, and the
+    // request stays answerable.
+    let empty = match get(inout l, in "/empty") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let one = filled(1, 1);
+    if !invalid(warp_response(inout l.sd, inout l.s, empty, NO_CONTENT, in none, in one.as_slice()))
+        || !invalid(
+            warp_response(
+                inout l.sd,
+                inout l.s,
+                empty,
+                SWITCHING_PROTOCOLS,
+                in none,
+                in "".as_bytes(),
+            )
+        )
+        || warp_response(inout l.sd, inout l.s, empty, NO_CONTENT, in none, in "".as_bytes())
+            != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut last = warp_events(inout l.c.conn);
+    // The first batch of requests is still unread on the server.
+    let done = next_event(inout last);
+    done.kind == EventKind::Response
+        && done.id == empty
+        && done.status == widen_u64(NO_CONTENT)
+        && !has_name(in last, done.headers, in "content-length")
+}
+
+fn a_leaked_responder_is_reset_and_counted() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    let forgot = match get(inout l, in "/forgot") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    server_core_on_leaked(inout l.s, inout l.sd.dec, forgot);
+    if !step(inout l) || l.s.conn.stats.leaked_responders != 1 {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let failed = next_event(inout replies);
+    if failed.kind != EventKind::ResponseFailed
+        || failed.id != forgot
+        || failed.code != CODE_INTERNAL_ERROR
+    {
+        return false;
+    }
+    // An explicit reset answers the request, so it is not a leak.
+    let refused = match get(inout l, in "/no") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    server_core_reset_request(inout l.s, inout l.sd.dec, refused, CODE_REQUEST_REJECTED);
+    if !step(inout l) {
+        return false;
+    }
+    let mut more = warp_events(inout l.c.conn);
+    let reset = next_event(inout more);
+    reset.kind == EventKind::ResponseFailed
+        && reset.id == refused
+        && reset.code == CODE_REQUEST_REJECTED
+        && l.s.conn.stats.leaked_responders == 1
+}
+
+fn goaway_refuses_later_requests() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    let first = match get(inout l, in "/a") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    server_core_shutdown(inout l.s);
+    let none = headers_new();
+    // The request in flight still completes.
+    if warp_response(inout l.sd, inout l.s, first, OK, in none, in "ok".as_bytes())
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let mut goaway = false;
+    let mut response = false;
+    loop {
+        let event = next_event(inout replies);
+        match event.kind {
+            EventKind::NoEvent => break,
+            EventKind::PeerGoAway => {
+                goaway = event.id == first +% NEXT_REQUEST;
+            },
+            EventKind::Response => {
+                response = event.id == first;
+            },
+            _ => return false,
+        }
+    }
+    if !goaway || !response || get(inout l, in "/b") != Option::None {
+        return false;
+    }
+    // A request written past the GOAWAY anyway is rejected by the server.
+    let late = open_stream(inout l.cd.io, false);
+    let mut fields = headers_new();
+    field(inout fields, in ":method", in "GET");
+    field(inout fields, in ":scheme", in "https");
+    field(inout fields, in ":authority", in "prism.test");
+    field(inout fields, in ":path", in "/c");
+    let mut encoder = static_encoder();
+    let frame = headers_frame(inout encoder, late, in fields);
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(wide_limits().packet, 0);
+    let sent = warp_write(inout l.cd.io, late, in frame.as_slice(), inout wire.as_slice_mut());
+    if sent.len != frame.len()
+        || warp_receive(inout l.sd.io, in wire[0..sent.used]) != Result::Ok(())
+    {
+        return false;
+    }
+    warp_finish(inout l.cd.io, late);
+    step(inout l) && peer_reset(inout l.cd.io, late) == Option::Some(CODE_REQUEST_REJECTED)
+}
+
+fn a_cancelled_response_is_reported_and_cannot_send() -> bool eff [Fail[WarpError]] {
+    let mut l = link();
+    // As on the protected endpoint, a stopped stream stays until its reset
+    // is acknowledged. A transport that drops it first never reports the
+    // response as abandoned (https://github.com/robot-head/vesper/issues/9158).
+    l.sd.io.track_delivery = true;
+    let id = match get(inout l, in "/slow") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    client_core_cancel(inout l.c, inout l.cd.dec, id);
+    if !step(inout l) {
+        return false;
+    }
+    let none = headers_new();
+    // STOP_SENDING is seen when the response is written.
+    if server_core_send_headers(
+        inout l.s,
+        inout l.sd.enc,
+        in l.sd.huff,
+        id,
+        OK,
+        in none.bytes.as_slice(),
+        in none.meta.as_slice(),
+        false,
+        0,
+        0,
+    )
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout l.s.conn);
+    let mut abandoned = false;
+    loop {
+        let event = next_event(inout events);
+        if event.kind == EventKind::NoEvent {
+            break;
+        }
+        if event.kind == EventKind::ResponseAbandoned {
+            abandoned = event.id == id && event.code == CODE_REQUEST_CANCELLED;
+        }
+    }
+    if !abandoned
+        || server_core_send_data(inout l.s, id, in "x".as_bytes())
+            != Result::Err(SendError::StreamGone)
+    {
+        return false;
+    }
+    server_core_reset_request(inout l.s, inout l.sd.dec, id, CODE_REQUEST_CANCELLED);
+    step(inout l) && l.s.conn.stats.leaked_responders == 0
+}
+
+fn flow_control_delays_but_delivers() -> bool eff [Fail[WarpError]] {
+    let limits = Limits {
+        stream_window: SLOW_WINDOW,
+        client_uni: wide_limits().client_uni,
+        server_uni: wide_limits().server_uni,
+        packet: SLOW_PACKET,
+    };
+    let mut l = link_new(h3_config(), h3_config(), limits);
+    let body = ramp(SLOW_BODY_BYTES);
+    let none = headers_new();
+    let id = match send(inout l, in "PUT", in "/big".as_bytes(), in none, in body.as_slice()) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let req = next_event(inout requests);
+    let uploaded = event_bytes(in requests, req.body);
+    if req.kind != EventKind::Request || !uploaded.as_slice().eq(in body.as_slice()) {
+        return false;
+    }
+    if warp_response(inout l.sd, inout l.s, id, OK, in none, in uploaded.as_slice())
+        != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    let echoed = event_bytes(in replies, reply.body);
+    reply.kind == EventKind::Response && echoed.as_slice().eq(in body.as_slice())
+}
+
+fn critical_streams_wait_for_stream_credit() -> bool eff [Fail[WarpError]] {
+    let limits = Limits {
+        stream_window: wide_limits().stream_window,
+        client_uni: 1,
+        server_uni: 2,
+        packet: wide_limits().packet,
+    };
+    let mut l = link_new(h3_config(), h3_config(), limits);
+    let none = headers_new();
+    if !step(inout l) || !healthy(in l) || get(inout l, in "/") != Option::None {
+        return false;
+    }
+    // The peer raises the limits and initialization resumes.
+    if warp_receive(inout l.cd.io, in MAX_STREAMS_UNI_THREE.as_bytes()) != Result::Ok(())
+        || warp_receive(inout l.sd.io, in MAX_STREAMS_UNI_THREE.as_bytes()) != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let id = match get(inout l, in "/") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let mut requests = warp_events(inout l.s.conn);
+    let req = next_event(inout requests);
+    if req.kind != EventKind::Request
+        || req.id != id
+        || warp_response(inout l.sd, inout l.s, id, OK, in none, in "up".as_bytes())
+            != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    // Each side opened its three critical streams and no more.
+    reply.kind == EventKind::Response
+        && is_text(in replies, reply.body, in "up")
+        && l.cd.io.local_uni == CRITICAL_STREAMS
+        && l.sd.io.local_uni == CRITICAL_STREAMS
+}
+
+fn an_over_budget_response_queues_nothing() -> bool eff [Fail[WarpError]] {
+    let mut server = h3_config();
+    server.max_stream_buffer = SMALL_BUFFER;
+    let mut l = link_new(h3_config(), server, wide_limits());
+    let id = match get(inout l, in "/") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let none = headers_new();
+    // The body fits on its own, the header section and body do not.
+    let big = filled(BIG_BODY_BYTES, 7);
+    if warp_response(inout l.sd, inout l.s, id, OK, in none, in big.as_slice())
+        != Result::Err(SendError::BufferFull)
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut nothing = warp_events(inout l.c.conn);
+    if next_event(inout nothing).kind != EventKind::NoEvent {
+        return false;
+    }
+    let small = filled(SMALL_BODY_BYTES, 7);
+    if warp_response(inout l.sd, inout l.s, id, OK, in none, in small.as_slice()) != Result::Ok(())
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let reply = next_event(inout replies);
+    let content = event_bytes(in replies, reply.body);
+    reply.kind == EventKind::Response
+        && reply.id == id
+        && content.as_slice().eq(in small.as_slice())
+}
+
+// The first exchange scenario that does not hold, counted from 1; 0 when
+// all of them do.
+pub fn h3_exchange_failure() -> u64 {
+    handle Fail[WarpError] in {
+        if !request_and_response_round_trip() {
+            1
+        } else if !many_requests_share_the_dynamic_table() {
+            2
+        } else if !streaming_response_carries_trailers_after_a_post_body() {
+            3
+        } else if !head_and_bodyless_statuses() {
+            4
+        } else if !a_leaked_responder_is_reset_and_counted() {
+            5
+        } else if !goaway_refuses_later_requests() {
+            6
+        } else if !a_cancelled_response_is_reported_and_cannot_send() {
+            7
+        } else if !flow_control_delays_but_delivers() {
+            8
+        } else if !critical_streams_wait_for_stream_credit() {
+            9
+        } else if !an_over_budget_response_queues_nothing() {
+            10
+        } else {
+            0
+        }
+    } with {
+        return code => code,
+        raise(_, _) => 1,
+    }
+}

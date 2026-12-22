@@ -1,0 +1,1179 @@
+// Live checks of @vesper/ignis-vulkan-presentation. Each check prints one line
+// and the program exits 0 only when every check passed. A check that the
+// device or the environment cannot run is skipped, unless the variable that
+// requires it is set.
+//
+// - VESPER_IGNIS_VULKAN_REQUIRE_PRESENT: an X server and a presentable device.
+// - VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD: the native `SYNC_FD` path.
+// - VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF: DMA-BUF export.
+//
+// The Vulkan validation layer reports its errors on its own; the CI task fails
+// on any of them.
+
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ignis-vulkan-device::cmem::{
+    Block,
+    addr,
+    block_new,
+    flush,
+    get32,
+    get64,
+    pull,
+    put32,
+    put64,
+    release,
+};
+use @vesper/ignis-vulkan-device::device::{
+    Device,
+    FLAG_DMA_BUF,
+    Validation,
+    close,
+    config_default,
+    has_flag,
+    open,
+};
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, status_ok};
+use @vesper/ignis-vulkan-device::layout::{
+    BufferImageCopy,
+    BufferUsage,
+    COMMAND_BUFFER_ONE_TIME,
+    CommandBufferBeginInfo,
+    CommandBufferSubmitInfo,
+    DependencyInfo,
+    Header,
+    ImageMemoryBarrier2,
+    QUEUE_FAMILY_IGNORED,
+    SEMAPHORE_TYPE_TIMELINE,
+    SemaphoreSubmitInfo,
+    SemaphoreTypeCreateInfo,
+    St,
+    SubmitInfo2,
+    WORD_BYTES,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    CommandAllocator,
+    GpuBuffer,
+    GpuTexture,
+    TextureInfo,
+    allocator_buffer,
+    allocator_create,
+    allocator_destroy,
+    allocator_ensure_buffers,
+    buffer_create,
+    buffer_destroy,
+    buffer_handle,
+    buffer_write,
+    texture_create,
+    texture_destroy,
+    texture_image,
+    texture_info_new,
+    texture_set_layout,
+};
+use @vesper/ignis-vulkan-presentation::dma_buf::{
+    DmaBufFrame,
+    export_frame,
+    export_texture_create,
+    frame_close,
+    frame_offset,
+    frame_set_picture,
+    frame_stride,
+    record_export_release,
+};
+use @vesper/ignis-vulkan-presentation::error::{PresentKind, Reason};
+use @vesper/ignis-vulkan-presentation::swapchain::{
+    Swapchain,
+    swapchain_copy_in_flight,
+    swapchain_desc_default,
+    swapchain_destroy,
+    swapchain_height,
+    swapchain_image_count,
+    swapchain_new,
+    swapchain_present,
+    swapchain_presents,
+    swapchain_width,
+};
+use @vesper/ignis-vulkan-presentation::syncfd::{
+    Closed,
+    Exports,
+    RECLAIM_TIMEOUT_NS,
+    SyncFd,
+    SyncFdKind,
+    SyncFdMode,
+    exports_add_timeline,
+    exports_native_available,
+    exports_new,
+    exports_open,
+    exports_submitted,
+    sync_fd_close,
+    sync_fd_duplicate,
+    sync_fd_export,
+    sync_fd_kind,
+};
+use @vesper/ignis-vulkan-presentation::waiter::{
+    SyncFdWaiter,
+    waiter_close,
+    waiter_new,
+    waiter_pending,
+    waiter_poll,
+    waiter_watch,
+};
+use @vesper/ignis-vulkan-presentation::xcb::{
+    OPAQUE,
+    XcbWindow,
+    window_destroy,
+    window_open,
+    window_read_pixels,
+};
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format};
+use @vesper/ignis-vulkan::golden::PIXEL_BYTES;
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_TRANSFER_DST_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    QUEUE_DIRECT,
+    STAGE_ALL_COMMANDS,
+    VK_ACCESS_MEMORY_WRITE,
+};
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const WIDTH: u32 = 64;
+const HEIGHT: u32 = 64;
+const RED_STEP: u64 = 4;
+const GREEN_STEP: u64 = 4;
+const BLUE_STEP: u64 = 2;
+const CHANNEL_GREEN: u64 = 1;
+const CHANNEL_BLUE: u64 = 2;
+const CHANNEL_ALPHA: u64 = 3;
+const NO_DISPLAY: Str = ":4093";
+const POINT_FIRST: u64 = 1;
+const POINT_SECOND: u64 = 2;
+const TOKEN_FIRST: u64 = 1;
+const TOKEN_SECOND: u64 = 2;
+const WAITER_CAPACITY: u32 = 8;
+const UNKNOWN_TIMELINE: u64 = 9;
+const SETTLE_MICROSECONDS: u32 = 200000;
+// The window is read back every 20 ms for up to 5 s.
+const DISPLAY_POLL_MICROSECONDS: u32 = 20000;
+const DISPLAY_TRIES: u32 = 250;
+
+// `VkSemaphoreCreateInfo` chained to `VkSemaphoreTypeCreateInfo`.
+enum TimelineInfo: _ {
+    Type = 0,
+    Create = 32,
+    Out = 56,
+    Bytes = 64,
+}
+
+// Offsets inside the recording and submission block.
+enum Recording: _ {
+    Begin = 0,
+    Dependency = 32,
+    Barrier = 96,
+    Region = 192,
+    Signal = 248,
+    Command = 296,
+    Submit = 328,
+    Handle = 392,
+    Bytes = 400,
+}
+
+// One line of output: `prefix` and the check's name.
+fn report(in prefix: Str, in name: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in prefix.as_bytes());
+        write_stdout(in name.as_bytes());
+        write_stdout(in "\n".as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn check(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    report(in (if passed { "ok: " } else { "FAILED: " }), in name) && passed
+}
+
+fn required(in name: Str) -> bool eff [Ffi[ProbeC]] {
+    match ProbeC::getenv(in name.as_bytes()) {
+        Result::Ok(value) => value != 0,
+        Result::Err(_) => false,
+    }
+}
+
+// A check that could not run: passes unless `variable` requires it.
+fn skipped(in variable: Str, in name: Str) -> bool eff [Ffi[StdFs], Ffi[ProbeC]] {
+    let needed = required(in variable);
+    let _ = report(
+        in (
+            if needed {
+                "FAILED, required: "
+            } else {
+                "skipped: "
+            }
+        ),
+        in name,
+    );
+    !needed
+}
+
+fn internal() -> VkError {
+    VkError { kind: Kind::Internal, detail: 0, code: 0 }
+}
+
+fn refused(status: VkError, kind: u32, reason: u32) -> bool {
+    status.kind == kind && status.detail == reason
+}
+
+fn queue_of(in d: Device) -> u64 eff [Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(WORD_BYTES);
+            ProbeVk::vkGetDeviceQueue(d.device, d.direct.index, 0, addr(in s, 0));
+            pull(inout s);
+            let queue = get64(in s, 0);
+            release(in s);
+            queue
+        } with {
+            return queue => queue,
+            raise(_, _) => 0,
+        }
+    } with {
+        return queue => queue,
+        raise(_, _) => 0,
+    }
+}
+
+// What the probe records: a transition of the image, then a copy of `buffer`
+// into it when `buffer` is not 0.
+copy struct Upload {
+    command: u64,
+    buffer: u64,
+    image: u64,
+    old_layout: u32,
+    new_layout: u32,
+}
+
+fn record(inout s: Block, u: Upload)
+    eff [Ffi[ProbeVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, Recording::Begin, St::CommandBufferBeginInfo);
+    put32(inout s, Recording::Begin + CommandBufferBeginInfo::Flags, COMMAND_BUFFER_ONE_TIME);
+    let at = Recording::Barrier;
+    put32(inout s, at, St::ImageMemoryBarrier2);
+    put64(inout s, at + ImageMemoryBarrier2::SrcStage, STAGE_ALL_COMMANDS);
+    put64(inout s, at + ImageMemoryBarrier2::SrcAccess, VK_ACCESS_MEMORY_WRITE);
+    put64(inout s, at + ImageMemoryBarrier2::DstStage, STAGE_ALL_COMMANDS);
+    put64(inout s, at + ImageMemoryBarrier2::DstAccess, VK_ACCESS_MEMORY_WRITE);
+    put32(inout s, at + ImageMemoryBarrier2::OldLayout, u.old_layout);
+    put32(inout s, at + ImageMemoryBarrier2::NewLayout, u.new_layout);
+    put32(inout s, at + ImageMemoryBarrier2::SrcQueueFamily, QUEUE_FAMILY_IGNORED);
+    put32(inout s, at + ImageMemoryBarrier2::DstQueueFamily, QUEUE_FAMILY_IGNORED);
+    put64(inout s, at + ImageMemoryBarrier2::Image, u.image);
+    put32(inout s, at + ImageMemoryBarrier2::Aspect, ASPECT_COLOR);
+    put32(inout s, at + ImageMemoryBarrier2::MipCount, 1);
+    put32(inout s, at + ImageMemoryBarrier2::LayerCount, 1);
+    put32(inout s, Recording::Dependency, St::DependencyInfo);
+    put32(inout s, Recording::Dependency + DependencyInfo::ImageBarrierCount, 1);
+    put64(inout s, Recording::Dependency + DependencyInfo::ImageBarriers, addr(in s, at));
+    put32(inout s, Recording::Region + BufferImageCopy::Aspect, ASPECT_COLOR);
+    put32(inout s, Recording::Region + BufferImageCopy::LayerCount, 1);
+    put32(inout s, Recording::Region + BufferImageCopy::Width, WIDTH);
+    put32(inout s, Recording::Region + BufferImageCopy::Height, HEIGHT);
+    put32(inout s, Recording::Region + BufferImageCopy::Depth, 1);
+    flush(in s);
+    let _ = ProbeVk::vkBeginCommandBuffer(u.command, addr(in s, Recording::Begin));
+    ProbeVk::vkCmdPipelineBarrier2(u.command, addr(in s, Recording::Dependency));
+    if u.buffer != 0 {
+        ProbeVk::vkCmdCopyBufferToImage(
+            u.command,
+            u.buffer,
+            u.image,
+            u.new_layout,
+            1,
+            addr(in s, Recording::Region),
+        );
+    }
+}
+
+// Submits `command` (0 for none), signalling `semaphore` to `value` when it is
+// not 0, and waits for the queue.
+fn submit(inout s: Block, queue: u64, command: u64, semaphore: u64, value: u64) -> bool
+    eff [Ffi[ProbeVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = Recording::Submit;
+    put32(inout s, info, St::SubmitInfo2);
+    put32(inout s, info + SubmitInfo2::CommandBufferCount, if command == 0 { 0 } else { 1 });
+    put64(inout s, info + SubmitInfo2::CommandBuffers, addr(in s, Recording::Command));
+    put32(inout s, Recording::Command, St::CommandBufferSubmitInfo);
+    put64(inout s, Recording::Command + CommandBufferSubmitInfo::CommandBuffer, command);
+    put32(inout s, info + SubmitInfo2::SignalCount, if semaphore == 0 { 0 } else { 1 });
+    put64(inout s, info + SubmitInfo2::Signals, addr(in s, Recording::Signal));
+    put32(inout s, Recording::Signal, St::SemaphoreSubmitInfo);
+    put64(inout s, Recording::Signal + SemaphoreSubmitInfo::Semaphore, semaphore);
+    put64(inout s, Recording::Signal + SemaphoreSubmitInfo::Value, value);
+    put64(inout s, Recording::Signal + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+    flush(in s);
+    ProbeVk::vkQueueSubmit2(queue, 1, addr(in s, info), 0) == 0
+        && ProbeVk::vkQueueWaitIdle(queue) == 0
+}
+
+// Records and runs one upload, then waits for it.
+fn run_upload(in d: Device, u: Upload) -> bool eff [Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let queue = queue_of(in d);
+            let mut s = block_new(Recording::Bytes);
+            record(inout s, u);
+            let ended = ProbeVk::vkEndCommandBuffer(u.command) == 0;
+            let ran = submit(inout s, queue, u.command, 0, 0);
+            release(in s);
+            ended && ran
+        } with {
+            return ran => ran,
+            raise(_, _) => false,
+        }
+    } with {
+        return ran => ran,
+        raise(_, _) => false,
+    }
+}
+
+fn signal(queue: u64, semaphore: u64, value: u64) -> bool eff [Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(Recording::Bytes);
+            let ran = submit(inout s, queue, 0, semaphore, value);
+            release(in s);
+            ran
+        } with {
+            return ran => ran,
+            raise(_, _) => false,
+        }
+    } with {
+        return ran => ran,
+        raise(_, _) => false,
+    }
+}
+
+// The gradient the probe presents: every pixel distinct, alpha opaque.
+fn pattern() -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let width = widen_u64(WIDTH);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for y in 0..widen_u64(HEIGHT) {
+        for x in 0..width {
+            bytes.push(narrow_u8(narrow_u32(x * RED_STEP)));
+            bytes.push(narrow_u8(narrow_u32(y * GREEN_STEP)));
+            bytes.push(narrow_u8(narrow_u32((x + y) * BLUE_STEP)));
+            bytes.push(OPAQUE);
+        }
+    }
+    bytes
+}
+
+fn same_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn upload_pattern(
+    in d: Device,
+    in staging: GpuBuffer,
+    in allocator: CommandAllocator,
+    image: u64,
+) -> bool eff [Ffi[ProbeVk], Ffi[LibC]] {
+    let command = match allocator_buffer(in allocator, 0) {
+        Option::Some(command) => command,
+        Option::None => return false,
+    };
+    run_upload(
+        in d,
+        Upload {
+            command,
+            buffer: buffer_handle(in staging),
+            image,
+            old_layout: IMAGE_UNDEFINED,
+            new_layout: IMAGE_TRANSFER_DST_OPTIMAL,
+        },
+    )
+}
+
+// Fills `texture` with the pattern through a staging buffer.
+fn fill_with(in d: Device, inout allocator: CommandAllocator, inout texture: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[ProbeVk], Ffi[LibC]] {
+    if allocator_ensure_buffers(in d, inout allocator, 1).kind != Kind::Ok {
+        return false;
+    }
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let bytes = pattern();
+                let staging = buffer_create(in d, bytes.len(), BufferUsage::TransferSrc);
+                let filled = write_and_upload(in d, in staging, in allocator, in bytes, in texture);
+                buffer_destroy(in d, sink staging);
+                if filled {
+                    let _ = texture_set_layout(inout texture, 0, 0, 0, IMAGE_TRANSFER_DST_OPTIMAL);
+                }
+                filled
+            } with {
+                return filled => filled,
+                raise(_, _) => false,
+            }
+        } with {
+            return filled => filled,
+            raise(_, _) => false,
+        }
+    } with {
+        return filled => filled,
+        raise(_, _) => false,
+    }
+}
+
+fn write_and_upload(
+    in d: Device,
+    in staging: GpuBuffer,
+    in allocator: CommandAllocator,
+    in bytes: ChunkSeq[u8],
+    in texture: GpuTexture,
+) -> bool eff [Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        buffer_write(in staging, 0, in bytes.as_slice());
+        upload_pattern(in d, in staging, in allocator, texture_image(in texture))
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn fill_texture(in d: Device, inout texture: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut allocator = allocator_create(in d, QUEUE_DIRECT);
+                let filled = fill_with(in d, inout allocator, inout texture);
+                allocator_destroy(in d, sink allocator);
+                filled
+            } with {
+                return filled => filled,
+                raise(_, _) => false,
+            }
+        } with {
+            return filled => filled,
+            raise(_, _) => false,
+        }
+    } with {
+        return filled => filled,
+        raise(_, _) => false,
+    }
+}
+
+// Whether the window holds the pattern now.
+fn window_holds_pattern(in window: XcbWindow) -> bool eff [Ffi[IgnisHost], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let expected = pattern();
+            let read = window_read_pixels(in window);
+            read.status.kind == Kind::Ok && same_bytes(in read.rgba, in expected)
+        } with {
+            return holds => holds,
+            raise(_, _) => false,
+        }
+    } with {
+        return holds => holds,
+        raise(_, _) => false,
+    }
+}
+
+// Reads the window back until it holds the pattern: a present may still be
+// queued when `swapchain_present` returns.
+fn window_shows_pattern(in window: XcbWindow) -> bool eff [Ffi[IgnisHost], Ffi[LibC], Ffi[ProbeC]] {
+    let mut tries: u32 = 0;
+    while tries < DISPLAY_TRIES {
+        if window_holds_pattern(in window) {
+            return true;
+        }
+        let _ = ProbeC::usleep(DISPLAY_POLL_MICROSECONDS);
+        tries = tries +% 1;
+    }
+    false
+}
+
+// Presents more often than there are images, so indices repeat, then reads the
+// window back.
+fn present_loop(
+    in d: Device,
+    in window: XcbWindow,
+    inout chain: Swapchain,
+    inout texture: GpuTexture,
+) -> bool eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeC], Ffi[LibC], Ffi[StdFs]] {
+    let images = swapchain_image_count(in chain);
+    let mut all_ok = true;
+    let mut first: u32 = 0;
+    let mut distinct = false;
+    let mut i: u64 = 0;
+    while i <= images {
+        let presented = swapchain_present(in d, inout chain, inout texture);
+        if presented.status.kind != Kind::Ok {
+            all_ok = false;
+        }
+        if i == 0 {
+            first = presented.index;
+        } else if presented.index != first {
+            distinct = true;
+        }
+        i = i +% 1;
+    }
+    let presented = check(all_ok, "swapchain: present");
+    let cycled = check(distinct, "swapchain: images cycle");
+    let counted = check(
+        swapchain_presents(in chain) == images +% 1 && !swapchain_copy_in_flight(in chain),
+        "swapchain: presents counted and finished",
+    );
+    let matches = window_shows_pattern(in window);
+    let shown = check(matches, "swapchain: the window holds the presented pixels");
+    presented && cycled && counted && shown
+}
+
+// A texture that was never written, and an integer one, are refused.
+fn refused_sources(in d: Device, inout chain: Swapchain, inout undefined: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[LibC], Ffi[StdFs]] {
+    let blank = swapchain_present(in d, inout chain, inout undefined);
+    let first = check(
+        refused(blank.status, Kind::InvalidDesc, Reason::UndefinedSource),
+        "swapchain: undefined contents refused",
+    );
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let info = TextureInfo {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    format: Format::R32Uint,
+                };
+                let mut integer = texture_create(in d, info);
+                let made = swapchain_present(in d, inout chain, inout integer);
+                texture_destroy(in d, sink integer);
+                check(
+                    refused(made.status, PresentKind::Unsupported, Reason::IntegerFormat),
+                    "swapchain: integer format refused",
+                )
+                    && first
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn with_textures(in d: Device, in window: XcbWindow, inout chain: Swapchain) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut texture = texture_create(in d, texture_info_new(WIDTH, HEIGHT));
+                let ok = with_blank(in d, in window, inout chain, inout texture);
+                texture_destroy(in d, sink texture);
+                ok
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn with_blank(
+    in d: Device,
+    in window: XcbWindow,
+    inout chain: Swapchain,
+    inout texture: GpuTexture,
+) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut blank = texture_create(in d, texture_info_new(WIDTH, HEIGHT));
+                let refusals = refused_sources(in d, inout chain, inout blank);
+                texture_destroy(in d, sink blank);
+                let filled = check(fill_texture(in d, inout texture), "swapchain: source filled");
+                filled && present_loop(in d, in window, inout chain, inout texture) && refusals
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn with_swapchain(in d: Device, in window: XcbWindow) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            let mut chain = swapchain_new(in d, in window, swapchain_desc_default());
+            let extent = check(
+                swapchain_width(in chain) == WIDTH && swapchain_height(in chain) == HEIGHT,
+                "swapchain: extent of the window",
+            );
+            let images = check(swapchain_image_count(in chain) >= 2, "swapchain: two images");
+            let ok = with_textures(in d, in window, inout chain);
+            swapchain_destroy(in d, sink chain);
+            extent && images && ok
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) =>
+            skipped("VESPER_IGNIS_VULKAN_REQUIRE_PRESENT", "swapchain: the device cannot present"),
+    }
+}
+
+fn open_refused(in display: Str, width: u32, kind: u32) -> bool eff [Ffi[IgnisHost], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let window = window_open(in display.as_bytes(), width, HEIGHT);
+                window_destroy(sink window);
+                false
+            } with {
+                return refused => refused,
+                raise(_, _) => false,
+            }
+        } with {
+            return refused => refused,
+            raise(_, _) => false,
+        }
+    } with {
+        return refused => refused,
+        raise(e, k) => e.kind == kind,
+    }
+}
+
+fn present_checks(in d: Device) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let missing = check(open_refused(NO_DISPLAY, WIDTH, Kind::Unavailable), "xcb: no display");
+    let empty = check(open_refused("", 0, Kind::InvalidDesc), "xcb: zero width refused");
+    let windowed = handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let window = window_open(in "".as_bytes(), WIDTH, HEIGHT);
+                let ok = with_swapchain(in d, in window);
+                window_destroy(sink window);
+                ok
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => skipped("VESPER_IGNIS_VULKAN_REQUIRE_PRESENT", "xcb: no X server"),
+    };
+    missing && empty && windowed
+}
+
+// Closes `fd`, closing again while its submission is pending (every point is
+// signalled by then).
+fn close_sync(in d: Device, inout e: Exports, sink fd: SyncFd) -> bool
+    eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
+    match sync_fd_close(in d, inout e, sink fd, RECLAIM_TIMEOUT_NS) {
+        Closed::Done(status) => status.kind == Kind::Ok,
+        Closed::Pending(again) => close_sync(in d, inout e, sink again),
+    }
+}
+
+fn export_refused(
+    in d: Device,
+    inout e: Exports,
+    timeline: u64,
+    value: u64,
+    mode: SyncFdMode,
+) -> VkError eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        let fd = sync_fd_export(in d, inout e, timeline, value, mode);
+        let _ = close_sync(in d, inout e, sink fd);
+        status_ok()
+    } with {
+        return status => status,
+        raise(error, k) => error,
+    }
+}
+
+fn tokens_are(in tokens: ChunkSeq[u64], token: u64) -> bool {
+    tokens.len() == 1 && tokens.try_get(0) == Option::Some(token)
+}
+
+fn kind_is_native(kind: SyncFdKind) -> bool {
+    match kind {
+        SyncFdKind::Bridged => false,
+        _ => true,
+    }
+}
+
+// What the two-point round needs besides the exports and the waiter.
+copy struct Points {
+    queue: u64,
+    semaphore: u64,
+    native: bool,
+}
+
+// The second point is exported before its signal is submitted, so it is
+// bridged and stays unreadable until then.
+fn second_point(in d: Device, in fd: SyncFd, inout w: SyncFdWaiter, points: Points) -> bool
+    eff [Ffi[IgnisHost], Ffi[PulseSys], Ffi[ProbeVk], Ffi[ProbeC], Ffi[LibC], Ffi[StdFs]] {
+    let bridged = check(
+        match sync_fd_kind(in fd) {
+            SyncFdKind::Bridged => true,
+            _ => false,
+        },
+        "sync fd: an unsubmitted point is bridged",
+    );
+    let watched = check(
+        waiter_watch(inout w, in fd, TOKEN_SECOND).kind == Kind::Ok,
+        "sync fd: watch the bridged point",
+    );
+    let first = waiter_poll(inout w, true);
+    let reported = check(
+        first.status.kind == Kind::Ok && tokens_are(in first.tokens, TOKEN_FIRST),
+        "sync fd: the signalled point is reported",
+    );
+    let _ = ProbeC::usleep(SETTLE_MICROSECONDS);
+    let early = waiter_poll(inout w, false);
+    let quiet = check(
+        early.status.kind == Kind::Ok && early.tokens.len() == 0 && waiter_pending(in w) == 1,
+        "sync fd: nothing before the second signal",
+    );
+    let signalled = signal(points.queue, points.semaphore, POINT_SECOND);
+    let last = waiter_poll(inout w, true);
+    let done = check(
+        signalled && last.status.kind == Kind::Ok && tokens_are(in last.tokens, TOKEN_SECOND),
+        "sync fd: the second point after its signal",
+    );
+    bridged && watched && reported && quiet && done
+}
+
+fn two_points(
+    in d: Device,
+    inout e: Exports,
+    inout w: SyncFdWaiter,
+    in first: SyncFd,
+    points: Points,
+) -> bool
+    eff [
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let kind = sync_fd_kind(in first);
+    let native = check(
+        kind_is_native(kind) == points.native,
+        "sync fd: a submitted point takes the native path where there is one",
+    );
+    let duplicate = sync_fd_duplicate(in first);
+    let dup = check(duplicate >= 0, "sync fd: duplicate");
+    if duplicate >= 0 {
+        let _ = IgnisHost::close(duplicate);
+    }
+    let watched = check(
+        waiter_watch(inout w, in first, TOKEN_FIRST).kind == Kind::Ok,
+        "sync fd: watch the submitted point",
+    );
+    let early = export_refused(in d, inout e, 0, POINT_SECOND, SyncFdMode::NativeOnly);
+    let refusal = check(
+        refused(early, PresentKind::Unsupported, Reason::NotSubmitted),
+        "sync fd: no native fd for an unsubmitted point",
+    );
+    let second = handle Fail[VkError] in {
+        let fd = sync_fd_export(in d, inout e, 0, POINT_SECOND, SyncFdMode::Preferred);
+        let open = check(exports_open(in e) == 2, "sync fd: two exports open");
+        let ran = second_point(in d, in fd, inout w, points);
+        let closed = close_sync(in d, inout e, sink fd);
+        check(closed, "sync fd: close the bridged export") && open && ran
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    native && dup && watched && refusal && second
+}
+
+fn exports_checks(in d: Device, inout e: Exports, inout w: SyncFdWaiter, points: Points) -> bool
+    eff [
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let zero = export_refused(in d, inout e, 0, 0, SyncFdMode::Preferred);
+    let value = check(
+        refused(zero, Kind::InvalidDesc, Reason::TimelineValue),
+        "sync fd: value 0 refused",
+    );
+    let unknown = export_refused(
+        in d,
+        inout e,
+        UNKNOWN_TIMELINE,
+        POINT_FIRST,
+        SyncFdMode::Preferred,
+    );
+    let index = check(
+        refused(unknown, Kind::Limit, Reason::TimelineIndex),
+        "sync fd: unknown timeline refused",
+    );
+    let submitted = signal(points.queue, points.semaphore, POINT_FIRST)
+        && exports_submitted(inout e, 0, POINT_FIRST);
+    let both = handle Fail[VkError] in {
+        let first = sync_fd_export(in d, inout e, 0, POINT_FIRST, SyncFdMode::Preferred);
+        let ran = two_points(in d, inout e, inout w, in first, points);
+        let closed = close_sync(in d, inout e, sink first);
+        check(closed, "sync fd: close the first export") && ran
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    // A signalled point asked for through the bridge is readable as well.
+    let bridged = handle Fail[VkError] in {
+        let fd = sync_fd_export(in d, inout e, 0, POINT_FIRST, SyncFdMode::BridgedOnly);
+        let watched = waiter_watch(inout w, in fd, TOKEN_FIRST).kind == Kind::Ok;
+        let polled = waiter_poll(inout w, true);
+        let closed = close_sync(in d, inout e, sink fd);
+        check(
+            watched && closed && tokens_are(in polled.tokens, TOKEN_FIRST),
+            "sync fd: a signalled point through the bridge",
+        )
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    let none = check(exports_open(in e) == 0, "sync fd: no export left open");
+    value && index && submitted && both && bridged && none
+}
+
+fn create_timeline(in d: Device) -> u64 eff [Ffi[ProbeVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(TimelineInfo::Bytes);
+            put32(inout s, TimelineInfo::Type, St::SemaphoreTypeCreateInfo);
+            put32(
+                inout s,
+                TimelineInfo::Type + SemaphoreTypeCreateInfo::SemaphoreType,
+                SEMAPHORE_TYPE_TIMELINE,
+            );
+            put32(inout s, TimelineInfo::Create, St::SemaphoreCreateInfo);
+            put64(inout s, TimelineInfo::Create + Header::PNext, addr(in s, TimelineInfo::Type));
+            flush(in s);
+            let rc = ProbeVk::vkCreateSemaphore(
+                d.device,
+                addr(in s, TimelineInfo::Create),
+                0,
+                addr(in s, TimelineInfo::Out),
+            );
+            pull(inout s);
+            let semaphore = get64(in s, TimelineInfo::Out);
+            release(in s);
+            if rc == 0 { semaphore } else { 0 }
+        } with {
+            return semaphore => semaphore,
+            raise(_, _) => 0,
+        }
+    } with {
+        return semaphore => semaphore,
+        raise(_, _) => 0,
+    }
+}
+
+fn with_waiter(in d: Device, inout w: SyncFdWaiter, semaphore: u64) -> bool
+    eff [
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let queue = queue_of(in d);
+    let mut e = exports_new(in d);
+    exports_add_timeline(inout e, semaphore, queue);
+    let native = exports_native_available(in e);
+    let available = if native {
+        check(true, "sync fd: the native path is available")
+    } else {
+        skipped("VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD", "sync fd: no native SYNC_FD")
+    };
+    exports_checks(in d, inout e, inout w, Points { queue, semaphore, native }) && available
+}
+
+fn sync_checks(in d: Device) -> bool
+    eff [
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let semaphore = create_timeline(in d);
+    if semaphore == 0 {
+        return check(false, "sync fd: timeline semaphore");
+    }
+    let ok = handle Fail[VkError] in {
+        let mut w = waiter_new(WAITER_CAPACITY);
+        let ran = with_waiter(in d, inout w, semaphore);
+        waiter_close(sink w);
+        ran
+    } with {
+        return ran => ran,
+        raise(_, _) => check(false, "sync fd: Pulse waiter"),
+    };
+    ProbeVk::vkDestroySemaphore(d.device, semaphore, 0);
+    ok
+}
+
+// Releases the export image to the foreign queue and exports its plane.
+fn release_to_foreign(in d: Device, in allocator: CommandAllocator, image: u64) -> bool
+    eff [Ffi[IgnisWsi], Ffi[ProbeVk], Ffi[LibC]] {
+    let command = match allocator_buffer(in allocator, 0) {
+        Option::Some(command) => command,
+        Option::None => return false,
+    };
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let queue = queue_of(in d);
+            let mut s = block_new(Recording::Bytes);
+            record(
+                inout s,
+                Upload {
+                    command,
+                    buffer: 0,
+                    image,
+                    old_layout: IMAGE_UNDEFINED,
+                    new_layout: IMAGE_TRANSFER_SRC_OPTIMAL,
+                },
+            );
+            let released = record_export_release(command, image, d.direct.index).kind == Kind::Ok;
+            let ended = ProbeVk::vkEndCommandBuffer(command) == 0;
+            let ran = submit(inout s, queue, command, 0, 0);
+            release(in s);
+            released && ended && ran
+        } with {
+            return ran => ran,
+            raise(_, _) => false,
+        }
+    } with {
+        return ran => ran,
+        raise(_, _) => false,
+    }
+}
+
+fn exported_frame(in d: Device, in texture: GpuTexture) -> bool
+    eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        let frame = export_frame(in d, in texture);
+        let layout = check(
+            widen_u64(frame_stride(in frame)) >= widen_u64(WIDTH) *% PIXEL_BYTES
+                && frame_offset(in frame) == 0,
+            "dma-buf: plane layout",
+        );
+        // A null picture is refused and the descriptor closed.
+        let status = frame_set_picture(sink frame, 0);
+        check(refused(status, Kind::InvalidDesc, Reason::Picture), "dma-buf: null picture refused")
+            && layout
+    } with {
+        return ok => ok,
+        raise(_, _) => check(false, "dma-buf: export frame"),
+    }
+}
+
+fn with_allocator(in d: Device, inout allocator: CommandAllocator, in texture: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeVk], Ffi[LibC], Ffi[StdFs]] {
+    if allocator_ensure_buffers(in d, inout allocator, 1).kind != Kind::Ok {
+        return false;
+    }
+    let released = check(
+        release_to_foreign(in d, in allocator, texture_image(in texture)),
+        "dma-buf: release to the foreign queue",
+    );
+    released && exported_frame(in d, in texture)
+}
+
+fn dma_export(in d: Device, in texture: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeVk], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut allocator = allocator_create(in d, QUEUE_DIRECT);
+                let ok = with_allocator(in d, inout allocator, in texture);
+                allocator_destroy(in d, sink allocator);
+                ok
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn dma_checks(in d: Device) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    if !has_flag(in d, FLAG_DMA_BUF) {
+        return skipped("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF", "dma-buf: extensions missing");
+    }
+    handle Fail[VkError] in {
+        let texture = export_texture_create(in d, WIDTH, HEIGHT, false);
+        let ok = dma_export(in d, in texture);
+        texture_destroy(in d, sink texture);
+        ok
+    } with {
+        return ok => ok,
+        raise(e, k) => {
+            if e.kind == PresentKind::Unsupported {
+                skipped("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF", "dma-buf: cannot export")
+            } else {
+                check(false, "dma-buf: export image")
+            }
+        },
+    }
+}
+
+fn run_checks(in d: Device) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    let presented = present_checks(in d);
+    let synced = sync_checks(in d);
+    let exported = dma_checks(in d);
+    presented && synced && exported
+}
+
+fn main() -> i64
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[PulseSys],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut config = config_default();
+                config.validation = Validation::IfAvailable;
+                let d = open(in config);
+                let passed = run_checks(in d);
+                close(in d);
+                if passed { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return code => code,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return code => code,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return code => code,
+        raise(e, k) => {
+            let _ = check(false, "no Vulkan device");
+            EXIT_FAILED
+        },
+    }
+}

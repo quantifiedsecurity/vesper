@@ -210,6 +210,7 @@ fn is_none_name(in a: Ast, name: u32) -> bool {
     named(in a, name, in NONE_NAME) || named(in a, name, in OPTION_NONE_NAME)
 }
 
+const SELF_NAME: Str = "self";
 const OPTION_KIDS: u64 = 2;
 // `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
 // the `Ok` payload, the `Err` payload (a placeholder on the side not held).
@@ -5708,14 +5709,14 @@ fn call_places(
     in a: Ast,
     inout p: Prover,
     in fr: Frame,
-    args: u32,
+    args: Slice[ArgNode],
     in old: Slice[Local],
     in moved: Slice[bool],
 ) -> bool {
     let mut loans = ChunkSeq::new[ContractLoan]();
     p.loan_path.clear();
     for i in 0..old.len() {
-        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, args, i))) {
+        let arg = match args.try_get(i) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -5804,6 +5805,231 @@ fn passes_destination(in a: Ast, e: ExprNode) -> bool {
     false
 }
 
+// A function of an inherent impl: its index and the type of the impl.
+copy struct Method {
+    at: u64,
+    owner: u32,
+}
+
+fn untyped_self(in a: Ast, pm: ParamNode) -> bool {
+    named(in a, pm.name, in SELF_NAME) && type_at(in a, pm.ty).kind == INFERRED_TYPE
+}
+
+// The name of the declared type `written` names, or `none()` when it is not a
+// struct or enum without generics.
+fn declared_name(in a: Ast, written: u32) -> u32 {
+    let node = type_at(in a, base(in a, resolve(in a, written)));
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return none();
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == node.a && list_len(in a, adt.generics) == 0 {
+                return node.a;
+            }
+        }
+    }
+    none()
+}
+
+// The type the value of `id` is declared with, or `none()`. A local is read from
+// its one declaration within `start..end`, the function being stepped.
+fn receiver_type(in a: Ast, id: u32, in fr: Frame, start: u32, end: u32, depth: u64) -> u32 {
+    if id == none() || depth >= PRODUCT_DEPTH {
+        return none();
+    }
+    let e = expr_at(in a, id);
+    let next = depth +% 1;
+    if e.kind == EX_NAME {
+        if let Option::Some(c) = enum_constructor(in a, e.a) {
+            return c.info.name;
+        }
+        if lookup(in fr.locals, e.a) == fr.locals.len() {
+            return none();
+        }
+        return local_type(in a, e.a, in fr, start, end, next);
+    }
+    if e.kind == EX_STRUCT {
+        return match enum_constructor(in a, e.a) {
+            Option::Some(c) => c.info.name,
+            Option::None => match find_struct(in a, e.a) {
+                Option::Some(adt) => adt.name,
+                Option::None => none(),
+            },
+        };
+    }
+    if e.kind == EX_CALL {
+        let callee = expr_at(in a, e.a);
+        if callee.kind != EX_NAME || lookup(in fr.locals, callee.a) != fr.locals.len() {
+            return none();
+        }
+        if let Option::Some(c) = enum_constructor(in a, callee.a) {
+            return c.info.name;
+        }
+        if let Option::Some(method) = associated_function(in a, callee.a) {
+            return match a.fns.at(method.at) {
+                Option::Some(f) => declared_name(in a, f.result),
+                Option::None => none(),
+            };
+        }
+        let mut result = none();
+        let mut matches = 0u64;
+        for i in 0..a.fns.len() {
+            if let Option::Some(f) = a.fns.at(i) {
+                if f.name == callee.a {
+                    result = declared_name(in a, f.result);
+                    matches = matches +% 1;
+                }
+            }
+        }
+        return if matches == 1 { result } else { none() };
+    }
+    if e.kind == EX_FIELD {
+        let owner = receiver_type(in a, e.a, in fr, start, end, next);
+        let variant = match find_struct(in a, owner) {
+            Option::Some(adt) => struct_variant(in a, adt),
+            Option::None => Option::None,
+        };
+        if let Option::Some(v) = variant {
+            for i in 0..list_len(in a, v.fields) {
+                let field = field_at(in a, v, i);
+                if field.name == e.b {
+                    return declared_name(in a, field.ty);
+                }
+            }
+        }
+        return none();
+    }
+    // A parenthesized expression.
+    if e.kind == EX_BLOCK && list_len(in a, e.a) == 0 {
+        return receiver_type(in a, e.b, in fr, start, end, next);
+    }
+    none()
+}
+
+// The type of the local `name`, when one parameter or one pattern within
+// `start..end` binds it: a parameter's type, or a `let`'s annotation or value.
+fn local_type(in a: Ast, name: u32, in fr: Frame, start: u32, end: u32, depth: u64) -> u32 {
+    let mut binders = 0u64;
+    let mut declared = none();
+    for i in 0..a.params.len() {
+        if let Option::Some(pm) = a.params.get(idx_from_raw[ParamNode](wrapping_u32(i))) {
+            if pm.name == name && pm.start >= start && pm.end <= end {
+                binders = binders +% 1;
+                declared = pm.ty;
+            }
+        }
+    }
+    let mut bound = none();
+    for i in 0..a.pats.len() {
+        let pt = pat_at(in a, wrapping_u32(i));
+        if pt.kind == PAT_BIND && pt.a == name && pt.start >= start && pt.end <= end {
+            binders = binders +% 1;
+            bound = wrapping_u32(i);
+        }
+    }
+    if binders != 1 {
+        return none();
+    }
+    if bound == none() {
+        return declared_name(in a, declared);
+    }
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
+            if stmt.kind == STMT_LET && stmt.pat == bound {
+                if stmt.ty != none() && type_at(in a, stmt.ty).kind != INFERRED_TYPE {
+                    return declared_name(in a, stmt.ty);
+                }
+                return receiver_type(in a, stmt.value, in fr, start, end, depth);
+            }
+        }
+    }
+    none()
+}
+
+// The one method `name` of the type named `ty`: the only function of that name
+// in its inherent impls, with `self`, when no conformance has one. An
+// `inout self` method is taken only for a type without predicates, since
+// nothing steps the method to show that it keeps them.
+fn inherent_method(in a: Ast, ty: u32, name: u32) -> Option[Method] {
+    if ty == none() || conformance_method(in a, name) {
+        return Option::None;
+    }
+    let mut found: Option[Method] = Option::None;
+    let mut matches = 0u64;
+    for i in 0..a.impls.len() {
+        if let Option::Some(im) = a.impls.at(i) {
+            if list_len(in a, im.generics) != 0 || declared_name(in a, im.ty) != ty {
+                continue;
+            }
+            for j in 0..list_len(in a, im.methods) {
+                let at = widen_u64(list_at(in a, im.methods, j));
+                if let Option::Some(f) = a.fns.at(at) {
+                    if f.name == name && takes_receiver(in a, f, im.ty) {
+                        found = Option::Some(Method { at, owner: im.ty });
+                        matches = matches +% 1;
+                    }
+                }
+            }
+        }
+    }
+    if matches == 1 { found } else { Option::None }
+}
+
+fn takes_receiver(in a: Ast, f: FnNode, owner: u32) -> bool {
+    if list_len(in a, f.params) == 0 {
+        return false;
+    }
+    match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, 0))) {
+        Option::Some(pm) =>
+            named(in a, pm.name, in SELF_NAME)
+                && (pm.pass == TyPass::In
+                    || (pm.pass == TyPass::Inout
+                        && !refined_type(in a, owner)
+                        && !refined_fields(in a, owner, 0))),
+        Option::None => false,
+    }
+}
+
+fn conformance_method(in a: Ast, name: u32) -> bool {
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            for j in 0..list_len(in a, conf.methods) {
+                if let Option::Some(f) = a.fns.at(widen_u64(list_at(in a, conf.methods, j))) {
+                    if f.name == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// The inherent function a path call `Type::name(..)` reaches.
+fn associated_function(in a: Ast, path: u32) -> Option[Method] {
+    let mut found: Option[Method] = Option::None;
+    let mut matches = 0u64;
+    for i in 0..a.impls.len() {
+        if let Option::Some(im) = a.impls.at(i) {
+            let owner = declared_name(in a, im.ty);
+            if list_len(in a, im.generics) != 0 || owner == none() {
+                continue;
+            }
+            for j in 0..list_len(in a, im.methods) {
+                let at = widen_u64(list_at(in a, im.methods, j));
+                if let Option::Some(f) = a.fns.at(at) {
+                    if qualified_symbol(in a, owner, f.name) == path {
+                        found = Option::Some(Method { at, owner: im.ty });
+                        matches = matches +% 1;
+                    }
+                }
+            }
+        }
+    }
+    if matches == 1 { found } else { Option::None }
+}
+
 fn call_modelled(
     in a: Ast,
     inout p: Prover,
@@ -5815,12 +6041,20 @@ fn call_modelled(
 ) -> Val {
     let callee = expr_at(in a, e.a);
     if callee.kind == EX_FIELD {
-        return cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth);
+        let ty = receiver_type(in a, callee.a, in fr, p.start, p.end, 0);
+        return match inherent_method(in a, ty, callee.b) {
+            Option::Some(method) => {
+                if explicit_receiver_pass(callee) {
+                    return unknown();
+                }
+                method_call(in a, inout p, inout fr, in entry, e, method, callee.a, depth)
+            },
+            Option::None => cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth),
+        };
     }
     if callee.kind != EX_NAME {
         return unknown();
     }
-    let count = list_len(in a, e.c);
     // A binding of the same name is what the call reaches, not the function.
     if lookup(in fr.locals, callee.a) != fr.locals.len() {
         return unknown();
@@ -5849,6 +6083,9 @@ fn call_modelled(
     let f = match target {
         Option::Some(v) => v,
         Option::None => {
+            if let Option::Some(method) = associated_function(in a, callee.a) {
+                return method_call(in a, inout p, inout fr, in entry, e, method, none(), depth);
+            }
             if is_some_name(in a, callee.a) {
                 return present_value(in a, inout p, inout fr, in entry, e, depth);
             }
@@ -5874,10 +6111,68 @@ fn call_modelled(
     if builtin_fn(in p, at) && named(in a, callee.a, in PARALLEL_FOR) {
         return worker_call(in a, inout p, inout fr, in entry, e, depth);
     }
-    if list_len(in a, f.generics) != 0
-        || !effect_free(in a, f)
-        || list_len(in a, f.params) != count
-    {
+    apply_function(in a, inout p, inout fr, in entry, e, f, none(), none(), depth)
+}
+
+// A call of `method`, on `receiver` when the call is written `receiver.name(..)`.
+fn method_call(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    method: Method,
+    receiver: u32,
+    depth: u64,
+) -> Val {
+    match a.fns.at(method.at) {
+        Option::Some(f) =>
+            apply_function(in a, inout p, inout fr, in entry, e, f, method.owner, receiver, depth),
+        Option::None => unknown(),
+    }
+}
+
+// A call of `f` under its contract. A method passes the type of its impl as
+// `owner`, which types a `self` written without one, and its `receiver`, when
+// the call has one, is the first argument.
+fn apply_function(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    f: FnNode,
+    owner: u32,
+    receiver: u32,
+    depth: u64,
+) -> Val {
+    let mut params = ChunkSeq::new[ParamNode]();
+    for i in 0..list_len(in a, f.params) {
+        let mut pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if i == 0 && owner != none() && untyped_self(in a, pm) {
+            pm.ty = owner;
+        }
+        params.push(pm);
+    }
+    let mut passed = ChunkSeq::new[ArgNode]();
+    if receiver != none() {
+        let pass = match params.try_get(0) {
+            Option::Some(pm) => pm.pass,
+            Option::None => return unknown(),
+        };
+        passed.push(ArgNode { pass, explicit: false, expr: receiver, projections: 0 });
+    }
+    for i in 0..list_len(in a, e.c) {
+        match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+            Option::Some(v) => passed.push(v),
+            Option::None => return unknown(),
+        };
+    }
+    let count = passed.len();
+    if list_len(in a, f.generics) != 0 || !effect_free(in a, f) || params.len() != count {
         return unknown();
     }
     let mut old = ChunkSeq::new[Local]();
@@ -5885,11 +6180,11 @@ fn call_modelled(
     moved.resize(count, false);
     let mut writes = false;
     for i in 0..count {
-        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+        let pm = match params.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        let arg = match passed.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
@@ -5945,7 +6240,7 @@ fn call_modelled(
     // A later argument may have written a cell that an earlier one lends, so
     // each lent place is read again once every argument has run.
     for i in 0..count {
-        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        let arg = match passed.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
@@ -5961,12 +6256,21 @@ fn call_modelled(
             }
         }
     }
-    if writes && !call_places(in a, inout p, in fr, e.c, in old.as_slice(), in moved.as_slice()) {
+    if writes
+        && !call_places(
+            in a,
+            inout p,
+            in fr,
+            in passed.as_slice(),
+            in old.as_slice(),
+            in moved.as_slice(),
+        )
+    {
         return unknown();
     }
     // Every precondition sees the same snapshot of the arguments.
     for i in 0..count {
-        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+        let pm = match params.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
@@ -5995,14 +6299,14 @@ fn call_modelled(
         }
     }
     for i in 0..count {
-        let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+        let pm = match params.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
         if erased(in a, pm.ty) || (pm.pass != TyPass::Inout && pm.pass != TyPass::Out) {
             continue;
         }
-        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        let arg = match passed.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
@@ -6044,7 +6348,7 @@ fn call_modelled(
     }
     // A callee holding a shared view can change the cells behind it.
     for i in 0..count {
-        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        let arg = match passed.try_get(i) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
@@ -6092,7 +6396,9 @@ fn call_modelled(
             deterministic = false;
         }
     }
+    // Calls are matched by name, which two methods may share.
     if deterministic
+        && owner == none()
         && scalar_body(in a, inout p, in old, f.body, 0)
         && !constrain_call(inout p, f.name, in old.as_slice(), result, fr.reach).unwrap_or(false)
     {

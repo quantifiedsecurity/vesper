@@ -1,0 +1,735 @@
+// The connection and stream errors RFC 9114 and RFC 9204 name, each raised
+// by bytes a raw peer writes.
+use self::h3_link::{
+    STREAM_CONTROL,
+    STREAM_PUSH,
+    STREAM_QPACK_DECODER,
+    STREAM_QPACK_ENCODER,
+    FRAME_CANCEL_PUSH,
+    FRAME_DATA,
+    FRAME_GOAWAY,
+    FRAME_HEADERS,
+    FRAME_MAX_PUSH_ID,
+    NO_STREAM,
+    RawClient,
+    RawEncoder,
+    RawServer,
+    add_record,
+    add_varint_record,
+    connection_code,
+    control_opening,
+    drive,
+    encoder_stream,
+    field,
+    finish,
+    h3_config,
+    has_field,
+    headers_frame,
+    is_text,
+    needs_table,
+    open_control,
+    open_stream,
+    open_with,
+    peer_reset,
+    raw_client,
+    raw_encoder,
+    raw_server,
+    record,
+    serve,
+    server_finish,
+    server_write,
+    static_encoder,
+    stopped,
+    write,
+};
+use @vesper/prism-h3::{H3ConfigAbi, server_core_reset_request};
+use @vesper/prism-h3-warp::application::{HeaderList, headers_new, warp_request};
+use @vesper/prism-h3-warp::events::{EventKind, next_event, warp_events};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3::session::{
+    CODE_EXCESSIVE_LOAD,
+    CODE_MESSAGE_ERROR,
+    CODE_NO_ERROR,
+    CODE_REQUEST_INCOMPLETE,
+    CODE_REQUEST_REJECTED,
+};
+use @vesper/prism-h3::varint::vput;
+
+// Error codes of RFC 9114 section 8.1 and RFC 9204 section 6.
+const ID_ERROR: u64 = 0x108;
+const STREAM_CREATION_ERROR: u64 = 0x103;
+const CLOSED_CRITICAL_STREAM: u64 = 0x104;
+const FRAME_UNEXPECTED: u64 = 0x105;
+const FRAME_ERROR: u64 = 0x106;
+const SETTINGS_ERROR: u64 = 0x109;
+const MISSING_SETTINGS: u64 = 0x10a;
+const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
+const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
+const QPACK_DECODER_STREAM_ERROR: u64 = 0x202;
+
+const FRAME_SETTINGS: u64 = 0x04;
+// HTTP/2's SETTINGS_ENABLE_PUSH, which HTTP/3 forbids.
+const HTTP2_ENABLE_PUSH: u8 = 0x02;
+const NOT_MODIFIED: u64 = 304;
+// A frame type HTTP/2 used that HTTP/3 reserves.
+const HTTP2_WINDOW_UPDATE: u64 = 0x06;
+// Reserved "grease" frame and stream types an endpoint must ignore.
+const GREASE_FRAME: u64 = 0x7e;
+const UNKNOWN_FRAME: u64 = 0x7777;
+const GREASE_STREAM: u64 = 0x40;
+const FIRST_EXTENSION_FRAME: u64 = 0x40;
+const SECOND_EXTENSION_FRAME: u64 = 0x41;
+const UNKNOWN_FRAMES_SENT: u64 = 4;
+
+const CONCURRENCY: u64 = 2;
+const BODY_LIMIT: u64 = 100;
+const RAW_BLOCKED_STREAMS: u64 = 16;
+// An encoder that claims more blocked streams than the decoder allows.
+const RAW_EXCESS_BLOCKED_STREAMS: u64 = 10;
+const ONE_BLOCKED_STREAM: u64 = 1;
+const OFFERED_TABLE: u64 = 4096;
+const FIELD_SECTION: u64 = 16384;
+// The largest request stream ID a GOAWAY can name.
+const LAST_REQUEST_ID: u64 = 4611686018427387900;
+
+const CANCEL_PUSH_ID: u64 = 3;
+const HIGH_PUSH_ID: u64 = 5;
+const LOW_PUSH_ID: u64 = 4;
+const LATER_GOAWAY: u64 = 4;
+
+fn bytes2(a: u8, b: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(a);
+    bytes.push(b);
+    bytes
+}
+
+fn push_pair(inout bytes: ChunkSeq[u8], a: u8, b: u8) {
+    bytes.push(a);
+    bytes.push(b);
+}
+
+fn client() -> RawClient eff [Fail[WarpError]] {
+    raw_client(h3_config())
+}
+
+// The request headers of `GET https://a.test/`.
+fn good() -> HeaderList {
+    let mut h = headers_new();
+    field(inout h, in ":method", in "GET");
+    field(inout h, in ":scheme", in "https");
+    field(inout h, in ":authority", in "a.test");
+    field(inout h, in ":path", in "/");
+    h
+}
+
+fn good_frame(stream: u64) -> ChunkSeq[u8] {
+    let mut encoder = static_encoder();
+    let fields = good();
+    headers_frame(inout encoder, stream, in fields)
+}
+
+// A new request stream carrying `data`, finished when `fin`.
+fn request(inout r.{raw, sd.io, wire}: RawClient, in data: Slice[u8], fin: bool) -> u64 {
+    let id = open_with(inout r, false, in data);
+    if id != NO_STREAM && fin && !finish(inout r, id) {
+        return NO_STREAM;
+    }
+    id
+}
+
+// A new request stream carrying `GET https://a.test/`, then `extra`.
+fn good_request(inout r.{raw, sd.io, wire}: RawClient, in extra: Slice[u8], fin: bool) -> u64 {
+    let id = open_stream(inout r.raw, false);
+    let mut bytes = good_frame(id);
+    bytes.extend(in extra);
+    if id == NO_STREAM
+        || !write(inout r, id, in bytes.as_slice())
+        || (fin && !finish(inout r, id))
+    {
+        return NO_STREAM;
+    }
+    id
+}
+
+// A first control stream frame other than SETTINGS.
+fn control_without_settings() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let mut bytes = ChunkSeq::new[u8]();
+    let _ = vput(inout bytes, STREAM_CONTROL);
+    add_varint_record(inout bytes, FRAME_GOAWAY, 0);
+    let _ = open_with(inout r, true, in bytes.as_slice());
+    connection_code(inout r) == MISSING_SETTINGS
+}
+
+// `frame` on a control stream that has already sent SETTINGS.
+fn control_frame(in frame: Slice[u8]) -> u64 eff [Fail[WarpError]] {
+    let mut r = client();
+    let control = open_control(inout r);
+    if !write(inout r, control, in frame) {
+        return 0;
+    }
+    connection_code(inout r)
+}
+
+// `data` on a unidirectional stream beside a good control stream.
+fn beside_control(in data: Slice[u8]) -> u64 eff [Fail[WarpError]] {
+    let mut r = client();
+    let _ = open_control(inout r);
+    let _ = open_with(inout r, true, in data);
+    connection_code(inout r)
+}
+
+fn control_stream_errors() -> bool eff [Fail[WarpError]] {
+    let settings = control_opening();
+    // A second SETTINGS: the opening without its stream type byte.
+    let again = control_frame(in settings[1..settings.len()]);
+    let data = record(FRAME_DATA, in "x".as_bytes());
+    let on_data = control_frame(in data.as_slice());
+    let second = beside_control(in settings.as_slice());
+    let mut cancel = ChunkSeq::new[u8]();
+    add_varint_record(inout cancel, FRAME_CANCEL_PUSH, CANCEL_PUSH_ID);
+    let cancelled = control_frame(in cancel.as_slice());
+    let mut push = ChunkSeq::new[u8]();
+    add_varint_record(inout push, FRAME_MAX_PUSH_ID, HIGH_PUSH_ID);
+    add_varint_record(inout push, FRAME_MAX_PUSH_ID, LOW_PUSH_ID);
+    let lowered = control_frame(in push.as_slice());
+    let mut closing = client();
+    let control = open_control(inout closing);
+    let closed = finish(inout closing, control);
+    let closed_code = connection_code(inout closing);
+    // An HTTP/2 setting (ENABLE_PUSH) in the first SETTINGS.
+    let mut old = client();
+    let mut opening = ChunkSeq::new[u8]();
+    let _ = vput(inout opening, STREAM_CONTROL);
+    let setting = bytes2(HTTP2_ENABLE_PUSH, 0);
+    add_record(inout opening, FRAME_SETTINGS, in setting.as_slice());
+    let _ = open_with(inout old, true, in opening.as_slice());
+    let old_code = connection_code(inout old);
+    // A push stream from a client.
+    let mut pushing = client();
+    let mut push_stream = ChunkSeq::new[u8]();
+    let _ = vput(inout push_stream, STREAM_PUSH);
+    // Push ID 0.
+    push_stream.push(0);
+    let _ = open_with(inout pushing, true, in push_stream.as_slice());
+    let push_code = connection_code(inout pushing);
+    control_without_settings()
+        && again == FRAME_UNEXPECTED
+        && on_data == FRAME_UNEXPECTED
+        && second == STREAM_CREATION_ERROR
+        && closed
+        && closed_code == CLOSED_CRITICAL_STREAM
+        && old_code == SETTINGS_ERROR
+        && push_code == STREAM_CREATION_ERROR
+        && cancelled == ID_ERROR
+        && lowered == ID_ERROR
+}
+
+fn qpack_stream_errors() -> bool eff [Fail[WarpError]] {
+    // An encoder stream inserting with a static name reference past the
+    // table's end.
+    let mut insert = ChunkSeq::new[u8]();
+    let _ = vput(inout insert, STREAM_QPACK_ENCODER);
+    push_pair(inout insert, 0x3f, 0xe1);
+    push_pair(inout insert, 0xff, 0x01);
+    // A decoder stream acknowledging a section nobody sent.
+    let mut acknowledge = ChunkSeq::new[u8]();
+    let _ = vput(inout acknowledge, STREAM_QPACK_DECODER);
+    // Section Acknowledgment for stream 0.
+    acknowledge.push(0x80);
+    beside_control(in insert.as_slice()) == QPACK_ENCODER_STREAM_ERROR
+        && beside_control(in acknowledge.as_slice()) == QPACK_DECODER_STREAM_ERROR
+}
+
+fn unknown_streams_and_frames_are_ignored() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let control = open_control(inout r);
+    let mut grease = record(GREASE_FRAME, in "grease".as_bytes());
+    add_record(inout grease, UNKNOWN_FRAME, in "".as_bytes());
+    if !write(inout r, control, in grease.as_slice()) {
+        return false;
+    }
+    let mut odd = ChunkSeq::new[u8]();
+    let _ = vput(inout odd, GREASE_STREAM);
+    odd.extend(in "ignored bytes".as_bytes());
+    let odd_id = open_with(inout r, true, in odd.as_slice());
+    let id = open_stream(inout r.raw, false);
+    let mut bytes = record(FIRST_EXTENSION_FRAME, in "x".as_bytes());
+    let headers = good_frame(id);
+    bytes.extend(in headers.as_slice());
+    add_record(inout bytes, SECOND_EXTENSION_FRAME, in "y".as_bytes());
+    if !write(inout r, id, in bytes.as_slice()) || !finish(inout r, id) || !serve(inout r) {
+        return false;
+    }
+    if r.s.conn.error != Option::None
+        || stopped(inout r.raw, odd_id) != Option::Some(STREAM_CREATION_ERROR)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout r.s.conn);
+    let req = next_event(inout events);
+    if req.kind != EventKind::Request || req.id != id {
+        return false;
+    }
+    server_core_reset_request(inout r.s, inout r.sd.dec, id, CODE_NO_ERROR);
+    r.s.conn.stats.unknown_frames >= UNKNOWN_FRAMES_SENT && r.s.conn.stats.unknown_streams == 1
+}
+
+// A request stream that must break the whole connection with `code`.
+fn breaks_connection(in data: Slice[u8], code: u64) -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let _ = request(inout r, in data, true);
+    connection_code(inout r) == code
+}
+
+// Good headers then `extra` must break the connection with `code`.
+fn breaks_after_headers(in extra: Slice[u8], code: u64) -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let _ = good_request(inout r, in extra, true);
+    connection_code(inout r) == code
+}
+
+fn request_stream_connection_errors() -> bool eff [Fail[WarpError]] {
+    let data = record(FRAME_DATA, in "x".as_bytes());
+    let old = record(HTTP2_WINDOW_UPDATE, in "12345678".as_bytes());
+    let settings = control_opening();
+    // A DATA frame of ten bytes cut off after two.
+    let mut cut = bytes2(0x00, 0x0a);
+    push_pair(inout cut, 0x01, 0x02);
+    // A field section with an index past every table.
+    let mut invalid = bytes2(0x00, 0x00);
+    push_pair(inout invalid, 0xff, 0x7f);
+    let bad = record(FRAME_HEADERS, in invalid.as_slice());
+    breaks_connection(in data.as_slice(), FRAME_UNEXPECTED)
+        && breaks_after_headers(in old.as_slice(), FRAME_UNEXPECTED)
+        && breaks_connection(in settings[1..settings.len()], FRAME_UNEXPECTED)
+        && breaks_after_headers(in cut.as_slice(), FRAME_ERROR)
+        && breaks_connection(in bad.as_slice(), QPACK_DECOMPRESSION_FAILED)
+}
+
+// The stream's error leaves the connection up: the server resets the
+// stream with `code` and reports the request failed.
+fn resets_stream(in fields: HeaderList, in body: Slice[u8], cfg: H3ConfigAbi, code: u64) -> bool
+    eff [Fail[WarpError]] {
+    let mut r = raw_client(cfg);
+    let id = open_stream(inout r.raw, false);
+    let mut encoder = static_encoder();
+    let mut bytes = headers_frame(inout encoder, id, in fields);
+    bytes.extend(in body);
+    if !write(inout r, id, in bytes.as_slice()) || !finish(inout r, id) || !serve(inout r) {
+        return false;
+    }
+    if r.s.conn.error != Option::None || peer_reset(inout r.raw, id) != Option::Some(code) {
+        return false;
+    }
+    let mut events = warp_events(inout r.s.conn);
+    let failed = next_event(inout events);
+    failed.kind == EventKind::RequestFailed && failed.id == id && failed.code == code
+}
+
+fn request_fields(in method: Str, in scheme: Str, in authority: Str, in path: Str) -> HeaderList {
+    let mut h = headers_new();
+    field(inout h, in ":method", in method);
+    field(inout h, in ":scheme", in scheme);
+    field(inout h, in ":authority", in authority);
+    field(inout h, in ":path", in path);
+    h
+}
+
+fn malformed_requests_reset_only_their_stream() -> bool eff [Fail[WarpError]] {
+    let none = "".as_bytes();
+    let two = record(FRAME_DATA, in "12".as_bytes());
+    let cfg = h3_config();
+    let mut short = headers_new();
+    field(inout short, in ":method", in "GET");
+    field(inout short, in ":path", in "/");
+    let mut upper = good();
+    field(inout upper, in "Upper", in "x");
+    let mut longer = request_fields(in "POST", in "https", in "a", in "/");
+    field(inout longer, in "content-length", in "3");
+    let mut shorter = request_fields(in "POST", in "https", in "a", in "/");
+    field(inout shorter, in "content-length", in "1");
+    let mut tunnel = headers_new();
+    field(inout tunnel, in ":method", in "CONNECT");
+    field(inout tunnel, in ":authority", in "a:443");
+    // Extended CONNECT is not offered by this server.
+    let mut extended = request_fields(in "CONNECT", in "https", in "a", in "/wt");
+    field(inout extended, in ":protocol", in "webtransport");
+    resets_stream(in short, in none, cfg, CODE_MESSAGE_ERROR)
+        && resets_stream(in upper, in none, cfg, CODE_MESSAGE_ERROR)
+        && resets_stream(in longer, in two.as_slice(), cfg, CODE_MESSAGE_ERROR)
+        && resets_stream(in shorter, in two.as_slice(), cfg, CODE_MESSAGE_ERROR)
+        && resets_stream(in tunnel, in none, cfg, CODE_REQUEST_REJECTED)
+        && resets_stream(in extended, in none, cfg, CODE_MESSAGE_ERROR)
+}
+
+fn incomplete_and_oversized_requests_are_refused() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let id = open_stream(inout r.raw, false);
+    if !finish(inout r, id)
+        || !serve(inout r)
+        || peer_reset(inout r.raw, id) != Option::Some(CODE_REQUEST_INCOMPLETE)
+    {
+        return false;
+    }
+    let mut cfg = h3_config();
+    cfg.max_body_bytes = BODY_LIMIT;
+    let mut large = raw_client(cfg);
+    let mut over = ChunkSeq::new[u8]();
+    over.resize(BODY_LIMIT +% 1, 0);
+    let body = record(FRAME_DATA, in over.as_slice());
+    let refused = good_request(inout large, in body.as_slice(), true);
+    serve(inout large)
+        && peer_reset(inout large.raw, refused) == Option::Some(CODE_EXCESSIVE_LOAD)
+        && large.s.conn.error == Option::None
+}
+
+fn concurrency_limit_rejects_excess_requests() -> bool eff [Fail[WarpError]] {
+    let mut cfg = h3_config();
+    cfg.max_concurrent_requests = CONCURRENCY;
+    let mut r = raw_client(cfg);
+    let none = "".as_bytes();
+    let first = good_request(inout r, in none, false);
+    let _ = good_request(inout r, in none, false);
+    let third = good_request(inout r, in none, false);
+    serve(inout r)
+        && peer_reset(inout r.raw, third) == Option::Some(CODE_REQUEST_REJECTED)
+        && r.s.conn.stats.rejected == 1
+        && peer_reset(inout r.raw, first) == Option::None
+}
+
+// The headers of a request whose last field enters the dynamic table.
+fn custom_fields(in method: Str, in path: Str) -> HeaderList {
+    let mut h = headers_new();
+    field(inout h, in ":method", in method);
+    field(inout h, in ":scheme", in "https");
+    field(inout h, in ":authority", in "a.test");
+    field(inout h, in ":path", in path);
+    field(inout h, in "x-custom", in "value-1");
+    h
+}
+
+fn send_encoder_stream(inout r.{raw, s, sd, wire}: RawClient, in e: RawEncoder) -> bool {
+    let bytes = encoder_stream(in e);
+    open_with(inout r, true, in bytes.as_slice()) != NO_STREAM && serve(inout r)
+}
+
+fn a_blocked_request_waits_for_the_encoder_stream() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let _ = open_control(inout r);
+    if !serve(inout r) {
+        return false;
+    }
+    let mut encoder = raw_encoder(RAW_BLOCKED_STREAMS);
+    let id = open_stream(inout r.raw, false);
+    let fields = custom_fields(in "GET", in "/");
+    let headers = headers_frame(inout encoder, id, in fields);
+    if !needs_table(in headers)
+        || !write(inout r, id, in headers.as_slice())
+        || !finish(inout r, id)
+        || !serve(inout r)
+    {
+        return false;
+    }
+    let mut early = warp_events(inout r.s.conn);
+    if next_event(inout early).kind != EventKind::NoEvent
+        || r.sd.dec.blk_stream.len() != 1
+        || r.s.conn.stats.blocked_sections != 1
+        || !send_encoder_stream(inout r, in encoder)
+    {
+        return false;
+    }
+    let mut events = warp_events(inout r.s.conn);
+    let req = next_event(inout events);
+    if req.kind != EventKind::Request
+        || !has_field(in events, req.headers, in "x-custom", in "value-1")
+    {
+        return false;
+    }
+    server_core_reset_request(inout r.s, inout r.sd.dec, id, CODE_NO_ERROR);
+    r.s.conn.error == Option::None
+}
+
+// DATA and FIN arrive with headers that block: the frame boundary is
+// checked only once the DATA is processed.
+fn a_fin_behind_a_blocked_request_waits_for_its_data() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let _ = open_control(inout r);
+    if !serve(inout r) {
+        return false;
+    }
+    let mut encoder = raw_encoder(RAW_BLOCKED_STREAMS);
+    let id = open_stream(inout r.raw, false);
+    let mut fields = custom_fields(in "POST", in "/upload");
+    field(inout fields, in "content-length", in "5");
+    let mut bytes = headers_frame(inout encoder, id, in fields);
+    if !needs_table(in bytes) {
+        return false;
+    }
+    add_record(inout bytes, FRAME_DATA, in "hello".as_bytes());
+    if !write(inout r, id, in bytes.as_slice()) || !finish(inout r, id) || !serve(inout r) {
+        return false;
+    }
+    let mut early = warp_events(inout r.s.conn);
+    if r.s.conn.error != Option::None
+        || next_event(inout early).kind != EventKind::NoEvent
+        || !send_encoder_stream(inout r, in encoder)
+        || r.s.conn.error != Option::None
+    {
+        return false;
+    }
+    let mut events = warp_events(inout r.s.conn);
+    let req = next_event(inout events);
+    req.kind == EventKind::Request && is_text(in events, req.body, in "hello")
+}
+
+fn the_blocked_stream_limit_is_enforced() -> bool eff [Fail[WarpError]] {
+    let mut cfg = h3_config();
+    cfg.settings.qpack_max_table_capacity = OFFERED_TABLE;
+    cfg.settings.qpack_blocked_streams = ONE_BLOCKED_STREAM;
+    cfg.settings.max_field_section_size = Option::Some(FIELD_SECTION);
+    let mut r = raw_client(cfg);
+    let _ = open_control(inout r);
+    if !serve(inout r) {
+        return false;
+    }
+    // This encoder ignores the limit of one blocked stream.
+    let mut encoder = raw_encoder(RAW_EXCESS_BLOCKED_STREAMS);
+    for i in 0..2 {
+        let mut fields = headers_new();
+        field(inout fields, in ":method", in "GET");
+        if i == 0 {
+            field(inout fields, in "x-0", in "v");
+        } else {
+            field(inout fields, in "x-1", in "v");
+        }
+        let id = open_stream(inout r.raw, false);
+        let headers = headers_frame(inout encoder, id, in fields);
+        if !write(inout r, id, in headers.as_slice()) {
+            return false;
+        }
+    }
+    connection_code(inout r) == QPACK_DECOMPRESSION_FAILED
+}
+
+fn goaway_frame(id: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    add_varint_record(inout bytes, FRAME_GOAWAY, id);
+    bytes
+}
+
+fn a_client_goaway_is_reported_once() -> bool eff [Fail[WarpError]] {
+    let mut r = client();
+    let control = open_control(inout r);
+    let first = goaway_frame(0);
+    if !write(inout r, control, in first.as_slice()) || !serve(inout r) {
+        return false;
+    }
+    let mut events = warp_events(inout r.s.conn);
+    let goaway = next_event(inout events);
+    if goaway.kind != EventKind::PeerGoAway
+        || goaway.id != 0
+        || next_event(inout events).kind != EventKind::NoEvent
+    {
+        return false;
+    }
+    // A later GOAWAY may not name a larger ID.
+    let later = goaway_frame(LATER_GOAWAY);
+    write(inout r, control, in later.as_slice()) && connection_code(inout r) == ID_ERROR
+}
+
+// The client's GET for `path`, delivered to the raw server.
+fn requested(inout r.{c, cd, raw, wire}: RawServer, in path: Str) -> Option[u64] {
+    let none = headers_new();
+    let sent = warp_request(
+        inout r.cd,
+        inout r.c,
+        in "GET".as_bytes(),
+        in "https".as_bytes(),
+        in "prism.test".as_bytes(),
+        in path.as_bytes(),
+        in "".as_bytes(),
+        in none,
+        in "".as_bytes(),
+        false,
+    );
+    match sent {
+        Result::Ok(id) => if drive(inout r) {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn answer(inout r.{c, cd, raw, wire}: RawServer, id: u64, in bytes: Slice[u8]) -> bool {
+    server_write(inout r, id, in bytes) && server_finish(inout r, id) && drive(inout r)
+}
+
+fn response_fields(in status: Str, in length: Str) -> HeaderList {
+    let mut h = headers_new();
+    field(inout h, in ":status", in status);
+    field(inout h, in "content-length", in length);
+    h
+}
+
+fn a_fin_behind_a_blocked_response_waits_for_its_data() -> bool eff [Fail[WarpError]] {
+    let mut r = raw_server(h3_config());
+    let id = match requested(inout r, in "/") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let mut encoder = raw_encoder(RAW_BLOCKED_STREAMS);
+    let mut fields = response_fields(in "200", in "2");
+    field(inout fields, in "x-custom", in "value-1");
+    let mut bytes = headers_frame(inout encoder, id, in fields);
+    if !needs_table(in bytes) {
+        return false;
+    }
+    add_record(inout bytes, FRAME_DATA, in "ok".as_bytes());
+    if !answer(inout r, id, in bytes.as_slice()) {
+        return false;
+    }
+    let mut early = warp_events(inout r.c.conn);
+    if r.c.conn.error != Option::None || next_event(inout early).kind != EventKind::NoEvent {
+        return false;
+    }
+    let stream = open_stream(inout r.raw, true);
+    let instructions = encoder_stream(in encoder);
+    if !server_write(inout r, stream, in instructions.as_slice()) || !drive(inout r) {
+        return false;
+    }
+    let mut events = warp_events(inout r.c.conn);
+    let reply = next_event(inout events);
+    r.c.conn.error == Option::None
+        && reply.kind == EventKind::Response
+        && is_text(in events, reply.body, in "ok")
+}
+
+fn not_modified_keeps_the_representation_length() -> bool eff [Fail[WarpError]] {
+    let mut r = raw_server(h3_config());
+    let id = match requested(inout r, in "/cached") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let mut encoder = static_encoder();
+    let fields = response_fields(in "304", in "100");
+    let headers = headers_frame(inout encoder, id, in fields);
+    if !answer(inout r, id, in headers.as_slice()) {
+        return false;
+    }
+    let mut events = warp_events(inout r.c.conn);
+    let reply = next_event(inout events);
+    if reply.kind != EventKind::Response || reply.status != NOT_MODIFIED || reply.body.len != 0 {
+        return false;
+    }
+    // A 304 that does carry content is malformed.
+    let again = match requested(inout r, in "/cached") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let carrying = response_fields(in "304", in "1");
+    let mut bytes = headers_frame(inout encoder, again, in carrying);
+    add_record(inout bytes, FRAME_DATA, in "x".as_bytes());
+    if !answer(inout r, again, in bytes.as_slice()) {
+        return false;
+    }
+    let mut more = warp_events(inout r.c.conn);
+    let failed = next_event(inout more);
+    failed.kind == EventKind::ResponseFailed
+        && failed.id == again
+        && failed.code == CODE_MESSAGE_ERROR
+}
+
+// Send a GOAWAY naming `id` and poll the client.
+fn cut_off(inout r.{c, cd, control, raw, wire}: RawServer, id: u64) -> bool {
+    let bytes = goaway_frame(id);
+    let control = r.control;
+    server_write(inout r, control, in bytes.as_slice()) && drive(inout r)
+}
+
+fn each_lower_goaway_rejects_newly_excluded_requests() -> bool eff [Fail[WarpError]] {
+    let mut r = raw_server(h3_config());
+    let first = match requested(inout r, in "/1") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    let second = match requested(inout r, in "/2") {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !cut_off(inout r, LAST_REQUEST_ID) {
+        return false;
+    }
+    let mut events = warp_events(inout r.c.conn);
+    let goaway = next_event(inout events);
+    if goaway.kind != EventKind::PeerGoAway
+        || goaway.id != LAST_REQUEST_ID
+        || next_event(inout events).kind != EventKind::NoEvent
+        || !cut_off(inout r, second)
+    {
+        return false;
+    }
+    // The final cutoff excludes the second request only.
+    let mut lower = warp_events(inout r.c.conn);
+    let moved = next_event(inout lower);
+    let failed = next_event(inout lower);
+    if moved.kind != EventKind::PeerGoAway
+        || moved.id != second
+        || failed.kind != EventKind::ResponseFailed
+        || failed.id != second
+        || failed.code != CODE_REQUEST_REJECTED
+        || next_event(inout lower).kind != EventKind::NoEvent
+        || !cut_off(inout r, second)
+    {
+        return false;
+    }
+    // The same cutoff again changes nothing.
+    let mut same = warp_events(inout r.c.conn);
+    next_event(inout same).kind == EventKind::NoEvent
+        && r.c.conn.error == Option::None
+        && first < second
+}
+
+// The first error scenario that does not hold, counted from 1; 0 when all
+// of them do.
+pub fn h3_error_failure() -> u64 {
+    handle Fail[WarpError] in {
+        if !control_stream_errors() {
+            1
+        } else if !qpack_stream_errors() {
+            2
+        } else if !unknown_streams_and_frames_are_ignored() {
+            3
+        } else if !request_stream_connection_errors() {
+            4
+        } else if !malformed_requests_reset_only_their_stream() {
+            5
+        } else if !incomplete_and_oversized_requests_are_refused() {
+            6
+        } else if !concurrency_limit_rejects_excess_requests() {
+            7
+        } else if !a_blocked_request_waits_for_the_encoder_stream() {
+            8
+        } else if !a_fin_behind_a_blocked_request_waits_for_its_data() {
+            9
+        } else if !the_blocked_stream_limit_is_enforced() {
+            10
+        } else if !a_client_goaway_is_reported_once() {
+            11
+        } else if !a_fin_behind_a_blocked_response_waits_for_its_data() {
+            12
+        } else if !not_modified_keeps_the_representation_length() {
+            13
+        } else if !each_lower_goaway_rejects_newly_excluded_requests() {
+            14
+        } else {
+            0
+        }
+    } with {
+        return code => code,
+        raise(_, _) => 1,
+    }
+}

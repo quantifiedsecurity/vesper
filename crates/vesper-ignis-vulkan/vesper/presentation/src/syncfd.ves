@@ -1,0 +1,727 @@
+// Pollable fds for timeline points. A `SyncFd` becomes readable once its
+// timeline reaches its value.
+//
+// A native export submits a wait on the timeline's queue that signals an
+// exportable binary semaphore, and hands out its `SYNC_FD`. A point that is
+// already signalled gives a pipe with a byte in it. A bridged export is a
+// pipe that a thread writes once `vkWaitSemaphores` returns: it serves points
+// whose signal is not submitted yet, and devices without
+// `VK_KHR_external_semaphore_fd`.
+//
+// The device and the timeline semaphores must outlive every `SyncFd`;
+// `exports_open` counts those not yet closed.
+
+use @vesper/ignis-vulkan-device::cmem::{
+    Block,
+    addr,
+    block_new,
+    flush,
+    get32,
+    get64,
+    pull,
+    put32,
+    put64,
+    release,
+};
+use @vesper/ignis-vulkan-device::device::{Device, FLAG_SEMAPHORE_FD, has_flag};
+use @vesper/ignis-vulkan-device::error::{
+    Desc,
+    Kind,
+    VkError,
+    check,
+    internal_status,
+    raise_error,
+    status_ok,
+};
+use @vesper/ignis-vulkan-device::layout::{
+    Header,
+    SemaphoreSubmitInfo,
+    SemaphoreWaitInfo,
+    St,
+    SubmitInfo2,
+    WORD_BYTES,
+};
+use @vesper/ignis-vulkan-device::queue::VK_TIMEOUT;
+use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
+use @vesper/pulse::{WAKE_PIPE_FAILED, WAKE_PIPE_FD_BITS, wake_pipe_open, wake_pipe_write};
+use self::error::{PresentCall, PresentKind, Reason, call_error, present_error};
+use self::layout::{
+    Chained,
+    ExternalSemaphoreProperties,
+    HANDLE_SYNC_FD,
+    SEMAPHORE_EXPORTABLE,
+    SemaphoreGetFd,
+    Stype,
+    VK_TRUE,
+};
+
+// How `sync_fd_export` makes the fd.
+pub copy enum SyncFdMode {
+    // Native where it works (the extension, and a submitted point), else
+    // bridged.
+    Preferred,
+    NativeOnly,
+    BridgedOnly,
+}
+
+// How an exported fd was made.
+pub copy enum SyncFdKind {
+    Native,
+    // The point had signalled, so the fd is a pipe holding a byte.
+    NativeSignaled,
+    Bridged,
+}
+
+// One timeline that can be exported: its semaphore, the queue that signals it
+// and the highest value whose signal has been submitted.
+pub copy struct ExportTimeline {
+    pub semaphore: u64,
+    pub queue: u64,
+    pub submitted: u64,
+}
+
+pub struct Exports {
+    native: bool,
+    open: u64,
+    timelines: ChunkSeq[ExportTimeline],
+}
+
+// Bridge threads check for cancellation this often (20 ms).
+const BRIDGE_SLICE_NS: u64 = 20000000;
+// How long a failed native export waits for its submission before leaving its
+// objects behind, and a close when the caller does not choose (1 s).
+pub const RECLAIM_TIMEOUT_NS: u64 = 1000000000;
+// `poll` with no wait.
+const POLL_NOW: i32 = 0;
+const POLL_IN: u32 = 1;
+
+// A bridge thread's context, in C memory because the thread must not
+// allocate. The words are those the thread reads; the poll entry is a
+// `struct pollfd` over the cancel pipe, and the wait info a
+// `VkSemaphoreWaitInfo` over the semaphore and value.
+enum Bridge: _ {
+    Device = 0,
+    Ready = 8,
+    PollFd = 16,
+    PollEvents = 20,
+    Semaphore = 24,
+    Value = 32,
+    WaitInfo = 40,
+    Bytes = 80,
+}
+
+// Offsets inside the native export block.
+enum NativeBlock: _ {
+    Export = 0,
+    Semaphore = 32,
+    Fence = 56,
+    SemaphoreOut = 80,
+    FenceOut = 88,
+    Wait = 96,
+    Signal = 144,
+    Submit = 192,
+    GetInfo = 256,
+    FdOut = 288,
+    Bytes = 296,
+}
+
+// A pollable fd for one timeline point and what keeps it alive.
+pub linear struct SyncFd {
+    fd: i32,
+    kind: SyncFdKind,
+    // Native: the exported semaphore and the fence of its submission.
+    semaphore: u64,
+    fence: u64,
+    // Bridged: the thread, its context and the pipe that cancels it.
+    thread: u64,
+    context: u64,
+    cancel_read: i32,
+    cancel_write: i32,
+}
+
+// What `sync_fd_close` did.
+pub enum Closed {
+    // Released, or abandoned with the error when the device is lost.
+    Done(VkError),
+    // The native export's submission has not completed: the fd is returned.
+    Pending(SyncFd),
+}
+
+// The parts of an export being made.
+copy struct Made {
+    status: VkError,
+    fd: i32,
+    kind: SyncFdKind,
+    semaphore: u64,
+    fence: u64,
+    thread: u64,
+    context: u64,
+    cancel_read: i32,
+    cancel_write: i32,
+    // A submission that could not be reclaimed still uses the timeline.
+    still_used: bool,
+}
+
+fn made_new() -> Made {
+    Made {
+        status: status_ok(),
+        fd: -1,
+        kind: SyncFdKind::Native,
+        semaphore: 0,
+        fence: 0,
+        thread: 0,
+        context: 0,
+        cancel_read: -1,
+        cancel_write: -1,
+        still_used: false,
+    }
+}
+
+fn made_failed(status: VkError) -> Made {
+    let mut made = made_new();
+    made.status = status;
+    made
+}
+
+// Whether the device can export a signalled semaphore as a `SYNC_FD`.
+fn sync_fd_exportable(in d: Device) -> bool eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(Chained::Bytes + ExternalSemaphoreProperties::Bytes);
+            put32(inout s, 0, Stype::ExternalSemaphoreInfo);
+            put32(inout s, Chained::HandleTypes, HANDLE_SYNC_FD);
+            put32(inout s, Chained::Bytes, Stype::ExternalSemaphoreProperties);
+            flush(in s);
+            IgnisWsi::vkGetPhysicalDeviceExternalSemaphoreProperties(
+                d.physical,
+                addr(in s, 0),
+                addr(in s, Chained::Bytes),
+            );
+            pull(inout s);
+            let features = get32(in s, Chained::Bytes + ExternalSemaphoreProperties::Features);
+            release(in s);
+            (features & SEMAPHORE_EXPORTABLE) != 0
+        } with {
+            return found => found,
+            raise(_, _) => false,
+        }
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
+// An empty export state for the device.
+pub fn exports_new(in d: Device) -> Exports eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    let native = has_flag(in d, FLAG_SEMAPHORE_FD) && sync_fd_exportable(in d);
+    Exports { native, open: 0, timelines: ChunkSeq::new[ExportTimeline]() }
+}
+
+// Adds a timeline; its index is the number added before it.
+pub fn exports_add_timeline(inout e: Exports, semaphore: u64, queue: u64) {
+    e.timelines.push(ExportTimeline { semaphore, queue, submitted: 0 });
+}
+
+// Records that the signal of `value` on timeline `index` has been submitted.
+// False for an index that was not added.
+pub fn exports_submitted(inout e: Exports, index: u64, value: u64) -> bool {
+    match e.timelines.try_get(index) {
+        Option::Some(timeline) => {
+            if value <= timeline.submitted {
+                return true;
+            }
+            e.timelines.try_set(
+                index,
+                ExportTimeline {
+                    semaphore: timeline.semaphore,
+                    queue: timeline.queue,
+                    submitted: value,
+                },
+            )
+        },
+        Option::None => false,
+    }
+}
+
+// Exports not yet closed, plus those left behind by a failure.
+pub fn exports_open(in e: Exports) -> u64 {
+    e.open
+}
+
+pub fn exports_native_available(in e: Exports) -> bool {
+    e.native
+}
+
+fn close_fd(fd: i32) eff [Ffi[IgnisHost]] {
+    if fd >= 0 {
+        let _ = IgnisHost::close(fd);
+    }
+}
+
+// The read and write ends of a new pipe.
+copy struct Pipe {
+    ok: bool,
+    read: i32,
+    write: i32,
+}
+
+fn open_pipe() -> Pipe eff [Ffi[PulseSys]] {
+    let pair = wake_pipe_open();
+    if (pair & WAKE_PIPE_FAILED) != 0 {
+        return Pipe { ok: false, read: -1, write: -1 };
+    }
+    Pipe {
+        ok: true,
+        read: wrapping_i32(wrapping_i64(pair >> WAKE_PIPE_FD_BITS)),
+        write: wrapping_i32(wrapping_i64(pair)),
+    }
+}
+
+// An immediately readable fd standing in for a signalled one, or -1.
+fn ready_pipe() -> i32 eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    let pipe = open_pipe();
+    if !pipe.ok {
+        return -1;
+    }
+    let written = wake_pipe_write(pipe.write);
+    close_fd(pipe.write);
+    if written != 0 {
+        close_fd(pipe.read);
+        return -1;
+    }
+    pipe.read
+}
+
+// Waits up to `timeout_ns` for a native export's submission and releases its
+// objects. `Pending` when it has not finished.
+fn reclaim_native(in d: Device, fence: u64, semaphore: u64, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(WORD_BYTES);
+            put64(inout s, 0, fence);
+            flush(in s);
+            let rc = IgnisWsi::vkWaitForFences(d.device, 1, addr(in s, 0), VK_TRUE, timeout_ns);
+            release(in s);
+            if rc == VK_TIMEOUT {
+                present_error(PresentKind::Pending, Reason::StillPending, 0)
+            } else if rc < 0 {
+                call_error(rc, PresentCall::WaitForFences)
+            } else {
+                IgnisWsi::vkDestroyFence(d.device, fence, 0);
+                IgnisWsi::vkDestroySemaphore(d.device, semaphore, 0);
+                status_ok()
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// The exportable semaphore and the fence of a native export.
+fn create_native_objects(in d: Device, inout s: Block, inout made: Made)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, NativeBlock::Export, Stype::ExportSemaphoreCreateInfo);
+    put32(inout s, NativeBlock::Export + Chained::HandleTypes, HANDLE_SYNC_FD);
+    put32(inout s, NativeBlock::Semaphore, St::SemaphoreCreateInfo);
+    put64(inout s, NativeBlock::Semaphore + Header::PNext, addr(in s, NativeBlock::Export));
+    put32(inout s, NativeBlock::Fence, St::FenceCreateInfo);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateSemaphore(
+            d.device,
+            addr(in s, NativeBlock::Semaphore),
+            0,
+            addr(in s, NativeBlock::SemaphoreOut),
+        ),
+        PresentCall::CreateSemaphore,
+    );
+    pull(inout s);
+    made.semaphore = get64(in s, NativeBlock::SemaphoreOut);
+    check(
+        IgnisWsi::vkCreateFence(
+            d.device,
+            addr(in s, NativeBlock::Fence),
+            0,
+            addr(in s, NativeBlock::FenceOut),
+        ),
+        PresentCall::CreateFence,
+    );
+    pull(inout s);
+    made.fence = get64(in s, NativeBlock::FenceOut);
+}
+
+// Submits a wait for `value` that signals the exported semaphore.
+fn submit_wait(inout s: Block, t: ExportTimeline, value: u64, made: Made)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let wait = NativeBlock::Wait;
+    put32(inout s, wait, St::SemaphoreSubmitInfo);
+    put64(inout s, wait + SemaphoreSubmitInfo::Semaphore, t.semaphore);
+    put64(inout s, wait + SemaphoreSubmitInfo::Value, value);
+    put64(inout s, wait + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+    let signal = NativeBlock::Signal;
+    put32(inout s, signal, St::SemaphoreSubmitInfo);
+    put64(inout s, signal + SemaphoreSubmitInfo::Semaphore, made.semaphore);
+    put64(inout s, signal + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+    let info = NativeBlock::Submit;
+    put32(inout s, info, St::SubmitInfo2);
+    put32(inout s, info + SubmitInfo2::WaitCount, 1);
+    put64(inout s, info + SubmitInfo2::Waits, addr(in s, wait));
+    put32(inout s, info + SubmitInfo2::SignalCount, 1);
+    put64(inout s, info + SubmitInfo2::Signals, addr(in s, signal));
+    flush(in s);
+    check(
+        IgnisWsi::vkQueueSubmit2(t.queue, 1, addr(in s, info), made.fence),
+        PresentCall::QueueSubmit,
+    );
+}
+
+// The `SYNC_FD` of the submitted signal, or -1 when it had already signalled.
+fn get_fd(in d: Device, inout s: Block, semaphore: u64) -> i32
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let get = match IgnisWsi::load_vkGetSemaphoreFdKHR(
+        d.device,
+        in "vkGetSemaphoreFdKHR".as_bytes(),
+    ) {
+        Result::Ok(f) => f,
+        Result::Err(_) => {
+            raise_error(PresentKind::Unsupported, Reason::NativeSyncFd, 0);
+            return -1;
+        },
+    };
+    let info = NativeBlock::GetInfo;
+    put32(inout s, info, Stype::SemaphoreGetFdInfo);
+    put64(inout s, info + SemaphoreGetFd::Semaphore, semaphore);
+    put32(inout s, info + SemaphoreGetFd::HandleType, HANDLE_SYNC_FD);
+    flush(in s);
+    check(
+        IgnisWsi::vkGetSemaphoreFdKHR(
+            get,
+            d.device,
+            addr(in s, info),
+            addr(in s, NativeBlock::FdOut),
+        ),
+        PresentCall::GetSemaphoreFd,
+    );
+    pull(inout s);
+    wrapping_i32(widen_i64(get32(in s, NativeBlock::FdOut)))
+}
+
+fn native_export(in d: Device, t: ExportTimeline, value: u64) -> Made
+    eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    let mut made = made_new();
+    let mut submitted = false;
+    let status = handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(NativeBlock::Bytes);
+            let status = handle Fail[VkError] in {
+                create_native_objects(in d, inout s, inout made);
+                submit_wait(inout s, t, value, made);
+                submitted = true;
+                made.fd = get_fd(in d, inout s, made.semaphore);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            };
+            release(in s);
+            status
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    };
+    if status.kind == Kind::Ok && made.fd < 0 {
+        made.kind = SyncFdKind::NativeSignaled;
+        made.fd = ready_pipe();
+    }
+    if status.kind == Kind::Ok && made.fd >= 0 {
+        return made;
+    }
+    made.status = if status.kind == Kind::Ok {
+        present_error(PresentKind::Io, Reason::Pipe, 0)
+    } else {
+        status
+    };
+    if submitted {
+        let reclaimed = reclaim_native(in d, made.fence, made.semaphore, RECLAIM_TIMEOUT_NS);
+        made.still_used = reclaimed.kind != Kind::Ok;
+    } else {
+        if made.fence != 0 {
+            IgnisWsi::vkDestroyFence(d.device, made.fence, 0);
+        }
+        if made.semaphore != 0 {
+            IgnisWsi::vkDestroySemaphore(d.device, made.semaphore, 0);
+        }
+    }
+    made
+}
+
+// Waits for the timeline point, then writes a byte to the ready pipe, unless
+// cancelled first. Returns 0, the errno of the write, or the failing
+// `VkResult` sign-extended.
+fn await_point(context: u64, device: u64, ready: i32) -> u64
+    eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
+    loop {
+        let rc = IgnisWsi::vkWaitSemaphores(device, context +% Bridge::WaitInfo, BRIDGE_SLICE_NS);
+        if rc == 0 {
+            return widen_u64(wake_pipe_write(ready));
+        }
+        if rc != VK_TIMEOUT {
+            return wrapping_u64(widen_i64(rc));
+        }
+        if IgnisHost::poll(context +% Bridge::PollFd, 1, POLL_NOW) > 0 {
+            return 0;
+        }
+    }
+}
+
+// The bridge thread. It owns the ready pipe's write end and closes it on the
+// way out, so a wait that fails reads as end of file rather than as a point
+// still to come.
+fn bridge(context: u64) -> u64 eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
+    let mut device: u64 = 0;
+    let mut ready: u64 = 0;
+    let _ = IgnisHost::load(inout device, context +% Bridge::Device, WORD_BYTES);
+    let _ = IgnisHost::load(inout ready, context +% Bridge::Ready, WORD_BYTES);
+    let write_end = wrapping_i32(wrapping_i64(ready));
+    let outcome = await_point(context, device, write_end);
+    close_fd(write_end);
+    outcome
+}
+
+fn put_context(inout s: Block, in d: Device, semaphore: u64, value: u64, ready: i32, cancel: i32)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put64(inout s, Bridge::Device, d.device);
+    put64(inout s, Bridge::Ready, wrapping_u64(widen_i64(ready)));
+    put32(inout s, Bridge::PollFd, wrapping_u32(wrapping_u64(widen_i64(cancel))));
+    put32(inout s, Bridge::PollEvents, POLL_IN);
+    put64(inout s, Bridge::Semaphore, semaphore);
+    put64(inout s, Bridge::Value, value);
+    let info = Bridge::WaitInfo;
+    put32(inout s, info, St::SemaphoreWaitInfo);
+    put32(inout s, info + SemaphoreWaitInfo::SemaphoreCount, 1);
+    put64(inout s, info + SemaphoreWaitInfo::Semaphores, addr(in s, Bridge::Semaphore));
+    put64(inout s, info + SemaphoreWaitInfo::Values, addr(in s, Bridge::Value));
+}
+
+// The context block of a bridge thread, or 0.
+fn new_context(in d: Device, semaphore: u64, value: u64, ready: i32, cancel: i32) -> u64
+    eff [Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(Bridge::Bytes);
+            put_context(inout s, in d, semaphore, value, ready, cancel);
+            flush(in s);
+            s.base
+        } with {
+            return base => base,
+            raise(_, _) => 0,
+        }
+    } with {
+        return base => base,
+        raise(_, _) => 0,
+    }
+}
+
+fn free_context(context: u64) eff [Ffi[LibC]] {
+    release(in Block { base: context, image: ChunkSeq::new[u8]() });
+}
+
+fn bridged_export(in d: Device, semaphore: u64, value: u64) -> Made
+    eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    let ready = open_pipe();
+    if !ready.ok {
+        return made_failed(present_error(PresentKind::Io, Reason::Pipe, 0));
+    }
+    let cancel = open_pipe();
+    if !cancel.ok {
+        close_fd(ready.read);
+        close_fd(ready.write);
+        return made_failed(present_error(PresentKind::Io, Reason::Pipe, 0));
+    }
+    let context = new_context(in d, semaphore, value, ready.write, cancel.read);
+    let mut thread: u64 = 0;
+    let rc = if context == 0 {
+        -1
+    } else {
+        IgnisHost::pthread_create(inout thread, 0, bridge, context)
+    };
+    if rc != 0 {
+        if context != 0 {
+            free_context(context);
+        }
+        close_fd(ready.read);
+        close_fd(ready.write);
+        close_fd(cancel.read);
+        close_fd(cancel.write);
+        return made_failed(present_error(PresentKind::Io, Reason::Thread, widen_i64(rc)));
+    }
+    let mut made = made_new();
+    made.fd = ready.read;
+    made.kind = SyncFdKind::Bridged;
+    made.thread = thread;
+    made.context = context;
+    made.cancel_read = cancel.read;
+    made.cancel_write = cancel.write;
+    made
+}
+
+// What a `SyncFdMode` makes of a point, as `(status, native)`.
+fn choose_native(mode: SyncFdMode, available: bool, submitted: bool) -> (VkError, bool) {
+    match mode {
+        SyncFdMode::Preferred => (status_ok(), available && submitted),
+        SyncFdMode::BridgedOnly => (status_ok(), false),
+        SyncFdMode::NativeOnly => {
+            if !submitted {
+                // The signal would be submitted after the export's wait on
+                // the same queue, and could never run.
+                (present_error(PresentKind::Unsupported, Reason::NotSubmitted, 0), false)
+            } else if !available {
+                (present_error(PresentKind::Unsupported, Reason::NativeSyncFd, 0), false)
+            } else {
+                (status_ok(), true)
+            }
+        },
+    }
+}
+
+fn export_made(in d: Device, inout e: Exports, timeline: u64, value: u64, mode: SyncFdMode) -> Made
+    eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    let t = match e.timelines.try_get(timeline) {
+        Option::Some(t) => t,
+        Option::None => {
+            return made_failed(VkError {
+                kind: Kind::Limit,
+                detail: Reason::TimelineIndex,
+                code: wrapping_i64(timeline),
+            });
+        },
+    };
+    if value == 0 {
+        return made_failed(present_error(Kind::InvalidDesc, Reason::TimelineValue, 0));
+    }
+    let (status, native) = choose_native(mode, e.native, t.submitted >= value);
+    if status.kind != Kind::Ok {
+        return made_failed(status);
+    }
+    e.open = e.open +% 1;
+    let made = if native {
+        native_export(in d, t, value)
+    } else {
+        bridged_export(in d, t.semaphore, value)
+    };
+    if made.status.kind != Kind::Ok && !made.still_used {
+        e.open = e.open -% 1;
+    }
+    made
+}
+
+// An fd that becomes readable once timeline `timeline` reaches `value`.
+// `NativeOnly` refuses a point whose signal is not submitted; a point that is
+// never signalled leaves the fd unreadable.
+pub fn sync_fd_export(
+    in d: Device,
+    inout e: Exports,
+    timeline: u64,
+    value: u64,
+    mode: SyncFdMode,
+) -> SyncFd eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost], Fail[VkError]] {
+    let made = export_made(in d, inout e, timeline, value, mode);
+    if made.status.kind != Kind::Ok {
+        raise_error(made.status.kind, made.status.detail, made.status.code);
+    }
+    SyncFd {
+        fd: made.fd,
+        kind: made.kind,
+        semaphore: made.semaphore,
+        fence: made.fence,
+        thread: made.thread,
+        context: made.context,
+        cancel_read: made.cancel_read,
+        cancel_write: made.cancel_write,
+    }
+}
+
+pub fn sync_fd_kind(in f: SyncFd) -> SyncFdKind {
+    f.kind
+}
+
+// The descriptor, borrowed: it stays open until the `SyncFd` is closed.
+pub fn sync_fd_descriptor(in f: SyncFd) -> i32 {
+    f.fd
+}
+
+// A duplicate of the descriptor that the caller owns, or -1. It stays valid
+// after the `SyncFd` is closed.
+pub fn sync_fd_duplicate(in f: SyncFd) -> i32 eff [Ffi[IgnisHost]] {
+    IgnisHost::dup(f.fd)
+}
+
+// Cancels a bridge thread, joins it and reports how it ended.
+fn join_bridge(thread: u64, context: u64, cancel_write: i32) -> VkError
+    eff [Ffi[IgnisHost], Ffi[PulseSys], Ffi[LibC]] {
+    let _ = wake_pipe_write(cancel_write);
+    let mut result: u64 = 0;
+    let rc = IgnisHost::pthread_join(thread, inout result);
+    // The thread no longer reads the context once it has been joined.
+    free_context(context);
+    if rc != 0 {
+        return present_error(PresentKind::Io, Reason::Thread, widen_i64(rc));
+    }
+    let signed = wrapping_i64(result);
+    if signed < 0 {
+        call_error(wrapping_i32(signed), PresentCall::WaitSemaphores)
+    } else if signed > 0 {
+        present_error(PresentKind::Io, Reason::Pipe, signed)
+    } else {
+        status_ok()
+    }
+}
+
+// Releases the export after waiting up to `timeout_ns` for its GPU work
+// (native) or stopping its thread (bridged). Duplicates of the descriptor
+// stay valid. When nothing proves a native submission finished (device
+// lost), its objects and its place in the count are kept, so the timeline is
+// not destroyed under it.
+pub fn sync_fd_close(in d: Device, inout e: Exports, sink f: SyncFd, timeout_ns: u64) -> Closed
+    eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
+    let SyncFd { fd, kind, semaphore, fence, thread, context, cancel_read, cancel_write } = f;
+    let status = match kind {
+        SyncFdKind::Bridged => {
+            let joined = join_bridge(thread, context, cancel_write);
+            close_fd(cancel_read);
+            close_fd(cancel_write);
+            joined
+        },
+        _ => reclaim_native(in d, fence, semaphore, timeout_ns),
+    };
+    if status.kind == PresentKind::Pending {
+        return Closed::Pending(SyncFd {
+            fd,
+            kind,
+            semaphore,
+            fence,
+            thread,
+            context,
+            cancel_read,
+            cancel_write,
+        });
+    }
+    close_fd(fd);
+    let abandoned = status.kind != Kind::Ok && match kind {
+        SyncFdKind::Bridged => false,
+        _ => true,
+    };
+    if !abandoned {
+        e.open = e.open -% 1;
+    }
+    Closed::Done(status)
+}

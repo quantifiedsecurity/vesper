@@ -910,6 +910,7 @@ test_kafka_anvil_oci = task(
 _VULKAN_SOURCE = "crates/vesper-ignis-vulkan/vesper/anvil"
 _VULKAN_CORE = "crates/vesper-ignis-vulkan/vesper/core"
 _VULKAN_DEVICE_PROBE = "crates/vesper-ignis-vulkan/vesper/device-probe"
+_VULKAN_PRESENTATION_PROBE = "crates/vesper-ignis-vulkan/vesper/presentation-probe"
 _VULKAN_SCENE = "crates/vesper-ignis-vulkan/vesper/scene"
 _VULKAN_STREAM = "crates/vesper-ignis-vulkan/vesper/stream"
 _VULKAN_STREAM_PROBE = "crates/vesper-ignis-vulkan/vesper/stream-probe"
@@ -936,25 +937,28 @@ def _lavapipe_icd(ctx):
     _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
     return candidates[0]
 
-def _run_device_probe(ctx, root, compiler, work, driver):
-    # The probe opens its device with the validation layer required and
-    # synchronization validation on. The loader log proves the layer was
-    # inserted, and any validation diagnostic fails the run even when every
-    # probe check passed.
-    probe = work + "/ignis-vulkan-device-probe"
-    _build(ctx, root, compiler, root + "/" + _VULKAN_DEVICE_PROBE, probe)
-    result = command(ctx, probe, [], work, {
+def _run_validated_probe(ctx, root, compiler, work, driver, source, name, launcher = []):
+    # The probe runs with the validation layer and synchronization validation
+    # on. The loader log proves the layer was inserted, and any validation
+    # diagnostic fails the run even when every probe check passed. `launcher`
+    # is a program and its arguments to run the probe under.
+    probe = work + "/" + name
+    _build(ctx, root, compiler, root + "/" + source, probe)
+    argv = launcher + [probe]
+    result = command(ctx, argv[0], argv[1:], work, {
         "VK_DRIVER_FILES": driver,
         "VK_INSTANCE_LAYERS": _VULKAN_VALIDATION_LAYER,
         "VK_LOADER_DEBUG": "layer",
         "VK_LAYER_VALIDATE_SYNC": "1",
     }).stdout("piped").stderr("piped").spawn().wait_with_output()
     ctx.std.io.stdout.write(result.stdout)
-    diagnostics = result.stderr
-    reported = [tag for tag in _VULKAN_VALIDATION_ERRORS if tag in diagnostics or tag in result.stdout]
+    # A launcher can merge the probe's standard error into its standard
+    # output, as xvfb-run does, so both streams are searched.
+    diagnostics = result.stderr + result.stdout
+    reported = [tag for tag in _VULKAN_VALIDATION_ERRORS if tag in diagnostics]
     if not result.status.success or _VULKAN_LAYER_INSERTED not in diagnostics or reported:
         ctx.std.io.stderr.write(diagnostics)
-        ctx.std.process.exit(exit_code(result.status) or 1, "The Ignis Vulkan device probe failed or validation was missing or reported an error")
+        ctx.std.process.exit(exit_code(result.status) or 1, name + " failed, or validation was missing or reported an error")
 
 def _run_stream_probe(ctx, root, compiler, work):
     # Scene and page uploads over real files with every Pulse driver the
@@ -991,7 +995,10 @@ def _run_vulkan_anvil(ctx):
     check(ctx, compiler, ["test", root + "/" + _VULKAN_STREAM, "--no-cache"], root)
     work = scratch_dir(ctx, "vesper-anvil-vulkan-")
     _run_stream_probe(ctx, root, compiler, work)
-    _run_device_probe(ctx, root, compiler, work, driver)
+    _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_DEVICE_PROBE, "ignis-vulkan-device-probe")
+    # Presentation needs an X server.
+    _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_PRESENTATION_PROBE,
+                         "ignis-vulkan-presentation-probe", ["xvfb-run", "-a"])
     stage = _stage_native_consumer(ctx, root, work, _VULKAN_SOURCE + "/consumer",
                                   "transfer", "vulkan", "vulkan-probe")
     ctx.std.fs.write(stage.consumer + "/driver-path", driver)

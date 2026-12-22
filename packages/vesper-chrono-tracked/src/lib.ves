@@ -1,0 +1,745 @@
+// Kernel-tracked arena checkpoints (§31.1 item 2).
+//
+// A `TrackedArena` is checkpointable memory whose writes are recorded by the
+// MMU, not by an API: it lives in a tracked region (`mprotect` faults on Linux
+// and macOS, write watches on Windows), so stores through its raw address,
+// from generated code or foreign code, are seen by the next `checkpoint`. A
+// checkpoint copies only the shards whose pages were written in the epoch and
+// returns them as an `ArenaDelta` in the format of `ShardArena`, so
+// `apply_delta` and flight-recorder snapshot epochs take it unchanged.
+//
+// `checkpoint_shared` keeps immutable page snapshots and reuses the untouched
+// shards across epochs. Shards are whole pages (a power of two, up to 1 MiB).
+// Quiesce writers before taking a checkpoint or replaying a delta.
+//
+// The `*_pages` functions take the dirty page indices from the caller, for a
+// tracker other than the region's own (@vesper/chrono-tracked-async).
+use @vesper/chrono::{
+    chrono_tracked_arena_delta_check,
+    chrono_tracked_arena_dirty,
+    chrono_tracked_arena_geometry,
+    DELTA_EPOCH_MISMATCH,
+    DELTA_NO_KEYFRAME,
+    DELTA_OK,
+    DELTA_SHAPE_MISMATCH,
+};
+use @vesper/chrono-region::{
+    REGION_CAPACITY,
+    REGION_LIMIT,
+    region_arm,
+    region_base,
+    region_faults,
+    region_free,
+    region_len,
+    region_mechanism,
+    region_new,
+    region_page_size,
+    region_read,
+    region_take_dirty,
+    region_write,
+    snapshot_free,
+    snapshot_new,
+    snapshot_read,
+    snapshot_same,
+    snapshot_share,
+};
+use @vesper/chrono::arena::{ArenaDelta, MAX_SHARD_LEN, MIN_SHARD_LEN, encode_delta};
+use @vesper/chrono::ring::{FlightRecorder, capture_snapshot};
+
+const OK: u64 = 0;
+
+// How writes are tracked, as `mechanism` reports it.
+pub const MECHANISM_ASYNC_WP: u64 = 1;
+pub const MECHANISM_MPROTECT: u64 = 2;
+pub const MECHANISM_WRITE_WATCH: u64 = 3;
+
+pub enum TrackedError {
+    TrackedBadGeometry {
+        len: u64,
+        shard_len: u64,
+    },
+    TrackedOutOfBounds {
+        offset: u64,
+        len: u64,
+        arena: u64,
+    },
+    TrackedNoKeyframe,
+    TrackedShapeMismatch,
+    TrackedEpochMismatch {
+        expected: u64,
+        found: u64,
+    },
+    TrackedBadShard(u32),
+    // The operating system refused to map, arm or copy: its error number.
+    TrackedOs(u64),
+    // No further region can be tracked while `limit` regions are live
+    // (Linux and macOS).
+    TrackedRegionLimit {
+        limit: u64,
+    },
+}
+
+// `capture` ends the epoch before it records. A refused image comes back so
+// that it can still be recorded; later deltas build on it.
+pub enum CaptureError {
+    CaptureFailed(TrackedError),
+    CaptureNotRecorded {
+        image: ArenaDelta,
+        code: u32,
+    },
+}
+
+pub struct Captured {
+    pub epoch_id: u32,
+    pub image: ArenaDelta,
+}
+
+pub linear struct TrackedArena {
+    region: u64,
+    pub len: u64,
+    pub shard_len: u64,
+    pub shard_count: u64,
+    // Checkpoints taken so far.
+    pub epoch: u64,
+    has_retained: bool,
+    // Snapshot handles of every shard as of the last shared checkpoint.
+    retained: ChunkSeq[u64],
+    // Shards a failed shared snapshot still owes, ascending.
+    pending: ChunkSeq[u32],
+}
+
+// An immutable point-in-time view. Each shared checkpoint replaces only the
+// shards the tracker reported dirty.
+pub linear struct TrackedCheckpoint {
+    pub epoch: u64,
+    pub len: u64,
+    pub shard_len: u64,
+    shards: ChunkSeq[u64],
+    pub dirty: ChunkSeq[u32],
+}
+
+fn checked(status: u64) -> Result[Unit, TrackedError] {
+    if status == REGION_LIMIT {
+        return Result::Err(TrackedError::TrackedRegionLimit { limit: REGION_CAPACITY });
+    }
+    if status != OK {
+        return Result::Err(TrackedError::TrackedOs(status));
+    }
+    Result::Ok(())
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](len);
+    bytes.resize(len, 0);
+    bytes
+}
+
+// A mapped region for `len` bytes in shards of `shard_len` (a power of two
+// from the page size to 1 MiB), zeroed and not yet armed, at epoch 0.
+pub fn new_unarmed(len: u64, shard_len: u64) -> Result[TrackedArena, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let page = region_page_size();
+    let count = chrono_tracked_arena_geometry(len, shard_len, page, MIN_SHARD_LEN, MAX_SHARD_LEN);
+    if count == 0 {
+        return Result::Err(TrackedError::TrackedBadGeometry { len, shard_len });
+    }
+    let mut region: u64 = 0;
+    checked(region_new(count *% shard_len, inout region))?;
+    Result::Ok(TrackedArena {
+        region,
+        len,
+        shard_len,
+        shard_count: count,
+        epoch: 0,
+        has_retained: false,
+        retained: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u32](),
+    })
+}
+
+// `new_unarmed`, armed at epoch 0.
+pub fn new_tracked(len: u64, shard_len: u64) -> Result[TrackedArena, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let arena = new_unarmed(len, shard_len)?;
+    let status = region_arm(arena.region);
+    if status != OK {
+        tracked_close(sink arena);
+        return Result::Err(TrackedError::TrackedOs(status));
+    }
+    Result::Ok(arena)
+}
+
+fn release_shards(in shards: Slice[u64]) eff [Ffi[TrackedSys]] {
+    for i in 0..shards.len() {
+        match shards.try_get(i) {
+            Option::Some(handle) => {
+                let _ = snapshot_free(handle);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn forget_retained(inout arena.{has_retained, retained}: TrackedArena) eff [Ffi[TrackedSys]] {
+    release_shards(in arena.retained.as_slice());
+    arena.retained = ChunkSeq::new[u64]();
+    arena.has_retained = false;
+}
+
+pub fn tracked_close(sink arena: TrackedArena) eff [Ffi[TrackedSys]] {
+    let TrackedArena {
+        region,
+        len: _,
+        shard_len: _,
+        shard_count: _,
+        epoch: _,
+        has_retained: _,
+        retained,
+        pending: _,
+    } = arena;
+    release_shards(in retained.as_slice());
+    let _ = region_free(region);
+}
+
+// The mapped address range `[base, base + len)`. In-bounds stores through it
+// are tracked; the mapping spans `shard_count * shard_len` bytes.
+pub fn tracked_base(in arena: TrackedArena) -> u64 eff [Ffi[TrackedSys]] {
+    region_base(arena.region)
+}
+
+pub fn tracked_mapped_len(in arena: TrackedArena) -> u64 eff [Ffi[TrackedSys]] {
+    region_len(arena.region)
+}
+
+pub fn tracked_mechanism(in arena: TrackedArena) -> u64 {
+    region_mechanism(arena.region)
+}
+
+// Write faults since the arena was made, one for each page of each epoch
+// written while armed (Linux and macOS; 0 on Windows).
+pub fn tracked_serviced_faults(in arena: TrackedArena) -> u64 eff [Ffi[TrackedSys]] {
+    region_faults(arena.region)
+}
+
+fn check_range(in arena: TrackedArena, offset: u64, len: u64) -> Result[Unit, TrackedError] {
+    if offset > arena.len || len > arena.len -% offset {
+        return Result::Err(TrackedError::TrackedOutOfBounds { offset, len, arena: arena.len });
+    }
+    Result::Ok(())
+}
+
+fn read_region(region: u64, offset: u64, len: u64) -> Result[ChunkSeq[u8], TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let mut bytes = zeros(len);
+    checked(region_read(region, offset, inout bytes.as_slice_mut()))?;
+    Result::Ok(bytes)
+}
+
+pub fn tracked_read(
+    in arena: TrackedArena,
+    offset: u64,
+    len: u64,
+) -> Result[ChunkSeq[u8], TrackedError] eff [Ffi[TrackedSys]] {
+    check_range(in arena, offset, len)?;
+    read_region(arena.region, offset, len)
+}
+
+// A safe write, tracked by the same pages as a raw store.
+pub fn tracked_write(
+    in arena: TrackedArena,
+    offset: u64,
+    in bytes: Slice[u8],
+) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
+    check_range(in arena, offset, bytes.len())?;
+    checked(region_write(arena.region, offset, in bytes))
+}
+
+// How many pages `len` bytes span. Both `len` and the page size are multiples
+// of a power-of-two page.
+fn pages_in(len: u64, page: u64) -> u64 {
+    wrapping_shr_u64(len, trailing_zeros_u64(page))
+}
+
+// The region's dirty pages, ascending; starts the next epoch of the tracker.
+pub fn take_region_pages(in arena: TrackedArena) -> Result[ChunkSeq[u64], TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let mut pages = ChunkSeq::new[u64]();
+    checked(region_take_dirty(arena.region, inout pages))?;
+    Result::Ok(pages)
+}
+
+// The shards holding `pages`, merged with those still owed.
+fn dirty_ids(in arena: TrackedArena, in pages: Slice[u64]) -> ChunkSeq[u32] eff [Ffi[TrackedSys]] {
+    let per_shard = pages_in(arena.shard_len, region_page_size());
+    chrono_tracked_arena_dirty(arena.shard_count, per_shard, in arena.pending.as_slice(), in pages)
+}
+
+// The delta of the shards `ids`, with their bytes now.
+fn image_of(
+    in arena: TrackedArena,
+    keyframe: bool,
+    sink ids: ChunkSeq[u32],
+) -> Result[ArenaDelta, TrackedError] eff [Ffi[TrackedSys]] {
+    let mut bytes = ChunkSeq::with_capacity[u8](ids.len() *% arena.shard_len);
+    for i in 0..ids.len() {
+        let offset = widen_u64(id_at(in ids.as_slice(), i)) *% arena.shard_len;
+        let part = read_region(arena.region, offset, arena.shard_len)?;
+        bytes.extend(in part.as_slice());
+    }
+    Result::Ok(ArenaDelta {
+        keyframe,
+        epoch: arena.epoch,
+        len: arena.len,
+        shard_len: wrapping_u32(arena.shard_len),
+        shard_ids: ids,
+        shard_bytes: bytes,
+    })
+}
+
+fn id_at(in ids: Slice[u32], index: u64) -> u32 {
+    ids.try_get(index).unwrap_or(0)
+}
+
+fn all_ids(count: u64) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::with_capacity[u32](count);
+    for i in 0..count {
+        ids.push(wrapping_u32(i));
+    }
+    ids
+}
+
+// End the epoch whose dirty pages are `pages`.
+pub fn tracked_checkpoint_pages(
+    inout arena: TrackedArena,
+    in pages: Slice[u64],
+) -> Result[ArenaDelta, TrackedError] eff [Ffi[TrackedSys]] {
+    let dirty = dirty_ids(in arena, in pages);
+    arena.pending = ChunkSeq::new[u32]();
+    forget_retained(inout arena);
+    arena.epoch = arena.epoch +% 1;
+    image_of(in arena, false, sink dirty)
+}
+
+pub fn tracked_keyframe_pages(
+    inout arena: TrackedArena,
+    in pages: Slice[u64],
+) -> Result[ArenaDelta, TrackedError] eff [Ffi[TrackedSys]] {
+    let _ = tracked_checkpoint_pages(inout arena, in pages)?;
+    image_of(in arena, true, sink all_ids(arena.shard_count))
+}
+
+// End the epoch: the delta of every shard written (by any means) since the
+// previous checkpoint, with its bytes now, ascending by shard.
+pub fn tracked_checkpoint(inout arena: TrackedArena) -> Result[ArenaDelta, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let pages = take_region_pages(in arena)?;
+    tracked_checkpoint_pages(inout arena, in pages.as_slice())
+}
+
+// End the epoch with a self-contained image of every shard.
+pub fn tracked_keyframe(inout arena: TrackedArena) -> Result[ArenaDelta, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let pages = take_region_pages(in arena)?;
+    tracked_keyframe_pages(inout arena, in pages.as_slice())
+}
+
+// A handle per shard: the retained one shared, or a fresh capture of a shard
+// written since. On failure the handles made so far are released.
+fn capture_shards(in arena: TrackedArena) -> Result[ChunkSeq[u64], TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let mut shards = ChunkSeq::with_capacity[u64](arena.shard_count);
+    // `pending` is ascending, as the shards are walked.
+    let mut next_owed: u64 = 0;
+    for i in 0..arena.shard_count {
+        let mut handle: u64 = 0;
+        let owed = match arena.pending.try_get(next_owed) {
+            Option::Some(shard) => widen_u64(shard) == i,
+            Option::None => false,
+        };
+        if owed {
+            next_owed = next_owed +% 1;
+        }
+        let previous = if arena.has_retained && !owed {
+            arena.retained.try_get(i)
+        } else {
+            Option::None
+        };
+        let status = match previous {
+            Option::Some(held) => snapshot_share(held, inout handle),
+            Option::None =>
+                snapshot_new(arena.region, i *% arena.shard_len, arena.shard_len, inout handle),
+        };
+        if status != OK {
+            release_shards(in shards.as_slice());
+            return Result::Err(TrackedError::TrackedOs(status));
+        }
+        shards.push(handle);
+    }
+    Result::Ok(shards)
+}
+
+fn share_all(in shards: Slice[u64]) -> Result[ChunkSeq[u64], TrackedError] eff [Ffi[TrackedSys]] {
+    let mut copies = ChunkSeq::with_capacity[u64](shards.len());
+    for i in 0..shards.len() {
+        match shards.try_get(i) {
+            Option::Some(held) => {
+                let mut handle: u64 = 0;
+                let status = snapshot_share(held, inout handle);
+                if status != OK {
+                    release_shards(in copies.as_slice());
+                    return Result::Err(TrackedError::TrackedOs(status));
+                }
+                copies.push(handle);
+            },
+            Option::None => break,
+        }
+    }
+    Result::Ok(copies)
+}
+
+// End an epoch without serializing a full image. A failed snapshot leaves the
+// dirty set owed to the next attempt.
+pub fn tracked_checkpoint_shared_pages(
+    inout arena: TrackedArena,
+    in pages: Slice[u64],
+) -> Result[TrackedCheckpoint, TrackedError] eff [Ffi[TrackedSys]] {
+    let owed = dirty_ids(in arena, in pages);
+    arena.pending = owed;
+    let shards = capture_shards(in arena)?;
+    let kept = match share_all(in shards.as_slice()) {
+        Result::Ok(copies) => copies,
+        Result::Err(error) => {
+            release_shards(in shards.as_slice());
+            return Result::Err(error);
+        },
+    };
+    forget_retained(inout arena);
+    arena.retained = kept;
+    arena.has_retained = true;
+    arena.epoch = arena.epoch +% 1;
+    let dirty = replace(inout arena.pending, ChunkSeq::new[u32]());
+    Result::Ok(TrackedCheckpoint {
+        epoch: arena.epoch,
+        len: arena.len,
+        shard_len: arena.shard_len,
+        shards,
+        dirty,
+    })
+}
+
+pub fn tracked_checkpoint_shared(
+    inout arena: TrackedArena
+) -> Result[TrackedCheckpoint, TrackedError] eff [Ffi[TrackedSys]] {
+    let pages = take_region_pages(in arena)?;
+    tracked_checkpoint_shared_pages(inout arena, in pages.as_slice())
+}
+
+pub fn tracked_release(sink view: TrackedCheckpoint) eff [Ffi[TrackedSys]] {
+    let TrackedCheckpoint { epoch: _, len: _, shard_len: _, shards, dirty: _ } = view;
+    release_shards(in shards.as_slice());
+}
+
+pub fn tracked_shard_count_of(in view: TrackedCheckpoint) -> u64 {
+    view.shards.len()
+}
+
+fn snapshot_bytes(handle: u64, len: u64) -> Result[ChunkSeq[u8], TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let mut bytes = zeros(len);
+    checked(snapshot_read(handle, 0, inout bytes.as_slice_mut()))?;
+    Result::Ok(bytes)
+}
+
+// The bytes of shard `index`, or `None` past the last shard.
+pub fn tracked_shard(
+    in view: TrackedCheckpoint,
+    index: u64,
+) -> Result[Option[ChunkSeq[u8]], TrackedError] eff [Ffi[TrackedSys]] {
+    if index >= view.shards.len() {
+        return Result::Ok(Option::None);
+    }
+    let bytes = snapshot_bytes(view.shards.try_get(index).unwrap_or(0), view.shard_len)?;
+    Result::Ok(Option::Some(bytes))
+}
+
+// How many shards the two checkpoints hold in common.
+pub fn tracked_shared_with(in view: TrackedCheckpoint, in previous: TrackedCheckpoint) -> u64 {
+    let mut shared: u64 = 0;
+    for i in 0..view.shards.len() {
+        match (view.shards.try_get(i), previous.shards.try_get(i)) {
+            (Option::Some(a), Option::Some(b)) => {
+                shared = shared +% snapshot_same(a, b);
+            },
+            _ => break,
+        }
+    }
+    shared
+}
+
+fn view_image(
+    in view: TrackedCheckpoint,
+    keyframe: bool,
+    sink ids: ChunkSeq[u32],
+) -> Result[ArenaDelta, TrackedError] eff [Ffi[TrackedSys]] {
+    let mut bytes = ChunkSeq::with_capacity[u8](ids.len() *% view.shard_len);
+    for i in 0..ids.len() {
+        let id = id_at(in ids.as_slice(), i);
+        if widen_u64(id) >= view.shards.len() {
+            return Result::Err(TrackedError::TrackedBadShard(id));
+        }
+        let part = snapshot_bytes(view.shards.try_get(widen_u64(id)).unwrap_or(0), view.shard_len)?;
+        bytes.extend(in part.as_slice());
+    }
+    Result::Ok(ArenaDelta {
+        keyframe,
+        epoch: view.epoch,
+        len: view.len,
+        shard_len: wrapping_u32(view.shard_len),
+        shard_ids: ids,
+        shard_bytes: bytes,
+    })
+}
+
+pub fn tracked_view_delta(in view: TrackedCheckpoint) -> Result[ArenaDelta, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    let mut ids = ChunkSeq::with_capacity[u32](view.dirty.len());
+    ids.extend(in view.dirty.as_slice());
+    view_image(in view, false, sink ids)
+}
+
+pub fn tracked_view_keyframe(in view: TrackedCheckpoint) -> Result[ArenaDelta, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    view_image(in view, true, sink all_ids(view.shards.len()))
+}
+
+// Where shard `k` of a delta's flat bytes ends.
+fn part_end(in delta: ArenaDelta, k: u64) -> u64 {
+    let total = delta.shard_bytes.len();
+    let end = (k +% 1) *% widen_u64(delta.shard_len);
+    if end < total && k +% 1 < delta.shard_ids.len() {
+        end
+    } else {
+        total
+    }
+}
+
+// The shard ids of `delta` with the bytes each one carries, as pairs.
+fn shard_pairs(in delta: ArenaDelta) -> ChunkSeq[u64] {
+    let mut pairs = ChunkSeq::with_capacity[u64](delta.shard_ids.len() *% 2);
+    let mut start: u64 = 0;
+    for k in 0..delta.shard_ids.len() {
+        match delta.shard_ids.try_get(k) {
+            Option::Some(id) => {
+                let end = part_end(in delta, k);
+                pairs.push(widen_u64(id));
+                pairs.push(if end >= start { end -% start } else { 0 });
+                start = end;
+            },
+            Option::None => break,
+        }
+    }
+    pairs
+}
+
+fn check_delta(
+    in arena: TrackedArena,
+    in delta: ArenaDelta,
+    require_keyframe: bool,
+) -> Result[Unit, TrackedError] {
+    let pairs = shard_pairs(in delta);
+    let result = chrono_tracked_arena_delta_check(
+        arena.len,
+        arena.shard_len,
+        arena.shard_count,
+        arena.epoch,
+        delta.len,
+        widen_u64(delta.shard_len),
+        delta.epoch,
+        delta.keyframe,
+        require_keyframe,
+        in pairs.as_slice(),
+    );
+    if result.status == DELTA_OK {
+        return Result::Ok(());
+    }
+    if result.status == DELTA_NO_KEYFRAME {
+        return Result::Err(TrackedError::TrackedNoKeyframe);
+    }
+    if result.status == DELTA_SHAPE_MISMATCH {
+        return Result::Err(TrackedError::TrackedShapeMismatch);
+    }
+    if result.status == DELTA_EPOCH_MISMATCH {
+        return Result::Err(TrackedError::TrackedEpochMismatch {
+            expected: result.expected_epoch,
+            found: delta.epoch,
+        });
+    }
+    Result::Err(TrackedError::TrackedBadShard(result.bad_shard))
+}
+
+// Write a checked delta's shards. With `changed_only`, a shard that already
+// holds the bytes is left alone.
+fn write_shards(
+    in arena: TrackedArena,
+    in delta: ArenaDelta,
+    changed_only: bool,
+) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
+    let size = arena.shard_len;
+    for k in 0..delta.shard_ids.len() {
+        match delta.shard_ids.try_get(k) {
+            Option::Some(id) => {
+                let offset = widen_u64(id) *% size;
+                let at = k *% size;
+                let part = delta.shard_bytes.as_slice()[at..at +% size];
+                let mut same = false;
+                if changed_only {
+                    let held = read_region(arena.region, offset, size)?;
+                    same = held.as_slice().eq(in part);
+                }
+                if !same {
+                    checked(region_write(arena.region, offset, in part))?;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    Result::Ok(())
+}
+
+// The first half of `apply`: check the delta and write its shards.
+pub fn tracked_apply_writes(
+    in arena: TrackedArena,
+    in delta: ArenaDelta,
+) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
+    check_delta(in arena, in delta, false)?;
+    write_shards(in arena, in delta, false)
+}
+
+// The first half of `restore`.
+pub fn tracked_restore_writes(
+    in arena: TrackedArena,
+    in image: ArenaDelta,
+) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
+    check_delta(in arena, in image, true)?;
+    write_shards(in arena, in image, true)
+}
+
+// The second half of both, once the tracker has discarded the replay's writes:
+// the arena is at `epoch` with nothing owed.
+pub fn tracked_replayed(
+    inout arena.{epoch, has_retained, pending, retained}: TrackedArena,
+    epoch: u64,
+) eff [Ffi[TrackedSys]] {
+    forget_retained(inout arena);
+    arena.pending = ChunkSeq::new[u32]();
+    arena.epoch = epoch;
+}
+
+// Replay a delta (or keyframe) onto this arena: a delta must follow the
+// arena's epoch, a keyframe applies at any epoch. Writes made in the current
+// epoch are kept unless the delta overwrites their shard, and are lost from
+// tracking, so a replica should not mix local writes with replay.
+pub fn tracked_apply(inout arena: TrackedArena, in delta: ArenaDelta) -> Result[Unit, TrackedError]
+    eff [Ffi[TrackedSys]] {
+    tracked_apply_writes(in arena, in delta)?;
+    let _ = take_region_pages(in arena)?;
+    tracked_replayed(inout arena, delta.epoch);
+    Result::Ok(())
+}
+
+// Return to the state of `image`, a keyframe, discarding every write since.
+// Only shards that differ from it are rewritten. The next delta follows the
+// image's epoch and carries only writes made after the restore.
+pub fn tracked_restore(
+    inout arena: TrackedArena,
+    in image: ArenaDelta,
+) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
+    tracked_restore_writes(in arena, in image)?;
+    let _ = take_region_pages(in arena)?;
+    tracked_replayed(inout arena, image.epoch);
+    Result::Ok(())
+}
+
+// Whether the next captured epoch of a `keyframe_every` series is a keyframe:
+// epochs 1, 1 + k, and so on. A series of 0 has none.
+pub fn tracked_wants_keyframe(
+    in arena: TrackedArena,
+    keyframe_every: u64,
+) -> Result[bool, TrackedError] {
+    if keyframe_every == 0 {
+        return Result::Err(TrackedError::TrackedNoKeyframe);
+    }
+    Result::Ok(arena.epoch % keyframe_every == 0)
+}
+
+// Store `image` in `recorder` as a snapshot epoch.
+pub fn tracked_record_image(
+    inout recorder.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        config.snapshot_image_bytes,
+        evicted_records,
+        head,
+        last_time_ns,
+        next_epoch,
+        next_seq,
+        next_snapshot_slot,
+        slot_head,
+        slot_len,
+        slots,
+        snapshot_buf,
+        snapshots,
+        tail
+    }: FlightRecorder,
+    time_ns: u64,
+    sink image: ArenaDelta,
+) -> Result[Captured, CaptureError] {
+    let encoded = encode_delta(in image);
+    match capture_snapshot(inout recorder, time_ns, in encoded.as_slice()) {
+        Result::Ok(epoch_id) => Result::Ok(Captured { epoch_id, image }),
+        Result::Err(code) => Result::Err(CaptureError::CaptureNotRecorded { image, code }),
+    }
+}
+
+// Checkpoint and record one epoch: a keyframe every `keyframe_every` epochs,
+// deltas between.
+pub fn tracked_capture(
+    inout arena: TrackedArena,
+    inout recorder.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        config.snapshot_image_bytes,
+        evicted_records,
+        head,
+        last_time_ns,
+        next_epoch,
+        next_seq,
+        next_snapshot_slot,
+        slot_head,
+        slot_len,
+        slots,
+        snapshot_buf,
+        snapshots,
+        tail
+    }: FlightRecorder,
+    time_ns: u64,
+    keyframe_every: u64,
+) -> Result[Captured, CaptureError] eff [Ffi[TrackedSys]] {
+    let full = match tracked_wants_keyframe(in arena, keyframe_every) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CaptureError::CaptureFailed(error)),
+    };
+    let made = if full {
+        tracked_keyframe(inout arena)
+    } else {
+        tracked_checkpoint(inout arena)
+    };
+    match made {
+        Result::Ok(image) => tracked_record_image(inout recorder, time_ns, sink image),
+        Result::Err(error) => Result::Err(CaptureError::CaptureFailed(error)),
+    }
+}

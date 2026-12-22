@@ -1,0 +1,576 @@
+// The live checks of the tracked arena. Each exits the program with its
+// number when it fails.
+use @vesper/chrono-tracked::{
+    TrackedArena,
+    TrackedCheckpoint,
+    TrackedError,
+    CaptureError,
+    Captured,
+    MECHANISM_MPROTECT,
+    new_tracked,
+    tracked_close,
+    tracked_base,
+    tracked_mechanism,
+    tracked_serviced_faults,
+    tracked_read,
+    tracked_write,
+    tracked_checkpoint,
+    tracked_keyframe,
+    tracked_checkpoint_shared,
+    tracked_release,
+    tracked_shard,
+    tracked_shared_with,
+    tracked_view_delta,
+    tracked_view_keyframe,
+    tracked_apply,
+    tracked_restore,
+    tracked_capture,
+};
+use @vesper/chrono::arena::{
+    ArenaDelta,
+    ShardArena,
+    apply_delta,
+    checkpoint_arena,
+    decode_delta,
+    encode_delta,
+    new_arena,
+    read_arena,
+};
+use @vesper/chrono::ring::{
+    FlightRecorder,
+    RecorderConfig,
+    capture_snapshot,
+    new_recorder,
+    small_config,
+};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "tracked arena checks passed\n";
+const MAX_SHARDS_DECODED: u64 = 64;
+// The smallest page of any host; shards are whole pages.
+const PAGE: u64 = 4096;
+// Larger hosts have 16 KiB pages; a shard of that size is a whole number of
+// pages everywhere.
+const SHARD: u64 = 16384;
+const SLOTS: u64 = 8;
+const INDEX_BYTES: u64 = 4;
+const HEADER_ALLOWANCE: u64 = 128;
+const KEYFRAME_INTERVAL: u64 = 3;
+
+fn poke(in arena: TrackedArena, offset: u64, byte: u8) eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let _ = RawSys::memset(tracked_base(in arena) +% offset, widen_i32(byte), 1);
+}
+
+fn contents(in arena: TrackedArena) -> ChunkSeq[u8] eff [Ffi[TrackedSys]] {
+    match tracked_read(in arena, 0, arena.len) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn same_as_replica(in arena: TrackedArena, in replica: ShardArena) -> bool eff [Ffi[TrackedSys]] {
+    let held = contents(in arena);
+    match read_arena(in replica, 0, replica.len) {
+        Result::Ok(bytes) => held.len() == arena.len && held.as_slice().eq(in bytes.as_slice()),
+        Result::Err(_) => false,
+    }
+}
+
+fn follow(
+    in delta: ArenaDelta,
+    inout replica.{
+        data,
+        dirty,
+        dirty_list,
+        epoch,
+        len,
+        shard_count,
+        shard_len,
+        shared,
+        stats.checkpoints,
+        stats.shard_copies,
+        stats.shards_dirtied
+    }: ShardArena,
+) -> bool {
+    if apply_delta(in delta, inout replica) != 0 {
+        return false;
+    }
+    let _ = checkpoint_arena(inout replica);
+    true
+}
+
+fn ids_are(in delta: ArenaDelta, in expected: Slice[u32]) -> bool {
+    if delta.shard_ids.len() != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len() {
+        if delta.shard_ids.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn byte_of(in bytes: Slice[u8], at: u64) -> u8 {
+    bytes.try_get(at).unwrap_or(0)
+}
+
+fn ids(first: u32, second: u32) -> ChunkSeq[u32] {
+    let mut list = ChunkSeq::new[u32]();
+    list.push(first);
+    list.push(second);
+    list
+}
+
+fn raw_writes_reach_the_delta() -> bool eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let mut arena = match new_tracked(6 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = raw_write_rounds(inout arena);
+    tracked_close(sink arena);
+    passed
+}
+
+fn raw_write_rounds(inout arena: TrackedArena) -> bool eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let mut replica = match new_arena(6 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    poke(in arena, 2 *% SHARD +% 5, 0x42);
+    poke(in arena, 4 *% SHARD, 0xef);
+    let first = match tracked_checkpoint(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let expected = ids(2, 4);
+    if first.epoch != 1
+        || !ids_are(in first, in expected.as_slice())
+        || byte_of(in first.shard_bytes.as_slice(), 5) != 0x42
+    {
+        return false;
+    }
+    let wire = encode_delta(in first);
+    let decoded = match decode_delta(in wire.as_slice(), MAX_SHARDS_DECODED) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !follow(in decoded, inout replica) || !same_as_replica(in arena, in replica) {
+        return false;
+    }
+    // An epoch with no writes is an empty delta; reads are not writes.
+    let _ = contents(in arena);
+    let quiet = match tracked_checkpoint(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !quiet.shard_ids.is_empty() || !follow(in quiet, inout replica) {
+        return false;
+    }
+    // Safe and raw writes, one spanning two shards.
+    let mut sevens = ChunkSeq::new[u8]();
+    sevens.resize(4, 7);
+    match tracked_write(in arena, SHARD -% 2, in sevens.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    poke(in arena, 6 *% SHARD -% 1, 9);
+    let third = match tracked_checkpoint(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut three = ids(0, 1);
+    three.push(5);
+    if !ids_are(in third, in three.as_slice())
+        || !follow(in third, inout replica)
+        || !same_as_replica(in arena, in replica)
+    {
+        return false;
+    }
+    tracked_mechanism(in arena) != MECHANISM_MPROTECT || tracked_serviced_faults(in arena) >= 5
+}
+
+fn recorder_of(image_bytes: u64) -> Result[FlightRecorder, u32] {
+    let mut config = small_config();
+    config.snapshot_slots = SLOTS;
+    config.snapshot_image_bytes = image_bytes;
+    new_recorder(config)
+}
+
+// Six captured epochs rebuild into the arena's bytes, and the epoch-4
+// keyframe restores it.
+fn epochs_rebuild_and_restore() -> bool eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let mut arena = match new_tracked(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut copy = match new_tracked(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            tracked_close(sink arena);
+            return false;
+        },
+    };
+    let passed = epoch_rounds(inout arena, inout copy);
+    tracked_close(sink arena);
+    tracked_close(sink copy);
+    passed
+}
+
+fn epoch_rounds(inout arena: TrackedArena, inout copy: TrackedArena) -> bool
+    eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let size = 4 *% (SHARD +% INDEX_BYTES) +% HEADER_ALLOWANCE;
+    let mut recorder = match recorder_of(size) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut rebuilt = match new_arena(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut fourth = ChunkSeq::new[u8]();
+    for round in 0..6 {
+        let round_byte = wrapping_u8(round);
+        poke(in arena, (round % 4) *% SHARD +% round, round_byte +% 1);
+        let made = match tracked_capture(inout arena, inout recorder, round, KEYFRAME_INTERVAL) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        if made.image.keyframe != (round % KEYFRAME_INTERVAL == 0) {
+            return false;
+        }
+        if round == 3 {
+            fourth = encode_delta(in made.image);
+        }
+        if !follow(in made.image, inout rebuilt) {
+            return false;
+        }
+    }
+    if !same_as_replica(in arena, in rebuilt) || rebuilt.epoch != arena.epoch {
+        return false;
+    }
+    let key = match decode_delta(in fourth.as_slice(), MAX_SHARDS_DECODED) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !key.keyframe || key.epoch != 4 {
+        return false;
+    }
+    poke(in arena, 3 *% SHARD +% 1, 0xff);
+    match tracked_restore(inout arena, in key) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut replica = match new_arena(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if arena.epoch != 4
+        || !follow(in key, inout replica)
+        || !same_as_replica(in arena, in replica)
+    {
+        return false;
+    }
+    let mut five = ChunkSeq::new[u8]();
+    five.push(5);
+    match tracked_write(in arena, 2 *% SHARD, in five.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let next = match tracked_checkpoint(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if next.epoch != 5
+        || next.shard_ids.len() != 1
+        || !follow(in next, inout replica)
+        || !same_as_replica(in arena, in replica)
+    {
+        return false;
+    }
+    // A tracked arena replays deltas too.
+    match tracked_apply(inout copy, in key) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match tracked_apply(inout copy, in next) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let original = contents(in arena);
+    let replayed = contents(in copy);
+    if !original.as_slice().eq(in replayed.as_slice()) {
+        return false;
+    }
+    match tracked_apply(inout copy, in next) {
+        Result::Err(error) => match error {
+            TrackedError::TrackedEpochMismatch { expected, found } => expected == 6 && found == 5,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+fn refused_geometry(len: u64, shard_len: u64) -> bool eff [Ffi[TrackedSys]] {
+    match new_tracked(len, shard_len) {
+        Result::Ok(arena) => {
+            tracked_close(sink arena);
+            false
+        },
+        Result::Err(error) => match error {
+            TrackedError::TrackedBadGeometry { len: _, shard_len: _ } => true,
+            _ => false,
+        },
+    }
+}
+
+fn bad_geometry_and_bounds_are_typed() -> bool eff [Ffi[TrackedSys]] {
+    if !refused_geometry(4 *% SHARD, PAGE / 2)
+        || !refused_geometry(0, SHARD)
+        || !refused_geometry(SHARD, 3 *% SHARD)
+    {
+        return false;
+    }
+    let mut arena = match new_tracked(SHARD +% 1, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut other = match new_tracked(2 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            tracked_close(sink arena);
+            return false;
+        },
+    };
+    let passed = bounds_checks(inout arena, inout other);
+    tracked_close(sink arena);
+    tracked_close(sink other);
+    passed
+}
+
+fn bounds_checks(inout arena: TrackedArena, inout other: TrackedArena) -> bool
+    eff [Ffi[TrackedSys]] {
+    if arena.shard_count != 2 {
+        return false;
+    }
+    let mut two = ChunkSeq::new[u8]();
+    two.resize(2, 1);
+    match tracked_write(in arena, SHARD, in two.as_slice()) {
+        Result::Err(error) => match error {
+            TrackedError::TrackedOutOfBounds { offset: _, len: _, arena: _ } => {},
+            _ => return false,
+        },
+        Result::Ok(_) => return false,
+    }
+    let foreign = match tracked_keyframe(inout other) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match tracked_apply(inout arena, in foreign) {
+        Result::Err(error) => match error {
+            TrackedError::TrackedShapeMismatch => {},
+            _ => return false,
+        },
+        Result::Ok(_) => return false,
+    }
+    let delta = match tracked_checkpoint(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match tracked_restore(inout arena, in delta) {
+        Result::Err(error) => match error {
+            TrackedError::TrackedNoKeyframe => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+fn rejected_capture_hands_the_image_back() -> bool eff [Ffi[TrackedSys]] {
+    let mut arena = match new_tracked(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = retry_rounds(inout arena);
+    tracked_close(sink arena);
+    passed
+}
+
+fn write_byte(in arena: TrackedArena, offset: u64, byte: u8) -> bool eff [Ffi[TrackedSys]] {
+    let mut one = ChunkSeq::new[u8]();
+    one.push(byte);
+    match tracked_write(in arena, offset, in one.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn retry_rounds(inout arena: TrackedArena) -> bool eff [Ffi[TrackedSys]] {
+    if !write_byte(in arena, SHARD, 1) {
+        return false;
+    }
+    // Too small for a keyframe of four shards.
+    let mut small = match recorder_of(SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let kept = match tracked_capture(inout arena, inout small, 0, 10) {
+        Result::Ok(_) => return false,
+        Result::Err(error) => match error {
+            CaptureError::CaptureNotRecorded { image, code: _ } => image,
+            _ => return false,
+        },
+    };
+    if !kept.keyframe || kept.epoch != 1 {
+        return false;
+    }
+    let mut big = match recorder_of(4 *% (SHARD +% INDEX_BYTES) +% HEADER_ALLOWANCE) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let wire = encode_delta(in kept);
+    match capture_snapshot(inout big, 0, in wire.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    if !write_byte(in arena, 2 *% SHARD, 2) {
+        return false;
+    }
+    let next = match tracked_capture(inout arena, inout big, 1, 10) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if next.image.epoch != 2 {
+        return false;
+    }
+    let mut rebuilt = match new_arena(4 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    follow(in kept, inout rebuilt)
+        && follow(in next.image, inout rebuilt)
+        && same_as_replica(in arena, in rebuilt)
+}
+
+fn shard_byte(in view: TrackedCheckpoint, index: u64) -> u8 eff [Ffi[TrackedSys]] {
+    match tracked_shard(in view, index) {
+        Result::Ok(found) => match found {
+            Option::Some(bytes) => byte_of(in bytes.as_slice(), 0),
+            Option::None => 0,
+        },
+        Result::Err(_) => 0,
+    }
+}
+
+fn shared_checkpoints_keep_old_bytes() -> bool eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let mut arena = match new_tracked(3 *% SHARD, SHARD) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !write_byte(in arena, SHARD, 7) {
+        tracked_close(sink arena);
+        return false;
+    }
+    let first = match tracked_checkpoint_shared(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            tracked_close(sink arena);
+            return false;
+        },
+    };
+    poke(in arena, SHARD, 9);
+    let second = match tracked_checkpoint_shared(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            tracked_release(sink first);
+            tracked_close(sink arena);
+            return false;
+        },
+    };
+    let quiet = match tracked_checkpoint_shared(inout arena) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            tracked_release(sink first);
+            tracked_release(sink second);
+            tracked_close(sink arena);
+            return false;
+        },
+    };
+    let mut passed = match tracked_view_delta(in first) {
+        Result::Ok(delta) => delta.shard_ids.len() == 1,
+        Result::Err(_) => false,
+    };
+    passed = passed
+        && tracked_shared_with(in second, in first) == 2
+        && shard_byte(in second, 1) == 9
+        && shard_byte(in first, 1) == 7
+        && tracked_shared_with(in quiet, in second) == 3
+        && quiet.dirty.is_empty();
+    passed = passed && match tracked_view_keyframe(in first) {
+        Result::Ok(key) => match tracked_restore(inout arena, in key) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        },
+        Result::Err(_) => false,
+    };
+    passed = passed && match tracked_checkpoint_shared(inout arena) {
+        Result::Ok(view) => {
+            let held = shard_byte(in view, 1);
+            tracked_release(sink view);
+            held == 7
+        },
+        Result::Err(_) => false,
+    };
+    passed = passed && write_byte(in arena, 0, 8) && match tracked_checkpoint(inout arena) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let last = tracked_checkpoint_shared(inout arena);
+    tracked_close(sink arena);
+    // Snapshots outlive the arena.
+    passed = passed && match last {
+        Result::Ok(view) => {
+            let held = shard_byte(in view, 0);
+            tracked_release(sink view);
+            held == 8
+        },
+        Result::Err(_) => false,
+    };
+    passed = passed && shard_byte(in second, 1) == 9;
+    tracked_release(sink first);
+    tracked_release(sink second);
+    tracked_release(sink quiet);
+    passed
+}
+
+fn run() -> i64 eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    if !raw_writes_reach_the_delta() {
+        return 1;
+    }
+    if !epochs_rebuild_and_restore() {
+        return 2;
+    }
+    if !bad_geometry_and_bounds_are_typed() {
+        return 3;
+    }
+    if !rejected_capture_hands_the_image_back() {
+        return 4;
+    }
+    if !shared_checkpoints_keep_old_bytes() {
+        return 5;
+    }
+    0
+}
+
+fn main() -> i64 eff [Ffi[TrackedSys], Ffi[RawSys]] {
+    let status = run();
+    if status != 0 {
+        return status;
+    }
+    let (written, _) = RawSys::write(STDOUT, in PASSED.as_bytes());
+    if written == wrapping_i64(PASSED.len()) {
+        0
+    } else {
+        1
+    }
+}

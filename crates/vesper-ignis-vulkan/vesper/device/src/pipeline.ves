@@ -1,0 +1,229 @@
+// Compute pipelines with push descriptors.
+//
+// A pipeline is built from one SPIR-V module of `@vesper/ignis-vulkan::shader`
+// and the descriptor kinds it reflected. Like the other operations that run
+// while the caller holds linear objects, creation returns a status.
+
+use @vesper/ignis-vulkan::shader::BindingKind;
+use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::device::Device;
+use self::error::{Call, VkError, internal_status, status_ok, vk_kind};
+use self::layout::{
+    ComputePipelineCreateInfo,
+    DESCRIPTOR_LAYOUT_PUSH,
+    DESCRIPTOR_SAMPLED_IMAGE,
+    DESCRIPTOR_STORAGE_BUFFER,
+    DESCRIPTOR_STORAGE_IMAGE,
+    DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo,
+    PipelineLayoutCreateInfo,
+    PipelineShaderStageCreateInfo,
+    SHADER_STAGE_COMPUTE,
+    ShaderModuleCreateInfo,
+    St,
+    WORD_BYTES,
+};
+
+// A compute pipeline with its layouts. It is a copy handle: its owner destroys
+// it once no submission that names it is pending.
+pub copy struct ComputePipeline {
+    pub pipeline: u64,
+    pub layout: u64,
+    pub set_layout: u64,
+}
+
+// What `compute_pipeline` made. The handles are all 0 unless `status` is `Ok`.
+pub copy struct MadePipeline {
+    pub status: VkError,
+    pub made: ComputePipeline,
+}
+
+fn no_pipeline(status: VkError) -> MadePipeline {
+    MadePipeline { status, made: ComputePipeline { pipeline: 0, layout: 0, set_layout: 0 } }
+}
+
+// The Vulkan descriptor type of a bound kind; an unbound index has none.
+pub fn descriptor_type(kind: BindingKind) -> Option[u32] {
+    match kind {
+        BindingKind::Unbound => Option::None,
+        BindingKind::SampledTexture => Option::Some(DESCRIPTOR_SAMPLED_IMAGE),
+        BindingKind::StorageTexture => Option::Some(DESCRIPTOR_STORAGE_IMAGE),
+        BindingKind::StorageBuffer => Option::Some(DESCRIPTOR_STORAGE_BUFFER),
+    }
+}
+
+// A pipeline for the entry point `entry` of `spirv`, binding
+// `bindings[i]` at binding `i` of set 0.
+pub fn compute_pipeline(
+    in d: Device,
+    in spirv: Slice[u8],
+    in entry: Slice[u8],
+    in bindings: Slice[BindingKind],
+) -> MadePipeline eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            build(in d, in spirv, in entry, in bindings)
+        } with {
+            return made => made,
+            raise(_, _) => no_pipeline(internal_status()),
+        }
+    } with {
+        return made => made,
+        raise(_, _) => no_pipeline(internal_status()),
+    }
+}
+
+pub fn pipeline_destroy(in d: Device, p: ComputePipeline) eff [Ffi[IgnisVk]] {
+    IgnisVk::vkDestroyPipeline(d.device, p.pipeline, 0);
+    IgnisVk::vkDestroyPipelineLayout(d.device, p.layout, 0);
+    IgnisVk::vkDestroyDescriptorSetLayout(d.device, p.set_layout, 0);
+}
+
+// A handle a create call returned, with its result code.
+pub copy struct Created {
+    pub rc: i32,
+    pub value: u64,
+}
+
+fn failed_at(rc: i32, call: u32) -> MadePipeline {
+    no_pipeline(VkError { kind: vk_kind(rc), detail: call, code: widen_i64(rc) })
+}
+
+// Creates the module, the layouts and the pipeline, destroying what it made
+// when a later step fails.
+fn build(
+    in d: Device,
+    in spirv: Slice[u8],
+    in entry: Slice[u8],
+    in bindings: Slice[BindingKind],
+) -> MadePipeline eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let module = shader_module(in d, in spirv);
+    if module.rc < 0 {
+        return failed_at(module.rc, Call::CreateShaderModule);
+    }
+    let sets = descriptor_layout(in d, in bindings);
+    if sets.rc < 0 {
+        IgnisVk::vkDestroyShaderModule(d.device, module.value, 0);
+        return failed_at(sets.rc, Call::CreateDescriptorSetLayout);
+    }
+    let layouts = pipeline_layout(in d, sets.value);
+    if layouts.rc < 0 {
+        IgnisVk::vkDestroyShaderModule(d.device, module.value, 0);
+        IgnisVk::vkDestroyDescriptorSetLayout(d.device, sets.value, 0);
+        return failed_at(layouts.rc, Call::CreatePipelineLayout);
+    }
+    let pipeline = pipeline_of(in d, module.value, layouts.value, in entry);
+    IgnisVk::vkDestroyShaderModule(d.device, module.value, 0);
+    if pipeline.rc < 0 {
+        IgnisVk::vkDestroyPipelineLayout(d.device, layouts.value, 0);
+        IgnisVk::vkDestroyDescriptorSetLayout(d.device, sets.value, 0);
+        return failed_at(pipeline.rc, Call::CreateComputePipeline);
+    }
+    MadePipeline {
+        status: status_ok(),
+        made: ComputePipeline {
+            pipeline: pipeline.value,
+            layout: layouts.value,
+            set_layout: sets.value,
+        },
+    }
+}
+
+pub fn shader_module(in d: Device, in spirv: Slice[u8]) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let code_at = ShaderModuleCreateInfo::Bytes;
+    let handle_at = code_at + spirv.len();
+    let mut s = block_new(handle_at + WORD_BYTES);
+    put32(inout s, 0, St::ShaderModuleCreateInfo);
+    put64(inout s, ShaderModuleCreateInfo::CodeSize, spirv.len());
+    put64(inout s, ShaderModuleCreateInfo::Code, addr(in s, code_at));
+    put_bytes(inout s, code_at, in spirv);
+    flush(in s);
+    let rc = IgnisVk::vkCreateShaderModule(d.device, addr(in s, 0), 0, addr(in s, handle_at));
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+fn descriptor_layout(in d: Device, in bindings: Slice[BindingKind]) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let entries_at = DescriptorSetLayoutCreateInfo::Bytes;
+    let handle_at = entries_at + bindings.len() * DescriptorSetLayoutBinding::Bytes;
+    let mut s = block_new(handle_at + WORD_BYTES);
+    let mut count: u64 = 0;
+    for i in 0..bindings.len() {
+        match descriptor_type(bindings[i]) {
+            Option::Some(kind) => {
+                let at = entries_at + count * DescriptorSetLayoutBinding::Bytes;
+                put32(inout s, at, narrow_u32(i));
+                put32(inout s, at + DescriptorSetLayoutBinding::DescriptorType, kind);
+                put32(inout s, at + DescriptorSetLayoutBinding::DescriptorCount, 1);
+                put32(inout s, at + DescriptorSetLayoutBinding::StageFlags, SHADER_STAGE_COMPUTE);
+                count = count +% 1;
+            },
+            Option::None => {},
+        };
+    }
+    put32(inout s, 0, St::DescriptorSetLayoutCreateInfo);
+    put32(inout s, DescriptorSetLayoutCreateInfo::Flags, DESCRIPTOR_LAYOUT_PUSH);
+    put32(inout s, DescriptorSetLayoutCreateInfo::BindingCount, narrow_u32(count));
+    put64(inout s, DescriptorSetLayoutCreateInfo::Bindings, addr(in s, entries_at));
+    flush(in s);
+    let rc = IgnisVk::vkCreateDescriptorSetLayout(
+        d.device,
+        addr(in s, 0),
+        0,
+        addr(in s, handle_at),
+    );
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+fn pipeline_layout(in d: Device, set_layout: u64) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let set_at = PipelineLayoutCreateInfo::Bytes;
+    let handle_at = set_at + WORD_BYTES;
+    let mut s = block_new(handle_at + WORD_BYTES);
+    put32(inout s, 0, St::PipelineLayoutCreateInfo);
+    put32(inout s, PipelineLayoutCreateInfo::SetLayoutCount, 1);
+    put64(inout s, PipelineLayoutCreateInfo::SetLayouts, addr(in s, set_at));
+    put64(inout s, set_at, set_layout);
+    flush(in s);
+    let rc = IgnisVk::vkCreatePipelineLayout(d.device, addr(in s, 0), 0, addr(in s, handle_at));
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}
+
+fn pipeline_of(in d: Device, module: u64, layout: u64, in entry: Slice[u8]) -> Created
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let name_at = ComputePipelineCreateInfo::Bytes;
+    // The name is followed by the NUL the zeroed block already holds.
+    let handle_at = name_at + entry.len() + WORD_BYTES;
+    let mut s = block_new(handle_at + WORD_BYTES);
+    let stage_at = ComputePipelineCreateInfo::Stage;
+    put32(inout s, 0, St::ComputePipelineCreateInfo);
+    put32(inout s, stage_at, St::PipelineShaderStageCreateInfo);
+    put32(inout s, stage_at + PipelineShaderStageCreateInfo::Stage, SHADER_STAGE_COMPUTE);
+    put64(inout s, stage_at + PipelineShaderStageCreateInfo::Module, module);
+    put64(inout s, stage_at + PipelineShaderStageCreateInfo::Name, addr(in s, name_at));
+    put64(inout s, ComputePipelineCreateInfo::Layout, layout);
+    put_bytes(inout s, name_at, in entry);
+    flush(in s);
+    let rc = IgnisVk::vkCreateComputePipelines(
+        d.device,
+        0,
+        1,
+        addr(in s, 0),
+        0,
+        addr(in s, handle_at),
+    );
+    pull(inout s);
+    let value = get64(in s, handle_at);
+    release(in s);
+    Created { rc, value }
+}

@@ -1,0 +1,1105 @@
+// A `VkSwapchainKHR` on an XCB window or a Wayland surface, presenting from
+// the direct queue. `swapchain_present` blits a texture into the acquired
+// image and presents it, and returns once the copy has finished on the GPU.
+//
+// The device must outlive the swapchain, and the window or Wayland surface
+// must outlive it too.
+
+use @vesper/ignis-vulkan-device::cmem::{
+    Block,
+    addr,
+    block_new,
+    flush,
+    get32,
+    get64,
+    pull,
+    put32,
+    put64,
+    release,
+};
+use @vesper/ignis-vulkan-device::device::{
+    Device,
+    FLAG_SWAPCHAIN,
+    FLAG_WAYLAND_SURFACE,
+    FLAG_XCB_SURFACE,
+    has_flag,
+};
+use @vesper/ignis-vulkan-device::error::{
+    Desc,
+    Kind,
+    VkError,
+    check,
+    internal_status,
+    raise_error,
+    status_ok,
+};
+use @vesper/ignis-vulkan-device::layout::{
+    COMMAND_BUFFER_ONE_TIME,
+    CommandBufferAllocateInfo,
+    CommandBufferBeginInfo,
+    CommandBufferSubmitInfo,
+    CommandPoolCreateInfo,
+    DependencyInfo,
+    FormatFeature,
+    FormatProperties,
+    ImageMemoryBarrier2,
+    ImageUsage,
+    QUEUE_FAMILY_IGNORED,
+    SemaphoreSubmitInfo,
+    St,
+    SubmitInfo2,
+    U32_BYTES,
+    WORD_BYTES,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
+    texture_export_memory,
+    texture_image,
+    texture_info,
+    texture_layout,
+    texture_set_layout,
+    texture_usage,
+};
+use @vesper/ignis-vulkan-device::queue::VK_TIMEOUT;
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, is_color, vk_format};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_TRANSFER_DST_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    STAGE_ALL_COMMANDS,
+    STAGE_BLIT,
+    VK_ACCESS_MEMORY_WRITE,
+    VK_ACCESS_NONE,
+    VK_ACCESS_TRANSFER_READ,
+    VK_ACCESS_TRANSFER_WRITE,
+};
+use self::error::{PresentCall, PresentKind, Reason, call_error, present_error};
+use self::layout::{
+    COLOR_SPACE_SRGB_NONLINEAR,
+    COMMAND_POOL_RESET_BUFFER,
+    COMPOSITE_ALPHA_OPAQUE,
+    EXTENT_FROM_SWAPCHAIN,
+    FILTER_NEAREST,
+    FORMAT_FEATURE_BLIT_SRC,
+    IMAGE_PRESENT_SRC,
+    ImageBlit,
+    PresentInfo,
+    Stype,
+    SurfaceCapabilities,
+    SurfaceCreateInfo,
+    SurfaceFormat,
+    SwapchainCreateInfo,
+    VK_ERROR_OUT_OF_DATE,
+    VK_SUBOPTIMAL,
+    VK_SUCCESS,
+    VK_TRUE,
+};
+use self::xcb::{XcbWindow, window_connection, window_height, window_id, window_width};
+
+// `VkPresentModeKHR`. Only `Fifo` is available everywhere; the surface is
+// asked about the others.
+pub enum PresentMode: _ {
+    Immediate = 0,
+    Mailbox = 1,
+    Fifo = 2,
+    FifoRelaxed = 3,
+}
+
+// Most images requested beyond the surface minimum.
+pub const MAX_EXTRA_IMAGES: u32 = 8;
+// How long `swapchain_present` waits for a free image (5 s).
+const ACQUIRE_TIMEOUT_NS: u64 = 5000000000;
+// How long it waits for the copy's fence before answering `Pending` (10 s).
+const COPY_FENCE_TIMEOUT_NS: u64 = 10000000000;
+// Most formats, present modes and swapchain images read from the driver.
+const MAX_LISTED: u32 = 256;
+
+pub copy struct SwapchainDesc {
+    pub present_mode: u32,
+    // Images requested beyond the surface minimum, up to `MAX_EXTRA_IMAGES`.
+    pub extra_images: u32,
+}
+
+pub fn swapchain_desc_default() -> SwapchainDesc {
+    SwapchainDesc { present_mode: PresentMode::Fifo, extra_images: 1 }
+}
+
+// The surface to present on. For XCB, `system` is the connection and `window`
+// the window id; for Wayland they are the `wl_display` and `wl_surface`.
+copy struct Surface {
+    wayland: bool,
+    system: u64,
+    window: u64,
+    width: u32,
+    height: u32,
+}
+
+// The handles of a swapchain, null until made.
+struct Parts {
+    surface: u64,
+    chain: u64,
+    queue: u64,
+    pool: u64,
+    command: u64,
+    // Reusable once the copy that waited on it has completed, which
+    // `in_flight` tracks.
+    acquire: u64,
+    fence: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+    images: ChunkSeq[u64],
+    // Per image: signalled by the copy, waited by the present.
+    rendered: ChunkSeq[u64],
+}
+
+fn parts_new() -> Parts {
+    Parts {
+        surface: 0,
+        chain: 0,
+        queue: 0,
+        pool: 0,
+        command: 0,
+        acquire: 0,
+        fence: 0,
+        format: 0,
+        width: 0,
+        height: 0,
+        images: ChunkSeq::new[u64](),
+        rendered: ChunkSeq::new[u64](),
+    }
+}
+
+pub linear struct Swapchain {
+    parts: Parts,
+    // A copy was submitted with `fence` and has not been seen complete, so the
+    // command buffer, acquire semaphore and source texture are still in use.
+    in_flight: bool,
+    presents: u64,
+}
+
+// What `swapchain_present` did: the image index when `status` is ok.
+pub copy struct Presented {
+    pub status: VkError,
+    pub index: u32,
+}
+
+// Offsets inside the creation block.
+enum ChainBlock: _ {
+    SurfaceInfo = 0,
+    Supported = 40,
+    Capabilities = 48,
+    Count = 104,
+    Info = 112,
+    Handle = 216,
+    Pool = 224,
+    Allocate = 248,
+    Semaphore = 280,
+    Fence = 304,
+    Bytes = 328,
+}
+
+// Offsets inside the recording block of one present.
+enum PresentBlock: _ {
+    Begin = 0,
+    Dependency = 32,
+    Barriers = 96,
+    Blit = 288,
+    Waits = 368,
+    Signals = 416,
+    Commands = 464,
+    Submit = 496,
+    Info = 560,
+    WaitSemaphore = 624,
+    Chain = 632,
+    Index = 640,
+    Bytes = 648,
+}
+
+// The extent of a swapchain whose surface leaves it to the swapchain: the
+// wanted size within the surface's bounds.
+pub fn clamp_extent(want: u32, low: u32, high: u32) -> u32 {
+    if want < low {
+        low
+    } else if want > high {
+        high
+    } else {
+        want
+    }
+}
+
+// The image count to request: the surface minimum plus the extras, within the
+// surface maximum (0 for none).
+pub fn image_count_for(min_images: u32, max_images: u32, extra: u32) -> u32 {
+    let extras = if extra > MAX_EXTRA_IMAGES {
+        MAX_EXTRA_IMAGES
+    } else {
+        extra
+    };
+    let count = min_images +% extras;
+    if max_images != 0 && count > max_images {
+        max_images
+    } else {
+        count
+    }
+}
+
+fn create_surface(in d: Device, inout s: Block, inout p: Parts, at: Surface)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let stype = if at.wayland {
+        Stype::WaylandSurfaceCreateInfo
+    } else {
+        Stype::XcbSurfaceCreateInfo
+    };
+    put32(inout s, ChainBlock::SurfaceInfo, stype);
+    put64(inout s, ChainBlock::SurfaceInfo + SurfaceCreateInfo::Connection, at.system);
+    put64(inout s, ChainBlock::SurfaceInfo + SurfaceCreateInfo::Window, at.window);
+    flush(in s);
+    let info = addr(in s, ChainBlock::SurfaceInfo);
+    let made = addr(in s, ChainBlock::Handle);
+    let rc = if at.wayland {
+        IgnisWsi::vkCreateWaylandSurfaceKHR(d.instance, info, 0, made)
+    } else {
+        IgnisWsi::vkCreateXcbSurfaceKHR(d.instance, info, 0, made)
+    };
+    check(rc, PresentCall::CreateSurface);
+    pull(inout s);
+    p.surface = get64(in s, ChainBlock::Handle);
+}
+
+// The format and color space to use: `B8G8R8A8_UNORM` if the surface offers
+// it, else its first.
+fn choose_format(in d: Device, inout s: Block, surface: u64) -> (u32, u32)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let count_at = addr(in s, ChainBlock::Count);
+    put32(inout s, ChainBlock::Count, 0);
+    flush(in s);
+    check(
+        IgnisWsi::vkGetPhysicalDeviceSurfaceFormatsKHR(d.physical, surface, count_at, 0),
+        PresentCall::SurfaceFormats,
+    );
+    pull(inout s);
+    let mut count = get32(in s, ChainBlock::Count);
+    if count > MAX_LISTED {
+        count = MAX_LISTED;
+        put32(inout s, ChainBlock::Count, count);
+        flush(in s);
+    }
+    if count == 0 {
+        raise_error(PresentKind::Unsupported, Reason::SurfaceFormat, 0);
+    }
+    let mut list = block_new(widen_u64(count) * SurfaceFormat::Bytes);
+    let rc = IgnisWsi::vkGetPhysicalDeviceSurfaceFormatsKHR(
+        d.physical,
+        surface,
+        count_at,
+        addr(in list, 0),
+    );
+    pull(inout list);
+    pull(inout s);
+    release(in list);
+    check(rc, PresentCall::SurfaceFormats);
+    let listed = widen_u64(get32(in s, ChainBlock::Count));
+    let mut format = get32(in list, SurfaceFormat::Format);
+    let mut space = get32(in list, SurfaceFormat::ColorSpace);
+    for i in 0..listed {
+        let at = i * SurfaceFormat::Bytes;
+        if get32(in list, at + SurfaceFormat::Format) == vk_format(Format::Bgra8Unorm)
+            && get32(in list, at + SurfaceFormat::ColorSpace) == COLOR_SPACE_SRGB_NONLINEAR
+        {
+            format = vk_format(Format::Bgra8Unorm);
+            space = COLOR_SPACE_SRGB_NONLINEAR;
+            break;
+        }
+    }
+    (format, space)
+}
+
+fn check_mode(in d: Device, inout s: Block, surface: u64, mode: u32)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let count_at = addr(in s, ChainBlock::Count);
+    put32(inout s, ChainBlock::Count, MAX_LISTED);
+    flush(in s);
+    let mut list = block_new(widen_u64(MAX_LISTED) * U32_BYTES);
+    let rc = IgnisWsi::vkGetPhysicalDeviceSurfacePresentModesKHR(
+        d.physical,
+        surface,
+        count_at,
+        addr(in list, 0),
+    );
+    pull(inout list);
+    pull(inout s);
+    release(in list);
+    check(rc, PresentCall::PresentModes);
+    let mut found = false;
+    for i in 0..widen_u64(get32(in s, ChainBlock::Count)) {
+        if get32(in list, i * U32_BYTES) == mode {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        raise_error(PresentKind::Unsupported, Reason::PresentMode, widen_i64(mode));
+    }
+}
+
+fn create_chain(in d: Device, inout s: Block, inout p: Parts, at: Surface, desc: SwapchainDesc)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let supported_at = addr(in s, ChainBlock::Supported);
+    check(
+        IgnisWsi::vkGetPhysicalDeviceSurfaceSupportKHR(
+            d.physical,
+            d.direct.index,
+            p.surface,
+            supported_at,
+        ),
+        PresentCall::SurfaceSupport,
+    );
+    pull(inout s);
+    if get32(in s, ChainBlock::Supported) == 0 {
+        raise_error(PresentKind::Unsupported, Reason::FamilyCannotPresent, 0);
+    }
+    check(
+        IgnisWsi::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+            d.physical,
+            p.surface,
+            addr(in s, ChainBlock::Capabilities),
+        ),
+        PresentCall::SurfaceCapabilities,
+    );
+    pull(inout s);
+    check_mode(in d, inout s, p.surface, desc.present_mode);
+    let caps = ChainBlock::Capabilities;
+    let usage = get32(in s, caps + SurfaceCapabilities::SupportedUsage);
+    if (usage & ImageUsage::TransferDst) == 0 {
+        raise_error(PresentKind::Unsupported, Reason::CopyDestination, 0);
+    }
+    let (format, space) = choose_format(in d, inout s, p.surface);
+    pull(inout s);
+    let mut width = get32(in s, caps + SurfaceCapabilities::CurrentWidth);
+    let mut height = get32(in s, caps + SurfaceCapabilities::CurrentHeight);
+    if width == EXTENT_FROM_SWAPCHAIN {
+        width = clamp_extent(
+            at.width,
+            get32(in s, caps + SurfaceCapabilities::MinWidth),
+            get32(in s, caps + SurfaceCapabilities::MaxWidth),
+        );
+        height = clamp_extent(
+            at.height,
+            get32(in s, caps + SurfaceCapabilities::MinHeight),
+            get32(in s, caps + SurfaceCapabilities::MaxHeight),
+        );
+    }
+    let count = image_count_for(
+        get32(in s, caps + SurfaceCapabilities::MinImageCount),
+        get32(in s, caps + SurfaceCapabilities::MaxImageCount),
+        desc.extra_images,
+    );
+    let info = ChainBlock::Info;
+    put32(inout s, info, Stype::SwapchainCreateInfo);
+    put64(inout s, info + SwapchainCreateInfo::Surface, p.surface);
+    put32(inout s, info + SwapchainCreateInfo::MinImageCount, count);
+    put32(inout s, info + SwapchainCreateInfo::ImageFormat, format);
+    put32(inout s, info + SwapchainCreateInfo::ImageColorSpace, space);
+    put32(inout s, info + SwapchainCreateInfo::Width, width);
+    put32(inout s, info + SwapchainCreateInfo::Height, height);
+    put32(inout s, info + SwapchainCreateInfo::ArrayLayers, 1);
+    put32(inout s, info + SwapchainCreateInfo::Usage, ImageUsage::TransferDst);
+    put32(
+        inout s,
+        info + SwapchainCreateInfo::PreTransform,
+        get32(in s, caps + SurfaceCapabilities::CurrentTransform),
+    );
+    put32(inout s, info + SwapchainCreateInfo::CompositeAlpha, COMPOSITE_ALPHA_OPAQUE);
+    put32(inout s, info + SwapchainCreateInfo::PresentMode, desc.present_mode);
+    put32(inout s, info + SwapchainCreateInfo::Clipped, VK_TRUE);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateSwapchainKHR(
+            d.device,
+            addr(in s, info),
+            0,
+            addr(in s, ChainBlock::Handle),
+        ),
+        PresentCall::CreateSwapchain,
+    );
+    pull(inout s);
+    p.chain = get64(in s, ChainBlock::Handle);
+    p.format = format;
+    p.width = width;
+    p.height = height;
+}
+
+fn read_images(in d: Device, inout s: Block, inout p: Parts)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let count_at = addr(in s, ChainBlock::Count);
+    put32(inout s, ChainBlock::Count, MAX_LISTED);
+    flush(in s);
+    let mut list = block_new(widen_u64(MAX_LISTED) * WORD_BYTES);
+    let rc = IgnisWsi::vkGetSwapchainImagesKHR(d.device, p.chain, count_at, addr(in list, 0));
+    pull(inout list);
+    pull(inout s);
+    release(in list);
+    check(rc, PresentCall::SwapchainImages);
+    for i in 0..widen_u64(get32(in s, ChainBlock::Count)) {
+        p.images.push(get64(in list, i * WORD_BYTES));
+    }
+}
+
+fn create_semaphore(in d: Device, inout s: Block) -> u64
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, ChainBlock::Semaphore, St::SemaphoreCreateInfo);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateSemaphore(
+            d.device,
+            addr(in s, ChainBlock::Semaphore),
+            0,
+            addr(in s, ChainBlock::Handle),
+        ),
+        PresentCall::CreateSemaphore,
+    );
+    pull(inout s);
+    get64(in s, ChainBlock::Handle)
+}
+
+// The command pool and buffer, semaphores and fence of the copies.
+fn create_commands(in d: Device, inout s: Block, inout p: Parts)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    IgnisWsi::vkGetDeviceQueue(d.device, d.direct.index, 0, addr(in s, ChainBlock::Handle));
+    pull(inout s);
+    p.queue = get64(in s, ChainBlock::Handle);
+    let pool = ChainBlock::Pool;
+    put32(inout s, pool, St::CommandPoolCreateInfo);
+    put32(inout s, pool + CommandPoolCreateInfo::Flags, COMMAND_POOL_RESET_BUFFER);
+    put32(inout s, pool + CommandPoolCreateInfo::QueueFamilyIndex, d.direct.index);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateCommandPool(
+            d.device,
+            addr(in s, pool),
+            0,
+            addr(in s, ChainBlock::Handle),
+        ),
+        PresentCall::CreateCommandPool,
+    );
+    pull(inout s);
+    p.pool = get64(in s, ChainBlock::Handle);
+    let allocate = ChainBlock::Allocate;
+    put32(inout s, allocate, St::CommandBufferAllocateInfo);
+    put64(inout s, allocate + CommandBufferAllocateInfo::CommandPool, p.pool);
+    put32(inout s, allocate + CommandBufferAllocateInfo::CommandBufferCount, 1);
+    flush(in s);
+    check(
+        IgnisWsi::vkAllocateCommandBuffers(
+            d.device,
+            addr(in s, allocate),
+            addr(in s, ChainBlock::Handle),
+        ),
+        PresentCall::AllocateCommandBuffers,
+    );
+    pull(inout s);
+    p.command = get64(in s, ChainBlock::Handle);
+    p.acquire = create_semaphore(in d, inout s);
+    for _ in 0..p.images.len() {
+        let rendered = create_semaphore(in d, inout s);
+        p.rendered.push(rendered);
+    }
+    put32(inout s, ChainBlock::Fence, St::FenceCreateInfo);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateFence(
+            d.device,
+            addr(in s, ChainBlock::Fence),
+            0,
+            addr(in s, ChainBlock::Handle),
+        ),
+        PresentCall::CreateFence,
+    );
+    pull(inout s);
+    p.fence = get64(in s, ChainBlock::Handle);
+}
+
+fn build(in d: Device, inout p: Parts, at: Surface, desc: SwapchainDesc) -> VkError
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(ChainBlock::Bytes);
+            let status = handle Fail[VkError] in {
+                create_surface(in d, inout s, inout p, at);
+                create_chain(in d, inout s, inout p, at, desc);
+                read_images(in d, inout s, inout p);
+                create_commands(in d, inout s, inout p);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            };
+            release(in s);
+            status
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// Waits for the queue, then destroys whatever was made. Null handles are
+// ignored by Vulkan.
+fn release_parts(in d: Device, in p: Parts) eff [Ffi[IgnisWsi]] {
+    if p.queue != 0 {
+        let _ = IgnisWsi::vkQueueWaitIdle(p.queue);
+    }
+    IgnisWsi::vkDestroyFence(d.device, p.fence, 0);
+    for i in 0..p.rendered.len() {
+        match p.rendered.try_get(i) {
+            Option::Some(semaphore) => {
+                IgnisWsi::vkDestroySemaphore(d.device, semaphore, 0);
+            },
+            Option::None => {},
+        };
+    }
+    IgnisWsi::vkDestroySemaphore(d.device, p.acquire, 0);
+    IgnisWsi::vkDestroyCommandPool(d.device, p.pool, 0);
+    if p.chain != 0 {
+        IgnisWsi::vkDestroySwapchainKHR(d.device, p.chain, 0);
+    }
+    if p.surface != 0 {
+        IgnisWsi::vkDestroySurfaceKHR(d.instance, p.surface, 0);
+    }
+}
+
+fn open(in d: Device, at: Surface, desc: SwapchainDesc) -> Swapchain
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError]] {
+    let mut parts = parts_new();
+    let status = build(in d, inout parts, at, desc);
+    if status.kind != Kind::Ok {
+        release_parts(in d, in parts);
+        raise_error(status.kind, status.detail, status.code);
+    }
+    Swapchain { parts, in_flight: false, presents: 0 }
+}
+
+// A surface for `window` and a swapchain of its size, with images usable as
+// copy destinations.
+pub fn swapchain_new(in d: Device, in window: XcbWindow, desc: SwapchainDesc) -> Swapchain
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    if !has_flag(in d, FLAG_SWAPCHAIN) || !has_flag(in d, FLAG_XCB_SURFACE) {
+        raise_error(PresentKind::Unsupported, Reason::XcbPresentation, 0);
+    }
+    open(
+        in d,
+        Surface {
+            wayland: false,
+            system: window_connection(in window),
+            window: widen_u64(window_id(in window)),
+            width: window_width(in window),
+            height: window_height(in window),
+        },
+        desc,
+    )
+}
+
+// Presents into a toolkit-owned Wayland viewport of `width` x `height`
+// physical pixels. `display` is a connected `wl_display` and `surface` a live
+// `wl_surface` on it, dedicated to this swapchain: the toolkit attaches no
+// other buffers to it. The caller keeps both, and keeps them alive until
+// `swapchain_destroy`.
+pub fn swapchain_from_wayland(
+    in d: Device,
+    display: u64,
+    surface: u64,
+    width: u32,
+    height: u32,
+    desc: SwapchainDesc,
+) -> Swapchain eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    if display == 0 || surface == 0 || width == 0 || height == 0 {
+        raise_error(Kind::InvalidDesc, Reason::WaylandViewport, 0);
+    }
+    if !has_flag(in d, FLAG_SWAPCHAIN) || !has_flag(in d, FLAG_WAYLAND_SURFACE) {
+        raise_error(PresentKind::Unsupported, Reason::WaylandPresentation, 0);
+    }
+    open(in d, Surface { wayland: true, system: display, window: surface, width, height }, desc)
+}
+
+pub fn swapchain_format(in chain: Swapchain) -> u32 {
+    chain.parts.format
+}
+
+pub fn swapchain_width(in chain: Swapchain) -> u32 {
+    chain.parts.width
+}
+
+pub fn swapchain_height(in chain: Swapchain) -> u32 {
+    chain.parts.height
+}
+
+pub fn swapchain_image_count(in chain: Swapchain) -> u64 {
+    chain.parts.images.len()
+}
+
+// Presents queued so far.
+pub fn swapchain_presents(in chain: Swapchain) -> u64 {
+    chain.presents
+}
+
+// Whether the last copy has not been seen to finish.
+pub fn swapchain_copy_in_flight(in chain: Swapchain) -> bool {
+    chain.in_flight
+}
+
+// Waits up to ten seconds for `fence` and resets it. A timeout is `Pending`,
+// and nothing is reset.
+fn wait_fence(in d: Device, fence: u64) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(WORD_BYTES);
+            put64(inout s, 0, fence);
+            flush(in s);
+            let waited = IgnisWsi::vkWaitForFences(
+                d.device,
+                1,
+                addr(in s, 0),
+                VK_TRUE,
+                COPY_FENCE_TIMEOUT_NS,
+            );
+            let status = if waited == VK_TIMEOUT {
+                present_error(PresentKind::Pending, Reason::StillPending, 0)
+            } else if waited < 0 {
+                call_error(waited, PresentCall::WaitForFences)
+            } else {
+                let reset = IgnisWsi::vkResetFences(d.device, 1, addr(in s, 0));
+                if reset < 0 {
+                    call_error(reset, PresentCall::ResetFences)
+                } else {
+                    status_ok()
+                }
+            };
+            release(in s);
+            status
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn wait_previous(in d: Device, inout chain: Swapchain) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    if !chain.in_flight {
+        return status_ok();
+    }
+    let status = wait_fence(in d, chain.parts.fence);
+    if status.kind == Kind::Ok {
+        chain.in_flight = false;
+    }
+    status
+}
+
+// The offset of `VkFormatProperties::linearTilingFeatures`.
+const LINEAR_TILING_FEATURES: u64 = 0;
+
+// What may be blitted to a swapchain image: a color copy source, not of an
+// integer format, whose format can be blitted from.
+fn check_source(in d: Device, in texture: GpuTexture) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    let info = texture_info(in texture);
+    if !is_color(info.format) || (texture_usage(in texture) & ImageUsage::TransferSrc) == 0 {
+        return present_error(Kind::InvalidDesc, Reason::PresentSource, 0);
+    }
+    // A blit converts into the normalized swapchain format, which Vulkan
+    // allows from float and normalized sources only.
+    let integer = match info.format {
+        Format::R32Uint => true,
+        _ => false,
+    };
+    if integer {
+        return present_error(PresentKind::Unsupported, Reason::IntegerFormat, 0);
+    }
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(FormatProperties::Bytes);
+            IgnisWsi::vkGetPhysicalDeviceFormatProperties(
+                d.physical,
+                vk_format(info.format),
+                addr(in s, 0),
+            );
+            pull(inout s);
+            // An exportable texture is linear, and each tiling has its own
+            // features.
+            let tiling = match texture_export_memory(in texture) {
+                Option::Some(_) => LINEAR_TILING_FEATURES,
+                Option::None => FormatProperties::OptimalTilingFeatures,
+            };
+            let features = get32(in s, tiling);
+            release(in s);
+            if (features & FORMAT_FEATURE_BLIT_SRC) == 0 {
+                present_error(PresentKind::Unsupported, Reason::BlitSource, 0)
+            } else {
+                status_ok()
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// One layout transition of mip 0 and layer 0 of a color image.
+copy struct Barrier {
+    image: u64,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64,
+    old_layout: u32,
+    new_layout: u32,
+}
+
+fn put_barrier(inout s: Block, at: u64, b: Barrier) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, at, St::ImageMemoryBarrier2);
+    put64(inout s, at + ImageMemoryBarrier2::SrcStage, b.src_stage);
+    put64(inout s, at + ImageMemoryBarrier2::SrcAccess, b.src_access);
+    put64(inout s, at + ImageMemoryBarrier2::DstStage, b.dst_stage);
+    put64(inout s, at + ImageMemoryBarrier2::DstAccess, b.dst_access);
+    put32(inout s, at + ImageMemoryBarrier2::OldLayout, b.old_layout);
+    put32(inout s, at + ImageMemoryBarrier2::NewLayout, b.new_layout);
+    put32(inout s, at + ImageMemoryBarrier2::SrcQueueFamily, QUEUE_FAMILY_IGNORED);
+    put32(inout s, at + ImageMemoryBarrier2::DstQueueFamily, QUEUE_FAMILY_IGNORED);
+    put64(inout s, at + ImageMemoryBarrier2::Image, b.image);
+    put32(inout s, at + ImageMemoryBarrier2::Aspect, ASPECT_COLOR);
+    put32(inout s, at + ImageMemoryBarrier2::MipCount, 1);
+    put32(inout s, at + ImageMemoryBarrier2::LayerCount, 1);
+}
+
+fn put_dependency(inout s: Block, count: u32) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    put32(inout s, PresentBlock::Dependency, St::DependencyInfo);
+    put32(inout s, PresentBlock::Dependency + DependencyInfo::ImageBarrierCount, count);
+    put64(
+        inout s,
+        PresentBlock::Dependency + DependencyInfo::ImageBarriers,
+        addr(in s, PresentBlock::Barriers),
+    );
+}
+
+// What one present copies from and to.
+copy struct Copy {
+    command: u64,
+    queue: u64,
+    fence: u64,
+    acquire: u64,
+    rendered: u64,
+    source: u64,
+    source_layout: u32,
+    source_width: u32,
+    source_height: u32,
+    image: u64,
+    width: u32,
+    height: u32,
+}
+
+fn put_blit(inout s: Block, c: Copy) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = PresentBlock::Blit;
+    put32(inout s, at + ImageBlit::SrcAspect, ASPECT_COLOR);
+    put32(inout s, at + ImageBlit::SrcLayerCount, 1);
+    put32(inout s, at + ImageBlit::SrcRight, c.source_width);
+    put32(inout s, at + ImageBlit::SrcBottom, c.source_height);
+    put32(inout s, at + ImageBlit::SrcBack, 1);
+    put32(inout s, at + ImageBlit::DstAspect, ASPECT_COLOR);
+    put32(inout s, at + ImageBlit::DstLayerCount, 1);
+    put32(inout s, at + ImageBlit::DstRight, c.width);
+    put32(inout s, at + ImageBlit::DstBottom, c.height);
+    put32(inout s, at + ImageBlit::DstBack, 1);
+}
+
+// The transitions before the blit: the source and the acquired image.
+const ACQUIRE_BARRIERS: u32 = 2;
+
+// Records the copy: transition both images, blit, then make the swapchain
+// image presentable.
+fn record(inout s: Block, c: Copy)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    check(IgnisWsi::vkResetCommandBuffer(c.command, 0), PresentCall::ResetCommandBuffer);
+    put32(inout s, PresentBlock::Begin, St::CommandBufferBeginInfo);
+    put32(inout s, PresentBlock::Begin + CommandBufferBeginInfo::Flags, COMMAND_BUFFER_ONE_TIME);
+    put_barrier(
+        inout s,
+        PresentBlock::Barriers,
+        Barrier {
+            image: c.source,
+            src_stage: STAGE_ALL_COMMANDS,
+            src_access: VK_ACCESS_MEMORY_WRITE,
+            dst_stage: STAGE_BLIT,
+            dst_access: VK_ACCESS_TRANSFER_READ,
+            old_layout: c.source_layout,
+            new_layout: IMAGE_TRANSFER_SRC_OPTIMAL,
+        },
+    );
+    // The acquire semaphore wait (at all commands) is the first scope; the
+    // transition discards the previous contents.
+    put_barrier(
+        inout s,
+        PresentBlock::Barriers + ImageMemoryBarrier2::Bytes,
+        Barrier {
+            image: c.image,
+            src_stage: STAGE_ALL_COMMANDS,
+            src_access: VK_ACCESS_NONE,
+            dst_stage: STAGE_BLIT,
+            dst_access: VK_ACCESS_TRANSFER_WRITE,
+            old_layout: IMAGE_UNDEFINED,
+            new_layout: IMAGE_TRANSFER_DST_OPTIMAL,
+        },
+    );
+    put_dependency(inout s, ACQUIRE_BARRIERS);
+    put_blit(inout s, c);
+    flush(in s);
+    check(
+        IgnisWsi::vkBeginCommandBuffer(c.command, addr(in s, PresentBlock::Begin)),
+        PresentCall::BeginCommandBuffer,
+    );
+    IgnisWsi::vkCmdPipelineBarrier2(c.command, addr(in s, PresentBlock::Dependency));
+    IgnisWsi::vkCmdBlitImage(
+        c.command,
+        c.source,
+        IMAGE_TRANSFER_SRC_OPTIMAL,
+        c.image,
+        IMAGE_TRANSFER_DST_OPTIMAL,
+        1,
+        addr(in s, PresentBlock::Blit),
+        FILTER_NEAREST,
+    );
+    put_barrier(
+        inout s,
+        PresentBlock::Barriers,
+        Barrier {
+            image: c.image,
+            src_stage: STAGE_BLIT,
+            src_access: VK_ACCESS_TRANSFER_WRITE,
+            dst_stage: STAGE_ALL_COMMANDS,
+            dst_access: VK_ACCESS_NONE,
+            old_layout: IMAGE_TRANSFER_DST_OPTIMAL,
+            new_layout: IMAGE_PRESENT_SRC,
+        },
+    );
+    put_dependency(inout s, 1);
+    flush(in s);
+    IgnisWsi::vkCmdPipelineBarrier2(c.command, addr(in s, PresentBlock::Dependency));
+    check(IgnisWsi::vkEndCommandBuffer(c.command), PresentCall::EndCommandBuffer);
+}
+
+// Submits the recorded copy: waits for the acquired image, signals the
+// image's semaphore and the fence.
+fn submit(inout s: Block, c: Copy)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let waits = PresentBlock::Waits;
+    put32(inout s, waits, St::SemaphoreSubmitInfo);
+    put64(inout s, waits + SemaphoreSubmitInfo::Semaphore, c.acquire);
+    put64(inout s, waits + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+    let signals = PresentBlock::Signals;
+    put32(inout s, signals, St::SemaphoreSubmitInfo);
+    put64(inout s, signals + SemaphoreSubmitInfo::Semaphore, c.rendered);
+    put64(inout s, signals + SemaphoreSubmitInfo::StageMask, STAGE_ALL_COMMANDS);
+    let commands = PresentBlock::Commands;
+    put32(inout s, commands, St::CommandBufferSubmitInfo);
+    put64(inout s, commands + CommandBufferSubmitInfo::CommandBuffer, c.command);
+    let info = PresentBlock::Submit;
+    put32(inout s, info, St::SubmitInfo2);
+    put32(inout s, info + SubmitInfo2::WaitCount, 1);
+    put64(inout s, info + SubmitInfo2::Waits, addr(in s, waits));
+    put32(inout s, info + SubmitInfo2::CommandBufferCount, 1);
+    put64(inout s, info + SubmitInfo2::CommandBuffers, addr(in s, commands));
+    put32(inout s, info + SubmitInfo2::SignalCount, 1);
+    put64(inout s, info + SubmitInfo2::Signals, addr(in s, signals));
+    flush(in s);
+    check(
+        IgnisWsi::vkQueueSubmit2(c.queue, 1, addr(in s, info), c.fence),
+        PresentCall::QueueSubmit,
+    );
+}
+
+fn record_and_submit(c: Copy) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(PresentBlock::Bytes);
+            let status = handle Fail[VkError] in {
+                record(inout s, c);
+                submit(inout s, c);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            };
+            release(in s);
+            status
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// The next image of the swapchain, signalling `acquire`.
+fn acquire(in d: Device, chain: u64, semaphore: u64) -> Presented eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(WORD_BYTES);
+            let rc = IgnisWsi::vkAcquireNextImageKHR(
+                d.device,
+                chain,
+                ACQUIRE_TIMEOUT_NS,
+                semaphore,
+                0,
+                addr(in s, 0),
+            );
+            pull(inout s);
+            let index = get32(in s, 0);
+            release(in s);
+            let status = if rc == VK_ERROR_OUT_OF_DATE {
+                present_error(PresentKind::OutOfDate, PresentCall::Acquire, widen_i64(rc))
+            } else if rc != VK_SUCCESS && rc != VK_SUBOPTIMAL {
+                call_error(rc, PresentCall::Acquire)
+            } else {
+                status_ok()
+            };
+            Presented { status, index }
+        } with {
+            return presented => presented,
+            raise(_, _) => Presented { status: internal_status(), index: 0 },
+        }
+    } with {
+        return presented => presented,
+        raise(_, _) => Presented { status: internal_status(), index: 0 },
+    }
+}
+
+// Queues image `index` for presentation once `rendered` is signalled.
+fn queue_present(queue: u64, chain: u64, rendered: u64, index: u32) -> VkError
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(PresentBlock::Bytes);
+            put64(inout s, PresentBlock::WaitSemaphore, rendered);
+            put64(inout s, PresentBlock::Chain, chain);
+            put32(inout s, PresentBlock::Index, index);
+            let info = PresentBlock::Info;
+            put32(inout s, info, Stype::PresentInfo);
+            put32(inout s, info + PresentInfo::WaitCount, 1);
+            put64(inout s, info + PresentInfo::Waits, addr(in s, PresentBlock::WaitSemaphore));
+            put32(inout s, info + PresentInfo::SwapchainCount, 1);
+            put64(inout s, info + PresentInfo::Swapchains, addr(in s, PresentBlock::Chain));
+            put64(inout s, info + PresentInfo::ImageIndices, addr(in s, PresentBlock::Index));
+            flush(in s);
+            let rc = IgnisWsi::vkQueuePresentKHR(queue, addr(in s, info));
+            release(in s);
+            if rc == VK_ERROR_OUT_OF_DATE {
+                present_error(PresentKind::OutOfDate, PresentCall::QueuePresent, widen_i64(rc))
+            } else if rc < 0 {
+                call_error(rc, PresentCall::QueuePresent)
+            } else {
+                status_ok()
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+fn failed(status: VkError) -> Presented {
+    Presented { status, index: 0 }
+}
+
+// Acquires an image, blits mip 0 and layer 0 of `texture` (scaled to the
+// swapchain extent, converting the format) into it and presents it. Returns
+// the image index after the copy has finished on the GPU; the presentation
+// may still be queued.
+//
+// The texture must be idle (no submitted work uses it), color, and in a
+// defined layout. It is left in `TRANSFER_SRC_OPTIMAL`, which its tracked
+// layout records. A `Pending` status means the copy may still be reading it:
+// present again or destroy the swapchain before reusing the texture.
+pub fn swapchain_present(
+    in d: Device,
+    inout chain: Swapchain,
+    inout texture: GpuTexture,
+) -> Presented eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    let source = check_source(in d, in texture);
+    if source.kind != Kind::Ok {
+        return failed(source);
+    }
+    let waited = wait_previous(in d, inout chain);
+    if waited.kind != Kind::Ok {
+        return failed(waited);
+    }
+    let layout = match texture_layout(in texture, 0, 0, 0) {
+        Option::Some(layout) => layout,
+        Option::None => IMAGE_UNDEFINED,
+    };
+    if layout == IMAGE_UNDEFINED {
+        return failed(present_error(Kind::InvalidDesc, Reason::UndefinedSource, 0));
+    }
+    let next = acquire(in d, chain.parts.chain, chain.parts.acquire);
+    if next.status.kind != Kind::Ok {
+        return next;
+    }
+    let at = widen_u64(next.index);
+    let image = match chain.parts.images.try_get(at) {
+        Option::Some(image) => image,
+        Option::None => return failed(internal_status()),
+    };
+    let rendered = match chain.parts.rendered.try_get(at) {
+        Option::Some(semaphore) => semaphore,
+        Option::None => return failed(internal_status()),
+    };
+    let info = texture_info(in texture);
+    let submitted = record_and_submit(Copy {
+        command: chain.parts.command,
+        queue: chain.parts.queue,
+        fence: chain.parts.fence,
+        acquire: chain.parts.acquire,
+        rendered,
+        source: texture_image(in texture),
+        source_layout: layout,
+        source_width: info.width,
+        source_height: info.height,
+        image,
+        width: chain.parts.width,
+        height: chain.parts.height,
+    });
+    if submitted.kind != Kind::Ok {
+        return failed(submitted);
+    }
+    let _ = texture_set_layout(inout texture, 0, 0, 0, IMAGE_TRANSFER_SRC_OPTIMAL);
+    chain.in_flight = true;
+    chain.presents = chain.presents +% 1;
+    let queued = queue_present(chain.parts.queue, chain.parts.chain, rendered, next.index);
+    // The copy is submitted even when the present fails, so wait for it first.
+    let finished = wait_previous(in d, inout chain);
+    if finished.kind != Kind::Ok {
+        return failed(finished);
+    }
+    if queued.kind != Kind::Ok {
+        return failed(queued);
+    }
+    next
+}
+
+// Waits for the queue, then destroys the swapchain, its surface and
+// synchronization objects. The window outlives it.
+pub fn swapchain_destroy(in d: Device, sink chain: Swapchain) eff [Ffi[IgnisWsi]] {
+    let Swapchain { parts, in_flight, presents } = chain;
+    release_parts(in d, in parts);
+}

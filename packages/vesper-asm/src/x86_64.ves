@@ -1,0 +1,744 @@
+// x86-64 instructions in Intel operand order, encoded as LLVM encodes
+// them.
+
+use self::emit::{
+    ERROR_BAD_OPERANDS,
+    ERROR_NONE,
+    ERROR_OUT_OF_RANGE,
+    ERROR_UNKNOWN_INSTRUCTION,
+    ERROR_UNKNOWN_LABEL,
+    FIXUP_X86_BRANCH,
+    FIXUP_X86_PCREL,
+    Fixup,
+    NO_LABEL,
+    Output,
+    PATCH_X86_REL32,
+    PATCH_X86_REL8,
+    Pending,
+    fits_signed,
+    fits_unsigned,
+    put_bytes,
+};
+use self::scan::{
+    BITS_128,
+    BITS_16,
+    BITS_32,
+    BITS_64,
+    CLASS_GPR,
+    CLASS_XMM,
+    FLAG_GS,
+    FLAG_PRE_INDEX,
+    FLAG_RIP,
+    NO_REG,
+    OPERAND_IMM,
+    OPERAND_MEM,
+    OPERAND_NONE,
+    OPERAND_REG,
+    OPERAND_SYM,
+    Operand,
+    is_word,
+    no_operand,
+    word_index,
+};
+
+// Prefixes.
+const PREFIX_NONE: u64 = 0;
+const PREFIX_OPERAND_SIZE: u64 = 0x66;
+const PREFIX_REP: u64 = 0xf3;
+const PREFIX_GS: u64 = 0x65;
+const REX_BASE: u64 = 0x40;
+const REX_W: u64 = 8;
+const REX_R: u64 = 4;
+const REX_X: u64 = 2;
+const REX_B: u64 = 1;
+
+// ModRM and SIB.
+const MODE_DIRECT: u64 = 0xc0;
+const MODE_DISP8: u64 = 0x40;
+const MODE_DISP32: u64 = 0x80;
+const RM_SIB: u64 = 4;
+const RM_RIP: u64 = 5;
+const SIB_NO_INDEX: u64 = 0x20;
+const SIB_SCALE_SHIFT: u32 = 6;
+const SIB_ABSOLUTE: u64 = 0x25;
+// rbp and r13 as a base always carry a displacement.
+const BASE_NEEDS_DISPLACEMENT: u64 = 5;
+const REGISTER_MASK: u64 = 7;
+const REGISTER_BITS: u64 = 3;
+const RAX: u64 = 0;
+
+// Opcodes. A two-byte opcode is written 0x0fXX.
+const OP_MOV_STORE: u64 = 0x89;
+const OP_MOV_LOAD: u64 = 0x8b;
+const OP_MOV_REG_IMM: u64 = 0xb8;
+const OP_MOV_RM_IMM: u64 = 0xc7;
+const OP_LEA: u64 = 0x8d;
+const OP_TEST: u64 = 0x85;
+const OP_ALU_IMM8: u64 = 0x83;
+const OP_ALU_IMM32: u64 = 0x81;
+// An ALU operation's opcodes are its base plus these.
+const ALU_STORE: u64 = 1;
+const ALU_LOAD: u64 = 3;
+const ALU_ACCUMULATOR: u64 = 5;
+const ALU_STEP: u64 = 8;
+const OP_PUSH: u64 = 0x50;
+const OP_POP: u64 = 0x58;
+const OP_GROUP5: u64 = 0xff;
+const GROUP5_CALL: u64 = 2;
+const GROUP5_JMP: u64 = 4;
+const OP_CALL_REL32: u64 = 0xe8;
+const OP_JMP_REL32: u64 = 0xe9;
+const OP_JMP_REL8: u64 = 0xeb;
+const OP_JCC_REL8: u64 = 0x70;
+const OP_JCC_REL32: u64 = 0x0f80;
+const OP_GROUP15: u64 = 0x0fae;
+const GROUP15_LDMXCSR: u64 = 2;
+const GROUP15_STMXCSR: u64 = 3;
+const OP_X87_D9: u64 = 0xd9;
+const X87_FLDCW: u64 = 5;
+const X87_FNSTCW: u64 = 7;
+const OP_MOVUPS_LOAD: u64 = 0x0f10;
+const OP_MOVUPS_STORE: u64 = 0x0f11;
+const OP_MOVAPS_LOAD: u64 = 0x0f28;
+const OP_MOVAPS_STORE: u64 = 0x0f29;
+const OP_MOVDQ_LOAD: u64 = 0x0f6f;
+const OP_MOVDQ_STORE: u64 = 0x0f7f;
+const TWO_BYTE_ESCAPE: u64 = 0x0f;
+// Instructions with no operands: a one-byte opcode, or the bytes with the
+// first one lowest.
+const OP_RET: u64 = 0xc3;
+const OP_NOP: u64 = 0x90;
+const OP_INT3: u64 = 0xcc;
+const BYTES_UD2: u64 = 0x0b0f;
+const BYTES_PAUSE: u64 = 0x90f3;
+const BYTES_CPUID: u64 = 0xa20f;
+const BYTES_RDTSC: u64 = 0x310f;
+const BYTES_LFENCE: u64 = 0xe8ae0f;
+const BYTES_MFENCE: u64 = 0xf0ae0f;
+const BYTES_SFENCE: u64 = 0xf8ae0f;
+const ONE_BYTE: u64 = 1;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+// r8 to r15 need a REX bit.
+const FIRST_EXTENDED: u64 = 8;
+const HIGH_HALF: u64 = 0xffffffff00000000;
+const OPCODE_MASK: u64 = 0xff;
+
+const IMM8_BITS: u64 = 8;
+const IMM32_BITS: u64 = 32;
+const DISPLACEMENT32_BYTES: u64 = 4;
+
+// The condition codes in the order of their numbers, and their other
+// spellings with the number each stands for.
+const CONDITIONS: Str = "jo jno jb jae je jne jbe ja js jns jp jnp jl jge jle jg";
+const ALIASES: Str = "jc jnc jnae jnb jz jnz jna jnbe jpe jpo jnge jnl jng jnle";
+
+fn alias_condition(index: u64) -> u64 {
+    if index == 0 || index == 2 {
+        2
+    } else if index == 1 || index == 3 {
+        3
+    } else if index == 4 {
+        4
+    } else if index == 5 {
+        5
+    } else if index == 6 {
+        6
+    } else if index == 7 {
+        7
+    } else {
+        // jpe jpo jnge jnl jng jnle are 10 to 15.
+        index +% 2
+    }
+}
+
+fn put_rex(inout r#out: ChunkSeq[u8], wide: bool, reg: u64, index: u64, base: u64) {
+    let mut rex: u64 = 0;
+    if wide {
+        rex = rex | REX_W;
+    }
+    if reg >= FIRST_EXTENDED {
+        rex = rex | REX_R;
+    }
+    if index != NO_REG && index >= FIRST_EXTENDED {
+        rex = rex | REX_X;
+    }
+    if base != NO_REG && base >= FIRST_EXTENDED {
+        rex = rex | REX_B;
+    }
+    if rex != 0 {
+        put_bytes(inout r#out, REX_BASE | rex, 1);
+    }
+}
+
+fn put_opcode(inout r#out: ChunkSeq[u8], opcode: u64) {
+    if opcode > OPCODE_MASK {
+        put_bytes(inout r#out, TWO_BYTE_ESCAPE, 1);
+    }
+    put_bytes(inout r#out, opcode & OPCODE_MASK, 1);
+}
+
+fn modrm(mode: u64, reg: u64, rm: u64) -> u64 {
+    mode | ((reg & REGISTER_MASK) << REGISTER_BITS) | (rm & REGISTER_MASK)
+}
+
+// A SIB byte's top bits: the power of two the index is multiplied by.
+fn scale_bits(scale: u64) -> u64 {
+    let power: u64 = if scale == 8 {
+        3
+    } else if scale == 4 {
+        2
+    } else if scale == 2 {
+        1
+    } else {
+        0
+    };
+    wrapping_shl_u64(power, SIB_SCALE_SHIFT)
+}
+
+// An instruction with a ModRM byte: `reg` in the reg field and `rm` a
+// register or memory operand.
+fn put_modrm(
+    inout r#out: Output,
+    prefix: u64,
+    wide: bool,
+    opcode: u64,
+    reg: u64,
+    in rm: Operand,
+) -> u64 {
+    if rm.kind == OPERAND_MEM && (rm.flags & FLAG_PRE_INDEX) != 0 {
+        return ERROR_BAD_OPERANDS;
+    }
+    if rm.kind == OPERAND_MEM && (rm.flags & FLAG_GS) != 0 {
+        put_bytes(inout r#out.code, PREFIX_GS, 1);
+    }
+    if prefix != PREFIX_NONE {
+        put_bytes(inout r#out.code, prefix, 1);
+    }
+    put_rex(inout r#out.code, wide, reg, rm.index, rm.reg);
+    put_opcode(inout r#out.code, opcode);
+    if rm.kind == OPERAND_REG {
+        put_bytes(inout r#out.code, modrm(MODE_DIRECT, reg, rm.reg), 1);
+        return ERROR_NONE;
+    }
+    if !fits_signed(rm.value, IMM32_BITS) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    if (rm.flags & FLAG_RIP) != 0 {
+        if rm.reg != NO_REG {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_bytes(inout r#out.code, modrm(0, reg, RM_RIP), 1);
+        put_bytes(inout r#out.code, rm.value, DISPLACEMENT32_BYTES);
+        return ERROR_NONE;
+    }
+    if rm.reg == NO_REG {
+        // Only a segment-relative address has no base.
+        if (rm.flags & FLAG_GS) == 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_bytes(inout r#out.code, modrm(0, reg, RM_SIB), 1);
+        put_bytes(inout r#out.code, SIB_ABSOLUTE, 1);
+        put_bytes(inout r#out.code, rm.value, DISPLACEMENT32_BYTES);
+        return ERROR_NONE;
+    }
+    let low = rm.reg & REGISTER_MASK;
+    let mut mode: u64 = 0;
+    let mut bytes: u64 = 0;
+    if rm.value != 0 || low == BASE_NEEDS_DISPLACEMENT {
+        if fits_signed(rm.value, IMM8_BITS) {
+            mode = MODE_DISP8;
+            bytes = 1;
+        } else {
+            mode = MODE_DISP32;
+            bytes = DISPLACEMENT32_BYTES;
+        }
+    }
+    if rm.index != NO_REG {
+        put_bytes(inout r#out.code, modrm(mode, reg, RM_SIB), 1);
+        put_bytes(inout r#out.code, scale_bits(rm.scale) | modrm(0, rm.index, low), 1);
+    } else {
+        put_bytes(inout r#out.code, modrm(mode, reg, low), 1);
+        if low == RM_SIB {
+            put_bytes(inout r#out.code, SIB_NO_INDEX | RM_SIB, 1);
+        }
+    }
+    put_bytes(inout r#out.code, rm.value, bytes);
+    ERROR_NONE
+}
+
+// An instruction whose memory operand may name a symbol (`[rip + name]`):
+// the fixup covers the displacement, which ends the instruction.
+fn put_modrm_symbol(
+    inout r#out: Output,
+    wide: bool,
+    opcode: u64,
+    reg: u64,
+    in rm: Operand,
+    label: u64,
+    statement: u64,
+) -> u64 {
+    let error = put_modrm(inout r#out, PREFIX_NONE, wide, opcode, reg, in rm);
+    if error != ERROR_NONE || rm.kind != OPERAND_MEM || rm.end == 0 {
+        return error;
+    }
+    if rm.value != 0 {
+        return ERROR_BAD_OPERANDS;
+    }
+    let end = r#out.code.len();
+    let field = end -% DISPLACEMENT32_BYTES;
+    if label == NO_LABEL {
+        r#out.fixups.push(
+            Fixup {
+                offset: field,
+                kind: FIXUP_X86_PCREL,
+                symbol_start: rm.start,
+                symbol_end: rm.end,
+            },
+        );
+    } else {
+        r#out.pending.push(
+            Pending { offset: field, end, patch: PATCH_X86_REL32, label, statement },
+        );
+    }
+    ERROR_NONE
+}
+
+fn is_gpr(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_GPR
+}
+
+fn is_xmm(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_XMM
+}
+
+// Whether `op` is memory accessed as `bits` wide, or left unsized.
+fn is_memory(in op: Operand, bits: u64) -> bool {
+    op.kind == OPERAND_MEM && (op.bits == 0 || op.bits == bits)
+}
+
+fn mov(inout r#out: Output, in dst: Operand, in src: Operand, label: u64, statement: u64) -> u64 {
+    if is_gpr(in dst) && is_gpr(in src) {
+        if dst.bits != src.bits {
+            return ERROR_BAD_OPERANDS;
+        }
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            dst.bits == BITS_64,
+            OP_MOV_STORE,
+            src.reg,
+            in dst,
+        );
+    }
+    if is_gpr(in dst) && is_memory(in src, dst.bits) {
+        return put_modrm_symbol(
+            inout r#out,
+            dst.bits == BITS_64,
+            OP_MOV_LOAD,
+            dst.reg,
+            in src,
+            label,
+            statement,
+        );
+    }
+    if is_gpr(in src) && is_memory(in dst, src.bits) {
+        if dst.end != 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            src.bits == BITS_64,
+            OP_MOV_STORE,
+            src.reg,
+            in dst,
+        );
+    }
+    if src.kind != OPERAND_IMM {
+        return ERROR_BAD_OPERANDS;
+    }
+    if is_gpr(in dst) {
+        let short = dst.bits == BITS_32;
+        if short && !fits_unsigned(src.value, IMM32_BITS) && !fits_signed(src.value, IMM32_BITS) {
+            return ERROR_OUT_OF_RANGE;
+        }
+        if !short && fits_signed(src.value, IMM32_BITS) {
+            let error = put_modrm(inout r#out, PREFIX_NONE, true, OP_MOV_RM_IMM, 0, in dst);
+            put_bytes(inout r#out.code, src.value, DISPLACEMENT32_BYTES);
+            return error;
+        }
+        put_rex(inout r#out.code, !short, 0, NO_REG, dst.reg);
+        put_bytes(inout r#out.code, OP_MOV_REG_IMM +% (dst.reg & REGISTER_MASK), 1);
+        put_bytes(inout r#out.code, src.value, dst.bits / IMM8_BITS);
+        return ERROR_NONE;
+    }
+    if dst.kind != OPERAND_MEM || (dst.bits != BITS_32 && dst.bits != BITS_64) || dst.end != 0 {
+        return ERROR_BAD_OPERANDS;
+    }
+    if !fits_immediate(src.value, dst.bits) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    let error = put_modrm(inout r#out, PREFIX_NONE, dst.bits == BITS_64, OP_MOV_RM_IMM, 0, in dst);
+    put_bytes(inout r#out.code, src.value, DISPLACEMENT32_BYTES);
+    error
+}
+
+// Whether an immediate of a `bits`-wide operation fits its four bytes: a
+// 64-bit one sign-extends them, a 32-bit one takes any pattern.
+fn fits_immediate(value: u64, bits: u64) -> bool {
+    fits_signed(value, IMM32_BITS) || (bits == BITS_32 && fits_unsigned(value, IMM32_BITS))
+}
+
+// `add or and sub xor cmp`, whose base opcode is `base`.
+fn alu(inout r#out: Output, base: u64, in dst: Operand, in src: Operand) -> u64 {
+    if is_gpr(in dst) && is_gpr(in src) {
+        if dst.bits != src.bits {
+            return ERROR_BAD_OPERANDS;
+        }
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            dst.bits == BITS_64,
+            base +% ALU_STORE,
+            src.reg,
+            in dst,
+        );
+    }
+    if is_gpr(in dst) && is_memory(in src, dst.bits) && src.end == 0 {
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            dst.bits == BITS_64,
+            base +% ALU_LOAD,
+            dst.reg,
+            in src,
+        );
+    }
+    if is_gpr(in src) && is_memory(in dst, src.bits) && dst.end == 0 {
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            src.bits == BITS_64,
+            base +% ALU_STORE,
+            src.reg,
+            in dst,
+        );
+    }
+    let sized = dst.bits == BITS_32 || dst.bits == BITS_64;
+    let target = is_gpr(in dst) || (dst.kind == OPERAND_MEM && dst.end == 0);
+    if src.kind != OPERAND_IMM || !target || !sized {
+        return ERROR_BAD_OPERANDS;
+    }
+    if !fits_immediate(src.value, dst.bits) {
+        return ERROR_OUT_OF_RANGE;
+    }
+    let wide = dst.bits == BITS_64;
+    // A 32-bit pattern with its high bit set is a negative number there, so
+    // that it too may take the one-byte form.
+    let value = if !wide && !fits_signed(src.value, IMM32_BITS) {
+        src.value | HIGH_HALF
+    } else {
+        src.value
+    };
+    if fits_signed(value, IMM8_BITS) {
+        let error = put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            wide,
+            OP_ALU_IMM8,
+            base / ALU_STEP,
+            in dst,
+        );
+        put_bytes(inout r#out.code, value, 1);
+        return error;
+    }
+    if is_gpr(in dst) && dst.reg == RAX {
+        put_rex(inout r#out.code, wide, 0, NO_REG, 0);
+        put_bytes(inout r#out.code, base +% ALU_ACCUMULATOR, 1);
+        put_bytes(inout r#out.code, value, DISPLACEMENT32_BYTES);
+        return ERROR_NONE;
+    }
+    let error = put_modrm(inout r#out, PREFIX_NONE, wide, OP_ALU_IMM32, base / ALU_STEP, in dst);
+    put_bytes(inout r#out.code, value, DISPLACEMENT32_BYTES);
+    error
+}
+
+// A `call`, `jmp` or conditional jump to a label or symbol. `short` is the
+// one-byte form's opcode (0 when there is none) and `near` the four-byte
+// one's.
+fn branch(
+    inout r#out: Output,
+    short: u64,
+    near: u64,
+    in target: Operand,
+    label: u64,
+    long: bool,
+    statement: u64,
+) -> u64 {
+    let local = label != NO_LABEL;
+    if local && short != 0 && !long {
+        put_bytes(inout r#out.code, short, 1);
+        put_bytes(inout r#out.code, 0, 1);
+        let end = r#out.code.len();
+        r#out.pending.push(
+            Pending { offset: end -% 1, end, patch: PATCH_X86_REL8, label, statement },
+        );
+        return ERROR_NONE;
+    }
+    put_opcode(inout r#out.code, near);
+    put_bytes(inout r#out.code, 0, DISPLACEMENT32_BYTES);
+    let end = r#out.code.len();
+    let field = end -% DISPLACEMENT32_BYTES;
+    if local {
+        r#out.pending.push(
+            Pending { offset: field, end, patch: PATCH_X86_REL32, label, statement },
+        );
+    } else {
+        r#out.fixups.push(
+            Fixup {
+                offset: field,
+                kind: FIXUP_X86_BRANCH,
+                symbol_start: target.start,
+                symbol_end: target.end,
+            },
+        );
+    }
+    ERROR_NONE
+}
+
+// A register or memory `call` or `jmp`.
+fn indirect(inout r#out: Output, digit: u64, in target: Operand) -> u64 {
+    let ok = (is_gpr(in target) && target.bits == BITS_64)
+        || (is_memory(in target, BITS_64) && target.end == 0);
+    if !ok {
+        return ERROR_BAD_OPERANDS;
+    }
+    put_modrm(inout r#out, PREFIX_NONE, false, OP_GROUP5, digit, in target)
+}
+
+// An SSE move between an XMM register and a 128-bit operand.
+fn vector_move(
+    inout r#out: Output,
+    prefix: u64,
+    load: u64,
+    store: u64,
+    in dst: Operand,
+    in src: Operand,
+) -> u64 {
+    if is_xmm(in dst) && (is_xmm(in src) || (is_memory(in src, BITS_128) && src.end == 0)) {
+        return put_modrm(inout r#out, prefix, false, load, dst.reg, in src);
+    }
+    if is_xmm(in src) && is_memory(in dst, BITS_128) && dst.end == 0 {
+        return put_modrm(inout r#out, prefix, false, store, src.reg, in dst);
+    }
+    ERROR_BAD_OPERANDS
+}
+
+// The bytes of an instruction with no operands, or 0 when the name is
+// none, and how many there are.
+fn plain(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    if is_word(in text, start, end, "ret") {
+        (OP_RET, ONE_BYTE)
+    } else if is_word(in text, start, end, "nop") {
+        (OP_NOP, ONE_BYTE)
+    } else if is_word(in text, start, end, "int3") {
+        (OP_INT3, ONE_BYTE)
+    } else if is_word(in text, start, end, "ud2") {
+        (BYTES_UD2, TWO_BYTES)
+    } else if is_word(in text, start, end, "pause") {
+        (BYTES_PAUSE, TWO_BYTES)
+    } else if is_word(in text, start, end, "cpuid") {
+        (BYTES_CPUID, TWO_BYTES)
+    } else if is_word(in text, start, end, "rdtsc") {
+        (BYTES_RDTSC, TWO_BYTES)
+    } else if is_word(in text, start, end, "lfence") {
+        (BYTES_LFENCE, THREE_BYTES)
+    } else if is_word(in text, start, end, "mfence") {
+        (BYTES_MFENCE, THREE_BYTES)
+    } else if is_word(in text, start, end, "sfence") {
+        (BYTES_SFENCE, THREE_BYTES)
+    } else {
+        (0, 0)
+    }
+}
+
+// The single memory operand of a control-register load or store.
+fn control(
+    inout r#out: Output,
+    opcode: u64,
+    digit: u64,
+    bits: u64,
+    in ops: ChunkSeq[Operand],
+) -> u64 {
+    let op = ops.try_get(0).unwrap_or(no_operand());
+    if ops.len() != 1 || !is_memory(in op, bits) || op.end != 0 {
+        return ERROR_BAD_OPERANDS;
+    }
+    put_modrm(inout r#out, PREFIX_NONE, false, opcode, digit, in op)
+}
+
+// Encode the instruction whose mnemonic is `text[start..end]`. `label` is
+// the label a symbol operand names (NO_LABEL for an outside symbol), and
+// `long` asks for a branch's four-byte form.
+pub fn encode(
+    in text: Slice[u8],
+    start: u64,
+    end: u64,
+    in ops: ChunkSeq[Operand],
+    label: u64,
+    long: bool,
+    statement: u64,
+    inout r#out: Output,
+) -> u64 {
+    let count = ops.len();
+    let first = ops.try_get(0).unwrap_or(no_operand());
+    let second = ops.try_get(1).unwrap_or(no_operand());
+    let (bytes, length) = plain(in text, start, end);
+    if length != 0 {
+        if count != 0 {
+            return ERROR_BAD_OPERANDS;
+        }
+        put_bytes(inout r#out.code, bytes, length);
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "push") || is_word(in text, start, end, "pop") {
+        if count != 1 || !is_gpr(in first) || first.bits != BITS_64 {
+            return ERROR_BAD_OPERANDS;
+        }
+        let base = if is_word(in text, start, end, "push") {
+            OP_PUSH
+        } else {
+            OP_POP
+        };
+        put_rex(inout r#out.code, false, 0, NO_REG, first.reg);
+        put_bytes(inout r#out.code, base +% (first.reg & REGISTER_MASK), 1);
+        return ERROR_NONE;
+    }
+    if is_word(in text, start, end, "stmxcsr") {
+        return control(inout r#out, OP_GROUP15, GROUP15_STMXCSR, BITS_32, in ops);
+    }
+    if is_word(in text, start, end, "ldmxcsr") {
+        return control(inout r#out, OP_GROUP15, GROUP15_LDMXCSR, BITS_32, in ops);
+    }
+    if is_word(in text, start, end, "fnstcw") {
+        return control(inout r#out, OP_X87_D9, X87_FNSTCW, BITS_16, in ops);
+    }
+    if is_word(in text, start, end, "fldcw") {
+        return control(inout r#out, OP_X87_D9, X87_FLDCW, BITS_16, in ops);
+    }
+    let call = is_word(in text, start, end, "call");
+    let jmp = is_word(in text, start, end, "jmp");
+    if call || jmp {
+        if count != 1 {
+            return ERROR_BAD_OPERANDS;
+        }
+        if first.kind != OPERAND_SYM {
+            let digit = if call { GROUP5_CALL } else { GROUP5_JMP };
+            return indirect(inout r#out, digit, in first);
+        }
+        if call {
+            return branch(inout r#out, 0, OP_CALL_REL32, in first, label, true, statement);
+        }
+        return branch(inout r#out, OP_JMP_REL8, OP_JMP_REL32, in first, label, long, statement);
+    }
+    let mut condition = word_index(in text, start, end, CONDITIONS);
+    if condition == NO_REG {
+        let alias = word_index(in text, start, end, ALIASES);
+        if alias != NO_REG {
+            condition = alias_condition(alias);
+        }
+    }
+    if condition != NO_REG {
+        if count != 1 || first.kind != OPERAND_SYM {
+            return ERROR_BAD_OPERANDS;
+        }
+        // A conditional jump stays inside the function.
+        if label == NO_LABEL {
+            return ERROR_UNKNOWN_LABEL;
+        }
+        return branch(
+            inout r#out,
+            OP_JCC_REL8 +% condition,
+            OP_JCC_REL32 +% condition,
+            in first,
+            label,
+            long,
+            statement,
+        );
+    }
+    if count != 2 || first.kind == OPERAND_NONE {
+        return ERROR_UNKNOWN_INSTRUCTION;
+    }
+    if is_word(in text, start, end, "mov") {
+        return mov(inout r#out, in first, in second, label, statement);
+    }
+    if is_word(in text, start, end, "lea") {
+        if !is_gpr(in first) || second.kind != OPERAND_MEM {
+            return ERROR_BAD_OPERANDS;
+        }
+        let wide = first.bits == BITS_64;
+        return put_modrm_symbol(inout r#out, wide, OP_LEA, first.reg, in second, label, statement);
+    }
+    if is_word(in text, start, end, "test") {
+        if !is_gpr(in second) || !(is_gpr(in first) || is_memory(in first, second.bits)) {
+            return ERROR_BAD_OPERANDS;
+        }
+        if first.end != 0 || (is_gpr(in first) && first.bits != second.bits) {
+            return ERROR_BAD_OPERANDS;
+        }
+        return put_modrm(
+            inout r#out,
+            PREFIX_NONE,
+            second.bits == BITS_64,
+            OP_TEST,
+            second.reg,
+            in first,
+        );
+    }
+    let operation = word_index(in text, start, end, "add or adc sbb and sub xor cmp");
+    if operation != NO_REG {
+        return alu(inout r#out, operation *% ALU_STEP, in first, in second);
+    }
+    if is_word(in text, start, end, "movaps") {
+        return vector_move(
+            inout r#out,
+            PREFIX_NONE,
+            OP_MOVAPS_LOAD,
+            OP_MOVAPS_STORE,
+            in first,
+            in second,
+        );
+    }
+    if is_word(in text, start, end, "movups") {
+        return vector_move(
+            inout r#out,
+            PREFIX_NONE,
+            OP_MOVUPS_LOAD,
+            OP_MOVUPS_STORE,
+            in first,
+            in second,
+        );
+    }
+    if is_word(in text, start, end, "movdqa") {
+        return vector_move(
+            inout r#out,
+            PREFIX_OPERAND_SIZE,
+            OP_MOVDQ_LOAD,
+            OP_MOVDQ_STORE,
+            in first,
+            in second,
+        );
+    }
+    if is_word(in text, start, end, "movdqu") {
+        return vector_move(
+            inout r#out,
+            PREFIX_REP,
+            OP_MOVDQ_LOAD,
+            OP_MOVDQ_STORE,
+            in first,
+            in second,
+        );
+    }
+    ERROR_UNKNOWN_INSTRUCTION
+}

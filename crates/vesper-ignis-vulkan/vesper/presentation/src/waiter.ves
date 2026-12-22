@@ -1,0 +1,188 @@
+// Waiting for timeline points from a Pulse epoll driver: a one-byte read of
+// each watched `SyncFd`, so GPU completion arrives through the same
+// completion interface as sockets and files. The driver arms the descriptor
+// and reads only after readiness. A `sync_file` polls readable once its
+// fence signals and the read then fails with `EINVAL` (it has no read
+// method); a bridged fd is a pipe that receives one byte. An io_uring driver
+// would issue the read at once, which fails before the fence signals.
+
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, raise_error, status_ok};
+use @vesper/pulse::{
+    EpollDriver,
+    Operation,
+    epoll_driver_close,
+    epoll_driver_new,
+    epoll_driver_pending,
+    epoll_driver_poll,
+    epoll_driver_submit,
+};
+use self::error::{PresentKind, Reason, present_error};
+use self::syncfd::{SyncFd, sync_fd_duplicate};
+
+// `EINVAL`: what reading a signalled `sync_file` answers.
+const EINVAL: u32 = 22;
+const READ_BYTE: Str = "\u{0}";
+
+// One watched descriptor: its request and the duplicate it reads. `fd` is -1
+// for a free entry.
+copy struct Watch {
+    request: u64,
+    fd: i32,
+}
+
+pub linear struct SyncFdWaiter {
+    driver: EpollDriver,
+    watches: ChunkSeq[Watch],
+}
+
+// What one `waiter_poll` found: the tokens of the fds that signalled, and the
+// first failure.
+pub struct Polled {
+    pub status: VkError,
+    pub tokens: ChunkSeq[u64],
+}
+
+// A waiter for up to `capacity` fds at once.
+pub fn waiter_new(capacity: u32) -> SyncFdWaiter eff [Ffi[PulseSys], Fail[VkError]] {
+    match epoll_driver_new(capacity) {
+        Result::Ok(driver) => SyncFdWaiter { driver, watches: ChunkSeq::new[Watch]() },
+        Result::Err(errno) => {
+            Fail::raise(
+                present_error(PresentKind::Io, Reason::WaiterCapacity, widen_i64(errno)),
+            )
+        },
+    }
+}
+
+fn free_slot(in watches: ChunkSeq[Watch]) -> Option[u64] {
+    let mut i: u64 = 0;
+    while i < watches.len() {
+        match watches.try_get(i) {
+            Option::Some(watch) => {
+                if watch.fd < 0 {
+                    return Option::Some(i);
+                }
+            },
+            Option::None => {},
+        };
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// Watches `fd` through a duplicate descriptor; `waiter_poll` reports `token`
+// once its timeline point has signalled.
+pub fn waiter_watch(inout w: SyncFdWaiter, in fd: SyncFd, token: u64) -> VkError
+    eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    let duplicate = sync_fd_duplicate(in fd);
+    if duplicate < 0 {
+        return present_error(PresentKind::Io, Reason::Duplicate, 0);
+    }
+    match epoll_driver_submit(
+        inout w.driver,
+        duplicate,
+        Operation::Read,
+        in READ_BYTE.as_bytes(),
+        0,
+        token,
+    ) {
+        Result::Ok(id) => {
+            let watch = Watch { request: id.bits, fd: duplicate };
+            match free_slot(in w.watches) {
+                Option::Some(slot) => {
+                    let _ = w.watches.try_set(slot, watch);
+                },
+                Option::None => w.watches.push(watch),
+            };
+            status_ok()
+        },
+        Result::Err(errno) => {
+            let _ = IgnisHost::close(duplicate);
+            present_error(PresentKind::Io, Reason::Poll, widen_i64(errno))
+        },
+    }
+}
+
+// Fds watched and not yet reported.
+pub fn waiter_pending(in w: SyncFdWaiter) -> u64 {
+    epoll_driver_pending(in w.driver)
+}
+
+// Closes the duplicate that request `request` read.
+fn release_watch(inout w: SyncFdWaiter, request: u64) eff [Ffi[IgnisHost]] {
+    let mut i: u64 = 0;
+    while i < w.watches.len() {
+        match w.watches.try_get(i) {
+            Option::Some(watch) => {
+                if watch.fd >= 0 && watch.request == request {
+                    let _ = IgnisHost::close(watch.fd);
+                    let _ = w.watches.try_set(i, Watch { request: 0, fd: -1 });
+                    return;
+                }
+            },
+            Option::None => {},
+        };
+        i = i +% 1;
+    }
+}
+
+// Whether a finished read means the point signalled.
+pub fn completion_status(ok: bool, bytes: u64, errno: u32) -> VkError {
+    if ok && bytes > 0 {
+        status_ok()
+    } else if ok {
+        // A bridged pipe closed without its byte.
+        present_error(PresentKind::Io, Reason::BridgeClosed, 0)
+    } else if errno == EINVAL {
+        status_ok()
+    } else {
+        present_error(PresentKind::Io, Reason::Poll, widen_i64(errno))
+    }
+}
+
+// The tokens of the fds that signalled; with `wait`, blocks until at least one
+// has, unless nothing is watched.
+pub fn waiter_poll(inout w: SyncFdWaiter, wait: bool) -> Polled
+    eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    let polled = epoll_driver_poll(inout w.driver, wait);
+    let mut tokens = ChunkSeq::new[u64]();
+    let mut status = status_ok();
+    let mut i: u64 = 0;
+    while i < polled.completions.len() {
+        match polled.completions.try_get(i) {
+            Option::Some(done) => {
+                release_watch(inout w, done.id.bits);
+                let outcome = completion_status(done.ok, done.bytes, done.errno);
+                if outcome.kind == Kind::Ok {
+                    tokens.push(done.token);
+                } else if status.kind == Kind::Ok {
+                    status = outcome;
+                }
+            },
+            Option::None => {},
+        };
+        i = i +% 1;
+    }
+    if polled.error != 0 && status.kind == Kind::Ok {
+        status = present_error(PresentKind::Io, Reason::Poll, widen_i64(polled.error));
+    }
+    Polled { status, tokens }
+}
+
+// Closes the driver and the duplicates of fds still watched.
+pub fn waiter_close(sink w: SyncFdWaiter) eff [Ffi[PulseSys], Ffi[IgnisHost]] {
+    let SyncFdWaiter { driver, watches } = w;
+    let _ = epoll_driver_close(in driver);
+    let mut i: u64 = 0;
+    while i < watches.len() {
+        match watches.try_get(i) {
+            Option::Some(watch) => {
+                if watch.fd >= 0 {
+                    let _ = IgnisHost::close(watch.fd);
+                }
+            },
+            Option::None => {},
+        };
+        i = i +% 1;
+    }
+}

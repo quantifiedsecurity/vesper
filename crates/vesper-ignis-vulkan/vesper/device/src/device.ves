@@ -60,11 +60,26 @@ use self::layout::{
     WORD_BYTES,
 };
 
+// Every bit of `Device.flags`, to clear one with `^`.
+const ALL_FLAGS: u32 = 4294967295;
+
 // The layer and extensions the instance may enable.
 const VALIDATION_LAYER: Str = "VK_LAYER_KHRONOS_validation";
 const VALIDATION_FEATURES_EXTENSION: Str = "VK_EXT_validation_features";
 // The one device extension every Ignis device needs.
 const PUSH_DESCRIPTOR_EXTENSION: Str = "VK_KHR_push_descriptor";
+// Window-system and external-handle extensions, enabled when offered. The
+// presentation package reports what a device can do from the flags they set.
+const SURFACE_EXTENSION: Str = "VK_KHR_surface";
+const XCB_SURFACE_EXTENSION: Str = "VK_KHR_xcb_surface";
+const WAYLAND_SURFACE_EXTENSION: Str = "VK_KHR_wayland_surface";
+const SWAPCHAIN_EXTENSION: Str = "VK_KHR_swapchain";
+const SEMAPHORE_FD_EXTENSION: Str = "VK_KHR_external_semaphore_fd";
+const MEMORY_FD_EXTENSION: Str = "VK_KHR_external_memory_fd";
+const DMA_BUF_EXTENSION: Str = "VK_EXT_external_memory_dma_buf";
+const FOREIGN_QUEUE_EXTENSION: Str = "VK_EXT_queue_family_foreign";
+// Room for one extension name and its NUL in a create block.
+const EXTENSION_SLOT: u64 = 40;
 const APPLICATION_NAME: Str = "vesper-ignis-vulkan";
 
 // `VK_QUEUE_TRANSFER_BIT`.
@@ -132,6 +147,17 @@ pub const FLAG_MAINTENANCE4: u32 = 8;
 pub const FLAG_EXCLUSIVE: u32 = 16;
 pub const FLAG_BUFFER_DEVICE_ADDRESS: u32 = 32;
 pub const FLAG_SCALAR_BLOCK_LAYOUT: u32 = 64;
+// `VK_KHR_swapchain` is enabled.
+pub const FLAG_SWAPCHAIN: u32 = 128;
+// The instance has `VK_KHR_xcb_surface`.
+pub const FLAG_XCB_SURFACE: u32 = 256;
+// The instance has `VK_KHR_wayland_surface`.
+pub const FLAG_WAYLAND_SURFACE: u32 = 512;
+// `VK_KHR_external_semaphore_fd` is enabled.
+pub const FLAG_SEMAPHORE_FD: u32 = 1024;
+// DMA-BUF export is enabled: external memory fds, the DMA-BUF handle type and
+// release to the foreign queue family.
+pub const FLAG_DMA_BUF: u32 = 2048;
 
 // A Vulkan 1.3 device with synchronization2, timeline semaphores, dynamic
 // rendering and push descriptors.
@@ -150,6 +176,10 @@ pub copy struct Device {
     pub max_image_array_layers: u32,
     pub max_storage_buffer_range: u32,
     pub non_coherent_atom_size: u64,
+    pub max_compute_groups_x: u32,
+    pub max_compute_groups_y: u32,
+    pub max_compute_groups_z: u32,
+    pub min_storage_buffer_offset_alignment: u64,
 }
 
 // What was selected and enabled.
@@ -288,23 +318,68 @@ fn device_extension_listing(physical: u64) -> Listing
     Listing { block: b, count }
 }
 
-// Offsets inside the instance create block.
+// Writes `name` into slot `index` of the names at `names` and points entry
+// `index` of the pointer list at `pointers` at it.
+fn put_extension(inout s: Block, pointers: u64, names: u64, index: u64, in name: Str)
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = names + index * EXTENSION_SLOT;
+    put_bytes(inout s, at, in name.as_bytes());
+    let entry = pointers + index * WORD_BYTES;
+    put64(inout s, entry, addr(in s, at));
+}
+
+// Offsets inside the instance create block, with room for four extensions.
 enum InstanceBlock: _ {
     ApplicationInfo = 0,
     CreateInfo = 48,
     Features = 112,
     FeatureList = 160,
     LayerPointer = 168,
-    ExtensionPointer = 176,
-    ApplicationName = 184,
-    LayerName = 224,
-    ExtensionName = 264,
-    Bytes = 304,
+    ApplicationName = 176,
+    LayerName = 216,
+    ExtensionPointers = 256,
+    ExtensionNames = 288,
+    Bytes = 448,
+}
+
+// The surface extensions the loader offers, as device flags: the window
+// system ones only beside `VK_KHR_surface`.
+fn surface_flags() -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let exts = instance_extension_listing(0);
+    let surface = has_name(
+        in exts.block,
+        exts.count,
+        EXTENSION_PROPERTIES_BYTES,
+        in SURFACE_EXTENSION,
+    );
+    let xcb = has_name(
+        in exts.block,
+        exts.count,
+        EXTENSION_PROPERTIES_BYTES,
+        in XCB_SURFACE_EXTENSION,
+    );
+    let wayland = has_name(
+        in exts.block,
+        exts.count,
+        EXTENSION_PROPERTIES_BYTES,
+        in WAYLAND_SURFACE_EXTENSION,
+    );
+    release(in exts.block);
+    let mut flags: u32 = 0;
+    if surface && xcb {
+        flags = flags | FLAG_XCB_SURFACE;
+    }
+    if surface && wayland {
+        flags = flags | FLAG_WAYLAND_SURFACE;
+    }
+    flags
 }
 
 // An instance of `requested` API with the validation layer when `validation`
-// holds (and synchronization validation when `sync`).
-fn create_instance(requested: u32, validation: bool, sync: bool) -> u64
+// holds (and synchronization validation when `sync`), and the surface
+// extensions named by `surfaces`.
+fn create_instance(requested: u32, validation: bool, sync: bool, surfaces: u32) -> u64
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(InstanceBlock::Bytes);
     put32(inout s, InstanceBlock::ApplicationInfo, St::ApplicationInfo);
@@ -336,19 +411,60 @@ fn create_instance(requested: u32, validation: bool, sync: bool) -> u64
             addr(in s, InstanceBlock::LayerPointer),
         );
     }
+    let mut extensions: u64 = 0;
     if sync {
-        put_bytes(
+        put_extension(
             inout s,
-            InstanceBlock::ExtensionName,
-            in VALIDATION_FEATURES_EXTENSION.as_bytes(),
+            InstanceBlock::ExtensionPointers,
+            InstanceBlock::ExtensionNames,
+            extensions,
+            in VALIDATION_FEATURES_EXTENSION,
         );
-        put64(inout s, InstanceBlock::ExtensionPointer, addr(in s, InstanceBlock::ExtensionName));
-        put32(inout s, InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledExtensionCount, 1);
+        extensions = extensions + 1;
+    }
+    if surfaces != 0 {
+        put_extension(
+            inout s,
+            InstanceBlock::ExtensionPointers,
+            InstanceBlock::ExtensionNames,
+            extensions,
+            in SURFACE_EXTENSION,
+        );
+        extensions = extensions + 1;
+    }
+    if (surfaces & FLAG_XCB_SURFACE) != 0 {
+        put_extension(
+            inout s,
+            InstanceBlock::ExtensionPointers,
+            InstanceBlock::ExtensionNames,
+            extensions,
+            in XCB_SURFACE_EXTENSION,
+        );
+        extensions = extensions + 1;
+    }
+    if (surfaces & FLAG_WAYLAND_SURFACE) != 0 {
+        put_extension(
+            inout s,
+            InstanceBlock::ExtensionPointers,
+            InstanceBlock::ExtensionNames,
+            extensions,
+            in WAYLAND_SURFACE_EXTENSION,
+        );
+        extensions = extensions + 1;
+    }
+    if extensions != 0 {
+        put32(
+            inout s,
+            InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledExtensionCount,
+            narrow_u32(extensions),
+        );
         put64(
             inout s,
             InstanceBlock::CreateInfo + InstanceCreateInfo::EnabledExtensionNames,
-            addr(in s, InstanceBlock::ExtensionPointer),
+            addr(in s, InstanceBlock::ExtensionPointers),
         );
+    }
+    if sync {
         put32(inout s, InstanceBlock::Features, St::ValidationFeatures);
         put32(inout s, InstanceBlock::Features + ValidationFeatures::EnabledCount, 1);
         put64(
@@ -383,6 +499,10 @@ copy struct Picked {
     max_image_array_layers: u32,
     max_storage_buffer_range: u32,
     non_coherent_atom_size: u64,
+    max_compute_groups_x: u32,
+    max_compute_groups_y: u32,
+    max_compute_groups_z: u32,
+    min_storage_buffer_offset_alignment: u64,
 }
 
 // Lowercase of an ASCII letter, other bytes unchanged.
@@ -445,6 +565,25 @@ enum FeatureBlock: _ {
     Bytes = 528,
 }
 
+// The optional device extensions in `exts`, as device flags.
+fn optional_flags(in exts: Listing) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let stride = EXTENSION_PROPERTIES_BYTES;
+    let mut flags: u32 = 0;
+    if has_name(in exts.block, exts.count, stride, in SWAPCHAIN_EXTENSION) {
+        flags = flags | FLAG_SWAPCHAIN;
+    }
+    if has_name(in exts.block, exts.count, stride, in SEMAPHORE_FD_EXTENSION) {
+        flags = flags | FLAG_SEMAPHORE_FD;
+    }
+    if has_name(in exts.block, exts.count, stride, in MEMORY_FD_EXTENSION)
+        && has_name(in exts.block, exts.count, stride, in DMA_BUF_EXTENSION)
+        && has_name(in exts.block, exts.count, stride, in FOREIGN_QUEUE_EXTENSION)
+    {
+        flags = flags | FLAG_DMA_BUF;
+    }
+    flags
+}
+
 // Whether `physical` can run Ignis, and the optional features it has.
 // `Option::None` carries the reason through `why`.
 fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Picked]
@@ -461,6 +600,13 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         max_image_array_layers: get32(in p, Properties2::MaxImageArrayLayers),
         max_storage_buffer_range: get32(in p, Properties2::MaxStorageBufferRange),
         non_coherent_atom_size: get64(in p, Properties2::NonCoherentAtomSize),
+        max_compute_groups_x: get32(in p, Properties2::MaxComputeWorkGroupCount),
+        max_compute_groups_y: get32(in p, Properties2::MaxComputeWorkGroupCount + U32_BYTES),
+        max_compute_groups_z: get32(in p, Properties2::MaxComputeWorkGroupCount + 2 * U32_BYTES),
+        min_storage_buffer_offset_alignment: get64(
+            in p,
+            Properties2::MinStorageBufferOffsetAlignment,
+        ),
     };
     release(in p);
     if !named {
@@ -508,12 +654,13 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         EXTENSION_PROPERTIES_BYTES,
         in PUSH_DESCRIPTOR_EXTENSION,
     );
+    let optional = optional_flags(in exts);
     release(in exts.block);
     if !push {
         why = Missing::PushDescriptor;
         return Option::None;
     }
-    Option::Some(Picked { flags, ..picked })
+    Option::Some(Picked { flags: flags | optional, ..picked })
 }
 
 // The first physical device that fits, or `Unavailable` naming the last
@@ -647,9 +794,9 @@ enum DeviceBlock: _ {
     Vulkan12 = 136,
     Vulkan13 = 344,
     CreateInfo = 424,
-    ExtensionPointer = 496,
-    ExtensionName = 504,
-    Bytes = 536,
+    ExtensionPointers = 496,
+    ExtensionNames = 544,
+    Bytes = 784,
 }
 
 // Distinct family indices among `families`, in order.
@@ -673,6 +820,32 @@ fn family_of(f: Families, index: u32) -> Family {
     } else {
         f.direct
     }
+}
+
+// Lists the extensions a device with `flags` enables, and returns how many.
+fn put_device_extensions(inout s: Block, flags: u32) -> u64
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let pointers: u64 = DeviceBlock::ExtensionPointers;
+    let names: u64 = DeviceBlock::ExtensionNames;
+    put_extension(inout s, pointers, names, 0, in PUSH_DESCRIPTOR_EXTENSION);
+    let mut n: u64 = 1;
+    if (flags & FLAG_SWAPCHAIN) != 0 {
+        put_extension(inout s, pointers, names, n, in SWAPCHAIN_EXTENSION);
+        n = n + 1;
+    }
+    if (flags & FLAG_SEMAPHORE_FD) != 0 {
+        put_extension(inout s, pointers, names, n, in SEMAPHORE_FD_EXTENSION);
+        n = n + 1;
+    }
+    if (flags & FLAG_DMA_BUF) != 0 {
+        put_extension(inout s, pointers, names, n, in MEMORY_FD_EXTENSION);
+        n = n + 1;
+        put_extension(inout s, pointers, names, n, in DMA_BUF_EXTENSION);
+        n = n + 1;
+        put_extension(inout s, pointers, names, n, in FOREIGN_QUEUE_EXTENSION);
+        n = n + 1;
+    }
+    n
 }
 
 // A device on `p` with the queues of `families` and the features Ignis
@@ -726,14 +899,17 @@ fn create_device(in p: Picked, families: Families) -> u64
         DeviceBlock::CreateInfo + DeviceCreateInfo::QueueCreateInfos,
         addr(in s, DeviceBlock::QueueInfos),
     );
-    put32(inout s, DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledExtensionCount, 1);
+    let extensions = put_device_extensions(inout s, p.flags);
+    put32(
+        inout s,
+        DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledExtensionCount,
+        narrow_u32(extensions),
+    );
     put64(
         inout s,
         DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledExtensionNames,
-        addr(in s, DeviceBlock::ExtensionPointer),
+        addr(in s, DeviceBlock::ExtensionPointers),
     );
-    put64(inout s, DeviceBlock::ExtensionPointer, addr(in s, DeviceBlock::ExtensionName));
-    put_bytes(inout s, DeviceBlock::ExtensionName, in PUSH_DESCRIPTOR_EXTENSION.as_bytes());
     flush(in s);
     let mut handle = block_new(WORD_BYTES);
     let rc = IgnisVk::vkCreateDevice(
@@ -794,9 +970,10 @@ pub fn open(in config: DeviceConfig) -> Device
         release(in exts.block);
         release(in name);
     }
-    let instance = create_instance(requested, validation, sync);
+    let surfaces = surface_flags();
+    let instance = create_instance(requested, validation, sync, surfaces);
     handle Fail[VkError] in {
-        open_on(instance, requested, validation, sync, in config)
+        open_on(instance, requested, validation, sync, surfaces, in config)
     } with {
         return d => d,
         raise(e, k) => {
@@ -811,12 +988,17 @@ fn open_on(
     requested: u32,
     validation: bool,
     sync: bool,
+    surfaces: u32,
     in config: DeviceConfig,
 ) -> Device eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let picked = pick_physical(instance, in config);
+    let mut picked = pick_physical(instance, in config);
+    // A swapchain needs a surface extension on the instance.
+    if surfaces == 0 {
+        picked.flags = picked.flags & (ALL_FLAGS ^ FLAG_SWAPCHAIN);
+    }
     let families = pick_families(picked.physical);
     let device = create_device(in picked, families);
-    let mut flags = picked.flags;
+    let mut flags = picked.flags | surfaces;
     if validation {
         flags = flags | FLAG_VALIDATION;
     }
@@ -849,6 +1031,10 @@ fn open_on(
         max_image_array_layers: picked.max_image_array_layers,
         max_storage_buffer_range: picked.max_storage_buffer_range,
         non_coherent_atom_size: picked.non_coherent_atom_size,
+        max_compute_groups_x: picked.max_compute_groups_x,
+        max_compute_groups_y: picked.max_compute_groups_y,
+        max_compute_groups_z: picked.max_compute_groups_z,
+        min_storage_buffer_offset_alignment: picked.min_storage_buffer_offset_alignment,
     }
 }
 

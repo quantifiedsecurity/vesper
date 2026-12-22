@@ -1,0 +1,725 @@
+// Display hand-off as DMA-BUFs: a linear-tiled RGBA8 texture whose memory is
+// exported as a file descriptor and given to a GTK picture. The descriptor
+// keeps the allocation alive after the texture is destroyed, and the image is
+// not reused, so no release fence is needed from the compositor.
+
+use @vesper/ignis-vulkan-device::cmem::{
+    Block,
+    addr,
+    block_new,
+    flush,
+    get32,
+    get64,
+    pull,
+    put32,
+    put64,
+    release,
+};
+use @vesper/ignis-vulkan-device::device::{
+    Device,
+    FLAG_DMA_BUF,
+    has_flag,
+    is_concurrent,
+    memory_type,
+    sharing_families,
+};
+use @vesper/ignis-vulkan-device::error::{
+    Desc,
+    Kind,
+    VkError,
+    check,
+    internal_status,
+    raise_error,
+    status_ok,
+};
+use @vesper/ignis-vulkan-device::layout::{
+    DependencyInfo,
+    Header,
+    IMAGE_TYPE_2D,
+    ImageCreateInfo,
+    ImageMemoryBarrier2,
+    ImageUsage,
+    ImageViewCreateInfo,
+    MemoryAllocateInfo,
+    MemoryProperty,
+    MemoryRequirements,
+    SAMPLE_COUNT_1,
+    SHARING_CONCURRENT,
+    SHARING_EXCLUSIVE,
+    St,
+    U32_BYTES,
+    VIEW_TYPE_2D,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
+    MAX_TEXTURE_EXTENT,
+    TextureInfo,
+    texture_adopt_exportable,
+    texture_export_memory,
+    texture_image,
+    texture_info,
+    texture_info_new,
+};
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, vk_format};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    STAGE_ALL_COMMANDS,
+    STAGE_NONE,
+    VK_ACCESS_MEMORY_WRITE,
+    VK_ACCESS_NONE,
+};
+use self::error::{PresentCall, PresentKind, Reason, present_error};
+use self::layout::{
+    Chained,
+    ExternalImageProperties,
+    HANDLE_DMA_BUF,
+    ImageFormatInfo,
+    ImageFormatProperties,
+    MEMORY_EXPORTABLE,
+    MemoryGetFd,
+    QUEUE_FAMILY_FOREIGN,
+    Stype,
+    Subresource,
+    SubresourceLayout,
+    TILING_LINEAR,
+    VK_ERROR_FORMAT_NOT_SUPPORTED,
+};
+use self::xcb::RTLD_NOW;
+
+// `DRM_FORMAT_ABGR8888`: little-endian R, G, B, A bytes ("AB24").
+pub const DRM_FORMAT_ABGR8888: u32 = 0x34324241;
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+const GTK_LIBRARY: Str = "libgtk-4.so.1";
+// `RTLD_DEFAULT`: the process's global symbols, where `close` is.
+const RTLD_DEFAULT: u64 = 0;
+const PLANE: u32 = 0;
+const PLANE_COUNT: u32 = 1;
+const MAX_U32_VALUE: u64 = 4294967295;
+
+// Offsets inside the image creation block.
+enum ImageBlock: _ {
+    FormatInfo = 0,
+    ExternalInfo = 40,
+    Properties = 72,
+    ExternalProperties = 120,
+    CreateInfo = 152,
+    ExternalImage = 240,
+    Families = 272,
+    Requirements = 288,
+    Allocate = 312,
+    Dedicated = 344,
+    Export = 376,
+    View = 408,
+    Handle = 488,
+    MemoryOut = 496,
+    ViewOut = 504,
+    Bytes = 512,
+}
+
+// Offsets inside the plane export block.
+enum PlaneBlock: _ {
+    Subresource = 0,
+    Layout = 16,
+    GetFd = 56,
+    FdOut = 88,
+    Bytes = 96,
+}
+
+// Offsets inside the release barrier block.
+enum ReleaseBlock: _ {
+    Barrier = 0,
+    Dependency = 96,
+    Bytes = 160,
+}
+
+// The exported single plane, whose descriptor the holder owns.
+pub linear struct DmaBufFrame {
+    fd: i32,
+    width: u32,
+    height: u32,
+    offset: u32,
+    stride: u32,
+}
+
+// The handles of an export texture being made.
+struct Made {
+    image: u64,
+    memory: u64,
+    view: u64,
+}
+
+// Whether the device can export a linear `width` x `height` RGBA8 image of
+// `usage` as a DMA-BUF.
+fn check_exportable(in d: Device, inout s: Block, width: u32, height: u32, usage: u32)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = ImageBlock::FormatInfo;
+    put32(inout s, info, Stype::ImageFormatInfo2);
+    put64(inout s, info + Header::PNext, addr(in s, ImageBlock::ExternalInfo));
+    put32(inout s, info + ImageFormatInfo::Format, vk_format(Format::Rgba8Unorm));
+    put32(inout s, info + ImageFormatInfo::ImageType, IMAGE_TYPE_2D);
+    put32(inout s, info + ImageFormatInfo::Tiling, TILING_LINEAR);
+    put32(inout s, info + ImageFormatInfo::Usage, usage);
+    put32(inout s, ImageBlock::ExternalInfo, Stype::ExternalImageFormatInfo);
+    put32(inout s, ImageBlock::ExternalInfo + Chained::HandleTypes, HANDLE_DMA_BUF);
+    put32(inout s, ImageBlock::Properties, Stype::ImageFormatProperties2);
+    put64(
+        inout s,
+        ImageBlock::Properties + Header::PNext,
+        addr(in s, ImageBlock::ExternalProperties),
+    );
+    put32(inout s, ImageBlock::ExternalProperties, Stype::ExternalImageFormatProperties);
+    flush(in s);
+    let rc = IgnisWsi::vkGetPhysicalDeviceImageFormatProperties2(
+        d.physical,
+        addr(in s, info),
+        addr(in s, ImageBlock::Properties),
+    );
+    if rc == VK_ERROR_FORMAT_NOT_SUPPORTED {
+        raise_error(PresentKind::Unsupported, Reason::DmaBufExport, widen_i64(rc));
+    }
+    check(rc, PresentCall::ImageFormatProperties);
+    pull(inout s);
+    let max_width = get32(in s, ImageBlock::Properties + ImageFormatProperties::MaxWidth);
+    let max_height = get32(in s, ImageBlock::Properties + ImageFormatProperties::MaxHeight);
+    let features = get32(in s, ImageBlock::ExternalProperties + ExternalImageProperties::Features);
+    if max_width < width || max_height < height || (features & MEMORY_EXPORTABLE) == 0 {
+        raise_error(PresentKind::Unsupported, Reason::DmaBufExport, 0);
+    }
+}
+
+fn create_image(in d: Device, inout s: Block, inout made: Made, width: u32, height: u32, usage: u32)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = ImageBlock::CreateInfo;
+    put32(inout s, ImageBlock::ExternalImage, Stype::ExternalMemoryImageCreateInfo);
+    put32(inout s, ImageBlock::ExternalImage + Chained::HandleTypes, HANDLE_DMA_BUF);
+    put32(inout s, info, St::ImageCreateInfo);
+    put64(inout s, info + Header::PNext, addr(in s, ImageBlock::ExternalImage));
+    put32(inout s, info + ImageCreateInfo::ImageType, IMAGE_TYPE_2D);
+    put32(inout s, info + ImageCreateInfo::Format, vk_format(Format::Rgba8Unorm));
+    put32(inout s, info + ImageCreateInfo::Width, width);
+    put32(inout s, info + ImageCreateInfo::Height, height);
+    put32(inout s, info + ImageCreateInfo::Depth, 1);
+    put32(inout s, info + ImageCreateInfo::MipLevels, 1);
+    put32(inout s, info + ImageCreateInfo::ArrayLayers, 1);
+    put32(inout s, info + ImageCreateInfo::Samples, SAMPLE_COUNT_1);
+    put32(inout s, info + ImageCreateInfo::Tiling, TILING_LINEAR);
+    put32(inout s, info + ImageCreateInfo::Usage, usage);
+    put32(inout s, info + ImageCreateInfo::InitialLayout, IMAGE_UNDEFINED);
+    if is_concurrent(in d) {
+        let families = sharing_families(in d);
+        put32(inout s, info + ImageCreateInfo::SharingMode, SHARING_CONCURRENT);
+        put32(inout s, info + ImageCreateInfo::QueueFamilyIndexCount, narrow_u32(families.len()));
+        put64(
+            inout s,
+            info + ImageCreateInfo::QueueFamilyIndices,
+            addr(in s, ImageBlock::Families),
+        );
+        for i in 0..families.len() {
+            put32(inout s, ImageBlock::Families + i * U32_BYTES, families[i]);
+        }
+    } else {
+        put32(inout s, info + ImageCreateInfo::SharingMode, SHARING_EXCLUSIVE);
+    }
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateImage(d.device, addr(in s, info), 0, addr(in s, ImageBlock::Handle)),
+        PresentCall::CreateImage,
+    );
+    pull(inout s);
+    made.image = get64(in s, ImageBlock::Handle);
+}
+
+// Dedicated, exportable memory for the image, device-local where the device
+// has it.
+fn allocate_memory(in d: Device, inout s: Block, inout made: Made)
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[LibC],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow],
+    ] {
+    IgnisWsi::vkGetImageMemoryRequirements(
+        d.device,
+        made.image,
+        addr(in s, ImageBlock::Requirements),
+    );
+    pull(inout s);
+    let need = get64(in s, ImageBlock::Requirements + MemoryRequirements::Size);
+    let bits = get32(in s, ImageBlock::Requirements + MemoryRequirements::MemoryTypeBits);
+    let index = match memory_type(in d, bits, MemoryProperty::DeviceLocal) {
+        Option::Some(index) => index,
+        Option::None => match memory_type(in d, bits, 0) {
+            Option::Some(index) => index,
+            Option::None => {
+                raise_error(Kind::NoMemoryType, 0, 0);
+                0
+            },
+        },
+    };
+    let allocate = ImageBlock::Allocate;
+    put32(inout s, allocate, St::MemoryAllocateInfo);
+    put64(inout s, allocate + MemoryAllocateInfo::PNext, addr(in s, ImageBlock::Dedicated));
+    put64(inout s, allocate + MemoryAllocateInfo::AllocationSize, need);
+    put32(inout s, allocate + MemoryAllocateInfo::MemoryTypeIndex, index);
+    put32(inout s, ImageBlock::Dedicated, Stype::MemoryDedicatedAllocateInfo);
+    put64(inout s, ImageBlock::Dedicated + Header::PNext, addr(in s, ImageBlock::Export));
+    put64(inout s, ImageBlock::Dedicated + Chained::Image, made.image);
+    put32(inout s, ImageBlock::Export, Stype::ExportMemoryAllocateInfo);
+    put32(inout s, ImageBlock::Export + Chained::HandleTypes, HANDLE_DMA_BUF);
+    flush(in s);
+    check(
+        IgnisWsi::vkAllocateMemory(
+            d.device,
+            addr(in s, allocate),
+            0,
+            addr(in s, ImageBlock::MemoryOut),
+        ),
+        PresentCall::AllocateMemory,
+    );
+    pull(inout s);
+    made.memory = get64(in s, ImageBlock::MemoryOut);
+    check(
+        IgnisWsi::vkBindImageMemory(d.device, made.image, made.memory, 0),
+        PresentCall::BindImageMemory,
+    );
+}
+
+fn create_view(in d: Device, inout s: Block, inout made: Made)
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let view = ImageBlock::View;
+    put32(inout s, view, St::ImageViewCreateInfo);
+    put64(inout s, view + ImageViewCreateInfo::Image, made.image);
+    put32(inout s, view + ImageViewCreateInfo::ViewType, VIEW_TYPE_2D);
+    put32(inout s, view + ImageViewCreateInfo::Format, vk_format(Format::Rgba8Unorm));
+    put32(inout s, view + ImageViewCreateInfo::AspectMask, ASPECT_COLOR);
+    put32(inout s, view + ImageViewCreateInfo::LevelCount, 1);
+    put32(inout s, view + ImageViewCreateInfo::LayerCount, 1);
+    flush(in s);
+    check(
+        IgnisWsi::vkCreateImageView(d.device, addr(in s, view), 0, addr(in s, ImageBlock::ViewOut)),
+        PresentCall::CreateImageView,
+    );
+    pull(inout s);
+    made.view = get64(in s, ImageBlock::ViewOut);
+}
+
+fn make(in d: Device, inout made: Made, width: u32, height: u32, usage: u32) -> VkError
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(ImageBlock::Bytes);
+            let status = handle Fail[VkError] in {
+                check_exportable(in d, inout s, width, height, usage);
+                create_image(in d, inout s, inout made, width, height, usage);
+                allocate_memory(in d, inout s, inout made);
+                create_view(in d, inout s, inout made);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            };
+            release(in s);
+            status
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// A linear `width` x `height` RGBA8 texture whose memory can be exported:
+// a copy source, and a color attachment when `attachment` (for mesh
+// rendering) else a storage image. A device or driver that cannot export
+// exactly that is `PresentKind::Unsupported`. Destroy it with
+// `texture_destroy`.
+pub fn export_texture_create(in d: Device, width: u32, height: u32, attachment: bool) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[LibC], Fail[VkError]] {
+    if !has_flag(in d, FLAG_DMA_BUF) {
+        raise_error(PresentKind::Unsupported, Reason::DmaBufExport, 0);
+    }
+    let limit = if d.max_image_dimension_2d < MAX_TEXTURE_EXTENT {
+        d.max_image_dimension_2d
+    } else {
+        MAX_TEXTURE_EXTENT
+    };
+    if width == 0 || height == 0 || width > limit || height > limit {
+        raise_error(Kind::InvalidDesc, Reason::DmaBufExtent, widen_i64(width));
+    }
+    let drawn = if attachment {
+        ImageUsage::ColorAttachment
+    } else {
+        ImageUsage::Storage
+    };
+    let usage: u32 = ImageUsage::TransferSrc | drawn;
+    let mut made = Made { image: 0, memory: 0, view: 0 };
+    let status = make(in d, inout made, width, height, usage);
+    if status.kind != Kind::Ok {
+        IgnisWsi::vkDestroyImageView(d.device, made.view, 0);
+        IgnisWsi::vkDestroyImage(d.device, made.image, 0);
+        IgnisWsi::vkFreeMemory(d.device, made.memory, 0);
+        raise_error(status.kind, status.detail, status.code);
+    }
+    texture_adopt_exportable(
+        made.image,
+        made.view,
+        made.memory,
+        texture_info_new(width, height),
+        usage,
+    )
+}
+
+// Records the release of the export image to the foreign queue family, from
+// `TRANSFER_SRC_OPTIMAL` to `GENERAL`, in a command buffer of `family`. The
+// consumer of the DMA-BUF reads it after the submission finishes.
+pub fn record_export_release(command: u64, image: u64, family: u32) -> VkError
+    eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut s = block_new(ReleaseBlock::Bytes);
+            let at = ReleaseBlock::Barrier;
+            put32(inout s, at, St::ImageMemoryBarrier2);
+            put64(inout s, at + ImageMemoryBarrier2::SrcStage, STAGE_ALL_COMMANDS);
+            put64(inout s, at + ImageMemoryBarrier2::SrcAccess, VK_ACCESS_MEMORY_WRITE);
+            put64(inout s, at + ImageMemoryBarrier2::DstStage, STAGE_NONE);
+            put64(inout s, at + ImageMemoryBarrier2::DstAccess, VK_ACCESS_NONE);
+            put32(inout s, at + ImageMemoryBarrier2::OldLayout, IMAGE_TRANSFER_SRC_OPTIMAL);
+            put32(inout s, at + ImageMemoryBarrier2::NewLayout, IMAGE_GENERAL);
+            put32(inout s, at + ImageMemoryBarrier2::SrcQueueFamily, family);
+            put32(inout s, at + ImageMemoryBarrier2::DstQueueFamily, QUEUE_FAMILY_FOREIGN);
+            put64(inout s, at + ImageMemoryBarrier2::Image, image);
+            put32(inout s, at + ImageMemoryBarrier2::Aspect, ASPECT_COLOR);
+            put32(inout s, at + ImageMemoryBarrier2::MipCount, 1);
+            put32(inout s, at + ImageMemoryBarrier2::LayerCount, 1);
+            let dependency = ReleaseBlock::Dependency;
+            put32(inout s, dependency, St::DependencyInfo);
+            put32(inout s, dependency + DependencyInfo::ImageBarrierCount, 1);
+            put64(inout s, dependency + DependencyInfo::ImageBarriers, addr(in s, at));
+            flush(in s);
+            IgnisWsi::vkCmdPipelineBarrier2(command, addr(in s, dependency));
+            release(in s);
+            status_ok()
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+// The plane's offset, row pitch and descriptor.
+copy struct Plane {
+    status: VkError,
+    fd: i32,
+    offset: u32,
+    stride: u32,
+}
+
+fn plane_failed(status: VkError) -> Plane {
+    Plane { status, fd: -1, offset: 0, stride: 0 }
+}
+
+fn export_plane(in d: Device, image: u64, memory: u64) -> Plane eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                let mut s = block_new(PlaneBlock::Bytes);
+                let get = match IgnisWsi::load_vkGetMemoryFdKHR(
+                    d.device,
+                    in "vkGetMemoryFdKHR".as_bytes(),
+                ) {
+                    Result::Ok(f) => f,
+                    Result::Err(_) => {
+                        release(in s);
+                        return plane_failed(
+                            present_error(PresentKind::Unsupported, Reason::DmaBufExport, 0),
+                        );
+                    },
+                };
+                put32(inout s, PlaneBlock::Subresource + Subresource::Aspect, ASPECT_COLOR);
+                flush(in s);
+                IgnisWsi::vkGetImageSubresourceLayout(
+                    d.device,
+                    image,
+                    addr(in s, PlaneBlock::Subresource),
+                    addr(in s, PlaneBlock::Layout),
+                );
+                pull(inout s);
+                let offset = get64(in s, PlaneBlock::Layout + SubresourceLayout::Offset);
+                let stride = get64(in s, PlaneBlock::Layout + SubresourceLayout::RowPitch);
+                if offset > MAX_U32_VALUE || stride > MAX_U32_VALUE {
+                    release(in s);
+                    return plane_failed(present_error(Kind::Limit, Reason::PlaneLayout, 0));
+                }
+                let info = PlaneBlock::GetFd;
+                put32(inout s, info, Stype::MemoryGetFdInfo);
+                put64(inout s, info + MemoryGetFd::Memory, memory);
+                put32(inout s, info + MemoryGetFd::HandleType, HANDLE_DMA_BUF);
+                flush(in s);
+                let rc = IgnisWsi::vkGetMemoryFdKHR(
+                    get,
+                    d.device,
+                    addr(in s, info),
+                    addr(in s, PlaneBlock::FdOut),
+                );
+                pull(inout s);
+                let fd = wrapping_i32(widen_i64(get32(in s, PlaneBlock::FdOut)));
+                release(in s);
+                check(rc, PresentCall::GetMemoryFd);
+                if fd < 0 {
+                    plane_failed(
+                        present_error(PresentKind::Unsupported, Reason::DmaBufHandle, 0),
+                    )
+                } else {
+                    Plane {
+                        status: status_ok(),
+                        fd,
+                        offset: wrapping_u32(offset),
+                        stride: wrapping_u32(stride),
+                    }
+                }
+            } with {
+                return plane => plane,
+                raise(e, k) => plane_failed(e),
+            }
+        } with {
+            return plane => plane,
+            raise(_, _) => plane_failed(internal_status()),
+        }
+    } with {
+        return plane => plane,
+        raise(_, _) => plane_failed(internal_status()),
+    }
+}
+
+// Exports the memory of a texture from `export_texture_create`. Call it after
+// the submission holding the release (`record_export_release`) has finished.
+pub fn export_frame(in d: Device, in texture: GpuTexture) -> DmaBufFrame
+    eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError]] {
+    let memory = match texture_export_memory(in texture) {
+        Option::Some(memory) => memory,
+        Option::None => {
+            raise_error(Kind::InvalidDesc, Reason::DmaBufExport, 0);
+            0
+        },
+    };
+    let info = texture_info(in texture);
+    let plane = export_plane(in d, texture_image(in texture), memory);
+    if plane.status.kind != Kind::Ok {
+        raise_error(plane.status.kind, plane.status.detail, plane.status.code);
+    }
+    DmaBufFrame {
+        fd: plane.fd,
+        width: info.width,
+        height: info.height,
+        offset: plane.offset,
+        stride: plane.stride,
+    }
+}
+
+pub fn frame_fd(in f: DmaBufFrame) -> i32 {
+    f.fd
+}
+
+pub fn frame_width(in f: DmaBufFrame) -> u32 {
+    f.width
+}
+
+pub fn frame_height(in f: DmaBufFrame) -> u32 {
+    f.height
+}
+
+pub fn frame_offset(in f: DmaBufFrame) -> u32 {
+    f.offset
+}
+
+pub fn frame_stride(in f: DmaBufFrame) -> u32 {
+    f.stride
+}
+
+pub fn frame_close(sink f: DmaBufFrame) eff [Ffi[IgnisHost]] {
+    let DmaBufFrame { fd, width, height, offset, stride } = f;
+    let _ = IgnisHost::close(fd);
+}
+
+fn has_symbol(library: u64, name: Str) -> bool eff [Ffi[IgnisHost]] {
+    match IgnisHost::lookup(library, in name.as_bytes()) {
+        Result::Ok(address) => address != 0,
+        Result::Err(_) => false,
+    }
+}
+
+// Every GTK function `frame_set_picture` calls, checked before anything is
+// created.
+fn has_gtk(library: u64) -> bool eff [Ffi[IgnisHost]] {
+    has_symbol(library, "gdk_dmabuf_texture_builder_new")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_display")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_width")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_height")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_fourcc")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_modifier")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_n_planes")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_fd")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_stride")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_set_offset")
+        && has_symbol(library, "gdk_dmabuf_texture_builder_build")
+        && has_symbol(library, "g_object_unref")
+        && has_symbol(library, "gtk_widget_get_display")
+        && has_symbol(library, "gtk_picture_set_paintable")
+}
+
+fn set_word(library: u64, object: u64, name: Str, value: u32) eff [Ffi[IgnisHost]] {
+    match IgnisHost::load_gtk_set_word(library, in name.as_bytes()) {
+        Result::Ok(f) => {
+            let _ = IgnisHost::GtkSetWord(f, object, value);
+        },
+        Result::Err(_) => {},
+    };
+}
+
+fn set_object(library: u64, object: u64, name: Str, value: u64) eff [Ffi[IgnisHost]] {
+    match IgnisHost::load_gtk_set_object(library, in name.as_bytes()) {
+        Result::Ok(f) => {
+            let _ = IgnisHost::GtkSetObject(f, object, value);
+        },
+        Result::Err(_) => {},
+    };
+}
+
+fn set_plane_word(library: u64, object: u64, name: Str, value: u32) eff [Ffi[IgnisHost]] {
+    match IgnisHost::load_gtk_set_plane_word(library, in name.as_bytes()) {
+        Result::Ok(f) => {
+            let _ = IgnisHost::GtkSetPlaneWord(f, object, PLANE, value);
+        },
+        Result::Err(_) => {},
+    };
+}
+
+fn unref(library: u64, object: u64) eff [Ffi[IgnisHost]] {
+    match IgnisHost::load_gtk_unref(library, in "g_object_unref".as_bytes()) {
+        Result::Ok(f) => {
+            let _ = IgnisHost::GtkUnref(f, object);
+        },
+        Result::Err(_) => {},
+    };
+}
+
+fn get_object(library: u64, object: u64, name: Str) -> u64 eff [Ffi[IgnisHost]] {
+    match IgnisHost::load_gtk_get(library, in name.as_bytes()) {
+        Result::Ok(f) => IgnisHost::GtkGet(f, object),
+        Result::Err(_) => 0,
+    }
+}
+
+// What `build_picture` needs of a frame.
+copy struct Picture {
+    picture: u64,
+    fd: i32,
+    width: u32,
+    height: u32,
+    offset: u32,
+    stride: u32,
+    // The address of `close`, the texture's destroy notify.
+    close: u64,
+}
+
+// Builds a GDK texture over the plane and sets it on the picture. On success
+// the texture owns `fd` and closes it through `close`; on failure the caller
+// still does.
+fn build_picture(library: u64, p: Picture) -> VkError eff [Ffi[IgnisHost]] {
+    let builder = match IgnisHost::load_gtk_new(
+        library,
+        in "gdk_dmabuf_texture_builder_new".as_bytes(),
+    ) {
+        Result::Ok(f) => IgnisHost::GtkNew(f),
+        Result::Err(_) => 0,
+    };
+    if builder == 0 {
+        return present_error(PresentKind::Unsupported, Reason::GtkBuilder, 0);
+    }
+    let display = get_object(library, p.picture, "gtk_widget_get_display");
+    set_object(library, builder, "gdk_dmabuf_texture_builder_set_display", display);
+    set_word(library, builder, "gdk_dmabuf_texture_builder_set_width", p.width);
+    set_word(library, builder, "gdk_dmabuf_texture_builder_set_height", p.height);
+    set_word(library, builder, "gdk_dmabuf_texture_builder_set_fourcc", DRM_FORMAT_ABGR8888);
+    set_object(library, builder, "gdk_dmabuf_texture_builder_set_modifier", DRM_FORMAT_MOD_LINEAR);
+    set_word(library, builder, "gdk_dmabuf_texture_builder_set_n_planes", PLANE_COUNT);
+    match IgnisHost::load_gtk_set_plane_fd(
+        library,
+        in "gdk_dmabuf_texture_builder_set_fd".as_bytes(),
+    ) {
+        Result::Ok(f) => {
+            let _ = IgnisHost::GtkSetPlaneFd(f, builder, PLANE, p.fd);
+        },
+        Result::Err(_) => {},
+    };
+    set_plane_word(library, builder, "gdk_dmabuf_texture_builder_set_stride", p.stride);
+    set_plane_word(library, builder, "gdk_dmabuf_texture_builder_set_offset", p.offset);
+    let texture = match IgnisHost::load_gtk_build(
+        library,
+        in "gdk_dmabuf_texture_builder_build".as_bytes(),
+    ) {
+        Result::Ok(f) => IgnisHost::GtkBuild(f, builder, p.close, wrapping_u64(widen_i64(p.fd)), 0),
+        Result::Err(_) => 0,
+    };
+    unref(library, builder);
+    if texture == 0 {
+        return present_error(PresentKind::Unsupported, Reason::DmaBufImport, 0);
+    }
+    set_object(library, p.picture, "gtk_picture_set_paintable", texture);
+    unref(library, texture);
+    status_ok()
+}
+
+// Hands the frame to a `GtkPicture` (GTK 4.14 and later). On failure the
+// widget keeps its previous paintable. GTK releases the descriptor, even if
+// the widget outlives the Vulkan device.
+//
+// Call it on the GTK main thread with a live `GtkPicture` of the process's
+// `libgtk-4.so.1`.
+pub fn frame_set_picture(sink f: DmaBufFrame, picture: u64) -> VkError eff [Ffi[IgnisHost]] {
+    let DmaBufFrame { fd, width, height, offset, stride } = f;
+    if picture == 0 || width == 0 || height == 0 || stride == 0 {
+        let _ = IgnisHost::close(fd);
+        return present_error(Kind::InvalidDesc, Reason::Picture, 0);
+    }
+    let library = match IgnisHost::dlopen(in GTK_LIBRARY.as_bytes(), RTLD_NOW) {
+        Result::Ok(library) => library,
+        Result::Err(_) => 0,
+    };
+    let close = match IgnisHost::lookup(RTLD_DEFAULT, in "close".as_bytes()) {
+        Result::Ok(address) => address,
+        Result::Err(_) => 0,
+    };
+    if library == 0 || close == 0 || !has_gtk(library) {
+        if library != 0 {
+            let _ = IgnisHost::dlclose(library);
+        }
+        let _ = IgnisHost::close(fd);
+        return present_error(PresentKind::Io, Reason::GtkLibrary, 0);
+    }
+    // GTK reads descriptor 0 as an unset plane, unlike the kernel.
+    let mut plane_fd = fd;
+    if fd == 0 {
+        plane_fd = IgnisHost::dup(fd);
+        let _ = IgnisHost::close(fd);
+    }
+    let status = build_picture(
+        library,
+        Picture { picture, fd: plane_fd, width, height, offset, stride, close },
+    );
+    if status.kind != Kind::Ok {
+        let _ = IgnisHost::close(plane_fd);
+    }
+    let _ = IgnisHost::dlclose(library);
+    status
+}

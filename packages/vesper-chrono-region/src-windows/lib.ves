@@ -1,0 +1,256 @@
+// Tracked regions and page snapshots on Windows.
+//
+// A region is allocated with `MEM_WRITE_WATCH`: the kernel records the pages
+// written, by any code, and `GetWriteWatch` reads and clears the record. No
+// handler runs.
+//
+// Every function that returns a `u64` status returns 0 or an operating system
+// error number.
+
+const OK: u64 = 0;
+// The limit of the Unix implementation's `region_new`, which this one does
+// not have.
+pub const REGION_LIMIT: u64 = 4294967296;
+pub const REGION_CAPACITY: u64 = 32740;
+const WORD_BYTES: u64 = 8;
+const MIN_PAGE_BYTES: u64 = 4096;
+const PAGE_SIZE_SHIFT: u64 = 32;
+const MAX_U64: u64 = 18446744073709551615;
+// `NULL` for the address arguments of the allocation calls.
+const ANY_ADDRESS: u64 = 0;
+
+const MECHANISM_WRITE_WATCH: u64 = 3;
+
+// A region's own record: what `region_new` returns the address of.
+const REGION_BYTES: u64 = 32;
+const REGION_BASE: u64 = 0;
+const REGION_LEN: u64 = 8;
+const REGION_PAGE: u64 = 16;
+const REGION_ARMED: u64 = 24;
+
+// A snapshot's record: its lock, references, length, then the bytes.
+const SNAPSHOT_LOCK: u64 = 0;
+const SNAPSHOT_REFS: u64 = 8;
+const SNAPSHOT_LEN: u64 = 16;
+const SNAPSHOT_HEADER_BYTES: u64 = 24;
+
+fn load(address: u64) -> u64 eff [Ffi[TrackedSys]] {
+    let mut word: u64 = 0;
+    TrackedSys::load_word(inout word, address, WORD_BYTES);
+    word
+}
+
+fn store(address: u64, value: u64) eff [Ffi[TrackedSys]] {
+    TrackedSys::store_word(address, in value, WORD_BYTES);
+}
+
+fn allocate(len: u64) -> u64 eff [Ffi[TrackedSys]] {
+    TrackedSys::HeapAlloc(TrackedSys::GetProcessHeap(), TrackedSys::HEAP_ZERO_MEMORY, len)
+}
+
+fn release(address: u64) eff [Ffi[TrackedSys]] {
+    let _ = TrackedSys::HeapFree(TrackedSys::GetProcessHeap(), 0, address);
+}
+
+fn load_into(address: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
+    let process = TrackedSys::GetCurrentProcess();
+    let (copied, error) = TrackedSys::load_bytes(process, address, inout bytes, ANY_ADDRESS);
+    if copied == 0 {
+        return widen_u64(error);
+    }
+    OK
+}
+
+pub fn region_page_size() -> u64 eff [Ffi[TrackedSys]] {
+    let mut info = TrackedSys::SystemInfo { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0 };
+    TrackedSys::GetSystemInfo(inout info);
+    wrapping_shr_u64(info.w0, PAGE_SIZE_SHIFT)
+}
+
+// Allocate at least `len` bytes, rounded up to whole pages, zeroed and not
+// armed.
+pub fn region_new(len: u64, inout handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    let page = region_page_size();
+    if len == 0 || len > MAX_U64 -% page {
+        return TrackedSys::ERROR_INVALID_PARAMETER;
+    }
+    let mapped = (len +% page -% 1) & (MAX_U64 ^ (page -% 1));
+    let (base, error) = TrackedSys::VirtualAlloc(
+        ANY_ADDRESS,
+        mapped,
+        TrackedSys::MEM_RESERVE | TrackedSys::MEM_COMMIT | TrackedSys::MEM_WRITE_WATCH,
+        TrackedSys::PAGE_READWRITE,
+    );
+    if base == 0 {
+        return widen_u64(error);
+    }
+    // Windows materialises a demand-zero page on its first access, a read
+    // included, and the watch reports that page as written; writing every
+    // page now keeps later reads out of the record.
+    TrackedSys::RtlZeroMemory(base, mapped);
+    let record = allocate(REGION_BYTES);
+    if record == 0 {
+        let _ = TrackedSys::VirtualFree(base, 0, TrackedSys::MEM_RELEASE);
+        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+    }
+    store(record +% REGION_BASE, base);
+    store(record +% REGION_LEN, mapped);
+    store(record +% REGION_PAGE, page);
+    store(record +% REGION_ARMED, 0);
+    handle = record;
+    OK
+}
+
+// Release the region. No thread may still be writing to it.
+pub fn region_free(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    let _ = TrackedSys::VirtualFree(load(handle +% REGION_BASE), 0, TrackedSys::MEM_RELEASE);
+    release(handle);
+    OK
+}
+
+pub fn region_base(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    load(handle +% REGION_BASE)
+}
+
+pub fn region_len(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    load(handle +% REGION_LEN)
+}
+
+pub fn region_mechanism(handle: u64) -> u64 {
+    MECHANISM_WRITE_WATCH
+}
+
+// The kernel records writes without a fault the process sees.
+pub fn region_faults(handle: u64) -> u64 {
+    0
+}
+
+// Start an epoch: forget every recorded write and track from now.
+pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    let (failed, error) = TrackedSys::ResetWriteWatch(region_base(handle), region_len(handle));
+    if failed != 0 {
+        return widen_u64(error);
+    }
+    store(handle +% REGION_ARMED, 1);
+    OK
+}
+
+// Append the indices of the pages written since the epoch started, ascending,
+// and start the next epoch. An unarmed region is armed and reports nothing.
+pub fn region_take_dirty(handle: u64, inout pages: ChunkSeq[u64]) -> u64 eff [Ffi[TrackedSys]] {
+    if load(handle +% REGION_ARMED) == 0 {
+        return region_arm(handle);
+    }
+    let base = region_base(handle);
+    let len = region_len(handle);
+    let shift = trailing_zeros_u64(load(handle +% REGION_PAGE));
+    let capacity = wrapping_shr_u64(len, shift);
+    let addresses = allocate(capacity *% WORD_BYTES);
+    if addresses == 0 {
+        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+    }
+    let mut count = capacity;
+    let mut granularity: u32 = 0;
+    let (status, error) = TrackedSys::GetWriteWatch(
+        TrackedSys::WRITE_WATCH_FLAG_RESET,
+        base,
+        len,
+        addresses,
+        inout count,
+        inout granularity,
+    );
+    if status != 0 {
+        release(addresses);
+        return widen_u64(error);
+    }
+    for i in 0..count {
+        // Ascending; a finer granularity than the page reports a page twice.
+        let index = wrapping_shr_u64(load(addresses +% i *% WORD_BYTES) -% base, shift);
+        if pages.is_empty() || pages.try_get(pages.len() -% 1).unwrap_or(0) != index {
+            pages.push(index);
+        }
+    }
+    release(addresses);
+    OK
+}
+
+fn outside(handle: u64, offset: u64, len: u64) -> bool eff [Ffi[TrackedSys]] {
+    let mapped = region_len(handle);
+    offset > mapped || len > mapped -% offset
+}
+
+// Fill `bytes` from the region at `offset`.
+pub fn region_read(handle: u64, offset: u64, inout bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
+    if outside(handle, offset, bytes.len()) {
+        return TrackedSys::ERROR_INVALID_PARAMETER;
+    }
+    load_into(region_base(handle) +% offset, inout bytes)
+}
+
+// Copy `bytes` into the region at `offset`, tracked like any other store.
+pub fn region_write(handle: u64, offset: u64, in bytes: Slice[u8]) -> u64 eff [Ffi[TrackedSys]] {
+    if outside(handle, offset, bytes.len()) {
+        return TrackedSys::ERROR_INVALID_PARAMETER;
+    }
+    TrackedSys::store_bytes(region_base(handle) +% offset, in bytes);
+    OK
+}
+
+// An immutable copy of `len` bytes of whole pages at `offset`. It stays valid
+// after the region changes or is freed.
+pub fn snapshot_new(handle: u64, offset: u64, len: u64, inout snapshot: u64) -> u64
+    eff [Ffi[TrackedSys]] {
+    let page_mask = load(handle +% REGION_PAGE) -% 1;
+    if len == 0
+        || outside(handle, offset, len)
+        || (offset & page_mask) != 0
+        || (len & page_mask) != 0
+    {
+        return TrackedSys::ERROR_INVALID_PARAMETER;
+    }
+    let record = allocate(SNAPSHOT_HEADER_BYTES +% len);
+    if record == 0 {
+        return TrackedSys::ERROR_NOT_ENOUGH_MEMORY;
+    }
+    // The zeroed lock word is an unlocked `SRWLOCK`.
+    store(record +% SNAPSHOT_REFS, 1);
+    store(record +% SNAPSHOT_LEN, len);
+    TrackedSys::copy(record +% SNAPSHOT_HEADER_BYTES, region_base(handle) +% offset, len);
+    snapshot = record;
+    OK
+}
+
+// Another reference to the same immutable bytes.
+pub fn snapshot_share(snapshot: u64, inout shared: u64) -> u64 eff [Ffi[TrackedSys]] {
+    TrackedSys::AcquireSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    store(snapshot +% SNAPSHOT_REFS, load(snapshot +% SNAPSHOT_REFS) +% 1);
+    TrackedSys::ReleaseSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    shared = snapshot;
+    OK
+}
+
+// 1 when the two snapshots are the same bytes in memory, else 0.
+pub fn snapshot_same(left: u64, right: u64) -> u64 {
+    if left == right { 1 } else { 0 }
+}
+
+// Fill `bytes` from the snapshot at `offset`.
+pub fn snapshot_read(snapshot: u64, offset: u64, inout bytes: Slice[u8]) -> u64
+    eff [Ffi[TrackedSys]] {
+    let len = load(snapshot +% SNAPSHOT_LEN);
+    if offset > len || bytes.len() > len -% offset {
+        return TrackedSys::ERROR_INVALID_PARAMETER;
+    }
+    load_into(snapshot +% SNAPSHOT_HEADER_BYTES +% offset, inout bytes)
+}
+
+pub fn snapshot_free(snapshot: u64) -> u64 eff [Ffi[TrackedSys]] {
+    TrackedSys::AcquireSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    let remaining = load(snapshot +% SNAPSHOT_REFS) -% 1;
+    store(snapshot +% SNAPSHOT_REFS, remaining);
+    TrackedSys::ReleaseSRWLockExclusive(snapshot +% SNAPSHOT_LOCK);
+    if remaining == 0 {
+        release(snapshot);
+    }
+    OK
+}

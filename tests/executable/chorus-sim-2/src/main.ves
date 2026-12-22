@@ -2,6 +2,7 @@
 // 0, or the check that failed.
 use @vesper/chorus::raft::{RaftCfg};
 use @vesper/chorus-sim::{
+    Journal,
     RaftRunReport,
     RunFault,
     default_cfg,
@@ -10,6 +11,8 @@ use @vesper/chorus-sim::{
     same_journal,
 };
 use @vesper/chorus::wire::{QuorumKind, RaftEntry, ViolKind, raft_config_of};
+use @vesper/simpulse::Ev;
+use @vesper/simpulse-journal::{JOURNAL_LOADED, put_journal, read_journal};
 
 const FAILED_SWEEP: u64 = 1;
 const FAILED_SWEEP_PROGRESS: u64 = 2;
@@ -21,6 +24,7 @@ const FAILED_MEMBERSHIP: u64 = 7;
 const FAILED_CONFIG_OF: u64 = 8;
 const FAILED_REFUSAL: u64 = 9;
 const FAILED_REMOVED_SERVERS: u64 = 10;
+const FAILED_JOURNAL_FILE: u64 = 11;
 
 // The seeds of each sweep.
 const QUORUM_SEEDS: u64 = 300;
@@ -102,6 +106,21 @@ fn pinned_quorum_seed() -> u64 eff [Ffi[DurableOs]] {
     0
 }
 
+// `journal` written as JSON and read back; with no events and no version when
+// the text does not load.
+fn saved_and_loaded(in journal: Journal) -> Journal {
+    let mut text = ChunkSeq::new[u8]();
+    put_journal(inout text, journal.version, journal.seed, in journal.events.as_slice());
+    let mut events = ChunkSeq::new[Ev]();
+    let loaded = read_journal(in text.as_slice(), inout events);
+    let version = if loaded.status == JOURNAL_LOADED {
+        loaded.version
+    } else {
+        0
+    };
+    Journal { version, seed: loaded.seed, events }
+}
+
 fn replays_bit_identically(nodes: u64, seed: u64) -> u64 eff [Ffi[DurableOs]] {
     let cfg = default_cfg(nodes);
     let a = run_cluster(seed, in cfg);
@@ -116,6 +135,15 @@ fn replays_bit_identically(nodes: u64, seed: u64) -> u64 eff [Ffi[DurableOs]] {
     let c = replay_cluster(seed, in cfg, in a.journal);
     if !clean(in c) || c.digest != a.digest || !same_journal(in c.journal, in a.journal) {
         return FAILED_REPLAY;
+    }
+    // The journal saved as JSON and loaded again replays too.
+    let loaded = saved_and_loaded(in a.journal);
+    if !same_journal(in loaded, in a.journal) {
+        return FAILED_JOURNAL_FILE;
+    }
+    let from_file = replay_cluster(seed, in cfg, in loaded);
+    if !clean(in from_file) || from_file.digest != a.digest {
+        return FAILED_JOURNAL_FILE;
     }
     let other = run_cluster(seed +% 1, in cfg);
     if other.digest == a.digest {

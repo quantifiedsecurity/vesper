@@ -1,0 +1,1723 @@
+// Submission of planned frames.
+//
+// A `Submission` is the planner's queue streams in the flat form of
+// `@vesper/ignis-vulkan::stream`. A `Backend` owns one timeline per planner
+// queue, orders the streams into `vkQueueSubmit2` batches, records each batch
+// with the planner's barriers (split barriers become events), queue family
+// ownership transfers and the frame's pass work, and reports the planner's
+// signals as they complete.
+//
+// Each batch also signals a second semaphore of its timeline with its own
+// number; a command pool is reused once that semaphore reaches the last batch
+// recorded from it.
+
+use @vesper/ignis-vulkan::format::{aspect, aspects, has_stencil, plane_count, planes};
+use @vesper/ignis-vulkan::ownership::{Owner, Transfer, Use, plan};
+use @vesper/ignis-vulkan::ranges::{Touch, barrier_range, is_whole};
+use @vesper/ignis-vulkan::schedule::{Reached, ScheduleError, Segment, StreamRec, schedule};
+use @vesper/ignis-vulkan::split::{
+    ROLE_BEGIN,
+    ROLE_END,
+    ROLE_PLAIN,
+    SplitError,
+    pair,
+    role,
+    role_pair,
+};
+use @vesper/ignis-vulkan::stream::{
+    BarrierRec,
+    CMD_BARRIERS,
+    CMD_EXECUTE,
+    CMD_SIGNAL,
+    CMD_WAIT,
+    Cmd,
+    row,
+};
+use @vesper/ignis-vulkan::translate::{
+    BufferBarrier,
+    BufferBarrier2,
+    IMAGE_UNDEFINED,
+    ImageBarrier2,
+    LAYOUT_UNDEFINED,
+    QueueCaps,
+    REMAINING,
+    STAGE_ALL_COMMANDS,
+    STAGE_HOST,
+    STAGE_NONE,
+    TextureBarrier,
+    TranslateError,
+    VK_ACCESS_MEMORY_READ,
+    VK_ACCESS_MEMORY_WRITE,
+    VK_ACCESS_NONE,
+    buffer_barrier,
+    caps_events,
+    caps_new,
+    filter_buffer_barrier,
+    filter_image_barrier,
+    image_barrier,
+};
+use self::device::{Device, FLAG_EXCLUSIVE, FLAG_SEPARATE_DEPTH_STENCIL, Family, family_for};
+use self::error::{Call, Kind, VkError, check, internal_status, is_ok, raise_error, status_ok};
+use self::layout::{ACCESS_HOST_READ, QUEUE_FAMILY_IGNORED, WHOLE_SIZE};
+use self::objects::{
+    command_buffer_allocate,
+    event_create,
+    event_destroy,
+    event_reset,
+    pool_create,
+    pool_destroy,
+    pool_reset,
+};
+use self::queue::{
+    Barrier,
+    BufferDep,
+    Deps,
+    EventDeps,
+    ImageDep,
+    Op,
+    Point,
+    Queue,
+    Recording,
+    Timeline,
+    queue_of,
+    record_append,
+    record_begin,
+    record_end,
+    recording_new,
+    submit,
+    timeline_completed,
+    timeline_create,
+    timeline_destroy,
+    timeline_wait,
+    wait_idle,
+};
+use self::work::{
+    Bind,
+    Frame,
+    TextureRef,
+    Work,
+    dispatch_bind,
+    frame_buffer_ref,
+    frame_texture_ref,
+    frame_work,
+    layout_slot,
+    pass_touches,
+    record_work,
+};
+
+// Timelines a backend can own.
+const MAX_TIMELINES: u64 = 16;
+// Planner signals that may be waiting for `backend_poll`.
+const MAX_PENDING_SIGNALS: u64 = 4096;
+// Split barriers one stream may have.
+const MAX_SPLIT_PAIRS: u64 = 4096;
+// A resource's ownership id is twice its planner index, plus one for textures.
+const RESOURCE_KINDS: u64 = 2;
+
+pub struct Submission {
+    pub streams: ChunkSeq[StreamRec],
+    pub cmds: ChunkSeq[Cmd],
+    pub barriers: ChunkSeq[BarrierRec],
+}
+
+pub fn submission_new() -> Submission {
+    Submission {
+        streams: ChunkSeq::new[StreamRec](),
+        cmds: ChunkSeq::new[Cmd](),
+        barriers: ChunkSeq::new[BarrierRec](),
+    }
+}
+
+// What a submission recorded.
+pub copy struct SubmitStats {
+    pub split_events: u64,
+    // Split barriers recorded as one barrier, on queues without events.
+    pub collapsed_splits: u64,
+    pub narrowed_buffer_barriers: u64,
+    // Barriers whose masks were reduced to what the queue can execute.
+    pub filtered_barriers: u64,
+    pub ownership_transfers: u64,
+}
+
+fn no_stats() -> SubmitStats {
+    SubmitStats {
+        split_events: 0,
+        collapsed_splits: 0,
+        narrowed_buffer_barriers: 0,
+        filtered_barriers: 0,
+        ownership_transfers: 0,
+    }
+}
+
+// The outcome of `backend_submit`. A failure that is not `uncertain` submitted
+// nothing; an uncertain one may have submitted some batches, and the frame's
+// resources stay in use until the device is idle.
+pub copy struct SubmitResult {
+    pub status: VkError,
+    pub uncertain: bool,
+    pub stats: SubmitStats,
+}
+
+pub copy struct TimelineState {
+    pub kind: u32,
+    pub family: Family,
+    pub queue: Queue,
+    // Signalled by the planner's signals.
+    pub planner: Timeline,
+    // Signalled by every batch with its number.
+    pub batches: Timeline,
+    // The highest planner value submitted for signalling.
+    pub submitted: u64,
+    pub batch_count: u64,
+}
+
+copy struct Pool {
+    timeline: u64,
+    pool: u64,
+    // The batch number whose completion frees the pool.
+    free_at: u64,
+}
+
+// A command buffer or event of pool `pool`.
+copy struct Member {
+    pool: u64,
+    handle: u64,
+}
+
+pub linear struct Backend {
+    timelines: ChunkSeq[TimelineState],
+    pools: ChunkSeq[Pool],
+    buffers: ChunkSeq[Member],
+    events: ChunkSeq[Member],
+    pending: ChunkSeq[Point],
+    // How many of `pending` were reported.
+    reported: u64,
+    lost: bool,
+}
+
+fn no_state() -> TimelineState {
+    TimelineState {
+        kind: 0,
+        family: Family { index: 0, count: 0, flags: 0 },
+        queue: Queue { raw: 0, family: 0 },
+        planner: Timeline { semaphore: 0 },
+        batches: Timeline { semaphore: 0 },
+        submitted: 0,
+        batch_count: 0,
+    }
+}
+
+fn state_at(in timelines: Slice[TimelineState], index: u64) -> TimelineState
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    match timelines.try_get(index) {
+        Option::Some(t) => t,
+        Option::None => {
+            raise_error(Kind::Unbound, 0, wrapping_i64(index));
+            no_state()
+        },
+    }
+}
+
+fn destroy_timelines(in d: Device, in timelines: Slice[TimelineState]) eff [Ffi[IgnisVk]] {
+    for i in 0..timelines.len() {
+        match timelines.try_get(i) {
+            Option::Some(t) => {
+                timeline_destroy(in d, t.planner);
+                timeline_destroy(in d, t.batches);
+            },
+            Option::None => {},
+        };
+    }
+}
+
+fn add_timeline(in d: Device, kind: u32, inout timelines: ChunkSeq[TimelineState])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let family = family_for(in d, kind);
+    let queue = queue_of(in d, kind);
+    let planner = timeline_create(in d);
+    let batches = handle Fail[VkError] in {
+        timeline_create(in d)
+    } with {
+        return made => made,
+        raise(e, k) => {
+            timeline_destroy(in d, planner);
+            raise_error(e.kind, e.detail, e.code);
+            Timeline { semaphore: 0 }
+        },
+    };
+    timelines.push(TimelineState {
+        kind,
+        family,
+        queue,
+        planner,
+        batches,
+        submitted: 0,
+        batch_count: 0,
+    });
+}
+
+// One timeline per entry of `kinds`, the planner queue kinds in the order the
+// planner numbers its queues.
+pub fn backend_new(in d: Device, in kinds: Slice[u32]) -> Backend
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if kinds.len() == 0 || kinds.len() > MAX_TIMELINES {
+        raise_error(Kind::Limit, 0, wrapping_i64(kinds.len()));
+    }
+    let mut timelines = ChunkSeq::new[TimelineState]();
+    for i in 0..kinds.len() {
+        let kind = kinds[i];
+        handle Fail[VkError] in {
+            add_timeline(in d, kind, inout timelines);
+        } with {
+            return done => done,
+            raise(e, k) => {
+                destroy_timelines(in d, in timelines.as_slice());
+                raise_error(e.kind, e.detail, e.code);
+            },
+        };
+    }
+    Backend {
+        timelines,
+        pools: ChunkSeq::new[Pool](),
+        buffers: ChunkSeq::new[Member](),
+        events: ChunkSeq::new[Member](),
+        pending: ChunkSeq::new[Point](),
+        reported: 0,
+        lost: false,
+    }
+}
+
+// The timeline of planner queue `index`, for code that exports or waits on
+// its semaphores.
+pub fn backend_timeline(in b: Backend, index: u64) -> Option[TimelineState] {
+    b.timelines.try_get(index)
+}
+
+// Waits for the device, then destroys everything the backend owns. The caller
+// has closed whatever it exported from the backend's semaphores.
+pub fn backend_destroy(in d: Device, sink b: Backend) -> VkError eff [Ffi[IgnisVk]] {
+    let idle = wait_idle(in d);
+    let Backend { timelines, pools, buffers, events, pending, reported, lost } = b;
+    for i in 0..events.len() {
+        match events.try_get(i) {
+            Option::Some(e) => event_destroy(in d, e.handle),
+            Option::None => {},
+        };
+    }
+    for i in 0..pools.len() {
+        match pools.try_get(i) {
+            Option::Some(p) => pool_destroy(in d, p.pool),
+            Option::None => {},
+        };
+    }
+    destroy_timelines(in d, in timelines.as_slice());
+    idle
+}
+
+// The planner signals submitted and not yet reported.
+pub fn backend_pending(in b: Backend) -> u64 {
+    b.pending.len() -% b.reported
+}
+
+// The completed planner signals in submission order, at most `max`.
+pub copy struct PollStep {
+    pub status: VkError,
+    pub completed: bool,
+    pub point: Point,
+}
+
+fn idle_step(status: VkError) -> PollStep {
+    PollStep { status, completed: false, point: Point { semaphore: 0, value: 0 } }
+}
+
+// Drops the reported signals once they are at least half of `pending`, so that
+// the queue of a backend that always has work in flight stays bounded.
+fn discard_reported(inout b.{pending, reported}: Backend) {
+    let kept = b.pending.len() -% b.reported;
+    if b.reported < kept {
+        return;
+    }
+    for i in 0..kept {
+        match b.pending.try_get(b.reported +% i) {
+            Option::Some(point) => {
+                let _ = b.pending.try_set(i, point);
+            },
+            Option::None => {},
+        };
+    }
+    b.pending.truncate(kept);
+    b.reported = 0;
+}
+
+// The next planner signal in submission order when it has completed. Signals
+// are reported strictly in order, since later ones may depend on earlier ones.
+pub fn backend_poll(in d: Device, inout b: Backend) -> PollStep eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let point = match b.pending.try_get(b.reported) {
+        Option::Some(point) => point,
+        Option::None => return idle_step(status_ok()),
+    };
+    let done = timeline_completed(in d, Timeline { semaphore: point.semaphore });
+    if !is_ok(done.status) {
+        if done.status.kind == Kind::DeviceLost {
+            b.lost = true;
+        }
+        return idle_step(done.status);
+    }
+    if done.value < point.value {
+        return idle_step(status_ok());
+    }
+    b.reported = b.reported +% 1;
+    discard_reported(inout b.{pending, reported});
+    PollStep { status: status_ok(), completed: true, point }
+}
+
+// Blocks until every submitted batch has completed or `timeout_ns` passes on
+// one queue (`Kind::Timeout`).
+pub fn backend_wait_idle(in d: Device, in b: Backend, timeout_ns: u64) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = status_ok();
+    for i in 0..b.timelines.len() {
+        match b.timelines.try_get(i) {
+            Option::Some(t) => {
+                if t.batch_count > 0 && is_ok(status) {
+                    let last = Point { semaphore: t.batches.semaphore, value: t.batch_count };
+                    status = timeline_wait(in d, last, timeout_ns);
+                }
+            },
+            Option::None => {},
+        };
+    }
+    status
+}
+
+// The tables a submission is translated with.
+struct Splits {
+    roles: ChunkSeq[u32],
+    pair_of: ChunkSeq[u64],
+    pairs: ChunkSeq[BarrierRec],
+    // Stream-local index of the command holding each pair's end half.
+    end_command: ChunkSeq[u64],
+    // Each stream's run of `pairs`.
+    first_pair: ChunkSeq[u64],
+    pair_count: ChunkSeq[u64],
+}
+
+fn split_code(err: SplitError) -> i64 {
+    match err {
+        SplitError::Paired => 0,
+        SplitError::Malformed => 1,
+        SplitError::Reopened => 2,
+        SplitError::UnmatchedEnd => 3,
+        SplitError::Mismatch => 4,
+        SplitError::UnmatchedBegin => 5,
+    }
+}
+
+fn schedule_code(err: ScheduleError) -> i64 {
+    match err {
+        ScheduleError::Scheduled => 0,
+        ScheduleError::ScratchUnsupported => 1,
+        ScheduleError::UnknownTimeline => 2,
+        ScheduleError::NonMonotonicSignal => 3,
+        ScheduleError::Stalled => 4,
+    }
+}
+
+fn cmd_at(in cmds: Slice[Cmd], i: u64) -> Cmd
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    match cmds.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => {
+            raise_error(Kind::Unbound, 0, wrapping_i64(i));
+            Cmd { kind: CMD_WAIT, a: 0, b: 0 }
+        },
+    }
+}
+
+fn stream_at(in s: Submission, i: u64) -> StreamRec
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    match s.streams.try_get(i) {
+        Option::Some(r) => r,
+        Option::None => {
+            raise_error(Kind::Unbound, 0, wrapping_i64(i));
+            StreamRec { timeline: 0, first: 0, count: 0 }
+        },
+    }
+}
+
+fn number_at(in values: Slice[u64], i: u64) -> u64 {
+    match values.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn small_at(in values: Slice[u32], i: u64) -> u32 {
+    match values.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn split_stream(in s: Submission, stream: StreamRec, inout splits: Splits)
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let commands = s.cmds.as_slice();
+    let paired = pair(
+        in commands[stream.first..stream.first + stream.count],
+        in s.barriers.as_slice(),
+    );
+    if paired.err != SplitError::Paired {
+        raise_error(Kind::Barrier, 0, split_code(paired.err));
+    }
+    if paired.pairs.len() > MAX_SPLIT_PAIRS {
+        raise_error(Kind::Limit, 0, wrapping_i64(paired.pairs.len()));
+    }
+    let base = splits.pairs.len();
+    splits.first_pair.push(base);
+    splits.pair_count.push(paired.pairs.len());
+    for i in 0..paired.pairs.len() {
+        match paired.pairs.try_get(i) {
+            Option::Some(p) => splits.pairs.push(p),
+            Option::None => {},
+        };
+        splits.end_command.push(number_at(in paired.end_command.as_slice(), i));
+    }
+    for c in 0..stream.count {
+        let command = cmd_at(in commands, stream.first + c);
+        if command.kind == CMD_BARRIERS {
+            for k in 0..command.b {
+                let at = command.a + k;
+                let _ = splits.roles.try_set(at, role(in paired, at));
+                let _ = splits.pair_of.try_set(at, base + role_pair(in paired, at));
+            }
+        }
+    }
+}
+
+fn split_all(in s: Submission) -> Splits
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut splits = Splits {
+        roles: ChunkSeq::new[u32](),
+        pair_of: ChunkSeq::new[u64](),
+        pairs: ChunkSeq::new[BarrierRec](),
+        end_command: ChunkSeq::new[u64](),
+        first_pair: ChunkSeq::new[u64](),
+        pair_count: ChunkSeq::new[u64](),
+    };
+    for i in 0..s.barriers.len() {
+        splits.roles.push(ROLE_PLAIN);
+        splits.pair_of.push(0);
+    }
+    for i in 0..s.streams.len() {
+        split_stream(in s, stream_at(in s, i), inout splits);
+    }
+    splits
+}
+
+// Where a stream's batches are recorded.
+struct Slots {
+    // Per segment: the command buffer, or 0 when the batch needs none.
+    command: ChunkSeq[u64],
+    // Per stream: its pool, and the events of its split pairs from
+    // `first_event`.
+    pool: ChunkSeq[u64],
+    events: ChunkSeq[u64],
+}
+
+fn timeline_of(in s: Submission, segment: Segment) -> u64
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    stream_at(in s, segment.stream).timeline
+}
+
+fn is_last(in order: Slice[Segment], i: u64) -> bool {
+    let stream = match order.try_get(i) {
+        Option::Some(seg) => seg.stream,
+        Option::None => return false,
+    };
+    let mut later = i +% 1;
+    while later < order.len() {
+        match order.try_get(later) {
+            Option::Some(seg) => {
+                if seg.stream == stream {
+                    return false;
+                }
+            },
+            Option::None => {},
+        };
+        later = later +% 1;
+    }
+    true
+}
+
+fn releases(in transfers: Slice[Transfer], segment: u64) -> bool {
+    for i in 0..transfers.len() {
+        match transfers.try_get(i) {
+            Option::Some(t) => {
+                if t.released && t.release_in == segment {
+                    return true;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    false
+}
+
+fn needs_commands(in order: Slice[Segment], in transfers: Slice[Transfer], i: u64) -> bool {
+    match order.try_get(i) {
+        Option::Some(seg) => seg.body > 0 || is_last(in order, i) || releases(in transfers, i),
+        Option::None => false,
+    }
+}
+
+// A pool of `timeline` that no pending batch uses and this submission has not
+// taken, creating one when all are busy.
+fn free_pool(in d: Device, inout b: Backend, timeline: u64, in taken: Slice[u64]) -> u64
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let state = state_at(in b.timelines.as_slice(), timeline);
+    let done = timeline_completed(in d, state.batches);
+    if !is_ok(done.status) {
+        raise_error(done.status.kind, done.status.detail, done.status.code);
+    }
+    for i in 0..b.pools.len() {
+        let pool = b.pools[i];
+        let mut used = false;
+        for t in 0..taken.len() {
+            used = used || number_at(in taken, t) == i;
+        }
+        if pool.timeline == timeline && pool.free_at <= done.value && !used {
+            return i;
+        }
+    }
+    let made = pool_create(in d, state.family.index);
+    let index = b.pools.len();
+    b.pools.push(Pool { timeline, pool: made, free_at: 0 });
+    index
+}
+
+fn member_at(in members: Slice[Member], pool: u64, nth: u64) -> u64 {
+    let mut seen: u64 = 0;
+    for i in 0..members.len() {
+        match members.try_get(i) {
+            Option::Some(m) => {
+                if m.pool == pool {
+                    if seen == nth {
+                        return m.handle;
+                    }
+                    seen = seen +% 1;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    0
+}
+
+fn member_count(in members: Slice[Member], pool: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..members.len() {
+        match members.try_get(i) {
+            Option::Some(m) => {
+                if m.pool == pool {
+                    count = count +% 1;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    count
+}
+
+// Takes a pool per stream and gives every batch that records a command
+// buffer, and every split pair an event.
+fn take_slots(
+    in d: Device,
+    inout b: Backend,
+    in s: Submission,
+    in order: Slice[Segment],
+    in transfers: Slice[Transfer],
+    in splits: Splits,
+) -> Slots eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut slots = Slots {
+        command: ChunkSeq::new[u64](),
+        pool: ChunkSeq::new[u64](),
+        events: ChunkSeq::new[u64](),
+    };
+    for stream in 0..s.streams.len() {
+        let timeline = stream_at(in s, stream).timeline;
+        let pool = free_pool(in d, inout b, timeline, in slots.pool.as_slice());
+        slots.pool.push(pool);
+        pool_reset(in d, b.pools[pool].pool);
+        let pairs = number_at(in splits.pair_count.as_slice(), stream);
+        while member_count(in b.events.as_slice(), pool) < pairs {
+            let event = event_create(in d);
+            b.events.push(Member { pool, handle: event });
+        }
+        for i in 0..pairs {
+            event_reset(in d, member_at(in b.events.as_slice(), pool, i));
+        }
+    }
+    let mut used = ChunkSeq::new[u64]();
+    for stream in 0..s.streams.len() {
+        used.push(0);
+    }
+    for i in 0..order.len() {
+        let mut command: u64 = 0;
+        if needs_commands(in order, in transfers, i) {
+            let segment = order[i];
+            let pool = number_at(in slots.pool.as_slice(), segment.stream);
+            let nth = number_at(in used.as_slice(), segment.stream);
+            while member_count(in b.buffers.as_slice(), pool) <= nth {
+                let made = command_buffer_allocate(in d, b.pools[pool].pool);
+                b.buffers.push(Member { pool, handle: made });
+            }
+            command = member_at(in b.buffers.as_slice(), pool, nth);
+            let _ = used.try_set(segment.stream, nth +% 1);
+        }
+        slots.command.push(command);
+    }
+    slots
+}
+
+// Which queue family runs each batch.
+fn segment_families(in b: Backend, in s: Submission, in order: Slice[Segment]) -> ChunkSeq[u32]
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut families = ChunkSeq::new[u32]();
+    for i in 0..order.len() {
+        let state = state_at(in b.timelines.as_slice(), timeline_of(in s, order[i]));
+        families.push(state.family.index);
+    }
+    families
+}
+
+fn use_work(segment: u64, resource: u64, texture: bool, discards: bool, inout uses: ChunkSeq[Use])
+    eff [Fail[ArithOverflow]] {
+    let id = resource * RESOURCE_KINDS + if texture { 1 } else { 0 };
+    uses.push(Use { segment, resource: id, discards });
+}
+
+// The resources the work of a pass names.
+fn work_uses(in f: Frame, work: Work, segment: u64, inout uses: ChunkSeq[Use])
+    eff [Fail[ArithOverflow]] {
+    match work {
+        Work::Idle => {},
+        Work::RunDispatch(w) => {
+            for i in 0..w.bind_count {
+                match dispatch_bind(in f, w, i) {
+                    Option::Some(bind) => match bind {
+                        Bind::ReadTexture(t) => use_work(segment, t, true, false, inout uses),
+                        Bind::WriteTexture(t) => use_work(segment, t, true, false, inout uses),
+                        Bind::WholeBuffer(x) => use_work(segment, x, false, false, inout uses),
+                        Bind::BufferSpan(r) =>
+                            use_work(segment, r.buffer, false, false, inout uses),
+                    },
+                    Option::None => {},
+                };
+            }
+        },
+        Work::FillBytes(w) => use_work(segment, w.dst, false, false, inout uses),
+        Work::CopyBytes(w) => {
+            use_work(segment, w.src, false, false, inout uses);
+            use_work(segment, w.dst, false, false, inout uses);
+        },
+        Work::CopyTexels(w) => {
+            use_work(segment, w.src, true, false, inout uses);
+            use_work(segment, w.dst, false, false, inout uses);
+        },
+        Work::RunRender(w) => {
+            match w.color {
+                Option::Some(c) => use_work(segment, c.texture, true, false, inout uses),
+                Option::None => {},
+            };
+            match w.depth {
+                Option::Some(d) => use_work(segment, d.texture, true, false, inout uses),
+                Option::None => {},
+            };
+        },
+    };
+}
+
+// The first and last command of a segment's barriers and passes.
+fn body_first(segment: Segment) -> u64 {
+    segment.first +% segment.waits
+}
+
+// Ownership transfers of this submission under exclusive sharing, updating
+// `owners`.
+fn plan_ownership(
+    in b: Backend,
+    in f: Frame,
+    in s: Submission,
+    in order: Slice[Segment],
+    inout owners: ChunkSeq[Owner],
+) -> ChunkSeq[Transfer] eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let families = segment_families(in b, in s, in order);
+    let mut uses = ChunkSeq::new[Use]();
+    for i in 0..order.len() {
+        let segment = order[i];
+        for c in 0..segment.body {
+            let command = cmd_at(in s.cmds.as_slice(), body_first(segment) + c);
+            if command.kind == CMD_BARRIERS {
+                for k in 0..command.b {
+                    let barrier = row(in s.barriers.as_slice(), command.a + k);
+                    let discards = barrier.texture && barrier.layout_before == LAYOUT_UNDEFINED;
+                    use_work(i, barrier.resource, barrier.texture, discards, inout uses);
+                }
+            } else {
+                match frame_work(in f, command.a) {
+                    Option::Some(work) => work_uses(in f, work, i, inout uses),
+                    Option::None => {},
+                };
+            }
+        }
+    }
+    plan(in families.as_slice(), in uses.as_slice(), inout owners)
+}
+
+fn raise_value(inout values: ChunkSeq[u64], at: u64, value: u64) {
+    if value > number_at(in values.as_slice(), at) {
+        let _ = values.try_set(at, value);
+    }
+}
+
+// The earliest earlier batch whose signal satisfies `wait`.
+fn producer(in s: Submission, in order: Slice[Segment], before: u64, wait: Cmd) -> Option[u64]
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    for p in 0..before {
+        let segment = order[p];
+        for g in 0..segment.signals {
+            let signal = cmd_at(in s.cmds.as_slice(), body_first(segment) + segment.body + g);
+            if signal.a == wait.a && signal.b >= wait.b {
+                return Option::Some(p);
+            }
+        }
+    }
+    Option::None
+}
+
+// The timeline values known to be reached before each batch starts: its own
+// waits and, transitively, what the batches signalling those values waited
+// for. Submission order on one queue adds nothing. Entry `i * n + t` is batch
+// `i`'s value of timeline `t` of `n`.
+fn semaphore_reach(in s: Submission, in order: Slice[Segment], n: u64) -> ChunkSeq[u64]
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut reach = ChunkSeq::new[u64]();
+    for i in 0..order.len() * n {
+        reach.push(0);
+    }
+    for i in 0..order.len() {
+        let segment = order[i];
+        for w in 0..segment.waits {
+            let wait = cmd_at(in s.cmds.as_slice(), segment.first + w);
+            raise_value(inout reach, i * n + wait.a, wait.b);
+            match producer(in s, in order, i, wait) {
+                Option::Some(p) => {
+                    for t in 0..n {
+                        let value = number_at(in reach.as_slice(), p * n + t);
+                        raise_value(inout reach, i * n + t, value);
+                    }
+                },
+                Option::None => {},
+            };
+        }
+    }
+    reach
+}
+
+// Whether a signal of batch `release` is reached before batch `acquire`.
+fn ordered(
+    in s: Submission,
+    in order: Slice[Segment],
+    in reach: Slice[u64],
+    n: u64,
+    release: u64,
+    acquire: u64,
+) -> bool eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let segment = order[release];
+    for g in 0..segment.signals {
+        let signal = cmd_at(in s.cmds.as_slice(), body_first(segment) + segment.body + g);
+        if number_at(in reach, acquire * n + signal.a) >= signal.b {
+            return true;
+        }
+    }
+    false
+}
+
+fn global(src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) -> Barrier {
+    Barrier { src_stage, src_access, dst_stage, dst_access }
+}
+
+// A queue family release half.
+fn release_scope() -> Barrier {
+    global(STAGE_ALL_COMMANDS, VK_ACCESS_MEMORY_WRITE, STAGE_NONE, VK_ACCESS_NONE)
+}
+
+// A queue family acquire half.
+fn acquire_scope() -> Barrier {
+    global(
+        STAGE_NONE,
+        VK_ACCESS_NONE,
+        STAGE_ALL_COMMANDS,
+        VK_ACCESS_MEMORY_READ | VK_ACCESS_MEMORY_WRITE,
+    )
+}
+
+// Appends the release and acquire barriers of one resource to their
+// recordings, keeping every subresource in its current layout. Without
+// `separate_planes`, one barrier names both the depth and the stencil aspect,
+// which then always share a layout.
+fn ownership_deps(
+    in f: Frame,
+    in layouts: Slice[u32],
+    t: Transfer,
+    separate_planes: bool,
+    inout release: Recording,
+    inout acquire: Recording,
+) eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let index = t.resource / RESOURCE_KINDS;
+    if t.resource % RESOURCE_KINDS == 0 {
+        let buffer = frame_buffer_ref(in f, index).buffer;
+        release.buffers.push(BufferDep {
+            buffer,
+            offset: 0,
+            size: WHOLE_SIZE,
+            barrier: release_scope(),
+            src_family: t.from_family,
+            dst_family: t.to_family,
+        });
+        acquire.buffers.push(BufferDep {
+            buffer,
+            offset: 0,
+            size: WHOLE_SIZE,
+            barrier: acquire_scope(),
+            src_family: t.from_family,
+            dst_family: t.to_family,
+        });
+        return;
+    }
+    let texture = frame_texture_ref(in f, index);
+    let combined = has_stencil(texture.format) && !separate_planes;
+    let planes = if combined {
+        1
+    } else {
+        plane_count(texture.format)
+    };
+    for plane in 0..planes {
+        for layer in 0..texture.layers {
+            for mip in 0..texture.mips {
+                let slot = match layout_slot(texture, plane, mip, layer) {
+                    Option::Some(slot) => slot,
+                    Option::None => 0,
+                };
+                let layout = small_at(in layouts, slot);
+                if layout != IMAGE_UNDEFINED {
+                    let bits = if combined {
+                        aspects(texture.format)
+                    } else {
+                        match aspect(texture.format, plane) {
+                            Option::Some(bits) => bits,
+                            Option::None => 0,
+                        }
+                    };
+                    let dep = ImageDep {
+                        image: texture.image,
+                        aspect: bits,
+                        base_mip: mip,
+                        mip_count: 1,
+                        base_layer: layer,
+                        layer_count: 1,
+                        old_layout: layout,
+                        new_layout: layout,
+                        barrier: release_scope(),
+                        src_family: t.from_family,
+                        dst_family: t.to_family,
+                    };
+                    release.images.push(dep);
+                    let mut taken = dep;
+                    taken.barrier = acquire_scope();
+                    acquire.images.push(taken);
+                }
+            }
+        }
+    }
+}
+
+// Appends one `Dependency` over everything in the recording's tables.
+fn push_all_dependencies(inout r: Recording) {
+    let deps = Deps {
+        first_buffer: 0,
+        buffer_count: r.buffers.len(),
+        first_image: 0,
+        image_count: r.images.len(),
+    };
+    if deps.buffer_count > 0 || deps.image_count > 0 {
+        r.ops.push(Op::Dependency(deps));
+    }
+}
+
+fn appended(status: VkError) eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if !is_ok(status) {
+        raise_error(status.kind, status.detail, status.code);
+    }
+}
+
+// The end of a subresource run of `count` from `base`, which may be
+// `REMAINING`, within `len`.
+fn run_end(base: u32, count: u32, len: u32) -> u32
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    if base >= len || count == 0 || (count != REMAINING && count > len - base) {
+        raise_error(Kind::Work, 0, widen_i64(base));
+    }
+    if count == REMAINING {
+        len
+    } else {
+        base + count
+    }
+}
+
+// Moves the tracked layouts of the subresources `t` covers.
+fn apply_layout(in d: Device, texture: TextureRef, t: ImageBarrier2, inout layouts: ChunkSeq[u32])
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mip_end = run_end(t.range.base_mip_level, t.range.level_count, texture.mips);
+    let layer_end = run_end(t.range.base_array_layer, t.range.layer_count, texture.layers);
+    if t.range.aspect_mask == 0
+        || (t.range.aspect_mask & aspects(texture.format)) != t.range.aspect_mask
+    {
+        raise_error(Kind::Work, 0, widen_i64(t.range.aspect_mask));
+    }
+    let mut covered: u32 = 0;
+    for plane in 0..plane_count(texture.format) {
+        let bits = match aspect(texture.format, plane) {
+            Option::Some(bits) => bits,
+            Option::None => 0,
+        };
+        if (t.range.aspect_mask & bits) != 0 {
+            covered = covered + 1;
+        }
+    }
+    if has_stencil(texture.format) && covered == 1 && (d.flags & FLAG_SEPARATE_DEPTH_STENCIL) == 0 {
+        raise_error(Kind::UnsupportedFormat, 0, 0);
+    }
+    for plane in 0..plane_count(texture.format) {
+        let bits = match aspect(texture.format, plane) {
+            Option::Some(bits) => bits,
+            Option::None => 0,
+        };
+        if (t.range.aspect_mask & bits) != 0 {
+            for layer in t.range.base_array_layer..layer_end {
+                for mip in t.range.base_mip_level..mip_end {
+                    let slot = match layout_slot(texture, plane, mip, layer) {
+                        Option::Some(slot) => slot,
+                        Option::None => 0,
+                    };
+                    let actual = small_at(in layouts.as_slice(), slot);
+                    if t.old_layout != IMAGE_UNDEFINED && actual != t.old_layout {
+                        raise_error(Kind::LayoutMismatch, 0, widen_i64(actual));
+                    }
+                    let _ = layouts.try_set(slot, t.new_layout);
+                }
+            }
+        }
+    }
+}
+
+fn translated(err: TranslateError, rest: u32)
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if err != TranslateError::Translated {
+        raise_error(Kind::Barrier, 0, widen_i64(rest));
+    }
+}
+
+// The Vulkan form of a texture barrier, before narrowing to a queue.
+fn texture_translation(in f: Frame, b: BarrierRec) -> ImageBarrier2
+    eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let texture = frame_texture_ref(in f, b.resource);
+    let t = image_barrier(
+        TextureBarrier {
+            sync_before: b.sync_before,
+            sync_after: b.sync_after,
+            access_before: b.access_before,
+            access_after: b.access_after,
+            layout_before: b.layout_before,
+            layout_after: b.layout_after,
+            subresources: b.subresources,
+        },
+        planes(texture.format),
+    );
+    translated(t.err, t.rest);
+    t
+}
+
+// Whether filtering to the queue's capabilities changed a barrier's masks.
+fn narrowed_masks(a: Barrier, b: Barrier) -> bool {
+    a.src_stage != b.src_stage
+        || a.src_access != b.src_access
+        || a.dst_stage != b.dst_stage
+        || a.dst_access != b.dst_access
+}
+
+// Everything a batch's translation reads.
+struct Batch {
+    caps: QueueCaps,
+    kind: u32,
+    family_flags: u32,
+    // The stream's commands.
+    first: u64,
+    count: u64,
+    // The stream's first pair, and its events.
+    first_pair: u64,
+    pool: u64,
+}
+
+// Appends the barrier `b`, whose destination scope starts at stream command
+// `dst_at`, to the recording's tables.
+fn push_barrier(
+    in f: Frame,
+    in s: Submission,
+    in touches: Slice[Touch],
+    in batch: Batch,
+    b: BarrierRec,
+    dst_at: u64,
+    inout r: Recording,
+    inout stats: SubmitStats,
+) eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if b.texture {
+        let raw = texture_translation(in f, b);
+        let t = filter_image_barrier(raw, batch.caps);
+        if narrowed_masks(
+            global(raw.src_stage, raw.src_access, raw.dst_stage, raw.dst_access),
+            global(t.src_stage, t.src_access, t.dst_stage, t.dst_access),
+        ) {
+            stats.filtered_barriers = stats.filtered_barriers +% 1;
+        }
+        r.images.push(ImageDep {
+            image: frame_texture_ref(in f, b.resource).image,
+            aspect: t.range.aspect_mask,
+            base_mip: t.range.base_mip_level,
+            mip_count: t.range.level_count,
+            base_layer: t.range.base_array_layer,
+            layer_count: t.range.layer_count,
+            old_layout: t.old_layout,
+            new_layout: t.new_layout,
+            barrier: global(t.src_stage, t.src_access, t.dst_stage, t.dst_access),
+            src_family: QUEUE_FAMILY_IGNORED,
+            dst_family: QUEUE_FAMILY_IGNORED,
+        });
+    } else {
+        let raw = buffer_barrier(BufferBarrier {
+            sync_before: b.sync_before,
+            sync_after: b.sync_after,
+            access_before: b.access_before,
+            access_after: b.access_after,
+        });
+        translated(raw.err, raw.rest);
+        let t = filter_buffer_barrier(raw, batch.caps);
+        if narrowed_masks(
+            global(raw.src_stage, raw.src_access, raw.dst_stage, raw.dst_access),
+            global(t.src_stage, t.src_access, t.dst_stage, t.dst_access),
+        ) {
+            stats.filtered_barriers = stats.filtered_barriers +% 1;
+        }
+        let buffer = frame_buffer_ref(in f, b.resource);
+        let commands = s.cmds.as_slice();
+        let range = barrier_range(
+            in commands[batch.first..batch.first + batch.count],
+            in s.barriers.as_slice(),
+            dst_at,
+            b.resource,
+            in touches,
+        );
+        let mut offset: u64 = 0;
+        let mut size = WHOLE_SIZE;
+        if !is_whole(range) && range.offset < buffer.size {
+            let room = buffer.size -% range.offset;
+            let held = if range.size < room { range.size } else { room };
+            if range.offset != 0 || held != buffer.size {
+                offset = range.offset;
+                size = held;
+                stats.narrowed_buffer_barriers = stats.narrowed_buffer_barriers +% 1;
+            }
+        }
+        r.buffers.push(BufferDep {
+            buffer: buffer.buffer,
+            offset,
+            size,
+            barrier: global(t.src_stage, t.src_access, t.dst_stage, t.dst_access),
+            src_family: QUEUE_FAMILY_IGNORED,
+            dst_family: QUEUE_FAMILY_IGNORED,
+        });
+    }
+}
+
+// The role of barrier row `at` and the barrier it stands for, with where its
+// destination scope starts.
+copy struct Resolved {
+    role: u32,
+    pair: u64,
+    barrier: BarrierRec,
+    dst_at: u64,
+}
+
+fn resolve(in s: Submission, in splits: Splits, at: u64, command: u64) -> Resolved {
+    let split_role = small_at(in splits.roles.as_slice(), at);
+    let plain = row(in s.barriers.as_slice(), at);
+    if split_role == ROLE_PLAIN {
+        return Resolved { role: split_role, pair: 0, barrier: plain, dst_at: command };
+    }
+    let pair_index = number_at(in splits.pair_of.as_slice(), at);
+    let whole = match splits.pairs.try_get(pair_index) {
+        Option::Some(whole) => whole,
+        Option::None => plain,
+    };
+    let dst_at = if split_role == ROLE_BEGIN {
+        number_at(in splits.end_command.as_slice(), pair_index)
+    } else {
+        command
+    };
+    Resolved { role: split_role, pair: pair_index, barrier: whole, dst_at }
+}
+
+// The layout changes of a `Barriers` command, in row order. A split barrier
+// changes the layout at its begin half on queues with events and at its end
+// half elsewhere.
+fn apply_barriers(
+    in d: Device,
+    in f: Frame,
+    in s: Submission,
+    in splits: Splits,
+    batch: Batch,
+    command: Cmd,
+    at: u64,
+    inout layouts: ChunkSeq[u32],
+    inout stats: SubmitStats,
+) eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let events = caps_events(batch.caps);
+    for k in 0..command.b {
+        let found = resolve(in s, in splits, command.a + k, at);
+        if found.role == ROLE_BEGIN && !events {
+            stats.collapsed_splits = stats.collapsed_splits +% 1;
+        } else if found.barrier.texture && !(found.role == ROLE_END && events) {
+            let texture = frame_texture_ref(in f, found.barrier.resource);
+            let t = filter_image_barrier(texture_translation(in f, found.barrier), batch.caps);
+            apply_layout(in d, texture, t, inout layouts);
+        }
+    }
+}
+
+fn event_deps(in r: Recording, first_buffer: u64, first_image: u64, event: u64) -> EventDeps {
+    EventDeps {
+        event,
+        deps: Deps {
+            first_buffer,
+            buffer_count: r.buffers.len() -% first_buffer,
+            first_image,
+            image_count: r.images.len() -% first_image,
+        },
+    }
+}
+
+// Records the barriers of the `Barriers` command at stream command `at`: the
+// waits of split barriers that end here, then the plain barriers together,
+// then the sets of split barriers that begin here.
+fn record_barriers(
+    in d: Device,
+    in f: Frame,
+    in b: Backend,
+    in s: Submission,
+    in splits: Splits,
+    in touches: Slice[Touch],
+    batch: Batch,
+    command: Cmd,
+    at: u64,
+    inout r: Recording,
+    inout stats: SubmitStats,
+) eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let events = caps_events(batch.caps);
+    for k in 0..command.b {
+        let found = resolve(in s, in splits, command.a + k, at);
+        if found.role == ROLE_END && events {
+            let first_buffer = r.buffers.len();
+            let first_image = r.images.len();
+            push_barrier(
+                in f,
+                in s,
+                in touches,
+                batch,
+                found.barrier,
+                found.dst_at,
+                inout r,
+                inout stats,
+            );
+            let event = member_at(
+                in b.events.as_slice(),
+                batch.pool,
+                found.pair - batch.first_pair,
+            );
+            r.ops.push(Op::WaitEvent(event_deps(in r, first_buffer, first_image, event)));
+            stats.split_events = stats.split_events +% 1;
+        }
+    }
+    let first_buffer = r.buffers.len();
+    let first_image = r.images.len();
+    for k in 0..command.b {
+        let found = resolve(in s, in splits, command.a + k, at);
+        if found.role == ROLE_PLAIN || (found.role == ROLE_END && !events) {
+            push_barrier(
+                in f,
+                in s,
+                in touches,
+                batch,
+                found.barrier,
+                found.dst_at,
+                inout r,
+                inout stats,
+            );
+        }
+    }
+    if r.buffers.len() > first_buffer || r.images.len() > first_image {
+        let together = event_deps(in r, first_buffer, first_image, 0);
+        r.ops.push(Op::Dependency(together.deps));
+    }
+    for k in 0..command.b {
+        let found = resolve(in s, in splits, command.a + k, at);
+        if found.role == ROLE_BEGIN && events {
+            let first_buffer = r.buffers.len();
+            let first_image = r.images.len();
+            push_barrier(
+                in f,
+                in s,
+                in touches,
+                batch,
+                found.barrier,
+                found.dst_at,
+                inout r,
+                inout stats,
+            );
+            let event = member_at(
+                in b.events.as_slice(),
+                batch.pool,
+                found.pair - batch.first_pair,
+            );
+            r.ops.push(Op::SetEvent(event_deps(in r, first_buffer, first_image, event)));
+        }
+    }
+}
+
+// The planner relies on each queue finishing all earlier work at every
+// submission boundary, which Vulkan does not promise, so each batch starts
+// with a full memory dependency on what was submitted before it.
+fn boundary() -> Barrier {
+    global(
+        STAGE_ALL_COMMANDS,
+        VK_ACCESS_MEMORY_WRITE,
+        STAGE_ALL_COMMANDS,
+        VK_ACCESS_MEMORY_READ | VK_ACCESS_MEMORY_WRITE,
+    )
+}
+
+// Makes a stream's writes visible to the host after its last batch.
+fn host_visible() -> Barrier {
+    global(STAGE_ALL_COMMANDS, VK_ACCESS_MEMORY_WRITE, STAGE_HOST, ACCESS_HOST_READ)
+}
+
+fn batch_of(
+    in b: Backend,
+    in s: Submission,
+    in splits: Splits,
+    in slots: Slots,
+    segment: Segment,
+) -> Batch eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let stream = stream_at(in s, segment.stream);
+    let state = state_at(in b.timelines.as_slice(), stream.timeline);
+    Batch {
+        caps: caps_new(state.kind, state.family.flags),
+        kind: state.kind,
+        family_flags: state.family.flags,
+        first: stream.first,
+        count: stream.count,
+        first_pair: number_at(in splits.first_pair.as_slice(), segment.stream),
+        pool: number_at(in slots.pool.as_slice(), segment.stream),
+    }
+}
+
+// Records a batch's barriers and passes after the ownership acquires already
+// in `r`, moving the tracked layouts.
+fn record_body(
+    in d: Device,
+    in f: Frame,
+    in b: Backend,
+    in s: Submission,
+    in splits: Splits,
+    in touches: Slice[Touch],
+    batch: Batch,
+    segment: Segment,
+    inout layouts: ChunkSeq[u32],
+    inout r: Recording,
+    inout stats: SubmitStats,
+) eff [Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    for c in 0..segment.body {
+        let index = body_first(segment) + c;
+        let command = cmd_at(in s.cmds.as_slice(), index);
+        let at = index - batch.first;
+        if command.kind == CMD_BARRIERS {
+            apply_barriers(
+                in d,
+                in f,
+                in s,
+                in splits,
+                batch,
+                command,
+                at,
+                inout layouts,
+                inout stats,
+            );
+            record_barriers(
+                in d,
+                in f,
+                in b,
+                in s,
+                in splits,
+                in touches,
+                batch,
+                command,
+                at,
+                inout r,
+                inout stats,
+            );
+        } else {
+            let work = match frame_work(in f, command.a) {
+                Option::Some(work) => work,
+                Option::None => {
+                    raise_error(Kind::Unbound, 0, wrapping_i64(command.a));
+                    Work::Idle
+                },
+            };
+            record_work(
+                in d,
+                in f,
+                in layouts.as_slice(),
+                work,
+                batch.kind,
+                batch.family_flags,
+                inout r,
+            );
+        }
+    }
+}
+
+// The barriers a batch acquiring ownership needs, adding each release to the
+// command buffer of the batch that releases.
+fn record_transfers(
+    in d: Device,
+    in f: Frame,
+    in s: Submission,
+    in order: Slice[Segment],
+    in transfers: Slice[Transfer],
+    in reach: Slice[u64],
+    in layouts: Slice[u32],
+    in commands: Slice[u64],
+    timelines: u64,
+    segment: u64,
+    inout acquire: Recording,
+    inout stats: SubmitStats,
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    for i in 0..transfers.len() {
+        let t = transfers[i];
+        if t.acquire_in == segment {
+            // The release has to reach the acquire through a semaphore. The
+            // planner orders hazards only, so two reads on different families
+            // may have none.
+            if !t.released || !ordered(in s, in order, in reach, timelines, t.release_in, segment) {
+                raise_error(Kind::Ownership, 0, wrapping_i64(t.resource));
+            }
+            let mut release = recording_new();
+            let separate = (d.flags & FLAG_SEPARATE_DEPTH_STENCIL) != 0;
+            ownership_deps(in f, in layouts, t, separate, inout release, inout acquire);
+            push_all_dependencies(inout release);
+            appended(record_append(in d, number_at(in commands, t.release_in), in release));
+            stats.ownership_transfers = stats.ownership_transfers +% 1;
+        }
+    }
+}
+
+// Records every batch that has a command buffer and returns the layouts the
+// submission leaves.
+fn record_all(
+    in d: Device,
+    in f: Frame,
+    in b: Backend,
+    in s: Submission,
+    in order: Slice[Segment],
+    in transfers: Slice[Transfer],
+    in splits: Splits,
+    in slots: Slots,
+    inout stats: SubmitStats,
+) -> ChunkSeq[u32]
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut touches = ChunkSeq::new[Touch]();
+    for i in 0..f.passes.len() {
+        pass_touches(in f, f.passes[i], inout touches);
+    }
+    let timelines = b.timelines.len();
+    let reach = if transfers.len() > 0 {
+        semaphore_reach(in s, in order, timelines)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    let mut layouts = ChunkSeq::new[u32]();
+    for i in 0..f.layouts.len() {
+        layouts.push(f.layouts[i]);
+    }
+    for i in 0..order.len() {
+        let command = number_at(in slots.command.as_slice(), i);
+        if command != 0 {
+            appended(record_begin(command));
+            let segment = order[i];
+            let batch = batch_of(in b, in s, in splits, in slots, segment);
+            let mut start = recording_new();
+            start.ops.push(Op::Barrier(boundary()));
+            appended(record_append(in d, command, in start));
+            let mut r = recording_new();
+            record_transfers(
+                in d,
+                in f,
+                in s,
+                in order,
+                in transfers,
+                in reach.as_slice(),
+                in layouts.as_slice(),
+                in slots.command.as_slice(),
+                timelines,
+                i,
+                inout r,
+                inout stats,
+            );
+            push_all_dependencies(inout r);
+            record_body(
+                in d,
+                in f,
+                in b,
+                in s,
+                in splits,
+                in touches.as_slice(),
+                batch,
+                segment,
+                inout layouts,
+                inout r,
+                inout stats,
+            );
+            if is_last(in order, i) {
+                r.ops.push(Op::Barrier(host_visible()));
+            }
+            appended(record_append(in d, command, in r));
+        }
+    }
+    // Releases are appended to earlier batches, so buffers close only now.
+    for i in 0..slots.command.len() {
+        let command = number_at(in slots.command.as_slice(), i);
+        if command != 0 {
+            appended(record_end(command));
+        }
+    }
+    layouts
+}
+
+// The highest value per timeline a batch signals; signals of one batch are
+// unordered, so each timeline is signalled once.
+fn batch_signals(in b: Backend, in s: Submission, segment: Segment) -> ChunkSeq[Point]
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut signals = ChunkSeq::new[Point]();
+    for g in 0..segment.signals {
+        let signal = cmd_at(in s.cmds.as_slice(), body_first(segment) + segment.body + g);
+        let semaphore = state_at(in b.timelines.as_slice(), signal.a).planner.semaphore;
+        let mut merged = false;
+        for i in 0..signals.len() {
+            let point = signals[i];
+            if point.semaphore == semaphore {
+                if signal.b > point.value {
+                    let _ = signals.try_set(i, Point { semaphore, value: signal.b });
+                }
+                merged = true;
+            }
+        }
+        if !merged {
+            signals.push(Point { semaphore, value: signal.b });
+        }
+    }
+    signals
+}
+
+// Submits one recorded batch and accounts for its signals.
+fn publish(
+    in d: Device,
+    inout b: Backend,
+    in s: Submission,
+    segment: Segment,
+    command: u64,
+    pool: u64,
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let timeline = stream_at(in s, segment.stream).timeline;
+    let mut state = state_at(in b.timelines.as_slice(), timeline);
+    let mut waits = ChunkSeq::new[Point]();
+    for w in 0..segment.waits {
+        let wait = cmd_at(in s.cmds.as_slice(), segment.first + w);
+        let semaphore = state_at(in b.timelines.as_slice(), wait.a).planner.semaphore;
+        waits.push(Point { semaphore, value: wait.b });
+    }
+    let mut signals = batch_signals(in b, in s, segment);
+    let number = state.batch_count + 1;
+    signals.push(Point { semaphore: state.batches.semaphore, value: number });
+    appended(submit(state.queue, command, in waits.as_slice(), in signals.as_slice()));
+    state.batch_count = number;
+    let _ = b.timelines.try_set(timeline, state);
+    if command != 0 {
+        let mut held = b.pools[pool];
+        held.free_at = number;
+        let _ = b.pools.try_set(pool, held);
+    }
+    for g in 0..segment.signals {
+        let signal = cmd_at(in s.cmds.as_slice(), body_first(segment) + segment.body + g);
+        let mut signalled = state_at(in b.timelines.as_slice(), signal.a);
+        signalled.submitted = signal.b;
+        let _ = b.timelines.try_set(signal.a, signalled);
+        b.pending.push(Point { semaphore: signalled.planner.semaphore, value: signal.b });
+    }
+}
+
+fn signal_count(in s: Submission) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..s.cmds.len() {
+        match s.cmds.try_get(i) {
+            Option::Some(c) => {
+                if c.kind == CMD_SIGNAL {
+                    count = count +% 1;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    count
+}
+
+// The order of the submission's batches.
+fn ordered_batches(in b: Backend, in s: Submission) -> ChunkSeq[Segment]
+    eff [Fail[VkError], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut reached = ChunkSeq::new[Reached]();
+    for i in 0..b.timelines.len() {
+        let state = state_at(in b.timelines.as_slice(), i);
+        reached.push(Reached { timeline: i, value: state.submitted });
+    }
+    let scheduled = schedule(in s.streams.as_slice(), in s.cmds.as_slice(), in reached.as_slice());
+    if scheduled.err != ScheduleError::Scheduled {
+        raise_error(Kind::Schedule, 0, schedule_code(scheduled.err));
+    }
+    let mut order = ChunkSeq::new[Segment]();
+    for i in 0..scheduled.order.len() {
+        order.push(scheduled.order[i]);
+    }
+    order
+}
+
+// Everything up to the first `vkQueueSubmit2`, then the submissions.
+// `published` counts the batches submitted so far.
+fn submit_all(
+    in d: Device,
+    inout b: Backend,
+    inout f: Frame,
+    in s: Submission,
+    inout published: u64,
+    inout stats: SubmitStats,
+) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if b.lost {
+        raise_error(Kind::DeviceLost, Call::QueueSubmit, 0);
+    }
+    let waiting = backend_pending(in b) + signal_count(in s);
+    if waiting > MAX_PENDING_SIGNALS {
+        raise_error(Kind::Limit, 0, wrapping_i64(waiting));
+    }
+    let order = ordered_batches(in b, in s);
+    let splits = split_all(in s);
+    let mut owners = ChunkSeq::new[Owner]();
+    for i in 0..f.owners.len() {
+        owners.push(f.owners[i]);
+    }
+    let exclusive = (d.flags & FLAG_EXCLUSIVE) != 0
+        && (d.direct.index != d.compute.index || d.direct.index != d.copy_family.index);
+    let transfers = if exclusive {
+        plan_ownership(in b, in f, in s, in order.as_slice(), inout owners)
+    } else {
+        ChunkSeq::new[Transfer]()
+    };
+    let slots = take_slots(
+        in d,
+        inout b,
+        in s,
+        in order.as_slice(),
+        in transfers.as_slice(),
+        in splits,
+    );
+    let layouts = record_all(
+        in d,
+        in f,
+        in b,
+        in s,
+        in order.as_slice(),
+        in transfers.as_slice(),
+        in splits,
+        in slots,
+        inout stats,
+    );
+    // Everything is validated and recorded; now submit in order.
+    for i in 0..order.len() {
+        let segment = order[i];
+        publish(
+            in d,
+            inout b,
+            in s,
+            segment,
+            number_at(in slots.command.as_slice(), i),
+            number_at(in slots.pool.as_slice(), segment.stream),
+        );
+        published = published +% 1;
+    }
+    for i in 0..layouts.len() {
+        let _ = f.layouts.try_set(i, layouts[i]);
+    }
+    f.owners.clear();
+    for i in 0..owners.len() {
+        f.owners.push(owners[i]);
+    }
+}
+
+// Submits the frame's work as the planner ordered it. On success the frame's
+// layouts and owners are those the submission leaves.
+pub fn backend_submit(
+    in d: Device,
+    inout b: Backend,
+    inout f: Frame,
+    in s: Submission,
+) -> SubmitResult eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut published: u64 = 0;
+    let mut stats = no_stats();
+    let status = handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                submit_all(in d, inout b, inout f, in s, inout published, inout stats);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    };
+    if status.kind == Kind::DeviceLost {
+        b.lost = true;
+    }
+    SubmitResult { status, uncertain: !is_ok(status) && published > 0, stats }
+}

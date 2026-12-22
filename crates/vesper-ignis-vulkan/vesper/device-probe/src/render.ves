@@ -1,0 +1,449 @@
+// A planned draw through the backend: two overlapping triangles with a depth
+// and stencil test, then copies of the color, depth and stencil planes.
+
+use @vesper/ignis-vulkan-device::backend::{
+    Backend,
+    Submission,
+    backend_destroy,
+    backend_new,
+    backend_submit,
+    backend_wait_idle,
+    submission_new,
+};
+use @vesper/ignis-vulkan-device::device::Device;
+use @vesper/ignis-vulkan-device::error::{Kind, VkError, is_ok};
+use @vesper/ignis-vulkan-device::graphics::{
+    COMPARE_ALWAYS,
+    COMPARE_LESS,
+    ClearColor,
+    GraphicsDesc,
+    GraphicsPipeline,
+    STENCIL_REPLACE,
+    StencilState,
+    graphics_destroy,
+    graphics_pipeline,
+};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuBuffer,
+    GpuTexture,
+    buffer_create,
+    buffer_destroy,
+    buffer_read,
+    texture_create,
+    texture_destroy,
+    texture_info_new,
+};
+use @vesper/ignis-vulkan-device::work::{
+    ColorTarget,
+    DepthTarget,
+    Frame,
+    Pass,
+    PlaneCopy,
+    RenderWork,
+    Work,
+    frame_buffer,
+    frame_graphics,
+    frame_new,
+    frame_texture,
+};
+use @vesper/ignis-vulkan::format::Format;
+use @vesper/ignis-vulkan::schedule::StreamRec;
+use @vesper/ignis-vulkan::shader::{Stage, compile_wgsl};
+use @vesper/ignis-vulkan::stream::{BarrierRec, CMD_BARRIERS, CMD_EXECUTE, CMD_SIGNAL, cmd};
+use @vesper/ignis-vulkan::translate::{
+    ACCESS_COPY_SOURCE,
+    ACCESS_DEPTH_STENCIL_WRITE,
+    ACCESS_NO_ACCESS,
+    ACCESS_RENDER_TARGET,
+    LAYOUT_COPY_SOURCE,
+    LAYOUT_DEPTH_STENCIL_WRITE,
+    LAYOUT_RENDER_TARGET,
+    LAYOUT_UNDEFINED,
+    QUEUE_DIRECT,
+    SYNC_COPY,
+    SYNC_DEPTH_STENCIL,
+    SYNC_NONE,
+    SYNC_RENDER_TARGET,
+    range_all,
+};
+
+const EDGE: u32 = 64;
+const EDGE_U64: u64 = 64;
+// The output holds the color texels, the depth words, then the stencil bytes.
+const TEXEL_BYTES: u64 = 4;
+const DEPTH_AT: u64 = 16384;
+const STENCIL_AT: u64 = 32768;
+const OUTPUT_BYTES: u64 = 36864;
+const COLOR_TEXTURE: u64 = 0;
+const DEPTH_TEXTURE: u64 = 1;
+const DEPTH_PLANE: u32 = 0;
+const STENCIL_PLANE: u32 = 1;
+const PASS_DRAW: u64 = 1;
+const PASS_COLOR: u64 = 2;
+const PASS_DEPTH: u64 = 3;
+const PASS_STENCIL: u64 = 4;
+const TRIANGLE_VERTICES: u32 = 3;
+const TRIANGLES: u32 = 2;
+const STENCIL_REFERENCE: u32 = 7;
+const TIMELINE: u64 = 0;
+const TIMEOUT_NS: u64 = 5000000000;
+// Texels the near triangle covers alone, both cover, the far one covers alone
+// and neither covers, as (column, row).
+const NEAR_COLUMN: u64 = 16;
+const BOTH_COLUMN: u64 = 32;
+const FAR_COLUMN: u64 = 48;
+const COVERED_ROW: u64 = 16;
+const EMPTY_ROW: u64 = 60;
+// The depths 0.25, 0.75 and 1.0 as float bits.
+const NEAR_DEPTH_BITS: u32 = 0x3e800000;
+const FAR_DEPTH_BITS: u32 = 0x3f400000;
+const CLEAR_DEPTH_BITS: u32 = 0x3f800000;
+// RGBA8 texels as little-endian words.
+const GREEN: u32 = 0xff00ff00;
+const RED: u32 = 0xff0000ff;
+const BLUE: u32 = 0xffff0000;
+const VERTEX_ENTRY: Str = "vs_main";
+const FRAGMENT_ENTRY: Str = "fs_main";
+const SHADER: Str = "struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32>, }; @vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out { var corners = array<vec2<f32>, 3>(vec2<f32>(-0.6, 0.7), vec2<f32>(0.6, 0.7), vec2<f32>(0.0, -0.7)); var out: Out; let shift = select(-0.25, 0.25, i == 1u); let z = select(0.25, 0.75, i == 1u); out.pos = vec4<f32>(corners[v].x + shift, corners[v].y, z, 1.0); out.color = select(vec4<f32>(0.0, 1.0, 0.0, 1.0), vec4<f32>(1.0, 0.0, 0.0, 1.0), i == 1u); return out; } @fragment fn fs_main(in: Out) -> @location(0) vec4<f32> { return in.color; }";
+
+fn texture_barrier(
+    resource: u64,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+) -> BarrierRec {
+    BarrierRec {
+        texture: true,
+        resource,
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+        layout_before,
+        layout_after,
+        subresources: range_all(),
+    }
+}
+
+// The draw between the discards of both attachments and their moves to copy
+// sources, then the three copies.
+fn planned(signal: u64) -> Submission eff [Fail[ArithOverflow]] {
+    let mut s = submission_new();
+    s.barriers.push(texture_barrier(
+        COLOR_TEXTURE,
+        SYNC_NONE,
+        SYNC_RENDER_TARGET,
+        ACCESS_NO_ACCESS,
+        ACCESS_RENDER_TARGET,
+        LAYOUT_UNDEFINED,
+        LAYOUT_RENDER_TARGET,
+    ));
+    s.barriers.push(texture_barrier(
+        DEPTH_TEXTURE,
+        SYNC_NONE,
+        SYNC_DEPTH_STENCIL,
+        ACCESS_NO_ACCESS,
+        ACCESS_DEPTH_STENCIL_WRITE,
+        LAYOUT_UNDEFINED,
+        LAYOUT_DEPTH_STENCIL_WRITE,
+    ));
+    s.barriers.push(texture_barrier(
+        COLOR_TEXTURE,
+        SYNC_RENDER_TARGET,
+        SYNC_COPY,
+        ACCESS_RENDER_TARGET,
+        ACCESS_COPY_SOURCE,
+        LAYOUT_RENDER_TARGET,
+        LAYOUT_COPY_SOURCE,
+    ));
+    s.barriers.push(texture_barrier(
+        DEPTH_TEXTURE,
+        SYNC_DEPTH_STENCIL,
+        SYNC_COPY,
+        ACCESS_DEPTH_STENCIL_WRITE,
+        ACCESS_COPY_SOURCE,
+        LAYOUT_DEPTH_STENCIL_WRITE,
+        LAYOUT_COPY_SOURCE,
+    ));
+    s.cmds.push(cmd(CMD_BARRIERS, 0, 2));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_DRAW, 0));
+    s.cmds.push(cmd(CMD_BARRIERS, 2, 2));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_COLOR, 0));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_DEPTH, 0));
+    s.cmds.push(cmd(CMD_EXECUTE, PASS_STENCIL, 0));
+    s.cmds.push(cmd(CMD_SIGNAL, TIMELINE, signal));
+    s.streams.push(StreamRec { timeline: TIMELINE, first: 0, count: s.cmds.len() });
+    s
+}
+
+fn draw_work(pipeline: u64, instances: u32) -> Work {
+    Work::RunRender(RenderWork {
+        pipeline,
+        color: Option::Some(ColorTarget {
+            texture: COLOR_TEXTURE,
+            clear: Option::Some(ClearColor { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+        }),
+        depth: Option::Some(DepthTarget {
+            texture: DEPTH_TEXTURE,
+            clear_depth: Option::Some(1.0),
+            clear_stencil: Option::Some(0),
+        }),
+        vertices: TRIANGLE_VERTICES,
+        instances,
+        stencil_reference: STENCIL_REFERENCE,
+    })
+}
+
+fn add_work(inout f: Frame, pipeline: u64) {
+    f.passes.push(Pass { pass: PASS_DRAW, work: draw_work(pipeline, TRIANGLES) });
+    f.passes.push(Pass {
+        pass: PASS_COLOR,
+        work: Work::CopyTexels(PlaneCopy { src: 0, plane: 0, mip: 0, dst: 0, offset: 0 }),
+    });
+    f.passes.push(Pass {
+        pass: PASS_DEPTH,
+        work: Work::CopyTexels(PlaneCopy {
+            src: DEPTH_TEXTURE,
+            plane: DEPTH_PLANE,
+            mip: 0,
+            dst: 0,
+            offset: DEPTH_AT,
+        }),
+    });
+    f.passes.push(Pass {
+        pass: PASS_STENCIL,
+        work: Work::CopyTexels(PlaneCopy {
+            src: DEPTH_TEXTURE,
+            plane: STENCIL_PLANE,
+            mip: 0,
+            dst: 0,
+            offset: STENCIL_AT,
+        }),
+    });
+}
+
+fn word(in b: GpuBuffer, at: u64) -> u32 eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut read = ChunkSeq::new[u8]();
+    read.resize(TEXEL_BYTES, 0);
+    buffer_read(in b, at, inout read.as_slice_mut());
+    read.as_slice().read_u32_le(0)
+}
+
+fn byte(in b: GpuBuffer, at: u64) -> u32 eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    let mut read = ChunkSeq::new[u8]();
+    read.resize(1, 0);
+    buffer_read(in b, at, inout read.as_slice_mut());
+    widen_u32(read[0])
+}
+
+// The color, depth and stencil of one texel.
+fn holds(in b: GpuBuffer, column: u64, row: u64, color: u32, depth: u32, stencil: u32) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let at = row * EDGE_U64 + column;
+    word(in b, at * TEXEL_BYTES) == color
+        && word(in b, DEPTH_AT + at * TEXEL_BYTES) == depth
+        && byte(in b, STENCIL_AT + at) == stencil
+}
+
+// The near triangle wins where the two overlap, and the stencil marks every
+// covered texel.
+fn results(in output: GpuBuffer) -> bool
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    holds(in output, NEAR_COLUMN, COVERED_ROW, GREEN, NEAR_DEPTH_BITS, STENCIL_REFERENCE)
+        && holds(in output, BOTH_COLUMN, COVERED_ROW, GREEN, NEAR_DEPTH_BITS, STENCIL_REFERENCE)
+        && holds(in output, FAR_COLUMN, COVERED_ROW, RED, FAR_DEPTH_BITS, STENCIL_REFERENCE)
+        && holds(in output, BOTH_COLUMN, EMPTY_ROW, BLUE, CLEAR_DEPTH_BITS, 0)
+}
+
+fn submit_draw(in d: Device, inout backend: Backend, inout f: Frame) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[ArithOverflow]] {
+    let plan = planned(1);
+    let sent = backend_submit(in d, inout backend, inout f, in plan);
+    let waited = backend_wait_idle(in d, in backend, TIMEOUT_NS);
+    // A draw without instances is refused without submitting anything.
+    let _ = f.passes.try_set(0, Pass { pass: PASS_DRAW, work: draw_work(0, 0) });
+    let empty = planned(2);
+    let refused = backend_submit(in d, inout backend, inout f, in empty);
+    is_ok(sent.status) && is_ok(waited) && refused.status.kind == Kind::Work && !refused.uncertain
+}
+
+fn run_draw(in d: Device, inout backend: Backend, inout f: Frame) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[ArithOverflow] in {
+        submit_draw(in d, inout backend, inout f)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn with_backend(in d: Device, inout f: Frame) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut kinds = ChunkSeq::new[u32]();
+    kinds.push(QUEUE_DIRECT);
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut backend = backend_new(in d, in kinds.as_slice());
+                let ran = run_draw(in d, inout backend, inout f);
+                let destroyed = backend_destroy(in d, sink backend);
+                ran && is_ok(destroyed)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_objects(
+    in d: Device,
+    in output: GpuBuffer,
+    in color: GpuTexture,
+    in depth: GpuTexture,
+    pipeline: GraphicsPipeline,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut f = frame_new();
+    let output_index = frame_buffer(inout f, in output);
+    let color_index = frame_texture(inout f, in color);
+    let depth_index = frame_texture(inout f, in depth);
+    let pipeline_index = frame_graphics(inout f, pipeline);
+    add_work(inout f, pipeline_index);
+    let numbered = output_index == 0
+        && color_index == COLOR_TEXTURE
+        && depth_index == DEPTH_TEXTURE;
+    numbered && with_backend(in d, inout f) && results(in output)
+}
+
+fn depth_pipeline_desc() -> GraphicsDesc {
+    GraphicsDesc {
+        color: Option::Some(Format::Rgba8Unorm),
+        depth: Option::Some(Format::Depth32FloatStencil8),
+        depth_test: Option::Some(COMPARE_LESS),
+        depth_write: true,
+        stencil: Option::Some(StencilState { compare: COMPARE_ALWAYS, pass: STENCIL_REPLACE }),
+    }
+}
+
+// Each helper owns one linear object and handles its own errors, so the
+// caller's objects are never skipped by a raise.
+fn with_pipeline(
+    in d: Device,
+    in output: GpuBuffer,
+    in color: GpuTexture,
+    in depth: GpuTexture,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let vertex = compile_wgsl(in SHADER.as_bytes(), Stage::Vertex, in VERTEX_ENTRY.as_bytes());
+    let fragment = compile_wgsl(
+        in SHADER.as_bytes(),
+        Stage::Fragment,
+        in FRAGMENT_ENTRY.as_bytes(),
+    );
+    let built = graphics_pipeline(
+        in d,
+        in vertex,
+        in VERTEX_ENTRY.as_bytes(),
+        in fragment,
+        in FRAGMENT_ENTRY.as_bytes(),
+        depth_pipeline_desc(),
+    );
+    if !is_ok(built.status) {
+        return false;
+    }
+    let passed = handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                with_objects(in d, in output, in color, in depth, built.made)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    };
+    graphics_destroy(in d, built.made);
+    passed
+}
+
+fn with_depth(in d: Device, in output: GpuBuffer, in color: GpuTexture) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let mut info = texture_info_new(EDGE, EDGE);
+                info.format = Format::Depth32FloatStencil8;
+                let depth = texture_create(in d, info);
+                let passed = with_pipeline(in d, in output, in color, in depth);
+                texture_destroy(in d, sink depth);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+fn with_color(in d: Device, in output: GpuBuffer) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let color = texture_create(in d, texture_info_new(EDGE, EDGE));
+                let passed = with_depth(in d, in output, in color);
+                texture_destroy(in d, sink color);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
+
+// Whether the planned draw produced the expected texels.
+pub fn check_render(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                let output = buffer_create(in d, OUTPUT_BYTES, 0);
+                let passed = with_color(in d, in output);
+                buffer_destroy(in d, sink output);
+                passed
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(e, k) => false,
+    }
+}
