@@ -26,18 +26,6 @@ const LOG_COUNT_BYTES: usize = size_of::<u32>();
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
-// The Kafka client's SASL and TLS libraries, each with its own object and
-// binding.
-#[allow(unsafe_code, missing_docs, clippy::all)]
-#[rustfmt::skip]
-#[path = "../port/sasl_binding.rs"]
-pub(crate) mod sasl_binding;
-
-#[allow(unsafe_code, missing_docs, clippy::all)]
-#[rustfmt::skip]
-#[path = "../port/tls_binding.rs"]
-pub(crate) mod tls_binding;
-
 #[allow(unsafe_code, missing_docs, clippy::all)]
 #[rustfmt::skip]
 #[cfg_attr(

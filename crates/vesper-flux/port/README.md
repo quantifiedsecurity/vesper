@@ -149,21 +149,24 @@ per arm. Each arm checks the recovered record and all outputs outside the timer.
 
 ## Local checks
 
-The source and sink use the same Vesper batch codecs as the standalone client. The `flate2`, `lz4_flex`, `snap` and `zstd` crates are the independent compression oracles in tests only. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
+The source and sink use the same Vesper batch codecs as the standalone client. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
 
-Run the crate unit tests for compression differentials and replay. The opt-in timing test measures encode plus decode on the same deterministic payload in Rust, Vesper, Vesper, Rust order.
+The codec and SASL packages are checked by replay executables, which hold the answers of independent implementations as data:
+
+- `tests/executable/flux-compression`: gzip, Snappy and LZ4 against flate2, snap and lz4_flex.
+- `tests/executable/flux-zstd`: zstd frames, levels and dictionaries against libzstd.
+- `tests/executable/flux-sasl`: SASL PLAIN and SCRAM against rsasl.
+
+`aspect acceptance test-goldens` builds and runs them. The crate's unit tests cover the Rust record path and the recorded broker exchange, and `tests/kafka.rs` checks interoperation with a live broker.
 
 ```
 cargo test -p vesper-flux --lib
-cargo test --release -p vesper-flux --lib
 cargo test --release -p vesper-flux --test kafka -- --test-threads=1
-cargo test --release -p vesper-flux --lib compression_abba -- --ignored --nocapture
 ```
 
-The standalone Bazel targets compare SASL with rsasl, TLS with rustls, and the Pulse TCP exchanges with the recording. The client suite replays broker metadata and Fetch responses, checks truncated replies, exercises all signed 16-bit broker error codes and tests membership, sequence wraparound and fencing. Its dictionary tests cross-decode raw and trained dictionary frames with libzstd and check output limits and mismatched IDs.
+The standalone Bazel targets compare TLS with rustls and the Pulse TCP exchanges with the recording. The client suite replays broker metadata and Fetch responses, checks truncated replies, exercises all signed 16-bit broker error codes and tests membership, sequence wraparound and fencing.
 
 ```
-bazel test --config=stage2-ports //crates/vesper-flux:sasl_differential
 bazel test --config=stage2-ports //crates/vesper-flux:stream_tls_differential
 bazel test --config=stage2-ports //crates/vesper-flux:pulse_differential
 bazel test --config=stage2-ports //crates/vesper-flux:client_differential

@@ -1,0 +1,284 @@
+// The Vesper SASL client writes what rsasl wrote, and accepts the server's
+// proof only as rsasl's exchange ended.
+
+use @vesper/flux-codec-text::{next_line, same};
+use @vesper/flux-sasl::{
+    SaslError,
+    ScramProof,
+    plain,
+    scram_first,
+    scram_nonce,
+    scram_respond,
+    scram_verify,
+};
+
+// The work limit every recorded challenge is within.
+const ROUNDS: u64 = 4096;
+const SALTS: u64 = 4;
+const REFUSED: u8 = 0;
+const ACCEPTED: u8 = 1;
+
+// How a call that may refuse ends.
+const DONE: u64 = 0;
+const INVALID_CREDENTIALS: u64 = 1;
+const INVALID_NONCE: u64 = 2;
+const INVALID_CHALLENGE: u64 = 3;
+const INVALID_SALT: u64 = 4;
+const INVALID_ITERATIONS: u64 = 5;
+const INVALID_SIGNATURE: u64 = 6;
+const CRYPTO_FAILURE: u64 = 7;
+
+fn status_of(error: SaslError) -> u64 {
+    match error {
+        SaslError::InvalidCredentials => INVALID_CREDENTIALS,
+        SaslError::InvalidNonce => INVALID_NONCE,
+        SaslError::InvalidChallenge => INVALID_CHALLENGE,
+        SaslError::InvalidSalt => INVALID_SALT,
+        SaslError::InvalidIterations => INVALID_ITERATIONS,
+        SaslError::InvalidSignature => INVALID_SIGNATURE,
+        SaslError::SaslCryptoFailure => CRYPTO_FAILURE,
+    }
+}
+
+// Whether PLAIN takes the credentials.
+fn plain_accepts(in username: Slice[u8], in password: Slice[u8]) -> bool {
+    handle Fail[SaslError] in {
+        plain(in username, in password);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn plain_message(in username: Slice[u8], in password: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[SaslError] in {
+        plain(in username, in password)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The PLAIN message of the credentials, as the data records it.
+fn plain_line(in username: Slice[u8], in password: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    if plain_accepts(in username, in password) {
+        let message = plain_message(in username, in password);
+        r#out.push(ACCEPTED);
+        r#out.extend(in message.as_slice());
+    } else {
+        r#out.push(REFUSED);
+    }
+    r#out
+}
+
+fn plain_matches(
+    in text: Slice[u8],
+    inout at: u64,
+    in username: Slice[u8],
+    in password: Slice[u8],
+) -> bool {
+    let expected = next_line(in text, inout at);
+    let got = plain_line(in username, in password);
+    same(in got.as_slice(), in expected.as_slice())
+}
+
+// "a\0b".
+fn with_nul() -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.push(b'a');
+    name.push(0);
+    name.push(b'b');
+    name
+}
+
+fn plain_messages(in text: Slice[u8], inout at: u64) -> bool {
+    let nul = with_nul();
+    let first = plain_matches(in text, inout at, in "user".as_bytes(), in "pencil".as_bytes());
+    let second = plain_matches(in text, inout at, in "=,user".as_bytes(), in "päss🔑".as_bytes());
+    let third = plain_matches(in text, inout at, in "".as_bytes(), in "pw".as_bytes());
+    let fourth = plain_matches(in text, inout at, in "x".as_bytes(), in "".as_bytes());
+    let fifth = plain_matches(in text, inout at, in nul.as_slice(), in "pw".as_bytes());
+    let sixth = plain_matches(in text, inout at, in "x".as_bytes(), in nul.as_slice());
+    first && second && third && fourth && fifth && sixth
+}
+
+fn first_message(in username: Slice[u8], in nonce: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[SaslError] in {
+        scram_first(in username, in nonce)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn first_status(in username: Slice[u8], in nonce: Slice[u8]) -> u64 {
+    handle Fail[SaslError] in {
+        scram_first(in username, in nonce);
+        DONE
+    } with {
+        return value => value,
+        raise(error, _) => status_of(error),
+    }
+}
+
+fn verify_status(in proof: ScramProof, in response: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[SaslError] in {
+        scram_verify(in proof, in response);
+        DONE
+    } with {
+        return value => value,
+        raise(error, _) => status_of(error),
+    }
+}
+
+// The proof's final message is rsasl's, its verifier is the one rsasl
+// accepted, and no other response passes.
+fn proof_matches(in proof: ScramProof, in reply: Slice[u8], in server_final: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    let mut wrong = ChunkSeq::new[u8]();
+    wrong.extend(in server_final);
+    let n = wrong.len();
+    let last = wrong.try_get(n -% 1).unwrap_or(0);
+    let _set = wrong.try_set(n -% 1, last ^ 1);
+    same(in proof.client_final.as_slice(), in reply)
+        && verify_status(in proof, in server_final) == DONE
+        && verify_status(in proof, in wrong.as_slice()) == INVALID_SIGNATURE
+        && verify_status(in proof, in "e=invalid-proof".as_bytes()) == INVALID_SIGNATURE
+}
+
+fn exchange_matches(
+    in text: Slice[u8],
+    inout at: u64,
+    sha512: bool,
+    in username: Slice[u8],
+    in password: Slice[u8],
+) -> bool eff [Ffi[Crypto]] {
+    let nonce = next_line(in text, inout at);
+    let first = next_line(in text, inout at);
+    let challenge = next_line(in text, inout at);
+    let reply = next_line(in text, inout at);
+    let server_final = next_line(in text, inout at);
+    let written = first_message(in username, in nonce.as_slice());
+    if !same(in written.as_slice(), in first.as_slice()) {
+        return false;
+    }
+    handle Fail[SaslError] in {
+        let proof = scram_respond(
+            sha512,
+            in username,
+            in password,
+            in nonce.as_slice(),
+            in challenge.as_slice(),
+            ROUNDS,
+        );
+        proof_matches(in proof, in reply.as_slice(), in server_final.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// The exchanges of one user: a salt per length, up to the work limit.
+fn user_matches(
+    in text: Slice[u8],
+    inout at: u64,
+    sha512: bool,
+    in username: Slice[u8],
+    in password: Slice[u8],
+) -> bool eff [Ffi[Crypto]] {
+    for salt in 0..SALTS {
+        if !exchange_matches(in text, inout at, sha512, in username, in password) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mechanism_matches(in text: Slice[u8], inout at: u64, sha512: bool) -> bool eff [Ffi[Crypto]] {
+    let first = user_matches(
+        in text,
+        inout at,
+        sha512,
+        in "user".as_bytes(),
+        in "pencil".as_bytes(),
+    );
+    let second = user_matches(
+        in text,
+        inout at,
+        sha512,
+        in "a=b,☃".as_bytes(),
+        in "p,ä".as_bytes(),
+    );
+    let third = user_matches(in text, inout at, sha512, in "x".as_bytes(), in "".as_bytes());
+    first && second && third
+}
+
+fn refusal(in message: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+    handle Fail[SaslError] in {
+        scram_respond(
+            false,
+            in "user".as_bytes(),
+            in "pencil".as_bytes(),
+            in "abc".as_bytes(),
+            in message,
+            ROUNDS,
+        );
+        DONE
+    } with {
+        return value => value,
+        raise(error, _) => status_of(error),
+    }
+}
+
+// A transcript that does not fit is refused before any key is derived.
+fn invalid_transcripts_refused() -> bool eff [Ffi[Crypto]] {
+    let user = "user".as_bytes();
+    let mut nul = ChunkSeq::new[u8]();
+    nul.push(0);
+    first_status(in user, in "".as_bytes()) == INVALID_NONCE
+        && first_status(in user, in "no,comma".as_bytes()) == INVALID_NONCE
+        && first_status(in user, in "space here".as_bytes()) == INVALID_NONCE
+        && first_status(in user, in nul.as_slice()) == INVALID_NONCE
+        && refusal(in "r=xyz,s=YQ==,i=1".as_bytes()) == INVALID_NONCE
+        && refusal(in "r=abc,s=YQ==,i=1".as_bytes()) == INVALID_NONCE
+        && refusal(in "r=abcd,s=ab==,i=1".as_bytes()) == INVALID_SALT
+        && refusal(in "r=abcd,s=YQ!=,i=1".as_bytes()) == INVALID_SALT
+        && refusal(in "r=abcd,s=YQ==,i=0".as_bytes()) == INVALID_ITERATIONS
+        && refusal(in "r=abcd,s=YQ==,i=4097".as_bytes()) == INVALID_ITERATIONS
+        && refusal(in "r=abcd,s=YQ==,i=1e3".as_bytes()) == INVALID_ITERATIONS
+        && refusal(in "r=abcd,x=YQ==,i=1".as_bytes()) == INVALID_CHALLENGE
+        && refusal(in "m=required,r=abcd,s=YQ==,i=1".as_bytes()) == INVALID_CHALLENGE
+}
+
+// Two fresh nonces differ, and each is one the first message takes.
+fn nonces_are_fresh() -> bool eff [Ffi[Crypto]] {
+    handle Fail[SaslError] in {
+        let one = scram_nonce();
+        let other = scram_nonce();
+        !same(in one.as_slice(), in other.as_slice())
+            && first_status(in "user".as_bytes(), in one.as_slice()) == DONE
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn replay_all() -> bool eff [Ffi[Crypto]] {
+    let text = include_str("data/sasl.golden").as_bytes();
+    let mut at: u64 = 0;
+    let plain_ok = plain_messages(in text, inout at);
+    let sha256 = mechanism_matches(in text, inout at, false);
+    let sha512 = mechanism_matches(in text, inout at, true);
+    let refused = invalid_transcripts_refused();
+    let fresh = nonces_are_fresh();
+    plain_ok && sha256 && sha512 && at == text.len() && refused && fresh
+}
+
+// The exit status of a replay that disagrees with its data.
+const EXIT_MISMATCH: u64 = 1;
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    if replay_all() { 0 } else { EXIT_MISMATCH }
+}

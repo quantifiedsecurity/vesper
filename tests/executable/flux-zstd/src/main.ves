@@ -1,0 +1,348 @@
+// The Vesper zstd decoder reads what libzstd wrote, and the Vesper encoder
+// writes what libzstd decoded.
+
+use @vesper/flux-codec-text::{
+    CASES,
+    CORRUPT,
+    NEWLINE,
+    SMALL_CASES,
+    TOO_LARGE,
+    ZSTD,
+    cases_match,
+    cut_refused,
+    decodes_to,
+    digest,
+    encode,
+    flip_status,
+    next_line,
+    put_decimal,
+    put_hex,
+    put_text,
+    same,
+    status,
+};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::zstd::{zstd_decode_dictionary, zstd_encode_dictionary};
+
+const USER_NAMES: u64 = 31;
+const USER_TIMES: u64 = 511;
+const TENANTS: u64 = 17;
+const DICTIONARY_SAMPLES: u64 = 2048;
+const RAW_DICTIONARY_SAMPLES: u64 = 40;
+const LONG_SAMPLE_RECORDS: u64 = 400;
+const SAMPLES: u64 = 5;
+const LEVELS: u64 = 4;
+const KEY_FACTOR: u64 = 0xdeadbeef17aa;
+const CHECKSUM_FACTOR: u64 = 982451653;
+const QUOTAS: u64 = 67;
+const INDEX_DIGITS: u64 = 6;
+const WORD_DIGITS: u64 = 16;
+const DICTIONARY_ID_AT: u64 = 4;
+const SHORT_DICTIONARY: u64 = 32;
+
+fn zstd_small_inputs() -> bool {
+    let text = include_str("data/zstd.golden").as_bytes();
+    cases_match(ZSTD, in text, 0, SMALL_CASES)
+}
+
+fn zstd_large_inputs() -> bool {
+    let text = include_str("data/zstd.golden").as_bytes();
+    cases_match(ZSTD, in text, SMALL_CASES, CASES)
+}
+
+fn put_user(inout r#out: ChunkSeq[u8], i: u64) {
+    put_text(inout r#out, "user-");
+    put_decimal(inout r#out, i % USER_NAMES, 1);
+    put_text(inout r#out, ": read=");
+    put_decimal(inout r#out, i *% i, 1);
+    put_text(inout r#out, " time=");
+    put_decimal(inout r#out, i % USER_TIMES, 1);
+    put_text(inout r#out, " tenant=");
+    put_decimal(inout r#out, i % TENANTS, 1);
+    r#out.push(NEWLINE);
+}
+
+fn users(records: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    for i in 0..records {
+        put_user(inout data, i);
+    }
+    data
+}
+
+// A checksummed stream frame of `records` user lines: whole, cut short and
+// with a wrong checksum.
+fn stream_frame_checked(in frame: Slice[u8], records: u64) -> bool {
+    let raw = users(records);
+    let limit = raw.len();
+    let n = frame.len();
+    if !(decodes_to(ZSTD, in frame, limit, in raw.as_slice())) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, 0, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, 1, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, 4, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, 8, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, 15, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, n / 2, limit)) {
+        return false;
+    }
+    if !(cut_refused(ZSTD, in frame, n -% 1, limit)) {
+        return false;
+    }
+    if !(flip_status(ZSTD, in frame, n -% 1, limit) == CORRUPT) {
+        return false;
+    }
+    true
+}
+
+// Levels -3, 1, 3, 7 and 12, with every entropy table mode.
+fn zstd_levels_and_entropy_tables() -> bool {
+    let text = include_str("data/zstd-frames.golden").as_bytes();
+    let mut at: u64 = 0;
+    let fastest = next_line(in text, inout at);
+    let fast = next_line(in text, inout at);
+    let long = next_line(in text, inout at);
+    let high = next_line(in text, inout at);
+    let highest = next_line(in text, inout at);
+    if !(stream_frame_checked(in fastest.as_slice(), 600)) {
+        return false;
+    }
+    if !(stream_frame_checked(in fast.as_slice(), 600)) {
+        return false;
+    }
+    if !(stream_frame_checked(in long.as_slice(), 4000)) {
+        return false;
+    }
+    if !(stream_frame_checked(in high.as_slice(), 600)) {
+        return false;
+    }
+    if !(stream_frame_checked(in highest.as_slice(), 600)) {
+        return false;
+    }
+    true
+}
+
+// A reference frame, a skippable frame and a Vesper frame read as one.
+fn zstd_members_and_skippable_frames() -> bool {
+    let text = include_str("data/zstd-frames.golden").as_bytes();
+    let mut at: u64 = 0;
+    for i in 0..5 {
+        let _skipped = next_line(in text, inout at);
+    }
+    let mut wire = next_line(in text, inout at);
+    let expected = next_line(in text, inout at);
+    let raw = users(1500);
+    let ours = encode(ZSTD, in raw.as_slice());
+    let written = digest(in ours.as_slice());
+    if !same(in written.as_slice(), in expected.as_slice()) {
+        return false;
+    }
+    // The skippable frame magic, its length of two, and two bytes.
+    wire.push(0x50);
+    wire.push(0x2a);
+    wire.push(0x4d);
+    wire.push(0x18);
+    wire.push(2);
+    wire.push(0);
+    wire.push(0);
+    wire.push(0);
+    wire.push(1);
+    wire.push(2);
+    wire.extend(in ours.as_slice());
+    let mut twice = users(1500);
+    twice.extend(in raw.as_slice());
+    let limit = twice.len();
+    if !(decodes_to(ZSTD, in wire.as_slice(), limit, in twice.as_slice())) {
+        return false;
+    }
+    if !(status(ZSTD, in wire.as_slice(), limit -% 1) == TOO_LARGE) {
+        return false;
+    }
+    true
+}
+
+// "account-000000 key: <hex> operation: produce quota: 0 checksum: <hex>".
+fn put_sample(inout r#out: ChunkSeq[u8], i: u64) {
+    put_text(inout r#out, "account-");
+    put_decimal(inout r#out, i, INDEX_DIGITS);
+    put_text(inout r#out, " key: ");
+    put_hex(inout r#out, i *% KEY_FACTOR, WORD_DIGITS);
+    put_text(inout r#out, " operation: ");
+    match i % 3 {
+        0 => put_text(inout r#out, "produce"),
+        1 => put_text(inout r#out, "commit"),
+        _ => put_text(inout r#out, "abort"),
+    }
+    put_text(inout r#out, " quota: ");
+    put_decimal(inout r#out, i % QUOTAS, 1);
+    put_text(inout r#out, " checksum: ");
+    put_hex(inout r#out, i *% CHECKSUM_FACTOR, WORD_DIGITS);
+    r#out.push(NEWLINE);
+}
+
+fn records(count: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    for i in 0..count {
+        put_sample(inout data, i);
+    }
+    data
+}
+
+fn dictionary_sample(index: u64) -> ChunkSeq[u8] {
+    if index == SAMPLES -% 1 {
+        return records(LONG_SAMPLE_RECORDS);
+    }
+    let mut data = ChunkSeq::new[u8]();
+    match index {
+        0 => put_sample(inout data, 0),
+        1 => put_sample(inout data, 19),
+        2 => put_sample(inout data, 1000),
+        _ => put_sample(inout data, DICTIONARY_SAMPLES -% 1),
+    }
+    data
+}
+
+fn dictionary_decodes(
+    in frame: Slice[u8],
+    in dictionary: Slice[u8],
+    limit: u64,
+    in expected: Slice[u8],
+) -> bool {
+    handle Fail[CompressionError] in {
+        let data = zstd_decode_dictionary(in frame, in dictionary, limit);
+        same(in data.as_slice(), in expected)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn dictionary_refused(in frame: Slice[u8], in dictionary: Slice[u8], limit: u64) -> bool {
+    handle Fail[CompressionError] in {
+        zstd_decode_dictionary(in frame, in dictionary, limit);
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
+}
+
+fn dictionary_encode(in raw: Slice[u8], in dictionary: Slice[u8]) -> ChunkSeq[u8] {
+    handle Fail[CompressionError] in {
+        zstd_encode_dictionary(in raw, in dictionary)
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The frames of every level with one dictionary.
+fn reads_dictionary_frames(in text: Slice[u8], inout at: u64, in dictionary: Slice[u8]) -> bool {
+    for level in 0..LEVELS {
+        for index in 0..SAMPLES {
+            let frame = next_line(in text, inout at);
+            let raw = dictionary_sample(index);
+            let n = raw.len();
+            if !dictionary_decodes(in frame.as_slice(), in dictionary, n, in raw.as_slice())
+                || !dictionary_refused(in frame.as_slice(), in dictionary, n -% 1)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn writes_dictionary_frames(in text: Slice[u8], inout at: u64, in dictionary: Slice[u8]) -> bool {
+    for index in 0..SAMPLES {
+        let expected = next_line(in text, inout at);
+        let raw = dictionary_sample(index);
+        let ours = dictionary_encode(in raw.as_slice(), in dictionary);
+        let written = digest(in ours.as_slice());
+        if !same(in written.as_slice(), in expected.as_slice())
+            || !dictionary_decodes(in ours.as_slice(), in dictionary, raw.len(), in raw.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Frames made with raw history and with a trained dictionary.
+fn zstd_dictionary_frames() -> bool {
+    let text = include_str("data/dictionary.golden").as_bytes();
+    let mut at: u64 = 0;
+    let trained = next_line(in text, inout at);
+    let raw = records(RAW_DICTIONARY_SAMPLES);
+    if !(reads_dictionary_frames(in text, inout at, in raw.as_slice())) {
+        return false;
+    }
+    if !(reads_dictionary_frames(in text, inout at, in trained.as_slice())) {
+        return false;
+    }
+    if !(writes_dictionary_frames(in text, inout at, in raw.as_slice())) {
+        return false;
+    }
+    if !(writes_dictionary_frames(in text, inout at, in trained.as_slice())) {
+        return false;
+    }
+    true
+}
+
+// A frame needs the dictionary it names.
+fn zstd_refuses_a_wrong_dictionary() -> bool {
+    let text = include_str("data/dictionary.golden").as_bytes();
+    let mut at: u64 = 0;
+    let trained = next_line(in text, inout at);
+    let raw = records(RAW_DICTIONARY_SAMPLES);
+    let sample = records(1);
+    let n = sample.len();
+    let none = ChunkSeq::new[u8]();
+    let with_raw = dictionary_encode(in sample.as_slice(), in raw.as_slice());
+    let without = dictionary_encode(in sample.as_slice(), in none.as_slice());
+    let with_trained = dictionary_encode(in sample.as_slice(), in trained.as_slice());
+    let mut other = ChunkSeq::new[u8]();
+    for i in 0..trained.len() {
+        let byte = trained.as_slice().try_get(i).unwrap_or(0);
+        if i == DICTIONARY_ID_AT {
+            other.push(byte ^ 1);
+        } else {
+            other.push(byte);
+        }
+    }
+    let frame = with_trained.as_slice();
+    with_raw.len() < without.len()
+        && dictionary_refused(in with_raw.as_slice(), in none.as_slice(), n)
+        && dictionary_refused(in frame, in none.as_slice(), n)
+        && dictionary_refused(in frame, in raw.as_slice(), n)
+        && dictionary_refused(in frame, in other.as_slice(), n)
+        && dictionary_refused(in frame, in trained.as_slice()[0..SHORT_DICTIONARY], n)
+}
+
+// The exit status of a replay that disagrees with its data.
+const EXIT_MISMATCH: u64 = 1;
+
+pub fn main() -> u64 {
+    if zstd_small_inputs()
+        && zstd_large_inputs()
+        && zstd_levels_and_entropy_tables()
+        && zstd_members_and_skippable_frames()
+        && zstd_dictionary_frames()
+        && zstd_refuses_a_wrong_dictionary()
+    {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}

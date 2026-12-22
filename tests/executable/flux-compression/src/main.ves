@@ -1,0 +1,353 @@
+// The Vesper gzip, Snappy and LZ4 decoders read what the recorded libraries
+// wrote, and the Vesper encoders write what those libraries decoded.
+
+use @vesper/flux-codec-text::{
+    BYTE_VALUES,
+    CASES,
+    CORRUPT,
+    DECODED,
+    GZIP,
+    LZ4,
+    SMALL_CASES,
+    SNAPPY,
+    cases_match,
+    cut_refused,
+    decode_raw,
+    decodes_to,
+    encode,
+    flip_status,
+    next_line,
+    put_word,
+    repeated,
+    same,
+    status,
+};
+use @vesper/flux-compression::CompressionError;
+
+const XERIAL_HEADER: u64 = 16;
+const XERIAL_PREFIX: u64 = 4;
+const CUTS_FROM_START: u64 = 40;
+const CUTS_FROM_END: u64 = 16;
+const CUTS_BEFORE_MARK: u64 = 6;
+const CUTS_AFTER_MARK: u64 = 10;
+
+fn gzip_small_inputs() -> bool {
+    let text = include_str("data/gzip.golden").as_bytes();
+    cases_match(GZIP, in text, 0, SMALL_CASES)
+}
+
+fn gzip_large_inputs() -> bool {
+    let text = include_str("data/gzip.golden").as_bytes();
+    cases_match(GZIP, in text, SMALL_CASES, CASES)
+}
+
+fn snappy_small_inputs() -> bool {
+    let text = include_str("data/snappy.golden").as_bytes();
+    cases_match(SNAPPY, in text, 0, SMALL_CASES)
+}
+
+fn snappy_large_inputs() -> bool {
+    let text = include_str("data/snappy.golden").as_bytes();
+    cases_match(SNAPPY, in text, SMALL_CASES, CASES)
+}
+
+fn lz4_small_inputs() -> bool {
+    let text = include_str("data/lz4.golden").as_bytes();
+    cases_match(LZ4, in text, 0, SMALL_CASES)
+}
+
+fn lz4_large_inputs() -> bool {
+    let text = include_str("data/lz4.golden").as_bytes();
+    cases_match(LZ4, in text, SMALL_CASES, CASES)
+}
+
+// A copy with a four-byte offset, offsets of zero or before the block, and
+// a second xerial block that copies from the first.
+fn snappy_offsets_stay_in_their_block() -> bool {
+    let mut far = ChunkSeq::new[u8]();
+    far.push(5);
+    far.push(0);
+    far.push(b'a');
+    far.push(15);
+    far.push(1);
+    far.push(0);
+    far.push(0);
+    far.push(0);
+    let mut zero = ChunkSeq::new[u8]();
+    zero.push(5);
+    zero.push(0);
+    zero.push(b'a');
+    zero.push(1);
+    zero.push(0);
+    let mut outside = ChunkSeq::new[u8]();
+    outside.push(5);
+    outside.push(0);
+    outside.push(b'a');
+    outside.push(1);
+    outside.push(2);
+    let mut endless = ChunkSeq::new[u8]();
+    for i in 0..5 {
+        endless.push(255);
+    }
+    let mut short = ChunkSeq::new[u8]();
+    short.push(3);
+    short.push(0);
+    short.push(1);
+    let mut second = encode(SNAPPY, in "first".as_bytes());
+    second.push(0);
+    second.push(0);
+    second.push(0);
+    second.push(3);
+    second.push(4);
+    second.push(1);
+    second.push(1);
+    if !(decodes_to(SNAPPY, in far.as_slice(), 5, in "aaaaa".as_bytes())) {
+        return false;
+    }
+    if !(status(SNAPPY, in zero.as_slice(), 5) == CORRUPT) {
+        return false;
+    }
+    if !(status(SNAPPY, in outside.as_slice(), 5) == CORRUPT) {
+        return false;
+    }
+    if !(status(SNAPPY, in endless.as_slice(), 5) == CORRUPT) {
+        return false;
+    }
+    if !(status(SNAPPY, in short.as_slice(), 5) == CORRUPT) {
+        return false;
+    }
+    if !(status(SNAPPY, in second.as_slice(), 9) == CORRUPT) {
+        return false;
+    }
+    true
+}
+
+// The recorded outcome of one cut: how the decode ends, then the length of
+// what a successful one returns.
+fn decoded_length(in wire: Slice[u8], limit: u64) -> u64 {
+    handle Fail[CompressionError] in {
+        let data = decode_raw(SNAPPY, in wire, limit);
+        data.len()
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    }
+}
+
+fn outcome(in wire: Slice[u8], limit: u64) -> ChunkSeq[u8] {
+    let ends = status(SNAPPY, in wire, limit);
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(wrapping_u8(ends));
+    if ends == DECODED {
+        put_word(inout r#out, decoded_length(in wire, limit));
+    }
+    r#out
+}
+
+fn outcomes_match(in text: Slice[u8], inout at: u64, in wire: Slice[u8], limit: u64) -> bool {
+    let full = next_line(in text, inout at);
+    let none = next_line(in text, inout at);
+    let got_full = outcome(in wire, limit);
+    let got_none = outcome(in wire, 0);
+    if !(same(in got_full.as_slice(), in full.as_slice())) {
+        return false;
+    }
+    if !(same(in got_none.as_slice(), in none.as_slice())) {
+        return false;
+    }
+    true
+}
+
+// Every cut near the start, the end and each block boundary of a xerial
+// stream ends as it does in the recorded decoder, as does a negative block
+// length.
+fn xerial_truncation_outcomes() -> bool {
+    let text = include_str("data/xerial-cuts.golden").as_bytes();
+    let mut at: u64 = 0;
+    let mut framed = next_line(in text, inout at);
+    let limit = repeated(1024).len();
+    let n = framed.len();
+    let mut marks = ChunkSeq::new[u64]();
+    let mut mark = XERIAL_HEADER;
+    loop {
+        if mark >= n {
+            break;
+        }
+        marks.push(mark);
+        let mut block: u64 = 0;
+        for i in 0..XERIAL_PREFIX {
+            let byte = framed.as_slice().try_get(mark +% i).unwrap_or(0);
+            block = block *% BYTE_VALUES +% widen_u64(byte);
+        }
+        mark = mark +% XERIAL_PREFIX +% block;
+    }
+    for end in 0..(n +% 1) {
+        let mut chosen = end <= CUTS_FROM_START || end +% CUTS_FROM_END >= n;
+        for i in 0..marks.len() {
+            let boundary = marks.as_slice().try_get(i).unwrap_or(0);
+            if end +% CUTS_BEFORE_MARK >= boundary && end <= boundary +% CUTS_AFTER_MARK {
+                chosen = true;
+            }
+        }
+        if chosen && !outcomes_match(in text, inout at, in framed.as_slice()[0..end], limit) {
+            return false;
+        }
+    }
+    for i in 0..XERIAL_PREFIX {
+        framed.push(255);
+    }
+    outcomes_match(in text, inout at, in framed.as_slice(), limit) && at == text.len()
+}
+
+// Legacy blocks have independent histories.
+fn lz4_legacy_frame() -> bool {
+    let text = include_str("data/lz4-frames.golden").as_bytes();
+    let mut at: u64 = 0;
+    let frame = next_line(in text, inout at);
+    let raw = repeated(1500);
+    decodes_to(LZ4, in frame.as_slice(), raw.len(), in raw.as_slice())
+}
+
+// Linked blocks, content size and both checksums.
+fn lz4_linked_history_and_checksums() -> bool {
+    let text = include_str("data/lz4-frames.golden").as_bytes();
+    let mut at: u64 = 0;
+    let _skipped = next_line(in text, inout at);
+    let wire = next_line(in text, inout at);
+    let frame = wire.as_slice();
+    let raw = repeated(7000);
+    let limit = raw.len();
+    let n = frame.len();
+    if !(decodes_to(LZ4, in frame, limit, in raw.as_slice())) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, 0, limit) != DECODED) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, 4, limit) != DECODED) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, 8, limit) != DECODED) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, 14, limit) != DECODED) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, 20, limit) != DECODED) {
+        return false;
+    }
+    if !(flip_status(LZ4, in frame, n -% 1, limit) != DECODED) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 0, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 1, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 4, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 8, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 14, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, 20, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, n / 2, limit)) {
+        return false;
+    }
+    if !(cut_refused(LZ4, in frame, n -% 1, limit)) {
+        return false;
+    }
+    true
+}
+
+fn gzip_cuts_refused(in frame: Slice[u8], limit: u64) -> bool {
+    let n = frame.len();
+    for end in 0..n {
+        let chosen = end == 0
+            || end == 1
+            || end == 4
+            || end == 9
+            || end == 13
+            || end == 25
+            || end == 31
+            || end == n / 2
+            || end == n -% 1;
+        if chosen && !cut_refused(GZIP, in frame, end, limit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn gzip_flips_refused(in frame: Slice[u8], limit: u64) -> bool {
+    let n = frame.len();
+    for at in 0..n {
+        let chosen = at <= 2 || at == n -% 8 || at == n -% 1;
+        if chosen && flip_status(GZIP, in frame, at, limit) == DECODED {
+            return false;
+        }
+    }
+    true
+}
+
+fn gzip_frame_checked(in frame: Slice[u8], in raw: Slice[u8]) -> bool {
+    let limit = raw.len();
+    if !(decodes_to(GZIP, in frame, limit, in raw)) {
+        return false;
+    }
+    if !(gzip_cuts_refused(in frame, limit)) {
+        return false;
+    }
+    if !(gzip_flips_refused(in frame, limit)) {
+        return false;
+    }
+    true
+}
+
+// An extra field, a file name and a comment, stored and compressed blocks.
+fn gzip_headers_stored_blocks_and_corruption() -> bool {
+    let text = include_str("data/gzip-headers.golden").as_bytes();
+    let mut at: u64 = 0;
+    let stored = next_line(in text, inout at);
+    let fast = next_line(in text, inout at);
+    let best = next_line(in text, inout at);
+    let raw = repeated(800);
+    if !(gzip_frame_checked(in stored.as_slice(), in raw.as_slice())) {
+        return false;
+    }
+    if !(gzip_frame_checked(in fast.as_slice(), in raw.as_slice())) {
+        return false;
+    }
+    if !(gzip_frame_checked(in best.as_slice(), in raw.as_slice())) {
+        return false;
+    }
+    true
+}
+
+// The exit status of a replay that disagrees with its data.
+const EXIT_MISMATCH: u64 = 1;
+
+pub fn main() -> u64 {
+    if gzip_small_inputs()
+        && gzip_large_inputs()
+        && snappy_small_inputs()
+        && snappy_large_inputs()
+        && lz4_small_inputs()
+        && lz4_large_inputs()
+        && snappy_offsets_stay_in_their_block()
+        && xerial_truncation_outcomes()
+        && lz4_legacy_frame()
+        && lz4_linked_history_and_checksums()
+        && gzip_headers_stored_blocks_and_corruption()
+    {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}
