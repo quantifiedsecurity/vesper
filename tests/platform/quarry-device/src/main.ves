@@ -1,0 +1,353 @@
+//! `@vesper/quarry-device` on the host's files: the lock, reads and writes,
+//! length changes, durable flushes, the armed log cut and direct mode, then a
+//! commit of the durable store recovered from the log. The exit status names
+//! the first check that fails. It writes its files under `target/` of the
+//! working directory.
+
+use @vesper/quarry-device::{
+    Device,
+    DeviceError,
+    DirectIo,
+    DirectMode,
+    ErrorKind,
+    FileId,
+    FsDevice,
+    arm_wal_cut,
+    close,
+    device_of_fs,
+    direct_io,
+    direct_reason,
+    len,
+    open,
+    open_with,
+    read_at,
+    set_len,
+    sync,
+    wal_cut_fired,
+    write_at,
+};
+use @vesper/quarry-durable::{
+    Db,
+    Opening,
+    db_begin,
+    db_commit,
+    db_get_committed,
+    db_insert,
+    db_into_device,
+    db_open,
+    default_limits,
+};
+
+// Names outside ASCII, which Windows takes as UTF-16, in directories that may
+// not exist yet.
+const DEVICE_DIRECTORY: Str = "target/quarry-device-files/é€𝄞/device";
+const STORE_DIRECTORY: Str = "target/quarry-device-files/é€𝄞/store";
+
+const WRITE_OFFSET: u64 = 100;
+// More than a page, and not a whole number of pages.
+const WRITE_BYTES: u64 = 20003;
+const SHRUNK_BYTES: u64 = 1000;
+const EXTENDED_BYTES: u64 = 3000;
+const CUT_KEEP: u64 = 7;
+const CUT_WRITE_BYTES: u64 = 40;
+// A block that direct I/O can move.
+const BLOCK_BYTES: u64 = 4096;
+// A prime, so that the pattern does not repeat from page to page.
+const PATTERN_PERIOD: u64 = 251;
+const RECORD_BYTES: u64 = 500;
+const STORE_ID: u64 = 1;
+
+// The exit status of each check.
+const PASSED: u64 = 0;
+const CHECK_OPEN: u64 = 1;
+const CHECK_LOCK: u64 = 2;
+const CHECK_EMPTY: u64 = 3;
+const CHECK_WRITE: u64 = 4;
+const CHECK_SHORT_READ: u64 = 5;
+const CHECK_SET_LEN: u64 = 6;
+const CHECK_SYNC: u64 = 7;
+const CHECK_REOPEN: u64 = 8;
+const CHECK_LOG_CUT: u64 = 9;
+const CHECK_DIRECT: u64 = 10;
+const CHECK_STORE_OPEN: u64 = 11;
+const CHECK_STORE_COMMIT: u64 = 12;
+const CHECK_STORE_RECOVERY: u64 = 13;
+
+fn pattern(count: u64, seed: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    for i in 0..count {
+        bytes.push(wrapping_u8((i +% seed) % PATTERN_PERIOD));
+    }
+    bytes
+}
+
+fn zeros(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(count, 0);
+    bytes
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn length_is(in device: FsDevice, file: FileId, want: u64) -> bool eff [Ffi[QuarryOs]] {
+    match len(in device, file) {
+        Result::Ok(n) => n == want,
+        Result::Err(_) => false,
+    }
+}
+
+fn succeeded(result: Result[bool, DeviceError]) -> bool {
+    match result {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Whether `count` bytes of `file` at `offset` are `want`.
+fn holds(in device: FsDevice, file: FileId, offset: u64, in want: Slice[u8]) -> bool
+    eff [Ffi[QuarryOs]] {
+    let mut found = zeros(want.len());
+    if !succeeded(read_at(in device, file, offset, inout found)) {
+        return false;
+    }
+    same_bytes(in found.as_slice(), in want)
+}
+
+fn second_open_is_locked(in directory: Slice[u8]) -> bool eff [Ffi[QuarryOs]] {
+    match open(in directory) {
+        Result::Ok(extra) => {
+            close(sink extra);
+            false
+        },
+        Result::Err(e) => match e.kind {
+            ErrorKind::Locked => true,
+            _ => false,
+        },
+    }
+}
+
+fn check_contents(in device: FsDevice) -> u64 eff [Ffi[QuarryOs]] {
+    if !succeeded(set_len(in device, FileId::Data, 0))
+        || !succeeded(set_len(in device, FileId::Wal, 0))
+        || !length_is(in device, FileId::Data, 0)
+        || !length_is(in device, FileId::Wal, 0)
+    {
+        return CHECK_EMPTY;
+    }
+    let data = pattern(WRITE_BYTES, 1);
+    if !succeeded(write_at(in device, FileId::Data, WRITE_OFFSET, in data.as_slice()))
+        || !length_is(in device, FileId::Data, WRITE_OFFSET +% WRITE_BYTES)
+        || !holds(in device, FileId::Data, WRITE_OFFSET, in data.as_slice())
+    {
+        return CHECK_WRITE;
+    }
+    // The bytes before a write past the end read as zeros.
+    let gap = zeros(WRITE_OFFSET);
+    if !holds(in device, FileId::Data, 0, in gap.as_slice()) {
+        return CHECK_WRITE;
+    }
+    let mut past = zeros(BLOCK_BYTES);
+    let end = WRITE_OFFSET +% WRITE_BYTES;
+    match read_at(in device, FileId::Data, end -% 1, inout past) {
+        Result::Ok(_) => return CHECK_SHORT_READ,
+        Result::Err(e) => match e.kind {
+            ErrorKind::ShortRead => {},
+            _ => return CHECK_SHORT_READ,
+        },
+    }
+    if !succeeded(set_len(in device, FileId::Data, SHRUNK_BYTES))
+        || !length_is(in device, FileId::Data, SHRUNK_BYTES)
+        || !succeeded(set_len(in device, FileId::Data, EXTENDED_BYTES))
+        || !length_is(in device, FileId::Data, EXTENDED_BYTES)
+    {
+        return CHECK_SET_LEN;
+    }
+    let grown = zeros(EXTENDED_BYTES -% SHRUNK_BYTES);
+    if !holds(in device, FileId::Data, SHRUNK_BYTES, in grown.as_slice()) {
+        return CHECK_SET_LEN;
+    }
+    if !succeeded(sync(in device, FileId::Data)) || !succeeded(sync(in device, FileId::Wal)) {
+        return CHECK_SYNC;
+    }
+    PASSED
+}
+
+fn check_log_cut(inout device: FsDevice) -> u64 eff [Ffi[QuarryOs]] {
+    let frame = pattern(CUT_WRITE_BYTES, 2);
+    arm_wal_cut(inout device, CUT_KEEP);
+    match write_at(in device, FileId::Wal, 0, in frame.as_slice()) {
+        Result::Ok(_) => return CHECK_LOG_CUT,
+        Result::Err(e) => if !wal_cut_fired(in e.text.as_slice()) {
+            return CHECK_LOG_CUT;
+        },
+    }
+    if !length_is(in device, FileId::Wal, CUT_KEEP)
+        || !holds(in device, FileId::Wal, 0, in frame.as_slice()[0..CUT_KEEP])
+    {
+        return CHECK_LOG_CUT;
+    }
+    PASSED
+}
+
+// Direct mode: Linux file systems may offer it, and elsewhere `Prefer` falls
+// back to buffered I/O and `Require` fails.
+fn check_direct(in directory: Slice[u8]) -> u64 eff [Ffi[QuarryOs]] {
+    let device = match open_with(in directory, DirectMode::Prefer) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return CHECK_DIRECT,
+    };
+    let block = pattern(BLOCK_BYTES, 3);
+    let moved = succeeded(write_at(in device, FileId::Data, BLOCK_BYTES, in block.as_slice()))
+        && holds(in device, FileId::Data, BLOCK_BYTES, in block.as_slice());
+    let available = match direct_io(in device) {
+        DirectIo::Active => true,
+        DirectIo::Unavailable => false,
+        DirectIo::Off => return CHECK_DIRECT,
+    };
+    let explained = available || direct_reason(in device).len() > 0;
+    close(sink device);
+    if !moved || !explained {
+        return CHECK_DIRECT;
+    }
+    match open_with(in directory, DirectMode::Require) {
+        Result::Ok(required) => {
+            close(sink required);
+            if available { PASSED } else { CHECK_DIRECT }
+        },
+        Result::Err(_) => if available { CHECK_DIRECT } else { PASSED },
+    }
+}
+
+fn check_device() -> u64 eff [Ffi[QuarryOs]] {
+    let directory = DEVICE_DIRECTORY.as_bytes();
+    let device = match open(in directory) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return CHECK_OPEN,
+    };
+    if !second_open_is_locked(in directory) {
+        close(sink device);
+        return CHECK_LOCK;
+    }
+    let contents = check_contents(in device);
+    close(sink device);
+    if contents != PASSED {
+        return contents;
+    }
+    // Closing releases the lock, and the bytes are still there.
+    let mut again = match open(in directory) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return CHECK_REOPEN,
+    };
+    if !length_is(in again, FileId::Data, EXTENDED_BYTES) {
+        close(sink again);
+        return CHECK_REOPEN;
+    }
+    let cut = check_log_cut(inout again);
+    close(sink again);
+    if cut != PASSED {
+        return cut;
+    }
+    check_direct(in directory)
+}
+
+// Lets go of a store's device without writing anything, as a killed process
+// does.
+fn abandon(sink db: Db) eff [Ffi[QuarryOs]] {
+    let Device { simulated: _, fs, sim: _ } = db_into_device(sink db);
+    close(sink fs);
+}
+
+fn open_store() -> Option[FsDevice] eff [Ffi[QuarryOs]] {
+    match open(in STORE_DIRECTORY.as_bytes()) {
+        Result::Ok(device) => Option::Some(device),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// A commit reaches the log before it returns, so a store dropped without a
+// checkpoint recovers it from the files.
+fn check_store() -> u64 eff [Ffi[QuarryOs]] {
+    let empty = match open(in STORE_DIRECTORY.as_bytes()) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return CHECK_STORE_OPEN,
+    };
+    let cleared = succeeded(set_len(in empty, FileId::Data, 0))
+        && succeeded(set_len(in empty, FileId::Wal, 0));
+    if !cleared {
+        close(sink empty);
+        return CHECK_STORE_OPEN;
+    }
+    let Opening { db, ok, error: _, report: _ } = db_open(
+        sink device_of_fs(sink empty),
+        default_limits(),
+        STORE_ID,
+    );
+    if !ok {
+        abandon(sink db);
+        return CHECK_STORE_OPEN;
+    }
+    let mut store = db;
+    let value = pattern(RECORD_BYTES, 4);
+    let txn = match db_begin(inout store) {
+        Result::Ok(txn) => txn,
+        Result::Err(_) => {
+            abandon(sink store);
+            return CHECK_STORE_COMMIT;
+        },
+    };
+    let inserted = db_insert(inout store, in txn, in value.as_slice());
+    let committed = db_commit(inout store, sink txn);
+    let id = match inserted {
+        Result::Ok(id) => id,
+        Result::Err(_) => {
+            abandon(sink store);
+            return CHECK_STORE_COMMIT;
+        },
+    };
+    match committed {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            abandon(sink store);
+            return CHECK_STORE_COMMIT;
+        },
+    }
+    abandon(sink store);
+    let device = match open_store() {
+        Option::Some(device) => device,
+        Option::None => return CHECK_STORE_RECOVERY,
+    };
+    let Opening { db, ok, error: _, report: _ } = db_open(
+        sink device_of_fs(sink device),
+        default_limits(),
+        STORE_ID,
+    );
+    if !ok {
+        abandon(sink db);
+        return CHECK_STORE_RECOVERY;
+    }
+    let mut recovered = db;
+    let found = match db_get_committed(inout recovered, id) {
+        Result::Ok(Option::Some(bytes)) => same_bytes(in bytes.as_slice(), in value.as_slice()),
+        _ => false,
+    };
+    abandon(sink recovered);
+    if found { PASSED } else { CHECK_STORE_RECOVERY }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs]] {
+    let device = check_device();
+    if device != PASSED {
+        return device;
+    }
+    check_store()
+}

@@ -156,6 +156,9 @@ The native jobs run only host-specific coverage, with Cargo and the linked
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, and COFF
   executables linked with MSVC (`scripts/windows/test-native-executables.ps1`).
+- Both: the Quarry store's disk bindings (`tests/platform/quarry-device`): the
+  directory lock, reads, writes, length changes, durable flushes and the
+  recovery of a committed record through `@vesper/quarry-durable`.
 - Both: the `@vesper/mapfile` file mappings (`tests/platform/mapfile`), built
   and run with the linked `vesper`.
 - Both: the export ABI tier from `scripts/port-abi-plan.json`, which links

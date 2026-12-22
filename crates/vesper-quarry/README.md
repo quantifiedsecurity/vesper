@@ -300,7 +300,13 @@ lifetime, so a second open of the same directory fails with
 `packages/vesper-quarry-device` (`@vesper/quarry-device`) is `FsDevice` in
 Vesper, with `DirectMode` `Off`, `Prefer` and `Require` (block-aligned
 data-file reads and writes through an `O_DIRECT` handle and page aligned
-scratch memory); `tests/vesper_device.rs` runs generated scripts of reads,
+scratch memory). Its system calls are `packages/vesper-quarry-os`
+(`@vesper/quarry-os`): the C library on Linux and macOS, where `sync` is
+`fsync` and `fcntl(F_FULLFSYNC)`, and `kernel32` on Windows, where the lock is
+`LockFileEx`, `sync` is `FlushFileBuffers` and no directory is flushed, as
+`std::fs` does. A relative path too long for `MAX_PATH` is not rewritten on
+Windows. `tests/platform/quarry-device` checks the device and a recovery of the
+durable store on macOS and Windows; `tests/vesper_device.rs` runs generated scripts of reads,
 writes, truncations, syncs, reopenings (including `O_DIRECT` ones) and locked
 second opens on both and requires equal results, lengths and file bytes. Its
 `SimDevice` twin is checked by `tests/vesper_sim_device.rs` on generated
