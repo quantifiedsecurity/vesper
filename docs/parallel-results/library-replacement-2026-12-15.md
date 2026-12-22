@@ -78,7 +78,7 @@ Frame and QPACK byte comparisons cover encoding. Exercise cancellation and datag
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
+| [`prism-h3`](../../tools/warp-oracles/vesper-prism-h3/) | `port_differential`, `wtransport_interop` | — | — |
 
 - **prism-h3** — Compare H3 events, QPACK bytes and WebTransport streams with both adapters and independent peers. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper/chorus-warp`, `@vesper/prism-hpack`.
 

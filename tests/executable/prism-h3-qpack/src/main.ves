@@ -1,0 +1,628 @@
+// Prefixed integers and strings (RFC 7541 §5), the Huffman code (RFC 7541 Appendix B), the
+// static table and Required Insert Count (RFC 9204), the exchanges of RFC 9204 Appendix B
+// and the encoder's acknowledgment rules. The exit status is the number of the first check
+// that fails.
+
+use @vesper-test/prism-h3-glue::{
+    Fields,
+    Sections,
+    add_decimal,
+    decoder_config,
+    default_capacity,
+    default_decoder,
+    encoder_config,
+    field,
+    field_bytes,
+    fields_new,
+    fields_one,
+    hex,
+    read_records,
+    same,
+    section_is,
+    section_sensitive,
+    sections_new,
+    text,
+};
+use @vesper/prism-h3::{
+    DecoderCore,
+    EncoderCore,
+    Huff,
+    HuffmanError,
+    PrefixError,
+    decoder_core_blocked_streams,
+    decoder_core_cancel_stream,
+    decoder_core_decode_section,
+    decoder_core_insert_count,
+    decoder_core_new,
+    decoder_core_on_encoder_stream,
+    decoder_core_table_len,
+    decoder_core_table_size,
+    decoder_core_take_decoder_stream,
+    encoder_core_apply_peer_settings,
+    encoder_core_blocking_streams,
+    encoder_core_encode,
+    encoder_core_new,
+    encoder_core_on_decoder_stream,
+    encoder_core_outstanding_sections,
+    encoder_core_take_encoder_stream,
+    huff_append,
+    huff_decode_int,
+    huff_decode_string,
+    huff_encode_int,
+    huff_encode_string,
+    huff_len,
+    huff_new,
+    huff_unpack,
+};
+
+const MAX_INT: u64 = 4611686018427387903;
+const MAX_CODE_BITS: u64 = 30;
+const SYMBOLS: u64 = 256;
+// An octet repeated eight times encodes to as many bytes as its code has bits.
+const OCTET_BITS: u64 = 8;
+// The byte of an indexed field line with a static reference (RFC 9204 §4.5.2).
+const INDEXED_STATIC: u8 = 192;
+const STATIC_INDEX_MASK: u8 = 63;
+// What `static_index` answers for a field that is not one indexed static line.
+const NOT_STATIC: u64 = 99;
+const WRAP_CAPACITY: u64 = 100;
+const WRAP_SECTIONS: u64 = 40;
+const WRAP_ENTRY_SHARE: u64 = 256;
+const RFC_CAPACITY: u64 = 220;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED: u64 = 200;
+
+fn integer_is(in h: Huff, in bytes: Slice[u8], bits: u64, value: u64, used: u64) -> bool {
+    match huff_decode_int(in h, in bytes, bits) {
+        Result::Ok(n) => n.value == value && n.used == used,
+        Result::Err(_) => false,
+    }
+}
+
+// The code of a `PrefixError`: 1 incomplete, 2 overflow, 3 too long, 4 other.
+fn prefix_word(e: PrefixError) -> u64 {
+    match e {
+        PrefixError::Incomplete => 1,
+        PrefixError::IntegerOverflow => 2,
+        PrefixError::StringTooLong => 3,
+        _ => 4,
+    }
+}
+
+const INCOMPLETE: u64 = 1;
+const OVERFLOW: u64 = 2;
+const TOO_LONG: u64 = 3;
+
+fn integer_refused(in h: Huff, in bytes: Slice[u8], bits: u64, want: u64) -> bool {
+    match huff_decode_int(in h, in bytes, bits) {
+        Result::Ok(_) => false,
+        Result::Err(e) => prefix_word(e) == want,
+    }
+}
+
+fn encoded_int(in h: Huff, bits: u64, value: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    huff_encode_int(in h, inout r#out, 0, bits, value);
+    r#out
+}
+
+// RFC 7541 Appendix C.1.
+fn integer_examples(in h: Huff) -> bool {
+    let ten = encoded_int(in h, 5, 10);
+    let large = encoded_int(in h, 5, 1337);
+    let octet = encoded_int(in h, 8, 42);
+    let want_ten = hex("0a");
+    let want_large = hex("1f9a0a");
+    let want_octet = hex("2a");
+    same(in ten.as_slice(), in want_ten.as_slice())
+        && same(in large.as_slice(), in want_large.as_slice())
+        && integer_is(in h, in large.as_slice(), 5, 1337, 3)
+        && same(in octet.as_slice(), in want_octet.as_slice())
+}
+
+fn integers_round_trip(in h: Huff) -> bool {
+    for bits in 1..9 {
+        for value in [0, 1, 30, 31, 127, 128, 255, 256, 1048576, MAX_INT] {
+            let bytes = encoded_int(in h, bits, value);
+            if !integer_is(in h, in bytes.as_slice(), bits, value, bytes.len()) {
+                return false;
+            }
+            for cut in 0..bytes.len() {
+                if !integer_refused(in h, in bytes.as_slice()[..cut], bits, INCOMPLETE) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// One past the range, endless continuation bytes and a value padded past its length.
+fn integers_overflow(in h: Huff) -> bool {
+    let mut past = encoded_int(in h, 8, MAX_INT);
+    let last = past.len() -% 1;
+    let byte = past.try_get(last).unwrap_or(0);
+    let _ = past.try_set(last, byte +% 1);
+    let mut long = ChunkSeq::new[u8]();
+    long.resize(64, 255);
+    let padded = hex("1f80808080808080808000");
+    integer_refused(in h, in past.as_slice(), 8, OVERFLOW)
+        && integer_refused(in h, in long.as_slice(), 8, OVERFLOW)
+        && integer_refused(in h, in padded.as_slice(), 5, OVERFLOW)
+}
+
+fn string_refused(in h: Huff, in bytes: Slice[u8], max: u64, want: u64) -> bool {
+    let mut r#out = ChunkSeq::new[u8]();
+    match huff_decode_string(in h, in bytes, 7, max, inout r#out) {
+        Result::Ok(_) => false,
+        Result::Err(e) => prefix_word(e) == want,
+    }
+}
+
+fn strings_respect_limits(in h: Huff) -> bool {
+    let value = text("custom-key");
+    let mut wire = ChunkSeq::new[u8]();
+    huff_encode_string(in h, inout wire, 0, 7, in value.as_slice());
+    let mut got = ChunkSeq::new[u8]();
+    let read = match huff_decode_string(in h, in wire.as_slice(), 7, 10, inout got) {
+        Result::Ok(_) => same(in got.as_slice(), in value.as_slice()),
+        Result::Err(_) => false,
+    };
+    // A huge declared length is refused before any read.
+    let bomb = encoded_int(in h, 7, MAX_INT);
+    let mut short = encoded_int(in h, 7, 5);
+    let three = text("abc");
+    short.extend(in three.as_slice());
+    read
+        && string_refused(in h, in wire.as_slice(), 9, TOO_LONG)
+        && string_refused(in h, in bomb.as_slice(), 4096, TOO_LONG)
+        && string_refused(in h, in short.as_slice(), 4096, INCOMPLETE)
+}
+
+fn code_bits(in h: Huff, b: u8) -> u64 {
+    let mut eight = ChunkSeq::new[u8]();
+    eight.resize(OCTET_BITS, b);
+    huff_len(in h, in eight.as_slice())
+}
+
+fn power_of_two(exponent: u64) -> u64 {
+    let mut value: u64 = 1;
+    for _i in 0..exponent {
+        value = value +% value;
+    }
+    value
+}
+
+fn round_trips(in h: Huff, in data: Slice[u8], max: u64) -> bool {
+    let mut wire = ChunkSeq::new[u8]();
+    huff_append(in h, in data, inout wire);
+    let mut back = ChunkSeq::new[u8]();
+    match huff_unpack(in h, in wire.as_slice(), max, inout back) {
+        Option::None => wire.len() == huff_len(in h, in data) && same(in back.as_slice(), in data),
+        Option::Some(_) => false,
+    }
+}
+
+// The code is complete (Kraft equality over the 256 byte codes and the 30-bit EOS), so every
+// bit string decodes; every symbol decodes back alone and beside others.
+fn huffman_complete(in h: Huff) -> bool {
+    let mut kraft: u64 = 1;
+    for i in 0..SYMBOLS {
+        let b = wrapping_u8(i);
+        kraft = kraft +% power_of_two(MAX_CODE_BITS -% code_bits(in h, b));
+        let mut alone = ChunkSeq::new[u8]();
+        alone.push(b);
+        let mut two = text("x");
+        two.push(b);
+        let mut three = ChunkSeq::new[u8]();
+        three.push(b);
+        three.push(255);
+        three.push(b);
+        if !round_trips(in h, in alone.as_slice(), 64)
+            || !round_trips(in h, in two.as_slice(), 64)
+            || !round_trips(in h, in three.as_slice(), 64)
+        {
+            return false;
+        }
+    }
+    kraft == power_of_two(MAX_CODE_BITS)
+        && code_bits(in h, 48) == 5
+        && code_bits(in h, 97) == 5
+        && code_bits(in h, 65) == 6
+        && code_bits(in h, 0) == 13
+}
+
+fn huffman_string(in h: Huff, s: Str, wire: Str) -> bool {
+    let data = text(s);
+    let mut got = ChunkSeq::new[u8]();
+    huff_append(in h, in data.as_slice(), inout got);
+    let want = hex(wire);
+    same(in got.as_slice(), in want.as_slice()) && round_trips(in h, in data.as_slice(), 1024)
+}
+
+// RFC 7541 Appendix C.4 and C.6.
+fn huffman_strings(in h: Huff) -> bool {
+    huffman_string(in h, "www.example.com", "f1e3 c2e5 f23a 6ba0 ab90 f4ff")
+        && huffman_string(in h, "no-cache", "a8eb 1064 9cbf")
+        && huffman_string(in h, "custom-key", "25a8 49e9 5ba9 7d7f")
+        && huffman_string(in h, "custom-value", "25a8 49e9 5bb8 e8b4 bf")
+        && huffman_string(in h, "302", "6402")
+        && huffman_string(in h, "private", "aec3 771a 4b")
+        && huffman_string(
+            in h,
+            "Mon, 21 Oct 2013 20:13:21 GMT",
+            "d07a be94 1054 d444 a820 0595 040b 8166 e082 a62d 1bff",
+        )
+        && huffman_string(
+            in h,
+            "https://www.example.com",
+            "9d29 ad17 1863 c78f 0b97 c8e9 ae82 ae43 d3",
+        )
+}
+
+// What decoding `wire` gives: 0 the text `want`, 1 bad padding, 2 EOS, 3 too long, 4 other.
+fn huffman_answer(in h: Huff, wire: Str, max: u64, want: Str) -> u64 {
+    let bytes = hex(wire);
+    let mut got = ChunkSeq::new[u8]();
+    match huff_unpack(in h, in bytes.as_slice(), max, inout got) {
+        Option::None => if same(in got.as_slice(), in want.as_bytes()) {
+            0
+        } else {
+            4
+        },
+        Option::Some(e) => match e {
+            HuffmanError::BadPadding => 1,
+            HuffmanError::Eos => 2,
+            HuffmanError::TooLong => 3,
+        },
+    }
+}
+
+fn every_byte(in h: Huff) -> bool {
+    let mut all = ChunkSeq::new[u8]();
+    for i in 0..SYMBOLS {
+        all.push(wrapping_u8(i));
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    huff_append(in h, in all.as_slice(), inout wire);
+    let mut back = ChunkSeq::new[u8]();
+    let short = match huff_unpack(in h, in wire.as_slice(), 255, inout back) {
+        Option::Some(e) => match e {
+            HuffmanError::TooLong => true,
+            _ => false,
+        },
+        Option::None => false,
+    };
+    round_trips(in h, in all.as_slice(), SYMBOLS) && short
+}
+
+// 'a' is 00011: padded with ones, at most seven; EOS itself is an error.
+fn padding_and_eos(in h: Huff) -> bool {
+    huffman_answer(in h, "1f", 8, "a") == 0
+        && huffman_answer(in h, "1e", 8, "a") == 1
+        && huffman_answer(in h, "1fff", 8, "a") == 1
+        && huffman_answer(in h, "ffffffff", 8, "") == 2
+        && huffman_answer(in h, "", 8, "") == 0
+}
+
+fn encode(inout e: EncoderCore, in h: Huff, stream: u64, in f: Fields) -> ChunkSeq[u8] {
+    encoder_core_encode(inout e, in h, stream, in f.bytes.as_slice(), in f.meta.as_slice())
+}
+
+// The static index of a one-field section that uses no dynamic table (Required Insert Count
+// and Base both 0), or NOT_STATIC.
+fn static_index(in h: Huff, name: Str, value: Str) -> u64 {
+    let mut e = encoder_core_new(encoder_config(default_capacity()));
+    let f = fields_one(name, value);
+    let section = encode(inout e, in h, 0, in f);
+    if section.len() != 3
+        || section.try_get(0).unwrap_or(1) != 0
+        || section.try_get(1).unwrap_or(1) != 0
+    {
+        return NOT_STATIC;
+    }
+    let line = section.try_get(2).unwrap_or(0);
+    if (line & INDEXED_STATIC) != INDEXED_STATIC {
+        return NOT_STATIC;
+    }
+    widen_u64(line & STATIC_INDEX_MASK)
+}
+
+// RFC 9204 Appendix A.
+fn static_table(in h: Huff) -> bool {
+    static_index(in h, ":authority", "") == 0
+        && static_index(in h, ":method", "GET") == 17
+        && static_index(in h, ":status", "200") == 25
+        && static_index(in h, "accept-encoding", "gzip, deflate, br") == 31
+        && static_index(in h, ":path", "/index.html") == NOT_STATIC
+}
+
+fn fed(inout d: DecoderCore, in h: Huff, in bytes: Slice[u8]) -> bool {
+    match decoder_core_on_encoder_stream(inout d, in h, in bytes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// 1 for a decoded section (read into `s`), 0 for a blocked one, 2 for an error.
+fn section(
+    inout d: DecoderCore,
+    in h: Huff,
+    stream: u64,
+    in data: Slice[u8],
+    inout s: Sections,
+) -> u64 {
+    match decoder_core_decode_section(inout d, in h, stream, in data) {
+        Result::Ok(done) => {
+            if done {
+                read_records(in d, inout s);
+                1
+            } else {
+                0
+            }
+        },
+        Result::Err(_) => 2,
+    }
+}
+
+fn acknowledged(inout e: EncoderCore, in bytes: Slice[u8]) -> bool {
+    match encoder_core_on_decoder_stream(inout e, in bytes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn takes(inout d: DecoderCore, want: Str) -> bool {
+    let got = decoder_core_take_decoder_stream(inout d);
+    let bytes = hex(want);
+    same(in got.as_slice(), in bytes.as_slice())
+}
+
+// RFC 9204 §4.5.1.1: a 100-byte table holds three entries, so the Required Insert Count is
+// sent modulo six. Each section inserts an entry and references it; forty wrap the encoding
+// many times and each decodes to its full count.
+fn insert_count_wraps(in h: Huff) -> bool {
+    let mut config = encoder_config(WRAP_CAPACITY);
+    config.max_entry_share = WRAP_ENTRY_SHARE;
+    let mut e = encoder_core_new(config);
+    // Blocked streams allowed, so a section may reference the entry its own encoder stream
+    // bytes insert, which reach the decoder first here.
+    encoder_core_apply_peer_settings(inout e, WRAP_CAPACITY, 10);
+    let mut d = decoder_core_new(decoder_config(WRAP_CAPACITY, 10));
+    let mut s = sections_new();
+    for i in 0..WRAP_SECTIONS {
+        let mut value = ChunkSeq::new[u8]();
+        add_decimal(inout value, i);
+        let name = text("x");
+        let mut f = fields_new();
+        field_bytes(inout f, in name.as_slice(), in value.as_slice(), false);
+        let wire = encode(inout e, in h, i *% 4, in f);
+        let inserts = encoder_core_take_encoder_stream(inout e);
+        if !fed(inout d, in h, in inserts.as_slice())
+            || section(inout d, in h, i *% 4, in wire.as_slice(), inout s) != 1
+            || !section_is(in s, i, in f)
+            || s.ric.try_get(i).unwrap_or(0) != i +% 1
+        {
+            return false;
+        }
+        let acks = decoder_core_take_decoder_stream(inout d);
+        if !acknowledged(inout e, in acks.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+// RFC 9204 Appendix B, the decoder's side.
+fn appendix_b_decoder(in h: Huff) -> bool {
+    let mut d = decoder_core_new(decoder_config(RFC_CAPACITY, 16));
+    let mut s = sections_new();
+    // B.1: a literal with a static name reference; nothing to acknowledge.
+    let first = hex("0000 510b 2f69 6e64 6578 2e68 746d 6c");
+    let path = fields_one(":path", "/index.html");
+    if section(inout d, in h, 0, in first.as_slice(), inout s) != 1
+        || !section_is(in s, 0, in path)
+        || !takes(inout d, "")
+    {
+        return false;
+    }
+    // B.2: the section arrives first and blocks; the encoder stream unblocks it, fed one
+    // byte at a time so partial instructions wait.
+    let blocked = hex("0381 10 11");
+    if section(inout d, in h, 4, in blocked.as_slice(), inout s) != 0
+        || decoder_core_blocked_streams(in d) != 1
+    {
+        return false;
+    }
+    let inserts = hex(
+        "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d c10c 2f73 616d 706c 652f 7061 7468"
+    );
+    for i in 0..inserts.len() {
+        if !fed(inout d, in h, in inserts.as_slice()[i..i +% 1]) {
+            return false;
+        }
+        read_records(in d, inout s);
+    }
+    let mut two = fields_new();
+    field(inout two, ":authority", "www.example.com");
+    field(inout two, ":path", "/sample/path");
+    if decoder_core_table_size(in d) != 106
+        || !section_is(in s, 1, in two)
+        || !takes(inout d, "84")
+    {
+        return false;
+    }
+    // B.3: a speculative insert, acknowledged by an Insert Count Increment.
+    let speculative = hex("4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565");
+    if !fed(inout d, in h, in speculative.as_slice())
+        || decoder_core_table_size(in d) != 160
+        || !takes(inout d, "01")
+    {
+        return false;
+    }
+    // B.4: a duplicate, then a section whose stream is cancelled.
+    let duplicate = hex("02");
+    if !fed(inout d, in h, in duplicate.as_slice()) || decoder_core_table_size(in d) != 217 {
+        return false;
+    }
+    let fourth = hex("0500 80 c1 81");
+    let mut three = fields_new();
+    field(inout three, ":authority", "www.example.com");
+    field(inout three, ":path", "/");
+    field(inout three, "custom-key", "custom-value");
+    if section(inout d, in h, 8, in fourth.as_slice(), inout s) != 1
+        || !section_is(in s, 2, in three)
+    {
+        return false;
+    }
+    let _ = decoder_core_take_decoder_stream(inout d);
+    decoder_core_cancel_stream(inout d, 8);
+    if !takes(inout d, "48") {
+        return false;
+    }
+    // B.5: an insert with a dynamic name reference evicts the oldest entry.
+    let evicting = hex("810d 6375 7374 6f6d 2d76 616c 7565 32");
+    fed(inout d, in h, in evicting.as_slice())
+        && decoder_core_table_size(in d) == 215
+        && decoder_core_insert_count(in d) == 5
+        && decoder_core_table_len(in d) == 4
+}
+
+// RFC 9204 Appendix B, the encoder's side.
+fn appendix_b_encoder(in h: Huff) -> bool {
+    let mut e = encoder_core_new(encoder_config(RFC_CAPACITY));
+    encoder_core_apply_peer_settings(inout e, RFC_CAPACITY, 100);
+    let capacity = encoder_core_take_encoder_stream(inout e);
+    let set = hex("3fbd01");
+    if !same(in capacity.as_slice(), in set.as_slice()) {
+        return false;
+    }
+    // B.1 with no dynamic table use.
+    let mut plain = encoder_core_new(encoder_config(default_capacity()));
+    let path = fields_one(":path", "/index.html");
+    let literal = encode(inout plain, in h, 0, in path);
+    let mut d = decoder_core_new(default_decoder());
+    let mut s = sections_new();
+    if literal.try_get(0).unwrap_or(1) != 0
+        || literal.try_get(1).unwrap_or(1) != 0
+        || section(inout d, in h, 0, in literal.as_slice(), inout s) != 1
+        || !section_is(in s, 0, in path)
+    {
+        return false;
+    }
+    // B.2: two inserts and a blocking section referencing them post-base. The values are
+    // Huffman coded here and not in the RFC, so the instructions are checked by decoding.
+    let mut two = fields_new();
+    field(inout two, ":authority", "www.example.com");
+    field(inout two, ":path", "/sample/path");
+    let referencing = encode(inout e, in h, 4, in two);
+    let want = hex("0381 10 11");
+    let inserts = encoder_core_take_encoder_stream(inout e);
+    let mut reader = decoder_core_new(decoder_config(RFC_CAPACITY, 16));
+    if !same(in referencing.as_slice(), in want.as_slice())
+        || !fed(inout reader, in h, in set.as_slice())
+        || !fed(inout reader, in h, in inserts.as_slice())
+        || decoder_core_table_size(in reader) != 106
+        || encoder_core_blocking_streams(in e) != 1
+        || e.known_received != 0
+    {
+        return false;
+    }
+    // The Section Acknowledgment of stream 4, and a second one, which is an error.
+    let ack = hex("84");
+    acknowledged(inout e, in ack.as_slice())
+        && e.known_received == 2
+        && encoder_core_blocking_streams(in e) == 0
+        && encoder_core_outstanding_sections(in e) == 0
+        && !acknowledged(inout e, in ack.as_slice())
+}
+
+fn settled(in h: Huff, instruction: Str) -> bool {
+    let mut e = encoder_core_new(encoder_config(default_capacity()));
+    encoder_core_apply_peer_settings(inout e, default_capacity(), 1);
+    let _ = encoder_core_take_encoder_stream(inout e);
+    let bytes = hex(instruction);
+    acknowledged(inout e, in bytes.as_slice())
+}
+
+fn acknowledgment_rules(in h: Huff) -> bool {
+    // A zero increment and an increment past the inserts are errors.
+    if settled(in h, "00") || settled(in h, "01") {
+        return false;
+    }
+    // With one blocked stream allowed, the second stream may not block.
+    let mut e = encoder_core_new(encoder_config(default_capacity()));
+    encoder_core_apply_peer_settings(inout e, default_capacity(), 1);
+    let one = fields_one("x-one", "1");
+    let other = fields_one("x-two", "2");
+    let first = encode(inout e, in h, 0, in one);
+    let second = encode(inout e, in h, 4, in other);
+    if first.try_get(0).unwrap_or(0) == 0 || second.try_get(0).unwrap_or(1) != 0 {
+        return false;
+    }
+    // Once acknowledged, the inserted entry is referenced without blocking.
+    let ack = hex("80");
+    if !acknowledged(inout e, in ack.as_slice()) {
+        return false;
+    }
+    let third = encode(inout e, in h, 8, in one);
+    if encoder_core_blocking_streams(in e) != 0 || third.try_get(0).unwrap_or(0) == 0 {
+        return false;
+    }
+    // A sensitive field is never inserted and carries the N bit.
+    let inserts = e.stats.inserts;
+    let mut secret = fields_new();
+    let name = text("authorization");
+    let value = text("secret");
+    field_bytes(inout secret, in name.as_slice(), in value.as_slice(), true);
+    let wire = encode(inout e, in h, 12, in secret);
+    let mut d = decoder_core_new(default_decoder());
+    let mut s = sections_new();
+    e.stats.inserts == inserts
+        && section(inout d, in h, 12, in wire.as_slice(), inout s) == 1
+        && section_sensitive(in s, 0, 0)
+}
+
+pub fn main() -> u64 {
+    let h = huff_new();
+    if !integer_examples(in h) {
+        return 1;
+    }
+    if !integers_round_trip(in h) {
+        return 2;
+    }
+    if !integers_overflow(in h) {
+        return 3;
+    }
+    if !strings_respect_limits(in h) {
+        return 4;
+    }
+    if !huffman_complete(in h) {
+        return 5;
+    }
+    if !huffman_strings(in h) {
+        return 6;
+    }
+    if !every_byte(in h) {
+        return 7;
+    }
+    if !padding_and_eos(in h) {
+        return 8;
+    }
+    if !static_table(in h) {
+        return 9;
+    }
+    if !insert_count_wraps(in h) {
+        return 10;
+    }
+    if !appendix_b_decoder(in h) {
+        return 11;
+    }
+    if !appendix_b_encoder(in h) {
+        return 12;
+    }
+    if !acknowledgment_rules(in h) {
+        return 13;
+    }
+    0
+}

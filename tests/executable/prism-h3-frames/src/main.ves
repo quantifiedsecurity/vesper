@@ -1,0 +1,814 @@
+// Stream types, frames split at every byte, SETTINGS, malformed frames, the WebTransport
+// stream signal, RFC 9218 priorities and their schedule, capsules (RFC 9297 §3) and the
+// WebTransport error codes (RFC 9114 §8.1). The exit status is the number of the first check
+// that fails.
+
+use @vesper-test/prism-h3-glue::{add, hex, same, same_words, text};
+use @vesper/prism-h3::{
+    CapsuleError,
+    CapsuleOut,
+    CapsuleReaderCore,
+    FrameError,
+    FrameOut,
+    FrameReaderCore,
+    Priority,
+    PriorityUpdate,
+    Settings,
+    capsule_reader_core_at_boundary,
+    capsule_reader_core_buffered,
+    capsule_reader_core_new,
+    capsule_reader_core_next,
+    capsule_reader_core_push,
+    frame_reader_core_at_boundary,
+    frame_reader_core_buffered,
+    frame_reader_core_new,
+    frame_reader_core_next,
+    frame_reader_core_push,
+    frame_reader_core_take_rest,
+    h3_close_session,
+    h3_code_is_reserved,
+    h3_code_webtransport,
+    h3_code_webtransport_decode,
+    h3_priority_parse,
+    h3_priority_serialize,
+    h3_priority_update_encode,
+    h3_priority_update_parse,
+    h3_put_varint,
+    h3_record_header,
+    h3_schedule,
+    h3_settings_encode,
+    h3_settings_parse,
+    h3_stream_type,
+    h3_varint_frame,
+};
+
+const DATA: u64 = 0;
+const HEADERS: u64 = 1;
+const CANCEL_PUSH: u64 = 3;
+const SETTINGS: u64 = 4;
+const GOAWAY: u64 = 7;
+const MAX_PUSH_ID: u64 = 13;
+const GREASE_FRAME: u64 = 33;
+const PRIORITY_UPDATE_REQUEST: u64 = 984832;
+const DATAGRAM: u64 = 0;
+const CLOSE_SESSION: u64 = 10307;
+const DRAIN_SESSION: u64 = 30894;
+const UNKNOWN_CAPSULE: u64 = 23;
+const MAX_VARINT: u64 = 4611686018427387903;
+const NO_WEBTRANSPORT_CODE: u64 = 4294967296;
+const WT_FIRST_CODE: u64 = 91141958510811;
+const WT_LAST_CODE: u64 = 91146396643682;
+// Codes checked one by one from the start of the WebTransport range.
+const WT_RANGE: u64 = 200;
+const SETTINGS_WT_MAX_SESSIONS: u64 = 350866729;
+const SETTINGS_MAX_SESSIONS_DRAFT07: u64 = 3329323114;
+const SETTINGS_ENABLE_WEBTRANSPORT: u64 = 727725890;
+const DEFAULT_URGENCY: u8 = 3;
+const URGENCIES: u64 = 8;
+const CLOSE_CODE: u32 = 3735928559;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED: u64 = 200;
+
+// The frame reader's answers as words: a tag, then the frame's numbers.
+const SEEN_SETTINGS: u64 = 1;
+const SEEN_HEADERS: u64 = 2;
+const SEEN_GOAWAY: u64 = 3;
+const SEEN_CANCEL: u64 = 4;
+const SEEN_MAX_PUSH: u64 = 5;
+const SEEN_PRIORITY: u64 = 6;
+const SEEN_UNKNOWN: u64 = 7;
+const SEEN_OTHER: u64 = 8;
+
+fn settings_same(a: Settings, b: Settings) -> bool {
+    a.qpack_max_table_capacity == b.qpack_max_table_capacity
+        && a.qpack_blocked_streams == b.qpack_blocked_streams
+        && a.max_field_section_size.unwrap_or(0) == b.max_field_section_size.unwrap_or(0)
+        && a.enable_connect_protocol == b.enable_connect_protocol
+        && a.h3_datagram == b.h3_datagram
+        && a.webtransport_max_sessions.unwrap_or(0) == b.webtransport_max_sessions.unwrap_or(0)
+        && a.no_rfc7540_priorities == b.no_rfc7540_priorities
+}
+
+fn all_settings() -> Settings {
+    Settings {
+        qpack_max_table_capacity: 4096,
+        qpack_blocked_streams: 16,
+        max_field_section_size: Option::Some(8192),
+        enable_connect_protocol: true,
+        h3_datagram: true,
+        webtransport_max_sessions: Option::Some(4),
+        no_rfc7540_priorities: true,
+    }
+}
+
+fn no_settings() -> Settings {
+    Settings {
+        qpack_max_table_capacity: 0,
+        qpack_blocked_streams: 0,
+        max_field_section_size: Option::None,
+        enable_connect_protocol: false,
+        h3_datagram: false,
+        webtransport_max_sessions: Option::None,
+        no_rfc7540_priorities: false,
+    }
+}
+
+fn prio(urgency: u8, incremental: bool) -> Priority {
+    Priority { urgency, incremental }
+}
+
+fn prio_same(a: Priority, b: Priority) -> bool {
+    a.urgency == b.urgency && a.incremental == b.incremental
+}
+
+fn frame(inout wire: ChunkSeq[u8], ty: u64, in payload: Slice[u8]) {
+    let header = h3_record_header(ty, payload.len());
+    wire.extend(in header.as_slice());
+    wire.extend(in payload);
+}
+
+fn varint_frame(inout wire: ChunkSeq[u8], ty: u64, value: u64) {
+    let bytes = h3_varint_frame(ty, value);
+    wire.extend(in bytes.as_slice());
+}
+
+fn varint(inout wire: ChunkSeq[u8], value: u64) {
+    let bytes = h3_put_varint(value);
+    wire.extend(in bytes.as_slice());
+}
+
+// §1: a stream type is one varint of any length, read without the bytes after it.
+fn stream_type_of(in wire: Slice[u8], value: u64) -> bool {
+    for end in 0..wire.len() {
+        match h3_stream_type(in wire[..end]) {
+            Option::Some(_) => return false,
+            Option::None => {}
+        }
+    }
+    let mut payload = ChunkSeq::new[u8]();
+    payload.extend(in wire);
+    add(inout payload, "payload");
+    match h3_stream_type(in payload.as_slice()) {
+        Option::Some(read) => read.value == value && read.used == wire.len(),
+        Option::None => false,
+    }
+}
+
+fn stream_types() -> bool {
+    let one = hex("02");
+    let two = hex("4002");
+    let four = hex("80000002");
+    let eight = hex("c000000000000002");
+    let most = hex("ffffffffffffffff");
+    stream_type_of(in one.as_slice(), 2)
+        && stream_type_of(in two.as_slice(), 2)
+        && stream_type_of(in four.as_slice(), 2)
+        && stream_type_of(in eight.as_slice(), 2)
+        && stream_type_of(in most.as_slice(), MAX_VARINT)
+}
+
+// Reads every whole frame in the reader: the frames as words in `seen`, header block bytes in
+// `headers` and body bytes in `body`. `false` on a frame error.
+fn drain(
+    inout r: FrameReaderCore,
+    inout seen: ChunkSeq[u64],
+    inout headers: ChunkSeq[u8],
+    inout body: ChunkSeq[u8],
+) -> bool {
+    loop {
+        let item = match frame_reader_core_next(inout r) {
+            Result::Ok(f) => f,
+            Result::Err(_) => return false,
+        };
+        match item {
+            FrameOut::None => return true,
+            FrameOut::Data => {
+                body.extend(in r.r#out.as_slice());
+            }
+            FrameOut::Headers => {
+                seen.push(SEEN_HEADERS);
+                headers.extend(in r.r#out.as_slice());
+            }
+            FrameOut::SettingsFrame(s) => {
+                seen.push(SEEN_SETTINGS);
+                seen.push(
+                    if settings_same(s, all_settings()) {
+                        1
+                    } else {
+                        0
+                    }
+                );
+            }
+            FrameOut::GoAway(v) => {
+                seen.push(SEEN_GOAWAY);
+                seen.push(v);
+            }
+            FrameOut::CancelPush(v) => {
+                seen.push(SEEN_CANCEL);
+                seen.push(v);
+            }
+            FrameOut::MaxPushId(v) => {
+                seen.push(SEEN_MAX_PUSH);
+                seen.push(v);
+            }
+            FrameOut::PriorityUpdateFrame(u) => {
+                seen.push(SEEN_PRIORITY);
+                seen.push(u.element_id);
+                seen.push(
+                    if !u.push && prio_same(u.priority, prio(1, true)) {
+                        1
+                    } else {
+                        0
+                    }
+                );
+            }
+            FrameOut::Unknown(t) => {
+                seen.push(SEEN_UNKNOWN);
+                seen.push(t);
+            }
+            _ => {
+                seen.push(SEEN_OTHER);
+            }
+        }
+    }
+}
+
+fn frames_split_anywhere() -> bool {
+    let mut wire = h3_settings_encode(all_settings());
+    let grease = text("grease");
+    frame(inout wire, GREASE_FRAME, in grease.as_slice());
+    let block = hex("0000d1");
+    frame(inout wire, HEADERS, in block.as_slice());
+    let hello = text("hello");
+    frame(inout wire, DATA, in hello.as_slice());
+    let empty = ChunkSeq::new[u8]();
+    frame(inout wire, DATA, in empty.as_slice());
+    varint_frame(inout wire, GOAWAY, 64);
+    varint_frame(inout wire, MAX_PUSH_ID, 16383);
+    varint_frame(inout wire, CANCEL_PUSH, 1073741824);
+    let update = h3_priority_update_encode(PriorityUpdate {
+        push: false,
+        element_id: 8,
+        priority: prio(1, true),
+    });
+    wire.extend(in update.as_slice());
+    let mut want = ChunkSeq::new[u64]();
+    for word in [
+        SEEN_SETTINGS, 1, SEEN_UNKNOWN, GREASE_FRAME, SEEN_HEADERS, SEEN_GOAWAY, 64, SEEN_MAX_PUSH,
+        16383, SEEN_CANCEL, 1073741824, SEEN_PRIORITY, 8, 1,
+    ] {
+        want.push(word);
+    }
+    for split in 0..wire.len() {
+        let mut r = frame_reader_core_new(1024, false);
+        let mut seen = ChunkSeq::new[u64]();
+        let mut headers = ChunkSeq::new[u8]();
+        let mut body = ChunkSeq::new[u8]();
+        frame_reader_core_push(inout r, in wire.as_slice()[..split]);
+        if !drain(inout r, inout seen, inout headers, inout body) {
+            return false;
+        }
+        frame_reader_core_push(inout r, in wire.as_slice()[split..wire.len()]);
+        if !drain(inout r, inout seen, inout headers, inout body) {
+            return false;
+        }
+        if !frame_reader_core_at_boundary(in r)
+            || !same_words(in seen.as_slice(), in want.as_slice())
+            || !same(in headers.as_slice(), in block.as_slice())
+            || !same(in body.as_slice(), in hello.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn settings_refused(s: Str, want: FrameError) -> bool {
+    let bytes = hex(s);
+    match h3_settings_parse(in bytes.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(e) => error_same(e, want),
+    }
+}
+
+fn sessions(id: u64, value: u64, want: u64) -> bool {
+    let mut p = ChunkSeq::new[u8]();
+    varint(inout p, id);
+    varint(inout p, value);
+    match h3_settings_parse(in p.as_slice()) {
+        Result::Ok(s) => s.webtransport_max_sessions.unwrap_or(0) == want,
+        Result::Err(_) => false,
+    }
+}
+
+fn settings_wire_format() -> bool {
+    // Capacity 0, blocked streams 0 and the reserved identifier 250 = 0.
+    let wire = h3_settings_encode(no_settings());
+    let want = hex("04070100070040fa00");
+    if !same(in wire.as_slice(), in want.as_slice()) {
+        return false;
+    }
+    // Each of the three WebTransport identifiers is accepted: the two session limits and the
+    // draft-02 flag.
+    if !sessions(SETTINGS_WT_MAX_SESSIONS, 3, 3)
+        || !sessions(SETTINGS_MAX_SESSIONS_DRAFT07, 3, 3)
+        || !sessions(SETTINGS_ENABLE_WEBTRANSPORT, 1, 1)
+    {
+        return false;
+    }
+    settings_refused("01", FrameError::H3Malformed)
+        && settings_refused("0802", FrameError::BadSetting(8))
+        && settings_refused("06010601", FrameError::BadSetting(6))
+}
+
+fn error_same(a: FrameError, b: FrameError) -> bool {
+    match a {
+        FrameError::H3Malformed => match b {
+            FrameError::H3Malformed => true,
+            _ => false,
+        },
+        FrameError::H3TooLarge { frame_type, len } => match b {
+            FrameError::H3TooLarge { frame_type: t, len: n } => frame_type == t && len == n,
+            _ => false,
+        },
+        FrameError::Http2Frame(v) => match b {
+            FrameError::Http2Frame(w) => v == w,
+            _ => false,
+        },
+        FrameError::BadSetting(v) => match b {
+            FrameError::BadSetting(w) => v == w,
+            _ => false,
+        },
+    }
+}
+
+fn frame_refused(s: Str, want: FrameError) -> bool {
+    let bytes = hex(s);
+    let mut r = frame_reader_core_new(16, false);
+    frame_reader_core_push(inout r, in bytes.as_slice());
+    match frame_reader_core_next(inout r) {
+        Result::Ok(_) => false,
+        Result::Err(e) => error_same(e, want),
+    }
+}
+
+fn malformed_frames() -> bool {
+    frame_refused("0200", FrameError::Http2Frame(2))
+        && frame_refused("0111", FrameError::H3TooLarge { frame_type: HEADERS, len: 17 })
+        && frame_refused("07020000", FrameError::H3Malformed)
+        && frame_refused("040401000100", FrameError::BadSetting(1))
+        && frame_refused("04020200", FrameError::BadSetting(2))
+}
+
+// A DATA frame cut short is not at a boundary; a huge unknown frame is skipped unbuffered.
+fn partial_and_unknown_frames() -> bool {
+    let cut = hex("000561");
+    let mut r = frame_reader_core_new(16, false);
+    frame_reader_core_push(inout r, in cut.as_slice());
+    match frame_reader_core_next(inout r) {
+        Result::Ok(f) => match f {
+            FrameOut::Data => {}
+            _ => return false,
+        },
+        Result::Err(_) => return false,
+    }
+    if frame_reader_core_at_boundary(in r) {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    varint(inout wire, 64);
+    varint(inout wire, 1099511627776);
+    let mut u = frame_reader_core_new(16, false);
+    frame_reader_core_push(inout u, in wire.as_slice());
+    let unknown = match frame_reader_core_next(inout u) {
+        Result::Ok(f) => match f {
+            FrameOut::Unknown(t) => t == 64,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    };
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(4096, 0);
+    frame_reader_core_push(inout u, in zeros.as_slice());
+    let waiting = match frame_reader_core_next(inout u) {
+        Result::Ok(f) => match f {
+            FrameOut::None => true,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    };
+    unknown && waiting && frame_reader_core_buffered(in u) == 0
+}
+
+// The signal value opens a WebTransport stream only where WebTransport was negotiated.
+fn webtransport_signal() -> bool {
+    let wire = hex("4041047774");
+    let mut r = frame_reader_core_new(64, true);
+    frame_reader_core_push(inout r, in wire.as_slice());
+    let opened = match frame_reader_core_next(inout r) {
+        Result::Ok(f) => match f {
+            FrameOut::WebTransportStream(session) => session == 4,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    };
+    let rest = frame_reader_core_take_rest(inout r);
+    let want = text("wt");
+    let plain = hex("404100");
+    let mut p = frame_reader_core_new(64, false);
+    frame_reader_core_push(inout p, in plain.as_slice());
+    let unknown = match frame_reader_core_next(inout p) {
+        Result::Ok(f) => match f {
+            FrameOut::Unknown(t) => t == 65,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    };
+    opened && same(in rest.as_slice(), in want.as_slice()) && unknown
+}
+
+fn parses(s: Str, urgency: u8, incremental: bool) -> bool {
+    prio_same(h3_priority_parse(in s.as_bytes()), prio(urgency, incremental))
+}
+
+fn ignored(s: Str) -> bool {
+    parses(s, DEFAULT_URGENCY, false)
+}
+
+fn priorities() -> bool {
+    parses("u=5, i", 5, true)
+        && parses("u=0", 0, false)
+        && parses("i", DEFAULT_URGENCY, true)
+        && parses("i=?0, u=1", 1, false)
+        && ignored("")
+        && parses("u=8, i", DEFAULT_URGENCY, true)
+        && parses("u=-0", 0, false)
+        && ignored("u=-1")
+        && ignored("u=1.5")
+        && ignored("u=\"2\"")
+        && ignored("i=1")
+        && parses("foo=(a b);x=1, u=2;q, bar=:AAEC:, i", 2, true)
+        && parses("foo=(a b);x=1, u=2;q, bar=:AAEC:, tok=a/b, s=\"x\\\"\", i", 2, true)
+        && parses("u=1, u=6", 6, false)
+        && ignored("u=1,")
+        && ignored("U=1")
+        && ignored("u=1 i")
+        && ignored("u==1")
+        && ignored("u=1, i=?2")
+        && ignored("u=\"unterminated")
+}
+
+fn serialized(p: Priority, s: Str) -> bool {
+    let bytes = h3_priority_serialize(p);
+    same(in bytes.as_slice(), in s.as_bytes())
+}
+
+fn priority_values_round_trip() -> bool {
+    for u in 0..URGENCIES {
+        for flag in 0..2 {
+            let p = prio(wrapping_u8(u), flag == 1);
+            let bytes = h3_priority_serialize(p);
+            if !prio_same(h3_priority_parse(in bytes.as_slice()), p) {
+                return false;
+            }
+        }
+    }
+    serialized(prio(DEFAULT_URGENCY, false), "") && serialized(prio(1, true), "u=1, i")
+}
+
+fn update_malformed(s: Str) -> bool {
+    let bytes = hex(s);
+    match h3_priority_update_parse(PRIORITY_UPDATE_REQUEST, in bytes.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(e) => error_same(e, FrameError::H3Malformed),
+    }
+}
+
+fn priority_update_frames() -> bool {
+    let wire = h3_priority_update_encode(PriorityUpdate {
+        push: false,
+        element_id: 8,
+        priority: prio(1, true),
+    });
+    // Type 0xf0700 is a four-byte varint; one length byte follows it.
+    let header = hex("800f0700");
+    if !same(in wire.as_slice()[..4], in header.as_slice()) {
+        return false;
+    }
+    let parsed = match h3_priority_update_parse(
+        PRIORITY_UPDATE_REQUEST,
+        in wire.as_slice()[5..wire.len()],
+    ) {
+        Result::Ok(u) => u.element_id == 8 && !u.push && prio_same(u.priority, prio(1, true)),
+        Result::Err(_) => false,
+    };
+    parsed && update_malformed("") && update_malformed("04753dff")
+}
+
+fn stream(inout s: ChunkSeq[u64], id: u64, urgency: u64, incremental: bool) {
+    s.push(id);
+    s.push(urgency);
+    s.push(if incremental { 1 } else { 0 });
+}
+
+fn words(in want: Slice[u64], in streams: Slice[u64], rotate: u64) -> bool {
+    let got = h3_schedule(in streams, rotate);
+    same_words(in got.as_slice(), in want)
+}
+
+// Lower urgency first; within one, the fixed streams one at a time and then the incremental
+// ones as a group that rotates. The groups are a length followed by that many ids.
+fn schedule_orders() -> bool {
+    let mut s = ChunkSeq::new[u64]();
+    stream(inout s, 0, 3, false);
+    stream(inout s, 4, 1, true);
+    stream(inout s, 8, 1, true);
+    stream(inout s, 12, 1, false);
+    stream(inout s, 16, 7, false);
+    stream(inout s, 20, 3, false);
+    let mut two = ChunkSeq::new[u64]();
+    for w in [1, 12, 2, 4, 8, 1, 0, 1, 20, 1, 16] {
+        two.push(w);
+    }
+    let mut turned = ChunkSeq::new[u64]();
+    for w in [1, 12, 2, 8, 4, 1, 0, 1, 20, 1, 16] {
+        turned.push(w);
+    }
+    if !words(in two.as_slice(), in s.as_slice(), 0)
+        || !words(in turned.as_slice(), in s.as_slice(), 1)
+    {
+        return false;
+    }
+    stream(inout s, 24, 1, true);
+    let mut three = ChunkSeq::new[u64]();
+    for w in [1, 12, 3, 4, 8, 24, 1, 0, 1, 20, 1, 16] {
+        three.push(w);
+    }
+    let mut rotated = ChunkSeq::new[u64]();
+    for w in [1, 12, 3, 8, 24, 4, 1, 0, 1, 20, 1, 16] {
+        rotated.push(w);
+    }
+    let none = ChunkSeq::new[u64]();
+    words(in three.as_slice(), in s.as_slice(), 0)
+        && words(in rotated.as_slice(), in s.as_slice(), 4)
+        && words(in none.as_slice(), in none.as_slice(), 3)
+}
+
+fn capsule(inout wire: ChunkSeq[u8], ty: u64, in value: Slice[u8]) {
+    frame(inout wire, ty, in value);
+}
+
+// The capsules as words: a tag (and the close code), the bytes of datagrams and close
+// reasons in `values`. `false` on a capsule error.
+const SEEN_DATAGRAM: u64 = 1;
+const SEEN_CLOSE: u64 = 2;
+const SEEN_DRAIN: u64 = 3;
+const SEEN_SKIPPED: u64 = 4;
+
+fn drain_capsules(
+    inout r: CapsuleReaderCore,
+    inout seen: ChunkSeq[u64],
+    inout values: ChunkSeq[u8],
+) -> bool {
+    loop {
+        let item = match capsule_reader_core_next(inout r) {
+            Result::Ok(c) => c,
+            Result::Err(_) => return false,
+        };
+        match item {
+            CapsuleOut::None => return true,
+            CapsuleOut::Datagram => {
+                seen.push(SEEN_DATAGRAM);
+                values.extend(in r.r#out.as_slice());
+            }
+            CapsuleOut::CloseSession(code) => {
+                seen.push(SEEN_CLOSE);
+                seen.push(widen_u64(code));
+                values.extend(in r.r#out.as_slice());
+            }
+            CapsuleOut::DrainSession => {
+                seen.push(SEEN_DRAIN);
+            }
+            CapsuleOut::Unknown(t) => {
+                seen.push(SEEN_SKIPPED);
+                seen.push(t);
+            }
+        }
+    }
+}
+
+fn capsules_split_anywhere() -> bool {
+    let mut wire = ChunkSeq::new[u8]();
+    let datagram = hex("0068656c6c6f");
+    capsule(inout wire, DATAGRAM, in datagram.as_slice());
+    let mut filler = ChunkSeq::new[u8]();
+    filler.resize(40, 9);
+    capsule(inout wire, UNKNOWN_CAPSULE, in filler.as_slice());
+    let empty = ChunkSeq::new[u8]();
+    capsule(inout wire, DRAIN_SESSION, in empty.as_slice());
+    // "bye é世😀": two-, three- and four-byte sequences.
+    let reason = hex("62796520c3a9e4b896f09f9880");
+    let close = h3_close_session(CLOSE_CODE, in reason.as_slice());
+    wire.extend(in close.as_slice());
+    let mut want = ChunkSeq::new[u64]();
+    for word in [
+        SEEN_DATAGRAM,
+        SEEN_SKIPPED,
+        UNKNOWN_CAPSULE,
+        SEEN_DRAIN,
+        SEEN_CLOSE,
+        widen_u64(CLOSE_CODE),
+    ] {
+        want.push(word);
+    }
+    let mut values = ChunkSeq::new[u8]();
+    values.extend(in datagram.as_slice());
+    values.extend(in reason.as_slice());
+    for split in 0..wire.len() {
+        let mut r = capsule_reader_core_new(64);
+        let mut seen = ChunkSeq::new[u64]();
+        let mut got = ChunkSeq::new[u8]();
+        capsule_reader_core_push(inout r, in wire.as_slice()[..split]);
+        if !drain_capsules(inout r, inout seen, inout got) {
+            return false;
+        }
+        capsule_reader_core_push(inout r, in wire.as_slice()[split..wire.len()]);
+        if !drain_capsules(inout r, inout seen, inout got) {
+            return false;
+        }
+        if !capsule_reader_core_at_boundary(in r)
+            || !same_words(in seen.as_slice(), in want.as_slice())
+            || !same(in got.as_slice(), in values.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// What the reader makes of `wire`: 1 a too-large error naming `ty` and `len`, 2 a malformed
+// error naming `ty`, 0 anything else.
+fn capsule_refusal(in wire: Slice[u8], ty: u64, len: u64) -> u64 {
+    let mut r = capsule_reader_core_new(8);
+    capsule_reader_core_push(inout r, in wire);
+    match capsule_reader_core_next(inout r) {
+        Result::Ok(_) => 0,
+        Result::Err(e) => match e {
+            CapsuleError::H3TooLarge { capsule_type, len: n } => {
+                if capsule_type == ty && n == len { 1 } else { 0 }
+            },
+            CapsuleError::H3Malformed { capsule_type } => if capsule_type == ty { 2 } else { 0 },
+            _ => 0,
+        },
+    }
+}
+
+// Overlong, surrogate, above U+10FFFF, truncated and stray continuation reasons.
+fn close_reason_refused(s: Str) -> bool {
+    let reason = hex(s);
+    let wire = h3_close_session(1, in reason.as_slice());
+    capsule_refusal(in wire.as_slice(), CLOSE_SESSION, 0) == 2
+}
+
+fn bad_capsules() -> bool {
+    let mut big = ChunkSeq::new[u8]();
+    let nine = hex("000000000000000000");
+    capsule(inout big, DATAGRAM, in nine.as_slice());
+    let mut short = ChunkSeq::new[u8]();
+    let three = hex("000000");
+    capsule(inout short, CLOSE_SESSION, in three.as_slice());
+    let mut drain = ChunkSeq::new[u8]();
+    let one = hex("01");
+    capsule(inout drain, DRAIN_SESSION, in one.as_slice());
+    capsule_refusal(in big.as_slice(), DATAGRAM, 9) == 1
+        && capsule_refusal(in short.as_slice(), CLOSE_SESSION, 0) == 2
+        && capsule_refusal(in drain.as_slice(), DRAIN_SESSION, 0) == 2
+        && close_reason_refused("fffe")
+        && close_reason_refused("c080")
+        && close_reason_refused("eda080")
+        && close_reason_refused("f4908080")
+        && close_reason_refused("e4b8")
+        && close_reason_refused("80")
+}
+
+fn skipped(inout r: CapsuleReaderCore, ty: u64) -> bool {
+    match capsule_reader_core_next(inout r) {
+        Result::Ok(c) => match c {
+            CapsuleOut::Unknown(t) => t == ty,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn quiet(inout r: CapsuleReaderCore) -> bool {
+    match capsule_reader_core_next(inout r) {
+        Result::Ok(c) => match c {
+            CapsuleOut::None => true,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// A huge or cut-short unknown capsule is skipped without buffering, and the stream may not
+// end inside it.
+fn unknown_capsules() -> bool {
+    let cut = hex("4017050102");
+    let mut r = capsule_reader_core_new(8);
+    capsule_reader_core_push(inout r, in cut.as_slice());
+    if !skipped(inout r, UNKNOWN_CAPSULE)
+        || !quiet(inout r)
+        || capsule_reader_core_at_boundary(in r)
+    {
+        return false;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    varint(inout wire, 16384);
+    varint(inout wire, 1099511627776);
+    let mut u = capsule_reader_core_new(8);
+    capsule_reader_core_push(inout u, in wire.as_slice());
+    if !skipped(inout u, 16384) {
+        return false;
+    }
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(4096, 0);
+    capsule_reader_core_push(inout u, in zeros.as_slice());
+    quiet(inout u)
+        && capsule_reader_core_buffered(in u) == 0
+        && !capsule_reader_core_at_boundary(in u)
+}
+
+// The WebTransport application error codes skip the reserved (grease) values.
+fn webtransport_codes() -> bool {
+    for n in [0, 1, 29, 30, 31, 1000, 4294967294, 4294967295] {
+        let code = h3_code_webtransport(n);
+        if h3_code_is_reserved(code) || h3_code_webtransport_decode(code) != widen_u64(n) {
+            return false;
+        }
+    }
+    for i in 0..WT_RANGE {
+        let code = WT_FIRST_CODE +% i;
+        let n = h3_code_webtransport_decode(code);
+        if n == NO_WEBTRANSPORT_CODE {
+            if !h3_code_is_reserved(code) {
+                return false;
+            }
+        } else if h3_code_webtransport(wrapping_u32(n)) != code {
+            return false;
+        }
+    }
+    h3_code_webtransport(0) == WT_FIRST_CODE
+        && h3_code_webtransport(4294967295) == WT_LAST_CODE
+        && h3_code_webtransport_decode(256) == NO_WEBTRANSPORT_CODE
+        && h3_code_is_reserved(33)
+        && h3_code_is_reserved(64)
+        && !h3_code_is_reserved(32)
+        && h3_code_is_reserved(250)
+}
+
+pub fn main() -> u64 {
+    if !stream_types() {
+        return 1;
+    }
+    if !frames_split_anywhere() {
+        return 2;
+    }
+    if !settings_wire_format() {
+        return 3;
+    }
+    if !malformed_frames() {
+        return 4;
+    }
+    if !partial_and_unknown_frames() {
+        return 5;
+    }
+    if !webtransport_signal() {
+        return 6;
+    }
+    if !priorities() {
+        return 7;
+    }
+    if !priority_values_round_trip() {
+        return 8;
+    }
+    if !priority_update_frames() {
+        return 9;
+    }
+    if !schedule_orders() {
+        return 10;
+    }
+    if !capsules_split_anywhere() {
+        return 11;
+    }
+    if !bad_capsules() {
+        return 12;
+    }
+    if !unknown_capsules() {
+        return 13;
+    }
+    if !webtransport_codes() {
+        return 14;
+    }
+    0
+}

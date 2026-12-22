@@ -1,0 +1,78 @@
+// A server fed random streams either closes the connection with the code of the error it
+// recorded or stays usable.
+use self::h3_link::{
+    NO_STREAM,
+    RawClient,
+    finish,
+    h3_config,
+    open_control,
+    open_stream,
+    raw_client,
+    serve,
+    write,
+};
+use @vesper/prism-h3-warp::events::{EventKind, next_event, warp_events};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3::core::connection_error_code;
+use @vesper/warp-bbr::{splitmix_below, splitmix_next};
+
+const ROUNDS: u64 = 800;
+const SEED: u64 = 4;
+const MAX_STREAMS_PER_ROUND: u64 = 4;
+const MAX_PAYLOAD: u64 = 80;
+// Unidirectional stream types a payload starts with: the four of HTTP/3 and QPACK, and one
+// nobody knows.
+const STREAM_TYPES: u64 = 5;
+fn random_stream(inout r.{raw, sd.io, wire}: RawClient, inout state: u64) {
+    let uni = splitmix_below(inout state, 2) == 0;
+    let id = open_stream(inout r.raw, uni);
+    if id == NO_STREAM {
+        return;
+    }
+    let len = splitmix_below(inout state, MAX_PAYLOAD);
+    let mut payload = ChunkSeq::new[u8]();
+    for i in 0..len {
+        if uni && i == 0 {
+            payload.push(wrapping_u8(splitmix_below(inout state, STREAM_TYPES)));
+        } else {
+            payload.push(wrapping_u8(splitmix_next(inout state)));
+        }
+    }
+    // The server may already have stopped the stream or closed the connection.
+    let _ = write(inout r, id, in payload.as_slice());
+    if splitmix_below(inout state, 2) == 0 {
+        let _ = finish(inout r, id);
+    }
+}
+
+pub fn server_survives_random_streams() -> bool eff [Fail[WarpError]] {
+    let mut state = SEED;
+    for round in 0..ROUNDS {
+        let mut r = raw_client(h3_config());
+        // Sometimes a valid control stream first.
+        if (round & 1) == 0 && open_control(inout r) == NO_STREAM {
+            return false;
+        }
+        for _ in 0..1 +% splitmix_below(inout state, MAX_STREAMS_PER_ROUND) {
+            random_stream(inout r, inout state);
+        }
+        if !serve(inout r) {
+            return false;
+        }
+        match r.s.conn.error {
+            Option::Some(e) => {
+                if r.sd.io.closed != Option::Some(connection_error_code(e)) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+        let mut events = warp_events(inout r.s.conn);
+        loop {
+            if next_event(inout events).kind == EventKind::NoEvent {
+                break;
+            }
+        }
+    }
+    true
+}

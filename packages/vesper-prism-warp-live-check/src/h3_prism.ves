@@ -1,0 +1,136 @@
+// The Prism bridge of @vesper/prism-h3-warp end to end: `:authority` replaces Host once and
+// the other fields keep their order, and a response's hop-by-hop fields are dropped while the
+// rest are lowercased and keep their order, followed by the server's own content-length.
+use self::h3_link::{field, h3_config, healthy, is_text, link_new, send, step, wide_limits};
+use @vesper/prism-h3-warp::{prism_next, prism_respond, prism_start};
+use @vesper/prism-h3-warp::application::{HeaderList, headers_new};
+use @vesper/prism-h3-warp::events::{
+    EventBatch,
+    EventKind,
+    Fields,
+    event_bytes,
+    next_event,
+    next_field,
+    warp_events,
+};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-target::{TargetLimits, Utf8Policy};
+
+const TARGET_BYTES: u64 = 8192;
+const TARGET_SEGMENTS: u64 = 8;
+const QUERY_ENTRIES: u64 = 8;
+// The words of one field in a `HeaderList`: name length, value length, sensitive.
+const FIELD_WORDS: u64 = 3;
+const OK: u16 = 200;
+const NAME_END: u8 = 124;
+const FIELD_END: u8 = 59;
+
+fn limits() -> TargetLimits {
+    TargetLimits {
+        max_target_bytes: TARGET_BYTES,
+        max_segments: TARGET_SEGMENTS,
+        max_query_entries: QUERY_ENTRIES,
+        utf8: Utf8Policy::Require,
+    }
+}
+
+// A field list written "name|value;name|value;".
+fn add_pair(inout text: ChunkSeq[u8], in name: Slice[u8], in value: Slice[u8]) {
+    text.extend(in name);
+    text.push(NAME_END);
+    text.extend(in value);
+    text.push(FIELD_END);
+}
+
+fn written(in list: HeaderList) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for i in 0..list.meta.len() / FIELD_WORDS {
+        let name = list.meta.try_get(i *% FIELD_WORDS).unwrap_or(0);
+        let value = list.meta.try_get(i *% FIELD_WORDS +% 1).unwrap_or(0);
+        add_pair(
+            inout text,
+            in list.bytes.as_slice()[at..at +% name],
+            in list.bytes.as_slice()[at +% name..at +% name +% value],
+        );
+        at = at +% name +% value;
+    }
+    text
+}
+
+// The response fields at `cursor`, written the same way.
+fn received(in batch: EventBatch, cursor: Fields) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut rest = cursor;
+    while rest.count > 0 {
+        let part = match next_field(in batch, inout rest) {
+            Option::Some(f) => f,
+            Option::None => break,
+        };
+        let name = event_bytes(in batch, part.name);
+        let value = event_bytes(in batch, part.value);
+        add_pair(inout text, in name.as_slice(), in value.as_slice());
+    }
+    text
+}
+
+pub fn prism_bridge_keeps_fields() -> bool eff [Fail[WarpError]] {
+    let mut l = link_new(h3_config(), h3_config(), wide_limits());
+    let mut extra = headers_new();
+    field(inout extra, in "a", in "first");
+    field(inout extra, in "host", in "prism.test");
+    field(inout extra, in "x-host", in "last");
+    let id = match send(inout l, in "GET", in "/".as_bytes(), in extra, in "".as_bytes()) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
+    if !step(inout l) {
+        return false;
+    }
+    let mut batch = prism_start(inout l.s);
+    let request = match prism_next(inout batch, inout l.sd, inout l.s, limits()) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let seen = written(in request.headers);
+    if request.id != id
+        || !seen.as_slice().eq(in "host|prism.test;a|first;x-host|last;".as_bytes())
+    {
+        return false;
+    }
+    let mut reply = headers_new();
+    field(inout reply, in "X-CONNECTION", in "one");
+    field(inout reply, in "TE", in "trailers");
+    field(inout reply, in "Connection", in "close");
+    field(inout reply, in "Keep-Alive", in "timeout=5");
+    field(inout reply, in "Proxy-Connection", in "close");
+    field(inout reply, in "Transfer-Encoding", in "chunked");
+    field(inout reply, in "UPGRADE", in "h2c");
+    field(inout reply, in "Content-Length", in "4");
+    field(inout reply, in "x-connection", in "two");
+    let body: Str = "body";
+    if !prism_respond(
+        inout batch,
+        inout l.sd,
+        inout l.s,
+        id,
+        OK,
+        in reply,
+        in body.as_bytes(),
+        false,
+    )
+        || !step(inout l)
+    {
+        return false;
+    }
+    let mut replies = warp_events(inout l.c.conn);
+    let got = next_event(inout replies);
+    let kept = received(in replies, got.headers);
+    got.kind == EventKind::Response
+        && got.id == id
+        && got.status == widen_u64(OK)
+        && is_text(in replies, got.body, in body)
+        && kept.as_slice()
+            .eq(in "x-connection|one;te|trailers;x-connection|two;content-length|4;".as_bytes())
+        && healthy(in l)
+}

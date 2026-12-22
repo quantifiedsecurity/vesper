@@ -1,0 +1,424 @@
+// The QPACK codec on the offline-interop corpus (data/README.md). Other encoders' output,
+// decoded here, gives the original field lists; our encoder writes the recorded bytes, which
+// our decoder reads back; and our encoder and decoder agree when instructions and
+// acknowledgments arrive late. The exit status is the number of the first check that fails.
+
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-test/prism-h3-glue::{
+    Blocks,
+    Fields,
+    Sections,
+    add,
+    add_decimal,
+    below,
+    block,
+    decoder_config,
+    encoder_config,
+    qif_blocks,
+    read_records,
+    rng,
+    same,
+    section_for,
+    section_is,
+    sections_new,
+    text,
+};
+use @vesper/prism-h3::{
+    DecoderCore,
+    EncoderCore,
+    Huff,
+    decoder_core_blocked_streams,
+    decoder_core_decode_section,
+    decoder_core_new,
+    decoder_core_on_encoder_stream,
+    decoder_core_take_decoder_stream,
+    encoder_core_apply_peer_settings,
+    encoder_core_encode,
+    encoder_core_new,
+    encoder_core_on_decoder_stream,
+    encoder_core_outstanding_sections,
+    encoder_core_take_encoder_stream,
+    huff_encode_int,
+    huff_new,
+};
+
+const DATA_DIR: Str = "tests/executable/prism-h3-qifs/data/";
+const QIF: Str = "tests/executable/prism-h3-qifs/data/qifs/qifs/netbsd.qif";
+const ENCODED_DIR: Str = "tests/executable/prism-h3-qifs/data/qifs/encoded/qpack-05/";
+const CORPUS_FILES: u64 = 70;
+// Set Dynamic Table Capacity (RFC 9204 §4.3.1): the pattern and its integer prefix bits.
+const SET_CAPACITY: u8 = 32;
+const SET_CAPACITY_PREFIX: u64 = 5;
+const BIG_LIMIT: u64 = 1048576;
+const BIG_HELD: usize = 1048576;
+const LINE_FEED: u8 = 10;
+const DOT: u8 = 46;
+const ASCII_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+// The big-endian stream id and length before each chunk of a corpus file.
+const STREAM_BYTES: u64 = 8;
+const LENGTH_BYTES: u64 = 4;
+const BYTE_VALUES: u64 = 256;
+// Returned when a check raised an error it did not expect.
+const UNEXPECTED: u64 = 200;
+
+fn corpus_list() -> Str {
+    include_str("data/corpus.golden")
+}
+
+fn file(dir: Str, name: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut path = text(dir);
+    path.extend(in name);
+    read_path(in path.as_slice())
+}
+
+fn qif() -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let path = text(QIF);
+    read_path(in path.as_slice())
+}
+
+// The digits at `at`, and where they end.
+copy struct Number {
+    value: u64,
+    end: u64,
+}
+
+fn number(in s: Slice[u8], at: u64) -> Number {
+    let mut value: u64 = 0;
+    let mut i = at;
+    loop {
+        let c = s.try_get(i).unwrap_or(0);
+        if c < ASCII_ZERO || c > ASCII_ZERO +% 9 {
+            return Number { value, end: i };
+        }
+        value = value *% DECIMAL +% widen_u64(c -% ASCII_ZERO);
+        i = i +% 1;
+    }
+    Number { value, end: i }
+}
+
+fn big_endian(in s: Slice[u8], at: u64, len: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in at..at +% len {
+        value = value *% BYTE_VALUES +% widen_u64(s.try_get(i).unwrap_or(0));
+    }
+    value
+}
+
+fn put_big_endian(inout r#out: ChunkSeq[u8], value: u64, len: u64) {
+    if len > 1 {
+        put_big_endian(inout r#out, value / BYTE_VALUES, len -% 1);
+    }
+    r#out.push(wrapping_u8(value % BYTE_VALUES));
+}
+
+fn feed(inout d: DecoderCore, in h: Huff, in bytes: Slice[u8], inout s: Sections) -> bool {
+    match decoder_core_on_encoder_stream(inout d, in h, in bytes) {
+        Result::Ok(_) => {
+            read_records(in d, inout s);
+            true
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// 1 for a decoded section, 0 for a blocked one, 2 for an error.
+fn decode(
+    inout d: DecoderCore,
+    in h: Huff,
+    stream: u64,
+    in data: Slice[u8],
+    inout s: Sections,
+) -> u64 {
+    match decoder_core_decode_section(inout d, in h, stream, in data) {
+        Result::Ok(done) => {
+            if done {
+                read_records(in d, inout s);
+                1
+            } else {
+                0
+            }
+        },
+        Result::Err(_) => 2,
+    }
+}
+
+// Every block of `blocks` is the section of stream `i * step + first`, and nothing else was
+// decoded or refused.
+fn all_blocks(in blocks: Blocks, in s: Sections, first: u64, step: u64) -> bool {
+    if s.stream.len() != blocks.first.len() || s.refused != 0 {
+        return false;
+    }
+    for i in 0..blocks.first.len() {
+        let want = block(in blocks, i);
+        if !section_is(in s, section_for(in s, i *% step +% first), in want) {
+            return false;
+        }
+    }
+    true
+}
+
+// One corpus file: (stream id, length, bytes)*, stream 0 being the encoder stream. Draft 05,
+// the corpus's version, started the table at the decoder's maximum, so the Set Dynamic Table
+// Capacity instruction RFC 9204 needs is fed first.
+fn corpus_file_decodes(
+    in h: Huff,
+    in blocks: Blocks,
+    in data: Slice[u8],
+    capacity: u64,
+    blocked: u64,
+) -> bool {
+    let mut d = big_decoder(capacity, blocked);
+    let mut s = sections_new();
+    if capacity > 0 {
+        let mut set = ChunkSeq::new[u8]();
+        huff_encode_int(in h, inout set, SET_CAPACITY, SET_CAPACITY_PREFIX, capacity);
+        if !feed(inout d, in h, in set.as_slice(), inout s) {
+            return false;
+        }
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= data.len() {
+            break;
+        }
+        let stream = big_endian(in data, at, STREAM_BYTES);
+        let len = big_endian(in data, at +% STREAM_BYTES, LENGTH_BYTES);
+        let start = at +% STREAM_BYTES +% LENGTH_BYTES;
+        if start +% len > data.len() {
+            return false;
+        }
+        at = start +% len;
+        if stream == 0 {
+            if !feed(inout d, in h, in data[start..at], inout s) {
+                return false;
+            }
+        } else {
+            let got = decode(inout d, in h, stream, in data[start..at], inout s);
+            if got == 2 || (got == 0 && blocked == 0) {
+                return false;
+            }
+        }
+        // Acknowledgments are produced but there is no encoder to read them.
+        let _ = decoder_core_take_decoder_stream(inout d);
+    }
+    decoder_core_blocked_streams(in d) == 0 && all_blocks(in blocks, in s, 1, 1)
+}
+
+// Six encoders (f5, ls-qpack, nghttp3, proxygen, qthingey, quinn) across their published
+// table, blocking and acknowledgment settings.
+fn corpus_decodes(in h: Huff, in blocks: Blocks) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let list = corpus_list().as_bytes();
+    let mut line: u64 = 0;
+    let mut checked: u64 = 0;
+    for i in 0..list.len() {
+        if list.try_get(i).unwrap_or(0) != LINE_FEED {
+            continue;
+        }
+        // `<encoder>/netbsd.out.<capacity>.<blocked>.<ack>`
+        let name = list[line..i];
+        line = i +% 1;
+        let mut dots: u64 = 0;
+        let mut after_out: u64 = 0;
+        for j in 0..name.len() {
+            if name.try_get(j).unwrap_or(0) == DOT {
+                dots = dots +% 1;
+                if dots == 2 {
+                    after_out = j +% 1;
+                }
+            }
+        }
+        let capacity = number(in name, after_out);
+        let blocked = number(in name, capacity.end +% 1);
+        let data = file(ENCODED_DIR, name);
+        if !corpus_file_decodes(
+            in h,
+            in blocks,
+            in data.as_slice(),
+            capacity.value,
+            blocked.value,
+        ) {
+            return false;
+        }
+        checked = checked +% 1;
+    }
+    checked == CORPUS_FILES
+}
+
+fn record(inout r#out: ChunkSeq[u8], stream: u64, in bytes: Slice[u8]) {
+    if bytes.len() == 0 {
+        return;
+    }
+    put_big_endian(inout r#out, stream, STREAM_BYTES);
+    put_big_endian(inout r#out, bytes.len(), LENGTH_BYTES);
+    r#out.extend(in bytes);
+}
+
+fn big_decoder(capacity: u64, blocked: u64) -> DecoderCore {
+    let mut config = decoder_config(capacity, blocked);
+    config.max_field_section_size = BIG_LIMIT;
+    config.max_blocked_bytes = BIG_HELD;
+    decoder_core_new(config)
+}
+
+fn encode(inout e: EncoderCore, in h: Huff, stream: u64, in f: Fields) -> ChunkSeq[u8] {
+    encoder_core_encode(inout e, in h, stream, in f.bytes.as_slice(), in f.meta.as_slice())
+}
+
+fn acknowledge(inout e: EncoderCore, in bytes: Slice[u8]) -> bool {
+    match encoder_core_on_decoder_stream(inout e, in bytes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Encodes every block, acknowledging after every `ack_every` sections (0: never), checks that
+// a decoder with the same settings reads the blocks back and compares the bytes written with
+// the recorded ones.
+fn encoder_matches(
+    in h: Huff,
+    in blocks: Blocks,
+    capacity: u64,
+    blocked: u64,
+    ack_every: u64,
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut e = encoder_core_new(encoder_config(capacity));
+    let mut d = big_decoder(capacity, blocked);
+    encoder_core_apply_peer_settings(inout e, capacity, blocked);
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut s = sections_new();
+    let mut unacked: u64 = 0;
+    for i in 0..blocks.first.len() {
+        let stream = i +% 1;
+        let want = block(in blocks, i);
+        let section = encode(inout e, in h, stream, in want);
+        let instructions = encoder_core_take_encoder_stream(inout e);
+        record(inout r#out, 0, in instructions.as_slice());
+        record(inout r#out, stream, in section.as_slice());
+        if !feed(inout d, in h, in instructions.as_slice(), inout s)
+            || decode(inout d, in h, stream, in section.as_slice(), inout s) == 2
+        {
+            return false;
+        }
+        unacked = unacked +% 1;
+        if unacked == ack_every {
+            unacked = 0;
+            let acks = decoder_core_take_decoder_stream(inout d);
+            if !acknowledge(inout e, in acks.as_slice()) {
+                return false;
+            }
+        }
+    }
+    if !all_blocks(in blocks, in s, 1, 1) {
+        return false;
+    }
+    let mut name = text("netbsd.out.");
+    add_decimal(inout name, capacity);
+    add(inout name, ".");
+    add_decimal(inout name, blocked);
+    add(inout name, ".");
+    add_decimal(inout name, ack_every);
+    let mut dir = text(DATA_DIR);
+    add(inout dir, "qpack-golden/");
+    dir.extend(in name.as_slice());
+    let recorded = read_path(in dir.as_slice());
+    same(in r#out.as_slice(), in recorded.as_slice())
+}
+
+fn encoder_output_is_recorded(in h: Huff, in blocks: Blocks) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    encoder_matches(in h, in blocks, 0, 0, 1)
+        && encoder_matches(in h, in blocks, 256, 0, 1)
+        && encoder_matches(in h, in blocks, 256, 100, 0)
+        && encoder_matches(in h, in blocks, 4096, 0, 1)
+        && encoder_matches(in h, in blocks, 4096, 0, 3)
+        && encoder_matches(in h, in blocks, 4096, 100, 0)
+}
+
+// The encoder's instructions and the decoder's acknowledgments arrive late: a section may
+// overtake the instructions it needs only within the blocked budget, and acknowledgments
+// wait a random number of blocks.
+fn delayed(in h: Huff, in blocks: Blocks, capacity: u64, blocked: u64, seed: u64) -> bool {
+    let mut r = rng(seed);
+    let mut e = encoder_core_new(encoder_config(capacity));
+    encoder_core_apply_peer_settings(inout e, capacity, blocked);
+    let mut d = big_decoder(capacity, blocked);
+    let mut s = sections_new();
+    let mut wire = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut head: u64 = 0;
+    let mut read: u64 = 0;
+    for i in 0..blocks.first.len() {
+        let stream = i *% 4;
+        let want = block(in blocks, i);
+        let section = encode(inout e, in h, stream, in want);
+        let instructions = encoder_core_take_encoder_stream(inout e);
+        let late = blocked > 0 && below(inout r, 3) == 0;
+        if !late && !feed(inout d, in h, in instructions.as_slice(), inout s) {
+            return false;
+        }
+        let got = decode(inout d, in h, stream, in section.as_slice(), inout s);
+        if got == 2 || (got == 0 && !late) {
+            return false;
+        }
+        if late && !feed(inout d, in h, in instructions.as_slice(), inout s) {
+            return false;
+        }
+        let acks = decoder_core_take_decoder_stream(inout d);
+        wire.extend(in acks.as_slice());
+        ends.push(wire.len());
+        while head < ends.len() && below(inout r, 2) == 0 {
+            let end = ends.try_get(head).unwrap_or(0);
+            if !acknowledge(inout e, in wire.as_slice()[read..end]) {
+                return false;
+            }
+            read = end;
+            head = head +% 1;
+        }
+    }
+    let rest = wire.len();
+    if !acknowledge(inout e, in wire.as_slice()[read..rest]) {
+        return false;
+    }
+    all_blocks(in blocks, in s, 0, 4)
+        && encoder_core_outstanding_sections(in e) == 0
+        && (capacity < 256 || e.stats.dynamic_refs > 0)
+}
+
+fn delayed_acknowledgments(in h: Huff, in blocks: Blocks) -> bool {
+    delayed(in h, in blocks, 0, 0, 1)
+        && delayed(in h, in blocks, 64, 0, 2)
+        && delayed(in h, in blocks, 256, 0, 3)
+        && delayed(in h, in blocks, 256, 4, 4)
+        && delayed(in h, in blocks, 1024, 100, 5)
+        && delayed(in h, in blocks, 4096, 2, 6)
+        && delayed(in h, in blocks, 4096, 100, 7)
+}
+
+fn run() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let h = huff_new();
+    let source = qif();
+    let blocks = qif_blocks(in source.as_slice());
+    if blocks.first.len() == 0 {
+        return 1;
+    }
+    if !corpus_decodes(in h, in blocks) {
+        return 2;
+    }
+    if !encoder_output_is_recorded(in h, in blocks) {
+        return 3;
+    }
+    if !delayed_acknowledgments(in h, in blocks) {
+        return 4;
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return value => value,
+        raise(_e, _resume) => UNEXPECTED,
+    }
+}

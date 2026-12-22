@@ -22,7 +22,6 @@ STAGE2_OBJECTS = [
     "flux",
     "fnptrs",
     "forge",
-    "h3",
     "hybrid_native_backend",
     "kit",
     "pilot",
@@ -31,10 +30,7 @@ STAGE2_OBJECTS = [
     "target",
     "quarry",
     "stddriver",
-    "connection",
-    "decoder",
     "gauge",
-    "router",
     "simpulse",
     "widen",
 ]

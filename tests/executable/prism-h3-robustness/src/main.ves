@@ -1,0 +1,280 @@
+// Random and mutated input to every decoder never traps: the QPACK decoder (which stays
+// failed once it has failed), the QPACK encoder's decoder stream (after which it still
+// encodes) and the frame reader (which buffers no more than its bound). The server's part is
+// in the warp live check. The exit status is the number of the first check that fails.
+
+use @vesper-test/prism-h3-glue::{
+    Fields,
+    Rng,
+    add,
+    add_decimal,
+    below,
+    default_capacity,
+    encoder_config,
+    field_bytes,
+    fields_new,
+    next,
+    random_bytes,
+    rng,
+    text,
+};
+use @vesper/prism-h3::{
+    DecoderConfig,
+    DecoderCore,
+    EncoderCore,
+    FrameOut,
+    Huff,
+    decoder_core_decode_section,
+    decoder_core_new,
+    decoder_core_on_encoder_stream,
+    decoder_core_take_decoder_stream,
+    encoder_core_apply_peer_settings,
+    encoder_core_encode,
+    encoder_core_new,
+    encoder_core_on_decoder_stream,
+    encoder_core_take_encoder_stream,
+    frame_reader_core_buffered,
+    frame_reader_core_new,
+    frame_reader_core_next,
+    frame_reader_core_push,
+    huff_new,
+};
+
+const DECODER_ROUNDS: u64 = 3000;
+const ENCODER_ROUNDS: u64 = 2000;
+const READER_ROUNDS: u64 = 5000;
+const DECODER_SEED: u64 = 1;
+const ENCODER_SEED: u64 = 2;
+const READER_SEED: u64 = 3;
+const SMALL_CAPACITY: u64 = 256;
+const SMALL_BLOCKED: u64 = 2;
+const SMALL_SECTION: u64 = 4096;
+const SMALL_HELD: usize = 2048;
+const JUNK_CAPACITY: u64 = 1024;
+const JUNK_BLOCKED: u64 = 4;
+const READER_BOUND: u64 = 256;
+// The most one push adds, and so how far past its bound the reader may hold.
+const PUSH_BYTES: u64 = 16;
+const LONG_VALUE: u64 = 300;
+const ASCII_V: u8 = 118;
+// Appended by the inserting mutation: an unfinished integer.
+const ENDLESS: u8 = 255;
+const NAMES: u64 = 7;
+const LONG_NAME: u64 = 6;
+const BITS: u64 = 8;
+
+fn field_name(pick: u64) -> Str {
+    if pick == 0 {
+        "x-a"
+    } else if pick == 1 {
+        "x-b"
+    } else if pick == 2 {
+        "cookie"
+    } else if pick == 3 {
+        ":path"
+    } else if pick == 4 {
+        "user-agent"
+    } else if pick == 5 {
+        "accept"
+    } else {
+        "x-long"
+    }
+}
+
+// The byte with only bit `index` set.
+fn bit(index: u64) -> u8 {
+    let mut value: u8 = 1;
+    for _ in 0..index {
+        value = value +% value;
+    }
+    value
+}
+
+fn sample_fields(inout r: Rng) -> Fields {
+    let mut f = fields_new();
+    let count = 1 +% below(inout r, 6);
+    for _ in 0..count {
+        let pick = below(inout r, NAMES);
+        let name = text(field_name(pick));
+        let mut value = ChunkSeq::new[u8]();
+        if pick == LONG_NAME {
+            let len = below(inout r, LONG_VALUE);
+            value.resize(len, ASCII_V);
+        } else {
+            add(inout value, "value-");
+            let n = below(inout r, 20);
+            add_decimal(inout value, n);
+        }
+        field_bytes(inout f, in name.as_slice(), in value.as_slice(), false);
+    }
+    f
+}
+
+// Flips a bit, truncates, inserts random bytes and an unfinished integer, or changes a byte.
+fn mutate(inout r: Rng, in v: Slice[u8]) -> ChunkSeq[u8] {
+    let kind = below(inout r, 4);
+    let mut bytes = ChunkSeq::new[u8]();
+    if kind == 2 {
+        let at = below(inout r, v.len() +% 1);
+        bytes.extend(in v[..at]);
+        let more = below(inout r, 8);
+        let extra = random_bytes(inout r, more);
+        bytes.extend(in extra.as_slice());
+        bytes.push(ENDLESS);
+        bytes.extend(in v[at..v.len()]);
+        return bytes;
+    }
+    if v.len() == 0 {
+        return bytes;
+    }
+    if kind == 1 {
+        let keep = below(inout r, v.len());
+        bytes.extend(in v[..keep]);
+        return bytes;
+    }
+    bytes.extend(in v);
+    let at = below(inout r, v.len());
+    let old = bytes.try_get(at).unwrap_or(0);
+    let new = if kind == 0 {
+        old ^ bit(below(inout r, BITS))
+    } else {
+        wrapping_u8(next(inout r))
+    };
+    let _ = bytes.try_set(at, new);
+    bytes
+}
+
+fn encode(inout e: EncoderCore, in h: Huff, stream: u64, in f: Fields) -> ChunkSeq[u8] {
+    encoder_core_encode(inout e, in h, stream, in f.bytes.as_slice(), in f.meta.as_slice())
+}
+
+fn feed(inout d: DecoderCore, in h: Huff, in bytes: Slice[u8]) -> bool {
+    match decoder_core_on_encoder_stream(inout d, in h, in bytes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn decoder_survives(in h: Huff) -> bool {
+    let mut r = rng(DECODER_SEED);
+    for round in 0..DECODER_ROUNDS {
+        let mut d = decoder_core_new(DecoderConfig {
+            max_table_capacity: SMALL_CAPACITY,
+            max_blocked_streams: SMALL_BLOCKED,
+            max_field_section_size: SMALL_SECTION,
+            max_blocked_bytes: SMALL_HELD,
+        });
+        // A valid encoder stream and sections, then mutated.
+        let mut e = encoder_core_new(encoder_config(SMALL_CAPACITY));
+        encoder_core_apply_peer_settings(inout e, SMALL_CAPACITY, SMALL_BLOCKED);
+        let first_fields = sample_fields(inout r);
+        let first = encode(inout e, in h, 0, in first_fields);
+        let second_fields = sample_fields(inout r);
+        let second = encode(inout e, in h, 4, in second_fields);
+        let third_fields = sample_fields(inout r);
+        let third = encode(inout e, in h, 8, in third_fields);
+        let valid = encoder_core_take_encoder_stream(inout e);
+        let inserts = if round % 3 == 0 {
+            let len = below(inout r, 64);
+            random_bytes(inout r, len)
+        } else {
+            mutate(inout r, in valid.as_slice())
+        };
+        let fed = feed(inout d, in h, in inserts.as_slice());
+        let mutated = (round & 1) == 0;
+        for i in 0..3 {
+            let section = if i == 0 {
+                first.as_slice()
+            } else if i == 1 {
+                second.as_slice()
+            } else {
+                third.as_slice()
+            };
+            let sent = if mutated {
+                mutate(inout r, in section)
+            } else {
+                let mut copy = ChunkSeq::new[u8]();
+                copy.extend(in section);
+                copy
+            };
+            let _ = decoder_core_decode_section(inout d, in h, i *% 4, in sent.as_slice());
+        }
+        let _ = decoder_core_take_decoder_stream(inout d);
+        // A failed decoder stays failed.
+        let nothing = text(" ");
+        if !fed && feed(inout d, in h, in nothing.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn encoder_survives(in h: Huff) -> bool {
+    let mut r = rng(ENCODER_SEED);
+    for _ in 0..ENCODER_ROUNDS {
+        let mut e = encoder_core_new(encoder_config(default_capacity()));
+        encoder_core_apply_peer_settings(inout e, JUNK_CAPACITY, JUNK_BLOCKED);
+        for s in 0..4 {
+            let f = sample_fields(inout r);
+            let _ = encode(inout e, in h, s *% 4, in f);
+        }
+        let len = below(inout r, 24);
+        let junk = random_bytes(inout r, len);
+        let _ = encoder_core_on_decoder_stream(inout e, in junk.as_slice());
+        let f = sample_fields(inout r);
+        if encode(inout e, in h, 100, in f).len() == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn reader_survives() -> bool {
+    let mut r = rng(READER_SEED);
+    for _ in 0..READER_ROUNDS {
+        let mut reader = frame_reader_core_new(READER_BOUND, false);
+        let len = below(inout r, 200);
+        let data = random_bytes(inout r, len);
+        let mut at: u64 = 0;
+        loop {
+            if at >= data.len() {
+                break;
+            }
+            let wanted = 1 +% below(inout r, PUSH_BYTES);
+            let n = if wanted < data.len() -% at {
+                wanted
+            } else {
+                data.len() -% at
+            };
+            frame_reader_core_push(inout reader, in data.as_slice()[at..at +% n]);
+            at = at +% n;
+            loop {
+                match frame_reader_core_next(inout reader) {
+                    Result::Ok(f) => match f {
+                        FrameOut::None => break,
+                        _ => {}
+                    },
+                    Result::Err(_) => break,
+                }
+            }
+        }
+        if frame_reader_core_buffered(in reader) > READER_BOUND +% PUSH_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 {
+    let h = huff_new();
+    if !decoder_survives(in h) {
+        return 1;
+    }
+    if !encoder_survives(in h) {
+        return 2;
+    }
+    if !reader_survives() {
+        return 3;
+    }
+    0
+}

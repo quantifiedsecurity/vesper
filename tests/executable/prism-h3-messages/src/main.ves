@@ -1,0 +1,349 @@
+// Message validation (RFC 9114 §4.1.2, §4.2, §4.3): pseudo-headers, field syntax,
+// connection-specific fields, authority and Host, content-length, status codes and trailers.
+// The names a response keeps across the Prism bridge are checked too. A field list is
+// written "name|value;name|value". The exit status is the number of the first check that
+// fails.
+
+use @vesper-test/prism-h3-glue::{Fields, add, field_bytes, fields_new, same, text};
+use @vesper/prism-h3::{
+    MessageError,
+    RequestParts,
+    Span,
+    h3_check_trailers,
+    h3_parse_request,
+    h3_parse_response,
+    h3_prism_response_name,
+};
+
+const FIELD_END: u8 = 59;
+const NAME_END: u8 = 124;
+const BASE: Str = ":method|POST;:scheme|https;:authority|a.test;:path|/up";
+const GET: Str = ":method|GET;:scheme|https;:authority|a;:path|/";
+
+// Each `MessageError` as a word, and 0 for an accepted message.
+const ACCEPTED: u64 = 0;
+const INVALID_NAME: u64 = 1;
+const INVALID_VALUE: u64 = 2;
+const CONNECTION_SPECIFIC: u64 = 3;
+const PSEUDO_AFTER_REGULAR: u64 = 4;
+const UNKNOWN_PSEUDO: u64 = 5;
+const DUPLICATE_PSEUDO: u64 = 6;
+const MISSING_PSEUDO: u64 = 7;
+const INVALID_PSEUDO: u64 = 8;
+const AUTHORITY_MISMATCH: u64 = 9;
+const INVALID_LENGTH: u64 = 10;
+const INVALID_STATUS: u64 = 11;
+const UNSUPPORTED_CONNECT: u64 = 12;
+const OTHER: u64 = 13;
+// 9999999999999999999 is the largest content-length the parser accepts.
+const LONGEST_LENGTH: u64 = 9999999999999999999;
+// The fields a response loses crossing the Prism bridge, ';' after each.
+const HOP_BY_HOP: Str = "connection;keep-alive;proxy-connection;transfer-encoding;upgrade;content-length;";
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const CASE_STEP: u8 = 32;
+
+fn word(e: MessageError) -> u64 {
+    match e {
+        MessageError::InvalidFieldName => INVALID_NAME,
+        MessageError::InvalidFieldValue => INVALID_VALUE,
+        MessageError::ConnectionSpecificField => CONNECTION_SPECIFIC,
+        MessageError::PseudoAfterRegular => PSEUDO_AFTER_REGULAR,
+        MessageError::UnknownPseudoHeader => UNKNOWN_PSEUDO,
+        MessageError::DuplicatePseudoHeader => DUPLICATE_PSEUDO,
+        MessageError::MissingPseudoHeader => MISSING_PSEUDO,
+        MessageError::InvalidPseudoHeader => INVALID_PSEUDO,
+        MessageError::AuthorityMismatch => AUTHORITY_MISMATCH,
+        MessageError::InvalidContentLength => INVALID_LENGTH,
+        MessageError::InvalidStatus => INVALID_STATUS,
+        MessageError::UnsupportedConnect => UNSUPPORTED_CONNECT,
+        _ => OTHER,
+    }
+}
+
+// The fields of `spec`, followed by those of `more`.
+fn parsed(spec: Str, more: Str) -> Fields {
+    let mut all = text(spec);
+    if more.as_bytes().len() > 0 {
+        all.push(FIELD_END);
+        add(inout all, more);
+    }
+    let bytes = all.as_slice();
+    let mut f = fields_new();
+    let mut start: u64 = 0;
+    let mut split: u64 = 0;
+    for i in 0..bytes.len() {
+        let c = bytes.try_get(i).unwrap_or(0);
+        if c == NAME_END {
+            split = i;
+        }
+        let last = i +% 1 == bytes.len();
+        if c == FIELD_END || last {
+            let end = if c == FIELD_END { i } else { bytes.len() };
+            field_bytes(inout f, in bytes[start..split], in bytes[split +% 1..end], false);
+            start = i +% 1;
+        }
+    }
+    f
+}
+
+fn request(in f: Fields) -> u64 {
+    match h3_parse_request(in f.bytes.as_slice(), in f.spans.as_slice()) {
+        Result::Ok(_) => ACCEPTED,
+        Result::Err(e) => word(e),
+    }
+}
+
+fn refused(spec: Str, more: Str, want: u64) -> bool {
+    let f = parsed(spec, more);
+    request(in f) == want
+}
+
+fn response(spec: Str) -> u64 {
+    let f = parsed(spec, "");
+    match h3_parse_response(in f.bytes.as_slice(), in f.spans.as_slice()) {
+        Result::Ok(_) => ACCEPTED,
+        Result::Err(e) => word(e),
+    }
+}
+
+fn trailers(spec: Str) -> u64 {
+    let f = parsed(spec, "");
+    match h3_check_trailers(in f.bytes.as_slice(), in f.spans.as_slice()) {
+        Option::Some(e) => word(e),
+        Option::None => ACCEPTED,
+    }
+}
+
+fn spans(in f: Fields, s: Span, want: Str) -> bool {
+    s.lo <= s.hi
+        && s.hi <= f.bytes.len()
+        && same(in f.bytes.as_slice()[s.lo..s.hi], in want.as_bytes())
+}
+
+fn optional(in f: Fields, s: Option[Span], want: Str) -> bool {
+    match s {
+        Option::Some(at) => spans(in f, at, want),
+        Option::None => false,
+    }
+}
+
+// The number of regular fields of an accepted request.
+fn regular(in f: Fields, in parts: RequestParts) -> u64 {
+    f.spans.len() / 3 -% parts.pseudo
+}
+
+fn accepted_requests() -> bool {
+    let f = parsed(":method|GET;:scheme|https;:authority|a.test;:path|/x", "accept|*/*");
+    let ok = match h3_parse_request(in f.bytes.as_slice(), in f.spans.as_slice()) {
+        Result::Ok(p) => optional(in f, p.authority, "a.test") && regular(in f, in p) == 1,
+        Result::Err(_) => false,
+    };
+    // Host instead of :authority.
+    let h = parsed(":method|GET;:scheme|https;:path|/", "host|b.test");
+    let hosted = match h3_parse_request(in h.bytes.as_slice(), in h.spans.as_slice()) {
+        Result::Ok(p) => optional(in h, p.authority, "b.test"),
+        Result::Err(_) => false,
+    };
+    // A repeated, equal content-length is one length.
+    let l = parsed(BASE, "content-length|12;x|y;content-length|12");
+    let lengths = match h3_parse_request(in l.bytes.as_slice(), in l.spans.as_slice()) {
+        Result::Ok(p) => {
+            p.content_length.unwrap_or(0) == 12
+                && spans(in l, p.method, "POST")
+                && spans(in l, p.path, "/up")
+                && regular(in l, in p) == 3
+        },
+        Result::Err(_) => false,
+    };
+    let b = parsed(BASE, "content-length|9999999999999999999");
+    let longest = match h3_parse_request(in b.bytes.as_slice(), in b.spans.as_slice()) {
+        Result::Ok(p) => p.content_length.unwrap_or(0) == LONGEST_LENGTH,
+        Result::Err(_) => false,
+    };
+    // Extended CONNECT.
+    let c = parsed(
+        ":method|CONNECT;:protocol|webtransport;:scheme|https",
+        ":authority|a.test;:path|/wt",
+    );
+    let extended = match h3_parse_request(in c.bytes.as_slice(), in c.spans.as_slice()) {
+        Result::Ok(p) => optional(in c, p.protocol, "webtransport"),
+        Result::Err(_) => false,
+    };
+    ok
+        && hosted
+        && lengths
+        && longest
+        && extended
+        // A matching Host is fine, and TE: trailers is allowed.
+    && refused(BASE, "host|a.test;te|trailers", ACCEPTED)
+}
+
+fn pseudo_header_rules() -> bool {
+    refused(":method|GET;:path|/", "", MISSING_PSEUDO)
+        && refused(":method|GET;:scheme|https;:path|/", "", MISSING_PSEUDO)
+        && refused(":method|GET;:method|GET", "", DUPLICATE_PSEUDO)
+        && refused("accept|x;:method|GET", "", PSEUDO_AFTER_REGULAR)
+        && refused(":protocol|websocket", "", MISSING_PSEUDO)
+        && refused(
+            ":method|GET;:protocol|websocket",
+            ":scheme|https;:authority|a;:path|/",
+            INVALID_PSEUDO,
+        )
+        && refused(":method|CONNECT;:protocol|webtransport", ":authority|a;:path|/", MISSING_PSEUDO)
+        && refused(":method|CONNECT;:authority|a:443", "", UNSUPPORTED_CONNECT)
+        && refused(":method|GET;:scheme|https;:authority|a;:path|", "", INVALID_PSEUDO)
+        && refused(BASE, ":status|200", UNKNOWN_PSEUDO)
+        && refused(":method|POST;:scheme|https;:authority|a.test", ":path|/a b", INVALID_PSEUDO)
+        && refused(":method|G(T;:scheme|https;:authority|a.test", ":path|/up", INVALID_PSEUDO)
+}
+
+fn field_rules() -> bool {
+    refused(GET, "Accept|x", INVALID_NAME)
+        && refused(GET, "x| y", INVALID_VALUE)
+        && refused(GET, "connection|close", CONNECTION_SPECIFIC)
+        && refused(GET, "te|gzip", CONNECTION_SPECIFIC)
+        && refused(GET, "host|b", AUTHORITY_MISMATCH)
+        && refused(GET, "content-length|1;content-length|2", INVALID_LENGTH)
+        && refused(GET, "content-length|-1", INVALID_LENGTH)
+        && refused(BASE, "content-length|18446744073709551615", INVALID_LENGTH)
+        // Two Host fields disagree with themselves even when they match.
+    && refused(":method|GET;:scheme|https;:path|/", "host|a;host|a", AUTHORITY_MISMATCH)
+        && refused(BASE, "x|a\rb", INVALID_VALUE)
+        && refused(BASE, "|x", INVALID_NAME)
+        && refused(BASE, "x|a\t", INVALID_VALUE)
+}
+
+// A path that is visible ASCII followed by a byte that is not UTF-8.
+fn invalid_utf8() -> bool {
+    let mut f = parsed(":method|POST;:scheme|https;:authority|a.test", "");
+    let mut path = text("/");
+    path.push(255);
+    let name = text(":path");
+    field_bytes(inout f, in name.as_slice(), in path.as_slice(), false);
+    request(in f) == INVALID_VALUE
+}
+
+fn responses() -> bool {
+    let f = parsed(":status|204;server|prism", "");
+    let head = match h3_parse_response(in f.bytes.as_slice(), in f.spans.as_slice()) {
+        Result::Ok(p) => p.status == 204 && p.pseudo == 1,
+        Result::Err(_) => false,
+    };
+    let l = parsed(":status|599;content-length|5", "");
+    let sized = match h3_parse_response(in l.bytes.as_slice(), in l.spans.as_slice()) {
+        Result::Ok(p) => p.status == 599 && p.content_length.unwrap_or(0) == 5 && p.pseudo == 1,
+        Result::Err(_) => false,
+    };
+    head
+        && sized
+        && response(":status|100;content-length|5") == ACCEPTED
+        && response(":status|099;content-length|5") == INVALID_STATUS
+        && response(":status|600;content-length|5") == INVALID_STATUS
+        && response(":status|2x0;content-length|5") == INVALID_STATUS
+        && response(":status|20") == INVALID_STATUS
+        && response(":path|/") == UNKNOWN_PSEUDO
+        && response("server|x") == MISSING_PSEUDO
+        && response(":status|200;:status|200") == DUPLICATE_PSEUDO
+}
+
+fn trailer_rules() -> bool {
+    let none = fields_new();
+    let empty = match h3_parse_response(in none.bytes.as_slice(), in none.spans.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(e) => word(e) == MISSING_PSEUDO,
+    };
+    empty
+        && trailers("x-checksum|abc") == ACCEPTED
+        && trailers(":status|200") == UNKNOWN_PSEUDO
+        && trailers("upgrade|h2c") == CONNECTION_SPECIFIC
+}
+
+fn lower_letter(c: u8) -> bool {
+    c >= LOWER_A && c <= LOWER_Z
+}
+
+// `name` with the letters chosen by the bits of `mask` in upper case.
+fn cased(in name: Slice[u8], mask: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut bits = mask;
+    for i in 0..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if lower_letter(c) {
+            bytes.push(if (bits & 1) == 1 { c -% CASE_STEP } else { c });
+            bits = bits >> 1;
+        } else {
+            bytes.push(c);
+        }
+    }
+    bytes
+}
+
+// The number of upper and lower case spellings of `name`.
+fn spellings(in name: Slice[u8]) -> u64 {
+    let mut count: u64 = 1;
+    for i in 0..name.len() {
+        if lower_letter(name.try_get(i).unwrap_or(0)) {
+            count = count +% count;
+        }
+    }
+    count
+}
+
+// Every spelling of a hop-by-hop name is dropped; a name that only contains one is kept, in
+// lower case.
+fn bridge_names() -> bool {
+    let all = HOP_BY_HOP.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..all.len() {
+        if all.try_get(i).unwrap_or(0) != FIELD_END {
+            continue;
+        }
+        let name = all[start..i];
+        start = i +% 1;
+        for mask in 0..spellings(in name) {
+            let mut mixed = cased(in name, mask);
+            if h3_prism_response_name(inout mixed.as_slice_mut()) {
+                return false;
+            }
+        }
+        let mut near = text("X-");
+        let upper = cased(in name, spellings(in name) -% 1);
+        near.extend(in upper.as_slice());
+        let mut want = text("x-");
+        want.extend(in name);
+        if !h3_prism_response_name(inout near.as_slice_mut())
+            || !same(in near.as_slice(), in want.as_slice())
+        {
+            return false;
+        }
+    }
+    let mut te = text("TE");
+    let want = text("te");
+    h3_prism_response_name(inout te.as_slice_mut()) && same(in te.as_slice(), in want.as_slice())
+}
+
+pub fn main() -> u64 {
+    if !accepted_requests() {
+        return 1;
+    }
+    if !pseudo_header_rules() {
+        return 2;
+    }
+    if !field_rules() {
+        return 3;
+    }
+    if !invalid_utf8() {
+        return 4;
+    }
+    if !responses() {
+        return 5;
+    }
+    if !trailer_rules() {
+        return 6;
+    }
+    if !bridge_names() {
+        return 7;
+    }
+    0
+}

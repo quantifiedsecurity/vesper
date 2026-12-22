@@ -28,11 +28,11 @@ use vesper_warp::handshake::tls::rustls::pki_types::{
 };
 
 const TEST_CA: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/test-ca.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
 const SERVER_CERT: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
 const SERVER_KEY: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.key.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 const NOW_SECS: u64 = 1_893_456_000;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -525,7 +525,7 @@ fn webtransport_datagrams_travel_in_quic_datagram_frames() {
     assert!(n.h3s.error().is_none() && n.h3c.error().is_none());
 }
 
-#[path = "../../../../crates/vesper-prism-h3/tests/support/wire.rs"]
+#[path = "../../vesper-prism-h3/tests/support/wire.rs"]
 mod wire;
 
 mod interop {

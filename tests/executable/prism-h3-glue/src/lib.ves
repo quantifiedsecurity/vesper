@@ -1,0 +1,385 @@
+// What the @vesper/prism-h3 replays share: hex and byte builders, field lists as the codec
+// takes them, the sections a QPACK decoder call produced and a seeded generator.
+
+use @vesper/prism-h3::{DecoderConfig, DecoderCore, EncoderConfig};
+use @vesper/warp-bbr::{splitmix_below, splitmix_next};
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_A: u8 = 97;
+const ASCII_F: u8 = 102;
+const HEX_LETTER_BASE: u8 = 87;
+const NIBBLE: u8 = 16;
+const DECIMAL: u64 = 10;
+// The defaults of the codec's two sides: table capacity, the largest share of it one entry
+// may take (of 256), unacknowledged sections, blocked streams, and the byte limits of a
+// section and of the sections held while blocked.
+const DEFAULT_CAPACITY: u64 = 4096;
+const DEFAULT_ENTRY_SHARE: u64 = 192;
+const DEFAULT_OUTSTANDING: usize = 256;
+const DEFAULT_BLOCKED: u64 = 16;
+const DEFAULT_SECTION_BYTES: u64 = 65536;
+const DEFAULT_HELD_BYTES: usize = 65536;
+// The words of one decoder record (kind, stream, Required Insert Count, field count), of one
+// field in it (name length, value length, sensitive) and of one field a message check takes
+// (name length, value length, start).
+const HEAD_WORDS: u64 = 4;
+const FIELD_WORDS: u64 = 3;
+const HEAD_STREAM: u64 = 1;
+const HEAD_RIC: u64 = 2;
+const HEAD_COUNT: u64 = 3;
+const FIELD_VALUE: u64 = 1;
+const FIELD_SENSITIVE: u64 = 2;
+const SPAN_START: u64 = 2;
+// Record kinds `decoder.ves` writes: a section that became ready and the section
+// `decode_section` returns.
+const KIND_READY: u64 = 0;
+const KIND_RETURNED: u64 = 3;
+
+pub fn default_capacity() -> u64 { DEFAULT_CAPACITY }
+
+pub fn encoder_config(capacity: u64) -> EncoderConfig {
+    EncoderConfig {
+        max_table_capacity: capacity,
+        max_entry_share: DEFAULT_ENTRY_SHARE,
+        max_outstanding_sections: DEFAULT_OUTSTANDING,
+    }
+}
+
+pub fn decoder_config(capacity: u64, blocked: u64) -> DecoderConfig {
+    DecoderConfig {
+        max_table_capacity: capacity,
+        max_blocked_streams: blocked,
+        max_field_section_size: DEFAULT_SECTION_BYTES,
+        max_blocked_bytes: DEFAULT_HELD_BYTES,
+    }
+}
+
+pub fn default_decoder() -> DecoderConfig {
+    decoder_config(DEFAULT_CAPACITY, DEFAULT_BLOCKED)
+}
+
+pub fn text(s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+pub fn add(inout bytes: ChunkSeq[u8], in s: Str) {
+    bytes.extend(in s.as_bytes());
+}
+
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    a.eq(in b)
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= ASCII_ZERO && c <= ASCII_NINE {
+        c -% ASCII_ZERO
+    } else {
+        c -% HEX_LETTER_BASE
+    }
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= ASCII_ZERO && c <= ASCII_NINE) || (c >= ASCII_A && c <= ASCII_F)
+}
+
+// The bytes of lowercase hex digit pairs; anything else (spaces, newlines) separates.
+pub fn hex_bytes(in digits: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut high: u8 = 0;
+    let mut half = false;
+    for i in 0..digits.len() {
+        let c = digits.try_get(i).unwrap_or(0);
+        if is_hex(c) {
+            if half {
+                r#out.push(high *% NIBBLE +% nibble(c));
+            } else {
+                high = nibble(c);
+            }
+            half = !half;
+        }
+    }
+    r#out
+}
+
+pub fn hex(s: Str) -> ChunkSeq[u8] {
+    hex_bytes(in s.as_bytes())
+}
+
+pub fn add_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        add_decimal(inout bytes, value / DECIMAL);
+    }
+    bytes.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+// A field list as `encoder_core_encode` takes it (names and values in `bytes`; per field the
+// name length, value length and sensitive flag in `meta`) and as the message checks take it
+// (name length, value length and start in `spans`).
+pub struct Fields {
+    bytes: ChunkSeq[u8],
+    meta: ChunkSeq[u64],
+    spans: ChunkSeq[u64],
+}
+
+pub fn fields_new() -> Fields {
+    Fields { bytes: ChunkSeq::new[u8](), meta: ChunkSeq::new[u64](), spans: ChunkSeq::new[u64]() }
+}
+
+pub fn field_bytes(inout f: Fields, in name: Slice[u8], in value: Slice[u8], sensitive: bool) {
+    let start = f.bytes.len();
+    f.bytes.extend(in name);
+    f.bytes.extend(in value);
+    f.meta.push(name.len());
+    f.meta.push(value.len());
+    f.meta.push(if sensitive { 1 } else { 0 });
+    f.spans.push(name.len());
+    f.spans.push(value.len());
+    f.spans.push(start);
+}
+
+pub fn field(inout f: Fields, name: Str, value: Str) {
+    field_bytes(inout f, in name.as_bytes(), in value.as_bytes(), false);
+}
+
+pub fn fields_one(name: Str, value: Str) -> Fields {
+    let mut f = fields_new();
+    field(inout f, name, value);
+    f
+}
+
+pub fn field_count(in f: Fields) -> u64 {
+    f.meta.len() / FIELD_WORDS
+}
+
+// Every section decoder calls have produced, in the order they were read: per section its
+// stream, Required Insert Count, and where its fields begin and end in `meta` and `bytes`.
+pub struct Sections {
+    stream: ChunkSeq[u64],
+    ric: ChunkSeq[u64],
+    first: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+    start: ChunkSeq[u64],
+    meta: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+    refused: u64,
+}
+
+pub fn sections_new() -> Sections {
+    Sections {
+        stream: ChunkSeq::new[u64](),
+        ric: ChunkSeq::new[u64](),
+        first: ChunkSeq::new[u64](),
+        count: ChunkSeq::new[u64](),
+        start: ChunkSeq::new[u64](),
+        meta: ChunkSeq::new[u64](),
+        bytes: ChunkSeq::new[u8](),
+        refused: 0,
+    }
+}
+
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+// Appends the records of the last decoder call. A record that is neither a ready nor a
+// returned section counts in `refused`.
+pub fn read_records(in d: DecoderCore, inout s: Sections) {
+    let records = d.sec.heads.len() / HEAD_WORDS;
+    let mut field: u64 = 0;
+    let mut at: u64 = 0;
+    let heads = d.sec.heads.as_slice();
+    let meta = d.sec.fields.as_slice();
+    for i in 0..records {
+        let kind = word(in heads, i *% HEAD_WORDS);
+        if kind != KIND_READY && kind != KIND_RETURNED {
+            s.refused = s.refused +% 1;
+            continue;
+        }
+        let count = word(in heads, i *% HEAD_WORDS +% HEAD_COUNT);
+        s.stream.push(word(in heads, i *% HEAD_WORDS +% HEAD_STREAM));
+        s.ric.push(word(in heads, i *% HEAD_WORDS +% HEAD_RIC));
+        s.first.push(s.meta.len() / FIELD_WORDS);
+        s.count.push(count);
+        s.start.push(s.bytes.len());
+        for j in 0..count {
+            let m = (field +% j) *% FIELD_WORDS;
+            let n = word(in meta, m);
+            let v = word(in meta, m +% FIELD_VALUE);
+            s.meta.push(n);
+            s.meta.push(v);
+            s.meta.push(word(in meta, m +% FIELD_SENSITIVE));
+            for _k in 0..n +% v {
+                s.bytes.push(d.sec.bytes.try_get(at).unwrap_or(0));
+                at = at +% 1;
+            }
+        }
+        field = field +% count;
+    }
+}
+
+// The position of the first section read for `stream`, or the section count.
+pub fn section_for(in s: Sections, stream: u64) -> u64 {
+    for i in 0..s.stream.len() {
+        if s.stream.try_get(i).unwrap_or(0) == stream {
+            return i;
+        }
+    }
+    s.stream.len()
+}
+
+// Whether section `i` holds exactly the names and values of `f`, in order.
+pub fn section_is(in s: Sections, i: u64, in f: Fields) -> bool {
+    if i >= s.stream.len() {
+        return false;
+    }
+    let count = s.count.try_get(i).unwrap_or(0);
+    if count != field_count(in f) {
+        return false;
+    }
+    let first = s.first.try_get(i).unwrap_or(0);
+    let mut at = s.start.try_get(i).unwrap_or(0);
+    let mut want: u64 = 0;
+    for j in 0..count {
+        let m = (first +% j) *% FIELD_WORDS;
+        let n = s.meta.try_get(m).unwrap_or(0);
+        let v = s.meta.try_get(m +% FIELD_VALUE).unwrap_or(0);
+        if n != f.meta.try_get(j *% FIELD_WORDS).unwrap_or(0)
+            || v != f.meta.try_get(j *% FIELD_WORDS +% FIELD_VALUE).unwrap_or(0)
+        {
+            return false;
+        }
+        for _k in 0..n +% v {
+            if s.bytes.try_get(at).unwrap_or(0) != f.bytes.try_get(want).unwrap_or(0) {
+                return false;
+            }
+            at = at +% 1;
+            want = want +% 1;
+        }
+    }
+    true
+}
+
+// The sensitive flag of field `j` of section `i`.
+pub fn section_sensitive(in s: Sections, i: u64, j: u64) -> bool {
+    let m = (s.first.try_get(i).unwrap_or(0) +% j) *% FIELD_WORDS;
+    s.meta.try_get(m +% FIELD_SENSITIVE).unwrap_or(0) == 1
+}
+
+pub copy struct Rng {
+    state: u64,
+}
+
+pub fn rng(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+pub fn next(inout r: Rng) -> u64 {
+    splitmix_next(inout r.state)
+}
+
+// A value under `n`, which is not zero.
+pub fn below(inout r: Rng, n: u64) -> u64 {
+    splitmix_below(inout r.state, n)
+}
+
+pub fn random_bytes(inout r: Rng, len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _i in 0..len {
+        bytes.push(wrapping_u8(next(inout r)));
+    }
+    bytes
+}
+
+pub fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if word(in a, i) != word(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+const LINE_FEED: u8 = 10;
+const TAB: u8 = 9;
+const COMMENT: u8 = 35;
+
+// The field lists of a QIF file (one "name<TAB>value" line per field, blocks separated by
+// blank lines, `#` comments): every field in `all`, and per block its first field and field
+// count.
+pub struct Blocks {
+    all: Fields,
+    first: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+}
+
+fn close_block(inout b.{all, first, count}: Blocks, inout start: u64) {
+    let end = b.all.meta.len() / FIELD_WORDS;
+    if end > start {
+        b.first.push(start);
+        b.count.push(end -% start);
+        start = end;
+    }
+}
+
+pub fn qif_blocks(in file: Slice[u8]) -> Blocks {
+    let mut b = Blocks {
+        all: fields_new(),
+        first: ChunkSeq::new[u64](),
+        count: ChunkSeq::new[u64](),
+    };
+    let mut start: u64 = 0;
+    let mut line: u64 = 0;
+    let mut tab: u64 = 0;
+    let mut tabbed = false;
+    for i in 0..file.len() +% 1 {
+        let ended = i == file.len();
+        let c = if ended {
+            LINE_FEED
+        } else {
+            file.try_get(i).unwrap_or(0)
+        };
+        if c == TAB && !tabbed {
+            tab = i;
+            tabbed = true;
+        }
+        if c == LINE_FEED {
+            if i == line {
+                close_block(inout b, inout start);
+            } else if file.try_get(line).unwrap_or(0) != COMMENT {
+                let name_end = if tabbed { tab } else { i };
+                let value_at = if tabbed { tab +% 1 } else { i };
+                field_bytes(inout b.all, in file[line..name_end], in file[value_at..i], false);
+            }
+            line = i +% 1;
+            tabbed = false;
+        }
+    }
+    close_block(inout b, inout start);
+    b
+}
+
+// Block `i` as its own field list.
+pub fn block(in b: Blocks, i: u64) -> Fields {
+    let mut f = fields_new();
+    let first = b.first.try_get(i).unwrap_or(0);
+    let bytes = b.all.bytes.as_slice();
+    for j in 0..b.count.try_get(i).unwrap_or(0) {
+        let k = first +% j;
+        let n = b.all.spans.try_get(k *% FIELD_WORDS).unwrap_or(0);
+        let v = b.all.spans.try_get(k *% FIELD_WORDS +% FIELD_VALUE).unwrap_or(0);
+        let start = b.all.spans.try_get(k *% FIELD_WORDS +% SPAN_START).unwrap_or(0);
+        field_bytes(
+            inout f,
+            in bytes[start..start +% n],
+            in bytes[start +% n..start +% n +% v],
+            false,
+        );
+    }
+    f
+}

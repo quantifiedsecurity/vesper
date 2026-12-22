@@ -543,9 +543,8 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 
 const QUARRY_PROBES: &str = "the vesper-quarry probe suite in crates/vesper-quarry";
 const CHORUS_WARP_REPLAY: &str = "tests/executable/chorus-warp in aspect acceptance test-goldens";
-const PRISM_PORTS: &str =
-    "the Prism differential ports in vesper-port-harness/tests/support/ports.rs";
-const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
+const PRISM_HTTP1_REPLAYS: &str =
+    "tests/executable/prism-http1-* in aspect acceptance test-goldens";
 const WARP_HAND_RUN: &str = "the hand-run suites in tools/warp-oracles";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
@@ -655,38 +654,35 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-nexus-wit-replay",
         "tests/executable/nexus-wit-main, nexus-wit-corpus and nexus-wit-fuzz",
     ),
-    ("vesper-prism-bytes", H3_BUILDS),
-    ("vesper-prism-connection", PRISM_PORTS),
-    ("vesper-prism-decoder", PRISM_PORTS),
-    ("vesper-prism-h3", H3_BUILDS),
-    ("vesper-prism-h3-endpoint", H3_BUILDS),
+    ("vesper-prism-bytes", WARP_LIVE_HOST),
+    ("vesper-prism-connection", PRISM_HTTP1_REPLAYS),
+    ("vesper-prism-decoder", PRISM_HTTP1_REPLAYS),
+    ("vesper-prism-h3", WARP_LIVE_HOST),
+    ("vesper-prism-h3-endpoint", WARP_LIVE_HOST),
     (
         "vesper-prism-h3-interop",
-        "crates/vesper-prism-h3/interop/build.rs",
+        "tools/warp-oracles/vesper-prism-h3/interop/build.rs",
     ),
-    ("vesper-prism-h3-linux", H3_BUILDS),
-    ("vesper-prism-h3-warp", H3_BUILDS),
+    ("vesper-prism-h3-linux", WARP_LIVE_HOST),
+    ("vesper-prism-h3-warp", WARP_LIVE_HOST),
     (
         "vesper-prism-hpack",
         "the Beacon gRPC package imports the HPACK codec",
     ),
-    (
-        "vesper-prism-http1",
-        "tests/executable/prism-http1-* in aspect acceptance test-goldens",
-    ),
+    ("vesper-prism-http1", PRISM_HTTP1_REPLAYS),
     (
         "vesper-prism-http2",
         "@vesper/backend-checks-input and @vesper-codegen/core",
     ),
-    ("vesper-prism-response", PRISM_PORTS),
-    ("vesper-prism-response-wire", PRISM_PORTS),
-    ("vesper-prism-router", PRISM_PORTS),
-    ("vesper-prism-target", PRISM_PORTS),
+    ("vesper-prism-response", PRISM_HTTP1_REPLAYS),
+    ("vesper-prism-response-wire", PRISM_HTTP1_REPLAYS),
+    ("vesper-prism-router", PRISM_HTTP1_REPLAYS),
+    ("vesper-prism-target", PRISM_HTTP1_REPLAYS),
     ("vesper-prism-warp-endpoint-alloc", WARP_LIVE_HOST),
     ("vesper-prism-warp-endpoint-check", WARP_LIVE_HOST),
-    ("vesper-prism-warp-live", H3_BUILDS),
+    ("vesper-prism-warp-live", WARP_LIVE_HOST),
     ("vesper-prism-warp-live-check", WARP_LIVE_HOST),
-    ("vesper-prism-warp-peer", H3_BUILDS),
+    ("vesper-prism-warp-peer", WARP_LIVE_HOST),
     ("vesper-quarry-catalog", QUARRY_PROBES),
     ("vesper-quarry-catalog-probe", QUARRY_PROBES),
     ("vesper-quarry-device", QUARRY_PROBES),
@@ -730,7 +726,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "standalone Unicode table generator in packages/vesper-unicode-tables",
     ),
     ("vesper-vasm", "tests/executable/asm-1"),
-    ("vesper-vault", H3_BUILDS),
+    ("vesper-vault", WARP_LIVE_HOST),
     (
         "vesper-wasi-host",
         "deterministic WASI 0.2 host in packages/vesper-wasi-host",
@@ -739,13 +735,13 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-wasmtime",
         "standalone Wasmtime C API bindings in packages/vesper-wasmtime",
     ),
-    ("vesper-warp", H3_BUILDS),
-    ("vesper-warp-bbr", H3_BUILDS),
+    ("vesper-warp", WARP_LIVE_HOST),
+    ("vesper-warp-bbr", WARP_LIVE_HOST),
     ("vesper-warp-cache", WARP_HAND_RUN),
-    ("vesper-warp-crypto", H3_BUILDS),
+    ("vesper-warp-crypto", WARP_LIVE_HOST),
     ("vesper-warp-retry", WARP_HAND_RUN),
     ("vesper-warp-streams", "tests/goldens/warp-streams"),
-    ("vesper-warp-tls", H3_BUILDS),
+    ("vesper-warp-tls", WARP_LIVE_HOST),
     ("vesper-warp-udp", WARP_LIVE_HOST),
     ("vesper-warp-umem", WARP_LIVE_HOST),
     ("vesper-warp-umem-xdp", XDP_HOST),

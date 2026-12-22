@@ -39,11 +39,11 @@ const SETTLE_STEPS: u64 = 50;
 const CREDIT_WINDOW: usize = endpoint::wire::WINDOW as usize;
 const ALPN: &[u8] = b"h3";
 const TEST_CA: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/test-ca.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
 const SERVER_CERT: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
 const SERVER_KEY: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.key.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 /// 2030-01-01, inside the fixtures' validity.
 const NOW_SECS: u64 = 1_893_456_000;
 
@@ -541,7 +541,7 @@ fn http3_connection_errors_reach_the_peer_as_close_codes() {
     );
 }
 
-#[path = "../../../../crates/vesper-prism-h3/tests/support/endpoint.rs"]
+#[path = "../../vesper-prism-h3/tests/support/endpoint.rs"]
 mod endpoint;
 
 #[test]
