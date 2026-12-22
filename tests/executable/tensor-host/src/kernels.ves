@@ -10,14 +10,17 @@ use @vesper/tensor::matrix::{
     DotAcc,
     Kernel,
     Matrix,
+    ROW_BLOCK,
     WeightFormat,
     decode_buffer,
     dot_chunk,
     dot_finish,
     dot_zero,
     matrix_f32,
+    matrix_from_file,
 };
 use @vesper/tensor::num::{encode_bf16, u64_zero};
+use @vesper/tensor::ops::{silu, swiglu_matvec};
 
 const TAG_KERNEL: u8 = 75;
 const TAG_MATRIX: u8 = 77;
@@ -372,6 +375,157 @@ fn formats(in text: Slice[u8], inout at: u64) -> u64
     failed
 }
 
+// FP32 matrices are summed from their bytes, several rows at a time. Shapes on both sides of
+// those groups, with odd and ragged row lengths, give the bits of `dot` over the row's values,
+// which goes through the decode buffer's kernel.
+const SHAPE_ROWS: u64 = 4;
+const SHAPE_COLS: u64 = 6;
+
+fn shape_rows(index: u64) -> u64 {
+    if index == 0 {
+        return 1;
+    }
+    if index == 1 {
+        return 4;
+    }
+    if index == 2 {
+        return 6;
+    }
+    11
+}
+
+fn shape_cols(index: u64) -> u64 {
+    if index == 0 {
+        return 1;
+    }
+    if index == 1 {
+        return 2;
+    }
+    if index == 2 {
+        return 7;
+    }
+    if index == 3 {
+        return 8;
+    }
+    if index == 4 {
+        return 19;
+    }
+    33
+}
+
+fn matches(value: f32, kernel: Kernel, in dense: Slice[f32], in x: Slice[f32], r: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let cols = x.len();
+    to_bits_f32(value) == to_bits_f32(dot(kernel, in dense[r * cols..(r + 1) * cols], in x))
+}
+
+// Every FP32 product of `m`, whose values are `dense`, over `BATCH` vectors.
+fn fp32_products(
+    in m: Matrix,
+    in file: Slice[u8],
+    in dense: Slice[f32],
+    in xs: Slice[f32],
+    kernel: Kernel,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let rows = m.rows();
+    let cols = m.cols();
+    let mut batched = zeros(BATCH * rows);
+    let mut accs = accumulators(BATCH);
+    let mut buf = decode_buffer();
+    m.matmul(
+        in file,
+        kernel,
+        in xs,
+        inout batched[0..BATCH * rows],
+        inout accs[0..BATCH],
+        inout buf,
+    );
+    let mut ok = true;
+    for t in u64_zero()..BATCH {
+        let x = xs[t * cols..(t + 1) * cols];
+        let mut single = zeros(rows);
+        m.matvec(in file, kernel, in x, inout single[0..rows]);
+        let mut gated = zeros(rows);
+        swiglu_matvec(in m, in file, in m, in file, kernel, in x, inout gated[0..rows], inout buf);
+        for r in u64_zero()..rows {
+            let row = m.dot_row(in file, kernel, r, in x, inout buf);
+            if !matches(single[r], kernel, in dense, in x, r)
+                || !matches(batched[t * rows + r], kernel, in dense, in x, r)
+                || !matches(row, kernel, in dense, in x, r)
+                || to_bits_f32(gated[r]) != to_bits_f32(silu(row) * row)
+            {
+                ok = false;
+            }
+        }
+        if rows >= ROW_BLOCK {
+            for first in u64_zero()..rows - ROW_BLOCK + 1 {
+                let block = m.dot_block(in file, kernel, first, in x, inout buf);
+                if !matches(block.r0, kernel, in dense, in x, first)
+                    || !matches(block.r1, kernel, in dense, in x, first + 1)
+                    || !matches(block.r2, kernel, in dense, in x, first + 2)
+                    || !matches(block.r3, kernel, in dense, in x, first + 3)
+                {
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+// Both kernels, on a matrix that owns its payload and on one that borrows it from a file.
+fn fp32_shapes() -> u64
+    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 23 };
+    let none = ChunkSeq::new[u8]();
+    for i in u64_zero()..SHAPE_ROWS {
+        for j in u64_zero()..SHAPE_COLS {
+            let rows = shape_rows(i);
+            let cols = shape_cols(j);
+            let data = rng.vector(rows * cols, 1.0);
+            let xs = rng.vector(BATCH * cols, 2.0);
+            let file = f32_bytes(in data.as_slice());
+            let owned = matrix_f32(rows, cols, in data.as_slice());
+            let mapped = matrix_from_file(
+                WeightFormat::WeightF32,
+                rows,
+                cols,
+                in file.as_slice(),
+                0,
+                file.len(),
+                1.0,
+            );
+            let d = data.as_slice();
+            let x = xs.as_slice();
+            failed = failed
+                + check(
+                    fp32_products(in owned, in none.as_slice(), in d, in x, Kernel::ScalarKernel)
+                        && fp32_products(
+                            in owned,
+                            in none.as_slice(),
+                            in d,
+                            in x,
+                            Kernel::LaneKernel,
+                        ),
+                    "matrix: FP32 shapes",
+                )
+                + check(
+                    fp32_products(in mapped, in file.as_slice(), in d, in x, Kernel::ScalarKernel)
+                        && fp32_products(
+                            in mapped,
+                            in file.as_slice(),
+                            in d,
+                            in x,
+                            Kernel::LaneKernel,
+                        ),
+                    "matrix: mapped FP32 shapes",
+                );
+        }
+    }
+    failed
+}
+
 fn append_step(
     inout pool: KvPool,
     in sequence: Sequence,
@@ -628,6 +782,7 @@ fn run_kernels(in text: Slice[u8]) -> u64
         failed = failed + one_length(inout rng, len, in text, inout at);
     }
     failed = failed + formats(in text, inout at);
+    failed = failed + fp32_shapes();
     failed = failed + attention(in text, inout at);
     failed
 }

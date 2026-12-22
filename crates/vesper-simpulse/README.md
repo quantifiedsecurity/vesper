@@ -1,6 +1,6 @@
 # SimPulse deterministic kernel
 
-The kernel is the Vesper package in `vesper/`; the Rust in `src/` is the public API and the token and payload ownership around it, forwarding to the Vesper build through `src/ported.rs`.
+The kernel is the Vesper package in [`packages/vesper-simpulse`](../../packages/vesper-simpulse/src/lib.ves); the Rust in `src/` is the public API and the token and payload ownership around it, forwarding to the Vesper build through `src/ported.rs`.
 
 This crate supplies the execution-model-independent part of [manuscript §14.6](../../docs/manuscript/README.md): seeded task selection, a virtual clock, completion ownership, cancellation requests, and versioned event replay. It executes no Vesper instructions or host system calls.
 

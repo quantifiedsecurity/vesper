@@ -1,0 +1,1014 @@
+// The descriptor of one `.vsys` library (manuscript section 16). `@vesper/vsys` parses and
+// validates the source and writes the canonical bytes its identity digests; the descriptor is
+// read back from those bytes. Every name is a `Span` of the canonical bytes.
+
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/vsys::{error_message, parse_and_encode_with};
+use @vesper/vsys::lexer::{VsysError, VsysLimits, default_limits};
+use self::layout::{
+    Declarations,
+    LayoutError,
+    WireLayout,
+    WireType,
+    compile,
+    declarations_new,
+    declare,
+    field,
+    struct_field,
+};
+use self::text::{copy_bytes, put_text, same_bytes};
+use self::types::{
+    Access,
+    Endian,
+    Float,
+    HandleAccess,
+    Integer,
+    Linearity,
+    LinkMode,
+    PointerAccess,
+    Scalar,
+    Target,
+    convention_text,
+    target_convention,
+    target_triple,
+};
+
+// The schema every canonical descriptor opens with.
+pub const SCHEMA: Str = "vesper.vsys/1";
+pub const DIGEST_BYTES: u64 = 32;
+
+const DIGEST_PREFIX: Str = "blake3:";
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_RADIX: u8 = 16;
+// Bytes of the little-endian length that prefixes each canonical field, and of the fields that
+// hold a `u16` and a `u64`.
+const LENGTH_BYTES: u64 = 4;
+const U16_BYTES: u64 = 2;
+const U64_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_MINUS: u8 = 45;
+const DECIMAL_BASE: u64 = 10;
+// The kinds `@vesper/vsys` numbers its refusals with.
+const VSYS_SYNTAX: u8 = 1;
+const VSYS_LIMIT: u8 = 2;
+const VSYS_TYPE: u8 = 3;
+const VSYS_DUPLICATE: u8 = 4;
+const VSYS_UNSUPPORTED: u8 = 5;
+const VSYS_TARGET: u8 = 6;
+const VSYS_LINK: u8 = 7;
+
+pub copy enum ErrorKind {
+    Syntax,
+    Limit,
+    Duplicate,
+    Unsupported,
+    Target,
+    Link,
+    Type,
+}
+
+// A library the parser refused: the kind, the source range it blames and the diagnostic.
+pub struct Refusal {
+    pub kind: ErrorKind,
+    pub start: u64,
+    pub end: u64,
+    pub message: ChunkSeq[u8],
+}
+
+// Bytes `start..end` of `Library.canonical`.
+pub copy struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub copy enum ValueType {
+    ValueUnit,
+    ValueScalar(Scalar),
+    ValueFloat(Float),
+    ValueBool,
+    ValueEnum(Span),
+    ValueAddress {
+        pointee: Scalar,
+        nullable: bool,
+    },
+    // An opaque handle of a `linear`/`affine extern type`, as a result.
+    ValueHandle {
+        name: Span,
+        nullable: bool,
+    },
+    // A handle result the library promises is never `NULL`.
+    ValueNonNullHandle(Span),
+    ValueCStr,
+    ValueCWStr,
+    // A refined scalar result, `ForeignVal[{ v: u64 | v != 0 }]`: the interval `low..=high` of
+    // the scalar's values, each widened to 64 bits (sign-extended when signed).
+    ValueRange {
+        scalar: Scalar,
+        low: u64,
+        high: u64,
+    },
+}
+
+// What a single-element pointer points to, or the element type of a `CSlice`.
+pub copy enum Pointee {
+    PointeeScalar(Scalar),
+    PointeeStruct(Span),
+}
+
+pub copy enum ParameterType {
+    ByValue(ValueType),
+    BySlice {
+        element: Pointee,
+        access: Access,
+        nullable: bool,
+    },
+    ByPointer {
+        pointee: Pointee,
+        access: PointerAccess,
+        nullable: bool,
+    },
+    ByHandle {
+        name: Span,
+        access: HandleAccess,
+    },
+    ByCStr,
+    ByCWStr,
+    ByCStrList,
+    ByCallback {
+        callback: Span,
+        retain: bool,
+    },
+    ByPinned {
+        element: Scalar,
+        access: Access,
+    },
+}
+
+pub copy struct Parameter {
+    pub name: Span,
+    pub ty: ParameterType,
+}
+
+pub copy struct Function {
+    pub symbol: Span,
+    pub first_parameter: u64,
+    pub parameter_count: u64,
+    pub result: ValueType,
+    // The parameter that gives a mapping result's length in elements.
+    pub mapping_length: Option[u64],
+    pub errno: bool,
+    // The index of the first variadic parameter.
+    pub variadic: Option[u64],
+    // `#[link_name]`, empty when the C symbol is the declared name.
+    pub link_name: Span,
+    // The call of a `callback` type: the callee is the pointer in the first parameter.
+    pub indirect: bool,
+}
+
+pub copy struct Enumeration {
+    pub name: Span,
+    pub scalar: Scalar,
+    pub first_variant: u64,
+    pub variant_count: u64,
+}
+
+pub copy struct Variant {
+    pub name: Span,
+    pub value: u64,
+}
+
+pub copy struct ExternType {
+    pub name: Span,
+    pub linearity: Linearity,
+    // The `drop` import of an affine type, empty when it declares none.
+    pub drop_import: Span,
+    // The element type of a `linear extern mapping M[T]`.
+    pub mapping: Option[Scalar],
+}
+
+pub copy struct Constant {
+    pub name: Span,
+    pub scalar: Scalar,
+    pub negative: bool,
+    pub magnitude: u64,
+}
+
+pub copy struct WireStruct {
+    pub name: Span,
+    pub size: u64,
+    pub alignment: u64,
+}
+
+pub copy struct LinkSpec {
+    pub mode: LinkMode,
+    pub name: Span,
+    // The declared BLAKE3 digest of the library's content.
+    pub artifact: Span,
+    pub header: Option[Span],
+    pub pkg_config: Option[Span],
+}
+
+pub struct Library {
+    pub canonical: ChunkSeq[u8],
+    // The BLAKE3 digest of `canonical`.
+    pub identity: ChunkSeq[u8],
+    pub name: Span,
+    pub target: Target,
+    pub link: LinkSpec,
+    pub enums: ChunkSeq[Enumeration],
+    pub variants: ChunkSeq[Variant],
+    // Sorted by symbol.
+    pub functions: ChunkSeq[Function],
+    pub parameters: ChunkSeq[Parameter],
+    // Sorted by name, as are `externs` and `constants`.
+    pub wire_structs: ChunkSeq[WireStruct],
+    // The `wire struct` declarations as written, field order significant.
+    pub declarations: Declarations,
+    pub externs: ChunkSeq[ExternType],
+    pub constants: ChunkSeq[Constant],
+}
+
+struct Reader {
+    at: u64,
+    failed: bool,
+}
+
+fn little_endian(in bytes: Slice[u8], span: Span) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..span.end -% span.start {
+        let byte = widen_u64(bytes.try_get(span.start +% i).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+    }
+    value
+}
+
+// The next canonical field.
+fn take(in bytes: Slice[u8], inout r: Reader) -> Span {
+    if r.failed || r.at +% LENGTH_BYTES > bytes.len() {
+        r.failed = true;
+        return Span { start: 0, end: 0 };
+    }
+    let length = little_endian(in bytes, Span { start: r.at, end: r.at +% LENGTH_BYTES });
+    let start = r.at +% LENGTH_BYTES;
+    if length > bytes.len() -% start {
+        r.failed = true;
+        return Span { start: 0, end: 0 };
+    }
+    r.at = start +% length;
+    Span { start, end: r.at }
+}
+
+fn is_text(in bytes: Slice[u8], span: Span, in text: Str) -> bool {
+    same_bytes(in bytes[span.start..span.end], in text.as_bytes())
+}
+
+fn take_is(in bytes: Slice[u8], inout r: Reader, in text: Str) -> bool {
+    let span = take(in bytes, inout r);
+    is_text(in bytes, span, in text)
+}
+
+// Consume the next field when it is `tag`.
+fn eat(in bytes: Slice[u8], inout r: Reader, in tag: Str) -> bool {
+    let before = r.at;
+    let failed = r.failed;
+    let span = take(in bytes, inout r);
+    if !r.failed && is_text(in bytes, span, in tag) {
+        return true;
+    }
+    r.at = before;
+    r.failed = failed;
+    false
+}
+
+fn take_word(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    let span = take(in bytes, inout r);
+    if span.end -% span.start != U64_BYTES {
+        r.failed = true;
+        return 0;
+    }
+    little_endian(in bytes, span)
+}
+
+// A count of items that each take at least one field.
+fn take_count(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    let count = take_word(in bytes, inout r);
+    if count > bytes.len() {
+        r.failed = true;
+        return 0;
+    }
+    count
+}
+
+fn take_scalar(in bytes: Slice[u8], inout r: Reader) -> Scalar {
+    let span = take(in bytes, inout r);
+    if is_text(in bytes, span, in "u8") {
+        Scalar::U8
+    } else if is_text(in bytes, span, in "i8") {
+        Scalar::I8
+    } else if is_text(in bytes, span, in "u16") {
+        Scalar::U16
+    } else if is_text(in bytes, span, in "i16") {
+        Scalar::I16
+    } else if is_text(in bytes, span, in "u32") {
+        Scalar::U32
+    } else if is_text(in bytes, span, in "i32") {
+        Scalar::I32
+    } else if is_text(in bytes, span, in "u64") {
+        Scalar::U64
+    } else if is_text(in bytes, span, in "i64") {
+        Scalar::I64
+    } else {
+        if !is_text(in bytes, span, in "usize") {
+            r.failed = true;
+        }
+        Scalar::Usize
+    }
+}
+
+fn take_access(in bytes: Slice[u8], inout r: Reader) -> Access {
+    if take_is(in bytes, inout r, in "inout") {
+        Access::SliceInout
+    } else {
+        Access::SliceIn
+    }
+}
+
+fn take_nullable(in bytes: Slice[u8], inout r: Reader) -> bool {
+    take_is(in bytes, inout r, in "option")
+}
+
+fn take_pointee(in bytes: Slice[u8], inout r: Reader) -> Pointee {
+    if take_is(in bytes, inout r, in "scalar") {
+        let scalar = take_scalar(in bytes, inout r);
+        Pointee::PointeeScalar(scalar)
+    } else {
+        let name = take(in bytes, inout r);
+        Pointee::PointeeStruct(name)
+    }
+}
+
+fn take_value(in bytes: Slice[u8], inout r: Reader) -> ValueType {
+    let tag = take(in bytes, inout r);
+    if is_text(in bytes, tag, in "unit") {
+        ValueType::ValueUnit
+    } else if is_text(in bytes, tag, in "scalar") {
+        let scalar = take_scalar(in bytes, inout r);
+        ValueType::ValueScalar(scalar)
+    } else if is_text(in bytes, tag, in "float") {
+        let narrow = take_is(in bytes, inout r, in "f32");
+        ValueType::ValueFloat(if narrow { Float::F32 } else { Float::F64 })
+    } else if is_text(in bytes, tag, in "bool-u8") {
+        ValueType::ValueBool
+    } else if is_text(in bytes, tag, in "enum") {
+        let name = take(in bytes, inout r);
+        ValueType::ValueEnum(name)
+    } else if is_text(in bytes, tag, in "address") {
+        let pointee = take_scalar(in bytes, inout r);
+        ValueType::ValueAddress { pointee, nullable: false }
+    } else if is_text(in bytes, tag, in "nullable-address") {
+        let pointee = take_scalar(in bytes, inout r);
+        ValueType::ValueAddress { pointee, nullable: true }
+    } else if is_text(in bytes, tag, in "handle") {
+        let name = take(in bytes, inout r);
+        ValueType::ValueHandle { name, nullable: false }
+    } else if is_text(in bytes, tag, in "nullable-handle") {
+        let name = take(in bytes, inout r);
+        ValueType::ValueHandle { name, nullable: true }
+    } else if is_text(in bytes, tag, in "nonnull-handle") {
+        let name = take(in bytes, inout r);
+        ValueType::ValueNonNullHandle(name)
+    } else if is_text(in bytes, tag, in "nullable-cstr-copy") {
+        ValueType::ValueCStr
+    } else if is_text(in bytes, tag, in "range") {
+        let scalar = take_scalar(in bytes, inout r);
+        let low = take_word(in bytes, inout r);
+        let high = take_word(in bytes, inout r);
+        ValueType::ValueRange { scalar, low, high }
+    } else {
+        if !is_text(in bytes, tag, in "nullable-cwstr-copy") {
+            r.failed = true;
+        }
+        ValueType::ValueCWStr
+    }
+}
+
+fn take_parameter_type(in bytes: Slice[u8], inout r: Reader) -> ParameterType {
+    let tag = take(in bytes, inout r);
+    if is_text(in bytes, tag, in "value") {
+        let value = take_value(in bytes, inout r);
+        ParameterType::ByValue(value)
+    } else if is_text(in bytes, tag, in "nocapture-slice") {
+        let access = take_access(in bytes, inout r);
+        let scalar = take_scalar(in bytes, inout r);
+        ParameterType::BySlice { element: Pointee::PointeeScalar(scalar), access, nullable: false }
+    } else if is_text(in bytes, tag, in "nocapture-slice/2") {
+        let access = take_access(in bytes, inout r);
+        let nullable = take_nullable(in bytes, inout r);
+        let element = take_pointee(in bytes, inout r);
+        ParameterType::BySlice { element, access, nullable }
+    } else if is_text(in bytes, tag, in "nocapture-pointer") {
+        let word = take(in bytes, inout r);
+        let access = if is_text(in bytes, word, in "in") {
+            PointerAccess::PointerIn
+        } else if is_text(in bytes, word, in "out") {
+            PointerAccess::PointerOut
+        } else {
+            PointerAccess::PointerInout
+        };
+        let nullable = take_nullable(in bytes, inout r);
+        let pointee = take_pointee(in bytes, inout r);
+        ParameterType::ByPointer { pointee, access, nullable }
+    } else if is_text(in bytes, tag, in "extern-handle") {
+        let word = take(in bytes, inout r);
+        let access = if is_text(in bytes, word, in "in") {
+            HandleAccess::HandleIn
+        } else if is_text(in bytes, word, in "inout") {
+            HandleAccess::HandleInout
+        } else {
+            HandleAccess::HandleSink
+        };
+        let name = take(in bytes, inout r);
+        ParameterType::ByHandle { name, access }
+    } else if is_text(in bytes, tag, in "nocapture-cstr") {
+        ParameterType::ByCStr
+    } else if is_text(in bytes, tag, in "nocapture-cwstr") {
+        ParameterType::ByCWStr
+    } else if is_text(in bytes, tag, in "nocapture-cstr-list") {
+        ParameterType::ByCStrList
+    } else if is_text(in bytes, tag, in "callback-function") {
+        let retain = take_is(in bytes, inout r, in "retain");
+        let callback = take(in bytes, inout r);
+        ParameterType::ByCallback { callback, retain }
+    } else {
+        if !is_text(in bytes, tag, in "pinned-buffer") {
+            r.failed = true;
+        }
+        let access = take_access(in bytes, inout r);
+        let element = take_scalar(in bytes, inout r);
+        ParameterType::ByPinned { element, access }
+    }
+}
+
+fn take_function(
+    in bytes: Slice[u8],
+    inout r: Reader,
+    indirect: bool,
+    inout parameters: ChunkSeq[Parameter],
+) -> Function {
+    let symbol = take(in bytes, inout r);
+    let count = take_count(in bytes, inout r);
+    let first_parameter = parameters.len();
+    for _ in 0..count {
+        let name = take(in bytes, inout r);
+        let ty = take_parameter_type(in bytes, inout r);
+        parameters.push(Parameter { name, ty });
+    }
+    let result = take_value(in bytes, inout r);
+    let mapping_length = if eat(in bytes, inout r, in "mapping/length-from") {
+        let index = take_word(in bytes, inout r);
+        Option::Some[u64](index)
+    } else {
+        Option::None
+    };
+    let errno = eat(in bytes, inout r, in "errno/after-call");
+    let variadic = if eat(in bytes, inout r, in "variadic/from") {
+        let index = take_word(in bytes, inout r);
+        Option::Some[u64](index)
+    } else {
+        Option::None
+    };
+    let link_name = if eat(in bytes, inout r, in "link-name") {
+        take(in bytes, inout r)
+    } else {
+        Span { start: 0, end: 0 }
+    };
+    Function {
+        symbol,
+        first_parameter,
+        parameter_count: count,
+        result,
+        mapping_length,
+        errno,
+        variadic,
+        link_name,
+        indirect,
+    }
+}
+
+// One wire struct field, appended to the record declared last.
+fn take_wire_field(in bytes: Slice[u8], inout r: Reader, inout declarations: Declarations) {
+    let name = take(in bytes, inout r);
+    let tag = take(in bytes, inout r);
+    let field_name = bytes[name.start..name.end];
+    if is_text(in bytes, tag, in "integer") {
+        let signed = take_is(in bytes, inout r, in "i");
+        let width = take(in bytes, inout r);
+        if width.end -% width.start != U16_BYTES {
+            r.failed = true;
+        }
+        let word = take(in bytes, inout r);
+        let endian = if is_text(in bytes, word, in "le") {
+            Endian::Little
+        } else if is_text(in bytes, word, in "be") {
+            Endian::Big
+        } else {
+            Endian::Native
+        };
+        let bits = wrapping_u16(little_endian(in bytes, width));
+        field(
+            inout declarations,
+            in field_name,
+            WireType::WireInteger(Integer { bits, signed, endian }),
+        );
+    } else if is_text(in bytes, tag, in "bytes") {
+        let count = take_word(in bytes, inout r);
+        field(inout declarations, in field_name, WireType::ByteArray(count));
+    } else if is_text(in bytes, tag, in "zero-pad") {
+        let count = take_word(in bytes, inout r);
+        field(inout declarations, in field_name, WireType::ZeroPad(count));
+    } else {
+        if !is_text(in bytes, tag, in "struct") {
+            r.failed = true;
+        }
+        let target = take(in bytes, inout r);
+        struct_field(inout declarations, in field_name, in bytes[target.start..target.end]);
+    }
+}
+
+// The value and sign of a canonical decimal constant.
+fn decimal(in bytes: Slice[u8], span: Span, inout r.{failed}: Reader) -> (bool, u64) {
+    let negative = span.start < span.end && bytes.try_get(span.start).unwrap_or(0) == ASCII_MINUS;
+    let from = if negative {
+        span.start +% 1
+    } else {
+        span.start
+    };
+    if from >= span.end {
+        r.failed = true;
+    }
+    let mut value: u64 = 0;
+    for i in from..span.end {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            r.failed = true;
+        }
+        value = value *% DECIMAL_BASE +% widen_u64(byte -% ASCII_ZERO);
+    }
+    (negative, value)
+}
+
+// Byte order, shorter first on a shared prefix.
+fn before(in bytes: Slice[u8], a: Span, b: Span) -> bool {
+    let left = a.end -% a.start;
+    let right = b.end -% b.start;
+    let shared = if left < right { left } else { right };
+    for i in 0..shared {
+        let x = bytes.try_get(a.start +% i).unwrap_or(0);
+        let y = bytes.try_get(b.start +% i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    left < right
+}
+
+fn sort_functions(in bytes: Slice[u8], inout functions: ChunkSeq[Function]) {
+    for i in 1..functions.len() {
+        let mut k = i;
+        while k > 0 {
+            match (functions.try_get(k -% 1), functions.try_get(k)) {
+                (Option::Some(left), Option::Some(right)) => {
+                    if !before(in bytes, right.symbol, left.symbol) {
+                        break;
+                    }
+                    let _ = functions.try_set(k -% 1, right);
+                    let _ = functions.try_set(k, left);
+                },
+                _ => break,
+            }
+            k = k -% 1;
+        }
+    }
+}
+
+fn sort_externs(in bytes: Slice[u8], inout externs: ChunkSeq[ExternType]) {
+    for i in 1..externs.len() {
+        let mut k = i;
+        while k > 0 {
+            match (externs.try_get(k -% 1), externs.try_get(k)) {
+                (Option::Some(left), Option::Some(right)) => {
+                    if !before(in bytes, right.name, left.name) {
+                        break;
+                    }
+                    let _ = externs.try_set(k -% 1, right);
+                    let _ = externs.try_set(k, left);
+                },
+                _ => break,
+            }
+            k = k -% 1;
+        }
+    }
+}
+
+fn digest_of(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut digest: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](DIGEST_BYTES);
+    digest_bytes(blake3(in data), inout digest);
+    digest
+}
+
+fn take_target(in bytes: Slice[u8], inout r: Reader) -> Target {
+    let span = take(in bytes, inout r);
+    let target = if is_text(in bytes, span, in target_triple(Target::LinuxX86_64)) {
+        Target::LinuxX86_64
+    } else if is_text(in bytes, span, in target_triple(Target::LinuxAarch64)) {
+        Target::LinuxAarch64
+    } else if is_text(in bytes, span, in target_triple(Target::DarwinAarch64)) {
+        Target::DarwinAarch64
+    } else if is_text(in bytes, span, in target_triple(Target::WindowsX86_64)) {
+        Target::WindowsX86_64
+    } else {
+        if !is_text(in bytes, span, in target_triple(Target::LinuxRiscv64)) {
+            r.failed = true;
+        }
+        Target::LinuxRiscv64
+    };
+    target
+}
+
+fn optional(in bytes: Slice[u8], inout r: Reader) -> Option[Span] {
+    if take_is(in bytes, inout r, in "some") {
+        let text = take(in bytes, inout r);
+        Option::Some[Span](text)
+    } else {
+        Option::None
+    }
+}
+
+fn malformed() -> Refusal {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout message, in "malformed canonical descriptor");
+    Refusal { kind: ErrorKind::Syntax, start: 0, end: 0, message }
+}
+
+// The descriptor the canonical bytes `@vesper/vsys` writes spell.
+pub fn decode(in bytes: Slice[u8]) -> Result[Library, Refusal] {
+    let mut r = Reader { at: 0, failed: false };
+    if !take_is(in bytes, inout r, in SCHEMA) {
+        return Result::Err[Library, Refusal](malformed());
+    }
+    let name = take(in bytes, inout r);
+    let target = take_target(in bytes, inout r);
+    if !take_is(in bytes, inout r, in convention_text(target_convention(target))) {
+        r.failed = true;
+    }
+    if !take_is(in bytes, inout r, in "pointer64-little-endian") {
+        r.failed = true;
+    }
+    let mode = if take_is(in bytes, inout r, in "static") {
+        LinkMode::Static
+    } else {
+        LinkMode::Dynamic
+    };
+    let link_name = take(in bytes, inout r);
+    let artifact = take(in bytes, inout r);
+    if artifact.end -% artifact.start != DIGEST_BYTES {
+        r.failed = true;
+    }
+    let header = optional(in bytes, inout r);
+    let pkg_config = optional(in bytes, inout r);
+    let mut enums: ChunkSeq[Enumeration] = ChunkSeq::new[Enumeration]();
+    let mut variants: ChunkSeq[Variant] = ChunkSeq::new[Variant]();
+    let enum_count = take_count(in bytes, inout r);
+    for _ in 0..enum_count {
+        let enum_name = take(in bytes, inout r);
+        let scalar = take_scalar(in bytes, inout r);
+        let count = take_count(in bytes, inout r);
+        enums.push(
+            Enumeration {
+                name: enum_name,
+                scalar,
+                first_variant: variants.len(),
+                variant_count: count,
+            },
+        );
+        for _ in 0..count {
+            let variant = take(in bytes, inout r);
+            let value = take_word(in bytes, inout r);
+            variants.push(Variant { name: variant, value });
+        }
+    }
+    let mut functions: ChunkSeq[Function] = ChunkSeq::new[Function]();
+    let mut parameters: ChunkSeq[Parameter] = ChunkSeq::new[Parameter]();
+    let direct = take_count(in bytes, inout r);
+    for _ in 0..direct {
+        let f = take_function(in bytes, inout r, false, inout parameters);
+        functions.push(f);
+    }
+    if eat(in bytes, inout r, in "callbacks") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let f = take_function(in bytes, inout r, true, inout parameters);
+            functions.push(f);
+        }
+    }
+    let mut wire_structs: ChunkSeq[WireStruct] = ChunkSeq::new[WireStruct]();
+    let mut declarations = declarations_new();
+    if eat(in bytes, inout r, in "wire-structs") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let struct_name = take(in bytes, inout r);
+            let size = take_word(in bytes, inout r);
+            let alignment = take_word(in bytes, inout r);
+            wire_structs.push(WireStruct { name: struct_name, size, alignment });
+            declare(inout declarations, in bytes[struct_name.start..struct_name.end]);
+            let fields = take_count(in bytes, inout r);
+            for _ in 0..fields {
+                take_wire_field(in bytes, inout r, inout declarations);
+            }
+        }
+    }
+    // A plain extern type comes as written. A callback type is spelled by its call, so its
+    // extern type is made from the callback's name.
+    let mut externs: ChunkSeq[ExternType] = ChunkSeq::new[ExternType]();
+    let none = Span { start: 0, end: 0 };
+    if eat(in bytes, inout r, in "extern-types") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let extern_name = take(in bytes, inout r);
+            let linearity = if take_is(in bytes, inout r, in "affine") {
+                Linearity::Affine
+            } else {
+                Linearity::Linear
+            };
+            externs.push(
+                ExternType {
+                    name: extern_name,
+                    linearity,
+                    drop_import: none,
+                    mapping: Option::None,
+                },
+            );
+        }
+    }
+    if eat(in bytes, inout r, in "drop-imports") {
+        for i in 0..externs.len() {
+            let symbol = take(in bytes, inout r);
+            match externs.try_get(i) {
+                Option::Some(row) => {
+                    let mut dropped = row;
+                    dropped.drop_import = symbol;
+                    let _ = externs.try_set(i, dropped);
+                },
+                Option::None => (),
+            }
+        }
+    }
+    for i in 0..functions.len() {
+        match functions.try_get(i) {
+            Option::Some(f) => {
+                if f.indirect {
+                    externs.push(
+                        ExternType {
+                            name: f.symbol,
+                            linearity: Linearity::Callback,
+                            drop_import: none,
+                            mapping: Option::None,
+                        },
+                    );
+                }
+            },
+            Option::None => (),
+        }
+    }
+    sort_externs(in bytes, inout externs);
+    if eat(in bytes, inout r, in "mappings") {
+        for i in 0..externs.len() {
+            let mapping: Option[Scalar] = if eat(in bytes, inout r, in "") {
+                Option::None
+            } else {
+                let element = take_scalar(in bytes, inout r);
+                Option::Some[Scalar](element)
+            };
+            match externs.try_get(i) {
+                Option::Some(row) => {
+                    let mut mapped = row;
+                    mapped.mapping = mapping;
+                    let _ = externs.try_set(i, mapped);
+                },
+                Option::None => (),
+            }
+        }
+    }
+    let mut constants: ChunkSeq[Constant] = ChunkSeq::new[Constant]();
+    if eat(in bytes, inout r, in "consts") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let const_name = take(in bytes, inout r);
+            let scalar = take_scalar(in bytes, inout r);
+            let text = take(in bytes, inout r);
+            let (negative, magnitude) = decimal(in bytes, text, inout r);
+            constants.push(Constant { name: const_name, scalar, negative, magnitude });
+        }
+    }
+    if r.failed || r.at != bytes.len() {
+        return Result::Err[Library, Refusal](malformed());
+    }
+    sort_functions(in bytes, inout functions);
+    Result::Ok[Library, Refusal](
+        Library {
+            canonical: copy_bytes(in bytes),
+            identity: digest_of(in bytes),
+            name,
+            target,
+            link: LinkSpec { mode, name: link_name, artifact, header, pkg_config },
+            enums,
+            variants,
+            functions,
+            parameters,
+            wire_structs,
+            declarations,
+            externs,
+            constants,
+        },
+    )
+}
+
+fn error_kind(kind: u8) -> ErrorKind {
+    if kind == VSYS_LIMIT {
+        ErrorKind::Limit
+    } else if kind == VSYS_TYPE {
+        ErrorKind::Type
+    } else if kind == VSYS_DUPLICATE {
+        ErrorKind::Duplicate
+    } else if kind == VSYS_UNSUPPORTED {
+        ErrorKind::Unsupported
+    } else if kind == VSYS_TARGET {
+        ErrorKind::Target
+    } else if kind == VSYS_LINK {
+        ErrorKind::Link
+    } else {
+        ErrorKind::Syntax
+    }
+}
+
+fn outside(value: u64, cap: u64) -> bool {
+    value == 0 || value > cap
+}
+
+// Limits may be lowered, never raised above the defaults or set to zero.
+fn limits_valid(limits: VsysLimits) -> bool {
+    let hard = default_limits();
+    !(outside(limits.source_bytes, hard.source_bytes)
+        || outside(limits.tokens, hard.tokens)
+        || outside(limits.functions, hard.functions)
+        || outside(limits.parameters, hard.parameters)
+        || outside(limits.enums, hard.enums)
+        || outside(limits.variants, hard.variants)
+        || outside(limits.string_bytes, hard.string_bytes)
+        || outside(limits.canonical_bytes, hard.canonical_bytes)
+        || outside(limits.wire_structs, hard.wire_structs)
+        || outside(limits.wire_fields, hard.wire_fields))
+}
+
+// Parse, validate and canonicalize one bounded `.vsys` library.
+pub fn parse(in source: Slice[u8], limits: VsysLimits) -> Result[Library, Refusal] {
+    if !limits_valid(limits) {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, in "invalid parser limits");
+        return Result::Err[Library, Refusal](
+            Refusal { kind: ErrorKind::Limit, start: 0, end: 0, message },
+        );
+    }
+    handle Fail[VsysError] in {
+        let canonical = parse_and_encode_with(in source, in limits);
+        decode(in canonical.as_slice())
+    } with {
+        return v => v,
+        raise(err, _) => {
+            let message = error_message(in source, limits, err);
+            Result::Err[Library, Refusal](
+                Refusal { kind: error_kind(err.kind), start: err.start, end: err.end, message },
+            )
+        }
+    }
+}
+
+pub fn text_of(in library: Library, span: Span) -> ChunkSeq[u8] {
+    let bytes = library.canonical.as_slice();
+    copy_bytes(in bytes[span.start..span.end])
+}
+
+pub fn span_is(in library: Library, span: Span, in name: Slice[u8]) -> bool {
+    let bytes = library.canonical.as_slice();
+    same_bytes(in bytes[span.start..span.end], in name)
+}
+
+// `vesper.vsys/1:blake3:<hex>`: the identity of the descriptor.
+pub fn identity_text(in library: Library) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout text, in SCHEMA);
+    put_text(inout text, in ":");
+    put_text(inout text, in DIGEST_PREFIX);
+    let digits = HEX_DIGITS.as_bytes();
+    for i in 0..library.identity.len() {
+        let byte = library.identity.try_get(i).unwrap_or(0);
+        text.push(digits.try_get(widen_u64(byte / HEX_RADIX)).unwrap_or(0));
+        text.push(digits.try_get(widen_u64(byte % HEX_RADIX)).unwrap_or(0));
+    }
+    text
+}
+
+// Whether `artifact` has the content the library declares. This establishes equality only,
+// not provenance, authority or safety.
+pub fn verify_artifact(in library: Library, in artifact: Slice[u8]) -> bool {
+    let digest = digest_of(in artifact);
+    let bytes = library.canonical.as_slice();
+    same_bytes(
+        in digest.as_slice(),
+        in bytes[library.link.artifact.start..library.link.artifact.end],
+    )
+}
+
+pub fn find_function(in library: Library, in symbol: Slice[u8]) -> Option[Function] {
+    for i in 0..library.functions.len() {
+        match library.functions.try_get(i) {
+            Option::Some(f) => {
+                if span_is(in library, f.symbol, in symbol) {
+                    return Option::Some[Function](f);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub fn find_enum(in library: Library, in name: Slice[u8]) -> Option[Enumeration] {
+    for i in 0..library.enums.len() {
+        match library.enums.try_get(i) {
+            Option::Some(e) => {
+                if span_is(in library, e.name, in name) {
+                    return Option::Some[Enumeration](e);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub fn find_extern(in library: Library, in name: Slice[u8]) -> Option[ExternType] {
+    for i in 0..library.externs.len() {
+        match library.externs.try_get(i) {
+            Option::Some(t) => {
+                if span_is(in library, t.name, in name) {
+                    return Option::Some[ExternType](t);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub fn find_constant(in library: Library, in name: Slice[u8]) -> Option[Constant] {
+    for i in 0..library.constants.len() {
+        match library.constants.try_get(i) {
+            Option::Some(c) => {
+                if span_is(in library, c.name, in name) {
+                    return Option::Some[Constant](c);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub fn find_wire_struct(in library: Library, in name: Slice[u8]) -> Option[WireStruct] {
+    for i in 0..library.wire_structs.len() {
+        match library.wire_structs.try_get(i) {
+            Option::Some(w) => {
+                if span_is(in library, w.name, in name) {
+                    return Option::Some[WireStruct](w);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+// The checked byte layout of a `wire struct`, nested structs included.
+pub fn wire_layout(in library: Library, in name: Slice[u8]) -> Result[WireLayout, LayoutError] {
+    compile(in library.declarations, in name)
+}
+
+pub fn parameter_at(in library: Library, function: Function, index: u64) -> Option[Parameter] {
+    if index >= function.parameter_count {
+        return Option::None;
+    }
+    library.parameters.try_get(function.first_parameter +% index)
+}

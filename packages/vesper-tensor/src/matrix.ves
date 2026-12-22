@@ -55,6 +55,11 @@ const HALF_BYTES: u64 = 2;
 // whole-row accumulation exactly.
 const ELEMENT_CHUNK: u64 = 256;
 const LANES: u64 = 8;
+// FP32 elements in one 8-byte read, and the bits of each.
+const PAIR: u64 = 2;
+const WORD_BITS: u64 = 32;
+// Rows the kernels take together.
+pub const ROW_BLOCK: u64 = 4;
 
 // Encoding of a weight matrix's elements.
 pub copy enum WeightFormat {
@@ -277,7 +282,8 @@ pub fn dot_finish(acc: DotAcc, kernel: Kernel) -> f32 {
 }
 
 // Adds the products of the decoded values `values` (binary32 bits) with `x`,
-// whose first element matches `values[0]`, at `x[start]`.
+// whose first element matches `values[0]`, at `x[start]`. The accumulators are
+// summed in locals, which the backend keeps in registers.
 pub fn dot_chunk(
     kernel: Kernel,
     inout acc: DotAcc,
@@ -286,24 +292,43 @@ pub fn dot_chunk(
     start: u64,
 ) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let n = values.len();
+    let xs = x[start..start + n];
     let mut done: u64 = 0;
     if lanes(kernel) {
+        let mut l0 = acc.l0;
+        let mut l1 = acc.l1;
+        let mut l2 = acc.l2;
+        let mut l3 = acc.l3;
+        let mut l4 = acc.l4;
+        let mut l5 = acc.l5;
+        let mut l6 = acc.l6;
+        let mut l7 = acc.l7;
         for g in u64_zero()..n / LANES {
-            let i = LANES * g;
-            acc.l0 = acc.l0 + from_bits_f32(values[i]) * x[start + i];
-            acc.l1 = acc.l1 + from_bits_f32(values[i + 1]) * x[start + i + 1];
-            acc.l2 = acc.l2 + from_bits_f32(values[i + 2]) * x[start + i + 2];
-            acc.l3 = acc.l3 + from_bits_f32(values[i + 3]) * x[start + i + 3];
-            acc.l4 = acc.l4 + from_bits_f32(values[i + 4]) * x[start + i + 4];
-            acc.l5 = acc.l5 + from_bits_f32(values[i + 5]) * x[start + i + 5];
-            acc.l6 = acc.l6 + from_bits_f32(values[i + 6]) * x[start + i + 6];
-            acc.l7 = acc.l7 + from_bits_f32(values[i + 7]) * x[start + i + 7];
+            let i = LANES *% g;
+            l0 = l0 + from_bits_f32(values[i]) * xs[i];
+            l1 = l1 + from_bits_f32(values[i +% 1]) * xs[i +% 1];
+            l2 = l2 + from_bits_f32(values[i +% 2]) * xs[i +% 2];
+            l3 = l3 + from_bits_f32(values[i +% 3]) * xs[i +% 3];
+            l4 = l4 + from_bits_f32(values[i +% 4]) * xs[i +% 4];
+            l5 = l5 + from_bits_f32(values[i +% 5]) * xs[i +% 5];
+            l6 = l6 + from_bits_f32(values[i +% 6]) * xs[i +% 6];
+            l7 = l7 + from_bits_f32(values[i +% 7]) * xs[i +% 7];
         }
+        acc.l0 = l0;
+        acc.l1 = l1;
+        acc.l2 = l2;
+        acc.l3 = l3;
+        acc.l4 = l4;
+        acc.l5 = l5;
+        acc.l6 = l6;
+        acc.l7 = l7;
         done = n / LANES * LANES;
     }
+    let mut tail = acc.tail;
     for i in done..n {
-        acc.tail = acc.tail + from_bits_f32(values[i]) * x[start + i];
+        tail = tail + from_bits_f32(values[i]) * xs[i];
     }
+    acc.tail = tail;
 }
 
 fn words(n: u64) -> ChunkSeq[u32] {
@@ -317,6 +342,157 @@ pub fn decode_buffer() -> ChunkSeq[u32] {
     words(ELEMENT_CHUNK)
 }
 
+// FP32 payloads need no decode buffer: these kernels read two elements at a
+// time from the payload's bytes. Each row is summed in the order of
+// `dot_chunk` for the same kernel.
+
+// The products of one row by the scalar kernel: every element in order.
+fn f32_row_scalar(in row: Slice[u8], in x: Slice[f32]) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let mut sum: f32 = 0.0;
+    for g in u64_zero()..n / PAIR {
+        let i = PAIR *% g;
+        let w = row.read_u64_le(F32_BYTES *% i);
+        sum = sum
+            + from_bits_f32(wrapping_u32(w)) * x[i]
+            + from_bits_f32(wrapping_u32(bit_shr(w, WORD_BITS))) * x[i +% 1];
+    }
+    for i in n / PAIR * PAIR..n {
+        sum = sum + from_bits_f32(row.read_u32_le(F32_BYTES *% i)) * x[i];
+    }
+    sum
+}
+
+// The products of one row by the lane kernel: element `8k + i` into lane `i`.
+fn f32_row_lanes(in row: Slice[u8], in x: Slice[f32]) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let mut l0: f32 = 0.0;
+    let mut l1: f32 = 0.0;
+    let mut l2: f32 = 0.0;
+    let mut l3: f32 = 0.0;
+    let mut l4: f32 = 0.0;
+    let mut l5: f32 = 0.0;
+    let mut l6: f32 = 0.0;
+    let mut l7: f32 = 0.0;
+    for g in u64_zero()..n / LANES {
+        let i = LANES *% g;
+        let a = row.read_u64_le(F32_BYTES *% i);
+        let b = row.read_u64_le(F32_BYTES *% (i +% 2));
+        let c = row.read_u64_le(F32_BYTES *% (i +% 4));
+        let d = row.read_u64_le(F32_BYTES *% (i +% 6));
+        l0 = l0 + from_bits_f32(wrapping_u32(a)) * x[i];
+        l1 = l1 + from_bits_f32(wrapping_u32(bit_shr(a, WORD_BITS))) * x[i +% 1];
+        l2 = l2 + from_bits_f32(wrapping_u32(b)) * x[i +% 2];
+        l3 = l3 + from_bits_f32(wrapping_u32(bit_shr(b, WORD_BITS))) * x[i +% 3];
+        l4 = l4 + from_bits_f32(wrapping_u32(c)) * x[i +% 4];
+        l5 = l5 + from_bits_f32(wrapping_u32(bit_shr(c, WORD_BITS))) * x[i +% 5];
+        l6 = l6 + from_bits_f32(wrapping_u32(d)) * x[i +% 6];
+        l7 = l7 + from_bits_f32(wrapping_u32(bit_shr(d, WORD_BITS))) * x[i +% 7];
+    }
+    let mut tail: f32 = 0.0;
+    for i in n / LANES * LANES..n {
+        tail = tail + from_bits_f32(row.read_u32_le(F32_BYTES *% i)) * x[i];
+    }
+    l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + tail
+}
+
+// `row . x`, where `row` holds `x.len()` little-endian FP32 elements.
+pub fn f32_row(kernel: Kernel, in row: Slice[u8], in x: Slice[f32]) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if lanes(kernel) {
+        f32_row_lanes(in row, in x)
+    } else {
+        f32_row_scalar(in row, in x)
+    }
+}
+
+// `ROW_BLOCK` consecutive results.
+pub copy struct RowBlock {
+    pub r0: f32,
+    pub r1: f32,
+    pub r2: f32,
+    pub r3: f32,
+}
+
+// Four rows by the scalar kernel at once. A row's sum is a chain of dependent
+// additions, so four independent rows run in the time of about one.
+fn f32_rows_scalar(in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let stride = F32_BYTES *% n;
+    let mut s0: f32 = 0.0;
+    let mut s1: f32 = 0.0;
+    let mut s2: f32 = 0.0;
+    let mut s3: f32 = 0.0;
+    for g in u64_zero()..n / PAIR {
+        let i = PAIR *% g;
+        let v = x[i];
+        let v1 = x[i +% 1];
+        let at = F32_BYTES *% i;
+        let a = rows.read_u64_le(at);
+        let b = rows.read_u64_le(stride +% at);
+        let c = rows.read_u64_le(2 *% stride +% at);
+        let d = rows.read_u64_le(3 *% stride +% at);
+        s0 = s0
+            + from_bits_f32(wrapping_u32(a)) * v
+            + from_bits_f32(wrapping_u32(bit_shr(a, WORD_BITS))) * v1;
+        s1 = s1
+            + from_bits_f32(wrapping_u32(b)) * v
+            + from_bits_f32(wrapping_u32(bit_shr(b, WORD_BITS))) * v1;
+        s2 = s2
+            + from_bits_f32(wrapping_u32(c)) * v
+            + from_bits_f32(wrapping_u32(bit_shr(c, WORD_BITS))) * v1;
+        s3 = s3
+            + from_bits_f32(wrapping_u32(d)) * v
+            + from_bits_f32(wrapping_u32(bit_shr(d, WORD_BITS))) * v1;
+    }
+    for i in n / PAIR * PAIR..n {
+        let v = x[i];
+        let at = F32_BYTES *% i;
+        s0 = s0 + from_bits_f32(rows.read_u32_le(at)) * v;
+        s1 = s1 + from_bits_f32(rows.read_u32_le(stride +% at)) * v;
+        s2 = s2 + from_bits_f32(rows.read_u32_le(2 *% stride +% at)) * v;
+        s3 = s3 + from_bits_f32(rows.read_u32_le(3 *% stride +% at)) * v;
+    }
+    RowBlock { r0: s0, r1: s1, r2: s2, r3: s3 }
+}
+
+// The products of the `ROW_BLOCK` FP32 rows of `rows` with `x`.
+fn f32_block(kernel: Kernel, in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if lanes(kernel) {
+        let stride = F32_BYTES *% x.len();
+        RowBlock {
+            r0: f32_row_lanes(in rows[0..stride], in x),
+            r1: f32_row_lanes(in rows[stride..2 *% stride], in x),
+            r2: f32_row_lanes(in rows[2 *% stride..3 *% stride], in x),
+            r3: f32_row_lanes(in rows[3 *% stride..4 *% stride], in x),
+        }
+    } else {
+        f32_rows_scalar(in rows, in x)
+    }
+}
+
+// `out[r] = sum_c W[r, c] * x[c]` over FP32 rows of `x.len()` elements.
+fn f32_matvec(kernel: Kernel, in raw: Slice[u8], in x: Slice[f32], inout r#out: Slice[f32])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let stride = F32_BYTES *% x.len();
+    let count = r#out.len();
+    for g in u64_zero()..count / ROW_BLOCK {
+        let r = ROW_BLOCK *% g;
+        let block = f32_block(kernel, in raw[r *% stride..(r +% ROW_BLOCK) *% stride], in x);
+        r#out.set(r, block.r0);
+        r#out.set(r +% 1, block.r1);
+        r#out.set(r +% 2, block.r2);
+        r#out.set(r +% 3, block.r3);
+    }
+    for r in count / ROW_BLOCK * ROW_BLOCK..count {
+        r#out.set(r, f32_row(kernel, in raw[r *% stride..(r +% 1) *% stride], in x));
+    }
+}
+
 // The dot product of one row's payload `row` with `x`.
 pub fn row_dot(
     format: WeightFormat,
@@ -327,6 +503,9 @@ pub fn row_dot(
     in x: Slice[f32],
     inout buf: ChunkSeq[u32],
 ) -> f32 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if format_code(format) == FORMAT_F32 {
+        return f32_row(kernel, in row, in x[0..cols]);
+    }
     let elements = block_elements(format);
     let width = block_bytes(format);
     let piece = ELEMENT_CHUNK / elements * width;
@@ -360,6 +539,10 @@ fn matvec_raw(
     inout r#out: Slice[f32],
     inout buf: ChunkSeq[u32],
 ) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if format_code(format) == FORMAT_F32 {
+        f32_matvec(kernel, in raw, in x[0..cols], inout r#out);
+        return;
+    }
     let stride = raw.len() / r#out.len();
     for r in u64_zero()..r#out.len() {
         let value = row_dot(
@@ -396,6 +579,29 @@ fn matmul_raw(
     let piece = ELEMENT_CHUNK / elements * width;
     let code = format_code(format);
     let stride = raw.len() / rows;
+    if code == FORMAT_F32 {
+        // No decode to share: each group of rows meets every vector while the
+        // rows are cached.
+        for g in u64_zero()..rows / ROW_BLOCK {
+            let r = ROW_BLOCK *% g;
+            let block_rows = raw[r * stride..(r + ROW_BLOCK) * stride];
+            for t in u64_zero()..n {
+                let block = f32_block(kernel, in block_rows, in xs[t * cols..(t + 1) * cols]);
+                let at = t * rows + r;
+                r#out.set(at, block.r0);
+                r#out.set(at + 1, block.r1);
+                r#out.set(at + 2, block.r2);
+                r#out.set(at + 3, block.r3);
+            }
+        }
+        for r in rows / ROW_BLOCK * ROW_BLOCK..rows {
+            let row = raw[r * stride..(r + 1) * stride];
+            for t in u64_zero()..n {
+                r#out.set(t * rows + r, f32_row(kernel, in row, in xs[t * cols..(t + 1) * cols]));
+            }
+        }
+        return;
+    }
     for r in u64_zero()..rows {
         for t in u64_zero()..n {
             accs.set(t, dot_zero());
@@ -561,6 +767,41 @@ impl Matrix {
                 in x,
                 inout buf,
             )
+        }
+    }
+
+    // `dot_row` of the `ROW_BLOCK` rows from `first`, each the same bit for bit.
+    // FP32 rows are summed together.
+    pub fn dot_block(
+        in self,
+        in file: Slice[u8],
+        kernel: Kernel,
+        first: u64,
+        in x: Slice[f32],
+        inout buf: ChunkSeq[u32],
+    ) -> RowBlock eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        if self.rows < ROW_BLOCK || first > self.rows - ROW_BLOCK {
+            Fail::raise(TensorError::BadShape(SHAPE_MATRIX_ROW));
+        }
+        if format_code(self.format) != FORMAT_F32 {
+            return RowBlock {
+                r0: self.dot_row(in file, kernel, first, in x, inout buf),
+                r1: self.dot_row(in file, kernel, first + 1, in x, inout buf),
+                r2: self.dot_row(in file, kernel, first + 2, in x, inout buf),
+                r3: self.dot_row(in file, kernel, first + 3, in x, inout buf),
+            };
+        }
+        if x.len() != self.cols {
+            Fail::raise(TensorError::BadShape(SHAPE_MATVEC_OPERAND_LENGTHS));
+        }
+        let stride = self.len / self.rows;
+        let from = first * stride;
+        let take = ROW_BLOCK * stride;
+        if self.mapped {
+            let at = self.offset + from;
+            f32_block(kernel, in file[at..at + take], in x)
+        } else {
+            f32_block(kernel, in self.bytes[from..from + take], in x)
         }
     }
 

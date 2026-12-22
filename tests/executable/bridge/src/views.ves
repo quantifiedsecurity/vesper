@@ -1,0 +1,864 @@
+// Layouts and checked views over byte buffers, and artifact verification.
+
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/bridge::{
+    ByteRange,
+    Declarations,
+    Endian,
+    Integer,
+    LayoutError,
+    LayoutErrorKind,
+    Library,
+    ValueType,
+    ViewError,
+    WireLayout,
+    WireType,
+    WireView,
+    compile,
+    declarations_new,
+    declare,
+    field,
+    find_function,
+    initialize_wire,
+    layout_message,
+    node_at,
+    parse,
+    semantic_eq,
+    signed_integer,
+    struct_field,
+    unsigned_integer,
+    unsupported_field,
+    validate,
+    verify_artifact,
+    view_bytes,
+    view_project,
+    view_read_i64,
+    view_read_u64,
+    view_validate_padding,
+    view_wire,
+    view_write_i64,
+    view_write_u64,
+};
+use @vesper/vsys::lexer::default_limits;
+use self::text::{Tally, expect, is, put, put_hex};
+
+const ASCII_DOT: u8 = 46;
+// The Kafka record batch header: its size and the offset of each field.
+const KAFKA_SIZE: u64 = 61;
+const KAFKA_OFFSETS: Str = "0,8,12,16,17,21,23,27,35,43,51,53,57";
+const KAFKA_PACKET: u64 = 68;
+const FILL: u8 = 170;
+const BASE_OFFSET: i64 = -123456;
+const CRC: u64 = 305419896;
+const I16_MIN: i64 = -32768;
+const PAYLOAD_MARK: u8 = 66;
+const DIRTY: u8 = 123;
+const U64_MAX: u64 = 18446744073709551615;
+const I64_MAX: i64 = 9223372036854775807;
+// A chain one struct deeper than `compile` follows, and a tree of structs each holding two of
+// the one before, which expands past the field budget.
+const DEEP_RECORDS: u64 = 130;
+const REPEATED_RECORDS: u64 = 18;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const LETTER_D: u8 = 68;
+
+fn name_of(index: u64) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.push(LETTER_D);
+    if index >= DECIMAL * DECIMAL {
+        name.push(ASCII_ZERO +% wrapping_u8(index / (DECIMAL * DECIMAL)));
+    }
+    if index >= DECIMAL {
+        name.push(ASCII_ZERO +% wrapping_u8(index / DECIMAL % DECIMAL));
+    }
+    name.push(ASCII_ZERO +% wrapping_u8(index % DECIMAL));
+    name
+}
+
+fn record(inout d: Declarations, in name: Str) {
+    declare(inout d, in name.as_bytes());
+}
+
+fn number_field(inout d: Declarations, in name: Str, integer: Integer) {
+    field(inout d, in name.as_bytes(), WireType::WireInteger(integer));
+}
+
+fn typed_field(inout d: Declarations, in name: Str, ty: WireType) {
+    field(inout d, in name.as_bytes(), ty);
+}
+
+fn kafka(inout d: Declarations) {
+    record(inout d, in "Record");
+    number_field(inout d, in "base_offset", signed_integer(64, Endian::Big));
+    number_field(inout d, in "batch_length", signed_integer(32, Endian::Big));
+    number_field(inout d, in "partition_leader_epoch", signed_integer(32, Endian::Big));
+    number_field(inout d, in "magic", unsigned_integer(8, Endian::Native));
+    number_field(inout d, in "crc", unsigned_integer(32, Endian::Big));
+    number_field(inout d, in "attributes", unsigned_integer(16, Endian::Big));
+    number_field(inout d, in "last_offset_delta", signed_integer(32, Endian::Big));
+    number_field(inout d, in "base_timestamp", signed_integer(64, Endian::Big));
+    number_field(inout d, in "max_timestamp", signed_integer(64, Endian::Big));
+    number_field(inout d, in "producer_id", signed_integer(64, Endian::Big));
+    number_field(inout d, in "producer_epoch", signed_integer(16, Endian::Big));
+    number_field(inout d, in "base_sequence", signed_integer(32, Endian::Big));
+    number_field(inout d, in "records_count", signed_integer(32, Endian::Big));
+}
+
+fn filled(length: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..length {
+        bytes.push(byte);
+    }
+    bytes
+}
+
+fn all_are(in bytes: Slice[u8], byte: u8) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) != byte {
+            return false;
+        }
+    }
+    true
+}
+
+fn at(in bytes: ChunkSeq[u8], index: u64) -> u8 {
+    bytes.try_get(index).unwrap_or(0)
+}
+
+fn set(inout bytes: ChunkSeq[u8], index: u64, value: u8) {
+    let _ = bytes.try_set(index, value);
+}
+
+fn offsets_of(in layout: WireLayout) -> ChunkSeq[u8] {
+    let mut listed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..layout.count {
+        match node_at(in layout, layout.first +% i) {
+            Option::Some(node) => {
+                if i != 0 {
+                    put(inout listed, in ",");
+                }
+                put_decimal(inout listed, node.offset);
+            },
+            Option::None => (),
+        }
+    }
+    listed
+}
+
+fn put_decimal(inout buffer: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        buffer.push(ASCII_ZERO +% wrapping_u8(value / DECIMAL % DECIMAL));
+    }
+    buffer.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn wrote(result: Result[Unit, ViewError]) -> bool {
+    match result {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn read_u64_is(result: Result[u64, ViewError], expected: u64) -> bool {
+    match result {
+        Result::Ok(v) => v == expected,
+        Result::Err(_) => false,
+    }
+}
+
+fn read_i64_is(result: Result[i64, ViewError], expected: i64) -> bool {
+    match result {
+        Result::Ok(v) => v == expected,
+        Result::Err(_) => false,
+    }
+}
+
+fn kafka_views(inout tally: Tally, in layout: WireLayout)
+    eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError]] {
+    expect(
+        inout tally,
+        in "kafka is 61 unaligned bytes",
+        layout.size == KAFKA_SIZE && layout.alignment == 1,
+    );
+    let offsets = offsets_of(in layout);
+    expect(inout tally, in "kafka field offsets", is(in offsets.as_slice(), in KAFKA_OFFSETS));
+    let mut packet = filled(KAFKA_PACKET, FILL);
+    let view = match initialize_wire(in layout, inout packet.as_slice_mut()[1..KAFKA_PACKET]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            expect(inout tally, in "kafka initializes at an odd address", false);
+            return;
+        },
+    };
+    expect(
+        inout tally,
+        in "payload untouched",
+        all_are(in packet.as_slice()[view.size +% 1..KAFKA_PACKET], FILL),
+    );
+    let wrote_base = wrote(
+        view_write_i64(
+            in layout,
+            view,
+            inout packet.as_slice_mut()[1..KAFKA_PACKET],
+            in "base_offset".as_bytes(),
+            BASE_OFFSET,
+        ),
+    );
+    let wrote_crc = wrote(
+        view_write_u64(
+            in layout,
+            view,
+            inout packet.as_slice_mut()[1..KAFKA_PACKET],
+            in "crc".as_bytes(),
+            CRC,
+        ),
+    );
+    let wrote_epoch = wrote(
+        view_write_i64(
+            in layout,
+            view,
+            inout packet.as_slice_mut()[1..KAFKA_PACKET],
+            in "producer_epoch".as_bytes(),
+            I16_MIN,
+        ),
+    );
+    expect(inout tally, in "kafka writes", wrote_base && wrote_crc && wrote_epoch);
+    let header = packet.as_slice()[1..KAFKA_PACKET];
+    expect(
+        inout tally,
+        in "crc is big endian",
+        header.try_get(17).unwrap_or(0) == 18
+            && header.try_get(18).unwrap_or(0) == 52
+            && header.try_get(19).unwrap_or(0) == 86
+            && header.try_get(20).unwrap_or(0) == 120,
+    );
+    expect(
+        inout tally,
+        in "base offset reads back",
+        read_i64_is(
+            view_read_i64(in layout, view, in header, in "base_offset".as_bytes()),
+            BASE_OFFSET,
+        ),
+    );
+    expect(
+        inout tally,
+        in "epoch reads back",
+        read_i64_is(
+            view_read_i64(in layout, view, in header, in "producer_epoch".as_bytes()),
+            I16_MIN,
+        ),
+    );
+    set(inout packet, KAFKA_SIZE +% 1, PAYLOAD_MARK);
+    expect(inout tally, in "the byte before the view", at(in packet, 0) == FILL);
+    let again = packet.as_slice()[1..KAFKA_PACKET];
+    match view_wire(in layout, in again) {
+        Result::Ok(read) => expect(
+            inout tally,
+            in "crc through a new view",
+            read_u64_is(view_read_u64(in layout, read, in again, in "crc".as_bytes()), CRC),
+        ),
+        Result::Err(_) => expect(inout tally, in "kafka views again", false),
+    }
+}
+
+fn is_out_of_range(result: Result[Unit, ViewError]) -> bool {
+    match result {
+        Result::Err(e) => match e {
+            ViewError::OutOfRange => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+fn is_signedness(result: Result[Unit, ViewError]) -> bool {
+    match result {
+        Result::Err(e) => match e {
+            ViewError::SignednessMismatch => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+// Every width and byte order round-trips its boundaries and refuses what it cannot hold.
+fn boundaries(inout tally: Tally, bits: u16, endian: Endian)
+    eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut d = declarations_new();
+    record(inout d, in "Record");
+    number_field(inout d, in "u", unsigned_integer(bits, endian));
+    number_field(inout d, in "i", signed_integer(bits, endian));
+    let layout = match compile(in d, in "Record".as_bytes()) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            expect(inout tally, in "integer layout", false);
+            return;
+        },
+    };
+    let mut buffer = filled(16, 0);
+    let view = match initialize_wire(in layout, inout buffer.as_slice_mut()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            expect(inout tally, in "integer view", false);
+            return;
+        },
+    };
+    let shift = 64 -% widen_u32(bits);
+    let max_u = wrapping_shr_u64(U64_MAX, shift);
+    let max_i = wrapping_shr_i64(I64_MAX, shift);
+    let min_i = -max_i - 1;
+    let u = "u".as_bytes();
+    let i = "i".as_bytes();
+    let mut round = true;
+    for k in 0..3 {
+        let value: u64 = if k == 0 {
+            0
+        } else if k == 1 {
+            1
+        } else {
+            max_u
+        };
+        round = round
+            && wrote(view_write_u64(in layout, view, inout buffer.as_slice_mut(), in u, value))
+            && read_u64_is(view_read_u64(in layout, view, in buffer.as_slice(), in u), value);
+    }
+    for k in 0..5 {
+        let value: i64 = if k == 0 {
+            min_i
+        } else if k == 1 {
+            -1
+        } else if k == 2 {
+            0
+        } else if k == 3 {
+            1
+        } else {
+            max_i
+        };
+        round = round
+            && wrote(view_write_i64(in layout, view, inout buffer.as_slice_mut(), in i, value))
+            && read_i64_is(view_read_i64(in layout, view, in buffer.as_slice(), in i), value);
+    }
+    expect(inout tally, in "integers round trip", round);
+    let mut before: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    before.extend(in buffer.as_slice());
+    let mut refused = true;
+    if bits < 64 {
+        refused = is_out_of_range(
+            view_write_u64(in layout, view, inout buffer.as_slice_mut(), in u, max_u + 1),
+        )
+            && is_out_of_range(
+                view_write_i64(in layout, view, inout buffer.as_slice_mut(), in i, max_i + 1),
+            )
+            && is_out_of_range(
+                view_write_i64(in layout, view, inout buffer.as_slice_mut(), in i, min_i - 1),
+            );
+    }
+    refused = refused
+        && is_signedness(view_write_i64(in layout, view, inout buffer.as_slice_mut(), in u, 0))
+        && is_signedness(view_write_u64(in layout, view, inout buffer.as_slice_mut(), in i, 0));
+    expect(inout tally, in "out of range and wrong signedness refused", refused);
+    expect(
+        inout tally,
+        in "refused writes change nothing",
+        is_same(in before.as_slice(), in buffer.as_slice()),
+    );
+    let signed_as_unsigned = match view_read_i64(in layout, view, in buffer.as_slice(), in u) {
+        Result::Err(e) => match e {
+            ViewError::SignednessMismatch => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, in "unsigned read as signed refused", signed_as_unsigned);
+}
+
+fn is_same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i).unwrap_or(0) != right.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_short(result: Result[WireView, ViewError], needed: u64, actual: u64) -> bool {
+    match result {
+        Result::Err(e) => match e {
+            ViewError::ShortBuffer { needed: n, actual: a } => n == needed && a == actual,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+fn is_misaligned(result: Result[WireView, ViewError], required: u64) -> bool {
+    match result {
+        Result::Err(e) => match e {
+            ViewError::BufferMisaligned { required: r } => r == required,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+// Length and natural base alignment are checked, and a refused view changes no byte.
+fn alignment(inout tally: Tally) eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError]] {
+    let mut d = declarations_new();
+    record(inout d, in "Record");
+    number_field(inout d, in "word", unsigned_integer(64, Endian::Native));
+    let layout = match compile(in d, in "Record".as_bytes()) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            expect(inout tally, in "word layout", false);
+            return;
+        },
+    };
+    let mut buffer = filled(24, DIRTY);
+    expect(
+        inout tally,
+        in "short buffer",
+        is_short(view_wire(in layout, in buffer.as_slice()[0..7]), 8, 7),
+    );
+    expect(
+        inout tally,
+        in "misaligned view",
+        is_misaligned(view_wire(in layout, in buffer.as_slice()[1..24]), 8),
+    );
+    expect(
+        inout tally,
+        in "misaligned initialize",
+        is_misaligned(initialize_wire(in layout, inout buffer.as_slice_mut()[1..24]), 8),
+    );
+    expect(
+        inout tally,
+        in "short initialize",
+        is_short(initialize_wire(in layout, inout buffer.as_slice_mut()[0..3]), 8, 3),
+    );
+    expect(inout tally, in "refused views change nothing", all_are(in buffer.as_slice(), DIRTY));
+    let view = match initialize_wire(in layout, inout buffer.as_slice_mut()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            expect(inout tally, in "aligned view", false);
+            return;
+        },
+    };
+    let word = "word".as_bytes();
+    expect(
+        inout tally,
+        in "word writes",
+        wrote(
+            view_write_u64(in layout, view, inout buffer.as_slice_mut(), in word, 42),
+        ),
+    );
+    expect(
+        inout tally,
+        in "word reads",
+        read_u64_is(view_read_u64(in layout, view, in buffer.as_slice(), in word), 42),
+    );
+    expect(
+        inout tally,
+        in "payload keeps its bytes",
+        all_are(in buffer.as_slice()[view.size..24], DIRTY),
+    );
+}
+
+fn padding_offset(result: Result[Unit, ViewError]) -> u64 {
+    match result {
+        Result::Err(e) => match e {
+            ViewError::NonZeroPadding { offset } => offset,
+            _ => U64_MAX,
+        },
+        Result::Ok(_) => U64_MAX,
+    }
+}
+
+fn equality(result: Result[bool, ViewError], expected: bool) -> bool {
+    match result {
+        Result::Ok(v) => v == expected,
+        Result::Err(_) => false,
+    }
+}
+
+// Nested views write the original buffer, and padding has an explicit canonical check.
+fn nested(inout tally: Tally) eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError]] {
+    let mut d = declarations_new();
+    record(inout d, in "Inner");
+    number_field(inout d, in "v", unsigned_integer(16, Endian::Big));
+    typed_field(inout d, in "pad", WireType::ZeroPad(2));
+    typed_field(inout d, in "bytes", WireType::ByteArray(2));
+    record(inout d, in "Outer");
+    number_field(inout d, in "tag", unsigned_integer(8, Endian::Native));
+    struct_field(inout d, in "inner".as_bytes(), in "Inner".as_bytes());
+    typed_field(inout d, in "pad", WireType::ZeroPad(1));
+    let layout = match compile(in d, in "Outer".as_bytes()) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            expect(inout tally, in "nested layout", false);
+            return;
+        },
+    };
+    let mut buffer = filled(8, FILL);
+    let view = match initialize_wire(in layout, inout buffer.as_slice_mut()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            expect(inout tally, in "nested view", false);
+            return;
+        },
+    };
+    expect(
+        inout tally,
+        in "clean padding",
+        wrote(
+            view_validate_padding(in layout, view, in buffer.as_slice()),
+        ),
+    );
+    let first = wrote(
+        view_write_u64(
+            in layout,
+            view,
+            inout buffer.as_slice_mut(),
+            in "inner.v".as_bytes(),
+            4660,
+        ),
+    );
+    match view_bytes(in layout, view, in "inner.bytes".as_bytes()) {
+        Result::Ok(range) => {
+            set(inout buffer, range.start, 5);
+            set(inout buffer, range.start +% 1, 6);
+        },
+        Result::Err(_) => expect(inout tally, in "nested bytes", false),
+    }
+    match view_project(in layout, view, in "inner".as_bytes()) {
+        Result::Ok(inner) => {
+            let second = wrote(
+                view_write_u64(
+                    in layout,
+                    inner,
+                    inout buffer.as_slice_mut(),
+                    in "v".as_bytes(),
+                    43981,
+                ),
+            );
+            expect(inout tally, in "nested writes", first && second);
+            expect(
+                inout tally,
+                in "nested read",
+                read_u64_is(
+                    view_read_u64(in layout, inner, in buffer.as_slice(), in "v".as_bytes()),
+                    43981,
+                ),
+            );
+        },
+        Result::Err(_) => expect(inout tally, in "nested projection", false),
+    }
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_hex(inout hex, in buffer.as_slice());
+    expect(
+        inout tally,
+        in "nested bytes written in place",
+        is(in hex.as_slice(), in "00abcd0000050600"),
+    );
+    let not_bytes = match view_bytes(in layout, view, in "pad".as_bytes()) {
+        Result::Err(e) => match e {
+            ViewError::ExpectedBytes => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, in "padding is not a byte array", not_bytes);
+    let mut other: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    other.extend(in buffer.as_slice());
+    set(inout other, 3, 1);
+    set(inout other, 7, 2);
+    match view_wire(in layout, in other.as_slice()) {
+        Result::Ok(foreign) => expect(
+            inout tally,
+            in "dirty padding is found",
+            padding_offset(
+                view_validate_padding(in layout, foreign, in other.as_slice()),
+            )
+                == 3,
+        ),
+        Result::Err(_) => expect(inout tally, in "foreign view", false),
+    }
+    expect(
+        inout tally,
+        in "padding carries no value",
+        equality(semantic_eq(in layout, in buffer.as_slice(), in other.as_slice()), true),
+    );
+    let changed = at(in other, 2) ^ 1;
+    set(inout other, 2, changed);
+    expect(
+        inout tally,
+        in "a field byte does",
+        equality(semantic_eq(in layout, in buffer.as_slice(), in other.as_slice()), false),
+    );
+}
+
+fn read_error(result: Result[u64, ViewError], in path: Str) -> Str {
+    match result {
+        Result::Ok(_) => "none",
+        Result::Err(e) => match e {
+            ViewError::EmptyPath => "empty",
+            ViewError::UnknownField { start, end } =>
+                if start == 0 && end == path.as_bytes().len()
+            {
+                "unknown"
+            } else {
+                "range"
+            },
+            ViewError::ExpectedStruct => "struct",
+            ViewError::ExpectedInteger => "integer",
+            _ => "other",
+        },
+    }
+}
+
+fn paths(inout tally: Tally) eff [Ffi[BridgeMemory], Ffi[StdFs]] {
+    let mut d = declarations_new();
+    record(inout d, in "Record");
+    number_field(inout d, in "n", unsigned_integer(8, Endian::Big));
+    typed_field(inout d, in "bytes", WireType::ByteArray(2));
+    let layout = match compile(in d, in "Record".as_bytes()) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            expect(inout tally, in "path layout", false);
+            return;
+        },
+    };
+    let buffer = filled(3, 0);
+    let view = match view_wire(in layout, in buffer.as_slice()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            expect(inout tally, in "path view", false);
+            return;
+        },
+    };
+    let bytes = buffer.as_slice();
+    expect(
+        inout tally,
+        in "empty path",
+        is(
+            in read_error(view_read_u64(in layout, view, in bytes, in "".as_bytes()), in "")
+                .as_bytes(),
+            in "empty",
+        ),
+    );
+    expect(
+        inout tally,
+        in "unknown field",
+        is(
+            in read_error(
+                view_read_u64(in layout, view, in bytes, in "missing".as_bytes()),
+                in "missing",
+            )
+                .as_bytes(),
+            in "unknown",
+        ),
+    );
+    expect(
+        inout tally,
+        in "path through an integer",
+        is(
+            in read_error(view_read_u64(in layout, view, in bytes, in "n.x".as_bytes()), in "")
+                .as_bytes(),
+            in "struct",
+        ),
+    );
+    expect(
+        inout tally,
+        in "integer read of bytes",
+        is(
+            in read_error(view_read_u64(in layout, view, in bytes, in "bytes".as_bytes()), in "")
+                .as_bytes(),
+            in "integer",
+        ),
+    );
+    let projected = match view_project(in layout, view, in "n".as_bytes()) {
+        Result::Err(e) => match e {
+            ViewError::ExpectedStruct => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    };
+    expect(inout tally, in "projection of an integer", projected);
+}
+
+fn refuses_with(in d: Declarations, in root: Slice[u8], in text: Str) -> bool {
+    match compile(in d, in root) {
+        Result::Ok(_) => false,
+        Result::Err(error) => {
+            let message = layout_message(in error);
+            is(in message.as_slice(), in text)
+        },
+    }
+}
+
+// Nesting and repeated expansion stop at their budgets.
+fn budgets(inout tally: Tally) eff [Ffi[StdFs]] {
+    let mut deep = declarations_new();
+    for i in 0..DEEP_RECORDS {
+        let name = name_of(i);
+        declare(inout deep, in name.as_slice());
+        if i +% 1 != DEEP_RECORDS {
+            let next = name_of(i +% 1);
+            struct_field(inout deep, in "child".as_bytes(), in next.as_slice());
+        }
+    }
+    let too_deep = match compile(in deep, in "D0".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(error) => match error.kind {
+            LayoutErrorKind::DepthLimit => true,
+            _ => false,
+        },
+    };
+    expect(inout tally, in "depth limit", too_deep);
+    let mut repeated = declarations_new();
+    for i in 0..REPEATED_RECORDS {
+        let name = name_of(i);
+        declare(inout repeated, in name.as_slice());
+        if i == 0 {
+            field(inout repeated, in "empty".as_bytes(), WireType::ByteArray(0));
+        } else {
+            let before = name_of(i -% 1);
+            struct_field(inout repeated, in "left".as_bytes(), in before.as_slice());
+            struct_field(inout repeated, in "right".as_bytes(), in before.as_slice());
+        }
+    }
+    let too_many = match compile(in repeated, in "D17".as_bytes()) {
+        Result::Ok(_) => false,
+        Result::Err(error) => match error.kind {
+            LayoutErrorKind::ComplexityLimit => true,
+            _ => false,
+        },
+    };
+    expect(inout tally, in "field budget", too_many);
+    let mut twice = declarations_new();
+    record(inout twice, in "A");
+    record(inout twice, in "A");
+    expect(
+        inout tally,
+        in "duplicate declaration",
+        refuses_with(in twice, in "A".as_bytes(), in "wire layout A: DuplicateDeclaration"),
+    );
+    let mut pointer = declarations_new();
+    record(inout pointer, in "Record");
+    unsupported_field(inout pointer, in "invalid".as_bytes(), in "pointer".as_bytes());
+    expect(
+        inout tally,
+        in "unsupported type",
+        refuses_with(
+            in pointer,
+            in "Record".as_bytes(),
+            in "wire layout Record.invalid: UnsupportedType(\"pointer\")",
+        ),
+    );
+    let mut huge = declarations_new();
+    record(inout huge, in "Record");
+    typed_field(inout huge, in "a", WireType::ByteArray(U64_MAX));
+    typed_field(inout huge, in "b", WireType::ByteArray(1));
+    expect(
+        inout tally,
+        in "size overflow",
+        refuses_with(in huge, in "Record".as_bytes(), in "wire layout Record.b: SizeOverflow"),
+    );
+}
+
+// A library's declared digest accepts its artifact and no other content.
+fn artifacts(inout tally: Tally) eff [Ffi[StdFs]] {
+    let artifact = "the foreign library".as_bytes();
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in artifact), inout digest);
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(
+        inout source,
+        in "sys library Fixture (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", ",
+    );
+    put(inout source, in "link = \"static\", name = \"fixture\", artifact = \"blake3:");
+    put_hex(inout source, in digest.as_slice());
+    put(inout source, in "\") { fn f() -> ForeignVal[u32]; }");
+    match parse(in source.as_slice(), default_limits()) {
+        Result::Ok(library) => {
+            expect(inout tally, in "its artifact", verify_artifact(in library, in artifact));
+            expect(
+                inout tally,
+                in "another artifact",
+                !verify_artifact(in library, in "different foreign library".as_bytes()),
+            );
+        },
+        Result::Err(_) => expect(inout tally, in "artifact library parses", false),
+    }
+}
+
+fn accepted(in library: Library, contract: ValueType, bits: u64) -> bool {
+    match validate(in library, contract, bits) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// A refined scalar result is accepted inside its interval only, signed or not.
+fn refinements(inout tally: Tally) eff [Ffi[StdFs]] {
+    let source = "sys library Fixture (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"fixture\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn level() -> ForeignVal[{ v: i32 | v >= -5 && v <= 5 }]; fn nonzero() -> ForeignVal[{ v: u64 | v != 0 }]; }";
+    match parse(in source.as_bytes(), default_limits()) {
+        Result::Ok(library) => {
+            match find_function(in library, in "level".as_bytes()) {
+                Option::Some(f) => expect(
+                    inout tally,
+                    in "signed refinement",
+                    accepted(in library, f.result, 0)
+                        && accepted(in library, f.result, 5)
+                        && accepted(in library, f.result, 4294967291)
+                        && !accepted(in library, f.result, 6)
+                        && !accepted(in library, f.result, 4294967290)
+                        && !accepted(in library, f.result, 4294967296),
+                ),
+                Option::None => expect(inout tally, in "level is declared", false),
+            }
+            match find_function(in library, in "nonzero".as_bytes()) {
+                Option::Some(f) => expect(
+                    inout tally,
+                    in "unsigned refinement",
+                    !accepted(in library, f.result, 0)
+                        && accepted(in library, f.result, 1)
+                        && accepted(in library, f.result, U64_MAX),
+                ),
+                Option::None => expect(inout tally, in "nonzero is declared", false),
+            }
+        },
+        Result::Err(_) => expect(inout tally, in "refined library parses", false),
+    }
+}
+
+pub fn views(inout tally: Tally)
+    eff [Ffi[BridgeMemory], Ffi[StdFs], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut d = declarations_new();
+    kafka(inout d);
+    match compile(in d, in "Record".as_bytes()) {
+        Result::Ok(layout) => kafka_views(inout tally, in layout),
+        Result::Err(_) => expect(inout tally, in "kafka layout", false),
+    }
+    for k in 0..3 {
+        let endian = if k == 0 {
+            Endian::Little
+        } else if k == 1 {
+            Endian::Big
+        } else {
+            Endian::Native
+        };
+        boundaries(inout tally, 8, endian);
+        boundaries(inout tally, 16, endian);
+        boundaries(inout tally, 32, endian);
+        boundaries(inout tally, 64, endian);
+    }
+    alignment(inout tally);
+    nested(inout tally);
+    paths(inout tally);
+    budgets(inout tally);
+    artifacts(inout tally);
+    refinements(inout tally);
+}

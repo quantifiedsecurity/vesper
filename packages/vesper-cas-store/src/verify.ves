@@ -1,0 +1,436 @@
+// Maintenance of a store: `sweep` removes abandoned staging files and
+// `verify_all` rehashes every object and revalidates every derivation record.
+use @vesper/cas-fs::{StoreDir, cfs_read_dir, cfs_remove_staged, cfs_unique_parts};
+use @vesper/loom-cas-codec::name::is_utf8;
+use self::store::{
+    CasStoreErr,
+    E_CORRUPT,
+    E_NOT_FOUND,
+    E_UNSAFE_LAYOUT,
+    ID_BYTES,
+    K_DIR,
+    OP_READ_DIR,
+    OP_REMOVE_STAGING,
+    begin,
+    byte,
+    copy_of,
+    domain_name,
+    fail_io,
+    join,
+    join_path,
+    kind_name,
+    meta_of,
+    new_meta,
+    not_found,
+    push_path,
+    raise,
+    raised,
+    read_record,
+    read_tree_checked,
+    rep_bytes,
+    rep_u64,
+    same,
+    sorted_names,
+    start_of,
+    starts_with,
+    under,
+    under2,
+    verify_object,
+    word,
+};
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+// A modification time whose nanoseconds are out of range is unknown.
+const MAX_NANOS: u32 = 999999999;
+
+// Whether the staging file last written at `m_s` seconds and `m_ns`
+// nanoseconds is at least `min_s` seconds and `min_ns` nanoseconds old at
+// `now`. A time that is unknown or in the future has no age, so it is old
+// only when no age is asked for.
+fn old_enough(m_s: i64, m_ns: u32, now: u64, min_s: u64, min_ns: u64) -> bool {
+    let now_s = now / NANOS_PER_SECOND;
+    let now_ns = now % NANOS_PER_SECOND;
+    if m_ns <= MAX_NANOS {
+        let ms = wrapping_u64(m_s);
+        let mns = widen_u64(m_ns);
+        if m_s < 0 {
+            return true;
+        }
+        if ms < now_s || (ms == now_s && mns <= now_ns) {
+            let mut age_s = now_s -% ms;
+            let mut age_ns = now_ns;
+            if now_ns < mns {
+                age_s = age_s -% 1;
+                age_ns = now_ns +% NANOS_PER_SECOND;
+            }
+            age_ns = age_ns -% mns;
+            return age_s > min_s || (age_s == min_s && age_ns >= min_ns);
+        }
+    }
+    min_s == 0 && min_ns == 0
+}
+
+// The entries of the directory `dir`.
+fn listing_of(inout r: ChunkSeq[u8], in dir: Slice[u8]) -> StoreDir
+    eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    let mut err: u64 = 0;
+    match cfs_read_dir(in dir, inout err) {
+        Option::Some(d) => d,
+        Option::None => {
+            fail_io(inout r, OP_READ_DIR, in dir, err);
+            raised[StoreDir]()
+        },
+    }
+}
+
+// `sweep_temporaries`: answers the number removed. `min_s`/`min_ns` is the
+// minimum age.
+pub fn sweep(inout r: ChunkSeq[u8], in root: Slice[u8], min_s: u64, min_ns: u64)
+    eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
+    let (_pid, _sequence, now) = cfs_unique_parts();
+    let tmp = under(in root, in "tmp".as_bytes());
+    let listing = listing_of(inout r, in tmp.as_slice());
+    let mut removed: u64 = 0;
+    let mut k: u64 = 0;
+    loop {
+        if k >= listing.ends.len() {
+            break;
+        }
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let path = under(in tmp.as_slice(), in listing.bytes[a..b]);
+        k = k +% 1;
+        let mut m = new_meta();
+        // Gone, or not a staging file.
+        if meta_of(in path.as_slice(), inout m) != 0 || m.kind == K_DIR {
+            continue;
+        }
+        if old_enough(m.mtime_s, m.mtime_ns, now, min_s, min_ns) {
+            let mut rerr: u64 = 0;
+            let status = cfs_remove_staged(in path.as_slice(), inout rerr);
+            if rerr == 0 {
+                removed = removed +% 1;
+            } else if !not_found(rerr) {
+                fail_io(inout r, OP_REMOVE_STAGING, in path.as_slice(), rerr);
+            }
+        }
+    }
+    begin(inout r);
+    rep_u64(inout r, removed);
+    r.push(0);
+}
+
+// The files of the shard directory `shard_path`, named `shard`: misplaced
+// ones are stray, the rest go to `paths`, each with its name's length in
+// `nlens`.
+fn shard_entries(
+    inout r: ChunkSeq[u8],
+    in shard_path: Slice[u8],
+    in shard: Slice[u8],
+    inout stray: ChunkSeq[u8],
+    inout stray_ends: ChunkSeq[u64],
+    inout paths: ChunkSeq[u8],
+    inout pends: ChunkSeq[u64],
+    inout nlens: ChunkSeq[u64],
+) eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    let listing = listing_of(inout r, in shard_path);
+    let mut k: u64 = 0;
+    loop {
+        if k >= listing.ends.len() {
+            break;
+        }
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let path = join_path(in shard_path, in listing.bytes[a..b]);
+        if starts_with(in listing.bytes[a..b], in shard) {
+            push_path(inout paths, inout pends, in path.as_slice());
+            nlens.push(b -% a);
+        } else {
+            push_path(inout stray, inout stray_ends, in path.as_slice());
+        }
+        k = k +% 1;
+    }
+}
+
+struct ShardPaths {
+    raw: ChunkSeq[u8],
+    raw_ends: ChunkSeq[u64],
+    raw_nlens: ChunkSeq[u64],
+}
+
+// `shard_files`: the `<base>/<aa>/<hex>` files, sorted by path, as
+// `paths` (with the name lengths `nlens`); anything misplaced is stray.
+fn shard_files(
+    inout r: ChunkSeq[u8],
+    in base: Slice[u8],
+    inout stray: ChunkSeq[u8],
+    inout stray_ends: ChunkSeq[u64],
+    inout paths: ChunkSeq[u8],
+    inout pends: ChunkSeq[u64],
+    inout nlens: ChunkSeq[u64],
+) eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    let mut staged = ShardPaths {
+        raw: ChunkSeq::new[u8](),
+        raw_ends: ChunkSeq::new[u64](),
+        raw_nlens: ChunkSeq::new[u64](),
+    };
+    let mut err: u64 = 0;
+    let listing = match cfs_read_dir(in base, inout err) {
+        Option::Some(d) => d,
+        Option::None => {
+            if not_found(err) {
+                return;
+            }
+            fail_io(inout r, OP_READ_DIR, in base, err);
+            raised[StoreDir]()
+        },
+    };
+    let mut k: u64 = 0;
+    loop {
+        if k >= listing.ends.len() {
+            break;
+        }
+        let a = start_of(in listing.ends.as_slice(), k);
+        let b = word(in listing.ends.as_slice(), k);
+        let shard_path = join_path(in base, in listing.bytes[a..b]);
+        let mut m = new_meta();
+        let is_dir = meta_of(in shard_path.as_slice(), inout m) == 0 && m.kind == K_DIR;
+        // `to_string_lossy` of a name that is not UTF-8 is never 2 bytes.
+        if !is_dir || (b -% a) != 2 || !is_utf8(in listing.bytes[a..b]) {
+            push_path(inout stray, inout stray_ends, in shard_path.as_slice());
+        } else {
+            shard_entries(
+                inout r,
+                in shard_path.as_slice(),
+                in listing.bytes[a..b],
+                inout stray,
+                inout stray_ends,
+                inout staged.raw,
+                inout staged.raw_ends,
+                inout staged.raw_nlens,
+            );
+        }
+        k = k +% 1;
+    }
+    let n = staged.raw_ends.len();
+    let order = sorted_names(in staged.raw.as_slice(), in staged.raw_ends.as_slice(), n);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let e = word(in order.as_slice(), i);
+        let a = start_of(in staged.raw_ends.as_slice(), e);
+        let b = word(in staged.raw_ends.as_slice(), e);
+        push_path(inout paths, inout pends, in staged.raw[a..b]);
+        nlens.push(word(in staged.raw_nlens.as_slice(), e));
+        i = i +% 1;
+    }
+}
+
+// `Digest::from_hex` of `text` into `out`: false when it is not 64
+// lowercase hex digits.
+fn digest_of_hex(in text: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    if text.len() != 64 {
+        return false;
+    }
+    r#out.truncate(0);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 64 {
+            return true;
+        }
+        let hi = hex_digit(byte(in text, i));
+        let lo = hex_digit(byte(in text, i +% 1));
+        if hi > 15 || lo > 15 {
+            return false;
+        }
+        r#out.push((hi *% 16) +% lo);
+        i = i +% 2;
+    }
+}
+
+fn hex_digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        b -% 48
+    } else if b >= 97 && b <= 102 {
+        b -% 87
+    } else {
+        255
+    }
+}
+
+fn rep_paths(inout r: ChunkSeq[u8], in paths: Slice[u8], in ends: Slice[u64]) {
+    rep_u64(inout r, ends.len());
+    let mut i: u64 = 0;
+    loop {
+        if i >= ends.len() {
+            break;
+        }
+        rep_bytes(inout r, in paths[start_of(in ends, i)..word(in ends, i)]);
+        i = i +% 1;
+    }
+}
+
+// Whether the stored tree `id` reads back and decodes (`read_tree` is ok).
+fn tree_readable(in root: Slice[u8], in id: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let ok = handle Fail[CasStoreErr] in {
+        let enc = read_tree_checked(inout t, in root, in id);
+        1
+    } with {
+        return v => v,
+        raise(_e, _k) => 0,
+    };
+    ok == 1
+}
+
+// `Store::verify_all`: the `StoreReport` (verified objects, the corrupt
+// object ids, verified derivations, the corrupt record paths, the stray
+// paths).
+pub fn verify_all(inout r: ChunkSeq[u8], in root: Slice[u8])
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[CasStoreErr]] {
+    let mut verified: u64 = 0;
+    let mut corrupt: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut stray: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut stray_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut digest: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](32);
+    let mut domain: u8 = 1;
+    loop {
+        if domain > 3 {
+            break;
+        }
+        let mut kind: u8 = 1;
+        loop {
+            if kind > 2 {
+                break;
+            }
+            let mut base = under2(in root, in "objects".as_bytes(), in "v1".as_bytes());
+            join(inout base, in domain_name(domain).as_bytes());
+            join(inout base, in kind_name(kind).as_bytes());
+            let mut paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut pends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut nlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            shard_files(
+                inout r,
+                in base.as_slice(),
+                inout stray,
+                inout stray_ends,
+                inout paths,
+                inout pends,
+                inout nlens,
+            );
+            let mut i: u64 = 0;
+            loop {
+                if i >= pends.len() {
+                    break;
+                }
+                let a = start_of(in pends.as_slice(), i);
+                let b = word(in pends.as_slice(), i);
+                let name_at = b -% word(in nlens.as_slice(), i);
+                if !digest_of_hex(in paths[name_at..b], inout digest) {
+                    push_path(inout stray, inout stray_ends, in paths[a..b]);
+                } else {
+                    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
+                    id.push(domain);
+                    id.push(kind);
+                    id.extend(in digest.as_slice());
+                    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    let failed = handle Fail[CasStoreErr] in {
+                        verify_object(inout t, in root, in id.as_slice());
+                        0
+                    } with {
+                        return v => v,
+                        raise(_e, _k) => 1,
+                    };
+                    // 0 verified, 1 corrupt, 2 gone.
+                    let mut verdict: u8 = 0;
+                    if failed != 0 {
+                        let code = byte(in t.as_slice(), t.len() -% 1);
+                        if code == E_CORRUPT || code == E_UNSAFE_LAYOUT {
+                            verdict = 1;
+                        } else if code == E_NOT_FOUND {
+                            verdict = 2;
+                        } else {
+                            r = copy_of(in t.as_slice());
+                            raise();
+                        }
+                    } else if kind == 2 && !tree_readable(in root, in id.as_slice()) {
+                        verdict = 1;
+                    }
+                    if verdict == 0 {
+                        verified = verified +% 1;
+                    } else if verdict == 1 {
+                        corrupt.extend(in id.as_slice());
+                    }
+                }
+                i = i +% 1;
+            }
+            kind = kind +% 1;
+        }
+        domain = domain +% 1;
+    }
+    let mut verified_drv: u64 = 0;
+    let mut bad: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut bad_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let base = under2(in root, in "derivations".as_bytes(), in "v1".as_bytes());
+    let mut paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut pends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut nlens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    shard_files(
+        inout r,
+        in base.as_slice(),
+        inout stray,
+        inout stray_ends,
+        inout paths,
+        inout pends,
+        inout nlens,
+    );
+    let mut i: u64 = 0;
+    loop {
+        if i >= pends.len() {
+            break;
+        }
+        let a = start_of(in pends.as_slice(), i);
+        let b = word(in pends.as_slice(), i);
+        let name_at = b -% word(in nlens.as_slice(), i);
+        if !digest_of_hex(in paths[name_at..b], inout digest) {
+            push_path(inout stray, inout stray_ends, in paths[a..b]);
+        } else {
+            let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut enc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let verdict = handle Fail[CasStoreErr] in {
+                read_record(
+                    inout t,
+                    in root,
+                    in digest.as_slice(),
+                    in paths[a..b],
+                    inout r#out,
+                    inout enc,
+                )
+            } with {
+                return v => v,
+                raise(_e, _k) => 3,
+            };
+            if verdict == 3 {
+                r = copy_of(in t.as_slice());
+                raise();
+            }
+            if verdict == 1 {
+                verified_drv = verified_drv +% 1;
+            } else if verdict == 2 {
+                push_path(inout bad, inout bad_ends, in paths[a..b]);
+            }
+        }
+        i = i +% 1;
+    }
+    begin(inout r);
+    rep_u64(inout r, verified);
+    rep_u64(inout r, corrupt.len() / ID_BYTES);
+    r.extend(in corrupt.as_slice());
+    rep_u64(inout r, verified_drv);
+    rep_paths(inout r, in bad.as_slice(), in bad_ends.as_slice());
+    rep_paths(inout r, in stray.as_slice(), in stray_ends.as_slice());
+    r.push(0);
+}

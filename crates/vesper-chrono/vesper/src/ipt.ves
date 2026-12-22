@@ -219,10 +219,12 @@ pub copy enum PtError {
     },
 }
 
-struct PtState {
+// Where a packet-by-packet decode stands. After an error it yields nothing.
+pub struct PtDecoder {
     pos: u64,
     last_ip: u64,
     synced: bool,
+    failed: bool,
 }
 
 fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
@@ -318,7 +320,7 @@ fn decode_cyc(in bytes: Slice[u8], offset: u64) -> Result[PtPacketAt, PtError] {
 }
 
 fn decode_extended(
-    inout st.{last_ip}: PtState,
+    inout st.{last_ip}: PtDecoder,
     in bytes: Slice[u8],
     offset: u64,
 ) -> Result[PtPacketAt, PtError] {
@@ -421,7 +423,7 @@ fn decode_extended(
 }
 
 fn decode_one(
-    inout st.{last_ip, pos}: PtState,
+    inout st.{last_ip, pos}: PtDecoder,
     in bytes: Slice[u8],
 ) -> Result[PtPacketAt, PtError] {
     let offset = st.pos;
@@ -546,27 +548,81 @@ fn is_pad_or_psb(in p: PtPacket) -> u8 {
     }
 }
 
-fn decode_from(in bytes: Slice[u8], start: u64) -> Result[ChunkSeq[PtPacketAt], PtError] {
-    let mut st = PtState { pos: start, last_ip: 0, synced: false };
-    let mut r#out: ChunkSeq[PtPacketAt] = ChunkSeq::new();
+fn decoder_at(start: u64) -> PtDecoder {
+    PtDecoder { pos: start, last_ip: 0, synced: false, failed: false }
+}
+
+// Reads a stream that starts at a PSB or pads before one.
+pub fn pt_decoder() -> PtDecoder { decoder_at(0) }
+
+fn first_psb(in bytes: Slice[u8]) -> Result[u64, PtError] {
+    let mut i: u64 = 0;
     loop {
-        if st.pos >= bytes.len() {
+        if i >= bytes.len() {
             break;
         }
-        let pkt = match decode_one(inout st, in bytes) {
-            Result::Ok(v) => v,
-            Result::Err(e) => return Result::Err(e),
-        };
-        if !st.synced {
-            let kind_tag = is_pad_or_psb(in pkt.packet);
-            if kind_tag == 2 {
-                st.synced = true;
-            } else if kind_tag == 0 {
-                return Result::Err(PtError::PtNotSynchronized { offset: pkt.offset });
-            }
+        if is_psb_at(in bytes, i) {
+            return Result::Ok(i);
         }
-        st.pos = st.pos +% pkt.len;
-        r#out.push(sink pkt);
+        i = i +% 1;
+    }
+    Result::Err(PtError::NoPsb)
+}
+
+// Reads from the first PSB of `bytes`, which every later call takes too.
+pub fn pt_decoder_from_psb(in bytes: Slice[u8]) -> Result[PtDecoder, PtError] {
+    match first_psb(in bytes) {
+        Result::Ok(at) => Result::Ok(decoder_at(at)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// The next packet of `bytes`, or none at the end. A caller keeps every packet
+// before a malformed or truncated one.
+pub fn next_packet(
+    inout d: PtDecoder,
+    in bytes: Slice[u8],
+) -> Result[Option[PtPacketAt], PtError] {
+    if d.failed || d.pos >= bytes.len() {
+        return Result::Ok(Option::None);
+    }
+    let pkt = match decode_one(inout d, in bytes) {
+        Result::Ok(v) => v,
+        Result::Err(e) => {
+            d.failed = true;
+            return Result::Err(e);
+        }
+    };
+    if !d.synced {
+        let kind_tag = is_pad_or_psb(in pkt.packet);
+        if kind_tag == 2 {
+            d.synced = true;
+        } else if kind_tag == 0 {
+            d.failed = true;
+            return Result::Err(PtError::PtNotSynchronized { offset: pkt.offset });
+        }
+    }
+    d.pos = d.pos +% pkt.len;
+    Result::Ok(Option::Some(sink pkt))
+}
+
+fn decode_from(in bytes: Slice[u8], start: u64) -> Result[ChunkSeq[PtPacketAt], PtError] {
+    let mut d = decoder_at(start);
+    let mut r#out: ChunkSeq[PtPacketAt] = ChunkSeq::new();
+    loop {
+        match next_packet(inout d, in bytes) {
+            Result::Ok(found) => {
+                match found {
+                    Option::Some(pkt) => {
+                        r#out.push(sink pkt);
+                    }
+                    Option::None => {
+                        break;
+                    }
+                }
+            }
+            Result::Err(e) => return Result::Err(e),
+        }
     }
     Result::Ok(r#out)
 }
@@ -576,15 +632,8 @@ pub fn decode_packets(in bytes: Slice[u8]) -> Result[ChunkSeq[PtPacketAt], PtErr
 }
 
 pub fn decode_packets_from_psb(in bytes: Slice[u8]) -> Result[ChunkSeq[PtPacketAt], PtError] {
-    let mut i: u64 = 0;
-    loop {
-        if i >= bytes.len() {
-            break;
-        }
-        if is_psb_at(in bytes, i) {
-            return decode_from(in bytes, i);
-        }
-        i = i +% 1;
+    match first_psb(in bytes) {
+        Result::Ok(at) => decode_from(in bytes, at),
+        Result::Err(e) => Result::Err(e),
     }
-    Result::Err(PtError::NoPsb)
 }

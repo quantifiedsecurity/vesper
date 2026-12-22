@@ -1,0 +1,711 @@
+// Writers in separate processes: the test starts its own executable, holds the
+// children at a gate until all of them run, and reads what each did from its
+// exit status.
+use self::support::{
+    ARTIFACT,
+    ID_BYTES,
+    le64_at,
+    Checks,
+    SOURCE,
+    Scratch,
+    byte,
+    bytes_of,
+    check,
+    code,
+    copy_of,
+    corrupt_byte,
+    discard,
+    exists,
+    file_is,
+    file_size,
+    filled,
+    identity,
+    open_root,
+    path_of,
+    push_number,
+    push_text,
+    read_file,
+    reply_id,
+    reply_newly,
+    same,
+    scratch,
+    write_file,
+    BLOB,
+    ok,
+};
+use @vesper-std/env::{current_exe_bytes, var_bytes};
+use @vesper-std/fs::IoError;
+use @vesper-std/process::{
+    ProcChild,
+    command_path,
+    env_bytes,
+    pipe_input,
+    read_wait,
+    release,
+    spawn,
+    stdin_handle,
+};
+use @vesper/cas-fs::{StoreFile, cfs_read, cfs_read_dir};
+use @vesper/cas-store::{
+    store_lookup_derivation,
+    store_materialize,
+    store_publish_derivation,
+    store_put_stream,
+};
+use @vesper/cas-store::store::{E_DERIVATION_CONFLICT, object_path};
+use self::derivations::{AS_STORED, Fixture, finds, fixture, inputs, lookup, publish, recorded};
+use self::objects::{is_clean, put, put_text, quarantined, reads, staged, swept, verify_all};
+use self::transfer::{
+    closure,
+    closure_pack,
+    defaults,
+    derivation_over,
+    export,
+    import,
+    payload,
+    publish_closure,
+};
+
+// The variables a child is given.
+const MODE: Str = "VESPER_CAS_CHILD";
+const ROOT: Str = "VESPER_CAS_CHILD_ROOT";
+const GATE: Str = "VESPER_CAS_CHILD_GATE";
+const INDEX: Str = "VESPER_CAS_CHILD_INDEX";
+const DATA: Str = "VESPER_CAS_CHILD_DATA";
+const EXPECTED: Str = "VESPER_CAS_CHILD_EXPECTED";
+const WORK: Str = "VESPER_CAS_CHILD_WORK";
+
+// A child's exit statuses, besides the counts it reports.
+const CHILD_FAILED: u64 = 100;
+const PUBLISHED: u64 = 1;
+const ALREADY: u64 = 0;
+const CONFLICTED: u64 = 2;
+
+const GATE_POLLS: u64 = 60000;
+const POLL_MILLIS: u64 = 1;
+const POLL_MILLIS_SIGNED: i64 = 1;
+const WAIT_POLLS: u64 = 120000;
+const SEND_MILLIS: u64 = 60000;
+const SHARED_BYTES: u64 = 300000;
+const SHARED_FILL: u8 = 90;
+const REPAIR_BYTES: u64 = 100000;
+const REPAIR_FILL: u8 = 66;
+const REPAIR_FLIP_AT: u64 = 10;
+const STREAM_BYTES: u64 = 100000;
+const STREAM_FILL: u8 = 119;
+const WRITERS: u64 = 16;
+const ROUNDS: u64 = 8;
+const PUBLISHERS: u64 = 12;
+const REPAIRERS: u64 = 8;
+const REPAIR_TRIALS: u64 = 20;
+const IMPORTERS: u64 = 8;
+const PACK_LIMIT: u64 = 1048576;
+const STANDARD_INPUT: i32 = 0;
+const CHUNK_BYTES: u64 = 65536;
+const COPY_ONLY: u8 = 1;
+// Where an import report holds the objects it inserted, after the root id.
+const INSERTED_WORD: u64 = 24;
+const UNKNOWN_COUNT: u64 = 18446744073709551615;
+
+pub fn is_child() -> bool eff [Ffi[StdEnv]] {
+    var_bytes(in MODE).is_some()
+}
+
+fn variable(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => value,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..text.len() {
+        value = value *% 10 +% widen_u64(byte(in text, k) -% 48);
+    }
+    value
+}
+
+// Everything on the standard input.
+fn read_input() -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut chunk = filled(CHUNK_BYTES, 0);
+    let mut err: u64 = 0;
+    loop {
+        let n = cfs_read(
+            in StoreFile { fd: STANDARD_INPUT },
+            inout chunk.as_slice_mut(),
+            inout err,
+        );
+        if err != 0 || n == 0 || bytes.len() > PACK_LIMIT {
+            break;
+        }
+        bytes.extend(in chunk[0..n]);
+    }
+    bytes
+}
+
+// Wait until the parent has started every child. The parent writes nothing to
+// the standard input, so each read of it is a pause of at most `POLL_MILLIS`.
+fn pass_gate() -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let gate = variable(in GATE);
+    let mut unused = filled(1, 0);
+    for _ in 0..GATE_POLLS {
+        if exists(in gate.as_slice()) {
+            return true;
+        }
+        let _ = read_wait(stdin_handle(), inout unused.as_slice_mut(), POLL_MILLIS_SIGNED);
+    }
+    false
+}
+
+fn shared_bytes() -> ChunkSeq[u8] {
+    filled(SHARED_BYTES, SHARED_FILL)
+}
+
+// Store the shared object and one of its own, round after round: the times
+// this child stored the shared one first.
+fn write_rounds(in root: Slice[u8], index: u64) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let shared = shared_bytes();
+    let mut first: u64 = 0;
+    for round in 0..ROUNDS {
+        let a = put(in root, ARTIFACT, in shared.as_slice());
+        if !ok(in a) {
+            return CHILD_FAILED;
+        }
+        if reply_newly(in a) {
+            first = first +% 1;
+        }
+        let mut own = bytes_of(in "writer ");
+        push_number(inout own, index);
+        push_text(inout own, in " round ");
+        push_number(inout own, widen_u64(round));
+        if !reply_newly(in put(in root, ARTIFACT, in own.as_slice())) {
+            return CHILD_FAILED;
+        }
+    }
+    first
+}
+
+// Publish one of two outputs for the fixture's inputs.
+fn publish_output(in root: Slice[u8], index: u64) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let f = fixture(in root);
+    let enc = inputs(in f, AS_STORED);
+    let output = if (index & 1) == 0 {
+        copy_of(in f.first.as_slice())
+    } else {
+        copy_of(in f.second.as_slice())
+    };
+    let reply = publish(in root, enc, output);
+    if recorded(in reply) {
+        PUBLISHED
+    } else if ok(in reply) {
+        ALREADY
+    } else if code(reply) == E_DERIVATION_CONFLICT {
+        CONFLICTED
+    } else {
+        CHILD_FAILED
+    }
+}
+
+fn repair_bytes() -> ChunkSeq[u8] {
+    filled(REPAIR_BYTES, REPAIR_FILL)
+}
+
+fn repair_object(in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let bytes = repair_bytes();
+    let reply = put(in root, SOURCE, in bytes.as_slice());
+    if !ok(in reply) {
+        CHILD_FAILED
+    } else if reply_newly(in reply) {
+        1
+    } else {
+        0
+    }
+}
+
+// Import the pack in `DATA`: the objects it inserted.
+fn import_file(in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let file = variable(in DATA);
+    let wire = read_file(in file.as_slice());
+    let expected = variable(in EXPECTED);
+    let done = import(in root, in expected.as_slice(), in wire.as_slice(), defaults());
+    if !ok(in done) {
+        return CHILD_FAILED;
+    }
+    le64_at(in done.as_slice(), ID_BYTES +% INSERTED_WORD)
+}
+
+// Export the closure named by `EXPECTED` to the file `DATA`.
+fn export_file(in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[Blake3], Ffi[StdEnv]] {
+    let file = variable(in DATA);
+    let expected = variable(in EXPECTED);
+    let wire = payload(export(in root, in expected.as_slice(), defaults()));
+    if wire.len() == 0 || !write_file(in file.as_slice(), in wire.as_slice()) {
+        return CHILD_FAILED;
+    }
+    0
+}
+
+// Import the pack on the standard input and materialize it at `WORK`.
+fn import_pipe(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let wire = read_input();
+    let expected = variable(in EXPECTED);
+    let done = import(in path, in expected.as_slice(), in wire.as_slice(), defaults());
+    if !ok(in done) {
+        return CHILD_FAILED;
+    }
+    let root = open_root(in path);
+    let work = variable(in WORK);
+    let parent = variable(in DATA);
+    let made = store_materialize(
+        in root.as_slice(),
+        true,
+        in expected.as_slice(),
+        in work.as_slice(),
+        in parent.as_slice(),
+        COPY_ONLY,
+        true,
+    );
+    if ok(in made) { 0 } else { CHILD_FAILED }
+}
+
+pub fn run_child() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mode = variable(in MODE);
+    let root = variable(in ROOT);
+    let text = variable(in INDEX);
+    let index = number_of(in text.as_slice());
+    let m = mode.as_slice();
+    if same(in m, in "hang".as_bytes()) {
+        // Stream the standard input; the parent kills this process before
+        // it ends.
+        let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let _ = store_put_stream(
+            in root.as_slice(),
+            true,
+            ARTIFACT,
+            in StoreFile { fd: STANDARD_INPUT },
+            false,
+            in none.as_slice(),
+        );
+        return CHILD_FAILED;
+    }
+    if same(in m, in "import-pipe".as_bytes()) {
+        return import_pipe(in root.as_slice());
+    }
+    if !pass_gate() {
+        return CHILD_FAILED;
+    }
+    if same(in m, in "write".as_bytes()) {
+        // Each writer opens the store itself, so the first creates it.
+        let opened = open_root(in root.as_slice());
+        write_rounds(in opened.as_slice(), index)
+    } else if same(in m, in "publish".as_bytes()) {
+        publish_output(in root.as_slice(), index)
+    } else if same(in m, in "repair".as_bytes()) {
+        repair_object(in root.as_slice())
+    } else if same(in m, in "import".as_bytes()) {
+        import_file(in root.as_slice())
+    } else if same(in m, in "export".as_bytes()) {
+        export_file(in root.as_slice())
+    } else {
+        CHILD_FAILED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The parent.
+
+// What the children of one run share.
+struct Job {
+    mode: ChunkSeq[u8],
+    root: ChunkSeq[u8],
+    gate: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+    expected: ChunkSeq[u8],
+    work: ChunkSeq[u8],
+}
+
+fn job(in s: Scratch, in mode: Str, in root: Slice[u8], in run: Str) -> Job {
+    let mut gate = path_of(in s.dir.as_slice(), in "gate-");
+    push_text(inout gate, in run);
+    Job {
+        mode: bytes_of(in mode),
+        root: copy_of(in root),
+        gate,
+        data: ChunkSeq::new[u8](),
+        expected: ChunkSeq::new[u8](),
+        work: ChunkSeq::new[u8](),
+    }
+}
+
+fn start(in j: Job, index: u64) -> Result[ProcChild, IoError]
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let exe = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    let mut command = command_path(in exe.as_slice());
+    let mut number: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_number(inout number, index);
+    env_bytes(inout command, in MODE, in j.mode.as_slice());
+    env_bytes(inout command, in ROOT, in j.root.as_slice());
+    env_bytes(inout command, in GATE, in j.gate.as_slice());
+    env_bytes(inout command, in INDEX, in number.as_slice());
+    env_bytes(inout command, in DATA, in j.data.as_slice());
+    env_bytes(inout command, in EXPECTED, in j.expected.as_slice());
+    env_bytes(inout command, in WORK, in j.work.as_slice());
+    let _ = pipe_input(inout command);
+    spawn(sink command)
+}
+
+// The exit status of a child that ends by itself, waiting a bounded time.
+fn status_of_child(inout child: ProcChild) -> u64 eff [Ffi[StdProcess]] {
+    for _ in 0..WAIT_POLLS {
+        match child.wait_timeout(POLL_MILLIS) {
+            Result::Ok(Option::None) => {},
+            Result::Ok(Option::Some(status)) => {
+                if status.exited {
+                    return wrapping_u64(status.code);
+                }
+                return CHILD_FAILED;
+            },
+            Result::Err(_) => return CHILD_FAILED,
+        }
+    }
+    let _ = child.kill_tree();
+    CHILD_FAILED
+}
+
+// Start children `index..count`, open the gate once all of them run, and
+// record each one's exit status.
+fn crowd(in j: Job, index: u64, count: u64, inout statuses: ChunkSeq[u64])
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    if index == count {
+        let _ = write_file(in j.gate.as_slice(), in "go".as_bytes());
+        return;
+    }
+    let mut child = match start(in j, index) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            let _ = write_file(in j.gate.as_slice(), in "go".as_bytes());
+            return;
+        },
+    };
+    crowd(in j, index +% 1, count, inout statuses);
+    let status = status_of_child(inout child);
+    let _ = statuses.try_set(index, status);
+    release(sink child);
+}
+
+fn run(in j: Job, count: u64) -> ChunkSeq[u64] eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let mut statuses: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    statuses.resize(count, CHILD_FAILED);
+    crowd(in j, 0, count, inout statuses);
+    statuses
+}
+
+// The sum of the counts the children report; unknown when one failed.
+fn total(in statuses: ChunkSeq[u64]) -> u64 {
+    let mut sum: u64 = 0;
+    for k in 0..statuses.len() {
+        let status = statuses.try_get(k).unwrap_or(CHILD_FAILED);
+        if status >= CHILD_FAILED {
+            return UNKNOWN_COUNT;
+        }
+        sum = sum +% status;
+    }
+    sum
+}
+
+fn writers(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let path = path_of(in s.dir.as_slice(), in "fresh");
+    let j = job(in s, in "write", in path.as_slice(), in "write");
+    // The children create the store themselves.
+    check(inout c, total(run(in j, WRITERS)) == 1, 1300);
+    let root = open_root(in path.as_slice());
+    let shared = shared_bytes();
+    let id = identity(ARTIFACT, BLOB, in shared.as_slice());
+    check(inout c, reads(in root.as_slice(), id, in shared.as_slice()), 1301);
+    let report = verify_all(in root.as_slice());
+    check(inout c, is_clean(in report) && report.verified == 1 +% WRITERS *% ROUNDS, 1302);
+    check(inout c, staged(in root.as_slice()) == 0, 1303);
+    discard(in s);
+}
+
+// Whether every child's status agrees with the output the store holds, and
+// exactly one of them recorded it.
+fn agreed(in statuses: ChunkSeq[u64], in found: ChunkSeq[u8], in f: Fixture) -> bool {
+    let first_won = finds(in found, copy_of(in f.first.as_slice()));
+    let second_won = finds(in found, copy_of(in f.second.as_slice()));
+    if first_won == second_won {
+        return false;
+    }
+    let mut published: u64 = 0;
+    for k in 0..statuses.len() {
+        let status = statuses.try_get(k).unwrap_or(CHILD_FAILED);
+        let same_output = if (k & 1) == 0 { first_won } else { second_won };
+        if status == CONFLICTED {
+            if same_output {
+                return false;
+            }
+        } else if status == PUBLISHED || status == ALREADY {
+            if !same_output {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if status == PUBLISHED {
+            published = published +% 1;
+        }
+    }
+    published == 1
+}
+
+fn publishers(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let f = fixture(in root);
+    let enc = inputs(in f, AS_STORED);
+    let j = job(in s, in "publish", in root, in "publish");
+    let statuses = run(in j, PUBLISHERS);
+    check(inout c, agreed(in statuses, lookup(in root, enc), in f), 1310);
+    let report = verify_all(in root);
+    check(inout c, is_clean(in report), 1311);
+    discard(in s);
+}
+
+// Many processes find one corrupt record and repair it with different
+// outputs: one repair wins and only the corrupt record is set aside.
+fn record_repairs(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut all = true;
+    for _ in 0..REPAIR_TRIALS {
+        let s = scratch(inout c);
+        let root = s.root.as_slice();
+        let f = fixture(in root);
+        let enc = inputs(in f, AS_STORED);
+        let third = reply_id(put_text(in root, ARTIFACT, in "object code C"));
+        let done = publish(in root, enc, third);
+        let records = path_of(in root, in "derivations/v1");
+        let record = only_file(in records.as_slice());
+        let size = file_size(in record.as_slice());
+        let harmed = recorded(in done) && corrupt_byte(in record.as_slice(), size -% 1);
+        let j = job(in s, in "publish", in root, in "repair");
+        let statuses = run(in j, REPAIRERS);
+        all = all
+            && harmed
+            && agreed(in statuses, lookup(in root, enc), in f)
+            && quarantined(in root) == 1;
+        discard(in s);
+    }
+    check(inout c, all, 1320);
+}
+
+// The one file two directory levels down from `dir`.
+fn only_file(in dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let mut path = copy_of(in dir);
+    for _ in 0..2 {
+        match cfs_read_dir(in path.as_slice(), inout err) {
+            Option::Some(listing) => {
+                let end = listing.ends.try_get(0).unwrap_or(0);
+                path.push(47);
+                path.extend(in listing.bytes[0..end]);
+            },
+            Option::None => {},
+        }
+    }
+    path
+}
+
+fn object_repairs(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut all = true;
+    let bytes = repair_bytes();
+    let id = identity(SOURCE, BLOB, in bytes.as_slice());
+    for _ in 0..REPAIR_TRIALS {
+        let s = scratch(inout c);
+        let root = s.root.as_slice();
+        let stored = put(in root, SOURCE, in bytes.as_slice());
+        let object = object_path(in root, in id.as_slice());
+        let harmed = reply_newly(in stored) && corrupt_byte(in object.as_slice(), REPAIR_FLIP_AT);
+        let j = job(in s, in "repair", in root, in "repair");
+        let first = total(run(in j, REPAIRERS));
+        all = all
+            && harmed
+            && first == 1
+            && reads(in root, copy_of(in id.as_slice()), in bytes.as_slice())
+            && quarantined(in root) == 1;
+        discard(in s);
+    }
+    check(inout c, all, 1330);
+}
+
+// Concurrent imports of one closure insert each object once, and carry no
+// derivation with them.
+fn importers(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let source = s.root.as_slice();
+    let f = closure(ARTIFACT);
+    check(inout c, publish_closure(in source, in f), 1340);
+    let enc = derivation_over(in "artifact", in f.root.id.as_slice());
+    let done = store_publish_derivation(
+        in source,
+        true,
+        in enc.as_slice(),
+        in f.root.id.as_slice(),
+    );
+    check(inout c, recorded(in done), 1341);
+    let wire = closure_pack(in f);
+    let file = path_of(in s.dir.as_slice(), in "closure.pack");
+    check(inout c, write_file(in file.as_slice(), in wire.as_slice()), 1342);
+    let path = path_of(in s.dir.as_slice(), in "concurrent");
+    let mut j = job(in s, in "import", in path.as_slice(), in "import");
+    j.data = copy_of(in file.as_slice());
+    j.expected = copy_of(in f.root.id.as_slice());
+    check(inout c, total(run(in j, IMPORTERS)) == 4, 1343);
+    let destination = open_root(in path.as_slice());
+    let report = verify_all(in destination.as_slice());
+    check(inout c, is_clean(in report) && report.verified == 4 && report.derivations == 0, 1344);
+    let absent = store_lookup_derivation(in destination.as_slice(), in enc.as_slice());
+    check(inout c, ok(in absent) && absent.try_get(0) == Option::Some(0), 1345);
+    let kept = store_lookup_derivation(in source, in enc.as_slice());
+    check(inout c, finds(in kept, copy_of(in f.root.id.as_slice())), 1346);
+    discard(in s);
+}
+
+// A writer killed while it streams leaves only its staging file, which a
+// sweep removes.
+fn killed_writer(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let before = verify_all(in root);
+    let j = job(in s, in "hang", in root, in "hang");
+    let mut child = match start(in j, 0) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            check(inout c, false, 1350);
+            return;
+        },
+    };
+    let bytes = filled(STREAM_BYTES, STREAM_FILL);
+    let sent = match child.send_input(in bytes.as_slice(), SEND_MILLIS) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    check(inout c, sent, 1351);
+    let mut started = false;
+    for _ in 0..WAIT_POLLS {
+        if staged_bytes(in root) > 0 {
+            started = true;
+            break;
+        }
+        match child.wait_timeout(POLL_MILLIS) {
+            Result::Ok(Option::None) => {},
+            _ => break,
+        }
+    }
+    check(inout c, started, 1352);
+    let killed = match child.kill_tree() {
+        Result::Ok(status) => !status.exited,
+        Result::Err(_) => false,
+    };
+    check(inout c, killed, 1353);
+    release(sink child);
+    let after = verify_all(in root);
+    check(inout c, is_clean(in after) && after.verified == before.verified, 1354);
+    check(inout c, staged(in root) == 1, 1355);
+    check(inout c, ok(in put_text(in root, ARTIFACT, in "after crash")), 1356);
+    check(inout c, swept(in root, 0) == 1 && staged(in root) == 0, 1357);
+    discard(in s);
+}
+
+// The bytes of the files being staged.
+fn staged_bytes(in root: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let staging = path_of(in root, in "tmp");
+    let mut err: u64 = 0;
+    let mut sum: u64 = 0;
+    match cfs_read_dir(in staging.as_slice(), inout err) {
+        Option::Some(listing) => {
+            let mut from: u64 = 0;
+            for k in 0..listing.ends.len() {
+                let end = listing.ends.try_get(k).unwrap_or(0);
+                let mut path = copy_of(in staging.as_slice());
+                path.push(47);
+                path.extend(in listing.bytes[from..end]);
+                from = end;
+                sum = sum +% file_size(in path.as_slice());
+            }
+        },
+        Option::None => {},
+    }
+    sum
+}
+
+// One process exports a closure to a file and another imports it from a pipe
+// and materializes it.
+fn separate_processes(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let source = s.root.as_slice();
+    let f = closure(SOURCE);
+    check(inout c, publish_closure(in source, in f), 1360);
+    let file = path_of(in s.dir.as_slice(), in "closure.pack");
+    let mut exporter = job(in s, in "export", in source, in "export");
+    exporter.data = copy_of(in file.as_slice());
+    exporter.expected = copy_of(in f.root.id.as_slice());
+    check(inout c, total(run(in exporter, 1)) == 0, 1361);
+    let wire = closure_pack(in f);
+    check(inout c, file_is(in file.as_slice(), in wire.as_slice()), 1362);
+    let destination = path_of(in s.dir.as_slice(), in "destination");
+    let work = path_of(in s.dir.as_slice(), in "workspace");
+    let mut into = job(in s, in "import-pipe", in destination.as_slice(), in "pipe");
+    into.expected = copy_of(in f.root.id.as_slice());
+    into.data = copy_of(in s.dir.as_slice());
+    into.work = copy_of(in work.as_slice());
+    let piped = match start(in into, 0) {
+        Result::Ok(c) => {
+            let mut child = c;
+            let sent = match child.send_input(in wire.as_slice(), SEND_MILLIS) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            };
+            child.close_input();
+            let status = status_of_child(inout child);
+            release(sink child);
+            sent && status == 0
+        },
+        Result::Err(_) => false,
+    };
+    check(inout c, piped, 1363);
+    let root = open_root(in destination.as_slice());
+    let again = payload(export(in root.as_slice(), in f.root.id.as_slice(), defaults()));
+    check(inout c, same(in again.as_slice(), in wire.as_slice()), 1364);
+    let plain = path_of(in work.as_slice(), in "a/plain.txt");
+    let executable = path_of(in work.as_slice(), in "z/run.bin");
+    check(inout c, file_is(in plain.as_slice(), in f.plain.bytes.as_slice()), 1365);
+    check(inout c, file_is(in executable.as_slice(), in f.executable.bytes.as_slice()), 1366);
+    discard(in s);
+}
+
+pub fn process_checks(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    writers(inout c);
+    publishers(inout c);
+    record_repairs(inout c);
+    object_repairs(inout c);
+    importers(inout c);
+    killed_writer(inout c);
+    separate_processes(inout c);
+}

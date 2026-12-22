@@ -1,0 +1,606 @@
+// Identities, ingestion, readback, corruption and repair, staging residue,
+// verification of a whole store and its layout.
+use self::support::{
+    ARTIFACT,
+    BLOB,
+    Checks,
+    ENTRY_FILE,
+    ID_BYTES,
+    INTERFACE,
+    SOURCE,
+    TREE,
+    blob,
+    byte,
+    check,
+    code,
+    copy_of,
+    corrupt_byte,
+    discard,
+    empty_tree,
+    encode,
+    entry,
+    entry_count,
+    entry_kind,
+    exists,
+    file_is,
+    filled,
+    identity,
+    le64_at,
+    link_to,
+    make_dir,
+    mode_of,
+    new_tree,
+    ok,
+    open_root,
+    overwrite,
+    path_of,
+    push_text,
+    remove_file,
+    reply_id,
+    reply_newly,
+    reply_reused,
+    reply_size,
+    same,
+    scratch,
+    set_length,
+    status_of,
+    write_file,
+};
+use @vesper/cas-fs::{StoreFile, cfs_close, cfs_write};
+use @vesper/cas-store::{
+    store_contains,
+    store_open,
+    store_put_blob,
+    store_put_blob_expected,
+    store_put_stream,
+    store_put_tree,
+    store_read,
+    store_sweep,
+    store_verify,
+    store_verify_all,
+};
+use @vesper/cas-store::report::{error_text_of, push_id};
+use @vesper/cas-store::store::{
+    E_CORRUPT,
+    E_DIGEST_MISMATCH,
+    E_IO,
+    E_NOT_FOUND,
+    E_SIZE_MISMATCH,
+    E_UNSAFE_LAYOUT,
+    E_WRONG_KIND,
+    object_path,
+};
+use @vesper/loom-cas-codec::IdErr;
+use @vesper/loom-cas-codec::id::parse_id;
+
+const BIG_BYTES: u64 = 100000;
+const HOUR_SECONDS: u64 = 3600;
+const CUT_BYTES: i64 = 50000;
+const STREAM_BYTES: u64 = 60000;
+const STREAM_FILL: u8 = 171;
+const BAD_DESCRIPTOR: i32 = -1;
+const NONBLOCKING: i32 = 2048;
+const VERIFIED_AT: u64 = 0;
+const CORRUPT_AT: u64 = 8;
+
+// The report of `store_verify_all`.
+pub struct Report {
+    pub verified: u64,
+    pub corrupt: ChunkSeq[u8],
+    pub derivations: u64,
+    pub bad_records: u64,
+    pub stray: u64,
+}
+
+pub fn verify_all(in root: Slice[u8]) -> Report eff [Ffi[StdFs], Ffi[Blake3]] {
+    let reply = store_verify_all(in root);
+    let mut report = Report {
+        verified: 18446744073709551615,
+        corrupt: ChunkSeq::new[u8](),
+        derivations: 0,
+        bad_records: 0,
+        stray: 0,
+    };
+    if reply.len() == 0 || reply.try_get(reply.len() -% 1).unwrap_or(1) != 0 {
+        return report;
+    }
+    let r = reply.as_slice();
+    report.verified = le64_at(in r, VERIFIED_AT);
+    let corrupt = le64_at(in r, CORRUPT_AT);
+    let mut at = CORRUPT_AT +% 8;
+    report.corrupt.extend(in r[at..(at +% (corrupt *% ID_BYTES))]);
+    at = at +% (corrupt *% ID_BYTES);
+    report.derivations = le64_at(in r, at);
+    report.bad_records = le64_at(in r, at +% 8);
+    at = at +% 16;
+    for _ in 0..report.bad_records {
+        at = at +% (le64_at(in r, at) +% 8);
+    }
+    report.stray = le64_at(in r, at);
+    report
+}
+
+pub fn is_clean(in report: Report) -> bool {
+    report.corrupt.len() == 0 && report.bad_records == 0 && report.stray == 0
+}
+
+fn text_is(in id: ChunkSeq[u8], in expected: Str) -> bool {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout shown, in id.as_slice());
+    same(in shown.as_slice(), in expected.as_bytes())
+}
+
+pub fn message_is(in reply: ChunkSeq[u8], in expected: Str) -> bool eff [Ffi[StdFs]] {
+    let text = error_text_of(in reply.as_slice());
+    same(in text.as_slice(), in expected.as_bytes())
+}
+
+pub fn put(in root: Slice[u8], domain: u8, in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    store_put_blob(in root, true, domain, in bytes)
+}
+
+pub fn put_text(in root: Slice[u8], domain: u8, in text: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    put(in root, domain, in text.as_bytes())
+}
+
+pub fn holds(in root: Slice[u8], in id: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let reply = store_contains(in root, in id.as_slice());
+    reply.try_get(0) == Option::Some(1)
+}
+
+pub fn reads(in root: Slice[u8], in id: ChunkSeq[u8], in expected: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    let reply = store_read(in root, in id.as_slice(), byte(in id.as_slice(), 1));
+    if reply.len() == 0 || reply.try_get(reply.len() -% 1) != Option::Some(0) {
+        return false;
+    }
+    same(in reply[0..(reply.len() -% 1)], in expected)
+}
+
+pub fn read_code(in root: Slice[u8], in id: ChunkSeq[u8]) -> u8 eff [Ffi[StdFs], Ffi[Blake3]] {
+    let reply = store_read(in root, in id.as_slice(), byte(in id.as_slice(), 1));
+    code(in reply)
+}
+
+pub fn path_in(in root: Slice[u8], in id: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    object_path(in root, in id.as_slice())
+}
+
+pub fn staged(in root: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let tmp = path_of(in root, in "tmp");
+    entry_count(in tmp.as_slice())
+}
+
+pub fn quarantined(in root: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let dir = path_of(in root, in "quarantine");
+    entry_count(in dir.as_slice())
+}
+
+pub fn swept(in root: Slice[u8], seconds: u64) -> u64 eff [Ffi[StdFs], Ffi[CasSys]] {
+    let reply = store_sweep(in root, seconds, 0);
+    le64_at(in reply.as_slice(), 0)
+}
+
+// The pinned identities: a change here is a schema change.
+fn identities(inout c: Checks) eff [Ffi[Blake3]] {
+    check(
+        inout c,
+        text_is(
+            in blob(SOURCE, in "vesper"),
+            in "b3v1:source:blob:f9d86c28af87cdf6ceec016efdfb89ed94391ba12041d48c887075289f94aabe",
+        ),
+        101,
+    );
+    check(
+        inout c,
+        text_is(
+            in blob(INTERFACE, in "vesper"),
+            in "b3v1:interface:blob:b3f96a3ec1be1e0fdb7389b92cbc8afe5f34f490aaaa4d22bf56bc26588c031b",
+        ),
+        102,
+    );
+    check(
+        inout c,
+        text_is(
+            in blob(ARTIFACT, in "vesper"),
+            in "b3v1:artifact:blob:db1f99cf072c68667d55e4f23ef619ff770f7796769c41562298291aa8c46ac0",
+        ),
+        103,
+    );
+    let mut t = new_tree();
+    let main = blob(SOURCE, in "fn main() {}\n");
+    entry(inout t, in "main.vsp", ENTRY_FILE, in main, 13);
+    let run = blob(SOURCE, in "#!/bin/sh\n");
+    entry(inout t, in "run.sh", 2, in run, 10);
+    let enc = encode(in t);
+    let tree = identity(SOURCE, TREE, in enc.as_slice());
+    check(
+        inout c,
+        text_is(
+            in tree,
+            in "b3v1:source:tree:2482ff30792f107f7e939990c1ab45197a413626d177cb96d4b38e5612d146d5",
+        ),
+        104,
+    );
+}
+
+fn parses(in text: Slice[u8]) -> bool {
+    handle Fail[IdErr] in {
+        let _ = parse_id(in text);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    }
+}
+
+fn id_text(inout c: Checks) eff [Ffi[Blake3]] {
+    let id = blob(INTERFACE, in "x");
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_id(inout shown, in id.as_slice());
+    let round = handle Fail[IdErr] in {
+        parse_id(in shown.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    check(inout c, same(in round.as_slice(), in id.as_slice()), 110);
+    // Another version, another domain word, a longer and a shorter text, a
+    // capital and a path.
+    let mut version = copy_of(in shown.as_slice());
+    let _ = version.try_set(3, 50);
+    check(inout c, !parses(in version.as_slice()), 111);
+    let mut domain = copy_of(in shown.as_slice());
+    let _ = domain.try_set(5, 73);
+    check(inout c, !parses(in domain.as_slice()), 112);
+    let mut longer = copy_of(in shown.as_slice());
+    push_text(inout longer, in ":extra");
+    check(inout c, !parses(in longer.as_slice()), 113);
+    check(inout c, !parses(in shown[0..(shown.len() -% 1)]), 114);
+    check(inout c, !parses(in "b3v1:source:blob:../../../../../../etc/passwd".as_bytes()), 115);
+}
+
+fn separation(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let a = put_text(in root, SOURCE, in "same");
+    let b = put_text(in root, ARTIFACT, in "same");
+    check(inout c, reply_newly(in a) && reply_newly(in b), 120);
+    let pa = path_in(in root, in reply_id(in a));
+    let pb = path_in(in root, in reply_id(in b));
+    check(inout c, !same(in pa.as_slice(), in pb.as_slice()), 121);
+    let interface = blob(INTERFACE, in "same");
+    check(inout c, !same(in a[2..ID_BYTES], in interface[2..ID_BYTES]), 122);
+    check(inout c, !same(in a[2..ID_BYTES], in b[2..ID_BYTES]), 123);
+    // A blob whose bytes equal a tree encoding does not share the tree's id.
+    let empty = empty_tree();
+    let as_blob = identity(SOURCE, BLOB, in empty.as_slice());
+    let as_tree = identity(SOURCE, TREE, in empty.as_slice());
+    check(inout c, !same(in as_blob[2..ID_BYTES], in as_tree[2..ID_BYTES]), 124);
+    discard(in s);
+}
+
+fn round_trip(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let first = put_text(in root, SOURCE, in "hello");
+    let id = reply_id(in first);
+    check(inout c, reply_newly(in first) && reply_size(in first) == 5, 130);
+    let expected = blob(SOURCE, in "hello");
+    check(inout c, same(in id.as_slice(), in expected.as_slice()), 131);
+    let second = put_text(in root, SOURCE, in "hello");
+    check(inout c, reply_reused(in second), 132);
+    check(inout c, reads(in root, in id, in "hello".as_bytes()), 133);
+    let path = path_in(in root, in id);
+    check(inout c, mode_of(in path.as_slice()) & 146 == 0, 134);
+    check(inout c, staged(in root) == 0, 135);
+    let missing = blob(SOURCE, in "absent");
+    let absent = store_read(in root, in missing.as_slice(), BLOB);
+    check(
+        inout c,
+        code(in absent) == E_NOT_FOUND && same(in absent[0..ID_BYTES], in missing.as_slice()),
+        136,
+    );
+    let as_tree = store_read(in root, in id.as_slice(), TREE);
+    check(inout c, code(in as_tree) == E_WRONG_KIND, 137);
+    discard(in s);
+}
+
+fn expected_digest(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let expected = blob(SOURCE, in "locked contents");
+    let wrong = store_put_blob_expected(
+        in root,
+        true,
+        in "tampered contents".as_bytes(),
+        in expected.as_slice(),
+    );
+    check(inout c, code(in wrong) == E_DIGEST_MISMATCH, 140);
+    check(inout c, !holds(in root, in expected), 141);
+    check(inout c, !holds(in root, in blob(SOURCE, in "tampered contents")), 142);
+    check(inout c, staged(in root) == 0, 143);
+    let good = store_put_blob_expected(
+        in root,
+        true,
+        in "locked contents".as_bytes(),
+        in expected.as_slice(),
+    );
+    let id = reply_id(in good);
+    check(inout c, ok(in good) && same(in id.as_slice(), in expected.as_slice()), 144);
+    discard(in s);
+}
+
+fn pipe_with(in bytes: Slice[u8]) -> PipeEnds eff [Ffi[CasStoreHost], Ffi[StdFs]] {
+    let mut word: u64 = 0;
+    let (made, _) = CasStoreHost::pipe2(inout word, NONBLOCKING);
+    let mut ends = PipeEnds { read: BAD_DESCRIPTOR, write: BAD_DESCRIPTOR };
+    let mut err: u64 = 0;
+    if made == 0 {
+        ends = PipeEnds { read: wrapping_i32(word), write: wrapping_i32(word >> 32) };
+        let _ = cfs_write(in StoreFile { fd: ends.write }, in bytes, inout err);
+    }
+    ends
+}
+
+copy struct PipeEnds {
+    read: i32,
+    write: i32,
+}
+
+// A stream that ends is stored whole; one that fails part way leaves nothing.
+fn streams(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let bytes = filled(STREAM_BYTES, STREAM_FILL);
+    let id = identity(ARTIFACT, BLOB, in bytes.as_slice());
+    // The write end stays open, so reading past the bytes fails instead of
+    // ending the stream.
+    let cut_pipe = pipe_with(in bytes.as_slice());
+    let cut = store_put_stream(
+        in root,
+        true,
+        ARTIFACT,
+        in StoreFile { fd: cut_pipe.read },
+        false,
+        in "".as_bytes(),
+    );
+    cfs_close(StoreFile { fd: cut_pipe.read });
+    cfs_close(StoreFile { fd: cut_pipe.write });
+    check(inout c, code(in cut) == E_IO, 145);
+    check(inout c, !holds(in root, in id), 146);
+    check(inout c, staged(in root) == 0, 147);
+    let report = verify_all(in root);
+    check(inout c, is_clean(in report), 148);
+    let ended = pipe_with(in bytes.as_slice());
+    cfs_close(StoreFile { fd: ended.write });
+    let whole = store_put_stream(
+        in root,
+        true,
+        ARTIFACT,
+        in StoreFile { fd: ended.read },
+        true,
+        in id.as_slice(),
+    );
+    cfs_close(StoreFile { fd: ended.read });
+    check(inout c, reply_newly(in whole) && reply_size(in whole) == STREAM_BYTES, 149);
+    check(inout c, reads(in root, in id, in bytes.as_slice()), 150);
+    // The stream is read only for a blob id.
+    let tree_id = identity(ARTIFACT, TREE, in bytes.as_slice());
+    let refused = store_put_stream(
+        in root,
+        true,
+        ARTIFACT,
+        in StoreFile { fd: BAD_DESCRIPTOR },
+        true,
+        in tree_id.as_slice(),
+    );
+    check(inout c, code(in refused) == E_WRONG_KIND, 151);
+    discard(in s);
+}
+
+// A writer that died leaves a staging file, never an object.
+fn residue(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let tmp = path_of(in root, in "tmp");
+    let stale = path_of(in tmp.as_slice(), in "stage-dead-0-0");
+    check(inout c, write_file(in stale.as_slice(), in "partial obj".as_bytes()), 155);
+    let store = path_of(in s.dir.as_slice(), in "store");
+    let again = open_root(in store.as_slice());
+    check(inout c, !holds(in again.as_slice(), in blob(SOURCE, in "partial object")), 156);
+    let report = verify_all(in again.as_slice());
+    check(inout c, is_clean(in report) && report.verified == 0, 157);
+    check(inout c, swept(in again.as_slice(), HOUR_SECONDS) == 0, 158);
+    check(inout c, exists(in stale.as_slice()), 159);
+    // A directory under tmp/ is not a staging file.
+    let nested = path_of(in tmp.as_slice(), in "nested");
+    check(inout c, make_dir(in nested.as_slice()), 160);
+    check(inout c, swept(in again.as_slice(), 0) == 1, 161);
+    check(inout c, !exists(in stale.as_slice()) && exists(in nested.as_slice()), 162);
+    discard(in s);
+}
+
+fn corruption(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let stored = put_text(in root, SOURCE, in "precious bytes");
+    let id = reply_id(in stored);
+    let path = path_in(in root, in id);
+    check(inout c, corrupt_byte(in path.as_slice(), 3), 165);
+    let read = store_read(in root, in id.as_slice(), BLOB);
+    check(
+        inout c,
+        code(in read) == E_CORRUPT && same(in read[0..ID_BYTES], in id.as_slice()),
+        166,
+    );
+    let verified = store_verify(in root, in id.as_slice());
+    check(inout c, code(in verified) == E_CORRUPT, 167);
+    let report = verify_all(in root);
+    check(inout c, same(in report.corrupt.as_slice(), in id.as_slice()), 168);
+    // Storing the true contents quarantines the bad copy and publishes.
+    let again = put_text(in root, SOURCE, in "precious bytes");
+    check(inout c, reply_newly(in again), 169);
+    check(inout c, reads(in root, in id, in "precious bytes".as_bytes()), 170);
+    check(inout c, quarantined(in root) == 1, 171);
+    let clean = verify_all(in root);
+    check(inout c, is_clean(in clean), 172);
+    // A truncated object.
+    let data = filled(BIG_BYTES, 7);
+    let big = put(in root, ARTIFACT, in data.as_slice());
+    let big_id = reply_id(in big);
+    let big_path = path_in(in root, in big_id);
+    check(inout c, set_length(in big_path.as_slice(), CUT_BYTES), 173);
+    check(inout c, read_code(in root, in big_id) == E_CORRUPT, 174);
+    // A symlink where the object was is never followed.
+    let real = put_text(in root, SOURCE, in "real");
+    let real_id = reply_id(in real);
+    let real_path = path_in(in root, in real_id);
+    let decoy = path_of(in s.dir.as_slice(), in "decoy");
+    check(inout c, write_file(in decoy.as_slice(), in "real".as_bytes()), 175);
+    check(inout c, remove_file(in real_path.as_slice()), 176);
+    check(inout c, link_to(in decoy.as_slice(), in real_path.as_slice()), 177);
+    check(inout c, read_code(in root, in real_id) == E_UNSAFE_LAYOUT, 178);
+    let unsafe_report = verify_all(in root);
+    check(inout c, has_id(in unsafe_report.corrupt.as_slice(), in real_id.as_slice()), 179);
+    let replaced = put_text(in root, SOURCE, in "real");
+    check(inout c, reply_newly(in replaced), 180);
+    check(inout c, entry_kind(in real_path.as_slice()) == 1, 181);
+    discard(in s);
+}
+
+fn has_id(in ids: Slice[u8], in id: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < ids.len() {
+        if same(in ids[at..(at +% ID_BYTES)], in id) {
+            return true;
+        }
+        at = at +% ID_BYTES;
+    }
+    false
+}
+
+fn tree_children(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let absent = blob(SOURCE, in "not stored");
+    let mut missing = new_tree();
+    entry(inout missing, in "a", ENTRY_FILE, in absent, 10);
+    let enc = encode(in missing);
+    let reply = store_put_tree(in root, true, SOURCE, in enc.as_slice());
+    check(
+        inout c,
+        code(in reply) == E_NOT_FOUND && same(in reply[0..ID_BYTES], in absent.as_slice()),
+        185,
+    );
+    let stored = put_text(in root, SOURCE, in "12345");
+    let mut wrong = new_tree();
+    entry(inout wrong, in "a", ENTRY_FILE, in reply_id(in stored), 6);
+    let bad = encode(in wrong);
+    let refused = store_put_tree(in root, true, SOURCE, in bad.as_slice());
+    check(inout c, code(in refused) == E_SIZE_MISMATCH, 186);
+    // A child stored in another domain is not the tree's child.
+    let other = put_text(in root, ARTIFACT, in "x");
+    let mut foreign = new_tree();
+    entry(inout foreign, in "a", ENTRY_FILE, in reply_id(in other), 1);
+    let crossed = encode(in foreign);
+    let mismatch = store_put_tree(in root, true, SOURCE, in crossed.as_slice());
+    check(inout c, code(in mismatch) == E_NOT_FOUND, 187);
+    discard(in s);
+}
+
+fn layout(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let marker = path_of(in root, in "LAYOUT");
+    check(inout c, file_is(in marker.as_slice(), in "vesper-loom-cas layout 1\n".as_bytes()), 190);
+    check(
+        inout c,
+        overwrite(in marker.as_slice(), in "vesper-loom-cas layout 2\n".as_bytes()),
+        191,
+    );
+    let store = path_of(in s.dir.as_slice(), in "store");
+    let refused = store_open(in store.as_slice(), true);
+    check(inout c, code(in refused) == E_UNSAFE_LAYOUT, 192);
+    // A symlinked directory inside the store.
+    let linked = path_of(in s.dir.as_slice(), in "linked");
+    let elsewhere = path_of(in s.dir.as_slice(), in "elsewhere");
+    check(inout c, make_dir(in linked.as_slice()) && make_dir(in elsewhere.as_slice()), 193);
+    let tmp = path_of(in linked.as_slice(), in "tmp");
+    check(inout c, link_to(in elsewhere.as_slice(), in tmp.as_slice()), 194);
+    let through = store_open(in linked.as_slice(), true);
+    check(inout c, code(in through) == E_UNSAFE_LAYOUT, 195);
+    discard(in s);
+}
+
+fn stray(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let _ = put_text(in root, SOURCE, in "x");
+    let shard = path_of(in root, in "objects/v1/source/blob/zz");
+    check(inout c, make_dir(in shard.as_slice()), 196);
+    let file = path_of(in shard.as_slice(), in "not-a-digest");
+    check(inout c, write_file(in file.as_slice(), in "x".as_bytes()), 197);
+    let report = verify_all(in root);
+    check(inout c, report.verified == 1 && report.stray == 1 && !is_clean(in report), 198);
+    discard(in s);
+}
+
+fn unsynced_and_dedupe(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let fast = store_put_blob(in root, false, ARTIFACT, in "simulated crash".as_bytes());
+    let id = reply_id(in fast);
+    check(inout c, reply_newly(in fast), 200);
+    let empty = empty_tree();
+    let tree = store_put_tree(in root, false, SOURCE, in empty.as_slice());
+    check(inout c, ok(in tree), 201);
+    // A durable handle on the same root reads and reuses the objects.
+    check(inout c, reads(in root, in id, in "simulated crash".as_bytes()), 202);
+    check(inout c, holds(in root, in reply_id(in tree)), 203);
+    check(inout c, reply_reused(in put_text(in root, ARTIFACT, in "simulated crash")), 204);
+    let path = path_in(in root, in id);
+    check(inout c, corrupt_byte(in path.as_slice(), 0), 205);
+    check(inout c, read_code(in root, in id) == E_CORRUPT, 206);
+    check(
+        inout c,
+        reply_newly(in store_put_blob(in root, false, ARTIFACT, in "simulated crash".as_bytes())),
+        207,
+    );
+    check(inout c, reads(in root, in id, in "simulated crash".as_bytes()), 208);
+    check(inout c, staged(in root) == 0, 209);
+    // Storing a stored blob leaves the object as it was.
+    let before = modified(in path.as_slice());
+    for _ in 0..3 {
+        check(inout c, reply_reused(in put_text(in root, ARTIFACT, in "simulated crash")), 210);
+    }
+    check(inout c, modified(in path.as_slice()) == before, 211);
+    // A truncated occupant is not taken for a duplicate.
+    check(inout c, overwrite(in path.as_slice(), in "simu".as_bytes()), 212);
+    check(inout c, reply_newly(in put_text(in root, ARTIFACT, in "simulated crash")), 213);
+    check(inout c, reads(in root, in id, in "simulated crash".as_bytes()), 214);
+    discard(in s);
+}
+
+fn modified(in path: Slice[u8]) -> (i64, u32) eff [Ffi[StdFs]] {
+    let m = status_of(in path);
+    (m.mtime_s, m.mtime_ns)
+}
+
+pub fn object_checks(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    identities(inout c);
+    id_text(inout c);
+    separation(inout c);
+    round_trip(inout c);
+    expected_digest(inout c);
+    streams(inout c);
+    residue(inout c);
+    corruption(inout c);
+    tree_children(inout c);
+    layout(inout c);
+    stray(inout c);
+    unsynced_and_dedupe(inout c);
+}

@@ -1,7 +1,9 @@
 // The register checks of `.vasm` routines (manuscript §16.7): every statement
 // names what its instruction writes and carries its instruction's hazard
-// sigil, every exit of a routine finds its
-// registers as its ledger says, and every call finds the stack aligned.
+// sigil, every exit of a routine finds its registers as its ledger says, and
+// every call finds the stack aligned. A `@const_time` routine also takes no
+// conditional branch or division, forms every address from what its ledger
+// declares public, and returns with its `scratch` registers zero.
 //
 // The checks read the assembly text each routine is lowered to. They follow
 // what each register and each stored slot holds along the routine's control
@@ -171,6 +173,10 @@ pub copy struct Routine {
     pub clobbers: Set,
     pub preserves: Set,
     pub frame: u64,
+    pub const_time: bool,
+    // The registers of the `ptr` and `pin` roles, and of the `scratch` roles.
+    pub public: Set,
+    pub scratch: Set,
 }
 
 // Every routine of a file.
@@ -190,8 +196,16 @@ pub const FINDING_RETURN: u64 = 6;
 pub const FINDING_ALIGN: u64 = 7;
 pub const FINDING_STUB: u64 = 8;
 pub const FINDING_CALL_WRITES: u64 = 9;
-// A statement with the wrong sigil: `FINDING_SIGIL` plus the sigil it takes.
-pub const FINDING_SIGIL: u64 = 10;
+// What a `@const_time` routine does that its timing may depend on a secret by.
+pub const FINDING_TIMED_BRANCH: u64 = 20;
+pub const FINDING_TIMED_DIVISION: u64 = 21;
+pub const FINDING_SECRET_ADDRESS: u64 = 22;
+pub const FINDING_TIMED_CALL: u64 = 23;
+pub const FINDING_SCRATCH: u64 = 24;
+pub const FINDING_SECRET_ARGUMENT: u64 = 25;
+// A statement with the wrong sigil: `FINDING_SIGIL` plus the sigil it takes,
+// so no other finding is numbered above it.
+pub const FINDING_SIGIL: u64 = 30;
 
 // The first thing wrong: the line, the routine, and the registers at fault.
 pub copy struct Finding {
@@ -862,6 +876,9 @@ fn routine_at(in program: Program, i: u64) -> Routine {
                 clobbers: no_registers(),
                 preserves: no_registers(),
                 frame: FRAME_ORDINARY,
+                const_time: false,
+                public: no_registers(),
+                scratch: no_registers(),
             },
         )
 }
@@ -895,9 +912,9 @@ fn label_line(in program: Program, routine: Routine, in name: Slice[u8]) -> u64 
     NOT_FOUND
 }
 
-// What a jump or call to the symbol `name` may write: what the routine of
-// that name or exported label declares, or else what the ABI allows.
-fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
+// The routine of `target` that the symbol `name` enters, by its name or an
+// exported label, or NOT_FOUND.
+fn routine_named(in program: Program, target: u64, in name: Slice[u8]) -> u64 {
     for r in 0..program.routines.len() {
         let routine = routine_at(in program, r);
         if routine.target != target {
@@ -911,10 +928,21 @@ fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
             }
         }
         if found {
-            return union(routine.clobbers, routine.outputs);
+            return r;
         }
     }
-    caller_saved(target)
+    NOT_FOUND
+}
+
+// What a jump or call to the symbol `name` may write: what the routine it
+// enters declares, or else what the ABI allows.
+fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
+    let at = routine_named(in program, target, in name);
+    if at == NOT_FOUND {
+        return caller_saved(target);
+    }
+    let routine = routine_at(in program, at);
+    union(routine.clobbers, routine.outputs)
 }
 
 // ------------------------------------------------------------- transfer
@@ -1509,6 +1537,341 @@ fn check_flow(in program: Program, routine: Routine) -> Finding {
     finding(routine, 0, FINDING_NONE, no_registers())
 }
 
+// ------------------------------------------------------- constant time
+
+// What the walk of a `@const_time` routine knows on entry to a line: the
+// registers whose value may be secret, and those that hold zero.
+copy struct Secrets {
+    seen: bool,
+    tainted: Set,
+    zero: Set,
+}
+
+// Whether a value may be secret, and whether it is zero.
+copy struct Value {
+    secret: bool,
+    zero: bool,
+}
+
+// Where the walk goes from a line, and what is wrong on it.
+copy struct Passed {
+    after: Secrets,
+    falls: bool,
+    jumps: u64,
+    wrong: u64,
+    registers: Set,
+}
+
+// The x86-64 instructions that zero a register used as both operands.
+const X86_ZERO_IDIOMS: Str = "xor sub";
+const X86_CARRY_USERS: Str = "adc sbb";
+const DIVISIONS: Str = "div idiv udiv sdiv";
+const COPIES: Str = "mov movaps movups movdqa movdqu msr";
+// Instructions whose result no ledger role vouches for.
+const UNVOUCHED: Str = "pop mrs rdtsc rdpkru cpuid";
+// Every register of one half of a `Set`.
+const ALL_BITS: u64 = 18446744073709551615;
+
+// At an entry of the routine every value may be secret but the stack pointer
+// and, at its start, what the `ptr` and `pin` roles hold.
+fn entry_secrets(routine: Routine, at_start: bool) -> Secrets {
+    let stack = only(stack_pointer(arch_of(routine.target)));
+    let public = if at_start {
+        union(stack, routine.public)
+    } else {
+        stack
+    };
+    let all = Set { low: ALL_BITS, vector: ALL_BITS };
+    Secrets { seen: true, tainted: without(all, public), zero: no_registers() }
+}
+
+// Adds what reaches line `at` by one path, and says whether it changed.
+fn meet_secrets(inout lines: ChunkSeq[Secrets], at: u64, from: Secrets) -> bool {
+    let held = lines.try_get(at).unwrap_or(from);
+    let joined = if held.seen {
+        Secrets {
+            seen: true,
+            tainted: union(held.tainted, from.tainted),
+            zero: both(held.zero, from.zero),
+        }
+    } else {
+        from
+    };
+    if held.seen && same_set(held.tainted, joined.tainted) && same_set(held.zero, joined.zero) {
+        return false;
+    }
+    let _ = lines.try_set(at, joined);
+    true
+}
+
+fn operand_value(arch: u64, at: Secrets, in op: Operand) -> Value {
+    if op.kind == OPERAND_IMM {
+        Value { secret: false, zero: op.value == 0 }
+    } else if op.kind == OPERAND_MEM {
+        Value { secret: true, zero: false }
+    } else if op.kind == OPERAND_REG {
+        let location = register_location(arch, in op);
+        // AArch64's zero register has no location.
+        if location == NOT_FOUND {
+            Value { secret: false, zero: true }
+        } else {
+            Value { secret: has(at.tainted, location), zero: has(at.zero, location) }
+        }
+    } else {
+        Value { secret: false, zero: false }
+    }
+}
+
+// Whether the base or index register of the memory operand `op` may be secret.
+fn secret_address(arch: u64, at: Secrets, in op: Operand) -> bool {
+    has(at.tainted, location_of(arch, op.reg, op.class))
+        || has(at.tainted, location_of(arch, op.index, CLASS_GPR))
+}
+
+// What the instruction gives the registers it writes.
+fn result_of(arch: u64, at: Secrets, in name: Slice[u8], in ins: Instruction) -> Value {
+    let first = op_at(in ins, 0);
+    let second = op_at(in ins, 1);
+    let kept = operand_value(arch, at, in first);
+    if place_of(in name, in UNVOUCHED) != NOT_FOUND {
+        return Value { secret: true, zero: false };
+    }
+    if arch == ARCH_X86_64
+        && place_of(in name, in X86_ZERO_IDIOMS) != NOT_FOUND
+        && first.kind == OPERAND_REG
+        && second.kind == OPERAND_REG
+        && first.reg == second.reg
+        && first.class == second.class
+    {
+        return Value { secret: false, zero: true };
+    }
+    if is_text(in name, in "lea") {
+        return Value { secret: secret_address(arch, at, in second), zero: false };
+    }
+    if place_of(in name, in COPIES) != NOT_FOUND {
+        return operand_value(arch, at, in second);
+    }
+    if is_text(in name, in "movk") {
+        let part = operand_value(arch, at, in second);
+        return Value { secret: kept.secret, zero: kept.zero && part.zero };
+    }
+    // An x86-64 instruction of two operands also reads its destination.
+    let mut secret = arch == ARCH_X86_64 && kept.secret;
+    if place_of(in name, in X86_CARRY_USERS) != NOT_FOUND {
+        secret = secret || has(at.tainted, LOCATION_FLAGS);
+    }
+    for i in 1..ins.ops.len() {
+        let op = op_at(in ins, i);
+        secret = secret || operand_value(arch, at, in op).secret;
+    }
+    Value { secret, zero: false }
+}
+
+fn write_secrets(target: u64, at: Secrets, in text: Slice[u8], in ins: Instruction) -> Secrets {
+    let arch = arch_of(target);
+    let name = text[0..ins.name_end];
+    let written = writes(target, in text, in ins);
+    let value = result_of(arch, at, in name, in ins);
+    Secrets {
+        seen: true,
+        tainted: if value.secret {
+            union(at.tainted, written)
+        } else {
+            without(at.tainted, written)
+        },
+        zero: if value.zero {
+            union(at.zero, written)
+        } else {
+            without(at.zero, written)
+        },
+    }
+}
+
+fn halts(at: Secrets, wrong: u64, registers: Set) -> Passed {
+    Passed { after: at, falls: false, jumps: NOT_FOUND, wrong, registers }
+}
+
+// Leaving the routine, every `scratch` register must be zero.
+fn leaves(routine: Routine, at: Secrets) -> Passed {
+    let left = without(routine.scratch, at.zero);
+    let wrong = if is_empty(left) {
+        FINDING_NONE
+    } else {
+        FINDING_SCRATCH
+    };
+    halts(at, wrong, left)
+}
+
+// Carry `at` across line `i` of the routine.
+fn pass(in program: Program, routine: Routine, i: u64, at: Secrets) -> Passed {
+    let line = line_at(in program, routine.first +% i);
+    let onwards = Passed {
+        after: at,
+        falls: true,
+        jumps: NOT_FOUND,
+        wrong: FINDING_NONE,
+        registers: no_registers(),
+    };
+    if line.kind != LINE_INSTRUCTION {
+        return onwards;
+    }
+    let arch = arch_of(routine.target);
+    let text = program.text[line.start..line.end];
+    let ins = parse(arch, in text);
+    let name = text[0..ins.name_end];
+    let first = op_at(in ins, 0);
+    if is_trap(in name) {
+        return halts(at, FINDING_NONE, no_registers());
+    }
+    if is_return(in name) {
+        return leaves(routine, at);
+    }
+    if is_branch(arch, in name) {
+        return halts(at, FINDING_TIMED_BRANCH, no_registers());
+    }
+    if place_of(in name, in DIVISIONS) != NOT_FOUND {
+        return halts(at, FINDING_TIMED_DIVISION, no_registers());
+    }
+    for k in 0..ins.ops.len() {
+        let op = op_at(in ins, k);
+        // `lea` only computes the address.
+        if op.kind == OPERAND_MEM
+            && !is_text(in name, in "lea")
+            && secret_address(arch, at, in op)
+        {
+            return halts(at, FINDING_SECRET_ADDRESS, no_registers());
+        }
+    }
+    let symbol = if first.kind == OPERAND_SYM {
+        text[first.start..first.end]
+    } else {
+        text[0..0]
+    };
+    let calls = is_call(in name);
+    if calls || is_jump(arch, in name) {
+        let local = if calls || first.kind != OPERAND_SYM {
+            NOT_FOUND
+        } else {
+            label_line(in program, routine, in symbol)
+        };
+        if local != NOT_FOUND {
+            return Passed {
+                after: at,
+                falls: false,
+                jumps: local,
+                wrong: FINDING_NONE,
+                registers: no_registers(),
+            };
+        }
+        let entered = if first.kind == OPERAND_SYM {
+            routine_named(in program, routine.target, in symbol)
+        } else {
+            NOT_FOUND
+        };
+        if entered == NOT_FOUND || !routine_at(in program, entered).const_time {
+            return halts(at, FINDING_TIMED_CALL, no_registers());
+        }
+        let callee = routine_at(in program, entered);
+        // Entered by its name, the callee takes its public roles on trust.
+        if program.text[callee.name_start..callee.name_end].eq(in symbol)
+            && !is_empty(both(at.tainted, callee.public))
+        {
+            return halts(at, FINDING_SECRET_ARGUMENT, no_registers());
+        }
+        if !calls {
+            return leaves(routine, at);
+        }
+        let mut written = target_writes(in program, routine.target, in symbol);
+        if arch == ARCH_AARCH64 {
+            written = union(written, set_of_list(routine.target, in A64_VENEER));
+        }
+        return Passed {
+            after: Secrets {
+                seen: true,
+                tainted: union(at.tainted, written),
+                zero: without(at.zero, written),
+            },
+            falls: true,
+            jumps: NOT_FOUND,
+            wrong: FINDING_NONE,
+            registers: no_registers(),
+        };
+    }
+    Passed {
+        after: write_secrets(routine.target, at, in text, in ins),
+        falls: true,
+        jumps: NOT_FOUND,
+        wrong: FINDING_NONE,
+        registers: no_registers(),
+    }
+}
+
+// The first line of a `@const_time` routine whose timing may depend on a
+// secret, or that leaves one in a `scratch` register.
+fn check_secrets(in program: Program, routine: Routine) -> Finding {
+    let arch = arch_of(routine.target);
+    let none = Secrets { seen: false, tainted: no_registers(), zero: no_registers() };
+    let mut lines = ChunkSeq::new[Secrets]();
+    for _ in 0..routine.count {
+        lines.push(none);
+    }
+    if routine.count != 0 {
+        let _ = meet_secrets(inout lines, 0, entry_secrets(routine, true));
+    }
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind == LINE_EXPORT {
+            let _ = meet_secrets(inout lines, i, entry_secrets(routine, false));
+        } else if line.kind == LINE_INSTRUCTION {
+            let text = program.text[line.start..line.end];
+            let ins = parse(arch, in text);
+            let label = address_taken(in program, routine, in text, in ins);
+            if label != NOT_FOUND {
+                let _ = meet_secrets(inout lines, label, entry_secrets(routine, false));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..routine.count {
+            let at = lines.try_get(i).unwrap_or(none);
+            if !at.seen {
+                continue;
+            }
+            let passed = pass(in program, routine, i, at);
+            if passed.falls
+                && (i +% 1) < routine.count
+                && meet_secrets(inout lines, i +% 1, passed.after)
+            {
+                changed = true;
+            }
+            if passed.jumps != NOT_FOUND && meet_secrets(inout lines, passed.jumps, passed.after) {
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        // A line nothing reaches is checked as if entered from outside.
+        for i in 0..routine.count {
+            if !changed && !lines.try_get(i).unwrap_or(none).seen {
+                changed = meet_secrets(inout lines, i, entry_secrets(routine, false));
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..routine.count {
+        let passed = pass(in program, routine, i, lines.try_get(i).unwrap_or(none));
+        if passed.wrong != FINDING_NONE {
+            let line = line_at(in program, routine.first +% i);
+            return finding(routine, line.source_line, passed.wrong, passed.registers);
+        }
+    }
+    finding(routine, 0, FINDING_NONE, no_registers())
+}
+
 // The first thing wrong in the program's routines.
 pub fn check(in program: Program) -> Finding {
     for r in 0..program.routines.len() {
@@ -1520,6 +1883,12 @@ pub fn check(in program: Program) -> Finding {
         let flow = check_flow(in program, routine);
         if flow.kind != FINDING_NONE {
             return flow;
+        }
+        if routine.const_time {
+            let timed = check_secrets(in program, routine);
+            if timed.kind != FINDING_NONE {
+                return timed;
+            }
         }
     }
     Finding {

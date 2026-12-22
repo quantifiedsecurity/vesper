@@ -9,6 +9,7 @@
 use @vesper/beacon-arrow-ipc::{reader_new, reader_payload};
 use @vesper/beacon-arrow-otlp::{
     Error,
+    ExportResult,
     Otlp,
     Signal,
     Table,
@@ -19,6 +20,7 @@ use @vesper/beacon-arrow-otlp::{
     otlp_new,
     otlp_number,
     otlp_read,
+    otlp_read_export_result,
     otlp_write,
 };
 
@@ -28,6 +30,10 @@ const ZERO: u8 = 48;
 const LOWER_A: u8 = 97;
 const LOWER_X: u8 = 120;
 const REFUSED_MARK: u8 = 69;
+const DISAGREED_MARK: u8 = 33;
+// One past the message nodes of a response: its root, the partial success and
+// that message's two fields.
+const RESPONSE_NODES: u64 = 5;
 const NIBBLE_SHIFT: u8 = 4;
 const LOW_NIBBLE: u64 = 15;
 const NIBBLE_BITS: u32 = 4;
@@ -144,20 +150,74 @@ fn digest(signal: Signal, response: bool, in bytes: Slice[u8]) -> u64 eff [Fail[
     let mut hash = hashed(FNV_OFFSET, in wire.as_slice());
     if response {
         let result = otlp_export_result(in m);
-        let mut tail = Bytes { list: ChunkSeq::new[u8]() };
-        tail.list.push(if result.partial { 1 } else { 0 });
-        let rejected = wrapping_u64(result.rejected);
-        for i in 0..WORD_BYTES {
-            tail.list.push(wrapping_u8(wrapping_shr_u64(rejected, wrapping_u32(i) *% BYTE_BITS)));
-        }
-        hash = hashed(hash, in tail.list.as_slice());
-        hash = hashed(hash, in result.warning.as_slice());
+        hash = result_hash(hash, in result);
     }
     hash
 }
 
+// A hash of the partial success and warning of `result`, from `start`.
+fn result_hash(start: u64, in result: ExportResult) -> u64 {
+    let mut tail = Bytes { list: ChunkSeq::new[u8]() };
+    tail.list.push(if result.partial { 1 } else { 0 });
+    let rejected = wrapping_u64(result.rejected);
+    for i in 0..WORD_BYTES {
+        tail.list.push(wrapping_u8(wrapping_shr_u64(rejected, wrapping_u32(i) *% BYTE_BITS)));
+    }
+    hashed(hashed(start, in tail.list.as_slice()), in result.warning.as_slice())
+}
+
+fn error_code(error: Error) -> u64 {
+    match error {
+        Error::WrongField => 1,
+        Error::InvalidMessage => 2,
+        Error::TooLarge => 3,
+        Error::TooDeep => 4,
+    }
+}
+
+// The export result of `bytes` through the message tree, hashed, or the
+// number of its refusal.
+fn tree_result(in bytes: Slice[u8], limit: u64, fields: u64) -> u64 {
+    handle Fail[Error] in {
+        let m = otlp_read(Signal::Response, in bytes, limit, fields);
+        let result = otlp_export_result(in m);
+        result_hash(FNV_OFFSET, in result)
+    } with {
+        return value => value,
+        raise(error, _) => error_code(error),
+    }
+}
+
+// The same, read straight from the bytes.
+fn scanned_result(in bytes: Slice[u8], limit: u64, fields: u64) -> u64 {
+    handle Fail[Error] in {
+        let result = otlp_read_export_result(in bytes, limit, fields);
+        result_hash(FNV_OFFSET, in result)
+    } with {
+        return value => value,
+        raise(error, _) => error_code(error),
+    }
+}
+
+// Whether both readers of a response agree, at every field limit a response
+// can reach and at byte limits around its length.
+fn readers_agree(in bytes: Slice[u8]) -> bool {
+    for fields in 0..RESPONSE_NODES {
+        if tree_result(in bytes, MAX_BYTES, fields) != scanned_result(in bytes, MAX_BYTES, fields) {
+            return false;
+        }
+    }
+    let short = bytes.len() -% 1;
+    tree_result(in bytes, short, MAX_FIELDS) == scanned_result(in bytes, short, MAX_FIELDS)
+        && tree_result(in bytes, MAX_BYTES, MAX_FIELDS)
+            == scanned_result(in bytes, MAX_BYTES, MAX_FIELDS)
+}
+
 // Appends the outcome of reading `bytes` to `text`.
 fn outcome(signal: Signal, response: bool, in bytes: Slice[u8], inout text: ChunkSeq[u8]) {
+    if response && !readers_agree(in bytes) {
+        text.push(DISAGREED_MARK);
+    }
     let hash: u64 = handle Fail[Error] in {
         digest(signal, response, in bytes)
     } with {

@@ -48,12 +48,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAGIC: &[u8; 8] = b"VFLUXKG1";
-const SUM: usize = DIGEST_BYTES;
-/// Checksum domains of the index header and frames, and the hash domain of
-/// the source fingerprint.
-const HEADER_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.header/1";
-const FRAME_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.frame/1";
+/// The hash domain of the source fingerprint.
 const SOURCE_DOMAIN: &[u8] = b"vesper.flux.kafka-group-source/1";
 
 /// Group membership settings.
@@ -89,54 +84,40 @@ pub enum GroupPoll {
     Rebalancing,
 }
 
-/// One binding's range in one epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Span {
-    owned: bool,
-    start: (i64, u64),
-    end: (i64, u64),
-}
-/// A position: a Kafka offset and the next LSN.
-const POSITION_BYTES: usize = size_of::<i64>() + size_of::<u64>();
-/// A span's bytes in a frame: the owned flag, its start and its end.
-const SPAN: usize = size_of::<u8>() + 2 * POSITION_BYTES;
-/// A frame's epoch number and generation before its spans.
-const FRAME_HEAD_BYTES: usize = size_of::<u64>() + size_of::<i32>();
+/// One binding's range in one epoch: whether this member owns it, and its
+/// Kafka offsets and LSNs.
+type Span = channel::repr::vesper__flux_2client__GroupSpan;
+type Position = channel::vesper__flux_2client__Position;
 
-struct Index {
-    file: File,
-    header_len: u64,
-    count: usize,
-    frames: Vec<(i32, Vec<Span>)>,
-}
 fn io(_: std::io::Error) -> Error {
     Error::Storage("io")
 }
-fn sum(domain: &[u8], bytes: &[u8]) -> [u8; SUM] {
-    let mut h = blake3::Hasher::new();
-    h.update(domain);
-    h.update(bytes);
-    *h.finalize().as_bytes()
+
+fn index_error(e: channel::vesper__flux_2client__IndexError) -> Error {
+    use channel::vesper__flux_2client__IndexError as E;
+    match e {
+        E::IndexHeader => Error::Storage("kafka group index header"),
+        E::IndexCorrupt => Error::Storage("corrupt kafka group index"),
+        E::EpochLimit => Error::Limit("kafka epochs"),
+        E::BindingIndex => Error::InputCount,
+        E::OffsetExpired => Error::Kafka("offset out of range"),
+        E::LostAssignment => Error::Kafka("assignment lost unpublished epochs"),
+    }
+}
+
+/// The durable epoch index file. `@vesper/flux-client` owns its format and
+/// recovery; this writes and syncs the file.
+struct Index {
+    file: File,
+    log: channel::vesper__flux_2client__GroupIndex,
+    count: usize,
 }
 impl Index {
-    fn frame_len(&self) -> usize {
-        FRAME_HEAD_BYTES + SPAN * self.count + SUM
-    }
-    fn header(fp: &[u8; DIGEST_BYTES], count: usize) -> Result<Vec<u8>, Error> {
-        let mut h = Vec::new();
-        h.extend_from_slice(MAGIC);
-        h.extend_from_slice(
-            &u32::try_from(count)
-                .map_err(|_| Error::Overflow)?
-                .to_le_bytes(),
-        );
-        h.extend_from_slice(fp);
-        let s = sum(HEADER_DOMAIN, &h);
-        h.extend_from_slice(&s);
-        Ok(h)
-    }
     fn open(path: &Path, fp: &[u8; DIGEST_BYTES], count: usize, max: u64) -> Result<Self, Error> {
-        let header = Self::header(fp, count)?;
+        let header = channel::group_log_header(fp, count as u64).map_err(index_error)?;
+        let open = |bytes: &[u8]| {
+            channel::group_log_open(bytes, fp, count as u64, max).map_err(index_error)
+        };
         if !path.exists() {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -150,9 +131,8 @@ impl Index {
             super::kafka::sync_dir(path)?;
             return Ok(Self {
                 file,
-                header_len: header.len() as u64,
+                log: open(&header)?,
                 count,
-                frames: Vec::new(),
             });
         }
         let mut file = OpenOptions::new()
@@ -162,110 +142,35 @@ impl Index {
             .map_err(io)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io)?;
-        if bytes.len() < header.len() || bytes[..header.len()] != header[..] {
-            return Err(Error::Storage("kafka group index header"));
+        let log = open(&bytes)?;
+        // A torn final append is cut off.
+        let keep = channel::group_log_keep(&log);
+        if bytes.len() as u64 > keep {
+            file.set_len(keep).map_err(io)?;
+            file.sync_all().map_err(io)?;
         }
-        let mut index = Self {
-            file,
-            header_len: header.len() as u64,
-            count,
-            frames: Vec::new(),
-        };
-        let fl = index.frame_len();
-        let body = &bytes[header.len()..];
-        let full = body.len() / fl;
-        let mut keep = 0;
-        for i in 0..full {
-            let frame = &body[i * fl..(i + 1) * fl];
-            let (b, s) = frame.split_at(fl - SUM);
-            if sum(FRAME_DOMAIN, b) != s {
-                if i + 1 == full {
-                    break; // torn final append
-                }
-                return Err(Error::Storage("corrupt kafka group index"));
-            }
-            if index.frames.len() as u64 >= max {
-                return Err(Error::Limit("kafka epochs"));
-            }
-            let mut r = Bytes(b, 0);
-            if r.u64()? != i as u64 {
-                return Err(Error::Storage("corrupt kafka group index"));
-            }
-            let generation = r.i32()?;
-            let mut spans = Vec::with_capacity(count);
-            for k in 0..count {
-                let owned = match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Error::Storage("corrupt kafka group index")),
-                };
-                let span = Span {
-                    owned,
-                    start: (r.i64()?, r.u64()?),
-                    end: (r.i64()?, r.u64()?),
-                };
-                let prev_end = index.frames.last().map(|(_, s)| s[k].end);
-                let monotone = span.start.0 <= span.end.0
-                    && span.start.1 <= span.end.1
-                    && prev_end.is_none_or(|p| p.0 <= span.start.0 && p.1 <= span.start.1);
-                if !monotone || (!owned && span.start != span.end) {
-                    return Err(Error::Storage("corrupt kafka group index"));
-                }
-                spans.push(span);
-            }
-            index.frames.push((generation, spans));
-            keep = i + 1;
-        }
-        let end = header.len() + keep * fl;
-        if bytes.len() > end {
-            index.file.set_len(end as u64).map_err(io)?;
-            index.file.sync_all().map_err(io)?;
-        }
-        Ok(index)
+        Ok(Self { file, log, count })
     }
+
+    fn epochs(&self) -> u64 {
+        channel::group_log_epochs(&self.log)
+    }
+
+    fn spans(&self, epoch: u64) -> Result<Vec<Span>, Error> {
+        (0..self.count as u64)
+            .map(|binding| channel::group_log_span(&self.log, epoch, binding).map_err(index_error))
+            .collect()
+    }
+
     fn append(&mut self, generation: i32, spans: &[Span]) -> Result<u64, Error> {
-        let epoch = self.frames.len() as u64;
-        let mut b = Vec::with_capacity(self.frame_len());
-        b.extend_from_slice(&epoch.to_le_bytes());
-        b.extend_from_slice(&generation.to_le_bytes());
-        for s in spans {
-            b.push(u8::from(s.owned));
-            b.extend_from_slice(&s.start.0.to_le_bytes());
-            b.extend_from_slice(&s.start.1.to_le_bytes());
-            b.extend_from_slice(&s.end.0.to_le_bytes());
-            b.extend_from_slice(&s.end.1.to_le_bytes());
-        }
-        let s = sum(FRAME_DOMAIN, &b);
-        b.extend_from_slice(&s);
-        let at = self.header_len + epoch * self.frame_len() as u64;
+        let epoch = self.epochs();
+        let frame = channel::group_log_frame(&self.log, generation, spans).map_err(index_error)?;
+        let at = channel::group_log_keep(&self.log);
         self.file.seek(SeekFrom::Start(at)).map_err(io)?;
-        self.file.write_all(&b).map_err(io)?;
+        self.file.write_all(&frame).map_err(io)?;
         self.file.sync_all().map_err(io)?;
-        self.frames.push((generation, spans.to_vec()));
+        channel::group_log_accept(&mut self.log, &frame).map_err(index_error)?;
         Ok(epoch)
-    }
-}
-struct Bytes<'a>(&'a [u8], usize);
-impl Bytes<'_> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        let s = self
-            .0
-            .get(self.1..self.1 + N)
-            .ok_or(Error::Storage("corrupt kafka group index"))?;
-        self.1 += N;
-        s.try_into().map_err(|_| Error::Overflow)
-    }
-    fn u8(&mut self) -> Result<u8, Error> {
-        Ok(u8::from_le_bytes(self.take()?))
-    }
-    fn i32(&mut self) -> Result<i32, Error> {
-        Ok(i32::from_le_bytes(self.take()?))
-    }
-    fn i64(&mut self) -> Result<i64, Error> {
-        Ok(i64::from_le_bytes(self.take()?))
-    }
-    fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(self.take()?))
     }
 }
 
@@ -274,7 +179,7 @@ struct Member {
     /// The group protocol's state: ids, generation, assignment and flags.
     group: channel::vesper__flux_2client__Member,
     /// Current position of each owned binding.
-    position: BTreeMap<usize, (i64, u64)>,
+    position: BTreeMap<usize, Position>,
     last_heartbeat: Instant,
     published: Option<u64>,
 }
@@ -485,13 +390,6 @@ impl KafkaGroupSource {
         // Positions: our own end where we cut beyond the group's offset (the
         // sink publishes those epochs with their offsets), else the group's
         // committed offset, else the start of the partition.
-        let frames: Vec<Vec<Span>> = self
-            .index
-            .borrow()
-            .frames
-            .iter()
-            .map(|(_, s)| s.clone())
-            .collect();
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for i in &owned {
             by_topic
@@ -505,25 +403,38 @@ impl KafkaGroupSource {
                 committed.insert((t.to_string(), p), v);
             }
         }
+        let index = self.index.borrow();
         let mut position = BTreeMap::new();
         for i in &owned {
             let b = &self.topics[*i];
-            let own_end = frames.iter().rev().find(|s| s[*i].owned).map(|s| s[*i].end);
             let group = match committed.get(&(b.topic.clone(), b.partition)) {
-                Some((offset, meta)) => Some((*offset, parse_input_metadata(meta)?)),
+                Some((offset, meta)) => Some(Position {
+                    offset: *offset,
+                    lsn: parse_input_metadata(meta)?,
+                }),
                 None => None,
             };
-            let pos = match (group, own_end) {
-                (Some(c), Some(e)) if e.0 >= c.0 => e,
-                (Some(c), _) => c,
-                (None, Some(e)) => e,
-                (None, None) => {
-                    let (earliest, _) = self.conn.offsets(&b.topic, b.partition)?;
-                    (earliest, self.policy.bindings[*i].first_lsn)
+            let local = channel::group_log_latest(&index.log, *i as u64).map_err(index_error)?;
+            // Only a partition with neither position asks for its start.
+            let first = if group.is_none() && local.is_none() {
+                let (earliest, _) = self.conn.offsets(&b.topic, b.partition)?;
+                Position {
+                    offset: earliest,
+                    lsn: self.policy.bindings[*i].first_lsn,
                 }
+            } else {
+                Position { offset: 0, lsn: 0 }
             };
-            position.insert(*i, pos);
+            let at = channel::group_log_resume(
+                &index.log,
+                *i as u64,
+                group,
+                &channel::repr::vesper__flux_2client__Position::from_value(&first),
+            )
+            .map_err(index_error)?;
+            position.insert(*i, at.to_value());
         }
+        drop(index);
         channel::membership_adopt(&mut m.group).map_err(|_| Error::Kafka("group membership"))?;
         m.position = position;
         m.last_heartbeat = Instant::now();
@@ -581,44 +492,41 @@ impl KafkaGroupSource {
         let generation =
             i32::try_from(m.group.as_ref().generation()).map_err(|_| Error::Overflow)?;
         let cap = self.source_limits.max_records_per_epoch as i64;
-        let last = self.index.borrow().frames.last().map(|(_, s)| s.clone());
+        let index = self.index.borrow();
         let mut spans = Vec::with_capacity(self.topics.len());
         let mut any = false;
         for (i, t) in self.topics.iter().enumerate() {
-            if let Some(&start) = m.position.get(&i) {
-                let (earliest, latest) = self.conn.offsets(&t.topic, t.partition)?;
-                if earliest > start.0 {
-                    return Err(Error::Kafka("offset out of range"));
-                }
-                let end = latest.min(start.0.saturating_add(cap));
-                any |= end > start.0;
-                spans.push(Span {
-                    owned: true,
-                    start,
-                    end: (end, start.1),
-                });
-            } else {
-                let at = last.as_ref().map_or((0, 0), |s| s[i].end);
-                spans.push(Span {
-                    owned: false,
-                    start: at,
-                    end: at,
-                });
-            }
+            let position = m.position.get(&i).copied();
+            let (earliest, latest) = match position {
+                Some(_) => self.conn.offsets(&t.topic, t.partition)?,
+                None => (0, 0),
+            };
+            let span =
+                channel::group_log_cut(&index.log, i as u64, position, earliest, latest, cap)
+                    .map_err(index_error)?;
+            any |= span.end > span.start;
+            spans.push(span);
         }
+        drop(index);
         drop(m);
         if !any {
             return Ok(GroupPoll::Idle);
         }
         let (input, lsns) = self.decode(&spans)?;
         for (s, l) in spans.iter_mut().zip(&lsns) {
-            s.end.1 = *l;
+            s.end_lsn = *l;
         }
         let e = self.index.borrow_mut().append(generation, &spans)?;
         let mut m = self.member.borrow_mut();
         for (i, s) in spans.iter().enumerate() {
-            if s.owned {
-                m.position.insert(i, s.end);
+            if s.owned.get() {
+                m.position.insert(
+                    i,
+                    Position {
+                        offset: s.end,
+                        lsn: s.end_lsn,
+                    },
+                );
             }
         }
         drop(m);
@@ -648,9 +556,9 @@ impl KafkaGroupSource {
         for (i, (t, s)) in self.topics.iter().zip(spans).enumerate() {
             let binding = &self.policy.bindings[i];
             let width = self.widths[binding.input];
-            let mut next = s.start.1;
-            if s.owned {
-                for (_, record) in self.conn.fetch(&t.topic, t.partition, s.start.0, s.end.0)? {
+            let mut next = s.start_lsn;
+            if s.owned.get() {
+                for (_, record) in self.conn.fetch(&t.topic, t.partition, s.start, s.end)? {
                     budget.charge(1)?;
                     let (header, row) = decode(record.value.as_ref(), width)?;
                     if self.policy.binding(header)? != i {
@@ -702,22 +610,15 @@ fn decode_ref(value: Option<&Vec<u8>>, width: usize) -> Result<(CdcHeader, Row),
 
 impl EpochSource for KafkaGroupSource {
     fn epochs(&self) -> u64 {
-        self.index.borrow().frames.len() as u64
+        self.index.borrow().epochs()
     }
     fn read(&self, epoch: u64) -> Result<TickInput, Error> {
         if let Some(t) = self.cache.borrow().get(&epoch) {
             return Ok(t.clone());
         }
-        let spans = {
-            let index = self.index.borrow();
-            index
-                .frames
-                .get(usize::try_from(epoch).map_err(|_| Error::Overflow)?)
-                .map(|(_, s)| s.clone())
-                .ok_or(Error::InputCount)?
-        };
+        let spans = self.index.borrow().spans(epoch)?;
         let (input, lsns) = self.decode(&spans)?;
-        if lsns.iter().zip(&spans).any(|(l, s)| *l != s.end.1) {
+        if lsns.iter().zip(&spans).any(|(l, s)| *l != s.end_lsn) {
             return Err(Error::Kafka("replay differs from the indexed epoch"));
         }
         self.remember(epoch, input.clone());
@@ -729,21 +630,14 @@ impl GroupOffsetSource for KafkaGroupSource {
     fn offsets_after(&self, epoch: u64) -> Result<Option<GroupOffsets>, Error> {
         // Publication can take long: keep the session alive.
         self.heartbeat()?;
-        let spans = {
-            let index = self.index.borrow();
-            index
-                .frames
-                .get(usize::try_from(epoch).map_err(|_| Error::Overflow)?)
-                .map(|(_, s)| s.clone())
-                .ok_or(Error::InputCount)?
-        };
+        let spans = self.index.borrow().spans(epoch)?;
         let m = self.member.borrow();
         let generation =
             i32::try_from(m.group.as_ref().generation()).map_err(|_| Error::Overflow)?;
         let member_id = String::from_utf8_lossy(&m.group.as_ref().member().to_vec()).into_owned();
         let mut offsets = Vec::new();
         for (i, s) in spans.iter().enumerate() {
-            if !s.owned {
+            if !s.owned.get() {
                 continue;
             }
             let t = &self.topics[i];
@@ -753,19 +647,22 @@ impl GroupOffsetSource for KafkaGroupSource {
             let committed =
                 self.conn
                     .group_offsets(&self.group.group_id, &t.topic, &[t.partition])?;
-            let continues = match committed.get(&t.partition) {
-                Some((offset, _)) => *offset == s.start.0,
-                None => true,
-            };
-            if !m.owns(i) || !continues {
-                return Err(Error::Kafka("assignment lost unpublished epochs"));
+            let published = channel::group_log_publish(
+                &self.index.borrow().log,
+                epoch,
+                i as u64,
+                m.owns(i),
+                committed.get(&t.partition).map(|(offset, _)| *offset),
+            )
+            .map_err(index_error)?;
+            if let Some(end) = published {
+                offsets.push((
+                    t.topic.clone(),
+                    t.partition,
+                    end.offset,
+                    input_metadata(end.lsn),
+                ));
             }
-            offsets.push((
-                t.topic.clone(),
-                t.partition,
-                s.end.0,
-                input_metadata(s.end.1),
-            ));
         }
         if offsets.is_empty() {
             return Ok(None);

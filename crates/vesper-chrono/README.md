@@ -51,6 +51,28 @@ below; the Rust versions remain the defaults there. Rust supplies file reads
 and replay callbacks.
 Vesper selects replay windows and cursor positions.
 
+Three features live in their own Vesper packages:
+
+* [`@vesper/chrono-simpulse`](../../packages/vesper-chrono-simpulse): drains a
+  SimPulse kernel's journal into a flight recorder and rebuilds the journal
+  from retained records.
+* [`@vesper/chrono-probe`](../../packages/vesper-chrono-probe): probes which
+  write-tracking mechanisms the host offers. The mechanisms beyond the arenas'
+  page protection are in
+  [`@vesper/chrono-probe-os`](../../packages/vesper-chrono-probe-os).
+* [`@vesper-test/chrono-library`](../../packages/vesper-chrono-library-check):
+  the host check for these and for replay records on Linux, macOS and Windows.
+
+Two checks of the package are written in Vesper.
+`aspect acceptance test-chrono-record-alloc` builds
+[`tests/native/chrono-record-alloc`](../../tests/native/chrono-record-alloc)
+with `--alloc-stats` and requires that a warm recorder allocates nothing.
+[`tests/executable/chrono-recorded-traces`](../../tests/executable/chrono-recorded-traces)
+replays LLDB's Intel PT recording, OpenCSD's CoreSight snapshots and the pinned
+library sweeps below, each only when the variable that names it is set:
+`VESPER_LLDB_INTELPT`, `VESPER_OPENCSD_SNAPSHOTS`, `VESPER_CHRONO_LIBC` and
+`VESPER_CHRONO_ELF_DIR`.
+
 ## Lens reverse watchpoints
 
 Run `vesper replay run.vchrono --key-file key.bin --dap` as a stdio debug

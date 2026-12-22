@@ -111,7 +111,8 @@ pub copy struct EteElementAt {
 
 pub fn async_len() -> u64 { 12 }
 
-struct EteState {
+// Where a packet-by-packet decode stands. After an error it yields nothing.
+pub struct EteDecoder {
     vmid_bytes: u64,
     pos: u64,
     synced: bool,
@@ -126,6 +127,7 @@ struct EteState {
     h2_isa: InstructionSet,
     timestamp: u64,
     context: EteContext,
+    failed: bool,
 }
 
 struct UlebOut {
@@ -234,7 +236,17 @@ fn clone_ctx(in c: EteContext) -> EteContext {
 }
 
 fn push_address(
-    inout st.{h0_addr, h0_isa, h1_addr, h1_isa, h2_addr, h2_isa, has_h0, has_h1, has_h2}: EteState,
+    inout st.{
+        h0_addr,
+        h0_isa,
+        h1_addr,
+        h1_isa,
+        h2_addr,
+        h2_isa,
+        has_h0,
+        has_h1,
+        has_h2
+    }: EteDecoder,
     address: u64,
     in isa: InstructionSet,
 ) {
@@ -249,7 +261,7 @@ fn push_address(
     st.h0_isa = clone_isa(in isa);
 }
 
-fn latest_addr(in st: EteState) -> u64 {
+fn latest_addr(in st: EteDecoder) -> u64 {
     if st.has_h0 { st.h0_addr } else { 0 }
 }
 
@@ -272,7 +284,7 @@ fn is_addr_with_context(h: u8) -> bool {
 }
 
 fn decode_address(
-    inout st: EteState,
+    inout st: EteDecoder,
     in bytes: Slice[u8],
     h: u8,
     at: u64,
@@ -406,7 +418,7 @@ fn context_field(in bytes: Slice[u8], at: u64, count: u64) -> u32 {
 }
 
 fn decode_context_info(
-    inout st.{context, vmid_bytes}: EteState,
+    inout st.{context, vmid_bytes}: EteDecoder,
     in bytes: Slice[u8],
     at: u64,
 ) -> Result[u64, EteError] {
@@ -483,7 +495,7 @@ fn is_unsupported_header(h: u8) -> bool {
 }
 
 fn decode_packet(
-    inout st: EteState,
+    inout st: EteDecoder,
     in bytes: Slice[u8],
     inout r#out: ChunkSeq[EteElementAt],
 ) -> Result[u64, EteError] {
@@ -776,12 +788,8 @@ fn decode_packet(
     Result::Err(EteError::Reserved { offset, header: h })
 }
 
-fn decode_from(
-    in bytes: Slice[u8],
-    start: u64,
-    width: VmidWidth,
-) -> Result[ChunkSeq[EteElementAt], EteError] {
-    let mut st = EteState {
+fn decoder_at(start: u64, width: VmidWidth) -> EteDecoder {
+    EteDecoder {
         vmid_bytes: match width {
             VmidWidth::Bits8 => VMID_8_BYTES,
             VmidWidth::Bits16 => VMID_16_BYTES,
@@ -800,15 +808,76 @@ fn decode_from(
         h2_isa: InstructionSet::Is0,
         timestamp: 0,
         context: default_ete_context(),
-    };
-    let mut r#out: ChunkSeq[EteElementAt] = ChunkSeq::new();
+        failed: false,
+    }
+}
+
+// Reads a stream that starts at an A-Sync.
+pub fn ete_decoder(width: VmidWidth) -> EteDecoder {
+    decoder_at(0, width)
+}
+
+fn first_async(in bytes: Slice[u8]) -> Result[u64, EteError] {
+    let mut i: u64 = 0;
     loop {
-        if st.pos >= bytes.len() {
+        if i >= bytes.len() {
             break;
         }
-        match decode_packet(inout st, in bytes, inout r#out) {
-            Result::Ok(len) => {
-                st.pos = st.pos +% len;
+        if is_async_at(in bytes, i) {
+            return Result::Ok(i);
+        }
+        i = i +% 1;
+    }
+    Result::Err(EteError::NoSync)
+}
+
+// Reads from the first A-Sync of `bytes`, which every later call takes too.
+pub fn ete_decoder_from_sync(
+    in bytes: Slice[u8],
+    width: VmidWidth,
+) -> Result[EteDecoder, EteError] {
+    match first_async(in bytes) {
+        Result::Ok(at) => Result::Ok(decoder_at(at, width)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Appends the elements of the next packet of `bytes` to `out`, and answers
+// false at the end. A caller keeps every element before a malformed or
+// truncated packet.
+pub fn next_elements(
+    inout d: EteDecoder,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[EteElementAt],
+) -> Result[bool, EteError] {
+    if d.failed || d.pos >= bytes.len() {
+        return Result::Ok(false);
+    }
+    match decode_packet(inout d, in bytes, inout r#out) {
+        Result::Ok(len) => {
+            d.pos = d.pos +% len;
+            Result::Ok(true)
+        }
+        Result::Err(e) => {
+            d.failed = true;
+            Result::Err(e)
+        }
+    }
+}
+
+fn decode_from(
+    in bytes: Slice[u8],
+    start: u64,
+    width: VmidWidth,
+) -> Result[ChunkSeq[EteElementAt], EteError] {
+    let mut d = decoder_at(start, width);
+    let mut r#out: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    loop {
+        match next_elements(inout d, in bytes, inout r#out) {
+            Result::Ok(more) => {
+                if !more {
+                    break;
+                }
             }
             Result::Err(e) => return Result::Err(e),
         }
@@ -832,15 +901,8 @@ pub fn decode_configured(
     if !resync {
         return decode_from(in bytes, 0, width);
     }
-    let mut i: u64 = 0;
-    loop {
-        if i >= bytes.len() {
-            break;
-        }
-        if is_async_at(in bytes, i) {
-            return decode_from(in bytes, i, width);
-        }
-        i = i +% 1;
+    match first_async(in bytes) {
+        Result::Ok(at) => decode_from(in bytes, at, width),
+        Result::Err(e) => Result::Err(e),
     }
-    Result::Err(EteError::NoSync)
 }

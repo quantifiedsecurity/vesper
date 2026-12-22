@@ -13,7 +13,8 @@
 // `role.reg` operand by the routine's ledger, and each parameter's register
 // by the target's calling convention. A symbol an instruction names must be
 // defined by the same file for the same target. `check.ves` checks each
-// routine's write lists, hazard sigils, register lists, frame and calls.
+// routine's write lists, hazard sigils, register lists, frame, calls and
+// `@const_time`.
 
 use @vesper/asm::{
     ARCH_AARCH64,
@@ -31,10 +32,16 @@ use self::check::{
     FINDING_NONE,
     FINDING_PRESERVE,
     FINDING_RETURN,
+    FINDING_SCRATCH,
+    FINDING_SECRET_ADDRESS,
+    FINDING_SECRET_ARGUMENT,
     FINDING_SIGIL,
     FINDING_STACK,
     FINDING_STUB,
     FINDING_SWITCH,
+    FINDING_TIMED_BRANCH,
+    FINDING_TIMED_CALL,
+    FINDING_TIMED_DIVISION,
     FINDING_WRITES,
     FRAME_ORDINARY,
     FRAME_STUB,
@@ -178,8 +185,9 @@ const CONTROL_16: Str = "fnstcw fldcw";
 const VECTOR_MOVES: Str = "movaps movups movdqa movdqu";
 const SIGILS: Str = ">> !! ~~";
 const ROLE_KINDS: Str = "in out inout pin scratch";
-// The positions of `out` and `scratch` in ROLE_KINDS.
+// The positions of `out`, `pin` and `scratch` in ROLE_KINDS.
 const ROLE_OUT: u64 = 1;
+const ROLE_PIN: u64 = 3;
 const ROLE_SCRATCH: u64 = 4;
 const FLAGS_ONLY: Str = "?";
 const FLAGS_WORD: Str = "flags";
@@ -271,6 +279,8 @@ copy struct Role {
     register: Range,
     // Its position in ROLE_KINDS.
     kind: u64,
+    // Whether its type is a `ptr`.
+    pointer: bool,
 }
 
 // A routine's ledger: its roles, its register lists and its frame.
@@ -309,6 +319,7 @@ struct Attributes {
     targets: ChunkSeq[u64],
     exported: bool,
     align: u64,
+    const_time: bool,
 }
 
 // A routine emitted for a target.
@@ -786,6 +797,29 @@ fn put_finding(inout m: ChunkSeq[u8], in source: Slice[u8], e: VasmError) {
         put(inout m, in " makes this call with the stack not 16-byte aligned");
     } else if e.detail == FINDING_STUB {
         put(inout m, in " is an entry stub, so every path in it ends in a trap");
+    } else if e.detail == FINDING_TIMED_BRANCH {
+        put(inout m, in " is `@const_time`, so it takes no conditional branch (E0840)");
+    } else if e.detail == FINDING_TIMED_DIVISION {
+        put(inout m, in " is `@const_time`, so it takes no division (E0840)");
+    } else if e.detail == FINDING_SECRET_ADDRESS {
+        put(
+            inout m,
+            in " is `@const_time`, so it forms an address only from `ptr` and `pin` roles, the stack pointer and constants (E0840)",
+        );
+    } else if e.detail == FINDING_TIMED_CALL {
+        put(
+            inout m,
+            in " is `@const_time`, so it calls and jumps only to `@const_time` routines of this file (E0840)",
+        );
+    } else if e.detail == FINDING_SECRET_ARGUMENT {
+        put(
+            inout m,
+            in " is `@const_time`, so it passes nothing secret to a callee's `ptr` or `pin` role (E0840)",
+        );
+    } else if e.detail == FINDING_SCRATCH {
+        put(inout m, in " is `@const_time`, so it zeroes ");
+        put_registers(inout m, e.target, registers);
+        put(inout m, in " before it returns (E0840)");
     }
 }
 
@@ -1295,6 +1329,7 @@ fn parse_attributes(inout file: File, in source: Slice[u8]) -> Attributes eff [F
     let mut targets = ChunkSeq::new[u64]();
     let mut exported = false;
     let mut align = CODE_ALIGN;
+    let mut const_time = false;
     while eat(inout file, in source, in "@") {
         let attribute = word(inout file);
         if is(in source, attribute, in "target") {
@@ -1309,11 +1344,13 @@ fn parse_attributes(inout file: File, in source: Slice[u8]) -> Attributes eff [F
             expect(inout file, in source, in ")");
         } else if is(in source, attribute, in "export") {
             exported = true;
+        } else if is(in source, attribute, in "const_time") {
+            const_time = true;
         } else if !is(in source, attribute, in "naked") {
             refuse_token(ERROR_UNSUPPORTED, attribute);
         }
     }
-    Attributes { targets, exported, align }
+    Attributes { targets, exported, align, const_time }
 }
 
 // The attributes and body of one routine, emitted once per `@target`.
@@ -1351,6 +1388,7 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
             target,
             attributes.exported,
             attributes.align,
+            attributes.const_time,
         );
     }
 }
@@ -1400,6 +1438,7 @@ fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
         if role != NOT_FOUND {
             let name = word(inout file);
             expect(inout file, in source, in ":");
+            let pointer = is(in source, peek(in file), in "ptr");
             loop {
                 if eat(inout file, in source, in "=") {
                     break;
@@ -1410,7 +1449,7 @@ fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
             }
             let register = word(inout file);
             roles.push(
-                Role { name: range_of(name), register: range_of(register), kind: role },
+                Role { name: range_of(name), register: range_of(register), kind: role, pointer },
             );
         } else if listed(in source, range_of(kind), in REGISTER_LISTS) != NOT_FOUND {
             expect(inout file, in source, in ":");
@@ -1591,6 +1630,7 @@ fn emit_routine(
     target: u64,
     exported: bool,
     align: u64,
+    const_time: bool,
 ) eff [Fail[VasmError]] {
     let ledger = parse_ledger(inout file, in source, target);
     let contract = match file.contracts.try_get(index) {
@@ -1664,7 +1704,16 @@ fn emit_routine(
         from = to;
         next = next +% 1;
     }
-    add_routine(inout file.program, in source, in ledger, in blocks, name, contract, target);
+    add_routine(
+        inout file.program,
+        in source,
+        in ledger,
+        in blocks,
+        name,
+        contract,
+        target,
+        const_time,
+    );
     put_function(
         inout file.functions,
         in file.params.as_slice(),
@@ -1684,6 +1733,7 @@ fn add_routine(
     name: Token,
     contract: Contract,
     target: u64,
+    const_time: bool,
 ) {
     let mut outputs = if contract.result == NO_SCALAR {
         no_registers()
@@ -1691,9 +1741,20 @@ fn add_routine(
         result_register(target)
     };
     let mut clobbers = ledger.clobbers;
+    let mut public = no_registers();
+    let mut scratch = no_registers();
     for i in 0..ledger.roles.len() {
         if let Option::Some(role) = ledger.roles.try_get(i) {
             let held = register_set(target, in source[role.register.start..role.register.end]);
+            // An `out` or `scratch` register holds nothing on entry.
+            if role.kind == ROLE_PIN
+                || (role.pointer && role.kind != ROLE_OUT && role.kind != ROLE_SCRATCH)
+            {
+                public = union(public, held);
+            }
+            if role.kind == ROLE_SCRATCH {
+                scratch = union(scratch, held);
+            }
             if role.kind == ROLE_OUT {
                 outputs = union(outputs, held);
             } else if role.kind == ROLE_SCRATCH {
@@ -1728,6 +1789,9 @@ fn add_routine(
             clobbers,
             preserves: ledger.preserves,
             frame: ledger.frame,
+            const_time,
+            public,
+            scratch,
         },
     );
 }

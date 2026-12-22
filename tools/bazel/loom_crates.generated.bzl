@@ -22,7 +22,7 @@ LOOM_CRATES = {
             directory = "vesper/artifact",
             deps = [
                 "//crates/vesper-aether:artifact-host_package",
-                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-loom-cas-codec:package",
             ],
         ),
         struct(
@@ -51,8 +51,8 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:artifact_package",
                 "//crates/vesper-aether:hotset_package",
                 "//crates/vesper-aether:snapshot_package",
-                "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
+                "//packages/vesper-loom-cas-codec:package",
             ],
         ),
         struct(
@@ -720,9 +720,9 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader-wasi_package",
                 "//crates/vesper-ignis:shader_package",
-                "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
                 "//packages/vesper-front:package",
+                "//packages/vesper-loom-cas-codec:package",
                 "//packages/vesper-std/hash:package",
             ],
         ),
@@ -779,18 +779,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-loom-cas": [
         struct(
-            name = "codec_package",
-            directory = "codec",
-            deps = [
-                "//packages/vesper-std/hash/sys:package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-        struct(
             name = "port_package",
             directory = "vesper",
             deps = [
-                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-loom-cas-codec:package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -807,8 +799,8 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             deps = [
-                "//crates/vesper-simpulse:port_package",
                 "//packages/vesper-json-doc:package",
+                "//packages/vesper-simpulse:package",
             ],
         ),
     ],
@@ -891,12 +883,6 @@ LOOM_CRATES = {
                 "//packages/vesper-quarry-tree:package",
                 "//packages/vesper-std/hash:package",
             ],
-        ),
-    ],
-    "crates/vesper-simpulse": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-std-driver": [

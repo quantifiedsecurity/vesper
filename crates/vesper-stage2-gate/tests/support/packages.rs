@@ -586,8 +586,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-chrono-activation-check", CHRONO_TRACKED_HOST),
     ("vesper-chrono-activation-watch", CHRONO_TRACKED_HOST),
     ("vesper-chrono-activation-watch-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-library-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-probe", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-probe-os", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-simpulse", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked-async", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked-async-check", CHRONO_TRACKED_HOST),
@@ -691,6 +695,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-sim-session",
         "@vesper/anvil in the cli_test_engine gate",
+    ),
+    (
+        "vesper-simpulse",
+        "tests/executable/simpulse-journal, tests/executable/simpulse-kernel and tests/executable/simpulse-pool in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-loom-cas-codec",
+        "@vesper/loom-cas-codec, the encodings of the Loom CAS: linked into @vesper/cas-store and checked against the frozen encodings by crates/vesper-loom-cas/tests/codec_differential.rs and by tests/executable/cas-store in aspect acceptance test-goldens",
     ),
     (
         "vesper-simpulse-journal",
@@ -1019,7 +1031,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cas-store",
-        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; tested by tests/executable/cas-store in aspect acceptance test-goldens, and run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-cas",
@@ -1296,6 +1308,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-shadow",
         "@vesper/shadow, the SplitMix64 generator, the shadow run, case inputs and the byte shrinker of differential shadowing in Vesper, run by its own `vesper test` unit tests (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-bridge",
+        "@vesper/bridge, the runtime of Vesper Bridge (wire layouts and checked views, `.vsys` descriptors and their identity, ABI signatures, foreign value validation, call preparation, per-assumption boundary reports and C layout checks) in Vesper, replayed by the native executable tests/executable/bridge (no Stage 2 object: nothing links it yet)",
     ),
     (
         "vesper-isolation",

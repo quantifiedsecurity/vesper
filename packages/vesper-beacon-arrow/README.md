@@ -183,6 +183,8 @@ about the Vesper code.
   `reason` before reopening. On `OK`, decode `message` with `otlp_read`
   and `Signal::Response`. Use `otlp_export_result` for partial-success
   presence, the signed rejection count and UTF-8 warning bytes.
+  `otlp_read_export_result` returns the same result straight from the
+  response bytes, without building the message.
   For streaming calls, `call_start` opens the stream after SETTINGS.
   For bearer metadata, use `call_start_bearer` with the raw token and the
   negotiated TLS state. It rejects plaintext unless explicitly enabled for

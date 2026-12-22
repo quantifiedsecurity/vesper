@@ -14,6 +14,8 @@ const FIRST_TABLE: u64 = 16;
 const LOAD_FACTOR: u64 = 2;
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
+const HASH_WORD_BYTES: u64 = 8;
+const HASH_FOLD: u64 = 32;
 // List items are never null. A batch with more cell bytes than this leaves
 // their validity bits out, so that its body stays within MAX_BODY.
 const ITEM_BITS_LIMIT: u64 = MAX_BODY / 2;
@@ -45,13 +47,28 @@ pub fn dictionaries() -> Dictionaries {
     Dictionaries { sizes, slots, entries: ChunkSeq::new[Entry](), arena: ChunkSeq::new[u8]() }
 }
 
-fn equal(in arena: Slice[u8], start: u64, in value: Slice[u8]) -> bool {
-    for i in 0..value.len() {
-        if arena.try_get(start +% i) != value.try_get(i) {
-            return false;
-        }
+// The lookup hash of a value, eight bytes at a time. Only where a value is
+// looked for depends on it, never the key it gets.
+pub fn value_hash(seed: u64, in value: Slice[u8]) -> u64 {
+    let mut hash = seed;
+    let mut at: u64 = 0;
+    let end = value.len();
+    while end -% at >= HASH_WORD_BYTES {
+        hash = mixed(hash, value.try_read_u64_le(at).unwrap_or(0));
+        at = at +% HASH_WORD_BYTES;
     }
-    true
+    while at < end {
+        hash = mixed(hash, widen_u64(value.try_get(at).unwrap_or(0)));
+        at = at +% 1;
+    }
+    hash
+}
+
+// FNV-1a's step, with the high half folded down: a table slot is taken from the
+// low bits, which a product alone only fills from the low bits.
+fn mixed(hash: u64, word: u64) -> u64 {
+    let product = (hash ^ word) *% FNV_PRIME;
+    product ^ (product >> HASH_FOLD)
 }
 
 fn grow(inout d.{slots, entries}: Dictionaries) {
@@ -72,10 +89,7 @@ fn grow(inout d.{slots, entries}: Dictionaries) {
 fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u64
     eff [Fail[Error]] {
     check(id < MAX_FIELDS && is_utf8(in value, 0, value.len()));
-    let mut hash = FNV_OFFSET ^ id;
-    for byte in value {
-        hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
-    }
+    let hash = value_hash(FNV_OFFSET ^ id, in value);
     if d.entries.len() *% LOAD_FACTOR >= d.slots.len() {
         grow(inout d);
     }
@@ -93,7 +107,7 @@ fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u6
         if e.id == id
             && e.hash == hash
             && e.len == value.len()
-            && equal(in d.arena.as_slice(), e.start, in value)
+            && d.arena[e.start..e.start +% e.len].eq(in value)
         {
             return e.key;
         }

@@ -1,0 +1,452 @@
+// The text of a parsed descriptor, as a golden row records it.
+
+use @vesper/bridge::{
+    AbiSignature,
+    AbiType,
+    Access,
+    Assumption,
+    Checkability,
+    Function,
+    HandleAccess,
+    Library,
+    LinkMode,
+    Parameter,
+    ParameterType,
+    Pointee,
+    Position,
+    Span,
+    ValueType,
+    abi_signature,
+    assumptions,
+    convention_text,
+    find_extern,
+    float_text,
+    identity_text,
+    linearity_text,
+    parameter_at,
+    pointee_alignment,
+    pointee_size,
+    pointer_access_text,
+    pointer_layout,
+    scalar_text,
+    slice_layout,
+    takes_cstr,
+    target_convention,
+    target_triple,
+    text_of,
+    uses_foreign_memory,
+};
+use self::text::{put, put_flag, put_hex, put_number, put_signed};
+
+pub fn put_span(inout buffer: ChunkSeq[u8], in library: Library, span: Span) {
+    let bytes = library.canonical.as_slice();
+    buffer.extend(in bytes[span.start..span.end]);
+}
+
+// `-` for an empty name.
+fn put_optional_span(inout buffer: ChunkSeq[u8], in library: Library, span: Span) {
+    if span.start == span.end {
+        put(inout buffer, in "-");
+    } else {
+        put_span(inout buffer, in library, span);
+    }
+}
+
+fn put_index(inout buffer: ChunkSeq[u8], value: Option[u64]) {
+    match value {
+        Option::Some(n) => put_number(inout buffer, n),
+        Option::None => put(inout buffer, in "-"),
+    }
+}
+
+fn put_value_type(inout buffer: ChunkSeq[u8], in library: Library, value: ValueType) {
+    match value {
+        ValueType::ValueUnit => put(inout buffer, in "unit"),
+        ValueType::ValueScalar(s) => put(inout buffer, in scalar_text(s)),
+        ValueType::ValueFloat(f) => put(inout buffer, in float_text(f)),
+        ValueType::ValueBool => put(inout buffer, in "bool"),
+        ValueType::ValueEnum(name) => {
+            put(inout buffer, in "enum:");
+            put_span(inout buffer, in library, name);
+        },
+        ValueType::ValueAddress { pointee, nullable } => {
+            put(inout buffer, in "addr:");
+            put(inout buffer, in scalar_text(pointee));
+            put(inout buffer, in ":");
+            put_flag(inout buffer, nullable);
+        },
+        ValueType::ValueHandle { name, nullable } => {
+            put(inout buffer, in "handle:");
+            put_span(inout buffer, in library, name);
+            put(inout buffer, in ":");
+            put_flag(inout buffer, nullable);
+        },
+        ValueType::ValueNonNullHandle(name) => {
+            put(inout buffer, in "nonnull:");
+            put_span(inout buffer, in library, name);
+        },
+        ValueType::ValueCStr => put(inout buffer, in "cstr"),
+        ValueType::ValueCWStr => put(inout buffer, in "cwstr"),
+        ValueType::ValueRange { scalar, low, high } => {
+            put(inout buffer, in "range:");
+            put(inout buffer, in scalar_text(scalar));
+            put(inout buffer, in ":");
+            put_number(inout buffer, low);
+            put(inout buffer, in ":");
+            put_number(inout buffer, high);
+        },
+    }
+}
+
+fn put_pointee(inout buffer: ChunkSeq[u8], in library: Library, pointee: Pointee) {
+    match pointee {
+        Pointee::PointeeScalar(s) => put(inout buffer, in scalar_text(s)),
+        Pointee::PointeeStruct(name) => {
+            put(inout buffer, in "struct:");
+            put_span(inout buffer, in library, name);
+        },
+    }
+}
+
+fn access_word(access: Access) -> Str {
+    match access {
+        Access::SliceIn => "in",
+        Access::SliceInout => "inout",
+    }
+}
+
+fn handle_word(access: HandleAccess) -> Str {
+    match access {
+        HandleAccess::HandleIn => "in",
+        HandleAccess::HandleInout => "inout",
+        HandleAccess::HandleSink => "sink",
+    }
+}
+
+fn put_parameter_type(inout buffer: ChunkSeq[u8], in library: Library, ty: ParameterType) {
+    match ty {
+        ParameterType::ByValue(value) => {
+            put(inout buffer, in "v:");
+            put_value_type(inout buffer, in library, value);
+        },
+        ParameterType::BySlice { element, access, nullable } => {
+            put(inout buffer, in "slice:");
+            put_pointee(inout buffer, in library, element);
+            put(inout buffer, in ":");
+            put(inout buffer, in access_word(access));
+            put(inout buffer, in ":");
+            put_flag(inout buffer, nullable);
+        },
+        ParameterType::ByPointer { pointee, access, nullable } => {
+            put(inout buffer, in "ptr:");
+            put_pointee(inout buffer, in library, pointee);
+            put(inout buffer, in ":");
+            put(inout buffer, in pointer_access_text(access));
+            put(inout buffer, in ":");
+            put_flag(inout buffer, nullable);
+        },
+        ParameterType::ByHandle { name, access } => {
+            put(inout buffer, in "h:");
+            put_span(inout buffer, in library, name);
+            put(inout buffer, in ":");
+            put(inout buffer, in handle_word(access));
+        },
+        ParameterType::ByCStr => put(inout buffer, in "cstr"),
+        ParameterType::ByCWStr => put(inout buffer, in "cwstr"),
+        ParameterType::ByCStrList => put(inout buffer, in "cstrlist"),
+        ParameterType::ByCallback { callback, retain } => {
+            put(inout buffer, in "cb:");
+            put_span(inout buffer, in library, callback);
+            put(inout buffer, in ":");
+            put_flag(inout buffer, retain);
+        },
+        ParameterType::ByPinned { element, access } => {
+            put(inout buffer, in "pinned:");
+            put(inout buffer, in scalar_text(element));
+            put(inout buffer, in ":");
+            put(inout buffer, in access_word(access));
+        },
+    }
+}
+
+fn put_carrier(inout buffer: ChunkSeq[u8], carrier: AbiType) {
+    match carrier {
+        AbiType::AbiInteger(s) => put(inout buffer, in scalar_text(s)),
+        AbiType::AbiPointer => put(inout buffer, in "ptr"),
+        AbiType::AbiFloat(f) => put(inout buffer, in float_text(f)),
+    }
+}
+
+pub fn put_abi_type(inout buffer: ChunkSeq[u8], carrier: AbiType) {
+    put_carrier(inout buffer, carrier);
+}
+
+pub fn put_position(inout buffer: ChunkSeq[u8], position: Position) {
+    match position {
+        Position::Call => put(inout buffer, in "C"),
+        Position::Argument { index } => {
+            put(inout buffer, in "a");
+            put_number(inout buffer, index);
+        },
+        Position::Return => put(inout buffer, in "R"),
+    }
+}
+
+pub fn assumption_word(assumption: Assumption) -> Str {
+    match assumption {
+        Assumption::ArgumentShape => "ArgumentShape",
+        Assumption::ValidBits => "ValidBits",
+        Assumption::NonNull => "NonNull",
+        Assumption::Aligned => "Aligned",
+        Assumption::InBounds => "InBounds",
+        Assumption::Disjoint => "Disjoint",
+        Assumption::SingleElement => "SingleElement",
+        Assumption::WithinLength => "WithinLength",
+        Assumption::NoCaptureViaReturn => "NoCaptureViaReturn",
+        Assumption::NoRetention => "NoRetention",
+    }
+}
+
+fn checkability_word(checkability: Checkability) -> Str {
+    match checkability {
+        Checkability::BeforeCall => "BeforeCall",
+        Checkability::AfterReturn => "AfterReturn",
+        Checkability::WithGuard => "WithGuard",
+        Checkability::Unverifiable => "Unverifiable",
+    }
+}
+
+fn put_parameter(inout buffer: ChunkSeq[u8], in library: Library, parameter: Parameter) {
+    put(inout buffer, in " ");
+    put_span(inout buffer, in library, parameter.name);
+    put(inout buffer, in "=");
+    put_parameter_type(inout buffer, in library, parameter.ty);
+    match pointer_layout(in library, parameter.ty) {
+        Option::Some(l) => {
+            put(inout buffer, in "{p ");
+            put_number(inout buffer, l.size);
+            put(inout buffer, in " ");
+            put_number(inout buffer, l.alignment);
+            put(inout buffer, in " ");
+            put(inout buffer, in pointer_access_text(l.access));
+            put(inout buffer, in " ");
+            put_flag(inout buffer, l.nullable);
+            put(inout buffer, in "}");
+        },
+        Option::None => (),
+    }
+    match slice_layout(in library, parameter.ty) {
+        Option::Some(l) => {
+            put(inout buffer, in "{s ");
+            put_number(inout buffer, l.element_size);
+            put(inout buffer, in " ");
+            put_number(inout buffer, l.alignment);
+            put(inout buffer, in " ");
+            put(inout buffer, in access_word(l.access));
+            put(inout buffer, in " ");
+            put_flag(inout buffer, l.nullable);
+            put(inout buffer, in "}");
+        },
+        Option::None => (),
+    }
+}
+
+fn put_abi(inout buffer: ChunkSeq[u8], in library: Library, f: Function) {
+    let signature = abi_signature(in library, f);
+    put(inout buffer, in " abi=");
+    put(inout buffer, in convention_text(signature.convention));
+    put(inout buffer, in "(");
+    for i in 0..signature.parameters.len() {
+        if i != 0 {
+            put(inout buffer, in ",");
+        }
+        match signature.parameters.try_get(i) {
+            Option::Some(c) => put_carrier(inout buffer, c),
+            Option::None => (),
+        }
+    }
+    put(inout buffer, in ")");
+    match signature.result {
+        Option::Some(c) => put_carrier(inout buffer, c),
+        Option::None => put(inout buffer, in "-"),
+    }
+    put(inout buffer, in " var=");
+    match signature.variadic {
+        Option::Some(v) => {
+            put_number(inout buffer, v.first);
+            put(inout buffer, in "+");
+            put_number(inout buffer, v.padding);
+        },
+        Option::None => put(inout buffer, in "-"),
+    }
+}
+
+fn put_function(inout buffer: ChunkSeq[u8], in library: Library, f: Function) {
+    put_span(inout buffer, in library, f.symbol);
+    put(inout buffer, in "[link=");
+    if f.link_name.start == f.link_name.end {
+        put_span(inout buffer, in library, f.symbol);
+    } else {
+        put_span(inout buffer, in library, f.link_name);
+    }
+    put(inout buffer, in " errno=");
+    put_flag(inout buffer, f.errno);
+    put(inout buffer, in " ind=");
+    put_flag(inout buffer, f.indirect);
+    put(inout buffer, in " maplen=");
+    put_index(inout buffer, f.mapping_length);
+    put(inout buffer, in " varfrom=");
+    put_index(inout buffer, f.variadic);
+    put(inout buffer, in " cstr=");
+    put_flag(inout buffer, takes_cstr(in library, f));
+    put(inout buffer, in " fm=");
+    put_flag(inout buffer, uses_foreign_memory(in library, f));
+    put(inout buffer, in " -> ");
+    put_value_type(inout buffer, in library, f.result);
+    for i in 0..f.parameter_count {
+        match parameter_at(in library, f, i) {
+            Option::Some(p) => put_parameter(inout buffer, in library, p),
+            Option::None => (),
+        }
+    }
+    put_abi(inout buffer, in library, f);
+    put(inout buffer, in " asm=");
+    let declared = assumptions(in library, f);
+    for i in 0..declared.len() {
+        match declared.try_get(i) {
+            Option::Some(a) => {
+                put_position(inout buffer, a.position);
+                put(inout buffer, in ".");
+                put_span(inout buffer, in library, a.parameter);
+                put(inout buffer, in ".");
+                put(inout buffer, in assumption_word(a.assumption));
+                put(inout buffer, in ".");
+                put(inout buffer, in checkability_word(a.checkability));
+                put(inout buffer, in ";");
+            },
+            Option::None => (),
+        }
+    }
+    put(inout buffer, in "]");
+}
+
+fn put_enums(inout buffer: ChunkSeq[u8], in library: Library) {
+    put(inout buffer, in " enums=");
+    for i in 0..library.enums.len() {
+        let e = match library.enums.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        put_span(inout buffer, in library, e.name);
+        put(inout buffer, in ":");
+        put(inout buffer, in scalar_text(e.scalar));
+        for k in 0..e.variant_count {
+            match library.variants.try_get(e.first_variant +% k) {
+                Option::Some(v) => {
+                    put(inout buffer, in ",");
+                    put_span(inout buffer, in library, v.name);
+                    put(inout buffer, in "=");
+                    put_number(inout buffer, v.value);
+                },
+                Option::None => (),
+            }
+        }
+        put(inout buffer, in ";");
+    }
+}
+
+fn put_types(inout buffer: ChunkSeq[u8], in library: Library) {
+    put(inout buffer, in " externs=");
+    for i in 0..library.externs.len() {
+        let t = match library.externs.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        put_span(inout buffer, in library, t.name);
+        put(inout buffer, in ":");
+        put(inout buffer, in linearity_text(t.linearity));
+        put(inout buffer, in ":");
+        put_optional_span(inout buffer, in library, t.drop_import);
+        put(inout buffer, in ":");
+        match t.mapping {
+            Option::Some(s) => put(inout buffer, in scalar_text(s)),
+            Option::None => put(inout buffer, in "-"),
+        }
+        put(inout buffer, in ";");
+    }
+    put(inout buffer, in " consts=");
+    for i in 0..library.constants.len() {
+        let c = match library.constants.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        put_span(inout buffer, in library, c.name);
+        put(inout buffer, in ":");
+        put(inout buffer, in scalar_text(c.scalar));
+        put(inout buffer, in ":");
+        if c.negative {
+            put(inout buffer, in "-");
+        }
+        put_number(inout buffer, c.magnitude);
+        put(inout buffer, in ";");
+    }
+    put(inout buffer, in " structs=");
+    for i in 0..library.wire_structs.len() {
+        let w = match library.wire_structs.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        put_span(inout buffer, in library, w.name);
+        put(inout buffer, in ":");
+        put_number(inout buffer, w.size);
+        put(inout buffer, in ":");
+        put_number(inout buffer, w.alignment);
+        put(inout buffer, in ";");
+    }
+}
+
+pub fn dump(in library: Library) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout buffer, in "ok ");
+    let identity = identity_text(in library);
+    buffer.extend(in identity.as_slice());
+    put(inout buffer, in " len=");
+    put_number(inout buffer, library.canonical.len());
+    put(inout buffer, in " name=");
+    put_span(inout buffer, in library, library.name);
+    put(inout buffer, in " target=");
+    put(inout buffer, in target_triple(library.target));
+    put(inout buffer, in " link=");
+    put(
+        inout buffer,
+        in match library.link.mode {
+            LinkMode::Static => "static",
+            LinkMode::Dynamic => "dynamic",
+        },
+    );
+    put(inout buffer, in ",");
+    put_span(inout buffer, in library, library.link.name);
+    put(inout buffer, in ",");
+    match library.link.header {
+        Option::Some(s) => put_span(inout buffer, in library, s),
+        Option::None => put(inout buffer, in "-"),
+    }
+    put(inout buffer, in ",");
+    match library.link.pkg_config {
+        Option::Some(s) => put_span(inout buffer, in library, s),
+        Option::None => put(inout buffer, in "-"),
+    }
+    put(inout buffer, in " artifact=");
+    let bytes = library.canonical.as_slice();
+    put_hex(inout buffer, in bytes[library.link.artifact.start..library.link.artifact.end]);
+    put_enums(inout buffer, in library);
+    put_types(inout buffer, in library);
+    put(inout buffer, in " fns=");
+    for i in 0..library.functions.len() {
+        match library.functions.try_get(i) {
+            Option::Some(f) => put_function(inout buffer, in library, f),
+            Option::None => (),
+        }
+    }
+    buffer
+}

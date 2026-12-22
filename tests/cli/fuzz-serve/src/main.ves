@@ -1,0 +1,87 @@
+// The compiler session of vesper-fuzz and vesper-refute, `vesper tool-facts fuzz-serve`: each
+// campaign in data/ goes to the compiler named by $VESPER on standard input, and the replies
+// must be the recorded ones byte for byte. $VESPER_REPO names the repository.
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::Captured;
+use @vesper-test/live::{check, check_output, contains, run_words, succeeded};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+
+// The sessions, run from the repository root. `--fuel` bounds one draw, and 1 is too little for
+// any draw.
+const MODULE_SESSION: Str = "tool-facts fuzz-serve --source tests/fixtures/integration_b/fuzz.ves --fuel 1000";
+const STARVED_SESSION: Str = "tool-facts fuzz-serve --source tests/fixtures/integration_b/fuzz.ves --fuel 1";
+const BATCH_SESSION: Str = "tool-facts fuzz-serve --source tests/cli/fuzz-serve/data/batch.ves --fuel 1000";
+
+// Whether the session exits with status 0, says nothing on standard error and answers
+// `requests` with exactly `expected`.
+fn replies(
+    in compiler: Str,
+    in repo: Str,
+    in session: Str,
+    in requests: Str,
+    in expected: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match run_words(
+        in compiler,
+        in repo,
+        in session,
+        in NO_ENVIRONMENT,
+        in requests.as_bytes(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return check(false, in session),
+    };
+    // Of two texts of one length, one contains the other only when they are equal.
+    let recorded = output.stdout_bytes.len() == expected.len()
+        && contains(in output.stdout_bytes.as_slice(), in expected.as_bytes());
+    let ok = succeeded(in output) && output.stderr_bytes.len() == 0 && recorded;
+    check_output(ok, in session, in output)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let mut failures: u64 = 0;
+    if !replies(
+        in compiler.as_str(),
+        in repo.as_str(),
+        in MODULE_SESSION,
+        in include_str("data/campaign.jsonl"),
+        in include_str("data/campaign.golden"),
+    ) {
+        failures = failures +% 1;
+    }
+    if !replies(
+        in compiler.as_str(),
+        in repo.as_str(),
+        in STARVED_SESSION,
+        in include_str("data/exhaustion.jsonl"),
+        in include_str("data/exhaustion.golden"),
+    ) {
+        failures = failures +% 1;
+    }
+    if !replies(
+        in compiler.as_str(),
+        in repo.as_str(),
+        in BATCH_SESSION,
+        in include_str("data/batch.jsonl"),
+        in include_str("data/batch.golden"),
+    ) {
+        failures = failures +% 1;
+    }
+    if failures != 0 {
+        return EXIT_FAILED;
+    }
+    EXIT_PASSED
+}

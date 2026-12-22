@@ -28,6 +28,7 @@ pub(crate) mod abi {
 
     /// What `poll_request` does next.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[allow(clippy::enum_variant_names)]
     pub enum Gate {
         GateFailed,
         NoMore,

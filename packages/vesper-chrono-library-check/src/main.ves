@@ -1,0 +1,341 @@
+// The live checks of Chrono's library operations.
+use @vesper/chrono::replay::{
+    ReplayBundle,
+    ReplaySession,
+    from_bundle,
+    plan_replay_window,
+    record_is_opaque,
+};
+use @vesper/chrono-bundle::bundle::{Bundle, capture_bundle};
+use @vesper/chrono-bundle::redact::new_policy;
+use @vesper/chrono-bundle::ring::{
+    FlightRecorder,
+    capture_snapshot,
+    new_recorder,
+    record_effect,
+    small_config,
+};
+use @vesper/chrono-probe::{TRACKING_MPROTECT, TRACKING_WINDOWS_WRITE_WATCH, probe_write_tracking};
+use @vesper/chrono-simpulse::{drain_kernel, journal_from_records};
+use @vesper/chrono::ete::{EteElementAt, VmidWidth, ete_decoder, next_elements};
+use @vesper/chrono::ipt::{next_packet, pt_decoder};
+use @vesper/chrono::simpulse::{SimPulseTap, new_tap, seed_metadata};
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_finish,
+    kernel_new,
+    kernel_next_task,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_replay,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_yield_task,
+};
+
+const STDOUT: i32 = 1;
+const PASSED: Str = "chrono library checks passed\n";
+// An effect the replayed state models.
+const ADD_EFFECT: u16 = 1;
+// The sum the replayed records and snapshot image below reach.
+const EXPECTED_SUM: u64 = 12;
+const SEED: u64 = 7;
+const SLEEP_NS: u64 = 40;
+
+// A PT PSB is this pair of bytes repeated; the byte after it here starts no
+// packet.
+const PSB_PAIRS: u64 = 8;
+const PSB_FIRST: u8 = 0x02;
+const PSB_SECOND: u8 = 0x82;
+const NO_PT_PACKET: u8 = 0x39;
+// An ETE A-Sync is zeros ended by this byte; the lone zero after it here is a
+// cut-off packet.
+const ASYNC_ZEROS: u64 = 11;
+const ASYNC_END: u8 = 0x80;
+
+fn append(inout recorder: FlightRecorder, time_ns: u64, value: u8) -> bool {
+    let mut payload = ChunkSeq::new[u8]();
+    payload.push(value);
+    match record_effect(inout recorder, 1, time_ns, ADD_EFFECT, 0, in payload.as_slice()) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// The sum of the payload bytes up to `target`, starting from the sum a snapshot
+// image holds in its first byte.
+fn sum_at(in s: ReplaySession, target: u64, use_snapshots: bool) -> u64 {
+    let window = plan_replay_window(in s, target, use_snapshots);
+    if window.err_code != 0 {
+        return 0;
+    }
+    let mut sum: u64 = 0;
+    if window.has_snapshot {
+        match s.bundle.snapshots.try_get(window.snapshot_idx) {
+            Option::Some(snapshot) => {
+                sum = widen_u64(snapshot.image.try_get(0).unwrap_or(0));
+            },
+            Option::None => return 0,
+        }
+    }
+    let mut seq = window.from_seq;
+    while seq <= window.to_seq {
+        match s.bundle.records.try_get(seq -% s.bundle.first_seq) {
+            Option::Some(record) => {
+                if record.effect_id == ADD_EFFECT {
+                    if record_is_opaque(in s, seq) {
+                        return 0;
+                    }
+                    sum = sum +% widen_u64(record.payload.try_get(0).unwrap_or(0));
+                }
+            },
+            Option::None => return 0,
+        }
+        seq = seq +% 1;
+    }
+    sum
+}
+
+// Replaying from a snapshot reaches the state a replay from the start does.
+fn replay_check() -> bool {
+    let mut recorder = match new_recorder(small_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !append(inout recorder, 10, 3) || !append(inout recorder, 11, 4) {
+        return false;
+    }
+    let mut image = ChunkSeq::new[u8]();
+    image.push(7);
+    match capture_snapshot(inout recorder, 20, in image.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    if !append(inout recorder, 21, 5) {
+        return false;
+    }
+    let policy = new_policy();
+    let bundle = capture_bundle(in recorder, in policy, in "".as_bytes());
+    let last = bundle.next_seq -% 1;
+    let replay = ReplayBundle {
+        first_seq: bundle.first_seq,
+        next_seq: bundle.next_seq,
+        evicted_records: bundle.evicted_records,
+        records: bundle.records,
+        snapshots: bundle.snapshots,
+        redactions: bundle.redactions,
+    };
+    match from_bundle(sink replay) {
+        Result::Ok(session) => {
+            sum_at(in session, last, true) == EXPECTED_SUM
+                && sum_at(in session, last, false) == EXPECTED_SUM
+                && !record_is_opaque(in session, last)
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Add the events of the kernel's last operation to the journal, and record
+// what the recorder has not yet seen.
+fn commit(
+    in k: Kernel,
+    inout journal: ChunkSeq[Ev],
+    inout tap: SimPulseTap,
+    inout recorder: FlightRecorder,
+    replaying: bool,
+) -> bool {
+    if !replaying {
+        for i in 0..kernel_out_len(in k) {
+            journal.push(kernel_out_at(in k, i));
+        }
+    }
+    match drain_kernel(inout tap, in k, in journal.as_slice(), inout recorder) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Two tasks: the first yields, then sleeps; both finish.
+fn session(
+    inout k: Kernel,
+    inout journal: ChunkSeq[Ev],
+    inout tap: SimPulseTap,
+    inout recorder: FlightRecorder,
+    replaying: bool,
+) -> bool {
+    let _ = kernel_spawn(inout k);
+    if !commit(in k, inout journal, inout tap, inout recorder, replaying) {
+        return false;
+    }
+    let _ = kernel_spawn(inout k);
+    if !commit(in k, inout journal, inout tap, inout recorder, replaying) {
+        return false;
+    }
+    let mut turns: u64 = 0;
+    loop {
+        let next = kernel_next_task(inout k);
+        if !commit(in k, inout journal, inout tap, inout recorder, replaying) {
+            return false;
+        }
+        if next.task == 0 {
+            break;
+        }
+        if turns == 0 {
+            let _ = kernel_yield_task(inout k, next.task, true);
+        } else if turns == 1 {
+            let _ = kernel_sleep(inout k, next.task, true, SLEEP_NS);
+        } else {
+            let _ = kernel_finish(inout k, next.task, true);
+        }
+        if !commit(in k, inout journal, inout tap, inout recorder, replaying) {
+            return false;
+        }
+        turns = turns +% 1;
+    }
+    true
+}
+
+fn same_events(in a: ChunkSeq[Ev], in b: ChunkSeq[Ev]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        match (a.try_get(i), b.try_get(i)) {
+            (Option::Some(x), Option::Some(y)) => {
+                if x != y {
+                    return false;
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn recorded(in recorder: FlightRecorder) -> Bundle {
+    let policy = new_policy();
+    let metadata = seed_metadata(SEED);
+    capture_bundle(in recorder, in policy, in metadata.as_slice())
+}
+
+// A recorded session gives back its journal, and replaying that journal
+// records the same events.
+fn simpulse_check() -> bool {
+    let mut recorder = match new_recorder(small_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut k = kernel_new(SEED);
+    let mut journal = ChunkSeq::new[Ev]();
+    let mut tap = new_tap();
+    if !session(inout k, inout journal, inout tap, inout recorder, false) || journal.len() == 0 {
+        return false;
+    }
+    let bundle = recorded(in recorder);
+    let mut events = ChunkSeq::new[Ev]();
+    match journal_from_records(
+        in bundle.records.as_slice(),
+        bundle.evicted_records,
+        in bundle.metadata.as_slice(),
+        inout events,
+    ) {
+        Result::Ok(seed) => {
+            if seed != SEED || !same_events(in events, in journal) {
+                return false;
+            }
+        },
+        Result::Err(_) => return false,
+    }
+    let mut again = match new_recorder(small_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut replayed = kernel_replay(SEED, in events.as_slice());
+    let mut replay_tap = new_tap();
+    if !session(inout replayed, inout events, inout replay_tap, inout again, true) {
+        return false;
+    }
+    let second = recorded(in again);
+    second.records.len() == bundle.records.len() && replay_tap.copied == journal.len()
+}
+
+// The mechanism tracked arenas use records a store on this host.
+fn probe_check() -> bool eff [Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
+    let probes = probe_write_tracking();
+    match probes.try_get(0) {
+        Option::Some(probe) => {
+            (probe.mechanism == TRACKING_MPROTECT
+                || probe.mechanism == TRACKING_WINDOWS_WRITE_WATCH)
+                && probe.permitted
+                && probe.used
+        },
+        Option::None => false,
+    }
+}
+
+// Packet-by-packet decoding yields what precedes a bad packet, then the error,
+// then nothing.
+fn pt_check() -> bool {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..PSB_PAIRS {
+        bytes.push(PSB_FIRST);
+        bytes.push(PSB_SECOND);
+    }
+    bytes.push(NO_PT_PACKET);
+    let mut d = pt_decoder();
+    let first = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(found) => found.is_some(),
+        Result::Err(_) => false,
+    };
+    let second = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let third = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(found) => found.is_none(),
+        Result::Err(_) => false,
+    };
+    first && second && third
+}
+
+fn ete_check() -> bool {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..ASYNC_ZEROS {
+        bytes.push(0);
+    }
+    bytes.push(ASYNC_END);
+    bytes.push(0);
+    let mut d = ete_decoder(VmidWidth::Bits8);
+    let mut elements: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    let first = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(more) => more && elements.len() == 1,
+        Result::Err(_) => false,
+    };
+    let second = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let third = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(more) => !more && elements.len() == 1,
+        Result::Err(_) => false,
+    };
+    first && second && third
+}
+
+pub fn main() -> u64 eff [Ffi[CheckSys], Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
+    if !replay_check() {
+        return 1;
+    }
+    if !simpulse_check() {
+        return 2;
+    }
+    if !probe_check() {
+        return 3;
+    }
+    if !pt_check() || !ete_check() {
+        return 4;
+    }
+    let (written, _) = CheckSys::write(STDOUT, in PASSED.as_bytes());
+    if written < 0 { 5 } else { 0 }
+}

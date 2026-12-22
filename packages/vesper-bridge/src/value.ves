@@ -1,0 +1,280 @@
+// Foreign values: what C returned or is about to receive, as raw carriers, and the refinement
+// of a carrier into a value of its declared type. A `ForeignValue` keeps the owner it was
+// captured with through success and every failure.
+
+use self::arith::remainder;
+use self::descriptor::{Function, Library, Span, ValueType, find_enum};
+use self::types::{CARRIER_BITS, Scalar, float_bits, scalar_bits, scalar_bytes, scalar_signed};
+
+// Most error sentinels `validate_non_error` accepts.
+pub const MAX_ERROR_CODES: u64 = 256;
+
+pub copy enum ValidationError {
+    Width {
+        bits: u32,
+    },
+    InvalidBool,
+    // The enum's name, a span of the library's canonical bytes.
+    InvalidEnum(Span),
+    NullAddress,
+    MisalignedAddress {
+        alignment: u64,
+    },
+    NonzeroVoid,
+    ForeignErrorCode {
+        code: u64,
+    },
+    ErrorCodeBudget,
+    ArgumentCount,
+    ArgumentKind,
+    SliceRangeOverflow,
+    SliceTooLarge,
+    OverlappingSlices {
+        other: u64,
+    },
+    // A single-element pointer that is not declared `Option[T]` was null.
+    NullPointer,
+    // A single-element pointer's address is not aligned for its pointee.
+    MisalignedPointer {
+        alignment: u64,
+    },
+    // The pointee range `[address, address + size)` wraps the address space.
+    PointerRangeOverflow,
+    // An `Option[CSlice[T]]` was null with a nonzero length. `None` is exactly `(NULL, 0)`.
+    NullSliceWithLength,
+    // The returned pointer lies inside the range borrowed by `argument`.
+    ReturnAliasesBorrow {
+        argument: u64,
+    },
+    // Guard bytes just past a borrowed range changed across the call.
+    GuardOverwritten {
+        first_changed: u64,
+    },
+    // A refined scalar result lies outside its interval.
+    OutsideRefinement,
+}
+
+// A numerically checked address. It is not a pointer, reference, allocation identity,
+// ownership capability or validity proof.
+pub copy struct CheckedAddress {
+    pub address: u64,
+    pub pointee: Scalar,
+    pub nullable: bool,
+}
+
+pub copy enum ValidatedValue {
+    ValidUnit,
+    Unsigned {
+        value: u64,
+    },
+    Signed {
+        value: i64,
+    },
+    // A float's IEEE 754 bits (an `f32` in the low 32). Every bit pattern is valid.
+    ValidFloat {
+        bits: u64,
+    },
+    ValidBool {
+        value: bool,
+    },
+    ValidEnum {
+        name: Span,
+        discriminant: u64,
+    },
+    ValidAddress(CheckedAddress),
+    // An `extern type` handle word (`0` only for `ForeignVal[Option[H]]`).
+    ValidHandle {
+        name: Span,
+        word: u64,
+    },
+}
+
+fn refuse(error: ValidationError) -> Result[ValidatedValue, ValidationError] {
+    Result::Err[ValidatedValue, ValidationError](error)
+}
+
+fn accept(value: ValidatedValue) -> Result[ValidatedValue, ValidationError] {
+    Result::Ok[ValidatedValue, ValidationError](value)
+}
+
+fn scalar_value(s: Scalar, bits: u64) -> Result[ValidatedValue, ValidationError] {
+    let width = scalar_bits(s);
+    if width < CARRIER_BITS && wrapping_shr_u64(bits, width) != 0 {
+        return refuse(ValidationError::Width { bits: width });
+    }
+    if scalar_signed(s) {
+        let shift = CARRIER_BITS -% width;
+        accept(
+            ValidatedValue::Signed {
+                value: wrapping_shr_i64(wrapping_i64(wrapping_shl_u64(bits, shift)), shift),
+            },
+        )
+    } else {
+        accept(ValidatedValue::Unsigned { value: bits })
+    }
+}
+
+// The scalar's value, checked against the interval `low..=high` of its refinement. The ends
+// are widened like the value, so one unsigned comparison of the offsets covers both
+// signednesses.
+fn refined_value(
+    s: Scalar,
+    low: u64,
+    high: u64,
+    bits: u64,
+) -> Result[ValidatedValue, ValidationError] {
+    let widened = match scalar_value(s, bits) {
+        Result::Err(e) => return refuse(e),
+        Result::Ok(value) => match value {
+            ValidatedValue::Signed { value: signed } => wrapping_u64(signed),
+            _ => bits,
+        },
+    };
+    if widened -% low > high -% low {
+        return refuse(ValidationError::OutsideRefinement);
+    }
+    scalar_value(s, bits)
+}
+
+fn address_value(
+    bits: u64,
+    pointee: Scalar,
+    nullable: bool,
+) -> Result[ValidatedValue, ValidationError] {
+    let alignment = scalar_bytes(pointee);
+    if bits == 0 && !nullable {
+        return refuse(ValidationError::NullAddress);
+    }
+    if remainder(bits, alignment) != 0 {
+        return refuse(ValidationError::MisalignedAddress { alignment });
+    }
+    accept(ValidatedValue::ValidAddress(CheckedAddress { address: bits, pointee, nullable }))
+}
+
+fn handle_value(name: Span, bits: u64, nullable: bool) -> Result[ValidatedValue, ValidationError] {
+    if bits == 0 && !nullable {
+        return refuse(ValidationError::NullAddress);
+    }
+    accept(ValidatedValue::ValidHandle { name, word: bits })
+}
+
+// Refine the carrier `bits` into a value of `contract`.
+pub fn validate(
+    in library: Library,
+    contract: ValueType,
+    bits: u64,
+) -> Result[ValidatedValue, ValidationError] {
+    match contract {
+        ValueType::ValueUnit => if bits != 0 {
+            refuse(ValidationError::NonzeroVoid)
+        } else {
+            accept(ValidatedValue::ValidUnit)
+        },
+        ValueType::ValueScalar(s) => scalar_value(s, bits),
+        ValueType::ValueRange { scalar, low, high } => refined_value(scalar, low, high, bits),
+        ValueType::ValueFloat(f) => {
+            let width = float_bits(f);
+            if width < CARRIER_BITS && wrapping_shr_u64(bits, width) != 0 {
+                refuse(ValidationError::Width { bits: width })
+            } else {
+                accept(ValidatedValue::ValidFloat { bits })
+            }
+        },
+        ValueType::ValueBool => if bits == 0 {
+            accept(ValidatedValue::ValidBool { value: false })
+        } else if bits == 1 {
+            accept(ValidatedValue::ValidBool { value: true })
+        } else {
+            refuse(ValidationError::InvalidBool)
+        },
+        ValueType::ValueEnum(name) => {
+            let bytes = library.canonical.as_slice();
+            let found = match find_enum(in library, in bytes[name.start..name.end]) {
+                Option::Some(e) => e,
+                Option::None => return refuse(ValidationError::InvalidEnum(name)),
+            };
+            match scalar_value(found.scalar, bits) {
+                Result::Err(e) => return refuse(e),
+                Result::Ok(_) => (),
+            }
+            for i in 0..found.variant_count {
+                match library.variants.try_get(found.first_variant +% i) {
+                    Option::Some(v) => {
+                        if v.value == bits {
+                            return accept(ValidatedValue::ValidEnum { name, discriminant: bits });
+                        }
+                    },
+                    Option::None => (),
+                }
+            }
+            refuse(ValidationError::InvalidEnum(name))
+        },
+        ValueType::ValueAddress { pointee, nullable } => address_value(bits, pointee, nullable),
+        ValueType::ValueCStr => address_value(bits, Scalar::U8, true),
+        ValueType::ValueCWStr => address_value(bits, Scalar::U16, true),
+        ValueType::ValueNonNullHandle(name) => handle_value(name, bits, false),
+        ValueType::ValueHandle { name, nullable } => handle_value(name, bits, nullable),
+    }
+}
+
+// A raw return representation with the owner it was captured with. All raw returns use total-bit
+// carriers, so no foreign bool or enum exists before validation.
+pub struct ForeignValue[O] {
+    pub bits: u64,
+    pub contract: ValueType,
+    pub owner: O,
+}
+
+pub struct ValidatedReturn[O] {
+    pub value: ValidatedValue,
+    pub owner: O,
+}
+
+pub struct InvalidForeignValue[O] {
+    pub error: ValidationError,
+    pub value: ForeignValue[O],
+}
+
+pub enum Validation[O] {
+    Valid(ValidatedReturn[O]),
+    Invalid(InvalidForeignValue[O]),
+}
+
+// Capture the exact-width raw return of `function`. A signed narrow integer is passed as the
+// unsigned carrier of its width; `void` has no bits set.
+pub fn capture_return[O](function: Function, bits: u64, sink owner: O) -> ForeignValue[O] {
+    ForeignValue { bits, contract: function.result, owner }
+}
+
+fn invalid[O](error: ValidationError, sink value: ForeignValue[O]) -> Validation[O] {
+    Validation::Invalid(InvalidForeignValue { error, value })
+}
+
+pub fn validate_return[O](in library: Library, sink value: ForeignValue[O]) -> Validation[O] {
+    match validate(in library, value.contract, value.bits) {
+        Result::Ok(refined) => {
+            let ForeignValue { bits: _, contract: _, owner } = value;
+            Validation::Valid(ValidatedReturn { value: refined, owner })
+        },
+        Result::Err(error) => invalid(error, sink value),
+    }
+}
+
+// Refine a valid carrier while refusing a bounded list of library error sentinels. The caller
+// supplies the policy.
+pub fn validate_non_error[O](
+    in library: Library,
+    sink value: ForeignValue[O],
+    in codes: Slice[u64],
+) -> Validation[O] {
+    if codes.len() > MAX_ERROR_CODES {
+        return invalid(ValidationError::ErrorCodeBudget, sink value);
+    }
+    for i in 0..codes.len() {
+        if codes.try_get(i).unwrap_or(0) == value.bits {
+            let code = value.bits;
+            return invalid(ValidationError::ForeignErrorCode { code }, sink value);
+        }
+    }
+    validate_return(in library, sink value)
+}

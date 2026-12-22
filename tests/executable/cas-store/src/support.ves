@@ -1,0 +1,434 @@
+// Scratch directories, file system fixtures, store replies and the pack and
+// tree bytes that the checks build for themselves.
+use @vesper-std/fs::sys::{
+    os_close,
+    os_create_dir_mode,
+    os_file_len,
+    os_metadata,
+    os_open,
+    os_read,
+    os_remove_dir,
+    os_remove_file,
+    os_set_permissions,
+    os_write,
+};
+use @vesper-std/fs::Metadata;
+use @vesper-std/hash-sys::derive_key_hash;
+use @vesper/cas-fs::{cfs_read_dir, cfs_unique_parts};
+use @vesper/cas-store::{is_ok, store_open};
+
+pub const ID_BYTES: u64 = 34;
+pub const DIGEST_BYTES: u64 = 32;
+pub const SOURCE: u8 = 1;
+pub const INTERFACE: u8 = 2;
+pub const ARTIFACT: u8 = 3;
+pub const BLOB: u8 = 1;
+pub const TREE: u8 = 2;
+pub const ENTRY_FILE: u8 = 1;
+pub const ENTRY_EXECUTABLE: u8 = 2;
+pub const ENTRY_DIRECTORY: u8 = 3;
+pub const PACK_HEADER_BYTES: u64 = 54;
+pub const PACK_RECORD_BYTES: u64 = 42;
+pub const DIR_MODE: u32 = 493;
+pub const WRITABLE_MODE: u32 = 420;
+pub const EXECUTABLE_MODE: u32 = 493;
+pub const PERMISSION_BITS: u32 = 511;
+const READ_MODE: u32 = 0;
+const TRUNCATE_MODE: u32 = 1;
+const SLASH: u8 = 47;
+const DASH: u8 = 45;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+// The first check that does not hold.
+pub struct Checks {
+    pub failed: u64,
+    pub scratches: u64,
+}
+
+pub fn check(inout c: Checks, holds: bool, code: u64) {
+    if !holds && c.failed == 0 {
+        c.failed = code;
+    }
+}
+
+pub fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+pub fn bytes_of(in value: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in value.as_bytes());
+    bytes
+}
+
+pub fn copy_of(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](s.len());
+    bytes.extend(in s);
+    bytes
+}
+
+pub fn filled(length: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, value);
+    bytes
+}
+
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a.len() {
+        if byte(in a, i) != byte(in b, i) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn push_text(inout bytes: ChunkSeq[u8], in value: Str) {
+    bytes.extend(in value.as_bytes());
+}
+
+pub fn push_number(inout bytes: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        push_number(inout bytes, value / DECIMAL);
+    }
+    bytes.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+pub fn push_le16(inout bytes: ChunkSeq[u8], value: u64) {
+    let at = bytes.len();
+    bytes.resize(at +% 2, 0);
+    let _ = bytes.try_write_u16_le(at, wrapping_u16(value));
+}
+
+pub fn push_le32(inout bytes: ChunkSeq[u8], value: u64) {
+    let at = bytes.len();
+    bytes.resize(at +% 4, 0);
+    let _ = bytes.try_write_u32_le(at, wrapping_u32(value));
+}
+
+pub fn push_le64(inout bytes: ChunkSeq[u8], value: u64) {
+    let at = bytes.len();
+    bytes.resize(at +% 8, 0);
+    let _ = bytes.try_write_u64_le(at, value);
+}
+
+pub fn le64_at(in bytes: Slice[u8], at: u64) -> u64 {
+    bytes.try_read_u64_le(at).unwrap_or(0)
+}
+
+pub fn path_of(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = copy_of(in dir);
+    path.push(SLASH);
+    push_text(inout path, in name);
+    path
+}
+
+// ---------------------------------------------------------------------------
+// The file system.
+
+pub fn make_dir(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    os_create_dir_mode(in path, DIR_MODE, inout err) == 0
+}
+
+pub fn remove_tree(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let _ = os_remove_dir(in path, true, inout err);
+}
+
+pub fn remove_file(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    os_remove_file(in path, inout err) == 0
+}
+
+pub fn set_mode(in path: Slice[u8], mode: u32) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    os_set_permissions(in path, mode, inout err) == 0
+}
+
+pub fn write_file(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open(in path, TRUNCATE_MODE, inout err);
+    if fd < 0 {
+        return false;
+    }
+    let status = os_write(fd, in data, inout err);
+    os_close(fd);
+    status == 0
+}
+
+// Replace the read-only file at `path`.
+pub fn overwrite(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    set_mode(in path, WRITABLE_MODE) && write_file(in path, in data)
+}
+
+// The bytes of `path`, or a marker no check expects when it cannot be read.
+pub fn read_file(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open(in path, READ_MODE, inout err);
+    if fd < 0 {
+        return bytes_of(in "<unreadable>");
+    }
+    let mut bytes = filled(os_file_len(fd), 0);
+    let n = os_read(fd, inout bytes, 0, inout err);
+    os_close(fd);
+    bytes.truncate(n);
+    bytes
+}
+
+pub fn file_is(in path: Slice[u8], in expected: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let found = read_file(in path);
+    same(in found.as_slice(), in expected)
+}
+
+// Flip one bit of the read-only file at `path`.
+pub fn corrupt_byte(in path: Slice[u8], index: u64) -> bool eff [Ffi[StdFs]] {
+    let mut bytes = read_file(in path);
+    if index >= bytes.len() {
+        return false;
+    }
+    let _ = bytes.try_set(index, byte(in bytes.as_slice(), index) ^ 1);
+    overwrite(in path, in bytes.as_slice())
+}
+
+// What the entry itself is, a symbolic link not followed. Its kind is 0 when
+// there is none.
+pub fn status_of(in path: Slice[u8]) -> Metadata eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    os_metadata(in path, false, inout err)
+}
+
+pub fn exists(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    status_of(in path).kind != 0
+}
+
+// 1 a file, 2 a directory, 3 a symlink, 4 another entry, 0 none.
+pub fn entry_kind(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    status_of(in path).kind
+}
+
+pub fn file_size(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    status_of(in path).size
+}
+
+pub fn mode_of(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    status_of(in path).mode & PERMISSION_BITS
+}
+
+// The entries of the directory at `path`; one more than any check expects when
+// it cannot be listed.
+pub fn entry_count(in path: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    match cfs_read_dir(in path, inout err) {
+        Option::Some(listing) => listing.ends.len(),
+        Option::None => 18446744073709551615,
+    }
+}
+
+pub fn link_to(in target: Slice[u8], in name: Slice[u8]) -> bool eff [Ffi[CasStoreHost]] {
+    match CasStoreHost::symlink(in target, in name) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn hard_link(in existing: Slice[u8], in name: Slice[u8]) -> bool eff [Ffi[CasStoreHost]] {
+    match CasStoreHost::link(in existing, in name) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn make_fifo(in path: Slice[u8]) -> bool eff [Ffi[CasStoreHost]] {
+    match CasStoreHost::mkfifo(in path, WRITABLE_MODE) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+// Cut or sparsely grow the read-only file at `path` to `length` bytes.
+pub fn set_length(in path: Slice[u8], length: i64) -> bool eff [Ffi[StdFs], Ffi[CasStoreHost]] {
+    if !set_mode(in path, WRITABLE_MODE) {
+        return false;
+    }
+    match CasStoreHost::truncate(in path, length) {
+        Result::Ok((status, _)) => status == 0,
+        Result::Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch directories and stores.
+
+// A scratch directory and the canonical root of the store `store` in it.
+pub struct Scratch {
+    pub dir: ChunkSeq[u8],
+    pub root: ChunkSeq[u8],
+}
+
+pub fn scratch(inout c: Checks) -> Scratch eff [Ffi[StdFs], Ffi[CasSys]] {
+    c.scratches = c.scratches +% 1;
+    let (pid, _sequence, nanos) = cfs_unique_parts();
+    let mut dir = bytes_of(in "/tmp/cas-store-test-");
+    push_number(inout dir, pid);
+    dir.push(DASH);
+    push_number(inout dir, nanos);
+    dir.push(DASH);
+    push_number(inout dir, c.scratches);
+    let _ = make_dir(in dir.as_slice());
+    let store = path_of(in dir.as_slice(), in "store");
+    let root = open_root(in store.as_slice());
+    Scratch { dir, root }
+}
+
+pub fn discard(in s: Scratch) eff [Ffi[StdFs]] {
+    remove_tree(in s.dir.as_slice());
+}
+
+// The canonical root of the store at `path`, empty when it is refused.
+pub fn open_root(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+    let reply = store_open(in path, true);
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_ok(in reply.as_slice()) {
+        root.extend(in reply[0..(reply.len() -% 1)]);
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Replies and identities.
+
+pub fn ok(in reply: ChunkSeq[u8]) -> bool {
+    is_ok(in reply.as_slice())
+}
+
+// The code of a reply: 0, or the error it carries.
+pub fn code(in reply: ChunkSeq[u8]) -> u8 {
+    byte(in reply.as_slice(), reply.len() -% 1)
+}
+
+// The first 34 bytes of a reply's payload: an object id.
+pub fn id_at(in reply: ChunkSeq[u8], at: u64) -> ChunkSeq[u8] {
+    if at +% ID_BYTES > reply.len() {
+        return filled(ID_BYTES, 0);
+    }
+    copy_of(in reply[at..(at +% ID_BYTES)])
+}
+
+pub fn reply_id(in reply: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    id_at(in reply, 0)
+}
+
+// The size and newly-stored byte of an ingestion reply.
+pub fn reply_size(in reply: ChunkSeq[u8]) -> u64 {
+    le64_at(in reply.as_slice(), ID_BYTES)
+}
+
+pub fn reply_newly(in reply: ChunkSeq[u8]) -> bool {
+    ok(in reply) && byte(in reply.as_slice(), ID_BYTES +% 8) == 1
+}
+
+// An ingestion that stored nothing new.
+pub fn reply_reused(in reply: ChunkSeq[u8]) -> bool {
+    ok(in reply) && byte(in reply.as_slice(), ID_BYTES +% 8) == 0
+}
+
+fn domain_word(domain: u8) -> Str {
+    if domain == SOURCE {
+        "source"
+    } else if domain == INTERFACE {
+        "interface"
+    } else {
+        "artifact"
+    }
+}
+
+// The id of `payload`, hashed here from the frozen context strings.
+pub fn identity(domain: u8, kind: u8, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut context = bytes_of(in "vesper-loom-cas 2026-11 v1 ");
+    push_text(inout context, in domain_word(domain));
+    push_text(inout context, in if kind == BLOB { " blob" } else { " tree" });
+    let mut id: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ID_BYTES);
+    id.push(domain);
+    id.push(kind);
+    let _ = derive_key_hash(in context.as_slice(), in payload, DIGEST_BYTES, inout id);
+    id
+}
+
+pub fn blob(domain: u8, in text: Str) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    identity(domain, BLOB, in text.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Trees and packs as bytes.
+
+// The entries of a tree encoding, written in the order given: each check
+// decides the names, kinds, order and sizes, valid or not.
+pub struct RawTree {
+    pub body: ChunkSeq[u8],
+    pub count: u64,
+}
+
+pub fn new_tree() -> RawTree {
+    RawTree { body: ChunkSeq::new[u8](), count: 0 }
+}
+
+pub fn entry_bytes(inout t: RawTree, in name: Slice[u8], kind: u8, in id: Slice[u8], size: u64) {
+    push_le16(inout t.body, name.len());
+    t.body.extend(in name);
+    t.body.push(kind);
+    t.body.extend(in id[2..ID_BYTES]);
+    push_le64(inout t.body, size);
+    t.count = t.count +% 1;
+}
+
+pub fn entry(inout t: RawTree, in name: Str, kind: u8, in id: ChunkSeq[u8], size: u64) {
+    entry_bytes(inout t, in name.as_bytes(), kind, in id.as_slice(), size);
+}
+
+pub fn encode(in t: RawTree) -> ChunkSeq[u8] {
+    let mut bytes = bytes_of(in "VLTR");
+    push_le32(inout bytes, 1);
+    push_le64(inout bytes, t.count);
+    bytes.extend(in t.body.as_slice());
+    bytes
+}
+
+pub fn empty_tree() -> ChunkSeq[u8] {
+    let t = new_tree();
+    encode(in t)
+}
+
+// The records of a pack, in the order given.
+pub struct Records {
+    pub body: ChunkSeq[u8],
+    pub count: u64,
+    pub payload_bytes: u64,
+}
+
+pub fn new_records() -> Records {
+    Records { body: ChunkSeq::new[u8](), count: 0, payload_bytes: 0 }
+}
+
+pub fn record(inout r: Records, in id: ChunkSeq[u8], in payload: Slice[u8]) {
+    r.body.extend(in id.as_slice());
+    push_le64(inout r.body, payload.len());
+    r.body.extend(in payload);
+    r.count = r.count +% 1;
+    r.payload_bytes = r.payload_bytes +% payload.len();
+}
+
+pub fn pack(in root: ChunkSeq[u8], in records: Records) -> ChunkSeq[u8] {
+    let mut bytes = bytes_of(in "VSPACK01");
+    push_le32(inout bytes, 1);
+    push_le32(inout bytes, 1);
+    bytes.extend(in root.as_slice());
+    push_le32(inout bytes, records.count);
+    bytes.extend(in records.body.as_slice());
+    bytes
+}

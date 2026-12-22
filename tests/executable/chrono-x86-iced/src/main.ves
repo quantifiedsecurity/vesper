@@ -1,0 +1,259 @@
+use @vesper-std/hash::blake3::{blake3_new, digest_byte};
+use @vesper/chrono::x86::decode_insn;
+
+const CASES: u64 = 20000000;
+const SEED: u64 = 0x86DEC0DE;
+const SCRAMBLE: u64 = 0x2545f4914f6cdd1d;
+// One case in this many is fully random bytes; the rest start with prefixes
+// and an escape byte.
+const RANDOM_ONE_IN: u64 = 4;
+const CASE_MIN_LEN: u64 = 16;
+const CASE_EXTRA_LEN: u64 = 8;
+const CASE_MAX_LEN: u64 = 24;
+const MAX_LEGACY_PREFIXES: u64 = 4;
+// The eight legacy prefixes, one a byte from the low end, and one more draw
+// that stands for a REX prefix.
+const LEGACY_PREFIXES: u64 = 0x642e26f3f2f06766;
+const PREFIX_CHOICES: u64 = 9;
+const REX_BASE: u64 = 0x40;
+const REX_COUNT: u64 = 16;
+const ESCAPE_0F: u8 = 0x0F;
+const ESCAPE_0F38: u8 = 0x38;
+const ESCAPE_0F3A: u8 = 0x3A;
+const VEX3: u8 = 0xC4;
+const VEX2: u8 = 0xC5;
+const EVEX: u8 = 0x62;
+const XOP: u8 = 0x8F;
+const VEX_MAPS: u64 = 3;
+const XOP_FIRST_MAP: u64 = 8;
+const XOP_MAPS: u64 = 3;
+const EVEX_MAPS: u64 = 7;
+// The EVEX payload bit that must be set, and the map bits' masks.
+const EVEX_P1_FIXED: u8 = 0x04;
+const EVEX_MAP_MASK: u8 = 0xF8;
+const EVEX_MAP_FIXED: u8 = 0xC0;
+const VEX3_MAP_KEEP: u8 = 0xE3;
+const VEX3_MAP_FIXED: u8 = 0xE0;
+const XOP_MAP_MASK: u8 = 0xE0;
+// The kinds of structured case: an escape, VEX3, VEX2, EVEX, XOP or prefixes
+// alone.
+const STRUCTURED_KINDS: u64 = 8;
+const KIND_0F: u64 = 0;
+const KIND_0F_TOO: u64 = 1;
+const KIND_VEX3: u64 = 2;
+const KIND_VEX2: u64 = 3;
+const KIND_EVEX: u64 = 4;
+const KIND_XOP: u64 = 5;
+const THREE_BYTE_ONE_IN: u64 = 3;
+// Register numbers the colliding cases draw from, and the vvvv bits.
+const SMALL_REGS: u64 = 4;
+const VVVV_KEEP: u8 = 0x87;
+const VVVV_ONES: u64 = 0xF;
+const VVVV_SHIFT: u64 = 3;
+const MODRM_MEM_SIB: u64 = 0x04;
+const MODRM_REG: u64 = 0xC0;
+const SIB_RM: u64 = 4;
+const SIB_BASE_RSP: u64 = 0x40;
+const REG_SHIFT: u64 = 3;
+// Where the generated instructions start executing.
+const IP_BASE: u64 = 0x4000000000000000;
+const IP_SPREAD: u64 = 0x10000;
+const BITNESSES: u64 = 3;
+
+// What iced-x86 answers: for each case the length, flow and far flag and the
+// little-endian target, or one zero byte for bytes that do not decode.
+const ICED_1_21_DIGEST: Str = "e978092af06c39413e7245e52d14a445b2f2cc5c9495f161a244a8bbe5798026";
+const TARGET_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const DIGEST_HEX: u64 = 64;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE: u64 = 0xF;
+
+const PASSED: u64 = 0;
+const ANSWERS_DIFFER: u64 = 1;
+const TOO_FEW_DECODE: u64 = 2;
+
+// xorshift64*.
+fn next(inout s: u64) -> u64 {
+    let mut x = s;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    s = x;
+    x *% SCRAMBLE
+}
+
+fn get(in v: ChunkSeq[u8], at: u64) -> u8 {
+    v.as_slice().try_get(at).unwrap_or(0)
+}
+
+fn put(inout v: ChunkSeq[u8], at: u64, byte: u8) {
+    v.as_slice_mut().try_set(at, byte);
+}
+
+fn low(x: u64) -> u8 {
+    wrapping_u8(x)
+}
+
+fn small(inout r: u64) -> u64 {
+    next(inout r) % SMALL_REGS
+}
+
+fn bitness_of(case: u64) -> u64 {
+    let pick = case % BITNESSES;
+    if pick == 0 {
+        16
+    } else if pick == 1 {
+        32
+    } else {
+        64
+    }
+}
+
+fn legacy_prefix(pick: u64) -> u8 {
+    let mut word = LEGACY_PREFIXES;
+    for _ in 0..pick {
+        word = word >> BYTE_BITS;
+    }
+    low(word)
+}
+
+// Fills `v` with one case and answers its length.
+fn x86_case(inout r: u64, structured: bool, inout v: ChunkSeq[u8]) -> u64 {
+    let len = CASE_MIN_LEN +% next(inout r) % CASE_EXTRA_LEN;
+    for i in 0..len {
+        let b = low(next(inout r));
+        put(inout v, i, b);
+    }
+    if !structured {
+        return len;
+    }
+    let mut i: u64 = 0;
+    let prefixes = next(inout r) % MAX_LEGACY_PREFIXES;
+    for _ in 0..prefixes {
+        let pick = next(inout r) % PREFIX_CHOICES;
+        let prefix = if pick == 0 {
+            low(REX_BASE +% next(inout r) % REX_COUNT)
+        } else {
+            let other = next(inout r) % (PREFIX_CHOICES -% 1);
+            legacy_prefix(other)
+        };
+        put(inout v, i, prefix);
+        i = i +% 1;
+    }
+    let kind = next(inout r) % STRUCTURED_KINDS;
+    if kind == KIND_0F || kind == KIND_0F_TOO {
+        put(inout v, i, ESCAPE_0F);
+        if next(inout r) % THREE_BYTE_ONE_IN == 0 {
+            let map = if next(inout r) % 2 == 0 {
+                ESCAPE_0F38
+            } else {
+                ESCAPE_0F3A
+            };
+            put(inout v, i +% 1, map);
+        }
+    } else if kind == KIND_VEX3 {
+        put(inout v, i, VEX3);
+        let map = low(1 +% next(inout r) % VEX_MAPS);
+        let second = (get(in v, i +% 1) & VEX3_MAP_KEEP) | VEX3_MAP_FIXED | map;
+        put(inout v, i +% 1, second);
+    } else if kind == KIND_VEX2 {
+        put(inout v, i, VEX2);
+    } else if kind == KIND_EVEX {
+        put(inout v, i, EVEX);
+        let map = low(1 +% next(inout r) % EVEX_MAPS);
+        let second = (get(in v, i +% 1) & EVEX_MAP_MASK) | EVEX_MAP_FIXED | map;
+        put(inout v, i +% 1, second);
+        let third = get(in v, i +% 2) | EVEX_P1_FIXED;
+        put(inout v, i +% 2, third);
+    } else if kind == KIND_XOP {
+        put(inout v, i, XOP);
+        let map = low(XOP_FIRST_MAP +% next(inout r) % XOP_MAPS);
+        let second = (get(in v, i +% 1) & XOP_MAP_MASK) | map;
+        put(inout v, i +% 1, second);
+    }
+    // Make the register fields collide often: the gathers, tile and complex
+    // operations are invalid when two of their registers are the same.
+    if next(inout r) % 2 == 0 {
+        let escape = get(in v, i);
+        let (vvvv_at, modrm_at) = if escape == VEX2 {
+            (i +% 1, i +% 3)
+        } else if escape == VEX3 || escape == XOP {
+            (i +% 2, i +% 4)
+        } else if escape == EVEX {
+            (i +% 2, i +% 5)
+        } else {
+            (CASE_MAX_LEN, 0)
+        };
+        if vvvv_at != CASE_MAX_LEN {
+            let vvvv = (small(inout r) ^ VVVV_ONES) << VVVV_SHIFT;
+            let byte = (get(in v, vvvv_at) & VVVV_KEEP) | low(vvvv);
+            put(inout v, vvvv_at, byte);
+            let mem = next(inout r) % 2 == 0;
+            let (modrm, rm) = if mem {
+                (MODRM_MEM_SIB, SIB_RM)
+            } else {
+                (MODRM_REG, small(inout r))
+            };
+            let reg = small(inout r);
+            put(inout v, modrm_at, low(modrm | (reg << REG_SHIFT) | rm));
+            let index = small(inout r);
+            let base = if next(inout r) % 2 == 0 {
+                SIB_BASE_RSP
+            } else {
+                0
+            };
+            put(inout v, modrm_at +% 1, low((index << REG_SHIFT) | SIB_RM | base));
+        }
+    }
+    len
+}
+
+pub fn main() -> u64 {
+    let mut r = SEED;
+    let mut valid: u64 = 0;
+    let mut digest = blake3_new();
+    let mut v: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..CASE_MAX_LEN {
+        v.push(0);
+    }
+    let mut record: ChunkSeq[u8] = ChunkSeq::new();
+    for case in 0..CASES {
+        let structured = next(inout r) % RANDOM_ONE_IN != 0;
+        let len = x86_case(inout r, structured, inout v);
+        let ip = IP_BASE +% next(inout r) % IP_SPREAD;
+        let d = decode_insn(in v.as_slice()[0..len], bitness_of(case), ip);
+        record.clear();
+        record.push(low(d.len));
+        if d.len != 0 {
+            record.push(low(d.flow));
+            record.push(low(d.far));
+            let mut target = d.target;
+            for _ in 0..TARGET_BYTES {
+                record.push(low(target));
+                target = target >> BYTE_BITS;
+            }
+            valid = valid +% 1;
+        }
+        digest.update(in record.as_slice());
+    }
+    let got = digest.finalize();
+    let want = ICED_1_21_DIGEST.as_bytes();
+    let hex = HEX_DIGITS.as_bytes();
+    for i in 0..DIGEST_HEX {
+        let byte = widen_u64(digest_byte(got, i >> 1).unwrap_or(0));
+        let nibble = if i & 1 == 0 {
+            byte >> NIBBLE_BITS
+        } else {
+            byte & NIBBLE
+        };
+        if want.try_get(i).unwrap_or(0) != hex.try_get(nibble).unwrap_or(0) {
+            return ANSWERS_DIFFER;
+        }
+    }
+    if valid <= CASES >> 2 || valid >= CASES {
+        return TOO_FEW_DECODE;
+    }
+    PASSED
+}

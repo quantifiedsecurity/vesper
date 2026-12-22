@@ -17,18 +17,46 @@ pub fn encode_ids(inout values: Slice[u32], in valid: Slice[u8], in same: Slice[
     if invalid_masks(values.len(), in valid, in same) {
         return ID_BAD_LEN;
     }
+    // A mask that is present has a byte for every row, so its length says
+    // whether there is one.
+    let checked = !valid.is_empty();
+    let grouped = !same.is_empty();
+    if grouped && !checked {
+        encode_grouped(inout values, in same);
+        return ID_OK;
+    }
     let mut previous: u32 = 0;
     for i in 0..values.len() {
-        if valid.try_get(0) != Option::None && byte_at(in valid, i) == 0 {
+        if checked && byte_at(in valid, i) == 0 {
             continue;
         }
-        let current = values.try_get(i).unwrap_or(0);
-        if same.try_get(0) == Option::None || byte_at(in same, i) != 0 {
-            values.try_set(i, current -% previous);
+        match values.try_get(i) {
+            Option::Some(current) => {
+                if !grouped || byte_at(in same, i) != 0 {
+                    let _ = values.try_set(i, current -% previous);
+                }
+                previous = current;
+            },
+            Option::None => {}
         }
-        previous = current;
     }
     ID_OK
+}
+
+// Every row present and grouped by `same`, the common column: no branch on a
+// row's group.
+fn encode_grouped(inout values: Slice[u32], in same: Slice[u8]) {
+    let mut previous: u32 = 0;
+    for i in 0..values.len() {
+        match values.try_get(i) {
+            Option::Some(current) => {
+                let keep: u32 = if byte_at(in same, i) != 0 { 1 } else { 0 };
+                let _ = values.try_set(i, current -% previous *% keep);
+                previous = current;
+            },
+            Option::None => {}
+        }
+    }
 }
 
 // An absent validity mask means all rows are present. An absent same-group
@@ -43,20 +71,27 @@ pub fn decode_ids(
     if invalid_masks(values.len(), in valid, in same) {
         return ID_BAD_LEN;
     }
+    let checked = !valid.is_empty();
+    let grouped = !same.is_empty();
     let mut acc: u64 = 0;
     for i in 0..values.len() {
-        if valid.try_get(0) != Option::None && byte_at(in valid, i) == 0 {
+        if checked && byte_at(in valid, i) == 0 {
             continue;
         }
-        if same.try_get(0) != Option::None && byte_at(in same, i) == 0 {
+        if grouped && byte_at(in same, i) == 0 {
             acc = 0;
         }
-        let delta = widen_u64(values.try_get(i).unwrap_or(0));
-        if delta > max_id || acc > max_id -% delta {
-            return ID_OVERFLOW;
+        match values.try_get(i) {
+            Option::Some(value) => {
+                let delta = widen_u64(value);
+                if delta > max_id || acc > max_id -% delta {
+                    return ID_OVERFLOW;
+                }
+                acc = acc +% delta;
+                let _ = values.try_set(i, wrapping_u32(acc));
+            },
+            Option::None => {}
         }
-        acc = acc +% delta;
-        values.try_set(i, wrapping_u32(acc));
     }
     ID_OK
 }

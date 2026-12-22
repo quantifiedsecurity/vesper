@@ -1,0 +1,39 @@
+"""Build a warmed cycle with allocation counters and run the driver that reads them."""
+
+load("./bazel_exec.axl", "VESPER", "executable")
+load("./native-package.axl", "build_package", "wasm_compiler")
+load("./process.axl", "check", "root_path", "scratch_dir")
+
+_TARGET = "x86_64-unknown-linux-gnu"
+_STACK = "max-wasm-stack=67108864"
+
+# The arguments `check_allocations` reads.
+ALLOC_CHECK_ARGS = {
+    "compiler": args.string(description = "Native Vesper compiler (default: the one Bazel builds)"),
+    "stage2": args.string(description = "Standalone CLI Wasm built by //:cli_wasm"),
+    "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+}
+
+def check_allocations(ctx, package: str, driver_package: str, library_name: str):
+    """Link `package`, built with `--alloc-stats` as `library_name`, into the driver and run it."""
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("The allocation checks require Linux x86-64")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-alloc-check-")
+    library = ["build", package, "--lib", "--lib-name", library_name, "--alloc-stats", "--target", _TARGET, "-o"]
+    object_name = library_name + ".o"
+    obj = work + "/" + object_name
+    if ctx.args.stage2:
+        compiler = wasm_compiler(ctx, root, work)
+        check(ctx, compiler.wasmtime, [
+            "run", "-W", _STACK, "--dir", ".::.", "--dir", work + "::/out",
+            "--argv0", "vesper", "--allow-precompiled", compiler.cli,
+        ] + library + ["/out/" + object_name], root)
+    else:
+        native = root_path(ctx.std.env.current_dir(), ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+        compiler = struct(native = native)
+        check(ctx, native, library + [obj], root, {"VESPER_BUILD_UI": "simple"})
+    check(ctx, "ar", ["rcs", work + "/lib" + library_name + ".a", obj], root)
+    driver = work + "/driver"
+    build_package(ctx, root, work, compiler, "driver", driver_package, driver, ["-l" + library_name], [work])
+    check(ctx, driver, [], root)

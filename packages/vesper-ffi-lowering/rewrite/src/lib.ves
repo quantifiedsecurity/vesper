@@ -74,7 +74,6 @@ use @vesper/ffi-lowering::{
     UNPORTED_CALLBACK,
     UNPORTED_DROP,
     UNPORTED_NONE,
-    UNPORTED_PINNED,
     check_collisions,
     generate,
     has_slice_parameters,
@@ -91,7 +90,7 @@ use @vesper/vsys::lexer::VsysError;
 use self::buffers::{W, check_buffers, w_new};
 use self::callbacks::{callbacks_supported, scalar_call};
 use self::drops::append_drops;
-use self::generated::{append_generated, append_open_type};
+use self::generated::{append_generated, append_open_type, buffer_names};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -1648,13 +1647,17 @@ fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
 const DECLINE_NONE: u64 = 0;
 const DECLINE_PARSE: u64 = 1;
 const DECLINE_GENERATE: u64 = 2;
-const DECLINE_PINNED: u64 = 3;
 const DECLINE_CALLBACK: u64 = 4;
 const DECLINE_DROP: u64 = 5;
 const DECLINE_COLLISION: u64 = 6;
 const DECLINE_REWRITE: u64 = 7;
 const DECLINE_SLICE_TYPES: u64 = 8;
 const DECLINE_SLICE_LENGTH: u64 = 9;
+const DECLINE_BUFFER_TYPES: u64 = 10;
+// The walk's type kinds and its other type (`W::ty`).
+const WALK_OTHER: u32 = 0;
+const WALK_NAMED: u8 = 1;
+const WALK_TUPLE: u8 = 2;
 
 // A decline reason carries its detail above these bits (`slice-types` holds
 // why the module did not type: `expression_type_rows_why`'s word).
@@ -1872,14 +1875,9 @@ test {
     fn test_bridge_worker_preserves_storage_declines() -> bool {
         worker_reason(
             in "fn main() {}",
-            in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; fn touch_pin(in p: Pinned[u32]) -> ForeignVal[u32]; }",
+            in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
         )
-            == DECLINE_PINNED
-            && worker_reason(
-                in "fn main() {}",
-                in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
-            )
-                == DECLINE_DROP
+            == DECLINE_DROP
     }
 }
 
@@ -1890,8 +1888,6 @@ pub fn decline_name(decline: u64) -> Str {
         "library-parse"
     } else if reason == DECLINE_GENERATE {
         "generate"
-    } else if reason == DECLINE_PINNED {
-        "unported-pinned"
     } else if reason == DECLINE_CALLBACK {
         "retained callback thread affinity could not be proven (E0832)"
     } else if reason == DECLINE_DROP {
@@ -1904,6 +1900,8 @@ pub fn decline_name(decline: u64) -> Str {
         "slice-types"
     } else if reason == DECLINE_SLICE_LENGTH {
         "slice-length"
+    } else if reason == DECLINE_BUFFER_TYPES {
+        "buffer-types"
     } else {
         ""
     }
@@ -1911,14 +1909,6 @@ pub fn decline_name(decline: u64) -> Str {
 
 // A slice site's argument: span start and end, element type, nullable, in place.
 const SITE_ARG_WORDS: u64 = 5;
-
-fn unported_reason(unported: u64) -> u64 {
-    if unported == UNPORTED_PINNED {
-        DECLINE_PINNED
-    } else {
-        DECLINE_DROP
-    }
-}
 
 // The encoded library of one `.vsys` text, or `None` when it does not parse.
 fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
@@ -1948,9 +1938,8 @@ fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
     if generate(inout state).msg != NONE {
         return (state, DECLINE_GENERATE);
     }
-    let unported = unsupported_storage(in state);
-    if unported != UNPORTED_NONE {
-        return (state, unported_reason(unported));
+    if unsupported_storage(in state) != UNPORTED_NONE {
+        return (state, DECLINE_DROP);
     }
     (state, DECLINE_NONE)
 }
@@ -2015,6 +2004,97 @@ fn first_pass(
 pub enum BridgeLowered {
     BridgeModule(Ast),
     BridgeDeclined(u64),
+    // A use of foreign memory the rules of buffers.ves refuse: why.
+    BridgeRefused(ChunkSeq[u8]),
+}
+
+// What the foreign-memory rules (buffers.ves) answer for a lowered module.
+enum Memory {
+    MemoryKept,
+    MemoryMisused(ChunkSeq[u8]),
+    // The checker did not type the expressions the walk asked about.
+    MemoryUntyped,
+}
+
+// The type tree of words `rows` holds at `at` (advancing it) as a type of
+// `walk`, its names in `ast`; a type the checker does not name is the walk's
+// other type.
+fn read_walk_type(inout ast: Ast, inout walk: W, in rows: TypeRows, inout at: u64) -> u32 {
+    let tag = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
+    if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
+        return WALK_OTHER;
+    }
+    let mut name = NONE;
+    if tag == TYPE_ROW_NAMED {
+        let start = u64_at(in rows.words.as_slice(), at);
+        let len = u64_at(in rows.words.as_slice(), at +% 1);
+        at = at +% 2;
+        let text = rows.text.as_slice();
+        if let Option::Some(found) = String::from_utf8(in text[start..(start +% len)]) {
+            name = ast.names.intern(in found.as_str()).id();
+        }
+    }
+    let count = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let arg = read_walk_type(inout ast, inout walk, in rows, inout at);
+        args.push(arg);
+    }
+    let kind = if tag == TYPE_ROW_NAMED {
+        WALK_NAMED
+    } else {
+        WALK_TUPLE
+    };
+    walk.ty(kind, name, in args)
+}
+
+// A walk over `ast` that knows the buffer types of `state`.
+fn memory_walk(inout ast: Ast, in state: S) -> W {
+    let mut walk = w_new(inout ast);
+    let names = buffer_names(inout ast, in state);
+    for name in names.as_slice() {
+        walk.add_buffer(name);
+    }
+    walk
+}
+
+// The foreign-memory rules over the lowered module `ast`: a first walk asks
+// for the types it cannot read off the source, and a second one has them.
+fn foreign_memory(inout ast: Ast, in state: S, in source: Str) -> Memory {
+    let mut walk = memory_walk(inout ast, in state);
+    let mut refused = check_buffers(in ast, inout walk);
+    let spans = walk.missing_spans();
+    if !spans.is_empty() {
+        let mut probe = ast_clone_in_heap(in ast);
+        let mut why: u64 = 0;
+        let rows = match expression_type_rows_sites(in source, inout probe, in spans, inout why) {
+            Option::Some(r) => r,
+            Option::None => return Memory::MemoryUntyped,
+        };
+        walk = memory_walk(inout ast, in state);
+        let mut at: u64 = 0;
+        let mut span: u64 = 0;
+        for guard in 0..spans.len() {
+            if span >= spans.len() {
+                break;
+            }
+            let ty = read_walk_type(inout ast, inout walk, in rows, inout at);
+            walk.record(
+                u64_at(in spans.as_slice(), span),
+                u64_at(in spans.as_slice(), span +% 1),
+                ty,
+            );
+            span = span +% 2;
+        }
+        refused = check_buffers(in ast, inout walk);
+    }
+    if refused {
+        Memory::MemoryMisused(walk.msg)
+    } else {
+        Memory::MemoryKept
+    }
 }
 
 // The state type for the tree of words `rows` holds at `at` (advancing it):
@@ -2175,8 +2255,12 @@ pub fn bridge_lower(
     let insts = used_instances(in r);
     let inst_lens = r.inst_lens;
     append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
-    let lowered = r.ast;
-    BridgeLowered::BridgeModule(lowered)
+    let mut lowered = r.ast;
+    match foreign_memory(inout lowered, in r.state, in source) {
+        Memory::MemoryKept => BridgeLowered::BridgeModule(lowered),
+        Memory::MemoryMisused(why) => BridgeLowered::BridgeRefused(why),
+        Memory::MemoryUntyped => BridgeLowered::BridgeDeclined(DECLINE_BUFFER_TYPES),
+    }
 }
 
 // The same work without the text: its length, for timing.

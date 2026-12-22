@@ -1,0 +1,1460 @@
+// Closure packs: their bytes, what export and import verify, what they leave
+// behind when they refuse, and every limit.
+use self::support::{
+    ARTIFACT,
+    BLOB,
+    Checks,
+    ENTRY_DIRECTORY,
+    ENTRY_EXECUTABLE,
+    ENTRY_FILE,
+    ID_BYTES,
+    INTERFACE,
+    PACK_HEADER_BYTES,
+    PACK_RECORD_BYTES,
+    Records,
+    SOURCE,
+    Scratch,
+    TREE,
+    WRITABLE_MODE,
+    byte,
+    bytes_of,
+    check,
+    code,
+    copy_of,
+    corrupt_byte,
+    discard,
+    empty_tree,
+    encode,
+    entry,
+    entry_bytes,
+    entry_count,
+    exists,
+    file_is,
+    file_size,
+    filled,
+    identity,
+    le64_at,
+    link_to,
+    make_dir,
+    mode_of,
+    new_records,
+    new_tree,
+    ok,
+    open_root,
+    overwrite,
+    pack,
+    path_of,
+    push_le32,
+    push_le64,
+    push_text,
+    read_file,
+    record,
+    remove_file,
+    reply_id,
+    reply_newly,
+    same,
+    scratch,
+    set_length,
+    set_mode,
+    status_of,
+    write_file,
+};
+use @vesper-std/fs::sys::os_create_dir;
+use @vesper/cas-fs::cfs_read_dir;
+use @vesper/cas-store::{
+    store_contains,
+    store_export_pack,
+    store_import_pack,
+    store_materialize,
+    store_publish_derivation,
+    store_put_blob_expected,
+    store_put_tree,
+    store_verify,
+};
+use @vesper/cas-store::report::transfer_error_text_of;
+use @vesper/cas-store::store::object_path;
+use @vesper/cas-store::transfer::{
+    X_DIGEST_MISMATCH,
+    X_INVALID_LIMITS,
+    X_INVALID_PACK,
+    X_LIMIT,
+    X_UNEXPECTED_ROOT,
+};
+use self::objects::{put, put_text, quarantined, reads, staged, verify_all};
+
+const MEBIBYTE: u64 = 1048576;
+const SPARSE_BYTES: i64 = 536870912;
+const SMALL_PACK_BYTES: u64 = 1024;
+const RESERVATION_CAP: u64 = 100000;
+const MANY_BYTE: u8 = 255;
+const COPY_ONLY: u8 = 1;
+const SLASH: u8 = 47;
+// Offsets into a pack of one record.
+const VERSION_AT: u64 = 8;
+const SCHEMA_AT: u64 = 12;
+const ROOT_DOMAIN_AT: u64 = 16;
+const ROOT_KIND_AT: u64 = 17;
+const COUNT_AT: u64 = 50;
+const RECORD_DOMAIN_AT: u64 = 54;
+const RECORD_KIND_AT: u64 = 55;
+const LENGTH_AT: u64 = 88;
+// The words after the root id of an import's report.
+const OBJECTS_WORD: u64 = 0;
+const PACK_BYTES_WORD: u64 = 8;
+const PAYLOAD_WORD: u64 = 16;
+const INSERTED_WORD: u64 = 24;
+const REUSED_WORD: u64 = 32;
+
+pub copy struct Limits {
+    pub pack: u64,
+    pub objects: u64,
+    pub depth: u64,
+    pub entries: u64,
+    pub meta: u64,
+    pub work: u64,
+}
+
+pub fn defaults() -> Limits {
+    Limits {
+        pack: 64 *% MEBIBYTE,
+        objects: 4096,
+        depth: 64,
+        entries: 16384,
+        meta: 16 *% MEBIBYTE,
+        work: 512 *% MEBIBYTE,
+    }
+}
+
+// The defaults with the limit `field` (in declaration order) set to `value`.
+fn limited(field: u64, value: u64) -> Limits {
+    let mut l = defaults();
+    if field == 0 {
+        l.pack = value;
+    } else if field == 1 {
+        l.objects = value;
+    } else if field == 2 {
+        l.depth = value;
+    } else if field == 3 {
+        l.entries = value;
+    } else if field == 4 {
+        l.meta = value;
+    } else {
+        l.work = value;
+    }
+    l
+}
+
+const PACK_FIELD: u64 = 0;
+const OBJECTS_FIELD: u64 = 1;
+const DEPTH_FIELD: u64 = 2;
+const ENTRIES_FIELD: u64 = 3;
+const META_FIELD: u64 = 4;
+const WORK_FIELD: u64 = 5;
+const LIMIT_FIELDS: u64 = 6;
+
+// The first value past each limit's ceiling.
+fn past_ceiling(field: u64) -> u64 {
+    if field == PACK_FIELD {
+        (256 *% MEBIBYTE) +% 1
+    } else if field == OBJECTS_FIELD {
+        16385
+    } else if field == DEPTH_FIELD {
+        129
+    } else if field == ENTRIES_FIELD {
+        65537
+    } else if field == META_FIELD {
+        (64 *% MEBIBYTE) +% 1
+    } else {
+        (2048 *% MEBIBYTE) +% 1
+    }
+}
+
+pub fn export(in root: Slice[u8], in id: Slice[u8], l: Limits) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    store_export_pack(in root, in id, l.pack, l.objects, l.depth, l.entries, l.meta, l.work)
+}
+
+pub fn import(
+    in path: Slice[u8],
+    in expected: Slice[u8],
+    in bytes: Slice[u8],
+    l: Limits,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    store_import_pack(
+        in path,
+        in expected,
+        in bytes,
+        l.pack,
+        l.objects,
+        l.depth,
+        l.entries,
+        l.meta,
+        l.work,
+    )
+}
+
+// The pack of a successful export.
+pub fn payload(in reply: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    if !ok(in reply) {
+        return ChunkSeq::new[u8]();
+    }
+    copy_of(in reply[0..(reply.len() -% 1)])
+}
+
+fn exports(in root: Slice[u8], in id: Slice[u8], in expected: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    let found = payload(export(in root, in id, defaults()));
+    same(in found.as_slice(), in expected)
+}
+
+fn refuses(in reply: ChunkSeq[u8], in message: Str) -> bool eff [Ffi[StdFs]] {
+    if ok(in reply) {
+        return false;
+    }
+    let text = transfer_error_text_of(in reply.as_slice());
+    same(in text.as_slice(), in message.as_bytes())
+}
+
+fn word_of(in report: ChunkSeq[u8], at: u64) -> u64 {
+    le64_at(in report.as_slice(), ID_BYTES +% at)
+}
+
+fn imported(in report: ChunkSeq[u8], objects: u64, inserted: u64) -> bool {
+    ok(in report)
+        && word_of(in report, OBJECTS_WORD) == objects
+        && word_of(in report, INSERTED_WORD) == inserted
+        && word_of(in report, REUSED_WORD) == (objects -% inserted)
+}
+
+pub fn fresh(in s: Scratch, in name: Str) -> ChunkSeq[u8] {
+    path_of(in s.dir.as_slice(), in name)
+}
+
+// ---------------------------------------------------------------------------
+// Objects made here, not by the store: their ids are hashed from their bytes.
+
+pub struct Object {
+    pub id: ChunkSeq[u8],
+    pub bytes: ChunkSeq[u8],
+}
+
+fn object(domain: u8, kind: u8, sink bytes: ChunkSeq[u8]) -> Object eff [Ffi[Blake3]] {
+    let id = identity(domain, kind, in bytes.as_slice());
+    Object { id, bytes }
+}
+
+fn blob_object(domain: u8, in text: Str) -> Object eff [Ffi[Blake3]] {
+    object(domain, BLOB, bytes_of(in text))
+}
+
+fn add(inout r: Records, in o: Object) {
+    record(inout r, copy_of(in o.id.as_slice()), in o.bytes.as_slice());
+}
+
+fn single(in o: Object) -> ChunkSeq[u8] {
+    let mut r = new_records();
+    add(inout r, in o);
+    pack(copy_of(in o.id.as_slice()), r)
+}
+
+fn publish_object(in root: Slice[u8], in o: Object) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let domain = byte(in o.id.as_slice(), 0);
+    let reply = if byte(in o.id.as_slice(), 1) == BLOB {
+        put(in root, domain, in o.bytes.as_slice())
+    } else {
+        store_put_tree(in root, true, domain, in o.bytes.as_slice())
+    };
+    let found = reply_id(reply);
+    same(in found.as_slice(), in o.id.as_slice())
+}
+
+// Write an object's bytes at its place, whatever they are.
+fn plant(in root: Slice[u8], in o: Object) eff [Ffi[StdFs]] {
+    let path = object_path(in root, in o.id.as_slice());
+    let mut cut = path.len();
+    while cut > 0 && byte(in path.as_slice(), cut -% 1) != SLASH {
+        cut = cut -% 1;
+    }
+    let mut err: u64 = 0;
+    let _ = os_create_dir(in path[0..(cut -% 1)], true, inout err);
+    let _ = write_file(in path.as_slice(), in o.bytes.as_slice());
+}
+
+fn tree_of_one(domain: u8, in name: Str, kind: u8, in child: Object, size: u64) -> Object
+    eff [Ffi[Blake3]] {
+    let mut t = new_tree();
+    entry(inout t, in name, kind, copy_of(in child.id.as_slice()), size);
+    object(domain, TREE, encode(in t))
+}
+
+// A shared blob, an executable and a tree of both, which the root holds twice
+// around a third file.
+pub struct Closure {
+    pub plain: Object,
+    pub executable: Object,
+    pub leaf: Object,
+    pub root: Object,
+}
+
+pub fn closure(domain: u8) -> Closure eff [Ffi[Blake3]] {
+    let mut shared = bytes_of(in "shared");
+    shared.push(0);
+    push_text(inout shared, in "bytes");
+    let plain = object(domain, BLOB, sink shared);
+    let executable = blob_object(
+        domain,
+        in "ELFopaque-not-executed\n{\"certificate\":\"not-a-proof\"}",
+    );
+    let mut leaf_tree = new_tree();
+    let plain_size = plain.bytes.len();
+    entry(inout leaf_tree, in "plain.txt", ENTRY_FILE, copy_of(in plain.id.as_slice()), plain_size);
+    entry(
+        inout leaf_tree,
+        in "run.bin",
+        ENTRY_EXECUTABLE,
+        copy_of(in executable.id.as_slice()),
+        executable.bytes.len(),
+    );
+    let leaf = object(domain, TREE, encode(in leaf_tree));
+    let mut root_tree = new_tree();
+    entry(inout root_tree, in "a", ENTRY_DIRECTORY, copy_of(in leaf.id.as_slice()), 0);
+    entry(
+        inout root_tree,
+        in "middle.txt",
+        ENTRY_FILE,
+        copy_of(in plain.id.as_slice()),
+        plain_size,
+    );
+    entry(inout root_tree, in "z", ENTRY_DIRECTORY, copy_of(in leaf.id.as_slice()), 0);
+    let root = object(domain, TREE, encode(in root_tree));
+    Closure { plain, executable, leaf, root }
+}
+
+const CLOSURE_OBJECTS: u64 = 4;
+
+pub fn publish_closure(in root: Slice[u8], in f: Closure) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    publish_object(in root, in f.plain)
+        && publish_object(in root, in f.executable)
+        && publish_object(in root, in f.leaf)
+        && publish_object(in root, in f.root)
+}
+
+// The closure's object `k`, in the order a pack lists them.
+fn add_nth(inout r: Records, in f: Closure, k: u64) {
+    if k == 0 {
+        add(inout r, in f.plain);
+    } else if k == 1 {
+        add(inout r, in f.executable);
+    } else if k == 2 {
+        add(inout r, in f.leaf);
+    } else {
+        add(inout r, in f.root);
+    }
+}
+
+pub fn closure_pack(in f: Closure) -> ChunkSeq[u8] {
+    let mut r = new_records();
+    for k in 0..CLOSURE_OBJECTS {
+        add_nth(inout r, in f, k);
+    }
+    pack(copy_of(in f.root.id.as_slice()), r)
+}
+
+fn closure_payload_bytes(in f: Closure) -> u64 {
+    f.plain.bytes.len() +% f.executable.bytes.len() +% f.leaf.bytes.len() +% f.root.bytes.len()
+}
+
+// ---------------------------------------------------------------------------
+// What a refused import may not do.
+
+// Every entry under `dir`: its path, kind, mode and bytes.
+fn walk(inout found: ChunkSeq[u8], in dir: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    match cfs_read_dir(in dir, inout err) {
+        Option::Some(listing) => {
+            let mut start: u64 = 0;
+            for k in 0..listing.ends.len() {
+                let end = listing.ends.try_get(k).unwrap_or(0);
+                let mut path = copy_of(in dir);
+                path.push(SLASH);
+                path.extend(in listing.bytes[start..end]);
+                start = end;
+                let m = status_of(in path.as_slice());
+                found.extend(in path.as_slice());
+                push_le32(inout found, widen_u64(m.kind));
+                push_le32(inout found, widen_u64(m.mode));
+                if m.kind == 2 {
+                    walk(inout found, in path.as_slice());
+                } else {
+                    let content = read_file(in path.as_slice());
+                    push_le64(inout found, content.len());
+                    found.extend(in content.as_slice());
+                }
+            }
+        },
+        Option::None => found.push(0),
+    }
+}
+
+fn snapshot(in dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut found: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    walk(inout found, in dir);
+    found
+}
+
+// An existing store with objects and a derivation that a refused import must
+// leave as they are.
+fn seeded(in s: Scratch) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let path = fresh(in s, in "existing");
+    let root = open_root(in path.as_slice());
+    let source = reply_id(put_text(in root.as_slice(), SOURCE, in "keep source"));
+    let output = reply_id(put_text(in root.as_slice(), ARTIFACT, in "keep artifact"));
+    let inputs = derivation_over(in "source", in source.as_slice());
+    let _ = store_publish_derivation(
+        in root.as_slice(),
+        true,
+        in inputs.as_slice(),
+        in output.as_slice(),
+    );
+    root
+}
+
+// The encoding of an artifact derivation with one input.
+pub fn derivation_over(in name: Str, in id: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = bytes_of(in "VLDI");
+    push_le32(inout bytes, 1);
+    bytes.push(ARTIFACT);
+    push_le32(inout bytes, 2);
+    push_text(inout bytes, in "tc");
+    push_le32(inout bytes, 1);
+    push_text(inout bytes, in "1");
+    bytes.push(0);
+    push_le32(inout bytes, 0);
+    push_le32(inout bytes, 1);
+    push_le32(inout bytes, name.len());
+    push_text(inout bytes, in name);
+    bytes.extend(in id);
+    bytes
+}
+
+// Whether the import is refused both into a destination that does not exist,
+// whose parents it must not create, and into the existing store `existing`,
+// which it must not change.
+fn refused_cleanly(
+    in s: Scratch,
+    in existing: ChunkSeq[u8],
+    in expected: ChunkSeq[u8],
+    in bytes: Slice[u8],
+    l: Limits,
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let parent = fresh(in s, in "absent");
+    let absent = path_of(in parent.as_slice(), in "store");
+    let first = import(in absent.as_slice(), in expected.as_slice(), in bytes, l);
+    if ok(in first) || exists(in parent.as_slice()) {
+        return false;
+    }
+    let before = snapshot(in existing.as_slice());
+    let second = import(in existing.as_slice(), in expected.as_slice(), in bytes, l);
+    let after = snapshot(in existing.as_slice());
+    !ok(in second) && same(in before.as_slice(), in after.as_slice())
+}
+
+fn refused(
+    in s: Scratch,
+    in existing: ChunkSeq[u8],
+    in root: ChunkSeq[u8],
+    in bytes: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    refused_cleanly(in s, copy_of(in existing.as_slice()), root, in bytes.as_slice(), defaults())
+}
+
+// ---------------------------------------------------------------------------
+// The wire form.
+
+fn payload_of(kind: u8) -> ChunkSeq[u8] {
+    if kind == BLOB {
+        bytes_of(in "vesper")
+    } else {
+        empty_tree()
+    }
+}
+
+// Every domain and kind has one pack of one record, which imports into a new
+// store and exports from it again.
+fn one_record_packs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    for domain in 1..4 {
+        for kind in 1..3 {
+            let o = object(wrapping_u8(domain), wrapping_u8(kind), payload_of(wrapping_u8(kind)));
+            let mark = widen_u64(domain) *% 10 +% widen_u64(kind);
+            let source = publish_object(in s.root.as_slice(), in o);
+            check(inout c, source, 600 +% mark);
+            let wire = single(in o);
+            check(
+                inout c,
+                exports(in s.root.as_slice(), in o.id.as_slice(), in wire.as_slice()),
+                640 +% mark,
+            );
+            let mut name = bytes_of(in "dest-");
+            name.push(wrapping_u8(48 +% domain));
+            name.push(wrapping_u8(48 +% kind));
+            let mut dest = copy_of(in s.dir.as_slice());
+            dest.push(SLASH);
+            dest.extend(in name.as_slice());
+            let done = import(
+                in dest.as_slice(),
+                in o.id.as_slice(),
+                in wire.as_slice(),
+                defaults(),
+            );
+            let length = o.bytes.len();
+            let report = imported(in done, 1, 1)
+                && same(in done[0..ID_BYTES], in o.id.as_slice())
+                && word_of(in done, PACK_BYTES_WORD)
+                    == (PACK_HEADER_BYTES +% PACK_RECORD_BYTES +% length)
+                && word_of(in done, PAYLOAD_WORD) == length;
+            check(inout c, report, 680 +% mark);
+            check(
+                inout c,
+                exports(in dest.as_slice(), in o.id.as_slice(), in wire.as_slice()),
+                720 +% mark,
+            );
+            check(
+                inout c,
+                ok(in store_verify(in dest.as_slice(), in o.id.as_slice())),
+                760 +% mark,
+            );
+        }
+    }
+    let empty = object(SOURCE, BLOB, ChunkSeq::new[u8]());
+    check(inout c, publish_object(in s.root.as_slice(), in empty), 601);
+    let wire = single(in empty);
+    check(inout c, wire.len() == PACK_HEADER_BYTES +% PACK_RECORD_BYTES, 602);
+    check(inout c, exports(in s.root.as_slice(), in empty.id.as_slice(), in wire.as_slice()), 603);
+    discard(in s);
+}
+
+// The workspace of an imported closure, which shares nothing with the store.
+fn closure_workspace(
+    inout c: Checks,
+    in s: Scratch,
+    in store: Slice[u8],
+    in f: Closure,
+    in name: Str,
+    first: u64,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let work = fresh(in s, in name);
+    let done = store_materialize(
+        in store,
+        true,
+        in f.root.id.as_slice(),
+        in work.as_slice(),
+        in s.dir.as_slice(),
+        COPY_ONLY,
+        true,
+    );
+    let counted = ok(in done)
+        && le64_at(in done.as_slice(), 0) == 3
+        && le64_at(in done.as_slice(), 8) == 5;
+    check(inout c, counted, first);
+    let plain = path_of(in work.as_slice(), in "a/plain.txt");
+    let other = path_of(in work.as_slice(), in "z/plain.txt");
+    let run = path_of(in work.as_slice(), in "z/run.bin");
+    let marked = path_of(in work.as_slice(), in "a/run.bin");
+    check(inout c, file_is(in plain.as_slice(), in f.plain.bytes.as_slice()), first +% 1);
+    check(inout c, file_is(in run.as_slice(), in f.executable.bytes.as_slice()), first +% 2);
+    check(
+        inout c,
+        (mode_of(in marked.as_slice()) & 73) != 0 && (mode_of(in plain.as_slice()) & 73) == 0,
+        first +% 3,
+    );
+    check(
+        inout c,
+        overwrite(in plain.as_slice(), in "independent workspace edit".as_bytes()),
+        first +% 4,
+    );
+    check(
+        inout c,
+        reads(in store, copy_of(in f.plain.id.as_slice()), in f.plain.bytes.as_slice()),
+        first +% 5,
+    );
+    check(inout c, file_is(in other.as_slice(), in f.plain.bytes.as_slice()), first +% 6);
+    check(
+        inout c,
+        reads(in store, copy_of(in f.executable.id.as_slice()), in f.executable.bytes.as_slice()),
+        first +% 7,
+    );
+}
+
+// A shared tree is written once, children before parents in name order.
+fn closures(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    for domain in 1..4 {
+        let d = wrapping_u8(domain);
+        let mark = widen_u64(domain) *% 40;
+        let f = closure(d);
+        check(inout c, publish_closure(in s.root.as_slice(), in f), 800 +% mark);
+        let wire = closure_pack(in f);
+        check(
+            inout c,
+            exports(in s.root.as_slice(), in f.root.id.as_slice(), in wire.as_slice()),
+            801 +% mark,
+        );
+        check(
+            inout c,
+            exports(in s.root.as_slice(), in f.root.id.as_slice(), in wire.as_slice()),
+            802 +% mark,
+        );
+        let mut dest = copy_of(in s.dir.as_slice());
+        push_text(inout dest, in "/closure-");
+        dest.push(wrapping_u8(48 +% domain));
+        let done = import(
+            in dest.as_slice(),
+            in f.root.id.as_slice(),
+            in wire.as_slice(),
+            defaults(),
+        );
+        let whole = imported(in done, CLOSURE_OBJECTS, CLOSURE_OBJECTS)
+            && word_of(in done, PAYLOAD_WORD) == closure_payload_bytes(in f);
+        check(inout c, whole, 803 +% mark);
+        let again = import(
+            in dest.as_slice(),
+            in f.root.id.as_slice(),
+            in wire.as_slice(),
+            defaults(),
+        );
+        check(inout c, imported(in again, CLOSURE_OBJECTS, 0), 804 +% mark);
+        check(
+            inout c,
+            exports(in dest.as_slice(), in f.root.id.as_slice(), in wire.as_slice()),
+            805 +% mark,
+        );
+        let report = verify_all(in dest.as_slice());
+        check(inout c, report.verified == CLOSURE_OBJECTS && report.derivations == 0, 806 +% mark);
+        let records = path_of(in dest.as_slice(), in "derivations/v1");
+        check(inout c, entry_count(in records.as_slice()) == 0, 807 +% mark);
+        closure_workspace(
+            inout c,
+            in s,
+            in dest.as_slice(),
+            in f,
+            in if domain == 1 {
+                "work-1"
+            } else if domain == 2 {
+                "work-2"
+            } else {
+                "work-3"
+            },
+            810 +% mark,
+        );
+    }
+    discard(in s);
+}
+
+// ---------------------------------------------------------------------------
+// Refusals.
+
+fn damaged(in wire: ChunkSeq[u8], at: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = copy_of(in wire.as_slice());
+    let _ = bytes.try_set(at, value);
+    bytes
+}
+
+fn flipped(in wire: ChunkSeq[u8], at: u64) -> ChunkSeq[u8] {
+    damaged(copy_of(in wire.as_slice()), at, byte(in wire.as_slice(), at) ^ MANY_BYTE)
+}
+
+// The offsets a single flipped byte must be caught at.
+fn flip_at(k: u64) -> u64 {
+    if k == 0 {
+        0
+    } else if k == 1 {
+        8
+    } else if k == 2 {
+        12
+    } else if k == 3 {
+        16
+    } else if k == 4 {
+        17
+    } else if k == 5 {
+        18
+    } else if k == 6 {
+        50
+    } else if k == 7 {
+        54
+    } else if k == 8 {
+        55
+    } else if k == 9 {
+        56
+    } else if k == 10 {
+        88
+    } else {
+        96
+    }
+}
+
+const FLIPS: u64 = 12;
+
+// The envelope bytes that no pack may hold.
+fn envelope(in wire: ChunkSeq[u8], k: u64) -> ChunkSeq[u8] {
+    let w = copy_of(in wire.as_slice());
+    if k == 0 {
+        damaged(w, 0, 88)
+    } else if k == 1 {
+        damaged(w, VERSION_AT, 2)
+    } else if k == 2 {
+        damaged(w, SCHEMA_AT, 2)
+    } else if k == 3 {
+        damaged(w, ROOT_DOMAIN_AT, MANY_BYTE)
+    } else if k == 4 {
+        damaged(w, ROOT_KIND_AT, MANY_BYTE)
+    } else if k == 5 {
+        damaged(w, RECORD_DOMAIN_AT, MANY_BYTE)
+    } else if k == 6 {
+        damaged(w, RECORD_KIND_AT, MANY_BYTE)
+    } else if k == 7 {
+        damaged(w, COUNT_AT, 0)
+    } else if k == 8 {
+        let mut bytes = w;
+        let _ = bytes.try_write_u32_le(COUNT_AT, 4294967295);
+        bytes
+    } else if k == 9 {
+        let mut bytes = w;
+        let _ = bytes.try_write_u64_le(LENGTH_AT, 18446744073709551615);
+        bytes
+    } else {
+        let mut bytes = w;
+        push_text(inout bytes, in "VDRVopaque-injected-derivation");
+        bytes
+    }
+}
+
+const ENVELOPES: u64 = 11;
+
+fn envelopes(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let existing = seeded(in s);
+    let o = blob_object(SOURCE, in "transfer payload");
+    let wire = single(in o);
+    let mut cut = true;
+    for end in 0..wire.len() {
+        let part = copy_of(in wire[0..end]);
+        cut = cut
+            && refused(in s, copy_of(in existing.as_slice()), copy_of(in o.id.as_slice()), part);
+    }
+    check(inout c, cut, 940);
+    for k in 0..FLIPS {
+        let bytes = flipped(copy_of(in wire.as_slice()), flip_at(k));
+        check(
+            inout c,
+            refused(in s, copy_of(in existing.as_slice()), copy_of(in o.id.as_slice()), bytes),
+            941 +% k,
+        );
+    }
+    for k in 0..ENVELOPES {
+        let bytes = envelope(copy_of(in wire.as_slice()), k);
+        check(
+            inout c,
+            refused(in s, copy_of(in existing.as_slice()), copy_of(in o.id.as_slice()), bytes),
+            960 +% k,
+        );
+    }
+    let other = blob_object(ARTIFACT, in "transfer payload");
+    let unexpected = fresh(in s, in "wrong");
+    let done = import(
+        in unexpected.as_slice(),
+        in other.id.as_slice(),
+        in wire.as_slice(),
+        defaults(),
+    );
+    check(inout c, code(done) == X_UNEXPECTED_ROOT, 980);
+    check(
+        inout c,
+        refused(
+            in s,
+            copy_of(in existing.as_slice()),
+            copy_of(in other.id.as_slice()),
+            copy_of(in wire.as_slice()),
+        ),
+        981,
+    );
+    // A known tag cannot reinterpret a digest.
+    for k in 0..2 {
+        let mut claimed = copy_of(in o.id.as_slice());
+        let _ = claimed.try_set(widen_u64(k), if k == 0 { ARTIFACT } else { TREE });
+        let mut r = new_records();
+        record(inout r, claimed, in o.bytes.as_slice());
+        let relabeled = pack(copy_of(in o.id.as_slice()), r);
+        let target = fresh(in s, in "relabeled");
+        let found = import(
+            in target.as_slice(),
+            in o.id.as_slice(),
+            in relabeled.as_slice(),
+            defaults(),
+        );
+        check(
+            inout c,
+            code(found) == X_DIGEST_MISMATCH && !exists(in target.as_slice()),
+            982 +% widen_u64(k),
+        );
+    }
+    discard(in s);
+}
+
+// The records of the closure in an order or choice no export produces.
+fn rearranged(in f: Closure, k: u64) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut r = new_records();
+    if k == 0 {
+        // Still children first, but not in name order.
+        add(inout r, in f.executable);
+        add(inout r, in f.plain);
+        add(inout r, in f.leaf);
+        add(inout r, in f.root);
+    } else if k == 1 {
+        add(inout r, in f.plain);
+        add(inout r, in f.plain);
+        for i in 1..CLOSURE_OBJECTS {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    } else if k == 2 {
+        let extra = blob_object(SOURCE, in "unreferenced");
+        add(inout r, in extra);
+        for i in 0..CLOSURE_OBJECTS {
+            add_nth(inout r, in f, i);
+        }
+    } else if k == 3 {
+        for i in 1..CLOSURE_OBJECTS {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    } else if k == 4 {
+        add(inout r, in f.root);
+        for i in 0..CLOSURE_OBJECTS -% 1 {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    } else if k == 5 {
+        let foreign = object(INTERFACE, BLOB, copy_of(in f.plain.bytes.as_slice()));
+        add(inout r, in foreign);
+        for i in 1..CLOSURE_OBJECTS {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    } else if k == 6 {
+        let retyped = object(SOURCE, TREE, copy_of(in f.plain.bytes.as_slice()));
+        add(inout r, in retyped);
+        for i in 1..CLOSURE_OBJECTS {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    } else {
+        for i in 0..CLOSURE_OBJECTS -% 1 {
+            add_nth(inout r, in f, widen_u64(i));
+        }
+    }
+    pack(copy_of(in f.root.id.as_slice()), r)
+}
+
+const REARRANGEMENTS: u64 = 8;
+
+fn rearrangements(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let existing = seeded(in s);
+    let f = closure(SOURCE);
+    for k in 0..REARRANGEMENTS {
+        let bytes = rearranged(in f, k);
+        check(
+            inout c,
+            refused(in s, copy_of(in existing.as_slice()), copy_of(in f.root.id.as_slice()), bytes),
+            1000 +% k,
+        );
+    }
+    // One record more than the root reaches.
+    let a = blob_object(SOURCE, in "a");
+    let b = blob_object(SOURCE, in "b");
+    let mut r = new_records();
+    add(inout r, in b);
+    add(inout r, in a);
+    let bytes = pack(copy_of(in a.id.as_slice()), r);
+    check(
+        inout c,
+        refused(in s, copy_of(in existing.as_slice()), copy_of(in a.id.as_slice()), bytes),
+        1010,
+    );
+    discard(in s);
+}
+
+// A tree encoding over the blob `x` that no store may hold.
+fn malformed(in x: Object, in empty: Object, k: u64) -> ChunkSeq[u8] {
+    let mut t = new_tree();
+    let id = x.id.as_slice();
+    if k == 0 {
+        entry_bytes(inout t, in "../escape".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 1 {
+        entry_bytes(inout t, in "..".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 2 {
+        entry_bytes(inout t, in "CON".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 3 {
+        let name = filled(1, MANY_BYTE);
+        entry_bytes(inout t, in name.as_slice(), ENTRY_FILE, in id, 1);
+    } else if k == 4 {
+        entry_bytes(inout t, in "A".as_bytes(), ENTRY_FILE, in id, 1);
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 5 {
+        entry_bytes(inout t, in "z".as_bytes(), ENTRY_FILE, in id, 1);
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 6 {
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_FILE, in id, 1);
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_FILE, in id, 1);
+    } else if k == 7 {
+        entry_bytes(inout t, in "bad".as_bytes(), 9, in id, 1);
+    } else if k == 8 {
+        entry_bytes(inout t, in "directory".as_bytes(), ENTRY_DIRECTORY, in empty.id.as_slice(), 1);
+    } else if k == 9 {
+        // Two names of one blob, the second with a size it does not have.
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_FILE, in id, 1);
+        entry_bytes(inout t, in "z".as_bytes(), ENTRY_FILE, in id, 2);
+    } else if k == 12 {
+        entry_bytes(inout t, in "a".as_bytes(), ENTRY_DIRECTORY, in id, 0);
+    } else {
+        entry_bytes(inout t, in "ok".as_bytes(), ENTRY_FILE, in id, 1);
+    }
+    let mut bytes = encode(in t);
+    if k == 10 {
+        let _ = bytes.try_write_u64_le(8, 18446744073709551615);
+    } else if k == 11 {
+        bytes.push(0);
+    } else if k == 13 {
+        let _ = bytes.try_set(4, 2);
+    }
+    bytes
+}
+
+const MALFORMED: u64 = 14;
+const DIRECTORY_CASE: u64 = 8;
+
+fn malformed_trees(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let existing = seeded(in s);
+    let x = blob_object(SOURCE, in "x");
+    let empty = object(SOURCE, TREE, empty_tree());
+    for k in 0..MALFORMED {
+        let root = object(SOURCE, TREE, malformed(in x, in empty, k));
+        let mut r = new_records();
+        if k == DIRECTORY_CASE {
+            add(inout r, in empty);
+        } else {
+            add(inout r, in x);
+        }
+        add(inout r, in root);
+        let bytes = pack(copy_of(in root.id.as_slice()), r);
+        check(
+            inout c,
+            refused(in s, copy_of(in existing.as_slice()), copy_of(in root.id.as_slice()), bytes),
+            1020 +% k,
+        );
+    }
+    let wrong = tree_of_one(SOURCE, in "a", ENTRY_FILE, in x, 2);
+    let mut r = new_records();
+    add(inout r, in x);
+    add(inout r, in wrong);
+    let bytes = pack(copy_of(in wrong.id.as_slice()), r);
+    let target = fresh(in s, in "sized");
+    let done = import(
+        in target.as_slice(),
+        in wrong.id.as_slice(),
+        in bytes.as_slice(),
+        defaults(),
+    );
+    check(inout c, refuses(done, in "invalid closure pack: recorded file size"), 1040);
+    check(inout c, !exists(in target.as_slice()), 1041);
+    discard(in s);
+}
+
+// ---------------------------------------------------------------------------
+// The source of an export.
+
+fn sources(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    // Corruption is refused without repair, staging or quarantine.
+    let correct = reply_id(put_text(in root, SOURCE, in "correct"));
+    let path = object_path(in root, in correct.as_slice());
+    check(inout c, overwrite(in path.as_slice(), in "corrupt".as_bytes()), 1050);
+    check(
+        inout c,
+        code(export(in root, in correct.as_slice(), defaults())) == X_DIGEST_MISMATCH,
+        1051,
+    );
+    check(inout c, file_is(in path.as_slice(), in "corrupt".as_bytes()), 1052);
+    check(inout c, staged(in root) == 0 && quarantined(in root) == 0, 1053);
+    // A valid digest hides neither a malformed tree nor a wrong size.
+    let junk = object(SOURCE, TREE, bytes_of(in "invalid tree bytes"));
+    plant(in root, in junk);
+    check(inout c, !ok(in export(in root, in junk.id.as_slice(), defaults())), 1054);
+    let abc = blob_object(SOURCE, in "abc");
+    check(inout c, publish_object(in root, in abc), 1055);
+    let lying = tree_of_one(SOURCE, in "file", ENTRY_FILE, in abc, 4);
+    plant(in root, in lying);
+    let refused_size = export(in root, in lying.id.as_slice(), defaults());
+    check(inout c, refuses(refused_size, in "invalid closure pack: tree file size mismatch"), 1056);
+    // A missing child, or one behind a symbolic link, is not present.
+    let tree = tree_of_one(SOURCE, in "file", ENTRY_FILE, in abc, 3);
+    check(inout c, publish_object(in root, in tree), 1057);
+    let child = object_path(in root, in abc.id.as_slice());
+    check(
+        inout c,
+        set_mode(in child.as_slice(), WRITABLE_MODE) && remove_file(in child.as_slice()),
+        1058,
+    );
+    check(inout c, !ok(in export(in root, in tree.id.as_slice(), defaults())), 1059);
+    let outside = fresh(in s, in "outside");
+    check(inout c, write_file(in outside.as_slice(), in "abc".as_bytes()), 1060);
+    check(inout c, link_to(in outside.as_slice(), in child.as_slice()), 1061);
+    check(inout c, !ok(in export(in root, in tree.id.as_slice(), defaults())), 1062);
+    check(inout c, !ok(in export(in root, in abc.id.as_slice(), defaults())), 1063);
+    check(inout c, file_is(in outside.as_slice(), in "abc".as_bytes()), 1064);
+    // A directory in the place of an object is not one.
+    let expected = reply_id(put_text(in root, SOURCE, in "expected contents"));
+    let place = object_path(in root, in expected.as_slice());
+    check(
+        inout c,
+        set_mode(in place.as_slice(), WRITABLE_MODE) && remove_file(in place.as_slice()),
+        1065,
+    );
+    check(inout c, make_dir(in place.as_slice()), 1066);
+    check(inout c, !ok(in export(in root, in expected.as_slice(), defaults())), 1067);
+    // An oversized object fails on its size, before it is hashed or read.
+    let tiny = reply_id(put_text(in root, SOURCE, in "tiny"));
+    let sparse = object_path(in root, in tiny.as_slice());
+    check(inout c, set_length(in sparse.as_slice(), SPARSE_BYTES), 1068);
+    let oversized = export(in root, in tiny.as_slice(), limited(PACK_FIELD, SMALL_PACK_BYTES));
+    check(inout c, refuses(oversized, in "transfer limit exceeded: object bytes"), 1069);
+    check(inout c, file_size(in sparse.as_slice()) == 536870912, 1070);
+    check(inout c, quarantined(in root) == 0, 1071);
+    discard(in s);
+}
+
+// Storing the true bytes replaces a damaged object of any length.
+fn occupied(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let text = "verified payload";
+    let id = reply_id(put_text(in root, ARTIFACT, in text));
+    let path = object_path(in root, in id.as_slice());
+    for k in 0..3 {
+        let length = if k == 0 {
+            SPARSE_BYTES
+        } else if k == 1 {
+            1
+        } else {
+            16
+        };
+        let damaged_to = set_length(in path.as_slice(), 0)
+            && set_length(in path.as_slice(), length);
+        check(inout c, damaged_to, 1080 +% widen_u64(k));
+        let stored = store_put_blob_expected(in root, true, in text.as_bytes(), in id.as_slice());
+        check(inout c, reply_newly(in stored), 1083 +% widen_u64(k));
+        check(
+            inout c,
+            reads(in root, copy_of(in id.as_slice()), in text.as_bytes()),
+            1086 +% widen_u64(k),
+        );
+        let again = store_put_blob_expected(in root, true, in text.as_bytes(), in id.as_slice());
+        check(inout c, ok(in again) && !reply_newly(in again), 1089 +% widen_u64(k));
+    }
+    check(inout c, quarantined(in root) == 3, 1092);
+    discard(in s);
+}
+
+// ---------------------------------------------------------------------------
+// Limits.
+
+fn export_limits(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let abcd = blob_object(SOURCE, in "abcd");
+    check(inout c, publish_object(in root, in abcd), 1100);
+    let exact = single(in abcd);
+    let at = export(in root, in abcd.id.as_slice(), limited(PACK_FIELD, exact.len()));
+    let found = payload(at);
+    check(inout c, same(in found.as_slice(), in exact.as_slice()), 1101);
+    let under = export(in root, in abcd.id.as_slice(), limited(PACK_FIELD, exact.len() -% 1));
+    check(inout c, code(under) == X_LIMIT, 1102);
+    let meta = export(in root, in abcd.id.as_slice(), limited(META_FIELD, 1));
+    check(inout c, refuses(meta, in "transfer limit exceeded: metadata bytes"), 1103);
+    let work = export(in root, in abcd.id.as_slice(), limited(WORK_FIELD, 1));
+    check(inout c, refuses(work, in "transfer limit exceeded: work"), 1104);
+    let depth = export(in root, in abcd.id.as_slice(), limited(DEPTH_FIELD, 0));
+    check(inout c, refuses(depth, in "invalid transfer limit: depth"), 1105);
+    let mut two = new_tree();
+    entry(inout two, in "a", ENTRY_FILE, copy_of(in abcd.id.as_slice()), 4);
+    entry(inout two, in "b", ENTRY_FILE, copy_of(in abcd.id.as_slice()), 4);
+    let tree = object(SOURCE, TREE, encode(in two));
+    check(inout c, publish_object(in root, in tree), 1106);
+    let child = object_path(in root, in abcd.id.as_slice());
+    check(
+        inout c,
+        set_mode(in child.as_slice(), WRITABLE_MODE) && remove_file(in child.as_slice()),
+        1107,
+    );
+    // These limits hold before the absent child is opened.
+    let objects = export(in root, in tree.id.as_slice(), limited(OBJECTS_FIELD, 1));
+    check(inout c, refuses(objects, in "transfer limit exceeded: objects"), 1108);
+    let deep = export(in root, in tree.id.as_slice(), limited(DEPTH_FIELD, 1));
+    check(inout c, refuses(deep, in "transfer limit exceeded: depth"), 1109);
+    let entries = export(in root, in tree.id.as_slice(), limited(ENTRIES_FIELD, 1));
+    check(inout c, refuses(entries, in "transfer limit exceeded: tree entries"), 1110);
+    discard(in s);
+}
+
+// Each limit the closure needs more of than this, by the field's order.
+fn tight(field: u64, in wire: ChunkSeq[u8]) -> u64 {
+    if field == PACK_FIELD {
+        wire.len() -% 1
+    } else if field == OBJECTS_FIELD {
+        CLOSURE_OBJECTS -% 1
+    } else if field == ENTRIES_FIELD {
+        4
+    } else {
+        1
+    }
+}
+
+fn import_limits(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let existing = seeded(in s);
+    let f = closure(SOURCE);
+    check(inout c, publish_closure(in s.root.as_slice(), in f), 1120);
+    let wire = closure_pack(in f);
+    let id = f.root.id.as_slice();
+    for field in 0..LIMIT_FIELDS {
+        let limits = limited(field, tight(field, in wire));
+        check(inout c, code(export(in s.root.as_slice(), in id, limits)) == X_LIMIT, 1121 +% field);
+        check(
+            inout c,
+            refused_cleanly(
+                in s,
+                copy_of(in existing.as_slice()),
+                copy_of(in id),
+                in wire.as_slice(),
+                limits,
+            ),
+            1130 +% field,
+        );
+        let target = fresh(in s, in "over");
+        let found = import(in target.as_slice(), in id, in wire.as_slice(), limits);
+        check(inout c, code(found) == X_LIMIT, 1140 +% field);
+        // A limit of nothing or past its ceiling is refused before anything.
+        for past in 0..2 {
+            let value = if past == 0 { 0 } else { past_ceiling(field) };
+            let settings = limited(field, value);
+            let invalid = import(in existing.as_slice(), in id, in wire.as_slice(), settings);
+            check(inout c, code(invalid) == X_INVALID_LIMITS, 1150 +% field);
+            check(
+                inout c,
+                refused_cleanly(
+                    in s,
+                    copy_of(in existing.as_slice()),
+                    copy_of(in id),
+                    in wire.as_slice(),
+                    settings,
+                ),
+                1160 +% field,
+            );
+        }
+    }
+    // Early validation passes these caps and publication does not: every
+    // failure still comes before the destination is opened.
+    let mut some_fail = true;
+    let mut some_succeed = true;
+    for field in META_FIELD..LIMIT_FIELDS {
+        let mut failed: u64 = 0;
+        let mut succeeded: u64 = 0;
+        for k in 0..12 {
+            let cap = sweep_cap(widen_u64(k));
+            let mut name = copy_of(in s.dir.as_slice());
+            push_text(inout name, in "/sweep-");
+            name.push(wrapping_u8(48 +% field));
+            name.push(wrapping_u8(97 +% widen_u64(k)));
+            let done = import(in name.as_slice(), in id, in wire.as_slice(), limited(field, cap));
+            if ok(in done) {
+                succeeded = succeeded +% 1;
+                let report = verify_all(in name.as_slice());
+                check(
+                    inout c,
+                    imported(in done, CLOSURE_OBJECTS, CLOSURE_OBJECTS)
+                        && self::objects::is_clean(in report),
+                    1170,
+                );
+            } else {
+                failed = failed +% 1;
+                check(inout c, !exists(in name.as_slice()), 1171);
+                check(
+                    inout c,
+                    refused_cleanly(
+                        in s,
+                        copy_of(in existing.as_slice()),
+                        copy_of(in id),
+                        in wire.as_slice(),
+                        limited(field, cap),
+                    ),
+                    1172,
+                );
+            }
+        }
+        some_fail = some_fail && failed > 0;
+        some_succeed = some_succeed && succeeded > 0;
+    }
+    check(inout c, some_fail, 1173);
+    check(inout c, some_succeed, 1174);
+    // A single small record fits validation but not publication.
+    let x = blob_object(SOURCE, in "x");
+    let small = single(in x);
+    for field in META_FIELD..LIMIT_FIELDS {
+        let target = fresh(in s, in "reserved");
+        let found = import(
+            in target.as_slice(),
+            in x.id.as_slice(),
+            in small.as_slice(),
+            limited(field, RESERVATION_CAP),
+        );
+        check(
+            inout c,
+            code(found) == X_LIMIT && !exists(in target.as_slice()),
+            1175 +% field -% META_FIELD,
+        );
+    }
+    // An invalid pack or limit is reported whatever the destination is.
+    let destination = fresh(in s, in "not-a-store");
+    check(
+        inout c,
+        write_file(in destination.as_slice(), in "unrelated file must survive".as_bytes()),
+        1180,
+    );
+    let bad = import(
+        in destination.as_slice(),
+        in x.id.as_slice(),
+        in "not a pack".as_bytes(),
+        defaults(),
+    );
+    check(inout c, code(bad) == X_INVALID_PACK, 1181);
+    let unset = import(
+        in destination.as_slice(),
+        in x.id.as_slice(),
+        in "not a pack".as_bytes(),
+        limited(WORK_FIELD, 0),
+    );
+    check(inout c, code(unset) == X_INVALID_LIMITS, 1182);
+    check(
+        inout c,
+        file_is(in destination.as_slice(), in "unrelated file must survive".as_bytes()),
+        1183,
+    );
+    discard(in s);
+}
+
+fn sweep_cap(k: u64) -> u64 {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        64
+    } else if k == 2 {
+        1024
+    } else if k == 3 {
+        8192
+    } else if k == 4 {
+        65536
+    } else if k == 5 {
+        262144
+    } else if k == 6 {
+        524288
+    } else if k == 7 {
+        1048576
+    } else if k == 8 {
+        2097152
+    } else if k == 9 {
+        4194304
+    } else if k == 10 {
+        8388608
+    } else {
+        16777216
+    }
+}
+
+// A tree with one directory entry `name`.
+fn folder(in name: Str, in child: Object) -> Object eff [Ffi[Blake3]] {
+    tree_of_one(SOURCE, in name, ENTRY_DIRECTORY, in child, 0)
+}
+
+// A shared tree first reached close to the root still counts its own depth
+// where it is reached again.
+fn shared_depth(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let x = blob_object(SOURCE, in "x");
+    let shared = tree_of_one(SOURCE, in "f", ENTRY_FILE, in x, 1);
+    let middle = folder(in "z", in shared);
+    let long = folder(in "z", in middle);
+    let mut pair = new_tree();
+    entry(inout pair, in "a", ENTRY_DIRECTORY, copy_of(in shared.id.as_slice()), 0);
+    entry(inout pair, in "b", ENTRY_DIRECTORY, copy_of(in long.id.as_slice()), 0);
+    let top = object(SOURCE, TREE, encode(in pair));
+    let published = publish_object(in root, in x)
+        && publish_object(in root, in shared)
+        && publish_object(in root, in middle)
+        && publish_object(in root, in long)
+        && publish_object(in root, in top);
+    check(inout c, published, 1190);
+    let mut r = new_records();
+    add(inout r, in x);
+    add(inout r, in shared);
+    add(inout r, in middle);
+    add(inout r, in long);
+    add(inout r, in top);
+    let wire = pack(copy_of(in top.id.as_slice()), r);
+    let shallow = export(in root, in top.id.as_slice(), limited(DEPTH_FIELD, 4));
+    check(inout c, refuses(shallow, in "transfer limit exceeded: depth"), 1191);
+    let enough = payload(export(in root, in top.id.as_slice(), limited(DEPTH_FIELD, 5)));
+    check(inout c, same(in enough.as_slice(), in wire.as_slice()), 1192);
+    let target = fresh(in s, in "deep");
+    let over = import(
+        in target.as_slice(),
+        in top.id.as_slice(),
+        in wire.as_slice(),
+        limited(DEPTH_FIELD, 4),
+    );
+    check(inout c, refuses(over, in "transfer limit exceeded: depth"), 1193);
+    check(inout c, !exists(in target.as_slice()), 1194);
+    let within = import(
+        in target.as_slice(),
+        in top.id.as_slice(),
+        in wire.as_slice(),
+        limited(DEPTH_FIELD, 5),
+    );
+    check(inout c, imported(in within, 5, 5), 1195);
+    discard(in s);
+}
+
+// ---------------------------------------------------------------------------
+// Repair.
+
+fn repairs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let f = closure(ARTIFACT);
+    check(inout c, publish_closure(in s.root.as_slice(), in f), 1200);
+    let wire = closure_pack(in f);
+    let id = f.root.id.as_slice();
+    let dest = fresh(in s, in "destination");
+    check(inout c, ok(in import(in dest.as_slice(), in id, in wire.as_slice(), defaults())), 1201);
+    let path = object_path(in dest.as_slice(), in f.plain.id.as_slice());
+    check(inout c, corrupt_byte(in path.as_slice(), 0), 1202);
+    let present = store_contains(in dest.as_slice(), in f.plain.id.as_slice());
+    check(inout c, present.try_get(0) == Option::Some(1), 1203);
+    check(inout c, !ok(in export(in dest.as_slice(), in id, defaults())), 1204);
+    let repaired = import(in dest.as_slice(), in id, in wire.as_slice(), defaults());
+    check(inout c, imported(in repaired, CLOSURE_OBJECTS, 1), 1205);
+    check(
+        inout c,
+        reads(in dest.as_slice(), copy_of(in f.plain.id.as_slice()), in f.plain.bytes.as_slice()),
+        1206,
+    );
+    check(inout c, exports(in dest.as_slice(), in id, in wire.as_slice()), 1207);
+    check(inout c, quarantined(in dest.as_slice()) > 0, 1208);
+    // A longer impostor, and same-size damage to a child and its parent.
+    let long = blob_object(ARTIFACT, in "verified payload");
+    let other = fresh(in s, in "other");
+    let other_root = open_root(in other.as_slice());
+    check(inout c, publish_object(in other_root.as_slice(), in long), 1209);
+    let held = object_path(in other_root.as_slice(), in long.id.as_slice());
+    check(
+        inout c,
+        overwrite(
+            in held.as_slice(),
+            in "corrupt and longer than the expected immutable payload".as_bytes(),
+        ),
+        1210,
+    );
+    let one = single(in long);
+    let first = import(
+        in other_root.as_slice(),
+        in long.id.as_slice(),
+        in one.as_slice(),
+        defaults(),
+    );
+    check(inout c, imported(in first, 1, 1), 1211);
+    check(
+        inout c,
+        reads(in other_root.as_slice(), copy_of(in long.id.as_slice()), in long.bytes.as_slice()),
+        1212,
+    );
+    let second = import(
+        in other_root.as_slice(),
+        in long.id.as_slice(),
+        in one.as_slice(),
+        defaults(),
+    );
+    check(inout c, imported(in second, 1, 0), 1213);
+    check(inout c, quarantined(in other_root.as_slice()) == 1, 1214);
+    let child = object_path(in dest.as_slice(), in f.plain.id.as_slice());
+    let parent = object_path(in dest.as_slice(), in id);
+    let child_size = file_size(in child.as_slice());
+    let parent_size = file_size(in parent.as_slice());
+    let harmed = corrupt_byte(in child.as_slice(), child_size -% 1)
+        && corrupt_byte(in parent.as_slice(), parent_size -% 1);
+    check(inout c, harmed, 1215);
+    let both = import(in dest.as_slice(), in id, in wire.as_slice(), defaults());
+    check(inout c, imported(in both, CLOSURE_OBJECTS, 2), 1216);
+    closure_workspace(inout c, in s, in dest.as_slice(), in f, in "workspace", 1220);
+    discard(in s);
+}
+
+// A destination that fails part way keeps the children it verified and claims
+// no import.
+fn failing_destination(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let x = blob_object(SOURCE, in "x");
+    let tree = tree_of_one(SOURCE, in "f", ENTRY_FILE, in x, 1);
+    let tree_path = object_path(in root, in tree.id.as_slice());
+    let mut cut = tree_path.len();
+    while cut > 0 && byte(in tree_path.as_slice(), cut -% 1) != SLASH {
+        cut = cut -% 1;
+    }
+    let shard = copy_of(in tree_path[0..(cut -% 1)]);
+    let mut above = shard.len();
+    while above > 0 && byte(in shard.as_slice(), above -% 1) != SLASH {
+        above = above -% 1;
+    }
+    let mut err: u64 = 0;
+    let _ = os_create_dir(in shard[0..(above -% 1)], true, inout err);
+    check(inout c, write_file(in shard.as_slice(), in "not a directory".as_bytes()), 1240);
+    let mut r = new_records();
+    add(inout r, in x);
+    add(inout r, in tree);
+    let wire = pack(copy_of(in tree.id.as_slice()), r);
+    let done = import(in root, in tree.id.as_slice(), in wire.as_slice(), defaults());
+    let text = transfer_error_text_of(in done.as_slice());
+    let cause = "transfer CAS operation: ";
+    let store_error = !ok(in done)
+        && text.len() > cause.len()
+        && same(in text[0..cause.len()], in cause.as_bytes());
+    check(inout c, store_error, 1241);
+    check(inout c, reads(in root, copy_of(in x.id.as_slice()), in x.bytes.as_slice()), 1242);
+    check(inout c, !exists(in tree_path.as_slice()), 1243);
+    discard(in s);
+}
+
+pub fn transfer_checks(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    one_record_packs(inout c);
+    closures(inout c);
+    envelopes(inout c);
+    rearrangements(inout c);
+    malformed_trees(inout c);
+    sources(inout c);
+    occupied(inout c);
+    export_limits(inout c);
+    import_limits(inout c);
+    shared_depth(inout c);
+    repairs(inout c);
+    failing_destination(inout c);
+}

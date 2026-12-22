@@ -5,7 +5,7 @@
 use self::schema::{Kind, Rule, Spec, message, spec};
 use @vesper/beacon-arrow::proto::{RECURSION_LIMIT, is_utf8};
 use self::logs::project;
-use self::wire::{decode, encode, normalize};
+use self::wire::{decode, encode, normalize, scan_export_result};
 
 pub copy enum Signal {
     Traces,
@@ -122,6 +122,24 @@ pub fn otlp_export_result(in m: Otlp) -> ExportResult eff [Fail[Error]] {
     result
 }
 
+// `otlp_export_result` of `otlp_read(Signal::Response, ..)`, with the same
+// refusals, read straight from the bytes without building a message tree.
+pub fn otlp_read_export_result(in bytes: Slice[u8], limit: u64, fields: u64) -> ExportResult
+    eff [Fail[Error]] {
+    let byte_limit = if limit < MAX_BYTES { limit } else { MAX_BYTES };
+    if bytes.len() > byte_limit {
+        Fail::raise(Error::TooLarge);
+    }
+    scan_export_result(
+        in bytes,
+        if fields < MAX_FIELDS {
+            fields
+        } else {
+            MAX_FIELDS
+        },
+    )
+}
+
 fn lookup(in m: Otlp, parent: u64, tag: u64) -> Spec eff [Fail[Error]] {
     let n = node(in m, parent);
     if !message(n.kind) {
@@ -136,7 +154,7 @@ fn lookup(in m: Otlp, parent: u64, tag: u64) -> Spec eff [Fail[Error]] {
 
 // A singular scalar is overwritten. Repeated fields append in encounter
 // order. Reuse a child when another fragment of the same message arrives.
-fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Error]] {
+pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Error]] {
     let mut p = node(in m, parent);
     let depth = p.depth +% 1;
     if message(s.kind) && depth > RECURSION_LIMIT {
@@ -203,6 +221,12 @@ pub fn otlp_bytes(inout m: Otlp, parent: u64, tag: u64, in bytes: Slice[u8]) eff
     if s.kind != Kind::Text && s.kind != Kind::Bytes {
         Fail::raise(Error::WrongField);
     }
+    set_bytes(inout m, parent, tag, s, in bytes);
+}
+
+// `otlp_bytes` for a text or bytes field whose spec is `s`.
+pub fn set_bytes(inout m: Otlp, parent: u64, tag: u64, s: Spec, in bytes: Slice[u8])
+    eff [Fail[Error]] {
     if bytes.len() > m.byte_limit -% m.arena.len() {
         Fail::raise(Error::TooLarge);
     }
@@ -224,6 +248,11 @@ pub fn otlp_number(inout m: Otlp, parent: u64, tag: u64, value: u64) eff [Fail[E
     if message(s.kind) || s.kind == Kind::Text || s.kind == Kind::Bytes {
         Fail::raise(Error::WrongField);
     }
+    set_number(inout m, parent, tag, s, value);
+}
+
+// `otlp_number` for a numeric field whose spec is `s`.
+pub fn set_number(inout m: Otlp, parent: u64, tag: u64, s: Spec, value: u64) eff [Fail[Error]] {
     let at = insert(inout m, parent, tag, s);
     let mut n = node(in m, at);
     n.value = normalize(s.kind, value);

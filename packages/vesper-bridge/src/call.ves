@@ -1,0 +1,95 @@
+// Call preparation: check a call's raw arguments against its signature and expand them to
+// machine words. Preparing does not execute foreign code, and it establishes no provenance,
+// permission or `nocapture`.
+
+use self::abi::{AbiType, carrier, mapping_element};
+use self::assume::{Position, RawArgument, check_arguments, first_violation};
+use self::descriptor::{Function, Library, ParameterType, parameter_at};
+use self::types::Scalar;
+use self::value::ValidationError;
+
+pub copy struct AbiWord {
+    pub ty: AbiType,
+    pub bits: u64,
+}
+
+pub struct PreparedCall[O] {
+    pub words: ChunkSeq[AbiWord],
+    pub owner: O,
+}
+
+// A refused preparation keeps the arguments and their owner.
+pub struct CallFailure[O] {
+    pub error: ValidationError,
+    // The argument at fault, when the fault is one argument's.
+    pub argument: Option[u64],
+    pub arguments: ChunkSeq[RawArgument],
+    pub owner: O,
+}
+
+pub enum Preparation[O] {
+    Prepared(PreparedCall[O]),
+    Refused(CallFailure[O]),
+}
+
+fn expand(
+    in library: Library,
+    function: Function,
+    in arguments: Slice[RawArgument],
+) -> ChunkSeq[AbiWord] {
+    let mut words: ChunkSeq[AbiWord] = ChunkSeq::new[AbiWord]();
+    for i in 0..function.parameter_count {
+        let p = match parameter_at(in library, function, i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let argument = match arguments.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        match argument {
+            RawArgument::RawBits { bits } => {
+                match p.ty {
+                    ParameterType::ByValue(value) => {
+                        match carrier(in library, value) {
+                            Option::Some(ty) => words.push(AbiWord { ty, bits }),
+                            Option::None => (),
+                        }
+                    },
+                    _ => words.push(AbiWord { ty: AbiType::AbiPointer, bits }),
+                }
+            },
+            RawArgument::RawSlice { address, length } => {
+                words.push(AbiWord { ty: AbiType::AbiPointer, bits: address });
+                words.push(AbiWord { ty: AbiType::AbiInteger(Scalar::Usize), bits: length });
+            },
+            RawArgument::RawPointer { address } =>
+                words.push(AbiWord { ty: AbiType::AbiPointer, bits: address }),
+        }
+    }
+    words
+}
+
+pub fn prepare_call[O](
+    in library: Library,
+    function: Function,
+    sink arguments: ChunkSeq[RawArgument],
+    sink owner: O,
+) -> Preparation[O] {
+    let report = check_arguments(in library, function, in arguments.as_slice());
+    match first_violation(in report) {
+        Option::Some(violation) => {
+            let argument = match violation.position {
+                Position::Argument { index } => Option::Some[u64](index),
+                _ => Option::None,
+            };
+            Preparation::Refused(
+                CallFailure { error: violation.error, argument, arguments, owner },
+            )
+        },
+        Option::None => {
+            let words = expand(in library, function, in arguments.as_slice());
+            Preparation::Prepared(PreparedCall { words, owner })
+        },
+    }
+}

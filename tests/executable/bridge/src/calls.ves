@@ -1,0 +1,526 @@
+// The calls of one library's rows: value validation, call preparation, boundary reports and C
+// layout probes.
+
+use @vesper/bridge::{
+    BoundaryReport,
+    CLayoutMismatch,
+    CallFailure,
+    Function,
+    Guards,
+    InvalidForeignValue,
+    Library,
+    Outcome,
+    Preparation,
+    PreparedCall,
+    ProbeRefusal,
+    RawArgument,
+    ValidatedReturn,
+    ValidatedValue,
+    Validation,
+    ValidationError,
+    WireLayout,
+    c_layout_probe,
+    capture_return,
+    check_arguments,
+    check_boundary,
+    check_c_layout,
+    field_path,
+    field_paths,
+    find_function,
+    guards_new,
+    holds,
+    observe_guard,
+    prepare_call,
+    reason_text,
+    scalar_text,
+    unchecked_count,
+    validate_non_error,
+    validate_return,
+    violation_count,
+    wire_layout,
+};
+use self::dump::{assumption_word, put_abi_type, put_position, put_span};
+use self::text::{
+    Range,
+    from_hex,
+    is,
+    number,
+    piece,
+    put,
+    put_flag,
+    put_number,
+    put_signed,
+    split,
+    unescape,
+};
+
+const ASCII_COLON: u8 = 58;
+const ASCII_SEMICOLON: u8 = 59;
+const ASCII_COMMA: u8 = 44;
+const ASCII_STAR: u8 = 42;
+const ASCII_LOWER_B: u8 = 98;
+const ASCII_LOWER_S: u8 = 115;
+// The owner passed through preparation and validation, which must hand it back.
+const OWNER: u64 = 7;
+const OWNER_LOST: Str = " owner-lost";
+
+pub fn put_error(inout buffer: ChunkSeq[u8], in library: Library, error: ValidationError) {
+    match error {
+        ValidationError::Width { bits } => {
+            put(inout buffer, in "Width ");
+            put_number(inout buffer, widen_u64(bits));
+        },
+        ValidationError::InvalidBool => put(inout buffer, in "InvalidBool"),
+        ValidationError::InvalidEnum(name) => {
+            put(inout buffer, in "InvalidEnum ");
+            put_span(inout buffer, in library, name);
+        },
+        ValidationError::NullAddress => put(inout buffer, in "NullAddress"),
+        ValidationError::MisalignedAddress { alignment } => {
+            put(inout buffer, in "MisalignedAddress ");
+            put_number(inout buffer, alignment);
+        },
+        ValidationError::NonzeroVoid => put(inout buffer, in "NonzeroVoid"),
+        ValidationError::ForeignErrorCode { code } => {
+            put(inout buffer, in "ForeignErrorCode ");
+            put_number(inout buffer, code);
+        },
+        ValidationError::ErrorCodeBudget => put(inout buffer, in "ErrorCodeBudget"),
+        ValidationError::ArgumentCount => put(inout buffer, in "ArgumentCount"),
+        ValidationError::ArgumentKind => put(inout buffer, in "ArgumentKind"),
+        ValidationError::SliceRangeOverflow => put(inout buffer, in "SliceRangeOverflow"),
+        ValidationError::SliceTooLarge => put(inout buffer, in "SliceTooLarge"),
+        ValidationError::OverlappingSlices { other } => {
+            put(inout buffer, in "OverlappingSlices ");
+            put_number(inout buffer, other);
+        },
+        ValidationError::NullPointer => put(inout buffer, in "NullPointer"),
+        ValidationError::MisalignedPointer { alignment } => {
+            put(inout buffer, in "MisalignedPointer ");
+            put_number(inout buffer, alignment);
+        },
+        ValidationError::PointerRangeOverflow => put(inout buffer, in "PointerRangeOverflow"),
+        ValidationError::NullSliceWithLength => put(inout buffer, in "NullSliceWithLength"),
+        ValidationError::ReturnAliasesBorrow { argument } => {
+            put(inout buffer, in "ReturnAliasesBorrow ");
+            put_number(inout buffer, argument);
+        },
+        ValidationError::OutsideRefinement => put(inout buffer, in "OutsideRefinement"),
+        ValidationError::GuardOverwritten { first_changed } => {
+            put(inout buffer, in "GuardOverwritten ");
+            put_number(inout buffer, first_changed);
+        },
+    }
+}
+
+fn put_value(inout buffer: ChunkSeq[u8], in library: Library, value: ValidatedValue) {
+    match value {
+        ValidatedValue::ValidUnit => put(inout buffer, in "Unit"),
+        ValidatedValue::Unsigned { value: v } => {
+            put(inout buffer, in "U ");
+            put_number(inout buffer, v);
+        },
+        ValidatedValue::Signed { value: v } => {
+            put(inout buffer, in "S ");
+            put_signed(inout buffer, v);
+        },
+        ValidatedValue::ValidFloat { bits } => {
+            put(inout buffer, in "F ");
+            put_number(inout buffer, bits);
+        },
+        ValidatedValue::ValidBool { value: v } => {
+            put(inout buffer, in "B ");
+            put_flag(inout buffer, v);
+        },
+        ValidatedValue::ValidEnum { name, discriminant } => {
+            put(inout buffer, in "E ");
+            put_span(inout buffer, in library, name);
+            put(inout buffer, in " ");
+            put_number(inout buffer, discriminant);
+        },
+        ValidatedValue::ValidAddress(a) => {
+            put(inout buffer, in "A ");
+            put_number(inout buffer, a.address);
+            put(inout buffer, in " ");
+            put(inout buffer, in scalar_text(a.pointee));
+            put(inout buffer, in " ");
+            put_flag(inout buffer, a.nullable);
+        },
+        ValidatedValue::ValidHandle { name, word } => {
+            put(inout buffer, in "H ");
+            put_span(inout buffer, in library, name);
+            put(inout buffer, in " ");
+            put_number(inout buffer, word);
+        },
+    }
+}
+
+fn valid_text(inout buffer: ChunkSeq[u8], in library: Library, sink valid: ValidatedReturn[u64]) {
+    let ValidatedReturn { value, owner } = valid;
+    put_value(inout buffer, in library, value);
+    if owner != OWNER {
+        put(inout buffer, in OWNER_LOST);
+    }
+}
+
+fn invalid_text(
+    inout buffer: ChunkSeq[u8],
+    in library: Library,
+    bits: u64,
+    sink invalid: InvalidForeignValue[u64],
+) {
+    let InvalidForeignValue { error, value } = invalid;
+    put(inout buffer, in "err ");
+    put_error(inout buffer, in library, error);
+    if value.owner != OWNER || value.bits != bits {
+        put(inout buffer, in OWNER_LOST);
+    }
+}
+
+fn function_of(in bytes: Slice[u8], name: Range, in library: Library) -> Option[Function] {
+    find_function(in library, in bytes[name.start..name.end])
+}
+
+// The error sentinels of a `V` row: a list, or `*n` for a list of `n` zeros.
+fn codes_of(in bytes: Slice[u8], range: Range) -> ChunkSeq[u64] {
+    let mut codes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if bytes.try_get(range.start).unwrap_or(0) == ASCII_STAR {
+        let count = number(in bytes, Range { start: range.start +% 1, end: range.end });
+        for _ in 0..count {
+            codes.push(0);
+        }
+    } else if range.start < range.end {
+        let pieces = split(in bytes, range, ASCII_COMMA);
+        for i in 0..pieces.len() {
+            codes.push(number(in bytes, piece(in pieces, i)));
+        }
+    }
+    codes
+}
+
+// `V symbol bits codes expected`, where codes `-` asks for plain validation.
+pub fn value_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let function = match function_of(in bytes, piece(in fields, 1), in library) {
+        Option::Some(f) => f,
+        Option::None => return buffer,
+    };
+    let bits = number(in bytes, piece(in fields, 2));
+    let list = piece(in fields, 3);
+    let value = capture_return(function, bits, sink OWNER);
+    let validation = if is(in bytes[list.start..list.end], in "-") {
+        validate_return(in library, sink value)
+    } else {
+        let codes = codes_of(in bytes, list);
+        validate_non_error(in library, sink value, in codes.as_slice())
+    };
+    match validation {
+        Validation::Valid(valid) => valid_text(inout buffer, in library, sink valid),
+        Validation::Invalid(invalid) => invalid_text(inout buffer, in library, bits, sink invalid),
+    }
+    buffer
+}
+
+fn arguments_of(in bytes: Slice[u8], range: Range) -> ChunkSeq[RawArgument] {
+    let mut arguments: ChunkSeq[RawArgument] = ChunkSeq::new[RawArgument]();
+    if is(in bytes[range.start..range.end], in "-") {
+        return arguments;
+    }
+    let listed = split(in bytes, range, ASCII_SEMICOLON);
+    for i in 0..listed.len() {
+        let parts = split(in bytes, piece(in listed, i), ASCII_COLON);
+        let kind = bytes.try_get(piece(in parts, 0).start).unwrap_or(0);
+        let first = number(in bytes, piece(in parts, 1));
+        if kind == ASCII_LOWER_B {
+            arguments.push(RawArgument::RawBits { bits: first });
+        } else if kind == ASCII_LOWER_S {
+            let length = number(in bytes, piece(in parts, 2));
+            arguments.push(RawArgument::RawSlice { address: first, length });
+        } else {
+            arguments.push(RawArgument::RawPointer { address: first });
+        }
+    }
+    arguments
+}
+
+fn guards_of(in bytes: Slice[u8], range: Range) -> Guards {
+    let mut guards = guards_new();
+    if is(in bytes[range.start..range.end], in "-") {
+        return guards;
+    }
+    let listed = split(in bytes, range, ASCII_SEMICOLON);
+    for i in 0..listed.len() {
+        let parts = split(in bytes, piece(in listed, i), ASCII_COLON);
+        let before_range = piece(in parts, 1);
+        let after_range = piece(in parts, 2);
+        let before = from_hex(in bytes[before_range.start..before_range.end]);
+        let after = from_hex(in bytes[after_range.start..after_range.end]);
+        observe_guard(
+            inout guards,
+            number(in bytes, piece(in parts, 0)),
+            in before.as_slice(),
+            in after.as_slice(),
+        );
+    }
+    guards
+}
+
+fn report_text(in library: Library, in report: BoundaryReport) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..report.checks.len() {
+        let check = match report.checks.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        put_position(inout buffer, check.position);
+        put(inout buffer, in "|");
+        put_span(inout buffer, in library, check.parameter);
+        put(inout buffer, in "|");
+        put(inout buffer, in assumption_word(check.assumption));
+        put(inout buffer, in "|");
+        match check.outcome {
+            Outcome::Held => put(inout buffer, in "H"),
+            Outcome::Violated(error) => {
+                put(inout buffer, in "V:");
+                put_error(inout buffer, in library, error);
+            },
+            Outcome::NotApplicable(reason) => {
+                put(inout buffer, in "N:");
+                put(inout buffer, in reason_text(reason));
+            },
+            Outcome::Unchecked(reason) => {
+                put(inout buffer, in "U:");
+                put(inout buffer, in reason_text(reason));
+            },
+        }
+        put(inout buffer, in ";");
+    }
+    put(inout buffer, in " holds=");
+    put_flag(inout buffer, holds(in report));
+    put(inout buffer, in " v=");
+    put_number(inout buffer, violation_count(in report));
+    put(inout buffer, in " u=");
+    put_number(inout buffer, unchecked_count(in report));
+    buffer
+}
+
+// `A symbol arguments expected`.
+pub fn arguments_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    match function_of(in bytes, piece(in fields, 1), in library) {
+        Option::Some(function) => {
+            let arguments = arguments_of(in bytes, piece(in fields, 2));
+            let report = check_arguments(in library, function, in arguments.as_slice());
+            report_text(in library, in report)
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// `B symbol arguments return guards expected`.
+pub fn boundary_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    match function_of(in bytes, piece(in fields, 1), in library) {
+        Option::Some(function) => {
+            let arguments = arguments_of(in bytes, piece(in fields, 2));
+            let returned = number(in bytes, piece(in fields, 3));
+            let guards = guards_of(in bytes, piece(in fields, 4));
+            let report = check_boundary(
+                in library,
+                function,
+                in arguments.as_slice(),
+                returned,
+                in guards,
+            );
+            report_text(in library, in report)
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn prepared_text(inout buffer: ChunkSeq[u8], sink prepared: PreparedCall[u64]) {
+    let PreparedCall { words, owner } = prepared;
+    put(inout buffer, in "ok");
+    for i in 0..words.len() {
+        match words.try_get(i) {
+            Option::Some(word) => {
+                put(inout buffer, in " ");
+                put_abi_type(inout buffer, word.ty);
+                put(inout buffer, in ":");
+                put_number(inout buffer, word.bits);
+            },
+            Option::None => (),
+        }
+    }
+    if owner != OWNER {
+        put(inout buffer, in OWNER_LOST);
+    }
+}
+
+fn refused_text(
+    inout buffer: ChunkSeq[u8],
+    in library: Library,
+    count: u64,
+    sink failure: CallFailure[u64],
+) {
+    let CallFailure { error, argument, arguments, owner } = failure;
+    put(inout buffer, in "err ");
+    put_error(inout buffer, in library, error);
+    put(inout buffer, in " arg=");
+    match argument {
+        Option::Some(n) => put_number(inout buffer, n),
+        Option::None => put(inout buffer, in "-"),
+    }
+    if owner != OWNER || arguments.len() != count {
+        put(inout buffer, in OWNER_LOST);
+    }
+}
+
+// `P symbol arguments expected`.
+pub fn prepare_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let function = match function_of(in bytes, piece(in fields, 1), in library) {
+        Option::Some(f) => f,
+        Option::None => return buffer,
+    };
+    let arguments = arguments_of(in bytes, piece(in fields, 2));
+    let count = arguments.len();
+    match prepare_call(in library, function, sink arguments, sink OWNER) {
+        Preparation::Prepared(prepared) => prepared_text(inout buffer, sink prepared),
+        Preparation::Refused(failure) =>
+            refused_text(inout buffer, in library, count, sink failure),
+    }
+    buffer
+}
+
+fn put_probe(
+    inout buffer: ChunkSeq[u8],
+    in layout: WireLayout,
+    in c_type: Slice[u8],
+    in include: Slice[u8],
+) {
+    match c_layout_probe(in layout, in c_type, in include) {
+        Result::Ok(source) => {
+            put(inout buffer, in "ok ");
+            buffer.extend(in source.as_slice());
+        },
+        Result::Err(refusal) => match refusal {
+            ProbeRefusal::TypeName => put(
+                inout buffer,
+                in "err Syntax C type must be an identifier or `struct identifier`",
+            ),
+            ProbeRefusal::Include =>
+                put(inout buffer, in "err Link include must be a normalized relative path"),
+            ProbeRefusal::FieldName { field } => {
+                let fields = field_paths(in layout);
+                let path = field_path(in fields, field);
+                put(inout buffer, in "err Syntax field `");
+                buffer.extend(in path.as_slice());
+                put(inout buffer, in "` is not a C identifier");
+            },
+        },
+    }
+}
+
+// `R struct c_type include expected`.
+pub fn probe_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let name = piece(in fields, 1);
+    let c_type_range = piece(in fields, 2);
+    let include_range = piece(in fields, 3);
+    let c_type = unescape(in bytes[c_type_range.start..c_type_range.end]);
+    let include = unescape(in bytes[include_range.start..include_range.end]);
+    match wire_layout(in library, in bytes[name.start..name.end]) {
+        Result::Ok(layout) =>
+            put_probe(inout buffer, in layout, in c_type.as_slice(), in include.as_slice()),
+        Result::Err(_) => (),
+    }
+    buffer
+}
+
+fn put_field(inout buffer: ChunkSeq[u8], in layout: WireLayout, field: u64) {
+    let fields = field_paths(in layout);
+    let path = field_path(in fields, field);
+    buffer.extend(in path.as_slice());
+}
+
+fn put_pair(inout buffer: ChunkSeq[u8], wire: u64, c: u64) {
+    put(inout buffer, in " ");
+    put_number(inout buffer, wire);
+    put(inout buffer, in " ");
+    put_number(inout buffer, c);
+}
+
+fn put_mismatches(inout buffer: ChunkSeq[u8], in layout: WireLayout, in output: Slice[u8]) {
+    let problems = check_c_layout(in layout, in output);
+    for i in 0..problems.len() {
+        let problem = match problems.try_get(i) {
+            Option::Some(p) => p,
+            Option::None => continue,
+        };
+        match problem {
+            CLayoutMismatch::Malformed { line } => {
+                put(inout buffer, in "Malformed ");
+                put_number(inout buffer, line);
+            },
+            CLayoutMismatch::Size { wire, c } => {
+                put(inout buffer, in "Size");
+                put_pair(inout buffer, wire, c);
+            },
+            CLayoutMismatch::Alignment { wire, c } => {
+                put(inout buffer, in "Alignment");
+                put_pair(inout buffer, wire, c);
+            },
+            CLayoutMismatch::FieldOffset { field, wire, c } => {
+                put(inout buffer, in "FieldOffset ");
+                put_field(inout buffer, in layout, field);
+                put_pair(inout buffer, wire, c);
+            },
+            CLayoutMismatch::FieldSize { field, wire, c } => {
+                put(inout buffer, in "FieldSize ");
+                put_field(inout buffer, in layout, field);
+                put_pair(inout buffer, wire, c);
+            },
+            CLayoutMismatch::MissingField { field } => {
+                put(inout buffer, in "MissingField ");
+                put_field(inout buffer, in layout, field);
+            },
+        }
+        put(inout buffer, in ";");
+    }
+}
+
+// `M struct output expected`.
+pub fn mismatch_row(
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    in library: Library,
+) -> ChunkSeq[u8] {
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let name = piece(in fields, 1);
+    let output_range = piece(in fields, 2);
+    let output = unescape(in bytes[output_range.start..output_range.end]);
+    match wire_layout(in library, in bytes[name.start..name.end]) {
+        Result::Ok(layout) => put_mismatches(inout buffer, in layout, in output.as_slice()),
+        Result::Err(_) => (),
+    }
+    buffer
+}

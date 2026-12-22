@@ -1,0 +1,719 @@
+// The codecs under the store: entry names, tree encodings, case folding, and
+// a seeded corpus whose every result is pinned by one digest.
+use self::support::{
+    BLOB,
+    Checks,
+    DIGEST_BYTES,
+    ENTRY_DIRECTORY,
+    ENTRY_EXECUTABLE,
+    ENTRY_FILE,
+    ID_BYTES,
+    SOURCE,
+    Scratch,
+    byte,
+    bytes_of,
+    check,
+    copy_of,
+    discard,
+    encode,
+    entry,
+    filled,
+    identity,
+    new_tree,
+    ok,
+    push_text,
+    same,
+    scratch,
+    blob,
+    RawTree,
+    entry_bytes,
+};
+use @vesper/cas-store::store_put_tree;
+use @vesper/cas-store::fold::fold_into;
+use @vesper/cas-store::report::error_text_of;
+use @vesper/cas-store::store::tree_collision;
+use @vesper/cas-store::tree::tree_scan;
+use @vesper/loom-cas-codec::{DrvErr, IdErr};
+use @vesper/loom-cas-codec::drv::{drv_encode_into, drv_scan};
+use @vesper/loom-cas-codec::id::{hex_into, parse_id};
+use @vesper/loom-cas-codec::name::name_code;
+
+// `NameError`'s codes: one more than the variant's place.
+const NAME_OK: u64 = 0;
+const NAME_EMPTY: u64 = 1;
+const NAME_TOO_LONG: u64 = 2;
+const NAME_DOTS: u64 = 3;
+const NAME_SEPARATOR: u64 = 4;
+const NAME_FORBIDDEN: u64 = 5;
+const NAME_CONTROL: u64 = 6;
+const NAME_RESERVED: u64 = 7;
+const NAME_TRAILING: u64 = 8;
+const LONG_NAME: u64 = 256;
+const LETTER_X: u8 = 120;
+
+fn code_of(in name: Str) -> u64 {
+    name_code(in name.as_bytes())
+}
+
+fn names(inout c: Checks) {
+    check(inout c, code_of(in "") == NAME_EMPTY, 1400);
+    check(inout c, code_of(in ".") == NAME_DOTS && code_of(in "..") == NAME_DOTS, 1401);
+    check(
+        inout c,
+        code_of(in "../etc") == NAME_SEPARATOR && code_of(in "a/b") == NAME_SEPARATOR,
+        1402,
+    );
+    check(inout c, code_of(in "a\\b") == NAME_SEPARATOR, 1403);
+    check(
+        inout c,
+        code_of(in "C:") == NAME_FORBIDDEN && code_of(in "file:stream") == NAME_FORBIDDEN,
+        1404,
+    );
+    let mut nul = bytes_of(in "a");
+    nul.push(0);
+    push_text(inout nul, in "b");
+    check(inout c, name_code(in nul.as_slice()) == NAME_CONTROL, 1405);
+    check(inout c, code_of(in "tab\there") == NAME_CONTROL, 1406);
+    check(
+        inout c,
+        code_of(in "trailing.") == NAME_TRAILING && code_of(in "trailing ") == NAME_TRAILING,
+        1407,
+    );
+    check(
+        inout c,
+        code_of(in "CON") == NAME_RESERVED && code_of(in "nul.txt") == NAME_RESERVED,
+        1408,
+    );
+    check(
+        inout c,
+        code_of(in "com1") == NAME_RESERVED && code_of(in "Lpt9.log") == NAME_RESERVED,
+        1409,
+    );
+    let long = filled(LONG_NAME, LETTER_X);
+    check(inout c, name_code(in long.as_slice()) == NAME_TOO_LONG, 1410);
+    check(inout c, code_of(in "main.vsp") == NAME_OK && code_of(in ".hidden") == NAME_OK, 1411);
+    check(inout c, code_of(in "Loom.toml") == NAME_OK && code_of(in "comma,ok") == NAME_OK, 1412);
+    check(inout c, code_of(in "console") == NAME_OK && code_of(in "com10") == NAME_OK, 1413);
+    check(inout c, code_of(in "λ.vsp") == NAME_OK, 1414);
+}
+
+// ---------------------------------------------------------------------------
+// Trees.
+
+fn refused_as(in s: Scratch, in enc: Slice[u8], in message: Str) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let reply = store_put_tree(in s.root.as_slice(), true, SOURCE, in enc);
+    if ok(in reply) {
+        return false;
+    }
+    let text = error_text_of(in reply.as_slice());
+    same(in text.as_slice(), in message.as_bytes())
+}
+
+fn two_files(in first: Str, in second: Str) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut t = new_tree();
+    entry(inout t, in first, ENTRY_FILE, blob(SOURCE, in "a"), 1);
+    entry(inout t, in second, ENTRY_EXECUTABLE, blob(SOURCE, in "b"), 1);
+    encode(in t)
+}
+
+const HEADER_BYTES: u64 = 16;
+// A one-letter entry: the name length, the name, the kind, the digest and size.
+const ENTRY_BYTES: u64 = 44;
+const KIND_AT: u64 = 19;
+const SCHEMA_AT: u64 = 4;
+const NAME_AT: u64 = 18;
+const DOT: u8 = 46;
+
+fn trees(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let both = two_files(in "a", in "b");
+    let scan = tree_scan(in both.as_slice());
+    let collision = tree_collision(in both.as_slice());
+    let words = scan.len();
+    check(inout c, scan.try_get(words -% 3) == Option::Some(0) && collision.len() == 0, 1420);
+    // The same entries in the other order.
+    let mut swapped = copy_of(in both[0..HEADER_BYTES]);
+    swapped.extend(in both[(HEADER_BYTES +% ENTRY_BYTES)..both.len()]);
+    swapped.extend(in both[(HEADER_BYTES +% 0)..(HEADER_BYTES +% ENTRY_BYTES)]);
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in swapped.as_slice(),
+            in "invalid tree: entries are not in strictly ascending byte order (\"b\" then \"a\")",
+        ),
+        1421,
+    );
+    let mut trailing = copy_of(in both.as_slice());
+    trailing.push(0);
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in trailing.as_slice(),
+            in "invalid tree: trailing bytes after tree encoding",
+        ),
+        1422,
+    );
+    let cut = copy_of(in both[0..(both.len() -% 1)]);
+    check(
+        inout c,
+        refused_as(in s, in cut.as_slice(), in "invalid tree: truncated tree encoding"),
+        1423,
+    );
+    let mut kind = copy_of(in both.as_slice());
+    let _ = kind.try_set(KIND_AT, 9);
+    check(
+        inout c,
+        refused_as(in s, in kind.as_slice(), in "invalid tree: unknown tree entry kind tag 9"),
+        1424,
+    );
+    let mut schema = copy_of(in both.as_slice());
+    let _ = schema.try_set(SCHEMA_AT, 2);
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in schema.as_slice(),
+            in "invalid tree: unsupported tree schema version 2",
+        ),
+        1425,
+    );
+    let mut dots = new_tree();
+    entry(inout dots, in "aa", ENTRY_FILE, blob(SOURCE, in ""), 0);
+    let mut traversal = encode(in dots);
+    let _ = traversal.try_set(NAME_AT, DOT);
+    let _ = traversal.try_set(NAME_AT +% 1, DOT);
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in traversal.as_slice(),
+            in "invalid tree: invalid entry name \"..\": `.` and `..` are not entry names",
+        ),
+        1426,
+    );
+    let mut sized = new_tree();
+    entry(inout sized, in "d", ENTRY_DIRECTORY, blob(SOURCE, in "x"), 1);
+    let directory = encode(in sized);
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in directory.as_slice(),
+            in "invalid tree: directory entry \"d\" carries a nonzero size",
+        ),
+        1427,
+    );
+    let cased = two_files(in "README", in "Readme");
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in cased.as_slice(),
+            in "invalid tree: entries \"README\" and \"Readme\" collide on case-insensitive file systems",
+        ),
+        1428,
+    );
+    let twice = two_files(in "Readme", in "Readme");
+    check(
+        inout c,
+        refused_as(
+            in s,
+            in twice.as_slice(),
+            in "invalid tree: entries are not in strictly ascending byte order (\"Readme\" then \"Readme\")",
+        ),
+        1429,
+    );
+    discard(in s);
+}
+
+// ---------------------------------------------------------------------------
+// Case folding, as `str::to_lowercase` folds.
+
+fn folds(in name: Str, in folded: Str) -> bool {
+    let mut found: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fold_into(in name.as_bytes(), inout found);
+    same(in found.as_slice(), in folded.as_bytes())
+}
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const SCALARS: u64 = 1114112;
+const SURROGATE_FIRST: u64 = 55296;
+const SURROGATE_LAST: u64 = 57343;
+const SIGMA: u64 = 931;
+const LETTER_UPPER_A: u64 = 65;
+// The digest of every scalar value folded alone, before a sigma, between `A`
+// and a sigma, and after `A` and a sigma.
+const FOLD_DIGEST: u64 = 17080503600701525157;
+
+fn mix(digest: u64, in bytes: Slice[u8]) -> u64 {
+    let mut h = digest;
+    for k in 0..bytes.len() {
+        h = (h ^ widen_u64(byte(in bytes, k))) *% FNV_PRIME;
+    }
+    h
+}
+
+fn push_scalar(inout bytes: ChunkSeq[u8], c: u64) {
+    if c < 128 {
+        bytes.push(wrapping_u8(c));
+    } else if c < 2048 {
+        bytes.push(wrapping_u8(192 | (c >> 6)));
+        bytes.push(wrapping_u8(128 | (c & 63)));
+    } else if c < 65536 {
+        bytes.push(wrapping_u8(224 | (c >> 12)));
+        bytes.push(wrapping_u8(128 | ((c >> 6) & 63)));
+        bytes.push(wrapping_u8(128 | (c & 63)));
+    } else {
+        bytes.push(wrapping_u8(240 | (c >> 18)));
+        bytes.push(wrapping_u8(128 | ((c >> 12) & 63)));
+        bytes.push(wrapping_u8(128 | ((c >> 6) & 63)));
+        bytes.push(wrapping_u8(128 | (c & 63)));
+    }
+}
+
+fn fold_digest(digest: u64, in text: Slice[u8], inout folded: ChunkSeq[u8]) -> u64 {
+    folded.truncate(0);
+    fold_into(in text, inout folded);
+    folded.push(0);
+    mix(digest, in folded.as_slice())
+}
+
+fn every_scalar() -> u64 {
+    let mut digest = FNV_OFFSET;
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut folded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for value in 0..SCALARS {
+        let c = widen_u64(value);
+        if c >= SURROGATE_FIRST && c <= SURROGATE_LAST {
+            continue;
+        }
+        text.truncate(0);
+        push_scalar(inout text, c);
+        digest = fold_digest(digest, in text.as_slice(), inout folded);
+        push_scalar(inout text, SIGMA);
+        digest = fold_digest(digest, in text.as_slice(), inout folded);
+        text.truncate(0);
+        push_scalar(inout text, LETTER_UPPER_A);
+        push_scalar(inout text, c);
+        push_scalar(inout text, SIGMA);
+        digest = fold_digest(digest, in text.as_slice(), inout folded);
+        text.truncate(0);
+        push_scalar(inout text, LETTER_UPPER_A);
+        push_scalar(inout text, SIGMA);
+        push_scalar(inout text, c);
+        digest = fold_digest(digest, in text.as_slice(), inout folded);
+    }
+    digest
+}
+
+fn folding(inout c: Checks) {
+    check(inout c, folds(in "ABC.ves", in "abc.ves"), 1440);
+    check(inout c, folds(in "ΟΔΟΣ", in "οδος"), 1441);
+    check(inout c, folds(in "Σ", in "σ"), 1442);
+    check(inout c, folds(in "AΣB", in "aσb"), 1443);
+    check(inout c, folds(in "AΣ.ves", in "aσ.ves"), 1444);
+    check(inout c, folds(in "AΣ b", in "aς b"), 1445);
+    check(inout c, folds(in "A'Σ", in "a'ς"), 1446);
+    check(inout c, folds(in "AΣ'B", in "aσ'b"), 1447);
+    check(inout c, folds(in "İX", in "i̇x"), 1448);
+    check(inout c, folds(in "𐐀", in "𐐨"), 1449);
+    check(inout c, every_scalar() == FOLD_DIGEST, 1450);
+}
+
+// ---------------------------------------------------------------------------
+// A seeded corpus of names, ids, trees and derivation inputs, valid, invalid
+// and mutated. Every result goes into one digest, so a change in what a codec
+// accepts, refuses or writes shows.
+
+const SEED: u64 = 1592592401;
+const GOLDEN_STEP: u64 = 11400714819323198485;
+const MIX_FIRST: u64 = 13787848793156543929;
+const MIX_SECOND: u64 = 10723151780598845931;
+const CORPUS_DIGEST: u64 = 436131289226357538;
+
+struct Corpus {
+    state: u64,
+    digest: u64,
+}
+
+// SplitMix64.
+fn draw(inout r: Corpus) -> u64 {
+    r.state = r.state +% GOLDEN_STEP;
+    let mut z = r.state;
+    z = (z ^ (z >> 30)) *% MIX_FIRST;
+    z = (z ^ (z >> 27)) *% MIX_SECOND;
+    z ^ (z >> 31)
+}
+
+// A draw below `n`, from the high half of a product so that no divide by a
+// variable is needed.
+fn below(inout r: Corpus, n: u64) -> u64 {
+    ((draw(inout r) >> 32) *% n) >> 32
+}
+
+fn record_bytes(inout r: Corpus, in bytes: Slice[u8]) {
+    r.digest = mix(mix_word(r.digest, bytes.len()), in bytes);
+}
+
+fn mix_word(digest: u64, word: u64) -> u64 {
+    let mut h = digest;
+    let mut rest = word;
+    for _ in 0..8 {
+        h = (h ^ (rest & 255)) *% FNV_PRIME;
+        rest = rest >> 8;
+    }
+    h
+}
+
+fn record_word(inout r: Corpus, word: u64) {
+    r.digest = mix_word(r.digest, word);
+}
+
+const PIECES: u64 = 36;
+
+// Ordinary letters, separators, forbidden and control characters, dots and
+// spaces, device name parts, multi-byte characters and bytes that are not
+// UTF-8.
+fn piece(inout out_bytes: ChunkSeq[u8], k: u64) {
+    if k < 16 {
+        let plain = "abZ09. /\\:<?*\"|x".as_bytes();
+        out_bytes.push(byte(in plain, k));
+    } else if k == 16 {
+        out_bytes.push(0);
+    } else if k == 17 {
+        out_bytes.push(31);
+    } else if k == 18 {
+        out_bytes.push(127);
+    } else if k == 19 {
+        out_bytes.push(9);
+    } else if k == 20 {
+        push_text(inout out_bytes, in "CON");
+    } else if k == 21 {
+        push_text(inout out_bytes, in "Nul");
+    } else if k == 22 {
+        push_text(inout out_bytes, in "aux");
+    } else if k == 23 {
+        push_text(inout out_bytes, in "COM");
+    } else if k == 24 {
+        push_text(inout out_bytes, in "lpt");
+    } else if k == 25 {
+        push_text(inout out_bytes, in "1");
+    } else if k == 26 {
+        push_scalar(inout out_bytes, 133);
+    } else if k == 27 {
+        push_scalar(inout out_bytes, 201);
+    } else if k == 28 {
+        push_scalar(inout out_bytes, 955);
+    } else if k == 29 {
+        push_scalar(inout out_bytes, 128512);
+    } else if k == 30 {
+        out_bytes.push(255);
+    } else if k == 31 {
+        out_bytes.push(192);
+        out_bytes.push(175);
+    } else if k == 32 {
+        out_bytes.push(237);
+        out_bytes.push(160);
+        out_bytes.push(128);
+    } else if k == 33 {
+        out_bytes.push(244);
+        out_bytes.push(144);
+        out_bytes.push(128);
+        out_bytes.push(128);
+    } else if k == 34 {
+        push_text(inout out_bytes, in "README");
+    } else {
+        push_text(inout out_bytes, in "readme");
+    }
+}
+
+fn raw_name(inout r: Corpus) -> ChunkSeq[u8] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let n = below(inout r, 6);
+    for _ in 0..n {
+        let k = below(inout r, PIECES);
+        piece(inout name, k);
+    }
+    if below(inout r, 40) == 0 {
+        return filled(250 +% below(inout r, 10), LETTER_X);
+    }
+    name
+}
+
+// One of the encoding, a flipped byte, a prefix and an extension of it.
+const MUTATIONS: u64 = 4;
+
+fn mutated(inout r: Corpus, in bytes: Slice[u8], which: u64) -> ChunkSeq[u8] {
+    let mut changed = copy_of(in bytes);
+    if which == 1 && bytes.len() > 0 {
+        let at = below(inout r, bytes.len());
+        let _ = changed.try_set(at, wrapping_u8(draw(inout r)));
+    } else if which == 2 && bytes.len() > 0 {
+        let at = below(inout r, bytes.len());
+        changed.truncate(at);
+    } else if which == 3 {
+        changed.push(wrapping_u8(draw(inout r)));
+    }
+    changed
+}
+
+const ID_REFUSED: u64 = 1;
+
+fn record_id(inout r: Corpus, in text: Slice[u8]) {
+    let mut found: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let refused: u64 = handle Fail[IdErr] in {
+        found = parse_id(in text);
+        0
+    } with {
+        return v => v,
+        raise(_e, _k) => ID_REFUSED,
+    };
+    record_word(inout r, refused);
+    record_bytes(inout r, in found.as_slice());
+}
+
+fn id_text(in id: Slice[u8], in kind: Str) -> ChunkSeq[u8] {
+    let domain = byte(in id, 0);
+    let mut text = bytes_of(in "b3v1:");
+    push_text(
+        inout text,
+        in if domain == 1 {
+            "source"
+        } else if domain == 2 {
+            "interface"
+        } else {
+            "artifact"
+        },
+    );
+    push_text(inout text, in kind);
+    hex_into(in id[2..ID_BYTES], inout text);
+    text
+}
+
+fn name_corpus(inout r: Corpus) eff [Ffi[Blake3]] {
+    for _ in 0..3000 {
+        let name = raw_name(inout r);
+        record_word(inout r, name_code(in name.as_slice()));
+    }
+    for _ in 0..500 {
+        let domain = wrapping_u8(1 +% below(inout r, 3));
+        let bytes = raw_name(inout r);
+        let id = identity(domain, BLOB, in bytes.as_slice());
+        let shown = id_text(in id.as_slice(), in ":blob:");
+        record_id(inout r, in shown.as_slice());
+        let tree = id_text(in id.as_slice(), in ":tree:");
+        record_id(inout r, in tree.as_slice());
+        for which in 0..MUTATIONS {
+            let changed = mutated(inout r, in shown.as_slice(), widen_u64(which));
+            record_id(inout r, in changed.as_slice());
+        }
+    }
+}
+
+fn record_tree(inout r: Corpus, in enc: Slice[u8]) {
+    let scan = tree_scan(in enc);
+    for k in 0..scan.len() {
+        record_word(inout r, scan.try_get(k).unwrap_or(0));
+    }
+    let collision = tree_collision(in enc);
+    record_word(inout r, collision.len());
+}
+
+fn random_entry(inout r: Corpus, inout t: RawTree, in name: Slice[u8]) {
+    let kind = wrapping_u8(1 +% below(inout r, 4));
+    let id = filled(ID_BYTES, 7);
+    let size = below(inout r, 3);
+    entry_bytes(inout t, in name, kind, in id.as_slice(), size);
+}
+
+fn tree_corpus(inout r: Corpus) {
+    for _ in 0..600 {
+        let mut many = new_tree();
+        let count = below(inout r, 4);
+        for _ in 0..count {
+            let name = raw_name(inout r);
+            random_entry(inout r, inout many, in name.as_slice());
+        }
+        let bytes = encode(in many);
+        for which in 0..MUTATIONS {
+            let changed = mutated(inout r, in bytes.as_slice(), widen_u64(which));
+            record_tree(inout r, in changed.as_slice());
+        }
+        // Two names that are often equal but for case, in either order.
+        let first = raw_name(inout r);
+        let mut second = copy_of(in first.as_slice());
+        if below(inout r, 2) == 0 {
+            for k in 0..second.len() {
+                let b = byte(in second.as_slice(), k);
+                if b >= 97 && b <= 122 {
+                    let _ = second.try_set(k, b -% 32);
+                }
+            }
+        } else {
+            second = raw_name(inout r);
+        }
+        let mut pair = new_tree();
+        if below(inout r, 2) == 0 {
+            random_entry(inout r, inout pair, in first.as_slice());
+            random_entry(inout r, inout pair, in second.as_slice());
+        } else {
+            random_entry(inout r, inout pair, in second.as_slice());
+            random_entry(inout r, inout pair, in first.as_slice());
+        }
+        let both = encode(in pair);
+        record_tree(inout r, in both.as_slice());
+    }
+}
+
+// A derivation label: empty, too long, holding a control character, a raw name
+// or short text.
+fn label(inout r: Corpus, inout strs: ChunkSeq[u8], inout ends: ChunkSeq[u64]) {
+    let pick = below(inout r, 30);
+    if pick == 1 {
+        let long = filled(4096 +% below(inout r, 2), 121);
+        strs.extend(in long.as_slice());
+    } else if pick == 2 {
+        push_text(inout strs, in "éééé");
+        push_scalar(inout strs, 133);
+    } else if pick >= 3 && pick < 10 {
+        let name = raw_name(inout r);
+        strs.extend(in name.as_slice());
+    } else if pick >= 10 {
+        let n = 1 +% below(inout r, 8);
+        let letters = "abz-.0".as_bytes();
+        for _ in 0..n {
+            let k = below(inout r, 6);
+            strs.push(byte(in letters, k));
+        }
+    }
+    ends.push(strs.len());
+}
+
+const DRV_REFUSALS: u64 = 13;
+
+fn refusal(e: DrvErr) -> u64 {
+    match e {
+        DrvErr::DrvBadMagic => 1,
+        DrvErr::UnsupportedSchema => 2,
+        DrvErr::DrvTruncated => 3,
+        DrvErr::DrvTrailingBytes => 4,
+        DrvErr::SourceOutputDomain => 5,
+        DrvErr::UnknownDomain => 6,
+        DrvErr::InvalidLabel => 7,
+        DrvErr::NoInputs => 8,
+        DrvErr::TooManyEntries => 9,
+        DrvErr::NotSorted => 10,
+        DrvErr::InvalidObjectId => 11,
+        DrvErr::StringTooLong => 12,
+        DrvErr::StringNotUtf8 => DRV_REFUSALS,
+    }
+}
+
+fn record_scan(inout r: Corpus, in enc: Slice[u8]) {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut info: u64 = 0;
+    let mut info2: u64 = 0;
+    let refused: u64 = handle Fail[DrvErr] in {
+        words = drv_scan(in enc, inout info, inout info2);
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => refusal(e),
+    };
+    record_word(inout r, refused);
+    record_word(inout r, info);
+    for k in 0..words.len() {
+        record_word(inout r, words.try_get(k).unwrap_or(0));
+    }
+}
+
+fn derivation_corpus(inout r: Corpus) {
+    for _ in 0..600 {
+        let domain = wrapping_u8(1 +% below(inout r, 3));
+        let mut strs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        label(inout r, inout strs, inout ends);
+        label(inout r, inout strs, inout ends);
+        let has_target = below(inout r, 2) == 0;
+        if has_target {
+            label(inout r, inout strs, inout ends);
+        }
+        let options = below(inout r, 4);
+        for _ in 0..options {
+            label(inout r, inout strs, inout ends);
+            label(inout r, inout strs, inout ends);
+        }
+        let mut count = below(inout r, 4);
+        if below(inout r, 8) != 0 {
+            count = count +% 1;
+        }
+        let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for _ in 0..count {
+            label(inout r, inout strs, inout ends);
+            ids.push(wrapping_u8(1 +% below(inout r, 3)));
+            ids.push(BLOB);
+            let digest = filled(DIGEST_BYTES, wrapping_u8(draw(inout r)));
+            ids.extend(in digest.as_slice());
+        }
+        let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut info: u64 = 0;
+        let refused: u64 = handle Fail[DrvErr] in {
+            bytes = drv_encode_into(
+                domain,
+                has_target,
+                options,
+                count,
+                in strs.as_slice(),
+                in ends.as_slice(),
+                in ids.as_slice(),
+                inout info,
+            );
+            0
+        } with {
+            return v => v,
+            raise(e, _k) => refusal(e),
+        };
+        record_word(inout r, refused);
+        record_bytes(inout r, in bytes.as_slice());
+        if refused != 0 {
+            continue;
+        }
+        let mut source = copy_of(in bytes.as_slice());
+        let _ = source.try_set(8, 1);
+        record_scan(inout r, in source.as_slice());
+        for which in 0..MUTATIONS {
+            let changed = mutated(inout r, in bytes.as_slice(), widen_u64(which));
+            record_scan(inout r, in changed.as_slice());
+        }
+        // The schema, the domain tag and the last input id's tags.
+        let mut schema = copy_of(in bytes.as_slice());
+        let _ = schema.try_set(4, wrapping_u8(below(inout r, 3)));
+        record_scan(inout r, in schema.as_slice());
+        let mut output = copy_of(in bytes.as_slice());
+        let _ = output.try_set(8, wrapping_u8(below(inout r, 5)));
+        record_scan(inout r, in output.as_slice());
+        let mut tags = copy_of(in bytes.as_slice());
+        let at = (tags.len() -% ID_BYTES) +% below(inout r, 2);
+        let _ = tags.try_set(at, wrapping_u8(below(inout r, 5)));
+        record_scan(inout r, in tags.as_slice());
+    }
+}
+
+pub fn corpus_digest() -> u64 eff [Ffi[Blake3]] {
+    let mut r = Corpus { state: SEED, digest: FNV_OFFSET };
+    name_corpus(inout r);
+    tree_corpus(inout r);
+    derivation_corpus(inout r);
+    r.digest
+}
+
+pub fn codec_checks(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    names(inout c);
+    trees(inout c);
+    folding(inout c);
+    check(inout c, corpus_digest() == CORPUS_DIGEST, 1460);
+}

@@ -1,0 +1,421 @@
+// Checked views over a byte buffer. A view is the place of a compiled layout's record in a
+// buffer, so projecting and reading allocate nothing and copy no header: every accessor takes
+// the layout and the buffer the view was made from. The bytes after `view.size` are the payload.
+
+use self::arith::remainder;
+use self::layout::{FieldKind, Node, WireLayout, child_named};
+use self::text::same_bytes;
+use self::types::{BITS_PER_BYTE, CARRIER_BITS, Integer, is_little};
+
+const ASCII_DOT: u8 = 46;
+const NO_BYTES: u64 = 0;
+
+pub copy struct WireView {
+    // Where the record starts in the buffer.
+    pub at: u64,
+    pub size: u64,
+    // The record's fields are the layout nodes `first..first + count`.
+    pub first: u64,
+    pub count: u64,
+}
+
+pub copy enum ViewError {
+    ShortBuffer {
+        needed: u64,
+        actual: u64,
+    },
+    BufferMisaligned {
+        required: u64,
+    },
+    EmptyPath,
+    // The unknown name is `path[start..end]`.
+    UnknownField {
+        start: u64,
+        end: u64,
+    },
+    ExpectedStruct,
+    ExpectedInteger,
+    ExpectedBytes,
+    SignednessMismatch,
+    OutOfRange,
+    NonZeroPadding {
+        offset: u64,
+    },
+}
+
+// Bytes `start..start + len` of the viewed buffer.
+pub copy struct ByteRange {
+    pub start: u64,
+    pub len: u64,
+}
+
+// Check that `bytes` holds the record and starts at an address its alignment allows. Extra
+// bytes are not part of the view.
+pub fn view_wire(in layout: WireLayout, in bytes: Slice[u8]) -> Result[WireView, ViewError]
+    eff [Ffi[BridgeMemory]] {
+    if bytes.len() < layout.size {
+        return Result::Err[WireView, ViewError](
+            ViewError::ShortBuffer { needed: layout.size, actual: bytes.len() },
+        );
+    }
+    if layout.alignment > 1 {
+        let address = BridgeMemory::start_of(in bytes, NO_BYTES);
+        if remainder(address, layout.alignment) != 0 {
+            return Result::Err[WireView, ViewError](
+                ViewError::BufferMisaligned { required: layout.alignment },
+            );
+        }
+    }
+    Result::Ok[WireView, ViewError](
+        WireView { at: 0, size: layout.size, first: layout.first, count: layout.count },
+    )
+}
+
+// An all-zero valid value, explicit padding included, built in place.
+pub fn initialize_wire(in layout: WireLayout, inout bytes: Slice[u8]) -> Result[WireView, ViewError]
+    eff [Ffi[BridgeMemory]] {
+    let view = match view_wire(in layout, in bytes) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err[WireView, ViewError](e),
+    };
+    for i in 0..view.size {
+        let _ = bytes.try_set(i, 0);
+    }
+    Result::Ok[WireView, ViewError](view)
+}
+
+copy struct Located {
+    offset: u64,
+    node: Node,
+}
+
+// Walk a dotted path (`outer.inner`) from the view's record.
+fn locate(in layout: WireLayout, view: WireView, in path: Slice[u8]) -> Result[Located, ViewError] {
+    if path.is_empty() {
+        return Result::Err[Located, ViewError](ViewError::EmptyPath);
+    }
+    let mut first = view.first;
+    let mut count = view.count;
+    let mut offset: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        let mut end = start;
+        while end < path.len() && path.try_get(end).unwrap_or(0) != ASCII_DOT {
+            end = end +% 1;
+        }
+        let node = match child_named(in layout, first, count, in path[start..end]) {
+            Option::Some(index) => match layout.nodes.try_get(index) {
+                Option::Some(n) => n,
+                Option::None => {
+                    return Result::Err[Located, ViewError](
+                        ViewError::UnknownField { start, end },
+                    );
+                },
+            },
+            Option::None => {
+                return Result::Err[Located, ViewError](ViewError::UnknownField { start, end });
+            },
+        };
+        offset = offset +% node.offset;
+        if end >= path.len() {
+            return Result::Ok[Located, ViewError](Located { offset, node });
+        }
+        match node.kind {
+            FieldKind::KindStruct => {
+                first = node.child_first;
+                count = node.child_count;
+            },
+            _ => return Result::Err[Located, ViewError](ViewError::ExpectedStruct),
+        }
+        start = end +% 1;
+    }
+}
+
+// The view of a nested record.
+pub fn view_project(
+    in layout: WireLayout,
+    view: WireView,
+    in path: Slice[u8],
+) -> Result[WireView, ViewError] {
+    match locate(in layout, view, in path) {
+        Result::Err(e) => Result::Err[WireView, ViewError](e),
+        Result::Ok(found) => match found.node.kind {
+            FieldKind::KindStruct =>
+                Result::Ok[WireView, ViewError](
+                    WireView {
+                        at: view.at +% found.offset,
+                        size: found.node.size,
+                        first: found.node.child_first,
+                        count: found.node.child_count,
+                    },
+                ),
+            _ => Result::Err[WireView, ViewError](ViewError::ExpectedStruct),
+        },
+    }
+}
+
+// Where a byte array field lies.
+pub fn view_bytes(
+    in layout: WireLayout,
+    view: WireView,
+    in path: Slice[u8],
+) -> Result[ByteRange, ViewError] {
+    match locate(in layout, view, in path) {
+        Result::Err(e) => Result::Err[ByteRange, ViewError](e),
+        Result::Ok(found) => match found.node.kind {
+            FieldKind::KindBytes =>
+                Result::Ok[ByteRange, ViewError](
+                    ByteRange { start: view.at +% found.offset, len: found.node.size },
+                ),
+            _ => Result::Err[ByteRange, ViewError](ViewError::ExpectedBytes),
+        },
+    }
+}
+
+fn shift_of(integer: Integer, index: u64, width: u64) -> u32 {
+    let position = if is_little(integer.endian) {
+        index
+    } else {
+        width -% index -% 1
+    };
+    wrapping_u32(position) *% BITS_PER_BYTE
+}
+
+copy struct Slot {
+    integer: Integer,
+    start: u64,
+    width: u64,
+}
+
+fn integer_slot(
+    in layout: WireLayout,
+    view: WireView,
+    in path: Slice[u8],
+) -> Result[Slot, ViewError] {
+    match locate(in layout, view, in path) {
+        Result::Err(e) => Result::Err[Slot, ViewError](e),
+        Result::Ok(found) => match found.node.kind {
+            FieldKind::KindInteger(integer) =>
+                Result::Ok[Slot, ViewError](
+                    Slot { integer, start: view.at +% found.offset, width: found.node.size },
+                ),
+            _ => Result::Err[Slot, ViewError](ViewError::ExpectedInteger),
+        },
+    }
+}
+
+fn load(slot: Slot, in bytes: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..slot.width {
+        let byte = widen_u64(bytes.try_get(slot.start +% i).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, shift_of(slot.integer, i, slot.width));
+    }
+    value
+}
+
+// `value`, the low `bits` of which are a two's complement integer, sign-extended.
+fn sign_extend(value: u64, bits: u32) -> i64 {
+    let shift = CARRIER_BITS -% bits;
+    wrapping_shr_i64(wrapping_i64(wrapping_shl_u64(value, shift)), shift)
+}
+
+pub fn view_read_u64(
+    in layout: WireLayout,
+    view: WireView,
+    in bytes: Slice[u8],
+    in path: Slice[u8],
+) -> Result[u64, ViewError] {
+    match integer_slot(in layout, view, in path) {
+        Result::Err(e) => Result::Err[u64, ViewError](e),
+        Result::Ok(slot) => if slot.integer.signed {
+            Result::Err[u64, ViewError](ViewError::SignednessMismatch)
+        } else {
+            Result::Ok[u64, ViewError](load(slot, in bytes))
+        },
+    }
+}
+
+pub fn view_read_i64(
+    in layout: WireLayout,
+    view: WireView,
+    in bytes: Slice[u8],
+    in path: Slice[u8],
+) -> Result[i64, ViewError] {
+    match integer_slot(in layout, view, in path) {
+        Result::Err(e) => Result::Err[i64, ViewError](e),
+        Result::Ok(slot) => if slot.integer.signed {
+            Result::Ok[i64, ViewError](
+                sign_extend(load(slot, in bytes), widen_u32(slot.integer.bits)),
+            )
+        } else {
+            Result::Err[i64, ViewError](ViewError::SignednessMismatch)
+        },
+    }
+}
+
+fn store(slot: Slot, inout bytes: Slice[u8], value: u64) {
+    for i in 0..slot.width {
+        let byte = wrapping_u8(wrapping_shr_u64(value, shift_of(slot.integer, i, slot.width)));
+        let _ = bytes.try_set(slot.start +% i, byte);
+    }
+}
+
+// Write an unsigned field. A value the field cannot hold, or a signed field, changes nothing.
+pub fn view_write_u64(
+    in layout: WireLayout,
+    view: WireView,
+    inout bytes: Slice[u8],
+    in path: Slice[u8],
+    value: u64,
+) -> Result[Unit, ViewError] {
+    let slot = match integer_slot(in layout, view, in path) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[Unit, ViewError](e),
+    };
+    if slot.integer.signed {
+        return Result::Err[Unit, ViewError](ViewError::SignednessMismatch);
+    }
+    let bits = widen_u32(slot.integer.bits);
+    if bits < CARRIER_BITS && wrapping_shr_u64(value, bits) != 0 {
+        return Result::Err[Unit, ViewError](ViewError::OutOfRange);
+    }
+    store(slot, inout bytes, value);
+    Result::Ok[Unit, ViewError](())
+}
+
+pub fn view_write_i64(
+    in layout: WireLayout,
+    view: WireView,
+    inout bytes: Slice[u8],
+    in path: Slice[u8],
+    value: i64,
+) -> Result[Unit, ViewError] {
+    let slot = match integer_slot(in layout, view, in path) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[Unit, ViewError](e),
+    };
+    if !slot.integer.signed {
+        return Result::Err[Unit, ViewError](ViewError::SignednessMismatch);
+    }
+    let raw = wrapping_u64(value);
+    if sign_extend(raw, widen_u32(slot.integer.bits)) != value {
+        return Result::Err[Unit, ViewError](ViewError::OutOfRange);
+    }
+    store(slot, inout bytes, raw);
+    Result::Ok[Unit, ViewError](())
+}
+
+// The first nonzero padding byte of the record at `at`, nested structs included.
+fn dirty_padding(
+    in layout: WireLayout,
+    first: u64,
+    count: u64,
+    at: u64,
+    in bytes: Slice[u8],
+) -> Option[u64] {
+    for i in 0..count {
+        let node = match layout.nodes.try_get(first +% i) {
+            Option::Some(n) => n,
+            Option::None => continue,
+        };
+        match node.kind {
+            FieldKind::KindPadding => {
+                for k in 0..node.size {
+                    let position = at +% node.offset +% k;
+                    if bytes.try_get(position).unwrap_or(0) != 0 {
+                        return Option::Some[u64](position);
+                    }
+                }
+            },
+            FieldKind::KindStruct => {
+                match dirty_padding(
+                    in layout,
+                    node.child_first,
+                    node.child_count,
+                    at +% node.offset,
+                    in bytes,
+                ) {
+                    Option::Some(position) => return Option::Some[u64](position),
+                    Option::None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    Option::None
+}
+
+// An explicit canonical-encoding check, separate from making the view.
+pub fn view_validate_padding(
+    in layout: WireLayout,
+    view: WireView,
+    in bytes: Slice[u8],
+) -> Result[Unit, ViewError] {
+    match dirty_padding(in layout, view.first, view.count, view.at, in bytes) {
+        Option::Some(position) =>
+            Result::Err[Unit, ViewError](
+                ViewError::NonZeroPadding { offset: position -% view.at },
+            ),
+        Option::None => Result::Ok[Unit, ViewError](()),
+    }
+}
+
+fn equal_fields(
+    in layout: WireLayout,
+    first: u64,
+    count: u64,
+    at: u64,
+    in left: Slice[u8],
+    in right: Slice[u8],
+) -> bool {
+    for i in 0..count {
+        let node = match layout.nodes.try_get(first +% i) {
+            Option::Some(n) => n,
+            Option::None => continue,
+        };
+        let start = at +% node.offset;
+        match node.kind {
+            FieldKind::KindPadding => (),
+            FieldKind::KindStruct => {
+                if !equal_fields(
+                    in layout,
+                    node.child_first,
+                    node.child_count,
+                    start,
+                    in left,
+                    in right,
+                ) {
+                    return false;
+                }
+            },
+            _ => {
+                if !same_bytes(
+                    in left[start..start +% node.size],
+                    in right[start..start +% node.size],
+                ) {
+                    return false;
+                }
+            },
+        }
+    }
+    true
+}
+
+// Whether two buffers hold the same value. Padding bytes carry none and are ignored.
+pub fn semantic_eq(
+    in layout: WireLayout,
+    in left: Slice[u8],
+    in right: Slice[u8],
+) -> Result[bool, ViewError] eff [Ffi[BridgeMemory]] {
+    match view_wire(in layout, in left) {
+        Result::Err(e) => return Result::Err[bool, ViewError](e),
+        Result::Ok(_) => (),
+    }
+    match view_wire(in layout, in right) {
+        Result::Err(e) => return Result::Err[bool, ViewError](e),
+        Result::Ok(_) => (),
+    }
+    Result::Ok[bool, ViewError](
+        equal_fields(in layout, layout.first, layout.count, 0, in left, in right),
+    )
+}

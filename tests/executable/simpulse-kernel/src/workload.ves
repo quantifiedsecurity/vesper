@@ -1,0 +1,245 @@
+// A seeded workload that drives every transition of the kernel. The journal
+// each run writes is pinned by the FNV-1a digest of its JSON and by its event
+// count, and replaying it takes the same path.
+use @vesper/simpulse::{Ev};
+use @vesper/simpulse-journal::{
+    JOURNAL_LOADED,
+    RESULT_CANCELLED,
+    RESULT_ERROR,
+    RESULT_SUCCESS,
+    read_journal,
+};
+use self::sim::{
+    OK,
+    Sim,
+    complete,
+    complete_io,
+    finish,
+    journal_text,
+    new_sim,
+    next,
+    now,
+    park_io,
+    pending,
+    rem,
+    replay_sim,
+    request_cancel,
+    schedule_io,
+    sleep,
+    spawn,
+    unconsumed,
+    yield_task,
+};
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const RNG_STEP: u64 = 11400714819323198485;
+const RNG_MIX_1: u64 = 13787848793156543929;
+const RNG_MIX_2: u64 = 10723151780598845931;
+const RNG_SEED_MIX: u64 = 1592614637;
+const PERCENT: u64 = 100;
+const ERROR_CODES: u64 = 200;
+const SUCCESS_BYTES: u64 = 1048576;
+
+/// The mix of the workload: what the dispatched task does, and how often a
+/// side action (cancel, stale completion, spawn) precedes it, in percent.
+const YIELD_PERCENT: u64 = 33;
+const SLEEP_PERCENT: u64 = 30;
+const SCHEDULE_IO_PERCENT: u64 = 20;
+const PARK_IO_PERCENT: u64 = 15;
+const SIDE_PERCENT: u64 = 12;
+const MAX_DELAY: u64 = 1000;
+
+const SIDE_CANCEL: u64 = 0;
+const SIDE_STALE: u64 = 1;
+const SIDE_EXTERNAL: u64 = 2;
+
+// SplitMix64, independent of the kernel's own generator.
+struct Rng {
+    state: u64,
+}
+
+fn draw(inout rng: Rng) -> u64 {
+    rng.state = rng.state +% RNG_STEP;
+    let mut z = rng.state;
+    z = (z ^ (z >> 30)) *% RNG_MIX_1;
+    z = (z ^ (z >> 27)) *% RNG_MIX_2;
+    z ^ (z >> 31)
+}
+
+fn below(inout rng: Rng, n: u64) -> u64 {
+    rem(draw(inout rng), n)
+}
+
+/// An I/O result: its kind and value.
+copy struct Outcome {
+    rk: u64,
+    rv: u64,
+}
+
+fn result(inout rng: Rng) -> Outcome {
+    match below(inout rng, 4) {
+        0 => Outcome { rk: RESULT_ERROR, rv: 0 -% below(inout rng, ERROR_CODES) },
+        1 => Outcome { rk: RESULT_CANCELLED, rv: 0 },
+        _ => Outcome { rk: RESULT_SUCCESS, rv: below(inout rng, SUCCESS_BYTES) },
+    }
+}
+
+fn add(inout digest: u64, value: u64) {
+    digest = (digest ^ value) *% FNV_PRIME;
+}
+
+fn item(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+
+/// Remove `external[i]` by moving the last one into its place.
+fn swap_remove(inout external: ChunkSeq[u64], i: u64) -> u64 {
+    let taken = item(in external.as_slice(), i);
+    let last = external.pop().unwrap_or(0);
+    if i < external.len() {
+        external.try_set(i, last);
+    }
+    taken
+}
+
+fn complete_one(inout s: Sim, inout rng: Rng, inout digest: u64, completion: u64) {
+    let outcome = result(inout rng);
+    let ret = complete_io(inout s, completion, outcome.rk, outcome.rv);
+    add(inout digest, ret.code);
+}
+
+/// Spawn `tasks` tasks and dispatch about `dispatches` times, then finish every
+/// task; the digest of every answer.
+fn drive(inout s: Sim, seed: u64, tasks: u64, dispatches: u64) -> u64 {
+    let mut rng = Rng { state: seed ^ RNG_SEED_MIX };
+    let mut digest = FNV_OFFSET;
+    let mut spawned: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut completions: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut external: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..tasks {
+        spawned.push(spawn(inout s).value);
+    }
+    let mut n: u64 = 0;
+    loop {
+        let token = next(inout s);
+        if token.code != OK {
+            add(inout digest, token.code);
+            break;
+        }
+        if token.task == 0 {
+            if external.is_empty() {
+                break;
+            }
+            let i = below(inout rng, external.len());
+            let c = swap_remove(inout external, i);
+            complete_one(inout s, inout rng, inout digest, c);
+            continue;
+        }
+        n = n +% 1;
+        add(inout digest, token.task);
+        add(inout digest, token.wk);
+        add(inout digest, token.wc);
+        add(inout digest, token.wrv);
+        add(inout digest, now(in s));
+        let ending = n >= dispatches;
+        if below(inout rng, PERCENT) < SIDE_PERCENT {
+            let side = below(inout rng, 4);
+            if side == SIDE_CANCEL {
+                let i = below(inout rng, spawned.len());
+                let ret = request_cancel(inout s, item(in spawned.as_slice(), i));
+                add(inout digest, ret.code);
+                add(inout digest, ret.value);
+            } else if side == SIDE_STALE && !completions.is_empty() {
+                let i = below(inout rng, completions.len());
+                let c = item(in completions.as_slice(), i);
+                complete_one(inout s, inout rng, inout digest, c);
+            } else if side == SIDE_EXTERNAL && !external.is_empty() {
+                let i = below(inout rng, external.len());
+                let c = swap_remove(inout external, i);
+                complete_one(inout s, inout rng, inout digest, c);
+            } else if !ending {
+                spawned.push(spawn(inout s).value);
+            }
+        }
+        let pick = if ending {
+            PERCENT
+        } else {
+            below(inout rng, PERCENT)
+        };
+        let a = YIELD_PERCENT;
+        let b = a +% SLEEP_PERCENT;
+        let c = b +% SCHEDULE_IO_PERCENT;
+        let d = c +% PARK_IO_PERCENT;
+        if pick < a {
+            add(inout digest, yield_task(inout s, token.task).code);
+        } else if pick < b {
+            let duration = below(inout rng, MAX_DELAY);
+            let ret = sleep(inout s, token.task, duration);
+            if ret.code == OK {
+                completions.push(ret.value);
+            }
+            add(inout digest, ret.value);
+        } else if pick < c {
+            let delay = below(inout rng, MAX_DELAY);
+            let outcome = result(inout rng);
+            let ret = schedule_io(inout s, token.task, delay, outcome.rk, outcome.rv);
+            if ret.code == OK {
+                completions.push(ret.value);
+            }
+            add(inout digest, ret.value);
+        } else if pick < d {
+            let ret = park_io(inout s, token.task);
+            if ret.code == OK {
+                completions.push(ret.value);
+                external.push(ret.value);
+            }
+            add(inout digest, ret.value);
+        } else {
+            add(inout digest, finish(inout s, token.task).code);
+        }
+    }
+    add(inout digest, if complete(in s) { 1 } else { 0 });
+    add(inout digest, pending(in s));
+    add(inout digest, now(in s));
+    digest
+}
+
+fn fnv(in bytes: Slice[u8]) -> u64 {
+    let mut digest = FNV_OFFSET;
+    for i in 0..bytes.len() {
+        add(inout digest, wrapping_u64(bytes.try_get(i).unwrap_or(0)));
+    }
+    digest
+}
+
+/// One recorded run writes the pinned journal, and replaying the journal read
+/// back from its JSON takes the same path.
+fn run_matches(seed: u64, tasks: u64, dispatches: u64, journal: u64, events: u64) -> bool {
+    let mut s = new_sim(seed);
+    let recorded = drive(inout s, seed, tasks, dispatches);
+    let text = journal_text(seed, in s.events.as_slice());
+    if s.events.len() != events || fnv(in text.as_slice()) != journal {
+        return false;
+    }
+    let mut read: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    if read_journal(in text.as_slice(), inout read).status != JOURNAL_LOADED {
+        return false;
+    }
+    let mut replay = replay_sim(seed, in read.as_slice());
+    drive(inout replay, seed, tasks, dispatches) == recorded && unconsumed(in replay) == 0
+}
+
+/// The number of the first run that fails, or 0.
+pub fn workload_checks() -> u64 {
+    if !run_matches(1, 8, 3000, 5805743941590931853, 9660) {
+        return 1;
+    }
+    if !run_matches(3735928559, 64, 5000, 3297338991213011535, 16309) {
+        return 2;
+    }
+    if !run_matches(18446744073709551615, 3, 500, 1999925069516765833, 1590) {
+        return 3;
+    }
+    0
+}

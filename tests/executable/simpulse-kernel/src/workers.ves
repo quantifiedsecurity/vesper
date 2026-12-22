@@ -1,0 +1,266 @@
+// `Workers`, the single-threaded model of Pulse's seeded pool.
+use self::sim::{rem};
+use @vesper/simpulse::{
+    Dispatch,
+    Workers,
+    workers_inject,
+    workers_new,
+    workers_next,
+    workers_park,
+    workers_retire,
+    workers_spawn,
+    workers_wake,
+};
+
+fn flags(n: u64) -> ChunkSeq[bool] {
+    let mut seen: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    for _ in 0..n {
+        seen.push(false);
+    }
+    seen
+}
+
+fn thefts(size: u64, batch: u64) -> bool {
+    let mut pool = workers_new(42, 3);
+    // Seed 42's first worker is not worker 0.
+    let pinned = workers_spawn(inout pool, 0, true, false);
+    let slot = workers_spawn(inout pool, 0, false, true);
+    let first = workers_spawn(inout pool, 0, false, false);
+    for _ in 1..size {
+        let _ = workers_spawn(inout pool, 0, false, false);
+    }
+    let mut seen = flags(size +% 3);
+    let mut count: u64 = 0;
+    for _ in 0..1000 {
+        let d = workers_next(inout pool);
+        if d.task == 0 {
+            continue;
+        }
+        if count == 0 && !(d.task == first && d.victim == 0 && d.stolen == batch) {
+            return false;
+        }
+        if (d.task == pinned || d.task == slot)
+            && !(d.worker == 0 && d.pinned == (d.task == pinned))
+        {
+            return false;
+        }
+        if seen.try_get(d.task).unwrap_or(true) {
+            return false;
+        }
+        seen.try_set(d.task, true);
+        count = count +% 1;
+        if workers_next(inout pool).task != 0
+            || !workers_retire(inout pool, false)
+            || workers_retire(inout pool, true)
+        {
+            return false;
+        }
+    }
+    count == size +% 2
+}
+
+pub fn half_steals_are_capped_fifo_and_skip_pins_and_slots() -> bool {
+    thefts(1, 1) && thefts(2, 1) && thefts(5, 3) && thefts(65, 32)
+}
+
+pub fn yielded_pins_stay_home_and_displaced_slots_move() -> bool {
+    let mut pool = workers_new(42, 3);
+    let pin = workers_spawn(inout pool, 0, true, true);
+    let displaced = workers_spawn(inout pool, 0, false, true);
+    let current = workers_spawn(inout pool, 0, false, true);
+    let first = workers_next(inout pool);
+    if first.task != displaced || first.stolen != 1 {
+        return false;
+    }
+    let _ = workers_retire(inout pool, false);
+    let mut resumed: u64 = 0;
+    for _ in 0..100 {
+        let pick = workers_next(inout pool);
+        if pick.task == 0 {
+            continue;
+        }
+        if pick.worker != 0 {
+            return false;
+        }
+        if pick.task == pin {
+            if !pick.pinned {
+                return false;
+            }
+            resumed = resumed +% 1;
+        } else if pick.task != current {
+            return false;
+        }
+        let _ = workers_retire(inout pool, pick.task == pin);
+    }
+    resumed > 1
+}
+
+pub fn a_hot_slot_starves_neither_local_nor_injected_work() -> bool {
+    let streak: u64 = 3;
+    let injector_period: u64 = 61;
+    let mut pool = workers_new(0, 1);
+    let injected = workers_inject(inout pool);
+    let local = workers_spawn(inout pool, 0, false, false);
+    let mut slot = workers_spawn(inout pool, 0, false, true);
+    for tick in 1..injector_period +% 1 {
+        let d = workers_next(inout pool);
+        if tick == injector_period {
+            if d.task != injected {
+                return false;
+            }
+        } else if rem(tick, streak +% 1) == 0 {
+            if d.task != local {
+                return false;
+            }
+        } else {
+            if d.task != slot {
+                return false;
+            }
+            slot = workers_spawn(inout pool, 0, false, true);
+        }
+        if !workers_retire(inout pool, d.task == local) {
+            return false;
+        }
+    }
+    true
+}
+
+const YIELD_WORKERS: u64 = 4;
+const YIELD_TASKS: u64 = 96;
+const STEPS_PER_TASK: u64 = 4;
+const MAX_ATTEMPTS: u64 = 4096;
+
+/// Every dispatch as task, worker, victim and count stolen, until each task has
+/// run its steps; empty when one is lost.
+fn trace(seed: u64) -> ChunkSeq[u64] {
+    let lost: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pool = workers_new(seed, YIELD_WORKERS);
+    if workers_spawn(inout pool, YIELD_WORKERS, false, false) != 0 {
+        return lost;
+    }
+    let mut remaining: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    remaining.push(0);
+    for id in 1..YIELD_TASKS +% 1 {
+        remaining.push(STEPS_PER_TASK);
+        if workers_spawn(inout pool, 0, false, false) != id {
+            return lost;
+        }
+    }
+    let mut unfinished = YIELD_TASKS;
+    let mut picks: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..MAX_ATTEMPTS {
+        let pick = workers_next(inout pool);
+        if pick.task == 0 {
+            continue;
+        }
+        let left = remaining.try_get(pick.task).unwrap_or(0);
+        if left == 0 {
+            return lost;
+        }
+        remaining.try_set(pick.task, left -% 1);
+        picks.push(pick.task);
+        picks.push(pick.worker);
+        picks.push(pick.victim);
+        picks.push(pick.stolen);
+        if !workers_retire(inout pool, left > 1) {
+            return lost;
+        }
+        if left == 1 {
+            unfinished = unfinished -% 1;
+            if unfinished == 0 {
+                return picks;
+            }
+        }
+    }
+    lost
+}
+
+fn same(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn worker_choices_keep_every_yielded_task() -> bool {
+    let first = trace(42);
+    let again = trace(42);
+    let other = trace(43);
+    !first.is_empty()
+        && !other.is_empty()
+        && same(in first.as_slice(), in again.as_slice())
+        && !same(in first.as_slice(), in other.as_slice())
+}
+
+const PARK_ATTEMPTS: u64 = 128;
+const OWNER: u64 = 2;
+
+/// The first dispatch in `PARK_ATTEMPTS` picks, or an empty one.
+fn dispatch(inout pool: Workers) -> Dispatch {
+    let mut pick = workers_next(inout pool);
+    for _ in 1..PARK_ATTEMPTS {
+        if pick.task != 0 {
+            break;
+        }
+        pick = workers_next(inout pool);
+    }
+    pick
+}
+
+pub fn parked_tasks_keep_their_identity_and_wake_once() -> bool {
+    let mut pool = workers_new(42, 4);
+    for round in 0..2 {
+        let pinned = round == 0;
+        let id = workers_spawn(inout pool, OWNER, pinned, false);
+        if workers_wake(inout pool, id) || dispatch(inout pool).task != id {
+            return false;
+        }
+        if !workers_park(inout pool) || workers_park(inout pool) {
+            return false;
+        }
+        for _ in 0..PARK_ATTEMPTS {
+            if workers_next(inout pool).task != 0 {
+                return false;
+            }
+        }
+        if workers_wake(inout pool, 0) || workers_wake(inout pool, id +% 1) {
+            return false;
+        }
+        if !workers_wake(inout pool, id) || workers_wake(inout pool, id) {
+            return false;
+        }
+        let picked = dispatch(inout pool);
+        if picked.task != id || picked.pinned != pinned || (pinned && picked.worker != OWNER) {
+            return false;
+        }
+        if !workers_retire(inout pool, false) || workers_wake(inout pool, id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The number of the first property that fails, or 0.
+pub fn worker_checks() -> u64 {
+    if !half_steals_are_capped_fifo_and_skip_pins_and_slots() {
+        return 1;
+    }
+    if !yielded_pins_stay_home_and_displaced_slots_move() {
+        return 2;
+    }
+    if !a_hot_slot_starves_neither_local_nor_injected_work() {
+        return 3;
+    }
+    if !worker_choices_keep_every_yielded_task() {
+        return 4;
+    }
+    if !parked_tasks_keep_their_identity_and_wake_once() {
+        return 5;
+    }
+    0
+}

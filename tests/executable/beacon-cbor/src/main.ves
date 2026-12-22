@@ -2,10 +2,12 @@
 // data/cells.golden holds, for each input, what ciborium 0.2.2 writes; every
 // half-precision pattern not listed there is written as it came. The exit
 // status is the verdict: 0, the number of the golden line that differs past
-// LINE_FAILED, or the number of the check.
+// LINE_FAILED, or the number of the check. The last check is the typed OTAP
+// identifier columns of the same package.
 use @vesper/aegis::cbor::{K_ARRAY, K_BOOL, K_MAP, K_NULL, K_TEXT};
 use @vesper/beacon-arrow-values::{decode_cell, encode_cell};
 use @vesper/beacon-arrow::cbor::{SCAN_BAD_VALUE, SCAN_OK, SCAN_TOO_LARGE};
+use @vesper/beacon-arrow::id_codecs::{decode_ids, encode_ids};
 
 const LINE_FEED: u8 = 10;
 const SPACE: u8 = 32;
@@ -25,6 +27,12 @@ const LINE_FAILED: i32 = 100;
 const HALF_FAILED: i32 = 1;
 const SHAPE_FAILED: i32 = 2;
 const REFUSAL_FAILED: i32 = 3;
+const IDENTIFIERS_FAILED: i32 = 4;
+// `encode_ids` and `decode_ids` results, and the largest 16-bit identifier.
+const IDS_OK: u64 = 0;
+const IDS_OVERFLOW: u64 = 1;
+const IDS_BAD_LENGTH: u64 = 2;
+const MAX_SHORT_ID: u64 = 65535;
 
 fn golden() -> Str {
     include_str("data/cells.golden")
@@ -242,6 +250,81 @@ fn cells() -> i32 {
     0
 }
 
+// A column of five identifiers, and five mask bytes.
+fn ids(a: u32, b: u32, c: u32, d: u32, e: u32) -> ChunkSeq[u32] {
+    let mut column = ChunkSeq::new[u32]();
+    column.push(a);
+    column.push(b);
+    column.push(c);
+    column.push(d);
+    column.push(e);
+    column
+}
+
+fn marks(a: u8, b: u8, c: u8, d: u8, e: u8) -> ChunkSeq[u8] {
+    let mut mask = ChunkSeq::new[u8]();
+    mask.push(a);
+    mask.push(b);
+    mask.push(c);
+    mask.push(d);
+    mask.push(e);
+    mask
+}
+
+fn same_ids(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the plain column encodes to `want` under the masks, and `want`
+// decodes back to it.
+fn round_trip(in valid: Slice[u8], in same: Slice[u8], sink want: ChunkSeq[u32]) -> bool {
+    let plain = ids(10, 12, 15, 20, 26);
+    let mut column = ids(10, 12, 15, 20, 26);
+    if encode_ids(inout column.as_slice_mut(), in valid, in same) != IDS_OK
+        || !same_ids(in column, in want)
+    {
+        return false;
+    }
+    decode_ids(inout column.as_slice_mut(), in valid, in same, MAX_SHORT_ID) == IDS_OK
+        && same_ids(in column, in plain)
+}
+
+// Every combination of an absent and a present mask, a mask of the wrong
+// length and a sum past the largest identifier.
+fn identifiers() -> bool {
+    let none = ChunkSeq::new[u8]();
+    let valid = marks(1, 0, 1, 1, 1);
+    let same = marks(0, 1, 0, 1, 1);
+    let both = marks(0, 1, 1, 0, 1);
+    let mut wide = ids(65535, 1, 0, 0, 0);
+    let mut short = ids(10, 12, 15, 20, 26);
+    let mut four = ChunkSeq::new[u8]();
+    four.resize(4, 1);
+    round_trip(in none.as_slice(), in none.as_slice(), ids(10, 2, 3, 5, 6))
+        && round_trip(in none.as_slice(), in same.as_slice(), ids(10, 2, 15, 5, 6))
+        && round_trip(in valid.as_slice(), in none.as_slice(), ids(10, 12, 5, 5, 6))
+        && round_trip(in valid.as_slice(), in both.as_slice(), ids(10, 12, 5, 20, 6))
+        && decode_ids(
+            inout wide.as_slice_mut(),
+            in none.as_slice(),
+            in none.as_slice(),
+            MAX_SHORT_ID,
+        )
+            == IDS_OVERFLOW
+        && encode_ids(inout short.as_slice_mut(), in four.as_slice(), in none.as_slice())
+            == IDS_BAD_LENGTH
+        && encode_ids(inout short.as_slice_mut(), in none.as_slice(), in four.as_slice())
+            == IDS_BAD_LENGTH
+}
+
 pub fn main() -> i32 {
     let failed = cells();
     if failed != 0 {
@@ -252,6 +335,8 @@ pub fn main() -> i32 {
         SHAPE_FAILED
     } else if !refusals() {
         REFUSAL_FAILED
+    } else if !identifiers() {
+        IDENTIFIERS_FAILED
     } else {
         0
     }

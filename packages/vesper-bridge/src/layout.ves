@@ -1,0 +1,665 @@
+// Wire layout validation (manuscript section 16.2): declarations of packed records compile to
+// offsets, sizes and alignments. Explicit-endian integers are byte-aligned, native-endian
+// integers keep their natural alignment, and implicit internal or tail padding is refused.
+
+use self::text::{copy_bytes, put_decimal, put_text, same_bytes};
+use self::types::{BITS_PER_BYTE, Endian, Integer};
+
+// Deepest chain of nested wire structs `compile` follows.
+pub const MAX_LAYOUT_DEPTH: u64 = 128;
+// Fields `compile` visits, counting every nested expansion.
+pub const LAYOUT_FIELD_BUDGET: u64 = 65536;
+
+const WIDTH_BYTE: u16 = 8;
+const WIDTH_SHORT: u16 = 16;
+const WIDTH_WORD: u16 = 32;
+const WIDTH_LONG: u16 = 64;
+const MAX_SIZE: u64 = 18446744073709551615;
+const ASCII_QUOTE: u8 = 34;
+const ASCII_BACKSLASH: u8 = 92;
+
+// What a field holds. The name of a nested struct, or the reason a type is unsupported, is the
+// text passed beside it.
+pub copy enum WireType {
+    WireInteger(Integer),
+    ByteArray(u64),
+    ZeroPad(u64),
+    WireNested,
+    WireBool,
+    SparseEnum,
+    WireUnsupported,
+}
+
+pub copy struct RecordRow {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub first_field: u64,
+}
+
+pub copy struct FieldRow {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub ty: WireType,
+    pub text_start: u64,
+    pub text_end: u64,
+}
+
+// Nominal declarations, checked together. A field belongs to the record declared last.
+pub struct Declarations {
+    pub arena: ChunkSeq[u8],
+    pub records: ChunkSeq[RecordRow],
+    pub fields: ChunkSeq[FieldRow],
+}
+
+pub fn declarations_new() -> Declarations {
+    Declarations {
+        arena: ChunkSeq::new[u8](),
+        records: ChunkSeq::new[RecordRow](),
+        fields: ChunkSeq::new[FieldRow](),
+    }
+}
+
+fn intern(inout arena: ChunkSeq[u8], in text: Slice[u8]) -> (u64, u64) {
+    let start = arena.len();
+    arena.extend(in text);
+    (start, arena.len())
+}
+
+pub fn declare(inout d.{arena, records, fields}: Declarations, in name: Slice[u8]) {
+    let (name_start, name_end) = intern(inout d.arena, in name);
+    d.records.push(
+        RecordRow { name_start, name_end, first_field: d.fields.len() },
+    );
+}
+
+fn append_field(
+    inout d.{arena, records, fields}: Declarations,
+    in name: Slice[u8],
+    ty: WireType,
+    in text: Slice[u8],
+) {
+    if d.records.is_empty() {
+        return;
+    }
+    let (name_start, name_end) = intern(inout d.arena, in name);
+    let (text_start, text_end) = intern(inout d.arena, in text);
+    d.fields.push(FieldRow { name_start, name_end, ty, text_start, text_end });
+}
+
+// The number of fields of record `index`: a record's fields run up to the next record's first.
+fn field_count_of(in d: Declarations, index: u64) -> u64 {
+    match d.records.try_get(index) {
+        Option::Some(row) => {
+            let end = match d.records.try_get(index +% 1) {
+                Option::Some(next) => next.first_field,
+                Option::None => d.fields.len(),
+            };
+            end -% row.first_field
+        },
+        Option::None => 0,
+    }
+}
+
+const BOOL_REASON: Str = "bool does not admit every bit pattern";
+const SPARSE_ENUM_REASON: Str = "sparse enum does not admit every bit pattern";
+
+// Append a scalar, byte array, padding or refused field to the last declared record.
+pub fn field(inout d: Declarations, in name: Slice[u8], ty: WireType) {
+    match ty {
+        WireType::WireBool => append_field(inout d, in name, ty, in BOOL_REASON.as_bytes()),
+        WireType::SparseEnum => {
+            append_field(inout d, in name, ty, in SPARSE_ENUM_REASON.as_bytes())
+        },
+        _ => append_field(inout d, in name, ty, in "".as_bytes()),
+    }
+}
+
+// Append a nested wire struct field, naming the record it holds.
+pub fn struct_field(inout d: Declarations, in name: Slice[u8], in target: Slice[u8]) {
+    append_field(inout d, in name, WireType::WireNested, in target);
+}
+
+// Append a field of a type no wire layout admits, with the reason.
+pub fn unsupported_field(inout d: Declarations, in name: Slice[u8], in reason: Slice[u8]) {
+    append_field(inout d, in name, WireType::WireUnsupported, in reason);
+}
+
+pub copy enum LayoutErrorKind {
+    DuplicateDeclaration,
+    DuplicateField,
+    EmptyName,
+    UnknownStruct,
+    RecursiveStruct,
+    DepthLimit,
+    ComplexityLimit,
+    InvalidIntegerWidth {
+        bits: u16,
+    },
+    UnsupportedType,
+    ImplicitPadding {
+        offset: u64,
+        alignment: u64,
+        suggested_bytes: u64,
+    },
+    SizeOverflow,
+}
+
+pub struct LayoutError {
+    pub record: ChunkSeq[u8],
+    pub has_field: bool,
+    pub field: ChunkSeq[u8],
+    pub kind: LayoutErrorKind,
+    // The unknown struct's name, or why a type is unsupported.
+    pub detail: ChunkSeq[u8],
+    // The names of a cycle's records, from the root to the one met again, back to back, and
+    // where each one ends.
+    pub cycle_names: ChunkSeq[u8],
+    pub cycle_ends: ChunkSeq[u64],
+}
+
+pub copy enum FieldKind {
+    KindInteger(Integer),
+    KindBytes,
+    KindPadding,
+    KindStruct,
+}
+
+// One field of a compiled layout. `offset` is relative to the record that holds it, and a
+// struct's own fields are the `child_count` nodes from `child_first`.
+pub copy struct Node {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub alignment: u64,
+    pub kind: FieldKind,
+    pub child_first: u64,
+    pub child_count: u64,
+}
+
+pub struct WireLayout {
+    pub arena: ChunkSeq[u8],
+    pub nodes: ChunkSeq[Node],
+    pub name_start: u64,
+    pub name_end: u64,
+    pub size: u64,
+    pub alignment: u64,
+    pub first: u64,
+    pub count: u64,
+}
+
+// A failure inside the recursive walk: rows and arena ranges, turned into a `LayoutError` once.
+copy struct Fault {
+    kind: LayoutErrorKind,
+    record_start: u64,
+    record_end: u64,
+    has_field: bool,
+    field_start: u64,
+    field_end: u64,
+    detail_start: u64,
+    detail_end: u64,
+}
+
+copy struct Compiled {
+    size: u64,
+    alignment: u64,
+    first: u64,
+    count: u64,
+}
+
+fn record_fault(row: RecordRow, kind: LayoutErrorKind) -> Fault {
+    Fault {
+        kind,
+        record_start: row.name_start,
+        record_end: row.name_end,
+        has_field: false,
+        field_start: 0,
+        field_end: 0,
+        detail_start: 0,
+        detail_end: 0,
+    }
+}
+
+fn field_fault(row: RecordRow, f: FieldRow, kind: LayoutErrorKind) -> Fault {
+    let mut fault = record_fault(row, kind);
+    fault.has_field = true;
+    fault.field_start = f.name_start;
+    fault.field_end = f.name_end;
+    fault
+}
+
+fn find_record(in d: Declarations, in name: Slice[u8]) -> Option[u64] {
+    let arena = d.arena.as_slice();
+    for i in 0..d.records.len() {
+        match d.records.try_get(i) {
+            Option::Some(row) => {
+                if same_bytes(in arena[row.name_start..row.name_end], in name) {
+                    return Option::Some(i);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn named_error(in d: Declarations, fault: Fault) -> LayoutError {
+    let arena = d.arena.as_slice();
+    LayoutError {
+        record: copy_bytes(in arena[fault.record_start..fault.record_end]),
+        has_field: fault.has_field,
+        field: copy_bytes(in arena[fault.field_start..fault.field_end]),
+        kind: fault.kind,
+        detail: copy_bytes(in arena[fault.detail_start..fault.detail_end]),
+        cycle_names: ChunkSeq::new[u8](),
+        cycle_ends: ChunkSeq::new[u64](),
+    }
+}
+
+// The checks on the declarations as a set: every record is named, and named once.
+pub fn check(in d: Declarations) -> Result[Unit, LayoutError] {
+    let arena = d.arena.as_slice();
+    for i in 0..d.records.len() {
+        let row = match d.records.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if row.name_start == row.name_end {
+            return Result::Err[Unit, LayoutError](
+                named_error(in d, record_fault(row, LayoutErrorKind::EmptyName)),
+            );
+        }
+        match find_record(in d, in arena[row.name_start..row.name_end]) {
+            Option::Some(first) => {
+                if first != i {
+                    return Result::Err[Unit, LayoutError](
+                        named_error(
+                            in d,
+                            record_fault(row, LayoutErrorKind::DuplicateDeclaration),
+                        ),
+                    );
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Result::Ok[Unit, LayoutError](())
+}
+
+// `size` modulo `alignment`, which is a power of two.
+fn past_boundary(size: u64, alignment: u64) -> u64 {
+    size & (alignment -% 1)
+}
+
+fn integer_width(bits: u16) -> Option[u64] {
+    if bits == WIDTH_BYTE || bits == WIDTH_SHORT || bits == WIDTH_WORD || bits == WIDTH_LONG {
+        Option::Some[u64](widen_u64(widen_u32(bits) / BITS_PER_BYTE))
+    } else {
+        Option::None
+    }
+}
+
+// The walk over one record. `visiting` holds the record rows on the path from the root and keeps
+// them on failure, so a cycle can be reported whole. The record's own nodes are appended after
+// those of every struct nested in it, so they are contiguous.
+fn visit(
+    in d: Declarations,
+    index: u64,
+    inout visiting: ChunkSeq[u64],
+    inout budget: u64,
+    inout nodes: ChunkSeq[Node],
+) -> Result[Compiled, Fault] {
+    let row = d.records
+        .try_get(index)
+        .unwrap_or(
+            RecordRow { name_start: 0, name_end: 0, first_field: 0 },
+        );
+    for k in 0..visiting.len() {
+        if visiting.try_get(k).unwrap_or(MAX_SIZE) == index {
+            visiting.push(index);
+            return Result::Err[Compiled, Fault](
+                record_fault(row, LayoutErrorKind::RecursiveStruct),
+            );
+        }
+    }
+    if visiting.len() >= MAX_LAYOUT_DEPTH {
+        return Result::Err[Compiled, Fault](record_fault(row, LayoutErrorKind::DepthLimit));
+    }
+    visiting.push(index);
+    let arena = d.arena.as_slice();
+    let mut size: u64 = 0;
+    let mut alignment: u64 = 1;
+    let mut own: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    let field_count = field_count_of(in d, index);
+    for i in 0..field_count {
+        let f = match d.fields.try_get(row.first_field +% i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if budget == 0 {
+            return Result::Err[Compiled, Fault](
+                field_fault(row, f, LayoutErrorKind::ComplexityLimit),
+            );
+        }
+        budget = budget -% 1;
+        if f.name_start == f.name_end {
+            return Result::Err[Compiled, Fault](field_fault(row, f, LayoutErrorKind::EmptyName));
+        }
+        for k in 0..i {
+            match d.fields.try_get(row.first_field +% k) {
+                Option::Some(other) => {
+                    if same_bytes(
+                        in arena[other.name_start..other.name_end],
+                        in arena[f.name_start..f.name_end],
+                    ) {
+                        return Result::Err[Compiled, Fault](
+                            field_fault(row, f, LayoutErrorKind::DuplicateField),
+                        );
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        let mut field_size: u64 = 0;
+        let mut field_alignment: u64 = 1;
+        let mut kind = FieldKind::KindPadding;
+        let mut child_first: u64 = 0;
+        let mut child_count: u64 = 0;
+        match f.ty {
+            WireType::WireInteger(integer) => {
+                match integer_width(integer.bits) {
+                    Option::Some(width) => {
+                        field_size = width;
+                        field_alignment = match integer.endian {
+                            Endian::Native => width,
+                            _ => 1,
+                        };
+                        kind = FieldKind::KindInteger(integer);
+                    },
+                    Option::None => {
+                        return Result::Err[Compiled, Fault](
+                            field_fault(
+                                row,
+                                f,
+                                LayoutErrorKind::InvalidIntegerWidth { bits: integer.bits },
+                            ),
+                        );
+                    },
+                }
+            },
+            WireType::ByteArray(n) => {
+                field_size = n;
+                kind = FieldKind::KindBytes;
+            },
+            WireType::ZeroPad(n) => field_size = n,
+            WireType::WireNested => {
+                let target = match find_record(in d, in arena[f.text_start..f.text_end]) {
+                    Option::Some(t) => t,
+                    Option::None => {
+                        let kind = if visiting.len() >= MAX_LAYOUT_DEPTH {
+                            LayoutErrorKind::DepthLimit
+                        } else {
+                            LayoutErrorKind::UnknownStruct
+                        };
+                        let mut fault = record_fault(row, kind);
+                        fault.record_start = f.text_start;
+                        fault.record_end = f.text_end;
+                        fault.detail_start = f.text_start;
+                        fault.detail_end = f.text_end;
+                        return Result::Err[Compiled, Fault](fault);
+                    },
+                };
+                match visit(in d, target, inout visiting, inout budget, inout nodes) {
+                    Result::Ok(inner) => {
+                        field_size = inner.size;
+                        field_alignment = inner.alignment;
+                        child_first = inner.first;
+                        child_count = inner.count;
+                        kind = FieldKind::KindStruct;
+                    },
+                    Result::Err(fault) => return Result::Err[Compiled, Fault](fault),
+                }
+            },
+            WireType::WireBool | WireType::SparseEnum | WireType::WireUnsupported => {
+                let mut fault = field_fault(row, f, LayoutErrorKind::UnsupportedType);
+                fault.detail_start = f.text_start;
+                fault.detail_end = f.text_end;
+                return Result::Err[Compiled, Fault](fault);
+            },
+        }
+        if past_boundary(size, field_alignment) != 0 {
+            return Result::Err[Compiled, Fault](
+                field_fault(
+                    row,
+                    f,
+                    LayoutErrorKind::ImplicitPadding {
+                        offset: size,
+                        alignment: field_alignment,
+                        suggested_bytes: field_alignment -% past_boundary(size, field_alignment),
+                    },
+                ),
+            );
+        }
+        let offset = size;
+        if field_size > MAX_SIZE -% size {
+            return Result::Err[Compiled, Fault](
+                field_fault(row, f, LayoutErrorKind::SizeOverflow),
+            );
+        }
+        size = size +% field_size;
+        if field_alignment > alignment {
+            alignment = field_alignment;
+        }
+        own.push(
+            Node {
+                name_start: f.name_start,
+                name_end: f.name_end,
+                offset,
+                size: field_size,
+                alignment: field_alignment,
+                kind,
+                child_first,
+                child_count,
+            },
+        );
+    }
+    if past_boundary(size, alignment) != 0 {
+        return Result::Err[Compiled, Fault](
+            record_fault(
+                row,
+                LayoutErrorKind::ImplicitPadding {
+                    offset: size,
+                    alignment,
+                    suggested_bytes: alignment -% past_boundary(size, alignment),
+                },
+            ),
+        );
+    }
+    let _ = visiting.pop();
+    let first = nodes.len();
+    for i in 0..own.len() {
+        match own.try_get(i) {
+            Option::Some(node) => nodes.push(node),
+            Option::None => (),
+        }
+    }
+    Result::Ok[Compiled, Fault](Compiled { size, alignment, first, count: own.len() })
+}
+
+fn empty_indices() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+// The layout of the record `root`.
+pub fn compile(in d: Declarations, in root: Slice[u8]) -> Result[WireLayout, LayoutError] {
+    match check(in d) {
+        Result::Err(error) => return Result::Err[WireLayout, LayoutError](error),
+        Result::Ok(_) => (),
+    }
+    let index = match find_record(in d, in root) {
+        Option::Some(i) => i,
+        Option::None => {
+            return Result::Err[WireLayout, LayoutError](
+                LayoutError {
+                    record: copy_bytes(in root),
+                    has_field: false,
+                    field: ChunkSeq::new[u8](),
+                    kind: LayoutErrorKind::UnknownStruct,
+                    detail: copy_bytes(in root),
+                    cycle_names: ChunkSeq::new[u8](),
+                    cycle_ends: ChunkSeq::new[u64](),
+                },
+            );
+        },
+    };
+    let mut visiting = empty_indices();
+    let mut budget = LAYOUT_FIELD_BUDGET;
+    let mut nodes: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    match visit(in d, index, inout visiting, inout budget, inout nodes) {
+        Result::Err(fault) => {
+            let mut error = named_error(in d, fault);
+            match fault.kind {
+                LayoutErrorKind::RecursiveStruct => {
+                    let arena = d.arena.as_slice();
+                    for i in 0..visiting.len() {
+                        let row = d.records
+                            .try_get(visiting.try_get(i).unwrap_or(0))
+                            .unwrap_or(
+                                RecordRow { name_start: 0, name_end: 0, first_field: 0 },
+                            );
+                        error.cycle_names.extend(in arena[row.name_start..row.name_end]);
+                        error.cycle_ends.push(error.cycle_names.len());
+                    }
+                },
+                _ => (),
+            }
+            Result::Err[WireLayout, LayoutError](error)
+        },
+        Result::Ok(done) => {
+            let row = d.records
+                .try_get(index)
+                .unwrap_or(
+                    RecordRow { name_start: 0, name_end: 0, first_field: 0 },
+                );
+            Result::Ok[WireLayout, LayoutError](
+                WireLayout {
+                    arena: copy_bytes(in d.arena.as_slice()),
+                    nodes,
+                    name_start: row.name_start,
+                    name_end: row.name_end,
+                    size: done.size,
+                    alignment: done.alignment,
+                    first: done.first,
+                    count: done.count,
+                },
+            )
+        },
+    }
+}
+
+// The fields of the record itself, in declaration order, are the nodes `first..first + count`.
+pub fn node_at(in layout: WireLayout, index: u64) -> Option[Node] {
+    layout.nodes.try_get(index)
+}
+
+pub fn layout_name(in layout: WireLayout) -> ChunkSeq[u8] {
+    let arena = layout.arena.as_slice();
+    copy_bytes(in arena[layout.name_start..layout.name_end])
+}
+
+pub fn node_name(in layout: WireLayout, node: Node) -> ChunkSeq[u8] {
+    let arena = layout.arena.as_slice();
+    copy_bytes(in arena[node.name_start..node.name_end])
+}
+
+// The child of the record or struct whose nodes are `first..first + count`, by name.
+pub fn child_named(
+    in layout: WireLayout,
+    first: u64,
+    count: u64,
+    in name: Slice[u8],
+) -> Option[u64] {
+    let arena = layout.arena.as_slice();
+    for i in 0..count {
+        match layout.nodes.try_get(first +% i) {
+            Option::Some(node) => {
+                if same_bytes(in arena[node.name_start..node.name_end], in name) {
+                    return Option::Some(first +% i);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn put_quoted(inout buffer: ChunkSeq[u8], in text: Slice[u8]) {
+    buffer.push(ASCII_QUOTE);
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte == ASCII_QUOTE || byte == ASCII_BACKSLASH {
+            buffer.push(ASCII_BACKSLASH);
+        }
+        buffer.push(byte);
+    }
+    buffer.push(ASCII_QUOTE);
+}
+
+// The diagnostic of a refused layout: `wire layout Record.field: ..`.
+pub fn layout_message(in error: LayoutError) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout text, in "wire layout ");
+    text.extend(in error.record.as_slice());
+    if error.has_field {
+        put_text(inout text, in ".");
+        text.extend(in error.field.as_slice());
+    }
+    put_text(inout text, in ": ");
+    match error.kind {
+        LayoutErrorKind::DuplicateDeclaration => put_text(inout text, in "DuplicateDeclaration"),
+        LayoutErrorKind::DuplicateField => put_text(inout text, in "DuplicateField"),
+        LayoutErrorKind::EmptyName => put_text(inout text, in "EmptyName"),
+        LayoutErrorKind::UnknownStruct => {
+            put_text(inout text, in "UnknownStruct(");
+            put_quoted(inout text, in error.detail.as_slice());
+            put_text(inout text, in ")");
+        },
+        LayoutErrorKind::RecursiveStruct => {
+            put_text(inout text, in "RecursiveStruct([");
+            let names = error.cycle_names.as_slice();
+            let mut start: u64 = 0;
+            for i in 0..error.cycle_ends.len() {
+                if i != 0 {
+                    put_text(inout text, in ", ");
+                }
+                let end = error.cycle_ends.try_get(i).unwrap_or(start);
+                put_quoted(inout text, in names[start..end]);
+                start = end;
+            }
+            put_text(inout text, in "])");
+        },
+        LayoutErrorKind::DepthLimit => put_text(inout text, in "DepthLimit"),
+        LayoutErrorKind::ComplexityLimit => put_text(inout text, in "ComplexityLimit"),
+        LayoutErrorKind::InvalidIntegerWidth { bits } => {
+            put_text(inout text, in "InvalidIntegerWidth(");
+            put_decimal(inout text, widen_u64(bits));
+            put_text(inout text, in ")");
+        },
+        LayoutErrorKind::UnsupportedType => {
+            put_text(inout text, in "UnsupportedType(");
+            put_quoted(inout text, in error.detail.as_slice());
+            put_text(inout text, in ")");
+        },
+        LayoutErrorKind::ImplicitPadding { offset, alignment, suggested_bytes } => {
+            put_text(inout text, in "offset ");
+            put_decimal(inout text, offset);
+            put_text(inout text, in " requires alignment ");
+            put_decimal(inout text, alignment);
+            put_text(inout text, in "; add explicit ZeroPad[");
+            put_decimal(inout text, suggested_bytes);
+            put_text(inout text, in "]");
+        },
+        LayoutErrorKind::SizeOverflow => put_text(inout text, in "SizeOverflow"),
+    }
+    text
+}

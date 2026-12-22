@@ -1,0 +1,499 @@
+// Checking a wire layout against the C compiler's: `c_layout_probe` writes a C program that
+// prints how the compiler lays a type out, and `check_c_layout` compares that output.
+
+use self::layout::{FieldKind, WireLayout};
+use self::text::{copy_bytes, put_text, same_bytes};
+
+pub const C_LAYOUT_SCHEMA: Str = "vesper-c-layout/1";
+// Most bytes of probe output that are read.
+pub const MAX_PROBE_OUTPUT: u64 = 65536;
+
+const PROBE_SIZE: Str = "size";
+const PROBE_ALIGN: Str = "align";
+const PROBE_FIELD: Str = "field";
+const STRUCT_PREFIX: Str = "struct ";
+// The line numbers that blame the output as a whole, and its first line.
+const WHOLE_OUTPUT: u64 = 0;
+const SCHEMA_LINE: u64 = 1;
+const FIRST_BODY_LINE: u64 = 2;
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_DOT: u8 = 46;
+const ASCII_DASH: u8 = 45;
+const ASCII_SLASH: u8 = 47;
+const ASCII_SPACE: u8 = 32;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const DECIMAL_BASE: u64 = 10;
+const MAX_U64: u64 = 18446744073709551615;
+// The words of a probe line: `field <path> <offset> <size>`.
+const FIELD_WORDS: u64 = 4;
+const PAIR_WORDS: u64 = 2;
+
+fn is_alpha(b: u8) -> bool {
+    (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z) || (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= ASCII_ZERO && b <= ASCII_NINE
+}
+
+fn is_word_byte(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == ASCII_UNDERSCORE
+}
+
+pub fn c_ident(in s: Slice[u8]) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let first = s.try_get(0).unwrap_or(0);
+    if !is_alpha(first) && first != ASCII_UNDERSCORE {
+        return false;
+    }
+    for i in 1..s.len() {
+        if !is_word_byte(s.try_get(i).unwrap_or(0)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `s` is a normalized relative C header path.
+pub fn header_valid(in s: Slice[u8]) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i > s.len() {
+            break;
+        }
+        if i == s.len() || s.try_get(i).unwrap_or(0) == ASCII_SLASH {
+            let part = s[start..i];
+            if part.is_empty() || same_bytes(in part, in ".".as_bytes()) {
+                return false;
+            }
+            if same_bytes(in part, in "..".as_bytes()) {
+                return false;
+            }
+            for j in 0..part.len() {
+                let b = part.try_get(j).unwrap_or(0);
+                if !is_word_byte(b) && b != ASCII_DOT && b != ASCII_DASH {
+                    return false;
+                }
+            }
+            start = i +% 1;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+// Every field path of a layout with its offset and size, nested structs expanded as
+// `outer.inner`, in declaration order.
+pub copy struct FieldPath {
+    pub path_start: u64,
+    pub path_end: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub struct FieldPaths {
+    pub arena: ChunkSeq[u8],
+    pub rows: ChunkSeq[FieldPath],
+}
+
+fn empty_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn walk_paths(
+    in layout: WireLayout,
+    first: u64,
+    count: u64,
+    base: u64,
+    in prefix: Slice[u8],
+    inout paths: FieldPaths,
+) {
+    let names = layout.arena.as_slice();
+    for i in 0..count {
+        let node = match layout.nodes.try_get(first +% i) {
+            Option::Some(n) => n,
+            Option::None => continue,
+        };
+        let mut path = empty_bytes();
+        if !prefix.is_empty() {
+            path.extend(in prefix);
+            path.push(ASCII_DOT);
+        }
+        path.extend(in names[node.name_start..node.name_end]);
+        let path_start = paths.arena.len();
+        paths.arena.extend(in path.as_slice());
+        paths.rows.push(
+            FieldPath {
+                path_start,
+                path_end: paths.arena.len(),
+                offset: base +% node.offset,
+                size: node.size,
+            },
+        );
+        match node.kind {
+            FieldKind::KindStruct => walk_paths(
+                in layout,
+                node.child_first,
+                node.child_count,
+                base +% node.offset,
+                in path.as_slice(),
+                inout paths,
+            ),
+            _ => (),
+        }
+    }
+}
+
+pub fn field_paths(in layout: WireLayout) -> FieldPaths {
+    let mut paths = FieldPaths { arena: ChunkSeq::new[u8](), rows: ChunkSeq::new[FieldPath]() };
+    walk_paths(in layout, layout.first, layout.count, 0, in "".as_bytes(), inout paths);
+    paths
+}
+
+pub copy enum ProbeRefusal {
+    // The C type is neither an identifier nor `struct identifier`.
+    TypeName,
+    // The include is not a normalized relative path.
+    Include,
+    // A field path is not made of C identifiers; `field` indexes `field_paths`.
+    FieldName {
+        field: u64,
+    },
+}
+
+fn path_is_c(in path: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == ASCII_DOT {
+            if !c_ident(in path[start..i]) {
+                return false;
+            }
+            start = i +% 1;
+        }
+    }
+    c_ident(in path[start..path.len()])
+}
+
+fn put_probe_line(
+    inout source: ChunkSeq[u8],
+    in label: Str,
+    in expression: Str,
+    in c_type: Slice[u8],
+) {
+    put_text(inout source, in "    printf(\"");
+    put_text(inout source, in label);
+    put_text(inout source, in " %zu\\n\", ");
+    put_text(inout source, in expression);
+    source.extend(in c_type);
+    put_text(inout source, in "));\n");
+}
+
+// The C11 source of a program that prints how the C compiler lays out `c_type` (`name` or
+// `struct name`), declared in `include` (a normalized relative path, included with quotes).
+pub fn c_layout_probe(
+    in layout: WireLayout,
+    in c_type: Slice[u8],
+    in include: Slice[u8],
+) -> Result[ChunkSeq[u8], ProbeRefusal] {
+    let prefix = STRUCT_PREFIX.as_bytes();
+    let tagged = c_type.len() >= prefix.len() && same_bytes(in c_type[0..prefix.len()], in prefix);
+    let type_name = if tagged {
+        c_type[prefix.len()..c_type.len()]
+    } else {
+        c_type
+    };
+    if !c_ident(in type_name) {
+        return Result::Err[ChunkSeq[u8], ProbeRefusal](ProbeRefusal::TypeName);
+    }
+    if !header_valid(in include) {
+        return Result::Err[ChunkSeq[u8], ProbeRefusal](ProbeRefusal::Include);
+    }
+    let fields = field_paths(in layout);
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout source, in "#include <stddef.h>\n#include <stdio.h>\n#include \"");
+    source.extend(in include);
+    put_text(inout source, in "\"\nint main(void) {\n    printf(\"");
+    put_text(inout source, in C_LAYOUT_SCHEMA);
+    put_text(inout source, in "\\n\");\n");
+    put_probe_line(inout source, in PROBE_SIZE, in "sizeof(", in c_type);
+    put_probe_line(inout source, in PROBE_ALIGN, in "(size_t)_Alignof(", in c_type);
+    let arena = fields.arena.as_slice();
+    for i in 0..fields.rows.len() {
+        let row = match fields.rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let path = arena[row.path_start..row.path_end];
+        if !path_is_c(in path) {
+            return Result::Err[ChunkSeq[u8], ProbeRefusal](ProbeRefusal::FieldName { field: i });
+        }
+        put_text(inout source, in "    printf(\"");
+        put_text(inout source, in PROBE_FIELD);
+        put_text(inout source, in " ");
+        source.extend(in path);
+        put_text(inout source, in " %zu %zu\\n\", offsetof(");
+        source.extend(in c_type);
+        put_text(inout source, in ", ");
+        source.extend(in path);
+        put_text(inout source, in "), sizeof(((");
+        source.extend(in c_type);
+        put_text(inout source, in " *)0)->");
+        source.extend(in path);
+        put_text(inout source, in "));\n");
+    }
+    put_text(inout source, in "    return 0;\n}\n");
+    Result::Ok[ChunkSeq[u8], ProbeRefusal](source)
+}
+
+// One way the C compiler's layout differs from the wire layout.
+pub copy enum CLayoutMismatch {
+    // The probe output is not what the probe prints. Line 0 means the output as a whole.
+    Malformed {
+        line: u64,
+    },
+    // `sizeof` differs: slice strides would disagree.
+    Size {
+        wire: u64,
+        c: u64,
+    },
+    // C requires a stronger alignment than the wire layout checks for, so a slice the Bridge
+    // accepts could be misaligned for C.
+    Alignment {
+        wire: u64,
+        c: u64,
+    },
+    // `field` indexes `field_paths`.
+    FieldOffset {
+        field: u64,
+        wire: u64,
+        c: u64,
+    },
+    FieldSize {
+        field: u64,
+        wire: u64,
+        c: u64,
+    },
+    // A wire field the probe did not report.
+    MissingField {
+        field: u64,
+    },
+}
+
+copy struct Word {
+    start: u64,
+    end: u64,
+}
+
+copy struct CField {
+    name: Word,
+    offset: u64,
+    size: u64,
+}
+
+fn parse_number(in s: Slice[u8], word: Word) -> Option[u64] {
+    if word.start >= word.end {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in word.start..word.end {
+        let b = s.try_get(i).unwrap_or(0);
+        if !is_digit(b) {
+            return Option::None;
+        }
+        let digit = widen_u64(b -% ASCII_ZERO);
+        if value > (MAX_U64 -% digit) / DECIMAL_BASE {
+            return Option::None;
+        }
+        value = value *% DECIMAL_BASE +% digit;
+    }
+    Option::Some[u64](value)
+}
+
+fn word_is(in s: Slice[u8], word: Word, in text: Str) -> bool {
+    same_bytes(in s[word.start..word.end], in text.as_bytes())
+}
+
+// The words of `start..end`, split at single spaces.
+fn split_words(in s: Slice[u8], start: u64, end: u64) -> ChunkSeq[Word] {
+    let mut words: ChunkSeq[Word] = ChunkSeq::new[Word]();
+    let mut from = start;
+    for i in start..end {
+        if s.try_get(i).unwrap_or(0) == ASCII_SPACE {
+            words.push(Word { start: from, end: i });
+            from = i +% 1;
+        }
+    }
+    words.push(Word { start: from, end });
+    words
+}
+
+fn word_at(in words: Slice[Word], index: u64) -> Word {
+    words.try_get(index).unwrap_or(Word { start: 0, end: 0 })
+}
+
+fn refused(line: u64) -> ChunkSeq[CLayoutMismatch] {
+    let mut problems: ChunkSeq[CLayoutMismatch] = ChunkSeq::new[CLayoutMismatch]();
+    problems.push(CLayoutMismatch::Malformed { line });
+    problems
+}
+
+// Compare probe output with the wire layout: every mismatch, and none when they agree.
+pub fn check_c_layout(in layout: WireLayout, in output: Slice[u8]) -> ChunkSeq[CLayoutMismatch] {
+    if output.len() > MAX_PROBE_OUTPUT {
+        return refused(WHOLE_OUTPUT);
+    }
+    let mut has_size = false;
+    let mut c_size: u64 = 0;
+    let mut has_align = false;
+    let mut c_align: u64 = 0;
+    let mut c_fields: ChunkSeq[CField] = ChunkSeq::new[CField]();
+    let mut position: u64 = 0;
+    let mut line: u64 = SCHEMA_LINE;
+    while position < output.len() {
+        let start = position;
+        while position < output.len() && output.try_get(position).unwrap_or(0) != ASCII_LF {
+            position = position +% 1;
+        }
+        let mut end = position;
+        if position < output.len() {
+            if end > start && output.try_get(end -% 1).unwrap_or(0) == ASCII_CR {
+                end = end -% 1;
+            }
+            position = position +% 1;
+        }
+        if line == SCHEMA_LINE {
+            if !same_bytes(in output[start..end], in C_LAYOUT_SCHEMA.as_bytes()) {
+                return refused(SCHEMA_LINE);
+            }
+        } else if start < end {
+            let words = split_words(in output, start, end);
+            let head = word_at(in words.as_slice(), 0);
+            if words.len() == PAIR_WORDS && word_is(in output, head, in PROBE_SIZE) && !has_size {
+                match parse_number(in output, word_at(in words.as_slice(), 1)) {
+                    Option::Some(v) => c_size = v,
+                    Option::None => return refused(line),
+                }
+                has_size = true;
+            } else if words.len() == PAIR_WORDS
+                && word_is(in output, head, in PROBE_ALIGN)
+                && !has_align
+            {
+                match parse_number(in output, word_at(in words.as_slice(), 1)) {
+                    Option::Some(v) => c_align = v,
+                    Option::None => return refused(line),
+                }
+                has_align = true;
+            } else if words.len() == FIELD_WORDS && word_is(in output, head, in PROBE_FIELD) {
+                let name = word_at(in words.as_slice(), 1);
+                for i in 0..c_fields.len() {
+                    match c_fields.try_get(i) {
+                        Option::Some(seen) => {
+                            if same_bytes(
+                                in output[seen.name.start..seen.name.end],
+                                in output[name.start..name.end],
+                            ) {
+                                return refused(line);
+                            }
+                        },
+                        Option::None => (),
+                    }
+                }
+                let offset = match parse_number(in output, word_at(in words.as_slice(), 2)) {
+                    Option::Some(v) => v,
+                    Option::None => return refused(line),
+                };
+                let size = match parse_number(in output, word_at(in words.as_slice(), 3)) {
+                    Option::Some(v) => v,
+                    Option::None => return refused(line),
+                };
+                c_fields.push(CField { name, offset, size });
+            } else {
+                return refused(line);
+            }
+        }
+        line = line +% 1;
+    }
+    if line == SCHEMA_LINE {
+        return refused(SCHEMA_LINE);
+    }
+    if !has_size || !has_align {
+        return refused(WHOLE_OUTPUT);
+    }
+    let mut problems: ChunkSeq[CLayoutMismatch] = ChunkSeq::new[CLayoutMismatch]();
+    if c_size != layout.size {
+        problems.push(CLayoutMismatch::Size { wire: layout.size, c: c_size });
+    }
+    if c_align > layout.alignment {
+        problems.push(CLayoutMismatch::Alignment { wire: layout.alignment, c: c_align });
+    }
+    let wire = field_paths(in layout);
+    let arena = wire.arena.as_slice();
+    for i in 0..wire.rows.len() {
+        let row = match wire.rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let mut found = false;
+        for k in 0..c_fields.len() {
+            match c_fields.try_get(k) {
+                Option::Some(reported) => {
+                    if !found
+                        && same_bytes(
+                            in output[reported.name.start..reported.name.end],
+                            in arena[row.path_start..row.path_end],
+                        )
+                    {
+                        found = true;
+                        if reported.offset != row.offset {
+                            problems.push(
+                                CLayoutMismatch::FieldOffset {
+                                    field: i,
+                                    wire: row.offset,
+                                    c: reported.offset,
+                                },
+                            );
+                        }
+                        if reported.size != row.size {
+                            problems.push(
+                                CLayoutMismatch::FieldSize {
+                                    field: i,
+                                    wire: row.size,
+                                    c: reported.size,
+                                },
+                            );
+                        }
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        if !found {
+            problems.push(CLayoutMismatch::MissingField { field: i });
+        }
+    }
+    problems
+}
+
+pub fn field_path(in fields: FieldPaths, index: u64) -> ChunkSeq[u8] {
+    match fields.rows.try_get(index) {
+        Option::Some(row) => {
+            let arena = fields.arena.as_slice();
+            copy_bytes(in arena[row.path_start..row.path_end])
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}

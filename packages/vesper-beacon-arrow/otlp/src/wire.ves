@@ -2,10 +2,12 @@ use @vesper/beacon-arrow::proto::{
     FIXED32_BYTES,
     FIXED64_BYTES,
     PB_OK,
+    RECURSION_LIMIT,
     WIRE_FIXED32,
     WIRE_FIXED64,
     WIRE_LEN,
     WIRE_VARINT,
+    is_utf8,
     key,
     put_varint,
     read_key,
@@ -14,9 +16,12 @@ use @vesper/beacon-arrow::proto::{
     skip_field,
     varint_len,
 };
-use self::{Error, NONE, Node, Otlp, node, otlp_bytes, otlp_child, otlp_number};
+use self::{Error, ExportResult, NONE, Node, Otlp, insert, node, set_bytes, set_number};
 use self::schema::{Kind, Rule, message, spec};
 
+const VARINT_PAYLOAD_BITS: u64 = 7;
+const VARINT_PAYLOAD_MASK: u64 = 127;
+const VARINT_CONTINUE: u64 = 128;
 const MASK32: u64 = 4294967295;
 const SIGN32: u64 = 2147483648;
 const MAGNITUDE64: u64 = 9223372036854775807;
@@ -101,32 +106,122 @@ pub fn decode(inout m: Otlp, parent: u64, in bytes: Slice[u8], depth: u64) eff [
             if s.rule == Rule::Packed {
                 while start < stop {
                     let n = number(in bytes, stop, inout start, s.kind);
-                    otlp_number(inout m, parent, tag, n);
+                    set_number(inout m, parent, tag, s, n);
                 }
             } else if message(s.kind) {
                 if depth == 0 {
                     Fail::raise(Error::TooDeep);
                 }
-                let child = otlp_child(inout m, parent, tag);
+                let child = insert(inout m, parent, tag, s);
                 decode(inout m, child, in bytes[start..stop], depth -% 1);
             } else {
                 expect(s.kind == Kind::Text || s.kind == Kind::Bytes);
-                otlp_bytes(inout m, parent, tag, in bytes[start..stop]);
+                set_bytes(inout m, parent, tag, s, in bytes[start..stop]);
             }
         } else {
             expect(wire == wire_type(s.kind));
             let value = number(in bytes, end, inout at, s.kind);
-            otlp_number(inout m, parent, tag, value);
+            set_number(inout m, parent, tag, s, value);
         }
     }
 }
 
+// The kind of the next known field of a message of kind `parent`, `at` at its
+// value and its wire type checked. Unknown fields are skipped. `Kind::Unknown`
+// marks the end of the message.
+fn known(in bytes: Slice[u8], inout at: u64, parent: u64, depth: u64) -> u64 eff [Fail[Error]] {
+    let end = bytes.len();
+    while at < end {
+        let mut tag: u64 = 0;
+        let mut wire: u64 = 0;
+        expect(read_key(in bytes, end, inout at, inout tag, inout wire) == PB_OK);
+        let kind = spec(parent, tag).kind;
+        if kind != Kind::Unknown {
+            expect(wire == wire_type(kind));
+            return kind;
+        }
+        let skipped = skip_field(in bytes, end, inout at, tag, wire, depth);
+        expect(skipped == PB_OK);
+    }
+    Kind::Unknown
+}
+
+// The message nodes a tree of the response would hold after one more, which
+// the field limit bounds.
+fn count_node(nodes: u64, limit: u64) -> u64 eff [Fail[Error]] {
+    let more = nodes +% 1;
+    if more > limit {
+        Fail::raise(Error::TooLarge);
+    }
+    more
+}
+
+// The partial success of an export response, read without building its
+// message tree. Occurrences of the partial success merge and the last value of
+// each of its fields wins. `limit` bounds the fields as the tree's node limit
+// does.
+pub fn scan_export_result(in bytes: Slice[u8], limit: u64) -> ExportResult eff [Fail[Error]] {
+    let mut nodes: u64 = 0;
+    let mut seen = false;
+    let mut counted = false;
+    let mut warned = false;
+    let mut rejected: i64 = 0;
+    // Where the last warning lies.
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        if known(in bytes, inout at, Kind::Response, RECURSION_LIMIT) == Kind::Unknown {
+            break;
+        }
+        let mut inner: u64 = 0;
+        let mut end: u64 = 0;
+        expect(read_len(in bytes, bytes.len(), inout at, inout inner, inout end) == PB_OK);
+        if !seen {
+            nodes = count_node(nodes, limit);
+            seen = true;
+        }
+        loop {
+            let kind = known(in bytes[0..end], inout inner, Kind::Partial, RECURSION_LIMIT -% 1);
+            if kind == Kind::Unknown {
+                break;
+            }
+            if kind == Kind::Int64 {
+                let value = number(in bytes, end, inout inner, kind);
+                if !counted {
+                    nodes = count_node(nodes, limit);
+                    counted = true;
+                }
+                rejected = wrapping_i64(value);
+            } else {
+                let mut start: u64 = 0;
+                let mut stop: u64 = 0;
+                expect(read_len(in bytes, end, inout inner, inout start, inout stop) == PB_OK);
+                expect(is_utf8(in bytes, start, stop));
+                if !warned {
+                    nodes = count_node(nodes, limit);
+                    warned = true;
+                }
+                first = start;
+                last = stop;
+            }
+        }
+    }
+    let mut warning = ChunkSeq::new[u8]();
+    if warned {
+        warning.extend(in bytes[first..last]);
+    }
+    ExportResult { partial: seen, rejected, warning }
+}
+
 fn varint(inout dst: ChunkSeq[u8], value: u64, limit: u64) eff [Fail[Error]] {
-    let mut at = dst.len();
-    let n = varint_len(value);
-    room(n, at, limit);
-    dst.resize(at +% n, 0);
-    put_varint(inout dst.as_slice_mut(), inout at, value);
+    room(varint_len(value), dst.len(), limit);
+    let mut rest = value;
+    while rest >= VARINT_CONTINUE {
+        dst.push(wrapping_u8((rest & VARINT_PAYLOAD_MASK) | VARINT_CONTINUE));
+        rest = rest >> VARINT_PAYLOAD_BITS;
+    }
+    dst.push(wrapping_u8(rest));
 }
 
 fn blob(inout dst: ChunkSeq[u8], in data: Slice[u8], limit: u64) eff [Fail[Error]] {

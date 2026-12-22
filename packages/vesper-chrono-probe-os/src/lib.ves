@@ -1,0 +1,168 @@
+// The Linux mechanisms tracked arenas do not rely on. A probe of the soft-dirty
+// bits clears them for the whole process, which is why arenas protect their own
+// mappings instead.
+use @vesper/chrono-region::{region_base, region_free, region_new, region_page_size, region_write};
+use @vesper/chrono-watch::{WatchStart, watch_end, watch_start, watch_take};
+
+pub const TRACKING_USERFAULTFD: u64 = 0;
+pub const TRACKING_MPROTECT: u64 = 1;
+pub const TRACKING_SOFT_DIRTY: u64 = 2;
+pub const TRACKING_MACH_VM_COPY: u64 = 3;
+pub const TRACKING_WINDOWS_WRITE_WATCH: u64 = 4;
+
+// What a probe found for one mechanism.
+pub copy struct TrackingProbe {
+    pub mechanism: u64,
+    // The mechanism recorded, or isolated, the write made to it.
+    pub permitted: bool,
+    // The probe ran the mechanism far enough to make that write.
+    pub exercised: bool,
+    // Tracked arenas rely on it on this host.
+    pub used: bool,
+    // The system's error number when a call failed, or 0.
+    pub error: u64,
+}
+
+const CLEAR_REFS_PATH: Str = "/proc/self/clear_refs";
+const PAGEMAP_PATH: Str = "/proc/self/pagemap";
+// Written to `clear_refs` to clear the soft-dirty bits: "4".
+const CLEAR_SOFT_DIRTY: u8 = 52;
+const PAGEMAP_ENTRY_BYTES: u64 = 8;
+const PAGEMAP_ENTRY_READ: i64 = 8;
+// The soft-dirty bit of a pagemap entry.
+const SOFT_DIRTY_SHIFT: u32 = 55;
+const EIO: u64 = 5;
+
+fn errno_of(error: i32) -> u64 {
+    wrapping_u64(widen_i64(error))
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(len, 0);
+    bytes
+}
+
+fn write_one(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(1);
+    region_write(handle, 0, in byte.as_slice())
+}
+
+fn watched(mechanism: u64, handle: u64) -> TrackingProbe eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    let failed = TrackingProbe {
+        mechanism,
+        permitted: false,
+        exercised: false,
+        used: false,
+        error: 0,
+    };
+    let watch = match watch_start(region_base(handle), region_page_size()) {
+        WatchStart::Ready(watch) => watch,
+        WatchStart::Unavailable(code) => {
+            let mut probe = failed;
+            probe.error = widen_u64(code);
+            return probe;
+        },
+        WatchStart::SetupFailed(code) => {
+            let mut probe = failed;
+            probe.error = widen_u64(code);
+            return probe;
+        },
+    };
+    let written = write_one(handle);
+    let (first_error, first) = watch_take(in watch);
+    let (second_error, second) = watch_take(in watch);
+    let _ = watch_end(in watch);
+    let once = first.len() == 1 && first.try_get(0).unwrap_or(1) == 0 && second.len() == 0;
+    TrackingProbe {
+        mechanism,
+        permitted: written == 0 && first_error == 0 && second_error == 0 && once,
+        exercised: true,
+        used: false,
+        error: widen_u64(first_error),
+    }
+}
+
+// The descriptor and error number of opening `path`.
+fn open(in path: Slice[u8], flags: i32) -> (i32, i32) eff [Ffi[ProbeSys]] {
+    match ProbeSys::open(in path, flags, 0) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => (-1i32, wrapping_i32(EIO)),
+    }
+}
+
+// The pagemap entry of the page at `address`.
+fn pagemap_entry(fd: i32, address: u64, page: u64) -> Result[u64, u64] eff [Ffi[ProbeSys]] {
+    let mut bytes = zeros(PAGEMAP_ENTRY_BYTES);
+    let index = wrapping_shr_u64(address, trailing_zeros_u64(page));
+    let offset = wrapping_i64(index *% PAGEMAP_ENTRY_BYTES);
+    let (got, error) = ProbeSys::pread(fd, inout bytes.as_slice_mut(), offset);
+    if got != PAGEMAP_ENTRY_READ {
+        return Result::Err(if got < 0 { errno_of(error) } else { EIO });
+    }
+    Result::Ok(bytes.try_read_u64_le(0).unwrap_or(0))
+}
+
+fn clear_soft_dirty() -> u64 eff [Ffi[ProbeSys]] {
+    let (fd, error) = open(in CLEAR_REFS_PATH.as_bytes(), ProbeSys::O_WRONLY);
+    if fd < 0 {
+        return errno_of(error);
+    }
+    let mut four = ChunkSeq::new[u8]();
+    four.push(CLEAR_SOFT_DIRTY);
+    let (wrote, write_error) = ProbeSys::write(fd, in four.as_slice());
+    let _ = ProbeSys::close(fd);
+    if wrote == 1 {
+        0
+    } else if wrote < 0 {
+        errno_of(write_error)
+    } else {
+        EIO
+    }
+}
+
+// Whether a write after `clear_refs` sets the page's soft-dirty bit.
+fn soft_dirty_bit(handle: u64) -> Result[bool, u64] eff [Ffi[ProbeSys], Ffi[TrackedSys]] {
+    let page = region_page_size();
+    let address = region_base(handle);
+    // The page is present before its bit is cleared.
+    let _ = write_one(handle);
+    let cleared_error = clear_soft_dirty();
+    if cleared_error != 0 {
+        return Result::Err(cleared_error);
+    }
+    let (fd, error) = open(in PAGEMAP_PATH.as_bytes(), ProbeSys::O_RDONLY);
+    if fd < 0 {
+        return Result::Err(errno_of(error));
+    }
+    let before = pagemap_entry(fd, address, page);
+    let _ = write_one(handle);
+    let after = pagemap_entry(fd, address, page);
+    let _ = ProbeSys::close(fd);
+    let clear = wrapping_shr_u64(before?, SOFT_DIRTY_SHIFT) & 1 == 0;
+    let set = wrapping_shr_u64(after?, SOFT_DIRTY_SHIFT) & 1 == 1;
+    Result::Ok(clear && set)
+}
+
+fn soft_dirty(handle: u64) -> TrackingProbe eff [Ffi[ProbeSys], Ffi[TrackedSys]] {
+    let (permitted, error) = match soft_dirty_bit(handle) {
+        Result::Ok(tracked) => (tracked, 0),
+        Result::Err(error) => (false, error),
+    };
+    TrackingProbe { mechanism: TRACKING_SOFT_DIRTY, permitted, exercised: true, used: false, error }
+}
+
+// Appends this system's probes, each on a fresh page.
+pub fn optional_probes(inout probes: ChunkSeq[TrackingProbe])
+    eff [Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
+    let mut handle: u64 = 0;
+    if region_new(region_page_size(), inout handle) == 0 {
+        probes.push(watched(TRACKING_USERFAULTFD, handle));
+        let _ = region_free(handle);
+    }
+    if region_new(region_page_size(), inout handle) == 0 {
+        probes.push(soft_dirty(handle));
+        let _ = region_free(handle);
+    }
+}

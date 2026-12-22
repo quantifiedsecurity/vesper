@@ -1,0 +1,244 @@
+// Building and reading the golden rows, and the tally of the comparisons.
+
+use @vesper-std/fs::{IoError, write_stderr};
+
+// Differences reported in full before the rest are only counted.
+const REPORTED_FAILURES: u64 = 12;
+const DECIMAL_RADIX: u64 = 10;
+const HEX_RADIX: u8 = 16;
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const ASCII_MINUS: u8 = 45;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_N: u8 = 110;
+const ASCII_LOWER_R: u8 = 114;
+const ASCII_LOWER_T: u8 = 116;
+const HEX_DIGITS: Str = "0123456789abcdef";
+
+// Bytes `start..end` of the golden.
+pub copy struct Range {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Tally {
+    pub failures: u64,
+    pub checks: u64,
+}
+
+pub fn new_tally() -> Tally {
+    Tally { failures: 0, checks: 0 }
+}
+
+pub fn put(inout buffer: ChunkSeq[u8], in text: Str) {
+    buffer.extend(in text.as_bytes());
+}
+
+// Total division, since the divisor is only known at run time.
+fn quotient(n: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 0;
+    }
+    n / d
+}
+
+pub fn put_number(inout buffer: ChunkSeq[u8], value: u64) {
+    let mut divisor: u64 = 1;
+    while quotient(value, divisor) >= DECIMAL_RADIX {
+        divisor = divisor *% DECIMAL_RADIX;
+    }
+    while divisor != 0 {
+        let digit = quotient(value, divisor) % DECIMAL_RADIX;
+        buffer.push(ASCII_ZERO +% wrapping_u8(digit));
+        divisor = divisor / DECIMAL_RADIX;
+    }
+}
+
+pub fn put_signed(inout buffer: ChunkSeq[u8], value: i64) {
+    if value < 0 {
+        buffer.push(ASCII_MINUS);
+        put_number(inout buffer, 0 -% wrapping_u64(value));
+    } else {
+        put_number(inout buffer, wrapping_u64(value));
+    }
+}
+
+pub fn put_flag(inout buffer: ChunkSeq[u8], value: bool) {
+    put_number(inout buffer, if value { 1 } else { 0 });
+}
+
+pub fn put_hex(inout buffer: ChunkSeq[u8], in bytes: Slice[u8]) {
+    let digits = HEX_DIGITS.as_bytes();
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        buffer.push(digits.try_get(widen_u64(byte / HEX_RADIX)).unwrap_or(0));
+        buffer.push(digits.try_get(widen_u64(byte % HEX_RADIX)).unwrap_or(0));
+    }
+}
+
+pub fn equal(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i).unwrap_or(0) != right.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is(in bytes: Slice[u8], in text: Str) -> bool {
+    equal(in bytes, in text.as_bytes())
+}
+
+// The golden escapes backslash, tab, line feed and carriage return.
+pub fn escape(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut escaped: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte == ASCII_BACKSLASH {
+            escaped.push(ASCII_BACKSLASH);
+            escaped.push(ASCII_BACKSLASH);
+        } else if byte == ASCII_TAB {
+            escaped.push(ASCII_BACKSLASH);
+            escaped.push(ASCII_LOWER_T);
+        } else if byte == ASCII_LF {
+            escaped.push(ASCII_BACKSLASH);
+            escaped.push(ASCII_LOWER_N);
+        } else if byte == ASCII_CR {
+            escaped.push(ASCII_BACKSLASH);
+            escaped.push(ASCII_LOWER_R);
+        } else {
+            escaped.push(byte);
+        }
+    }
+    escaped
+}
+
+pub fn unescape(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut plain: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while i < text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte == ASCII_BACKSLASH {
+            i = i +% 1;
+            let code = text.try_get(i).unwrap_or(0);
+            if code == ASCII_LOWER_T {
+                plain.push(ASCII_TAB);
+            } else if code == ASCII_LOWER_N {
+                plain.push(ASCII_LF);
+            } else if code == ASCII_LOWER_R {
+                plain.push(ASCII_CR);
+            } else {
+                plain.push(code);
+            }
+        } else {
+            plain.push(byte);
+        }
+        i = i +% 1;
+    }
+    plain
+}
+
+// The pieces of `whole` between occurrences of `separator`.
+pub fn split(in bytes: Slice[u8], whole: Range, separator: u8) -> ChunkSeq[Range] {
+    let mut pieces: ChunkSeq[Range] = ChunkSeq::new[Range]();
+    let mut start = whole.start;
+    for i in whole.start..whole.end {
+        if bytes.try_get(i).unwrap_or(0) == separator {
+            pieces.push(Range { start, end: i });
+            start = i +% 1;
+        }
+    }
+    pieces.push(Range { start, end: whole.end });
+    pieces
+}
+
+pub fn piece(in pieces: ChunkSeq[Range], index: u64) -> Range {
+    pieces.try_get(index).unwrap_or(Range { start: 0, end: 0 })
+}
+
+// The decimal number at `range`; a golden number always fits.
+pub fn number(in bytes: Slice[u8], range: Range) -> u64 {
+    let mut value: u64 = 0;
+    for i in range.start..range.end {
+        let byte = bytes.try_get(i).unwrap_or(ASCII_ZERO);
+        value = value *% DECIMAL_RADIX +% widen_u64(byte -% ASCII_ZERO);
+    }
+    value
+}
+
+fn hex_value(byte: u8) -> u8 {
+    if byte <= ASCII_NINE {
+        byte -% ASCII_ZERO
+    } else {
+        byte -% ASCII_LOWER_A +% wrapping_u8(DECIMAL_RADIX)
+    }
+}
+
+pub fn from_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while i +% 1 < bytes.len() {
+        let high = hex_value(bytes.try_get(i).unwrap_or(0));
+        let low = hex_value(bytes.try_get(i +% 1).unwrap_or(0));
+        decoded.push(high *% HEX_RADIX +% low);
+        i = i +% 2;
+    }
+    decoded
+}
+
+fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in line);
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Compare `got` with the recorded `expected` for the golden row at `line`.
+pub fn same(inout tally: Tally, in name: Str, line: u64, in got: Slice[u8], in expected: Slice[u8])
+    eff [Ffi[StdFs]] {
+    tally.checks = tally.checks +% 1;
+    if !equal(in got, in expected) {
+        tally.failures = tally.failures +% 1;
+        if tally.failures <= REPORTED_FAILURES {
+            let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put(inout report, in name);
+            put(inout report, in " line ");
+            put_number(inout report, line);
+            put(inout report, in ": got ");
+            report.extend(in got);
+            put(inout report, in "\nexpected ");
+            report.extend(in expected);
+            say(in report.as_slice());
+        }
+    }
+}
+
+pub fn expect(inout tally: Tally, in name: Str, holds: bool) eff [Ffi[StdFs]] {
+    tally.checks = tally.checks +% 1;
+    if !holds {
+        tally.failures = tally.failures +% 1;
+        let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout report, in "expectation failed: ");
+        put(inout report, in name);
+        say(in report.as_slice());
+    }
+}
+
+pub fn summary(in tally: Tally) eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_number(inout line, tally.checks);
+    put(inout line, in " comparisons, ");
+    put_number(inout line, tally.failures);
+    put(inout line, in " differences");
+    say(in line.as_slice());
+}

@@ -1,0 +1,1154 @@
+// Per-assumption boundary checks. A `.vsys` signature states assumptions C cannot express: a
+// borrowed pointer is non-null, aligned, names exactly one element (or `length` elements), does
+// not alias a written borrow and is not retained. Some can be checked numerically before the
+// call or on its return; others cannot be checked at all. Each is reported separately.
+//
+// Checks are numeric only: an address range is never dereferenced here. Guard bytes are read by
+// the caller, which owns the memory; this module only compares what it is given.
+
+use self::abi::{mapping_element, pointee_alignment, pointee_size};
+use self::arith::{quotient, remainder};
+use self::descriptor::{Function, Library, ParameterType, Span, ValueType, parameter_at};
+use self::types::{Access, HandleAccess, pointer_writes, scalar_bytes};
+use self::value::{ValidationError, validate};
+
+// Largest accepted guard observation.
+pub const MAX_GUARD_BYTES: u64 = 4096;
+
+const MAX_U64: u64 = 18446744073709551615;
+// The largest byte range a borrowed slice may span.
+const MAX_SLICE_BYTES: u64 = 9223372036854775807;
+
+// Where an assumption applies.
+pub copy enum Position {
+    // The call as a whole (argument count).
+    Call,
+    // One declared parameter, by index.
+    Argument {
+        index: u64,
+    },
+    // The foreign return value.
+    Return,
+}
+
+// One assumption a `.vsys` signature makes at the foreign boundary.
+pub copy enum Assumption {
+    // The argument list matches the declared parameters in count and kind.
+    ArgumentShape,
+    // A scalar, bool or enum carrier holds a valid bit pattern.
+    ValidBits,
+    // A borrowed pointer, or a returned `Ptr[T]`, is not null.
+    NonNull,
+    // The address is aligned for its element or pointee.
+    Aligned,
+    // The borrowed byte range neither wraps the address space nor exceeds `i64::MAX` bytes.
+    InBounds,
+    // The range does not overlap another borrowed range when either is written.
+    Disjoint,
+    // The callee touched only the one element a single pointer names.
+    SingleElement,
+    // The callee stayed within the declared slice length.
+    WithinLength,
+    // The returned pointer does not lie inside this `nocapture` borrow.
+    NoCaptureViaReturn,
+    // The callee keeps no copy of this pointer after it returns.
+    NoRetention,
+}
+
+// When an assumption can be checked.
+pub copy enum Checkability {
+    // By `check_arguments` and `prepare_call`.
+    BeforeCall,
+    // By `check_boundary` from the returned bits.
+    AfterReturn,
+    // After return, only when the caller supplies a guard observation.
+    WithGuard,
+    // Never at the boundary; it stays a declared assumption.
+    Unverifiable,
+}
+
+// Why an assumption does not apply to a call, or was not checked.
+pub copy enum Reason {
+    NothingBorrowed,
+    NothingReturned,
+    NoneSlice,
+    Null,
+    Misaligned,
+    OutOfBounds,
+    EmptySlice,
+    EmptyBuffer,
+    OptionSlice,
+    NonePointer,
+    OptionPointer,
+    StrayGuard,
+    NoGuard,
+    ManyGuards,
+    Retention,
+    MalformedGuard,
+    OversizedGuard,
+}
+
+pub fn reason_text(reason: Reason) -> Str {
+    match reason {
+        Reason::NothingBorrowed => "no memory was borrowed",
+        Reason::NothingReturned => "no non-null pointer was returned",
+        Reason::NoneSlice => "None: a null pointer with length 0",
+        Reason::Null => "null",
+        Reason::Misaligned => "misaligned",
+        Reason::OutOfBounds => "out of bounds",
+        Reason::EmptySlice => "empty slice",
+        Reason::EmptyBuffer => "empty buffer",
+        Reason::OptionSlice => "Option[CSlice] admits null",
+        Reason::NonePointer => "None: a null Option[T]",
+        Reason::OptionPointer => "Option[T] admits null",
+        Reason::StrayGuard => "a guard observation names no borrowed argument; ignored",
+        Reason::NoGuard => "no guard observation supplied",
+        Reason::ManyGuards => "more than one guard observation for this argument",
+        Reason::Retention => "retention after return is not observable at a call boundary",
+        Reason::MalformedGuard => "malformed guard observation: empty, or lengths differ",
+        Reason::OversizedGuard => "guard observation exceeds 4096 bytes",
+    }
+}
+
+pub copy enum Outcome {
+    Held,
+    Violated(ValidationError),
+    NotApplicable(Reason),
+    // Applicable but not checked (no guard supplied, or never observable).
+    Unchecked(Reason),
+}
+
+// An assumption a function's signature declares, and when it is checkable.
+pub copy struct DeclaredAssumption {
+    pub position: Position,
+    // The parameter name of an argument position, empty otherwise.
+    pub parameter: Span,
+    pub assumption: Assumption,
+    pub checkability: Checkability,
+}
+
+// The result of checking one assumption at one call.
+pub copy struct AssumptionCheck {
+    pub position: Position,
+    pub parameter: Span,
+    pub assumption: Assumption,
+    pub outcome: Outcome,
+}
+
+// Every assumption checked at one call, in parameter order.
+pub struct BoundaryReport {
+    pub checks: ChunkSeq[AssumptionCheck],
+}
+
+pub copy enum RawArgument {
+    // Exact-width bit representation, never a prevalidated bool or enum.
+    RawBits {
+        bits: u64,
+    },
+    // Element count, not byte count. Numeric checks do not prove an allocation exists.
+    RawSlice {
+        address: u64,
+        length: u64,
+    },
+    // Address of exactly one pointee (`0` only for a declared `Option[T]`).
+    RawPointer {
+        address: u64,
+    },
+}
+
+pub copy struct GuardRow {
+    pub argument: u64,
+    pub before_start: u64,
+    pub before_len: u64,
+    pub after_start: u64,
+    pub after_len: u64,
+}
+
+// Bytes just past borrowed ranges, read by the caller immediately before and immediately after
+// the call. For a single pointer the guard starts at `address + size`, for a slice at
+// `address + length * element_size`. The borrow must sit inside a larger allocation the caller
+// owns, so that the guard bytes are its own memory.
+pub struct Guards {
+    pub rows: ChunkSeq[GuardRow],
+    pub bytes: ChunkSeq[u8],
+}
+
+pub fn guards_new() -> Guards {
+    Guards { rows: ChunkSeq::new[GuardRow](), bytes: ChunkSeq::new[u8]() }
+}
+
+pub fn observe_guard(
+    inout g.{rows, bytes}: Guards,
+    argument: u64,
+    in before: Slice[u8],
+    in after: Slice[u8],
+) {
+    let before_start = g.bytes.len();
+    g.bytes.extend(in before);
+    let after_start = g.bytes.len();
+    g.bytes.extend(in after);
+    g.rows.push(
+        GuardRow {
+            argument,
+            before_start,
+            before_len: before.len(),
+            after_start,
+            after_len: after.len(),
+        },
+    );
+}
+
+fn equal_position(a: Position, b: Position) -> bool {
+    match a {
+        Position::Call => match b {
+            Position::Call => true,
+            _ => false,
+        },
+        Position::Argument { index } => match b {
+            Position::Argument { index: other } => index == other,
+            _ => false,
+        },
+        Position::Return => match b {
+            Position::Return => true,
+            _ => false,
+        },
+    }
+}
+
+fn assumption_rank(a: Assumption) -> u64 {
+    match a {
+        Assumption::ArgumentShape => 0,
+        Assumption::ValidBits => 1,
+        Assumption::NonNull => 2,
+        Assumption::Aligned => 3,
+        Assumption::InBounds => 4,
+        Assumption::Disjoint => 5,
+        Assumption::SingleElement => 6,
+        Assumption::WithinLength => 7,
+        Assumption::NoCaptureViaReturn => 8,
+        Assumption::NoRetention => 9,
+    }
+}
+
+pub fn outcome_violated(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Violated(_) => true,
+        _ => false,
+    }
+}
+
+pub fn outcome_unchecked(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Unchecked(_) => true,
+        _ => false,
+    }
+}
+
+pub fn violation_count(in report: BoundaryReport) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..report.checks.len() {
+        match report.checks.try_get(i) {
+            Option::Some(c) => {
+                if outcome_violated(c.outcome) {
+                    count = count +% 1;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    count
+}
+
+pub fn unchecked_count(in report: BoundaryReport) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..report.checks.len() {
+        match report.checks.try_get(i) {
+            Option::Some(c) => {
+                if outcome_unchecked(c.outcome) {
+                    count = count +% 1;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    count
+}
+
+// Whether no assumption was violated. Unchecked assumptions do not count as violations.
+pub fn holds(in report: BoundaryReport) -> bool {
+    violation_count(in report) == 0
+}
+
+// The outcome of one assumption at one position, if it was reported.
+pub fn outcome_of(
+    in report: BoundaryReport,
+    position: Position,
+    assumption: Assumption,
+) -> Option[Outcome] {
+    for i in 0..report.checks.len() {
+        match report.checks.try_get(i) {
+            Option::Some(c) => {
+                if equal_position(c.position, position)
+                    && assumption_rank(c.assumption) == assumption_rank(assumption)
+                {
+                    return Option::Some[Outcome](c.outcome);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+pub copy struct Violation {
+    pub position: Position,
+    pub error: ValidationError,
+}
+
+pub fn first_violation(in report: BoundaryReport) -> Option[Violation] {
+    for i in 0..report.checks.len() {
+        match report.checks.try_get(i) {
+            Option::Some(c) => {
+                match c.outcome {
+                    Outcome::Violated(error) =>
+                        return Option::Some[Violation](
+                            Violation { position: c.position, error },
+                        ),
+                    _ => (),
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn no_name() -> Span {
+    Span { start: 0, end: 0 }
+}
+
+fn push_declared(
+    inout declared: ChunkSeq[DeclaredAssumption],
+    position: Position,
+    parameter: Span,
+    assumption: Assumption,
+    checkability: Checkability,
+) {
+    declared.push(DeclaredAssumption { position, parameter, assumption, checkability });
+}
+
+// Every assumption this signature makes, and when each can be checked.
+pub fn assumptions(in library: Library, f: Function) -> ChunkSeq[DeclaredAssumption] {
+    let mut declared: ChunkSeq[DeclaredAssumption] = ChunkSeq::new[DeclaredAssumption]();
+    push_declared(
+        inout declared,
+        Position::Call,
+        no_name(),
+        Assumption::ArgumentShape,
+        Checkability::BeforeCall,
+    );
+    let returns_pointer = match f.result {
+        ValueType::ValueAddress { pointee: _, nullable: _ } => true,
+        _ => false,
+    };
+    for i in 0..f.parameter_count {
+        let p = match parameter_at(in library, f, i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let at = Position::Argument { index: i };
+        let name = p.name;
+        let before = Checkability::BeforeCall;
+        match p.ty {
+            ParameterType::ByValue(_) =>
+                push_declared(inout declared, at, name, Assumption::ValidBits, before),
+            ParameterType::ByHandle { name: _, access: _ } => {
+                push_declared(inout declared, at, name, Assumption::ValidBits, before);
+                match mapping_element(in library, f, p.ty) {
+                    Option::Some(_) => {
+                        push_declared(inout declared, at, name, Assumption::Aligned, before);
+                        push_declared(inout declared, at, name, Assumption::InBounds, before);
+                        push_declared(inout declared, at, name, Assumption::Disjoint, before);
+                    },
+                    Option::None => (),
+                }
+            },
+            // Memory C may keep: Vesper's own sequence, valid until the program releases it.
+            ParameterType::ByPinned { element: _, access: _ } => {
+                push_declared(inout declared, at, name, Assumption::ValidBits, before);
+                push_declared(inout declared, at, name, Assumption::Aligned, before);
+                push_declared(inout declared, at, name, Assumption::InBounds, before);
+                push_declared(inout declared, at, name, Assumption::Disjoint, before);
+            },
+            ParameterType::BySlice { element: _, access: _, nullable: _ } => {
+                push_declared(inout declared, at, name, Assumption::NonNull, before);
+                push_declared(inout declared, at, name, Assumption::Aligned, before);
+                push_declared(inout declared, at, name, Assumption::InBounds, before);
+                push_declared(inout declared, at, name, Assumption::Disjoint, before);
+                push_declared(
+                    inout declared,
+                    at,
+                    name,
+                    Assumption::WithinLength,
+                    Checkability::WithGuard,
+                );
+                if returns_pointer {
+                    push_declared(
+                        inout declared,
+                        at,
+                        name,
+                        Assumption::NoCaptureViaReturn,
+                        Checkability::AfterReturn,
+                    );
+                }
+                push_declared(
+                    inout declared,
+                    at,
+                    name,
+                    Assumption::NoRetention,
+                    Checkability::Unverifiable,
+                );
+            },
+            ParameterType::ByPointer { pointee: _, access: _, nullable: _ } => {
+                push_declared(inout declared, at, name, Assumption::NonNull, before);
+                push_declared(inout declared, at, name, Assumption::Aligned, before);
+                push_declared(inout declared, at, name, Assumption::InBounds, before);
+                push_declared(inout declared, at, name, Assumption::Disjoint, before);
+                push_declared(
+                    inout declared,
+                    at,
+                    name,
+                    Assumption::SingleElement,
+                    Checkability::WithGuard,
+                );
+                if returns_pointer {
+                    push_declared(
+                        inout declared,
+                        at,
+                        name,
+                        Assumption::NoCaptureViaReturn,
+                        Checkability::AfterReturn,
+                    );
+                }
+                push_declared(
+                    inout declared,
+                    at,
+                    name,
+                    Assumption::NoRetention,
+                    Checkability::Unverifiable,
+                );
+            },
+            // A compiler-generated trampoline: never `NULL`. A `retain` pointer may be kept.
+            ParameterType::ByCallback { callback: _, retain } => {
+                push_declared(inout declared, at, name, Assumption::NonNull, before);
+                if !retain {
+                    push_declared(
+                        inout declared,
+                        at,
+                        name,
+                        Assumption::NoRetention,
+                        Checkability::Unverifiable,
+                    );
+                }
+            },
+            // The callee reads a fresh NUL-terminated copy, never the caller's memory.
+            _ => {
+                push_declared(inout declared, at, name, Assumption::NonNull, before);
+                push_declared(
+                    inout declared,
+                    at,
+                    name,
+                    Assumption::NoRetention,
+                    Checkability::Unverifiable,
+                );
+            },
+        }
+    }
+    let after = Checkability::AfterReturn;
+    match f.result {
+        // A C string result is read up to its NUL at the call: that it is one is trusted.
+        ValueType::ValueCStr => (),
+        ValueType::ValueCWStr => (),
+        ValueType::ValueAddress { pointee: _, nullable } => {
+            if !nullable {
+                push_declared(
+                    inout declared,
+                    Position::Return,
+                    no_name(),
+                    Assumption::NonNull,
+                    after,
+                );
+            }
+            push_declared(inout declared, Position::Return, no_name(), Assumption::Aligned, after);
+        },
+        _ => push_declared(
+            inout declared,
+            Position::Return,
+            no_name(),
+            Assumption::ValidBits,
+            after,
+        ),
+    }
+    declared
+}
+
+// A borrowed numeric range: argument, first byte, last byte, written.
+copy struct Borrow {
+    argument: u64,
+    first: u64,
+    last: u64,
+    writes: bool,
+}
+
+fn record(
+    inout checks: ChunkSeq[AssumptionCheck],
+    position: Position,
+    parameter: Span,
+    assumption: Assumption,
+    outcome: Outcome,
+) {
+    checks.push(AssumptionCheck { position, parameter, assumption, outcome });
+}
+
+// The four outcomes of a borrow, in the order (NonNull, Aligned, InBounds, Disjoint).
+fn record_four(
+    inout checks: ChunkSeq[AssumptionCheck],
+    at: Position,
+    name: Span,
+    nonnull: Outcome,
+    aligned: Outcome,
+    bounds: Outcome,
+    disjoint: Outcome,
+) {
+    record(inout checks, at, name, Assumption::NonNull, nonnull);
+    record(inout checks, at, name, Assumption::Aligned, aligned);
+    record(inout checks, at, name, Assumption::InBounds, bounds);
+    record(inout checks, at, name, Assumption::Disjoint, disjoint);
+}
+
+// Overlap against every earlier borrow when either side is written.
+fn disjoint(in earlier: Slice[Borrow], borrow: Borrow) -> Outcome {
+    for i in 0..earlier.len() {
+        match earlier.try_get(i) {
+            Option::Some(other) => {
+                if borrow.first <= other.last
+                    && other.first <= borrow.last
+                    && (borrow.writes || other.writes)
+                {
+                    return Outcome::Violated(
+                        ValidationError::OverlappingSlices { other: other.argument },
+                    );
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Outcome::Held
+}
+
+fn not_applicable(reason: Reason) -> Outcome {
+    Outcome::NotApplicable(reason)
+}
+
+// A pinned buffer or a mapping: `(data, len)` of memory that stays where it is until the program
+// releases it.
+fn check_foreign_buffer(
+    inout checks: ChunkSeq[AssumptionCheck],
+    inout borrows: ChunkSeq[Borrow],
+    index: u64,
+    name: Span,
+    address: u64,
+    length: u64,
+    element_bytes: u64,
+    writes: bool,
+    allow_empty_null: bool,
+) {
+    let at = Position::Argument { index };
+    if address == 0 {
+        let valid = if allow_empty_null && length == 0 {
+            Outcome::Held
+        } else {
+            Outcome::Violated(ValidationError::NullAddress)
+        };
+        record(inout checks, at, name, Assumption::ValidBits, valid);
+        record(inout checks, at, name, Assumption::Aligned, not_applicable(Reason::Null));
+        record(inout checks, at, name, Assumption::InBounds, not_applicable(Reason::Null));
+        record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::Null));
+        return;
+    }
+    record(inout checks, at, name, Assumption::ValidBits, Outcome::Held);
+    if remainder(address, element_bytes) != 0 {
+        record(
+            inout checks,
+            at,
+            name,
+            Assumption::Aligned,
+            Outcome::Violated(ValidationError::MisalignedPointer { alignment: element_bytes }),
+        );
+        record(inout checks, at, name, Assumption::InBounds, not_applicable(Reason::Misaligned));
+        record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::Misaligned));
+        return;
+    }
+    record(inout checks, at, name, Assumption::Aligned, Outcome::Held);
+    let overflow = Outcome::Violated(ValidationError::SliceRangeOverflow);
+    let fits = length <= quotient(MAX_U64, element_bytes);
+    let bytes = length *% element_bytes;
+    if !fits || (bytes != 0 && address > MAX_U64 -% (bytes -% 1)) {
+        record(inout checks, at, name, Assumption::InBounds, overflow);
+        record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::OutOfBounds));
+    } else if bytes == 0 {
+        record(inout checks, at, name, Assumption::InBounds, Outcome::Held);
+        record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::EmptyBuffer));
+    } else {
+        let borrow = Borrow {
+            argument: index,
+            first: address,
+            last: address +% (bytes -% 1),
+            writes,
+        };
+        let outcome = disjoint(in borrows.as_slice(), borrow);
+        borrows.push(borrow);
+        record(inout checks, at, name, Assumption::InBounds, Outcome::Held);
+        record(inout checks, at, name, Assumption::Disjoint, outcome);
+    }
+}
+
+fn check_slice(
+    inout checks: ChunkSeq[AssumptionCheck],
+    inout borrows: ChunkSeq[Borrow],
+    index: u64,
+    name: Span,
+    address: u64,
+    length: u64,
+    element_size: u64,
+    alignment: u64,
+    access: Access,
+    nullable: bool,
+) {
+    let at = Position::Argument { index };
+    if address == 0 {
+        let nonnull = if nullable && length == 0 {
+            not_applicable(Reason::NoneSlice)
+        } else if nullable {
+            Outcome::Violated(ValidationError::NullSliceWithLength)
+        } else {
+            Outcome::Violated(ValidationError::NullAddress)
+        };
+        let null = not_applicable(Reason::Null);
+        record_four(inout checks, at, name, nonnull, null, null, null);
+        return;
+    }
+    let nonnull = if nullable {
+        not_applicable(Reason::OptionSlice)
+    } else {
+        Outcome::Held
+    };
+    if remainder(address, alignment) != 0 {
+        let error = Outcome::Violated(ValidationError::MisalignedAddress { alignment });
+        let why = not_applicable(Reason::Misaligned);
+        record_four(inout checks, at, name, nonnull, error, why, why);
+        return;
+    }
+    let fits = element_size == 0 || length <= quotient(MAX_U64, element_size);
+    let bytes = length *% element_size;
+    let too_large = fits && bytes > MAX_SLICE_BYTES;
+    let wraps = !fits || (bytes != 0 && address > MAX_U64 -% (bytes -% 1));
+    if too_large || wraps {
+        let error = if too_large {
+            ValidationError::SliceTooLarge
+        } else {
+            ValidationError::SliceRangeOverflow
+        };
+        record_four(
+            inout checks,
+            at,
+            name,
+            nonnull,
+            Outcome::Held,
+            Outcome::Violated(error),
+            not_applicable(Reason::OutOfBounds),
+        );
+    } else if bytes == 0 {
+        record_four(
+            inout checks,
+            at,
+            name,
+            nonnull,
+            Outcome::Held,
+            Outcome::Held,
+            not_applicable(Reason::EmptySlice),
+        );
+    } else {
+        let writes = match access {
+            Access::SliceInout => true,
+            Access::SliceIn => false,
+        };
+        let borrow = Borrow {
+            argument: index,
+            first: address,
+            last: address +% (bytes -% 1),
+            writes,
+        };
+        let outcome = disjoint(in borrows.as_slice(), borrow);
+        borrows.push(borrow);
+        record_four(inout checks, at, name, nonnull, Outcome::Held, Outcome::Held, outcome);
+    }
+}
+
+fn check_pointer(
+    inout checks: ChunkSeq[AssumptionCheck],
+    inout borrows: ChunkSeq[Borrow],
+    index: u64,
+    name: Span,
+    address: u64,
+    size: u64,
+    alignment: u64,
+    writes: bool,
+    nullable: bool,
+) {
+    let at = Position::Argument { index };
+    if address == 0 {
+        let nonnull = if nullable {
+            not_applicable(Reason::NonePointer)
+        } else {
+            Outcome::Violated(ValidationError::NullPointer)
+        };
+        let null = not_applicable(Reason::Null);
+        record_four(inout checks, at, name, nonnull, null, null, null);
+        return;
+    }
+    let nonnull = if nullable {
+        not_applicable(Reason::OptionPointer)
+    } else {
+        Outcome::Held
+    };
+    if remainder(address, alignment) != 0 {
+        let error = Outcome::Violated(ValidationError::MisalignedPointer { alignment });
+        let why = not_applicable(Reason::Misaligned);
+        record_four(inout checks, at, name, nonnull, error, why, why);
+        return;
+    }
+    // Pointee sizes are at most 1 MiB, so `size - 1` does not wrap.
+    if address > MAX_U64 -% (size -% 1) {
+        record_four(
+            inout checks,
+            at,
+            name,
+            nonnull,
+            Outcome::Held,
+            Outcome::Violated(ValidationError::PointerRangeOverflow),
+            not_applicable(Reason::OutOfBounds),
+        );
+    } else {
+        let borrow = Borrow {
+            argument: index,
+            first: address,
+            last: address +% (size -% 1),
+            writes,
+        };
+        let outcome = disjoint(in borrows.as_slice(), borrow);
+        borrows.push(borrow);
+        record_four(inout checks, at, name, nonnull, Outcome::Held, Outcome::Held, outcome);
+    }
+}
+
+fn address_outcome(address: u64) -> Outcome {
+    if address == 0 {
+        Outcome::Violated(ValidationError::NullAddress)
+    } else {
+        Outcome::Held
+    }
+}
+
+fn shape_mismatch(inout checks: ChunkSeq[AssumptionCheck], at: Position, name: Span) {
+    record(
+        inout checks,
+        at,
+        name,
+        Assumption::ArgumentShape,
+        Outcome::Violated(ValidationError::ArgumentKind),
+    );
+}
+
+fn value_outcome(in library: Library, contract: ValueType, bits: u64) -> Outcome {
+    match validate(in library, contract, bits) {
+        Result::Ok(_) => Outcome::Held,
+        Result::Err(e) => Outcome::Violated(e),
+    }
+}
+
+fn before_call(
+    in library: Library,
+    f: Function,
+    in arguments: Slice[RawArgument],
+    inout checks: ChunkSeq[AssumptionCheck],
+    inout borrows: ChunkSeq[Borrow],
+) {
+    if arguments.len() != f.parameter_count {
+        record(
+            inout checks,
+            Position::Call,
+            no_name(),
+            Assumption::ArgumentShape,
+            Outcome::Violated(ValidationError::ArgumentCount),
+        );
+        return;
+    }
+    record(inout checks, Position::Call, no_name(), Assumption::ArgumentShape, Outcome::Held);
+    for i in 0..f.parameter_count {
+        let p = match parameter_at(in library, f, i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let argument = match arguments.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let at = Position::Argument { index: i };
+        let name = p.name;
+        match p.ty {
+            ParameterType::ByValue(contract) => {
+                match argument {
+                    RawArgument::RawBits { bits } => {
+                        let outcome = value_outcome(in library, contract, bits);
+                        record(inout checks, at, name, Assumption::ValidBits, outcome);
+                    },
+                    _ => shape_mismatch(inout checks, at, name),
+                }
+            },
+            ParameterType::ByPinned { element, access } => {
+                match argument {
+                    RawArgument::RawSlice { address, length } => {
+                        let writes = match access {
+                            Access::SliceInout => true,
+                            Access::SliceIn => false,
+                        };
+                        check_foreign_buffer(
+                            inout checks,
+                            inout borrows,
+                            i,
+                            name,
+                            address,
+                            length,
+                            scalar_bytes(element),
+                            writes,
+                            true,
+                        );
+                    },
+                    _ => shape_mismatch(inout checks, at, name),
+                }
+            },
+            ParameterType::ByHandle { name: handle, access } => {
+                match mapping_element(in library, f, p.ty) {
+                    Option::Some(element) => {
+                        match argument {
+                            RawArgument::RawSlice { address, length } => {
+                                let writes = match access {
+                                    HandleAccess::HandleIn => false,
+                                    _ => true,
+                                };
+                                check_foreign_buffer(
+                                    inout checks,
+                                    inout borrows,
+                                    i,
+                                    name,
+                                    address,
+                                    length,
+                                    scalar_bytes(element),
+                                    writes,
+                                    false,
+                                );
+                            },
+                            _ => shape_mismatch(inout checks, at, name),
+                        }
+                    },
+                    Option::None => {
+                        match argument {
+                            RawArgument::RawBits { bits } => {
+                                let contract = ValueType::ValueHandle {
+                                    name: handle,
+                                    nullable: false,
+                                };
+                                let outcome = value_outcome(in library, contract, bits);
+                                record(inout checks, at, name, Assumption::ValidBits, outcome);
+                            },
+                            _ => shape_mismatch(inout checks, at, name),
+                        }
+                    },
+                }
+            },
+            ParameterType::BySlice { element, access, nullable } => {
+                match argument {
+                    RawArgument::RawSlice { address, length } => check_slice(
+                        inout checks,
+                        inout borrows,
+                        i,
+                        name,
+                        address,
+                        length,
+                        pointee_size(in library, element),
+                        pointee_alignment(in library, element),
+                        access,
+                        nullable,
+                    ),
+                    _ => shape_mismatch(inout checks, at, name),
+                }
+            },
+            ParameterType::ByPointer { pointee, access, nullable } => {
+                match argument {
+                    RawArgument::RawPointer { address } => check_pointer(
+                        inout checks,
+                        inout borrows,
+                        i,
+                        name,
+                        address,
+                        pointee_size(in library, pointee),
+                        pointee_alignment(in library, pointee),
+                        pointer_writes(access),
+                        nullable,
+                    ),
+                    _ => shape_mismatch(inout checks, at, name),
+                }
+            },
+            _ => {
+                match argument {
+                    RawArgument::RawPointer { address } => record(
+                        inout checks,
+                        at,
+                        name,
+                        Assumption::NonNull,
+                        address_outcome(address),
+                    ),
+                    _ => shape_mismatch(inout checks, at, name),
+                }
+            },
+        }
+    }
+}
+
+// Check every before-call assumption of `arguments`, without stopping at the first violation.
+// `prepare_call` fails with the first violation here.
+pub fn check_arguments(
+    in library: Library,
+    f: Function,
+    in arguments: Slice[RawArgument],
+) -> BoundaryReport {
+    let mut checks: ChunkSeq[AssumptionCheck] = ChunkSeq::new[AssumptionCheck]();
+    let mut borrows: ChunkSeq[Borrow] = ChunkSeq::new[Borrow]();
+    before_call(in library, f, in arguments, inout checks, inout borrows);
+    BoundaryReport { checks }
+}
+
+fn compare_guard(in guards: Guards, row: GuardRow) -> Outcome {
+    if row.before_len == 0 || row.before_len != row.after_len {
+        return Outcome::Unchecked(Reason::MalformedGuard);
+    }
+    if row.before_len > MAX_GUARD_BYTES {
+        return Outcome::Unchecked(Reason::OversizedGuard);
+    }
+    for i in 0..row.before_len {
+        if guards.bytes.try_get(row.before_start +% i).unwrap_or(0)
+            != guards.bytes.try_get(row.after_start +% i).unwrap_or(0)
+        {
+            return Outcome::Violated(ValidationError::GuardOverwritten { first_changed: i });
+        }
+    }
+    Outcome::Held
+}
+
+fn borrow_of(in borrows: Slice[Borrow], argument: u64) -> Option[Borrow] {
+    for i in 0..borrows.len() {
+        match borrows.try_get(i) {
+            Option::Some(b) => {
+                if b.argument == argument {
+                    return Option::Some[Borrow](b);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    Option::None
+}
+
+fn guarded_parameter(ty: ParameterType) -> Option[Assumption] {
+    match ty {
+        ParameterType::BySlice { element: _, access: _, nullable: _ } =>
+            Option::Some[Assumption](Assumption::WithinLength),
+        ParameterType::ByPointer { pointee: _, access: _, nullable: _ } =>
+            Option::Some[Assumption](Assumption::SingleElement),
+        _ => Option::None,
+    }
+}
+
+// Check the before-call assumptions, then the after-return ones from the raw returned bits and
+// the caller's guard observations.
+pub fn check_boundary(
+    in library: Library,
+    f: Function,
+    in arguments: Slice[RawArgument],
+    return_bits: u64,
+    in guards: Guards,
+) -> BoundaryReport {
+    let mut checks: ChunkSeq[AssumptionCheck] = ChunkSeq::new[AssumptionCheck]();
+    let mut borrows: ChunkSeq[Borrow] = ChunkSeq::new[Borrow]();
+    before_call(in library, f, in arguments, inout checks, inout borrows);
+    if arguments.len() != f.parameter_count {
+        return BoundaryReport { checks };
+    }
+    // Guards that name no borrowed argument.
+    for k in 0..guards.rows.len() {
+        let row = match guards.rows.try_get(k) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let known = match parameter_at(in library, f, row.argument) {
+            Option::Some(p) => match guarded_parameter(p.ty) {
+                Option::Some(_) => true,
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !known {
+            record(
+                inout checks,
+                Position::Call,
+                no_name(),
+                Assumption::ArgumentShape,
+                Outcome::Unchecked(Reason::StrayGuard),
+            );
+        }
+    }
+    for i in 0..f.parameter_count {
+        let p = match parameter_at(in library, f, i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let assumption = match guarded_parameter(p.ty) {
+            Option::Some(a) => a,
+            Option::None => continue,
+        };
+        let borrowed = match borrow_of(in borrows.as_slice(), i) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        let mut mine: u64 = 0;
+        let mut first = GuardRow {
+            argument: 0,
+            before_start: 0,
+            before_len: 0,
+            after_start: 0,
+            after_len: 0,
+        };
+        for k in 0..guards.rows.len() {
+            match guards.rows.try_get(k) {
+                Option::Some(row) => {
+                    if row.argument == i {
+                        if mine == 0 {
+                            first = row;
+                        }
+                        mine = mine +% 1;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+        let outcome = if !borrowed {
+            not_applicable(Reason::NothingBorrowed)
+        } else if mine == 0 {
+            Outcome::Unchecked(Reason::NoGuard)
+        } else if mine > 1 {
+            Outcome::Unchecked(Reason::ManyGuards)
+        } else {
+            compare_guard(in guards, first)
+        };
+        record(inout checks, Position::Argument { index: i }, p.name, assumption, outcome);
+    }
+    // The return value, then containment of a returned pointer.
+    let mut returned: Option[u64] = Option::None;
+    let returns_pointer = match f.result {
+        ValueType::ValueAddress { pointee: _, nullable } => {
+            match validate(in library, f.result, return_bits) {
+                Result::Ok(_) => {
+                    if !nullable {
+                        record(
+                            inout checks,
+                            Position::Return,
+                            no_name(),
+                            Assumption::NonNull,
+                            Outcome::Held,
+                        );
+                    }
+                    record(
+                        inout checks,
+                        Position::Return,
+                        no_name(),
+                        Assumption::Aligned,
+                        Outcome::Held,
+                    );
+                    if return_bits != 0 {
+                        returned = Option::Some[u64](return_bits);
+                    }
+                },
+                Result::Err(e) => {
+                    let assumption = match e {
+                        ValidationError::NullAddress => Assumption::NonNull,
+                        _ => Assumption::Aligned,
+                    };
+                    record(
+                        inout checks,
+                        Position::Return,
+                        no_name(),
+                        assumption,
+                        Outcome::Violated(e),
+                    );
+                },
+            }
+            true
+        },
+        _ => {
+            let outcome = value_outcome(in library, f.result, return_bits);
+            record(inout checks, Position::Return, no_name(), Assumption::ValidBits, outcome);
+            false
+        },
+    };
+    for i in 0..f.parameter_count {
+        let p = match parameter_at(in library, f, i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let keeps = match p.ty {
+            ParameterType::BySlice { element: _, access: _, nullable: _ }
+            | ParameterType::ByPointer { pointee: _, access: _, nullable: _ }
+            | ParameterType::ByPinned { element: _, access: _ } => true,
+            _ => false,
+        };
+        if !keeps {
+            continue;
+        }
+        let at = Position::Argument { index: i };
+        if returns_pointer {
+            let outcome = match borrow_of(in borrows.as_slice(), i) {
+                Option::None => not_applicable(Reason::NothingBorrowed),
+                Option::Some(b) => match returned {
+                    Option::None => not_applicable(Reason::NothingReturned),
+                    Option::Some(address) => if b.first <= address && address <= b.last {
+                        Outcome::Violated(
+                            ValidationError::ReturnAliasesBorrow { argument: i },
+                        )
+                    } else {
+                        Outcome::Held
+                    },
+                },
+            };
+            record(inout checks, at, p.name, Assumption::NoCaptureViaReturn, outcome);
+        }
+        record(
+            inout checks,
+            at,
+            p.name,
+            Assumption::NoRetention,
+            Outcome::Unchecked(Reason::Retention),
+        );
+    }
+    BoundaryReport { checks }
+}

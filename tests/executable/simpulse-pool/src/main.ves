@@ -1,0 +1,223 @@
+//! The host pool and SimPulse's model of it, on one seeded workload: a root
+//! fiber spawns children (every fifth pinned to worker 0) behind a backlog of
+//! injected fibers, and each yields a fixed number of times. The exit status is
+//! 0, or 1 plus the index of the first configuration whose dispatches differ.
+
+use @vesper/pulse::{PoolConfig, TraceEntry, default_pool_config};
+use @vesper/pulse-pool::{
+    Pool,
+    PoolContinuation,
+    PoolDriverChoice,
+    PoolLoopPlan,
+    PoolReport,
+    PoolResumption,
+    PoolSeeded,
+    PoolStep,
+    PoolTurn,
+    pool_destroy,
+    pool_new,
+    pool_seeded,
+    pool_seeded_end,
+    pool_seeded_settle,
+    pool_seeded_turn,
+    pool_spawn,
+    pool_spawn_pinned,
+    pool_spawner,
+};
+use @vesper/simpulse::{
+    Dispatch,
+    Workers,
+    workers_inject,
+    workers_new,
+    workers_next,
+    workers_retire,
+    workers_spawn,
+};
+
+const CHILDREN: u64 = 93;
+const YIELDS: u64 = 7;
+const PIN_INTERVAL: u64 = 5;
+const SEEDS: u64 = 16;
+const MAX_IDLE: u64 = 1024;
+const BACKLOG: u64 = 12;
+/// A fiber that spawns the children on its first resumption.
+const ROOT: u64 = 1;
+
+fn job(spawns: u64) -> PoolContinuation {
+    PoolContinuation { w0: 0, w1: YIELDS, w2: spawns, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 }
+}
+
+fn rem(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    a % b
+}
+
+fn one_byte() -> ChunkSeq[u8] {
+    let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    value.push(0);
+    value
+}
+
+fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let PoolResumption {
+        task,
+        id,
+        fiber,
+        event,
+        cancelled,
+        file,
+        ok,
+        bytes,
+        errno,
+        buffer,
+        spawner,
+    } = turn;
+    let mut next = fiber;
+    if next.w2 == ROOT {
+        next.w2 = 0;
+        for i in 0..CHILDREN {
+            if rem(i, PIN_INTERVAL) == 0 {
+                let _ = pool_spawn_pinned(spawner, 0, in job(0));
+            } else {
+                let _ = pool_spawn(spawner, in job(0));
+            }
+        }
+    }
+    if next.w1 == 0 {
+        return PoolStep::PoolComplete(one_byte());
+    }
+    next.w1 = next.w1 -% 1;
+    PoolStep::PoolYield(next)
+}
+
+fn run(pool: Pool, workers: u64) -> PoolReport eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut choices: ChunkSeq[PoolDriverChoice] = ChunkSeq::new[PoolDriverChoice]();
+    for _ in 0..workers {
+        choices.push(PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 0, fail_polls: 0 }));
+    }
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    loop {
+        match pool_seeded_turn(inout s) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_seeded_settle(inout s, task, sink step);
+            }
+        }
+    }
+    pool_seeded_end(inout s)
+}
+
+/// The next dispatch of the model, idle picks skipped.
+fn pick(inout sim: Workers) -> Dispatch {
+    let mut d = workers_next(inout sim);
+    for _ in 1..MAX_IDLE {
+        if d.task != 0 {
+            break;
+        }
+        d = workers_next(inout sim);
+    }
+    d
+}
+
+/// Whether every dispatch of one seeded host run matches the model's.
+fn matches(workers: u64, seed: u64, slot: bool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut config = default_pool_config(workers);
+    config.seed = seed;
+    config.lifo_slot = slot;
+    let pool = match pool_new(config) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let mut sim = workers_new(seed, workers);
+    let root: u64 = match pool_spawn_pinned(pool_spawner(pool), 0, in job(ROOT)) {
+        Result::Ok(id) => id.bits,
+        Result::Err(_) => 0,
+    };
+    let mut same = root != 0 && workers_spawn(inout sim, 0, true, false) == root;
+    for _ in 0..BACKLOG {
+        let spawned: u64 = match pool_spawn(pool_spawner(pool), in job(0)) {
+            Result::Ok(id) => id.bits,
+            Result::Err(_) => 0,
+        };
+        same = workers_inject(inout sim) == spawned && same;
+    }
+    let report = run(pool, workers);
+    let _ = pool_destroy(pool);
+    // Dispatches left for each task, by id.
+    let mut left: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..CHILDREN +% BACKLOG +% 2 {
+        left.push(YIELDS +% 1);
+    }
+    let mut first = true;
+    let mut stolen: u64 = 0;
+    for i in 0..report.trace.len() {
+        match report.trace.try_get(i) {
+            Option::Some(entry) => {
+                let d = pick(inout sim);
+                let victim_matches = match entry.stolen_from {
+                    Option::Some(w) => d.stolen != 0 && w == d.victim,
+                    Option::None => d.stolen == 0,
+                };
+                if d.task == 0
+                    || entry.fiber.bits != d.task
+                    || entry.worker != d.worker
+                    || !victim_matches
+                {
+                    same = false;
+                    break;
+                }
+                stolen = stolen +% d.stolen;
+                if d.task == root && first {
+                    first = false;
+                    for child in 0..CHILDREN {
+                        let _ = workers_spawn(inout sim, 0, rem(child, PIN_INTERVAL) == 0, slot);
+                    }
+                }
+                let n = left.try_get(d.task).unwrap_or(0);
+                left.try_set(d.task, n -% 1);
+                if !workers_retire(inout sim, n != 1) {
+                    same = false;
+                }
+            }
+            Option::None => {}
+        }
+    }
+    for task in 1..CHILDREN +% BACKLOG +% 2 {
+        same = left.try_get(task).unwrap_or(1) == 0 && same;
+    }
+    let mut host_stolen: u64 = 0;
+    for i in 0..report.workers.len() {
+        match report.workers.try_get(i) {
+            Option::Some(w) => {
+                host_stolen = host_stolen +% w.stolen;
+            }
+            Option::None => {}
+        }
+    }
+    same && stolen == host_stolen
+}
+
+pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut index: u64 = 1;
+    for w in 0..4 {
+        let workers: u64 = match w {
+            0 => 1,
+            1 => 2,
+            2 => 5,
+            _ => 8,
+        };
+        for seed in 0..SEEDS {
+            for slot in 0..2 {
+                if !matches(workers, seed, slot == 1) {
+                    return index;
+                }
+                index = index +% 1;
+            }
+        }
+    }
+    0
+}

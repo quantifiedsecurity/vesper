@@ -1,4 +1,4 @@
-//! Byte-level oracle for the on-disk format in src/kafka_group.rs.
+//! Byte-level oracle for the group index's on-disk format.
 use client::*;
 
 const FP: [u8; blake3::OUT_LEN] = [0xb4; blake3::OUT_LEN];

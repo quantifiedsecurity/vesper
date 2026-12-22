@@ -1,0 +1,71 @@
+// The macOS mechanism tracked arenas do not rely on: Mach's copy-on-write page
+// copy, an isolated snapshot that shares physical pages until one side writes.
+use @vesper/chrono-region::{
+    region_base,
+    region_free,
+    region_new,
+    region_page_size,
+    region_read,
+    region_write,
+};
+
+pub const TRACKING_USERFAULTFD: u64 = 0;
+pub const TRACKING_MPROTECT: u64 = 1;
+pub const TRACKING_SOFT_DIRTY: u64 = 2;
+pub const TRACKING_MACH_VM_COPY: u64 = 3;
+pub const TRACKING_WINDOWS_WRITE_WATCH: u64 = 4;
+
+// What a probe found for one mechanism.
+pub copy struct TrackingProbe {
+    pub mechanism: u64,
+    // The mechanism recorded, or isolated, the write made to it.
+    pub permitted: bool,
+    // The probe ran the mechanism far enough to make that write.
+    pub exercised: bool,
+    // Tracked arenas rely on it on this host.
+    pub used: bool,
+    // The system's error number when a call failed, or 0.
+    pub error: u64,
+}
+
+fn write_byte(handle: u64, value: u8) -> u64 eff [Ffi[TrackedSys]] {
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(value);
+    region_write(handle, 0, in byte.as_slice())
+}
+
+// Whether a copy keeps the bytes it was made from after the source changes.
+fn vm_copy(source: u64, dest: u64) -> TrackingProbe eff [Ffi[ProbeSys], Ffi[TrackedSys]] {
+    let _ = write_byte(source, 1);
+    let status = ProbeSys::mach_vm_copy(
+        ProbeSys::task_self_trap(),
+        region_base(source),
+        region_page_size(),
+        region_base(dest),
+    );
+    let _ = write_byte(source, 2);
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(0);
+    let read = region_read(dest, 0, inout byte.as_slice_mut());
+    TrackingProbe {
+        mechanism: TRACKING_MACH_VM_COPY,
+        permitted: status == 0 && read == 0 && byte.try_get(0).unwrap_or(0) == 1,
+        exercised: true,
+        used: false,
+        error: wrapping_u64(widen_i64(status)),
+    }
+}
+
+// Appends this system's probes, each on fresh pages.
+pub fn optional_probes(inout probes: ChunkSeq[TrackingProbe]) eff [Ffi[ProbeSys], Ffi[TrackedSys]] {
+    let mut source: u64 = 0;
+    let mut dest: u64 = 0;
+    if region_new(region_page_size(), inout source) != 0 {
+        return;
+    }
+    if region_new(region_page_size(), inout dest) == 0 {
+        probes.push(vm_copy(source, dest));
+        let _ = region_free(dest);
+    }
+    let _ = region_free(source);
+}

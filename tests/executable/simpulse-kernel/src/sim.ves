@@ -1,0 +1,206 @@
+// A recording or replaying `Kernel` with the journal it commits, and the
+// kernel's codes by name.
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    Next,
+    Ret,
+    St,
+    kernel_cancel_requested,
+    kernel_complete_io,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_park_io,
+    kernel_pending_count,
+    kernel_replay,
+    kernel_request_cancel,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_task_state,
+    kernel_unconsumed,
+    kernel_yield_task,
+};
+use @vesper/simpulse-journal::{JOURNAL_LOADED, put_journal, read_journal};
+
+pub const OK: u64 = 0;
+pub const UNKNOWN_COMPLETION: u64 = 2;
+pub const TASK_FINISHED: u64 = 3;
+pub const TASK_STILL_RUNNING: u64 = 4;
+pub const FOREIGN_TOKEN: u64 = 6;
+pub const CLOCK_OVERFLOW: u64 = 8;
+pub const REPLAY_MISMATCH: u64 = 10;
+
+pub const READY: u64 = 0;
+pub const RUNNING: u64 = 1;
+pub const SLEEPING: u64 = 2;
+pub const WAITING_IO: u64 = 3;
+
+pub const WAKE_START: u64 = 0;
+pub const WAKE_TIMER: u64 = 2;
+pub const WAKE_IO: u64 = 3;
+
+pub const CANCEL_NOT_REQUESTED: u64 = 0;
+pub const CANCEL_REQUESTED: u64 = 1;
+
+pub struct Sim {
+    pub core: Kernel,
+    pub events: ChunkSeq[Ev],
+    pub recording: bool,
+}
+
+pub fn new_sim(seed: u64) -> Sim {
+    Sim { core: kernel_new(seed), events: ChunkSeq::new[Ev](), recording: true }
+}
+
+/// A replay of `events`, which it also holds as its journal.
+pub fn replay_sim(seed: u64, in events: Slice[Ev]) -> Sim {
+    let mut copy: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    for i in 0..events.len() {
+        match events.try_get(i) {
+            Option::Some(e) => copy.push(e),
+            Option::None => (),
+        }
+    }
+    Sim { core: kernel_replay(seed, in events), events: copy, recording: false }
+}
+
+fn sync(inout s: Sim) {
+    if s.recording {
+        for i in 0..kernel_out_len(in s.core) {
+            s.events.push(kernel_out_at(in s.core, i));
+        }
+    }
+}
+
+pub fn spawn(inout s: Sim) -> Ret {
+    let ret = kernel_spawn(inout s.core);
+    sync(inout s);
+    ret
+}
+
+pub fn next(inout s: Sim) -> Next {
+    let ret = kernel_next_task(inout s.core);
+    sync(inout s);
+    ret
+}
+
+pub fn yield_task(inout s: Sim, task: u64) -> Ret {
+    let ret = kernel_yield_task(inout s.core, task, true);
+    sync(inout s);
+    ret
+}
+
+/// `yield_task` with a token of another simulator.
+pub fn yield_foreign(inout s: Sim, task: u64) -> Ret {
+    let ret = kernel_yield_task(inout s.core, task, false);
+    sync(inout s);
+    ret
+}
+
+pub fn finish(inout s: Sim, task: u64) -> Ret {
+    let ret = kernel_finish(inout s.core, task, true);
+    sync(inout s);
+    ret
+}
+
+pub fn sleep(inout s: Sim, task: u64, duration_ns: u64) -> Ret {
+    let ret = kernel_sleep(inout s.core, task, true, duration_ns);
+    sync(inout s);
+    ret
+}
+
+pub fn park_io(inout s: Sim, task: u64) -> Ret {
+    let ret = kernel_park_io(inout s.core, task, true);
+    sync(inout s);
+    ret
+}
+
+pub fn schedule_io(inout s: Sim, task: u64, delay_ns: u64, rk: u64, rv: u64) -> Ret {
+    let ret = kernel_schedule_io(inout s.core, task, true, delay_ns, rk, rv);
+    sync(inout s);
+    ret
+}
+
+pub fn request_cancel(inout s: Sim, task: u64) -> Ret {
+    let ret = kernel_request_cancel(inout s.core, task);
+    sync(inout s);
+    ret
+}
+
+pub fn complete_io(inout s: Sim, completion: u64, rk: u64, rv: u64) -> Ret {
+    let ret = kernel_complete_io(inout s.core, completion, rk, rv);
+    sync(inout s);
+    ret
+}
+
+pub fn now(in s: Sim) -> u64 {
+    kernel_now_ns(in s.core)
+}
+
+pub fn state (in s: Sim, task: u64) -> St {
+    kernel_task_state(in s.core, task)
+}
+
+pub fn cancel_flag(in s: Sim, task: u64) -> u64 {
+    kernel_cancel_requested(in s.core, task)
+}
+
+pub fn pending(in s: Sim) -> u64 {
+    kernel_pending_count(in s.core)
+}
+
+pub fn complete(in s: Sim) -> bool {
+    kernel_is_complete(in s.core)
+}
+
+pub fn unconsumed(in s: Sim) -> u64 {
+    kernel_unconsumed(in s.core)
+}
+
+pub fn event(in events: Slice[Ev], i: u64) -> Ev {
+    match events.try_get(i) {
+        Option::Some(e) => e,
+        Option::None => @vesper/simpulse::kernel_ev(0, 0, 0, 0, 0, 0, 0),
+    }
+}
+
+pub fn same_events(in a: Slice[Ev], in b: Slice[Ev]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !(event(in a, i) == event(in b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The JSON journal of `events`.
+pub fn journal_text(seed: u64, in events: Slice[Ev]) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_journal(inout text, 1, seed, in events);
+    text
+}
+
+/// Whether the JSON journal of `events` reads back as `events` and `seed`.
+pub fn round_trips(seed: u64, in events: Slice[Ev]) -> bool {
+    let text = journal_text(seed, in events);
+    let mut read: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    let got = read_journal(in text.as_slice(), inout read);
+    got.status == JOURNAL_LOADED && got.seed == seed && same_events(in read.as_slice(), in events)
+}
+
+/// `a % b`, and 0 for `b` 0 (the native backend needs the zero case spelled out).
+pub fn rem(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    a % b
+}

@@ -1,0 +1,425 @@
+// Replays the goldens under data/ against @vesper/bridge (see Loom.toml). An `L` row parses a
+// library; the rows after it, up to the next `L` or `K` row, are calls on it. A `K` row
+// compiles a wire layout. The exit status is nonzero when any answer differs.
+
+use @vesper-std/fs::IoError;
+use @vesper/bridge::{
+    Declarations,
+    Endian,
+    ErrorKind,
+    FieldKind,
+    Integer,
+    Library,
+    Refusal,
+    WireLayout,
+    WireType,
+    c_ident,
+    compile,
+    declarations_new,
+    declare,
+    field,
+    header_valid,
+    layout_message,
+    layout_name,
+    node_at,
+    node_name,
+    parse,
+    struct_field,
+    unsupported_field,
+};
+use @vesper/vsys::lexer::{VsysLimits, default_limits};
+use self::calls::{arguments_row, boundary_row, mismatch_row, prepare_row, probe_row, value_row};
+use self::dump::dump;
+use self::layouts::{idents, layouts};
+use self::libraries::libraries;
+use self::text::{
+    Range,
+    Tally,
+    escape,
+    expect,
+    is,
+    new_tally,
+    number,
+    piece,
+    put,
+    put_number,
+    same,
+    split,
+    summary,
+    unescape,
+};
+use self::views::views;
+
+const ASCII_TAB: u8 = 9;
+const ASCII_LF: u8 = 10;
+const ASCII_COMMA: u8 = 44;
+const ASCII_ONE: u8 = 49;
+const ASCII_COLON: u8 = 58;
+const ASCII_SEMICOLON: u8 = 59;
+const ASCII_EQUALS: u8 = 61;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_B: u8 = 66;
+const ASCII_UPPER_I: u8 = 73;
+const ASCII_UPPER_K: u8 = 75;
+const ASCII_UPPER_L: u8 = 76;
+const ASCII_UPPER_M: u8 = 77;
+const ASCII_UPPER_P: u8 = 80;
+const ASCII_UPPER_R: u8 = 82;
+const ASCII_UPPER_V: u8 = 86;
+// The fewest comparisons the golden must still hold.
+const LEAST_COMPARISONS: u64 = 1000;
+const EXIT_DIFFERENCES: i32 = 1;
+const EXIT_SHORT: i32 = 2;
+// The position of each limit in the comma list of an `L` row.
+const LIMIT_SOURCE_BYTES: u64 = 0;
+const LIMIT_TOKENS: u64 = 1;
+const LIMIT_FUNCTIONS: u64 = 2;
+const LIMIT_PARAMETERS: u64 = 3;
+const LIMIT_ENUMS: u64 = 4;
+const LIMIT_VARIANTS: u64 = 5;
+const LIMIT_STRING_BYTES: u64 = 6;
+const LIMIT_CANONICAL_BYTES: u64 = 7;
+const LIMIT_WIRE_STRUCTS: u64 = 8;
+const LIMIT_WIRE_FIELDS: u64 = 9;
+
+fn line_end(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut end = start;
+    while end < bytes.len() && bytes.try_get(end).unwrap_or(0) != ASCII_LF {
+        end = end +% 1;
+    }
+    end
+}
+
+fn limits_of(in bytes: Slice[u8], range: Range) -> VsysLimits {
+    let mut limits = default_limits();
+    if is(in bytes[range.start..range.end], in "-") {
+        return limits;
+    }
+    let listed = split(in bytes, range, ASCII_COMMA);
+    limits.source_bytes = number(in bytes, piece(in listed, LIMIT_SOURCE_BYTES));
+    limits.tokens = number(in bytes, piece(in listed, LIMIT_TOKENS));
+    limits.functions = number(in bytes, piece(in listed, LIMIT_FUNCTIONS));
+    limits.parameters = number(in bytes, piece(in listed, LIMIT_PARAMETERS));
+    limits.enums = number(in bytes, piece(in listed, LIMIT_ENUMS));
+    limits.variants = number(in bytes, piece(in listed, LIMIT_VARIANTS));
+    limits.string_bytes = number(in bytes, piece(in listed, LIMIT_STRING_BYTES));
+    limits.canonical_bytes = number(in bytes, piece(in listed, LIMIT_CANONICAL_BYTES));
+    limits.wire_structs = number(in bytes, piece(in listed, LIMIT_WIRE_STRUCTS));
+    limits.wire_fields = number(in bytes, piece(in listed, LIMIT_WIRE_FIELDS));
+    limits
+}
+
+fn kind_word(kind: ErrorKind) -> Str {
+    match kind {
+        ErrorKind::Syntax => "Syntax",
+        ErrorKind::Limit => "Limit",
+        ErrorKind::Duplicate => "Duplicate",
+        ErrorKind::Unsupported => "Unsupported",
+        ErrorKind::Target => "Target",
+        ErrorKind::Link => "Link",
+        ErrorKind::Type => "Type",
+    }
+}
+
+fn refusal_text(sink refusal: Refusal) -> ChunkSeq[u8] {
+    let Refusal { kind, start, end, message } = refusal;
+    let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout buffer, in "err ");
+    put(inout buffer, in kind_word(kind));
+    put(inout buffer, in " ");
+    put_number(inout buffer, start);
+    put(inout buffer, in " ");
+    put_number(inout buffer, end);
+    put(inout buffer, in " ");
+    buffer.extend(in message.as_slice());
+    buffer
+}
+
+fn compare(
+    inout tally: Tally,
+    line: u64,
+    in name: Str,
+    in bytes: Slice[u8],
+    expected: Range,
+    in got: ChunkSeq[u8],
+) eff [Ffi[StdFs]] {
+    let escaped = escape(in got.as_slice());
+    same(inout tally, in name, line, in escaped.as_slice(), in bytes[expected.start..expected.end]);
+}
+
+// The rows of calls on `library`, up to the next library or layout row.
+fn call_rows(
+    inout tally: Tally,
+    in bytes: Slice[u8],
+    inout position: u64,
+    inout line: u64,
+    in library: Library,
+) eff [Ffi[StdFs]] {
+    while position < bytes.len() {
+        let kind = bytes.try_get(position).unwrap_or(0);
+        if kind == ASCII_UPPER_L || kind == ASCII_UPPER_K {
+            return;
+        }
+        let end = line_end(in bytes, position);
+        let fields = split(in bytes, Range { start: position, end }, ASCII_TAB);
+        let expected = piece(in fields, fields.len() -% 1);
+        let got = if kind == ASCII_UPPER_V {
+            value_row(in bytes, in fields, in library)
+        } else if kind == ASCII_UPPER_A {
+            arguments_row(in bytes, in fields, in library)
+        } else if kind == ASCII_UPPER_B {
+            boundary_row(in bytes, in fields, in library)
+        } else if kind == ASCII_UPPER_P {
+            prepare_row(in bytes, in fields, in library)
+        } else if kind == ASCII_UPPER_R {
+            probe_row(in bytes, in fields, in library)
+        } else if kind == ASCII_UPPER_M {
+            mismatch_row(in bytes, in fields, in library)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        compare(inout tally, line, in "call", in bytes, expected, in got);
+        position = end +% 1;
+        line = line +% 1;
+    }
+}
+
+// `L limits source expected`.
+fn library_row(
+    inout tally: Tally,
+    in bytes: Slice[u8],
+    in fields: ChunkSeq[Range],
+    inout position: u64,
+    inout line: u64,
+) eff [Ffi[StdFs]] {
+    let limits = limits_of(in bytes, piece(in fields, 1));
+    let source_range = piece(in fields, 2);
+    let source = unescape(in bytes[source_range.start..source_range.end]);
+    let expected = piece(in fields, 3);
+    let row = line;
+    line = line +% 1;
+    match parse(in source.as_slice(), limits) {
+        Result::Ok(library) => {
+            let got = dump(in library);
+            compare(inout tally, row, in "parse", in bytes, expected, in got);
+            call_rows(inout tally, in bytes, inout position, inout line, in library);
+        },
+        Result::Err(refusal) => {
+            let got = refusal_text(sink refusal);
+            compare(inout tally, row, in "parse", in bytes, expected, in got);
+        },
+    }
+}
+
+fn integer_of(in bytes: Slice[u8], in parts: ChunkSeq[Range]) -> Integer {
+    let bits = wrapping_u16(number(in bytes, piece(in parts, 1)));
+    let signed = bytes.try_get(piece(in parts, 2).start).unwrap_or(0) == ASCII_ONE;
+    let order = piece(in parts, 3);
+    let endian = if is(in bytes[order.start..order.end], in "b") {
+        Endian::Big
+    } else if is(in bytes[order.start..order.end], in "l") {
+        Endian::Little
+    } else {
+        Endian::Native
+    };
+    Integer { bits, signed, endian }
+}
+
+// One `name=type` field of a `K` row.
+fn declare_field(inout d: Declarations, in bytes: Slice[u8], range: Range) {
+    let sides = split(in bytes, range, ASCII_EQUALS);
+    let name_range = piece(in sides, 0);
+    let name = unescape(in bytes[name_range.start..name_range.end]);
+    let parts = split(in bytes, piece(in sides, 1), ASCII_COLON);
+    let head_range = piece(in parts, 0);
+    let head = bytes[head_range.start..head_range.end];
+    let argument_range = piece(in parts, 1);
+    let argument = unescape(in bytes[argument_range.start..argument_range.end]);
+    if is(in head, in "i") {
+        let integer = integer_of(in bytes, in parts);
+        field(inout d, in name.as_slice(), WireType::WireInteger(integer));
+    } else if is(in head, in "b") {
+        let size = number(in bytes, argument_range);
+        field(inout d, in name.as_slice(), WireType::ByteArray(size));
+    } else if is(in head, in "z") {
+        let size = number(in bytes, argument_range);
+        field(inout d, in name.as_slice(), WireType::ZeroPad(size));
+    } else if is(in head, in "s") {
+        struct_field(inout d, in name.as_slice(), in argument.as_slice());
+    } else if is(in head, in "bool") {
+        field(inout d, in name.as_slice(), WireType::WireBool);
+    } else if is(in head, in "sparse") {
+        field(inout d, in name.as_slice(), WireType::SparseEnum);
+    } else {
+        unsupported_field(inout d, in name.as_slice(), in argument.as_slice());
+    }
+}
+
+fn declarations_of(in bytes: Slice[u8], range: Range) -> Declarations {
+    let mut d = declarations_new();
+    if range.start == range.end {
+        return d;
+    }
+    let records = split(in bytes, range, ASCII_SEMICOLON);
+    for i in 0..records.len() {
+        let record = piece(in records, i);
+        let mut equals = record.start;
+        while equals < record.end && bytes.try_get(equals).unwrap_or(0) != ASCII_EQUALS {
+            equals = equals +% 1;
+        }
+        let name = unescape(in bytes[record.start..equals]);
+        declare(inout d, in name.as_slice());
+        if equals +% 1 < record.end {
+            let fields = split(
+                in bytes,
+                Range { start: equals +% 1, end: record.end },
+                ASCII_COMMA,
+            );
+            for k in 0..fields.len() {
+                declare_field(inout d, in bytes, piece(in fields, k));
+            }
+        }
+    }
+    d
+}
+
+fn put_fields(inout buffer: ChunkSeq[u8], in layout: WireLayout, first: u64, count: u64) {
+    for i in 0..count {
+        let node = match node_at(in layout, first +% i) {
+            Option::Some(n) => n,
+            Option::None => continue,
+        };
+        let name = node_name(in layout, node);
+        buffer.extend(in name.as_slice());
+        put(inout buffer, in "@");
+        put_number(inout buffer, node.offset);
+        put(inout buffer, in "+");
+        put_number(inout buffer, node.size);
+        put(inout buffer, in "/");
+        put_number(inout buffer, node.alignment);
+        put_kind(inout buffer, in layout, node.kind, node.child_first, node.child_count);
+        put(inout buffer, in ",");
+    }
+}
+
+fn put_kind(
+    inout buffer: ChunkSeq[u8],
+    in layout: WireLayout,
+    kind: FieldKind,
+    first: u64,
+    count: u64,
+) {
+    match kind {
+        FieldKind::KindInteger(integer) => {
+            put(inout buffer, in ":i:");
+            put_number(inout buffer, widen_u64(integer.bits));
+            put(inout buffer, in ":");
+            put_number(inout buffer, if integer.signed { 1 } else { 0 });
+            put(
+                inout buffer,
+                in match integer.endian {
+                    Endian::Native => ":n",
+                    Endian::Little => ":l",
+                    Endian::Big => ":b",
+                },
+            );
+        },
+        FieldKind::KindBytes => put(inout buffer, in ":bytes"),
+        FieldKind::KindPadding => put(inout buffer, in ":pad"),
+        FieldKind::KindStruct => {
+            put(inout buffer, in ":struct{");
+            put_fields(inout buffer, in layout, first, count);
+            put(inout buffer, in "}");
+        },
+    }
+}
+
+// `K declarations root expected`.
+fn layout_row(inout tally: Tally, in bytes: Slice[u8], in fields: ChunkSeq[Range], line: u64)
+    eff [Ffi[StdFs]] {
+    let d = declarations_of(in bytes, piece(in fields, 1));
+    let root_range = piece(in fields, 2);
+    let root = unescape(in bytes[root_range.start..root_range.end]);
+    let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match compile(in d, in root.as_slice()) {
+        Result::Ok(layout) => {
+            put(inout got, in "ok ");
+            let name = layout_name(in layout);
+            got.extend(in name.as_slice());
+            put(inout got, in " size=");
+            put_number(inout got, layout.size);
+            put(inout got, in " align=");
+            put_number(inout got, layout.alignment);
+            put(inout got, in " ");
+            put_fields(inout got, in layout, layout.first, layout.count);
+        },
+        Result::Err(error) => {
+            put(inout got, in "err ");
+            let message = layout_message(in error);
+            got.extend(in message.as_slice());
+        },
+    }
+    compare(inout tally, line, in "layout", in bytes, piece(in fields, 3), in got);
+}
+
+// `I c|h text expected`: whether the text is a C identifier or a header path.
+fn ident_row(inout tally: Tally, in bytes: Slice[u8], in fields: ChunkSeq[Range], line: u64)
+    eff [Ffi[StdFs]] {
+    let which = piece(in fields, 1);
+    let text_range = piece(in fields, 2);
+    let text = unescape(in bytes[text_range.start..text_range.end]);
+    let holds = if is(in bytes[which.start..which.end], in "c") {
+        c_ident(in text.as_slice())
+    } else {
+        header_valid(in text.as_slice())
+    };
+    let mut got: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_number(inout got, if holds { 1 } else { 0 });
+    compare(inout tally, line, in "identifier", in bytes, piece(in fields, 3), in got);
+}
+
+fn replay(inout tally: Tally, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut position: u64 = 0;
+    let mut line: u64 = 1;
+    while position < bytes.len() {
+        let end = line_end(in bytes, position);
+        let fields = split(in bytes, Range { start: position, end }, ASCII_TAB);
+        let kind = bytes.try_get(position).unwrap_or(0);
+        position = end +% 1;
+        if kind == ASCII_UPPER_I {
+            ident_row(inout tally, in bytes, in fields, line);
+            line = line +% 1;
+        } else if kind == ASCII_UPPER_L {
+            library_row(inout tally, in bytes, in fields, inout position, inout line);
+        } else {
+            layout_row(inout tally, in bytes, in fields, line);
+            line = line +% 1;
+        }
+    }
+}
+
+fn main() -> i32 eff [Ffi[BridgeMemory], Ffi[StdFs]] {
+    let mut tally = new_tally();
+    replay(inout tally, in libraries().as_bytes());
+    replay(inout tally, in layouts().as_bytes());
+    replay(inout tally, in idents().as_bytes());
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            views(inout tally);
+        } with {
+            return v => v,
+            raise(_, _) => expect(inout tally, in "view arithmetic", false),
+        }
+    } with {
+        return v => v,
+        raise(_, _) => expect(inout tally, in "view index", false),
+    }
+    summary(in tally);
+    if tally.failures != 0 {
+        EXIT_DIFFERENCES
+    } else if tally.checks < LEAST_COMPARISONS {
+        EXIT_SHORT
+    } else {
+        0
+    }
+}

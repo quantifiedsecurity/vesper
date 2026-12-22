@@ -1,0 +1,250 @@
+// Timed workloads of the Beacon packages: `beacon-bench <workload> <iterations>`.
+// Each workload builds its input once and repeats one operation on it. The exit
+// status is 0, or `WRONG_RESULT`, or `USAGE` for a bad command line.
+use @vesper-std/env::arg;
+use @vesper/beacon::{HistogramError, histogram_new, histogram_record};
+use @vesper/beacon-arrow-otlp::{
+    Error,
+    Otlp,
+    Signal,
+    otlp_bytes,
+    otlp_child,
+    otlp_new,
+    otlp_number,
+    otlp_read,
+    otlp_read_export_result,
+    otlp_write,
+};
+use @vesper/beacon-arrow::id_codecs::encode_ids;
+
+const OK: i32 = 0;
+const WRONG_RESULT: i32 = 1;
+const USAGE: i32 = 2;
+const DECIMAL: u64 = 10;
+const ZERO_DIGIT: u8 = 48;
+const MAX_BYTES: u64 = 1048576;
+const MAX_FIELDS: u64 = 4096;
+const ID_ROWS: u64 = 65536;
+const GROUP_SIZE: u64 = 7;
+const REJECTED_RECORDS: u64 = 7;
+const HISTOGRAM_VALUES: u64 = 1024;
+const SPREAD: u64 = 2654435761;
+const ALL_ONES: u64 = 18446744073709551615;
+const LOWEST_INT: u64 = 9223372036854775808;
+
+// OTLP field numbers of the nested log request.
+const RESOURCE_LOGS: u64 = 1;
+const RESOURCE: u64 = 1;
+const SCOPE_LOGS: u64 = 2;
+const SCHEMA_URL: u64 = 3;
+const RESOURCE_ATTRIBUTES: u64 = 1;
+const RESOURCE_DROPPED: u64 = 2;
+const SCOPE: u64 = 1;
+const LOG_RECORDS: u64 = 2;
+const SCOPE_NAME: u64 = 1;
+const SCOPE_VERSION: u64 = 2;
+const SCOPE_ATTRIBUTES: u64 = 3;
+const SCOPE_DROPPED: u64 = 4;
+const LOG_TIME: u64 = 1;
+const LOG_SEVERITY: u64 = 2;
+const LOG_SEVERITY_TEXT: u64 = 3;
+const LOG_BODY: u64 = 5;
+const LOG_ATTRIBUTES: u64 = 6;
+const LOG_DROPPED: u64 = 7;
+const LOG_FLAGS: u64 = 8;
+const LOG_TRACE_ID: u64 = 9;
+const LOG_SPAN_ID: u64 = 10;
+const LOG_OBSERVED: u64 = 11;
+const LOG_EVENT: u64 = 12;
+const KEY: u64 = 1;
+const VALUE: u64 = 2;
+const ITEMS: u64 = 1;
+const ANY_STRING: u64 = 1;
+const ANY_BOOL: u64 = 2;
+const ANY_INT: u64 = 3;
+const ANY_DOUBLE: u64 = 4;
+const ANY_ARRAY: u64 = 5;
+const ANY_MAP: u64 = 6;
+const ANY_BYTES: u64 = 7;
+
+fn count_of(in text: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..text.len() {
+        total = total *% DECIMAL +% widen_u64(text.try_get(i).unwrap_or(ZERO_DIGIT) -% ZERO_DIGIT);
+    }
+    total
+}
+
+// An export response whose partial success rejects records with a warning.
+fn response_bytes() -> ChunkSeq[u8] eff [Fail[Error]] {
+    let mut m = otlp_new(Signal::Response, MAX_BYTES, MAX_FIELDS);
+    let partial = otlp_child(inout m, 0, 1);
+    otlp_number(inout m, partial, 1, REJECTED_RECORDS);
+    otlp_bytes(inout m, partial, 2, in "dropped malformed records".as_bytes());
+    otlp_write(in m)
+}
+
+fn response(iterations: u64) -> i32 eff [Fail[Error]] {
+    let bytes = response_bytes();
+    let mut total: u64 = 0;
+    for _i in 0..iterations {
+        let result = otlp_read_export_result(in bytes.as_slice(), MAX_BYTES, MAX_FIELDS);
+        total = total +% wrapping_u64(result.rejected) +% result.warning.len();
+    }
+    if total == iterations *% (REJECTED_RECORDS +% 25) {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+// A KeyValue under `parent`, its AnyValue returned.
+fn entry(inout m: Otlp, parent: u64, tag: u64, in key: Slice[u8]) -> u64 eff [Fail[Error]] {
+    let pair = otlp_child(inout m, parent, tag);
+    otlp_bytes(inout m, pair, KEY, in key);
+    otlp_child(inout m, pair, VALUE)
+}
+
+// One attribute holding an array of every kind of value, under field `tag`.
+fn attributes(inout m: Otlp, parent: u64, tag: u64) eff [Fail[Error]] {
+    let outer = entry(inout m, parent, tag, in "array".as_bytes());
+    let array = otlp_child(inout m, outer, ANY_ARRAY);
+    let flag = otlp_child(inout m, array, ITEMS);
+    otlp_number(inout m, flag, ANY_BOOL, 0);
+    let int = otlp_child(inout m, array, ITEMS);
+    otlp_number(inout m, int, ANY_INT, LOWEST_INT);
+    let double = otlp_child(inout m, array, ITEMS);
+    otlp_number(inout m, double, ANY_DOUBLE, LOWEST_INT);
+    let item = otlp_child(inout m, array, ITEMS);
+    let map = otlp_child(inout m, item, ANY_MAP);
+    let route = entry(inout m, map, ITEMS, in "route".as_bytes());
+    otlp_bytes(inout m, route, ANY_STRING, in "/api/v1/users".as_bytes());
+    let data = entry(inout m, map, ITEMS, in "data".as_bytes());
+    otlp_bytes(inout m, data, ANY_BYTES, in "raw".as_bytes());
+    let empty = otlp_child(inout m, array, ITEMS);
+    otlp_bytes(inout m, empty, ANY_STRING, in "".as_bytes());
+    let _ = otlp_child(inout m, array, ITEMS);
+}
+
+// One log record with a resource, a scope, a body and nested attributes.
+fn nested_log() -> ChunkSeq[u8] eff [Fail[Error]] {
+    let mut m = otlp_new(Signal::Logs, MAX_BYTES, MAX_FIELDS);
+    let group = otlp_child(inout m, 0, RESOURCE_LOGS);
+    let resource = otlp_child(inout m, group, RESOURCE);
+    attributes(inout m, resource, RESOURCE_ATTRIBUTES);
+    otlp_number(inout m, resource, RESOURCE_DROPPED, ALL_ONES);
+    let scoped = otlp_child(inout m, group, SCOPE_LOGS);
+    let scope = otlp_child(inout m, scoped, SCOPE);
+    otlp_bytes(inout m, scope, SCOPE_NAME, in "worker".as_bytes());
+    otlp_bytes(inout m, scope, SCOPE_VERSION, in "v1".as_bytes());
+    attributes(inout m, scope, SCOPE_ATTRIBUTES);
+    otlp_number(inout m, scope, SCOPE_DROPPED, REJECTED_RECORDS);
+    let record = otlp_child(inout m, scoped, LOG_RECORDS);
+    otlp_number(inout m, record, LOG_TIME, ALL_ONES);
+    otlp_number(inout m, record, LOG_OBSERVED, 12);
+    otlp_number(inout m, record, LOG_SEVERITY, 9);
+    otlp_bytes(inout m, record, LOG_SEVERITY_TEXT, in "INFO".as_bytes());
+    let body = otlp_child(inout m, record, LOG_BODY);
+    otlp_bytes(inout m, body, ANY_STRING, in "hello".as_bytes());
+    attributes(inout m, record, LOG_ATTRIBUTES);
+    otlp_number(inout m, record, LOG_DROPPED, 1);
+    otlp_number(inout m, record, LOG_FLAGS, 255);
+    otlp_bytes(inout m, record, LOG_TRACE_ID, in "0123456789abcdef".as_bytes());
+    otlp_bytes(inout m, record, LOG_SPAN_ID, in "01234567".as_bytes());
+    otlp_bytes(inout m, record, LOG_EVENT, in "ready".as_bytes());
+    otlp_bytes(inout m, scoped, SCHEMA_URL, in "scope".as_bytes());
+    otlp_bytes(inout m, group, SCHEMA_URL, in "resource".as_bytes());
+    otlp_write(in m)
+}
+
+// Decoding a nested log export request and writing it again.
+fn logs(iterations: u64) -> i32 eff [Fail[Error]] {
+    let bytes = nested_log();
+    let mut total: u64 = 0;
+    for _i in 0..iterations {
+        let m = otlp_read(Signal::Logs, in bytes.as_slice(), MAX_BYTES, MAX_FIELDS);
+        total = total +% otlp_write(in m).len();
+    }
+    if total == iterations *% bytes.len() {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+// Quasi-delta encoding of a 65,536 row identifier column, the input copy
+// included.
+fn identifiers(iterations: u64) -> i32 {
+    let mut input = ChunkSeq::new[u32]();
+    let mut same = ChunkSeq::new[u8]();
+    for i in 0..ID_ROWS {
+        input.push(wrapping_u32(i));
+        same.push(if i % GROUP_SIZE == 0 { 0 } else { 1 });
+    }
+    let mut values = ChunkSeq::new[u32]();
+    values.resize(ID_ROWS, 0);
+    let none = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    for _i in 0..iterations {
+        values.clear();
+        values.extend(in input.as_slice());
+        total = total
+            +% encode_ids(inout values.as_slice_mut(), in none.as_slice(), in same.as_slice());
+    }
+    if total == 0 && values.try_get(1).unwrap_or(0) == 1 {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+// Records of values spread over the whole bin range.
+fn histogram(iterations: u64) -> i32 eff [Fail[HistogramError]] {
+    let mut stats = histogram_new();
+    for i in 0..iterations {
+        for j in 0..HISTOGRAM_VALUES {
+            histogram_record(inout stats, wrapping_shr_u64(j *% SPREAD, wrapping_u32(j % 32)), i);
+        }
+    }
+    if stats.total_count == iterations *% HISTOGRAM_VALUES {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+fn run(in name: Slice[u8], iterations: u64) -> i32 eff [Fail[Error], Fail[HistogramError]] {
+    if name.eq(in "response".as_bytes()) {
+        response(iterations)
+    } else if name.eq(in "logs".as_bytes()) {
+        logs(iterations)
+    } else if name.eq(in "identifiers".as_bytes()) {
+        identifiers(iterations)
+    } else if name.eq(in "histogram".as_bytes()) {
+        histogram(iterations)
+    } else {
+        USAGE
+    }
+}
+
+fn main() -> i32 eff [Ffi[StdEnv]] {
+    let name = match arg(1) {
+        Option::Some(s) => s,
+        Option::None => return USAGE,
+    };
+    let iterations = match arg(2) {
+        Option::Some(s) => count_of(in s.as_bytes()),
+        Option::None => return USAGE,
+    };
+    handle Fail[Error] in {
+        handle Fail[HistogramError] in {
+            run(in name.as_bytes(), iterations)
+        } with {
+            return value => value,
+            raise(error, _) => WRONG_RESULT,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => WRONG_RESULT,
+    }
+}

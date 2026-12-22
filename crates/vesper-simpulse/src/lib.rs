@@ -14,7 +14,7 @@ use std::{
 pub(crate) const JOURNAL_VERSION: u32 = 1;
 static NEXT_SIMULATOR: AtomicU64 = AtomicU64::new(1);
 
-// vesper-simpulse schedules in the Vesper package in vesper/: its build
+// vesper-simpulse schedules in the Vesper package in packages/vesper-simpulse: its build
 // script links the port object. See docs/maintenance/porting-a-crate.md.
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]

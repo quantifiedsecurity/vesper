@@ -1,0 +1,118 @@
+// A recorded SimPulse session. Each scheduler record holds one event as the
+// JSON of SimPulse Journal v1, so a replay can compare the event stream and
+// `kernel_replay` can check every transition. The program's external
+// nondeterminism is recorded by the embedder as ordinary effect records.
+use @vesper/chrono::ring::{FlightEvent, FlightRecorder, record_effect_internal};
+use @vesper/chrono::simpulse::{SimPulseTap, seed_from_metadata};
+use @vesper/chrono::wire::effect_scheduler;
+use @vesper/json-doc::json::{failed, parse, root};
+use @vesper/simpulse::{Ev, Kernel, kernel_unconsumed};
+use @vesper/simpulse-journal::{EV_CLOCK_ADVANCE, EV_SLEEP, EV_SUBMIT_IO, put_event, read_event};
+
+pub copy enum SimPulseFault {
+    // The bundle does not hold the whole run: records were evicted.
+    Incomplete(u64),
+    BadMetadata,
+    // The scheduler record at this sequence number is not a journal event.
+    Undecodable(u64),
+}
+
+// The fiber a scheduler event belongs to: 0 for a clock advance.
+fn task_of(e: Ev) -> u64 {
+    if e.kind == EV_CLOCK_ADVANCE {
+        0
+    } else {
+        e.task
+    }
+}
+
+// The simulator's virtual time at an event. A sleep and a submission carry
+// none, and take the previous event's.
+fn time_of(e: Ev, last_time_ns: u64) -> u64 {
+    if e.kind == EV_SLEEP || e.kind == EV_SUBMIT_IO {
+        last_time_ns
+    } else if e.kind == EV_CLOCK_ADVANCE {
+        e.b
+    } else {
+        e.a
+    }
+}
+
+// Records every event of `journal` that the kernel has committed and `tap` has
+// not yet recorded, and answers how many it recorded. A replaying kernel holds
+// the whole recording and has committed only what it consumed. The error is the
+// recorder's, and the tap stays at the event it refused.
+pub fn drain_kernel(
+    inout tap: SimPulseTap,
+    in k: Kernel,
+    in journal: Slice[Ev],
+    inout recorder: FlightRecorder,
+) -> Result[u64, u32] {
+    let unconsumed = kernel_unconsumed(in k);
+    let committed = if unconsumed > journal.len() {
+        0
+    } else {
+        journal.len() -% unconsumed
+    };
+    if tap.copied > committed {
+        tap.copied = committed;
+    }
+    let mut recorded: u64 = 0;
+    while tap.copied < committed {
+        let e = match journal.try_get(tap.copied) {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        let time_ns = time_of(e, tap.last_time_ns);
+        let mut payload = ChunkSeq::new[u8]();
+        put_event(inout payload, e);
+        match record_effect_internal(
+            inout recorder,
+            task_of(e),
+            time_ns,
+            effect_scheduler(),
+            in payload.as_slice(),
+        ) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+        tap.last_time_ns = time_ns;
+        tap.copied = tap.copied +% 1;
+        recorded = recorded +% 1;
+    }
+    Result::Ok(recorded)
+}
+
+// Rebuilds the journal of a complete recording into `events`, and answers the
+// seed of its metadata. Records of other effects are skipped. `events` is left
+// empty on a fault.
+pub fn journal_from_records(
+    in records: Slice[FlightEvent],
+    evicted_records: u64,
+    in metadata: Slice[u8],
+    inout events: ChunkSeq[Ev],
+) -> Result[u64, SimPulseFault] {
+    events.clear();
+    if evicted_records != 0 {
+        return Result::Err(SimPulseFault::Incomplete(evicted_records));
+    }
+    let seed = match seed_from_metadata(in metadata) {
+        Option::Some(seed) => seed,
+        Option::None => return Result::Err(SimPulseFault::BadMetadata),
+    };
+    for i in 0..records.len() {
+        match records.try_get(i) {
+            Option::Some(record) => {
+                if record.effect_id == effect_scheduler() {
+                    let d = parse(in record.payload.as_slice());
+                    if failed(in d) || !read_event(in d, root(in d), inout events) {
+                        events.clear();
+                        return Result::Err(SimPulseFault::Undecodable(record.lamport_seq));
+                    }
+                }
+            },
+            Option::None => break,
+        }
+    }
+    Result::Ok(seed)
+}

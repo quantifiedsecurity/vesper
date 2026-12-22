@@ -28,6 +28,14 @@ use self::store::{
     R_UNKNOWN_MARKER,
     T_CASE_COLLISION,
     T_TOO_DEEP,
+    tree_collision,
+};
+use self::transfer::{
+    X_DIGEST_MISMATCH,
+    X_INVALID_LIMITS,
+    X_INVALID_PACK,
+    X_LIMIT,
+    X_UNEXPECTED_ROOT,
 };
 use self::tree::tree_scan;
 
@@ -337,11 +345,25 @@ fn push_debug_at(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout rd: Reader) {
     push_debug(inout r#out, in b[start..end]);
 }
 
-// `TreeError`'s `Display` of the first failure `tree_scan` reports for
-// `enc`. The Rust decoder also replays the entries for the case-collision
-// check, which this does not: a tree that only collides is reported by
-// `T_CASE_COLLISION` replies instead.
+// What `tree_scan` adds to `name_code` to mark an entry with a bad name.
+const LOCAL_NAME_BASE: u64 = 16;
+
+// `TreeError`'s `Display` of the first failure of the tree encoding `enc`: a
+// case collision among the entries before the first one that does not decode,
+// else what `tree_scan` reports.
 pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
+    let collision = tree_collision(in enc);
+    if !collision.is_empty() {
+        let c = collision.as_slice();
+        let first = word(in c, 0);
+        let second = word(in c, 2);
+        text(inout r#out, in "entries ");
+        push_debug(inout r#out, in enc[first..(first +% word(in c, 1))]);
+        text(inout r#out, in " and ");
+        push_debug(inout r#out, in enc[second..(second +% word(in c, 3))]);
+        text(inout r#out, in " collide on case-insensitive file systems");
+        return;
+    }
     let words = tree_scan(in enc);
     let n = words.len();
     let end = n -% 3;
@@ -372,7 +394,9 @@ pub fn push_undecodable(inout r#out: ChunkSeq[u8], in enc: Slice[u8]) {
             text(inout r#out, in "invalid entry name ");
             push_debug(inout r#out, in enc[at..(at +% len)]);
             text(inout r#out, in ": ");
-            text(inout r#out, in name_reason(local -% 16));
+            // `local` is the scan's name mark, past `name_code`, which is one
+            // more than the reason's place.
+            text(inout r#out, in name_reason(local -% (LOCAL_NAME_BASE +% 1)));
             return;
         }
         previous_at = at;
@@ -538,5 +562,93 @@ pub fn error_text_of(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 pub fn tree_error_text(in enc: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_undecodable(inout r#out, in enc);
+    r#out
+}
+
+// The limit or pack fault by its `N_*` code in src/transfer.ves.
+pub fn transfer_name(code: u8) -> Str {
+    match code {
+        1 => "work",
+        2 => "metadata bytes",
+        3 => "tree entries",
+        4 => "payload bytes",
+        5 => "payload capacity requests",
+        6 => "pack bytes",
+        7 => "pack capacity requests",
+        8 => "object path",
+        9 => "object scratch",
+        10 => "object bytes",
+        11 => "object work",
+        12 => "depth",
+        13 => "graph work",
+        14 => "objects",
+        15 => "graph metadata",
+        16 => "tree bytes",
+        17 => "tree name bytes",
+        18 => "tree metadata",
+        19 => "tree work",
+        20 => "hash work",
+        21 => "publication metadata",
+        22 => "publication work",
+        23 => "tree header",
+        24 => "tree version",
+        25 => "truncated tree entries",
+        26 => "tree name length",
+        27 => "truncated tree entry",
+        28 => "tree trailing bytes",
+        29 => "cyclic object closure",
+        30 => "tree file size mismatch",
+        31 => "source object grew while reading",
+        32 => "source object shrank while reading",
+        33 => "truncated record",
+        34 => "object identity tags",
+        35 => "missing child object",
+        36 => "recorded file size",
+        37 => "noncanonical closure order",
+        38 => "truncated header",
+        39 => "magic",
+        40 => "version",
+        41 => "empty closure",
+        42 => "truncated records",
+        43 => "duplicate object",
+        44 => "noncanonical tree",
+        45 => "trailing bytes",
+        46 => "root is not last",
+        47 => "unreachable records",
+        _ => "",
+    }
+}
+
+// The message of an error reply of src/transfer.ves: a transfer's own error,
+// or the store error that stopped it.
+pub fn transfer_error_text_of(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let code = byte(in reply, reply.len() -% 1);
+    let b = reply[0..(reply.len() -% 1)];
+    let mut rd = Reader { at: 0 };
+    if code == X_INVALID_LIMITS {
+        text(inout r#out, in "invalid transfer limit: ");
+        text(inout r#out, in transfer_name(read_u8(in b, inout rd)));
+    } else if code == X_LIMIT {
+        text(inout r#out, in "transfer limit exceeded: ");
+        text(inout r#out, in transfer_name(read_u8(in b, inout rd)));
+    } else if code == X_INVALID_PACK {
+        text(inout r#out, in "invalid closure pack: ");
+        text(inout r#out, in transfer_name(read_u8(in b, inout rd)));
+    } else if code == X_UNEXPECTED_ROOT {
+        text(inout r#out, in "expected pack root ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ", found ");
+        push_id_at(inout r#out, in b, inout rd);
+    } else if code == X_DIGEST_MISMATCH {
+        text(inout r#out, in "expected object ");
+        push_id_at(inout r#out, in b, inout rd);
+        text(inout r#out, in ", contents hash to ");
+        push_id_at(inout r#out, in b, inout rd);
+    } else {
+        text(inout r#out, in "transfer CAS operation: ");
+        let cause = error_text_of(in reply);
+        r#out.extend(in cause.as_slice());
+    }
     r#out
 }

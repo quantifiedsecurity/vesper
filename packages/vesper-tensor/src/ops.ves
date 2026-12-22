@@ -18,7 +18,7 @@ use self::error::{
 };
 use self::consts::F32_NEG_INFINITY;
 use self::math::{cosf, expf, powf, sinf};
-use self::matrix::{Kernel, Matrix};
+use self::matrix::{Kernel, Matrix, ROW_BLOCK};
 use self::num::{is_finite, is_nan, u64_zero};
 
 pub fn rms_norm(inout r#out: Slice[f32], in x: Slice[f32], in weight: Slice[f32], epsilon: f32)
@@ -116,6 +116,26 @@ pub fn swiglu(inout gate: Slice[f32], in up: Slice[f32])
     }
 }
 
+// `swiglu_matvec` for the `ROW_BLOCK` rows starting at `first`.
+fn swiglu_block(
+    in w1: Matrix,
+    in file1: Slice[u8],
+    in w3: Matrix,
+    in file3: Slice[u8],
+    kernel: Kernel,
+    first: u64,
+    in x: Slice[f32],
+    inout r#out: Slice[f32],
+    inout buf: ChunkSeq[u32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let gate = w1.dot_block(in file1, kernel, first, in x, inout buf);
+    let up = w3.dot_block(in file3, kernel, first, in x, inout buf);
+    r#out.set(0, silu(gate.r0) * up.r0);
+    r#out.set(1, silu(gate.r1) * up.r1);
+    r#out.set(2, silu(gate.r2) * up.r2);
+    r#out.set(3, silu(gate.r3) * up.r3);
+}
+
 // The fused SwiGLU projection `out[i] = silu(w1[i] . x) * (w3[i] . x)`, row by
 // row: bit for bit `w1.matvec`, `w3.matvec`, then `swiglu`, without either
 // projection's buffer. `buf` is a `decode_buffer`.
@@ -136,7 +156,22 @@ pub fn swiglu_matvec(
     {
         Fail::raise(TensorError::BadShape(SHAPE_SWIGLU_MATVEC_OPERAND_LENGTHS));
     }
-    for row in u64_zero()..r#out.len() {
+    let blocks = r#out.len() / ROW_BLOCK;
+    for g in u64_zero()..blocks {
+        let row = ROW_BLOCK * g;
+        swiglu_block(
+            in w1,
+            in file1,
+            in w3,
+            in file3,
+            kernel,
+            row,
+            in x,
+            inout r#out[row..row + ROW_BLOCK],
+            inout buf,
+        );
+    }
+    for row in blocks * ROW_BLOCK..r#out.len() {
         let gate = w1.dot_row(in file1, kernel, row, in x, inout buf);
         let up = w3.dot_row(in file3, kernel, row, in x, inout buf);
         r#out.set(row, silu(gate) * up);

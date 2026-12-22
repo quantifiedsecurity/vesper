@@ -1,0 +1,578 @@
+// The kernel's transitions, one function per property.
+use @vesper/simpulse::{Ev, Next, Ret, St};
+use @vesper/simpulse-journal::{
+    EV_CLOCK_ADVANCE,
+    EV_DISPATCH,
+    EV_IO_COMPLETED,
+    JOURNAL_INVALID,
+    JOURNAL_UNSUPPORTED_VERSION,
+    RESULT_CANCELLED,
+    RESULT_ERROR,
+    RESULT_SUCCESS,
+    read_journal,
+};
+use self::sim::{
+    CANCEL_NOT_REQUESTED,
+    CANCEL_REQUESTED,
+    CLOCK_OVERFLOW,
+    FOREIGN_TOKEN,
+    OK,
+    READY,
+    REPLAY_MISMATCH,
+    RUNNING,
+    SLEEPING,
+    Sim,
+    TASK_FINISHED,
+    TASK_STILL_RUNNING,
+    UNKNOWN_COMPLETION,
+    WAITING_IO,
+    WAKE_IO,
+    WAKE_START,
+    WAKE_TIMER,
+    cancel_flag,
+    complete,
+    complete_io,
+    event,
+    finish,
+    new_sim,
+    next,
+    now,
+    park_io,
+    pending,
+    replay_sim,
+    request_cancel,
+    round_trips,
+    same_events,
+    schedule_io,
+    sleep,
+    spawn,
+    state,
+    unconsumed,
+    yield_foreign,
+    yield_task,
+};
+
+/// Append `value` to `seen`: the record of what a run saw.
+fn saw(inout seen: ChunkSeq[u64], value: u64) {
+    seen.push(value);
+}
+
+/// Three tasks: each yields, then submits I/O (the second one's fails), then
+/// finishes. Records every dispatch as task, time and wake reason.
+fn exercise(inout s: Sim, inout trace: ChunkSeq[u64]) -> bool {
+    for _ in 0..3 {
+        if spawn(inout s).code != OK {
+            return false;
+        }
+    }
+    for _ in 0..3 {
+        let token = next(inout s);
+        saw(inout trace, token.task);
+        saw(inout trace, now(in s));
+        saw(inout trace, token.wk);
+        if yield_task(inout s, token.task).code != OK {
+            return false;
+        }
+    }
+    for _ in 0..3 {
+        let token = next(inout s);
+        saw(inout trace, token.task);
+        saw(inout trace, now(in s));
+        saw(inout trace, token.wk);
+        let label = token.task -% 1;
+        let rk = if label == 1 {
+            RESULT_ERROR
+        } else {
+            RESULT_SUCCESS
+        };
+        let rv = if label == 1 { 5 } else { label };
+        if schedule_io(inout s, token.task, 10 +% label, rk, rv).code != OK {
+            return false;
+        }
+    }
+    loop {
+        let token = next(inout s);
+        if token.task == 0 {
+            break;
+        }
+        saw(inout trace, token.task);
+        saw(inout trace, now(in s));
+        saw(inout trace, token.wk);
+        if finish(inout s, token.task).code != OK {
+            return false;
+        }
+    }
+    complete(in s)
+}
+
+fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn seeded_schedule_and_replay_are_identical() -> bool {
+    let mut first = new_sim(123);
+    let mut expected: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !exercise(inout first, inout expected) || !round_trips(123, in first.events.as_slice()) {
+        return false;
+    }
+    let mut same_seed = new_sim(123);
+    let mut again: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !exercise(inout same_seed, inout again)
+        || !same_words(in again.as_slice(), in expected.as_slice())
+        || !same_events(in same_seed.events.as_slice(), in first.events.as_slice())
+    {
+        return false;
+    }
+    let mut replay = replay_sim(123, in first.events.as_slice());
+    let mut replayed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    exercise(inout replay, inout replayed)
+        && same_words(in replayed.as_slice(), in expected.as_slice())
+        && unconsumed(in replay) == 0
+}
+
+pub fn each_runnable_task_runs_once_per_round() -> bool {
+    let mut s = new_sim(5);
+    for _ in 0..8 {
+        let _ = spawn(inout s);
+    }
+    for _ in 0..50 {
+        let mut ran: ChunkSeq[bool] = ChunkSeq::new[bool]();
+        for _ in 0..9 {
+            ran.push(false);
+        }
+        for _ in 0..8 {
+            let token = next(inout s);
+            if token.task == 0 || ran.try_get(token.task).unwrap_or(true) {
+                return false;
+            }
+            ran.try_set(token.task, true);
+            let _ = yield_task(inout s, token.task);
+        }
+        for task in 1..9 {
+            if !ran.try_get(task).unwrap_or(false) {
+                return false;
+            }
+        }
+        if now(in s) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn order(seed: u64) -> ChunkSeq[u64] {
+    let mut s = new_sim(seed);
+    for _ in 0..16 {
+        let _ = spawn(inout s);
+    }
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..16 {
+        let token = next(inout s);
+        ids.push(token.task);
+        let _ = finish(inout s, token.task);
+    }
+    ids
+}
+
+pub fn the_seed_changes_the_choices() -> bool {
+    let one = order(1);
+    let two = order(2);
+    !same_words(in one.as_slice(), in two.as_slice())
+}
+
+pub fn the_clock_jumps_only_when_nothing_can_run() -> bool {
+    let day: u64 = 86400000000000;
+    let mut s = new_sim(8);
+    let _ = spawn(inout s);
+    let _ = spawn(inout s);
+    let sleeping = next(inout s);
+    let _ = sleep(inout s, sleeping.task, day);
+    for _ in 0..10 {
+        let runnable = next(inout s);
+        if now(in s) != 0 {
+            return false;
+        }
+        let _ = yield_task(inout s, runnable.task);
+    }
+    let runnable = next(inout s);
+    if now(in s) != 0 {
+        return false;
+    }
+    let _ = finish(inout s, runnable.task);
+    let awakened = next(inout s);
+    now(in s) == day && awakened.wk == WAKE_TIMER && finish(inout s, awakened.task).code == OK
+}
+
+fn has_kind(in events: Slice[Ev], kind: u64) -> bool {
+    for i in 0..events.len() {
+        if event(in events, i).kind == kind {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn a_zero_duration_timer_does_not_move_the_clock() -> bool {
+    let mut s = new_sim(8);
+    let _ = spawn(inout s);
+    let token = next(inout s);
+    let timer = sleep(inout s, token.task, 0).value;
+    let awakened = next(inout s);
+    awakened.wk == WAKE_TIMER
+        && awakened.wc == timer
+        && now(in s) == 0
+        && !has_kind(in s.events.as_slice(), EV_CLOCK_ADVANCE)
+        && finish(inout s, awakened.task).code == OK
+}
+
+pub fn pending_io_is_neither_completion_nor_time() -> bool {
+    let mut s = new_sim(0);
+    let id = spawn(inout s).value;
+    let token = next(inout s);
+    let request = park_io(inout s, token.task).value;
+    if next(inout s).task != 0 || complete(in s) || pending(in s) != 1 || now(in s) != 0 {
+        return false;
+    }
+    let waiting = state (in s, id);
+    if waiting.kind != WAITING_IO || waiting.completion != request {
+        return false;
+    }
+    if complete_io(inout s, request, RESULT_SUCCESS, 42).code != OK {
+        return false;
+    }
+    let awakened = next(inout s);
+    awakened.task == id && finish(inout s, awakened.task).code == OK
+}
+
+pub fn cancellation_waits_for_the_io_and_success_may_win() -> bool {
+    let mut s = new_sim(0);
+    let id = spawn(inout s).value;
+    let token = next(inout s);
+    let request = park_io(inout s, token.task).value;
+    if request_cancel(inout s, id).value != 1 || request_cancel(inout s, id).value != 0 {
+        return false;
+    }
+    if next(inout s).task != 0 || pending(in s) != 1 {
+        return false;
+    }
+    let _ = complete_io(inout s, request, RESULT_SUCCESS, 1);
+    let awakened = next(inout s);
+    awakened.cancel
+        && awakened.wk == WAKE_IO
+        && awakened.wc == request
+        && awakened.wrk == RESULT_SUCCESS
+        && awakened.wrv == 1
+        && finish(inout s, awakened.task).code == OK
+}
+
+pub fn a_duplicate_or_timer_completion_changes_nothing() -> bool {
+    let mut s = new_sim(0);
+    let _ = spawn(inout s);
+    let token = next(inout s);
+    let timer = sleep(inout s, token.task, 10).value;
+    let refused = complete_io(inout s, timer, RESULT_CANCELLED, 0);
+    if refused.code != UNKNOWN_COMPLETION || refused.value != timer || pending(in s) != 1 {
+        return false;
+    }
+    let woken = next(inout s);
+    let io = park_io(inout s, woken.task).value;
+    if complete_io(inout s, io, RESULT_CANCELLED, 0).code != OK {
+        return false;
+    }
+    let twice = complete_io(inout s, io, RESULT_CANCELLED, 0);
+    if twice.code != UNKNOWN_COMPLETION || twice.value != io {
+        return false;
+    }
+    let awakened = next(inout s);
+    awakened.wk == WAKE_IO
+        && awakened.wc == io
+        && awakened.wrk == RESULT_CANCELLED
+        && finish(inout s, awakened.task).code == OK
+}
+
+pub fn a_completion_removes_its_delayed_injection() -> bool {
+    let mut s = new_sim(0);
+    let _ = spawn(inout s);
+    let token = next(inout s);
+    let id = schedule_io(inout s, token.task, 100, RESULT_ERROR, 5).value;
+    let _ = complete_io(inout s, id, RESULT_SUCCESS, 1);
+    let awakened = next(inout s);
+    let _ = finish(inout s, awakened.task);
+    next(inout s).task == 0 && now(in s) == 0 && pending(in s) == 0
+}
+
+pub fn a_token_of_another_simulator_is_refused() -> bool {
+    let mut a = new_sim(0);
+    let mut b = new_sim(0);
+    let id = spawn(inout a).value;
+    let token = next(inout a);
+    if yield_foreign(inout b, token.task).code != FOREIGN_TOKEN {
+        return false;
+    }
+    if state (in a, id).kind != RUNNING {
+        return false;
+    }
+    let again = next(inout a);
+    again.code == TASK_STILL_RUNNING && again.task == id && finish(inout a, token.task).code == OK
+}
+
+/// The journal of one task that sleeps 10 ns and finishes, with the time of
+/// its last dispatch moved to 11 ns.
+fn corrupted() -> ChunkSeq[Ev] {
+    let mut record = new_sim(0);
+    let _ = spawn(inout record);
+    let token = next(inout record);
+    let _ = sleep(inout record, token.task, 10);
+    let woken = next(inout record);
+    let _ = finish(inout record, woken.task);
+    let events = record.events.as_slice();
+    let mut last: u64 = 0;
+    for i in 0..events.len() {
+        if event(in events, i).kind == EV_DISPATCH {
+            last = i;
+        }
+    }
+    let mut seen: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    for i in 0..events.len() {
+        let mut e = event(in events, i);
+        if i == last {
+            e.a = 11;
+        }
+        seen.push(e);
+    }
+    seen
+}
+
+pub fn a_corrupt_dispatch_keeps_the_clock_and_timer() -> bool {
+    let journal = corrupted();
+    let mut replay = replay_sim(0, in journal.as_slice());
+    let id = spawn(inout replay).value;
+    let token = next(inout replay);
+    let timer = sleep(inout replay, token.task, 10);
+    if timer.code != OK {
+        return false;
+    }
+    if next(inout replay).code != REPLAY_MISMATCH
+        || now(in replay) != 0
+        || pending(in replay) != 1
+    {
+        return false;
+    }
+    let asleep = state (in replay, id);
+    if asleep.kind != SLEEPING || asleep.completion != timer.value || asleep.deadline != 10 {
+        return false;
+    }
+    next(inout replay).code == REPLAY_MISMATCH && state (in replay, id).kind == SLEEPING
+}
+
+pub fn a_rejected_replay_step_keeps_the_task() -> bool {
+    let mut record = new_sim(0);
+    let _ = spawn(inout record);
+    let token = next(inout record);
+    let _ = finish(inout record, token.task);
+    let recorded = record.events.len();
+    let mut replay = replay_sim(0, in record.events.as_slice());
+    let id = spawn(inout replay).value;
+    let running = next(inout replay);
+    if yield_task(inout replay, running.task).code != REPLAY_MISMATCH
+        || state (in replay, id).kind != RUNNING
+    {
+        return false;
+    }
+    if finish(inout replay, running.task).code != OK || unconsumed(in replay) != 0 {
+        return false;
+    }
+    // Past the end of the journal the mismatch carries its length.
+    let refused = spawn(inout replay);
+    refused.code == REPLAY_MISMATCH && refused.value == recorded
+}
+
+/// The status of reading `text`.
+fn status_of(in text: Str) -> u64 {
+    let mut events: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
+    read_journal(in text.as_bytes(), inout events).status
+}
+
+pub fn versions_unknown_fields_and_suffixes_are_refused() -> bool {
+    let mut s = new_sim(0);
+    let _ = spawn(inout s);
+    let replay = replay_sim(0, in s.events.as_slice());
+    unconsumed(in replay) == 1
+        && status_of(in "{\"version\":2,\"seed\":0,\"events\":[]}") == JOURNAL_UNSUPPORTED_VERSION
+        && status_of(in "{\"version\":1,\"seed\":0,\"events\":[],\"new_field\":1}")
+            == JOURNAL_INVALID
+        && status_of(in "not JSON") == JOURNAL_INVALID
+}
+
+pub fn a_running_task_blocks_the_clock() -> bool {
+    let mut s = new_sim(0);
+    let id = spawn(inout s).value;
+    let token = next(inout s);
+    let blocked = next(inout s);
+    if blocked.code != TASK_STILL_RUNNING || blocked.task != id || now(in s) != 0 {
+        return false;
+    }
+    let _ = finish(inout s, token.task);
+    let refused = request_cancel(inout s, id);
+    refused.code == TASK_FINISHED && refused.value == id
+}
+
+fn cancelled_run(inout s: Sim) -> bool {
+    let task = spawn(inout s).value;
+    let token = next(inout s);
+    let completion = schedule_io(inout s, token.task, 50, RESULT_CANCELLED, 0).value;
+    let _ = request_cancel(inout s, task);
+    let awakened = next(inout s);
+    now(in s) == 50
+        && awakened.wk == WAKE_IO
+        && awakened.wc == completion
+        && awakened.wrk == RESULT_CANCELLED
+        && awakened.cancel
+        && finish(inout s, awakened.task).code == OK
+}
+
+pub fn cancelled_io_replays_without_early_release() -> bool {
+    let mut recording = new_sim(321);
+    if !cancelled_run(inout recording) {
+        return false;
+    }
+    let mut replay = replay_sim(321, in recording.events.as_slice());
+    cancelled_run(inout replay) && unconsumed(in replay) == 0 && complete(in replay)
+}
+
+pub fn a_clock_overflow_keeps_the_task_running() -> bool {
+    let max: u64 = 18446744073709551615;
+    let mut s = new_sim(0);
+    let _ = spawn(inout s);
+    let token = next(inout s);
+    let _ = sleep(inout s, token.task, max);
+    let woken = next(inout s);
+    if now(in s) != max {
+        return false;
+    }
+    sleep(inout s, woken.task, 1).code == CLOCK_OVERFLOW && finish(inout s, woken.task).code == OK
+}
+
+/// The events at time 10, or 0 when the first three are not the completions in
+/// the order of `ids` or the fourth is not a dispatch.
+fn events_at_ten(in s: Sim, in ids: ChunkSeq[u64]) -> u64 {
+    let events = s.events.as_slice();
+    let mut at_ten: u64 = 0;
+    for i in 0..events.len() {
+        let e = event(in events, i);
+        if (e.kind == EV_IO_COMPLETED || e.kind == EV_DISPATCH) && e.a == 10 {
+            if at_ten < 3
+                && !(e.kind == EV_IO_COMPLETED && e.completion == ids.try_get(at_ten).unwrap_or(0))
+            {
+                return 0;
+            }
+            if at_ten == 3 && e.kind != EV_DISPATCH {
+                return 0;
+            }
+            at_ten = at_ten +% 1;
+        }
+    }
+    at_ten
+}
+
+pub fn due_completions_arrive_in_id_order_before_dispatch() -> bool {
+    let mut s = new_sim(42);
+    for _ in 0..3 {
+        let _ = spawn(inout s);
+    }
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..3 {
+        let token = next(inout s);
+        ids.push(schedule_io(inout s, token.task, 10, RESULT_SUCCESS, 1).value);
+    }
+    let token = next(inout s);
+    if pending(in s) != 0 {
+        return false;
+    }
+    let at_ten = events_at_ten(in s, in ids);
+    if at_ten != 4 || finish(inout s, token.task).code != OK {
+        return false;
+    }
+    loop {
+        let rest = next(inout s);
+        if rest.task == 0 {
+            break;
+        }
+        let _ = finish(inout s, rest.task);
+    }
+    complete(in s)
+}
+
+pub fn unknown_event_fields_are_refused() -> bool {
+    status_of(
+        in "{\"version\":1,\"seed\":0,\"events\":[{\"Spawn\":{\"task\":1,\"at_ns\":0,\"extra\":42}}]}",
+    )
+        == JOURNAL_INVALID
+}
+
+/// The number of the first property that fails, or 0.
+pub fn kernel_checks() -> u64 {
+    if !seeded_schedule_and_replay_are_identical() {
+        return 1;
+    }
+    if !each_runnable_task_runs_once_per_round() {
+        return 2;
+    }
+    if !the_seed_changes_the_choices() {
+        return 3;
+    }
+    if !the_clock_jumps_only_when_nothing_can_run() {
+        return 4;
+    }
+    if !a_zero_duration_timer_does_not_move_the_clock() {
+        return 5;
+    }
+    if !pending_io_is_neither_completion_nor_time() {
+        return 6;
+    }
+    if !cancellation_waits_for_the_io_and_success_may_win() {
+        return 7;
+    }
+    if !a_duplicate_or_timer_completion_changes_nothing() {
+        return 8;
+    }
+    if !a_completion_removes_its_delayed_injection() {
+        return 9;
+    }
+    if !a_token_of_another_simulator_is_refused() {
+        return 10;
+    }
+    if !a_corrupt_dispatch_keeps_the_clock_and_timer() {
+        return 11;
+    }
+    if !a_rejected_replay_step_keeps_the_task() {
+        return 12;
+    }
+    if !versions_unknown_fields_and_suffixes_are_refused() {
+        return 13;
+    }
+    if !a_running_task_blocks_the_clock() {
+        return 14;
+    }
+    if !cancelled_io_replays_without_early_release() {
+        return 15;
+    }
+    if !a_clock_overflow_keeps_the_task_running() {
+        return 16;
+    }
+    if !due_completions_arrive_in_id_order_before_dispatch() {
+        return 17;
+    }
+    if !unknown_event_fields_are_refused() {
+        return 18;
+    }
+    0
+}

@@ -51,6 +51,7 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
+use @vesper/check-data::world::{SpanRow, sort_span_rows};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -111,6 +112,8 @@ pub struct W {
     // the checker's types by span key (start << 32 | end), sorted
     rec_key: ChunkSeq[u64],
     rec_ty: ChunkSeq[u32],
+    // the spans the walk asked for and `rec_key` did not have
+    missing: ChunkSeq[SpanRow],
     // the buffer type names (`Generated::is_buffer`)
     buffers: ChunkSeq[u32],
     // structs and effects by name (item node indices), in item order: a
@@ -217,6 +220,7 @@ pub fn w_new(inout ast.{names}: Ast) -> W {
         ti: ChunkSeq::new[u32](),
         rec_key: ChunkSeq::new[u64](),
         rec_ty: ChunkSeq::new[u32](),
+        missing: ChunkSeq::new[SpanRow](),
         buffers: ChunkSeq::new[u32](),
         adt_name: ChunkSeq::new[u32](),
         adt_node: ChunkSeq::new[u32](),
@@ -299,12 +303,32 @@ impl W {
         self.buffers.push(name);
     }
 
-    fn recorded(in self, start: u32, end: u32) -> u32 {
+    // The spans (start, end) the walk asked for without a recorded type,
+    // sorted and each once: record the checker's types of them and walk
+    // again.
+    pub fn missing_spans(inout self) -> ChunkSeq[u64] {
+        sort_span_rows(inout self.missing);
+        let mut spans = ChunkSeq::new[u64]();
+        let mut last_start: u64 = NONE64;
+        let mut last_end: u64 = NONE64;
+        for row in self.missing.as_slice() {
+            if row.start != last_start || row.end != last_end {
+                last_start = row.start;
+                last_end = row.end;
+                spans.push(row.start);
+                spans.push(row.end);
+            }
+        }
+        spans
+    }
+
+    fn recorded(inout self, start: u32, end: u32) -> u32 {
         let key = (w64(start) << 32) | w64(end);
         let mut lo: u64 = 0;
         let mut hi = self.rec_key.len();
         loop {
             if lo >= hi {
+                self.missing.push(SpanRow { start: w64(start), end: w64(end), ty: NO_TY });
                 return NO_TY;
             }
             let mid = (lo +% hi) >> 1;

@@ -1,0 +1,278 @@
+// The raw machine carriers of a function's signature. Pointer constness and access stay in the
+// `ParameterType`.
+
+use self::descriptor::{
+    ExternType,
+    Function,
+    Library,
+    Parameter,
+    ParameterType,
+    Pointee,
+    ValueType,
+    find_enum,
+    find_extern,
+    find_wire_struct,
+    parameter_at,
+};
+use self::types::{
+    Access,
+    Convention,
+    Float,
+    PointerAccess,
+    Scalar,
+    scalar_bytes,
+    target_convention,
+};
+
+// Integer argument registers of the AAPCS64 (`x0`-`x7`).
+const ARM64_INTEGER_ARGUMENT_REGISTERS: u64 = 8;
+
+pub copy enum AbiType {
+    AbiInteger(Scalar),
+    AbiPointer,
+    // A floating-point register value.
+    AbiFloat(Float),
+}
+
+// The variadic tail of a C call. Linux and Win64 pass variadic arguments like fixed ones.
+// Apple arm64 passes every variadic argument on the stack, so `padding` zero words fill the
+// integer argument registers first; `parameters[first - padding..first]` are those words and
+// the caller passes zeros for them.
+pub copy struct Variadic {
+    pub first: u64,
+    pub padding: u64,
+}
+
+pub struct AbiSignature {
+    pub convention: Convention,
+    // Machine argument words, variadic padding included.
+    pub parameters: ChunkSeq[AbiType],
+    pub result: Option[AbiType],
+    pub variadic: Option[Variadic],
+}
+
+pub fn extern_of(in library: Library, f: Function, ty: ParameterType) -> Option[ExternType] {
+    let bytes = library.canonical.as_slice();
+    match ty {
+        ParameterType::ByHandle { name, access: _ } =>
+            find_extern(in library, in bytes[name.start..name.end]),
+        ParameterType::ByCallback { callback, retain: _ } =>
+            find_extern(in library, in bytes[callback.start..callback.end]),
+        _ => Option::None,
+    }
+}
+
+// The element type of a mapping handle parameter; `None` for every other parameter.
+pub fn mapping_element(in library: Library, f: Function, ty: ParameterType) -> Option[Scalar] {
+    match ty {
+        ParameterType::ByHandle { name: _, access: _ } => match extern_of(in library, f, ty) {
+            Option::Some(t) => t.mapping,
+            Option::None => Option::None,
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn pointee_size(in library: Library, pointee: Pointee) -> u64 {
+    match pointee {
+        Pointee::PointeeScalar(s) => scalar_bytes(s),
+        Pointee::PointeeStruct(name) => {
+            let bytes = library.canonical.as_slice();
+            match find_wire_struct(in library, in bytes[name.start..name.end]) {
+                Option::Some(w) => w.size,
+                Option::None => 0,
+            }
+        },
+    }
+}
+
+pub fn pointee_alignment(in library: Library, pointee: Pointee) -> u64 {
+    match pointee {
+        Pointee::PointeeScalar(s) => scalar_bytes(s),
+        Pointee::PointeeStruct(name) => {
+            let bytes = library.canonical.as_slice();
+            match find_wire_struct(in library, in bytes[name.start..name.end]) {
+                Option::Some(w) => w.alignment,
+                Option::None => 1,
+            }
+        },
+    }
+}
+
+// Size, alignment, direction and nullability of a single-element pointer parameter.
+pub copy struct PointerLayout {
+    pub size: u64,
+    pub alignment: u64,
+    pub access: PointerAccess,
+    pub nullable: bool,
+}
+
+pub fn pointer_layout(in library: Library, ty: ParameterType) -> Option[PointerLayout] {
+    match ty {
+        ParameterType::ByPointer { pointee, access, nullable } =>
+            Option::Some[PointerLayout](
+                PointerLayout {
+                    size: pointee_size(in library, pointee),
+                    alignment: pointee_alignment(in library, pointee),
+                    access,
+                    nullable,
+                },
+            ),
+        _ => Option::None,
+    }
+}
+
+// The byte stride of the C array is `element_size`; its base must be `alignment`-aligned.
+pub copy struct SliceLayout {
+    pub element_size: u64,
+    pub alignment: u64,
+    pub access: Access,
+    pub nullable: bool,
+}
+
+pub fn slice_layout(in library: Library, ty: ParameterType) -> Option[SliceLayout] {
+    match ty {
+        ParameterType::BySlice { element, access, nullable } =>
+            Option::Some[SliceLayout](
+                SliceLayout {
+                    element_size: pointee_size(in library, element),
+                    alignment: pointee_alignment(in library, element),
+                    access,
+                    nullable,
+                },
+            ),
+        _ => Option::None,
+    }
+}
+
+pub fn carrier(in library: Library, value: ValueType) -> Option[AbiType] {
+    match value {
+        ValueType::ValueUnit => Option::None,
+        ValueType::ValueScalar(s) => Option::Some[AbiType](AbiType::AbiInteger(s)),
+        ValueType::ValueRange { scalar, low: _, high: _ } =>
+            Option::Some[AbiType](AbiType::AbiInteger(scalar)),
+        ValueType::ValueFloat(f) => Option::Some[AbiType](AbiType::AbiFloat(f)),
+        ValueType::ValueBool => Option::Some[AbiType](AbiType::AbiInteger(Scalar::U8)),
+        ValueType::ValueEnum(name) => {
+            let bytes = library.canonical.as_slice();
+            match find_enum(in library, in bytes[name.start..name.end]) {
+                Option::Some(e) => Option::Some[AbiType](AbiType::AbiInteger(e.scalar)),
+                Option::None => Option::None,
+            }
+        },
+        _ => Option::Some[AbiType](AbiType::AbiPointer),
+    }
+}
+
+// Whether any parameter is a `CStr` or `CWStr`, so the call may be refused.
+pub fn takes_cstr(in library: Library, f: Function) -> bool {
+    for i in 0..f.parameter_count {
+        match parameter_at(in library, f, i) {
+            Option::Some(p) => {
+                match p.ty {
+                    ParameterType::ByCStr => return true,
+                    ParameterType::ByCWStr => return true,
+                    _ => (),
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}
+
+// Whether any parameter or the result is foreign memory Vesper views in place.
+pub fn uses_foreign_memory(in library: Library, f: Function) -> bool {
+    match f.mapping_length {
+        Option::Some(_) => return true,
+        Option::None => (),
+    }
+    for i in 0..f.parameter_count {
+        match parameter_at(in library, f, i) {
+            Option::Some(p) => {
+                match p.ty {
+                    ParameterType::ByPinned { element: _, access: _ } => return true,
+                    _ => (),
+                }
+                match mapping_element(in library, f, p.ty) {
+                    Option::Some(_) => return true,
+                    Option::None => (),
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}
+
+pub fn abi_signature(in library: Library, f: Function) -> AbiSignature {
+    let convention = target_convention(library.target);
+    let mut parameters: ChunkSeq[AbiType] = ChunkSeq::new[AbiType]();
+    let mut variadic: Option[Variadic] = Option::None;
+    let mut integers: u64 = 0;
+    for index in 0..f.parameter_count {
+        if f.indirect && index == 0 {
+            continue;
+        }
+        match f.variadic {
+            Option::Some(first) => {
+                if first == index {
+                    // The fixed integer and pointer words so far are exactly the integer
+                    // registers they use; floats take `v0`-`v7`.
+                    let padding = match convention {
+                        Convention::Darwin64 => if integers < ARM64_INTEGER_ARGUMENT_REGISTERS {
+                            ARM64_INTEGER_ARGUMENT_REGISTERS -% integers
+                        } else {
+                            0
+                        },
+                        _ => 0,
+                    };
+                    for _ in 0..padding {
+                        parameters.push(AbiType::AbiInteger(Scalar::U64));
+                    }
+                    variadic = Option::Some[Variadic](
+                        Variadic { first: parameters.len(), padding },
+                    );
+                }
+            },
+            Option::None => (),
+        }
+        let parameter = match parameter_at(in library, f, index) {
+            Option::Some(p) => p,
+            Option::None => continue,
+        };
+        let buffer = match parameter.ty {
+            ParameterType::BySlice { element: _, access: _, nullable: _ }
+            | ParameterType::ByPinned { element: _, access: _ } => true,
+            _ => match mapping_element(in library, f, parameter.ty) {
+                Option::Some(_) => true,
+                Option::None => false,
+            },
+        };
+        if buffer {
+            parameters.push(AbiType::AbiPointer);
+            parameters.push(AbiType::AbiInteger(Scalar::Usize));
+            integers = integers +% 2;
+        } else {
+            match parameter.ty {
+                ParameterType::ByValue(value) => {
+                    match carrier(in library, value) {
+                        Option::Some(c) => {
+                            match c {
+                                AbiType::AbiFloat(_) => (),
+                                _ => integers = integers +% 1,
+                            }
+                            parameters.push(c);
+                        },
+                        Option::None => (),
+                    }
+                },
+                _ => {
+                    parameters.push(AbiType::AbiPointer);
+                    integers = integers +% 1;
+                },
+            }
+        }
+    }
+    AbiSignature { convention, parameters, result: carrier(in library, f.result), variadic }
+}

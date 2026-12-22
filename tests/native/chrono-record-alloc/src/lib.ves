@@ -1,0 +1,140 @@
+// A flight recorder warmed until its ring has wrapped and every snapshot slot
+// is used, then recording effects, digests, `inout` writes, obligation hops and
+// snapshots for a number of measured rounds. The caller counts the allocations
+// of a run with no measured rounds and of a run with many: the difference
+// belongs to recording.
+use @vesper/chrono-bundle::ring::{
+    FlightRecorder,
+    RecorderConfig,
+    capture_snapshot,
+    mint_obligation,
+    new_recorder,
+    record_effect,
+    record_effect_digest,
+    record_inout_write,
+    record_obligation_internal,
+};
+use @vesper/chrono::lineage::{hop_sink_move, hop_to_record, hop_unpack_discharge};
+
+const RING_BYTES: u64 = 65536;
+const MAX_RECORDS: u64 = 1024;
+const MAX_PAYLOAD: u64 = 256;
+const SNAPSHOT_SLOTS: u64 = 4;
+const IMAGE_BYTES: u64 = 512;
+const WARMUP: u64 = 2000;
+const PAYLOAD_BYTES: u64 = 200;
+const PAYLOAD_FILL: u8 = 0x5a;
+const IMAGE_FILL: u8 = 7;
+const FIBERS: u64 = 8;
+const EFFECTS: u64 = 100;
+const OP_TAGS: u64 = 7;
+const PLACES: u64 = 32;
+const DIGEST_EFFECT: u16 = 3;
+const SPAN: u32 = 2;
+const SNAPSHOT_EVERY: u64 = 64;
+// The records of one round, snapshots aside.
+const RECORDS_PER_ROUND: u64 = 6;
+const PASSED: u64 = 0;
+const REFUSED: u64 = 1;
+
+// One round at time `time`; the number of records the recorder refused.
+fn round(
+    inout recorder: FlightRecorder,
+    i: u64,
+    time: u64,
+    in payload: ChunkSeq[u8],
+    in image: ChunkSeq[u8],
+) -> u64 {
+    let fiber = i % FIBERS;
+    let outcome = payload.as_slice()[0..i % PAYLOAD_BYTES];
+    let mut refused: u64 = 0;
+    match record_effect(
+        inout recorder,
+        fiber,
+        time,
+        wrapping_u16(i % EFFECTS),
+        wrapping_u16(i % OP_TAGS),
+        in outcome,
+    ) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {
+            refused = refused +% 1;
+        }
+    }
+    match record_effect_digest(inout recorder, fiber, time, DIGEST_EFFECT, 1, in outcome) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {
+            refused = refused +% 1;
+        }
+    }
+    match record_inout_write(inout recorder, fiber, time, i % PLACES, wrapping_u32(i)) {
+        Result::Ok(_) => {}
+        Result::Err(_) => {
+            refused = refused +% 1;
+        }
+    }
+    match mint_obligation(inout recorder, fiber, time, 1, false, 0) {
+        Result::Ok(id) => {
+            let moved = hop_to_record(hop_sink_move(), id, SPAN);
+            match record_obligation_internal(inout recorder, fiber, time, moved) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {
+                    refused = refused +% 1;
+                }
+            }
+            let ended = hop_to_record(hop_unpack_discharge(), id, SPAN);
+            match record_obligation_internal(inout recorder, fiber, time, ended) {
+                Result::Ok(_) => {}
+                Result::Err(_) => {
+                    refused = refused +% 1;
+                }
+            }
+        }
+        Result::Err(_) => {
+            refused = refused +% 1;
+        }
+    }
+    if i % SNAPSHOT_EVERY == 0 {
+        match capture_snapshot(inout recorder, time, in image.as_slice()[0..i % IMAGE_BYTES]) {
+            Result::Ok(_) => {}
+            Result::Err(_) => {
+                refused = refused +% 1;
+            }
+        }
+    }
+    refused
+}
+
+fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(len, byte);
+    bytes
+}
+
+// Warms a recorder, then records `rounds` more. Zero when every record was
+// taken and the ring overwrote as many as the run recorded beyond its size.
+pub fn record_steady(rounds: u64) -> u64 {
+    let config = RecorderConfig {
+        ring_bytes: RING_BYTES,
+        max_records: MAX_RECORDS,
+        max_payload: MAX_PAYLOAD,
+        snapshot_slots: SNAPSHOT_SLOTS,
+        snapshot_image_bytes: IMAGE_BYTES,
+    };
+    let mut recorder = match new_recorder(config) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return REFUSED,
+    };
+    let payload = filled(PAYLOAD_BYTES, PAYLOAD_FILL);
+    let image = filled(IMAGE_BYTES, IMAGE_FILL);
+    let total = WARMUP +% rounds;
+    let mut refused: u64 = 0;
+    for i in 0..total {
+        refused = refused +% round(inout recorder, i, i +% 1, in payload, in image);
+    }
+    let floor = total *% RECORDS_PER_ROUND -% MAX_RECORDS;
+    if refused != 0 || recorder.evicted_records < floor {
+        return REFUSED;
+    }
+    PASSED
+}

@@ -1,0 +1,480 @@
+// Derivation inputs and their keys, and the records a store keeps for them:
+// validation, publication, lookup, corruption and repair.
+use self::support::{
+    ARTIFACT,
+    Checks,
+    ID_BYTES,
+    INTERFACE,
+    SOURCE,
+    TREE,
+    blob,
+    byte,
+    bytes_of,
+    check,
+    code,
+    copy_of,
+    corrupt_byte,
+    discard,
+    identity,
+    ok,
+    path_of,
+    push_le32,
+    push_text,
+    remove_file,
+    reply_id,
+    same,
+    scratch,
+    set_mode,
+    WRITABLE_MODE,
+};
+use @vesper-std/hash-sys::derive_key_hash;
+use @vesper/cas-store::{store_lookup_derivation, store_publish_derivation};
+use @vesper/cas-store::store::{E_CORRUPT_RECORD, E_DOMAIN_MISMATCH, E_NOT_FOUND, object_path};
+use @vesper/loom-cas-codec::DrvErr;
+use @vesper/loom-cas-codec::drv::{drv_encode_into, drv_scan};
+use @vesper/loom-cas-codec::id::{DERIVATION_CONTEXT, hex_into};
+use self::objects::{put_text, verify_all};
+
+const KEY_BYTES: u64 = 32;
+const BUILDER: Str = "vesper-codegen-clif";
+const VERSION: Str = "0.1.0";
+const SAMPLE_VERSION: Str = "0.1.0+abc";
+const TARGET: Str = "x86_64-unknown-linux-gnu";
+const OTHER_TARGET: Str = "aarch64-unknown-linux-gnu";
+const GOLDEN_KEY: Str = "3e90a8c83313fd544b0f07549bd8af11c2ec9d85f8aa26971a846dcabe11948c";
+const SCHEMA_AT: u64 = 4;
+const CUT_TAIL: u64 = 3;
+// The field `drv_scan` reports as unsorted.
+const OPTIONS_FIELD: u64 = 6;
+
+// What `drv_encode_into` and `drv_scan` refuse, as one number each.
+const ENCODED: u64 = 0;
+const BAD_MAGIC: u64 = 1;
+const UNSUPPORTED_SCHEMA: u64 = 2;
+const TRUNCATED: u64 = 3;
+const TRAILING: u64 = 4;
+const SOURCE_OUTPUT: u64 = 5;
+const INVALID_LABEL: u64 = 7;
+const NO_INPUTS: u64 = 8;
+const NOT_SORTED: u64 = 10;
+const OTHER_REFUSAL: u64 = 99;
+
+fn refusal(e: DrvErr) -> u64 {
+    match e {
+        DrvErr::DrvBadMagic => BAD_MAGIC,
+        DrvErr::UnsupportedSchema => UNSUPPORTED_SCHEMA,
+        DrvErr::DrvTruncated => TRUNCATED,
+        DrvErr::DrvTrailingBytes => TRAILING,
+        DrvErr::SourceOutputDomain => SOURCE_OUTPUT,
+        DrvErr::InvalidLabel => INVALID_LABEL,
+        DrvErr::NoInputs => NO_INPUTS,
+        DrvErr::NotSorted => NOT_SORTED,
+        _ => OTHER_REFUSAL,
+    }
+}
+
+// Derivation inputs, their strings added in encoding order: the builder, its
+// version, the target, each option's key and value, then each input's name.
+struct Spec {
+    domain: u8,
+    has_target: bool,
+    options: u64,
+    inputs: u64,
+    strs: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    ids: ChunkSeq[u8],
+}
+
+fn label(inout s: Spec, in text: Str) {
+    push_text(inout s.strs, in text);
+    s.ends.push(s.strs.len());
+}
+
+fn spec(domain: u8, in builder: Str, in version: Str, in target: Str) -> Spec {
+    let mut s = Spec {
+        domain,
+        has_target: target.len() > 0,
+        options: 0,
+        inputs: 0,
+        strs: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        ids: ChunkSeq::new[u8](),
+    };
+    label(inout s, in builder);
+    label(inout s, in version);
+    if s.has_target {
+        label(inout s, in target);
+    }
+    s
+}
+
+fn option(inout s: Spec, in key: Str, in value: Str) {
+    label(inout s, in key);
+    label(inout s, in value);
+    s.options = s.options +% 1;
+}
+
+fn input(inout s: Spec, in name: Str, in id: Slice[u8]) {
+    label(inout s, in name);
+    s.ids.extend(in id);
+    s.inputs = s.inputs +% 1;
+}
+
+struct Encoded {
+    refused: u64,
+    bytes: ChunkSeq[u8],
+}
+
+fn encode_drv(in s: Spec) -> Encoded {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut info: u64 = 0;
+    let refused: u64 = handle Fail[DrvErr] in {
+        bytes = drv_encode_into(
+            s.domain,
+            s.has_target,
+            s.options,
+            s.inputs,
+            in s.strs.as_slice(),
+            in s.ends.as_slice(),
+            in s.ids.as_slice(),
+            inout info,
+        );
+        ENCODED
+    } with {
+        return v => v,
+        raise(e, _k) => refusal(e),
+    };
+    Encoded { refused, bytes }
+}
+
+struct Scanned {
+    refused: u64,
+    info: u64,
+    words: ChunkSeq[u64],
+}
+
+fn scan(in enc: Slice[u8]) -> Scanned {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut info: u64 = 0;
+    let mut info2: u64 = 0;
+    let refused: u64 = handle Fail[DrvErr] in {
+        words = drv_scan(in enc, inout info, inout info2);
+        ENCODED
+    } with {
+        return v => v,
+        raise(e, _k) => refusal(e),
+    };
+    Scanned { refused, info, words }
+}
+
+fn key_of(in enc: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut key: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](KEY_BYTES);
+    let context = DERIVATION_CONTEXT;
+    let _ = derive_key_hash(in context.as_bytes(), in enc, KEY_BYTES, inout key);
+    key
+}
+
+fn is_hex(in bytes: Slice[u8], in expected: Str) -> bool {
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    hex_into(in bytes, inout shown);
+    same(in shown.as_slice(), in expected.as_bytes())
+}
+
+// The tree of a source `main.vsp` and an executable `run.sh`, pinned by the
+// identity checks.
+fn golden_tree_key() -> bool eff [Ffi[Blake3]] {
+    let mut tree = self::support::new_tree();
+    let main = blob(SOURCE, in "fn main() {}\n");
+    let run = blob(SOURCE, in "#!/bin/sh\n");
+    self::support::entry(inout tree, in "main.vsp", self::support::ENTRY_FILE, main, 13);
+    self::support::entry(inout tree, in "run.sh", self::support::ENTRY_EXECUTABLE, run, 10);
+    let encoded = self::support::encode(in tree);
+    let id = identity(SOURCE, TREE, in encoded.as_slice());
+    let mut s = spec(ARTIFACT, in BUILDER, in VERSION, in TARGET);
+    option(inout s, in "opt-level", in "2");
+    input(inout s, in "source", in id.as_slice());
+    let e = encode_drv(in s);
+    let key = key_of(in e.bytes.as_slice());
+    e.refused == ENCODED && is_hex(in key.as_slice(), in GOLDEN_KEY)
+}
+
+// The sample inputs with one field replaced, chosen by `change`.
+fn sample(change: u64) -> Spec eff [Ffi[Blake3]] {
+    let domain = if change == 8 { INTERFACE } else { ARTIFACT };
+    let version = if change == 6 { "0.1.1" } else { SAMPLE_VERSION };
+    let target = if change == 1 {
+        OTHER_TARGET
+    } else if change == 7 {
+        ""
+    } else {
+        TARGET
+    };
+    let mut s = spec(domain, in BUILDER, in version, in target);
+    option(inout s, in "abi", in "AbiLayoutV1");
+    if change == 3 {
+        option(inout s, in "feature.io_uring", in "on");
+    }
+    option(inout s, in "opt-level", in if change == 2 { "3" } else { "2" });
+    let iface = if change == 5 {
+        blob(ARTIFACT, in "iface")
+    } else {
+        blob(INTERFACE, in "iface")
+    };
+    input(inout s, in "interface", in iface.as_slice());
+    let body = if change == 4 {
+        "fn main() { 1 }"
+    } else {
+        "fn main() {}"
+    };
+    let source = blob(SOURCE, in body);
+    input(inout s, in "source", in source.as_slice());
+    s
+}
+
+const SAMPLE_CHANGES: u64 = 8;
+
+fn sample_key(change: u64) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let s = sample(change);
+    let e = encode_drv(in s);
+    if e.refused != ENCODED {
+        return ChunkSeq::new[u8]();
+    }
+    key_of(in e.bytes.as_slice())
+}
+
+// The encoding reads back as the fields it was built from, and each field
+// selects a key of its own.
+fn encodings(inout c: Checks) eff [Ffi[Blake3]] {
+    check(inout c, golden_tree_key(), 301);
+    let s = sample(0);
+    let e = encode_drv(in s);
+    check(inout c, e.refused == ENCODED, 302);
+    let found = scan(in e.bytes.as_slice());
+    check(inout c, found.refused == ENCODED, 303);
+    let fields = found.words.try_get(0).unwrap_or(0) == widen_u64(ARTIFACT)
+        && found.words.try_get(1).unwrap_or(0) == 1
+        && found.words.try_get(2).unwrap_or(0) == 2
+        && found.words.try_get(3).unwrap_or(0) == 2;
+    check(inout c, fields, 304);
+    let base = sample_key(0);
+    let mut distinct = base.len() == KEY_BYTES;
+    for change in 1..(SAMPLE_CHANGES +% 1) {
+        let other = sample_key(change);
+        distinct = distinct
+            && other.len() == KEY_BYTES
+            && !same(in other.as_slice(), in base.as_slice());
+    }
+    check(inout c, distinct, 305);
+}
+
+fn refused_inputs(inout c: Checks) eff [Ffi[Blake3]] {
+    let id = blob(SOURCE, in "x");
+    let mut source_out = spec(SOURCE, in BUILDER, in VERSION, in TARGET);
+    input(inout source_out, in "source", in id.as_slice());
+    let e1 = encode_drv(in source_out);
+    check(inout c, e1.refused == SOURCE_OUTPUT, 310);
+    let none = spec(ARTIFACT, in BUILDER, in VERSION, in TARGET);
+    let e2 = encode_drv(in none);
+    check(inout c, e2.refused == NO_INPUTS, 311);
+    let mut unnamed = spec(ARTIFACT, in "", in VERSION, in TARGET);
+    input(inout unnamed, in "source", in id.as_slice());
+    let e3 = encode_drv(in unnamed);
+    check(inout c, e3.refused == INVALID_LABEL, 312);
+    let mut control = spec(ARTIFACT, in BUILDER, in VERSION, in TARGET);
+    option(inout control, in "bad\nkey", in "x");
+    input(inout control, in "source", in id.as_slice());
+    let e4 = encode_drv(in control);
+    check(inout c, e4.refused == INVALID_LABEL, 313);
+}
+
+fn put_str32(inout bytes: ChunkSeq[u8], in text: Str) {
+    push_le32(inout bytes, text.len());
+    push_text(inout bytes, in text);
+}
+
+// Each set of inputs has one encoding: anything else is refused.
+fn noncanonical(inout c: Checks) eff [Ffi[Blake3]] {
+    let s = sample(0);
+    let e = encode_drv(in s);
+    let mut other_schema = copy_of(in e.bytes.as_slice());
+    let _ = other_schema.try_set(SCHEMA_AT, 2);
+    let a = scan(in other_schema.as_slice());
+    check(inout c, a.refused == UNSUPPORTED_SCHEMA && a.info == 2, 320);
+    let mut trailing = copy_of(in e.bytes.as_slice());
+    trailing.push(0);
+    let b = scan(in trailing.as_slice());
+    check(inout c, b.refused == TRAILING, 321);
+    let mut cut = copy_of(in e.bytes.as_slice());
+    cut.truncate(cut.len() -% CUT_TAIL);
+    let t = scan(in cut.as_slice());
+    check(inout c, t.refused == TRUNCATED, 322);
+    let mut unsorted = bytes_of(in "VLDI");
+    push_le32(inout unsorted, 1);
+    unsorted.push(ARTIFACT);
+    put_str32(inout unsorted, in "b");
+    put_str32(inout unsorted, in "1");
+    unsorted.push(0);
+    push_le32(inout unsorted, 2);
+    put_str32(inout unsorted, in "z");
+    put_str32(inout unsorted, in "1");
+    put_str32(inout unsorted, in "a");
+    put_str32(inout unsorted, in "1");
+    push_le32(inout unsorted, 0);
+    let u = scan(in unsorted.as_slice());
+    check(inout c, u.refused == NOT_SORTED && u.info == OPTIONS_FIELD, 323);
+}
+
+// ---------------------------------------------------------------------------
+// Records.
+
+// Which of the fixture's inputs a derivation varies.
+pub const AS_STORED: u64 = 0;
+pub const UNSTORED_INPUT: u64 = 1;
+pub const OTHER_BODY: u64 = 2;
+pub const OTHER_MACHINE: u64 = 3;
+
+// The stored inputs and outputs of the record checks.
+pub struct Fixture {
+    pub source: ChunkSeq[u8],
+    pub interface: ChunkSeq[u8],
+    pub first: ChunkSeq[u8],
+    pub second: ChunkSeq[u8],
+}
+
+pub fn fixture(in root: Slice[u8]) -> Fixture eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let source = reply_id(put_text(in root, SOURCE, in "fn f() -> i64 { 1 }"));
+    let interface = reply_id(put_text(in root, INTERFACE, in "fn f() -> i64"));
+    let first = reply_id(put_text(in root, ARTIFACT, in "object code A"));
+    let second = reply_id(put_text(in root, ARTIFACT, in "object code B"));
+    Fixture { source, interface, first, second }
+}
+
+// The fixture's derivation inputs, encoded.
+pub fn inputs(in f: Fixture, variant: u64) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let target = if variant == OTHER_MACHINE {
+        OTHER_TARGET
+    } else {
+        TARGET
+    };
+    let mut s = spec(ARTIFACT, in BUILDER, in VERSION, in target);
+    option(inout s, in "abi", in "AbiLayoutV1");
+    if variant == UNSTORED_INPUT {
+        let never = blob(ARTIFACT, in "never stored");
+        input(inout s, in "extra", in never.as_slice());
+    }
+    input(inout s, in "interface", in f.interface.as_slice());
+    if variant == OTHER_BODY {
+        let fixed = blob(SOURCE, in "fn f() -> i64 { 2 }");
+        input(inout s, in "source", in fixed.as_slice());
+    } else {
+        input(inout s, in "source", in f.source.as_slice());
+    }
+    let e = encode_drv(in s);
+    copy_of(in e.bytes.as_slice())
+}
+
+pub fn publish(in root: Slice[u8], in enc: ChunkSeq[u8], in output: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    store_publish_derivation(in root, true, in enc.as_slice(), in output.as_slice())
+}
+
+// The publication's key and whether it recorded anything.
+pub fn recorded(in reply: ChunkSeq[u8]) -> bool {
+    ok(in reply) && byte(in reply.as_slice(), KEY_BYTES) == 1
+}
+
+pub fn unrecorded(in reply: ChunkSeq[u8]) -> bool {
+    ok(in reply) && byte(in reply.as_slice(), KEY_BYTES) == 0
+}
+
+pub fn lookup(in root: Slice[u8], in enc: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    store_lookup_derivation(in root, in enc.as_slice())
+}
+
+pub fn misses(in reply: ChunkSeq[u8]) -> bool {
+    ok(in reply) && reply.len() == 2 && byte(in reply.as_slice(), 0) == 0
+}
+
+pub fn finds(in reply: ChunkSeq[u8], in output: ChunkSeq[u8]) -> bool {
+    ok(in reply)
+        && reply.len() == (ID_BYTES +% 2)
+        && byte(in reply.as_slice(), 0) == 1
+        && same(in reply[1..(ID_BYTES +% 1)], in output.as_slice())
+}
+
+fn record_file(in root: Slice[u8], in enc: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let key = key_of(in enc.as_slice());
+    let mut hex: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    hex_into(in key.as_slice(), inout hex);
+    let mut path = path_of(in root, in "derivations/v1/");
+    path.extend(in hex[0..2]);
+    path.push(47);
+    path.extend(in hex.as_slice());
+    path
+}
+
+fn validation(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let f = fixture(in root);
+    let enc = inputs(in f, AS_STORED);
+    check(inout c, misses(lookup(in root, enc)), 330);
+    check(
+        inout c,
+        code(publish(in root, enc, copy_of(in f.interface.as_slice()))) == E_DOMAIN_MISMATCH,
+        331,
+    );
+    let missing = inputs(in f, UNSTORED_INPUT);
+    check(
+        inout c,
+        code(publish(in root, missing, copy_of(in f.first.as_slice()))) == E_NOT_FOUND,
+        332,
+    );
+    check(inout c, code(publish(in root, enc, blob(ARTIFACT, in "ghost"))) == E_NOT_FOUND, 333);
+    let done = publish(in root, enc, copy_of(in f.first.as_slice()));
+    let key = key_of(in enc.as_slice());
+    check(inout c, recorded(done) && same(in done[0..KEY_BYTES], in key.as_slice()), 334);
+    check(inout c, unrecorded(publish(in root, enc, copy_of(in f.first.as_slice()))), 335);
+    check(inout c, finds(lookup(in root, enc), copy_of(in f.first.as_slice())), 336);
+    // A changed body or target never matches, whatever the interface says.
+    check(inout c, misses(lookup(in root, inputs(in f, OTHER_BODY))), 337);
+    check(inout c, misses(lookup(in root, inputs(in f, OTHER_MACHINE))), 338);
+    discard(in s);
+}
+
+fn damaged_records(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let root = s.root.as_slice();
+    let f = fixture(in root);
+    let enc = inputs(in f, AS_STORED);
+    check(inout c, recorded(publish(in root, enc, copy_of(in f.first.as_slice()))), 340);
+    let record = record_file(in root, enc);
+    let size = self::support::file_size(in record.as_slice());
+    check(inout c, size > 0 && corrupt_byte(in record.as_slice(), size -% 1), 341);
+    check(inout c, code(lookup(in root, enc)) == E_CORRUPT_RECORD, 342);
+    let report = verify_all(in root);
+    check(inout c, report.bad_records == 1, 343);
+    // A corrupt record is quarantined on republication, never a conflict.
+    check(inout c, recorded(publish(in root, enc, copy_of(in f.second.as_slice()))), 344);
+    check(inout c, finds(lookup(in root, enc), copy_of(in f.second.as_slice())), 345);
+    // A record whose output is gone is reported, not missed.
+    let out_path = object_path(in root, in f.second.as_slice());
+    let gone = set_mode(in out_path.as_slice(), WRITABLE_MODE)
+        && remove_file(in out_path.as_slice());
+    check(inout c, gone, 346);
+    let found = lookup(in root, enc);
+    let names_output = code(found) == E_NOT_FOUND
+        && found.len() > ID_BYTES
+        && same(in found[0..ID_BYTES], in f.second.as_slice());
+    check(inout c, names_output, 347);
+    discard(in s);
+}
+
+pub fn derivation_checks(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    encodings(inout c);
+    refused_inputs(inout c);
+    noncanonical(inout c);
+    validation(inout c);
+    damaged_records(inout c);
+}

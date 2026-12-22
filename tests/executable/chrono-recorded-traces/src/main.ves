@@ -1,0 +1,757 @@
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stderr};
+use @vesper-std/hash::blake3::{Blake3, Digest, blake3, blake3_new, digest_byte};
+use @vesper/chrono::ete::{
+    EteContext,
+    EteElement,
+    EteElementAt,
+    InstructionSet,
+    VmidWidth,
+    decode_configured,
+    ete_decoder_from_sync,
+    next_elements,
+};
+use @vesper/chrono::ete_flow::{
+    Branch,
+    BranchKind,
+    default_flow_limits,
+    reconstruct,
+    single_code_image,
+};
+use @vesper/chrono::formatter::{Deformatted, deformat, stream_for};
+use @vesper/chrono::ipt::{PtPacketAt, decode_packets_from_psb, next_packet, pt_decoder_from_psb};
+use @vesper/chrono::ipt_flow::reconstruct_pt;
+use @vesper/chrono::x86::{decode_insn, max_insn_len};
+
+// The variables that name each set.
+const LLDB_DIR: Str = "VESPER_LLDB_INTELPT";
+const OPENCSD_DIR: Str = "VESPER_OPENCSD_SNAPSHOTS";
+const LIBC_FILE: Str = "VESPER_CHRONO_LIBC";
+const ELF_DIR: Str = "VESPER_CHRONO_ELF_DIR";
+
+const PASSED: u64 = 0;
+const PT_FAILED: u64 = 1;
+const CORESIGHT_FAILED: u64 = 2;
+const LIBC_FAILED: u64 = 3;
+const LIBRARIES_FAILED: u64 = 4;
+
+const DIGEST_HEX: u64 = 64;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u64 = 4;
+const NIBBLE: u64 = 0xF;
+const BYTE_BITS: u64 = 8;
+
+fn note(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return v => v,
+        raise(e, k) => ()
+    }
+}
+
+// The bytes of a file; empty when it cannot be read.
+fn load(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return found => found,
+        raise(e, k) => ChunkSeq::new[u8]()
+    }
+}
+
+fn load_in(in dir: Slice[u8], name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.extend(in "/".as_bytes());
+    path.extend(in name.as_bytes());
+    load(in path.as_slice())
+}
+
+fn matches_hex(got: Digest, want: Str) -> bool {
+    let text = want.as_bytes();
+    let hex = HEX_DIGITS.as_bytes();
+    if text.len() != DIGEST_HEX {
+        return false;
+    }
+    for i in 0..DIGEST_HEX {
+        let byte = widen_u64(digest_byte(got, i >> 1).unwrap_or(0));
+        let nibble = if i & 1 == 0 {
+            byte >> NIBBLE_BITS
+        } else {
+            byte & NIBBLE
+        };
+        if text.try_get(i).unwrap_or(0) != hex.try_get(nibble).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is(value: Option[u64], want: u64) -> bool {
+    match value {
+        Option::Some(v) => v == want,
+        Option::None => false,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Intel PT: LLDB test/API/commands/trace/intelpt-trace at llvmorg-20.1.8. The
+// executable is read as a mapped code image and never launched.
+
+const PT_TRACE: Str = "3842849.trace";
+const PT_IMAGE: Str = "a.out";
+const PT_TRACE_DIGEST: Str = "50b2f29f5dd6c4c1c58a2a33e0961301655a30509b22337a42f4cc8e31deab50";
+const PT_IMAGE_DIGEST: Str = "3086e55ff97b91c8f4ae5dbabe57dda401f8f6640572a2a41d1d91752b8804f0";
+const PT_LOAD_ADDRESS: u64 = 0x400000;
+const PT_BRANCHES: u64 = 10;
+const PT_INSTRUCTIONS: u64 = 21;
+
+// The branches LLDB's TestTraceDumpInstructions.py lists: the initial
+// instruction, the resumed setup, four iterations and the final fallthrough.
+const CONDITIONAL_TAKEN: u64 = 1;
+const CONDITIONAL_NOT_TAKEN: u64 = 2;
+const DIRECT_JUMP: u64 = 3;
+const ENABLE: u64 = 4;
+const DISABLE: u64 = 5;
+const OTHER_KIND: u64 = 6;
+const NO_TARGET: u64 = 0;
+const LOOP_FIRST: u64 = 4;
+const LOOP_END: u64 = 8;
+
+fn kind_code(kind: BranchKind) -> u64 {
+    match kind {
+        BranchKind::Conditional { taken } => if taken {
+            CONDITIONAL_TAKEN
+        } else {
+            CONDITIONAL_NOT_TAKEN
+        },
+        BranchKind::DirectJump => DIRECT_JUMP,
+        BranchKind::Enable => ENABLE,
+        BranchKind::Disable => DISABLE,
+        _ => OTHER_KIND,
+    }
+}
+
+fn expected_branch(i: u64) -> (u64, u64, u64) {
+    if i == 0 {
+        (0x400511, 0x400511, ENABLE)
+    } else if i == 1 {
+        (0x400518, NO_TARGET, DISABLE)
+    } else if i == 2 {
+        (0x400518, 0x400518, ENABLE)
+    } else if i == 3 {
+        (0x40051f, 0x400529, DIRECT_JUMP)
+    } else if i >= LOOP_FIRST && i < LOOP_END {
+        (0x40052d, 0x400521, CONDITIONAL_TAKEN)
+    } else if i == LOOP_END {
+        (0x40052d, 0x40052f, CONDITIONAL_NOT_TAKEN)
+    } else {
+        (0x40052f, NO_TARGET, DISABLE)
+    }
+}
+
+// Packet by packet, a decode yields the packets of the whole-buffer one.
+fn pt_stepwise_agrees(in trace: Slice[u8], in packets: Slice[PtPacketAt]) -> bool {
+    let mut d = match pt_decoder_from_psb(in trace) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let mut count: u64 = 0;
+    loop {
+        match next_packet(inout d, in trace) {
+            Result::Ok(found) => {
+                match found {
+                    Option::Some(packet) => {
+                        match packets.try_get(count) {
+                            Option::Some(whole) => {
+                                if whole.offset != packet.offset || whole.len != packet.len {
+                                    return false;
+                                }
+                            }
+                            Option::None => {
+                                return false;
+                            }
+                        }
+                        count = count +% 1;
+                    }
+                    Option::None => {
+                        break;
+                    }
+                }
+            }
+            Result::Err(_) => {
+                return false;
+            }
+        }
+    }
+    count == packets.len()
+}
+
+fn pt_check(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let trace = load_in(in dir, PT_TRACE);
+    let mut code = load_in(in dir, PT_IMAGE);
+    if !matches_hex(blake3(in trace.as_slice()), PT_TRACE_DIGEST)
+        || !matches_hex(blake3(in code.as_slice()), PT_IMAGE_DIGEST)
+    {
+        note("the LLDB recording is missing or differs");
+        return false;
+    }
+    let packets = match decode_packets_from_psb(in trace.as_slice()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !pt_stepwise_agrees(in trace.as_slice(), in packets.as_slice()) {
+        return false;
+    }
+    let image = single_code_image(PT_LOAD_ADDRESS, inout code);
+    let limits = default_flow_limits();
+    let flow = match reconstruct_pt(in packets.as_slice(), in image, in limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if flow.branches.len() != PT_BRANCHES
+        || flow.instructions != PT_INSTRUCTIONS
+        || flow.overflows != 0
+        || flow.stopped_at != Option::None
+    {
+        return false;
+    }
+    for i in 0..PT_BRANCHES {
+        let (from, to, kind) = expected_branch(i);
+        match flow.branches.try_get(i) {
+            Option::Some(b) => {
+                let target_agrees = if to == NO_TARGET {
+                    b.to == Option::None
+                } else {
+                    is(b.to, to)
+                };
+                if b.from != from || kind_code(b.kind) != kind || !target_agrees {
+                    return false;
+                }
+            }
+            Option::None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// --------------------------------------------------------------------------
+// CoreSight: OpenCSD decoder/tests/snapshots at
+// 212cb7a24992c09c591425bfb78fb09de628ede4.
+
+const SNAPSHOTS: u64 = 3;
+const A57: u64 = 2;
+const SNOWBALL_DIGEST: Str = "329daf604063c5063d40679bea124d4c9df0a8ba9fc8002d4ea2054b99896fdf";
+const TC2_DIGEST: Str = "1746d07363e5df30c6671fbb7bb52406e060f77cdd60e77fdfbc3ecbb0353ac6";
+const A57_DIGEST: Str = "b1a9d22c6e8b05add149476864bf7ebf8fb1f2ae660d8c04c0d0bc27809be06f";
+const FRAMES_MODE: u32 = 0;
+const FRAME_BYTES: u64 = 16;
+const MAX_OUTPUT: u64 = 67108864;
+const SOURCE_IDS: u64 = 128;
+const PARTIAL_FRAME: u32 = 1;
+const OUTPUT_BUDGET: u32 = 5;
+// OpenCSD a57_single_step/device2.ini records ETM4.1 with a 32-bit VMID on
+// trace source 0x10.
+const A57_SOURCE: u64 = 0x10;
+const A57_ELEMENTS: u64 = 8;
+const A57_EXCEPTION_LEVEL: u8 = 2;
+// The one executed instruction, the first word of
+// a57_single_step/mem_Cortex-A57_0.bin at the base device1.ini gives.
+const A57_START: u64 = 0xfffeb448;
+const A57_WORD: u64 = 0xf94007e0;
+const A57_WORD_BYTES: u64 = 4;
+const A57_RETURN: u64 = 0xfffeb44c;
+const A57_TIMESTAMP: u64 = 49369280;
+const EXCEPTION_TYPE: u16 = 1;
+
+fn snapshot_name(i: u64) -> Str {
+    if i == 0 {
+        "Snowball/cstrace.bin"
+    } else if i == 1 {
+        "TC2/cstrace.bin"
+    } else {
+        "a57_single_step/CSTMC_TRACE_FIFO.bin"
+    }
+}
+
+fn snapshot_digest(i: u64) -> Str {
+    if i == 0 {
+        SNOWBALL_DIGEST
+    } else if i == 1 {
+        TC2_DIGEST
+    } else {
+        A57_DIGEST
+    }
+}
+
+fn snapshot_sources(i: u64) -> u64 {
+    if i == 0 {
+        2
+    } else if i == 1 {
+        4
+    } else {
+        1
+    }
+}
+
+fn a57_context_agrees(c: EteContext) -> bool {
+    c.el == A57_EXCEPTION_LEVEL && c.sixty_four && c.non_secure && match c.vmid {
+        Option::Some(v) => v == 0,
+        Option::None => false,
+    }
+    && match c.context_id {
+        Option::Some(v) => v == 0,
+        Option::None => false,
+    }
+}
+
+fn a57_offset(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        12
+    } else if i == 2 {
+        14
+    } else if i == 3 {
+        15
+    } else if i == 4 {
+        25
+    } else if i == 5 {
+        34
+    } else if i == 6 {
+        45
+    } else {
+        55
+    }
+}
+
+fn a57_element_agrees(i: u64, at: EteElementAt) -> bool {
+    if at.offset != a57_offset(i) {
+        return false;
+    }
+    match at.element {
+        EteElement::Sync => i == 0,
+        EteElement::TraceInfo { info, key, spec, cyct } =>
+            i == 1 && info == 0 && key == 0 && spec == 0 && cyct == 0,
+        EteElement::TraceOn => i == 2,
+        EteElement::Context(c) => (i == 3 || i == 6) && a57_context_agrees(c),
+        EteElement::Address { address, isa } =>
+            i == 4 && address == A57_START && isa == InstructionSet::Is0,
+        EteElement::Exception { exception_type, preferred_return, isa } =>
+            i == 5
+                && exception_type == EXCEPTION_TYPE
+                && preferred_return == A57_RETURN
+                && isa == InstructionSet::Is0,
+        EteElement::Timestamp { timestamp, cycle_count } =>
+            i == 7 && timestamp == A57_TIMESTAMP && cycle_count == Option::None,
+        _ => false,
+    }
+}
+
+fn a57_check(in stream: Slice[u8]) -> bool {
+    let elements = match decode_configured(in stream, true, VmidWidth::Bits32) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if elements.len() != A57_ELEMENTS {
+        return false;
+    }
+    for i in 0..A57_ELEMENTS {
+        match elements.try_get(i) {
+            Option::Some(at) => {
+                if !a57_element_agrees(i, at) {
+                    return false;
+                }
+            }
+            Option::None => {
+                return false;
+            }
+        }
+    }
+    let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut word = A57_WORD;
+    for _ in 0..A57_WORD_BYTES {
+        code.push(wrapping_u8(word));
+        word = word >> BYTE_BITS;
+    }
+    let image = single_code_image(A57_START, inout code);
+    let limits = default_flow_limits();
+    match reconstruct(in elements.as_slice(), in image, in limits) {
+        Result::Ok(flow) => flow.instructions == 1 && is(flow.stopped_at, A57_RETURN),
+        Result::Err(_) => false,
+    }
+}
+
+// Packet by packet, a stream yields as many elements as whole, and fails where
+// the whole decode fails.
+fn ete_stepwise_agrees(in stream: Slice[u8]) -> bool {
+    let whole = decode_configured(in stream, true, VmidWidth::Bits8);
+    let mut d = match ete_decoder_from_sync(in stream, VmidWidth::Bits8) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            return match whole {
+                Result::Ok(_) => false,
+                Result::Err(_) => true,
+            };
+        }
+    };
+    let mut elements: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    let mut failed = false;
+    loop {
+        match next_elements(inout d, in stream, inout elements) {
+            Result::Ok(more) => {
+                if !more {
+                    break;
+                }
+            }
+            Result::Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    match whole {
+        Result::Ok(all) => !failed && all.len() == elements.len(),
+        Result::Err(_) => failed,
+    }
+}
+
+fn streams_agree(snapshot: u64, in frames: Deformatted) -> bool {
+    let mut sources: u64 = 0;
+    for id in 0..SOURCE_IDS {
+        let stream = stream_for(in frames, wrapping_u8(id));
+        if stream.len() == 0 {
+            continue;
+        }
+        sources = sources +% 1;
+        if !ete_stepwise_agrees(in stream.as_slice()) {
+            return false;
+        }
+        if snapshot == A57 && (id != A57_SOURCE || !a57_check(in stream.as_slice())) {
+            return false;
+        }
+    }
+    sources == snapshot_sources(snapshot)
+}
+
+// A cut capture is a partial frame, and a budget one byte short is exceeded.
+fn errors_agree(in input: Slice[u8], emitted: u64) -> bool {
+    let short = deformat(in input, FRAMES_MODE, emitted -% 1);
+    if short.err_code != OUTPUT_BUDGET || short.err_val != emitted -% 1 {
+        return false;
+    }
+    for trim in 1..FRAME_BYTES {
+        let end = input.len() -% trim;
+        let cut = deformat(in input[0..end], FRAMES_MODE, MAX_OUTPUT);
+        if cut.err_code != PARTIAL_FRAME
+            || cut.err_offset != input.len() -% FRAME_BYTES
+            || cut.err_val != FRAME_BYTES -% trim
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn coresight_check(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    for i in 0..SNAPSHOTS {
+        let input = load_in(in dir, snapshot_name(i));
+        if !matches_hex(blake3(in input.as_slice()), snapshot_digest(i)) {
+            note("an OpenCSD snapshot is missing or differs");
+            return false;
+        }
+        let result = deformat(in input.as_slice(), FRAMES_MODE, MAX_OUTPUT);
+        if result.err_code != 0 || result.r#out.frames *% FRAME_BYTES != input.len() {
+            return false;
+        }
+        if !streams_agree(i, in result.r#out) {
+            return false;
+        }
+        let mut emitted: u64 = 0;
+        for id in 0..SOURCE_IDS {
+            let stream = stream_for(in result.r#out, wrapping_u8(id));
+            emitted = emitted +% stream.len();
+        }
+        if !errors_agree(in input.as_slice(), emitted) {
+            return false;
+        }
+    }
+    true
+}
+
+// --------------------------------------------------------------------------
+// The x86 decoder against iced-x86 1.21.0 (no options) on pinned libraries.
+// The digests are of iced-x86's answers, in the record format of
+// tests/executable/chrono-x86-iced.
+
+const ELF_BITNESS: u64 = 64;
+const ELF_MAGIC: u64 = 0x464c457f;
+const ELF_SHOFF: u64 = 0x28;
+const ELF_SHENTSIZE: u64 = 0x3A;
+const ELF_SHNUM: u64 = 0x3C;
+const ELF_SHSTRNDX: u64 = 0x3E;
+const SH_ADDR: u64 = 0x10;
+const SH_OFFSET: u64 = 0x18;
+const SH_SIZE: u64 = 0x20;
+const HALF_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const DOUBLE_BYTES: u64 = 8;
+const TARGET_BYTES: u64 = 8;
+// The name of the code section, with its terminator.
+const TEXT_NAME: Str = ".text";
+const LIBRARIES: u64 = 6;
+
+copy struct Library {
+    name: Str,
+    base: u64,
+    instructions: u64,
+    text_digest: Str,
+    iced_digest: Str,
+}
+
+fn libc_library() -> Library {
+    Library {
+        name: "libc.so.6",
+        base: 0x287c0,
+        instructions: 392444,
+        text_digest: "587ac2922b5f3cd54eb773d443e3c2b76e7bc752aef9f695d038f76be22ad714",
+        iced_digest: "59455547e0e8eb238b3972fefdf8917200eecce37a975695103b20a32825e506",
+    }
+}
+
+// iced-x86's answers for the glibc code at every byte offset and every
+// available prefix length in ascending order, empty inputs and starts inside
+// instructions included.
+const LIBC_WINDOW_DIGEST: Str = "cafa20d8b60063549fe57a2c0b76d8dc49ec5fe59aef318078db54c6fef6f9d3";
+
+fn library(i: u64) -> Library {
+    if i == 0 {
+        Library {
+            name: "libm.so.6",
+            base: 0x12600,
+            instructions: 144129,
+            text_digest: "6a8ca9846f9c5f08b95a1fff2a380140a8f51ae62b84c038e91c68b28930a7ad",
+            iced_digest: "62b04ecfc102896c98e20f3fd5dfcb9917a7bed673b35676aab134e1b1f15431",
+        }
+    } else if i == 1 {
+        Library {
+            name: "libsqlite3.so.0",
+            base: 0x206c0,
+            instructions: 281493,
+            text_digest: "ef61631afb495146e0288ac52e2a805569280e2897a5de39b99ff93536c4d2a9",
+            iced_digest: "6b6ecc3d1b8113e817ea2d6b7825a8cd4e6520d40ec0e9d6cb42fc8baa3c496a",
+        }
+    } else if i == 2 {
+        Library {
+            name: "libzstd.so.1",
+            base: 0x4400,
+            instructions: 169322,
+            text_digest: "0aa2302abdf8544e10297feb4d8c363bccebf7ed963b1de768bd867991f8eb03",
+            iced_digest: "df852a9ad802179beae9234eb1e80138ff2de0d52ae4d06a882eb79c9c47eee4",
+        }
+    } else if i == 3 {
+        Library {
+            name: "libstdc++.so.6",
+            base: 0xab7c0,
+            instructions: 331036,
+            text_digest: "292392fb6df68c45b4fc4002f522db57e49f7ab8076a44a69ad4a72d9865f640",
+            iced_digest: "bbafae81df7c0a881d3038c0b9868c472c3c4ac5cface39643f3bf7d93acb687",
+        }
+    } else if i == 4 {
+        Library {
+            name: "libvulkan_lvp.so",
+            base: 0x51380,
+            instructions: 1201287,
+            text_digest: "86376d749abdac5d673f6417976b9d17885a8b525eb48928b39dcad980136784",
+            iced_digest: "358b642361ccd7a0f9e4fa3f93a6dac3e9ec7821c651c51990df9fd5b7be7c2b",
+        }
+    } else {
+        Library {
+            name: "libLLVM.so.22.1",
+            base: 0x4c12100,
+            instructions: 17320409,
+            text_digest: "67db840867df6f0cfee3fff712ae584b48694eaa368c2115eb34e07f726e3b52",
+            iced_digest: "40a0f74b98cbcbf60e3afca0393ca4c9caff378c16609534ca7b18b53e27587e",
+        }
+    }
+}
+
+// The little-endian value of `bytes` bytes at `at`; a read past the end gives
+// zeros.
+fn le(in image: Slice[u8], at: u64, bytes: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut i = bytes;
+    while i > 0 {
+        i = i -% 1;
+        value = (value << BYTE_BITS) | widen_u64(image.try_get(at +% i).unwrap_or(0));
+    }
+    value
+}
+
+fn name_is_text(in image: Slice[u8], at: u64) -> bool {
+    let want = TEXT_NAME.as_bytes();
+    for i in 0..want.len() {
+        if image.try_get(at +% i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    image.try_get(at +% want.len()).unwrap_or(1) == 0
+}
+
+// The address, file offset and size of the `.text` section of an ELF64 image;
+// a zero size when there is none.
+fn elf_text(in image: Slice[u8]) -> (u64, u64, u64) {
+    if le(in image, 0, WORD_BYTES) != ELF_MAGIC {
+        return (0, 0, 0);
+    }
+    let sections = le(in image, ELF_SHOFF, DOUBLE_BYTES);
+    let entry = le(in image, ELF_SHENTSIZE, HALF_BYTES);
+    let strings = sections +% le(in image, ELF_SHSTRNDX, HALF_BYTES) *% entry;
+    let names = le(in image, strings +% SH_OFFSET, DOUBLE_BYTES);
+    for i in 0..le(in image, ELF_SHNUM, HALF_BYTES) {
+        let header = sections +% i *% entry;
+        if name_is_text(in image, names +% le(in image, header, WORD_BYTES)) {
+            let offset = le(in image, header +% SH_OFFSET, DOUBLE_BYTES);
+            let size = le(in image, header +% SH_SIZE, DOUBLE_BYTES);
+            if offset +% size > image.len() {
+                return (0, 0, 0);
+            }
+            return (le(in image, header +% SH_ADDR, DOUBLE_BYTES), offset, size);
+        }
+    }
+    (0, 0, 0)
+}
+
+// Adds one decoded answer to `digest` and returns the instruction's length.
+fn hash_answer(
+    inout digest: Blake3,
+    inout record: ChunkSeq[u8],
+    in code: Slice[u8],
+    ip: u64,
+) -> u64 {
+    let d = decode_insn(in code, ELF_BITNESS, ip);
+    record.clear();
+    record.push(wrapping_u8(d.len));
+    if d.len != 0 {
+        record.push(wrapping_u8(d.flow));
+        record.push(wrapping_u8(d.far));
+        let mut target = d.target;
+        for _ in 0..TARGET_BYTES {
+            record.push(wrapping_u8(target));
+            target = target >> BYTE_BITS;
+        }
+    }
+    digest.update(in record.as_slice());
+    d.len
+}
+
+fn window_end(at: u64, end: u64) -> u64 {
+    if end -% at < max_insn_len() {
+        end
+    } else {
+        at +% max_insn_len()
+    }
+}
+
+// A front-to-back sweep of the library's code, as a disassembler walks it.
+fn sweep_agrees(in code: Slice[u8], in want: Library) -> bool {
+    let mut digest = blake3_new();
+    let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    for _ in 0..want.instructions {
+        let end = window_end(at, code.len());
+        let len = hash_answer(inout digest, inout record, in code[at..end], want.base +% at);
+        if len == 0 {
+            return false;
+        }
+        at = at +% len;
+    }
+    at == code.len() && matches_hex(digest.finalize(), want.iced_digest)
+}
+
+fn windows_agree(in code: Slice[u8], base: u64) -> bool {
+    let mut digest = blake3_new();
+    let mut record: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for at in 0..code.len() {
+        let end = window_end(at, code.len());
+        for len in 0..(end -% at) +% 1 {
+            let _ = hash_answer(inout digest, inout record, in code[at..at +% len], base +% at);
+        }
+    }
+    matches_hex(digest.finalize(), LIBC_WINDOW_DIGEST)
+}
+
+fn library_agrees(in image: Slice[u8], in want: Library, windows: bool) -> bool eff [Ffi[StdFs]] {
+    let (base, offset, size) = elf_text(in image);
+    let end = offset +% size;
+    if size == 0
+        || base != want.base
+        || !matches_hex(blake3(in image[offset..end]), want.text_digest)
+    {
+        note("a pinned library is missing or differs");
+        return false;
+    }
+    sweep_agrees(in image[offset..end], in want)
+        && (!windows || windows_agree(in image[offset..end], base))
+}
+
+fn libc_check(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let image = load(in path);
+    let want = libc_library();
+    library_agrees(in image.as_slice(), in want, true)
+}
+
+fn libraries_check(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    for i in 0..LIBRARIES {
+        let want = library(i);
+        let image = load_in(in dir, want.name);
+        if !library_agrees(in image.as_slice(), in want, false) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var_bytes(LLDB_DIR) {
+        Option::Some(dir) => {
+            if !pt_check(in dir.as_slice()) {
+                return PT_FAILED;
+            }
+            note("the Intel PT recording agrees");
+        }
+        Option::None => note("Intel PT recording skipped"),
+    }
+    match var_bytes(OPENCSD_DIR) {
+        Option::Some(dir) => {
+            if !coresight_check(in dir.as_slice()) {
+                return CORESIGHT_FAILED;
+            }
+            note("the CoreSight recordings agree");
+        }
+        Option::None => note("CoreSight recordings skipped"),
+    }
+    match var_bytes(LIBC_FILE) {
+        Option::Some(path) => {
+            if !libc_check(in path.as_slice()) {
+                return LIBC_FAILED;
+            }
+            note("the glibc sweep agrees");
+        }
+        Option::None => note("glibc sweep skipped"),
+    }
+    match var_bytes(ELF_DIR) {
+        Option::Some(dir) => {
+            if !libraries_check(in dir.as_slice()) {
+                return LIBRARIES_FAILED;
+            }
+            note("the library sweeps agree");
+        }
+        Option::None => note("library sweeps skipped"),
+    }
+    PASSED
+}

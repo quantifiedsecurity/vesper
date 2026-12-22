@@ -1,8 +1,9 @@
-//! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates
+//! Link the Vesper port in packages/vesper-simpulse and set cfg(vesper_port); see "Crates
 //! the compiler links" in docs/maintenance/porting-a-crate.md.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let port = vesper_port_harness::Port::new("simpulse", "vesper").binding("port/binding.rs");
+    let port = vesper_port_harness::Port::new("simpulse", "../../packages/vesper-simpulse")
+        .binding("port/binding.rs");
     #[cfg(feature = "vesper-port-divergent")]
     let port = EDITS
         .iter()

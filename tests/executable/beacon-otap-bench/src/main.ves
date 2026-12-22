@@ -1,0 +1,136 @@
+// Times OTAP encoding of one batch of log records:
+// `beacon-otap-bench <iterations>`. The batch is built once and encoded by one
+// encoder, as a producer's stream does. The exit status is 0, or
+// `WRONG_RESULT`, or `USAGE` for a bad command line.
+use @vesper-std/env::arg;
+use @vesper/beacon-arrow-export::otap::{Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-otap::model::{
+    Attribute,
+    BatchArrowRecords,
+    Decoded,
+    Group,
+    Log,
+    Node,
+    Resource,
+    Scope,
+    Text,
+    VALUE_INT,
+    VALUE_STR,
+    empty_decoded,
+    no_group,
+    no_text,
+};
+
+const OK: i32 = 0;
+const WRONG_RESULT: i32 = 1;
+const USAGE: i32 = 2;
+const DECIMAL: u64 = 10;
+const ZERO_DIGIT: u8 = 48;
+const LOG_ROWS: u64 = 4096;
+const FIRST_TIME: u64 = 1700000000000000000;
+
+fn text_of(inout d: Decoded, in bytes: Slice[u8]) -> Text {
+    let start = d.text.len();
+    d.text.extend(in bytes);
+    Text { start, len: bytes.len() }
+}
+
+// `LOG_ROWS` log records of one resource and scope, each with a string body and
+// two attributes.
+fn log_batch() -> Decoded {
+    let mut d = empty_decoded(0);
+    let service = text_of(inout d, in "service.name".as_bytes());
+    let route = text_of(inout d, in "http.route".as_bytes());
+    let status = text_of(inout d, in "http.status_code".as_bytes());
+    let api = text_of(inout d, in "api".as_bytes());
+    let path = text_of(inout d, in "/api/v1/users".as_bytes());
+    let info = text_of(inout d, in "INFO".as_bytes());
+    let body = text_of(inout d, in "request completed successfully".as_bytes());
+    let trace = text_of(inout d, in "0123456789abcdef".as_bytes());
+    let span = text_of(inout d, in "01234567".as_bytes());
+    d.nodes.push(string_node(api));
+    d.nodes.push(string_node(path));
+    d.nodes.push(
+        Node { kind: VALUE_INT, bits: 200, text: no_text(), count: 0, end: 3, key: no_text() },
+    );
+    d.nodes.push(string_node(body));
+    d.attributes.push(Attribute { key: service, value: 0 });
+    d.resources.push(
+        Resource {
+            schema_url: no_text(),
+            dropped_attributes: 0,
+            attributes: Group { first: 0, count: 1 },
+        },
+    );
+    d.scopes.push(
+        Scope {
+            name: api,
+            version: no_text(),
+            schema_url: no_text(),
+            dropped_attributes: 0,
+            attributes: no_group(),
+        },
+    );
+    for i in 0..LOG_ROWS {
+        let first = d.attributes.len();
+        d.attributes.push(Attribute { key: route, value: 1 });
+        d.attributes.push(Attribute { key: status, value: 2 });
+        d.logs.push(
+            Log {
+                resource: 0,
+                scope: 0,
+                time_unix_ns: Option::Some(FIRST_TIME +% i),
+                observed_time_unix_ns: Option::Some(FIRST_TIME +% i +% 1),
+                trace_id: trace,
+                span_id: span,
+                severity_number: Option::Some(9),
+                severity_text: info,
+                body: Option::Some(3),
+                attributes: Group { first, count: 2 },
+                dropped_attributes: 0,
+                flags: Option::Some(1),
+                event_name: no_text(),
+            },
+        );
+    }
+    d
+}
+
+fn string_node(text: Text) -> Node {
+    Node { kind: VALUE_STR, bits: 0, text, count: 0, end: 0, key: no_text() }
+}
+
+fn run(iterations: u64) -> i32 {
+    let d = log_batch();
+    let mut e = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let mut total: u64 = 0;
+    for _i in 0..iterations {
+        made.clear();
+        let error = encode(inout e, Signal::Logs, in d, inout made);
+        if let Reason::Encoded = error.reason {
+            total = total +% made.len();
+        }
+    }
+    if total == iterations {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+fn count_of(in text: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..text.len() {
+        total = total *% DECIMAL +% widen_u64(text.try_get(i).unwrap_or(ZERO_DIGIT) -% ZERO_DIGIT);
+    }
+    total
+}
+
+fn main() -> i32 eff [Ffi[StdEnv]] {
+    match arg(1) {
+        Option::Some(s) => run(count_of(in s.as_bytes())),
+        Option::None => USAGE,
+    }
+}

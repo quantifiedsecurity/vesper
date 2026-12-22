@@ -1,0 +1,65 @@
+// `probe_write_tracking` exercises each kernel write-tracking mechanism of this
+// host with a real store and reports what it did.
+use @vesper/chrono-region::{
+    region_arm,
+    region_free,
+    region_mechanism,
+    region_new,
+    region_page_size,
+    region_take_dirty,
+    region_write,
+};
+pub use @vesper/chrono-probe-os::{
+    TRACKING_MACH_VM_COPY,
+    TRACKING_MPROTECT,
+    TRACKING_SOFT_DIRTY,
+    TRACKING_USERFAULTFD,
+    TRACKING_WINDOWS_WRITE_WATCH,
+    TrackingProbe,
+};
+use @vesper/chrono-probe-os::optional_probes;
+
+// What `region_mechanism` reports for write watches.
+const REGION_WRITE_WATCH: u64 = 3;
+
+// Arm a one-page region, store into it and ask which pages were written.
+fn host_probe() -> TrackingProbe eff [Ffi[TrackedSys]] {
+    let mut handle: u64 = 0;
+    let made = region_new(region_page_size(), inout handle);
+    if made != 0 {
+        return TrackingProbe {
+            mechanism: TRACKING_MPROTECT,
+            permitted: false,
+            exercised: false,
+            used: false,
+            error: made,
+        };
+    }
+    let mechanism = if region_mechanism(handle) == REGION_WRITE_WATCH {
+        TRACKING_WINDOWS_WRITE_WATCH
+    } else {
+        TRACKING_MPROTECT
+    };
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(1);
+    let armed = region_arm(handle);
+    let wrote = region_write(handle, 0, in byte.as_slice());
+    let mut pages = ChunkSeq::new[u64]();
+    let taken = region_take_dirty(handle, inout pages);
+    let _ = region_free(handle);
+    let recorded = armed == 0
+        && wrote == 0
+        && taken == 0
+        && pages.len() == 1
+        && pages.try_get(0).unwrap_or(1) == 0;
+    TrackingProbe { mechanism, permitted: recorded, exercised: true, used: recorded, error: taken }
+}
+
+// The mechanism tracked arenas use on this host, then the others it offers.
+pub fn probe_write_tracking() -> ChunkSeq[TrackingProbe]
+    eff [Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
+    let mut probes = ChunkSeq::new[TrackingProbe]();
+    probes.push(host_probe());
+    optional_probes(inout probes);
+    probes
+}

@@ -2,6 +2,8 @@
 // writer's `writer_rows` reads them: a byte length per cell (-1 for null) and
 // the values' little-endian bytes. A list cell is its items.
 
+use @vesper/beacon-arrow-ipc::columns::value_hash;
+
 const NULL_CELL: i64 = -1;
 const BYTE_BYTES: u64 = 1;
 const SHORT_BYTES: u64 = 2;
@@ -10,7 +12,6 @@ const LONG_BYTES: u64 = 8;
 const BYTE_KEYS: u64 = 256;
 const SHORT_KEYS: u64 = 65536;
 const FNV_OFFSET: u64 = 14695981039346656037;
-const FNV_PRIME: u64 = 1099511628211;
 // The hash table of distinct values has at least twice as many slots.
 const LOAD_FACTOR: u64 = 2;
 const FIRST_SLOTS: u64 = 16;
@@ -106,27 +107,9 @@ impl Sheet {
     }
 }
 
-fn same_bytes(in bytes: Slice[u8], a: u64, b: u64, len: u64) -> bool {
-    for i in 0..len {
-        if bytes.try_get(a +% i) != bytes.try_get(b +% i) {
-            return false;
-        }
-    }
-    true
-}
-
-// Whether the values of dictionary column `column` take no more than `limit`
-// keys, or the key width holds.
-fn column_fits(in s: Sheet, column: u64, limit: u64) -> bool {
-    let mut count: u64 = 0;
-    for k in s.keyed.as_slice() {
-        if k.column == column {
-            count = count +% 1;
-        }
-    }
-    if count <= limit {
-        return true;
-    }
+// Whether the values of dictionary column `column`, which has `count` cells,
+// take no more than `limit` keys.
+fn column_fits(in s: Sheet, column: u64, count: u64, limit: u64) -> bool {
     let mut size = FIRST_SLOTS;
     while size < count *% LOAD_FACTOR {
         size = size *% 2;
@@ -143,10 +126,7 @@ fn column_fits(in s: Sheet, column: u64, limit: u64) -> bool {
         if k.column != column {
             continue;
         }
-        let mut hash = FNV_OFFSET;
-        for at in k.start..k.start +% k.len {
-            hash = (hash ^ widen_u64(s.bytes.try_get(at).unwrap_or(0))) *% FNV_PRIME;
-        }
+        let hash = value_hash(FNV_OFFSET, in s.bytes[k.start..k.start +% k.len]);
         let mut slot = hash & (size -% 1);
         loop {
             let held = slots.try_get(slot).unwrap_or(0);
@@ -157,7 +137,8 @@ fn column_fits(in s: Sheet, column: u64, limit: u64) -> bool {
             }
             if let Option::Some(other) = s.keyed.try_get(held -% 1) {
                 if other.len == k.len
-                    && same_bytes(in s.bytes.as_slice(), other.start, k.start, k.len)
+                    && s.bytes[other.start..other.start +% k.len]
+                        .eq(in s.bytes[k.start..k.start +% k.len])
                 {
                     break;
                 }
@@ -174,17 +155,32 @@ fn column_fits(in s: Sheet, column: u64, limit: u64) -> bool {
 // The first dictionary column, numbered below `columns`, that takes more keys
 // than its width and `entries` allow.
 pub fn overflowing_column(in s: Sheet, columns: u64, entries: u64) -> Option[u64] {
-    for column in 0..columns {
-        let mut wide = false;
-        for k in s.keyed.as_slice() {
-            if k.column == column {
-                wide = k.wide;
-                break;
-            }
+    // Each column's cells, and whether its keys are wide, in one pass.
+    let mut cells = ChunkSeq::new[u64]();
+    cells.resize(columns, 0);
+    let mut wide = ChunkSeq::new[u8]();
+    wide.resize(columns, 0);
+    for k in s.keyed.as_slice() {
+        match cells.try_get(k.column) {
+            Option::Some(count) => {
+                if count == 0 && k.wide {
+                    let _ = wide.try_set(k.column, 1);
+                }
+                let _ = cells.try_set(k.column, count +% 1);
+            },
+            Option::None => {}
         }
-        let width = if wide { SHORT_KEYS } else { BYTE_KEYS };
+    }
+    for column in 0..columns {
+        let width = if wide.try_get(column).unwrap_or(0) != 0 {
+            SHORT_KEYS
+        } else {
+            BYTE_KEYS
+        };
         let limit = if entries < width { entries } else { width };
-        if !column_fits(in s, column, limit) {
+        let count = cells.try_get(column).unwrap_or(0);
+        // No more cells than keys always fit.
+        if count > limit && !column_fits(in s, column, count, limit) {
             return Option::Some(column);
         }
     }

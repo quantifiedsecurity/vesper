@@ -1,0 +1,704 @@
+// Directory ingestion and materialization: the tree a directory becomes, the
+// workspace a tree becomes, what each refuses, and the store's own layout.
+use self::support::{
+    Checks,
+    ENTRY_DIRECTORY,
+    ENTRY_EXECUTABLE,
+    ENTRY_FILE,
+    EXECUTABLE_MODE,
+    ID_BYTES,
+    SOURCE,
+    Scratch,
+    TREE,
+    blob,
+    byte,
+    bytes_of,
+    check,
+    code,
+    copy_of,
+    corrupt_byte,
+    discard,
+    encode,
+    entry,
+    entry_bytes,
+    entry_count,
+    entry_kind,
+    exists,
+    file_is,
+    hard_link,
+    identity,
+    le64_at,
+    link_to,
+    make_dir,
+    make_fifo,
+    mode_of,
+    new_tree,
+    ok,
+    path_of,
+    push_text,
+    read_file,
+    reply_id,
+    reply_reused,
+    same,
+    scratch,
+    set_mode,
+    write_file,
+};
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::sys::{os_close, os_create_dir, os_file_id, os_open};
+use @vesper/cas-fs::cfs_read_dir;
+use @vesper/cas-store::{
+    store_ingest_dir,
+    store_materialize,
+    store_put_blob,
+    store_put_file,
+    store_put_tree,
+};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/cas-store::store::{
+    E_CORRUPT,
+    E_DESTINATION_EXISTS,
+    E_INVALID_NAME,
+    E_INVALID_TREE,
+    E_REFLINK_UNAVAILABLE,
+    E_SIZE_MISMATCH,
+    E_UNSUPPORTED_TYPE,
+    MAX_TREE_DEPTH,
+    object_path,
+};
+use self::objects::{is_clean, reads, verify_all};
+
+const REFLINK_OR_COPY: u8 = 0;
+const COPY_ONLY: u8 = 1;
+const REFLINK_ONLY: u8 = 2;
+const PLAIN_MODE: u32 = 420;
+const SLASH: u8 = 47;
+const NAME_MAX: u64 = 255;
+const LETTER_A: u8 = 97;
+// The words of a materialization report.
+const REPORT_DIRECTORIES: u64 = 0;
+const REPORT_FILES: u64 = 8;
+const REPORT_REFLINKED: u64 = 24;
+const REPORT_COPIED: u64 = 32;
+// The fixture package: `Loom.toml`, `run.sh`, `src/main.vsp` and
+// `src/nested/blank` in the directories it, `empty`, `src` and `src/nested`.
+const SAMPLE_FILES: u64 = 4;
+const SAMPLE_DIRECTORIES: u64 = 4;
+const UNKNOWN_KIND: u8 = 4;
+const WRONG_SIZE: u64 = 999;
+const PAYLOAD_BYTES: u64 = 5;
+const MANIFEST: Str = "[package]\nname = \"@x/y\"\n";
+const MAIN_SOURCE: Str = "fn main() -> i64 { 0 }\n";
+const SCRIPT: Str = "#!/bin/sh\necho hi\n";
+const UNPORTABLE_PREFIX: Str = "invalid tree: invalid entry name ";
+const UNSORTED_PREFIX: Str = "invalid tree: entries are not in strictly ascending byte order";
+const UNKNOWN_KIND_MESSAGE: Str = "invalid tree: unknown tree entry kind tag 4";
+const COLLISION_PART: Str = " collide on case-insensitive file systems";
+const DEPTH_MESSAGE: Str = "invalid tree: tree nesting exceeds 128 levels";
+
+fn sub(in dir: ChunkSeq[u8], in name: Str) -> ChunkSeq[u8] {
+    path_of(in dir.as_slice(), in name)
+}
+
+fn make_dirs(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    os_create_dir(in path, true, inout err) == 0
+}
+
+fn put_file_at(in dir: ChunkSeq[u8], in name: Str, in text: Str) -> bool eff [Ffi[StdFs]] {
+    let path = sub(in dir, in name);
+    write_file(in path.as_slice(), in text.as_bytes())
+}
+
+fn contains(in text: Slice[u8], in part: Str) -> bool {
+    let wanted = part.as_bytes();
+    if wanted.len() > text.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at <= (text.len() -% wanted.len()) {
+        if same(in text[at..(at +% wanted.len())], in wanted) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// Whether the reply is an error whose message has `part` in it.
+fn says(in reply: ChunkSeq[u8], in part: Str) -> bool eff [Ffi[StdFs]] {
+    if ok(in reply) {
+        return false;
+    }
+    let text = error_text_of(in reply.as_slice());
+    contains(in text.as_slice(), in part)
+}
+
+fn ingest(in root: Slice[u8], in path: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    store_ingest_dir(in root, true, SOURCE, in path.as_slice())
+}
+
+fn materialize(
+    in s: Scratch,
+    in tree: ChunkSeq[u8],
+    in dest: ChunkSeq[u8],
+    strategy: u8,
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    store_materialize(
+        in s.root.as_slice(),
+        true,
+        in tree.as_slice(),
+        in dest.as_slice(),
+        in s.dir.as_slice(),
+        strategy,
+        true,
+    )
+}
+
+// Whether `dir` holds no staging directory of a materialization.
+fn no_staging(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    match cfs_read_dir(in dir, inout err) {
+        Option::Some(listing) => !contains(in listing.bytes.as_slice(), in "vesper-staging-"),
+        Option::None => false,
+    }
+}
+
+// The package directory `pkg` under the scratch directory.
+fn sample_tree(in s: Scratch) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let src = sub(in copy_of(in s.dir.as_slice()), in "pkg");
+    let nested = sub(in src, in "src/nested");
+    let _ = make_dirs(in nested.as_slice());
+    let empty = sub(in src, in "empty");
+    let _ = make_dirs(in empty.as_slice());
+    let _ = put_file_at(in src, in "Loom.toml", in MANIFEST);
+    let _ = put_file_at(in src, in "src/main.vsp", in MAIN_SOURCE);
+    let _ = put_file_at(in src, in "src/nested/blank", in "");
+    let _ = put_file_at(in src, in "run.sh", in SCRIPT);
+    let script = sub(in src, in "run.sh");
+    let _ = set_mode(in script.as_slice(), EXECUTABLE_MODE);
+    let manifest = sub(in src, in "Loom.toml");
+    let _ = set_mode(in manifest.as_slice(), PLAIN_MODE);
+    src
+}
+
+// The id of the tree `sample_tree` becomes, built from its entries.
+fn sample_id() -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    let mut nested = new_tree();
+    entry(inout nested, in "blank", ENTRY_FILE, blob(SOURCE, in ""), 0);
+    let nested_bytes = encode(in nested);
+    let mut src = new_tree();
+    entry(inout src, in "main.vsp", ENTRY_FILE, blob(SOURCE, in MAIN_SOURCE), MAIN_SOURCE.len());
+    entry(
+        inout src,
+        in "nested",
+        ENTRY_DIRECTORY,
+        identity(SOURCE, TREE, in nested_bytes.as_slice()),
+        0,
+    );
+    let src_bytes = encode(in src);
+    let empty = new_tree();
+    let empty_bytes = encode(in empty);
+    let mut top = new_tree();
+    entry(inout top, in "Loom.toml", ENTRY_FILE, blob(SOURCE, in MANIFEST), MANIFEST.len());
+    entry(
+        inout top,
+        in "empty",
+        ENTRY_DIRECTORY,
+        identity(SOURCE, TREE, in empty_bytes.as_slice()),
+        0,
+    );
+    entry(inout top, in "run.sh", ENTRY_EXECUTABLE, blob(SOURCE, in SCRIPT), SCRIPT.len());
+    entry(inout top, in "src", ENTRY_DIRECTORY, identity(SOURCE, TREE, in src_bytes.as_slice()), 0);
+    let top_bytes = encode(in top);
+    identity(SOURCE, TREE, in top_bytes.as_slice())
+}
+
+// Whether `b` holds the same names, contents and directories as `a`.
+fn same_tree(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let listing = match cfs_read_dir(in a, inout err) {
+        Option::Some(listing) => listing,
+        Option::None => {
+            return false;
+        },
+    };
+    if entry_count(in b) != listing.ends.len() {
+        return false;
+    }
+    let mut start: u64 = 0;
+    for k in 0..listing.ends.len() {
+        let end = listing.ends.try_get(k).unwrap_or(0);
+        let mut left = copy_of(in a);
+        left.push(SLASH);
+        left.extend(in listing.bytes[start..end]);
+        let mut right = copy_of(in b);
+        right.push(SLASH);
+        right.extend(in listing.bytes[start..end]);
+        start = end;
+        let kind = entry_kind(in left.as_slice());
+        if entry_kind(in right.as_slice()) != kind {
+            return false;
+        }
+        if kind == 2 {
+            if !same_tree(in left.as_slice(), in right.as_slice()) {
+                return false;
+            }
+        } else {
+            let content = read_file(in left.as_slice());
+            if !file_is(in right.as_slice(), in content.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether two paths name different files.
+fn distinct_files(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let first = os_open(in a, 0, inout err);
+    let second = os_open(in b, 0, inout err);
+    let mut distinct = false;
+    if first >= 0 && second >= 0 {
+        let x = os_file_id(first, inout err);
+        let y = os_file_id(second, inout err);
+        distinct = x.dev != y.dev || x.ino != y.ino;
+    }
+    if first >= 0 {
+        os_close(first);
+    }
+    if second >= 0 {
+        os_close(second);
+    }
+    distinct
+}
+
+fn report_word(in reply: ChunkSeq[u8], at: u64) -> u64 {
+    le64_at(in reply.as_slice(), at)
+}
+
+// A materialized workspace: the report, the files and their modes, and that
+// editing it leaves the store intact.
+fn workspace(
+    inout c: Checks,
+    in s: Scratch,
+    in tree: ChunkSeq[u8],
+    in src: ChunkSeq[u8],
+    strategy: u8,
+    in name: Str,
+    first: u64,
+) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let dest = sub(in copy_of(in s.dir.as_slice()), in name);
+    let done = materialize(
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in dest.as_slice()),
+        strategy,
+    );
+    let counted = ok(in done)
+        && report_word(in done, REPORT_FILES) == SAMPLE_FILES
+        && report_word(in done, REPORT_DIRECTORIES) == SAMPLE_DIRECTORIES
+        && (report_word(in done, REPORT_REFLINKED) +% report_word(in done, REPORT_COPIED))
+            == SAMPLE_FILES;
+    check(inout c, counted, first);
+    let cloned = report_word(in done, REPORT_REFLINKED);
+    if strategy == COPY_ONLY {
+        check(inout c, cloned == 0, first +% 1);
+    } else if var_bytes(in "VESPER_CAS_EXPECT_REFLINK").is_some() {
+        check(inout c, cloned == SAMPLE_FILES, first +% 1);
+    }
+    check(inout c, same_tree(in src.as_slice(), in dest.as_slice()), first +% 2);
+    let script = sub(in dest, in "run.sh");
+    let manifest = sub(in dest, in "Loom.toml");
+    check(inout c, mode_of(in script.as_slice()) == EXECUTABLE_MODE, first +% 3);
+    check(inout c, mode_of(in manifest.as_slice()) == PLAIN_MODE, first +% 4);
+    let object = blob(SOURCE, in MANIFEST);
+    let object_file = object_path(in s.root.as_slice(), in object.as_slice());
+    check(inout c, distinct_files(in object_file.as_slice(), in manifest.as_slice()), first +% 5);
+    check(inout c, write_file(in manifest.as_slice(), in "edited".as_bytes()), first +% 6);
+    let report = verify_all(in s.root.as_slice());
+    check(inout c, is_clean(in report), first +% 7);
+    check(inout c, no_staging(in s.dir.as_slice()), first +% 8);
+}
+
+fn round_trip(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv]] {
+    let s = scratch(inout c);
+    let src = sample_tree(in s);
+    let first = ingest(in s.root.as_slice(), copy_of(in src.as_slice()));
+    let tree = reply_id(first);
+    let expected = sample_id();
+    check(inout c, same(in tree.as_slice(), in expected.as_slice()), 401);
+    let again = ingest(in s.root.as_slice(), copy_of(in src.as_slice()));
+    check(inout c, reply_reused(in again), 402);
+    let same_id = reply_id(again);
+    check(inout c, same(in same_id.as_slice(), in tree.as_slice()), 403);
+    workspace(
+        inout c,
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in src.as_slice()),
+        REFLINK_OR_COPY,
+        in "ws-reflink",
+        410,
+    );
+    workspace(
+        inout c,
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in src.as_slice()),
+        COPY_ONLY,
+        in "ws-copy",
+        420,
+    );
+    // Only clones: all of them, or no workspace at all.
+    let dest = sub(in copy_of(in s.dir.as_slice()), in "ws-clone");
+    let done = materialize(
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in dest.as_slice()),
+        REFLINK_ONLY,
+    );
+    if ok(in done) {
+        check(inout c, report_word(in done, REPORT_REFLINKED) == SAMPLE_FILES, 430);
+        check(inout c, same_tree(in src.as_slice(), in dest.as_slice()), 431);
+    } else {
+        check(inout c, code(done) == E_REFLINK_UNAVAILABLE, 432);
+        check(inout c, var_bytes(in "VESPER_CAS_EXPECT_REFLINK").is_none(), 433);
+        check(inout c, !exists(in dest.as_slice()), 434);
+    }
+    check(inout c, no_staging(in s.dir.as_slice()), 435);
+    discard(in s);
+}
+
+fn destinations(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let src = sample_tree(in s);
+    let tree = reply_id(ingest(in s.root.as_slice(), copy_of(in src.as_slice())));
+    let dir = copy_of(in s.dir.as_slice());
+    let existing = sub(in dir, in "exists");
+    check(inout c, make_dir(in existing.as_slice()), 440);
+    let file = sub(in dir, in "file");
+    check(inout c, write_file(in file.as_slice(), in "keep me".as_bytes()), 441);
+    let dangling = sub(in dir, in "dangling");
+    let nowhere = sub(in dir, in "nowhere");
+    check(inout c, link_to(in nowhere.as_slice(), in dangling.as_slice()), 442);
+    let a = materialize(
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in existing.as_slice()),
+        REFLINK_OR_COPY,
+    );
+    let b = materialize(
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in file.as_slice()),
+        REFLINK_OR_COPY,
+    );
+    let d = materialize(
+        in s,
+        copy_of(in tree.as_slice()),
+        copy_of(in dangling.as_slice()),
+        REFLINK_OR_COPY,
+    );
+    check(inout c, code(a) == E_DESTINATION_EXISTS, 443);
+    check(inout c, code(b) == E_DESTINATION_EXISTS, 444);
+    check(inout c, code(d) == E_DESTINATION_EXISTS, 445);
+    check(inout c, file_is(in file.as_slice(), in "keep me".as_bytes()), 446);
+    check(inout c, entry_count(in existing.as_slice()) == 0, 447);
+    check(inout c, !exists(in nowhere.as_slice()), 448);
+    let parent_of_dir = sub(in dir, in "..");
+    let e = materialize(in s, copy_of(in tree.as_slice()), parent_of_dir, REFLINK_OR_COPY);
+    check(inout c, code(e) == E_INVALID_NAME, 449);
+    // A destination name of the longest length the file system takes.
+    let empty = new_tree();
+    let empty_bytes = encode(in empty);
+    let stored = store_put_tree(in s.root.as_slice(), true, SOURCE, in empty_bytes.as_slice());
+    let longest = self::support::filled(NAME_MAX, LETTER_A);
+    let mut long_dest = copy_of(in s.dir.as_slice());
+    long_dest.push(SLASH);
+    long_dest.extend(in longest.as_slice());
+    let made = materialize(
+        in s,
+        reply_id(stored),
+        copy_of(in long_dest.as_slice()),
+        REFLINK_OR_COPY,
+    );
+    check(inout c, ok(in made) && entry_kind(in long_dest.as_slice()) == 2, 450);
+    check(inout c, no_staging(in s.dir.as_slice()), 451);
+    discard(in s);
+}
+
+fn corrupt_sources(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let src = sample_tree(in s);
+    let tree = reply_id(ingest(in s.root.as_slice(), copy_of(in src.as_slice())));
+    let main = blob(SOURCE, in MAIN_SOURCE);
+    let main_file = object_path(in s.root.as_slice(), in main.as_slice());
+    check(inout c, corrupt_byte(in main_file.as_slice(), 0), 460);
+    let dest = sub(in copy_of(in s.dir.as_slice()), in "ws");
+    for strategy in 0..COPY_ONLY +% 1 {
+        let done = materialize(
+            in s,
+            copy_of(in tree.as_slice()),
+            copy_of(in dest.as_slice()),
+            wrapping_u8(strategy),
+        );
+        let names_object = code(done) == E_CORRUPT
+            && done.len() > ID_BYTES
+            && same(in done[0..ID_BYTES], in main.as_slice());
+        check(inout c, names_object, 461 +% widen_u64(wrapping_u8(strategy)));
+        check(inout c, !exists(in dest.as_slice()), 463);
+        check(inout c, no_staging(in s.dir.as_slice()), 464);
+    }
+    discard(in s);
+}
+
+// Store the bytes `enc` as a source tree object, whatever they are, as a
+// hostile store might serve them.
+fn plant(in s: Scratch, in enc: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3]] {
+    let id = identity(SOURCE, TREE, in enc);
+    let path = object_path(in s.root.as_slice(), in id.as_slice());
+    let mut cut = path.len();
+    while cut > 0 && byte(in path.as_slice(), cut -% 1) != SLASH {
+        cut = cut -% 1;
+    }
+    let _ = make_dirs(in path[0..(cut -% 1)]);
+    let _ = write_file(in path.as_slice(), in enc);
+    id
+}
+
+fn plant_entry(in s: Scratch, in name: Slice[u8], kind: u8, size: u64) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    let payload = blob(SOURCE, in "pwned");
+    let mut t = new_tree();
+    entry_bytes(inout t, in name, kind, in payload.as_slice(), size);
+    let enc = encode(in t);
+    plant(in s, in enc.as_slice())
+}
+
+fn plant_pair(in s: Scratch, in first: Str, in second: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    let mut t = new_tree();
+    entry(inout t, in first, ENTRY_FILE, blob(SOURCE, in "pwned"), PAYLOAD_BYTES);
+    entry(inout t, in second, ENTRY_FILE, blob(SOURCE, in "pwned"), PAYLOAD_BYTES);
+    let enc = encode(in t);
+    plant(in s, in enc.as_slice())
+}
+
+fn refused_tree(in s: Scratch, in parent: ChunkSeq[u8], in tree: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let dest = sub(in parent, in "ws");
+    materialize(in s, tree, dest, REFLINK_OR_COPY)
+}
+
+// Names that would leave the workspace, or that no host can hold.
+fn hostile_name(k: u64) -> ChunkSeq[u8] {
+    if k == 0 {
+        bytes_of(in "..")
+    } else if k == 1 {
+        bytes_of(in ".")
+    } else if k == 2 {
+        bytes_of(in "../escape")
+    } else if k == 3 {
+        bytes_of(in "/abs")
+    } else if k == 4 {
+        bytes_of(in "a/../../escape")
+    } else if k == 5 {
+        bytes_of(in "..\\escape")
+    } else if k == 6 {
+        bytes_of(in "C:escape")
+    } else if k == 7 {
+        let mut name = bytes_of(in "nul");
+        name.push(0);
+        push_text(inout name, in "byte");
+        name
+    } else if k == 8 {
+        ChunkSeq::new[u8]()
+    } else if k == 9 {
+        let mut name = self::support::filled(1, 255);
+        name.push(254);
+        name
+    } else {
+        bytes_of(in "CON")
+    }
+}
+
+const HOSTILE_NAMES: u64 = 11;
+
+fn adversarial_trees(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let stored = store_put_blob(in s.root.as_slice(), true, SOURCE, in "pwned".as_bytes());
+    check(inout c, ok(in stored), 470);
+    let parent = sub(in copy_of(in s.dir.as_slice()), in "ws-parent");
+    check(inout c, make_dir(in parent.as_slice()), 471);
+    for k in 0..HOSTILE_NAMES {
+        let name = hostile_name(k);
+        let tree = plant_entry(in s, in name.as_slice(), ENTRY_FILE, PAYLOAD_BYTES);
+        let done = refused_tree(in s, copy_of(in parent.as_slice()), tree);
+        check(inout c, code(done) == E_INVALID_TREE && says(done, in UNPORTABLE_PREFIX), 480 +% k);
+    }
+    // An entry kind the format does not have, such as a symbolic link.
+    let link = plant_entry(in s, in "link".as_bytes(), UNKNOWN_KIND, PAYLOAD_BYTES);
+    let a = refused_tree(in s, copy_of(in parent.as_slice()), link);
+    check(inout c, says(a, in UNKNOWN_KIND_MESSAGE), 491);
+    let twice = plant_pair(in s, in "a", in "a");
+    let b = refused_tree(in s, copy_of(in parent.as_slice()), twice);
+    check(inout c, says(b, in UNSORTED_PREFIX), 492);
+    let cased = plant_pair(in s, in "A", in "a");
+    let d = refused_tree(in s, copy_of(in parent.as_slice()), cased);
+    check(inout c, code(d) == E_INVALID_TREE && says(d, in COLLISION_PART), 493);
+    let lying = plant_entry(in s, in "f".as_bytes(), ENTRY_FILE, WRONG_SIZE);
+    let e = refused_tree(in s, copy_of(in parent.as_slice()), lying);
+    check(inout c, code(e) == E_SIZE_MISMATCH, 494);
+    let escaped = sub(in copy_of(in s.dir.as_slice()), in "escape");
+    check(inout c, !exists(in escaped.as_slice()), 495);
+    check(inout c, !exists(in "/abs".as_bytes()), 496);
+    check(inout c, entry_count(in parent.as_slice()) == 0, 497);
+    discard(in s);
+}
+
+// A directory `name` with `sub/ok.txt` and one entry a store refuses: a
+// symbolic link to `target`, or a FIFO when `target` is empty.
+fn hostile_directory(in s: Scratch, in name: Str, in target: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasStoreHost]] {
+    let dir = sub(in copy_of(in s.dir.as_slice()), in name);
+    let inner = sub(in dir, in "sub");
+    let _ = make_dirs(in inner.as_slice());
+    let _ = put_file_at(in dir, in "ok.txt", in "ok");
+    let entry_path = sub(in inner, in "entry");
+    if target.len() == 0 {
+        let _ = make_fifo(in entry_path.as_slice());
+    } else {
+        let _ = link_to(in target.as_bytes(), in entry_path.as_slice());
+    }
+    dir
+}
+
+fn special_inputs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let file_link = hostile_directory(in s, in "file-symlink", in "/etc/passwd");
+    let dir_link = hostile_directory(in s, in "dir-symlink", in "/");
+    let dangling = hostile_directory(in s, in "dangling-symlink", in "missing");
+    let fifo = hostile_directory(in s, in "fifo", in "");
+    check(inout c, code(ingest(in s.root.as_slice(), file_link)) == E_UNSUPPORTED_TYPE, 501);
+    check(inout c, code(ingest(in s.root.as_slice(), dir_link)) == E_UNSUPPORTED_TYPE, 502);
+    check(inout c, code(ingest(in s.root.as_slice(), dangling)) == E_UNSUPPORTED_TYPE, 503);
+    check(inout c, code(ingest(in s.root.as_slice(), fifo)) == E_UNSUPPORTED_TYPE, 504);
+    // The directory itself may not be a symbolic link either.
+    let real = sample_tree(in s);
+    let linked = sub(in copy_of(in s.dir.as_slice()), in "pkg-link");
+    check(inout c, link_to(in real.as_slice(), in linked.as_slice()), 505);
+    let through = ingest(in s.root.as_slice(), copy_of(in linked.as_slice()));
+    check(inout c, code(through) == E_UNSUPPORTED_TYPE && says(through, in " is a symlink"), 506);
+    let inside = sub(in linked, in "Loom.toml");
+    check(
+        inout c,
+        ok(in store_put_file(in s.root.as_slice(), true, SOURCE, in inside.as_slice())),
+        507,
+    );
+    let outside = sub(in copy_of(in s.dir.as_slice()), in "secret");
+    check(inout c, write_file(in outside.as_slice(), in "secret".as_bytes()), 508);
+    let secret_link = sub(in copy_of(in s.dir.as_slice()), in "secret-link");
+    check(inout c, link_to(in outside.as_slice(), in secret_link.as_slice()), 509);
+    let refused = store_put_file(in s.root.as_slice(), true, SOURCE, in secret_link.as_slice());
+    check(inout c, code(refused) == E_UNSUPPORTED_TYPE && says(refused, in " is a symlink"), 510);
+    discard(in s);
+}
+
+// A directory `name` holding the files `first` and, when named, `second`.
+fn named_files(in s: Scratch, in name: Str, in first: Str, in second: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let dir = sub(in copy_of(in s.dir.as_slice()), in name);
+    let _ = make_dirs(in dir.as_slice());
+    let _ = put_file_at(in dir, in first, in "1");
+    if second.len() > 0 {
+        let _ = put_file_at(in dir, in second, in "2");
+    }
+    dir
+}
+
+// Ingesting two names collides exactly when `collides`; a host that folds case
+// itself keeps only one of them, and then there is nothing to ask.
+fn folded(inout c: Checks, in s: Scratch, in dir: ChunkSeq[u8], collides: bool, mark: u64)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    if entry_count(in dir.as_slice()) != 2 {
+        return;
+    }
+    let done = ingest(in s.root.as_slice(), dir);
+    let collided = !ok(in done) && says(done, in COLLISION_PART);
+    check(inout c, collided == collides, mark);
+}
+
+fn nonportable_inputs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let colon = named_files(in s, in "n-colon", in "a:b", in "");
+    let dot = named_files(in s, in "n-dot", in "trailing.", in "");
+    let device = named_files(in s, in "n-device", in "CON", in "");
+    let star = named_files(in s, in "n-star", in "x*y", in "");
+    check(inout c, code(ingest(in s.root.as_slice(), colon)) == E_INVALID_NAME, 520);
+    check(inout c, code(ingest(in s.root.as_slice(), dot)) == E_INVALID_NAME, 521);
+    check(inout c, code(ingest(in s.root.as_slice(), device)) == E_INVALID_NAME, 522);
+    check(inout c, code(ingest(in s.root.as_slice(), star)) == E_INVALID_NAME, 523);
+    let case = named_files(in s, in "case", in "Readme", in "README");
+    folded(inout c, in s, case, true, 524);
+    // A word-final capital sigma folds to the final form: "ΟΔΟΣ" and "οδος"
+    // collide, "ΟΔΟΣ" and "οδοσ" do not.
+    let final_sigma = named_files(in s, in "sigma-final", in "ΟΔΟΣ", in "οδος");
+    folded(inout c, in s, final_sigma, true, 525);
+    let medial_sigma = named_files(in s, in "sigma-medial", in "ΟΔΟΣ", in "οδοσ");
+    folded(inout c, in s, medial_sigma, false, 526);
+    discard(in s);
+}
+
+fn linked_inputs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[CasStoreHost]] {
+    let s = scratch(inout c);
+    let src = named_files(in s, in "pkg", in "a", in "");
+    let a = sub(in src, in "a");
+    check(inout c, write_file(in a.as_slice(), in "shared inode".as_bytes()), 530);
+    let b = sub(in src, in "b");
+    check(inout c, hard_link(in a.as_slice(), in b.as_slice()), 531);
+    let tree = reply_id(ingest(in s.root.as_slice(), copy_of(in src.as_slice())));
+    let shared = blob(SOURCE, in "shared inode");
+    let object_file = object_path(in s.root.as_slice(), in shared.as_slice());
+    check(inout c, distinct_files(in object_file.as_slice(), in a.as_slice()), 532);
+    let dest = sub(in copy_of(in s.dir.as_slice()), in "ws");
+    check(
+        inout c,
+        ok(in materialize(in s, tree, copy_of(in dest.as_slice()), REFLINK_OR_COPY)),
+        533,
+    );
+    let out_a = sub(in dest, in "a");
+    let out_b = sub(in dest, in "b");
+    check(inout c, distinct_files(in out_a.as_slice(), in out_b.as_slice()), 534);
+    // Changing the input afterwards does not reach the store.
+    check(inout c, write_file(in a.as_slice(), in "changed".as_bytes()), 535);
+    check(inout c, reads(in s.root.as_slice(), shared, in "shared inode".as_bytes()), 536);
+    discard(in s);
+}
+
+fn deep_input(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let top = sub(in copy_of(in s.dir.as_slice()), in "deep");
+    let mut path = copy_of(in top.as_slice());
+    for _ in 0..MAX_TREE_DEPTH +% 1 {
+        push_text(inout path, in "/d");
+    }
+    check(inout c, make_dirs(in path.as_slice()), 540);
+    let done = ingest(in s.root.as_slice(), top);
+    check(inout c, code(done) == E_INVALID_TREE && says(done, in DEPTH_MESSAGE), 541);
+    discard(in s);
+}
+
+pub fn workspace_checks(inout c: Checks)
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdEnv], Ffi[CasStoreHost]] {
+    round_trip(inout c);
+    destinations(inout c);
+    corrupt_sources(inout c);
+    adversarial_trees(inout c);
+    special_inputs(inout c);
+    nonportable_inputs(inout c);
+    linked_inputs(inout c);
+    deep_input(inout c);
+}
