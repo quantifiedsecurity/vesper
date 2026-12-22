@@ -39,10 +39,15 @@ functions. Parser correspondence, placement of the scope operations
 throughout traversal, method resolution and the remaining crossings are not
 proved.
 
-**Projections and loans.** Separation is proved for registered arguments
-through the emitted conflict scan. Still open: aligning the scan's order pairs
-and conflict flags with checker state; registration and release of loans from
-typed scrutinees; proof that every receiver and operand form enters the scan;
+**Projections, modal closures, and destinations.** Separation is proved for
+registered arguments through the emitted conflict scan. Still open: aligning
+the scan's order pairs and conflict flags with checker state; registration and
+release of loans from typed scrutinees; source elaboration and mechanized
+correspondence for mutating (`inout`) and consuming (`sink`) lent closure
+capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
+0-CFA caller-provided closure environments, age-graded constructor holes
+(`[T-HoleFill]`), and defunctionalized `lazy` enum forcing with Schorr-Waite
+pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
@@ -137,9 +142,21 @@ proving end-to-end refinement from the production `vesper-check-*` and
 `vesper-place-ir` implementations to `HasType`, `CallProjValid`, `FrameSafe`,
 and emitted machine code remains open.
 
-**Extraction and proof admission (Chapter 9).** `ArenaCorrespondence`
-compares extracted and modeled monads; relating general extractor output to
-accepted source programs is open. The sequential extractor model is not
+**Extraction, semantic linearity, and transient sequences (Chapters 8–10, 13).**
+`ArenaCorrespondence` compares extracted and modeled monads; relating general
+extractor output—including defunctionalized `inout` callback lenses across
+abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
+for fuelled stream loops—to accepted source programs is open. Semantic
+`Linear PlaceIR` edge tokens (`E0414`), pointer-threshold beta-inlining,
+Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
+unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
+per-chunk reference-counted supports remain open between the specification and
+the shipped self-hosted toolchain. So do per-effect handler lowering with
+abortive stack hoppers, the classifier check against capability scope
+extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
+and function-object coercion after monomorphization: the checker refuses a
+closure lowered to `dyn` whose captures or signature mention the enclosing
+function's type parameters (`E0633`). The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
