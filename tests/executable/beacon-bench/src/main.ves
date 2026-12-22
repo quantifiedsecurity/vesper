@@ -2,7 +2,24 @@
 // Each workload builds its input once and repeats one operation on it. The exit
 // status is 0, or `WRONG_RESULT`, or `USAGE` for a bad command line.
 use @vesper-std/env::arg;
-use @vesper/beacon::{HistogramError, histogram_new, histogram_record};
+use @vesper/beacon::{
+    FinishError,
+    HistogramError,
+    SpanRow,
+    SpanSchema,
+    StartError,
+    TraceError,
+    empty_row,
+    exp_histogram_new,
+    exp_record,
+    histogram_new,
+    histogram_record,
+    pool_new,
+    pool_start_span,
+    ring_new,
+    ring_pop_front,
+    span_finish,
+};
 use @vesper/beacon-arrow-otlp::{
     Error,
     Otlp,
@@ -28,6 +45,16 @@ const ID_ROWS: u64 = 65536;
 const GROUP_SIZE: u64 = 7;
 const REJECTED_RECORDS: u64 = 7;
 const HISTOGRAM_VALUES: u64 = 1024;
+const SPAN_SLOTS: u64 = 64;
+const SPAN_ROWS: u64 = 256;
+const TRACE_HIGH: u64 = 1;
+const TRACE_LOW: u64 = 2;
+const FIRST_SPAN: u64 = 1;
+const SAMPLED: u8 = 1;
+const SPAN_NANOS: u64 = 5;
+const STATUS_OK: u8 = 0;
+const ITEM_COUNT: u8 = 1;
+const ITEMS: u64 = 3;
 const SPREAD: u64 = 2654435761;
 const ALL_ONES: u64 = 18446744073709551615;
 const LOWEST_INT: u64 = 9223372036854775808;
@@ -213,6 +240,80 @@ fn histogram(iterations: u64) -> i32 eff [Fail[HistogramError]] {
     }
 }
 
+// The same values, above zero, into the exponential histogram.
+fn exponential(iterations: u64) -> i32 eff [Fail[HistogramError]] {
+    let mut stats = exp_histogram_new();
+    for i in 0..iterations {
+        for j in 0..HISTOGRAM_VALUES {
+            exp_record(inout stats, wrapping_shr_u64(j *% SPREAD, wrapping_u32(j % 32)) +% 1);
+        }
+    }
+    if stats.total_count == iterations *% HISTOGRAM_VALUES {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+// One span started and finished at a time; a full ring is emptied.
+fn pooled(iterations: u64) -> i32 eff [Fail[TraceError], Fail[StartError], Fail[FinishError]] {
+    let mut pool = pool_new(TRACE_HIGH, TRACE_LOW, FIRST_SPAN, SAMPLED);
+    let mut occupied = ChunkSeq::new[u8]();
+    occupied.resize(SPAN_SLOTS, 0);
+    let mut records = ChunkSeq::new[SpanRow]();
+    records.resize(SPAN_ROWS, empty_row());
+    let mut ring = ring_new();
+    let mut drained: u64 = 0;
+    for i in 0..iterations {
+        let span = pool_start_span(
+            inout pool.{next_id, flags, trace_hi, trace_lo},
+            inout occupied[0..SPAN_SLOTS],
+            Option::None,
+            SpanSchema::Request,
+            i,
+            i,
+        );
+        span_finish(
+            inout records[0..SPAN_ROWS],
+            inout ring.{len, head},
+            inout occupied[0..SPAN_SLOTS],
+            in span,
+            i +% SPAN_NANOS,
+            STATUS_OK,
+            ITEM_COUNT,
+            ITEMS,
+        );
+        if ring.len == SPAN_ROWS {
+            drained = drained +% ring.len;
+            ring_pop_front(inout ring, SPAN_ROWS, SPAN_ROWS);
+        }
+    }
+    if drained +% ring.len == iterations {
+        OK
+    } else {
+        WRONG_RESULT
+    }
+}
+
+fn spans(iterations: u64) -> i32 {
+    handle Fail[TraceError] in {
+        handle Fail[StartError] in {
+            handle Fail[FinishError] in {
+                pooled(iterations)
+            } with {
+                return value => value,
+                raise(error, _) => WRONG_RESULT,
+            }
+        } with {
+            return value => value,
+            raise(error, _) => WRONG_RESULT,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => WRONG_RESULT,
+    }
+}
+
 fn run(in name: Slice[u8], iterations: u64) -> i32 eff [Fail[Error], Fail[HistogramError]] {
     if name.eq(in "response".as_bytes()) {
         response(iterations)
@@ -222,6 +323,10 @@ fn run(in name: Slice[u8], iterations: u64) -> i32 eff [Fail[Error], Fail[Histog
         identifiers(iterations)
     } else if name.eq(in "histogram".as_bytes()) {
         histogram(iterations)
+    } else if name.eq(in "exponential".as_bytes()) {
+        exponential(iterations)
+    } else if name.eq(in "spans".as_bytes()) {
+        spans(iterations)
     } else {
         USAGE
     }

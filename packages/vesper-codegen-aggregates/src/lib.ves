@@ -3896,9 +3896,77 @@ pub fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
         && (scalar_name(in e, in c, node.name) || node.name == c.world.k.bool_)
 }
 
+// Whether block `block` of `g` holds an instruction that does not return.
+fn diverges(in c: Ctx, in p: Program, in g: G, block: u64) -> bool {
+    let row = p.block(add(g.b0, block));
+    for i in 0..row.ic {
+        if named0(in c, p.inst(add(row.i0, i)).ty, c.world.k.never) {
+            return true;
+        }
+    }
+    false
+}
+
+// The blocks a walk of `g` from the successors of `from` reaches without
+// entering `stop`. A path that diverges goes no further. With `leaves`, a
+// path that returns from the function counts as reaching `from`.
+fn reaches_past(
+    in c: Ctx,
+    in p: Program,
+    in g: G,
+    from: u64,
+    stop: u64,
+    target: u64,
+    leaves: bool,
+) -> bool {
+    let mut seen = filled8(g.nb, 0);
+    let mut queue = ChunkSeq::new[u32]();
+    let mut next_of = ChunkSeq::new[u32]();
+    queue.push(n32(from));
+    let mut at: u64 = 0;
+    loop {
+        if at >= queue.len() {
+            break;
+        }
+        let b = w(u32_at(in queue, at));
+        at = inc(at);
+        if diverges(in c, in p, in g, b) {
+            continue;
+        }
+        next_of.clear();
+        successors(in p, add(g.b0, b), inout next_of);
+        if leaves && next_of.is_empty() {
+            return true;
+        }
+        for k in 0..next_of.len() {
+            let to = w(u32_at(in next_of, k));
+            if to == target {
+                return true;
+            }
+            if to != stop && u8_at(in seen, to) == 0 {
+                set8(inout seen, to, 1);
+                queue.push(n32(to));
+            }
+        }
+    }
+    false
+}
+
+// Whether block `home` runs exactly once each time block `def` completes:
+// every path from `def` reaches `home` before it returns or re-enters `def`,
+// and no path from `home` reaches it again without passing `def`. A temporary
+// defined in `def` can then be dropped in `home`; a failure between the two
+// frees it on its own exit.
+fn runs_once_after(in c: Ctx, in p: Program, in g: G, def: u64, home: u64) -> bool {
+    !reaches_past(in c, in p, in g, def, home, def, true)
+        && !reaches_past(in c, in p, in g, home, def, home, false)
+}
+
 // `fip::temporary_drops`: each owned temporary as (block, index, value),
 // where it is dropped after instruction `index` of `block`, or at the
-// block's entry (`AT_ENTRY`).
+// block's entry (`AT_ENTRY`). A temporary is dropped in the block that
+// defines it, or in the one later block that borrows it, as when a later
+// argument's inlined call splits the block.
 pub fn temporary_drops(
     in e: Env,
     inout c: Ctx,
@@ -4134,28 +4202,43 @@ pub fn temporary_drops(
             continue;
         }
         let mut ok = true;
-        let mut last = i;
-        let mut any = false;
+        // The block that drops the value: its own, or the one other block
+        // that borrows it.
+        let mut home = b;
         let mut entry = u64_at(in uses.bh, v);
         loop {
             if entry == NONE32_64 {
                 break;
             }
             let use_block = u64_at(in uses.eb, entry);
-            let use_inst = u64_at(in uses.ei, entry);
-            if use_block != b || (i != AT_ENTRY && use_inst <= i) {
+            if use_block == b {
+                ok = ok && (i == AT_ENTRY || u64_at(in uses.ei, entry) > i);
+            } else if home == b {
+                home = use_block;
+            } else if home != use_block {
                 ok = false;
             }
-            if !any || use_inst > last {
-                last = use_inst;
-            }
-            any = true;
             entry = u64_at(in uses.enext, entry);
         }
-        if !ok {
+        if !ok || (home != b && !runs_once_after(in c, in p, in g, b, home)) {
             continue;
         }
-        drop_blocks.push(b);
+        // After the last borrow there, or after the definition if none is.
+        let mut last = if home == b { i } else { 0 };
+        let mut any = false;
+        entry = u64_at(in uses.bh, v);
+        loop {
+            if entry == NONE32_64 {
+                break;
+            }
+            let use_inst = u64_at(in uses.ei, entry);
+            if u64_at(in uses.eb, entry) == home && (!any || use_inst > last) {
+                last = use_inst;
+                any = true;
+            }
+            entry = u64_at(in uses.enext, entry);
+        }
+        drop_blocks.push(home);
         drop_insts.push(last);
         drop_values.push(n32(v));
     }

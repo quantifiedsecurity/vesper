@@ -9,6 +9,7 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::shapes::elem_bits;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
@@ -639,6 +640,8 @@ const SEQ_VECTOR: u64 = 76;
 const VECTOR_CHECKED: u64 = 0;
 const VECTOR_MASKED: u64 = 1;
 const VECTOR_GUARDED: u64 = 2;
+// The element stride of a byte sequence.
+const VECTOR_BYTE_STRIDE: u64 = 1;
 const VECTOR_PAYLOAD: u64 = 3;
 const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
@@ -6107,10 +6110,15 @@ impl Body {
             };
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let base = self.seq_elem_addr(inout b, handle, start, zero, stride);
+            // Lanes wider than a byte, from a byte sequence: the offset
+            // counts bytes and the lanes are packed.
+            let width = elem_bits(elem) >> 3;
+            let from_bytes = stride == VECTOR_BYTE_STRIDE && width != 1;
             let (available, full) = if check == VECTOR_GUARDED {
                 (Value { id: invalid() }, Value { id: invalid() })
             } else {
-                vector_slice_full(inout self.vector_batch, inout b, y, len, lanes)
+                let needed = if from_bytes { lanes *% width } else { lanes };
+                vector_slice_full(inout self.vector_batch, inout b, y, len, needed)
             };
             if check == VECTOR_CHECKED {
                 let index = w.next();
@@ -6130,6 +6138,11 @@ impl Body {
                 self.value(at64(in ops.as_slice(), VECTOR_PAYLOAD))
             } else {
                 z
+            };
+            let (base, y, stride) = if from_bytes {
+                (ins_iadd(inout b, base, y), zero, widen_u64(width))
+            } else {
+                (base, y, stride)
             };
             return vector_slice_io(
                 inout self.vector_batch,

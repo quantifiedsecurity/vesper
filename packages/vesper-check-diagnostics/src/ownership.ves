@@ -74,6 +74,7 @@ use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
 use self::linear::{
     SPAN_WIDTH,
     drain_checkpoint,
+    never_of,
     FINDING_BORROWED_MOVE,
     FINDING_GUARD,
     FINDING_LOAN,
@@ -2070,6 +2071,11 @@ fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: 
     if ex.kind == E_BINARY {
         return reads_only_in(inout ck, in uses, root, ex.x, temporary)
             && reads_only_in(inout ck, in uses, root, ex.z, temporary);
+    }
+    // A scalar from a scalar operand (`!inert(in flow)`); a dereference takes
+    // a reference, which is no scalar.
+    if ex.kind == E_UNARY && scalar_value(in ck, ex_type(in ck, ex.x)) {
+        return reads_only_in(inout ck, in uses, root, ex.x, temporary);
     }
     if ex.kind == E_INDEX {
         return scalar_index_read(in ck, e, ex)
@@ -4198,12 +4204,23 @@ fn names_binding_overlapping(
         if moved.end <= start && exclusive(in ck, moved, ex) {
             continue;
         }
-        let seen = first_field(in ck, mention_place(in ck, wrapping_u32(i)));
-        if seen == NONE32 || seen == held {
+        let place = mention_place(in ck, wrapping_u32(i));
+        let seen = first_field(in ck, place);
+        if seen == NONE32 || seen == held && !separate_fields(in ck, moved_id, place) {
             return true;
         }
     }
     false
+}
+
+// Whether the field paths `a` and `b` of one binding part below their first
+// field (`x.state.src` and `x.state.maps`), neither a prefix of the other.
+fn separate_fields(in ck: Ck, a: u32, b: u32) -> bool {
+    let mut left = ChunkSeq::new[u32]();
+    let mut right = ChunkSeq::new[u32]();
+    field_chain(in ck, a, inout left) != NONE32
+        && field_chain(in ck, b, inout right) != NONE32
+        && !paths_overlap(in left, in right)
 }
 
 // Whether a closure inside `start..end` captures the binding named `root`. A
@@ -4555,12 +4572,34 @@ fn reach_end(in ck: Ck, e: u32, end: u64) -> u64 {
     let mut i = ck.next_inside(0, moved.end, bound);
     while i < ck.exs.len() {
         let kind = ck.ex_kind(wrapping_u32(i));
-        if kind == E_BREAK || kind == E_CONTINUE {
+        if (kind == E_BREAK || kind == E_CONTINUE)
+            && !in_loop_between(in ck, wrapping_u32(i), moved.end, bound)
+        {
             return end;
         }
         i = ck.next_inside(i +% 1, moved.end, bound);
     }
     bound
+}
+
+// Whether the jump `jump` belongs to a loop that lies between `from` and `to`,
+// so that it cannot take control past `to`.
+fn in_loop_between(in ck: Ck, jump: u32, from: u64, to: u64) -> bool {
+    let x = ck.ex(jump);
+    let mut next = ck.next_enclosing(0, x.start, x.end);
+    while next < ck.exs.len() {
+        let i = next;
+        next = ck.next_enclosing(i +% 1, x.start, x.end);
+        let lp = ck.ex(wrapping_u32(i));
+        if (lp.kind == E_LOOP || lp.kind == E_FOR)
+            && lp.start >= from
+            && lp.end <= to
+            && (lp.kind == E_LOOP || within_body(in ck, lp, x))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the binding the move `e` is rooted at is bound inside the innermost
@@ -4659,10 +4698,28 @@ fn enclosing_block(in ck: Ck, e: u32, inner: u64, barrier: u64) -> u32 {
     block
 }
 
+// Whether `e` never yields and takes control out of the function: a `raise`,
+// or another call that returns `Never`, outside every `handle`. Inside one,
+// the handler's clause runs, and so does the code after the `handle`.
+fn raises_out(in ck: Ck, e: u32) -> bool {
+    let x = ck.ex(e);
+    if x.kind == E_CONTINUE || x.kind == E_BREAK || !never_of(in ck, e) {
+        return false;
+    }
+    let mut next = ck.next_enclosing(0, x.start, x.end);
+    while next < ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(next)) == E_HANDLE {
+            return false;
+        }
+        next = ck.next_enclosing(next +% 1, x.start, x.end);
+    }
+    true
+}
+
 // Where control leaves `block` for good after the move `e`: the end of a
-// later `return`, or the start of a `continue` or `break` that leaves the
-// iteration or loop the moved binding is bound in. `NONE64` when the block
-// can run to its end.
+// later `return` or `Never` expression, or the start of a `continue` or
+// `break` that leaves the iteration or loop the moved binding is bound in.
+// `NONE64` when the block can run to its end.
 fn block_leaves_after(in ck: Ck, e: u32, block: u32) -> u64 {
     let moved = ck.ex(e);
     let blk = ck.ex(block);
@@ -4696,10 +4753,13 @@ fn block_leaves_after(in ck: Ck, e: u32, block: u32) -> u64 {
         if (v.kind == E_CONTINUE || v.kind == E_BREAK) && bound_in_loop_of(in ck, e, v.start) {
             return v.start;
         }
+        if raises_out(in ck, stmt.value) {
+            return v.end;
+        }
     }
     if blk.x != NONE32 {
         let tail = ck.ex(blk.x);
-        if tail.kind == E_RETURN {
+        if tail.kind == E_RETURN || raises_out(in ck, blk.x) {
             return tail.end;
         }
     }

@@ -164,8 +164,8 @@ test {
     use self::builder::{new_builder};
     use self::func::{AbiParam, SigData};
     use self::machine::{CC_SYSTEM_V};
-    use self::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
-    use self::types::{TY_I64};
+    use self::machine_cfg::{TARGET_AARCH64, TARGET_PSHUFB, TARGET_X86, target_flags};
+    use self::types::{TY_I8, TY_I64, vector};
 
     const CALLEE: u32 = 7;
     const SYMBOL_ID_BYTES: u64 = 8;
@@ -210,6 +210,66 @@ test {
         packet.len() >= SYMBOL_ID_BYTES
             && packet.as_slice().try_read_u64_le(wrapping_sub(packet.len(), SYMBOL_ID_BYTES))
                 == Option::Some(widen_u64(CALLEE))
+    }
+
+    const MASK_BYTES: u64 = 16;
+    // log2 of the lanes of an `I8X16`.
+    const BYTE_LANES_LOG2: u32 = 4;
+
+    // Whether a function that shuffles two vector constants by `mask` encodes.
+    fn shuffle_encodes(in mask: Slice[u8], target: Target) -> bool {
+        let mut returns = ChunkSeq::new[AbiParam]();
+        returns.push(AbiParam { ty: TY_I8, ext: 0 });
+        let signature = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(signature, in returns.as_slice());
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut bytes = ChunkSeq::new[u8]();
+        for k in 0..MASK_BYTES {
+            bytes.push(wrapping_u8(k));
+        }
+        let ty = vector(TY_I8, BYTE_LANES_LOG2);
+        let left = builder.vconst(ty, in bytes.as_slice());
+        let right = builder.vconst(ty, in bytes.as_slice());
+        let shuffled = builder.shuffle(left, right, in mask);
+        let mut values = ChunkSeq::new[u32]();
+        values.push(builder.extractlane(shuffled, 0));
+        builder.return_(in values.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let function = builder.into_func();
+        let declarations = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        encode_hosted(in function, target, in declarations).len() != 0
+    }
+
+    // The mask that copies dword `picks[k]` of the two operands to dword `k`.
+    fn dword_mask(picks: [u8; 4]) -> ChunkSeq[u8] {
+        let mut mask = ChunkSeq::new[u8]();
+        for k in 0..4 {
+            for byte in 0..4 {
+                mask.push(wrapping_u8((widen_u64(picks[k]) *% 4) +% byte));
+            }
+        }
+        mask
+    }
+
+    // Without SSSE3 the x86-64 encoder still moves whole dwords, as vector
+    // loads and stores of `f32` and `u32` elements need.
+    fn test_dword_shuffles_need_no_pshufb() -> bool {
+        let x86 = target_flags(TARGET_X86);
+        let gather = dword_mask([0, 2, 4, 6]);
+        let spread = dword_mask([0, 4, 1, 4]);
+        let mut reversed = ChunkSeq::new[u8]();
+        for k in 0..MASK_BYTES {
+            reversed.push(wrapping_u8(MASK_BYTES -% 1 -% k));
+        }
+        shuffle_encodes(in gather.as_slice(), x86)
+            && shuffle_encodes(in spread.as_slice(), x86)
+            && !shuffle_encodes(in reversed.as_slice(), x86)
+            && shuffle_encodes(in reversed.as_slice(), target_flags(TARGET_X86 | TARGET_PSHUFB))
+            && shuffle_encodes(in gather.as_slice(), target_flags(TARGET_AARCH64))
     }
 
     fn test_direct_call_packets_require_the_callee_declaration() -> bool {

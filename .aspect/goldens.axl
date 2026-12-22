@@ -20,7 +20,7 @@ Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
-load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool", "scratch_dir")
+load("./lib/process.axl", "capture", "command", "memory_capped_workers", "run_pool_spooled", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
 load("./lib/wasmtime-c-api.axl", "c_api_host", "c_api_libraries")
 
@@ -200,25 +200,27 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
             selected.append(package)
     return selected
 
-def _spawn_test(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, native_dir: str, only: str = ""):
+def _test_command(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, native_dir: str, only: str = ""):
     argv = ["test", package, "--fuel", _TEST_FUEL] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
     environment = {_COMPILER_VARIABLE: vesper}
     if native_dir:
         environment[_LOADER_PATH_VARIABLE] = native_dir
-    return command(ctx, vesper, argv, root, environment).stdout("piped").stderr("piped").spawn()
+    return command(ctx, vesper, argv, root, environment)
 
-# The directory holding the stub libraries of the unit replays that ship one, or "" when none does.
-def _build_native_stubs(ctx: TaskContext, root: str, packages: list[str]) -> str:
+# The directory holding the stub libraries of the unit replays that ship one ("" when none does),
+# and the replays that cannot run because the stub did not build.
+def _build_native_stubs(ctx: TaskContext, root: str, packages: list[str]) -> (str, list[str]):
     sources = [p for p in packages if ctx.std.fs.exists(root + "/" + p + _NATIVE_SOURCE)]
     if not sources:
-        return ""
+        return ("", [])
     directory = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
     ctx.defer(lambda: ctx.std.fs.remove_dir_all(directory))
     built = command(ctx, _NATIVE_COMPILER, ["-shared", "-fPIC", root + "/" + sources[0] + _NATIVE_SOURCE, "-o", directory + "/" + _NATIVE_LIBRARY], root).stdout("piped").stderr("piped").spawn().wait_with_output()
     if not built.status.success:
         ctx.std.io.stderr.write(built.stderr)
-        ctx.std.process.exit(1, "the native stub of %s did not build" % sources[0])
-    return directory
+        ctx.std.io.stderr.write("the native stub of %s did not build\n" % sources[0])
+        return ("", sources)
+    return (directory, [])
 
 def _links_crypto(package: str) -> bool:
     return package.startswith(_CRYPTO_LINKED_PREFIXES)
@@ -234,15 +236,16 @@ def _build_argv(package: str, output: str, crypto_dir: str, pulse_rt_dir: str, w
     return argv
 
 # The environment of the sandbox replay: the program built from the sandbox package with the
-# workspace compiler, and where the loader finds the Wasmtime library it links.
-def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict:
+# workspace compiler, and where the loader finds the Wasmtime library it links. None when the
+# sandbox package does not build.
+def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict | None:
     work = scratch_dir(ctx, _SANDBOX_SCRATCH_PREFIX)
     libraries = c_api_libraries(ctx, work)
     program = work + _SANDBOX_EXECUTABLE
     built = command(ctx, vesper, ["build", _SANDBOX_PACKAGE, "-o", program, _LINK_SEARCH_FLAG, libraries], root).stdout("piped").stderr("piped").spawn().wait_with_output()
     if not built.status.success:
         ctx.std.io.stderr.write(built.stderr)
-        ctx.std.process.exit(1, "%s did not build" % _SANDBOX_PACKAGE)
+        return None
     return {_SANDBOX_VARIABLE: program, _LOADER_PATH_VARIABLE: libraries}
 
 def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict) -> dict:
@@ -323,28 +326,28 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
         for package, _ in exe_jobs:
             stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
             exe_stages.append((stage, stage + _EXECUTABLE))
-        built_outputs = run_pool(
+        built_outputs = run_pool_spooled(
             ctx,
             list(zip(exe_jobs, exe_stages)),
             workers,
-            lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}).stdout("piped").stderr("piped").spawn(),
+            lambda _idx, pair: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}),
         )
     run_exes = []
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
         if built_outputs[idx].status.success:
             run_exes.append((idx, package, exe_path))
-    exe_run_outputs = run_pool(
+    exe_run_outputs = run_pool_spooled(
         ctx,
         run_exes,
         workers,
-        lambda _idx, pair, _log: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, sandbox)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, sandbox)),
     )
     exe_run_by_idx = {pair[0]: exe_run_outputs[pos] for pos, pair in enumerate(run_exes)}
-    unit_outputs = run_pool(
+    unit_outputs = run_pool_spooled(
         ctx,
         unit_jobs,
         workers,
-        lambda _idx, job, _log: _spawn_test(ctx, vesper, root, job[0], True, native_dir, job[2]),
+        lambda _idx, job: _test_command(ctx, vesper, root, job[0], True, native_dir, job[2]),
     )
 
     for source, original in originals.items():
@@ -418,8 +421,14 @@ def _test_goldens(ctx: TaskContext) -> int:
         warp_keys_dir = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
         ctx.defer(lambda: ctx.std.fs.remove_dir_all(warp_keys_dir))
         build_warp_keys(ctx, root, warp_keys_dir)
-    native_dir = _build_native_stubs(ctx, root, unit_packages)
+    native_dir, broken = _build_native_stubs(ctx, root, unit_packages)
+    errors.extend(["%s: replay did not build, its native stub failed" % p for p in broken])
+    unit_packages = [p for p in unit_packages if p not in broken]
     sandbox = _build_sandbox(ctx, vesper, root) if _SANDBOX_REPLAY in exe_packages else {}
+    if sandbox == None:
+        errors.append("%s: replay did not run, %s did not build" % (_SANDBOX_REPLAY, _SANDBOX_PACKAGE))
+        exe_packages = [p for p in exe_packages if p != _SANDBOX_REPLAY]
+        sandbox = {}
     passed = {}
 
     exe_stages = []
@@ -427,21 +436,21 @@ def _test_goldens(ctx: TaskContext) -> int:
         _stage_joined(ctx, root, package)
         stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
         exe_stages.append((stage, stage + _EXECUTABLE))
-    built_exe = run_pool(
+    built_exe = run_pool_spooled(
         ctx,
         list(zip(exe_packages, exe_stages)),
         workers,
-        lambda _idx, pair, _log: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}),
     )
     runnable_exe = []
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
         if built_exe[idx].status.success:
             runnable_exe.append((idx, package, exe_path))
-    exe_results = run_pool(
+    exe_results = run_pool_spooled(
         ctx,
         runnable_exe,
         workers,
-        lambda _idx, item, _log: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox)),
     )
     exe_result_by_idx = {item[0]: exe_results[pos] for pos, item in enumerate(runnable_exe)}
     for idx, package in enumerate(exe_packages):
@@ -462,11 +471,11 @@ def _test_goldens(ctx: TaskContext) -> int:
 
     for package in unit_packages:
         _stage_joined(ctx, root, package)
-    unit_results = run_pool(
+    unit_results = run_pool_spooled(
         ctx,
         unit_packages,
         workers,
-        lambda _idx, package, _log: _spawn_test(ctx, vesper, root, package, False, native_dir),
+        lambda _idx, package: _test_command(ctx, vesper, root, package, False, native_dir),
     )
     for package, res in zip(unit_packages, unit_results):
         ctx.std.io.stdout.write(res.stdout)

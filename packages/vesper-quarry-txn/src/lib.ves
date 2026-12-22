@@ -22,7 +22,6 @@
 // allowed). Row values are `Cell`s: a tag, a word and a byte range of the
 // table's byte arena.
 const U64_MAX: u64 = 0xffffffffffffffff;
-const NONE: u64 = 0xffffffffffffffff;
 
 // Result codes.
 pub const OK: u64 = 0;
@@ -202,15 +201,16 @@ fn lower_bound(in t: ChunkSeq[Ent], a: u64, b: u64, c: u64) -> u64 {
     lo
 }
 
-fn find(in t: ChunkSeq[Ent], a: u64, b: u64, c: u64) -> u64 {
+// The position of the entry with key `(a, b, c)`.
+fn find(in t: ChunkSeq[Ent], a: u64, b: u64, c: u64) -> Option[u64] {
     let i = lower_bound(in t, a, b, c);
     if i < t.len() {
         let e = ent_at(in t.as_slice(), i);
         if e.a == a && e.b == b && e.c == c {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // Inserts or replaces by key; true when the key was present.
@@ -250,10 +250,9 @@ fn remove_at(inout t: ChunkSeq[Ent], at: u64) {
 }
 
 fn remove_key(inout t: ChunkSeq[Ent], a: u64, b: u64, c: u64) -> bool {
-    let at = find(in t, a, b, c);
-    if at == NONE {
+    let Option::Some(at) = find(in t, a, b, c) else {
         return false;
-    }
+    };
     remove_at(inout t, at);
     true
 }
@@ -383,24 +382,30 @@ fn append_row(inout self.{bytes, cells}: Txns, in cells: Slice[Cell], in bytes: 
 
 impl Txns {
     // The position of transaction `id` in `recs`.
-    fn rec(in self, id: u64) -> u64 {
+    fn rec(in self, id: u64) -> Option[u64] {
         find(in self.recs, id, 0, 0)
     }
 
     pub fn is_active(in self, id: u64) -> bool {
-        let i = self.rec(id);
-        i != NONE && !flag(ent_at(in self.recs.as_slice(), i).q, FLAG_DONE)
+        match self.rec(id) {
+            Option::Some(i) => !flag(ent_at(in self.recs.as_slice(), i).q, FLAG_DONE),
+            Option::None => false,
+        }
     }
 
     // Active or committed-and-retained serializable transaction.
     pub fn tracked(in self, id: u64) -> bool {
-        let i = self.rec(id);
-        i != NONE && flag(ent_at(in self.recs.as_slice(), i).q, FLAG_SSI)
+        match self.rec(id) {
+            Option::Some(i) => flag(ent_at(in self.recs.as_slice(), i).q, FLAG_SSI),
+            Option::None => false,
+        }
     }
 
     fn is_done(in self, id: u64) -> bool {
-        let i = self.rec(id);
-        i != NONE && flag(ent_at(in self.recs.as_slice(), i).q, FLAG_DONE)
+        match self.rec(id) {
+            Option::Some(i) => flag(ent_at(in self.recs.as_slice(), i).q, FLAG_DONE),
+            Option::None => false,
+        }
     }
 
     pub fn active_count(in self) -> u64 {
@@ -481,14 +486,14 @@ impl Txns {
         if self.write_count(id) >= max_writes {
             return fail(ERR_LIMIT);
         }
-        let mut at = find(in self.next_row, tid, 0, 0);
-        if at == NONE {
+        if find(in self.next_row, tid, 0, 0).is_none() {
             let _ = put(
                 inout self.next_row,
                 Ent { a: tid, b: 0, c: 0, p: 1, q: 0, r: 0, s: 0, t: 0 },
             );
-            at = find(in self.next_row, tid, 0, 0);
         }
+        // The table stays sorted, so the entry is where its key bounds it.
+        let at = lower_bound(in self.next_row, tid, 0, 0);
         let mut entry = ent_at(in self.next_row.as_slice(), at);
         let rowid = entry.p;
         if rowid == U64_MAX {
@@ -513,8 +518,7 @@ impl Txns {
             s: 0,
             t: 0,
         };
-        let held = find(in self.writes, id, tid, rowid);
-        if held != NONE {
+        if let Option::Some(held) = find(in self.writes, id, tid, rowid) {
             let w = ent_at(in self.writes.as_slice(), held);
             entry.p = FLAG_PUT | (w.p & FLAG_HAS_OLD);
             entry.s = w.s;
@@ -541,19 +545,19 @@ impl Txns {
         in bytes: Slice[u8],
         max_writes: u64,
     ) -> Outcome {
-        let ri = self.rec(id);
-        if ri == NONE || flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
+        let Option::Some(ri) = self.rec(id) else {
+            return fail(ERR_STATE);
+        };
+        if flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
             return fail(ERR_STATE);
         }
-        let li = find(in self.locks, tid, rowid, 0);
-        if li != NONE {
+        if let Option::Some(li) = find(in self.locks, tid, rowid, 0) {
             let owner = ent_at(in self.locks.as_slice(), li).p;
             if owner != id {
                 return Outcome { code: ERR_CONFLICT, a: owner, b: 0 };
             }
         }
-        let wi = find(in self.writes, id, tid, rowid);
-        if wi != NONE {
+        if let Option::Some(wi) = find(in self.writes, id, tid, rowid) {
             let w = ent_at(in self.writes.as_slice(), wi);
             if !flag(w.p, FLAG_PUT) {
                 return fail(ERR_NOT_FOUND);
@@ -629,8 +633,10 @@ impl Txns {
     // SIREAD predicates, registered before the read. `a` is 1 when the
     // transaction is serializable.
     fn siread_flag(in self, id: u64) -> Outcome {
-        let ri = self.rec(id);
-        if ri == NONE || flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
+        let Option::Some(ri) = self.rec(id) else {
+            return fail(ERR_STATE);
+        };
+        if flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
             return fail(ERR_STATE);
         }
         if flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_SSI) {
@@ -739,8 +745,7 @@ impl Txns {
 
     // Removes an aborted serializable transaction and its edges.
     fn forget(inout self, id: u64) {
-        let at = self.rec(id);
-        if at != NONE && flag(ent_at(in self.recs.as_slice(), at).q, FLAG_DONE) {
+        if self.is_done(id) {
             self.drop_record(id);
         }
         retain_not(inout self.done_ts, FIELD_P, id);
@@ -841,21 +846,20 @@ impl Txns {
     // locks (`locked` is `(table, row)` pairs).
     pub fn read_edges(inout self, reader: u64, in newer: Slice[u64], in locked: Slice[u64]) {
         for i in 0..newer.len() {
-            let at = find(in self.done_ts, word_at(in newer, i), 0, 0);
-            if at != NONE {
+            if let Option::Some(at) = find(in self.done_ts, word_at(in newer, i), 0, 0) {
                 let writer = ent_at(in self.done_ts.as_slice(), at).p;
                 self.edge(reader, writer);
             }
         }
         let pairs = locked.len() / LOCK_PAIR_WORDS;
         for k in 0..pairs {
-            let at = find(
+            let found = find(
                 in self.locks,
                 word_at(in locked, k *% LOCK_PAIR_WORDS),
                 word_at(in locked, (k *% LOCK_PAIR_WORDS) +% 1),
                 0,
             );
-            if at != NONE {
+            if let Option::Some(at) = found {
                 let writer = ent_at(in self.locks.as_slice(), at).p;
                 self.edge(reader, writer);
             }
@@ -866,10 +870,10 @@ impl Txns {
     // `old_at`, if `has_old`) to the new row changes something the
     // predicates of `owner` read.
     fn hit(in self, owner: u64, w: Ent) -> bool {
-        if find(in self.tables, owner, w.b, 0) != NONE {
+        if find(in self.tables, owner, w.b, 0).is_some() {
             return true;
         }
-        if find(in self.rows, owner, w.b, w.c) != NONE {
+        if find(in self.rows, owner, w.b, w.c).is_some() {
             return true;
         }
         for i in 0..self.ranges.len() {
@@ -924,8 +928,10 @@ impl Txns {
     // Commits a transaction that wrote nothing. `a` is its snapshot; `end`
     // is the newest committed timestamp.
     pub fn commit_read_only(inout self, id: u64, end: u64) -> Outcome {
-        let ri = self.rec(id);
-        if ri == NONE || flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
+        let Option::Some(ri) = self.rec(id) else {
+            return fail(ERR_STATE);
+        };
+        if flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
             return fail(ERR_STATE);
         }
         let mut r = ent_at(in self.recs.as_slice(), ri);
@@ -950,8 +956,10 @@ impl Txns {
     // `ts`. On `OK` the buffered writes stay readable (`writes`) until
     // `commit_finish` or `commit_failed`.
     pub fn commit_begin(inout self, id: u64, ts: u64) -> Outcome {
-        let ri = self.rec(id);
-        if ri == NONE || flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
+        let Option::Some(ri) = self.rec(id) else {
+            return fail(ERR_STATE);
+        };
+        if flag(ent_at(in self.recs.as_slice(), ri).q, FLAG_DONE) {
             return fail(ERR_STATE);
         }
         let mut r = ent_at(in self.recs.as_slice(), ri);

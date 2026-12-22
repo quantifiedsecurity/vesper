@@ -188,7 +188,6 @@ const WHY_VSYS_BRIDGE_DECLINED: Str = "vsys check: the Bridge lowering declined 
 const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
 const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
 const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
-const WHY_VSYS_DIAGNOSTICS: Str = "vsys check: the lowered module has diagnostics";
 const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
 const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
 const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
@@ -3188,21 +3187,26 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
 }
 
 // `VsysRun` for a package with `.vsys` libraries: `check` against them
-// (`check_libraries`); a clean package prints the command's report. Every
-// other command, and a package the check does not answer, is `NOT_YET`.
+// (`check_libraries`); a clean package prints the command's report, and one
+// with errors prints them and answers their count. Every other command, and a
+// package the check does not answer, is `NOT_YET`.
 fn vsys_run(
     inout s.{
         retry_package_check,
         explain,
         text,
         command,
+        count,
+        diagnostic_dawn,
         exclusive,
+        fields,
         graph,
         inline_vsys,
         include_tests,
         json,
         merged,
         packaged,
+        quiet,
         vsys_target,
         pairs
     }: HostSession
@@ -3223,18 +3227,24 @@ fn vsys_run(
 
 // The libraries' Bridge lowering and the checker's verdict on the loaded
 // package (`bridge_lower`, then the checker over the module it returns):
-// `PASS_DONE` for a clean package, `NOT_YET` for one the lowering does not
-// answer (an import whose checks it does not cover, a rewrite or collision
-// error) or the checker declines or reports diagnostics for. It takes the
-// merged module out of the session.
+// `PASS_DONE` for a clean package, the number of errors for one the checker
+// reports diagnostics for (printed here as the package report prints them),
+// and `NOT_YET` for one the lowering does not answer (an import whose checks
+// it does not cover, a rewrite or collision error) or the checker declines.
+// It takes the merged module out of the session.
 fn check_libraries(
     inout s.{
         retry_package_check,
         explain,
         text,
+        count,
+        diagnostic_dawn,
+        fields,
         graph,
         inline_vsys,
+        json,
         merged,
+        quiet,
         vsys_target,
         pairs
     }: HostSession
@@ -3274,17 +3284,9 @@ fn check_libraries(
     match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
-                if s.explain {
-                    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
-                    let localized = localize_diagnostics_stream(
-                        in files.as_slice(),
-                        in s.pairs.as_slice(),
-                        in fields.as_slice(),
-                    );
-                    let json = package_diagnostics_json(in localized.as_slice());
-                    return declined_with(inout s, WHY_VSYS_DIAGNOSTICS, in json.as_slice());
-                }
-                return declined(inout s, WHY_VSYS_DIAGNOSTICS);
+                s.count = count;
+                s.fields = fields;
+                return package_report(inout s);
             }
         },
         CheckedFields::Declined(reason) => {
@@ -3295,7 +3297,7 @@ fn check_libraries(
     PASS_DONE
 }
 
-// `check_libraries` for `vesper build`, which reports the answer and goes on.
+// `check_libraries` for `vesper build`.
 pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s)
 }

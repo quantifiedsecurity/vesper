@@ -38,6 +38,10 @@ _MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
 _MEMORY_RESERVATION_OPTION = "memory-reservation="
 _ARCH_64BIT = ["x86_64", "aarch64"]
 _POOL_POLL_MS = 25
+# The file beside a job's `log_path` that holds its stderr, and the scratch
+# directory `run_pool_spooled` keeps both files in.
+_STDERR_LOG_SUFFIX = ".err"
+_POOL_SPOOL_PREFIX = "vesper-pool-"
 # Bounds the polling loop without using while (Starlark has no while loops).
 # At 25 ms per idle poll round, 1,000,000 rounds covers ~7 hours of execution.
 _POOL_MAX_POLL_ROUNDS = 1000000
@@ -109,10 +113,12 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
     """Run subprocess jobs concurrently with up to `workers` active slots.
 
     `spawn_fn(index, item, log_path)` must return a spawned child process.
-    When `spool_dir` is non-empty, stdout is expected in `log_path` (for large
-    outputs that could fill the OS pipe buffer); otherwise stdout is read from
-    the child's pipe. Results are returned in the exact original `0..len(items)`
-    order as `struct(status = ..., stdout = ..., stderr = ...)`.
+    A pipe is read only after its child exits, so a child that fills one
+    never exits: a job that can print much needs `spool_dir`. When it is
+    non-empty, stdout is expected in `log_path`, and stderr is read from
+    `log_path + ".err"` when the job writes it there; otherwise they are read
+    from the child's pipes. Results are returned in the exact original
+    `0..len(items)` order as `struct(status = ..., stdout = ..., stderr = ...)`.
     """
     total = len(items)
     if total == 0:
@@ -157,13 +163,36 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
         stdout = ctx.std.fs.try_read_to_string(log_path) if log_path else output.stdout
         if stdout == None:
             stdout = ""
+        stderr = output.stderr
+        err_path = log_path + _STDERR_LOG_SUFFIX
+        if log_path and ctx.std.fs.exists(err_path):
+            stderr = ctx.std.fs.try_read_to_string(err_path) or ""
+            ctx.std.fs.remove_file(err_path)
         if log_path and ctx.std.fs.exists(log_path):
             ctx.std.fs.remove_file(log_path)
-        entry = struct(status = output.status, stdout = stdout, stderr = output.stderr)
+        entry = struct(status = output.status, stdout = stdout, stderr = stderr)
         results[idx] = entry
         done += 1
         if on_done != None:
             on_done(idx, items[idx], entry, done, total)
     if done < total:
         fail("run_pool exceeded poll bound with %d of %d jobs remaining" % (total - done, total))
+    return results
+
+def run_pool_spooled(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
+    """`run_pool` for jobs that can print more than a pipe holds.
+
+    `command_fn(index, item)` must return a command that is not yet spawned;
+    both of its output streams go to files.
+    """
+    spool = ctx.std.fs.mkdtemp(prefix = _POOL_SPOOL_PREFIX)
+
+    def spawn(idx, item, log_path):
+        child = command_fn(idx, item)
+        child.stdout(ctx.std.fs.create(log_path))
+        child.stderr(ctx.std.fs.create(log_path + _STDERR_LOG_SUFFIX))
+        return child.spawn()
+
+    results = run_pool(ctx, items, workers, spawn, spool_dir = spool)
+    ctx.std.fs.remove_dir_all(spool)
     return results

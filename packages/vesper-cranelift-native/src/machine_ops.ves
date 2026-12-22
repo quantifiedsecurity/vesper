@@ -226,6 +226,7 @@ use self::machine::{
     OP_VECTOR_SHIFT_LEFT,
     OP_VECTOR_SHIFT_RIGHT_ARITHMETIC,
     OP_VECTOR_SHIFT_RIGHT_LOGICAL,
+    OP_VECTOR_SHUFFLE_DWORDS,
     OP_VECTOR_SIGNED_SAT_ADD,
     OP_VECTOR_SIGNED_SAT_SUB,
     OP_VECTOR_SPLAT,
@@ -2612,6 +2613,94 @@ fn vector_integer_min_max(
     vector_bitselect(inout m, mask, left, right)
 }
 
+// A shuffle that moves whole dwords can be written with `SHUFPS`, which every
+// x86-64 has; `pshufb` needs SSSE3.
+const DWORD_LANE_BYTES: u64 = 4;
+const DWORDS_PER_VECTOR: u64 = 4;
+// The bits of one of the four picks in a `SHUFPS` immediate.
+const SHUFFLE_PICK_BITS: u64 = 2;
+
+// The dword of the two operands (0 to 7) that each dword of `mask` copies,
+// or `Option::None` if `mask` does not move whole dwords.
+fn dword_picks(in mask: Slice[u8]) -> Option[[u64; 4]] {
+    let mut picks = [0; 4];
+    for k in 0..DWORDS_PER_VECTOR {
+        let first = widen_u64(mask.try_get(k *% DWORD_LANE_BYTES).unwrap_or(0));
+        if (first & (DWORD_LANE_BYTES -% 1)) != 0 {
+            return Option::None;
+        }
+        for j in 1..DWORD_LANE_BYTES {
+            let next = widen_u64(mask.try_get((k *% DWORD_LANE_BYTES) +% j).unwrap_or(0));
+            if next != (first +% j) {
+                return Option::None;
+            }
+        }
+        picks[k] = first / DWORD_LANE_BYTES;
+    }
+    Option::Some(picks)
+}
+
+fn shufps_immediate(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
+    let low = DWORDS_PER_VECTOR -% 1;
+    (first & low)
+        | wrapping_shl_u64(second & low, SHUFFLE_PICK_BITS)
+        | wrapping_shl_u64(third & low, SHUFFLE_PICK_BITS *% 2)
+        | wrapping_shl_u64(fourth & low, SHUFFLE_PICK_BITS *% 3)
+}
+
+// The dword shuffle of `left` and `right` in at most two `SHUFPS`, or
+// `ABSENT` when three dwords come from one operand and one from the other.
+fn x86_dword_shuffle(
+    inout m.{arity, words}: Machine,
+    in picks: [u64; 4],
+    left: u64,
+    right: u64,
+) -> u64 {
+    let mut from_right: u64 = 0;
+    for k in 0..DWORDS_PER_VECTOR {
+        if picks[k] >= DWORDS_PER_VECTOR {
+            from_right = from_right +% 1;
+        }
+    }
+    let immediate = shufps_immediate(picks[0], picks[1], picks[2], picks[3]);
+    let low_right = picks[0] >= DWORDS_PER_VECTOR;
+    let high_right = picks[2] >= DWORDS_PER_VECTOR;
+    if low_right == (picks[1] >= DWORDS_PER_VECTOR)
+        && high_right == (picks[3] >= DWORDS_PER_VECTOR)
+    {
+        // Each half of the result comes from one operand.
+        let low = if low_right { right } else { left };
+        let high = if high_right { right } else { left };
+        return m.append(OP_VECTOR_SHUFFLE_DWORDS, low, high, immediate);
+    }
+    if from_right != 2 {
+        return ABSENT;
+    }
+    // Gather the two dwords of each operand, then put them in place.
+    let mut gathered = [0; 4];
+    let mut at = [0; 4];
+    let mut next_left: u64 = 0;
+    let mut next_right: u64 = 2;
+    for k in 0..DWORDS_PER_VECTOR {
+        if picks[k] >= DWORDS_PER_VECTOR {
+            gathered[next_right] = picks[k];
+            at[k] = next_right;
+            next_right = next_right +% 1;
+        } else {
+            gathered[next_left] = picks[k];
+            at[k] = next_left;
+            next_left = next_left +% 1;
+        }
+    }
+    let both = m.append(
+        OP_VECTOR_SHUFFLE_DWORDS,
+        left,
+        right,
+        shufps_immediate(gathered[0], gathered[1], gathered[2], gathered[3]),
+    );
+    m.append(OP_VECTOR_SHUFFLE_DWORDS, both, both, shufps_immediate(at[0], at[1], at[2], at[3]))
+}
+
 fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -> u64 {
     let lanes = SIMD_BYTES;
     if mask.len() != lanes {
@@ -2650,6 +2739,14 @@ fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -
     }
     if left == right && identity_mod {
         return left;
+    }
+    if m.t.x86 {
+        if let Option::Some(picks) = dword_picks(in mask) {
+            let shuffled = x86_dword_shuffle(inout m, in picks, left, right);
+            if shuffled != ABSENT {
+                return shuffled;
+            }
+        }
     }
     let x86_shuffle = m.has_x86_shuffle();
     if !m.t.aarch64 && !x86_shuffle {

@@ -346,6 +346,16 @@ pub fn decode_buffer() -> ChunkSeq[u32] {
 // time from the payload's bytes. Each row is summed in the order of
 // `dot_chunk` for the same kernel.
 
+// Byte offsets of the FP32 kernels' reads: one pair of elements, two and
+// three pairs, and a group of one element per lane. A kernel reads at the
+// loop counter times one of these, plus a constant or a value fixed before
+// the loop; for reads in that form the compiler checks the range once, ahead
+// of the loop.
+const PAIR_BYTES: u64 = 8;
+const TWO_PAIRS_BYTES: u64 = 16;
+const THREE_PAIRS_BYTES: u64 = 24;
+const LANE_GROUP_BYTES: u64 = 32;
+
 // The products of one row by the scalar kernel: every element in order.
 fn f32_row_scalar(in row: Slice[u8], in x: Slice[f32]) -> f32
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
@@ -353,7 +363,7 @@ fn f32_row_scalar(in row: Slice[u8], in x: Slice[f32]) -> f32
     let mut sum: f32 = 0.0;
     for g in u64_zero()..n / PAIR {
         let i = PAIR *% g;
-        let w = row.read_u64_le(F32_BYTES *% i);
+        let w = row.read_u64_le(PAIR_BYTES *% g);
         sum = sum
             + from_bits_f32(wrapping_u32(w)) * x[i]
             + from_bits_f32(wrapping_u32(bit_shr(w, WORD_BITS))) * x[i +% 1];
@@ -378,10 +388,11 @@ fn f32_row_lanes(in row: Slice[u8], in x: Slice[f32]) -> f32
     let mut l7: f32 = 0.0;
     for g in u64_zero()..n / LANES {
         let i = LANES *% g;
-        let a = row.read_u64_le(F32_BYTES *% i);
-        let b = row.read_u64_le(F32_BYTES *% (i +% 2));
-        let c = row.read_u64_le(F32_BYTES *% (i +% 4));
-        let d = row.read_u64_le(F32_BYTES *% (i +% 6));
+        let at = LANE_GROUP_BYTES *% g;
+        let a = row.read_u64_le(at);
+        let b = row.read_u64_le(at +% PAIR_BYTES);
+        let c = row.read_u64_le(at +% TWO_PAIRS_BYTES);
+        let d = row.read_u64_le(at +% THREE_PAIRS_BYTES);
         l0 = l0 + from_bits_f32(wrapping_u32(a)) * x[i];
         l1 = l1 + from_bits_f32(wrapping_u32(bit_shr(a, WORD_BITS))) * x[i +% 1];
         l2 = l2 + from_bits_f32(wrapping_u32(b)) * x[i +% 2];
@@ -422,6 +433,8 @@ fn f32_rows_scalar(in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let n = x.len();
     let stride = F32_BYTES *% n;
+    let two_rows = 2 *% stride;
+    let three_rows = 3 *% stride;
     let mut s0: f32 = 0.0;
     let mut s1: f32 = 0.0;
     let mut s2: f32 = 0.0;
@@ -430,11 +443,11 @@ fn f32_rows_scalar(in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
         let i = PAIR *% g;
         let v = x[i];
         let v1 = x[i +% 1];
-        let at = F32_BYTES *% i;
+        let at = PAIR_BYTES *% g;
         let a = rows.read_u64_le(at);
         let b = rows.read_u64_le(stride +% at);
-        let c = rows.read_u64_le(2 *% stride +% at);
-        let d = rows.read_u64_le(3 *% stride +% at);
+        let c = rows.read_u64_le(two_rows +% at);
+        let d = rows.read_u64_le(three_rows +% at);
         s0 = s0
             + from_bits_f32(wrapping_u32(a)) * v
             + from_bits_f32(wrapping_u32(bit_shr(a, WORD_BITS))) * v1;

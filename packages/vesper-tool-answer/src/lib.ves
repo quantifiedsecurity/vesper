@@ -54,8 +54,6 @@ const SIX_BITS: u64 = 63;
 const SIX_SHIFT: u64 = 6;
 const TWELVE_SHIFT: u64 = 12;
 const EIGHTEEN_SHIFT: u64 = 18;
-// A value that cannot end anywhere: what a scan of a malformed value gives.
-const NO_END: u64 = 18446744073709551615;
 const TRUE_TEXT: Str = "true";
 const FALSE_TEXT: Str = "false";
 
@@ -83,16 +81,16 @@ fn skip_blank(in t: Slice[u8], from: u64) -> u64 {
     }
 }
 
-// The end of the string whose opening quote is at `open`.
-fn string_end(in t: Slice[u8], open: u64) -> u64 {
+// The end of the string whose opening quote is at `open`; `None` when it has no closing quote.
+fn string_end(in t: Slice[u8], open: u64) -> Option[u64] {
     let mut p = inc(open);
     loop {
         if p >= t.len() {
-            break NO_END;
+            break Option::None;
         }
         let c = byte_at(in t, p);
         if c == QUOTE {
-            break inc(p);
+            break Option::Some(inc(p));
         }
         if c == BACKSLASH {
             p = p +% 2;
@@ -102,10 +100,10 @@ fn string_end(in t: Slice[u8], open: u64) -> u64 {
     }
 }
 
-// The end of the value that starts at `at` (not blank), or `NO_END`.
-fn value_end(in t: Slice[u8], at: u64) -> u64 {
+// The end of the value that starts at `at` (not blank); `None` when the value is malformed.
+fn value_end(in t: Slice[u8], at: u64) -> Option[u64] {
     if at >= t.len() {
-        return NO_END;
+        return Option::None;
     }
     let first = byte_at(in t, at);
     if first == QUOTE {
@@ -116,15 +114,16 @@ fn value_end(in t: Slice[u8], at: u64) -> u64 {
         let mut p = at;
         return loop {
             if p >= t.len() {
-                break NO_END;
+                break Option::None;
             }
             let c = byte_at(in t, p);
             if c == QUOTE {
-                let e = string_end(in t, p);
-                if e == NO_END {
-                    break NO_END;
+                match string_end(in t, p) {
+                    Option::Some(e) => {
+                        p = e;
+                    },
+                    Option::None => break Option::None,
                 }
-                p = e;
             } else {
                 if c == OPEN_OBJECT || c == OPEN_ARRAY {
                     depth = inc(depth);
@@ -133,7 +132,7 @@ fn value_end(in t: Slice[u8], at: u64) -> u64 {
                 }
                 p = inc(p);
                 if depth == 0 {
-                    break p;
+                    break Option::Some(p);
                 }
             }
         };
@@ -141,11 +140,11 @@ fn value_end(in t: Slice[u8], at: u64) -> u64 {
     let mut p = at;
     loop {
         if p >= t.len() {
-            break p;
+            break Option::Some(p);
         }
         let c = byte_at(in t, p);
         if c == COMMA || c == CLOSE_OBJECT || c == CLOSE_ARRAY || is_blank(c) {
-            break p;
+            break Option::Some(p);
         }
         p = inc(p);
     }
@@ -173,11 +172,10 @@ pub fn is_object(in t: Slice[u8]) -> bool {
     if start >= t.len() || byte_at(in t, start) != OPEN_OBJECT {
         return false;
     }
-    let end = value_end(in t, start);
-    if end == NO_END {
-        return false;
+    match value_end(in t, start) {
+        Option::Some(end) => skip_blank(in t, end) >= t.len(),
+        Option::None => false,
     }
-    skip_blank(in t, end) >= t.len()
 }
 
 // Member `key` of the top-level object `t`: where its value is.
@@ -191,19 +189,19 @@ pub fn member(in t: Slice[u8], in key: Str) -> Option[Span] {
         if p >= t.len() || byte_at(in t, p) != QUOTE {
             break Option::None;
         }
-        let key_end = string_end(in t, p);
-        if key_end == NO_END {
-            break Option::None;
-        }
+        let key_end = match string_end(in t, p) {
+            Option::Some(e) => e,
+            Option::None => break Option::None,
+        };
         let colon = skip_blank(in t, key_end);
         if colon >= t.len() || byte_at(in t, colon) != COLON {
             break Option::None;
         }
         let value_start = skip_blank(in t, inc(colon));
-        let end = value_end(in t, value_start);
-        if end == NO_END {
-            break Option::None;
-        }
+        let end = match value_end(in t, value_start) {
+            Option::Some(e) => e,
+            Option::None => break Option::None,
+        };
         if key_is(in t, p, key_end, in key) {
             break Option::Some(Span { start: value_start, end });
         }
@@ -402,11 +400,10 @@ pub fn first_element(in t: Slice[u8], s: Span) -> Option[Span] {
     if at >= s.end || byte_at(in t, at) == CLOSE_ARRAY {
         return Option::None;
     }
-    let end = value_end(in t, at);
-    if end == NO_END {
-        return Option::None;
+    match value_end(in t, at) {
+        Option::Some(end) => Option::Some(Span { start: at, end }),
+        Option::None => Option::None,
     }
-    Option::Some(Span { start: at, end })
 }
 
 // The element after `prev` of the array whose value ends at `array_end`.
@@ -419,11 +416,10 @@ pub fn next_element(in t: Slice[u8], prev: Span, array_end: u64) -> Option[Span]
     if at >= array_end || byte_at(in t, at) == CLOSE_ARRAY {
         return Option::None;
     }
-    let end = value_end(in t, at);
-    if end == NO_END {
-        return Option::None;
+    match value_end(in t, at) {
+        Option::Some(end) => Option::Some(Span { start: at, end }),
+        Option::None => Option::None,
     }
-    Option::Some(Span { start: at, end })
 }
 
 // How many elements the array value `s` has.

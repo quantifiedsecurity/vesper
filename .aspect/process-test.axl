@@ -1,6 +1,12 @@
 """Verify native command construction and exit status handling."""
 
-load("./lib/process.axl", "available_memory_mib", "capture", "command", "cpu_count", "exit_code", "memory_capped_workers", "run_pool", "scratch_dir", "wasmtime_memory_args")
+load("./lib/process.axl", "available_memory_mib", "capture", "command", "cpu_count", "exit_code", "memory_capped_workers", "run_pool", "run_pool_spooled", "scratch_dir", "wasmtime_memory_args")
+
+# What a Linux pipe holds, and enough long missing paths that `ls` names more
+# than that on stderr.
+_PIPE_BYTES = 64 * 1024
+_MISSING_STEM = "no-such-entry-" + "x" * 100 + "-"
+_MISSING_PATHS = 1000
 
 def _equal(actual, expected):
     if actual != expected:
@@ -58,6 +64,18 @@ def _test(ctx):
     _equal([r.stdout for r in spooled], ["alpha", "beta"])
     _equal(ctx.std.fs.exists(spool + "/0.out"), False)
     _equal(ctx.std.fs.exists(spool + "/1.out"), False)
+    # A failing child that prints more than a pipe holds (64 KiB on Linux)
+    # ends, and its output is kept: `ls` names each missing path on stderr.
+    missing = [root + "/" + _MISSING_STEM + str(n) for n in range(_MISSING_PATHS)]
+
+    def noisy(_idx, paths):
+        return command(ctx, "ls", paths, root)
+
+    failed = run_pool_spooled(ctx, [missing, missing], 2, noisy)
+    for result in failed:
+        _equal(result.status.success, False)
+        _equal(len(result.stderr) > _PIPE_BYTES, True)
+        _equal(_MISSING_STEM + str(_MISSING_PATHS - 1) in result.stderr, True)
     return 0
 
 aspect_unit = task(

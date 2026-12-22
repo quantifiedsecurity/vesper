@@ -39,6 +39,7 @@ use self::machine::{
     OP_BRANCH_TABLE,
     OP_BRANCH_TABLE_TARGET,
     OP_BRANCH_ZERO,
+    OP_CONSTANT,
     OP_EARLY_RETURN,
     OP_EDGE_LABEL,
     OP_FLOAT_RETURN,
@@ -61,11 +62,13 @@ use self::machine::{
     WIDE_INTEGER_CELLS,
     WINDOWS_ABI,
     aarch64_arguments,
+    constant_bits,
     copy_u64s,
     copy_u8s,
     copy_values,
     entry_values,
     float_width,
+    integer_bits,
     integer_return_cells,
     integer_width,
     layout_has_stack,
@@ -79,7 +82,7 @@ use self::machine::{
     x86_argument_cells,
 };
 use self::machine_ops::{direct_call, emit_block, stack_store_op};
-use self::types::{TY_I128, TY_I32};
+use self::types::{TY_I128, TY_I32, TY_I64};
 
 // How a linear path ends (`PathExit`).
 const EXIT_NONE: u64 = 0;
@@ -93,6 +96,14 @@ const ALIGN_SHIFT_LIMIT: u32 = 64;
 const HASH_MULTIPLIER: u64 = 11400714819323198485;
 const HASH_FOLD_SHIFT: u32 = 32;
 const GROUP_KEY_SHIFT: u32 = 32;
+// The depth-first walk's marks.
+const NOT_VISITED: u8 = 0;
+const ON_PATH: u8 = 1;
+const LEFT_PATH: u8 = 2;
+// An access one loop deeper weighs `2^LOOP_WEIGHT_SHIFT` times as much, up to
+// `MAX_WEIGHED_DEPTH` loops.
+const LOOP_WEIGHT_SHIFT: u32 = 3;
+const MAX_WEIGHED_DEPTH: u32 = 6;
 
 // A lowered program (`IntegerProgram`) and the linear fallback that
 // `integer_program` keeps when it prefers the labeled form.
@@ -600,7 +611,7 @@ fn store_cfg_value(
         let second = m.append(OP_STACK_STORE_QWORD, high, slot, offset +% CFG_HOME_BYTES);
         return true;
     }
-    let op = stack_store_op(ty);
+    let op = stack_store_op(cell_type(ty));
     if op == ABSENT {
         return false;
     }
@@ -693,6 +704,22 @@ struct Cfg {
     home_bytes: u64,
 }
 
+fn new_cfg(nblocks: u64, nvalues: u64) -> Cfg {
+    Cfg {
+        order: ChunkSeq::new[u32](),
+        labels: filled_u64(nblocks, ABSENT),
+        preds: Csr { start: ChunkSeq::new[u64](), items: ChunkSeq::new[u32]() },
+        groups: filled_u32(nblocks, NONE),
+        continuation: filled_u32(nblocks, NONE),
+        label_count: 0,
+        home_values: ChunkSeq::new[u32](),
+        in_group: ChunkSeq::new[u32](),
+        in_value: ChunkSeq::new[u32](),
+        homes: filled_u64(nvalues, ABSENT),
+        home_bytes: 0,
+    }
+}
+
 // The breadth-first order, labels and predecessors; false when the
 // lowering declines.
 fn cfg_order(
@@ -765,6 +792,23 @@ fn mark_home(inout c.{home_values}: Cfg, inout needs: ChunkSeq[u8], value: u32) 
     }
 }
 
+// Whether `v` is an integer constant of one machine word.
+fn is_integer_constant(in f: Func, v: u32) -> bool {
+    let (known, _) = constant_bits(in f, v);
+    known && is_word_integer(f.value_type(v))
+}
+
+// Whether a value of type `ty` is an integer that fits one register.
+fn is_word_integer(ty: u32) -> bool {
+    ty != TY_I128 && !vector_type(ty) && integer_width(ty) != 0
+}
+
+// The type a home cell holds. Every one-register integer is stored as a whole
+// word, so all of them share cells and any of them can sit in a register cell.
+fn cell_type(ty: u32) -> u32 {
+    if is_word_integer(ty) { TY_I64 } else { ty }
+}
+
 // One operand of an instruction in `block`: it needs a home when another
 // group defines it, or when it is a parameter of a non-entry group head.
 fn cfg_operand(
@@ -789,7 +833,10 @@ fn cfg_operand(
     if def_group != group || (parameter && def == group && group != entry) {
         let key = wrapping_shl_u64(w(group), GROUP_KEY_SHIFT) | w(arg);
         if seen.insert(key) {
-            mark_home(inout c, inout needs, arg);
+            // A group that reads an integer constant emits it again.
+            if !is_integer_constant(in f, arg) {
+                mark_home(inout c, inout needs, arg);
+            }
             c.in_group.push(group);
             c.in_value.push(arg);
         }
@@ -849,6 +896,134 @@ fn cfg_incoming(
     true
 }
 
+// Adds to `depth` one level for every block of each natural loop.
+fn loop_depths(
+    in f: Func,
+    entry: u32,
+    in preds: Csr,
+    inout work.{ids}: WorkVectors,
+) -> ChunkSeq[u32] {
+    let nblocks = f.nblocks();
+    let mut depth = filled_u32(nblocks, 0);
+    // Depth first: a successor still on the path closes a loop.
+    let mut state = filled_u8(nblocks);
+    let mut path = take_vector[u32](inout work.ids);
+    let mut next = filled_u64(nblocks, 0);
+    let mut headers = take_vector[u32](inout work.ids);
+    let mut latches = take_vector[u32](inout work.ids);
+    path.push(entry);
+    let entered = state.try_set(w(entry), ON_PATH);
+    loop {
+        if path.is_empty() {
+            break;
+        }
+        let block = u32_at(in path, path.len() -% 1);
+        let end = f.last_inst(block);
+        let at = u64_at(in next.as_slice(), w(block));
+        if end == NONE || at >= w(f.ndests(end)) {
+            let left = state.try_set(w(block), LEFT_PATH);
+            let _ = path.pop();
+            continue;
+        }
+        set_u64(inout next, w(block), at +% 1);
+        let target = f.dest(f.dest_id(end, n32(at))).block;
+        let seen = state.try_get(w(target)).unwrap_or(LEFT_PATH);
+        if seen == NOT_VISITED {
+            let entered = state.try_set(w(target), ON_PATH);
+            path.push(target);
+        } else if seen == ON_PATH {
+            headers.push(target);
+            latches.push(block);
+        }
+    }
+    // A loop is its header and every block that reaches a latch without it.
+    let back = csr(nblocks, in headers, in latches);
+    let mut member = filled_u32(nblocks, NONE);
+    let mut pending = take_vector[u32](inout work.ids);
+    for header in 0..nblocks {
+        let h = n32(header);
+        if back.count(h) == 0 {
+            continue;
+        }
+        set_u32(inout member, header, h);
+        set_u32(inout depth, header, u32_at(in depth, header) +% 1);
+        for k in 0..back.count(h) {
+            pending.push(back.item(h, k));
+        }
+        loop {
+            let b = match pending.pop() {
+                Option::Some(b) => b,
+                Option::None => break,
+            };
+            if u32_at(in member, w(b)) == h {
+                continue;
+            }
+            set_u32(inout member, w(b), h);
+            set_u32(inout depth, w(b), u32_at(in depth, w(b)) +% 1);
+            for k in 0..preds.count(b) {
+                pending.push(preds.item(b, k));
+            }
+        }
+    }
+    return_vector(inout work.ids, sink pending);
+    return_vector(inout work.ids, sink latches);
+    return_vector(inout work.ids, sink headers);
+    return_vector(inout work.ids, sink path);
+    depth
+}
+
+// How much one access in a block of loop depth `depth` counts.
+fn access_weight(depth: u32) -> u64 {
+    let levels = if depth < MAX_WEIGHED_DEPTH {
+        depth
+    } else {
+        MAX_WEIGHED_DEPTH
+    };
+    wrapping_shl_u64(1, levels *% LOOP_WEIGHT_SHIFT)
+}
+
+// The home values, those accessed most often inside loops first. The first
+// cells are the ones the encoder keeps in registers.
+fn by_weight(in f: Func, entry: u32, in c: Cfg, inout work.{ids}: WorkVectors) -> ChunkSeq[u32] {
+    let depth = loop_depths(in f, entry, in c.preds, inout work);
+    let mut weight = filled_u64(f.nvalues(), 0);
+    for k in 0..c.in_value.len() {
+        let value = w(u32_at(in c.in_value, k));
+        let group = w(u32_at(in c.in_group, k));
+        let more = access_weight(u32_at(in depth, group));
+        set_u64(inout weight, value, u64_at(in weight.as_slice(), value) +% more);
+    }
+    // The stores: after the definition, or on every edge into a parameter.
+    for k in 0..c.home_values.len() {
+        let value = u32_at(in c.home_values, k);
+        let def = owner(in f, value);
+        if def == NONE {
+            continue;
+        }
+        let mut more: u64 = 0;
+        if f.val(value).kind == ValKind::Param {
+            for p in 0..c.preds.count(def) {
+                more = more +% access_weight(u32_at(in depth, w(c.preds.item(def, p))));
+            }
+        } else {
+            more = access_weight(u32_at(in depth, w(def)));
+        }
+        set_u64(inout weight, w(value), u64_at(in weight.as_slice(), w(value)) +% more);
+    }
+    // Stable by the weight's highest bit, heaviest first.
+    let mut ordered = ChunkSeq::with_capacity[u32](c.home_values.len());
+    for r in 0..WORD_BITS {
+        for k in 0..c.home_values.len() {
+            let value = u32_at(in c.home_values, k);
+            let total = u64_at(in weight.as_slice(), w(value)) | 1;
+            if widen_u64(leading_zeros_u64(total)) == r {
+                ordered.push(value);
+            }
+        }
+    }
+    ordered
+}
+
 // Gives each home value a run of frame cells that no other value with an
 // overlapping lifetime holds.
 fn cfg_homes(
@@ -881,7 +1056,7 @@ fn cfg_homes(
     let mut live = filled_u64(stride, 0);
     for h in 0..c.home_values.len() {
         let value = u32_at(in c.home_values, h);
-        let ty = f.value_type(value);
+        let ty = cell_type(f.value_type(value));
         let mut width: u64 = 1;
         if ty == TY_I128 || vector_type(ty) {
             width = WIDE_INTEGER_CELLS;
@@ -1008,7 +1183,13 @@ fn cfg_reload(
     sort_u32(inout sorted);
     for k in 0..sorted.len() {
         let value = u32_at(in sorted, k);
-        let ty = f.value_type(value);
+        if is_integer_constant(in f, value) {
+            let (_, bits) = constant_bits(in f, value);
+            let word = integer_bits(bits, f.value_type(value));
+            values.set_lo(value, m.append(OP_CONSTANT, word, 0, 0));
+            continue;
+        }
+        let ty = cell_type(f.value_type(value));
         let offset = u64_at(in c.homes.as_slice(), w(value));
         if offset == ABSENT {
             return false;
@@ -1242,19 +1423,7 @@ fn cfg_group(
 // operands live in frame homes.
 fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     let nblocks = f.nblocks();
-    let mut c = Cfg {
-        order: ChunkSeq::new[u32](),
-        labels: filled_u64(nblocks, ABSENT),
-        preds: Csr { start: ChunkSeq::new[u64](), items: ChunkSeq::new[u32]() },
-        groups: filled_u32(nblocks, NONE),
-        continuation: filled_u32(nblocks, NONE),
-        label_count: 0,
-        home_values: ChunkSeq::new[u32](),
-        in_group: ChunkSeq::new[u32](),
-        in_value: ChunkSeq::new[u32](),
-        homes: filled_u64(f.nvalues(), ABSENT),
-        home_bytes: 0,
-    };
+    let mut c = new_cfg(nblocks, f.nvalues());
     if !cfg_order(in f, entry, inout c, inout m.work) {
         return false;
     }
@@ -1262,6 +1431,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if !cfg_incoming(in f, entry, inout c) {
         return false;
     }
+    c.home_values = by_weight(in f, entry, in c, inout m.work);
     if !cfg_homes(in f, inout m.work, inout c, m.t.x86) {
         return false;
     }
@@ -1695,6 +1865,82 @@ test {
             && u64_at(in words.as_slice(), 1) == 1
             && u64_at(in live.as_slice(), 0) == (1 | wrapping_shl_u64(1, n32(last)))
             && u64_at(in live.as_slice(), 1) == 1
+    }
+
+    // An outer loop around an inner one: entry, outer, inner, latch, exit.
+    fn test_loop_depths_count_each_enclosing_loop() -> bool {
+        let params = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut builder = new_builder(sig, in params.as_slice());
+        let entry = builder.create_block();
+        let outer = builder.create_block();
+        let inner = builder.create_block();
+        let latch = builder.create_block();
+        let exit = builder.create_block();
+        let empty = ChunkSeq::new[u32]();
+        builder.switch_to_block(entry);
+        builder.jump(outer, in empty.as_slice());
+        builder.switch_to_block(outer);
+        builder.jump(inner, in empty.as_slice());
+        builder.switch_to_block(inner);
+        let again = builder.iconst(TY_I8, 0);
+        builder.brif(again, inner, in empty.as_slice(), latch, in empty.as_slice());
+        builder.switch_to_block(latch);
+        let around = builder.iconst(TY_I8, 0);
+        builder.brif(around, outer, in empty.as_slice(), exit, in empty.as_slice());
+        builder.switch_to_block(exit);
+        builder.return_(in empty.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let mut c = new_cfg(f.nblocks(), f.nvalues());
+        let mut work = work_vectors();
+        if !cfg_order(in f, entry, inout c, inout work) {
+            return false;
+        }
+        let depth = loop_depths(in f, entry, in c.preds, inout work);
+        u32_at(in depth, w(entry)) == 0
+            && u32_at(in depth, w(outer)) == 1
+            && u32_at(in depth, w(inner)) == 2
+            && u32_at(in depth, w(latch)) == 1
+            && u32_at(in depth, w(exit)) == 0
+    }
+
+    // A constant read in another block is emitted there again, so it takes
+    // no frame cell.
+    fn test_constants_read_across_blocks_take_no_home() -> bool {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(sig, in abi.as_slice());
+        let entry = builder.create_block();
+        let left = builder.create_block();
+        let right = builder.create_block();
+        let empty = ChunkSeq::new[u32]();
+        let mut results = ChunkSeq::new[u32]();
+        builder.switch_to_block(entry);
+        let constant = builder.iconst(TY_I64, 7);
+        let condition = builder.iconst(TY_I8, 0);
+        results.push(constant);
+        builder.brif(condition, left, in empty.as_slice(), right, in empty.as_slice());
+        builder.switch_to_block(left);
+        builder.return_(in results.as_slice());
+        builder.switch_to_block(right);
+        builder.return_(in results.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let mut c = new_cfg(f.nblocks(), f.nvalues());
+        let mut work = work_vectors();
+        if !cfg_order(in f, entry, inout c, inout work) {
+            return false;
+        }
+        cfg_groups(in f, inout c);
+        cfg_incoming(in f, entry, inout c) && c.in_value.len() == 2 && c.home_values.is_empty()
     }
 
     // Keep one word more than a page live across a back edge. The landing

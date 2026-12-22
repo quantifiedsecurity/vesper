@@ -15,7 +15,10 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/check-collect::name_text;
+use @vesper/check-data::names::region_handle_operation;
 use @vesper/check-data::types::TyPass;
+use @vesper/front::parse::MODE_PINNED_BIT;
 use self::gate_diagnostic::GateReason;
 use self::ghost::{PAIR_WORDS, argument, erased, marked};
 use self::ghost_purity::{
@@ -30,7 +33,7 @@ use self::index_binders::generic_name;
 use self::modal_builtins::{definitely_contended, destination, operand};
 use self::modal_flow::visit;
 use self::modal_projection::constructor;
-use self::modal_resolve::{check_arguments, resolve};
+use self::modal_resolve::{bound_fn, check_arguments, resolve};
 use self::modal_rows::{generic_result, generic_signature, generic_source};
 use self::modal_signatures::{contract, signature_error, typed_contract};
 use self::modal_state::{Flow, ProofCall, Value, fail, find_local, plain, scoped_facts, scoped_type};
@@ -52,6 +55,34 @@ use self::modes_4axis::{
 use self::unknown_types::{fn_node, param_node};
 
 const FFI_EFFECT_NAME: Str = "Ffi";
+// The effect a region scope and a region parameter give their label.
+const REGION_EFFECT_NAME: Str = "Region";
+
+// Whether `target` is `label.operation` on a region, for an operation whose
+// result is a handle into it.
+fn region_handle_call(in a: Ast, in s: Flow, target: ExprNode) -> bool {
+    if target.kind != EX_FIELD {
+        return false;
+    }
+    let receiver = expr_at(in a, target.a);
+    if receiver.kind != EX_NAME || find_local(in s, receiver.a) < s.locals.len() {
+        return false;
+    }
+    let operation = name_text(in a, target.b);
+    if !region_handle_operation(in operation.as_str()) {
+        return false;
+    }
+    let region = symbol(in a, REGION_EFFECT_NAME);
+    for i in 0..a.effect_nodes.len() {
+        let id = idx_from_raw[EffectNode](wrapping_u32(i));
+        if let Option::Some(effect) = a.effect_nodes.get(id) {
+            if effect.label == receiver.a && effect.name == region {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn has_ffi_effect(in a: Ast, effects: u32) -> bool {
     let ffi = symbol(in a, FFI_EFFECT_NAME);
@@ -137,7 +168,7 @@ pub fn call(
     let seal = name != none() && name == symbol(in a, SEAL);
     let open = name != none() && name == symbol(in a, OPEN);
     let (id, receiver, indirect) = resolve(in a, in g, inout s, e, ghost, seal || open);
-    let mut f = fn_node(in a, id);
+    let mut f = bound_fn(in a, id);
     if id != none() && list_len(in a, f.generics) == 0 {
         // A method without its own parameters is generic in its `impl`'s.
         let owner = impl_generics(in a, id);
@@ -148,7 +179,7 @@ pub fn call(
     if id == none() {
         // A function type or closure is written in the caller's scope, so its
         // parameter types name the caller's type parameters and bounds.
-        let caller = fn_node(in a, s.owner);
+        let caller = bound_fn(in a, s.owner);
         f.name = caller.name;
         f.generics = caller.generics;
     }
@@ -207,6 +238,9 @@ pub fn call(
         scoped_type(in a, in g, f.result, f.generics)
     };
     result.bits = result.bits | (bound(in a, f.name, result.name) & RESTRICTED);
+    if id == none() && region_handle_call(in a, in s, target) {
+        result.bits = result.bits | MODE_PINNED_BIT;
+    }
     if indirect.closure != none() {
         result.bits = result.bits | indirect.payload_bits;
     }
@@ -308,7 +342,7 @@ pub fn call(
                 && type_name(in a, base_type(in a, p.ty)) == generic;
             let mut source = v;
             let mut expected = none();
-            let caller = fn_node(in a, s.owner);
+            let caller = bound_fn(in a, s.owner);
             if direct && j < list_len(in a, e.b) {
                 let supplied = list_at(in a, e.b, j);
                 if conflict(v.bits, annotation(in a, supplied)) {

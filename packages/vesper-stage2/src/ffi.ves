@@ -1884,9 +1884,23 @@ pub fn foreign_cpu_refusal(in p: Program, in names: Names, in triple: Slice[u8])
 // Op::Exit stores its target name after the returned value.
 const EXIT_TARGET_OPERAND: u64 = 1;
 
+// The nested graphs' name prefixes (@vesper/place-ir-lower `nested_name`).
+pub const BODY_PREFIX: Str = "$handler_body_";
+pub const CLAUSE_PREFIX: Str = "$handler_clause_";
+const CLOSURE_PREFIX: Str = "$closure_";
+
+// Whether `name` names the graph of a handler body, a handler clause or a
+// closure literal.
+fn is_nested_graph(in names: Names, name: u32) -> bool {
+    names.has_prefix(name, in BODY_PREFIX.as_bytes())
+        || names.has_prefix(name, in CLAUSE_PREFIX.as_bytes())
+        || names.has_prefix(name, in CLOSURE_PREFIX.as_bytes())
+}
+
 // Only build an entry graph when a target mismatch actually exists. A
-// missing root or a nested body whose target is not a direct symbol keeps
-// the whole-program check. The JIT has no object roots and uses it directly.
+// missing root keeps the whole-program check, and the JIT, which has no
+// object roots, uses it directly. A handler or closure literal does not say
+// which graph it runs, so reaching one reaches every nested graph.
 pub fn object_cpu_refusal(
     in p: Program,
     in names: Names,
@@ -1912,6 +1926,7 @@ pub fn object_cpu_refusal(
     let mut end: u64 = 0;
     let mut live = ChunkSeq::new[bool]();
     live.resize(p.insts.len(), false);
+    let mut nested_reached = false;
     for ri in 0..roots.len() {
         let name = w(u32_at(in roots, ri));
         let row = rows.try_get(name).unwrap_or(NONE64);
@@ -1932,8 +1947,18 @@ pub fn object_cpu_refusal(
             let block = p.block(bi);
             for ii in block.i0..(block.i0 +% block.ic) {
                 let inst = p.inst(ii);
-                if inst.op == Op::Handle || inst.op == Op::Closure {
-                    return refusal;
+                if (inst.op == Op::Handle || inst.op == Op::Closure) && !nested_reached {
+                    nested_reached = true;
+                    for ni in 0..queued {
+                        let graph = p.function(ni).name;
+                        if is_nested_graph(in names, graph)
+                            && rows.try_get(w(graph)) == Option::Some(ni)
+                        {
+                            rows.try_set(w(graph), queued);
+                            todo.try_set(end, ni);
+                            end = end +% 1;
+                        }
+                    }
                 }
                 if inst.op == Op::Call {
                     live.try_set(ii, true);

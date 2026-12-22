@@ -70,7 +70,12 @@ use @vesper/ast::generators::{
 use @vesper/ast::lower::fold_integer_suffix_kind;
 use @vesper/check-collect::word32;
 use @vesper/check-collect::codes::I_FN;
-use @vesper/check-data::names::{CONTRACTS_ERASED_NAME, NONZERO_U64_NAME, PULSE_SCOPE};
+use @vesper/check-data::names::{
+    CONTRACTS_ERASED_NAME,
+    NONZERO_U64_NAME,
+    PULSE_SCOPE,
+    SEQUENCE_IS_EMPTY,
+};
 use @vesper/check-data::types::TyPass;
 use @vesper/sundance::terms::{
     Context,
@@ -104,7 +109,10 @@ use @vesper/sundance::terms::{
 };
 use @vesper/sundance::word_proof::opposite;
 use self::ghost::{erased, marked};
-use self::ghost_purity::runtime_ghost_call;
+use self::ghost_purity::{TRY_SET_METHOD, runtime_ghost_call};
+use self::linear::{SEQ_LEN, SEQ_NEW, SEQ_PUSH, SEQ_TRY_GET, SEQ_WITH_CAPACITY};
+use self::modal_builtins::RESIZE;
+use self::modes_4axis::SEQUENCE_NAME;
 use self::pact_ast::NO_BUILTINS;
 use self::source_contracts::{Decision, after, base, before, named, storage};
 use self::update_transfer::{update_competes, update_same_version, update_shared_prefix};
@@ -263,6 +271,13 @@ const BOX_LABEL: u32 = 4294967292;
 const BOX_ARGS: u64 = 1;
 const BOX_TYPE: Str = "Box";
 const BOX_NEW: Str = "Box::new";
+// A `ChunkSeq` of scalars or of a modelled enum holds nothing of its contents in the proof: it
+// is a product of two placeholders, one with this label and one labelled with the element's
+// type. Every element was built with the invariants of its type, so a read is any value of it.
+const SEQ_LABEL: u32 = 4294967291;
+const SEQ_KIDS: u64 = 2;
+// The kid whose label is the element's type.
+const SEQ_ELEMENT_KID: u64 = 1;
 const BOX_PATTERN_WORDS: u64 = 2;
 const BOX_PATTERN_CHILD: u64 = 1;
 const PARALLEL_FOR: Str = "parallel_for";
@@ -507,6 +522,7 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         let held = base(in a, resolve(in a, payload));
         if depth < PRODUCT_DEPTH
             && (typed(type_shape_at(in a, payload, depth +% 1))
+                || enum_of_type_at(in a, held, depth +% 1).is_some()
                 || (!cell_type(in a, held)
                     && type_at(in a, held).kind == TYPE_NAMED
                     && option_payload(in a, held) == none()
@@ -519,6 +535,13 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
     }
     if let Option::Some(_) = enum_of_type_at(in a, plain, depth) {
         return shape(V_PRODUCT, 0);
+    }
+    let element = sequence_element(in a, plain);
+    if element != none() {
+        if sequence_modelled(in a, element, depth +% 1) {
+            return shape(V_PRODUCT, 0);
+        }
+        return unknown_shape();
     }
     if result_type(in a, plain) {
         let ok = result_arg(in a, plain, RESULT_OK_ARG);
@@ -545,6 +568,29 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
 
 fn supported(s: Shape) -> bool {
     typed(s) || s.kind == V_PRODUCT
+}
+
+// The element type of a `ChunkSeq[T]`, none for another type.
+fn sequence_element(in a: Ast, ty: u32) -> u32 {
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_NAMED
+        && list_len(in a, node.b) == 1
+        && named(in a, node.a, in SEQUENCE_NAME)
+    {
+        return list_at(in a, node.b, 0);
+    }
+    none()
+}
+
+// Whether a sequence of `element` is modelled: a scalar or an enum the proof models. An element
+// with a predicate of its own is not, since a write of the plain type would not owe it.
+fn sequence_modelled(in a: Ast, element: u32, depth: u64) -> bool {
+    if depth >= PRODUCT_DEPTH || refined_type(in a, element) {
+        return false;
+    }
+    let plain = base(in a, resolve(in a, element));
+    typed(spelled_shape(in a, type_name(in a, plain)))
+        || enum_of_type_at(in a, plain, depth).is_some()
 }
 
 // A single-variant struct without generics: the only user type with a
@@ -980,9 +1026,10 @@ fn enum_field_ok(in a: Ast, adt: AdtNode, info: EnumInfo, ty: u32, depth: u64) -
     if typed(spelled_shape(in a, type_name(in a, plain))) {
         return true;
     }
+    // A value of an enum was built with its invariants, wherever it came from.
     depth < PRODUCT_DEPTH
         && type_shape_at(in a, held, depth +% 1).kind == V_PRODUCT
-        && !refined_fields(in a, held, 0)
+        && (enum_of_type_at(in a, held, depth +% 1).is_some() || !refined_fields(in a, held, 0))
 }
 
 // Whether the enum is one this pass models: two to ENUM_MAX_VARIANTS variants, no row
@@ -1879,14 +1926,13 @@ fn evaluate(
 
 // `None`: no value, with a placeholder payload that settles to the type's width. A unit
 // variant of a modelled enum is the same kind of value.
-fn absent_value(
-    in a: Ast,
-    inout p.{ctx, kids, labels, pending_kids, pending_labels, wires}: Prover,
-    e: ExprNode,
-) -> Val {
+fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
     if !is_none_name(in a, e.a) {
         return match enum_constructor(in a, e.a) {
-            Option::Some(c) => enum_value(in a, inout p, e, c),
+            Option::Some(c) => {
+                let built = enum_value(in a, inout p, e, c);
+                known_value(in a, inout p, built, c)
+            },
             Option::None => unknown(),
         };
     }
@@ -1950,6 +1996,36 @@ fn enum_value(
         return unknown();
     }
     enum_pack(in a, inout p, c, in items.as_slice())
+}
+
+// A constructed value of a sentinel enum: the enum has no generic parameters, so the slot of
+// the payload it may not hold takes a value of its type at once, and the value can be bound or
+// stored without a written type. Another enum keeps the placeholder until a type is written, so
+// that a join takes the other side's value in its place.
+fn known_value(in a: Ast, inout p: Prover, v: Val, c: Ctor) -> Val {
+    match enum_adt(in a, c.info) {
+        Option::Some(adt) => {
+            if v.kind == V_UNKNOWN || !sentinel_sum(in a, adt) {
+                v
+            } else {
+                enum_settle(in a, inout p, v, c.info, 0)
+            }
+        },
+        Option::None => unknown(),
+    }
+}
+
+// Whether `adt` is a sentinel enum. Lowering records each sentinel as a constant inside the
+// declaration, where source cannot write one.
+fn sentinel_sum(in a: Ast, adt: AdtNode) -> bool {
+    for i in 0..a.constants.len() {
+        if let Option::Some(c) = a.constants.try_get(i) {
+            if adt.start <= c.start && c.end <= adt.end {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // A field value as the field's type: a scalar takes its width, a product has its elements.
@@ -2055,7 +2131,8 @@ fn enum_call(
         }
         items.push(item);
     }
-    enum_pack(in a, inout p, c, in items.as_slice())
+    let built = enum_pack(in a, inout p, c, in items.as_slice());
+    known_value(in a, inout p, built, c)
 }
 
 // `Variant { name: e, .. }` of a modelled enum.
@@ -2122,7 +2199,8 @@ fn enum_struct(
         }
         let _ = items.try_set(slot, item);
     }
-    enum_pack(in a, inout p, c, in items.as_slice())
+    let built = enum_pack(in a, inout p, c, in items.as_slice());
+    known_value(in a, inout p, built, c)
 }
 
 // `Some(e)`: a value, whose type the context settles.
@@ -2878,6 +2956,13 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
     }
     if let Option::Some(info) = enum_of_type_at(in a, ty, depth) {
         return enum_settle(in a, inout p, v, info, depth);
+    }
+    let element = sequence_element(in a, ty);
+    if element != none() {
+        if s.kind != V_PRODUCT || !is_sequence(in p, v) {
+            return unknown();
+        }
+        return sequence_value(inout p, element);
     }
     if result_type(in a, ty) {
         if s.kind != V_PRODUCT
@@ -3905,6 +3990,12 @@ fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
     }
     if let Option::Some(info) = enum_of_type_at(in a, ty, depth) {
         return enum_fresh(in a, inout p, info, depth);
+    }
+    if sequence_element(in a, ty) != none() {
+        if s.kind != V_PRODUCT {
+            return unknown();
+        }
+        return sequence_value(inout p, sequence_element(in a, ty));
     }
     if result_type(in a, ty) {
         if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
@@ -6041,6 +6132,10 @@ fn call_modelled(
 ) -> Val {
     let callee = expr_at(in a, e.a);
     if callee.kind == EX_FIELD {
+        let element = sequence_receiver(in a, in p, in fr, callee.a);
+        if element != none() {
+            return sequence_method(in a, inout p, inout fr, in entry, e, callee, element, depth);
+        }
         let ty = receiver_type(in a, callee.a, in fr, p.start, p.end, 0);
         return match inherent_method(in a, ty, callee.b) {
             Option::Some(method) => {
@@ -6058,6 +6153,9 @@ fn call_modelled(
     // A binding of the same name is what the call reaches, not the function.
     if lookup(in fr.locals, callee.a) != fr.locals.len() {
         return unknown();
+    }
+    if named(in a, callee.a, in SEQ_NEW) || named(in a, callee.a, in SEQ_WITH_CAPACITY) {
+        return sequence_new(in a, inout p, inout fr, in entry, e, depth);
     }
     // The standard library's scope is modelled whether or not its source is
     // part of the module (a package that depends on std core carries it).
@@ -6115,6 +6213,169 @@ fn call_modelled(
 }
 
 // A call of `method`, on `receiver` when the call is written `receiver.name(..)`.
+fn is_sequence(in p: Prover, v: Val) -> bool {
+    v.kind == V_PRODUCT && v.width == SEQ_KIDS && p.labels.try_get(v.at) == Option::Some(SEQ_LABEL)
+}
+
+// A sequence of `element`, none while no written type names one.
+fn sequence_value(
+    inout p.{ctx, kids, labels, pending_kids, pending_labels, wires}: Prover,
+    element: u32,
+) -> Val {
+    let mark = p.pending_kids.len();
+    let marker = fresh_val(inout p, shape(KIND_BOOL, 1));
+    let elements = fresh_val(inout p, shape(KIND_BOOL, 1));
+    if marker.kind == V_UNKNOWN || elements.kind == V_UNKNOWN {
+        return unknown();
+    }
+    p.pending_kids.push(marker);
+    p.pending_labels.push(SEQ_LABEL);
+    p.pending_kids.push(elements);
+    p.pending_labels.push(element);
+    make_product(inout p, mark)
+}
+
+// The element type of the sequence at the place `id`, none when it holds no sequence whose
+// element type is known.
+fn sequence_receiver(in a: Ast, in p: Prover, in fr: Frame, id: u32) -> u32 {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, id, inout steps);
+    if root == none() {
+        return none();
+    }
+    let held = match fr.locals.try_get(lookup(in fr.locals, root)) {
+        Option::Some(l) => project(in p, l.val, in steps),
+        Option::None => return none(),
+    };
+    if !is_sequence(in p, held) {
+        return none();
+    }
+    p.labels.try_get(held.at +% SEQ_ELEMENT_KID).unwrap_or(none())
+}
+
+// Argument `i` of the call `e` as an index or a length.
+fn sequence_index(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    i: u64,
+    depth: u64,
+) -> bool {
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let word = shape(KIND_UNSIGNED, DOUBLE_BITS);
+    let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, word, depth);
+    !p.declined && same_shape(shape_of(fit(inout p, value, word)), word)
+}
+
+// Argument `i` of the call `e` as a value stored in a sequence of `element`.
+fn sequence_store(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    i: u64,
+    element: u32,
+    depth: u64,
+) -> bool {
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let want = type_shape(in a, element);
+    let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, want, depth);
+    !p.declined && settle(in a, inout p, value, element, 0).kind != V_UNKNOWN
+}
+
+// `ChunkSeq::new` or `with_capacity`: the element is the call's type argument, or the type of
+// what the value is bound to.
+fn sequence_new(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64,
+) -> Val {
+    let element = if list_len(in a, e.b) == 1 {
+        list_at(in a, e.b, 0)
+    } else {
+        none()
+    };
+    if element != none() && !sequence_modelled(in a, element, 0) {
+        return unknown();
+    }
+    for i in 0..list_len(in a, e.c) {
+        if !sequence_index(in a, inout p, inout fr, in entry, e, i, depth) {
+            return unknown();
+        }
+    }
+    sequence_value(inout p, element)
+}
+
+// A builtin method of a sequence. The contents are not tracked, so a write only has to store a
+// value of the element type and a read is any such value.
+fn sequence_method(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    callee: ExprNode,
+    element: u32,
+    depth: u64,
+) -> Val {
+    if explicit_receiver_pass(callee) {
+        return unknown();
+    }
+    let method = callee.b;
+    let count = list_len(in a, e.c);
+    if count == 0 && named(in a, method, in SEQ_LEN) {
+        return fresh_val(inout p, shape(KIND_UNSIGNED, DOUBLE_BITS));
+    }
+    if count == 0 && named(in a, method, in SEQUENCE_IS_EMPTY) {
+        return fresh_val(inout p, shape(KIND_BOOL, 1));
+    }
+    if count == 1 && named(in a, method, in SEQ_PUSH) {
+        if !sequence_store(in a, inout p, inout fr, in entry, e, 0, element, depth) {
+            return unknown();
+        }
+        return unit();
+    }
+    if count == 1 && named(in a, method, in SEQ_TRY_GET) {
+        if !sequence_index(in a, inout p, inout fr, in entry, e, 0, depth) {
+            return unknown();
+        }
+        let present = fresh_val(inout p, shape(KIND_BOOL, 1));
+        let item = fresh_typed(in a, inout p, element, 0);
+        // The element's variants carry their predicates, as any value from outside does.
+        if present.kind == V_UNKNOWN
+            || item.kind == V_UNKNOWN
+            || !assume_fields(in a, inout p, fr.reach, item, element, 0)
+        {
+            return unknown();
+        }
+        return option_pack(inout p, present, item);
+    }
+    if count == 2 && (named(in a, method, in TRY_SET_METHOD) || named(in a, method, in RESIZE)) {
+        if !sequence_index(in a, inout p, inout fr, in entry, e, 0, depth)
+            || !sequence_store(in a, inout p, inout fr, in entry, e, 1, element, depth)
+        {
+            return unknown();
+        }
+        if named(in a, method, in RESIZE) {
+            return unit();
+        }
+        return fresh_val(inout p, shape(KIND_BOOL, 1));
+    }
+    unknown()
+}
+
 fn method_call(
     in a: Ast,
     inout p: Prover,

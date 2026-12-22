@@ -699,14 +699,19 @@ fn by_value(pass: u64) -> bool {
     pass != PASS_INOUT
 }
 
-// `model_payload`: the type a model action carries (the one its operation
-// moves), NO_PAYLOAD for an action that carries none, or INCOMPATIBLE when the
-// operation's signature is not the one the action needs.
 // The first byte of a payload key: a network or a log.
 const KEY_NETWORK: u8 = 78;
 const KEY_LOG: u8 = 76;
-const NO_PAYLOAD: u64 = 18446744073709551614;
-const INCOMPATIBLE: u64 = 18446744073709551613;
+
+// What an operation's signature gives a model action.
+copy enum ModelPayload {
+    // The type the action carries: the one its operation moves.
+    Carried(u64),
+    // The action carries none.
+    NoPayload,
+    // The signature is not the one the action needs.
+    BadSignature,
+}
 
 fn model_payload_type(
     id: u64,
@@ -714,28 +719,28 @@ fn model_payload_type(
     in params: Slice[u64],
     in t: Types,
     result: u64,
-) -> u64 {
+) -> ModelPayload {
     let count = params.len();
     let first = params.try_get(0).unwrap_or(0);
     let first_pass = passes.try_get(0).unwrap_or(PASS_IN);
     let status = type_name_is(in t, result, in TYPE_STATUS);
     if id == ACT_WAL_RECOVER {
         if count == 0 && type_name_is(in t, result, in TYPE_U64) {
-            return NO_PAYLOAD;
+            return ModelPayload::NoPayload;
         }
-        return INCOMPATIBLE;
+        return ModelPayload::BadSignature;
     }
     if id == ACT_WAL_FLUSH {
         if count == 0 && status {
-            return NO_PAYLOAD;
+            return ModelPayload::NoPayload;
         }
-        return INCOMPATIBLE;
+        return ModelPayload::BadSignature;
     }
     if id == ACT_WAL_APPEND {
         if count == 1 && by_value(first_pass) && status {
-            return first;
+            return ModelPayload::Carried(first);
         }
-        return INCOMPATIBLE;
+        return ModelPayload::BadSignature;
     }
     if id == ACT_WAL_READ {
         if count == 1
@@ -744,9 +749,9 @@ fn model_payload_type(
             && named_is(in t, result, in TYPE_OPTION)
             && arity(in t, result) == 1
         {
-            return arg(in t, result, 0);
+            return ModelPayload::Carried(arg(in t, result, 0));
         }
-        return INCOMPATIBLE;
+        return ModelPayload::BadSignature;
     }
     if id == ACT_NET_SEND {
         let second_pass = passes.try_get(1).unwrap_or(PASS_IN);
@@ -756,9 +761,9 @@ fn model_payload_type(
             && by_value(second_pass)
             && status
         {
-            return params.try_get(1).unwrap_or(0);
+            return ModelPayload::Carried(params.try_get(1).unwrap_or(0));
         }
-        return INCOMPATIBLE;
+        return ModelPayload::BadSignature;
     }
     if count == 1
         && by_value(first_pass)
@@ -767,9 +772,9 @@ fn model_payload_type(
         && arity(in t, result) == 2
         && type_name_is(in t, arg(in t, result, 1), in TYPE_U32)
     {
-        return arg(in t, result, 0);
+        return ModelPayload::Carried(arg(in t, result, 0));
     }
-    INCOMPATIBLE
+    ModelPayload::BadSignature
 }
 
 // Whether the model at `model` has a log (or, for `network`, a network)
@@ -1142,20 +1147,23 @@ fn check_binding_with_buffers(
             }
         }
     } else if is_model_action(id) {
-        let payload = model_payload_type(
+        let carried_type = match model_payload_type(
             id,
             in passes.as_slice(),
             in params.as_slice(),
             in t,
             result,
-        );
-        if payload == INCOMPATIBLE {
-            put_text(inout message, in "action ");
-            put_action_debug(inout message, id, in s, value, in value_text.as_slice());
-            put_text(inout message, in " is incompatible with ");
-            message.extend(in signature.as_slice());
-            return false;
-        }
+        ) {
+            ModelPayload::Carried(carried) => Option::Some(carried),
+            ModelPayload::NoPayload => Option::None,
+            ModelPayload::BadSignature => {
+                put_text(inout message, in "action ");
+                put_action_debug(inout message, id, in s, value, in value_text.as_slice());
+                put_text(inout message, in " is incompatible with ");
+                message.extend(in signature.as_slice());
+                return false;
+            },
+        };
         if model == NONE {
             message.extend(in signature.as_slice());
             put_text(inout message, in ": model actions need scenario version 2");
@@ -1168,7 +1176,7 @@ fn check_binding_with_buffers(
             message.extend(in value_text.as_slice());
             return false;
         }
-        if payload != NO_PAYLOAD {
+        if let Option::Some(payload) = carried_type {
             let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
             if network {
                 key.push(KEY_NETWORK);

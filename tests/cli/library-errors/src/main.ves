@@ -1,0 +1,203 @@
+// Runs `check` and `build` of the compiler named by $VESPER on the two packages of
+// tests/fixtures/library_type_error, which import a `.vsys` library. `unmatched` returns a foreign
+// call's `Result` where its payload is expected: both commands must fail and name the two types.
+// `matched` is the same program with the `Result` matched: both succeed, and its executable exits 0.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const PATH_VARIABLE: Str = "PATH";
+const HOME_VARIABLE: Str = "HOME";
+const BUILD_UI_VARIABLE: Str = "VESPER_BUILD_UI";
+const BUILD_UI_VALUE: Str = "simple";
+const SCRATCH_PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const UNMATCHED_PACKAGE: Str = "/tests/fixtures/library_type_error/unmatched";
+const MATCHED_PACKAGE: Str = "/tests/fixtures/library_type_error/matched";
+const EXECUTABLE_FILE: Str = "/exe";
+const CHECK_COMMAND: Str = "check";
+const BUILD_COMMAND: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+// The diagnostic the unmatched package must get.
+const EXPECTED_ERROR: Str = "expected u64, found Result[u64, ForeignInvalid]";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+
+// What a run answered: its exit code, and whether its error output names the two types.
+copy struct Answer {
+    code: i64,
+    named: bool,
+}
+
+fn say(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at +% part.len() <= text.len() {
+        let mut same: u64 = 0;
+        while same < part.len()
+            && text.try_get(at +% same).unwrap_or(0) == part.try_get(same).unwrap_or(1)
+        {
+            same = same +% 1;
+        }
+        if same == part.len() {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+// Runs `program` in `dir` with the arguments given, the empty ones left out.
+fn answer(
+    in program: Str,
+    in dir: Str,
+    in first: Str,
+    in second: Str,
+    in output: Str,
+) -> Option[Answer] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
+    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    if !first.as_bytes().is_empty() {
+        good = good && add_arg(inout spec, in first) == Result::Ok(());
+        good = good && add_arg(inout spec, in second) == Result::Ok(());
+    }
+    if !output.as_bytes().is_empty() {
+        good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in output) == Result::Ok(());
+    }
+    if !good {
+        discard(sink spec);
+        return Option::None;
+    }
+    let captured = match run(sink spec) {
+        Result::Ok(captured) => captured,
+        Result::Err(_) => return Option::None,
+    };
+    match captured.completion {
+        Completion::Exited(status) => if status.exited {
+            let named = contains(in captured.stderr_bytes.as_slice(), in EXPECTED_ERROR.as_bytes());
+            Option::Some(Answer { code: status.code, named })
+        } else {
+            Option::None
+        },
+        _ => Option::None,
+    }
+}
+
+// Whether a run failed with the expected diagnostic.
+fn rejected(in found: Option[Answer]) -> bool {
+    match found {
+        Option::Some(found) => found.code != 0 && found.named,
+        Option::None => false,
+    }
+}
+
+// Whether a run succeeded.
+fn succeeded(in found: Option[Answer]) -> bool {
+    match found {
+        Option::Some(found) => found.code == 0,
+        Option::None => false,
+    }
+}
+
+fn expect(held: bool, in what: Str) -> u64 eff [Ffi[StdFs]] {
+    if held {
+        return 0;
+    }
+    say(in "wrong answer: ");
+    say(in what);
+    say(in "\n");
+    1
+}
+
+fn cases(in compiler: Str, in repo: Str, in dir: Str) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut unmatched = String::new();
+    unmatched.push_str(in repo);
+    unmatched.push_str(in UNMATCHED_PACKAGE);
+    let mut matched = String::new();
+    matched.push_str(in repo);
+    matched.push_str(in MATCHED_PACKAGE);
+    let mut executable = String::new();
+    executable.push_str(in dir);
+    executable.push_str(in EXECUTABLE_FILE);
+    let checked = answer(in compiler, in dir, in CHECK_COMMAND, in unmatched.as_str(), in "");
+    let mut failures = expect(rejected(in checked), in "check of the unmatched call");
+    let built = answer(
+        in compiler,
+        in dir,
+        in BUILD_COMMAND,
+        in unmatched.as_str(),
+        in executable.as_str(),
+    );
+    failures = failures +% expect(rejected(in built), in "build of the unmatched call");
+    let checked = answer(in compiler, in dir, in CHECK_COMMAND, in matched.as_str(), in "");
+    failures = failures +% expect(succeeded(in checked), in "check of the matched call");
+    let built = answer(
+        in compiler,
+        in dir,
+        in BUILD_COMMAND,
+        in matched.as_str(),
+        in executable.as_str(),
+    );
+    failures = failures +% expect(succeeded(in built), in "build of the matched call");
+    let ran = answer(in executable.as_str(), in dir, in "", in "", in "");
+    failures +% expect(succeeded(in ran), in "the matched program's exit")
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let failures = cases(in compiler.as_str(), in repo.as_str(), in dir.as_str());
+    let _ = close(sink scratch);
+    if failures == 0 {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

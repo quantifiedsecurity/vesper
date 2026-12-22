@@ -19,6 +19,8 @@ const IO_MASKED: Str = ", masked: ";
 const IO_SUFFIX: Str = " })";
 const IO_TRUE: Str = "true";
 const IO_FALSE: Str = "false";
+// Follows `masked` on a load of wider lanes from bytes.
+const IO_BYTES: Str = ", bytes: true";
 // What a hoisted row's label puts before the label it hoisted.
 const HOISTED_OPEN: Str = "Hoisted(";
 // The element codes `ELEM_NAMES` numbers, and their lane widths in bytes.
@@ -270,6 +272,9 @@ pub copy struct SliceOp {
     lanes: u64,
     store: u64,
     masked: u64,
+    // 1 when the sequence holds bytes and the lanes are wider: they are
+    // little-endian, and the access offset counts bytes.
+    bytes: u64,
 }
 
 pub fn lane_op(in text: ChunkSeq[u8]) -> Option[LaneOp] {
@@ -352,24 +357,32 @@ pub fn slice_op(in text: ChunkSeq[u8]) -> Option[SliceOp] {
     if !vector_matches_at(in text, suffix_at, in IO_SUFFIX) || masked_from > suffix_at {
         return Option::None;
     }
-    let masked = vector_bool(in text, masked_from, suffix_at);
+    let bytes_at = vector_find(in text, masked_from, in IO_BYTES);
+    let bytes: u64 = if bytes_at == NONE64 { 0 } else { 1 };
+    let masked_to = if bytes == 0 { suffix_at } else { bytes_at };
+    let masked = vector_bool(in text, masked_from, masked_to);
     if elem == NONE64 || lanes == NONE64 || store == NONE64 || masked == NONE64 {
         return Option::None;
     }
 
-    Option::Some(SliceOp { elem, lanes, scalable, store, masked })
+    Option::Some(SliceOp { elem, lanes, scalable, store, masked, bytes })
 }
 
 // A `bounds_hoist` row (`PoolKind::Hoisted`) of a vector load from a slice,
 // or a store to one, labels it with `HOISTED_SLICE_IO` plus a code of its
-// element, the log2 of its lanes and whether it stores. The access is
+// element, the log2 of its lanes and whether it stores. A load of wider lanes
+// from bytes adds `HOISTED_BYTE_ELEMS` to the element. The access is
 // unmasked and fixed-width, and the guard before its loop checks its range.
 pub const HOISTED_SLICE_IO: u64 = 128;
 const HOISTED_ELEM_STEP: u64 = 16;
 // The codes of one lane count: a load and a store.
 const HOISTED_LANES_STEP: u64 = 2;
+const HOISTED_BYTE_ELEMS: u64 = 6;
 
-pub fn hoisted_slice_code(elem: u64, lanes: u64, store: u64) -> u64 {
+pub fn hoisted_slice_code(io: SliceOp) -> u64 {
+    let elem = io.elem +% (io.bytes *% HOISTED_BYTE_ELEMS);
+    let lanes = io.lanes;
+    let store = io.store;
     let mut log2: u64 = 0;
     while wrapping_shl_u64(1, log2) < lanes {
         log2 = log2 +% 1;
@@ -380,12 +393,14 @@ pub fn hoisted_slice_code(elem: u64, lanes: u64, store: u64) -> u64 {
 pub fn hoisted_slice_op(code: u64) -> SliceOp {
     let rest = code -% HOISTED_SLICE_IO;
     let shape = rest % HOISTED_ELEM_STEP;
+    let elem = rest / HOISTED_ELEM_STEP;
     SliceOp {
-        elem: rest / HOISTED_ELEM_STEP,
+        elem: elem % HOISTED_BYTE_ELEMS,
         lanes: wrapping_shl_u64(1, shape / HOISTED_LANES_STEP),
         scalable: Scalable::Fixed,
         store: shape % HOISTED_LANES_STEP,
         masked: 0,
+        bytes: elem / HOISTED_BYTE_ELEMS,
     }
 }
 
@@ -416,6 +431,9 @@ pub fn hoisted_slice_label(code: u64, inout text: ChunkSeq[u8]) {
     text.extend(in store.as_bytes());
     text.extend(in IO_MASKED.as_bytes());
     text.extend(in IO_FALSE.as_bytes());
+    if io.bytes != 0 {
+        text.extend(in IO_BYTES.as_bytes());
+    }
     text.extend(in IO_SUFFIX.as_bytes());
     text.push(CLOSE_PAREN);
 }
