@@ -8,7 +8,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module, ModuleResult};
-use vesper_fiber_abi::abi::{ResumeKind, exit, offsets};
+use oracle_fiber_abi::abi::{ResumeKind, exit, offsets};
 
 /// Imported runtime symbol (see [`crate::fiber::vesper_fiber_park`]).
 pub const PARK_SYMBOL: &str = "vesper_fiber_park";

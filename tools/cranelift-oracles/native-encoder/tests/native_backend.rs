@@ -5,7 +5,7 @@
 #[path = "support/host_jit.rs"]
 mod host_jit;
 
-use vesper_native_encoder_tests::binding;
+use oracle_machine_prototype::binding;
 #[path = "native_backend/atomic.rs"]
 mod atomic;
 #[path = "native_backend/bit_ops.rs"]

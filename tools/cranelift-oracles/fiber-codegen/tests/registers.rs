@@ -1,7 +1,7 @@
 //! Checks that depend on the registers and frame pointers Cranelift's
 //! allocator picks. The machine-code prototype keeps every value in a stack
-//! slot and uses no frame pointers, so its tests in `crates/vesper-fiber-abi`
-//! cannot hold these properties.
+//! slot and uses no frame pointers, so tests that run on it cannot hold these
+//! properties.
 #![cfg(any(
     all(
         target_os = "linux",
@@ -11,11 +11,11 @@
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 
-use vesper_fiber_abi::abi::{FiberState, exit};
-use vesper_fiber_abi::evidence::EvidenceRegistry;
-use vesper_fiber_abi::image::FrameAbi;
-use vesper_fiber_abi::unwind::{Stop, unwind};
-use vesper_fiber_abi::{Outcome, Parked, Resumption};
+use oracle_fiber_abi::abi::{FiberState, exit};
+use oracle_fiber_abi::evidence::EvidenceRegistry;
+use oracle_fiber_abi::image::FrameAbi;
+use oracle_fiber_abi::unwind::{Stop, unwind};
+use oracle_fiber_abi::{Outcome, Parked, Resumption};
 use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
@@ -53,7 +53,7 @@ fn suspended_physical_stack_contains_self_pointers() {
 
 #[test]
 fn nested_evidence_survives_unwind_and_relocation() {
-    use vesper_fiber_abi::{ResumeError, abi::WORD_BYTES, switch::SWITCH_FRAME_BYTES};
+    use oracle_fiber_abi::{ResumeError, abi::WORD_BYTES, switch::SWITCH_FRAME_BYTES};
 
     const ARG: u64 = u64::MAX;
     const FIRST: u64 = 0x8000_0000_0000_0001;

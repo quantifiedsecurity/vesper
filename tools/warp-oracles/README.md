@@ -3,7 +3,8 @@
 The Rust Warp stack and the Rust peers that check the Vesper Warp and Prism HTTP/3 libraries against
 independent implementations. They run by hand. This directory is a Cargo workspace of its own, with
 its own `Cargo.lock`. The root workspace does not list it, and no Bazel target, CI job or flip gate
-builds or runs it, so the root `Cargo.lock` and the Bazel graph do not carry `quinn-proto`.
+builds or runs it, so the root `Cargo.lock` and the Bazel graph do not carry `quinn-proto`. The one
+crate it takes from `crates/` is `vesper-crypto-sys`.
 
 ## Crates
 
@@ -12,6 +13,8 @@ builds or runs it, so the root `Cargo.lock` and the Bazel graph do not carry `qu
 | `vesper-warp` | the Rust Warp QUIC endpoint and its packet, recovery and stream layers over `packages/vesper-warp` and `packages/vesper-warp-streams` |
 | `vesper-warp-bbr`, `-crypto`, `-tls`, `-umem` | the Rust hosts of the Vesper packages of the same names |
 | `vesper-warp-shard`, `-tcp`, `-wheel` | connection tiles and RSS steering, the sans-I/O TCP endpoint and the timing wheel; their Vesper sources are in `packages/`, under the same names, where `tests/executable/warp-*` test them in CI |
+| `port-abi` (`oracle-port-abi`) | the runtime of the generated Rust bindings, under the library name `vesper_port_abi` |
+| `port-harness` (`oracle-port-harness`) | the build-script helper that builds a Vesper library with `vesper build --lib`, links it and checks its committed binding; `tools/cranelift-oracles` uses both |
 | `vesper-prism`, `vesper-prism-h3` | the Rust hosts of the Vesper Prism HTTP/1.1 and HTTP/3 packages |
 | `prism-h3` (`oracle-prism-h3`) | the Rust Warp endpoint and `quinn-proto` as peers of the Prism H3 endpoint, the adapter that serves HTTP/3 over the Rust Warp endpoint, and `wtransport-proto` as a peer of the Vesper server |
 | `warp-tls` (`oracle-warp-tls`) | rustls, `quinn-proto` and the Rust Warp stack as peers of the Vesper TLS, BBR, cache and retry libraries |

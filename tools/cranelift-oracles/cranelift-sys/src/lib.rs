@@ -44,7 +44,7 @@ pub use {cranelift_codegen, cranelift_frontend, cranelift_module, cranelift_obje
 /// The JIT and host-detection crates exist only outside a Wasm sandbox:
 /// under `wasm32-wasip2` there is no host to detect and no code to map.
 #[cfg(not(target_family = "wasm"))]
-pub use {cranelift_native, vesper_native_link};
+pub use {cranelift_native, oracle_native_link};
 
 pub mod clif_outline;
 pub mod clif_words;

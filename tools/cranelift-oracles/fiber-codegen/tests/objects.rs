@@ -120,7 +120,7 @@ fn aarch64_darwin_object_is_macho_and_imports_park_through_the_got() {
 // have no size field. The following entry gives the end of the allocation.
 fn nested_bytes(name: &str) -> Vec<u8> {
     let declaration = format!("def {name} : List UInt8 := [");
-    let [_, body] = include_str!("../../../../crates/vesper-fiber-abi/tests/NestedAllocation.lean")
+    let [_, body] = include_str!("../../../../tests/fixtures/lean_extract/NestedAllocation.lean")
         .split(&declaration)
         .collect::<Vec<_>>()
         .try_into()

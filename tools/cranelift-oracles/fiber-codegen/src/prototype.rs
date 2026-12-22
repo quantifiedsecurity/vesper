@@ -19,9 +19,9 @@ use cranelift_codegen::isa::unwind::{UnwindInfo, UnwindInfoKind};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
+use oracle_fiber_abi::abi::exit;
+use oracle_fiber_abi::evidence::EvidenceVector;
 use std::rc::Rc;
-use vesper_fiber_abi::abi::exit;
-use vesper_fiber_abi::evidence::EvidenceVector;
 
 #[cfg(any(
     all(
@@ -44,7 +44,7 @@ pub use host::JitPrototype;
 
 // The data-frame layout, evidence shapes and expected results are shared
 // with the machine-code prototype of the root workspace.
-pub use vesper_native_encoder_tests::prototype::*;
+pub use oracle_machine_prototype::prototype::*;
 
 pub struct Ids {
     pub pulse_read: FuncId,
@@ -621,7 +621,7 @@ fn define_deep<M: Module>(
         let is_value = b.ins().icmp_imm(
             IntCC::Equal,
             r.kind,
-            vesper_fiber_abi::abi::ResumeKind::Value as i64,
+            oracle_fiber_abi::abi::ResumeKind::Value as i64,
         );
         let sum = b.ins().iadd(r.value, arg);
         let failed = b.ins().iconst(types::I64, -1);

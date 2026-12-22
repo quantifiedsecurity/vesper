@@ -10,19 +10,19 @@
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 
-use std::{hint::black_box, time::Instant};
-use vesper_fiber_abi::{
+use oracle_fiber_abi::{
     Fiber, Resumption,
     abi::{OP_READ, ResumeKind},
     evidence::EvidenceRegistry,
     fiber::{Outcome, Parked},
     unwind::{CfiTable, Stop, unwind},
 };
-use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
-use vesper_native_encoder_tests::fiber::{
+use oracle_machine_prototype::fiber::{
     CAPACITY, CLEANUP, ENTRY, ENTRY_SECRET, FRAME_WORDS, INBOX, MID_SECRET, NAMES, NESTED, PULSE,
     Prototype, STALE, WORD,
 };
+use std::{hint::black_box, time::Instant};
+use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 
 fn reference(jit: &JitPrototype, id: usize, arg: u64) -> Fiber {
     let mut registry = EvidenceRegistry::new();

@@ -1,6 +1,6 @@
 //! Mach-O writer differentials for the native backend.
 
-use vesper_native_encoder_tests::binding;
+use oracle_machine_prototype::binding;
 
 use object::{
     Architecture, FileFlags, Object, ObjectSection, ObjectSymbol, SectionFlags, SymbolScope, macho,

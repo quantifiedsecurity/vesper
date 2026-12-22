@@ -27,8 +27,7 @@ pub const DEFAULT_IPV4_MSS: u16 = 536;
 /// Default send MSS without an MSS option over IPv6 (RFC 9293 §3.7.1).
 pub const DEFAULT_IPV6_MSS: u16 = 1220;
 
-/// Byte offsets of the fixed header fields, cross-checked against a
-/// `vesper-ffi` wire layout in the tests.
+/// Byte offsets of the fixed header fields.
 pub mod offsets {
     /// Source port, u16 big-endian.
     pub const SRC_PORT: usize = 0;

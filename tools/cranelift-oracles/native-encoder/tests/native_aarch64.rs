@@ -1,6 +1,6 @@
 //! Cross-target object and packet tests for the experimental AArch64 encoder.
 
-use vesper_native_encoder_tests::binding;
+use oracle_machine_prototype::binding;
 
 const RET: u32 = 0xd65f_03c0;
 const BYTE_BITS: u64 = u8::BITS as u64;

@@ -19,23 +19,21 @@
 //!    bits (RFC 9000 §17.3.1).
 //!
 //! The short header is the §35.2 `QuicShortHdrWire` (`flags_spin_keyphase:
-//! u8, dest_conn_id: ByteArray[n], pkt_num_trunc: u32be`), compiled through
-//! `vesper-ffi` for a configured DCID length `n` (§35.2 fixes `n = 8`, giving
-//! 13 bytes). Its 4-byte `pkt_num_trunc` field is the protected window: only
-//! the first 1–4 bytes, as announced by the unprotected first byte, are the
-//! packet number, the rest belong to the payload. The fixed long-header prefix
-//! (`first`, `version`, `dcid_len`) also goes through a `vesper-ffi` layout.
+//! u8, dest_conn_id: ByteArray[n], pkt_num_trunc: u32be`) for a configured
+//! DCID length `n` (§35.2 fixes `n = 8`, giving 13 bytes). Its 4-byte
+//! `pkt_num_trunc` field is the protected window: only the first 1–4 bytes, as
+//! announced by the unprotected first byte, are the packet number, the rest
+//! belong to the payload.
 //!
 //! Only QUIC version 1 is supported. Other versions are a typed error;
 //! Version Negotiation (version 0) is parsed and serialized.
 
-// Wire constants and layouts kept as the documented format; the Vesper
+// Wire constants kept as the documented format; the Vesper
 // package (packages/vesper-warp/src/header.ves) is the reader.
 #![allow(dead_code)]
 use crate::packet_number::{PnLen, TruncatedPn};
 use crate::varint::VarIntError;
 use crate::{PacketType, TransportErrorCode};
-use vesper_ffi::{Declaration, Endian, Field, Integer, Registry, ViewError, WireLayout, WireType};
 
 pub const QUIC_V1: u32 = 0x0000_0001;
 /// Bytes of a Version field (and of each Version Negotiation entry).
@@ -99,8 +97,6 @@ pub enum HeaderError {
     /// A short-header packet was handed to long-header-only code or vice versa.
     WrongForm,
     VarInt(VarIntError),
-    Layout(String),
-    View(ViewError),
     BufferTooSmall {
         needed: usize,
         available: usize,
@@ -126,18 +122,6 @@ impl From<VarIntError> for HeaderError {
         }
     }
 }
-impl From<ViewError> for HeaderError {
-    fn from(e: ViewError) -> Self {
-        match e {
-            ViewError::ShortBuffer { needed, actual } => Self::Truncated {
-                needed,
-                available: actual,
-            },
-            other => Self::View(other),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongPacketType {
     Initial,
@@ -257,23 +241,16 @@ pub enum ParsedPacket<'a> {
     VersionNegotiation(VersionNegotiation<'a>),
 }
 
-/// Compiled `vesper-ffi` layouts for the configured DCID length.
+/// The parser for the configured short-header DCID length.
 #[derive(Debug, Clone)]
 pub struct HeaderParser {
-    pub(crate) short: WireLayout,
-    pub(crate) long_prefix: WireLayout,
     pub(crate) dcid_len: usize,
 }
 
-/// `vesper-ffi` declaration names of the two header layouts.
-pub(crate) const SHORT_LAYOUT: &str = "QuicShortHdrWire";
-pub(crate) const LONG_PREFIX_LAYOUT: &str = "QuicLongHdrPrefixWire";
-/// Bit widths of the layouts' integer fields: one-byte fields (first byte,
-/// DCID length) and four-byte ones (version, packet-number window).
-const BYTE_FIELD_BITS: u16 = u8::BITS as u16;
-const WORD_FIELD_BITS: u16 = u32::BITS as u16;
-
-pub(crate) const SHORT_FIELDS: [&str; 3] = ["flags_spin_keyphase", "dest_conn_id", "pkt_num_trunc"];
+/// The first byte of a short header.
+const FIRST_BYTE_LEN: usize = 1;
+/// The protected packet-number window of `QuicShortHdrWire`.
+const PN_WINDOW_LEN: usize = size_of::<u32>();
 
 impl HeaderParser {
     /// `short_dcid_len` is the length of connection IDs this endpoint issues
@@ -282,41 +259,7 @@ impl HeaderParser {
         if short_dcid_len > MAX_CID_LEN {
             return Err(HeaderError::BadConfiguredCidLen(short_dcid_len));
         }
-        let u8_ = WireType::Integer(Integer::unsigned(BYTE_FIELD_BITS, Endian::Big));
-        let registry = Registry::new([
-            Declaration::new(
-                SHORT_LAYOUT,
-                vec![
-                    Field::new(SHORT_FIELDS[0], u8_.clone()),
-                    Field::new(SHORT_FIELDS[1], WireType::ByteArray(short_dcid_len)),
-                    Field::new(
-                        SHORT_FIELDS[2],
-                        WireType::Integer(Integer::unsigned(WORD_FIELD_BITS, Endian::Big)),
-                    ),
-                ],
-            ),
-            Declaration::new(
-                LONG_PREFIX_LAYOUT,
-                vec![
-                    Field::new("first", u8_.clone()),
-                    Field::new(
-                        "version",
-                        WireType::Integer(Integer::unsigned(WORD_FIELD_BITS, Endian::Big)),
-                    ),
-                    Field::new("dcid_len", u8_),
-                ],
-            ),
-        ])
-        .map_err(|e| HeaderError::Layout(e.to_string()))?;
-        let short = registry
-            .compile(SHORT_LAYOUT)
-            .map_err(|e| HeaderError::Layout(e.to_string()))?;
-        let long_prefix = registry
-            .compile(LONG_PREFIX_LAYOUT)
-            .map_err(|e| HeaderError::Layout(e.to_string()))?;
         Ok(Self {
-            short,
-            long_prefix,
             dcid_len: short_dcid_len,
         })
     }
@@ -324,9 +267,9 @@ impl HeaderParser {
     pub const fn short_dcid_len(&self) -> usize {
         self.dcid_len
     }
-    /// The `QuicShortHdrWire` layout (13 bytes for an 8-byte DCID).
-    pub fn short_layout(&self) -> &WireLayout {
-        &self.short
+    /// Bytes of `QuicShortHdrWire` (13 for an 8-byte DCID).
+    pub const fn short_header_len(&self) -> usize {
+        FIRST_BYTE_LEN + self.dcid_len + PN_WINDOW_LEN
     }
 }
 

@@ -5,7 +5,7 @@ use cranelift_module::ModuleDeclarations;
 use cranelift_module::ModuleRelocTarget;
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::HashMap;
-use vesper_native_link as host;
+use oracle_native_link as host;
 
 pub fn host_declaration((symbol, linkage): (String, Linkage)) -> host::Declaration {
     let linkage = match linkage {

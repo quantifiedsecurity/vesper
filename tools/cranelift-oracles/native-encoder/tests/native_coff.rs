@@ -4,7 +4,7 @@
 #[path = "support/host_jit.rs"]
 mod host_jit;
 
-use vesper_native_encoder_tests::binding;
+use oracle_machine_prototype::binding;
 
 use object::{
     Architecture, LittleEndian as LE, Object, ObjectSection, pe, read::coff::ImageSymbol,

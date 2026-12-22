@@ -2,7 +2,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use vesper_native_encoder_tests::binding;
+use oracle_machine_prototype::binding;
 
 use cranelift_codegen::{
     binemit::Reloc,

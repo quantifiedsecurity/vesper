@@ -28,7 +28,7 @@ fn toggle_header_protection(packet: &mut [u8], pn_offset: usize, first_mask: u8,
 fn short_header_matches_section_35_2_wire_struct() {
     let parser = HeaderParser::new(8).unwrap();
     assert_eq!(
-        parser.short_layout().size(),
+        parser.short_header_len(),
         13,
         "QuicShortHdrWire is 13 bytes"
     );
@@ -100,7 +100,7 @@ fn reserved_bits_are_checked_only_after_authentication() {
 fn configured_dcid_lengths() {
     for len in [0usize, 1, 8, 20] {
         let parser = HeaderParser::new(len).unwrap();
-        assert_eq!(parser.short_layout().size(), 1 + len + 4);
+        assert_eq!(parser.short_header_len(), 1 + len + 4);
         let dcid = vec![0xab; len];
         let mut packet = vec![0u8; 1 + len + 4 + HP_SAMPLE_LEN];
         parser
