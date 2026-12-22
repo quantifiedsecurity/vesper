@@ -19,29 +19,20 @@ use @vesper/wasmtime::{
     word_at,
     write_word,
 };
-use self::answers::{DESCRIPTOR, DIRECTORY_STREAM, answer_error, give_ok, rep_of};
-use self::files::{descriptor, not_a_descriptor, type_name};
-use self::os::{
-    DOT,
-    MODE_BLOCK,
-    MODE_CHARACTER,
+use @vesper/host-files::{close_reader, next_entry, open_beneath, open_reader, stat_beneath};
+use @vesper/host-types::{
+    ENTRY_FAILED,
+    ENTRY_FOUND,
     MODE_DIRECTORY,
-    MODE_FIFO,
     MODE_REGULAR,
-    MODE_SOCKET,
-    MODE_SYMLINK,
     O_DIRECTORY,
-    O_NOFOLLOW,
-    O_PATH,
-    close_file,
-    directory_records,
-    dot_path,
     errno_of,
     error_code,
     failed,
-    open_beneath,
-    stat_of,
 };
+use self::answers::{DESCRIPTOR, DIRECTORY_STREAM, answer_error, give_ok, rep_of};
+use self::files::{descriptor, not_a_descriptor, type_name};
+use self::os::{DOT, dot_path};
 use self::reps::{LISTING_REPS, slot_of};
 use self::state::{
     WORD,
@@ -63,20 +54,8 @@ use self::state::{
 };
 
 // `linux_dirent64`: the record's length, its type and its name.
-const RECORD_LENGTH_AT: u64 = 16;
-const RECORD_KIND_AT: u64 = 18;
-const RECORD_NAME_AT: u64 = 19;
-const RECORDS_BYTES: u64 = 4096;
-const BYTE_VALUES: u64 = 256;
 // The largest C `int`; a word above it holds a negative one.
 const INT_MAX: u64 = 2147483647;
-const DT_FIFO: u64 = 1;
-const DT_CHARACTER: u64 = 2;
-const DT_DIRECTORY: u64 = 4;
-const DT_BLOCK: u64 = 6;
-const DT_REGULAR: u64 = 8;
-const DT_LINK: u64 = 10;
-const DT_SOCKET: u64 = 12;
 const FIRST_ENTRIES: u64 = 16;
 const MOST_ENTRIES: u64 = 65536;
 
@@ -146,40 +125,6 @@ pub fn valid_utf8(address: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
         i = i +% more +% 1;
     }
     true
-}
-
-fn mode_of(kind: u64) -> u64 {
-    if kind == DT_DIRECTORY {
-        MODE_DIRECTORY
-    } else if kind == DT_REGULAR {
-        MODE_REGULAR
-    } else if kind == DT_LINK {
-        MODE_SYMLINK
-    } else if kind == DT_CHARACTER {
-        MODE_CHARACTER
-    } else if kind == DT_BLOCK {
-        MODE_BLOCK
-    } else if kind == DT_FIFO {
-        MODE_FIFO
-    } else if kind == DT_SOCKET {
-        MODE_SOCKET
-    } else {
-        0
-    }
-}
-
-// The `MODE_` type of an entry whose file system does not say it in its record.
-fn kind_of_name(directory: u64, name: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    let file = open_beneath(directory, name, O_PATH | O_NOFOLLOW);
-    if failed(file) {
-        return 0;
-    }
-    let kind = match stat_of(file) {
-        Option::Some(found) => found.kind,
-        Option::None => 0,
-    };
-    close_file(file);
-    kind
 }
 
 // Whether the name of an entry is `.` or `..`.
@@ -258,63 +203,57 @@ fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSyst
     }
 }
 
-// Reads the directory `file` into the listing at `listing`. False when it
-// cannot be held.
-fn collect(file: u64, listing: u64, records: u64) -> bool
-    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+// Reads the directory behind `reader` into the listing at `listing`. False when
+// it cannot be held.
+fn collect(directory: u64, reader: u64, listing: u64) -> bool
+    eff [Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let mut capacity = FIRST_ENTRIES;
     let mut entries = allocate(capacity, ENTRY_BYTES);
     write_word(listing +% LISTING_ENTRIES, entries);
     let mut count: u64 = 0;
-    let mut filled = directory_records(file, records, RECORDS_BYTES);
-    while entries != 0 && !failed(filled) && filled != 0 {
-        let mut offset: u64 = 0;
-        while offset < filled {
-            let record = records +% offset;
-            let high = at(record +% RECORD_LENGTH_AT +% 1);
-            let length = at(record +% RECORD_LENGTH_AT) +% high *% BYTE_VALUES;
-            let name = record +% RECORD_NAME_AT;
-            let name_length = WasiSystem::strlen(name);
-            offset = offset +% length;
-            if !is_dot_name(name, name_length) {
-                if !valid_utf8(name, name_length) {
-                    write_word(listing +% LISTING_INVALID, 1);
-                } else {
-                    if count == capacity {
-                        if capacity >= MOST_ENTRIES {
-                            return false;
-                        }
-                        let wider = allocate(capacity *% 2, ENTRY_BYTES);
-                        if wider == 0 {
-                            return false;
-                        }
-                        WasiSystem::memcpy(wider, entries, count *% ENTRY_BYTES);
-                        release(entries);
-                        entries = wider;
-                        capacity = capacity *% 2;
-                        write_word(listing +% LISTING_ENTRIES, entries);
-                    }
-                    let copy = allocate(name_length +% 1, 1);
-                    if copy == 0 {
+    let mut next = next_entry(reader);
+    while entries != 0 && next.outcome == ENTRY_FOUND {
+        let name = next.name;
+        let name_length = next.length;
+        if !is_dot_name(name, name_length) {
+            if !valid_utf8(name, name_length) {
+                write_word(listing +% LISTING_INVALID, 1);
+            } else {
+                if count == capacity {
+                    if capacity >= MOST_ENTRIES {
                         return false;
                     }
-                    WasiSystem::memcpy(copy, name, name_length);
-                    let mut kind = mode_of(at(record +% RECORD_KIND_AT));
-                    if kind == 0 {
-                        kind = kind_of_name(file, copy);
+                    let wider = allocate(capacity *% 2, ENTRY_BYTES);
+                    if wider == 0 {
+                        return false;
                     }
-                    let entry = entries +% count *% ENTRY_BYTES;
-                    write_word(entry +% ENTRY_NAME, copy);
-                    write_word(entry +% ENTRY_LENGTH, name_length);
-                    write_word(entry +% ENTRY_KIND, kind);
-                    count = count +% 1;
-                    write_word(listing +% LISTING_COUNT, count);
+                    WasiSystem::memcpy(wider, entries, count *% ENTRY_BYTES);
+                    release(entries);
+                    entries = wider;
+                    capacity = capacity *% 2;
+                    write_word(listing +% LISTING_ENTRIES, entries);
                 }
+                let copy = allocate(name_length +% 1, 1);
+                if copy == 0 {
+                    return false;
+                }
+                WasiSystem::memcpy(copy, name, name_length);
+                let mut kind = next.kind;
+                if kind == 0 {
+                    // The file system did not say what the entry is.
+                    kind = stat_beneath(directory, copy, false).found.kind;
+                }
+                let entry = entries +% count *% ENTRY_BYTES;
+                write_word(entry +% ENTRY_NAME, copy);
+                write_word(entry +% ENTRY_LENGTH, name_length);
+                write_word(entry +% ENTRY_KIND, kind);
+                count = count +% 1;
+                write_word(listing +% LISTING_COUNT, count);
             }
         }
-        filled = directory_records(file, records, RECORDS_BYTES);
+        next = next_entry(reader);
     }
-    if entries == 0 || failed(filled) {
+    if entries == 0 || next.outcome == ENTRY_FAILED {
         return false;
     }
     sort_entries(entries, count);
@@ -338,7 +277,7 @@ pub fn read_directory(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -355,27 +294,26 @@ pub fn read_directory(
     };
     // A descriptor of its own, so that reading starts from the top.
     let here = dot_path();
-    let records = allocate(RECORDS_BYTES, 1);
-    if here == 0 || records == 0 {
-        release(here);
-        release(records);
+    if here == 0 {
         return host_error("no memory to list a directory");
     }
     let file = open_beneath(word_at(entry +% DESCRIPTOR_FILE), here, O_DIRECTORY);
     release(here);
     if failed(file) {
-        release(records);
         answer_error(results, error_code(errno_of(file)));
         return 0;
+    }
+    let reader = open_reader(file);
+    if reader == 0 {
+        return host_error("no memory to list a directory");
     }
     let listing = word_at(data +% LISTINGS) +% slot *% LISTING_BYTES;
     write_word(listing +% LISTING_USED, 1);
     write_word(listing +% LISTING_COUNT, 0);
     write_word(listing +% LISTING_NEXT, 0);
     write_word(listing +% LISTING_INVALID, 0);
-    let held = collect(file, listing, records);
-    close_file(file);
-    release(records);
+    let held = collect(word_at(entry +% DESCRIPTOR_FILE), reader, listing);
+    close_reader(reader);
     if !held {
         return host_error("a directory is too large to list");
     }

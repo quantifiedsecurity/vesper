@@ -30,8 +30,8 @@ use @vesper/wasmtime::{
     word_at,
     write_word,
 };
-use self::answers::{DESCRIPTOR, INPUT_STREAM, OUTPUT_STREAM, answer_error, give, give_ok, rep_of};
-use self::os::{
+use @vesper/host-files::{close_file, duplicate, open_beneath, stat_beneath, stat_of};
+use @vesper/host-types::{
     INVALID_ARGUMENT,
     MODE_BLOCK,
     MODE_CHARACTER,
@@ -40,25 +40,23 @@ use self::os::{
     MODE_REGULAR,
     MODE_SOCKET,
     MODE_SYMLINK,
+    Metadata,
     O_CREAT,
     O_DIRECTORY,
     O_EXCL,
     O_NOFOLLOW,
-    O_PATH,
     O_RDONLY,
     O_RDWR,
     O_TRUNC,
     O_WRONLY,
     Stat,
-    c_string,
-    close_file,
-    duplicate,
     errno_of,
     error_code,
     failed,
-    open_beneath,
-    stat_of,
+    no_metadata,
 };
+use self::answers::{DESCRIPTOR, INPUT_STREAM, OUTPUT_STREAM, answer_error, give, give_ok, rep_of};
+use self::os::c_string;
 use self::reps::{DESCRIPTOR_REPS, STREAM_REPS, slot_of};
 use self::system::set_datetime;
 use self::state::{
@@ -204,18 +202,17 @@ fn path_of(value: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
     c_string(text_address(value), text_length(value))
 }
 
-// Opens `path` beneath `directory` for its metadata alone, following a final
-// link only when `follow`.
-fn open_for_stat(directory: u64, value: u64, follow: bool) -> u64
-    eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+// The metadata of `path` beneath `directory`, following a final link only when
+// `follow`.
+fn stat_path(directory: u64, value: u64, follow: bool) -> Metadata
+    eff [Ffi[HostFiles], Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
     let path = path_of(value);
     if path == 0 {
-        return 0 -% INVALID_ARGUMENT;
+        return no_metadata(INVALID_ARGUMENT);
     }
-    let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
-    let file = open_beneath(directory, path, flags);
+    let read = stat_beneath(directory, path, follow);
     release(path);
-    file
+    read
 }
 
 pub fn type_name(kind: u64) -> Str {
@@ -281,18 +278,16 @@ pub fn stat_descriptor(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
     }
-    match stat_of(word_at(entry +% DESCRIPTOR_FILE)) {
-        Option::Some(found) => {
-            answer_stat(data, results, in found);
-        },
-        Option::None => {
-            answer_error(results, "io");
-        },
+    let read = stat_of(word_at(entry +% DESCRIPTOR_FILE));
+    if read.errno == 0 {
+        answer_stat(data, results, in read.found);
+    } else {
+        answer_error(results, "io");
     }
     0
 }
@@ -305,7 +300,7 @@ pub fn stat_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -315,24 +310,12 @@ pub fn stat_at(
         return 0;
     }
     let follow = has_flag(value_at(args, PATH_FLAGS_ARGUMENT), "symlink-follow");
-    let file = open_for_stat(
-        word_at(entry +% DESCRIPTOR_FILE),
-        value_at(args, PATH_ARGUMENT),
-        follow,
-    );
-    if failed(file) {
-        answer_error(results, error_code(errno_of(file)));
+    let read = stat_path(word_at(entry +% DESCRIPTOR_FILE), value_at(args, PATH_ARGUMENT), follow);
+    if read.errno != 0 {
+        answer_error(results, error_code(read.errno));
         return 0;
     }
-    match stat_of(file) {
-        Option::Some(found) => {
-            answer_stat(data, results, in found);
-        },
-        Option::None => {
-            answer_error(results, "io");
-        },
-    }
-    close_file(file);
+    answer_stat(data, results, in read.found);
     0
 }
 
@@ -357,16 +340,15 @@ fn identity(data: u64, in found: Stat) -> u64 eff [Ffi[WasmtimeMemory]] {
     count +% 1
 }
 
-// `ok(metadata-hash-value)` of `file`. Answers the error, 0 on success.
-fn answer_hash(data: u64, file: u64, value: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    let found = match stat_of(file) {
-        Option::Some(read) => read,
-        Option::None => {
-            answer_error(value, "io");
-            return 0;
-        },
-    };
+// `ok(metadata-hash-value)` of the file with the metadata `read`. Answers the
+// error, 0 on success.
+fn answer_hash(data: u64, read: Metadata, value: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if read.errno != 0 {
+        answer_error(value, "io");
+        return 0;
+    }
+    let found = read.found;
     let number = identity(data, in found);
     if number == 0 {
         return host_error("too many files have been identified");
@@ -390,12 +372,12 @@ pub fn metadata_hash(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
     }
-    answer_hash(data, word_at(entry +% DESCRIPTOR_FILE), results)
+    answer_hash(data, stat_of(word_at(entry +% DESCRIPTOR_FILE)), results)
 }
 
 pub fn metadata_hash_at(
@@ -406,7 +388,7 @@ pub fn metadata_hash_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -416,18 +398,12 @@ pub fn metadata_hash_at(
         return 0;
     }
     let follow = has_flag(value_at(args, PATH_FLAGS_ARGUMENT), "symlink-follow");
-    let file = open_for_stat(
-        word_at(entry +% DESCRIPTOR_FILE),
-        value_at(args, PATH_ARGUMENT),
-        follow,
-    );
-    if failed(file) {
-        answer_error(results, error_code(errno_of(file)));
+    let read = stat_path(word_at(entry +% DESCRIPTOR_FILE), value_at(args, PATH_ARGUMENT), follow);
+    if read.errno != 0 {
+        answer_error(results, error_code(read.errno));
         return 0;
     }
-    let error = answer_hash(data, file, results);
-    close_file(file);
-    error
+    answer_hash(data, read, results)
 }
 
 pub fn get_flags(
@@ -481,7 +457,7 @@ pub fn open_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -547,14 +523,13 @@ pub fn open_at(
         answer_error(results, error_code(errno_of(file)));
         return 0;
     }
-    let is_directory = match stat_of(file) {
-        Option::Some(found) => found.kind == MODE_DIRECTORY,
-        Option::None => {
-            close_file(file);
-            answer_error(results, "io");
-            return 0;
-        },
-    };
+    let opened = stat_of(file);
+    if opened.errno != 0 {
+        close_file(file);
+        answer_error(results, "io");
+        return 0;
+    }
+    let is_directory = opened.found.kind == MODE_DIRECTORY;
     if directory && !is_directory {
         close_file(file);
         answer_error(results, "not-directory");
@@ -578,7 +553,7 @@ pub fn open_at(
 // A stream of `kind` over the file of the descriptor at `entry`, from
 // `position`. Answers its rep, or 0.
 fn stream_over(data: u64, entry: u64, kind: u64, position: u64) -> u32
-    eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    eff [Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     for slot in 0..STREAM_SLOTS {
         let stream = word_at(data +% STREAMS) +% slot *% STREAM_BYTES;
         if word_at(stream +% STREAM_KIND) == KIND_FREE {
@@ -604,7 +579,7 @@ pub fn read_via_stream(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -627,7 +602,7 @@ fn output_via_stream(
     results: u64,
     kind: u64,
     position: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -655,7 +630,7 @@ pub fn write_via_stream(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let position = scalar_of(value_at(args, OFFSET_ARGUMENT));
     output_via_stream(data, context, args, results, WRITING, position)
 }
@@ -668,7 +643,7 @@ pub fn append_via_stream(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     output_via_stream(data, context, args, results, APPENDING, 0)
 }
 
@@ -681,7 +656,7 @@ pub fn get_directories(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles]] {
     let count = word_at(data +% PREOPEN_COUNT);
     new_list(results, count);
     for i in 0..count {

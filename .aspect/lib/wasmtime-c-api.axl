@@ -1,26 +1,58 @@
 """The pinned Wasmtime C API release that the Vesper Wasmtime packages link.
 
-Linux x86-64 only.
+Linux x86-64 and macOS AArch64. `scripts/windows/test-wasmtime-bindings.ps1`
+pins the Windows x86-64 archive of the same release.
 """
 
 load("./process.axl", "capture", "check")
 
 # Same release as `WASMTIME_VERSION` in tools/bazel/wasmtime.bzl.
 _RELEASE = "v51.0.1"
-_ARCHIVE = "wasmtime-" + _RELEASE + "-x86_64-linux-c-api"
-_URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + _RELEASE + "/" + _ARCHIVE + ".tar.xz"
-_ARCHIVE_SHA256 = "a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede"
+_URL = "https://github.com/bytecodealliance/wasmtime/releases/download/" + _RELEASE + "/"
+_SUFFIX = ".tar.xz"
 
-def c_api_host(ctx: TaskContext) -> bool:
-    """Whether the pinned release has a library for this host."""
-    return ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64"
+# For each host: the archive's name, its SHA-256, the tool that prints one and
+# the variable that tells the loader where else to look for a library.
+_LINUX = struct(
+    archive = "wasmtime-" + _RELEASE + "-x86_64-linux-c-api",
+    sha256 = "a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede",
+    hash_tool = "sha256sum",
+    hash_args = [],
+    loader_variable = "LD_LIBRARY_PATH",
+)
+_MACOS = struct(
+    archive = "wasmtime-" + _RELEASE + "-aarch64-macos-c-api",
+    sha256 = "2e1c42aa24d6079cf55ad2e536857761e3e4aace21b157699cf357ff7d2fd244",
+    hash_tool = "shasum",
+    hash_args = ["-a", "256"],
+    loader_variable = "DYLD_LIBRARY_PATH",
+)
+_HOSTS = {
+    ("linux", "x86_64"): _LINUX,
+    ("macos", "aarch64"): _MACOS,
+}
+
+def _release_of(ctx: TaskContext):
+    release = _HOSTS.get((ctx.std.env.os(), ctx.std.env.arch()))
+    if not release:
+        ctx.std.process.exit(1, "no pinned Wasmtime C API for this host")
+    return release
+
+def c_api_golden_host(ctx: TaskContext) -> bool:
+    """Whether this is the host that the sandbox replay's goldens describe."""
+    return _HOSTS.get((ctx.std.env.os(), ctx.std.env.arch())) == _LINUX
+
+def c_api_loader_variable(ctx: TaskContext) -> str:
+    """The variable that names a directory for the loader to search."""
+    return _release_of(ctx).loader_variable
 
 def c_api_libraries(ctx: TaskContext, work: str) -> str:
     """Download and unpack the C API beneath `work`, and return its library directory."""
-    archive = work + "/c-api.tar.xz"
-    check(ctx, "curl", ["-fsSL", _URL, "-o", archive], work)
-    digest = capture(ctx, "sha256sum", [archive], work).split()
-    if not digest or digest[0] != _ARCHIVE_SHA256:
+    release = _release_of(ctx)
+    archive = work + "/c-api" + _SUFFIX
+    check(ctx, "curl", ["-fsSL", _URL + release.archive + _SUFFIX, "-o", archive], work)
+    digest = capture(ctx, release.hash_tool, release.hash_args + [archive], work).split()
+    if not digest or digest[0] != release.sha256:
         ctx.std.process.exit(1, "Wasmtime C API archive checksum mismatch")
     check(ctx, "tar", ["-xJf", archive, "-C", work], work)
-    return work + "/" + _ARCHIVE + "/lib"
+    return work + "/" + release.archive + "/lib"

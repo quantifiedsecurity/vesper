@@ -1,0 +1,175 @@
+// UTF-8 and UTF-16 in memory C can see.
+use @vesper/wasmtime::{byte_at, write_byte};
+
+// What a conversion answers for text it cannot convert.
+pub const MALFORMED: u64 = 18446744073709551615;
+
+const UNIT_BYTES: u64 = 2;
+const BYTE_VALUES: u32 = 256;
+const BYTE_MASK: u32 = 255;
+// A continuation byte: its marker, the mask that finds it and its payload bits.
+const CONTINUATION: u32 = 128;
+const CONTINUATION_MASK: u32 = 192;
+const CONTINUATION_BITS: u32 = 64;
+const CONTINUATION_PAYLOAD: u32 = 63;
+// The lead bytes of two, three and four byte sequences.
+const TWO_LEAD: u32 = 192;
+const THREE_LEAD: u32 = 224;
+const FOUR_LEAD: u32 = 240;
+const PAST_LEAD: u32 = 245;
+// The least code point of each length, and the value of each length's lead.
+const TWO_LEAST: u32 = 128;
+const THREE_LEAST: u32 = 2048;
+const FOUR_LEAST: u32 = 65536;
+const MOST_CODE_POINT: u32 = 1114111;
+const HIGH_SURROGATE: u32 = 55296;
+const LOW_SURROGATE: u32 = 56320;
+const PAST_SURROGATE: u32 = 57344;
+const SURROGATE_VALUES: u32 = 1024;
+// What an unpaired surrogate reads as.
+const REPLACEMENT: u32 = 65533;
+
+pub fn unit_at(address: u64) -> u32 eff [Ffi[WasmtimeMemory]] {
+    widen_u32(byte_at(address)) +% widen_u32(byte_at(address +% 1)) *% BYTE_VALUES
+}
+
+pub fn write_unit(address: u64, unit: u32) eff [Ffi[WasmtimeMemory]] {
+    write_byte(address, wrapping_u8(unit & BYTE_MASK));
+    write_byte(address +% 1, wrapping_u8(unit / BYTE_VALUES));
+}
+
+fn byte_of(in text: Slice[u8], at: u64) -> u32 {
+    widen_u32(text.try_get(at).unwrap_or(0))
+}
+
+fn continues(byte: u32) -> bool {
+    (byte & CONTINUATION_MASK) == CONTINUATION
+}
+
+fn sequence_length(lead: u32) -> u64 {
+    if lead < CONTINUATION {
+        1
+    } else if lead < TWO_LEAD {
+        0
+    } else if lead < THREE_LEAD {
+        2
+    } else if lead < FOUR_LEAD {
+        3
+    } else if lead < PAST_LEAD {
+        4
+    } else {
+        0
+    }
+}
+
+// Writes the UTF-16 of `text` at `to`, which holds a unit for each byte.
+// Answers the units written, or `MALFORMED` for text that is not UTF-8.
+pub fn utf16_of(in text: Slice[u8], to: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let mut at: u64 = 0;
+    let mut units: u64 = 0;
+    while at < text.len() {
+        let lead = byte_of(in text, at);
+        let length = sequence_length(lead);
+        if length == 0 || at +% length > text.len() {
+            return MALFORMED;
+        }
+        let mut point = if length == 1 {
+            lead
+        } else if length == 2 {
+            lead -% TWO_LEAD
+        } else if length == 3 {
+            lead -% THREE_LEAD
+        } else {
+            lead -% FOUR_LEAD
+        };
+        for i in 1..length {
+            let next = byte_of(in text, at +% i);
+            if !continues(next) {
+                return MALFORMED;
+            }
+            point = point *% CONTINUATION_BITS +% (next & CONTINUATION_PAYLOAD);
+        }
+        let least = if length == 1 {
+            0
+        } else if length == 2 {
+            TWO_LEAST
+        } else if length == 3 {
+            THREE_LEAST
+        } else {
+            FOUR_LEAST
+        };
+        let surrogate = point >= HIGH_SURROGATE && point < PAST_SURROGATE;
+        if point < least || point > MOST_CODE_POINT || surrogate {
+            return MALFORMED;
+        }
+        if point < FOUR_LEAST {
+            write_unit(to +% units *% UNIT_BYTES, point);
+            units = units +% 1;
+        } else {
+            let rest = point -% FOUR_LEAST;
+            write_unit(to +% units *% UNIT_BYTES, HIGH_SURROGATE +% rest / SURROGATE_VALUES);
+            units = units +% 1;
+            write_unit(to +% units *% UNIT_BYTES, LOW_SURROGATE +% rest % SURROGATE_VALUES);
+            units = units +% 1;
+        }
+        at = at +% length;
+    }
+    units
+}
+
+fn write_point(to: u64, at: u64, point: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if point < TWO_LEAST {
+        write_byte(to +% at, wrapping_u8(point));
+        return at +% 1;
+    }
+    let length: u64 = if point < THREE_LEAST {
+        2
+    } else if point < FOUR_LEAST {
+        3
+    } else {
+        4
+    };
+    let mut rest = point;
+    for i in 1..length {
+        let continuation = CONTINUATION +% (rest & CONTINUATION_PAYLOAD);
+        write_byte(to +% at +% (length -% i), wrapping_u8(continuation));
+        rest = rest / CONTINUATION_BITS;
+    }
+    let lead = if length == 2 {
+        TWO_LEAD
+    } else if length == 3 {
+        THREE_LEAD
+    } else {
+        FOUR_LEAD
+    };
+    write_byte(to +% at, wrapping_u8(lead +% rest));
+    at +% length
+}
+
+// Writes the UTF-8 of the `units` of UTF-16 at `text` to `to`, which holds
+// three bytes for each unit. Answers the bytes written.
+pub fn utf8_of(text: u64, units: u64, to: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let mut at: u64 = 0;
+    let mut written: u64 = 0;
+    while at < units {
+        let mut point = unit_at(text +% at *% UNIT_BYTES);
+        at = at +% 1;
+        if point >= HIGH_SURROGATE && point < PAST_SURROGATE {
+            let low = if at < units {
+                unit_at(text +% at *% UNIT_BYTES)
+            } else {
+                0
+            };
+            if point < LOW_SURROGATE && low >= LOW_SURROGATE && low < PAST_SURROGATE {
+                point = FOUR_LEAST
+                    +% (point -% HIGH_SURROGATE) *% SURROGATE_VALUES
+                    +% (low -% LOW_SURROGATE);
+                at = at +% 1;
+            } else {
+                point = REPLACEMENT;
+            }
+        }
+        written = write_point(to, written, point);
+    }
+    written
+}

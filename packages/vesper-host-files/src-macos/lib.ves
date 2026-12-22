@@ -1,0 +1,660 @@
+// macOS AArch64 system calls. A call answers its result, or `0 -% errno` with
+// Linux's number, which `failed` tells apart. A path or a name is the address of
+// a NUL-terminated string. macOS has no call that resolves a path beneath a
+// directory, so @vesper/host-types walks it.
+use @vesper/host-types::{
+    ALREADY,
+    CREATE_MODE,
+    CROSS_DEVICE,
+    DIRECTORY_MODE,
+    ENTRY_END,
+    ENTRY_FAILED,
+    ENTRY_FOUND,
+    Entry,
+    ILLEGAL_SEQUENCE,
+    IN_PROGRESS,
+    IO_ERROR,
+    LINK_LOOP,
+    MODE_DIRECTORY,
+    MODE_SYMLINK,
+    MODE_TYPE_MASK,
+    Metadata,
+    NAME_TOO_LONG,
+    NOT_DIRECTORY,
+    NOT_EMPTY,
+    NO_MEMORY,
+    OVERFLOW,
+    O_CREAT,
+    O_DIRECTORY,
+    O_EXCL,
+    O_NOFOLLOW,
+    O_RDONLY,
+    O_RDWR,
+    O_TRUNC,
+    O_WRONLY,
+    Stat,
+    TRY_AGAIN,
+    UNSUPPORTED,
+    UTIME_NOW,
+    UTIME_OMIT,
+    Walk,
+    WalkStep,
+    end_of_entries,
+    errno_of,
+    failed,
+    mode_of_record,
+    no_metadata,
+    start_walk,
+    walk_errno,
+    walk_follow_link,
+    walk_name,
+    walk_step,
+};
+use @vesper/wasmtime::{
+    allocate,
+    byte_at,
+    bytes_at,
+    release,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+
+// The flags of `open` and of the `*at` calls.
+const NATIVE_RDONLY: u64 = 0;
+const NATIVE_WRONLY: u64 = 1;
+const NATIVE_RDWR: u64 = 2;
+const NATIVE_NONBLOCK: u64 = 4;
+const NATIVE_NOFOLLOW: u64 = 256;
+const NATIVE_CREAT: u64 = 512;
+const NATIVE_TRUNC: u64 = 1024;
+const NATIVE_EXCL: u64 = 2048;
+const NATIVE_DIRECTORY: u64 = 1048576;
+const NATIVE_CLOEXEC: u64 = 16777216;
+const AT_SYMLINK_NOFOLLOW: i32 = 32;
+const AT_REMOVEDIR: i32 = 128;
+// The directory of a path relative to the working directory.
+const AT_WORKING_DIRECTORY: i32 = -2;
+// `fcntl`'s command that flushes a file to the disk itself.
+const F_FULLFSYNC: i32 = 51;
+const SEEK_END: i32 = 2;
+// `tv_nsec` values that mean the time now, and no change: -1 and -2.
+const NATIVE_UTIME_NOW: u64 = 18446744073709551615;
+const NATIVE_UTIME_OMIT: u64 = 18446744073709551614;
+// Two `struct timespec`, and the words of one.
+const TIMES_WORDS: u64 = 4;
+const TIMESPEC_WORDS: u64 = 2;
+const WORD: u64 = 8;
+
+const C_FAILURE: i32 = -1;
+const LONG_FAILURE: i64 = -1;
+const ERRNO_MASK: u64 = 4294967295;
+// Errno values Linux and macOS number the same way end here, apart from 11.
+const LAST_SHARED_ERRNO: u64 = 34;
+const DEADLOCK_ERRNO: u64 = 11;
+
+// `struct stat` of macOS.
+const STAT_BYTES: u64 = 144;
+const STAT_DEVICE: u64 = 0;
+const STAT_MODE: u64 = 4;
+const STAT_LINKS: u64 = 6;
+const STAT_INODE: u64 = 8;
+const STAT_SIZE: u64 = 96;
+const DEVICE_MASK: u64 = 4294967295;
+const BYTE_VALUES: u64 = 256;
+// The fields of `struct dirent`.
+const DIRENT_NAME_LENGTH: u64 = 18;
+const DIRENT_KIND: u64 = 20;
+const DIRENT_NAME: u64 = 21;
+
+// The longest target of a symbolic link.
+const LINK_BYTES: u64 = 4096;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+
+// macOS's numbers for the errno values that differ from Linux's.
+const MAC_TRY_AGAIN: u64 = 35;
+const MAC_IN_PROGRESS: u64 = 36;
+const MAC_ALREADY: u64 = 37;
+const MAC_UNSUPPORTED: u64 = 45;
+const MAC_LINK_LOOP: u64 = 62;
+const MAC_NAME_TOO_LONG: u64 = 63;
+const MAC_NOT_EMPTY: u64 = 66;
+const MAC_OVERFLOW: u64 = 84;
+const MAC_ILLEGAL_SEQUENCE: u64 = 92;
+
+// Linux's number for a macOS errno.
+fn canonical(errno: u64) -> u64 {
+    if errno == DEADLOCK_ERRNO {
+        return IO_ERROR;
+    }
+    if errno <= LAST_SHARED_ERRNO {
+        return errno;
+    }
+    match errno {
+        MAC_TRY_AGAIN => TRY_AGAIN,
+        MAC_IN_PROGRESS => IN_PROGRESS,
+        MAC_ALREADY => ALREADY,
+        MAC_UNSUPPORTED => UNSUPPORTED,
+        MAC_LINK_LOOP => LINK_LOOP,
+        MAC_NAME_TOO_LONG => NAME_TOO_LONG,
+        MAC_NOT_EMPTY => NOT_EMPTY,
+        MAC_OVERFLOW => OVERFLOW,
+        MAC_ILLEGAL_SEQUENCE => ILLEGAL_SEQUENCE,
+        _ => IO_ERROR,
+    }
+}
+
+fn last_error() -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    0 -% canonical(word_at(HostFiles::errno_location()) & ERRNO_MASK)
+}
+
+// An `int` result.
+fn outcome(result: i32) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if result == C_FAILURE {
+        return last_error();
+    }
+    widen_u64(wrapping_u32(result))
+}
+
+// An `ssize_t` or `off_t` result.
+fn long_outcome(result: i64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if result == LONG_FAILURE {
+        return last_error();
+    }
+    wrapping_u64(result)
+}
+
+fn handle_of(file: u64) -> i32 {
+    wrapping_i32(file)
+}
+
+fn native_flags(flags: u64) -> u64 {
+    let access = if (flags & O_RDWR) != 0 {
+        NATIVE_RDWR
+    } else if (flags & O_WRONLY) != 0 {
+        NATIVE_WRONLY
+    } else {
+        NATIVE_RDONLY
+    };
+    let mut native = access | NATIVE_CLOEXEC | NATIVE_NONBLOCK;
+    if (flags & O_CREAT) != 0 {
+        native = native | NATIVE_CREAT;
+    }
+    if (flags & O_EXCL) != 0 {
+        native = native | NATIVE_EXCL;
+    }
+    if (flags & O_TRUNC) != 0 {
+        native = native | NATIVE_TRUNC;
+    }
+    if (flags & O_DIRECTORY) != 0 {
+        native = native | NATIVE_DIRECTORY;
+    }
+    native
+}
+
+fn open_in(directory: i32, path: u64, native: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::openat(directory, path, wrapping_i32(native), widen_i64(CREATE_MODE)))
+}
+
+// The NUL-terminated copy of `text`, 0 when C has no memory.
+fn terminated(in text: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let copy = allocate(text.len() +% 1, 1);
+    if copy != 0 {
+        write_bytes(copy, in text);
+    }
+    copy
+}
+
+fn length_of(path: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let mut length: u64 = 0;
+    while byte_at(path +% length) != 0 {
+        length = length +% 1;
+    }
+    length
+}
+
+fn stat_at_name(directory: u64, name: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(STAT_BYTES, 1);
+    if buffer == 0 {
+        return no_metadata(NO_MEMORY);
+    }
+    let result = outcome(
+        HostFiles::fstatat(handle_of(directory), name, buffer, AT_SYMLINK_NOFOLLOW),
+    );
+    let read = metadata_of(result, buffer);
+    release(buffer);
+    read
+}
+
+fn two_bytes(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let low = widen_u64(widen_u32(byte_at(address)));
+    let high = widen_u64(widen_u32(byte_at(address +% 1)));
+    low +% high *% BYTE_VALUES
+}
+
+fn metadata_of(result: u64, buffer: u64) -> Metadata eff [Ffi[WasmtimeMemory]] {
+    if failed(result) {
+        return no_metadata(errno_of(result));
+    }
+    Metadata {
+        errno: 0,
+        found: Stat {
+            device: word_at(buffer +% STAT_DEVICE) & DEVICE_MASK,
+            inode: word_at(buffer +% STAT_INODE),
+            links: two_bytes(buffer +% STAT_LINKS),
+            kind: two_bytes(buffer +% STAT_MODE) & MODE_TYPE_MASK,
+            size: word_at(buffer +% STAT_SIZE),
+        },
+    }
+}
+
+// What a path resolved to: a name in an open directory, which the caller closes
+// and whose name it releases; or, when `errno` is not 0, why it resolved to
+// nothing.
+struct Resolved {
+    errno: u64,
+    directory: u64,
+    name: u64,
+    // What the path names must be a directory.
+    directory_only: bool,
+}
+
+fn unresolved(errno: u64) -> Resolved {
+    Resolved { errno, directory: 0, name: 0, directory_only: false }
+}
+
+fn current(in opened: ChunkSeq[u64], root: u64) -> u64 {
+    if opened.is_empty() {
+        return root;
+    }
+    opened.try_get(opened.len() -% 1).unwrap_or(root)
+}
+
+fn resolved_at(directory: u64, in name: Slice[u8], directory_only: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let own = duplicate(directory);
+    if failed(own) {
+        return unresolved(errno_of(own));
+    }
+    let copy = terminated(in name);
+    if copy == 0 {
+        close_file(own);
+        return unresolved(NO_MEMORY);
+    }
+    Resolved { errno: 0, directory: own, name: copy, directory_only }
+}
+
+// Resolves the link `name` in `directory` in its place. Answers an errno, or 0.
+fn follow_link(inout walk: Walk, directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(LINK_BYTES, 1);
+    if buffer == 0 {
+        return NO_MEMORY;
+    }
+    let count = read_link(directory, name, buffer, LINK_BYTES);
+    if failed(count) {
+        release(buffer);
+        return errno_of(count);
+    }
+    let target = bytes_at(buffer, count);
+    release(buffer);
+    walk_follow_link(inout walk, in target[0..target.len()]);
+    0
+}
+
+// Takes one step of `walk` into the directory `walk_name`. Answers an errno, or
+// 0.
+fn enter(inout walk: Walk, inout opened: ChunkSeq[u64], root: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = walk_name(in walk);
+    let name = terminated(in text[0..text.len()]);
+    if name == 0 {
+        return NO_MEMORY;
+    }
+    let top = current(in opened, root);
+    let entry = stat_at_name(top, name);
+    let mut errno = entry.errno;
+    if errno == 0 {
+        if entry.found.kind == MODE_SYMLINK {
+            errno = follow_link(inout walk, top, name);
+        } else if entry.found.kind != MODE_DIRECTORY {
+            errno = NOT_DIRECTORY;
+        } else {
+            let next = open_in(
+                handle_of(top),
+                name,
+                NATIVE_RDONLY | NATIVE_DIRECTORY | NATIVE_NOFOLLOW | NATIVE_CLOEXEC,
+            );
+            if failed(next) {
+                errno = errno_of(next);
+            } else {
+                opened.push(next);
+            }
+        }
+    }
+    release(name);
+    errno
+}
+
+fn walk_path(inout walk: Walk, inout opened: ChunkSeq[u64], root: u64, follow: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    loop {
+        match walk_step(inout walk) {
+            WalkStep::WalkEnter => {
+                let errno = enter(inout walk, inout opened, root);
+                if errno != 0 {
+                    return unresolved(errno);
+                }
+            },
+            WalkStep::WalkLeave => {
+                close_file(current(in opened, root));
+                opened.truncate(opened.len() -% 1);
+            },
+            WalkStep::WalkHere => {
+                let here = [DOT];
+                return resolved_at(current(in opened, root), in here[0..here.len()], true);
+            },
+            WalkStep::WalkFailed => return unresolved(walk_errno(in walk)),
+            WalkStep::WalkLast => {
+                let text = walk_name(in walk);
+                let name = terminated(in text[0..text.len()]);
+                if name == 0 {
+                    return unresolved(NO_MEMORY);
+                }
+                let top = current(in opened, root);
+                let entry = stat_at_name(top, name);
+                let link = entry.errno == 0 && entry.found.kind == MODE_SYMLINK;
+                if link && (follow || walk.directory) {
+                    let errno = follow_link(inout walk, top, name);
+                    release(name);
+                    if errno != 0 {
+                        return unresolved(errno);
+                    }
+                } else {
+                    release(name);
+                    if walk.directory && entry.errno == 0 && entry.found.kind != MODE_DIRECTORY {
+                        return unresolved(NOT_DIRECTORY);
+                    }
+                    return resolved_at(top, in text[0..text.len()], walk.directory);
+                }
+            },
+        }
+    }
+}
+
+// Resolves `path` beneath `root`, following a final link only when `follow`.
+fn resolve(root: u64, path: u64, follow: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = bytes_at(path, length_of(path));
+    let mut walk = start_walk(in text[0..text.len()]);
+    let mut opened = ChunkSeq::new[u64]();
+    let resolved = walk_path(inout walk, inout opened, root, follow);
+    for i in 0..opened.len() {
+        close_file(opened.try_get(i).unwrap_or(root));
+    }
+    resolved
+}
+
+fn finish(in resolved: Resolved) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    close_file(resolved.directory);
+    release(resolved.name);
+}
+
+// Opens `path` beneath the directory `directory`. A path that leaves it, by
+// `..`, an absolute path or a symbolic link, answers `EXDEV`.
+pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    // A new file is made where a link is, not where it points.
+    let exclusive = (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0;
+    let follow = (flags & O_NOFOLLOW) == 0 && !exclusive;
+    let resolved = resolve(directory, path, follow);
+    if resolved.errno != 0 {
+        return 0 -% resolved.errno;
+    }
+    let only = if resolved.directory_only {
+        NATIVE_DIRECTORY
+    } else {
+        0
+    };
+    // A link that appeared since the walk is not followed.
+    let file = open_in(
+        handle_of(resolved.directory),
+        resolved.name,
+        native_flags(flags) | NATIVE_NOFOLLOW | only,
+    );
+    finish(in resolved);
+    file
+}
+
+// Opens a path the host chose, following its links. `0 -% errno` when it
+// cannot.
+pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let copy = terminated(in path);
+    if copy == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let file = open_in(AT_WORKING_DIRECTORY, copy, native_flags(flags));
+    release(copy);
+    file
+}
+
+pub fn close_file(file: u64) eff [Ffi[HostFiles]] {
+    let _ = HostFiles::close(handle_of(file));
+}
+
+pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::dup(handle_of(file)))
+}
+
+pub fn make_directory(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::mkdirat(handle_of(directory), name, wrapping_u32(DIRECTORY_MODE)))
+}
+
+pub fn remove_file(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::unlinkat(handle_of(directory), name, 0))
+}
+
+pub fn remove_directory(directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::unlinkat(handle_of(directory), name, AT_REMOVEDIR))
+}
+
+pub fn rename_at(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(
+        HostFiles::renameat(
+            handle_of(old_directory),
+            old_name,
+            handle_of(new_directory),
+            new_name,
+        ),
+    )
+}
+
+pub fn hard_link(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(
+        HostFiles::linkat(
+            handle_of(old_directory),
+            old_name,
+            handle_of(new_directory),
+            new_name,
+            0,
+        ),
+    )
+}
+
+pub fn make_symlink(target: u64, directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::symlinkat(target, handle_of(directory), name))
+}
+
+pub fn read_link(directory: u64, name: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    long_outcome(HostFiles::readlinkat(handle_of(directory), name, buffer, length))
+}
+
+// `times` as macOS numbers them, 0 when C has no memory.
+fn native_times(times: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let native = allocate(TIMES_WORDS, WORD);
+    if native == 0 {
+        return 0;
+    }
+    for i in 0..TIMES_WORDS {
+        let mut value = word_at(times +% i *% WORD);
+        // The nanoseconds follow the seconds of each `timespec`.
+        if i % TIMESPEC_WORDS == 1 {
+            if value == UTIME_NOW {
+                value = NATIVE_UTIME_NOW;
+            } else if value == UTIME_OMIT {
+                value = NATIVE_UTIME_OMIT;
+            }
+        }
+        write_word(native +% i *% WORD, value);
+    }
+    native
+}
+
+// Sets the times of `name` in `directory`, of a link itself.
+pub fn set_link_times(directory: u64, name: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let native = native_times(times);
+    if native == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let result = outcome(
+        HostFiles::utimensat(handle_of(directory), name, native, AT_SYMLINK_NOFOLLOW),
+    );
+    release(native);
+    result
+}
+
+// Sets the times of what `path` beneath `directory` names, following links.
+pub fn set_times_beneath(directory: u64, path: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let resolved = resolve(directory, path, true);
+    if resolved.errno != 0 {
+        return 0 -% resolved.errno;
+    }
+    let result = set_link_times(resolved.directory, resolved.name, times);
+    finish(in resolved);
+    result
+}
+
+// Sets the times of an open file.
+pub fn set_open_times(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let native = native_times(times);
+    if native == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let result = outcome(HostFiles::futimens(handle_of(file), native));
+    release(native);
+    result
+}
+
+pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::ftruncate(handle_of(file), wrapping_i64(size)))
+}
+
+// `fsync` leaves data in the drive's cache; a file system without the full
+// flush still takes it.
+pub fn sync_all(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if HostFiles::fcntl(handle_of(file), F_FULLFSYNC) != C_FAILURE {
+        return 0;
+    }
+    outcome(HostFiles::fsync(handle_of(file)))
+}
+
+pub fn sync_data(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    sync_all(file)
+}
+
+// macOS takes no advice about access.
+pub fn advise_file(file: u64, offset: u64, length: u64, advice: u64) -> u64 {
+    0
+}
+
+// The metadata of an open file.
+pub fn stat_of(file: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(STAT_BYTES, 1);
+    if buffer == 0 {
+        return no_metadata(NO_MEMORY);
+    }
+    let result = outcome(HostFiles::fstat(handle_of(file), buffer));
+    let read = metadata_of(result, buffer);
+    release(buffer);
+    read
+}
+
+// The metadata of what `path` beneath `directory` names, following a final link
+// only when `follow`.
+pub fn stat_beneath(directory: u64, path: u64, follow: bool) -> Metadata
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let resolved = resolve(directory, path, follow);
+    if resolved.errno != 0 {
+        return no_metadata(resolved.errno);
+    }
+    let read = stat_at_name(resolved.directory, resolved.name);
+    finish(in resolved);
+    read
+}
+
+// Reads the entries of the open directory `file`, which `close_reader` closes.
+// 0, with `file` closed, when there is no memory.
+pub fn open_reader(file: u64) -> u64 eff [Ffi[HostFiles]] {
+    let reader = HostFiles::fdopendir(handle_of(file));
+    if reader == 0 {
+        close_file(file);
+    }
+    reader
+}
+
+pub fn next_entry(reader: u64) -> Entry eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    // The end and a failure both answer no record; only a failure sets `errno`.
+    write_byte(HostFiles::errno_location(), 0);
+    let record = HostFiles::readdir(reader);
+    if record == 0 {
+        let failure = word_at(HostFiles::errno_location()) & ERRNO_MASK;
+        return end_of_entries(
+            if failure == 0 {
+                ENTRY_END
+            } else {
+                ENTRY_FAILED
+            }
+        );
+    }
+    Entry {
+        outcome: ENTRY_FOUND,
+        name: record +% DIRENT_NAME,
+        length: two_bytes(record +% DIRENT_NAME_LENGTH),
+        kind: mode_of_record(byte_at(record +% DIRENT_KIND)),
+    }
+}
+
+pub fn close_reader(reader: u64) eff [Ffi[HostFiles]] {
+    let _ = HostFiles::closedir(reader);
+}
+
+pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    long_outcome(HostFiles::pread(handle_of(file), buffer, length, wrapping_i64(offset)))
+}
+
+pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    long_outcome(HostFiles::pwrite(handle_of(file), buffer, length, wrapping_i64(offset)))
+}
+
+// Writes at the end of the file. A run is one thread, so nothing moves the end
+// between the two calls.
+pub fn write_at_end(file: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let end = long_outcome(HostFiles::lseek(handle_of(file), 0, SEEK_END));
+    if failed(end) {
+        return end;
+    }
+    long_outcome(HostFiles::write(handle_of(file), buffer, length))
+}

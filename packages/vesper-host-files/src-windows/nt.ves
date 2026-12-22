@@ -1,0 +1,125 @@
+// Opening with `NtCreateFile`, whose path is relative to a directory's handle
+// and is never rewritten as a Win32 path is.
+use @vesper/host-types::{NO_MEMORY};
+use @vesper/wasmtime::{allocate, release, word_at, write_word};
+use self::status::errno_of_status;
+
+// The access rights asked for.
+pub const SYNCHRONIZE: u32 = 1048576;
+pub const FILE_LIST_DIRECTORY: u32 = 1;
+pub const FILE_TRAVERSE: u32 = 32;
+pub const FILE_READ_ATTRIBUTES: u32 = 128;
+pub const FILE_WRITE_ATTRIBUTES: u32 = 256;
+pub const DELETE: u32 = 65536;
+pub const FILE_GENERIC_READ: u32 = 1179785;
+pub const FILE_GENERIC_WRITE: u32 = 1179926;
+// Reading, writing and deleting are all shared, as a file is on Unix.
+pub const SHARE_ALL: u32 = 7;
+// What to do with a name that exists or does not.
+pub const FILE_OPEN: u32 = 1;
+pub const FILE_CREATE: u32 = 2;
+pub const FILE_OPEN_IF: u32 = 3;
+pub const FILE_OVERWRITE: u32 = 4;
+pub const FILE_OVERWRITE_IF: u32 = 5;
+// How to open.
+pub const FILE_DIRECTORY_FILE: u32 = 1;
+pub const FILE_NON_DIRECTORY_FILE: u32 = 64;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 32;
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 16384;
+// A link is opened itself, never what it points at.
+const FILE_OPEN_REPARSE_POINT: u32 = 2097152;
+const FILE_ATTRIBUTE_NORMAL: u32 = 128;
+// Names match as Windows matches them.
+const OBJ_CASE_INSENSITIVE: u64 = 64;
+
+// `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK` and the handle, in
+// one block.
+const ATTRIBUTES_BYTES: u64 = 48;
+const ATTRIBUTES_ROOT: u64 = 8;
+const ATTRIBUTES_NAME: u64 = 16;
+const ATTRIBUTES_FLAGS: u64 = 24;
+const NAME_AT: u64 = 48;
+const NAME_BUFFER: u64 = 56;
+const STATUS_AT: u64 = 64;
+const HANDLE_AT: u64 = 80;
+const BLOCK_BYTES: u64 = 88;
+const UNIT_BYTES: u64 = 2;
+// `UNICODE_STRING` holds its length and then its capacity, two bytes each.
+const CAPACITY_SHIFT: u64 = 65536;
+
+// Opens the name of `units` UTF-16 units at `name` in `directory`, no units
+// naming `directory` itself. Answers the handle, or `0 -% errno`.
+pub fn open_units(
+    directory: u64,
+    name: u64,
+    units: u64,
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let block = allocate(BLOCK_BYTES, 1);
+    if block == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let bytes = units *% UNIT_BYTES;
+    write_word(block +% NAME_AT, bytes +% bytes *% CAPACITY_SHIFT);
+    write_word(block +% NAME_BUFFER, name);
+    write_word(block, ATTRIBUTES_BYTES);
+    write_word(block +% ATTRIBUTES_ROOT, directory);
+    write_word(block +% ATTRIBUTES_NAME, block +% NAME_AT);
+    write_word(block +% ATTRIBUTES_FLAGS, OBJ_CASE_INSENSITIVE);
+    let status = HostFiles::NtCreateFile(
+        block +% HANDLE_AT,
+        access | SYNCHRONIZE,
+        block,
+        block +% STATUS_AT,
+        0,
+        FILE_ATTRIBUTE_NORMAL,
+        SHARE_ALL,
+        disposition,
+        options
+            | FILE_SYNCHRONOUS_IO_NONALERT
+            | FILE_OPEN_FOR_BACKUP_INTENT
+            | FILE_OPEN_REPARSE_POINT,
+        0,
+        0,
+    );
+    let handle = if status == 0 {
+        word_at(block +% HANDLE_AT)
+    } else {
+        0 -% errno_of_status(status)
+    };
+    release(block);
+    handle
+}
+
+// What an older system or file system answers for a class of
+// `NtSetInformationFile` it does not know.
+const STATUS_INVALID_INFO_CLASS: u32 = 3221225475;
+const STATUS_INVALID_PARAMETER: u32 = 3221225485;
+const STATUS_NOT_SUPPORTED: u32 = 3221225659;
+const STATUS_NOT_IMPLEMENTED: u32 = 3221225474;
+
+// Whether the status says the kind of change asked for is not known.
+pub fn unknown_change(status: u32) -> bool {
+    status == STATUS_INVALID_INFO_CLASS
+        || status == STATUS_INVALID_PARAMETER
+        || status == STATUS_NOT_SUPPORTED
+        || status == STATUS_NOT_IMPLEMENTED
+}
+
+const IO_STATUS_BYTES: u64 = 16;
+const STATUS_NO_MEMORY: u32 = 3221225495;
+
+// Changes the open file by the `class` of `NtSetInformationFile`. Answers the
+// status.
+pub fn set_information(file: u64, information: u64, length: u32, class: u32) -> u32
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let status = allocate(IO_STATUS_BYTES, 1);
+    if status == 0 {
+        return STATUS_NO_MEMORY;
+    }
+    let result = HostFiles::NtSetInformationFile(file, status, information, length, class);
+    release(status);
+    result
+}

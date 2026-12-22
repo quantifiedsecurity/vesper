@@ -5,6 +5,7 @@
 // mappings, so this needs Linux.
 //
 // A budget serves one engine, on one thread, and must outlive it.
+use @vesper/host-memory::{commit_memory, reserve_memory, unmap_memory};
 use self::engine::{EngineSettings, configured};
 use self::error::host_error;
 use self::memory::{WORD_BYTES, allocate, release, word_at, write_word};
@@ -40,14 +41,6 @@ const ANSWER_BASE: u64 = 8;
 const ANSWER_GROW: u64 = 16;
 const ANSWER_FINALIZE: u64 = 24;
 
-// Linux: no access, read and write, and a private anonymous mapping that
-// reserves no swap.
-const PROTECT_NONE: i32 = 0;
-const PROTECT_READ_WRITE: i32 = 3;
-const MAP_FLAGS: i32 = 16418;
-const NO_FILE: i32 = -1;
-// What `mmap` answers when it fails: -1.
-const MAP_FAILED: u64 = 18446744073709551615;
 const LARGEST: u64 = 18446744073709551615;
 
 // The sum, or the largest number when it does not fit.
@@ -80,17 +73,14 @@ fn refund(budget: u64, bytes: u64) eff [Ffi[WasmtimeMemory]] {
     write_word(budget +% USED, word_at(budget +% USED) -% bytes);
 }
 
-fn open_up(base: u64, bytes: u64) -> bool eff [Ffi[WasmtimeMemory]] {
-    bytes == 0 || WasmtimeMemory::mprotect(base, bytes, PROTECT_READ_WRITE) == 0
-}
-
 fn memory_base(env: u64, size: u64, capacity: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     write_word(size, word_at(env +% SIZE));
     write_word(capacity, word_at(env +% CAPACITY));
     word_at(env +% BASE)
 }
 
-fn memory_grow(env: u64, new_size: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
+fn memory_grow(env: u64, new_size: u64) -> u64
+    eff [Ffi[HostMemory], Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
     let size = word_at(env +% SIZE);
     if new_size <= size {
         return 0;
@@ -103,7 +93,7 @@ fn memory_grow(env: u64, new_size: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Was
     if !charge(budget, more) {
         return host_error("memory limit exceeded");
     }
-    if !open_up(word_at(env +% BASE), new_size) {
+    if !commit_memory(word_at(env +% BASE), new_size) {
         refund(budget, more);
         return host_error("cannot grow a memory");
     }
@@ -111,14 +101,14 @@ fn memory_grow(env: u64, new_size: u64) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Was
     0
 }
 
-fn memory_drop(env: u64) eff [Ffi[WasmtimeMemory]] {
+fn memory_drop(env: u64) eff [Ffi[HostMemory], Ffi[WasmtimeMemory]] {
     refund(word_at(env +% BUDGET), word_at(env +% SIZE));
-    let _ = WasmtimeMemory::munmap(word_at(env +% BASE), word_at(env +% MAPPED));
+    unmap_memory(word_at(env +% BASE), word_at(env +% MAPPED));
     release(env);
 }
 
 fn memory_make(budget: u64, request: u64, answer: u64) -> u64
-    eff [Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
+    eff [Ffi[HostMemory], Ffi[WasmtimeMemory], Ffi[Wasmtime]] {
     let minimum = word_at(request +% REQUEST_MINIMUM);
     let reserved = word_at(request +% REQUEST_RESERVED);
     let capacity = if reserved > minimum {
@@ -134,13 +124,13 @@ fn memory_make(budget: u64, request: u64, answer: u64) -> u64
     // An empty mapping is refused, so a memory that can hold nothing still
     // maps a page.
     let length = if mapped == 0 { 1 } else { mapped };
-    let base = WasmtimeMemory::mmap(0, length, PROTECT_NONE, MAP_FLAGS, NO_FILE, 0);
-    if env == 0 || base == MAP_FAILED || !open_up(base, minimum) {
+    let base = reserve_memory(length);
+    if env == 0 || base == 0 || !commit_memory(base, minimum) {
         if env != 0 {
             release(env);
         }
-        if base != MAP_FAILED {
-            let _ = WasmtimeMemory::munmap(base, length);
+        if base != 0 {
+            unmap_memory(base, length);
         }
         refund(budget, minimum);
         return host_error("cannot map a memory");

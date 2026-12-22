@@ -1,0 +1,386 @@
+// Linux x86-64 system calls. A call answers its result, or `0 -% errno`, which
+// `failed` tells apart. A path or a name is the address of a NUL-terminated
+// string.
+use @vesper/host-types::{
+    CREATE_MODE,
+    DIRECTORY_MODE,
+    ENTRY_END,
+    ENTRY_FAILED,
+    ENTRY_FOUND,
+    Entry,
+    MODE_TYPE_MASK,
+    Metadata,
+    NO_MEMORY,
+    O_CREAT,
+    O_DIRECTORY,
+    O_NOFOLLOW,
+    O_PATH,
+    Stat,
+    TRY_AGAIN,
+    end_of_entries,
+    errno_of,
+    failed,
+    mode_of_record,
+    no_metadata,
+};
+use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte, write_bytes, write_word};
+
+// System call numbers.
+const SYS_WRITE: u64 = 1;
+const SYS_CLOSE: u64 = 3;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSEEK: u64 = 8;
+const SYS_PREAD: u64 = 17;
+const SYS_PWRITE: u64 = 18;
+const SYS_DUP: u64 = 32;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_FADVISE64: u64 = 221;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_RENAMEAT: u64 = 264;
+const SYS_LINKAT: u64 = 265;
+const SYS_SYMLINKAT: u64 = 266;
+const SYS_READLINKAT: u64 = 267;
+const SYS_UTIMENSAT: u64 = 280;
+const SYS_OPENAT2: u64 = 437;
+
+// `utimensat`'s flag to set the times of a link itself, and `unlinkat`'s to
+// remove a directory.
+const AT_SYMLINK_NOFOLLOW: u64 = 256;
+const AT_REMOVEDIR: u64 = 512;
+// `openat2`'s directory for a path relative to the working directory, -100.
+const AT_WORKING_DIRECTORY: u64 = 18446744073709551516;
+const OPEN_FILES: Str = "/proc/self/fd/";
+// The decimal digits of the largest `u64`.
+const MOST_DIGITS: u64 = 20;
+const DIGIT_ZERO: u8 = 48;
+
+// Linux's `O_CLOEXEC`, and `O_NONBLOCK`: opening a FIFO or a device must not
+// wait for its other end.
+const O_CLOEXEC: u64 = 524288;
+const O_NONBLOCK: u64 = 2048;
+
+// `openat2` resolve flags: no path component may leave the directory, and no
+// magic link under `/proc` is followed.
+const RESOLVE_NO_MAGICLINKS: u64 = 2;
+const RESOLVE_BENEATH: u64 = 8;
+// `struct open_how` is three words.
+const OPEN_HOW_WORDS: u64 = 3;
+const RESOLVE_AT: u64 = 16;
+// A concurrent rename can make `openat2` ask to be called again.
+const OPEN_ATTEMPTS: u32 = 4;
+const SEEK_END: u64 = 2;
+const WORD: u64 = 8;
+
+// What a failed C call answers, -1, and the bits of `errno`.
+const C_FAILURE: u64 = 18446744073709551615;
+const ERRNO_MASK: u64 = 4294967295;
+
+// `struct stat` of x86-64.
+const STAT_BYTES: u64 = 144;
+const STAT_DEVICE: u64 = 0;
+const STAT_INODE: u64 = 8;
+const STAT_LINKS: u64 = 16;
+const STAT_MODE: u64 = 24;
+const STAT_SIZE: u64 = 48;
+
+// A directory reader: the open directory, the records last read, their bytes
+// and the next record's offset.
+const READER_FILE: u64 = 0;
+const READER_RECORDS: u64 = 8;
+const READER_FILLED: u64 = 16;
+const READER_OFFSET: u64 = 24;
+const READER_WORDS: u64 = 4;
+const RECORDS_BYTES: u64 = 4096;
+// The fields of a `linux_dirent64`.
+const RECORD_LENGTH_AT: u64 = 16;
+const RECORD_KIND_AT: u64 = 18;
+const RECORD_NAME_AT: u64 = 19;
+const BYTE_VALUES: u64 = 256;
+
+fn system(number: u64, first: u64, second: u64, third: u64, fourth: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(HostFiles::syscall(number, first, second, third, fourth))
+}
+
+// A call's result, or `0 -% errno`.
+fn outcome(result: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if result != C_FAILURE {
+        return result;
+    }
+    0 -% (word_at(HostFiles::errno_location()) & ERRNO_MASK)
+}
+
+// Opens `path` beneath the directory `directory`. The kernel refuses a path that
+// leaves it, by `..`, an absolute path or a symbolic link, with `EXDEV`.
+pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let how = allocate(OPEN_HOW_WORDS, WORD);
+    if how == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    // `openat2` accepts no `O_NONBLOCK` with `O_PATH`, which never waits.
+    let waits = if (flags & O_PATH) != 0 { 0 } else { O_NONBLOCK };
+    write_word(how, flags | O_CLOEXEC | waits);
+    write_word(
+        how +% WORD,
+        if (flags & O_CREAT) != 0 {
+            CREATE_MODE
+        } else {
+            0
+        },
+    );
+    write_word(how +% RESOLVE_AT, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS);
+    let mut result = 0 -% TRY_AGAIN;
+    let mut attempts = 0;
+    while attempts < OPEN_ATTEMPTS && result == 0 -% TRY_AGAIN {
+        result = system(SYS_OPENAT2, directory, path, how, OPEN_HOW_WORDS *% WORD);
+        attempts = attempts +% 1;
+    }
+    release(how);
+    result
+}
+
+// Opens a path the host chose, following its links. `0 -% errno` when it
+// cannot.
+pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let copy = allocate(path.len() +% 1, 1);
+    if copy == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_bytes(copy, in path);
+    let how = allocate(OPEN_HOW_WORDS, WORD);
+    if how == 0 {
+        release(copy);
+        return 0 -% NO_MEMORY;
+    }
+    write_word(how, flags | O_CLOEXEC);
+    let result = system(SYS_OPENAT2, AT_WORKING_DIRECTORY, copy, how, OPEN_HOW_WORDS *% WORD);
+    release(how);
+    release(copy);
+    result
+}
+
+pub fn close_file(file: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let _ = system(SYS_CLOSE, file, 0, 0, 0);
+}
+
+pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_DUP, file, 0, 0, 0)
+}
+
+pub fn make_directory(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_MKDIRAT, directory, name, DIRECTORY_MODE, 0)
+}
+
+pub fn remove_file(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_UNLINKAT, directory, name, 0, 0)
+}
+
+pub fn remove_directory(directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_UNLINKAT, directory, name, AT_REMOVEDIR, 0)
+}
+
+pub fn rename_at(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_RENAMEAT, old_directory, old_name, new_directory, new_name)
+}
+
+pub fn hard_link(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    outcome(
+        HostFiles::syscall_five(SYS_LINKAT, old_directory, old_name, new_directory, new_name, 0),
+    )
+}
+
+pub fn make_symlink(target: u64, directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_SYMLINKAT, target, directory, name, 0)
+}
+
+pub fn read_link(directory: u64, name: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_READLINKAT, directory, name, buffer, length)
+}
+
+// Sets the times of `name` in `directory`, of a link itself.
+pub fn set_link_times(directory: u64, name: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_UTIMENSAT, directory, name, times, AT_SYMLINK_NOFOLLOW)
+}
+
+// Sets the times of what `path` beneath `directory` names, following links.
+pub fn set_times_beneath(directory: u64, path: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let file = open_beneath(directory, path, O_PATH);
+    if failed(file) {
+        return file;
+    }
+    let result = set_times_of_named(file, times);
+    close_file(file);
+    result
+}
+
+// `utimensat` takes no `O_PATH` descriptor, so such a file is named by its
+// entry under `/proc`.
+fn set_times_of_named(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let prefix = OPEN_FILES.as_bytes();
+    let path = allocate(prefix.len() +% MOST_DIGITS +% 1, 1);
+    if path == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_bytes(path, in prefix);
+    let mut digits: u64 = 1;
+    let mut rest = file / 10;
+    while rest != 0 {
+        digits = digits +% 1;
+        rest = rest / 10;
+    }
+    let mut number = file;
+    for i in 0..digits {
+        let at = path +% prefix.len() +% (digits -% 1 -% i);
+        write_byte(at, DIGIT_ZERO +% wrapping_u8(number % 10));
+        number = number / 10;
+    }
+    let result = system(SYS_UTIMENSAT, AT_WORKING_DIRECTORY, path, times, 0);
+    release(path);
+    result
+}
+
+// Sets the times of an open file.
+pub fn set_open_times(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_UTIMENSAT, file, 0, times, 0)
+}
+
+pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_FTRUNCATE, file, size, 0, 0)
+}
+
+pub fn sync_all(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_FSYNC, file, 0, 0, 0)
+}
+
+pub fn sync_data(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_FDATASYNC, file, 0, 0, 0)
+}
+
+pub fn advise_file(file: u64, offset: u64, length: u64, advice: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_FADVISE64, file, offset, length, advice)
+}
+
+// The metadata of an open file, `O_PATH` ones too.
+pub fn stat_of(file: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(STAT_BYTES, 1);
+    if buffer == 0 {
+        return no_metadata(NO_MEMORY);
+    }
+    let result = system(SYS_FSTAT, file, buffer, 0, 0);
+    let found = Stat {
+        device: word_at(buffer +% STAT_DEVICE),
+        inode: word_at(buffer +% STAT_INODE),
+        links: word_at(buffer +% STAT_LINKS),
+        kind: word_at(buffer +% STAT_MODE) & MODE_TYPE_MASK,
+        size: word_at(buffer +% STAT_SIZE),
+    };
+    release(buffer);
+    if failed(result) {
+        no_metadata(errno_of(result))
+    } else {
+        Metadata { errno: 0, found }
+    }
+}
+
+// The metadata of what `path` beneath `directory` names, following a final link
+// only when `follow`.
+pub fn stat_beneath(directory: u64, path: u64, follow: bool) -> Metadata
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
+    let file = open_beneath(directory, path, flags);
+    if failed(file) {
+        return no_metadata(errno_of(file));
+    }
+    let read = stat_of(file);
+    close_file(file);
+    read
+}
+
+// Reads the entries of the open directory `file`, which `close_reader` closes.
+// 0, with `file` closed, when there is no memory.
+pub fn open_reader(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let reader = allocate(READER_WORDS, WORD);
+    let records = allocate(RECORDS_BYTES, 1);
+    if reader == 0 || records == 0 {
+        release(reader);
+        release(records);
+        close_file(file);
+        return 0;
+    }
+    write_word(reader +% READER_FILE, file);
+    write_word(reader +% READER_RECORDS, records);
+    reader
+}
+
+pub fn next_entry(reader: u64) -> Entry eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let records = word_at(reader +% READER_RECORDS);
+    let mut offset = word_at(reader +% READER_OFFSET);
+    if offset >= word_at(reader +% READER_FILLED) {
+        let filled = system(
+            SYS_GETDENTS64,
+            word_at(reader +% READER_FILE),
+            records,
+            RECORDS_BYTES,
+            0,
+        );
+        if failed(filled) {
+            return end_of_entries(ENTRY_FAILED);
+        }
+        if filled == 0 {
+            return end_of_entries(ENTRY_END);
+        }
+        write_word(reader +% READER_FILLED, filled);
+        offset = 0;
+    }
+    let record = records +% offset;
+    let high = widen_u64(widen_u32(byte_at(record +% RECORD_LENGTH_AT +% 1)));
+    let low = widen_u64(widen_u32(byte_at(record +% RECORD_LENGTH_AT)));
+    write_word(reader +% READER_OFFSET, offset +% low +% high *% BYTE_VALUES);
+    let name = record +% RECORD_NAME_AT;
+    Entry {
+        outcome: ENTRY_FOUND,
+        name,
+        length: HostFiles::strlen(name),
+        kind: mode_of_record(byte_at(record +% RECORD_KIND_AT)),
+    }
+}
+
+pub fn close_reader(reader: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    close_file(word_at(reader +% READER_FILE));
+    release(word_at(reader +% READER_RECORDS));
+    release(reader);
+}
+
+pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_PREAD, file, buffer, length, offset)
+}
+
+pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    system(SYS_PWRITE, file, buffer, length, offset)
+}
+
+// Writes at the end of the file. A run is one thread, so nothing moves the end
+// between the two calls.
+pub fn write_at_end(file: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let end = system(SYS_LSEEK, file, 0, SEEK_END, 0);
+    if failed(end) {
+        return end;
+    }
+    system(SYS_WRITE, file, buffer, length, 0)
+}

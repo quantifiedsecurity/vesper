@@ -1,0 +1,1382 @@
+// Windows x86-64 calls. A call answers its result, or `0 -% errno` with Linux's
+// number, which `failed` tells apart. A file is a handle. A path or a name is
+// the address of a NUL-terminated UTF-8 string. Windows has no call that
+// resolves a path beneath a directory, so @vesper/host-types walks it, and each
+// component is opened relative to the directory's handle. A name holds no `\`,
+// which Windows splits a path at, and no `:`, which names a stream of a file.
+use @vesper/host-types::{
+    ACCESS_DENIED,
+    BAD_DESCRIPTOR,
+    BUSY,
+    CROSS_DEVICE,
+    ENTRY_END,
+    ENTRY_FAILED,
+    ENTRY_FOUND,
+    Entry,
+    EXISTS,
+    ILLEGAL_SEQUENCE,
+    INVALID_ARGUMENT,
+    IS_DIRECTORY,
+    LINK_LOOP,
+    MODE_DIRECTORY,
+    MODE_REGULAR,
+    MODE_SYMLINK,
+    Metadata,
+    NOT_DIRECTORY,
+    NOT_PERMITTED,
+    NO_ENTRY,
+    NO_MEMORY,
+    OVERFLOW,
+    O_CREAT,
+    O_DIRECTORY,
+    O_EXCL,
+    O_NOFOLLOW,
+    O_PATH,
+    O_RDWR,
+    O_TRUNC,
+    O_WRONLY,
+    Stat,
+    UTIME_NOW,
+    UTIME_OMIT,
+    Walk,
+    WalkStep,
+    end_of_entries,
+    errno_of,
+    failed,
+    no_metadata,
+    start_walk,
+    walk_errno,
+    walk_follow_link,
+    walk_name,
+    walk_step,
+};
+use @vesper/wasmtime::{
+    allocate,
+    byte_at,
+    bytes_at,
+    release,
+    word_at,
+    write_byte,
+    write_bytes,
+    write_word,
+};
+use self::nt::{
+    DELETE,
+    FILE_CREATE,
+    FILE_DIRECTORY_FILE,
+    FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE,
+    FILE_NON_DIRECTORY_FILE,
+    FILE_OPEN,
+    FILE_OPEN_IF,
+    FILE_OVERWRITE,
+    FILE_OVERWRITE_IF,
+    FILE_READ_ATTRIBUTES,
+    FILE_WRITE_ATTRIBUTES,
+    SHARE_ALL,
+    open_units,
+    set_information,
+    unknown_change,
+};
+use self::status::{errno_of_code, errno_of_status};
+use self::text::{MALFORMED, unit_at, utf16_of, utf8_of, write_unit};
+
+// `GetCurrentProcess`'s pseudo handle, `INVALID_HANDLE_VALUE` too, -1.
+const CURRENT_PROCESS: u64 = 18446744073709551615;
+const INVALID_HANDLE: u64 = 18446744073709551615;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+// `CreateFileW`'s disposition and the flag that opens a directory.
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 33554432;
+const ATTRIBUTE_DIRECTORY: u64 = 16;
+const ATTRIBUTE_REPARSE_POINT: u64 = 1024;
+// The reparse points that are links.
+const REPARSE_SYMLINK: u64 = 2684354572;
+const REPARSE_MOUNT_POINT: u64 = 2684354563;
+// Classes of `GetFileInformationByHandleEx` and `SetFileInformationByHandle`.
+const BASIC_INFORMATION: u32 = 0;
+const END_OF_FILE_INFORMATION: u32 = 6;
+const ATTRIBUTE_TAG_INFORMATION: u32 = 9;
+const DIRECTORY_INFORMATION: u32 = 10;
+const DIRECTORY_RESTART_INFORMATION: u32 = 11;
+// Classes of `NtSetInformationFile`: the first of each pair takes flags that
+// give Unix's behaviour, the second is what an older system knows.
+const RENAME_POSIX_INFORMATION: u32 = 65;
+const RENAME_INFORMATION: u32 = 10;
+const LINK_INFORMATION: u32 = 11;
+const DISPOSITION_POSIX_INFORMATION: u32 = 64;
+const DISPOSITION_INFORMATION: u32 = 13;
+// Delete, at once, a read-only file too.
+const DISPOSITION_POSIX_FLAGS: u64 = 19;
+// Replace a file of the new name, at once, a read-only one too.
+const RENAME_POSIX_FLAGS: u64 = 67;
+const RENAME_REPLACE: u64 = 1;
+const DELETE_FILE: u8 = 1;
+const DISPOSITION_FLAGS_BYTES: u32 = 4;
+const DISPOSITION_BYTES: u32 = 1;
+// `FILE_RENAME_INFORMATION` and `FILE_LINK_INFORMATION`: flags, the directory,
+// the name's length in bytes and the name.
+const NAMED_ROOT: u64 = 8;
+const NAMED_LENGTH: u64 = 16;
+const NAMED_NAME: u64 = 20;
+const NAMED_LEAST_BYTES: u64 = 24;
+const UNIT_BYTES: u64 = 2;
+const UNIT_VALUES: u64 = 65536;
+// The most bytes of UTF-8 a unit of UTF-16 needs.
+const BYTES_PER_UNIT: u64 = 3;
+
+const FSCTL_GET_REPARSE_POINT: u32 = 589992;
+const REPARSE_BYTES: u64 = 16384;
+// `REPARSE_DATA_BUFFER`: the tag, then the offsets and lengths of the two forms
+// of the target, the flags of a symbolic link and the text.
+const REPARSE_SUBSTITUTE_OFFSET: u64 = 8;
+const REPARSE_SUBSTITUTE_LENGTH: u64 = 10;
+const REPARSE_PRINT_OFFSET: u64 = 12;
+const REPARSE_PRINT_LENGTH: u64 = 14;
+const REPARSE_FLAGS: u64 = 16;
+const SYMLINK_TEXT: u64 = 20;
+const MOUNT_TEXT: u64 = 16;
+const SYMLINK_RELATIVE: u64 = 1;
+
+// `BY_HANDLE_FILE_INFORMATION`.
+const INFORMATION_BYTES: u64 = 56;
+const INFORMATION_VOLUME: u64 = 28;
+const INFORMATION_SIZE_HIGH: u64 = 32;
+const INFORMATION_SIZE_LOW: u64 = 36;
+const INFORMATION_LINKS: u64 = 40;
+const INFORMATION_INDEX_HIGH: u64 = 44;
+const INFORMATION_INDEX_LOW: u64 = 48;
+const HALF_VALUES: u64 = 4294967296;
+const TAG_BYTES: u64 = 8;
+const TAG_AT: u64 = 4;
+
+// `FILE_BASIC_INFORMATION`: four times and the attributes.
+const BASIC_BYTES: u32 = 40;
+const BASIC_ACCESS_TIME: u64 = 8;
+const BASIC_WRITE_TIME: u64 = 16;
+const TIMESPEC_BYTES: u64 = 16;
+const WORD: u64 = 8;
+// A `FILETIME` counts tenths of a microsecond from 1601.
+const TICKS_PER_SECOND: u64 = 10000000;
+const NANOSECONDS_PER_TICK: u64 = 100;
+const UNIX_EPOCH_TICKS: u64 = 116444736000000000;
+// The most seconds after 1970 a `FILETIME` holds.
+const MOST_SECONDS: u64 = 910692730084;
+
+// A block for a transfer: the count moved and the `OVERLAPPED`.
+const TRANSFER_BYTES: u64 = 40;
+const OVERLAPPED_AT: u64 = 8;
+const OVERLAPPED_OFFSET: u64 = 24;
+const MOST_TRANSFER: u64 = 1073741824;
+// The offset that means the end of the file.
+const AT_END: u64 = 18446744073709551615;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+// `CreateSymbolicLinkW`'s flags.
+const LINK_TO_DIRECTORY: u32 = 1;
+const LINK_UNPRIVILEGED: u32 = 2;
+// The units of the longest path.
+const PATH_UNITS: u64 = 32768;
+
+// A directory reader: the handle, the records last read, a name in UTF-8, the
+// next record's offset and where the reader stands.
+const READER_FILE: u64 = 0;
+const READER_RECORDS: u64 = 8;
+const READER_NAME: u64 = 16;
+const READER_OFFSET: u64 = 24;
+const READER_STATE: u64 = 32;
+const READER_WORDS: u64 = 5;
+const UNREAD: u64 = 0;
+const HOLDS_RECORDS: u64 = 1;
+const USED_RECORDS: u64 = 2;
+const RECORDS_BYTES: u64 = 4096;
+// The longest name, 255 units, in UTF-8.
+const NAME_BYTES: u64 = 1024;
+// `FILE_ID_BOTH_DIR_INFO`: the next record's offset, the attributes, the name's
+// bytes, the reparse tag and the name.
+const RECORD_ATTRIBUTES: u64 = 56;
+const RECORD_NAME_LENGTH: u64 = 60;
+const RECORD_TAG: u64 = 64;
+const RECORD_NAME: u64 = 104;
+
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
+
+// A call's error code as the call's answer.
+fn refusal(code: u32) -> u64 {
+    0 -% errno_of_code(code)
+}
+
+// A `BOOL` result.
+fn checked(result: i32, code: u32) -> u64 {
+    if result == 0 {
+        return refusal(code);
+    }
+    0
+}
+
+fn half_at(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    widen_u64(unit_at(address)) +% widen_u64(unit_at(address +% UNIT_BYTES)) *% UNIT_VALUES
+}
+
+fn length_of(path: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let mut length: u64 = 0;
+    while byte_at(path +% length) != 0 {
+        length = length +% 1;
+    }
+    length
+}
+
+fn text_of(path: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(path, length_of(path))
+}
+
+fn is_dot(in name: Slice[u8]) -> bool {
+    name.len() == 1 && name.try_get(0) == Option::Some(DOT)
+}
+
+fn is_parent(in name: Slice[u8]) -> bool {
+    name.len() == 2 && name.try_get(0) == Option::Some(DOT) && name.try_get(1) == Option::Some(DOT)
+}
+
+fn splits(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if byte == SLASH || byte == BACKSLASH || byte == COLON || byte == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Opens the single component `name` in `directory`, `.` naming the directory.
+fn open_name(
+    directory: u64,
+    in name: Slice[u8],
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if is_dot(in name) {
+        return open_units(directory, 0, 0, access, disposition, options);
+    }
+    if name.is_empty() {
+        return 0 -% NO_ENTRY;
+    }
+    if is_parent(in name) || splits(in name) {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    let wide = allocate(name.len(), UNIT_BYTES);
+    if wide == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let units = utf16_of(in name, wide);
+    let file = if units == MALFORMED {
+        0 -% ILLEGAL_SEQUENCE
+    } else {
+        open_units(directory, wide, units, access, disposition, options)
+    };
+    release(wide);
+    file
+}
+
+// The class of a handle's reparse point, 0 when it has none.
+fn tag_of(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let information = allocate(TAG_BYTES, 1);
+    if information == 0 {
+        return 0;
+    }
+    let (read, _) = HostFiles::GetFileInformationByHandleEx(
+        file,
+        ATTRIBUTE_TAG_INFORMATION,
+        information,
+        wrapping_u32(TAG_BYTES),
+    );
+    let tag = if read == 0 {
+        0
+    } else {
+        half_at(information +% TAG_AT)
+    };
+    release(information);
+    tag
+}
+
+fn kind_of(attributes: u64, tag: u64) -> u64 {
+    if (attributes & ATTRIBUTE_REPARSE_POINT) != 0
+        && (tag == REPARSE_SYMLINK || tag == REPARSE_MOUNT_POINT)
+    {
+        return MODE_SYMLINK;
+    }
+    if (attributes & ATTRIBUTE_DIRECTORY) != 0 {
+        return MODE_DIRECTORY;
+    }
+    MODE_REGULAR
+}
+
+// The metadata of an open handle.
+pub fn stat_of(file: u64) -> Metadata eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(INFORMATION_BYTES, 1);
+    if buffer == 0 {
+        return no_metadata(NO_MEMORY);
+    }
+    let (read, code) = HostFiles::GetFileInformationByHandle(file, buffer);
+    if read == 0 {
+        release(buffer);
+        return no_metadata(errno_of_code(code));
+    }
+    let attributes = half_at(buffer);
+    let tag = if (attributes & ATTRIBUTE_REPARSE_POINT) != 0 {
+        tag_of(file)
+    } else {
+        0
+    };
+    let size_high = half_at(buffer +% INFORMATION_SIZE_HIGH);
+    let index_high = half_at(buffer +% INFORMATION_INDEX_HIGH);
+    let found = Stat {
+        device: half_at(buffer +% INFORMATION_VOLUME),
+        inode: index_high *% HALF_VALUES +% half_at(buffer +% INFORMATION_INDEX_LOW),
+        links: half_at(buffer +% INFORMATION_LINKS),
+        kind: kind_of(attributes, tag),
+        size: size_high *% HALF_VALUES +% half_at(buffer +% INFORMATION_SIZE_LOW),
+    };
+    release(buffer);
+    Metadata { errno: 0, found }
+}
+
+fn stat_name(directory: u64, in name: Slice[u8]) -> Metadata
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let file = open_name(directory, in name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if failed(file) {
+        return no_metadata(errno_of(file));
+    }
+    let read = stat_of(file);
+    close_file(file);
+    read
+}
+
+// Where a link points, with `/` between components; or, when `errno` is not 0,
+// why it cannot be read.
+struct Target {
+    errno: u64,
+    // Relative to the link's directory.
+    relative: bool,
+    text: ChunkSeq[u8],
+}
+
+fn no_target(errno: u64) -> Target {
+    Target { errno, relative: false, text: ChunkSeq::new[u8]() }
+}
+
+// Reads the reparse point of `file` into `buffer`.
+fn target_in(file: u64, buffer: u64, returned: u64) -> Target
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let (read, code) = HostFiles::DeviceIoControl(
+        file,
+        FSCTL_GET_REPARSE_POINT,
+        0,
+        0,
+        buffer,
+        wrapping_u32(REPARSE_BYTES),
+        returned,
+        0,
+    );
+    if read == 0 {
+        return no_target(errno_of_code(code));
+    }
+    let tag = half_at(buffer);
+    if tag != REPARSE_SYMLINK && tag != REPARSE_MOUNT_POINT {
+        return no_target(INVALID_ARGUMENT);
+    }
+    let symlink = tag == REPARSE_SYMLINK;
+    let relative = symlink && (half_at(buffer +% REPARSE_FLAGS) & SYMLINK_RELATIVE) != 0;
+    let text = buffer +% if symlink { SYMLINK_TEXT } else { MOUNT_TEXT };
+    let mut offset = unit_at(buffer +% REPARSE_PRINT_OFFSET);
+    let mut length = unit_at(buffer +% REPARSE_PRINT_LENGTH);
+    if length == 0 {
+        offset = unit_at(buffer +% REPARSE_SUBSTITUTE_OFFSET);
+        length = unit_at(buffer +% REPARSE_SUBSTITUTE_LENGTH);
+    }
+    let units = widen_u64(length) / UNIT_BYTES;
+    let narrow = allocate(units, BYTES_PER_UNIT);
+    if narrow == 0 {
+        return no_target(NO_MEMORY);
+    }
+    let count = utf8_of(text +% widen_u64(offset), units, narrow);
+    for i in 0..count {
+        if byte_at(narrow +% i) == BACKSLASH {
+            write_byte(narrow +% i, SLASH);
+        }
+    }
+    let found = bytes_at(narrow, count);
+    release(narrow);
+    Target { errno: 0, relative, text: found }
+}
+
+fn link_target(file: u64) -> Target eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let buffer = allocate(REPARSE_BYTES, 1);
+    let returned = allocate(1, WORD);
+    let target = if buffer == 0 || returned == 0 {
+        no_target(NO_MEMORY)
+    } else {
+        target_in(file, buffer, returned)
+    };
+    release(buffer);
+    release(returned);
+    target
+}
+
+fn name_target(directory: u64, in name: Slice[u8]) -> Target
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let file = open_name(directory, in name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if failed(file) {
+        return no_target(errno_of(file));
+    }
+    let target = link_target(file);
+    close_file(file);
+    target
+}
+
+// Resolves the link `name` in `directory` in its place. Answers an errno, or 0.
+fn follow_link(inout walk: Walk, directory: u64, in name: Slice[u8]) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let target = name_target(directory, in name);
+    if target.errno != 0 {
+        return target.errno;
+    }
+    if target.relative {
+        walk_follow_link(inout walk, in target.text[0..target.text.len()]);
+        return 0;
+    }
+    // An absolute target leaves the directory.
+    CROSS_DEVICE
+}
+
+fn current(in opened: ChunkSeq[u64], root: u64) -> u64 {
+    if opened.is_empty() {
+        return root;
+    }
+    opened.try_get(opened.len() -% 1).unwrap_or(root)
+}
+
+// Takes one step of `walk` into the directory `walk_name`. Answers an errno, or
+// 0.
+fn enter(inout walk: Walk, inout opened: ChunkSeq[u64], root: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = walk_name(in walk);
+    let top = current(in opened, root);
+    let next = open_name(top, in text[0..text.len()], FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if failed(next) {
+        return errno_of(next);
+    }
+    let read = stat_of(next);
+    if read.errno == 0 && read.found.kind == MODE_DIRECTORY {
+        opened.push(next);
+        return 0;
+    }
+    close_file(next);
+    if read.errno != 0 {
+        return read.errno;
+    }
+    if read.found.kind == MODE_SYMLINK {
+        return follow_link(inout walk, top, in text[0..text.len()]);
+    }
+    NOT_DIRECTORY
+}
+
+// What a path resolved to: a name in an open directory, which the caller closes
+// and whose name it releases; or, when `errno` is not 0, why it resolved to
+// nothing.
+struct Resolved {
+    errno: u64,
+    directory: u64,
+    name: u64,
+    // What the path names must be a directory.
+    directory_only: bool,
+    // The name is a link that was not to be followed.
+    link: bool,
+}
+
+fn unresolved(errno: u64) -> Resolved {
+    Resolved { errno, directory: 0, name: 0, directory_only: false, link: false }
+}
+
+fn resolved_at(directory: u64, in name: Slice[u8], directory_only: bool, link: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let own = duplicate(directory);
+    if failed(own) {
+        return unresolved(errno_of(own));
+    }
+    let copy = allocate(name.len() +% 1, 1);
+    if copy == 0 {
+        close_file(own);
+        return unresolved(NO_MEMORY);
+    }
+    write_bytes(copy, in name);
+    Resolved { errno: 0, directory: own, name: copy, directory_only, link }
+}
+
+fn walk_path(inout walk: Walk, inout opened: ChunkSeq[u64], root: u64, follow: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    loop {
+        match walk_step(inout walk) {
+            WalkStep::WalkEnter => {
+                let errno = enter(inout walk, inout opened, root);
+                if errno != 0 {
+                    return unresolved(errno);
+                }
+            },
+            WalkStep::WalkLeave => {
+                close_file(current(in opened, root));
+                opened.truncate(opened.len() -% 1);
+            },
+            WalkStep::WalkHere => {
+                let here = [DOT];
+                return resolved_at(current(in opened, root), in here[0..here.len()], true, false);
+            },
+            WalkStep::WalkFailed => return unresolved(walk_errno(in walk)),
+            WalkStep::WalkLast => {
+                let text = walk_name(in walk);
+                let top = current(in opened, root);
+                let entry = stat_name(top, in text[0..text.len()]);
+                let link = entry.errno == 0 && entry.found.kind == MODE_SYMLINK;
+                if link && (follow || walk.directory) {
+                    let errno = follow_link(inout walk, top, in text[0..text.len()]);
+                    if errno != 0 {
+                        return unresolved(errno);
+                    }
+                } else {
+                    if walk.directory && entry.errno == 0 && entry.found.kind != MODE_DIRECTORY {
+                        return unresolved(NOT_DIRECTORY);
+                    }
+                    return resolved_at(top, in text[0..text.len()], walk.directory, link);
+                }
+            },
+        }
+    }
+}
+
+// Resolves `path` beneath `root`, following a final link only when `follow`.
+fn resolve(root: u64, path: u64, follow: bool) -> Resolved
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = text_of(path);
+    let mut walk = start_walk(in text[0..text.len()]);
+    let mut opened = ChunkSeq::new[u64]();
+    let resolved = walk_path(inout walk, inout opened, root, follow);
+    for i in 0..opened.len() {
+        close_file(opened.try_get(i).unwrap_or(root));
+    }
+    resolved
+}
+
+fn finish(in resolved: Resolved) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    close_file(resolved.directory);
+    release(resolved.name);
+}
+
+fn access_of(flags: u64) -> u32 {
+    if (flags & O_PATH) != 0 {
+        FILE_READ_ATTRIBUTES
+    } else if (flags & O_RDWR) != 0 {
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    } else if (flags & O_WRONLY) != 0 {
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    } else {
+        FILE_GENERIC_READ
+    }
+}
+
+fn disposition_of(flags: u64) -> u32 {
+    let creates = (flags & O_CREAT) != 0;
+    let truncates = (flags & O_TRUNC) != 0;
+    if creates && (flags & O_EXCL) != 0 {
+        FILE_CREATE
+    } else if creates && truncates {
+        FILE_OVERWRITE_IF
+    } else if creates {
+        FILE_OPEN_IF
+    } else if truncates {
+        FILE_OVERWRITE
+    } else {
+        FILE_OPEN
+    }
+}
+
+fn options_of(flags: u64, directory_only: bool) -> u32 {
+    if directory_only || (flags & O_DIRECTORY) != 0 {
+        return FILE_DIRECTORY_FILE;
+    }
+    // A directory cannot be written or made as a file is.
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0 {
+        return FILE_NON_DIRECTORY_FILE;
+    }
+    0
+}
+
+fn open_resolved(in resolved: Resolved, flags: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let named = (flags & O_PATH) != 0;
+    let exclusive = (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0;
+    if resolved.link && !named && !exclusive {
+        return 0 -% LINK_LOOP;
+    }
+    let text = text_of(resolved.name);
+    open_name(
+        resolved.directory,
+        in text[0..text.len()],
+        access_of(flags),
+        disposition_of(flags),
+        options_of(flags, resolved.directory_only),
+    )
+}
+
+// Opens `path` beneath the directory `directory`. A path that leaves it, by
+// `..`, an absolute path or a symbolic link, answers `EXDEV`.
+pub fn open_beneath(directory: u64, path: u64, flags: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    // A new file is made where a link is, not where it points.
+    let exclusive = (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0;
+    let follow = (flags & O_NOFOLLOW) == 0 && !exclusive;
+    let resolved = resolve(directory, path, follow);
+    if resolved.errno != 0 {
+        return 0 -% resolved.errno;
+    }
+    let file = open_resolved(in resolved, flags);
+    finish(in resolved);
+    file
+}
+
+fn wide_of(in text: Slice[u8], wide: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let units = utf16_of(in text, wide);
+    if units != MALFORMED {
+        write_unit(wide +% units *% UNIT_BYTES, 0);
+    }
+    units
+}
+
+// Opens a path the host chose, following its links. `0 -% errno` when it
+// cannot.
+pub fn open_path(in path: Slice[u8], flags: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let wide = allocate(path.len() +% 1, UNIT_BYTES);
+    if wide == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    if wide_of(in path, wide) == MALFORMED {
+        release(wide);
+        return 0 -% ILLEGAL_SEQUENCE;
+    }
+    let (file, code) = HostFiles::CreateFileW(
+        wide,
+        access_of(flags),
+        SHARE_ALL,
+        0,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        0,
+    );
+    release(wide);
+    if file == INVALID_HANDLE {
+        return refusal(code);
+    }
+    if (flags & O_DIRECTORY) != 0 && stat_of(file).found.kind != MODE_DIRECTORY {
+        close_file(file);
+        return 0 -% NOT_DIRECTORY;
+    }
+    file
+}
+
+pub fn close_file(file: u64) eff [Ffi[HostFiles]] {
+    let _ = HostFiles::CloseHandle(file);
+}
+
+pub fn duplicate(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let copy = allocate(1, WORD);
+    if copy == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let (made, code) = HostFiles::DuplicateHandle(
+        CURRENT_PROCESS,
+        file,
+        CURRENT_PROCESS,
+        copy,
+        0,
+        0,
+        DUPLICATE_SAME_ACCESS,
+    );
+    let result = if made == 0 {
+        refusal(code)
+    } else {
+        word_at(copy)
+    };
+    release(copy);
+    result
+}
+
+// Closes a handle opened only to change what it names.
+fn closed(file: u64) -> u64 eff [Ffi[HostFiles]] {
+    if failed(file) {
+        return file;
+    }
+    close_file(file);
+    0
+}
+
+pub fn make_directory(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = text_of(name);
+    if is_dot(in text[0..text.len()]) {
+        return 0 -% EXISTS;
+    }
+    closed(
+        open_name(
+            directory,
+            in text[0..text.len()],
+            FILE_READ_ATTRIBUTES,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+        ),
+    )
+}
+
+// Marks the open file to be deleted when the change is made.
+fn delete_open(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let information = allocate(1, WORD);
+    if information == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_word(information, DISPOSITION_POSIX_FLAGS);
+    let mut status = set_information(
+        file,
+        information,
+        DISPOSITION_FLAGS_BYTES,
+        DISPOSITION_POSIX_INFORMATION,
+    );
+    if unknown_change(status) {
+        write_byte(information, DELETE_FILE);
+        status = set_information(file, information, DISPOSITION_BYTES, DISPOSITION_INFORMATION);
+    }
+    release(information);
+    if status == 0 {
+        return 0;
+    }
+    0 -% errno_of_status(status)
+}
+
+fn remove_open(file: u64, wants_directory: bool) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let read = stat_of(file);
+    if read.errno != 0 {
+        return 0 -% read.errno;
+    }
+    // A link to a directory is removed as a file is.
+    let directory = read.found.kind == MODE_DIRECTORY;
+    if wants_directory && !directory {
+        return 0 -% NOT_DIRECTORY;
+    }
+    if !wants_directory && directory {
+        return 0 -% IS_DIRECTORY;
+    }
+    delete_open(file)
+}
+
+fn remove_name(directory: u64, in name: Slice[u8], wants_directory: bool) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let file = open_name(directory, in name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if failed(file) {
+        return file;
+    }
+    let result = remove_open(file, wants_directory);
+    close_file(file);
+    result
+}
+
+pub fn remove_file(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = text_of(name);
+    if is_dot(in text[0..text.len()]) {
+        return 0 -% IS_DIRECTORY;
+    }
+    remove_name(directory, in text[0..text.len()], false)
+}
+
+pub fn remove_directory(directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = text_of(name);
+    if is_dot(in text[0..text.len()]) {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    remove_name(directory, in text[0..text.len()], true)
+}
+
+// Gives the open `file` the name `name` in `directory`, by the `class` of
+// `NtSetInformationFile` with `flags`. Answers the status, or, when the name
+// cannot be written, `0 -% errno`.
+fn name_open(file: u64, directory: u64, in name: Slice[u8], flags: u64, class: u32) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if name.is_empty() || is_parent(in name) || splits(in name) {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    let room = NAMED_NAME +% name.len() *% UNIT_BYTES;
+    let size = if room < NAMED_LEAST_BYTES {
+        NAMED_LEAST_BYTES
+    } else {
+        room
+    };
+    let information = allocate(size, 1);
+    if information == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let units = utf16_of(in name, information +% NAMED_NAME);
+    if units == MALFORMED {
+        release(information);
+        return 0 -% ILLEGAL_SEQUENCE;
+    }
+    let bytes = units *% UNIT_BYTES;
+    write_word(information, flags);
+    write_word(information +% NAMED_ROOT, directory);
+    write_unit(information +% NAMED_LENGTH, wrapping_u32(bytes % UNIT_VALUES));
+    write_unit(information +% NAMED_LENGTH +% UNIT_BYTES, wrapping_u32(bytes / UNIT_VALUES));
+    let status = set_information(file, information, wrapping_u32(size), class);
+    release(information);
+    widen_u64(status)
+}
+
+// What `name_open` answered, as a call answers.
+fn named_outcome(status: u64) -> u64 {
+    if status == 0 || failed(status) {
+        return status;
+    }
+    0 -% errno_of_status(wrapping_u32(status))
+}
+
+fn rename_open(file: u64, directory: u64, in name: Slice[u8]) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let status = name_open(file, directory, in name, RENAME_POSIX_FLAGS, RENAME_POSIX_INFORMATION);
+    if !failed(status) && unknown_change(wrapping_u32(status)) {
+        return named_outcome(name_open(
+            file,
+            directory,
+            in name,
+            RENAME_REPLACE,
+            RENAME_INFORMATION,
+        ));
+    }
+    named_outcome(status)
+}
+
+// Whether the path of the handle `directory` is that of the handle `ancestor`
+// or lies beneath it.
+fn lies_within(ancestor: u64, directory: u64, first: u64, second: u64) -> bool
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let room = wrapping_u32(PATH_UNITS);
+    let (outer, _) = HostFiles::GetFinalPathNameByHandleW(ancestor, first, room, 0);
+    let (inner, _) = HostFiles::GetFinalPathNameByHandleW(directory, second, room, 0);
+    let length = widen_u64(outer);
+    if outer == 0 || widen_u64(inner) < length || widen_u64(inner) >= PATH_UNITS {
+        return false;
+    }
+    for i in 0..length {
+        if unit_at(first +% i *% UNIT_BYTES) != unit_at(second +% i *% UNIT_BYTES) {
+            return false;
+        }
+    }
+    widen_u64(inner) == length || unit_at(second +% length *% UNIT_BYTES) == widen_u32(BACKSLASH)
+}
+
+fn moves_into_itself(source: u64, directory: u64) -> bool
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let first = allocate(PATH_UNITS, UNIT_BYTES);
+    let second = allocate(PATH_UNITS, UNIT_BYTES);
+    let within = first != 0 && second != 0 && lies_within(source, directory, first, second);
+    release(first);
+    release(second);
+    within
+}
+
+// Windows answers a move Unix refuses with access denied, and refuses to
+// replace a directory at all: this gives Unix's answer, and replaces an empty
+// directory with a directory as Unix does.
+fn refused_rename(file: u64, directory: u64, in name: Slice[u8], result: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let moved_kind = stat_of(file).found.kind;
+    if moved_kind == MODE_DIRECTORY && moves_into_itself(file, directory) {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    let target = stat_name(directory, in name);
+    if target.errno != 0 {
+        return result;
+    }
+    if moved_kind == MODE_DIRECTORY && target.found.kind != MODE_DIRECTORY {
+        return 0 -% NOT_DIRECTORY;
+    }
+    if moved_kind != MODE_DIRECTORY && target.found.kind == MODE_DIRECTORY {
+        return 0 -% IS_DIRECTORY;
+    }
+    if moved_kind != MODE_DIRECTORY {
+        return result;
+    }
+    let removed = remove_name(directory, in name, true);
+    if removed != 0 {
+        return removed;
+    }
+    rename_open(file, directory, in name)
+}
+
+pub fn rename_at(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let old = text_of(old_name);
+    let new = text_of(new_name);
+    let mut kept = old.len();
+    while kept > 0 && old.try_get(kept -% 1) == Option::Some(SLASH) {
+        kept = kept -% 1;
+    }
+    if is_dot(in old[0..kept]) || is_dot(in new[0..new.len()]) {
+        return 0 -% BUSY;
+    }
+    // A source that ends in `/` must be a directory.
+    let options = if kept < old.len() {
+        FILE_DIRECTORY_FILE
+    } else {
+        0
+    };
+    let file = open_name(
+        old_directory,
+        in old[0..kept],
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        options,
+    );
+    if failed(file) {
+        return file;
+    }
+    let mut result = rename_open(file, new_directory, in new[0..new.len()]);
+    if result == 0 -% ACCESS_DENIED || result == 0 -% EXISTS {
+        result = refused_rename(file, new_directory, in new[0..new.len()], result);
+    }
+    close_file(file);
+    result
+}
+
+fn link_open(file: u64, directory: u64, in name: Slice[u8]) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let read = stat_of(file);
+    if read.errno != 0 {
+        return 0 -% read.errno;
+    }
+    if read.found.kind == MODE_DIRECTORY {
+        return 0 -% NOT_PERMITTED;
+    }
+    named_outcome(name_open(file, directory, in name, 0, LINK_INFORMATION))
+}
+
+pub fn hard_link(old_directory: u64, old_name: u64, new_directory: u64, new_name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let old = text_of(old_name);
+    let new = text_of(new_name);
+    if is_dot(in new[0..new.len()]) {
+        return 0 -% EXISTS;
+    }
+    let file = open_name(old_directory, in old[0..old.len()], FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    if failed(file) {
+        return file;
+    }
+    let result = link_open(file, new_directory, in new[0..new.len()]);
+    close_file(file);
+    result
+}
+
+// Writes the path of `directory`, `\` and `name` at `path`. Answers 0, or
+// `0 -% errno`.
+fn path_in(directory: u64, in name: Slice[u8], path: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let (found, code) = HostFiles::GetFinalPathNameByHandleW(
+        directory,
+        path,
+        wrapping_u32(PATH_UNITS),
+        0,
+    );
+    if found == 0 {
+        return refusal(code);
+    }
+    let length = widen_u64(found);
+    if length +% name.len() +% 2 >= PATH_UNITS {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    write_unit(path +% length *% UNIT_BYTES, widen_u32(BACKSLASH));
+    if wide_of(in name, path +% (length +% 1) *% UNIT_BYTES) == MALFORMED {
+        return 0 -% ILLEGAL_SEQUENCE;
+    }
+    0
+}
+
+fn create_link(path: u64, target: u64, flags: u32) -> u64 eff [Ffi[HostFiles]] {
+    let (made, code) = HostFiles::CreateSymbolicLinkW(path, target, flags | LINK_UNPRIVILEGED);
+    if made != 0 {
+        return 0;
+    }
+    if code != ERROR_INVALID_PARAMETER {
+        return refusal(code);
+    }
+    // A system that does not know the unprivileged flag.
+    let (plain, plain_code) = HostFiles::CreateSymbolicLinkW(path, target, flags);
+    if plain == 0 {
+        return refusal(plain_code);
+    }
+    0
+}
+
+fn link_with(
+    path: u64,
+    wide: u64,
+    directory: u64,
+    in name: Slice[u8],
+    in target: Slice[u8],
+    kind: u32,
+) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let placed = path_in(directory, in name, path);
+    if placed != 0 {
+        return placed;
+    }
+    let units = wide_of(in target, wide);
+    if units == MALFORMED {
+        return 0 -% ILLEGAL_SEQUENCE;
+    }
+    for i in 0..units {
+        let at = wide +% i *% UNIT_BYTES;
+        if unit_at(at) == widen_u32(SLASH) {
+            write_unit(at, widen_u32(BACKSLASH));
+        }
+    }
+    create_link(path, wide, kind)
+}
+
+// Makes the link `name` in `directory` to `target`. Windows marks a link to a
+// directory, so what the target names now decides.
+pub fn make_symlink(target: u64, directory: u64, name: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let link = text_of(name);
+    if is_dot(in link[0..link.len()]) {
+        return 0 -% EXISTS;
+    }
+    if link.is_empty() || is_parent(in link[0..link.len()]) || splits(in link[0..link.len()]) {
+        return 0 -% INVALID_ARGUMENT;
+    }
+    let text = text_of(target);
+    let pointed = stat_beneath(directory, target, true);
+    let kind = if pointed.errno == 0 && pointed.found.kind == MODE_DIRECTORY {
+        LINK_TO_DIRECTORY
+    } else {
+        0
+    };
+    let path = allocate(PATH_UNITS, UNIT_BYTES);
+    let wide = allocate(text.len() +% 1, UNIT_BYTES);
+    let result = if path == 0 || wide == 0 {
+        0 -% NO_MEMORY
+    } else {
+        link_with(path, wide, directory, in link[0..link.len()], in text[0..text.len()], kind)
+    };
+    release(path);
+    release(wide);
+    result
+}
+
+pub fn read_link(directory: u64, name: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let link = text_of(name);
+    let target = name_target(directory, in link[0..link.len()]);
+    if target.errno != 0 {
+        return 0 -% target.errno;
+    }
+    let count = if target.text.len() < length {
+        target.text.len()
+    } else {
+        length
+    };
+    write_bytes(buffer, in target.text[0..count]);
+    count
+}
+
+// The `FILETIME` of the `struct timespec` at `spec`, 0 to leave the time as it
+// is, or `0 -% errno`.
+fn file_time(spec: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let seconds = word_at(spec);
+    let nanoseconds = word_at(spec +% WORD);
+    if nanoseconds == UTIME_OMIT {
+        return 0;
+    }
+    if nanoseconds == UTIME_NOW {
+        let now = allocate(1, WORD);
+        if now == 0 {
+            return 0 -% NO_MEMORY;
+        }
+        HostFiles::GetSystemTimeAsFileTime(now);
+        let ticks = word_at(now);
+        release(now);
+        return ticks;
+    }
+    if seconds > MOST_SECONDS {
+        return 0 -% OVERFLOW;
+    }
+    UNIX_EPOCH_TICKS +% seconds *% TICKS_PER_SECOND +% nanoseconds / NANOSECONDS_PER_TICK
+}
+
+fn set_times(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let access = file_time(times);
+    if failed(access) {
+        return access;
+    }
+    let modification = file_time(times +% TIMESPEC_BYTES);
+    if failed(modification) {
+        return modification;
+    }
+    let information = allocate(widen_u64(BASIC_BYTES), 1);
+    if information == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_word(information +% BASIC_ACCESS_TIME, access);
+    write_word(information +% BASIC_WRITE_TIME, modification);
+    let (set, code) = HostFiles::SetFileInformationByHandle(
+        file,
+        BASIC_INFORMATION,
+        information,
+        BASIC_BYTES,
+    );
+    let result = checked(set, code);
+    release(information);
+    result
+}
+
+// Sets the times through a handle opened for that, then closes it.
+fn set_times_and_close(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    if failed(file) {
+        return file;
+    }
+    let result = set_times(file, times);
+    close_file(file);
+    result
+}
+
+// Sets the times of `name` in `directory`, of a link itself.
+pub fn set_link_times(directory: u64, name: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let text = text_of(name);
+    let file = open_name(directory, in text[0..text.len()], FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0);
+    set_times_and_close(file, times)
+}
+
+// Sets the times of what `path` beneath `directory` names, following links.
+pub fn set_times_beneath(directory: u64, path: u64, times: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let resolved = resolve(directory, path, true);
+    if resolved.errno != 0 {
+        return 0 -% resolved.errno;
+    }
+    let result = set_link_times(resolved.directory, resolved.name, times);
+    finish(in resolved);
+    result
+}
+
+// Sets the times of an open file, which may be open only to be read.
+pub fn set_open_times(file: u64, times: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let own = open_units(file, 0, 0, FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0);
+    set_times_and_close(own, times)
+}
+
+pub fn truncate(file: u64, size: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let information = allocate(1, WORD);
+    if information == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    write_word(information, size);
+    let (set, code) = HostFiles::SetFileInformationByHandle(
+        file,
+        END_OF_FILE_INFORMATION,
+        information,
+        wrapping_u32(WORD),
+    );
+    let result = checked(set, code);
+    release(information);
+    result
+}
+
+// Windows flushes only a handle it can write through; one opened to read, a
+// directory's too, has nothing of its own to flush, as on Unix.
+pub fn sync_all(file: u64) -> u64 eff [Ffi[HostFiles]] {
+    let (flushed, code) = HostFiles::FlushFileBuffers(file);
+    if code == ERROR_ACCESS_DENIED {
+        return 0;
+    }
+    checked(flushed, code)
+}
+
+pub fn sync_data(file: u64) -> u64 eff [Ffi[HostFiles]] {
+    sync_all(file)
+}
+
+// Windows takes no advice about an open file.
+pub fn advise_file(file: u64, offset: u64, length: u64, advice: u64) -> u64 {
+    0
+}
+
+// The metadata of what `path` beneath `directory` names, following a final link
+// only when `follow`.
+pub fn stat_beneath(directory: u64, path: u64, follow: bool) -> Metadata
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let resolved = resolve(directory, path, follow);
+    if resolved.errno != 0 {
+        return no_metadata(resolved.errno);
+    }
+    let text = text_of(resolved.name);
+    let read = stat_name(resolved.directory, in text[0..text.len()]);
+    finish(in resolved);
+    read
+}
+
+// Reads the entries of the open directory `file`, which `close_reader` closes.
+// 0, with `file` closed, when there is no memory.
+pub fn open_reader(file: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let reader = allocate(READER_WORDS, WORD);
+    let records = allocate(RECORDS_BYTES, 1);
+    let name = allocate(NAME_BYTES, 1);
+    if reader == 0 || records == 0 || name == 0 {
+        release(reader);
+        release(records);
+        release(name);
+        close_file(file);
+        return 0;
+    }
+    write_word(reader +% READER_FILE, file);
+    write_word(reader +% READER_RECORDS, records);
+    write_word(reader +% READER_NAME, name);
+    write_word(reader +% READER_STATE, UNREAD);
+    reader
+}
+
+pub fn next_entry(reader: u64) -> Entry eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let records = word_at(reader +% READER_RECORDS);
+    let state = word_at(reader +% READER_STATE);
+    let mut offset = word_at(reader +% READER_OFFSET);
+    if state != HOLDS_RECORDS {
+        let class = if state == UNREAD {
+            DIRECTORY_RESTART_INFORMATION
+        } else {
+            DIRECTORY_INFORMATION
+        };
+        let (read, code) = HostFiles::GetFileInformationByHandleEx(
+            word_at(reader +% READER_FILE),
+            class,
+            records,
+            wrapping_u32(RECORDS_BYTES),
+        );
+        if read == 0 {
+            let ended = code == ERROR_NO_MORE_FILES || code == ERROR_FILE_NOT_FOUND;
+            return end_of_entries(if ended { ENTRY_END } else { ENTRY_FAILED });
+        }
+        offset = 0;
+    }
+    let record = records +% offset;
+    let next = half_at(record);
+    write_word(reader +% READER_OFFSET, offset +% next);
+    write_word(
+        reader +% READER_STATE,
+        if next == 0 {
+            USED_RECORDS
+        } else {
+            HOLDS_RECORDS
+        },
+    );
+    let name = word_at(reader +% READER_NAME);
+    let units = half_at(record +% RECORD_NAME_LENGTH) / UNIT_BYTES;
+    Entry {
+        outcome: ENTRY_FOUND,
+        name,
+        length: utf8_of(record +% RECORD_NAME, units, name),
+        kind: kind_of(half_at(record +% RECORD_ATTRIBUTES), half_at(record +% RECORD_TAG)),
+    }
+}
+
+pub fn close_reader(reader: u64) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    close_file(word_at(reader +% READER_FILE));
+    release(word_at(reader +% READER_RECORDS));
+    release(word_at(reader +% READER_NAME));
+    release(reader);
+}
+
+// The bytes a transfer moved.
+fn moved(result: i32, code: u32, block: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    if result == 0 {
+        if code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE {
+            return 0;
+        }
+        // The handle was not opened for this.
+        if code == ERROR_ACCESS_DENIED {
+            return 0 -% BAD_DESCRIPTOR;
+        }
+        return 0 -% errno_of_code(code);
+    }
+    half_at(block)
+}
+
+// A block for a transfer at `offset`, 0 when there is no memory.
+fn transfer_at(offset: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let block = allocate(TRANSFER_BYTES, 1);
+    if block != 0 {
+        write_word(block +% OVERLAPPED_OFFSET, offset);
+    }
+    block
+}
+
+fn transfer_length(length: u64) -> u32 {
+    wrapping_u32(
+        if length < MOST_TRANSFER {
+            length
+        } else {
+            MOST_TRANSFER
+        }
+    )
+}
+
+pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let block = transfer_at(offset);
+    if block == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let (read, code) = HostFiles::ReadFile(
+        file,
+        buffer,
+        transfer_length(length),
+        block,
+        block +% OVERLAPPED_AT,
+    );
+    let result = moved(read, code, block);
+    release(block);
+    result
+}
+
+pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let block = transfer_at(offset);
+    if block == 0 {
+        return 0 -% NO_MEMORY;
+    }
+    let (written, code) = HostFiles::WriteFile(
+        file,
+        buffer,
+        transfer_length(length),
+        block,
+        block +% OVERLAPPED_AT,
+    );
+    let result = moved(written, code, block);
+    release(block);
+    result
+}
+
+// Writes at the end of the file, wherever it is when the write is made.
+pub fn write_at_end(file: u64, buffer: u64, length: u64) -> u64
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    write_at(file, buffer, length, AT_END)
+}

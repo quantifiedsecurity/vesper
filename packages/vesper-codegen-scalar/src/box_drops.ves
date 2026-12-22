@@ -1,10 +1,11 @@
 // The non-FIP Box release schedule in the place-IR trailer. A whole
-// Box[T] whose payload contains no boxes uses the same single free as
-// emit_drop_box_inline. Field projections, recursively owning types,
-// dynamic objects and FIP recycling all need different glue.
+// Box[T] whose payload owns nothing uses the same single free as
+// emit_drop_box_inline. A struct's boxed field and a box whose payload owns
+// memory are released through their drop tree. Recursively owning types,
+// dynamic objects and FIP recycling need different glue.
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::default_type;
-use @vesper/codegen-aggregates::contains_box;
+use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/library-ir::drops::{AbortDrop, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
 use super::Gen;
@@ -23,6 +24,11 @@ pub const INST_FREE_BOX_VALUE: u64 = 151;
 const INST_ARM_BOX_LOCAL: u64 = 152;
 const INST_ARM_BOX_VALUE: u64 = 153;
 const INST_DISARM_BOXES: u64 = 154;
+// A box released through its drop tree: a struct's boxed field, or a box
+// whose payload owns memory.
+const INST_DROP_BOXED: u64 = 157;
+// The operand words ahead of an `INST_DROP_BOXED` drop tree.
+const DROP_BOXED_HEADER: u64 = 2;
 
 pub enum Point: _ {
     Before = 0,
@@ -43,10 +49,32 @@ pub copy struct Release {
     kind: u64,
     id: u64,
     ty: u64,
+    // The field path below a place, or `ABSENT` for the whole value.
+    path: u64,
+    // The drop tree words of an `INST_DROP_BOXED` release, in the schedule's
+    // tree words, and the field offset its handle is read at (`ABSENT` when
+    // the value is the handle). `source` says whether `id` is a local or a
+    // value.
+    tree_at: u64,
+    tree_len: u64,
+    offset: u64,
+    source: u64,
+}
+
+// The releases of a function, with the words of the drop trees they name.
+pub struct Schedule {
+    releases: ChunkSeq[Release],
+    trees: ChunkSeq[u64],
+}
+
+impl Schedule {
+    pub fn empty() -> Schedule {
+        Schedule { releases: ChunkSeq::new[Release](), trees: ChunkSeq::new[u64]() }
+    }
 }
 
 // The graph gate checks the same structural subset the planner decodes.
-// Only a complete plan proves the named local or SSA value is a leaf box.
+// The planner then proves each named place or value is a box it can release.
 pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
     let (valid, any, _) = decode_releases(in p, p.function(fi), false);
     valid && any
@@ -109,10 +137,14 @@ fn scan_releases(
                 }
                 let kind = p.op(at);
                 let id = p.op(inc(at));
+                let mut field_path = ABSENT;
                 if kind == Source::Place {
                     let path = p.op(add(at, PLACE_PATH));
-                    if path >= p.path_count() || p.path(path).n != 0 {
+                    if path >= p.path_count() {
                         return false;
+                    }
+                    if p.path(path).n != 0 {
+                        field_path = path;
                     }
                     at = add(at, PLACE_WORDS);
                 } else if kind == Source::Value {
@@ -134,6 +166,11 @@ fn scan_releases(
                     kind,
                     id,
                     ty: p.op(at -% 1),
+                    path: field_path,
+                    tree_at: 0,
+                    tree_len: 0,
+                    offset: ABSENT,
+                    source: Source::Value,
                 });
             }
         }
@@ -152,17 +189,17 @@ impl Gen {
         false
     }
 
-    fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
+    fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: Schedule) -> bool {
         if f.tn != 0 && !self.program.trailer_plain(f) {
             let (valid, _, decoded) = decode_releases(in self.program, f, true);
             if !valid {
                 return false;
             }
-            schedule = decoded;
+            schedule.releases = decoded;
         }
         if self.ctx.world.box_active
             && (!h.fails.is_empty() || self.nested_depth != 0)
-            && (!schedule.is_empty()
+            && (!schedule.releases.is_empty()
                 || self.has_leaf_box(in h.vty)
                 || self.has_leaf_box(in h.lty)
                 || self.has_leaf_box(in h.pty))
@@ -179,7 +216,7 @@ impl Gen {
                 return false;
             }
             for d in drops.as_slice() {
-                schedule.push(Release {
+                schedule.releases.push(Release {
                     block: d.block,
                     point: Point::Abort,
                     instruction: d.instruction,
@@ -190,12 +227,17 @@ impl Gen {
                     },
                     id: d.id,
                     ty: widen_u64(d.ty),
+                    path: ABSENT,
+                    tree_at: 0,
+                    tree_len: 0,
+                    offset: ABSENT,
+                    source: Source::Value,
                 });
             }
         }
         let mut kept: u64 = 0;
-        for i in 0..schedule.len() {
-            let mut release = match schedule.try_get(i) {
+        for i in 0..schedule.releases.len() {
+            let mut release = match schedule.releases.try_get(i) {
                 Option::Some(x) => x,
                 Option::None => return false,
             };
@@ -213,14 +255,30 @@ impl Gen {
             } else {
                 u64_at(in h.vty, id)
             };
-            let actual = default_type(inout self.ctx.types, n32(ty));
+            let mut actual = default_type(inout self.ctx.types, n32(ty));
             let declared = default_type(inout self.ctx.types, n32(release.ty));
+            let projected = release.path != ABSENT;
+            let mut offset: u64 = 0;
+            let mut direct = true;
+            if projected {
+                let owner = actual;
+                if !self.body_field_path(
+                    owner,
+                    release.path,
+                    inout offset,
+                    inout actual,
+                    inout direct,
+                ) {
+                    return false;
+                }
+            }
             if actual != declared {
                 return false;
             }
             // A whole sequence local with an owned slot already releases
             // its elements through that slot's validated drop tree.
             if place
+                && !projected
                 && self.body_seq_type(actual)
                 && self.body_box_elem(actual)
                 && self.body_drop_bit(u64_at(in h.lname, id)) != 0
@@ -231,25 +289,46 @@ impl Gen {
                 return false;
             }
             let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
-            if self.body_is_object(inner) || contains_box(inout self.ctx, inner) {
+            if self.body_is_object(inner) {
                 return false;
             }
             release.id = id;
-            release.kind = if release.point == Point::Abort {
-                if place {
-                    INST_ARM_BOX_LOCAL
-                } else {
-                    INST_ARM_BOX_VALUE
+            let nested = contains_box(inout self.ctx, inner);
+            let mut tree = false;
+            if release.point != Point::Abort
+                && (projected || nested || type_needs_drop(inout self.ctx, inner))
+            {
+                release.tree_at = schedule.trees.len();
+                tree = self.body_release_tree(actual, inout schedule.trees);
+                if !tree {
+                    schedule.trees.truncate(release.tree_at);
                 }
-            } else if place {
-                INST_FREE_BOX_LOCAL
+            }
+            if !tree && (projected || nested) {
+                return false;
+            }
+            if tree {
+                release.tree_len = schedule.trees.len() -% release.tree_at;
+                release.offset = if direct { ABSENT } else { offset };
+                release.kind = INST_DROP_BOXED;
+                release.source = if place { Source::Place } else { Source::Value };
             } else {
-                INST_FREE_BOX_VALUE
-            };
-            schedule[? kept] = release;
+                release.kind = if release.point == Point::Abort {
+                    if place {
+                        INST_ARM_BOX_LOCAL
+                    } else {
+                        INST_ARM_BOX_VALUE
+                    }
+                } else if place {
+                    INST_FREE_BOX_LOCAL
+                } else {
+                    INST_FREE_BOX_VALUE
+                };
+            }
+            schedule.releases[? kept] = release;
             kept = inc(kept);
         }
-        schedule.truncate(kept);
+        schedule.releases.truncate(kept);
         true
     }
 }
@@ -265,20 +344,31 @@ pub fn disarm_boxes(count: u64, inout words: ChunkSeq[u64]) {
 }
 
 pub fn append_releases(
-    in schedule: ChunkSeq[Release],
+    in schedule: Schedule,
     block: u64,
     point: u64,
     instruction: u64,
     inout words: ChunkSeq[u64],
 ) -> u64 {
     let mut count = 0;
-    for r in schedule.as_slice() {
+    for r in schedule.releases.as_slice() {
         if r.block == block && r.point == point && r.instruction == instruction {
             words.push(r.kind);
             words.push(r.id);
             words.push(0);
             words.push(ABSENT);
-            words.push(0);
+            if r.kind == INST_DROP_BOXED {
+                // The operands: the value's source, the field offset and
+                // the drop tree.
+                words.push(add(DROP_BOXED_HEADER, r.tree_len));
+                words.push(r.source);
+                words.push(r.offset);
+                for k in 0..r.tree_len {
+                    words.push(u64_at(in schedule.trees, add(r.tree_at, k)));
+                }
+            } else {
+                words.push(0);
+            }
             count = inc(count);
         }
     }
@@ -316,10 +406,11 @@ test {
 
     fn test_box_release_points_and_ids() -> bool {
         let p = drop_program(0);
-        let (valid, _, schedule) = decode_releases(in p, p.function(0), true);
-        if !valid || schedule.len() != 2 {
+        let (valid, _, releases) = decode_releases(in p, p.function(0), true);
+        if !valid || releases.len() != 2 {
             return false;
         }
+        let schedule = Schedule { releases: releases, trees: ChunkSeq::new[u64]() };
         let mut words = ChunkSeq::new[u64]();
         if append_releases(in schedule, 0, Point::Before, 1, inout words) != 0
             || append_releases(in schedule, 0, Point::After, 1, inout words) != 1
@@ -332,13 +423,13 @@ test {
             && words.try_get(1) == Option::Some(43)
     }
 
-    fn test_box_schedule_rejects_projections_slots_and_truncation() -> bool {
-        let projected = drop_program(1);
+    fn test_box_schedule_rejects_slots_and_truncation() -> bool {
         let mut slotted = drop_program(0);
         slotted.ops[? 0] = 1;
         let mut truncated = drop_program(0);
         let _ = truncated.ops.pop();
-        !has_box_schedule(in projected, 0)
+        let projected = drop_program(1);
+        has_box_schedule(in projected, 0)
             && !has_box_schedule(in slotted, 0)
             && !has_box_schedule(in truncated, 0)
     }

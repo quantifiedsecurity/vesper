@@ -6,78 +6,34 @@ with the workspace compiler against its `libwasmtime`, and runs it from the
 workspace root. A program's exit status is the number of the first check that
 fails. The WASI host's program is given a directory tree to guard, with files
 and symbolic links that try to lead out of it, and the sandbox's program an
-input directory and empty output directories. Linux x86-64 only.
+input directory and empty output directories. Linux x86-64 and macOS AArch64;
+`scripts/windows/test-wasmtime-bindings.ps1` runs the same checks on Windows.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
-load("./lib/wasmtime-c-api.axl", "c_api_libraries")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries", "c_api_loader_variable")
 
 _BINDINGS_PACKAGE = "tests/wasmtime/components"
 _WASI_PACKAGE = "tests/wasmtime/wasi"
 _LOOM_PACKAGE = "tests/wasmtime/loom"
-# What `tests/wasmtime/loom` reads and writes beneath its scratch directory.
-_LOOM_DIRECTORIES = ["in/empty", "out-0", "out-1", "out-2", "out-3", "out-4"]
-# More bytes than the C API will lift out of a component in one call.
-_BIG_RESULT_BYTES = 3000000
-_LOOM_FILES = {
-    "in/big": "a" * _BIG_RESULT_BYTES,
-    "in/schema": "id: u32\nname: String\n",
-}
-# The files of the tree `tests/wasmtime/wasi` reads, by path beneath it.
-_TREE_FILES = {
-    "in/Zed": "z",
-    "in/schema.txt": "alpha: u32\nbeta: string\n",
-    "in/sub/deep.txt": "deep",
-    "outside/secret": "SECRET",
-}
-_TREE_DIRECTORIES = ["in/sub", "ops", "out", "outside"]
-# Its symbolic links, by path, to what each points at. A target that starts with
-# `@` is absolute, beneath the tree itself.
-_TREE_LINKS = {
-    "in/link-absolute": "@outside/secret",
-    "in/link-dots": "sub/../schema.txt",
-    "in/link-inside": "schema.txt",
-    "in/link-outside": "../outside/secret",
-    "in/link-proc": "/proc/self/environ",
-    "in/loop": "loop",
-    "ops/link-absolute": "@outside/secret",
-    "ops/link-escape": "../outside/created",
-    "out/link-escape": "../outside/created",
-}
-_LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 
-def _wasi_tree(ctx: TaskContext, work: str) -> str:
-    """Build the directory tree the WASI host is tested against."""
-    tree = work + "/tree"
-    for directory in _TREE_DIRECTORIES:
-        ctx.std.fs.create_dir_all(tree + "/" + directory)
-    for path, text in _TREE_FILES.items():
-        ctx.std.fs.write(tree + "/" + path, text)
-    for path, target in _TREE_LINKS.items():
-        pointed = tree + "/" + target[1:] if target.startswith("@") else target
-        check(ctx, "ln", ["-s", pointed, tree + "/" + path], work)
-    return tree
-
-def _loom_tree(ctx: TaskContext, work: str) -> str:
-    """Build the directories the sandbox is tested with."""
-    tree = work + "/loom-tree"
-    for directory in _LOOM_DIRECTORIES:
-        ctx.std.fs.create_dir_all(tree + "/" + directory)
-    for path, text in _LOOM_FILES.items():
-        ctx.std.fs.write(tree + "/" + path, text)
-    return tree
+def _scratch(ctx: TaskContext, work: str, name: str) -> str:
+    """Make an empty directory for a test program to build its tree in."""
+    directory = work + "/" + name
+    ctx.std.fs.create_dir_all(directory)
+    return directory
 
 def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
     work = scratch_dir(ctx, "vesper-wasmtime-c-api-")
     libraries = c_api_libraries(ctx, work)
-    environment = {_LOADER_PATH_VARIABLE: libraries}
+    environment = {c_api_loader_variable(ctx): libraries}
     runs = {
         _BINDINGS_PACKAGE: [],
-        _WASI_PACKAGE: [_wasi_tree(ctx, work)],
-        _LOOM_PACKAGE: [_loom_tree(ctx, work)],
+        _WASI_PACKAGE: [_scratch(ctx, work, "wasi-tree")],
+        _LOOM_PACKAGE: [_scratch(ctx, work, "loom-tree")],
     }
     for package, arguments in runs.items():
         program = work + "/" + package.rsplit("/", 1)[1]

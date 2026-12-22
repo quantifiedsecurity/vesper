@@ -3,8 +3,22 @@
 // bound of a table of 2^20 connections. A CID hash is the caller's; the tests pass their own.
 
 const LOW_HALF: u64 = 4294967295;
+const HALF_BITS: u32 = 32;
+// A CID's bytes are packed little-endian into key words.
+const KEY_WORD_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
 // The words of one batch descriptor: slot index, generation, event kind and value.
 const DESCRIPTOR_WORDS: u64 = 4;
+// The words of a descriptor after the slot index.
+const GENERATION_WORD: u64 = 1;
+const KIND_WORD: u64 = 2;
+const VALUE_WORD: u64 = 3;
+// The words of a slot's modelled state: bytes in flight, the window and the largest packet number
+// plus one.
+const STATE_WORDS: u64 = 3;
+const FLIGHT_WORD: u64 = 0;
+const WINDOW_WORD: u64 = 1;
+const LARGEST_WORD: u64 = 2;
 const KIND_RECEIVED: u64 = 0;
 const KIND_SENT: u64 = 1;
 const KIND_ACKED: u64 = 2;
@@ -59,7 +73,7 @@ fn seeded(seed: u64) -> ChunkSeq[u64] {
 }
 
 fn key1(value: u64) -> CidKey {
-    CidKey { w0: value & LOW_HALF, w1: wrapping_shr_u64(value, 32), w2: 0, w3: 0, w4: 0 }
+    CidKey { w0: value & LOW_HALF, w1: wrapping_shr_u64(value, HALF_BITS), w2: 0, w3: 0, w4: 0 }
 }
 
 fn same_key(a: CidKey, b: CidKey) -> bool {
@@ -68,10 +82,10 @@ fn same_key(a: CidKey, b: CidKey) -> bool {
 
 // The keyed hash of the tests: 32 bits of a mix of the words.
 fn hash_of(k: CidKey) -> u64 {
-    let a = (k.w0 ^ wrapping_shl_u64(k.w1, 32)) *% SPLITMIX_MIX1;
-    let b = (a ^ k.w2 ^ wrapping_shl_u64(k.w3, 32)) *% SPLITMIX_MIX2;
+    let a = (k.w0 ^ wrapping_shl_u64(k.w1, HALF_BITS)) *% SPLITMIX_MIX1;
+    let b = (a ^ k.w2 ^ wrapping_shl_u64(k.w3, HALF_BITS)) *% SPLITMIX_MIX2;
     let c = (b ^ k.w4) *% SPLITMIX_MIX1;
-    wrapping_shr_u64(c, 32)
+    wrapping_shr_u64(c, HALF_BITS)
 }
 
 // A CID of `len` bytes, zero padded to five words. A small alphabet makes duplicates.
@@ -83,9 +97,12 @@ fn random_key(inout rng: ChunkSeq[u64], len: u64, small: bool) -> CidKey {
         } else {
             draw(inout rng) & 255
         };
-        let at = i / 4;
+        let at = i / KEY_WORD_BYTES;
         let word = get64(in words.as_slice(), at);
-        words.try_set(at, word | wrapping_shl_u64(byte, wrapping_u32((i % 4) *% 8)));
+        words.try_set(
+            at,
+            word | wrapping_shl_u64(byte, wrapping_u32((i % KEY_WORD_BYTES) *% BYTE_BITS)),
+        );
     }
     CidKey {
         w0: get64(in words.as_slice(), 0),
@@ -283,7 +300,7 @@ fn insert_both(inout c: TableCore, inout m: Model, key: CidKey, s: CoreState) ->
 fn churn(inout c: TableCore, inout m: Model, cid_len: u64, seed: u64) -> bool {
     let mut rng = seeded(seed);
     let mut ok = true;
-    for _ in 0..(m.live.len() *% 3) {
+    for _ in 0..(m.live.len() *% STATE_WORDS) {
         if below(inout rng, 3) < 2 {
             let key = random_key(inout rng, cid_len, cid_len <= 2);
             let s = random_state(inout rng);
@@ -393,9 +410,9 @@ fn model_apply(in m: Model, inout states: ChunkSeq[u64], in words: ChunkSeq[u64]
     for d in 0..n {
         let base = d *% DESCRIPTOR_WORDS;
         let index = get64(in words.as_slice(), base);
-        let generation = get64(in words.as_slice(), base +% 1);
-        let kind = get64(in words.as_slice(), base +% 2);
-        let value = get64(in words.as_slice(), base +% 3);
+        let generation = get64(in words.as_slice(), base +% GENERATION_WORD);
+        let kind = get64(in words.as_slice(), base +% KIND_WORD);
+        let value = get64(in words.as_slice(), base +% VALUE_WORD);
         if refused == APPLIED {
             if !is_live(in m, index) || get64(in m.generation.as_slice(), index) != generation {
                 refused = STALE *% CODE_STRIDE +% d;
@@ -429,7 +446,8 @@ fn model_apply(in m: Model, inout states: ChunkSeq[u64], in words: ChunkSeq[u64]
         let first = get64(in seen.as_slice(), i);
         if first != 0 && first < first_bad {
             // `states` holds bytes in flight, the window and the largest packet number plus one.
-            let total = get64(in states.as_slice(), i *% 3) +% get64(in sent.as_slice(), i);
+            let total = get64(in states.as_slice(), i *% STATE_WORDS +% FLIGHT_WORD)
+                +% get64(in sent.as_slice(), i);
             let leaving = get64(in released.as_slice(), i);
             if leaving > total {
                 first_bad = first;
@@ -445,31 +463,31 @@ fn model_apply(in m: Model, inout states: ChunkSeq[u64], in words: ChunkSeq[u64]
     }
     for i in 0..slots {
         if get64(in seen.as_slice(), i) != 0 {
-            let total = get64(in states.as_slice(), i *% 3)
+            let total = get64(in states.as_slice(), i *% STATE_WORDS +% FLIGHT_WORD)
                 +% get64(in sent.as_slice(), i)
                 -% get64(in released.as_slice(), i);
-            states.try_set(i *% 3, total);
+            states.try_set(i *% STATE_WORDS +% FLIGHT_WORD, total);
             if get64(in cwnd_set.as_slice(), i) == 1 {
-                states.try_set(i *% 3 +% 1, get64(in cwnd.as_slice(), i));
+                states.try_set(i *% STATE_WORDS +% WINDOW_WORD, get64(in cwnd.as_slice(), i));
             }
             let largest = max64(
-                get64(in states.as_slice(), i *% 3 +% 2),
+                get64(in states.as_slice(), i *% STATE_WORDS +% LARGEST_WORD),
                 get64(in pn.as_slice(), i),
             );
-            states.try_set(i *% 3 +% 2, largest);
+            states.try_set(i *% STATE_WORDS +% LARGEST_WORD, largest);
         }
     }
     APPLIED
 }
 
 fn states_of(in c: TableCore, in m: Model) -> ChunkSeq[u64] {
-    let mut states = zeros64(m.live.len() *% 3);
+    let mut states = zeros64(m.live.len() *% STATE_WORDS);
     for i in 0..m.live.len() {
         if is_live(in m, i) {
             let s = state_at(in c, i, get64(in m.generation.as_slice(), i));
-            states.try_set(i *% 3, s.bytes_in_flight);
-            states.try_set(i *% 3 +% 1, s.cwnd_bytes);
-            states.try_set(i *% 3 +% 2, s.rx_p1);
+            states.try_set(i *% STATE_WORDS +% FLIGHT_WORD, s.bytes_in_flight);
+            states.try_set(i *% STATE_WORDS +% WINDOW_WORD, s.cwnd_bytes);
+            states.try_set(i *% STATE_WORDS +% LARGEST_WORD, s.rx_p1);
         }
     }
     states
@@ -665,7 +683,7 @@ fn due_handles(in c: TableCore, in m: Model, now: u64) -> ChunkSeq[u64] {
         if is_live(in m, i) {
             let generation = get64(in m.generation.as_slice(), i);
             if state_at(in c, i, generation).idle_deadline_ns <= now {
-                due.push(wrapping_shl_u64(i, 32) | generation);
+                due.push(wrapping_shl_u64(i, HALF_BITS) | generation);
             }
         }
     }

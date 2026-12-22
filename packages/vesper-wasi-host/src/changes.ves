@@ -22,11 +22,22 @@ use @vesper/wasmtime::{
     write_byte,
     write_word,
 };
-use self::answers::{answer_error, answer_status};
-use self::files::{descriptor, has_flag, is_named, not_a_descriptor, text_address, text_length};
-use self::listing::valid_utf8;
-use self::os::{
-    DOT,
+use @vesper/host-files::{
+    close_file,
+    duplicate,
+    hard_link,
+    make_directory,
+    make_symlink,
+    open_beneath,
+    read_link,
+    remove_directory as remove_directory_in,
+    remove_file,
+    rename_at,
+    set_link_times,
+    set_times_beneath,
+    stat_beneath,
+};
+use @vesper/host-types::{
     INVALID_ARGUMENT,
     MODE_DIRECTORY,
     MODE_SYMLINK,
@@ -38,29 +49,18 @@ use self::os::{
     O_DIRECTORY,
     O_NOFOLLOW,
     O_PATH,
-    c_string,
-    close_file,
-    dot_path,
-    duplicate,
     errno_of,
     error_code,
     failed,
-    hard_link,
-    make_directory,
-    make_symlink,
-    open_beneath,
-    read_link,
-    remove_at,
-    rename_at,
-    set_file_times,
-    set_times_beneath,
-    stat_of,
 };
+use self::answers::{answer_error, answer_status};
+use self::files::{descriptor, has_flag, is_named, not_a_descriptor, text_address, text_length};
+use self::listing::valid_utf8;
+use self::os::{DOT, c_string, dot_path};
 use self::state::{DESCRIPTOR_FILE, DESCRIPTOR_KIND, DESCRIPTOR_WRITABLE, KIND_DIRECTORY, WORD};
 
 const SLASH: u8 = 47;
 // `unlinkat`'s flag for a directory.
-const REMOVE_DIRECTORY: u64 = 512;
 // The longest target of a symbolic link Linux holds.
 const LINK_BYTES: u64 = 4096;
 
@@ -105,7 +105,7 @@ fn refused(errno: u64) -> Place {
     Place { directory: 0, name: 0, errno }
 }
 
-fn leave(in place: Place) eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+fn leave(in place: Place) eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     if place.errno == 0 {
         close_file(place.directory);
         release(place.name);
@@ -149,7 +149,8 @@ fn is_parent_name(address: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
 
 // Splits the path of `length` bytes at `address`, beneath `root`. A path that
 // ends in `/`, `/.` or `..` is itself the directory, and its name is `.`.
-fn place(root: u64, address: u64, length: u64) -> Place eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+fn place(root: u64, address: u64, length: u64) -> Place
+    eff [Ffi[HostFiles], Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
     if length == 0 {
         return refused(NO_ENTRY);
     }
@@ -227,7 +228,7 @@ pub fn create_directory_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -258,7 +259,7 @@ pub fn unlink_file_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -274,35 +275,26 @@ pub fn unlink_file_at(
         answer_error(results, error_code(at.errno));
         return 0;
     }
-    answer_status(results, remove_at(at.directory, at.name, 0));
+    answer_status(results, remove_file(at.directory, at.name));
     leave(in at);
     0
 }
 
 // The type of what `name` in `directory` names, not following a link, or 0.
-fn kind_at(directory: u64, name: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
-    let file = open_beneath(directory, name, O_PATH | O_NOFOLLOW);
-    if failed(file) {
-        return 0;
-    }
-    let kind = match stat_of(file) {
-        Option::Some(found) => found.kind,
-        Option::None => 0,
-    };
-    close_file(file);
-    kind
+fn kind_at(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    stat_beneath(directory, name, false).found.kind
 }
 
 // Removes the directory at the path. A trailing slash names the directory
 // itself, and never follows a link.
 fn remove_directory(root: u64, address: u64, length: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     if ends_in_slash(address, length) {
         let plain = place(root, address, without_slashes(address, length));
         if plain.errno == 0 {
             let kind = kind_at(plain.directory, plain.name);
             if kind == MODE_DIRECTORY {
-                answer_status(results, remove_at(plain.directory, plain.name, REMOVE_DIRECTORY));
+                answer_status(results, remove_directory_in(plain.directory, plain.name));
                 leave(in plain);
                 return;
             }
@@ -318,7 +310,7 @@ fn remove_directory(root: u64, address: u64, length: u64, results: u64)
         answer_error(results, error_code(at.errno));
         return;
     }
-    answer_status(results, remove_at(at.directory, at.name, REMOVE_DIRECTORY));
+    answer_status(results, remove_directory_in(at.directory, at.name));
     leave(in at);
 }
 
@@ -330,7 +322,7 @@ pub fn remove_directory_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -363,7 +355,7 @@ fn with_slash(name: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
 }
 
 fn rename_between(old_root: u64, old: u64, new_root: u64, new: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let old_address = text_address(old);
     let new_address = text_address(new);
     let old_length = text_length(old);
@@ -404,7 +396,7 @@ pub fn rename(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     let target = descriptor(data, context, value_at(args, RENAME_TO));
     if entry == 0 || target == 0 {
@@ -433,7 +425,7 @@ pub fn link_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     let target = descriptor(data, context, value_at(args, LINK_TO));
     if entry == 0 || target == 0 {
@@ -479,7 +471,7 @@ pub fn symlink_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -536,7 +528,7 @@ pub fn readlink_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -609,7 +601,7 @@ pub fn set_times_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -641,7 +633,7 @@ pub fn set_times_at(
 }
 
 fn set_times_of_path(root: u64, path: u64, follow: bool, times: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
     let address = text_address(path);
     let length = text_length(path);
     if follow {
@@ -650,14 +642,8 @@ fn set_times_of_path(root: u64, path: u64, follow: bool, times: u64, results: u6
             answer_error(results, error_code(INVALID_ARGUMENT));
             return;
         }
-        let file = open_beneath(root, copy, O_PATH);
+        answer_status(results, set_times_beneath(root, copy, times));
         release(copy);
-        if failed(file) {
-            answer_error(results, error_code(errno_of(file)));
-            return;
-        }
-        answer_status(results, set_times_beneath(file, times));
-        close_file(file);
         return;
     }
     let at = place(root, address, length);
@@ -665,6 +651,6 @@ fn set_times_of_path(root: u64, path: u64, follow: bool, times: u64, results: u6
         answer_error(results, error_code(at.errno));
         return;
     }
-    answer_status(results, set_file_times(at.directory, at.name, times));
+    answer_status(results, set_link_times(at.directory, at.name, times));
     leave(in at);
 }

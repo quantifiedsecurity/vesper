@@ -1,0 +1,86 @@
+// Builds the directory tree the WASI host is tested against, beneath an empty
+// scratch directory: files a guest reads, and symbolic links that lead inside
+// and out of what it may reach. The links are made with @vesper/host-files, so
+// that the same tree is built on every system.
+use @vesper-std/fs::{IoError, create_dir_all_path, write_path};
+use @vesper/host-files::{close_file, make_symlink, open_path};
+use @vesper/host-types::{O_DIRECTORY, failed};
+use @vesper/wasmtime::{allocate, release, write_bytes};
+use self::support::below;
+
+fn folder(in root: Slice[u8], name: Str) -> bool eff [Ffi[StdFs]] {
+    let path = below(in root, name);
+    handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn file(in root: Slice[u8], name: Str, text: Str) -> bool eff [Ffi[StdFs]] {
+    let path = below(in root, name);
+    handle Fail[IoError] in {
+        write_path(in path, in text.as_bytes());
+        true
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+// The NUL-terminated copy of `text`, 0 when C has no memory.
+fn terminated(in text: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let copy = allocate(text.len() +% 1, 1);
+    if copy != 0 {
+        write_bytes(copy, in text);
+    }
+    copy
+}
+
+// Makes the link `name` in `directory` of the tree, to the bytes `target`.
+fn link(in root: Slice[u8], directory: Str, name: Str, in target: Slice[u8]) -> bool
+    eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let path = below(in root, directory);
+    let folder = open_path(in path, O_DIRECTORY);
+    if failed(folder) {
+        return false;
+    }
+    let pointed = terminated(in target);
+    let named = terminated(in name.as_bytes());
+    let made = pointed != 0 && named != 0 && !failed(make_symlink(pointed, folder, named));
+    release(pointed);
+    release(named);
+    close_file(folder);
+    made
+}
+
+fn files(in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    folder(in root, "/in/sub")
+        && folder(in root, "/ops")
+        && folder(in root, "/out")
+        && folder(in root, "/outside")
+        && file(in root, "/in/Zed", "z")
+        && file(in root, "/in/schema.txt", "alpha: u32\nbeta: string\n")
+        && file(in root, "/in/sub/deep.txt", "deep")
+        && file(in root, "/outside/secret", "SECRET")
+}
+
+fn links(in root: Slice[u8]) -> bool eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let secret = below(in root, "/outside/secret");
+    link(in root, "/in", "link-absolute", in secret)
+        && link(in root, "/in", "link-dots", in "sub/../schema.txt".as_bytes())
+        && link(in root, "/in", "link-inside", in "schema.txt".as_bytes())
+        && link(in root, "/in", "link-outside", in "../outside/secret".as_bytes())
+        && link(in root, "/in", "link-proc", in "/proc/self/environ".as_bytes())
+        && link(in root, "/in", "loop", in "loop".as_bytes())
+        && link(in root, "/ops", "link-absolute", in secret)
+        && link(in root, "/ops", "link-escape", in "../outside/created".as_bytes())
+        && link(in root, "/out", "link-escape", in "../outside/created".as_bytes())
+}
+
+pub fn build_tree(in root: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    files(in root) && links(in root)
+}

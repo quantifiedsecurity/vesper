@@ -198,10 +198,10 @@ impl Gen {
     fn body_seq_elements(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
         let boxed = self.is_box(elem);
-        if !boxed && contains_box(inout self.ctx, elem) {
+        if !boxed && !self.owned_boxes && contains_box(inout self.ctx, elem) {
             return false;
         }
-        let needs = boxed || type_needs_drop(inout self.ctx, elem);
+        let needs = boxed || self.body_tree_owns(elem);
         let mark = self.layouts.mark();
         let el = layout_of(
             inout self.layouts,
@@ -250,12 +250,12 @@ impl Gen {
         let payload = default_type(inout self.ctx.types, self.ctx.types.arg(t, 0));
         let handle = self.is_box(payload) || self.body_seq_type(payload);
         if !handle {
-            if contains_box(inout self.ctx, payload) {
+            if !self.owned_boxes && contains_box(inout self.ctx, payload) {
                 return false;
             }
-            if !type_needs_drop(inout self.ctx, payload) {
+            if !self.body_tree_owns(payload) {
                 r#out.push(NODE_SCALAR_BOX);
-                return self.body_register(payload);
+                return self.owned_boxes || self.body_register(payload);
             }
         }
         r#out.push(
@@ -310,13 +310,77 @@ impl Gen {
         ok
     }
 
+    // Whether a drop tree visits a value of type `t`: it needs a drop, or,
+    // below a boxed value being released, it holds a box.
+    fn body_tree_owns(inout self.{ctx, owned_boxes}, t: u32) -> bool {
+        type_needs_drop(inout self.ctx, t) || (self.owned_boxes && contains_box(inout self.ctx, t))
+    }
+
+    // The drop tree that releases box type `t`, everything its payload owns
+    // included, boxes too. False for a payload the tree cannot name.
+    fn body_release_tree(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        self.owned_boxes = true;
+        let ok = self.body_plain_box_tree(t, inout r#out);
+        self.owned_boxes = false;
+        ok
+    }
+
+    // The word offset and type of the field `path` names in an aggregate of
+    // type `t`. `direct` is set when the value of `t` is the field itself.
+    // False for a path through anything but a struct.
+    fn body_field_path(
+        inout self.{ctx.names, ctx.types, layouts, ctx.world, program},
+        t: u32,
+        path: u64,
+        inout offset: u64,
+        inout field_ty: u32,
+        inout direct: bool,
+    ) -> bool {
+        let row = self.program.path(path);
+        let mut owner = default_type(inout self.ctx.types, t);
+        offset = 0;
+        direct = false;
+        for k in 0..row.n {
+            let name = self.program.path_name(path, k);
+            let mark = self.layouts.mark();
+            let l = layout_of(
+                inout self.layouts,
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                owner,
+            );
+            let mut found = false;
+            if l != NONE32 && self.layouts.node(l).kind == L_PRODUCT {
+                let node = self.layouts.node(l);
+                if k == 0 {
+                    direct = !self.layouts.aggregate(l);
+                }
+                for j in 0..widen_u64(node.n) {
+                    let field = self.layouts.lfield(add(widen_u64(node.a), j));
+                    if field.name == name {
+                        offset = add(offset, wrapping_u64(widen_i64(field.offset)));
+                        owner = default_type(inout self.ctx.types, field.ty);
+                        found = true;
+                    }
+                }
+            }
+            self.layouts.reset(mark);
+            if !found || (direct && row.n != 1) {
+                return false;
+            }
+        }
+        field_ty = owner;
+        true
+    }
+
     // `encode_drop_tree_world` of product layout `l`.
     fn body_fields_product(inout self, l: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let node = self.layouts.node(l);
         let mut owning: u64 = 0;
         for k in 0..widen_u64(node.n) {
             let field = self.layouts.lfield(add(widen_u64(node.a), k));
-            if type_needs_drop(inout self.ctx, field.ty) {
+            if self.body_tree_owns(field.ty) {
                 owning = add(owning, 1);
             }
         }
@@ -324,7 +388,7 @@ impl Gen {
         r#out.push(owning);
         for k in 0..widen_u64(node.n) {
             let field = self.layouts.lfield(add(widen_u64(node.a), k));
-            if !type_needs_drop(inout self.ctx, field.ty) {
+            if !self.body_tree_owns(field.ty) {
                 continue;
             }
             if !self.body_drop_field(field, inout r#out) {
@@ -421,7 +485,7 @@ impl Gen {
             r#out.push(fields);
             for j in 0..widen_u64(v.fc) {
                 let field = self.layouts.lfield(add(widen_u64(v.fa), j));
-                if !type_needs_drop(inout self.ctx, field.ty) {
+                if !self.body_tree_owns(field.ty) {
                     continue;
                 }
                 if !self.body_drop_field(field, inout r#out) {
@@ -433,11 +497,11 @@ impl Gen {
     }
 
     // How many of the `count` fields of a variant from `first` own memory.
-    fn body_variant_owning(inout self.{ctx, layouts}, first: u32, count: u32) -> u64 {
+    fn body_variant_owning(inout self.{ctx, layouts, owned_boxes}, first: u32, count: u32) -> u64 {
         let mut owning: u64 = 0;
         for j in 0..widen_u64(count) {
             let field = self.layouts.lfield(add(widen_u64(first), j));
-            if type_needs_drop(inout self.ctx, field.ty) {
+            if self.body_tree_owns(field.ty) {
                 owning = add(owning, 1);
             }
         }
@@ -457,7 +521,7 @@ impl Gen {
                 return false;
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
-            if type_needs_drop(inout self.ctx, elem) {
+            if self.body_tree_owns(elem) {
                 // Elements that own memory: their tree follows the node.
                 return self.body_seq_node(ft, inout r#out);
             }
@@ -498,6 +562,15 @@ impl Gen {
                 r#out.push(0);
                 r#out.push(0);
                 r#out.push(ty);
+            }
+        } else if self.owned_boxes && self.is_box(ft) {
+            if aggregate {
+                return false;
+            }
+            if self.body_box_dyn(ft) {
+                r#out.push(NODE_BOX);
+            } else if !self.body_plain_box_tree(ft, inout r#out) {
+                return false;
             }
         } else if self.body_string_type(ft) {
             if !aggregate {
