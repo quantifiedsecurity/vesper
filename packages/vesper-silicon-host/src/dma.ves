@@ -288,8 +288,8 @@ impl DmaEngine {
     // AArch64 engine.
     pub fn new(
         arch: Arch,
-        channels: u64,
-        ring_slots: u64,
+        channels: u8,
+        ring_slots: u16,
         line: u64,
         inout ledger.{id, minted}: Ledger,
     ) -> DmaEngine eff [Fail[DmaError]] {
@@ -308,8 +308,8 @@ impl DmaEngine {
     pub fn with_coherence(
         arch: Arch,
         coherence: DmaCoherence,
-        channels: u64,
-        ring_slots: u64,
+        channels: u8,
+        ring_slots: u16,
         line: u64,
         inout ledger.{id, minted}: Ledger,
     ) -> DmaEngine eff [Fail[DmaError]] {
@@ -317,9 +317,13 @@ impl DmaEngine {
         if count_ones_u64(size) != 1 {
             Fail::raise(DmaError::DmaBadLineSize(size));
         }
-        let slots = if ring_slots == 0 { 1 } else { ring_slots };
+        let slots = if ring_slots == 0 {
+            1
+        } else {
+            widen_u64(ring_slots)
+        };
         let mut chans: ChunkSeq[Channel] = ChunkSeq::new();
-        chans.resize(channels, Channel::ChIdle);
+        chans.resize(widen_u64(channels), Channel::ChIdle);
         let mut ring: ChunkSeq[SgDmaDescWire] = ChunkSeq::new();
         ring.resize(slots, SgDmaDescWire { phys_addr: 0, byte_len: 0, flags: 0, next_idx: 0 });
         let mut slot_busy: ChunkSeq[bool] = ChunkSeq::new();
@@ -498,7 +502,7 @@ impl DmaEngine {
 
     pub fn submit_rx[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
     ) -> Submitted[B] {
@@ -507,7 +511,7 @@ impl DmaEngine {
 
     pub fn submit_tx[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
     ) -> Submitted[B] {
@@ -516,7 +520,7 @@ impl DmaEngine {
 
     fn submit[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
         direction: Direction,
@@ -544,11 +548,11 @@ impl DmaEngine {
                 self.barriers.extend(in plan.seq.as_slice());
                 let _ = self.channels
                     .try_set(channel, Channel::ChBusy { slot, capacity: region.len });
-                ledger.open(OwnerKind::OwnDmaTransfer);
+                let books = ledger.open(OwnerKind::OwnDmaTransfer);
                 Submitted::DmaStarted(
                     DmaTransfer {
                         engine: self.id,
-                        ledger: ledger.id(),
+                        ledger: books,
                         channel,
                         desc_slot: slot,
                         buf,
@@ -596,7 +600,7 @@ impl DmaEngine {
         inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink xfer: DmaTransfer[B],
     ) -> Polled[B] {
-        if xfer.engine != self.id || xfer.ledger != ledger.id() {
+        if xfer.engine != self.id || !ledger.counts(xfer.ledger) {
             return Polled::DmaPending { xfer, error: DmaError::DmaForeignTransfer };
         }
         let done = match self.channels.try_get(xfer.channel) {

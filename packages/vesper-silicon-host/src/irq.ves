@@ -25,6 +25,8 @@ pub linear struct IrqGuard {
     saved_psr: u64,
     cpu: u64,
     depth: u64,
+    // The id of the ledger that counts this guard.
+    books: u64,
 }
 
 impl IrqGuard {
@@ -47,6 +49,8 @@ pub copy enum IrqError {
         guard_depth: u64,
         current_depth: u64,
     },
+    // The ledger given is not the one that counts the guard.
+    IrqForeignLedger,
 }
 
 // The result of a restore. A refused restore hands the guard back.
@@ -187,10 +191,11 @@ impl Cpu {
         self.queue.push(irq);
     }
 
-    // Takes the oldest pending interrupt. Interrupts are masked until it is
-    // finished, as hardware masks them for the duration of a handler.
+    // Takes the oldest pending interrupt, leaving every one pending while
+    // interrupts are masked. Interrupts are masked until it is finished, as
+    // hardware masks them for the duration of a handler.
     pub fn next_irq(inout self.{arch, depth, head, id, psr, queue}) -> NextIrq {
-        if !self.interrupts_enabled() {
+        if !irq_interrupts_enabled(arch_code(self.arch), self.psr) {
             return NextIrq::NoIrq;
         }
         let irq = match self.queue.try_get(self.head) {
@@ -249,13 +254,13 @@ impl Cpu {
     // Masks local interrupts, saving the flags word in the guard.
     pub fn disable_local_save(
         inout self.{arch, depth, id, psr},
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
     ) -> IrqGuard {
         let saved = self.psr;
         self.set_enabled(false);
         self.depth = self.depth +% 1;
-        ledger.open(OwnerKind::OwnIrqGuard);
-        IrqGuard { saved_psr: saved, cpu: self.id, depth: self.depth }
+        let books = ledger.open(OwnerKind::OwnIrqGuard);
+        IrqGuard { saved_psr: saved, cpu: self.id, depth: self.depth, books }
     }
 
     // The guard's only consuming exit: restores the saved word, and delivers
@@ -263,7 +268,7 @@ impl Cpu {
     pub fn restore_local[H: IsrHandlers](
         inout self,
         inout handlers: H,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Restored {
         match self.unmask(inout ledger, sink guard) {
@@ -280,9 +285,12 @@ impl Cpu {
     // `restore_local` for a caller that runs its own service routines.
     pub fn unmask(
         inout self.{arch, depth, id, psr},
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Unmasked {
+        if !ledger.counts(guard.books) {
+            return Unmasked::UnmaskRefused { guard, error: IrqError::IrqForeignLedger };
+        }
         let checked = irq_restore_check(
             arch_code(self.arch),
             self.id,
@@ -302,7 +310,7 @@ impl Cpu {
             };
             return Unmasked::UnmaskRefused { guard, error };
         }
-        let IrqGuard { saved_psr, cpu, depth } = guard;
+        let IrqGuard { saved_psr, cpu, depth, books } = guard;
         ledger.discharge(OwnerKind::OwnIrqGuard);
         self.depth = checked.next_depth;
         self.psr = checked.next_psr;

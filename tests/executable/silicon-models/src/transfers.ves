@@ -38,11 +38,13 @@ const FLUSH64: u64 = 0x0201_0200;
 const LINE: u64 = 64;
 const SEEDS: u64 = 48;
 const STEPS: u64 = 120;
-const CHANNELS: u64 = 3;
-const RING_SLOTS: u64 = 2;
+const CHANNELS: u8 = 3;
+const RING_SLOTS: u16 = 2;
 const MOST_BYTES: u64 = 5000;
 const WIDE_BYTES: u64 = 0x1_0000_0000;
 const WIDE_PHYS: u64 = 0x8000_0000;
+// A buffer a descriptor can name.
+const SETTLED_BYTES: u64 = 64;
 
 pub fn dma_error(inout acc: ChunkSeq[u8], in e: DmaError) {
     match e {
@@ -950,6 +952,48 @@ pub fn wide_buffer_refused() -> bool {
                     DmaError::DmaLengthTooWide(n) => n == WIDE_BYTES,
                     _ => false,
                 },
+            }
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Completes the transfer with the ledger that counts it.
+fn settle(inout engine: DmaEngine, inout ledger: Ledger, sink xfer: DmaTransfer[StaticDmaBuf]) {
+    match engine.poll_complete(inout ledger, sink xfer) {
+        Polled::DmaFinished { status: _, buf: _ } => {},
+        Polled::DmaPending { xfer: again, error: _ } => {
+            settle(inout engine, inout ledger, sink again);
+        },
+    }
+}
+
+// Whether a finished transfer is handed back to a ledger that does not count
+// it, leaving both ledgers' books alone.
+pub fn foreign_transfer_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut other = Ledger::new(2);
+    match try_engine(Arch::ArchRiscv64, 0, inout ledger) {
+        Result::Ok(made) => {
+            let mut engine = made;
+            let buf = StaticDmaBuf::new(WIDE_PHYS, SETTLED_BYTES);
+            match engine.submit_tx(inout ledger, 0, sink buf) {
+                Submitted::DmaStarted(xfer) => {
+                    let _ = complete(inout engine, 0, 0, Option::None);
+                    match engine.poll_complete(inout other, sink xfer) {
+                        Polled::DmaFinished { status: _, buf: _ } => false,
+                        Polled::DmaPending { xfer: kept, error } => {
+                            let counted = ledger.live(OwnerKind::OwnDmaTransfer) == 1;
+                            settle(inout engine, inout ledger, sink kept);
+                            let foreign = match error {
+                                DmaError::DmaForeignTransfer => true,
+                                _ => false,
+                            };
+                            foreign && counted && ledger.live(OwnerKind::OwnDmaTransfer) == 0
+                        },
+                    }
+                },
+                Submitted::DmaRejected { buf: _, error: _ } => false,
             }
         },
         Result::Err(_) => false,

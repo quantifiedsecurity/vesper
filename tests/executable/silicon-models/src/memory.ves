@@ -5,6 +5,7 @@ use @vesper/silicon-host::dma::{DmaEngine, DmaTransfer, Polled, Submitted};
 use @vesper/silicon-host::error::DtbError;
 use @vesper/silicon-host::frames::{
     AuditError,
+    Flushed,
     FrameAlloc,
     FrameAllocator,
     FrameAudit,
@@ -35,7 +36,7 @@ const STEPS: u64 = 200;
 const PAGE: u64 = 4096;
 const PAGES: u64 = 8;
 const CORES: u64 = 4;
-const CHANNELS: u64 = 3;
+const CHANNELS: u8 = 3;
 
 fn hex_digit(c: u8) -> u8 {
     if c <= b'9' {
@@ -530,7 +531,7 @@ fn steps(
             Taken::TakenItem { item, rest } => {
                 let vaddr = item.vaddr();
                 let asid = item.asid();
-                let frame = item.flush_ipi_and_reclaim(inout w.smp, inout w.ledger);
+                let frame = reclaimed(inout w, sink item);
                 number_line(inout acc, "reclaimed", frame.pfn());
                 number_line(
                     inout acc,
@@ -556,7 +557,7 @@ fn steps(
         return;
     }
     if op == 5 {
-        let channel = rng.below(CHANNELS);
+        let channel = rng.below(widen_u64(CHANNELS));
         let receive = rng.below(2) == 0;
         match take(sink held) {
             Taken::TakenNone => {
@@ -684,6 +685,14 @@ fn drain_flight(
     }
 }
 
+// Flushes with the world's own ledger, which counts every shootdown here.
+fn reclaimed(inout w: World, sink item: PendingTlbShootdown) -> PhysFrame4K {
+    match item.flush_ipi_and_reclaim(inout w.smp, inout w.ledger) {
+        Flushed::FlushReclaimed(frame) => frame,
+        Flushed::FlushRefused(back) => reclaimed(inout w, sink back),
+    }
+}
+
 fn drain_pending(
     inout w: World,
     sink held: Bag[PhysFrame4K],
@@ -692,7 +701,7 @@ fn drain_pending(
     match take(sink pending) {
         Taken::TakenNone => held,
         Taken::TakenItem { item, rest } => {
-            let frame = item.flush_ipi_and_reclaim(inout w.smp, inout w.ledger);
+            let frame = reclaimed(inout w, sink item);
             drain_pending(inout w, push(sink held, sink frame), sink rest)
         },
     }
@@ -919,5 +928,84 @@ pub fn memory_run(inout acc: ChunkSeq[u8]) {
     while seed <= SEEDS {
         seed_run(inout acc, seed);
         seed = seed +% 1;
+    }
+}
+
+// Flushes with the ledger that counts it, and returns the frame.
+fn flushed_home(
+    inout smp: SmpIpi,
+    inout ledger: Ledger,
+    inout alloc: FrameAllocator,
+    sink item: PendingTlbShootdown,
+) {
+    match item.flush_ipi_and_reclaim(inout smp, inout ledger) {
+        Flushed::FlushReclaimed(frame) => released(inout alloc, inout ledger, sink frame),
+        Flushed::FlushRefused(back) =>
+            flushed_home(inout smp, inout ledger, inout alloc, sink back),
+    }
+}
+
+fn released(inout alloc: FrameAllocator, inout ledger: Ledger, sink frame: PhysFrame4K) {
+    match alloc.release(inout ledger, sink frame) {
+        FrameFree::FrameReturned => {},
+        FrameFree::FrameKept { frame: kept, error: _ } => {
+            released(inout alloc, inout ledger, sink kept);
+        },
+    }
+}
+
+fn retired(sink table: PageTable) {
+    match table.retire() {
+        TableClose::TableClosed => {},
+        TableClose::TableStillMapped(kept) => retired(sink kept),
+    }
+}
+
+// Whether a pending flush is handed back to a ledger that does not count it,
+// leaving the invalidation undone.
+pub fn foreign_flush_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut other = Ledger::new(2);
+    match try_alloc(0x1000, 1, in ledger) {
+        Result::Ok(made) => {
+            let mut alloc = made;
+            let mut table = PageTable::new(1);
+            let mut smp = SmpIpi::new(Arch::ArchRiscv64, CORES);
+            match alloc.alloc(inout ledger) {
+                FrameAlloc::FrameSome(frame) => match table.map_page(0, sink frame) {
+                    Mapping::FrameMapped => match table.unmap_leaf_4k(inout ledger, 0) {
+                        Unmapping::UnmapPending(item) => {
+                            match item.flush_ipi_and_reclaim(inout smp, inout other) {
+                                Flushed::FlushReclaimed(early) => {
+                                    released(inout alloc, inout ledger, sink early);
+                                    retired(sink table);
+                                    false
+                                },
+                                Flushed::FlushRefused(kept) => {
+                                    let undone = smp.shootdowns() == 0;
+                                    flushed_home(inout smp, inout ledger, inout alloc, sink kept);
+                                    retired(sink table);
+                                    undone && ledger.live(OwnerKind::OwnPendingTlbShootdown) == 0
+                                },
+                            }
+                        },
+                        Unmapping::UnmapRefused(_) => {
+                            retired(sink table);
+                            false
+                        },
+                    },
+                    Mapping::MapRefused { frame: kept, error: _ } => {
+                        released(inout alloc, inout ledger, sink kept);
+                        retired(sink table);
+                        false
+                    },
+                },
+                FrameAlloc::FrameNone => {
+                    retired(sink table);
+                    false
+                },
+            }
+        },
+        Result::Err(_) => false,
     }
 }

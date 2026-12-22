@@ -106,7 +106,7 @@ impl FrameAllocator {
         match self.free.pop() {
             Option::Some(pfn) => {
                 let _ = self.held.try_set(pfn -% self.base_pfn, true);
-                ledger.open(OwnerKind::OwnPhysFrame4K);
+                let _ = ledger.open(OwnerKind::OwnPhysFrame4K);
                 FrameAlloc::FrameSome(PhysFrame4K { pfn, ledger: self.ledger })
             },
             Option::None => FrameAlloc::FrameNone,
@@ -275,7 +275,7 @@ impl PageTable {
     // shootdown completes on every core.
     pub fn unmap_leaf_4k(
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         vaddr: u64,
     ) -> Unmapping {
         if vaddr & (PAGE_BYTES -% 1) != 0 {
@@ -290,8 +290,9 @@ impl PageTable {
         remove_at(inout self.pages, i);
         remove_at(inout self.frames, i);
         remove_at(inout self.homes, i);
-        ledger.open(OwnerKind::OwnPendingTlbShootdown);
+        let books = ledger.open(OwnerKind::OwnPendingTlbShootdown);
         Unmapping::UnmapPending(PendingTlbShootdown {
+            books,
             vaddr,
             asid: self.asid,
             frame: PhysFrame4K { pfn, ledger: home },
@@ -331,9 +332,17 @@ fn at(in s: Slice[u64], i: u64) -> u64 {
 
 // A frame whose stale translations may still be cached in some TLB.
 pub linear struct PendingTlbShootdown {
+    // The id of the ledger that counts this flush.
+    books: u64,
     vaddr: u64,
     asid: u64,
     frame: PhysFrame4K,
+}
+
+// The result of a flush. A ledger that does not count it hands it back.
+pub linear enum Flushed {
+    FlushReclaimed(PhysFrame4K),
+    FlushRefused(PendingTlbShootdown),
 }
 
 pub linear enum Unmapping {
@@ -358,12 +367,15 @@ impl PendingTlbShootdown {
     pub fn flush_ipi_and_reclaim(
         sink self,
         inout smp.{arch, log, stale}: SmpIpi,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
-    ) -> PhysFrame4K {
-        let PendingTlbShootdown { vaddr, asid, frame } = self;
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
+    ) -> Flushed {
+        if !ledger.counts(self.books) {
+            return Flushed::FlushRefused(self);
+        }
+        let PendingTlbShootdown { books, vaddr, asid, frame } = self;
         smp.broadcast_tlb_invalidate(vaddr, asid);
         ledger.discharge(OwnerKind::OwnPendingTlbShootdown);
-        frame
+        Flushed::FlushReclaimed(frame)
     }
 }
 

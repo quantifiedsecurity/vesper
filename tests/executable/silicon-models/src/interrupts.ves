@@ -94,6 +94,7 @@ fn irq_error(inout acc: ChunkSeq[u8], in e: IrqError) {
             num(inout acc, guard_depth);
             num(inout acc, current_depth);
         },
+        IrqError::IrqForeignLedger => word(inout acc, "foreign-ledger"),
     }
 }
 
@@ -486,6 +487,60 @@ pub fn masked_finish_refused() -> bool {
                     }
                 },
             }
+        },
+    }
+}
+
+// Whether a core takes nothing while a guard masks it, or while it is still
+// servicing an interrupt, and leaves each one pending.
+pub fn masked_entry_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut cpu = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let guard = cpu.disable_local_save(inout ledger);
+    cpu.post_irq(0);
+    cpu.post_irq(1);
+    let under_guard = match cpu.next_irq() {
+        NextIrq::NoIrq => cpu.pending() == 2,
+        NextIrq::NextService(_) => false,
+    };
+    if !restored(inout cpu, inout ledger, sink guard, under_guard) {
+        return false;
+    }
+    // The restore delivered both, so two more show the nesting case.
+    cpu.post_irq(0);
+    cpu.post_irq(1);
+    match cpu.next_irq() {
+        NextIrq::NoIrq => false,
+        NextIrq::NextService(first) => {
+            let nested = match cpu.next_irq() {
+                NextIrq::NoIrq => cpu.pending() == 1,
+                NextIrq::NextService(_) => false,
+            };
+            match cpu.finish_irq(sink first) {
+                Finished::IrqFinished => nested,
+                Finished::IrqOtherCpu(_) => false,
+                Finished::IrqStillMasked(_) => false,
+            }
+        },
+    }
+}
+
+// Whether a guard is handed back to a ledger that does not count it.
+pub fn foreign_guard_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut other = Ledger::new(2);
+    let mut cpu = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let guard = cpu.disable_local_save(inout ledger);
+    let mut silent = Silent { calls: 0 };
+    match cpu.restore_local(inout silent, inout other, sink guard) {
+        Restored::IrqRestored => false,
+        Restored::IrqRefused { guard: kept, error } => {
+            let foreign = match error {
+                IrqError::IrqForeignLedger => true,
+                _ => false,
+            };
+            let counted = ledger.live(OwnerKind::OwnIrqGuard) == 1;
+            restored(inout cpu, inout ledger, sink kept, foreign && counted)
         },
     }
 }
