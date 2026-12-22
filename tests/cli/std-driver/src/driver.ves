@@ -1,23 +1,13 @@
-// @export vsys StdFs
-// @export vsys StdProcess
-// @export vsys StdEnv
-//
-// The sample driver: the I/O a Vesper
-// compiler driver does, through @vesper-std/fs, process and env. It reads
-// its settings from the environment, walks a package's `src/**`, reads
-// every `.ves` file, spawns a compiler (`cc --version` by default) and
-// writes a report atomically:
+// The sample driver: the I/O a Vesper compiler driver does, through
+// @vesper-std/fs, process and env. It reads its settings from the
+// environment, walks a package's `src/**`, reads every `.ves` file, spawns
+// a compiler (`cc --version` by default) and writes a report atomically:
 //
 //     file <relative path> <size> <FNV-1a 64 of the contents, hex>
 //     ...
 //     files <count>
 //     bytes <total size>
 //     cc <exit code> <first line of stdout>      (or: cc error <kind>)
-//
-// The three `.vsys` libraries come from the packages' manifests
-// (`[package] vsys` in packages/vesper-std/{fs,process,env}/Loom.toml); the
-// directives above only name the Rust modules of this crate that provide
-// their symbols.
 use @vesper-std/fs::{IoError, read_path, replace_path, metadata_path, kind_file};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fmt::{fmt, write_bytes, write_hex_u64, write_i64, write_str, write_u64};
@@ -25,12 +15,25 @@ use @vesper-std/fs::walk::{entry_count, entry_end, entry_join, entry_kind, entry
 use @vesper-std/process::{arg, command_path, output};
 
 const FILE_HASH_HEX_DIGITS: u64 = 16;
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+const DOT: u8 = 46;
+const LETTER_V: u8 = 118;
+const LETTER_E: u8 = 101;
+const LETTER_S: u8 = 115;
+const EXTENSION_BYTES: u64 = 4;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+// Added to an IoError kind: a compiler that could not be spawned, and a report that could not be made.
+const SPAWN_FAILED_BASE: u64 = 1000;
+const REPORT_FAILED_BASE: u64 = 1000000;
 
 fn fnv(in s: Slice[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037;
+    let mut h: u64 = FNV_OFFSET_BASIS;
     for i in 0..s.len() {
         let b = s.try_get(i).unwrap_or(0);
-        h = (h ^ widen_u64(b)) *% 1099511628211;
+        h = (h ^ widen_u64(b)) *% FNV_PRIME;
     }
     h
 }
@@ -42,14 +45,14 @@ fn at(in s: Slice[u8], i: u64) -> u8 {
 
 // Whether `bytes[a..b]` ends in `.ves`.
 fn is_ves(in bytes: Slice[u8], a: u64, b: u64) -> bool {
-    if (b -% a) < 4 || b < 4 {
+    if (b -% a) < EXTENSION_BYTES || b < EXTENSION_BYTES {
         return false;
     }
-    let s = b -% 4;
-    let dot = at(in bytes, s) == 46;
-    let v = at(in bytes, s +% 1) == 118;
-    let e = at(in bytes, s +% 2) == 101;
-    let x = at(in bytes, s +% 3) == 115;
+    let s = b -% EXTENSION_BYTES;
+    let dot = at(in bytes, s) == DOT;
+    let v = at(in bytes, s +% 1) == LETTER_V;
+    let e = at(in bytes, s +% 2) == LETTER_E;
+    let x = at(in bytes, s +% 3) == LETTER_S;
     dot && v && e && x
 }
 
@@ -68,7 +71,7 @@ fn first_line(in s: Slice[u8]) -> u64 {
     let mut n = s.len();
     for i in 0..s.len() {
         let b = s.try_get(i).unwrap_or(0);
-        if (b == 10 || b == 13) && n == s.len() {
+        if (b == LINE_FEED || b == CARRIAGE_RETURN) && n == s.len() {
             n = i;
         }
     }
@@ -82,19 +85,19 @@ fn compiler(in cc: Slice[u8], inout report: ChunkSeq[u8]) eff [Ffi[StdProcess]] 
         arg(inout c, in "--version");
         let r#out = output(sink c);
         write_i64(inout report, r#out.status.code);
-        report.push(32);
+        report.push(SPACE);
         let n = first_line(in r#out.stdout.as_slice());
         report.extend(in r#out.stdout[0..n]);
         0
     } with {
         return v => v,
-        raise(e, _) => wrapping_add(1000, widen_u64(e.kind)),
+        raise(e, _) => wrapping_add(SPAWN_FAILED_BASE, widen_u64(e.kind)),
     };
     if failed != 0 {
         report.extend(in "error ".as_bytes());
-        write_u64(inout report, failed -% 1000);
+        write_u64(inout report, failed -% SPAWN_FAILED_BASE);
     }
-    report.push(10);
+    report.push(LINE_FEED);
 }
 
 fn drive() -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[IoError]] {
@@ -144,13 +147,13 @@ fn drive() -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[IoError]] 
     files
 }
 
-// Run the driver: the number of `.ves` files reported, or 1,000,000 plus
+// Writes the report: the number of `.ves` files in it, or 1,000,000 plus
 // the IoError kind when the walk, a read or the write failed.
-pub fn run() -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+pub fn report_package() -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     handle Fail[IoError] in {
         drive()
     } with {
         return v => v,
-        raise(e, _) => wrapping_add(1000000, widen_u64(e.kind)),
+        raise(e, _) => wrapping_add(REPORT_FAILED_BASE, widen_u64(e.kind)),
     }
 }

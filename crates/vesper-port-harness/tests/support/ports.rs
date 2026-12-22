@@ -102,7 +102,6 @@ pub const PORTS: &[Port] = &[
         None,
         B,
     ),
-    ("vesper-std-driver", "stddriver", VESPER, None, B),
 ];
 
 /// The string literals of `const <list>` in a build script.
