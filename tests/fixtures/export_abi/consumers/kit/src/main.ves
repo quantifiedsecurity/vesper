@@ -1,0 +1,563 @@
+// The export ABI v2 kit through the C ABI: sequences returned, lent and
+// rewritten in place, slice views, strings, owned and linear handles, boxed
+// enums, `Fail` with the library's own error enum, generic instances, a
+// `.vsys` import and, last, 10^5 cycles that leave no allocation behind.
+use @t/export-abi-memory::{
+    block,
+    borrowed,
+    bytes,
+    header,
+    holds,
+    holds_words,
+    list0,
+    list1,
+    list2,
+    list3,
+    list4,
+    list5,
+    list8,
+    page_bytes,
+    pair,
+    peek,
+    peek_byte,
+    poke,
+    poke_byte,
+    slot,
+    view,
+    word_view,
+    words,
+};
+
+// Element strides of the returned and lent sequences.
+const BYTE_STRIDE: u64 = 1;
+const WORD_STRIDE: u64 = 8;
+// Words enough for any handle of the kit.
+const HANDLE_WORDS: u64 = 8;
+const FAIL_WORDS: u64 = 4;
+const OK: u64 = 0;
+const RAISED: u64 = 1;
+// `KitError` and `Command` tags.
+const EMPTY: u64 = 0;
+const TOO_LARGE: u64 = 1;
+const WAIT: u64 = 0;
+const SEND: u64 = 1;
+const COMMAND_WORDS: u64 = 3;
+// `Tree` tags.
+const LEAF: u64 = 0;
+const NONE: u64 = 0;
+const SOME: u64 = 1;
+const SPACE: u8 = 32;
+const BANG: u8 = 33;
+const LEAK_CYCLES: u64 = 100000;
+const MAX_U64: u64 = 18446744073709551615;
+
+fn signed(value: i64) -> u64 {
+    wrapping_u64(value)
+}
+
+fn free_seq(at: u64) eff [Ffi[KitLib]] {
+    let _ = KitLib::vesper_kit_seq_free(at);
+}
+
+// Whether the returned word sequence holds `values`; frees it.
+fn takes_words(at: u64, in values: ChunkSeq[u64]) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let same = holds_words(at, in values);
+    free_seq(at);
+    same
+}
+
+// Whether the returned byte sequence holds `values`; frees it.
+fn takes_bytes(at: u64, in values: ChunkSeq[u64]) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let mut same = peek(at, 0) == values.len();
+    if same {
+        let data = peek(at, 2);
+        for i in 0..values.len() {
+            if widen_u64(peek_byte(data +% i)) != values.try_get(i).unwrap_or(0) {
+                same = false;
+            }
+        }
+    }
+    free_seq(at);
+    same
+}
+
+fn sequence_results() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let squares = takes_words(KitLib::vesper_kit_squares(0), in list0())
+        && takes_words(KitLib::vesper_kit_squares(5), in list5(0, 1, 4, 9, 16));
+    let big = KitLib::vesper_kit_squares(1000);
+    let long = peek(big, 0) == 1000 && peek(peek(big, 2), 999) == 998001;
+    free_seq(big);
+    let digits = takes_bytes(KitLib::vesper_kit_digits(0), in list1(0))
+        && takes_bytes(KitLib::vesper_kit_digits(9071), in list4(1, 7, 0, 9));
+    let all = KitLib::vesper_kit_digits(MAX_U64);
+    let twenty = peek(all, 0) == 20;
+    free_seq(all);
+    let down = takes_words(KitLib::vesper_kit_countdown(3), in list4(3, 2, 1, 0))
+        && takes_words(KitLib::vesper_kit_countdown(signed(-1)), in list0());
+    squares && long && digits && twenty && down
+}
+
+// A sequence of this library holding `values`, as a caller builds one.
+fn lend_words(in values: ChunkSeq[u64]) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let at = KitLib::vesper_kit_seq_new(values.len(), WORD_STRIDE);
+    let data = peek(at, 2);
+    for i in 0..values.len() {
+        poke(data, i, values.try_get(i).unwrap_or(0));
+    }
+    poke(at, 0, values.len());
+    at
+}
+
+fn inout_sequences() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let handle = block(1);
+    poke(handle, 0, lend_words(in list1(7)));
+    let _ = KitLib::vesper_kit_push_squares(handle, 4);
+    let pushed = holds_words(peek(handle, 0), in list5(7, 0, 1, 4, 9));
+    let _ = KitLib::vesper_kit_push_squares(handle, 0);
+    let unchanged = peek(peek(handle, 0), 0) == 5;
+    free_seq(peek(handle, 0));
+    poke(handle, 0, lend_words(in list0()));
+    let _ = KitLib::vesper_kit_push_squares(handle, 300);
+    let grown = peek(peek(handle, 0), 0) == 300 && peek(peek(peek(handle, 0), 2), 299) == 89401;
+    free_seq(peek(handle, 0));
+    let x = block(1);
+    poke(x, 0, MAX_U64);
+    let _ = KitLib::vesper_kit_bump(x, 2);
+    pushed && unchanged && grown && peek(x, 0) == 1
+}
+
+// A slice view of the bytes of `text`.
+fn text_view(in text: Str) -> u64 eff [Ffi[AbiMemory]] {
+    view(text.len(), bytes(in text))
+}
+
+fn slice_parameters() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let empty = KitLib::vesper_kit_sum(word_view(in list0())) == 0;
+    let wrapped = KitLib::vesper_kit_sum(word_view(in list4(1, 2, 3, MAX_U64))) == 5;
+    let digits = KitLib::vesper_kit_count_digits(text_view(in "a1b22c333:")) == 6
+        && KitLib::vesper_kit_count_digits(text_view(in "")) == 0;
+    // 1, -2, 3 and i32::MAX, scaled by -3 with wrapping; an `i32` element is a
+    // sign-extended word.
+    let data = words(in list4(1, signed(-2), 3, 2147483647));
+    let _ = KitLib::vesper_kit_scale(view(4, data), signed(-3));
+    let scaled = peek(data, 0) == signed(-3)
+        && peek(data, 1) == 6
+        && peek(data, 2) == signed(-9)
+        && peek(data, 3) == signed(-2147483645);
+    let _ = KitLib::vesper_kit_scale(view(0, block(1)), 5);
+    empty && wrapped && digits && scaled
+}
+
+// A `String` argument the callee may keep: its bytes in a buffer of this
+// library, which passes to the value.
+fn owned_string(in text: Str) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let at = KitLib::vesper_kit_seq_new(text.len(), BYTE_STRIDE);
+    let data = peek(at, 2);
+    for i in 0..text.len() {
+        poke_byte(data +% i, text.try_byte_at(i).unwrap_or(0));
+    }
+    let value = block(3);
+    poke(value, 0, text.len());
+    poke(value, 1, peek(at, 1));
+    poke(value, 2, data);
+    poke(at, 1, 0);
+    free_seq(at);
+    value
+}
+
+// An `inout String` that starts out borrowing `text`.
+fn lend_string(in text: Str) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let at = KitLib::vesper_kit_seq_new(0, BYTE_STRIDE);
+    poke(at, 0, text.len());
+    poke(at, 1, 0);
+    poke(at, 2, bytes(in text));
+    at
+}
+
+// Whether the returned `String` value holds `text`; frees its buffer.
+fn takes_string(value: u64, in text: Str) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let same = holds(value, in text);
+    let at = KitLib::vesper_kit_seq_new(0, BYTE_STRIDE);
+    poke(at, 0, peek(value, 0));
+    poke(at, 1, peek(value, 1));
+    poke(at, 2, peek(value, 2));
+    free_seq(at);
+    same
+}
+
+fn greets(in name: Str, in greeting: Str) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let result = block(3);
+    let _ = KitLib::vesper_kit_greet(result, borrowed(in name));
+    takes_string(result, in greeting)
+}
+
+fn shouts() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let s = lend_string(in "hey");
+    let _ = KitLib::vesper_kit_shout(s);
+    let _ = KitLib::vesper_kit_shout(s);
+    let twice = holds(s, in "hey!!");
+    free_seq(s);
+    let empty = lend_string(in "");
+    let _ = KitLib::vesper_kit_shout(empty);
+    let one = holds(empty, in "!");
+    free_seq(empty);
+    let mut x = String::new();
+    for _ in 0..1000 {
+        x.push_char(120);
+    }
+    let long = lend_string(in x.as_str());
+    let _ = KitLib::vesper_kit_shout(long);
+    let grown = peek(long, 0) == 1001 && peek_byte(peek(long, 2) +% 1000) == BANG;
+    free_seq(long);
+    twice && one && grown
+}
+
+fn note_drop(note: u64) eff [Ffi[KitLib]] {
+    let _ = KitLib::vesper_kit_Note_drop(note);
+}
+
+// A handle that owns a string: `{len, cap, data}` then its edit count.
+fn notes() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let note = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_note_new(note, borrowed(in "draft"));
+    let new = holds(note, in "draft");
+    let _ = KitLib::vesper_kit_note_append(note, borrowed(in ", then more"));
+    let _ = KitLib::vesper_kit_note_append(note, borrowed(in " — and ünïcode"));
+    let appended = holds(note, in "draft, then more — and ünïcode")
+        && KitLib::vesper_kit_note_edits(note) == 2;
+    let _ = KitLib::vesper_kit_note_clear(note);
+    let cleared = holds(note, in "") && KitLib::vesper_kit_note_edits(note) == 3;
+    note_drop(note);
+    let kept = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_note_adopt(kept, owned_string(in "kept past the call"));
+    let adopted = holds(kept, in "kept past the call");
+    let _ = KitLib::vesper_kit_note_append(kept, borrowed(in "!"));
+    let extended = holds(kept, in "kept past the call!");
+    note_drop(kept);
+    let none = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_note_adopt(none, owned_string(in ""));
+    let empty = holds(none, in "");
+    note_drop(none);
+    new && appended && cleared && adopted && extended && empty
+}
+
+fn words_counted(in text: Str) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    KitLib::vesper_kit_word_count(borrowed(in text))
+}
+
+fn strings() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    greets(in "Ada", in "hello, Ada")
+        && greets(in "", in "hello, ")
+        && greets(in "wörld ✓", in "hello, wörld ✓")
+        && words_counted(in "  the quick  brown fox") == 4
+        && words_counted(in "") == 0
+        && shouts()
+        && notes()
+}
+
+fn hits_are(counter: u64, in values: ChunkSeq[u64]) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    takes_words(KitLib::vesper_kit_counter_hits(counter), in values)
+}
+
+fn owned_handles() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let c = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_counter_new(c);
+    let fresh = KitLib::vesper_kit_counter_total(c) == 0;
+    let _ = KitLib::vesper_kit_counter_record(c, 5);
+    let _ = KitLib::vesper_kit_counter_record(c, 7);
+    let recorded = KitLib::vesper_kit_counter_total(c) == 12 && hits_are(c, in list2(5, 7));
+    let _ = KitLib::vesper_kit_counter_reset(c);
+    let reset = KitLib::vesper_kit_counter_total(c) == 0 && hits_are(c, in list0());
+    for v in 0..100 {
+        let _ = KitLib::vesper_kit_counter_record(c, wrapping_u64(v));
+    }
+    let hits = KitLib::vesper_kit_counter_hits(c);
+    let many = KitLib::vesper_kit_counter_total(c) == 4950 && peek(hits, 0) == 100;
+    free_seq(hits);
+    let _ = KitLib::vesper_kit_Counter_drop(c);
+    fresh && recorded && reset && many
+}
+
+fn ticket(id: u64) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let t = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_ticket_open(t, id);
+    t
+}
+
+fn linear_handles() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let mut same = KitLib::vesper_kit_ticket_close(ticket(41)) == 41;
+    for id in 0..10 {
+        if KitLib::vesper_kit_ticket_close(ticket(wrapping_u64(id))) != wrapping_u64(id) {
+            same = false;
+        }
+    }
+    same
+}
+
+// `(leaves, sum of the leaf values)` of the tree whose words are at `at`.
+fn walk(at: u64) -> (u64, u64) eff [Ffi[AbiMemory]] {
+    if peek(at, 0) == LEAF {
+        return (1, peek(at, 1));
+    }
+    let (left_leaves, left_sum) = walk(peek(at, 1));
+    let (right_leaves, right_sum) = walk(peek(at, 2));
+    (left_leaves +% right_leaves, left_sum +% right_sum)
+}
+
+fn tree(depth: u64) -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let t = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_tree_build(t, depth);
+    t
+}
+
+fn recursive_enum_handles() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let leaf = tree(0);
+    let single = peek(leaf, 0) == LEAF && peek(leaf, 1) == 1;
+    let node = tree(1);
+    let shape = peek(node, 0) != LEAF && peek(peek(node, 1), 1) == 2 && peek(peek(node, 2), 1) == 3;
+    let summed = KitLib::vesper_kit_tree_sum(node) == 5;
+    // The leaves of depth 3 are 8..16.
+    let deep = KitLib::vesper_kit_tree_sum(tree(3)) == 92;
+    let big = tree(10);
+    let (leaves, sum) = walk(big);
+    let walked = leaves == 1024 && sum == 1572352;
+    let _ = KitLib::vesper_kit_Tree_drop(big);
+    let _ = KitLib::vesper_kit_Tree_drop(leaf);
+    single && shape && summed && deep && walked
+}
+
+fn generic_instances() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let low = signed(-9223372036854775808);
+    KitLib::vesper_kit_largest_u64(word_view(in list0()), 3) == 3
+        && KitLib::vesper_kit_largest_u64(word_view(in list3(4, 9, 2)), 3) == 9
+        && KitLib::vesper_kit_largest_u64(word_view(in list2(MAX_U64, 1)), 0) == MAX_U64
+        && KitLib::vesper_kit_largest_i64(
+            word_view(in list3(signed(-4), signed(-9), signed(-2))),
+            low,
+        )
+            == signed(-2)
+        && KitLib::vesper_kit_largest_i64(word_view(in list1(signed(-4))), 0) == 0
+}
+
+fn vsys_imports() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let page = page_bytes();
+    KitLib::vesper_kit_stamp(5) == (page +% 5) && KitLib::vesper_kit_stamp(MAX_U64) == (page -% 1)
+}
+
+// The token `pop` answers, as `(tag, token)`.
+fn popped(q: u64) -> (u64, u64) eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let result = block(2);
+    let _ = KitLib::vesper_kit_tokens_pop(result, q);
+    (peek(result, 0), peek(result, 1))
+}
+
+fn pops(q: u64, token: u64) -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let (tag, value) = popped(q);
+    tag == SOME && value == token
+}
+
+fn push_token(q: u64, token: u64) eff [Ffi[KitLib]] {
+    let _ = KitLib::vesper_kit_tokens_push(q, token);
+}
+
+fn token_queue() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let q = block(HANDLE_WORDS);
+    let _ = KitLib::vesper_kit_tokens_new(q);
+    push_token(q, 10);
+    push_token(q, 11);
+    let first = pops(q, 10);
+    push_token(q, 12);
+    let rest = pops(q, 11) && pops(q, 12);
+    let (none, _) = popped(q);
+    for i in 0..1000 {
+        push_token(q, wrapping_u64(i));
+    }
+    let mut order = true;
+    for i in 0..1000 {
+        if !pops(q, wrapping_u64(i)) {
+            order = false;
+        }
+    }
+    let _ = KitLib::vesper_kit_Tokens_drop(q);
+    first && rest && none == NONE && order
+}
+
+fn command_is(data: u64, index: u64, tag: u64, first: u64, second: u64) -> bool
+    eff [Ffi[AbiMemory]] {
+    let at = slot(data, index *% COMMAND_WORDS);
+    peek(at, 0) == tag && peek(at, 1) == first && (tag == WAIT || peek(at, 2) == second)
+}
+
+fn plans_and_bounds() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let expiry = KitLib::vesper_kit_expired(10, 10) == 1 && KitLib::vesper_kit_expired(9, 10) == 0;
+    let plan = KitLib::vesper_kit_plan_sends(2, 64, 5);
+    let data = peek(plan, 2);
+    let planned = peek(plan, 0) == 4
+        && command_is(data, 0, SEND, 0, 64)
+        && command_is(data, 1, WAIT, 5, 0)
+        && command_is(data, 2, SEND, 1, 64)
+        && command_is(data, 3, WAIT, 5, 0);
+    free_seq(plan);
+    let text = "  the quick  brown fox";
+    let bounded = takes_words(
+        KitLib::vesper_kit_word_bounds(text_view(in text)),
+        in list8(2, 5, 6, 11, 13, 18, 19, 22),
+    )
+        && takes_words(KitLib::vesper_kit_word_bounds(text_view(in "   ")), in list0());
+    expiry && planned && bounded
+}
+
+// `mean`'s value, `Fail` status, error tag and error payload.
+fn mean(xs: u64) -> (u64, u64, u64, u64) eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = KitLib::vesper_kit_mean(xs, fail);
+    (value, peek(fail, 0), peek(fail, 1), peek(fail, 2))
+}
+
+// `nested_lengths`' value, `Fail` status and error tag.
+fn nested(stop_after: u64, early: u64) -> (u64, u64, u64) eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = KitLib::vesper_kit_nested_lengths(3, stop_after, early, fail);
+    (value, peek(fail, 0), peek(fail, 1))
+}
+
+fn errors_through_fail() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let (five, s0, _, _) = mean(word_view(in list3(2, 4, 9)));
+    let (_, s1, empty, _) = mean(word_view(in list0()));
+    let (_, s2, large, total) = mean(word_view(in list2(999999, 2)));
+    let (through, t0, _) = nested(4, 0);
+    let (broke, t1, _) = nested(2, 0);
+    let (returned, t2, _) = nested(2, 1);
+    let (_, t3, raised) = nested(0, 0);
+    five == 5
+        && s0 == OK
+        && s1 == RAISED
+        && empty == EMPTY
+        && s2 == RAISED
+        && large == TOO_LARGE
+        && total == 1000001
+        && through == 6
+        && t0 == OK
+        && broke == 4
+        && t1 == OK
+        && returned == 4
+        && t2 == OK
+        && t3 == RAISED
+        && raised == EMPTY
+}
+
+// Every owning form once a cycle, over blocks reused by every cycle.
+fn cycles() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let counter = block(HANDLE_WORDS);
+    let t = block(HANDLE_WORDS);
+    let node = block(HANDLE_WORDS);
+    let note = block(HANDLE_WORDS);
+    let q = block(HANDLE_WORDS);
+    let handle = block(1);
+    let result = block(3);
+    let popped_token = block(2);
+    let x = borrowed(in "x");
+    let ote = borrowed(in "ote");
+    let again = borrowed(in "again");
+    let bang = borrowed(in "!");
+    let new_name = borrowed(in "n");
+    let _ = KitLib::vesper_kit_tokens_new(q);
+    let mut whole = true;
+    for i in 0..LEAK_CYCLES {
+        let _ = KitLib::vesper_kit_counter_new(counter);
+        let _ = KitLib::vesper_kit_counter_record(counter, i);
+        let _ = KitLib::vesper_kit_counter_record(counter, 1);
+        let hits = KitLib::vesper_kit_counter_hits(counter);
+        whole = whole && peek(hits, 0) == 2;
+        free_seq(hits);
+        let _ = KitLib::vesper_kit_counter_reset(counter);
+        let _ = KitLib::vesper_kit_counter_record(counter, 2);
+        let _ = KitLib::vesper_kit_Counter_drop(counter);
+        free_seq(KitLib::vesper_kit_squares(3));
+        let xs = KitLib::vesper_kit_seq_new(1, WORD_STRIDE);
+        poke(peek(xs, 2), 0, 1);
+        poke(xs, 0, 1);
+        poke(handle, 0, xs);
+        let _ = KitLib::vesper_kit_push_squares(handle, 2);
+        whole = whole && peek(peek(handle, 0), 0) == 3;
+        free_seq(peek(handle, 0));
+        let _ = KitLib::vesper_kit_tree_build(node, 2);
+        let _ = KitLib::vesper_kit_tree_sum(node);
+        let _ = KitLib::vesper_kit_tree_build(node, 1);
+        let _ = KitLib::vesper_kit_Tree_drop(node);
+        let _ = KitLib::vesper_kit_ticket_open(t, i);
+        let _ = KitLib::vesper_kit_ticket_close(t);
+        push_token(q, i);
+        if i % 2 == 1 {
+            let _ = KitLib::vesper_kit_tokens_pop(popped_token, q);
+            let _ = KitLib::vesper_kit_tokens_pop(popped_token, q);
+        }
+        free_seq(KitLib::vesper_kit_plan_sends(1, 1, 1));
+        let _ = KitLib::vesper_kit_greet(result, x);
+        let greeting = KitLib::vesper_kit_seq_new(0, BYTE_STRIDE);
+        poke(greeting, 0, peek(result, 0));
+        poke(greeting, 1, peek(result, 1));
+        poke(greeting, 2, peek(result, 2));
+        free_seq(greeting);
+        let s = KitLib::vesper_kit_seq_new(0, BYTE_STRIDE);
+        poke(s, 0, peek(x, 0));
+        poke(s, 2, peek(x, 2));
+        let _ = KitLib::vesper_kit_shout(s);
+        free_seq(s);
+        let _ = KitLib::vesper_kit_note_new(note, new_name);
+        let _ = KitLib::vesper_kit_note_append(note, ote);
+        let _ = KitLib::vesper_kit_note_clear(note);
+        let _ = KitLib::vesper_kit_note_append(note, again);
+        let _ = KitLib::vesper_kit_Note_drop(note);
+        let owned = KitLib::vesper_kit_seq_new(4, BYTE_STRIDE);
+        poke_byte(peek(owned, 2), SPACE);
+        poke(result, 0, 1);
+        poke(result, 1, peek(owned, 1));
+        poke(result, 2, peek(owned, 2));
+        poke(owned, 1, 0);
+        free_seq(owned);
+        let _ = KitLib::vesper_kit_note_adopt(note, result);
+        let _ = KitLib::vesper_kit_note_append(note, bang);
+        let _ = KitLib::vesper_kit_Note_drop(note);
+    }
+    let _ = KitLib::vesper_kit_Tokens_drop(q);
+    whole
+}
+
+fn nothing_leaks() -> bool eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    let before = KitLib::vesper_kit_live_allocations();
+    let held = cycles();
+    held && KitLib::vesper_kit_live_allocations() == before
+}
+
+pub fn main() -> u64 eff [Ffi[KitLib], Ffi[AbiMemory]] {
+    if !sequence_results() {
+        1
+    } else if !inout_sequences() {
+        2
+    } else if !slice_parameters() {
+        3
+    } else if !strings() {
+        4
+    } else if !owned_handles() {
+        5
+    } else if !linear_handles() {
+        6
+    } else if !recursive_enum_handles() {
+        7
+    } else if !generic_instances() {
+        8
+    } else if !vsys_imports() {
+        9
+    } else if !token_queue() {
+        10
+    } else if !plans_and_bounds() {
+        11
+    } else if !errors_through_fail() {
+        12
+    } else if !nothing_leaks() {
+        13
+    } else {
+        0
+    }
+}

@@ -17,8 +17,11 @@
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/check-data::names::{
+    LAZY_DRIVE_PREFIX,
+    LAZY_FORCE_PREFIX,
     Names,
     OUT_STORAGE,
+    PATTERN_REST,
     PULSE_ARMS,
     PULSE_SCOPE,
     REGION_DEFAULT_CAPACITY,
@@ -93,6 +96,8 @@ use self::ast::{
     MATCH_BODY_WORD,
     MATCH_ROW_WORDS,
     MATCH_WRITABLE,
+    PATTERN_FIELD_VALUE_OFFSET,
+    PATTERN_FIELD_WORDS,
     PT_MUTABLE,
     Pm,
     Pt,
@@ -436,7 +441,18 @@ pub fn verification_region_capacity(in names: Names, symbol: u32) -> Option[u64]
     Option::Some(capacity)
 }
 
+// The function being lowered, when its self calls in tail position jump to
+// `header` in place of calling: `name` is `NONE32` otherwise.
+pub copy struct Tail {
+    name: u32,
+    header: u64,
+}
+
 pub struct L {
+    // Keep the self calls of a force function as calls, for a consumer that
+    // models recursion and not loops.
+    keep_self_calls: bool,
+    tail: Tail,
     ctx: Ctx,
     ast: Ast,
     program: Program,
@@ -566,6 +582,8 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let empty_path = program.add_path(in empty);
     L {
+        keep_self_calls: false,
+        tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
@@ -893,6 +911,61 @@ fn ctor_of(in l: L, sym: u32) -> u64 {
         return NONE64;
     }
     constructor(in l.ctx.world, qual, short)
+}
+
+// Writes out the named rest `..` of each constructor pattern as a wildcard for
+// every field the pattern does not name, so that it lowers as the pattern
+// written in full. A pattern whose constructor does not resolve keeps its rest.
+pub fn expand_pattern_rests(inout l: L) {
+    let rest = l.ctx.names.lookup(in PATTERN_REST.as_bytes());
+    if rest == NONE32 {
+        return;
+    }
+    for i in 0..l.ast.pts.len() {
+        let mut p = l.ast.pt(i);
+        if p.kind != Pat::Constructor || p.n == 0 {
+            continue;
+        }
+        let named = p.n -% 1;
+        let last = p.b +% (named *% PATTERN_FIELD_WORDS);
+        if n32(l.ast.px(last)) != rest {
+            continue;
+        }
+        let ctor = ctor_of(in l, n32(p.a));
+        if ctor == NONE64 {
+            continue;
+        }
+        let variant = l.ctx.world.variant(ctor & LOW32);
+        // The rest's own entry holds the wildcard pattern.
+        let wildcard = l.ast.px(last +% PATTERN_FIELD_VALUE_OFFSET);
+        let first = l.ast.pxs.len();
+        for at in p.b..last {
+            let word = l.ast.px(at);
+            l.ast.pxs.push(word);
+        }
+        let mut fields = named;
+        for j in 0..w(variant.fc) {
+            let name = l.ctx.world.field(w(variant.fa) +% j).name;
+            if !pattern_names_field(in l.ast, p.b, named, name) {
+                l.ast.pxs.push(w(name));
+                l.ast.pxs.push(wildcard);
+                fields = fields +% 1;
+            }
+        }
+        p.b = first;
+        p.n = fields;
+        l.ast.pts.try_set(i, p);
+    }
+}
+
+// Whether one of the `count` field entries at `first` is for `name`.
+fn pattern_names_field(in ast: Ast, first: u64, count: u64, name: u32) -> bool {
+    for i in 0..count {
+        if n32(ast.px(first +% (i *% PATTERN_FIELD_WORDS))) == name {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_fn(in l: L, sym: u32) -> bool {
@@ -3633,6 +3706,13 @@ fn lower_vector_call(inout l: L, ex: Ex, vector_res: VecRes) -> u32 {
 fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     let callee = l.ast.ex(ex.a);
     let local_alias = callee.kind == X_NAME && has_alias(in l, n32(callee.a));
+    if callee.kind == X_NAME
+        && !local_alias
+        && n32(callee.a) == l.tail.name
+        && ex.n == l.fn_param_count
+    {
+        return tail_call(inout l, ex);
+    }
     if callee.kind == X_NAME && !local_alias {
         if let Option::Some(abort) = scalar_abort_for(in l, n32(callee.a)) {
             return lower_scalar_abort(inout l, ex, abort);
@@ -8518,6 +8598,10 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         l.cap_labels.push(label);
     }
     let entry_block = new_block(inout l);
+    l.tail = Tail { name: NONE32, header: 0 };
+    if !l.keep_self_calls && loops_on_self(in l, func.name) {
+        open_tail_loop(inout l, func.name, l.ast.ex(func.body));
+    }
     let value = expr(inout l, func.body);
     let ops_start = l.operands.len();
     put(inout l, w(value), Tag::Value);
@@ -8530,11 +8614,74 @@ pub fn lower_fn(inout l: L, func_index: u64) {
     l.lowered = inc(l.lowered);
 }
 
+// The functions that force a lazy enum run in constant stack: their self
+// calls, all in tail position, become jumps.
+fn loops_on_self(in l: L, name: u32) -> bool {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name_bytes(in l, name, inout text);
+    occurs(in text.as_slice(), in LAZY_FORCE_PREFIX.as_bytes())
+        || occurs(in text.as_slice(), in LAZY_DRIVE_PREFIX.as_bytes())
+}
+
+fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for i in 0..(text.len() -% part.len() +% 1) {
+        let mut same = true;
+        for j in 0..part.len() {
+            if text.try_get(i +% j).unwrap_or(0) != part.try_get(j).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Starts the loop the self calls of `name` jump to, around its body `at`.
+fn open_tail_loop(inout l: L, name: u32, at: Ex) {
+    let header = new_block(inout l);
+    jump(inout l, l.cur_block, header, NONE32);
+    l.cur_block = header;
+    let ops_start = l.operands.len();
+    let unit_ty = l.ctx.types.unit;
+    let _loop = emit_at(inout l, Op::Loop, ops_start, at.s0, at.s1, unit_ty);
+    l.tail = Tail { name, header };
+}
+
+// A self call of a force: writes the arguments to the parameters and jumps
+// back to the start of the body.
+fn tail_call(inout l: L, ex: Ex) -> u32 {
+    let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
+    for i in 0..ex.n {
+        let arg = argument(inout l, l.ast.x(add(ex.b, inc(i *% 2))), TyPass::Sink, 0, 0);
+        values.push(arg.value);
+    }
+    let unit_ty = l.ctx.types.unit;
+    for i in 0..ex.n {
+        let param = l.ast.param(add(l.fn_param_start, i));
+        let ops_start = l.operands.len();
+        put(inout l, w(param.name), Tag::Name);
+        put(inout l, w(l.assign_sym), Tag::Name);
+        put(inout l, w(u32_at(in values, i)), Tag::Value);
+        let _written = emit_at(inout l, Op::Write, ops_start, ex.s0, ex.s1, unit_ty);
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink values);
+    jump(inout l, l.cur_block, l.tail.header, NONE32);
+    after_jump(inout l, ex)
+}
+
 fn dummy_low() -> L {
     let ctx = ctx_new();
     let ast = ast_empty();
     let program = program_new();
     L {
+        keep_self_calls: false,
+        tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
@@ -8621,6 +8768,8 @@ fn rebuild_low(
     n_effs: u64,
 ) -> (L, u64) {
     let L {
+        keep_self_calls,
+        tail: _tail,
         verification_matches,
         verification_regions,
         native_scalar_handlers,
@@ -8704,6 +8853,8 @@ fn rebuild_low(
         stage2_heap_reset(heap_mark);
     }
     let r#out = L {
+        keep_self_calls,
+        tail: Tail { name: NONE32, header: 0 },
         verification_matches,
         verification_regions,
         native_scalar_handlers,

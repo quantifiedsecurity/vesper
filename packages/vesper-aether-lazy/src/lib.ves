@@ -21,8 +21,9 @@
 //     }
 //
 // `fork_minor_server` does the same for a region registered for minor faults.
-use @vesper/aether-kvm::trace::MAP_FAILED;
+use self::sys::lazy_sys::{_exit, close, fork, load, map, munmap, store, store_bytes, waitpid};
 use @vesper/aether-kvm::{FaultSession, PAGE, UffdStats, cancel_faults, new_stop, notify_stop};
+use @vesper/aether-kvm::trace::MAP_FAILED;
 
 // The most faults one session serves.
 pub const MAX_FAULT_BUDGET: u64 = 0x40000;
@@ -32,6 +33,10 @@ const SHARED_ANONYMOUS: i32 = 0x21;
 const NO_FILE: i32 = -1;
 const EINTR: u32 = 4;
 const EINVAL: u32 = 22;
+// A `waitpid` that answered another process set no `errno`.
+const NO_ERRNO: u32 = 0;
+// The process number `fork` answers when it starts nothing.
+const FORK_FAILED: i32 = -1;
 const WORD_BYTES: u64 = 8;
 const EXIT_SERVED: i32 = 0;
 const EXIT_FAILED: i32 = 1;
@@ -93,25 +98,37 @@ pub copy enum FaultServerError {
     FaultServerWaitFailed(u32),
 }
 
-fn get(address: u64) -> u64 eff [Ffi[LazySys]] {
+fn errno_of(code: i32) -> u32 {
+    wrapping_u32(widen_i64(code))
+}
+
+fn get(address: u64) -> u64 eff [Ffi[lazy_sys]] {
     let mut value: u64 = 0;
-    let _ = LazySys::load(inout value, address, WORD_BYTES);
+    let _ = load(inout value, address, WORD_BYTES);
     value
 }
 
-fn put(address: u64, value: u64) eff [Ffi[LazySys]] {
-    let _ = LazySys::store(address, in value, WORD_BYTES);
+fn put(address: u64, value: u64) eff [Ffi[lazy_sys]] {
+    let _ = store(address, in value, WORD_BYTES);
 }
 
-fn wait_for(process: i32) -> Result[i32, u32] eff [Ffi[LazySys]] {
+fn wait_for(process: i32) -> Result[i32, u32] eff [Ffi[lazy_sys]] {
     let mut status: i32 = 0;
     loop {
-        let (waited, errno) = LazySys::waitpid(process, inout status, 0);
-        if waited == process {
-            return Result::Ok(status);
-        }
-        if waited >= 0 || errno != EINTR {
-            return Result::Err(errno);
+        let waited = waitpid(process, inout status, 0);
+        match waited {
+            Result::Ok(pid) => {
+                if pid == process {
+                    return Result::Ok(status);
+                }
+                return Result::Err(NO_ERRNO);
+            },
+            Result::Err(failure) => {
+                let errno = errno_of(failure.code);
+                if errno != EINTR {
+                    return Result::Err(errno);
+                }
+            },
         }
     }
 }
@@ -119,23 +136,23 @@ fn wait_for(process: i32) -> Result[i32, u32] eff [Ffi[LazySys]] {
 // The child between: waits for the server and cancels the region unless it
 // finished cleanly. Does not return.
 fn supervise(worker: i32, fd: i32, base: u64, capacity: u64, report: u64)
-    eff [Ffi[KvmHost], Ffi[LazySys]] {
+    eff [Ffi[KvmHost], Ffi[lazy_sys]] {
     let clean = match wait_for(worker) {
         Result::Ok(_) => get(report +% ReportWord::Served) == 1,
         Result::Err(_) => false,
     };
     if !clean {
         let _ = cancel_faults(fd, base, capacity);
-        LazySys::_exit(EXIT_FAILED);
+        _exit(EXIT_FAILED);
     }
-    LazySys::_exit(EXIT_SERVED);
+    _exit(EXIT_SERVED);
 }
 
 // Forks a server for the region `capacity` bytes at `base` registered on the
 // userfaultfd `fd`, which serves at most `budget` faults. Returns once in the
 // server and once in the caller.
 pub fn fork_fault_server(fd: i32, base: u64, capacity: u64, budget: u64) -> FaultProcess
-    eff [Ffi[KvmHost], Ffi[LazySys]] {
+    eff [Ffi[KvmHost], Ffi[lazy_sys]] {
     fork_server(fd, base, capacity, PAGE, false, budget)
 }
 
@@ -147,7 +164,7 @@ pub fn fork_minor_server(
     capacity: u64,
     granule: u64,
     budget: u64,
-) -> FaultProcess eff [Ffi[KvmHost], Ffi[LazySys]] {
+) -> FaultProcess eff [Ffi[KvmHost], Ffi[lazy_sys]] {
     fork_server(fd, base, capacity, granule, true, budget)
 }
 
@@ -158,42 +175,49 @@ fn fork_server(
     granule: u64,
     minor: bool,
     budget: u64,
-) -> FaultProcess eff [Ffi[KvmHost], Ffi[LazySys]] {
+) -> FaultProcess eff [Ffi[KvmHost], Ffi[lazy_sys]] {
     if budget == 0 || budget > MAX_FAULT_BUDGET {
         return FaultProcess::FaultForkRefused(EINVAL);
     }
     let report_bytes = ReportWord::Order +% budget *% WORD_BYTES;
-    let (report, map_errno) = LazySys::map(0, report_bytes, RW, SHARED_ANONYMOUS, NO_FILE, 0);
-    // `errno` is only meaningful when the mapping failed.
-    if report == MAP_FAILED {
-        return FaultProcess::FaultForkRefused(map_errno);
-    }
+    let report = match map(0, report_bytes, RW, SHARED_ANONYMOUS, NO_FILE, 0) {
+        Result::Ok(address) => address,
+        Result::Err(failure) => return FaultProcess::FaultForkRefused(errno_of(failure.code)),
+    };
     let stop = match new_stop() {
         Result::Ok(stop) => stop,
         Result::Err(errno) => {
-            let _ = LazySys::munmap(report, report_bytes);
+            let _ = munmap(report, report_bytes);
             return FaultProcess::FaultForkRefused(errno);
         }
     };
-    let (child, fork_errno) = LazySys::fork();
-    if child < 0 {
-        let _ = LazySys::close(stop);
-        let _ = LazySys::munmap(report, report_bytes);
-        return FaultProcess::FaultForkRefused(fork_errno);
-    }
+    let child = match fork() {
+        Result::Ok(pid) => pid,
+        Result::Err(failure) => {
+            let _ = close(stop);
+            let _ = munmap(report, report_bytes);
+            return FaultProcess::FaultForkRefused(errno_of(failure.code));
+        },
+    };
     if child != 0 {
         return FaultProcess::FaultTouching(
             FaultSupervision { process: child, stop, report, report_bytes },
         );
     }
-    let (worker, _) = LazySys::fork();
+    let worker = match fork() {
+        Result::Ok(pid) => pid,
+        Result::Err(_) => FORK_FAILED,
+    };
     if worker > 0 {
         supervise(worker, fd, base, capacity, report);
     }
-    let (staging, _) = LazySys::map(0, PAGE, RW, PRIVATE_ANONYMOUS, NO_FILE, 0);
+    let staging = match map(0, PAGE, RW, PRIVATE_ANONYMOUS, NO_FILE, 0) {
+        Result::Ok(address) => address,
+        Result::Err(_) => MAP_FAILED,
+    };
     if worker < 0 || staging == MAP_FAILED {
         let _ = cancel_faults(fd, base, capacity);
-        LazySys::_exit(EXIT_FAILED);
+        _exit(EXIT_FAILED);
     }
     let session = FaultSession { fd, stop, minor, base, capacity, granule, budget };
     FaultProcess::FaultServing(FaultServer { session, report, staging })
@@ -201,16 +225,16 @@ fn fork_server(
 
 // Copies `page`, `PAGE` bytes, to the server's staging page. False for any
 // other length.
-pub fn server_stage(in server: FaultServer, in page: Slice[u8]) -> bool eff [Ffi[LazySys]] {
+pub fn server_stage(in server: FaultServer, in page: Slice[u8]) -> bool eff [Ffi[lazy_sys]] {
     if page.len() != PAGE {
         return false;
     }
-    let _ = LazySys::store_bytes(server.staging, in page);
+    let _ = store_bytes(server.staging, in page);
     true
 }
 
 // Records page `index` as the next fault of the session.
-pub fn server_record(in server: FaultServer, index: u64) eff [Ffi[LazySys]] {
+pub fn server_record(in server: FaultServer, index: u64) eff [Ffi[lazy_sys]] {
     let at = get(server.report +% ReportWord::Recorded);
     if at < server.session.budget {
         put(server.report +% ReportWord::Order +% at *% WORD_BYTES, index);
@@ -221,7 +245,7 @@ pub fn server_record(in server: FaultServer, index: u64) eff [Ffi[LazySys]] {
 // Ends the server with its counts; `served` is false if it gave up, which
 // cancels the region. Does not return.
 pub fn finish_fault_server(sink server: FaultServer, stats: UffdStats, served: bool)
-    eff [Ffi[LazySys]] {
+    eff [Ffi[lazy_sys]] {
     let FaultServer { session: _, report, staging: _ } = server;
     put(report +% ReportWord::Faults, stats.faults);
     put(report +% ReportWord::Copied, stats.copied);
@@ -230,12 +254,12 @@ pub fn finish_fault_server(sink server: FaultServer, stats: UffdStats, served: b
     put(report +% ReportWord::Continued, stats.continued);
     if served {
         put(report +% ReportWord::Served, 1);
-        LazySys::_exit(EXIT_SERVED);
+        _exit(EXIT_SERVED);
     }
-    LazySys::_exit(EXIT_FAILED);
+    _exit(EXIT_FAILED);
 }
 
-fn read_report(report: u64) -> FaultReport eff [Ffi[LazySys]] {
+fn read_report(report: u64) -> FaultReport eff [Ffi[lazy_sys]] {
     let mut order = ChunkSeq::new[u64]();
     for at in 0..get(report +% ReportWord::Recorded) {
         order.push(get(report +% ReportWord::Order +% at *% WORD_BYTES));
@@ -256,7 +280,7 @@ fn read_report(report: u64) -> FaultReport eff [Ffi[LazySys]] {
 // what was read from it and release it.
 pub fn join_fault_server(
     sink supervision: FaultSupervision
-) -> Result[FaultReport, FaultServerError] eff [Ffi[KvmHost], Ffi[LazySys]] {
+) -> Result[FaultReport, FaultServerError] eff [Ffi[KvmHost], Ffi[lazy_sys]] {
     let FaultSupervision { process, stop, report, report_bytes } = supervision;
     let _ = notify_stop(stop);
     let outcome = match wait_for(process) {
@@ -271,7 +295,7 @@ pub fn join_fault_server(
         }
         Result::Err(errno) => Result::Err(FaultServerError::FaultServerWaitFailed(errno)),
     };
-    let _ = LazySys::close(stop);
-    let _ = LazySys::munmap(report, report_bytes);
+    let _ = close(stop);
+    let _ = munmap(report, report_bytes);
     outcome
 }

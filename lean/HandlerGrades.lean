@@ -728,3 +728,5 @@ end Vesper.HandlerGrades.General
 #print axioms Vesper.HandlerGrades.linear_handler_conserves_tokens
 #print axioms Vesper.HandlerGrades.resumed_linear_work_bound
 #print axioms Vesper.HandlerGrades.linear_handler_budget_sound
+#print axioms Vesper.HandlerGrades.General.gen_cps_preserves_state_invariant
+#print axioms Vesper.HandlerGrades.General.gen_cancel_frame_matches_cps

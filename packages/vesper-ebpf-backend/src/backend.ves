@@ -16,6 +16,14 @@
 
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    clear_slot,
+    empty_slots,
+    resize_slots,
+    set_slot,
+    slot_row,
+};
 use @vesper/check-data::types::{TyKind, TyPass, Types, default_type, display};
 use @vesper/check-data::util::{
     add,
@@ -232,8 +240,8 @@ pub struct G {
     loc_kinds: ChunkSeq[u8],
     loc_values: ChunkSeq[u64],
     reprs: ChunkSeq[u8],
-    def_block: ChunkSeq[u64],
-    use_min: ChunkSeq[u64],
+    def_block: RowSlots,
+    use_min: RowSlots,
     use_max: ChunkSeq[u64],
     is_tail: ChunkSeq[bool],
     last_use_inst: ChunkSeq[u64],
@@ -297,8 +305,8 @@ pub fn g_new() -> G {
         loc_kinds: ChunkSeq::new[u8](),
         loc_values: ChunkSeq::new[u64](),
         reprs: ChunkSeq::new[u8](),
-        def_block: ChunkSeq::new[u64](),
-        use_min: ChunkSeq::new[u64](),
+        def_block: empty_slots(0),
+        use_min: empty_slots(0),
         use_max: ChunkSeq::new[u64](),
         is_tail: ChunkSeq::new[bool](),
         last_use_inst: ChunkSeq::new[u64](),
@@ -2105,8 +2113,8 @@ fn grow_values(
     backend.loc_kinds.resize(n, L_UNDEF);
     backend.loc_values.resize(n, 0);
     backend.reprs.resize(n, REP_BAD);
-    backend.def_block.resize(n, NONE64);
-    backend.use_min.resize(n, NONE64);
+    resize_slots(inout backend.def_block, n);
+    resize_slots(inout backend.use_min, n);
     backend.use_max.resize(n, 0);
     backend.is_tail.resize(n, false);
     backend.last_use_inst.resize(n, 0);
@@ -2166,11 +2174,15 @@ fn note_use(
     block_index: u64,
 ) {
     grow_values(inout backend, v);
-    if block_index < u64_at(in backend.use_min, w(v)) {
-        set64(inout backend.use_min, w(v), block_index);
+    let earlier = match slot_row(in backend.use_min, w(v)) {
+        Option::Some(known) => block_index < known,
+        Option::None => true,
+    };
+    if earlier {
+        set_slot(inout backend.use_min, w(v), block_index);
     }
     if (block_index > u64_at(in backend.use_max, w(v))
-        || u64_at(in backend.use_min, w(v)) == block_index)
+        || slot_row(in backend.use_min, w(v)).unwrap_or(u64::MAX) == block_index)
         && block_index > u64_at(in backend.use_max, w(v))
     {
         set64(inout backend.use_max, w(v), block_index);
@@ -2206,8 +2218,8 @@ fn reset_fn(
     backend.loc_kinds.clear();
     backend.loc_values.clear();
     backend.reprs.clear();
-    backend.def_block.clear();
-    backend.use_min.clear();
+    resize_slots(inout backend.def_block, 0);
+    resize_slots(inout backend.use_min, 0);
     backend.use_max.clear();
     backend.is_tail.clear();
     backend.last_use_inst.clear();
@@ -2458,12 +2470,12 @@ fn allocate(
         for k in 0..block_nparams(in program, block) {
             let v = block_param(in program, block, k);
             grow_values(inout backend, v);
-            set64(inout backend.def_block, w(v), NONE64);
+            clear_slot(inout backend.def_block, w(v));
         }
         for k in 0..block.ic {
             let inst = block_inst(in program, block, k);
             grow_values(inout backend, inst.dest);
-            set64(inout backend.def_block, w(inst.dest), block_index);
+            set_slot(inout backend.def_block, w(inst.dest), block_index);
             op_uses(in program, inst, inout backend.uses);
             for u in 0..backend.uses.len() {
                 let value = u32_at(in backend.uses, u);
@@ -2541,16 +2553,22 @@ fn allocate(
     // dedicated slots: block parameters and values used outside their
     // defining block, in value order
     for v in 0..backend.value_count {
-        let def_at = u64_at(in backend.def_block, v);
-        let defined = def_at != NONE64 || is_param_def(in backend, in program, func, n32(v));
+        let def_at = slot_row(in backend.def_block, v);
+        let defined = def_at.is_some() || is_param_def(in backend, in program, func, n32(v));
         if !defined || u8_at(in backend.loc_kinds, v) != L_UNDEF {
             continue;
         }
         let rep = u8_at(in backend.reprs, v);
-        let min_use = u64_at(in backend.use_min, v);
+        let min_use = slot_row(in backend.use_min, v);
         let max_use = u64_at(in backend.use_max, v);
-        let used = min_use != NONE64;
-        let cross = def_at == NONE64 || (used && (min_use != def_at || max_use != def_at));
+        // A block parameter has no defining block, so it always crosses.
+        let cross = match def_at {
+            Option::Some(at) => match min_use {
+                Option::Some(first) => first != at || max_use != at,
+                Option::None => false,
+            },
+            Option::None => true,
+        };
         if rep == REP_UNIT {
             set_loc(inout backend, n32(v), L_NONE, 0);
         } else if cross {
@@ -2617,7 +2635,7 @@ fn allocate(
                 let v = u32_at(in backend.uses, u);
                 if u64_at(in backend.last_use_block, w(v)) == stamp
                     && u64_at(in backend.last_use_inst, w(v)) == k
-                    && u64_at(in backend.def_block, w(v)) == block_index
+                    && slot_row(in backend.def_block, w(v)).unwrap_or(u64::MAX) == block_index
                     && loc_kind(in backend, v) == L_SLOT
                     && loc_val(in backend, v) >= w(base)
                 {
@@ -2631,8 +2649,8 @@ fn allocate(
     true
 }
 
-// Whether `v` is a block parameter of `func` (its `def_block` is
-// `usize::MAX`, which NONE64 also means for "not defined").
+// Whether `v` is a block parameter of `func`. Its `def_block` is empty, as
+// for a value that is not defined.
 fn is_param_def(in backend: G, in program: Program, func: FnRow, v: u32) -> bool {
     for block_index in 0..func.bc {
         let block = fn_block(in program, func, block_index);

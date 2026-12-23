@@ -147,7 +147,7 @@ def read (blocks : List (List String)) : Option Program := do
     "if" :: "fixed_base" :: "&" :: "(page" :: "-%" :: "1)" :: "!=" :: "0" :: "{" ::
     "fibers.error" :: "=" :: "ERROR_UNALIGNED_BASE;" :: "return" :: "0;" :: "}" :: "let" ::
     "reserved" :: "=" :: "match" :: "stack_plan(stack_bytes," :: "page)" :: "{" ::
-    "Result::Ok(plan)" :: "=>" :: "reserve_stack(plan," :: "fixed_base," :: "page)," ::
+    "Result::Ok(plan)" :: "=>" :: "place_stack(inout" :: "fibers," :: "plan," :: "fixed_base," :: "page)," ::
     "Result::Err(error)" :: "=>" :: "Result::Err(error)," :: "};" :: "let" :: "stack" :: "=" ::
     "match" :: "reserved" :: "{" :: "Result::Ok(stack)" :: "=>" :: "stack," ::
     "Result::Err(error)" :: "=>" :: "{" :: "fibers.error" :: "=" :: "error;" :: "return" ::
@@ -200,7 +200,7 @@ def read (blocks : List (List String)) : Option Program := do
     "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::
     "KIND_PARKED;" :: "}" :: "after.phase" :: "=" :: "PHASE_EXITED;" :: "after.status" :: "=" ::
     "read_word(ctx" :: "+%" :: "AT_EXIT_STATUS);" :: "after.result" :: "=" :: "read_word(ctx" ::
-    "+%" :: "AT_RESULT);" :: "release_stack(record);" :: "let" :: "_" :: "=" ::
+    "+%" :: "AT_RESULT);" :: "release_stack(inout" :: "fibers," :: "record);" :: "let" :: "_" :: "=" ::
     "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "KIND_EXITED" :: [] := launch | none
   return ⟨← field init, ← field dst, ← field src, ← mainBack⟩
 

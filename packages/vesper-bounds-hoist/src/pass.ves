@@ -544,21 +544,24 @@ pub fn hoist_function(
     inout cx: Ctx2,
     fi: u64,
 ) -> u64 {
-    let (count, _) = hoist_one(inout p, inout t, inout names, inout cx, fi);
-    count
+    let mut edited: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    hoist_one(inout p, inout t, inout names, inout cx, fi, inout edited)
 }
 
-// A reused pool entry can leave all table lengths unchanged even when
-// make_unchecked has written an instruction allocated after the mark.
+// How many loops graph `fi` had versioned. A reused pool entry can leave all
+// table lengths unchanged even when make_unchecked has written an
+// instruction allocated after the mark, so `edited` lists the instructions it
+// set in place.
 fn hoist_one(
     inout p: Program,
     inout t: Types,
     inout names: Names,
     inout cx: Ctx2,
     fi: u64,
-) -> (u64, bool) {
+    inout edited: ChunkSeq[u64],
+) -> u64 {
     if !has_access(in p, in names, fi) {
-        return (0, false);
+        return 0;
     }
     // The function is encoded afresh only after a rewrite changed it.
     let symbols = cx.tc.symbols;
@@ -574,7 +577,7 @@ fn hoist_one(
                     | ((x >> ACCESS_BITS) & ACCESS_INST_MASK),
             );
         }
-        make_unchecked(inout p, in names, fi, in at);
+        make_unchecked(inout p, in names, fi, in at, inout edited);
         f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
         return_vector[u64](inout work.words, sink at);
     }
@@ -615,16 +618,77 @@ fn hoist_one(
     }
     let dominated = dominated_list(inout work, in f);
     if dominated.len() > 0 {
-        make_unchecked(inout p, in names, fi, in dominated);
+        make_unchecked(inout p, in names, fi, in dominated, inout edited);
     }
-    let answer = (versioned, versioned != 0 || !compared.is_empty() || !dominated.is_empty());
     return_vector[u32](inout work.ids, sink tried);
-    answer
+    versioned
 }
 
+// The lengths the program's tables can reach in their reserved room. `words`
+// is for the operand words and their tags, `others` for the paths, their
+// symbols and the pool.
+copy struct TableEnds {
+    fns: u64,
+    blocks: u64,
+    insts: u64,
+    words: u64,
+    others: u64,
+}
+
+// The rows reserved ahead in each table: enough for the rows of a few visits.
+// A compiler-sized program's read already leaves more spare than this
+// (`read_program_sized`), so reserving it copies no table there.
+const ROWS_ROOM: u64 = 65536;
+const WORDS_ROOM: u64 = 524288;
+
+fn others_len(in p: Program) -> u64 {
+    add(add(p.paths.len(), p.path_syms.len()), p.pool.len())
+}
+
+// Reserves each table's room.
+fn reserve_tables(inout p: Program) -> TableEnds {
+    p.reserve_lower(
+        ROWS_ROOM,
+        ROWS_ROOM,
+        ROWS_ROOM,
+        WORDS_ROOM,
+        WORDS_ROOM,
+        ROWS_ROOM,
+        ROWS_ROOM,
+        ROWS_ROOM,
+    );
+    TableEnds {
+        fns: add(p.fns.len(), ROWS_ROOM),
+        blocks: add(p.blocks.len(), ROWS_ROOM),
+        insts: add(p.insts.len(), ROWS_ROOM),
+        words: add(p.ops.len(), WORDS_ROOM),
+        others: add(others_len(in p), ROWS_ROOM),
+    }
+}
+
+// Whether every table is still within its room.
+fn room_holds(in p: Program, ends: TableEnds) -> bool {
+    p.fns.len() <= ends.fns
+        && p.blocks.len() <= ends.blocks
+        && p.insts.len() <= ends.insts
+        && p.ops.len() <= ends.words
+        && others_len(in p) <= ends.others
+}
+
+// Whether a table has used half its room.
+fn room_low(in p: Program, ends: TableEnds) -> bool {
+    !room_holds(in p, ends)
+        || (ends.blocks -% p.blocks.len()) < (ROWS_ROOM / 2)
+        || (ends.insts -% p.insts.len()) < (ROWS_ROOM / 2)
+        || (ends.words -% p.ops.len()) < (WORDS_ROOM / 2)
+}
+
+// Room for the instructions one visit sets in place; a visit that sets more
+// keeps its heap.
+const EDITED_ROOM: u64 = 65536;
+
 // Stage 2 copies records on an inout field write. Move the live records
-// together before discarding a visit's temporary graph. Any rewrite,
-// including an update to an instruction in place, keeps its allocations.
+// together before discarding a visit's temporary graph.
 fn retain_visit(
     inout p.{path_syms}: Program,
     inout c.{names.mask, types.work}: Ctx,
@@ -688,15 +752,29 @@ pub fn hoist_until(
     if stage2_heap_mark() != 0 {
         cx.tc.prepare(c.types.size());
     }
+    // Below every mark, so that a visit's list and rows outlive the reset.
+    let mut room = TableEnds { fns: 0, blocks: 0, insts: 0, words: 0, others: 0 };
+    let mut edited: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](EDITED_ROOM);
     for fi in from..n {
+        if stage2_heap_mark() != 0 && room_low(in p, room) {
+            room = reserve_tables(inout p);
+        }
+        // A record, so it is taken below the mark: it is read after the reset.
+        let since = p.record_rows();
         let mark = stage2_heap_mark();
         let types = c.types.growth_mark();
         let names = c.names.len();
         let cached = cx.tc.entries();
-        let (count, changed) = hoist_one(inout p, inout c.types, inout c.names, inout cx, fi);
+        edited.clear();
+        let count = hoist_one(inout p, inout c.types, inout c.names, inout cx, fi, inout edited);
         versioned = add(versioned, count);
+        // What a visit writes to the program are new rows, its function's
+        // row and the instructions in `edited`. While the tables hold the
+        // new rows in the room below the mark, those records move with the
+        // records of the state, and the rest of the visit is scratch.
         if mark != 0
-            && !changed
+            && edited.len() <= EDITED_ROOM
+            && room_holds(in p, room)
             && c.types.growth_mark() == types
             && c.names.len() == names
             && cx.tc.entries() == cached
@@ -706,10 +784,14 @@ pub fn hoist_until(
             // Reset here, outside retain_visit, so no inout cell is freed.
             let top = stage2_heap_mark();
             retain_visit(inout p, inout c, inout cx);
+            p.rehome(since, fi);
+            p.rehome_insts(in edited);
             let used = stage2_heap_mark() -% top;
             if used < (top -% mark) {
                 stage2_heap_reset(mark);
                 retain_visit(inout p, inout c, inout cx);
+                p.rehome(since, fi);
+                p.rehome_insts(in edited);
             }
         }
         if limit != 0 && stage2_heap_mark() > limit {

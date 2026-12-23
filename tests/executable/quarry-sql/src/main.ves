@@ -1,0 +1,614 @@
+// Replays data/*.calls on `@vesper/quarry`: the SQL front end, optimizer, row and
+// vectorized executors, access planner and slotted pages. $VESPER_REPO names the
+// repository.
+//
+// Each line of a data file names an entry point, gives its inputs, then ` =` and
+// the outputs the call must return. A value is `w` followed by comma-separated
+// decimal words, or `b` followed by bytes in hex, where `xx*N.` stands for N
+// copies of the byte xx. A line that returns something else is printed with what
+// the call returned.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read};
+use @vesper/quarry::{
+    CCol,
+    CTab,
+    Q,
+    access_paths,
+    ccol,
+    ctab,
+    ddl_apply,
+    execute,
+    optimize,
+    page_decode_header,
+    page_decode_slotted,
+    page_insert,
+    page_new_slotted,
+    page_read_range,
+    page_update,
+    prepare,
+    set_rows,
+    vaggregate_rows,
+    vexecute,
+};
+use @vesper/tool-kit::print;
+
+const REPO_VARIABLE: Str = "VESPER_REPO";
+// The data files, under the repository.
+const PAGES_PATH: Str = "/tests/executable/quarry-sql/data/pages.calls";
+const PLANNER_PATH: Str = "/tests/executable/quarry-sql/data/planner.calls";
+const SQL_PATH: Str = "/tests/executable/quarry-sql/data/sql.calls";
+const VECTOR_PATH: Str = "/tests/executable/quarry-sql/data/vector.calls";
+const VECTOR_JOIN_PATH: Str = "/tests/executable/quarry-sql/data/vector_join.calls";
+// The fewest calls the data files must hold together.
+const LEAST_CALLS: u64 = 1369;
+// The characters of a differing line that are printed.
+const SHOWN_BYTES: u64 = 400;
+const EQUALS: u8 = 61;
+
+const EXIT_MATCHED: u64 = 0;
+const EXIT_DIFFERED: u64 = 1;
+
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const STAR: u8 = 42;
+const COMMA: u8 = 44;
+const DOT: u8 = 46;
+const DIGIT_ZERO: u8 = 48;
+const LOWER_A: u8 = 97;
+const WORDS_MARK: u8 = 119;
+const BYTES_MARK: u8 = 98;
+const UNKNOWN_MARK: u8 = 63;
+const DECIMAL_BASE: u64 = 10;
+const HEX_LETTER_BASE: u64 = 10;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u64 = 15;
+// A run of this many equal bytes or more is written `xx*N.`.
+const RUN_LIMIT: u64 = 8;
+
+// The sizes of the buffers the page entry points write.
+const PAGE_BYTES: u64 = 16384;
+const SEEN_WORDS: u64 = 256;
+const HEADER_WORDS: u64 = 9;
+const RANGE_WORDS: u64 = 2;
+
+// The words one table and one column of a catalog take.
+const TABLE_STRIDE: u64 = 4;
+const COLUMN_STRIDE: u64 = 5;
+const NAME_OFFSET_AT: u64 = 0;
+const NAME_LENGTH_AT: u64 = 1;
+const TABLE_START_AT: u64 = 2;
+const TABLE_COUNT_AT: u64 = 3;
+const COLUMN_TYPE_AT: u64 = 2;
+const COLUMN_NULLABLE_AT: u64 = 3;
+const COLUMN_USED_AT: u64 = 4;
+
+const CALL_DDL_APPLY: Str = "ddl_apply";
+const CALL_PREPARE: Str = "prepare";
+const CALL_OPTIMIZE: Str = "optimize";
+const CALL_SET_ROWS: Str = "set_rows";
+const CALL_EXECUTE: Str = "execute";
+const CALL_VEXECUTE: Str = "vexecute";
+const CALL_VAGGREGATE_ROWS: Str = "vaggregate_rows";
+const CALL_ACCESS_PATHS: Str = "access_paths";
+const CALL_PAGE_NEW: Str = "page_new_slotted";
+const CALL_PAGE_HEADER: Str = "page_decode_header";
+const CALL_PAGE_DECODE: Str = "page_decode_slotted";
+const CALL_PAGE_READ: Str = "page_read_range";
+const CALL_PAGE_INSERT: Str = "page_insert";
+const CALL_PAGE_UPDATE: Str = "page_update";
+
+// One argument of a call: its words or its bytes, whichever its mark names.
+affine struct Arg {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn number_of(in text: Slice[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for b in text {
+        value = value *% DECIMAL_BASE +% widen_u64(b -% DIGIT_ZERO);
+    }
+    value
+}
+
+fn hex_value(b: u8) -> u64 {
+    if b >= LOWER_A {
+        widen_u64(b -% LOWER_A) +% HEX_LETTER_BASE
+    } else {
+        widen_u64(b -% DIGIT_ZERO)
+    }
+}
+
+fn parse_words(in text: Slice[u8], inout r#out: ChunkSeq[u64]) {
+    let mut value: u64 = 0;
+    let mut any = false;
+    for i in 1..text.len() {
+        let b = text.try_get(i).unwrap_or(0);
+        if b == COMMA {
+            r#out.push(value);
+            value = 0;
+        } else {
+            value = value *% DECIMAL_BASE +% widen_u64(b -% DIGIT_ZERO);
+            any = true;
+        }
+    }
+    if any {
+        r#out.push(value);
+    }
+}
+
+fn parse_bytes(in text: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut at: u64 = 1;
+    while at +% 1 < text.len() {
+        let high = hex_value(text.try_get(at).unwrap_or(0));
+        let low = hex_value(text.try_get(at +% 1).unwrap_or(0));
+        let byte = wrapping_u8(wrapping_shl_u64(high, NIBBLE_BITS) | low);
+        at = at +% 2;
+        if text.try_get(at).unwrap_or(0) == STAR {
+            let mut count: u64 = 0;
+            at = at +% 1;
+            while at < text.len() && text.try_get(at).unwrap_or(DOT) != DOT {
+                count = count *% DECIMAL_BASE
+                    +% widen_u64(text.try_get(at).unwrap_or(0) -% DIGIT_ZERO);
+                at = at +% 1;
+            }
+            at = at +% 1;
+            for _ in 0..count {
+                r#out.push(byte);
+            }
+        } else {
+            r#out.push(byte);
+        }
+    }
+}
+
+fn parse_argument(in text: Slice[u8]) -> Arg {
+    let mut words = ChunkSeq::new[u64]();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mark = text.try_get(0).unwrap_or(0);
+    if mark == WORDS_MARK {
+        parse_words(in text, inout words);
+    } else if mark == BYTES_MARK {
+        parse_bytes(in text, inout bytes);
+    }
+    Arg { words, bytes }
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn push_hex(inout text: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let wide = widen_u64(byte);
+    text.push(digits.try_get(wrapping_shr_u64(wide, NIBBLE_BITS) & NIBBLE_MASK).unwrap_or(0));
+    text.push(digits.try_get(wide & NIBBLE_MASK).unwrap_or(0));
+}
+
+// ` w1,2,3`
+fn push_words(inout text: ChunkSeq[u8], in words: Slice[u64]) {
+    text.push(SPACE);
+    text.push(WORDS_MARK);
+    for i in 0..words.len() {
+        if i > 0 {
+            text.push(COMMA);
+        }
+        push_number(inout text, words.try_get(i).unwrap_or(0));
+    }
+}
+
+fn push_word(inout text: ChunkSeq[u8], value: u64) {
+    text.push(SPACE);
+    text.push(WORDS_MARK);
+    push_number(inout text, value);
+}
+
+// ` b0a0b00*32.`
+fn push_bytes(inout text: ChunkSeq[u8], in bytes: Slice[u8]) {
+    text.push(SPACE);
+    text.push(BYTES_MARK);
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let byte = bytes.try_get(at).unwrap_or(0);
+        let mut end = at +% 1;
+        while end < bytes.len() && bytes.try_get(end).unwrap_or(0) == byte {
+            end = end +% 1;
+        }
+        let run = end -% at;
+        if run >= RUN_LIMIT {
+            push_hex(inout text, byte);
+            text.push(STAR);
+            push_number(inout text, run);
+            text.push(DOT);
+            at = end;
+        } else {
+            push_hex(inout text, byte);
+            at = at +% 1;
+        }
+    }
+}
+
+// The error, message, words and pool of a front-end or executor result.
+fn push_result(inout text: ChunkSeq[u8], in q: Q) {
+    push_word(inout text, q.err);
+    push_bytes(inout text, in q.msg.as_slice());
+    push_words(inout text, in q.words.as_slice());
+    push_bytes(inout text, in q.pool.as_slice());
+}
+
+fn zero_words(count: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        r#out.push(0);
+    }
+    r#out
+}
+
+fn zero_page() -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for _ in 0..PAGE_BYTES {
+        r#out.push(0);
+    }
+    r#out
+}
+
+fn word_at(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn tables_of(in words: Slice[u64]) -> ChunkSeq[CTab] {
+    let mut r#out = ChunkSeq::new[CTab]();
+    for k in 0..words.len() / TABLE_STRIDE {
+        let at = k *% TABLE_STRIDE;
+        r#out.push(ctab(
+            word_at(in words, at +% NAME_OFFSET_AT),
+            word_at(in words, at +% NAME_LENGTH_AT),
+            word_at(in words, at +% TABLE_START_AT),
+            word_at(in words, at +% TABLE_COUNT_AT),
+        ));
+    }
+    r#out
+}
+
+fn columns_of(in words: Slice[u64]) -> ChunkSeq[CCol] {
+    let mut r#out = ChunkSeq::new[CCol]();
+    for k in 0..words.len() / COLUMN_STRIDE {
+        let at = k *% COLUMN_STRIDE;
+        r#out.push(ccol(
+            word_at(in words, at +% NAME_OFFSET_AT),
+            word_at(in words, at +% NAME_LENGTH_AT),
+            word_at(in words, at +% COLUMN_TYPE_AT),
+            word_at(in words, at +% COLUMN_NULLABLE_AT) != 0,
+            word_at(in words, at +% COLUMN_USED_AT) != 0,
+        ));
+    }
+    r#out
+}
+
+fn name_is(in name: Slice[u8], in text: Str) -> bool {
+    if name.len() != text.len() {
+        return false;
+    }
+    let want = text.as_bytes();
+    for k in 0..name.len() {
+        if name.try_get(k).unwrap_or(0) != want.try_get(k).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn argument_words(in args: Slice[Arg], i: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    match args.try_get(i) {
+        Option::Some(a) => r#out.extend(in a.words.as_slice()),
+        Option::None => {},
+    }
+    r#out
+}
+
+fn argument_bytes(in args: Slice[Arg], i: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    match args.try_get(i) {
+        Option::Some(a) => r#out.extend(in a.bytes.as_slice()),
+        Option::None => {},
+    }
+    r#out
+}
+
+fn front_end_call(inout text: ChunkSeq[u8], in name: Slice[u8], in args: Slice[Arg]) -> bool {
+    if name_is(in name, in CALL_DDL_APPLY) {
+        let meta = argument_words(in args, 0);
+        let names = argument_bytes(in args, 1);
+        let revision = argument_words(in args, 2);
+        let sql = argument_bytes(in args, 3);
+        let limits = argument_words(in args, 4);
+        let q = ddl_apply(
+            in meta.as_slice(),
+            in names.as_slice(),
+            word_at(in revision.as_slice(), 0),
+            in sql.as_slice(),
+            in limits.as_slice(),
+        );
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_PREPARE) {
+        let table_words = argument_words(in args, 0);
+        let column_words = argument_words(in args, 1);
+        let meta = argument_words(in args, 2);
+        let names = argument_bytes(in args, 3);
+        let sql = argument_bytes(in args, 4);
+        let limits = argument_words(in args, 5);
+        let tabs = tables_of(in table_words.as_slice());
+        let cols = columns_of(in column_words.as_slice());
+        let q = prepare(
+            in tabs.as_slice(),
+            in cols.as_slice(),
+            in meta.as_slice(),
+            in names.as_slice(),
+            in sql.as_slice(),
+            in limits.as_slice(),
+        );
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_OPTIMIZE) {
+        let plan = argument_words(in args, 0);
+        let q = optimize(in plan.as_slice());
+        push_result(inout text, in q);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn executor_call(inout text: ChunkSeq[u8], in name: Slice[u8], in args: Slice[Arg]) -> bool {
+    let program = argument_words(in args, 0);
+    let values = argument_bytes(in args, 1);
+    if name_is(in name, in CALL_SET_ROWS) {
+        let q = set_rows(in program.as_slice(), in values.as_slice());
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_EXECUTE) {
+        let q = execute(in program.as_slice(), in values.as_slice());
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_VEXECUTE) {
+        let extra = argument_words(in args, 2);
+        let q = vexecute(in program.as_slice(), in values.as_slice(), in extra.as_slice());
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_VAGGREGATE_ROWS) {
+        let q = vaggregate_rows(in program.as_slice(), in values.as_slice());
+        push_result(inout text, in q);
+    } else if name_is(in name, in CALL_ACCESS_PATHS) {
+        let q = access_paths(in program.as_slice(), in values.as_slice());
+        push_result(inout text, in q);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn page_new_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let ids = argument_words(in args, 0);
+    let page_id = word_at(in ids.as_slice(), 0);
+    let sibling = word_at(in ids.as_slice(), 1);
+    let mut page = zero_page();
+    page_new_slotted(inout page.as_slice_mut(), page_id, sibling);
+    push_bytes(inout text, in page.as_slice());
+}
+
+fn page_header_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let page = argument_bytes(in args, 0);
+    let mut header = zero_words(HEADER_WORDS);
+    page_decode_header(in page.as_slice(), inout header.as_slice_mut());
+    push_words(inout text, in header.as_slice());
+}
+
+fn page_decode_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let page = argument_bytes(in args, 0);
+    let mut seen = zero_words(SEEN_WORDS);
+    let err = page_decode_slotted(in page.as_slice(), inout seen.as_slice_mut());
+    push_word(inout text, err);
+}
+
+fn page_read_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let page = argument_bytes(in args, 0);
+    let slot = argument_words(in args, 1);
+    let at = word_at(in slot.as_slice(), 0);
+    let mut range = zero_words(RANGE_WORDS);
+    let err = page_read_range(in page.as_slice(), at, inout range.as_slice_mut());
+    push_word(inout text, err);
+    push_words(inout text, in range.as_slice());
+}
+
+fn page_insert_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let mut page = argument_bytes(in args, 0);
+    let record = argument_bytes(in args, 1);
+    let at = page_insert(inout page.as_slice_mut(), in record.as_slice());
+    push_word(inout text, at);
+    push_bytes(inout text, in page.as_slice());
+}
+
+fn page_update_call(inout text: ChunkSeq[u8], in args: Slice[Arg]) {
+    let mut page = argument_bytes(in args, 0);
+    let slot = argument_words(in args, 1);
+    let at = word_at(in slot.as_slice(), 0);
+    let record = argument_bytes(in args, 2);
+    let mut scratch = zero_page();
+    let err = page_update(
+        inout page.as_slice_mut(),
+        at,
+        in record.as_slice(),
+        inout scratch.as_slice_mut(),
+    );
+    push_word(inout text, err);
+    push_bytes(inout text, in page.as_slice());
+}
+
+fn page_call(inout text: ChunkSeq[u8], in name: Slice[u8], in args: Slice[Arg]) -> bool {
+    if name_is(in name, in CALL_PAGE_NEW) {
+        page_new_call(inout text, in args);
+    } else if name_is(in name, in CALL_PAGE_HEADER) {
+        page_header_call(inout text, in args);
+    } else if name_is(in name, in CALL_PAGE_DECODE) {
+        page_decode_call(inout text, in args);
+    } else if name_is(in name, in CALL_PAGE_READ) {
+        page_read_call(inout text, in args);
+    } else if name_is(in name, in CALL_PAGE_INSERT) {
+        page_insert_call(inout text, in args);
+    } else if name_is(in name, in CALL_PAGE_UPDATE) {
+        page_update_call(inout text, in args);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn split_words(in line: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut word = ChunkSeq::new[u8]();
+    for b in line {
+        if b == SPACE {
+            words.push(sink word);
+            word = ChunkSeq::new[u8]();
+        } else {
+            word.push(b);
+        }
+    }
+    words.push(sink word);
+    words
+}
+
+fn dispatch(inout text: ChunkSeq[u8], in name: Slice[u8], in args: Slice[Arg]) {
+    if !front_end_call(inout text, in name, in args)
+        && !executor_call(inout text, in name, in args)
+        && !page_call(inout text, in name, in args)
+    {
+        text.push(UNKNOWN_MARK);
+    }
+}
+
+// Make the call a line gives: the entry point's name and its arguments.
+fn run_call(inout text: ChunkSeq[u8], in line: Slice[u8]) {
+    let words = split_words(in line);
+    let mut args = ChunkSeq::new[Arg]();
+    for i in 1..words.len() {
+        match words.try_get(i) {
+            Option::Some(w) => args.push(parse_argument(in w.as_slice())),
+            Option::None => {},
+        }
+    }
+    match words.try_get(0) {
+        Option::Some(name) => dispatch(inout text, in name.as_slice(), in args.as_slice()),
+        Option::None => {},
+    }
+}
+
+struct Tally {
+    calls: u64,
+    differed: u64,
+}
+
+fn show(in label: Str, in text: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in label.as_bytes());
+    for i in 0..text.len() {
+        if i < SHOWN_BYTES {
+            line.push(text.try_get(i).unwrap_or(0));
+        }
+    }
+    line.push(LINE_FEED);
+    let _ = print(in line.as_slice());
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Make the call of one data line and compare what it returned.
+fn replay_line(in line: Slice[u8], inout tally: Tally) eff [Ffi[StdFs]] {
+    let mut call = ChunkSeq::new[u8]();
+    let mut expected = ChunkSeq::new[u8]();
+    let mut at_call = true;
+    let mut i: u64 = 0;
+    while i < line.len() {
+        let b = line.try_get(i).unwrap_or(0);
+        if at_call && b == SPACE && line.try_get(i +% 1).unwrap_or(0) == EQUALS {
+            at_call = false;
+            i = i +% 2;
+            continue;
+        }
+        if at_call {
+            call.push(b);
+        } else {
+            expected.push(b);
+        }
+        i = i +% 1;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    run_call(inout got, in call.as_slice());
+    tally.calls = tally.calls +% 1;
+    if !same_bytes(in got.as_slice(), in expected.as_slice()) {
+        tally.differed = tally.differed +% 1;
+        show(in "call: ", in call.as_slice());
+        show(in "  expected: ", in expected.as_slice());
+        show(in "  returned: ", in got.as_slice());
+    }
+}
+
+fn read_data(in repo: Str, in name: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut path = String::new();
+    path.push_str(in repo);
+    path.push_str(in name);
+    handle Fail[IoError] in {
+        Option::Some(read(in path.as_str()))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Replay every line of one data file; false when the file cannot be read.
+fn replay_file(in repo: Str, in name: Str, inout tally: Tally) -> bool eff [Ffi[StdFs]] {
+    match read_data(in repo, in name) {
+        Option::Some(data) => {
+            let mut line = ChunkSeq::new[u8]();
+            for b in data.as_slice() {
+                if b == LINE_FEED {
+                    replay_line(in line.as_slice(), inout tally);
+                    line = ChunkSeq::new[u8]();
+                } else {
+                    line.push(b);
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_DIFFERED,
+    };
+    let mut tally = Tally { calls: 0, differed: 0 };
+    let read_all = replay_file(in repo.as_str(), in PAGES_PATH, inout tally)
+        && replay_file(in repo.as_str(), in PLANNER_PATH, inout tally)
+        && replay_file(in repo.as_str(), in SQL_PATH, inout tally)
+        && replay_file(in repo.as_str(), in VECTOR_PATH, inout tally)
+        && replay_file(in repo.as_str(), in VECTOR_JOIN_PATH, inout tally);
+    if read_all && tally.differed == 0 && tally.calls >= LEAST_CALLS {
+        EXIT_MATCHED
+    } else {
+        EXIT_DIFFERED
+    }
+}

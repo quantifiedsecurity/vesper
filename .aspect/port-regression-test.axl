@@ -1,56 +1,11 @@
-"""Verify port checks, expected divergences, artifact discovery and shard routing."""
+"""Verify how the realtime verifier task reads the compiler's findings."""
 
-load("./lib/process.axl", "check")
-load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
+load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture")
 
-_SUITE_STUB = """
-def fixture(crate, kind):
-    def run(ctx):
-        env = ctx.std.env
-        ctx.std.io.stdout.write(crate + " " + kind + "|" + env.var("VESPER_PORT_COMPILER") + "\\n")
-        return 27 if env.var("VESPER_TEST_FAIL_PORT") == crate else 0
-    return task(kind = kind, group = ["crate", crate], implementation = run)
-"""
+_PREFIX = "port-regression-"
 
 def _append(ctx, cwd, file, data):
     equal(ctx.std.fs.try_append(cwd + "/" + file, data + "\n"), True)
-
-def _tests(ctx, failed, passed):
-    for name in failed:
-        ctx.std.io.stdout.write("test " + name + " ... FAILED\n")
-    for name in passed:
-        ctx.std.io.stdout.write("test " + name + " ... ok\n")
-
-_QUARRY_SQL_CASES = [
-    "outer_join_null_extension_and_filter_placement",
-    "outer_join_pushdown_differential_for_many_predicates_and_null_inputs",
-    "sql_null_three_valued_logic_exhaustive",
-    "ddl_atomic_deterministic_and_stale_revision_or_content_rejected",
-]
-
-def _mock_quarry(ctx, cwd, argv):
-    mode = ctx.std.env.var("VESPER_TEST_PORT_MODE")
-    equal(argv[:4], ["test", "--locked", "-p", "vesper-quarry"])
-    _append(ctx, cwd, "port.log", "|".join(argv))
-    if "vesper-port-divergent" not in argv:
-        return 37 if mode == "stable-failed" else 0
-    # The first divergences share the sql suite; one output names them all.
-    equal(argv[4:], ["--features", "vesper-port-divergent", "--test", argv[7], "--", "--test-threads=1"])
-    if mode != "missing-failure":
-        _tests(ctx, _QUARRY_SQL_CASES + [
-            "front_end_transcript_matches_golden",
-            "planner_chooses_the_golden_access_paths",
-            "vectorized_equals_row_executor_for_every_predicate_projection_and_batch",
-        ], [])
-    if mode != "missing-control":
-        for name in [
-            "real_where_aliases_literals_and_typed_bindings",
-            "access_plan_rejects_a_stale_data_snapshot",
-            "joins_stale_inputs_and_limits_are_typed_errors",
-        ]:
-            ctx.std.io.stderr.write("test " + name + " ... ok\n")
-    return 0 if mode == "divergent-passed" else 101
-
 
 def _mock_resonance(ctx, cwd, tool, argv):
     equal(tool, "vesper")
@@ -78,68 +33,18 @@ def _mock_resonance(ctx, cwd, tool, argv):
     ctx.std.io.stderr.write("error[realtime/rt-unbounded-loop]\n1 native verifier finding(s)\n")
     return 1
 
-def _mock_harness(ctx, cwd, argv):
-    plan = json.decode(ctx.std.fs.read_to_string(cwd + "/scripts/port-abi-plan.json"))
-    for group in plan:
-        for case in group["checks"]:
-            if argv != ["test", "--locked"] + case["args"]:
-                continue
-            ctx.std.io.stdout.write("abi|" + " ".join(argv) + "\n")
-            if "description" not in case:
-                return 0
-            _tests(ctx, case.get("failed", []), case.get("passed", []))
-            if "diagnostic" in case:
-                ctx.std.io.stdout.write(case["diagnostic"] + "\n")
-            return 101
-    fail("Unexpected ABI invocation: %r" % argv)
-
 def mock_port_regression(ctx, cwd, variant, tool, argv):
-    if variant == "resonance":
-        return _mock_resonance(ctx, cwd, tool, argv)
-    equal(tool, "cargo")
-    return {
-        "quarry": _mock_quarry, "harness": _mock_harness,
-    }[variant](ctx, cwd, argv)
+    equal(variant, "resonance")
+    return _mock_resonance(ctx, cwd, tool, argv)
 
-def _ports(ctx, workspace, launcher):
+def _test(ctx):
+    workspace = fixture_workspace(ctx, "vesper-port-regression-test-")
     root, cwd = workspace.root, workspace.cwd
+    launcher = fixture_launcher(ctx, workspace, "", ["vesper"])
 
     def run(variant, argv, status = 0, env = {}):
-        variables = dict(launcher, VESPER_FIXTURE_CASE = "port-regression-" + variant, **env)
+        variables = dict(launcher, VESPER_FIXTURE_CASE = _PREFIX + variant, **env)
         return invoke_fixture(ctx, argv, cwd, status, variables)
-
-    for file in ["port.log", "audio.log"]:
-        ctx.std.fs.write(root + "/" + file, "")
-    log = root + "/port.log"
-    quarry = ["crate", "quarry", "check"]
-    for mode, code, calls in [("normal", 0, 8), ("stable-failed", 37, 1), ("missing-failure", 1, 2),
-                              ("missing-control", 1, 2), ("divergent-passed", 1, 2)]:
-        ctx.std.fs.write(log, "")
-        result = run("quarry", quarry, code, {"VESPER_TEST_PORT_MODE": mode})
-        equal(len(ctx.std.fs.read_to_string(log).splitlines()), calls)
-        if code == 0:
-            contains("Detected divergent quarry port (outer_join_null_extension_and_filter_placement)", result.stdout)
-        elif code == 1:
-            contains("Divergence check did not fail as expected: quarry port (outer_join_null_extension_and_filter_placement)", result.stderr)
-
-    plan_path = "/scripts/port-harness-plan.json"
-    # The shard that holds Quarry also runs the ABI tier when it is the first.
-    for path in [plan_path, "/scripts/port-abi-plan.json"]:
-        write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
-    plan = json.decode(ctx.std.fs.read_to_string(root + plan_path))
-    shard = [
-        number
-        for number, suites in enumerate(plan, 1)
-        if any(["vesper-quarry" in suite["crates"] for suite in suites])
-    ][0]
-    ctx.std.fs.write(log, "")
-    result = run("quarry", ["acceptance", "test-port-harness"], env = {
-        "VESPER_TEST_PORT_MODE": "normal", "VESPER_PORT_COMPILER": "fixture-compiler",
-        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-quarry",
-    })
-    equal(len(ctx.std.fs.read_to_string(log).splitlines()), 8)
-    contains("Detected divergent quarry port (outer_join_null_extension_and_filter_placement)", result.stdout)
-
 
     audio = root + "/audio.log"
     for mode, status, calls in [("normal", 0, 3), ("no-findings", 0, 3), ("unexpected", 1, 1),
@@ -154,93 +59,10 @@ def _ports(ctx, workspace, launcher):
             contains("accepted both audio targets", result.stdout)
         else:
             contains("verifier", result.stderr)
-
-def _harness(ctx, workspace, launcher):
-    root, cwd = workspace.root, workspace.cwd
-    for path in ["/scripts/port-harness-plan.json", "/scripts/port-abi-plan.json"]:
-        write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
-    plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-plan.json"))
-    ctx.std.fs.remove_file(root + "/.aspect/port-checks.axl")
-    stubs = [_SUITE_STUB]
-    for shard in plan:
-        for suite in shard:
-            _, crate, kind = suite["task"]
-            name = (crate + "_" + kind).replace("-", "_")
-            stubs.append(name + " = fixture(" + json.encode(crate) + ", " + json.encode(kind) + ")")
-    write_fixture(ctx, root + "/.aspect/dispatch-fixture.axl", "\n".join(stubs) + "\n")
-    env = dict(launcher, VESPER_FIXTURE_CASE = "port-regression-harness", VESPER_PORT_COMPILER = "explicit compiler",
-               VESPER_PORT_HARNESS_SCOPE = "all", VESPER_PORT_HARNESS_SHARD = "", VESPER_PORT_HARNESS_CRATES = "all",
-               VESPER_TEST_FAIL_PORT = "")
-
-    def run(variables = {}, status = 0):
-        return invoke_fixture(ctx, ["acceptance", "test-port-harness"], cwd, status, dict(env, **variables))
-
-    def ports(output):
-        return [line.partition("|")[0] for line in output.splitlines() if "|explicit compiler" in line]
-
-    def selected(shard):
-        return [" ".join(suite["task"][1:]) for suite in shard]
-
-    output = run().stdout
-    equal(ports(output), [item for shard in plan for item in selected(shard)])
-    first = plan[0][0]["task"]
-    equal(output.index("abi|test --locked") < output.index(selected(plan[0])[0] + "|"), True)
-    for index, shard in enumerate(plan, start = 1):
-        output = run({"VESPER_PORT_HARNESS_SHARD": str(index)}).stdout
-        equal(ports(output), selected(shard))
-        equal("abi|test --locked" in output, index == 1)
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-quarry vesper-port-pilot"}).stdout),
-          ["quarry check"])
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-quarry"}).stdout), ["quarry check"])
-    abi = run({"VESPER_PORT_HARNESS_SCOPE": "abi"}).stdout
-    contains("export ABI tier done", abi)
-    equal(ports(abi), [])
-    equal(ports(run({"VESPER_TEST_FAIL_PORT": first[1]}, 27).stdout), [selected(plan[0])[0]])
-    invalid = "must be 1 to " + str(len(plan))
-    for variables, error in [
-        ({"VESPER_PORT_HARNESS_SHARD": "01"}, invalid),
-        ({"VESPER_PORT_HARNESS_SHARD": str(len(plan) + 1)}, invalid),
-        ({"VESPER_PORT_HARNESS_SCOPE": "abi", "VESPER_PORT_HARNESS_SHARD": "1"}, "abi takes no shard"),
-    ]:
-        result = run(variables, 1)
-        contains(error, result.stderr)
-        equal(ports(result.stdout), [])
-        equal("abi|test --locked" in result.stdout, False)
-    # Without VESPER_PORT_COMPILER the shipped compiler is the one Bazel built.
-    shipped = root + "/bin/shipped-vesper"
-    write_fixture(ctx, shipped, "")
-    write_fixture(ctx, root + "/executables", "//:vesper_shipped_compiler " + shipped + "\n")
-    built = run({
-        "VESPER_PORT_COMPILER": "", "VESPER_BAZEL_EXECUTABLES": "executables", "VESPER_PORT_HARNESS_CRATES": "vesper-quarry",
-    }).stdout
-    contains("quarry check|" + shipped, built)
-
-    # SH7 keeps the reference for ABI comparisons and dispatches the
-    # qualified CLI to the crate tasks that execute a compiler directly.
-    sh7 = {"VESPER_STAGE2_BACKEND": "sh7", "VESPER_SH7_COMPILER": "", "VESPER_PORT_HARNESS_CRATES": "vesper-quarry"}
-    contains("requires VESPER_SH7_COMPILER", run(sh7, 1).stderr)
-    candidate = root + "/candidate"
-    write_fixture(ctx, candidate, "candidate")
-    sh7["VESPER_SH7_COMPILER"] = candidate
-    contains("quarry check|" + candidate, run(sh7).stdout)
-    def with_candidate(output):
-        return [line.partition("|")[0] for line in output.splitlines() if "|" + candidate in line]
-
-    sh7["VESPER_PORT_HARNESS_CRATES"] = "all"
-    equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)])
-    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-quarry"
-    sh7["VESPER_PORT_COMPILER"] = candidate
-    contains("distinct from the reference", run(sh7, 1).stderr)
-
-def _test(ctx):
-    workspace = fixture_workspace(ctx, "vesper-port-regression-test-")
-    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "vesper"])
-    _ports(ctx, workspace, launcher)
-    _harness(ctx, workspace, launcher)
     return 0
 
 test_port_regression = task(
     kind = "port-regression", group = ["ci", "tests"],
-    summary = "Verify native divergence controls, artifact selection and port shard dispatch",
+    summary = "Verify the realtime verifier task's verdicts on the resonance audio path",
     implementation = _test,
 )

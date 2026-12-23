@@ -1,6 +1,6 @@
 //! Under `vesper-port`, compile the Vesper package in
 //! packages/vesper-warp (the `@vesper/warp` Loom package) into a static library and check the
-//! committed binding (see docs/maintenance/porting-a-crate.md).
+//! committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let port = vesper_port_harness::Port::new("warp", "../../../packages/vesper-warp")

@@ -17,7 +17,6 @@ const WAIT_ANY: i32 = 0;
 const CHILD_EXIT: i32 = 0;
 const CHILD_FAILED: i32 = 3;
 const STATUS_SHIFT: i32 = 8;
-const UNLIMITED: u64 = 18446744073709551615;
 
 const LOCKED: Str = "checkpoint store: cannot acquire exclusive lock: try_lock failed because the operation would block";
 const POISONED: Str = "checkpoint store: transaction failed; reopen the store";
@@ -213,8 +212,12 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
     let directory = path_of(in root, in "poison");
     check(inout report, committed(in directory.as_slice()), in "poison store committed");
     let _ = HostTest::signal(HostTest::SIGXFSZ, HostTest::SIG_IGN);
-    let low = Limit { current: WRITE_LIMIT, maximum: UNLIMITED };
-    let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in low);
+    // Only the soft limit moves. Raising the hard limit needs privilege, and
+    // the value that means "no limit" differs between systems.
+    let mut before = Limit { current: 0, maximum: 0 };
+    let (read, _) = HostTest::getrlimit(HostTest::RLIMIT_FSIZE, inout before);
+    let low = Limit { current: WRITE_LIMIT, maximum: before.maximum };
+    let (lowered, _) = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in low);
     match opened(in directory.as_slice()) {
         Option::Some(store) => {
             let mut held = store;
@@ -225,8 +228,7 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
             };
             let again = commit_message(inout held, in wire.as_slice(), CHECKPOINT_LIMIT);
             store_close(inout held);
-            let high = Limit { current: UNLIMITED, maximum: UNLIMITED };
-            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in high);
+            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in before);
             check(inout report, failed, in "a failed write is an error");
             check_text(
                 inout report,
@@ -236,11 +238,11 @@ fn write_failure_tests(inout report: Report, in root: Slice[u8])
             );
         },
         Option::None => {
-            let high = Limit { current: UNLIMITED, maximum: UNLIMITED };
-            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in high);
+            let _ = HostTest::setrlimit(HostTest::RLIMIT_FSIZE, in before);
             check(inout report, false, in "poison store opened");
         },
     }
+    check(inout report, read == 0 && lowered == 0, in "the file size limit is set");
     check(
         inout report,
         entries(in directory.as_slice()) == 2,

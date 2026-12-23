@@ -18,8 +18,11 @@
 //   package vesper:program@0.1.0;
 //   world plugin { export run: func(%p: ty, ...) -> ty; }
 //
-// The Loom sandbox world uses the types and step interfaces in the
-// vesper:sandbox package. Its types are carried by the step export.
+// A world of any other package exports one interface, such as the Loom
+// sandbox's `vesper:sandbox/step`: an `interface types`, the exported
+// interface, which `use`s them, and the world. Its types are carried by that
+// export. The interfaces such a world imports come from a separate file
+// (imports.ves).
 //
 // where `ty` is a scalar, `string`, a tuple, list, option, result or a
 // `%name` defined above it. Anything else sets `err`, and the caller hands the
@@ -43,11 +46,16 @@ pub const T_NAMED: u8 = 2;
 pub const T_RESULT: u8 = 3;
 pub const T_LIST: u8 = 4;
 pub const T_OPTION: u8 = 5;
+// A handle of the resource `defs[data]`, in imported interfaces only.
+pub const T_OWN: u8 = 6;
+pub const T_BORROW: u8 = 7;
 
 // `Def::kind`.
 pub const D_RECORD: u8 = 0;
 pub const D_VARIANT: u8 = 1;
 pub const D_ENUM: u8 = 2;
+pub const D_RESOURCE: u8 = 3;
+pub const D_FLAGS: u8 = 4;
 
 // Primitive value type bytes of the component binary format.
 const P_BOOL: u8 = 127;
@@ -90,9 +98,7 @@ const C_GT: u8 = 62;
 const C_UNDERSCORE: u8 = 95;
 const C_LBRACE: u8 = 123;
 const C_RBRACE: u8 = 125;
-const SANDBOX_PACKAGE: Str = "vesper:sandbox@0.1.0";
-const SANDBOX_WORLD: Str = "sandboxed-step";
-const SANDBOX_INTERFACE: Str = "step";
+const PROGRAM_PACKAGE: Str = "vesper:program@0.1.0";
 pub const SANDBOX_STEP_NAME: Str = "vesper:sandbox/step@0.1.0";
 pub const EXPORT_RUN: u8 = 0;
 pub const RUN_P3: Str = "wasi:cli/run@0.3.0";
@@ -170,7 +176,12 @@ pub struct Wit {
     imports: ChunkSeq[u8],
     // `world plugin { export run: func(...) -> ...; }`: funcs[entry_start..].
     plugin: bool,
+    // The world exports one interface of its own package, `export_name`.
     sandbox: bool,
+    export_name: ChunkSeq[u8],
+    // Inside an imported interface a bare name is looked up in `scope` only.
+    scoped: bool,
+    scope: ChunkSeq[Field],
     // `funcs` row of wasi:cli/run's `run`.
     run_func: u64,
     async_run: bool,
@@ -193,6 +204,9 @@ pub fn wit_new() -> Wit {
         imports: ChunkSeq::new[u8](),
         plugin: false,
         sandbox: false,
+        export_name: ChunkSeq::new[u8](),
+        scoped: false,
+        scope: ChunkSeq::new[Field](),
         run_func: 0,
         async_run: false,
         entry_start: 0,
@@ -362,7 +376,7 @@ pub copy struct Cur {
     pos: u64,
 }
 
-fn skip(inout cursor: Cur, in src: Slice[u8]) {
+pub fn skip(inout cursor: Cur, in src: Slice[u8]) {
     loop {
         if cursor.pos >= src.len() {
             break;
@@ -381,12 +395,12 @@ fn skip(inout cursor: Cur, in src: Slice[u8]) {
 }
 
 // The next byte after blanks (0 at the end), not consumed.
-fn peek(inout cursor: Cur, in src: Slice[u8]) -> u8 {
+pub fn peek(inout cursor: Cur, in src: Slice[u8]) -> u8 {
     skip(inout cursor, in src);
     byte(in src, cursor.pos)
 }
 
-fn punct(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, expected: u8) {
+pub fn punct(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, expected: u8) {
     if peek(inout cursor, in src) == expected {
         cursor.pos = inc(cursor.pos);
     } else {
@@ -395,7 +409,7 @@ fn punct(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, expected: u
 }
 
 // A word (`%` stripped): its bytes `src[start..end]`.
-fn word(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> (u64, u64) {
+pub fn word(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> (u64, u64) {
     skip(inout cursor, in src);
     if byte(in src, cursor.pos) == C_PERCENT {
         cursor.pos = inc(cursor.pos);
@@ -413,7 +427,7 @@ fn word(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> (u64, u64
     (start, cursor.pos)
 }
 
-fn same(in text: Slice[u8], start: u64, end: u64, in lit: Slice[u8]) -> bool {
+pub fn same(in text: Slice[u8], start: u64, end: u64, in lit: Slice[u8]) -> bool {
     if (end -% start) != lit.len() {
         return false;
     }
@@ -425,7 +439,7 @@ fn same(in text: Slice[u8], start: u64, end: u64, in lit: Slice[u8]) -> bool {
     true
 }
 
-fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, in lit: Slice[u8]) {
+pub fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, in lit: Slice[u8]) {
     let (start, end) = word(inout cursor, in src, inout wit);
     if !same(in src, start, end, in lit) {
         wit.err = E_SYNTAX;
@@ -433,13 +447,13 @@ fn keyword(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, in lit: S
 }
 
 // Copy `src[start..end]` into the name text; its start.
-fn name(inout wit.{text}: Wit, in src: Slice[u8], start: u64, end: u64) -> u64 {
+pub fn name(inout wit.{text}: Wit, in src: Slice[u8], start: u64, end: u64) -> u64 {
     let name_at = wit.text.len();
     wit.text.extend(in src[start..end]);
     name_at
 }
 
-fn intern(inout wit.{tys}: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
+pub fn intern(inout wit.{tys}: Wit, kind: u8, data: u64, elem_count: u64) -> u32 {
     for i in 0..wit.tys.len() {
         match wit.tys.try_get(i) {
             Option::Some(existing) => {
@@ -549,7 +563,7 @@ fn find_def(in wit: Wit, in src: Slice[u8], start: u64, end: u64) -> u32 {
     NONE32
 }
 
-fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
+pub fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
     if depth > 64 {
         wit.err = E_SYNTAX;
         return 0;
@@ -612,12 +626,42 @@ fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
             return intern(inout wit, T_PRIM, widen_u64(prim_byte), 0);
         }
     }
-    let def_ty = find_def(in wit, in src, start, end);
+    let own = !named && same(in src, start, end, in "own".as_bytes());
+    let borrow = !named && same(in src, start, end, in "borrow".as_bytes());
+    if wit.scoped && (own || borrow) {
+        punct(inout cursor, in src, inout wit, C_LT);
+        let handle = ty(inout cursor, in src, inout wit, inc(depth));
+        punct(inout cursor, in src, inout wit, C_GT);
+        let resource = ty_at(in wit, handle);
+        if resource.kind != T_OWN {
+            wit.err = E_UNKNOWN_TYPE;
+            return 0;
+        }
+        return intern(inout wit, if own { T_OWN } else { T_BORROW }, resource.data, 0);
+    }
+    let def_ty = if wit.scoped {
+        find_scoped(in wit, in src[start..end])
+    } else {
+        find_def(in wit, in src, start, end)
+    };
     if def_ty == NONE32 {
         wit.err = E_UNKNOWN_TYPE;
         return 0;
     }
     def_ty
+}
+
+// The type `name` names in the imported interface being read, or NONE32.
+pub fn find_scoped(in wit: Wit, in name: Slice[u8]) -> u32 {
+    let text = wit.text.as_slice();
+    for i in 0..wit.scope.len() {
+        if let Option::Some(entry) = wit.scope.try_get(i) {
+            if same(in text, entry.name_start, add(entry.name_start, entry.name_len), in name) {
+                return entry.ty;
+            }
+        }
+    }
+    NONE32
 }
 
 fn result_arm(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
@@ -629,7 +673,7 @@ fn result_arm(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) 
 }
 
 // `record %n { %f: ty, ... }` or `variant %n { %c, %c(ty), ... }`.
-fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
+pub fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
     let (start, end) = word(inout cursor, in src, inout wit);
     punct(inout cursor, in src, inout wit, C_LBRACE);
     let mut items = ChunkSeq::new[Field]();
@@ -676,8 +720,15 @@ fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
     });
 }
 
-// `name: [async] func(%p: ty, ...) [-> ty];` after its name `src[start..end]`.
-fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u64) {
+// `name: [async] func(%p: ty, ...) [-> ty];` after its name, stored as
+// `stored`. A resource method takes `self` of the type `self_ty` first.
+pub fn func(
+    inout cursor: Cur,
+    in src: Slice[u8],
+    inout wit: Wit,
+    in stored: Slice[u8],
+    self_ty: u32,
+) {
     punct(inout cursor, in src, inout wit, C_COLON);
     let (first, last) = word(inout cursor, in src, inout wit);
     let is_async = same(in src, first, last, in "async".as_bytes());
@@ -689,6 +740,11 @@ fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u
     }
     punct(inout cursor, in src, inout wit, C_LPAREN);
     let mut params = ChunkSeq::new[Field]();
+    if self_ty != NONE32 {
+        let self_name = "self".as_bytes();
+        let self_at = name(inout wit, in self_name, 0, self_name.len());
+        params.push(Field { name_start: self_at, name_len: self_name.len(), ty: self_ty });
+    }
     loop {
         if wit.err != 0 || peek(inout cursor, in src) == C_RPAREN {
             break;
@@ -719,11 +775,11 @@ fn func(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, start: u64, end: u
     }
     let first_param = wit.fields.len();
     wit.fields.extend(in params.as_slice());
-    let name_at = name(inout wit, in src, start, end);
+    let name_at = name(inout wit, in stored, 0, stored.len());
     wit.funcs.push(Func {
         is_async,
         name_start: name_at,
-        name_len: end -% start,
+        name_len: stored.len(),
         param_start: first_param,
         param_count: params.len(),
         result,
@@ -772,7 +828,12 @@ pub fn foreign_of(
 }
 
 // The words of `src` up to `end`, without blanks: a package name.
-fn name_until(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, end: u8) -> ChunkSeq[u8] {
+pub fn name_until(
+    inout cursor: Cur,
+    in src: Slice[u8],
+    inout wit.{err}: Wit,
+    end: u8,
+) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     loop {
         if cursor.pos >= src.len() {
@@ -816,7 +877,8 @@ fn foreign_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
                 break;
             }
             let (func_name_start, func_name_end) = word(inout cursor, in src, inout wit);
-            func(inout cursor, in src, inout wit, func_name_start, func_name_end);
+            let stored = src[func_name_start..func_name_end];
+            func(inout cursor, in src, inout wit, in stored, NONE32);
         }
         punct(inout cursor, in src, inout wit, C_RBRACE);
         if wit.err != 0 {
@@ -844,10 +906,19 @@ fn foreign_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
 fn world(
     inout cursor: Cur,
     in src: Slice[u8],
-    inout wit.{async_run, err, exports, foreign, imports, sandbox, text}: Wit,
+    inout wit.{
+        async_run,
+        err,
+        export_name,
+        exports,
+        foreign,
+        imports,
+        sandbox,
+        text,
+    }: Wit,
 ) {
     if wit.sandbox {
-        keyword(inout cursor, in src, inout wit, in SANDBOX_WORLD.as_bytes());
+        let _ = word(inout cursor, in src, inout wit);
     } else {
         keyword(inout cursor, in src, inout wit, in "program".as_bytes());
     }
@@ -874,9 +945,7 @@ fn world(
             return;
         }
         if wit.sandbox {
-            if !wit.exports.is_empty()
-                || !same(in item_text, 0, item_text.len(), in SANDBOX_INTERFACE.as_bytes())
-            {
+            if !wit.exports.is_empty() || !exported(in wit.export_name.as_slice(), in item_text) {
                 wit.err = E_WORLD;
                 return;
             }
@@ -896,7 +965,7 @@ fn world(
     punct(inout cursor, in src, inout wit, C_RBRACE);
 }
 
-fn definition_kind(in src: Slice[u8], start: u64, end: u64) -> Option[u8] {
+pub fn definition_kind(in src: Slice[u8], start: u64, end: u64) -> Option[u8] {
     if same(in src, start, end, in "record".as_bytes()) {
         return Option::Some(D_RECORD);
     }
@@ -906,12 +975,47 @@ fn definition_kind(in src: Slice[u8], start: u64, end: u64) -> Option[u8] {
     if same(in src, start, end, in "enum".as_bytes()) {
         return Option::Some(D_ENUM);
     }
+    if same(in src, start, end, in "flags".as_bytes()) {
+        return Option::Some(D_FLAGS);
+    }
     Option::None
 }
 
-// The sandbox world exports one interface. Its resource-free types can be
-// carried in that interface along with the functions that use them.
-fn sandbox_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
+// Whether `item` is the interface `name` exports
+// (`namespace:package/item@version`).
+fn exported(in name: Slice[u8], in item: Slice[u8]) -> bool {
+    let mut slash = name.len();
+    let mut at = name.len();
+    for i in 0..name.len() {
+        if byte(in name, i) == C_SLASH {
+            slash = i;
+        } else if byte(in name, i) == C_AT && slash != name.len() {
+            at = i;
+            break;
+        }
+    }
+    slash < at && same(in name, inc(slash), at, in item)
+}
+
+// `interface`'s full name in the package `package`
+// (`namespace:package@version`), appended to `out`.
+pub fn interface_name(in package: Slice[u8], in interface: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut version_at = package.len();
+    for i in 0..package.len() {
+        if byte(in package, i) == C_AT {
+            version_at = i;
+            break;
+        }
+    }
+    r#out.extend(in package[0..version_at]);
+    r#out.push(C_SLASH);
+    r#out.extend(in interface);
+    r#out.extend(in package[version_at..package.len()]);
+}
+
+// A single-export world's two interfaces. Their resource-free types are
+// carried in the exported interface along with the functions that use them.
+fn sandbox_package(inout cursor: Cur, in src: Slice[u8], in package: Slice[u8], inout wit: Wit) {
     keyword(inout cursor, in src, inout wit, in "interface".as_bytes());
     keyword(inout cursor, in src, inout wit, in "types".as_bytes());
     punct(inout cursor, in src, inout wit, C_LBRACE);
@@ -924,7 +1028,11 @@ fn sandbox_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
     keyword(inout cursor, in src, inout wit, in "interface".as_bytes());
-    keyword(inout cursor, in src, inout wit, in SANDBOX_INTERFACE.as_bytes());
+    let (interface_start, interface_end) = word(inout cursor, in src, inout wit);
+    if wit.err != 0 {
+        return;
+    }
+    interface_name(in package, in src[interface_start..interface_end], inout wit.export_name);
     punct(inout cursor, in src, inout wit, C_LBRACE);
     keyword(inout cursor, in src, inout wit, in "use".as_bytes());
     keyword(inout cursor, in src, inout wit, in "types".as_bytes());
@@ -945,7 +1053,7 @@ fn sandbox_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
     punct(inout cursor, in src, inout wit, C_SEMI);
     while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
         let (start, end) = word(inout cursor, in src, inout wit);
-        func(inout cursor, in src, inout wit, start, end);
+        func(inout cursor, in src, inout wit, in src[start..end], NONE32);
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
     keyword(inout cursor, in src, inout wit, in "world".as_bytes());
@@ -967,7 +1075,7 @@ fn plugin(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
         }
         keyword(inout cursor, in src, inout wit, in "export".as_bytes());
         let (start, end) = word(inout cursor, in src, inout wit);
-        func(inout cursor, in src, inout wit, start, end);
+        func(inout cursor, in src, inout wit, in src[start..end], NONE32);
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
     if wit.err == 0 && wit.funcs.len() == wit.entry_start {
@@ -985,13 +1093,9 @@ pub fn parse(in src: Slice[u8]) -> Wit {
     keyword(inout cursor, in src, inout wit, in "package".as_bytes());
     let item_bytes = item(inout cursor, in src, inout wit);
     let package_name = item_bytes.as_slice();
-    if same(in package_name, 0, package_name.len(), in SANDBOX_PACKAGE.as_bytes()) {
+    if !same(in package_name, 0, package_name.len(), in PROGRAM_PACKAGE.as_bytes()) {
         wit.sandbox = true;
-        sandbox_package(inout cursor, in src, inout wit);
-        return wit;
-    }
-    if !same(in package_name, 0, package_name.len(), in "vesper:program@0.1.0".as_bytes()) {
-        wit.err = E_WORLD;
+        sandbox_package(inout cursor, in src, in package_name, inout wit);
         return wit;
     }
     // wasi:cli/run's `run: func() -> result`.
@@ -1033,7 +1137,7 @@ pub fn parse(in src: Slice[u8]) -> Wit {
         let (start, end) = word(inout cursor, in src, inout wit);
         match definition_kind(in src, start, end) {
             Option::Some(kind) => def(inout cursor, in src, inout wit, kind),
-            Option::None => func(inout cursor, in src, inout wit, start, end),
+            Option::None => func(inout cursor, in src, inout wit, in src[start..end], NONE32),
         }
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);

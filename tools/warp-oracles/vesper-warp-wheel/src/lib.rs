@@ -55,7 +55,7 @@ pub mod leases;
 pub mod wheel;
 
 // Generated and committed, kept outside src/ so formatters never reflow it
-// (see docs/maintenance/porting-a-crate.md).
+// (see tools/warp-oracles/port-harness/src/lib.rs).
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/binding.rs"]

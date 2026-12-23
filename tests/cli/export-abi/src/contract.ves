@@ -1,0 +1,255 @@
+// What `vesper build --lib` exports and refuses: the pilot's interface file, its objects for every
+// hosted target, and the reason for each unexportable library.
+use self::command::{
+    Setup,
+    contains,
+    exited,
+    joined,
+    joined3,
+    library_source,
+    push_arg,
+    read_or_empty,
+    run_program,
+    same_bytes,
+    say,
+    store,
+};
+
+const EXIT_PASSED: i64 = 0;
+const EXIT_REFUSED: i64 = 1;
+const PILOT: Str = "pilot";
+const REFUSED_NAME: Str = "t";
+// A symbol of the pilot; Mach-O spells it with a leading underscore, which the text still holds.
+const PILOT_SYMBOL: Str = "vesper_pilot_gcd";
+// The pilot's recorded interface: every `pub fn` with its symbol, parameters, result and `Fail`
+// types, and the layout of every exported type.
+const PILOT_INTERFACE: Str = "/tests/cli/export-abi/data/pilot.interface.json";
+
+// Builds library `name` from `source` into `object`, with its interface file at `interface`,
+// for `target` or, when it is empty, the host.
+fn build(
+    in setup: Setup,
+    in name: Str,
+    in source: Str,
+    in object: Str,
+    in interface: Str,
+    in target: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[u8]();
+    push_arg(inout args, in "build");
+    push_arg(inout args, in "--lib");
+    push_arg(inout args, in "--lib-name");
+    push_arg(inout args, in name);
+    if !target.is_empty() {
+        push_arg(inout args, in "--target");
+        push_arg(inout args, in target);
+    }
+    push_arg(inout args, in source);
+    push_arg(inout args, in "-o");
+    push_arg(inout args, in object);
+    push_arg(inout args, in "--interface");
+    push_arg(inout args, in interface);
+    let outcome = run_program(in setup, in setup.compiler.as_str(), in args);
+    exited(in outcome, EXIT_PASSED, in name)
+}
+
+fn matches_recorded(in setup: Setup, in interface: Str) -> bool eff [Ffi[StdFs]] {
+    let recorded = joined(in setup.repo.as_str(), in PILOT_INTERFACE);
+    let expected = read_or_empty(in recorded.as_str());
+    let actual = read_or_empty(in interface);
+    let same = !expected.is_empty() && same_bytes(in actual.as_slice(), in expected.as_slice());
+    if !same {
+        say(in "the pilot's interface file differs from ".as_bytes());
+        say(in PILOT_INTERFACE.as_bytes());
+        say(in ":\n".as_bytes());
+        say(in actual.as_slice());
+    }
+    same
+}
+
+// The pilot builds for `target` to the same object twice, holding its symbols, with the
+// recorded interface.
+fn builds_for(in setup: Setup, in target: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source = library_source(in setup, in "pilot.ves");
+    let stem = joined3(in setup.dir.as_str(), in "/", in target);
+    let first = joined(in stem.as_str(), in ".first.o");
+    let second = joined(in stem.as_str(), in ".second.o");
+    let interface = joined(in stem.as_str(), in ".json");
+    let built = build(
+        in setup,
+        in PILOT,
+        in source.as_str(),
+        in first.as_str(),
+        in interface.as_str(),
+        in target,
+    )
+        && build(
+            in setup,
+            in PILOT,
+            in source.as_str(),
+            in second.as_str(),
+            in interface.as_str(),
+            in target,
+        );
+    if !built {
+        return false;
+    }
+    let one = read_or_empty(in first.as_str());
+    let other = read_or_empty(in second.as_str());
+    let same = same_bytes(in one.as_slice(), in other.as_slice());
+    let named = contains(in one.as_slice(), in PILOT_SYMBOL);
+    if !same || !named {
+        say(in target.as_bytes());
+        say(in ": the pilot's objects differ or lack a symbol\n".as_bytes());
+    }
+    matches_recorded(in setup, in interface.as_str()) && same && named
+}
+
+pub fn pilot_builds_for_every_hosted_target(in setup: Setup) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let x86_linux = builds_for(in setup, in "x86_64-unknown-linux-gnu");
+    let arm_linux = builds_for(in setup, in "aarch64-unknown-linux-gnu");
+    let x86_mac = builds_for(in setup, in "x86_64-apple-darwin");
+    let arm_mac = builds_for(in setup, in "aarch64-apple-darwin");
+    let windows = builds_for(in setup, in "x86_64-pc-windows-msvc");
+    x86_linux && arm_linux && x86_mac && arm_mac && windows
+}
+
+// `build --lib` of `text` as library `name` exits 1 and writes `reason`.
+fn refused(in setup: Setup, in label: Str, in name: Str, in text: Str, in reason: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let folder = joined3(in setup.dir.as_str(), in "/refused-", in label);
+    let source = joined(in folder.as_str(), in "/lib.ves");
+    if !store(in folder.as_str(), in source.as_str(), in text.as_bytes()) {
+        return false;
+    }
+    let mut args = ChunkSeq::new[u8]();
+    push_arg(inout args, in "build");
+    push_arg(inout args, in "--lib");
+    push_arg(inout args, in "--lib-name");
+    push_arg(inout args, in name);
+    push_arg(inout args, in source.as_str());
+    push_arg(inout args, in "-o");
+    let object = joined(in folder.as_str(), in "/lib.o");
+    push_arg(inout args, in object.as_str());
+    let outcome = run_program(in setup, in setup.compiler.as_str(), in args);
+    if !exited(in outcome, EXIT_REFUSED, in label) {
+        return false;
+    }
+    let said = contains(in outcome.output.as_slice(), in reason);
+    if !said {
+        say(in label.as_bytes());
+        say(in ": the refusal does not say why\n".as_bytes());
+        say(in outcome.output.as_slice());
+    }
+    said
+}
+
+pub fn unexportable_libraries_are_refused(in setup: Setup) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let generic = refused(
+        in setup,
+        in "generic",
+        in REFUSED_NAME,
+        in "pub fn id[T](sink x: T) -> T { x }\n",
+        in "cannot export generic function 'id'",
+    );
+    let effect = refused(
+        in setup,
+        in "effect",
+        in REFUSED_NAME,
+        in "effect Tick { fn tick() -> i64; }\npub fn f() -> i64 eff [Tick] { Tick::tick() }\n",
+        in "effect Tick is not exportable",
+    );
+    let owner = refused(
+        in setup,
+        in "owner",
+        in REFUSED_NAME,
+        in "struct S { xs: ChunkSeq[u64] }\npub fn f(sink s: S) -> u64 { 0 }\n",
+        in "a handle that owns a sequence, taken by value",
+    );
+    let instance = refused(
+        in setup,
+        in "instance",
+        in REFUSED_NAME,
+        in "copy struct Pair[T] { a: T, b: T }\npub fn p(x: Pair[i64]) -> i64 { x.a }\n",
+        in "is a generic user type",
+    );
+    let empty = refused(
+        in setup,
+        in "empty",
+        in REFUSED_NAME,
+        in "fn private() -> i64 { 1 }\n",
+        in "library has no `pub fn` to export",
+    );
+    let name = refused(
+        in setup,
+        in "name",
+        in "Bad-Name",
+        in "pub fn one() -> i64 { 1 }\n",
+        in "must match [a-z][a-z0-9_]*",
+    );
+    let slot = refused(
+        in setup,
+        in "slot",
+        in REFUSED_NAME,
+        in "@fip\npub fn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }\n",
+        in "export plan declined the library",
+    );
+    let forwarded = refused(
+        in setup,
+        in "forwarded",
+        in REFUSED_NAME,
+        in "@fip\nfn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }\n@fip\npub fn forward(x: i64) -> Box[i64] eff [] { allocate(x) }\n",
+        in "export plan declined the library",
+    );
+    // Every refusal of one library is reported together.
+    let two = "pub fn a[T](sink x: T) -> T { x }\npub fn b[U](sink x: U) -> U { x }\n";
+    let first = refused(
+        in setup,
+        in "first",
+        in REFUSED_NAME,
+        in two,
+        in "cannot export generic function 'a'",
+    );
+    let second = refused(
+        in setup,
+        in "second",
+        in REFUSED_NAME,
+        in two,
+        in "cannot export generic function 'b'",
+    );
+    generic && effect && owner && instance && empty && name && slot && forwarded && first && second
+}
+
+// Comments between `pub` and `fn`, and `@fip pub fn`, still export; a private `fn` does not.
+pub fn visibility_is_read_from_tokens(in setup: Setup) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let folder = joined(in setup.dir.as_str(), in "/visibility");
+    let source = joined(in folder.as_str(), in "/lib.ves");
+    let object = joined(in folder.as_str(), in "/lib.o");
+    let interface = joined(in folder.as_str(), in "/lib.json");
+    let text = "pub/* API */fn one() -> i64 {\n    1\n}\n\n@fip\npub fn two() -> i64 {\n    2\n}\n\nfn hidden() -> i64 {\n    3\n}\n";
+    if !store(in folder.as_str(), in source.as_str(), in text.as_bytes())
+        || !build(
+            in setup,
+            in REFUSED_NAME,
+            in source.as_str(),
+            in object.as_str(),
+            in interface.as_str(),
+            in "",
+        )
+    {
+        return false;
+    }
+    let listed = read_or_empty(in interface.as_str());
+    let both = contains(in listed.as_slice(), in "\"name\": \"one\"")
+        && contains(in listed.as_slice(), in "\"name\": \"two\"")
+        && !contains(in listed.as_slice(), in "hidden");
+    if !both {
+        say(in "the interface does not list exactly the public functions:\n".as_bytes());
+        say(in listed.as_slice());
+    }
+    both
+}

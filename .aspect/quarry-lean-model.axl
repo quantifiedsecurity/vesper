@@ -1,0 +1,77 @@
+"""Check the Lean model of Quarry's write-ahead logging.
+
+lean/QuarryWal.lean models page-LSN redo, commit groups, undo under strict
+record locks and pin conservation. This task audits the source as text (model
+identity, every listed theorem declared and its axioms printed, no proof escape
+hatch), compiles it, which kernel-checks every proof, and audits the
+`#print axioms` report.
+
+The theorems are about the Lean models. They are not a proof that the Quarry
+packages refine them. Lean comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan
+bin directory, or `PATH`.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "compile_model", "find_lean", "strip_comments")
+load("./lib/process.axl", "scratch_dir")
+
+_MODEL = "QuarryWal"
+_MODEL_ID = "vesper.quarry.wal-model/1"
+_NAMESPACE = "Vesper.QuarryWal."
+_AXIOM_PRINT = "#print axioms "
+_THEOREM = "theorem "
+# Forbidden on top of the words `audit_code` refuses: they let a definition
+# loop, or swap its compiled code for code the kernel does not check.
+_UNCHECKED = ["partial ", "unsafe", "@[implemented_by", "@[extern"]
+_THEOREMS = [
+    "redo_recovers_history",
+    "redo_idempotent",
+    "complete_groups",
+    "recovery_ignores_torn_tail",
+    "undo_restores_winners",
+    "no_steal_needs_no_undo",
+    "scan_restores_pool",
+    "scan_conserves_page_pins",
+]
+
+# Every listed theorem is declared and prints its axioms, and the source prints
+# no other.
+def _audit_theorems(path: str, source: str, errors: list):
+    code = strip_comments(source)
+    if ("def modelId : String := \"%s\"" % _MODEL_ID) not in code:
+        errors.append("%s: missing model id %s" % (path, _MODEL_ID))
+    printed = [line for line in code.splitlines() if line.startswith(_AXIOM_PRINT)]
+    if len(printed) != len(_THEOREMS):
+        errors.append("%s: %d #print axioms lines, expected %d" % (path, len(printed), len(_THEOREMS)))
+    for name in _THEOREMS:
+        if (_THEOREM + name) not in code:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if (_AXIOM_PRINT + _NAMESPACE + name) not in printed:
+            errors.append("%s does not print the axioms of %s" % (path, name))
+    for word in _UNCHECKED:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+
+def _check_quarry_lean_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    path = lean_dir + "/" + _MODEL + ".lean"
+    source = ctx.std.fs.read_to_string(path)
+    errors = []
+    audit_code(path, source, errors)
+    _audit_theorems(path, source, errors)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Quarry Lean source audit passed\n")
+    lean = find_lean(ctx, root)
+    compile_model(ctx, lean, lean_dir, scratch_dir(ctx, "vesper-quarry-lean-"), _MODEL, len(_THEOREMS))
+    ctx.std.io.stdout.write("Quarry Lean model: %d theorems use standard axioms only\n" % len(_THEOREMS))
+    return 0
+
+check_quarry_lean_model = task(
+    kind = "check-quarry-lean-model",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of Quarry's write-ahead logging",
+    implementation = _check_quarry_lean_model,
+)

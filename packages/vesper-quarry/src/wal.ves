@@ -1,0 +1,610 @@
+// @vesper/quarry::wal: WAL record and header codec.
+
+use @vesper-std/hash::crc32c::{CRC32C_INIT, crc32c_finish, crc32c_step, crc32c_update};
+use @vesper/quarry-tree::steps::get_u8;
+use self::page::{wr_u16, wr_u32};
+
+const PAGE_SIZE: u64 = 16384;
+const MAX_PAYLOAD: u64 = 32832;
+// 2 * PAGE_SIZE + 64
+const MAX_LOG_PAYLOAD: u64 = 16448;
+// PAGE_SIZE + 64
+
+// Decode error codes:
+//   0 = Ok
+//   1 = unknown log record tag
+//   2 = page image length
+//   3 = trailing log record bytes
+//   4 = log byte string too long
+//   5 = truncated log record
+const ERR_TAG: u64 = 1;
+const ERR_PAGE_LEN: u64 = 2;
+const ERR_TRAILING: u64 = 3;
+const ERR_TOO_LONG: u64 = 4;
+const ERR_TRUNCATED: u64 = 5;
+
+fn set_u8(inout b: Slice[u8], idx: u64, v: u64) {
+    b.try_set(idx, wrapping_u8(v & 255));
+}
+
+fn set_u64(inout s: Slice[u64], idx: u64, v: u64) {
+    s.try_set(idx, v);
+}
+
+fn rd_u16(in b: Slice[u8], off: u64) -> u64 {
+    get_u8(in b, off) | (get_u8(in b, off +% 1) << 8)
+}
+
+fn rd_u32(in b: Slice[u8], off: u64) -> u64 {
+    get_u8(in b, off)
+        | (get_u8(in b, off +% 1) << 8)
+        | (get_u8(in b, off +% 2) << 16)
+        | (get_u8(in b, off +% 3) << 24)
+}
+
+fn rd_u64(in b: Slice[u8], off: u64) -> u64 {
+    rd_u32(in b, off) | (rd_u32(in b, off +% 4) << 32)
+}
+
+fn wr_u64(inout b: Slice[u8], off: u64, v: u64) {
+    wr_u32(inout b, off, v & 4294967295);
+    wr_u32(inout b, off +% 4, v >> 32);
+}
+
+fn copy_bytes(inout dst: Slice[u8], dst_off: u64, in src: Slice[u8], len: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            break;
+        }
+        set_u8(inout dst, dst_off +% i, get_u8(in src, i));
+        i = i +% 1;
+    }
+}
+
+fn push_bytes(inout r#out: Slice[u8], at: u64, in src: Slice[u8]) -> u64 {
+    let len = src.len();
+    wr_u32(inout r#out, at, len);
+    let data_at = at +% 4;
+    copy_bytes(inout r#out, data_at, in src, len);
+    (data_at +% len)
+}
+
+pub fn encode(
+    tag: u64,
+    txn: u64,
+    prev: u64,
+    page: u64,
+    undo_next: u64,
+    slot: u64,
+    in b1: Slice[u8],
+    in b2: Slice[u8],
+    inout r#out: Slice[u8],
+) -> u64 {
+    set_u8(inout r#out, 0, tag);
+    let mut at: u64 = 1;
+    if tag == 1 {
+        wr_u64(inout r#out, at, page);
+        at = at +% 8;
+        return push_bytes(inout r#out, at, in b1);
+    }
+    if tag == 2 {
+        wr_u64(inout r#out, at, txn);
+        wr_u64(inout r#out, at +% 8, prev);
+        wr_u64(inout r#out, at +% 16, page);
+        wr_u16(inout r#out, at +% 24, slot);
+        return push_bytes(inout r#out, at +% 26, in b1);
+    }
+    if tag == 3 {
+        wr_u64(inout r#out, at, txn);
+        wr_u64(inout r#out, at +% 8, prev);
+        wr_u64(inout r#out, at +% 16, page);
+        wr_u16(inout r#out, at +% 24, slot);
+        at = push_bytes(inout r#out, at +% 26, in b1);
+        return push_bytes(inout r#out, at, in b2);
+    }
+    if tag == 4 {
+        wr_u64(inout r#out, at, txn);
+        wr_u64(inout r#out, at +% 8, prev);
+        wr_u64(inout r#out, at +% 16, page);
+        wr_u64(inout r#out, at +% 24, undo_next);
+        wr_u16(inout r#out, at +% 32, slot);
+        return push_bytes(inout r#out, at +% 34, in b1);
+    }
+    wr_u64(inout r#out, at, txn);
+    wr_u64(inout r#out, at +% 8, prev);
+    (at +% 16)
+}
+
+// `meta`: [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len]
+pub fn decode(in payload: Slice[u8], inout meta: Slice[u64]) -> u64 {
+    let total = payload.len();
+    if total < 1 {
+        return ERR_TRUNCATED;
+    }
+    let tag = get_u8(in payload, 0);
+    let mut at: u64 = 1;
+    let mut txn: u64 = 0;
+    let mut prev: u64 = 0;
+    let mut page: u64 = 0;
+    let mut undo_next: u64 = 0;
+    let mut slot: u64 = 0;
+    let mut b1_off: u64 = 0;
+    let mut b1_len: u64 = 0;
+    let mut b2_off: u64 = 0;
+    let mut b2_len: u64 = 0;
+
+    if tag == 1 {
+        if (total -% at) < 12 {
+            return ERR_TRUNCATED;
+        }
+        page = rd_u64(in payload, at);
+        at = at +% 8;
+        b1_len = rd_u32(in payload, at);
+        at = at +% 4;
+        if b1_len > MAX_PAYLOAD {
+            return ERR_TOO_LONG;
+        }
+        if (total -% at) < b1_len {
+            return ERR_TRUNCATED;
+        }
+        if b1_len != PAGE_SIZE {
+            return ERR_PAGE_LEN;
+        }
+        b1_off = at;
+        at = at +% b1_len;
+    } else if tag == 2 {
+        if (total -% at) < 30 {
+            return ERR_TRUNCATED;
+        }
+        txn = rd_u64(in payload, at);
+        prev = rd_u64(in payload, at +% 8);
+        page = rd_u64(in payload, at +% 16);
+        slot = rd_u16(in payload, at +% 24);
+        b1_len = rd_u32(in payload, at +% 26);
+        at = at +% 30;
+        if b1_len > MAX_PAYLOAD {
+            return ERR_TOO_LONG;
+        }
+        if (total -% at) < b1_len {
+            return ERR_TRUNCATED;
+        }
+        b1_off = at;
+        at = at +% b1_len;
+    } else if tag == 3 {
+        if (total -% at) < 30 {
+            return ERR_TRUNCATED;
+        }
+        txn = rd_u64(in payload, at);
+        prev = rd_u64(in payload, at +% 8);
+        page = rd_u64(in payload, at +% 16);
+        slot = rd_u16(in payload, at +% 24);
+        b1_len = rd_u32(in payload, at +% 26);
+        at = at +% 30;
+        if b1_len > MAX_PAYLOAD {
+            return ERR_TOO_LONG;
+        }
+        if (total -% at) < b1_len {
+            return ERR_TRUNCATED;
+        }
+        b1_off = at;
+        at = at +% b1_len;
+        if (total -% at) < 4 {
+            return ERR_TRUNCATED;
+        }
+        b2_len = rd_u32(in payload, at);
+        at = at +% 4;
+        if b2_len > MAX_PAYLOAD {
+            return ERR_TOO_LONG;
+        }
+        if (total -% at) < b2_len {
+            return ERR_TRUNCATED;
+        }
+        b2_off = at;
+        at = at +% b2_len;
+    } else if tag == 4 {
+        if (total -% at) < 38 {
+            return ERR_TRUNCATED;
+        }
+        txn = rd_u64(in payload, at);
+        prev = rd_u64(in payload, at +% 8);
+        page = rd_u64(in payload, at +% 16);
+        undo_next = rd_u64(in payload, at +% 24);
+        slot = rd_u16(in payload, at +% 32);
+        b1_len = rd_u32(in payload, at +% 34);
+        at = at +% 38;
+        if b1_len > MAX_PAYLOAD {
+            return ERR_TOO_LONG;
+        }
+        if (total -% at) < b1_len {
+            return ERR_TRUNCATED;
+        }
+        b1_off = at;
+        at = at +% b1_len;
+    } else if tag == 5 || tag == 6 {
+        if (total -% at) < 16 {
+            return ERR_TRUNCATED;
+        }
+        txn = rd_u64(in payload, at);
+        prev = rd_u64(in payload, at +% 8);
+        at = at +% 16;
+    } else {
+        return ERR_TAG;
+    }
+
+    if at != total {
+        return ERR_TRAILING;
+    }
+    set_u64(inout meta, 0, tag);
+    set_u64(inout meta, 1, txn);
+    set_u64(inout meta, 2, prev);
+    set_u64(inout meta, 3, page);
+    set_u64(inout meta, 4, undo_next);
+    set_u64(inout meta, 5, slot);
+    set_u64(inout meta, 6, b1_off);
+    set_u64(inout meta, 7, b1_len);
+    set_u64(inout meta, 8, b2_off);
+    set_u64(inout meta, 9, b2_len);
+    0
+}
+
+// Validate WAL header bytes, excluding the CRC32C, which the caller checks.
+// Returns 1 on valid (`out[0] = seq`, `out[1] = base`), 0 on invalid.
+const HEADER_SLOT: u64 = 32;
+const HDR_SEQ_OFF: u64 = 8;
+const HDR_BASE_LSN_OFF: u64 = 16;
+const HDR_CRC_OFF: u64 = 24;
+const HDR_PAD_OFF: u64 = 28;
+const HDR_MAGIC_0: u64 = 81;
+const HDR_MAGIC_1: u64 = 82;
+const HDR_MAGIC_2: u64 = 89;
+const HDR_MAGIC_3: u64 = 87;
+const HDR_MAGIC_4: u64 = 65;
+const HDR_MAGIC_5: u64 = 76;
+const HDR_MAGIC_6: u64 = 48;
+const HDR_MAGIC_7: u64 = 49;
+
+const HDR_MAGIC_LE64: u64 = 0x31304c4157595251;
+
+pub fn decode_header(in h: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    if h.len() != HEADER_SLOT {
+        return 0;
+    }
+    if rd_u64(in h, 0) != HDR_MAGIC_LE64 {
+        return 0;
+    }
+    if rd_u32(in h, HDR_PAD_OFF) != 0 {
+        return 0;
+    }
+    if rd_u32(in h, HDR_CRC_OFF) != crc_slice_range(CRC32C_INIT, in h, 0, HDR_CRC_OFF) {
+        return 0;
+    }
+    let seq = rd_u64(in h, HDR_SEQ_OFF);
+    let base = rd_u64(in h, HDR_BASE_LSN_OFF);
+    if seq == 0 || base == 0 {
+        return 0;
+    }
+    set_u64(inout r#out, 0, seq);
+    set_u64(inout r#out, 1, base);
+    1
+}
+
+pub fn encode_header(seq: u64, base_lsn: u64, inout r#out: Slice[u8]) {
+    wr_u64(inout r#out, 0, HDR_MAGIC_LE64);
+    wr_u64(inout r#out, HDR_SEQ_OFF, seq);
+    wr_u64(inout r#out, HDR_BASE_LSN_OFF, base_lsn);
+    let crc = crc_slice_range(CRC32C_INIT, in r#out, 0, HDR_CRC_OFF);
+    wr_u32(inout r#out, HDR_CRC_OFF, crc);
+    wr_u32(inout r#out, HDR_PAD_OFF, 0);
+}
+
+// ---- Frame codec ----
+//
+// A frame is `[len u32][lsn u64][crc u32][payload; len]`; the CRC32C covers
+// the log generation, `len`, `lsn` and the payload.
+const FRAME_HEADER: u64 = 16;
+const FRAME_LSN_OFF: u64 = 4;
+const FRAME_CRC_OFF: u64 = 12;
+const U64_MAX: u64 = 18446744073709551615;
+const U64_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+// Why a scan stopped before the end of the file (`TailDefect`, 0 = none).
+const TAIL_NONE: u64 = 0;
+const TAIL_TORN_HEADER: u64 = 1;
+const TAIL_TORN_PAYLOAD: u64 = 2;
+const TAIL_OVERSIZE: u64 = 3;
+const TAIL_BAD_CHECKSUM: u64 = 4;
+const TAIL_OUT_OF_SEQUENCE: u64 = 5;
+// The last frame used LSN `u64::MAX`; the caller reports the overflow after
+// decoding the frames before it.
+const TAIL_LSN_EXHAUSTED: u64 = 6;
+
+// `scan_frames` output words: end offset, tail code, frame count, then one
+// (payload offset, payload length) pair per frame.
+const SCAN_END: u64 = 0;
+const SCAN_TAIL: u64 = 1;
+const SCAN_COUNT: u64 = 2;
+const SCAN_FRAMES: u64 = 3;
+const SCAN_FRAME_WORDS: u64 = 2;
+
+// Feeds the `width` low bytes of `v`, little endian.
+fn crc_word(crc_in: u64, v: u64, width: u64) -> u64 {
+    let mut crc = crc_in;
+    let mut rest = v;
+    let mut i: u64 = 0;
+    loop {
+        if i >= width {
+            break;
+        }
+        crc = crc32c_step(crc, rest & BYTE_MASK);
+        rest = rest >> BYTE_BITS;
+        i = i +% 1;
+    }
+    crc
+}
+
+// The finished CRC32C of `b[start..end]`, continuing from state `crc_in`.
+fn crc_slice_range(crc_in: u64, in b: Slice[u8], start: u64, end: u64) -> u64 {
+    crc32c_finish(crc32c_update(crc_in, in b, start, end))
+}
+
+// CRC32C of one frame: generation, length, LSN, then `payload[start..end]`.
+fn frame_crc(seq: u64, len: u64, lsn: u64, in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut crc = crc_word(CRC32C_INIT, seq, U64_BYTES);
+    crc = crc_word(crc, len, U32_BYTES);
+    crc = crc_word(crc, lsn, U64_BYTES);
+    crc_slice_range(crc, in b, start, end)
+}
+
+// Writes the 16-byte frame header for `payload` into `out[0..16]`.
+pub fn frame_header(seq: u64, lsn: u64, in payload: Slice[u8], inout r#out: Slice[u8]) {
+    let len = payload.len();
+    wr_u32(inout r#out, 0, len);
+    wr_u64(inout r#out, FRAME_LSN_OFF, lsn);
+    wr_u32(inout r#out, FRAME_CRC_OFF, frame_crc(seq, len, lsn, in payload, 0, len));
+}
+
+fn scan_frames_with_limit(
+    in file: Slice[u8],
+    start: u64,
+    seq: u64,
+    expected: u64,
+    max_payload: u64,
+    inout r#out: Slice[u64],
+) -> u64 {
+    let total = file.len();
+    let mut at: u64 = start;
+    let mut lsn_expected: u64 = expected;
+    let mut count: u64 = 0;
+    let mut tail: u64 = TAIL_NONE;
+    loop {
+        if at >= total {
+            break;
+        }
+        let body = at +% FRAME_HEADER;
+        if body > total {
+            tail = TAIL_TORN_HEADER;
+            break;
+        }
+        let len = rd_u32(in file, at);
+        let lsn = rd_u64(in file, at +% FRAME_LSN_OFF);
+        let crc = rd_u32(in file, at +% FRAME_CRC_OFF);
+        if len > max_payload {
+            tail = TAIL_OVERSIZE;
+            break;
+        }
+        let next = body +% len;
+        if next > total {
+            tail = TAIL_TORN_PAYLOAD;
+            break;
+        }
+        if frame_crc(seq, len, lsn, in file, body, next) != crc {
+            tail = TAIL_BAD_CHECKSUM;
+            break;
+        }
+        if lsn != lsn_expected {
+            tail = TAIL_OUT_OF_SEQUENCE;
+            break;
+        }
+        let slot = SCAN_FRAMES +% (count *% SCAN_FRAME_WORDS);
+        set_u64(inout r#out, slot, body);
+        set_u64(inout r#out, slot +% 1, len);
+        count = count +% 1;
+        at = next;
+        if lsn_expected == U64_MAX {
+            tail = TAIL_LSN_EXHAUSTED;
+            break;
+        }
+        lsn_expected = lsn_expected +% 1;
+    }
+    set_u64(inout r#out, SCAN_END, at);
+    set_u64(inout r#out, SCAN_TAIL, tail);
+    set_u64(inout r#out, SCAN_COUNT, count);
+    count
+}
+
+// Walks the frames of `file` from `start`, expecting consecutive LSNs from
+// `expected`, and stops at the first torn, oversize, mismatching or
+// out-of-sequence frame. Returns the frame count. `r#out` must hold
+// `SCAN_FRAMES + SCAN_FRAME_WORDS * (file.len() / FRAME_HEADER + 1)` words.
+pub fn scan_frames(
+    in file: Slice[u8],
+    start: u64,
+    seq: u64,
+    expected: u64,
+    inout r#out: Slice[u64],
+) -> u64 {
+    scan_frames_with_limit(in file, start, seq, expected, MAX_PAYLOAD, inout r#out)
+}
+
+pub fn scan_store_log_frames(
+    in file: Slice[u8],
+    gen: u64,
+    base: u64,
+    inout r#out: Slice[u64],
+) -> u64 {
+    scan_frames_with_limit(in file, 0, gen, base, MAX_LOG_PAYLOAD, inout r#out)
+}
+
+const RESERVE_OK: u64 = 0;
+const RESERVE_OVERFLOW: u64 = 1;
+const RESERVE_LOG_FULL: u64 = 2;
+
+pub fn check_reserve(used: u64, reserved: u64, need: u64, reserve: u64, max_bytes: u64) -> u64 {
+    let s1 = used +% reserved;
+    if s1 < used {
+        return RESERVE_OVERFLOW;
+    }
+    let s2 = s1 +% need;
+    if s2 < s1 {
+        return RESERVE_OVERFLOW;
+    }
+    let total = s2 +% reserve;
+    if total < s2 {
+        return RESERVE_OVERFLOW;
+    }
+    if total > max_bytes {
+        return RESERVE_LOG_FULL;
+    }
+    RESERVE_OK
+}
+
+const APPEND_OK: u64 = 0;
+const APPEND_LIMIT: u64 = 1;
+const APPEND_LOG_FULL: u64 = 2;
+const APPEND_OVERFLOW: u64 = 3;
+
+pub fn check_append_group(
+    in payload_lens: Slice[u64],
+    region_used: u64,
+    region_bytes: u64,
+    next_lsn: u64,
+) -> u64 {
+    let n = payload_lens.len();
+    let mut bytes: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let plen = match payload_lens.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0
+        };
+        if plen > MAX_LOG_PAYLOAD {
+            return APPEND_LIMIT;
+        }
+        let frame_bytes = FRAME_HEADER +% plen;
+        let next_bytes = bytes +% frame_bytes;
+        if next_bytes < bytes {
+            return APPEND_OVERFLOW;
+        }
+        bytes = next_bytes;
+        i = i +% 1;
+    }
+    let total_used = region_used +% bytes;
+    if total_used < region_used || total_used > region_bytes {
+        return APPEND_LOG_FULL;
+    }
+    let last_lsn = next_lsn +% n;
+    if last_lsn < next_lsn {
+        return APPEND_OVERFLOW;
+    }
+    APPEND_OK
+}
+
+pub fn prepare_append(seq: u64, next_lsn: u64, in payload: Slice[u8], inout hdr: Slice[u8]) -> u64 {
+    if payload.len() > MAX_PAYLOAD {
+        return APPEND_LIMIT;
+    }
+    let next = next_lsn +% 1;
+    if next < next_lsn {
+        return APPEND_OVERFLOW;
+    }
+    frame_header(seq, next_lsn, in payload, inout hdr);
+    APPEND_OK
+}
+
+const LOG_HEADER_BYTES_U64: u64 = 128;
+const LOG_HDR_SLOT_LEN_U64: u64 = 64;
+const LOG_HDR_SLOTS_U64: u64 = 2;
+
+pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
+    LOG_HEADER_BYTES_U64 +% (region *% region_bytes)
+}
+
+pub fn sl_header_slot_offset(hseq: u64) -> u64 {
+    (hseq % LOG_HDR_SLOTS_U64) *% LOG_HDR_SLOT_LEN_U64
+}
+
+const WAL_HEADER_BYTES_U64: u64 = 64;
+
+pub fn wal_used(end_offset: u64, buf_len: u64) -> u64 {
+    (end_offset -% WAL_HEADER_BYTES_U64) +% buf_len
+}
+
+pub fn wal_release(reserved: u64, bytes: u64) -> u64 {
+    if reserved >= bytes {
+        reserved -% bytes
+    } else {
+        0
+    }
+}
+
+pub fn wal_resume_next_lsn(base_lsn: u64, record_count: u64) -> u64 {
+    base_lsn +% record_count
+}
+
+pub fn sl_region_used(cur_end: u64, buf_len: u64) -> u64 {
+    cur_end +% buf_len
+}
+
+const WAL_TAG_PAGE_IMAGE_U64: u64 = 1;
+const WAL_TAG_INSERT_U64: u64 = 2;
+const WAL_TAG_COMPENSATION_U64: u64 = 4;
+const WAL_TAG_END_U64: u64 = 6;
+const SL_TAG_PAGE_IMAGE_U64: u64 = 1;
+const SL_TAG_PAGE_DIFF_U64: u64 = 2;
+
+pub fn wal_record_has_txn(tag: u64) -> bool {
+    tag >= WAL_TAG_INSERT_U64 && tag <= WAL_TAG_END_U64
+}
+
+pub fn wal_record_has_page(tag: u64) -> bool {
+    tag >= WAL_TAG_PAGE_IMAGE_U64 && tag <= WAL_TAG_COMPENSATION_U64
+}
+
+pub fn sl_record_has_page(tag: u64) -> bool {
+    tag == SL_TAG_PAGE_IMAGE_U64 || tag == SL_TAG_PAGE_DIFF_U64
+}
+
+const DURABLE_FRAME_HEADER_BYTES: u64 = 16;
+const DURABLE_RECORD_TAG_BYTES: u64 = 1;
+const DURABLE_RECORD_ID_BYTES: u64 = 8;
+const DURABLE_RECORD_SLOT_BYTES: u64 = 2;
+const DURABLE_RECORD_LEN_BYTES: u64 = 4;
+const DURABLE_CHANGE_IDS: u64 = 3;
+const DURABLE_UPDATE_LENS: u64 = 2;
+
+fn durable_change_frame() -> u64 {
+    let frame_and_tag = DURABLE_FRAME_HEADER_BYTES +% DURABLE_RECORD_TAG_BYTES;
+    let ids = DURABLE_CHANGE_IDS *% DURABLE_RECORD_ID_BYTES;
+    ((frame_and_tag +% ids) +% DURABLE_RECORD_SLOT_BYTES)
+}
+
+pub fn durable_clr_frame(image_len: u64) -> u64 {
+    let fixed = (durable_change_frame() +% DURABLE_RECORD_ID_BYTES) +% DURABLE_RECORD_LEN_BYTES;
+    (fixed +% image_len)
+}
+
+pub fn durable_insert_frame(image_len: u64) -> u64 {
+    (durable_change_frame() +% DURABLE_RECORD_LEN_BYTES) +% image_len
+}
+
+pub fn durable_update_frame(before_len: u64, image_len: u64) -> u64 {
+    let lens = DURABLE_UPDATE_LENS *% DURABLE_RECORD_LEN_BYTES;
+    ((durable_change_frame() +% lens) +% (before_len +% image_len))
+}

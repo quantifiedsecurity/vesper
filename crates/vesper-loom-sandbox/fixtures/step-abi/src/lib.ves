@@ -1,0 +1,212 @@
+// The types of the `vesper:sandbox/step@0.1.0` world (wit/sandbox.wit), as a
+// step component declares them, and the builder of its packed results: every
+// string and scope list of a result is a range of one `text` or `scopes`
+// table.
+
+pub copy struct Span {
+    file: u32,
+    start: u32,
+    end: u32,
+}
+
+pub copy struct DefId {
+    r#package: u32,
+    item: u32,
+}
+
+pub copy enum Delimiter {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+pub copy enum TokenKind {
+    Ident,
+    Punct,
+    IntLiteral,
+    StringLiteral,
+    Open(Delimiter),
+    Close(Delimiter),
+}
+
+pub struct Token {
+    kind: TokenKind,
+    text: String,
+    span: Span,
+    scopes: ChunkSeq[u32],
+    pre_resolved: Option[DefId],
+}
+
+pub copy enum StepKind {
+    BuildScript,
+    ProcMacro,
+    DeriveMacro,
+}
+
+pub struct Invocation {
+    protocol_version: u32,
+    step: StepKind,
+    entry: String,
+    args: ChunkSeq[String],
+    tokens: ChunkSeq[Token],
+}
+
+pub copy enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+// `slice`: a range of a packed table.
+pub copy struct Range {
+    offset: u32,
+    len: u32,
+}
+
+pub copy struct PackedToken {
+    kind: TokenKind,
+    text: Range,
+    span: Span,
+    scopes: Range,
+    pre_resolved: Option[DefId],
+}
+
+pub copy struct PackedDiagnostic {
+    severity: Severity,
+    message: Range,
+    span: Option[Span],
+}
+
+pub struct PackedResult {
+    tokens: ChunkSeq[PackedToken],
+    diagnostics: ChunkSeq[PackedDiagnostic],
+    text: ChunkSeq[u8],
+    scopes: ChunkSeq[u32],
+}
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub fn no_span() -> Span {
+    Span { file: 0, start: 0, end: 0 }
+}
+
+pub fn empty_result() -> PackedResult {
+    PackedResult {
+        tokens: ChunkSeq::new[PackedToken](),
+        diagnostics: ChunkSeq::new[PackedDiagnostic](),
+        text: ChunkSeq::new[u8](),
+        scopes: ChunkSeq::new[u32](),
+    }
+}
+
+/// Appends `text` to the text table and names the range it took.
+pub fn packed_text(inout packed: PackedResult, in text: Slice[u8]) -> Range {
+    let range = Range { offset: wrapping_u32(packed.text.len()), len: wrapping_u32(text.len()) };
+    packed.text.extend(in text);
+    range
+}
+
+/// Appends a token, its text and its scopes.
+pub fn push_token(
+    inout packed: PackedResult,
+    kind: TokenKind,
+    in text: Slice[u8],
+    span: Span,
+    in scopes: ChunkSeq[u32],
+    pre_resolved: Option[DefId],
+) {
+    let text_range = packed_text(inout packed, in text);
+    let scope_range = Range {
+        offset: wrapping_u32(packed.scopes.len()),
+        len: wrapping_u32(scopes.len()),
+    };
+    packed.scopes.extend(in scopes.as_slice());
+    packed.tokens.push(
+        PackedToken { kind, text: text_range, span, scopes: scope_range, pre_resolved },
+    );
+}
+
+/// Appends a token at no span, without scopes or a claim.
+pub fn push_word(inout packed: PackedResult, kind: TokenKind, in text: Slice[u8]) {
+    let scopes = ChunkSeq::new[u32]();
+    push_token(inout packed, kind, in text, no_span(), in scopes, Option::None);
+}
+
+pub fn push_diagnostic(inout packed: PackedResult, severity: Severity, in message: Slice[u8]) {
+    let range = packed_text(inout packed, in message);
+    packed.diagnostics.push(PackedDiagnostic { severity, message: range, span: Option::None });
+}
+
+/// A result holding one error diagnostic and nothing else.
+pub fn failure(in message: Slice[u8]) -> PackedResult {
+    let mut packed = empty_result();
+    push_diagnostic(inout packed, Severity::Error, in message);
+    packed
+}
+
+/// A raw token of the hostile results: an identifier at no span whose ranges
+/// are whatever the caller claims.
+pub fn raw_token(text: Range, scopes: Range) -> PackedToken {
+    PackedToken {
+        kind: TokenKind::Ident,
+        text,
+        span: no_span(),
+        scopes,
+        pre_resolved: Option::None,
+    }
+}
+
+pub fn filled(count: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    bytes.resize(count, byte);
+    bytes
+}
+
+pub fn is_entry(in entry: String, in name: Str) -> bool {
+    entry.as_bytes().eq(in name.as_bytes())
+}
+
+// ---- numbers --------------------------------------------------------------
+
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const PLUS: u8 = 43;
+const DECIMAL: u64 = 10;
+pub const U32_LIMIT: u64 = 4294967295;
+pub const U64_LIMIT: u64 = 18446744073709551615;
+
+/// The number `text` writes in decimal, at most `limit`, as `str::parse`
+/// reads an unsigned integer.
+pub fn parse_decimal(in text: Slice[u8], limit: u64) -> Option[u64] {
+    let start: u64 = if text.try_get(0) == Option::Some(PLUS) {
+        1
+    } else {
+        0
+    };
+    if start >= text.len() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in start..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(byte -% DIGIT_ZERO);
+        if value > (limit -% digit) / DECIMAL {
+            return Option::None;
+        }
+        value = value *% DECIMAL +% digit;
+    }
+    Option::Some(value)
+}
+
+/// The position of the first `wanted` in `text`, else its length.
+pub fn find_byte_from(in text: Slice[u8], from: u64, wanted: u8) -> u64 {
+    for i in from..text.len() {
+        if text.try_get(i) == Option::Some(wanted) {
+            return i;
+        }
+    }
+    text.len()
+}

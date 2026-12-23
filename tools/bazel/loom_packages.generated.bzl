@@ -335,6 +335,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-pulse/pool",
     "packages/vesper-pulse/pool-sys",
     "packages/vesper-pulse/uring",
+    "packages/vesper-quarry",
     "packages/vesper-quarry-catalog",
     "packages/vesper-quarry-catalog-probe",
     "packages/vesper-quarry-device",

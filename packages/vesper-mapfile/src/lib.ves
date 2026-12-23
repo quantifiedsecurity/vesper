@@ -4,10 +4,25 @@
 // or written while it is mapped: an access past a truncated end faults. Map
 // only files the program controls, and read a file instead when it does not.
 
+use @vesper/ffi::{CStr, c_str};
+use self::sys::mapfile::{
+    FileMap,
+    FileMapView,
+    MAP_PRIVATE,
+    O_RDONLY,
+    PROT_READ,
+    SEEK_END,
+    close,
+    lseek,
+    mmap,
+    munmap,
+    open,
+};
+
 // What became of `map_file`. An empty file is not mapped, since zero-length
 // mappings are not portable.
 pub linear enum MapOutcome {
-    MapOpened(FileMap),
+    MapOpened(FileMapView),
     MapEmpty,
     MapNoOpen,
     MapNoLength,
@@ -16,15 +31,19 @@ pub linear enum MapOutcome {
 }
 
 // Maps the file at `path` when it holds no more than `max_bytes`.
-pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[MapFile]] {
-    let fd = match MapFile::open(in path, MapFile::O_RDONLY, 0) {
+pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[mapfile]] {
+    match c_str(in path) {
+        Option::Some(name) => map_named(in name, max_bytes),
+        Option::None => MapOutcome::MapNoOpen,
+    }
+}
+
+fn map_named(in name: CStr, max_bytes: u64) -> MapOutcome eff [Ffi[mapfile]] {
+    let fd = match open(in name, O_RDONLY, 0) {
         Result::Ok(fd) => fd,
         Result::Err(_) => return MapOutcome::MapNoOpen,
     };
-    if fd < 0 {
-        return MapOutcome::MapNoOpen;
-    }
-    let end = MapFile::lseek(fd, 0, MapFile::SEEK_END);
+    let end = lseek(fd, 0, SEEK_END);
     let outcome = if end < 0 {
         MapOutcome::MapNoLength
     } else if wrapping_u64(end) > max_bytes {
@@ -32,16 +51,23 @@ pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[MapFi
     } else if end == 0 {
         MapOutcome::MapEmpty
     } else {
-        match MapFile::mmap(0, wrapping_u64(end), MapFile::PROT_READ, MapFile::MAP_PRIVATE, fd, 0) {
-            Some(m) => MapOutcome::MapOpened(m),
+        match mmap(0, wrapping_u64(end), PROT_READ, MAP_PRIVATE, fd, 0) {
+            // The view's `data` is the file's bytes.
+            Some(region) => handle Fail[RuntimeError] in {
+                MapOutcome::MapOpened(region.view())
+            } with {
+                return v => v,
+                raise(_, _) => MapOutcome::MapRefused,
+            },
             None => MapOutcome::MapRefused,
         }
     };
     // The mapping holds its own reference to the file.
-    MapFile::close(fd);
+    close(fd);
     outcome
 }
 
-pub fn unmap_file(sink map: FileMap) eff [Ffi[MapFile]] {
-    MapFile::munmap(sink map);
+pub fn unmap_file(sink map: FileMapView) eff [Ffi[mapfile]] {
+    let region = map.unview();
+    munmap(sink region);
 }

@@ -1,7 +1,7 @@
 //! Compile the five Vesper libraries of the port (the Loom packages
 //! packages/vesper-prism-*) into static libraries and check their committed
 //! bindings (see
-//! docs/maintenance/porting-a-crate.md).
+//! tools/warp-oracles/port-harness/src/lib.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     for (library, types) in LIBRARIES {

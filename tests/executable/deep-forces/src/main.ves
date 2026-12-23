@@ -1,0 +1,130 @@
+// Forces chains of a million lazy values in constant stack. Each link of a
+// chain is one more suspended value that a single `match` has to force.
+
+// Deep enough that one native stack frame for each link would overflow it.
+const LINKS: u64 = 1_000_000;
+
+// The manuscript's lazy stream (§13.4): `Append` and `Prefix` mark the child
+// they force first with `!`, and `Skip` returns another lazy value in tail
+// position.
+affine enum StreamList[T] {
+    Nil,
+    Cons(T, Box[StreamList[T]]),
+    lazy Append(left: !Box[StreamList[T]], right: Box[StreamList[T]]) => match left {
+        Box(StreamList::Nil) => {
+            let Box(rest) = right;
+            rest
+        },
+        Box(StreamList::Cons(head, tail)) =>
+            StreamList::Cons(head, Box::new(StreamList::Append(tail, right))),
+    },
+    lazy Prefix(head: T, rest: !Box[StreamList[T]]) => match rest {
+        Box(StreamList::Nil) => StreamList::Cons(head, Box::new(StreamList::Nil)),
+        Box(StreamList::Cons(next, tail)) =>
+            StreamList::Cons(head, Box::new(StreamList::Cons(next, tail))),
+    },
+    lazy Skip(count: u64, rest: Box[StreamList[T]]) => if count == 0 {
+        let Box(last) = rest;
+        last
+    } else {
+        StreamList::Skip(count -% 1, rest)
+    },
+}
+
+fn one() -> StreamList[u64] {
+    StreamList::Cons(1, Box::new(StreamList::Nil))
+}
+
+// `Append(Append(Append(.., one), one), one)`: each link is the `!` child of
+// the next, so forcing the whole forces every link first.
+fn left_chain(links: u64) -> StreamList[u64] {
+    let mut chain = Option::Some(one());
+    for _ in 1..links {
+        if let Option::Some(below) = replace(inout chain, Option::None) {
+            chain = Option::Some(StreamList::Append(Box::new(sink below), Box::new(one())));
+        }
+    }
+    match chain {
+        Option::Some(built) => built,
+        Option::None => one(),
+    }
+}
+
+// `Append(Nil, Append(Nil, ..))`: each body returns the next link, unforced.
+fn right_chain(links: u64) -> StreamList[u64] {
+    let mut chain = Option::Some(one());
+    for _ in 0..links {
+        if let Option::Some(below) = replace(inout chain, Option::None) {
+            chain = Option::Some(
+                StreamList::Append(Box::new(StreamList::Nil), Box::new(sink below)),
+            );
+        }
+    }
+    match chain {
+        Option::Some(built) => built,
+        Option::None => one(),
+    }
+}
+
+fn total(sink stream: StreamList[u64]) -> u64 {
+    let mut rest = Option::Some(stream);
+    let mut sum: u64 = 0;
+    loop {
+        let Option::Some(current) = replace(inout rest, Option::None) else {
+            return sum;
+        };
+        match current {
+            StreamList::Nil => {},
+            StreamList::Cons(head, Box(tail)) => {
+                sum = sum +% head;
+                rest = Option::Some(tail);
+            },
+        }
+    }
+}
+
+// `Prefix(n - 1, Prefix(n - 2, .. Prefix(1, one) ..))`: one force runs every
+// link and leaves the whole list strict, each element ahead of the older ones.
+fn prefix_chain(links: u64) -> StreamList[u64] {
+    let mut chain = Option::Some(one());
+    for i in 1..links {
+        if let Option::Some(below) = replace(inout chain, Option::None) {
+            chain = Option::Some(StreamList::Prefix(i, Box::new(sink below)));
+        }
+    }
+    match chain {
+        Option::Some(built) => built,
+        Option::None => one(),
+    }
+}
+
+// The first element. The rest of a left chain is another left chain, so reading
+// each element of it in turn takes time quadratic in its length.
+fn first(sink stream: StreamList[u64]) -> u64 {
+    match stream {
+        StreamList::Nil => 0,
+        // `rest` is named, not `_`: the native build does not free what `_`
+        // discards.
+        StreamList::Cons(head, rest) => head,
+    }
+}
+
+fn main() -> u64 {
+    if first(left_chain(LINKS)) != 1 {
+        return 1;
+    }
+    if total(right_chain(LINKS)) != 1 {
+        return 2;
+    }
+    if total(StreamList::Skip(LINKS, Box::new(one()))) != 1 {
+        return 3;
+    }
+    // 1 + 2 + .. + (LINKS - 1), and the 1 the chain starts with.
+    if total(prefix_chain(LINKS)) != LINKS *% (LINKS -% 1) / 2 +% 1 {
+        return 4;
+    }
+    if first(prefix_chain(LINKS)) != LINKS -% 1 {
+        return 5;
+    }
+    0
+}

@@ -126,7 +126,7 @@ use @vesper/wasm-backend::ir::{
     set_expr_closure,
     set_expr_handler,
 };
-use @vesper/wit-component::wit_component_sandbox_command;
+use @vesper/wit-component::{wit_component_sandbox_command, wit_component_world, world_export_names};
 use @vesper/wit-component::comp::encode as wit_encode;
 use @vesper/wit-component::wit::parse as parse_wit;
 use self::ast_lower::{
@@ -1641,7 +1641,7 @@ fn tagged_stream_graph(
         Option::None => return (Option::None, why),
     };
     if (!lw.dyn_out.vtabs.is_empty() || !lw.dyn_out.stubs.is_empty())
-        && (!stream_objects_supported(in lw.dyn_out, in lw.low.ctx.names, in lw.low.ctx.types)
+        && (!stream_objects_supported(in lw.dyn_out)
             || !lower_tagged_streams(inout lw.low.ast, inout lw.low.ctx, in lw.dyn_out, true))
     {
         return (Option::None, why);
@@ -3243,6 +3243,8 @@ pub fn stage2_compile_dir(in root_dir: Str, in out_wasm: Str, in entry_name: Str
         false,
         false,
         in "",
+        in "",
+        in "",
         DEFAULT_HEAP_PAGES,
         false,
         0,
@@ -3483,7 +3485,7 @@ fn stage2_lower_entry_impl(
         },
     };
     if (!objects.vtabs.is_empty() || !objects.stubs.is_empty())
-        && (native || !stream_objects_supported(in objects, in names_seed, in types_seed))
+        && (native || !stream_objects_supported(in objects))
     {
         let message = "boxed trait objects require a backend with vtable support";
         build_failure(in out_wasm, inout stage_log, in "typecheck", in message.as_bytes());
@@ -3675,6 +3677,8 @@ fn stage2_compile_dir_impl(
     want_syms: bool,
     want_core: bool,
     in sandbox_wit_path: Str,
+    in world_path: Str,
+    in imports_path: Str,
     heap_pages: u64,
     heap_profile: bool,
     threads: u64,
@@ -3690,6 +3694,8 @@ fn stage2_compile_dir_impl(
         want_syms,
         want_core,
         in sandbox_wit_path,
+        in world_path,
+        in imports_path,
         heap_pages,
         heap_profile,
         threads,
@@ -3716,6 +3722,8 @@ pub fn wasm_package(
         in entry,
         false,
         false,
+        in "",
+        in "",
         in "",
         DEFAULT_HEAP_PAGES,
         false,
@@ -3747,6 +3755,8 @@ pub fn wasm_library_package(
         false,
         true,
         in "",
+        in "",
+        in "",
         DEFAULT_HEAP_PAGES,
         false,
         0,
@@ -3754,6 +3764,39 @@ pub fn wasm_library_package(
         restricted,
         in ceiling,
         true,
+        inout output,
+    );
+    status == 0
+}
+
+/// A component implementing the single-export world whose WIT is at
+/// `world_path`: the package at `root` supplies the functions of the exported
+/// interface as `pub fn`s of the root module, and imports what it needs
+/// through `link wasm_import` modules, which the WIT at `imports_path` types.
+pub fn wasm_world_package(
+    in root: Str,
+    in world_path: Str,
+    in imports_path: Str,
+    restricted: bool,
+    in ceiling: ChunkSeq[u8],
+    inout output: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let (status, _) = compile_package(
+        in root,
+        in "",
+        in "",
+        false,
+        false,
+        in "",
+        in world_path,
+        in imports_path,
+        DEFAULT_HEAP_PAGES,
+        false,
+        0,
+        false,
+        restricted,
+        in ceiling,
+        false,
         inout output,
     );
     status == 0
@@ -3785,13 +3828,33 @@ fn granted(in ceiling: Slice[u8], in required: Slice[u8]) -> bool {
     false
 }
 
+// Every function the module exports stays within the ceiling.
 fn check_wasm_ceiling(
     in facts: Facts,
     in names: Names,
     in ceiling: ChunkSeq[u8],
     inout diagnostic: ChunkSeq[u8],
 ) -> bool {
-    let reference = facts.fn_sig_of(facts.entry);
+    if facts.exports.is_empty() {
+        return check_export_ceiling(in facts, facts.entry, in names, in ceiling, inout diagnostic);
+    }
+    for i in 0..facts.exports.len() {
+        let function = facts.exports.try_get(i).unwrap_or(0);
+        if !check_export_ceiling(in facts, function, in names, in ceiling, inout diagnostic) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_export_ceiling(
+    in facts: Facts,
+    function: u32,
+    in names: Names,
+    in ceiling: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8],
+) -> bool {
+    let reference = facts.fn_sig_of(function);
     if reference == 0 {
         return true;
     }
@@ -3829,6 +3892,8 @@ fn compile_package(
     want_syms: bool,
     want_core: bool,
     in sandbox_wit_path: Str,
+    in world_path: Str,
+    in imports_path: Str,
     heap_pages: u64,
     heap_profile: bool,
     threads: u64,
@@ -3840,7 +3905,8 @@ fn compile_package(
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     // A threaded module imports its memory, which no component wraps.
     let want_core = want_core || threads != 0 || library;
-    if want_core && !sandbox_wit_path.is_empty() {
+    let world = !world_path.is_empty();
+    if want_core && (world || !sandbox_wit_path.is_empty()) {
         write_err_header(
             in out_wasm,
             in "wit_component",
@@ -3849,6 +3915,31 @@ fn compile_package(
         return (6, 0);
     }
     stage_log.reserve(4096);
+    // A world names its own exports, so `entry_name` is not read.
+    let mut world_wit = ChunkSeq::new[u8]();
+    let mut imports_wit = ChunkSeq::new[u8]();
+    let mut interface = ChunkSeq::new[u8]();
+    let mut functions = ChunkSeq::new[u8]();
+    if world
+        && !read_world(
+            in world_path,
+            in imports_path,
+            inout world_wit,
+            inout imports_wit,
+            inout interface,
+            inout functions,
+        )
+    {
+        stage_log.clear();
+        stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
+        write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
+        return (6, 0);
+    }
+    let exported = match String::from_utf8(in functions.as_slice()) {
+        Option::Some(names) => names,
+        Option::None => String::new(),
+    };
+    let entry_name = if world { exported.as_str() } else { entry_name };
     let mut entry_sym: u32 = 0;
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
@@ -3869,7 +3960,8 @@ fn compile_package(
         Option::None => return fault,
     };
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
-    if library {
+    if library || world {
+        facts.export_interface = interface;
         facts.exports = entry_symbols(inout low.ctx.names, in entry_name);
         match facts.exports.try_get(0) {
             Option::Some(first) => facts.entry = first,
@@ -4107,6 +4199,33 @@ fn compile_package(
         return write_wasm(in out_wasm, in core.as_slice());
     }
     write_stage(want_syms, in out_wasm, in "wit_component", inout stage_log);
+    if world {
+        let mut component = ChunkSeq::new[u8]();
+        let mut diagnostic = ChunkSeq::new[u8]();
+        let status = wit_component_world(
+            in world_wit.as_slice(),
+            in imports_wit.as_slice(),
+            in wit.as_slice(),
+            in core.as_slice(),
+            inout component,
+            inout diagnostic,
+        );
+        if status != 0 {
+            build_failure(
+                in out_wasm,
+                inout stage_log,
+                in "wit_component",
+                in diagnostic.as_slice(),
+            );
+            return (6, status);
+        }
+        if out_wasm.is_empty() {
+            let size = component.len();
+            stage_log = component;
+            return (0, size);
+        }
+        return write_wasm(in out_wasm, in component.as_slice());
+    }
     if !sandbox_wit_path.is_empty() {
         return write_sandbox_component(
             in out_wasm,
@@ -4141,19 +4260,45 @@ fn compile_package(
     write_wasm(in out_wasm, in component.as_slice())
 }
 
+// The bytes of the file at `path`, or `None` when it cannot be read.
+fn read_wit(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path.as_bytes()))
+    } with {
+        return value => value,
+        raise(_error, _resume) => Option::None,
+    }
+}
+
+// The WIT of a world and of its imports, and the exports the world names
+// (`world_export_names`). False when either file is missing or the world is
+// not a single-export world.
+fn read_world(
+    in world_path: Str,
+    in imports_path: Str,
+    inout world: ChunkSeq[u8],
+    inout imports: ChunkSeq[u8],
+    inout interface: ChunkSeq[u8],
+    inout functions: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    world = match read_wit(in world_path) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    imports = match read_wit(in imports_path) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    world_export_names(in world.as_slice(), inout interface, inout functions)
+}
+
 fn write_sandbox_component(
     in out_wasm: Str,
     in path: Str,
     in command_wit: Slice[u8],
     in core: Slice[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
-    let source = match handle Fail[IoError] in {
-        Option::Some(read_path(in path.as_bytes()))
-    } with {
-        return value => value,
-        raise(_error, _resume) => Option::None,
-    }
-    {
+    let source = match read_wit(in path) {
         Option::Some(value) => value,
         Option::None => {
             write_err_header(
@@ -4248,6 +4393,15 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::Some(value) => value,
         Option::None => String::new(),
     };
+    // A world component (`wasm_world_package`); the entry argument is not read.
+    let world_path = match var(in "VESPER_STAGE2_WORLD_WIT") {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let imports_path = match var(in "VESPER_STAGE2_WORLD_IMPORTS") {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
     if let Option::Some(v) = var(in JOBS_ENV) {
         let jobs = threads_of(in v.as_bytes()).unwrap_or(0);
         if jobs == 0 || jobs > stage2_lanes() {
@@ -4274,6 +4428,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 want_syms,
                 want_core,
                 in sandbox_wit_path.as_str(),
+                in world_path.as_str(),
+                in imports_path.as_str(),
                 heap_pages,
                 heap_profile,
                 threads,
@@ -4287,6 +4443,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 want_syms,
                 want_core,
                 in sandbox_wit_path.as_str(),
+                in world_path.as_str(),
+                in imports_path.as_str(),
                 heap_pages,
                 heap_profile,
                 threads,
@@ -4302,6 +4460,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             want_syms,
             want_core,
             in sandbox_wit_path.as_str(),
+            in world_path.as_str(),
+            in imports_path.as_str(),
             heap_pages,
             heap_profile,
             threads,

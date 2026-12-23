@@ -81,7 +81,7 @@ file. Put task arguments after `--`.
 ```sh
 aspect ci tests aspect-unit
 aspect ci platform-tests
-aspect acceptance test-port-harness
+aspect ci test-port-abi
 aspect maintenance bazel sync-build-files -- --check
 aspect bootstrap stage2 -- which
 ```

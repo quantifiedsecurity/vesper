@@ -90,6 +90,7 @@ use self::evaluate::{
     run_test_host,
 };
 use self::mutate::run_mutate_file;
+use self::native::run_native;
 use self::options::{Options, parse_options};
 use self::property::{PropertyResult, run_property};
 use self::report::{
@@ -518,6 +519,7 @@ fn negative_case(
         cached: kept,
         has_capsule: false,
         capsule: ChunkSeq::new[u8](),
+        native: false,
     })
 }
 
@@ -559,6 +561,28 @@ enum FileStep {
     StepReported(FileReport, u64),
 }
 
+fn is_not_run(in outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::TestNotRun(_) => true,
+        _ => false,
+    }
+}
+
+// `outcome`, or, when `built`, that of the test `name` run as a built
+// program (native.ves).
+fn or_built(
+    sink outcome: Outcome,
+    built: bool,
+    in root: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if built {
+        return run_native(in root, in display, in name);
+    }
+    outcome
+}
+
 // The tests of one source: a standalone file, or a module of a loaded
 // package. `display` is the name its report shows.
 fn file_step(
@@ -568,7 +592,10 @@ fn file_step(
     packaged: bool,
     in session: HostSession,
     in entry_prefix: Slice[u8],
-) -> FileStep eff [Ffi[StdFs], Ffi[RunHost]] {
+    // The package the source belongs to, or empty: a test the evaluator
+    // cannot run is built from it (native.ves).
+    in package_root: Slice[u8],
+) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
     let original = original_text.as_bytes();
     let words = parse_for(in original_text, true);
     let count = diagnostic_count(in words);
@@ -982,6 +1009,7 @@ fn file_step(
                         cached: true,
                         has_capsule: false,
                         capsule: ChunkSeq::new[u8](),
+                        native: false,
                     });
                 },
                 PropertyResult::PropertyDone(passed, message, has_pin, pin, tape, replayable) => {
@@ -1031,6 +1059,7 @@ fn file_step(
                         cached: false,
                         has_capsule,
                         capsule,
+                        native: false,
                     });
                 },
             };
@@ -1080,6 +1109,7 @@ fn file_step(
                         cached: false,
                         has_capsule: false,
                         capsule: ChunkSeq::new[u8](),
+                        native: false,
                     });
                 },
             };
@@ -1106,6 +1136,14 @@ fn file_step(
         } else {
             run_test(in text, inout program, in entry.as_str(), o.fuel)
         };
+        let built = !package_root.is_empty() && !is_budget_gate && is_not_run(in outcome);
+        let outcome = or_built(
+            sink outcome,
+            built,
+            in package_root,
+            in display,
+            in name_bytes[entry_start..entry_end],
+        );
         match outcome {
             Outcome::TestDeclined(said) => {
                 let mut why = text_of(in "the evaluator does not run the test ");
@@ -1135,6 +1173,7 @@ fn file_step(
                     cached: false,
                     has_capsule: false,
                     capsule: ChunkSeq::new[u8](),
+                    native: false,
                 });
             },
             Outcome::TestEnded(passed, result, message) => {
@@ -1174,6 +1213,7 @@ fn file_step(
                     cached: false,
                     has_capsule: false,
                     capsule: ChunkSeq::new[u8](),
+                    native: built,
                 });
             },
         };
@@ -1190,7 +1230,7 @@ fn file_step(
 // files' (`whole`) or only the file `o.path`'s. The package is loaded with
 // its test blocks.
 fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follows: bool) -> Run
-    eff [Ffi[StdFs], Ffi[RunHost]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut plain = host_session_new();
     if o.explain {
         dh_set_explain(inout plain);
@@ -1275,6 +1315,7 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
             true,
             in session,
             in prefix.as_slice(),
+            in root,
         ) {
             FileStep::StepDeclined(why) =>
                 return declined_file(in o, in display, in why.as_slice()),
@@ -1297,7 +1338,8 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
 
 // A configured project can have only consumer tests. Anvil still has to
 // discover and pass at least one suite before the command can succeed.
-pub fn before_integration(in root: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
+pub fn before_integration(in root: Slice[u8]) -> Run
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
     let options = parse_options(in root);
     run_package(in options, in root, true, true)
 }
@@ -1551,6 +1593,7 @@ fn load_quietly(
         },
         GraphRead::GraphManifestErrors(_, _, _) => said(inout why, "its manifest has errors"),
         GraphRead::GraphLoadFailed(_) => said(inout why, "a source does not load"),
+        GraphRead::GraphSugarError(_, _, _) => said(inout why, "a sugar expansion is diagnosed"),
         GraphRead::GraphSourceLimit => said(inout why, "its sources are over the size limit"),
         GraphRead::GraphHandedBack =>
             said(inout why, "the loader handed the graph back (sugar it does not expand)"),
@@ -1592,7 +1635,8 @@ struct KeptReports {
 // file it is (`collect_files`). A file's heap is given
 // back once its report is kept, so the whole directory runs in the memory
 // of its largest file.
-fn run_directory(in o: Options) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
+fn run_directory(in o: Options) -> Run
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
     let start = o.path.as_slice();
     let found = walk_sources(in start);
     if found.declined {
@@ -1619,6 +1663,7 @@ fn run_directory(in o: Options) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
             in text.as_str(),
             false,
             in host_session_new(),
+            in "".as_bytes(),
             in "".as_bytes(),
         ) {
             FileStep::StepDeclined(why) =>
@@ -1688,7 +1733,8 @@ fn conclude_kept(
 
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
-pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
+pub fn run_unit_tests(in packed: Slice[u8]) -> Run
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
     let o = parse_options(in packed);
     if o.unsupported || o.path.is_empty() {
         return declined_run(in o, "an option or path this engine does not take");
@@ -1741,6 +1787,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
         in text.as_str(),
         false,
         in host_session_new(),
+        in "".as_bytes(),
         in "".as_bytes(),
     ) {
         FileStep::StepDeclined(why) =>

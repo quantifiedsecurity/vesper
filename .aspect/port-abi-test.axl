@@ -4,6 +4,18 @@ load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture
 
 _PLAN = "/scripts/port-abi-plan.json"
 
+# One check that passes and one that has to fail with evidence.
+_FIXTURE_PLAN = [{"checks": [
+    {"args": ["-p", "plain"]},
+    {
+        "args": ["-p", "plain", "--features", "divergent"],
+        "description": "plain port",
+        "failed": ["bytes"],
+        "passed": ["gcd"],
+        "diagnostic": "leaked memory",
+    },
+]}]
+
 def mock_port_abi(ctx, cwd, argv):
     equal(ctx.std.env.var("VESPER_PORT_COMPILER"), "fixture-compiler")
     equal(argv[:2], ["test", "--locked"])
@@ -32,21 +44,18 @@ def _test(ctx):
     workspace = fixture_workspace(ctx, "vesper-port-abi-test-")
     root, cwd = workspace.root, workspace.cwd
     script = "/scripts/windows/test-port-abi.ps1"
-    for path in [script, _PLAN, "/scripts/port-harness-plan.json"]:
-        write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
+    write_fixture(ctx, root + script, ctx.std.fs.read_to_string(workspace.source + script))
+    write_fixture(ctx, root + _PLAN, json.encode(_FIXTURE_PLAN))
     env = dict(fixture_launcher(ctx, workspace, "port-abi", ["cargo"]), VESPER_PORT_COMPILER = "fixture-compiler",
-               VESPER_PORT_HARNESS_CRATES = "all", VESPER_PORT_HARNESS_SHARD = "", VESPER_ABI_TEST_BAD_DIAGNOSTIC = "")
+               VESPER_ABI_TEST_BAD_DIAGNOSTIC = "")
 
     commands = root + "/invocations"
     aspect = ["ci", "test-port-abi"]
     ctx.std.fs.write(commands, "")
     invoke_fixture(ctx, aspect, cwd, env = env)
     expected = ctx.std.fs.read_to_string(commands)
-    equal(len(expected.splitlines()), 8)
+    equal(len(expected.splitlines()), len(_FIXTURE_PLAN[0]["checks"]))
 
-    ctx.std.fs.write(commands, "")
-    invoke_fixture(ctx, ["acceptance", "test-port-harness"], cwd, env = dict(env, VESPER_PORT_HARNESS_SCOPE = "abi"))
-    equal(ctx.std.fs.read_to_string(commands), expected)
     bad = dict(env, VESPER_ABI_TEST_BAD_DIAGNOSTIC = "1")
     contains("Divergence check", invoke_fixture(ctx, aspect, cwd, 1, bad).stderr)
     pwsh = ctx.std.process.which("pwsh")
@@ -61,7 +70,10 @@ def _test(ctx):
     ctx.std.fs.create_dir_all(historical)
     ctx.std.fs.write(historical + "/invocations", "")
     invoke_fixture(ctx, aspect, workspace.source, env = dict(env, PLATFORM_WORKSPACE = historical))
-    equal(ctx.std.fs.read_to_string(historical + "/invocations"), expected)
+    # A checkout with no plan of its own runs this checkout's.
+    own = json.decode(ctx.std.fs.read_to_string(workspace.source + _PLAN))
+    calls = [json.encode(case["args"]) for group in own for case in group["checks"]]
+    equal(ctx.std.fs.read_to_string(historical + "/invocations").splitlines(), calls)
     return 0
 
 test_port_abi_fixture = task(

@@ -1,5 +1,5 @@
 //! Compile the Vesper port into a static library and check the committed
-//! binding (see docs/maintenance/porting-a-crate.md).
+//! binding (see tools/warp-oracles/port-harness/src/lib.rs).
 //!
 //! The port is one library written as several files (`PARTS`), which this
 //! script joins into `$OUT_DIR/shard.ves` in order: the types that cross the boundary must be

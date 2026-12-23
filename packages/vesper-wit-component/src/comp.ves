@@ -43,15 +43,27 @@ use self::host::{
     lower_is_indirect,
     lower_uses_realloc,
     lower_uses_utf8,
+    needed_interfaces,
     needs_descriptor_alias,
     plan_lowerings,
     put_decimal,
     read_core,
     shim_module,
 };
+use self::imports::{
+    DECL_RESOURCE,
+    DECL_TYPE as DECLARES_TYPE,
+    DECL_USE,
+    Decl,
+    Imports,
+    decl_at,
+    interface_at,
+    no_imports,
+};
 use self::sandbox_adapter::{ADAPTER_GUEST_IMPORT, sandbox_adapter_module};
 use self::wit::{
     D_ENUM,
+    D_FLAGS,
     D_RECORD,
     D_VARIANT,
     Def,
@@ -63,9 +75,11 @@ use self::wit::{
     P_STRING,
     RUN_P3,
     SANDBOX_STEP_NAME,
+    T_BORROW,
     T_LIST,
     T_NAMED,
     T_OPTION,
+    T_OWN,
     T_PRIM,
     T_RESULT,
     T_TUPLE,
@@ -127,6 +141,7 @@ const TY_VARIANT: u8 = 113;
 const TY_LIST: u8 = 112;
 const TY_TUPLE: u8 = 111;
 const TY_ENUM: u8 = 109;
+const TY_FLAGS: u8 = 110;
 const TY_OPTION: u8 = 107;
 const TY_RESULT: u8 = 106;
 const TY_FUNC: u8 = 64;
@@ -137,6 +152,17 @@ const DECL_TYPE: u8 = 1;
 const DECL_EXPORT: u8 = 4;
 const EXPORT_PLAIN_NAME: u8 = 0;
 const EXTERN_FUNC: u8 = 1;
+// Instance type declarations of an imported interface: an alias of an outer
+// type, what an alias or an export is of, a type that equals another, and a
+// new resource type.
+const DECL_ALIAS: u8 = 2;
+const ALIAS_OUTER: u8 = 2;
+const OUTER_COUNT: u8 = 1;
+const EXTERN_TYPE: u8 = 3;
+const BOUND_EQ: u8 = 0;
+const BOUND_SUB_RESOURCE: u8 = 1;
+const TY_OWN: u8 = 105;
+const TY_BORROW: u8 = 104;
 // A function type's result: one value, or none.
 const RESULT_ONE: u8 = 0;
 const RESULT_NONE: u8 = 1;
@@ -563,6 +589,8 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
             encoder.body.push(TY_RECORD);
         } else if def.kind == D_ENUM {
             encoder.body.push(TY_ENUM);
+        } else if def.kind == D_FLAGS {
+            encoder.body.push(TY_FLAGS);
         } else {
             encoder.body.push(TY_VARIANT);
         }
@@ -822,7 +850,7 @@ fn iface_name(in wit: Wit, kind: u8, inout r#out: ChunkSeq[u8]) {
             r#out.extend(in "wasi:cli/run@0.2.0".as_bytes());
         }
     } else if wit.sandbox {
-        r#out.extend(in SANDBOX_STEP_NAME.as_bytes());
+        r#out.extend(in wit.export_name.as_slice());
     } else {
         r#out.extend(in "vesper:program/entry@0.1.0".as_bytes());
     }
@@ -939,7 +967,31 @@ pub fn encode_with_names(
     inout r#out: ChunkSeq[u8],
     keep_names: bool,
 ) -> u64 {
-    encode_component(in core, in wit, inout r#out, keep_names, SandboxEncoding::DirectComponent)
+    encode_component(
+        in core,
+        in wit,
+        in no_imports(),
+        inout r#out,
+        keep_names,
+        SandboxEncoding::DirectComponent,
+    )
+}
+
+// The component of a single-export world whose imports are `imports`.
+pub fn encode_world(
+    in core: Slice[u8],
+    in wit: Wit,
+    in imports: Imports,
+    inout r#out: ChunkSeq[u8],
+) -> u64 {
+    encode_component(
+        in core,
+        in wit,
+        in imports,
+        inout r#out,
+        true,
+        SandboxEncoding::DirectComponent,
+    )
 }
 
 pub fn encode_sandbox_adapter(
@@ -951,6 +1003,7 @@ pub fn encode_sandbox_adapter(
     encode_component(
         in core,
         in wit,
+        in no_imports(),
         inout r#out,
         keep_names,
         SandboxEncoding::LegacySandboxCommand,
@@ -963,7 +1016,14 @@ pub fn encode_sandbox_adapter_with_mode(
     inout r#out: ChunkSeq[u8],
     keep_names: bool,
 ) -> u64 {
-    encode_component(in core, in wit, inout r#out, keep_names, SandboxEncoding::ModeSandboxCommand)
+    encode_component(
+        in core,
+        in wit,
+        in no_imports(),
+        inout r#out,
+        keep_names,
+        SandboxEncoding::ModeSandboxCommand,
+    )
 }
 
 copy enum SandboxEncoding {
@@ -1307,9 +1367,282 @@ fn import_foreign(
     true
 }
 
+// The instance type being written for an imported interface: its
+// declarations, the number of them and of the types they define, the type
+// given to each `tys` row, and to each resource's `defs` row.
+struct Declared {
+    body: ChunkSeq[u8],
+    count: u64,
+    types: u32,
+    rows: ChunkSeq[u32],
+    resources: ChunkSeq[u32],
+}
+
+fn declared_new(in wit: Wit) -> Declared {
+    let mut rows = ChunkSeq::new[u32]();
+    rows.resize(wit.tys.len(), NONE32);
+    let mut resources = ChunkSeq::new[u32]();
+    resources.resize(wit.defs.len(), NONE32);
+    Declared { body: ChunkSeq::new[u8](), count: 0, types: 0, rows, resources }
+}
+
+// Adds the type declaration `deftype`; its index in the instance type.
+fn declare_type(inout declared: Declared, in deftype: ChunkSeq[u8]) -> u32 {
+    declared.body.push(DECL_TYPE);
+    declared.body.extend(in deftype.as_slice());
+    declared.count = inc(declared.count);
+    let index = declared.types;
+    declared.types = declared.types +% 1;
+    index
+}
+
+// The type index of the handle, tuple, list, option, result, record, enum or
+// variant row `ty_row`, declaring what it is made of first.
+fn declared_index(inout declared: Declared, in wit: Wit, ty_row: u32, depth: u64) -> u32 {
+    let known = at32(in declared.rows.as_slice(), widen_u64(ty_row));
+    if known != NONE32 || depth > 64 {
+        return known;
+    }
+    let ty = ty_at(in wit, ty_row);
+    let mut deftype = ChunkSeq::new[u8]();
+    if ty.kind == T_OWN || ty.kind == T_BORROW {
+        deftype.push(if ty.kind == T_OWN { TY_OWN } else { TY_BORROW });
+        uleb(inout deftype, widen_u64(at32(in declared.resources.as_slice(), ty.data)));
+    } else if ty.kind == T_TUPLE {
+        deftype.push(TY_TUPLE);
+        uleb(inout deftype, ty.elem_count);
+        for k in 0..ty.elem_count {
+            let elem = arg_at(in wit, add(ty.data, k));
+            declared_value(inout declared, in wit, elem, inc(depth), inout deftype);
+        }
+    } else if ty.kind == T_LIST || ty.kind == T_OPTION {
+        deftype.push(
+            if ty.kind == T_LIST {
+                TY_LIST
+            } else {
+                TY_OPTION
+            }
+        );
+        let elem = wrapping_u32(ty.data);
+        declared_value(inout declared, in wit, elem, inc(depth), inout deftype);
+    } else if ty.kind == T_RESULT {
+        deftype.push(TY_RESULT);
+        let ok = wrapping_u32(ty.data);
+        let err = wrapping_u32(ty.elem_count);
+        declared_optional(inout declared, in wit, ok, inc(depth), inout deftype);
+        declared_optional(inout declared, in wit, err, inc(depth), inout deftype);
+    } else {
+        let def = def_at(in wit, ty.data);
+        deftype.push(
+            if def.kind == D_RECORD {
+                TY_RECORD
+            } else if def.kind == D_ENUM {
+                TY_ENUM
+            } else if def.kind == D_FLAGS {
+                TY_FLAGS
+            } else {
+                TY_VARIANT
+            }
+        );
+        uleb(inout deftype, def.field_count);
+        for k in 0..def.field_count {
+            let field = field_at(in wit, add(def.field_start, k));
+            put_name(inout deftype, in wit, field.name_start, field.name_len);
+            if def.kind == D_RECORD {
+                declared_value(inout declared, in wit, field.ty, inc(depth), inout deftype);
+            } else if def.kind == D_VARIANT {
+                declared_optional(inout declared, in wit, field.ty, inc(depth), inout deftype);
+                // no `refines`
+                deftype.push(0);
+            }
+        }
+    }
+    let index = declare_type(inout declared, in deftype);
+    declared.rows.try_set(widen_u64(ty_row), index);
+    index
+}
+
+// Writes the value type of row `ty_row` to `out`.
+fn declared_value(
+    inout declared: Declared,
+    in wit: Wit,
+    ty_row: u32,
+    depth: u64,
+    inout r#out: ChunkSeq[u8],
+) {
+    let ty = ty_at(in wit, ty_row);
+    if ty.kind == T_PRIM {
+        r#out.push(wrapping_u8(ty.data));
+        return;
+    }
+    let index = declared_index(inout declared, in wit, ty_row, depth);
+    sleb_index(inout r#out, index);
+}
+
+fn declared_optional(
+    inout declared: Declared,
+    in wit: Wit,
+    ty_row: u32,
+    depth: u64,
+    inout r#out: ChunkSeq[u8],
+) {
+    if ty_row == NONE32 {
+        r#out.push(0);
+    } else {
+        r#out.push(1);
+        declared_value(inout declared, in wit, ty_row, depth, inout r#out);
+    }
+}
+
+// Starts the export of `decl`'s name: the caller writes what it exports.
+fn declare_export(inout declared: Declared, in wit: Wit, decl: Decl) {
+    declared.body.push(DECL_EXPORT);
+    declared.body.push(EXPORT_PLAIN_NAME);
+    put_name(inout declared.body, in wit, decl.name_start, decl.name_len);
+    declared.count = inc(declared.count);
+}
+
+// Exports `decl`'s name as a type equal to type `index`; the new type.
+fn declare_equal(inout declared: Declared, in wit: Wit, decl: Decl, index: u32) -> u32 {
+    declare_export(inout declared, in wit, decl);
+    declared.body.push(EXTERN_TYPE);
+    declared.body.push(BOUND_EQ);
+    uleb(inout declared.body, widen_u64(index));
+    let added = declared.types;
+    declared.types = declared.types +% 1;
+    added
+}
+
+// Writes `decl` of an imported interface; `outer` is the component's type a
+// `use` names.
+fn declare_decl(inout declared: Declared, in wit: Wit, decl: Decl, outer: u32) {
+    let row = wrapping_u32(decl.row);
+    if decl.kind == DECL_USE {
+        declared.body.push(DECL_ALIAS);
+        declared.body.push(SORT_TYPE);
+        declared.body.push(ALIAS_OUTER);
+        declared.body.push(OUTER_COUNT);
+        uleb(inout declared.body, widen_u64(outer));
+        declared.count = inc(declared.count);
+        let aliased = declared.types;
+        declared.types = declared.types +% 1;
+        let used = declare_equal(inout declared, in wit, decl, aliased);
+        let ty = ty_at(in wit, row);
+        if ty.kind == T_OWN {
+            declared.resources.try_set(ty.data, used);
+        } else if ty.kind != T_PRIM {
+            declared.rows.try_set(decl.row, used);
+        }
+    } else if decl.kind == DECL_RESOURCE {
+        declare_export(inout declared, in wit, decl);
+        declared.body.push(EXTERN_TYPE);
+        declared.body.push(BOUND_SUB_RESOURCE);
+        let resource = ty_at(in wit, row).data;
+        declared.resources.try_set(resource, declared.types);
+        declared.types = declared.types +% 1;
+    } else if decl.kind == DECLARES_TYPE {
+        let ty = ty_at(in wit, row);
+        let index = if ty.kind == T_PRIM {
+            let mut deftype = ChunkSeq::new[u8]();
+            deftype.push(wrapping_u8(ty.data));
+            declare_type(inout declared, in deftype)
+        } else {
+            declared_index(inout declared, in wit, row, 0)
+        };
+        let named = declare_equal(inout declared, in wit, decl, index);
+        if ty.kind != T_PRIM {
+            declared.rows.try_set(decl.row, named);
+        }
+    } else {
+        let func = func_at(in wit, decl.row);
+        let mut deftype = ChunkSeq::new[u8]();
+        deftype.push(TY_FUNC);
+        uleb(inout deftype, func.param_count);
+        for k in 0..func.param_count {
+            let param = field_at(in wit, add(func.param_start, k));
+            put_name(inout deftype, in wit, param.name_start, param.name_len);
+            declared_value(inout declared, in wit, param.ty, 0, inout deftype);
+        }
+        if func.result == NONE32 {
+            deftype.push(RESULT_NONE);
+            deftype.push(0);
+        } else {
+            deftype.push(RESULT_ONE);
+            declared_value(inout declared, in wit, func.result, 0, inout deftype);
+        }
+        let signature = declare_type(inout declared, in deftype);
+        declare_export(inout declared, in wit, decl);
+        declared.body.push(EXTERN_FUNC);
+        uleb(inout declared.body, widen_u64(signature));
+    }
+}
+
+// Imports each interface of the imports file as an instance, and records it
+// at its number from `first` on.
+fn import_interfaces(
+    inout builder.{item_count, names, r#out, section, section_id, space_counts, text}: B,
+    in imports: Imports,
+    first: u64,
+    in needed: ChunkSeq[bool],
+    inout host_insts: ChunkSeq[u32],
+) {
+    for i in 0..imports.interfaces.len() {
+        if needed.try_get(i) != Option::Some(true) {
+            continue;
+        }
+        let interface = interface_at(in imports, i);
+        let name_end = add(interface.name_start, interface.name_len);
+        // The types this interface takes from earlier ones.
+        let mut outer = ChunkSeq::new[u32]();
+        for k in 0..interface.decl_count {
+            let decl = decl_at(in imports, add(interface.decl_start, k));
+            if decl.kind != DECL_USE {
+                outer.push(NONE32);
+                continue;
+            }
+            let end = add(decl.name_start, decl.name_len);
+            let source = at32(in host_insts.as_slice(), add(first, decl.source));
+            alias_export(
+                inout builder,
+                SORT_TYPE,
+                source,
+                in imports.wit.text.as_slice()[decl.name_start..end],
+            );
+            outer.push(builder.add(NS_TYPE, in imports.wit.text.as_slice()[decl.name_start..end]));
+        }
+        let mut declared = declared_new(in imports.wit);
+        for k in 0..interface.decl_count {
+            let decl = decl_at(in imports, add(interface.decl_start, k));
+            declare_decl(inout declared, in imports.wit, decl, at32(in outer.as_slice(), k));
+        }
+        builder.item(S_TYPE);
+        builder.section.push(TY_INSTANCE);
+        uleb(inout builder.section, declared.count);
+        builder.section.extend(in declared.body.as_slice());
+        let inst_type = builder.add(
+            NS_TYPE,
+            in imports.wit.text.as_slice()[interface.name_start..name_end],
+        );
+        builder.item(S_IMPORT);
+        builder.section.push(EXPORT_PLAIN_NAME);
+        put_str(
+            inout builder.section,
+            in imports.wit.text.as_slice()[interface.name_start..name_end],
+        );
+        builder.section.push(EXTERN_INSTANCE);
+        uleb(inout builder.section, widen_u64(inst_type));
+        let host_inst = builder.add(
+            NS_INSTANCE,
+            in imports.wit.text.as_slice()[interface.name_start..name_end],
+        );
+        let recorded = host_insts.try_set(add(first, i), host_inst);
+    }
+}
+
 fn encode_component(
     in core: Slice[u8],
     in wit: Wit,
+    in imports: Imports,
     inout r#out: ChunkSeq[u8],
     keep_names: bool,
     sandbox_encoding: SandboxEncoding,
@@ -1321,18 +1654,26 @@ fn encode_component(
     let (plain_insts, instance_table) = import_hosts(inout builder, in wit);
     let mut host_insts = plain_insts;
     let mut instances = instance_table;
-    host_insts.resize(add(if_count(), wit.foreign.len()), NONE32);
-    instances.resize(add(if_count(), wit.foreign.len()), NONE32);
+    let first_imported = add(if_count(), wit.foreign.len());
+    host_insts.resize(add(first_imported, imports.interfaces.len()), NONE32);
+    instances.resize(add(first_imported, imports.interfaces.len()), NONE32);
     if !import_foreign(inout builder, in wit, inout host_insts) {
         return X_IMPORT;
     }
+    let needed = needed_interfaces(in read_core(in core), in imports);
+    import_interfaces(inout builder, in imports, first_imported, in needed, inout host_insts);
     let channel_types = channels(inout builder, in host_insts.as_slice());
     let producer_section = main_module(inout builder, in core);
     let core_info = read_core(in core);
     if !core_info.ok {
         return X_CORE;
     }
-    let Option::Some(plan) = plan_lowerings(in core_info, in host_insts.as_slice(), in wit) else {
+    let Option::Some(plan) = plan_lowerings(
+        in core_info,
+        in host_insts.as_slice(),
+        in wit,
+        in imports,
+    ) else {
         return X_IMPORT;
     };
     let mut shim_inst = NONE32;

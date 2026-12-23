@@ -1,0 +1,325 @@
+// Builds the probes of the Quarry durable store, write-ahead log, buffer pool
+// and devices and runs each on the scripts of data/*.golden, comparing what it
+// prints with the recorded transcript. $VESPER names the compiler, $VESPER_REPO
+// the repository.
+//
+// A data file is a sequence of cases: a line `@script`, the probe's script, a
+// line `@output`, and the transcript the probe must print.
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read, write};
+use @vesper-std/process::success;
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+use @vesper-test/cli::{capture_program, scratch_parent};
+use @vesper/tool-kit::print;
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const DATA_DIRECTORY: Str = "/tests/executable/quarry-storage/data/";
+const PACKAGES_DIRECTORY: Str = "/packages/";
+const SCRIPT_MARK: Str = "@script";
+const OUTPUT_MARK: Str = "@output";
+const BUILD_ARGUMENT: Str = "build";
+const OUTPUT_FLAG: Str = "-o";
+const SCRIPT_NAME: Str = "script.txt";
+// The store directory of a suite whose probe works on files, under a directory
+// of its own for each suite and case.
+const CASE_PREFIX: Str = "-case";
+const STORE_PATH: Str = "/outer/store";
+const LINE_FEED: u8 = 10;
+const NUL: u8 = 0;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+const EXIT_MATCHED: u64 = 0;
+const EXIT_DIFFERED: u64 = 1;
+
+// One probe and its recorded cases.
+copy struct Suite {
+    package: Str,
+    data: Str,
+    // Whether the probe takes a store directory before the script.
+    takes_directory: bool,
+    // The fewest cases the data file must hold.
+    least: u64,
+}
+
+const SUITES: u64 = 5;
+
+fn suite_at(i: u64) -> Suite {
+    if i == 0 {
+        Suite {
+            package: "vesper-quarry-durable-probe",
+            data: "durable.golden",
+            takes_directory: false,
+            least: 30,
+        }
+    } else if i == 1 {
+        Suite {
+            package: "vesper-quarry-wal-probe",
+            data: "wal.golden",
+            takes_directory: true,
+            least: 20,
+        }
+    } else if i == 2 {
+        Suite {
+            package: "vesper-quarry-pool-probe",
+            data: "pool.golden",
+            takes_directory: false,
+            least: 30,
+        }
+    } else if i == 3 {
+        Suite {
+            package: "vesper-quarry-sim-probe",
+            data: "sim_device.golden",
+            takes_directory: false,
+            least: 20,
+        }
+    } else {
+        Suite {
+            package: "vesper-quarry-device-probe",
+            data: "device.golden",
+            takes_directory: true,
+            least: 20,
+        }
+    }
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout text, value / DECIMAL_BASE);
+    }
+    text.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+}
+
+fn joined(in first: Str, in second: Str, in third: Str) -> String {
+    let mut r#out = String::new();
+    r#out.push_str(in first);
+    r#out.push_str(in second);
+    r#out.push_str(in third);
+    r#out
+}
+
+fn report(in what: Str, in detail: Str, number: u64) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in what.as_bytes());
+    line.extend(in detail.as_bytes());
+    line.extend(in " case ".as_bytes());
+    push_number(inout line, number);
+    line.push(LINE_FEED);
+    let _ = print(in line.as_slice());
+}
+
+fn read_file(in name: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read(in name))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn write_file(in name: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write(in name, in data);
+        true
+    } with {
+        return written => written,
+        raise(_, _) => false,
+    }
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_is(in line: Slice[u8], in mark: Str) -> bool {
+    same_bytes(in line, in mark.as_bytes())
+}
+
+fn exited_cleanly(in output: Captured) -> bool {
+    match output.completion {
+        Completion::Exited(status) => success(status),
+        _ => false,
+    }
+}
+
+// Run `binary` in `dir` with the NUL-terminated arguments `argv`.
+fn run_in(in binary: Str, in dir: Str, in repo: Str, in argv: Slice[u8]) -> Option[Captured]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let no_input = ChunkSeq::new[u8]();
+    capture_program(in binary, in dir, in repo, in argv, in no_input.as_slice())
+}
+
+fn push_argument(inout argv: ChunkSeq[u8], in argument: Str) {
+    argv.extend(in argument.as_bytes());
+    argv.push(NUL);
+}
+
+fn build_probe(in suite: Suite, in compiler: Str, in repo: Str, in dir: Str, in binary: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let package = joined(in repo, in PACKAGES_DIRECTORY, in suite.package);
+    let mut argv = ChunkSeq::new[u8]();
+    push_argument(inout argv, in BUILD_ARGUMENT);
+    push_argument(inout argv, in package.as_str());
+    push_argument(inout argv, in OUTPUT_FLAG);
+    push_argument(inout argv, in binary);
+    match run_in(in compiler, in dir, in repo, in argv.as_slice()) {
+        Option::Some(output) => exited_cleanly(in output),
+        Option::None => false,
+    }
+}
+
+fn run_case(
+    in suite: Suite,
+    in binary: Str,
+    in dir: Str,
+    in repo: Str,
+    number: u64,
+    in script: Slice[u8],
+    in expected: Slice[u8],
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let script_path = joined(in dir, in "/", in SCRIPT_NAME);
+    if !write_file(in script_path.as_str(), in script) {
+        return false;
+    }
+    let mut argv = ChunkSeq::new[u8]();
+    if suite.takes_directory {
+        argv.extend(in suite.package.as_bytes());
+        argv.extend(in CASE_PREFIX.as_bytes());
+        push_number(inout argv, number);
+        push_argument(inout argv, in STORE_PATH);
+    }
+    push_argument(inout argv, in SCRIPT_NAME);
+    match run_in(in binary, in dir, in repo, in argv.as_slice()) {
+        Option::Some(output) => {
+            exited_cleanly(in output) && same_bytes(in output.stdout_bytes.as_slice(), in expected)
+        },
+        Option::None => false,
+    }
+}
+
+// The lines of `text` without their line feeds.
+fn split_lines(in text: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in text {
+        if b == LINE_FEED {
+            lines.push(sink line);
+            line = ChunkSeq::new[u8]();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 {
+        lines.push(sink line);
+    }
+    lines
+}
+
+// Run every case of one suite; false when its probe does not build, a case
+// differs or the data file holds fewer cases than it must.
+fn replay_suite(in suite: Suite, in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = joined(in dir, in "/", in suite.package);
+    if !build_probe(in suite, in compiler, in repo, in dir, in binary.as_str()) {
+        report(in "probe does not build: ", in suite.package, 0);
+        return false;
+    }
+    let data_path = joined(in repo, in DATA_DIRECTORY, in suite.data);
+    let data = match read_file(in data_path.as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let lines = split_lines(in data.as_slice());
+    let mut script = ChunkSeq::new[u8]();
+    let mut expected = ChunkSeq::new[u8]();
+    let mut in_output = false;
+    let mut cases: u64 = 0;
+    let mut matched = true;
+    // One step past the last line, which closes the last case.
+    for i in 0..lines.len() +% 1 {
+        let ended = i == lines.len();
+        let mark = if ended {
+            true
+        } else {
+            match lines.try_get(i) {
+                Option::Some(line) => line_is(in line.as_slice(), in SCRIPT_MARK),
+                Option::None => false,
+            }
+        };
+        if mark {
+            if in_output {
+                cases = cases +% 1;
+                if !run_case(
+                    in suite,
+                    in binary.as_str(),
+                    in dir,
+                    in repo,
+                    cases,
+                    in script.as_slice(),
+                    in expected.as_slice(),
+                ) {
+                    report(in "differs: ", in suite.data, cases);
+                    matched = false;
+                }
+            }
+            in_output = false;
+            script = ChunkSeq::new[u8]();
+            expected = ChunkSeq::new[u8]();
+            continue;
+        }
+        match lines.try_get(i) {
+            Option::Some(line) => {
+                if line_is(in line.as_slice(), in OUTPUT_MARK) {
+                    in_output = true;
+                } else if in_output {
+                    expected.extend(in line.as_slice());
+                    expected.push(LINE_FEED);
+                } else {
+                    script.extend(in line.as_slice());
+                    script.push(LINE_FEED);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    matched && cases >= suite.least
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_DIFFERED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_DIFFERED,
+    };
+    let parent = scratch_parent();
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_DIFFERED,
+    };
+    let dir = path(in scratch);
+    let mut matched = true;
+    for i in 0..SUITES {
+        let suite = suite_at(i);
+        if !replay_suite(in suite, in compiler.as_str(), in repo.as_str(), in dir.as_str()) {
+            matched = false;
+        }
+    }
+    match close(sink scratch) {
+        Result::Ok(_) => {},
+        Result::Err(_) => matched = false,
+    }
+    if matched { EXIT_MATCHED } else { EXIT_DIFFERED }
+}

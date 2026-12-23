@@ -5,9 +5,6 @@ $toolRoot = Resolve-Path (Join-Path $PSScriptRoot '../..')
 $root = if ($env:PLATFORM_WORKSPACE) { Resolve-Path -LiteralPath $env:PLATFORM_WORKSPACE } else { $toolRoot }
 Push-Location $root
 try {
-    if ($env:VESPER_PORT_HARNESS_SHARD) {
-        throw 'The export ABI tier takes no shard.'
-    }
     if (!$env:VESPER_PORT_COMPILER) {
         & cargo build --locked --bin vesper
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -15,16 +12,12 @@ try {
         $env:VESPER_PORT_COMPILER = (Resolve-Path (Join-Path $target 'debug/vesper.exe')).Path
     }
 
-    $selected = if ($env:VESPER_PORT_HARNESS_CRATES) { $env:VESPER_PORT_HARNESS_CRATES -split '\s+' } else { @('all') }
     $planPath = 'scripts/port-abi-plan.json'
     if (!(Test-Path -LiteralPath $planPath -PathType Leaf)) {
         $planPath = Join-Path $toolRoot $planPath
     }
     $plan = Get-Content -Raw -LiteralPath $planPath | ConvertFrom-Json
     foreach ($group in $plan) {
-        if ('all' -notin $selected -and !($group.crates | Where-Object { $_ -cin $selected })) {
-            continue
-        }
         foreach ($check in $group.checks) {
             $cargoArgs = @('test', '--locked') + $check.args
             if (!$check.description) {
@@ -47,7 +40,7 @@ try {
             Write-Output "Detected divergent $($check.description)"
         }
     }
-    Write-Output 'export ABI tier done; ports run on Linux'
+    Write-Output 'export ABI tier done'
 } finally {
     Pop-Location
 }

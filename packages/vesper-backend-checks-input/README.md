@@ -23,8 +23,16 @@ verifiers need no Cranelift function. `@vesper/export-build` and
 Start with `build::begin`. Before dropping the typed front end, pass the
 checker context and its `@vesper/check-effects::prog::Prog` to
 `capabilities::capture`. This copies function and parameter names, records
-closure capabilities and specialization flags, and derives policies for
-the capability mode. A DetFloat function or closure requires NaN
+closure capabilities, specialization flags and each function's calls to
+functions with effects, and derives policies for the capability mode. A
+capability function with no code of its own, such as one that performs at
+its caller's handler, is verified as part of that caller. The backend marks
+the source locations of the instructions it emits for a `Realtime` function
+inside another (`SRCLOC_REALTIME` in `@vesper/check-data::util`), so for a
+caller that is a realtime root only because of that function, the realtime
+verifier checks the calls and loops of those instructions alone, handler
+clauses that run there included. The DetFloat and ConstTime verifiers treat
+such a caller as a whole. A DetFloat function or closure requires NaN
 canonicalization on the emission target.
 
 For separate front-end and emission processes, use

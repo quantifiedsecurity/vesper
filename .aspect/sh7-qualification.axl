@@ -1,46 +1,27 @@
-"""Require execution evidence from the SH7 port and executable differentials."""
+"""Require execution evidence from the SH7 executable differentials."""
 
 load("./lib/bazel_exec.axl", "executable")
-load("./lib/process.axl", "check", "command", "exit_code", "root_path")
+load("./lib/process.axl", "check", "command", "root_path")
 load("./sh7-candidate.axl", "qualify_candidate")
 load("./sh7-checkpoint.axl", "qualify_checkpoint")
 load("./sh7-verifiers.axl", "qualify_verifiers")
 
 _BACKEND = "VESPER_STAGE2_BACKEND"
 _SH7 = "sh7"
-_HARNESS = "vesper-port-harness"
 _OUTPUT = "/target/flip-gate"
 _REFERENCE = _OUTPUT + "/vesper-reference"
 _CANDIDATE = _OUTPUT + "/vesper-sh7"
 _CLI_MANIFEST = "/target/sh7/packages/vesper-cli/Loom.toml"
 _VERIFIER_PRODUCER = "/target/sh7/packages/vesper-export-build/src/verifier_source.ves"
 _VERIFIER_CONSUMER = "/target/sh7/packages/vesper-native-lib/src/verification.ves"
-_COVERAGE_TARGET = "sh7_coverage"
-_COVERAGE_TEST = "sh7_coverage_matches_rust"
-_COVERAGE_SOURCE = "/tests/sh7-coverage/case/src/lib.ves"
-_COVERAGE_DIR = "/target/sh7-check"
-_COVERAGE_OBJECTS = ["coverage.o", "positive.o", "midpoint.o", "choose.o"]
-_INPUTS = ["VESPER_PORT_BUILDER", "VESPER_EXE_BUILDER", "VESPER_PORT_COMPILER"]
+_INPUTS = ["VESPER_EXE_BUILDER", "VESPER_PORT_COMPILER"]
 # A repository gate cannot be qualified by a green developer subset.
 _SUBSETS = [
     "PLATFORM_WORKSPACE",
-    "VESPER_PORT_ONLY",
-    "STAGE2_BUILDER_PORTS",
-    "VESPER_PORT_SKIP",
-    "VESPER_PORT_HARNESS_SCOPE",
-    "VESPER_PORT_HARNESS_SHARD",
-    "VESPER_PORT_PRECOMPILED_BUILDER",
-    "VESPER_PORT_CHECK_ONLY",
-    "VESPER_PORT_BLESS",
-    "VESPER_PORT_OBJECT",
-    "CLIPPY_ARGS",
-    "VESPER_PORT_IN_COMPILER_BUILD",
     "VESPER_GOLDEN_BLESS",
     "TEST_SHARD_INDEX",
     "TEST_TOTAL_SHARDS",
 ]
-_EVIDENCE = "flip-gate differential differences=0 cases="
-_ONE_PASSED = "test result: ok. 1 passed; 0 failed; 0 ignored;"
 _PUBLISHED = "VESPER_PUBLISHED_STAGE2"
 # The WASI package JIT calls a .vsys package's native libraries through the
 # vesper:run/foreign host import: the CLI built without the denied
@@ -51,7 +32,7 @@ _WASI_HOST = "VESPER_WASI_HOST"
 _FOREIGN_CLI_TARGET = "//:cli_wasm_foreign"
 _WASI_HOST_TARGET = "//:vesper_wasi_host"
 _GOLDEN_BINARY = "VESPER_GOLDEN_BINARY"
-_USAGE = "aspect ci sh7-qualification -- preflight | ports | verifiers | checkpoint | candidate | goldens | jit | TARGET TEST"
+_USAGE = "aspect ci sh7-qualification -- preflight | verifiers | checkpoint | candidate | goldens | jit"
 
 def _require_inputs(ctx, root):
     if ctx.std.env.var(_BACKEND) != _SH7:
@@ -59,8 +40,6 @@ def _require_inputs(ctx, root):
     for name in _SUBSETS:
         if ctx.std.env.var(name):
             ctx.std.process.exit(1, "Unset %s for full SH7 qualification" % name)
-    if (ctx.std.env.var("VESPER_PORT_HARNESS_CRATES") or "all") != "all":
-        ctx.std.process.exit(1, "SH7 requires every port crate")
     env = {}
     for name in _INPUTS:
         path = ctx.std.env.var(name)
@@ -72,55 +51,16 @@ def _require_inputs(ctx, root):
             ctx.std.process.exit(1, "Missing or empty %s: %s" % (name, path))
         env[name] = path
     if len({path: True for path in env.values()}) != len(env):
-        ctx.std.process.exit(1, "Pass distinct port builder, exe builder, CLI component and reference compiler paths")
-    # Cargo starts integration tests in their package. Resolve optional
-    # tool paths here so they refer to the same files as in preflight.
+        ctx.std.process.exit(1, "Pass distinct exe builder and reference compiler paths")
+    # Later steps start in other directories. Resolve optional tool paths
+    # here so they refer to the same files as in preflight.
     path = ctx.std.env.var("VESPER_LEAN")
     if path:
         env["VESPER_LEAN"] = root_path(root, path) if "/" in path else path
-    for key in ["VESPER_PORT_WASMTIME", "WASMTIME_BIN"]:
-        path = ctx.std.env.var(key)
-        if path:
-            env["WASMTIME_BIN"] = root_path(root, path) if "/" in path else path
-            env["VESPER_PORT_WASMTIME"] = env["WASMTIME_BIN"]
-            break
-    # The port suite can also run the compiler-sized tests.
-    env["RUST_TEST_THREADS"] = "1"
+    path = ctx.std.env.var("WASMTIME_BIN")
+    if path:
+        env["WASMTIME_BIN"] = root_path(root, path) if "/" in path else path
     return env
-
-def _completed(output, name):
-    # libtest exits successfully when --exact matches zero tests. Require
-    # both the named pass and a nonempty receipt from the end of its body.
-    lines = output.splitlines()
-    receipts = [line for line in lines if line.startswith(_EVIDENCE)]
-    if len(receipts) != 1:
-        return False
-    count = receipts[0].removeprefix(_EVIDENCE)
-    return (
-        count.isdigit() and int(count) > 0 and
-        ("test " + name + " ... ok") in lines and
-        len([line for line in lines if line.startswith(_ONE_PASSED)]) == 1
-    )
-
-def _build_coverage(ctx, root, env):
-    # The builder rewrites its private copy of the input with each wrapper.
-    # Give the Rust oracle the untouched source. Reject stale objects even
-    # if a changed builder exits successfully without writing a replacement.
-    source = root + _COVERAGE_SOURCE
-    if not ctx.std.fs.exists(source):
-        ctx.std.process.exit(1, "SH7 requires the coverage builder and original fixture from #7499")
-    directory = root + _COVERAGE_DIR
-    outputs = [directory + "/" + name for name in _COVERAGE_OBJECTS]
-    for path in outputs:
-        if ctx.std.fs.exists(path):
-            ctx.std.fs.remove_file(path)
-    check(ctx, ctx.std.env.current_exe(), ["bootstrap", "sh7", "--", "coverage"], root, env)
-    for path in outputs:
-        info = ctx.std.fs.try_metadata(path)
-        if info == None or not info.is_file or not info.size:
-            ctx.std.process.exit(1, "SH7 coverage builder did not emit " + path)
-    env["VESPER_SH7_COVERAGE_DIR"] = directory
-    env["VESPER_SH7_COVERAGE_SOURCE"] = source
 
 def _qualify(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -167,10 +107,6 @@ def _qualify(ctx: TaskContext) -> int:
         if env["VESPER_PORT_COMPILER"] != root + _REFERENCE:
             ctx.std.fs.copy(env["VESPER_PORT_COMPILER"], root + _REFERENCE)
         return 0
-    if args == ["ports"]:
-        env["VESPER_SH7_COMPILER"] = root + _CANDIDATE
-        check(ctx, ctx.std.env.current_exe(), ["acceptance", "test-port-harness"], root, env)
-        return 0
     if args == ["verifiers"]:
         for required in [_VERIFIER_PRODUCER, _VERIFIER_CONSUMER]:
             if not ctx.std.fs.exists(root + required):
@@ -186,25 +122,7 @@ def _qualify(ctx: TaskContext) -> int:
         env[_GOLDEN_BINARY] = root + _CANDIDATE
         check(ctx, ctx.std.env.current_exe(), ["acceptance", "test-goldens"], root, env)
         return 0
-    if len(args) != 2:
-        ctx.std.process.exit(2, _USAGE)
-    target, name = args
-    coverage = target == _COVERAGE_TARGET and name == _COVERAGE_TEST
-    if coverage:
-        _build_coverage(ctx, root, env)
-    argv = [
-        "test", "--locked", "--release", "-p", _HARNESS, "--test", target,
-        "--", "--exact", name, "--show-output", "--format", "pretty",
-    ]
-    if coverage:
-        argv.append("--ignored")
-    result = command(ctx, "cargo", argv, root, env).stdout("piped").spawn().wait_with_output()
-    ctx.std.io.stdout.write(result.stdout)
-    if not result.status.success:
-        return exit_code(result.status)
-    if not _completed(result.stdout, name):
-        ctx.std.process.exit(1, "SH7 differential did not complete: " + name)
-    return 0
+    ctx.std.process.exit(2, _USAGE)
 
 sh7_qualification = task(
     kind = "sh7-qualification",
@@ -212,30 +130,4 @@ sh7_qualification = task(
     summary = "Run complete SH7 qualification against an independent compiler",
     implementation = _qualify,
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
-)
-
-def _test(ctx: TaskContext) -> int:
-    name = "qualifies"
-    passed = "test " + name + " ... ok"
-    success = [passed, _ONE_PASSED, _EVIDENCE + "50"]
-    if not _completed("\n".join(success), name):
-        fail("lost a complete differential")
-    for lines in [
-        ["test result: ok. 0 passed; 0 failed; 0 ignored;"],
-        ["test " + name + " ... ignored", _EVIDENCE + "1"],
-        [passed, _ONE_PASSED, "skipped: missing builder"],
-        [passed, _ONE_PASSED, _EVIDENCE + "0"],
-        [passed, _ONE_PASSED, _EVIDENCE + "x"],
-        success + [_EVIDENCE + "1"],
-        ["test another ... ok", _ONE_PASSED, _EVIDENCE + "3"],
-    ]:
-        if _completed("\n".join(lines), name):
-            fail("accepted incomplete SH7 evidence: " + str(lines))
-    return 0
-
-test_sh7_qualification = task(
-    kind = "sh7-qualification",
-    group = ["ci", "tests"],
-    summary = "Reject skipped and empty SH7 qualification runs",
-    implementation = _test,
 )

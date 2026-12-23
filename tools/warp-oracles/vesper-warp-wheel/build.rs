@@ -1,5 +1,5 @@
 //! Under `vesper-port`, compile the Vesper port into a static library and
-//! check the committed binding (see docs/maintenance/porting-a-crate.md).
+//! check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 //!
 //! The port is one library written as several files (`PARTS`), which this
 //! script joins into `$OUT_DIR/wheel.ves` in order. It is not a Loom package: the types that

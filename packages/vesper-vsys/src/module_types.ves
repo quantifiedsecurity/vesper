@@ -4,7 +4,9 @@
 // `to_raw` and `from_raw`. A `flags` is a
 // `copy struct` over its `bits`, with a lower-case function per member and the
 // set operations. A `c struct` is a `copy struct` with the declared fields; one
-// whose fields have no Vesper type, such as a pointer, is left out.
+// whose fields have no Vesper type, such as a pointer, is left out. Its
+// `zeroed` function makes the value C's `{0}` makes, unless a field's `enum`
+// has no variant for 0.
 use self::module_ir::{
     SysEnum,
     SysInt,
@@ -249,4 +251,94 @@ fn put_struct(
         put(inout text_out, ",\n");
     }
     put(inout text_out, "}\n");
+    if struct_zeroable(in ir, item) {
+        put_zeroed(inout text_out, in ir, item);
+    }
+}
+
+// The variant of `item` that holds 0, if it has one.
+fn zero_variant(in ir: SysModuleIr, item: SysEnum) -> Option[SysName] {
+    for i in 0..item.variants.count {
+        let variant = variant_at(in ir, item.variants.start +% i);
+        if variant.value.magnitude == 0 {
+            return Option::Some(variant.name);
+        }
+    }
+    Option::None
+}
+
+// Whether a field of type `ty` has a value for all-zero bytes.
+fn zeroable(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtEnum => zero_variant(in ir, enum_at(in ir, node.item)).is_some(),
+        SysTypeKind::YtStruct => struct_zeroable(in ir, struct_at(in ir, node.item)),
+        SysTypeKind::YtArray => zeroable(in ir, node.inner),
+        _ => true,
+    }
+}
+
+fn struct_zeroable(in ir: SysModuleIr, item: SysStruct) -> bool {
+    for i in 0..item.fields.count {
+        if !zeroable(in ir, field_at(in ir, item.fields.start +% i).ty) {
+            return false;
+        }
+    }
+    true
+}
+
+// The expression for the all-zero value of the zeroable type `ty`.
+fn put_zero(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, ty: u64) {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtFloat32 | SysTypeKind::YtFloat64 => put(inout text_out, "0.0"),
+        SysTypeKind::YtBool => put(inout text_out, "false"),
+        SysTypeKind::YtEnum => {
+            let item = enum_at(in ir, node.item);
+            put_name(inout text_out, in ir, item.name);
+            put(inout text_out, "::");
+            match zero_variant(in ir, item) {
+                Option::Some(name) => put_name(inout text_out, in ir, name),
+                Option::None => (),
+            }
+        },
+        SysTypeKind::YtFlags => {
+            put_name(inout text_out, in ir, enum_at(in ir, node.item).name);
+            put(inout text_out, "::");
+            put(inout text_out, EMPTY_FLAGS);
+            put(inout text_out, "()");
+        },
+        SysTypeKind::YtStruct => {
+            put_name(inout text_out, in ir, struct_at(in ir, node.item).name);
+            put(inout text_out, "::zeroed()");
+        },
+        SysTypeKind::YtArray => {
+            put(inout text_out, "[");
+            put_zero(inout text_out, in ir, node.inner);
+            put(inout text_out, "; ");
+            put_integer(inout text_out, SysInt { negative: false, magnitude: node.length });
+            put(inout text_out, "]");
+        },
+        _ => put(inout text_out, "0"),
+    }
+}
+
+// `pub fn zeroed() -> <name>` of the zeroable struct `item`.
+fn put_zeroed(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: SysStruct) {
+    put(inout text_out, "impl ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n    pub fn zeroed() -> ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n        ");
+    put_name(inout text_out, in ir, item.name);
+    put(inout text_out, " {\n");
+    for i in 0..item.fields.count {
+        let field = field_at(in ir, item.fields.start +% i);
+        put(inout text_out, "            ");
+        put_name(inout text_out, in ir, field.name);
+        put(inout text_out, ": ");
+        put_zero(inout text_out, in ir, field.ty);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, "        }\n    }\n}\n");
 }

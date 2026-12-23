@@ -3501,6 +3501,8 @@ const AMBIGUOUS_LINT_MODULE: u64 = 18446744073709551614;
 // `expand_words`' first word for an expansion, and the `import` of a
 // region whose rule the module declares itself.
 const EXPANDED: u64 = 1;
+// `expand_words`' first word for a diagnosed expansion.
+const EXPAND_DIAGNOSED: u64 = 2;
 const OWN_RULE: u64 = 18446744073709551615;
 // The expander's input numbers: four base-128 digits each.
 const DIGITS: u64 = 4;
@@ -3526,6 +3528,10 @@ struct Sg {
     places: ChunkSeq[u64],
     // Whether the expander's input numbers all fit.
     fits: bool,
+    // The words of the expansion that was diagnosed, if one was, and the
+    // `sm` row of its module.
+    diagnosed: ChunkSeq[u64],
+    diagnosed_row: u64,
 }
 
 // The root package, which `--include-tests` parses with its tests, and no
@@ -4182,6 +4188,19 @@ fn expanded_words(in text: Str, in linear: Str, tests: u64) -> ChunkSeq[u64] {
     kept
 }
 
+// The read result for the diagnosed expansion `g` holds.
+fn sugar_error(in l: Ld, in g: Sg) -> GraphRead {
+    let f = file_of(in l, sm_field(in g, g.diagnosed_row, 0));
+    let t = l.t.as_slice();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.extend(in g.diagnosed.as_slice());
+    GraphRead::GraphSugarError(
+        words,
+        copy(in t, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END)),
+        copy(in t, file_field(in l, f, 0), file_field(in l, f, FILE_DISPLAY_END)),
+    )
+}
+
 // Expands the module of `sm` row `r` (`Plan::expand`): its expanded text,
 // fresh prefix and regions. `false` when the expansion reports a
 // diagnostic, expands nothing or has a `macro`.
@@ -4209,7 +4228,12 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> b
     let words = expanded_words(in text.as_str(), in linear.as_str(), tests);
     let ws = words.as_slice();
     let mut at: u64 = 0;
-    if next_word(in ws, inout at) != EXPANDED {
+    let status = next_word(in ws, inout at);
+    if status != EXPANDED {
+        if status == EXPAND_DIAGNOSED {
+            g.diagnosed.extend(in ws);
+            g.diagnosed_row = r;
+        }
         return false;
     }
     let (es, ee) = keep_words_text(inout l, in ws, inout at);
@@ -4414,6 +4438,8 @@ fn sugar_graph(module_count: u64) -> Sg {
         holes: ChunkSeq::new[u64](),
         places: ChunkSeq::new[u64](),
         fits: true,
+        diagnosed: ChunkSeq::new[u64](),
+        diagnosed_row: NO_ROW,
     };
     for _m in 0..module_count {
         g.row_of.push(NO_ROW);
@@ -5522,6 +5548,9 @@ pub enum GraphRead {
     // The loader's error that ended the load (`Err` of
     // `packages::load_for_target`).
     GraphLoadFailed(ChunkSeq[u8]),
+    // A module's sugar expansion is diagnosed: the expander's words, the
+    // module's text, whose spans they give, and its shown path.
+    GraphSugarError(ChunkSeq[u64], ChunkSeq[u8], ChunkSeq[u8]),
     GraphSourceLimit,
     // The graph is handed back to the session's `LoadPackage`.
     GraphHandedBack,
@@ -5861,7 +5890,12 @@ fn read_graph_internal(
                     }
                 }
             },
-            Option::None => return GraphRead::GraphHandedBack,
+            Option::None => {
+                if sugars.diagnosed.is_empty() {
+                    return GraphRead::GraphHandedBack;
+                }
+                return sugar_error(in l, in sugars);
+            },
         }
     }
     keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), in tests_package);

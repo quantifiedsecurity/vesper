@@ -1,24 +1,7 @@
 // `read-directory`: a directory is read whole and its names are sorted as
 // bytes before the guest sees the first. A name that is not UTF-8 is reported
 // as an error after the others.
-use @vesper/wasmtime::{
-    ValueKind,
-    allocate,
-    boxed,
-    byte_at,
-    field_value,
-    host_error,
-    new_record,
-    new_values,
-    release,
-    set_bytes,
-    set_field_name,
-    set_option,
-    set_result,
-    bytes_at,
-    word_at,
-    write_word,
-};
+use self::sys::wasi_system::{memcmp, memcpy};
 use @vesper/host-files::{close_reader, next_entry, open_beneath, open_reader, stat_beneath};
 use @vesper/host-types::{
     ENTRY_FAILED,
@@ -29,6 +12,24 @@ use @vesper/host-types::{
     errno_of,
     error_code,
     failed,
+};
+use @vesper/wasmtime::{
+    ValueKind,
+    allocate,
+    boxed,
+    byte_at,
+    bytes_at,
+    field_value,
+    host_error,
+    new_record,
+    new_values,
+    release,
+    set_bytes,
+    set_field_name,
+    set_option,
+    set_result,
+    word_at,
+    write_word,
 };
 use self::answers::{DESCRIPTOR, DIRECTORY_STREAM, answer_error, give_ok, rep_of};
 use self::files::{descriptor, not_a_descriptor, type_name};
@@ -136,7 +137,7 @@ fn is_dot_name(name: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
 }
 
 // Whether the entry at `first` sorts before the one at `second`.
-fn before(first: u64, second: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+fn before(first: u64, second: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[wasi_system]] {
     let first_length = word_at(first +% ENTRY_LENGTH);
     let second_length = word_at(second +% ENTRY_LENGTH);
     let shared = if first_length < second_length {
@@ -144,11 +145,7 @@ fn before(first: u64, second: u64) -> bool eff [Ffi[WasmtimeMemory], Ffi[WasiSys
     } else {
         second_length
     };
-    let order = WasiSystem::memcmp(
-        word_at(first +% ENTRY_NAME),
-        word_at(second +% ENTRY_NAME),
-        shared,
-    );
+    let order = memcmp(word_at(first +% ENTRY_NAME), word_at(second +% ENTRY_NAME), shared);
     if order == 0 {
         return first_length < second_length;
     }
@@ -167,7 +164,7 @@ fn swap_entries(first: u64, second: u64) eff [Ffi[WasmtimeMemory]] {
 }
 
 // Restores the heap below `root` among the first `count` entries.
-fn sift(entries: u64, root: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+fn sift(entries: u64, root: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[wasi_system]] {
     let mut parent = root;
     while parent *% 2 +% 1 < count {
         let mut child = parent *% 2 +% 1;
@@ -186,7 +183,7 @@ fn sift(entries: u64, root: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiS
     }
 }
 
-fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[wasi_system]] {
     if count < 2 {
         return;
     }
@@ -206,7 +203,7 @@ fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[WasiSyst
 // Reads the directory behind `reader` into the listing at `listing`. False when
 // it cannot be held.
 fn collect(directory: u64, reader: u64, listing: u64) -> bool
-    eff [Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+    eff [Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let mut capacity = FIRST_ENTRIES;
     let mut entries = allocate(capacity, ENTRY_BYTES);
     write_word(listing +% LISTING_ENTRIES, entries);
@@ -227,7 +224,7 @@ fn collect(directory: u64, reader: u64, listing: u64) -> bool
                     if wider == 0 {
                         return false;
                     }
-                    WasiSystem::memcpy(wider, entries, count *% ENTRY_BYTES);
+                    memcpy(wider, entries, count *% ENTRY_BYTES);
                     release(entries);
                     entries = wider;
                     capacity = capacity *% 2;
@@ -237,7 +234,7 @@ fn collect(directory: u64, reader: u64, listing: u64) -> bool
                 if copy == 0 {
                     return false;
                 }
-                WasiSystem::memcpy(copy, name, name_length);
+                memcpy(copy, name, name_length);
                 let mut kind = next.kind;
                 if kind == 0 {
                     // The file system did not say what the entry is.
@@ -277,7 +274,7 @@ pub fn read_directory(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();

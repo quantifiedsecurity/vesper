@@ -30,6 +30,11 @@ use @vesper/run::{
     AT_FETCH_OR,
     AT_FETCH_SUB,
     AT_FETCH_XOR,
+    AT_HOLE_BLANK,
+    AT_HOLE_FIELD,
+    AT_HOLE_ROOT,
+    AT_HOLE_TAKE,
+    AT_HOLE_WRITE,
     AT_LOAD,
     AT_STORE,
     AT_SWAP,
@@ -333,10 +338,34 @@ fn atomic_code(in names: Names, name: u32) -> u64 {
     }
 }
 
-// The atomic prelude's bodies stand in for operations the evaluator intercepts.
-// The checker proves the prelude was supplied before these names are interpreted.
-fn put_atomic_table(inout words: ChunkSeq[u64], in names: Names, in program: Program) {
-    put_atomic_entries(inout words, in names, in program);
+// The code of a hole operation, or 0. Only the hole expansion declares these
+// names: a source that spells one is refused before it gets here.
+fn hole_code(in names: Names, name: u32) -> u64 {
+    if names.spells(name, in "hole_intrinsic__root".as_bytes()) {
+        AT_HOLE_ROOT
+    } else if names.spells(name, in "hole_intrinsic__write".as_bytes()) {
+        AT_HOLE_WRITE
+    } else if names.spells(name, in "hole_intrinsic__take".as_bytes()) {
+        AT_HOLE_TAKE
+    } else if names.spells(name, in "hole_intrinsic__field".as_bytes()) {
+        AT_HOLE_FIELD
+    } else if names.spells(name, in "hole_intrinsic__blank".as_bytes()) {
+        AT_HOLE_BLANK
+    } else {
+        0
+    }
+}
+
+// The atomic prelude's bodies, and the hole operations', stand in for what the
+// evaluator does itself. The checker proves the atomic prelude was supplied
+// before its names are interpreted.
+fn put_atomic_table(
+    inout words: ChunkSeq[u64],
+    in names: Names,
+    in program: Program,
+    atomic: bool,
+) {
+    put_atomic_entries(inout words, in names, in program, atomic);
     // Dynamic object vtables follow the atomic table.
     words.push(0);
 }
@@ -359,13 +388,22 @@ fn prelude_atomic_present(in ctx: Ctx) -> bool {
 
 // The interception count and one (name, operation) pair per prelude function
 // the program holds. A program without the prelude gets a zero count.
-fn put_atomic_entries(inout words: ChunkSeq[u64], in names: Names, in program: Program) {
+fn put_atomic_entries(
+    inout words: ChunkSeq[u64],
+    in names: Names,
+    in program: Program,
+    atomic: bool,
+) {
     let count_at = words.len();
     words.push(0);
     let mut count: u64 = 0;
     for f in 0..program.fn_count() {
         let name = program.function(f).name;
-        let code = atomic_code(in names, name);
+        let code = if atomic && atomic_code(in names, name) != 0 {
+            atomic_code(in names, name)
+        } else {
+            hole_code(in names, name)
+        };
         if code != 0 {
             words.push(widen_u64(name));
             words.push(code);
@@ -373,13 +411,6 @@ fn put_atomic_entries(inout words: ChunkSeq[u64], in names: Names, in program: P
         }
     }
     let ok = words.try_set(count_at, count);
-}
-
-// No atomic functions and no dynamic object vtables: the two counts that
-// precede the labelled-function table.
-fn put_empty_runtime_tables(inout words: ChunkSeq[u64]) {
-    words.push(0);
-    words.push(0);
 }
 
 // For callers that hold only Place IR, closed programs need no site rows.
@@ -555,11 +586,7 @@ fn lowered_source_words(
     inout why: u64,
 ) -> Option[ChunkSeq[u64]] {
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
-    if atomic_prelude {
-        put_atomic_table(inout words, in l.ctx.names, in l.program);
-    } else {
-        put_empty_runtime_tables(inout words);
-    }
+    put_atomic_table(inout words, in l.ctx.names, in l.program, atomic_prelude);
     put_formal_slot_labels(in l, inout words);
     Option::Some(words)
 }
@@ -671,11 +698,8 @@ pub fn checked_ir_bytes(
     match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {
         Option::Some(checked) => {
             let mut words = checked;
-            if prelude_atomic_present(in l.ctx) {
-                put_atomic_entries(inout words, in l.ctx.names, in l.program);
-            } else {
-                words.push(0);
-            }
+            let atomic = prelude_atomic_present(in l.ctx);
+            put_atomic_entries(inout words, in l.ctx.names, in l.program, atomic);
             bindings.put_vtables(inout words);
             put_formal_slot_labels(in l, inout words);
             Result::Ok(le_bytes(in words.as_slice()))
@@ -987,7 +1011,7 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
     let mut why = WHY_LOWERING;
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
     if atomic {
-        put_atomic_table(inout words, in l.ctx.names, in l.program);
+        put_atomic_table(inout words, in l.ctx.names, in l.program, atomic);
     }
     Option::Some(le_bytes(in words.as_slice()))
 }

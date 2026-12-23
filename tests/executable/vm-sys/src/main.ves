@@ -1,6 +1,7 @@
 //! `@vesper/vm-sys` on Linux and macOS. The exit status names the first check
 //! that does not hold.
 
+use @vesper/ffi::{CStr, c_str};
 use @vesper/vm-sys::{
     SUCCESS,
     advise_dontneed,
@@ -12,6 +13,7 @@ use @vesper/vm-sys::{
     read_proc_self_smaps,
     unmap,
 };
+use self::sys::probe::{EFAULT, IS_LINUX, O_RDONLY, close, load_word, open, read, store_word};
 
 const WORD_BYTES: u64 = 8;
 const FIRST_SENTINEL: u64 = 6510615555426900570;
@@ -50,28 +52,38 @@ const CHECK_ERRORS: u64 = 9;
 const CHECK_UNMAP: u64 = 10;
 const RUN_FAILED: u64 = 11;
 
-fn is_linux() -> bool { Probe::IS_LINUX != 0 }
+fn is_linux() -> bool { IS_LINUX != 0 }
 
-fn store(address: u64, value: u64) eff [Ffi[Probe]] {
-    let _ = Probe::store_word(address, in value, WORD_BYTES);
+fn store(address: u64, value: u64) eff [Ffi[probe]] {
+    let _ = store_word(address, in value, WORD_BYTES);
 }
 
-fn load(address: u64) -> u64 eff [Ffi[Probe]] {
+fn load(address: u64) -> u64 eff [Ffi[probe]] {
     let mut word: u64 = 0;
-    Probe::load_word(address, inout word, WORD_BYTES);
+    load_word(address, inout word, WORD_BYTES);
     word
 }
 
 // Whether the kernel may write a byte at `address`: reading `/dev/zero` into
 // it succeeds, or answers `EFAULT`.
-fn faults(address: u64) -> bool eff [Ffi[Probe]] {
-    let fd = match Probe::open(in ZERO_PATH.as_bytes(), Probe::O_RDONLY, 0) {
+fn faults(address: u64) -> bool eff [Ffi[probe]] {
+    match c_str(in ZERO_PATH.as_bytes()) {
+        Option::Some(path) => faults_from(in path, address),
+        Option::None => false,
+    }
+}
+
+fn faults_from(in path: CStr, address: u64) -> bool eff [Ffi[probe]] {
+    let fd = match open(in path, O_RDONLY, 0) {
         Result::Ok(fd) => fd,
         Result::Err(_) => return false,
     };
-    let (count, code) = Probe::read(fd, address, 1);
-    let _ = Probe::close(fd);
-    count < 0 && code == Probe::EFAULT
+    let answer = read(fd, address, 1);
+    let _ = close(fd);
+    match answer {
+        Result::Ok(_) => false,
+        Result::Err(failure) => wrapping_u32(widen_i64(failure.code)) == EFAULT,
+    }
 }
 
 fn contains(in bytes: Slice[u8], in wanted: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
@@ -122,7 +134,7 @@ fn range_start(address: u64) -> ChunkSeq[u8] {
 
 // Linux lists the process's mappings, the new one among them. macOS has no
 // such file.
-fn smaps_holds(address: u64) -> bool eff [Ffi[VmSys], Fail[RuntimeError]] {
+fn smaps_holds(address: u64) -> bool eff [Ffi[vm_sys], Fail[RuntimeError]] {
     match read_proc_self_smaps() {
         Result::Ok(bytes) => {
             let line = range_start(address);
@@ -136,7 +148,7 @@ fn smaps_holds(address: u64) -> bool eff [Ffi[VmSys], Fail[RuntimeError]] {
 }
 
 // The checks on a mapping of `PAGE_COUNT` pages of `page` bytes at `base`.
-fn mapped_checks(base: u64, page: u64) -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[RuntimeError]] {
+fn mapped_checks(base: u64, page: u64) -> u64 eff [Ffi[vm_sys], Ffi[probe], Fail[RuntimeError]] {
     let len = page *% PAGE_COUNT;
     let second = base +% page;
     if load(base) != 0 || load(second) != 0 {
@@ -180,7 +192,7 @@ fn mapped_checks(base: u64, page: u64) -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[
     PASSED
 }
 
-fn checks() -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[RuntimeError]] {
+fn checks() -> u64 eff [Ffi[vm_sys], Ffi[probe], Fail[RuntimeError]] {
     let page = match page_size() {
         Result::Ok(page) => page,
         Result::Err(_) => return CHECK_PAGE_SIZE,
@@ -214,7 +226,7 @@ fn checks() -> u64 eff [Ffi[VmSys], Ffi[Probe], Fail[RuntimeError]] {
     PASSED
 }
 
-pub fn main() -> u64 eff [Ffi[VmSys], Ffi[Probe]] {
+pub fn main() -> u64 eff [Ffi[vm_sys], Ffi[probe]] {
     handle Fail[RuntimeError] in {
         checks()
     } with {

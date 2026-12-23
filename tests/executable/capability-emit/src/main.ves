@@ -1,0 +1,189 @@
+// `eff [ConstDenorm]` code reads a subnormal operand, and writes a subnormal
+// result, as zero of the same sign; `to_bits` and `from_bits` keep every bit.
+// A realtime callback that performs at a handler is expanded into its caller.
+// `main` answers 0, or the number of the first check that differs.
+const SIGN: u64 = 0x8000000000000000;
+const F64_MIN_NORMAL: u64 = 4503599627370496;
+const F32_MIN_NORMAL: u32 = 8388608;
+
+@allow(unused_effect_capability)
+fn bits_mul(x: u64, y: f64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(from_bits_f64(x) * y)
+}
+
+@allow(unused_effect_capability)
+fn bits_operands(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(from_bits_f64(x) * 1e300)
+}
+
+@allow(unused_effect_capability)
+fn above_zero(x: u64) -> bool eff [Realtime, ConstDenorm] {
+    from_bits_f64(x) > 0.0
+}
+
+@allow(unused_effect_capability)
+fn bits_sqrt(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(sqrt(from_bits_f64(x)))
+}
+
+@allow(unused_effect_capability)
+fn bits_abs(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(abs(from_bits_f64(x)))
+}
+
+@allow(unused_effect_capability)
+fn bits_neg(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(-from_bits_f64(x))
+}
+
+@allow(unused_effect_capability)
+fn bits_min(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(min(from_bits_f64(x), 1.0))
+}
+
+@allow(unused_effect_capability)
+fn bits_compound(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    let mut a = from_bits_f64(x);
+    a *= 0.5;
+    to_bits_f64(a)
+}
+
+@allow(unused_effect_capability)
+fn bits_compound_add(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    let mut a = from_bits_f64(x);
+    a += from_bits_f64(F64_MIN_NORMAL);
+    to_bits_f64(a)
+}
+
+@allow(unused_effect_capability)
+fn bits_kept(x: u64) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(from_bits_f64(x))
+}
+
+@allow(unused_effect_capability)
+fn single_mul(x: u32) -> u32 eff [Realtime, ConstDenorm] {
+    to_bits_f32(from_bits_f32(x) * 0.5f32)
+}
+
+@allow(unused_effect_capability)
+fn single_above_zero(x: u32) -> bool eff [Realtime, ConstDenorm] {
+    from_bits_f32(x) > 0.0f32
+}
+
+@allow(unused_effect_capability)
+fn single_widened(x: u32) -> u64 eff [Realtime, ConstDenorm] {
+    to_bits_f64(widen_f64(from_bits_f32(x)))
+}
+
+@allow(unused_effect_capability)
+fn narrowed(x: f64) -> u32 eff [Realtime, ConstDenorm] {
+    to_bits_f32(nearest_f32(x))
+}
+
+fn plain_mul(x: u64) -> u64 {
+    to_bits_f64(from_bits_f64(x) * 0.5)
+}
+
+// The realtime bus: the host handles the callback's operations.
+linear effect RtBus {
+    fn poll_param_events(max_events: u32) -> u32;
+    fn commit_dma_output(frames: u64) -> Unit;
+}
+
+@allow(unused_effect_capability)
+fn render(frames: u64, events: u32) -> u64 eff [Realtime] {
+    if events > 0 { frames +% 1 } else { frames }
+}
+
+@allow(unused_effect_capability)
+fn callback(frames: u64) -> u64 eff [Realtime, RtBus] {
+    let events = RtBus::poll_param_events(32);
+    let filled = render(frames, events);
+    RtBus::commit_dma_output(filled);
+    filled
+}
+
+// Not realtime itself: the callback's capability reaches `main` through it.
+fn serve(frames: u64) -> u64 eff [RtBus] {
+    callback(frames)
+}
+
+@allow(unused_effect_capability)
+fn count(n: u32) -> u32 eff [Realtime] {
+    if n > 4 { 4 } else { n }
+}
+
+// The function holding the handler is not realtime code: only what it expands
+// from `callback` is, so it may loop and allocate around it.
+@allow(demote_alloc_to_region)
+fn bus() -> u64 {
+    let mut answers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut total: u64 = 0;
+    for _ in 0..3 {
+        let answer = handle RtBus in {
+            serve(63)
+        } with {
+            return value => value,
+            poll_param_events(max_events, resume) => resume(count(max_events)),
+            commit_dma_output(frames, resume) => resume(()),
+        };
+        total = total +% answer;
+        answers.push(answer);
+    }
+    total +% answers.len()
+}
+
+fn main() -> u64 {
+    if bits_mul(F64_MIN_NORMAL, 0.5) != 0 {
+        return 1;
+    }
+    if bits_mul(F64_MIN_NORMAL | SIGN, 0.5) != SIGN {
+        return 2;
+    }
+    if bits_operands(1) != 0 {
+        return 3;
+    }
+    if above_zero(1) {
+        return 4;
+    }
+    if bits_sqrt(1) != 0 {
+        return 5;
+    }
+    if bits_abs(SIGN | 1) != 0 {
+        return 6;
+    }
+    if bits_neg(1) != SIGN {
+        return 7;
+    }
+    if bits_min(1) != 0 {
+        return 8;
+    }
+    if bits_compound(F64_MIN_NORMAL) != 0 {
+        return 10;
+    }
+    if bits_compound_add(1) != F64_MIN_NORMAL {
+        return 11;
+    }
+    if bits_kept(1) != 1 {
+        return 12;
+    }
+    if single_mul(F32_MIN_NORMAL) != 0 {
+        return 13;
+    }
+    if single_above_zero(1) {
+        return 14;
+    }
+    if single_widened(1) != 0 {
+        return 15;
+    }
+    if narrowed(1e-40) != 0 {
+        return 16;
+    }
+    if plain_mul(F64_MIN_NORMAL) == 0 {
+        return 17;
+    }
+    if bus() != 195 {
+        return 18;
+    }
+    0
+}

@@ -1062,8 +1062,10 @@ impl Gen {
         // values that are tags, as the top-level graph's (`body_plan`).
         let outer_lane = self.fn_lane;
         self.fn_lane = outer_lane || self.graph_inlines(self.program.function(fi));
+        let outer_denorm = self.denorm;
         let ok = self.body_nested_words(fi, base, in top, inout builtin_calls, inout words);
         self.fn_lane = outer_lane;
+        self.denorm = outer_denorm;
         self.nested_depth = self.nested_depth -% 1;
         swap(inout outer_tmc, inout self.tmc);
         self.tmc_flag = outer_tmc_flag;
@@ -1071,6 +1073,13 @@ impl Gen {
         swap(inout outer, inout self.sp);
         self.fi = saved_fi;
         if ok {
+            words.push(
+                if self.body_declares_realtime(fi) {
+                    1
+                } else {
+                    0
+                }
+            );
             o.push(words.len());
             o.extend(in words.as_slice());
         }
@@ -1088,6 +1097,11 @@ impl Gen {
     ) -> bool {
         let f = self.program.function(fi);
         let mut h = self.body_header(f);
+        // A closure or handler graph is part of the enclosing function's
+        // body; a function expanded here keeps its own row's float mode.
+        self.denorm = h.denorm
+            || (self.denorm
+                && self.ctx.names.has_prefix(f.name, in HANDLER_GRAPH_PREFIX.as_bytes()));
         if !h.plain || f.bc == 0 || !self.body_trailer_supported(f) {
             return self.handle_refused(HANDLE_NESTED_SHAPE);
         }
@@ -1108,13 +1122,32 @@ impl Gen {
         if !self.body_drop_slots(f, in h, inout owned) {
             owned.clear();
         }
-        // A handled body or clause shares its parameters with its function; only
-        // a function inlined for its handler effects owns its `sink` parameters.
+        // A handled body or clause shares its parameters with its function, and a
+        // closure borrows its captures, its first parameters; only a function
+        // inlined for its handler effects owns its `sink` parameters.
+        let mut shared: u64 = 0;
         if self.ctx.names.has_prefix(f.name, in HANDLER_GRAPH_PREFIX.as_bytes()) {
+            shared = h.params.len();
+        } else if self.ctx.names.has_prefix(f.name, in CLOSURE_GRAPH_PREFIX.as_bytes()) {
+            let captured = closure_captured_in(in self.inline_by_name, f.name);
+            shared = if captured == NONE64 {
+                h.params.len()
+            } else {
+                captured
+            };
+        }
+        if shared != 0 {
             let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for k in 0..owned.len() {
-                if !self.body_is_param(in h, u64_at(in owned, k)) {
-                    kept.push(u64_at(in owned, k));
+                let name = u64_at(in owned, k);
+                let mut lent = false;
+                for j in 0..shared {
+                    if u64_at(in h.params, j) == name {
+                        lent = true;
+                    }
+                }
+                if !lent {
+                    kept.push(name);
                 }
             }
             swap(inout kept, inout owned);
@@ -2419,8 +2452,8 @@ fn env_lookup(in env: ChunkSeq[u64], name: u64) -> u64 {
 }
 
 // A `Bind`'s pattern word, and a `Pat::Bind` pattern's name.
-const BIND_PATTERN: u64 = 1;
-const BIND_NAME: u64 = 4;
+pub const BIND_PATTERN: u64 = 1;
+pub const BIND_NAME: u64 = 4;
 
 // `native::bound_once`: the value the one `let` of local `name` in graph `f`
 // binds, or NONE64 when the graph binds it any other way, more than once, or

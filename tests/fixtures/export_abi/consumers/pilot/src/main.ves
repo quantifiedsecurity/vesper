@@ -1,0 +1,186 @@
+// The export ABI v1 pilot through the C ABI: scalars by value, aggregates and
+// options by pointer, results through a leading result pointer and `Fail`
+// through a trailing record whose first word is the status.
+use @t/export-abi-memory::{block, pair, peek, poke, triple};
+
+// Tags of `Shape` and `Option`, and the words of the largest values.
+const SHAPE_EMPTY: u64 = 0;
+const SHAPE_SQUARE: u64 = 1;
+const SHAPE_RECT: u64 = 2;
+const NONE: u64 = 0;
+const SOME: u64 = 1;
+const RESULT_WORDS: u64 = 4;
+const FAIL_WORDS: u64 = 4;
+const OK: u64 = 0;
+// The `Fail`s of `ratio`, in its row's order.
+const RATIO_OVERFLOW: u64 = 1;
+const RATIO_RUNTIME: u64 = 2;
+const MIN_I64: i64 = -9223372036854775808;
+const MAX_I64: u64 = 9223372036854775807;
+const MAX_U64: u64 = 18446744073709551615;
+
+fn signed(value: i64) -> u64 {
+    wrapping_u64(value)
+}
+
+// `area` of the shape `(tag, first, second)`, and its `Fail` status.
+fn area(tag: u64, first: u64, second: u64) -> (u64, u64) eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = PilotLib::vesper_pilot_area(triple(tag, first, second), fail);
+    (value, peek(fail, 0))
+}
+
+fn midpoint(px: u64, py: u64, qx: u64, qy: u64) -> (u64, u64, u64)
+    eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let result = block(RESULT_WORDS);
+    let fail = block(FAIL_WORDS);
+    let _ = PilotLib::vesper_pilot_midpoint(result, pair(px, py), pair(qx, qy), fail);
+    (peek(result, 0), peek(result, 1), peek(fail, 0))
+}
+
+fn ratio(a: u64, b: u64) -> (u64, u64) eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = PilotLib::vesper_pilot_ratio(a, b, fail);
+    (value, peek(fail, 0))
+}
+
+fn add_i8(a: i64, b: i64) -> (u64, u64) eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = PilotLib::vesper_pilot_add_i8(signed(a), signed(b), fail);
+    (value, peek(fail, 0))
+}
+
+fn sum_u16(a: u64, b: u64) -> (u64, u64) eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = PilotLib::vesper_pilot_sum_u16(a, b, fail);
+    (value, peek(fail, 0))
+}
+
+fn first_some(a_tag: u64, a: u64, b_tag: u64, b: u64) -> (u64, u64)
+    eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let result = block(RESULT_WORDS);
+    let _ = PilotLib::vesper_pilot_first_some(result, pair(a_tag, a), pair(b_tag, b));
+    (peek(result, 0), peek(result, 1))
+}
+
+fn collatz(n: u64) -> (u64, u64) eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let value = PilotLib::vesper_pilot_collatz_steps(n, fail);
+    (value, peek(fail, 0))
+}
+
+fn gcd_matches_euclid() -> bool eff [Ffi[PilotLib]] {
+    PilotLib::vesper_pilot_gcd(0, 0) == 0
+        && PilotLib::vesper_pilot_gcd(12, 18) == 6
+        && PilotLib::vesper_pilot_gcd(17, 5) == 1
+        && PilotLib::vesper_pilot_gcd(MAX_U64, 3) == 3
+        && PilotLib::vesper_pilot_gcd(1099511627776, 1048576) == 1048576
+}
+
+fn clamp_and_bounds() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let low = signed(MIN_I64);
+    let clamped = PilotLib::vesper_pilot_clamp(5, 0, 10) == 5
+        && PilotLib::vesper_pilot_clamp(signed(-5), 0, 10) == 0
+        && PilotLib::vesper_pilot_clamp(50, 0, 10) == 10
+        && PilotLib::vesper_pilot_clamp(low, low, MAX_I64) == low;
+    let result = block(RESULT_WORDS);
+    let _ = PilotLib::vesper_pilot_bounds(result, 3, signed(-4));
+    let near = peek(result, 0) == signed(-4) && peek(result, 1) == 3;
+    let _ = PilotLib::vesper_pilot_bounds(result, MAX_I64, low);
+    clamped && near && peek(result, 0) == low && peek(result, 1) == MAX_I64
+}
+
+fn structs_cross() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (x, y, status) = midpoint(2, signed(-8), 10, 3);
+    let (_, _, far) = midpoint(MAX_I64, 0, MAX_I64, 0);
+    x == 6 && y == signed(-2) && status == OK && far != OK
+}
+
+fn enums_cross() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (empty, s0) = area(SHAPE_EMPTY, 0, 0);
+    let (square, s1) = area(SHAPE_SQUARE, signed(-7), 0);
+    let (rect, s2) = area(SHAPE_RECT, 3, 5);
+    let (_, too_big) = area(SHAPE_SQUARE, 4294967296, 0);
+    empty == 0 && square == 49 && rect == 15 && s0 == OK && s1 == OK && s2 == OK && too_big != OK
+}
+
+fn fail_types_map_to_statuses() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (q, s0) = ratio(7, 2);
+    let (n, s1) = ratio(signed(-7), 2);
+    let (_, zero) = ratio(1, 0);
+    let (_, overflow) = ratio(signed(MIN_I64), signed(-1));
+    q == 3
+        && s0 == OK
+        && n == signed(-3)
+        && s1 == OK
+        && zero == RATIO_RUNTIME
+        && overflow == RATIO_OVERFLOW
+}
+
+fn narrow_kinds_cross() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (min, s0) = add_i8(-100, -28);
+    let (_, under) = add_i8(-100, -29);
+    let (max, s1) = add_i8(100, 27);
+    let (two, s2) = add_i8(-1, -1);
+    let (sum, s3) = sum_u16(65000, 535);
+    let (_, over) = sum_u16(65000, 536);
+    min == signed(-128)
+        && s0 == OK
+        && under != OK
+        && max == 127
+        && s1 == OK
+        && two == signed(-2)
+        && s2 == OK
+        && sum == 65535
+        && s3 == OK
+        && over != OK
+}
+
+fn bytes_and_booleans() -> bool eff [Ffi[PilotLib]] {
+    let mut same = true;
+    for c in 0..256 {
+        let digit: u64 = if c >= 48 && c <= 57 { 1 } else { 0 };
+        if PilotLib::vesper_pilot_is_digit(wrapping_u64(c)) != digit {
+            same = false;
+        }
+    }
+    same
+}
+
+fn options_cross() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (t0, v0) = first_some(SOME, 1, SOME, 2);
+    let (t1, v1) = first_some(NONE, 0, SOME, 4294967295);
+    let (t2, _) = first_some(NONE, 0, NONE, 0);
+    t0 == SOME && v0 == 1 && t1 == SOME && v1 == 4294967295 && t2 == NONE
+}
+
+fn recursion_and_checked_arithmetic() -> bool eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    let (one, s0) = collatz(1);
+    let (long, s1) = collatz(27);
+    let (_, overflow) = collatz(MAX_U64);
+    one == 0 && s0 == OK && long == 111 && s1 == OK && overflow != OK
+}
+
+pub fn main() -> u64 eff [Ffi[PilotLib], Ffi[AbiMemory]] {
+    if !gcd_matches_euclid() {
+        1
+    } else if !clamp_and_bounds() {
+        2
+    } else if !structs_cross() {
+        3
+    } else if !enums_cross() {
+        4
+    } else if !fail_types_map_to_statuses() {
+        5
+    } else if !narrow_kinds_cross() {
+        6
+    } else if !bytes_and_booleans() {
+        7
+    } else if !options_cross() {
+        8
+    } else if !recursion_and_checked_arithmetic() {
+        9
+    } else {
+        0
+    }
+}

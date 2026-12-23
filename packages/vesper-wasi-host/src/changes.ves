@@ -3,6 +3,39 @@
 // last component beneath the descriptor, then acts on that one name, so no
 // link along the way leads outside. The path is split, and each call checked,
 // as `wasmtime-wasi` does it.
+use self::sys::wasi_system::{memcpy, strlen};
+use @vesper/host-files::{
+    close_file,
+    duplicate,
+    hard_link,
+    make_directory,
+    make_symlink,
+    open_beneath,
+    read_link,
+    remove_directory as remove_directory_in,
+    remove_file,
+    rename_at,
+    set_link_times,
+    set_times_beneath,
+    starts_at_root,
+    stat_beneath,
+};
+use @vesper/host-types::{
+    INVALID_ARGUMENT,
+    MODE_DIRECTORY,
+    MODE_SYMLINK,
+    NOT_DIRECTORY,
+    NOT_PERMITTED,
+    NO_ENTRY,
+    NO_MEMORY,
+    OVERFLOW,
+    O_DIRECTORY,
+    O_NOFOLLOW,
+    O_PATH,
+    errno_of,
+    error_code,
+    failed,
+};
 use @vesper/wasmtime::{
     ValueKind,
     allocate,
@@ -21,37 +54,6 @@ use @vesper/wasmtime::{
     word_at,
     write_byte,
     write_word,
-};
-use @vesper/host-files::{
-    close_file,
-    duplicate,
-    hard_link,
-    make_directory,
-    make_symlink,
-    open_beneath,
-    read_link,
-    remove_directory as remove_directory_in,
-    remove_file,
-    rename_at,
-    set_link_times,
-    set_times_beneath,
-    stat_beneath,
-};
-use @vesper/host-types::{
-    INVALID_ARGUMENT,
-    MODE_DIRECTORY,
-    MODE_SYMLINK,
-    NOT_DIRECTORY,
-    NOT_PERMITTED,
-    NO_ENTRY,
-    NO_MEMORY,
-    OVERFLOW,
-    O_DIRECTORY,
-    O_NOFOLLOW,
-    O_PATH,
-    errno_of,
-    error_code,
-    failed,
 };
 use self::answers::{answer_error, answer_status};
 use self::files::{descriptor, has_flag, is_named, not_a_descriptor, text_address, text_length};
@@ -150,7 +152,7 @@ fn is_parent_name(address: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
 // Splits the path of `length` bytes at `address`, beneath `root`. A path that
 // ends in `/`, `/.` or `..` is itself the directory, and its name is `.`.
 fn place(root: u64, address: u64, length: u64) -> Place
-    eff [Ffi[HostFiles], Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
+    eff [Ffi[HostFiles], Ffi[wasi_system], Ffi[WasmtimeMemory]] {
     if length == 0 {
         return refused(NO_ENTRY);
     }
@@ -228,7 +230,7 @@ pub fn create_directory_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -259,7 +261,7 @@ pub fn unlink_file_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -288,7 +290,7 @@ fn kind_at(directory: u64, name: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMe
 // Removes the directory at the path. A trailing slash names the directory
 // itself, and never follows a link.
 fn remove_directory(root: u64, address: u64, length: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     if ends_in_slash(address, length) {
         let plain = place(root, address, without_slashes(address, length));
         if plain.errno == 0 {
@@ -322,7 +324,7 @@ pub fn remove_directory_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -344,18 +346,18 @@ pub fn remove_directory_at(
 
 // A trailing slash on either path requires the source to be a directory: the
 // kernel checks that of a source name that ends in one.
-fn with_slash(name: u64) -> u64 eff [Ffi[WasiSystem], Ffi[WasmtimeMemory]] {
-    let length = WasiSystem::strlen(name);
+fn with_slash(name: u64) -> u64 eff [Ffi[wasi_system], Ffi[WasmtimeMemory]] {
+    let length = strlen(name);
     let copy = allocate(length +% 2, 1);
     if copy != 0 {
-        WasiSystem::memcpy(copy, name, length);
+        memcpy(copy, name, length);
         write_byte(copy +% length, SLASH);
     }
     copy
 }
 
 fn rename_between(old_root: u64, old: u64, new_root: u64, new: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let old_address = text_address(old);
     let new_address = text_address(new);
     let old_length = text_length(old);
@@ -396,7 +398,7 @@ pub fn rename(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     let target = descriptor(data, context, value_at(args, RENAME_TO));
     if entry == 0 || target == 0 {
@@ -425,7 +427,7 @@ pub fn link_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     let target = descriptor(data, context, value_at(args, LINK_TO));
     if entry == 0 || target == 0 {
@@ -458,11 +460,6 @@ pub fn link_at(
     0
 }
 
-// Whether the text starts at the root of the file system.
-fn is_absolute(address: u64, length: u64) -> bool eff [Ffi[WasmtimeMemory]] {
-    length != 0 && byte_at(address) == SLASH
-}
-
 pub fn symlink_at(
     data: u64,
     context: u64,
@@ -471,7 +468,7 @@ pub fn symlink_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -484,7 +481,7 @@ pub fn symlink_at(
     let pointed = value_at(args, SYMLINK_TARGET);
     let address = text_address(pointed);
     let length = text_length(pointed);
-    if is_absolute(address, length) {
+    if starts_at_root(address, length) {
         answer_error(results, error_code(NOT_PERMITTED));
         return 0;
     }
@@ -507,7 +504,7 @@ pub fn symlink_at(
 
 // `ok(target)`, but nothing that would name a path of the host's.
 fn answer_target(buffer: u64, count: u64, results: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    if is_absolute(buffer, count) {
+    if starts_at_root(buffer, count) {
         answer_error(results, error_code(NOT_PERMITTED));
     } else if !valid_utf8(buffer, count) {
         answer_error(results, "illegal-byte-sequence");
@@ -528,7 +525,7 @@ pub fn readlink_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -601,7 +598,7 @@ pub fn set_times_at(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let entry = descriptor(data, context, args);
     if entry == 0 {
         return not_a_descriptor();
@@ -633,7 +630,7 @@ pub fn set_times_at(
 }
 
 fn set_times_of_path(root: u64, path: u64, follow: bool, times: u64, results: u64)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[WasiSystem]] {
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let address = text_address(path);
     let length = text_length(path);
     if follow {

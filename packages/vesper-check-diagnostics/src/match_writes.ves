@@ -1,0 +1,533 @@
+// `match inout e` lets an arm write a payload of `e` through the name its
+// pattern binds. Lean has no places, so the extraction reads each such arm with
+// the write spelled out (the partial prism of manuscript 9.2): the arm runs on
+// a mutable local and the matched place takes the rebuilt value afterwards.
+//
+//   match inout s {                 match s {
+//       Slot::Full(n) => BODY,          Slot::Full(n) => {
+//       ..                                  let mut n = n;
+//   }                                       let vesper_arm_0 = { BODY };
+//                                           s = Slot::Full(n);
+//                                           vesper_arm_0
+//                                       },
+//                                       ..
+//                                   }
+//
+// The rewritten text is only for the lowering input: the front end has already
+// checked the module as written. The write-back happens when the arm ends, so
+// an arm is modelled only where nothing can see the matched place before that:
+// the arm does not name it or leave early, and its function declares no effect
+// row and handles none. Any other module is answered `Unmodelled` and is not
+// extracted.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    Ast,
+    EX_FIELD,
+    EX_NAME,
+    FnNode,
+    MATCH_INOUT,
+    PAT_CONSTRUCTOR,
+    PAT_RANGE,
+    expr_at,
+    list_at,
+    list_len,
+    pat_at,
+};
+use @vesper/ast::generators::{EX_MATCH, PAT_BIND, PAT_LITERAL, PAT_TUPLE, PAT_WILD};
+use @vesper/ast::lower::lower_surface_source;
+use @vesper/check-collect::name_text;
+use @vesper/check-data::names::{OR_PATTERN, PATTERN_REST};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector};
+use self::callbacks::{
+    Plan,
+    add_edit,
+    apply,
+    is_space,
+    is_word_byte,
+    plan_new,
+    put,
+    put_decimal,
+    same_bytes,
+};
+
+pub enum MatchWrites {
+    // No arm writes through its scrutinee: the module is read as written.
+    Unwritten,
+    // The module with every write spelled out.
+    Explicit(String),
+    // An arm the rewrite does not model.
+    Unmodelled,
+}
+
+// The prefixes of the generated names, which a rewritten module may not use.
+const RESULT_PREFIX: Str = "vesper_arm_";
+const FIELD_PREFIX: Str = "vesper_field_";
+const MATCH_WORD: Str = "match";
+const INOUT_WORD: Str = "inout";
+const BOX_NAME: Str = "Box";
+const BOX_BUILD: Str = "Box::new";
+const PATH_MARK: u8 = 58;
+const QUESTION: u8 = 63;
+const DOT: u8 = 46;
+const QUOTE: u8 = 34;
+const APOSTROPHE: u8 = 39;
+const BACKSLASH: u8 = 92;
+const SLASH: u8 = 47;
+const NEWLINE: u8 = 10;
+const SYNTHETIC: u8 = 36;
+// Words after which an arm may end somewhere else than at its end.
+const EARLY_EXITS: Str = " return break continue yield ";
+// Words of a function whose callers or handlers could see a place mid-arm.
+const OBSERVERS: Str = " eff handle yield ";
+
+struct Rewrite {
+    plan: Plan,
+    // Names bound by the arm being rewritten.
+    bound: ChunkSeq[u32],
+    // The next number of a generated name.
+    fresh: u64,
+}
+
+fn byte_at(in src: Slice[u8], at: u64) -> u8 {
+    src.try_get(at).unwrap_or(0)
+}
+
+fn mentions(in src: Slice[u8], in word: Str) -> bool {
+    let target = word.as_bytes();
+    let size = target.len();
+    if src.len() < size {
+        return false;
+    }
+    for i in 0..inc(src.len() -% size) {
+        if same_bytes(in src[i..add(i, size)], in target) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `word` is one of the space-separated `words`.
+fn among(in words: Str, in word: Slice[u8]) -> bool {
+    let list = words.as_bytes();
+    let size = word.len();
+    if size == 0 || list.len() < add(size, 2) {
+        return false;
+    }
+    for i in 1..(list.len() -% size) {
+        if is_space(byte_at(in list, i -% 1))
+            && is_space(byte_at(in list, add(i, size)))
+            && same_bytes(in list[i..add(i, size)], in word)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The end of the comment or literal that starts at `at`, or `at` when neither
+// starts there.
+fn past_text(in src: Slice[u8], at: u64, to: u64) -> u64 {
+    let b = byte_at(in src, at);
+    if b == SLASH && byte_at(in src, inc(at)) == SLASH {
+        let mut i = at;
+        while i < to && byte_at(in src, i) != NEWLINE {
+            i = inc(i);
+        }
+        return i;
+    }
+    if b != QUOTE && b != APOSTROPHE {
+        return at;
+    }
+    let mut i = inc(at);
+    while i < to && byte_at(in src, i) != b {
+        if byte_at(in src, i) == BACKSLASH {
+            i = inc(i);
+        }
+        i = inc(i);
+    }
+    inc(i)
+}
+
+// Whether the code in `from..to` holds one of `words`, or the name `root` other
+// than as a field, or (when `exits`) a `?`.
+fn code_holds(
+    in src: Slice[u8],
+    from: u64,
+    to: u64,
+    in words: Str,
+    in root: Slice[u8],
+    exits: bool,
+) -> bool {
+    let mut i = from;
+    while i < to {
+        let skipped = past_text(in src, i, to);
+        if skipped != i {
+            i = skipped;
+            continue;
+        }
+        let b = byte_at(in src, i);
+        if exits && b == QUESTION {
+            return true;
+        }
+        if !is_word_byte(b) {
+            i = inc(i);
+            continue;
+        }
+        let mut j = i;
+        while j < to && is_word_byte(byte_at(in src, j)) {
+            j = inc(j);
+        }
+        if among(in words, in src[i..j]) {
+            return true;
+        }
+        if same_bytes(in src[i..j], in root) && (i == 0 || byte_at(in src, i -% 1) != DOT) {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+fn contains(in values: Slice[u32], value: u32) -> bool {
+    for i in 0..values.len() {
+        if values.try_get(i) == Option::Some(value) {
+            return true;
+        }
+    }
+    false
+}
+
+// Collects the names `pattern` binds; false for a name the source cannot spell.
+fn bindings(in ast: Ast, pattern: u32, inout bound: ChunkSeq[u32]) -> bool {
+    let p = pat_at(in ast, pattern);
+    if p.kind == PAT_BIND {
+        let spelled = name_text(in ast, p.a);
+        if byte_at(in spelled.as_bytes(), 0) == SYNTHETIC {
+            return false;
+        }
+        if !contains(in bound.as_slice(), p.a) {
+            bound.push(p.a);
+        }
+        return true;
+    }
+    if p.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, p.a) {
+            if !bindings(in ast, list_at(in ast, p.a, i), inout bound) {
+                return false;
+            }
+        }
+    } else if p.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in ast, p.b) / 2) {
+            if !bindings(in ast, list_at(in ast, p.b, inc(add(i, i))), inout bound) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn put_name(in ast: Ast, sym: u32, inout into: ChunkSeq[u8]) {
+    let spelled = name_text(in ast, sym);
+    into.extend(in spelled.as_bytes());
+}
+
+// Appends the expression that rebuilds the value `pattern` took apart, naming
+// each wildcard so that the value it skipped is kept.
+fn rebuild(
+    in ast: Ast,
+    in src: Slice[u8],
+    pattern: u32,
+    inout r: Rewrite,
+    inout into: ChunkSeq[u8],
+) -> bool {
+    let p = pat_at(in ast, pattern);
+    let start = widen_u64(p.start);
+    let end = widen_u64(p.end);
+    if p.kind == PAT_WILD {
+        let mut name = ChunkSeq::new[u8]();
+        put(inout name, in FIELD_PREFIX);
+        put_decimal(inout name, r.fresh);
+        r.fresh = inc(r.fresh);
+        add_edit(inout r.plan, start, end, in name.as_slice());
+        into.extend(in name.as_slice());
+        return true;
+    }
+    if p.kind == PAT_BIND {
+        put_name(in ast, p.a, inout into);
+        return true;
+    }
+    if p.kind == PAT_LITERAL {
+        into.extend(in src[start..end]);
+        return true;
+    }
+    if p.kind == PAT_TUPLE {
+        let n = list_len(in ast, p.a);
+        if n == 1 {
+            return false;
+        }
+        put(inout into, in "(");
+        for i in 0..n {
+            if i != 0 {
+                put(inout into, in ", ");
+            }
+            if !rebuild(in ast, in src, list_at(in ast, p.a, i), inout r, inout into) {
+                return false;
+            }
+        }
+        put(inout into, in ")");
+        return true;
+    }
+    if p.kind == PAT_RANGE || p.kind != PAT_CONSTRUCTOR {
+        return false;
+    }
+    let name = name_text(in ast, p.a);
+    let spelled = name.as_bytes();
+    if same_bytes(in spelled, in OR_PATTERN.as_bytes()) {
+        return false;
+    }
+    let n = list_len(in ast, p.b) / 2;
+    if same_bytes(in spelled, in BOX_NAME.as_bytes()) {
+        put(inout into, in BOX_BUILD);
+    } else {
+        into.extend(in spelled);
+    }
+    if n == 0 {
+        return true;
+    }
+    let named = p.c == 1;
+    put(inout into, in if named { " { " } else { "(" });
+    for i in 0..n {
+        if i != 0 {
+            put(inout into, in ", ");
+        }
+        if named {
+            let field = name_text(in ast, list_at(in ast, p.b, add(i, i)));
+            if same_bytes(in field.as_bytes(), in PATTERN_REST.as_bytes()) {
+                return false;
+            }
+            into.extend(in field.as_bytes());
+            put(inout into, in ": ");
+        }
+        let child = list_at(in ast, p.b, inc(add(i, i)));
+        if !rebuild(in ast, in src, child, inout r, inout into) {
+            return false;
+        }
+    }
+    put(inout into, in if named { " }" } else { ")" });
+    true
+}
+
+// Appends the statements that put the arm's values back into `place`. A struct
+// takes each field its pattern names; anything else is rebuilt whole.
+fn write_back(
+    in ast: Ast,
+    in src: Slice[u8],
+    pattern: u32,
+    in place: Slice[u8],
+    inout r: Rewrite,
+    inout into: ChunkSeq[u8],
+) -> bool {
+    let p = pat_at(in ast, pattern);
+    if p.kind == PAT_CONSTRUCTOR && p.c == 1 {
+        let name = name_text(in ast, p.a);
+        if !mentions_byte(in name.as_bytes(), PATH_MARK) {
+            for i in 0..(list_len(in ast, p.b) / 2) {
+                let field = name_text(in ast, list_at(in ast, p.b, add(i, i)));
+                if same_bytes(in field.as_bytes(), in PATTERN_REST.as_bytes()) {
+                    continue;
+                }
+                into.extend(in place);
+                put(inout into, in ".");
+                into.extend(in field.as_bytes());
+                put(inout into, in " = ");
+                let child = list_at(in ast, p.b, inc(add(i, i)));
+                if !rebuild(in ast, in src, child, inout r, inout into) {
+                    return false;
+                }
+                put(inout into, in "; ");
+            }
+            return true;
+        }
+    }
+    into.extend(in place);
+    put(inout into, in " = ");
+    if !rebuild(in ast, in src, pattern, inout r, inout into) {
+        return false;
+    }
+    put(inout into, in "; ");
+    true
+}
+
+fn mentions_byte(in text: Slice[u8], byte: u8) -> bool {
+    for i in 0..text.len() {
+        if byte_at(in text, i) == byte {
+            return true;
+        }
+    }
+    false
+}
+
+// The innermost function around `start..end`.
+fn enclosing(in ast: Ast, start: u64, end: u64) -> Option[FnNode] {
+    let mut found: Option[FnNode] = Option::None;
+    for i in 0..ast.fns.len() {
+        if let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](n32(i))) {
+            if widen_u64(f.start) <= start && end <= widen_u64(f.end) {
+                let inner = match found {
+                    Option::Some(g) => f.start >= g.start,
+                    Option::None => true,
+                };
+                if inner {
+                    found = Option::Some(f);
+                }
+            }
+        }
+    }
+    found
+}
+
+// Rewrites the arm `pattern => body` of a match on `place`, whose first name is
+// `root`.
+fn rewrite_arm(
+    in ast: Ast,
+    in src: Slice[u8],
+    pattern: u32,
+    body: u32,
+    in place: Slice[u8],
+    root: u32,
+    inout r: Rewrite,
+) -> bool {
+    r.bound.clear();
+    if !bindings(in ast, pattern, inout r.bound) {
+        return false;
+    }
+    if r.bound.is_empty() {
+        return true;
+    }
+    let x = expr_at(in ast, body);
+    let start = widen_u64(x.start);
+    let end = widen_u64(x.end);
+    let name = name_text(in ast, root);
+    if contains(in r.bound.as_slice(), root)
+        || code_holds(in src, start, end, in EARLY_EXITS, in name.as_bytes(), true)
+    {
+        return false;
+    }
+    let mut prefix = ChunkSeq::new[u8]();
+    put(inout prefix, in "{ ");
+    for i in 0..r.bound.len() {
+        let sym = r.bound.try_get(i).unwrap_or(0);
+        put(inout prefix, in "let mut ");
+        put_name(in ast, sym, inout prefix);
+        put(inout prefix, in " = ");
+        put_name(in ast, sym, inout prefix);
+        put(inout prefix, in "; ");
+    }
+    let mut result = ChunkSeq::new[u8]();
+    put(inout result, in RESULT_PREFIX);
+    put_decimal(inout result, r.fresh);
+    r.fresh = inc(r.fresh);
+    put(inout prefix, in "let ");
+    prefix.extend(in result.as_slice());
+    put(inout prefix, in " = { ");
+    add_edit(inout r.plan, start, start, in prefix.as_slice());
+    let mut suffix = ChunkSeq::new[u8]();
+    put(inout suffix, in " }; ");
+    if !write_back(in ast, in src, pattern, in place, inout r, inout suffix) {
+        return false;
+    }
+    suffix.extend(in result.as_slice());
+    put(inout suffix, in " }");
+    add_edit(inout r.plan, end, end, in suffix.as_slice());
+    true
+}
+
+// Rewrites one `match inout`: the word `inout` goes, and each arm that binds a
+// name writes it back. The scrutinee must be a name or a field of one.
+fn rewrite_match(in ast: Ast, in src: Slice[u8], at: u32, inout r: Rewrite) -> bool {
+    let m = expr_at(in ast, at);
+    let start = widen_u64(m.start);
+    let end = widen_u64(m.end);
+    let word = MATCH_WORD.as_bytes();
+    if !same_bytes(in src[start..add(start, word.len())], in word) {
+        return false;
+    }
+    let mut keyword = add(start, word.len());
+    while keyword < end && is_space(byte_at(in src, keyword)) {
+        keyword = inc(keyword);
+    }
+    let size = INOUT_WORD.as_bytes().len();
+    if !same_bytes(in src[keyword..add(keyword, size)], in INOUT_WORD.as_bytes()) {
+        return false;
+    }
+    add_edit(inout r.plan, keyword, add(keyword, size), in "".as_bytes());
+    let scrutinee = expr_at(in ast, m.a);
+    let mut base = scrutinee;
+    while base.kind == EX_FIELD {
+        base = expr_at(in ast, base.a);
+    }
+    if base.kind != EX_NAME {
+        return false;
+    }
+    let Option::Some(function) = enclosing(in ast, start, end) else {
+        return false;
+    };
+    let from = widen_u64(function.start);
+    let to = widen_u64(function.end);
+    if code_holds(in src, from, to, in OBSERVERS, in "".as_bytes(), false) {
+        return false;
+    }
+    let place = src[widen_u64(scrutinee.start)..widen_u64(scrutinee.end)];
+    for i in 0..(list_len(in ast, m.b) / 2) {
+        let pattern = list_at(in ast, m.b, add(i, i));
+        let body = list_at(in ast, m.b, inc(add(i, i)));
+        if !rewrite_arm(in ast, in src, pattern, body, in place, base.a, inout r) {
+            return false;
+        }
+    }
+    true
+}
+
+fn writable_matches(in ast: Ast, inout found: ChunkSeq[u32]) {
+    for i in 0..ast.exprs.len() {
+        let x = expr_at(in ast, n32(i));
+        if x.kind == EX_MATCH && x.c == MATCH_INOUT {
+            found.push(n32(i));
+        }
+    }
+}
+
+pub fn match_writes_source(in source: Str) -> MatchWrites {
+    let src = source.as_bytes();
+    // Only `match inout` and a `Box(inout ..)` pattern make a match writable.
+    if !mentions(in src, INOUT_WORD) || !mentions(in src, MATCH_WORD) {
+        return MatchWrites::Unwritten;
+    }
+    let ast = lower_surface_source(in source).ast;
+    let mut found = ChunkSeq::new[u32]();
+    writable_matches(in ast, inout found);
+    if found.is_empty() {
+        return MatchWrites::Unwritten;
+    }
+    if mentions(in src, RESULT_PREFIX) || mentions(in src, FIELD_PREFIX) {
+        return MatchWrites::Unmodelled;
+    }
+    let mut r = Rewrite { plan: plan_new(), bound: ChunkSeq::new[u32](), fresh: 0 };
+    for i in 0..found.len() {
+        if !rewrite_match(in ast, in src, found.try_get(i).unwrap_or(0), inout r) {
+            return MatchWrites::Unmodelled;
+        }
+    }
+    let buffer = take_vector[u8](inout r.plan.work.bytes);
+    match apply(in src, inout r.plan, sink buffer) {
+        Option::Some(text) => MatchWrites::Explicit(text),
+        Option::None => MatchWrites::Unmodelled,
+    }
+}
+
+// Whether an arm of `ast` still writes through its scrutinee.
+pub fn has_writable_match(in ast: Ast) -> bool {
+    let mut found = ChunkSeq::new[u32]();
+    writable_matches(in ast, inout found);
+    !found.is_empty()
+}

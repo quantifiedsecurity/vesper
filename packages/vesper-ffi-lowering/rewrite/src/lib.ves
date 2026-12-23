@@ -400,6 +400,8 @@ fn is_handle(inout r.{ast.names, bytes, handle_of, r#state}: R, sym: u32) -> boo
     yes
 }
 
+const BUILTIN_ATOMIC_NEW: Str = "Atomic::new";
+
 // `Rewriter::foreign_path`: the library row and the byte offset of the
 // symbol after the first `::` of name `name`, or NONE64 when the part before
 // it is not an imported library.
@@ -437,6 +439,14 @@ fn foreign_path(inout r.{ast.names, bytes, path_of, r#state}: R, name: u32) -> (
                 lib = li;
             }
         }
+    }
+    // The builtin `Atomic::new` stays itself beside a library named `Atomic`
+    // that declares no `new`.
+    if lib != NONE64
+        && r.bytes.as_slice().eq(in BUILTIN_ATOMIC_NEW.as_bytes())
+        && function_named(in r.state, lib, in r.bytes[(at +% 2)..r.bytes.len()]) == NONE64
+    {
+        lib = NONE64;
     }
     if lib == NONE64 {
         let ok = r.path_of.try_set(index, 1);
@@ -1322,11 +1332,15 @@ fn const_fn_sym(inout r.{ast.names, buf, r#state}: R, lib: u64, cname: u32) -> u
 // The function row of library `lib` whose symbol is `r.bytes[at..]`, or
 // NONE64 (`LibraryDescriptor::function`).
 fn function_row(in r: R, lib: u64, at: u64) -> u64 {
-    let lib_row = r.state.lib(lib);
-    let n = r.bytes.len();
+    function_named(in r.state, lib, in r.bytes[at..r.bytes.len()])
+}
+
+// The row of the function `name` of library `lib`, or NONE64.
+fn function_named(in state: S, lib: u64, in name: Slice[u8]) -> u64 {
+    let lib_row = state.lib(lib);
     for i in 0..lib_row.fun_count {
         let fi = lib_row.fun_start +% i;
-        if r.state.spells(r.state.fun(fi).sym, in r.bytes[at..n]) {
+        if state.spells(state.fun(fi).sym, in name) {
             return fi;
         }
     }
@@ -2063,6 +2077,7 @@ test {
 
 test {
     const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
+    const ATOMIC_ABI: Str = "sys library Atomic ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"atomic\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { fn load(addr: u64, order: i32) -> ForeignVal[u32]; }";
 
     fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
         let mut text = ChunkSeq::new[u8]();
@@ -2082,6 +2097,14 @@ test {
         worker_reason(
             in "enum Field: _ { Offset = 8 } fn poll(n: u64) -> i32 eff [Ffi[Host]] { let mut fd = PollFd { fd: 1, events: 1, revents: 0 }; loop { let (ready, err) = Host::poll(inout fd, n, 0); if err == 4 { continue; } return ready; } } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let mut at: u64 = 0; for _ in 0..ctx { if poll(ctx +% Field::Offset) != 0 { at = at +% 1; } } at } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_atomic_library_keeps_the_builtin_constructor() -> bool {
+        worker_reason(
+            in "pub fn main() -> u32 eff [Ffi[Atomic]] { let cell: Atomic[u64] = Atomic::new(0); Atomic::load(0, 0) }",
+            in ATOMIC_ABI,
         )
             == DECLINE_NONE
     }

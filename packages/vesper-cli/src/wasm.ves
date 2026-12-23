@@ -14,6 +14,7 @@ use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
+use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-lower-input::{
     TensorModule,
@@ -35,7 +36,7 @@ use @vesper/driver::{
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
 use @vesper/driver::triple::{WASIP2, WASIP3, is_wasip3};
 use @vesper/optimize::optimize_checked;
-use @vesper/stage2::{GRANT_END, wasm_library_package, wasm_package};
+use @vesper/stage2::{GRANT_END, wasm_library_package, wasm_package, wasm_world_package};
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_target};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
 use @vesper/wit-component::wit_component_command;
@@ -63,6 +64,13 @@ const THREADS_NOT_A_COUNT: Str = "VESPER_WASM_THREADS must be a count of worker 
 const LIBRARY_VARIABLE: Str = "VESPER_WASM_LIBRARY";
 const LIBRARY_BUILT: Str = " (wasm32 library core module)\n";
 const LIBRARY_NOT_P3: Str = "wasm32-wasip3 requires a component and cannot use VESPER_WASM_LIBRARY";
+// `VESPER_WASM_WORLD=<world.wit>` builds a package as a component of that
+// single-export world, and `VESPER_WASM_WORLD_IMPORTS=<imports.wit>` types the
+// interfaces its `link wasm_import` modules name. Unset or empty builds the
+// command component.
+const WORLD_VARIABLE: Str = "VESPER_WASM_WORLD";
+const WORLD_IMPORTS_VARIABLE: Str = "VESPER_WASM_WORLD_IMPORTS";
+const WORLD_NOT_P3: Str = "wasm32-wasip3 does not build VESPER_WASM_WORLD components";
 const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
 const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
 const P3_BUILT: Str = " (wasm32-wasip3 component)\n";
@@ -159,9 +167,9 @@ fn lowered_parse(in text: Str, sink parsed: Ast) -> Option[Ast] {
 
 // Keep the checked source when no rewrite applies or the annotated AST
 // cannot express an inferred type. The backend still requires typed IR.
-fn module_of(in o: Options, in text: Str, sink parsed: Ast) -> Option[Ast] {
+fn module_of(in o: Options, in text: Str, sink parsed: Ast, as_written: bool) -> Option[Ast] {
     let parsed = lowered_parse(in text, sink parsed)?;
-    if !o.ast_optimize {
+    if as_written || !o.ast_optimize {
         return Option::Some(parsed);
     }
     let (optimized, codes, inferred) = match wasm_optimizer_types(in text, sink parsed) {
@@ -212,11 +220,18 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
     guard let Option::Some(entry) = String::from_utf8(in entry_bytes.as_slice()) else {
         return Option::None;
     };
+    // A module with destination holes is built with their operations
+    // declared, and as written: the optimizers know nothing of hole slots.
+    let (text, holes) = match expand_holes(in text.as_str()) {
+        HoleExpansion::HolesExpanded(expanded) => (expanded, true),
+        HoleExpansion::HolesRefused(_, _, _) => return Option::None,
+        HoleExpansion::HolesAbsent => (text, false),
+    };
     let lowered = lower_source(in text.as_str());
     if !lowered.p.d.code.is_empty() {
         return Option::None;
     }
-    let mut options = build_options(o.optimize);
+    let mut options = build_options(o.optimize && !holes);
     match var_bytes(in THREADS_VARIABLE) {
         Option::Some(named) => {
             if !named.is_empty() {
@@ -249,7 +264,7 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
         package_remove(in root.as_slice());
         return Option::Some(status);
     }
-    let optimized = module_of(in o, in text.as_str(), sink lowered.ast)?;
+    let optimized = module_of(in o, in text.as_str(), sink lowered.ast, holes)?;
     let ast = match tensor_module_of(in optimized) {
         TensorModule::NotTensor => optimized,
         TensorModule::TensorElaborated(module) => module,
@@ -409,6 +424,18 @@ pub fn build_wasm_package(in o: Options, in root: Slice[u8], in manifest: Slice[
     compile_root(in o, in root, restricted, in ceiling)
 }
 
+// The path the variable `name` holds, empty when it is unset or not UTF-8.
+fn path_variable(in name: Str) -> String eff [Ffi[StdEnv]] {
+    let named = match var_bytes(in name) {
+        Option::Some(value) => String::from_utf8(in value.as_slice()),
+        Option::None => Option::None,
+    };
+    match named {
+        Option::Some(path) => path,
+        Option::None => String::new(),
+    }
+}
+
 fn compile_root(
     in o: Options,
     in root: Slice[u8],
@@ -442,6 +469,24 @@ fn compile_root(
             return error(in bytes.as_slice());
         }
         return write_component(in o, in bytes, false, true, false);
+    }
+    let world = path_variable(in WORLD_VARIABLE);
+    if !world.is_empty() {
+        if p3 {
+            return error(in WORLD_NOT_P3.as_bytes());
+        }
+        let imports = path_variable(in WORLD_IMPORTS_VARIABLE);
+        if !wasm_world_package(
+            in root_text.as_str(),
+            in world.as_str(),
+            in imports.as_str(),
+            restricted,
+            in ceiling,
+            inout bytes,
+        ) {
+            return error(in bytes.as_slice());
+        }
+        return write_component(in o, in bytes, false, false, false);
     }
     if !wasm_package(
         in root_text.as_str(),

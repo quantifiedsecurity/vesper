@@ -18,6 +18,8 @@ can fail.
 | Accessor generator and register hazard checker (`@vesper/silicon-host`) | the generated accessor modules of four RP2040 peripherals; the digest and length of the findings of a trace over every register of the device; the vendor SVD | `tests/executable/silicon-pac`, built into an executable |
 | Hardware models (`@vesper/silicon-host`): SVD registers, SPI typestate, DMA, caches, page frames and interrupt masking | the digest and length of the transcript of each scripted section; the SVD files and devicetree the scripts read | `tests/executable/silicon-models`, built into an executable |
 | Quarry storage (`@vesper/quarry-store` and the catalog, store log, tree and transaction table packages under it) | scripts for each package's probe, the store's opening with crash images written in by `poke` lines, and the transcript of each | `tests/executable/quarry-store`, built into an executable that builds the probes with `$VESPER` |
+| Quarry SQL (`@vesper/quarry`): front end, optimizer, executors, access planner and slotted pages | each call's entry point, inputs and results, as words and bytes | `tests/executable/quarry-sql`, built into an executable |
+| Quarry record store (`@vesper/quarry-device`, `quarry-wal`, `quarry-pool` and `quarry-durable`) | scripts for each package's probe and the output of each | `tests/executable/quarry-storage`, built into an executable that builds the probes with `$VESPER` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`

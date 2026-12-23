@@ -46,7 +46,7 @@ cargo +1.100.0 test --locked
 
 The build scripts compile the Vesper packages, so `VESPER_PORT_COMPILER` must name a `vesper` binary
 (for example the bootstrap compiler or `bazel build //:vesper_shipped`; see
-`docs/maintenance/porting-a-crate.md`). The committed bindings are the shipped compiler's. With another
+`tools/warp-oracles/port-harness/src/lib.rs`). The committed bindings are the shipped compiler's. With another
 compiler, set `VESPER_PORT_BLESS=1` and discard the rewritten `port/*.rs` files afterwards.
 
 Run the suites when you change the Vesper libraries they cover, and compare the verdicts.

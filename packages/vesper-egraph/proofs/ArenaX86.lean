@@ -134,12 +134,12 @@ inductive Label where
   | gotNone | limitTest | good | overflow | epilogue | reject | trap | pack | fail
 
 def Label.pc : Label → Nat
-  | .entry => 0 | .noDiv => 0x5a | .divide => 0x64 | .alignTest => 0x72
-  | .invalid => 0x7e | .allocate => 0x96 | .checkSize => 0xda | .resume => 0xdf
-  | .gotSome => 0x102 | .sizeTest => 0x107 | .checkLimit => 0x118 | .badAddress => 0x11d
-  | .accept => 0x122 | .tagTest => 0x13e | .gotNone => 0x14a | .limitTest => 0x14f
-  | .good => 0x162 | .overflow => 0x167 | .epilogue => 0x16c | .reject => 0x1bb
-  | .trap => 0x1d3 | .pack => 0x1d5 | .fail => 0x1fb
+  | .entry => 0 | .noDiv => 0x53 | .divide => 0x5d | .alignTest => 0x6b
+  | .invalid => 0x77 | .allocate => 0x8f | .checkSize => 0xd3 | .resume => 0xd8
+  | .gotSome => 0xfb | .sizeTest => 0x100 | .checkLimit => 0x10f | .badAddress => 0x114
+  | .accept => 0x119 | .tagTest => 0x135 | .gotNone => 0x141 | .limitTest => 0x146
+  | .good => 0x157 | .overflow => 0x15c | .epilogue => 0x161 | .reject => 0x1b0
+  | .trap => 0x1c5 | .pack => 0x1c7 | .fail => 0x1eb
 
 def layout : List Label :=
   [.entry, .noDiv, .divide, .alignTest, .invalid, .allocate, .checkSize,
@@ -155,36 +155,35 @@ def saveR12 := 0x80
 def saveR13 := 0x88
 def saveR14 := 0x90
 def saveR15 := 0x98
-def nextSlot := 0x58
+def amountSlot := 0x58
 def limitSlot := 0x60
 def outSlot := 0x68
-def zeroSlot := 0x70
 def failedSlot := 0x20
 
 def block : Label → List Op × Exit
   | .entry =>
     ([.subRsp, .store .sp saveBX .bx, .store .sp saveR12 .r12,
       .store .sp saveR13 .r13, .store .sp saveR14 .r14, .store .sp saveR15 .r15,
-      .clear .ax, .test .r8, .setEq .r9, .store .sp outSlot .di,
-      .mov .bx .si, .mov .r14 .dx, .store .sp limitSlot .cx, .mov .r12 .r8,
-      .store .sp zeroSlot .ax, .test .r9], .je .divide .noDiv)
-  | .noDiv => ([.clear .ax, .mov .r13 .ax], .jmp .alignTest)
-  | .divide => ([.mov .ax .bx, .mov .cx .r12, .clear .dx, .divRCX, .mov .r13 .dx], .fall .alignTest)
-  | .alignTest => ([.mov .ax .r12, .test .ax], .jne .allocate .invalid)
+      .test .r8, .setEq .ax, .store .sp outSlot .di, .mov .bx .si,
+      .store .sp amountSlot .dx, .store .sp limitSlot .cx, .mov .r13 .r8,
+      .test .ax], .je .divide .noDiv)
+  | .noDiv => ([.clear .ax, .mov .r14 .ax], .jmp .alignTest)
+  | .divide => ([.mov .ax .bx, .mov .cx .r13, .clear .dx, .divRCX, .mov .r14 .dx], .fall .alignTest)
+  | .alignTest => ([.mov .ax .r13, .test .ax], .jne .allocate .invalid)
   | .invalid =>
     ([.mov .ax .bx, .lea .cx 0, .clear .dx, .store .sp 0 .dx,
       .mov .r12 .cx, .mov .r13 .ax], .jmp .resume)
   | .allocate =>
-    ([.mov .ax .bx, .mov .cx .r14, .mov .dx .r12, .mov .si .r13,
+    ([.mov .ax .bx, .load .cx .sp amountSlot, .mov .dx .r13, .mov .si .r14,
       .test .si, .setEq .di, .clear .r8, .sub .dx .si, .test .di, .cmoveR8RDX,
       .add .r8 .ax, .add .cx .r8, .cmp .ax .r8, .setBE .ax, .mov .r15 .r8,
-      .store .sp nextSlot .cx, .test .ax], .je .badAddress .checkSize)
+      .mov .r12 .cx, .test .ax], .je .badAddress .checkSize)
   | .checkSize => ([], .jmp .sizeTest)
   | .resume =>
     ([.mov .ax .r12, .load .cx .ax 0, .load .ax .ax wordBytes, .cmpRCXOne,
       .setEq .dx, .mov .r15 .cx, .mov .r14 .ax, .test .dx], .je .tagTest .gotSome)
   | .gotSome => ([], .jmp .accept)
-  | .sizeTest => ([.mov .ax .r15, .load .cx .sp nextSlot, .cmp .ax .cx], .ja .overflow .checkLimit)
+  | .sizeTest => ([.mov .ax .r15, .mov .cx .r12, .cmp .ax .cx], .ja .overflow .checkLimit)
   | .checkLimit => ([], .jmp .limitTest)
   | .badAddress => ([], .jmp .overflow)
   | .accept =>
@@ -192,7 +191,7 @@ def block : Label → List Op × Exit
       .setEBXOne, .mov .r12 .dx, .mov .r14 .cx], .jmp .epilogue)
   | .tagTest => ([.mov .ax .r15, .test .ax], .jne .trap .gotNone)
   | .gotNone => ([], .jmp .reject)
-  | .limitTest => ([.load .ax .sp limitSlot, .load .cx .sp nextSlot, .cmp .cx .ax], .ja .fail .good)
+  | .limitTest => ([.load .ax .sp limitSlot, .mov .cx .r12, .cmp .cx .ax], .ja .fail .good)
   | .good => ([], .jmp .pack)
   | .overflow => ([], .jmp .fail)
   | .epilogue =>
@@ -201,11 +200,11 @@ def block : Label → List Op × Exit
       .store .ax (3 * wordBytes) .di, .clear .ax, .load .bx .sp saveBX, .load .r12 .sp saveR12,
       .load .r13 .sp saveR13, .load .r14 .sp saveR14, .load .r15 .sp saveR15, .addRsp], .ret)
   | .reject =>
-    ([.load .ax .sp zeroSlot, .clear .cx, .mov .bx .cx, .mov .r12 .ax,
+    ([.clear .ax, .clear .cx, .mov .bx .cx, .mov .r12 .ax,
       .mov .r13 .ax, .mov .r14 .ax], .jmp .epilogue)
   | .trap => ([], .ud2)
   | .pack =>
-    ([.mov .ax .r15, .load .cx .sp nextSlot, .lea .dx someSlot, .storeSome,
+    ([.mov .ax .r15, .mov .cx .r12, .lea .dx someSlot, .storeSome,
       .store .sp (someSlot + wordBytes) .ax, .mov .r12 .dx, .mov .r13 .cx], .jmp .resume)
   | .fail =>
     ([.mov .ax .bx, .lea .cx failedSlot, .clear .dx, .store .sp failedSlot .dx,

@@ -765,3 +765,4 @@ end Vesper.StrongUpdate.Graph
 #print axioms Vesper.StrongUpdate.Graph.owned_tree_walk_unique
 #print axioms Vesper.StrongUpdate.Graph.owned_tree_disjoint_paths
 #print axioms Vesper.StrongUpdate.Graph.stage2_permissions_compatible
+#print axioms Vesper.StrongUpdate.Graph.dependent_call_authorized

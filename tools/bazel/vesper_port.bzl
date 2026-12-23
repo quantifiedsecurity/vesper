@@ -1,38 +1,24 @@
-"""Bazel side of the Vesper port harness: Loom packages and port objects.
+"""Loom packages and `vesper build --lib` objects in Bazel.
 
 `vesper_package` declares a Loom package: its `Loom.toml`, its `src/**/*.ves`
 and the packages it names as path dependencies. `vesper_port_object` runs the
 Stage 2-built `vesper` (`//:vesper_shipped_compiler`, in the target
 configuration, so the build reuses the CLI every test already builds) as
-`vesper build --lib` on a package or on one `.ves` file, and produces one C-ABI object plus, in the
-`rust_binding` output group, the Rust binding the compiler generates for it.
+`vesper build --lib` on a package or on one `.ves` file, and produces one C-ABI
+object plus, in the `rust_binding` output group, the Rust binding the compiler
+generates for it.
 
-Two ways to link the object:
-- A crate whose build.rs calls `vesper_port_harness::Port::build` (a
-  port-backed package, see crates/vesper-port-build/BUILD.bazel) passes the object
-  and binding to its build script with `build_script_data` and
-  `build_script_env = {"VESPER_PORT_OBJECT": "$(execpath ...)"}`; the
-  harness archives and links it and checks the committed binding.
-- A test links it directly with `-Clink-arg=$(location ...)`, as
-  crates/vesper-port-pilot/BUILD.bazel does.
-
-The object, interface and binding of each library in `STAGE2_OBJECTS`
-(crates/vesper-port-harness/stage2_objects.bzl) come from the Stage 2 port
-builder (`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI) on
-x86_64 Linux, through the `--port-object` mode of `//:stage2_driver`, which
-runs `//:vesper_shipped_compiler` instead if the builder declines. A port
-with `edits` (a deliberately divergent object) is built by
-`//:vesper_shipped_compiler`.
 Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
-every port tries the builder first the same way. The builder itself is built
-with the flag off.
+every object comes from the Stage 2 port builder
+(`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI) through the
+`--port-object` mode of `//:stage2_driver`, which runs
+`//:vesper_shipped_compiler` where the builder declines. The builder itself is
+built with the flag off.
 
-Port objects must never be dependencies of `//:vesper` or of
-`//crates/vesper-codegen-verified`; crates/vesper-port-harness/BUILD.bazel
-checks that with a query. See docs/maintenance/porting-a-crate.md.
+Port objects must never be dependencies of `//crates/vesper-codegen-verified`;
+`aspect ci check-port-object-closure` checks that with a query.
 """
 
-load("//crates/vesper-port-harness:stage2_objects.bzl", "STAGE2_OBJECTS")
 load("//tools/loom:inputs.bzl", "LOOM_SOURCE_DIRS")
 
 # The object targets the configured platform, never the build machine's
@@ -108,17 +94,6 @@ Stage2PortToolsInfo = provider(
 _STAGE2_PORTS = "//tools/bazel:stage2_ports"
 _NO_STAGE2_PORTS = "//tools/bazel:no_stage2_ports"
 
-# The builder on the platform the differential checks STAGE2_OBJECTS on
-# (x86_64 Linux), and `_STAGE2_PORTS` elsewhere.
-_STAGE2_OBJECT_TOOLS = "//tools/bazel:stage2_object_tools"
-
-def _stage2_tools(library, edits):
-    """The Stage 2 tools a port object uses: the builder by default for a
-    library in STAGE2_OBJECTS built from unedited source, else the flag."""
-    if library in STAGE2_OBJECTS and not edits:
-        return Label(_STAGE2_OBJECT_TOOLS)
-    return Label(_STAGE2_PORTS)
-
 def _without_stage2_ports_impl(_settings, _attr):
     return {_STAGE2_PORTS: _NO_STAGE2_PORTS}
 
@@ -179,66 +154,17 @@ a port object's dependencies never reaches the builder.""",
 def _package_dir(manifest):
     return manifest.dirname
 
-# A `heavy` library's compile peaks near 11.2 GB resident (about 12 minutes
-# on one core), more than a BuildBuddy executor gives an action, so it runs in
-# the check's own VM (28 GB), and Bazel reserves this much of the VM's local
-# budget for it so the tests beside it keep their share. 14 GiB, not 12: the
-# compile reaches 11 to 12.7 GiB resident, and with 12 GiB reserved the
-# 18 GiB budget would leave room for a 6 GiB self-host test beside it, which
-# the pair outgrows. With 14 GiB the budget holds the compile and nothing
-# tagged 6 GiB.
-HEAVY_COMPILE_MEMORY_MIB = 14336
-HEAVY_COMPILE_CPUS = 1
-NO_REMOTE_EXEC = "no-remote-exec"
-
-def _heavy_compile_resources(_os_name, _inputs_size):
-    return {"cpu": HEAVY_COMPILE_CPUS, "memory": HEAVY_COMPILE_MEMORY_MIB}
-
 def _vesper_port_object_impl(ctx):
     if (ctx.attr.src == None) == (ctx.attr.package == None):
         fail("set exactly one of src and package")
     if ctx.attr.package != None:
         info = ctx.attr.package[VesperPackageInfo]
         inputs = info.files.to_list()
-        if ctx.attr.edits:
-            # A deliberately divergent port: the whole closure copied with its
-            # relative layout (path dependencies are relative paths), and
-            # the replacements applied to `edit_src`.
-            edited = ([ctx.file.edit_src] if ctx.file.edit_src != None else []) + ctx.files.edit_srcs
-            if not edited or [f for f in edited if f not in inputs]:
-                fail("edits on a package need edit_src or edit_srcs, files of the package or its dependencies")
-            root = ctx.label.name + "_tree/"
-            copies = []
-            sources = []
-            for f in inputs:
-                copy = ctx.actions.declare_file(root + f.short_path)
-                ctx.actions.expand_template(
-                    template = f,
-                    output = copy,
-                    substitutions = ctx.attr.edits if f in edited else {},
-                )
-                copies.append(copy)
-
-                # The driver stages each copy at the short path of the file it replaces.
-                sources.append((copy.path, f.short_path))
-            input_path = ctx.label.package + "/" + root + _package_dir(info.manifest)
-            input_path = ctx.bin_dir.path + "/" + input_path
-            inputs = copies
-        else:
-            input_path = _package_dir(info.manifest)
-            sources = [(f.path, f.short_path) for f in inputs]
+        input_path = _package_dir(info.manifest)
+        sources = [(f.path, f.short_path) for f in inputs]
     else:
-        src = ctx.file.src
-        if ctx.attr.edits:
-            edited = ctx.actions.declare_file(ctx.label.name + ".ves")
-            ctx.actions.expand_template(
-                template = src,
-                output = edited,
-                substitutions = ctx.attr.edits,
-            )
-            src = edited
-        inputs = [src]
-        input_path = src.path
+        inputs = [ctx.file.src]
+        input_path = ctx.file.src.path
         sources = []
     out = ctx.actions.declare_file(ctx.label.name + (".obj" if "windows" in ctx.attr.target else ".o"))
     interface = ctx.actions.declare_file(ctx.label.name + ".json")
@@ -257,10 +183,6 @@ def _vesper_port_object_impl(ctx):
         args.add("--library", ctx.attr.library)
         args.add("--target", ctx.attr.target)
         args.add("--input", input_path)
-        if ctx.attr.library in STAGE2_OBJECTS:
-            # A listed port the builder cannot build is reported, not left
-            # to the shipped compiler unnoticed (#6549).
-            args.add("--listed")
         if sources:
             # The driver copies the package closure as regular files: a WASI
             # preopen refuses the sandbox's symlinks. `--input` stays what
@@ -303,8 +225,6 @@ def _vesper_port_object_impl(ctx):
             arguments = [args],
             inputs = inputs,
             outputs = [out, interface, binding],
-            execution_requirements = {NO_REMOTE_EXEC: "1"} if ctx.attr.heavy else {},
-            resource_set = _heavy_compile_resources if ctx.attr.heavy else None,
             mnemonic = "VesperLib",
             progress_message = "Compiling Vesper library %s" % ctx.attr.library,
         )
@@ -317,55 +237,14 @@ vesper_port_object = rule(
     implementation = _vesper_port_object_impl,
     doc = "One `vesper build --lib` object (symbols `vesper_<library>_<fn>`) from a package or a file.",
     attrs = {
-        "edit_src": attr.label(
-            allow_single_file = [".ves"],
-            doc = "With `package` and `edits`: the file of the package closure the edits apply to.",
-        ),
-        "edit_srcs": attr.label_list(
-            allow_files = [".ves"],
-            doc = "With `package` and `edits`: the files of the package closure the edits apply to, when they span more than one (as the Cargo harness applies them across the package).",
-        ),
-        "edits": attr.string_dict(doc = "Exact text replacements applied to the source first."),
-        "heavy": attr.bool(
-            doc = "The Rust compile needs more memory than a remote executor has: run it locally with a memory reservation (HEAVY_COMPILE_MEMORY_MIB).",
-        ),
         "library": attr.string(mandatory = True, doc = "Symbol prefix (`vesper_<library>_<fn>`)."),
         "package": attr.label(providers = [VesperPackageInfo], doc = "A `vesper_package`."),
         "rust_types": attr.string(doc = "`--rust-types` for the generated binding (for example `crate`)."),
         "src": attr.label(allow_single_file = [".ves"], doc = "One `.ves` file (instead of `package`)."),
         "target": attr.string(doc = "Target triple; use VESPER_TARGET."),
         "_stage2_ports": attr.label(
-            default = _stage2_tools,
+            default = _STAGE2_PORTS,
             providers = [Stage2PortToolsInfo],
-        ),
-    },
-)
-
-def _exec_object_impl(ctx):
-    src = ctx.attr.src
-    return [
-        DefaultInfo(
-            files = src[DefaultInfo].files,
-            runfiles = src[DefaultInfo].default_runfiles,
-        ),
-        src[OutputGroupInfo],
-    ]
-
-# Builds `src` once, in an exec configuration, and forwards its files. A Cargo
-# build script's data is built in the exec configuration while the crate's
-# binary and tests build it in the target one, so a `heavy` object used as
-# build-script data would compile twice (a 1000 s, 12 GiB compile, with the
-# local memory budget of 18 GiB allowing only one at a time). Reached through
-# this rule both configurations share the one exec-configuration action.
-vesper_exec_object = rule(
-    implementation = _exec_object_impl,
-    doc = "The files and output groups of `src`, built once in the exec configuration.",
-    attrs = {
-        "src": attr.label(
-            cfg = "exec",
-            mandatory = True,
-            providers = [OutputGroupInfo],
-            doc = "A `vesper_port_object`.",
         ),
     },
 )

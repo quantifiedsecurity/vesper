@@ -1,5 +1,5 @@
 //! Compile the Vesper port into a static library and
-//! check the committed binding (see docs/maintenance/porting-a-crate.md).
+//! check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

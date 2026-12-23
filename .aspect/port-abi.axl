@@ -1,16 +1,15 @@
 load("./lib/port_checks.axl", "require_divergence")
 load("./lib/bazel_exec.axl", "executable")
-load("./lib/process.axl", "check")
+load("./lib/process.axl", "check", "scratch_dir")
 
-def run_port_abi(ctx: TaskContext, root: str, env: dict[str, str]) -> int:
-    selected = (ctx.std.env.var("VESPER_PORT_HARNESS_CRATES") or "all").split()
+# A plan is a list of groups of `cargo test` checks. A check with a description
+# must fail with the listed evidence.
+def _run_plan(ctx: TaskContext, root: str, env: dict[str, str]):
     relative = "/scripts/port-abi-plan.json"
     plan = root + relative
     if not ctx.std.fs.exists(plan):
         plan = ctx.std.env.aspect_root_dir() + relative
     for group in json.decode(ctx.std.fs.read_to_string(plan)):
-        if "all" not in selected and not any([crate in selected for crate in group["crates"]]):
-            continue
         for case in group["checks"]:
             argv = ["test", "--locked"] + case["args"]
             description = case.get("description")
@@ -22,9 +21,8 @@ def run_port_abi(ctx: TaskContext, root: str, env: dict[str, str]) -> int:
             if case.get("diagnostic"):
                 expected.append(case["diagnostic"])
             require_divergence(ctx, root, argv, description, expected, env)
-    return 0
 
-# The compiler the ports build with, without the tools that link them.
+# The compiler the export ABI checks and the realtime verifier use.
 _PORT_COMPILER_TARGET = "//:vesper_shipped_compiler"
 
 def port_compiler(ctx: TaskContext, root: str) -> str:
@@ -33,13 +31,43 @@ def port_compiler(ctx: TaskContext, root: str) -> str:
         return compiler
     return executable(ctx, root, _PORT_COMPILER_TARGET)
 
+# The libraries tests/cli/export-abi builds, and the crate their Rust bindings use.
+_LIBRARIES = "/tests/fixtures/export_abi/libraries"
+_ABI_CRATE = "vesper_port_abi"
+_ABI_SOURCE = "/crates/vesper-port-abi/src/lib.rs"
+_RUSTC_LIBRARY = ["--edition", "2024", "--crate-type", "rlib"]
+
+# Every `--rust-binding` file compiles against `vesper-port-abi`.
+def _check_bindings(ctx: TaskContext, root: str, compiler: str):
+    libraries = root + _LIBRARIES
+    if not ctx.std.fs.exists(libraries):
+        return
+    out = scratch_dir(ctx, "vesper-export-bindings-")
+    check(ctx, "rustc", _RUSTC_LIBRARY + ["--crate-name", _ABI_CRATE, "--out-dir", out, root + _ABI_SOURCE], root)
+    abi = _ABI_CRATE + "=" + out + "/lib" + _ABI_CRATE + ".rlib"
+    for entry in ctx.std.fs.read_dir(libraries):
+        file = entry.path.rsplit("/", 1)[-1]
+        name = file.removesuffix(".ves")
+        binding = out + "/" + name + ".rs"
+        check(ctx, compiler, [
+            "build", "--lib", "--lib-name", name, libraries + "/" + file,
+            "-o", out + "/lib" + name + ".a", "--rust-binding", binding,
+        ], root)
+        check(ctx, "rustc", _RUSTC_LIBRARY + [
+            "--crate-name", name + "_binding", "--emit", "metadata", "--extern", abi, "--out-dir", out, binding,
+        ], root)
+    ctx.std.io.stdout.write("every Rust binding compiles\n")
+
 def _port_abi(ctx: TaskContext) -> int:
     root = ctx.std.env.var("PLATFORM_WORKSPACE") or ctx.std.env.aspect_root_dir()
-    return run_port_abi(ctx, root, {"VESPER_PORT_COMPILER": port_compiler(ctx, root)})
+    compiler = port_compiler(ctx, root)
+    _run_plan(ctx, root, {"VESPER_PORT_COMPILER": compiler})
+    _check_bindings(ctx, root, compiler)
+    return 0
 
 test_port_abi = task(
     kind = "test-port-abi",
     group = ["ci"],
-    summary = "Run the host-sensitive export ABI and divergence checks",
+    summary = "Test vesper-port-abi and compile the export ABI's Rust bindings against it",
     implementation = _port_abi,
 )

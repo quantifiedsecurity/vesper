@@ -29,7 +29,7 @@ rather than repeat it.
 
 - [Rust exit](maintenance/rust-exit-plan.md) and the generated
   [Rust census](maintenance/rust-census.md)
-- [Porting a Rust crate to Vesper](maintenance/porting-a-crate.md)
+- [The export ABI](maintenance/export-abi.md)
 - [Record and replay](maintenance/record-and-replay.md)
 - [Repository lint](maintenance/repository-lint.md)
 - [Checking a verification receipt](maintenance/certificate-replay.md)

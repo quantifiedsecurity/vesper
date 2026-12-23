@@ -1,0 +1,221 @@
+// The fixed-size array library through the C ABI: array fields of copy
+// structs cross in place as their element cells, whole arrays cross by
+// pointer, and a Vesper model gives the expected values.
+use @t/export-abi-memory::{block, peek, poke};
+
+// A `Report` is `id`, `hash: [u8; 32]`, `words: [u64; 16]`, `pair`.
+const HASH: u64 = 1;
+const WORDS: u64 = 33;
+const PAIR: u64 = 49;
+const REPORT_WORDS: u64 = 51;
+const HASH_LEN: u64 = 32;
+const TABLE_LEN: u64 = 16;
+// A `Board` is `len` then sixteen `(lo, hi)` blocks.
+const BOARD_WORDS: u64 = 33;
+const BOARD_BLOCKS: u64 = 16;
+const FAIL_WORDS: u64 = 4;
+const OK: u64 = 0;
+const RAISED: u64 = 1;
+const INDEX_OUT_OF_BOUNDS: u64 = 1;
+const STEPS: u64 = 200;
+const MAX_U64: u64 = 18446744073709551615;
+
+fn report(id: u64, seed: u64) -> u64 eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let r = block(REPORT_WORDS);
+    let _ = ArraysLib::vesper_arrays_report_new(r, id, seed);
+    r
+}
+
+// What `report_new` answers, written out independently of the library.
+fn expected_report(id: u64, seed: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let r = block(REPORT_WORDS);
+    poke(r, 0, id);
+    for i in 0..HASH_LEN {
+        poke(r, HASH +% i, (seed +% i) & 255);
+    }
+    for i in 0..TABLE_LEN {
+        poke(r, WORDS +% i, id *% i);
+    }
+    poke(r, PAIR, 1);
+    poke(r, PAIR +% 1, 2);
+    r
+}
+
+fn equal(a: u64, b: u64, words: u64) -> bool eff [Ffi[AbiMemory]] {
+    let mut same = true;
+    for i in 0..words {
+        if peek(a, i) != peek(b, i) {
+            same = false;
+        }
+    }
+    same
+}
+
+fn model_sum(r: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let mut s: u64 = 0;
+    for i in 0..REPORT_WORDS {
+        s = s +% peek(r, i);
+    }
+    s
+}
+
+fn model_bump(r: u64, at: u64) eff [Ffi[AbiMemory]] {
+    let word = WORDS +% (at & 15);
+    poke(r, word, peek(r, word) +% 1);
+    poke(r, HASH +% (at & 31), 255);
+    poke(r, PAIR, (peek(r, PAIR) +% 1) & 255);
+}
+
+fn array_fields_are_element_cells_in_order() -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let r = report(7, 250);
+    // A `[u8; 32]` field is 32 narrow cells, one per word.
+    equal(r, expected_report(7, 250), REPORT_WORDS)
+        && peek(r, 0) == 7
+        && peek(r, 1) == 250
+        && peek(r, 6) == 255
+        && peek(r, 7) == 0
+        && peek(r, 36) == 21
+        && peek(r, 49) == 1
+        && peek(r, 50) == 2
+}
+
+fn one_report_in_place(id: u64, seed: u64) -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let r = report(id, seed);
+    let model = expected_report(id, seed);
+    let mut same = ArraysLib::vesper_arrays_report_sum(r) == model_sum(model);
+    for at in [0, 15, 16, 31, 33, 1000] {
+        let _ = ArraysLib::vesper_arrays_report_bump(r, wrapping_u64(at));
+        model_bump(model, wrapping_u64(at));
+        same = same && equal(r, model, REPORT_WORDS);
+    }
+    same
+        && ArraysLib::vesper_arrays_report_sum(r) == model_sum(model)
+        && ArraysLib::vesper_arrays_report_sum(model) == model_sum(model)
+}
+
+fn array_fields_are_read_and_written_in_place() -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    one_report_in_place(0, 0)
+        && one_report_in_place(7, 250)
+        && one_report_in_place(MAX_U64, 255)
+        && one_report_in_place(1099511627776, 3)
+}
+
+// `set`'s `Fail` status and error tag.
+fn set(r: u64, at: u64, v: u64) -> (u64, u64) eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let _ = ArraysLib::vesper_arrays_report_set(r, at, v, fail);
+    (peek(fail, 0), peek(fail, 1))
+}
+
+fn an_unproved_index_raises() -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let r = report(1, 1);
+    let (first, _) = set(r, 15, 99);
+    let written = first == OK && peek(r, WORDS +% 15) == 99;
+    let before = report(1, 1);
+    let _ = set(before, 15, 99);
+    let (s1, e1) = set(r, TABLE_LEN, 5);
+    let (s2, e2) = set(r, MAX_U64, 5);
+    // A failed write leaves the array unchanged.
+    written
+        && s1 == RAISED
+        && e1 == INDEX_OUT_OF_BOUNDS
+        && s2 == RAISED
+        && e2 == INDEX_OUT_OF_BOUNDS
+        && equal(r, before, REPORT_WORDS)
+}
+
+fn reversed(xs: u64) -> u64 eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let result = block(TABLE_LEN);
+    let _ = ArraysLib::vesper_arrays_words_reversed(result, xs);
+    result
+}
+
+fn whole_arrays_cross() -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let xs = block(TABLE_LEN);
+    let full = block(TABLE_LEN);
+    for i in 0..TABLE_LEN {
+        poke(xs, i, (i +% 1) *% 1000);
+        poke(full, i, MAX_U64);
+    }
+    let back = reversed(xs);
+    let mut mirrored = true;
+    for i in 0..TABLE_LEN {
+        if peek(back, i) != peek(xs, 15 -% i) {
+            mirrored = false;
+        }
+    }
+    ArraysLib::vesper_arrays_words_total(xs) == 136000
+        && mirrored
+        && ArraysLib::vesper_arrays_words_total(full) == (0 -% 16)
+}
+
+fn block_at(index: u64) -> u64 {
+    1 +% (index *% 2)
+}
+
+// Merge into the first overlapping block, else append, else drop the lowest
+// block. Returns the number of blocks.
+fn model_add(b: u64, lo: u64, hi: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let n = peek(b, 0);
+    for i in 0..n {
+        let at = block_at(i);
+        let x_lo = peek(b, at);
+        let x_hi = peek(b, at +% 1);
+        if lo <= x_hi && x_lo <= hi {
+            poke(b, at, if lo < x_lo { lo } else { x_lo });
+            poke(b, at +% 1, if hi > x_hi { hi } else { x_hi });
+            return n;
+        }
+    }
+    if n < BOARD_BLOCKS {
+        poke(b, block_at(n), lo);
+        poke(b, block_at(n) +% 1, hi);
+        poke(b, 0, n +% 1);
+        return (n +% 1);
+    }
+    for i in 1..BOARD_WORDS {
+        if i > 2 {
+            poke(b, i -% 2, peek(b, i));
+        }
+    }
+    poke(b, block_at(15), lo);
+    poke(b, block_at(15) +% 1, hi);
+    n
+}
+
+fn an_array_of_structs_is_a_scoreboard() -> bool eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    let b = block(BOARD_WORDS);
+    let _ = ArraysLib::vesper_arrays_board_new(b);
+    let model = block(BOARD_WORDS);
+    let mut same = equal(b, model, BOARD_WORDS);
+    let mut x: u64 = 2654435769;
+    for step in 0..STEPS {
+        x = (x *% 6364136223846793005) +% 1442695040888963407;
+        let lo = (wrapping_shr_u64(x, 33) % 4000) +% (step *% 50);
+        let hi = lo +% (wrapping_shr_u64(x, 20) % 40);
+        let count = ArraysLib::vesper_arrays_board_add(b, lo, hi);
+        same = same && count == model_add(model, lo, hi) && equal(b, model, BOARD_WORDS);
+    }
+    let mut covered: u64 = 0;
+    for i in 0..peek(model, 0) {
+        let at = block_at(i);
+        covered = covered +% (peek(model, at +% 1) -% peek(model, at));
+    }
+    same && peek(model, 0) == BOARD_BLOCKS && ArraysLib::vesper_arrays_board_covered(b) == covered
+}
+
+pub fn main() -> u64 eff [Ffi[ArraysLib], Ffi[AbiMemory]] {
+    if !array_fields_are_element_cells_in_order() {
+        1
+    } else if !array_fields_are_read_and_written_in_place() {
+        2
+    } else if !an_unproved_index_raises() {
+        3
+    } else if !whole_arrays_cross() {
+        4
+    } else if !an_array_of_structs_is_a_scoreboard() {
+        5
+    } else {
+        0
+    }
+}

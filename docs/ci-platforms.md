@@ -6,7 +6,7 @@ CI has three parts:
   tests, lints, Lean replays and acceptance tasks on GitHub-hosted Linux
   runners.
 - **Platforms** (`.github/workflows/platforms.yml`) runs host-specific tests
-  on macOS AArch64 and Windows x86_64 MSVC, and the port harness on Linux.
+  on macOS AArch64 and Windows x86_64 MSVC.
 - **CI gate** (`.github/workflows/ci-gate.yml`) sums every result for a
   commit into one status, `CI gate`, which branch protection requires.
 
@@ -137,12 +137,10 @@ hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 
 | Job | What it does |
 | --- | --- |
-| Plan platform coverage | `aspect ci plan-platform-workflow` and `aspect ci choose-platform-ports` decide which native jobs and port shards run |
+| Plan platform coverage | `aspect ci plan-platform-workflow` decides which native jobs run |
 | Stage 2 vesper object (Linux for macOS / Windows) | Builds the arm64 Mach-O or x64 COFF object of `packages/vesper-cli` on Linux with the Stage 2 exe builder (`.github/actions/stage2-cli-object`, `aspect ci build-stage2-cli-object`) |
 | macOS (AArch64) | Links `target/stage2/vesper` (`aspect ci link-stage2-cli`), then runs the host-specific tests |
 | Windows (x86_64 MSVC) | Links `target/stage2/vesper.exe` (`scripts/windows/link-vesper-exe.ps1`, static CRT), then runs the host-specific tests |
-| Vesper ports compiler | Builds `//:vesper_shipped_compiler` once for the shards (`.github/actions/shipped-compiler`) |
-| Vesper ports (Linux n/N) | The port harness (`aspect acceptance test-port-harness`), sharded by `scripts/port-harness-plan.json` |
 | Platform validation complete | Requires the jobs above, accepting the ones the plan skipped |
 
 The native jobs run only host-specific coverage, with Cargo and the linked
@@ -161,9 +159,9 @@ The native jobs run only host-specific coverage, with Cargo and the linked
   recovery of a committed record through `@vesper/quarry-durable`.
 - Both: the `@vesper/mapfile` file mappings (`tests/platform/mapfile`), built
   and run with the linked `vesper`.
-- Both: the export ABI tier from `scripts/port-abi-plan.json`, which links
-  Vesper-compiled Mach-O or COFF objects into Rust, so it depends on the
-  host's object format and calling convention.
+- Both: the `vesper-port-abi` tests (`scripts/port-abi-plan.json`). macOS
+  also builds each export ABI fixture library with the linked `vesper` and
+  compiles its Rust binding (`aspect ci test-port-abi`).
 
 Every step after the link sees the linked `vesper` as `VESPER_PORT_COMPILER`
 and runs it as `VESPER_NATIVE_BINARY` for the executable checks.
@@ -176,14 +174,6 @@ A pull request that changes only documentation, or only paths listed in
 `host_independent_paths` of `scripts/ci/platform_test_profiles.json`, skips
 the macOS and Windows jobs. Add a path to that list only when no macOS or
 Windows job builds or runs it.
-
-The port shards run on main, nightly and manual runs. A dispatch for a pull
-request sets the plan's ports to `none`, and the shard jobs are skipped. On a
-manual `pr`-profile run, `aspect ci port-harness-selection` picks the ports a
-change can affect: a change inside crates outside the compiler's dependency
-closure runs only those crates' blocks and their dependents', and any other
-change runs every port. When a shard passes about 35 minutes, move a shard
-boundary or add a shard in `scripts/port-harness-plan.json`.
 
 Main runs of Platforms are never cancelled and run one at a time. A newer
 dispatch for a pull request branch cancels the older one.

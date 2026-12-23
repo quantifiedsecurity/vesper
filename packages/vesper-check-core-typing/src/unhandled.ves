@@ -600,9 +600,10 @@ pub fn declares_fail(in ck: Ck, in error: Str) -> bool {
     false
 }
 
-// Whether the span `start..end` is inside a closure or the body of a
-// handler, where `failure_effects` requires its failure.
-pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
+// The spans of the closures and of the handled bodies, where
+// `failure_effects` requires a failure: start and end pairs.
+fn followed_spans(in ck: Ck) -> ChunkSeq[u64] {
+    let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..ck.exs.len() {
         let ex = ck.ex(n32(i));
         let around = if ex.kind == E_CLOSURE {
@@ -612,7 +613,19 @@ pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
         } else {
             continue;
         };
-        if around.start <= start && end <= around.end {
+        spans.push(around.start);
+        spans.push(around.end);
+    }
+    spans
+}
+
+// Whether the span `start..end` is inside one of `spans` (`followed_spans`).
+fn followed(in spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
+    for i in 0..spans.len() >> SPAN_SHIFT {
+        let record = i *% SPAN_WIDTH;
+        if u64_at(in spans, add(record, SPAN_START)) <= start
+            && end <= u64_at(in spans, add(record, SPAN_END))
+        {
             return true;
         }
     }
@@ -682,11 +695,12 @@ fn collect_ops(in ck: Ck, in rows: ChunkSeq[u64], overflow: bool, inout ops: Chu
         return;
     }
     let mismatch = fail_mismatch(in ck, error);
+    let spans = followed_spans(in ck);
     for i in 0..rows.len() >> SPAN_SHIFT {
         let record = i *% SPAN_WIDTH;
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
-        if !followed(in ck, start, end) {
+        if !followed(in spans, start, end) {
             ops.push(FailingOp { start, end, overflow, mismatch });
         }
     }
@@ -707,11 +721,12 @@ pub fn failure_pending(in ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool
     if rows.is_empty() || declares_fail(in ck, error) {
         return false;
     }
+    let spans = followed_spans(in ck);
     for i in 0..rows.len() >> SPAN_SHIFT {
         let record = i *% SPAN_WIDTH;
         let start = u64_at(in rows, add(record, SPAN_START));
         let end = u64_at(in rows, add(record, SPAN_END));
-        if !followed(in ck, start, end) {
+        if !followed(in spans, start, end) {
             return true;
         }
     }
@@ -730,7 +745,7 @@ pub fn failure_here(inout ck: Ck, ex: Ex) {
         };
         if op_fails(inout ck.facts, ex.start, ex.end, partial)
             && !declares_fail(in ck, error)
-            && !followed(in ck, ex.start, ex.end)
+            && !followed(in followed_spans(in ck), ex.start, ex.end)
         {
             let message = if fail_mismatch(in ck, error) {
                 MISMATCH_FAIL

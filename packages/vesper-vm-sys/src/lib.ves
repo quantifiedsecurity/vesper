@@ -8,98 +8,118 @@
 // A function that returns a `u32` returns `SUCCESS` or the operating system's
 // error number.
 
+use @vesper/ffi::{CStr, OsError, c_str};
+use self::sys::vm_sys::{
+    EINTR,
+    EINVAL,
+    HAS_HUGEPAGE,
+    MADV_DONTNEED,
+    MADV_FREE,
+    MADV_HUGEPAGE,
+    MAP_ANON_PRIVATE,
+    NO_FILE,
+    O_RDONLY,
+    PROT_NONE,
+    PROT_READ_WRITE,
+    SC_PAGESIZE,
+    close,
+    madvise,
+    mmap,
+    mprotect,
+    munmap,
+    open,
+    read,
+    sysconf,
+};
+
 pub const SUCCESS: u32 = 0;
 
-// What `mmap` and `sysconf` answer when they fail: -1, all bits set.
-const MAP_FAILED: u64 = 18446744073709551615;
 const SMAPS_PATH: Str = "/proc/self/smaps";
 // How much of `SMAPS_PATH` one `read` asks for.
 const SMAPS_CHUNK_BYTES: u64 = 4096;
 
-pub fn page_size() -> Result[u64, u32] eff [Ffi[VmSys]] {
-    let (size, code) = VmSys::sysconf(VmSys::SC_PAGESIZE);
-    if size <= 0 {
-        Result::Err(code)
-    } else {
-        Result::Ok(wrapping_u64(size))
+// The error number `failure` carries.
+fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+pub fn page_size() -> Result[u64, u32] eff [Ffi[vm_sys]] {
+    match sysconf(SC_PAGESIZE) {
+        Result::Ok(size) => Result::Ok(wrapping_u64(size)),
+        Result::Err(failure) => Result::Err(errno_of(in failure)),
     }
 }
 
 // Maps `len` bytes of zeroed private memory, readable and writable, at an
 // address the system chooses. Linux reserves no swap for it.
-pub fn map_anon_rw(len: u64) -> Result[u64, u32] eff [Ffi[VmSys]] {
-    let (address, code) = VmSys::mmap(
-        0,
-        len,
-        VmSys::PROT_READ_WRITE,
-        VmSys::MAP_ANON_PRIVATE,
-        VmSys::NO_FILE,
-        0,
-    );
-    if address == MAP_FAILED {
-        Result::Err(code)
-    } else {
-        Result::Ok(address)
+pub fn map_anon_rw(len: u64) -> Result[u64, u32] eff [Ffi[vm_sys]] {
+    match mmap(0, len, PROT_READ_WRITE, MAP_ANON_PRIVATE, NO_FILE, 0) {
+        Result::Ok(address) => Result::Ok(address),
+        Result::Err(failure) => Result::Err(errno_of(in failure)),
     }
 }
 
-fn status(result: i32, code: u32) -> u32 {
-    if result == 0 { SUCCESS } else { code }
+fn status(result: Result[Unit, OsError]) -> u32 {
+    match result {
+        Result::Ok(_) => SUCCESS,
+        Result::Err(failure) => errno_of(in failure),
+    }
 }
 
-pub fn unmap(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    let (result, code) = VmSys::munmap(address, len);
-    status(result, code)
+pub fn unmap(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    status(munmap(address, len))
 }
 
 // Makes the pages inaccessible: a later read or write of them faults.
-pub fn protect_none(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    let (result, code) = VmSys::mprotect(address, len, VmSys::PROT_NONE);
-    status(result, code)
+pub fn protect_none(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    status(mprotect(address, len, PROT_NONE))
 }
 
-fn advise(address: u64, len: u64, advice: i32) -> u32 eff [Ffi[VmSys]] {
-    let (result, code) = VmSys::madvise(address, len, advice);
-    status(result, code)
+fn advise(address: u64, len: u64, advice: i32) -> u32 eff [Ffi[vm_sys]] {
+    status(madvise(address, len, advice))
 }
 
 // Says that the contents are no longer needed. Linux drops the pages at once,
 // so they read back as zero.
-pub fn advise_dontneed(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    advise(address, len, VmSys::MADV_DONTNEED)
+pub fn advise_dontneed(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    advise(address, len, MADV_DONTNEED)
 }
 
 // Lets the system reclaim the pages when it needs memory. Until then, and
 // after a later write, they keep their contents.
-pub fn advise_free(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    advise(address, len, VmSys::MADV_FREE)
+pub fn advise_free(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    advise(address, len, MADV_FREE)
 }
 
 // Asks Linux to back the range with transparent huge pages. A kernel built
 // without them, and macOS, answer `EINVAL`.
-pub fn advise_hugepage(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    if VmSys::HAS_HUGEPAGE == 0 {
-        return VmSys::EINVAL;
+pub fn advise_hugepage(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    if HAS_HUGEPAGE == 0 {
+        return EINVAL;
     }
-    advise(address, len, VmSys::MADV_HUGEPAGE)
+    advise(address, len, MADV_HUGEPAGE)
 }
 
 // Appends everything left in `fd` to `into`, and answers `SUCCESS` or the
 // error that stopped it.
-fn read_to_end(fd: i32, inout into: ChunkSeq[u8]) -> u32 eff [Ffi[VmSys]] {
+fn read_to_end(fd: i32, inout into: ChunkSeq[u8]) -> u32 eff [Ffi[vm_sys]] {
     let mut chunk = ChunkSeq::new[u8]();
     chunk.resize(SMAPS_CHUNK_BYTES, 0);
     loop {
-        let (count, code) = VmSys::read(fd, inout chunk[0..SMAPS_CHUNK_BYTES]);
-        if count == 0 {
-            return SUCCESS;
-        }
-        if count < 0 {
-            if code != VmSys::EINTR {
-                return code;
+        let answer = read(fd, inout chunk[0..SMAPS_CHUNK_BYTES]);
+        match answer {
+            Result::Ok(count) => {
+                if count == 0 {
+                    return SUCCESS;
+                }
+                into.extend(in chunk[0..wrapping_u64(count)]);
             }
-        } else {
-            into.extend(in chunk[0..wrapping_u64(count)]);
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return code;
+                }
+            }
         }
     }
     SUCCESS
@@ -107,19 +127,22 @@ fn read_to_end(fd: i32, inout into: ChunkSeq[u8]) -> u32 eff [Ffi[VmSys]] {
 
 // The bytes of `/proc/self/smaps`, the process's mappings and what backs them.
 // Linux only: macOS has no such file and answers the error of opening it.
-pub fn read_proc_self_smaps() -> Result[ChunkSeq[u8], u32] eff [Ffi[VmSys]] {
-    let fd = match VmSys::open(in SMAPS_PATH.as_bytes(), VmSys::O_RDONLY, 0) {
-        Result::Ok((fd, code)) => {
-            if fd < 0 {
-                return Result::Err(code);
-            }
-            fd
-        }
-        Result::Err(_) => return Result::Err(VmSys::EINVAL),
+pub fn read_proc_self_smaps() -> Result[ChunkSeq[u8], u32] eff [Ffi[vm_sys]] {
+    match c_str(in SMAPS_PATH.as_bytes()) {
+        Option::Some(path) => read_file(in path),
+        Option::None => Result::Err(EINVAL),
+    }
+}
+
+// The bytes of the file at `path`.
+fn read_file(in path: CStr) -> Result[ChunkSeq[u8], u32] eff [Ffi[vm_sys]] {
+    let fd = match open(in path, O_RDONLY, 0) {
+        Result::Ok(fd) => fd,
+        Result::Err(failure) => return Result::Err(errno_of(in failure)),
     };
     let mut bytes = ChunkSeq::new[u8]();
     let code = read_to_end(fd, inout bytes);
-    let _ = VmSys::close(fd);
+    let _ = close(fd);
     if code == SUCCESS {
         Result::Ok(bytes)
     } else {

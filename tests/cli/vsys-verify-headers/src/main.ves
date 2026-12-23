@@ -55,40 +55,40 @@ fn add_word(inout spec.{process}: CommandSpec, in word: Str) -> bool {
     word == "" || add_arg(inout spec, in word) == Result::Ok(())
 }
 
-// One run of `vsys verify-headers` from the fixture `directory`: the package
-// argument, up to two further words, whether it succeeds, and a part of what
-// it prints.
-copy struct Case {
-    directory: Str,
-    package: Str,
-    option: Str,
-    value: Str,
+// One run of `vsys verify-headers` from the fixture directory `from`: the
+// package argument, up to two further words, whether it succeeds, and a part of
+// what it prints.
+fn matches(
+    in compiler: Str,
+    in repo: Str,
+    in from: Str,
+    in package: Str,
+    in option: Str,
+    in value: Str,
     succeeds: bool,
-    part: Str,
-}
-
-fn matches(in compiler: Str, in repo: Str, case: Case) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    in part: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
     let mut directory = String::new();
     directory.push_str(in repo);
     directory.push_str(in FIXTURE_DIRECTORY);
-    directory.push_str(in case.directory);
+    directory.push_str(in from);
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in compiler, in directory.as_str(), limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
     };
     let mut good = match var(in PATH_VARIABLE) {
-        Option::Some(value) =>
-            set_env(inout spec, in PATH_VARIABLE, in value.as_str()) == Result::Ok(()),
+        Option::Some(path) =>
+            set_env(inout spec, in PATH_VARIABLE, in path.as_str()) == Result::Ok(()),
         Option::None => true,
     };
     good = good && add_word(inout spec, in "vsys");
     good = good && add_word(inout spec, in "verify-headers");
-    good = good && add_word(inout spec, in case.package);
+    good = good && add_word(inout spec, in package);
     good = good && add_word(inout spec, in "--cc");
     good = good && add_word(inout spec, in "cc");
-    good = good && add_word(inout spec, in case.option);
-    good = good && add_word(inout spec, in case.value);
+    good = good && add_word(inout spec, in option);
+    good = good && add_word(inout spec, in value);
     if !good {
         discard(sink spec);
         return false;
@@ -101,9 +101,31 @@ fn matches(in compiler: Str, in repo: Str, case: Case) -> bool eff [Ffi[StdEnv],
         Completion::Exited(status) => status.exited && status.code == 0,
         _ => false,
     };
-    succeeded == case.succeeds
-        && (holds(in output.stdout_bytes.as_slice(), in case.part.as_bytes())
-            || holds(in output.stderr_bytes.as_slice(), in case.part.as_bytes()))
+    succeeded == succeeds
+        && (holds(in output.stdout_bytes.as_slice(), in part.as_bytes())
+            || holds(in output.stderr_bytes.as_slice(), in part.as_bytes()))
+}
+
+// Runs one case and names it when it differs: 1 for a difference, else 0.
+fn differing(
+    in compiler: Str,
+    in repo: Str,
+    in from: Str,
+    in package: Str,
+    in option: Str,
+    in value: Str,
+    succeeds: bool,
+    in part: Str,
+) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if matches(in compiler, in repo, in from, in package, in option, in value, succeeds, in part) {
+        return 0;
+    }
+    say(in "differs: ");
+    say(in from);
+    say(in " ");
+    say(in part);
+    say(in "\n");
+    1
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
@@ -115,70 +137,76 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::Some(repo) => repo,
         Option::None => return EXIT_FAILED,
     };
-    let cases: [Case; 6] = [
-        // The C compiler accepts every check.
-        Case {
-            directory: "agrees",
-            package: ".",
-            option: "",
-            value: "",
-            succeeds: true,
-            part: "sys::os on ",
-        },
-        Case {
-            directory: "agrees",
-            package: ".",
-            option: "--print",
-            value: "",
-            succeeds: true,
-            part: "_Static_assert(_Generic(&getpid, int (*)(void): 1, default: 0)",
-        },
-        // A wrong constant fails, and the compiler says which.
-        Case {
-            directory: "disagrees",
-            package: ".",
-            option: "",
-            value: "",
-            succeeds: false,
-            part: "O_CLOEXEC value",
-        },
-        // A package is found by name among the current one's dependencies.
-        Case {
-            directory: "named",
-            package: "@vesper-test/vsys-verify-agrees",
-            option: "",
-            value: "",
-            succeeds: true,
-            part: "sys::os on ",
-        },
-        Case {
-            directory: "named",
-            package: ".",
-            option: "",
-            value: "",
-            succeeds: false,
-            part: "no `[vsys.<name>]` table names `headers`",
-        },
-        Case {
-            directory: "agrees",
-            package: ".",
-            option: "--target",
-            value: "vax-dec-vms",
-            succeeds: false,
-            part: "unknown target",
-        },
-    ];
     let mut failures: u64 = 0;
-    for case in cases {
-        if !matches(in compiler.as_str(), in repo.as_str(), case) {
-            failures = failures +% 1;
-            say(in "differs: ");
-            say(in case.directory);
-            say(in " ");
-            say(in case.part);
-            say(in "\n");
-        }
-    }
+    // The C compiler accepts every check.
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "agrees",
+            in ".",
+            in "",
+            in "",
+            true,
+            in "sys::os on ",
+        );
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "agrees",
+            in ".",
+            in "--print",
+            in "",
+            true,
+            in "_Static_assert(_Generic(&getpid, int (*)(void): 1, default: 0)",
+        );
+    // A wrong constant fails, and the compiler says which.
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "disagrees",
+            in ".",
+            in "",
+            in "",
+            false,
+            in "O_CLOEXEC value",
+        );
+    // A package is found by name among the current one's dependencies.
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "named",
+            in "@vesper-test/vsys-verify-agrees",
+            in "",
+            in "",
+            true,
+            in "sys::os on ",
+        );
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "named",
+            in ".",
+            in "",
+            in "",
+            false,
+            in "no `[vsys.<name>]` table names `headers`",
+        );
+    failures = failures
+        +% differing(
+            in compiler.as_str(),
+            in repo.as_str(),
+            in "agrees",
+            in ".",
+            in "--target",
+            in "vax-dec-vms",
+            false,
+            in "unknown target",
+        );
     if failures == 0 {
         EXIT_PASSED
     } else {

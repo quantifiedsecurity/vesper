@@ -1,0 +1,234 @@
+// The export ABI v3 gauge through the C ABI: copy structs lent in place, one
+// word per cell, slices of structs read and rewritten in place, and no
+// allocation.
+use @t/export-abi-memory::{block, peek, poke, slot, view};
+
+// Words of a `Gauge`, in field order.
+const COUNT: u64 = 0;
+const TOTAL: u64 = 1;
+const LAST: u64 = 2;
+const SMALL: u64 = 3;
+const WIDE: u64 = 4;
+const FLAGS: u64 = 5;
+const SEEN: u64 = 6;
+const PHASE: u64 = 7;
+const PEAK_TAG: u64 = 8;
+const PEAK: u64 = 9;
+const SPAN_LO: u64 = 10;
+const SPAN_HI: u64 = 11;
+const RATIO: u64 = 12;
+const INDEX: u64 = 13;
+const DELTA: u64 = 14;
+const GAUGE_WORDS: u64 = 15;
+// A `Sample` is `at`, `level`, `weight`.
+const SAMPLE_WORDS: u64 = 3;
+const IDLE: u64 = 0;
+const RISING: u64 = 1;
+const FALLING: u64 = 2;
+const SOME: u64 = 1;
+// The bits of 0.5: every record doubles the ratio, one exponent step.
+const HALF_BITS: u64 = 4602678819172646912;
+const EXPONENT_STEP: u64 = 4503599627370496;
+const ORIGIN: i64 = -7;
+const EDGE_READINGS: u64 = 4;
+const RECORDED: u64 = 40;
+const SCANNED: u64 = 64;
+const SEED: u64 = 11400714819323198485;
+
+fn signed(value: i64) -> u64 {
+    wrapping_u64(value)
+}
+
+// `value` cut to the width of an `i32` and sign-extended.
+fn as_i32(value: u64) -> u64 {
+    wrapping_u64(widen_i64(wrapping_i32(value)))
+}
+
+fn as_i8(value: u64) -> u64 {
+    wrapping_u64(widen_i64(wrapping_i8(value)))
+}
+
+fn less(a: u64, b: u64) -> bool {
+    wrapping_i64(a) < wrapping_i64(b)
+}
+
+fn next_random(x: u64) -> u64 {
+    let a = x ^ wrapping_shl_u64(x, 13);
+    let b = a ^ wrapping_shr_u64(a, 7);
+    b ^ wrapping_shl_u64(b, 17)
+}
+
+// `count` samples of three words each: the edges of every width, then a
+// deterministic stream.
+fn readings(count: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let all = block(count *% SAMPLE_WORDS);
+    put(all, 0, 18446744073709551615, 2147483647, 255);
+    put(all, 1, 0, signed(-2147483648), 0);
+    put(all, 2, 9223372036854775808, signed(-1), 128);
+    put(all, 3, 65535, 0, 127);
+    let mut x: u64 = SEED;
+    for i in EDGE_READINGS..count {
+        x = next_random(x);
+        put(all, i, x, as_i32(wrapping_shr_u64(x, 16)), wrapping_shr_u64(x, 3) & 255);
+    }
+    all
+}
+
+fn sample(all: u64, index: u64) -> u64 {
+    slot(all, index *% SAMPLE_WORDS)
+}
+
+fn put(all: u64, index: u64, at: u64, level: u64, weight: u64) eff [Ffi[AbiMemory]] {
+    let s = sample(all, index);
+    poke(s, 0, at);
+    poke(s, 1, level);
+    poke(s, 2, weight);
+}
+
+// The state `gauge_new` answers, written out independently of the library.
+fn fresh(origin: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let g = block(GAUGE_WORDS);
+    poke(g, TOTAL, origin);
+    poke(g, SPAN_LO, origin);
+    poke(g, SPAN_HI, origin);
+    poke(g, RATIO, HALF_BITS);
+    g
+}
+
+// What recording the sample at `s` does to the state at `g`.
+fn model(g: u64, s: u64) eff [Ffi[AbiMemory]] {
+    let at = peek(s, 0);
+    let level = peek(s, 1);
+    let weight = peek(s, 2);
+    let last = peek(g, LAST);
+    poke(
+        g,
+        PHASE,
+        if less(last, level) {
+            RISING
+        } else if less(level, last) {
+            FALLING
+        } else {
+            IDLE
+        },
+    );
+    poke(g, COUNT, peek(g, COUNT) +% 1);
+    poke(g, TOTAL, peek(g, TOTAL) +% level);
+    poke(g, LAST, level);
+    poke(g, SMALL, as_i8(peek(g, SMALL) +% weight));
+    poke(g, WIDE, (peek(g, WIDE) +% at) & 65535);
+    poke(g, FLAGS, (peek(g, FLAGS) +% weight) & 4294967295);
+    poke(g, SEEN, 1);
+    let peak = peek(g, PEAK);
+    if peek(g, PEAK_TAG) != SOME || at > peak {
+        poke(g, PEAK, at);
+    }
+    poke(g, PEAK_TAG, SOME);
+    if less(level, peek(g, SPAN_LO)) {
+        poke(g, SPAN_LO, level);
+    }
+    if less(peek(g, SPAN_HI), level) {
+        poke(g, SPAN_HI, level);
+    }
+    poke(g, RATIO, peek(g, RATIO) +% EXPONENT_STEP);
+    poke(g, INDEX, peek(g, INDEX) +% 1);
+    poke(g, DELTA, level -% 1);
+}
+
+fn same(a: u64, b: u64) -> bool eff [Ffi[AbiMemory]] {
+    let mut equal = true;
+    for i in 0..GAUGE_WORDS {
+        if peek(a, i) != peek(b, i) {
+            equal = false;
+        }
+    }
+    equal
+}
+
+fn gauge(origin: u64) -> u64 eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let g = block(GAUGE_WORDS);
+    let _ = GaugeLib::vesper_gauge_gauge_new(g, origin);
+    g
+}
+
+fn every_cell_round_trips() -> bool eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let g = gauge(signed(ORIGIN));
+    let expected = fresh(signed(ORIGIN));
+    let mut equal = same(g, expected);
+    let all = readings(RECORDED);
+    let phase = block(1);
+    for i in 0..RECORDED {
+        let s = sample(all, i);
+        let _ = GaugeLib::vesper_gauge_gauge_record(g, s);
+        model(expected, s);
+        let _ = GaugeLib::vesper_gauge_gauge_phase(phase, g);
+        equal = equal && same(g, expected) && peek(phase, 0) == peek(expected, PHASE);
+    }
+    equal
+}
+
+fn slices_are_read_in_place() -> bool eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let all = readings(SCANNED);
+    let g = gauge(0);
+    let expected = fresh(0);
+    for i in 0..SCANNED {
+        model(expected, sample(all, i));
+    }
+    let counted = GaugeLib::vesper_gauge_gauge_scan(g, view(SCANNED, all));
+    let again = GaugeLib::vesper_gauge_gauge_scan(g, view(0, all));
+    counted == SCANNED && again == SCANNED && same(g, expected)
+}
+
+fn samples_are_rewritten_in_place() -> bool eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let all = readings(SCANNED);
+    let before = readings(SCANNED);
+    let _ = GaugeLib::vesper_gauge_shift_samples(view(SCANNED, all), 9);
+    let mut equal = true;
+    for i in 0..SCANNED {
+        let now = sample(all, i);
+        let was = sample(before, i);
+        equal = equal
+            && peek(now, 0) == peek(was, 0)
+            && peek(now, 1) == as_i32(peek(was, 1) +% 9)
+            && peek(now, 2) == (peek(was, 2) +% 1) & 255;
+    }
+    equal
+}
+
+fn by_value_forms() -> bool eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let one = readings(EDGE_READINGS);
+    let s = sample(one, 2);
+    // `level` -1 tripled, plus `weight` 128; the caller's sample is unchanged.
+    let scored = GaugeLib::vesper_gauge_sample_score(s) == 125 && peek(s, 1) == signed(-1);
+    let span = block(2);
+    poke(span, 0, signed(-5));
+    poke(span, 1, 37);
+    scored && GaugeLib::vesper_gauge_span_width(span) == 42
+}
+
+fn no_call_allocates() -> bool eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    let g = gauge(0);
+    let all = readings(SCANNED);
+    let whole = view(SCANNED, all);
+    let before = GaugeLib::vesper_gauge_live_allocations();
+    let _ = GaugeLib::vesper_gauge_gauge_scan(g, whole);
+    let _ = GaugeLib::vesper_gauge_gauge_record(g, sample(all, 0));
+    let _ = GaugeLib::vesper_gauge_shift_samples(whole, 1);
+    GaugeLib::vesper_gauge_live_allocations() == before
+}
+
+pub fn main() -> u64 eff [Ffi[GaugeLib], Ffi[AbiMemory]] {
+    if !every_cell_round_trips() {
+        1
+    } else if !slices_are_read_in_place() {
+        2
+    } else if !samples_are_rewritten_in_place() {
+        3
+    } else if !by_value_forms() {
+        4
+    } else if !no_call_allocates() {
+        5
+    } else {
+        0
+    }
+}

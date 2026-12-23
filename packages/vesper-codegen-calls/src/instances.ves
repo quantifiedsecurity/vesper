@@ -179,6 +179,12 @@ impl Syms {
     pub fn is_verified(self, sym: u32) -> bool {
         sym == self.const_time || sym == self.realtime || sym == self.det_float
     }
+
+    // A capability with no argument and no evidence at run time: it changes
+    // how a body is checked or lowered, not how the function is called.
+    pub fn is_erased(self, sym: u32) -> bool {
+        self.is_verified(sym) || sym == self.const_denorm
+    }
 }
 
 // `ffi_lowering::is_foreign_effect`.
@@ -513,7 +519,12 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let field_ty = substitute(inout types, field.ty, in vars);
-            if !result && contains_fn_in(inout types, in world, field_ty, inout seen) {
+            // A struct's field that is a function holds a record's address,
+            // which is data; an enum's payload holds the value itself.
+            if !result
+                && (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                && contains_fn_in(inout types, in world, field_ty, inout seen)
+            {
                 result = true;
             }
         }
@@ -694,8 +705,11 @@ pub fn inline_function_param(
 }
 
 // A helper with an ordinary lexical effect needs the caller's handler
-// stack. Only closed, unlabelled operations share this calling convention.
+// stack, whatever erased capabilities its row also names. Only closed,
+// unlabelled operations share this calling convention.
 // The scalar planner checks that every operation has a matching handler.
+// A foreign library's `Ffi[Lib]` beside them needs none: its operations are
+// direct calls wherever the body is expanded.
 pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects: u32) -> bool {
     let row = types.row(effects);
     if row.tail != 0 {
@@ -707,10 +721,15 @@ pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects:
         if effect.label != 0 {
             return false;
         }
-        if effect.name == syms.fail && effect.n == 1 {
+        if (effect.name == syms.fail && effect.n == 1)
+            || (effect.n == 0 && is_foreign(in names, effect.name))
+        {
             continue;
         }
-        if effect.n != 0 || is_foreign(in names, effect.name) || syms.is_capability(effect.name) {
+        if effect.n == 0 && syms.is_erased(effect.name) {
+            continue;
+        }
+        if effect.n != 0 || syms.is_capability(effect.name) {
             return false;
         }
         handled = true;

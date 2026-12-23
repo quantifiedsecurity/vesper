@@ -300,6 +300,34 @@ pub fn seq_elem_addr(
     ins_iadd(inout b, data, offset)
 }
 
+// Whether an element is stored narrower than its one-word value: a narrow
+// packed `Option`.
+pub fn elem_is_narrow_agg(e: ElemDesc) -> bool {
+    elem_is_agg(e) && e.stride < wrapping_i64(widen_u64(elem_size(e)))
+}
+
+// The `stride` low bytes of the word `v`, stored at `addr`.
+pub fn seq_store_narrow(inout b.{raw}: Builder, addr: Value, v: Value, stride: i64) {
+    if stride == 1 {
+        ins_istore8(inout b, PLAIN, v, addr, 0);
+    } else if stride == 2 {
+        ins_istore16(inout b, PLAIN, v, addr, 0);
+    } else {
+        ins_istore32(inout b, PLAIN, v, addr, 0);
+    }
+}
+
+// `stride` bytes at `addr`, zero-extended to a word.
+pub fn seq_load_narrow(inout b.{raw}: Builder, addr: Value, stride: i64) -> Value {
+    if stride == 1 {
+        ins_uload8(inout b, ty_i64(), PLAIN, addr, 0)
+    } else if stride == 2 {
+        ins_uload16(inout b, ty_i64(), PLAIN, addr, 0)
+    } else {
+        ins_uload32(inout b, PLAIN, addr, 0)
+    }
+}
+
 pub fn seq_load_elem(
     inout b.{raw}: Builder,
     in m: Module,
@@ -314,7 +342,12 @@ pub fn seq_load_elem(
         } else {
             alloc(inout b, in m, sz)
         };
-        copy_bytes(inout b, addr, copy, sz);
+        if elem_is_narrow_agg(e) {
+            let word = seq_load_narrow(inout b, addr, e.stride);
+            ins_store(inout b, PLAIN, word, copy, 0);
+        } else {
+            copy_bytes(inout b, addr, copy, sz);
+        }
         return copy;
     }
     if e.stride == 1 {
@@ -335,13 +368,18 @@ pub fn seq_elem_for_store(
     e: ElemDesc,
     optimize: bool,
 ) -> Value {
-    if optimize && elem_is_agg(e) {
+    if optimize && elem_is_agg(e) && !elem_is_narrow_agg(e) {
         return addr;
     }
     seq_load_elem(inout b, in m, addr, e, optimize)
 }
 
 pub fn seq_store_elem(inout b: Builder, addr: Value, raw: Value, e: ElemDesc, optimize: bool) {
+    if elem_is_narrow_agg(e) {
+        let word = ins_load(inout b, ty_i64(), PLAIN, raw, 0);
+        seq_store_narrow(inout b, addr, word, e.stride);
+        return;
+    }
     if elem_is_agg(e) {
         copy_bytes(inout b, raw, addr, elem_size(e));
         return;

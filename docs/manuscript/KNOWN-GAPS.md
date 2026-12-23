@@ -64,24 +64,31 @@ apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
-compiler calls none of them. The compiler parses and types no hole operation.
+compiler calls none of them.
+`vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
+the `abandon` operations in a single-file module, with no hole ages: a block's
+value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
+performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
+value. `vesper run` and `vesper build --target wasm32-wasip2` execute the holes
+of a single-file module, unoptimized, and a Wasm module that uses holes
+reclaims no heap. A package types no hole operation, `reuse_hole` is missing,
+and no native build executes holes.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
-variant of the enum forces its scrutinee first. Forcing recurses, so its stack
-depth grows with the chain it walks: the `!` marker is checked and unused. The
-forced value replaces the scrutinee by value, so the match consumes it, and
+variant of the enum forces its scrutinee first. A force takes constant stack
+where one lazy value is another's body, and where a body is a `match` of its
+`!` child: that child is forced before the body runs, with the variants that
+wait for it on a heap list, where Section 13.4 reverses pointers in place. A
+body that forces a lazy value anywhere else recurses. The forced value replaces
+the scrutinee by value, so the match consumes it, and
 `match inout`, `if let`, a match on a borrowed value and a nested pattern of
 such an enum are refused.
 There is no lock on the cell and no overwrite in place. An enum with lazy
 variants cannot be `pub` or derive traits. A body may allocate, where Section
-13.4 admits only an empty or `Div` row. `vesper run` and `vesper test` evaluate
-lazy streams; the native build refuses a `match` whose arms name variants inside
-a `Box` of a recursive enum (`Box(StreamList::Nil)`, as the stream's body does)
-and code that drops a recursive `Box` without taking it apart, so it refuses
-recursive streams.
+13.4 admits only an empty or `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
 **Lent closures in Lean.** The extractor models a lent closure's captured
@@ -96,6 +103,12 @@ binds a captured name again. Inside a `handle` body, it also refuses an abortabl
 call through a function value with `inout` parameters made outside that body. No
 check proves in general that the module with explicit environments means what the
 source means.
+
+**`match inout` in Lean.** The extractor spells out an arm's writes as a
+rebuild of the matched place when the arm ends, and refuses the module where
+that could differ (§9.2): for example an arm that returns early, or one in a
+function that declares an effect row. No check proves in general that the
+rewritten module means what the source means.
 
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection

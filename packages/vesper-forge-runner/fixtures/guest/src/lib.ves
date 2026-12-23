@@ -1,0 +1,542 @@
+// Macro fixture component for the `@vesper/forge-runner` replays.
+//
+// It implements the read-only `vesper:sandbox/step@0.1.0` protocol and
+// behaves like a small Tier 2 macro: `template` reads a template file from
+// a declared read-only input and returns its tokens as flat wire output.
+// Everything it returns is untrusted; the host decides provenance.
+//
+// Template text uses the Forge lexical-fragment token rules (identifiers
+// may contain `-` and `/` and start with `@`; `::` is one token) plus
+// `$` directives:
+//
+// * `$input`        the invocation's input tokens, echoed verbatim;
+// * `$seed`         an integer from the WASI secure random stream;
+// * `$clock`        the WASI wall-clock seconds as an integer;
+// * `$claim:P:I`    attach a `pre-resolved` claim `{P, I}` to the next
+//   identifier (a claim, never authority).
+//
+// Optional `key=value` arguments after the template path forge wire
+// metadata on every returned token: `scopes=1,2` and `span=file:start:end`.
+// Characters outside ASCII are read as letters.
+//
+// Other entries return hostile or failing results the host must reject.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-test/guest-wasi::{
+    complain,
+    is_utf8,
+    random_u64,
+    read_file,
+    trap,
+    wall_time,
+    write_file,
+    write_io_message,
+};
+use @vesper-test/step-abi::{
+    DefId,
+    Delimiter,
+    Invocation,
+    PROTOCOL_VERSION,
+    PackedResult,
+    Range,
+    Severity,
+    Span,
+    Token,
+    TokenKind,
+    U32_LIMIT,
+    U64_LIMIT,
+    empty_result,
+    failure,
+    filled,
+    find_byte_from,
+    is_entry,
+    no_span,
+    packed_text,
+    parse_decimal,
+    push_diagnostic,
+    push_token,
+    push_word,
+    raw_token,
+};
+
+const ALIAS_BYTES: u64 = 1048576;
+const ALIAS_TOKENS: u64 = 100000;
+const INVALID_HIGH: u8 = 255;
+const INVALID_LOW: u8 = 254;
+const PAST_THE_END: u32 = 4294967295;
+const BAD_OFFSET: u32 = 2;
+const LETTER_A: u8 = 97;
+
+const COMMA: u8 = 44;
+const EQUALS: u8 = 61;
+const COLON: u8 = 58;
+const DOLLAR: u8 = 36;
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
+const SLASH: u8 = 47;
+const AT_SIGN: u8 = 64;
+const QUOTE: u8 = 34;
+const PAREN_OPEN: u8 = 40;
+const PAREN_CLOSE: u8 = 41;
+const BRACKET_OPEN: u8 = 91;
+const BRACKET_CLOSE: u8 = 93;
+const BRACE_OPEN: u8 = 123;
+const BRACE_CLOSE: u8 = 125;
+const SPAN_PARTS: u64 = 3;
+const FIRST_NON_ASCII: u8 = 128;
+
+fn joined(in first: Str, in middle: Slice[u8], in last: Str) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in first.as_bytes());
+    message.extend(in middle);
+    message.extend(in last.as_bytes());
+    message
+}
+
+fn fail(in message: Slice[u8]) -> Result[PackedResult, PackedResult] {
+    Result::Err(failure(in message))
+}
+
+// A successful result of one token.
+fn single(kind: TokenKind, in text: Str) -> PackedResult {
+    let mut packed = empty_result();
+    push_word(inout packed, kind, in text.as_bytes());
+    packed
+}
+
+// What the options of a template ask every returned token to carry.
+struct Forged {
+    span: Option[Span],
+    scopes: ChunkSeq[u32],
+}
+
+fn push_forged(
+    inout packed: PackedResult,
+    kind: TokenKind,
+    in text: Slice[u8],
+    span: Span,
+    in scopes: ChunkSeq[u32],
+    claim: Option[DefId],
+    in forged: Forged,
+) {
+    let at = match forged.span {
+        Option::Some(forced) => forced,
+        Option::None => span,
+    };
+    if forged.scopes.is_empty() {
+        push_token(inout packed, kind, in text, at, in scopes, claim);
+    } else {
+        push_token(inout packed, kind, in text, at, in forged.scopes, claim);
+    }
+}
+
+fn push_lexed(
+    inout packed: PackedResult,
+    kind: TokenKind,
+    in text: Slice[u8],
+    claim: Option[DefId],
+    in forged: Forged,
+) {
+    let scopes = ChunkSeq::new[u32]();
+    push_forged(inout packed, kind, in text, no_span(), in scopes, claim, in forged);
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+fn is_letter(byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte >= FIRST_NON_ASCII
+}
+
+fn is_space(byte: u8) -> bool {
+    byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    is_letter(byte) || byte == UNDERSCORE || byte == AT_SIGN
+}
+
+fn is_ident_rest(byte: u8) -> bool {
+    is_letter(byte) || is_digit(byte) || byte == UNDERSCORE || byte == HYPHEN || byte == SLASH
+}
+
+fn punctuation(byte: u8) -> TokenKind {
+    if byte == PAREN_OPEN {
+        TokenKind::Open(Delimiter::Paren)
+    } else if byte == PAREN_CLOSE {
+        TokenKind::Close(Delimiter::Paren)
+    } else if byte == BRACKET_OPEN {
+        TokenKind::Open(Delimiter::Bracket)
+    } else if byte == BRACKET_CLOSE {
+        TokenKind::Close(Delimiter::Bracket)
+    } else if byte == BRACE_OPEN {
+        TokenKind::Open(Delimiter::Brace)
+    } else if byte == BRACE_CLOSE {
+        TokenKind::Close(Delimiter::Brace)
+    } else {
+        TokenKind::Punct
+    }
+}
+
+// The claim `claim:P:I` names.
+fn claim_of(in directive: Slice[u8]) -> Option[DefId] {
+    let first = find_byte_from(in directive, 0, COLON);
+    if first == directive.len() {
+        return Option::None;
+    }
+    let second = find_byte_from(in directive, first +% 1, COLON);
+    if second == directive.len() {
+        return Option::None;
+    }
+    let third = find_byte_from(in directive, second +% 1, COLON);
+    let unit = match parse_decimal(in directive[(first +% 1)..second], U32_LIMIT) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let item = match parse_decimal(in directive[(second +% 1)..third], U32_LIMIT) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    Option::Some(DefId { r#package: wrapping_u32(unit), item: wrapping_u32(item) })
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    wanted.len() <= text.len() && text[0..wanted.len()].eq(in wanted)
+}
+
+fn echo_tokens(inout packed: PackedResult, in tokens: ChunkSeq[Token], in forged: Forged) {
+    for token in tokens.as_slice() {
+        push_forged(
+            inout packed,
+            token.kind,
+            in token.text.as_bytes(),
+            token.span,
+            in token.scopes,
+            token.pre_resolved,
+            in forged,
+        );
+    }
+}
+
+// Lexes `source` into `packed`; an error message when a directive is bad.
+fn lex(
+    inout packed: PackedResult,
+    in source: Slice[u8],
+    in input: ChunkSeq[Token],
+    in forged: Forged,
+) -> Option[ChunkSeq[u8]] eff [Ffi[wasi_random], Ffi[wasi_wall]] {
+    let mut claim: Option[DefId] = Option::None;
+    let mut i: u64 = 0;
+    while i < source.len() {
+        let c = source.try_get(i).unwrap_or(0);
+        if is_space(c) {
+            i = i +% 1;
+            continue;
+        }
+        let start = i;
+        if c == DOLLAR {
+            i = i +% 1;
+            while i < source.len() {
+                let next = source.try_get(i).unwrap_or(0);
+                if !(is_letter(next) || is_digit(next) || next == COLON) {
+                    break;
+                }
+                i = i +% 1;
+            }
+            let directive = source[(start +% 1)..i];
+            if directive.eq(in "input".as_bytes()) {
+                echo_tokens(inout packed, in input, in forged);
+            } else if directive.eq(in "seed".as_bytes()) {
+                let mut digits = ChunkSeq::new[u8]();
+                write_u64(inout digits, random_u64());
+                push_lexed(
+                    inout packed,
+                    TokenKind::IntLiteral,
+                    in digits.as_slice(),
+                    Option::None,
+                    in forged,
+                );
+            } else if directive.eq(in "clock".as_bytes()) {
+                let time = wall_time();
+                let mut digits = ChunkSeq::new[u8]();
+                write_u64(inout digits, time.seconds);
+                push_lexed(
+                    inout packed,
+                    TokenKind::IntLiteral,
+                    in digits.as_slice(),
+                    Option::None,
+                    in forged,
+                );
+            } else if starts_with(in directive, in "claim:") {
+                match claim_of(in directive) {
+                    Option::Some(named) => claim = Option::Some(named),
+                    Option::None =>
+                        return Option::Some(joined(in "bad claim `", in directive, in "`")),
+                }
+            } else {
+                return Option::Some(joined(in "unknown directive `$", in directive, in "`"));
+            }
+            continue;
+        }
+        let kind = if is_ident_start(c) {
+            i = i +% 1;
+            while i < source.len() && is_ident_rest(source.try_get(i).unwrap_or(0)) {
+                i = i +% 1;
+            }
+            TokenKind::Ident
+        } else if is_digit(c) {
+            while i < source.len() && is_digit(source.try_get(i).unwrap_or(0)) {
+                i = i +% 1;
+            }
+            TokenKind::IntLiteral
+        } else if c == QUOTE {
+            i = i +% 1;
+            while i < source.len() && source.try_get(i) != Option::Some(QUOTE) {
+                i = i +% 1;
+            }
+            i = if i +% 1 < source.len() {
+                i +% 1
+            } else {
+                source.len()
+            };
+            TokenKind::StringLiteral
+        } else if c == COLON && source.try_get(i +% 1) == Option::Some(COLON) {
+            i = i +% 2;
+            TokenKind::Punct
+        } else {
+            i = i +% 1;
+            punctuation(c)
+        };
+        let mut claimed: Option[DefId] = Option::None;
+        if kind == TokenKind::Ident {
+            claimed = claim;
+            claim = Option::None;
+        }
+        push_lexed(inout packed, kind, in source[start..i], claimed, in forged);
+    }
+    Option::None
+}
+
+// The numbers `text` lists between `separator`s, or `None` when one is not.
+fn numbers(in text: Slice[u8], separator: u8) -> Option[ChunkSeq[u32]] {
+    let mut found = ChunkSeq::new[u32]();
+    let mut start: u64 = 0;
+    loop {
+        let end = find_byte_from(in text, start, separator);
+        match parse_decimal(in text[start..end], U32_LIMIT) {
+            Option::Some(value) => found.push(wrapping_u32(value)),
+            Option::None => return Option::None,
+        }
+        if end == text.len() {
+            break;
+        }
+        start = end +% 1;
+    }
+    Option::Some(found)
+}
+
+// Applies one `key=value` argument; an error message when it is bad.
+fn option(inout forged: Forged, in argument: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let at = find_byte_from(in argument, 0, EQUALS);
+    if at == argument.len() {
+        return Option::Some(joined(in "bad option `", in argument, in "`"));
+    }
+    let key = argument[0..at];
+    let value = argument[(at +% 1)..argument.len()];
+    if key.eq(in "scopes".as_bytes()) {
+        match numbers(in value, COMMA) {
+            Option::Some(found) => forged.scopes = found,
+            Option::None => return Option::Some(joined(in "bad scopes `", in value, in "`")),
+        }
+    } else if key.eq(in "span".as_bytes()) {
+        match numbers(in value, COLON) {
+            Option::Some(found) => {
+                if found.len() != SPAN_PARTS {
+                    return Option::Some(joined(in "bad span `", in value, in "`"));
+                }
+                forged.span = Option::Some(
+                    Span {
+                        file: found.try_get(0).unwrap_or(0),
+                        start: found.try_get(1).unwrap_or(0),
+                        end: found.try_get(2).unwrap_or(0),
+                    },
+                );
+            },
+            Option::None => return Option::Some(joined(in "bad span `", in value, in "`")),
+        }
+    } else {
+        return Option::Some(joined(in "unknown option `", in key, in "`"));
+    }
+    Option::None
+}
+
+fn template(in invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_preopens], Ffi[wasi_random], Ffi[wasi_wall]] {
+    let mut path = ChunkSeq::new[u8]();
+    match invocation.args.try_get(0) {
+        Option::Some(first) => path.extend(in first.as_bytes()),
+        Option::None => return fail(in "missing template path".as_bytes()),
+    }
+    expand(in path.as_slice(), in invocation)
+}
+
+fn read_error(in path: Slice[u8], in reason: Slice[u8]) -> Result[PackedResult, PackedResult] {
+    let mut message = joined(in "read ", in path, in ": ");
+    message.extend(in reason);
+    fail(in message.as_slice())
+}
+
+fn expand(in path: Slice[u8], in invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_preopens], Ffi[wasi_random], Ffi[wasi_wall]] {
+    let source = match read_file(in path) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(code) => {
+            let mut reason = ChunkSeq::new[u8]();
+            write_io_message(inout reason, code);
+            return read_error(in path, in reason.as_slice());
+        },
+    };
+    if !is_utf8(in source.as_slice()) {
+        return read_error(in path, in "stream did not contain valid UTF-8".as_bytes());
+    }
+    let mut forged = Forged { span: Option::None, scopes: ChunkSeq::new[u32]() };
+    let mut index: u64 = 0;
+    for argument in invocation.args.as_slice() {
+        if index != 0 {
+            match option(inout forged, in argument.as_bytes()) {
+                Option::Some(message) => return fail(in message.as_slice()),
+                Option::None => {},
+            }
+        }
+        index = index +% 1;
+    }
+    let mut packed = empty_result();
+    match lex(inout packed, in source.as_slice(), in invocation.tokens, in forged) {
+        Option::Some(message) => return fail(in message.as_slice()),
+        Option::None => {},
+    }
+    let mut note = joined(in "template ", in path, in ": ");
+    write_u64(inout note, packed.tokens.len());
+    note.extend(in " tokens".as_bytes());
+    push_diagnostic(inout packed, Severity::Note, in note.as_slice());
+    Result::Ok(packed)
+}
+
+fn flood(in invocation: Invocation) -> PackedResult {
+    let count = match invocation.args.try_get(0) {
+        Option::Some(first) => parse_decimal(in first.as_bytes(), U64_LIMIT).unwrap_or(0),
+        Option::None => 0,
+    };
+    let mut packed = empty_result();
+    for _ in 0..count {
+        push_word(inout packed, TokenKind::Ident, in "x".as_bytes());
+    }
+    packed
+}
+
+pub fn protocol_version() -> u32 { PROTOCOL_VERSION }
+
+pub fn run(sink invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [
+        Ffi[wasi_files],
+        Ffi[wasi_poll],
+        Ffi[wasi_preopens],
+        Ffi[wasi_random],
+        Ffi[wasi_stderr],
+        Ffi[wasi_streams],
+        Ffi[wasi_wall]
+    ] {
+    if invocation.protocol_version != PROTOCOL_VERSION {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "protocol ".as_bytes());
+        write_u64(inout message, widen_u64(invocation.protocol_version));
+        message.extend(in " unsupported".as_bytes());
+        return fail(in message.as_slice());
+    }
+    if is_entry(in invocation.entry, in "template") {
+        return template(in invocation);
+    }
+    if is_entry(in invocation.entry, in "echo") {
+        let mut packed = empty_result();
+        let forged = Forged { span: Option::None, scopes: ChunkSeq::new[u32]() };
+        echo_tokens(inout packed, in invocation.tokens, in forged);
+        push_diagnostic(inout packed, Severity::Note, in "echo".as_bytes());
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "error-diagnostic") {
+        // A successful result that nevertheless carries an error.
+        let mut packed = single(TokenKind::IntLiteral, in "1");
+        push_diagnostic(inout packed, Severity::Error, in "macro reported a problem".as_bytes());
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "fail") {
+        return fail(in "macro failed".as_bytes());
+    }
+    if is_entry(in invocation.entry, in "panic") {
+        let _ = complain(in "fixture panic requested\n".as_bytes());
+        trap();
+    }
+    if is_entry(in invocation.entry, in "spin") {
+        let mut x: u64 = 1;
+        while x != 0 {
+            x = x *% 37 +% 1;
+        }
+    }
+    if is_entry(in invocation.entry, in "write-out") {
+        return match write_file(in "/out/stray.txt".as_bytes(), in "not a token".as_bytes()) {
+            Result::Ok(_) => Result::Ok(single(TokenKind::IntLiteral, in "1")),
+            Result::Err(code) => {
+                let mut message = ChunkSeq::new[u8]();
+                message.extend(in "write: ".as_bytes());
+                write_io_message(inout message, code);
+                fail(in message.as_slice())
+            },
+        };
+    }
+    if is_entry(in invocation.entry, in "flood") {
+        return Result::Ok(flood(in invocation));
+    }
+    if is_entry(in invocation.entry, in "unbalanced") {
+        let mut packed = empty_result();
+        push_word(inout packed, TokenKind::Open(Delimiter::Brace), in "{".as_bytes());
+        push_word(inout packed, TokenKind::IntLiteral, in "1".as_bytes());
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "alias-bomb") {
+        // 1 MiB of text referenced by 100k tokens.
+        let mut packed = empty_result();
+        packed.text = filled(ALIAS_BYTES, LETTER_A);
+        let all = Range { offset: 0, len: wrapping_u32(ALIAS_BYTES) };
+        let none = Range { offset: 0, len: 0 };
+        for _ in 0..ALIAS_TOKENS {
+            packed.tokens.push(raw_token(all, none));
+        }
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "bad-slice") {
+        let mut packed = empty_result();
+        let _ = packed_text(inout packed, in "abc".as_bytes());
+        let none = Range { offset: 0, len: 0 };
+        packed.tokens.push(raw_token(Range { offset: BAD_OFFSET, len: PAST_THE_END }, none));
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "bad-utf8") {
+        let mut packed = empty_result();
+        packed.text.push(INVALID_HIGH);
+        packed.text.push(INVALID_LOW);
+        let none = Range { offset: 0, len: 0 };
+        packed.tokens.push(raw_token(Range { offset: 0, len: 2 }, none));
+        return Result::Ok(packed);
+    }
+    if is_entry(in invocation.entry, in "error-with-tokens") {
+        let mut packed = empty_result();
+        let _ = packed_text(inout packed, in "x".as_bytes());
+        let none = Range { offset: 0, len: 0 };
+        packed.tokens.push(raw_token(Range { offset: 0, len: 1 }, none));
+        return Result::Err(packed);
+    }
+    let mut message = joined(in "unknown entry `", in invocation.entry.as_bytes(), in "`");
+    fail(in message.as_slice())
+}

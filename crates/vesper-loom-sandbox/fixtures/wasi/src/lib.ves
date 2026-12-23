@@ -1,0 +1,706 @@
+// WASI 0.2 for the sandbox test guests: the canonical ABI of the imports in
+// wit/imports.wit, written against linear memory, and the parts of a standard
+// library the guests need on top of it. A result that does not fit in one core
+// value is written by the host into a return area, which is read back by
+// offset. Lists and strings the host returns are allocated in this module's
+// heap and copied out before the function that asked for them returns.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-std/wasm::{wasm_memory_address, wasm_memory_copy};
+use self::sys::wasi_env::{get_arguments, get_environment, initial_cwd};
+use self::sys::wasi_files::{
+    descriptor_read,
+    descriptor_stat,
+    metadata_hash_at,
+    open_at,
+    read_directory,
+    read_directory_entry,
+    stat_at,
+    write_via_stream,
+};
+use self::sys::wasi_insecure::get_insecure_random_bytes;
+use self::sys::wasi_mono::{mono_now, mono_resolution, subscribe_duration};
+use self::sys::wasi_poll::pollable_block;
+use self::sys::wasi_preopens::get_directories;
+use self::sys::wasi_random::{get_random_bytes, get_random_u64};
+use self::sys::wasi_seed::insecure_seed;
+use self::sys::wasi_stderr::get_stderr;
+use self::sys::wasi_stdout::get_stdout;
+use self::sys::wasi_streams::{blocking_flush, check_write, output_subscribe, stream_write};
+use self::sys::wasi_wall::{wall_now, wall_resolution};
+
+// The largest return area a call here needs (`descriptor-stat`) and the slack
+// that aligns it.
+const AREA_BYTES: u64 = 128;
+// The largest alignment a canonical ABI value has.
+const ALIGNMENT: u32 = 8;
+const BYTE_VALUES: u64 = 256;
+const WORD_BYTES: u32 = 4;
+const WIDE_BYTES: u32 = 8;
+// `list<T>` and `string` in memory: a pointer and a length.
+const SPAN_BYTES: u32 = 8;
+const PAIR_BYTES: u32 = 16;
+// The discriminant of `result` and `option`: `ok` and `none` are 0.
+const TAG_ERR: u64 = 1;
+const TAG_SOME: u64 = 1;
+
+// Offsets of a `result` whose payload is aligned to 4 or to 8 bytes.
+const PAYLOAD: u32 = 4;
+const WIDE_PAYLOAD: u32 = 8;
+// `result<tuple<list<u8>, bool>, error-code>`.
+const READ_LENGTH: u32 = 8;
+const READ_END: u32 = 12;
+// `result<option<directory-entry>, error-code>`.
+const ENTRY_SOME: u32 = 4;
+const ENTRY_NAME: u32 = 12;
+// `result<descriptor-stat, error-code>`.
+const STAT_TYPE: u32 = 8;
+const STAT_SIZE: u32 = 24;
+const STAT_ACCESS_SECONDS: u32 = 40;
+const STAT_ACCESS_NANOS: u32 = 48;
+const STAT_MODIFY_SECONDS: u32 = 64;
+const STAT_MODIFY_NANOS: u32 = 72;
+// `result<metadata-hash-value, error-code>`.
+const HASH_UPPER: u32 = 16;
+
+const DIRECTORY_TYPE: u64 = 3;
+
+const FOLLOW_SYMLINKS: u32 = 1;
+const OPEN_CREATE: u32 = 1;
+const OPEN_DIRECTORY: u32 = 2;
+const OPEN_TRUNCATE: u32 = 8;
+const MAY_READ: u32 = 1;
+const MAY_WRITE: u32 = 2;
+
+const READ_CHUNK: u64 = 65536;
+
+// `wasi:filesystem` `error-code` cases the guests name.
+pub const E_ACCESS: u8 = 0;
+pub const E_EXIST: u8 = 7;
+pub const E_INVALID: u8 = 12;
+pub const E_IO: u8 = 13;
+pub const E_IS_DIRECTORY: u8 = 14;
+pub const E_LOOP: u8 = 15;
+pub const E_NAME_TOO_LONG: u8 = 18;
+pub const E_NO_ENTRY: u8 = 20;
+pub const E_NOT_DIRECTORY: u8 = 24;
+pub const E_NOT_EMPTY: u8 = 25;
+pub const E_UNSUPPORTED: u8 = 27;
+pub const E_NOT_PERMITTED: u8 = 31;
+pub const E_READ_ONLY: u8 = 33;
+
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+
+// ---- memory ---------------------------------------------------------------
+
+/// A zeroed window the host writes a result into, read back at `area_address`.
+pub fn area() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](AREA_BYTES);
+    bytes.resize(AREA_BYTES, 0);
+    bytes
+}
+
+/// The aligned address inside `window`, stable while it is not moved.
+pub fn area_address(in window: ChunkSeq[u8]) -> u32 {
+    let base = wasm_memory_address(window.as_slice());
+    let up = base +% (ALIGNMENT -% 1);
+    up -% (up % ALIGNMENT)
+}
+
+/// The `length` bytes at the address `at`.
+pub fn load_bytes(at: u32, length: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](length);
+    bytes.resize(length, 0);
+    if length != 0 {
+        wasm_memory_copy(at, wasm_memory_address(bytes.as_slice()), wrapping_u32(length));
+    }
+    bytes
+}
+
+fn load_little(at: u32, width: u32) -> u64 {
+    let bytes = load_bytes(at, widen_u64(width));
+    let mut value: u64 = 0;
+    let mut place: u64 = 1;
+    for i in 0..bytes.len() {
+        value = value +% widen_u64(bytes.try_get(i).unwrap_or(0)) *% place;
+        place = place *% BYTE_VALUES;
+    }
+    value
+}
+
+pub fn load_u8(at: u32) -> u64 {
+    load_little(at, 1)
+}
+
+pub fn load_u32(at: u32) -> u32 {
+    wrapping_u32(load_little(at, WORD_BYTES))
+}
+
+pub fn load_u64(at: u32) -> u64 {
+    load_little(at, WIDE_BYTES)
+}
+
+/// The bytes of the `string` or `list<u8>` whose pointer and length are at `at`.
+pub fn load_span(at: u32) -> ChunkSeq[u8] {
+    let pointer = load_u32(at);
+    let length = load_u32(at +% WORD_BYTES);
+    let bytes = load_bytes(pointer, widen_u64(length));
+    bytes
+}
+
+/// Stops the component with a trap: a range past the end of an empty slice.
+pub fn trap() {
+    let nothing = ChunkSeq::new[u8]();
+    let beyond = nothing.as_slice()[0..1];
+    let _ = beyond.len();
+}
+
+// ---- environment, clocks and randomness -----------------------------------
+
+/// A name and value of the environment.
+pub struct Variable {
+    name: ChunkSeq[u8],
+    value: ChunkSeq[u8],
+}
+
+pub fn environment() -> ChunkSeq[Variable] eff [Ffi[wasi_env]] {
+    let window = area();
+    let at = area_address(in window);
+    get_environment(at);
+    let mut found = ChunkSeq::new[Variable]();
+    let first = load_u32(at);
+    for i in 0..load_u32(at +% WORD_BYTES) {
+        let entry = first +% i *% PAIR_BYTES;
+        found.push(Variable { name: load_span(entry), value: load_span(entry +% SPAN_BYTES) });
+    }
+    found
+}
+
+pub fn arguments() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[wasi_env]] {
+    let window = area();
+    let at = area_address(in window);
+    get_arguments(at);
+    let mut found = ChunkSeq::new[ChunkSeq[u8]]();
+    let first = load_u32(at);
+    for i in 0..load_u32(at +% WORD_BYTES) {
+        found.push(load_span(first +% i *% SPAN_BYTES));
+    }
+    found
+}
+
+pub fn working_directory() -> Option[ChunkSeq[u8]] eff [Ffi[wasi_env]] {
+    let window = area();
+    let at = area_address(in window);
+    initial_cwd(at);
+    if load_u8(at) != TAG_SOME {
+        return Option::None;
+    }
+    let path = load_span(at +% PAYLOAD);
+    Option::Some(path)
+}
+
+/// A `datetime`: seconds and nanoseconds.
+pub copy struct Time {
+    seconds: u64,
+    nanoseconds: u32,
+}
+
+fn time_at(at: u32) -> Time {
+    Time { seconds: load_u64(at), nanoseconds: load_u32(at +% WIDE_BYTES) }
+}
+
+pub fn wall_time() -> Time eff [Ffi[wasi_wall]] {
+    let window = area();
+    let at = area_address(in window);
+    wall_now(at);
+    let time = time_at(at);
+    time
+}
+
+pub fn wall_granularity() -> Time eff [Ffi[wasi_wall]] {
+    let window = area();
+    let at = area_address(in window);
+    wall_resolution(at);
+    let time = time_at(at);
+    time
+}
+
+pub fn monotonic_now() -> u64 eff [Ffi[wasi_mono]] {
+    let now = mono_now();
+    now
+}
+
+pub fn monotonic_granularity() -> u64 eff [Ffi[wasi_mono]] {
+    let granularity = mono_resolution();
+    granularity
+}
+
+/// Blocks until `pollable` is ready.
+pub fn wait(pollable: u32) eff [Ffi[wasi_poll]] {
+    pollable_block(pollable);
+}
+
+pub fn sleep_nanoseconds(nanoseconds: u64) eff [Ffi[wasi_mono], Ffi[wasi_poll]] {
+    let pollable = subscribe_duration(nanoseconds);
+    pollable_block(pollable);
+}
+
+pub fn random_u64() -> u64 eff [Ffi[wasi_random]] {
+    let value = get_random_u64();
+    value
+}
+
+pub fn random_bytes(length: u64) -> ChunkSeq[u8] eff [Ffi[wasi_random]] {
+    let window = area();
+    let at = area_address(in window);
+    get_random_bytes(length, at);
+    let bytes = load_span(at);
+    bytes
+}
+
+pub fn insecure_bytes(length: u64) -> ChunkSeq[u8] eff [Ffi[wasi_insecure]] {
+    let window = area();
+    let at = area_address(in window);
+    get_insecure_random_bytes(length, at);
+    let bytes = load_span(at);
+    bytes
+}
+
+/// The two halves of the insecure hashing seed.
+pub fn seed() -> (u64, u64) eff [Ffi[wasi_seed]] {
+    let window = area();
+    let at = area_address(in window);
+    insecure_seed(at);
+    let first = load_u64(at);
+    let second = load_u64(at +% WIDE_BYTES);
+    (first, second)
+}
+
+// ---- standard streams -----------------------------------------------------
+
+// Writes all of `bytes` as the stream permits and flushes it, after every
+// write when `flush_each` and once at the end otherwise. False once the stream
+// fails or closes.
+fn write_stream(stream: u32, in bytes: Slice[u8], flush_each: bool) -> bool
+    eff [Ffi[wasi_streams], Ffi[wasi_poll]] {
+    let window = area();
+    let at = area_address(in window);
+    let start = wasm_memory_address(bytes);
+    let mut done: u64 = 0;
+    while done < bytes.len() {
+        check_write(stream, at);
+        if load_u8(at) == TAG_ERR {
+            return false;
+        }
+        let permitted = load_u64(at +% WIDE_PAYLOAD);
+        if permitted == 0 {
+            let pollable = output_subscribe(stream);
+            pollable_block(pollable);
+            continue;
+        }
+        let left = bytes.len() -% done;
+        let count = if permitted < left { permitted } else { left };
+        stream_write(stream, start +% wrapping_u32(done), wrapping_u32(count), at);
+        if load_u8(at) == TAG_ERR {
+            return false;
+        }
+        done = done +% count;
+        if flush_each {
+            blocking_flush(stream, at);
+            if load_u8(at) == TAG_ERR {
+                return false;
+            }
+        }
+    }
+    if !flush_each {
+        blocking_flush(stream, at);
+    }
+    load_u8(at) != TAG_ERR
+}
+
+pub fn print(in bytes: Slice[u8]) -> bool
+    eff [Ffi[wasi_stdout], Ffi[wasi_streams], Ffi[wasi_poll]] {
+    let stream = get_stdout();
+    let written = write_stream(stream, in bytes, false);
+    written
+}
+
+pub fn complain(in bytes: Slice[u8]) -> bool
+    eff [Ffi[wasi_stderr], Ffi[wasi_streams], Ffi[wasi_poll]] {
+    let stream = get_stderr();
+    let written = write_stream(stream, in bytes, false);
+    written
+}
+
+// ---- files ----------------------------------------------------------------
+
+/// A directory the host opened for the component, and the path it has there.
+pub struct Preopen {
+    descriptor: u32,
+    path: ChunkSeq[u8],
+}
+
+pub fn preopens() -> ChunkSeq[Preopen] eff [Ffi[wasi_preopens]] {
+    let window = area();
+    let at = area_address(in window);
+    get_directories(at);
+    let mut found = ChunkSeq::new[Preopen]();
+    let first = load_u32(at);
+    // `tuple<descriptor, string>`: a handle, a pointer and a length.
+    let stride = WORD_BYTES +% SPAN_BYTES;
+    for i in 0..load_u32(at +% WORD_BYTES) {
+        let entry = first +% i *% stride;
+        found.push(
+            Preopen { descriptor: load_u32(entry), path: load_span(entry +% WORD_BYTES) },
+        );
+    }
+    found
+}
+
+// A path as a directory descriptor and the path below it.
+struct Located {
+    found: bool,
+    descriptor: u32,
+    rest: ChunkSeq[u8],
+}
+
+// The preopen with the longest path that `path` lies in, as wasi-libc picks
+// it: the rest is passed on as written, and the host refuses what leaves the
+// directory.
+fn locate(in path: Slice[u8]) -> Located eff [Ffi[wasi_preopens]] {
+    let mut best = Located { found: false, descriptor: 0, rest: ChunkSeq::new[u8]() };
+    let mut best_length: u64 = 0;
+    let open = preopens();
+    for preopen in open.as_slice() {
+        let length = preopen.path.len();
+        if length > path.len() || (best.found && length <= best_length) {
+            continue;
+        }
+        if !preopen.path.as_slice().eq(in path[0..length]) {
+            continue;
+        }
+        if length < path.len() && path.try_get(length) != Option::Some(SLASH) {
+            continue;
+        }
+        let mut rest = ChunkSeq::new[u8]();
+        if length == path.len() {
+            rest.push(DOT);
+        } else {
+            rest.extend(in path[(length +% 1)..path.len()]);
+        }
+        best_length = length;
+        best = Located { found: true, descriptor: preopen.descriptor, rest };
+    }
+    best
+}
+
+fn open(
+    directory: u32,
+    in path: Slice[u8],
+    path_flags: u32,
+    open_flags: u32,
+    descriptor_flags: u32,
+) -> Result[u32, u8] eff [Ffi[wasi_files]] {
+    let window = area();
+    let at = area_address(in window);
+    open_at(
+        directory,
+        path_flags,
+        wasm_memory_address(path),
+        wrapping_u32(path.len()),
+        open_flags,
+        descriptor_flags,
+        at,
+    );
+    if load_u8(at) == TAG_ERR {
+        return Result::Err(wrapping_u8(load_u8(at +% PAYLOAD)));
+    }
+    let descriptor = load_u32(at +% PAYLOAD);
+    Result::Ok(descriptor)
+}
+
+fn is_directory(descriptor: u32) -> bool eff [Ffi[wasi_files]] {
+    let window = area();
+    let at = area_address(in window);
+    descriptor_stat(descriptor, at);
+    load_u8(at) != TAG_ERR && load_u8(at +% STAT_TYPE) == DIRECTORY_TYPE
+}
+
+pub fn read_file(in path: Slice[u8]) -> Result[ChunkSeq[u8], u8]
+    eff [Ffi[wasi_preopens], Ffi[wasi_files]] {
+    let place = locate(in path);
+    if !place.found {
+        return Result::Err(E_NO_ENTRY);
+    }
+    let descriptor = match open(
+        place.descriptor,
+        in place.rest.as_slice(),
+        FOLLOW_SYMLINKS,
+        0,
+        MAY_READ,
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(code) => return Result::Err(code),
+    };
+    if is_directory(descriptor) {
+        return Result::Err(E_IS_DIRECTORY);
+    }
+    let mut body = ChunkSeq::new[u8]();
+    let window = area();
+    let at = area_address(in window);
+    loop {
+        descriptor_read(descriptor, READ_CHUNK, body.len(), at);
+        if load_u8(at) == TAG_ERR {
+            return Result::Err(wrapping_u8(load_u8(at +% PAYLOAD)));
+        }
+        let chunk = load_span(at +% PAYLOAD);
+        body.extend(in chunk.as_slice());
+        if load_u8(at +% READ_END) != 0 {
+            break;
+        }
+    }
+    Result::Ok(body)
+}
+
+pub fn write_file(in path: Slice[u8], in body: Slice[u8]) -> Result[u64, u8]
+    eff [Ffi[wasi_preopens], Ffi[wasi_files], Ffi[wasi_streams], Ffi[wasi_poll]] {
+    let place = locate(in path);
+    if !place.found {
+        return Result::Err(E_NO_ENTRY);
+    }
+    let descriptor = match open(
+        place.descriptor,
+        in place.rest.as_slice(),
+        FOLLOW_SYMLINKS,
+        OPEN_CREATE | OPEN_TRUNCATE,
+        MAY_WRITE,
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(code) => return Result::Err(code),
+    };
+    let window = area();
+    let at = area_address(in window);
+    write_via_stream(descriptor, 0, at);
+    if load_u8(at) == TAG_ERR {
+        return Result::Err(wrapping_u8(load_u8(at +% PAYLOAD)));
+    }
+    if !write_stream(load_u32(at +% PAYLOAD), in body, true) {
+        return Result::Err(E_IO);
+    }
+    Result::Ok(body.len())
+}
+
+/// The names in the directory `path`, in the order the host lists them.
+pub fn list_directory(in path: Slice[u8]) -> Result[ChunkSeq[ChunkSeq[u8]], u8]
+    eff [Ffi[wasi_preopens], Ffi[wasi_files]] {
+    let place = locate(in path);
+    if !place.found {
+        return Result::Err(E_NO_ENTRY);
+    }
+    let descriptor = match open(
+        place.descriptor,
+        in place.rest.as_slice(),
+        FOLLOW_SYMLINKS,
+        OPEN_DIRECTORY,
+        MAY_READ,
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(code) => return Result::Err(code),
+    };
+    let window = area();
+    let at = area_address(in window);
+    read_directory(descriptor, at);
+    if load_u8(at) == TAG_ERR {
+        return Result::Err(wrapping_u8(load_u8(at +% PAYLOAD)));
+    }
+    let entries = load_u32(at +% PAYLOAD);
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    loop {
+        read_directory_entry(entries, at);
+        if load_u8(at) == TAG_ERR {
+            return Result::Err(wrapping_u8(load_u8(at +% PAYLOAD)));
+        }
+        if load_u8(at +% ENTRY_SOME) != TAG_SOME {
+            break;
+        }
+        names.push(load_span(at +% ENTRY_NAME));
+    }
+    Result::Ok(names)
+}
+
+/// What the guests report of a file's metadata.
+pub copy struct Stat {
+    directory: bool,
+    size: u64,
+    accessed: Time,
+    modified: Time,
+}
+
+pub fn stat_path(in path: Slice[u8]) -> Result[Stat, u8] eff [Ffi[wasi_preopens], Ffi[wasi_files]] {
+    let place = locate(in path);
+    if !place.found {
+        return Result::Err(E_NO_ENTRY);
+    }
+    let window = area();
+    let at = area_address(in window);
+    stat_at(
+        place.descriptor,
+        FOLLOW_SYMLINKS,
+        wasm_memory_address(place.rest.as_slice()),
+        wrapping_u32(place.rest.len()),
+        at,
+    );
+    if load_u8(at) == TAG_ERR {
+        return Result::Err(wrapping_u8(load_u8(at +% WIDE_PAYLOAD)));
+    }
+    let found = Stat {
+        directory: load_u8(at +% STAT_TYPE) == DIRECTORY_TYPE,
+        size: load_u64(at +% STAT_SIZE),
+        accessed: Time {
+            seconds: load_u64(at +% STAT_ACCESS_SECONDS),
+            nanoseconds: load_u32(at +% STAT_ACCESS_NANOS),
+        },
+        modified: Time {
+            seconds: load_u64(at +% STAT_MODIFY_SECONDS),
+            nanoseconds: load_u32(at +% STAT_MODIFY_NANOS),
+        },
+    };
+    Result::Ok(found)
+}
+
+/// The host's identity hash of `name` below the directory `descriptor`, as
+/// (upper, lower), without following a symlink.
+pub fn metadata_hash(descriptor: u32, in name: Slice[u8]) -> Result[(u64, u64), u8]
+    eff [Ffi[wasi_files]] {
+    let window = area();
+    let at = area_address(in window);
+    metadata_hash_at(descriptor, 0, wasm_memory_address(name), wrapping_u32(name.len()), at);
+    if load_u8(at) == TAG_ERR {
+        return Result::Err(wrapping_u8(load_u8(at +% WIDE_PAYLOAD)));
+    }
+    let lower = load_u64(at +% WIDE_PAYLOAD);
+    let upper = load_u64(at +% HASH_UPPER);
+    Result::Ok((upper, lower))
+}
+
+// ---- error text -----------------------------------------------------------
+
+// What a Rust standard library says of the error number wasi-libc maps
+// `code` to: its kind, its description and the number.
+fn describe(code: u8) -> (String, String, u64) {
+    if code == E_NOT_PERMITTED {
+        ("PermissionDenied", "Operation not permitted", 63u64)
+    } else if code == E_ACCESS {
+        ("PermissionDenied", "Permission denied", 2u64)
+    } else if code == E_LOOP {
+        ("FilesystemLoop", "Symbolic link loop", 32u64)
+    } else if code == E_NO_ENTRY {
+        ("NotFound", "No such file or directory", 44u64)
+    } else if code == E_IS_DIRECTORY {
+        ("IsADirectory", "Is a directory", 31u64)
+    } else if code == E_NOT_DIRECTORY {
+        ("NotADirectory", "Not a directory", 54u64)
+    } else if code == E_EXIST {
+        ("AlreadyExists", "File exists", 20u64)
+    } else if code == E_INVALID {
+        ("InvalidInput", "Invalid argument", 28u64)
+    } else if code == E_NAME_TOO_LONG {
+        ("InvalidFilename", "Filename too long", 37u64)
+    } else if code == E_NOT_EMPTY {
+        ("DirectoryNotEmpty", "Directory not empty", 55u64)
+    } else if code == E_READ_ONLY {
+        ("ReadOnlyFilesystem", "Read-only file system", 69u64)
+    } else if code == E_UNSUPPORTED {
+        ("Unsupported", "Not supported", 58u64)
+    } else {
+        ("Uncategorized", "I/O error", 29u64)
+    }
+}
+
+// `description (os error N)`, as an `io::Error` displays.
+pub fn write_io_message(inout r#out: ChunkSeq[u8], code: u8) {
+    let (_, description, number) = describe(code);
+    r#out.extend(in description.as_bytes());
+    r#out.extend(in " (os error ".as_bytes());
+    write_u64(inout r#out, number);
+    r#out.extend(in ")".as_bytes());
+}
+
+// `Kind: description (os error N)`.
+pub fn write_io_error(inout r#out: ChunkSeq[u8], code: u8) {
+    let (kind, _, _) = describe(code);
+    r#out.extend(in kind.as_bytes());
+    r#out.extend(in ": ".as_bytes());
+    write_io_message(inout r#out, code);
+}
+
+// ---- text -----------------------------------------------------------------
+
+// The lead bytes of UTF-8 sequences and the range of a continuation byte.
+const ASCII_END: u8 = 128;
+const CONTINUATION_END: u8 = 192;
+const PAIR_LEAD: u8 = 194;
+const TRIPLE_LEAD: u8 = 224;
+const QUAD_LEAD: u8 = 240;
+const LEAD_END: u8 = 245;
+// Lead bytes whose first continuation byte is narrower, to shut out overlong
+// forms, surrogates and code points past the last.
+const SURROGATE_LEAD: u8 = 237;
+const TRIPLE_LOW: u8 = 160;
+const SURROGATE_HIGH: u8 = 160;
+const QUAD_LOW: u8 = 144;
+const LAST_HIGH: u8 = 144;
+
+fn continues(in bytes: Slice[u8], at: u64, low: u8, high: u8) -> bool {
+    match bytes.try_get(at) {
+        Option::Some(byte) => byte >= low && byte < high,
+        Option::None => false,
+    }
+}
+
+/// Whether `bytes` are UTF-8.
+pub fn is_utf8(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let lead = bytes.try_get(at).unwrap_or(0);
+        if lead < ASCII_END {
+            at = at +% 1;
+            continue;
+        }
+        if lead < PAIR_LEAD || lead >= LEAD_END {
+            return false;
+        }
+        let length: u64 = if lead < TRIPLE_LEAD {
+            2
+        } else if lead < QUAD_LEAD {
+            3
+        } else {
+            4
+        };
+        let low = if lead == TRIPLE_LEAD {
+            TRIPLE_LOW
+        } else if lead == QUAD_LEAD {
+            QUAD_LOW
+        } else {
+            ASCII_END
+        };
+        let high = if lead == SURROGATE_LEAD {
+            SURROGATE_HIGH
+        } else if lead == LEAD_END -% 1 {
+            LAST_HIGH
+        } else {
+            CONTINUATION_END
+        };
+        if !continues(in bytes, at +% 1, low, high) {
+            return false;
+        }
+        for next in 2..length {
+            if !continues(in bytes, at +% next, ASCII_END, CONTINUATION_END) {
+                return false;
+            }
+        }
+        at = at +% length;
+    }
+    true
+}

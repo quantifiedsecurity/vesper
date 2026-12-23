@@ -1,0 +1,331 @@
+// The interfaces a single-export world imports, from a WIT file of package
+// blocks:
+//
+//   package wasi:io@0.2.0 {
+//       interface poll { resource pollable { block: func(); } }
+//   }
+//   package wasi:clocks@0.2.0 {
+//       interface monotonic-clock {
+//           use wasi:io/poll@0.2.0.{pollable};
+//           type duration = u64;
+//           subscribe-duration: func(when: duration) -> pollable;
+//       }
+//   }
+//
+// An interface holds `use`, `type`, `record`, `enum`, `variant`, resources
+// with methods, and functions. Names are those of the interface that
+// declares or uses them. An interface is imported after those it uses, so
+// they are written in that order. The component imports every interface in
+// the file.
+
+use @vesper/check-data::util::{add, inc};
+use self::wit::{
+    Cur,
+    D_RESOURCE,
+    Def,
+    E_IMPORT,
+    E_SYNTAX,
+    E_UNKNOWN_TYPE,
+    Field,
+    NONE32,
+    T_BORROW,
+    T_OWN,
+    Wit,
+    def,
+    def_at,
+    definition_kind,
+    find_scoped,
+    func,
+    interface_name,
+    intern,
+    keyword,
+    name,
+    name_until,
+    peek,
+    punct,
+    same,
+    ty,
+    ty_at,
+    wit_new,
+    word,
+};
+
+const C_LBRACE: u8 = 123;
+const C_RBRACE: u8 = 125;
+const C_COMMA: u8 = 44;
+const C_DOT: u8 = 46;
+const C_SEMI: u8 = 59;
+const C_EQUALS: u8 = 61;
+const C_COLON: u8 = 58;
+
+// `Decl::kind`. A type the interface declares (`record`, `enum`, `variant` or
+// `type`), a resource, a name it takes from an earlier interface, and a
+// function or method.
+pub const DECL_TYPE: u8 = 0;
+pub const DECL_RESOURCE: u8 = 1;
+pub const DECL_USE: u8 = 2;
+pub const DECL_FUNC: u8 = 3;
+
+// One declaration: its name `wit.text[name_start..name_start+name_len]`, the
+// `tys` row it names (a function's `funcs` row), and for `use` the interface
+// that declares it.
+pub copy struct Decl {
+    kind: u8,
+    name_start: u64,
+    name_len: u64,
+    row: u64,
+    source: u64,
+}
+
+// An interface: its full name in `wit.text` and its declarations
+// `decls[decl_start..decl_start+decl_count]`.
+pub copy struct Interface {
+    name_start: u64,
+    name_len: u64,
+    decl_start: u64,
+    decl_count: u64,
+}
+
+// The interfaces in import order; `wit` holds their types and functions.
+pub struct Imports {
+    wit: Wit,
+    interfaces: ChunkSeq[Interface],
+    decls: ChunkSeq[Decl],
+}
+
+pub fn no_imports() -> Imports {
+    Imports { wit: wit_new(), interfaces: ChunkSeq::new[Interface](), decls: ChunkSeq::new[Decl]() }
+}
+
+pub fn interface_at(in imports: Imports, i: u64) -> Interface {
+    imports.interfaces
+        .try_get(i)
+        .unwrap_or(Interface { name_start: 0, name_len: 0, decl_start: 0, decl_count: 0 })
+}
+
+pub fn decl_at(in imports: Imports, i: u64) -> Decl {
+    imports.decls
+        .try_get(i)
+        .unwrap_or(Decl { kind: DECL_TYPE, name_start: 0, name_len: 0, row: 0, source: 0 })
+}
+
+// The interface named `name`, or the number of interfaces.
+pub fn find_interface(in imports: Imports, in name: Slice[u8]) -> u64 {
+    let text = imports.wit.text.as_slice();
+    for i in 0..imports.interfaces.len() {
+        let interface = interface_at(in imports, i);
+        let end = add(interface.name_start, interface.name_len);
+        if same(in text, interface.name_start, end, in name) {
+            return i;
+        }
+    }
+    imports.interfaces.len()
+}
+
+// Adds `src[start..end]` to the scope and the declarations.
+fn declare(
+    inout imports: Imports,
+    in src: Slice[u8],
+    start: u64,
+    end: u64,
+    kind: u8,
+    row: u32,
+    source: u64,
+) {
+    let name_len = end -% start;
+    let name_start = name(inout imports.wit, in src, start, end);
+    if find_scoped(in imports.wit, in src[start..end]) != NONE32 {
+        imports.wit.err = E_SYNTAX;
+    }
+    imports.wit.scope.push(Field { name_start, name_len, ty: row });
+    imports.decls.push(Decl { kind, name_start, name_len, row: widen_u64(row), source });
+}
+
+// The name of the last definition `def` read.
+fn defined(inout imports: Imports, in src: Slice[u8], start: u64, end: u64) {
+    if imports.wit.err != 0 {
+        return;
+    }
+    let row = def_at(in imports.wit, imports.wit.defs.len() -% 1).ty;
+    declare(inout imports, in src, start, end, DECL_TYPE, row, 0);
+}
+
+// `use path.{a, b};`: `path` is an interface of this package, or one spelled
+// `namespace:package/interface@version`.
+fn use_names(inout cursor: Cur, in src: Slice[u8], inout imports: Imports, in package: Slice[u8]) {
+    let spelled_bytes = name_until(inout cursor, in src, inout imports.wit, C_LBRACE);
+    let mut spelled = spelled_bytes.as_slice();
+    if spelled.len() > 0 && spelled.try_get(spelled.len() -% 1) == Option::Some(C_DOT) {
+        spelled = spelled[0..spelled.len() -% 1];
+    } else {
+        imports.wit.err = E_SYNTAX;
+        return;
+    }
+    let mut qualified = false;
+    for i in 0..spelled.len() {
+        qualified = qualified || spelled.try_get(i) == Option::Some(C_COLON);
+    }
+    let mut full = ChunkSeq::new[u8]();
+    if qualified {
+        full.extend(in spelled);
+    } else {
+        interface_name(in package, in spelled, inout full);
+    }
+    // The interface being read is not listed yet, so it cannot use itself.
+    let source = find_interface(in imports, in full.as_slice());
+    if source == imports.interfaces.len() {
+        imports.wit.err = E_IMPORT;
+        return;
+    }
+    let from = interface_at(in imports, source);
+    punct(inout cursor, in src, inout imports.wit, C_LBRACE);
+    while imports.wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (start, end) = word(inout cursor, in src, inout imports.wit);
+        let mut row = NONE32;
+        for k in 0..from.decl_count {
+            let decl = decl_at(in imports, add(from.decl_start, k));
+            if decl.kind != DECL_FUNC
+                && same(
+                    in imports.wit.text.as_slice(),
+                    decl.name_start,
+                    add(decl.name_start, decl.name_len),
+                    in src[start..end],
+                )
+            {
+                row = wrapping_u32(decl.row);
+            }
+        }
+        if row == NONE32 {
+            imports.wit.err = E_UNKNOWN_TYPE;
+            return;
+        }
+        declare(inout imports, in src, start, end, DECL_USE, row, source);
+        if peek(inout cursor, in src) != C_COMMA {
+            break;
+        }
+        punct(inout cursor, in src, inout imports.wit, C_COMMA);
+    }
+    punct(inout cursor, in src, inout imports.wit, C_RBRACE);
+    punct(inout cursor, in src, inout imports.wit, C_SEMI);
+}
+
+fn function(inout imports: Imports, in name: Slice[u8]) {
+    if imports.wit.err != 0 {
+        return;
+    }
+    let row = imports.wit.funcs.len() -% 1;
+    let name_start = imports.wit.text.len();
+    imports.wit.text.extend(in name);
+    imports.decls.push(Decl { kind: DECL_FUNC, name_start, name_len: name.len(), row, source: 0 });
+}
+
+// `resource name;` or `resource name { method: func(..); .. }`.
+fn resource(inout cursor: Cur, in src: Slice[u8], inout imports: Imports) {
+    let (start, end) = word(inout cursor, in src, inout imports.wit);
+    let name_start = name(inout imports.wit, in src, start, end);
+    let def_row = imports.wit.defs.len();
+    let own = intern(inout imports.wit, T_OWN, def_row, 0);
+    imports.wit.defs.push(
+        Def {
+            kind: D_RESOURCE,
+            name_start,
+            name_len: end -% start,
+            field_start: 0,
+            field_count: 0,
+            ty: own,
+        },
+    );
+    declare(inout imports, in src, start, end, DECL_RESOURCE, own, 0);
+    if peek(inout cursor, in src) == C_SEMI {
+        punct(inout cursor, in src, inout imports.wit, C_SEMI);
+        return;
+    }
+    punct(inout cursor, in src, inout imports.wit, C_LBRACE);
+    let borrow = intern(inout imports.wit, T_BORROW, def_row, 0);
+    while imports.wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (method_start, method_end) = word(inout cursor, in src, inout imports.wit);
+        let mut stored = ChunkSeq::new[u8]();
+        stored.extend(in "[method]".as_bytes());
+        stored.extend(in src[start..end]);
+        stored.push(C_DOT);
+        stored.extend(in src[method_start..method_end]);
+        func(inout cursor, in src, inout imports.wit, in stored.as_slice(), borrow);
+        function(inout imports, in stored.as_slice());
+    }
+    punct(inout cursor, in src, inout imports.wit, C_RBRACE);
+}
+
+fn interface(inout cursor: Cur, in src: Slice[u8], inout imports: Imports, in package: Slice[u8]) {
+    keyword(inout cursor, in src, inout imports.wit, in "interface".as_bytes());
+    let (start, end) = word(inout cursor, in src, inout imports.wit);
+    punct(inout cursor, in src, inout imports.wit, C_LBRACE);
+    if imports.wit.err != 0 {
+        return;
+    }
+    let mut full = ChunkSeq::new[u8]();
+    interface_name(in package, in src[start..end], inout full);
+    imports.wit.scope.clear();
+    let decl_start = imports.decls.len();
+    while imports.wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+        let (item_start, item_end) = word(inout cursor, in src, inout imports.wit);
+        if imports.wit.err != 0 {
+            return;
+        }
+        if same(in src, item_start, item_end, in "use".as_bytes()) {
+            use_names(inout cursor, in src, inout imports, in package);
+        } else if same(in src, item_start, item_end, in "resource".as_bytes()) {
+            resource(inout cursor, in src, inout imports);
+        } else if same(in src, item_start, item_end, in "type".as_bytes()) {
+            let (name_start, name_end) = word(inout cursor, in src, inout imports.wit);
+            punct(inout cursor, in src, inout imports.wit, C_EQUALS);
+            let row = ty(inout cursor, in src, inout imports.wit, 0);
+            punct(inout cursor, in src, inout imports.wit, C_SEMI);
+            if imports.wit.err == 0 {
+                declare(inout imports, in src, name_start, name_end, DECL_TYPE, row, 0);
+            }
+        } else {
+            match definition_kind(in src, item_start, item_end) {
+                Option::Some(kind) => {
+                    // The definition's name is the word after its keyword.
+                    let mut after = cursor;
+                    let (name_start, name_end) = word(inout after, in src, inout imports.wit);
+                    def(inout cursor, in src, inout imports.wit, kind);
+                    defined(inout imports, in src, name_start, name_end);
+                },
+                Option::None => {
+                    let stored = src[item_start..item_end];
+                    func(inout cursor, in src, inout imports.wit, in stored, NONE32);
+                    function(inout imports, in stored);
+                },
+            }
+        }
+    }
+    punct(inout cursor, in src, inout imports.wit, C_RBRACE);
+    let name_start = imports.wit.text.len();
+    imports.wit.text.extend(in full.as_slice());
+    imports.interfaces.push(
+        Interface {
+            name_start,
+            name_len: full.len(),
+            decl_start,
+            decl_count: imports.decls.len() -% decl_start,
+        },
+    );
+}
+
+// The imports file; `wit.err` is 0 when it was read whole.
+pub fn parse_imports(in src: Slice[u8]) -> Imports {
+    let mut imports = no_imports();
+    imports.wit.scoped = true;
+    let mut cursor = Cur { pos: 0 };
+    while imports.wit.err == 0 && peek(inout cursor, in src) != 0 {
+        keyword(inout cursor, in src, inout imports.wit, in "package".as_bytes());
+        let package_bytes = name_until(inout cursor, in src, inout imports.wit, C_LBRACE);
+        punct(inout cursor, in src, inout imports.wit, C_LBRACE);
+        while imports.wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
+            interface(inout cursor, in src, inout imports, in package_bytes.as_slice());
+        }
+        punct(inout cursor, in src, inout imports.wit, C_RBRACE);
+    }
+    imports
+}

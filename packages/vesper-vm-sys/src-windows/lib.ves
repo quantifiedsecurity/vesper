@@ -4,10 +4,37 @@
 // The calls add no policy. An address is an integer, and the caller owns the
 // range it names: `protect`, `decommit` and `release` must not reach memory
 // that anything still reads or writes. The `MEM_*` and `PAGE_*` values are the
-// constants of `VmSys`.
+// constants this module exports.
 //
 // A function that returns a `u32` returns `SUCCESS` or the `GetLastError`
 // code.
+
+pub use self::sys::vm_sys::{
+    INFO_BYTES,
+    MEM_COMMIT,
+    MEM_DECOMMIT,
+    MEM_FREE,
+    MEM_RELEASE,
+    MEM_RESERVE,
+    PAGE_NOACCESS,
+    PAGE_READWRITE,
+};
+use @vesper/ffi::OsError;
+use self::sys::vm_sys::{
+    ALLOCATION_BASE_AT,
+    ALLOCATION_PROTECT_AT,
+    BASE_AT,
+    PARTITION_ID_AT,
+    PROTECT_AT,
+    REGION_SIZE_AT,
+    RELEASE_ALL_SIZE,
+    STATE_AT,
+    TYPE_AT,
+    virtual_alloc,
+    virtual_free,
+    virtual_protect,
+    virtual_query,
+};
 
 pub const SUCCESS: u32 = 0;
 
@@ -30,48 +57,50 @@ pub struct Region {
     pub bytes_written: u64,
 }
 
-fn mapping(address: u64, code: u32) -> Result[u64, u32] {
-    if address == 0 {
-        Result::Err(code)
-    } else {
-        Result::Ok(address)
+// The `GetLastError` code `failure` carries.
+fn code_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+fn mapping(answer: Result[u64, OsError]) -> Result[u64, u32] {
+    match answer {
+        Result::Ok(address) => Result::Ok(address),
+        Result::Err(failure) => Result::Err(code_of(in failure)),
     }
 }
 
-fn status(result: i32, code: u32) -> u32 {
-    if result == 0 { code } else { SUCCESS }
+fn status(answer: Result[i32, OsError]) -> u32 {
+    match answer {
+        Result::Ok(_) => SUCCESS,
+        Result::Err(failure) => code_of(in failure),
+    }
 }
 
 // Reserves `len` bytes of address space, with no access, at an address the
 // system chooses.
-pub fn reserve(len: u64) -> Result[u64, u32] eff [Ffi[VmSys]] {
-    let (address, code) = VmSys::VirtualAlloc(0, len, VmSys::MEM_RESERVE, VmSys::PAGE_NOACCESS);
-    mapping(address, code)
+pub fn reserve(len: u64) -> Result[u64, u32] eff [Ffi[vm_sys]] {
+    mapping(virtual_alloc(0, len, MEM_RESERVE, PAGE_NOACCESS))
 }
 
 // Commits pages of a reservation with the page protection `access`.
-pub fn commit(address: u64, len: u64, access: u32) -> Result[u64, u32] eff [Ffi[VmSys]] {
-    let (committed, code) = VmSys::VirtualAlloc(address, len, VmSys::MEM_COMMIT, access);
-    mapping(committed, code)
+pub fn commit(address: u64, len: u64, access: u32) -> Result[u64, u32] eff [Ffi[vm_sys]] {
+    mapping(virtual_alloc(address, len, MEM_COMMIT, access))
 }
 
 // Changes the protection of committed pages.
-pub fn protect(address: u64, len: u64, access: u32) -> u32 eff [Ffi[VmSys]] {
+pub fn protect(address: u64, len: u64, access: u32) -> u32 eff [Ffi[vm_sys]] {
     let mut previous: u32 = 0;
-    let (result, code) = VmSys::VirtualProtect(address, len, access, inout previous);
-    status(result, code)
+    status(virtual_protect(address, len, access, inout previous))
 }
 
 // Returns committed pages to the reserved state and drops their contents.
-pub fn decommit(address: u64, len: u64) -> u32 eff [Ffi[VmSys]] {
-    let (result, code) = VmSys::VirtualFree(address, len, VmSys::MEM_DECOMMIT);
-    status(result, code)
+pub fn decommit(address: u64, len: u64) -> u32 eff [Ffi[vm_sys]] {
+    status(virtual_free(address, len, MEM_DECOMMIT))
 }
 
 // Releases the whole reservation that `reserve` returned at `address`.
-pub fn release(address: u64) -> u32 eff [Ffi[VmSys]] {
-    let (result, code) = VmSys::VirtualFree(address, VmSys::RELEASE_ALL_SIZE, VmSys::MEM_RELEASE);
-    status(result, code)
+pub fn release(address: u64) -> u32 eff [Ffi[vm_sys]] {
+    status(virtual_free(address, RELEASE_ALL_SIZE, MEM_RELEASE))
 }
 
 // The little-endian number in the `width` bytes of `bytes` from `at`.
@@ -84,23 +113,24 @@ fn number(in bytes: Slice[u8], at: u64, width: u64) -> u64 {
     value
 }
 
-pub fn query(address: u64) -> Result[Region, u32] eff [Ffi[VmSys]] {
+pub fn query(address: u64) -> Result[Region, u32] eff [Ffi[vm_sys]] {
     let mut info = ChunkSeq::new[u8]();
-    info.resize(VmSys::INFO_BYTES, 0);
-    let (written, code) = VmSys::VirtualQuery(address, inout info[0..VmSys::INFO_BYTES]);
-    if written == 0 {
-        return Result::Err(code);
-    }
+    info.resize(INFO_BYTES, 0);
+    let answer = virtual_query(address, inout info[0..INFO_BYTES]);
+    let written = match answer {
+        Result::Ok(written) => written,
+        Result::Err(failure) => return Result::Err(code_of(in failure)),
+    };
     let bytes = info.as_slice();
     Result::Ok(Region {
-        base: number(in bytes, VmSys::BASE_AT, WORD_BYTES),
-        allocation_base: number(in bytes, VmSys::ALLOCATION_BASE_AT, WORD_BYTES),
-        allocation_protect: wrapping_u32(number(in bytes, VmSys::ALLOCATION_PROTECT_AT, INT_BYTES)),
-        partition_id: wrapping_u16(number(in bytes, VmSys::PARTITION_ID_AT, SHORT_BYTES)),
-        size: number(in bytes, VmSys::REGION_SIZE_AT, WORD_BYTES),
-        page_state: wrapping_u32(number(in bytes, VmSys::STATE_AT, INT_BYTES)),
-        protect: wrapping_u32(number(in bytes, VmSys::PROTECT_AT, INT_BYTES)),
-        kind: wrapping_u32(number(in bytes, VmSys::TYPE_AT, INT_BYTES)),
+        base: number(in bytes, BASE_AT, WORD_BYTES),
+        allocation_base: number(in bytes, ALLOCATION_BASE_AT, WORD_BYTES),
+        allocation_protect: wrapping_u32(number(in bytes, ALLOCATION_PROTECT_AT, INT_BYTES)),
+        partition_id: wrapping_u16(number(in bytes, PARTITION_ID_AT, SHORT_BYTES)),
+        size: number(in bytes, REGION_SIZE_AT, WORD_BYTES),
+        page_state: wrapping_u32(number(in bytes, STATE_AT, INT_BYTES)),
+        protect: wrapping_u32(number(in bytes, PROTECT_AT, INT_BYTES)),
+        kind: wrapping_u32(number(in bytes, TYPE_AT, INT_BYTES)),
         bytes_written: written,
     })
 }

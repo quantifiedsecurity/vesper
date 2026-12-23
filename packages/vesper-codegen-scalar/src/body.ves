@@ -51,8 +51,8 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::World;
-use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
+use @vesper/check-data::world::{World, narrow_element_bytes};
+use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
@@ -121,6 +121,8 @@ use super::box_drops::{
 };
 use super::fields::NODE_STR;
 use super::handlers::{
+    BIND_NAME,
+    BIND_PATTERN,
     CLOSURE_TARGET,
     CallSlots,
     FAIL_LABEL_SHIFT,
@@ -166,6 +168,7 @@ use super::refusals::{
     WHY_CAPTURES,
     WHY_DROP_SLOTS,
     WHY_FIELD_HOME,
+    WHY_HELD_CAPTURE,
     WHY_INST_ARM,
     WHY_INST_DEST,
     WHY_INST_LANE,
@@ -958,6 +961,14 @@ pub const INST_FN_ARGS: u64 = 167;
 // operands are the value, a record's address, and the arguments. The one word
 // is the result's lane.
 pub const INST_VALUE_CALL: u64 = 166;
+// An `Op::Data` of a struct that takes function values: each is a record of
+// `FN_FIELD_WORDS` words, the code's address and then the captured words, and
+// the instruction that builds the struct copies it into the field. The words
+// are those of `INST_FN_ARGS`.
+pub const INST_FN_FIELDS: u64 = 168;
+// The captured words a struct field's record holds, and its size.
+const FN_FIELD_CAPTURES: u64 = FN_FIELD_WORDS -% 1;
+const FN_FIELD_BYTES: u64 = FN_FIELD_WORDS *% 8;
 // What an `INST_FN_ARGS` argument names.
 const RECORD_CLOSURE: u64 = 0;
 const RECORD_FUNCTION: u64 = 1;
@@ -1154,6 +1165,10 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// Set on a float sub-operation or write operation planned in
+// `eff [ConstDenorm]` code: subnormal operands and results are zeros of the
+// same sign. emit/src/body.ves reads it.
+const FLOAT_FLUSH: u64 = 4294967296;
 
 // Sub-operations of `INST_CALL_BUILTIN`.
 const CB_BIT: u64 = 1;
@@ -1724,6 +1739,8 @@ pub struct Header {
     // the header names no bounds, captures, or effects other than `Fail`
     // instances and erased capabilities
     plain: bool,
+    // the row names `ConstDenorm`
+    denorm: bool,
     // the names and handler capabilities the graph takes from outside
     // (a nested graph's)
     captures: u64,
@@ -2037,7 +2054,12 @@ impl Gen {
             let start = wrapping_u64(widen_i64(lf.offset));
             let size = widen_u64(self.layouts.node(lf.layout).size);
             let vt = n32(u64_at(in h.vty, u64_at(in ops, k)));
-            if self.body_lane(vt) == LANE_PRODUCT {
+            // A function stored in a field is its record, copied whole.
+            let value_ty = default_type(inout self.ctx.types, vt);
+            if self.body_lane(vt) == LANE_PRODUCT
+                || (self.ctx.types.node(value_ty).kind == TyKind::Fn
+                    && self.fn_field_layout(lf.layout))
+            {
                 if size % WORD_BYTES != 0 {
                     ok = false;
                     break;
@@ -2486,6 +2508,17 @@ impl Gen {
         size
     }
 
+    // The stride of a struct or enum element of type `elem`: its layout
+    // size, or the width of a narrow packed `Option`
+    // (`narrow_element_bytes`).
+    fn body_stored_size(inout self.{ctx.names, ctx.types, layouts, ctx.world}, elem: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, elem);
+        match narrow_element_bytes(in self.ctx.types, in self.ctx.names, self.ctx.world.k, d) {
+            Option::Some(bytes) => bytes,
+            Option::None => self.body_product_size(elem),
+        }
+    }
+
     // `Gen::is_register_scalar` of @vesper/native-walk: an integer, float
     // or `bool` local stays a frontend variable.
     fn body_register(inout self, t: u32) -> bool {
@@ -2558,6 +2591,19 @@ impl Gen {
     fn body_is_sequence(in self, t: u32) -> bool {
         let n = self.ctx.types.node(t);
         n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.chunk_seq
+    }
+
+    // Whether the closure graph `f` may capture `name`, of type `t` and taken
+    // `pass`, as the word the caller's local holds, a handle or the address of
+    // its storage: a value that owns memory and that the closure neither writes
+    // nor moves. The caller's frame keeps the free.
+    fn body_borrowed_capture(inout self, f: FnRow, name: u64, t: u32, pass: u64) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        pass != PASS_INOUT
+            && !self.body_moved_out(f, name)
+            && self.body_lane(ty) != 0
+            && type_needs_drop(inout self.ctx, ty)
+            && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
     }
 
     // A nested graph runs in this same native frame. A copy aggregate is
@@ -2858,7 +2904,13 @@ impl Gen {
                 let row = self.ctx.types.row(effects);
                 for k in 0..widen_u64(row.n) {
                     let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-                    if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
+                    if effect.name != syms.fail
+                        && !syms.is_erased(effect.name)
+                        && !self.ctx
+                            .names
+                            .has_prefix(effect.name, in FOREIGN_EFFECT_PREFIX.as_bytes())
+                        && !self.effect_in_scope(effect.name)
+                    {
                         return false;
                     }
                 }
@@ -2898,7 +2950,7 @@ impl Gen {
                 && param_pass == PASS_INOUT
                 && self.body_is_sequence(param_def)
                 && self.inline_whole_local(in h, at);
-            let product_inout = (self.session_active || handler_inline)
+            let product_inout = (self.session_active || handler_inline || fn_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_lane(param_def) == LANE_PRODUCT;
@@ -3003,8 +3055,8 @@ impl Gen {
                     outer = self.program.op(inc(at));
                 }
             }
-            // The captured word is a scalar local of this graph, read as a
-            // local is.
+            // The captured word is a local of this graph, read as a local is:
+            // a scalar, or the address of a borrowed aggregate.
             let local = if outer == NONE64 {
                 NONE64
             } else {
@@ -3017,7 +3069,16 @@ impl Gen {
             let local_ty = n32(u64_at(in h.lty, local));
             let local_def = default_type(inout self.ctx.types, local_ty);
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
-            if !tag && !self.body_scalar_type(local_ty) {
+            if !tag
+                && !self.body_scalar_type(local_ty)
+                && !(self.body_borrowed_capture(
+                    self.program.function(fi),
+                    name,
+                    local_ty,
+                    u64_at(in ch.ppass, k),
+                )
+                    && self.body_closure_holds(self.program.function(self.fi), x, outer))
+            {
                 return false;
             }
             // A capture the closure writes borrows the caller's scalar
@@ -3036,8 +3097,9 @@ impl Gen {
 
     // The words of `INST_CLOSURE_CALL` after its header (#5717) and its
     // operands, the call's arguments. False (the walk's) for any other
-    // shape than scalars: every capture, parameter and the result is a
-    // scalar word, the parameters are taken `in`, and the closure's graph
+    // shape: every capture is a scalar word or a borrowed aggregate
+    // (`body_borrowed_capture`), every parameter and the result is inline
+    // (`body_inline_type`), the parameters are taken `in`, and the closure's graph
     // holds no closure, handler or `Try`. Its calls are the request's nested
     // sites after this one.
     fn body_closure_call(
@@ -3075,6 +3137,12 @@ impl Gen {
                 && !(
                     if k < captured {
                         self.body_scalar_type(ty)
+                            || self.body_borrowed_capture(
+                                f,
+                                u64_at(in ch.params, k),
+                                ty,
+                                u64_at(in ch.ppass, k),
+                            )
                     } else {
                         self.body_inline_type(ty)
                     }
@@ -3087,7 +3155,7 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                if op == Op::Closure || op == Op::Handle || op == Op::Try {
+                if op == Op::Handle || op == Op::Try {
                     return false;
                 }
             }
@@ -3165,6 +3233,241 @@ impl Gen {
         false
     }
 
+    // Whether the value `v` of the graph, by its IR number, is a function.
+    fn function_typed(inout self, in h: Header, v: u64) -> bool {
+        let at = self.body_value(in h, v);
+        if at == NONE64 {
+            return false;
+        }
+        let ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, at)));
+        self.ctx.types.node(ty).kind == TyKind::Fn
+    }
+
+    // Whether value `v` of the graph being planned is a function a struct
+    // field holds, read from it or through a local bound once to such a read:
+    // a record's address.
+    fn record_field_value(inout self, in h: Header, v: u64) -> bool {
+        if !self.function_typed(in h, v) {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let x = self.body_def_index(f, v);
+        if x == NONE64 {
+            return false;
+        }
+        let i = self.program.inst(x);
+        if i.op == Op::Project {
+            return self.struct_field_name(n32(self.program.op(inc(i.a))));
+        }
+        if i.op != Op::Read {
+            return false;
+        }
+        let path_id = self.program.op(inc(i.a));
+        let path = self.program.path(path_id);
+        if path.n != 0 {
+            return self.struct_field_name(self.program.path_name(path_id, path.n -% 1));
+        }
+        let once = bound_once(in self.program, f, self.program.op(i.a));
+        once != NONE64 && once != v && self.record_field_value(in h, once)
+    }
+
+    // Whether `l` is the layout of a struct field of `fn` type.
+    fn fn_field_layout(inout self.{ctx.types, layouts}, l: u32) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind != L_PRODUCT {
+            return false;
+        }
+        let ty = default_type(inout self.ctx.types, node.ty);
+        self.ctx.types.node(ty).kind == TyKind::Fn
+    }
+
+    // Whether a struct can hold the first `captured` parameters of `ch`, a
+    // closure's captures: at most `FN_FIELD_CAPTURES` words, each a value that
+    // owns nothing and that the closure only reads. A captured function is the
+    // address of a record in a frame, which a struct may outlive.
+    fn body_held_captures(inout self, in ch: Header, captured: u64) -> bool {
+        if captured > FN_FIELD_CAPTURES {
+            return false;
+        }
+        for k in 0..captured {
+            let ty = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+            if self.ctx.types.node(ty).kind == TyKind::Fn
+                || !self.body_scalar_type(ty)
+                || self.body_lane(ty) == LANE_I128
+                || u64_at(in ch.ppass, k) == PASS_INOUT
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether graph `f` gives a struct field, at its build or in a write, a
+    // closure whose captures the struct cannot hold (`body_held_captures`).
+    fn builds_unheld_closure(inout self, in h: Header, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Write {
+                    let value = self.written_function(in h, i);
+                    if value != NONE64 && self.unheld_closure(value) {
+                        return true;
+                    }
+                }
+                if i.op != Op::Data || !self.takes_function_field(in h, i) {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+                    if self.unheld_closure(self.program.op(inc(pair))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Whether value `value` is a closure whose captures a struct cannot hold.
+    fn unheld_closure(inout self, value: u64) -> bool {
+        let target = static_function_in(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            value,
+        );
+        if target < CLOSURE_TARGET {
+            return false;
+        }
+        let x = target -% inc(CLOSURE_TARGET);
+        let fi = closure_graph_of(in self.program, in self.ctx.names, x);
+        if fi == NONE64 || fi >= self.program.fn_count() {
+            return false;
+        }
+        let ch = self.body_header(self.program.function(fi));
+        let ty = default_type(inout self.ctx.types, self.program.inst(x).ty);
+        let node = self.ctx.types.node(ty);
+        node.kind == TyKind::Fn
+            && widen_u64(node.n) <= ch.params.len()
+            && !self.body_held_captures(in ch, ch.params.len() -% widen_u64(node.n))
+    }
+
+    // Whether `name` names a struct's field rather than a tuple's element,
+    // which is its number.
+    fn struct_field_name(in self, name: u32) -> bool {
+        let first = self.ctx.names.byte(name, 0);
+        first < b'0' || first > b'9'
+    }
+
+    // Whether graph `f` reads a function from a struct field, builds a struct
+    // that takes one or writes one to a field, so that its function values
+    // have a lane.
+    fn graph_holds_records(inout self, in h: Header, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if (i.op == Op::Data && self.takes_function_field(in h, i))
+                    || ((i.op == Op::Read || i.op == Op::Project)
+                        && self.record_field_value(in h, widen_u64(i.dest)))
+                    || (i.op == Op::Write && self.written_function(in h, i) != NONE64)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `i` is an `Op::Data` of a struct with a function among the
+    // values it takes.
+    fn takes_function_field(inout self, in h: Header, i: InstRow) -> bool {
+        let d = default_type(inout self.ctx.types, i.ty);
+        let node = self.ctx.types.node(d);
+        if node.kind != TyKind::Named {
+            return false;
+        }
+        let adt = self.ctx.world.lookup(node.name);
+        if adt == NONE32 || self.ctx.world.adt(adt).is_enum {
+            return false;
+        }
+        for k in 0..self.program.op(inc(i.a)) {
+            let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+            if self.function_typed(in h, self.program.op(inc(pair))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The entries of `INST_FN_FIELDS` for the struct `i` builds: how many of
+    // its fields take a new record, or `NONE64` for a function value that
+    // cannot have one.
+    fn body_field_records(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> u64 {
+        if !self.takes_function_field(in h, i) {
+            return 0;
+        }
+        let mut count: u64 = 0;
+        for k in 0..self.program.op(inc(i.a)) {
+            let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+            let value = self.program.op(inc(pair));
+            if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
+                continue;
+            }
+            if !self.body_stored_record(in h, value, inout builtin_calls, inout records) {
+                return NONE64;
+            }
+            count = inc(count);
+        }
+        count
+    }
+
+    // One entry of `INST_FN_FIELDS`: the record of the function value `value`
+    // that a struct field takes.
+    fn body_stored_record(
+        inout self,
+        in h: Header,
+        value: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        let v = self.body_value(in h, value);
+        if v == NONE64 {
+            return false;
+        }
+        // No operand is named ahead of a struct's build or a field's write.
+        records.push(0);
+        records.push(v);
+        self.body_record(in h, value, true, inout builtin_calls, inout records)
+    }
+
+    // The function value write `i` assigns to a struct field, which takes a
+    // new record, or `NONE64`. A value read from a field is a record already.
+    fn written_function(inout self, in h: Header, i: InstRow) -> u64 {
+        if n32(self.program.op(inc(i.a))) != self.ops.assign {
+            return NONE64;
+        }
+        let value = self.program.op(add(i.a, WRITE_VALUE));
+        if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
+            return NONE64;
+        }
+        let mut parts = self.take_words();
+        let field = self.body_place_parts(n32(self.program.op(i.a)), inout parts)
+            && parts.len() > 1
+            && self.struct_field_name(n32(u64_at(in parts, parts.len() -% 1)));
+        self.recycle_words(sink parts);
+        if field { value } else { NONE64 }
+    }
+
     // The operands of `INST_VALUE_CALL` and its word: the function value, then
     // the scalar arguments, taken `in`, of a call with a scalar result.
     fn body_value_call(
@@ -3226,8 +3529,8 @@ impl Gen {
                 continue;
             }
             let value = self.program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
-            // A parameter passed on is its record already.
-            if self.value_parameter(in h, value) {
+            // A parameter or a field passed on is its record already.
+            if self.value_parameter(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
             let v = self.body_value(in h, value);
@@ -3246,7 +3549,7 @@ impl Gen {
             );
             let outer_base = self.handle_base;
             self.handle_base = base;
-            let ok = self.body_record(in h, value, inout builtin_calls, inout records);
+            let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
             self.handle_base = outer_base;
             if !ok {
                 return NONE64;
@@ -3261,11 +3564,14 @@ impl Gen {
 
     // What the function value `v` names and the graph its record's code runs:
     // the entry of `INST_FN_ARGS` after the value. Every capture, parameter and
-    // result is a scalar, and the graph holds no closure, handler or `?`.
+    // result is a scalar, and the graph holds no closure, handler or `?`. The
+    // calls of a closure passed to a call are listed with the caller's; those
+    // of a `stored` one are not, so it has none.
     fn body_record(
         inout self,
         in h: Header,
         v: u64,
+        stored: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -3304,6 +3610,11 @@ impl Gen {
             if node.kind != TyKind::Fn || widen_u64(node.n) > own {
                 return false;
             }
+            // A record's code is given no handlers.
+            let row = self.ctx.types.row(node.r2);
+            if row.n != 0 || row.tail != 0 {
+                return false;
+            }
             own = widen_u64(node.n);
         } else {
             let effects = function_effects(in self.program, in self.ctx, f);
@@ -3313,6 +3624,10 @@ impl Gen {
             }
         }
         let captured = ch.params.len() -% own;
+        if stored && !self.body_held_captures(in ch, captured) {
+            self.why = why_of(WHY_HELD_CAPTURE, 0);
+            return false;
+        }
         if !ch.plain || !self.body_scalar_type(ch.result) {
             return false;
         }
@@ -3328,11 +3643,11 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                // A named function's own calls are not listed as a closure's are.
+                // A named function's own calls are not listed either.
                 if op == Op::Closure
                     || op == Op::Handle
                     || op == Op::Try
-                    || (op == Op::Call && !closure)
+                    || (op == Op::Call && (!closure || stored))
                 {
                     return false;
                 }
@@ -3651,12 +3966,41 @@ impl Gen {
             } else if eff_name != ops_s.const_time
                 && eff_name != ops_s.realtime
                 && eff_name != ops_s.det_float
+                && eff_name != ops_s.const_denorm
                 && eff_name != ops_s.isa
             {
                 plain = false;
             }
         }
         (plain, captures)
+    }
+
+    // Whether function `fi`'s own effect row names `Realtime`.
+    pub fn body_declares_realtime(in self, fi: u64) -> bool {
+        let effects = function_effects(in self.program, in self.ctx, self.program.function(fi));
+        let row = self.ctx.types.row(effects);
+        for k in 0..widen_u64(row.n) {
+            if self.ctx.types.effect_at(add(widen_u64(row.a), k)).name == self.ops.realtime {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the effect row of type `effects` names `ConstDenorm`.
+    fn row_has_const_denorm(in self, effects: u32) -> bool {
+        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
+        for k in 0..widen_u64(row.n) {
+            if self.ctx.types.effect_at(add(widen_u64(row.a), k)).name == self.ops.const_denorm {
+                return true;
+            }
+        }
+        false
+    }
+
+    // A float sub-operation or write operation as planned in this graph.
+    fn float_op(in self, op: u64) -> u64 {
+        if self.denorm { op | FLOAT_FLUSH } else { op }
     }
 
     // The number of type binders in the header of `f` (the `nb` word after
@@ -3707,6 +4051,7 @@ impl Gen {
             ppass: ChunkSeq::new[u64](),
             fails: ChunkSeq::new[u64](),
             plain: true,
+            denorm: false,
             captures: 0,
             capture_names: ChunkSeq::new[u64](),
         };
@@ -3737,6 +4082,7 @@ impl Gen {
             inout h.fails,
         );
         h.plain = eff_plain;
+        h.denorm = self.row_has_const_denorm(effects);
         h.captures = eff_captures;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -3953,7 +4299,7 @@ impl Gen {
         let fun = self.body_float_unary_op(op, op_def, op_lane, i.s0, i.s1, inout meta);
         if fun != 0 {
             kind = INST_FLOAT_UNARY;
-            extra.push(fun);
+            extra.push(self.float_op(fun));
             extra.push(meta);
             extra.push(op_kind);
             extra.push(res_kind);
@@ -4001,7 +4347,7 @@ impl Gen {
         }
         if op == self.ops.minus && (op_lane == LANE_F32 || op_lane == LANE_F64) {
             kind = INST_FLOAT_UNARY;
-            extra.push(FUN_FNEG);
+            extra.push(self.float_op(FUN_FNEG));
             extra.push(0);
             extra.push(op_kind);
             extra.push(res_kind);
@@ -4460,7 +4806,7 @@ impl Gen {
                 return false;
             }
             kind = INST_FLOAT_BINARY;
-            extra.push(fb);
+            extra.push(self.float_op(fb));
             return true;
         }
         let d0 = default_type(inout self.ctx.types, t0);
@@ -5416,6 +5762,12 @@ impl Gen {
                 break;
             }
             let lf = self.layouts.lfield(add(field_base, index));
+            // A binding of a `fn` field would hold its words, not a record's
+            // address.
+            if self.fn_field_layout(lf.layout) && self.program.op(q) != Pat::Wild {
+                q = NONE64;
+                break;
+            }
             o.push(wrapping_u64(widen_i64(lf.offset)));
             let field_lane = self.body_lane(lf.ty);
             if place
@@ -5624,7 +5976,9 @@ impl Gen {
         let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let lane = self.body_lane(field_ty);
         let stated = self.body_expr_kind(i.s0, i.s1);
-        if lane == 0 || self.body_lane(val_ty) != lane || stated == NONE64 {
+        // A function written to a field is a record's address, checked above.
+        let held = lane == LANE_PRODUCT && self.ctx.types.node(val_ty).kind == TyKind::Fn;
+        if lane == 0 || (self.body_lane(val_ty) != lane && !held) || stated == NONE64 {
             return false;
         }
         let store = if lane == LANE_PRODUCT {
@@ -5883,13 +6237,13 @@ impl Gen {
         }
         if local_lane == LANE_F32 || local_lane == LANE_F64 {
             if assign == ops_s.plus_eq {
-                WOP_FADD
+                self.float_op(WOP_FADD)
             } else if assign == ops_s.minus_eq {
-                WOP_FSUB
+                self.float_op(WOP_FSUB)
             } else if assign == ops_s.star_eq {
-                WOP_FMUL
+                self.float_op(WOP_FMUL)
             } else if assign == ops_s.slash_eq {
-                WOP_FDIV
+                self.float_op(WOP_FDIV)
             } else {
                 0
             }
@@ -6283,7 +6637,7 @@ impl Gen {
             kind = INST_CALL_BUILTIN;
             builtin_calls.push(call);
             extra.push(CB_FMA);
-            extra.push(0);
+            extra.push(self.float_op(0));
             extra.push(0);
             extra.push(0);
             for m in 0..nargs {
@@ -6299,7 +6653,7 @@ impl Gen {
             kind = INST_CALL_BUILTIN;
             builtin_calls.push(call);
             extra.push(if fop == FOP_MIN { CB_FMIN } else { CB_FMAX });
-            extra.push(0);
+            extra.push(self.float_op(0));
             extra.push(0);
             extra.push(0);
             for m in 0..nargs {
@@ -6325,7 +6679,7 @@ impl Gen {
                 kind = INST_CALL_BUILTIN;
                 builtin_calls.push(call);
                 extra.push(CB_FLOAT_UNARY);
-                extra.push(fun);
+                extra.push(self.float_op(fun));
                 extra.push(meta);
                 extra.push(site_kind);
                 extra.push(u64_at(in arg_kinds, 0));
@@ -6793,7 +7147,9 @@ impl Gen {
             kind = INST_FN_TAG;
         } else if i.op == Op::Closure {
             kind = INST_CLOSURE;
-            if !self.body_closure(in h, i, inout extra) {
+            // A closure's graph is planned on its own row, so it would not
+            // flush subnormals in `eff [ConstDenorm]` code.
+            if self.denorm || !self.body_closure(in h, i, inout extra) {
                 return false;
             }
         } else if i.op == Op::Read {
@@ -6884,6 +7240,9 @@ impl Gen {
                 }
             } else {
                 let res_lane = self.body_lane(i.ty);
+                // A `fn` field's words are copied out, and the copy's address
+                // is the value, so a later write to the field leaves it.
+                let held = self.record_field_value(in h, widen_u64(i.dest));
                 // An aggregate field is read as its place (`array_field_place`),
                 // and an `in` read of a struct field lends its storage: the
                 // field's address (a foreign handle argument's place,
@@ -6917,6 +7276,10 @@ impl Gen {
                 if place {
                     kind = INST_PLACE;
                     extra.push(k);
+                } else if held {
+                    kind = INST_READ_FIELD_COPY;
+                    extra.push(k);
+                    extra.push(FN_FIELD_BYTES);
                 } else if copied_field {
                     // A split local's read is planned before this
                     // (`body_read_split`), so the field is in memory.
@@ -6990,6 +7353,11 @@ impl Gen {
                 {
                     return false;
                 }
+                // A narrow packed element is not stored as its value, so
+                // it is copied out, never named in place.
+                let narrow = u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
+                    && stride < STRIDE_WORD;
+                let view = view && !narrow;
                 if view
                     && bound != NONE64
                     && u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
@@ -7042,6 +7410,10 @@ impl Gen {
                     if u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
                         && self.split_of(k) != NONE64
                     {
+                        // The words are read through the value's layout.
+                        if narrow {
+                            return false;
+                        }
                         split_bound = self.split_of(k);
                         extra.push(FUSED_SPLIT_LOCAL);
                     } else {
@@ -7203,7 +7575,11 @@ impl Gen {
             if !found {
                 return false;
             }
-            if res_lane == LANE_PRODUCT {
+            if self.record_field_value(in h, widen_u64(i.dest)) {
+                kind = INST_PROJECT_COPY;
+                extra.push(off);
+                extra.push(FN_FIELD_BYTES);
+            } else if res_lane == LANE_PRODUCT {
                 let size = self.body_product_size(i.ty);
                 if size == 0 || size % WORD_BYTES != 0 {
                     return false;
@@ -7231,9 +7607,10 @@ impl Gen {
                 kind = INST_ISA_SUPPORTED;
                 extra.push(profile);
             } else {
-                // A lanes operation: `numeric::VECTOR`'s request (#5108).
+                // A lanes operation: `numeric::VECTOR`'s request (#5108). Its
+                // float lanes have no software flush for `eff [ConstDenorm]`.
                 kind = INST_VECTOR;
-                if !self.body_vector(in h, i, row.label, inout ops, inout extra) {
+                if self.denorm || !self.body_vector(in h, i, row.label, inout ops, inout extra) {
                     return false;
                 }
             }
@@ -7371,7 +7748,8 @@ impl Gen {
             }
         } else if i.op == Op::Indirect
             && self.site_target == 0
-            && self.value_parameter(in h, self.program.op(i.a))
+            && (self.value_parameter(in h, self.program.op(i.a))
+                || self.record_field_value(in h, self.program.op(i.a)))
         {
             kind = INST_VALUE_CALL;
             if !self.body_value_call(in h, i, inout ops, inout extra) {
@@ -7477,7 +7855,7 @@ impl Gen {
             }
             self.recycle_words(sink ch_fails);
         } else if i.op == Op::Call {
-            if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
+            if self.foreign.row(n32(self.program.op(i.a))).is_some() {
                 // A foreign (`.vsys`) operation (#2751).
                 kind = INST_FOREIGN;
                 if !self.body_foreign(in h, i, call, inout builtin_calls, inout ops, inout extra) {
@@ -7780,6 +8158,42 @@ impl Gen {
             }
             if count != 0 {
                 append_inst_header(INST_FN_ARGS, dest, post, location, inout o);
+                let none = self.take_words();
+                append_operands(in none, inout o);
+                self.recycle_words(sink none);
+                o.push(count);
+                for k in 0..records.len() {
+                    o.push(u64_at(in records, k));
+                }
+            }
+            self.recycle_words(sink records);
+        }
+        // The records of the functions a struct takes, at its build or in a
+        // write of a field.
+        if i.op == Op::Data || i.op == Op::Write {
+            let mut records = self.take_words();
+            let count = if i.op == Op::Data {
+                self.body_field_records(in h, i, inout builtin_calls, inout records)
+            } else {
+                let value = self.written_function(in h, i);
+                if value == NONE64 {
+                    0
+                } else if self.body_stored_record(
+                    in h,
+                    value,
+                    inout builtin_calls,
+                    inout records,
+                ) {
+                    1
+                } else {
+                    NONE64
+                }
+            };
+            if count == NONE64 {
+                return false;
+            }
+            if count != 0 {
+                append_inst_header(INST_FN_FIELDS, dest, post, location, inout o);
                 let none = self.take_words();
                 append_operands(in none, inout o);
                 self.recycle_words(sink none);
@@ -8166,7 +8580,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -8229,7 +8643,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -8261,7 +8675,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             if stride == 0 {
                 return false;
@@ -8294,7 +8708,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             let source = default_type(
                 inout self.ctx.types,
@@ -8414,7 +8828,7 @@ impl Gen {
                 {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 kind = PUSH_KIND_PRODUCT;
             } else if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
                 return false;
@@ -8466,7 +8880,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 kind = PUSH_KIND_PRODUCT;
             }
             if stride == 0 || l == NONE64 {
@@ -8638,9 +9052,9 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 flags = ELEM_AGGREGATE;
-                ty = stride;
+                ty = self.body_product_size(elem);
             } else {
                 let (word_flags, word_ty) = self.body_elem_desc(elem, stride, lane);
                 flags = word_flags;
@@ -8668,7 +9082,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             let l = self.body_receiver_local(in h, i);
             let source = default_type(
@@ -8739,7 +9153,7 @@ impl Gen {
                 // and `reserve` touches no element.
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
                 if self.body_lane(elem) == LANE_PRODUCT {
-                    stride = self.body_product_size(elem);
+                    stride = self.body_stored_size(elem);
                 }
             }
             let l = self.body_receiver_local(in h, i);
@@ -8770,7 +9184,7 @@ impl Gen {
                 if size == 0 || size % WORD_BYTES != 0 {
                     return false;
                 }
-                stride = size;
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
@@ -8802,7 +9216,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -9065,7 +9479,7 @@ impl Gen {
             for ii in 0..row.ic {
                 let at = add(row.i0, ii);
                 let i = self.program.inst(at);
-                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))).is_none() {
                     for k in 0..self.program.op(inc(i.a)) {
                         let arg_at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                         if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {
@@ -9143,7 +9557,7 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))).is_none() {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
@@ -9271,7 +9685,7 @@ impl Gen {
         if self.body_lane(elem) != LANE_PRODUCT {
             return 0;
         }
-        self.body_product_size(elem)
+        self.body_stored_size(elem)
     }
 
     // Whether the element type of sequence type `receiver` is a `Box`.
@@ -9973,7 +10387,8 @@ impl Gen {
                     if cfi == NONE64 || cfi >= self.program.fn_count() {
                         return self.drop_refused(DROP_INST);
                     }
-                    let ch = self.body_header(self.program.function(cfi));
+                    let cf = self.program.function(cfi);
+                    let ch = self.body_header(cf);
                     let cty = default_type(inout self.ctx.types, i.ty);
                     let cnode = self.ctx.types.node(cty);
                     if cnode.kind != TyKind::Fn || widen_u64(cnode.n) > ch.params.len() {
@@ -9982,8 +10397,32 @@ impl Gen {
                     let captured = ch.params.len() -% widen_u64(cnode.n);
                     let aliases = inc(i.a);
                     let n_aliases = self.program.op(aliases);
+                    // The slots this closure borrows, which its moves list
+                    // names when it is not lent where it is written.
+                    let mut held = self.take_words();
                     for ck in 0..captured {
+                        // A borrowed capture leaves its slot to this frame,
+                        // which frees it at each exit; a move of it is
+                        // refused below.
                         let cname = u64_at(in ch.params, ck);
+                        let mut outer = cname;
+                        for j in 0..n_aliases {
+                            let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                            if self.program.op(at) == cname {
+                                outer = self.program.op(inc(at));
+                            }
+                        }
+                        if self.body_borrowed_capture(
+                            cf,
+                            cname,
+                            n32(u64_at(in ch.pty, ck)),
+                            u64_at(in ch.ppass, ck),
+                        )
+                            && self.body_closure_holds(f, x, outer)
+                        {
+                            held.push(outer);
+                            continue;
+                        }
                         if word_in(in slots, cname) {
                             return self.drop_refused(DROP_INST);
                         }
@@ -10001,11 +10440,12 @@ impl Gen {
                         let n_moves = self.program.op(moves_at);
                         for k in 0..n_moves {
                             let mroot = self.program.op(add(inc(moves_at), k *% ALIAS_PAIR_WORDS));
-                            if word_in(in slots, mroot) {
+                            if word_in(in slots, mroot) && !word_in(in held, mroot) {
                                 return self.drop_refused(DROP_INST);
                             }
                         }
                     }
+                    self.recycle_words(sink held);
                 }
                 if i.op == Op::Handle {
                     self.handler_moved_names(i, inout refused);
@@ -11117,6 +11557,118 @@ impl Gen {
 
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
     // root, path and pass), which moves it out.
+    // Whether the value `v` of graph `f` is only lent (§4.2): called, or passed
+    // to a function-typed `in` parameter, which the callee cannot keep.
+    fn body_lent_value(inout self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call && i.op != Op::Indirect {
+                    continue;
+                }
+                if i.op == Op::Indirect && self.program.op(i.a) == v {
+                    return true;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != v {
+                        continue;
+                    }
+                    if self.program.op(at) != PASS_IN {
+                        return false;
+                    }
+                    if i.op == Op::Indirect {
+                        return true;
+                    }
+                    let callee = self.body_function(n32(self.program.op(i.a)));
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let ch = self.body_header(self.program.function(callee));
+                    if k >= ch.pty.len() || u64_at(in ch.ppass, k) != PASS_IN {
+                        return false;
+                    }
+                    let param = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+                    return self.ctx.types.node(param).kind == TyKind::Fn;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the closure that the instruction `x` of graph `f` makes cannot
+    // outlive the value it borrows from the local `outer`: it is lent where it
+    // is written, or bound to a local that is only lent while `f` neither
+    // assigns nor moves `outer`.
+    fn body_closure_holds(inout self, f: FnRow, x: u64, outer: u64) -> bool {
+        let made = widen_u64(self.program.inst(x).dest);
+        if self.body_lent_value(f, made) {
+            return true;
+        }
+        if self.body_written(f, outer) || self.body_moved_out(f, outer) {
+            return false;
+        }
+        let mut name = NONE64;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Handle {
+                    return false;
+                }
+                if i.op == Op::Bind
+                    && self.program.op(i.a) == made
+                    && self.program.op(add(i.a, BIND_PATTERN)) == Pat::Bind
+                {
+                    name = self.program.op(add(i.a, BIND_NAME));
+                }
+            }
+        }
+        if name == NONE64 || self.body_written(f, name) {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read
+                    && self.program.op(i.a) == name
+                    && !self.body_lent_value(f, widen_u64(i.dest))
+                {
+                    return false;
+                }
+                if i.op == Op::Closure {
+                    let aliases = inc(i.a);
+                    for j in 0..self.program.op(aliases) {
+                        let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                        if self.program.op(inc(at)) == name {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    // Whether graph `f` assigns to the local `name` or a field of it, which
+    // frees what it held.
+    fn body_written(in self, f: FnRow, name: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Write
+                    && widen_u64(self.body_place_root(n32(self.program.op(i.a)))) == name
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn body_moved_out(in self, f: FnRow, name: u64) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -11853,7 +12405,7 @@ impl Gen {
                 // either (#2909).
                 if callee == NONE64
                     && name != self.ops.fail_raise
-                    && self.foreign.row(name) == NONE64
+                    && self.foreign.row(name).is_none()
                 {
                     continue;
                 }
@@ -12897,6 +13449,7 @@ impl Gen {
         self.fn_env = ChunkSeq::new[u64]();
         self.fn_lane = false;
         let h = self.body_header(f);
+        self.denorm = h.denorm;
         self.exit_owner = f.name;
         self.exit_result = h.result;
         self.exit_returned = self.enums.returns(fi);
@@ -12921,9 +13474,16 @@ impl Gen {
             return;
         }
         self.fn_lane = self.graph_inlines(f)
-            || value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f);
+            || value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f)
+            || self.graph_holds_records(in h, f);
         if self.body_lane(h.result) == 0 && self.enums.returns(fi) == 0 {
             self.why = why_of(WHY_RESULT_LANE, 0);
+            return;
+        }
+        // Refused here, ahead of the drop slots, which a captured sequence
+        // would be refused for without saying what to change.
+        if self.builds_unheld_closure(in h, f) {
+            self.why = why_of(WHY_HELD_CAPTURE, 0);
             return;
         }
         let mut graph_words = self.take_words();

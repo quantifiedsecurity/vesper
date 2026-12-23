@@ -63,6 +63,7 @@ use @vesper/check-data::drain::{
     fill_pushed,
     join_fill,
 };
+use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD,
     OUT_INITIALIZE,
@@ -580,8 +581,11 @@ pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
 pub fn mention_place(in ck: Ck, e: u32) -> u32 {
     let mut at = e;
     loop {
-        let parent = field_parent(in ck, at);
-        if parent == NONE32 || is_callee(in ck, parent) {
+        let parent = match field_parent(in ck, at) {
+            Option::Some(found) => found,
+            Option::None => return at,
+        };
+        if is_callee(in ck, parent) {
             return at;
         }
         at = parent;
@@ -601,14 +605,14 @@ pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
     true
 }
 
-// The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
-fn field_parent(in ck: Ck, e: u32) -> u32 {
-    ck.field_parents.try_get(widen_u64(e)).unwrap_or(NONE32)
+// The expression whose field `x` is `e` (an `E_FIELD`), if any.
+fn field_parent(in ck: Ck, e: u32) -> Option[u32] {
+    id_at(in ck.field_parents, widen_u64(e))
 }
 
 // Whether a call takes the expression `e` as its callee (a method call).
 fn is_callee(in ck: Ck, e: u32) -> bool {
-    ck.callee_calls.try_get(widen_u64(e)).unwrap_or(NONE32) != NONE32
+    id_at(in ck.callee_calls, widen_u64(e)).is_some()
 }
 
 // Whether the body `start..end` of a `for` over the place `e` may touch
@@ -649,10 +653,10 @@ fn loop_place_touched_with_buffers(
             if depth >= path.len() {
                 return true;
             }
-            let parent = field_parent(in ck, at);
-            if parent == NONE32 {
-                return true;
-            }
+            let parent = match field_parent(in ck, at) {
+                Option::Some(found) => found,
+                Option::None => return true,
+            };
             if ck.ex(parent).y != u32_at(in path, depth) {
                 if is_callee(in ck, parent) {
                     return true;
@@ -771,15 +775,12 @@ pub fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // Whether an expression inside `start..end` names the binding `root`.
 pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
-    let mut i = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if i == NONE32 {
-            break;
-        }
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(i) = next {
         if ck.ex_start(i) >= start && ck.ex_end(i) <= end {
             return true;
         }
-        i = u32_at(in ck.name_previous, widen_u64(i));
+        next = id_at(in ck.name_previous, widen_u64(i));
     }
     false
 }
@@ -964,8 +965,9 @@ fn hangs(in ck: Ck, e: u32) -> bool {
     body.kind == E_BLOCK && body.n == 0 && body.x == NONE32
 }
 
-// Whether `e` has type `Never`: a jump, a block with a statement that
-// does, or an expression the checker typed `Never`.
+// Whether `e` never completes: a jump, a block with a statement that does
+// not, an `if` or `match` none of whose branches does, or an expression the
+// checker typed `Never`.
 pub fn never_of(in ck: Ck, e: u32) -> bool {
     let ex = ck.ex(e);
     if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE || hangs(in ck, e) {
@@ -986,6 +988,14 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
             return never_of(in ck, ex.x);
         }
     }
+    // The type the surrounding expression gives an `if` or `match` hides
+    // branches that all jump.
+    if ex.kind == E_IF && ex.z != NONE32 && never_of(in ck, ex.y) && never_of(in ck, ex.z) {
+        return true;
+    }
+    if ex.kind == E_MATCH && ex.n != 0 && arms_never(in ck, ex) {
+        return true;
+    }
     if ex.kind == E_CALL {
         // A call declared to return `Never` (`Fail::raise`), whatever type
         // the surrounding expression unified it with.
@@ -1001,6 +1011,21 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
         }
     }
     is_never(in ck, ex_type(in ck, e))
+}
+
+// Whether no arm of the match `ex` completes.
+fn arms_never(in ck: Ck, ex: Ex) -> bool {
+    for i in 0..widen_u64(ex.n) {
+        let arm = match ck.arms.try_get(widen_u64(ex.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        let guarded = match_guard(in ck, arm.body);
+        if !never_of(in ck, if guarded == NONE32 { arm.body } else { guarded }) {
+            return false;
+        }
+    }
+    true
 }
 
 fn bound_at(in st: Proof, i: u64) -> Bound {
@@ -1369,9 +1394,11 @@ const CATCH_WIDTH: u64 = 4;
 // The index of the open handler frame that catches an abort of `effect`
 // (NONE32: `Fail`) at `start..end`, as core typing's `require_effect`
 // resolved the request (`Checker::resolve_effect`: labels, typed instances,
-// the innermost capability).
+// the innermost capability). Instances of one effect (`Fail[A]`, `Fail[B]`)
+// may have different handlers: the outermost of them is the answer, because
+// a binding bound inside its body is lost by that instance's abort.
 fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) -> u64 {
-    let mut handler = NONE64;
+    let mut outermost = NO_FRAME;
     let mut seen = false;
     let mut at: u64 = 0;
     for guard in 0..ck.catches.len() {
@@ -1392,12 +1419,17 @@ fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) ->
         if !same {
             continue;
         }
-        let caught = u64_at(in ck.catches, this +% 3);
-        if seen && caught != handler {
-            return UNSURE_FRAME;
-        }
+        let frame = frame_of(in st, u64_at(in ck.catches, this +% 3));
+        outermost = if !seen {
+            frame
+        } else if frame == NO_FRAME || outermost == NO_FRAME {
+            NO_FRAME
+        } else if frame < outermost {
+            frame
+        } else {
+            outermost
+        };
         seen = true;
-        handler = caught;
     }
     if !seen {
         // A checkpoint outside every handled body has nothing to resolve.
@@ -1407,13 +1439,18 @@ fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) ->
             UNSURE_FRAME
         };
     }
+    outermost
+}
+
+// The open handler frame whose handled body starts at `handler`. A handler
+// whose body is not open here (this is a clause of it or of an enclosing one)
+// has none of the bindings in view in its outer environment: NO_FRAME.
+fn frame_of(in st: Proof, handler: u64) -> u64 {
     for i in 0..st.frame_start.len() {
         if u64_at(in st.frame_start, i) == handler {
             return i;
         }
     }
-    // The handler's body is not open here (this is a clause of it or of an
-    // enclosing one): none of the bindings in view is in its outer environment.
     NO_FRAME
 }
 
@@ -1859,13 +1896,10 @@ fn earlier_in_call(
 // same name (a sibling handler clause's continuation) does not count. An
 // unresolved name or site counts by name.
 fn names_binding_inside(in ck: Ck, root: u32, site: u64, start: u64, end: u64) -> bool {
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if next == NONE32 {
-            break;
-        }
-        let i = widen_u64(next);
-        next = u32_at(in ck.name_previous, i);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
             continue;
@@ -2140,7 +2174,7 @@ fn row_single_abort_effect(in ck: Ck, row_id: u32) -> u32 {
         if !abortable_effect(in ck, name) {
             continue;
         }
-        if found != NONE32 {
+        if found != NONE32 && found != name {
             return NONE32;
         }
         found = name;
@@ -2177,6 +2211,120 @@ fn sig_open_var_name(in ck: Ck, f: u32) -> u32 {
         return sig.row_tail -% 1;
     }
     NONE32
+}
+
+// What a call of a named function puts in its row variable: whether the
+// function-value arguments alone decide it, and then how many abortable
+// effects they bring (`effect` names one of them).
+copy struct BoundRow {
+    known: bool,
+    count: u64,
+    effect: u32,
+}
+
+// Whether no function type or effect row is written anywhere in `ty`.
+fn holds_no_row(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Lit {
+        return true;
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    for i in 0..widen_u64(node.n) {
+        if !holds_no_row(in ck, ck.ctx.types.arg(ty, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn row_mentions(in ck: Ck, row_id: u32, open_var: u32) -> bool {
+    let row = ck.ctx.types.row(row_id);
+    if row.tail == open_var +% 1 {
+        return true;
+    }
+    for i in 0..widen_u64(row.n) {
+        let eff = ck.ctx.types.effect_at(widen_u64(row.a) +% i);
+        if ck.ctx.types.is_row_var_effect(eff.name) && eff.label == open_var +% 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_abortable(in ck: Ck, inout bound.{count, effect}: BoundRow, effect: u32) {
+    if abortable_effect(in ck, effect) && (bound.count == 0 || bound.effect != effect) {
+        bound.count = bound.count +% 1;
+        bound.effect = effect;
+    }
+}
+
+// The abortable effects the call `ex` of `fns[f]` runs when its row
+// variable `open_var` is bound by its function-value arguments, whose first
+// pairs with parameter `first`. Not known when anything else could bind the
+// variable, the row names a second one, or an argument's row is open.
+fn bound_row(in ck: Ck, f: u32, ex: Ex, first: u64, open_var: u32) -> BoundRow {
+    let unknown = BoundRow { known: false, count: 0, effect: NONE32 };
+    let sig = ck.fsig(f);
+    let mut bound = BoundRow { known: true, count: 0, effect: NONE32 };
+    if sig.row_tail != 0 && sig.row_tail != open_var +% 1 {
+        return unknown;
+    }
+    for i in 0..widen_u64(sig.inst_count) {
+        let inst = ck.inst(widen_u64(sig.inst_start) +% i);
+        if !ck.ctx.types.is_row_var_effect(inst.name) {
+            add_abortable(in ck, inout bound, inst.name);
+        } else if inst.label != open_var +% 1 {
+            return unknown;
+        }
+    }
+    let mut taken = false;
+    for p in 0..widen_u64(sig.param_count) {
+        let ty = ck.param(widen_u64(sig.param_start) +% p).ty;
+        let node = ck.ctx.types.node(ty);
+        if node.kind != TyKind::Fn {
+            if !holds_no_row(in ck, ty) {
+                return unknown;
+            }
+            continue;
+        }
+        for j in 0..widen_u64(node.n) {
+            if !holds_no_row(in ck, ck.ctx.types.arg(ty, j)) {
+                return unknown;
+            }
+        }
+        if !holds_no_row(in ck, node.r) {
+            return unknown;
+        }
+        if !row_mentions(in ck, node.r2, open_var) {
+            continue;
+        }
+        if p < first || p -% first >= widen_u64(ex.n) {
+            return unknown;
+        }
+        let arg = match ck.args.try_get(widen_u64(ex.a) +% (p -% first)) {
+            Option::Some(a) => a,
+            Option::None => return unknown,
+        };
+        let actual_ty = ex_type(in ck, arg.expr);
+        if actual_ty == NONE32 || ck.ctx.types.kind(actual_ty) != TyKind::Fn {
+            return unknown;
+        }
+        let row = ck.ctx.types.row(ck.ctx.types.node(actual_ty).r2);
+        if row.tail != 0 {
+            return unknown;
+        }
+        for i in 0..widen_u64(row.n) {
+            let name = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
+            if ck.ctx.types.is_row_var_effect(name) {
+                return unknown;
+            }
+            add_abortable(in ck, inout bound, name);
+        }
+        taken = true;
+    }
+    if taken { bound } else { unknown }
 }
 
 fn is_own_generic_type(in ck: Ck, scope: u64, ty: u32) -> bool {
@@ -2243,7 +2391,7 @@ fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
         if !abortable_effect(in ck, name) {
             continue;
         }
-        if found != NONE32 {
+        if found != NONE32 && found != name {
             return NONE32;
         }
         found = name;
@@ -2484,11 +2632,13 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_CAPABILITY_CALLEE {
         // A labelled operation and its qualified spelling have the same
         // abort behavior. A linear effect keeps the live watermark intact.
-        f = ck.labeled_ops.try_get(widen_u64(ex.x)).unwrap_or(NONE32);
-        if f == NONE32 {
-            st.ok = false;
-            return;
-        }
+        f = match id_at(in ck.labeled_ops, widen_u64(ex.x)) {
+            Option::Some(op) => op,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
         is_op = true;
         effectful = abortable_effect(in ck, ck.fsig(f).effect);
     } else if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
@@ -2773,7 +2923,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     let mut named = NONE32;
                     for i in 0..widen_u64(row.n) {
                         let effect = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
-                        if abortable_effect(in ck, effect) {
+                        if effect != named && abortable_effect(in ck, effect) {
                             abortable = abortable +% 1;
                             named = effect;
                         }
@@ -2800,6 +2950,18 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             } else {
                 sig_open_var_name(in ck, f)
             };
+            // A named function's row variable is what its arguments bring.
+            if open_var != NONE32 && fn_ty == NONE32 {
+                let bound = bound_row(in ck, f, ex, first, open_var);
+                if bound.known {
+                    if bound.count == 1 {
+                        abort_report(in ck, inout st, ex.start, ex.end, bound.effect);
+                    } else if bound.count != 0 {
+                        checkpoint(inout st);
+                    }
+                    return;
+                }
+            }
             if open_var != NONE32 {
                 let mut concrete_live = false;
                 for bi in 0..st.binds.len() {
@@ -3148,10 +3310,30 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     join(in ck, inout st, in left.as_slice(), in right.as_slice(), true, ex.start, ex.end);
 }
 
+// The right operand of `&&` or `||` runs on only some paths: it joins the
+// path that skips it, as the branch of an `if` with no `else` does.
+fn short_circuit_operand(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let skipped = copy_binds(in st.binds.as_slice());
+    let saved_branch_floor = st.branch_floor;
+    st.branch_floor = skipped.len();
+    st.branches = st.branches +% 1;
+    walk(inout ck, inout st, ex.z, true);
+    st.branches = st.branches -% 1;
+    st.branch_floor = saved_branch_floor;
+    if never_of(in ck, ex.z) {
+        st.binds = skipped;
+        return;
+    }
+    let ran = copy_binds(in st.binds.as_slice());
+    join(in ck, inout st, in ran.as_slice(), in skipped.as_slice(), true, ex.start, ex.end);
+}
+
 // In a guard, every arm binding is borrowed and no existing binding can
 // move or be modified (E0215). Prove this for scalar predicates on places,
 // including reads of lengths. A user method called len, an indexed place
 // with an effectful index, and any operation outside this proof decline.
+// A function with no effects that only reads its arguments is such a
+// predicate too.
 fn guard_read(in ck: Ck, e: u32) -> bool {
     let x = ck.ex(e);
     if x.kind == E_INT || x.kind == E_FLOAT || x.kind == E_BOOL {
@@ -3172,6 +3354,13 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
         return false;
     }
     let callee = ck.ex(x.x);
+    if callee.kind == E_NAME
+        && callee.y == 0
+        && ex_site(in ck, x.x) == NONE64
+        && fn_index(in ck, callee.x) != NONE32
+    {
+        return guard_function_read(in ck, x, callee.x);
+    }
     if x.n != 0 {
         return guard_constructor_read(in ck, e, x, callee);
     }
@@ -3206,6 +3395,33 @@ fn guard_constructor_read(in ck: Ck, e: u32, call: Ex, callee: Ex) -> bool {
             Option::None => return false,
         };
         if !guard_read(in ck, arg.expr) {
+            return false;
+        }
+    }
+    true
+}
+
+// A guard call of a source function: the function has no effects, and each
+// argument is a guard read or a place lent `in`, so nothing moves or changes.
+fn guard_function_read(in ck: Ck, call: Ex, name: u32) -> bool {
+    let f = fn_index(in ck, name);
+    let sig = ck.fsig(f);
+    if sig.effectful || sig.inst_count != 0 || sig.row_tail != 0 || sig.param_count != call.n {
+        return false;
+    }
+    for i in 0..widen_u64(call.n) {
+        let arg = match ck.args.try_get(widen_u64(call.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        if guard_read(in ck, arg.expr) {
+            continue;
+        }
+        let kind = ck.ex_kind(arg.expr);
+        if param_pass_of(in ck, f, i) != P_IN
+            || (kind != E_NAME && kind != E_FIELD)
+            || @vesper/check-core-typing::opfacts::place_root(in ck, arg.expr) == NONE32
+        {
             return false;
         }
     }
@@ -4133,11 +4349,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
     } else if k == E_BINARY {
         walk(inout ck, inout st, ex.x, true);
-        let before = consumed_count(in st);
-        walk(inout ck, inout st, ex.z, true);
-        // A short-circuit operand runs on only some paths.
-        if (ex.y == BINARY_AND || ex.y == BINARY_OR) && consumed_count(in st) != before {
-            st.ok = false;
+        if ex.y == BINARY_AND || ex.y == BINARY_OR {
+            short_circuit_operand(inout ck, inout st, ex);
+        } else {
+            walk(inout ck, inout st, ex.z, true);
         }
         // Comparing linear values is E0302 or E0200 (core typing); the
         // operands are moved as any operand is.

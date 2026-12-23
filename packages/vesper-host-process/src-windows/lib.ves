@@ -1,5 +1,14 @@
 // @vesper/host-process on Windows x86-64. A buffer is the address of memory the
 // caller lays out.
+use self::sys::host_process::{
+    get_std_handle,
+    get_system_time_precise_as_file_time,
+    query_performance_counter,
+    query_performance_frequency,
+    random_bytes,
+    sleep,
+    write_file,
+};
 use @vesper/wasmtime::{allocate, release, word_at};
 
 // 100-nanosecond steps between the years 1601 and 1970.
@@ -20,12 +29,12 @@ const LOW_HALF: u64 = 4294967295;
 pub fn ignore_broken_pipe() {}
 
 // Nanoseconds since the Unix epoch, 0 when the clock cannot be read.
-pub fn wall_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+pub fn wall_ns() -> u64 eff [Ffi[host_process], Ffi[WasmtimeMemory]] {
     let time = allocate(1, WORD);
     if time == 0 {
         return 0;
     }
-    HostProcess::GetSystemTimePreciseAsFileTime(time);
+    get_system_time_precise_as_file_time(time);
     let steps = word_at(time);
     release(time);
     if steps < UNIX_EPOCH_FILETIME {
@@ -56,15 +65,13 @@ fn counted_ns(ticks: u64, frequency: u64) -> u64 {
 }
 
 // Nanoseconds of a clock that only runs forward, from a point of its own.
-pub fn monotonic_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+pub fn monotonic_ns() -> u64 eff [Ffi[host_process], Ffi[WasmtimeMemory]] {
     let words = allocate(COUNTER_WORDS, WORD);
     if words == 0 {
         return 0;
     }
     let mut nanos: u64 = 0;
-    if HostProcess::QueryPerformanceFrequency(words) != 0
-        && HostProcess::QueryPerformanceCounter(words +% WORD) != 0
-    {
+    if query_performance_frequency(words) != 0 && query_performance_counter(words +% WORD) != 0 {
         nanos = counted_ns(word_at(words +% WORD), word_at(words));
     }
     release(words);
@@ -72,7 +79,7 @@ pub fn monotonic_ns() -> u64 eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
 }
 
 // Waits `millis` milliseconds.
-pub fn sleep_ms(millis: u64) eff [Ffi[HostProcess]] {
+pub fn sleep_ms(millis: u64) eff [Ffi[host_process]] {
     let mut left = millis;
     while left != 0 {
         let part = if left < MOST_AT_ONCE {
@@ -80,14 +87,14 @@ pub fn sleep_ms(millis: u64) eff [Ffi[HostProcess]] {
         } else {
             MOST_AT_ONCE
         };
-        HostProcess::Sleep(wrapping_u32(part));
+        sleep(wrapping_u32(part));
         left = left -% part;
     }
 }
 
 // Fills the `count` bytes at `buffer` from the system's generator. False when it
 // gives none.
-pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[HostProcess]] {
+pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[host_process]] {
     let mut done: u64 = 0;
     while done < count {
         let left = count -% done;
@@ -96,7 +103,7 @@ pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[HostProcess]] {
         } else {
             MOST_AT_ONCE
         };
-        if HostProcess::random_bytes(buffer +% done, wrapping_u32(part)) == 0 {
+        if random_bytes(buffer +% done, wrapping_u32(part)) == 0 {
             return false;
         }
         done = done +% part;
@@ -107,13 +114,13 @@ pub fn secure_random(buffer: u64, count: u64) -> bool eff [Ffi[HostProcess]] {
 // Writes the `count` bytes at `buffer` to standard error, or to standard output.
 // False when they cannot all be written.
 pub fn write_standard(error: bool, buffer: u64, count: u64) -> bool
-    eff [Ffi[HostProcess], Ffi[WasmtimeMemory]] {
+    eff [Ffi[host_process], Ffi[WasmtimeMemory]] {
     let which = if error {
         STD_ERROR_HANDLE
     } else {
         STD_OUTPUT_HANDLE
     };
-    let file = HostProcess::GetStdHandle(which);
+    let file = get_std_handle(which);
     let written = allocate(1, WORD);
     if written == 0 {
         return false;
@@ -127,7 +134,7 @@ pub fn write_standard(error: bool, buffer: u64, count: u64) -> bool
         } else {
             MOST_AT_ONCE
         };
-        if HostProcess::WriteFile(file, buffer +% done, wrapping_u32(part), written, 0) == 0 {
+        if write_file(file, buffer +% done, wrapping_u32(part), written, 0) == 0 {
             ok = false;
         } else {
             done = done +% (word_at(written) & LOW_HALF);

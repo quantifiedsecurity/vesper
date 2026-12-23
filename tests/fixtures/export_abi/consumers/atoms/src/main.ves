@@ -1,0 +1,747 @@
+// The `Atomic[T]` library through the C ABI: a handle's words name its cells,
+// which a caller reads and writes in place while the library's own atomic
+// operations update the same cells, from one thread and from many. A Vesper
+// model gives the expected values. Linux only.
+use @t/export-abi-memory::{block, peek, peek_byte, peek_half, poke, poke_byte, poke_half, slot};
+
+const HANDLE_WORDS: u64 = 8;
+const FAIL_WORDS: u64 = 4;
+const OK_TAG: u64 = 0;
+const ERR_TAG: u64 = 1;
+// The words of a `Cells` and of a `Ring` handle.
+const HITS: u64 = 0;
+const FLAG: u64 = 1;
+const DELTA: u64 = 2;
+const SLOTS: u64 = 3;
+const SMALL: u64 = 4;
+const MID: u64 = 5;
+const SLOT_CELLS: u64 = 0;
+const MARK_CELLS: u64 = 1;
+const NARROW_CELLS: u64 = 2;
+const MASK: u64 = 3;
+const EDGE_STEPS: u64 = 4000;
+const RING_STEPS: u64 = 6000;
+const RING_CAP: u64 = 64;
+const THREADS: u64 = 8;
+const ROUNDS: u64 = 20000;
+const ELECTIONS: u64 = 2000;
+const RING_ROUNDS: u64 = 5000;
+const ITEMS: u64 = 4000;
+const CONSUMERS: u64 = 4;
+const MAX_U64: u64 = 18446744073709551615;
+const MAX_I64: u64 = 9223372036854775807;
+const MIN_I64: u64 = 9223372036854775808;
+const MAX_I32: u64 = 2147483647;
+const SIGN_I32: u64 = 2147483648;
+
+fn as_i32(value: u64) -> u64 {
+    wrapping_u64(widen_i64(wrapping_i32(value)))
+}
+
+fn next_random(x: u64) -> u64 {
+    (x *% 6364136223846793005) +% 1442695040888963407
+}
+
+// An operand biased toward edge values, where wrapping shows.
+fn operand(x: u64) -> u64 {
+    let pick = wrapping_shr_u64(x, 40) % 6;
+    let low = wrapping_shr_u64(x, 17);
+    if pick == 0 {
+        0
+    } else if pick == 1 {
+        MAX_U64
+    } else if pick == 2 {
+        wrapping_shl_u64(1, wrapping_u32(low % 64))
+    } else if pick == 3 {
+        low % 8
+    } else {
+        x ^ wrapping_shr_u64(x, 29)
+    }
+}
+
+// The address of the cell a handle word names: the data of its one-element
+// sequence.
+fn cell(handle: u64) -> u64 eff [Ffi[AbiMemory]] {
+    peek(handle, 2)
+}
+
+fn word_cell(handle: u64, index: u64) -> u64 eff [Ffi[AbiMemory]] {
+    cell(peek(handle, index))
+}
+
+// The cell of slot `index` of the atomic sequence in word `member` of `ring`.
+fn slot_cell(ring: u64, member: u64, index: u64) -> u64 eff [Ffi[AbiMemory]] {
+    cell(peek(peek(peek(ring, member), 2), index))
+}
+
+fn cells(plain: u64) -> u64 eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = block(HANDLE_WORDS);
+    let _ = AtomsLib::vesper_atoms_cells_new(c, plain);
+    c
+}
+
+fn drop_cells(c: u64) eff [Ffi[AtomsLib]] {
+    let _ = AtomsLib::vesper_atoms_Cells_drop(c);
+}
+
+fn ring(cap: u64) -> u64 eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = block(HANDLE_WORDS);
+    let _ = AtomsLib::vesper_atoms_ring_new(r, cap);
+    r
+}
+
+fn drop_ring(r: u64) eff [Ffi[AtomsLib]] {
+    let _ = AtomsLib::vesper_atoms_Ring_drop(r);
+}
+
+fn handle_cells_are_shared_words() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(77);
+    let fresh = AtomsLib::vesper_atoms_cells_plain(c) == 77
+        && peek(word_cell(c, HITS), 0) == 0
+        && peek_byte(word_cell(c, FLAG)) == 0;
+    // What the caller stores is what the library loads, and back.
+    poke(word_cell(c, HITS), 0, 41);
+    let read = AtomsLib::vesper_atoms_hits_load(c) == 41
+        && AtomsLib::vesper_atoms_hits_add(c, 1) == 41
+        && peek(word_cell(c, HITS), 0) == 42;
+    poke_byte(word_cell(c, FLAG), 1);
+    let flagged = AtomsLib::vesper_atoms_flag_load(c) == 1;
+    let _ = AtomsLib::vesper_atoms_delta_store(c, 0 -% 5);
+    let signed = peek(word_cell(c, DELTA), 0) == 0 -% 5
+        && AtomsLib::vesper_atoms_cells_plain(c) == 77;
+    drop_cells(c);
+    fresh && read && flagged && signed
+}
+
+// Runs one random operation on the `u64` cell at `target`, through the library,
+// and on `model`. `pick` is one of nine operations.
+fn u64_step(c: u64, target: u64, model: u64, pick: u64, v: u64, w: u64) -> bool
+    eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let held = peek(model, 0);
+    let same = if pick == 0 {
+        AtomsLib::vesper_atoms_hits_load(c) == held
+    } else if pick == 1 {
+        let _ = AtomsLib::vesper_atoms_hits_store(c, v);
+        poke(model, 0, v);
+        true
+    } else if pick == 2 {
+        poke(model, 0, v);
+        AtomsLib::vesper_atoms_hits_swap(c, v) == held
+    } else if pick == 3 {
+        // Half the compare-exchanges name the value actually held.
+        let current = if (w & 1) == 0 { held } else { w };
+        let result = block(2);
+        let _ = AtomsLib::vesper_atoms_hits_cas(result, c, current, v);
+        if current == held {
+            poke(model, 0, v);
+            peek(result, 0) == OK_TAG && peek(result, 1) == held
+        } else {
+            peek(result, 0) == ERR_TAG && peek(result, 1) == held
+        }
+    } else if pick == 4 {
+        poke(model, 0, held +% v);
+        AtomsLib::vesper_atoms_hits_add(c, v) == held
+    } else if pick == 5 {
+        poke(model, 0, held -% v);
+        AtomsLib::vesper_atoms_hits_sub(c, v) == held
+    } else if pick == 6 {
+        poke(model, 0, held & v);
+        AtomsLib::vesper_atoms_hits_and(c, v) == held
+    } else if pick == 7 {
+        poke(model, 0, held | v);
+        AtomsLib::vesper_atoms_hits_or(c, v) == held
+    } else {
+        poke(model, 0, held ^ v);
+        AtomsLib::vesper_atoms_hits_xor(c, v) == held
+    };
+    // The caller's view of the cell holds the model's value too.
+    same && peek(target, 0) == peek(model, 0)
+}
+
+fn u64_operations_match() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let target = word_cell(c, HITS);
+    let model = block(1);
+    let mut x: u64 = 24301;
+    let mut same = true;
+    for _ in 0..EDGE_STEPS {
+        x = next_random(x);
+        let v = operand(x);
+        x = next_random(x);
+        let w = operand(x);
+        x = next_random(x);
+        same = same && u64_step(c, target, model, wrapping_shr_u64(x, 33) % 9, v, w);
+    }
+    drop_cells(c);
+    same
+}
+
+fn flag_step(c: u64, target: u64, model: u64, pick: u64, v: u64, w: u64) -> bool
+    eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let held = peek(model, 0);
+    let same = if pick == 0 {
+        AtomsLib::vesper_atoms_flag_load(c) == held
+    } else if pick == 1 {
+        let _ = AtomsLib::vesper_atoms_flag_store(c, v);
+        poke(model, 0, v);
+        true
+    } else if pick == 2 {
+        poke(model, 0, v);
+        AtomsLib::vesper_atoms_flag_swap(c, v) == held
+    } else if pick == 3 {
+        let result = block(2);
+        let _ = AtomsLib::vesper_atoms_flag_cas(result, c, w, v);
+        if w == held {
+            poke(model, 0, v);
+            peek(result, 0) == OK_TAG && peek(result, 1) == held
+        } else {
+            peek(result, 0) == ERR_TAG && peek(result, 1) == held
+        }
+    } else if pick == 4 {
+        poke(model, 0, held & v);
+        AtomsLib::vesper_atoms_flag_and(c, v) == held
+    } else if pick == 5 {
+        poke(model, 0, held | v);
+        AtomsLib::vesper_atoms_flag_or(c, v) == held
+    } else {
+        poke(model, 0, held ^ v);
+        AtomsLib::vesper_atoms_flag_xor(c, v) == held
+    };
+    same && widen_u64(peek_byte(target)) == peek(model, 0)
+}
+
+fn bool_operations_match() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let target = word_cell(c, FLAG);
+    let model = block(1);
+    let mut x: u64 = 45057;
+    let mut same = true;
+    for _ in 0..EDGE_STEPS {
+        x = next_random(x);
+        let v = wrapping_shr_u64(x, 60) & 1;
+        let w = wrapping_shr_u64(x, 50) & 1;
+        let pick = wrapping_shr_u64(x, 33) % 7;
+        same = same && flag_step(c, target, model, pick, v, w);
+    }
+    drop_cells(c);
+    same
+}
+
+fn narrow_cells_wrap() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let small = word_cell(c, SMALL);
+    let mid = word_cell(c, MID);
+    let delta = word_cell(c, DELTA);
+    let slots = word_cell(c, SLOTS);
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut d: u64 = 0;
+    let mut e: u64 = 0;
+    let mut x: u64 = 29150;
+    let mut same = true;
+    for _ in 0..EDGE_STEPS {
+        x = next_random(x);
+        let v = operand(x);
+        // Each kind reads and writes only its own width.
+        same = same
+            && AtomsLib::vesper_atoms_small_add(c, v & 255) == a
+            && AtomsLib::vesper_atoms_mid_add(c, as_i32(v)) == b
+            && AtomsLib::vesper_atoms_delta_add(c, v) == d
+            && AtomsLib::vesper_atoms_slots_add(c, v) == e;
+        a = (a +% v) & 255;
+        b = as_i32(b +% v);
+        d = d +% v;
+        e = e +% v;
+        same = same
+            && widen_u64(peek_byte(small)) == a
+            && widen_u64(peek_half(mid)) == (b & 4294967295)
+            && peek(delta, 0) == d
+            && peek(slots, 0) == e;
+    }
+    // The edges of each width, through both sides.
+    poke_byte(small, 250);
+    let wrapped = AtomsLib::vesper_atoms_small_add(c, 10) == 250
+        && peek_byte(small) == 4
+        && AtomsLib::vesper_atoms_small_swap(c, 9) == 4;
+    let _ = AtomsLib::vesper_atoms_mid_store(c, MAX_I32);
+    let least = as_i32(SIGN_I32);
+    let rolled = AtomsLib::vesper_atoms_mid_add(c, 1) == MAX_I32
+        && widen_u64(peek_half(mid)) == SIGN_I32
+        && AtomsLib::vesper_atoms_mid_load(c) == least;
+    poke(delta, 0, MIN_I64);
+    let result = block(2);
+    let _ = AtomsLib::vesper_atoms_delta_cas(result, c, MIN_I64, MAX_I64);
+    let swapped = peek(result, 0) == OK_TAG && peek(result, 1) == MIN_I64;
+    let _ = AtomsLib::vesper_atoms_delta_cas(result, c, 0, 1);
+    let kept = peek(result, 0) == ERR_TAG
+        && peek(result, 1) == MAX_I64
+        && AtomsLib::vesper_atoms_delta_load(c) == MAX_I64
+        && AtomsLib::vesper_atoms_small_load(c) == 9
+        && AtomsLib::vesper_atoms_slots_load(c) == e;
+    drop_cells(c);
+    same && wrapped && rolled && swapped && kept
+}
+
+// A thread's start word: a block of the handle it works on, its number and a
+// second handle some races use.
+fn start(handle: u64, number: u64, other: u64) -> usize eff [Ffi[AbiMemory]] {
+    let at = block(3);
+    poke(at, 0, handle);
+    poke(at, 1, number);
+    poke(at, 2, other);
+    wrapping_usize(at)
+}
+
+fn count_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let at = wrapping_u64(arg);
+    let c = peek(at, 0);
+    let role = peek(at, 1) % 4;
+    if role == 1 {
+        // A loop inside one call, so threads overlap in the library.
+        let _ = AtomsLib::vesper_atoms_hits_add_many(c, ROUNDS);
+    } else if role == 3 {
+        let _ = AtomsLib::vesper_atoms_hits_bump_cas(c, ROUNDS);
+    } else {
+        for _ in 0..ROUNDS {
+            let _ = AtomsLib::vesper_atoms_hits_add(c, 1);
+        }
+    }
+    0
+}
+
+// Claims each round's value with a compare-exchange and counts its wins in the
+// `delta` cell of the second handle.
+fn election_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let at = wrapping_u64(arg);
+    let c = peek(at, 0);
+    let wins = peek(at, 2);
+    let result = block(2);
+    for round in 0..ELECTIONS {
+        let r = wrapping_u64(round);
+        let _ = AtomsLib::vesper_atoms_hits_cas(result, c, r, r +% 1);
+        if peek(result, 0) == OK_TAG {
+            let _ = AtomsLib::vesper_atoms_delta_add(wins, 1);
+        }
+        while AtomsLib::vesper_atoms_hits_load(c) <= r {}
+    }
+    0
+}
+
+fn latch_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = peek(wrapping_u64(arg), 0);
+    for _ in 0..ROUNDS {
+        let _ = AtomsLib::vesper_atoms_flag_xor(c, 1);
+    }
+    0
+}
+
+// Waits until the counter reaches 1000, then reads the plain field.
+fn reader_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let at = wrapping_u64(arg);
+    let c = peek(at, 0);
+    while AtomsLib::vesper_atoms_hits_load(c) < 1000 {}
+    poke(peek(at, 2), 0, AtomsLib::vesper_atoms_cells_plain(c));
+    0
+}
+
+fn join(in threads: Slice[u64]) -> bool eff [Ffi[AtomsLib]] {
+    let mut joined = true;
+    for i in 0..threads.len() {
+        let mut result: usize = 0;
+        if AtomsLib::pthread_join(threads.try_get(i).unwrap_or(0), inout result) != 0 {
+            joined = false;
+        }
+    }
+    joined
+}
+
+fn threads_race_on_one_counter() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    let mut started = true;
+    for i in 0..THREADS {
+        let mut thread: u64 = 0;
+        let word = start(c, wrapping_u64(i), 0);
+        started = started
+            && AtomsLib::pthread_create(inout thread, in none, count_worker, word) == 0;
+        threads.push(thread);
+    }
+    let joined = join(in threads.as_slice());
+    let total = AtomsLib::vesper_atoms_hits_load(c) == THREADS *% ROUNDS;
+    drop_cells(c);
+    started && joined && total
+}
+
+fn compare_exchange_elects_one_owner() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let wins = cells(0);
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    let mut started = true;
+    for i in 0..THREADS {
+        let mut thread: u64 = 0;
+        let word = start(c, wrapping_u64(i), wins);
+        started = started
+            && AtomsLib::pthread_create(inout thread, in none, election_worker, word) == 0;
+        threads.push(thread);
+    }
+    let joined = join(in threads.as_slice());
+    let one = AtomsLib::vesper_atoms_delta_load(wins) == ELECTIONS
+        && AtomsLib::vesper_atoms_hits_load(c) == ELECTIONS;
+    drop_cells(c);
+    drop_cells(wins);
+    started && joined && one
+}
+
+fn latch_toggles_keep_parity() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(0);
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    let mut started = true;
+    for i in 0..THREADS {
+        let mut thread: u64 = 0;
+        let word = start(c, wrapping_u64(i), 0);
+        started = started
+            && AtomsLib::pthread_create(inout thread, in none, latch_worker, word) == 0;
+        threads.push(thread);
+    }
+    let joined = join(in threads.as_slice());
+    // `ROUNDS` is even, so every thread toggles an even count.
+    let even = AtomsLib::vesper_atoms_flag_load(c) == 0;
+    drop_cells(c);
+    started && joined && even
+}
+
+fn a_handle_is_read_from_another_thread() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let c = cells(5);
+    let seen = block(1);
+    let none: Option[u64] = Option::None;
+    let mut thread: u64 = 0;
+    let word = start(c, 0, seen);
+    let started = AtomsLib::pthread_create(inout thread, in none, reader_worker, word) == 0;
+    let _ = AtomsLib::vesper_atoms_hits_add_many(c, 1000);
+    let mut result: usize = 0;
+    let joined = AtomsLib::pthread_join(thread, inout result) == 0;
+    let plain = peek(seen, 0) == 5;
+    drop_cells(c);
+    started && joined && plain
+}
+
+// The status of a slot function and the value it answers.
+fn slot_load(r: u64, i: u64) -> u64 eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    AtomsLib::vesper_atoms_slot_load(r, i, fail)
+}
+
+fn slot_add(r: u64, i: u64, v: u64, fail: u64) -> u64 eff [Ffi[AtomsLib]] {
+    AtomsLib::vesper_atoms_slot_add(r, i, v, fail)
+}
+
+fn ring_slots_are_shared_in_place() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = ring(RING_CAP);
+    let mut shaped = AtomsLib::vesper_atoms_ring_cap(r) == RING_CAP
+        && peek(r, MASK) == RING_CAP -% 1;
+    shaped = shaped
+        && peek(peek(r, SLOT_CELLS), 0) == RING_CAP
+        && peek(peek(r, MARK_CELLS), 0) == RING_CAP
+        && peek(peek(r, NARROW_CELLS), 0) == RING_CAP;
+    let fail = block(FAIL_WORDS);
+    for i in 0..RING_CAP {
+        poke(slot_cell(r, SLOT_CELLS, i), 0, i *% 3);
+    }
+    let mut same = true;
+    for i in 0..RING_CAP {
+        let three = i *% 3;
+        same = same
+            && slot_load(r, i) == three
+            && slot_add(r, i, 1, fail) == three
+            && peek(slot_cell(r, SLOT_CELLS, i), 0) == three +% 1;
+    }
+    // The slots are distinct cells: a write to one leaves the rest.
+    let _ = AtomsLib::vesper_atoms_slot_store(r, 5, 99, fail);
+    let mut distinct = true;
+    for i in 0..RING_CAP {
+        let expected = if i == 5 { 99 } else { (i *% 3) +% 1 };
+        distinct = distinct && peek(slot_cell(r, SLOT_CELLS, i), 0) == expected;
+    }
+    // A position wraps through the mask.
+    let wraps = slot_load(r, RING_CAP +% 5) == 99;
+    let _ = AtomsLib::vesper_atoms_ring_fill(r, 1000, fail);
+    let mut sum: u64 = 0;
+    for i in 0..RING_CAP {
+        sum = sum +% peek(slot_cell(r, SLOT_CELLS, i), 0);
+    }
+    let summed = AtomsLib::vesper_atoms_ring_sum(r, fail) == sum
+        && peek(slot_cell(r, SLOT_CELLS, 7), 0) == 1007;
+    poke_byte(slot_cell(r, MARK_CELLS, 3), 1);
+    let marked = AtomsLib::vesper_atoms_mark_load(r, 3, fail) == 1
+        && AtomsLib::vesper_atoms_mark_load(r, 4, fail) == 0;
+    poke_half(slot_cell(r, NARROW_CELLS, 9), wrapping_u32(MAX_I32));
+    let narrowed = AtomsLib::vesper_atoms_narrow_add(r, 9, 1, fail) == MAX_I32
+        && widen_u64(peek_half(slot_cell(r, NARROW_CELLS, 9))) == SIGN_I32;
+    let clean = peek(fail, 0) == OK_TAG;
+    drop_ring(r);
+    shaped && same && distinct && wraps && summed && marked && narrowed && clean
+}
+
+fn dropping_frees_every_cell() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let before = AtomsLib::vesper_atoms_live_allocations();
+    let fail = block(FAIL_WORDS);
+    for _ in 0..16 {
+        let c = cells(1);
+        let _ = AtomsLib::vesper_atoms_hits_add(c, 3);
+        drop_cells(c);
+    }
+    for _ in 0..8 {
+        let r = ring(RING_CAP);
+        let _ = slot_add(r, 1, 1, fail);
+        drop_ring(r);
+    }
+    drop_ring(ring(0));
+    AtomsLib::vesper_atoms_live_allocations() == before
+}
+
+// Runs one random operation on a `u64` slot and on the model word beside it.
+fn ring_step(r: u64, i: u64, model: u64, pick: u64, v: u64, w: u64) -> bool
+    eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let held = peek(model, i);
+    let fail = block(FAIL_WORDS);
+    let same = if pick == 0 {
+        AtomsLib::vesper_atoms_slot_load(r, i, fail) == held
+    } else if pick == 1 {
+        let _ = AtomsLib::vesper_atoms_slot_store(r, i, v, fail);
+        poke(model, i, v);
+        true
+    } else if pick == 2 {
+        poke(model, i, v);
+        AtomsLib::vesper_atoms_slot_swap(r, i, v, fail) == held
+    } else if pick == 3 {
+        let current = if (w & 1) == 0 { held } else { w };
+        let result = block(2);
+        let _ = AtomsLib::vesper_atoms_slot_cas(result, r, i, current, v, fail);
+        if current == held {
+            poke(model, i, v);
+            peek(result, 0) == OK_TAG && peek(result, 1) == held
+        } else {
+            peek(result, 0) == ERR_TAG && peek(result, 1) == held
+        }
+    } else if pick == 4 {
+        poke(model, i, held +% v);
+        AtomsLib::vesper_atoms_slot_add(r, i, v, fail) == held
+    } else if pick == 5 {
+        poke(model, i, held -% v);
+        AtomsLib::vesper_atoms_slot_sub(r, i, v, fail) == held
+    } else if pick == 6 {
+        poke(model, i, held & v);
+        AtomsLib::vesper_atoms_slot_and(r, i, v, fail) == held
+    } else if pick == 7 {
+        poke(model, i, held | v);
+        AtomsLib::vesper_atoms_slot_or(r, i, v, fail) == held
+    } else {
+        poke(model, i, held ^ v);
+        AtomsLib::vesper_atoms_slot_xor(r, i, v, fail) == held
+    };
+    same && peek(fail, 0) == OK_TAG && peek(slot_cell(r, SLOT_CELLS, i), 0) == peek(model, i)
+}
+
+fn ring_u64_operations_match() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = ring(RING_CAP);
+    let model = block(RING_CAP);
+    let mut x: u64 = 29158;
+    let mut same = true;
+    for _ in 0..RING_STEPS {
+        x = next_random(x);
+        let i = wrapping_shr_u64(x, 33) % 64;
+        x = next_random(x);
+        let v = operand(x);
+        x = next_random(x);
+        let w = operand(x);
+        x = next_random(x);
+        same = same && ring_step(r, i, model, wrapping_shr_u64(x, 33) % 9, v, w);
+    }
+    for i in 0..RING_CAP {
+        same = same && peek(slot_cell(r, SLOT_CELLS, i), 0) == peek(model, i);
+    }
+    drop_ring(r);
+    same
+}
+
+fn mark_step(r: u64, i: u64, marks: u64, narrow: u64, pick: u64, v: u64, n: u64) -> bool
+    eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let fail = block(FAIL_WORDS);
+    let held = peek(marks, i);
+    let same = if pick == 0 {
+        let _ = AtomsLib::vesper_atoms_mark_store(r, i, v, fail);
+        poke(marks, i, v);
+        true
+    } else if pick == 1 {
+        poke(marks, i, v);
+        AtomsLib::vesper_atoms_mark_swap(r, i, v, fail) == held
+    } else if pick == 2 {
+        poke(marks, i, held ^ v);
+        AtomsLib::vesper_atoms_mark_xor(r, i, v, fail) == held
+    } else if pick == 3 {
+        let _ = AtomsLib::vesper_atoms_narrow_store(r, i, n, fail);
+        poke(narrow, i, n);
+        true
+    } else {
+        let before = peek(narrow, i);
+        poke(narrow, i, as_i32(before +% n));
+        AtomsLib::vesper_atoms_narrow_add(r, i, n, fail) == before
+    };
+    same
+        && peek(fail, 0) == OK_TAG
+        && widen_u64(peek_byte(slot_cell(r, MARK_CELLS, i))) == peek(marks, i)
+        && widen_u64(peek_half(slot_cell(r, NARROW_CELLS, i))) == (peek(narrow, i) & 4294967295)
+}
+
+fn ring_bool_and_narrow_slots_match() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = ring(RING_CAP);
+    let marks = block(RING_CAP);
+    let narrow = block(RING_CAP);
+    let mut x: u64 = 45438;
+    let mut same = true;
+    for _ in 0..RING_STEPS {
+        x = next_random(x);
+        let i = wrapping_shr_u64(x, 33) % 64;
+        let v = wrapping_shr_u64(x, 60) & 1;
+        x = next_random(x);
+        let n = as_i32(operand(x));
+        x = next_random(x);
+        same = same && mark_step(r, i, marks, narrow, wrapping_shr_u64(x, 33) % 5, v, n);
+    }
+    drop_ring(r);
+    same
+}
+
+fn ring_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let at = wrapping_u64(arg);
+    let r = peek(at, 0);
+    let number = peek(at, 1);
+    let role = number % 4;
+    let fail = block(FAIL_WORDS);
+    if role == 1 {
+        let _ = AtomsLib::vesper_atoms_slot_add_many(r, 0, RING_ROUNDS, fail);
+    } else {
+        // Roles 0 and 2 share slot 0; role 3 owns the slot of its number.
+        let i = if role == 3 { number } else { 0 };
+        for _ in 0..RING_ROUNDS {
+            let _ = slot_add(r, i, 1, fail);
+        }
+    }
+    0
+}
+
+fn threads_race_on_ring_slots() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = ring(RING_CAP);
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    let mut started = true;
+    for i in 0..THREADS {
+        let mut thread: u64 = 0;
+        let word = start(r, wrapping_u64(i), 0);
+        started = started
+            && AtomsLib::pthread_create(inout thread, in none, ring_worker, word) == 0;
+        threads.push(thread);
+    }
+    let joined = join(in threads.as_slice());
+    let mut total = slot_load(r, 0) == 6 *% RING_ROUNDS;
+    total = total
+        && peek(slot_cell(r, SLOT_CELLS, 3), 0) == RING_ROUNDS
+        && peek(slot_cell(r, SLOT_CELLS, 7), 0) == RING_ROUNDS;
+    drop_ring(r);
+    started && joined && total
+}
+
+// Claims published slot values until every item is taken, adding each to the
+// `hits` cell and counting it in the `delta` cell of the second handle.
+fn consumer_worker(arg: usize) -> usize eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let at = wrapping_u64(arg);
+    let r = peek(at, 0);
+    let tally = peek(at, 2);
+    let fail = block(FAIL_WORDS);
+    let result = block(2);
+    let mut position = peek(at, 1);
+    while AtomsLib::vesper_atoms_delta_load(tally) < ITEMS {
+        let i = position % 64;
+        let seen = AtomsLib::vesper_atoms_slot_load(r, i, fail);
+        if seen != 0 {
+            let _ = AtomsLib::vesper_atoms_slot_cas(result, r, i, seen, 0, fail);
+            if peek(result, 0) == OK_TAG {
+                let _ = AtomsLib::vesper_atoms_hits_add(tally, seen);
+                let _ = AtomsLib::vesper_atoms_delta_add(tally, 1);
+            }
+        }
+        position = position +% 1;
+    }
+    0
+}
+
+// One producer publishes `1..=ITEMS` through the ring's slots, zero marking a
+// free one, and several consumers take each value exactly once.
+fn ring_hands_values_over_once() -> bool eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    let r = ring(RING_CAP);
+    let tally = cells(0);
+    let none: Option[u64] = Option::None;
+    let mut threads = ChunkSeq::new[u64]();
+    let mut started = true;
+    for i in 0..CONSUMERS {
+        let mut thread: u64 = 0;
+        let word = start(r, wrapping_u64(i), tally);
+        started = started
+            && AtomsLib::pthread_create(inout thread, in none, consumer_worker, word) == 0;
+        threads.push(thread);
+    }
+    let fail = block(FAIL_WORDS);
+    let result = block(2);
+    for index in 0..ITEMS {
+        let value = wrapping_u64(index) +% 1;
+        let i = value % 64;
+        let mut published = false;
+        while published == false {
+            let _ = AtomsLib::vesper_atoms_slot_cas(result, r, i, 0, value, fail);
+            published = peek(result, 0) == OK_TAG;
+        }
+    }
+    let joined = join(in threads.as_slice());
+    let once = AtomsLib::vesper_atoms_delta_load(tally) == ITEMS
+        && AtomsLib::vesper_atoms_hits_load(tally) == wrapping_shr_u64(ITEMS *% (ITEMS +% 1), 1);
+    drop_ring(r);
+    drop_cells(tally);
+    started && joined && once
+}
+
+pub fn main() -> u64 eff [Ffi[AtomsLib], Ffi[AbiMemory]] {
+    if !handle_cells_are_shared_words() {
+        1
+    } else if !u64_operations_match() {
+        2
+    } else if !bool_operations_match() {
+        3
+    } else if !narrow_cells_wrap() {
+        4
+    } else if !threads_race_on_one_counter() {
+        5
+    } else if !compare_exchange_elects_one_owner() {
+        6
+    } else if !latch_toggles_keep_parity() {
+        7
+    } else if !a_handle_is_read_from_another_thread() {
+        8
+    } else if !ring_slots_are_shared_in_place() {
+        9
+    } else if !dropping_frees_every_cell() {
+        10
+    } else if !ring_u64_operations_match() {
+        11
+    } else if !ring_bool_and_narrow_slots_match() {
+        12
+    } else if !threads_race_on_ring_slots() {
+        13
+    } else if !ring_hands_values_over_once() {
+        14
+    } else {
+        0
+    }
+}

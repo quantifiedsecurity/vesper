@@ -1,11 +1,11 @@
-// The Stage 2 build driver: `vesper-port-build --stage2-build`,
-// `--stage2-build-precompiled`, `--stage2-exe` and the port-object mode in Vesper.
+// The Stage 2 build driver: the Stage 2 compiler and exe builder runs of a
+// Bazel action, and the port objects.
 //
 //     vesper-stage2-driver --stage2-build[-precompiled] WASMTIME COMPILER PACKAGE OUTPUT SOURCES [HEAP_PAGES] [--threads=N]
 //     vesper-stage2-driver --stage2-exe WASMTIME BUILDER PACKAGE OUTPUT SOURCES
 //     vesper-stage2-driver --port-object --builder|--precompiled-builder WASM --wasmtime CLI
 //         [--vesper COMPILER] --library NAME [--target TRIPLE] --input PACKAGE-OR-FILE
-//         [--sources LIST --package DIR] [--listed] --object OUT --interface OUT --binding OUT
+//         [--sources LIST --package DIR] --object OUT --interface OUT --binding OUT
 //         [--rust-types PATH]
 //
 // SOURCES lists `<path>\t<short path>` lines. Bazel's sandbox symlinks every
@@ -245,7 +245,6 @@ const OPTION_BINDING: Str = "--binding";
 const OPTION_RUST_TYPES: Str = "--rust-types";
 const OPTION_SOURCES: Str = "--sources";
 const OPTION_PACKAGE: Str = "--package";
-const OPTION_LISTED: Str = "--listed";
 // The port builder's own flags: it stops before the object's phase, then a
 // second process builds the object, so the front ends' heap is gone before
 // the object phase's native step grows.
@@ -273,7 +272,6 @@ const WRAP_SOURCE_NAME: Str = "lib.ves";
 const WRAP_MANIFEST_HEAD: Str = "[package]\nname = \"@port/";
 const WRAP_MANIFEST_TAIL: Str = "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const UNDERSCORE: u8 = 95;
-const PORT_LISTED_SOURCE: Str = "crates/vesper-port-harness/stage2_objects.bzl";
 const PORT_VERBOSE_ENV: Str = "VESPER_PORT_BUILDER_VERBOSE";
 const PORT_VERBOSE_ON: Str = "1";
 // The reference compiler's `build --lib` arguments.
@@ -1605,7 +1603,6 @@ struct PortJob {
     rust_types: ChunkSeq[u8],
     sources: ChunkSeq[u8],
     package: ChunkSeq[u8],
-    listed: bool,
 }
 
 fn is_option(in flag: Slice[u8], option: Str) -> bool {
@@ -1635,10 +1632,6 @@ fn port_job(in args: Arguments, inout job: PortJob) -> bool eff [Ffi[StdFs]] {
     while i < count {
         let flag = argument(in args, i);
         i = i +% 1;
-        if is_option(in flag.as_slice(), OPTION_LISTED) {
-            job.listed = true;
-            continue;
-        }
         if i >= count {
             return fail_with("option requires a value: ", in flag.as_slice());
         }
@@ -2045,7 +2038,6 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
         rust_types: ChunkSeq::new[u8](),
         sources: ChunkSeq::new[u8](),
         package: ChunkSeq::new[u8](),
-        listed: false,
     };
     if !port_job(in args, inout job) {
         return false;
@@ -2089,15 +2081,6 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
             message.extend(in ", and ".as_bytes());
             message.extend(in BACKEND_ENV.as_bytes());
             message.extend(in "=sh7 forbids fallback: ".as_bytes());
-        } else if job.listed {
-            message.extend(in "warning: ".as_bytes());
-            message.extend(in job.library.as_slice());
-            message.extend(in " is listed in ".as_bytes());
-            message.extend(in PORT_LISTED_SOURCE.as_bytes());
-            message.extend(
-                in ", but the Stage 2 port builder did not build it, so the shipped compiler does: "
-                    .as_bytes(),
-            );
         } else {
             message.extend(in job.library.as_slice());
             message.extend(in " left to the shipped compiler: ".as_bytes());
@@ -2110,10 +2093,7 @@ fn port_object(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi
         if sh7 {
             return finish_error(sink message);
         }
-        // A listed library always says so: its object should be Stage 2's, and
-        // a builder that cannot run at all would otherwise leave every listed
-        // port on the reference compiler unnoticed (#6549).
-        if job.listed || env_is(PORT_VERBOSE_ENV, PORT_VERBOSE_ON) {
+        if env_is(PORT_VERBOSE_ENV, PORT_VERBOSE_ON) {
             let _ = finish_error(sink message);
         }
     }

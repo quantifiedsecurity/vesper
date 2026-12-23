@@ -1,0 +1,72 @@
+// A handled body that performs the handled effect beside a foreign one, and
+// hands the foreign library a function to start a thread with. The exit status
+// is the number of the first check that does not hold, or 0.
+
+linear effect Ask {
+    fn ask() -> u64;
+}
+
+const ANSWER: u64 = 21;
+const CHECK_DIRECT: u64 = 1;
+const CHECK_CLOSURE: u64 = 2;
+const CHECK_THREAD: u64 = 3;
+const THREAD_ARGUMENT: usize = 7;
+
+// Twice the answer, or 0 when the process has no id.
+fn twice() -> u64 eff [Ask, Ffi[HandledProcess]] {
+    let first = Ask::ask();
+    if HandledProcess::getpid() == 0 {
+        return 0;
+    }
+    first +% Ask::ask()
+}
+
+fn echo(arg: usize) -> usize {
+    arg
+}
+
+// Whether a thread ran `echo` and handed its argument back, then twice the
+// answer.
+fn threaded() -> u64 eff [Ask, Ffi[HandledProcess]] {
+    let none: Option[u64] = Option::None;
+    let mut thread: u64 = 0;
+    if HandledProcess::pthread_create(inout thread, in none, echo, THREAD_ARGUMENT) != 0 {
+        return 0;
+    }
+    let mut result: usize = 0;
+    if HandledProcess::pthread_join(thread, inout result) != 0 || result != THREAD_ARGUMENT {
+        return 0;
+    }
+    Ask::ask() +% Ask::ask()
+}
+
+fn with_ask[T: mod affine, e: eff](in body: fn() -> T eff [Ask, e]) -> T eff [e] {
+    handle Ask in {
+        body()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    }
+}
+
+fn direct() -> u64 eff [Ffi[HandledProcess]] {
+    handle Ask in {
+        twice()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[HandledProcess]] {
+    if direct() != ANSWER +% ANSWER {
+        return CHECK_DIRECT;
+    }
+    if with_ask(|| twice()) != ANSWER +% ANSWER {
+        return CHECK_CLOSURE;
+    }
+    if with_ask(|| threaded()) != ANSWER +% ANSWER {
+        return CHECK_THREAD;
+    }
+    0
+}

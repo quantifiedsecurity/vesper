@@ -1,6 +1,6 @@
 //! Compile the Vesper library `warp_crypto` (the Loom package in packages/vesper-warp-crypto,
 //! which depends on `@vesper/crypto`) into a static library and check the
-//! committed binding (see docs/maintenance/porting-a-crate.md).
+//! committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let port =

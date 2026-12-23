@@ -12,6 +12,7 @@ use @vesper/fiber-abi::{
     CONTINUATION_UNKNOWN,
     Continuation,
     Continuations,
+    DEFAULT_STACK_BYTES,
     EFAULT,
     EINVAL,
     EXIT_ABI_VIOLATION,
@@ -22,6 +23,7 @@ use @vesper/fiber-abi::{
     KIND_EXITED,
     KIND_FAULT,
     KIND_PARKED,
+    MAX_IDLE_STACKS,
     NONE,
     OK,
     POISON_WORD,
@@ -72,8 +74,11 @@ use @vesper/fiber-abi::{
     fiber_resume,
     fiber_stack_self_pointers,
     fiber_word,
+    fibers_close,
+    fibers_idle_stacks,
     fibers_new,
 };
+use @vesper/fiber-stack::{guard_bytes, page_bytes};
 
 /// The effect number of the handlers installed.
 const EFFECT: u32 = 7;
@@ -96,6 +101,11 @@ const PARKS_AGAIN: u64 = 1000;
 const SMALL_STACK_BYTES: u64 = 1;
 /// A fixed base that is not a multiple of any page size.
 const ODD_BASE: u64 = 4097;
+
+/// What the replay writes at the bottom of a stack before its fiber ends.
+const STACK_MARK: u64 = 1234567890123;
+/// Fibers ended at once, more than the stacks that are kept.
+const ENDED_AT_ONCE: u64 = 6;
 
 // What the replay exits with.
 const EXIT_MISMATCH: u64 = 1;
@@ -575,6 +585,104 @@ fn continuations(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let _ = evidence_free(inout fibers, vector);
 }
 
+fn word_at(address: u64) -> u64 eff [Ffi[FiberEntry]] {
+    let mut word = 0u64;
+    let _ = FiberEntry::load(inout word, address, WORD_BYTES);
+    word
+}
+
+fn stack_base(in fibers: Fibers, fiber: u64) -> u64 eff [Ffi[FiberSys]] {
+    fiber_word(in fibers, fiber, WORD_STACK_BASE)
+}
+
+// The default-size stack of an ended fiber serves a later one, zeroed. A fixed
+// base over a kept stack takes it or has it released.
+fn stack_reuse(inout report: ChunkSeq[u8]) eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let mut fibers = fibers_new();
+    let vector = evidence(inout fibers, 1);
+    let first = create(inout fibers, ENTRY_VALUE, vector);
+    let base = stack_base(in fibers, first);
+    let mark = STACK_MARK;
+    let _ = FiberEntry::store(base, in mark, WORD_BYTES);
+    line(inout report, in "stack-marked", flag(word_at(base) == STACK_MARK));
+    let _ = fiber_cancel(inout fibers, first);
+    line(inout report, in "stacks-kept-after-cancel", fibers_idle_stacks(in fibers));
+    let _ = fiber_destroy(inout fibers, first);
+    let second = create(inout fibers, ENTRY_VALUE, vector);
+    line(inout report, in "stack-reused", flag(stack_base(in fibers, second) == base));
+    line(inout report, in "stack-zeroed", flag(word_at(base) == 0));
+    line(inout report, in "stacks-kept-after-reuse", fibers_idle_stacks(in fibers));
+    // A parked fiber that ends by running keeps its stack too.
+    let _ = fiber_destroy(inout fibers, second);
+    let ran = parked_on_read(inout fibers, vector);
+    let exited = fiber_resume(inout fibers, ran, RESUME_VALUE, READ_LEN, 0);
+    line(inout report, in "ran-to-exit", flag(exited == KIND_EXITED));
+    line(inout report, in "stacks-kept-after-exit", fibers_idle_stacks(in fibers));
+    let _ = fiber_destroy(inout fibers, ran);
+
+    let mut live = ChunkSeq::new[u64]();
+    for _ in 0..ENDED_AT_ONCE {
+        live.push(create(inout fibers, ENTRY_VALUE, vector));
+    }
+    for i in 0..live.len() {
+        let _ = fiber_destroy(inout fibers, live.try_get(i).unwrap_or(0));
+    }
+    line(
+        inout report,
+        in "stacks-kept-at-most",
+        flag(fibers_idle_stacks(in fibers) == MAX_IDLE_STACKS),
+    );
+    fibers_close(inout fibers);
+    line(inout report, in "stacks-kept-after-close", fibers_idle_stacks(in fibers));
+
+    let larger = fiber_create(
+        inout fibers,
+        FiberEntry::address_of(entry),
+        ENTRY_VALUE,
+        vector,
+        DEFAULT_STACK_BYTES *% 2,
+        FRAME_BYTES,
+        0,
+    );
+    let _ = fiber_destroy(inout fibers, larger);
+    line(inout report, in "larger-stacks-kept", fibers_idle_stacks(in fibers));
+
+    // The reservation starts one context page and the guard below the stack.
+    let third = create(inout fibers, ENTRY_VALUE, vector);
+    let reserved = stack_base(in fibers, third) -% guard_bytes(page_bytes()) -% page_bytes();
+    let _ = fiber_destroy(inout fibers, third);
+    let fixed = fiber_create(
+        inout fibers,
+        FiberEntry::address_of(entry),
+        ENTRY_VALUE,
+        vector,
+        0,
+        FRAME_BYTES,
+        reserved,
+    );
+    line(inout report, in "fixed-takes-kept-stack", flag(fixed != 0));
+    line(inout report, in "stacks-kept-after-claim", fibers_idle_stacks(in fibers));
+    let _ = fiber_destroy(inout fibers, fixed);
+    line(inout report, in "fixed-stacks-kept", fibers_idle_stacks(in fibers));
+    let fourth = create(inout fibers, ENTRY_VALUE, vector);
+    let taken = stack_base(in fibers, fourth) -% guard_bytes(page_bytes()) -% page_bytes();
+    let _ = fiber_destroy(inout fibers, fourth);
+    let smaller = fiber_create(
+        inout fibers,
+        FiberEntry::address_of(entry),
+        ENTRY_VALUE,
+        vector,
+        DEFAULT_STACK_BYTES / 2,
+        FRAME_BYTES,
+        taken,
+    );
+    line(inout report, in "fixed-over-kept-stack", flag(smaller != 0));
+    line(inout report, in "stacks-kept-after-release", fibers_idle_stacks(in fibers));
+    let _ = fiber_destroy(inout fibers, smaller);
+    let _ = evidence_free(inout fibers, vector);
+    fibers_close(inout fibers);
+}
+
 pub fn main() -> u64 eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     let mut fibers = fibers_new();
     let mut report = ChunkSeq::new[u8]();
@@ -583,6 +691,8 @@ pub fn main() -> u64 eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     bad_arguments(inout fibers, inout report);
     relocation(inout fibers, inout report);
     continuations(inout fibers, inout report);
+    fibers_close(inout fibers);
+    stack_reuse(inout report);
     let expected = include_str("data/host.golden");
     if report.as_slice().eq(in expected.as_bytes()) {
         0

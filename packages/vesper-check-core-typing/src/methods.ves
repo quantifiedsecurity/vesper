@@ -9,9 +9,11 @@
 // The checker reports no E1531 view diagnostics, which the clean corpus
 // never raises.
 
+use @vesper/check-data::id_slots::set_id;
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, default_type, substitute, vars_new};
 use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
+use @vesper/check-data::world::mode_of;
 use self::exprs::{
     Arg,
     Ck,
@@ -179,6 +181,12 @@ pub copy struct Typed {
     ty: u32,
 }
 
+// Whether `ty` stays linear when the function's type parameters are affine.
+fn linear_without_parameters(in ck: Ck, ty: u32) -> bool {
+    let affine = ck.bounds.affine_parameters();
+    mode_of(in ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in affine) == TyMode::Linear
+}
+
 fn unhandled() -> Typed {
     Typed { handled: false, ty: NONE32 }
 }
@@ -234,7 +242,7 @@ pub fn peek_type(inout ck: Ck, e: u32) -> u32 {
             return hole;
         }
         if path.len() == 1 && ck.ex(e).kind == E_FIELD {
-            let stored = ck.field_base_types.try_set(w(e), root_ty);
+            set_id(inout ck.field_base_types, w(e), root_ty);
         }
         return ty;
     }
@@ -271,18 +279,16 @@ pub fn constant_type(in ck: Ck, e: u32) -> u32 {
     sig.inferred
 }
 
-// The name of the struct an unqualified struct literal builds, when the
-// struct is not generic (`receiver_type`'s `adts` lookup), or NONE32.
+// The name of the type a struct or variant literal builds, when the type is not
+// generic (`receiver_type`'s `adts` lookup), or NONE32.
 fn struct_literal_type(in ck: Ck, ex: Ex) -> u32 {
-    if ex.y != UNQUALIFIED {
-        return NONE32;
-    }
     let ctor = ctor_of(in ck, ex.y, ex.z);
     if ctor == NONE64 {
         return NONE32;
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
-    if adt.is_enum || adt.gn != 0 {
+    // A struct is named bare and a variant with its enum (`Fault::Split { at }`).
+    if adt.is_enum == (ex.y == UNQUALIFIED) || adt.gn != 0 {
         return NONE32;
     }
     adt.name
@@ -1259,12 +1265,21 @@ pub fn view_base(in ck: Ck, e: u32) -> u32 {
         for _ in 0..ck.exs.len() {
             let inner = ck.ex(base);
             if inner.kind != E_INDEX || inner.y == 0 {
-                return base;
+                // `v.as_slice()[a..b]` views `v`.
+                let viewed = view_receiver(in ck, base);
+                return if viewed != NONE32 { viewed } else { base };
             }
             base = inner.x;
         }
         return NONE32;
     }
+    view_receiver(in ck, e)
+}
+
+// The receiver of `v.as_slice()`, `v.as_slice_mut()` or `s.as_bytes()`, else
+// NONE32.
+fn view_receiver(in ck: Ck, e: u32) -> u32 {
+    let ex = ck.ex(e);
     if ex.kind != E_CALL || ex.n != 0 {
         return NONE32;
     }
@@ -1533,8 +1548,12 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         noncopy_read(inout ck, elem_ty, ex);
     }
     // A type parameter's elements are dropped as the instance's are: its
-    // default mode is linear only because nothing is known of it.
-    let generic_element = elem_known && ck.bounds.has(ck.ctx.types.node(elem_ty).name);
+    // default mode is linear only because nothing is known of it. The same
+    // holds for a type that is linear only through such a parameter (`Slot[T]`).
+    let generic_element = elem_known
+        && drops_elements
+        && elem_mode == TyMode::Linear
+        && !linear_without_parameters(in ck, elem_ty);
     let misuse = elem_known
         && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear && !generic_element));

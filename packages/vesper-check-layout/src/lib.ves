@@ -61,6 +61,10 @@ pub const L_SENTINEL: u8 = 4;
 const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and an enum's tag size.
 const WORD_SIZE: u32 = 8;
+// The words of a struct field of `fn` type: the address of the function's
+// code, then up to three captured words. A `fn` value anywhere else is one
+// word.
+pub const FN_FIELD_WORDS: u64 = 4;
 
 pub copy struct LNode {
     ty: u32,
@@ -292,6 +296,26 @@ pub fn layout_of(
     build(inout ls, inout t, inout names, in wd, d, 0)
 }
 
+// The layout of a struct field of `fn` type `ty`: `FN_FIELD_WORDS` words,
+// kept in memory. The fields are words, so whatever copies the struct copies
+// them; the layout's own type stays `ty`, which keeps them from being split
+// into the registers of a local.
+fn fn_field(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+    depth: u64,
+) -> u32 {
+    let words = word_tuple(inout t, wd.k, FN_FIELD_WORDS);
+    let l = build(inout ls, inout t, inout names, in wd, words, inc(depth));
+    if l == NONE32 {
+        return NONE32;
+    }
+    retag(inout ls, l, ty)
+}
+
 fn word_tuple(inout t: Types, k: Known, n: u64) -> u32 {
     let word = t.named0(k.u64_);
     let mut args = take_vector[u32](inout t.work.ids);
@@ -477,10 +501,19 @@ fn build(
         let fa = n32(all.len());
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
-            let ft = substitute(inout t, f.ty, in vars);
-            let l = build(inout ls, inout t, inout names, in wd, ft, inc(depth));
+            let mut ft = substitute(inout t, f.ty, in vars);
+            let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
+            let l = if held {
+                fn_field(inout ls, inout t, inout names, in wd, ft, depth)
+            } else {
+                build(inout ls, inout t, inout names, in wd, ft, inc(depth))
+            };
             if l == NONE32 {
                 return NONE32;
+            }
+            // A `fn` field is read and written as its words.
+            if held {
+                ft = word_tuple(inout t, k, FN_FIELD_WORDS);
             }
             all.push(LField { name: f.name, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);

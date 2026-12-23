@@ -4,7 +4,7 @@
 //! ISA choice and the conversions between the crate's types and words.
 
 // Generated and committed, kept outside src/ so formatters never reflow it
-// (see docs/maintenance/porting-a-crate.md).
+// (see tools/warp-oracles/port-harness/src/lib.rs).
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
 #[path = "../../port/binding.rs"]

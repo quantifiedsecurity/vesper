@@ -58,6 +58,51 @@ fn specialized(in src: Ctx, in prog: Prog, syms: Syms, f: Fun) -> bool {
     false
 }
 
+// The program functions with an effect row that the walked body calls, as
+// the build's symbols. One of them may be expanded here, where its own
+// capabilities are then verified.
+fn effect_callees(
+    inout ctx.{names}: Cx,
+    in src: Ctx,
+    in prog: Prog,
+    in walk: Walk,
+    in rows: ChunkSeq[u32],
+    inout callees: ChunkSeq[u64],
+) {
+    callees.clear();
+    for callee in sorted_callees(in src, in walk).as_slice() {
+        let row = rows.try_get(w(callee)).unwrap_or(0);
+        if row == 0 {
+            continue;
+        }
+        let f = prog.fun(row -% 1);
+        if src.types.row(src.types.node(f.row).r2).n != 0 {
+            callees.push(w(ctx.names.intern_from(in src.names, callee)));
+        }
+    }
+}
+
+// Each program function's index + 1 by its name, when the program declares a
+// capability; empty otherwise, so no callee is recorded.
+fn capability_program_rows(in src: Ctx, in prog: Prog, syms: Syms) -> ChunkSeq[u32] {
+    let mut rows = ChunkSeq::new[u32]();
+    let mut declared = false;
+    for k in 0..prog.funs.len() {
+        declared = declared || caps_of(in src, syms, prog.fun(n32(k)).row) != 0;
+    }
+    if !declared {
+        return rows;
+    }
+    for k in 0..prog.funs.len() {
+        let name = w(prog.fun(n32(k)).name);
+        if name >= rows.len() {
+            rows.resize(add(name, 1), 0);
+        }
+        let _ = rows.try_set(name, n32(add(k, 1)));
+    }
+    rows
+}
+
 struct PolicyScratch {
     gates: ChunkSeq[u64],
     trusted: ChunkSeq[u64],
@@ -179,6 +224,8 @@ pub fn capture(
         secret: ChunkSeq::new[u64](),
         params: ChunkSeq::new[u64](),
     };
+    let rows = capability_program_rows(in src, in prog, syms);
+    let mut callees = ChunkSeq::new[u64]();
     for k in 0..prog.funs.len() {
         let f = prog.fun(n32(k));
         let caps = caps_of(in src, syms, f.row);
@@ -198,6 +245,7 @@ pub fn capture(
             let param = prog.param(add(w(f.param_start), j));
             scratch.params.push(w(ctx.names.intern_from(in src.names, param.name)));
         }
+        effect_callees(inout ctx, in src, in prog, in walk, in rows, inout callees);
         world_function(
             inout ctx,
             name,
@@ -208,6 +256,7 @@ pub fn capture(
             specialized(in src, in prog, syms, f),
             is_declassify_gate(in src, f.name),
             in scratch.params.as_slice(),
+            in callees.as_slice(),
         );
         if ((caps | walk.closure_caps) & DF) != 0 {
             ctx.canonical_nan = true;

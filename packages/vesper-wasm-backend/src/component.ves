@@ -69,6 +69,7 @@ use self::plan::{
 };
 use self::seq_runtime::check_sequence_capacity;
 use self::trace_host::TRACE_INTERFACE;
+use self::wasm_imports::HOST_WASM_IMPORT_BASE;
 
 const NONE32: u32 = 4294967295;
 const K_UNSUPPORTED: u8 = 0;
@@ -303,6 +304,8 @@ fn is_upper(byte_val: u8) -> bool {
 
 const IDENT_NUMBER_PREFIX: u8 = 110;
 const IDENT_HYPHEN: u8 = 45;
+// Joins an interface's name to a function's in the core export's name.
+const IDENT_HASH: u8 = 35;
 const LOWERCASE_DELTA: u8 = 32;
 
 // `component::ident`: a WIT identifier (kebab-case) for a Vesper name.
@@ -2016,16 +2019,30 @@ pub fn library_exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) eff [Fail[
     }
 }
 
-// `component::exports`: add the export wrappers for the entry and return
-// the WIT source.
-pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Fail[WErr]] {
-    let entry = lowerer.ctx.facts.entry;
-    let plugin = lowerer.ctx.facts.plugin;
+// An exported function's wrapper: canonical parameters, the call and the
+// canonical result, with the WIT of its parameters and result.
+struct Wrapper {
+    function: u32,
+    core_result: ChunkSeq[u8],
+    params: ChunkSeq[u8],
+    wit_result: ChunkSeq[u8],
+    // The result is `()` or `!`.
+    unit: bool,
+    spilled: bool,
+    window: bool,
+}
+
+fn wrapper_of(
+    inout lowerer: L,
+    entry: u32,
+    plugin: bool,
+    inout wit: Wit,
+    inout refusal: ChunkSeq[u8],
+) -> Wrapper eff [Fail[WErr]] {
     let sig = lowerer.ctx.sig(entry);
     if sig.gen_count != 0 {
         Fail::raise(werr(K_ENTRY, 0, E_GENERIC_ENTRY));
     }
-    let mut wit = wit_new();
     let mut params = ChunkSeq::new[u8]();
     let mut core_params = ChunkSeq::new[u8]();
     let mut scalars = ChunkSeq::new[u8]();
@@ -2186,6 +2203,79 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     code.op(OP_END);
     let wrapper = lowerer.builder.declare(in vts(in wrapper_params), in vts(in core_result));
     lowerer.builder.define(wrapper, in body_each(in locals, in code));
+    Wrapper { function: wrapper, core_result, params, wit_result, unit, spilled, window }
+}
+
+// The exports of a single-export world (`Facts.export_interface`): each
+// function of `Facts.exports`, lifted and lowered under the name its
+// interface gives it, and `cabi_realloc`. The answer is the WIT of their
+// types in that world's shape, which the component writer checks against the
+// world. The module's only imports are its `link wasm_import` functions.
+pub fn world_exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Fail[WErr]] {
+    if lowerer.heap_wide() {
+        refusal.extend(in "wasm32-wasip2: a world component has a 32-bit heap".as_bytes());
+        Fail::raise(werr(K_ENTRY, 0, E_LIBRARY_WIDE));
+    }
+    for i in 0..lowerer.plan.host.len() {
+        if lowerer.plan.host.try_get(i).unwrap_or(0) < HOST_WASM_IMPORT_BASE {
+            refusal.extend(
+                in "wasm32-wasip2: a world component imports only `link wasm_import` functions"
+                    .as_bytes()
+            );
+            Fail::raise(werr(K_ENTRY, 0, E_PLUGIN_HOST_CAPABILITY));
+        }
+    }
+    let mut wit = wit_new();
+    let mut funcs = ChunkSeq::new[u8]();
+    for index in 0..lowerer.ctx.facts.exports.len() {
+        let function = u32_at(in lowerer.ctx.facts.exports, index);
+        let built = wrapper_of(inout lowerer, function, false, inout wit, inout refusal);
+        let mut label = ChunkSeq::new[u8]();
+        ident_sym(in lowerer, function, inout label);
+        let mut export_name = ChunkSeq::new[u8]();
+        export_name.extend(in lowerer.ctx.facts.export_interface.as_slice());
+        export_name.push(IDENT_HASH);
+        export_name.extend(in label.as_slice());
+        lowerer.builder.export_func(in export_name.as_slice(), built.function);
+        text(inout funcs, in "  %".as_bytes());
+        text(inout funcs, in label.as_slice());
+        text(inout funcs, in ": func(".as_bytes());
+        text(inout funcs, in built.params.as_slice());
+        text(inout funcs, in ")".as_bytes());
+        if !built.unit {
+            text(inout funcs, in " -> ".as_bytes());
+            text(inout funcs, in built.wit_result.as_slice());
+        }
+        text(inout funcs, in ";\n".as_bytes());
+    }
+    export_realloc(inout lowerer);
+    let mut src = ChunkSeq::new[u8]();
+    text(inout src, in "package vesper:guest@0.1.0;\ninterface types {\n".as_bytes());
+    text(inout src, in wit.defs.as_slice());
+    text(inout src, in "}\ninterface guest {\n  use types.{};\n".as_bytes());
+    text(inout src, in funcs.as_slice());
+    text(inout src, in "}\nworld guest { export guest; }\n".as_bytes());
+    src
+}
+
+// `component::exports`: add the export wrappers for the entry and return
+// the WIT source.
+pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Fail[WErr]] {
+    let entry = lowerer.ctx.facts.entry;
+    let plugin = lowerer.ctx.facts.plugin;
+    let mut wit = wit_new();
+    let built = wrapper_of(inout lowerer, entry, plugin, inout wit, inout refusal);
+    let Wrapper {
+        function: wrapper,
+        core_result,
+        params,
+        wit_result,
+        unit,
+        spilled,
+        window,
+    } = built;
+    let sig = lowerer.ctx.sig(entry);
     if plugin {
         lowerer.builder.export_func(in "run".as_bytes(), wrapper);
     } else {

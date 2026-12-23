@@ -5,7 +5,7 @@
 // which @vesper/resonance already ports (`verify_realtime`, confine.ves),
 // with the Rust wrapper's effect numbering and finding text.
 
-use @vesper/check-data::util::{return_vector, take_vector};
+use @vesper/check-data::util::{n32, return_vector, srcloc_is_realtime, take_vector};
 use @vesper/resonance::verify_realtime;
 use self::input::{
     B_INSTS,
@@ -27,6 +27,8 @@ use self::input::{
     I_DESTS,
     I_EXT,
     I_FLAGS,
+    I_HAS_LOC,
+    I_LOC,
     KV_ROW_WORDS,
     KV_VALUE,
     ROW_KEY,
@@ -52,10 +54,33 @@ use self::ops::{CALL_DIRECT, CALL_INDIRECT};
 use self::report::raw_finding;
 use self::util::{NONE, contains, filled, find_row, g, intern_str, put, putn, puts, st};
 
+// Whether instruction row `row` is code expanded from a `Realtime` function.
+fn is_expanded(in ctx: Cx, row: u64) -> bool {
+    iw(in ctx, row, I_HAS_LOC) == 1 && srcloc_is_realtime(n32(iw(in ctx, row, I_LOC)))
+}
+
+fn has_expanded_code(in ctx: Cx, func: u64) -> bool {
+    let first = fw(in ctx, func, F_INSTS);
+    for k in 0..fw(in ctx, func, F_NINSTS) {
+        if is_expanded(in ctx, first +% k) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether block `blk` of `func` ends in code expanded from a `Realtime`
+// function.
+fn ends_expanded(in ctx: Cx, func: u64, blk: u64) -> bool {
+    let count = block_row(in ctx, func, blk, B_NINSTS);
+    count > 0 && is_expanded(in ctx, block_row(in ctx, func, blk, B_INSTS) +% (count -% 1))
+}
+
 // Whether function `func`'s CFG has a cycle reachable from its entry block
 // (`has_loops`: natural loops are such cycles, and the DFS also finds the
-// irreducible ones).
-fn has_loops(inout ctx: Cx, func: u64) -> bool {
+// irreducible ones). With `expanded_only`, whether the blocks expanded from a
+// `Realtime` function have a cycle among themselves.
+fn has_loops(inout ctx: Cx, func: u64, expanded_only: bool) -> bool {
     let block_count = fw(in ctx, func, F_NBLOCKS);
     if block_count == 0 {
         return false;
@@ -63,13 +88,23 @@ fn has_loops(inout ctx: Cx, func: u64) -> bool {
     let mut state = filled(block_count, Color::White);
     // (block, next successor index)
     let mut stack = take_vector[u64](inout ctx.work.words);
-    stack.push(0);
-    stack.push(0);
-    st(inout state, 0, Color::Grey);
+    // The search starts at the entry block, or at each expanded block.
+    let mut start: u64 = 0;
     loop {
         let top = stack.len();
         if top == 0 {
-            break;
+            if start == block_count || (!expanded_only && start != 0) {
+                break;
+            }
+            if g(in state, start) == Color::White
+                && (!expanded_only || ends_expanded(in ctx, func, start))
+            {
+                st(inout state, start, Color::Grey);
+                stack.push(start);
+                stack.push(0);
+            }
+            start = start +% 1;
+            continue;
         }
         let blk = g(in stack, top -% DFS_FRAME_WORDS);
         let next_succ = g(in stack, top -% 1);
@@ -93,6 +128,9 @@ fn has_loops(inout ctx: Cx, func: u64) -> bool {
         } else {
             st(inout stack, top -% 1, next_succ +% 1);
             let succ_state = g(in state, succ);
+            if expanded_only && !ends_expanded(in ctx, func, succ) {
+                continue;
+            }
             if succ_state == Color::White {
                 st(inout state, succ, Color::Grey);
                 stack.push(succ);
@@ -133,6 +171,10 @@ const SITE_WORDS: u64 = 3;
 const SITE_CALLER: u64 = 0;
 const SITE_CALLEE: u64 = 1;
 const SITE_INST: u64 = 2;
+
+// Indirect call sites (INDIRECT_WORDS): caller, instruction.
+const INDIRECT_WORDS: u64 = 2;
+const INDIRECT_INST: u64 = 1;
 
 // The has_loops DFS: a frame is a block and its next successor; a block is
 // unvisited, on the stack, or done.
@@ -290,17 +332,7 @@ pub fn verify(
             }
             frame = frame +% slot_size;
         }
-        let mut loops: u64 = Loops::None;
-        let mut bound: u64 = 0;
-        if has_loops(inout ctx, i) {
-            let policy_row = find_row(in ctx.policy.rt_loop_bounds, KV_ROW_WORDS, name);
-            if policy_row == NONE {
-                loops = Loops::Unbounded;
-            } else {
-                loops = Loops::Bounded;
-                bound = g(in ctx.policy.rt_loop_bounds, (policy_row *% KV_ROW_WORDS) +% KV_VALUE);
-            }
-        }
+        let (loops, bound) = loop_facts(inout ctx, i, name, false);
         let mut effects = take_vector[u64](inout ctx.work.words);
         policy_effects(in ctx, name, inout effects);
         // Effects of inlined functions (#959).
@@ -406,7 +438,6 @@ pub fn verify(
             }
         }
     }
-    let node_count = graph.nodes.len() / NW;
     // Roots.
     let mut roots = take_vector[u64](inout ctx.work.words);
     for k in 0..ctx.policy.rt_roots.len() / RT_ROOT_WORDS {
@@ -422,10 +453,18 @@ pub fn verify(
             return_vector[u64](inout ctx.work.words, sink sites);
             return;
         }
-        roots.push(id);
+        let mut checked = id;
+        if id < ctx.fn_count
+            && contains(in ctx.policy.rt_expanded, root)
+            && has_expanded_code(in ctx, id)
+        {
+            checked = add_expanded_node(inout ctx, inout graph, inout sites, id);
+        }
+        roots.push(checked);
         roots.push(g(in ctx.policy.rt_roots, base +% RT_ROOT_HAS_BUDGET));
         roots.push(g(in ctx.policy.rt_roots, base +% RT_ROOT_BUDGET));
     }
+    let node_count = graph.nodes.len() / NW;
     // Effect codes: distinct effect names in first-use order.
     let mut effect_names = take_vector[u64](inout ctx.work.words);
     let mut fns = take_vector[u64](inout ctx.work.words);
@@ -617,6 +656,53 @@ pub fn verify(
     return_vector[u64](inout ctx.work.words, sink effect_names);
     return_vector[u64](inout ctx.work.words, sink roots);
     return_vector[u64](inout ctx.work.words, sink sites);
+}
+
+// How node `name`, the code of function `func`, loops, and its policy bound.
+fn loop_facts(inout ctx: Cx, func: u64, name: u64, expanded_only: bool) -> (u64, u64) {
+    if !has_loops(inout ctx, func, expanded_only) {
+        return (Loops::None, 0);
+    }
+    let policy_row = find_row(in ctx.policy.rt_loop_bounds, KV_ROW_WORDS, name);
+    if policy_row == NONE {
+        return (Loops::Unbounded, 0);
+    }
+    (Loops::Bounded, g(in ctx.policy.rt_loop_bounds, (policy_row *% KV_ROW_WORDS) +% KV_VALUE))
+}
+
+// A second node for function node `id`, checked in its place: the calls and
+// loops of the code expanded from a `Realtime` function. That function's
+// effect row already covers the code, so the node declares no effects. A call
+// of `id` itself still reaches the whole function.
+fn add_expanded_node(inout ctx: Cx, inout graph: Rg, inout sites: ChunkSeq[u64], id: u64) -> u64 {
+    let node = graph.nodes.len() / NW;
+    let name = node_name(in graph, id);
+    let frame = g(in graph.nodes, (id *% NW) +% N_FRAME);
+    let (loops, bound) = loop_facts(inout ctx, id, name, true);
+    let effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let _ = add_node(inout graph, name, 1, frame, loops, bound, in effects);
+    let first = fw(in ctx, id, F_INSTS);
+    for site in 0..sites.len() / SITE_WORDS {
+        let site_at = site *% SITE_WORDS;
+        let k = g(in sites, site_at +% SITE_INST);
+        if g(in sites, site_at +% SITE_CALLER) == id && is_expanded(in ctx, first +% k) {
+            let callee = g(in sites, site_at +% SITE_CALLEE);
+            graph.calls.push(node);
+            graph.calls.push(callee);
+            sites.push(node);
+            sites.push(callee);
+            sites.push(k);
+        }
+    }
+    for q in 0..graph.indirect.len() / INDIRECT_WORDS {
+        let at = q *% INDIRECT_WORDS;
+        let k = g(in graph.indirect, at +% INDIRECT_INST);
+        if g(in graph.indirect, at) == id && is_expanded(in ctx, first +% k) {
+            graph.indirect.push(node);
+            graph.indirect.push(k);
+        }
+    }
+    node
 }
 
 fn intern_effect(inout effects: ChunkSeq[u64], effect: u64) -> u64 {

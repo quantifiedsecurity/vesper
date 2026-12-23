@@ -1,0 +1,98 @@
+// prints: 43210101
+// A step that fails gives up the hole it holds and every queued hole into one
+// token, so the block returns the error and never the list.
+enum List {
+    Nil,
+    Cons(i64, Box[List]),
+}
+
+// Finishes a queue. It holds no hole by then, and any it still held would be
+// filled.
+fn finished(sink waiting: ChunkSeq[Hole[i64]]) {
+    let mut waiting = waiting;
+    match waiting.pop() {
+        Option::Some(head) => {
+            fill_leaf(sink head, 0);
+            finished(sink waiting);
+        },
+        Option::None => {
+            handle Fail[RuntimeError] in {
+                ChunkSeq::finish(sink waiting);
+            } with {
+                return x => x,
+                raise(e, k) => (),
+            }
+        },
+    }
+}
+
+fn give_up(sink waiting: ChunkSeq[Hole[i64]], sink token: Abandoned[i64]) -> Abandoned[i64] {
+    let mut waiting = waiting;
+    match waiting.pop() {
+        Option::Some(head) => give_up(sink waiting, abandon_more(sink head, sink token)),
+        Option::None => {
+            finished(sink waiting);
+            token
+        },
+    }
+}
+
+fn number(sink waiting: ChunkSeq[Hole[i64]], n: i64) -> Result[(), Abandoned[i64]] {
+    let mut waiting = waiting;
+    match waiting.pop() {
+        Option::Some(head) => {
+            if n > 100 {
+                Result::Err(give_up(sink waiting, abandon(sink head, n)))
+            } else {
+                fill_leaf(sink head, n);
+                number(sink waiting, wrapping_add(n, 1))
+            }
+        },
+        Option::None => {
+            finished(sink waiting);
+            Result::Ok(())
+        },
+    }
+}
+
+fn spine(sink end: Hole[List], inout waiting: ChunkSeq[Hole[i64]], n: i64) {
+    if n > 0 {
+        let (head, tail) = fill_ctor(sink end, List::Cons);
+        waiting.push(sink head);
+        let (next,) = fill_ctor(sink tail, Box);
+        spine(sink next, inout waiting, wrapping_sub(n, 1));
+    } else {
+        fill_ctor(sink end, List::Nil);
+    }
+}
+
+fn numbered(sink end: Hole[List], n: i64) -> Result[(), Abandoned[i64]] {
+    let mut waiting = ChunkSeq::new[Hole[i64]]();
+    spine(sink end, inout waiting, n);
+    number(sink waiting, 0)
+}
+
+fn counted(n: i64) -> Result[List, i64] {
+    try_open_hole[List, i64](|sink d| numbered(sink d, n))
+}
+
+fn digits(in list: List, sum: i64) -> i64 {
+    match list {
+        List::Nil => sum,
+        List::Cons(x, rest) => match rest {
+            Box(tail) => digits(in tail, wrapping_add(wrapping_mul(sum, 10), x)),
+        },
+    }
+}
+
+fn main() -> i64 {
+    let good = match counted(5) {
+        Result::Ok(list) => digits(in list, 0),
+        Result::Err(e) => wrapping_sub(0, e),
+    };
+    let bad = match counted(105) {
+        Result::Ok(list) => digits(in list, 0),
+        Result::Err(e) => e,
+    };
+    wrapping_add(wrapping_mul(good, 1000), bad)
+}

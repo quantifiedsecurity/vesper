@@ -95,6 +95,54 @@ pub fn abs_bits(bits: u64, fraction_bits: u64, exponent_bits: u64) -> u64 {
     bits & (sign_bit(fraction_bits, exponent_bits) -% 1)
 }
 
+// The directions `round_bits` rounds in: toward negative infinity, positive
+// infinity or zero, or to the nearest integer with ties away from zero.
+pub const ROUND_DOWN: u64 = 0;
+pub const ROUND_UP: u64 = 1;
+pub const ROUND_TOWARD_ZERO: u64 = 2;
+pub const ROUND_NEAREST_AWAY: u64 = 3;
+
+// `floor`, `ceil`, `trunc` or `round` of a float's bits: the integral value in
+// direction `toward`, keeping the sign. A NaN is returned quiet.
+pub fn round_bits(bits: u64, fraction_bits: u64, exponent_bits: u64, toward: u64) -> u64 {
+    if is_nan(bits, fraction_bits, exponent_bits) {
+        return bits | quiet_bit(fraction_bits);
+    }
+    let sign = bits & sign_bit(fraction_bits, exponent_bits);
+    let magnitude = abs_bits(bits, fraction_bits, exponent_bits);
+    let field = exponent_field(bits, fraction_bits, exponent_bits);
+    // The exponent field of 1.0.
+    let bias = exponent_all(exponent_bits) / 2;
+    if magnitude == 0 || field >= add(bias, fraction_bits) {
+        return bits;
+    }
+    let away = if toward == ROUND_DOWN {
+        sign != 0
+    } else {
+        toward == ROUND_UP && sign == 0
+    };
+    if field < bias {
+        // Below one: a signed zero or one.
+        let half_or_more = field == bias -% 1;
+        return if away || (toward == ROUND_NEAREST_AWAY && half_or_more) {
+            sign | wrapping_shl_u64(bias, wrapping_u32(fraction_bits))
+        } else {
+            sign
+        };
+    }
+    // The fraction bits below the binary point.
+    let below = fraction_bits -% (field -% bias);
+    let step = wrapping_shl_u64(ONE64, wrapping_u32(below));
+    let rest = magnitude & (step -% 1);
+    if rest == 0 {
+        return bits;
+    }
+    let up = away || (toward == ROUND_NEAREST_AWAY && rest >= step / 2);
+    // A carry out of the fraction moves into the exponent, the next power of two.
+    let kept = magnitude -% rest;
+    sign | if up { kept +% step } else { kept }
+}
+
 // The number of bits of `x` (0 for 0).
 fn bit_length(x: u128) -> u64 {
     let mut n: u64 = 0;

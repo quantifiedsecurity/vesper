@@ -327,35 +327,4 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-port-build": [
-        struct(
-            name = "app_package",
-            directory = "vesper/app",
-            deps = ["//crates/vesper-port-build:math_package"],
-        ),
-        struct(
-            name = "math_package",
-            directory = "vesper/math",
-        ),
-    ],
-    "crates/vesper-port-pilot": [
-        struct(
-            name = "fnptrs_package",
-            directory = "vesper/fnptrs",
-        ),
-        struct(
-            name = "kit_package",
-            directory = "vesper/kit",
-        ),
-    ],
-    "crates/vesper-quarry": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-quarry-tree:package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-    ],
 }

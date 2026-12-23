@@ -1,6 +1,6 @@
 //! Under `vesper-port`, compile the Vesper library `tcp` (the files of
 //! packages/vesper-warp-tcp/src/, concatenated in the order of [`PARTS`]) into a static library
-//! and check the committed binding (see docs/maintenance/porting-a-crate.md).
+//! and check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let mut source = String::new();

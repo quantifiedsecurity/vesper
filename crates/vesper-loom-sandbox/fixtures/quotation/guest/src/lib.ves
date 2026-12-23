@@ -1,0 +1,359 @@
+// A standalone structured quotation component (the world of
+// wit/forge-quote/quotation.wit): each entry returns one shape of result the
+// host has to accept or refuse. Every emitted value is an untrusted claim;
+// host approval and caller identities never live here.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-test/guest-wasi::{
+    complain,
+    environment,
+    is_utf8,
+    print,
+    random_u64,
+    read_file,
+    trap,
+    wall_time,
+    write_file,
+};
+
+const PROTOCOL_VERSION: u32 = 1;
+// A slot ordinal and a text range no invocation has.
+const NO_SLOT: u32 = 4294967295;
+const PAST_THE_END: u32 = 4294967295;
+// The claimed definition the host does not know.
+const CLAIMED_ID: u32 = 999;
+const ALIAS_TEXT_BYTES: u64 = 65536;
+const ALIAS_ITEMS: u64 = 32;
+const SLOT_ITEMS: u64 = 5000;
+const HUGE_BYTES: u64 = 268435456;
+const FLOOD_BYTES: u64 = 1048576;
+const INVALID_BYTE: u8 = 255;
+const LETTER_A: u8 = 97;
+const LETTER_X: u8 = 120;
+const SPIN_FACTOR: u64 = 37;
+
+pub copy struct Span {
+    file: u32,
+    start: u32,
+    end: u32,
+}
+
+pub copy struct DefId {
+    r#package: u32,
+    item: u32,
+}
+
+pub enum Delimiter {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+pub enum TokenKind {
+    Ident,
+    Punct,
+    IntLiteral,
+    StringLiteral,
+    Open(Delimiter),
+    Close(Delimiter),
+}
+
+pub enum MacroKind {
+    ProcMacro,
+    DeriveMacro,
+}
+
+pub enum Category {
+    Expr,
+}
+
+pub struct InputToken {
+    kind: TokenKind,
+    text: String,
+    reported_span: Option[Span],
+}
+
+pub struct InputSlot {
+    category: Category,
+    tokens: ChunkSeq[InputToken],
+}
+
+pub struct Invocation {
+    protocol_version: u32,
+    kind: MacroKind,
+    entry: String,
+    args: ChunkSeq[String],
+    slots: ChunkSeq[InputSlot],
+}
+
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+// `slice`: a range of a packed table.
+pub copy struct Range {
+    offset: u32,
+    len: u32,
+}
+
+pub struct PackedGenerated {
+    kind: TokenKind,
+    text: Range,
+    reported_span: Option[Span],
+    claimed_def: Option[DefId],
+}
+
+pub enum PackedItem {
+    Generated(PackedGenerated),
+    InputSlot(u32),
+}
+
+pub struct PackedDiagnostic {
+    severity: Severity,
+    message: Range,
+    reported_span: Option[Span],
+}
+
+pub struct PackedResult {
+    items: ChunkSeq[PackedItem],
+    diagnostics: ChunkSeq[PackedDiagnostic],
+    text: ChunkSeq[u8],
+}
+
+fn empty() -> PackedResult {
+    PackedResult {
+        items: ChunkSeq::new[PackedItem](),
+        diagnostics: ChunkSeq::new[PackedDiagnostic](),
+        text: ChunkSeq::new[u8](),
+    }
+}
+
+fn packed_text(inout packed: PackedResult, in text: Slice[u8]) -> Range {
+    let range = Range { offset: wrapping_u32(packed.text.len()), len: wrapping_u32(text.len()) };
+    packed.text.extend(in text);
+    range
+}
+
+fn generated(sink kind: TokenKind, text: Range) -> PackedItem {
+    PackedItem::Generated(
+        PackedGenerated { kind, text, reported_span: Option::None, claimed_def: Option::None },
+    )
+}
+
+fn emit_bytes(inout packed: PackedResult, sink kind: TokenKind, in text: Slice[u8]) {
+    let range = packed_text(inout packed, in text);
+    packed.items.push(generated(sink kind, range));
+}
+
+fn emit(inout packed: PackedResult, sink kind: TokenKind, in text: Str) {
+    emit_bytes(inout packed, sink kind, in text.as_bytes());
+}
+
+fn emit_number(inout packed: PackedResult, number: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    write_u64(inout digits, number);
+    emit_bytes(inout packed, TokenKind::IntLiteral, in digits.as_slice());
+}
+
+fn slot(inout packed: PackedResult, ordinal: u32) {
+    packed.items.push(PackedItem::InputSlot(ordinal));
+}
+
+fn diagnostic(inout packed: PackedResult, sink severity: Severity, in message: Str) {
+    let range = packed_text(inout packed, in message.as_bytes());
+    packed.diagnostics
+        .push(PackedDiagnostic { severity, message: range, reported_span: Option::None });
+}
+
+fn filled(count: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](count);
+    bytes.resize(count, byte);
+    bytes
+}
+
+fn is_space(byte: u8) -> bool {
+    byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+// The range of `text` without its leading and trailing ASCII white space.
+fn trimmed(in text: Slice[u8]) -> (u64, u64) {
+    let mut start: u64 = 0;
+    while start < text.len() && is_space(text.try_get(start).unwrap_or(0)) {
+        start = start +% 1;
+    }
+    let mut end = text.len();
+    while end > start && is_space(text.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    (start, end)
+}
+
+// Emits the trimmed text of the file the first argument names.
+fn read_input(inout packed: PackedResult, in args: ChunkSeq[String]) -> bool
+    eff [Ffi[wasi_preopens], Ffi[wasi_files]] {
+    match args.try_get(0) {
+        Option::Some(path) => emit_input(inout packed, in path.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn emit_input(inout packed: PackedResult, in path: Slice[u8]) -> bool
+    eff [Ffi[wasi_preopens], Ffi[wasi_files]] {
+    let body = match read_file(in path) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return false,
+    };
+    if !is_utf8(in body.as_slice()) {
+        return false;
+    }
+    let (start, end) = trimmed(in body.as_slice());
+    emit_bytes(inout packed, TokenKind::IntLiteral, in body.as_slice()[start..end]);
+    true
+}
+
+fn is_entry(in entry: String, in name: Str) -> bool {
+    entry.as_bytes().eq(in name.as_bytes())
+}
+
+pub fn protocol_version() -> u32 { PROTOCOL_VERSION }
+
+pub fn run(sink invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [
+        Ffi[wasi_env],
+        Ffi[wasi_files],
+        Ffi[wasi_poll],
+        Ffi[wasi_preopens],
+        Ffi[wasi_random],
+        Ffi[wasi_stderr],
+        Ffi[wasi_stdout],
+        Ffi[wasi_streams],
+        Ffi[wasi_wall]
+    ] {
+    let mut p = empty();
+    if invocation.protocol_version != PROTOCOL_VERSION {
+        diagnostic(inout p, Severity::Error, in "bad protocol");
+        return Result::Err(p);
+    }
+    let entry = invocation.entry;
+    if is_entry(in entry, in "identity") {
+        slot(inout p, 0);
+        diagnostic(inout p, Severity::Note, in "actual structured guest");
+    } else if is_entry(in entry, in "generated") {
+        emit(inout p, TokenKind::IntLiteral, in "1");
+    } else if is_entry(in entry, in "duplicate") {
+        emit(inout p, TokenKind::Open(Delimiter::Brace), in "{");
+        slot(inout p, 0);
+        emit(inout p, TokenKind::Punct, in ";");
+        slot(inout p, 0);
+        emit(inout p, TokenKind::Close(Delimiter::Brace), in "}");
+    } else if is_entry(in entry, in "capture") {
+        emit(inout p, TokenKind::Open(Delimiter::Brace), in "{");
+        emit(inout p, TokenKind::Ident, in "let");
+        emit(inout p, TokenKind::Ident, in "x");
+        emit(inout p, TokenKind::Punct, in "=");
+        emit(inout p, TokenKind::IntLiteral, in "0");
+        emit(inout p, TokenKind::Punct, in ";");
+        slot(inout p, 0);
+        emit(inout p, TokenKind::Close(Delimiter::Brace), in "}");
+    } else if is_entry(in entry, in "drift") {
+        slot(inout p, 0);
+        emit(inout p, TokenKind::Open(Delimiter::Paren), in "(");
+        emit(inout p, TokenKind::IntLiteral, in "2");
+        emit(inout p, TokenKind::Close(Delimiter::Paren), in ")");
+    } else if is_entry(in entry, in "forged-slot") {
+        slot(inout p, NO_SLOT);
+    } else if is_entry(in entry, in "bad-kind") {
+        emit(inout p, TokenKind::Ident, in "not one token");
+    } else if is_entry(in entry, in "bad-utf8") {
+        p.text.push(INVALID_BYTE);
+        p.items.push(generated(TokenKind::Ident, Range { offset: 0, len: 1 }));
+    } else if is_entry(in entry, in "bad-slice") {
+        p.items.push(
+            generated(TokenKind::Ident, Range { offset: PAST_THE_END, len: PAST_THE_END }),
+        );
+    } else if is_entry(in entry, in "alias-bomb") {
+        p.text = filled(ALIAS_TEXT_BYTES, LETTER_A);
+        for _ in 0..ALIAS_ITEMS {
+            p.items.push(
+                generated(
+                    TokenKind::Ident,
+                    Range { offset: 0, len: wrapping_u32(ALIAS_TEXT_BYTES) },
+                ),
+            );
+        }
+    } else if is_entry(in entry, in "slot-bomb") {
+        for _ in 0..SLOT_ITEMS {
+            slot(inout p, 0);
+        }
+    } else if is_entry(in entry, in "call-connect") {
+        emit(inout p, TokenKind::Ident, in "connect");
+        emit(inout p, TokenKind::Open(Delimiter::Paren), in "(");
+        emit(inout p, TokenKind::Close(Delimiter::Paren), in ")");
+    } else if is_entry(in entry, in "read-input") {
+        if !read_input(inout p, in invocation.args) {
+            diagnostic(inout p, Severity::Error, in "cannot read declared input");
+            return Result::Err(p);
+        }
+    } else if is_entry(in entry, in "claim") {
+        let text = packed_text(inout p, in "connect".as_bytes());
+        p.items.push(
+            PackedItem::Generated(
+                PackedGenerated {
+                    kind: TokenKind::Ident,
+                    text,
+                    reported_span: Option::None,
+                    claimed_def: Option::Some(
+                        DefId { r#package: CLAIMED_ID, item: CLAIMED_ID },
+                    ),
+                },
+            ),
+        );
+    } else if is_entry(in entry, in "failure-items") {
+        slot(inout p, 0);
+        diagnostic(inout p, Severity::Error, in "bad");
+        return Result::Err(p);
+    } else if is_entry(in entry, in "error-diagnostic") {
+        emit(inout p, TokenKind::IntLiteral, in "1");
+        diagnostic(inout p, Severity::Error, in "reported error");
+    } else if is_entry(in entry, in "fail") {
+        diagnostic(inout p, Severity::Error, in "guest failed");
+        return Result::Err(p);
+    } else if is_entry(in entry, in "spin") {
+        let mut x: u64 = 1;
+        while x != 0 {
+            x = x *% SPIN_FACTOR +% 1;
+        }
+    } else if is_entry(in entry, in "memory") {
+        let data = filled(HUGE_BYTES, 1);
+        emit_number(inout p, widen_u64(data.try_get(HUGE_BYTES -% 1).unwrap_or(0)));
+    } else if is_entry(in entry, in "stdio") {
+        let flood = filled(FLOOD_BYTES, LETTER_X);
+        if !print(in flood.as_slice()) {
+            let _ = complain(in "failed printing to stdout\n".as_bytes());
+            trap();
+        }
+        emit(inout p, TokenKind::IntLiteral, in "1");
+    } else if is_entry(in entry, in "random") {
+        emit_number(inout p, random_u64());
+    } else if is_entry(in entry, in "clock") {
+        let time = wall_time();
+        emit_number(inout p, time.seconds);
+    } else if is_entry(in entry, in "authority-denied") {
+        let variables = environment();
+        let unreadable = match read_file(in "/etc/passwd".as_bytes()) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        let denied = variables.is_empty() && unreadable;
+        emit(inout p, TokenKind::IntLiteral, in if denied { "1" } else { "0" });
+    } else if is_entry(in entry, in "write-out") {
+        let _ = write_file(in "/out/stray.txt".as_bytes(), in "not quotation output".as_bytes());
+        emit(inout p, TokenKind::IntLiteral, in "1");
+    } else {
+        diagnostic(inout p, Severity::Error, in "unknown fixture entry");
+        return Result::Err(p);
+    }
+    Result::Ok(p)
+}

@@ -494,3 +494,4 @@ end Vesper.TypedPlaceRefinements
 #print axioms Vesper.TypedPlaceRefinements.represents_at
 #print axioms Vesper.TypedPlaceRefinements.represents_walk_exists
 #print axioms Vesper.TypedPlaceRefinements.represents_swap_preserved
+#print axioms Vesper.TypedPlaceRefinements.dependent_exchange_accurate_and_represented

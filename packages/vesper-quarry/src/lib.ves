@@ -1,0 +1,1214 @@
+// @vesper/quarry: the Quarry SQL front end (lexer, parser, catalog DDL replay
+// and checker), the predicate-placing optimizer, the row and vectorized
+// executors, the index-selecting access path planner of spec/planner-ddl.md,
+// and the page, log, pool and tree kernels of the storage packages. The `sql`
+// module is the typed API over SQL text.
+//
+// Every entry point of the front end and the executors returns one `Q`
+// handle. `err` is 0 on success, or the failed error kind plus one (Syntax = 1
+// .. Unsupported = 10) with the message in `msg`. Results are flat word
+// streams in `words` whose text fields are `(offset, length)` ranges of
+// `pool`. `prepare` takes the catalog as slices of `CTab` and `CCol`.
+//
+// @export abi 3
+//
+// Errors are sticky: the first `fail` wins, and every step returns early
+// once `err` is set. Fail[E] cannot be used here, because an abortable
+// effect may not cross an active `inout` parameter (E0402).
+//
+// Shared codes:
+//   ScalarType: U64 0, I64 1, F64 2, Bool 3, Text 4, Bytes 5. A type word is
+//     0 for "none" and the type plus one otherwise.
+//   Value tags: Null 0, U64 1, I64 2, F64 3, Bool 4, Text 5, Bytes 6, so a
+//     non-null value's type word equals its tag.
+//   Cmp: Eq 0, Ne 1, Lt 2, Le 3, Gt 4, Ge 5. JoinKind: Inner 0, Left 1,
+//     Right 2, Full 3.
+//   Limits: the 14 fields of `SqlLimits` in declaration order, then the bytes the
+//     row executor charges for one value and for one row.
+
+use @vesper-std/hash::crc32c::crc32c_table_word as page_crc_table_word_impl;
+use @vesper/quarry-tree::index::{compare as index_compare_impl, prefix as index_prefix_impl};
+use @vesper/quarry-tree::internal::{
+    build as internal_build_impl,
+    check as internal_check_impl,
+    child as internal_child_impl,
+    format_page as store_pages_format_impl,
+    insert as internal_insert_impl,
+    key as internal_key_impl,
+    parts as internal_parts_impl,
+    remove as internal_remove_impl,
+    route as internal_route_impl,
+    set_key as internal_set_key_impl,
+};
+use @vesper/quarry-tree::leaf::{
+    build as leaf_build_impl,
+    check as leaf_check_impl,
+    compact as leaf_compact_impl,
+    entry_bytes as leaf_entry_bytes_impl,
+    garbage as leaf_garbage_impl,
+    insert as leaf_insert_impl,
+    layout as leaf_layout_impl,
+    max_capacity as leaf_max_capacity_impl,
+    read_entries as leaf_read_entries_impl,
+    read_types as leaf_read_types_impl,
+    remove as leaf_remove_impl,
+    search as leaf_search_impl,
+    split_candidates as leaf_split_candidates_impl,
+    tag_type as leaf_tag_type_impl,
+    type_tag as leaf_type_tag_impl,
+    write_entries as leaf_write_entries_impl,
+};
+use @vesper/quarry-tree::steps::{
+    can_collapse_root as btree_can_collapse_root_impl,
+    descend_step as btree_descend_step_impl,
+    internal_sufficient_fill as btree_internal_sufficient_fill_impl,
+    latch_key as btree_latch_key_impl,
+    leaf_sufficient_fill as btree_leaf_sufficient_fill_impl,
+    pages_limit_exceeded as btree_pages_limit_exceeded_impl,
+    prev_leaf_anchor as btree_prev_leaf_anchor_impl,
+    sibling_pair as btree_sibling_pair_impl,
+    tree_depth_exceeded as btree_tree_depth_exceeded_impl,
+};
+use self::ddl::ddl_apply_q;
+use self::entry::{execute_q, set_rows_q};
+use self::gc::{
+    collectable as gc_collectable_impl,
+    ssi_dangerous as store_ssi_dangerous_impl,
+    ssi_prunable as store_ssi_prunable_impl,
+};
+use self::limits::{
+    db_limits_validate as db_limits_validate_impl,
+    device_aligned_request as device_aligned_request_impl,
+    device_splitmix_next as device_splitmix_next_impl,
+    pool_can_evict as pool_can_evict_impl,
+    pool_fix_check as pool_fix_check_impl,
+    pool_install_check as pool_install_check_impl,
+    pool_limits_validate as pool_limits_validate_impl,
+    pool_release_check as pool_release_check_impl,
+    pool_unpin_dirty_check as pool_unpin_dirty_check_impl,
+    pool_validate_pin_key as pool_validate_pin_key_impl,
+    store_limits_validate as store_limits_validate_impl,
+};
+use self::meta::{
+    fsm_decode as fsm_decode_impl,
+    fsm_encode as fsm_encode_impl,
+    meta_decode as meta_decode_impl,
+    meta_encode as meta_encode_impl,
+};
+use self::page::{
+    check_disk_route as page_check_disk_route_impl,
+    crc32c_bytes as page_crc32c_bytes_impl,
+    decode_header as page_decode_header_impl,
+    decode_slotted as page_decode_slotted_impl,
+    diff_ranges as page_diff_ranges_impl,
+    free_bytes as page_free_bytes_impl,
+    hdr_free_offset as page_hdr_free_offset_impl,
+    hdr_kind as page_hdr_kind_impl,
+    hdr_level as page_hdr_level_impl,
+    hdr_lsn as page_hdr_lsn_impl,
+    hdr_set_lsn as page_hdr_set_lsn_impl,
+    hdr_set_sibling as page_hdr_set_sibling_impl,
+    hdr_sibling as page_hdr_sibling_impl,
+    insert as page_insert_impl,
+    new_slotted as page_new_slotted_impl,
+    page_crc32c_table as page_crc32c_impl,
+    read_range as page_read_range_impl,
+    seal_page as page_seal_impl,
+    set_lsn as page_set_lsn_impl,
+    slot_count as page_slot_count_impl,
+    slot_range as page_slot_range_impl,
+    structure_route as page_structure_route_impl,
+    update as page_update_impl,
+    used_bytes as page_used_bytes_impl,
+    validate as page_validate_impl,
+};
+use self::paths::access_paths_q;
+use self::plan::{optimize_q, prepare_q};
+use self::store_log::{
+    header_decode as sl_header_decode,
+    header_encode as sl_header_encode,
+    record_decode as sl_record_decode,
+    record_encode as sl_record_encode,
+};
+use self::util::{ex, lim, raw};
+use self::vector::{
+    tile_arena_alloc as tile_arena_alloc_impl,
+    tile_cell_coords as tile_cell_coords_impl,
+    tile_cell_kind as tile_cell_kind_impl,
+    tile_hot_index as tile_hot_index_impl,
+    tile_push_slot as tile_push_slot_impl,
+    tile_set_null as tile_set_null_impl,
+    tile_shape as tile_shape_impl,
+    tile_word_cell as tile_word_cell_impl,
+    vaggregate_rows_q,
+    vexecute_q,
+};
+use self::wal::{
+    check_append_group as sl_check_append_group_impl,
+    check_reserve as wal_check_reserve_impl,
+    decode as wal_decode_impl,
+    decode_header as wal_decode_header_impl,
+    durable_clr_frame as durable_clr_frame_impl,
+    durable_insert_frame as durable_insert_frame_impl,
+    durable_update_frame as durable_update_frame_impl,
+    encode as wal_encode_impl,
+    encode_header as wal_encode_header_impl,
+    frame_header as wal_frame_header_impl,
+    prepare_append as wal_prepare_append_impl,
+    scan_frames as wal_scan_frames_impl,
+    scan_store_log_frames as sl_read_frames_impl,
+    sl_header_slot_offset as sl_header_slot_offset_impl,
+    sl_record_has_page as sl_record_has_page_impl,
+    sl_region_offset as sl_region_offset_impl,
+    sl_region_used as sl_region_used_impl,
+    wal_record_has_page as wal_record_has_page_impl,
+    wal_record_has_txn as wal_record_has_txn_impl,
+    wal_release as wal_release_impl,
+    wal_resume_next_lsn as wal_resume_next_lsn_impl,
+    wal_used as wal_used_impl,
+};
+
+// One SQL token. kind: Word 1 (a, b = pool range of the lowercase word),
+// Param 2 (same), Int 3 (a = the i64 bits), Text 4 (a, b = pool range),
+// Sym 5 (a = the ASCII byte), Op 6 (a = Cmp).
+pub copy struct Tok {
+    kind: u64,
+    a: u64,
+    b: u64,
+    // For a Word: its reserved keyword id (1 select .. 31 using, in the
+    // order of `keyword`), or 0.
+    kw: u64,
+}
+
+// One parsed (unchecked) expression. kind: Column 0 (a, b = qualifier range,
+// a = none when unqualified; c, d = name range), Param 1 (a, b = name),
+// Literal 2 (a = value tag, b, c = value words), Compare 3 (a = Cmp,
+// b, c = operands), And 4 and Or 5 (b, c), Not 6 (b), IsNull 7 (a = negated,
+// b = operand).
+pub copy struct Raw {
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+// A projection item: `expr` is none for `*`; the alias range has `aoff` none
+// when absent.
+pub copy struct Sel {
+    expr: u64,
+    aoff: u64,
+    alen: u64,
+}
+
+// A FROM or JOIN binding (kind is the JoinKind of a join, `on` its raw
+// condition).
+pub copy struct Bind {
+    kind: u64,
+    noff: u64,
+    nlen: u64,
+    aoff: u64,
+    alen: u64,
+    on: u64,
+}
+
+// A catalog table: name range and its columns `cols[start .. start + n]`.
+pub copy struct CTab {
+    noff: u64,
+    nlen: u64,
+    start: u64,
+    n: u64,
+}
+
+// A column or parameter definition. `used` marks referenced parameters.
+pub copy struct CCol {
+    noff: u64,
+    nlen: u64,
+    ty: u64,
+    nullable: bool,
+    used: bool,
+}
+
+pub fn ctab(noff: u64, nlen: u64, start: u64, n: u64) -> CTab {
+    CTab { noff, nlen, start, n }
+}
+
+pub fn ccol(noff: u64, nlen: u64, ty: u64, nullable: bool, used: bool) -> CCol {
+    CCol { noff, nlen, ty, nullable, used }
+}
+
+// A checked column identity (`BoundColumn`).
+pub copy struct BCol {
+    aoff: u64,
+    alen: u64,
+    coff: u64,
+    clen: u64,
+    binding: u64,
+    slot: u64,
+    ty: u64,
+    nullable: bool,
+}
+
+// A pool range.
+pub copy struct Rng {
+    off: u64,
+    len: u64,
+}
+
+// A logical plan node. kind: Scan 0 (a, b = table range, c = binding,
+// d = position of the slot words in `ex`, e = slot count, f/g = first/last
+// predicate link or none), Filter 1 (a = predicate position in `ex`,
+// b = input node), Join 2 (a = JoinKind, b = lhs, c = rhs, d = condition
+// position in `ex`).
+pub copy struct Node {
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+}
+
+// A scan predicate list link: the predicate position in `ex` and the next
+// link (or none).
+pub copy struct Link {
+    expr: u64,
+    next: u64,
+}
+
+// A value: tag and two payload words (see the header). F64 carries its bits
+// in `a`; Text and Bytes carry a pool range.
+pub copy struct Val {
+    t: u64,
+    a: u64,
+    b: u64,
+}
+
+// Access path statistics of one analyzed column (planner).
+pub copy struct Stat {
+    binding: u64,
+    slot: u64,
+    // Index name range, or none when the column has no index.
+    ioff: u64,
+    ilen: u64,
+    nonnull: u64,
+    distinct: u64,
+    // The column's analyzed values, sorted, at `vals[start .. start + n]`
+    // with their counts in `counts`.
+    start: u64,
+    n: u64,
+}
+
+// A sargable bound collected for one column during access selection.
+pub copy struct Bound {
+    has_lo: bool,
+    lo: Val,
+    lo_incl: bool,
+    has_hi: bool,
+    hi: Val,
+    hi_incl: bool,
+    // A bound value is NULL: the path yields no rows.
+    null: bool,
+    // A bound value is a parameter with no value at planning.
+    unknown: bool,
+    // Every bound came from an `=` predicate.
+    only_eq: bool,
+}
+
+// Everything one call needs, and its result.
+pub struct Q {
+    pub err: u64,
+    pub msg: ChunkSeq[u8],
+    pub words: ChunkSeq[u64],
+    pub pool: ChunkSeq[u8],
+    lim: ChunkSeq[u64],
+    toks: ChunkSeq[Tok],
+    pos: u64,
+    nodes: u64,
+    raw: ChunkSeq[Raw],
+    sels: ChunkSeq[Sel],
+    binds: ChunkSeq[Bind],
+    filter: u64,
+    tabs: ChunkSeq[CTab],
+    cols: ChunkSeq[CCol],
+    params: ChunkSeq[CCol],
+    bcols: ChunkSeq[BCol],
+    aliases: ChunkSeq[Rng],
+    nbindings: u64,
+    ex: ChunkSeq[u64],
+    plan: ChunkSeq[Node],
+    links: ChunkSeq[Link],
+    rows: ChunkSeq[u64],
+    work: u64,
+    brows: u64,
+    bbytes: u64,
+}
+
+// The row executor's and the access planner's state, kept out of `Q` so
+// that the front end and the optimizer do not allocate it: every sequence
+// costs an allocation and a free per call.
+pub struct D {
+    rowset: ChunkSeq[u64],
+    dtabs: ChunkSeq[CTab],
+    decls: ChunkSeq[CCol],
+    stats: ChunkSeq[Stat],
+    vals: ChunkSeq[Val],
+    counts: ChunkSeq[u64],
+}
+
+// The vectorized executor's state (vesper/src/vector.ves): the tuple
+// width, the batch size and the cumulative intermediate rows and bytes of
+// `join::Run`, the binding, table column and type of every slot, scratch
+// three-valued columns and the selection mask, and the inner-chain orders.
+pub struct V {
+    nb: u64,
+    batch: u64,
+    rows: u64,
+    bytes: u64,
+    sbind: ChunkSeq[u64],
+    scol: ChunkSeq[u64],
+    sty: ChunkSeq[u64],
+    tri: ChunkSeq[u8],
+    sel: ChunkSeq[u8],
+    orders: ChunkSeq[u64],
+    norders: u64,
+}
+
+// A materialized relation: `n` tuples of `nb` words, each the position in
+// the input of the row bound to that binding (or none: not bound, or
+// NULL-extended by an outer join). `mask` has a bit per binding present.
+pub struct Rel {
+    t: ChunkSeq[u64],
+    n: u64,
+    mask: u64,
+}
+
+// An evaluated expression over one batch. k: Scalar 0 (`v`), slot column 1
+// (`s` = slot), three-valued boolean column 2 (`s` = its offset in
+// `V::tri`: 0 false, 1 true, 2 NULL). `ty` is the operand's data type
+// (`ScalarType` index), none for a NULL scalar.
+pub copy struct Opd {
+    k: u64,
+    v: Val,
+    s: u64,
+    ty: u64,
+}
+
+// An aggregate accumulator (`Acc`). kind: Count 0, IntSum 1 (an i128 in
+// `lo`, `hi`; `unsigned` for a U64 column), FloatSum 2 (`fbits`), Extreme 3
+// (`best` when `has`; `max` for MAX). `agg` is the aggregate (CountRows 0,
+// Count 1, Sum 2, Min 3, Max 4) of output column `idx`.
+pub copy struct Acc {
+    kind: u64,
+    agg: u64,
+    idx: u64,
+    n: u64,
+    lo: u64,
+    hi: u64,
+    fbits: u64,
+    seen: bool,
+    unsigned: bool,
+    max: bool,
+    has: bool,
+    best: Val,
+}
+
+// Hash groups of a relation's join keys: `gid` per row (none for a NULL
+// key), per group its representative row, member count and the start of
+// its members (ascending rows) in `members`; `table` holds group ids by
+// key hash (open addressing, `size` a power of two).
+pub struct G {
+    gid: ChunkSeq[u64],
+    rep: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+    start: ChunkSeq[u64],
+    members: ChunkSeq[u64],
+    table: ChunkSeq[u64],
+    size: u64,
+}
+
+// The exported API. Each entry point is documented where it is implemented.
+
+pub fn ddl_apply(
+    in meta: Slice[u64],
+    in text: Slice[u8],
+    revision: u64,
+    in sql: Slice[u8],
+    in limits: Slice[u64],
+) -> Q {
+    ddl_apply_q(in meta, in text, revision, in sql, in limits)
+}
+
+pub fn optimize(in plan: Slice[u64]) -> Q {
+    optimize_q(in plan)
+}
+
+pub fn prepare(
+    in tabs: Slice[CTab],
+    in cols: Slice[CCol],
+    in meta: Slice[u64],
+    in text: Slice[u8],
+    in sql: Slice[u8],
+    in limits: Slice[u64],
+) -> Q {
+    prepare_q(in tabs, in cols, in meta, in text, in sql, in limits)
+}
+
+pub fn execute(in prog: Slice[u64], in text: Slice[u8]) -> Q {
+    execute_q(in prog, in text)
+}
+
+// The vectorized executor; see src/vector.ves.
+pub fn vexecute(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64]) -> Q {
+    vexecute_q(in prog, in text, in extra)
+}
+
+// Aggregates computed row by row; see src/vector.ves.
+pub fn vaggregate_rows(in prog: Slice[u64], in text: Slice[u8]) -> Q {
+    vaggregate_rows_q(in prog, in text)
+}
+
+pub fn set_rows(in prog: Slice[u64], in text: Slice[u8]) -> Q {
+    set_rows_q(in prog, in text)
+}
+
+pub fn access_paths(in prog: Slice[u64], in text: Slice[u8]) -> Q {
+    access_paths_q(in prog, in text)
+}
+
+pub fn page_validate(in b: Slice[u8], inout seen: Slice[u64]) -> u64 {
+    page_validate_impl(in b, inout seen)
+}
+
+pub fn page_used_bytes(in b: Slice[u8]) -> u64 {
+    page_used_bytes_impl(in b)
+}
+
+pub fn page_free_bytes(in b: Slice[u8]) -> u64 {
+    page_free_bytes_impl(in b)
+}
+
+pub fn page_slot_range(in b: Slice[u8], slot: u64, inout r#out: Slice[u64]) -> u64 {
+    page_slot_range_impl(in b, slot, inout r#out)
+}
+
+pub fn page_diff_ranges(in before: Slice[u8], in after: Slice[u8]) -> ChunkSeq[u64] {
+    page_diff_ranges_impl(in before, in after)
+}
+
+pub fn db_limits_validate(
+    pool_frames: u64,
+    max_pages: u64,
+    max_wal_bytes: u64,
+    max_active_txns: u64,
+) -> bool {
+    db_limits_validate_impl(pool_frames, max_pages, max_wal_bytes, max_active_txns)
+}
+
+pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
+    pool_limits_validate_impl(frames, pins)
+}
+
+pub fn pool_validate_pin_key(
+    key_pool: u64,
+    pool_owner: u64,
+    key_slot: u64,
+    slot_count: u64,
+    key_gen: u64,
+    slot_gen: u64,
+    frame_present: bool,
+    key_page_id: u64,
+    frame_page_id: u64,
+) -> u64 {
+    pool_validate_pin_key_impl(
+        key_pool,
+        pool_owner,
+        key_slot,
+        slot_count,
+        key_gen,
+        slot_gen,
+        frame_present,
+        key_page_id,
+        frame_page_id,
+    )
+}
+
+pub fn pool_unpin_dirty_check(
+    wal_lsn: u64,
+    page_lsn: u64,
+    is_modified: bool,
+    pins: u64,
+    has_dirty_lsn: bool,
+    dirty_lsn: u64,
+    inout first_lsn: Slice[u64],
+) -> u64 {
+    pool_unpin_dirty_check_impl(
+        wal_lsn,
+        page_lsn,
+        is_modified,
+        pins,
+        has_dirty_lsn,
+        dirty_lsn,
+        inout first_lsn,
+    )
+}
+
+pub fn pool_can_evict(shared_count: u64, has_exclusive: bool) -> bool {
+    pool_can_evict_impl(shared_count, has_exclusive)
+}
+
+pub fn pool_fix_check(
+    is_exclusive: bool,
+    shared_count: u64,
+    has_exclusive: bool,
+    pins: u64,
+    max_pins: u64,
+    next_serial: u64,
+    inout next_out: Slice[u64],
+) -> u64 {
+    pool_fix_check_impl(
+        is_exclusive,
+        shared_count,
+        has_exclusive,
+        pins,
+        max_pins,
+        next_serial,
+        inout next_out,
+    )
+}
+
+pub fn pool_install_check(
+    duplicate: bool,
+    free_slot_found: bool,
+    slot_gen: u64,
+    inout new_gen: Slice[u64],
+) -> u64 {
+    pool_install_check_impl(duplicate, free_slot_found, slot_gen, inout new_gen)
+}
+
+pub fn pool_release_check(has_pin: bool, pins: u64, inout remaining: Slice[u64]) -> u64 {
+    pool_release_check_impl(has_pin, pins, inout remaining)
+}
+
+pub fn device_aligned_request(offset: u64, len: u64) -> bool {
+    device_aligned_request_impl(offset, len)
+}
+
+pub fn device_splitmix_next(state: u64, inout out_state: Slice[u64]) -> u64 {
+    device_splitmix_next_impl(state, inout out_state)
+}
+
+pub fn gc_collectable(
+    in ts: Slice[u64],
+    in tomb: Slice[u64],
+    in snaps: Slice[u64],
+) -> ChunkSeq[u64] {
+    gc_collectable_impl(in ts, in tomb, in snaps)
+}
+
+pub fn store_ssi_dangerous(has_in: bool, has_out: bool, in neighbor_edges: Slice[u64]) -> bool {
+    store_ssi_dangerous_impl(has_in, has_out, in neighbor_edges)
+}
+
+pub fn store_ssi_prunable(
+    visible_ts: u64,
+    has_oldest: bool,
+    oldest: u64,
+    in done_pairs: Slice[u64],
+) -> ChunkSeq[u64] {
+    store_ssi_prunable_impl(visible_ts, has_oldest, oldest, in done_pairs)
+}
+
+pub fn store_limits_validate(
+    pool_frames: u64,
+    max_pages: u64,
+    log_region_bytes: u64,
+    max_active_txns: u64,
+    max_txn_writes: u64,
+    max_group_pages: u64,
+    checkpoint_step_pages: u64,
+    btree_fanout: u64,
+    leaf_max_versions: u64,
+) -> bool {
+    store_limits_validate_impl(
+        pool_frames,
+        max_pages,
+        log_region_bytes,
+        max_active_txns,
+        max_txn_writes,
+        max_group_pages,
+        checkpoint_step_pages,
+        btree_fanout,
+        leaf_max_versions,
+    )
+}
+
+pub fn page_insert(inout b: Slice[u8], in record: Slice[u8]) -> u64 {
+    page_insert_impl(inout b, in record)
+}
+
+pub fn page_update(
+    inout b: Slice[u8],
+    slot: u64,
+    in record: Slice[u8],
+    inout scratch: Slice[u8],
+) -> u64 {
+    page_update_impl(inout b, slot, in record, inout scratch)
+}
+
+pub fn wal_check_reserve(used: u64, reserved: u64, need: u64, reserve: u64, max_bytes: u64) -> u64 {
+    wal_check_reserve_impl(used, reserved, need, reserve, max_bytes)
+}
+
+pub fn wal_prepare_append(
+    seq: u64,
+    next_lsn: u64,
+    in payload: Slice[u8],
+    inout hdr: Slice[u8],
+) -> u64 {
+    wal_prepare_append_impl(seq, next_lsn, in payload, inout hdr)
+}
+
+pub fn sl_check_append_group(
+    in payload_lens: Slice[u64],
+    region_used: u64,
+    region_bytes: u64,
+    next_lsn: u64,
+) -> u64 {
+    sl_check_append_group_impl(in payload_lens, region_used, region_bytes, next_lsn)
+}
+
+pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
+    sl_region_offset_impl(region, region_bytes)
+}
+
+pub fn sl_header_slot_offset(hseq: u64) -> u64 {
+    sl_header_slot_offset_impl(hseq)
+}
+
+pub fn wal_encode(
+    tag: u64,
+    txn: u64,
+    prev: u64,
+    page: u64,
+    undo_next: u64,
+    slot: u64,
+    in b1: Slice[u8],
+    in b2: Slice[u8],
+    inout r#out: Slice[u8],
+) -> u64 {
+    wal_encode_impl(tag, txn, prev, page, undo_next, slot, in b1, in b2, inout r#out)
+}
+
+pub fn wal_decode(in payload: Slice[u8], inout meta: Slice[u64]) -> u64 {
+    wal_decode_impl(in payload, inout meta)
+}
+
+pub fn wal_decode_header(in h: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    wal_decode_header_impl(in h, inout r#out)
+}
+
+pub fn wal_encode_header(seq: u64, base_lsn: u64, inout r#out: Slice[u8]) {
+    wal_encode_header_impl(seq, base_lsn, inout r#out)
+}
+
+pub fn wal_frame_header(seq: u64, lsn: u64, in payload: Slice[u8], inout r#out: Slice[u8]) {
+    wal_frame_header_impl(seq, lsn, in payload, inout r#out)
+}
+
+pub fn wal_scan_frames(
+    in file: Slice[u8],
+    start: u64,
+    seq: u64,
+    expected: u64,
+    inout r#out: Slice[u64],
+) -> u64 {
+    wal_scan_frames_impl(in file, start, seq, expected, inout r#out)
+}
+
+// One level of the B+Tree descent (packages/vesper-quarry-tree/src/steps.ves); the state
+// words and result codes are documented there.
+pub fn btree_descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
+    btree_descend_step_impl(in b, inout st)
+}
+
+pub fn btree_latch_key(in b: Slice[u8], inout r#out: Slice[u64]) {
+    btree_latch_key_impl(in b, inout r#out)
+}
+
+pub fn btree_leaf_sufficient_fill(n: u64, cap: u64) -> bool {
+    btree_leaf_sufficient_fill_impl(n, cap)
+}
+
+pub fn btree_internal_sufficient_fill(keys: u64, fanout: u64) -> bool {
+    btree_internal_sufficient_fill_impl(keys, fanout)
+}
+
+pub fn btree_sibling_pair(i: u64, parent_keys: u64, inout r#out: Slice[u64]) {
+    btree_sibling_pair_impl(i, parent_keys, inout r#out)
+}
+
+pub fn btree_tree_depth_exceeded(depth: u64) -> bool {
+    btree_tree_depth_exceeded_impl(depth)
+}
+
+pub fn btree_pages_limit_exceeded(count: u64) -> bool {
+    btree_pages_limit_exceeded_impl(count)
+}
+
+pub fn btree_can_collapse_root(page_kind: u64, key_count: u64) -> bool {
+    btree_can_collapse_root_impl(page_kind, key_count)
+}
+
+pub fn btree_prev_leaf_anchor(in path: Slice[u64], inout out_anchor: Slice[u64]) -> bool {
+    btree_prev_leaf_anchor_impl(in path, inout out_anchor)
+}
+
+pub fn internal_route(in b: Slice[u8], rowid: u64, inv_ts: u64) -> u64 {
+    internal_route_impl(in b, rowid, inv_ts)
+}
+
+pub fn internal_check(in b: Slice[u8]) -> u64 {
+    internal_check_impl(in b)
+}
+
+pub fn internal_insert(inout b: Slice[u8], pos: u64, rowid: u64, inv_ts: u64, right: u64) {
+    internal_insert_impl(inout b, pos, rowid, inv_ts, right)
+}
+
+pub fn internal_remove(inout b: Slice[u8], i: u64) {
+    internal_remove_impl(inout b, i)
+}
+
+pub fn internal_build(
+    inout b: Slice[u8],
+    id: u64,
+    lvl: u64,
+    in children: Slice[u64],
+    in keys: Slice[u64],
+) {
+    internal_build_impl(inout b, id, lvl, in children, in keys)
+}
+
+pub fn internal_set_key(inout b: Slice[u8], i: u64, rowid: u64, inv_ts: u64) {
+    internal_set_key_impl(inout b, i, rowid, inv_ts)
+}
+
+// The B+Tree PAX leaf validation;
+// status codes in packages/vesper-quarry-tree/src/leaf.ves.
+pub fn leaf_check(
+    in b: Slice[u8],
+    inout seen: Slice[u8],
+    inout mask: Slice[u64],
+    inout cols: Slice[u64],
+) -> u64 {
+    leaf_check_impl(in b, inout seen, inout mask, inout cols)
+}
+
+pub fn leaf_search(in b: Slice[u8], dir: u64, keys: u64, rowid: u64, inv_ts: u64) -> u64 {
+    leaf_search_impl(in b, dir, keys, rowid, inv_ts)
+}
+
+pub fn leaf_garbage(in b: Slice[u8], dir: u64, in var_cols: Slice[u64]) -> u64 {
+    leaf_garbage_impl(in b, dir, in var_cols)
+}
+
+pub fn leaf_compact(
+    inout b: Slice[u8],
+    dir: u64,
+    end_off: u64,
+    in var_cols: Slice[u64],
+    inout scratch: Slice[u8],
+) {
+    leaf_compact_impl(inout b, dir, end_off, in var_cols, inout scratch)
+}
+
+pub fn leaf_max_capacity(in type_tags: Slice[u8]) -> u64 {
+    leaf_max_capacity_impl(in type_tags)
+}
+
+pub fn leaf_remove(
+    inout b: Slice[u8],
+    dir: u64,
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    end_off: u64,
+    in cols: Slice[u64],
+    pos: u64,
+) {
+    leaf_remove_impl(inout b, dir, used, keys, tomb, end_off, in cols, pos)
+}
+
+pub fn leaf_insert(
+    inout b: Slice[u8],
+    c: u64,
+    dir: u64,
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    end_off: u64,
+    in cols: Slice[u64],
+    in var_cols: Slice[u64],
+    inout scratch: Slice[u8],
+    pos: u64,
+    need: u64,
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+) -> u64 {
+    leaf_insert_impl(
+        inout b,
+        c,
+        dir,
+        used,
+        keys,
+        tomb,
+        end_off,
+        in cols,
+        in var_cols,
+        inout scratch,
+        pos,
+        need,
+        in flat,
+        in pool,
+    )
+}
+
+pub fn leaf_build(
+    inout b: Slice[u8],
+    id: u64,
+    in type_tags: Slice[u8],
+    n: u64,
+    max_entries: u64,
+    var_bytes: u64,
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+    inout cols: Slice[u64],
+) -> u64 {
+    leaf_build_impl(
+        inout b,
+        id,
+        in type_tags,
+        n,
+        max_entries,
+        var_bytes,
+        in flat,
+        in pool,
+        inout cols,
+    )
+}
+
+pub fn leaf_split_candidates(in sizes: Slice[u64], leaf_max: u64) -> ChunkSeq[u64] {
+    leaf_split_candidates_impl(in sizes, leaf_max)
+}
+
+pub fn internal_parts(in b: Slice[u8]) -> ChunkSeq[u64] {
+    internal_parts_impl(in b)
+}
+
+pub fn store_pages_format(inout b: Slice[u8], id: u64, kind: u64, level: u64) {
+    store_pages_format_impl(inout b, id, kind, level)
+}
+
+pub fn internal_child(in b: Slice[u8], i: u64) -> u64 {
+    internal_child_impl(in b, i)
+}
+
+pub fn internal_key(in b: Slice[u8], i: u64, inout r#out: Slice[u64]) {
+    internal_key_impl(in b, i, inout r#out)
+}
+
+pub fn store_pages_seal(inout b: Slice[u8]) {
+    page_seal_impl(inout b)
+}
+
+pub fn store_pages_check_disk_route(in b: Slice[u8], id: u64, inout dst: Slice[u64]) -> u64 {
+    page_check_disk_route_impl(in b, id, inout dst)
+}
+
+pub fn page_new_slotted(inout b: Slice[u8], page_id: u64, right_sibling: u64) {
+    page_new_slotted_impl(inout b, page_id, right_sibling)
+}
+
+pub fn page_decode_header(in b: Slice[u8], inout r#out: Slice[u64]) {
+    page_decode_header_impl(in b, inout r#out)
+}
+
+pub fn page_set_lsn(inout b: Slice[u8], lsn: u64) {
+    page_set_lsn_impl(inout b, lsn)
+}
+
+pub fn page_decode_slotted(in b: Slice[u8], inout seen: Slice[u64]) -> u64 {
+    page_decode_slotted_impl(in b, inout seen)
+}
+
+pub fn page_slot_count(in b: Slice[u8]) -> u64 {
+    page_slot_count_impl(in b)
+}
+
+pub fn page_read_range(in b: Slice[u8], slot: u64, inout r#out: Slice[u64]) -> u64 {
+    page_read_range_impl(in b, slot, inout r#out)
+}
+
+pub fn store_pages_type_tag(scalar_type: u64) -> u64 {
+    leaf_type_tag_impl(scalar_type)
+}
+
+pub fn store_pages_tag_type(tag: u64) -> u64 {
+    leaf_tag_type_impl(tag)
+}
+
+pub fn store_pages_lsn(in b: Slice[u8]) -> u64 {
+    page_hdr_lsn_impl(in b)
+}
+
+pub fn store_pages_set_lsn(inout b: Slice[u8], lsn: u64) {
+    page_hdr_set_lsn_impl(inout b, lsn)
+}
+
+pub fn store_pages_kind(in b: Slice[u8]) -> u64 {
+    page_hdr_kind_impl(in b)
+}
+
+pub fn store_pages_level(in b: Slice[u8]) -> u64 {
+    page_hdr_level_impl(in b)
+}
+
+pub fn store_pages_sibling(in b: Slice[u8]) -> u64 {
+    page_hdr_sibling_impl(in b)
+}
+
+pub fn store_pages_set_sibling(inout b: Slice[u8], id: u64) {
+    page_hdr_set_sibling_impl(inout b, id)
+}
+
+pub fn store_pages_free_offset(in b: Slice[u8]) -> u64 {
+    page_hdr_free_offset_impl(in b)
+}
+
+pub fn wal_used(end_offset: u64, buf_len: u64) -> u64 {
+    wal_used_impl(end_offset, buf_len)
+}
+
+pub fn wal_release(reserved: u64, bytes: u64) -> u64 {
+    wal_release_impl(reserved, bytes)
+}
+
+pub fn wal_resume_next_lsn(base_lsn: u64, record_count: u64) -> u64 {
+    wal_resume_next_lsn_impl(base_lsn, record_count)
+}
+
+pub fn sl_region_used(cur_end: u64, buf_len: u64) -> u64 {
+    sl_region_used_impl(cur_end, buf_len)
+}
+
+pub fn wal_record_has_txn(tag: u64) -> bool {
+    wal_record_has_txn_impl(tag)
+}
+
+pub fn wal_record_has_page(tag: u64) -> bool {
+    wal_record_has_page_impl(tag)
+}
+
+pub fn sl_record_has_page(tag: u64) -> bool {
+    sl_record_has_page_impl(tag)
+}
+
+pub fn leaf_layout(in type_tags: Slice[u8], c: u64, inout dst: Slice[u64]) {
+    leaf_layout_impl(in type_tags, c, inout dst)
+}
+
+pub fn leaf_entry_bytes(in type_tags: Slice[u8], var_len: u64) -> u64 {
+    leaf_entry_bytes_impl(in type_tags, var_len)
+}
+
+pub fn leaf_read_types(in b: Slice[u8], inout tags: Slice[u8]) -> u64 {
+    leaf_read_types_impl(in b, inout tags)
+}
+
+pub fn page_crc32c(in b: Slice[u8]) -> u64 {
+    page_crc32c_impl(in b)
+}
+
+pub fn page_crc32c_bytes(in b: Slice[u8]) -> u64 {
+    page_crc32c_bytes_impl(in b)
+}
+
+// Word `idx` of the CRC32C slicing-by-8 tables (0 past the end).
+pub fn page_crc_table_word(idx: u64) -> u64 {
+    page_crc_table_word_impl(idx)
+}
+
+pub fn page_structure_route(in b: Slice[u8], id: u64, inout dst: Slice[u64]) -> u64 {
+    page_structure_route_impl(in b, id, inout dst)
+}
+
+pub fn leaf_write_entries(
+    inout b: Slice[u8],
+    used: u64,
+    keys: u64,
+    tomb: u64,
+    in cols: Slice[u64],
+    in slots: Slice[u64],
+    in flat: Slice[u64],
+    in pool: Slice[u8],
+    top: u64,
+) -> u64 {
+    leaf_write_entries_impl(inout b, used, keys, tomb, in cols, in slots, in flat, in pool, top)
+}
+
+pub fn leaf_read_entries(
+    in b: Slice[u8],
+    dir: u64,
+    keys: u64,
+    tomb: u64,
+    in cols: Slice[u64],
+    n: u64,
+    inout r#out: Slice[u64],
+) {
+    leaf_read_entries_impl(in b, dir, keys, tomb, in cols, n, inout r#out)
+}
+
+pub fn store_log_record_encode(
+    in meta: Slice[u64],
+    in ranges_meta: Slice[u64],
+    in data: Slice[u8],
+    inout r#out: Slice[u8],
+) {
+    sl_record_encode(in meta, in ranges_meta, in data, inout r#out)
+}
+
+pub fn store_log_record_decode(
+    in payload: Slice[u8],
+    inout out_hdr: Slice[u64],
+    inout out_ranges: Slice[u64],
+) -> u64 {
+    sl_record_decode(in payload, inout out_hdr, inout out_ranges)
+}
+
+pub fn store_log_header_encode(in fields: Slice[u64], inout r#out: Slice[u8]) {
+    sl_header_encode(in fields, inout r#out)
+}
+
+pub fn store_log_header_decode(in h: Slice[u8], inout out_fields: Slice[u64]) -> u64 {
+    sl_header_decode(in h, inout out_fields)
+}
+
+pub fn store_log_read_frames(
+    in file: Slice[u8],
+    gen: u64,
+    base: u64,
+    inout r#out: Slice[u64],
+) -> u64 {
+    sl_read_frames_impl(in file, gen, base, inout r#out)
+}
+
+pub fn meta_encode(
+    inout b: Slice[u8],
+    in hdr: Slice[u64],
+    in tables: Slice[u64],
+    in cols: Slice[u64],
+    in indexes: Slice[u64],
+    in names: Slice[u8],
+) -> u64 {
+    meta_encode_impl(inout b, in hdr, in tables, in cols, in indexes, in names)
+}
+
+pub fn meta_decode(
+    in b: Slice[u8],
+    inout out_hdr: Slice[u64],
+    inout out_tables: Slice[u64],
+    inout out_cols: Slice[u64],
+    inout out_indexes: Slice[u64],
+) -> u64 {
+    meta_decode_impl(in b, inout out_hdr, inout out_tables, inout out_cols, inout out_indexes)
+}
+
+pub fn fsm_encode(inout b: Slice[u8], in pages: Slice[u64]) {
+    fsm_encode_impl(inout b, in pages)
+}
+
+pub fn fsm_decode(
+    in b: Slice[u8],
+    inout out_pages: Slice[u64],
+    inout out_count: Slice[u64],
+) -> u64 {
+    fsm_decode_impl(in b, inout out_pages, inout out_count)
+}
+
+pub fn index_prefix(tag: u64, word: u64, in bytes: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    index_prefix_impl(tag, word, in bytes, inout r#out)
+}
+
+pub fn index_compare(
+    tag_a: u64,
+    word_a: u64,
+    in bytes_a: Slice[u8],
+    tag_b: u64,
+    word_b: u64,
+    in bytes_b: Slice[u8],
+) -> u64 {
+    index_compare_impl(tag_a, word_a, in bytes_a, tag_b, word_b, in bytes_b)
+}
+
+pub fn vector_tile_shape(
+    in col_tags: Slice[u8],
+    inout places_out: Slice[u64],
+    inout counts_out: Slice[u64],
+) {
+    tile_shape_impl(in col_tags, inout places_out, inout counts_out)
+}
+
+pub fn vector_tile_cell_coords(
+    row: u64,
+    len: u64,
+    col: u64,
+    col_count: u64,
+    inout coords: Slice[u64],
+) -> u64 {
+    tile_cell_coords_impl(row, len, col, col_count, inout coords)
+}
+
+pub fn vector_tile_cell_kind(null_mask: u64, lane: u64, place_kind: u64, col_tag: u64) -> u64 {
+    tile_cell_kind_impl(null_mask, lane, place_kind, col_tag)
+}
+
+pub fn vector_tile_push_slot(len: u64, used: u64, tile_count: u64, inout slot_out: Slice[u64]) {
+    tile_push_slot_impl(len, used, tile_count, inout slot_out)
+}
+
+pub fn vector_tile_arena_alloc(arena_len: u64) -> bool {
+    tile_arena_alloc_impl(arena_len)
+}
+
+pub fn vector_tile_set_null(null_mask: u64, lane: u64) -> u64 {
+    tile_set_null_impl(null_mask, lane)
+}
+
+pub fn vector_tile_hot_index(
+    col: u64,
+    place_count: u64,
+    place_kind: u64,
+    place_idx: u64,
+    inout idx_out: Slice[u64],
+) -> bool {
+    tile_hot_index_impl(col, place_count, place_kind, place_idx, inout idx_out)
+}
+
+pub fn vector_tile_word_cell(in w: Slice[u64], text_len: u64, inout cell_out: Slice[u64]) -> u64 {
+    tile_word_cell_impl(in w, text_len, inout cell_out)
+}
+
+pub fn durable_clr_frame(image_len: u64) -> u64 {
+    durable_clr_frame_impl(image_len)
+}
+
+pub fn durable_insert_frame(image_len: u64) -> u64 {
+    durable_insert_frame_impl(image_len)
+}
+
+pub fn durable_update_frame(before_len: u64, image_len: u64) -> u64 {
+    durable_update_frame_impl(before_len, image_len)
+}

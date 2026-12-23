@@ -26,6 +26,14 @@
 
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    empty_slots,
+    push_slot,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
@@ -264,7 +272,7 @@ pub struct ForeignFacts {
     n: ChunkSeq[u64],
     words: ChunkSeq[u64],
     // Maps callee symbol id to row index (or NONE64).
-    by_name: ChunkSeq[u64],
+    by_name: RowSlots,
 }
 
 pub fn foreign_facts_none() -> ForeignFacts {
@@ -274,7 +282,7 @@ pub fn foreign_facts_none() -> ForeignFacts {
         a: ChunkSeq::new[u64](),
         n: ChunkSeq::new[u64](),
         words: ChunkSeq::new[u64](),
-        by_name: ChunkSeq::new[u64](),
+        by_name: empty_slots(0),
     }
 }
 
@@ -304,11 +312,11 @@ pub fn read_foreign_facts(
         let callee_sym = read_text(inout reader, in bytes, inout names);
         facts.callee.push(callee_sym);
         let idx = widen_u64(callee_sym);
-        while facts.by_name.len() <= idx {
-            facts.by_name.push(NONE64);
+        while slot_count(in facts.by_name) <= idx {
+            push_slot(inout facts.by_name);
         }
-        if u64_at(in facts.by_name, idx) == NONE64 {
-            let _ok = facts.by_name.try_set(idx, k);
+        if slot_row(in facts.by_name, idx).is_none() {
+            set_slot(inout facts.by_name, idx, k);
         }
         facts.symbol.push(read_text(inout reader, in bytes, inout names));
         let n = reader.word(in bytes);
@@ -322,13 +330,9 @@ pub fn read_foreign_facts(
 }
 
 impl ForeignFacts {
-    // The row of callee `name`, or NONE64.
-    pub fn row(in self, name: u32) -> u64 {
-        let idx = widen_u64(name);
-        if idx >= self.by_name.len() {
-            return NONE64;
-        }
-        u64_at(in self.by_name, idx)
+    // The row of callee `name`, if it has one.
+    pub fn row(in self, name: u32) -> Option[u64] {
+        slot_row(in self.by_name, widen_u64(name))
     }
 
     pub fn word(in self, row: u64, k: u64) -> u64 {
@@ -337,8 +341,10 @@ impl ForeignFacts {
 
     // Copying a borrowed UTF-16 pointer creates an owned sequence.
     pub fn copies_wide_result(in self, name: u32) -> bool {
-        let row = self.row(name);
-        if row == NONE64 || u64_at(in self.n, row) == 0 {
+        let Option::Some(row) = self.row(name) else {
+            return false;
+        };
+        if u64_at(in self.n, row) == 0 {
             return false;
         }
         let call = self.word(row, 0);
@@ -370,8 +376,10 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
-        let row = self.foreign.row(n32(self.program.op(i.a)));
-        if row == NONE64 || u64_at(in self.foreign.n, row) == 0 {
+        let Option::Some(row) = self.foreign.row(n32(self.program.op(i.a))) else {
+            return false;
+        };
+        if u64_at(in self.foreign.n, row) == 0 {
             return false;
         }
         let call = self.foreign.word(row, 0);
@@ -1063,7 +1071,7 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))).is_none() {
                     continue;
                 }
                 let nargs = self.program.op(inc(i.a));

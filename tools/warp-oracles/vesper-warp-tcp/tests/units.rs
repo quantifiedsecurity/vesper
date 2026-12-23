@@ -1,5 +1,4 @@
-//! Unit tests of seq, rtt, cc and wire, written against the public API (see
-//! docs/maintenance/porting-a-crate.md, "The unit-test rule").
+//! Unit tests of seq, rtt, cc and wire, written against the public API.
 
 use vesper_warp_tcp::cc::{
     AckedPacket, CongestionController, CongestionEvent, LostPacket, NewReno,

@@ -37,7 +37,9 @@ use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
+use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::lent_state::lent_state_source;
+use @vesper/check-diagnostics::match_writes::{MatchWrites, has_writable_match, match_writes_source};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::source_contracts::contract_erased;
@@ -1130,11 +1132,16 @@ fn lowering_module_of(
         Option::Some(t) => t,
         Option::None => return Lowering::LowerDeclined,
     };
-    // For the Lean extraction, a generator with a callback parameter is
-    // modelled first-order (its frame cannot hold an effectful function
-    // value), and what a lent `inout` callback changes is passed explicitly
-    // (Lean has no captured places).
+    // For the Lean extraction, the writes of a `match inout` arm are spelled
+    // out, a generator with a callback parameter is modelled first-order (its
+    // frame cannot hold an effectful function value), and what a lent `inout`
+    // callback changes is passed explicitly (Lean has no captured places).
     let text = if model_callbacks {
+        let text = match match_writes_source(in text.as_str()) {
+            MatchWrites::Unwritten => text,
+            MatchWrites::Explicit(explicit) => explicit,
+            MatchWrites::Unmodelled => return Lowering::LowerDeclined,
+        };
         let text = match callback_source(in text.as_str()) {
             Option::Some(modelled) => modelled,
             Option::None => text,
@@ -1282,7 +1289,9 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         Lowering::LowerDeclined => return declined(inout s, WHY_LEAN_LOWERING_DECLINED),
     };
     let generators = has_generator(in parsed);
-    if generators && s.vsys {
+    // The extraction copies the value a `match inout` arm binds, so a write
+    // that is not spelled out would be lost: refuse it.
+    if (generators && s.vsys) || has_writable_match(in parsed) {
         return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
     }
     // A linear generator's frame holds its owned values in `Option` captures
@@ -1331,7 +1340,7 @@ fn pact_lean_words(in s: HostSession) -> PactLean {
         Option::Some(a) => a,
         Option::None => return PactLean::PactNone,
     };
-    if !has_generator(in parsed) {
+    if !has_generator(in parsed) || has_writable_match(in parsed) {
         return PactLean::PactNone;
     }
     let lowered = match lower_shells(in text.as_str(), sink parsed) {
@@ -1573,6 +1582,22 @@ fn front_end_run(
     }
 }
 
+// A source file that uses destination holes, with their operations declared
+// (@vesper/check-diagnostics, `holes`), and its parse.
+fn hole_module(in s: HostSession) -> Option[(String, Ast)] {
+    if s.packaged {
+        return Option::None;
+    }
+    let source = session_text(in s)?;
+    match expand_holes(in source.as_str()) {
+        HoleExpansion::HolesExpanded(text) => {
+            let parsed = session_ast(in s, in text.as_str())?;
+            Option::Some((text, parsed))
+        },
+        _ => Option::None,
+    }
+}
+
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
@@ -1583,21 +1608,31 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
             Option::None => pact_single_file_run(in s),
         }
     };
+    // The optimizer knows nothing of hole slots, so a module with holes runs
+    // as written.
+    let mut holes = false;
     let (text, parsed, run) = match elaborated {
         Option::Some(run) => run,
-        Option::None => {
-            let (text, parsed) = match lowering_module(in s) {
-                Lowering::LowerModule(text, parsed) => (text, parsed),
-                Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-                Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
-            };
-            if has_generator(in parsed) {
-                let run = run_lowering_lowered_of(in text.as_str(), in parsed);
-                (text, parsed, run)
-            } else {
+        Option::None => match hole_module(in s) {
+            Option::Some((text, parsed)) => {
+                holes = true;
                 let run = run_lowering_of(in text.as_str(), in parsed);
                 front_end_run(sink text, sink parsed, sink run)
-            }
+            },
+            Option::None => {
+                let (text, parsed) = match lowering_module(in s) {
+                    Lowering::LowerModule(text, parsed) => (text, parsed),
+                    Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+                    Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+                };
+                if has_generator(in parsed) {
+                    let run = run_lowering_lowered_of(in text.as_str(), in parsed);
+                    (text, parsed, run)
+                } else {
+                    let run = run_lowering_of(in text.as_str(), in parsed);
+                    front_end_run(sink text, sink parsed, sink run)
+                }
+            },
         },
     };
     // The collected world gives the entry's error; a module it declines (an
@@ -1643,7 +1678,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     if l.skipped != 0 {
         return declined(inout s, WHY_RUN_LOWER_SKIPPED);
     }
-    if s.ir_optimize {
+    if s.ir_optimize && !holes {
         // A world with the `Box` prelude keeps its IR as lowered, as under
         // `vesper test`: the optimizer needs `@fip` facts the evaluator has no
         // use for.

@@ -1,0 +1,604 @@
+// A test that calls a statically linked library runs as a program of its
+// own: the evaluator does not link package objects, `vesper build` does. The
+// package is copied to a scratch directory, the test block holding the test
+// is opened into its module, a `main` that runs the one test is added, and
+// the copy is built and run under a time limit.
+
+use @vesper-std/env::{current_exe_bytes, var};
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    create_dir_all_path,
+    create_dir_mode,
+    is_file_path,
+    kind_dir,
+    process_id,
+    read_path,
+    remove_dir_all,
+    write_path,
+};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/process::{
+    ProcCommand,
+    arg,
+    arg_bytes,
+    capture,
+    command_path,
+    monotonic_nanos,
+    null,
+    release,
+    spawn,
+    stderr,
+    stderr_stream,
+    stdin_stream,
+    stdio,
+    stdout,
+    stdout_stream,
+    success,
+};
+use self::evaluate::Outcome;
+
+const SCRATCH_VARIABLE: Str = "TMPDIR";
+const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
+const SCRATCH_DEFAULT: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "/vesper-test-";
+const PRIVATE_MODE: u32 = 448; // 0700
+const PACKAGE_DIRECTORY: Str = "/package";
+const PROGRAM: Str = "/program";
+const MANIFEST: Str = "Loom.toml";
+const ROOT_LIBRARY: Str = "src/lib.ves";
+const ROOT_MAIN: Str = "src/main.ves";
+const SOURCE_PREFIX: Str = "src/";
+const SOURCE_SUFFIX: Str = ".ves";
+const SKIPPED_TARGET: Str = "target";
+const SKIPPED_BAZEL_PREFIX: Str = "bazel-";
+const BUILD: Str = "build";
+const OUTPUT_OPTION: Str = "-o";
+const PATH_KEY: Str = "path = \"";
+const PARENT: Str = "..";
+const TEST_OPENING: Str = "test {";
+const BLOCK_CLOSING: Str = "}";
+const MAIN_FUNCTION: Str = "fn main(";
+const RENAMED_MAIN: Str = "fn vesper_program_main(";
+const ENTRY: Str = "vesper_test_entry";
+const EFFECT_KEYWORD: Str = "eff ";
+const RETURN_ARROW: Str = "->";
+const BOOL_RESULT: Str = "bool";
+const RESULT_PREFIX: Str = "Result[";
+const DIAGNOSTIC_MARK: Str = "[E";
+// What `vesper build` says of a package it builds without a check.
+const UNCHECKED_MARK: Str = "building it unchecked";
+
+const BUILD_LIMIT_MS: u64 = 900000;
+const RUN_LIMIT_MS: u64 = 60000;
+const MAX_TREE_DEPTH: u64 = 64;
+// The test's program exits with this when the test fails.
+const FAILED_EXIT: i64 = 1;
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const DASH: u8 = 45;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+
+const NO_SCRATCH: Str = "the native run cannot write its scratch directory";
+const NO_COPY: Str = "the native run cannot copy the package";
+const NO_TEST: Str = "the native run does not find the test in its source";
+const UNSUPPORTED_SIGNATURE: Str = "the native run takes a test with no parameters that returns nothing, `bool` or `Result`";
+const BUILD_FAILED: Str = "the native build failed";
+const NO_START: Str = "the built test does not start";
+const RETURNED_FALSE: Str = "the test returned false or `Err`";
+const TIMED_OUT: Str = "the test did not finish within 60 seconds";
+const CRASHED: Str = "the test program did not exit cleanly";
+const PASSED: Str = "ok";
+const UNCHECKED_NOTE: Str = "built unchecked: the check declines this package";
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn matches_at(in text: Slice[u8], at: u64, in want: Slice[u8]) -> bool {
+    if at +% want.len() > text.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if byte(in text, at +% i) != byte(in want, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(in text: Slice[u8], from: u64, in want: Slice[u8]) -> Option[u64] {
+    for at in from..text.len() {
+        if matches_at(in text, at, in want) {
+            return Option::Some(at);
+        }
+    }
+    Option::None
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    a.len() == b.len() && matches_at(in a, 0, in b)
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    matches_at(in text, 0, in prefix.as_bytes())
+}
+
+fn trimmed(in text: Slice[u8]) -> Slice[u8] {
+    let mut from: u64 = 0;
+    let mut to = text.len();
+    while from < to && (byte(in text, from) == SPACE || byte(in text, from) == NEWLINE) {
+        from = from +% 1;
+    }
+    while to > from && (byte(in text, to -% 1) == SPACE || byte(in text, to -% 1) == NEWLINE) {
+        to = to -% 1;
+    }
+    text[from..to]
+}
+
+fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in dir);
+    path.push(SLASH);
+    path.extend(in name);
+    path
+}
+
+fn joined(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    join(in dir, in name.as_bytes())
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL {
+        push_decimal(inout r#out, n / DECIMAL);
+    }
+    r#out.push(wrapping_u8((n % DECIMAL) +% DIGIT_ZERO));
+}
+
+// A new private directory under `TMPDIR`, `TEMP` or `/tmp`.
+fn scratch_new() -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut path = ChunkSeq::new[u8]();
+    match var(in SCRATCH_VARIABLE) {
+        Option::Some(v) => path.extend(in v.as_bytes()),
+        Option::None => match var(in SCRATCH_VARIABLE_WINDOWS) {
+            Option::Some(v) => path.extend(in v.as_bytes()),
+            Option::None => path.extend(in SCRATCH_DEFAULT.as_bytes()),
+        },
+    }
+    path.extend(in SCRATCH_PREFIX.as_bytes());
+    push_decimal(inout path, widen_u64(process_id()));
+    path.push(DASH);
+    push_decimal(inout path, monotonic_nanos().unwrap_or(0));
+    let Option::Some(name) = String::from_utf8(in path.as_slice()) else {
+        return Option::None;
+    };
+    let made = handle Fail[IoError] in {
+        create_dir_mode(in name.as_str(), PRIVATE_MODE);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if made {
+        Option::Some(path)
+    } else {
+        Option::None
+    }
+}
+
+fn scratch_remove(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in name.as_str());
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}
+
+fn skipped(in name: Slice[u8]) -> bool {
+    byte(in name, 0) == DOT
+        || same_bytes(in name, in SKIPPED_TARGET.as_bytes())
+        || starts_with(in name, in SKIPPED_BAZEL_PREFIX)
+}
+
+// Copy the files below `from` to `to`, but not hidden entries, `target` or
+// `bazel-*`.
+fn copy_tree(in from: Slice[u8], in to: Slice[u8], depth: u64) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all_path(in to);
+    let level = list_dir_path(in from);
+    for i in 0..entry_count(in level) {
+        let name = level.bytes.as_slice()[entry_start(in level, i)..entry_end(in level, i)];
+        if skipped(in name) {
+            continue;
+        }
+        let source = join(in from, in name);
+        let target = join(in to, in name);
+        if entry_kind(in level, i) == kind_dir() {
+            if depth < MAX_TREE_DEPTH {
+                copy_tree(in source.as_slice(), in target.as_slice(), depth +% 1);
+            }
+        } else if is_file_path(in source.as_slice()) {
+            let data = read_path(in source.as_slice());
+            write_path(in target.as_slice(), in data.as_slice());
+        }
+    }
+}
+
+// The manifest with each `path = "..."` that leaves the package (`..`)
+// rooted at `root`, so the copy finds the same dependencies.
+fn rooted_manifest(in text: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8] {
+    let key = PATH_KEY.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut kept: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        match find(in text, at, in key) {
+            Option::None => break,
+            Option::Some(found) => {
+                let value = found +% key.len();
+                if matches_at(in text, value, in PARENT.as_bytes()) {
+                    r#out.extend(in text[kept..value]);
+                    r#out.extend(in root);
+                    r#out.push(SLASH);
+                    kept = value;
+                }
+                at = value;
+            },
+        };
+    }
+    r#out.extend(in text[kept..text.len()]);
+    r#out
+}
+
+// The line that starts at `from`, without its newline.
+fn line_at(in text: Slice[u8], from: u64) -> (Slice[u8], u64) {
+    let mut end = from;
+    while end < text.len() && byte(in text, end) != NEWLINE {
+        end = end +% 1;
+    }
+    (text[from..end], end +% 1)
+}
+
+// The formatted `test { ... }` block around `at`, as the offsets of its
+// opening and closing lines: both stand at the start of a line.
+fn test_block_around(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
+    let mut from: u64 = 0;
+    let mut opening: Option[u64] = Option::None;
+    while from < text.len() {
+        let (line, next) = line_at(in text, from);
+        if same_bytes(in line, in TEST_OPENING.as_bytes()) && from < at {
+            opening = Option::Some(from);
+        }
+        if same_bytes(in line, in BLOCK_CLOSING.as_bytes()) && from > at {
+            return match opening {
+                Option::Some(start) => Option::Some((start, from)),
+                Option::None => Option::None,
+            };
+        }
+        from = next;
+    }
+    Option::None
+}
+
+// What a test function's header says about running it.
+struct Signature {
+    returned: ChunkSeq[u8],
+    effects: ChunkSeq[u8],
+}
+
+// The signature of `fn name()` declared at `at`: none when it takes
+// parameters or has no body.
+fn signature_after(in text: Slice[u8], at: u64) -> Option[Signature] {
+    if byte(in text, at) != CLOSE_PAREN {
+        return Option::None;
+    }
+    let mut depth: u64 = 0;
+    let mut end = at +% 1;
+    while end < text.len() {
+        let c = byte(in text, end);
+        if c == OPEN_BRACKET {
+            depth = depth +% 1;
+        } else if c == CLOSE_BRACKET {
+            depth = depth -% 1;
+        } else if c == OPEN_BRACE && depth == 0 {
+            break;
+        }
+        end = end +% 1;
+    }
+    let header = text[(at +% 1)..end];
+    let effects_at = find(in header, 0, in EFFECT_KEYWORD.as_bytes()).unwrap_or(header.len());
+    let mut effects = ChunkSeq::new[u8]();
+    effects.extend(in trimmed(in header[effects_at..header.len()]));
+    let leading = trimmed(in header[0..effects_at]);
+    let mut returned = ChunkSeq::new[u8]();
+    if starts_with(in leading, in RETURN_ARROW) {
+        let arrow = RETURN_ARROW.as_bytes().len();
+        returned.extend(in trimmed(in leading[arrow..leading.len()]));
+    }
+    Option::Some(Signature { returned, effects })
+}
+
+// `body` of an entry that exits 0 when the test `name` passes.
+fn entry_body(inout r#out: ChunkSeq[u8], in name: Slice[u8], in returned: Slice[u8]) -> bool {
+    if returned.is_empty() {
+        r#out.extend(in "    ".as_bytes());
+        r#out.extend(in name);
+        r#out.extend(in "();\n    0\n".as_bytes());
+    } else if same_bytes(in returned, in BOOL_RESULT.as_bytes()) {
+        r#out.extend(in "    if ".as_bytes());
+        r#out.extend(in name);
+        r#out.extend(in "() { 0 } else { 1 }\n".as_bytes());
+    } else if starts_with(in returned, in RESULT_PREFIX) {
+        r#out.extend(in "    match ".as_bytes());
+        r#out.extend(in name);
+        r#out.extend(in "() {\n        Result::Ok(_) => 0,\n".as_bytes());
+        r#out.extend(in "        Result::Err(_) => 1,\n    }\n".as_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn function_header(inout r#out: ChunkSeq[u8], in name: Str, in effects: Slice[u8]) {
+    r#out.extend(in "\npub fn ".as_bytes());
+    r#out.extend(in name.as_bytes());
+    r#out.extend(in "() -> u64 ".as_bytes());
+    r#out.extend(in effects);
+    r#out.extend(in " {\n".as_bytes());
+}
+
+// The module path of the source `display` below the package root
+// (`src/a/b.ves` is `a::b`).
+fn module_path(in display: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    let from = SOURCE_PREFIX.as_bytes().len();
+    let to = display.len() -% SOURCE_SUFFIX.as_bytes().len();
+    for i in from..to {
+        let c = byte(in display, i);
+        if c == SLASH {
+            path.extend(in "::".as_bytes());
+        } else {
+            path.push(c);
+        }
+    }
+    path
+}
+
+// `text` with every top-level `fn main(` renamed, so the added one is the
+// only one.
+fn without_main(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let want = MAIN_FUNCTION.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut kept: u64 = 0;
+    let mut at: u64 = 0;
+    loop {
+        match find(in text, at, in want) {
+            Option::None => break,
+            Option::Some(found) => {
+                r#out.extend(in text[kept..found]);
+                r#out.extend(in RENAMED_MAIN.as_bytes());
+                kept = found +% want.len();
+                at = kept;
+            },
+        };
+    }
+    r#out.extend(in text[kept..text.len()]);
+    r#out
+}
+
+// How the source declares the function `name`, up to its parameters.
+fn declaration_of(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut declared = ChunkSeq::new[u8]();
+    declared.extend(in "fn ".as_bytes());
+    declared.extend(in name);
+    declared.push(OPEN_PAREN);
+    declared
+}
+
+// Write the program that runs test `name` of the source `display` into the
+// copy at `copy`: why not, when it cannot.
+fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Option[Str]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let module_file = join(in copy, in display);
+    let source = read_path(in module_file.as_slice());
+    let declared = declaration_of(in name);
+    let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
+        return Option::Some(NO_TEST);
+    };
+    let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
+        return Option::Some(UNSUPPORTED_SIGNATURE);
+    };
+    let Option::Some((opening, closing)) = test_block_around(in source.as_slice(), at) else {
+        return Option::Some(NO_TEST);
+    };
+    // The opening and closing lines become blank, so lines keep their
+    // numbers.
+    let mut opened = ChunkSeq::new[u8]();
+    opened.extend(in source.as_slice()[0..opening]);
+    opened.extend(in source.as_slice()[(opening +% TEST_OPENING.as_bytes().len())..closing]);
+    opened.extend(in source.as_slice()[(closing +% BLOCK_CLOSING.as_bytes().len())..source.len()]);
+    let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
+    let is_binary = same_bytes(in display, in ROOT_MAIN.as_bytes());
+    let in_root = is_library || is_binary;
+    let mut module = without_main(in opened.as_slice());
+    function_header(inout module, in ENTRY, in signature.effects.as_slice());
+    if !entry_body(inout module, in name, in signature.returned.as_slice()) {
+        return Option::Some(UNSUPPORTED_SIGNATURE);
+    }
+    module.extend(in "}\n".as_bytes());
+    write_path(in module_file.as_slice(), in module.as_slice());
+    let binary_root = joined(in copy, in ROOT_MAIN);
+    let root_display = if is_file_path(in binary_root.as_slice()) {
+        ROOT_MAIN
+    } else {
+        ROOT_LIBRARY
+    };
+    let root_file = joined(in copy, in root_display);
+    let mut root = if in_root && same_bytes(in display, in root_display.as_bytes()) {
+        read_path(in root_file.as_slice())
+    } else {
+        let text = read_path(in root_file.as_slice());
+        without_main(in text.as_slice())
+    };
+    if !same_bytes(in display, in root_display.as_bytes()) {
+        root.extend(in "\nuse self::".as_bytes());
+        root.extend(in module_path(in display).as_slice());
+        root.extend(in "::{".as_bytes());
+        root.extend(in ENTRY.as_bytes());
+        root.extend(in "};\n".as_bytes());
+    }
+    root.extend(in "\npub fn main() -> u64 ".as_bytes());
+    root.extend(in signature.effects.as_slice());
+    root.extend(in " {\n    ".as_bytes());
+    root.extend(in ENTRY.as_bytes());
+    root.extend(in "()\n}\n".as_bytes());
+    write_path(in root_file.as_slice(), in root.as_slice());
+    Option::None
+}
+
+// How a child ended: its exit code when it exited by itself within `limit`
+// milliseconds (none when it did not), and what it printed to stderr.
+struct Ran {
+    started: bool,
+    finished: bool,
+    exited: bool,
+    code: i64,
+    said: ChunkSeq[u8],
+}
+
+fn run_limited(sink cmd: ProcCommand, limit: u64) -> Ran eff [Ffi[StdProcess]] {
+    let mut c = cmd;
+    stdio(inout c, stdin_stream(), null());
+    stdio(inout c, stdout_stream(), capture());
+    stdio(inout c, stderr_stream(), capture());
+    let mut child = match spawn(sink c) {
+        Result::Ok(ch) => ch,
+        Result::Err(_) =>
+            return Ran {
+                started: false,
+                finished: false,
+                exited: false,
+                code: 0,
+                said: ChunkSeq::new[u8](),
+            },
+    };
+    let (finished, exited, code) = match child.wait_timeout(limit) {
+        Result::Ok(Option::Some(status)) => (true, status.exited, status.code),
+        _ => {
+            let _ = child.kill_tree();
+            (false, false, 0)
+        },
+    };
+    let mut said = stderr(in child);
+    let printed = stdout(in child);
+    said.extend(in printed.as_slice());
+    release(sink child);
+    Ran { started: true, finished, exited, code, said }
+}
+
+// The first diagnostic line of a failed build.
+fn build_reason(in said: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reason = text_of(in BUILD_FAILED);
+    if let Option::Some(at) = find(in said, 0, in DIAGNOSTIC_MARK.as_bytes()) {
+        let (line, _) = line_at(in said, at);
+        reason.extend(in ": ".as_bytes());
+        reason.extend(in line);
+    }
+    reason
+}
+
+fn not_run(in why: Str) -> Outcome {
+    Outcome::TestNotRun(text_of(in why))
+}
+
+// How a built test ended: `said`, and that the build was unchecked when it was.
+fn ended(passed: bool, in said: Str, checked: bool) -> Outcome {
+    let mut message = text_of(in said);
+    if !checked {
+        message.extend(in "; ".as_bytes());
+        message.extend(in UNCHECKED_NOTE.as_bytes());
+    }
+    Outcome::TestEnded(passed, Option::None, message)
+}
+
+fn build_and_run(
+    in scratch: Slice[u8],
+    in root: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let from = canonicalize_path(in root);
+    let copy = joined(in scratch, in PACKAGE_DIRECTORY);
+    copy_tree(in from.as_slice(), in copy.as_slice(), 0);
+    let manifest = joined(in copy.as_slice(), in MANIFEST);
+    let text = read_path(in manifest.as_slice());
+    let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
+    write_path(in manifest.as_slice(), in rooted.as_slice());
+    if let Option::Some(why) = write_harness(in copy.as_slice(), in display, in name) {
+        return not_run(in why);
+    }
+    let compiler = current_exe_bytes();
+    let program = joined(in scratch, in PROGRAM);
+    let mut build = command_path(in compiler.as_slice());
+    arg(inout build, in BUILD);
+    arg_bytes(inout build, in copy.as_slice());
+    arg(inout build, in OUTPUT_OPTION);
+    arg_bytes(inout build, in program.as_slice());
+    let built = run_limited(sink build, BUILD_LIMIT_MS);
+    if !built.finished || !built.exited || built.code != 0 {
+        return Outcome::TestNotRun(build_reason(in built.said.as_slice()));
+    }
+    let checked = find(in built.said.as_slice(), 0, in UNCHECKED_MARK.as_bytes()).is_none();
+    let ran = run_limited(command_path(in program.as_slice()), RUN_LIMIT_MS);
+    if !ran.started {
+        return ended(false, in NO_START, checked);
+    }
+    if !ran.finished {
+        return ended(false, in TIMED_OUT, checked);
+    }
+    if !ran.exited {
+        return ended(false, in CRASHED, checked);
+    }
+    if ran.code == 0 {
+        ended(true, in PASSED, checked)
+    } else if ran.code == FAILED_EXIT {
+        ended(false, in RETURNED_FALSE, checked)
+    } else {
+        ended(false, in CRASHED, checked)
+    }
+}
+
+// Run test `name`, declared in the source `display` of the package at
+// `root`, as a natively built program.
+pub fn run_native(in root: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Outcome
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(scratch) = scratch_new() else {
+        return not_run(in NO_SCRATCH);
+    };
+    let outcome = handle Fail[IoError] in {
+        build_and_run(in scratch.as_slice(), in root, in display, in name)
+    } with {
+        return v => v,
+        raise(_e, _k) => not_run(in NO_COPY),
+    };
+    scratch_remove(in scratch.as_slice());
+    outcome
+}

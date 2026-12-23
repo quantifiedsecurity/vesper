@@ -1638,42 +1638,94 @@ pub fn graph_of(
             set64(inout fill, target, inc(u64_at(in fill, target)));
         }
     }
-    // Blocks on a cycle: a block reachable from one of its successors.
-    let mut seen: ChunkSeq[u8] = filled8(func.bc, 0);
-    let mut stack = take_vector[u32](inout c.types.work.ids);
-    for b in 0..func.bc {
-        for i in 0..func.bc {
-            set8(inout seen, i, 0);
-        }
-        stack.clear();
-        for i in u64_at(in succ_start, b)..u64_at(in succ_start, inc(b)) {
-            stack.push(u32_at(in succ, i));
-        }
-        let mut on_cycle = false;
-        loop {
-            let n = stack.len();
-            if n == 0 || on_cycle {
-                break;
-            }
-            let reached = w(u32_at(in stack, n -% 1));
-            stack.truncate(n -% 1);
-            if reached == b {
-                on_cycle = true;
-            } else if u8_at(in seen, reached) == 0 {
-                set8(inout seen, reached, 1);
-                for i in u64_at(in succ_start, reached)..u64_at(in succ_start, inc(reached)) {
-                    stack.push(u32_at(in succ, i));
-                }
-            }
-        }
-        if on_cycle {
-            set8(inout g.cyclic, b, 1);
-        }
-    }
-    return_vector(inout c.types.work.ids, sink stack);
+    let mut path = take_vector[u32](inout c.types.work.ids);
+    let mut open = take_vector[u32](inout c.types.work.ids);
+    mark_cycles(in succ, in succ_start, inout g.cyclic, inout path, inout open);
+    return_vector(inout c.types.work.ids, sink open);
+    return_vector(inout c.types.work.ids, sink path);
     return_vector(inout c.types.work.ids, sink succ);
     return_vector(inout c.types.work.words, sink succ_start);
     g
+}
+
+// Sets `cyclic` for every block on a cycle: one whose strongly connected
+// component holds a second block, or that branches to itself. This is
+// Tarjan's algorithm with an explicit stack, linear in blocks and edges. The
+// successors of block `b` are `succ[succ_start[b]..succ_start[b + 1]]`;
+// `path` and `open` come in empty.
+fn mark_cycles(
+    in succ: ChunkSeq[u32],
+    in succ_start: ChunkSeq[u64],
+    inout cyclic: ChunkSeq[u8],
+    inout path: ChunkSeq[u32],
+    inout open: ChunkSeq[u32],
+) {
+    let nb = cyclic.len();
+    // Visit numbers from 1: 0 is unvisited, and NONE32, above every low link,
+    // marks a block whose component is complete.
+    let mut number: ChunkSeq[u32] = filled32(nb, 0);
+    let mut low: ChunkSeq[u32] = filled32(nb, 0);
+    let mut edge: ChunkSeq[u64] = filled64(nb, 0);
+    let mut visits: u32 = 0;
+    for root in 0..nb {
+        if u32_at(in number, root) != 0 {
+            continue;
+        }
+        path.push(n32(root));
+        loop {
+            let depth = path.len();
+            if depth == 0 {
+                break;
+            }
+            let b = w(u32_at(in path, depth -% 1));
+            if u32_at(in number, b) == 0 {
+                visits = visits +% 1;
+                set32(inout number, b, visits);
+                set32(inout low, b, visits);
+                set64(inout edge, b, u64_at(in succ_start, b));
+                open.push(n32(b));
+            }
+            let at = u64_at(in edge, b);
+            if at < u64_at(in succ_start, inc(b)) {
+                set64(inout edge, b, inc(at));
+                let target = w(u32_at(in succ, at));
+                if target == b {
+                    set8(inout cyclic, b, 1);
+                }
+                let seen = u32_at(in number, target);
+                if seen == 0 {
+                    path.push(n32(target));
+                } else if seen < u32_at(in low, b) {
+                    set32(inout low, b, seen);
+                }
+                continue;
+            }
+            path.truncate(depth -% 1);
+            let reach = u32_at(in low, b);
+            if depth > 1 {
+                let parent = w(u32_at(in path, depth -% 2));
+                if reach < u32_at(in low, parent) {
+                    set32(inout low, parent, reach);
+                }
+            }
+            if reach != u32_at(in number, b) {
+                continue;
+            }
+            // `b` roots a component: the open blocks from `b` up.
+            let alone = w(u32_at(in open, open.len() -% 1)) == b;
+            loop {
+                let member = w(u32_at(in open, open.len() -% 1));
+                open.truncate(open.len() -% 1);
+                set32(inout number, member, NONE32);
+                if !alone {
+                    set8(inout cyclic, member, 1);
+                }
+                if member == b {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // ----- names of places -------------------------------------------------------

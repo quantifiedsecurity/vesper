@@ -7,6 +7,10 @@
 //! A handle is never reused within its `Fibers`, and 0 names nothing. Fiber
 //! ids and evidence identities are unique within their `Fibers` too. A fiber
 //! that is not destroyed keeps its memory.
+//!
+//! A `Fibers` keeps the stacks of its ended fibers, up to `MAX_IDLE_STACKS`
+//! default-size ones at addresses the system chose, zeroed, and gives them to
+//! its next fibers. `fibers_close` releases them.
 
 use @vesper/fiber-stack::{
     ADDRESS_IN_USE,
@@ -20,7 +24,9 @@ use @vesper/fiber-stack::{
     page_bytes,
     release,
     reserve,
+    scrub,
     stack_guarantee_bytes,
+    zero,
 };
 use self::{fiber_main, first_frame, park, swap_stacks};
 use self::capture::{
@@ -98,6 +104,8 @@ pub const EINVAL: u64 = 22;
 /// The stack of a fiber made with no size.
 pub const DEFAULT_STACK_BYTES: u64 = 262144;
 const MIN_STACK_PAGES: u64 = 4;
+/// The most stacks a `Fibers` keeps for later fibers.
+pub const MAX_IDLE_STACKS: u64 = 4;
 /// Sizes above this are refused before any arithmetic on them: 256 TiB.
 const MAX_BYTES: u64 = 281474976710656;
 
@@ -209,6 +217,8 @@ pub struct Fibers {
     identity: u64,
     error: u64,
     abandoned: u64,
+    /// Default-size reservations of ended fibers, zeroed.
+    idle: ChunkSeq[Stack],
 }
 
 pub fn fibers_new() -> Fibers {
@@ -220,6 +230,7 @@ pub fn fibers_new() -> Fibers {
         identity: 0,
         error: ERROR_NONE,
         abandoned: 0,
+        idle: ChunkSeq::new[Stack](),
     }
 }
 
@@ -331,6 +342,72 @@ fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi
     }
     let base = map +% plan.map_len -% plan.len;
     Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
+}
+
+// Whether a stack of `len` usable bytes is the default size, the only one kept
+// for a later fiber.
+fn is_default_len(len: u64, page: u64) -> bool {
+    match stack_plan(0, page) {
+        Result::Ok(plan) => plan.len == len,
+        Result::Err(_) => false,
+    }
+}
+
+// The kept stack at `at`, when it has the size `plan` takes. Every other kept
+// stack that overlaps the range `plan` takes there is released, so that the
+// range can be reserved.
+fn claim_range(inout fibers: Fibers, plan: Stack, at: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
+    let end = at +% plan.map_len;
+    let mut kept = ChunkSeq::new[Stack]();
+    let mut claimed: Option[Stack] = Option::None;
+    for i in 0..fibers.idle.len() {
+        match fibers.idle.try_get(i) {
+            Option::Some(stack) => {
+                if stack.map == at && stack.map_len == plan.map_len {
+                    claimed = Option::Some(stack);
+                } else if stack.map < end && at < stack.map +% stack.map_len {
+                    release(stack.map, stack.map_len);
+                } else {
+                    kept.push(stack);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    fibers.idle = kept;
+    claimed
+}
+
+// The stack of a new fiber: a kept one that serves `plan` at `at`, or a
+// reservation.
+fn place_stack(inout fibers: Fibers, plan: Stack, at: u64, page: u64) -> Result[Stack, u64]
+    eff [Ffi[FiberSys]] {
+    let kept = if at != 0 {
+        claim_range(inout fibers, plan, at)
+    } else if is_default_len(plan.len, page) {
+        fibers.idle.pop()
+    } else {
+        Option::None
+    };
+    match kept {
+        Option::Some(stack) => Result::Ok(stack),
+        Option::None => reserve_stack(plan, at, page),
+    }
+}
+
+/// How many stacks are kept for later fibers.
+pub fn fibers_idle_stacks(in fibers: Fibers) -> u64 {
+    fibers.idle.len()
+}
+
+/// Release the stacks kept for later fibers.
+pub fn fibers_close(inout fibers: Fibers) eff [Ffi[FiberSys]] {
+    loop {
+        match fibers.idle.pop() {
+            Option::Some(stack) => release(stack.map, stack.map_len),
+            Option::None => break,
+        }
+    }
 }
 
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
@@ -513,7 +590,7 @@ pub fn fiber_create(
         return 0;
     }
     let reserved = match stack_plan(stack_bytes, page) {
-        Result::Ok(plan) => reserve_stack(plan, fixed_base, page),
+        Result::Ok(plan) => place_stack(inout fibers, plan, fixed_base, page),
         Result::Err(error) => Result::Err(error),
     };
     let stack = match reserved {
@@ -588,9 +665,29 @@ pub fn fiber_create(
     handle
 }
 
-fn release_stack(record: Record) eff [Ffi[FiberSys]] {
+// Keep a default-size stack the system placed for a later fiber, its context
+// page and usable bytes zeroed, and release any other.
+fn release_stack(inout fibers: Fibers, record: Record) eff [Ffi[FiberSys]] {
     capture_release(record.ctx);
-    release(record.map, record.map_len);
+    let page = page_bytes();
+    let keep = !record.fixed
+        && fibers.idle.len() < MAX_IDLE_STACKS
+        && is_default_len(record.stack_len, page)
+        && scrub(record.stack_base, record.stack_len);
+    if keep {
+        // The next fiber writes its context here at once, so the page stays.
+        zero(record.map, page);
+        fibers.idle.push(
+            Stack {
+                map: record.map,
+                map_len: record.map_len,
+                base: record.stack_base,
+                len: record.stack_len,
+            },
+        );
+    } else {
+        release(record.map, record.map_len);
+    }
 }
 
 /// Switch onto the fiber's stack until it parks or exits, answering its park
@@ -619,7 +716,7 @@ fn run(inout fibers: Fibers, record: Record, kind: u64, value: u64, identity: u6
     after.phase = PHASE_EXITED;
     after.status = read_word(ctx +% AT_EXIT_STATUS);
     after.result = read_word(ctx +% AT_RESULT);
-    release_stack(record);
+    release_stack(inout fibers, record);
     let _ = fibers.records.try_set(index_of(record.handle), after);
     KIND_EXITED
 }
@@ -667,7 +764,7 @@ pub fn fiber_cancel(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys]
         let mut exited = record;
         exited.phase = PHASE_EXITED;
         exited.status = EXIT_CANCELLED;
-        release_stack(record);
+        release_stack(inout fibers, record);
         let _ = fibers.records.try_set(index_of(handle), exited);
         return KIND_EXITED;
     }
@@ -695,7 +792,7 @@ pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
         record = record_of(in fibers, handle);
     }
     if record.phase != PHASE_EXITED {
-        release_stack(record);
+        release_stack(inout fibers, record);
     }
     if record.data != 0 {
         FiberSys::free(record.data);

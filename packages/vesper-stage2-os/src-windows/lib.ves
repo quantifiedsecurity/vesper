@@ -16,7 +16,7 @@ use @vesper/host-types::{
 use @vesper/wasmtime::{allocate, byte_at, release, word_at, write_byte, write_word};
 
 const HALF_BYTES: u64 = 4;
-const HALF_BITS: u64 = 32;
+const HALF_BITS: u32 = 32;
 
 pub fn c_length(address: u64) -> u64 eff [Ffi[Stage2Os]] {
     Stage2Os::strlen(address)
@@ -194,9 +194,6 @@ const STANDARD_OUTPUT: u32 = 4294967285;
 const STANDARD_ERROR: u32 = 4294967284;
 // The most one `ReadFile` or `WriteFile` is asked to move.
 const MOST_MOVED: u64 = 1073741824;
-const OVERLAPPED_BYTES: u64 = 32;
-const OVERLAPPED_OFFSET: u64 = 16;
-const COUNT_BYTES: u64 = 8;
 // `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS`.
 const FORMAT_FROM_SYSTEM: u32 = 4608;
 const MESSAGE_BYTES: u64 = 512;
@@ -367,62 +364,47 @@ pub fn close_file(file: u64) eff [Ffi[Stage2Os]] {
     let _ = Stage2Os::CloseHandle(file);
 }
 
-// One `ReadFile` or `WriteFile` at `offset`, or at the handle's own position
-// when `positioned` is false.
-fn transfer(
-    write: bool,
-    file: u64,
-    buffer: u64,
-    length: u64,
-    positioned: bool,
-    offset: u64,
-) -> Result[u64, u64] eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    let asked = wrapping_u32(
+// The most of `length` bytes one call is asked to move.
+fn asked_of(length: u64) -> u32 {
+    wrapping_u32(
         if length > MOST_MOVED {
             MOST_MOVED
         } else {
             length
         }
-    );
-    let count = allocate(1, COUNT_BYTES);
-    let overlapped = if positioned {
-        allocate(1, OVERLAPPED_BYTES)
-    } else {
-        0
-    };
-    if positioned {
-        write_word(overlapped +% OVERLAPPED_OFFSET, offset);
-    }
-    let done = if write {
-        Stage2Os::WriteFile(file, buffer, asked, count, overlapped)
-    } else {
-        Stage2Os::ReadFile(file, buffer, asked, count, overlapped)
-    };
-    let code = if done == 0 {
-        Stage2Os::GetLastError()
-    } else {
-        0
-    };
-    let moved = word_at(count);
-    release(count);
-    release(overlapped);
+    )
+}
+
+// What a call that answered `done` moved.
+fn transferred(write: bool, done: i32, moved: u32) -> Result[u64, u64] eff [Ffi[Stage2Os]] {
     if done != 0 {
-        return Result::Ok(moved);
+        return Result::Ok(widen_u64(moved));
     }
+    let code = Stage2Os::GetLastError();
     if !write && (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) {
         return Result::Ok(0);
     }
     Result::Err(errno_of_code(code))
 }
 
+fn place(offset: u64) -> Overlapped {
+    Overlapped { internal: 0, internal_high: 0, offset, event: 0 }
+}
+
 pub fn read_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
-    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    transfer(false, file, buffer, length, true, offset)
+    eff [Ffi[Stage2Os]] {
+    let mut count = Half { value: 0 };
+    let mut overlapped = place(offset);
+    let done = Stage2Os::ReadFile(file, buffer, asked_of(length), inout count, inout overlapped);
+    transferred(false, done, count.value)
 }
 
 pub fn write_at(file: u64, buffer: u64, length: u64, offset: u64) -> Result[u64, u64]
-    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
-    transfer(true, file, buffer, length, true, offset)
+    eff [Ffi[Stage2Os]] {
+    let mut count = Half { value: 0 };
+    let mut overlapped = place(offset);
+    let done = Stage2Os::WriteFile(file, buffer, asked_of(length), inout count, inout overlapped);
+    transferred(true, done, count.value)
 }
 
 pub fn sync_file(file: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
@@ -431,7 +413,7 @@ pub fn sync_file(file: u64) -> Result[bool, u64] eff [Ffi[Stage2Os]] {
 
 // Writes some of the bytes to standard output, or to standard error.
 pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
-    eff [Ffi[Stage2Os], Ffi[WasmtimeMemory]] {
+    eff [Ffi[Stage2Os]] {
     let stream = Stage2Os::GetStdHandle(
         if error {
             STANDARD_ERROR
@@ -439,7 +421,9 @@ pub fn write_stream(error: bool, address: u64, length: u64) -> Result[u64, u64]
             STANDARD_OUTPUT
         }
     );
-    transfer(true, stream, address, length, false, 0)
+    let mut count = Half { value: 0 };
+    let done = Stage2Os::write_handle(stream, address, asked_of(length), inout count, 0);
+    transferred(true, done, count.value)
 }
 
 fn unix_seconds(ticks: u64) -> u64 {

@@ -72,8 +72,7 @@ request.
    30 epochs; or let the harness run its own ABBA and print
    `flip-gate pairs <workload> <rust_ns>:<vesper_ns> ...`, one pair per epoch.
    Use release builds on an idle host, and size each run at 0.1 s or more. The
-   gate runs build and ABBA commands with `RUSTFLAGS="-C target-cpu=native"`,
-   and the port harness builds the port objects for the same CPU features.
+   gate runs build and ABBA commands with `RUSTFLAGS="-C target-cpu=native"`;
    `--portable` turns this off.
 3. **Differential.** The differential command must exit 0. A harness that
    counts its cases prints `flip-gate differential differences=<D> cases=<C>`;

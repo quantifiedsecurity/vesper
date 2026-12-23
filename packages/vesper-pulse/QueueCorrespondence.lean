@@ -1368,7 +1368,7 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",
     "record.phase", "==", "PHASE_CREATED", "{", "let", "mut", "exited", "=", "record;",
     "exited.phase", "=", "PHASE_EXITED;", "exited.status", "=", "EXIT_CANCELLED;",
-    "release_stack(record);", "let", "_", "=", "fibers.records.try_set(index_of(handle),",
+    "release_stack(inout", "fibers,", "record);", "let", "_", "=", "fibers.records.try_set(index_of(handle),",
     "exited);", "return", "KIND_EXITED;", "}", "if", "record.phase", "!=", "PHASE_PARKED", "{",
     "fibers.error", "=", "ERROR_NOTHING_TO_CANCEL;", "return", "KIND_FAULT;", "}", "let", "parked",
     "=", "read_word(record.ctx", "+%", "AT_PARK_EVIDENCE);", "run(inout", "fibers,", "record,",
@@ -1639,7 +1639,7 @@ def parseReturn (bodies : List (List String)) : Option ReturnPath := do
     "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::
     "KIND_PARKED;" :: "}" :: "after.phase" :: "=" :: "PHASE_EXITED;" :: "after.status" :: "=" ::
     "read_word(ctx" :: "+%" :: status :: "after.result" :: "=" :: "read_word(ctx" :: "+%" ::
-    result :: "release_stack(record);" :: "let" :: "_" :: "=" ::
+    result :: "release_stack(inout" :: "fibers," :: "record);" :: "let" :: "_" :: "=" ::
     "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "KIND_EXITED" :: [] := switchRun | none
   let "inout" :: "fibers:" :: "Fibers," :: "handle:" :: "u64," :: "kind:" :: "u64," :: "value:" ::
     "u64," :: "depth:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::

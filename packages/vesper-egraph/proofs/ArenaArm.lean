@@ -14,7 +14,7 @@ local macro "arm_trace_depth " cmd:command : command =>
 -- the temporary stack contents.
 def sp : Nat := 31
 def zr : Nat := 31
-def frameBytes : Nat := 128
+def frameBytes : Nat := 112
 def wordBytes : Nat := 8
 def resultWords : Nat := 4
 
@@ -91,24 +91,22 @@ def encode (pc : Nat) : Op → Nat
   | .ldr d n k => ldrUnsignedBase + immediate k + regN n + d
 
 def body : List Op :=
-  [.frame, .imm 5 0, .cmpi 4 0, .mov 15 0, .mov 8 1,
-   .mov 11 2, .mov 14 3, .mov 9 4, .str 5 sp 14, .bne 13,
-   .imm 0 0, .mov 10 0, .b 18, .cbnz 9 15, .udf,
-   .udiv 16 8 9, .msub 0 16 9 8, .mov 10 0, .cmpi 9 0, .bne 26,
-   .addr 0 sp 0, .imm 1 0, .str 1 sp 0, .mov 9 0, .mov 10 8,
-   .b 39, .cmpi 10 0, .cset 0, .imm 1 0, .sub 2 9 10,
-   .cmp 0 zr, .csel 0 1 2, .add 0 8 0, .add 1 0 11, .cmp 8 0,
-   .mov 12 0, .mov 13 1, .bhi 49, .b 46, .ldr 0 9 0,
-   .ldr 1 9 1, .cmpi 0 1, .mov 12 0, .mov 11 1, .bne 56,
-   .b 50, .cmp 12 13, .bhi 62, .b 59, .b 62,
-   .sub 0 10 8, .imm 1 1, .mov 8 1, .mov 9 11, .mov 11 0,
-   .b 63, .cmpi 12 0, .bne 77, .b 70, .cmp 13 14,
-   .bhi 85, .b 78, .b 85, .str 8 15 0, .str 9 15 1,
-   .str 10 15 2, .str 11 15 3, .imm 0 0, .addr sp sp frameBytes, .ret,
-   .ldr 0 sp 14, .imm 1 0, .mov 8 1, .mov 9 0, .mov 10 0, .mov 11 0,
-   .b 63, .udf, .addr 0 sp 16, .imm 1 1, .str 1 sp 2,
-   .str 12 sp 3, .mov 9 0, .mov 10 13, .b 39, .addr 0 sp 32,
-   .imm 1 0, .str 1 sp 4, .mov 9 0, .mov 10 8, .b 39]
+  [.frame, .cmpi 4 0, .mov 15 0, .mov 8 1, .mov 13 2, .mov 14 3,
+   .mov 10 4, .bne 11, .imm 0 0, .mov 11 0, .b 16, .cbnz 10 13,
+   .udf, .udiv 16 8 10, .msub 0 16 10 8, .mov 11 0, .cmpi 10 0,
+   .bne 24, .addr 0 sp 0, .imm 1 0, .str 1 sp 0, .mov 9 0,
+   .mov 10 8, .b 37, .cmpi 11 0, .cset 0, .imm 1 0, .sub 2 10 11,
+   .cmp 0 zr, .csel 0 1 2, .add 0 8 0, .add 1 0 13, .cmp 8 0,
+   .mov 12 0, .mov 9 1, .bhi 47, .b 44, .ldr 0 9 0, .ldr 1 9 1,
+   .cmpi 0 1, .mov 12 0, .mov 11 1, .bne 54, .b 48, .cmp 12 9,
+   .bhi 60, .b 57, .b 60, .sub 0 10 8, .imm 1 1, .mov 8 1,
+   .mov 9 11, .mov 11 0, .b 61, .cmpi 12 0, .bne 75, .b 68,
+   .cmp 9 14, .bhi 84, .b 76, .b 84, .str 8 15 0, .str 9 15 1,
+   .str 10 15 2, .str 11 15 3, .imm 0 0, .addr sp sp frameBytes,
+   .ret, .imm 0 0, .imm 1 0, .mov 8 1, .mov 9 0, .mov 10 0,
+   .mov 11 0, .b 61, .udf, .mov 0 9, .addr 1 sp 16, .imm 2 1,
+   .str 2 sp 2, .str 12 sp 3, .mov 9 1, .mov 10 0, .b 37,
+   .addr 0 sp 32, .imm 1 0, .str 1 sp 4, .mov 9 0, .mov 10 8, .b 37]
 
 arena_decode_depth
 theorem encoded : body.mapIdx encode = allocator_dynamic_arm.map UInt32.toNat := by decide

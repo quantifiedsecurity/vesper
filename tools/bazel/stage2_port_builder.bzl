@@ -47,9 +47,8 @@ wasmtime_host_target = rule(
 )
 
 # The Wasmtime memory reservation a precompiled Stage 2 builder is compiled
-# with (16 GiB): it must equal the one the harness runs the builder with,
-# crates/vesper-port-harness/src/stage2.rs `MEMORY_RESERVATION_BYTES`, or
-# Wasmtime refuses to load the precompiled component.
+# with (16 GiB): it must equal the one @vesper/stage2-driver runs the builder
+# with, or Wasmtime refuses to load the precompiled component.
 STAGE2_MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
 
 # Peak resident memory of one Stage 2 wasmtime run, measured on a 4 CPU, 15 GB

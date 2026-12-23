@@ -26,14 +26,13 @@ Set these variables to absolute paths before running `aspect ci flip-gate -- sh7
 
 | Variable | Input |
 | --- | --- |
-| `VESPER_PORT_BUILDER` | `target/sh7/vesper-port-builder.wasm` |
 | `VESPER_EXE_BUILDER` | `target/sh7/vesper-exe-builder.wasm` |
 | `VESPER_PORT_COMPILER` | Independent reference compiler |
 | `VESPER_PUBLISHED_STAGE2` | Published native Stage 2 CLI for three-way package JIT comparisons |
 | `VESPER_LEAN` | Lean 4.35.0 |
 | `WASMTIME_BIN` | Pinned Wasmtime executable |
 
-The native CLI comparison runs before port acceptance. It publishes the executable under `target/flip-gate` only after the comparisons pass. On Linux, keep symbols in both the compiler and its generated Fibonacci executable for the artifact audit before timing. Inspect `target/flip-gate/sh7-coverage.tsv` for per-library reasons. An interrupted report is incomplete. The exact test requires the complete Stage 2 list and rejects sharding, skipping, precompiled builders and fallback.
+The native CLI comparison publishes the executable under `target/flip-gate` only after the comparisons pass. On Linux, keep symbols in both the compiler and its generated Fibonacci executable for the artifact audit before timing.
 
 For a direct build of the native executable, run `aspect bootstrap sh7 -- native` after building the executable component. The task stages current sources, runs the production phased emitter and host linker, and invokes `target/sh7/vesper --version`. Set `VESPER_EXE_BUILDER` to select a different raw SH7 executable component. This diagnostic build does not publish a gate result.
 

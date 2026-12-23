@@ -7,6 +7,7 @@
 // way: a result of the block by its place among the block's results, any
 // other value by its number.
 
+use @vesper/check-data::row_slots::{RowSlots, clear_slot, empty_slots, set_slot, slot_row};
 use @vesper/clif::{Func, inc, u32_at, u64_at, w};
 use @vesper/clif::codes::{NONE, NONE64};
 use super::{layout_blocks, layout_insts};
@@ -136,7 +137,7 @@ fn find(in g: Groups, in key: ChunkSeq[u64], h: u64) -> u32 {
 
 // A block's key, or an empty one for a block that branches to itself or
 // has an instruction with no shape.
-fn key_of(in f: Func, inout local: ChunkSeq[u64], b: u32) -> ChunkSeq[u64] {
+fn key_of(in f: Func, inout local: RowSlots, b: u32) -> ChunkSeq[u64] {
     let mut key = ChunkSeq::new[u64]();
     // A leading word, so that an empty block has a key too.
     key.push(KEY_START);
@@ -155,7 +156,7 @@ fn key_of(in f: Func, inout local: ChunkSeq[u64], b: u32) -> ChunkSeq[u64] {
         }
         for k in 0..f.nresults(i) {
             let r = f.result(i, k);
-            let set = local.try_set(w(r), nres);
+            set_slot(inout local, w(r), nres);
             mine.push(r);
             nres = inc(nres);
         }
@@ -173,13 +174,15 @@ fn key_of(in f: Func, inout local: ChunkSeq[u64], b: u32) -> ChunkSeq[u64] {
         key.push(vals.len());
         for k in 0..vals.len() {
             let v = u32_at(in vals, k);
-            let at = local.try_get(w(v)).unwrap_or(NONE64);
-            key.push(if at == NONE64 { w(v) } else { LOCAL_BIT | at });
+            key.push(match slot_row(in local, w(v)) {
+                Option::Some(at) => LOCAL_BIT | at,
+                Option::None => w(v),
+            });
         }
         i = f.next_inst(i);
     }
     for k in 0..mine.len() {
-        let set = local.try_set(w(u32_at(in mine, k)), NONE64);
+        clear_slot(inout local, w(u32_at(in mine, k)));
     }
     if !ok {
         return ChunkSeq::new[u64]();
@@ -191,8 +194,7 @@ fn key_of(in f: Func, inout local: ChunkSeq[u64], b: u32) -> ChunkSeq[u64] {
 // ending in the same branch or return, become the first of them.
 pub fn merge_tails(inout f: Func) {
     let nb = f.nblocks();
-    let mut local = ChunkSeq::new[u64]();
-    local.resize(f.nvalues(), NONE64);
+    let mut local = empty_slots(f.nvalues());
     for _ in 0..MAX_TAIL_ROUNDS {
         let blocks = layout_blocks(in f);
         // Blocks that define a value used in another block.

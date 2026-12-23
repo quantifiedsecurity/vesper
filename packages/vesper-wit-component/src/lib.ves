@@ -8,14 +8,17 @@
 // Nexus plugins. It also wraps Loom sandbox step interfaces. A WIT or core module outside that
 // is declined, and the caller wraps the module with Rust's wit-component.
 
-use @vesper/check-data::util::{packed_text_words, put_text_words};
+use @vesper/check-data::util::{add, inc, packed_text_words, put_text_words};
 use self::comp::{
     byte,
     encode,
     encode_sandbox_adapter,
     encode_sandbox_adapter_with_mode,
     encode_with_names,
+    encode_world,
 };
+use self::imports::parse_imports;
+use self::shape::same_shape;
 use self::wit::{
     EXPORT_ENTRY,
     NONE32,
@@ -27,6 +30,7 @@ use self::wit::{
     field_at,
     func_at,
     parse,
+    same,
     ty_at,
     write_command_wit_refusal,
 };
@@ -96,6 +100,116 @@ pub fn wit_component_sandbox_adapter(
 ) -> u64 {
     let parsed = parse(in wit);
     wrap_interface(in parsed, in core, inout r#out, keep_names, true, true)
+}
+
+// The first function of `world` that `guest` does not declare with the same
+// parameters and result, as `funcs` row plus one; 0 when all match.
+fn unmatched(in world: Wit, in guest: Wit) -> u64 {
+    for i in world.entry_start..world.funcs.len() {
+        let wanted = func_at(in world, i);
+        let name = world.text[wanted.name_start..add(wanted.name_start, wanted.name_len)];
+        let mut found = false;
+        for j in guest.entry_start..guest.funcs.len() {
+            let func = func_at(in guest, j);
+            let end = add(func.name_start, func.name_len);
+            if !same(in guest.text.as_slice(), func.name_start, end, in name) {
+                continue;
+            }
+            found = func.param_count == wanted.param_count
+                && same_shape(in world, wanted.result, in guest, func.result, 0);
+            for k in 0..wanted.param_count {
+                if !found {
+                    break;
+                }
+                let param = field_at(in world, add(wanted.param_start, k));
+                let other = field_at(in guest, add(func.param_start, k));
+                found = same_shape(in world, param.ty, in guest, other.ty, 0);
+            }
+        }
+        if !found {
+            return inc(i);
+        }
+    }
+    0
+}
+
+const WIT_HYPHEN: u8 = 45;
+const NAME_UNDERSCORE: u8 = 95;
+const NAME_SEPARATOR: u8 = 44;
+
+// What a program implementing the single-export world `world` supplies: the
+// exported interface's full name, and the Vesper names of its functions,
+// separated by commas. False when `world` is not such a world's WIT.
+pub fn world_export_names(
+    in world: Slice[u8],
+    inout interface: ChunkSeq[u8],
+    inout functions: ChunkSeq[u8],
+) -> bool {
+    let parsed = parse(in world);
+    if parsed.err != 0 || !parsed.sandbox {
+        return false;
+    }
+    interface.extend(in parsed.export_name.as_slice());
+    for i in parsed.entry_start..parsed.funcs.len() {
+        let func = func_at(in parsed, i);
+        if !functions.is_empty() {
+            functions.push(NAME_SEPARATOR);
+        }
+        for byte in parsed.text[func.name_start..add(func.name_start, func.name_len)] {
+            functions.push(
+                if byte == WIT_HYPHEN {
+                    NAME_UNDERSCORE
+                } else {
+                    byte
+                }
+            );
+        }
+    }
+    true
+}
+
+// The component of a program that implements a single-export world: `world`
+// is the world's WIT, `imports` the interfaces it imports (imports.ves) and
+// `guest` the backend's WIT for the types of the functions the core module
+// exports, which must have the shapes the world gives them. 0 with the
+// component in `out`, or a reason, described in `diagnostic`.
+pub fn wit_component_world(
+    in world: Slice[u8],
+    in imports: Slice[u8],
+    in guest: Slice[u8],
+    in core: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8],
+) -> u64 {
+    let parsed = parse(in world);
+    if parsed.err != 0 || !parsed.sandbox {
+        diagnostic.extend(in "cannot read the world's WIT".as_bytes());
+        return D_WIT +% parsed.err;
+    }
+    let imported = parse_imports(in imports);
+    if imported.wit.err != 0 {
+        diagnostic.extend(in "cannot read the imported interfaces' WIT".as_bytes());
+        return D_WIT +% imported.wit.err;
+    }
+    let exported = parse(in guest);
+    if exported.err != 0 || !exported.sandbox {
+        diagnostic.extend(in "an export has a type that no WIT world can name".as_bytes());
+        return D_WIT +% exported.err;
+    }
+    let row = unmatched(in parsed, in exported);
+    if row != 0 {
+        let func = func_at(in parsed, row -% 1);
+        diagnostic.extend(in "the program does not export `".as_bytes());
+        diagnostic.extend(in parsed.text[func.name_start..add(func.name_start, func.name_len)]);
+        diagnostic.extend(in "` with the world's parameter and result types".as_bytes());
+        return D_GUEST_ABI;
+    }
+    let reason = encode_world(in core, in parsed, in imported, inout r#out);
+    if reason != 0 {
+        diagnostic.extend(in "the core module imports what the world does not declare".as_bytes());
+        return D_ENCODE +% reason;
+    }
+    0
 }
 
 fn sandbox_command_arity(in command: Wit) -> Option[u64] {

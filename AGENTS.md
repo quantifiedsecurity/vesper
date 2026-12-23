@@ -12,7 +12,7 @@ When migrating an existing script, update its callers and tests to use the repla
 
 Every CI run waits for a manual approval (`docs/ci-platforms.md`, "Manual approval"). Matt approves runs; Claude may approve the runs of a pull request that is ready to land, and no other run. A run that waits for approval has not passed.
 
-Never start the Platforms workflow by hand, for a pull request or a branch. `Native platform checks` starts its macOS and Windows checks on its own once `Native and acceptance scripts` is green and no BuildBuddy check has failed. A hand start takes one of the account's 5 macOS runners and nine Linux port shards, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
+Never start the Platforms workflow by hand, for a pull request or a branch. `Native platform checks` starts its macOS and Windows checks on its own once `Native and acceptance scripts` is green and no BuildBuddy check has failed. A hand start takes one of the account's 5 macOS runners, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
 
 # Magic values
 

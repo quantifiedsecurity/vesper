@@ -1,0 +1,188 @@
+// Whether two WIT types have one shape: the same primitive, or the same
+// structure with the same field and case names. Type names are not compared.
+// A variant without payloads has the shape of an enum, `option<t>` that of
+// `variant { none, some(t) }`, and `result<a, b>` that of
+// `variant { ok(a), err(b) }`, which is how a Vesper enum is written.
+
+use @vesper/check-data::util::{add, inc};
+use self::wit::{
+    D_ENUM,
+    D_RECORD,
+    D_VARIANT,
+    NONE32,
+    T_LIST,
+    T_OPTION,
+    T_PRIM,
+    T_RESULT,
+    T_TUPLE,
+    Wit,
+    arg_at,
+    def_at,
+    field_at,
+    same,
+    ty_at,
+};
+
+const MAX_DEPTH: u64 = 64;
+
+// How a case is named: by the field of the source, or one of the names that
+// `option` and `result` give theirs.
+const CASE_DECLARED: u8 = 0;
+const CASE_NONE: u8 = 1;
+const CASE_SOME: u8 = 2;
+const CASE_OK: u8 = 3;
+const CASE_ERR: u8 = 4;
+
+// A variant's case: its name and its payload row (NONE32 for none).
+copy struct Case {
+    named: u8,
+    name_start: u64,
+    name_len: u64,
+    payload: u32,
+}
+
+// The cases of a variant, enum, option or result; empty for any other type.
+fn cases_of(in wit: Wit, ty_row: u32) -> ChunkSeq[Case] {
+    let mut cases = ChunkSeq::new[Case]();
+    let ty = ty_at(in wit, ty_row);
+    if ty.kind == T_OPTION {
+        cases.push(Case { named: CASE_NONE, name_start: 0, name_len: 0, payload: NONE32 });
+        cases.push(
+            Case { named: CASE_SOME, name_start: 0, name_len: 0, payload: wrapping_u32(ty.data) },
+        );
+    } else if ty.kind == T_RESULT {
+        cases.push(
+            Case { named: CASE_OK, name_start: 0, name_len: 0, payload: wrapping_u32(ty.data) },
+        );
+        cases.push(
+            Case {
+                named: CASE_ERR,
+                name_start: 0,
+                name_len: 0,
+                payload: wrapping_u32(ty.elem_count),
+            },
+        );
+    } else if ty.kind != T_PRIM && ty.kind != T_LIST && ty.kind != T_TUPLE {
+        let def = def_at(in wit, ty.data);
+        if def.kind == D_VARIANT || def.kind == D_ENUM {
+            for k in 0..def.field_count {
+                let field = field_at(in wit, add(def.field_start, k));
+                cases.push(
+                    Case {
+                        named: CASE_DECLARED,
+                        name_start: field.name_start,
+                        name_len: field.name_len,
+                        payload: field.ty,
+                    },
+                );
+            }
+        }
+    }
+    cases
+}
+
+fn case_name(in wit: Wit, case: Case) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    if case.named == CASE_NONE {
+        name.extend(in "none".as_bytes());
+    } else if case.named == CASE_SOME {
+        name.extend(in "some".as_bytes());
+    } else if case.named == CASE_OK {
+        name.extend(in "ok".as_bytes());
+    } else if case.named == CASE_ERR {
+        name.extend(in "err".as_bytes());
+    } else {
+        name.extend(in wit.text[case.name_start..add(case.name_start, case.name_len)]);
+    }
+    name
+}
+
+fn same_name(in a: Wit, a_start: u64, a_len: u64, in b: Wit, b_start: u64, b_len: u64) -> bool {
+    same(
+        in a.text.as_slice(),
+        a_start,
+        add(a_start, a_len),
+        in b.text[b_start..add(b_start, b_len)],
+    )
+}
+
+pub fn same_shape(in a: Wit, a_row: u32, in b: Wit, b_row: u32, depth: u64) -> bool {
+    if a_row == NONE32 || b_row == NONE32 {
+        return a_row == b_row;
+    }
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let first = ty_at(in a, a_row);
+    let second = ty_at(in b, b_row);
+    let cases = cases_of(in a, a_row);
+    if !cases.is_empty() {
+        let others = cases_of(in b, b_row);
+        if cases.len() != others.len() {
+            return false;
+        }
+        for k in 0..cases.len() {
+            let none = Case { named: CASE_DECLARED, name_start: 0, name_len: 0, payload: NONE32 };
+            let case = cases.try_get(k).unwrap_or(none);
+            let other = others.try_get(k).unwrap_or(none);
+            let name = case_name(in a, case);
+            let other_name = case_name(in b, other);
+            if !name.as_slice().eq(in other_name.as_slice())
+                || !same_shape(in a, case.payload, in b, other.payload, inc(depth))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if first.kind != second.kind {
+        return false;
+    }
+    if first.kind == T_PRIM {
+        return first.data == second.data;
+    }
+    if first.kind == T_LIST {
+        return same_shape(
+            in a,
+            wrapping_u32(first.data),
+            in b,
+            wrapping_u32(second.data),
+            inc(depth),
+        );
+    }
+    if first.kind == T_TUPLE {
+        if first.elem_count != second.elem_count {
+            return false;
+        }
+        for k in 0..first.elem_count {
+            let elem = arg_at(in a, add(first.data, k));
+            let other = arg_at(in b, add(second.data, k));
+            if !same_shape(in a, elem, in b, other, inc(depth)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let def = def_at(in a, first.data);
+    let other = def_at(in b, second.data);
+    if def.kind != D_RECORD || other.kind != D_RECORD || def.field_count != other.field_count {
+        return false;
+    }
+    for k in 0..def.field_count {
+        let field = field_at(in a, add(def.field_start, k));
+        let match_field = field_at(in b, add(other.field_start, k));
+        if !same_name(
+            in a,
+            field.name_start,
+            field.name_len,
+            in b,
+            match_field.name_start,
+            match_field.name_len,
+        )
+            || !same_shape(in a, field.ty, in b, match_field.ty, inc(depth))
+        {
+            return false;
+        }
+    }
+    true
+}

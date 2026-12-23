@@ -1,7 +1,7 @@
 // The functions of a `sys module`, as the two things a package loader mounts
 // for them: the foreign library the backends call, and a wrapper per function
-// in the module `sys::<name>`. The library takes the module's name, so a
-// function performs `Ffi[<name>]`.
+// in the module `sys::<name>`. The library takes the module's name, or the
+// `capability` its header declares, so a function performs `Ffi[<name>]`.
 //
 // A function is mountable when it returns an integer, a float or `Unit`, and
 // each parameter is one of these. An error contract turns the C result into
@@ -22,6 +22,9 @@
 //   before the call when a string does not end in its only NUL.
 // - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
 // - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
+//   The wrapper takes an `out` pointer as `out`, gives C a zeroed local and
+//   writes the parameter from it, on every path; an `Option` of one is `inout`,
+//   since the wrapper reads it.
 // - `in`, `inout` or `sink` resource with no `drop` function. One whose carrier
 //   is a pointer-sized word with `invalid = 0` is an `extern type`, which the
 //   library declares and the module exports the name of; its result is an
@@ -117,6 +120,7 @@ use self::module_wasm::{
     WIT_NONE,
     WIT_S32,
     import_field,
+    is_import_name,
     is_wit_label,
     wit_integer,
     wit_name,
@@ -1194,7 +1198,7 @@ fn import_of(in ir: SysModuleIr, fun: SysFun) -> Option[SysImport] {
         return Option::None;
     }
     let field = import_field(in ir, fun);
-    if !is_wit_label(in field.as_slice()) {
+    if !is_import_name(in field.as_slice()) {
         return Option::None;
     }
     let mut signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1563,9 +1567,15 @@ fn put_library_function(
     in ir: SysModuleIr,
     fun: SysFun,
     in module: Slice[u8],
+    link: SysLinkKind,
 ) {
     put(inout text_out, "    ");
-    if !indirect(fun) && fun.link_name.start != fun.link_name.end {
+    // A `link wasm_import` function has no C symbol: its `@link_name` is the
+    // name in the imported interface, which the library parser does not take.
+    if !indirect(fun)
+        && link != SysLinkKind::YlWasmImport
+        && fun.link_name.start != fun.link_name.end
+    {
         put(inout text_out, "@link_name(");
         put_quoted(inout text_out, in ir, fun.link_name);
         put(inout text_out, ") ");
@@ -1780,13 +1790,36 @@ fn writes_struct(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
     }
 }
 
-fn writes_structs(in ir: SysModuleIr, fun: SysFun) -> bool {
+// Whether the wrapper takes parameter `index` as `out`: a pointer C only
+// writes through, to a value the wrapper gives it a local for.
+fn takes_out(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    match passing(in ir, fun, index) {
+        Passing::PsStruct | Passing::PsPointer => param_at(in ir, index).mode == SysMode::YmOut,
+        _ => false,
+    }
+}
+
+// Whether the wrapper writes parameter `index` from a local after the call.
+fn writes_back(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    writes_struct(in ir, fun, index) || takes_out(in ir, fun, index)
+}
+
+fn writes_any_back(in ir: SysModuleIr, fun: SysFun) -> bool {
     for index in fun.params.start..fun.params.start +% fun.params.count {
-        if writes_struct(in ir, fun, index) {
+        if writes_back(in ir, fun, index) {
             return true;
         }
     }
     false
+}
+
+// The mode the wrapper takes parameter `index` in, when it lends a place.
+fn declared_mode(in ir: SysModuleIr, fun: SysFun, index: u64) -> Str {
+    if takes_out(in ir, fun, index) {
+        "out "
+    } else {
+        lend(param_at(in ir, index))
+    }
 }
 
 fn put_wire_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
@@ -1794,26 +1827,38 @@ fn put_wire_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysNam
     put(inout text_out, WIRE_SUFFIX);
 }
 
-// `name = <the module's value of its wire struct>;`
-fn put_write_back(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, param: SysParameter) {
-    put(inout text_out, "    ");
+// `name = <the value of its local>;`
+fn put_write_back(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    index: u64,
+    in indent: Str,
+) {
+    let param = param_at(in ir, index);
+    put(inout text_out, indent);
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, " = ");
     let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_wire_local(inout wire, in ir, param.name);
-    put_module_literal(inout text_out, in ir, struct_item(in ir, param.ty), in wire);
+    match passing(in ir, fun, index) {
+        Passing::PsStruct =>
+            put_module_literal(inout text_out, in ir, struct_item(in ir, param.ty), in wire),
+        _ => text_out.extend(in wire.as_slice()),
+    }
     put(inout text_out, ";\n");
 }
 
 fn put_write_backs(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     for index in fun.params.start..fun.params.start +% fun.params.count {
-        if writes_struct(in ir, fun, index) {
-            put_write_back(inout text_out, in ir, param_at(in ir, index));
+        if writes_back(in ir, fun, index) {
+            put_write_back(inout text_out, in ir, fun, index, in "    ");
         }
     }
 }
 
-// Binds the wire struct of each `c struct` parameter.
+// Binds the local C is given for each `c struct` parameter and each `out`
+// pointer: the wire struct of the caller's value, or zeros for `out`.
 fn put_wire_locals(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -1821,29 +1866,39 @@ fn put_wire_locals(
     in module: Slice[u8],
 ) {
     for index in fun.params.start..fun.params.start +% fun.params.count {
-        match passing(in ir, fun, index) {
-            Passing::PsStruct => (),
-            _ => continue,
-        }
         let param = param_at(in ir, index);
-        put(
-            inout text_out,
-            if param.mode == SysMode::YmIn {
-                "    let "
-            } else {
-                "    let mut "
+        let out_only = takes_out(in ir, fun, index);
+        match passing(in ir, fun, index) {
+            Passing::PsStruct => {
+                put(
+                    inout text_out,
+                    if param.mode == SysMode::YmIn {
+                        "    let "
+                    } else {
+                        "    let mut "
+                    },
+                );
+                put_wire_local(inout text_out, in ir, param.name);
+                put(inout text_out, " = ");
+                put_wire_literal(
+                    inout text_out,
+                    in ir,
+                    struct_item(in ir, param.ty),
+                    param.name,
+                    in module,
+                    out_only,
+                );
+                put(inout text_out, ";\n");
             },
-        );
-        put_wire_local(inout text_out, in ir, param.name);
-        put(inout text_out, " = ");
-        put_wire_literal(
-            inout text_out,
-            in ir,
-            struct_item(in ir, param.ty),
-            param.name,
-            in module,
-        );
-        put(inout text_out, ";\n");
+            Passing::PsPointer => if out_only {
+                put(inout text_out, "    let mut ");
+                put_wire_local(inout text_out, in ir, param.name);
+                put(inout text_out, ": ");
+                put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                put(inout text_out, " = 0;\n");
+            },
+            _ => (),
+        }
     }
 }
 
@@ -2442,7 +2497,11 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     put(inout text_out, ABI_MARK);
     // A bundled library is its module's own C sources, so it takes the module's
     // name and links as those of a package's objects do.
-    let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;
+    // A `wasm_import` library's functions are the host's, which the Wasm backend
+    // provides for the object as it does for a static archive.
+    let statically = link.kind == SysLinkKind::YlStatic
+        || link.kind == SysLinkKind::YlBundled
+        || link.kind == SysLinkKind::YlWasmImport;
     put(inout text_out, "\",\n    link = ");
     put(
         inout text_out,
@@ -2516,7 +2575,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
             if link.kind == SysLinkKind::YlWasmImport {
                 return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name);
             }
-            put_library_function(inout text_out, in ir, fun, in module);
+            put_library_function(inout text_out, in ir, fun, in module, link.kind);
         }
     }
     for i in 0..ir.funs.len() {
@@ -2531,7 +2590,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
         if grouped(fun) {
             put_address_import(inout text_out, in ir, fun, in module);
         } else {
-            put_library_function(inout text_out, in ir, fun, in module);
+            put_library_function(inout text_out, in ir, fun, in module, link.kind);
         }
     }
     put_errno_imports(inout text_out, in ir, target);
@@ -2583,7 +2642,11 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
         match passing(in ir, fun, i) {
             Passing::PsSlice | Passing::PsPointer | Passing::PsNullablePointer => {
                 put(inout text_out, lend(param));
-                put_name(inout text_out, in ir, param.name);
+                if takes_out(in ir, fun, i) {
+                    put_wire_local(inout text_out, in ir, param.name);
+                } else {
+                    put_name(inout text_out, in ir, param.name);
+                }
             },
             Passing::PsStruct => {
                 put(inout text_out, lend(param));
@@ -2679,8 +2742,14 @@ fn put_count_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysNam
 
 // The body of the `if` whose condition is written: returns the error for
 // arguments C cannot take.
-fn put_refusal(inout text_out: ChunkSeq[u8], fun: SysFun) {
-    put(inout text_out, " {\n        return Result::Err(OsError { code: ");
+fn put_refusal(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, " {\n");
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        if takes_out(in ir, fun, index) {
+            put_write_back(inout text_out, in ir, fun, index, in "        ");
+        }
+    }
+    put(inout text_out, "        return Result::Err(OsError { code: ");
     put(
         inout text_out,
         if fun.contract == SysErrorContract::YeWin32Error {
@@ -2715,7 +2784,7 @@ fn put_c_strings(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) 
         put_name(inout text_out, in ir, param.name);
         put(inout text_out, BYTES_SUFFIX);
         put(inout text_out, " -% 1).unwrap_or(1) != 0");
-        put_refusal(inout text_out, fun);
+        put_refusal(inout text_out, in ir, fun);
     }
 }
 
@@ -2736,7 +2805,7 @@ fn put_c_string_lists(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: Sys
         put_name(inout text_out, in ir, param.name);
         put(inout text_out, LIST_SUFFIX);
         put(inout text_out, ")");
-        put_refusal(inout text_out, fun);
+        put_refusal(inout text_out, in ir, fun);
     }
 }
 
@@ -2763,7 +2832,7 @@ fn put_pinned_checks(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysF
             put_name(inout text_out, in ir, param.name);
             put(inout text_out, BYTES_SUFFIX);
             put(inout text_out, " == 0");
-            put_refusal(inout text_out, fun);
+            put_refusal(inout text_out, in ir, fun);
         }
     }
 }
@@ -2798,7 +2867,7 @@ fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
                 put_count(inout text_out, in ir, slice);
                 put(inout text_out, " != ");
                 put_count_name(inout text_out, in ir, length.name);
-                put_refusal(inout text_out, fun);
+                put_refusal(inout text_out, in ir, fun);
             }
         }
         let limit = length_limit(in ir, length.ty);
@@ -2807,7 +2876,7 @@ fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
             put_count_name(inout text_out, in ir, length.name);
             put(inout text_out, " > ");
             put_number(inout text_out, limit);
-            put_refusal(inout text_out, fun);
+            put_refusal(inout text_out, in ir, fun);
         }
         let ty = wrapper_type(in ir, length.ty);
         put(inout text_out, "    let ");
@@ -2883,7 +2952,7 @@ fn put_total_body(
     put(inout text_out, "    ");
     let from = library_result(in ir, fun);
     let to = ok_type(in ir, fun);
-    let written = writes_structs(in ir, fun);
+    let written = writes_any_back(in ir, fun);
     let unit = match to {
         Spelled::SpUnit => true,
         _ => false,
@@ -3221,7 +3290,7 @@ fn put_wrapper(
             | Passing::PsCWStr
             | Passing::PsCStrArray
             | Passing::PsPinnedSlice
-            | Passing::PsPinnedPointer => put(inout text_out, lend(param)),
+            | Passing::PsPinnedPointer => put(inout text_out, declared_mode(in ir, fun, j)),
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
             Passing::PsMapping => put(inout text_out, mapping_mode(param)),
             _ => (),

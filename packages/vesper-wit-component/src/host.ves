@@ -14,6 +14,7 @@
 
 use @vesper/check-data::util::{add, inc};
 use self::comp::{at64, byte};
+use self::imports::{DECL_USE, Imports, decl_at, find_interface, interface_at};
 use self::wit::{Wit, foreign_of};
 
 const DECIMAL_RADIX: u64 = 10;
@@ -1061,10 +1062,58 @@ impl Lowerings {
     }
 }
 
+// How an import of an interface of the imports file lowers: its values may
+// hold lists and strings, so every function takes `memory`, `realloc` and
+// the string encoding.
+fn imported_lower_kind(in field: Slice[u8]) -> u8 {
+    let drop = "[resource-drop]".as_bytes();
+    if field.len() > drop.len() && eq(in field[0..drop.len()], in drop) {
+        L_DROP
+    } else {
+        L_MEMORY_REALLOC_UTF8
+    }
+}
+
 // Core imports of the `foreign` interfaces are numbered after the host
 // interfaces (`IF_COUNT`), and each lowers directly: its values are scalars.
-pub fn plan_lowerings(in core: Core, in hosts: Slice[u32], in wit: Wit) -> Option[Lowerings] {
-    let mut imports = ChunkSeq::with_capacity[Lowering](core.imports.len());
+// The interfaces of `imports` are numbered after those.
+// Which of the imported interfaces the core module needs: those it imports
+// from, and those they take types from. An interface is written after those it
+// uses, so one pass from the last finds them all.
+pub fn needed_interfaces(in core: Core, in imports: Imports) -> ChunkSeq[bool] {
+    let mut needed = ChunkSeq::new[bool]();
+    needed.resize(imports.interfaces.len(), false);
+    for k in 0..core.imports.len() {
+        let imp = imp_at(in core, k);
+        let module = core.text[imp.module_start..add(imp.module_start, imp.module_len)];
+        let found = find_interface(in imports, in module);
+        if found < needed.len() {
+            let marked = needed.try_set(found, true);
+        }
+    }
+    for back in 0..needed.len() {
+        let i = needed.len() -% 1 -% back;
+        if needed.try_get(i) != Option::Some(true) {
+            continue;
+        }
+        let interface = interface_at(in imports, i);
+        for k in 0..interface.decl_count {
+            let decl = decl_at(in imports, add(interface.decl_start, k));
+            if decl.kind == DECL_USE {
+                let marked = needed.try_set(decl.source, true);
+            }
+        }
+    }
+    needed
+}
+
+pub fn plan_lowerings(
+    in core: Core,
+    in hosts: Slice[u32],
+    in wit: Wit,
+    in imports: Imports,
+) -> Option[Lowerings] {
+    let mut lowered = ChunkSeq::with_capacity[Lowering](core.imports.len());
     let mut unique = ChunkSeq::new[u64]();
     let mut type_of = ChunkSeq::new[u64]();
     for k in 0..core.imports.len() {
@@ -1074,18 +1123,25 @@ pub fn plan_lowerings(in core: Core, in hosts: Slice[u32], in wit: Wit) -> Optio
         if let Option::Some(number) = foreign_of(in wit.text, in wit.foreign, in module) {
             iface = wrapping_u8(IF_COUNT +% number);
         }
+        let imported = find_interface(in imports, in module);
+        if imported < imports.interfaces.len() {
+            iface = wrapping_u8(IF_COUNT +% wit.foreign.len() +% imported);
+        }
         if widen_u64(iface) >= hosts.len() || at32(in hosts, widen_u64(iface)) == NONE32 {
             return Option::None;
         }
-        let kind = if widen_u64(iface) >= IF_COUNT {
+        let field = core.text[imp.field_start..add(imp.field_start, imp.field_len)];
+        let kind = if imported < imports.interfaces.len() {
+            imported_lower_kind(in field)
+        } else if widen_u64(iface) >= IF_COUNT {
             L_DIRECT
         } else {
-            lower_kind(iface, in core.text[imp.field_start..add(imp.field_start, imp.field_len)])
+            lower_kind(iface, in field)
         };
         if !lower_ok(kind) || imp.ty >= core.sigs.len() {
             return Option::None;
         }
-        imports.push(Lowering { iface, kind, slot: type_of.len() });
+        lowered.push(Lowering { iface, kind, slot: type_of.len() });
         if lower_is_indirect(kind) {
             let mut found = unique.len();
             for u in 0..unique.len() {
@@ -1100,7 +1156,7 @@ pub fn plan_lowerings(in core: Core, in hosts: Slice[u32], in wit: Wit) -> Optio
             type_of.push(found);
         }
     }
-    let plan = Lowerings { imports, unique, type_of };
+    let plan = Lowerings { imports: lowered, unique, type_of };
     Option::Some(plan)
 }
 

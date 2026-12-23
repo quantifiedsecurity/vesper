@@ -5,10 +5,31 @@
 // written while it is mapped. Map only files the program controls, and read a
 // file instead when it does not.
 
+use @vesper/ffi::{CWStr, c_wstr};
+use self::sys::mapfile::{
+    CP_UTF8,
+    FILE_ATTRIBUTE_NORMAL,
+    FILE_MAP_READ,
+    FILE_SHARE_ALL,
+    FileMap,
+    FileMapView,
+    GENERIC_READ,
+    MB_ERR_INVALID_CHARS,
+    OPEN_EXISTING,
+    PAGE_READONLY,
+    close_handle,
+    create_file_mapping_w,
+    create_file_w,
+    get_file_size_ex,
+    map_view_of_file,
+    multi_byte_to_wide_char,
+    unmap_view_of_file,
+};
+
 // What became of `map_file`. An empty file is not mapped, since `kernel32`
 // cannot create a mapping of no bytes.
 pub linear enum MapOutcome {
-    MapOpened(FileMap),
+    MapOpened(FileMapView),
     MapEmpty,
     MapNoOpen,
     MapNoLength,
@@ -22,7 +43,7 @@ const UNIT_BITS: u32 = 16;
 
 // `path` as UTF-16, empty when it is not UTF-8. A path has at most as many
 // UTF-16 units as UTF-8 bytes.
-fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[MapFile]] {
+fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[mapfile]] {
     let mut words = ChunkSeq::with_capacity[u32](path.len());
     for _ in 0..path.len() {
         words.push(0);
@@ -31,12 +52,16 @@ fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[MapFile]] {
     if path.is_empty() {
         return wide;
     }
-    let count = MapFile::MultiByteToWideChar(
-        MapFile::CP_UTF8,
-        MapFile::MB_ERR_INVALID_CHARS,
+    let answer = multi_byte_to_wide_char(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
         in path,
         inout words[0..path.len()],
     );
+    let count = match answer {
+        Result::Ok(count) => count,
+        Result::Err(_) => 0,
+    };
     let units = wrapping_u64(widen_i64(count));
     for i in 0..path.len() {
         if i < units {
@@ -53,44 +78,57 @@ fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[MapFile]] {
 }
 
 // Maps the first `len` bytes of the open file `file`.
-fn map_open(file: u64, len: u64) -> MapOutcome eff [Ffi[MapFile]] {
-    let (mapping, _) = MapFile::CreateFileMappingW(file, 0, MapFile::PAGE_READONLY, 0, 0, 0);
-    if mapping == 0 {
-        return MapOutcome::MapRefused;
-    }
-    let outcome = match MapFile::MapViewOfFile(mapping, MapFile::FILE_MAP_READ, 0, 0, len) {
-        Some(m) => MapOutcome::MapOpened(m),
+fn map_open(file: u64, len: u64) -> MapOutcome eff [Ffi[mapfile]] {
+    let mapping = match create_file_mapping_w(file, 0, PAGE_READONLY, 0, 0, 0) {
+        Result::Ok(mapping) => mapping,
+        Result::Err(_) => return MapOutcome::MapRefused,
+    };
+    let outcome = match map_view_of_file(mapping, FILE_MAP_READ, 0, 0, len) {
+        // The view's `data` is the file's bytes.
+        Some(region) => handle Fail[RuntimeError] in {
+            MapOutcome::MapOpened(region.view())
+        } with {
+            return v => v,
+            raise(_, _) => MapOutcome::MapRefused,
+        },
         None => MapOutcome::MapRefused,
     };
     // The view holds its own reference to the mapping and the file.
-    MapFile::CloseHandle(mapping);
+    close_handle(mapping);
     outcome
 }
 
 // Maps the file at `path` when it holds no more than `max_bytes`.
-pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[MapFile]] {
+pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[mapfile]] {
     let wide = wide_path(in path);
     if wide.is_empty() {
         return MapOutcome::MapNoOpen;
     }
-    let file = match MapFile::CreateFileW(
-        in wide.as_slice(),
-        MapFile::GENERIC_READ,
-        MapFile::FILE_SHARE_ALL,
+    match c_wstr(in wide.as_slice()) {
+        Option::Some(name) => map_named(in name, max_bytes),
+        Option::None => MapOutcome::MapNoOpen,
+    }
+}
+
+fn map_named(in name: CWStr, max_bytes: u64) -> MapOutcome eff [Ffi[mapfile]] {
+    let file = match create_file_w(
+        in name,
+        GENERIC_READ,
+        FILE_SHARE_ALL,
         0,
-        MapFile::OPEN_EXISTING,
-        MapFile::FILE_ATTRIBUTE_NORMAL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
         0,
     ) {
-        Result::Ok((handle, _)) => handle,
+        Result::Ok(handle) => handle,
         Result::Err(_) => return MapOutcome::MapNoOpen,
     };
-    if file == MapFile::INVALID_HANDLE_VALUE {
-        return MapOutcome::MapNoOpen;
-    }
     let mut size: i64 = 0;
-    let (sized, _) = MapFile::GetFileSizeEx(file, inout size);
-    let outcome = if sized == 0 || size < 0 {
+    let sized = match get_file_size_ex(file, inout size) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let outcome = if !sized || size < 0 {
         MapOutcome::MapNoLength
     } else if wrapping_u64(size) > max_bytes {
         MapOutcome::MapTooLarge
@@ -99,10 +137,11 @@ pub fn map_file(in path: Slice[u8], max_bytes: u64) -> MapOutcome eff [Ffi[MapFi
     } else {
         map_open(file, wrapping_u64(size))
     };
-    MapFile::CloseHandle(file);
+    close_handle(file);
     outcome
 }
 
-pub fn unmap_file(sink map: FileMap) eff [Ffi[MapFile]] {
-    MapFile::UnmapViewOfFile(sink map);
+pub fn unmap_file(sink map: FileMapView) eff [Ffi[mapfile]] {
+    let region = map.unview();
+    unmap_view_of_file(sink region);
 }

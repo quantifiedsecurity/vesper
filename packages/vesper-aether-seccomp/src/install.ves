@@ -1,6 +1,19 @@
 // The filter install on the calling thread, and the calls that show what an
 // installed filter does.
+use self::sys::vmm_sys::{
+    close,
+    free,
+    getauxval,
+    getpid,
+    ioctl,
+    load,
+    malloc,
+    prctl,
+    socket,
+    store,
+};
 use @vesper/aether-core::seccomp::seccomp_validate;
+use @vesper/ffi::OsError;
 use super::profile::SeccompArch;
 
 const PR_SET_SECCOMP: i32 = 22;
@@ -31,18 +44,18 @@ pub copy struct SeccompRefused {
     pub errno: u32,
 }
 
-pub fn put_word(address: u64, value: u64) eff [Ffi[VmmSys]] {
-    let _ = VmmSys::store(address, in value, WORD_BYTES);
+pub fn put_word(address: u64, value: u64) eff [Ffi[vmm_sys]] {
+    let _ = store(address, in value, WORD_BYTES);
 }
 
-pub fn get_word(address: u64) -> u64 eff [Ffi[VmmSys]] {
+pub fn get_word(address: u64) -> u64 eff [Ffi[vmm_sys]] {
     let mut value: u64 = 0;
-    let _ = VmmSys::load(inout value, address, WORD_BYTES);
+    let _ = load(inout value, address, WORD_BYTES);
     value
 }
 
 // Writes a `struct sock_fprog` at `address` with the program behind it.
-pub fn put_program(address: u64, in program: Slice[u64]) eff [Ffi[VmmSys]] {
+pub fn put_program(address: u64, in program: Slice[u64]) eff [Ffi[vmm_sys]] {
     let first = address +% FPROG_BYTES;
     put_word(address, program.len());
     put_word(address +% WORD_BYTES, first);
@@ -58,44 +71,47 @@ pub fn program_bytes(length: u64) -> u64 {
 }
 
 // Installs the `struct sock_fprog` at `address` on the calling thread.
-pub fn install_at(address: u64) -> Result[(), SeccompRefused] eff [Ffi[VmmSys]] {
-    let (privileges, privileges_errno) = VmmSys::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    if privileges < 0 {
-        return Result::Err(SeccompRefused {
-            step: SeccompStep::StepNoNewPrivs,
-            errno: privileges_errno,
-        });
+pub fn install_at(address: u64) -> Result[(), SeccompRefused] eff [Ffi[vmm_sys]] {
+    match prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) {
+        Result::Ok(_) => {}
+        Result::Err(failure) => {
+            return Result::Err(SeccompRefused {
+                step: SeccompStep::StepNoNewPrivs,
+                errno: errno_of(in failure),
+            });
+        }
     }
-    let (filtered, filter_errno) = VmmSys::prctl(
-        PR_SET_SECCOMP,
-        SECCOMP_MODE_FILTER,
-        address,
-        0,
-        0,
-    );
-    if filtered < 0 {
-        return Result::Err(SeccompRefused { step: SeccompStep::StepFilter, errno: filter_errno });
+    match prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, address, 0, 0) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(failure) => Result::Err(SeccompRefused {
+            step: SeccompStep::StepFilter,
+            errno: errno_of(in failure),
+        }),
     }
-    Result::Ok(())
+}
+
+// The error number `failure` carries.
+pub fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
 }
 
 // Installs `program` on the calling thread (threads it creates later inherit
 // it) after setting `PR_SET_NO_NEW_PRIVS`. There is no way back for this
 // thread.
-pub fn install_seccomp(in program: Slice[u64]) -> Result[(), SeccompRefused] eff [Ffi[VmmSys]] {
+pub fn install_seccomp(in program: Slice[u64]) -> Result[(), SeccompRefused] eff [Ffi[vmm_sys]] {
     match seccomp_validate(in program) {
         Result::Err(_) => {
             return Result::Err(SeccompRefused { step: SeccompStep::StepProgram, errno: EINVAL });
         }
         Result::Ok(_) => {}
     }
-    let address = VmmSys::malloc(program_bytes(program.len()));
+    let address = malloc(program_bytes(program.len()));
     if address == 0 {
         return Result::Err(SeccompRefused { step: SeccompStep::StepMemory, errno: ENOMEM });
     }
     put_program(address, in program);
     let installed = install_at(address);
-    VmmSys::free(address);
+    free(address);
     installed
 }
 
@@ -108,41 +124,43 @@ pub copy enum SeccompProbe {
     ProbeIoctl(u32),
 }
 
-fn outcome(value: i32, errno: u32) -> i64 {
-    if value < 0 {
-        0 -% widen_i64(wrapping_i32(widen_i64(errno)))
-    } else {
-        widen_i64(value)
+fn outcome(in answer: Result[i32, OsError]) -> i64 {
+    match answer {
+        Result::Ok(value) => widen_i64(value),
+        Result::Err(failure) => 0 -% widen_i64(failure.code),
     }
 }
 
 // Runs `probe`; its result, or `-errno`.
-pub fn seccomp_probe(probe: SeccompProbe) -> i64 eff [Ffi[VmmSys]] {
+pub fn seccomp_probe(probe: SeccompProbe) -> i64 eff [Ffi[vmm_sys]] {
     match probe {
-        SeccompProbe::ProbeGetpid => widen_i64(VmmSys::getpid()),
+        SeccompProbe::ProbeGetpid => widen_i64(getpid()),
         SeccompProbe::ProbeSocket => {
-            let (descriptor, errno) = VmmSys::socket(AF_INET, SOCK_STREAM, 0);
-            if descriptor >= 0 {
-                let _ = VmmSys::close(descriptor);
+            let answer = socket(AF_INET, SOCK_STREAM, 0);
+            match answer {
+                Result::Ok(descriptor) => {
+                    let _ = close(descriptor);
+                }
+                Result::Err(_) => {}
             }
-            outcome(descriptor, errno)
+            outcome(in answer)
         }
         SeccompProbe::ProbeIoctl(request) => {
-            let (result, errno) = VmmSys::ioctl(-1, widen_u64(request), 0);
-            outcome(result, errno)
+            let answer = ioctl(-1, widen_u64(request), 0);
+            outcome(in answer)
         }
     }
 }
 
 // The architecture this process runs as, by the first letter of its platform
 // name (`x86_64` or `aarch64`).
-pub fn seccomp_host_arch() -> Option[SeccompArch] eff [Ffi[VmmSys]] {
-    let platform = VmmSys::getauxval(AT_PLATFORM);
+pub fn seccomp_host_arch() -> Option[SeccompArch] eff [Ffi[vmm_sys]] {
+    let platform = getauxval(AT_PLATFORM);
     if platform == 0 {
         return Option::None;
     }
     let mut first: u64 = 0;
-    let _ = VmmSys::load(inout first, platform, 1);
+    let _ = load(inout first, platform, 1);
     let letter = wrapping_u8(first);
     if letter == PLATFORM_X86_64 {
         Option::Some(SeccompArch::SeccompX86_64)

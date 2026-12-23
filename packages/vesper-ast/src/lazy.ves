@@ -8,6 +8,27 @@
 //         match value { E::V(a, b) => $lazy_force$E($lazy$E$V(a, b)), o => o }
 //     }
 //
+// The self calls are tail calls, which lowering turns into jumps, so a chain of
+// lazy values takes constant stack. A body that is a `match` of its `!` child
+// forces that child, which would recurse; such a variant's child is forced
+// first, with the variant kept on a heap list until it is:
+//
+//     enum $LazyPending$E { $Done, $V(T, Box[$LazyPending$E]) }
+//     fn $lazy_drive$E(sink value: E, sink pending: $LazyPending$E) -> E {
+//         match value {
+//             E::V(x, s) => match s {
+//                 Box(c) => $lazy_drive$E(c, $LazyPending$E::$V(x, Box::new(pending))),
+//             },
+//             o => match pending {
+//                 $LazyPending$E::$Done => o,
+//                 $LazyPending$E::$V(x, rest) => match rest {
+//                     Box(below) => $lazy_drive$E($lazy$E$V(x, Box::new(o)), below),
+//                 },
+//             },
+//         }
+//     }
+//     fn $lazy_force$E(sink value: E) -> E { $lazy_drive$E(value, $LazyPending$E::$Done) }
+//
 // and a `match v` whose first arm names a variant of `E` is lowered as
 // `match $lazy_force$E(sink v)`, or through `$lazy_force_box$E` when the arm
 // looks through a `Box`. Such a match only ever sees a strict variant, and it
@@ -24,10 +45,11 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
-use @vesper/check-data::names::OR_PATTERN;
+use @vesper/check-data::names::{LAZY_DRIVE_PREFIX, LAZY_FORCE_PREFIX, OR_PATTERN};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::inc;
 use self::{
+    AdtNode,
     ArgNode,
     Ast,
     BoundNode,
@@ -35,12 +57,14 @@ use self::{
     EX_CALL,
     EX_NAME,
     ExprNode,
+    FieldNode,
     FnNode,
     ItemNode,
     MATCH_INOUT,
     PAT_CONSTRUCTOR,
     ParamNode,
     TYPE_NAMED,
+    VariantNode,
     expr_at,
     list_at,
     list_len,
@@ -52,6 +76,7 @@ use self::generators::{EX_LOOP, EX_MATCH, PAT_BIND, PAT_TUPLE, PAT_WILD};
 use self::lower::{
     FUNCTION_ITEM,
     L,
+    MODALITY_NONE,
     decimal_name,
     declaration_error,
     effects_node,
@@ -68,15 +93,25 @@ use self::lower::{
     push,
     w,
 };
+use self::merge::ITEM_ADT;
 
 const BODY_PREFIX: Str = "$lazy$";
-const FORCE_PREFIX: Str = "$lazy_force$";
+const PENDING_PREFIX: Str = "$LazyPending$";
+const DONE_VARIANT: Str = "$Done";
+// Before a variant's own name, which a bare constructor in the source spells.
+const PENDING_VARIANT_PREFIX: Str = "$";
 const FORCE_BOX_PREFIX: Str = "$lazy_force_box$";
 const BOX_NAME: Str = "Box";
 const BOX_NEW_NAME: Str = "Box::new";
 const VALUE_NAME: Str = "$lazy_value";
 const OTHER_NAME: Str = "$lazy_other";
 const PAYLOAD_PREFIX: Str = "$lazy_field";
+const PENDING_NAME: Str = "$lazy_pending";
+const CHILD_NAME: Str = "$lazy_child";
+const REST_NAME: Str = "$lazy_rest";
+const BELOW_NAME: Str = "$lazy_below";
+// A lazy variant with no `!` child to force first.
+pub const NO_SPINE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const BODY_SEPARATOR: Str = "$";
 
 // The spans a force call takes at a `match` keyword: its name and itself.
@@ -106,6 +141,7 @@ fn take(inout s.{end}: Spans) -> u64 {
 // when its declaration is lowered.
 pub copy struct LazyEnum {
     name: u32,
+    mode: u8,
     generics: u32,
     declared: bool,
     // Set by the matches that look through a `Box`.
@@ -127,6 +163,10 @@ pub copy struct LazyRow {
     fields: u64,
     // Declared `lazy`, so that it has a body function.
     delayed: bool,
+    // The body function's parameter list.
+    params: u32,
+    // The index of the `!` child the body forces first, or `NO_SPINE`.
+    spine: u64,
 }
 
 // The body function's name for the lazy variant `owner::variant`.
@@ -152,6 +192,52 @@ pub fn check_spine(inout l.{ast, p.d}: L, owner: u32, ty: u32, start: u64, end: 
             end,
             in "`!` marks a child of type `Box` of the enum being declared",
         );
+    }
+}
+
+// Whether `body` is a `match` that forces the parameter `name`.
+pub fn forces_first(in l: L, body: u32, name: u32) -> bool {
+    let mut node = expr_at(in l.ast, body);
+    if node.kind == EX_BLOCK && list_len(in l.ast, node.a) == 0 && node.b != none() {
+        node = expr_at(in l.ast, node.b);
+    }
+    if node.kind != EX_MATCH {
+        return false;
+    }
+    let call = expr_at(in l.ast, node.a);
+    // Only a force call starts where the `match` does.
+    if call.kind != EX_CALL || call.start != node.start || list_len(in l.ast, call.c) != 1 {
+        return false;
+    }
+    match l.ast.args.get(idx_from_raw[ArgNode](list_at(in l.ast, call.c, 0))) {
+        Option::Some(arg) => {
+            let value = expr_at(in l.ast, arg.expr);
+            value.kind == EX_NAME && value.a == name
+        },
+        Option::None => false,
+    }
+}
+
+// Records the parameters of the lazy variant `owner::variant` and the `!` child
+// its body forces first.
+pub fn describe_row(inout l.{lazy_rows}: L, owner: u32, variant: u32, params: u32, spine: u64) {
+    for i in 0..l.lazy_rows.len() {
+        if let Option::Some(row) = l.lazy_rows.try_get(i) {
+            if row.owner == owner && row.variant == variant {
+                let _ = l.lazy_rows.try_set(
+                    i,
+                    LazyRow {
+                        owner,
+                        variant,
+                        path: row.path,
+                        fields: row.fields,
+                        delayed: row.delayed,
+                        params,
+                        spine,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -204,6 +290,12 @@ pub fn expand(inout l: L) {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.declared {
                 let mut at = spans(end);
+                if has_spine(in l, item.name) {
+                    pending_enum(inout l, item, inout at);
+                    at = spans(at.end);
+                    drive_function(inout l, item, inout at);
+                    at = spans(at.end);
+                }
                 force_function(inout l, item, inout at);
                 if item.boxed {
                     at = spans(at.end);
@@ -273,6 +365,7 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
             forced.owner,
             LazyEnum {
                 name: item.name,
+                mode: item.mode,
                 generics: item.generics,
                 declared: item.declared,
                 boxed: true,
@@ -282,7 +375,7 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
     let prefix = if forced.boxed {
         FORCE_BOX_PREFIX
     } else {
-        FORCE_PREFIX
+        LAZY_FORCE_PREFIX
     };
     let force = prefixed(inout l, in prefix, item.name);
     // The call encloses the scrutinee it takes.
@@ -485,26 +578,37 @@ fn force_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
     // The parameter's span ends before the body's do: the move checks take it
     // for where the parameter is bound.
     let bound = take(inout at);
-    let force = prefixed(inout l, in FORCE_PREFIX, item.name);
+    let force = prefixed(inout l, in LAZY_FORCE_PREFIX, item.name);
     let self_ty = owner_type(inout l, item.name, item.generics);
     let value_name = l.ast.names.intern(in VALUE_NAME).id();
-    let other_name = l.ast.names.intern(in OTHER_NAME).id();
-    let arms = mark(in l);
-    for i in 0..l.lazy_rows.len() {
-        if let Option::Some(row) = l.lazy_rows.try_get(i) {
-            if row.owner == item.name && row.delayed {
-                force_arm(inout l, force, row, inout at);
+    let body = if has_spine(in l, item.name) {
+        let drive = prefixed(inout l, in LAZY_DRIVE_PREFIX, item.name);
+        let value = read(inout l, value_name, inout at);
+        let done = done_path(inout l, item.name);
+        let pending = read(inout l, done, inout at);
+        drive_call(inout l, drive, value, pending, inout at)
+    } else {
+        let other_name = l.ast.names.intern(in OTHER_NAME).id();
+        let arms = mark(in l);
+        for i in 0..l.lazy_rows.len() {
+            if let Option::Some(row) = l.lazy_rows.try_get(i) {
+                if row.owner == item.name && row.delayed {
+                    force_arm(inout l, force, row, none(), inout at);
+                }
             }
         }
-    }
-    let other = bind(inout l, other_name, inout at);
-    let result = read(inout l, other_name, inout at);
-    push(inout l, other);
-    push(inout l, result);
-    let arm_list = list_from(inout l, arms);
-    let scrutinee = read(inout l, value_name, inout at);
-    let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
-    function(inout l, item, force, value_name, self_ty, body, bound, inout at);
+        let other = bind(inout l, other_name, inout at);
+        let result = read(inout l, other_name, inout at);
+        push(inout l, other);
+        push(inout l, result);
+        let arm_list = list_from(inout l, arms);
+        let scrutinee = read(inout l, value_name, inout at);
+        mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none())
+    };
+    let entries = mark(in l);
+    param(inout l, value_name, self_ty, at.start, bound);
+    let params = list_from(inout l, entries);
+    function(inout l, item, force, params, self_ty, body, inout at);
 }
 
 fn payload_name(inout l.{ast.names, buf}: L, index: u64) -> u32 {
@@ -513,18 +617,10 @@ fn payload_name(inout l.{ast.names, buf}: L, index: u64) -> u32 {
     join_names(inout l, stem, in "", number)
 }
 
-// `E::V(a, b) => $lazy_force$E($lazy$E$V(sink a, sink b)),`
-fn force_arm(inout l: L, force: u32, row: LazyRow, inout at.{start, end}: Spans) {
-    let fields = mark(in l);
-    for i in 0..row.fields {
-        let name = payload_name(inout l, i);
-        let binding = bind(inout l, name, inout at);
-        let field = decimal_name(inout l, i);
-        push(inout l, field);
-        push(inout l, binding);
-    }
-    let field_list = list_from(inout l, fields);
-    let pattern = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), row.path, field_list, 0);
+// Pushes `E::V(a, b) => force($lazy$E$V(sink a, sink b)),`, the call passing
+// `pending` too unless it is none.
+fn force_arm(inout l: L, force: u32, row: LazyRow, pending: u32, inout at.{start, end}: Spans) {
+    let pattern = row_pattern(inout l, row, inout at);
     let args = mark(in l);
     for i in 0..row.fields {
         let name = payload_name(inout l, i);
@@ -536,9 +632,323 @@ fn force_arm(inout l: L, force: u32, row: LazyRow, inout at.{start, end}: Spans)
     let body = body_name(inout l, row.owner, row.variant);
     let callee = read(inout l, body, inout at);
     let built = mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, arg_list);
-    let forced = call(inout l, force, built, inout at);
+    let forced = if pending == none() {
+        call(inout l, force, built, inout at)
+    } else {
+        let kept = read(inout l, pending, inout at);
+        drive_call(inout l, force, built, kept, inout at)
+    };
     push(inout l, pattern);
     push(inout l, forced);
+}
+
+// `E::V($lazy_field0, ..)`.
+fn row_pattern(inout l: L, row: LazyRow, inout at.{start, end}: Spans) -> u32 {
+    let fields = mark(in l);
+    for i in 0..row.fields {
+        let name = payload_name(inout l, i);
+        let binding = bind(inout l, name, inout at);
+        let field = decimal_name(inout l, i);
+        push(inout l, field);
+        push(inout l, binding);
+    }
+    let field_list = list_from(inout l, fields);
+    mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), row.path, field_list, 0)
+}
+
+// ------------------------------------------------------------ pending forces
+
+fn has_spine(in l: L, owner: u32) -> bool {
+    for i in 0..l.lazy_rows.len() {
+        if let Option::Some(row) = l.lazy_rows.try_get(i) {
+            if row.owner == owner && row.spine != NO_SPINE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pending_name(inout l.{ast.names, buf}: L, owner: u32) -> u32 {
+    prefixed(inout l, in PENDING_PREFIX, owner)
+}
+
+// `$LazyPending$E::$Done`.
+fn done_path(inout l.{ast.names, buf}: L, owner: u32) -> u32 {
+    let pending = pending_name(inout l, owner);
+    let done = l.ast.names.intern(in DONE_VARIANT).id();
+    join_names(inout l, pending, in "::", done)
+}
+
+// `$V`, the variant of `$LazyPending$E` that keeps an `E::V`.
+fn frame_variant(inout l.{ast.names, buf}: L, row: LazyRow) -> u32 {
+    prefixed(inout l, in PENDING_VARIANT_PREFIX, row.variant)
+}
+
+// `$LazyPending$E::$V`.
+fn frame_path(inout l.{ast.names, buf}: L, row: LazyRow) -> u32 {
+    let pending = pending_name(inout l, row.owner);
+    let variant = frame_variant(inout l, row);
+    join_names(inout l, pending, in "::", variant)
+}
+
+// The type of parameter `index` of the list `params`.
+fn param_type(in l: L, params: u32, index: u64) -> u32 {
+    let id = idx_from_raw[ParamNode](list_at(in l.ast, params, index));
+    match l.ast.params.get(id) {
+        Option::Some(param) => param.ty,
+        Option::None => none(),
+    }
+}
+
+fn boxed_type(inout l: L, ty: u32) -> u32 {
+    let types = mark(in l);
+    push(inout l, ty);
+    let type_args = list_from(inout l, types);
+    let box_symbol = l.ast.names.intern(in BOX_NAME).id();
+    named(inout l, box_symbol, type_args)
+}
+
+fn field(inout l.{ast.fields, ast.names, buf, stk}: L, index: u64, ty: u32) {
+    let name = decimal_name(inout l, index);
+    let id = l.ast.fields.alloc(FieldNode { name, ty, modality: MODALITY_NONE, temperature: 0 });
+    push(inout l, id.raw());
+}
+
+// `enum $LazyPending$E { $Done, $V(others.., Box[$LazyPending$E]) }`: a variant
+// holds the payloads of an `E::V` whose `!` child is being forced, and the
+// forces pending below it.
+fn pending_enum(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    let name = pending_name(inout l, item.name);
+    let self_ty = owner_type(inout l, name, item.generics);
+    let below = boxed_type(inout l, self_ty);
+    let variants = mark(in l);
+    let done = l.ast.names.intern(in DONE_VARIANT).id();
+    let empty = l.ast.variants.alloc(VariantNode { name: done, fields: 0, named: false });
+    push(inout l, empty.raw());
+    for i in 0..l.lazy_rows.len() {
+        if let Option::Some(row) = l.lazy_rows.try_get(i) {
+            if row.owner == item.name && row.spine != NO_SPINE {
+                let fields = mark(in l);
+                let mut next: u64 = 0;
+                for j in 0..row.fields {
+                    if j != row.spine {
+                        let ty = param_type(in l, row.params, j);
+                        field(inout l, next, ty);
+                        next = inc(next);
+                    }
+                }
+                field(inout l, next, below);
+                let field_list = list_from(inout l, fields);
+                let frame = frame_variant(inout l, row);
+                let variant = l.ast.variants
+                    .alloc(VariantNode { name: frame, fields: field_list, named: false });
+                push(inout l, variant.raw());
+            }
+        }
+    }
+    let variant_list = list_from(inout l, variants);
+    let adt = l.ast.adts.alloc(
+        AdtNode {
+            name,
+            mode: item.mode,
+            generics: item.generics,
+            variants: variant_list,
+            is_enum: true,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: n32(at.start),
+            end: n32(take(inout at)),
+        },
+    );
+    copy_bounds(inout l, item.name, name);
+    let declared = item_node(inout l, ITEM_ADT, adt.raw());
+    l.ast.m_items.push(declared);
+}
+
+// `Box(name)`.
+fn box_pattern(inout l: L, name: u32, inout at.{start, end}: Spans) -> u32 {
+    let inner = bind(inout l, name, inout at);
+    let fields = mark(in l);
+    let index = decimal_name(inout l, 0);
+    push(inout l, index);
+    push(inout l, inner);
+    let field_list = list_from(inout l, fields);
+    let box_symbol = l.ast.names.intern(in BOX_NAME).id();
+    mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), box_symbol, field_list, 0)
+}
+
+// `match scrutinee { Box(name) => value }`.
+fn unboxing(
+    inout l: L,
+    scrutinee: u32,
+    name: u32,
+    value: u32,
+    inout at.{start, end}: Spans,
+) -> u32 {
+    let pattern = box_pattern(inout l, name, inout at);
+    let arms = mark(in l);
+    push(inout l, pattern);
+    push(inout l, value);
+    let arm_list = list_from(inout l, arms);
+    let read_box = read(inout l, scrutinee, inout at);
+    mk(inout l, EX_MATCH, at.start, take(inout at), read_box, arm_list, none())
+}
+
+fn boxed_value(inout l: L, value: u32, inout at.{start, end}: Spans) -> u32 {
+    let box_new = l.ast.names.intern(in BOX_NEW_NAME).id();
+    call(inout l, box_new, value, inout at)
+}
+
+// `drive(sink value, sink pending)`.
+fn drive_call(
+    inout l: L,
+    drive: u32,
+    value: u32,
+    pending: u32,
+    inout at.{start, end}: Spans,
+) -> u32 {
+    let callee = read(inout l, drive, inout at);
+    let first = sink_arg(inout l, value);
+    let second = sink_arg(inout l, pending);
+    let entries = mark(in l);
+    push(inout l, first);
+    push(inout l, second);
+    let args = list_from(inout l, entries);
+    mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, args)
+}
+
+// `E::V(a, c) => match c {
+//     Box(child) => drive(child, $LazyPending$E::$V(a, Box::new(pending))),
+// },`
+fn spine_arm(inout l: L, drive: u32, row: LazyRow, pending: u32, inout at.{start, end}: Spans) {
+    let pattern = row_pattern(inout l, row, inout at);
+    let args = mark(in l);
+    for i in 0..row.fields {
+        if i != row.spine {
+            let name = payload_name(inout l, i);
+            let value = read(inout l, name, inout at);
+            let arg = sink_arg(inout l, value);
+            push(inout l, arg);
+        }
+    }
+    let kept = read(inout l, pending, inout at);
+    let below = boxed_value(inout l, kept, inout at);
+    let last = sink_arg(inout l, below);
+    push(inout l, last);
+    let arg_list = list_from(inout l, args);
+    let path = frame_path(inout l, row);
+    let callee = read(inout l, path, inout at);
+    let frame = mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, arg_list);
+    let child_name = l.ast.names.intern(in CHILD_NAME).id();
+    let child = read(inout l, child_name, inout at);
+    let next = drive_call(inout l, drive, child, frame, inout at);
+    let spine = payload_name(inout l, row.spine);
+    let body = unboxing(inout l, spine, child_name, next, inout at);
+    push(inout l, pattern);
+    push(inout l, body);
+}
+
+// `$LazyPending$E::$V(a, rest) => match rest {
+//     Box(below) => drive($lazy$E$V(a, Box::new(forced)), below),
+// },`
+fn resume_arm(inout l: L, drive: u32, row: LazyRow, forced: u32, inout at.{start, end}: Spans) {
+    let rest_name = l.ast.names.intern(in REST_NAME).id();
+    let below_name = l.ast.names.intern(in BELOW_NAME).id();
+    let fields = mark(in l);
+    let mut next: u64 = 0;
+    for i in 0..row.fields {
+        if i != row.spine {
+            let name = payload_name(inout l, i);
+            let binding = bind(inout l, name, inout at);
+            let index = decimal_name(inout l, next);
+            push(inout l, index);
+            push(inout l, binding);
+            next = inc(next);
+        }
+    }
+    let rest = bind(inout l, rest_name, inout at);
+    let index = decimal_name(inout l, next);
+    push(inout l, index);
+    push(inout l, rest);
+    let field_list = list_from(inout l, fields);
+    let path = frame_path(inout l, row);
+    let pattern = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), path, field_list, 0);
+    let args = mark(in l);
+    for i in 0..row.fields {
+        let value = if i == row.spine {
+            let child = read(inout l, forced, inout at);
+            boxed_value(inout l, child, inout at)
+        } else {
+            let name = payload_name(inout l, i);
+            read(inout l, name, inout at)
+        };
+        let arg = sink_arg(inout l, value);
+        push(inout l, arg);
+    }
+    let arg_list = list_from(inout l, args);
+    let body_fn = body_name(inout l, row.owner, row.variant);
+    let callee = read(inout l, body_fn, inout at);
+    let built = mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, arg_list);
+    let below = read(inout l, below_name, inout at);
+    let resumed = drive_call(inout l, drive, built, below, inout at);
+    let body = unboxing(inout l, rest_name, below_name, resumed, inout at);
+    push(inout l, pattern);
+    push(inout l, body);
+}
+
+// `fn $lazy_drive$E(sink value: E, sink pending: $LazyPending$E) -> E`.
+fn drive_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    let value_bound = take(inout at);
+    let pending_bound = take(inout at);
+    let drive = prefixed(inout l, in LAZY_DRIVE_PREFIX, item.name);
+    let self_ty = owner_type(inout l, item.name, item.generics);
+    let pending_enum_name = pending_name(inout l, item.name);
+    let pending_ty = owner_type(inout l, pending_enum_name, item.generics);
+    let value_name = l.ast.names.intern(in VALUE_NAME).id();
+    let pending = l.ast.names.intern(in PENDING_NAME).id();
+    let other_name = l.ast.names.intern(in OTHER_NAME).id();
+    let arms = mark(in l);
+    for i in 0..l.lazy_rows.len() {
+        if let Option::Some(row) = l.lazy_rows.try_get(i) {
+            if row.owner == item.name && row.delayed {
+                if row.spine == NO_SPINE {
+                    force_arm(inout l, drive, row, pending, inout at);
+                } else {
+                    spine_arm(inout l, drive, row, pending, inout at);
+                }
+            }
+        }
+    }
+    // A value in weak head normal form resumes the last pending force.
+    let other = bind(inout l, other_name, inout at);
+    let resumes = mark(in l);
+    let done = done_path(inout l, item.name);
+    let done_pattern = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), done, 0, 0);
+    let result = read(inout l, other_name, inout at);
+    push(inout l, done_pattern);
+    push(inout l, result);
+    for i in 0..l.lazy_rows.len() {
+        if let Option::Some(row) = l.lazy_rows.try_get(i) {
+            if row.owner == item.name && row.spine != NO_SPINE {
+                resume_arm(inout l, drive, row, other_name, inout at);
+            }
+        }
+    }
+    let resume_list = list_from(inout l, resumes);
+    let kept = read(inout l, pending, inout at);
+    let resume = mk(inout l, EX_MATCH, at.start, take(inout at), kept, resume_list, none());
+    push(inout l, other);
+    push(inout l, resume);
+    let arm_list = list_from(inout l, arms);
+    let scrutinee = read(inout l, value_name, inout at);
+    let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
+    let entries = mark(in l);
+    param(inout l, value_name, self_ty, at.start, value_bound);
+    param(inout l, pending, pending_ty, at.start, pending_bound);
+    let params = list_from(inout l, entries);
+    function(inout l, item, drive, params, self_ty, body, inout at);
 }
 
 // `fn $lazy_force_box$E(sink value: Box[E]) -> Box[E] {
@@ -547,70 +957,55 @@ fn force_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) 
     // The parameter's span ends before the body's do: the move checks take it
     // for where the parameter is bound.
     let bound = take(inout at);
-    let force = prefixed(inout l, in FORCE_PREFIX, item.name);
+    let force = prefixed(inout l, in LAZY_FORCE_PREFIX, item.name);
     let force_box = prefixed(inout l, in FORCE_BOX_PREFIX, item.name);
     let self_ty = owner_type(inout l, item.name, item.generics);
-    let types = mark(in l);
-    push(inout l, self_ty);
-    let type_args = list_from(inout l, types);
-    let box_symbol = l.ast.names.intern(in BOX_NAME).id();
-    let box_ty = named(inout l, box_symbol, type_args);
+    let box_ty = boxed_type(inout l, self_ty);
     let value_name = l.ast.names.intern(in VALUE_NAME).id();
     let other_name = l.ast.names.intern(in OTHER_NAME).id();
-    let inner = bind(inout l, other_name, inout at);
-    let fields = mark(in l);
-    let field = decimal_name(inout l, 0);
-    push(inout l, field);
-    push(inout l, inner);
-    let field_list = list_from(inout l, fields);
-    let pattern = mkp(
-        inout l,
-        PAT_CONSTRUCTOR,
-        at.start,
-        take(inout at),
-        box_symbol,
-        field_list,
-        0,
-    );
+    let pattern = box_pattern(inout l, other_name, inout at);
     let value = read(inout l, other_name, inout at);
     let forced = call(inout l, force, value, inout at);
-    let box_new = l.ast.names.intern(in BOX_NEW_NAME).id();
-    let boxed = call(inout l, box_new, forced, inout at);
+    let boxed = boxed_value(inout l, forced, inout at);
     let arms = mark(in l);
     push(inout l, pattern);
     push(inout l, boxed);
     let arm_list = list_from(inout l, arms);
     let scrutinee = read(inout l, value_name, inout at);
     let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
-    function(inout l, item, force_box, value_name, box_ty, body, bound, inout at);
+    let entries = mark(in l);
+    param(inout l, value_name, box_ty, at.start, bound);
+    let params = list_from(inout l, entries);
+    function(inout l, item, force_box, params, box_ty, body, inout at);
 }
 
-// Adds `fn name(sink param: ty) -> ty { value }` over the enum's generics.
-fn function(
-    inout l: L,
-    item: LazyEnum,
-    name: u32,
-    param: u32,
-    ty: u32,
-    value: u32,
-    bound: u64,
-    inout at.{start, end}: Spans,
-) {
+// Pushes the parameter `sink name: ty`, bound over `start..bound`.
+fn param(inout l.{ast.params, stk}: L, name: u32, ty: u32, start: u64, bound: u64) {
     let id = l.ast.params.alloc(
         ParamNode {
-            name: param,
+            name,
             pass: TyPass::Sink,
             projections: 0,
             projection_passes: 0,
             ty,
-            start: n32(at.start),
+            start: n32(start),
             end: n32(bound),
         },
     );
-    let end = take(inout at);
-    let entries = mark(in l);
     push(inout l, id.raw());
-    let params = list_from(inout l, entries);
+}
+
+// Adds `fn name(params) -> ty { value }` over the enum's generics.
+fn function(
+    inout l: L,
+    item: LazyEnum,
+    name: u32,
+    params: u32,
+    ty: u32,
+    value: u32,
+    inout at.{start, end}: Spans,
+) {
+    let end = take(inout at);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let body = mk(inout l, EX_BLOCK, at.start, end, stmts, value, none());

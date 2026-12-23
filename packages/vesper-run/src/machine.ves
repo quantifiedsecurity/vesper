@@ -68,6 +68,8 @@ use self::arith::{
     B_LE,
     B_LOR,
     B_LT,
+    B_MAX,
+    B_MIN,
     B_MUL,
     B_NE,
     B_OR,
@@ -165,7 +167,22 @@ use self::regions::{
     reserve_region,
     value_layout_size,
 };
-use self::softfloat::{equal32, equal64};
+use self::softfloat::{
+    F32_EXPONENT_BITS,
+    F32_FRACTION_BITS,
+    F64_EXPONENT_BITS,
+    F64_FRACTION_BITS,
+    ROUND_DOWN,
+    ROUND_NEAREST_AWAY,
+    ROUND_TOWARD_ZERO,
+    ROUND_UP,
+    abs_bits,
+    equal32,
+    equal64,
+    fma_bits,
+    round_bits,
+    sqrt_f64_bits,
+};
 use self::sym::{
     SYM_CAST,
     SYM_INV,
@@ -177,7 +194,7 @@ use self::sym::{
     unary as shadow_unary,
 };
 use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
-use self::vector::{vector_io, vector_op};
+use self::vector::{float_min, vector_io, vector_op};
 use self::wide::{
     I128_MAX_PATTERN,
     U128_MAX,
@@ -247,6 +264,18 @@ const FC_WIDEN: u64 = 0;
 const FC_NEAREST: u64 = 1;
 const FC_TO_BITS: u64 = 2;
 const FC_FROM_BITS: u64 = 3;
+// The unary math intrinsics, which take their float kind from the operand.
+const FC_ABS: u64 = 4;
+const FC_SQRT: u64 = 5;
+const FC_FLOOR: u64 = 6;
+const FC_CEIL: u64 = 7;
+const FC_TRUNC: u64 = 8;
+const FC_ROUND: u64 = 9;
+const SATURATING_PREFIX: Str = "saturating_";
+// `fma` is the one intrinsic of three operands: a call with no callee.
+const FMA_NAME: Str = "fma";
+const FMA_ARGUMENTS: u64 = 3;
+const CALL_FMA: u64 = 18446744073709551614;
 const FK_F32: u64 = 0;
 const FK_F64: u64 = 1;
 const FLOAT_KINDS: u64 = 2;
@@ -2834,6 +2863,10 @@ fn op_code(in machine: M, sym: u32) -> u64 {
         widen_u64(B_SAT_SUB)
     } else if spells(in machine, sym, "*|") {
         widen_u64(B_SAT_MUL)
+    } else if spells(in machine, sym, "min") {
+        widen_u64(B_MIN)
+    } else if spells(in machine, sym, "max") {
+        widen_u64(B_MAX)
     } else {
         0
     }
@@ -2909,6 +2942,10 @@ fn unary_code(in machine: M, sym: u32) -> u64 {
     } else if has_prefix(in machine, sym, SATURATING_CAST_PREFIX) {
         family = C_SATURATING;
         kind_at = add(text_start, SATURATING_CAST_PREFIX.len());
+    } else if has_prefix(in machine, sym, SATURATING_PREFIX) {
+        // `saturating_k` of a float.
+        family = C_SATURATING;
+        kind_at = add(text_start, SATURATING_PREFIX.len());
     }
     if family == NONE64 {
         return 0;
@@ -2920,10 +2957,9 @@ fn unary_code(in machine: M, sym: u32) -> u64 {
     add(add(U_CONV, family *% CONV_STRIDE), widen_u64(kind))
 }
 
-// The float conversions and bit reinterpretations (`float_conversion`,
-// `bits_intrinsic`): U_FLOAT + operation * 2 + kind, or 0. The math
-// intrinsics and saturating conversions are not codes: the machine
-// declines them.
+// The float conversions, bit reinterpretations and unary math intrinsics
+// (`float_conversion`, `bits_intrinsic`): U_FLOAT + operation * 2 + kind,
+// or 0.
 fn float_unary_code(in machine: M, sym: u32) -> u64 {
     let mut op = NONE64;
     let mut kind = NONE64;
@@ -2951,6 +2987,24 @@ fn float_unary_code(in machine: M, sym: u32) -> u64 {
     } else if spells(in machine, sym, "from_bits_f64") {
         op = FC_FROM_BITS;
         kind = FK_F64;
+    } else if spells(in machine, sym, "abs") {
+        op = FC_ABS;
+        kind = FK_F32;
+    } else if spells(in machine, sym, "sqrt") {
+        op = FC_SQRT;
+        kind = FK_F32;
+    } else if spells(in machine, sym, "floor") {
+        op = FC_FLOOR;
+        kind = FK_F32;
+    } else if spells(in machine, sym, "ceil") {
+        op = FC_CEIL;
+        kind = FK_F32;
+    } else if spells(in machine, sym, "trunc") {
+        op = FC_TRUNC;
+        kind = FK_F32;
+    } else if spells(in machine, sym, "round") {
+        op = FC_ROUND;
+        kind = FK_F32;
     }
     if op == NONE64 {
         return 0;
@@ -3437,7 +3491,11 @@ pub fn scan(inout machine: M) {
                         }
                         let ok = machine.aux.try_set(inst_id, NONE64);
                     } else if callee_index == NONE64 {
-                        if site(in machine, inst_id, SITE_EFFECT_CALL) == NONE64 {
+                        if site(in machine, inst_id, SITE_EFFECT_CALL) == NONE64
+                            && spells(in machine, callee, FMA_NAME)
+                        {
+                            let ok = machine.aux.try_set(inst_id, CALL_FMA);
+                        } else if site(in machine, inst_id, SITE_EFFECT_CALL) == NONE64 {
                             decline(inout machine, "a call of ", callee);
                         } else {
                             let ok = machine.aux.try_set(inst_id, NONE64);
@@ -5026,6 +5084,9 @@ fn unary_moded(inout machine: M, inst_id: u64, code: u64, value: Val, inout fail
         if (operand.tag == T_F32 && kind == FK_F64) || (operand.tag == T_F64 && kind == FK_F32) {
             result = canonical_val(in machine, result);
         }
+    } else if conversion > FC_ABS && conversion <= FC_ROUND {
+        // `sqrt` and the roundings canonicalise; `abs` keeps the payload.
+        result = canonical_val(in machine, result);
     }
     flush_val(in machine, inst_id, result)
 }
@@ -5054,6 +5115,8 @@ fn f64_binary(inout machine.{failed, message}: M, op: u8, a: f64, b: f64) -> Val
         return bool_val(a > b);
     } else if op == B_GE {
         return bool_val(a >= b);
+    } else if op == B_MIN || op == B_MAX {
+        return f64_val(float_min(a, b, op == B_MIN));
     }
     fail(inout machine, "invalid float operator");
     undef()
@@ -5083,9 +5146,83 @@ fn f32_binary(inout machine.{failed, message}: M, op: u8, a: f32, b: f32) -> Val
         return bool_val(a > b);
     } else if op == B_GE {
         return bool_val(a >= b);
+    } else if op == B_MIN || op == B_MAX {
+        // Both operands widen exactly, and the result is one of them or a NaN.
+        return f32_val(nearest_f32(float_min(widen_f64(a), widen_f64(b), op == B_MIN)));
     }
     fail(inout machine, "invalid float operator");
     undef()
+}
+
+// `abs`, `sqrt`, `floor`, `ceil`, `trunc` or `round` of the float `value`.
+fn float_math(inout machine.{failed, message}: M, op: u64, value: Val) -> Val {
+    if !is_float(value) {
+        fail(inout machine, "invalid float math operand");
+        return undef();
+    }
+    let single = value.tag == T_F32;
+    let fraction_bits = if single {
+        F32_FRACTION_BITS
+    } else {
+        F64_FRACTION_BITS
+    };
+    let exponent_bits = if single {
+        F32_EXPONENT_BITS
+    } else {
+        F64_EXPONENT_BITS
+    };
+    if op == FC_SQRT && single {
+        // An `f32` root through the `f64` one rounds once: `f64` has more than
+        // twice the bits of `f32` plus two.
+        let wide = to_bits_f64(widen_f64(f32_of(value)));
+        return f32_val(nearest_f32(from_bits_f64(sqrt_f64_bits(wide))));
+    }
+    let bits = if op == FC_ABS {
+        abs_bits(value.payload, fraction_bits, exponent_bits)
+    } else if op == FC_SQRT {
+        sqrt_f64_bits(value.payload)
+    } else {
+        let toward = if op == FC_FLOOR {
+            ROUND_DOWN
+        } else if op == FC_CEIL {
+            ROUND_UP
+        } else if op == FC_TRUNC {
+            ROUND_TOWARD_ZERO
+        } else {
+            ROUND_NEAREST_AWAY
+        };
+        round_bits(value.payload, fraction_bits, exponent_bits, toward)
+    };
+    Val { tag: value.tag, payload: bits, sym: 0 }
+}
+
+// `fma(a, b, c)`, the call whose operands are at `args_at`: `a * b + c`
+// rounded once.
+fn fused(inout machine: M, args_at: u64, inst_id: u64) -> Val {
+    let n = collect_args(inout machine, args_at);
+    if machine.failed {
+        return undef();
+    }
+    let a = flush_val(in machine, inst_id, val_at(in machine.arg_vals, 0));
+    let b = flush_val(in machine, inst_id, val_at(in machine.arg_vals, 1));
+    let c = flush_val(in machine, inst_id, val_at(in machine.arg_vals, 2));
+    if n != FMA_ARGUMENTS || !is_float(a) || a.tag != b.tag || a.tag != c.tag {
+        fail(inout machine, "invalid fma operands");
+        return undef();
+    }
+    let single = a.tag == T_F32;
+    let fraction_bits = if single {
+        F32_FRACTION_BITS
+    } else {
+        F64_FRACTION_BITS
+    };
+    let exponent_bits = if single {
+        F32_EXPONENT_BITS
+    } else {
+        F64_EXPONENT_BITS
+    };
+    let bits = fma_bits(a.payload, b.payload, c.payload, fraction_bits, exponent_bits);
+    flush_val(in machine, inst_id, Val { tag: a.tag, payload: bits, sym: 0 })
 }
 
 // A float conversion or bit reinterpretation (`float_unary`); `code` is
@@ -5097,6 +5234,9 @@ fn float_unary(
 ) -> Val {
     let op = (code -% U_FLOAT) / FLOAT_KINDS;
     let kind = (code -% U_FLOAT) % FLOAT_KINDS;
+    if op >= FC_ABS {
+        return float_math(inout machine, op, value);
+    }
     if op == FC_WIDEN || op == FC_NEAREST {
         // `nearest_float`: an `f32` widens exactly, an `f64` rounds to the
         // nearest `f32`; `integer_to_float` rounds an integer once.
@@ -5661,6 +5801,45 @@ pub const AT_FETCH_AND: u64 = 7;
 pub const AT_FETCH_OR: u64 = 8;
 pub const AT_FETCH_XOR: u64 = 9;
 
+// The hole operations the expansion of a module with destination holes calls
+// (preludes/holes.ves). A hole is the index of one slot of `kids`, which is
+// only ever appended to, so an address stays good for the whole run.
+pub const AT_HOLE_ROOT: u64 = 10;
+pub const AT_HOLE_WRITE: u64 = 11;
+pub const AT_HOLE_TAKE: u64 = 12;
+pub const AT_HOLE_FIELD: u64 = 13;
+pub const AT_HOLE_BLANK: u64 = 14;
+
+fn hole_call(inout machine: M, code: u64) {
+    let result = if code == AT_HOLE_ROOT {
+        let slot = machine.kids.len();
+        push_kid(inout machine, machine.zero_sym, unit());
+        u64_val(slot)
+    } else if code == AT_HOLE_BLANK {
+        // A field that waits for its hole holds unit: the evaluator refuses
+        // to move an undefined value, and nothing reads the field before then.
+        unit()
+    } else {
+        let address = val_at(in machine.arg_vals, 0).payload;
+        if code == AT_HOLE_WRITE {
+            let written = machine.kids.try_set(address, val_at(in machine.arg_vals, 1));
+            unit()
+        } else if code == AT_HOLE_TAKE {
+            kid(in machine, address)
+        } else {
+            let value = kid(in machine, address);
+            if value.tag != T_DATA {
+                fail(inout machine, "hole field of a value that is no constructor");
+                return;
+            }
+            let aggregate = agg(in machine, value);
+            u64_val(add(aggregate.kid_start, val_at(in machine.arg_vals, 1).payload))
+        }
+    };
+    machine.ret_value = result;
+    machine.control = C_RET;
+}
+
 // The `AT_*` code of function `func_index`, or 0 when it is no atomic operation.
 fn atomic_code(in machine: M, func_index: u64) -> u64 {
     let mut at = 0;
@@ -5680,6 +5859,10 @@ fn atomic_code(in machine: M, func_index: u64) -> u64 {
 // receiver observes. The old value (or the operation's result) returns
 // into the suspended caller.
 fn atomic_call(inout machine: M, code: u64) {
+    if code >= AT_HOLE_ROOT {
+        hole_call(inout machine, code);
+        return;
+    }
     let receiver = val_at(in machine.arg_vals, 0);
     if receiver.tag != T_DATA {
         fail(inout machine, "atomic operation without an Atomic receiver");
@@ -6489,6 +6672,11 @@ fn step(inout machine: M) {
             return;
         }
         result = kid(in machine, add(aggregate.kid_start, index_value.payload));
+    } else if op == Op::Call && u64_at(in machine.aux, inst_id) == CALL_FMA {
+        result = fused(inout machine, inc(operand_at), inst_id);
+        if machine.failed {
+            return;
+        }
     } else {
         if op == Op::Call {
             let n = collect_args(inout machine, inc(operand_at));

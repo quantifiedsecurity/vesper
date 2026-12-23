@@ -1,0 +1,83 @@
+// Destination holes (manuscript 4.4). The `hole_intrinsic__*` preludes only
+// give the checker their types, so their calls are lowered here. A hole is
+// the address of one eight-byte word: a root slot, or a field of the block
+// that filled an earlier hole.
+
+use @vesper/check-data::util::inc;
+use self::err::WErr;
+use self::lower::L;
+
+const INTRINSIC_PREFIX: Str = "hole_intrinsic__";
+const INTRINSIC_ROOT: Str = "hole_intrinsic__root";
+const INTRINSIC_WRITE: Str = "hole_intrinsic__write";
+const INTRINSIC_TAKE: Str = "hole_intrinsic__take";
+const INTRINSIC_FIELD: Str = "hole_intrinsic__field";
+const INTRINSIC_BLANK: Str = "hole_intrinsic__blank";
+// A slot, and each word of a block, is eight bytes.
+const SLOT_BYTES: u64 = 8;
+const OP_I64_ADD: u8 = 124;
+const OP_I64_MUL: u8 = 126;
+// The arguments of `hole_intrinsic__write` and `hole_intrinsic__field`.
+const ADDRESS_ARGUMENT: u64 = 0;
+const VALUE_ARGUMENT: u64 = 1;
+const INDEX_ARGUMENT: u64 = 1;
+const TAG_ARGUMENT: u64 = 2;
+
+impl L {
+    fn hole_intrinsic(in self, callee: u32) -> bool {
+        self.has_prefix(callee, INTRINSIC_PREFIX)
+    }
+
+    // Whether the module uses holes. Such a module writes blocks into older
+    // ones, so no function of it may reset the heap to an earlier mark.
+    pub fn uses_holes(in self) -> bool {
+        for row in self.ctx.ir.program.fns.as_slice() {
+            if self.hole_intrinsic(row.name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn hole_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
+        if !self.hole_intrinsic(callee) {
+            return false;
+        }
+        if self.has_prefix(callee, INTRINSIC_ROOT) {
+            let slot = self.alloc_block(SLOT_BYTES);
+            self.set_value(dest_val, slot);
+        } else if self.has_prefix(callee, INTRINSIC_WRITE) {
+            let address = self.seq_val(operands, ADDRESS_ARGUMENT);
+            let value = self.seq_val(operands, VALUE_ARGUMENT);
+            self.store(address, 0, value);
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+        } else if self.has_prefix(callee, INTRINSIC_TAKE) {
+            let address = self.seq_val(operands, ADDRESS_ARGUMENT);
+            let dest = self.dest(dest_val);
+            self.load(address, 0);
+            self.cur_fn.code.set(dest);
+        } else if self.has_prefix(callee, INTRINSIC_FIELD) {
+            // The block written into the slot, then past its tag and the
+            // fields before this one.
+            let address = self.seq_val(operands, ADDRESS_ARGUMENT);
+            let index = self.seq_val(operands, INDEX_ARGUMENT);
+            let tag = self.seq_val(operands, TAG_ARGUMENT);
+            let dest = self.dest(dest_val);
+            self.load(address, 0);
+            self.cur_fn.code.get(index);
+            self.cur_fn.code.get(tag);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.cur_fn.code.u64_const(SLOT_BYTES);
+            self.cur_fn.code.op(OP_I64_MUL);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.cur_fn.code.set(dest);
+        } else if self.has_prefix(callee, INTRINSIC_BLANK) {
+            let blank = self.const_local(0);
+            self.set_value(dest_val, blank);
+        } else {
+            return false;
+        }
+        true
+    }
+}

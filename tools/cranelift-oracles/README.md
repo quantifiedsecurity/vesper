@@ -38,7 +38,7 @@ verdicts with the oracle's on the same functions. The verifier crates build Cran
 `native-encoder` and `fiber-codegen` link the encoder object that
 `machine-prototype` builds. Those two need `VESPER_PORT_COMPILER` to name a
 `vesper` binary (for example the bootstrap compiler or `bazel build //:vesper_shipped`; see
-`docs/maintenance/porting-a-crate.md`).
+`tools/warp-oracles/port-harness/src/lib.rs`).
 
 ## Rules
 

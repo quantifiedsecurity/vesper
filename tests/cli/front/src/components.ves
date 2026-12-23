@@ -197,7 +197,8 @@ fn start_runtime(
     cwd(inout spec.process, in stage.directory.as_str());
     let mut good = add_arg(inout spec, in "run") == Result::Ok(());
     if flags.len() > 0 {
-        for flag in split_words(in flags) {
+        let flag_list = split_words(in flags);
+        for flag in flag_list {
             good = good && add_arg(inout spec, in flag.as_str()) == Result::Ok(());
         }
     }
@@ -297,11 +298,11 @@ fn open_pipe(inout context: Context, in stage: Stage, in flags: Str, in call: St
         Result::Ok(status) => status.is_some(),
         Result::Err(_) => false,
     };
+    end_input(inout proc);
+    settle(inout context, sink proc, in what.as_str(), in expected);
     if !ended {
         problem(inout context, in join(in what.as_str(), in ": still waiting for input").as_str());
     }
-    end_input(inout proc);
-    settle(inout context, sink proc, in what.as_str(), in expected);
 }
 
 // A guest whose input is a directory, which every read refuses, reports the
@@ -347,7 +348,8 @@ fn compile_process(in stage: Stage, in input: Str, in target: Str) -> Option[Bla
     };
     cwd(inout spec.process, in stage.directory.as_str());
     let mut good = true;
-    for arg in build_args(in target, in input) {
+    let arg_list = build_args(in target, in input);
+    for arg in arg_list {
         good = good && add_arg(inout spec, in arg.as_str()) == Result::Ok(());
     }
     if !good {
@@ -360,8 +362,8 @@ fn compile_process(in stage: Stage, in input: Str, in target: Str) -> Option[Bla
     }
 }
 
-fn joined(inout context: Context, sink proc: Option[BlackBoxProc])
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+// Waits for one of two concurrent builds: what went wrong with it, or nothing.
+fn joined(sink proc: Option[BlackBoxProc]) -> Str eff [Ffi[StdProcess]] {
     match proc {
         Option::Some(running) => match finish(sink running) {
             Result::Ok(captured) => {
@@ -369,13 +371,15 @@ fn joined(inout context: Context, sink proc: Option[BlackBoxProc])
                     Completion::Exited(status) => status.exited && status.code == 0,
                     _ => false,
                 };
-                if !succeeded {
-                    problem(inout context, in "a concurrent build failed");
+                if succeeded {
+                    ""
+                } else {
+                    "a concurrent build failed"
                 }
             },
-            Result::Err(_) => problem(inout context, in "a concurrent build did not finish"),
+            Result::Err(_) => "a concurrent build did not finish",
         },
-        Option::None => problem(inout context, in "a concurrent build did not start"),
+        Option::None => "a concurrent build did not start",
     }
 }
 
@@ -392,8 +396,14 @@ fn race(inout context: Context, in stage: Stage, in target: Str, in stem: Str)
     }
     let first = compile_process(in stage, in OTHER_PROGRAM, in target);
     let second = compile_process(in stage, in PROGRAM, in target);
-    joined(inout context, sink first);
-    joined(inout context, sink second);
+    let first_fault = joined(sink first);
+    let second_fault = joined(sink second);
+    if first_fault.len() > 0 {
+        problem(inout context, in first_fault);
+    }
+    if second_fault.len() > 0 {
+        problem(inout context, in second_fault);
+    }
     let published = staged(in stage, in ARTIFACT);
     if !published.as_slice().eq(in original.as_slice())
         && !published.as_slice().eq(in other.as_slice())
@@ -548,7 +558,8 @@ pub fn check_components(inout context: Context, in data: Str)
     let steps = below(in components.as_str(), in "steps.txt");
     match file_bytes(in steps.as_str()) {
         Option::Some(rows) => {
-            for row in lines(in rows.as_slice()) {
+            let row_list = lines(in rows.as_slice());
+            for row in row_list {
                 step(inout context, in stage, in row.as_str());
             }
         },

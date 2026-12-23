@@ -188,22 +188,27 @@ use self::region_signatures::{
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED,
+    NO_REGION,
     POLICY_BAD_METADATA,
     POLICY_OK,
     PolicyFailure,
     PolicyInputs,
     PolicySpan,
+    authored_operation,
     caller_supplied,
     captured_value_fault,
     codegen_effect_denied,
     contains,
     copy_inputs,
+    cover_before,
+    cover_end,
     diagnose_policy_fault,
     empty_inputs,
     failure_row,
     has_codegen_policy_at,
     has_policy_at,
     primitive_failure,
+    region_at,
     resolved_place_failure,
     resolved_span,
     scoped_effect_failure,
@@ -493,6 +498,7 @@ enum ProjectionError: _ {
     FrozenSequence = 16,
     LiveSequenceView = 17,
     SelfExtension = 18,
+    BorrowedMove = 19,
 }
 
 copy struct ProjectionFault {
@@ -1602,19 +1608,7 @@ fn sugar_applies(inout tc.{sugar, sugar_violation}: Tc, e: Ex) -> bool {
         Option::Some(span) => span,
         Option::None => return false,
     };
-    for i in 0..tc.sugar.policies.regions.len() {
-        match tc.sugar.policies.regions.try_get(i) {
-            Option::Some(region) => {
-                if contains(region.span, operation)
-                    && !caller_supplied(in tc.sugar.policies, region, operation)
-                {
-                    return true;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    false
+    authored_operation(in tc.sugar.policies, operation)
 }
 
 // An unnamed operation with no explicit type arguments takes its
@@ -1832,6 +1826,37 @@ fn observe_region_call(
     }
 }
 
+// The enclosing effect row joined with the closure's own: the row it writes,
+// or else the row its context expects. A closure with neither adds none.
+fn closure_ambient_row(
+    inout tc.{sugar_ambient_row, types}: Tc,
+    in a: Ast,
+    e: Ex,
+    expected: u32,
+) -> u32 {
+    let inferred = (a.x(e.x +% CLOSURE_MODE_FLAGS) & CLOSURE_INFER_EFFECTS) != 0;
+    let own = if !inferred {
+        n32(a.x(e.x +% CLOSURE_EFFECTS))
+    } else if tc.types.kind(expected) == TyKind::Fn {
+        tc.types.node(expected).r2
+    } else {
+        return tc.sugar_ambient_row;
+    };
+    let ambient_tail = tc.types.row(tc.sugar_ambient_row).tail;
+    let tail = if ambient_tail != 0 {
+        ambient_tail
+    } else {
+        tc.types.row(own).tail
+    };
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    append_fixed_effects(in tc.types, tc.sugar_ambient_row, inout effects, inout params);
+    append_fixed_effects(in tc.types, own, inout effects, inout params);
+    let joined = tc.types.mk_row(in effects, in params, tail);
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    joined
+}
+
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let mut params = take_vector[u32](inout tc.types.work.ids);
     let mut passes = take_vector[u8](inout tc.types.work.bytes);
@@ -1903,7 +1928,14 @@ fn type_region_closure_with_buffers(
         result
     };
     tc.ret_ty = goal;
+    // A scope written in a closure value draws on that closure's effects. A
+    // scope arm is the child itself, so it adds none.
+    let outer_ambient = tc.sugar_ambient_row;
+    if tc.pulse_child.is_none() {
+        tc.sugar_ambient_row = closure_ambient_row(inout tc, in a, e, expected);
+    }
     let mut body = check_owned_expr(inout tc, in a, e.c, goal);
+    tc.sugar_ambient_row = outer_ambient;
     // An explicit return diverges inside the child, but supplies the
     // value received by its caller. Keep that type across inference.
     if body == tc.never_ty && tc.types.kind(goal) == TyKind::Infer {
@@ -4236,11 +4268,19 @@ fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
     let handled = checkpoint_body(in tc, in a, child.c)?;
     let body = sugar_operation_span(inout tc, handled)?;
     let call = sugar_operation_span(inout tc, e)?;
-    for r in tc.sugar.policies.regions {
-        if contains(r.span, call)
-            && !caller_supplied(in tc.sugar.policies, r, call)
-            && r.author_module == (a.ex(f.body).s0 >> 32)
-        {
+    let author = a.ex(f.body).s0 >> 32;
+    let mut at = cover_end(in tc.sugar.policies, call);
+    loop {
+        at = cover_before(in tc.sugar.policies, call, at);
+        if at == NO_REGION {
+            break;
+        }
+        let Option::Some(r) = tc.sugar.policies
+            .regions
+            .try_get(region_at(in tc.sugar.policies, at)) else {
+            continue;
+        };
+        if !caller_supplied(in tc.sugar.policies, r, call) && r.author_module == author {
             for i in r.first_hole..(r.first_hole +% r.hole_count) {
                 if let Option::Some(hole) = tc.sugar.policies.holes.try_get(i) {
                     if contains(body, hole) {
@@ -6157,6 +6197,22 @@ fn borrowed_match_place(in tc: Tc, in a: Ast, id: u64) -> bool {
     false
 }
 
+// A `let` that discards or names a borrowed place moves it, which the checker
+// refuses. A package whose check gave up reaches this typer without that
+// answer, and the move would free memory the function does not own.
+fn check_borrowed_let(inout tc: Tc, in a: Ast, pt: u64, val: u64, ty: u32) {
+    let kind = a.pt(pt).kind;
+    if (kind != Pat::Wild && kind != Pat::Bind)
+        || ty == NONE32
+        || tc.types.kind(ty) == TyKind::Infer
+        || !borrowed_match_place(in tc, in a, val)
+        || projected_argument_pass(in tc, in a, TyPass::Sink, ty) != TyPass::Sink
+    {
+        return;
+    }
+    projection_fault(inout tc, a.ex(val), ProjectionError::BorrowedMove);
+}
+
 fn update_fail(inout tc.{update_fault}: Tc, kind: u64, expr: Ex) {
     if tc.update_fault.is_none() {
         tc.update_fault = Option::Some(UpdateFault { kind, start: expr.s0, end: expr.s1 });
@@ -7006,6 +7062,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 } else {
                     NONE64
                 };
+                check_borrowed_let(inout tc, in a, pt, val, vt);
                 let before = tc.env.len();
                 bind_irrefutable_pat(inout tc, in a, pt, bound);
                 if tc.region_active && a.pt(pt).kind == Pat::Bind {
@@ -8160,42 +8217,29 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     Option::None => {},
                                 }
                             }
-                            let regional = tc.region_active
-                                && tc.types.row(tc.region_aliases).n != 0;
-                            if sugar_applies(inout tc, e)
-                                || has_codegen_policy_at(in tc.sugar, e.s0)
-                                || regional
-                            {
-                                let callable = field_step(
-                                    inout tc.types,
-                                    in tc.names,
-                                    in tc.world,
-                                    bt,
-                                    mname,
-                                    false,
-                                );
-                                if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
-                                    if sugar_applies(inout tc, e)
-                                        || has_codegen_policy_at(in tc.sugar, e.s0)
-                                    {
-                                        certify_sugar_call(inout tc, eid);
-                                        return check_sugar_value_call(
-                                            inout tc,
-                                            in a,
-                                            callable,
-                                            e,
-                                            ce,
-                                        );
-                                    }
-                                    if has_region(in tc.types, tc.world.k, callable) {
-                                        observe_region_call(
-                                            inout tc,
-                                            tc.types.node(callable).r2,
-                                            true,
-                                        );
-                                        return check_value_call(inout tc, in a, callable, e, false);
-                                    }
+                            // A field that holds a function value is called.
+                            let callable = field_step(
+                                inout tc.types,
+                                in tc.names,
+                                in tc.world,
+                                bt,
+                                mname,
+                                false,
+                            );
+                            if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
+                                if sugar_applies(inout tc, e)
+                                    || has_codegen_policy_at(in tc.sugar, e.s0)
+                                {
+                                    certify_sugar_call(inout tc, eid);
+                                    return check_sugar_value_call(inout tc, in a, callable, e, ce);
                                 }
+                                if tc.region_active
+                                    && tc.types.row(tc.region_aliases).n != 0
+                                    && has_region(in tc.types, tc.world.k, callable)
+                                {
+                                    observe_region_call(inout tc, tc.types.node(callable).r2, true);
+                                }
+                                return check_value_call(inout tc, in a, callable, e, false);
                             }
                             if e.n == ARRAY_SET_ARGS
                                 && is_op(in tc, mname, in "set")
@@ -10100,6 +10144,8 @@ fn check_with_traits(
             "E0307 cannot mutate a shared projected field at "
         } else if fault.kind == ProjectionError::Moving {
             "E0305 cannot move from a projected borrow at "
+        } else if fault.kind == ProjectionError::BorrowedMove {
+            "E0305 cannot move a borrowed value with `let` at "
         } else if fault.kind == ProjectionError::PlaceRequired {
             "E0300 a projected parameter requires a place at "
         } else if fault.kind == ProjectionError::Overlapping {

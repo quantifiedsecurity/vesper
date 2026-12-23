@@ -42,6 +42,7 @@ use @vesper/codegen-seq-emit::common::{
     seq_move,
     seq_set_len_if,
     seq_set_word,
+    seq_store_narrow,
     zero,
 };
 use @vesper/codegen-seq-emit::drops::{
@@ -197,7 +198,7 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks,
     seal_block,
     set_cold_block,
-    set_srcloc,
+    set_srcloc_marked,
     sig_new,
     sig_param,
     sig_param_ext,
@@ -487,6 +488,13 @@ const INST_DISPATCH: u64 = 163;
 // such a value (body.ves of @vesper/codegen-scalar).
 const INST_FN_ARGS: u64 = 167;
 const INST_VALUE_CALL: u64 = 166;
+// An instruction that builds a struct that takes function values, whose
+// records it copies into the fields.
+const INST_FN_FIELDS: u64 = 168;
+// A struct field's record: `FN_FIELD_WORDS` of @vesper/check-layout words,
+// the code's address and then the captured words.
+const FN_FIELD_BYTES: u64 = 32;
+const FN_FIELD_STRIDE: u64 = 8;
 // An `INST_FN_ARGS` argument that names a closure literal.
 const RECORD_CLOSURE: u64 = 0;
 // A function value's record is the address of the code to call, then each
@@ -1119,6 +1127,12 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// The planner's mark on a float sub-operation or write operation of
+// `eff [ConstDenorm]` code (../src/body.ves).
+const FLOAT_FLUSH: u64 = 4294967296;
+// The smallest normal magnitudes, as bits.
+const F32_MIN_NORMAL_BITS: u32 = 8388608;
+const F64_MIN_NORMAL_BITS: u64 = 4503599627370496;
 
 // Sub-operations of `INST_CALL_BUILTIN`.
 const CB_BIT: u64 = 1;
@@ -2202,8 +2216,54 @@ fn emit_bitwise(inout b.{raw}: Builder, intr: u64, kind: u64, lhs: Value, rhs: V
     }
 }
 
-// `Codegen::float_unary` and float unary `-` (`denorm` is empty on plain bodies).
-fn emit_float_unary(inout b.{raw}: Builder, fun: u64, meta: u64, src: Value) -> Value {
+// A planned sub-operation without its FLOAT_FLUSH mark.
+fn unmarked(word: u64) -> u64 {
+    word & (FLOAT_FLUSH -% 1)
+}
+
+// `value` as a sub-operation marked `word` reads or writes it: a subnormal
+// float is zero of its sign. Values of other types are unchanged.
+fn flush_marked(inout b.{raw}: Builder, word: u64, value: Value) -> Value {
+    if (word & FLOAT_FLUSH) == 0 || is_invalid(value) {
+        return value;
+    }
+    let code = value_type(inout b, value).code;
+    if code != TyCode::F32 && code != TyCode::F64 {
+        return value;
+    }
+    let single = code == TyCode::F32;
+    let magnitude = ins_unary(inout b, Un::Fabs, value);
+    let smallest = if single {
+        ins_f32const(inout b, F32_MIN_NORMAL_BITS)
+    } else {
+        ins_f64const(inout b, F64_MIN_NORMAL_BITS)
+    };
+    let tiny = ins_fcmp(inout b, FloatCc::Lt, magnitude, smallest);
+    let zero = if single {
+        ins_f32const(inout b, 0)
+    } else {
+        ins_f64const(inout b, 0)
+    };
+    let signed_zero = ins_binary(inout b, Bin::Fcopysign, zero, value);
+    ins_select(inout b, tiny, signed_zero, value)
+}
+
+// `to_bits` and `from_bits`, which keep every bit pattern.
+fn reinterprets(fun: u64) -> bool {
+    fun == FUN_TO_BITS_F64
+        || fun == FUN_TO_BITS_F32
+        || fun == FUN_FROM_BITS_F64
+        || fun == FUN_FROM_BITS_F32
+}
+
+// `Codegen::float_unary` and float unary `-`, flushed when `word` is marked.
+fn emit_float_unary(inout b.{raw}: Builder, word: u64, meta: u64, src: Value) -> Value {
+    let fun = unmarked(word);
+    if fun != word && !reinterprets(fun) {
+        let operand = flush_marked(inout b, word, src);
+        let raw = emit_float_unary(inout b, fun, meta, operand);
+        return flush_marked(inout b, word, raw);
+    }
     if fun == FUN_FNEG {
         return ins_fneg(inout b, src);
     }
@@ -2332,6 +2392,12 @@ fn emit_float_binary(
     lhs0: Value,
     rhs0: Value,
 ) -> Value {
+    if unmarked(fb) != fb {
+        let left = flush_marked(inout b, fb, lhs0);
+        let right = flush_marked(inout b, fb, rhs0);
+        let raw = emit_float_binary(inout args, inout b, inout m, unmarked(fb), left, right);
+        return flush_marked(inout b, fb, raw);
+    }
     let lhs_var = temp(inout b, lhs0);
     let rhs_var = temp(inout b, rhs0);
     let lhs = use_var(inout b, lhs_var);
@@ -2393,6 +2459,12 @@ fn emit_float_binary(
 }
 
 fn emit_write_op(inout b.{raw}: Builder, wop: u64, old: Value, rhs: Value) -> Value {
+    if unmarked(wop) != wop {
+        let left = flush_marked(inout b, wop, old);
+        let right = flush_marked(inout b, wop, rhs);
+        let raw = emit_write_op(inout b, unmarked(wop), left, right);
+        return flush_marked(inout b, wop, raw);
+    }
     if wop == WOP_IADD {
         ins_iadd(inout b, old, rhs)
     } else if wop == WOP_ISUB {
@@ -2579,6 +2651,9 @@ pub struct Body {
     // The source location last set (`Codegen::srcloc`), which a nested
     // graph restores when it is done.
     cur_loc: u64,
+    // Whether the code being emitted is a `Realtime` function's, expanded
+    // into this one: its source locations are marked (`set_srcloc_marked`).
+    realtime: bool,
     // `Codegen::vars` while a handler's graphs are emitted: each local
     // variable's slot (its variable, capture copy size, address and whether
     // it is a register local), and the names in scope with their slots.
@@ -6565,16 +6640,11 @@ impl Body {
             let last = ins_iadd_imm(inout b, len, -1);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let addr = self.seq_elem_addr(inout b, x, zero, last, stride);
-            let value = if lane == LANE_PRODUCT {
-                if self.optimize {
-                    addr
-                } else {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
-                }
+            // A narrow element's address is not its value's.
+            let value = if lane == LANE_PRODUCT && self.optimize && stride >= WORD_BYTES_64 {
+                addr
             } else {
-                load_elem(inout b, addr, stride, lane)
+                self.load_seq_elem(inout b, in m, addr, stride, lane)
             };
             ins_store(inout b, PLAIN, last, x, HEADER_LEN);
             return self.option_close(inout b, inout w, in o, value);
@@ -6695,19 +6765,18 @@ impl Body {
                 y
             };
             let addr = self.seq_elem_addr(inout b, handle, start, index, stride);
-            let value = if lane == LANE_PRODUCT {
-                // `seq_elem_for_store`: the element's address on the
-                // optimize path, else a copy (`seq_load_elem`). A hoisted
-                // access copies it as well (`bounds_hoist`'s `TryGet`).
-                if self.optimize && !hoisted {
-                    addr
-                } else {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
-                }
+            // `seq_elem_for_store`: the element's address on the optimize
+            // path, else a copy (`seq_load_elem`). A hoisted access copies
+            // it as well (`bounds_hoist`'s `TryGet`), and so does a narrow
+            // element, whose address is not its value's.
+            let in_place = lane == LANE_PRODUCT
+                && self.optimize
+                && !hoisted
+                && stride >= WORD_BYTES_64;
+            let value = if in_place {
+                addr
             } else {
-                load_elem(inout b, addr, stride, lane)
+                self.load_seq_elem(inout b, in m, addr, stride, lane)
             };
             return self.option_close(inout b, inout w, in o, value);
         }
@@ -7133,17 +7202,19 @@ impl Body {
     // element's kind, stored at its stride.
     fn store_elem(in self, inout b.{raw}: Builder, addr: Value, v: Value, stride: u64, kind: u64) {
         if kind == PUSH_KIND_PRODUCT {
-            // A struct element: its words copied (`seq_store_elem`).
-            self.copy_words(inout b, v, addr, stride);
+            // A struct element: its words copied (`seq_store_elem`), or
+            // its one word stored at a narrow element's width.
+            if stride < WORD_BYTES_64 {
+                let word = ins_load(inout b, ty_i64(), PLAIN, v, 0);
+                seq_store_narrow(inout b, addr, word, wrapping_i64(stride));
+            } else {
+                self.copy_words(inout b, v, addr, stride);
+            }
             return;
         }
         let value = body_coerce(inout b, v, kind, self.optimize);
-        if stride == STRIDE_BYTE {
-            ins_istore8(inout b, PLAIN, value, addr, 0);
-        } else if stride == STRIDE_HALF {
-            ins_istore16(inout b, PLAIN, value, addr, 0);
-        } else if stride == STRIDE_QUARTER {
-            ins_istore32(inout b, PLAIN, value, addr, 0);
+        if stride < WORD_BYTES_64 {
+            seq_store_narrow(inout b, addr, value, wrapping_i64(stride));
         } else {
             ins_store(inout b, PLAIN, value, addr, 0);
         }
@@ -7878,11 +7949,7 @@ impl Body {
     ) {
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
-        if kind == PUSH_KIND_PRODUCT {
-            self.copy_words(inout b, v, addr, stride);
-        } else {
-            self.store_elem(inout b, addr, v, stride, kind);
-        }
+        self.store_elem(inout b, addr, v, stride, kind);
         ins_store(inout b, PLAIN, next, h, HEADER_LEN);
     }
 
@@ -7979,6 +8046,14 @@ impl Body {
     ) -> Value {
         if lane != LANE_PRODUCT {
             return load_elem(inout b, addr, stride, lane);
+        }
+        // A narrow element is a one-word value: read at its width, kept as
+        // a word.
+        if stride < WORD_BYTES_64 {
+            let word = load_elem(inout b, addr, stride, LANE_I64);
+            let copy = self.storage(inout b, in m, WORD_BYTES_64);
+            ins_store(inout b, PLAIN, word, copy, 0);
+            return copy;
         }
         let copy = self.storage(inout b, in m, stride);
         self.copy_words(inout b, addr, copy, stride);
@@ -8111,7 +8186,7 @@ impl Body {
         // `set_location`, after the operands' reads; the arm's own
         // `expr_located` sets and restores the same location.
         if self.locations && location != NO_LOCATION {
-            set_srcloc(inout b, wrapping_u32(location));
+            set_srcloc_marked(inout b, location, self.realtime);
             self.cur_loc = location;
         }
         let none = Value { id: invalid() };
@@ -8260,8 +8335,8 @@ impl Body {
             self.discard = invalid();
             return true;
         }
-        if kind == INST_FN_ARGS {
-            return self.fn_args(inout b, inout m, inout w);
+        if kind == INST_FN_ARGS || kind == INST_FN_FIELDS {
+            return self.fn_args(inout b, inout m, inout w, kind == INST_FN_FIELDS);
         }
         if kind == INST_DISARM_BOXES {
             if dest == 0 || dest > self.abort_boxes.len() {
@@ -8442,13 +8517,7 @@ impl Body {
                     self.load_leaves(inout b, inout w, addr);
                 } else {
                     // A struct or tuple element is copied (`seq_load_elem`).
-                    let element = if lane == LANE_PRODUCT {
-                        let copy = self.storage(inout b, in m, stride);
-                        self.copy_words(inout b, addr, copy, stride);
-                        copy
-                    } else {
-                        load_elem(inout b, addr, stride, lane)
-                    };
+                    let element = self.load_seq_elem(inout b, in m, addr, stride, lane);
                     self.def_local(inout b, local, element);
                 }
             }
@@ -9462,7 +9531,7 @@ impl Body {
             if is_invalid(raw) {
                 return false;
             }
-            if fun == FUN_FNEG {
+            if unmarked(fun) == FUN_FNEG {
                 coerce(inout b, raw, res_kind, self.optimize)
             } else {
                 let c1 = coerce(inout b, raw, res_kind, self.optimize);
@@ -9887,11 +9956,17 @@ impl Body {
             } else if cb == CB_WRAPPING_BIN {
                 emit_wide_binary(inout b, sub, a0, a1)
             } else if cb == CB_FMA {
-                ins_fma(inout b, a0, a1, a2)
-            } else if cb == CB_FMIN {
-                ins_binary(inout b, Bin::Fmin, a0, a1)
-            } else if cb == CB_FMAX {
-                ins_binary(inout b, Bin::Fmax, a0, a1)
+                let x0 = flush_marked(inout b, sub, a0);
+                let x1 = flush_marked(inout b, sub, a1);
+                let x2 = flush_marked(inout b, sub, a2);
+                let raw = ins_fma(inout b, x0, x1, x2);
+                flush_marked(inout b, sub, raw)
+            } else if cb == CB_FMIN || cb == CB_FMAX {
+                let x0 = flush_marked(inout b, sub, a0);
+                let x1 = flush_marked(inout b, sub, a1);
+                let which = if cb == CB_FMIN { Bin::Fmin } else { Bin::Fmax };
+                let raw = ins_binary(inout b, which, x0, x1);
+                flush_marked(inout b, sub, raw)
             } else if cb == CB_FLOAT_UNARY {
                 let raw = emit_float_unary(inout b, sub, meta, a0);
                 if is_invalid(raw) {
@@ -11439,8 +11514,10 @@ impl Body {
     // `INST_FN_ARGS`: a record in this frame for each function value the call
     // passes on, which stands for the value while the call is emitted. A
     // captured variable the closure writes is lent through a copy, read back
-    // after the call.
-    fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
+    // after the call. `INST_FN_FIELDS` (`held`) is the same for the values a
+    // struct takes, at its build or in a write of a field: their records have
+    // the shape of its fields, which the instruction copies them into.
+    fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words, held: bool) -> bool {
         let count = w.next();
         let mut values = checkout(inout self.free_words);
         let mut originals = checkout(inout self.free_ids);
@@ -11465,9 +11542,15 @@ impl Body {
             let len = w.arg(graph_at);
             w.at = (graph_at +% 1) +% len;
             let tag = self.value(value);
-            let size = (captured +% 1) *% RECORD_STRIDE;
-            let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
-            let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            let stride = if held { FN_FIELD_STRIDE } else { RECORD_STRIDE };
+            let size = if held {
+                FN_FIELD_BYTES
+            } else {
+                (captured +% 1) *% RECORD_STRIDE
+            };
+            if (captured +% 1) *% stride > size {
+                return false;
+            }
             let mut creation = NONE64;
             if captured != 0 {
                 if kind != RECORD_CLOSURE {
@@ -11496,15 +11579,25 @@ impl Body {
                 lanes_at,
                 result,
                 graph_at,
+                stride,
             );
             if code.id == invalid() {
                 return false;
             }
+            let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
+            let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
             let code_ref = m.import_function(inout b, code);
             let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
             ins_store(inout b, PLAIN, address, record, 0);
+            // The words the captures do not take are copied with the field.
+            if held {
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                for k in (captured +% 1)..(FN_FIELD_BYTES / FN_FIELD_STRIDE) {
+                    ins_store(inout b, PLAIN, zero, record, wrapping_i32(k *% FN_FIELD_STRIDE));
+                }
+            }
             for k in 0..captured {
-                let at = wrapping_i32((k +% 1) *% RECORD_STRIDE);
+                let at = wrapping_i32((k +% 1) *% stride);
                 if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
                     let var = Var {
                         id: wrapping_u32(at64(
@@ -11586,6 +11679,7 @@ impl Body {
         lanes_at: u64,
         result: u64,
         graph_at: u64,
+        stride: u64,
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -11643,7 +11737,7 @@ impl Body {
         for k in 0..captured {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
-            let at = wrapping_i32((k +% 1) *% RECORD_STRIDE);
+            let at = wrapping_i32((k +% 1) *% stride);
             if (name & CAPTURE_LENT) != 0 {
                 // The variable is the caller's copy, written as a local whose
                 // address is taken is.
@@ -11769,15 +11863,28 @@ impl Body {
     fn nested(inout self, inout b: Builder, inout m: Module, inout w: Words) -> Value {
         let len = w.next();
         let end = w.at +% len;
+        // The last word: whether the graph's function declares `Realtime`.
+        let marked = w.arg(end -% 1) != 0;
         let lane = w.next();
         self.pending_pre = read_nested_pre_views(inout w);
         let join = create_block(inout b);
         let p = append_block_param(inout b, join, lane_type(lane));
         let outer_tag = self.join_tag;
         self.join_tag = 0;
-        if !self.graph(inout b, inout m, inout w, join) || w.at != end {
+        let outer_realtime = self.realtime;
+        if marked {
+            self.realtime = true;
+            set_srcloc_marked(inout b, self.cur_loc, true);
+        }
+        let emitted = self.graph(inout b, inout m, inout w, join);
+        if marked {
+            self.realtime = outer_realtime;
+            set_srcloc_marked(inout b, self.cur_loc, outer_realtime);
+        }
+        if !emitted || w.at != end -% 1 {
             return Value { id: invalid() };
         }
+        w.at = end;
         switch_to_block(inout b, join);
         if self.join_tag != 0 {
             self.tag_records.push(widen_u64(p.id));
@@ -12016,7 +12123,7 @@ impl Body {
         self.join = outer_join;
         if self.locations {
             self.cur_loc = saved_loc;
-            set_srcloc(inout b, wrapping_u32(saved_loc));
+            set_srcloc_marked(inout b, saved_loc, self.realtime);
         }
         ok
     }
@@ -13367,6 +13474,7 @@ fn new_body(
             invalid()
         },
         cur_loc: NO_LOCATION,
+        realtime: false,
         svar: ChunkSeq::new[u32](),
         scapture_size: ChunkSeq::new[u64](),
         saddr: ChunkSeq::new[u32](),

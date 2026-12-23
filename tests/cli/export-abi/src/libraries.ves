@@ -1,0 +1,285 @@
+// Each library of tests/fixtures/export_abi with its consumer, and the changes to a library
+// that its consumer must catch.
+use self::command::{
+    Setup,
+    consumer_source,
+    exited,
+    find_from,
+    joined,
+    joined3,
+    library_source,
+    push_arg,
+    read_or_empty,
+    run_program,
+    same_bytes,
+    say,
+    store,
+};
+
+const EXIT_PASSED: i64 = 0;
+// The drop slot of the widen consumer writes these bytes in the order the objects drop.
+const WIDEN_DROP_ORDER: Str = "\x03\n\x02\n";
+
+// Builds the library `name` from `source` into `directory`/lib`name`.a.
+fn build_library(in setup: Setup, in name: Str, in source: Str, in directory: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut args = ChunkSeq::new[u8]();
+    push_arg(inout args, in "build");
+    push_arg(inout args, in "--lib");
+    push_arg(inout args, in "--lib-name");
+    push_arg(inout args, in name);
+    push_arg(inout args, in source);
+    push_arg(inout args, in "-o");
+    let object = joined3(in directory, in "/lib", in name);
+    let object = joined(in object.as_str(), in ".a");
+    push_arg(inout args, in object.as_str());
+    let outcome = run_program(in setup, in setup.compiler.as_str(), in args);
+    exited(in outcome, EXIT_PASSED, in name)
+}
+
+// Builds the consumer of library `name` against `directory` and runs it, expecting `status`.
+fn consume(
+    in setup: Setup,
+    in name: Str,
+    in directory: Str,
+    status: i64,
+    in stdout_text: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let executable = joined3(in directory, in "/consumer-", in name);
+    let package = consumer_source(in setup, in name);
+    let mut args = ChunkSeq::new[u8]();
+    push_arg(inout args, in "build");
+    push_arg(inout args, in package.as_str());
+    push_arg(inout args, in "--link-search");
+    push_arg(inout args, in directory);
+    push_arg(inout args, in "-o");
+    push_arg(inout args, in executable.as_str());
+    let built = run_program(in setup, in setup.compiler.as_str(), in args);
+    if !exited(in built, EXIT_PASSED, in name) {
+        return false;
+    }
+    let ran = run_program(in setup, in executable.as_str(), in ChunkSeq::new[u8]());
+    if !exited(in ran, status, in name) {
+        return false;
+    }
+    let written = stdout_text.is_empty()
+        || same_bytes(in ran.stdout_bytes.as_slice(), in stdout_text.as_bytes());
+    if !written {
+        say(in name.as_bytes());
+        say(in ": unexpected standard output\n".as_bytes());
+    }
+    written
+}
+
+// The consumer of `name`, whose source is `file`, passes.
+fn holds(in setup: Setup, in name: Str, in file: Str, in stdout_text: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source = library_source(in setup, in file);
+    build_library(in setup, in name, in source.as_str(), in setup.dir.as_str())
+        && consume(in setup, in name, in setup.dir.as_str(), EXIT_PASSED, in stdout_text)
+}
+
+pub fn every_consumer_passes(in setup: Setup) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Every consumer runs, so one failure does not hide another.
+    let pilot = holds(in setup, in "pilot", in "pilot.ves", in "");
+    let kit = holds(in setup, in "kit", in "kit", in "");
+    let gauge = holds(in setup, in "gauge", in "gauge.ves", in "");
+    let widen = holds(in setup, in "widen", in "widen.ves", in WIDEN_DROP_ORDER);
+    let arrays = holds(in setup, in "arrays", in "arrays.ves", in "");
+    let atoms = holds(in setup, in "atoms", in "atoms.ves", in "");
+    let fnptrs = holds(in setup, in "fnptrs", in "fnptrs", in "");
+    let app = holds(in setup, in "app", in "app", in "");
+    pilot && kit && gauge && widen && arrays && atoms && fnptrs && app
+}
+
+// Copies the library file `file` into `directory`, under its directory `parent`.
+fn copy_source(in setup: Setup, in directory: Str, in parent: Str, in file: Str) -> bool
+    eff [Ffi[StdFs]] {
+    let source = library_source(in setup, in file);
+    let data = read_or_empty(in source.as_str());
+    let folder = joined(in directory, in parent);
+    let target = joined3(in directory, in "/", in file);
+    !data.is_empty() && store(in folder.as_str(), in target.as_str(), in data.as_slice())
+}
+
+// Replaces the one occurrence of `from` in the file at `path` with `to`.
+fn edit(in directory: Str, in path: Str, in from: Str, in to: Str) -> bool eff [Ffi[StdFs]] {
+    let data = read_or_empty(in path);
+    let at = find_from(in data.as_slice(), in from.as_bytes(), 0);
+    if at >= data.len() || find_from(in data.as_slice(), in from.as_bytes(), at +% 1) < data.len() {
+        say(in "the edit does not name one place: ".as_bytes());
+        say(in from.as_bytes());
+        say(in "\n".as_bytes());
+        return false;
+    }
+    let mut changed = ChunkSeq::new[u8]();
+    for i in 0..at {
+        changed.push(data.try_get(i).unwrap_or(0));
+    }
+    changed.extend(in to.as_bytes());
+    for i in at +% from.len()..data.len() {
+        changed.push(data.try_get(i).unwrap_or(0));
+    }
+    store(in directory, in path, in changed.as_slice())
+}
+
+// `directory` holds a copy of a library. With `from` in `file` replaced by `to`, the library
+// `name`, built from `source`, fails check `status` of its consumer.
+fn fails_check(
+    in setup: Setup,
+    in directory: Str,
+    in name: Str,
+    in source: Str,
+    in file: Str,
+    in from: Str,
+    in to: Str,
+    status: i64,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let edited = joined3(in directory, in "/", in file);
+    let library = joined3(in directory, in "/", in source);
+    edit(in directory, in edited.as_str(), in from, in to)
+        && build_library(in setup, in name, in library.as_str(), in directory)
+        && consume(in setup, in name, in directory, status, in "")
+}
+
+fn changed_directory(in setup: Setup, in label: Str) -> String {
+    joined3(in setup.dir.as_str(), in "/changed-", in label)
+}
+
+fn pilot_change_fails(in setup: Setup, in from: Str, in to: Str, status: i64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let directory = changed_directory(in setup, in "pilot");
+    copy_source(in setup, in directory.as_str(), in "", in "pilot.ves")
+        && fails_check(
+            in setup,
+            in directory.as_str(),
+            in "pilot",
+            in "pilot.ves",
+            in "pilot.ves",
+            in from,
+            in to,
+            status,
+        )
+}
+
+fn kit_change_fails(in setup: Setup, in label: Str, in from: Str, in to: Str, status: i64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let directory = changed_directory(in setup, in label);
+    let folder = directory.as_str();
+    copy_source(in setup, in folder, in "/kit", in "kit/Loom.toml")
+        && copy_source(in setup, in folder, in "/kit/src", in "kit/src/lib.ves")
+        && fails_check(
+            in setup,
+            in folder,
+            in "kit",
+            in "kit",
+            in "kit/src/lib.ves",
+            in from,
+            in to,
+            status,
+        )
+}
+
+fn app_change_fails(in setup: Setup, in from: Str, in to: Str, status: i64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let directory = changed_directory(in setup, in "app");
+    let folder = directory.as_str();
+    // The package and its path dependency.
+    copy_source(in setup, in folder, in "/app", in "app/Loom.toml")
+        && copy_source(in setup, in folder, in "/app/src", in "app/src/lib.ves")
+        && copy_source(in setup, in folder, in "/app/src", in "app/src/shapes.ves")
+        && copy_source(in setup, in folder, in "/math", in "math/Loom.toml")
+        && copy_source(in setup, in folder, in "/math/src", in "math/src/lib.ves")
+        && copy_source(in setup, in folder, in "/math/src", in "math/src/scale.ves")
+        && fails_check(
+            in setup,
+            in folder,
+            in "app",
+            in "app",
+            in "app/src/shapes.ves",
+            in from,
+            in to,
+            status,
+        )
+}
+
+// One change per exported form; each must fail the check of its consumer that covers it.
+pub fn every_change_is_caught(in setup: Setup) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let booleans = pilot_change_fails(
+        in setup,
+        in "c >= 48 && c <= 57",
+        in "c >= 48 && c <= 58",
+        7,
+    );
+    let sequences = kit_change_fails(
+        in setup,
+        in "sequences",
+        in "        s.push(i *% i);",
+        in "        s.push(i *% (i +% 1));",
+        1,
+    );
+    let slices = kit_change_fails(
+        in setup,
+        in "slices",
+        in "if c >= 48 && c <= 57 {",
+        in "if c >= 48 && c <= 58 {",
+        3,
+    );
+    let strings = kit_change_fails(
+        in setup,
+        in "strings",
+        in "    s.push_char(33);",
+        in "    s.push_char(63);",
+        4,
+    );
+    let owned = kit_change_fails(
+        in setup,
+        in "owned",
+        in "c.total = c.total +% v;",
+        in "c.total = c.total +% (v +% 1);",
+        5,
+    );
+    let linear = kit_change_fails(
+        in setup,
+        in "linear",
+        in "    id\n}",
+        in "    wrapping_add(id, 1)\n}",
+        6,
+    );
+    let trees = kit_change_fails(
+        in setup,
+        in "trees",
+        in "Tree::Leaf(v) => v,",
+        in "Tree::Leaf(v) => wrapping_add(v, 1),",
+        7,
+    );
+    let generics = kit_change_fails(in setup, in "generics", in "Greater => {", in "Less => {", 8);
+    let imports = kit_change_fails(
+        in setup,
+        in "imports",
+        in "base +% wrapping_u64(Clock::page_size())",
+        in "base -% wrapping_u64(Clock::page_size())",
+        9,
+    );
+    // A shared sequence whose count is handed to a word that nothing takes back.
+    let leak = kit_change_fails(
+        in setup,
+        in "leak",
+        in "c.hits.clear();",
+        in "let parked = Shared::new(ChunkSeq::with_capacity[u64](4));\n    let _ = Shared::into_raw(sink parked);\n    c.hits.clear();",
+        13,
+    );
+    let modules = app_change_fails(in setup, in "2 * (w + h)", in "2 * (w + h) + 1", 2);
+    booleans
+        && sequences
+        && slices
+        && strings
+        && owned
+        && linear && trees
+        && generics
+        && imports
+        && leak
+        && modules
+}

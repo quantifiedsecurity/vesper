@@ -12,7 +12,7 @@ load("./simd-fixture-test.axl", "mock_simd_tool")
 load("./wasmtime-test.axl", "mock_wasmtime")
 load("./lib/process.axl", "check", "wasmtime_memory_args")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
-load("./wasm-fixture-test.axl", "mock_wasm_cargo")
+load("./wasm-fixture-test.axl", "mock_wasm_compiler")
 
 _ORACLE = "resource_oracle42"
 _ORACLE_TARGET = "//crates/vesper-oracles:bin/" + _ORACLE
@@ -61,8 +61,8 @@ def _tool_fixture(ctx):
     if variant == "metadata":
         return mock_cargo_metadata(ctx, cwd, tool, argv)
     if variant == "wasm-fixtures":
-        equal(tool, "cargo")
-        return mock_wasm_cargo(ctx, cwd, argv)
+        equal(tool, "vesper")
+        return mock_wasm_compiler(ctx, cwd, argv)
     if variant == "oracle":
         equal(tool, _ORACLE)
         equal(ctx.std.fs.exists(cwd + "/.aspect"), True)
@@ -138,29 +138,6 @@ def _tool_fixture(ctx):
         ctx.std.fs.copy(ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), argv[3])
         ctx.std.fs.set_permissions(argv[3], 0o755)
         return 0
-    if variant == "historical-port":
-        equal(cwd, ctx.std.env.var("PLATFORM_WORKSPACE"))
-        equal(ctx.std.env.var("VESPER_PORT_COMPILER"), "fixture compiler")
-        equal(argv[:3], ["test", "--locked", "-p"])
-        equal(argv[3], "vesper-quarry")
-        if "vesper-port-divergent" not in argv:
-            return 0
-        failed = [
-            "outer_join_null_extension_and_filter_placement",
-            "outer_join_pushdown_differential_for_many_predicates_and_null_inputs",
-            "sql_null_three_valued_logic_exhaustive",
-            "ddl_atomic_deterministic_and_stale_revision_or_content_rejected",
-            "front_end_transcript_matches_golden",
-            "planner_chooses_the_golden_access_paths",
-            "vectorized_equals_row_executor_for_every_predicate_projection_and_batch",
-        ]
-        passed = [
-            "real_where_aliases_literals_and_typed_bindings",
-            "access_plan_rejects_a_stale_data_snapshot",
-            "joins_stale_inputs_and_limits_are_typed_errors",
-        ]
-        ctx.std.io.stdout.write("".join(["test " + name + " ... FAILED\n" for name in failed] + ["test " + name + " ... ok\n" for name in passed]))
-        return 1
     fail("Unknown test tool %r (%s)" % (variant, executable))
 
 native_tool_fixture = task(
@@ -317,45 +294,6 @@ def _test(ctx):
     output = invoke_fixture(ctx, ["ci", "test-native-executables"], workspace.source, env = tools)
     equal(len(output.stdout.splitlines()), 8)
     contains("fibonacci: host exit 55", output.stdout)
-    write_fixture(ctx, historical + "/crates/vesper-quarry/Cargo.toml", "")
-    plan = json.decode(ctx.std.fs.read_to_string(workspace.source + "/scripts/port-harness-plan.json"))
-    shard = [
-        number
-        for number, suites in enumerate(plan, 1)
-        if any(["vesper-quarry" in suite["crates"] for suite in suites])
-    ][0]
-    tools.update({
-        "VESPER_FIXTURE_CASE": "historical-port",
-        "VESPER_PORT_COMPILER": "fixture compiler",
-        "VESPER_PORT_HARNESS_CRATES": "vesper-quarry",
-        "VESPER_PORT_HARNESS_SCOPE": "",
-        "VESPER_PORT_HARNESS_SHARD": str(shard),
-    })
-    output = invoke_fixture(ctx, ["acceptance", "test-port-harness"], workspace.source, env = tools)
-    contains("Detected divergent quarry port (outer_join_null_extension_and_filter_placement)", output.stdout)
-
-    output_path = root + "/matrix output"
-    write_fixture(ctx, output_path, "previous=kept\n")
-    matrix = ["ci", "port-shard-matrix"]
-    matrix_env = {"GITHUB_OUTPUT": output_path, "PORT_HARNESS_ROOT": historical}
-    expected = list(range(1, len(plan) + 1))
-    fallback = invoke_fixture(ctx, matrix, workspace.source, env = matrix_env)
-    equal(json.decode(fallback.stdout), expected)
-    custom_plan = historical + "/scripts/port-harness-plan.json"
-    custom_expected = []
-    for count in [7, 9]:
-        custom_expected = list(range(1, count + 1))
-        write_fixture(ctx, custom_plan, json.encode([[] for _ in range(count)]))
-        custom = invoke_fixture(ctx, matrix, workspace.source, env = matrix_env)
-        equal(json.decode(custom.stdout), custom_expected)
-    lines = ctx.std.fs.read_to_string(output_path).splitlines()
-    equal(lines[0], "previous=kept")
-    equal(json.decode(lines[-1].partition("=")[2]), custom_expected)
-    write_fixture(ctx, custom_plan, "[]")
-    invoke_fixture(ctx, matrix, workspace.source, 1, matrix_env)
-    write_fixture(ctx, custom_plan, "{}")
-    contains("Expected a list", invoke_fixture(ctx, matrix, workspace.source, 1, matrix_env).stderr)
-    invoke_fixture(ctx, matrix, workspace.source, 2, dict(matrix_env, GITHUB_OUTPUT = ""))
     return 0
 
 test_native_cli = task(

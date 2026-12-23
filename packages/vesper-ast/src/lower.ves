@@ -379,12 +379,15 @@ use self::lazy::{
     Forced,
     LazyEnum,
     LazyRow,
+    NO_SPINE,
     body_name,
     check_spine,
     copy_bounds,
+    describe_row,
     expand,
     force_scrutinee,
     forced_by,
+    forces_first,
     push_unreachable_arms,
 };
 use self::merge::{ITEM_ADT, ITEM_IMPL};
@@ -2668,7 +2671,7 @@ fn declaration(inout l: L) -> u32 {
                     in "an enum with lazy variants cannot be `pub` or derive traits yet",
                 );
             }
-            declare_lazy_enum(inout l, name, gs);
+            declare_lazy_enum(inout l, name, md, gs);
         }
         if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
@@ -4493,6 +4496,9 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     // move checks take the span for where the parameter is bound.
     let parameters = mark(in l);
     let mut spines: u64 = 0;
+    // The `!` child's parameter index and name.
+    let mut spine_index = NO_SPINE;
+    let mut spine_name = none();
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
@@ -4505,6 +4511,8 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         let t = ty(inout l);
         if spine {
             spines = inc(spines);
+            spine_index = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
+            spine_name = name;
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
@@ -4532,16 +4540,11 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let count = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
     let field_mark = mark(in l);
     for i in 0..count {
+        // Bound first: naming interns through `l`, which `l.ast.fields` is part of.
+        let name = decimal_name(inout l, i);
+        let ty = u32_at(in l.stk, parameters +% i *% LAZY_PARAMETER_WORDS +% LAZY_PARAMETER_TYPE);
         let field = l.ast.fields.alloc(
-            FieldNode {
-                name: decimal_name(inout l, i),
-                ty: u32_at(
-                    in l.stk,
-                    parameters +% i *% LAZY_PARAMETER_WORDS +% LAZY_PARAMETER_TYPE,
-                ),
-                modality: MODALITY_NONE,
-                temperature: 0,
-            },
+            FieldNode { name, ty, modality: MODALITY_NONE, temperature: 0 },
         );
         push(inout l, field.raw());
     }
@@ -4564,6 +4567,12 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     }
     let params = list_from(inout l, param_mark);
     l.stk.truncate(parameters);
+    let first = if spine_index != NO_SPINE && forces_first(in l, value, spine_name) {
+        spine_index
+    } else {
+        NO_SPINE
+    };
+    describe_row(inout l, owner, variant, params, first);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
@@ -4685,7 +4694,9 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
             }
             i = inc(i);
         }
-        rows.push(LazyRow { owner, variant, path: none(), fields, delayed });
+        rows.push(
+            LazyRow { owner, variant, path: none(), fields, delayed, params: 0, spine: NO_SPINE },
+        );
         any = any || delayed;
         if significant_kind(in l, i) == k_comma() {
             i = inc(i);
@@ -4705,21 +4716,26 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
                     path,
                     fields: row.fields,
                     delayed: row.delayed,
+                    params: row.params,
+                    spine: row.spine,
                 },
             );
         }
     }
-    l.lazy_enums.push(LazyEnum { name: owner, generics: 0, declared: false, boxed: false });
+    l.lazy_enums
+        .push(LazyEnum { name: owner, mode: 0, generics: 0, declared: false, boxed: false });
 }
 
 // Fills in the lazy enum `name` what its force functions take from its
 // declaration.
-fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, generics: u32) {
+fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, mode: u8, generics: u32) {
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.name == name {
-                let _ = l.lazy_enums
-                    .try_set(i, LazyEnum { name, generics, declared: true, boxed: item.boxed });
+                let _ = l.lazy_enums.try_set(
+                    i,
+                    LazyEnum { name, mode, generics, declared: true, boxed: item.boxed },
+                );
             }
         }
     }
@@ -5785,7 +5801,7 @@ const MODE_USAGE_MASK: u64 = MODE_COPY_BIT | MODE_AFFINE_BIT | MODE_LINEAR_BIT;
 const MODALITY_COPY: u8 = 0;
 const MODALITY_AFFINE: u8 = 1;
 const MODALITY_LINEAR: u8 = 2;
-const MODALITY_NONE: u8 = 3;
+pub const MODALITY_NONE: u8 = 3;
 
 fn field_usage_modality(modes: u64, fallback: u8) -> u8 {
     let usage = modes & MODE_USAGE_MASK;

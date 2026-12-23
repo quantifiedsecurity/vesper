@@ -5,7 +5,7 @@
 //! library (`vesper_seq_new`, `vesper_seq_grow`, `vesper_box_alloc`). In
 //! native Vesper code a heap allocation happens only at `ChunkSeq::new`,
 //! `ChunkSeq::with_capacity`, `push`, `extend`, `Box::new` and the string
-//! builders (docs/maintenance/porting-a-crate.md, "The ABI"; `fip_allocation`
+//! builders (docs/maintenance/export-abi.md, "The ABI"; `fip_allocation`
 //! in src/seq.rs), and `try_get`/`try_set`/`as_slice` never allocate.
 //!
 //! This test reads the port (`packages/vesper-warp-wheel/src/*.ves`) and proves, over a conservative call

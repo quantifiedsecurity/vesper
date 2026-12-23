@@ -1,0 +1,208 @@
+// The caller's side of the export ABI's pointers (manuscript §16.6): zeroed
+// word blocks for aggregates and `Fail` records, sequence headers, slice views
+// and string values. Every address is a `u64` word. Nothing is freed: each
+// consumer is a short-lived test program.
+
+pub const WORD_BYTES: u64 = 8;
+const HALF_BYTES: u64 = 4;
+// A sequence header and a string value are `{len, cap, data}`.
+const HEADER_WORDS: u64 = 3;
+// A slice view is `{header, start, len}`.
+const VIEW_WORDS: u64 = 3;
+
+// What libc answers for the page size.
+pub fn page_bytes() -> u64 eff [Ffi[AbiMemory]] {
+    wrapping_u64(AbiMemory::page_size())
+}
+
+// A zeroed block of `words` words.
+pub fn block(words: u64) -> u64 eff [Ffi[AbiMemory]] {
+    AbiMemory::zeroed(words, WORD_BYTES)
+}
+
+// The address of word `index` of the block at `at`.
+pub fn slot(at: u64, index: u64) -> u64 {
+    at +% (index *% WORD_BYTES)
+}
+
+// Word `index` of the block at `at`.
+pub fn peek(at: u64, index: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let mut word = Word { value: 0 };
+    let _ = AbiMemory::load_word(inout word, slot(at, index), WORD_BYTES);
+    word.value
+}
+
+pub fn poke(at: u64, index: u64, value: u64) eff [Ffi[AbiMemory]] {
+    let mut word = Word { value };
+    let _ = AbiMemory::store_word(slot(at, index), inout word, WORD_BYTES);
+}
+
+// Four bytes at `at`.
+pub fn peek_half(at: u64) -> u32 eff [Ffi[AbiMemory]] {
+    let mut half = Half { value: 0 };
+    let _ = AbiMemory::load_half(inout half, at, HALF_BYTES);
+    half.value
+}
+
+pub fn poke_half(at: u64, value: u32) eff [Ffi[AbiMemory]] {
+    let mut half = Half { value };
+    let _ = AbiMemory::store_half(at, inout half, HALF_BYTES);
+}
+
+pub fn peek_byte(at: u64) -> u8 eff [Ffi[AbiMemory]] {
+    let mut byte = Byte { value: 0 };
+    let _ = AbiMemory::load_byte(inout byte, at, 1);
+    byte.value
+}
+
+pub fn poke_byte(at: u64, value: u8) eff [Ffi[AbiMemory]] {
+    let mut byte = Byte { value };
+    let _ = AbiMemory::store_byte(at, inout byte, 1);
+}
+
+// A block holding the two words `first` and `second`.
+pub fn pair(first: u64, second: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let at = block(2);
+    poke(at, 0, first);
+    poke(at, 1, second);
+    at
+}
+
+// A block holding the three words `first`, `second` and `third`.
+pub fn triple(first: u64, second: u64, third: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let at = block(3);
+    poke(at, 0, first);
+    poke(at, 1, second);
+    poke(at, 2, third);
+    at
+}
+
+// A block holding `words`.
+pub fn words(in values: ChunkSeq[u64]) -> u64 eff [Ffi[AbiMemory]] {
+    let at = block(values.len());
+    for i in 0..values.len() {
+        poke(at, i, values.try_get(i).unwrap_or(0));
+    }
+    at
+}
+
+// A sequence header over `len` elements at `data`, owned by the caller.
+pub fn header(len: u64, data: u64) -> u64 eff [Ffi[AbiMemory]] {
+    triple(len, len, data)
+}
+
+// A slice view of all `len` elements at `data`.
+pub fn view(len: u64, data: u64) -> u64 eff [Ffi[AbiMemory]] {
+    let at = block(VIEW_WORDS);
+    poke(at, 0, header(len, data));
+    poke(at, 2, len);
+    at
+}
+
+// A slice view of the words `values`.
+pub fn word_view(in values: ChunkSeq[u64]) -> u64 eff [Ffi[AbiMemory]] {
+    view(values.len(), words(in values))
+}
+
+// The bytes of `text`, in a new buffer.
+pub fn bytes(in text: Str) -> u64 eff [Ffi[AbiMemory]] {
+    let data = block(text.len() +% 1);
+    for i in 0..text.len() {
+        poke_byte(data +% i, text.try_byte_at(i).unwrap_or(0));
+    }
+    data
+}
+
+// A string value borrowing `text`: its capacity is 0, so the library never
+// writes or frees the bytes.
+pub fn borrowed(in text: Str) -> u64 eff [Ffi[AbiMemory]] {
+    triple(text.len(), 0, bytes(in text))
+}
+
+// Whether the string value at `value` holds exactly `text`.
+pub fn holds(value: u64, in text: Str) -> bool eff [Ffi[AbiMemory]] {
+    if peek(value, 0) != text.len() {
+        return false;
+    }
+    let data = peek(value, 2);
+    let mut same = true;
+    for i in 0..text.len() {
+        if peek_byte(data +% i) != text.try_byte_at(i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+// Whether the word sequence behind `header_at` holds exactly `values`.
+pub fn holds_words(header_at: u64, in values: ChunkSeq[u64]) -> bool eff [Ffi[AbiMemory]] {
+    if peek(header_at, 0) != values.len() {
+        return false;
+    }
+    let data = peek(header_at, 2);
+    let mut same = true;
+    for i in 0..values.len() {
+        if peek(data, i) != values.try_get(i).unwrap_or(0) {
+            same = false;
+        }
+    }
+    same
+}
+
+// Expected sequences: `listN` holds its N arguments.
+pub fn list0() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+pub fn list1(a: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s
+}
+
+pub fn list2(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s.push(b);
+    s
+}
+
+pub fn list3(a: u64, b: u64, c: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s.push(b);
+    s.push(c);
+    s
+}
+
+pub fn list4(a: u64, b: u64, c: u64, d: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s.push(b);
+    s.push(c);
+    s.push(d);
+    s
+}
+
+pub fn list5(a: u64, b: u64, c: u64, d: u64, e: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s.push(b);
+    s.push(c);
+    s.push(d);
+    s.push(e);
+    s
+}
+
+pub fn list8(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> ChunkSeq[u64] {
+    let mut s = list0();
+    s.push(a);
+    s.push(b);
+    s.push(c);
+    s.push(d);
+    s.push(e);
+    s.push(f);
+    s.push(g);
+    s.push(h);
+    s
+}

@@ -243,6 +243,7 @@ use self::builtin_prelude::{
     ModuleInjection,
     builtins_in_module,
     builtins_of,
+    expanded_for_prelude,
     lowered_injection,
     request_free_items,
 };
@@ -387,6 +388,7 @@ use @vesper/test-runner::attrs::extract_token_attrs;
 use @vesper/test-runner::discover::toks;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
+    impl_method_shares,
     maybe_ownership_error,
     method_range,
     one_function,
@@ -706,6 +708,8 @@ const REASON_TRACE_TELEMETRY: Str = "trace (the Telemetrable rows cannot be foll
 const REASON_BUILTIN_SPAN: Str = "builtin-span";
 // The code of a derive request that fails (`builtin_traits::derivable`).
 const DERIVE_ERROR_CODE: Str = "E0616";
+// A destination hole built by hand, or a `fill_ctor` without a constructor.
+const HOLE_ERROR_CODE: Str = "E0413";
 const TRACE_EFFECT: Str = "Trace";
 const ACTIVE_SPAN_TYPE: Str = "ActiveSpan";
 const SPAN_CONTEXT_TYPE: Str = "SpanContext";
@@ -2866,7 +2870,9 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool 
             continue;
         }
         if param_inout(in ck, f, i) {
-            return true;
+            // Another type's method of the name says nothing when the
+            // receiver's own comes from a pact.
+            return typed || !impl_method_shares(in ck, method, i, receiver);
         }
     }
     false
@@ -3015,6 +3021,31 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
         }
     }
     false
+}
+
+// The findings in `unwinds` but for the lent-write proof's E0307 of a write
+// that is in `frozen`: a `let` without `mut` cannot be written by any
+// callback, so that write is its E0313 alone.
+fn without_frozen_writes(
+    in frozen: Slice[FailUnwind],
+    in unwinds: Slice[FailUnwind],
+) -> ChunkSeq[FailUnwind] {
+    let mut kept: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for unwind in unwinds {
+        let mut frozen_write = false;
+        if unwind.kind == FINDING_LENT_WRITE {
+            for finding in frozen {
+                if finding.start == unwind.start && finding.binding_start == unwind.binding_start {
+                    frozen_write = true;
+                    break;
+                }
+            }
+        }
+        if !frozen_write {
+            kept.push(unwind);
+        }
+    }
+    kept
 }
 
 // Whether a checked body may lend a `let` binding without `mut` `inout`
@@ -7695,6 +7726,7 @@ fn checked_typed(
         return why;
     }
     if !frozen_found.is_empty() {
+        unwinds = without_frozen_writes(in frozen_found.as_slice(), in unwinds.as_slice());
         // The linear proof's findings come per function; one order for
         // both kinds is not modelled. A bound view's source finding closes
         // with its block, after the frozen rows inside it.
@@ -8098,6 +8130,14 @@ fn diagnostics_answer(in reason: ChunkSeq[u8], in d: Diags) -> ChunkSeq[u64] {
 pub fn is_clean_decline(in reason: Slice[u8]) -> bool {
     let clean = REASON_CLEAN.as_bytes();
     reason.len() == clean.len() && starts_with_at(in reason, 0, REASON_CLEAN)
+}
+
+// The one row of a module `holes::expand_holes` refuses.
+pub fn hole_refusal(in message: Str, start: u64, end: u64) -> CheckedFields {
+    let mut d = diags_new();
+    let row = new_diag(inout d, in HOLE_ERROR_CODE.as_bytes(), in message.as_bytes(), start, end);
+    d.rows.push(row);
+    fields_of(sink ChunkSeq::new[u8](), in d)
 }
 
 // What `checked_fields` answers.
@@ -8563,6 +8603,9 @@ fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFiel
 // builtin `Eq`/`Ord`/`Hash` prelude is merged in behind its items when it
 // asks for it (`builtins_of` over the parse of a file), then the chain runs.
 fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
+    if let Option::Some(expanded) = expanded_for_prelude(in source, in a) {
+        return checked_package(in source, in expanded, inout d);
+    }
     match builtins_in_module(in source, in a) {
         ModuleBuiltins::NotInjected => (),
         ModuleBuiltins::Rejected(errors) => {
@@ -8609,6 +8652,9 @@ fn merge_package_prelude(
 // Keep the first pass's source alongside the AST so appended declarations
 // never shift any of the original expression spans.
 pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, String)] {
+    if let Option::Some(expanded) = expanded_for_prelude(in source, in a) {
+        return bridge_conformance_probe(in source, in expanded);
+    }
     match builtins_in_module(in source, in a) {
         ModuleBuiltins::NotInjected => {
             let first = pact_pass1_ast(in source, in a, NO_BUILTINS)?;

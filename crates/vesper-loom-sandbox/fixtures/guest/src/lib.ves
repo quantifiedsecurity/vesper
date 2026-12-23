@@ -1,0 +1,1037 @@
+// Probe component used by the vesper-loom-sandbox integration tests.
+//
+// Each `entry` exercises one authority the host must grant or deny. The
+// component reports what it observed; it never decides policy itself.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-std/wasm::wasm_memory_address;
+use @vesper-test/guest-wasi::{
+    Stat,
+    Time,
+    area,
+    area_address,
+    arguments,
+    complain,
+    environment,
+    insecure_bytes,
+    is_utf8,
+    list_directory,
+    load_u32,
+    load_u8,
+    metadata_hash,
+    monotonic_granularity,
+    monotonic_now,
+    preopens,
+    print,
+    random_bytes,
+    random_u64,
+    read_file,
+    seed,
+    sleep_nanoseconds,
+    stat_path,
+    trap,
+    wait,
+    wall_granularity,
+    wall_time,
+    working_directory,
+    write_file,
+    write_io_error,
+};
+use @vesper-test/step-abi::{
+    Invocation,
+    PROTOCOL_VERSION,
+    PackedDiagnostic,
+    PackedResult,
+    Range,
+    Severity,
+    StepKind,
+    TokenKind,
+    U32_LIMIT,
+    U64_LIMIT,
+    empty_result,
+    failure,
+    filled,
+    find_byte_from,
+    is_entry,
+    packed_text,
+    parse_decimal,
+    push_diagnostic,
+    push_token,
+    push_word,
+    raw_token,
+};
+use self::sys::wasi_lookup::{lookup_subscribe, resolve_addresses, resolve_next_address};
+use self::sys::wasi_network::instance_network;
+use self::sys::wasi_tcp::{finish_connect, start_connect, tcp_subscribe};
+use self::sys::wasi_tcp_create::create_tcp_socket;
+use self::sys::wasi_udp::{finish_bind, start_bind, udp_subscribe};
+use self::sys::wasi_udp_create::create_udp_socket;
+
+const BOMB_BYTES: u64 = 1048576;
+const BOMB_TOKENS: u64 = 100000;
+const SCOPE_BOMB_LENGTH: u64 = 65536;
+const PAST_THE_END: u32 = 4294967295;
+const BAD_OFFSET: u32 = 2;
+const INVALID_HIGH: u8 = 255;
+const INVALID_LOW: u8 = 254;
+const LETTER_A: u8 = 97;
+const LETTER_X: u8 = 120;
+
+const CHUNK_BYTES: u64 = 1048576;
+const CHUNK_PATTERN: u8 = 165;
+const CHUNK_LIMIT: u64 = 65536;
+const FLOOD_LINE_BYTES: u64 = 1023;
+const FLOOD_LINES: u64 = 4096;
+const NANOS_PER_SECOND: u64 = 1000000000;
+const NANO_DIGITS: u64 = 9;
+const HEX_DIGITS_PER_WORD: u64 = 16;
+const HEX_BASE: u64 = 16;
+const DECIMAL_DIGITS: u64 = 10;
+const RANDOM_LENGTH: u64 = 16;
+
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const COLON: u8 = 58;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A_HEX: u8 = 87;
+const QUOTE: u8 = 34;
+
+// `ip-address-family` and `ip-socket-address` discriminants.
+const IPV4: u32 = 0;
+const LOOPBACK_HIGH: u32 = 127;
+const PORT_LIMIT: u64 = 65535;
+const OCTET_LIMIT: u64 = 255;
+const OCTETS: u64 = 4;
+// Offsets of a `result` with a handle or an error code, and of the pair of
+// streams `finish-connect` answers.
+const PAYLOAD: u32 = 4;
+const ERROR_AT: u32 = 2;
+const SOME_AT: u32 = 2;
+const WOULD_BLOCK: u64 = 8;
+const TAG_ERR: u64 = 1;
+const TAG_SOME: u64 = 1;
+
+// ---- output ---------------------------------------------------------------
+
+fn text_bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    bytes
+}
+
+fn fail(in message: Slice[u8]) -> Result[PackedResult, PackedResult] {
+    Result::Err(failure(in message))
+}
+
+fn fail_text(in message: Str) -> Result[PackedResult, PackedResult] {
+    fail(in message.as_bytes())
+}
+
+// The result of `strings` of one token per value.
+fn one_string(in value: Slice[u8]) -> Result[PackedResult, PackedResult] {
+    let mut packed = empty_result();
+    push_word(inout packed, TokenKind::StringLiteral, in value);
+    Result::Ok(packed)
+}
+
+fn io_failure(
+    in operation: Str,
+    in path: Slice[u8],
+    code: u8,
+) -> Result[PackedResult, PackedResult] {
+    let mut message = text_bytes(in operation);
+    message.push(SPACE);
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    write_io_error(inout message, code);
+    fail(in message.as_slice())
+}
+
+fn missing(index: u64) -> Result[PackedResult, PackedResult] {
+    let mut message = text_bytes(in "missing argument ");
+    write_u64(inout message, index);
+    fail(in message.as_slice())
+}
+
+// Argument `index`, or `None` when the invocation has fewer.
+fn argument(in invocation: Invocation, index: u64) -> Option[ChunkSeq[u8]] {
+    let mut at: u64 = 0;
+    for value in invocation.args.as_slice() {
+        if at == index {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in value.as_bytes());
+            return Option::Some(bytes);
+        }
+        at = at +% 1;
+    }
+    Option::None
+}
+
+// ---- numbers and names ----------------------------------------------------
+
+// `value` in at least `width` digits, hexadecimal or decimal.
+fn write_padded(inout bytes: ChunkSeq[u8], value: u64, hex: bool, width: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut left = value;
+    loop {
+        let digit = wrapping_u8(
+            if hex {
+                left % HEX_BASE
+            } else {
+                left % DECIMAL_DIGITS
+            }
+        );
+        digits.push(
+            if digit < 10 {
+                DIGIT_ZERO +% digit
+            } else {
+                LETTER_A_HEX +% digit
+            },
+        );
+        left = if hex {
+            left / HEX_BASE
+        } else {
+            left / DECIMAL_DIGITS
+        };
+        if left == 0 {
+            break;
+        }
+    }
+    while digits.len() < width {
+        digits.push(DIGIT_ZERO);
+    }
+    for i in 0..digits.len() {
+        bytes.push(digits.try_get(digits.len() -% 1 -% i).unwrap_or(DIGIT_ZERO));
+    }
+}
+
+fn write_hex_bytes(inout bytes: ChunkSeq[u8], in values: ChunkSeq[u8]) {
+    for value in values.as_slice() {
+        write_padded(inout bytes, widen_u64(value), true, 2);
+    }
+}
+
+fn write_time(inout bytes: ChunkSeq[u8], time: Time) {
+    write_u64(inout bytes, time.seconds);
+    bytes.push(DOT);
+    write_padded(inout bytes, widen_u64(time.nanoseconds), false, NANO_DIGITS);
+}
+
+// ---- sorting --------------------------------------------------------------
+
+copy struct Name {
+    start: u64,
+    length: u64,
+}
+
+// Names kept end to end, so that they can be ordered without moving them.
+struct Names {
+    pool: ChunkSeq[u8],
+    spans: ChunkSeq[Name],
+}
+
+fn names_new() -> Names {
+    Names { pool: ChunkSeq::new[u8](), spans: ChunkSeq::new[Name]() }
+}
+
+fn add_name(inout names: Names, in prefix: Str, in value: Slice[u8]) {
+    let start = names.pool.len();
+    names.pool.extend(in prefix.as_bytes());
+    names.pool.extend(in value);
+    names.spans.push(Name { start, length: names.pool.len() -% start });
+}
+
+fn before(in names: Names, left: Name, right: Name) -> bool {
+    let shorter = if left.length < right.length {
+        left.length
+    } else {
+        right.length
+    };
+    for i in 0..shorter {
+        let a = names.pool.try_get(left.start +% i).unwrap_or(0);
+        let b = names.pool.try_get(right.start +% i).unwrap_or(0);
+        if a != b {
+            return a < b;
+        }
+    }
+    left.length < right.length
+}
+
+// Byte order, as strings compare.
+fn sort_names(inout names: Names) {
+    for i in 1..names.spans.len() {
+        let mut j = i;
+        let item = names.spans.try_get(i).unwrap_or(Name { start: 0, length: 0 });
+        while j > 0 {
+            let previous = names.spans.try_get(j -% 1).unwrap_or(item);
+            if !before(in names, item, previous) {
+                break;
+            }
+            let moved = names.spans.try_set(j, previous);
+            j = j -% 1;
+        }
+        let placed = names.spans.try_set(j, item);
+    }
+}
+
+fn push_names(inout packed: PackedResult, in names: Names) {
+    for span in names.spans.as_slice() {
+        let end = span.start +% span.length;
+        push_word(
+            inout packed,
+            TokenKind::StringLiteral,
+            in names.pool.as_slice()[span.start..end],
+        );
+    }
+}
+
+// ---- entries --------------------------------------------------------------
+
+// Macro-shaped step: returns its input tokens, preserving spans and marks,
+// and reports the step kind it was invoked as.
+fn echo(in invocation: Invocation) -> Result[PackedResult, PackedResult] {
+    let mut packed = empty_result();
+    for token in invocation.tokens.as_slice() {
+        push_token(
+            inout packed,
+            token.kind,
+            in token.text.as_bytes(),
+            token.span,
+            in token.scopes,
+            token.pre_resolved,
+        );
+    }
+    let kind = if invocation.step == StepKind::BuildScript {
+        "echo as build-script"
+    } else if invocation.step == StepKind::ProcMacro {
+        "echo as proc-macro"
+    } else {
+        "echo as derive-macro"
+    };
+    push_diagnostic(inout packed, Severity::Note, in kind.as_bytes());
+    Result::Ok(packed)
+}
+
+fn is_blank(byte: u8) -> bool {
+    byte == SPACE || (byte >= TAB && byte <= CARRIAGE_RETURN)
+}
+
+fn trimmed(in text: Slice[u8]) -> (u64, u64) {
+    let mut start: u64 = 0;
+    while start < text.len() && is_blank(text.try_get(start).unwrap_or(0)) {
+        start = start +% 1;
+    }
+    let mut end = text.len();
+    while end > start && is_blank(text.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    (start, end)
+}
+
+// The line `name: type` as a field; false when it has no colon.
+fn field_of(inout generated: ChunkSeq[u8], in line: Slice[u8]) -> bool {
+    let at = find_byte_from(in line, 0, COLON);
+    if at == line.len() {
+        return false;
+    }
+    let name = line[0..at];
+    let kind = line[(at +% 1)..line.len()];
+    let (name_start, name_end) = trimmed(in name);
+    let (kind_start, kind_end) = trimmed(in kind);
+    generated.extend(in "    ".as_bytes());
+    generated.extend(in name[name_start..name_end]);
+    generated.extend(in ": ".as_bytes());
+    generated.extend(in kind[kind_start..kind_end]);
+    generated.extend(in ",\n".as_bytes());
+    true
+}
+
+// Build-step shaped: reads a `name: type` schema and writes generated source.
+fn codegen(in input: Slice[u8], in output: Slice[u8]) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_poll], Ffi[wasi_preopens], Ffi[wasi_streams]] {
+    let schema = match read_file(in input) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(code) => return io_failure(in "read", in input, code),
+    };
+    let mut generated = text_bytes(
+        in "// generated by vesper-sandbox-fixture\nstruct Generated {\n",
+    );
+    let text = schema.as_slice();
+    let mut start: u64 = 0;
+    while start < text.len() {
+        let end = find_byte_from(in text, start, NEWLINE);
+        let line = text[start..end];
+        let (first, last) = trimmed(in line);
+        if first < last {
+            let length = if line.try_get(line.len() -% 1) == Option::Some(CARRIAGE_RETURN) {
+                line.len() -% 1
+            } else {
+                line.len()
+            };
+            if !field_of(inout generated, in line[0..length]) {
+                let mut message = text_bytes(in "bad schema line `");
+                message.extend(in line[0..length]);
+                message.extend(in "`".as_bytes());
+                return fail(in message.as_slice());
+            }
+        }
+        start = end +% 1;
+    }
+    generated.extend(in "}\n".as_bytes());
+    match write_file(in output, in generated.as_slice()) {
+        Result::Ok(_) => {},
+        Result::Err(code) => return io_failure(in "write", in output, code),
+    }
+    let mut packed = empty_result();
+    push_word(inout packed, TokenKind::StringLiteral, in output);
+    let mut note = text_bytes(in "wrote ");
+    write_u64(inout note, generated.len());
+    note.extend(in " bytes".as_bytes());
+    push_diagnostic(inout packed, Severity::Note, in note.as_slice());
+    Result::Ok(packed)
+}
+
+fn list_dir(in path: Slice[u8]) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_preopens]] {
+    let found = match list_directory(in path) {
+        Result::Ok(entries) => entries,
+        Result::Err(code) => return io_failure(in "read_dir", in path, code),
+    };
+    let mut names = names_new();
+    for entry in found.as_slice() {
+        add_name(inout names, in "", in entry.as_slice());
+    }
+    sort_names(inout names);
+    let mut packed = empty_result();
+    push_names(inout packed, in names);
+    Result::Ok(packed)
+}
+
+// Reports environment, arguments, cwd and preopens as `key=value` strings.
+fn authority() -> Result[PackedResult, PackedResult] eff [Ffi[wasi_env], Ffi[wasi_preopens]] {
+    let mut packed = empty_result();
+    let variables = environment();
+    for variable in variables.as_slice() {
+        let mut line = text_bytes(in "env:");
+        line.extend(in variable.name.as_slice());
+        line.extend(in "=".as_bytes());
+        line.extend(in variable.value.as_slice());
+        push_word(inout packed, TokenKind::StringLiteral, in line.as_slice());
+    }
+    let given = arguments();
+    for value in given.as_slice() {
+        let mut line = text_bytes(in "arg:");
+        line.extend(in value.as_slice());
+        push_word(inout packed, TokenKind::StringLiteral, in line.as_slice());
+    }
+    let mut cwd = text_bytes(in "cwd:");
+    match working_directory() {
+        Option::Some(path) => {
+            cwd.extend(in "Some(\"".as_bytes());
+            cwd.extend(in path.as_slice());
+            cwd.extend(in "\")".as_bytes());
+        },
+        Option::None => cwd.extend(in "None".as_bytes()),
+    }
+    push_word(inout packed, TokenKind::StringLiteral, in cwd.as_slice());
+    let mut names = names_new();
+    let open = preopens();
+    for preopen in open.as_slice() {
+        add_name(inout names, in "preopen:", in preopen.path.as_slice());
+    }
+    sort_names(inout names);
+    push_names(inout packed, in names);
+    let mut count = text_bytes(in "std-env-count:");
+    write_u64(inout count, variables.len());
+    push_word(inout packed, TokenKind::StringLiteral, in count.as_slice());
+    Result::Ok(packed)
+}
+
+// The WIT name of a `wasi:sockets` error code.
+fn socket_error(code: u64) -> String {
+    if code == 1 {
+        "access-denied"
+    } else if code == 2 {
+        "not-supported"
+    } else if code == 3 {
+        "invalid-argument"
+    } else if code == 4 {
+        "out-of-memory"
+    } else if code == 5 {
+        "timeout"
+    } else if code == 6 {
+        "concurrency-conflict"
+    } else if code == 7 {
+        "not-in-progress"
+    } else if code == 8 {
+        "would-block"
+    } else if code == 9 {
+        "invalid-state"
+    } else if code == 10 {
+        "new-socket-limit"
+    } else if code == 11 {
+        "address-not-bindable"
+    } else if code == 12 {
+        "address-in-use"
+    } else if code == 13 {
+        "remote-unreachable"
+    } else if code == 14 {
+        "connection-refused"
+    } else if code == 15 {
+        "connection-reset"
+    } else if code == 16 {
+        "connection-aborted"
+    } else if code == 17 {
+        "datagram-too-large"
+    } else if code == 18 {
+        "name-unresolvable"
+    } else if code == 19 {
+        "temporary-resolver-failure"
+    } else if code == 20 {
+        "permanent-resolver-failure"
+    } else {
+        "unknown"
+    }
+}
+
+fn socket_failure(in step: Str, code: u64) -> Result[PackedResult, PackedResult] {
+    let mut message = text_bytes(in step);
+    message.extend(in ": ".as_bytes());
+    let name = socket_error(code);
+    message.extend(in name.as_bytes());
+    fail(in message.as_slice())
+}
+
+// An IPv4 address and port.
+copy struct Endpoint {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    port: u32,
+}
+
+// `a.b.c.d:port`.
+fn endpoint_of(in text: Slice[u8]) -> Option[Endpoint] {
+    let mut parts = ChunkSeq::new[u32]();
+    let mut start: u64 = 0;
+    for i in 0..OCTETS {
+        let wanted = if i +% 1 == OCTETS { COLON } else { DOT };
+        let end = find_byte_from(in text, start, wanted);
+        if end == text.len() {
+            return Option::None;
+        }
+        match parse_decimal(in text[start..end], OCTET_LIMIT) {
+            Option::Some(value) => parts.push(wrapping_u32(value)),
+            Option::None => return Option::None,
+        }
+        start = end +% 1;
+    }
+    let port = match parse_decimal(in text[start..text.len()], PORT_LIMIT) {
+        Option::Some(value) => wrapping_u32(value),
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        Endpoint {
+            a: parts.try_get(0).unwrap_or(0),
+            b: parts.try_get(1).unwrap_or(0),
+            c: parts.try_get(2).unwrap_or(0),
+            d: parts.try_get(3).unwrap_or(0),
+            port,
+        },
+    )
+}
+
+fn tcp_connect(in text: Slice[u8]) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_network], Ffi[wasi_tcp_create], Ffi[wasi_tcp], Ffi[wasi_poll]] {
+    let remote = match endpoint_of(in text) {
+        Option::Some(value) => value,
+        Option::None => return fail_text(in "bad address"),
+    };
+    let network = instance_network();
+    let window = area();
+    let at = area_address(in window);
+    create_tcp_socket(IPV4, at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "tcp create", load_u8(at +% PAYLOAD));
+    }
+    let socket = load_u32(at +% PAYLOAD);
+    start_connect(
+        socket,
+        network,
+        IPV4,
+        remote.port,
+        remote.a,
+        remote.b,
+        remote.c,
+        remote.d,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        at,
+    );
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "tcp start-connect", load_u8(at +% 1));
+    }
+    wait(tcp_subscribe(socket));
+    finish_connect(socket, at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "tcp finish-connect", load_u8(at +% PAYLOAD));
+    }
+    one_string(in "connected".as_bytes())
+}
+
+fn udp_bind() -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_network], Ffi[wasi_udp_create], Ffi[wasi_udp], Ffi[wasi_poll]] {
+    let network = instance_network();
+    let window = area();
+    let at = area_address(in window);
+    create_udp_socket(IPV4, at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "udp create", load_u8(at +% PAYLOAD));
+    }
+    let socket = load_u32(at +% PAYLOAD);
+    start_bind(socket, network, IPV4, 0, LOOPBACK_HIGH, 0, 0, 1, 0, 0, 0, 0, 0, 0, at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "udp start-bind", load_u8(at +% 1));
+    }
+    wait(udp_subscribe(socket));
+    finish_bind(socket, at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "udp finish-bind", load_u8(at +% 1));
+    }
+    one_string(in "bound".as_bytes())
+}
+
+// An address as its flat fields, comma separated.
+fn write_address(inout bytes: ChunkSeq[u8], at: u32) {
+    let family = load_u8(at);
+    let octets = if family == 0 { 4 } else { 16 };
+    for i in 0..octets {
+        if i != 0 {
+            bytes.push(DOT);
+        }
+        write_u64(inout bytes, load_u8(at +% 2 +% wrapping_u32(i)));
+    }
+}
+
+fn dns(in name: Slice[u8]) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_network], Ffi[wasi_lookup], Ffi[wasi_poll]] {
+    let network = instance_network();
+    let window = area();
+    let at = area_address(in window);
+    resolve_addresses(network, wasm_memory_address(name), wrapping_u32(name.len()), at);
+    if load_u8(at) == TAG_ERR {
+        return socket_failure(in "dns resolve", load_u8(at +% PAYLOAD));
+    }
+    let addresses = load_u32(at +% PAYLOAD);
+    let mut packed = empty_result();
+    loop {
+        resolve_next_address(addresses, at);
+        if load_u8(at) == TAG_ERR {
+            let code = load_u8(at +% ERROR_AT);
+            if code == WOULD_BLOCK {
+                wait(lookup_subscribe(addresses));
+                continue;
+            }
+            return socket_failure(in "dns next", code);
+        }
+        if load_u8(at +% SOME_AT) != TAG_SOME {
+            break;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        write_address(inout text, at +% SOME_AT +% 2);
+        push_word(inout packed, TokenKind::StringLiteral, in text.as_slice());
+    }
+    Result::Ok(packed)
+}
+
+fn labelled(inout packed: PackedResult, in label: Str, in value: ChunkSeq[u8]) {
+    let mut line = text_bytes(in label);
+    line.extend(in value.as_slice());
+    push_word(inout packed, TokenKind::StringLiteral, in line.as_slice());
+}
+
+fn number(value: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    write_u64(inout bytes, value);
+    bytes
+}
+
+fn clock_random() -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_insecure], Ffi[wasi_mono], Ffi[wasi_random], Ffi[wasi_seed], Ffi[wasi_wall]] {
+    let mut packed = empty_result();
+    let wall = wall_time();
+    let since_epoch = wall_time();
+    let (first, second) = seed();
+    let mut time = ChunkSeq::new[u8]();
+    write_time(inout time, wall);
+    labelled(inout packed, in "wall:", in time);
+    labelled(
+        inout packed,
+        in "std-wall-ns:",
+        in number(since_epoch.seconds *% NANOS_PER_SECOND +% widen_u64(since_epoch.nanoseconds)),
+    );
+    let resolution = wall_granularity();
+    let mut shown = text_bytes(in "Datetime { seconds: ");
+    write_u64(inout shown, resolution.seconds);
+    shown.extend(in ", nanoseconds: ".as_bytes());
+    write_u64(inout shown, widen_u64(resolution.nanoseconds));
+    shown.extend(in " }".as_bytes());
+    labelled(inout packed, in "wall-res:", in shown);
+    labelled(inout packed, in "mono:", in number(monotonic_now()));
+    labelled(inout packed, in "mono-res:", in number(monotonic_granularity()));
+    let mut hex = ChunkSeq::new[u8]();
+    write_hex_bytes(inout hex, in random_bytes(RANDOM_LENGTH));
+    labelled(inout packed, in "random:", in hex);
+    labelled(inout packed, in "random-u64:", in number(random_u64()));
+    let mut insecure = ChunkSeq::new[u8]();
+    write_hex_bytes(inout insecure, in insecure_bytes(RANDOM_LENGTH));
+    labelled(inout packed, in "insecure:", in insecure);
+    let mut halves = ChunkSeq::new[u8]();
+    write_padded(inout halves, first, true, HEX_DIGITS_PER_WORD);
+    write_padded(inout halves, second, true, HEX_DIGITS_PER_WORD);
+    labelled(inout packed, in "seed:", in halves);
+    Result::Ok(packed)
+}
+
+// Allocates and touches a chunk at a time until the host refuses the memory.
+fn alloc() -> Result[PackedResult, PackedResult] {
+    let mut chunks = ChunkSeq::new[ChunkSeq[u8]]();
+    loop {
+        chunks.push(filled(CHUNK_BYTES, CHUNK_PATTERN));
+        if chunks.len() > CHUNK_LIMIT {
+            return one_string(in "allocated 64 GiB?".as_bytes());
+        }
+    }
+}
+
+fn sleep(in text: Slice[u8]) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_mono], Ffi[wasi_poll]] {
+    let seconds = match parse_decimal(in text, U64_LIMIT) {
+        Option::Some(value) => value,
+        Option::None => return fail_text(in "bad seconds"),
+    };
+    let nanoseconds = if seconds > U64_LIMIT / NANOS_PER_SECOND {
+        U64_LIMIT
+    } else {
+        seconds *% NANOS_PER_SECOND
+    };
+    sleep_nanoseconds(nanoseconds);
+    one_string(in "woke".as_bytes())
+}
+
+fn flood_stdout() eff [Ffi[wasi_stderr], Ffi[wasi_stdout], Ffi[wasi_streams], Ffi[wasi_poll]] {
+    let mut line = filled(FLOOD_LINE_BYTES, LETTER_X);
+    line.push(NEWLINE);
+    for _ in 0..FLOOD_LINES {
+        if !print(in line.as_slice()) {
+            let _ = complain(in "failed printing to stdout\n".as_bytes());
+            trap();
+        }
+    }
+}
+
+// The hash the host gives `name` below the preopen `directory`.
+fn hash_in(inout bytes: ChunkSeq[u8], in directory: Str, in name: Str)
+    eff [Ffi[wasi_files], Ffi[wasi_preopens]] {
+    let open = preopens();
+    for preopen in open.as_slice() {
+        if !preopen.path.as_slice().eq(in directory.as_bytes()) {
+            continue;
+        }
+        match metadata_hash(preopen.descriptor, in name.as_bytes()) {
+            Result::Ok((upper, lower)) => {
+                write_padded(inout bytes, upper, true, 0);
+                bytes.push(COLON);
+                write_padded(inout bytes, lower, true, 0);
+            },
+            Result::Err(code) => {
+                bytes.extend(in "err:".as_bytes());
+                write_io_error(inout bytes, code);
+            },
+        }
+        return;
+    }
+    bytes.extend(in "no-preopen".as_bytes());
+}
+
+fn hash_line(inout packed: PackedResult, in label: Str, in directory: Str, in name: Str)
+    eff [Ffi[wasi_files], Ffi[wasi_preopens]] {
+    let mut hash = ChunkSeq::new[u8]();
+    hash_in(inout hash, in directory, in name);
+    labelled(inout packed, in label, in hash);
+}
+
+// `{path} len=.. mtime=.. atime=..`; a directory's length is not reported.
+fn stat_line(inout packed: PackedResult, in path: Str, found: Stat) {
+    let mut line = text_bytes(in path);
+    line.extend(in " len=".as_bytes());
+    write_u64(inout line, if found.directory { 0 } else { found.size });
+    line.extend(in " mtime=".as_bytes());
+    write_time(inout line, found.modified);
+    line.extend(in " atime=".as_bytes());
+    write_time(inout line, found.accessed);
+    push_word(inout packed, TokenKind::StringLiteral, in line.as_slice());
+}
+
+fn stat_report(inout packed: PackedResult, in path: Str) -> Option[u8]
+    eff [Ffi[wasi_files], Ffi[wasi_preopens]] {
+    match stat_path(in path.as_bytes()) {
+        Result::Ok(found) => {
+            stat_line(inout packed, in path, found);
+            Option::None
+        },
+        Result::Err(code) => Option::Some(code),
+    }
+}
+
+// Reports metadata a host filesystem would leak: timestamps, inode-like
+// identities, and raw (unsorted) directory order.
+fn fs_metadata() -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_poll], Ffi[wasi_preopens], Ffi[wasi_streams]] {
+    let probe = "/out/probe.txt".as_bytes();
+    match write_file(in probe, in "probe".as_bytes()) {
+        Result::Ok(_) => {},
+        Result::Err(code) => return io_failure(in "write", in probe, code),
+    }
+    let mut packed = empty_result();
+    match stat_report(inout packed, in "/in/proto/schema.txt") {
+        Option::Some(code) =>
+            return io_failure(in "stat", in "/in/proto/schema.txt".as_bytes(), code),
+        Option::None => {},
+    }
+    match stat_report(inout packed, in "/out/probe.txt") {
+        Option::Some(code) => return io_failure(in "stat", in probe, code),
+        Option::None => {},
+    }
+    match stat_report(inout packed, in "/in/proto") {
+        Option::Some(code) => return io_failure(in "stat", in "/in/proto".as_bytes(), code),
+        Option::None => {},
+    }
+    hash_line(inout packed, in "hash:schema=", in "/in/proto", in "schema.txt");
+    hash_line(inout packed, in "hash:probe=", in "/out", in "probe.txt");
+    hash_line(inout packed, in "hash:schema-again=", in "/in/proto", in "schema.txt");
+    let proto = "/in/proto".as_bytes();
+    let found = match list_directory(in proto) {
+        Result::Ok(entries) => entries,
+        Result::Err(code) => return io_failure(in "read_dir", in proto, code),
+    };
+    let mut order = text_bytes(in "order=");
+    let mut index: u64 = 0;
+    for entry in found.as_slice() {
+        if index != 0 {
+            order.extend(in ",".as_bytes());
+        }
+        order.extend(in entry.as_slice());
+        index = index +% 1;
+    }
+    push_word(inout packed, TokenKind::StringLiteral, in order.as_slice());
+    Result::Ok(packed)
+}
+
+// Results a correct host must reject without amplifying them.
+fn hostile(in entry: String) -> Option[Result[PackedResult, PackedResult]] {
+    let empty = Range { offset: 0, len: 0 };
+    let mut packed = empty_result();
+    if is_entry(in entry, in "alias-bomb") {
+        // 1 MiB of text referenced by 100k tokens: 100 GiB if copied naively.
+        packed.text = filled(BOMB_BYTES, LETTER_A);
+        let all = Range { offset: 0, len: wrapping_u32(BOMB_BYTES) };
+        for _ in 0..BOMB_TOKENS {
+            packed.tokens.push(raw_token(all, empty));
+        }
+    } else if is_entry(in entry, in "alias-bomb-diagnostics") {
+        packed.text = filled(BOMB_BYTES, LETTER_A);
+        let all = Range { offset: 0, len: wrapping_u32(BOMB_BYTES) };
+        for _ in 0..BOMB_TOKENS {
+            packed.diagnostics.push(PackedDiagnostic {
+                severity: Severity::Error,
+                message: all,
+                span: Option::None,
+            });
+        }
+        return Option::Some(Result::Err(packed));
+    } else if is_entry(in entry, in "scope-bomb") {
+        for _ in 0..SCOPE_BOMB_LENGTH {
+            packed.scopes.push(1);
+        }
+        let all = Range { offset: 0, len: wrapping_u32(SCOPE_BOMB_LENGTH) };
+        for _ in 0..BOMB_TOKENS {
+            packed.tokens.push(raw_token(empty, all));
+        }
+    } else if is_entry(in entry, in "bad-slice") {
+        let _ = packed_text(inout packed, in "abc".as_bytes());
+        packed.tokens.push(raw_token(Range { offset: BAD_OFFSET, len: PAST_THE_END }, empty));
+    } else if is_entry(in entry, in "bad-utf8") {
+        packed.text.push(INVALID_HIGH);
+        packed.text.push(INVALID_LOW);
+        packed.tokens.push(raw_token(Range { offset: 0, len: 2 }, empty));
+    } else if is_entry(in entry, in "error-with-tokens") {
+        let _ = packed_text(inout packed, in "x".as_bytes());
+        packed.tokens.push(raw_token(Range { offset: 0, len: 1 }, empty));
+        return Option::Some(Result::Err(packed));
+    } else {
+        return Option::None;
+    }
+    Option::Some(Result::Ok(packed))
+}
+
+fn run_read(in invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_preopens]] {
+    let path = match argument(in invocation, 0) {
+        Option::Some(value) => value,
+        Option::None => return missing(0),
+    };
+    match read_file(in path.as_slice()) {
+        Result::Ok(body) => if is_utf8(in body.as_slice()) {
+            one_string(in body.as_slice())
+        } else {
+            let mut message = text_bytes(in "read ");
+            message.extend(in path.as_slice());
+            message.extend(in ": InvalidData: stream did not contain valid UTF-8".as_bytes());
+            fail(in message.as_slice())
+        },
+        Result::Err(code) => io_failure(in "read", in path.as_slice(), code),
+    }
+}
+
+fn run_write(in invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_poll], Ffi[wasi_preopens], Ffi[wasi_streams]] {
+    let path = match argument(in invocation, 0) {
+        Option::Some(value) => value,
+        Option::None => return missing(0),
+    };
+    let body = match argument(in invocation, 1) {
+        Option::Some(value) => value,
+        Option::None => return missing(1),
+    };
+    match write_file(in path.as_slice(), in body.as_slice()) {
+        Result::Ok(_) => Result::Ok(empty_result()),
+        Result::Err(code) => io_failure(in "write", in path.as_slice(), code),
+    }
+}
+
+fn run_codegen(in invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [Ffi[wasi_files], Ffi[wasi_poll], Ffi[wasi_preopens], Ffi[wasi_streams]] {
+    let input = match argument(in invocation, 0) {
+        Option::Some(value) => value,
+        Option::None => return missing(0),
+    };
+    let output = match argument(in invocation, 1) {
+        Option::Some(value) => value,
+        Option::None => return missing(1),
+    };
+    codegen(in input.as_slice(), in output.as_slice())
+}
+
+pub fn protocol_version() -> u32 { PROTOCOL_VERSION }
+
+pub fn run(sink invocation: Invocation) -> Result[PackedResult, PackedResult]
+    eff [
+        Ffi[wasi_env],
+        Ffi[wasi_files],
+        Ffi[wasi_insecure],
+        Ffi[wasi_lookup],
+        Ffi[wasi_mono],
+        Ffi[wasi_network],
+        Ffi[wasi_poll],
+        Ffi[wasi_preopens],
+        Ffi[wasi_random],
+        Ffi[wasi_seed],
+        Ffi[wasi_stderr],
+        Ffi[wasi_stdout],
+        Ffi[wasi_streams],
+        Ffi[wasi_tcp],
+        Ffi[wasi_tcp_create],
+        Ffi[wasi_udp],
+        Ffi[wasi_udp_create],
+        Ffi[wasi_wall]
+    ] {
+    match hostile(in invocation.entry) {
+        Option::Some(result) => return result,
+        Option::None => {},
+    }
+    if invocation.protocol_version != PROTOCOL_VERSION {
+        let mut message = text_bytes(in "protocol ");
+        write_u64(inout message, widen_u64(invocation.protocol_version));
+        message.extend(in " unsupported".as_bytes());
+        return fail(in message.as_slice());
+    }
+    if is_entry(in invocation.entry, in "echo") {
+        return echo(in invocation);
+    }
+    if is_entry(in invocation.entry, in "codegen") {
+        return run_codegen(in invocation);
+    }
+    if is_entry(in invocation.entry, in "read") {
+        return run_read(in invocation);
+    }
+    if is_entry(in invocation.entry, in "write") {
+        return run_write(in invocation);
+    }
+    if is_entry(in invocation.entry, in "list-dir") {
+        return match argument(in invocation, 0) {
+            Option::Some(path) => list_dir(in path.as_slice()),
+            Option::None => missing(0),
+        };
+    }
+    if is_entry(in invocation.entry, in "authority") {
+        return authority();
+    }
+    if is_entry(in invocation.entry, in "tcp-connect") {
+        return match argument(in invocation, 0) {
+            Option::Some(address) => tcp_connect(in address.as_slice()),
+            Option::None => missing(0),
+        };
+    }
+    if is_entry(in invocation.entry, in "udp-bind") {
+        return udp_bind();
+    }
+    if is_entry(in invocation.entry, in "dns") {
+        return match argument(in invocation, 0) {
+            Option::Some(name) => dns(in name.as_slice()),
+            Option::None => missing(0),
+        };
+    }
+    if is_entry(in invocation.entry, in "clock-random") {
+        return clock_random();
+    }
+    if is_entry(in invocation.entry, in "spin") {
+        let mut x: u64 = 1;
+        while x != 0 {
+            x = x *% 37 +% 1;
+        }
+    }
+    if is_entry(in invocation.entry, in "alloc") {
+        return alloc();
+    }
+    if is_entry(in invocation.entry, in "sleep") {
+        return match argument(in invocation, 0) {
+            Option::Some(seconds) => sleep(in seconds.as_slice()),
+            Option::None => missing(0),
+        };
+    }
+    if is_entry(in invocation.entry, in "panic") {
+        let _ = complain(in "fixture panic requested\n".as_bytes());
+        trap();
+    }
+    if is_entry(in invocation.entry, in "fs-metadata") {
+        return fs_metadata();
+    }
+    if is_entry(in invocation.entry, in "stdout-flood") {
+        flood_stdout();
+        return Result::Ok(empty_result());
+    }
+    let mut message = text_bytes(in "unknown entry `");
+    message.extend(in invocation.entry.as_bytes());
+    message.extend(in "`".as_bytes());
+    fail(in message.as_slice())
+}
