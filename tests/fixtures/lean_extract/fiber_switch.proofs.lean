@@ -1,6 +1,6 @@
 namespace VesperProofs.FiberSwitch
 
-/-! Decode and execute the AAPCS64 switch symbol. Memory addresses name
+/-! Decode and execute the AAPCS64 `swap_stacks` routine of @vesper/fiber-abi. Memory addresses name
 aligned 64-bit words. The low halves of SIMD registers and the valid FPCR
 and FPSR register images are words. Execution presumes ordinary accessible
 stacks, enabled floating point and an unsigned, executable return address. -/
@@ -134,7 +134,7 @@ def body : List Op :=
    .ldpX 19 20 0, .ldpX 21 22 2, .ldpX 23 24 4, .ldpX 25 26 6,
    .ldpX 27 28 8, .ldpX 29 30 10, .ldpD 8 9 12, .ldpD 10 11 14,
    .ldpD 12 13 16, .ldpD 14 15 18, .ldpX 9 10 20, .writeControl,
-   .writeStatus, .addSp (UInt64.ofNat frameBytes), .copyArg, .ret]
+   .writeStatus, .copyArg, .addSp (UInt64.ofNat frameBytes), .ret]
 
 theorem decoded_switch : switch_code.map decode = body := by decide
 
@@ -373,7 +373,7 @@ theorem changed_instruction_refuted (s : CPU) (v : Valid s)
   exact fun bad => distinct (Option.some.inj bad)
 
 -- A legal ADD SP,SP,#176 instead of #192 skips the frame padding.
-def releaseIndex : Nat := 30
+def releaseIndex : Nat := 31
 def shortRelease : UInt32 := 0x9102c3ff
 def shortBytes : UInt64 := 176
 

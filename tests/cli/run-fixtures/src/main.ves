@@ -1,0 +1,178 @@
+// Run every program in tests/run against its own leading output comment.
+// The family counts catch missing fixtures even when the others still pass.
+use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper/json-doc::json::{
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    parse,
+    root,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const ROOT: Str = "tests/run";
+const SOURCE: Str = ".ves";
+const RUN: Str = "run";
+const COMMENT: Str = "//";
+const OUTPUT: Str = "// output: ";
+const FAMILIES: u64 = 16;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const FAILED: u64 = 1;
+
+fn join(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn space(b: u8) -> bool {
+    b == SPACE || (b >= TAB && b <= RETURN)
+}
+
+fn trimmed(in text: Slice[u8]) -> (u64, u64) {
+    let mut first: u64 = 0;
+    let mut end = text.len();
+    while first < end && space(text.try_get(first).unwrap_or(0)) {
+        first = first +% 1;
+    }
+    while first < end && space(text.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    (first, end)
+}
+
+fn matches(in source: Slice[u8], in output: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < source.len() {
+        let mut end = at;
+        while end < source.len() && source.try_get(end) != Option::Some(NEWLINE) {
+            end = end +% 1;
+        }
+        let line = source[at..end];
+        if !starts_with(in line, in COMMENT.as_bytes()) {
+            return false;
+        }
+        if starts_with(in line, in OUTPUT.as_bytes()) {
+            let start = OUTPUT.len();
+            let expected = line[start..line.len()];
+            let (a, b) = trimmed(in expected);
+            let (c, d) = trimmed(in output);
+            return expected[a..b].eq(in output[c..d]);
+        }
+        at = end +% 1;
+    }
+    false
+}
+
+fn fixture(in compiler: Str, in repo: Str, in file: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in RUN) != Result::Ok(())
+        || add_arg(inout spec, in file) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let source = read(in file);
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && matches(in source.as_slice(), in output.stdout_bytes.as_slice())
+        {
+            return true;
+        }
+    }
+    write_stderr(in file.as_bytes());
+    write_stderr(in ": run output differs\n".as_bytes());
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}
+
+fn check_all(in compiler: Str, in repo: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let doc = parse(in include_str("data/families.golden").as_bytes());
+    if failed(in doc) || entries(in doc, root(in doc)) != FAMILIES {
+        return false;
+    }
+    let base = join(in repo, in ROOT);
+    let mut passed = true;
+    for i in 0..FAMILIES {
+        let (a, b) = string_span(in doc, entry_key(in doc, root(in doc), i));
+        let family = match String::from_utf8(in doc.pool.as_slice()[a..b]) {
+            Option::Some(family) => family,
+            Option::None => return false,
+        };
+        let dir = join(in base.as_str(), in family.as_str());
+        let files = list_dir(in dir.as_str());
+        let mut count: u64 = 0;
+        for j in 0..entry_count(in files) {
+            let name = match entry_path(in files, j) {
+                Option::Some(name) => name,
+                Option::None => return false,
+            };
+            if ends_with(in name.as_bytes(), in SOURCE.as_bytes()) {
+                let file = join(in dir.as_str(), in name.as_str());
+                if !fixture(in compiler, in repo, in file.as_str()) {
+                    passed = false;
+                }
+                count = count +% 1;
+            }
+        }
+        let expected = u64_value(in doc, entry_value(in doc, root(in doc), i));
+        if count == 0 || expected != Option::Some(count) {
+            write_stderr(in dir.as_bytes());
+            write_stderr(in ": fixture count differs\n".as_bytes());
+            return false;
+        }
+    }
+    passed
+}
+
+fn suite(in compiler: Str, in repo: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        check_all(in compiler, in repo)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if suite(in compiler.as_str(), in repo.as_str()) {
+        0
+    } else {
+        FAILED
+    }
+}

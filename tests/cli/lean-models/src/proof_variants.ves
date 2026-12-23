@@ -1,0 +1,214 @@
+// Replay both the canonical theorem and each alternate proof of it.
+// The clean proof on its own cannot determine the policy verdict.
+use @vesper-std/fs::{IoError, create_dir};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{ARRAY, Doc, item, items, kind, parse, root, str_is, unique_field};
+use self::artifacts::{Catalog, hashes};
+use self::packet_audit::{AXIOMS, CHECKED, DENIED, THEOREMS, all_roots, audit, positive, replayed};
+use self::projection::{Snapshot, project};
+use self::projection_inventory::{ALIAS_LIST, CANONICAL, DUPLICATE_COUNT, ORIGINAL, SOURCE};
+use self::proof_controls::refused;
+use self::proof_fields::{NAME, SOURCE_SUFFIX, at, equals, join, number, unique};
+use self::proof_io::{Runner, compile_one, ok};
+use self::proof_sources::source;
+
+const FIXTURES: Str = "tools/resource-model42/fixtures";
+const CLEAN: Str = "ResourceSnapshotAliasClean";
+const AXIOM: Str = "ResourceSnapshotAliasAxiom";
+const A: Str = "A";
+const B: Str = "B";
+const FORBIDDEN: Str = "ResourceSnapshotAliasAxiom.forbidden";
+const SHARED: Str = ".shared";
+pub const KERNEL: Str = "Kernel";
+const VARIANT_COUNT: u64 = 1;
+const BOTH: u64 = 2;
+
+pub struct Fixture {
+    pub dir: String,
+    pub files: Catalog,
+    pub modules: Interner,
+}
+
+pub fn fixture(
+    in config: Runner,
+    in repo: Str,
+    in module: Str,
+    in first: Str,
+    in second: Str,
+) -> Option[Fixture] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = join(in config.work.as_str(), in module);
+    create_dir(in dir.as_str());
+    let mut modules = interner_new();
+    if !first.is_empty()
+        && (!unique(inout modules, in first) || !unique(inout modules, in second))
+    {
+        return Option::None;
+    }
+    if !unique(inout modules, in module) {
+        return Option::None;
+    }
+    let folder = join(in repo, in FIXTURES);
+    for i in 0..modules.len() {
+        let name = at(in modules, i);
+        let file = concat(in name.as_str(), in SOURCE_SUFFIX);
+        let path = join(in folder.as_str(), in file.as_str());
+        let data = source(in path.as_str())?;
+        let result = compile_one(in config, in dir.as_str(), in name.as_str(), in data.as_slice())?;
+        if !ok(in result) {
+            return Option::None;
+        }
+    }
+    let files = hashes(in dir.as_str())?;
+    Option::Some(Fixture { dir, files, modules })
+}
+
+fn only(in d: Doc, node: u64, in name: Str) -> bool {
+    kind(in d, node) == ARRAY
+        && items(in d, node) == 1
+        && str_is(in d, item(in d, node, 0), in name.as_bytes())
+}
+
+fn empty_axioms(in d: Doc, row: u64) -> bool {
+    let list = unique_field(in d, row, in AXIOMS);
+    kind(in d, list) == ARRAY && items(in d, list) == 0
+}
+
+pub fn denied(
+    in config: Runner,
+    in dir: Str,
+    in module: Str,
+    in roots: Interner,
+    in forbidden: Str,
+    expected: u64,
+) -> Option[Doc] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let result = audit(in config, in dir, in module, in roots)?;
+    if !refused(in result) {
+        return Option::None;
+    }
+    let d = parse(in result.stdout_bytes.as_slice());
+    let count = if expected == 0 {
+        number(in d, root(in d), in CHECKED)
+    } else {
+        expected
+    };
+    if !replayed(in d, in module, count, in roots, false)
+        || !only(in d, unique_field(in d, root(in d), in DENIED), in forbidden)
+    {
+        return Option::None;
+    }
+    Option::Some(d)
+}
+
+fn variant_policy(
+    in config: Runner,
+    in snapshot: Snapshot,
+    in name: Str,
+    in claim: Str,
+    in manual: Interner,
+    in roots: Interner,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let clean = match positive(in config, in snapshot, in name, in manual) {
+        Option::Some(bytes) => parse(in bytes.as_slice()),
+        Option::None => return false,
+    };
+    let passed = unique_field(in clean, root(in clean), in THEOREMS);
+    if !empty_axioms(in clean, item(in clean, passed, 0)) {
+        return false;
+    }
+    let denied = match denied(
+        in config,
+        in snapshot.path.as_str(),
+        in name,
+        in roots,
+        in FORBIDDEN,
+        snapshot.output_count,
+    ) {
+        Option::Some(d) => d,
+        Option::None => return false,
+    };
+    let list = unique_field(in denied, root(in denied), in THEOREMS);
+    let alias = at(in snapshot.aliases, 0);
+    for i in 0..items(in denied, list) {
+        let row = item(in denied, list, i);
+        if equals(in denied, row, in NAME, in claim) {
+            if !empty_axioms(in denied, row) {
+                return false;
+            }
+        } else if !equals(in denied, row, in NAME, in alias.as_str())
+            || !only(in denied, unique_field(in denied, row, in AXIOMS), in FORBIDDEN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn variants(in config: Runner, in repo: Str, with_axiom: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let module = if with_axiom { AXIOM } else { CLEAN };
+    let source_suffix = if with_axiom { B } else { A };
+    let canonical_suffix = if with_axiom { A } else { B };
+    let first = concat(in module, in source_suffix);
+    let second = concat(in module, in canonical_suffix);
+    let input = match fixture(
+        in config,
+        in repo,
+        in module,
+        in first.as_str(),
+        in second.as_str(),
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let name = concat(in module, in KERNEL);
+    let snapshot = match project(
+        in config,
+        in repo,
+        in input.dir.as_str(),
+        in module,
+        in name.as_str(),
+        in name.as_str(),
+        in input.modules,
+        in input.files,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let d = parse(in snapshot.raw.as_slice());
+    let list = unique_field(in d, root(in d), in ALIAS_LIST);
+    let row = item(in d, list, 0);
+    let shared = concat(in module, in SHARED);
+    if snapshot.aliases.len() != VARIANT_COUNT
+        || number(in d, root(in d), in DUPLICATE_COUNT) != VARIANT_COUNT
+        || !equals(in d, row, in ORIGINAL, in shared.as_str())
+        || !equals(in d, row, in SOURCE, in first.as_str())
+        || !equals(in d, row, in CANONICAL, in second.as_str())
+    {
+        return false;
+    }
+    let mut manual = interner_new();
+    let _ = manual.intern(in shared.as_str());
+    let roots = match all_roots(in manual, in snapshot.aliases) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if roots.len() != BOTH {
+        return false;
+    }
+    if with_axiom {
+        variant_policy(
+            in config,
+            in snapshot,
+            in name.as_str(),
+            in shared.as_str(),
+            in manual,
+            in roots,
+        )
+    } else {
+        match positive(in config, in snapshot, in name.as_str(), in roots) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+}

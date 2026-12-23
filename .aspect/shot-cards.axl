@@ -1,0 +1,75 @@
+"""Compare rendered cards and decoded pixels with independent goldens."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+
+_FIXTURE = "tests/fixtures/shot"
+_DRIVER = "tests/integration/shot-cards"
+_OBSERVER = "//crates/vesper-oracles:example/observe-pixels"
+
+def _test(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if len(args) > 3:
+        fail("usage: aspect acceptance test-shot-cards -- [observer [renderer [runner]]]")
+    cwd = ctx.std.env.current_dir()
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "shot-cards-")
+    observer = root_path(cwd, args[0]) if args else executable(ctx, root, _OBSERVER)
+    if len(args) < 3:
+        vesper = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+    if len(args) >= 2:
+        renderer = root_path(cwd, args[1])
+    else:
+        renderer = work + "/renderer"
+        check(ctx, vesper, ["build", _FIXTURE, "-o", renderer], root)
+    if len(args) == 3:
+        runner = root_path(cwd, args[2])
+    else:
+        runner = work + "/runner"
+        check(ctx, vesper, ["build", _DRIVER, "-o", runner], root)
+    check(ctx, runner, [], root, {
+        "SHOT_FIXTURE": root + "/" + _FIXTURE,
+        "SHOT_OBSERVER": observer,
+        "SHOT_RENDERER": renderer,
+        "SHOT_WORK": work,
+    })
+    return 0
+
+test_shot_cards = task(
+    kind = "test-shot-cards",
+    group = ["acceptance"],
+    summary = "Compare deterministic SVGs and independently decoded PNG pixels under both themes",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Optional paths to the PNG observer, renderer and Vesper test executable")},
+)
+
+_MEASURE_PACKAGE = "tests/cli/shot-output"
+_MEASURE_FIXTURE = "wal_txn.vsp"
+
+def _measure(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if len(args) > 2:
+        fail("usage: aspect acceptance measure-shot -- [fixture.vsp [runner]]")
+    name = args[0] if args else _MEASURE_FIXTURE
+    if not name.endswith(".vsp") or "/" in name or "\\" in name:
+        fail("Expected a .vsp file name in " + _FIXTURE)
+    root = ctx.std.env.aspect_root_dir()
+    vesper = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+    if len(args) == 2:
+        runner = root_path(ctx.std.env.current_dir(), args[1])
+    else:
+        runner = scratch_dir(ctx, "measure-shot-") + "/runner"
+        check(ctx, vesper, ["build", _MEASURE_PACKAGE, "-o", runner], root)
+    check(ctx, runner, [name], root, {
+        "VESPER": vesper,
+        "VESPER_REPO": root,
+    })
+    return 0
+
+measure_shot = task(
+    kind = "measure-shot",
+    group = ["acceptance"],
+    summary = "Measure uncached SVG and PNG rendering at the CLI boundary",
+    implementation = _measure,
+    args = {"tool_args": args.trailing_var_args(description = "Shot fixture name, default wal_txn.vsp, and optional Vesper test executable")},
+)

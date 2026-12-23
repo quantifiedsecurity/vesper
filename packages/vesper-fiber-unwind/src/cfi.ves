@@ -1,0 +1,677 @@
+//! DWARF call-frame information in the `.eh_frame` form: the entries of a
+//! section, and the unwind row of one address from its CIE's and FDE's
+//! instructions.
+
+use self::abi::{NO_REGISTER, register_count, register_index};
+use self::read::{
+    Reader,
+    read_fixed,
+    read_sleb,
+    read_u16,
+    read_u32,
+    read_u64,
+    read_u8,
+    read_uleb,
+    reader,
+    reader_at,
+    reader_end,
+    reader_more,
+    reader_ok,
+    sign_extend,
+    skip_bytes,
+};
+
+/// A register has no rule: it keeps its value, and a return address is unknown.
+pub const RULE_UNDEFINED: u64 = 0;
+/// A register keeps its value.
+pub const RULE_SAME_VALUE: u64 = 1;
+/// A register is saved at the frame address plus the operand.
+pub const RULE_OFFSET: u64 = 2;
+/// A register is the frame address plus the operand.
+pub const RULE_VALUE_OFFSET: u64 = 3;
+/// A register is the register the operand names.
+pub const RULE_REGISTER: u64 = 4;
+/// A register is saved where the expression says.
+pub const RULE_EXPRESSION: u64 = 5;
+/// A register is the value the expression yields.
+pub const RULE_VALUE_EXPRESSION: u64 = 6;
+
+/// The frame address is a register plus an offset.
+pub const CFA_REGISTER: u64 = 1;
+/// The frame address is what an expression yields.
+pub const CFA_EXPRESSION: u64 = 2;
+
+// Why instructions could not run.
+/// Malformed instructions.
+pub const CFI_MALFORMED: u64 = 1;
+/// An instruction this reader does not have.
+pub const CFI_UNSUPPORTED: u64 = 2;
+
+// Pointer encodings (`DW_EH_PE_*`): the format in the low four bits, what the
+// value is relative to in the next three.
+const ENCODING_FORMAT: u64 = 15;
+const ENCODING_APPLICATION: u64 = 112;
+const ENCODING_INDIRECT: u64 = 128;
+const ENCODING_OMIT: u64 = 255;
+const FORMAT_ADDRESS: u64 = 0;
+const FORMAT_ULEB: u64 = 1;
+const FORMAT_UDATA2: u64 = 2;
+const FORMAT_UDATA4: u64 = 3;
+const FORMAT_UDATA8: u64 = 4;
+const FORMAT_SLEB: u64 = 9;
+const FORMAT_SDATA2: u64 = 10;
+const FORMAT_SDATA4: u64 = 11;
+const FORMAT_SDATA8: u64 = 12;
+const APPLY_ABSOLUTE: u64 = 0;
+const APPLY_PC_RELATIVE: u64 = 16;
+const APPLY_DATA_RELATIVE: u64 = 48;
+const HALF_BYTES: u64 = 2;
+const WORD32_BYTES: u64 = 4;
+
+const LENGTH_BYTES: u64 = 4;
+const EXTENDED_LENGTH: u64 = 4294967295;
+const CIE_IDENTIFIER: u64 = 0;
+const CIE_VERSION_1: u64 = 1;
+const CIE_VERSION_3: u64 = 3;
+const MAX_AUGMENTATION: u64 = 8;
+// `z`, `R`, `P`, `L`, `S` and `B`.
+const AUGMENTATION_SIZED: u64 = 122;
+const AUGMENTATION_ENCODING: u64 = 82;
+const AUGMENTATION_PERSONALITY: u64 = 80;
+const AUGMENTATION_LSDA: u64 = 76;
+const AUGMENTATION_SIGNAL: u64 = 83;
+const AUGMENTATION_B_KEY: u64 = 66;
+
+// Call-frame instructions: three with an operand in their low six bits, then
+// the rest by their whole byte.
+const PRIMARY_MASK: u64 = 192;
+const OPERAND_MASK: u64 = 63;
+const ADVANCE_LOC: u64 = 64;
+const OFFSET: u64 = 128;
+const RESTORE: u64 = 192;
+const NOP: u64 = 0;
+const SET_LOC: u64 = 1;
+const ADVANCE_LOC1: u64 = 2;
+const ADVANCE_LOC2: u64 = 3;
+const ADVANCE_LOC4: u64 = 4;
+const OFFSET_EXTENDED: u64 = 5;
+const RESTORE_EXTENDED: u64 = 6;
+const UNDEFINED: u64 = 7;
+const SAME_VALUE: u64 = 8;
+const REGISTER: u64 = 9;
+const REMEMBER_STATE: u64 = 10;
+const RESTORE_STATE: u64 = 11;
+const DEF_CFA: u64 = 12;
+const DEF_CFA_REGISTER: u64 = 13;
+const DEF_CFA_OFFSET: u64 = 14;
+const DEF_CFA_EXPRESSION: u64 = 15;
+const EXPRESSION: u64 = 16;
+const OFFSET_EXTENDED_SF: u64 = 17;
+const DEF_CFA_SF: u64 = 18;
+const DEF_CFA_OFFSET_SF: u64 = 19;
+const VAL_OFFSET: u64 = 20;
+const VAL_OFFSET_SF: u64 = 21;
+const VAL_EXPRESSION: u64 = 22;
+const GNU_ARGS_SIZE: u64 = 46;
+const GNU_NEGATIVE_OFFSET_EXTENDED: u64 = 47;
+const MAX_REMEMBERED: u64 = 64;
+
+// A row's words: the frame address rule, then a rule of three words for each
+// tracked register and, last, for the return address.
+const ROW_CFA_KIND: u64 = 0;
+const ROW_CFA_REGISTER: u64 = 1;
+const ROW_CFA_OFFSET: u64 = 2;
+const ROW_CFA_AT: u64 = 3;
+const ROW_CFA_LENGTH: u64 = 4;
+const ROW_RULES: u64 = 5;
+const RULE_WORDS: u64 = 3;
+
+/// An unwind section and the address its bytes are at.
+pub struct Section {
+    address: u64,
+    bytes: ChunkSeq[u8],
+}
+
+fn no_words() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+pub fn section_new(address: u64, in bytes: Slice[u8]) -> Section {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    Section { address, bytes: copy }
+}
+
+pub fn section_address(in section: Section) -> u64 {
+    section.address
+}
+
+pub fn section_length(in section: Section) -> u64 {
+    section.bytes.len()
+}
+
+/// One function's entry: the addresses it covers, the offset of its CIE and the
+/// bytes of its instructions.
+pub copy struct Fde {
+    start: u64,
+    length: u64,
+    cie: u64,
+    program: u64,
+    program_end: u64,
+}
+
+pub fn fde_start(fde: Fde) -> u64 {
+    fde.start
+}
+
+pub fn fde_length(fde: Fde) -> u64 {
+    fde.length
+}
+
+copy struct Cie {
+    code_alignment: u64,
+    data_alignment: u64,
+    return_column: u64,
+    encoding: u64,
+    sized: bool,
+    program: u64,
+    program_end: u64,
+}
+
+pub struct Row {
+    words: ChunkSeq[u64],
+}
+
+fn word(in row: Row, at: u64) -> u64 {
+    row.words.try_get(at).unwrap_or(0)
+}
+
+fn set_word(inout row: Row, at: u64, value: u64) {
+    let _ = row.words.try_set(at, value);
+}
+
+pub fn row_cfa_kind(in row: Row) -> u64 {
+    word(in row, ROW_CFA_KIND)
+}
+
+pub fn row_cfa_register(in row: Row) -> u64 {
+    word(in row, ROW_CFA_REGISTER)
+}
+
+/// The offset from the register, as two's complement.
+pub fn row_cfa_offset(in row: Row) -> u64 {
+    word(in row, ROW_CFA_OFFSET)
+}
+
+pub fn row_cfa_expression(in row: Row) -> (u64, u64) {
+    (word(in row, ROW_CFA_AT), word(in row, ROW_CFA_LENGTH))
+}
+
+/// The rule of the tracked register at `index` (the return address is at
+/// `register_count`): a `RULE_` constant, its operand and an expression's
+/// length.
+pub fn row_rule(in row: Row, index: u64) -> (u64, u64, u64) {
+    let at = ROW_RULES +% index *% RULE_WORDS;
+    (word(in row, at), word(in row, at +% 1), word(in row, at +% 2))
+}
+
+fn set_rule(inout row: Row, index: u64, kind: u64, operand: u64, length: u64) {
+    if index == NO_REGISTER {
+        return;
+    }
+    let at = ROW_RULES +% index *% RULE_WORDS;
+    set_word(inout row, at, kind);
+    set_word(inout row, at +% 1, operand);
+    set_word(inout row, at +% 2, length);
+}
+
+fn row_new(abi: u64) -> Row {
+    let mut words = ChunkSeq::new[u64]();
+    for _ in 0..(ROW_RULES +% (register_count(abi) +% 1) *% RULE_WORDS) {
+        words.push(0);
+    }
+    Row { words }
+}
+
+fn row_copy(in row: Row) -> Row {
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..row.words.len() {
+        words.push(word(in row, i));
+    }
+    Row { words }
+}
+
+/// The value an encoded pointer at `r` names, in a section at `address` whose
+/// data-relative values count from `data`.
+pub fn read_encoded(
+    in bytes: Slice[u8],
+    inout r: Reader,
+    encoding: u64,
+    address: u64,
+    data: u64,
+) -> Option[u64] {
+    if encoding == ENCODING_OMIT || (encoding & ENCODING_INDIRECT) != 0 {
+        return Option::None;
+    }
+    let field = address +% reader_at(in r);
+    let format = encoding & ENCODING_FORMAT;
+    let value = if format == FORMAT_ADDRESS || format == FORMAT_UDATA8 || format == FORMAT_SDATA8 {
+        read_u64(in bytes, inout r)
+    } else if format == FORMAT_ULEB {
+        read_uleb(in bytes, inout r)
+    } else if format == FORMAT_UDATA2 {
+        read_u16(in bytes, inout r)
+    } else if format == FORMAT_UDATA4 {
+        read_u32(in bytes, inout r)
+    } else if format == FORMAT_SLEB {
+        read_sleb(in bytes, inout r)
+    } else if format == FORMAT_SDATA2 {
+        sign_extend(read_u16(in bytes, inout r), HALF_BYTES)
+    } else if format == FORMAT_SDATA4 {
+        sign_extend(read_u32(in bytes, inout r), WORD32_BYTES)
+    } else {
+        return Option::None;
+    };
+    if !reader_ok(in r) {
+        return Option::None;
+    }
+    let application = encoding & ENCODING_APPLICATION;
+    if application == APPLY_ABSOLUTE {
+        Option::Some(value)
+    } else if application == APPLY_PC_RELATIVE {
+        Option::Some(field +% value)
+    } else if application == APPLY_DATA_RELATIVE {
+        Option::Some(data +% value)
+    } else {
+        Option::None
+    }
+}
+
+// The body of the entry at `at`, after its length, or `None` at the end of the
+// section or for a length this reader does not take.
+fn entry_at(in bytes: Slice[u8], at: u64) -> Option[Reader] {
+    let mut r = reader(at, bytes.len());
+    let length = read_u32(in bytes, inout r);
+    if !reader_ok(in r) || length == 0 || length == EXTENDED_LENGTH {
+        return Option::None;
+    }
+    let start = reader_at(in r);
+    if length > bytes.len() -% start {
+        return Option::None;
+    }
+    Option::Some(reader(start, start +% length))
+}
+
+fn cie_at(in bytes: Slice[u8], address: u64, at: u64) -> Option[Cie] {
+    let mut r = match entry_at(in bytes, at) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    if read_u32(in bytes, inout r) != CIE_IDENTIFIER {
+        return Option::None;
+    }
+    let version = read_u8(in bytes, inout r);
+    if version != CIE_VERSION_1 && version != CIE_VERSION_3 {
+        return Option::None;
+    }
+    let mut augmentation = no_words();
+    loop {
+        let letter = read_u8(in bytes, inout r);
+        if letter == 0 || !reader_ok(in r) {
+            break;
+        }
+        if augmentation.len() == MAX_AUGMENTATION {
+            return Option::None;
+        }
+        augmentation.push(letter);
+    }
+    let code_alignment = read_uleb(in bytes, inout r);
+    let data_alignment = read_sleb(in bytes, inout r);
+    let return_column = if version == CIE_VERSION_1 {
+        read_u8(in bytes, inout r)
+    } else {
+        read_uleb(in bytes, inout r)
+    };
+    let mut encoding = FORMAT_ADDRESS;
+    let sized = augmentation.try_get(0).unwrap_or(0) == AUGMENTATION_SIZED;
+    if sized {
+        let length = read_uleb(in bytes, inout r);
+        let after = reader_at(in r) +% length;
+        for i in 1..augmentation.len() {
+            let letter = augmentation.try_get(i).unwrap_or(0);
+            if letter == AUGMENTATION_ENCODING {
+                encoding = read_u8(in bytes, inout r);
+            } else if letter == AUGMENTATION_PERSONALITY {
+                let personality = read_u8(in bytes, inout r);
+                // Only its size matters: an indirect pointer is skipped too.
+                let plain = personality & ENCODING_FORMAT;
+                if read_encoded(in bytes, inout r, plain, address, 0).is_none() {
+                    return Option::None;
+                }
+            } else if letter == AUGMENTATION_LSDA {
+                let _ = read_u8(in bytes, inout r);
+            } else if letter != AUGMENTATION_SIGNAL && letter != AUGMENTATION_B_KEY {
+                return Option::None;
+            }
+        }
+        if after < reader_at(in r) || after > reader_end(in r) {
+            return Option::None;
+        }
+        skip_bytes(inout r, after -% reader_at(in r));
+    } else if !augmentation.is_empty() {
+        return Option::None;
+    }
+    if !reader_ok(in r) {
+        return Option::None;
+    }
+    Option::Some(Cie {
+        code_alignment,
+        data_alignment,
+        return_column,
+        encoding,
+        sized,
+        program: reader_at(in r),
+        program_end: reader_end(in r),
+    })
+}
+
+/// The FDEs of `section`, in its order, or `None` when an entry is malformed.
+pub fn frame_index(in section: Section) -> Option[ChunkSeq[Fde]] {
+    let bytes = section.bytes.as_slice();
+    let mut entries = ChunkSeq::new[Fde]();
+    let mut at = 0u64;
+    loop {
+        let mut r = reader(at, bytes.len());
+        let length = read_u32(in bytes, inout r);
+        if !reader_ok(in r) || length == 0 {
+            break;
+        }
+        let mut body = match entry_at(in bytes, at) {
+            Option::Some(found) => found,
+            Option::None => return Option::None,
+        };
+        let id_at = reader_at(in body);
+        let id = read_u32(in bytes, inout body);
+        if id != CIE_IDENTIFIER {
+            if id > id_at {
+                return Option::None;
+            }
+            let cie_offset = id_at -% id;
+            let cie = match cie_at(in bytes, section.address, cie_offset) {
+                Option::Some(found) => found,
+                Option::None => return Option::None,
+            };
+            let start = match read_encoded(in bytes, inout body, cie.encoding, section.address, 0) {
+                Option::Some(found) => found,
+                Option::None => return Option::None,
+            };
+            let format = cie.encoding & ENCODING_FORMAT;
+            let size = match read_encoded(in bytes, inout body, format, section.address, 0) {
+                Option::Some(found) => found,
+                Option::None => return Option::None,
+            };
+            if cie.sized {
+                let skipped = read_uleb(in bytes, inout body);
+                skip_bytes(inout body, skipped);
+            }
+            if !reader_ok(in body) {
+                return Option::None;
+            }
+            entries.push(Fde {
+                start,
+                length: size,
+                cie: cie_offset,
+                program: reader_at(in body),
+                program_end: reader_end(in body),
+            });
+        }
+        at = at +% LENGTH_BYTES +% length;
+    }
+    Option::Some(entries)
+}
+
+/// The entry that covers `address`.
+pub fn find_fde(in entries: ChunkSeq[Fde], address: u64) -> Option[Fde] {
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(fde) => {
+                if address >= fde.start && address -% fde.start < fde.length {
+                    return Option::Some(fde);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn slot(abi: u64, cie: Cie, number: u64) -> u64 {
+    if number == cie.return_column {
+        register_count(abi)
+    } else {
+        register_index(abi, number)
+    }
+}
+
+fn restore_rule(inout row: Row, in initial: Row, index: u64) {
+    if index == NO_REGISTER {
+        return;
+    }
+    let (kind, operand, length) = row_rule(in initial, index);
+    set_rule(inout row, index, kind, operand, length);
+}
+
+// Runs the instructions from `at` to `end` until one moves the location past
+// `address`. Returns 0, `CFI_MALFORMED` or `CFI_UNSUPPORTED`.
+fn run(
+    in bytes: Slice[u8],
+    section_at: u64,
+    at: u64,
+    end: u64,
+    abi: u64,
+    cie: Cie,
+    start: u64,
+    address: u64,
+    inout row: Row,
+    in initial: Row,
+) -> u64 {
+    let mut r = reader(at, end);
+    let mut location = start;
+    // The rows `remember_state` kept, one after the other.
+    let mut remembered = no_words();
+    let width = row.words.len();
+    let mut kept = 0u64;
+    while reader_more(in r) {
+        let op = read_u8(in bytes, inout r);
+        let primary = op & PRIMARY_MASK;
+        let operand = op & OPERAND_MASK;
+        let mut advance = 0u64;
+        if primary == ADVANCE_LOC {
+            advance = operand;
+        } else if primary == OFFSET {
+            let offset = read_uleb(in bytes, inout r) *% cie.data_alignment;
+            set_rule(inout row, slot(abi, cie, operand), RULE_OFFSET, offset, 0);
+        } else if primary == RESTORE {
+            restore_rule(inout row, in initial, slot(abi, cie, operand));
+        } else if op == NOP {} else if op == SET_LOC {
+            let target = match read_encoded(in bytes, inout r, cie.encoding, section_at, 0) {
+                Option::Some(found) => found,
+                Option::None => return CFI_MALFORMED,
+            };
+            if target > address {
+                return 0;
+            }
+            location = target;
+        } else if op == ADVANCE_LOC1 {
+            advance = read_u8(in bytes, inout r);
+        } else if op == ADVANCE_LOC2 {
+            advance = read_u16(in bytes, inout r);
+        } else if op == ADVANCE_LOC4 {
+            advance = read_u32(in bytes, inout r);
+        } else if op == OFFSET_EXTENDED || op == VAL_OFFSET {
+            let number = read_uleb(in bytes, inout r);
+            let offset = read_uleb(in bytes, inout r) *% cie.data_alignment;
+            let kind = if op == VAL_OFFSET {
+                RULE_VALUE_OFFSET
+            } else {
+                RULE_OFFSET
+            };
+            set_rule(inout row, slot(abi, cie, number), kind, offset, 0);
+        } else if op == OFFSET_EXTENDED_SF || op == VAL_OFFSET_SF {
+            let number = read_uleb(in bytes, inout r);
+            let offset = read_sleb(in bytes, inout r) *% cie.data_alignment;
+            let kind = if op == VAL_OFFSET_SF {
+                RULE_VALUE_OFFSET
+            } else {
+                RULE_OFFSET
+            };
+            set_rule(inout row, slot(abi, cie, number), kind, offset, 0);
+        } else if op == GNU_NEGATIVE_OFFSET_EXTENDED {
+            let number = read_uleb(in bytes, inout r);
+            let offset = 0 -% read_uleb(in bytes, inout r) *% cie.data_alignment;
+            set_rule(inout row, slot(abi, cie, number), RULE_OFFSET, offset, 0);
+        } else if op == RESTORE_EXTENDED {
+            let number = read_uleb(in bytes, inout r);
+            restore_rule(inout row, in initial, slot(abi, cie, number));
+        } else if op == UNDEFINED || op == SAME_VALUE {
+            let number = read_uleb(in bytes, inout r);
+            let kind = if op == SAME_VALUE {
+                RULE_SAME_VALUE
+            } else {
+                RULE_UNDEFINED
+            };
+            set_rule(inout row, slot(abi, cie, number), kind, 0, 0);
+        } else if op == REGISTER {
+            let number = read_uleb(in bytes, inout r);
+            let other = read_uleb(in bytes, inout r);
+            set_rule(inout row, slot(abi, cie, number), RULE_REGISTER, other, 0);
+        } else if op == REMEMBER_STATE {
+            if kept == MAX_REMEMBERED {
+                return CFI_MALFORMED;
+            }
+            for i in 0..width {
+                let at_word = kept *% width +% i;
+                if at_word < remembered.len() {
+                    let _ = remembered.try_set(at_word, word(in row, i));
+                } else {
+                    remembered.push(word(in row, i));
+                }
+            }
+            kept = kept +% 1;
+        } else if op == RESTORE_STATE {
+            if kept == 0 {
+                return CFI_MALFORMED;
+            }
+            kept = kept -% 1;
+            for i in 0..width {
+                set_word(inout row, i, remembered.try_get(kept *% width +% i).unwrap_or(0));
+            }
+        } else if op == DEF_CFA || op == DEF_CFA_SF {
+            let number = read_uleb(in bytes, inout r);
+            let offset = if op == DEF_CFA_SF {
+                read_sleb(in bytes, inout r) *% cie.data_alignment
+            } else {
+                read_uleb(in bytes, inout r)
+            };
+            set_word(inout row, ROW_CFA_KIND, CFA_REGISTER);
+            set_word(inout row, ROW_CFA_REGISTER, number);
+            set_word(inout row, ROW_CFA_OFFSET, offset);
+        } else if op == DEF_CFA_REGISTER {
+            if word(in row, ROW_CFA_KIND) != CFA_REGISTER {
+                return CFI_MALFORMED;
+            }
+            set_word(inout row, ROW_CFA_REGISTER, read_uleb(in bytes, inout r));
+        } else if op == DEF_CFA_OFFSET || op == DEF_CFA_OFFSET_SF {
+            if word(in row, ROW_CFA_KIND) != CFA_REGISTER {
+                return CFI_MALFORMED;
+            }
+            let offset = if op == DEF_CFA_OFFSET_SF {
+                read_sleb(in bytes, inout r) *% cie.data_alignment
+            } else {
+                read_uleb(in bytes, inout r)
+            };
+            set_word(inout row, ROW_CFA_OFFSET, offset);
+        } else if op == DEF_CFA_EXPRESSION {
+            let length = read_uleb(in bytes, inout r);
+            set_word(inout row, ROW_CFA_KIND, CFA_EXPRESSION);
+            set_word(inout row, ROW_CFA_AT, reader_at(in r));
+            set_word(inout row, ROW_CFA_LENGTH, length);
+            skip_bytes(inout r, length);
+        } else if op == EXPRESSION || op == VAL_EXPRESSION {
+            let number = read_uleb(in bytes, inout r);
+            let length = read_uleb(in bytes, inout r);
+            let kind = if op == VAL_EXPRESSION {
+                RULE_VALUE_EXPRESSION
+            } else {
+                RULE_EXPRESSION
+            };
+            set_rule(inout row, slot(abi, cie, number), kind, reader_at(in r), length);
+            skip_bytes(inout r, length);
+        } else if op == GNU_ARGS_SIZE {
+            let _ = read_uleb(in bytes, inout r);
+        } else {
+            return CFI_UNSUPPORTED;
+        }
+        if !reader_ok(in r) {
+            return CFI_MALFORMED;
+        }
+        if advance != 0 {
+            location = location +% advance *% cie.code_alignment;
+            if location > address {
+                return 0;
+            }
+        }
+    }
+    0
+}
+
+/// The unwind row of `address`, which `fde` covers, for the tracked registers
+/// of `abi`, and how its instructions went: 0 or a `CFI_` constant.
+pub fn row_at(in section: Section, fde: Fde, abi: u64, address: u64) -> (Row, u64) {
+    let bytes = section.bytes.as_slice();
+    let empty = row_new(abi);
+    let cie = match cie_at(in bytes, section.address, fde.cie) {
+        Option::Some(found) => found,
+        Option::None => return (empty, CFI_MALFORMED),
+    };
+    let mut row = row_new(abi);
+    let initial_status = run(
+        in bytes,
+        section.address,
+        cie.program,
+        cie.program_end,
+        abi,
+        cie,
+        fde.start,
+        address,
+        inout row,
+        in empty,
+    );
+    if initial_status != 0 {
+        return (row, initial_status);
+    }
+    let initial = row_copy(in row);
+    let status = run(
+        in bytes,
+        section.address,
+        fde.program,
+        fde.program_end,
+        abi,
+        cie,
+        fde.start,
+        address,
+        inout row,
+        in initial,
+    );
+    (row, status)
+}
+
+/// A copy of the `length` bytes at `at` in `section`, for an expression a row
+/// names.
+pub fn section_copy(in section: Section, at: u64, length: u64) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    for i in 0..length {
+        copy.push(section.bytes.try_get(at +% i).unwrap_or(0));
+    }
+    copy
+}

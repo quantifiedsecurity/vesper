@@ -96,15 +96,17 @@ theorem effect_exact :
     Crossing.inoutPass, Crossing.sinkPass, ghostMask]
   grind
 
+/- Runtime code that reads a ghost value is rejected, except in a `test` block
+function with ghost code, which may read it. -/
 def access :=
-  let first := if !ghost && row.ghost then report s e .GhostLeak else s
+  let first := if !ghost && row.ghost && !s.ghost_reads then report s e .GhostLeak else s
   let current := ghostEffect first e ghost pass row row.value.bits
   acquired active consume current id e pass row row.value.bits
 
 theorem access_exact :
     «$block_local_read_2» row active consume e ghost id pass s =
       access active consume s id e ghost pass row := by
-  simp [Id.run, pure, runtime_leak, -«$block_local_read_6», effect_exact, Crossing.first_error, access, report]
+  simp [Id.run, pure, runtime_leak, leak, -«$block_local_read_6», effect_exact, Crossing.first_error, access, report]
   grind
 
 theorem read_exact :

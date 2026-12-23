@@ -1,0 +1,100 @@
+// Record every regular file in the private object tree, in walk order.
+use @vesper-std/fs::{IoError, kind_dir, kind_file};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use self::proof_fields::{OBJECT_SUFFIX, SOURCE_SUFFIX, at, join, module_file, same, unique};
+use self::proof_sources::{actual_source, digest, regular, source};
+
+pub const ARTIFACT_BYTES: u64 = 134217728;
+const ARTIFACT_COUNT: u64 = 4096;
+
+pub struct Catalog {
+    pub files: Interner,
+    pub encoded: ChunkSeq[u8],
+}
+
+pub fn hashes(in dir: Str) -> Option[Catalog] eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = walk(in dir);
+    let mut files = interner_new();
+    let mut encoded = ChunkSeq::new[u8]();
+    let mut remaining = ARTIFACT_BYTES;
+    put(inout encoded, in "{");
+    for i in 0..entry_count(in entries) {
+        let kind = entry_kind(in entries, i);
+        if kind == kind_dir() {
+            continue;
+        }
+        if kind != kind_file() || files.len() >= ARTIFACT_COUNT {
+            return Option::None;
+        }
+        let name = entry_path(in entries, i)?;
+        if !unique(inout files, in name.as_str()) {
+            return Option::None;
+        }
+        let path = join(in dir, in name.as_str());
+        let data = regular(in path.as_str(), remaining)?;
+        remaining = remaining -% data.len();
+        let hash = digest(in data.as_slice());
+        if files.len() > 1 {
+            put(inout encoded, in ",");
+        }
+        put_string(inout encoded, in name.as_bytes());
+        put(inout encoded, in ":[");
+        put_u64(inout encoded, data.len());
+        put(inout encoded, in ",");
+        put_string(inout encoded, in hash.as_bytes());
+        put(inout encoded, in "]");
+    }
+    put(inout encoded, in "}");
+    Option::Some(Catalog { files, encoded })
+}
+
+pub fn unchanged(in dir: Str, in expected: Catalog) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    match hashes(in dir) {
+        Option::Some(actual) => actual.encoded.as_slice().eq(in expected.encoded.as_slice()),
+        Option::None => false,
+    }
+}
+
+pub fn originals(in inventory: Catalog, in modules: Interner) -> bool {
+    let mut expected = interner_new();
+    for i in 0..modules.len() {
+        let name = at(in modules, i);
+        let lean = module_file(in name.as_str(), in SOURCE_SUFFIX);
+        let object = module_file(in name.as_str(), in OBJECT_SUFFIX);
+        if !unique(inout expected, in lean.as_str())
+            || !unique(inout expected, in object.as_str())
+        {
+            return false;
+        }
+    }
+    same(in expected, in inventory.files)
+}
+
+pub fn only_object(in inventory: Catalog, in module: Str) -> bool {
+    let name = module_file(in module, in OBJECT_SUFFIX);
+    inventory.files.len() == 1 && inventory.files.lookup(in name.as_str()).is_some()
+}
+
+pub fn source_gate(in dir: Str, in repo: Str, in modules: Interner) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    for i in 0..modules.len() {
+        let module = at(in modules, i);
+        let path = actual_source(in repo, in module.as_str());
+        let name = module_file(in module.as_str(), in SOURCE_SUFFIX);
+        let private = join(in dir, in name.as_str());
+        let fixed = match source(in path.as_str()) {
+            Option::Some(data) => data,
+            Option::None => return false,
+        };
+        let actual = match source(in private.as_str()) {
+            Option::Some(data) => data,
+            Option::None => return false,
+        };
+        if !actual.as_slice().eq(in fixed.as_slice()) {
+            return false;
+        }
+    }
+    true
+}

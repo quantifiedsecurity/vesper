@@ -1,5 +1,6 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
+    AdtNode,
     ArgNode,
     Ast,
     ClauseNode,
@@ -549,14 +550,14 @@ fn layout(
 // types, or a scalar other than `Never`. Rust's source-contract pass
 // rejects local storage of any other type with E1595 once the rest of the
 // program checks clean, naming the resolved type in its message.
-fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
+fn storable(in a: Ast, ty: u32, depth: u64, in structs: ChunkSeq[String]) -> bool {
     if depth > DEPTH_LIMIT {
         return false;
     }
     let node = type_at(in a, ty);
     if node.kind == TYPE_TUPLE {
         for i in 0..list_len(in a, node.a) {
-            if !storable(in a, list_at(in a, node.a, i), depth +% 1) {
+            if !storable(in a, list_at(in a, node.a, i), depth +% 1, in structs) {
                 return false;
             }
         }
@@ -567,9 +568,8 @@ fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
         return false;
     }
     for i in 0..a.adts.len() {
-        let adt = match a.adts.at(i) {
-            Option::Some(v) => v,
-            Option::None => return false,
+        let Option::Some(adt) = a.adts.at(i) else {
+            return false;
         };
         if adt.name != type_id {
             continue;
@@ -577,42 +577,51 @@ fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
         if adt.is_enum || named(in a, type_id, BOX_TYPE) {
             return false;
         }
-        let args = node.b;
-        if list_len(in a, adt.generics) != list_len(in a, args) {
+        return storable_fields(in a, adt, node.b, depth, in structs);
+    }
+    if list_len(in a, node.b) != 0 {
+        return false;
+    }
+    scalar_storage(in a, type_id) || known_struct(in a, type_id, in structs)
+}
+
+// Whether the schema lays out every field of the struct `adt`, whose type
+// arguments are the list `args`.
+fn storable_fields(
+    in a: Ast,
+    adt: AdtNode,
+    args: u32,
+    depth: u64,
+    in structs: ChunkSeq[String],
+) -> bool {
+    if list_len(in a, adt.generics) != list_len(in a, args) {
+        return false;
+    }
+    let Option::Some(variant) = a.variants
+        .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0))) else {
+        return false;
+    };
+    for k in 0..list_len(in a, variant.fields) {
+        let Option::Some(child) = a.fields.get(
+            idx_from_raw[FieldNode](list_at(in a, variant.fields, k))
+        ) else {
+            return false;
+        };
+        let mut child_ty = child.ty;
+        for gi in 0..list_len(in a, adt.generics) {
+            let Option::Some(generic) = a.generics
+                .get(idx_from_raw[GenericNode](list_at(in a, adt.generics, gi))) else {
+                return false;
+            };
+            if generic.name == type_name(in a, child.ty) {
+                child_ty = list_at(in a, args, gi);
+            }
+        }
+        if !storable(in a, child_ty, depth +% 1, in structs) {
             return false;
         }
-        let variant = match a.variants
-            .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0)))
-        {
-            Option::Some(v) => v,
-            Option::None => return false,
-        };
-        for k in 0..list_len(in a, variant.fields) {
-            let child = match a.fields.get(
-                idx_from_raw[FieldNode](list_at(in a, variant.fields, k))
-            ) {
-                Option::Some(v) => v,
-                Option::None => return false,
-            };
-            let mut child_ty = child.ty;
-            for gi in 0..list_len(in a, adt.generics) {
-                let generic = match a.generics
-                    .get(idx_from_raw[GenericNode](list_at(in a, adt.generics, gi)))
-                {
-                    Option::Some(v) => v,
-                    Option::None => return false,
-                };
-                if generic.name == type_name(in a, child.ty) {
-                    child_ty = list_at(in a, args, gi);
-                }
-            }
-            if !storable(in a, child_ty, depth +% 1) {
-                return false;
-            }
-        }
-        return true;
     }
-    list_len(in a, node.b) == 0 && scalar_storage(in a, type_id)
+    true
 }
 
 // Whether `type_id` spells one of `STORABLE_SCALARS`.
@@ -742,9 +751,8 @@ fn same_place(in a: Ast, in writes: Writes, left: u32, right: u32) -> bool {
         return x.b == y.b && same_place(in a, in writes, x.a, y.a);
     }
     if x.kind == INDEX {
-        let at = match proven_index(in a, in writes, x.b) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        let Option::Some(at) = proven_index(in a, in writes, x.b) else {
+            return false;
         };
         return proven_index(in a, in writes, y.b) == Option::Some(at)
             && same_place(in a, in writes, x.a, y.a);
@@ -1803,6 +1811,7 @@ fn local_destinations(
     inout storage: ChunkSeq[u32],
     inout proven: ChunkSeq[u32],
     inout boundary: bool,
+    in structs: ChunkSeq[String],
 ) -> Option[Destinations] {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
@@ -1832,7 +1841,7 @@ fn local_destinations(
             // in its source-contract pass (`out_dest::verify`), once the rest of
             // the program is clean. Its rows there are not this pass's.
             let implicit = value.kind == EX_UNARY;
-            if implicit && !storable(in a, stmt.ty, 0) {
+            if implicit && !storable(in a, stmt.ty, 0, in structs) {
                 return Option::Some(Destinations::OutUnstorable);
             }
             let pat = pat_at(in a, stmt.pat);
@@ -1966,6 +1975,9 @@ pub struct DestinationFormals {
     selects: ChunkSeq[bool],
     // The parameter is a `Slice[T, @N]`: its extent is not carried across modules.
     fixed: ChunkSeq[bool],
+    // The structs without type parameters that any module declares and
+    // whose storage the schema lays out (`storable`).
+    structs: ChunkSeq[String],
 }
 
 pub fn destination_formals() -> DestinationFormals {
@@ -1975,7 +1987,40 @@ pub fn destination_formals() -> DestinationFormals {
         needs_storage: ChunkSeq::new[bool](),
         selects: ChunkSeq::new[bool](),
         fixed: ChunkSeq::new[bool](),
+        structs: ChunkSeq::new[String](),
     }
+}
+
+// Adds the structs of `a` that local storage of another module may have.
+// A struct can hold one that a later module declares, so the caller repeats
+// this over the modules until none adds a struct.
+pub fn collect_storable_structs(in a: Ast, inout formals: DestinationFormals) -> bool {
+    let mut added = false;
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.is_enum || list_len(in a, adt.generics) != 0 || named(in a, adt.name, BOX_TYPE) {
+                continue;
+            }
+            if known_struct(in a, adt.name, in formals.structs) {
+                continue;
+            }
+            if storable_fields(in a, adt, none(), 0, in formals.structs) {
+                formals.structs.push(name_text(in a, adt.name));
+                added = true;
+            }
+        }
+    }
+    added
+}
+
+// Whether `structs` lists the struct the symbol `type_id` spells.
+fn known_struct(in a: Ast, type_id: u32, in structs: ChunkSeq[String]) -> bool {
+    for name in structs {
+        if symbol_eq(in a, type_id, in name.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
@@ -2358,6 +2403,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             inout storage,
             inout proven,
             inout boundary,
+            in formals.structs,
         ) {
             return problem;
         }

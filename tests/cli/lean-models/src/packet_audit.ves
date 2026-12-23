@@ -1,0 +1,352 @@
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    root,
+    str_is,
+    unique_field,
+};
+use self::artifacts::{ARTIFACT_BYTES, Catalog, unchanged};
+use self::projection::{REPLAYED, Snapshot};
+use self::proof_fields::{
+    BLAKE3,
+    BYTES,
+    FORMAT_VERSION,
+    HEX_LENGTH,
+    MODULE,
+    NAME,
+    OBJECT_SUFFIX,
+    PATH,
+    SCHEMA_VERSION,
+    SCOPE,
+    at,
+    distinct,
+    equals,
+    join,
+    module_file,
+    number,
+    same,
+    text,
+    unique,
+};
+use self::proof_io::{Arguments, Runner, arguments, execute, ok, push};
+use self::proof_sources::{digest, regular};
+
+pub const COMMAND: Str = "proof-audit";
+pub const ROOT: Str = "--root";
+pub const LEAN: Str = "--lean";
+pub const TIMEOUT: Str = "--timeout";
+pub const SECONDS: Str = "300";
+pub const JSON: Str = "--json";
+pub const THEOREM: Str = "--theorem";
+pub const ALLOW: Str = "--allow-axiom";
+const CHOICE: Str = "Classical.choice";
+const SOUND: Str = "Quot.sound";
+const EXT: Str = "propext";
+const POLICY_LENGTH: u64 = 3;
+const CHOICE_INDEX: u64 = 0;
+const SOUND_INDEX: u64 = 1;
+const EXT_INDEX: u64 = 2;
+pub const MAX_ROOTS: u64 = 128;
+pub const ACCEPTED: Str = "accepted";
+pub const STATUS: Str = "status";
+pub const AUDITED: Str = "audited";
+pub const CACHE: Str = "cache_eligible";
+pub const CHECKED: Str = "checked_constants";
+pub const ALLOWED: Str = "allowed_axioms";
+pub const DENIED: Str = "forbidden_axioms";
+pub const LEAN_HASH: Str = "lean_binary_blake3";
+pub const AUDITOR_HASH: Str = "auditor_blake3";
+pub const IMPORTS: Str = "imports";
+pub const ARTIFACT: Str = "artifact";
+pub const THEOREMS: Str = "theorems";
+pub const AXIOMS: Str = "axioms";
+pub const ARTIFACTS: Str = "artifact_files";
+const PROCESS_FAILURE: Str = "Proof audit command failed\n";
+const INVENTORY_FAILURE: Str = "Audit inputs changed during replay\n";
+const REPORT_FAILURE: Str = "Audit report disagrees with the selected roots or artifacts\n";
+
+pub fn include_roots(inout roots: Interner, in source: Interner) -> bool {
+    for i in 0..source.len() {
+        let name = at(in source, i);
+        if !unique(inout roots, in name.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn all_roots(in authored: Interner, in aliases: Interner) -> Option[Interner] {
+    let mut roots = interner_new();
+    if !include_roots(inout roots, in authored) || !include_roots(inout roots, in aliases) {
+        return Option::None;
+    }
+    Option::Some(roots)
+}
+
+pub fn request(
+    in config: Runner,
+    in dir: Str,
+    in module: Str,
+    in roots: Interner,
+) -> Option[Arguments] {
+    if roots.len() == 0 || roots.len() > MAX_ROOTS {
+        return Option::None;
+    }
+    let mut args = arguments();
+    push(inout args, in COMMAND);
+    push(inout args, in module);
+    push(inout args, in ROOT);
+    push(inout args, in dir);
+    push(inout args, in LEAN);
+    push(inout args, in config.lean.as_str());
+    push(inout args, in TIMEOUT);
+    push(inout args, in SECONDS);
+    push(inout args, in JSON);
+    for i in 0..roots.len() {
+        let name = at(in roots, i);
+        push(inout args, in THEOREM);
+        push(inout args, in name.as_str());
+    }
+    push(inout args, in ALLOW);
+    push(inout args, in CHOICE);
+    push(inout args, in ALLOW);
+    push(inout args, in SOUND);
+    push(inout args, in ALLOW);
+    push(inout args, in EXT);
+    Option::Some(args)
+}
+
+pub fn audit(in config: Runner, in dir: Str, in module: Str, in roots: Interner) -> Option[Captured]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = request(in config, in dir, in module, in roots)?;
+    execute(in config, in dir, in "", in args)
+}
+
+fn policy(in d: Doc) -> bool {
+    let list = unique_field(in d, root(in d), in ALLOWED);
+    kind(in d, list) == ARRAY
+        && items(in d, list) == POLICY_LENGTH
+        && str_is(in d, item(in d, list, CHOICE_INDEX), in CHOICE.as_bytes())
+        && str_is(in d, item(in d, list, SOUND_INDEX), in SOUND.as_bytes())
+        && str_is(in d, item(in d, list, EXT_INDEX), in EXT.as_bytes())
+}
+
+pub fn imports(in d: Doc, in module: Str) -> bool {
+    let entries = unique_field(in d, root(in d), in IMPORTS);
+    let mut found = false;
+    for i in 0..items(in d, entries) {
+        let row = item(in d, entries, i);
+        if equals(in d, row, in SCOPE, in ARTIFACT) {
+            if found || !equals(in d, row, in NAME, in module) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn allowed(in axioms: Interner) -> bool {
+    for i in 0..axioms.len() {
+        let label = at(in axioms, i);
+        if !label.as_bytes().eq(in CHOICE.as_bytes())
+            && !label.as_bytes().eq(in SOUND.as_bytes())
+            && !label.as_bytes().eq(in EXT.as_bytes())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn theorems(in d: Doc, in roots: Interner, accepted: bool) -> bool {
+    let entries = unique_field(in d, root(in d), in THEOREMS);
+    let mut seen = interner_new();
+    for i in 0..items(in d, entries) {
+        let row = item(in d, entries, i);
+        let name = text(in d, row, in NAME);
+        if !unique(inout seen, in name.as_str()) {
+            return false;
+        }
+        if accepted {
+            let axioms = match distinct(in d, unique_field(in d, row, in AXIOMS)) {
+                Option::Some(axioms) => axioms,
+                Option::None => return false,
+            };
+            if !allowed(in axioms) {
+                return false;
+            }
+        }
+    }
+    same(in seen, in roots)
+}
+
+pub fn bytes_match(in d: Doc, in dir: Str, in module: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let name = module_file(in module, in OBJECT_SUFFIX);
+    let path = join(in dir, in name.as_str());
+    let data = match regular(in path.as_str(), ARTIFACT_BYTES) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let hash = digest(in data.as_slice());
+    let rows = unique_field(in d, root(in d), in ARTIFACTS);
+    let mut found = false;
+    for i in 0..items(in d, rows) {
+        let row = item(in d, rows, i);
+        if equals(in d, row, in PATH, in name.as_str()) {
+            if found
+                || number(in d, row, in BYTES) != data.len()
+                || !equals(in d, row, in BLAKE3, in hash.as_str())
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+pub fn replayed(in d: Doc, in module: Str, count: u64, in roots: Interner, accepted: bool) -> bool {
+    let r = root(in d);
+    let cache = unique_field(in d, r, in CACHE);
+    let admission = unique_field(in d, r, in ACCEPTED);
+    !failed(in d)
+        && number(in d, r, in SCHEMA_VERSION) == FORMAT_VERSION
+        && equals(in d, r, in STATUS, in AUDITED)
+        && kind(in d, admission) == BOOL
+        && is_true(in d, admission) == accepted
+        && is_true(in d, unique_field(in d, r, in REPLAYED))
+        && kind(in d, cache) == BOOL
+        && !is_true(in d, cache)
+        && count > 0
+        && count != NONE
+        && number(in d, r, in CHECKED) == count
+        && equals(in d, r, in MODULE, in module)
+        && theorems(in d, in roots, accepted)
+}
+
+pub fn checked_artifacts(
+    in config: Runner,
+    in dir: Str,
+    in files: Catalog,
+    in module: Str,
+    in roots: Interner,
+    count: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    if !unchanged(in dir, in files) {
+        return Option::None;
+    }
+    let output = audit(in config, in dir, in module, in roots)?;
+    checked_output(sink output, in dir, in files, in module, in roots, count)
+}
+
+fn checked_output(
+    sink output: Captured,
+    in dir: Str,
+    in files: Catalog,
+    in module: Str,
+    in roots: Interner,
+    count: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    if !ok(in output) {
+        write_stderr(in PROCESS_FAILURE.as_bytes());
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+        return Option::None;
+    }
+    if !unchanged(in dir, in files) {
+        write_stderr(in INVENTORY_FAILURE.as_bytes());
+        return Option::None;
+    }
+    let d = parse(in output.stdout_bytes.as_slice());
+    let r = root(in d);
+    let forbidden = unique_field(in d, r, in DENIED);
+    if !replayed(in d, in module, count, in roots, true)
+        || !policy(in d)
+        || kind(in d, forbidden) != ARRAY
+        || items(in d, forbidden) != 0
+        || text(in d, r, in LEAN_HASH).len() != HEX_LENGTH
+        || text(in d, r, in AUDITOR_HASH).len() != HEX_LENGTH
+        || !imports(in d, in module)
+        || !bytes_match(in d, in dir, in module)
+    {
+        write_stderr(in REPORT_FAILURE.as_bytes());
+        return Option::None;
+    }
+    Option::Some(output.stdout_bytes)
+}
+
+pub fn positive(
+    in config: Runner,
+    in snapshot: Snapshot,
+    in module: Str,
+    in roots: Interner,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    checked_artifacts(
+        in config,
+        in snapshot.path.as_str(),
+        in snapshot.files,
+        in module,
+        in roots,
+        snapshot.output_count,
+    )
+}
+
+pub fn partition(in roots: Interner, first: u64) -> Option[Interner] {
+    if first >= roots.len() {
+        return Option::None;
+    }
+    let mut batch = interner_new();
+    let mut next = first;
+    while next < roots.len() && batch.len() < MAX_ROOTS {
+        let name = at(in roots, next);
+        if !unique(inout batch, in name.as_str()) {
+            return Option::None;
+        }
+        next = next +% 1;
+    }
+    Option::Some(batch)
+}
+
+pub fn batches(
+    in config: Runner,
+    in snapshot: Snapshot,
+    in module: Str,
+    in roots: Interner,
+    in initial: Interner,
+    sink output: Captured,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let head = checked_output(
+        sink output,
+        in snapshot.path.as_str(),
+        in snapshot.files,
+        in module,
+        in initial,
+        snapshot.output_count,
+    )?;
+    let mut records = ChunkSeq::new[u8]();
+    let mut first = initial.len();
+    put(inout records, in "[");
+    records.extend(in head.as_slice());
+    while first < roots.len() {
+        let batch = partition(in roots, first)?;
+        let raw = positive(in config, in snapshot, in module, in batch)?;
+        put(inout records, in ",");
+        records.extend(in raw.as_slice());
+        first = first +% batch.len();
+    }
+    put(inout records, in "]");
+    Option::Some(records)
+}

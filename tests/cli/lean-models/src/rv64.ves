@@ -1,0 +1,220 @@
+// The RV64 semantics must cover the abstract machine's current instruction
+// set. The required names below are fixed independently of the source and
+// of the theorem inventory used to audit the kernel report.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-test/lean-audit::names::{
+    LINE_FEED,
+    Names,
+    blank,
+    code,
+    contains,
+    first_word,
+    inventory,
+    names,
+    same_members,
+};
+use @vesper-test/lean-runner::{compile, concat, filename};
+use @vesper/json-doc::json::{failed, field, is_true, item, items, parse, root, str_is};
+
+pub const PROFILE: Str = "verified_codegen_rv64_sem";
+const PLAN: Str = "/scripts/lean-model-plan.json";
+const DEPENDENCIES: Str = "dependencies";
+const MODEL: Str = "model";
+const COMPILE: Str = "compile";
+const IMPORTS: Str = "imports";
+const MODELS: Str = "/lean";
+const SOURCE: Str = ".lean";
+const MACHINE: Str = "VerifiedCodegen";
+const ENCODING: Str = "CodegenRv64Encoding";
+const SEMANTICS: Str = "CodegenRv64Semantics";
+const IMPORT: Str = "import CodegenRv64Encoding\n";
+const NAMESPACE: Str = "Vesper.VerifiedCodegen.Rv64.Sem.";
+const AUDIT: Str = "#print axioms ";
+const INSTRUCTIONS: Str = "inductive M\n";
+const DECL_END: Str = "\n\n";
+const EMIT: Str = "theorem emit_sim ";
+const THEOREM: Str = "\ntheorem ";
+const ARM: Str = "| ";
+const SPACE: u8 = 32;
+const MIN_CONSTRUCTORS: u64 = 25;
+const PLAN_ERROR: Str = "The Lean plan must compile the RV64 encoding before the semantics.\n";
+const SOURCE_ERROR: Str = "RV64 semantics coverage or theorem inventory failed.\n";
+
+fn plan(in bytes: Slice[u8]) -> bool {
+    let doc = parse(in bytes);
+    if failed(in doc) {
+        return false;
+    }
+    let entries = field(in doc, root(in doc), in DEPENDENCIES);
+    let mut compiled = false;
+    for i in 0..items(in doc, entries) {
+        let row = item(in doc, entries, i);
+        let model = field(in doc, row, in MODEL);
+        if str_is(in doc, model, in ENCODING.as_bytes())
+            && is_true(in doc, field(in doc, row, in COMPILE))
+        {
+            compiled = true;
+        }
+        if str_is(in doc, model, in SEMANTICS.as_bytes())
+            && is_true(in doc, field(in doc, row, in IMPORTS))
+        {
+            return compiled;
+        }
+    }
+    false
+}
+
+fn required(in declared: Names) -> bool {
+    for name in [
+        "sim_addchk_u", "sim_addchk_s", "sim_subchk_u", "sim_subchk_s", "sim_mulchk_s",
+        "sim_mulchk_u", "sim_wrap", "sim_andr2", "sim_bit", "sim_trapgtu", "sim_trapzero",
+        "sim_trapdivovf", "sim_div_s", "sim_div_u", "sim_rem_s", "sim_rem_u", "sim_negchk_s",
+        "sim_negchk_u", "sim_xorone", "sim_cmp", "sim_fop", "sim_fneg", "sim_fcmp", "sim_trap",
+        "sim_imm", "sim_ld", "sim_st", "sim_bz", "sim_jmp", "sim_scope", "sim_ldh", "sim_sth",
+        "emit_sim", "run_sim", "row_sim", "steps_seq", "imm_lands",
+    ] {
+        let full = concat(in NAMESPACE, in name);
+        if !contains(in declared, in full.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn audits(in source: Slice[u8], in declared: Names) -> bool {
+    let entries = declared.bytes.as_slice();
+    let mut start: u64 = 1;
+    for i in 1..entries.len() {
+        if entries.try_get(i) == Option::Some(LINE_FEED) {
+            let name = entries[start..i];
+            if !starts_with(in name, in NAMESPACE.as_bytes()) {
+                return false;
+            }
+            let mut expected = ChunkSeq::new[u8]();
+            expected.extend(in AUDIT.as_bytes());
+            expected.extend(in entries[start..(i +% 1)]);
+            if find(in source, in expected.as_slice()).is_none() {
+                return false;
+            }
+            start = i +% 1;
+        }
+    }
+    required(in declared)
+}
+
+fn control(in name: Slice[u8]) -> bool {
+    for key in ["label", "jmp", "bz", "call", "enter", "leave"] {
+        if name.eq(in key.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn arm(in body: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut pattern = ChunkSeq::new[u8]();
+    pattern.extend(in ARM.as_bytes());
+    pattern.extend(in name);
+    pattern.push(SPACE);
+    find(in body, in pattern.as_slice()).is_some()
+}
+
+fn covered(in decl: Slice[u8], in body: Slice[u8]) -> bool {
+    let mut constructors: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < decl.len() {
+        let rest = decl[pos..decl.len()];
+        let end = pos +% rest.find_byte(LINE_FEED).unwrap_or(rest.len());
+        while pos < end && blank(decl.try_get(pos).unwrap_or(0)) {
+            pos = pos +% 1;
+        }
+        if starts_with(in decl[pos..end], in ARM.as_bytes()) {
+            let tail = decl[(pos +% ARM.len())..end];
+            let name = tail[0..first_word(in tail)];
+            if name.is_empty() || (!control(in name) && !arm(in body, in name)) {
+                return false;
+            }
+            constructors = constructors +% 1;
+        }
+        pos = end +% 1;
+    }
+    constructors >= MIN_CONSTRUCTORS
+}
+
+fn section(in text: Slice[u8], in from: Str, in until: Str) -> Option[(u64, u64)] {
+    let start = find(in text, in from.as_bytes())? +% from.len();
+    let end = start +% find(in text[start..text.len()], in until.as_bytes())?;
+    Option::Some((start, end))
+}
+
+fn obligations(in model: Slice[u8], in semantics: Slice[u8]) -> Option[Names] {
+    let machine = code(in model)?;
+    let source = code(in semantics)?;
+    let text = source.as_slice();
+    if !starts_with(in text, in IMPORT.as_bytes()) {
+        return Option::None;
+    }
+    // The shared audit rejects unsafe declarations, opaque constants,
+    // native_decide and unchecked proof holes. No other imports are allowed.
+    let skip = IMPORT.len();
+    let body = text[skip..text.len()];
+    for forbidden in [
+        "sorry", "admit", "axiom ", "unsafe", "partial ", "native_decide", "bv_decide",
+        "@[implemented_by", "@[extern", "opaque ", "import ",
+    ] {
+        if find(in body, in forbidden.as_bytes()).is_some() {
+            return Option::None;
+        }
+    }
+    let (a, b) = section(in machine.as_slice(), in INSTRUCTIONS, in DECL_END)?;
+    let (c, d) = section(in body, in EMIT, in THEOREM)?;
+    let table = inventory(in body, true)?;
+    if !covered(in machine.as_slice()[a..b], in body[c..d])
+        || !audits(in body, in table.declared)
+        || !same_members(in table.declared, in table.printed)
+    {
+        return Option::None;
+    }
+    Option::Some(table.printed)
+}
+
+pub fn suite(in repo: Str, in lean: Str, in scratch: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let catalog = read(in concat(in repo, in PLAN).as_str());
+    if !plan(in catalog.as_slice()) {
+        write_stderr(in PLAN_ERROR.as_bytes());
+        return false;
+    }
+    let models = concat(in repo, in MODELS);
+    let model = read(in filename(in models.as_str(), in MACHINE, in SOURCE).as_str());
+    let semantics = read(in filename(in models.as_str(), in SEMANTICS, in SOURCE).as_str());
+    let Option::Some(expected) = obligations(in model.as_slice(), in semantics.as_slice()) else {
+        write_stderr(in SOURCE_ERROR.as_bytes());
+        return false;
+    };
+    if lean.is_empty() {
+        return true;
+    }
+    let encoding = read(in filename(in models.as_str(), in ENCODING, in SOURCE).as_str());
+    let dependencies = names();
+    compile(in lean, in scratch, in MACHINE, in model.as_slice(), in dependencies, false, true)
+        && compile(
+            in lean,
+            in scratch,
+            in ENCODING,
+            in encoding.as_slice(),
+            in dependencies,
+            false,
+            true,
+        )
+        && compile(
+            in lean,
+            in scratch,
+            in SEMANTICS,
+            in semantics.as_slice(),
+            in expected,
+            true,
+            true,
+        )
+}

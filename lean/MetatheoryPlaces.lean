@@ -2962,8 +2962,17 @@ theorem box_deref_inout_preserves_owner {owner : Nat} {payload replacement : Val
 end Vesper.Metatheory.Places
 
 
-/-! ## Axiom audit: every theorem above, checked by `tests/metatheory_places.rs`. -/
+/-! ## Axiom audit for all theorems, checked by `tests/cli/lean-models`. -/
 #print axioms Vesper.Metatheory.Places.box_deref_inout_preserves_owner
+
+#print axioms Vesper.Metatheory.Places.Val.at_nil
+#print axioms Vesper.Metatheory.Places.Val.set_nil
+#print axioms Vesper.Metatheory.Places.Sh.at_nil
+#print axioms Vesper.Metatheory.Places.Sh.set_nil
+#print axioms Vesper.Metatheory.Places.VS_full
+#print axioms Vesper.Metatheory.Places.VS_moved
+#print axioms Vesper.Metatheory.Places.Ty.at_nil
+#print axioms Vesper.Metatheory.Places.ValidP_nil
 
 #print axioms Vesper.Metatheory.Places.Mode.le_refl
 #print axioms Vesper.Metatheory.Places.Mode.le_trans

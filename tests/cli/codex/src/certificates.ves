@@ -1,0 +1,183 @@
+// Exercise the actual Loom store and verify content identities independently
+// from the doc renderer, including NUL-bearing .olean bytes.
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fs::{IoError, create_dir_all, exists, read, read_string, write};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/json-doc::json::{Doc, field, item, put_u64, root, str_is};
+use self::badges::AUDIT;
+use self::json::equals;
+use self::search::{BROKER, BROKER_SOURCE, SITE_INDEX};
+use self::support::{Context, copy_fixture, folder, has, join, named, report, status, string};
+
+const PROOF: Str = "build/CodexBroker.olean";
+const STORED: Str = "doc\tstore-olean\t--proof-audit\taudit.json\t--root\tbuild\t--store\tstore";
+const LOOKUP: Str = "doc\tbroker.ves\t--json\t--proof-audit\taudit.json\t--olean-store\tstore";
+const PUBLISH: Str = "doc\tbroker.ves\t--json\t--proof-audit\taudit.json\t--olean-store\tstore\t--olean-root\tbuild";
+const BUNDLE: Str = "doc\tbroker.ves\t--proof-audit\taudit.json\t--olean-store\tstore\t--bundle\tsite";
+const PUBLISH_BUNDLE: Str = "doc\tbroker.ves\t--bundle\tsite\t--proof-audit\taudit.json\t--olean-store\tstore\t--olean-root\tbuild";
+const CERTS: Str = "certificates";
+const BLOB: Str = "b3v1:artifact:blob:";
+const OBJECT: Str = "object_id";
+const STATUS: Str = "status";
+const ITEM: Str = "item";
+const COMMIT: Str = "commit";
+const PROVED: Str = "proved";
+const MISSING: Str = "missing";
+const TAMPERED: Str = "tampered";
+
+fn digest(in bytes: Slice[u8]) -> String {
+    let mut hex = String::new();
+    digest_hex(blake3(in bytes), inout hex);
+    hex
+}
+
+fn metadata(in artifact: Slice[u8]) -> ChunkSeq[u8] {
+    let mut json = ChunkSeq::new[u8]();
+    let hash = digest(in artifact);
+    json.extend(
+        in "{\"schema_version\":1,\"status\":\"audited\",\"accepted\":true,\"kernel_replayed\":true,\"cache_eligible\":false,\"module\":\"CodexBroker\",\"lean_version\":\"test fixture\",\"lean_binary_blake3\":\""
+            .as_bytes()
+    );
+    json.extend(in digest(in "fixture binary".as_bytes()).as_bytes());
+    json.extend(in "\",\"auditor_blake3\":\"".as_bytes());
+    json.extend(in digest(in "fixture auditor".as_bytes()).as_bytes());
+    json.extend(in "\",\"artifact_inventory_blake3\":\"".as_bytes());
+    json.extend(in hash.as_bytes());
+    json.extend(
+        in "\",\"checked_constants\":3,\"allowed_axioms\":[],\"forbidden_axioms\":[],\"theorems\":[{\"name\":\"Codex.Broker.commit_slot\",\"axioms\":[],\"type_repr\":\"True\"}],\"artifact_files\":[{\"path\":\"CodexBroker.olean\",\"bytes\":"
+            .as_bytes()
+    );
+    put_u64(inout json, artifact.len());
+    json.extend(in ",\"blake3\":\"".as_bytes());
+    json.extend(in hash.as_bytes());
+    json.extend(in "\"}],\"imports\":[]}".as_bytes());
+    json
+}
+
+fn certificate(in d: Doc, owner: u64) -> u64 {
+    item(in d, field(in d, owner, in CERTS), 0)
+}
+
+fn missing(in d: Doc) -> bool {
+    let cert = certificate(in d, root(in d));
+    str_is(in d, field(in d, cert, in STATUS), in MISSING.as_bytes())
+}
+
+fn linked(in d: Doc) -> String {
+    let badges = field(in d, root(in d), in "badges");
+    let commit = named(in d, badges, in ITEM, in COMMIT);
+    let other = named(in d, badges, in ITEM, in "publish");
+    let cert = certificate(in d, commit);
+    let index = field(in d, root(in d), in "search_index");
+    let entries = field(in d, index, in "entries");
+    let entry = named(in d, entries, in "name", in COMMIT);
+    if !str_is(in d, field(in d, commit, in "level"), in PROVED.as_bytes())
+        || !str_is(in d, field(in d, cert, in STATUS), in "linked".as_bytes())
+        || !equals(in d, field(in d, other, in CERTS), in "[]")
+        || !str_is(in d, field(in d, entry, in "badge"), in PROVED.as_bytes())
+    {
+        return String::new();
+    }
+    string(in d, field(in d, cert, in OBJECT))
+}
+
+fn store(in cx: Context, in dir: Str) -> String eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "store").as_str());
+    let before = report(in cx, in dir, in LOOKUP, true);
+    if !missing(in before) {
+        return String::new();
+    }
+    let stored = report(
+        in cx,
+        in dir,
+        in "doc\tstore-olean\t--proof-audit\taudit.json\t--root\tbuild\t--store\tstore\t--json",
+        true,
+    );
+    let cert = certificate(in stored, root(in stored));
+    string(in stored, field(in stored, cert, in OBJECT))
+}
+
+fn copied(in dir: Str, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut name = String::new();
+    name.push_str(in "certs/");
+    name.push_str(in digest(in bytes).as_str());
+    name.push_str(in ".olean");
+    let site = join(in dir, in "site");
+    let data = read(in join(in site.as_str(), in name.as_str()).as_str());
+    let html = read_string(in join(in dir, in SITE_INDEX).as_str());
+    let mut link = String::new();
+    link.push_str(in "<a href=\"");
+    link.push_str(in name.as_str());
+    link.push_str(in "\">CodexBroker.olean</a>");
+    data.as_slice().eq(in bytes) && has(in html.as_str(), in link.as_str())
+}
+
+fn tampering(in cx: Context, in dir: Str, publish: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in join(in dir, in PROOF).as_str(), in TAMPERED.as_bytes());
+    if publish {
+        let d = report(
+            in cx,
+            in dir,
+            in "doc\tbroker.ves\t--json\t--proof-audit\taudit.json\t--olean-store\tother-store\t--olean-root\tbuild",
+            false,
+        );
+        let message = string(in d, field(in d, root(in d), in "error"));
+        return has(in message.as_str(), in "differ from the audited size/BLAKE3")
+            && status(
+                in cx,
+                in dir,
+                in "doc\tbroker.ves\t--proof-audit\taudit.json\t--olean-root\tbuild",
+                false,
+            );
+    }
+    write(in join(in dir, in "other.json").as_str(), in metadata(in "other".as_bytes()).as_slice());
+    let other = report(
+        in cx,
+        in dir,
+        in "doc\tbroker.ves\t--json\t--proof-audit\tother.json\t--olean-store\tstore",
+        true,
+    );
+    status(in cx, in dir, in STORED, false)
+        && missing(in other)
+        && status(
+            in cx,
+            in dir,
+            in "doc\tbroker.ves\t--proof-audit\taudit.json\t--olean-store\tabsent",
+            false,
+        )
+        && !exists(in join(in dir, in "absent").as_str())
+}
+
+pub fn certificates(in cx: Context, publish: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in if publish { "publish" } else { "store" });
+    create_dir_all(in join(in dir.as_str(), in "build").as_str());
+    copy_fixture(in cx, in dir.as_str(), in BROKER_SOURCE, in BROKER);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(0);
+    if publish {
+        bytes.extend(in "one-step olean bytes".as_bytes());
+    } else {
+        bytes.extend(in "olean certificate bytes".as_bytes());
+    }
+    let audit = metadata(in bytes.as_slice());
+    write(in join(in dir.as_str(), in AUDIT).as_str(), in audit.as_slice());
+    write(in join(in dir.as_str(), in PROOF).as_str(), in bytes.as_slice());
+    let object = if publish {
+        let d = report(in cx, in dir.as_str(), in PUBLISH, true);
+        if !status(in cx, in dir.as_str(), in PUBLISH, true) {
+            return false;
+        }
+        linked(in d)
+    } else {
+        store(in cx, in dir.as_str())
+    };
+    let later = report(in cx, in dir.as_str(), in LOOKUP, true);
+    let command = if publish { PUBLISH_BUNDLE } else { BUNDLE };
+    starts_with(in object.as_bytes(), in BLOB.as_bytes())
+        && linked(in later).as_str() == object.as_str()
+        && status(in cx, in dir.as_str(), in command, true)
+        && copied(in dir.as_str(), in bytes.as_slice())
+        && tampering(in cx, in dir.as_str(), publish)
+}

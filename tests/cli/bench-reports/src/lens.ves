@@ -1,0 +1,228 @@
+// Drive the real request/response protocol. Do not enqueue shutdown until
+// the compiler has measured the open document and refreshed its title.
+use @vesper-std/fmt::append_radix;
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    read_frame_timeout,
+    set_env,
+    start_piped,
+    stop,
+    write_frame,
+};
+use @vesper-test/json-samples::{decimal, matches};
+use @vesper/json-doc::json::{Doc, failed, field, item, items, parse, root, str_is, u64_value};
+
+const DEADLINE_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 1048576;
+const DECIMAL: u64 = 10;
+const PREFIX: Str = "Benchmark: ";
+const SUFFIX: Str = " ns/op (rerun)";
+const MAX_TOTAL: u64 = 18446744073709551615;
+const LSP: Str = "lsp";
+const LENS_COMPILER: Str = "VESPER_LENS_COMPILER";
+const COMMAND: Str = "vesper.runBenchmark";
+const LABEL: Str = "Run benchmark";
+const SOURCE: Str = "// 😀\r\nfn helper(x:u64)->u64{x}\r\nfn kernel()->u64{helper(42)}";
+const INIT: Str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"workspace\":{\"codeLens\":{\"refreshSupport\":true}}}}}";
+const INITIALIZED: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
+const OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":1,\"languageId\":\"vesper\",\"text\":\"// 😀\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(42)}\"}}}";
+const BEFORE: Str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\"}}}";
+const RUN: Str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"vesper.runBenchmark\",\"arguments\":[{\"uri\":\"untitled:unsaved benchmark\",\"version\":1,\"function\":\"kernel\"}]}}";
+const AFTER: Str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\"}}}";
+const CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":2},\"contentChanges\":[{\"text\":\"// 😀\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(43)}\"}]}}";
+const EDITED: Str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\"}}}";
+const SHUTDOWN: Str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\"}";
+const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+const EXPECTED_ARGS: Str = "[{\"uri\":\"untitled:unsaved benchmark\",\"version\":1,\"function\":\"kernel\"}]";
+const START: Str = "{\"line\":2,\"character\":0}";
+const EMPTY: Str = "{\"params\":{\"diagnostics\":[]}}";
+const RESULT: Str = "{\"status\":\"measured\",\"candidate\":{\"entry\":\"kernel\"},\"signed_rank\":{\"gate\":\"none\"},\"analysis\":{\"gate_decision\":null}}";
+const REFRESH: Str = "{\"method\":\"workspace/codeLens/refresh\"}";
+const SHUTDOWN_REPLY: Str = "{\"id\":6}";
+
+const L_RESULT: Str = "result";
+const L_CAPABILITIES: Str = "capabilities";
+const L_EXECUTECOMMANDPROVIDER: Str = "executeCommandProvider";
+const L_COMMANDS: Str = "commands";
+const L_COMMAND: Str = "command";
+const L_RANGE: Str = "range";
+const L_START: Str = "start";
+const L_TITLE: Str = "title";
+const L_ARGUMENTS: Str = "arguments";
+const L_CANDIDATE: Str = "candidate";
+const L_SOURCE_BLAKE3: Str = "source_blake3";
+const L_PAIRS: Str = "pairs";
+const L_CANDIDATE_TOTAL_NS: Str = "candidate_total_ns";
+const L_OPERATIONS_PER_ARM: Str = "operations_per_arm";
+const L_PATH: Str = "PATH";
+
+fn send(inout proc.{child}: BlackBoxProc, in msg: Str) -> bool eff [Ffi[StdProcess]] {
+    write_frame(inout proc, in msg.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn receive(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> Doc
+    eff [Ffi[StdProcess]] {
+    match read_frame_timeout(inout proc, DEADLINE_MS) {
+        Result::Ok(bytes) => parse(in bytes.as_slice()),
+        Result::Err(_) => parse(in "".as_bytes()),
+    }
+}
+
+fn check(in d: Doc, id: u64, in expected: Str, exact: bool) -> bool {
+    let sample = parse(in expected.as_bytes());
+    !failed(in d) && !failed(in sample) && matches(in d, id, in sample, root(in sample), exact)
+}
+
+fn expect(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc, in expected: Str) -> bool
+    eff [Ffi[StdProcess]] {
+    let d = receive(inout proc);
+    check(in d, root(in d), in expected, false)
+}
+
+fn supported(in d: Doc) -> bool {
+    let result = field(in d, root(in d), in L_RESULT);
+    let caps = field(in d, result, in L_CAPABILITIES);
+    let provider = field(in d, caps, in L_EXECUTECOMMANDPROVIDER);
+    let list = field(in d, provider, in L_COMMANDS);
+    for i in 0..items(in d, list) {
+        if str_is(in d, item(in d, list, i), in COMMAND.as_bytes()) {
+            return !failed(in d);
+        }
+    }
+    false
+}
+
+fn lens(in d: Doc, in title: Slice[u8], initial: bool) -> bool {
+    if failed(in d) {
+        return false;
+    }
+    let list = field(in d, root(in d), in L_RESULT);
+    let mut seen = false;
+    for i in 0..items(in d, list) {
+        let row = item(in d, list, i);
+        let cmd = field(in d, row, in L_COMMAND);
+        if str_is(in d, field(in d, cmd, in L_COMMAND), in COMMAND.as_bytes()) {
+            let range = field(in d, row, in L_RANGE);
+            if seen
+                || !check(in d, field(in d, range, in L_START), in START, true)
+                || !str_is(in d, field(in d, cmd, in L_TITLE), in title)
+                || (initial
+                    && !check(in d, field(in d, cmd, in L_ARGUMENTS), in EXPECTED_ARGS, true))
+            {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
+}
+
+fn updated(in d: Doc, in next: Doc) -> bool {
+    let data = field(in d, root(in d), in L_RESULT);
+    let candidate = field(in d, data, in L_CANDIDATE);
+    let mut digest = String::new();
+    digest_hex(blake3(in SOURCE.as_bytes()), inout digest);
+    if !check(in d, data, in RESULT, false)
+        || !str_is(in d, field(in d, candidate, in L_SOURCE_BLAKE3), in digest.as_bytes())
+    {
+        return false;
+    }
+    let pairs = field(in d, data, in L_PAIRS);
+    let mut elapsed: u64 = 0;
+    let mut count: u64 = 0;
+    for i in 0..items(in d, pairs) {
+        let pair = item(in d, pairs, i);
+        let ns = match decimal(in d, field(in d, pair, in L_CANDIDATE_TOTAL_NS)) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        let calls = match u64_value(in d, field(in d, pair, in L_OPERATIONS_PER_ARM)) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        if ns > MAX_TOTAL -% elapsed || calls > MAX_TOTAL -% count {
+            return false;
+        }
+        elapsed = elapsed +% ns;
+        count = count +% calls;
+    }
+    if count == 0 {
+        return false;
+    }
+    let mut title = String::new();
+    title.push_str(in PREFIX);
+    let rounded = if elapsed == 0 {
+        0
+    } else {
+        ((elapsed -% 1) / count) +% 1
+    };
+    append_radix(inout title, rounded, DECIMAL, 1);
+    title.push_str(in SUFFIX);
+    lens(in next, in title.as_bytes(), false)
+}
+
+fn session(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    if !send(inout proc, in INIT)
+        || !supported(in receive(inout proc))
+        || !send(inout proc, in INITIALIZED)
+        || !send(inout proc, in OPEN)
+        || !expect(inout proc, in EMPTY)
+        || !send(inout proc, in BEFORE)
+        || !lens(in receive(inout proc), in LABEL.as_bytes(), true)
+        || !send(inout proc, in RUN)
+    {
+        return false;
+    }
+    let measurement = receive(inout proc);
+    expect(inout proc, in REFRESH)
+        && send(inout proc, in AFTER)
+        && updated(in measurement, in receive(inout proc))
+        && send(inout proc, in CHANGE)
+        && expect(inout proc, in EMPTY)
+        && send(inout proc, in EDITED)
+        && lens(in receive(inout proc), in LABEL.as_bytes(), false)
+        && send(inout proc, in SHUTDOWN)
+        && expect(inout proc, in SHUTDOWN_REPLY)
+        && send(inout proc, in EXIT)
+}
+
+pub fn benchmark_lens(in compiler: Str, in search: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in L_PATH, in search) != Result::Ok(())
+        || set_env(inout spec, in LENS_COMPILER, in compiler) != Result::Ok(())
+        || add_arg(inout spec, in LSP) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    if !session(inout proc) {
+        let _ = stop(sink proc);
+        return false;
+    }
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(o) => o,
+        Result::Err(_) => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0 && !output.truncated,
+        _ => false,
+    }
+}

@@ -125,7 +125,7 @@ def freshID (t : Tokens) := inc t.sym_start.size.toUInt64
 
 def symCode (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) (kind : UInt8) :=
   if kind == k_lower then openLower cmp b p n w
-  else if kind == k_upper then upper_word n w else 0
+  else if kind == k_upper then openUpper cmp b p n w else 0
 
 def slotFields (t u : Tokens) : Tokens :=
   { t with slots := u.slots, slot_shift := u.slot_shift }
@@ -140,7 +140,7 @@ theorem fresh_any (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) (kind : UInt8) :
     let tag := freshTag (freshID t) h (stop-p) (symCode cmp b p (stop-p) w kind)
     let table := freshTable t p stop h j tag w
-    openFresh (openLower cmp) grow t b p stop kind w h j =
+    openFresh (openLower cmp) (openUpper cmp) grow t b p stop kind w h j =
       (tag, if fullSlots table then growthFields table (grow table).2 else table) := by
   cases a : (kind == k_lower) <;> cases z : (kind == k_upper) <;>
     simp only [symCode, openFresh, Id.run, pure, a, z, Bool.false_eq_true,
@@ -148,7 +148,7 @@ theorem fresh_any (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
 
 theorem fresh_fields (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) (kind : UInt8) :
-    let out := openFresh (openLower cmp) grow t b p stop kind w h j
+    let out := openFresh (openLower cmp) (openUpper cmp) grow t b p stop kind w h j
     freshFields t out = out := by
   rw [fresh_any]
   dsimp only
@@ -158,7 +158,7 @@ theorem fresh_call (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) :
     let tag := freshTag (freshID t) h (stop-p) (openLower cmp b p (stop-p) w)
     let table := freshTable t p stop h j tag w
-    openFresh (openLower cmp) grow t b p stop k_lower w h j =
+    openFresh (openLower cmp) (openUpper cmp) grow t b p stop k_lower w h j =
       (tag, if fullSlots table then growthFields table (grow table).2 else table) := by
   exact fresh_any cmp grow t b p stop w h j k_lower
 
@@ -182,7 +182,7 @@ theorem fresh_target (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (span : NameSpan b p stop name) (valid : NoZeroPrefix name)
     (fits : (freshID t).toNat < 2^32) :
     is_cast_target_word
-      (slotCode (openFresh (openLower cmp) grow t b p stop k_lower (targetWord name) h j).1)
+      (slotCode (openFresh (openLower cmp) (openUpper cmp) grow t b p stop k_lower (targetWord name) h j).1)
       false ↔ name ∈ Casts.targets := by
   rw [fresh_call]
   exact (fresh_code _ h (stop-p) (openLower cmp b p (stop-p) (targetWord name)) fits).symm ▸
@@ -250,7 +250,7 @@ structure SymbolCalls where
 
 def symbolProbe (r : SymbolCalls) : Nat → SymbolPass
   | 0 => r.base
-  | n+1 => openProbe4 (openFresh (openLower r.cmp) r.grow) (symbolProbe r n) r.same
+  | n+1 => openProbe4 (openFresh (openLower r.cmp) (openUpper r.cmp) r.grow) (symbolProbe r n) r.same
 
 def slotOffset (i : UInt64) := shl i 1
 
@@ -268,7 +268,7 @@ theorem symbol_step (r : SymbolCalls) (k : Nat) (t : Tokens) (b : Array UInt8)
     let tag := slotTag t i
     let hit := SlotMatch r t b key i p n w
     let result := symbolProbe r (k+1) h key mask i n b stop kind p t w
-    (tag = 0 → result = openFresh (openLower r.cmp) r.grow t b p stop kind w h (slotOffset i)) ∧
+    (tag = 0 → result = openFresh (openLower r.cmp) (openUpper r.cmp) r.grow t b p stop kind w h (slotOffset i)) ∧
     (tag ≠ 0 → hit → result = (tag,t)) ∧
     (tag ≠ 0 → ¬hit → result = symbolProbe r k h key mask ((i+1) &&& mask) n b stop kind p t w) := by
   simp only [symbolProbe, openProbe4, SlotMatch, slotTag, slotPrefix, slotOffset, tagKey,

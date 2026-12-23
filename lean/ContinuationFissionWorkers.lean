@@ -317,4 +317,94 @@ theorem shard_stays_within_admission {fibers peak capacity : Nat} {s : Shard}
   unfold Conserved at owned
   exact Nat.le_trans (Nat.mul_le_mul_right peak (by omega : s.active + s.pending ≤ fibers)) admitted
 
+/-- A captured place at a suspension point, including mutable `inout`/`escrow` aliases. -/
+structure CaptureSite where
+  ownerId : Nat
+  baseAddr : Nat
+  spanBytes : Nat
+  isMutableAlias : Bool
+  deriving DecidableEq
+
+/-- Two captures are conflict-free if neither is a mutable alias, they have
+different owners, or their byte intervals are disjoint. Distinct owners stand
+for distinct allocations. -/
+def capturesCompatible (a b : CaptureSite) : Bool :=
+  !(a.isMutableAlias || b.isMutableAlias) ||
+    decide (a.ownerId ≠ b.ownerId) ||
+    decide (a.baseAddr + a.spanBytes ≤ b.baseAddr) ||
+    decide (b.baseAddr + b.spanBytes ≤ a.baseAddr)
+
+def pairwiseCompatible : List CaptureSite → Bool
+  | [] => true
+  | c :: rest => rest.all (capturesCompatible c) && pairwiseCompatible rest
+
+def ownerResolved (resolvedOwners : List Nat) (c : CaptureSite) : Bool :=
+  resolvedOwners.contains c.ownerId
+
+def admitSuspension (resolvedOwners : List Nat) (captures : List CaptureSite) : Bool :=
+  captures.all (ownerResolved resolvedOwners) && pairwiseCompatible captures
+
+theorem accepted_suspension_alias_free (resolvedOwners : List Nat)
+    (captures : List CaptureSite) (ok : admitSuspension resolvedOwners captures = true) :
+    (∀ c ∈ captures, c.ownerId ∈ resolvedOwners) ∧
+    (captures.Pairwise (fun a b => capturesCompatible a b = true)) := by
+  simp only [admitSuspension, Bool.and_eq_true] at ok
+  obtain ⟨hAll, hPair⟩ := ok
+  constructor
+  · intro c hc
+    have := List.all_eq_true.mp hAll c hc
+    simpa [ownerResolved] using this
+  · clear hAll
+    induction captures with
+    | nil => exact List.Pairwise.nil
+    | cons c rest ih =>
+        simp only [pairwiseCompatible, Bool.and_eq_true] at hPair
+        exact List.pairwise_cons.mpr
+          ⟨fun b hb => List.all_eq_true.mp hPair.1 b hb, ih hPair.2⟩
+
+theorem overlapping_mutable_alias_rejected (resolvedOwners : List Nat)
+    (a b : CaptureSite)
+    (hSameOwner : a.ownerId = b.ownerId)
+    (hMut : a.isMutableAlias = true ∨ b.isMutableAlias = true)
+    (byte : Nat)
+    (hInA : a.baseAddr ≤ byte ∧ byte < a.baseAddr + a.spanBytes)
+    (hInB : b.baseAddr ≤ byte ∧ byte < b.baseAddr + b.spanBytes) :
+    admitSuspension resolvedOwners [a, b] = false := by
+  have hOrMut : (a.isMutableAlias || b.isMutableAlias) = true := by
+    rcases hMut with ha | hb
+    · simp [ha]
+    · simp [hb]
+  have hNoLeft : ¬ (a.baseAddr + a.spanBytes ≤ b.baseAddr) := by omega
+  have hNoRight : ¬ (b.baseAddr + b.spanBytes ≤ a.baseAddr) := by omega
+  have hCompat : capturesCompatible a b = false := by
+    simp [capturesCompatible, hSameOwner, hOrMut, hNoLeft, hNoRight]
+  simp [admitSuspension, pairwiseCompatible, hCompat]
+
+/-- Transitive custody across reaper detachment and completion: an active ticket
+transfers exclusive place ownership through quarantine to recycling with zero UAF. -/
+theorem suspension_custody_transitive (w : FissionWorld) (t p b : Nat)
+    (wf : WellFormedEscrow w) (active : w.tickets t = .active p b) :
+    let detached := detachToReaper w t p b
+    let reaped := completeReapCqe detached t p
+    WellFormedEscrow detached ∧
+    detached.places p = .quarantined t ∧
+    HwDmaMayTouch detached p ∧
+    (detached.places p ≠ .cpuOwned ∧ detached.places p ≠ .recycled) ∧
+    WellFormedEscrow reaped ∧
+    reaped.places p = .recycled ∧
+    reaped.tickets t = .reaped := by
+  have hDetWf := detach_preserves_well_formed w t p b wf active
+  have hDetPlace : (detachToReaper w t p b).places p = .quarantined t := by
+    simp [detachToReaper, update]
+  have hDetTicket : (detachToReaper w t p b).tickets t = .reaping p b := by
+    simp [detachToReaper, update]
+  have hDma : HwDmaMayTouch (detachToReaper w t p b) p := ⟨t, b, Or.inr hDetTicket⟩
+  have hNoUaf := zero_uaf_during_escrow_and_quarantine (detachToReaper w t p b) p hDetWf hDma
+  have hReapWf := completion_preserves_well_formed (detachToReaper w t p b) t p b hDetWf hDetTicket
+  have hReapPlace : (completeReapCqe (detachToReaper w t p b) t p).places p = .recycled := by
+    simp [completeReapCqe, update]
+  have hReapTicket : (completeReapCqe (detachToReaper w t p b) t p).tickets t = .reaped := by
+    simp [completeReapCqe, update]
+  exact ⟨hDetWf, hDetPlace, hDma, hNoUaf, hReapWf, hReapPlace, hReapTicket⟩
+
 end Vesper.ContinuationFissionWorkers

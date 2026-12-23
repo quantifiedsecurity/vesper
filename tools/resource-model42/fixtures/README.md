@@ -3,7 +3,8 @@
 Fixed, handwritten Lean controls, isolated from the production model. No
 ordinary model or acceptance module imports them. The exporter receives the
 compiled module inventory, not expected answers or acceptance flags.
-`crates/vesper-cli-tests/tests/resource_model42.rs` uses them.
+[The resource model tests](../../../tests/cli/lean-models/src/resource_controls.ves)
+check the replay and refusal cases below.
 
 | Module | Public theorem roots | Boundary exercised |
 | --- | --- | --- |

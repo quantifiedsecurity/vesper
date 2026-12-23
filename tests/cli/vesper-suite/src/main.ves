@@ -1,0 +1,426 @@
+// Run the CLI over each directory of standalone sources. If one unsupported
+// file prevents a directory report, also run every file separately so a
+// refusal cannot mask the results of the remaining evaluator and checker tests.
+use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, exists, kind_dir, read, write, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const TEMP: Str = "TMPDIR";
+const WINDOWS_TEMP: Str = "TEMP";
+const TMP: Str = "/tmp";
+const FAMILY_ROOT: Str = "tests/vesper";
+const COPY: Str = "vesper";
+const SOURCE: Str = ".ves";
+const ANNOTATION: Str = "@test";
+const TEST: Str = "test";
+const ENGINE_FLAG: Str = "--engines";
+const ALL: Str = "all";
+const CACHE_FLAG: Str = "--no-cache";
+const FUEL_FLAG: Str = "--fuel";
+const FUEL: Str = "200000000";
+const JSON_FLAG: Str = "--json";
+const FAMILIES: u64 = 93;
+const CONVERTED_FAMILIES: u64 = 68;
+const FILE_COUNT: u64 = 1366;
+const TEST_COUNT: u64 = 2100;
+const FAILED: u64 = 1;
+const CLI_FAILURE: i64 = 1;
+const TIMEOUT_MS: u64 = 180000;
+const CAPTURE_BYTES: u64 = 1048576;
+const UNAVAILABLE: Str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
+const CONVERTED: Str = "converted.json";
+const CASES: Str = "cases";
+const FROM: Str = "from";
+const RETAINED: Str = "kept_in_rust";
+const FILES: Str = "files";
+const FILE: Str = "file";
+const PASSED: Str = "passed";
+const TOTAL: Str = "total";
+const TESTS: Str = "tests";
+const FAMILY: Str = "family";
+const UNSUPPORTED: Str = "unsupported";
+const SYNTAX: Str = "syntax";
+const FILE_ERROR: Str = "vesper: 0 test(s) failed (1 file error(s))\n";
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn string(in doc: Doc, node: u64) -> Option[String] {
+    if kind(in doc, node) != STRING {
+        return Option::None;
+    }
+    let (a, b) = string_span(in doc, node);
+    String::from_utf8(in doc.pool[a..b])
+}
+
+fn same(in doc: Doc, node: u64, in value: Str) -> bool {
+    let (a, b) = string_span(in doc, node);
+    kind(in doc, node) == STRING && doc.pool[a..b].eq(in value.as_bytes())
+}
+
+fn unsupported(in doc: Doc, row: u64, in name: Str) -> bool {
+    let excluded = field(in doc, row, in UNSUPPORTED);
+    for i in 0..items(in doc, excluded) {
+        if same(in doc, item(in doc, excluded, i), in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn report_ok(in data: Slice[u8], in doc: Doc, row: u64, expected: u64, single: bool) -> bool {
+    let result = parse(in data);
+    let top = root(in result);
+    let files = field(in result, top, in FILES);
+    let inventory = field(in doc, row, in FILES);
+    let count = if single {
+        1
+    } else {
+        entries(in doc, inventory)
+    };
+    if failed(in result)
+        || !is_true(in result, field(in result, top, in PASSED))
+        || u64_value(in result, field(in result, top, in TOTAL)) != Option::Some(expected)
+        || kind(in result, files) != ARRAY
+        || items(in result, files) != count
+    {
+        return false;
+    }
+    let mut ran: u64 = 0;
+    for i in 0..count {
+        let file = item(in result, files, i);
+        let tests = field(in result, file, in TESTS);
+        if !is_true(in result, field(in result, file, in PASSED))
+            || kind(in result, tests) != ARRAY
+            || items(in result, tests) == 0
+        {
+            return false;
+        }
+        if !single {
+            let name = match string(in doc, entry_key(in doc, inventory, i)) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if !same(in result, field(in result, file, in FILE), in name.as_str())
+                || u64_value(in doc, entry_value(in doc, inventory, i))
+                    != Option::Some(items(in result, tests))
+            {
+                return false;
+            }
+        }
+        for j in 0..items(in result, tests) {
+            let test = item(in result, tests, j);
+            if !is_true(in result, field(in result, test, in PASSED)) {
+                return false;
+            }
+            ran = ran +% 1;
+        }
+    }
+    ran == expected
+}
+
+struct Suite {
+    compiler: String,
+    root: String,
+    work: String,
+    inventory: Doc,
+}
+
+fn invoke(
+    in suite: Suite,
+    in input: Str,
+    row: u64,
+    expected: u64,
+    in name: Str,
+    refused: bool,
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in suite.compiler.as_str(), in suite.work.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in TEST) != Result::Ok(())
+        || add_arg(inout spec, in input) != Result::Ok(())
+        || add_arg(inout spec, in ENGINE_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in ALL) != Result::Ok(())
+        || add_arg(inout spec, in CACHE_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in FUEL_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in FUEL) != Result::Ok(())
+        || add_arg(inout spec, in JSON_FLAG) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let stdout = output.stdout_bytes.as_slice();
+    let stderr = output.stderr_bytes.as_slice();
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated {
+            let syntax = field(in suite.inventory, row, in SYNTAX);
+            let error = field(in suite.inventory, syntax, in name);
+            if kind(in suite.inventory, error) == STRING {
+                let (a, b) = string_span(in suite.inventory, error);
+                if status.code == CLI_FAILURE
+                    && stdout.eq(in suite.inventory.pool[a..b])
+                    && stderr.eq(in FILE_ERROR.as_bytes())
+                {
+                    return true;
+                }
+            } else if refused {
+                if status.code == CLI_FAILURE
+                    && stdout.is_empty()
+                    && stderr.eq(in UNAVAILABLE.as_bytes())
+                {
+                    return true;
+                }
+            } else if status.code == 0
+                && stderr.is_empty()
+                && report_ok(in stdout, in suite.inventory, row, expected, !name.is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    write_stderr(in input.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    write_stderr(in stderr);
+    write_stderr(in stdout);
+    false
+}
+
+// The conversion record fixes the count of generated cases. Some families
+// also contain separately authored tests, counted in the file inventory.
+fn conversion(in dir: Str, in doc: Doc, row: u64, count: u64) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join(in dir, in CONVERTED);
+    let expected = match u64_value(in doc, field(in doc, row, in CASES)) {
+        Option::Some(n) => n,
+        Option::None => return !exists(in file.as_str()),
+    };
+    let data = read(in file.as_str());
+    let manifest = parse(in data.as_slice());
+    let top = root(in manifest);
+    let kept = field(in manifest, top, in RETAINED);
+    let from = match string(in doc, field(in doc, row, in FROM)) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    !failed(in manifest)
+        && expected <= count
+        && u64_value(in manifest, field(in manifest, top, in CASES)) == Option::Some(expected)
+        && same(in manifest, field(in manifest, top, in FROM), in from.as_str())
+        && kind(in manifest, kept) == ARRAY
+        && u64_value(in doc, field(in doc, row, in RETAINED))
+            == Option::Some(items(in manifest, kept))
+}
+
+fn annotation_count(in source: Slice[u8]) -> u64 {
+    let mut start: u64 = 0;
+    let mut cases: u64 = 0;
+    loop {
+        let offset = match find(in source[start..source.len()], in ANNOTATION.as_bytes()) {
+            Option::Some(offset) => offset,
+            Option::None => return cases,
+        };
+        start = start +% offset +% ANNOTATION.as_bytes().len();
+        cases = cases +% 1;
+    }
+}
+
+fn source_count(in dir: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let files = list_dir(in dir);
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return 0,
+        };
+        if ends_with(in name.as_bytes(), in SOURCE.as_bytes()) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn family(in suite: Suite, row: u64) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let name = match string(in suite.inventory, field(in suite.inventory, row, in FAMILY)) {
+        Option::Some(value) => value,
+        Option::None => return 0,
+    };
+    let origin = join(in suite.root.as_str(), in name.as_str());
+    let relative = join(in COPY, in name.as_str());
+    let dir = join(in suite.work.as_str(), in relative.as_str());
+    let files = field(in suite.inventory, row, in FILES);
+    let count = entries(in suite.inventory, files);
+    if count == 0 || count != source_count(in origin.as_str()) {
+        return 0;
+    }
+    create_dir_all(in dir.as_str());
+    let mut cases: u64 = 0;
+    for i in 0..count {
+        let file = match string(in suite.inventory, entry_key(in suite.inventory, files, i)) {
+            Option::Some(file) => file,
+            Option::None => return 0,
+        };
+        let path = join(in origin.as_str(), in file.as_str());
+        let source = read(in path.as_str());
+        let copy_to = join(in dir.as_str(), in file.as_str());
+        write(in copy_to.as_str(), in source.as_slice());
+        let number = u64_value(in suite.inventory, entry_value(in suite.inventory, files, i))
+            .unwrap_or(0);
+        if number == 0 || number != annotation_count(in source.as_slice()) {
+            return 0;
+        }
+        cases = cases +% number;
+    }
+    if !conversion(in origin.as_str(), in suite.inventory, row, cases) {
+        return 0;
+    }
+    let blocked = items(in suite.inventory, field(in suite.inventory, row, in UNSUPPORTED));
+    if !invoke(in suite, in relative.as_str(), row, cases, in "", blocked != 0) {
+        return 0;
+    }
+    if blocked == 0 {
+        return cases;
+    }
+    let mut seen: u64 = 0;
+    for i in 0..count {
+        let file = match string(in suite.inventory, entry_key(in suite.inventory, files, i)) {
+            Option::Some(file) => file,
+            Option::None => return 0,
+        };
+        let input = join(in relative.as_str(), in file.as_str());
+        let refused = unsupported(in suite.inventory, row, in file.as_str());
+        let number = u64_value(in suite.inventory, entry_value(in suite.inventory, files, i))
+            .unwrap_or(0);
+        if !invoke(in suite, in input.as_str(), row, number, in file.as_str(), refused) {
+            return 0;
+        }
+        if refused {
+            seen = seen +% 1;
+        }
+    }
+    if blocked == seen { cases } else { 0 }
+}
+
+fn check(in suite: Suite) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let top = root(in suite.inventory);
+    if failed(in suite.inventory) || items(in suite.inventory, top) != FAMILIES {
+        return false;
+    }
+    let roots = list_dir(in suite.root.as_str());
+    let mut dirs: u64 = 0;
+    for i in 0..entry_count(in roots) {
+        if entry_kind(in roots, i) == kind_dir() {
+            dirs = dirs +% 1;
+        }
+    }
+    if dirs != FAMILIES {
+        return false;
+    }
+    let mut files: u64 = 0;
+    let mut tests: u64 = 0;
+    let mut converted: u64 = 0;
+    for i in 0..FAMILIES {
+        let row = item(in suite.inventory, top, i);
+        let total = family(in suite, row);
+        if total == 0 {
+            let (a, b) = string_span(in suite.inventory, field(in suite.inventory, row, in FAMILY));
+            write_stderr(in suite.inventory.pool[a..b]);
+            write_stderr(in ": family report or inventory mismatch\n".as_bytes());
+            return false;
+        }
+        files = files +% entries(in suite.inventory, field(in suite.inventory, row, in FILES));
+        tests = tests +% total;
+        if u64_value(in suite.inventory, field(in suite.inventory, row, in CASES)).is_some() {
+            converted = converted +% 1;
+        }
+    }
+    files == FILE_COUNT && tests == TEST_COUNT && converted == CONVERTED_FAMILIES
+}
+
+fn reports(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut program = String::new();
+    program.push_str(in compiler);
+    let mut work = String::new();
+    work.push_str(in dir);
+    let suite = Suite {
+        compiler: program,
+        root: join(in repo, in FAMILY_ROOT),
+        work,
+        inventory: parse(in include_str("data/families.golden").as_bytes()),
+    };
+    check(in suite)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let temp = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        TEMP
+    };
+    let parent = match var(in temp) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut value = String::new();
+            value.push_str(in TMP);
+            value
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        reports(in compiler.as_str(), in repo.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

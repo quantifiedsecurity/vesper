@@ -1,0 +1,532 @@
+//! Walks fibers parked three frames deep with @vesper/fiber-unwind. The frames
+//! are those of planted.vasm, whose callee-saved registers and stack pointers
+//! the replay knows, so it checks every recovered one; their `.eh_frame` is
+//! written here. The replay prints what it saw, one `name value` line each, and
+//! exits non-zero when that differs from data/unwind.golden.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/fiber-abi::{
+    Fibers,
+    KIND_EXITED,
+    KIND_FAULT,
+    KIND_PARKED,
+    OK,
+    RESUME_VALUE,
+    WORD_EXIT_STATUS,
+    WORD_RESULT,
+    evidence_new,
+    fiber_begin,
+    fiber_create,
+    fiber_data_read,
+    fiber_data_write,
+    fiber_destroy,
+    fiber_resume,
+    fiber_word,
+    fibers_new,
+    park_entry,
+};
+use @vesper/fiber-unwind::{
+    ABI_SYSV_X86_64,
+    Backtrace,
+    ERROR_BAD_CFA,
+    ERROR_UNREADABLE,
+    ERROR_WRONG_ABI,
+    Function,
+    STOP_FRAME_LIMIT,
+    STOP_NO_CFI,
+    Stack,
+    TABLE_BAD_FRAME,
+    TABLE_BAD_RANGE,
+    Table,
+    backtrace_frame,
+    backtrace_length,
+    backtrace_register,
+    backtrace_stop,
+    backtrace_stop_pc,
+    error_kind,
+    fiber_stack,
+    frame_cfa,
+    frame_function,
+    frame_pc,
+    frame_sp,
+    function,
+    stack_byte,
+    stack_length,
+    stack_new,
+    stack_saved_sp,
+    stack_top,
+    table_empty,
+    table_new,
+    unwind,
+};
+use @vesper/native-backend::x86_64_eh_frame;
+
+const EFFECT: u32 = 7;
+const HANDLERS: u64 = 2;
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+const FRAMES: u64 = 3;
+const MAX_FRAMES: u64 = 16;
+const LIMITED_FRAMES: u64 = 2;
+// A switch frame and one word more.
+const TRUNCATED_BYTES: u64 = 72;
+// The bytes of each planted frame: its return address and 56 bytes.
+const FRAME_BYTES: u64 = 64;
+
+// Words of the fiber's data frame (planted.vasm).
+const PARK_AT: u64 = 0;
+const LEAF_SP_AT: u64 = 8;
+const MID_SP_AT: u64 = 16;
+const ENTRY_SP_AT: u64 = 24;
+const RECEIVED_AT: u64 = 32;
+const TWICE_AT: u64 = 40;
+const FIRST_AT: u64 = 48;
+const SECOND_AT: u64 = 56;
+const DATA_BYTES: u64 = 64;
+
+// What planted.vasm gives each frame's registers: a base plus 1 to 6, in the
+// order rbp, rbx, r12, r13, r14, r15.
+const LEAF_SECRET: u64 = 2210985942062202880;
+const MID_SECRET: u64 = 944911496817672192;
+const ENTRY_SECRET: u64 = 1028791039877447680;
+const SECRETS: u64 = 6;
+// The DWARF numbers of those registers, in that order.
+const RBP: u64 = 6;
+const RBX: u64 = 3;
+const R12: u64 = 12;
+
+const RESUME_WORD: u64 = 1000;
+const FIRST_WORD: u64 = 9223372036854775809;
+const SECOND_WORD: u64 = 17293822569162956802;
+const WRONG_ABI: u64 = 9;
+
+// The planted frame's call-frame instructions: `def_cfa_offset 64`, then an
+// `offset` for rbp, rbx and r12 to r15, factored by -8.
+const PROGRAM: [u8; 14] = [14, 64, 134, 3, 131, 4, 140, 5, 141, 6, 142, 7, 143, 8];
+const PROGRAM_BYTES: u64 = 14;
+
+const EXIT_MISMATCH: u64 = 1;
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+fn line(inout report: ChunkSeq[u8], in name: Str, value: u64) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    write_u64(inout report, value);
+    report.push(b'\n');
+}
+
+fn word_bytes(value: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut rest = value;
+    for _ in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(rest % BYTE_RADIX));
+        rest = rest / BYTE_RADIX;
+    }
+    bytes
+}
+
+fn data_word(in fibers: Fibers, handle: u64, at: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut bytes = word_bytes(0);
+    let _ = fiber_data_read(in fibers, handle, at, inout bytes.as_slice_mut());
+    let mut value = 0u64;
+    let mut scale = 1u64;
+    for i in 0..bytes.len() {
+        value = value +% widen_u64(bytes.try_get(i).unwrap_or(0)) *% scale;
+        scale = scale *% BYTE_RADIX;
+    }
+    value
+}
+
+fn set_data_word(in fibers: Fibers, handle: u64, at: u64, value: u64) eff [Ffi[FiberSys]] {
+    let bytes = word_bytes(value);
+    let _ = fiber_data_write(in fibers, handle, at, in bytes.as_slice());
+}
+
+/// A fiber entering the planted frames, parking twice when `twice`.
+fn planted(inout fibers: Fibers, evidence: u64, twice: bool) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
+    let entry = Planted::deep_entry_address();
+    let handle = fiber_create(inout fibers, entry, 0, evidence, 0, DATA_BYTES, 0);
+    set_data_word(in fibers, handle, PARK_AT, park_entry());
+    set_data_word(in fibers, handle, TWICE_AT, flag(twice));
+    handle
+}
+
+// The starts of the leaf, the middle and the entry.
+fn routines() -> ChunkSeq[u64] eff [Ffi[Planted]] {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(Planted::deep_leaf_address());
+    starts.push(Planted::deep_mid_address());
+    starts.push(Planted::deep_entry_address());
+    starts
+}
+
+// The bytes from `start` to the next of `starts`, or to `end`.
+fn routine_bytes(in starts: ChunkSeq[u64], start: u64, end: u64) -> u64 {
+    let mut length = end -% start;
+    for i in 0..starts.len() {
+        let other = starts.try_get(i).unwrap_or(0);
+        if other > start && other -% start < length {
+            length = other -% start;
+        }
+    }
+    length
+}
+
+fn planted_table() -> Table eff [Ffi[Planted]] {
+    let starts = routines();
+    let mut words = ChunkSeq::new[u64]();
+    let mut functions = ChunkSeq::new[Function]();
+    for i in 0..starts.len() {
+        let start = starts.try_get(i).unwrap_or(0);
+        let length = routine_bytes(in starts, start, Planted::planted_end_address());
+        words.push(start);
+        words.push(length);
+        words.push(0);
+        words.push(PROGRAM_BYTES);
+        functions.push(function(start, length));
+    }
+    let mut program = ChunkSeq::new[u8]();
+    for i in 0..PROGRAM_BYTES {
+        program.push(PROGRAM[i]);
+    }
+    let frame = x86_64_eh_frame(in words.as_slice(), in program.as_slice());
+    match table_new(0, in frame.as_slice(), in functions.as_slice()) {
+        Result::Ok(table) => table,
+        Result::Err(_) => table_empty(),
+    }
+}
+
+fn register_at(in trace: Backtrace, frame: u64, number: u64) -> u64 {
+    match backtrace_register(in trace, frame, number) {
+        Option::Some((low, _)) => low,
+        Option::None => 0,
+    }
+}
+
+// The DWARF number of secret `index`.
+fn secret_register(index: u64) -> u64 {
+    if index == 0 {
+        RBP
+    } else if index == 1 {
+        RBX
+    } else {
+        R12 +% index -% 2
+    }
+}
+
+fn secrets_hold(in trace: Backtrace, frame: u64, secret: u64) -> bool {
+    let mut held = true;
+    for index in 0..SECRETS {
+        if register_at(in trace, frame, secret_register(index)) != secret +% index +% 1 {
+            held = false;
+        }
+    }
+    held
+}
+
+fn same_frames(in left: Backtrace, in right: Backtrace) -> bool {
+    if backtrace_length(in left) != backtrace_length(in right) {
+        return false;
+    }
+    let mut same = backtrace_stop(in left) == backtrace_stop(in right);
+    for i in 0..backtrace_length(in left) {
+        let first = backtrace_frame(in left, i);
+        let second = backtrace_frame(in right, i);
+        if frame_pc(first) != frame_pc(second)
+            || frame_sp(first) != frame_sp(second)
+            || frame_cfa(first) != frame_cfa(second)
+        {
+            same = false;
+        }
+        for index in 0..SECRETS {
+            let number = secret_register(index);
+            if register_at(in left, i, number) != register_at(in right, i, number) {
+                same = false;
+            }
+        }
+    }
+    same
+}
+
+// The first `length` bytes of `stack`, ending there.
+fn stack_prefix(in stack: Stack, length: u64) -> Stack {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..length {
+        bytes.push(stack_byte(in stack, i));
+    }
+    let saved_sp = stack_saved_sp(in stack);
+    stack_new(saved_sp, saved_sp +% length, in bytes.as_slice())
+}
+
+fn same_stacks(in left: Stack, in right: Stack) -> bool {
+    if stack_saved_sp(in left) != stack_saved_sp(in right)
+        || stack_length(in left) != stack_length(in right)
+    {
+        return false;
+    }
+    for i in 0..stack_length(in left) {
+        if stack_byte(in left, i) != stack_byte(in right, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn walk_frames(inout report: ChunkSeq[u8], in fibers: Fibers, handle: u64, in trace: Backtrace)
+    eff [Ffi[FiberSys], Ffi[Planted]] {
+    line(inout report, in "frames", backtrace_length(in trace));
+    line(inout report, in "stopped-without-cfi", flag(backtrace_stop(in trace) == STOP_NO_CFI));
+    let starts = routines();
+    let mut functions = true;
+    let mut stack_pointers = true;
+    let mut nested = true;
+    let mut sized = true;
+    for i in 0..FRAMES {
+        let frame = backtrace_frame(in trace, i);
+        let start = starts.try_get(i).unwrap_or(0);
+        if frame_function(frame) != start || frame_pc(frame) <= start {
+            functions = false;
+        }
+        let at = if i == 0 {
+            LEAF_SP_AT
+        } else if i == 1 {
+            MID_SP_AT
+        } else {
+            ENTRY_SP_AT
+        };
+        if frame_sp(frame) != data_word(in fibers, handle, at) {
+            stack_pointers = false;
+        }
+        if i != 0 && frame_cfa(backtrace_frame(in trace, i -% 1)) != frame_sp(frame) {
+            nested = false;
+        }
+        if frame_cfa(frame) != frame_sp(frame) +% FRAME_BYTES {
+            sized = false;
+        }
+    }
+    line(inout report, in "functions", flag(functions));
+    line(inout report, in "stack-pointers", flag(stack_pointers));
+    line(inout report, in "frames-nest", flag(nested));
+    line(inout report, in "frame-sizes", flag(sized));
+    line(inout report, in "leaf-registers", flag(secrets_hold(in trace, 0, LEAF_SECRET)));
+    line(inout report, in "mid-registers", flag(secrets_hold(in trace, 1, MID_SECRET)));
+    line(inout report, in "entry-registers", flag(secrets_hold(in trace, 2, ENTRY_SECRET)));
+}
+
+// The error kind of a walk, or 0.
+fn failure(in stack: Stack, abi: u64, in table: Table) -> u64 {
+    match unwind(in stack, abi, in table, MAX_FRAMES) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => error_kind(error),
+    }
+}
+
+fn limits(inout report: ChunkSeq[u8], in stack: Stack, in table: Table, in live: Backtrace) {
+    let length = stack_length(in stack);
+    let image = stack_prefix(in stack, length);
+    match unwind(in image, ABI_SYSV_X86_64, in table, MAX_FRAMES) {
+        Result::Ok(trace) =>
+            line(inout report, in "image-same", flag(same_frames(in live, in trace))),
+        Result::Err(error) => line(inout report, in "image-error", error_kind(error)),
+    }
+    match unwind(in stack, ABI_SYSV_X86_64, in table, LIMITED_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "limited-frames", backtrace_length(in trace));
+            line(
+                inout report,
+                in "limited-stop",
+                flag(backtrace_stop(in trace) == STOP_FRAME_LIMIT),
+            );
+        },
+        Result::Err(error) => line(inout report, in "limited-error", error_kind(error)),
+    }
+    let short = stack_prefix(in stack, TRUNCATED_BYTES);
+    let kind = failure(in short, ABI_SYSV_X86_64, in table);
+    line(
+        inout report,
+        in "truncated-refused",
+        flag(kind == ERROR_UNREADABLE || kind == ERROR_BAD_CFA),
+    );
+    line(
+        inout report,
+        in "wrong-abi-refused",
+        flag(failure(in stack, WRONG_ABI, in table) == ERROR_WRONG_ABI),
+    );
+    let empty = table_empty();
+    match unwind(in stack, ABI_SYSV_X86_64, in empty, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "no-table-frames", backtrace_length(in trace));
+            line(
+                inout report,
+                in "no-table-stop",
+                flag(
+                    backtrace_stop(in trace) == STOP_NO_CFI
+                        && backtrace_stop_pc(in trace) == frame_pc(backtrace_frame(in live, 0))
+                ),
+            );
+        },
+        Result::Err(error) => line(inout report, in "no-table-error", error_kind(error)),
+    }
+}
+
+// The kind `table_new` refuses these with, or 0.
+fn refusal(in frame: Slice[u8], in functions: Slice[Function]) -> u64 {
+    match table_new(0, in frame, in functions) {
+        Result::Ok(_) => 0,
+        Result::Err(kind) => kind,
+    }
+}
+
+fn bad_tables(inout report: ChunkSeq[u8]) {
+    let none = ChunkSeq::new[u8]();
+    let mut empty = ChunkSeq::new[Function]();
+    empty.push(function(16, 0));
+    line(
+        inout report,
+        in "empty-range-refused",
+        flag(refusal(in none.as_slice(), in empty.as_slice()) == TABLE_BAD_RANGE),
+    );
+    let mut overlapping = ChunkSeq::new[Function]();
+    overlapping.push(function(16, 16));
+    overlapping.push(function(31, 16));
+    line(
+        inout report,
+        in "overlap-refused",
+        flag(refusal(in none.as_slice(), in overlapping.as_slice()) == TABLE_BAD_RANGE),
+    );
+    // An entry of 8 bytes whose CIE is before the section.
+    let mut broken = ChunkSeq::new[u8]();
+    broken.push(8);
+    for _ in 0..3 {
+        broken.push(0);
+    }
+    broken.push(64);
+    for _ in 0..7 {
+        broken.push(0);
+    }
+    let nothing = ChunkSeq::new[Function]();
+    line(
+        inout report,
+        in "bad-frame-refused",
+        flag(refusal(in broken.as_slice(), in nothing.as_slice()) == TABLE_BAD_FRAME),
+    );
+}
+
+fn deep(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
+    let fiber = planted(inout fibers, evidence, false);
+    line(inout report, in "parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
+    let stack = match fiber_stack(in fibers, fiber) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    match unwind(in stack, ABI_SYSV_X86_64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            walk_frames(inout report, in fibers, fiber, in trace);
+            limits(inout report, in stack, in table, in trace);
+        },
+        Result::Err(error) => line(inout report, in "walk-error", error_kind(error)),
+    }
+    // The walk read a copy, so the fiber resumes as before.
+    let resumed = fiber_resume(inout fibers, fiber, RESUME_VALUE, RESUME_WORD, 0);
+    line(inout report, in "exited", flag(resumed == KIND_EXITED));
+    line(inout report, in "status", fiber_word(in fibers, fiber, WORD_EXIT_STATUS));
+    line(inout report, in "result", fiber_word(in fibers, fiber, WORD_RESULT));
+    line(inout report, in "received", data_word(in fibers, fiber, RECEIVED_AT));
+    let _ = fiber_destroy(inout fibers, fiber);
+}
+
+/// The leaf's frame of a parked fiber: where it resumes and its frame address,
+/// checked against its switch frame and the word that ends the walk.
+fn leaf_frame(inout report: ChunkSeq[u8], in stack: Stack, in table: Table) -> (u64, u64) {
+    match unwind(in stack, ABI_SYSV_X86_64, in table, 1) {
+        Result::Ok(trace) => {
+            let frame = backtrace_frame(in trace, 0);
+            line(
+                inout report,
+                in "above-switch-frame",
+                flag(frame_sp(frame) == stack_saved_sp(in stack) +% 64),
+            );
+            (frame_pc(frame), frame_cfa(frame))
+        },
+        Result::Err(error) => {
+            line(inout report, in "nested-error", error_kind(error));
+            (0, 0)
+        },
+    }
+}
+
+// Parks on the inner handler, then on the outer one, from two call sites of the
+// same frame.
+fn nested(inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
+    let fiber = planted(inout fibers, evidence, true);
+    line(inout report, in "nested-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
+    let first = match fiber_stack(in fibers, fiber) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    let (first_pc, first_cfa) = leaf_frame(inout report, in first, in table);
+    let wrong = fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 0);
+    line(inout report, in "outer-rejected", flag(wrong == KIND_FAULT));
+    let kept = match fiber_stack(in fibers, fiber) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    line(inout report, in "stack-unchanged", flag(same_stacks(in first, in kept)));
+    let inner = fiber_resume(inout fibers, fiber, RESUME_VALUE, FIRST_WORD, 1);
+    line(inout report, in "parked-again", flag(inner == KIND_PARKED));
+    let second = match fiber_stack(in fibers, fiber) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    let (second_pc, second_cfa) = leaf_frame(inout report, in second, in table);
+    line(inout report, in "two-call-sites", flag(first_pc != second_pc));
+    line(inout report, in "same-frame", flag(first_cfa == second_cfa));
+    let outer = fiber_resume(inout fibers, fiber, RESUME_VALUE, SECOND_WORD, 0);
+    line(inout report, in "nested-exited", flag(outer == KIND_EXITED));
+    line(
+        inout report,
+        in "nested-values",
+        flag(
+            data_word(in fibers, fiber, FIRST_AT) == FIRST_WORD
+                && data_word(in fibers, fiber, SECOND_AT) == SECOND_WORD
+        ),
+    );
+    let _ = fiber_destroy(inout fibers, fiber);
+}
+
+fn run() -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[StdFs], Fail[IoError]] {
+    let mut fibers = fibers_new();
+    let mut report = ChunkSeq::new[u8]();
+    let mut effects = ChunkSeq::new[u32]();
+    for _ in 0..HANDLERS {
+        effects.push(EFFECT);
+    }
+    let evidence = evidence_new(inout fibers, in effects.as_slice());
+    let table = planted_table();
+    deep(inout fibers, inout report, evidence, in table);
+    nested(inout fibers, inout report, evidence, in table);
+    bad_tables(inout report);
+    write_stdout(in report.as_slice());
+    let expected = include_str("data/unwind.golden");
+    if report.as_slice().eq(in expected.as_bytes()) {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_MISMATCH,
+    }
+}

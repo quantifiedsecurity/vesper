@@ -1,7 +1,8 @@
 //! Handler clauses over handled bodies that hold sequences: a body left by a
 //! clause that returns without resuming gives its sequences back, and a resumed
-//! body gives them back itself, once. The exit status is the number of the
-//! first case that fails, or 0.
+//! body gives them back itself, once. A performing function is passed a
+//! sequence `in`, `sink` or `inout`. The exit status is the number of the first
+//! case that fails, or 0.
 
 effect Tick {
     fn tick(x: u64) -> u64;
@@ -21,6 +22,11 @@ const ABANDONED_BRANCH_CASE: i32 = 3;
 const WORK_AFTER_RESUME_CASE: i32 = 4;
 const ABANDONED_AFTER_RESUME_CASE: i32 = 5;
 const FAILED_AFTER_RESUME_CASE: i32 = 6;
+const PASSED_CASE: i32 = 7;
+const PASSED_ABANDONED_CASE: i32 = 8;
+const FILLED_CASE: i32 = 9;
+const FILLED_ABANDONED_CASE: i32 = 10;
+const SUNK_INTO_CLOSURE_CASE: i32 = 11;
 
 fn sequence(n: u64) -> ChunkSeq[u64] {
     let mut s = ChunkSeq::new[u64]();
@@ -120,6 +126,90 @@ fn caught_after_resume(x: u64) -> u64 {
     }
 }
 
+// `ELEMENTS` entries, built without a loop: the handled bodies below hold
+// no loop of their own.
+fn unlooped() -> ChunkSeq[u64] {
+    let mut s = ChunkSeq::new[u64]();
+    s.push(0);
+    s.push(1);
+    s.push(2);
+    s
+}
+
+fn lent(in held: ChunkSeq[u64], x: u64) -> u64 eff [Tick] {
+    Tick::tick(x) +% held.len()
+}
+
+fn kept(sink held: ChunkSeq[u64], x: u64) -> u64 eff [Tick] {
+    Tick::tick(x) +% held.len()
+}
+
+fn ignored(sink held: ChunkSeq[u64], x: u64) -> u64 eff [Tick] {
+    Tick::tick(x)
+}
+
+fn handed_on(sink held: ChunkSeq[u64], x: u64) -> u64 eff [Tick] {
+    let first = lent(in held, x);
+    first +% kept(sink held, x)
+}
+
+fn refilled(inout held: ChunkSeq[u64], x: u64) -> u64 eff [Tick] {
+    held = unlooped();
+    held.push(Tick::tick(x));
+    held.len()
+}
+
+fn passed(x: u64) -> u64 {
+    handle Tick in {
+        let held = unlooped();
+        let first = lent(in held, x);
+        let second = kept(sink held, x);
+        let third = ignored(sink unlooped(), x);
+        first +% second +% third +% handed_on(sink unlooped(), x)
+    } with {
+        return value => value,
+        tick(y, resume) => resume(y),
+    }
+}
+
+fn passed_abandoned(x: u64) -> u64 {
+    handle Tick in {
+        handed_on(sink unlooped(), x)
+    } with {
+        return value => value,
+        tick(y, resume) => STOPPED,
+    }
+}
+
+fn filled(x: u64) -> u64 {
+    handle Tick in {
+        let mut held = unlooped();
+        let written = refilled(inout held, x);
+        written +% held.len()
+    } with {
+        return value => value,
+        tick(y, resume) => resume(y),
+    }
+}
+
+fn filled_abandoned(x: u64) -> u64 {
+    handle Tick in {
+        let mut held = unlooped();
+        refilled(inout held, x)
+    } with {
+        return value => value,
+        tick(y, resume) => STOPPED,
+    }
+}
+
+fn measured(sink held: ChunkSeq[u64], in f: fn(u64) -> u64) -> u64 {
+    f(held.len())
+}
+
+fn sunk_into_closure(x: u64) -> u64 {
+    measured(sink unlooped(), |n| n +% x)
+}
+
 fn main() -> i32 {
     if abandoned(1) != STOPPED {
         return ABANDONED_CASE;
@@ -138,6 +228,21 @@ fn main() -> i32 {
     }
     if caught_after_resume(1) != STOPPED {
         return FAILED_AFTER_RESUME_CASE;
+    }
+    if passed(1) != (1 +% ELEMENTS) *% 2 +% 1 +% (1 +% ELEMENTS) *% 2 {
+        return PASSED_CASE;
+    }
+    if passed_abandoned(1) != STOPPED {
+        return PASSED_ABANDONED_CASE;
+    }
+    if filled(1) != (ELEMENTS +% 1) *% 2 {
+        return FILLED_CASE;
+    }
+    if filled_abandoned(1) != STOPPED {
+        return FILLED_ABANDONED_CASE;
+    }
+    if sunk_into_closure(1) != ELEMENTS +% 1 {
+        return SUNK_INTO_CLOSURE_CASE;
     }
     0
 }

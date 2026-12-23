@@ -6,16 +6,18 @@ abbrev Visitor (S : Type) := S → UInt32 → Bool → UInt8 → Value × S
 
 variable {S : Type} (read : ReadExpr) (project : ExprNode → Option Value)
   (fallback : ExprNode → UInt32) (method : UInt32 → UInt32 → UInt32)
-  (step : Visitor S) (absent : UInt32) (s : S) (e : ExprNode) (ghost sealed : Bool)
+  (associated : UInt32 → UInt32) (step : Visitor S) (absent : UInt32) (s : S) (e : ExprNode) (ghost sealed : Bool)
 
 /-- A receiver consumes one parameter only on a successful method search.
-An unsealed miss visits the callee precisely once, retaining its flow. -/
+An unsealed miss visits the callee precisely once, retaining its flow. A
+plain name that is not itself callable is looked up as an associated path. -/
 def finish (id : UInt32) : (UInt32 × UInt64 × Value) × S :=
   if id = absent then
     if sealed then ((absent, (0 : UInt64), plain absent 0), s)
     else
       let (value, next) := step s e.a ghost inPass
-      ((value.callable, (0 : UInt64), value), next)
+      ((if value.callable = absent ∧ (read e.a).kind = exprNameTag then associated (read e.a).a
+        else value.callable, (0 : UInt64), value), next)
   else ((id, 1, plain absent 0), s)
 
 def candidate (target : ExprNode) : UInt32 :=
@@ -27,31 +29,34 @@ def candidate (target : ExprNode) : UInt32 :=
   else absent
 
 theorem resolve_exact :
-    Vesper.resolve read project fallback method step absent s e ghost sealed =
-      finish step absent s e ghost sealed (candidate read project fallback method absent (read e.a)) := by
+    Vesper.resolve read project fallback method associated step absent s e ghost sealed =
+      finish read associated step absent s e ghost sealed
+        (candidate read project fallback method absent (read e.a)) := by
   by_cases tag : (read e.a).kind = exprFieldTag
   · unfold exprFieldTag at tag
     cases loc : project (read (read e.a).a) with
-    | none => cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+    | none => cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
         Id.run, pure, tag, loc]
     | some value =>
       by_cases known : value.name = absent
       · by_cases hit : method (fallback (read (read e.a).a)) (read e.a).b = absent <;>
-          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
             Id.run, pure, tag, loc, known, hit]
       · by_cases hit : method value.name (read e.a).b = absent <;>
-          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
             Id.run, pure, tag, loc, known, hit]
   · unfold exprFieldTag at tag
-    cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+    cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
       Id.run, pure, tag]
+    by_cases missed : (step s e.a ghost 0).1.callable = absent <;>
+      by_cases plain : (read e.a).kind = 2 <;> simp [missed, plain]
 
 def capsuleCall (target : ExprNode) (sealName openName : UInt32) : Bool :=
   decide (target.kind = exprNameTag ∧ target.a ≠ absent ∧ (target.a = sealName ∨ target.a = openName))
 
 theorem call_exact (sealName openName : UInt32) :
-    dispatch_call read project fallback method step absent s sealName openName e ghost =
-      Vesper.resolve read project fallback method step absent s e ghost
+    dispatch_call read project fallback method associated step absent s sealName openName e ghost =
+      Vesper.resolve read project fallback method associated step absent s e ghost
         (capsuleCall absent (read e.a) sealName openName) := by
   by_cases tag : (read e.a).kind = exprNameTag
   · unfold exprNameTag at tag
@@ -67,12 +72,13 @@ theorem call_exact (sealName openName : UInt32) :
     simp [dispatch_call, capsuleCall, exprNameTag, Id.run, pure, tag]
 
 theorem named_call (sealName openName : UInt32) (tag : (read e.a).kind = exprNameTag) :
-    dispatch_call read project fallback method step absent s sealName openName e ghost =
+    dispatch_call read project fallback method associated step absent s sealName openName e ghost =
       if (read e.a).a ≠ absent ∧ ((read e.a).a = sealName ∨ (read e.a).a = openName) then
         ((absent, (0 : UInt64), plain absent 0), s)
       else
         let (value, next) := step s e.a ghost inPass
-        ((value.callable, (0 : UInt64), value), next) := by
+        ((if value.callable = absent then associated (read e.a).a else value.callable,
+          (0 : UInt64), value), next) := by
   rw [call_exact, resolve_exact]
   simp [candidate, capsuleCall, tag, exprNameTag, exprFieldTag, finish]
 
@@ -104,8 +110,8 @@ theorem registered_call (sealName openName : UInt32)
     let lookup := fun o key => method_row impls types lists pool functions o key absent
     let id := firstUsable (spelledImpl impls types lists pool functions (GraphRun.checkerText t)
       receiver name absent) absent 0 impls.size
-    dispatch_call read project fallback lookup step absent s sealName openName e ghost =
-      finish step absent s e ghost false id := by
+    dispatch_call read project fallback lookup associated step absent s sealName openName e ghost =
+      finish read associated step absent s e ghost false id := by
   dsimp only
   rw [call_exact, resolve_exact]
   have found := registered_method absent lists pool impls types functions t reg _ _ receiver name
@@ -147,8 +153,9 @@ theorem path_dispatch (sealName openName : UInt32) (exprs : Array ExprNode) (loc
     let chosen := match receiverPlace actual locals keys root with
       | none => absent
       | some v => method (if v.name = absent then expected else v.name) target.b
-    dispatch_call (receiver_expr exprs) place fallback method step absent s sealName openName e ghost =
-      finish step absent s e ghost false chosen := by
+    dispatch_call (receiver_expr exprs) place fallback method associated step absent s sealName openName
+        e ghost =
+      finish (receiver_expr exprs) associated step absent s e ghost false chosen := by
   have loc := (initialized_place adts variants fields lists pool absent typed annotation rows types
     base mentions facts exprs locals cut variant adt projectCut binderCut p extra fitAdt path).1
   have owner := (self_projection adts variants fields lists pool absent impls types exprs

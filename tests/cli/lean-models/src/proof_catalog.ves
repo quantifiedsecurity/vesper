@@ -1,0 +1,164 @@
+// Inventory the named public statements. Lean's projection also has roots
+// generated during elaboration, which the audit adds to this source list.
+use @vesper-std/bytes::ascii::{
+    CLOSE_BRACKET,
+    COLON,
+    DOT,
+    NEWLINE,
+    OPEN_BRACE,
+    OPEN_BRACKET,
+    OPEN_PAREN,
+};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/intern::Interner;
+use @vesper-test/lean-audit::names::{blank, code, first_word};
+use self::proof_fields::{identifier, unique};
+
+const NAMESPACE: Str = "namespace ";
+const SECTION: Str = "section";
+const SECTION_NAME: Str = "section ";
+const NONCOMPUTABLE: Str = "noncomputable section";
+const MUTUAL: Str = "mutual";
+const END: Str = "end";
+const NAMED_END: Str = "end ";
+const ATTRIBUTE: Str = "@[";
+const PROTECTED: Str = "protected ";
+const THEOREM: Str = "theorem ";
+const THEOREM_WORD: Str = "theorem";
+const LEMMA_WORD: Str = "lemma";
+const LEVEL_NAMESPACE: Str = "Vesper.Lean4LeanLevel42.";
+const NAMES_NAMESPACE: Str = "Vesper.Lean4LeanNames42.";
+const RESOURCE_NAMESPACE: Str = "Vesper.ResourceModel42.";
+const LEVEL_MODULE: Str = "Lean4LeanLevel42";
+const NAMES_MODULE: Str = "Lean4LeanNames42";
+const RESOURCE_MODULE: Str = "ResourceModel42";
+
+pub fn authored(in module: Str) -> bool {
+    starts_with(in module.as_bytes(), in LEVEL_MODULE.as_bytes())
+        || starts_with(in module.as_bytes(), in NAMES_MODULE.as_bytes())
+        || starts_with(in module.as_bytes(), in RESOURCE_MODULE.as_bytes())
+}
+
+pub fn skip(in line: Slice[u8], from: u64) -> u64 {
+    let mut i = from;
+    while i < line.len() && blank(line.try_get(i).unwrap_or(0)) {
+        i = i +% 1;
+    }
+    i
+}
+
+fn unsupported(in line: Slice[u8]) -> bool {
+    let mut i = skip(in line, 0);
+    while i < line.len() {
+        let end = i +% first_word(in line[i..line.len()]);
+        let word = line[i..end];
+        if word.eq(in THEOREM_WORD.as_bytes()) || word.eq(in LEMMA_WORD.as_bytes()) {
+            return true;
+        }
+        i = skip(in line, end);
+    }
+    false
+}
+
+fn record(
+    inout roots: Interner,
+    in prefix: Slice[u8],
+    in suffix: Slice[u8],
+    resource: bool,
+) -> bool {
+    let mut n: u64 = 0;
+    for c in suffix {
+        if blank(c) || c == OPEN_PAREN || c == OPEN_BRACE || c == COLON || c == OPEN_BRACKET {
+            break;
+        }
+        n = n +% 1;
+    }
+    if !identifier(in suffix[0..n]) {
+        return false;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    qualified.extend(in prefix);
+    qualified.extend(in suffix[0..n]);
+    let bytes = qualified.as_slice();
+    let valid = if resource {
+        starts_with(in bytes, in RESOURCE_NAMESPACE.as_bytes())
+    } else {
+        starts_with(in bytes, in LEVEL_NAMESPACE.as_bytes())
+            || starts_with(in bytes, in NAMES_NAMESPACE.as_bytes())
+    };
+    let name = match String::from_utf8(in bytes) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    valid && unique(inout roots, in name.as_str())
+}
+
+struct Scope {
+    prefix: ChunkSeq[u8],
+    lengths: ChunkSeq[u64],
+}
+
+fn command(inout state: Scope, inout roots: Interner, in line: Slice[u8], resource: bool) -> bool {
+    let mut i = skip(in line, 0);
+    let mut end = line.len();
+    while end > i && blank(line.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    while starts_with(in line[i..end], in ATTRIBUTE.as_bytes()) {
+        i = match line[i..end].find_byte(CLOSE_BRACKET) {
+            Option::Some(close) => skip(in line[0..end], i +% close +% 1),
+            Option::None => return false,
+        };
+    }
+    let words = line[i..end];
+    if starts_with(in words, in NAMESPACE.as_bytes()) {
+        let start = skip(in words, NAMESPACE.len());
+        let rest = words[start..words.len()];
+        let name = rest[0..first_word(in rest)];
+        if !identifier(in name) {
+            return false;
+        }
+        state.lengths.push(state.prefix.len());
+        state.prefix.extend(in name);
+        state.prefix.push(DOT);
+    } else if words.eq(in SECTION.as_bytes())
+        || starts_with(in words, in SECTION_NAME.as_bytes())
+        || words.eq(in NONCOMPUTABLE.as_bytes())
+        || words.eq(in MUTUAL.as_bytes())
+    {
+        state.lengths.push(state.prefix.len());
+    } else if words.eq(in END.as_bytes()) || starts_with(in words, in NAMED_END.as_bytes()) {
+        match state.lengths.pop() {
+            Option::Some(len) => state.prefix.truncate(len),
+            Option::None => return false,
+        }
+    } else {
+        if starts_with(in words, in PROTECTED.as_bytes()) {
+            i = i +% PROTECTED.len();
+        }
+        if starts_with(in line[i..end], in THEOREM.as_bytes()) {
+            let start = skip(in line[0..end], i +% THEOREM.len());
+            return record(inout roots, in state.prefix.as_slice(), in line[start..end], resource);
+        }
+        return !unsupported(in words);
+    }
+    true
+}
+
+pub fn declarations(inout roots: Interner, in raw: Slice[u8], resource: bool) -> bool {
+    let source = match code(in raw) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    let bytes = source.as_slice();
+    let mut state = Scope { prefix: ChunkSeq::new[u8](), lengths: ChunkSeq::new[u64]() };
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        let end = i +% bytes[i..bytes.len()].find_byte(NEWLINE).unwrap_or(bytes.len() -% i);
+        if !command(inout state, inout roots, in bytes[i..end], resource) {
+            return false;
+        }
+        i = end +% 1;
+    }
+    state.lengths.is_empty()
+}

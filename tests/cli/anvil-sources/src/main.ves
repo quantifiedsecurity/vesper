@@ -1,0 +1,130 @@
+// Require the recorded number of tests without pinning line numbers or
+// other report details that change when code moves in a source file.
+use @vesper-std/env::var;
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper/json-doc::json::{
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    root,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SUITES: u64 = 32;
+const FUEL: Str = "fuel";
+const FUEL_FLAG: Str = "--fuel";
+const UNAVAILABLE: Str = "unavailable";
+const UNAVAILABLE_MESSAGE: Str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
+const SOURCE: Str = "source";
+const TOTAL: Str = "total";
+const PASSED: Str = "passed";
+const TEST: Str = "test";
+const JSON_FLAG: Str = "--json";
+const NO_CACHE: Str = "--no-cache";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILED: u64 = 1;
+const CLI_FAILURE: i64 = 1;
+
+fn run_source(
+    in compiler: Str,
+    in repo: Str,
+    in source: Str,
+    count: u64,
+    in fuel: Str,
+    unavailable: bool,
+) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in TEST) != Result::Ok(())
+        || add_arg(inout spec, in source) != Result::Ok(())
+        || add_arg(inout spec, in JSON_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in NO_CACHE) != Result::Ok(())
+        || (!fuel.is_empty()
+            && (add_arg(inout spec, in FUEL_FLAG) != Result::Ok(())
+                || add_arg(inout spec, in fuel) != Result::Ok(())))
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    if output.truncated || !status.exited {
+        return false;
+    }
+    // An unavailable suite must report the specific engine refusal.
+    // An unrelated diagnostic, failure to launch, or timeout fails the test.
+    if unavailable {
+        return status.code == CLI_FAILURE
+            && output.stdout_bytes.is_empty()
+            && output.stderr_bytes.as_slice().eq(in UNAVAILABLE_MESSAGE.as_bytes());
+    }
+    if status.code != 0 {
+        return false;
+    }
+    let report = parse(in output.stdout_bytes.as_slice());
+    !failed(in report)
+        && is_true(in report, field(in report, root(in report), in PASSED))
+        && u64_value(in report, field(in report, root(in report), in TOTAL)) == Option::Some(count)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let doc = parse(in include_str("data/suites.golden").as_bytes());
+    if failed(in doc) || items(in doc, root(in doc)) != SUITES {
+        return FAILED;
+    }
+    for i in 0..SUITES {
+        let row = item(in doc, root(in doc), i);
+        let count = match u64_value(in doc, field(in doc, row, in TOTAL)) {
+            Option::Some(count) => count,
+            Option::None => return FAILED,
+        };
+        let (start, end) = string_span(in doc, field(in doc, row, in SOURCE));
+        let source = match String::from_utf8(in doc.pool.as_slice()[start..end]) {
+            Option::Some(source) => source,
+            Option::None => return FAILED,
+        };
+        let (a, b) = string_span(in doc, field(in doc, row, in FUEL));
+        let fuel = match String::from_utf8(in doc.pool.as_slice()[a..b]) {
+            Option::Some(value) => value,
+            Option::None => return FAILED,
+        };
+        let unavailable = is_true(in doc, field(in doc, row, in UNAVAILABLE));
+        if count == 0
+            || !run_source(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in source.as_str(),
+                count,
+                in fuel.as_str(),
+                unavailable,
+            )
+        {
+            return i + 1;
+        }
+    }
+    0
+}

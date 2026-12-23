@@ -43,14 +43,15 @@ const LOCATION_FPCR: u64 = 67;
 const LOCATION_FPSR: u64 = 68;
 const LOCATION_PKRU: u64 = 69;
 const LOCATION_DIT: u64 = 70;
-const LOCATIONS: u64 = 71;
+const LOCATION_POR: u64 = 71;
+const LOCATIONS: u64 = 72;
 // Not a register: whether the stack's alignment on entry is known.
-const LOCATION_ALIGNED: u64 = 71;
-const REGISTER_CELLS: u64 = 72;
+const LOCATION_ALIGNED: u64 = 72;
+const REGISTER_CELLS: u64 = 73;
 // Stored slots a routine's state keeps at once.
 const SLOTS: u64 = 64;
 const STRIDE: u64 = REGISTER_CELLS + SLOTS;
-const NAMED_STATES: Str = "flags mxcsr fcw fpcr fpsr pkru dit";
+const NAMED_STATES: Str = "flags mxcsr fcw fpcr fpsr pkru dit por_el0";
 
 const X86_RAX: u64 = 0;
 const X86_RSP: u64 = 4;
@@ -742,7 +743,7 @@ fn named_operand(arch: u64, in text: Slice[u8], in op: Operand) -> u64 {
     }
 }
 
-const X86_ARITHMETIC: Str = "add or adc sbb and sub xor";
+const X86_ARITHMETIC: Str = "add or adc sbb and sub xor shl";
 const X86_MOVES: Str = "mov lea movaps movups movdqa movdqu pop";
 const X86_FLAG_TESTS: Str = "cmp test";
 const A64_WRITERS: Str = "mov movk mrs add sub ldr adr adrp";
@@ -752,6 +753,13 @@ const A64_BARRIERS: Str = "dmb dsb isb msr brk";
 
 fn writes_of_word(target: u64, in word: Str) -> Set {
     set_of_list(target, in word)
+}
+
+// Whether an `mrs` reads `rndr`, which also sets the flags: `Z` when the
+// generator had no word ready.
+fn reads_random(in text: Slice[u8], in ins: Instruction) -> bool {
+    let source = op_at(in ins, 1);
+    source.kind == OPERAND_SYM && is_text(in text[source.start..source.end], in "rndr")
 }
 
 // What the instruction writes, apart from what `call`, `push`, `pop` and a
@@ -780,13 +788,20 @@ fn writes(target: u64, in text: Slice[u8], in ins: Instruction) -> Set {
             only(LOCATION_FCW)
         } else if is_text(in name, in "cpuid") {
             writes_of_word(target, in "rax rbx rcx rdx")
-        } else if is_text(in name, in "rdtsc") || is_text(in name, in "rdpkru") {
+        } else if is_text(in name, in "rdtsc")
+            || is_text(in name, in "rdpkru")
+            || is_text(in name, in "rdpmc")
+        {
             writes_of_word(target, in "rax rdx")
+        } else if is_text(in name, in "rdrand") {
+            union(destination, only(LOCATION_FLAGS))
         } else if is_text(in name, in "wrpkru") {
             only(LOCATION_PKRU)
         } else {
             no_registers()
         }
+    } else if is_text(in name, in "mrs") && reads_random(in text, in ins) {
+        union(destination, only(LOCATION_FLAGS))
     } else if place_of(in name, in A64_WRITERS) != NOT_FOUND {
         destination
     } else if is_text(in name, in "ldp") {
@@ -1279,6 +1294,9 @@ fn step_a64(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
         let source = named_operand(arch, in text, in second);
         let held = value(in state.as_slice(), source);
         assign(inout state, destination, held);
+        if reads_random(in text, in ins) {
+            dirty(inout state, LOCATION_FLAGS);
+        }
     } else if is_text(in name, in "msr") {
         let system = named_operand(arch, in text, in first);
         let source = register_location(arch, in second);
@@ -1671,7 +1689,7 @@ const X86_CARRY_USERS: Str = "adc sbb";
 const DIVISIONS: Str = "div idiv udiv sdiv";
 const COPIES: Str = "mov movaps movups movdqa movdqu msr";
 // Instructions whose result no ledger role vouches for.
-const UNVOUCHED: Str = "pop mrs rdtsc rdpkru cpuid";
+const UNVOUCHED: Str = "pop mrs rdtsc rdpkru cpuid rdpmc rdrand";
 // Every register of one half of a `Set`.
 const ALL_BITS: u64 = 18446744073709551615;
 

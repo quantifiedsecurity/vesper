@@ -1,0 +1,531 @@
+//! The walk of a parked stack. The saved switch frame gives the callee-saved
+//! registers, the stack pointer and where the parking function resumes: the
+//! park entry has no frame of its own. Each step then finds the caller through
+//! the unwind information of the address the frame resumes at, computing the
+//! frame address and the caller's registers from the stack copy.
+//!
+//! The walk ends at the first address nothing covers, at a zero return address,
+//! at the base of the fiber's stack or at the frame limit. Given the
+//! scheduler's stack it crosses the switch at the base of the fiber's stack.
+
+use self::abi::{
+    WORD_BYTES,
+    XMM_BYTES,
+    general_count,
+    known_abi,
+    register_bytes,
+    register_count,
+    register_index,
+    register_number,
+    return_offset,
+    saved_offset,
+    stack_register,
+    switch_frame_bytes,
+    vector_count,
+};
+use self::cfi::{
+    CFA_EXPRESSION,
+    CFA_REGISTER,
+    CFI_MALFORMED,
+    Fde,
+    RULE_EXPRESSION,
+    RULE_OFFSET,
+    RULE_REGISTER,
+    RULE_SAME_VALUE,
+    RULE_UNDEFINED,
+    RULE_VALUE_OFFSET,
+    Row,
+    Section,
+    find_fde,
+    row_at,
+    row_cfa_expression,
+    row_cfa_kind,
+    row_cfa_offset,
+    row_cfa_register,
+    row_rule,
+    section_copy,
+};
+use self::compact::compact_step;
+use self::cursor::{Caller, Cursor, check_cfa, load_register, load_word, no_caller};
+use self::error::{
+    ERROR_CFI,
+    ERROR_TRUNCATED,
+    ERROR_UNREADABLE,
+    ERROR_UNSUPPORTED,
+    ERROR_WRONG_ABI,
+    UnwindError,
+    unwind_error,
+};
+use self::expr::{LOCATION_ADDRESS, LOCATION_REGISTER, evaluate, frame_register};
+use self::host::{FORMAT_ELF, FORMAT_MACH_O, FORMAT_NONE, FORMAT_PE};
+use self::pe::pe_step;
+use self::regs::{
+    Registers,
+    register_high,
+    register_known,
+    register_low,
+    register_set,
+    registers_copy,
+    registers_new,
+};
+use self::stack::{Stack, stack_read};
+use self::table::{Table, function_at};
+
+/// The next return address is covered by nothing; `stop_pc` is it.
+pub const STOP_NO_CFI: u64 = 1;
+/// A zero return address, or the base of the fiber's stack.
+pub const STOP_END: u64 = 2;
+/// The most frames asked for were recovered.
+pub const STOP_FRAME_LIMIT: u64 = 3;
+
+// Past the start of `fiber_main`, the return address of its call of the entry
+// is within this many bytes on every ABI.
+const FIBER_MAIN_BYTES: u64 = 64;
+const REGISTER_WORDS: u64 = 3;
+
+/// One recovered frame.
+pub copy struct Frame {
+    /// Where the frame resumes (frame 0: the park call site).
+    pc: u64,
+    /// The stack pointer while the frame runs that call.
+    sp: u64,
+    /// The frame address: the stack pointer of its caller.
+    cfa: u64,
+    /// The first address of the frame's function.
+    function: u64,
+}
+
+/// A recovered call chain, innermost first.
+pub struct Backtrace {
+    abi: u64,
+    frames: ChunkSeq[Frame],
+    /// Per frame, the tracked registers as known, low and high words.
+    registers: ChunkSeq[u64],
+    stop: u64,
+    stop_pc: u64,
+}
+
+pub fn backtrace_length(in trace: Backtrace) -> u64 {
+    trace.frames.len()
+}
+
+pub fn backtrace_stop(in trace: Backtrace) -> u64 {
+    trace.stop
+}
+
+pub fn backtrace_stop_pc(in trace: Backtrace) -> u64 {
+    trace.stop_pc
+}
+
+pub fn backtrace_frame(in trace: Backtrace, index: u64) -> Frame {
+    match trace.frames.try_get(index) {
+        Option::Some(found) => found,
+        Option::None => Frame { pc: 0, sp: 0, cfa: 0, function: 0 },
+    }
+}
+
+pub fn frame_pc(frame: Frame) -> u64 {
+    frame.pc
+}
+
+pub fn frame_sp(frame: Frame) -> u64 {
+    frame.sp
+}
+
+pub fn frame_cfa(frame: Frame) -> u64 {
+    frame.cfa
+}
+
+pub fn frame_function(frame: Frame) -> u64 {
+    frame.function
+}
+
+fn stored(in trace: Backtrace, frame: u64, index: u64, part: u64) -> u64 {
+    let stride = register_count(trace.abi) *% REGISTER_WORDS;
+    trace.registers.try_get(frame *% stride +% index *% REGISTER_WORDS +% part).unwrap_or(0)
+}
+
+/// The register with DWARF number `number` as frame `frame` sees it: its low
+/// and high words, or `None` when it is not tracked or not known.
+pub fn backtrace_register(in trace: Backtrace, frame: u64, number: u64) -> Option[(u64, u64)] {
+    let index = register_index(trace.abi, number);
+    if frame >= trace.frames.len() || index >= register_count(trace.abi) {
+        return Option::None;
+    }
+    if stored(in trace, frame, index, 0) == 0 {
+        return Option::None;
+    }
+    Option::Some((stored(in trace, frame, index, 1), stored(in trace, frame, index, 2)))
+}
+
+// The frame a switch frame at the start of `stack` resumes.
+fn switch_cursor(in stack: Stack, abi: u64, index: u64) -> Result[Cursor, UnwindError] {
+    if !known_abi(abi) {
+        return Result::Err(unwind_error(ERROR_WRONG_ABI, index, abi));
+    }
+    let bytes = switch_frame_bytes(abi);
+    let sp = stack.saved_sp +% bytes;
+    if sp < stack.saved_sp || stack.bytes.len() < bytes || sp > stack.top {
+        return Result::Err(unwind_error(ERROR_TRUNCATED, index, 0));
+    }
+    let pc = match load_word(in stack, stack.saved_sp +% return_offset(abi), index) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut registers = registers_new(register_count(abi));
+    for slot in 0..register_count(abi) {
+        let address = stack.saved_sp +% saved_offset(abi, slot);
+        match load_register(inout registers, abi, slot, in stack, address, index) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    Result::Ok(Cursor { abi, index, sp, pc, registers })
+}
+
+/// A recovered value: whether it is known and its words.
+copy struct Value {
+    known: bool,
+    low: u64,
+    high: u64,
+}
+
+fn unknown() -> Value {
+    Value { known: false, low: 0, high: 0 }
+}
+
+fn scalar(low: u64) -> Value {
+    Value { known: true, low, high: 0 }
+}
+
+// The value register `number` has in the frame at `cursor`.
+fn current(in cursor: Cursor, number: u64) -> Value {
+    if number == stack_register(cursor.abi) {
+        return scalar(cursor.sp);
+    }
+    let index = register_index(cursor.abi, number);
+    if index >= register_count(cursor.abi) || !register_known(in cursor.registers, index) {
+        return unknown();
+    }
+    Value {
+        known: true,
+        low: register_low(in cursor.registers, index),
+        high: register_high(in cursor.registers, index),
+    }
+}
+
+fn load_value(in stack: Stack, address: u64, width: u64, frame: u64) -> Result[Value, UnwindError] {
+    let low = match load_word(in stack, address, frame) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut high = 0u64;
+    if width == XMM_BYTES {
+        high = match load_word(in stack, address +% WORD_BYTES, frame) {
+            Result::Ok(value) => value,
+            Result::Err(error) => return Result::Err(error),
+        };
+    }
+    Result::Ok(Value { known: true, low, high })
+}
+
+// What an expression of a row names. With `load`, an address is read from the
+// stack at `width`; without, it is the value itself.
+fn expression(
+    in section: Section,
+    at: u64,
+    length: u64,
+    in cursor: Cursor,
+    in stack: Stack,
+    has_cfa: bool,
+    cfa: u64,
+    load: bool,
+    width: u64,
+) -> Result[Value, UnwindError] {
+    let code = section_copy(in section, at, length);
+    let found = evaluate(
+        in code.as_slice(),
+        cursor.abi,
+        cursor.sp,
+        in cursor.registers,
+        in stack,
+        has_cfa,
+        cfa,
+    );
+    if found.error != 0 {
+        return Result::Err(unwind_error(found.error, cursor.index, found.detail));
+    }
+    if found.location == LOCATION_ADDRESS {
+        if load {
+            return load_value(in stack, found.word, width, cursor.index);
+        }
+        return Result::Ok(scalar(found.word));
+    }
+    if found.location == LOCATION_REGISTER {
+        let value = current(in cursor, found.word);
+        if !value.known {
+            return Result::Err(unwind_error(ERROR_UNSUPPORTED, cursor.index, found.word));
+        }
+        return Result::Ok(value);
+    }
+    Result::Ok(scalar(found.word))
+}
+
+// The value the caller has in the register `number`, whose rule is in `row` at
+// `slot`.
+fn recover(
+    in section: Section,
+    in row: Row,
+    slot: u64,
+    number: u64,
+    width: u64,
+    cfa: u64,
+    in cursor: Cursor,
+    in stack: Stack,
+) -> Result[Value, UnwindError] {
+    let (kind, operand, length) = row_rule(in row, slot);
+    if kind == RULE_UNDEFINED || kind == RULE_SAME_VALUE {
+        return Result::Ok(current(in cursor, number));
+    }
+    if kind == RULE_OFFSET {
+        return load_value(in stack, cfa +% operand, width, cursor.index);
+    }
+    if kind == RULE_VALUE_OFFSET {
+        return Result::Ok(scalar(cfa +% operand));
+    }
+    if kind == RULE_REGISTER {
+        return Result::Ok(current(in cursor, operand));
+    }
+    let load = kind == RULE_EXPRESSION;
+    expression(in section, operand, length, in cursor, in stack, true, cfa, load, width)
+}
+
+// The caller of the frame at `cursor`, by the DWARF rows of `fde`.
+fn dwarf_step(
+    in section: Section,
+    fde: Fde,
+    in cursor: Cursor,
+    in stack: Stack,
+) -> Result[Caller, UnwindError] {
+    let abi = cursor.abi;
+    let frame = cursor.index;
+    let (row, status) = row_at(in section, fde, abi, cursor.pc -% 1);
+    if status != 0 {
+        let kind = if status == CFI_MALFORMED {
+            ERROR_CFI
+        } else {
+            ERROR_UNSUPPORTED
+        };
+        return Result::Err(unwind_error(kind, frame, 0));
+    }
+    let rule = row_cfa_kind(in row);
+    let mut cfa = 0u64;
+    if rule == CFA_REGISTER {
+        let register = row_cfa_register(in row);
+        cfa = match frame_register(abi, cursor.sp, in cursor.registers, register) {
+            Option::Some(value) => value +% row_cfa_offset(in row),
+            Option::None => return Result::Err(unwind_error(ERROR_UNSUPPORTED, frame, register)),
+        };
+    } else if rule == CFA_EXPRESSION {
+        let (at, length) = row_cfa_expression(in row);
+        cfa = match expression(in section, at, length, in cursor, in stack, false, 0, false, 0) {
+            Result::Ok(value) => value.low,
+            Result::Err(error) => return Result::Err(error),
+        };
+    } else {
+        return Result::Err(unwind_error(ERROR_UNSUPPORTED, frame, 0));
+    }
+    match check_cfa(in stack, cursor.sp, cfa, frame) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    let mut registers = registers_new(register_count(abi));
+    for slot in 0..register_count(abi) {
+        let number = register_number(abi, slot);
+        let width = register_bytes(abi, slot);
+        match recover(in section, in row, slot, number, width, cfa, in cursor, in stack) {
+            Result::Ok(value) => {
+                if value.known {
+                    register_set(inout registers, slot, value.low, value.high);
+                }
+            },
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    // The return address's rule is past the registers'. Without one it is
+    // unknown, which ends the walk.
+    let slot = register_count(abi);
+    let (kind, _, _) = row_rule(in row, slot);
+    let mut pc = 0u64;
+    if kind != RULE_UNDEFINED && kind != RULE_SAME_VALUE {
+        match recover(in section, in row, slot, 0, WORD_BYTES, cfa, in cursor, in stack) {
+            Result::Ok(value) => {
+                if value.known {
+                    pc = value.low;
+                }
+            },
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    Result::Ok(Caller { found: true, start: fde.start, pc, cfa, registers })
+}
+
+fn host_step(in table: Table, in cursor: Cursor, in stack: Stack) -> Result[Caller, UnwindError] {
+    let address = cursor.pc -% 1;
+    let format = table.host.format;
+    if format == FORMAT_NONE || address < table.host.text_low || address >= table.host.text_high {
+        return Result::Ok(no_caller(cursor.abi));
+    }
+    if format == FORMAT_PE {
+        return pe_step(
+            table.host.base,
+            in table.host.pe_functions,
+            in table.host.pe_data,
+            address,
+            in cursor,
+            in stack,
+        );
+    }
+    if format == FORMAT_MACH_O {
+        match compact_step(
+            in table.host.compact.bytes.as_slice(),
+            address -% table.host.base,
+            in cursor,
+            in stack,
+        ) {
+            Result::Ok(caller) => {
+                if caller.found {
+                    return Result::Ok(caller);
+                }
+            },
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    match find_fde(in table.host.eh_entries, address) {
+        Option::Some(fde) => dwarf_step(in table.host.eh, fde, in cursor, in stack),
+        Option::None => Result::Ok(no_caller(cursor.abi)),
+    }
+}
+
+fn caller_of(in table: Table, in cursor: Cursor, in stack: Stack) -> Result[Caller, UnwindError] {
+    let address = cursor.pc -% 1;
+    if function_at(in table, address).is_none() {
+        return host_step(in table, in cursor, in stack);
+    }
+    match find_fde(in table.entries, address) {
+        Option::Some(fde) => dwarf_step(in table.generated, fde, in cursor, in stack),
+        Option::None => Result::Err(unwind_error(ERROR_CFI, cursor.index, address)),
+    }
+}
+
+fn record(inout trace.{frames, registers}: Backtrace, in cursor: Cursor, cfa: u64, function: u64) {
+    trace.frames.push(Frame { pc: cursor.pc, sp: cursor.sp, cfa, function });
+    for slot in 0..register_count(cursor.abi) {
+        let known = register_known(in cursor.registers, slot);
+        trace.registers.push(if known { 1 } else { 0 });
+        trace.registers.push(register_low(in cursor.registers, slot));
+        trace.registers.push(register_high(in cursor.registers, slot));
+    }
+}
+
+fn at_fiber_base(in table: Table, pc: u64) -> bool {
+    table.fiber_main != 0 && pc > table.fiber_main && pc -% table.fiber_main < FIBER_MAIN_BYTES
+}
+
+fn walk(
+    in stack: Stack,
+    abi: u64,
+    in table: Table,
+    max_frames: u64,
+    has_scheduler: bool,
+    in scheduler: Stack,
+) -> Result[Backtrace, UnwindError] {
+    let mut cursor = match switch_cursor(in stack, abi, 0) {
+        Result::Ok(found) => found,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut trace = Backtrace {
+        abi,
+        frames: ChunkSeq::new[Frame](),
+        registers: ChunkSeq::new[u64](),
+        stop: STOP_END,
+        stop_pc: 0,
+    };
+    let mut crossed = false;
+    loop {
+        if cursor.pc == 0 {
+            break;
+        }
+        if trace.frames.len() == max_frames {
+            trace.stop = STOP_FRAME_LIMIT;
+            break;
+        }
+        // Only the fiber's own main function joins the two stacks: the
+        // scheduler's stack pointer in a parked context is stale.
+        if !crossed && at_fiber_base(in table, cursor.pc) {
+            if !has_scheduler {
+                break;
+            }
+            crossed = true;
+            cursor = match switch_cursor(in scheduler, abi, trace.frames.len()) {
+                Result::Ok(found) => found,
+                Result::Err(error) => return Result::Err(error),
+            };
+            continue;
+        }
+        let step = if crossed {
+            caller_of(in table, in cursor, in scheduler)
+        } else {
+            caller_of(in table, in cursor, in stack)
+        };
+        let caller = match step {
+            Result::Ok(found) => found,
+            Result::Err(error) => return Result::Err(error),
+        };
+        if !caller.found {
+            trace.stop = STOP_NO_CFI;
+            trace.stop_pc = cursor.pc;
+            break;
+        }
+        let checked = if crossed {
+            check_cfa(in scheduler, cursor.sp, caller.cfa, cursor.index)
+        } else {
+            check_cfa(in stack, cursor.sp, caller.cfa, cursor.index)
+        };
+        match checked {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+        record(inout trace, in cursor, caller.cfa, caller.start);
+        cursor = Cursor {
+            abi,
+            index: cursor.index +% 1,
+            sp: caller.cfa,
+            pc: caller.pc,
+            registers: registers_copy(in caller.registers),
+        };
+    }
+    Result::Ok(trace)
+}
+
+/// Walk a parked stack of `abi`, at most `max_frames` frames.
+pub fn unwind(
+    in stack: Stack,
+    abi: u64,
+    in table: Table,
+    max_frames: u64,
+) -> Result[Backtrace, UnwindError] {
+    walk(in stack, abi, in table, max_frames, false, in stack)
+}
+
+/// Walk a parked stack and, past the base of the fiber's stack, the stack of
+/// the scheduler that resumed it, as its own switch frame begins it.
+pub fn unwind_across(
+    in stack: Stack,
+    in scheduler: Stack,
+    abi: u64,
+    in table: Table,
+    max_frames: u64,
+) -> Result[Backtrace, UnwindError] {
+    walk(in stack, abi, in table, max_frames, true, in scheduler)
+}

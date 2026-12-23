@@ -1,0 +1,74 @@
+//! The frame a walk stands on, and the caller a step recovers from it.
+
+use self::abi::{WORD_BYTES, XMM_BYTES, register_bytes, register_count};
+use self::error::{ERROR_BAD_CFA, ERROR_UNREADABLE, UnwindError, unwind_error};
+use self::regs::{Registers, register_set, registers_new};
+use self::stack::{Stack, stack_read};
+
+pub struct Cursor {
+    abi: u64,
+    /// The number of this frame, innermost 0.
+    index: u64,
+    /// The stack pointer while the frame runs its call.
+    sp: u64,
+    /// Where the frame resumes.
+    pc: u64,
+    registers: Registers,
+}
+
+/// What a step recovered: the caller's program counter, registers and the
+/// frame address of the frame stepped over. `found` is false when no unwind
+/// information covers the address.
+pub struct Caller {
+    found: bool,
+    /// The first address of the function stepped over.
+    start: u64,
+    pc: u64,
+    cfa: u64,
+    registers: Registers,
+}
+
+pub fn no_caller(abi: u64) -> Caller {
+    Caller { found: false, start: 0, pc: 0, cfa: 0, registers: registers_new(register_count(abi)) }
+}
+
+/// Read the tracked register `index` from the stack copy at `address` into
+/// `registers`.
+pub fn load_register(
+    inout registers: Registers,
+    abi: u64,
+    index: u64,
+    in stack: Stack,
+    address: u64,
+    frame: u64,
+) -> Result[Unit, UnwindError] {
+    let low = match stack_read(in stack, address, WORD_BYTES) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(unwind_error(ERROR_UNREADABLE, frame, address)),
+    };
+    let mut high = 0u64;
+    if register_bytes(abi, index) == XMM_BYTES {
+        high = match stack_read(in stack, address +% WORD_BYTES, WORD_BYTES) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(unwind_error(ERROR_UNREADABLE, frame, address)),
+        };
+    }
+    register_set(inout registers, index, low, high);
+    Result::Ok(())
+}
+
+/// One stack word of the frame `frame`.
+pub fn load_word(in stack: Stack, address: u64, frame: u64) -> Result[u64, UnwindError] {
+    match stack_read(in stack, address, WORD_BYTES) {
+        Option::Some(value) => Result::Ok(value),
+        Option::None => Result::Err(unwind_error(ERROR_UNREADABLE, frame, address)),
+    }
+}
+
+/// The frame address moves toward the stack top and stays in the stack.
+pub fn check_cfa(in stack: Stack, sp: u64, cfa: u64, frame: u64) -> Result[Unit, UnwindError] {
+    if cfa <= sp || cfa > stack.top {
+        return Result::Err(unwind_error(ERROR_BAD_CFA, frame, cfa));
+    }
+    Result::Ok(())
+}

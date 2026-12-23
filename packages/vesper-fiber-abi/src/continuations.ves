@@ -1,0 +1,217 @@
+//! A table of parked fibers named by one-shot tokens, as a completion queue
+//! keeps them: a token names one park, so it cannot answer a later one.
+
+use self::fibers::{
+    Fibers,
+    KIND_EXITED,
+    KIND_FAULT,
+    KIND_PARKED,
+    STATE_PARKED,
+    WORD_FIBER_ID,
+    WORD_GENERATION,
+    WORD_STATE,
+    fiber_cancel,
+    fiber_resume,
+    fiber_word,
+};
+
+/// What a call on a token answers.
+pub const CONTINUATION_OK: u64 = 0;
+/// The table holds no parked fiber of that token's identity: it was resumed
+/// or taken, or never inserted.
+pub const CONTINUATION_UNKNOWN: u64 = 1;
+/// The fiber has parked again since the token was made.
+pub const CONTINUATION_STALE: u64 = 2;
+/// `fiber_resume` refused the answer; `fiber_last_error` says why.
+pub const CONTINUATION_REFUSED: u64 = 3;
+
+/// The name of one park: the fiber's identity and the park's generation, two
+/// numbers a completion record can carry.
+pub copy struct Continuation {
+    pub fiber_id: u64,
+    pub generation: u64,
+}
+
+/// What `continuation_resume` did: a `CONTINUATION_*` status and, when that is
+/// `CONTINUATION_OK`, the `KIND_*` of the fiber's next stop.
+pub copy struct Resumed {
+    pub status: u64,
+    pub kind: u64,
+}
+
+copy struct Owned {
+    handle: u64,
+    fiber_id: u64,
+    // The fiber has had its cancellation resume from `continuation_cancel_all`.
+    cancelled: bool,
+    live: bool,
+}
+
+pub struct Continuations {
+    owned: ChunkSeq[Owned],
+}
+
+pub fn continuations_new() -> Continuations {
+    Continuations { owned: ChunkSeq::new[Owned]() }
+}
+
+fn entry_of(in table: Continuations, index: u64) -> Owned {
+    table.owned
+        .try_get(index)
+        .unwrap_or(Owned { handle: 0, fiber_id: 0, cancelled: false, live: false })
+}
+
+// Where the table holds `fiber_id`, or its length when it does not.
+fn position(in table: Continuations, fiber_id: u64) -> u64 {
+    for i in 0..table.owned.len() {
+        let entry = entry_of(in table, i);
+        if entry.live && entry.fiber_id == fiber_id {
+            return i;
+        }
+    }
+    table.owned.len()
+}
+
+fn remove(inout table: Continuations, index: u64) {
+    let mut entry = entry_of(in table, index);
+    entry.live = false;
+    let _ = table.owned.try_set(index, entry);
+}
+
+fn place(inout table: Continuations, added: Owned) {
+    for i in 0..table.owned.len() {
+        if !entry_of(in table, i).live {
+            let _ = table.owned.try_set(i, added);
+            return;
+        }
+    }
+    table.owned.push(added);
+}
+
+fn token_of(in fibers: Fibers, handle: u64) -> Continuation eff [Ffi[FiberSys]] {
+    Continuation {
+        fiber_id: fiber_word(in fibers, handle, WORD_FIBER_ID),
+        generation: fiber_word(in fibers, handle, WORD_GENERATION),
+    }
+}
+
+/// Keep the parked fiber `handle` and name its park. A fiber that is not
+/// parked is not kept, and its token's `fiber_id` is 0.
+pub fn continuation_insert(
+    inout table: Continuations,
+    in fibers: Fibers,
+    handle: u64,
+) -> Continuation eff [Ffi[FiberSys]] {
+    if fiber_word(in fibers, handle, WORD_STATE) != STATE_PARKED {
+        return Continuation { fiber_id: 0, generation: 0 };
+    }
+    let token = token_of(in fibers, handle);
+    let index = position(in table, token.fiber_id);
+    if index >= table.owned.len() {
+        place(
+            inout table,
+            Owned { handle, fiber_id: token.fiber_id, cancelled: false, live: true },
+        );
+    }
+    token
+}
+
+/// How many fibers the table holds.
+pub fn continuation_count(in table: Continuations) -> u64 {
+    let mut count = 0u64;
+    for i in 0..table.owned.len() {
+        if entry_of(in table, i).live {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+/// Whether `token` names the park its fiber is at: a `CONTINUATION_*`.
+pub fn continuation_check(in table: Continuations, in fibers: Fibers, token: Continuation) -> u64
+    eff [Ffi[FiberSys]] {
+    let index = position(in table, token.fiber_id);
+    if index >= table.owned.len() {
+        return CONTINUATION_UNKNOWN;
+    }
+    let handle = entry_of(in table, index).handle;
+    if fiber_word(in fibers, handle, WORD_STATE) != STATE_PARKED {
+        CONTINUATION_UNKNOWN
+    } else if fiber_word(in fibers, handle, WORD_GENERATION) != token.generation {
+        CONTINUATION_STALE
+    } else {
+        CONTINUATION_OK
+    }
+}
+
+/// Remove the fiber `token` names without resuming it, and return its handle,
+/// or 0 when `continuation_check` refuses the token.
+pub fn continuation_take(inout table: Continuations, in fibers: Fibers, token: Continuation) -> u64
+    eff [Ffi[FiberSys]] {
+    if continuation_check(in table, in fibers, token) != CONTINUATION_OK {
+        return 0;
+    }
+    let index = position(in table, token.fiber_id);
+    let handle = entry_of(in table, index).handle;
+    remove(inout table, index);
+    handle
+}
+
+/// Answer the park `token` names. The fiber leaves the table, unless it is
+/// still in the cleanup `continuation_cancel_all` started and parks again. A
+/// refused call leaves the table and the fiber as they were.
+pub fn continuation_resume(
+    inout table: Continuations,
+    inout fibers: Fibers,
+    token: Continuation,
+    kind: u64,
+    value: u64,
+    depth: u64,
+) -> Resumed eff [Ffi[FiberSys], Ffi[Switch]] {
+    let status = continuation_check(in table, in fibers, token);
+    if status != CONTINUATION_OK {
+        return Resumed { status, kind: KIND_FAULT };
+    }
+    let index = position(in table, token.fiber_id);
+    let entry = entry_of(in table, index);
+    let next = fiber_resume(inout fibers, entry.handle, kind, value, depth);
+    if next == KIND_FAULT {
+        return Resumed { status: CONTINUATION_REFUSED, kind: next };
+    }
+    if !(entry.cancelled && next == KIND_PARKED) {
+        remove(inout table, index);
+    }
+    Resumed { status: CONTINUATION_OK, kind: next }
+}
+
+/// Whether the fiber of identity `fiber_id` has had its cancellation resume.
+pub fn continuation_cancel_delivered(in table: Continuations, fiber_id: u64) -> bool {
+    let index = position(in table, fiber_id);
+    index < table.owned.len() && entry_of(in table, index).cancelled
+}
+
+/// Cancel every held fiber that has not been cancelled yet. The handles of
+/// those that exit are pushed to `exited` and leave the table; those that park
+/// again stay, their new tokens pushed to `reparked`, and are not cancelled a
+/// second time.
+pub fn continuation_cancel_all(
+    inout table: Continuations,
+    inout fibers: Fibers,
+    inout exited: ChunkSeq[u64],
+    inout reparked: ChunkSeq[Continuation],
+) eff [Ffi[FiberSys], Ffi[Switch]] {
+    for i in 0..table.owned.len() {
+        let mut entry = entry_of(in table, i);
+        if entry.live && !entry.cancelled {
+            let next = fiber_cancel(inout fibers, entry.handle);
+            if next == KIND_EXITED {
+                exited.push(entry.handle);
+                remove(inout table, i);
+            } else if next == KIND_PARKED {
+                entry.cancelled = true;
+                let _ = table.owned.try_set(i, entry);
+                reparked.push(token_of(in fibers, entry.handle));
+            }
+        }
+    }
+}

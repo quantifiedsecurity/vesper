@@ -1,5 +1,7 @@
 //! The memory of a native fiber on Windows. A reservation is, from low to high,
-//! one page for the context, a guard page and the stack.
+//! one page for the context, the overflow reserve, a guard page and the stack.
+//! An overflow hits the guard page, and Windows dispatches it in the reserve,
+//! where the fault report runs.
 
 /// What `reserve` reports: the reservation was made, the requested address is
 /// taken, or the system has no memory for it.
@@ -9,12 +11,36 @@ pub const NO_MEMORY: u64 = 2;
 
 pub fn page_bytes() -> u64 { FiberSys::PAGE_BYTES }
 
-/// Reserve `map_len` bytes, at `at` unless it is 0, and commit the first `page`
-/// and the `len` bytes above the second. Answers the reservation's address,
+/// Committed room below the guard page that exception dispatch and the fault
+/// report run in after an overflow.
+const OVERFLOW_RESERVE_BYTES: u64 = 20480;
+
+/// The bytes between the context page and the stack: the overflow reserve and
+/// the guard page.
+pub fn guard_bytes(page: u64) -> u64 {
+    OVERFLOW_RESERVE_BYTES +% page
+}
+
+/// The bytes a thread keeps for reporting an overflow of its stack, which the
+/// switch records in each fiber's thread environment block.
+pub fn stack_guarantee_bytes() -> u64 {
+    OVERFLOW_RESERVE_BYTES
+}
+
+// The header words of a context page that a fault report reads.
+pub const CONTEXT_MAGIC_VERSION: u64 = 9702032982;
+pub const AT_MAGIC_VERSION: u64 = 0;
+pub const AT_STATE: u64 = 8;
+pub const AT_FIBER_ID: u64 = 24;
+
+/// Reserve `map_len` bytes, at `at` unless it is 0, and commit the first `page`,
+/// the overflow reserve with its guard page and the `len` bytes at the top,
+/// installing the fault report first. Answers the reservation's address,
 /// which is 0 unless the second word is `RESERVED`. Windows rounds a requested
 /// address down to its allocation granularity, so one that is not on it is
 /// reported taken.
 pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    install_fault_report();
     let (map, errno) = FiberSys::VirtualAlloc(
         at,
         map_len,
@@ -39,13 +65,26 @@ pub fn reserve(at: u64, map_len: u64, page: u64, len: u64) -> (u64, u64) eff [Ff
         FiberSys::MEM_COMMIT,
         FiberSys::PAGE_READWRITE,
     );
+    let usable_at = map +% map_len -% len;
+    let (overflow, _) = FiberSys::VirtualAlloc(
+        map +% page,
+        usable_at -% page -% map -% page,
+        FiberSys::MEM_COMMIT,
+        FiberSys::PAGE_READWRITE,
+    );
+    let (guard, _) = FiberSys::VirtualAlloc(
+        usable_at -% page,
+        page,
+        FiberSys::MEM_COMMIT,
+        FiberSys::PAGE_READWRITE | FiberSys::PAGE_GUARD,
+    );
     let (usable, _) = FiberSys::VirtualAlloc(
-        map +% page +% page,
+        usable_at,
         len,
         FiberSys::MEM_COMMIT,
         FiberSys::PAGE_READWRITE,
     );
-    if context_page == 0 || usable == 0 {
+    if context_page == 0 || overflow == 0 || guard == 0 || usable == 0 {
         release(map, map_len);
         return (0, NO_MEMORY);
     }
@@ -60,4 +99,149 @@ pub fn release(map: u64, map_len: u64) eff [Ffi[FiberSys]] {
 /// Copy the `bytes.len()` bytes at `address` into `bytes`.
 pub fn copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[FiberSys]] {
     let _ = FiberSys::read_memory(FiberSys::GetCurrentProcess(), address, inout bytes, 0);
+}
+
+// The fault report. Windows dispatches a hardware fault on the stack it
+// happened on, so a fault on a fiber's stack runs `report_fault` there, with
+// `DeallocationStack` naming the fiber's context page. It reports and then lets
+// the search go on: a fault is never resumed, so the process ends with the
+// exception's code.
+
+const CONTINUE_SEARCH: i32 = 0;
+const FIRST_HANDLER: u32 = 1;
+// The atom that records that this process has the handler, with its NUL.
+const REPORT_ATOM: Str = "vesper-fiber-fault\0";
+const STATE_POISONED: u64 = 4;
+const HALF_MASK: u64 = 4294967295;
+// `MEMORY_BASIC_INFORMATION`: its size and the offset of its `State`.
+const REGION_BYTES: u64 = 48;
+const REGION_STATE_AT: u64 = 32;
+// `EXCEPTION_RECORD.ExceptionAddress`; `ExceptionCode` is its first word.
+const RECORD_ADDRESS_AT: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const DIGITS: Str = "0123456789abcdef";
+const DECIMAL_DIGITS_MAX: u64 = 20;
+const CODE_HEX_DIGITS: u64 = 8;
+const ADDRESS_HEX_DIGITS: u64 = 16;
+
+fn install_fault_report() eff [Ffi[FiberSys]] {
+    let name = REPORT_ATOM.as_bytes();
+    if FiberSys::FindAtomA(in name) == 0 {
+        let _ = FiberSys::AddAtomA(in name);
+        let _ = FiberSys::AddVectoredExceptionHandler(FIRST_HANDLER, report_fault);
+    }
+}
+
+fn load_word(address: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut word = 0u64;
+    let _ = FiberSys::load(inout word, address, WORD_BYTES);
+    word
+}
+
+// Whether `code` is a hardware fault. Software exceptions, breakpoints and
+// debugger notifications pass through untouched.
+fn is_fault(code: u64) -> bool {
+    code == FiberSys::ACCESS_VIOLATION
+        || code == FiberSys::ARRAY_BOUNDS_EXCEEDED
+        || code == FiberSys::DATATYPE_MISALIGNMENT
+        || code == FiberSys::FLOAT_DIVIDE_BY_ZERO
+        || code == FiberSys::FLOAT_INVALID_OPERATION
+        || code == FiberSys::ILLEGAL_INSTRUCTION
+        || code == FiberSys::IN_PAGE_ERROR
+        || code == FiberSys::INTEGER_DIVIDE_BY_ZERO
+        || code == FiberSys::INTEGER_OVERFLOW
+        || code == FiberSys::PRIVILEGED_INSTRUCTION
+        || code == FiberSys::STACK_OVERFLOW
+        || code == FiberSys::GUARD_PAGE_VIOLATION
+}
+
+// The context page of the fiber whose stack this runs on, or 0.
+fn running_context() -> u64 eff [Ffi[FiberSys]] {
+    let mut low = 0u64;
+    let mut high = 0u64;
+    FiberSys::GetCurrentThreadStackLimits(inout low, inout high);
+    let mut region = ChunkSeq::new[u8]();
+    for _ in 0..REGION_BYTES {
+        region.push(0);
+    }
+    if FiberSys::VirtualQuery(low, inout region.as_slice_mut()) == 0 {
+        return 0;
+    }
+    // A thread's own stack starts in reserved memory, which must not be read.
+    let low_byte = widen_u64(region.try_get(REGION_STATE_AT).unwrap_or(0));
+    let next_byte = widen_u64(region.try_get(REGION_STATE_AT +% 1).unwrap_or(0));
+    if (low_byte | (next_byte << 8)) != widen_u64(FiberSys::MEM_COMMIT) {
+        return 0;
+    }
+    if load_word(low +% AT_MAGIC_VERSION) == CONTEXT_MAGIC_VERSION {
+        low
+    } else {
+        0
+    }
+}
+
+// `value` in decimal.
+fn push_decimal(inout line: ChunkSeq[u8], value: u64) {
+    let symbols = DIGITS.as_bytes();
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    for _ in 0..DECIMAL_DIGITS_MAX {
+        digits.push(symbols.try_get(rest % 10).unwrap_or(0));
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    push_reversed(inout line, in digits);
+}
+
+// The low `count` hex digits of `value`.
+fn push_hex(inout line: ChunkSeq[u8], value: u64, count: u64) {
+    let symbols = DIGITS.as_bytes();
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    for _ in 0..count {
+        digits.push(symbols.try_get(rest & 15).unwrap_or(0));
+        rest = rest >> 4;
+    }
+    push_reversed(inout line, in digits);
+}
+
+fn push_reversed(inout line: ChunkSeq[u8], in digits: ChunkSeq[u8]) {
+    for i in 0..digits.len() {
+        line.push(digits.try_get(digits.len() -% 1 -% i).unwrap_or(0));
+    }
+}
+
+fn report_fault(exception: u64) -> i32 eff [Ffi[FiberSys]] {
+    let context = running_context();
+    if context == 0 {
+        return CONTINUE_SEARCH;
+    }
+    // `EXCEPTION_POINTERS` starts with the record's address.
+    let record = load_word(exception);
+    let code = load_word(record) & HALF_MASK;
+    let state = load_word(context +% AT_STATE);
+    // A poisoned fiber has had its report.
+    if !is_fault(code) || state & HALF_MASK == STATE_POISONED {
+        return CONTINUE_SEARCH;
+    }
+    let poisoned = state -% (state & HALF_MASK) +% STATE_POISONED;
+    let _ = FiberSys::store(context +% AT_STATE, in poisoned, WORD_BYTES);
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "vesper fiber ".as_bytes());
+    push_decimal(inout line, load_word(context +% AT_FIBER_ID));
+    line.extend(in " faulted: exception 0x".as_bytes());
+    push_hex(inout line, code, CODE_HEX_DIGITS);
+    line.extend(in " at 0x".as_bytes());
+    push_hex(inout line, load_word(record +% RECORD_ADDRESS_AT), ADDRESS_HEX_DIGITS);
+    line.extend(in "; the fiber is poisoned and the fault is not recovered\n".as_bytes());
+    let mut written = 0u32;
+    let _ = FiberSys::WriteFile(
+        FiberSys::GetStdHandle(FiberSys::STD_ERROR_HANDLE),
+        in line.as_slice(),
+        inout written,
+        0,
+    );
+    CONTINUE_SEARCH
 }

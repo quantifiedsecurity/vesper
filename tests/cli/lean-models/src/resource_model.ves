@@ -1,0 +1,118 @@
+// Check the exact source closure and the public surface exposed by its import.
+use @vesper-std/bytes::views::ends_with;
+use @vesper-std/fs::{IoError, kind_file};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{NONE, parse, root};
+use self::artifacts::Catalog;
+use self::projection::Snapshot;
+use self::projection_inventory::OMISSION_COUNT;
+use self::proof_controls::{contains, duplicate, refused};
+use self::proof_fields::{SOURCE_SUFFIX, identifier, join, number, same, unique};
+use self::proof_io::{Runner, compile_one, ok};
+use self::proof_variants::denied;
+use self::resource_controls::controls;
+
+const DIRECTORY: Str = "lean/ResourceModel42";
+const MODEL: Str = "ResourceModel42";
+const BASE: Str = "MetatheoryFull";
+const QUALIFIER: Str = "ResourceModel42.";
+const PRIVATE_DIR: Str = "privacy";
+const IMPORT_MODEL: Str = "import ResourceModel42\n\n#check Vesper.ResourceModel42.";
+const TYPE: Str = "TypeInfo.mk";
+const VALIDATED: Str = "ValidatedProgram.mk";
+const CHECKED: Str = "CheckedProgram.mk";
+const INVOCATION: Str = "Invocation.mk";
+const PRIVACY: Str = "ResourceModel42Privacy";
+const REJECTED: Str = "ResourceModel42Rejected";
+const NEGATIVE: Str = "theorem Vesper.ResourceModel42Rejected.forbidden : True := sorryAx True false\n";
+const CLAIM: Str = "Vesper.ResourceModel42Rejected.forbidden";
+const IMPORT: Str = "import ";
+const SORRY: Str = "sorryAx";
+const FROM_REPORT: u64 = 0;
+
+pub fn complete(in repo: Str, in inventory: Interner) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let files = list_dir(in join(in repo, in DIRECTORY).as_str());
+    let mut modules = interner_new();
+    let _ = modules.intern(in MODEL);
+    let _ = modules.intern(in BASE);
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !ends_with(in name.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            continue;
+        }
+        let stem = name.as_bytes()[0..name.len() -% SOURCE_SUFFIX.len()];
+        if entry_kind(in files, i) != kind_file() || !identifier(in stem) {
+            return false;
+        }
+        let part = self::proof_fields::or_empty(sink String::from_utf8(in stem));
+        let key = concat(in QUALIFIER, in part.as_str());
+        if !unique(inout modules, in key.as_str()) {
+            return false;
+        }
+    }
+    same(in modules, in inventory)
+}
+
+fn hidden(in config: Runner, in dir: Str, in constructor: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let expression = concat(in IMPORT_MODEL, in constructor);
+    let source = concat(in expression.as_str(), in "\n");
+    match compile_one(in config, in dir, in PRIVACY, in source.as_bytes()) {
+        Option::Some(output) => refused(in output) && contains(in output, in constructor),
+        Option::None => false,
+    }
+}
+
+fn privacy(in config: Runner, in files: Catalog) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = join(in config.work.as_str(), in PRIVATE_DIR);
+    duplicate(in config.objects.as_str(), in dir.as_str(), in files)
+        && hidden(in config, in dir.as_str(), in TYPE)
+        && hidden(in config, in dir.as_str(), in VALIDATED)
+        && hidden(in config, in dir.as_str(), in CHECKED)
+        && hidden(in config, in dir.as_str(), in INVOCATION)
+}
+
+fn rejected(in config: Runner, in snapshot: Snapshot, in module: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = join(in config.work.as_str(), in REJECTED);
+    if !duplicate(in snapshot.path.as_str(), in dir.as_str(), in snapshot.files) {
+        return false;
+    }
+    let header = concat(in IMPORT, in module);
+    let preface = concat(in header.as_str(), in "\n\n");
+    let source = concat(in preface.as_str(), in NEGATIVE);
+    let result = match compile_one(in config, in dir.as_str(), in REJECTED, in source.as_bytes()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let mut roots = interner_new();
+    let _ = roots.intern(in CLAIM);
+    ok(in result)
+        && match denied(in config, in dir.as_str(), in REJECTED, in roots, in SORRY, FROM_REPORT)
+    {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn validate(
+    in config: Runner,
+    in repo: Str,
+    in files: Catalog,
+    in snapshot: Snapshot,
+    in module: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let d = parse(in snapshot.raw.as_slice());
+    let omitted = number(in d, root(in d), in OMISSION_COUNT);
+    omitted != NONE
+        && omitted > 0
+        && privacy(in config, in files)
+        && rejected(in config, in snapshot, in module)
+        && controls(in config, in repo)
+}

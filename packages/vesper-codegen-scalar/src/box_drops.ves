@@ -1,8 +1,9 @@
 // The non-FIP Box release schedule in the place-IR trailer. A whole
 // Box[T] whose payload owns nothing uses the same single free as
-// emit_drop_box_inline. A struct's boxed field and a box whose payload owns
-// memory are released through their drop tree. Recursively owning types,
-// dynamic objects and FIP recycling need different glue.
+// emit_drop_box_inline. A whole struct, a struct's boxed field and a box
+// whose payload owns memory are released through their drop tree.
+// Recursively owning types, dynamic objects and FIP recycling need different
+// glue.
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::default_type;
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
@@ -52,8 +53,10 @@ pub copy struct Release {
     kind: u64,
     id: u64,
     ty: u64,
-    // The field path below a place, or `ABSENT` for the whole value.
-    path: u64,
+    // The field path below a place, `path_n` names at `path_at` of the
+    // schedule's names; none for the whole value.
+    path_at: u64,
+    path_n: u64,
     // The drop tree words of an `INST_DROP_BOXED` release, in the schedule's
     // tree words, and the field offset its handle is read at (`ABSENT` when
     // the value is the handle). `source` says whether `id` is a local or a
@@ -64,15 +67,21 @@ pub copy struct Release {
     source: u64,
 }
 
-// The releases of a function, with the words of the drop trees they name.
+// The releases of a function, with the words of the drop trees they name and
+// the field names of their paths.
 pub struct Schedule {
     releases: ChunkSeq[Release],
     trees: ChunkSeq[u64],
+    names: ChunkSeq[u32],
 }
 
 impl Schedule {
     pub fn empty() -> Schedule {
-        Schedule { releases: ChunkSeq::new[Release](), trees: ChunkSeq::new[u64]() }
+        Schedule {
+            releases: ChunkSeq::new[Release](),
+            trees: ChunkSeq::new[u64](),
+            names: ChunkSeq::new[u32](),
+        }
     }
 }
 
@@ -84,8 +93,8 @@ pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
 }
 
 // The gate validates the entire trailer without building the schedule.
-fn decode_releases(in p: Program, f: FnRow, collect: bool) -> (bool, bool, ChunkSeq[Release]) {
-    let mut schedule = ChunkSeq::new[Release]();
+fn decode_releases(in p: Program, f: FnRow, collect: bool) -> (bool, bool, Schedule) {
+    let mut schedule = Schedule::empty();
     let mut any = false;
     let valid = scan_releases(in p, f, collect, inout any, inout schedule);
     (valid, any, schedule)
@@ -96,7 +105,7 @@ fn scan_releases(
     f: FnRow,
     collect: bool,
     inout any: bool,
-    inout schedule: ChunkSeq[Release],
+    inout schedule.{names, releases}: Schedule,
 ) -> bool {
     if f.tn < TRAILER_TABLES || p.op(f.ta) != 0 || p.op(inc(f.ta)) != 0 {
         return false;
@@ -141,14 +150,14 @@ fn scan_releases(
                 let kind = p.op(at);
                 let id = p.op(inc(at));
                 let mut field_path = ABSENT;
+                let mut path_n: u64 = 0;
                 if kind == Source::Place {
                     let path = p.op(add(at, PLACE_PATH));
                     if path >= p.path_count() {
                         return false;
                     }
-                    if p.path(path).n != 0 {
-                        field_path = path;
-                    }
+                    path_n = p.path(path).n;
+                    field_path = path;
                     at = add(at, PLACE_WORDS);
                 } else if kind == Source::Value {
                     at = add(at, TEMP_WORDS);
@@ -162,14 +171,19 @@ fn scan_releases(
                 if !collect {
                     continue;
                 }
-                schedule.push(Release {
+                let path_at = schedule.names.len();
+                for n in 0..path_n {
+                    schedule.names.push(p.path_name(field_path, n));
+                }
+                schedule.releases.push(Release {
                     block,
                     point: phase,
                     instruction,
                     kind,
                     id,
                     ty: p.op(at -% 1),
-                    path: field_path,
+                    path_at,
+                    path_n,
                     tree_at: 0,
                     tree_len: 0,
                     offset: ABSENT,
@@ -198,7 +212,8 @@ impl Gen {
             if !valid {
                 return false;
             }
-            schedule.releases = decoded;
+            schedule.releases = decoded.releases;
+            schedule.names = decoded.names;
         }
         if self.ctx.world.boxes_active()
             && (!h.fails.is_empty() || self.nested_depth != 0)
@@ -215,6 +230,7 @@ impl Gen {
                 inout self.ctx.types,
                 in self.ctx.world,
                 inout drops,
+                inout schedule.names,
             ) {
                 return false;
             }
@@ -230,7 +246,8 @@ impl Gen {
                     },
                     id: d.id,
                     ty: widen_u64(d.ty),
-                    path: ABSENT,
+                    path_at: d.path_at,
+                    path_n: d.path_n,
                     tree_at: 0,
                     tree_len: 0,
                     offset: ABSENT,
@@ -260,14 +277,16 @@ impl Gen {
             };
             let mut actual = default_type(inout self.ctx.types, n32(ty));
             let declared = default_type(inout self.ctx.types, n32(release.ty));
-            let projected = release.path != ABSENT;
+            let projected = release.path_n != 0;
             let mut offset: u64 = 0;
             let mut direct = true;
             if projected {
                 let owner = actual;
                 if !self.body_field_path(
                     owner,
-                    release.path,
+                    in schedule.names,
+                    release.path_at,
+                    release.path_n,
                     inout offset,
                     inout actual,
                     inout direct,
@@ -288,33 +307,46 @@ impl Gen {
             {
                 continue;
             }
-            if !self.is_box(actual) {
-                return false;
-            }
-            let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
-            if self.body_is_object(inner) {
+            // A whole struct is released field by field, through its drop tree.
+            let whole_struct = !self.is_box(actual);
+            if whole_struct
+                && !type_needs_drop(inout self.ctx, actual)
+                && !contains_box(inout self.ctx, actual)
+            {
                 return false;
             }
             release.id = id;
-            let nested = contains_box(inout self.ctx, inner);
-            // A `Shared` release decrements the count and an `AtomicBox`
-            // release reads the cell, so only its drop tree can release
-            // either: never a plain free. On an abort path only a `Shared`
-            // release has an armed drop tree.
-            let counted = self.is_shared(actual);
-            let shared = counted || self.is_atomic_box(actual);
             let mut tree = false;
-            if (release.point != Point::Abort || counted)
-                && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
-            {
+            if whole_struct {
                 release.tree_at = schedule.trees.len();
-                tree = self.body_release_tree(actual, inout schedule.trees);
-                if !tree {
-                    schedule.trees.truncate(release.tree_at);
+                if !self.body_struct_release_tree(actual, projected, inout schedule.trees) {
+                    return false;
                 }
-            }
-            if !tree && (shared || projected || nested) {
-                return false;
+                tree = true;
+            } else {
+                let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
+                if self.body_is_object(inner) {
+                    return false;
+                }
+                let nested = contains_box(inout self.ctx, inner);
+                // A `Shared` release decrements the count and an `AtomicBox`
+                // release reads the cell, so only its drop tree can release
+                // either: never a plain free. On an abort path only a
+                // `Shared` release has an armed drop tree.
+                let counted = self.is_shared(actual);
+                let shared = counted || self.is_atomic_box(actual);
+                if (release.point != Point::Abort || counted)
+                    && (shared || projected || nested || type_needs_drop(inout self.ctx, inner))
+                {
+                    release.tree_at = schedule.trees.len();
+                    tree = self.body_release_tree(actual, inout schedule.trees);
+                    if !tree {
+                        schedule.trees.truncate(release.tree_at);
+                    }
+                }
+                if !tree && (shared || projected || nested) {
+                    return false;
+                }
             }
             if tree {
                 release.tree_len = schedule.trees.len() -% release.tree_at;
@@ -431,11 +463,10 @@ test {
 
     fn test_box_release_points_and_ids() -> bool {
         let p = drop_program(0);
-        let (valid, _, releases) = decode_releases(in p, p.function(0), true);
-        if !valid || releases.len() != 2 {
+        let (valid, _, schedule) = decode_releases(in p, p.function(0), true);
+        if !valid || schedule.releases.len() != 2 {
             return false;
         }
-        let schedule = Schedule { releases: releases, trees: ChunkSeq::new[u64]() };
         let mut words = ChunkSeq::new[u64]();
         if append_releases(in schedule, 0, Point::Before, 1, inout words) != 0
             || append_releases(in schedule, 0, Point::After, 1, inout words) != 1

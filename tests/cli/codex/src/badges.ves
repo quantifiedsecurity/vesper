@@ -1,0 +1,186 @@
+use @vesper-std/bytes::ascii::{CARRIAGE_RETURN, NEWLINE};
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, is_executable, write};
+use @vesper/json-doc::json::{Doc, field, item, items, root, str_is};
+use self::lint::{LEDGER, LEDGER_FIXTURE};
+use self::support::{
+    Context,
+    copy_fixture,
+    diagnostic,
+    fixture,
+    folder,
+    from_bytes,
+    has,
+    invoke,
+    join,
+    named,
+    output,
+    report,
+    status,
+};
+
+pub const AUDIT: Str = "audit.json";
+const WIRE: Str = "wire.json";
+const BADGES: Str = "badges";
+const LEVEL: Str = "level";
+const UNVERIFIED: Str = "unverified";
+const ACCEPTED: Str = "\"accepted\": true";
+const SECTION: Str = "<section id=\"codex-badges\">";
+const MANUAL_PROOF: Str = "golden/proof-audit-ledger.json";
+const LEAN: Str = "VESPER_LEAN";
+const VERSION: Str = "version 4.35.0,";
+const AUDIT_ARGS: Str = "proof-audit\tCodexLedger\t--root\t";
+const CLAIMS: Str = "\t--theorem\tCodex.Ledger.commit_total\t--theorem\tCodex.Ledger.decided\t--allow-axiom\tpropext\t--allow-axiom\tClassical.choice\t--allow-axiom\tQuot.sound\t--lean\t";
+
+fn unverified(in d: Doc) -> bool {
+    let at = root(in d);
+    let rows = field(in d, at, in BADGES);
+    let count = items(in d, rows);
+    if count == 0 {
+        return false;
+    }
+    for i in 0..count {
+        let badge = item(in d, rows, i);
+        if !str_is(in d, field(in d, badge, in LEVEL), in UNVERIFIED.as_bytes()) {
+            return false;
+        }
+    }
+    let visuals = field(in d, at, in "visuals");
+    let first = item(in d, field(in d, visuals, in "layouts"), 0);
+    str_is(in d, field(in d, first, in "source"), in "native".as_bytes())
+}
+
+pub fn badges(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "badges");
+    create_dir_all(in join(in dir.as_str(), in "src").as_str());
+    copy_fixture(in cx, in dir.as_str(), in LEDGER_FIXTURE, in LEDGER);
+    copy_fixture(in cx, in dir.as_str(), in "examples/package/wire.json", in WIRE);
+    let audit = fixture(in cx, in MANUAL_PROOF);
+    write(in join(in dir.as_str(), in AUDIT).as_str(), in audit.as_bytes());
+    let page = output(
+        in cx,
+        in dir.as_str(),
+        in "doc\tsrc/ledger.ves\t--wire\twire.json\t--proof-audit\taudit.json",
+        true,
+    );
+    let expected = fixture(in cx, in "golden/ledger-codex.html");
+    let Option::Some(start) = find(in page.as_bytes(), in SECTION.as_bytes()) else {
+        return false;
+    };
+    if !has(
+        in page.as_str(),
+        in "Badges come only from 1 supplied kernel-replayed proof-audit report(s)",
+    )
+        || has(in page.as_str(), in "No audited artifact-bound proof evidence supplied")
+        || !page.as_bytes()[start..page.as_bytes().len()].eq(in expected.as_bytes())
+    {
+        return false;
+    }
+    let plain = report(in cx, in dir.as_str(), in "doc\tsrc/ledger.ves\t--json", true);
+    let bytes = audit.as_bytes();
+    let Option::Some(mark) = find(in bytes, in ACCEPTED.as_bytes()) else {
+        return false;
+    };
+    let mut forged = ChunkSeq::new[u8]();
+    forged.extend(in bytes[0..mark]);
+    forged.extend(in "\"accepted\": false".as_bytes());
+    forged.extend(in bytes[(mark +% ACCEPTED.as_bytes().len())..bytes.len()]);
+    write(in join(in dir.as_str(), in AUDIT).as_str(), in forged.as_slice());
+    let bad_wire = "{\"format\":\"vesper-wire-layouts\",\"version\":1,\"declarations\":[{\"name\":\"H\",\"fields\":[{\"name\":\"a\",\"type\":\"u8\"},{\"name\":\"b\",\"type\":\"u32\"}]}],\"roots\":[\"H\"]}";
+    write(in join(in dir.as_str(), in WIRE).as_str(), in bad_wire.as_bytes());
+    unverified(in plain)
+        && status(in cx, in dir.as_str(), in "doc\tsrc/ledger.ves\t--wire\twire.json", false)
+        && status(
+            in cx,
+            in dir.as_str(),
+            in "doc\tsrc/ledger.ves\t--proof-audit\taudit.json",
+            false,
+        )
+}
+
+fn level(in d: Doc, in name: Str, in value: Str) -> bool {
+    let rows = field(in d, root(in d), in BADGES);
+    let badge = named(in d, rows, in "item", in name);
+    str_is(in d, field(in d, badge, in LEVEL), in value.as_bytes())
+}
+
+fn resolve(in cx: Context, in original: Str) -> String
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if let Option::Some(prefix) = invoke(
+        in cx,
+        in original,
+        in cx.repo.as_str(),
+        in "--print-prefix",
+        true,
+    ) {
+        let bytes = prefix.stdout_bytes.as_slice();
+        let mut end = bytes.len();
+        while end > 0 {
+            let tail = bytes.try_get(end -% 1).unwrap_or(0);
+            if tail != NEWLINE && tail != CARRIAGE_RETURN {
+                break;
+            }
+            end = end -% 1;
+        }
+        let root_dir = from_bytes(in bytes[0..end]);
+        let binary = join(in root_dir.as_str(), in "bin/lean");
+        if is_executable(in binary.as_str()) {
+            return binary;
+        }
+    }
+    from_bytes(in original.as_bytes())
+}
+
+// With the pinned Lean toolchain, classify a computational theorem, a
+// classical theorem and an absent declaration from a live kernel replay.
+pub fn kernel(in cx: Context) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(candidate) = var(in LEAN) else {
+        diagnostic(in "VESPER_LEAN unset for real proof-audit badges");
+        return true;
+    };
+    let lean = resolve(in cx, in candidate.as_str());
+    let dir = folder(in cx, in "kernel");
+    let Option::Some(version) = invoke(
+        in cx,
+        in lean.as_str(),
+        in dir.as_str(),
+        in "--version",
+        true,
+    ) else {
+        return false;
+    };
+    if find(in version.stdout_bytes.as_slice(), in VERSION.as_bytes()) == Option::None {
+        diagnostic(in "Proof-audit badges require Lean 4.35.0");
+        return true;
+    }
+    let model = "namespace Codex.Ledger\n\nstructure Tx where\n  id : Nat\n  total : Nat\n\ndef commit (tx : Tx) : Nat := tx.total\n\ntheorem commit_total (id total : Nat) : commit { id := id, total := total } = total := rfl\n\ntheorem decided (p : Prop) : p ∨ ¬p := Classical.em p\n\nend Codex.Ledger\n";
+    let source = "/// Commits.\n///\n/// @proof(Codex.Ledger.commit_total)\nfn commit(x: u64) -> u64 {\n    x\n}\n/// Classical.\n///\n/// @proof(Codex.Ledger.decided)\nfn decide(x: u64) -> u64 {\n    x\n}\n/// Unaudited.\n///\n/// @proof(Codex.Ledger.missing)\nfn other(x: u64) -> u64 {\n    x\n}\n";
+    write(in join(in dir.as_str(), in "CodexLedger.lean").as_str(), in model.as_bytes());
+    write(in join(in dir.as_str(), in "api.ves").as_str(), in source.as_bytes());
+    let compile = "-o\tCodexLedger.olean\tCodexLedger.lean";
+    let Option::Some(_) = invoke(in cx, in lean.as_str(), in dir.as_str(), in compile, true) else {
+        return false;
+    };
+    let mut args = String::new();
+    args.push_str(in AUDIT_ARGS);
+    args.push_str(in dir.as_str());
+    args.push_str(in CLAIMS);
+    args.push_str(in lean.as_str());
+    args.push_str(in "\t--timeout\t300\t--json");
+    let audit = output(in cx, in dir.as_str(), in args.as_str(), true);
+    if audit.as_bytes().is_empty() {
+        return false;
+    }
+    write(in join(in dir.as_str(), in AUDIT).as_str(), in audit.as_bytes());
+    let d = report(
+        in cx,
+        in dir.as_str(),
+        in "doc\tapi.ves\t--json\t--proof-audit\taudit.json",
+        true,
+    );
+    level(in d, in "commit", in "proved")
+        && level(in d, in "decide", in "audited")
+        && level(in d, in "other", in UNVERIFIED)
+}

@@ -79,6 +79,11 @@ const NODE_BOX_INLINE: u64 = 9;
 const NODE_SHARED: u64 = 10;
 // An `AtomicBox[T]` cell: the node releasing the box whose address it holds.
 const NODE_ATOMIC_BOX: u64 = 11;
+// A value of a type that holds itself: the key naming its release function,
+// then the tree the function releases.
+const NODE_OUTLINE: u64 = 12;
+// The same type again, inside its own tree: the key of the function to call.
+const NODE_RECUR: u64 = 13;
 // The header of a boxed object's block: the vtable's address, ahead of the
 // value (`dyn_trait::BOXED_HEADER`).
 const BOX_HEADER: i64 = 8;
@@ -118,8 +123,16 @@ fn hex_char(nibble: u64) -> u8 {
 }
 
 fn drop_elems_symbol(hash: u64) -> String {
+    drop_symbol(in "__vesper_drop_elems_", hash)
+}
+
+fn drop_value_symbol(key: u64) -> String {
+    drop_symbol(in "__vesper_drop_value_", key)
+}
+
+fn drop_symbol(in prefix: Str, hash: u64) -> String {
     let mut s = String::new();
-    s.push_str(in "__vesper_drop_elems_");
+    s.push_str(in prefix);
     let mut h = hash;
     for _ in 0..16 {
         let ch = hex_char(h >> 60);
@@ -224,6 +237,11 @@ pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
     } else if tag == NODE_SHARED {
         pos = (pos +% 1);
         skip_drop_tree_words(in words, inout pos);
+    } else if tag == NODE_OUTLINE {
+        pos = (pos +% 1);
+        skip_drop_tree_words(in words, inout pos);
+    } else if tag == NODE_RECUR {
+        pos = (pos +% 1);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);
@@ -320,6 +338,59 @@ pub fn emit_drop_elements_tree_words(
     ins_call(inout b, fref, in cargs.as_slice());
 }
 
+// The release function of a type that holds itself, over the value at
+// `value`. The function is declared before its body is built, so the tree
+// can call it from inside.
+fn emit_drop_outline(
+    in words: Slice[u64],
+    inout pos: u64,
+    inout b.{raw}: Builder,
+    inout m: Module,
+    key: u64,
+    value: Value,
+) {
+    let sym = drop_value_symbol(key);
+    let existing = m.get_function(in sym.as_bytes());
+    let id = match existing {
+        Some(fid) => {
+            skip_drop_tree_words(in words, inout pos);
+            fid
+        },
+        None => {
+            let mut sig = sig_new(inout m, call_conv_default());
+            sig_param(inout m, sig, ty_i64());
+            let jit = module_kind(in m) == module_jit();
+            let lk = if jit {
+                linkage_preemptible()
+            } else {
+                linkage_local()
+            };
+            let fid = declare_function(inout m, in sym.as_bytes(), lk, sig);
+            let mut h = match builder_new(in m, sig) {
+                Some(h) => h,
+                None => {
+                    skip_drop_tree_words(in words, inout pos);
+                    return;
+                },
+            };
+            let entry = create_block(inout h);
+            append_block_params_for_function_params(inout h, entry);
+            switch_to_block(inout h, entry);
+            seal_block(inout h, entry);
+            let held = block_param(inout h, entry, 0);
+            emit_drop_tree_words(in words, inout pos, inout h, inout m, held);
+            let empty = ChunkSeq::new[u32]();
+            ins_return(inout h, in empty.as_slice());
+            seal_all_blocks(inout h);
+            let _ = define_function(inout m, fid, sink h);
+            fid
+        },
+    };
+    let fref = m.import_function(inout b, id);
+    let args = vals1(value);
+    ins_call(inout b, fref, in args.as_slice());
+}
+
 pub fn emit_drop_tree_words(
     in words: Slice[u64],
     inout pos: u64,
@@ -403,6 +474,18 @@ pub fn emit_drop_tree_words(
         switch_to_block(inout b, done);
         if let Option::Some(id) = box_free_function(inout m) {
             let fref = m.import_function(inout b, id);
+            let args = vals1(value);
+            ins_call(inout b, fref, in args.as_slice());
+        }
+    } else if tag == NODE_OUTLINE {
+        let key = word_at(in words, pos);
+        pos = (pos +% 1);
+        emit_drop_outline(in words, inout pos, inout b, inout m, key, value);
+    } else if tag == NODE_RECUR {
+        let sym = drop_value_symbol(word_at(in words, pos));
+        pos = (pos +% 1);
+        if let Some(fid) = m.get_function(in sym.as_bytes()) {
+            let fref = m.import_function(inout b, fid);
             let args = vals1(value);
             ins_call(inout b, fref, in args.as_slice());
         }

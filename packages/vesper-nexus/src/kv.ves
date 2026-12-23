@@ -105,7 +105,7 @@ use self::machine::{
     empty_storage,
     resume_guest,
 };
-use self::module::{Module, NO_START, function_at, memory_provider, same};
+use self::module::{Module, function_at, known, memory_provider, same};
 use self::validate::validate;
 
 pub const NESTED: u8 = 4;
@@ -159,13 +159,13 @@ const GUEST_FUNCTION: u64 = 0x10000;
 copy struct Lift {
     symbol: u64,
     core: u64,
-    post: u64,
+    post: Option[u64],
 }
 
 copy struct Options {
     memory: bool,
     encoding: u8,
-    post: u64,
+    post: Option[u64],
 }
 
 fn lifted(in items: Slice[Lift], id: u64) -> Lift eff [Fail[u64]] {
@@ -620,7 +620,7 @@ fn options(
 ) -> Options eff [Fail[u64]] {
     let count = index(in b, inout c);
     require(count <= MAX_OPTIONS);
-    let mut opts = Options { memory: false, encoding: UTF8, post: NO_START };
+    let mut opts = Options { memory: false, encoding: UTF8, post: Option::None };
     let mut encoded = false;
     for i in 0..count {
         let option = read(in b, inout c);
@@ -628,9 +628,10 @@ fn options(
             require(!opts.memory && aliased && index(in b, inout c) == 0);
             opts.memory = true;
         } else if option == POST_RETURN_OPTION {
-            require(lift && opts.post == NO_START);
-            opts.post = resolve(in b, inout c, in core);
-            require(opts.post >= GUEST_FUNCTION);
+            require(lift && opts.post.is_none());
+            let post = resolve(in b, inout c, in core);
+            require(post >= GUEST_FUNCTION);
+            opts.post = Option::Some(post);
         } else {
             require(!encoded && option <= COMPACT);
             opts.encoding = option;
@@ -765,8 +766,10 @@ fn export_item(
 
 fn checked_function(in m: Module, in aliases: Slice[u64], id: u64, input: u8, output: u8) -> u64
     eff [Fail[u64]] {
-    let index = aliases.try_get(id -% GUEST_FUNCTION).unwrap_or(NO_START);
-    require(index != NO_START);
+    let index = match aliases.try_get(id -% GUEST_FUNCTION) {
+        Option::Some(at) => at,
+        Option::None => return Fail::raise(INVALID),
+    };
     let f = function_at(in m, index);
     require(f.signature.arity == 1 && f.signature.result == output);
     require(m.locals.try_get(f.base).unwrap_or(EMPTY) == input);
@@ -776,8 +779,8 @@ fn checked_function(in m: Module, in aliases: Slice[u64], id: u64, input: u8, ou
 copy struct Functions {
     run: u64,
     tuning: u64,
-    post_run: u64,
-    post_tuning: u64,
+    post_run: Option[u64],
+    post_tuning: Option[u64],
 }
 
 fn target_aliases(in b: Slice[u8], in m: Module, in g: Graph) -> ChunkSeq[u64] eff [Fail[u64]] {
@@ -790,32 +793,29 @@ fn target_aliases(in b: Slice[u8], in m: Module, in g: Graph) -> ChunkSeq[u64] e
 
 fn targets(in b: Slice[u8], in m: Module, in g: Graph) -> Functions eff [Fail[u64]] {
     let aliases = target_aliases(in b, in m, in g);
-    let mut functions = Functions {
-        run: NO_START,
-        tuning: NO_START,
-        post_run: NO_START,
-        post_tuning: NO_START,
-    };
+    let mut run: Option[u64] = Option::None;
+    let mut tuning: Option[u64] = Option::None;
+    let mut post_run: Option[u64] = Option::None;
+    let mut post_tuning: Option[u64] = Option::None;
     for i in 0..g.lifts.len() {
         let id = GUEST_FUNCTION +% i;
         let f = lifted(in g.lifts.as_slice(), id);
         let input = if f.symbol == SET { I32 } else { I64 };
         let call = checked_function(in m, in aliases.as_slice(), f.core, input, I32);
-        let post = if f.post == NO_START {
-            NO_START
-        } else {
-            checked_function(in m, in aliases.as_slice(), f.post, I32, EMPTY)
+        let post = match f.post {
+            Option::Some(at) =>
+                Option::Some(checked_function(in m, in aliases.as_slice(), at, I32, EMPTY)),
+            Option::None => Option::None,
         };
         if id == g.selected_run {
-            functions.run = call;
-            functions.post_run = post;
+            run = Option::Some(call);
+            post_run = post;
         } else if id == g.selected_set {
-            functions.tuning = call;
-            functions.post_tuning = post;
+            tuning = Option::Some(call);
+            post_tuning = post;
         }
     }
-    require(functions.run != NO_START && functions.tuning != NO_START);
-    functions
+    Functions { run: known(run), tuning: known(tuning), post_run, post_tuning }
 }
 
 pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
@@ -996,11 +996,13 @@ pub fn call(
         if guest.started {
             Fail::raise(FINISHED);
         }
-        if guest.module.start == NO_START {
-            guest.started = true;
-            return;
+        match guest.module.start {
+            Option::Some(initial) => guest.module.entry = initial,
+            Option::None => {
+                guest.started = true;
+                return;
+            }
         }
-        guest.module.entry = guest.module.start;
         pool.timer.phase = START_ONLY;
     } else {
         if !tuning && !named(in export.as_bytes(), name, in RUN) {
@@ -1046,10 +1048,10 @@ pub fn call(
     } else {
         guest.post_run
     };
-    if post != NO_START {
+    if let Option::Some(cleanup) = post {
         // Only a successful lift enters post-return. Reuse the original
         // fuel counter and leave the guest poisoned if cleanup traps.
-        guest.module.entry = post;
+        guest.module.entry = cleanup;
         pool.timer.phase = POST_RETURN;
         let inputs = post_return_arguments(raw);
         let _ = resume_guest(

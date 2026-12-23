@@ -10,9 +10,11 @@
      counts, and scaling an owned capture by many calls is `bottom` exactly
      when some run of calls breaks the capture's grade. That a lent
      (stationary) capture scales to `many` is an assumption of the rule.
-  2. Constructor holes (`[T-HoleFill]`, §4.4): a successful trace fills no hole
-     twice, `seal` implies every hole was filled exactly once, and a nested
-     block cannot close over a root hole it opened and left unfilled.
+  2. Destination holes (`[T-HoleOpen]`, `[T-HoleFill]`, `[T-HoleLeaf]`,
+     `[T-TryOpenHole]`, `[T-Abandon]`, §4.4): when a block the checker accepts
+     returns its value, that value reads back whole, with no leaf from a deeper
+     block; a block that gave up a hole returns none; no hole is consumed twice
+     or stays unconsumed outside its block.
   3. Transient sequences (§5.3, §13.5): merging restores chunk density and
      keeps the elements; no trace of tail pushes changes what a snapshot reads.
      Work and span grades form a commutative pomonoid under fork-join with an
@@ -96,53 +98,91 @@ theorem owned_capture_rejected_iff_some_run_breaks_grade (u : SkewUsage) (hu : R
     exact ⟨[1, 1], by simp [Permits], by simp [Permits, total]⟩
   · simp [skewScaleCapture, Permits]
 
-/-! ## 2. Write-once constructor holes -/
+/-! ## 2. Destination holes
+
+A checker that records each hole's age and whether it is filled, and apart from
+it a machine that writes wherever it is told. The theorems say that whatever the
+checker accepts, the machine's cells hold a whole value when its block ends. An
+operation is a hole operation wherever the program does it, so a hole carried
+through a queue, a closure or a call is the same hole. A handler that never
+resumes ends the trace, and a trace that has not closed its block yields no
+value. A fallible block ends either way: whole, or failed with the holes it gave
+up. That no program drops a hole is linearity, which is assumed here, and so is
+the release of what a failed block wrote. -/
 
 inductive HoleSort where
   | inlineField | boxedCell
   deriving DecidableEq, Repr
 
+/-- Whether a hole was given up, and whether its block has since failed and
+    dropped the storage. -/
+inductive GiveUp where
+  | no | holding | released
+  deriving DecidableEq, Repr
+
+/-- What the checker records about one hole. -/
 structure Hole where
   age : Nat
   sort : HoleSort
   filled : Bool
+  gave : GiveUp := .no
   deriving DecidableEq, Repr
 
+/-- A failing block drops every hole of its age. -/
+def Hole.release (age : Nat) (h : Hole) : Hole :=
+  if h.age = age then { h with gave := .released } else h
+
+/-- The checker's context: every hole made so far, and how many hole blocks are
+    open. -/
 structure Ctx where
   holes : List Hole
   depth : Nat
 
+/-- What a program does with holes, wherever in the program it does it. -/
 inductive HoleOp where
-  | alloc (sort : HoleSort)
-  | openBlock
-  | closeBlock
+  | openScope (sort : HoleSort)
+  | closeScope
   | fillCtor (id : Nat) (sort : HoleSort) (children : Nat) (childSort : HoleSort)
   | fillLeaf (id : Nat) (sort : HoleSort) (valueAge : Nat)
+  | giveUp (id : Nat)
+  | failScope
 
-def older (h : Hole) : Hole := if h.filled then h else { h with age := h.age + 1 }
-def younger (h : Hole) : Hole := if h.filled then h else { h with age := h.age - 1 }
-def closable (h : Hole) : Bool := h.filled || decide (0 < h.age)
-
+/-- `[T-HoleOpen]`, the two ends of a block, `[T-HoleFill]`, `[T-HoleLeaf]` and
+    `[T-Abandon]`. -/
 def step (s : Ctx) : HoleOp → Option Ctx
-  | .alloc sort => some { s with holes := s.holes ++ [⟨0, sort, false⟩] }
-  | .openBlock => some ⟨s.holes.map older, s.depth + 1⟩
-  | .closeBlock =>
-    if s.holes.all closable then some ⟨s.holes.map younger, s.depth - 1⟩ else none
+  | .openScope sort => some ⟨s.holes ++ [⟨s.depth + 1, sort, false, .no⟩], s.depth + 1⟩
+  | .closeScope =>
+    if 0 < s.depth ∧ s.holes.all (fun h =>
+        h.filled || decide (h.gave = .released) || decide (h.age ≠ s.depth)) then
+      some ⟨s.holes, s.depth - 1⟩
+    else none
   | .fillCtor id sort n childSort =>
     match s.holes[id]? with
     | none => none
     | some h =>
-      if h.filled = false ∧ h.sort = sort then
-        some { s with holes := s.holes.set id { h with filled := true } ++
-          List.replicate n ⟨h.age + 1, childSort, false⟩ }
+      if h.filled = false ∧ h.gave = .no ∧ h.sort = sort then
+        some ⟨s.holes.set id { h with filled := true } ++
+          List.replicate n ⟨h.age, childSort, false, .no⟩, s.depth⟩
       else none
   | .fillLeaf id sort valueAge =>
     match s.holes[id]? with
     | none => none
     | some h =>
-      if h.filled = false ∧ h.sort = sort ∧ valueAge ≤ h.age then
-        some { s with holes := s.holes.set id { h with filled := true } }
+      if h.filled = false ∧ h.gave = .no ∧ h.sort = sort ∧ valueAge ≤ h.age then
+        some ⟨s.holes.set id { h with filled := true }, s.depth⟩
       else none
+  | .giveUp id =>
+    match s.holes[id]? with
+    | none => none
+    | some h =>
+      if h.filled = false ∧ h.gave = .no then
+        some ⟨s.holes.set id { h with gave := .holding }, s.depth⟩
+      else none
+  | .failScope =>
+    if 0 < s.depth ∧ s.holes.all (fun h =>
+        h.filled || decide (h.gave ≠ .no) || decide (h.age ≠ s.depth)) then
+      some ⟨s.holes.map (Hole.release s.depth), s.depth - 1⟩
+    else none
 
 def run (s : Ctx) : List HoleOp → Option Ctx
   | [] => some s
@@ -151,169 +191,613 @@ def run (s : Ctx) : List HoleOp → Option Ctx
     | none => none
     | some s' => run s' ops
 
-def canSeal (s : Ctx) : Bool := decide (s.depth = 0) && s.holes.all (fun h => h.filled)
+/-- One cell of the value under construction, as the machine holds it. -/
+inductive Cell where
+  | unwritten
+  | leaf (valueAge : Nat)
+  | node (first children : Nat)
+  deriving DecidableEq, Repr
 
-/-- How many times a trace fills hole `i`. -/
-def fillsOf (i : Nat) : List HoleOp → Nat
-  | [] => 0
-  | .fillCtor id _ _ _ :: ops => (if id = i then 1 else 0) + fillsOf i ops
-  | .fillLeaf id _ _ :: ops => (if id = i then 1 else 0) + fillsOf i ops
-  | _ :: ops => fillsOf i ops
+/-- The machine: it writes wherever it is told and checks nothing. -/
+def write (m : List Cell) : HoleOp → List Cell
+  | .openScope _ => m ++ [.unwritten]
+  | .closeScope => m
+  | .fillCtor id _ n _ => m.set id (.node m.length n) ++ List.replicate n .unwritten
+  | .fillLeaf id _ a => m.set id (.leaf a)
+  | .giveUp _ => m
+  | .failScope => m
 
-/-- Hole `i` is filled, as far as the context records. -/
-def isFilled (s : Ctx) (i : Nat) : Bool := (s.holes[i]?.map (·.filled)).getD false
+def exec (m : List Cell) : List HoleOp → List Cell
+  | [] => m
+  | op :: ops => exec (write m op) ops
 
-theorem older_filled (h : Hole) : (older h).filled = h.filled := by
-  unfold older; split <;> rfl
+/-- A finished value, holding the scope age of each leaf. -/
+inductive Value where
+  | leaf (valueAge : Nat)
+  | node (children : List Value)
+  deriving Repr
 
-theorem younger_filled (h : Hole) : (younger h).filled = h.filled := by
-  unfold younger; split <;> rfl
+/-- Read the value rooted at a cell. An unwritten cell reads as nothing. -/
+def readBack (m : List Cell) : Nat → Nat → Option Value
+  | 0, _ => none
+  | fuel + 1, i =>
+    match m[i]? with
+    | none => none
+    | some .unwritten => none
+    | some (.leaf a) => some (.leaf a)
+    | some (.node first n) =>
+      ((List.range n).mapM (fun j => readBack m fuel (first + j))).map .node
 
-theorem fill_effect (s : Ctx) (id i : Nat) (x : Hole) (kids : List Hole)
-    (hx : s.holes[id]? = some x) (hk : ∀ k ∈ kids, k.filled = false) :
-    (((s.holes.set id { x with filled := true } ++ kids)[i]?).map (·.filled)).getD false =
-      (decide (id = i) || isFilled s i) := by
-  have hid : id < s.holes.length := (List.getElem?_eq_some_iff.mp hx).1
-  unfold isFilled
-  by_cases hi : i < s.holes.length
-  · rw [List.getElem?_append_left (by simpa using hi), List.getElem?_set]
-    by_cases h : id = i
-    · subst h; simp [hid]
-    · simp [h]
-  · have hne : id ≠ i := by omega
-    rw [List.getElem?_append_right (by simpa using Nat.le_of_not_lt hi)]
-    have hnone : s.holes[i]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hi)
-    simp only [hnone, hne, decide_false, Bool.false_or, Option.map_none, Option.getD_none]
-    cases hg : kids[i - (s.holes.set id { x with filled := true }).length]? with
-    | none => rfl
-    | some k => simp [hk k (List.mem_of_getElem? hg)]
+inductive Value.AllLe (bound : Nat) : Value → Prop where
+  | leaf (a : Nat) (h : a ≤ bound) : Value.AllLe bound (.leaf a)
+  | node (kids : List Value) (h : ∀ v ∈ kids, Value.AllLe bound v) :
+      Value.AllLe bound (.node kids)
 
-/-- One step: the fill count of `i` is exactly the change in its filled flag. -/
-theorem step_fills (s s' : Ctx) (op : HoleOp) (i : Nat) (h : step s op = some s') :
-    (if isFilled s' i then 1 else 0) = fillsOf i [op] + (if isFilled s i then 1 else 0) := by
+/-- What ties the checker's context to the machine's cells. -/
+structure Agrees (s : Ctx) (m : List Cell) : Prop where
+  same : m.length = s.holes.length
+  openHere : ∀ (i : Nat) (h : Hole), s.holes[i]? = some h → h.filled = false →
+    (h.gave = .no → h.age ≤ s.depth) ∧ m[i]? = some .unwritten
+  written : ∀ (i : Nat) (h : Hole), s.holes[i]? = some h → h.filled = true →
+    (∃ a, m[i]? = some (.leaf a) ∧ a ≤ h.age) ∨
+    (∃ first n, m[i]? = some (.node first n) ∧ i < first ∧ first + n ≤ s.holes.length ∧
+      ∀ j, j < n → ∃ k, s.holes[first + j]? = some k ∧ k.age = h.age ∧
+        (k.gave = .released ↔ h.gave = .released))
+
+theorem release_age (d : Nat) (h : Hole) : (h.release d).age = h.age := by
+  unfold Hole.release; split <;> rfl
+
+theorem release_filled (d : Nat) (h : Hole) : (h.release d).filled = h.filled := by
+  unfold Hole.release; split <;> rfl
+
+theorem release_together (d : Nat) (h k : Hole) (ha : k.age = h.age)
+    (hg : k.gave = .released ↔ h.gave = .released) :
+    (k.release d).gave = .released ↔ (h.release d).gave = .released := by
+  unfold Hole.release
+  by_cases e : h.age = d
+  · simp [e, ha]
+  · simp [e, ha, hg]
+
+theorem agrees_empty : Agrees ⟨[], 0⟩ [] :=
+  ⟨rfl, by simp, by simp⟩
+
+/-- Every accepted step keeps the checker's record true of the cells. -/
+theorem step_agrees (s s' : Ctx) (m : List Cell) (op : HoleOp) (ag : Agrees s m)
+    (h : step s op = some s') : Agrees s' (write m op) := by
   cases op with
-  | alloc sort =>
+  | openScope sort =>
     simp only [step, Option.some.injEq] at h
     subst h
-    have : isFilled ⟨s.holes ++ [⟨0, sort, false⟩], s.depth⟩ i = isFilled s i := by
-      unfold isFilled
+    have hlen := ag.same
+    refine ⟨by simp [write, hlen], ?_, ?_⟩
+    · intro i x hx hf
       by_cases hi : i < s.holes.length
-      · rw [List.getElem?_append_left hi]
-      · rw [List.getElem?_append_right (Nat.le_of_not_lt hi),
-          List.getElem?_eq_none (Nat.le_of_not_lt hi)]
-        cases hj : i - s.holes.length <;> simp
-    simp [this, fillsOf]
-  | openBlock =>
-    simp only [step, Option.some.injEq] at h
-    subst h
-    have : isFilled ⟨s.holes.map older, s.depth + 1⟩ i = isFilled s i := by
-      unfold isFilled
-      simp only [List.getElem?_map]
-      cases s.holes[i]? <;> simp [older_filled]
-    simp [this, fillsOf]
-  | closeBlock =>
+      · simp only [List.getElem?_append_left hi] at hx
+        have := ag.openHere i x hx hf
+        refine ⟨fun hg => Nat.le_succ_of_le (this.1 hg), ?_⟩
+        simpa [write, List.getElem?_append_left (hlen ▸ hi)] using this.2
+      · rw [List.getElem?_append_right (Nat.le_of_not_lt hi)] at hx
+        cases hk : i - s.holes.length with
+        | zero =>
+          rw [hk] at hx
+          simp only [List.getElem?_cons_zero, Option.some.injEq] at hx
+          subst hx
+          have hie : i = m.length := by omega
+          exact ⟨fun _ => Nat.le_refl _, by simp [write, hie]⟩
+        | succ k => rw [hk] at hx; simp at hx
+    · intro i x hx hf
+      by_cases hi : i < s.holes.length
+      · simp only [List.getElem?_append_left hi] at hx
+        have hm : (write m (.openScope sort))[i]? = m[i]? := by
+          simp [write, List.getElem?_append_left (hlen ▸ hi)]
+        rcases ag.written i x hx hf with ⟨a, hc, ha⟩ | ⟨first, n, hc, h1, h2, h3⟩
+        · exact .inl ⟨a, hm ▸ hc, ha⟩
+        · refine .inr ⟨first, n, hm ▸ hc, h1, by simp; omega, fun j hj => ?_⟩
+          obtain ⟨k, hk, hka⟩ := h3 j hj
+          exact ⟨k, by rw [List.getElem?_append_left (by omega)]; exact hk, hka⟩
+      · rw [List.getElem?_append_right (Nat.le_of_not_lt hi)] at hx
+        cases hk : i - s.holes.length with
+        | zero =>
+          rw [hk] at hx
+          simp only [List.getElem?_cons_zero, Option.some.injEq] at hx
+          subst hx
+          simp at hf
+        | succ k => rw [hk] at hx; simp at hx
+  | closeScope =>
     simp only [step] at h
     split at h
-    · simp only [Option.some.injEq] at h
+    · rename_i hc
+      simp only [Option.some.injEq] at h
       subst h
-      have : isFilled ⟨s.holes.map younger, s.depth - 1⟩ i = isFilled s i := by
-        unfold isFilled
-        simp only [List.getElem?_map]
-        cases s.holes[i]? <;> simp [younger_filled]
-      simp [this, fillsOf]
-    · exact absurd h (by simp)
+      refine ⟨ag.same, ?_, ag.written⟩
+      intro i x hx hf
+      have := ag.openHere i x hx hf
+      have hall := List.all_eq_true.mp hc.2 x (List.mem_of_getElem? hx)
+      simp only [hf, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hall
+      refine ⟨fun hg => ?_, this.2⟩
+      have h1 := this.1 hg
+      rcases hall with hr | hne
+      · rw [hg] at hr; cases hr
+      · simp only; omega
+    · simp at h
   | fillCtor id sort n childSort =>
     simp only [step] at h
     cases hx : s.holes[id]? with
     | none => simp [hx] at h
-    | some x =>
+    | some p =>
       simp only [hx] at h
       split at h
       · rename_i hc
         simp only [Option.some.injEq] at h
         subst h
-        have hold : isFilled s id = false := by simp [isFilled, hx, hc.1]
-        have := fill_effect s id i x (List.replicate n ⟨x.age + 1, childSort, false⟩) hx
-          (fun k hk => by rw [(List.mem_replicate.mp hk).2])
-        unfold isFilled at this ⊢
-        rw [this]
-        by_cases hid : id = i
-        · subst hid
-          unfold isFilled at hold
-          simp [fillsOf, hold]
-        · simp [fillsOf, hid]
-      · exact absurd h (by simp)
+        have hlen := ag.same
+        have hid : id < s.holes.length := (List.getElem?_eq_some_iff.mp hx).1
+        have hp := ag.openHere id p hx hc.1
+        have oldH : ∀ i, i < s.holes.length → i ≠ id →
+            (s.holes.set id { p with filled := true } ++
+              List.replicate n ⟨p.age, childSort, false, .no⟩)[i]? = s.holes[i]? := by
+          intro i hi hne
+          rw [List.getElem?_append_left (by simpa using hi), List.getElem?_set_ne (Ne.symm hne)]
+        have oldM : ∀ i, i < s.holes.length → i ≠ id →
+            (write m (.fillCtor id sort n childSort))[i]? = m[i]? := by
+          intro i hi hne
+          simp only [write]
+          rw [List.getElem?_append_left (by simp; omega), List.getElem?_set_ne (Ne.symm hne)]
+        have kid : ∀ i x, ¬ i < s.holes.length →
+            (s.holes.set id { p with filled := true } ++
+              List.replicate n ⟨p.age, childSort, false, .no⟩)[i]? = some x →
+            x = ⟨p.age, childSort, false, .no⟩ ∧ i - s.holes.length < n := by
+          intro i x hi hix
+          rw [List.getElem?_append_right (by simp; omega), List.length_set,
+            List.getElem?_replicate] at hix
+          split at hix
+          · rename_i hlt
+            simp only [Option.some.injEq] at hix
+            exact ⟨hix.symm, hlt⟩
+          · simp at hix
+        have pid : (s.holes.set id { p with filled := true } ++
+              List.replicate n ⟨p.age, childSort, false, .no⟩)[id]?
+            = some { p with filled := true } := by
+          rw [List.getElem?_append_left (by simpa using hid), List.getElem?_set_self hid]
+        refine ⟨by simp [write, hlen], ?_, ?_⟩
+        · intro i x hix hf
+          by_cases hi : i < s.holes.length
+          · have hne : i ≠ id := by
+              intro e
+              subst e
+              rw [pid] at hix
+              simp only [Option.some.injEq] at hix
+              subst hix
+              simp at hf
+            rw [oldH i hi hne] at hix
+            have := ag.openHere i x hix hf
+            exact ⟨this.1, (oldM i hi hne).symm ▸ this.2⟩
+          · obtain ⟨rfl, hlt⟩ := kid i x hi hix
+            refine ⟨fun _ => hp.1 hc.2.1, ?_⟩
+            simp only [write]
+            rw [List.getElem?_append_right (by simp; omega), List.length_set,
+              List.getElem?_replicate]
+            simp [hlen, hlt]
+        · intro i x hix hf
+          by_cases hi : i < s.holes.length
+          · by_cases hne : i = id
+            · subst hne
+              rw [pid] at hix
+              simp only [Option.some.injEq] at hix
+              subst hix
+              refine .inr ⟨m.length, n, ?_, by omega, by simp; omega, fun j hj => ?_⟩
+              · simp only [write]
+                rw [List.getElem?_append_left (by simp; omega),
+                  List.getElem?_set_self (by omega)]
+              · refine ⟨⟨p.age, childSort, false, .no⟩, ?_, rfl, by simp [hc.2.1]⟩
+                rw [List.getElem?_append_right (by simp; omega), List.length_set,
+                  List.getElem?_replicate]
+                have : m.length + j - s.holes.length = j := by omega
+                simp [this, hj]
+            · rw [oldH i hi hne] at hix
+              rcases ag.written i x hix hf with ⟨a, hca, ha⟩ | ⟨first, k, hcn, h1, h2, h3⟩
+              · exact .inl ⟨a, (oldM i hi hne).symm ▸ hca, ha⟩
+              · refine .inr ⟨first, k, (oldM i hi hne).symm ▸ hcn, h1, by simp; omega,
+                  fun j hj => ?_⟩
+                obtain ⟨c, hcj, hage⟩ := h3 j hj
+                by_cases hj' : first + j = id
+                · rw [hj'] at hcj
+                  rw [hx] at hcj
+                  simp only [Option.some.injEq] at hcj
+                  subst hcj
+                  exact ⟨{ p with filled := true }, by simp only; rw [hj']; exact pid, hage⟩
+                · exact ⟨c, (oldH _ (by omega) hj').symm ▸ hcj, hage⟩
+          · obtain ⟨rfl, _⟩ := kid i x hi hix
+            simp at hf
+      · simp at h
   | fillLeaf id sort valueAge =>
     simp only [step] at h
     cases hx : s.holes[id]? with
     | none => simp [hx] at h
-    | some x =>
+    | some p =>
       simp only [hx] at h
       split at h
       · rename_i hc
         simp only [Option.some.injEq] at h
         subst h
-        have hold : isFilled s id = false := by simp [isFilled, hx, hc.1]
-        have := fill_effect s id i x [] hx (fun k hk => by cases hk)
-        rw [List.append_nil] at this
-        unfold isFilled at this ⊢
-        rw [this]
-        by_cases hid : id = i
-        · subst hid
-          unfold isFilled at hold
-          simp [fillsOf, hold]
-        · simp [fillsOf, hid]
-      · exact absurd h (by simp)
+        have hlen := ag.same
+        have hid : id < s.holes.length := (List.getElem?_eq_some_iff.mp hx).1
+        have pid : (s.holes.set id { p with filled := true })[id]?
+            = some { p with filled := true } := List.getElem?_set_self hid
+        refine ⟨by simp [write, hlen], ?_, ?_⟩
+        · intro i x hix hf
+          have hne : i ≠ id := by
+            intro e
+            subst e
+            rw [pid] at hix
+            simp only [Option.some.injEq] at hix
+            subst hix
+            simp at hf
+          rw [List.getElem?_set_ne (Ne.symm hne)] at hix
+          have := ag.openHere i x hix hf
+          exact ⟨this.1, by simpa [write, List.getElem?_set_ne (Ne.symm hne)] using this.2⟩
+        · intro i x hix hf
+          by_cases hne : i = id
+          · subst hne
+            rw [pid] at hix
+            simp only [Option.some.injEq] at hix
+            subst hix
+            exact .inl ⟨valueAge, by simp [write, List.getElem?_set_self (hlen ▸ hid)], hc.2.2.2⟩
+          · rw [List.getElem?_set_ne (Ne.symm hne)] at hix
+            have hm : (write m (.fillLeaf id sort valueAge))[i]? = m[i]? := by
+              simp [write, List.getElem?_set_ne (Ne.symm hne)]
+            rcases ag.written i x hix hf with ⟨a, hca, ha⟩ | ⟨first, k, hcn, h1, h2, h3⟩
+            · exact .inl ⟨a, hm ▸ hca, ha⟩
+            · refine .inr ⟨first, k, hm ▸ hcn, h1, by simpa using h2, fun j hj => ?_⟩
+              obtain ⟨c, hcj, hage⟩ := h3 j hj
+              by_cases hj' : first + j = id
+              · rw [hj'] at hcj
+                rw [hx] at hcj
+                simp only [Option.some.injEq] at hcj
+                subst hcj
+                exact ⟨{ p with filled := true }, by simp only; rw [hj']; exact pid, hage⟩
+              · exact ⟨c, by rw [List.getElem?_set_ne (Ne.symm hj')]; exact hcj, hage⟩
+      · simp at h
+  | giveUp id =>
+    simp only [step] at h
+    cases hx : s.holes[id]? with
+    | none => simp [hx] at h
+    | some p =>
+      simp only [hx] at h
+      split at h
+      · rename_i hc
+        simp only [Option.some.injEq] at h
+        subst h
+        have hid : id < s.holes.length := (List.getElem?_eq_some_iff.mp hx).1
+        have pid : (s.holes.set id { p with gave := .holding })[id]?
+            = some { p with gave := .holding } := List.getElem?_set_self hid
+        refine ⟨by simpa [write] using ag.same, ?_, ?_⟩
+        · intro i x hix hf
+          by_cases hne : i = id
+          · subst hne
+            rw [pid] at hix
+            simp only [Option.some.injEq] at hix
+            subst hix
+            exact ⟨by simp, (ag.openHere i p hx hc.1).2⟩
+          · rw [List.getElem?_set_ne (Ne.symm hne)] at hix
+            exact ag.openHere i x hix hf
+        · intro i x hix hf
+          have hne : i ≠ id := by
+            intro e
+            subst e
+            rw [pid] at hix
+            simp only [Option.some.injEq] at hix
+            subst hix
+            simp [hc.1] at hf
+          rw [List.getElem?_set_ne (Ne.symm hne)] at hix
+          rcases ag.written i x hix hf with ⟨a, hca, ha⟩ | ⟨first, k, hcn, h1, h2, h3⟩
+          · exact .inl ⟨a, hca, ha⟩
+          · refine .inr ⟨first, k, hcn, h1, by simpa using h2, fun j hj => ?_⟩
+            obtain ⟨c, hcj, hage, hrel⟩ := h3 j hj
+            by_cases hj' : first + j = id
+            · rw [hj'] at hcj
+              rw [hx] at hcj
+              simp only [Option.some.injEq] at hcj
+              subst hcj
+              refine ⟨{ p with gave := .holding }, by simp only; rw [hj']; exact pid, hage, ?_⟩
+              simpa [hc.2] using hrel
+            · exact ⟨c, by rw [List.getElem?_set_ne (Ne.symm hj')]; exact hcj, hage, hrel⟩
+      · simp at h
+  | failScope =>
+    simp only [step] at h
+    split at h
+    · rename_i hc
+      simp only [Option.some.injEq] at h
+      subst h
+      have back : ∀ (i : Nat) (x : Hole), (s.holes.map (Hole.release s.depth))[i]? = some x →
+          ∃ y : Hole, s.holes[i]? = some y ∧ y.release s.depth = x := by
+        intro i x hix
+        simpa [List.getElem?_map, Option.map_eq_some_iff] using hix
+      refine ⟨by simpa [write] using ag.same, ?_, ?_⟩
+      · intro i x hix hf
+        obtain ⟨y, hy, rfl⟩ := back i x hix
+        rw [release_filled] at hf
+        have := ag.openHere i y hy hf
+        have hall := List.all_eq_true.mp hc.2 y (List.mem_of_getElem? hy)
+        simp only [hf, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq] at hall
+        refine ⟨fun hg => ?_, this.2⟩
+        have hne : y.age ≠ s.depth := by
+          intro e
+          simp [Hole.release, e] at hg
+        have hyg : y.gave = .no := by simpa [Hole.release, hne] using hg
+        have h1 := this.1 hyg
+        rw [release_age]
+        simp only
+        omega
+      · intro i x hix hf
+        obtain ⟨y, hy, rfl⟩ := back i x hix
+        rw [release_filled] at hf
+        rcases ag.written i y hy hf with ⟨a, hca, ha⟩ | ⟨first, k, hcn, h1, h2, h3⟩
+        · exact .inl ⟨a, hca, by rw [release_age]; exact ha⟩
+        · refine .inr ⟨first, k, hcn, h1, by simpa using h2, fun j hj => ?_⟩
+          obtain ⟨c, hcj, hage, hrel⟩ := h3 j hj
+          refine ⟨c.release s.depth, by simp [List.getElem?_map, hcj], ?_,
+            release_together _ _ _ hage hrel⟩
+          rw [release_age, release_age]
+          exact hage
+    · simp at h
 
-theorem fillsOf_cons (i : Nat) (op : HoleOp) (ops : List HoleOp) :
-    fillsOf i (op :: ops) = fillsOf i [op] + fillsOf i ops := by
-  cases op <;> simp [fillsOf]
-
-theorem run_fills (ops : List HoleOp) (s s' : Ctx) (i : Nat) (h : run s ops = some s') :
-    (if isFilled s' i then 1 else 0) = fillsOf i ops + (if isFilled s i then 1 else 0) := by
-  induction ops generalizing s with
+theorem run_agrees (ops : List HoleOp) (s s' : Ctx) (m : List Cell) (ag : Agrees s m)
+    (h : run s ops = some s') : Agrees s' (exec m ops) := by
+  induction ops generalizing s m with
   | nil =>
     simp only [run, Option.some.injEq] at h
     subst h
-    simp [fillsOf]
+    exact ag
   | cons op ops ih =>
     simp only [run] at h
     cases hs : step s op with
     | none => simp [hs] at h
-    | some m =>
+    | some t =>
       simp only [hs] at h
-      rw [ih m h, step_fills s m op i hs, fillsOf_cons i op ops]
-      omega
+      exact ih t _ (step_agrees s t m op ag hs) h
 
-theorem successful_trace_fills_no_hole_twice (ops : List HoleOp) (s : Ctx) (i : Nat)
-    (h : run ⟨[], 0⟩ ops = some s) : fillsOf i ops ≤ 1 := by
-  have := run_fills ops _ s i h
-  have h0 : isFilled ⟨[], 0⟩ i = false := by simp [isFilled]
-  rw [h0] at this
-  simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at this
-  split at this <;> omega
+theorem mapM_reads (f : Nat → Option Value) (P : Value → Prop) :
+    ∀ l : List Nat, (∀ x ∈ l, ∃ v, f x = some v ∧ P v) →
+      ∃ vs, l.mapM f = some vs ∧ ∀ v ∈ vs, P v
+  | [], _ => ⟨[], by simp, by simp⟩
+  | x :: l, h => by
+    obtain ⟨v, hv, pv⟩ := h x (by simp)
+    obtain ⟨vs, hvs, pvs⟩ := mapM_reads f P l (fun y hy => h y (by simp [hy]))
+    exact ⟨v :: vs, by simp [hv, hvs], by
+      intro w hw
+      rcases List.mem_cons.mp hw with rfl | hw
+      · exact pv
+      · exact pvs w hw⟩
 
-theorem sealed_trace_filled_every_hole_once (ops : List HoleOp) (s : Ctx) (i : Nat)
-    (h : run ⟨[], 0⟩ ops = some s) (hseal : canSeal s = true) (hi : i < s.holes.length) :
-    fillsOf i ops = 1 := by
-  have hall : ∀ x ∈ s.holes, x.filled = true := by
-    simp only [canSeal, Bool.and_eq_true, List.all_eq_true] at hseal
-    exact hseal.2
-  have hf : isFilled s i = true := by
-    simp [isFilled, List.getElem?_eq_getElem hi, hall _ (List.getElem_mem hi)]
-  have := run_fills ops _ s i h
-  have h0 : isFilled ⟨[], 0⟩ i = false := by simp [isFilled]
-  rw [h0, hf] at this
-  simp only [↓reduceIte, Bool.false_eq_true, Nat.add_zero] at this
-  omega
+/-- When no live hole of age `a` is open, every live cell of that age reads as a
+    whole value, and no leaf in it comes from a deeper block. -/
+theorem complete_reads (s : Ctx) (m : List Cell) (ag : Agrees s m) (a : Nat)
+    (closed : ∀ (i : Nat) (h : Hole), s.holes[i]? = some h → h.age = a →
+      h.gave ≠ .released → h.filled = true) :
+    ∀ (fuel i : Nat) (h : Hole), s.holes[i]? = some h → h.age = a → h.gave ≠ .released →
+      s.holes.length < fuel + i → ∃ v, readBack m fuel i = some v ∧ v.AllLe a
+  | 0, i, h, hi, _, _, hf => by
+    have : i < s.holes.length := (List.getElem?_eq_some_iff.mp hi).1
+    omega
+  | fuel + 1, i, h, hi, ha, hr, hf => by
+    rcases ag.written i h hi (closed i h hi ha hr) with
+      ⟨b, hc, hb⟩ | ⟨first, n, hc, h1, h2, h3⟩
+    · exact ⟨.leaf b, by simp [readBack, hc], .leaf b (by omega)⟩
+    · have kids : ∀ x ∈ List.range n, ∃ v, readBack m fuel (first + x) = some v ∧ v.AllLe a := by
+        intro j hj
+        obtain ⟨k, hk, hka, hkr⟩ := h3 j (List.mem_range.mp hj)
+        exact complete_reads s m ag a closed fuel (first + j) k hk (by omega)
+          (fun e => hr (hkr.mp e)) (by omega)
+      obtain ⟨vs, hvs, hle⟩ := mapM_reads _ _ _ kids
+      exact ⟨.node vs, by simp [readBack, hc, hvs], .node vs hle⟩
 
-/-- Traces whose blocks open and close in matching pairs. -/
-inductive Balanced : List HoleOp → Prop where
-  | nil : Balanced []
-  | plain (op : HoleOp) (rest : List HoleOp) (h₁ : op ≠ .openBlock) (h₂ : op ≠ .closeBlock)
-      (hr : Balanced rest) : Balanced (op :: rest)
-  | block (body rest : List HoleOp) (hb : Balanced body) (hr : Balanced rest) :
-      Balanced (.openBlock :: body ++ .closeBlock :: rest)
+/-- A hole block that the checker lets return its value leaves nothing unwritten:
+    every live cell of its age, its root included, reads as a whole value with no
+    leaf from a deeper block. -/
+theorem closed_block_reads (ops : List HoleOp) (s s' : Ctx) (i : Nat) (h : Hole)
+    (hrun : run ⟨[], 0⟩ ops = some s) (hclose : step s .closeScope = some s')
+    (hi : s.holes[i]? = some h) (ha : h.age = s.depth) (hr : h.gave ≠ .released) :
+    ∃ v, readBack (exec [] ops) (s.holes.length + 1) i = some v ∧ v.AllLe s.depth := by
+  have ag := run_agrees ops _ s [] agrees_empty hrun
+  refine complete_reads s _ ag s.depth (fun j k hj hk hkr => ?_) _ i h hi ha hr (by omega)
+  simp only [step] at hclose
+  split at hclose
+  · rename_i hc
+    have := List.all_eq_true.mp hc.2 k (List.mem_of_getElem? hj)
+    simpa [hk, hkr] using this
+  · simp at hclose
+
+/-- A block that gave up a hole cannot return a value. -/
+theorem gave_up_block_does_not_close (s : Ctx) (i : Nat) (h : Hole)
+    (hi : s.holes[i]? = some h) (hf : h.filled = false) (hg : h.gave = .holding)
+    (ha : h.age = s.depth) : step s .closeScope = none := by
+  simp only [step]
+  split
+  · rename_i hc
+    have := List.all_eq_true.mp hc.2 h (List.mem_of_getElem? hi)
+    simp [hf, hg, ha] at this
+  · rfl
+
+/-- Outside every block each hole was filled or given up, wherever the program
+    carried it. -/
+theorem no_hole_outlives_its_block (ops : List HoleOp) (s : Ctx)
+    (hrun : run ⟨[], 0⟩ ops = some s) (hd : s.depth = 0)
+    (i : Nat) (h : Hole) (hi : s.holes[i]? = some h) (ha : 0 < h.age) :
+    h.filled = true ∨ h.gave ≠ .no := by
+  have ag := run_agrees ops _ s [] agrees_empty hrun
+  cases hf : h.filled with
+  | true => exact .inl rfl
+  | false =>
+    refine .inr fun hg => ?_
+    have := (ag.openHere i h hi hf).1 hg
+    omega
+
+/-- `[7, 8]` built top-down from a tail hole carried from one constructor to the
+    next: `Cons(head, tail)` leaves two holes, the last tail takes `Nil`, which
+    has none, and the block ends with the list complete. -/
+def differenceList : List HoleOp :=
+  [ .openScope .inlineField,
+    .fillCtor 0 .inlineField 2 .inlineField,
+    .fillLeaf 1 .inlineField 0,
+    .fillCtor 2 .inlineField 2 .inlineField,
+    .fillLeaf 3 .inlineField 0,
+    .fillCtor 4 .inlineField 0 .inlineField,
+    .closeScope ]
+
+example : (run ⟨[], 0⟩ differenceList).isSome = true := by decide
+
+example : readBack (exec [] differenceList) 6 0 =
+    some (.node [.leaf 0, .node [.leaf 0, .node []]]) := by rfl
+
+/-- The block cannot end while the tail is open. -/
+example : run ⟨[], 0⟩ (differenceList.take 5 ++ [.closeScope]) = none := by decide
+
+/-- A value from an inner block does not fit a hole of the outer one. -/
+example : run ⟨[], 0⟩
+    [.openScope .inlineField, .openScope .inlineField, .fillLeaf 0 .inlineField 2] = none := by
+  decide
+
+/-- The machine alone would finish a block early and leave a cell unwritten. -/
+example : readBack (exec [] (differenceList.take 5 ++ [.closeScope])) 6 0 = none := by rfl
+
+/-- The same list given up at its tail fails its block, and does not close it. -/
+example : (run ⟨[], 0⟩ (differenceList.take 5 ++ [.giveUp 4, .failScope])).isSome = true := by
+  decide
+
+example : run ⟨[], 0⟩ (differenceList.take 5 ++ [.giveUp 4, .closeScope]) = none := by decide
+
+/-- A block after a failed one closes on its own holes. -/
+example : (run ⟨[], 0⟩ [.openScope .inlineField, .giveUp 0, .failScope,
+    .openScope .inlineField, .fillLeaf 1 .inlineField 0, .closeScope]).isSome = true := by
+  decide
+
+/-- The hole an operation consumes. -/
+def HoleOp.target : HoleOp → Option Nat
+  | .fillCtor id _ _ _ => some id
+  | .fillLeaf id _ _ => some id
+  | .giveUp id => some id
+  | _ => none
+
+/-- Hole `i` exists and was filled or given up. -/
+def Used (s : Ctx) (i : Nat) : Prop :=
+  ∃ h, s.holes[i]? = some h ∧ (h.filled = true ∨ h.gave ≠ .no)
+
+theorem used_set (l : List Hole) (id i : Nat) (p q : Hole) (rest : List Hole) (d : Nat)
+    (hp : l[id]? = some p) (hq : q.filled = true ∨ q.gave ≠ .no)
+    (h : i = id ∨ Used ⟨l, d⟩ i) : Used ⟨l.set id q ++ rest, d⟩ i := by
+  have hid : id < l.length := (List.getElem?_eq_some_iff.mp hp).1
+  have hi : i < l.length := by
+    rcases h with rfl | ⟨x, hx, _⟩
+    · exact hid
+    · exact (List.getElem?_eq_some_iff.mp hx).1
+  simp only [Used, List.getElem?_append_left (show i < (l.set id _).length by simpa using hi)]
+  by_cases e : i = id
+  · subst e
+    exact ⟨_, List.getElem?_set_self hid, hq⟩
+  · rcases h with h | ⟨x, hx, hf⟩
+    · exact absurd h e
+    · exact ⟨x, by rw [List.getElem?_set_ne (Ne.symm e)]; exact hx, hf⟩
+
+/-- An accepted step consumes its target and leaves every used hole used. -/
+theorem step_uses (s s' : Ctx) (op : HoleOp) (i : Nat) (h : step s op = some s')
+    (hi : op.target = some i ∨ Used s i) : Used s' i := by
+  cases op with
+  | openScope sort =>
+    simp only [step, Option.some.injEq] at h
+    subst h
+    rcases hi with hi | ⟨x, hx, hf⟩
+    · simp [HoleOp.target] at hi
+    · exact ⟨x, by
+        simpa [List.getElem?_append_left (List.getElem?_eq_some_iff.mp hx).1] using hx, hf⟩
+  | closeScope =>
+    simp only [step] at h
+    split at h
+    · simp only [Option.some.injEq] at h
+      subst h
+      rcases hi with hi | hi
+      · simp [HoleOp.target] at hi
+      · exact hi
+    · simp at h
+  | fillCtor id sort n childSort =>
+    simp only [step] at h
+    cases hx : s.holes[id]? with
+    | none => simp [hx] at h
+    | some p =>
+      simp only [hx] at h
+      split at h
+      · simp only [Option.some.injEq] at h
+        subst h
+        refine used_set _ _ _ p _ _ _ hx (.inl rfl) (hi.imp_left fun e => ?_)
+        simpa [HoleOp.target] using e.symm
+      · simp at h
+  | fillLeaf id sort valueAge =>
+    simp only [step] at h
+    cases hx : s.holes[id]? with
+    | none => simp [hx] at h
+    | some p =>
+      simp only [hx] at h
+      split at h
+      · simp only [Option.some.injEq] at h
+        subst h
+        have := used_set s.holes id i p { p with filled := true } [] s.depth hx (.inl rfl)
+          (hi.imp_left fun e => by simpa [HoleOp.target] using e.symm)
+        simpa using this
+      · simp at h
+  | giveUp id =>
+    simp only [step] at h
+    cases hx : s.holes[id]? with
+    | none => simp [hx] at h
+    | some p =>
+      simp only [hx] at h
+      split at h
+      · simp only [Option.some.injEq] at h
+        subst h
+        have := used_set s.holes id i p { p with gave := .holding } [] s.depth hx
+          (.inr (by simp)) (hi.imp_left fun e => by simpa [HoleOp.target] using e.symm)
+        simpa using this
+      · simp at h
+  | failScope =>
+    simp only [step] at h
+    split at h
+    · simp only [Option.some.injEq] at h
+      subst h
+      rcases hi with hi | ⟨x, hx, hf⟩
+      · simp [HoleOp.target] at hi
+      · refine ⟨x.release s.depth, by simp [List.getElem?_map, hx], ?_⟩
+        unfold Hole.release
+        split
+        · exact .inr (by simp)
+        · exact hf
+    · simp at h
+
+theorem step_refuses_reuse (s : Ctx) (op : HoleOp) (i : Nat) (ht : op.target = some i)
+    (hf : Used s i) : step s op = none := by
+  obtain ⟨h, hh, hused⟩ := hf
+  have refuse : ¬ (h.filled = false ∧ h.gave = .no) := by
+    rintro ⟨hf, hg⟩
+    rcases hused with hu | hu
+    · rw [hf] at hu; cases hu
+    · exact hu hg
+  cases op with
+  | openScope => simp [HoleOp.target] at ht
+  | closeScope => simp [HoleOp.target] at ht
+  | failScope => simp [HoleOp.target] at ht
+  | fillCtor id sort n childSort =>
+    simp only [HoleOp.target, Option.some.injEq] at ht
+    subst ht
+    simp only [step, hh]
+    exact ite_eq_right fun c => refuse ⟨c.1, c.2.1⟩
+  | fillLeaf id sort valueAge =>
+    simp only [HoleOp.target, Option.some.injEq] at ht
+    subst ht
+    simp only [step, hh]
+    exact ite_eq_right fun c => refuse ⟨c.1, c.2.1⟩
+  | giveUp id =>
+    simp only [HoleOp.target, Option.some.injEq] at ht
+    subst ht
+    simp only [step, hh]
+    exact ite_eq_right refuse
 
 theorem run_append (a b : List HoleOp) (s : Ctx) :
     run s (a ++ b) = (run s a).bind (fun m => run m b) := by
@@ -323,101 +807,41 @@ theorem run_append (a b : List HoleOp) (s : Ctx) :
     simp only [List.cons_append, run]
     cases step s op <;> simp [ih]
 
-/-- An unfilled hole keeps its age across any balanced trace that leaves it unfilled. -/
-theorem balanced_keeps_age (ops : List HoleOp) (hb : Balanced ops) (s s' : Ctx) (i a : Nat)
-    (so : HoleSort) (h : run s ops = some s') (hi : s.holes[i]? = some ⟨a, so, false⟩)
-    (hn : fillsOf i ops = 0) : s'.holes[i]? = some ⟨a, so, false⟩ := by
-  induction hb generalizing s s' a with
+theorem run_keeps_used (ops : List HoleOp) (s s' : Ctx) (i : Nat)
+    (h : run s ops = some s') (hf : Used s i) : Used s' i := by
+  induction ops generalizing s with
   | nil =>
     simp only [run, Option.some.injEq] at h
     subst h
-    exact hi
-  | plain op rest h₁ h₂ _ ih =>
+    exact hf
+  | cons op ops ih =>
     simp only [run] at h
     cases hs : step s op with
     | none => simp [hs] at h
-    | some m =>
+    | some t =>
       simp only [hs] at h
-      rw [fillsOf_cons] at hn
-      refine ih m s' a h ?_ (by omega)
-      have hlt : i < s.holes.length := (List.getElem?_eq_some_iff.mp hi).1
-      cases op with
-      | alloc sort =>
-        simp only [step, Option.some.injEq] at hs
-        subst hs
-        simpa [List.getElem?_append_left hlt] using hi
-      | openBlock => exact absurd rfl h₁
-      | closeBlock => exact absurd rfl h₂
-      | fillCtor id sort n childSort =>
-        have hne : id ≠ i := by
-          intro e
-          simp [fillsOf, e] at hn
-        simp only [step] at hs
-        cases hx : s.holes[id]? with
-        | none => simp [hx] at hs
-        | some x =>
-          simp only [hx] at hs
-          split at hs
-          · simp only [Option.some.injEq] at hs
-            subst hs
-            rw [List.getElem?_append_left (by simpa using hlt), List.getElem?_set]
-            simpa [hne] using hi
-          · exact absurd hs (by simp)
-      | fillLeaf id sort valueAge =>
-        have hne : id ≠ i := by
-          intro e
-          simp [fillsOf, e] at hn
-        simp only [step] at hs
-        cases hx : s.holes[id]? with
-        | none => simp [hx] at hs
-        | some x =>
-          simp only [hx] at hs
-          split at hs
-          · simp only [Option.some.injEq] at hs
-            subst hs
-            rw [List.getElem?_set]
-            simpa [hne] using hi
-          · exact absurd hs (by simp)
-  | block body rest _ _ ihb ihr =>
-    rw [List.cons_append] at h hn
-    simp only [run, step] at h
-    rw [run_append] at h
-    cases hm : run ⟨s.holes.map older, s.depth + 1⟩ body with
-    | none => simp [hm] at h
-    | some m =>
-      simp only [hm, Option.bind_some, run, step] at h
-      have fills : ∀ x y : List HoleOp, fillsOf i (x ++ y) = fillsOf i x + fillsOf i y := by
-        intro x y
-        induction x with
-        | nil => simp [fillsOf]
-        | cons op x ih =>
-          rw [List.cons_append, fillsOf_cons, ih, fillsOf_cons i op x]
-          omega
-      rw [fillsOf_cons, fills, fillsOf_cons i .closeBlock] at hn
-      have hopen : (s.holes.map older)[i]? = some ⟨a + 1, so, false⟩ := by
-        simp [List.getElem?_map, hi, older]
-      have hbody := ihb ⟨s.holes.map older, s.depth + 1⟩ m (a + 1) hm hopen (by omega)
-      by_cases hc : m.holes.all closable
-      · rw [ite_eq_left hc] at h
-        refine ihr ⟨m.holes.map younger, m.depth - 1⟩ s' a h ?_ (by omega)
-        simp [List.getElem?_map, hbody, younger]
-      · rw [ite_eq_right hc] at h
-        simp at h
+      exact ih t h (step_uses s t op i hs (.inr hf))
 
-theorem block_cannot_close_over_its_open_root (s s' : Ctx) (sort : HoleSort)
-    (body : List HoleOp) (hb : Balanced body)
-    (h : run s (.alloc sort :: body) = some s')
-    (hn : fillsOf s.holes.length body = 0) : step s' .closeBlock = none := by
-  simp only [run, step] at h
-  have hfresh : (s.holes ++ [⟨0, sort, false⟩] : List Hole)[s.holes.length]?
-      = some ⟨0, sort, false⟩ := by simp
-  have := balanced_keeps_age body hb _ s' _ 0 sort h hfresh hn
-  have hmem := List.mem_of_getElem? this
-  have : ¬ s'.holes.all closable = true := by
-    intro hall
-    have := List.all_eq_true.mp hall _ hmem
-    simp [closable] at this
-  simp [step, this]
+/-- A hole is consumed once: no accepted trace fills or gives up the same hole
+    twice, so none is written twice or written after it was given up. -/
+theorem no_hole_is_used_twice (a b c : List HoleOp) (x y : HoleOp) (i : Nat)
+    (hx : x.target = some i) (hy : y.target = some i) (s : Ctx) :
+    run s (a ++ x :: (b ++ y :: c)) = none := by
+  rw [run_append]
+  cases ha : run s a with
+  | none => rfl
+  | some t =>
+    simp only [Option.bind_some, run]
+    cases ht : step t x with
+    | none => rfl
+    | some u =>
+      simp only
+      rw [run_append]
+      cases hb : run u b with
+      | none => rfl
+      | some v =>
+        have := run_keeps_used b u v i hb (step_uses t u x i ht (.inl hx))
+        simp [run, step_refuses_reuse v y i hy this]
 
 /-! ## 3. Transient sequences and work/span grades -/
 
@@ -824,9 +1248,10 @@ end Vesper.FunctionalBehavior
 
 #print axioms Vesper.FunctionalBehavior.subusage_iff_inclusion
 #print axioms Vesper.FunctionalBehavior.owned_capture_rejected_iff_some_run_breaks_grade
-#print axioms Vesper.FunctionalBehavior.successful_trace_fills_no_hole_twice
-#print axioms Vesper.FunctionalBehavior.sealed_trace_filled_every_hole_once
-#print axioms Vesper.FunctionalBehavior.block_cannot_close_over_its_open_root
+#print axioms Vesper.FunctionalBehavior.closed_block_reads
+#print axioms Vesper.FunctionalBehavior.no_hole_outlives_its_block
+#print axioms Vesper.FunctionalBehavior.no_hole_is_used_twice
+#print axioms Vesper.FunctionalBehavior.gave_up_block_does_not_close
 #print axioms Vesper.FunctionalBehavior.normalize_restores_density
 #print axioms Vesper.FunctionalBehavior.snapshot_reads_survive_any_pushes
 #print axioms Vesper.FunctionalBehavior.stale_holder_cannot_push

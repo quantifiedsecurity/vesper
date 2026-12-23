@@ -78,8 +78,9 @@ const F64_BYTES: u64 = 8;
 // How deeply a signature's types may refer to one another.
 const MAX_SIGNATURE_DEPTH: u64 = 64;
 
-// What a `_Generic` alternative may spell a returned string as: C returns
-// `char *` as often as `const char *`.
+// What a `_Generic` alternative may spell a string as: C returns `char *` as
+// often as `const char *`, and takes `char *const *` for an array of strings
+// (`getopt`, `execv`) as often as `const char *const *`.
 copy enum Constness {
     AsDeclared,
     AsMutable,
@@ -362,7 +363,10 @@ fn put_type(
             put(inout text_out, "wchar_t");
             put_pointer(inout text_out, true, constness);
         },
-        SysTypeKind::YtCStrArray => put(inout text_out, "char const * const *"),
+        SysTypeKind::YtCStrArray => match constness {
+            Constness::AsDeclared => put(inout text_out, "char const * const *"),
+            Constness::AsMutable => put(inout text_out, "char * const *"),
+        },
         SysTypeKind::YtMappingSized => put(inout text_out, "void *"),
         SysTypeKind::YtOption
         | SysTypeKind::YtValidated
@@ -503,6 +507,7 @@ fn put_signature(
             module,
             signature.params.start,
             signature.params.count,
+            Constness::AsDeclared,
         );
         put(inout line, ");\n");
         w.depth = w.depth -% 1;
@@ -513,13 +518,34 @@ fn put_signature(
     put_number(inout text_out, i);
 }
 
-// The C type of a parameter: its `@link_name`, else what its type gives.
+// Whether `ty` is an array of strings, which may be absent.
+fn is_string_array(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtCStrArray => true,
+        SysTypeKind::YtOption => is_string_array(in ir, node.inner),
+        _ => false,
+    }
+}
+
+fn takes_string_array(in ir: SysModuleIr, fun: SysFun) -> bool {
+    for i in 0..fun.params.count {
+        if is_string_array(in ir, param_at(in ir, fun.params.start +% i).ty) {
+            return true;
+        }
+    }
+    false
+}
+
+// The C type of a parameter: its `@link_name`, else what its type gives, an
+// array of strings spelled as `strings` says.
 fn put_parameter_type(
     inout w: Writer,
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
     module: Module,
     param: SysParameter,
+    strings: Constness,
 ) eff [Fail[ModuleError]] {
     if has_c_name(in ir, param.name) {
         put_c_name(inout text_out, in ir, param.name, Spelling::SpellType);
@@ -531,7 +557,11 @@ fn put_parameter_type(
             module,
             param.ty,
             param.length == SysLengthUnit::YnBytes,
-            Constness::AsDeclared,
+            if is_string_array(in ir, param.ty) {
+                strings
+            } else {
+                Constness::AsDeclared
+            },
         );
     }
 }
@@ -543,6 +573,7 @@ fn put_parameter_list(
     module: Module,
     start: u64,
     count: u64,
+    strings: Constness,
 ) eff [Fail[ModuleError]] {
     if count == 0 {
         put(inout text_out, "void");
@@ -552,7 +583,14 @@ fn put_parameter_list(
         if i > 0 {
             put(inout text_out, ", ");
         }
-        put_parameter_type(inout w, inout text_out, in ir, module, param_at(in ir, start +% i));
+        put_parameter_type(
+            inout w,
+            inout text_out,
+            in ir,
+            module,
+            param_at(in ir, start +% i),
+            strings,
+        );
     }
 }
 
@@ -889,6 +927,7 @@ fn put_called_type(
             in written,
             module,
             param_at(in written, fun.params.start +% i),
+            Constness::AsDeclared,
         );
         put(inout text_out, ") *)0");
     }
@@ -904,6 +943,7 @@ fn put_alternative(
     fun: SysFun,
     symbol: SysName,
     constness: Constness,
+    strings: Constness,
 ) eff [Fail[ModuleError]] {
     let variadic = fun.variadic_from != SYS_NONE;
     let fixed = if variadic {
@@ -917,11 +957,72 @@ fn put_alternative(
         put_return_type(inout w, inout condition, in written, module, fun, constness);
     }
     put(inout condition, " (*)(");
-    put_parameter_list(inout w, inout condition, in written, module, fun.params.start, fixed);
+    put_parameter_list(
+        inout w,
+        inout condition,
+        in written,
+        module,
+        fun.params.start,
+        fixed,
+        strings,
+    );
     if variadic {
         put(inout condition, ", ...");
     }
     put(inout condition, "): 1, ");
+}
+
+// Each spelling of `fun` that the headers may declare: a returned string and
+// an array of strings vary apart.
+fn put_alternatives(
+    inout w: Writer,
+    inout condition: ChunkSeq[u8],
+    in written: SysModuleIr,
+    module: Module,
+    fun: SysFun,
+    symbol: SysName,
+    arrays: bool,
+    returned: bool,
+) eff [Fail[ModuleError]] {
+    let declared = Constness::AsDeclared;
+    let mutable = Constness::AsMutable;
+    put_alternative(inout w, inout condition, in written, module, fun, symbol, declared, declared);
+    if arrays {
+        put_alternative(
+            inout w,
+            inout condition,
+            in written,
+            module,
+            fun,
+            symbol,
+            declared,
+            mutable,
+        );
+    }
+    if returned {
+        put_alternative(
+            inout w,
+            inout condition,
+            in written,
+            module,
+            fun,
+            symbol,
+            mutable,
+            declared,
+        );
+    }
+    if returned && arrays {
+        put_alternative(
+            inout w,
+            inout condition,
+            in written,
+            module,
+            fun,
+            symbol,
+            mutable,
+            mutable,
+        );
+    }
 }
 
 fn put_function(
@@ -947,26 +1048,9 @@ fn put_function(
     put(inout condition, "_Generic(&");
     put_name(inout condition, in ir, symbol);
     put(inout condition, ", ");
-    put_alternative(
-        inout w,
-        inout condition,
-        in written,
-        module,
-        fun,
-        symbol,
-        Constness::AsDeclared,
-    );
-    if fun.raw == SYS_NONE && returns_string(in written, fun.result) {
-        put_alternative(
-            inout w,
-            inout condition,
-            in written,
-            module,
-            fun,
-            symbol,
-            Constness::AsMutable,
-        );
-    }
+    let arrays = takes_string_array(in written, fun);
+    let returned = fun.raw == SYS_NONE && returns_string(in written, fun.result);
+    put_alternatives(inout w, inout condition, in written, module, fun, symbol, arrays, returned);
     put(inout condition, "default: 0)");
     put_assertion(inout w, in condition.as_slice(), in ir, fun.name, no_member(), "signature");
     // A spelling `@link_name` gives a parameter keeps the declared width.

@@ -1,0 +1,148 @@
+//! A bounded little-endian reader of unwind tables. Reading past the end
+//! yields zeros and marks the reader, so a parser checks `ok` once.
+
+const BYTE_SHIFT: u32 = 8;
+const LEB_PAYLOAD: u64 = 127;
+const LEB_CONTINUE: u64 = 128;
+const LEB_SIGN: u64 = 64;
+const LEB_SHIFT: u64 = 7;
+const WORD_BITS: u64 = 64;
+const ALL_ONES: u64 = 18446744073709551615;
+const HALF_BYTES: u64 = 2;
+const WORD32_BYTES: u64 = 4;
+const WORD64_BYTES: u64 = 8;
+
+pub copy struct Reader {
+    at: u64,
+    end: u64,
+    ok: bool,
+}
+
+pub fn reader(at: u64, end: u64) -> Reader {
+    Reader { at, end, ok: true }
+}
+
+pub fn reader_at(in r: Reader) -> u64 {
+    r.at
+}
+
+pub fn reader_end(in r: Reader) -> u64 {
+    r.end
+}
+
+pub fn reader_ok(in r: Reader) -> bool {
+    r.ok
+}
+
+/// Whether bytes are left to read.
+pub fn reader_more(in r: Reader) -> bool {
+    r.ok && r.at < r.end
+}
+
+/// Marks a read past the end and leaves the reader with nothing more to read.
+fn fail(inout r: Reader) {
+    r = Reader { at: r.at, end: r.at, ok: false };
+}
+
+pub fn skip_bytes(inout r: Reader, count: u64) {
+    if count > r.end -% r.at {
+        fail(inout r);
+    } else {
+        r.at = r.at +% count;
+    }
+}
+
+pub fn read_u8(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    if r.at >= r.end || r.at >= bytes.len() {
+        fail(inout r);
+        return 0;
+    }
+    let value = widen_u64(bytes.try_get(r.at).unwrap_or(0));
+    r.at = r.at +% 1;
+    value
+}
+
+fn shifted_left(value: u64, bits: u64) -> u64 {
+    if bits >= WORD_BITS {
+        0
+    } else {
+        wrapping_shl_u64(value, narrow_u32(bits))
+    }
+}
+
+fn narrow_u32(value: u64) -> u32 {
+    wrapping_u32(value)
+}
+
+/// `count` bytes as one little-endian number, at most 8 of them.
+pub fn read_fixed(in bytes: Slice[u8], inout r: Reader, count: u64) -> u64 {
+    let mut value = 0u64;
+    for i in 0..count {
+        value = value | shifted_left(read_u8(in bytes, inout r), i *% 8);
+    }
+    value
+}
+
+pub fn read_u16(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    read_fixed(in bytes, inout r, HALF_BYTES)
+}
+
+pub fn read_u32(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    read_fixed(in bytes, inout r, WORD32_BYTES)
+}
+
+pub fn read_u64(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    read_fixed(in bytes, inout r, WORD64_BYTES)
+}
+
+/// `value` of `bytes` bytes, sign-extended to 64 bits.
+pub fn sign_extend(value: u64, bytes: u64) -> u64 {
+    if bytes >= WORD64_BYTES {
+        return value;
+    }
+    let bits = bytes *% 8;
+    let sign = shifted_left(1, bits -% 1);
+    if (value & sign) != 0 {
+        value | shifted_left(ALL_ONES, bits)
+    } else {
+        value
+    }
+}
+
+pub fn read_uleb(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0u64;
+    loop {
+        let byte = read_u8(in bytes, inout r);
+        value = value | shifted_left(byte & LEB_PAYLOAD, shift);
+        shift = shift +% LEB_SHIFT;
+        if (byte & LEB_CONTINUE) == 0 || !r.ok {
+            return value;
+        }
+        if shift >= WORD_BITS {
+            r.ok = false;
+            return value;
+        }
+    }
+}
+
+/// A signed LEB128 number, as its two's complement.
+pub fn read_sleb(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0u64;
+    loop {
+        let byte = read_u8(in bytes, inout r);
+        value = value | shifted_left(byte & LEB_PAYLOAD, shift);
+        shift = shift +% LEB_SHIFT;
+        if (byte & LEB_CONTINUE) == 0 || !r.ok {
+            if shift < WORD_BITS && (byte & LEB_SIGN) != 0 {
+                value = value | shifted_left(ALL_ONES, shift);
+            }
+            return value;
+        }
+        if shift >= WORD_BITS {
+            r.ok = false;
+            return value;
+        }
+    }
+}

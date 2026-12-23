@@ -1,0 +1,379 @@
+// Timings vary. Check the measured counts, evidence and exit contracts.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read_string, write, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/json-samples::{decimal, matches, string};
+use @vesper/json-doc::json::{
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    STRING,
+    failed,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+};
+use self::lens::benchmark_lens;
+
+const BUILD_UI: Str = "VESPER_BUILD_UI";
+const UI: Str = "simple";
+const PATH_VAR: Str = "PATH";
+const COMPILER: Str = "VESPER";
+const PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 20000;
+const CAPTURE_BYTES: u64 = 1048576;
+const SOURCE_CASES: u64 = 11;
+const SAMPLES: u64 = 6;
+const WINDOWS: u64 = 28;
+const WARMUP_WINDOWS: u64 = 4;
+const METRIC_INDEX: u64 = 2;
+const BASE_FILE: Str = "baseline.ves";
+const BASE_SOURCE: Str = "fn reference()->u64{41}";
+const ALLOCATION_REPORT: Str = "allocations in measured windows: 0 (0 of 24 windows allocated); zero-allocation gate passed";
+
+const K_WINDOWS: Str = "windows";
+const K_ENABLED_NS: Str = "enabled_ns";
+const K_INVOCATION: Str = "invocation";
+const K_WARMUP: Str = "warmup";
+const K_CYCLES: Str = "cycles";
+const K_INSTRUCTIONS: Str = "instructions";
+const K_RUNNING_NS: Str = "running_ns";
+const K_WINDOW: Str = "window";
+const K_PMU: Str = "pmu";
+const K_PAIRS: Str = "pairs";
+const K_SIGNED_RANK: Str = "signed_rank";
+const K_PROVIDER: Str = "provider";
+const K_UNIT: Str = "unit";
+const K_PMU_MEASURED: Str = "pmu_measured";
+const K_TIME: Str = "time";
+const K_CLOCK: Str = "clock";
+const K__PAIRS: Str = "_pairs";
+const K_BASELINE_TOTAL_: Str = "baseline_total_";
+const K_BASELINE_TOTAL_NS: Str = "baseline_total_ns";
+const K_UNAVAILABLE: Str = "unavailable";
+const K_OBSERVER_ERROR: Str = "observer_error";
+const K_ERRNO: Str = "errno";
+const K_PMU_UNAVAILABLE: Str = "pmu_unavailable";
+const K_ANALYSIS: Str = "analysis";
+const K_CYCLES_PAIRS: Str = "cycles_pairs";
+const K_INSTRUCTIONS_PAIRS: Str = "instructions_pairs";
+const K_OPERATION: Str = "operation";
+const K_REASONS: Str = "reasons";
+const K_REASON: Str = "reason";
+const K_METRIC: Str = "metric";
+const K_HARDWARE_GATE: Str = "hardware_gate";
+const K_GATED: Str = "gated";
+const K_STATUS: Str = "status";
+const K_MEASURED: Str = "measured";
+const K_GATED_EVIDENCE: Str = "gated_evidence";
+const K_GATED_UNAVAILABLE: Str = "gated_unavailable";
+const K_ARMS: Str = "arms";
+const K_CANDIDATE: Str = "candidate";
+const K_BASELINE: Str = "baseline";
+const K_SOURCE_BLAKE3: Str = "source_blake3";
+const K_REGRESSION_BASIS_POINTS: Str = "regression_basis_points";
+const K_FLOOR: Str = "floor";
+const K_NO_ALLOCATION: Str = "no_allocation";
+const K_ALLOCATION: Str = "allocation";
+const K_NAME: Str = "name";
+const K_FILE: Str = "file";
+const K_SOURCE: Str = "source";
+const K_ARGS: Str = "args";
+const K_BENCH: Str = "bench";
+const K_ALLOCATION_TEXT: Str = "allocation_text";
+
+fn known(in d: Doc, id: u64, in samples: Doc, in name: Str) -> bool {
+    matches(in d, id, in samples, field(in samples, root(in samples), in name), false)
+}
+
+fn observations(in d: Doc, pmu: u64, in samples: Doc) -> bool {
+    let windows = field(in d, pmu, in K_WINDOWS);
+    if items(in d, windows) != WINDOWS {
+        return false;
+    }
+    for i in 0..WINDOWS {
+        let window = item(in d, windows, i);
+        let enabled = field(in d, window, in K_ENABLED_NS);
+        let invocation = field(in d, window, in K_INVOCATION);
+        let warmup = field(in d, invocation, in K_WARMUP);
+        if decimal(in d, field(in d, window, in K_CYCLES)).unwrap_or(0) == 0
+            || decimal(in d, field(in d, window, in K_INSTRUCTIONS)).unwrap_or(0) == 0
+            || decimal(in d, enabled).unwrap_or(0) == 0
+            || !matches(in d, enabled, in d, field(in d, window, in K_RUNNING_NS), true)
+            || kind(in d, warmup) != BOOL
+            || is_true(in d, warmup) != (i < WARMUP_WINDOWS)
+            || !known(in d, window, in samples, in K_WINDOW)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn measured(in d: Doc, in metric: Str, in samples: Doc) -> bool {
+    let at = root(in d);
+    let pmu = field(in d, at, in K_PMU);
+    let pairs = field(in d, at, in K_PAIRS);
+    let rank = field(in d, at, in K_SIGNED_RANK);
+    let provider = field(in d, at, in K_PROVIDER);
+    let unit = field(in d, at, in K_UNIT);
+    if !known(in d, at, in samples, in K_PMU_MEASURED)
+        || !matches(in d, unit, in d, field(in d, rank, in K_UNIT), true)
+        || !observations(in d, pmu, in samples)
+        || items(in d, pairs) != SAMPLES
+    {
+        return false;
+    }
+    if metric == K_TIME {
+        let clock = field(in d, at, in K_CLOCK);
+        return matches(in d, provider, in d, field(in d, clock, in K_PROVIDER), true)
+            && matches(in d, unit, in d, field(in d, clock, in K_UNIT), true)
+            && matches(in d, pairs, in d, field(in d, clock, in K_PAIRS), true);
+    }
+    let mut keys = String::new();
+    keys.push_str(in metric);
+    keys.push_str(in K__PAIRS);
+    let mut total = String::new();
+    total.push_str(in K_BASELINE_TOTAL_);
+    total.push_str(in metric);
+    let first = item(in d, pairs, 0);
+    matches(in d, provider, in d, field(in d, pmu, in K_PROVIDER), true)
+        && str_is(in d, unit, in metric.as_bytes())
+        && matches(in d, pairs, in d, field(in d, pmu, in keys.as_str()), true)
+        && field(in d, first, in K_BASELINE_TOTAL_NS) == NONE
+        && kind(in d, field(in d, first, in total.as_str())) == STRING
+}
+
+fn unavailable_report(in d: Doc) -> u64 {
+    let at = root(in d);
+    let pmu = field(in d, at, in K_PMU);
+    let mut report = field(in d, pmu, in K_UNAVAILABLE);
+    if report == NONE {
+        report = field(in d, field(in d, at, in K_OBSERVER_ERROR), in K_UNAVAILABLE);
+    }
+    report
+}
+
+fn unavailable(in d: Doc, in samples: Doc) -> bool {
+    let at = root(in d);
+    let pmu = field(in d, at, in K_PMU);
+    let report = unavailable_report(in d);
+    let errno = field(in d, report, in K_ERRNO);
+    if !known(in d, at, in samples, in K_PMU_UNAVAILABLE)
+        || field(in d, at, in K_SIGNED_RANK) != NONE
+        || field(in d, at, in K_PAIRS) != NONE
+        || field(in d, at, in K_ANALYSIS) != NONE
+        || field(in d, at, in K_CLOCK) != NONE
+        || field(in d, pmu, in K_WINDOWS) != NONE
+        || field(in d, pmu, in K_CYCLES_PAIRS) != NONE
+        || field(in d, pmu, in K_INSTRUCTIONS_PAIRS) != NONE
+        || string(in d, field(in d, report, in K_OPERATION)).is_empty()
+        || errno == NONE
+        || (kind(in d, errno) != NULL && i64_value(in d, errno) == Option::None)
+    {
+        return false;
+    }
+    let reasons = field(in samples, root(in samples), in K_REASONS);
+    let reason = field(in d, report, in K_REASON);
+    for i in 0..items(in samples, reasons) {
+        if matches(in d, reason, in samples, item(in samples, reasons, i), true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn report(in d: Doc, in samples: Doc, in name: Str, in metric: Str, success: bool) -> bool {
+    if failed(in d) {
+        return false;
+    }
+    let at = root(in d);
+    if name == K_PMU {
+        if !str_is(in d, field(in d, at, in K_METRIC), in metric.as_bytes()) {
+            return false;
+        }
+        if success {
+            return measured(in d, in metric, in samples);
+        }
+        return unavailable(in d, in samples);
+    }
+    let gate = name == K_HARDWARE_GATE;
+    if success == (gate || name == K_GATED) || !known(in d, at, in samples, in name) {
+        return false;
+    }
+    if gate {
+        let pmu = field(in d, at, in K_PMU);
+        if str_is(in d, field(in d, pmu, in K_STATUS), in K_MEASURED.as_bytes()) {
+            return known(in d, at, in samples, in K_GATED_EVIDENCE);
+        }
+        return known(in d, at, in samples, in K_GATED_UNAVAILABLE)
+            && field(in d, at, in K_PAIRS) == NONE
+            && field(in d, at, in K_ANALYSIS) == NONE;
+    }
+    if name == K_ARMS {
+        let candidate = field(in d, at, in K_CANDIDATE);
+        let baseline = field(in d, at, in K_BASELINE);
+        let left = field(in d, candidate, in K_SOURCE_BLAKE3);
+        let right = field(in d, baseline, in K_SOURCE_BLAKE3);
+        let pairs = field(in d, at, in K_PAIRS);
+        let regression = field(in d, item(in d, pairs, 0), in K_REGRESSION_BASIS_POINTS);
+        return kind(in d, left) == STRING
+            && kind(in d, right) == STRING
+            && !matches(in d, left, in d, right, true)
+            && items(in d, pairs) == SAMPLES
+            && kind(in d, field(in d, regression, in K_FLOOR)) == STRING
+            && field(in d, at, in K_SIGNED_RANK) == NONE;
+    }
+    name != K_NO_ALLOCATION || field(in d, at, in K_ALLOCATION) == NONE
+}
+
+fn location(in dir: Str, in file: Str) -> String {
+    let mut dest = String::new();
+    dest.push_str(in dir);
+    dest.push_str(in "/");
+    dest.push_str(in file);
+    dest
+}
+
+fn execute(
+    in compiler: Str,
+    in search: Str,
+    in dir: Str,
+    in cases: Doc,
+    id: u64,
+    in samples: Doc,
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let name = string(in cases, field(in cases, id, in K_NAME));
+    let file = string(in cases, field(in cases, id, in K_FILE));
+    let source = string(in cases, field(in cases, id, in K_SOURCE));
+    let destination = location(in dir, in file.as_str());
+    let baseline = location(in dir, in BASE_FILE);
+    write(in destination.as_str(), in source.as_bytes());
+    write(in baseline.as_str(), in BASE_SOURCE.as_bytes());
+    let args = field(in cases, id, in K_ARGS);
+    let metric = string(in cases, item(in cases, args, METRIC_INDEX));
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in PATH_VAR, in search) != Result::Ok(())
+        || set_env(inout spec, in BUILD_UI, in UI) != Result::Ok(())
+        || add_arg(inout spec, in K_BENCH) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    for i in 0..items(in cases, args) {
+        let arg = string(in cases, item(in cases, args, i));
+        let added = if i == 0 {
+            add_arg(inout spec, in destination.as_str())
+        } else if arg.as_str() == BASE_FILE {
+            add_arg(inout spec, in baseline.as_str())
+        } else {
+            add_arg(inout spec, in arg.as_str())
+        };
+        if added != Result::Ok(()) {
+            discard(sink spec);
+            return false;
+        }
+    }
+    let output = match run(sink spec) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(result) => result,
+        _ => return false,
+    };
+    if output.truncated
+        || !status.exited
+        || read_string(in destination.as_str()).as_str() != source.as_str()
+        || read_string(in baseline.as_str()).as_str() != BASE_SOURCE
+    {
+        return false;
+    }
+    if name.as_str() == K_ALLOCATION_TEXT {
+        return status.code == 0
+            && find(in output.stdout_bytes.as_slice(), in ALLOCATION_REPORT.as_bytes())
+                != Option::None;
+    }
+    let d = parse(in output.stdout_bytes.as_slice());
+    if !report(in d, in samples, in name.as_str(), in metric.as_str(), status.code == 0) {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+        return false;
+    }
+    if name.as_str() == K_PMU {
+        let mut evidence = String::new();
+        if status.code == 0 {
+            evidence.push_str(in "LIVE_PMU_CLI_ACTUAL_COUNTERS: metric=");
+            evidence.push_str(in metric.as_str());
+            evidence.push_str(in ",28 actual observed windows\n");
+        } else {
+            evidence.push_str(in "LIVE_PMU_CLI_UNAVAILABLE: metric=");
+            evidence.push_str(in metric.as_str());
+            let reason = field(in d, unavailable_report(in d), in K_REASON);
+            evidence.push_str(in ",reason=");
+            evidence.push_str(in string(in d, reason).as_str());
+            evidence.push_str(in "; no positive hardware coverage\n");
+        }
+        write_stderr(in evidence.as_bytes());
+    }
+    true
+}
+
+fn live(in compiler: Str, in search: Str, in dir: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let cases = parse(in include_str("data/sources.json").as_bytes());
+    let samples = parse(in include_str("data/outcomes.json").as_bytes());
+    if failed(in cases) || failed(in samples) || items(in cases, root(in cases)) != SOURCE_CASES {
+        return false;
+    }
+    for i in 0..SOURCE_CASES {
+        let id = item(in cases, root(in cases), i);
+        if !execute(in compiler, in search, in dir, in cases, id, in samples) {
+            let name = string(in cases, field(in cases, id, in K_NAME));
+            write_stderr(in name.as_bytes());
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let search = match var(in PATH_VAR) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let scratch = match open(in PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return 1,
+    };
+    let directory = path(in scratch);
+    let matched = handle Fail[IoError] in {
+        live(in compiler.as_str(), in search.as_str(), in directory.as_str())
+            && benchmark_lens(in compiler.as_str(), in search.as_str(), in directory.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && matched {
+        0
+    } else {
+        1
+    }
+}

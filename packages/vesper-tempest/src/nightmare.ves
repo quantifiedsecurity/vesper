@@ -4,7 +4,6 @@ pub const PAGE_BYTES: u64 = 4096;
 pub const SECTOR_BYTES: u64 = 512;
 const SECTORS_PER_PAGE: u64 = 8;
 const ALL_SECTORS: u8 = 255;
-const ABSENT: u64 = 18446744073709551615;
 
 pub copy enum FsyncEioPolicy {
     KeepClean,
@@ -47,10 +46,11 @@ copy struct Page {
     on_disk: bool,
 }
 
+// The inode a name has now and the one a power cut would leave it, `None` for no file.
 copy struct Dentry {
     name: u64,
-    visible: u64,
-    durable: u64,
+    visible: Option[u64],
+    durable: Option[u64],
 }
 
 copy struct Descriptor {
@@ -58,13 +58,14 @@ copy struct Descriptor {
     inode: u64,
 }
 
+// A `None` row of `inodes`, `pages` or `descriptors` is a free slot.
 pub struct NightmareFs {
-    inodes: ChunkSeq[Inode],
-    pages: ChunkSeq[Page],
+    inodes: ChunkSeq[Option[Inode]],
+    pages: ChunkSeq[Option[Page]],
     visible: ChunkSeq[u8],
     durable: ChunkSeq[u8],
     directory: ChunkSeq[Dentry],
-    descriptors: ChunkSeq[Descriptor],
+    descriptors: ChunkSeq[Option[Descriptor]],
     next_inode: u64,
     next_fd: u64,
     dir_dirty: bool,
@@ -75,12 +76,12 @@ pub struct NightmareFs {
 
 pub fn new(max_pages: u64, max_inodes: u64, policy: FsyncEioPolicy) -> NightmareFs {
     NightmareFs {
-        inodes: ChunkSeq::new[Inode](),
-        pages: ChunkSeq::new[Page](),
+        inodes: ChunkSeq::new[Option[Inode]](),
+        pages: ChunkSeq::new[Option[Page]](),
         visible: ChunkSeq::new[u8](),
         durable: ChunkSeq::new[u8](),
         directory: ChunkSeq::new[Dentry](),
-        descriptors: ChunkSeq::new[Descriptor](),
+        descriptors: ChunkSeq::new[Option[Descriptor]](),
         next_inode: 1,
         next_fd: 1,
         dir_dirty: false,
@@ -97,20 +98,23 @@ impl NightmareFs {
 
     pub fn create_or_open(inout self, name: u64) -> Result[u64, StorageError] {
         let entry = self.dentry(name);
-        if entry.visible != ABSENT {
+        if entry.visible != Option::None {
             return self.open_inode(entry.visible);
         }
-        if self.next_inode == ABSENT || self.next_fd == ABSENT {
+        if self.next_inode == u64::MAX || self.next_fd == u64::MAX {
             return Result::Err(StorageError::Enospc);
         }
         let mut active: u64 = 0;
-        let mut slot = ABSENT;
+        let mut slot: Option[u64] = Option::None;
         let mut index: u64 = 0;
-        for inode in self.inodes.as_slice() {
-            if inode.id != ABSENT {
-                active = active +% 1;
-            } else {
-                slot = index;
+        for row in self.inodes.as_slice() {
+            match row {
+                Option::Some(_) => {
+                    active = active +% 1;
+                },
+                Option::None => {
+                    slot = Option::Some(index);
+                },
             }
             index = index +% 1;
         }
@@ -120,37 +124,42 @@ impl NightmareFs {
         let id = self.next_inode;
         self.next_inode = id +% 1;
         let inode = Inode { id, visible_len: 0, durable_len: 0 };
-        if slot == ABSENT {
-            self.inodes.push(inode);
-        } else {
-            self.inodes.try_set(slot, inode);
+        match slot {
+            Option::Some(free) => {
+                self.inodes.try_set(free, Option::Some(inode));
+            },
+            Option::None => {
+                self.inodes.push(Option::Some(inode));
+            },
         }
-        self.set_name(name, id);
-        self.open_inode(id)
+        self.set_name(name, Option::Some(id));
+        self.open_inode(Option::Some(id))
     }
 
     pub fn close(inout self, fd: u64) -> bool {
         let mut index: u64 = 0;
-        for desc in self.descriptors.as_slice() {
-            if desc.id == fd && desc.inode != ABSENT {
-                break;
+        for row in self.descriptors.as_slice() {
+            if let Option::Some(desc) = row {
+                if desc.id == fd {
+                    break;
+                }
             }
             index = index +% 1;
         }
         if index == self.descriptors.len() {
             return false;
         }
-        self.descriptors.try_set(index, Descriptor { id: ABSENT, inode: ABSENT });
+        self.descriptors.try_set(index, Option::None);
         self.collect_unlinked();
         true
     }
 
     pub fn hard_link(inout self, from: u64, to: u64) -> Result[Unit, StorageError] {
         let src = self.dentry(from);
-        if src.visible == ABSENT {
+        if src.visible == Option::None {
             return Result::Err(StorageError::Enoent);
         }
-        if self.dentry(to).visible != ABSENT {
+        if self.dentry(to).visible != Option::None {
             return Result::Err(StorageError::Eexist);
         }
         self.set_name(to, src.visible);
@@ -159,22 +168,22 @@ impl NightmareFs {
 
     pub fn rename(inout self, from: u64, to: u64) -> Result[Unit, StorageError] {
         let src = self.dentry(from);
-        if src.visible == ABSENT {
+        if src.visible == Option::None {
             return Result::Err(StorageError::Enoent);
         }
         if self.dentry(to).visible != src.visible {
             self.set_name(to, src.visible);
-            self.set_name(from, ABSENT);
+            self.set_name(from, Option::None);
             self.collect_unlinked();
         }
         Result::Ok(())
     }
 
     pub fn unlink(inout self, name: u64) -> Result[Unit, StorageError] {
-        if self.dentry(name).visible == ABSENT {
+        if self.dentry(name).visible == Option::None {
             return Result::Err(StorageError::Enoent);
         }
-        self.set_name(name, ABSENT);
+        self.set_name(name, Option::None);
         self.collect_unlinked();
         Result::Ok(())
     }
@@ -207,23 +216,22 @@ impl NightmareFs {
     }
 
     pub fn read_byte(in self, fd: u64, offset: u64) -> Option[u8] {
-        let id = self.descriptor_inode(fd);
-        if id == ABSENT {
+        let id = match self.descriptor_inode(fd) {
+            Option::Some(id) => id,
+            Option::None => return Option::None,
+        };
+        let (_, inode) = match self.inode_row(id) {
+            Option::Some(found) => found,
+            Option::None => return Option::None,
+        };
+        if offset >= inode.visible_len {
             return Option::None;
         }
-        match self.inodes.try_get(self.inode_slot(id)) {
-            Option::Some(inode) => {
-                if offset >= inode.visible_len {
-                    return Option::None;
-                }
-                let slot = self.page_slot(id, offset / PAGE_BYTES);
-                if slot == ABSENT {
-                    Option::Some(0)
-                } else {
-                    self.visible.try_get((slot *% PAGE_BYTES) +% (offset % PAGE_BYTES))
-                }
+        match self.page_slot(id, offset / PAGE_BYTES) {
+            Option::Some(slot) => {
+                self.visible.try_get((slot *% PAGE_BYTES) +% (offset % PAGE_BYTES))
             },
-            Option::None => Option::None,
+            Option::None => Option::Some(0),
         }
     }
 
@@ -237,15 +245,16 @@ impl NightmareFs {
         mask: u8,
         cut: PowerCut,
     ) -> Result[Unit, StorageError] {
-        let id = self.descriptor_inode(fd);
-        let inode_slot = self.inode_slot(id);
-        let mut inode = match self.inodes.try_get(inode_slot) {
-            Option::Some(row) => row,
-            Option::None => {
-                return Result::Err(StorageError::Enoent);
-            },
+        let id = match self.descriptor_inode(fd) {
+            Option::Some(id) => id,
+            Option::None => return Result::Err(StorageError::Enoent),
         };
-        if data.len() != PAGE_BYTES || page >= ABSENT / PAGE_BYTES {
+        let (inode_slot, found) = match self.inode_row(id) {
+            Option::Some(found) => found,
+            Option::None => return Result::Err(StorageError::Enoent),
+        };
+        let mut inode = found;
+        if data.len() != PAGE_BYTES || page >= u64::MAX / PAGE_BYTES {
             return Result::Err(StorageError::InvalidPage);
         }
         if cut == PowerCut::PreApply {
@@ -288,31 +297,32 @@ impl NightmareFs {
                 }
                 self.pages.try_set(
                     slot,
-                    Page {
-                        inode: id,
-                        index: page,
-                        state: CacheState::DirtyVolatile,
-                        on_disk: true,
-                    },
+                    Option::Some(
+                        Page {
+                            inode: id,
+                            index: page,
+                            state: CacheState::DirtyVolatile,
+                            on_disk: true,
+                        },
+                    ),
                 );
             } else {
                 apply_sectors(inout self.visible, start, in data, selected);
-                match self.pages.try_get(slot) {
-                    Option::Some(row) => {
-                        self.pages.try_set(
-                            slot,
+                if let Option::Some(Option::Some(row)) = self.pages.try_get(slot) {
+                    self.pages.try_set(
+                        slot,
+                        Option::Some(
                             Page {
                                 inode: id,
                                 index: page,
                                 state: CacheState::DirtyVolatile,
                                 on_disk: row.on_disk,
                             },
-                        );
-                    },
-                    Option::None => {},
+                        ),
+                    );
                 }
             }
-            self.inodes.try_set(inode_slot, inode);
+            self.inodes.try_set(inode_slot, Option::Some(inode));
         }
         if durable {
             self.power_cut();
@@ -323,19 +333,24 @@ impl NightmareFs {
     }
 
     pub fn fsync(inout self, fd: u64, inject_eio: bool) -> Result[Unit, StorageError] {
-        let id = self.descriptor_inode(fd);
-        let inode_slot = self.inode_slot(id);
-        let mut inode = match self.inodes.try_get(inode_slot) {
-            Option::Some(row) => row,
-            Option::None => {
-                return Result::Err(StorageError::Enoent);
-            },
+        let id = match self.descriptor_inode(fd) {
+            Option::Some(id) => id,
+            Option::None => return Result::Err(StorageError::Enoent),
         };
+        let (inode_slot, found) = match self.inode_row(id) {
+            Option::Some(found) => found,
+            Option::None => return Result::Err(StorageError::Enoent),
+        };
+        let mut inode = found;
         let mut dirty = false;
         let mut index: u64 = 0;
         loop {
             let mut page = match self.pages.try_get(index) {
-                Option::Some(row) => row,
+                Option::Some(Option::Some(row)) => row,
+                Option::Some(Option::None) => {
+                    index = index +% 1;
+                    continue;
+                },
                 Option::None => {
                     break;
                 },
@@ -346,7 +361,7 @@ impl NightmareFs {
                     match self.policy {
                         FsyncEioPolicy::KeepClean => {
                             page.state = CacheState::PoisonedClean;
-                            self.pages.try_set(index, page);
+                            self.pages.try_set(index, Option::Some(page));
                         },
                         FsyncEioPolicy::RevertClean => {
                             self.restore_page(index, page);
@@ -356,7 +371,7 @@ impl NightmareFs {
                     self.persist_page(index);
                     page.state = CacheState::CleanDurable;
                     page.on_disk = true;
-                    self.pages.try_set(index, page);
+                    self.pages.try_set(index, Option::Some(page));
                     let end = (page.index +% 1) *% PAGE_BYTES;
                     if end > inode.durable_len {
                         inode.durable_len = end;
@@ -368,12 +383,12 @@ impl NightmareFs {
         if dirty && inject_eio {
             return Result::Err(StorageError::Eio);
         }
-        self.inodes.try_set(inode_slot, inode);
+        self.inodes.try_set(inode_slot, Option::Some(inode));
         Result::Ok(())
     }
 
     pub fn warm_restart(inout self) {
-        self.descriptors = ChunkSeq::new[Descriptor]();
+        self.descriptors = ChunkSeq::new[Option[Descriptor]]();
         self.collect_unlinked();
     }
 
@@ -381,9 +396,11 @@ impl NightmareFs {
         let mut index: u64 = 0;
         loop {
             match self.pages.try_get(index) {
-                Option::Some(page) => {
-                    if page.inode != ABSENT && page.state == CacheState::PoisonedClean {
-                        self.restore_page(index, page);
+                Option::Some(row) => {
+                    if let Option::Some(page) = row {
+                        if page.state == CacheState::PoisonedClean {
+                            self.restore_page(index, page);
+                        }
                     }
                 },
                 Option::None => {
@@ -395,7 +412,7 @@ impl NightmareFs {
     }
 
     pub fn power_cut(inout self) {
-        self.descriptors = ChunkSeq::new[Descriptor]();
+        self.descriptors = ChunkSeq::new[Option[Descriptor]]();
         self.dir_dirty = false;
         let mut index: u64 = 0;
         loop {
@@ -416,15 +433,17 @@ impl NightmareFs {
         index = 0;
         loop {
             match self.inodes.try_get(index) {
-                Option::Some(inode) => {
-                    if inode.id != ABSENT {
+                Option::Some(row) => {
+                    if let Option::Some(inode) = row {
                         self.inodes.try_set(
                             index,
-                            Inode {
-                                id: inode.id,
-                                visible_len: inode.durable_len,
-                                durable_len: inode.durable_len,
-                            },
+                            Option::Some(
+                                Inode {
+                                    id: inode.id,
+                                    visible_len: inode.durable_len,
+                                    durable_len: inode.durable_len,
+                                },
+                            ),
                         );
                     }
                 },
@@ -437,9 +456,11 @@ impl NightmareFs {
         index = 0;
         loop {
             match self.pages.try_get(index) {
-                Option::Some(page) => {
-                    if page.inode != ABSENT && page.state != CacheState::CleanDurable {
-                        self.restore_page(index, page);
+                Option::Some(row) => {
+                    if let Option::Some(page) = row {
+                        if page.state != CacheState::CleanDurable {
+                            self.restore_page(index, page);
+                        }
                     }
                 },
                 Option::None => {
@@ -456,18 +477,18 @@ impl NightmareFs {
                 return entry;
             }
         }
-        Dentry { name, visible: ABSENT, durable: ABSENT }
+        Dentry { name, visible: Option::None, durable: Option::None }
     }
 
-    fn set_name(inout self, name: u64, inode: u64) {
+    fn set_name(inout self, name: u64, inode: Option[u64]) {
         let mut index: u64 = 0;
-        let mut free = ABSENT;
+        let mut free: Option[u64] = Option::None;
         for entry in self.directory.as_slice() {
             if entry.name == name {
                 break;
             }
-            if entry.visible == ABSENT && entry.durable == ABSENT {
-                free = index;
+            if entry.visible == Option::None && entry.durable == Option::None {
+                free = Option::Some(index);
             }
             index = index +% 1;
         }
@@ -475,19 +496,23 @@ impl NightmareFs {
         let entry = Dentry { name, visible: inode, durable: current.durable };
         if index < self.directory.len() {
             self.directory.try_set(index, entry);
-        } else if free != ABSENT {
-            self.directory.try_set(free, entry);
+        } else if let Option::Some(slot) = free {
+            self.directory.try_set(slot, entry);
         } else {
             self.directory.push(entry);
         }
         self.dir_dirty = true;
     }
 
-    fn open_inode(inout self.{descriptors, next_fd}, id: u64) -> Result[u64, StorageError] {
-        if id == ABSENT {
-            return Result::Err(StorageError::Enoent);
-        }
-        if self.next_fd == ABSENT {
+    fn open_inode(
+        inout self.{descriptors, next_fd},
+        inode: Option[u64],
+    ) -> Result[u64, StorageError] {
+        let id = match inode {
+            Option::Some(id) => id,
+            Option::None => return Result::Err(StorageError::Enoent),
+        };
+        if self.next_fd == u64::MAX {
             return Result::Err(StorageError::Enospc);
         }
         let fd = self.next_fd;
@@ -495,51 +520,55 @@ impl NightmareFs {
         let desc = Descriptor { id: fd, inode: id };
         let mut index: u64 = 0;
         for old in self.descriptors.as_slice() {
-            if old.inode == ABSENT {
+            if old.is_none() {
                 break;
             }
             index = index +% 1;
         }
         if index == self.descriptors.len() {
-            self.descriptors.push(desc);
+            self.descriptors.push(Option::Some(desc));
         } else {
-            self.descriptors.try_set(index, desc);
+            self.descriptors.try_set(index, Option::Some(desc));
         }
         Result::Ok(fd)
     }
 
-    fn descriptor_inode(in self, fd: u64) -> u64 {
-        for desc in self.descriptors.as_slice() {
-            if desc.id == fd {
-                return desc.inode;
+    fn descriptor_inode(in self, fd: u64) -> Option[u64] {
+        for row in self.descriptors.as_slice() {
+            if let Option::Some(desc) = row {
+                if desc.id == fd {
+                    return Option::Some(desc.inode);
+                }
             }
         }
-        ABSENT
+        Option::None
     }
 
-    fn inode_slot(in self, id: u64) -> u64 {
-        if id == ABSENT {
-            return ABSENT;
-        }
+    // The slot and row of the inode `id`.
+    fn inode_row(in self, id: u64) -> Option[(u64, Inode)] {
         let mut index: u64 = 0;
-        for inode in self.inodes.as_slice() {
-            if inode.id == id {
-                return index;
+        for row in self.inodes.as_slice() {
+            if let Option::Some(inode) = row {
+                if inode.id == id {
+                    return Option::Some((index, inode));
+                }
             }
             index = index +% 1;
         }
-        ABSENT
+        Option::None
     }
 
     fn referenced(in self, id: u64) -> bool {
         for entry in self.directory.as_slice() {
-            if entry.visible == id || entry.durable == id {
+            if entry.visible == Option::Some(id) || entry.durable == Option::Some(id) {
                 return true;
             }
         }
-        for desc in self.descriptors.as_slice() {
-            if desc.inode == id {
-                return true;
+        for row in self.descriptors.as_slice() {
+            if let Option::Some(desc) = row {
+                if desc.inode == id {
+                    return true;
+                }
             }
         }
         false
@@ -549,19 +578,25 @@ impl NightmareFs {
         let mut index: u64 = 0;
         loop {
             let inode = match self.inodes.try_get(index) {
-                Option::Some(row) => row,
+                Option::Some(Option::Some(row)) => row,
+                Option::Some(Option::None) => {
+                    index = index +% 1;
+                    continue;
+                },
                 Option::None => {
                     break;
                 },
             };
-            if inode.id != ABSENT && !self.referenced(inode.id) {
-                self.inodes.try_set(index, Inode { id: ABSENT, visible_len: 0, durable_len: 0 });
+            if !self.referenced(inode.id) {
+                self.inodes.try_set(index, Option::None);
                 let mut page_slot: u64 = 0;
                 loop {
                     match self.pages.try_get(page_slot) {
-                        Option::Some(page) => {
-                            if page.inode == inode.id {
-                                self.pages.try_set(page_slot, empty_page());
+                        Option::Some(row) => {
+                            if let Option::Some(page) = row {
+                                if page.inode == inode.id {
+                                    self.pages.try_set(page_slot, Option::None);
+                                }
                             }
                         },
                         Option::None => {
@@ -575,15 +610,17 @@ impl NightmareFs {
         }
     }
 
-    fn page_slot(in self, id: u64, page: u64) -> u64 {
+    fn page_slot(in self, id: u64, page: u64) -> Option[u64] {
         let mut index: u64 = 0;
         for row in self.pages.as_slice() {
-            if row.inode == id && row.index == page {
-                return index;
+            if let Option::Some(held) = row {
+                if held.inode == id && held.index == page {
+                    return Option::Some(index);
+                }
             }
             index = index +% 1;
         }
-        ABSENT
+        Option::None
     }
 
     fn allocate_page(
@@ -592,13 +629,17 @@ impl NightmareFs {
         page: u64,
     ) -> Option[u64] {
         let mut index: u64 = 0;
-        let mut free = ABSENT;
+        let mut free: Option[u64] = Option::None;
         for row in self.pages.as_slice() {
-            if row.inode == id && row.index == page {
-                return Option::Some(index);
-            }
-            if row.inode == ABSENT {
-                free = index;
+            match row {
+                Option::Some(held) => {
+                    if held.inode == id && held.index == page {
+                        return Option::Some(index);
+                    }
+                },
+                Option::None => {
+                    free = Option::Some(index);
+                },
             }
             index = index +% 1;
         }
@@ -608,9 +649,9 @@ impl NightmareFs {
             state: CacheState::CleanDurable,
             on_disk: false,
         };
-        if free != ABSENT {
-            self.pages.try_set(free, fresh);
-            let start = free *% PAGE_BYTES;
+        if let Option::Some(slot) = free {
+            self.pages.try_set(slot, Option::Some(fresh));
+            let start = slot *% PAGE_BYTES;
             let end = start +% PAGE_BYTES;
             let mut offset = start;
             loop {
@@ -621,15 +662,15 @@ impl NightmareFs {
                 self.durable.try_set(offset, 0);
                 offset = offset +% 1;
             }
-            return Option::Some(free);
+            return Option::Some(slot);
         }
-        if index >= self.max_pages || index >= ABSENT / PAGE_BYTES {
+        if index >= self.max_pages || index >= u64::MAX / PAGE_BYTES {
             return Option::None;
         }
         let end = (index +% 1) *% PAGE_BYTES;
         self.visible.resize(end, 0);
         self.durable.resize(end, 0);
-        self.pages.push(fresh);
+        self.pages.push(Option::Some(fresh));
         Option::Some(index)
     }
 
@@ -646,21 +687,19 @@ impl NightmareFs {
             self.visible.try_copy_from(start, in self.durable[start..end]);
             self.pages.try_set(
                 slot,
-                Page {
-                    inode: page.inode,
-                    index: page.index,
-                    state: CacheState::CleanDurable,
-                    on_disk: true,
-                },
+                Option::Some(
+                    Page {
+                        inode: page.inode,
+                        index: page.index,
+                        state: CacheState::CleanDurable,
+                        on_disk: true,
+                    },
+                ),
             );
         } else {
-            self.pages.try_set(slot, empty_page());
+            self.pages.try_set(slot, Option::None);
         }
     }
-}
-
-fn empty_page() -> Page {
-    Page { inode: ABSENT, index: 0, state: CacheState::CleanDurable, on_disk: false }
 }
 
 fn apply_sectors(inout target: ChunkSeq[u8], start: u64, in data: Slice[u8], mask: u8) {
@@ -700,10 +739,10 @@ pub fn park_write(
     in data: Slice[u8],
     deadline_ns: u64,
 ) -> Result[ParkedWrite, StorageError] {
-    if fs.descriptor_inode(fd) == ABSENT {
+    if fs.descriptor_inode(fd) == Option::None {
         return Result::Err(StorageError::Enoent);
     }
-    if data.len() != PAGE_BYTES || page >= ABSENT / PAGE_BYTES {
+    if data.len() != PAGE_BYTES || page >= u64::MAX / PAGE_BYTES {
         return Result::Err(StorageError::InvalidPage);
     }
     let mut snapshot = ChunkSeq::new[u8]();
@@ -781,7 +820,7 @@ pub linear struct PoisonedInodeToken {
 }
 
 pub linear struct RecoveryEpoch {
-    inode: u64,
+    inode: Option[u64],
 }
 
 pub fn open_fenced(inout fs: NightmareFs, name: u64) -> Result[WritableInode, StorageError] {
@@ -833,23 +872,24 @@ pub fn retire_synced(inout fs: NightmareFs, sink file: SyncedInodeLease) -> bool
 pub fn quarantine(inout fs: NightmareFs, sink token: PoisonedInodeToken) -> RecoveryEpoch {
     let PoisonedInodeToken { fd: fd } = token;
     let inode = fs.descriptor_inode(fd);
-    if inode != ABSENT {
+    if let Option::Some(id) = inode {
         fs.close(fd);
-        match fs.inodes.try_get(fs.inode_slot(inode)) {
-            Option::Some(row) => {
-                fs.inodes.try_set(
-                    fs.inode_slot(inode),
-                    Inode { id: inode, visible_len: row.durable_len, durable_len: row.durable_len },
-                );
-            },
-            Option::None => {},
+        if let Option::Some((slot, row)) = fs.inode_row(id) {
+            fs.inodes.try_set(
+                slot,
+                Option::Some(
+                    Inode { id, visible_len: row.durable_len, durable_len: row.durable_len },
+                ),
+            );
         }
         let mut index: u64 = 0;
         loop {
             match fs.pages.try_get(index) {
-                Option::Some(page) => {
-                    if page.inode == inode {
-                        fs.restore_page(index, page);
+                Option::Some(row) => {
+                    if let Option::Some(page) = row {
+                        if page.inode == id {
+                            fs.restore_page(index, page);
+                        }
                     }
                 },
                 Option::None => {
@@ -871,7 +911,11 @@ pub fn reopen_after_recovery(
     sink epoch: RecoveryEpoch,
 ) -> Result[WritableInode, StorageError] {
     let RecoveryEpoch { inode: inode } = epoch;
-    if fs.inode_slot(inode) == ABSENT {
+    let held = match inode {
+        Option::Some(id) => fs.inode_row(id).is_some(),
+        Option::None => false,
+    };
+    if !held {
         return Result::Err(StorageError::Enoent);
     }
     match fs.open_inode(inode) {

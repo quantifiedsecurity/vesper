@@ -1,0 +1,429 @@
+// Run all commands for one proof packet against the same clock and toolchain.
+use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, canonicalize, create_dir_all, write, write_stderr};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-std/process::monotonic_millis;
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    finish,
+    poll,
+    prepare,
+    set_env,
+    start,
+    stop,
+};
+use @vesper-test/lean-audit::names::blank;
+use @vesper-test/lean-runner::concat;
+use self::proof_fields::{LIBRARY, OBJECT_SUFFIX, SOURCE_SUFFIX, at, join, module_file};
+use self::proof_sources::{Plan, actual_source, source};
+
+pub const PACKET_MS: u64 = 300000;
+const RESOURCE_MS: u64 = 900000;
+const PREFIX_MS: u64 = 30000;
+const VERSION_MS: u64 = 10000;
+pub const CAPTURE_BYTES: u64 = 8388608;
+const PRINT_PREFIX: Str = "--print-prefix";
+const LEAN_BINARY: Str = "/bin/lean";
+const WINDOWS_BINARY: Str = "/bin/lean.exe";
+const VERSION: Str = "--version";
+const PINNED_VERSION: Str = "version 4.35.0,";
+const PINNED_COMMIT: Str = "commit eb6cafb7290e";
+const LEAN_PATH: Str = "LEAN_PATH";
+const THREADS: Str = "LEAN_NUM_THREADS";
+const ABORT_ON_PANIC: Str = "LEAN_ABORT_ON_PANIC";
+const WINDOWS_ROOT: Str = "SystemRoot";
+const WINDOWS_DIR: Str = "WINDIR";
+const SINGLE_THREAD: Str = "1";
+const ENABLED: Str = "1";
+const EXPLAIN: Str = "VESPER_DECLINE_WHY";
+const COMPONENT: Str = "VESPER_CLI_WASM";
+const WASMTIME: Str = "WASMTIME_BIN";
+const RUN: Str = "run";
+const GUEST_ENV: Str = "--env";
+const DIRECTORY: Str = "--dir";
+const HERE: Str = ".";
+const PRECOMPILED: Str = "--allow-precompiled";
+const COMPILED_SUFFIX: Str = ".cwasm";
+const RESERVATION: Str = "memory-reservation=17179869184";
+const OPTIMIZE: Str = "-O";
+const UNIX_SEPARATOR: Str = ":";
+const WINDOWS_SEPARATOR: Str = ";";
+const OUTPUT: Str = "-o";
+pub const MEMORY: Str = "-M4096";
+pub const SINGLE_JOB: Str = "-j1";
+const OBJECTS: Str = "objects";
+
+pub struct Runner {
+    pub lean: String,
+    pub version: String,
+    pub compiler: String,
+    pub prefix: String,
+    pub library: String,
+    pub work: String,
+    pub objects: String,
+    pub started: u64,
+    pub timeout: u64,
+}
+
+pub struct Arguments {
+    pub explain: bool,
+    values: Interner,
+    indices: ChunkSeq[u64],
+}
+
+pub fn arguments() -> Arguments {
+    Arguments { explain: false, values: interner_new(), indices: ChunkSeq::new[u64]() }
+}
+
+pub fn push(inout args.{indices, values}: Arguments, in word: Str) {
+    let index = args.values.intern(in word).index();
+    args.indices.push(index);
+}
+
+pub fn exited(in output: Captured, expected: u64) -> bool {
+    !output.truncated && match output.completion {
+        Completion::Exited(status) => status.exited && wrapping_u64(status.code) == expected,
+        _ => false,
+    }
+}
+
+pub fn ok(in output: Captured) -> bool {
+    exited(in output, 0)
+}
+
+fn configure(
+    inout spec.{process}: CommandSpec,
+    in libraries: Str,
+    in component: Str,
+    in args: Arguments,
+) -> bool eff [Ffi[StdEnv]] {
+    if os() == os_windows() {
+        let root = self::proof_fields::or_empty(sink var(in WINDOWS_ROOT));
+        let windir = self::proof_fields::or_empty(sink var(in WINDOWS_DIR));
+        if set_env(inout spec, in WINDOWS_ROOT, in root.as_str()) != Result::Ok(())
+            || set_env(inout spec, in WINDOWS_DIR, in windir.as_str()) != Result::Ok(())
+        {
+            return false;
+        }
+    }
+    if args.explain && set_env(inout spec, in EXPLAIN, in ENABLED) != Result::Ok(()) {
+        return false;
+    }
+    if !libraries.is_empty()
+        && (set_env(inout spec, in LEAN_PATH, in libraries) != Result::Ok(())
+            || set_env(inout spec, in THREADS, in SINGLE_THREAD) != Result::Ok(())
+            || set_env(inout spec, in ABORT_ON_PANIC, in ENABLED) != Result::Ok(()))
+    {
+        return false;
+    }
+    if !component.is_empty() {
+        let cached = ends_with(in component.as_bytes(), in COMPILED_SUFFIX.as_bytes());
+        if add_arg(inout spec, in RUN) != Result::Ok(())
+            || (cached
+                && (add_arg(inout spec, in OPTIMIZE) != Result::Ok(())
+                    || add_arg(inout spec, in RESERVATION) != Result::Ok(())
+                    || add_arg(inout spec, in PRECOMPILED) != Result::Ok(())))
+            || add_arg(inout spec, in GUEST_ENV) != Result::Ok(())
+            || add_arg(inout spec, in EXPLAIN) != Result::Ok(())
+            || add_arg(inout spec, in DIRECTORY) != Result::Ok(())
+            || add_arg(inout spec, in HERE) != Result::Ok(())
+            || add_arg(inout spec, in component) != Result::Ok(())
+        {
+            return false;
+        }
+    }
+    for id in args.indices.as_slice() {
+        let word = at(in args.values, id);
+        if add_arg(inout spec, in word.as_str()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn launch(
+    in exe: Str,
+    in cwd: Str,
+    started: u64,
+    total: u64,
+    timeout: u64,
+    in libraries: Str,
+    in args: Arguments,
+) -> Option[BlackBoxProc] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let now = match monotonic_millis() {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let elapsed = now -% started;
+    if elapsed >= total {
+        return Option::None;
+    }
+    let remaining = total -% elapsed;
+    let limits = Limits {
+        timeout_ms: if remaining < timeout {
+            remaining
+        } else {
+            timeout
+        },
+        capture_bytes_per_stream: CAPTURE_BYTES,
+    };
+    // Only the command fixtures can select the composed CLI. The Lean
+    // kernel and proof-audit subprocesses always use their pinned tools.
+    let component = if args.explain {
+        self::proof_fields::or_empty(sink var(in COMPONENT))
+    } else {
+        String::new()
+    };
+    let binary = if component.is_empty() {
+        concat(in exe, in "")
+    } else {
+        match var(in WASMTIME) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        }
+    };
+    let mut spec = match prepare(in binary.as_str(), in cwd, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !configure(inout spec, in libraries, in component.as_str(), in args) {
+        discard(sink spec);
+        return Option::None;
+    }
+    match start(sink spec) {
+        Result::Ok(child) => Option::Some(child),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// A pending replay and the controls running alongside it share one target
+// deadline. Poll only for the remaining time, including time spent launching.
+pub fn collect(sink pending: BlackBoxProc, started: u64, total: u64) -> Option[Captured]
+    eff [Ffi[StdProcess]] {
+    let mut child = pending;
+    let elapsed = monotonic_millis().unwrap_or(started +% total) -% started;
+    if elapsed >= total {
+        let _ = stop(sink child);
+        return Option::None;
+    }
+    let done = match poll(inout child, total -% elapsed) {
+        Result::Ok(status) => status.is_some(),
+        Result::Err(_) => false,
+    };
+    if !done {
+        let _ = stop(sink child);
+        return Option::None;
+    }
+    match finish(sink child) {
+        Result::Ok(output) => if !output.truncated {
+            Option::Some(output)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn invoke(
+    in exe: Str,
+    in cwd: Str,
+    started: u64,
+    total: u64,
+    timeout: u64,
+    in libraries: Str,
+    in args: Arguments,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let child = match launch(in exe, in cwd, started, total, timeout, in libraries, in args) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match finish(sink child) {
+        Result::Ok(output) => if !output.truncated {
+            Option::Some(output)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn start_audit(in config: Runner, in args: Arguments) -> Option[BlackBoxProc]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    launch(
+        in config.compiler.as_str(),
+        in config.work.as_str(),
+        config.started,
+        config.timeout,
+        PACKET_MS,
+        in "",
+        in args,
+    )
+}
+
+pub fn execute(
+    in runner: Runner,
+    in cwd: Str,
+    in libraries: Str,
+    in args: Arguments,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    bounded(in runner, in cwd, in libraries, in args, PACKET_MS)
+}
+
+pub fn bounded(
+    in runner: Runner,
+    in cwd: Str,
+    in libraries: Str,
+    in args: Arguments,
+    limit: u64,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let exe = if libraries.is_empty() {
+        runner.compiler.as_str()
+    } else {
+        runner.lean.as_str()
+    };
+    invoke(in exe, in cwd, runner.started, runner.timeout, limit, in libraries, in args)
+}
+
+pub fn absolute(in path: Str) -> Option[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let canonical = canonicalize(in path);
+    String::from_utf8(in canonical.as_slice())
+}
+
+pub fn runner(in launcher: Str, in compiler: Str, in scratch: Str, resource: bool) -> Option[Runner]
+    eff [Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    let started = monotonic_millis()?;
+    let timeout = if resource { RESOURCE_MS } else { PACKET_MS };
+    let mut request = arguments();
+    push(inout request, in PRINT_PREFIX);
+    let output = invoke(in launcher, in scratch, started, timeout, PREFIX_MS, in "", in request)?;
+    if !ok(in output) {
+        return Option::None;
+    }
+    let bytes = output.stdout_bytes.as_slice();
+    let mut end = bytes.len();
+    while end > 0 && blank(bytes.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    let location = String::from_utf8(in bytes[0..end])?;
+    let prefix = absolute(in location.as_str())?;
+    let name = if os() == os_windows() {
+        WINDOWS_BINARY
+    } else {
+        LEAN_BINARY
+    };
+    let lean = concat(in prefix.as_str(), in name);
+    let mut version = arguments();
+    push(inout version, in VERSION);
+    let info = invoke(
+        in lean.as_str(),
+        in scratch,
+        started,
+        timeout,
+        VERSION_MS,
+        in "",
+        in version,
+    )?;
+    if !ok(in info)
+        || find(in info.stdout_bytes.as_slice(), in PINNED_VERSION.as_bytes()).is_none()
+        || find(in info.stdout_bytes.as_slice(), in PINNED_COMMIT.as_bytes()).is_none()
+    {
+        return Option::None;
+    }
+    let banner = info.stdout_bytes.as_slice();
+    let mut last = banner.len();
+    while last > 0 && blank(banner.try_get(last -% 1).unwrap_or(0)) {
+        last = last -% 1;
+    }
+    let actual_version = String::from_utf8(in banner[0..last])?;
+    let work = absolute(in scratch)?;
+    let objects = join(in work.as_str(), in OBJECTS);
+    create_dir_all(in objects.as_str());
+    let library = concat(in prefix.as_str(), in LIBRARY);
+    Option::Some(Runner {
+        lean,
+        version: actual_version,
+        compiler: absolute(in compiler)?,
+        prefix,
+        library,
+        work,
+        objects,
+        started,
+        timeout,
+    })
+}
+
+pub fn compile_one(
+    in config: Runner,
+    in dir: Str,
+    in name: Str,
+    in data: Slice[u8],
+) -> Option[Captured] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    compile_bounded(in config, in dir, in name, in data, PACKET_MS)
+}
+
+pub fn compile_bounded(
+    in config: Runner,
+    in dir: Str,
+    in name: Str,
+    in data: Slice[u8],
+    limit: u64,
+) -> Option[Captured] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let path = module_file(in name, in SOURCE_SUFFIX);
+    let object = module_file(in name, in OBJECT_SUFFIX);
+    for i in 0..path.len() {
+        if path.as_bytes().try_get(i) == Option::Some(@vesper-std/bytes::ascii::SLASH) {
+            let subdir = String::from_utf8(in path.as_bytes()[0..i])?;
+            create_dir_all(in join(in dir, in subdir.as_str()).as_str());
+        }
+    }
+    write(in join(in dir, in path.as_str()).as_str(), in data);
+    let mut search = concat(
+        in dir,
+        in if os() == os_windows() {
+            WINDOWS_SEPARATOR
+        } else {
+            UNIX_SEPARATOR
+        },
+    );
+    search.push_str(in config.library.as_str());
+    let mut args = arguments();
+    push(inout args, in SINGLE_JOB);
+    push(inout args, in MEMORY);
+    push(inout args, in OUTPUT);
+    push(inout args, in object.as_str());
+    push(inout args, in path.as_str());
+    bounded(in config, in dir, in search.as_str(), in args, limit)
+}
+
+pub fn compile_all(in config: Runner, in repo: Str, in plan: Plan) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    for id in plan.order.as_slice() {
+        let name = at(in plan.modules, id);
+        let path = actual_source(in repo, in name.as_str());
+        let data = match source(in path.as_str()) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        match compile_one(
+            in config,
+            in config.objects.as_str(),
+            in name.as_str(),
+            in data.as_slice(),
+        ) {
+            Option::Some(output) => if !ok(in output) {
+                write_stderr(in output.stdout_bytes.as_slice());
+                write_stderr(in output.stderr_bytes.as_slice());
+                return false;
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}

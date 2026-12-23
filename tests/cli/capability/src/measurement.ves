@@ -1,0 +1,142 @@
+// Verify the sidecar against the bytes of this host's linked executable.
+// The expected register value is computed independently with OpenSSL.
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fs::{IoError, read};
+use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes, digest_hex};
+use @vesper-test/cli::{capture_program, executable_on_path};
+use @vesper/json-doc::json::{
+    Doc,
+    failed,
+    parse,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+    unique_field,
+};
+use self::commands::{append, build, exited, invoke, join, rejected, words};
+
+const INPUT: Str = "examples/fibonacci.ves";
+const ARTIFACT: Str = "counter";
+const REPORT: Str = "counter.tee.json";
+const SCHEMA: Str = "vesper.tee-measurement/1";
+const EXTENSION: Str = "tdx_rtmr_single_extend_sha384";
+const HARDWARE: Str = "hardware_extend";
+const SOFTWARE: Str = "not performed";
+const EMIT_ERROR: Str = "--tee requires build";
+const OPENSSL: Str = "openssl";
+const LINKER: Str = "cc";
+const REGISTER_BYTES: u64 = 48;
+const DIGEST_BYTES: u64 = 32;
+const HEX: Str = "0123456789abcdef";
+const RADIX: u64 = 16;
+
+fn extended(digest: Digest) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..REGISTER_BYTES {
+        bytes.push(0);
+    }
+    digest_bytes(digest, inout bytes);
+    for _ in DIGEST_BYTES..REGISTER_BYTES {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn hex(in data: Slice[u8]) -> String {
+    let mut text = String::new();
+    for b in data {
+        let high = widen_u64(b) / RADIX;
+        let low = widen_u64(b) % RADIX;
+        text.push_str(in HEX[high..(high +% 1)]);
+        text.push_str(in HEX[low..(low +% 1)]);
+    }
+    text
+}
+
+fn matches(in doc: Doc, in key: Str, in value: Str) -> bool {
+    str_is(in doc, unique_field(in doc, root(in doc), in key), in value.as_bytes())
+}
+
+fn identity(in doc: Doc, in executable: Slice[u8], digest: Digest) -> bool {
+    if failed(in doc)
+        || !matches(in doc, in "schema", in SCHEMA)
+        || !matches(in doc, in "artifact", in ARTIFACT)
+    {
+        return false;
+    }
+    let size = unique_field(in doc, root(in doc), in "artifact_bytes");
+    let note = unique_field(in doc, root(in doc), in HARDWARE);
+    let (start, end) = string_span(in doc, note);
+    let mut name = String::new();
+    digest_hex(digest, inout name);
+    u64_value(in doc, size) == Option::Some(executable.len())
+        && matches(in doc, in "blake3", in name.as_str())
+        && starts_with(in doc.pool.as_slice()[start..end], in SOFTWARE.as_bytes())
+}
+
+fn check_report(in repo: Str, in dir: Str, in artifact: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let report = join(in dir, in REPORT);
+    let data = read(in report.as_str());
+    let doc = parse(in data.as_slice());
+    let exe = read(in artifact);
+    let digest = blake3(in exe.as_slice());
+    if exe.is_empty() || !identity(in doc, in exe.as_slice(), digest) {
+        return false;
+    }
+    let program = match executable_on_path(in OPENSSL) {
+        Option::Some(tool) => tool,
+        Option::None => return false,
+    };
+    let input = extended(digest);
+    let mut args = words(in "dgst", in "-sha384");
+    append(inout args, in "-binary");
+    let output = match capture_program(
+        in program.as_str(),
+        in dir,
+        in repo,
+        in args.as_slice(),
+        in input.as_slice(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let expected = hex(in output.stdout_bytes.as_slice());
+    exited(in output, 0)
+        && output.stdout_bytes.len() == REGISTER_BYTES
+        && matches(in doc, in EXTENSION, in expected.as_str())
+}
+
+pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in repo, in INPUT);
+    let mut args = words(in "emit", in source.as_str());
+    append(inout args, in "--tee");
+    let invalid = match invoke(in compiler, in dir, in repo, in args.as_slice()) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !rejected(in invalid, in EMIT_ERROR) {
+        return false;
+    }
+    match executable_on_path(in LINKER) {
+        Option::None => true,
+        Option::Some(_) => {
+            let artifact = join(in dir, in ARTIFACT);
+            let linked = match build(
+                in compiler,
+                in dir,
+                in repo,
+                in source.as_str(),
+                in artifact.as_str(),
+                in "",
+                true,
+            ) {
+                Option::Some(output) => output,
+                Option::None => return false,
+            };
+            exited(in linked, 0) && check_report(in repo, in dir, in artifact.as_str())
+        },
+    }
+}

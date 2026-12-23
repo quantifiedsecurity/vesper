@@ -811,6 +811,8 @@ const HANDLER_HOME: u64 = 131072;
 const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 const FIELDS_SLOT: u64 = 524288;
+// With `DROP_SLOT`, a `sink` parameter the nested graph itself owns.
+const OWNED_PARAM_SLOT: u64 = 1048576;
 // Where a local's kind word carries its name's symbol
 // (`codegen_scalar::body::LOCAL_NAME_SHIFT`).
 const LOCAL_NAME_SHIFT: u64 = 32;
@@ -1302,9 +1304,6 @@ const FOREIGN_CALL_SHARED: u64 = 3;
 // A `@vesper-std/cpu` function: a local leaf the object defines from machine
 // code the first time a call needs it (`foreign_code`).
 const FOREIGN_CALL_CPU: u64 = 4;
-// A direct call of a symbol the module declared with another C signature:
-// called through that declaration's address (`foreign_import`).
-const FOREIGN_CALL_VIA_FIRST: u64 = 5;
 // The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
 const FOREIGN_CPU_X86_64: u64 = 0;
 // The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
@@ -3753,7 +3752,6 @@ impl Body {
         let indirect = call == FOREIGN_CALL_INDIRECT;
         let shared = call == FOREIGN_CALL_SHARED;
         let cpu = call == FOREIGN_CALL_CPU;
-        let via_first = call == FOREIGN_CALL_VIA_FIRST;
         let mut shared_params: u64 = 0;
         let mut shared_returns = false;
         if shared {
@@ -4392,6 +4390,7 @@ impl Body {
         }
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
+        let mut through_address = indirect || shared;
         let callee = if indirect {
             import_signature(inout b, in m, sig).id
         } else if shared {
@@ -4406,16 +4405,6 @@ impl Body {
             }
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), word_sig);
             let f = m.import_function(inout b, id);
-            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
-            import_signature(inout b, in m, sig).id
-        } else if via_first {
-            // The module's declaration of the symbol stays as it was first
-            // made; the call goes through its address with this signature.
-            let first = match m.get_function(in work.name.as_slice()) {
-                Option::Some(id) => id,
-                Option::None => return Value { id: invalid() },
-            };
-            let f = m.import_function(inout b, first);
             pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
             import_signature(inout b, in m, sig).id
         } else if cpu {
@@ -4438,6 +4427,18 @@ impl Body {
                 }
             }
             m.import_function(inout b, id).id
+        } else if m.declared_otherwise(in work.name.as_slice(), sig) {
+            // The module declares a symbol once, with the signature of the
+            // first call it emits. A call with another C signature goes
+            // through that declaration's address with its own.
+            let first = match m.get_function(in work.name.as_slice()) {
+                Option::Some(id) => id,
+                Option::None => return Value { id: invalid() },
+            };
+            let f = m.import_function(inout b, first);
+            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
+            through_address = true;
+            import_signature(inout b, in m, sig).id
         } else {
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), sig);
             m.import_function(inout b, id).id
@@ -4485,7 +4486,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if indirect || shared || via_first {
+        if through_address {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },
@@ -8451,8 +8452,9 @@ impl Body {
                 self.drop_free(inout b, inout m, dropped);
             }
             // An `inout` sequence parameter frees the handle its address
-            // holds (`drop_replaced`).
-            if free_old == WRITE_FREE_OLD {
+            // holds (`drop_replaced`), unless an inlined call binds it to the
+            // caller's drop slot, which the free above already covered.
+            if free_old == WRITE_FREE_OLD && dropped == NO_LOCAL {
                 self.ensure_runtime(inout m);
                 // The handle is read through the slot's address alone, as
                 // `drop_replaced` does: reading the local's variable too
@@ -11465,9 +11467,10 @@ impl Body {
                 self.spill(inout b, address_type, k);
                 let ok = self.saddr.try_set(slot, at32(in self.addresses.as_slice(), k));
             }
-            // A drop slot this graph declares is freed at its exits: the
-            // function's slots stand for it from here (`drop_slot_of`).
-            if fresh && (kind_word & DROP_SLOT) != 0 {
+            // A drop slot this graph declares, or a `sink` parameter it
+            // owns, is freed at its exits: the function's slots stand for it
+            // from here (`drop_slot_of`).
+            if (kind_word & DROP_SLOT) != 0 && (fresh || (kind_word & OWNED_PARAM_SLOT) != 0) {
                 let index = self.fn_locals.len();
                 self.fn_locals.push(at32(in self.svar.as_slice(), slot));
                 self.fn_addresses.push(at32(in self.saddr.as_slice(), slot));

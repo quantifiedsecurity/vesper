@@ -1,0 +1,95 @@
+// A dependency can export a foreign handle. Check its identity through
+// aliases and re-exports, catch collisions, and enforce linear use by
+// importers, including the move across loop iterations (E0312).
+use @vesper-std/env::{os, os_linux, var};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/cli::{executable_on_path, replay_all};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const CC: Str = "cc";
+const AR: Str = "ar";
+const IMPORTS: u64 = 7;
+const LINEAR: u64 = 6;
+const NATIVE: u64 = 5;
+const BACKEND: Str = "packages/vesper-codegen-base";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const CLEAN: Str = "[]\n";
+const CAPTURE_BYTES: u64 = 1048576;
+const BACKEND_TIMEOUT_MS: u64 = 600000;
+const FAILED: u64 = 1;
+
+// This dependency graph includes the native code generator. Give this
+// check its own deadline without changing the other CLI cases.
+fn backend(in compiler: Str, in repo: Str) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: BACKEND_TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in CHECK) != Result::Ok(())
+        || add_arg(inout spec, in BACKEND) != Result::Ok(())
+        || add_arg(inout spec, in JSON) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        return status.exited
+            && status.code == 0
+            && !output.truncated
+            && output.stdout_bytes.as_slice().eq(in CLEAN.as_bytes())
+            && output.stderr_bytes.is_empty();
+    }
+    false
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if !replay_all(
+        in compiler.as_str(),
+        in repo.as_str(),
+        include_str("data/imports.calls").as_bytes(),
+        IMPORTS,
+    )
+        || !replay_all(
+            in compiler.as_str(),
+            in repo.as_str(),
+            include_str("data/linear.calls").as_bytes(),
+            LINEAR,
+        )
+    {
+        return FAILED;
+    }
+    // The native session compiles the C counter library, then checks
+    // that the program closes its re-exported handle with the value 15.
+    if os() == os_linux()
+        && executable_on_path(in CC) != Option::None
+        && executable_on_path(in AR) != Option::None
+        && !replay_all(
+            in compiler.as_str(),
+            in repo.as_str(),
+            include_str("data/native.calls").as_bytes(),
+            NATIVE,
+        )
+    {
+        return FAILED;
+    }
+    if backend(in compiler.as_str(), in repo.as_str()) {
+        0
+    } else {
+        FAILED
+    }
+}

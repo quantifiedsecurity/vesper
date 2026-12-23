@@ -1,0 +1,129 @@
+// Every scenario uses its own project. Only commands within a scenario
+// share a receipt, a previous interface or a store.
+use @vesper-std/fs::{IoError, exists, is_file_path, read, write};
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper-test/cli::capture_program;
+use @vesper/json-doc::json::{Doc, failed, parse, root, str_is, unique_field};
+
+const FIXTURES: Str = "packages/vesper-loom-trust/tests/fixtures";
+const MANIFEST: Str = "Loom.toml";
+const STORE: Str = "cas-store";
+const LAYOUT: Str = "cas-store/LAYOUT";
+const RECEIPT: Str = "publish-receipt.json";
+const MANIFEST_START: Str = "[package]\nname = \"@test/package\"\nversion = \"";
+const MANIFEST_END: Str = "\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [";
+const RESTRICTION: Str = "]\nforbid_unsafe_ffi = true\n";
+
+pub struct Project {
+    pub compiler: String,
+    pub root_dir: String,
+    pub work: String,
+}
+
+pub fn join(in dir: Str, in file: Str) -> String {
+    let mut name = String::new();
+    name.push_str(in dir);
+    name.push_str(in "/");
+    name.push_str(in file);
+    name
+}
+
+pub fn put(in p: Project, in name: Str, in contents: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join(in p.work.as_str(), in name);
+    write(in file.as_str(), in contents.as_bytes());
+}
+
+pub fn manifest(in p: Project, in version: Str, in effects: Str, in extra: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut text = String::new();
+    text.push_str(in MANIFEST_START);
+    text.push_str(in version);
+    text.push_str(in MANIFEST_END);
+    text.push_str(in effects);
+    text.push_str(in RESTRICTION);
+    text.push_str(in extra);
+    put(in p, in MANIFEST, in text.as_str());
+}
+
+fn fixture(in p: Project, in name: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let source = join(in p.root_dir.as_str(), in FIXTURES);
+    let original = join(in source.as_str(), in name);
+    let copy = join(in p.work.as_str(), in name);
+    let bytes = read(in original.as_str());
+    write(in copy.as_str(), in bytes.as_slice());
+}
+
+pub fn trust(in p: Project) eff [Ffi[StdFs], Fail[IoError]] {
+    fixture(in p, in "identity.json");
+    fixture(in p, in "policy.json");
+    fixture(in p, in "bundle.json");
+    fixture(in p, in "artifact.bin");
+}
+
+pub fn clean(in p: Project) -> bool eff [Ffi[StdFs]] {
+    let store = join(in p.work.as_str(), in STORE);
+    let receipt = join(in p.work.as_str(), in RECEIPT);
+    !exists(in store.as_str()) && !exists(in receipt.as_str())
+}
+
+pub fn stored(in p: Project) -> bool eff [Ffi[StdFs]] {
+    let layout = join(in p.work.as_str(), in LAYOUT);
+    let receipt = join(in p.work.as_str(), in RECEIPT);
+    is_file_path(in layout.as_bytes()) && is_file_path(in receipt.as_bytes())
+}
+
+pub fn run(in p: Project, in args: Str) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    capture_program(
+        in p.compiler.as_str(),
+        in p.work.as_str(),
+        in p.root_dir.as_str(),
+        in args.as_bytes(),
+        in "".as_bytes(),
+    )
+}
+
+pub fn exited(in capture: Captured, success: bool) -> bool {
+    match capture.completion {
+        Completion::Exited(status) => status.exited && ((status.code == 0) == success),
+        _ => false,
+    }
+}
+
+pub fn report(in p: Project, in args: Str, success: bool) -> Option[Doc]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let output = run(in p, in args)?;
+    document(in output, success)
+}
+
+fn document(in output: Captured, success: bool) -> Option[Doc] {
+    if !exited(in output, success) {
+        return Option::None;
+    }
+    let doc = parse(in output.stdout_bytes.as_slice());
+    if failed(in doc) {
+        Option::None
+    } else {
+        Option::Some(doc)
+    }
+}
+
+pub fn matches(in doc: Doc, node: u64, in field: Str, in expected: Str) -> bool {
+    str_is(in doc, unique_field(in doc, node, in field), in expected.as_bytes())
+}
+
+pub fn refused(in p: Project, in args: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in p, in args) {
+        Option::Some(output) => refusal(in output, in expected),
+        Option::None => false,
+    }
+}
+
+pub fn refusal(in output: Captured, in expected: Str) -> bool {
+    let doc = match document(in output, false) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    let error = unique_field(in doc, root(in doc), in "error");
+    matches(in doc, error, in "kind", in expected)
+}

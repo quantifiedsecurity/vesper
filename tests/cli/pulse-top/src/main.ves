@@ -1,0 +1,173 @@
+// Source runs report wall-clock timing, so check their live state separately
+// from the exact output of deterministic trace and capsule replays.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, is_file_path, write};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{inputs_match, replay_all};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const PARENT: Str = "/tmp";
+const TOP: Str = "top";
+const JSON_FLAG: Str = "--json";
+const TRACE_FLAG: Str = "--write-trace";
+const CYCLE_FLAG: Str = "--fail-on-cycle";
+const TRACE_ENV: Str = "VESPER_PULSE_TRACE_PATH";
+const CAPTURE: Str = "captured.json";
+const INPUTS: u64 = 2;
+const TRACES: u64 = 7;
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 1048576;
+const SINGLE: Str = "prog.ves";
+const RESOURCE: Str = "resource.ves";
+const OVERFLOW: Str = "many_tickets.ves";
+const TOTAL: Str = "total_fibers";
+const DEADLOCKS: Str = "deadlock_cycles";
+const LINEAR: Str = "total_live_obligations";
+const OBLIGATIONS: Str = "live_obligations";
+const KIND: Str = "kind";
+const TICKET: Str = "Ticket";
+const FIBERS: Str = "fibers";
+const EFFECTS: Str = "effect_stack";
+const TRUNCATED: Str = "observer_truncated";
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in "/");
+    file.push_str(in name);
+    file
+}
+
+fn empty(in doc: Doc, id: u64) -> bool {
+    kind(in doc, id) == ARRAY && items(in doc, id) == 0
+}
+
+fn matches_report(in doc: Doc, in input: Str) -> bool {
+    if failed(in doc) {
+        return false;
+    }
+    let at = root(in doc);
+    if input == RESOURCE {
+        let obligation = item(in doc, field(in doc, at, in OBLIGATIONS), 0);
+        let fiber = item(in doc, field(in doc, at, in FIBERS), 0);
+        return u64_value(in doc, field(in doc, at, in LINEAR)) == Option::Some(1u64)
+            && str_is(in doc, field(in doc, obligation, in KIND), in TICKET.as_bytes())
+            && empty(in doc, field(in doc, fiber, in EFFECTS));
+    }
+    if u64_value(in doc, field(in doc, at, in TOTAL)) != Option::Some(1u64) {
+        return false;
+    }
+    if input == OVERFLOW {
+        return is_true(in doc, field(in doc, at, in TRUNCATED));
+    }
+    empty(in doc, field(in doc, at, in DEADLOCKS))
+}
+
+fn observe(in compiler: Str, in dir: Str, in input: Str) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in TOP) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let configured = if input == CAPTURE {
+        set_env(inout spec, in TRACE_ENV, in CAPTURE) == Result::Ok(())
+            && add_arg(inout spec, in CYCLE_FLAG) == Result::Ok(())
+    } else {
+        add_arg(inout spec, in input) == Result::Ok(())
+            && (input != SINGLE
+                || (add_arg(inout spec, in TRACE_FLAG) == Result::Ok(())
+                    && add_arg(inout spec, in CAPTURE) == Result::Ok(())))
+    };
+    if !configured || add_arg(inout spec, in JSON_FLAG) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    !output.truncated
+        && status.exited
+        && status.code == 0
+        && matches_report(in parse(in output.stdout_bytes.as_slice()), in input)
+}
+
+fn live(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in location(in dir, in SINGLE).as_str(), in include_str("data/prog.ves.txt").as_bytes());
+    write(
+        in location(in dir, in RESOURCE).as_str(),
+        in include_str("data/resource.ves.txt").as_bytes(),
+    );
+    write(
+        in location(in dir, in OVERFLOW).as_str(),
+        in include_str("data/many_tickets.ves.txt").as_bytes(),
+    );
+    let capture = location(in dir, in CAPTURE);
+    observe(in compiler, in dir, in SINGLE)
+        && is_file_path(in capture.as_bytes())
+        && observe(in compiler, in dir, in CAPTURE)
+        && observe(in compiler, in dir, in RESOURCE)
+        && observe(in compiler, in dir, in OVERFLOW)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if !inputs_match(in repo.as_str(), include_str("data/inputs.calls").as_bytes(), INPUTS)
+        || !replay_all(
+            in compiler.as_str(),
+            in repo.as_str(),
+            include_str("data/traces.calls").as_bytes(),
+            TRACES,
+        )
+    {
+        return FAILED;
+    }
+    let scratch = match open(in PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let directory = path(in scratch);
+    let matched = handle Fail[IoError] in {
+        live(in compiler.as_str(), in directory.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && matched {
+        0
+    } else {
+        FAILED
+    }
+}

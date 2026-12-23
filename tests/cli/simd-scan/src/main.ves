@@ -1,0 +1,330 @@
+// The CPU probe is independent of the compiler. Compare each native
+// vector scan with a scalar count and XOR over the same immutable file.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fmt::append_radix;
+use @vesper-std/fs::{IoError, read, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+use @vesper/json-doc::json::{failed, field, items, parse, root, str_is, u64_value};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SEARCH_PATH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const CC: Str = "cc";
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 1048576;
+const PROBE: Str = "/tests/cli/simd-scan/data/baseline.c";
+const BINARY: Str = "/baseline";
+const OUTPUT: Str = "-o";
+const AVAILABLE: i64 = 0;
+const MISSING: i64 = 1;
+const UNSUPPORTED: i64 = 2;
+const FAILED_PROBE: i64 = -1;
+const MISSING_REASON: Str = "host lacks the Baseline128 CPU features";
+const UNSUPPORTED_REASON: Str = "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers";
+const INPUT_PATH: Str = "/input";
+const DASH_PATH: Str = "/-input";
+const FOLDER: Str = ".";
+const INPUT: Str = "input";
+const DASH: Str = "-input";
+const DELIMITER: Str = "--delimiter";
+const JSON_FLAG: Str = "--json";
+const SEPARATOR: Str = "--";
+const DASH_OUTPUT: Str = "bytes=3 delimiter=1 matches=2 xor=2\n";
+const DASH_INPUT: Str = "\u{1}\u{2}\u{1}";
+const VECTOR_BITS: u64 = 128;
+const VECTOR_BYTES: u64 = 16;
+const CHUNK: u64 = 65536;
+const DECIMAL: u64 = 10;
+const MULTIPLIER: u64 = 131;
+const SEED: u64 = 7;
+const LAST_BYTE: u8 = 255;
+const FAILED: u64 = 1;
+
+const SCAN_CODE: Str = "code";
+const SCAN_SCHEMA_VERSION: Str = "schema_version";
+const SCAN_EXECUTION: Str = "execution";
+const SCAN_NATIVE_JIT: Str = "native_jit";
+const SCAN_BYTES: Str = "bytes";
+const SCAN_DELIMITER: Str = "delimiter";
+const SCAN_MATCHES: Str = "matches";
+const SCAN_XOR: Str = "xor";
+const SCAN_PROFILE: Str = "profile";
+const SCAN_BASELINE128: Str = "baseline128";
+const SCAN_VECTOR_BITS: Str = "vector_bits";
+const SCAN_TAIL_STRATEGY: Str = "tail_strategy";
+const SCAN_CODEGEN_SETTINGS: Str = "codegen_settings";
+const SCAN_SIMD: Str = "simd";
+const SCAN_SCAN: Str = "scan";
+const SCAN_MISSING: Str = "missing";
+
+fn append(in base: Str, in suffix: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in suffix);
+    result
+}
+
+fn command(in program: Str, in dir: Str, in search: Str) -> Option[CommandSpec]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in SEARCH_PATH, in search) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    Option::Some(sink spec)
+}
+
+fn succeeds(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let result = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if !result.truncated && status.exited && status.code == 0 {
+            return true;
+        }
+    }
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn baseline(in repo: Str, in dir: Str, in search: Str, in cc: Str) -> i64
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut build = match command(in cc, in dir, in search) {
+        Option::Some(s) => s,
+        Option::None => return FAILED_PROBE,
+    };
+    let source = append(in repo, in PROBE);
+    let binary = append(in dir, in BINARY);
+    if add_arg(inout build, in source.as_str()) != Result::Ok(())
+        || add_arg(inout build, in OUTPUT) != Result::Ok(())
+        || add_arg(inout build, in binary.as_str()) != Result::Ok(())
+    {
+        discard(sink build);
+        return FAILED_PROBE;
+    }
+    if !succeeds(sink build) {
+        return FAILED_PROBE;
+    }
+    let probe = match command(in binary.as_str(), in dir, in search) {
+        Option::Some(spec) => spec,
+        Option::None => return FAILED_PROBE,
+    };
+    let output = match run(sink probe) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return FAILED_PROBE,
+    };
+    match output.completion {
+        Completion::Exited(status) => if status.exited {
+            status.code
+        } else {
+            FAILED_PROBE
+        },
+        _ => FAILED_PROBE,
+    }
+}
+
+fn agrees(in output: Slice[u8], in bytes: Slice[u8], delimiter: u8) -> bool {
+    let d = parse(in output);
+    if failed(in d) {
+        return false;
+    }
+    let at = root(in d);
+    let code = field(in d, at, in SCAN_CODE);
+    let mut count: u64 = 0;
+    let mut checksum: u8 = 0;
+    for b in bytes {
+        if b == delimiter {
+            count = count +% 1;
+        }
+        checksum = checksum ^ b;
+    }
+    u64_value(in d, field(in d, at, in SCAN_SCHEMA_VERSION)) == Option::Some(1u64)
+        && str_is(in d, field(in d, at, in SCAN_EXECUTION), in SCAN_NATIVE_JIT.as_bytes())
+        && u64_value(in d, field(in d, at, in SCAN_BYTES)) == Option::Some(bytes.len())
+        && u64_value(in d, field(in d, at, in SCAN_DELIMITER)) == Option::Some(widen_u64(delimiter))
+        && u64_value(in d, field(in d, at, in SCAN_MATCHES)) == Option::Some(count)
+        && u64_value(in d, field(in d, at, in SCAN_XOR)) == Option::Some(widen_u64(checksum))
+        && str_is(in d, field(in d, code, in SCAN_PROFILE), in SCAN_BASELINE128.as_bytes())
+        && u64_value(in d, field(in d, code, in SCAN_VECTOR_BITS)) == Option::Some(VECTOR_BITS)
+        && str_is(
+            in d,
+            field(in d, code, in SCAN_TAIL_STRATEGY),
+            in "scalar-checked-remainder".as_bytes(),
+        )
+        && items(in d, field(in d, code, in SCAN_CODEGEN_SETTINGS)) > 0
+}
+
+fn scan(
+    in compiler: Str,
+    in dir: Str,
+    in search: Str,
+    in file: Str,
+    delimiter: u8,
+    in bytes: Slice[u8],
+    support: i64,
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut spec = match command(in compiler, in dir, in search) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut value = String::new();
+    append_radix(inout value, widen_u64(delimiter), DECIMAL, 1);
+    if add_arg(inout spec, in SCAN_SIMD) != Result::Ok(())
+        || add_arg(inout spec, in SCAN_SCAN) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let configured = if file == DASH {
+        add_arg(inout spec, in DELIMITER) == Result::Ok(())
+            && add_arg(inout spec, in value.as_str()) == Result::Ok(())
+            && add_arg(inout spec, in SEPARATOR) == Result::Ok(())
+            && add_arg(inout spec, in file) == Result::Ok(())
+    } else {
+        add_arg(inout spec, in file) == Result::Ok(())
+            && add_arg(inout spec, in DELIMITER) == Result::Ok(())
+            && add_arg(inout spec, in value.as_str()) == Result::Ok(())
+            && add_arg(inout spec, in JSON_FLAG) == Result::Ok(())
+    };
+    if !configured {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(o) => o,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(s) => s,
+        _ => return false,
+    };
+    if output.truncated || !status.exited {
+        return false;
+    }
+    if support != AVAILABLE {
+        let reason = if support == MISSING {
+            MISSING_REASON
+        } else {
+            UNSUPPORTED_REASON
+        };
+        return status.code != 0
+            && output.stdout_bytes.is_empty()
+            && find(in output.stderr_bytes.as_slice(), in reason.as_bytes()) != Option::None;
+    }
+    if file == DASH {
+        return status.code == 0 && output.stdout_bytes.as_slice().eq(in DASH_OUTPUT.as_bytes());
+    }
+    if file != INPUT {
+        return status.code != 0 && output.stdout_bytes.is_empty();
+    }
+    if status.code != 0 || !agrees(in output.stdout_bytes.as_slice(), in bytes, delimiter) {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+        return false;
+    }
+    let original = read(in append(in dir, in INPUT_PATH).as_str());
+    original.as_slice().eq(in bytes)
+}
+
+fn boundary(in compiler: Str, in dir: Str, in search: Str, size: u64) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut data = ChunkSeq::with_capacity[u8](size);
+    for i in 0..size {
+        data.push(wrapping_u8((i *% MULTIPLIER) +% SEED));
+    }
+    write(in append(in dir, in INPUT_PATH).as_str(), in data.as_slice());
+    scan(in compiler, in dir, in search, in INPUT, 0, in data.as_slice(), AVAILABLE)
+        && scan(
+            in compiler,
+            in dir,
+            in search,
+            in INPUT,
+            wrapping_u8(SEED),
+            in data.as_slice(),
+            AVAILABLE,
+        )
+        && scan(in compiler, in dir, in search, in INPUT, LAST_BYTE, in data.as_slice(), AVAILABLE)
+}
+
+fn exercise(in compiler: Str, in dir: Str, in search: Str, in repo: Str, in cc: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let support = baseline(in repo, in dir, in search, in cc);
+    if support == MISSING || support == UNSUPPORTED {
+        return scan(in compiler, in dir, in search, in INPUT, 0, in "".as_bytes(), support);
+    }
+    if support != AVAILABLE {
+        return false;
+    }
+    write(in append(in dir, in DASH_PATH).as_str(), in DASH_INPUT.as_bytes());
+    boundary(in compiler, in dir, in search, 0)
+        && boundary(in compiler, in dir, in search, 1)
+        && boundary(in compiler, in dir, in search, VECTOR_BYTES -% 1)
+        && boundary(in compiler, in dir, in search, VECTOR_BYTES)
+        && boundary(in compiler, in dir, in search, VECTOR_BYTES +% 1)
+        && boundary(in compiler, in dir, in search, CHUNK -% 1)
+        && boundary(in compiler, in dir, in search, CHUNK)
+        && boundary(in compiler, in dir, in search, CHUNK +% 1)
+        && boundary(in compiler, in dir, in search, CHUNK +% CHUNK +% VECTOR_BYTES +% 1)
+        && scan(in compiler, in dir, in search, in DASH, 1, in DASH_INPUT.as_bytes(), support)
+        && scan(in compiler, in dir, in search, in SCAN_MISSING, 0, in "".as_bytes(), support)
+        && scan(in compiler, in dir, in search, in FOLDER, 0, in "".as_bytes(), support)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in SEARCH_PATH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let cc = match executable_on_path(in CC) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let scratch = match open(in PARENT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        exercise(
+            in compiler.as_str(),
+            in dir.as_str(),
+            in search.as_str(),
+            in repo.as_str(),
+            in cc.as_str(),
+        )
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && ok {
+        0
+    } else {
+        FAILED
+    }
+}

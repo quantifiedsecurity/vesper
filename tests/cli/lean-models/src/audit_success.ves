@@ -1,0 +1,158 @@
+// Bind audit verdicts to concrete bytes, theorem identities and dependencies.
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::interner_new;
+use @vesper/json-doc::json::{ARRAY, Doc, NONE, item, items, kind, root, str_is, unique_field};
+use self::artifacts::ARTIFACT_BYTES;
+use self::audit_invocations::{MODEL, NO_ALLOW, NO_EXTRA, audit, build, report};
+use self::packet_audit::{
+    AUDITOR_HASH,
+    AXIOMS,
+    CHECKED,
+    DENIED,
+    IMPORTS,
+    LEAN_HASH,
+    THEOREMS,
+    bytes_match,
+    imports,
+    replayed,
+};
+use self::proof_fields::{HEX_LENGTH, SCOPE, equals, join, number, text};
+use self::proof_io::Runner;
+use self::proof_sources::{regular, source};
+
+const FOUNDATIONS: Str = "lean/Foundations.lean";
+const OBJECT: Str = "Model.olean";
+const JOIN: Str = "Vesper.Foundations.join_comm";
+const LINEAR: Str = "Vesper.Foundations.linear_exactly_once";
+pub const TOOLCHAIN: Str = "toolchain";
+const THEOREM_COUNT: u64 = 2;
+pub const INVENTORY: Str = "artifact_inventory_blake3";
+const BASE: Str = "Base";
+const FIRST: Str = "namespace Example\naxiom assumption : True\ndef seed : Nat := 1\nend Example\n";
+const CHANGED: Str = "namespace Example\naxiom assumption : True\ndef seed : Nat := 2\nend Example\n";
+const MODEL_SOURCE: Str = "import Base\nnamespace Example\ntheorem exposed : True := assumption\ntheorem seed_refl : seed = seed := rfl\nend Example\n";
+const EXPOSED: Str = "Example.exposed";
+const ASSUMPTION: Str = "Example.assumption";
+const ONE_THEOREM: u64 = 1;
+
+pub fn single(in doc: Doc, list: u64, in member: Str) -> bool {
+    kind(in doc, list) == ARRAY
+        && items(in doc, list) == 1
+        && str_is(in doc, item(in doc, list, 0), in member.as_bytes())
+}
+
+fn toolchain(in doc: Doc) -> bool {
+    let modules = unique_field(in doc, root(in doc), in IMPORTS);
+    for i in 0..items(in doc, modules) {
+        if equals(in doc, item(in doc, modules, i), in SCOPE, in TOOLCHAIN) {
+            return true;
+        }
+    }
+    false
+}
+
+fn claim_set(in doc: Doc) -> bool {
+    let mut roots = interner_new();
+    let _ = roots.intern(in JOIN);
+    let _ = roots.intern(in LINEAR);
+    let row = root(in doc);
+    let count = number(in doc, row, in CHECKED);
+    if count == NONE
+        || !replayed(in doc, in MODEL, count, in roots, true)
+        || text(in doc, row, in LEAN_HASH).len() != HEX_LENGTH
+        || text(in doc, row, in AUDITOR_HASH).len() != HEX_LENGTH
+        || !imports(in doc, in MODEL)
+        || !toolchain(in doc)
+    {
+        return false;
+    }
+    let list = unique_field(in doc, row, in THEOREMS);
+    for i in 0..THEOREM_COUNT {
+        let axioms = unique_field(in doc, item(in doc, list, i), in AXIOMS);
+        if kind(in doc, axioms) != ARRAY || items(in doc, axioms) != 0 {
+            return false;
+        }
+    }
+    items(in doc, list) == THEOREM_COUNT
+}
+
+pub fn foundations(in config: Runner, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in repo, in FOUNDATIONS);
+    let data = match source(in path.as_str()) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if !build(in config, in MODEL, in data.as_slice()) {
+        return false;
+    }
+    let file = join(in config.objects.as_str(), in OBJECT);
+    let before = match regular(in file.as_str(), ARTIFACT_BYTES) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let output = match audit(in config, in MODEL, in JOIN, in LINEAR, in NO_ALLOW) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let doc = match report(in output, true) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    let after = match regular(in file.as_str(), ARTIFACT_BYTES) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    claim_set(in doc)
+        && bytes_match(in doc, in config.objects.as_str(), in MODEL)
+        && before.as_slice().eq(in after.as_slice())
+}
+
+fn permitted(in config: Runner) -> Option[String] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let output = audit(in config, in MODEL, in EXPOSED, in NO_EXTRA, in ASSUMPTION)?;
+    let d = report(in output, true)?;
+    let r = root(in d);
+    let inventory = text(in d, r, in INVENTORY);
+    let list = unique_field(in d, r, in THEOREMS);
+    let row = item(in d, list, 0);
+    if inventory.len() != HEX_LENGTH
+        || items(in d, list) != ONE_THEOREM
+        || !single(in d, unique_field(in d, row, in AXIOMS), in ASSUMPTION)
+    {
+        return Option::None;
+    }
+    Option::Some(inventory)
+}
+
+pub fn transitive(in config: Runner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    if !build(in config, in BASE, in FIRST.as_bytes())
+        || !build(in config, in MODEL, in MODEL_SOURCE.as_bytes())
+    {
+        return false;
+    }
+    let output = match audit(in config, in MODEL, in EXPOSED, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(outcome) => outcome,
+        Option::None => return false,
+    };
+    let denied = match report(in output, false) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    if !single(in denied, unique_field(in denied, root(in denied), in DENIED), in ASSUMPTION) {
+        return false;
+    }
+    let before = match permitted(in config) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !build(in config, in BASE, in CHANGED.as_bytes())
+        || !build(in config, in MODEL, in MODEL_SOURCE.as_bytes())
+    {
+        return false;
+    }
+    match permitted(in config) {
+        Option::Some(after) => before.as_str() != after.as_str(),
+        Option::None => false,
+    }
+}

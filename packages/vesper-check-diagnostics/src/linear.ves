@@ -48,6 +48,7 @@ use @vesper/check-core-typing::methods::{
     is_method,
     is_seq_or_slice,
     is_text,
+    sequence_view_pass,
     shared_view_base,
 };
 use @vesper/check-core-typing::moves::{moves_exact, moves_find, moves_len, moves_names};
@@ -939,11 +940,21 @@ fn is_never(in ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Named && node.name == ck.ctx.world.k.never
 }
 
+// `loop {}` never completes, so no path runs on past it.
+fn hangs(in ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    if ex.kind != E_LOOP {
+        return false;
+    }
+    let body = ck.ex(ex.x);
+    body.kind == E_BLOCK && body.n == 0 && body.x == NONE32
+}
+
 // Whether `e` has type `Never`: a jump, a block with a statement that
 // does, or an expression the checker typed `Never`.
 pub fn never_of(in ck: Ck, e: u32) -> bool {
     let ex = ck.ex(e);
-    if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
+    if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE || hangs(in ck, e) {
         return true;
     }
     if ex.kind == E_BLOCK {
@@ -1636,8 +1647,18 @@ fn failing_op(in st: Proof, ex: Ex) -> bool {
 
 // Whether a call around the use `e` of `root` names `root` before it (a
 // loan the move would break, E0301). A call starting before the function
-// (`scope`) is generated code whose span reaches into it.
-fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64, scope_end: u64) -> bool {
+// (`scope`) is generated code whose span reaches into it. A call around the
+// declaration of the binding (`bound_start..bound_end`), as when a closure
+// argument declares it, cannot lend it.
+fn earlier_in_call(
+    in ck: Ck,
+    e: u32,
+    root: u32,
+    bound_start: u64,
+    bound_end: u64,
+    scope: u64,
+    scope_end: u64,
+) -> bool {
     let moved = ck.ex(e);
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
     loop {
@@ -1654,7 +1675,10 @@ fn earlier_in_call(in ck: Ck, e: u32, root: u32, scope: u64, scope_end: u64) -> 
         {
             continue;
         }
-        if around.start > moved.start || around.end < moved.end {
+        if around.start > moved.start
+            || around.end < moved.end
+            || (around.start <= bound_start && bound_end <= around.end)
+        {
             continue;
         }
         if names_binding_inside(in ck, root, ex_site(in ck, e), around.start, moved.start) {
@@ -1758,7 +1782,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
     if b.lin == LIN_NO {
         if b.drop == DROP_YES && own && b.owned && !b.consumed {
-            if earlier_in_call(in ck, e, ex.x, st.scope, st.scope_end) {
+            if earlier_in_call(in ck, e, ex.x, b.start, b.end, st.scope, st.scope_end) {
                 st.ok = false;
                 return;
             }
@@ -1817,7 +1841,7 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         set_bound(inout st, i, b);
         return;
     }
-    if !b.owned || earlier_in_call(in ck, e, ex.x, st.scope, st.scope_end) {
+    if !b.owned || earlier_in_call(in ck, e, ex.x, b.start, b.end, st.scope, st.scope_end) {
         st.ok = false;
         return;
     }
@@ -2347,8 +2371,16 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         first = 1;
         let lent = lent_seq_method(in ck, receiver_ty, callee.y);
+        // A whole view of a sequence place, mutable or not, borrows it.
+        let view: Option[u8] = if receiver_ty != NONE32 {
+            sequence_view_pass(in ck, ex, callee, receiver_ty)
+        } else {
+            Option::None
+        };
         let pass = if lent {
             P_IN
+        } else if view.is_some() {
+            view.unwrap_or(P_INOUT)
         } else if mutable_element_view(in ck, receiver_ty, callee.y, ex) {
             // `match xs.try_get_mut(i)` lends the sequence `inout`: the
             // payload is a view of an element, not an owned value.
@@ -3081,8 +3113,11 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         walk(inout ck, inout st, body, true);
         st.branches = st.branches -% 1;
         st.branch_floor = saved_branch_floor;
-        let arm_body = ck.ex(arm.body);
-        exhaust_report(in ck, inout st, floor, arm_body.start, arm_body.end);
+        // What an arm that never completes binds is never dropped.
+        if !hangs(in ck, body) {
+            let arm_body = ck.ex(arm.body);
+            exhaust_report(in ck, inout st, floor, arm_body.start, arm_body.end);
+        }
         st.binds.truncate(floor);
         let body_ty = ex_type(in ck, body);
         if body_ty == NONE32 {

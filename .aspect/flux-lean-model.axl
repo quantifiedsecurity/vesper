@@ -1,0 +1,152 @@
+"""Check the Lean model of Flux: DBSP operators, recovery, rescaling and the Kafka sink.
+
+lean/FluxDbsp.lean models a deterministic step function, an honest decoder and Z-sets as
+functions. This task audits the source as text (every theorem declared and its axioms printed,
+no proof escape hatch), compiles it, which kernel-checks every proof, and audits the
+`#print axioms` report. The theorems are about the model, not about the Vesper packages. Lean
+comes from `VESPER_LEAN`, `.ci-lean-path`, the Elan bin directory, or `PATH`.
+"""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_MODEL_FILE = "FluxDbsp"
+_NAMESPACE = "Vesper.FluxDbsp."
+
+# Theorems whose axioms the file prints, in file order.
+_THEOREMS = [
+    "bilinear_join_exact",
+    "retraction_cancels",
+    "integrate_delta",
+    "frontier_chain_monotonic",
+    "advance_preserves_live_bound",
+    "retirement_preserves_live_bound",
+    "run_append",
+    "restore_rejected_keeps_live",
+    "restore_replay_eq_uninterrupted",
+    "repeated_recovery_eq_uninterrupted",
+    "linear_distributes_over_partitions",
+    "copartitioned_join_key",
+    "zsum_append",
+    "spine_append_delta",
+    "spine_merge_preserves_sum",
+    "restrict_parts_sum",
+    "rescale_preserves_global",
+    "exchange_places_rows",
+    "channel_replay_reaches_barrier",
+    "migration_assembles_owner",
+    "migration_preserves_global",
+    "fenced_publish_exactly_once",
+    "untouched_worker_keeps_state",
+    "bin_step_assembles_owner",
+    "gradual_steps_preserve_global",
+    "visible_append",
+    "aborted_is_invisible",
+    "transactional_resume_exactly_once",
+]
+_AXIOM_LIST = " depends on axioms: ["
+_NO_AXIOMS = " does not depend on any axioms"
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_FORBIDDEN = ["sorry", "admit", "axiom ", "unsafe", "partial ", "@[implemented_by", "@[extern"]
+
+# Remove `--` line comments and nested `/- -/` block comments.
+def _strip_comments(source: str) -> str:
+    chars = list(source.elems())
+    out = []
+    depth = 0
+    skip = 0
+    in_line = False
+    for index in range(len(chars)):
+        if skip > 0:
+            skip -= 1
+            continue
+        char = chars[index]
+        if in_line:
+            if char == "\n":
+                in_line = False
+                out.append(char)
+            continue
+        pair = "".join(chars[index:index + 2])
+        if pair == "/-":
+            depth += 1
+            skip = 1
+        elif depth > 0 and pair == "-/":
+            depth -= 1
+            skip = 1
+        elif depth == 0 and pair == "--":
+            in_line = True
+        elif depth == 0:
+            out.append(char)
+    return "".join(out)
+
+def _audit(source: str) -> list:
+    path = "lean/%s.lean" % _MODEL_FILE
+    code = _strip_comments(source)
+    errors = []
+    for word in _FORBIDDEN:
+        if word in code:
+            errors.append("%s uses %s" % (path, word.strip()))
+    for name in _THEOREMS:
+        if ("theorem " + name) not in code:
+            errors.append("%s: missing theorem %s" % (path, name))
+        if ("#print axioms " + name) not in code:
+            errors.append("%s: axioms of %s not printed" % (path, name))
+    return errors
+
+def _find_lean(ctx: TaskContext, root: str) -> str:
+    candidates = [
+        ctx.std.env.var("VESPER_LEAN") or "",
+        (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip(),
+        (ctx.std.env.var("ELAN_HOME") or (ctx.std.env.home_dir() + "/.elan")) + "/bin/lean",
+        "lean",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = root_path(ctx.std.env.current_dir(), candidate) if "/" in candidate else candidate
+        found = ctx.std.process.which(path)
+        if found:
+            return found
+    ctx.std.process.exit(1, "Cannot find Lean (set VESPER_LEAN)")
+
+def _compile(ctx: TaskContext, lean: str, lean_dir: str, out: str):
+    # Lean names the module after its path relative to the working directory.
+    result = command(ctx, lean, ["-o", out + "/" + _MODEL_FILE + ".olean", _MODEL_FILE + ".lean"], lean_dir).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success:
+        ctx.std.process.exit(1, "Lean model %s failed\n%s%s" % (_MODEL_FILE, result.stdout, result.stderr))
+    audited = []
+    for line in result.stdout.splitlines():
+        if not line.startswith("'" + _NAMESPACE):
+            ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+        name, _, rest = line[len("'" + _NAMESPACE):].partition("'")
+        if rest != _NO_AXIOMS:
+            _, found, axioms = rest.partition(_AXIOM_LIST)
+            if not found or not axioms.endswith("]"):
+                ctx.std.process.exit(1, "Unexpected Lean output: " + line)
+            for axiom in axioms[:-1].split(", "):
+                if axiom not in _STANDARD_AXIOMS:
+                    ctx.std.process.exit(1, "Unapproved axiom %s in %s" % (axiom, line))
+        audited.append(name)
+    if audited != _THEOREMS:
+        ctx.std.process.exit(1, "%s: axiom report does not list the expected theorems: %s" % (_MODEL_FILE, audited))
+
+def _check_flux_lean_model(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    lean_dir = root + "/lean"
+    errors = _audit(ctx.std.fs.read_to_string("%s/%s.lean" % (lean_dir, _MODEL_FILE)))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    if errors:
+        return 1
+    ctx.std.io.stdout.write("Flux Lean source audit passed\n")
+    lean = _find_lean(ctx, root)
+    out = scratch_dir(ctx, "vesper-flux-lean-")
+    _compile(ctx, lean, lean_dir, out)
+    ctx.std.io.stdout.write("Flux Lean model kernel-checked with standard axioms only\n")
+    return 0
+
+check_flux_lean_model = task(
+    kind = "check-flux-lean-model",
+    group = ["ci"],
+    summary = "Audit and kernel-check the Lean model of Flux",
+    implementation = _check_flux_lean_model,
+)

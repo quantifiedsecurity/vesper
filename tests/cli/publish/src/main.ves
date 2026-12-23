@@ -1,0 +1,75 @@
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::scratch_parent;
+use self::project::Project;
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const FAILED: u64 = 1;
+
+enum Scenario {
+    Initial,
+    Stale,
+    Mismatch,
+    Breaking,
+    Axioms,
+    Effects,
+    Oversized,
+}
+
+fn one(case: Scenario, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let scratch = match open(in scratch_parent().as_str()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let p = Project { compiler, root_dir: repo, work: path(in scratch) };
+    let passed = handle Fail[IoError] in {
+        match case {
+            Scenario::Initial => self::identity::initial(in p),
+            Scenario::Stale => self::identity::stale(in p),
+            Scenario::Mismatch => self::identity::mismatch(in p),
+            Scenario::Breaking => self::policy::breaking(in p),
+            Scenario::Axioms => self::policy::axioms(in p),
+            Scenario::Effects => self::policy::effects(in p),
+            Scenario::Oversized => self::attestation::oversized(in p),
+        }
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) != Result::Ok(()) || !passed {
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        return false;
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Every scenario runs, so one that fails does not hide the others. The
+    // initial publication does not pass on this compiler (#9264).
+    let passed = handle Fail[IoError] in {
+        let initial = one(Scenario::Initial, in "initial publication");
+        let stale = one(Scenario::Stale, in "stale solution");
+        let mismatch = one(Scenario::Mismatch, in "source mismatch");
+        let breaking = one(Scenario::Breaking, in "breaking interface");
+        let axioms = one(Scenario::Axioms, in "forbidden axioms");
+        let effects = one(Scenario::Effects, in "capability ceiling");
+        let oversized = one(Scenario::Oversized, in "artifact size");
+        initial && stale && mismatch && breaking && axioms && effects && oversized
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if passed { 0 } else { FAILED }
+}

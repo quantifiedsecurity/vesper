@@ -1,0 +1,136 @@
+// Independent instruction sequences. Read code bytes from a linked
+// executable. No counter reads execute here.
+use @vesper/ffi-lowering::ffi_cpu_code;
+use @vesper-std/bytes::push_u32_le;
+use @vesper-std/bytes::views::find;
+
+const DIGITS: Str = "0123456789abcdef";
+const RADIX: u64 = 16;
+const DIGITS_PER_BYTE: u64 = 2;
+const CPUID: Str = "4989d04989d989f889f10fa241890041895804418948084189500c4c89cbc3";
+const RDTSC: Str = "0faee80f3148c1e2204809d0c3";
+const RDPMC: Str = "89f90faee80f330faee848c1e2204809d0c3";
+const RDRAND64: Str = "480fc7f0488907b80000000083d000c3";
+const CNTVCT: Str = "df3f03d540e03bd5c0035fd6";
+const PMCCNTR: Str = "df3f03d5009d3bd5df3f03d5c0035fd6";
+const INDIRECT_COUNTER: Str = "e003002aa09c1bd5df3f03d5409d3bd5df3f03d5c0035fd6";
+// `mrs`, `b.eq` to the second return when there was no word, `str`, and the
+// two returned values.
+const RNDR: Str = "01243bd580000054010000f9200080d2c0035fd6000080d2c0035fd6";
+
+// cmp w0,#31; b.hs out_of_range; adr x1,table;
+// add x1,x1,w0,uxtw #4; br x1; out_of_range: mov x0,#0; ret.
+const DISPATCH: Str = "1f7c007182000054a10000102150208b20001fd6000080d2c0035fd6";
+const COUNTERS: u64 = 31;
+const PROLOGUE_WORDS: u64 = 7;
+const ENTRY_WORDS: u64 = 4;
+const WORD_BYTES: u64 = 4;
+const TABLE_BYTES: u64 = (PROLOGUE_WORDS + COUNTERS * ENTRY_WORDS) * WORD_BYTES;
+// Architecture byte, target-name byte count, target name and leaf symbol.
+const COUNTER_REQUEST: Str = "\u{1}\u{7}aarch64vstd_cpu_pmevcntr";
+const ARM_ARCH: u64 = 1;
+const CODE_START: u64 = 2;
+const INVALID_BYTE: u64 = 256;
+const ISB: u32 = 0xd5033fdf;
+const RET: u32 = 0xd65f03c0;
+const FIRST_REGISTER: u32 = 0xd53be800;
+const REGISTER_STRIDE: u32 = 32;
+
+fn decode(in bytes: Str) -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    let mut high: u64 = 0;
+    let mut first = true;
+    for byte in bytes.as_bytes() {
+        let digit = match DIGITS.as_bytes().find_byte(byte) {
+            Option::Some(n) => n,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        if first {
+            high = digit *% RADIX;
+        } else {
+            code.push(wrapping_u8(high +% digit));
+        }
+        first = !first;
+    }
+    code
+}
+
+fn holds(in image: Slice[u8], in bytes: Str) -> bool {
+    let code = decode(in bytes);
+    !code.is_empty()
+        && code.len() *% DIGITS_PER_BYTE == bytes.len()
+        && find(in image, in code.as_slice()) != Option::None
+}
+
+pub fn x86_code(in image: Slice[u8]) -> bool {
+    holds(in image, in CPUID)
+        && holds(in image, in RDTSC)
+        && holds(in image, in RDPMC)
+        && holds(in image, in RDRAND64)
+}
+
+fn counter_table() -> ChunkSeq[u8] {
+    // Linux user mode can read event counters directly but the selector
+    // write in the indirect sequence can fault. Require the complete
+    // dispatch, its out-of-range return, and all 31 register reads.
+    let mut table = decode(in DISPATCH);
+    if table.len() != PROLOGUE_WORDS *% WORD_BYTES
+        || table.len() *% DIGITS_PER_BYTE != DISPATCH.len()
+    {
+        return ChunkSeq::new[u8]();
+    }
+    for index in 0..COUNTERS {
+        let register = FIRST_REGISTER +% wrapping_u32(index) *% REGISTER_STRIDE;
+        push_u32_le(inout table, ISB);
+        push_u32_le(inout table, register);
+        push_u32_le(inout table, ISB);
+        push_u32_le(inout table, RET);
+    }
+    table
+}
+
+// Exercise the raw lowering on every host, independently of target linking.
+// Its response is architecture, byte count, code bytes, then an empty error.
+pub fn counter_response() -> bool {
+    let table = counter_table();
+    let words = ffi_cpu_code(in COUNTER_REQUEST);
+    if table.len() != TABLE_BYTES
+        || words.len() != CODE_START +% TABLE_BYTES +% 1
+        || words.try_get(0).unwrap_or(0) != ARM_ARCH
+        || words.try_get(1).unwrap_or(0) != TABLE_BYTES
+        || words.try_get(CODE_START +% TABLE_BYTES).unwrap_or(1) != 0
+    {
+        return false;
+    }
+    for i in 0..TABLE_BYTES {
+        let expected = widen_u64(table.try_get(i).unwrap_or(0));
+        if words.try_get(CODE_START +% i).unwrap_or(INVALID_BYTE) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `image` reads each event counter from its own register.
+fn counter_reads(in image: Slice[u8]) -> bool {
+    let table = counter_table();
+    if table.len() != TABLE_BYTES {
+        return false;
+    }
+    for index in 0..COUNTERS {
+        let start = (PROLOGUE_WORDS +% index *% ENTRY_WORDS) *% WORD_BYTES;
+        let end = start +% ENTRY_WORDS *% WORD_BYTES;
+        if find(in image, in table.as_slice()[start..end]) == Option::None {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn arm_code(in image: Slice[u8]) -> bool {
+    counter_reads(in image)
+        && !holds(in image, in INDIRECT_COUNTER)
+        && holds(in image, in CNTVCT)
+        && holds(in image, in PMCCNTR)
+        && holds(in image, in RNDR)
+}

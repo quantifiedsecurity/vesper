@@ -14,7 +14,7 @@ use @vesper-std/sync::condvar::Condvar;
 use @vesper-std/sync::mutex::Mutex;
 use @vesper-std/sync::once::{Once, OnceLock};
 use @vesper-std/sync::queue::{BoundedQueue, QueueError};
-use @vesper-std/sync::raw_mutex::RawMutex;
+use @vesper-std/sync::raw_mutex::{RawMutex, holding_lock};
 use @vesper-std/sync::rwlock::{RawRwLock, RwLock};
 use @vesper-std/sync::semaphore::Semaphore;
 use @vesper-std/sync::spin::SpinLock;
@@ -78,7 +78,16 @@ fn check_raw_mutex_suite() -> bool eff [Park] {
         },
     };
     m.unlock(sink t);
-    locked && busy && !m.is_locked()
+    let held = locked_under_block(in m);
+    locked && busy && held && !m.is_locked()
+}
+
+// `holding_lock` on a lock this function only borrows.
+fn locked_under_block(in m: RawMutex) -> bool eff [Park] {
+    holding_lock ticket = m {
+        let _key = ticket.wait_key();
+        m.is_locked()
+    }
 }
 
 fn bump_double(inout v: u64) -> u64 {
@@ -166,8 +175,13 @@ fn check_raw_rwlock_suite() -> bool eff [Park] {
         Option::None => false,
     };
     rw.unlock_read(sink r_down);
-    two_readers && write_blocked && writer_active && read_blocked
-        && downgraded && peer_ok && rw.active_readers() == 0
+    two_readers
+        && write_blocked
+        && writer_active
+        && read_blocked
+        && downgraded
+        && peer_ok
+        && rw.active_readers() == 0
 }
 
 fn check_rwlock_suite() -> bool eff [Park] {
@@ -181,25 +195,34 @@ fn check_rwlock_suite() -> bool eff [Park] {
 fn check_once_suite() -> bool eff [Park] {
     let once = Once::new();
     let attempts = Atomic::new(0u32);
-    let first_failed = match once.call_once_try(|| {
-        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
-        Result::Err(7u32)
-    }) {
+    let first_failed = match once.call_once_try(
+        || {
+            let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+            Result::Err(7u32)
+        }
+    ) {
         Result::Err(code) => code == 7u32,
         Result::Ok(_) => false,
     };
     let still_incomplete = !once.is_completed();
-    let second_ok = match once.call_once_try(|| {
-        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
-        Result::Ok(())
-    }) {
+    let second_ok = match once.call_once_try(
+        || {
+            let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+            Result::Ok(())
+        }
+    ) {
         Result::Ok(_) => true,
         Result::Err(_) => false,
     };
-    once.call_once(|| {
-        let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
-    });
-    first_failed && still_incomplete && second_ok && once.is_completed()
+    once.call_once(
+        || {
+            let _ = attempts.fetch_add(1u32, MemoryOrder::Relaxed);
+        }
+    );
+    first_failed
+        && still_incomplete
+        && second_ok
+        && once.is_completed()
         && attempts.load(MemoryOrder::Relaxed) == 2u32
 }
 
@@ -260,14 +283,21 @@ fn check_queue_suite() -> bool eff [Park] {
     while popped < QUEUE_TEST_ITEMS {
         while pushed < QUEUE_TEST_ITEMS && q.len() < QUEUE_TEST_CAP {
             match q.try_push(pushed) {
-                Result::Ok(_) => { pushed = wrapping_add(pushed, 1); },
-                Result::Err(_) => { ok = false; break; },
+                Result::Ok(_) => {
+                    pushed = wrapping_add(pushed, 1);
+                },
+                Result::Err(_) => {
+                    ok = false;
+                    break;
+                },
             }
         }
         if q.len() == QUEUE_TEST_CAP {
             match q.try_push(pushed) {
                 Result::Err((_, QueueError::Full)) => {},
-                _ => { ok = false; },
+                _ => {
+                    ok = false;
+                },
             }
         }
         match q.try_pop() {
@@ -277,7 +307,10 @@ fn check_queue_suite() -> bool eff [Park] {
                 }
                 popped = wrapping_add(popped, 1);
             },
-            Result::Err(_) => { ok = false; break; },
+            Result::Err(_) => {
+                ok = false;
+                break;
+            },
         }
     }
     q.close();
@@ -333,7 +366,5 @@ pub fn run_sync_tests() -> u64 eff [Ffi[StdSync]] {
 }
 
 test {
-    pub fn check_sync() -> u64 {
-        check_sync_sim()
-    }
+    pub fn check_sync() -> u64 { check_sync_sim() }
 }

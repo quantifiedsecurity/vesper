@@ -1,0 +1,361 @@
+//! The unwind tables of the running executable, read from its mapped image:
+//! `.eh_frame` through `PT_GNU_EH_FRAME` on Linux, `__unwind_info` and
+//! `__eh_frame` on macOS, and `.pdata` with `.rdata` on Windows. Only stacks of
+//! this process can be walked with them.
+
+use @vesper/fiber-abi::fiber_main;
+use self::cfi::{Fde, Section, frame_index, read_encoded, section_new};
+use self::read::{reader, skip_bytes};
+
+/// No tables loaded.
+pub const FORMAT_NONE: u64 = 0;
+pub const FORMAT_ELF: u64 = 1;
+pub const FORMAT_MACH_O: u64 = 2;
+pub const FORMAT_PE: u64 = 3;
+
+const WORD_BYTES: u64 = 8;
+const INFO_WORDS: u64 = 4;
+const BYTE_RADIX: u64 = 256;
+// The most bytes one section may have.
+const MAX_SECTION_BYTES: u64 = 268435456;
+
+const ELF_MAGIC: u64 = 1179403647;
+const ELF_TYPE: u64 = 16;
+const ELF_SHARED: u64 = 3;
+const ELF_PROGRAM_HEADERS: u64 = 32;
+const ELF_PROGRAM_HEADER_SIZE: u64 = 54;
+const ELF_PROGRAM_HEADER_COUNT: u64 = 56;
+const SEGMENT_FLAGS: u64 = 4;
+const SEGMENT_ADDRESS: u64 = 16;
+const SEGMENT_SIZE: u64 = 40;
+const SEGMENT_LOAD: u64 = 1;
+const SEGMENT_EXECUTABLE: u64 = 1;
+const SEGMENT_EH_FRAME: u64 = 1685382480;
+const EH_HEADER_VERSION: u8 = 1;
+const EH_HEADER_PREFIX: u64 = 4;
+const LENGTH_BYTES: u64 = 4;
+const EXTENDED_LENGTH: u64 = 4294967295;
+
+const MACH_MAGIC: u64 = 4277009103;
+const MACH_COMMAND_COUNT: u64 = 16;
+const MACH_HEADER_BYTES: u64 = 32;
+const MACH_COMMAND_SIZE: u64 = 4;
+const MACH_SEGMENT: u64 = 25;
+const MACH_SEGMENT_NAME: u64 = 8;
+const MACH_SEGMENT_ADDRESS: u64 = 24;
+const MACH_SECTION_COUNT: u64 = 64;
+const MACH_SECTIONS: u64 = 72;
+const MACH_SECTION_BYTES: u64 = 80;
+const MACH_SECTION_ADDRESS: u64 = 32;
+const MACH_SECTION_SIZE: u64 = 40;
+const MACH_NAME_BYTES: u64 = 16;
+
+const DOS_MAGIC: u64 = 23117;
+const PE_OFFSET: u64 = 60;
+const PE_MAGIC: u64 = 17744;
+const PE_SECTION_COUNT: u64 = 6;
+const PE_OPTIONAL_SIZE: u64 = 20;
+const PE_HEADER_BYTES: u64 = 24;
+const PE_SECTION_BYTES: u64 = 40;
+const PE_SECTION_SIZE: u64 = 8;
+const PE_SECTION_ADDRESS: u64 = 12;
+const PE_NAME_BYTES: u64 = 8;
+
+/// The running executable's unwind tables. Addresses are where the image is
+/// mapped now.
+pub struct Host {
+    format: u64,
+    text_low: u64,
+    text_high: u64,
+    /// Where the image is mapped.
+    base: u64,
+    eh: Section,
+    eh_entries: ChunkSeq[Fde],
+    compact: Section,
+    pe_functions: Section,
+    pe_data: Section,
+}
+
+fn empty_section() -> Section {
+    let empty = ChunkSeq::new[u8]();
+    section_new(0, in empty.as_slice())
+}
+
+pub fn no_host() -> Host {
+    Host {
+        format: FORMAT_NONE,
+        text_low: 0,
+        text_high: 0,
+        base: 0,
+        eh: empty_section(),
+        eh_entries: ChunkSeq::new[Fde](),
+        compact: empty_section(),
+        pe_functions: empty_section(),
+        pe_data: empty_section(),
+    }
+}
+
+fn number_at(address: u64, width: u64) -> u64 eff [Ffi[UnwindSys]] {
+    let mut value = 0u64;
+    let _ = UnwindSys::load(inout value, address, width);
+    value
+}
+
+fn copy_memory(address: u64, length: u64) -> ChunkSeq[u8] eff [Ffi[UnwindSys]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut done = 0u64;
+    while done < length {
+        let mut width = length -% done;
+        if width > WORD_BYTES {
+            width = WORD_BYTES;
+        }
+        let mut word = number_at(address +% done, width);
+        for _ in 0..width {
+            bytes.push(wrapping_u8(word % BYTE_RADIX));
+            word = word / BYTE_RADIX;
+        }
+        done = done +% width;
+    }
+    bytes
+}
+
+fn section_at(address: u64, length: u64) -> Section eff [Ffi[UnwindSys]] {
+    if length > MAX_SECTION_BYTES {
+        return empty_section();
+    }
+    let bytes = copy_memory(address, length);
+    section_new(address, in bytes.as_slice())
+}
+
+/// Whether the `field` bytes at `address` hold `name`, padded with zeros.
+fn named(address: u64, in name: Str, field: u64) -> bool eff [Ffi[UnwindSys]] {
+    let letters = name.as_bytes();
+    for i in 0..field {
+        let expected = widen_u64(letters.try_get(i).unwrap_or(0));
+        if number_at(address +% i, 1) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+// The bytes of the `.eh_frame` at `address`: its entries up to the zero length
+// that ends it, or 0 when they run past the bound.
+fn eh_frame_length(address: u64) -> u64 eff [Ffi[UnwindSys]] {
+    let mut at = 0u64;
+    loop {
+        let length = number_at(address +% at, LENGTH_BYTES);
+        if length == 0 || length == EXTENDED_LENGTH {
+            return at +% LENGTH_BYTES;
+        }
+        at = at +% LENGTH_BYTES +% length;
+        if at > MAX_SECTION_BYTES {
+            return 0;
+        }
+    }
+}
+
+fn load_elf(base: u64) -> Option[Host] eff [Ffi[UnwindSys]] {
+    if number_at(base, 4) != ELF_MAGIC {
+        return Option::None;
+    }
+    let slide = if number_at(base +% ELF_TYPE, 2) == ELF_SHARED {
+        base
+    } else {
+        0
+    };
+    let headers = base +% number_at(base +% ELF_PROGRAM_HEADERS, WORD_BYTES);
+    let size = number_at(base +% ELF_PROGRAM_HEADER_SIZE, 2);
+    let count = number_at(base +% ELF_PROGRAM_HEADER_COUNT, 2);
+    let mut host = no_host();
+    let mut header = 0u64;
+    let mut header_length = 0u64;
+    for i in 0..count {
+        let at = headers +% i *% size;
+        let kind = number_at(at, 4);
+        let address = slide +% number_at(at +% SEGMENT_ADDRESS, WORD_BYTES);
+        let length = number_at(at +% SEGMENT_SIZE, WORD_BYTES);
+        if kind == SEGMENT_LOAD && number_at(at +% SEGMENT_FLAGS, 4) % 2 == SEGMENT_EXECUTABLE {
+            host.text_low = address;
+            host.text_high = address +% length;
+        } else if kind == SEGMENT_EH_FRAME {
+            header = address;
+            header_length = length;
+        }
+    }
+    if header == 0 || host.text_high == 0 || header_length < EH_HEADER_PREFIX {
+        return Option::None;
+    }
+    let bytes = copy_memory(header, header_length);
+    if bytes.try_get(0).unwrap_or(0) != EH_HEADER_VERSION {
+        return Option::None;
+    }
+    let encoding = widen_u64(bytes.try_get(1).unwrap_or(0));
+    let mut r = reader(0, bytes.len());
+    skip_bytes(inout r, EH_HEADER_PREFIX);
+    let start = match read_encoded(in bytes.as_slice(), inout r, encoding, header, header) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let length = eh_frame_length(start);
+    if length == 0 {
+        return Option::None;
+    }
+    host.format = FORMAT_ELF;
+    host.base = base;
+    host.eh = section_at(start, length);
+    match frame_index(in host.eh) {
+        Option::Some(entries) => host.eh_entries = entries,
+        Option::None => return Option::None,
+    }
+    Option::Some(host)
+}
+
+fn load_mach_o(base: u64) -> Option[Host] eff [Ffi[UnwindSys]] {
+    if number_at(base, 4) != MACH_MAGIC {
+        return Option::None;
+    }
+    let count = number_at(base +% MACH_COMMAND_COUNT, 4);
+    let mut host = no_host();
+    let mut command = base +% MACH_HEADER_BYTES;
+    for _ in 0..count {
+        let size = number_at(command +% MACH_COMMAND_SIZE, 4);
+        if number_at(command, 4) == MACH_SEGMENT
+            && named(command +% MACH_SEGMENT_NAME, in "__TEXT", MACH_NAME_BYTES)
+        {
+            // The image is mapped with `__TEXT`, which holds the header.
+            let slide = base -% number_at(command +% MACH_SEGMENT_ADDRESS, WORD_BYTES);
+            let sections = number_at(command +% MACH_SECTION_COUNT, 4);
+            for i in 0..sections {
+                let at = command +% MACH_SECTIONS +% i *% MACH_SECTION_BYTES;
+                let address = slide +% number_at(at +% MACH_SECTION_ADDRESS, WORD_BYTES);
+                let length = number_at(at +% MACH_SECTION_SIZE, WORD_BYTES);
+                if named(at, in "__text", MACH_NAME_BYTES) {
+                    host.text_low = address;
+                    host.text_high = address +% length;
+                } else if named(at, in "__unwind_info", MACH_NAME_BYTES) {
+                    host.compact = section_at(address, length);
+                } else if named(at, in "__eh_frame", MACH_NAME_BYTES) {
+                    host.eh = section_at(address, length);
+                }
+            }
+        }
+        command = command +% size;
+    }
+    if host.text_high == 0 || host.compact.bytes.is_empty() {
+        return Option::None;
+    }
+    host.format = FORMAT_MACH_O;
+    host.base = base;
+    match frame_index(in host.eh) {
+        Option::Some(entries) => host.eh_entries = entries,
+        Option::None => return Option::None,
+    }
+    Option::Some(host)
+}
+
+fn load_pe(base: u64) -> Option[Host] eff [Ffi[UnwindSys]] {
+    if number_at(base, 2) != DOS_MAGIC {
+        return Option::None;
+    }
+    let header = base +% number_at(base +% PE_OFFSET, 4);
+    if number_at(header, 4) != PE_MAGIC {
+        return Option::None;
+    }
+    let count = number_at(header +% PE_SECTION_COUNT, 2);
+    let sections = header +% PE_HEADER_BYTES +% number_at(header +% PE_OPTIONAL_SIZE, 2);
+    let mut host = no_host();
+    for i in 0..count {
+        let at = sections +% i *% PE_SECTION_BYTES;
+        let length = number_at(at +% PE_SECTION_SIZE, 4);
+        let address = base +% number_at(at +% PE_SECTION_ADDRESS, 4);
+        if named(at, in ".text", PE_NAME_BYTES) {
+            host.text_low = address;
+            host.text_high = address +% length;
+        } else if named(at, in ".pdata", PE_NAME_BYTES) {
+            host.pe_functions = section_at(address, length);
+        } else if named(at, in ".rdata", PE_NAME_BYTES) {
+            host.pe_data = section_at(address, length);
+        }
+    }
+    if host.text_high == 0 || host.pe_functions.bytes.is_empty() {
+        return Option::None;
+    }
+    host.format = FORMAT_PE;
+    host.base = base;
+    Option::Some(host)
+}
+
+/// The tables of the image of `format` mapped at `base`, or `None` when it is
+/// not one or lacks them.
+pub fn load_image(format: u64, base: u64) -> Option[Host] eff [Ffi[UnwindSys]] {
+    if format == FORMAT_ELF {
+        load_elf(base)
+    } else if format == FORMAT_MACH_O {
+        load_mach_o(base)
+    } else if format == FORMAT_PE {
+        load_pe(base)
+    } else {
+        Option::None
+    }
+}
+
+/// The tables of this executable, or `None` when they cannot be found.
+pub fn load_host() -> Option[Host] eff [Ffi[UnwindSys], Ffi[Switch]] {
+    let mut info = ChunkSeq::new[u64]();
+    for _ in 0..INFO_WORDS {
+        info.push(0);
+    }
+    // `fiber_main` is in this executable.
+    let _ = UnwindSys::find_image(fiber_main(), inout info.as_slice_mut());
+    let base = info.try_get(UnwindSys::IMAGE_WORD).unwrap_or(0);
+    if base == 0 {
+        return Option::None;
+    }
+    load_image(UnwindSys::IMAGE_FORMAT, base)
+}
+
+/// Darwin tables given as bytes: `__unwind_info` and `__eh_frame` of an image
+/// at `base` whose code is from `text_low` to `text_high`.
+pub fn compact_host(
+    base: u64,
+    text_low: u64,
+    text_high: u64,
+    in unwind_info: Slice[u8],
+    eh_address: u64,
+    in eh_frame: Slice[u8],
+) -> Option[Host] {
+    let mut host = no_host();
+    host.format = FORMAT_MACH_O;
+    host.base = base;
+    host.text_low = text_low;
+    host.text_high = text_high;
+    host.compact = section_new(0, in unwind_info);
+    host.eh = section_new(eh_address, in eh_frame);
+    match frame_index(in host.eh) {
+        Option::Some(entries) => host.eh_entries = entries,
+        Option::None => return Option::None,
+    }
+    Option::Some(host)
+}
+
+/// Windows tables given as bytes: the `.pdata` of an image at `base` whose code
+/// is from `text_low` to `text_high`, and the data at `data_address` that its
+/// records' unwind info is in.
+pub fn windows_host(
+    base: u64,
+    text_low: u64,
+    text_high: u64,
+    in functions: Slice[u8],
+    data_address: u64,
+    in data: Slice[u8],
+) -> Host {
+    let mut host = no_host();
+    host.format = FORMAT_PE;
+    host.base = base;
+    host.text_low = text_low;
+    host.text_high = text_high;
+    host.pe_functions = section_new(0, in functions);
+    host.pe_data = section_new(data_address, in data);
+    host
+}

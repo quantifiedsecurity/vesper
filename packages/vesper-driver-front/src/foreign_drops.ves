@@ -1,0 +1,133 @@
+// The releases of `.vsys` handles with a drop import over a lowered program
+// (@vesper/ffi-drops): the drop calls every engine runs, and what `check`
+// reports when a release has no place or its function's effect row lacks the
+// library's effect (E0401).
+
+use @vesper/ast::Ast;
+use @vesper/check-collect::has_generator;
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-diagnostics::option_try_module;
+use @vesper/check-lower-input::{
+    record_checked_effect_arguments,
+    run_lowering_lowered_of,
+    run_lowering_of,
+};
+use @vesper/ffi-drops::{Insertion, declared_functions, insert, missing_rows, row_message};
+use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+
+// The first word of a produced lowering input (@vesper/check-lower-input).
+const INPUT_PRODUCED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const DIAG_CODE: Str = "E0401";
+// A diagnostic with no related spans and no help text.
+const NO_RELATED: u64 = 0;
+const NO_HELP: u64 = 0;
+// `Ast::fn_index` of a name no function has.
+const NO_FUNCTION: u64 = 18446744073709551615;
+
+// Inserts the drop calls into `l`.
+pub fn release_foreign_handles(inout l.{ast, ctx, program}: L) -> Insertion {
+    let functions = declared_functions(in l.ast, in l.ctx.types, true);
+    insert(inout l.ctx, inout l.program, in functions)
+}
+
+// What the drop rules say of a checked module.
+pub enum ForeignDrops {
+    // Its diagnostics, as their count and fields (none for a clean module).
+    DropsChecked(u64, ChunkSeq[u8]),
+    // A release with no place, with why.
+    DropsRefused(ChunkSeq[u8]),
+    // The module did not lower.
+    DropsDeclined,
+}
+
+// The drop rules over `a`, a module the checker passed whose libraries
+// declare drop imports; `source` is the text its spans index.
+pub fn check_foreign_drops(in source: Str, in a: Ast) -> ForeignDrops {
+    // The run input has no early-returning `?`, so lower the `match` and
+    // `return` the checker checks in its place.
+    match option_try_module(in source, in a) {
+        Option::Some(rewritten) => drops_of(in source, in rewritten),
+        Option::None => drops_of(in source, in a),
+    }
+}
+
+fn drops_of(in source: Str, in a: Ast) -> ForeignDrops {
+    let run = if has_generator(in a) {
+        run_lowering_lowered_of(in source, in a)
+    } else {
+        run_lowering_of(in source, in a)
+    };
+    if run.words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return ForeignDrops::DropsDeclined;
+    }
+    let bytes = input_bytes(in run.words.as_slice());
+    let mut reader = Reader { pos: 0 };
+    let mut ctx = read_ctx(inout reader, in bytes.as_slice());
+    let mut ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    if !expand_source_matches(inout ast, in ctx.names) {
+        return ForeignDrops::DropsDeclined;
+    }
+    record_checked_effect_arguments(inout ast, inout ctx, in run.calls);
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 {
+        return ForeignDrops::DropsDeclined;
+    }
+    let sites = match release_foreign_handles(inout l) {
+        Insertion::Inserted(sites) => sites,
+        Insertion::Unplaced(why) => return ForeignDrops::DropsRefused(why),
+    };
+    let functions = declared_functions(in l.ast, in l.ctx.types, true);
+    let missing = missing_rows(in l.ctx.types, in functions, in sites);
+    // The fields start with their count, as a package report reads them.
+    let mut fields = ChunkSeq::new[u8]();
+    put_word(inout fields, missing.len());
+    for i in 0..missing.len() {
+        let Option::Some(site) = missing.try_get(i) else {
+            continue;
+        };
+        let message = row_message(in l.ctx.names, site);
+        let at = l.ast.fn_index(site.graph);
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        if at != NO_FUNCTION {
+            let body = l.ast.ex(l.ast.function(at).body);
+            start = body.s0;
+            end = body.s1;
+        }
+        put_word(inout fields, DIAG_CODE.as_bytes().len());
+        fields.extend(in DIAG_CODE.as_bytes());
+        put_word(inout fields, message.len());
+        fields.extend(in message.as_slice());
+        put_word(inout fields, start);
+        put_word(inout fields, end);
+        put_word(inout fields, NO_RELATED);
+        put_word(inout fields, NO_HELP);
+    }
+    ForeignDrops::DropsChecked(missing.len(), fields)
+}
+
+// The bytes of the words after the first, the lowering input they carry.
+fn input_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 1..words.len() {
+        let mut word = words.try_get(i).unwrap_or(0);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(word & BYTE_MASK));
+            word = word >> BYTE_BITS;
+        }
+    }
+    bytes
+}
+
+fn put_word(inout r#out: ChunkSeq[u8], value: u64) {
+    let mut word = value;
+    for _ in 0..WORD_BYTES {
+        r#out.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
+    }
+}

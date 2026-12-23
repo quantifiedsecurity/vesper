@@ -1,0 +1,114 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::Completion;
+use @vesper/json-doc::json::{Doc, is_true, root, string_span, unique_field};
+use self::project::{Project, clean, manifest, matches, put, refused, report, run, stored, trust};
+
+const SOURCE_VERSION: Str = "1.2.3+source";
+const PACKAGE: Str = "@test/package";
+const SOURCE: Str = "main.ves";
+const ANSWER: Str = "fn answer() -> i64 { 42 }\n";
+const ALTERED: Str = "fn answer() -> i64 { 99 }\n";
+const LOCK: Str = "Loom.lock";
+const INITIAL: Str = "publish\0main.ves\0--initial\0--manifest\0Loom.toml\0";
+const SOLUTION: Str = "--solution\0Loom.lock\0";
+const AUDIT: Str = "--advisories\0advisories.json\0--audit-policy\0audit-policy.json\0";
+const BUNDLE: Str = "--expected\0identity.json\0--policy\0policy.json\0--bundle\0bundle.json\0--artifact\0artifact.bin\0--at\0150\0";
+const STORE: Str = "--store\0cas-store\0";
+const RECEIPT: Str = "-o\0publish-receipt.json\0";
+const JSON: Str = "--json\0";
+const DECLARED_NET: Str = "\"Net\"";
+const DEPENDENCY: Str = "\n[dependencies.\"@other/dep\"]\nversion = \"^1.0\"\neffects = [\"Net\"]\n";
+const SOURCE_MISMATCH: Str = "attestation_source_mismatch";
+const ROOT_MISMATCH: Str = "solution_root_mismatch";
+const PREFIX: Str = "mif:blake3:";
+const DOUBLE_FREE: Str = "free(): double free detected";
+
+fn gates(in doc: Doc) -> bool {
+    let top = root(in doc);
+    let (start, end) = string_span(in doc, unique_field(in doc, top, in "interface_mif"));
+    let gate = unique_field(in doc, top, in "gates");
+    let semver = unique_field(in doc, gate, in "semver");
+    let sbom = unique_field(in doc, gate, in "sbom");
+    let audit = unique_field(in doc, gate, in "audit");
+    let attest = unique_field(in doc, gate, in "attestation");
+    let cas = unique_field(in doc, top, in "cas");
+    matches(in doc, top, in "status", in "published_locally")
+        && matches(in doc, top, in "package", in PACKAGE)
+        && matches(in doc, top, in "version", in SOURCE_VERSION)
+        && starts_with(in doc.pool[start..end], in PREFIX.as_bytes())
+        && matches(in doc, semver, in "mode", in "initial")
+        && matches(in doc, sbom, in "bomFormat", in "CycloneDX")
+        && matches(in doc, audit, in "outcome", in "clean")
+        && is_true(in doc, unique_field(in doc, attest, in "accepted"))
+        && is_true(in doc, unique_field(in doc, cas, in "source_newly_stored"))
+        && is_true(in doc, unique_field(in doc, cas, in "interface_newly_stored"))
+}
+
+fn request(solution: bool, audit: bool, attested: bool) -> String {
+    let mut command = String::new();
+    command.push_str(in INITIAL);
+    if solution {
+        command.push_str(in SOLUTION);
+    }
+    if audit {
+        command.push_str(in AUDIT);
+    }
+    if attested {
+        command.push_str(in BUNDLE);
+    }
+    command.push_str(in STORE);
+    if audit {
+        command.push_str(in RECEIPT);
+    }
+    command.push_str(in JSON);
+    command
+}
+
+pub fn initial(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    trust(in p);
+    manifest(in p, in SOURCE_VERSION, in "", in "");
+    put(in p, in SOURCE, in ANSWER);
+    put(in p, in LOCK, in include_str("data/solution.json"));
+    put(in p, in "advisories.json", in include_str("data/advisories.json"));
+    put(in p, in "audit-policy.json", in include_str("data/audit-policy.json"));
+    let command = request(true, true, true);
+    // The publication aborts with a double free (#9264). Anything else fails
+    // the check, so a fix removes the branch above the gates.
+    if let Option::Some(output) = run(in p, in command.as_str()) {
+        if let Completion::Exited(status) = output.completion {
+            if status.code != 0
+                && find(in output.stderr_bytes.as_slice(), in DOUBLE_FREE.as_bytes())
+                    != Option::None
+            {
+                return true;
+            }
+        }
+    }
+    let doc = match report(in p, in command.as_str(), true) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    if gates(in doc) && stored(in p) {
+        write_stderr(in "the publication works now: remove the expected abort\n".as_bytes());
+    }
+    false
+}
+
+pub fn stale(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in SOURCE_VERSION, in DECLARED_NET, in DEPENDENCY);
+    put(in p, in SOURCE, in ANSWER);
+    put(in p, in LOCK, in include_str("data/solution.json"));
+    let command = request(true, false, false);
+    refused(in p, in command.as_str(), in ROOT_MISMATCH) && clean(in p)
+}
+
+pub fn mismatch(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    trust(in p);
+    manifest(in p, in SOURCE_VERSION, in "", in "");
+    put(in p, in SOURCE, in ALTERED);
+    let command = request(false, false, true);
+    refused(in p, in command.as_str(), in SOURCE_MISMATCH) && clean(in p)
+}

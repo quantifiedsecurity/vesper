@@ -1,3 +1,4 @@
+use @vesper-std/sugar::guard;
 use super::hosted::{emit_hosted_entry, names_verified_effect};
 use super::jit::{jit_package, run_stream_source};
 use super::verified_emit::park_emit_request;
@@ -199,9 +200,8 @@ fn check_main(
 }
 
 fn remove_file_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
-    let text = match String::from_utf8(in path) {
-        Option::Some(t) => t,
-        Option::None => return,
+    guard let Option::Some(text) = String::from_utf8(in path) else {
+        return;
     };
     handle Fail[IoError] in {
         remove_file(in text.as_str());
@@ -320,6 +320,10 @@ fn emit_verified_module(
                 let built = object_from_request(in request_path);
                 if built.reason == OBJECT_BUILT {
                     status = Option::Some(0);
+                    // A program with no foreign operation needs no link plan.
+                    if parked_text(in plan_path.as_slice()).is_empty() {
+                        remove_file_quietly(in plan_path.as_slice());
+                    }
                 } else if built.reason == OBJECT_FINDINGS {
                     print(stderr_stream(), in built.error.as_slice());
                     status = Option::Some(VERIFICATION_FAILED);
@@ -384,7 +388,8 @@ fn emit_native_checked(
     }
     if !clif && held && is(in o, slot_entry(), in BUILD_ENTRY) {
         // A capability effect implies a verifier, which only the module
-        // emitter runs. The hosted lowering keeps what that emitter refuses.
+        // emitter runs, so the hosted lowering takes no program that names one:
+        // what the module emitter refuses is refused below.
         if names_verified_effect(in source) {
             if let Option::Some(status) = emit_verified_module(
                 inout s,
@@ -397,8 +402,7 @@ fn emit_native_checked(
             ) {
                 return status;
             }
-        }
-        if let Option::Some(status) = emit_hosted_entry(
+        } else if let Option::Some(status) = emit_hosted_entry(
             inout s,
             in o,
             in source,
@@ -414,9 +418,8 @@ fn emit_native_checked(
     if main_status != 0 {
         return main_status;
     }
-    let root = match package_new(in scratch.as_slice(), in source) {
-        Option::Some(r) => r,
-        Option::None => return error(in BACKEND_NOT_YET.as_bytes()),
+    guard let Option::Some(root) = package_new(in scratch.as_slice(), in source) else {
+        return error(in BACKEND_NOT_YET.as_bytes());
     };
     let status = emit_native_from_root(
         inout s,
@@ -554,9 +557,8 @@ fn emit_lean_checked(inout s: HostSession, in o: Options, in proofs: Slice[u8]) 
 // The declaration collector cannot encode generator frames. Only retry a
 // parsed generator module, preserving other source JIT errors.
 fn generator_module(in source: Slice[u8]) -> bool {
-    let text = match String::from_utf8(in source) {
-        Option::Some(t) => t,
-        Option::None => return false,
+    guard let Option::Some(text) = String::from_utf8(in source) else {
+        return false;
     };
     let parsed = lower_source(in text.as_str());
     parsed.p.d.code.is_empty() && has_generator(in parsed.ast)
@@ -708,19 +710,17 @@ fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64 eff 
     // absent from the driver's merged module. Load the whole package afresh.
     let path = value(in o, slot_input());
     let target = value(in o, slot_target());
-    let os = match source_os(has(in o, slot_target()), in target.as_slice()) {
-        Option::Some(name) => name,
-        Option::None => return pass_failed(in s, code),
+    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
+        return pass_failed(in s, code);
     };
     let mut graph: Option[PackageGraph] = Option::None;
-    let sources = match foreign_inputs_with_discovery(
+    guard let Option::Some(sources) = foreign_inputs_with_discovery(
         in path.as_slice(),
         in os.as_slice(),
         in target.as_slice(),
         inout graph,
-    ) {
-        Option::Some(found) => found,
-        Option::None => return pass_failed(in s, code),
+    ) else {
+        return pass_failed(in s, code);
     };
     if dh_has_vsys(in s) && sources.is_empty() {
         return pass_failed(in s, code);

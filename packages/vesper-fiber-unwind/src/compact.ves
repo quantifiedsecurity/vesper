@@ -1,0 +1,225 @@
+//! Darwin arm64 compact unwind (`__unwind_info`), regular and compressed
+//! second-level pages. An entry that defers to DWARF is left to the image's
+//! `__eh_frame`.
+
+use self::abi::{ABI_AARCH64, ARM_X29, WORD_BYTES, general_count, register_index};
+use self::cursor::{Caller, Cursor, check_cfa, load_register, load_word, no_caller};
+use self::error::{ERROR_UNSUPPORTED, UnwindError, unwind_error};
+use self::read::{read_u16, read_u32, reader, reader_ok};
+use self::regs::{register_known, register_low, register_set, registers_copy};
+use self::stack::Stack;
+
+const VERSION: u64 = 1;
+const COMMON_OFFSET: u64 = 4;
+const COMMON_COUNT: u64 = 8;
+const INDEX_OFFSET: u64 = 20;
+const INDEX_COUNT: u64 = 24;
+const INDEX_STRIDE: u64 = 12;
+const PAGE_OFFSET: u64 = 4;
+const REGULAR: u64 = 2;
+const COMPRESSED: u64 = 3;
+const ENTRIES_OFFSET: u64 = 4;
+const ENTRY_COUNT: u64 = 6;
+const ENCODINGS_OFFSET: u64 = 8;
+const ENCODING_COUNT: u64 = 10;
+const CODE_SHIFT: u64 = 16777216;
+const MODE_MASK: u64 = 251658240;
+const MODE_FRAME: u64 = 67108864;
+const MODE_DWARF: u64 = 50331648;
+const WORD: u64 = 4;
+const REGULAR_ENTRY: u64 = 8;
+const INTEGER_PAIRS: u64 = 5;
+const VECTOR_PAIRS: u64 = 4;
+const VECTOR_PAIR_BIT: u64 = 8;
+const PAIR: u64 = 2;
+const FRAME_RECORD: u64 = 16;
+
+fn word(in bytes: Slice[u8], at: u64) -> Option[u64] {
+    let mut r = reader(at, bytes.len());
+    let value = read_u32(in bytes, inout r);
+    if reader_ok(in r) {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
+fn half(in bytes: Slice[u8], at: u64) -> Option[u64] {
+    let mut r = reader(at, bytes.len());
+    let value = read_u16(in bytes, inout r);
+    if reader_ok(in r) {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
+fn or_missing(found: Option[u64], inout ok: bool) -> u64 {
+    match found {
+        Option::Some(value) => value,
+        Option::None => {
+            ok = false;
+            0
+        },
+    }
+}
+
+/// The encoding of the function at `pc`, an offset from the image base, or
+/// `None` when the table does not cover it or is malformed.
+pub fn compact_encoding(in bytes: Slice[u8], pc: u64) -> Option[u64] {
+    let mut ok = true;
+    if or_missing(word(in bytes, 0), inout ok) != VERSION {
+        return Option::None;
+    }
+    let index = or_missing(word(in bytes, INDEX_OFFSET), inout ok);
+    let count = or_missing(word(in bytes, INDEX_COUNT), inout ok);
+    if !ok || count < 2 || index +% count *% INDEX_STRIDE > bytes.len() {
+        return Option::None;
+    }
+    // The last first-level entry is a sentinel.
+    let mut found = count;
+    for i in 0..(count -% 1) {
+        let start = or_missing(word(in bytes, index +% i *% INDEX_STRIDE), inout ok);
+        let next = or_missing(word(in bytes, index +% (i +% 1) *% INDEX_STRIDE), inout ok);
+        if pc >= start && pc < next {
+            found = i;
+            break;
+        }
+    }
+    if found == count {
+        return Option::None;
+    }
+    let start = or_missing(word(in bytes, index +% found *% INDEX_STRIDE), inout ok);
+    let page = or_missing(word(in bytes, index +% found *% INDEX_STRIDE +% PAGE_OFFSET), inout ok);
+    let entries = page +% or_missing(half(in bytes, page +% ENTRIES_OFFSET), inout ok);
+    let total = or_missing(half(in bytes, page +% ENTRY_COUNT), inout ok);
+    let kind = or_missing(word(in bytes, page), inout ok);
+    if !ok {
+        return Option::None;
+    }
+    if kind == REGULAR {
+        if entries +% total *% REGULAR_ENTRY > bytes.len() {
+            return Option::None;
+        }
+        let mut encoding: Option[u64] = Option::Some(0);
+        let mut any = false;
+        for i in 0..total {
+            let at = entries +% i *% REGULAR_ENTRY;
+            if or_missing(word(in bytes, at), inout ok) <= pc {
+                encoding = word(in bytes, at +% WORD);
+                any = true;
+            }
+        }
+        return if any { encoding } else { Option::None };
+    }
+    if kind != COMPRESSED || entries +% total *% WORD > bytes.len() {
+        return Option::None;
+    }
+    let mut entry = 0u64;
+    let mut any = false;
+    for i in 0..total {
+        let value = or_missing(word(in bytes, entries +% i *% WORD), inout ok);
+        if value % CODE_SHIFT <= pc -% start {
+            entry = value;
+            any = true;
+        }
+    }
+    if !any {
+        return Option::None;
+    }
+    let code = entry / CODE_SHIFT;
+    let common = or_missing(word(in bytes, COMMON_COUNT), inout ok);
+    if !ok {
+        return Option::None;
+    }
+    if code < common {
+        let table = or_missing(word(in bytes, COMMON_OFFSET), inout ok);
+        return word(in bytes, table +% code *% WORD);
+    }
+    if code -% common < or_missing(half(in bytes, page +% ENCODING_COUNT), inout ok) && ok {
+        let table = page +% or_missing(half(in bytes, page +% ENCODINGS_OFFSET), inout ok);
+        return word(in bytes, table +% (code -% common) *% WORD);
+    }
+    Option::None
+}
+
+fn unsupported(frame: u64, detail: u64) -> UnwindError {
+    unwind_error(ERROR_UNSUPPORTED, frame, detail)
+}
+
+/// The caller of the AArch64 frame at `cursor`, whose function is at `pc`, an
+/// offset from the image base.
+pub fn compact_step(
+    in bytes: Slice[u8],
+    pc: u64,
+    in cursor: Cursor,
+    in stack: Stack,
+) -> Result[Caller, UnwindError] {
+    let code = match compact_encoding(in bytes, pc) {
+        Option::Some(found) => found,
+        Option::None => return Result::Ok(no_caller(ABI_AARCH64)),
+    };
+    let mode = code & MODE_MASK;
+    if mode == MODE_DWARF || mode == 0 {
+        return Result::Ok(no_caller(ABI_AARCH64));
+    }
+    // A frameless leaf saves no link register for a suspended call.
+    if mode != MODE_FRAME {
+        return Result::Err(unsupported(cursor.index, mode));
+    }
+    let frame_pointer = register_index(ABI_AARCH64, ARM_X29);
+    if !register_known(in cursor.registers, frame_pointer) {
+        return Result::Err(unsupported(cursor.index, ARM_X29));
+    }
+    let fp = register_low(in cursor.registers, frame_pointer);
+    let cfa = fp +% FRAME_RECORD;
+    if cfa < fp {
+        return Result::Err(unsupported(cursor.index, fp));
+    }
+    match check_cfa(in stack, cursor.sp, cfa, cursor.index) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    let mut registers = registers_copy(in cursor.registers);
+    let saved_fp = match load_word(in stack, fp, cursor.index) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    register_set(inout registers, frame_pointer, saved_fp, 0);
+    let return_address = match load_word(in stack, fp +% WORD_BYTES, cursor.index) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut slot = fp;
+    let vector_base = general_count(ABI_AARCH64);
+    let mut bit = 1u64;
+    for pair in 0..(VECTOR_PAIR_BIT +% VECTOR_PAIRS) {
+        let used = pair < INTEGER_PAIRS || pair >= VECTOR_PAIR_BIT;
+        if used && (code & bit) != 0 {
+            let first = if pair < INTEGER_PAIRS {
+                pair *% PAIR
+            } else {
+                vector_base +% (pair -% VECTOR_PAIR_BIT) *% PAIR
+            };
+            for i in 0..PAIR {
+                if slot < WORD_BYTES {
+                    return Result::Err(unsupported(cursor.index, slot));
+                }
+                slot = slot -% WORD_BYTES;
+                match load_register(
+                    inout registers,
+                    ABI_AARCH64,
+                    first +% i,
+                    in stack,
+                    slot,
+                    cursor.index,
+                ) {
+                    Result::Ok(_) => {},
+                    Result::Err(error) => return Result::Err(error),
+                }
+            }
+        }
+        bit = bit *% 2;
+    }
+    Result::Ok(Caller { found: true, start: 0, pc: return_address, cfa, registers })
+}

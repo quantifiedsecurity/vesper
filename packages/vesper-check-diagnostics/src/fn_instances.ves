@@ -1,0 +1,938 @@
+// Instances of the generic functions that build function objects. A closure
+// coerced to `dyn Fn` cannot mention a type parameter (E0633), so each such
+// function is copied once per list of type arguments its calls name, the
+// calls are renamed to the copies, and the generic original is dropped.
+//
+// A copy has spans of its own, past the end of the source, so the facts
+// keyed by span stay apart: `instanced_source` is the source followed by the
+// text of each copied function, and `original_position` leads a position of
+// that text back to the function it copies.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    AdtNode,
+    ArgNode,
+    Ast,
+    BoundNode,
+    EX_CALL,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    FnNode,
+    GenericNode,
+    ItemNode,
+    LIT_BOOL,
+    ParamNode,
+    PatNode,
+    StmtNode,
+    TYPE_INFER,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
+    VariantNode,
+    ast_clone_in_heap,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    type_at,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-data::diag::Diags as DataDiags;
+use self::pact_ast::{AstCloner, clone_function, cloner_new, fn_at, push_u64_str};
+
+const ITEM_ADT: u8 = 1;
+const ITEM_FN: u8 = 2;
+const STMT_LET: u8 = 1;
+const PAT_BIND: u8 = 2;
+const LIT_STRING: u8 = 4;
+const TYPE_FN: u8 = 3;
+// A function type lists a pass mode and a type per parameter.
+const FN_PARAM_WORDS: u64 = 2;
+// The most copies one module takes; a generic recursion at growing types
+// stops here.
+const MAX_INSTANCES: u64 = 64;
+const NO_INDEX: u64 = 18446744073709551615;
+const NEWLINE: u8 = 10;
+// A copy's row of `Instanced::copies`: where its function starts, its length
+// and where the copy starts.
+const COPY_WORDS: u64 = 3;
+const COPY_LENGTH: u64 = 1;
+const COPY_BASE: u64 = 2;
+
+const CODE_CLOSURE_MENTIONS_PARAMETER: Str = "E0633";
+const INSTANCE_PREFIX: Str = "__instance";
+// Separates a stand-in type's parameter from its function: no identifier
+// holds it.
+const STAND_IN_SEPARATOR: Str = "'";
+
+pub struct Instanced {
+    pub module: Ast,
+    pub copies: ChunkSeq[u64],
+}
+
+struct Plan {
+    // The generic functions to copy, by their node.
+    members: ChunkSeq[u32],
+    // The empty structs standing for type parameters.
+    stand_ins: ChunkSeq[u32],
+    copies: ChunkSeq[u64],
+    // Where the next copy starts.
+    next_base: u64,
+    // Per copy: its member, its node and where its type arguments start.
+    instance_member: ChunkSeq[u64],
+    instance_fn: ChunkSeq[u32],
+    instance_args: ChunkSeq[u64],
+    arguments: ChunkSeq[u32],
+    // Per copy: the expressions and statements it added.
+    expr_low: ChunkSeq[u64],
+    expr_high: ChunkSeq[u64],
+    stmt_low: ChunkSeq[u64],
+    stmt_high: ChunkSeq[u64],
+}
+
+// `source` followed by each copy's function, a newline before each.
+pub fn instanced_source(in source: Str, in copies: ChunkSeq[u64]) -> Option[String] {
+    let original = source.as_bytes();
+    let mut added = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < copies.len() {
+        let start = word(in copies, at);
+        added.push(NEWLINE);
+        for k in 0..word(in copies, at +% COPY_LENGTH) {
+            added.push(original.try_get(start +% k)?);
+        }
+        at = at +% COPY_WORDS;
+    }
+    let suffix = String::from_utf8(in added[0..added.len()])?;
+    let mut text = String::with_capacity(source.len() +% suffix.len());
+    text.push_str(in source);
+    text.push_str(in suffix.as_str());
+    Option::Some(text)
+}
+
+// Where `instanced_source` of a source of `source_len` bytes ends.
+pub fn copies_end(in copies: ChunkSeq[u64], source_len: u64) -> u64 {
+    let mut end = source_len;
+    let mut at: u64 = 0;
+    while at < copies.len() {
+        end = word(in copies, at +% COPY_BASE) +% word(in copies, at +% COPY_LENGTH);
+        at = at +% COPY_WORDS;
+    }
+    end
+}
+
+// The position of the source a position of `instanced_source` stands for.
+pub fn original_position(in copies: ChunkSeq[u64], position: u64) -> u64 {
+    let mut at: u64 = 0;
+    while at < copies.len() {
+        let length = word(in copies, at +% COPY_LENGTH);
+        let base = word(in copies, at +% COPY_BASE);
+        if position >= base && position -% base <= length {
+            return word(in copies, at) +% (position -% base);
+        }
+        at = at +% COPY_WORDS;
+    }
+    position
+}
+
+// `a` with the generic functions that `rows` reports E0633 in replaced by
+// copies. With `parametric`, each is also copied over stand-in types of its
+// parameters' modes, which checks its body for every type. None: `rows`
+// reports no such function, or a call's type arguments are not written or
+// read from what it names.
+pub fn instantiated_module(
+    in a: Ast,
+    in rows: DataDiags,
+    source_len: u64,
+    parametric: bool,
+) -> Option[Instanced] {
+    let mut copy = ast_clone_in_heap(in a);
+    let mut plan = Plan {
+        members: ChunkSeq::new[u32](),
+        stand_ins: ChunkSeq::new[u32](),
+        copies: ChunkSeq::new[u64](),
+        next_base: source_len +% 1,
+        instance_member: ChunkSeq::new[u64](),
+        instance_fn: ChunkSeq::new[u32](),
+        instance_args: ChunkSeq::new[u64](),
+        arguments: ChunkSeq::new[u32](),
+        expr_low: ChunkSeq::new[u64](),
+        expr_high: ChunkSeq::new[u64](),
+        stmt_low: ChunkSeq::new[u64](),
+        stmt_high: ChunkSeq::new[u64](),
+    };
+    if !find_members(in copy, in rows, inout plan) {
+        return Option::None;
+    }
+    // The members' own parameter names stay in the type arena and in the
+    // source, scoped by the originals that are dropped.
+    for m in 0..plan.members.len() {
+        let generics = fn_at(in copy, half(in plan.members, m)).generics;
+        for i in 0..list_len(in copy, generics) {
+            copy.shadowed.push(generic_at(in copy, list_at(in copy, generics, i)).name);
+        }
+    }
+    let authored_exprs = copy.exprs.len();
+    let authored_stmts = copy.stmts.len();
+    if parametric {
+        for m in 0..plan.members.len() {
+            if !stand_in_instance(inout copy, inout plan, m) {
+                return Option::None;
+            }
+        }
+    }
+    // The calls written outside the members, then those of each copy, which
+    // may add more copies.
+    for id in 0..authored_exprs {
+        let call = expr_at(in copy, wrapping_u32(id));
+        let member = called_member(in copy, in plan, call);
+        if member == NO_INDEX || in_member(in copy, in plan, call.start) {
+            continue;
+        }
+        let caller = enclosing_fn(in copy, call.start);
+        if !retarget(inout copy, inout plan, wrapping_u32(id), member, caller, 0, authored_stmts) {
+            return Option::None;
+        }
+    }
+    let mut next: u64 = 0;
+    while next < plan.instance_fn.len() {
+        let low = word(in plan.expr_low, next);
+        let high = word(in plan.expr_high, next);
+        let caller = half(in plan.instance_fn, next);
+        let stmt_low = word(in plan.stmt_low, next);
+        let stmt_high = word(in plan.stmt_high, next);
+        for id in low..high {
+            let call = expr_at(in copy, wrapping_u32(id));
+            let member = called_member(in copy, in plan, call);
+            if member == NO_INDEX {
+                continue;
+            }
+            if !retarget(
+                inout copy,
+                inout plan,
+                wrapping_u32(id),
+                member,
+                caller,
+                stmt_low,
+                stmt_high,
+            ) {
+                return Option::None;
+            }
+        }
+        next = next +% 1;
+    }
+    replace_items(inout copy, in plan);
+    let mut copies = ChunkSeq::new[u64]();
+    copies.extend(in plan.copies.as_slice());
+    Option::Some(Instanced { module: copy, copies })
+}
+
+fn word(in words: ChunkSeq[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn half(in words: ChunkSeq[u32], i: u64) -> u32 {
+    words.try_get(i).unwrap_or(none())
+}
+
+fn holds_half(in words: ChunkSeq[u32], value: u32) -> bool {
+    for i in 0..words.len() {
+        if half(in words, i) == value {
+            return true;
+        }
+    }
+    false
+}
+
+fn item_at(in a: Ast, id: u32) -> ItemNode {
+    a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() })
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics
+        .get_or(idx_from_raw[GenericNode](id), GenericNode { name: none(), bound: 0, row: false })
+}
+
+fn param_at(in a: Ast, id: u32) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](id),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0,
+        },
+    )
+}
+
+// Whether `name` is a type parameter of any declaration.
+fn is_parameter_name(in a: Ast, name: u32) -> bool {
+    for i in 0..a.generics.len() {
+        if generic_at(in a, wrapping_u32(i)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_bound(in a: Ast, name: u32) -> bool {
+    for i in 0..a.bounds.len() {
+        let id = idx_from_raw[BoundNode](wrapping_u32(i));
+        let bound = a.bounds.get_or(
+            id,
+            BoundNode { param: none(), trait_ref: 0, start: 0, end: 0, owner: 0 },
+        );
+        if bound.param == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The top-level generic functions with a diagnostic of E0633, and those
+// that call one. A function with a trait bound or an effect row parameter is
+// not copied.
+fn find_members(in a: Ast, in rows: DataDiags, inout plan: Plan) -> bool {
+    let mut generic = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, half(in a.m_items, i));
+        if item.kind == ITEM_FN && list_len(in a, fn_at(in a, item.node).generics) != 0 {
+            generic.push(item.node);
+        }
+    }
+    for r in 0..rows.len() {
+        let row = rows.row(r);
+        if !is_code(in rows, row.code_a, row.msg_a) {
+            continue;
+        }
+        let mut found = false;
+        for i in 0..generic.len() {
+            let f = fn_at(in a, half(in generic, i));
+            if widen_u64(f.start) <= row.start && row.start < widen_u64(f.end) {
+                found = true;
+                if !holds_half(in plan.members, half(in generic, i)) {
+                    plan.members.push(half(in generic, i));
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    if plan.members.is_empty() {
+        return false;
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for i in 0..generic.len() {
+            let id = half(in generic, i);
+            if !holds_half(in plan.members, id) && calls_member(in a, in plan, fn_at(in a, id)) {
+                plan.members.push(id);
+                grew = true;
+            }
+        }
+    }
+    for m in 0..plan.members.len() {
+        let generics = fn_at(in a, half(in plan.members, m)).generics;
+        for i in 0..list_len(in a, generics) {
+            let declared = generic_at(in a, list_at(in a, generics, i));
+            if declared.row || has_bound(in a, declared.name) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_code(in rows: DataDiags, from: u64, to: u64) -> bool {
+    let code = CODE_CLOSURE_MENTIONS_PARAMETER.as_bytes();
+    if to -% from != code.len() {
+        return false;
+    }
+    for i in 0..code.len() {
+        if rows.text.try_get(from +% i) != code.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn calls_member(in a: Ast, in plan: Plan, f: FnNode) -> bool {
+    for id in 0..a.exprs.len() {
+        let call = expr_at(in a, wrapping_u32(id));
+        if f.start <= call.start
+            && call.start < f.end
+            && called_member(in a, in plan, call) != NO_INDEX
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The member `call` calls by name, or NO_INDEX.
+fn called_member(in a: Ast, in plan: Plan, call: ExprNode) -> u64 {
+    if call.kind != EX_CALL {
+        return NO_INDEX;
+    }
+    let callee = expr_at(in a, call.a);
+    if callee.kind != EX_NAME {
+        return NO_INDEX;
+    }
+    for m in 0..plan.members.len() {
+        if fn_at(in a, half(in plan.members, m)).name == callee.a {
+            return m;
+        }
+    }
+    NO_INDEX
+}
+
+fn in_member(in a: Ast, in plan: Plan, position: u32) -> bool {
+    for m in 0..plan.members.len() {
+        let f = fn_at(in a, half(in plan.members, m));
+        if f.start <= position && position < f.end {
+            return true;
+        }
+    }
+    false
+}
+
+// The innermost function holding `position`, or NONE.
+fn enclosing_fn(in a: Ast, position: u32) -> u32 {
+    let mut found = none();
+    let mut nearest: u32 = 0;
+    for i in 0..a.fns.len() {
+        let f = fn_at(in a, wrapping_u32(i));
+        if f.start <= position && position < f.end && (found == none() || f.start >= nearest) {
+            found = wrapping_u32(i);
+            nearest = f.start;
+        }
+    }
+    found
+}
+
+// Renames the call `id` of `member` to the copy at its type arguments,
+// making the copy when there is none.
+fn retarget(
+    inout a: Ast,
+    inout plan: Plan,
+    id: u32,
+    member: u64,
+    caller: u32,
+    stmt_low: u64,
+    stmt_high: u64,
+) -> bool {
+    let call = expr_at(in a, id);
+    let f = fn_at(in a, half(in plan.members, member));
+    let count = list_len(in a, f.generics);
+    let mut args = ChunkSeq::new[u32]();
+    if list_len(in a, call.b) == count {
+        for i in 0..count {
+            args.push(list_at(in a, call.b, i));
+        }
+    } else {
+        if list_len(in a, call.b) != 0 {
+            return false;
+        }
+        args.resize(count, none());
+        for i in 0..list_len(in a, f.params) {
+            if i >= list_len(in a, call.c) {
+                break;
+            }
+            let value = argument_expr(in a, list_at(in a, call.c, i));
+            let mut actual = literal_type(inout a, value);
+            if actual == none() {
+                actual = written_type(in a, value, caller, stmt_low, stmt_high);
+            }
+            if actual != none() {
+                let formal = param_at(in a, list_at(in a, f.params, i)).ty;
+                unify(in a, f.generics, formal, actual, inout args);
+            }
+        }
+        // `let x: T = call(..)` says what the call returns.
+        let expected = bound_type(in a, id, stmt_low, stmt_high);
+        if expected != none() && f.result != none() {
+            unify(in a, f.generics, f.result, expected, inout args);
+        }
+    }
+    for i in 0..count {
+        let arg = half(in args, i);
+        if arg == none() || !is_closed(in a, in plan, arg) {
+            return false;
+        }
+    }
+    let mut instance = existing_instance(in a, in plan, member, in args);
+    if instance == NO_INDEX {
+        if plan.instance_fn.len() >= MAX_INSTANCES {
+            return false;
+        }
+        instance = add_instance(inout a, inout plan, member, in args);
+    }
+    let name = fn_at(in a, half(in plan.instance_fn, instance)).name;
+    let callee = expr_at(in a, call.a);
+    let mut renamed = callee;
+    renamed.a = name;
+    let written = a.exprs.set(idx_from_raw[ExprNode](call.a), renamed);
+    let mut plain = call;
+    plain.b = 0;
+    let stored = a.exprs.set(idx_from_raw[ExprNode](id), plain);
+    true
+}
+
+fn argument_expr(in a: Ast, id: u32) -> u32 {
+    a.args.get_or(
+        idx_from_raw[ArgNode](id),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+    )
+        .expr
+}
+
+// The type a literal argument says it has: a Boolean, a string, or a suffixed
+// number, which the parser reads as `widen_T` or `nearest_T` of a literal with
+// an empty span. NONE when the literal takes its type from its context.
+fn literal_type(inout a: Ast, id: u32) -> u32 {
+    let node = expr_at(in a, id);
+    let name = if node.kind == EX_LITERAL {
+        let kind = lit_at(in a, node.a).kind;
+        if kind == LIT_BOOL {
+            a.names.intern(in "bool").id()
+        } else if kind == LIT_STRING {
+            a.names.intern(in "Str").id()
+        } else {
+            return none();
+        }
+    } else if node.kind == EX_UNARY {
+        let operand = expr_at(in a, node.b);
+        if operand.kind != EX_LITERAL || operand.start != operand.end {
+            return none();
+        }
+        let operator = name_text(in a, node.a);
+        let text = operator.as_bytes();
+        let mut suffix = "";
+        for prefix in ["widen_", "nearest_"] {
+            let head = prefix.as_bytes();
+            if text.len() > head.len() && text[0..head.len()].eq(in head) {
+                for scalar in [
+                    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "f32", "f64",
+                ] {
+                    if text[head.len()..text.len()].eq(in scalar.as_bytes()) {
+                        suffix = scalar;
+                    }
+                }
+            }
+        }
+        if suffix.is_empty() {
+            return none();
+        }
+        a.names.intern(in suffix).id()
+    } else {
+        return none();
+    };
+    a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }).raw()
+}
+
+// The type written for the value of `id`: a parameter's or an annotated
+// binding's type for a name, the result for a call of a plain function.
+// NONE when the source does not say.
+fn written_type(in a: Ast, id: u32, caller: u32, stmt_low: u64, stmt_high: u64) -> u32 {
+    let node = expr_at(in a, id);
+    if node.kind == EX_NAME && caller != none() {
+        let f = fn_at(in a, caller);
+        // The nearest annotated `let` of the name above the use, else the
+        // parameter.
+        let mut found = none();
+        let mut nearest: u32 = 0;
+        for s in stmt_low..stmt_high {
+            let stmt = stmt_at(in a, wrapping_u32(s));
+            if stmt.kind != STMT_LET {
+                continue;
+            }
+            let pat = pat_at(in a, stmt.pat);
+            if pat.kind == PAT_BIND
+                && pat.a == node.a
+                && pat.start >= f.start
+                && pat.start < node.start
+                && pat.start >= nearest
+            {
+                nearest = pat.start;
+                found = stmt.ty;
+            }
+        }
+        if found != none() {
+            return if type_at(in a, found).kind == TYPE_INFER {
+                none()
+            } else {
+                found
+            };
+        }
+        for i in 0..list_len(in a, f.params) {
+            let param = param_at(in a, list_at(in a, f.params, i));
+            if param.name == node.a {
+                return param.ty;
+            }
+        }
+        return none();
+    }
+    if node.kind == EX_CALL {
+        let callee = expr_at(in a, node.a);
+        if callee.kind != EX_NAME {
+            return none();
+        }
+        for i in 0..a.m_items.len() {
+            let item = item_at(in a, half(in a.m_items, i));
+            if item.kind != ITEM_FN {
+                continue;
+            }
+            let f = fn_at(in a, item.node);
+            if f.name == callee.a && list_len(in a, f.generics) == 0 {
+                return f.result;
+            }
+        }
+    }
+    none()
+}
+
+fn stmt_at(in a: Ast, id: u32) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](id),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false },
+    )
+}
+
+fn pat_at(in a: Ast, id: u32) -> PatNode {
+    a.pats.get_or(
+        idx_from_raw[PatNode](id),
+        PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 },
+    )
+}
+
+// The type the `let` whose value is `id` writes, or NONE.
+fn bound_type(in a: Ast, id: u32, stmt_low: u64, stmt_high: u64) -> u32 {
+    for s in stmt_low..stmt_high {
+        let stmt = stmt_at(in a, wrapping_u32(s));
+        if stmt.kind == STMT_LET && stmt.value == id {
+            return if type_at(in a, stmt.ty).kind == TYPE_INFER {
+                none()
+            } else {
+                stmt.ty
+            };
+        }
+    }
+    none()
+}
+
+fn parameter_index(in a: Ast, generics: u32, name: u32) -> u64 {
+    for i in 0..list_len(in a, generics) {
+        if generic_at(in a, list_at(in a, generics, i)).name == name {
+            return i;
+        }
+    }
+    NO_INDEX
+}
+
+// Reads the parameters of `generics` that `formal` names off `actual`.
+fn unify(in a: Ast, generics: u32, formal: u32, actual: u32, inout args: ChunkSeq[u32]) {
+    if formal == none() || actual == none() {
+        return;
+    }
+    let want = type_at(in a, formal);
+    let got = type_at(in a, actual);
+    if want.kind == TYPE_NAMED && list_len(in a, want.b) == 0 {
+        let at = parameter_index(in a, generics, want.a);
+        if at != NO_INDEX {
+            if half(in args, at) == none() {
+                let set = args.try_set(at, actual);
+            }
+            return;
+        }
+    }
+    if want.kind != got.kind {
+        return;
+    }
+    if want.kind == TYPE_NAMED
+        && want.a == got.a
+        && list_len(in a, want.b) == list_len(in a, got.b)
+    {
+        for i in 0..list_len(in a, want.b) {
+            unify(in a, generics, list_at(in a, want.b, i), list_at(in a, got.b, i), inout args);
+        }
+    } else if want.kind == TYPE_TUPLE && list_len(in a, want.a) == list_len(in a, got.a) {
+        for i in 0..list_len(in a, want.a) {
+            unify(in a, generics, list_at(in a, want.a, i), list_at(in a, got.a, i), inout args);
+        }
+    } else if want.kind == TYPE_FN && list_len(in a, want.a) == list_len(in a, got.a) {
+        let mut i: u64 = 1;
+        while i < list_len(in a, want.a) {
+            unify(in a, generics, list_at(in a, want.a, i), list_at(in a, got.a, i), inout args);
+            i = i +% FN_PARAM_WORDS;
+        }
+        unify(in a, generics, want.b, got.b, inout args);
+    }
+}
+
+// Whether `t` names no type parameter.
+fn is_closed(in a: Ast, in plan: Plan, t: u32) -> bool {
+    let node = type_at(in a, t);
+    if node.kind == TYPE_INFER {
+        return false;
+    }
+    if node.kind == TYPE_NAMED {
+        if is_parameter_name(in a, node.a) && !is_stand_in(in a, in plan, node.a) {
+            return false;
+        }
+        for i in 0..list_len(in a, node.b) {
+            if !is_closed(in a, in plan, list_at(in a, node.b, i)) {
+                return false;
+            }
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            if !is_closed(in a, in plan, list_at(in a, node.a, i)) {
+                return false;
+            }
+        }
+    } else if node.kind == TYPE_FN {
+        let mut i: u64 = 1;
+        while i < list_len(in a, node.a) {
+            if !is_closed(in a, in plan, list_at(in a, node.a, i)) {
+                return false;
+            }
+            i = i +% FN_PARAM_WORDS;
+        }
+        return is_closed(in a, in plan, node.b);
+    }
+    true
+}
+
+fn same_types(
+    in a: Ast,
+    left: u64,
+    right: u64,
+    in lefts: ChunkSeq[u32],
+    in rights: ChunkSeq[u32],
+) -> bool {
+    for i in 0..rights.len() {
+        if !same_type(in a, half(in lefts, left +% i), half(in rights, right +% i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_type(in a: Ast, left: u32, right: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    if left == none() || right == none() {
+        return false;
+    }
+    let l = type_at(in a, left);
+    let r = type_at(in a, right);
+    if l.kind != r.kind || l.c != r.c || l.d != r.d {
+        return false;
+    }
+    if l.kind == TYPE_NAMED {
+        return l.a == r.a && same_type_lists(in a, l.b, r.b, 1, 0);
+    }
+    if l.kind == TYPE_TUPLE {
+        return same_type_lists(in a, l.a, r.a, 1, 0);
+    }
+    if l.kind == TYPE_FN {
+        return same_type_lists(in a, l.a, r.a, FN_PARAM_WORDS, 1) && same_type(in a, l.b, r.b);
+    }
+    false
+}
+
+// Whether two lists hold the same types at every `stride`th word from
+// `first`, and the same words elsewhere.
+fn same_type_lists(in a: Ast, left: u32, right: u32, stride: u64, first: u64) -> bool {
+    if list_len(in a, left) != list_len(in a, right) {
+        return false;
+    }
+    for i in 0..list_len(in a, left) {
+        let l = list_at(in a, left, i);
+        let r = list_at(in a, right, i);
+        let typed = stride == 1 || i % FN_PARAM_WORDS == first;
+        if typed {
+            if !same_type(in a, l, r) {
+                return false;
+            }
+        } else if l != r {
+            return false;
+        }
+    }
+    true
+}
+
+fn existing_instance(in a: Ast, in plan: Plan, member: u64, in args: ChunkSeq[u32]) -> u64 {
+    for k in 0..plan.instance_fn.len() {
+        if word(in plan.instance_member, k) == member
+            && same_types(in a, word(in plan.instance_args, k), 0, in plan.arguments, in args)
+        {
+            return k;
+        }
+    }
+    NO_INDEX
+}
+
+// The copy of `member` with `args` for its type parameters.
+fn add_instance(inout a: Ast, inout plan: Plan, member: u64, in args: ChunkSeq[u32]) -> u64 {
+    let index = plan.instance_fn.len();
+    let f = fn_at(in a, half(in plan.members, member));
+    let mut cl = cloner_new();
+    for i in 0..list_len(in a, f.generics) {
+        let declared = generic_at(in a, list_at(in a, f.generics, i));
+        cl.substitute(declared.name, half(in args, i));
+    }
+    let mut text = String::new();
+    text.push_str(in INSTANCE_PREFIX);
+    push_u64_str(inout text, index);
+    let base = name_text(in a, f.name);
+    text.push_str(in base.as_str());
+    let name = a.names.intern(in text.as_str()).id();
+    cl.relocated(f.start, wrapping_u32(plan.next_base));
+    let length = widen_u64(f.end -% f.start);
+    plan.copies.push(widen_u64(f.start));
+    plan.copies.push(length);
+    plan.copies.push(plan.next_base);
+    plan.next_base = plan.next_base +% length +% 1;
+    let expr_low = a.exprs.len();
+    let stmt_low = a.stmts.len();
+    let cloned = clone_function(inout a, inout cl, half(in plan.members, member), name, 0, none());
+    plan.instance_member.push(member);
+    plan.instance_fn.push(cloned);
+    plan.instance_args.push(plan.arguments.len());
+    for i in 0..args.len() {
+        plan.arguments.push(half(in args, i));
+    }
+    plan.expr_low.push(expr_low);
+    plan.expr_high.push(a.exprs.len());
+    plan.stmt_low.push(stmt_low);
+    plan.stmt_high.push(a.stmts.len());
+    index
+}
+
+// The empty struct standing for the parameter `declared` of `f`. It has the
+// parameter's name, which messages show, unless a type of the module or a
+// stand-in of another mode has it; stand-ins of one name and mode are one.
+fn stand_in_type(inout a: Ast, inout plan: Plan, declared: GenericNode, f: FnNode) -> u32 {
+    let mut name = declared.name;
+    let mut known = false;
+    for i in 0..plan.stand_ins.len() {
+        let id = idx_from_raw[AdtNode](half(in plan.stand_ins, i));
+        match a.adts.get(id) {
+            Option::Some(adt) => {
+                if adt.name == declared.name && adt.mode == declared.bound {
+                    known = true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if !known {
+        if names_type(in a, name) {
+            let mut text = name_text(in a, declared.name);
+            text.push_str(in STAND_IN_SEPARATOR);
+            text.push_str(in name_text(in a, f.name).as_str());
+            name = a.names.intern(in text.as_str()).id();
+        }
+        add_stand_in(inout a, inout plan, name, declared.bound, f.start);
+    }
+    a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }).raw()
+}
+
+fn add_stand_in(inout a: Ast, inout plan: Plan, name: u32, mode: u8, start: u32) {
+    let variant = a.variants.alloc(VariantNode { name, fields: 0, named: true }).raw();
+    let mark = a.list_mark();
+    a.list_word(variant);
+    let variants = a.finish_list(mark);
+    let adt = a.adts.alloc(AdtNode {
+        name,
+        mode,
+        generics: 0,
+        variants,
+        is_enum: false,
+        tiled: false,
+        tile_width: 0,
+        wire: false,
+        start,
+        end: start,
+    })
+        .raw();
+    let item = a.items.alloc(ItemNode { kind: ITEM_ADT, node: adt }).raw();
+    a.m_items.push(item);
+    plan.stand_ins.push(adt);
+}
+
+fn is_stand_in(in a: Ast, in plan: Plan, name: u32) -> bool {
+    for i in 0..plan.stand_ins.len() {
+        let id = idx_from_raw[AdtNode](half(in plan.stand_ins, i));
+        match a.adts.get(id) {
+            Option::Some(adt) => {
+                if adt.name == name {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+fn names_type(in a: Ast, name: u32) -> bool {
+    for i in 0..a.adts.len() {
+        let id = idx_from_raw[AdtNode](wrapping_u32(i));
+        match a.adts.get(id) {
+            Option::Some(adt) => {
+                if adt.name == name {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The copy of `member` over an empty struct per parameter, of the
+// parameter's mode.
+fn stand_in_instance(inout a: Ast, inout plan: Plan, member: u64) -> bool {
+    let f = fn_at(in a, half(in plan.members, member));
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, f.generics) {
+        let declared = generic_at(in a, list_at(in a, f.generics, i));
+        args.push(stand_in_type(inout a, inout plan, declared, f));
+    }
+    let instance = add_instance(inout a, inout plan, member, in args);
+    instance == plan.instance_fn.len() -% 1
+}
+
+// The module's items with the members replaced by their copies.
+fn replace_items(inout a: Ast, in plan: Plan) {
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let id = half(in a.m_items, i);
+        let item = item_at(in a, id);
+        if item.kind == ITEM_FN && holds_half(in plan.members, item.node) {
+            for k in 0..plan.instance_fn.len() {
+                if half(in plan.members, word(in plan.instance_member, k)) == item.node {
+                    let node = half(in plan.instance_fn, k);
+                    kept.push(a.items.alloc(ItemNode { kind: ITEM_FN, node }).raw());
+                }
+            }
+            continue;
+        }
+        kept.push(id);
+    }
+    a.m_items.clear();
+    for i in 0..kept.len() {
+        a.m_items.push(half(in kept, i));
+    }
+}

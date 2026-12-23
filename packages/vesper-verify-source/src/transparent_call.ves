@@ -1,7 +1,6 @@
 // Instantiate a transparent callee's Boolean recipe in its caller's formula.
 // A lent function argument carries the lowered closure body and a snapshot
 // of its immutable captures. Each invocation receives a fresh SSA environment.
-use @vesper/place-ir::{Op, Tag, Term, InstRow, Pat};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/coma::{IMPLIES, NOT};
@@ -10,6 +9,7 @@ use @vesper/coma::place_bool::scalar_instruction;
 use @vesper/coma::place_dag::return_goal;
 use @vesper/coma::receipt_stream::Receipts;
 use @vesper/coma::recipe::{Formula, atom, branch, formula_new};
+use @vesper/place-ir::{InstRow, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::ast::{FnR, X_CLOSURE};
 use @vesper/place-ir-lower::lower::L;
 use self::{
@@ -190,9 +190,8 @@ fn closure(in l: L, inst: InstRow, in env: Bindings, inout w.{closures}: Work) -
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    let fi = match target(in l, f.name) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    let Option::Some(fi) = target(in l, f.name) else {
+        return Option::None;
     };
     if f.param_count < arity {
         return Option::None;
@@ -272,13 +271,12 @@ fn call(
         if l.program.tag(a) != Tag::Value {
             return Option::None;
         }
-        let id = match lookup(
+        let Option::Some(id) = lookup(
             in regs.lent_keys.as_slice(),
             in regs.lent_values.as_slice(),
             l.program.op(a),
-        ) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
+        ) else {
+            return Option::None;
         };
         match w.closures.try_get(id) {
             Option::Some(c) => {
@@ -384,9 +382,8 @@ fn instantiate(
             return Option::None;
         }
         let ty = wrapping_u32(l.program.op(at +% PARAM_TYPE_OFFSET));
-        let arg = match args.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
+        let Option::Some(arg) = args.try_get(i) else {
+            return Option::None;
         };
         if (arg.lent && l.ctx.types.kind(ty) != TyKind::Fn) || (!arg.lent && !boolean(in l, ty)) {
             return Option::None;
@@ -520,9 +517,8 @@ fn block(
                 Option::Some(_) => return Option::None,
                 Option::None => {},
             }
-            let binding = match read(in regs, l.program.op(inst.a)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
+            let Option::Some(binding) = read(in regs, l.program.op(inst.a)) else {
+                return Option::None;
             };
             // Keep an immutable local function binding in the same closure
             // environment as a directly supplied callback.
@@ -600,13 +596,12 @@ fn block(
     if b.term != Term::Branch || b.tn != BRANCH_WORDS {
         return Option::None;
     }
-    let guard = match lookup(
+    let Option::Some(guard) = lookup(
         in regs.keys.as_slice(),
         in regs.nodes.as_slice(),
         l.program.op(b.ta),
-    ) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    ) else {
+        return Option::None;
     };
     let mut yes_env = duplicate(in env);
     let mut yes_regs = duplicate(in regs);
@@ -615,7 +610,7 @@ fn block(
         w.guards.push(guard);
     }
     let depth = trail.len();
-    let yes = match block(
+    let Option::Some(yes) = block(
         in l,
         fi,
         l.program.op(b.ta +% 1),
@@ -625,9 +620,8 @@ fn block(
         inout trail,
         inout w,
         inout formula,
-    ) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    ) else {
+        return Option::None;
     };
     trail.truncate(depth);
     w.guards.truncate(guard_base);
@@ -638,7 +632,7 @@ fn block(
         formula.b.push(0);
         w.guards.push(inverse);
     }
-    let no = match block(
+    let Option::Some(no) = block(
         in l,
         fi,
         l.program.op(b.ta +% BRANCH_NO),
@@ -648,9 +642,8 @@ fn block(
         inout trail,
         inout w,
         inout formula,
-    ) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    ) else {
+        return Option::None;
     };
     w.guards.truncate(guard_base);
     branch(inout formula, guard, yes, no)
@@ -671,17 +664,21 @@ pub fn check(
         args.push(Actual { value: n, lent: false });
     }
     let mut w = work(budget);
-    let value = match instantiate(in l, function, in args.as_slice(), inout w, inout formula) {
-        Option::Some(v) => v,
-        Option::None => return if w.exhausted { UNKNOWN } else { INVALID },
+    let Option::Some(value) = instantiate(
+        in l,
+        function,
+        in args.as_slice(),
+        inout w,
+        inout formula,
+    ) else {
+        return if w.exhausted { UNKNOWN } else { INVALID };
     };
     let inverse = formula.tags.len();
     formula.tags.push(NOT);
     formula.a.push(expected);
     formula.b.push(0);
-    let relation = match branch(inout formula, value, expected, inverse) {
-        Option::Some(v) => v,
-        Option::None => return INVALID,
+    let Option::Some(relation) = branch(inout formula, value, expected, inverse) else {
+        return INVALID;
     };
     check_with_receipts(
         in formula.tags,
@@ -783,9 +780,8 @@ pub fn check_requirements(
     if requirements.is_empty() {
         return unlocated(VERIFIED);
     }
-    let fi = match target(in l, named(in l, in name)) {
-        Option::Some(v) => v,
-        Option::None => return unlocated(INVALID),
+    let Option::Some(fi) = target(in l, named(in l, in name)) else {
+        return unlocated(INVALID);
     };
     if marked.try_get(fi) != Option::Some(true) {
         return unlocated(VERIFIED);
@@ -797,17 +793,15 @@ pub fn check_requirements(
     nodes.resize(arity, 0);
     let mut args = ChunkSeq::new[Actual]();
     for i in 0..arity {
-        let n = match atom(inout formula) {
-            Option::Some(v) => v,
-            Option::None => return unlocated(INVALID),
+        let Option::Some(n) = atom(inout formula) else {
+            return unlocated(INVALID);
         };
         let _ = nodes.try_set(i, n);
         args.push(Actual { value: n, lent: false });
     }
     let (truth, falsity) = boolean_constants(inout formula);
-    let admitted = match table_formula(inout formula, in nodes, pre, truth, falsity) {
-        Option::Some(v) => v,
-        Option::None => return unlocated(INVALID),
+    let Option::Some(admitted) = table_formula(inout formula, in nodes, pre, truth, falsity) else {
+        return unlocated(INVALID);
     };
     if instantiate(in l, fi, in args.as_slice(), inout w, inout formula) == Option::None {
         return unlocated(if w.exhausted { UNKNOWN } else { INVALID });

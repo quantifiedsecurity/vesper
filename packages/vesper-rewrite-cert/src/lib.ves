@@ -6,9 +6,10 @@
 // and that many steps. A step belongs to one of three domains:
 // 1. a bounded integer equation over `u8`, `u32`, `u64` or `i64`, matched
 //    against a fixed rule catalogue with range and totality side conditions;
-// 2. a trace of `@fip` destination-hole ownership: each hole is filled once,
-//    with its own sort, by a value no younger than the hole, and no hole is
-//    open at the seal;
+// 2. a trace of destination-hole blocks: each hole is filled once, with its own
+//    sort, by a value from no deeper block than the hole, a constructor's child
+//    holes have their parent's age, and a block ends with every hole of its age
+//    filled;
 // 3. an effect-handler refinement: state fusion needs a linear resumption, and
 //    an abortive hop may discard no live linear resource.
 //
@@ -44,7 +45,6 @@ const I64_MIN: i128 = -9223372036854775808;
 const I64_MAX: i128 = 9223372036854775807;
 const U8_MASK: u64 = 255;
 const U32_MASK: u64 = 4294967295;
-const AGE_MAX: u32 = 4294967295;
 const HOLE_ID_MAX: u32 = 4294967295;
 
 const STEP_INT: u8 = 1;
@@ -56,10 +56,12 @@ const TERM_VAR: u8 = 2;
 const TERM_CHECKED: u8 = 3;
 const TERM_WRAPPING: u8 = 4;
 
-const FIP_OPEN_ROOT: u8 = 1;
+const FIP_OPEN_BLOCK: u8 = 1;
 const FIP_FILL_CTOR: u8 = 2;
 const FIP_FILL_LEAF: u8 = 3;
-const FIP_SEAL_ALL: u8 = 4;
+const FIP_CLOSE_BLOCK: u8 = 4;
+const FIP_GIVE_UP: u8 = 5;
+const FIP_FAIL_BLOCK: u8 = 6;
 
 const HANDLER_TAIL_LINEAR_FUSE: u8 = 1;
 const HANDLER_ABORTIVE_HOPPER: u8 = 2;
@@ -134,7 +136,6 @@ pub copy enum CertReason {
     TruncatedTrace,
     EmptyTrace,
     TruncatedOp,
-    OpAfterSeal,
     TruncatedRootId,
     TruncatedRootSort,
     UnknownRootSort,
@@ -150,7 +151,6 @@ pub copy enum CertReason {
     UnknownCtorHole,
     DoubleCtorFill,
     SortMismatch,
-    AgeOverflow,
     ChildIdOverflow,
     ChildAlias,
     TruncatedLeafId,
@@ -160,9 +160,15 @@ pub copy enum CertReason {
     UnknownLeafHole,
     DoubleLeafFill,
     AgeEscape,
-    UnfilledSeal,
+    UnfilledClose,
+    TruncatedGiveUpId,
+    UnknownGiveUpHole,
+    UsedHoleGiveUp,
+    FillAfterGiveUp,
+    GaveUpClose,
     UnknownOp,
-    MissingSeal,
+    NoOpenBlock,
+    MissingClose,
     TruncatedHandlerOp,
     TruncatedLinearFlag,
     TruncatedStateWords,
@@ -210,7 +216,6 @@ pub fn cert_reason_text(reason: CertReason) -> Str {
         CertReason::TruncatedTrace => "truncated @fip hole certificate",
         CertReason::EmptyTrace => "empty @fip destination hole trace",
         CertReason::TruncatedOp => "truncated @fip hole operation",
-        CertReason::OpAfterSeal => "operations after destination seal",
         CertReason::TruncatedRootId => "truncated root hole id",
         CertReason::TruncatedRootSort => "truncated root hole sort",
         CertReason::UnknownRootSort => "unknown destination hole sort",
@@ -226,7 +231,6 @@ pub fn cert_reason_text(reason: CertReason) -> Str {
         CertReason::UnknownCtorHole => "constructor fill references unknown hole",
         CertReason::DoubleCtorFill => "double fill of write-once constructor hole",
         CertReason::SortMismatch => "destination hole sort mismatch",
-        CertReason::AgeOverflow => "destination lexical age overflow",
         CertReason::ChildIdOverflow => "child hole id overflow",
         CertReason::ChildAlias => "child destination hole aliases existing slot",
         CertReason::TruncatedLeafId => "truncated leaf hole id",
@@ -236,9 +240,15 @@ pub fn cert_reason_text(reason: CertReason) -> Str {
         CertReason::UnknownLeafHole => "leaf fill references unknown hole",
         CertReason::DoubleLeafFill => "double fill of write-once leaf hole",
         CertReason::AgeEscape => "inner destination age escapes into outer hole",
-        CertReason::UnfilledSeal => "cannot seal destination with unfilled open holes",
+        CertReason::UnfilledClose => "cannot end a hole block with a hole of its age open",
+        CertReason::TruncatedGiveUpId => "truncated id of a hole given up",
+        CertReason::UnknownGiveUpHole => "giving up an unknown hole",
+        CertReason::UsedHoleGiveUp => "giving up a hole that was filled or given up",
+        CertReason::FillAfterGiveUp => "filling a hole that was given up",
+        CertReason::GaveUpClose => "a block that gave up a hole cannot return a value",
         CertReason::UnknownOp => "unknown @fip destination hole opcode",
-        CertReason::MissingSeal => "@fip destination trace missing terminal seal",
+        CertReason::NoOpenBlock => "no destination hole block is open",
+        CertReason::MissingClose => "destination hole trace ends inside a block",
         CertReason::TruncatedHandlerOp => "truncated handler refinement opcode",
         CertReason::TruncatedLinearFlag => "truncated handler linearity flag",
         CertReason::TruncatedStateWords => "truncated handler state word count",
@@ -791,16 +801,28 @@ fn integer_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
 
 // ---------------------------------------------------------------- @fip holes
 
+copy enum HoleState {
+    HoleOpen,
+    HoleFilled,
+    HoleGivenUp,
+}
+
 copy struct Hole {
     age: u32,
     sort: HoleSort,
-    filled: bool,
+    state: HoleState,
 }
 
-// The holes of one trace, and how many of them are still unfilled.
+// How many holes of an open block's age are still open, and how many it gave up.
+copy struct Block {
+    open: u64,
+    gave_up: u64,
+}
+
+// The holes of one trace, and its open blocks, outermost first.
 struct Holes {
     table: FlatTable[u32, Hole],
-    open: u64,
+    blocks: ChunkSeq[Block],
 }
 
 fn has_hole(in holes: Holes, id: u32) -> bool {
@@ -810,17 +832,50 @@ fn has_hole(in holes: Holes, id: u32) -> bool {
     }
 }
 
+// Adds to the counts of the block of `age`.
+fn count_holes(inout blocks: ChunkSeq[Block], age: u32, open: u64, gave_up: u64) {
+    let index = widen_u64(age) -% 1;
+    if let Option::Some(block) = blocks.try_get(index) {
+        let next = Block { open: block.open +% open, gave_up: block.gave_up +% gave_up };
+        let _ = blocks.try_set(index, next);
+    }
+}
+
 fn open_hole(inout holes: Holes, id: u32, age: u32, sort: HoleSort) {
-    holes.table.insert(id, Hole { age, sort, filled: false });
-    holes.open = holes.open +% 1;
+    holes.table.insert(id, Hole { age, sort, state: HoleState::HoleOpen });
+    count_holes(inout holes.blocks, age, 1, 0);
 }
 
+// An open hole belongs to an open block: a block ends only once none of its
+// holes is open.
 fn close_hole(inout holes: Holes, id: u32, hole: Hole) {
-    holes.table.insert(id, Hole { age: hole.age, sort: hole.sort, filled: true });
-    holes.open = holes.open -% 1;
+    holes.table.insert(id, Hole { age: hole.age, sort: hole.sort, state: HoleState::HoleFilled });
+    count_holes(inout holes.blocks, hole.age, 0 -% 1, 0);
 }
 
-fn open_root_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+fn give_up_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+    let id = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedGiveUpId),
+    };
+    let target = match holes.table.get(id) {
+        Option::Some(h) => h,
+        Option::None => return Option::Some(CertReason::UnknownGiveUpHole),
+    };
+    if target.state != HoleState::HoleOpen {
+        return Option::Some(CertReason::UsedHoleGiveUp);
+    }
+    let given = Hole { age: target.age, sort: target.sort, state: HoleState::HoleGivenUp };
+    holes.table.insert(id, given);
+    count_holes(inout holes.blocks, target.age, 0 -% 1, 1);
+    Option::None
+}
+
+fn open_block_fault(
+    in cert: Slice[u8],
+    inout at: Cursor,
+    inout holes: Holes,
+) -> Option[CertReason] {
     let id = match read_word(in cert, inout at) {
         Option::Some(v) => v,
         Option::None => return Option::Some(CertReason::TruncatedRootId),
@@ -835,11 +890,28 @@ fn open_root_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
     if has_hole(in holes, id) {
         return Option::Some(CertReason::DuplicateHole);
     }
-    open_hole(inout holes, id, 0, sort);
+    holes.blocks.push(Block { open: 0, gave_up: 0 });
+    let age = wrapping_u32(holes.blocks.len());
+    open_hole(inout holes, id, age, sort);
     Option::None
 }
 
-// Filling a constructor hole exposes child holes one lexical age deeper.
+// Ends the innermost block. A block that fails may have given holes up; one
+// that returns its value may not.
+fn end_block_fault(inout blocks: ChunkSeq[Block], failing: bool) -> Option[CertReason] {
+    match blocks.pop() {
+        Option::Some(block) => if block.open != 0 {
+            Option::Some(CertReason::UnfilledClose)
+        } else if !failing && block.gave_up != 0 {
+            Option::Some(CertReason::GaveUpClose)
+        } else {
+            Option::None
+        },
+        Option::None => Option::Some(CertReason::NoOpenBlock),
+    }
+}
+
+// Filling a constructor hole exposes child holes of the same age.
 fn fill_ctor_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
     let parent_id = match read_word(in cert, inout at) {
         Option::Some(v) => v,
@@ -874,17 +946,16 @@ fn fill_ctor_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
         Option::Some(h) => h,
         Option::None => return Option::Some(CertReason::UnknownCtorHole),
     };
-    if parent.filled {
+    if parent.state == HoleState::HoleFilled {
         return Option::Some(CertReason::DoubleCtorFill);
+    }
+    if parent.state == HoleState::HoleGivenUp {
+        return Option::Some(CertReason::FillAfterGiveUp);
     }
     if parent.sort != expected {
         return Option::Some(CertReason::SortMismatch);
     }
     close_hole(inout holes, parent_id, parent);
-    if parent.age == AGE_MAX {
-        return Option::Some(CertReason::AgeOverflow);
-    }
-    let child_age = parent.age +% 1;
     let mut offset: u32 = 0;
     while offset < widen_u32(count) {
         if first_child > HOLE_ID_MAX -% offset {
@@ -894,7 +965,7 @@ fn fill_ctor_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
         if has_hole(in holes, child) {
             return Option::Some(CertReason::ChildAlias);
         }
-        open_hole(inout holes, child, child_age, child_sort);
+        open_hole(inout holes, child, parent.age, child_sort);
         offset = offset +% 1;
     }
     Option::None
@@ -920,8 +991,11 @@ fn fill_leaf_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
         Option::Some(h) => h,
         Option::None => return Option::Some(CertReason::UnknownLeafHole),
     };
-    if target.filled {
+    if target.state == HoleState::HoleFilled {
         return Option::Some(CertReason::DoubleLeafFill);
+    }
+    if target.state == HoleState::HoleGivenUp {
+        return Option::Some(CertReason::FillAfterGiveUp);
     }
     if target.sort != expected {
         return Option::Some(CertReason::SortMismatch);
@@ -941,30 +1015,25 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
     if count == 0 {
         return Option::Some(CertReason::EmptyTrace);
     }
-    let mut holes = Holes { table: flat_table_new[u32, Hole](), open: 0 };
-    let mut sealed = false;
+    let mut holes = Holes { table: flat_table_new[u32, Hole](), blocks: ChunkSeq::new[Block]() };
     let mut done: u16 = 0;
     while done < count {
         let tag = match read_byte(in cert, inout at) {
             Option::Some(b) => b,
             Option::None => return Option::Some(CertReason::TruncatedOp),
         };
-        if sealed {
-            return Option::Some(CertReason::OpAfterSeal);
-        }
-        let fault = if tag == FIP_OPEN_ROOT {
-            open_root_fault(in cert, inout at, inout holes)
+        let fault = if tag == FIP_OPEN_BLOCK {
+            open_block_fault(in cert, inout at, inout holes)
         } else if tag == FIP_FILL_CTOR {
             fill_ctor_fault(in cert, inout at, inout holes)
         } else if tag == FIP_FILL_LEAF {
             fill_leaf_fault(in cert, inout at, inout holes)
-        } else if tag == FIP_SEAL_ALL {
-            if holes.open == 0 {
-                sealed = true;
-                Option::None
-            } else {
-                Option::Some(CertReason::UnfilledSeal)
-            }
+        } else if tag == FIP_CLOSE_BLOCK {
+            end_block_fault(inout holes.blocks, false)
+        } else if tag == FIP_GIVE_UP {
+            give_up_fault(in cert, inout at, inout holes)
+        } else if tag == FIP_FAIL_BLOCK {
+            end_block_fault(inout holes.blocks, true)
         } else {
             Option::Some(CertReason::UnknownOp)
         };
@@ -973,8 +1042,8 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
         }
         done = done +% 1;
     }
-    if !sealed {
-        return Option::Some(CertReason::MissingSeal);
+    if let Option::Some(_) = holes.blocks.try_get(0) {
+        return Option::Some(CertReason::MissingClose);
     }
     Option::None
 }
@@ -1122,8 +1191,9 @@ pub fn push_fip_step(inout r#out: ChunkSeq[u8], ops: u16) {
     push_u16_le(inout r#out, ops);
 }
 
-pub fn push_open_root(inout r#out: ChunkSeq[u8], hole: u32, sort: HoleSort) {
-    r#out.push(FIP_OPEN_ROOT);
+// Opens a block whose root hole is `hole`.
+pub fn push_open_block(inout r#out: ChunkSeq[u8], hole: u32, sort: HoleSort) {
+    r#out.push(FIP_OPEN_BLOCK);
     push_u32_le(inout r#out, hole);
     r#out.push(sort_byte(sort));
 }
@@ -1152,8 +1222,19 @@ pub fn push_fill_leaf(inout r#out: ChunkSeq[u8], hole: u32, expected: HoleSort, 
     push_u32_le(inout r#out, value_age);
 }
 
-pub fn push_seal(inout r#out: ChunkSeq[u8]) {
-    r#out.push(FIP_SEAL_ALL);
+pub fn push_close_block(inout r#out: ChunkSeq[u8]) {
+    r#out.push(FIP_CLOSE_BLOCK);
+}
+
+// Gives `hole` up into its block's token.
+pub fn push_give_up(inout r#out: ChunkSeq[u8], hole: u32) {
+    r#out.push(FIP_GIVE_UP);
+    push_u32_le(inout r#out, hole);
+}
+
+// Ends the innermost block with an error.
+pub fn push_fail_block(inout r#out: ChunkSeq[u8]) {
+    r#out.push(FIP_FAIL_BLOCK);
 }
 
 pub fn push_tail_fuse(inout r#out: ChunkSeq[u8], resumption_is_linear: bool, state_words: u16) {
@@ -1233,11 +1314,11 @@ test {
         let mut cert = cert_new(4);
         push_times_zero(inout cert, IntWidth::I64, true);
         push_fip_step(inout cert, 5);
-        push_open_root(inout cert, 0, HoleSort::BoxedCell);
+        push_open_block(inout cert, 0, HoleSort::BoxedCell);
         push_fill_ctor(inout cert, 0, HoleSort::BoxedCell, 1, 2, HoleSort::InlineField);
         push_fill_leaf(inout cert, 1, HoleSort::InlineField, 1);
-        push_fill_leaf(inout cert, 2, HoleSort::InlineField, 1);
-        push_seal(inout cert);
+        push_fill_leaf(inout cert, 2, HoleSort::InlineField, 0);
+        push_close_block(inout cert);
         push_tail_fuse(inout cert, true, 2);
         push_abortive_hopper(inout cert, 0);
         accepted(in cert)
@@ -1342,28 +1423,82 @@ test {
             && refused(in cancel, 0, CertReason::NonTotalCancel)
     }
 
-    fn test_refuses_a_value_younger_than_its_hole() -> bool {
+    fn test_refuses_a_value_from_an_inner_block() -> bool {
         let mut cert = cert_new(1);
         push_fip_step(inout cert, 3);
-        push_open_root(inout cert, 0, HoleSort::InlineField);
+        push_open_block(inout cert, 0, HoleSort::InlineField);
         push_fill_leaf(inout cert, 0, HoleSort::InlineField, 2);
-        push_seal(inout cert);
+        push_close_block(inout cert);
         refused(in cert, 0, CertReason::AgeEscape)
     }
 
     fn test_refuses_an_open_hole_and_a_second_fill() -> bool {
         let mut open = cert_new(1);
         push_fip_step(inout open, 2);
-        push_open_root(inout open, 0, HoleSort::InlineField);
-        push_seal(inout open);
+        push_open_block(inout open, 0, HoleSort::InlineField);
+        push_close_block(inout open);
         let mut twice = cert_new(1);
         push_fip_step(inout twice, 4);
-        push_open_root(inout twice, 0, HoleSort::InlineField);
+        push_open_block(inout twice, 0, HoleSort::InlineField);
         push_fill_leaf(inout twice, 0, HoleSort::InlineField, 0);
         push_fill_leaf(inout twice, 0, HoleSort::InlineField, 0);
-        push_seal(inout twice);
-        refused(in open, 0, CertReason::UnfilledSeal)
+        push_close_block(inout twice);
+        refused(in open, 0, CertReason::UnfilledClose)
             && refused(in twice, 0, CertReason::DoubleLeafFill)
+    }
+
+    fn test_a_given_up_hole_only_fails_its_block() -> bool {
+        let mut failed = cert_new(1);
+        push_fip_step(inout failed, 3);
+        push_open_block(inout failed, 0, HoleSort::InlineField);
+        push_give_up(inout failed, 0);
+        push_fail_block(inout failed);
+        let mut returned = cert_new(1);
+        push_fip_step(inout returned, 3);
+        push_open_block(inout returned, 0, HoleSort::InlineField);
+        push_give_up(inout returned, 0);
+        push_close_block(inout returned);
+        let mut written = cert_new(1);
+        push_fip_step(inout written, 4);
+        push_open_block(inout written, 0, HoleSort::InlineField);
+        push_give_up(inout written, 0);
+        push_fill_leaf(inout written, 0, HoleSort::InlineField, 0);
+        push_fail_block(inout written);
+        let mut open = cert_new(1);
+        push_fip_step(inout open, 2);
+        push_open_block(inout open, 0, HoleSort::InlineField);
+        push_fail_block(inout open);
+        accepted(in failed)
+            && refused(in returned, 0, CertReason::GaveUpClose)
+            && refused(in written, 0, CertReason::FillAfterGiveUp)
+            && refused(in open, 0, CertReason::UnfilledClose)
+    }
+
+    // A child hole has its parent's age, so it stays open until its own block
+    // ends and an inner block does not have to fill it.
+    fn test_a_child_hole_stays_with_its_block() -> bool {
+        let mut cert = cert_new(1);
+        push_fip_step(inout cert, 7);
+        push_open_block(inout cert, 0, HoleSort::InlineField);
+        push_fill_ctor(inout cert, 0, HoleSort::InlineField, 1, 1, HoleSort::InlineField);
+        push_open_block(inout cert, 2, HoleSort::InlineField);
+        push_fill_leaf(inout cert, 2, HoleSort::InlineField, 2);
+        push_close_block(inout cert);
+        push_fill_leaf(inout cert, 1, HoleSort::InlineField, 1);
+        push_close_block(inout cert);
+        accepted(in cert)
+    }
+
+    fn test_refuses_a_block_that_is_not_open_or_never_ends() -> bool {
+        let mut stray = cert_new(1);
+        push_fip_step(inout stray, 1);
+        push_close_block(inout stray);
+        let mut left = cert_new(1);
+        push_fip_step(inout left, 2);
+        push_open_block(inout left, 0, HoleSort::InlineField);
+        push_fill_leaf(inout left, 0, HoleSort::InlineField, 0);
+        refused(in stray, 0, CertReason::NoOpenBlock)
+            && refused(in left, 0, CertReason::MissingClose)
     }
 
     fn test_refuses_a_hop_over_a_live_resource() -> bool {

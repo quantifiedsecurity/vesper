@@ -1,0 +1,350 @@
+// Chapter 7.4–7.8. Run the same sources as the catalog Wasm probes, with the
+// standard packages resolved inside the isolated compiler workspace.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{
+    IoError,
+    copy,
+    create_dir_all,
+    exists,
+    kind_dir,
+    kind_file,
+    read,
+    write,
+    write_stderr,
+};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{ARRAY, STRING, failed, field, item, items, kind, parse, root, str_is};
+use self::commands::{BUNDLE, Command, POLICY, invoke};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const FAILED: u64 = 1;
+const STANDARD: Str = "packages/vesper-std";
+const DEPS: Str = "deps";
+const CORE: Str = "core";
+const BYTES: Str = "bytes";
+const SUGAR: Str = "sugar";
+const MANIFEST: Str = "Loom.toml";
+const SRC: Str = "src";
+const MAIN: Str = "src/main.ves";
+const CATALOG: Str = "catalog";
+const TELEMETRY: Str = "telemetry";
+const CATALOG_PROBE: Str = "tests/wasm-probes/breadth/sugar-7-5/chapter7-catalog-complete.probe";
+const LOG_PROBE: Str = "tests/wasm-probes/breadth/sugar-7-5/chapter7-log-telemetry.probe";
+const RESULT: Str = "42\n";
+const ENFOREST: Str = "enforest.ves";
+const TYPED: Str = "typed.ves";
+const CODE: Str = "code";
+const MESSAGE: Str = "message";
+const PASS_FLOOR: Str = "E0143";
+const HONESTY: Str = "E0144";
+const LIFO: Str = "E0315";
+const LOG: Str = "E0758";
+// What the refused steps report instead (#9264).
+const MISMATCH: Str = "E0200";
+const PASS_REFUSAL: Str = "E0141";
+const NOT_YET: Str = "not yet in the Rust-free vesper";
+const SECRET_READ: Str = "E0707";
+const LEAN_SOURCE: Str = "notations_sample.ves";
+const NOTATIONS: Str = "Notations.lean";
+const KEEP: Str = "-- owned by the caller\n";
+const PLAIN: Str = "pub fn plain() -> u64 { 42 }";
+const NOTATION: Str = "ensure_ok";
+const LEAN_GUARD: Str = "if $cond then $rest else «Effect_Fail».«raise» $err";
+const TRANSITIVE: Str = "transitive_net.ves";
+const FORGE_DENIED: Str = "FORGE-A001";
+const FORGE_GRANTED: Str = "\"status\":\"expanded_checked\"";
+const USAGE: Str = "Usage: vesper forge wasm";
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn stage(in standard: Str, in deps: Str, in package_name: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let origin = join(in standard, in package_name);
+    let dest = join(in deps, in package_name);
+    create_dir_all(in dest.as_str());
+    let entries = walk(in origin.as_str());
+    for i in 0..entry_count(in entries) {
+        let name = match entry_path(in entries, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        let to = join(in dest.as_str(), in name.as_str());
+        let tag = entry_kind(in entries, i);
+        if tag == kind_dir() {
+            create_dir_all(in to.as_str());
+        } else if tag == kind_file() {
+            let from = join(in origin.as_str(), in name.as_str());
+            let _ = copy(in from.as_str(), in to.as_str());
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn app(in dir: Str, in repo: Str, in package_name: Str, in probe: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let base = join(in dir, in package_name);
+    create_dir_all(in join(in base.as_str(), in SRC).as_str());
+    write(
+        in join(in base.as_str(), in MANIFEST).as_str(),
+        include_str("data/catalog.toml").as_bytes(),
+    );
+    let _ = copy(in join(in repo, in probe).as_str(), in join(in base.as_str(), in MAIN).as_str());
+}
+
+fn prints(in compiler: Str, in dir: Str, in source: Str, in expected: Str) -> bool
+    eff [Ffi[StdProcess]] {
+    match invoke(in compiler, in dir, Command::Run, in source, true) {
+        Option::Some(result) => result.stdout_bytes.as_slice().eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// A command this compiler refuses (#9264). A command that succeeds fails the
+// check, and its step goes back to the chapter's expectation.
+fn refused(in compiler: Str, in dir: Str, command: Command, in source: Str, in reason: Str) -> bool
+    eff [Ffi[StdProcess]] {
+    match invoke(in compiler, in dir, command, in source, false) {
+        Option::Some(result) =>
+            find(in result.stderr_bytes.as_slice(), in reason.as_bytes()).is_some(),
+        Option::None => false,
+    }
+}
+
+fn catalogs(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let standard = join(in repo, in STANDARD);
+    let deps = join(in dir, in DEPS);
+    if !stage(in standard.as_str(), in deps.as_str(), in CORE)
+        || !stage(in standard.as_str(), in deps.as_str(), in SUGAR)
+        || !stage(in standard.as_str(), in deps.as_str(), in BYTES)
+    {
+        return false;
+    }
+    app(in dir, in repo, in CATALOG, in CATALOG_PROBE);
+    app(in dir, in repo, in TELEMETRY, in LOG_PROBE);
+    // The chapter has this catalog print 15.
+    let passed = refused(in compiler, in dir, Command::Run, in CATALOG, in LIFO);
+    match invoke(in compiler, in dir, Command::Check, in TELEMETRY, true) {
+        Option::Some(_) => passed,
+        Option::None => false,
+    }
+}
+
+fn diagnostic(in compiler: Str, in dir: Str, in file: Str, in source: Str, in code: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in join(in dir, in file).as_str(), in source.as_bytes());
+    let accept = code.is_empty();
+    let result = match invoke(in compiler, in dir, Command::Diagnostics, in file, accept) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let doc = parse(in result.stdout_bytes.as_slice());
+    let rows = root(in doc);
+    if failed(in doc) || kind(in doc, rows) != ARRAY {
+        return false;
+    }
+    if accept {
+        return items(in doc, rows) == 0;
+    }
+    let mut found = false;
+    let mut read_denied = false;
+    for index in 0..items(in doc, rows) {
+        let row = item(in doc, rows, index);
+        let id = field(in doc, row, in CODE);
+        if kind(in doc, id) != STRING || kind(in doc, field(in doc, row, in MESSAGE)) != STRING {
+            return false;
+        }
+        found = found || str_is(in doc, id, in code.as_bytes());
+        read_denied = read_denied || str_is(in doc, id, in SECRET_READ.as_bytes());
+    }
+    found && (!code.as_bytes().eq(in LOG.as_bytes()) || read_denied)
+}
+
+fn lean_output(in compiler: Str, in dir: Str, in source: Str, annotated: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in join(in dir, in LEAN_SOURCE).as_str(), in source.as_bytes());
+    let result = match invoke(in compiler, in dir, Command::Lean, in LEAN_SOURCE, true) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let companion = result.stdout_bytes.as_slice();
+    if annotated {
+        if !find(in companion, in NOTATION.as_bytes()).is_some()
+            || !find(in companion, in LEAN_GUARD.as_bytes()).is_some()
+        {
+            return false;
+        }
+    } else if !companion.is_empty() {
+        return false;
+    }
+    let file = join(in dir, in BUNDLE);
+    if !exists(in file.as_str()) {
+        return false;
+    }
+    let primary = read(in file.as_str());
+    let streamed = match invoke(in compiler, in dir, Command::StreamLean, in LEAN_SOURCE, true) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    !primary.is_empty() && primary.as_slice().eq(in streamed.stdout_bytes.as_slice())
+}
+
+fn notations(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let adjacent = join(in dir, in NOTATIONS);
+    write(in adjacent.as_str(), in KEEP.as_bytes());
+    // The chapter's companion holds the notation; none is emitted (#9264).
+    if !lean_output(in compiler, in dir, include_str("data/notations.probe"), false)
+        || !lean_output(in compiler, in dir, in PLAIN, false)
+    {
+        return false;
+    }
+    let saved = read(in adjacent.as_str());
+    saved.as_slice().eq(in KEEP.as_bytes())
+}
+
+fn forge_output(
+    in compiler: Str,
+    in dir: Str,
+    command: Command,
+    success: bool,
+    in required: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    match invoke(in compiler, in dir, command, in TRANSITIVE, success) {
+        Option::Some(result) =>
+            find(in result.stdout_bytes.as_slice(), in required.as_bytes()).is_some(),
+        Option::None => false,
+    }
+}
+
+fn confinement(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in join(in dir, in TRANSITIVE).as_str(), include_str("data/transitive.probe").as_bytes());
+    if !forge_output(in compiler, in dir, Command::Denied, false, in FORGE_DENIED) {
+        return false;
+    }
+    write(in join(in dir, in POLICY).as_str(), include_str("data/policy.json").as_bytes());
+    forge_output(in compiler, in dir, Command::Granted, true, in FORGE_GRANTED)
+        && forge_output(in compiler, in dir, Command::Help, true, in USAGE)
+}
+
+fn report(ok: bool, in label: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if !ok {
+        write_stderr(in label.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    }
+    ok
+}
+
+fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut passed = report(catalogs(in compiler, in dir, in repo), in CATALOG);
+    passed = report(
+        diagnostic(
+            in compiler,
+            in dir,
+            in ENFOREST,
+            include_str("data/enforest.probe"),
+            in MISMATCH,
+        ),
+        in ENFOREST,
+    )
+        && passed;
+    passed = report(refused(in compiler, in dir, Command::Run, in ENFOREST, in MISMATCH), in RESULT)
+        && passed;
+    passed = report(
+        diagnostic(in compiler, in dir, in TYPED, include_str("data/typed.probe"), in ""),
+        in TYPED,
+    )
+        && passed;
+    passed = report(prints(in compiler, in dir, in TYPED, in RESULT), in TYPED) && passed;
+    passed = report(
+        diagnostic(
+            in compiler,
+            in dir,
+            in "pass.ves",
+            include_str("data/pass.probe"),
+            in PASS_REFUSAL,
+        ),
+        in PASS_FLOOR,
+    )
+        && passed;
+    passed = report(
+        diagnostic(
+            in compiler,
+            in dir,
+            in "honesty.ves",
+            include_str("data/honesty.probe"),
+            in HONESTY,
+        ),
+        in HONESTY,
+    )
+        && passed;
+    passed = report(
+        diagnostic(in compiler, in dir, in "lifo.ves", include_str("data/lifo.probe"), in LIFO),
+        in LIFO,
+    )
+        && passed;
+    write(in join(in dir, in "log.ves").as_str(), include_str("data/log.probe").as_bytes());
+    passed = report(
+        refused(in compiler, in dir, Command::Diagnostics, in "log.ves", in NOT_YET),
+        in LOG,
+    )
+        && passed;
+    passed = report(notations(in compiler, in dir), in NOTATIONS) && passed;
+    report(confinement(in compiler, in dir), in TRANSITIVE) && passed
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILED,
+    };
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(path) => path,
+        Option::None => {
+            let mut path = String::new();
+            path.push_str(in SCRATCH_PARENT);
+            path
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        check_all(in compiler.as_str(), in dir.as_str(), in repo.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

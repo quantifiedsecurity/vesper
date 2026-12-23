@@ -1,0 +1,178 @@
+use @vesper-std/fs::{IoError, write, write_stderr};
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    run,
+    set_env,
+    start_piped,
+    write_bytes,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/lean-audit::allowed_report;
+use @vesper-test/lean-audit::names::{LINE_FEED, Names};
+
+const FIXTURE: Str = "Fixture";
+const RUN: Str = "--run";
+const CARRIAGE_RETURN: u8 = 13;
+
+const TIMEOUT_MS: u64 = 300000;
+const CAPTURE_BYTES: u64 = 1048576;
+const LEAN_PATH: Str = "LEAN_PATH";
+const OUTPUT: Str = "-o";
+const ROOT_FLAG: Str = "--root=";
+const SOURCE: Str = ".lean";
+const OBJECT: Str = ".olean";
+
+pub fn concat(in a: Str, in b: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in a);
+    text.push_str(in b);
+    text
+}
+
+pub fn filename(in directory: Str, in module: Str, in extension: Str) -> String {
+    let mut text = concat(in directory, in "/");
+    text.push_str(in module);
+    text.push_str(in extension);
+    text
+}
+
+pub fn compile(
+    in lean: Str,
+    in dir: Str,
+    in module: Str,
+    in source: Slice[u8],
+    in expected: Names,
+    exact: bool,
+    allow_choice: bool,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = filename(in dir, in module, in SOURCE);
+    write(in path.as_str(), in source);
+    let object = filename(in dir, in module, in OBJECT);
+    let root = concat(in ROOT_FLAG, in dir);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in lean, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in LEAN_PATH, in dir) != Result::Ok(())
+        || add_arg(inout spec, in root.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in OUTPUT) != Result::Ok(())
+        || add_arg(inout spec, in object.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in path.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && allowed_report(in output.stdout_bytes.as_slice(), in expected, exact, allow_choice)
+        {
+            return true;
+        }
+    }
+    write_stderr(in output.stdout_bytes.as_slice());
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}
+
+fn lines_equal(in actual: Slice[u8], in expected: Slice[u8]) -> bool {
+    let mut pos: u64 = 0;
+    for i in 0..actual.len() {
+        let byte = actual.try_get(i);
+        if byte == Option::Some(CARRIAGE_RETURN)
+            && actual.try_get(i +% 1) == Option::Some(LINE_FEED)
+        {
+            continue;
+        }
+        if expected.try_get(pos) != byte {
+            return false;
+        }
+        pos = pos +% 1;
+    }
+    pos == expected.len()
+}
+
+fn execute(
+    in lean: Str,
+    in dir: Str,
+    in fixture: Slice[u8],
+    in input: Slice[u8],
+    in wanted: Slice[u8],
+) -> bool eff [Fail[IoError], Ffi[StdFs], Ffi[StdProcess]] {
+    let script = filename(in dir, in FIXTURE, in SOURCE);
+    write(in script.as_str(), in fixture);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in lean, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in LEAN_PATH, in dir) != Result::Ok(())
+        || add_arg(inout spec, in RUN) != Result::Ok(())
+        || add_arg(inout spec, in script.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let sent = write_bytes(inout child, in input, TIMEOUT_MS);
+    end_input(inout child);
+    let output = match finish(sink child) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if sent == Result::Ok(())
+            && status.exited
+            && status.code == 0
+            && !output.truncated
+            && lines_equal(in output.stdout_bytes.as_slice(), in wanted)
+        {
+            return true;
+        }
+    }
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}
+
+// Keep the executable fixture and its imported module in one private
+// directory. Require the audited theorem inventory, a clean process exit
+// and every response byte, including the final line ending.
+pub fn exercise(
+    in lean: Str,
+    in parent: Str,
+    in module: Str,
+    in source: Slice[u8],
+    in expected: Names,
+    in fixture: Slice[u8],
+    in input: Slice[u8],
+    in wanted: Slice[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in parent) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let checked = handle Fail[IoError] in {
+        compile(in lean, in dir.as_str(), in module, in source, in expected, true, true)
+            && execute(in lean, in dir.as_str(), in fixture, in input, in wanted)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && checked
+}

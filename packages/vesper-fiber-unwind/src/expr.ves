@@ -1,0 +1,430 @@
+//! DWARF expressions, evaluated without touching live memory: registers come
+//! from the frame being unwound and every load from the stack copy. Evaluation
+//! is bounded, so a back branch in an untrusted table ends.
+
+use self::abi::{NO_REGISTER, WORD_BYTES, register_index, stack_register};
+use self::error::{ERROR_CFI, ERROR_UNREADABLE, ERROR_UNSUPPORTED};
+use self::read::{
+    read_fixed,
+    read_sleb,
+    read_u16,
+    read_u8,
+    read_uleb,
+    reader,
+    reader_at,
+    reader_more,
+    reader_ok,
+    sign_extend,
+};
+use self::regs::{Registers, register_known, register_low};
+use self::stack::{Stack, stack_read};
+
+const MAX_STEPS: u64 = 256;
+const SIGN_BIT: u64 = 9223372036854775808;
+const ALL_ONES: u64 = 18446744073709551615;
+const WORD_BITS: u64 = 64;
+
+// `DW_OP_*`.
+const OP_ADDR: u64 = 3;
+const OP_DEREF: u64 = 6;
+const OP_CONST1U: u64 = 8;
+const OP_CONST1S: u64 = 9;
+const OP_CONST2U: u64 = 10;
+const OP_CONST2S: u64 = 11;
+const OP_CONST4U: u64 = 12;
+const OP_CONST4S: u64 = 13;
+const OP_CONST8U: u64 = 14;
+const OP_CONST8S: u64 = 15;
+const OP_CONSTU: u64 = 16;
+const OP_CONSTS: u64 = 17;
+const OP_DUP: u64 = 18;
+const OP_DROP: u64 = 19;
+const OP_OVER: u64 = 20;
+const OP_PICK: u64 = 21;
+const OP_SWAP: u64 = 22;
+const OP_ROT: u64 = 23;
+const OP_ABS: u64 = 25;
+const OP_AND: u64 = 26;
+const OP_DIV: u64 = 27;
+const OP_MINUS: u64 = 28;
+const OP_MOD: u64 = 29;
+const OP_MUL: u64 = 30;
+const OP_NEG: u64 = 31;
+const OP_NOT: u64 = 32;
+const OP_OR: u64 = 33;
+const OP_PLUS: u64 = 34;
+const OP_PLUS_UCONST: u64 = 35;
+const OP_SHL: u64 = 36;
+const OP_SHR: u64 = 37;
+const OP_SHRA: u64 = 38;
+const OP_XOR: u64 = 39;
+const OP_BRA: u64 = 40;
+const OP_EQ: u64 = 41;
+const OP_GE: u64 = 42;
+const OP_GT: u64 = 43;
+const OP_LE: u64 = 44;
+const OP_LT: u64 = 45;
+const OP_NE: u64 = 46;
+const OP_SKIP: u64 = 47;
+const OP_LIT0: u64 = 48;
+const OP_LIT31: u64 = 79;
+const OP_REG0: u64 = 80;
+const OP_REG31: u64 = 111;
+const OP_BREG0: u64 = 112;
+const OP_BREG31: u64 = 143;
+const OP_REGX: u64 = 144;
+const OP_BREGX: u64 = 146;
+const OP_DEREF_SIZE: u64 = 148;
+const OP_NOP: u64 = 150;
+const OP_CALL_FRAME_CFA: u64 = 156;
+const OP_STACK_VALUE: u64 = 159;
+
+/// Where an expression's result is.
+pub const LOCATION_ADDRESS: u64 = 1;
+pub const LOCATION_REGISTER: u64 = 2;
+pub const LOCATION_VALUE: u64 = 3;
+
+/// An evaluation: the location kind and its word, or an `ERROR_` kind with the
+/// address or operation it names.
+pub copy struct Evaluated {
+    location: u64,
+    word: u64,
+    error: u64,
+    detail: u64,
+}
+
+fn no_words() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+pub fn evaluated_location(found: Evaluated) -> u64 {
+    found.location
+}
+
+pub fn evaluated_word(found: Evaluated) -> u64 {
+    found.word
+}
+
+pub fn evaluated_error(found: Evaluated) -> u64 {
+    found.error
+}
+
+pub fn evaluated_detail(found: Evaluated) -> u64 {
+    found.detail
+}
+
+fn failed(error: u64, detail: u64) -> Evaluated {
+    Evaluated { location: 0, word: 0, error, detail }
+}
+
+/// The value of the register with DWARF number `number` in a frame.
+pub fn frame_register(abi: u64, sp: u64, in registers: Registers, number: u64) -> Option[u64] {
+    if number == stack_register(abi) {
+        return Option::Some(sp);
+    }
+    let index = register_index(abi, number);
+    if index == NO_REGISTER || !register_known(in registers, index) {
+        return Option::None;
+    }
+    Option::Some(register_low(in registers, index))
+}
+
+fn pop(inout values: ChunkSeq[u64], inout ok: bool) -> u64 {
+    match values.pop() {
+        Option::Some(value) => value,
+        Option::None => {
+            ok = false;
+            0
+        },
+    }
+}
+
+fn entry(in values: Slice[u64], depth: u64, inout ok: bool) -> u64 {
+    if depth >= values.len() {
+        ok = false;
+        return 0;
+    }
+    values.try_get(values.len() -% 1 -% depth).unwrap_or(0)
+}
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+fn signed_less(left: u64, right: u64) -> bool {
+    (left ^ SIGN_BIT) < (right ^ SIGN_BIT)
+}
+
+fn magnitude(value: u64) -> u64 {
+    if (value & SIGN_BIT) != 0 {
+        0 -% value
+    } else {
+        value
+    }
+}
+
+fn shifted(op: u64, value: u64, by: u64) -> u64 {
+    let negative = (value & SIGN_BIT) != 0;
+    if by >= WORD_BITS {
+        return if op == OP_SHRA && negative {
+            ALL_ONES
+        } else {
+            0
+        };
+    }
+    let bits = wrapping_u32(by);
+    if op == OP_SHL {
+        wrapping_shl_u64(value, bits)
+    } else if op == OP_SHR || !negative {
+        wrapping_shr_u64(value, bits)
+    } else {
+        // An arithmetic shift of a negative number: shift its complement.
+        wrapping_shr_u64(value ^ ALL_ONES, bits) ^ ALL_ONES
+    }
+}
+
+// The quotient and remainder of `left` by `right`, which is not 0, by long
+// division: the native build has no division by a variable here.
+fn divide(left: u64, right: u64) -> (u64, u64) {
+    let mut quotient = 0u64;
+    let mut remainder = 0u64;
+    let mut bit = SIGN_BIT;
+    while bit != 0 {
+        let carry = (remainder & SIGN_BIT) != 0;
+        remainder = remainder *% 2;
+        if (left & bit) != 0 {
+            remainder = remainder +% 1;
+        }
+        if carry || remainder >= right {
+            remainder = remainder -% right;
+            quotient = quotient | bit;
+        }
+        bit = wrapping_shr_u64(bit, 1u32);
+    }
+    (quotient, remainder)
+}
+
+fn arithmetic(op: u64, left: u64, right: u64, inout ok: bool) -> u64 {
+    if op == OP_AND {
+        left & right
+    } else if op == OP_OR {
+        left | right
+    } else if op == OP_XOR {
+        left ^ right
+    } else if op == OP_PLUS {
+        left +% right
+    } else if op == OP_MINUS {
+        left -% right
+    } else if op == OP_MUL {
+        left *% right
+    } else if op == OP_DIV {
+        if right == 0 {
+            ok = false;
+            return 0;
+        }
+        // Signed, as DWARF divides.
+        let (quotient, _) = divide(magnitude(left), magnitude(right));
+        if (left & SIGN_BIT) != (right & SIGN_BIT) {
+            0 -% quotient
+        } else {
+            quotient
+        }
+    } else if op == OP_MOD {
+        if right == 0 {
+            ok = false;
+            return 0;
+        }
+        let (_, remainder) = divide(left, right);
+        remainder
+    } else if op == OP_SHL || op == OP_SHR || op == OP_SHRA {
+        shifted(op, left, right)
+    } else if op == OP_EQ {
+        flag(left == right)
+    } else if op == OP_NE {
+        flag(left != right)
+    } else if op == OP_LT {
+        flag(signed_less(left, right))
+    } else if op == OP_GT {
+        flag(signed_less(right, left))
+    } else if op == OP_LE {
+        flag(!signed_less(right, left))
+    } else {
+        flag(!signed_less(left, right))
+    }
+}
+
+/// Run the expression `code` in a frame whose stack pointer is `sp`, with `cfa`
+/// pushed first when `has_cfa`. A `LOCATION_ADDRESS` result is the address the
+/// expression names, not what is there.
+pub fn evaluate(
+    in code: Slice[u8],
+    abi: u64,
+    sp: u64,
+    in registers: Registers,
+    in stack: Stack,
+    has_cfa: bool,
+    cfa: u64,
+) -> Evaluated {
+    let mut values = no_words();
+    if has_cfa {
+        values.push(cfa);
+    }
+    let mut r = reader(0, code.len());
+    let mut steps = 0u64;
+    let mut ok = true;
+    while reader_more(in r) {
+        steps = steps +% 1;
+        if steps > MAX_STEPS {
+            return failed(ERROR_CFI, 0);
+        }
+        let op = read_u8(in code, inout r);
+        if op >= OP_LIT0 && op <= OP_LIT31 {
+            values.push(op -% OP_LIT0);
+        } else if (op >= OP_REG0 && op <= OP_REG31) || op == OP_REGX {
+            let number = if op == OP_REGX {
+                read_uleb(in code, inout r)
+            } else {
+                op -% OP_REG0
+            };
+            // A register location ends the expression: no composite pieces.
+            if reader_more(in r) || !reader_ok(in r) {
+                return failed(ERROR_UNSUPPORTED, op);
+            }
+            return Evaluated { location: LOCATION_REGISTER, word: number, error: 0, detail: 0 };
+        } else if (op >= OP_BREG0 && op <= OP_BREG31) || op == OP_BREGX {
+            let number = if op == OP_BREGX {
+                read_uleb(in code, inout r)
+            } else {
+                op -% OP_BREG0
+            };
+            let offset = read_sleb(in code, inout r);
+            match frame_register(abi, sp, in registers, number) {
+                Option::Some(value) => values.push(value +% offset),
+                Option::None => return failed(ERROR_UNSUPPORTED, number),
+            }
+        } else if op == OP_ADDR || op == OP_CONST8U || op == OP_CONST8S {
+            let value = read_fixed(in code, inout r, WORD_BYTES);
+            values.push(value);
+        } else if op == OP_CONST1U || op == OP_CONST1S {
+            let value = read_u8(in code, inout r);
+            values.push(
+                if op == OP_CONST1S {
+                    sign_extend(value, 1)
+                } else {
+                    value
+                }
+            );
+        } else if op == OP_CONST2U || op == OP_CONST2S {
+            let value = read_u16(in code, inout r);
+            values.push(
+                if op == OP_CONST2S {
+                    sign_extend(value, 2)
+                } else {
+                    value
+                }
+            );
+        } else if op == OP_CONST4U || op == OP_CONST4S {
+            let value = read_fixed(in code, inout r, 4);
+            values.push(
+                if op == OP_CONST4S {
+                    sign_extend(value, 4)
+                } else {
+                    value
+                }
+            );
+        } else if op == OP_CONSTU {
+            let value = read_uleb(in code, inout r);
+            values.push(value);
+        } else if op == OP_CONSTS {
+            let value = read_sleb(in code, inout r);
+            values.push(value);
+        } else if op == OP_DUP {
+            let value = entry(in values.as_slice(), 0, inout ok);
+            values.push(value);
+        } else if op == OP_DROP {
+            let _ = pop(inout values, inout ok);
+        } else if op == OP_OVER {
+            let value = entry(in values.as_slice(), 1, inout ok);
+            values.push(value);
+        } else if op == OP_PICK {
+            let depth = read_u8(in code, inout r);
+            let value = entry(in values.as_slice(), depth, inout ok);
+            values.push(value);
+        } else if op == OP_SWAP {
+            let top = pop(inout values, inout ok);
+            let second = pop(inout values, inout ok);
+            values.push(top);
+            values.push(second);
+        } else if op == OP_ROT {
+            let top = pop(inout values, inout ok);
+            let second = pop(inout values, inout ok);
+            let third = pop(inout values, inout ok);
+            values.push(top);
+            values.push(third);
+            values.push(second);
+        } else if op == OP_DEREF || op == OP_DEREF_SIZE {
+            let width = if op == OP_DEREF_SIZE {
+                read_u8(in code, inout r)
+            } else {
+                WORD_BYTES
+            };
+            let address = pop(inout values, inout ok);
+            if !ok {
+                return failed(ERROR_CFI, op);
+            }
+            match stack_read(in stack, address, width) {
+                Option::Some(value) => values.push(value),
+                Option::None => return failed(ERROR_UNREADABLE, address),
+            }
+        } else if op == OP_ABS {
+            let value = pop(inout values, inout ok);
+            values.push(magnitude(value));
+        } else if op == OP_NEG {
+            let value = pop(inout values, inout ok);
+            values.push(0 -% value);
+        } else if op == OP_NOT {
+            let value = pop(inout values, inout ok);
+            values.push(value ^ ALL_ONES);
+        } else if op == OP_PLUS_UCONST {
+            let addend = read_uleb(in code, inout r);
+            let value = pop(inout values, inout ok);
+            values.push(value +% addend);
+        } else if op == OP_SKIP || op == OP_BRA {
+            let offset = sign_extend(read_u16(in code, inout r), 2);
+            let taken = op == OP_SKIP || pop(inout values, inout ok) != 0;
+            if taken {
+                let target = reader_at(in r) +% offset;
+                if target > code.len() {
+                    return failed(ERROR_CFI, op);
+                }
+                r = reader(target, code.len());
+            }
+        } else if op == OP_CALL_FRAME_CFA {
+            if !has_cfa {
+                return failed(ERROR_UNSUPPORTED, op);
+            }
+            values.push(cfa);
+        } else if op == OP_STACK_VALUE {
+            let value = pop(inout values, inout ok);
+            if !ok || reader_more(in r) {
+                return failed(ERROR_UNSUPPORTED, op);
+            }
+            return Evaluated { location: LOCATION_VALUE, word: value, error: 0, detail: 0 };
+        } else if (op >= OP_AND && op <= OP_XOR) || (op >= OP_EQ && op <= OP_NE) {
+            let right = pop(inout values, inout ok);
+            let left = pop(inout values, inout ok);
+            let value = arithmetic(op, left, right, inout ok);
+            values.push(value);
+        } else if op != OP_NOP {
+            return failed(ERROR_UNSUPPORTED, op);
+        }
+        if !ok || !reader_ok(in r) {
+            return failed(ERROR_CFI, op);
+        }
+    }
+    let result = pop(inout values, inout ok);
+    if !ok {
+        return failed(ERROR_CFI, 0);
+    }
+    Evaluated { location: LOCATION_ADDRESS, word: result, error: 0, detail: 0 }
+}

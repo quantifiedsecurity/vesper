@@ -1,0 +1,77 @@
+// Package doctests currently use the CLI's explicit #1996 refusal. Check
+// each input separately so added support cannot be mistaken for a refusal.
+use @vesper-std/fs::{IoError, create_dir_all, write};
+use @vesper-test/blackbox::Completion;
+use self::lint::{MANIFEST, MANIFEST_FIXTURE, ledger_package};
+use self::support::{Context, copy_fixture, folder, invoke, join};
+use self::views::package_sources;
+
+const AS_JSON: Str = "test\t--doc\t--json";
+const AS_TEXT: Str = "test\t--doc";
+const REFUSAL: Str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
+const PLAIN: Str = "src/plain.ves";
+const NO_EXAMPLES: Str = "fn plain() -> u64 {\n    1\n}\n";
+
+fn declined(in cx: Context, in dir: Str, in args: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(observed) = invoke(in cx, in cx.cli.as_str(), in dir, in args, false) else {
+        return false;
+    };
+    let status = match observed.completion {
+        Completion::Exited(code) => code.code == 1,
+        _ => false,
+    };
+    status
+        && observed.stdout_bytes.is_empty()
+        && observed.stderr_bytes.as_slice().eq(in REFUSAL.as_bytes())
+}
+
+fn helper(in name: Str) -> String {
+    let mut source = String::new();
+    source.push_str(in "/// Helper.\n///\n/// ```vesper,entry=");
+    source.push_str(in name);
+    source.push_str(in "\n/// fn ");
+    source.push_str(in name);
+    source.push_str(
+        in "() -> u64 {\n///     helper()\n/// }\n/// ```\nfn helper() -> u64 {\n    7\n}\n"
+    );
+    source
+}
+
+pub fn doctests(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let ledger = folder(in cx, in "examples");
+    ledger_package(in cx, in ledger.as_str());
+    let src = join(in ledger.as_str(), in "src");
+    if !declined(in cx, in src.as_str(), in AS_JSON)
+        || !declined(in cx, in ledger.as_str(), in AS_JSON)
+        || !declined(in cx, in ledger.as_str(), in AS_TEXT)
+    {
+        return false;
+    }
+    write(in join(in ledger.as_str(), in PLAIN).as_str(), in NO_EXAMPLES.as_bytes());
+    let bare = folder(in cx, in "bare");
+    create_dir_all(in join(in bare.as_str(), in "src").as_str());
+    copy_fixture(in cx, in bare.as_str(), in MANIFEST_FIXTURE, in MANIFEST);
+    write(in join(in bare.as_str(), in PLAIN).as_str(), in NO_EXAMPLES.as_bytes());
+    let empty = folder(in cx, in "empty");
+    let package = folder(in cx, in "module");
+    package_sources(in cx, in package.as_str());
+    let collision = folder(in cx, in "collision");
+    create_dir_all(in join(in collision.as_str(), in "src").as_str());
+    let config = "[package]\nname = \"@example/collide\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    write(in join(in collision.as_str(), in MANIFEST).as_str(), in config.as_bytes());
+    write(
+        in join(in collision.as_str(), in "src/a.ves").as_str(),
+        in helper(in "first").as_bytes(),
+    );
+    write(
+        in join(in collision.as_str(), in "src/b.ves").as_str(),
+        in helper(in "second").as_bytes(),
+    );
+    declined(in cx, in ledger.as_str(), in AS_JSON)
+        && declined(in cx, in bare.as_str(), in AS_JSON)
+        && declined(in cx, in empty.as_str(), in AS_JSON)
+        && declined(in cx, in package.as_str(), in AS_JSON)
+        && declined(in cx, in package.as_str(), in AS_TEXT)
+        && declined(in cx, in collision.as_str(), in AS_JSON)
+}

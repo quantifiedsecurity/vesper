@@ -1,8 +1,9 @@
 namespace VesperProofs.FiberSwitchX86
 
 /-!
-SysV projection of vesper_fiber_switch, ABI v2. The companion definition
-switch_x86_code is the complete symbol extracted from the LLVM object.
+SysV projection of the `swap_stacks` routine of @vesper/fiber-abi, ABI v2.
+The companion definition switch_x86_code is the complete symbol of the linked
+image the compiler builds.
 The decoder accepts only the instruction forms below, with RET at the end.
 Memory is the aligned-word view of little-endian memory, indexed by byte
 address. Only the FP instructions access subwords. Natural stack addresses
@@ -65,76 +66,97 @@ structure Machine where
   rip : UInt64
   mem : Memory
 
-inductive Instruction where
-  | pushRbp | pushRbx | pushR12 | pushR13 | pushR14 | pushR15
-  | subRsp8 | stmxcsr | fnstcw4 | storeRsp | installRsp
-  | ldmxcsr | fldcw4 | addRsp8
-  | popR15 | popR14 | popR13 | popR12 | popRbx | popRbp
-  | movRaxRdx | ret
+-- The registers a switch preserves, in the order of the saved frame.
+inductive Reg where
+  | r15 | r14 | r13 | r12 | rbx | rbp
   deriving DecidableEq
 
--- REX.B selects the high GPRs. The ModRM/SIB bytes fix the base register
--- and operand width, and the x87 forms require the four-byte displacement.
+def Preserved.get (p : Preserved) : Reg → UInt64
+  | .r15 => p.r15
+  | .r14 => p.r14
+  | .r13 => p.r13
+  | .r12 => p.r12
+  | .rbx => p.rbx
+  | .rbp => p.rbp
+
+def Preserved.set (p : Preserved) (v : UInt64) : Reg → Preserved
+  | .r15 => { p with r15 := v }
+  | .r14 => { p with r14 := v }
+  | .r13 => { p with r13 := v }
+  | .r12 => { p with r12 := v }
+  | .rbx => { p with rbx := v }
+  | .rbp => { p with rbp := v }
+
+inductive Instruction where
+  | reserve (bytes : Nat) | release (bytes : Nat) | stmxcsr | fnstcw4
+  | store (reg : Reg) (offset : Nat) | load (reg : Reg) (offset : Nat)
+  | storeRsp | installRsp | ldmxcsr | fldcw4 | movRaxRdx | ret
+  deriving DecidableEq
+
+-- `LEA RSP,[RSP+disp8]` moves the stack pointer by a signed byte.
+def signedByte : Nat := 256
+def negativeFrom : Nat := 128
+
+def adjust (disp : UInt8) : Instruction :=
+  if disp.toNat < negativeFrom then .release disp.toNat
+  else .reserve (signedByte - disp.toNat)
+
+-- The ModRM byte of `MOV [RSP+disp8]`, with REX.R selecting the high GPRs.
+def lowRegister : UInt8 → Option Reg
+  | 0x5c => some .rbx
+  | 0x6c => some .rbp
+  | _ => none
+
+def highRegister : UInt8 → Option Reg
+  | 0x64 => some .r12
+  | 0x6c => some .r13
+  | 0x74 => some .r14
+  | 0x7c => some .r15
+  | _ => none
+
+-- The REX, ModRM and SIB bytes fix the base register and operand width, and
+-- the x87 and MOV forms require the one-byte displacement.
 def decode : List UInt8 → Option (List Instruction)
-  | 0x55 :: tail => (.pushRbp :: ·) <$> decode tail
-  | 0x53 :: tail => (.pushRbx :: ·) <$> decode tail
-  | 0x41 :: 0x54 :: tail => (.pushR12 :: ·) <$> decode tail
-  | 0x41 :: 0x55 :: tail => (.pushR13 :: ·) <$> decode tail
-  | 0x41 :: 0x56 :: tail => (.pushR14 :: ·) <$> decode tail
-  | 0x41 :: 0x57 :: tail => (.pushR15 :: ·) <$> decode tail
-  | 0x48 :: 0x83 :: 0xec :: 0x08 :: tail => (.subRsp8 :: ·) <$> decode tail
+  | 0x48 :: 0x8d :: 0x64 :: 0x24 :: d :: tail => (adjust d :: ·) <$> decode tail
   | 0x0f :: 0xae :: 0x1c :: 0x24 :: tail => (.stmxcsr :: ·) <$> decode tail
   | 0xd9 :: 0x7c :: 0x24 :: 0x04 :: tail => (.fnstcw4 :: ·) <$> decode tail
   | 0x48 :: 0x89 :: 0x27 :: tail => (.storeRsp :: ·) <$> decode tail
   | 0x48 :: 0x89 :: 0xf4 :: tail => (.installRsp :: ·) <$> decode tail
   | 0x0f :: 0xae :: 0x14 :: 0x24 :: tail => (.ldmxcsr :: ·) <$> decode tail
   | 0xd9 :: 0x6c :: 0x24 :: 0x04 :: tail => (.fldcw4 :: ·) <$> decode tail
-  | 0x48 :: 0x83 :: 0xc4 :: 0x08 :: tail => (.addRsp8 :: ·) <$> decode tail
-  | 0x41 :: 0x5f :: tail => (.popR15 :: ·) <$> decode tail
-  | 0x41 :: 0x5e :: tail => (.popR14 :: ·) <$> decode tail
-  | 0x41 :: 0x5d :: tail => (.popR13 :: ·) <$> decode tail
-  | 0x41 :: 0x5c :: tail => (.popR12 :: ·) <$> decode tail
-  | 0x5b :: tail => (.popRbx :: ·) <$> decode tail
-  | 0x5d :: tail => (.popRbp :: ·) <$> decode tail
   | 0x48 :: 0x89 :: 0xd0 :: tail => (.movRaxRdx :: ·) <$> decode tail
+  | 0x48 :: 0x89 :: m :: 0x24 :: d :: tail =>
+    (lowRegister m).bind fun r => (.store r d.toNat :: ·) <$> decode tail
+  | 0x4c :: 0x89 :: m :: 0x24 :: d :: tail =>
+    (highRegister m).bind fun r => (.store r d.toNat :: ·) <$> decode tail
+  | 0x48 :: 0x8b :: m :: 0x24 :: d :: tail =>
+    (lowRegister m).bind fun r => (.load r d.toNat :: ·) <$> decode tail
+  | 0x4c :: 0x8b :: m :: 0x24 :: d :: tail =>
+    (highRegister m).bind fun r => (.load r d.toNat :: ·) <$> decode tail
   | [0xc3] => some [.ret]
   | _ => none
 
 def instructions : List Instruction :=
-  [.pushRbp, .pushRbx, .pushR12, .pushR13, .pushR14, .pushR15, .subRsp8,
-   .stmxcsr, .fnstcw4, .storeRsp, .installRsp, .ldmxcsr, .fldcw4, .addRsp8,
-   .popR15, .popR14, .popR13, .popR12, .popRbx, .popRbp, .movRaxRdx, .ret]
+  [.reserve retOffset, .stmxcsr, .fnstcw4, .store .r15 r15Offset, .store .r14 r14Offset,
+   .store .r13 r13Offset, .store .r12 r12Offset, .store .rbx rbxOffset,
+   .store .rbp rbpOffset, .storeRsp, .installRsp, .ldmxcsr, .fldcw4,
+   .load .r15 r15Offset, .load .r14 r14Offset, .load .r13 r13Offset,
+   .load .r12 r12Offset, .load .rbx rbxOffset, .load .rbp rbpOffset, .movRaxRdx,
+   .release retOffset, .ret]
 
 theorem decode_switch : decode switch_x86_code = some instructions := by decide
 
-def push (s : Machine) (v : UInt64) : Machine :=
-  let p := s.rsp - wordBytes
-  { s with rsp := p, mem := put s.mem p (splitWord v) }
-
-def pop (s : Machine) (write : UInt64 → Preserved) : Machine :=
-  { s with rsp := s.rsp + wordBytes, saved := write (s.mem s.rsp).word }
-
 def step (s : Machine) : Instruction → Machine
-  | .pushRbp => push s s.saved.rbp
-  | .pushRbx => push s s.saved.rbx
-  | .pushR12 => push s s.saved.r12
-  | .pushR13 => push s s.saved.r13
-  | .pushR14 => push s s.saved.r14
-  | .pushR15 => push s s.saved.r15
-  | .subRsp8 => { s with rsp := s.rsp - wordBytes }
+  | .reserve n => { s with rsp := s.rsp - n }
+  | .release n => { s with rsp := s.rsp + n }
   | .stmxcsr => { s with mem := put s.mem s.rsp {s.mem s.rsp with low := s.saved.mxcsr} }
   | .fnstcw4 => { s with mem := put s.mem s.rsp {s.mem s.rsp with middle := s.saved.control} }
+  | .store r off => { s with mem := put s.mem (s.rsp + off) (splitWord (s.saved.get r)) }
+  | .load r off => { s with saved := s.saved.set (s.mem (s.rsp + off)).word r }
   | .storeRsp => { s with mem := put s.mem s.rdi (splitWord (UInt64.ofNat s.rsp)) }
   | .installRsp => { s with rsp := s.rsi }
   | .ldmxcsr => { s with saved := {s.saved with mxcsr := (s.mem s.rsp).low} }
   | .fldcw4 => { s with saved := {s.saved with control := (s.mem s.rsp).middle} }
-  | .addRsp8 => { s with rsp := s.rsp + wordBytes }
-  | .popR15 => pop s fun v => {s.saved with r15 := v}
-  | .popR14 => pop s fun v => {s.saved with r14 := v}
-  | .popR13 => pop s fun v => {s.saved with r13 := v}
-  | .popR12 => pop s fun v => {s.saved with r12 := v}
-  | .popRbx => pop s fun v => {s.saved with rbx := v}
-  | .popRbp => pop s fun v => {s.saved with rbp := v}
   | .movRaxRdx => { s with rax := s.rdx }
   | .ret => { s with rip := (s.mem s.rsp).word, rsp := s.rsp + wordBytes }
 
@@ -148,14 +170,14 @@ def readFrame (mem : Memory) (base : Nat) : Preserved :=
    (mem base).low, (mem base).middle⟩
 
 def savedMemory (s : Machine) (base : Nat) : Memory :=
-  let m := put s.mem (base + rbpOffset) (splitWord s.saved.rbp)
-  let m := put m (base + rbxOffset) (splitWord s.saved.rbx)
-  let m := put m (base + r12Offset) (splitWord s.saved.r12)
-  let m := put m (base + r13Offset) (splitWord s.saved.r13)
-  let m := put m (base + r14Offset) (splitWord s.saved.r14)
-  let m := put m (base + r15Offset) (splitWord s.saved.r15)
-  let m := put m base {m base with low := s.saved.mxcsr}
+  let m := put s.mem base {s.mem base with low := s.saved.mxcsr}
   let m := put m base {m base with middle := s.saved.control}
+  let m := put m (base + r15Offset) (splitWord s.saved.r15)
+  let m := put m (base + r14Offset) (splitWord s.saved.r14)
+  let m := put m (base + r13Offset) (splitWord s.saved.r13)
+  let m := put m (base + r12Offset) (splitWord s.saved.r12)
+  let m := put m (base + rbxOffset) (splitWord s.saved.rbx)
+  let m := put m (base + rbpOffset) (splitWord s.saved.rbp)
   put m s.rdi (splitWord (UInt64.ofNat base))
 
 theorem execution (s : Machine) (base : Nat) (entry : s.rsp = base + retOffset) :
@@ -258,18 +280,17 @@ def permitted (access : Nat → Prop) (addr width : Nat) : Prop :=
 -- Data accesses per instruction. STMXCSR and FNSTCW write only their
 -- own bytes, so the old padding need not be readable.
 def access (p : Platform) (s : Machine) : Instruction → Prop
-  | .pushRbp | .pushRbx | .pushR12 | .pushR13 | .pushR14 | .pushR15 =>
-    wordBytes ≤ s.rsp ∧ permitted p.writable (s.rsp - wordBytes) wordBytes
-  | .subRsp8 => wordBytes ≤ s.rsp
+  | .reserve n => n ≤ s.rsp
+  | .release n => s.rsp + n < addressLimit
   | .stmxcsr => permitted p.writable s.rsp mxcsrBytes
   | .fnstcw4 => permitted p.writable (s.rsp + mxcsrBytes) controlBytes
+  | .store _ off => permitted p.writable (s.rsp + off) wordBytes
+  | .load _ off => permitted p.readable (s.rsp + off) wordBytes
   | .storeRsp => permitted p.writable s.rdi wordBytes
   | .installRsp => s.rsi < addressLimit
   | .ldmxcsr => permitted p.readable s.rsp mxcsrBytes
   | .fldcw4 => permitted p.readable (s.rsp + mxcsrBytes) controlBytes
-  | .addRsp8 => s.rsp + wordBytes < addressLimit
-  | .popR15 | .popR14 | .popR13 | .popR12 | .popRbx | .popRbp | .ret =>
-    s.rsp + wordBytes < addressLimit ∧ permitted p.readable s.rsp wordBytes
+  | .ret => s.rsp + wordBytes < addressLimit ∧ permitted p.readable s.rsp wordBytes
   | .movRaxRdx => True
 
 def safe (p : Platform) (s : Machine) : List Instruction → Prop
@@ -288,8 +309,9 @@ theorem accesses_safe (p : Platform) (s : Machine) (base : Nat) (valid : Valid p
   unfold retOffset at write
   unfold frameBytes at old target read
   unfold wordBytes at slot store
-  simp only [instructions, safe, access, step, pop, push, valid.entry, wordBytes,
-    retOffset, mxcsrBytes, controlBytes, permitted, and_true, true_and]
+  simp only [instructions, safe, access, step, valid.entry, wordBytes, retOffset,
+    r15Offset, r14Offset, r13Offset, r12Offset, rbxOffset, rbpOffset, mxcsrBytes,
+    controlBytes, permitted, and_true, true_and]
   repeat' apply And.intro
   all_goals first
     | omega
@@ -359,30 +381,45 @@ theorem resume_saved (p : Platform) (s out back : Machine) (base other : Nat)
 -- Negative controls. These use the extracted bytes and the same decoder.
 theorem missing_ret : decode switch_x86_code.dropLast = none := by decide
 
--- Duplicate the second push in place of the first.
-def wrongSpill : List UInt8 := switch_x86_code.tail.take 1 ++ switch_x86_code.tail
+-- Store RBX in the RBP slot: the ModRM byte of the last spill.
+def rbpSpillModRM : Nat := 40
+def rbxModRM : UInt8 := 0x5c
+def wrongSpill : List UInt8 := switch_x86_code.set rbpSpillModRM rbxModRM
+def rbpSpill : Nat := 8
 
 theorem wrong_spill_detected (p : Platform) (s : Machine) (base : Nat)
     (valid : Valid p s base) (different : s.saved.rbp ≠ s.saved.rbx) :
     execute wrongSpill s ≠ execute switch_x86_code s := by
-  have decoded : decode wrongSpill = some (.pushRbx :: instructions.tail) := by decide
+  have decoded : decode wrongSpill =
+      some (instructions.set rbpSpill (.store .rbx rbpOffset)) := by decide
   let altered := {s with saved := {s.saved with rbp := s.saved.rbx}}
-  have mutant : execute wrongSpill s = execute switch_x86_code altered := by
-    rw [execute, execute, decode_switch, decoded]
-    rfl
+  have mutant : (execute wrongSpill s).map (fun m => (m.mem (base + rbpOffset)).word) =
+      some s.saved.rbx := by
+    have ran : execute wrongSpill s =
+        (execute switch_x86_code altered).map fun m => {m with saved := m.saved} := by
+      rw [execute, execute, decode_switch, decoded]
+      rfl
+    have separate := valid.separateSlot
+    unfold disjoint frameBytes wordBytes at separate
+    rw [ran, execution altered base valid.entry, Option.map_some, Option.map_some]
+    change some (savedMemory altered base (base + rbpOffset)).word = _
+    simp (disch := omega) [ite_eq_right, savedMemory, put, altered, rbpOffset, rbxOffset,
+      r12Offset, r13Offset, r14Offset, r15Offset, word_roundtrip]
+  have right : (execute switch_x86_code s).map (fun m => (m.mem (base + rbpOffset)).word) =
+      some s.saved.rbp := by
+    rw [execution s base valid.entry, Option.map_some]
+    have saved := (save_frame s base valid.separateSlot).1
+    exact congrArg some (congrArg Preserved.rbp saved)
   intro same
-  rw [mutant, execution altered base valid.entry, execution s base valid.entry] at same
-  have result := congrArg (fun m : Machine => readFrame m.mem base) (Option.some.inj same)
-  change readFrame (savedMemory altered base) base = readFrame (savedMemory s base) base at result
-  rw [(save_frame altered base valid.separateSlot).1, (save_frame s base valid.separateSlot).1]
-    at result
-  exact different (congrArg Preserved.rbp result.symm)
+  rw [same, right] at mutant
+  exact different (Option.some.inj mutant)
 
 def movRaxRdxBytes : Nat := 3
+def releaseBytes : Nat := 5
 def retBytes : Nat := 1
 def withoutArgument : List UInt8 :=
-  switch_x86_code.take (switch_x86_code.length - (movRaxRdxBytes + retBytes)) ++
-    switch_x86_code.drop (switch_x86_code.length - retBytes)
+  switch_x86_code.take (switch_x86_code.length - (movRaxRdxBytes + releaseBytes + retBytes)) ++
+    switch_x86_code.drop (switch_x86_code.length - (releaseBytes + retBytes))
 
 private theorem unchanged_rax (s : Machine) (ops : List Instruction)
     (noArg : Instruction.movRaxRdx ∉ ops) : (ops.foldl step s).rax = s.rax := by
@@ -393,15 +430,17 @@ private theorem unchanged_rax (s : Machine) (ops : List Instruction)
     rw [List.foldl_cons, ih _ noArg.2]
     cases op <;> first | rfl | exact (noArg.1 rfl).elim
 
+def withoutMove : List Instruction :=
+  instructions.filter (· != .movRaxRdx)
+
 theorem missing_argument_detected (s : Machine) (different : s.rax ≠ s.rdx) :
     execute withoutArgument s ≠ execute switch_x86_code s := by
-  have decoded : decode withoutArgument = some (instructions.dropLast.dropLast ++ [.ret]) :=
-    by decide
+  have decoded : decode withoutArgument = some withoutMove := by decide
   have left : (execute withoutArgument s).map Machine.rax = some s.rax := by
     rw [execute, decoded, Option.map_some, Option.map_some, unchanged_rax s _ (by decide)]
   have right : (execute switch_x86_code s).map Machine.rax = some s.rdx := by
     rw [execute, decode_switch, Option.map_some, Option.map_some]
-    simp only [instructions, List.foldl_cons, List.foldl_nil, step, push, pop]
+    simp only [instructions, List.foldl_cons, List.foldl_nil, step]
   intro same
   rw [same, right] at left
   exact different (Option.some.inj left.symm)

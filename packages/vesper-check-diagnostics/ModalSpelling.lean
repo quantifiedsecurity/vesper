@@ -167,6 +167,7 @@ theorem declaration_read (missing : UInt32) (u : Module)
     (an : ∀ i : Fin r.adts.size, history.eraseDups[r.adts[i].name.toNat]? = some (u.adts.get (i.cast ac)).name)
     (bn : ∀ i : Fin r.aliases.size, history.eraseDups[r.aliases[i].name.toNat]? = some (u.aliases.get (i.cast bc)).name)
     (values : ∀ i : Fin (u.adts.length + u.aliases.length), r.graph[i.val]? = some (g i))
+    (tables : indexed r.adts r.aliases r.graph = true → NameIndex.FirstRow r.adts r.aliases r.graph key)
     (name : String) (present : key ≠ missing → history.eraseDups[key.toNat]? = some name) :
     ∃ found, _root_.Lookup.Vesper.InternerProof.Lookup t "Capsule".toUTF8.data found ∧
       Vesper.nominal r.adts r.aliases missing ((found.map Lookup.Vesper.Symbol.id).getD missing)
@@ -174,7 +175,7 @@ theorem declaration_read (missing : UInt32) (u : Module)
         if key = missing then layout.external else (nominal u.declarations name).read g := by
   obtain ⟨found, lookup, cap⟩ := capsule_lookup t key reg missing
   refine ⟨found,lookup,?_⟩
-  rw [nominal_value]
+  rw [nominal_value _ _ _ _ _ _ _ tables]
   by_cases absent : key = missing
   · simp [absent]
   obtain ⟨spelled, query⟩ := spelling_at t key reg ((reg.2.2 _ _).mpr (present absent))
@@ -203,7 +204,8 @@ theorem graph_registered (missing : UInt32) (u : Module) (names : Symbols u.decl
     (present : key ≠ missing → history.eraseDups[key.toNat]? = some (names.spell key)) :
     Vesper.nominal r.adts r.aliases missing names.capsule (spelling t) r.graph key =
       if key == missing then layout.external else (names.scan key).read g := by
-  rw [← graph_read missing key u names g r h, nominal_value, nominal_value]
+  rw [← graph_read missing key u names g r h, nominal_value _ _ _ _ _ _ _ (h.lookup key),
+    nominal_value _ _ _ _ _ _ _ (h.lookup key)]
   by_cases absent : key = missing
   · simp [absent]
   rw [(spelling_at t key reg ((reg.2.2 _ _).mpr (present absent))).1]

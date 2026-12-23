@@ -42,7 +42,6 @@ pub const PORTS: &[Port] = &[
         CRATE_PORT,
         B,
     ),
-    ("vesper-flux", "flux", VESPER, None, B),
     (
         "vesper-port-build",
         "port_build",

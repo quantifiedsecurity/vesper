@@ -1,0 +1,55 @@
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::scratch_parent;
+use self::capture::{Target, setup};
+use self::checks::{integrity, invalid, queries, repeatable, usage};
+use self::dap::watchpoints;
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const FAILURE: u64 = 1;
+
+fn checked(passed: bool, in name: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if !passed {
+        write_stderr(in name.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    }
+    passed
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILURE,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILURE,
+    };
+    let scratch = match open(in scratch_parent().as_str()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILURE,
+    };
+    let target = Target { compiler, repo, dir: path(in scratch) };
+    let passed = handle Fail[IoError] in {
+        checked(setup(in target, in scratch), in "bundle fixtures")
+            && checked(queries(in target), in "timeline and earlier cursor")
+            && checked(repeatable(in target), in "determinism and key encodings")
+            && checked(integrity(in target), in "bundle integrity and obligations")
+            && checked(usage(in target), in "usage diagnostics")
+            && checked(invalid(in target), in "invalid DAP requests")
+            && checked(
+                watchpoints(in target.compiler.as_str(), in target.dir.as_str()),
+                in "reverse watchpoints",
+            )
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILURE
+    }
+}

@@ -52,7 +52,8 @@ theorem binder_loop (k : BinderResume) (extra : Nat) (i bound : UInt64) (n : Nat
         «$block_adt_generics_1$fuel», «open_$block_adt_generics_2», «$block_adt_generics_2$fuel»,
         «open_$block_adt_generics_4», «$block_adt_generics_4$fuel», «open_$block_adt_generics_5»,
         «$block_adt_generics_5$fuel», «open_$block_adt_generics_6», «$block_adt_generics_6$fuel»,
-        «open_$block_adt_generics_8», «$block_adt_generics_8$fuel», tail.1, tail.2]
+        «open_$block_adt_generics_8», «$block_adt_generics_8$fuel», «adt_name_at»,
+        «$block_adt_name_at_0», «adt_generics_at», «$block_adt_generics_at_0», tail.1, tail.2]
 
 def binderExec (k : BinderResume) :=
   «open_adt_generics» («open_$block_adt_generics_0» (genericSearch (adts.size + 1) k))

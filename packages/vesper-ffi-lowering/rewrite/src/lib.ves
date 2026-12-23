@@ -60,6 +60,7 @@ use @vesper/check-lower-input::{
     TypeRows,
     expression_type_rows_sites,
 };
+use @vesper/ffi-drops::generate::append_drops;
 use @vesper/ffi-lowering::{
     ConstRow,
     Err,
@@ -72,7 +73,6 @@ use @vesper/ffi-lowering::{
     Sh,
     Sp,
     UNPORTED_CALLBACK,
-    UNPORTED_DROP,
     UNPORTED_NONE,
     check_collisions,
     generate,
@@ -83,13 +83,11 @@ use @vesper/ffi-lowering::{
     slice_count,
     slice_length,
     unported_check,
-    unsupported_storage,
 };
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 use self::buffers::{W, check_buffers, w_new};
 use self::callbacks::{callbacks_supported, scalar_call};
-use self::drops::append_drops;
 use self::generated::{append_generated, append_open_type, buffer_names};
 
 const NONE: u32 = 4294967295;
@@ -516,9 +514,8 @@ fn module(inout r: R) {
 }
 
 fn function(inout r: R, fi: u32) {
-    let func = match r.ast.fns.get(idx_from_raw[FnNode](fi)) {
-        Option::Some(x) => x,
-        Option::None => return,
+    let Option::Some(func) = r.ast.fns.get(idx_from_raw[FnNode](fi)) else {
+        return;
     };
     r.locals.clear();
     r.callbacks.clear();
@@ -589,9 +586,8 @@ fn plain_function(in r: R, name: u32) -> bool {
 // `Rewriter::effects`: rewrites each `Ffi[Lib]` instance of row `row_id` to
 // `Ffi$Lib`, or raises its error at `start..end`.
 fn effects(inout r: R, row_id: u32, start: u32, end: u32) {
-    let row = match r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) {
-        Option::Some(x) => x,
-        Option::None => return,
+    let Option::Some(row) = r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) else {
+        return;
     };
     let n = list_len(in r.ast, row.instances);
     let mut realtime = false;
@@ -1648,7 +1644,6 @@ const DECLINE_NONE: u64 = 0;
 const DECLINE_PARSE: u64 = 1;
 const DECLINE_GENERATE: u64 = 2;
 const DECLINE_CALLBACK: u64 = 4;
-const DECLINE_DROP: u64 = 5;
 const DECLINE_COLLISION: u64 = 6;
 const DECLINE_REWRITE: u64 = 7;
 const DECLINE_SLICE_TYPES: u64 = 8;
@@ -1888,12 +1883,12 @@ test {
             == DECLINE_NONE
     }
 
-    fn test_bridge_worker_preserves_storage_declines() -> bool {
+    fn test_bridge_worker_answers_drop_handles() -> bool {
         worker_reason(
             in "fn main() {}",
             in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
         )
-            == DECLINE_DROP
+            == DECLINE_NONE
     }
 }
 
@@ -1906,8 +1901,6 @@ pub fn decline_name(decline: u64) -> Str {
         "generate"
     } else if reason == DECLINE_CALLBACK {
         "retained callback thread affinity could not be proven (E0832)"
-    } else if reason == DECLINE_DROP {
-        "unported-drop"
     } else if reason == DECLINE_COLLISION {
         "collision"
     } else if reason == DECLINE_REWRITE {
@@ -1953,9 +1946,6 @@ fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
     }
     if generate(inout state).msg != NONE {
         return (state, DECLINE_GENERATE);
-    }
-    if unsupported_storage(in state) != UNPORTED_NONE {
-        return (state, DECLINE_DROP);
     }
     (state, DECLINE_NONE)
 }
@@ -2177,11 +2167,13 @@ fn slice_lengths(
         }
     }
     let mut why: u64 = 0;
-    let rows = match expression_type_rows_sites(in source, inout probe, in len_rows, inout why) {
-        Option::Some(r) => r,
-        Option::None => {
-            return DECLINE_SLICE_TYPES +% (why *% DECLINE_KIND_RANGE);
-        },
+    let Option::Some(rows) = expression_type_rows_sites(
+        in source,
+        inout probe,
+        in len_rows,
+        inout why,
+    ) else {
+        return DECLINE_SLICE_TYPES +% (why *% DECLINE_KIND_RANGE);
     };
     len_rows.clear();
     let mut at_site: u64 = 0;
@@ -2249,6 +2241,9 @@ pub fn bridge_lower(
     if check_collisions(inout state, in items).msg != NONE {
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
     }
+    // The handles' drop functions, whose foreign calls the rewrite lowers.
+    let mut ast = ast;
+    append_drops(inout ast, in state);
     let mut len_rows = ChunkSeq::new[u64]();
     let mut lens = ChunkSeq::new[u64]();
     let ready = if has_slice_parameters(in state) {

@@ -14,7 +14,7 @@ identity; checking only the public roots' common proposition `True` would miss
 that error. No recursion, unsafe or partial declaration, project axiom,
 expected-result input, or generated source template is involved.
 
-`crates/vesper-cli-tests/tests/proof_audit_private.rs` compiles the fixed
+[The private replay test](../../../../tests/cli/lean-models/src/audit_private.ves) compiles the fixed
 sources, runs the metadata probe below, and audits both public roots through
 `vesper proof-audit`. The compiled modules
 contain four declarations (two from Left, two from Right, none from Both):

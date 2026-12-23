@@ -1,0 +1,188 @@
+use @vesper-std/fs::{IoError, read, write};
+use @vesper-std/intern::interner_new;
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{Doc, NONE, failed, is_true, item, items, parse, root, unique_field};
+use self::audit_invocations::flag;
+use self::packet_audit::{ACCEPTED, AXIOMS, DENIED, JSON, LEAN, SECONDS, STATUS, THEOREMS, TIMEOUT};
+use self::projection::REPLAYED;
+use self::proof_fields::{NAME, SCOPE, equals, join, number, text, unique};
+use self::proof_io::{Arguments, Runner, arguments, exited, ok, push};
+use self::proof_sources::digest;
+use self::verify_tools::{
+    AUDIT,
+    CHECK,
+    LEAN_VERSION,
+    REJECTED,
+    SCHEMA,
+    SOURCE,
+    VERIFY,
+    VERSION,
+    absent,
+    edit,
+    empty_array,
+    has,
+    run,
+    unchanged,
+};
+
+const KIND: Str = "vesper.format-proof/1";
+const ACCEPT: Str = "kernel_checked";
+const MODEL: Str = "formatter_document_model";
+const SOURCE_HASH: Str = "source_blake3";
+const OUTPUT_HASH: Str = "output_blake3";
+const INPUT_BYTES: Str = "input_bytes";
+const OUTPUT_BYTES: Str = "output_bytes";
+const NODES: Str = "document_nodes";
+const COMMENT_COUNT: Str = "comment_tokens";
+const INPUT_COMMENTS: u64 = 3;
+const MACRO_COMMENTS: u64 = 2;
+const COMMENT: Str = "final 🦀";
+const EDIT: Str = "current 🦀";
+pub const FORMAT: Str = "--format";
+pub const EMIT: Str = "--emit-lean";
+pub const COMMENTS: Str = "Vesper.StylusGenerated.comments_preserved";
+pub const PROJECTION: Str = "Vesper.StylusSafety.projection_narrowing_preserves_disjointness";
+const NAMESPACE: Str = "namespace Vesper.StylusGenerated";
+const WORLD: Str = "world";
+const CHECKED: Str = "checked_source";
+const SEMANTIC: Str = "semantic_checked";
+const REFINEMENT: Str = "rust_renderer_verified";
+const PROGRAM: Str = "program_verified";
+const FORMATTER: Str = "fmt";
+const FORMATTED: Str = "formatted.ves";
+
+pub fn request(in name: Str, in mode: Str) -> Arguments {
+    let mut args = arguments();
+    push(inout args, in VERIFY);
+    push(inout args, in name);
+    push(inout args, in FORMAT);
+    push(inout args, in mode);
+    args
+}
+
+pub fn verify(in config: Runner, in data: Slice[u8], in args: Arguments) -> Option[Captured]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in config.objects.as_str(), in SOURCE);
+    write(in path.as_str(), in data);
+    let output = run(in config, in args, false)?;
+    if unchanged(in config, in SOURCE, in data) {
+        Option::Some(output)
+    } else {
+        Option::None
+    }
+}
+
+pub fn accepted(in config: Runner, in data: Slice[u8], in mode: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = request(in SOURCE, in mode);
+    flag(inout args, in LEAN, in config.lean.as_str());
+    flag(inout args, in TIMEOUT, in SECONDS);
+    let output = verify(in config, in data, in args)?;
+    if ok(in output) {
+        Option::Some(output.stdout_bytes)
+    } else {
+        Option::None
+    }
+}
+
+pub fn refused(in output: Captured) -> bool {
+    let d = parse(in output.stdout_bytes.as_slice());
+    let r = root(in d);
+    exited(in output, 1)
+        && !failed(in d)
+        && equals(in d, r, in STATUS, in REJECTED)
+        && absent(in d, r, in AUDIT)
+        && absent(in d, r, in SOURCE_HASH)
+        && absent(in d, r, in OUTPUT_HASH)
+        && absent(in d, r, in LEAN_VERSION)
+        && absent(in d, r, in NODES)
+        && !has(in output.stdout_bytes.as_slice(), in NAMESPACE)
+}
+
+fn audit(in d: Doc, r: u64) -> bool {
+    let report = unique_field(in d, r, in AUDIT);
+    if !is_true(in d, unique_field(in d, report, in ACCEPTED))
+        || !is_true(in d, unique_field(in d, report, in REPLAYED))
+        || !empty_array(in d, report, in DENIED)
+    {
+        return false;
+    }
+    let claims = unique_field(in d, report, in THEOREMS);
+    let mut names = interner_new();
+    for i in 0..items(in d, claims) {
+        let row = item(in d, claims, i);
+        let name = text(in d, row, in NAME);
+        if !unique(inout names, in name.as_str()) || !empty_array(in d, row, in AXIOMS) {
+            return false;
+        }
+    }
+    names.lookup(in COMMENTS).is_some() && names.lookup(in PROJECTION).is_some()
+}
+
+fn checked(in config: Runner, in data: Slice[u8], comments: u64) -> Option[Doc]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let json = accepted(in config, in data, in JSON)?;
+    let d = parse(in json.as_slice());
+    let r = root(in d);
+    let count = number(in d, r, in NODES);
+    let version = text(in d, r, in LEAN_VERSION);
+    if failed(in d)
+        || !equals(in d, r, in SCHEMA, in KIND)
+        || !equals(in d, r, in STATUS, in ACCEPT)
+        || !equals(in d, r, in SCOPE, in MODEL)
+        || !equals(in d, r, in SOURCE_HASH, in digest(in data).as_str())
+        || number(in d, r, in INPUT_BYTES) != data.len()
+        || count == 0
+        || count == NONE
+        || number(in d, r, in COMMENT_COUNT) != comments
+        || !has(in version.as_bytes(), in VERSION)
+        || !audit(in d, r)
+        || !absent(in d, r, in WORLD)
+        || !absent(in d, r, in CHECKED)
+        || !absent(in d, r, in SEMANTIC)
+        || !absent(in d, r, in REFINEMENT)
+        || !absent(in d, r, in PROGRAM)
+    {
+        return Option::None;
+    }
+    Option::Some(d)
+}
+
+pub fn comments(in config: Runner, in input: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let first = checked(in config, in input, INPUT_COMMENTS)?;
+    let path = join(in config.objects.as_str(), in FORMATTED);
+    write(in path.as_str(), in input);
+    let mut args = arguments();
+    push(inout args, in FORMATTER);
+    push(inout args, in FORMATTED);
+    push(inout args, in JSON);
+    let fmt = run(in config, in args, false)?;
+    if !ok(in fmt) {
+        return Option::None;
+    }
+    let actual = read(in path.as_str());
+    let result = digest(in actual.as_slice());
+    let original = digest(in input);
+    let edited = edit(in input, in COMMENT, in EDIT)?;
+    let second = checked(in config, in edited.as_slice(), INPUT_COMMENTS)?;
+    let changed = text(in second, root(in second), in OUTPUT_HASH);
+    Option::Some(
+        equals(in first, root(in first), in OUTPUT_HASH, in result.as_str())
+            && number(in first, root(in first), in OUTPUT_BYTES) == actual.len()
+            && !equals(in second, root(in second), in SOURCE_HASH, in original.as_str())
+            && !changed.is_empty()
+            && changed.as_str() != result.as_str()
+    )
+}
+
+pub fn macro_case(in config: Runner, in input: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let _ = checked(in config, in input, MACRO_COMMENTS)?;
+    let mut args = arguments();
+    push(inout args, in CHECK);
+    push(inout args, in SOURCE);
+    push(inout args, in JSON);
+    let output = run(in config, in args, false)?;
+    Option::Some(exited(in output, 1) && unchanged(in config, in SOURCE, in input))
+}

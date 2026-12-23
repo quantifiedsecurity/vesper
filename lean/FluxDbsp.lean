@@ -2,9 +2,10 @@ import Std
 
 /-!
 Handwritten exact-integer model, checked by Lean 4.35. This is not an extractor
-or a proof of Rust implementation, bounded arithmetic, compiler or persistence.
+or a proof of the Vesper implementation, bounded arithmetic, compiler or persistence.
 The bilinear identity applies pointwise to join contributions; finite support,
-row semantics and transactional machine execution are validated by Rust tests.
+row semantics and transactional machine execution are checked by the replays
+and the live Kafka test.
 -/
 namespace Vesper.FluxDbsp
 
@@ -53,7 +54,7 @@ A model of a deterministic incremental executor as a step function
 A checkpoint is an encoding of the state after a prefix; restore is a partial
 decoder that accepts every honest encoding (`dec (enc s) = some s`) and is
 transactional: a rejected image leaves the live state unchanged. These are
-statements about this model only, not about the Rust executor, its byte
+statements about this model only, not about the Vesper executor, its byte
 format, the content-addressed store, SimPulse or the cluster protocol.
 -/
 
@@ -196,7 +197,7 @@ theorem copartitioned_join_key {W : Type} [DecidableEq W] (ws : List W) (nodup :
 Again statements about models only: `zsum` sums worker-local or batch Z-sets
 modelled as total functions; `restrict r w f` keeps the rows a routing
 function `r` sends to worker `w`; `run` is the deterministic step fold above.
-Nothing here is a theorem about the Rust spine format, the Quarry sink, the
+Nothing here is a theorem about the durable spine format, the Quarry sink, the
 input log, SimPulse or the cluster protocol.
 -/
 
@@ -293,8 +294,8 @@ theorem channel_replay_reaches_barrier {S I O : Type} (step : S → I → S × O
 ## Live rescaling and the Kafka output fence (wave eight)
 
 Models only: `restrict` and `zsum` as above, lists of records as lists. These
-are not theorems about the Rust migration messages, SimPulse, rskafka or a
-Kafka broker.
+are not theorems about the migration messages, SimPulse, the Kafka client or a
+broker.
 -/
 
 /-- In-band migration: a new worker that sums the parts every old worker
@@ -345,8 +346,8 @@ theorem fenced_publish_exactly_once {R : Type} (committed : List R) (n : Nat) :
 Models only: a routing is a function from rows (or their bins) to workers,
 states are `α → Int`, a Kafka partition is a list of transactions with a
 commit flag, and a `read_committed` reader sees the records of committed
-transactions in log order. These are not theorems about the Rust code, the
-Kafka wire protocol or a broker.
+transactions in log order. These are not theorems about the Vesper code,
+the Kafka wire protocol or a broker.
 -/
 
 /-- A worker none of whose bins change owner in a step holds the same rows

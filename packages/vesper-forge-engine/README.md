@@ -84,6 +84,6 @@ For standalone tests, discover the cases after expansion and check the
 shared module with the `expect_error` cases removed. Restore one selected
 negative case at a time with its original sugar effect ceiling. Report
 the case location in the input file even when expansion moves the
-declaration. The `forge_cli` integration test (`crates/vesper-cli-tests`)
+declaration. The `tests/cli/forge` replay
 checks this with both ordinary type errors and authority violations,
 including filtered runs.

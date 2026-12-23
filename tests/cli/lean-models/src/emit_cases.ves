@@ -1,0 +1,186 @@
+use @vesper-std/bytes::views::split_once;
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{Doc, failed, item, items, parse, root, unique_field};
+use self::audit_invocations::flag;
+use self::emit_sources::{enabled, program};
+use self::emit_witness::{lines, replay, shape, trimmed};
+use self::extract_contracts::fragments;
+use self::format_report::verify;
+use self::proof_fields::{NAME, join, text};
+use self::proof_io::{Runner, arguments, exited, ok, push, runner};
+use self::verify_tools::{SOURCE, failed_case, has};
+
+pub const EMISSION: Str = "verify_extract_emission";
+const FILE: Str = "tests/cli/lean-models/data/emission.golden";
+const EMIT: Str = "emit";
+const FORMAT: Str = "--emit";
+const LEAN: Str = "lean";
+const LEAN_REPORT: Str = "lean-report";
+const RUN: Str = "run";
+const UNOPTIMIZED: Str = "--no-opt";
+const TESTS: Str = "tests";
+const TEST_COUNT: u64 = 92;
+const BOTH: Str = "both";
+const REJECT: Str = "reject";
+const ALLOW_OUTPUT: Str = "allow_output";
+const DIAGNOSTIC: Str = "diagnostic";
+const RUNTIME: Str = "runtime";
+const OPTIMIZED: Str = "runtime_optimized";
+const REPORT: Str = "report";
+const COMPILE: Str = "compile";
+const CODE: Str = "code";
+const PROOF_EXCLUDE: Str = "proof_exclude";
+const COMPARE: Str = "compare";
+const PROOF_ONLY: Str = "proof_only";
+const OMISSION: Str = "omission";
+const TOTALITY: Str = "totality";
+const PROOF_MARK: Str = "-- proof\n";
+const OMITTED_MARK: Str = "-- omitted\n";
+const TOTALITY_MARK: Str = "-- totality\n";
+const CONTRACTS_MARK: Str = "-- contracts\n";
+
+fn invoke(
+    in config: Runner,
+    in source: Slice[u8],
+    in format: Str,
+    optimize: bool,
+) -> Option[Captured] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = arguments();
+    args.explain = true;
+    if format.is_empty() {
+        push(inout args, in RUN);
+    } else {
+        push(inout args, in EMIT);
+        flag(inout args, in FORMAT, in format);
+    }
+    if !optimize {
+        push(inout args, in UNOPTIMIZED);
+    }
+    push(inout args, in SOURCE);
+    verify(in config, in source, in args)
+}
+
+fn sections(in d: Doc, row: u64, in bytes: Slice[u8]) -> Option[bool] {
+    let (end, next) = split_once(in bytes, in TOTALITY_MARK.as_bytes())?;
+    let omitted = text(in d, row, in OMISSION);
+    let rest = bytes[next..bytes.len()];
+    let (split, after) = split_once(in rest, in CONTRACTS_MARK.as_bytes())?;
+    let status = text(in d, row, in TOTALITY);
+    Option::Some(
+        lines(in bytes[0..end], in omitted.as_str(), true)
+            && lines(in rest[0..split], in status.as_str(), true)
+            && trimmed(in rest[after..rest.len()], in "")
+    )
+}
+
+fn report(
+    in config: Runner,
+    in d: Doc,
+    row: u64,
+    in source: Slice[u8],
+    in data: Slice[u8],
+) -> Option[bool] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let (end, start) = split_once(in data, in PROOF_MARK.as_bytes())?;
+    let code = data[0..end];
+    let rest = data[start..data.len()];
+    let (size, next) = split_once(in rest, in OMITTED_MARK.as_bytes())?;
+    let proof = rest[0..size];
+    if !shape(in d, row, in code)?
+        || !shape(in d, row, in proof)?
+        || !fragments(in d, unique_field(in d, row, in CODE), in code, true)
+        || !fragments(in d, unique_field(in d, row, in PROOF_EXCLUDE), in proof, false)
+    {
+        return Option::None;
+    }
+    if enabled(in d, row, in COMPARE) {
+        let output = invoke(in config, in source, in LEAN, false)?;
+        if !ok(in output)
+            || !code.eq(in output.stdout_bytes.as_slice())
+            || !sections(in d, row, in rest[next..rest.len()])?
+        {
+            return Option::None;
+        }
+    }
+    let both = enabled(in d, row, in COMPILE);
+    if both && !replay(in config, in d, row, in code)? {
+        return Option::None;
+    }
+    if both || enabled(in d, row, in PROOF_ONLY) {
+        return replay(in config, in d, row, in proof);
+    }
+    Option::Some(true)
+}
+
+fn emit_case(
+    in config: Runner,
+    in d: Doc,
+    row: u64,
+    in source: Slice[u8],
+    optimize: bool,
+) -> Option[bool] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let expected = text(in d, row, in RUNTIME);
+    if !expected.is_empty() {
+        let runtime = invoke(
+            in config,
+            in source,
+            in "",
+            optimize || enabled(in d, row, in OPTIMIZED),
+        )?;
+        if !ok(in runtime) || !trimmed(in runtime.stdout_bytes.as_slice(), in expected.as_str()) {
+            return Option::None;
+        }
+    }
+    let detailed = enabled(in d, row, in REPORT);
+    let mode = if detailed { LEAN_REPORT } else { LEAN };
+    let output = invoke(in config, in source, in mode, optimize)?;
+    let data = output.stdout_bytes.as_slice();
+    if enabled(in d, row, in REJECT) {
+        let code = text(in d, row, in DIAGNOSTIC);
+        return Option::Some(
+            exited(in output, 1)
+                && (data.is_empty() || enabled(in d, row, in ALLOW_OUTPUT))
+                && (code.is_empty() || has(in output.stderr_bytes.as_slice(), in code.as_str()))
+        );
+    }
+    if !ok(in output) {
+        return Option::None;
+    }
+    if detailed {
+        return report(in config, in d, row, in source, in data);
+    }
+    Option::Some(
+        shape(in d, row, in data)?
+            && (!enabled(in d, row, in COMPILE) || replay(in config, in d, row, in data)?)
+    )
+}
+
+pub fn suite(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let config = match runner(in lean, in compiler, in scratch, true) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let path = join(in repo, in FILE);
+    let contents = read(in path.as_str());
+    let d = parse(in contents.as_slice());
+    let cases = unique_field(in d, root(in d), in TESTS);
+    if failed(in d) || items(in d, cases) != TEST_COUNT {
+        return false;
+    }
+    for i in 0..TEST_COUNT {
+        let row = item(in d, cases, i);
+        let name = text(in d, row, in NAME);
+        let data = match program(in repo, in d, row) {
+            Option::Some(value) => value,
+            Option::None => return failed_case(in name.as_str()),
+        };
+        if !emit_case(in config, in d, row, in data.as_slice(), false).unwrap_or(false)
+            || (enabled(in d, row, in BOTH)
+                && !emit_case(in config, in d, row, in data.as_slice(), true).unwrap_or(false))
+        {
+            return failed_case(in name.as_str());
+        }
+    }
+    true
+}

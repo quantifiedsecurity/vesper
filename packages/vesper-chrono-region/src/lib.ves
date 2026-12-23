@@ -41,6 +41,15 @@ const SA_MASK_AT: u64 = 8;
 // signal another call sent has 0, a larger one (macOS) or a negative one
 // (Linux), which reads as larger.
 const MAX_FAULT_CODE: u64 = 128;
+// Where macOS's AArch64 machine context holds `far` and `esr`, the address and
+// the syndrome of the thread's last exception.
+const MACOS_FAULT_ADDRESS_AT: u64 = 0;
+const MACOS_SYNDROME_AT: u64 = 8;
+// The syndrome's exception class, and the classes of the aborts a program
+// takes: the fetch of an instruction, and a load or store.
+const EXCEPTION_CLASS_SHIFT: u32 = 26;
+const INSTRUCTION_ABORT: u64 = 32;
+const DATA_ABORT: u64 = 36;
 
 const SIG_ERR: u64 = 18446744073709551615;
 const MAP_FAILED: u64 = 18446744073709551615;
@@ -117,9 +126,21 @@ fn slot_address(index: u64) -> u64 {
 // ------------------------------------------------------------- the handler
 
 // Whether `kill`, `raise` or their like sent the signal, not an instruction.
-fn is_sent(info: u64) -> bool eff [Ffi[TrackedSys]] {
+fn is_sent(info: u64, context: u64) -> bool eff [Ffi[TrackedSys]] {
     let code = load(info +% TrackedSys::SI_CODE_AT) & LOW_32_BITS;
-    code == 0 || code > MAX_FAULT_CODE
+    if code == 0 || code > MAX_FAULT_CODE {
+        return true;
+    }
+    if TrackedSys::CHECKS_FAULT_CODE != 0 || load(info +% TrackedSys::SI_ADDR_AT) != 0 {
+        return false;
+    }
+    // macOS gives a sent signal a fault's code and address 0, as an access to
+    // address 0 has. Only the access leaves an abort at 0 in the exception state.
+    let machine = load(context +% TrackedSys::MCONTEXT_POINTER_AT);
+    let syndrome = load(machine +% MACOS_SYNDROME_AT) & LOW_32_BITS;
+    let class = wrapping_shr_u64(syndrome, EXCEPTION_CLASS_SHIFT);
+    load(machine +% MACOS_FAULT_ADDRESS_AT) != 0
+        || (class != INSTRUCTION_ABORT && class != DATA_ABORT)
 }
 
 // Whether the fault is an access to a mapped page that forbids it.
@@ -208,7 +229,7 @@ fn hand_on(sig: i32, info: u64, context: u64, sent: bool) eff [Ffi[TrackedSys], 
 // Async-signal-safe: loads, stores, `memset`, `mprotect`, the earlier handler
 // and, for an earlier default action, `sigaction` and `raise`.
 fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys], Ffi[Chain]] {
-    let sent = is_sent(info);
+    let sent = is_sent(info, context);
     if !sent {
         let address = load(info +% TrackedSys::SI_ADDR_AT);
         if is_protection(sig, info) && !is_fetch(context, address) && service(address) {

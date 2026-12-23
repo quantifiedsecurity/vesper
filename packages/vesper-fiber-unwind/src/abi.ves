@@ -1,0 +1,234 @@
+//! The switch frames of fiber ABI v2 (the layouts of @vesper/fiber-abi's
+//! asm/switch.vasm) and the registers a walk tracks on each, by their DWARF
+//! numbers.
+
+/// System V x86-64.
+pub const ABI_SYSV_X86_64: u64 = 1;
+/// AAPCS64, on Linux and macOS.
+pub const ABI_AARCH64: u64 = 2;
+/// Microsoft x64.
+pub const ABI_WINDOWS_X64: u64 = 3;
+
+/// The bytes of a general register and of a stack word.
+pub const WORD_BYTES: u64 = 8;
+/// The bytes of an xmm register.
+pub const XMM_BYTES: u64 = 16;
+
+// DWARF register numbers of x86-64.
+pub const X86_RBX: u64 = 3;
+pub const X86_RSI: u64 = 4;
+pub const X86_RDI: u64 = 5;
+pub const X86_RBP: u64 = 6;
+pub const X86_RSP: u64 = 7;
+pub const X86_R12: u64 = 12;
+pub const X86_R13: u64 = 13;
+pub const X86_R14: u64 = 14;
+pub const X86_R15: u64 = 15;
+pub const X86_RETURN_ADDRESS: u64 = 16;
+pub const X86_XMM0: u64 = 17;
+// DWARF register numbers of AArch64.
+pub const ARM_X19: u64 = 19;
+pub const ARM_X29: u64 = 29;
+pub const ARM_X30: u64 = 30;
+pub const ARM_SP: u64 = 31;
+pub const ARM_V0: u64 = 64;
+
+/// No register: what an index past the tracked ones names.
+pub const NO_REGISTER: u64 = 18446744073709551615;
+
+// The callee-saved general registers each ABI tracks: rbx rbp r12-r15; x19-x29;
+// rbx rbp rsi rdi r12-r15.
+const SYSV_GENERAL_COUNT: u64 = 6;
+const ARM_GENERAL_COUNT: u64 = 11;
+const WINDOWS_GENERAL_COUNT: u64 = 8;
+// d8-d15, and xmm6-xmm15.
+const ARM_VECTOR_COUNT: u64 = 8;
+const WINDOWS_VECTOR_COUNT: u64 = 10;
+const ARM_FIRST_SAVED_VECTOR: u64 = 8;
+const WINDOWS_FIRST_SAVED_VECTOR: u64 = 6;
+
+// Switch frames: their sizes, and offsets from the saved stack pointer.
+const SYSV_FRAME_BYTES: u64 = 64;
+const ARM_FRAME_BYTES: u64 = 192;
+const WINDOWS_FRAME_BYTES: u64 = 288;
+const SYSV_RETURN_OFFSET: u64 = 56;
+const ARM_RETURN_OFFSET: u64 = 88;
+const WINDOWS_RETURN_OFFSET: u64 = 280;
+const ARM_VECTOR_OFFSET: u64 = 96;
+const WINDOWS_VECTOR_OFFSET: u64 = 48;
+
+pub fn known_abi(abi: u64) -> bool {
+    abi == ABI_SYSV_X86_64 || abi == ABI_AARCH64 || abi == ABI_WINDOWS_X64
+}
+
+pub fn switch_frame_bytes(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_FRAME_BYTES
+    } else if abi == ABI_WINDOWS_X64 {
+        WINDOWS_FRAME_BYTES
+    } else {
+        SYSV_FRAME_BYTES
+    }
+}
+
+/// The offset in a switch frame of the address the switch returns to.
+pub fn return_offset(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_RETURN_OFFSET
+    } else if abi == ABI_WINDOWS_X64 {
+        WINDOWS_RETURN_OFFSET
+    } else {
+        SYSV_RETURN_OFFSET
+    }
+}
+
+pub fn general_count(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_GENERAL_COUNT
+    } else if abi == ABI_WINDOWS_X64 {
+        WINDOWS_GENERAL_COUNT
+    } else {
+        SYSV_GENERAL_COUNT
+    }
+}
+
+pub fn vector_count(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_VECTOR_COUNT
+    } else if abi == ABI_WINDOWS_X64 {
+        WINDOWS_VECTOR_COUNT
+    } else {
+        0
+    }
+}
+
+/// The registers a walk tracks: the general ones first, then the vector ones.
+pub fn register_count(abi: u64) -> u64 {
+    general_count(abi) +% vector_count(abi)
+}
+
+/// How many bytes of a vector register the ABI preserves.
+pub fn vector_bytes(abi: u64) -> u64 {
+    if abi == ABI_WINDOWS_X64 {
+        XMM_BYTES
+    } else {
+        WORD_BYTES
+    }
+}
+
+/// The width of the tracked register at `index`.
+pub fn register_bytes(abi: u64, index: u64) -> u64 {
+    if index < general_count(abi) {
+        WORD_BYTES
+    } else {
+        vector_bytes(abi)
+    }
+}
+
+fn sysv_register(index: u64) -> u64 {
+    match index {
+        0 => X86_RBX,
+        1 => X86_RBP,
+        2 => X86_R12,
+        3 => X86_R13,
+        4 => X86_R14,
+        5 => X86_R15,
+        _ => NO_REGISTER,
+    }
+}
+
+fn windows_register(index: u64) -> u64 {
+    match index {
+        0 => X86_RBX,
+        1 => X86_RBP,
+        2 => X86_RSI,
+        3 => X86_RDI,
+        4 => X86_R12,
+        5 => X86_R13,
+        6 => X86_R14,
+        7 => X86_R15,
+        _ => NO_REGISTER,
+    }
+}
+
+/// The DWARF number of the tracked register at `index`.
+pub fn register_number(abi: u64, index: u64) -> u64 {
+    let general = general_count(abi);
+    if index >= register_count(abi) {
+        NO_REGISTER
+    } else if index >= general {
+        let vector = index -% general;
+        if abi == ABI_AARCH64 {
+            ARM_V0 +% ARM_FIRST_SAVED_VECTOR +% vector
+        } else {
+            X86_XMM0 +% WINDOWS_FIRST_SAVED_VECTOR +% vector
+        }
+    } else if abi == ABI_AARCH64 {
+        ARM_X19 +% index
+    } else if abi == ABI_WINDOWS_X64 {
+        windows_register(index)
+    } else {
+        sysv_register(index)
+    }
+}
+
+/// The index of the tracked register with DWARF number `number`, or
+/// `NO_REGISTER`.
+pub fn register_index(abi: u64, number: u64) -> u64 {
+    for index in 0..register_count(abi) {
+        if register_number(abi, index) == number {
+            return index;
+        }
+    }
+    NO_REGISTER
+}
+
+/// The offset in a switch frame of the tracked register at `index`.
+pub fn saved_offset(abi: u64, index: u64) -> u64 {
+    let general = general_count(abi);
+    if index >= general {
+        let vector = index -% general;
+        if abi == ABI_AARCH64 {
+            return ARM_VECTOR_OFFSET +% vector *% WORD_BYTES;
+        }
+        return WINDOWS_VECTOR_OFFSET +% vector *% XMM_BYTES;
+    }
+    if abi == ABI_AARCH64 {
+        return index *% WORD_BYTES;
+    }
+    if abi == ABI_WINDOWS_X64 {
+        // rbx rbp rsi rdi r12 r13 r14 r15.
+        return match index {
+            0 => 264,
+            1 => 272,
+            2 => 248,
+            3 => 256,
+            4 => 240,
+            5 => 232,
+            6 => 224,
+            _ => 216,
+        };
+    }
+    // rbx rbp r12 r13 r14 r15.
+    match index {
+        0 => 40,
+        1 => 48,
+        2 => 32,
+        3 => 24,
+        4 => 16,
+        _ => 8,
+    }
+}
+
+pub fn stack_register(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 { ARM_SP } else { X86_RSP }
+}
+
+/// The DWARF column of the return address.
+pub fn return_register(abi: u64) -> u64 {
+    if abi == ABI_AARCH64 {
+        ARM_X30
+    } else {
+        X86_RETURN_ADDRESS
+    }
+}

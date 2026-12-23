@@ -741,4 +741,46 @@ theorem verified_parser [DecidableEq N] (start : N) (eof : T) (rows : List (Row 
 
 end LL
 
+namespace Classification
+
+inductive IntWidth where
+  | i8 | i16 | i32 | i64 | i128
+  | u8 | u16 | u32 | u64 | u128
+  deriving DecidableEq, Repr
+
+def IntWidth.bits : IntWidth → Nat
+  | .i8 | .u8 => 8
+  | .i16 | .u16 => 16
+  | .i32 | .u32 => 32
+  | .i64 | .u64 => 64
+  | .i128 | .u128 => 128
+
+def IntWidth.isSigned : IntWidth → Bool
+  | .i8 | .i16 | .i32 | .i64 | .i128 => true
+  | .u8 | .u16 | .u32 | .u64 | .u128 => false
+
+/-- The range rule for a negated literal: signed widths admit magnitudes up to
+and including `2 ^ (b - 1)`, unsigned widths only zero. -/
+def fitsNegatedLiteral (w : IntWidth) (magnitude : Nat) : Bool :=
+  if w.isSigned then
+    decide (magnitude ≤ 2 ^ (w.bits - 1))
+  else
+    decide (magnitude = 0)
+
+def inRange (w : IntWidth) (val : Int) : Prop :=
+  if w.isSigned then
+    -((2 ^ (w.bits - 1) : Nat) : Int) ≤ val ∧ val < ((2 ^ (w.bits - 1) : Nat) : Int)
+  else
+    0 ≤ val ∧ val < ((2 ^ w.bits : Nat) : Int)
+
+theorem negated_int_classification_iff (w : IntWidth) (magnitude : Nat) :
+    fitsNegatedLiteral w magnitude = true ↔ inRange w (-(magnitude : Int)) := by
+  have hHalf : 0 < 2 ^ (w.bits - 1) := Nat.two_pow_pos (w.bits - 1)
+  have hFull : 0 < 2 ^ w.bits := Nat.two_pow_pos w.bits
+  cases hs : w.isSigned <;>
+    simp only [fitsNegatedLiteral, inRange, hs, Bool.false_eq_true, ↓reduceIte,
+      decide_eq_true_eq] <;> omega
+
+end Classification
+
 end Vesper.GrammarNonMalleability

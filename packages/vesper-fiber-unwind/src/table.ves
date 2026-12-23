@@ -1,0 +1,159 @@
+//! Where a walk finds unwind information: `.eh_frame` for generated functions,
+//! and, when asked for, the running executable's own tables.
+
+use @vesper/fiber-abi::fiber_main;
+use self::cfi::{Fde, Section, frame_index, section_new};
+use self::host::{FORMAT_NONE, Host, compact_host, load_host, load_image, no_host, windows_host};
+
+/// A function range is empty, wraps the address space or overlaps another.
+pub const TABLE_BAD_RANGE: u64 = 1;
+/// The `.eh_frame` bytes are malformed.
+pub const TABLE_BAD_FRAME: u64 = 2;
+
+/// One generated function with unwind information.
+pub copy struct Function {
+    start: u64,
+    length: u64,
+}
+
+pub fn function(start: u64, length: u64) -> Function {
+    Function { start, length }
+}
+
+pub struct Table {
+    generated: Section,
+    entries: ChunkSeq[Fde],
+    functions: ChunkSeq[Function],
+    host: Host,
+    /// The address of the fiber's main function, where a fiber's stack ends; 0
+    /// when the table does not know it.
+    fiber_main: u64,
+}
+
+/// A table of the functions `functions`, whose FDEs, with absolute addresses,
+/// are in `eh_frame`. Returns a `TABLE_` constant for a bad range or frame.
+pub fn table_new(
+    address: u64,
+    in eh_frame: Slice[u8],
+    in functions: Slice[Function],
+) -> Result[Table, u64] {
+    let mut kept = ChunkSeq::new[Function]();
+    for i in 0..functions.len() {
+        let added = match functions.try_get(i) {
+            Option::Some(found) => found,
+            Option::None => Function { start: 0, length: 0 },
+        };
+        let end = added.start +% added.length;
+        if added.length == 0 || end < added.start {
+            return Result::Err(TABLE_BAD_RANGE);
+        }
+        for j in 0..kept.len() {
+            match kept.try_get(j) {
+                Option::Some(other) => {
+                    if added.start < other.start +% other.length && other.start < end {
+                        return Result::Err(TABLE_BAD_RANGE);
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        kept.push(added);
+    }
+    let generated = section_new(address, in eh_frame);
+    let entries = match frame_index(in generated) {
+        Option::Some(found) => found,
+        Option::None => return Result::Err(TABLE_BAD_FRAME),
+    };
+    Result::Ok(Table { generated, entries, functions: kept, host: no_host(), fiber_main: 0 })
+}
+
+/// A table with no generated functions.
+pub fn table_empty() -> Table {
+    let empty = ChunkSeq::new[u8]();
+    Table {
+        generated: section_new(0, in empty.as_slice()),
+        entries: ChunkSeq::new[Fde](),
+        functions: ChunkSeq::new[Function](),
+        host: no_host(),
+        fiber_main: 0,
+    }
+}
+
+/// Add this executable's unwind tables. Generated functions take precedence.
+/// False when the tables cannot be read.
+pub fn table_with_host(inout table.{fiber_main, host}: Table) -> bool
+    eff [Ffi[UnwindSys], Ffi[Switch]] {
+    match load_host() {
+        Option::Some(host) => {
+            table.host = host;
+            table.fiber_main = fiber_main();
+            true
+        },
+        Option::None => false,
+    }
+}
+
+/// Add the tables of the image of `format` (a `FORMAT_` constant) mapped at
+/// `base`, another module of this process. False when they cannot be read.
+pub fn table_with_image(inout table.{host}: Table, format: u64, base: u64) -> bool
+    eff [Ffi[UnwindSys]] {
+    match load_image(format, base) {
+        Option::Some(host) => {
+            table.host = host;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+/// Add Darwin tables given as bytes (`compact_host`). False when the
+/// `__eh_frame` is malformed.
+pub fn table_with_compact(
+    inout table.{host}: Table,
+    base: u64,
+    text_low: u64,
+    text_high: u64,
+    in unwind_info: Slice[u8],
+    eh_address: u64,
+    in eh_frame: Slice[u8],
+) -> bool {
+    match compact_host(base, text_low, text_high, in unwind_info, eh_address, in eh_frame) {
+        Option::Some(host) => {
+            table.host = host;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+/// Add Windows tables given as bytes (`windows_host`).
+pub fn table_with_windows(
+    inout table.{host}: Table,
+    base: u64,
+    text_low: u64,
+    text_high: u64,
+    in functions: Slice[u8],
+    data_address: u64,
+    in data: Slice[u8],
+) {
+    table.host = windows_host(base, text_low, text_high, in functions, data_address, in data);
+}
+
+pub fn table_has_host(in table: Table) -> bool {
+    table.host.format != FORMAT_NONE
+}
+
+/// The generated function whose code holds `pc`.
+pub fn function_at(in table: Table, pc: u64) -> Option[Function] {
+    for i in 0..table.functions.len() {
+        match table.functions.try_get(i) {
+            Option::Some(found) => {
+                if pc >= found.start && pc -% found.start < found.length {
+                    return Option::Some(found);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}

@@ -1,0 +1,105 @@
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+};
+
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const RUN: Str = "run";
+const EMIT: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const OUTPUT: Str = "-o";
+const LEAN: Str = "lean";
+pub const BUNDLE: Str = "bundle";
+const FORGE: Str = "forge";
+const PACKAGE: Str = "--package";
+const CALLER: Str = "@test/forge";
+const GRANTS: Str = "--policy";
+const WASM: Str = "wasm";
+const HELP: Str = "--help";
+pub const POLICY: Str = "policy.json";
+
+pub copy enum Command {
+    Check,
+    Diagnostics,
+    Run,
+    Lean,
+    StreamLean,
+    Granted,
+    Denied,
+    Help,
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn forge(inout spec.{process}: CommandSpec, in file: Str) -> bool {
+    arg(inout spec, in FORGE)
+        && arg(inout spec, in CHECK)
+        && arg(inout spec, in file)
+        && arg(inout spec, in PACKAGE)
+        && arg(inout spec, in CALLER)
+}
+
+fn arguments(inout spec.{process}: CommandSpec, command: Command, in file: Str) -> bool {
+    match command {
+        Command::Check => arg(inout spec, in CHECK) && arg(inout spec, in file),
+        Command::Diagnostics =>
+            arg(inout spec, in CHECK) && arg(inout spec, in file) && arg(inout spec, in JSON),
+        Command::Run => arg(inout spec, in RUN) && arg(inout spec, in file),
+        Command::StreamLean =>
+            arg(inout spec, in EMIT)
+                && arg(inout spec, in file)
+                && arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in LEAN),
+        Command::Lean =>
+            arg(inout spec, in EMIT)
+                && arg(inout spec, in file)
+                && arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in LEAN)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in BUNDLE),
+        Command::Granted =>
+            forge(inout spec, in file) && arg(inout spec, in GRANTS) && arg(inout spec, in POLICY),
+        Command::Denied => forge(inout spec, in file),
+        Command::Help =>
+            arg(inout spec, in FORGE) && arg(inout spec, in WASM) && arg(inout spec, in HELP),
+    }
+}
+
+pub fn invoke(
+    in compiler: Str,
+    in dir: Str,
+    command: Command,
+    in file: Str,
+    success: bool,
+) -> Option[Captured] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !arguments(inout spec, command, in file) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated && (status.code == 0) == success {
+            return Option::Some(output);
+        }
+    }
+    Option::None
+}

@@ -1,0 +1,98 @@
+// The record set of a Produce batch: records in the v2 record format,
+// compressed, and framed for a producer without an identity.
+use self::{EMPTY_BATCH, SEQUENCE_MAX, ZSTD_ENCODE};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::gzip_encode as kw_gzip_encode;
+use @vesper/flux-compression::lz4::encode_frame as kw_lz4_encode;
+use @vesper/flux-compression::snappy::encode_xerial as kw_snappy_encode;
+use @vesper/flux-compression::zstd::zstd_encode as kw_zstd_encode;
+use @vesper/flux-records::batch_frame as kw_batch_frame;
+use @vesper/flux-records::kafka_wire::encode_records as kw_encode_records;
+use @vesper/flux-wire::KwErr;
+use self::records::{GZIP, LZ4, SNAPPY, ZSTD};
+
+const NO_CODEC: i64 = 0;
+// Words per record of `meta`: timestamp, key length, value length and header
+// count. A length of -1 is null. `sizes` holds two words a header, the key and
+// value lengths, and `data` the key, value and header bytes in that order.
+const META_WORDS: u64 = 4;
+const WORDS_PER_HEADER: u64 = 2;
+// Encoded bytes a record takes at most beyond its key, value and header
+// bytes: six varints of ten bytes and the attributes byte, and two varints
+// per header.
+const RECORD_OVERHEAD: u64 = 61;
+const HEADER_OVERHEAD: u64 = 20;
+
+fn pack(codec: i64, sink raw: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    if codec == NO_CODEC {
+        return raw;
+    }
+    if codec == GZIP {
+        return kw_gzip_encode(in raw.as_slice());
+    }
+    if codec == SNAPPY {
+        return kw_snappy_encode(in raw.as_slice());
+    }
+    if codec == LZ4 {
+        return kw_lz4_encode(in raw.as_slice());
+    }
+    if codec != ZSTD {
+        Fail::raise(KwErr::InvalidFrame);
+    }
+    handle Fail[CompressionError] in {
+        kw_zstd_encode(in raw.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Fail::raise(KwErr::WireProtocol(ZSTD_ENCODE)),
+    }
+}
+
+// The compressed records, offset deltas from 0; nothing for no records.
+pub fn records_payload(
+    in data: Slice[u8],
+    in meta: Slice[i64],
+    in sizes: Slice[i64],
+    codec: i64,
+    base_ts: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let count = meta.len() / META_WORDS;
+    let mut raw = ChunkSeq::new[u8]();
+    if count == 0 {
+        return raw;
+    }
+    let headers = sizes.len() / WORDS_PER_HEADER;
+    raw.resize(data.len() +% count *% RECORD_OVERHEAD +% headers *% HEADER_OVERHEAD, 0);
+    let size = kw_encode_records(
+        in data,
+        in meta,
+        in sizes,
+        count,
+        base_ts,
+        inout raw.as_slice_mut(),
+    );
+    if size > raw.len() {
+        Fail::raise(KwErr::WireOverflow);
+    }
+    raw.truncate(size);
+    pack(codec, sink raw)
+}
+
+// A v2 batch of the records, for a producer without an identity.
+pub fn records_batch(
+    in data: Slice[u8],
+    in meta: Slice[i64],
+    in sizes: Slice[i64],
+    codec: i64,
+    base_ts: i64,
+    max_ts: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    let count = meta.len() / META_WORDS;
+    if count == 0 {
+        Fail::raise(KwErr::WireProtocol(EMPTY_BATCH));
+    }
+    if count > wrapping_u64(SEQUENCE_MAX) {
+        Fail::raise(KwErr::WireOverflow);
+    }
+    let payload = records_payload(in data, in meta, in sizes, codec, base_ts);
+    kw_batch_frame(in payload.as_slice(), codec, wrapping_i64(count), base_ts, max_ts, -1, -1, -1)
+}

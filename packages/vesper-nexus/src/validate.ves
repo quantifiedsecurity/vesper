@@ -41,7 +41,6 @@ use self::module::{
     MAX_MODULE_LOCALS,
     Module,
     NON_NULL_TYPED,
-    NO_START,
     NULLABLE_CONT,
     NULLABLE_REF_TYPE,
     REF,
@@ -59,13 +58,16 @@ use self::module::{
     function_heap_type,
     function_ref,
     indexed_heap,
+    known,
     mapped_kind,
+    mapped_type,
     non_null,
     operand_type,
     plan_types,
     ref_kind,
     subtype,
     table_at,
+    translated,
     type_at,
     type_map,
     unpacked,
@@ -121,6 +123,7 @@ use self::ops::{
     MEM_INIT,
     MEM_SIZE,
     MISC_PREFIX,
+    NEVER_IN_BOUNDS,
     NOP,
     REF_AS_NON_NULL,
     REF_CAST,
@@ -260,11 +263,12 @@ pub fn append_callbacks(
     let mut next = owner.tables.len();
     for i in 0..guest.tables.len() {
         let t = table_at(in guest.tables.as_slice(), i);
-        if t.owner == NO_START {
-            mapping.table_slots.push(next);
-            next = next +% 1;
-        } else {
-            mapping.table_slots.push(t.owner);
+        match t.owner {
+            Option::Some(owner) => mapping.table_slots.push(owner),
+            Option::None => {
+                mapping.table_slots.push(next);
+                next = next +% 1;
+            }
         }
     }
     let mut mapped = type_map(
@@ -286,14 +290,12 @@ pub fn append_callbacks(
     for i in 0..guest.functions.len() {
         let mut f = function_at(in guest, i);
         if i < aliases.len() {
-            let slot = aliases.try_get(i).unwrap_or(NO_START);
-            let pc = program.starts.try_get(slot).unwrap_or(NO_START);
-            require(pc != NO_START);
-            mapping.imported.push(pc);
+            let slot = known(aliases.try_get(i));
+            mapping.imported.push(known(program.starts.try_get(slot)));
         } else {
             f.base = f.base +% base;
         }
-        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
+        f.signature.canonical = translated(in mapped.as_slice(), f.signature.canonical);
         // Keep private tuple result kinds available to the host ABI.
         let result_offset = owner.type_values.len();
         f.signature.returns.pos = f.signature.returns.pos +% result_offset;
@@ -335,19 +337,18 @@ pub fn append_callbacks(
         {
             Fail::raise(LINK_ERROR);
         } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
-            let kind = mapped.try_get(inst.arg).unwrap_or(NO_START);
-            if kind == NO_START {
-                Fail::raise(LINK_ERROR);
+            match mapped_type(in mapped.as_slice(), inst.arg) {
+                Option::Some(kind) => inst.arg = kind,
+                Option::None => Fail::raise(LINK_ERROR),
             }
-            inst.arg = kind;
-            inst.height = mapping.table_slots.try_get(inst.height).unwrap_or(NO_START);
+            inst.height = known(mapping.table_slots.try_get(inst.height));
         } else if op == TABLE_GET
             || op == TABLE_SET
             || (op == MISC_PREFIX && inst.arg >= TABLE_COPY && inst.arg <= TABLE_FILL)
         {
-            inst.height = mapping.table_slots.try_get(inst.height).unwrap_or(NO_START);
+            inst.height = known(mapping.table_slots.try_get(inst.height));
             if op == MISC_PREFIX && inst.arg == TABLE_COPY {
-                inst.end = mapping.table_slots.try_get(inst.end).unwrap_or(NO_START);
+                inst.end = known(mapping.table_slots.try_get(inst.end));
             }
         } else if op == RESUME
             || op == SUSPEND
@@ -402,7 +403,8 @@ copy struct Frame {
 }
 
 pub copy struct Catch {
-    identity: u64,
+    // The tag an arm handles; an exception arm with none handles every tag.
+    identity: Option[u64],
     opener: u64,
     base: u64,
     refer: bool,
@@ -595,7 +597,7 @@ pub fn link_program(
         || provider.seed.objects.len() > 0
         || provider.imported_memory
         || (provider.memory && !module.shared_memory)
-        || provider.start != NO_START
+        || provider.start.is_some()
         || (provider.tables.len() > 0 && provider.functions.len() > 0)
         || provider.segments.len() > 0
         || provider.element_segments.len() > 0
@@ -638,8 +640,9 @@ pub fn link_program(
     require(offset +% provider.locals.len() <= MAX_MODULE_LOCALS);
     module.locals.extend(in provider.locals.as_slice());
     let mut starts = ChunkSeq::new[u64]();
+    // Each import's start is filled in once the provider's code is known.
     for i in 0..aliases.len() {
-        starts.push(NO_START);
+        starts.push(0);
     }
     for i in aliases.len()..first_private {
         starts.push(program.code.len());
@@ -670,7 +673,7 @@ pub fn link_program(
         f.base = f.base +% offset;
         // A returned reference can enter a consumer table. Type indices
         // from the provider have no meaning at a consumer call_indirect.
-        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
+        f.signature.canonical = translated(in mapped.as_slice(), f.signature.canonical);
         module.functions.push(f);
     }
     starts.extend(in program.starts.as_slice());
@@ -688,12 +691,11 @@ pub fn link_program(
     // Each import retains its own declared type and points at its
     // library's validated code and locals, including repeated imports.
     for i in 0..aliases.len() {
-        let target = first_private +% aliases.try_get(i).unwrap_or(NO_START);
+        let target = first_private +% known(aliases.try_get(i));
         let mut f = function_at(in module, i);
         f.base = function_at(in module, target).base;
         module.functions.try_set(i, f);
-        let pc = program.starts.try_get(target).unwrap_or(NO_START);
-        require(pc != NO_START);
+        let pc = known(program.starts.try_get(target));
         program.starts.try_set(i, pc);
     }
     program
@@ -707,7 +709,7 @@ fn tag_at(in module: Module, index: u64) -> Tag eff [Fail[u64]] {
 }
 
 fn yield_payload(in module: Module, t: Tag) -> Cursor eff [Fail[u64]] {
-    let sig = type_at(in module.types.as_slice(), t.signature);
+    let sig = type_at(in module.types.as_slice(), known(t.signature));
     for i in 0..sig.arity {
         require(scalar(module.type_values.try_get(sig.params -% sig.base +% i).unwrap_or(EMPTY)));
     }
@@ -736,12 +738,12 @@ fn catch_list(
         let mut payload = Cursor { pos: 0, end: 0 };
         let identity = if kind == CATCH_TAG || kind == CATCH_REF {
             let t = tag_at(in module, index(in bytes, inout c));
-            let sig = type_at(in module.types.as_slice(), t.signature);
+            let sig = type_at(in module.types.as_slice(), known(t.signature));
             payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
-            t.identity
+            Option::Some(t.identity)
         } else {
             require(kind == CATCH_ALL || kind == CATCH_ALL_REF);
-            NO_START
+            Option::None
         };
         let target = frame(in scopes, index(in bytes, inout c));
         let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
@@ -802,7 +804,7 @@ fn memarg(
     inst.arg = address(in bytes, inout c, inst.index_kind);
     let width = wrapping_shl_u64(1, wrapping_u32(max_align));
     if inst.arg > limit || width > limit -% inst.arg {
-        inst.end = NO_START;
+        inst.end = NEVER_IN_BOUNDS;
     }
 }
 
@@ -1171,7 +1173,7 @@ fn validate_function(
             inst.end = scope.catches;
             if op == THROW {
                 let t = tag_at(in module, index(in bytes, inout c));
-                let sig = type_at(in module.types.as_slice(), t.signature);
+                let sig = type_at(in module.types.as_slice(), known(t.signature));
                 let payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
                 take_group(in bytes, in module, inout state.values, scope, payload);
                 inst.arg = t.identity;
@@ -1380,7 +1382,7 @@ fn validate_function(
                 require(target.handler && opening.op != LOOP);
                 require(matches_group(in bytes, in module, payload, target.outputs));
                 handlers.push(Catch {
-                    identity,
+                    identity: Option::Some(identity),
                     opener: target.opener,
                     base: target.base,
                     refer: false,
@@ -1425,12 +1427,13 @@ fn validate_function(
                             && target.result != YIELD_RESULTS
                     );
                     if by_ref {
-                        require(target.canonical <= widen_u64(TYPE_INDEX_MASK));
+                        let canonical = known(target.canonical);
+                        require(canonical <= widen_u64(TYPE_INDEX_MASK));
                         take_as(
                             in module,
                             inout state.values,
                             scope,
-                            TYPED_FUNC | wrapping_u8(target.canonical),
+                            TYPED_FUNC | wrapping_u8(canonical),
                         );
                     } else {
                         inst.height = index(in bytes, inout c);
@@ -1438,7 +1441,7 @@ fn validate_function(
                         require(subtype(t.kind, FUNCREF));
                         let _ = take(inout state.values, scope, t.index_kind);
                     }
-                    inst.arg = target.canonical;
+                    inst.arg = known(target.canonical);
                     target
                 } else {
                     function_at(in module, inst.arg -% module.imports.len()).signature

@@ -1,0 +1,209 @@
+// Drives the worker of examples/continuation_fission_batch.ves as a Pulse
+// worker does: the mailbox it fills, the tickets it issues and the cleanup
+// step it leaves, held in an escrow cell until every ticket has completed.
+use @vesper/pulse-native::{
+    EscrowPool,
+    ReapToken,
+    Tick,
+    escrow_admit,
+    escrow_claim,
+    escrow_complete_at,
+    escrow_detach,
+    escrow_prepare,
+    escrow_reap_done,
+    escrow_reserve,
+    escrow_tick,
+};
+
+const TICKETS: u64 = 2;
+const WORD_BYTES: u64 = 8;
+// The mailbox: the packet's address, the cleanup step, then the packet.
+const MAILBOX_PACKET: u64 = 0;
+const MAILBOX_STEP: u64 = 8;
+const MAILBOX_STORAGE: u64 = 16;
+// The packet: the number of tickets, then a ticket id and a page per ticket.
+const PACKET_COUNT: u64 = 0;
+const PACKET_CAPTURES: u64 = 8;
+const CAPTURE_BYTES: u64 = 16;
+const CAPTURE_PAGE: u64 = 8;
+const MAILBOX_WORDS: u64 = 7;
+const UNUSED: u64 = 18446744073709551615;
+const TICKET_ID: u64 = 7;
+const SUCCESS: u64 = 42;
+const FIRST_RESULT: u64 = 91;
+const POOL_ID: u64 = 1;
+
+const PASSED: u64 = 0;
+const FAILED_INLINE: u64 = 1;
+const FAILED_POOL: u64 = 2;
+const FAILED_RESULT: u64 = 3;
+const FAILED_MAILBOX: u64 = 4;
+const FAILED_CAPTURES: u64 = 5;
+const FAILED_TICKETS: u64 = 6;
+const FAILED_CLAIM: u64 = 7;
+const FAILED_COMPLETION: u64 = 8;
+const FAILED_REAP: u64 = 9;
+const FAILED_FAULT: u64 = 10;
+
+fn load_word(address: u64) -> u64 eff [Ffi[FissionHost]] {
+    let mut value = 0u64;
+    let _ = FissionHost::load(inout value, address, WORD_BYTES);
+    value
+}
+
+fn store_word(address: u64, value: u64) eff [Ffi[FissionHost]] {
+    let _ = FissionHost::store(address, in value, WORD_BYTES);
+}
+
+fn flag(on: bool) -> u64 {
+    if on { 1 } else { 0 }
+}
+
+// The mailbox as the worker left it: empty without tickets, else the packet in
+// place, a cleanup step and the captures of each issued ticket, last first.
+fn check_mailbox(mailbox: u64, count: u64) -> u64 eff [Ffi[FissionHost]] {
+    let storage = mailbox +% MAILBOX_STORAGE;
+    let packet = load_word(mailbox +% MAILBOX_PACKET);
+    let step = load_word(mailbox +% MAILBOX_STEP);
+    if count == 0 {
+        if packet != 0 || step != 0 {
+            return FAILED_MAILBOX;
+        }
+    } else if packet != storage || step == 0 {
+        return FAILED_MAILBOX;
+    }
+    for i in 0..TICKETS {
+        let capture = storage +% PACKET_CAPTURES +% i *% CAPTURE_BYTES;
+        let (id, page) = if i < count {
+            (TICKET_ID, count -% i -% 1)
+        } else {
+            (UNUSED, UNUSED)
+        };
+        if load_word(capture) != id || load_word(capture +% CAPTURE_PAGE) != page {
+            return FAILED_CAPTURES;
+        }
+    }
+    if load_word(storage +% PACKET_COUNT) != count {
+        return FAILED_CAPTURES;
+    }
+    PASSED
+}
+
+// Complete the tickets of a detached cell one at a time: the pool holds the
+// cell until the last, then hands back its step with the first result.
+fn drain(inout pool: EscrowPool, token: ReapToken, mailbox: u64, count: u64, reverse: bool) -> u64
+    eff [Fail[RuntimeError], Ffi[Cleanup], Ffi[FissionHost]] {
+    for i in 0..count {
+        match escrow_tick(inout pool) {
+            Tick::Pending => {},
+            _ => return FAILED_REAP,
+        }
+        let index = if reverse { count -% i -% 1 } else { i };
+        if !escrow_complete_at(inout pool, token, index, FIRST_RESULT +% index)
+            || escrow_complete_at(inout pool, token, index, 0)
+        {
+            return FAILED_COMPLETION;
+        }
+    }
+    match escrow_tick(inout pool) {
+        Tick::Run(reap) => {
+            if reap.step != mailbox || reap.argument != FIRST_RESULT {
+                return FAILED_REAP;
+            }
+            Cleanup::call_step(load_word(mailbox +% MAILBOX_STEP), mailbox +% MAILBOX_STORAGE);
+            escrow_reap_done(inout pool, sink reap, true);
+        },
+        _ => return FAILED_REAP,
+    }
+    match escrow_tick(inout pool) {
+        Tick::Idle => PASSED,
+        _ => FAILED_REAP,
+    }
+}
+
+fn batch(early: bool, late: bool, reverse: bool, mailbox: u64) -> u64
+    eff [Fail[RuntimeError], Ffi[Cleanup], Ffi[FissionHost], Ffi[FissionWorker]] {
+    let count = if early {
+        1u64
+    } else if late {
+        TICKETS
+    } else {
+        0u64
+    };
+    let expected = if count == 0 { SUCCESS } else { 0u64 };
+    if FissionWorker::vesper_pulse_example(flag(early), flag(late), 0) != expected {
+        return FAILED_INLINE;
+    }
+    let bytes = MAILBOX_WORDS *% WORD_BYTES;
+    let mut pool = match escrow_admit(POOL_ID, bytes, 1, bytes, TICKETS) {
+        Option::Some(pool) => pool,
+        Option::None => return FAILED_POOL,
+    };
+    let reservation = match escrow_reserve(inout pool, mailbox, TICKETS) {
+        Option::Some(reservation) => reservation,
+        Option::None => return FAILED_POOL,
+    };
+    store_word(mailbox +% MAILBOX_PACKET, 0);
+    store_word(mailbox +% MAILBOX_STEP, 0);
+    for word in (MAILBOX_STORAGE / WORD_BYTES)..MAILBOX_WORDS {
+        store_word(mailbox +% word *% WORD_BYTES, UNUSED);
+    }
+    store_word(mailbox +% MAILBOX_STORAGE +% PACKET_COUNT, 0);
+    if FissionWorker::vesper_pulse_example(flag(early), flag(late), mailbox) != expected {
+        return FAILED_RESULT;
+    }
+    let checked = check_mailbox(mailbox, count);
+    if checked != PASSED {
+        return checked;
+    }
+    let (lease, token) = escrow_prepare(inout pool, sink reservation, count);
+    if token.operations != count || escrow_complete_at(inout pool, token, count, 0) {
+        return FAILED_TICKETS;
+    }
+    if count == 0 {
+        return match escrow_claim(inout pool, sink lease) {
+            Option::None => match escrow_tick(inout pool) {
+                Tick::Idle => PASSED,
+                _ => FAILED_REAP,
+            },
+            Option::Some(held) => {
+                escrow_detach(inout pool, sink held);
+                FAILED_CLAIM
+            },
+        };
+    }
+    match escrow_claim(inout pool, sink lease) {
+        Option::Some(held) => escrow_detach(inout pool, sink held),
+        Option::None => return FAILED_CLAIM,
+    }
+    drain(inout pool, token, mailbox, count, reverse)
+}
+
+fn every_batch() -> u64
+    eff [Fail[RuntimeError], Ffi[Cleanup], Ffi[FissionHost], Ffi[FissionWorker]] {
+    let mailbox = FissionHost::calloc(MAILBOX_WORDS, WORD_BYTES);
+    if mailbox == 0 {
+        return FAILED_POOL;
+    }
+    for early in 0..2u64 {
+        for late in 0..2u64 {
+            for reverse in 0..2u64 {
+                let failed = batch(early != 0, late != 0, reverse != 0, mailbox);
+                if failed != PASSED {
+                    return failed;
+                }
+            }
+        }
+    }
+    FissionHost::free(mailbox);
+    PASSED
+}
+
+pub fn main() -> u64 eff [Ffi[Cleanup], Ffi[FissionHost], Ffi[FissionWorker]] {
+    handle Fail[RuntimeError] in {
+        every_batch()
+    } with {
+        return code => code,
+        raise(_, _) => FAILED_FAULT,
+    }
+}

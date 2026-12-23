@@ -48,6 +48,7 @@ use @vesper/check-data::types::{
     Vars,
     default_type,
     has_option_args,
+    is_packed_args,
     substitute,
     substitute_row,
     types_new,
@@ -284,13 +285,13 @@ pub const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
 const X_STRUCT: u8 = 4;
 const X_INDEX: u8 = 6;
-const X_UNARY: u8 = 7;
+pub const X_UNARY: u8 = 7;
 pub const X_BINARY: u8 = 8;
 const X_ASSIGN: u8 = 9;
 pub const X_BLOCK: u8 = 10;
 const X_TRY: u8 = 12;
 pub const X_IF: u8 = 13;
-const X_MATCH: u8 = 14;
+pub const X_MATCH: u8 = 14;
 const X_LOOP: u8 = 15;
 const X_FOR: u8 = 16;
 const X_RANGE: u8 = 17;
@@ -445,6 +446,7 @@ enum UpdateError: _ {
     Invalid = 0,
     Type = 1,
     Linear = 2,
+    Missing = 3,
 }
 
 copy struct UpdateFault {
@@ -2198,7 +2200,7 @@ fn check_region_item(inout tc: Tc, in a: Ast, arg: u64, want: u32, method: u32) 
     }
 }
 
-fn find_constant(in a: Ast, name: u32) -> Option[FnR] {
+pub fn find_constant(in a: Ast, name: u32) -> Option[FnR] {
     let f = find_fn(in a, name)?;
     if f.constant {
         Option::Some(f)
@@ -4384,6 +4386,26 @@ fn check_fn_call_preset(
     checked
 }
 
+// A span row whose start is at or past this is not an expression's type: it names an expression
+// that hands a packed `Option` to generic code. No key of a checked expression reaches it.
+pub const UNPACK_ROW: u64 = 4611686018427387904;
+
+// Records `e` when it hands the packed `Option` of type `at` to `pm`, a generic function's
+// `Option[..]` parameter that only reads it. The record is a span row, so that it outlives the
+// scratch arena of the function being checked.
+fn record_unpack(inout tc.{names, spans, types, world.k.option}: Tc, pm: Pm, at: u32, e: Ex) {
+    let node = tc.types.node(pm.ty);
+    if (pm.pass == TyPass::In || pm.pass == TyPass::Sink)
+        && node.kind == TyKind::Named
+        && node.name == tc.world.k.option
+        && node.n == 1
+        && at != NONE32
+        && is_packed_args(in tc.types, in tc.names, at)
+    {
+        tc.spans.push(SpanRow { start: e.s0 +% UNPACK_ROW, end: e.s1, ty: at });
+    }
+}
+
 fn check_fn_call_with_buffers(
     inout tc: Tc,
     in a: Ast,
@@ -4522,6 +4544,7 @@ fn check_fn_call_with_buffers(
                 if infer_remaining {
                     infer(inout tc.types, tc.world.k, pm0.ty, receiver_ty, in gnames, inout vars);
                 }
+                record_unpack(inout tc, pm0, receiver_ty, a.ex(receiver));
             },
             Option::None => {},
         }
@@ -4548,12 +4571,13 @@ fn check_fn_call_with_buffers(
                     if infer_remaining
                         && (argument.kind == X_STRUCT
                             || argument.kind == X_CALL
+                            || argument.kind == X_MATCH
                             || (argument.kind == X_CLOSURE && argument.n == 0))
                     {
                         // A callee's unbound parameters are holes in the
                         // contextual type. Constructor fields, the arguments
-                        // of a nested call or the return of a nullary
-                        // callback supply the missing types.
+                        // of a nested call, the arms of a `match` or the return
+                        // of a nullary callback supply the missing types.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -4575,6 +4599,7 @@ fn check_fn_call_with_buffers(
                         tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
                     }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    record_unpack(inout tc, pm, at, argument);
                     tc.pulse_child = parent;
                     tc.timer_scope = previous_timer;
                     tc.sugar_handler_row = handlers;
@@ -6060,6 +6085,9 @@ fn check_value_place(inout tc: Tc, in a: Ast, id: u64, ty: u32, owned: bool) {
     if e.kind != X_NAME && e.kind != X_FIELD && e.kind != X_INDEX {
         return;
     }
+    if e.kind == X_NAME && lookup_var(in tc, n32(e.a)) == NONE32 {
+        return;
+    }
     if e.kind == X_INDEX {
         let index = a.ex(e.b);
         if index.kind == X_RANGE
@@ -6140,6 +6168,8 @@ fn write_update_fault(problem: UpdateFault, inout output: ChunkSeq[u8]) {
         "E0302 struct update cannot discard a linear field at "
     } else if problem.kind == UpdateError::Type {
         "E0200 struct update operand has the wrong type at "
+    } else if problem.kind == UpdateError::Missing {
+        "E0204 constructor requires every declared field at "
     } else {
         "E0204 struct update requires a named struct and unique declared fields at "
     };
@@ -6166,6 +6196,27 @@ fn update_field_type(
         return tc.infer_ty;
     }
     substitute(inout tc.types, tc.world.field(w(index)).ty, in vars)
+}
+
+// Whether the struct literal `e` names every field variant `vi` declares.
+// Lowering fills an unnamed field with zero, so a literal that leaves one out
+// is refused here even where the check declines the package.
+fn names_every_field(in a: Ast, in world: World, e: Ex, vi: u64) -> bool {
+    let variant = world.variant(vi);
+    for fj in 0..w(variant.fc) {
+        let name = world.field(w(variant.fa) +% fj).name;
+        let mut named = false;
+        for i in 0..e.n {
+            if n32(a.x(e.b +% (i *% STRUCT_FIELD_WORDS))) == name {
+                named = true;
+                break;
+            }
+        }
+        if !named {
+            return false;
+        }
+    }
+    true
 }
 
 fn check_update_replacements(
@@ -6472,6 +6523,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if declared != NONE32 && !generics.is_empty() {
                 infer(inout tc.types, tc.world.k, declared, actual, in generics, inout vars);
             }
+        }
+        if adt != NONE32 && !generator && !names_every_field(in a, in tc.world, e, vi) {
+            update_fail(inout tc, UpdateError::Missing, e);
         }
         let constructed = if !generics.is_empty() {
             tc.scratch1.clear();

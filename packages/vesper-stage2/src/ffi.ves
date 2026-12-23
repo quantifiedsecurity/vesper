@@ -13,15 +13,22 @@
 // slice arguments' types from the checked spans and closes the effects to
 // the operations the calls use (`close_foreign_ops`).
 //
-// Not handled yet: `.vsys` constants, mapping handles, `Pinned[T]` and the
-// generated release functions of affine handles (ffi_lowering/drops.rs). A
+// A handle with a drop import gets its drop functions in the package's last
+// module (`append_foreign_drops`), and `insert_foreign_drops` calls them in
+// the lowered program (@vesper/ffi-drops).
+//
+// Not handled yet: `.vsys` constants, mapping handles and `Pinned[T]`. A
 // library that needs one keeps the function or type out (Rust's shape
 // refusal), and the calls input shows the difference. A callback (function)
 // parameter is the `fn` type of its callback (`callback_fn_type`).
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{EffNode, TyKind, Types};
 use @vesper/check-data::util::{inc32, n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, EffectRow, Field, Generic, Variant, World, set_by_symbol};
+use @vesper/check-names-packages::AssembledModule;
+use @vesper/ffi-drops::{Insertion, declared_functions, insert};
+use @vesper/ffi-drops::generate::append_drops;
 use @vesper/ffi-lowering::{
     BODY_CALL_CPU,
     BODY_CALL_DIRECT,
@@ -209,6 +216,39 @@ pub fn foreign_is_empty(in f: Foreign) -> bool {
     f.order.is_empty()
 }
 
+// The drop functions of the imported handles with a drop import, appended to
+// the module of the highest spans, the last one.
+pub fn append_foreign_drops(inout mods: ChunkSeq[AssembledModule], in f: Foreign) {
+    if f.order.is_empty() || mods.is_empty() {
+        return;
+    }
+    if let Option::Some(m) = mods.try_get_mut(mods.len() -% 1) {
+        append_drops(inout m.ast, in f.st);
+    }
+}
+
+// Calls the drop functions of the imported handles where the lowered program
+// releases one. False when a release has no place, with why in `err`.
+pub fn insert_foreign_drops(
+    inout ctx: Ctx,
+    inout program: Program,
+    in ast: Ast,
+    in f: Foreign,
+    inout err: ChunkSeq[u8],
+) -> bool {
+    if f.order.is_empty() {
+        return true;
+    }
+    let functions = declared_functions(in ast, in ctx.types, false);
+    match insert(inout ctx, inout program, in functions) {
+        Insertion::Inserted(_) => true,
+        Insertion::Unplaced(why) => {
+            err.extend(in why.as_slice());
+            false
+        },
+    }
+}
+
 fn encode(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
     handle Fail[VsysError] in {
         Option::Some(parse_and_encode(in text))
@@ -225,9 +265,8 @@ pub fn foreign_read(in sources: ChunkSeq[ForeignSource]) -> Option[Foreign] {
     for i in 0..sources.len() {
         match sources.try_get(i) {
             Option::Some(s) => {
-                let bytes = match encode(in s.text.as_slice()) {
-                    Option::Some(b) => b,
-                    Option::None => return Option::None,
+                let Option::Some(bytes) = encode(in s.text.as_slice()) else {
+                    return Option::None;
                 };
                 read_library(in bytes.as_slice(), 0, bytes.len(), s.handler, inout st);
             },
@@ -1504,9 +1543,8 @@ test {
             in "fn now() -> ForeignVal[u64]; fn later() -> ForeignVal[u64];",
         ));
         sources.push(jit_test_library(in "Idle", in "fn later() -> ForeignVal[u64];"));
-        let f = match foreign_read(in sources) {
-            Option::Some(f) => f,
-            Option::None => return false,
+        let Option::Some(f) = foreign_read(in sources) else {
+            return false;
         };
         let mut names = @vesper/check-data::names::names_new();
         let op = names.intern(in "tick$2_s".as_bytes());
@@ -1694,9 +1732,8 @@ fn jit_arguments_checked(
             continue;
         }
         for k in 0..sig.param_count {
-            let pm = match a.pms.try_get(sig.param_start +% k) {
-                Option::Some(pm) => pm,
-                Option::None => return false,
+            let Option::Some(pm) = a.pms.try_get(sig.param_start +% k) else {
+                return false;
             };
             let at = call.b +% (k *% ARGUMENT_WORDS);
             let value = a.ex(u64_at(in a.xs, at +% ARGUMENT_EXPRESSION));

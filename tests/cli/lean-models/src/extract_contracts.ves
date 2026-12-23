@@ -1,0 +1,254 @@
+// Each admission is tied to the concrete source, proof, type and precondition.
+// The same proof must fail to compile against its implementation mutants.
+use @vesper-std/fs::{IoError, read, write};
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{Doc, failed, is_true, item, items, parse, root, unique_field};
+use self::audit_invocations::flag;
+use self::extract_fields::{
+    EXTRACT,
+    MODEL_HASH,
+    PROOF,
+    PROOFS,
+    SOURCES,
+    STAGE,
+    STORE,
+    flags,
+    rejected,
+    request,
+};
+use self::extract_report::{accepted, object_id};
+use self::extract_store::{CHECK_STORE, incomplete};
+use self::format_report::{EMIT, verify};
+use self::packet_audit::{ALLOW, JSON, LEAN, SECONDS, TIMEOUT};
+use self::proof_fields::{join, string, text};
+use self::proof_io::{Arguments, Runner, ok, push};
+use self::verify_tools::{ABSENT, edit, has, unchanged};
+
+const INPUT: Str = "source";
+const FILE: Str = "file";
+const OTHER: Str = "other";
+const EDIT: Str = "edit";
+const PROOF_PATH: Str = "proof_file";
+const PROOF_TEXT: Str = "proof";
+const POLICY: Str = "policy";
+const STORE_PATH: Str = "store";
+const STANDARD: Str = "standard";
+const OPTIONS: Str = "args";
+const MISSING: Str = "missing";
+const MESSAGE: Str = "message";
+const COMPILE: Str = "compile";
+const FORBIDDEN: Str = "\nunsafe def forbidden : Nat := 0\n";
+const KERNEL: Str = "kernel";
+const MUTANTS: Str = "mutants";
+const EMITTED: Str = "emit";
+const EXCLUDE: Str = "exclude";
+const EDIT_SIZE: u64 = 2;
+
+pub fn edited(in d: Doc, change: u64, in data: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if items(in d, change) != EDIT_SIZE {
+        return Option::None;
+    }
+    let original = string(in d, item(in d, change, 0));
+    let replacement = string(in d, item(in d, change, 1));
+    if original.is_empty() || original.as_str() == replacement.as_str() {
+        return Option::None;
+    }
+    edit(in data, in original.as_str(), in replacement.as_str())
+}
+
+fn sample(in d: Doc, in key: Str) -> ChunkSeq[u8] {
+    let sources = unique_field(in d, root(in d), in SOURCES);
+    let data = text(in d, sources, in key);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in data.as_bytes());
+    bytes
+}
+
+pub fn input(in repo: Str, in d: Doc, row: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = text(in d, row, in FILE);
+    let key = text(in d, row, in INPUT);
+    let source = if file.is_empty() {
+        sample(in d, in key.as_str())
+    } else {
+        let path = join(in repo, in file.as_str());
+        read(in path.as_str())
+    };
+    if source.is_empty() {
+        return Option::None;
+    }
+    let change = unique_field(in d, row, in EDIT);
+    if items(in d, change) > 0 {
+        return edited(in d, change, in source.as_slice());
+    }
+    Option::Some(source)
+}
+
+fn witness(in repo: Str, in d: Doc, row: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let file = text(in d, row, in PROOF_PATH);
+    if !file.is_empty() {
+        let path = join(in repo, in file.as_str());
+        return read(in path.as_str());
+    }
+    let literal = text(in d, row, in PROOF_TEXT);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in literal.as_bytes());
+    bytes
+}
+
+fn invocation(in config: Runner, in d: Doc, row: u64, bound: bool, in mode: Str) -> Arguments {
+    let mut args = request();
+    push(inout args, in EXTRACT);
+    if bound {
+        flag(inout args, in PROOFS, in PROOF);
+    }
+    flags(inout args, in d, unique_field(in d, row, in OPTIONS));
+    if is_true(in d, unique_field(in d, row, in STANDARD)) {
+        let axioms = unique_field(in d, root(in d), in POLICY);
+        for i in 0..items(in d, axioms) {
+            let axiom = string(in d, item(in d, axioms, i));
+            flag(inout args, in ALLOW, in axiom.as_str());
+        }
+    }
+    let directory = text(in d, row, in STORE_PATH);
+    if !directory.is_empty() {
+        flag(inout args, in STORE, in directory.as_str());
+    }
+    push(inout args, in mode);
+    if is_true(in d, unique_field(in d, row, in MISSING)) {
+        flag(inout args, in LEAN, in ABSENT);
+    } else {
+        flag(inout args, in LEAN, in config.lean.as_str());
+        flag(inout args, in TIMEOUT, in SECONDS);
+    }
+    args
+}
+
+fn refused(in d: Doc, row: u64, in output: Captured, in stage: Str) -> bool {
+    if !rejected(in output, in stage) {
+        return false;
+    }
+    let expected = text(in d, row, in MESSAGE);
+    if expected.is_empty() {
+        return true;
+    }
+    let report = parse(in output.stdout_bytes.as_slice());
+    let actual = text(in report, root(in report), in MESSAGE);
+    has(in actual.as_bytes(), in expected.as_str())
+}
+
+fn checked(in d: Doc, row: u64, in output: Captured, in source: Slice[u8]) -> Option[Doc] {
+    let report = parse(in output.stdout_bytes.as_slice());
+    if !ok(in output) || failed(in report) || !accepted(in d, row, in source, in report)? {
+        return Option::None;
+    }
+    Option::Some(report)
+}
+
+fn store(
+    in config: Runner,
+    in d: Doc,
+    row: u64,
+    in args: Arguments,
+    in data: Slice[u8],
+    in report: Doc,
+) -> Option[bool] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let first = object_id(in report, false)?;
+    let second = verify(in config, in data, in args)?;
+    let answer = checked(in d, row, in second, in data)?;
+    let id = object_id(in answer, true)?;
+    if id.as_str() != first.as_str() {
+        return Option::None;
+    }
+    let model = text(in report, root(in report), in MODEL_HASH);
+    let reused = text(in answer, root(in answer), in MODEL_HASH);
+    if model.is_empty() || model.as_str() != reused.as_str() {
+        return Option::None;
+    }
+    if is_true(in d, unique_field(in d, row, in CHECK_STORE)) {
+        let directory = text(in d, row, in STORE_PATH);
+        if !incomplete(in config, in args, in data, in directory.as_str(), in first.as_str())? {
+            return Option::None;
+        }
+    }
+    let key = text(in d, row, in OTHER);
+    if !key.is_empty() {
+        let changed = sample(in d, in key.as_str());
+        if changed.is_empty() {
+            return Option::None;
+        }
+        let third = verify(in config, in changed.as_slice(), in args)?;
+        let current = checked(in d, row, in third, in changed.as_slice())?;
+        let other = object_id(in current, false)?;
+        if other.as_str() == first.as_str() {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn fragments(in d: Doc, list: u64, in data: Slice[u8], required: bool) -> bool {
+    for i in 0..items(in d, list) {
+        let part = string(in d, item(in d, list, i));
+        if part.is_empty() || has(in data, in part.as_str()) != required {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn contract(in config: Runner, in repo: Str, in d: Doc, row: u64) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = input(in repo, in d, row)?;
+    let mut proof = witness(in repo, in d, row);
+    if !proof.is_empty() {
+        let path = join(in config.objects.as_str(), in PROOF);
+        write(in path.as_str(), in proof.as_slice());
+    }
+    let args = invocation(in config, in d, row, !proof.is_empty(), in JSON);
+    let output = verify(in config, in source.as_slice(), in args)?;
+    if !proof.is_empty() && !unchanged(in config, in PROOF, in proof.as_slice()) {
+        return Option::None;
+    }
+    let stage = text(in d, row, in STAGE);
+    if !stage.is_empty() {
+        return Option::Some(refused(in d, row, in output, in stage.as_str()));
+    }
+    let report = checked(in d, row, in output, in source.as_slice())?;
+    let directory = text(in d, row, in STORE_PATH);
+    if !directory.is_empty()
+        && !store(in config, in d, row, in args, in source.as_slice(), in report)?
+    {
+        return Option::None;
+    }
+    let emitted = unique_field(in d, row, in EMITTED);
+    if items(in d, emitted) > 0 {
+        let cmd = invocation(in config, in d, row, !proof.is_empty(), in EMIT);
+        let lean = verify(in config, in source.as_slice(), in cmd)?;
+        let bytes = lean.stdout_bytes.as_slice();
+        if !ok(in lean)
+            || !fragments(in d, emitted, in bytes, true)
+            || !fragments(in d, unique_field(in d, row, in EXCLUDE), in bytes, false)
+        {
+            return Option::None;
+        }
+    }
+    let changes = unique_field(in d, row, in MUTANTS);
+    for i in 0..items(in d, changes) {
+        let mutant = edited(in d, item(in d, changes, i), in source.as_slice())?;
+        let denied = verify(in config, in mutant.as_slice(), in args)?;
+        if !rejected(in denied, in COMPILE) {
+            return Option::None;
+        }
+    }
+    if is_true(in d, unique_field(in d, row, in CHECK_STORE)) {
+        proof.extend(in FORBIDDEN.as_bytes());
+        let path = join(in config.objects.as_str(), in PROOF);
+        write(in path.as_str(), in proof.as_slice());
+        let denied = verify(in config, in source.as_slice(), in args)?;
+        if !rejected(in denied, in KERNEL) {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}

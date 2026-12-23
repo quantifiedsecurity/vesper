@@ -1,0 +1,180 @@
+// Two public theorems use different private proofs of the same user name.
+use @vesper-std/bytes::ascii::DOT;
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    root,
+    unique_field,
+};
+use self::packet_audit::{
+    ACCEPTED,
+    ALLOWED,
+    AUDITED,
+    AXIOMS,
+    CACHE,
+    CHECKED,
+    DENIED,
+    STATUS,
+    THEOREMS,
+};
+use self::projection::REPLAYED;
+use self::proof_fields::{
+    FORMAT_VERSION,
+    MODULE,
+    MODULES,
+    NAME,
+    SCHEMA_VERSION,
+    equals,
+    number,
+    same,
+    text,
+    unique,
+};
+use self::proof_io::Runner;
+
+pub const BOTH: Str = "PrivateReplayBoth";
+const LEFT: Str = "PrivateReplayLeft";
+const RIGHT: Str = "PrivateReplayRight";
+pub const FIRST: Str = "ProofAuditPrivateReplay.left";
+pub const SECOND: Str = "ProofAuditPrivateReplay.right";
+const USER: Str = "ProofAuditPrivateReplay.shared";
+const DECLARATIONS: u64 = 4;
+const PER_SIDE: u64 = 2;
+const DECLARATION_COUNT: Str = "declaration_count";
+const PRIVATE: Str = "private_declarations";
+const PUBLIC: Str = "public_roots";
+const DISPLAY_NAME: Str = "user_name";
+const KERNEL_NAME: Str = "full_name";
+const DEPENDENCY: Str = "private_dependency";
+const UNSAFE: Str = "unsafe";
+const PARTIAL: Str = "partial";
+const LEAN_VERSION: Str = "lean_version";
+
+pub fn modules() -> Interner {
+    let mut names = interner_new();
+    let _ = names.intern(in LEFT);
+    let _ = names.intern(in RIGHT);
+    let _ = names.intern(in BOTH);
+    names
+}
+
+fn negative(in d: Doc, row: u64, in key: Str) -> bool {
+    let value = unique_field(in d, row, in key);
+    kind(in d, value) == BOOL && !is_true(in d, value)
+}
+
+fn in_module(in name: Str, in owner: Str) -> bool {
+    let bytes = name.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..(bytes.len() +% 1) {
+        if i == bytes.len() || bytes.try_get(i) == Option::Some(DOT) {
+            if bytes[start..i].eq(in owner.as_bytes()) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+pub fn distinct_names(in d: Doc, in expected: Interner) -> bool {
+    let r = root(in d);
+    let owners = unique_field(in d, r, in MODULES);
+    let proofs = unique_field(in d, r, in PRIVATE);
+    let claims = unique_field(in d, r, in PUBLIC);
+    if failed(in d)
+        || number(in d, r, in SCHEMA_VERSION) != FORMAT_VERSION
+        || number(in d, r, in DECLARATION_COUNT) != DECLARATIONS
+        || items(in d, owners) != expected.len()
+        || items(in d, proofs) != PER_SIDE
+        || items(in d, claims) != PER_SIDE
+    {
+        return false;
+    }
+    let mut actual = interner_new();
+    for i in 0..expected.len() {
+        let row = item(in d, owners, i);
+        let name = text(in d, row, in NAME);
+        let count = if name.as_str() == BOTH { 0 } else { PER_SIDE };
+        if !unique(inout actual, in name.as_str())
+            || number(in d, row, in DECLARATION_COUNT) != count
+        {
+            return false;
+        }
+    }
+    let mut names = interner_new();
+    let mut dependencies = interner_new();
+    let mut roots = interner_new();
+    for i in 0..PER_SIDE {
+        let private_row = item(in d, proofs, i);
+        let full = text(in d, private_row, in KERNEL_NAME);
+        if !equals(in d, private_row, in DISPLAY_NAME, in USER)
+            || !negative(in d, private_row, in UNSAFE)
+            || !negative(in d, private_row, in PARTIAL)
+            || !unique(inout names, in full.as_str())
+        {
+            return false;
+        }
+        let public_row = item(in d, claims, i);
+        let name = text(in d, public_row, in NAME);
+        let owner = if name.as_str() == FIRST {
+            LEFT
+        } else if name.as_str() == SECOND {
+            RIGHT
+        } else {
+            return false;
+        };
+        let proof = text(in d, public_row, in DEPENDENCY);
+        if !in_module(in proof.as_str(), in owner)
+            || !unique(inout dependencies, in proof.as_str())
+            || !unique(inout roots, in name.as_str())
+        {
+            return false;
+        }
+    }
+    same(in names, in dependencies) && same(in actual, in expected)
+}
+
+fn empty(in d: Doc, row: u64, in field: Str) -> bool {
+    let list = unique_field(in d, row, in field);
+    kind(in d, list) == ARRAY && items(in d, list) == 0
+}
+
+pub fn admitted(in d: Doc, in config: Runner) -> bool {
+    let r = root(in d);
+    let roots = unique_field(in d, r, in THEOREMS);
+    if failed(in d)
+        || number(in d, r, in SCHEMA_VERSION) != FORMAT_VERSION
+        || !equals(in d, r, in STATUS, in AUDITED)
+        || !equals(in d, r, in MODULE, in BOTH)
+        || !is_true(in d, unique_field(in d, r, in ACCEPTED))
+        || !is_true(in d, unique_field(in d, r, in REPLAYED))
+        || !negative(in d, r, in CACHE)
+        || !empty(in d, r, in ALLOWED)
+        || !empty(in d, r, in DENIED)
+        || number(in d, r, in CHECKED) != DECLARATIONS
+        || items(in d, roots) != PER_SIDE
+        || !equals(in d, r, in LEAN_VERSION, in config.version.as_str())
+    {
+        return false;
+    }
+    let mut seen = interner_new();
+    for i in 0..PER_SIDE {
+        let row = item(in d, roots, i);
+        let claim = text(in d, row, in NAME);
+        if (claim.as_str() != FIRST && claim.as_str() != SECOND)
+            || !unique(inout seen, in claim.as_str())
+            || !empty(in d, row, in AXIOMS)
+        {
+            return false;
+        }
+    }
+    true
+}

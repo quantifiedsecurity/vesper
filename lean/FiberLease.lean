@@ -243,7 +243,7 @@ on booleans, unsigned comparisons, a guarded subtraction, and optional terminal
 results. -/
 
 def source : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn remaining_after(" "/// `a * b`"
 
 inductive Test where
@@ -287,7 +287,7 @@ noncomputable def parse (src : List UInt8) : Option Policy := do
        ["Option::None", "}", "else"], ["Option::Some(remaining", "-%", amount, "}", "}", "else"],
        ["Option::None", "}", "}"]] := terminal.splitOn "{" | none
   guard <| signature == ["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,",
-    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64", ")", "->",
+    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64,", ")", "->",
     "Option[u64]"]
   let terminal ← conjunction condition
   let decrement ← match amount with
@@ -767,15 +767,15 @@ effects: whether a task takes a cancellation, what it hands the pool when it
 exits, and what the pool does with that. A matching state has an admitted task
 with a live escrow lease and a worker, as required by the recording branch. -/
 def taskSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "fn takes_cancel(" "/// Whether an event may resume"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "let cancel = takes_cancel(" "owner.cancel = point;"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "if ended.bound {" "if exit_completes("
 
 def finishSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_finish(" "/// How many cells are detached."
 
 structure Cleanup where
@@ -799,14 +799,14 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
   let "fn" :: "takes_cancel(requested:" :: "bool," :: "scoped:" :: "bool," :: "taken:" ::
       "bool)" :: "->" :: "bool" :: "{" :: "(requested" :: join :: "scoped)" :: "&&" :: first ::
       "}" :: "let" :: "cancel" :: "=" :: "takes_cancel(" :: "event.cancelled," :: "owner.bound" ::
-      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE" :: ");" :: "if" ::
+      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE," :: ");" :: "if" ::
       "cancel" :: "{" :: "owner.cancel" :: "=" :: "point;" :: record := tokens task | none
   let "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" ::
       "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" ::
       "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: "ended.cancel" :: sentCmp ::
-      "CANCEL_NONE" :: rest := record | none
+      "CANCEL_NONE," :: rest := record | none
   guard <| rest == ["),", "Option::None", "=>", "{}", "}", "rt.records.push(TaskRecord", "{",
-    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks",
+    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks,",
     "});", "}", "if", "exit_completes("]
   -- A task refuses a second cancellation when `taken` is negated and the
   -- caller passes whether one was taken.
@@ -817,8 +817,8 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
 
 noncomputable def parseFinish (finish : List UInt8) : Option (Action × Action) := do
   let [signature, owner, claim, accept, reject] := (tokens finish).splitOn "{" | none
-  guard <| signature == ["pub", "fn", "escrow_finish(", "inout", "pool:", "EscrowPool,", "sink",
-    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool", ")", "eff",
+  guard <| signature == ["pub", "fn", "escrow_finish(inout", "pool:", "EscrowPool,", "sink",
+    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool)", "eff",
     "[Fail[RuntimeError]]"]
   guard <| owner == ["if", "lease.pool", "!=", "pool.id"]
   guard <| claim == ["Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "if",
@@ -876,11 +876,11 @@ def pointTag : String → Option CancelPoint
 -- The rules, the flag a start is queued with, and the flag a cancel sets on a
 -- queued event.
 def dispatchSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "fn resume_point(" "/// Resume one queued task"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "rt.ready.push(Event { task, kind: EVENT_START," "len: 0 });"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "wrapped.cancelled = " ";"
 
 noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
@@ -1170,22 +1170,6 @@ end Vesper.FiberLease.Worker
 
 section M3CByteHelpers
 
-open Lean Elab in
-local elab "rust_bytes_between " path:str start:str stop:str : term => do
-  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
-    | throwError "expected a Rust source literal"
-  let startStr := start.getString
-  let stopStr := stop.getString
-  let parts := text.splitOn startStr
-  unless parts.length == 2 do
-    throwError s!"start marker must appear uniquely in {path.getString}: {startStr}"
-  let rest := parts[1]!
-  let stopParts := rest.splitOn stopStr
-  unless stopParts.length ≥ 2 do
-    throwError s!"stop marker not found after start in {path.getString}: {stopStr}"
-  let slice := startStr ++ stopParts[0]! ++ stopStr
-  Meta.mkListLit (mkConst ``UInt8) (slice.toUTF8.data.toList.map toExpr)
-
 private def splitTokens (src : List UInt8) : List String :=
   let chars := src.map fun byte => Char.ofNat byte.toNat
   (chars.splitOnP Char.isWhitespace).filterMap
@@ -1203,154 +1187,211 @@ private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
 
 namespace Vesper.FiberLease.IocpGuard
 
-/-! Portable IOCP stale-completion guard decoded directly from
-    `crates/vesper-pulse/src/iocp_guard.rs`. -/
+/-! The Windows driver's stale-completion guard, read from
+    `packages/vesper-pulse/src-windows/iocp_packet.ves`, and the sites of
+    `iocp_driver.ves` that use it: the check in `complete`, the key of each
+    posted packet and the key a handle is bound with. -/
 
-def iocpGuardSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-pulse/src/iocp_guard.rs"
-    "pub(crate) const KEY_KERNEL" "#[cfg(test)]"
+def packetSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_packet.ves"
+    "pub const KEY_KERNEL" "key == iocp_posted_key(id)"
+
+def completeSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn complete(" "if r.state == STATE_SOCKET {"
+
+def postSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves" "fn post(" "if rc == 0"
+
+def offloadSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn offload(inout" "Result::Ok(index)"
+
+def workerSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn offload_entry(" "fn idle_offloader("
+
+def bindSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn bind_locked(" "fn release_binding("
 
 structure GuardSpec where
-  keyKernel : Nat
-  postedShift : Nat
-  maxRequestIdBits : Nat
-  checksSlotId : Bool
-  checksMaxId : Bool
-  checksKernelKey : Bool
-  checksPostedKey : Bool
+  keyKernel : UInt64
+  postedShift : UInt64
+  kernelWaits : Bool
+  postedWaits : Bool
+  dropsUnmatched : Bool
+  postsIdKey : Bool
+  bindsKernelKey : Bool
   deriving DecidableEq
 
-def parseIocpGuard (src : List UInt8) : Option GuardSpec := do
-  let toks := splitTokens src
+def parseGuard (packet complete post offload worker bind : List String) : Option GuardSpec := do
   let keyKernel ←
-    if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "1;"] then
-      some 1
-    else if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "0;"] then
-      some 0
+    if containsSublist packet ["pub", "const", "KEY_KERNEL:", "u64", "=", "1;"] then some 1
     else none
   let postedShift ←
-    if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] then
-      some 1
-    else if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] then
-      some 0
+    if containsSublist packet ["const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] then some 1
+    else if containsSublist packet ["const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] then some 0
     else none
-  let maxRequestIdBits ←
-    if containsSublist toks ["pub(crate)", "const", "MAX_REQUEST_ID:", "u64", "=", "(1u64", "<<", "63)", "-", "1;"] then
-      some 63
-    else none
-  guard (containsSublist toks ["pub(crate)", "fn", "posted_key(id:", "u64)", "->", "usize", "{", "(id", "as", "usize)", "<<", "KEY_POSTED_SHIFT", "}"])
-  let checksSlotId := containsSublist toks ["slot_id", "!=", "expected_id"]
-  let checksMaxId := containsSublist toks ["expected_id", ">", "MAX_REQUEST_ID"]
-  let checksKernelKey := containsSublist toks ["if", "expects_kernel", "{", "key", "==", "KEY_KERNEL", "}"]
-  let checksPostedKey := containsSublist toks ["else", "{", "key", "==", "posted_key(expected_id)", "}"]
-  return ⟨keyKernel, postedShift, maxRequestIdBits, checksSlotId, checksMaxId, checksKernelKey, checksPostedKey⟩
+  guard (containsSublist packet ["fn", "iocp_posted_key(id:", "u64)", "->", "u64", "{",
+    "id", "<<", "KEY_POSTED_SHIFT", "}"])
+  let kernelWaits := containsSublist packet ["if", "expects_kernel", "{",
+    "key", "==", "KEY_KERNEL", "&&", "!still_pending", "}"]
+  let postedWaits := containsSublist packet ["else", "{", "key", "==", "iocp_posted_key(id)"]
+  let dropsUnmatched :=
+    containsSublist complete ["let", "i", "=", "index_of_block(in", "d,", "block);"] &&
+    containsSublist complete ["let", "expects_kernel", "=", "r.state", "==", "STATE_KERNEL", "||",
+      "r.state", "==", "STATE_SOCKET;"] &&
+    containsSublist complete ["let", "still_pending", "=", "r.state", "==", "STATE_KERNEL", "&&",
+      "read_word(r.block)", "==", "STATUS_PENDING;"] &&
+    containsSublist complete ["if", "!iocp_packet_matches(key,", "expects_kernel,", "r.id.bits,",
+      "still_pending)", "{", "return", "0;", "}"]
+  let postsIdKey :=
+    containsSublist post ["let", "key", "=", "iocp_posted_key(id.bits);"] &&
+    containsSublist offload ["write_word(o.job", "+%", "JOB_KEY,", "iocp_posted_key(r.id.bits));"] &&
+    containsSublist worker ["let", "key", "=", "read_word(job", "+%", "JOB_KEY);", "let", "_", "=",
+      "PulseSys::PostQueuedCompletionStatus(port,", "0,", "key,", "overlapped);"]
+  let bindsKernelKey := containsSublist bind
+    ["PulseSys::CreateIoCompletionPort(file,", "d.port,", "KEY_KERNEL,", "0);"]
+  return ⟨keyKernel, postedShift, kernelWaits, postedWaits, dropsUnmatched, postsIdKey,
+    bindsKernelKey⟩
 
-def expectedGuard : GuardSpec :=
-  ⟨1, 1, 63, true, true, true, true⟩
+def expectedGuard : GuardSpec := ⟨1, 1, true, true, true, true, true⟩
 
-theorem iocp_guard_decoded : parseIocpGuard iocpGuardSource = some expectedGuard := by
+def parseDriver (packet : List String) : Option GuardSpec :=
+  parseGuard packet (splitTokens completeSource) (splitTokens postSource)
+    (splitTokens offloadSource) (splitTokens workerSource) (splitTokens bindSource)
+
+theorem iocp_guard_decoded : parseDriver (splitTokens packetSource) = some expectedGuard := by
   decide +kernel
 
--- Mutation control: changing KEY_POSTED_SHIFT from 1 to 0 changes the decoded spec.
-def mutatedShiftSource : List UInt8 :=
-  ("pub(crate) const KEY_KERNEL: usize = 1; pub(crate) const KEY_POSTED_SHIFT: u32 = 0; " ++
-   "pub(crate) const MAX_REQUEST_ID: u64 = (1u64 << 63) - 1; " ++
-   "pub(crate) fn posted_key(id: u64) -> usize { (id as usize) << KEY_POSTED_SHIFT } " ++
-   "if slot_id != expected_id || expected_id > MAX_REQUEST_ID { return false; } " ++
-   "if expects_kernel { key == KEY_KERNEL } else { key == posted_key(expected_id) }").toUTF8.data.toList
-
+-- Mutation controls: a kernel packet accepted while its operation is pending,
+-- and a posted key that equals the kernel's for request zero.
 theorem iocp_guard_mutation_rejected :
-    parseIocpGuard mutatedShiftSource ≠ some expectedGuard := by
+    parseDriver ((splitTokens packetSource).replace "!still_pending" "still_pending") ≠
+      some expectedGuard := by
   decide +kernel
 
-def keyKernel : Nat := expectedGuard.keyKernel
+theorem iocp_guard_shift_rejected :
+    parseDriver ((splitTokens packetSource).map fun word => if word == "1;" then "0;" else word) ≠
+      some expectedGuard := by
+  decide +kernel
 
-def maxRequestId : Nat := 2 ^ expectedGuard.maxRequestIdBits - 1
+def keyKernel : UInt64 := expectedGuard.keyKernel
 
-def postedKey (id : UInt64) : Nat := id.toNat <<< expectedGuard.postedShift
+-- The ids whose posted keys are distinct.
+def maxRequestId : Nat := 2 ^ 63 - 1
 
-def packetMatches (g : GuardSpec) (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) : Bool :=
-  let slotOk := !g.checksSlotId || (slotId == expectedId)
-  let boundOk := !g.checksMaxId || (expectedId.toNat ≤ 2 ^ g.maxRequestIdBits - 1)
-  let keyOk :=
-    if expectsKernel then
-      !g.checksKernelKey || (key == g.keyKernel)
-    else
-      !g.checksPostedKey || (key == (expectedId.toNat <<< g.postedShift))
-  slotOk && boundOk && keyOk
+def postedKey (id : UInt64) : UInt64 := id <<< expectedGuard.postedShift
+
+def packetMatches (key : UInt64) (expectsKernel : Bool) (id : UInt64) (stillPending : Bool) :
+    Bool :=
+  if expectsKernel then key == keyKernel && !stillPending else key == postedKey id
+
+theorem iocp_posted_key_toNat (id : UInt64) : (postedKey id).toNat = id.toNat * 2 % 2 ^ 64 := by
+  simp [postedKey, expectedGuard, UInt64.toNat_shiftLeft, Nat.shiftLeft_eq]
 
 theorem iocp_key_kind_disjoint (id : UInt64) : postedKey id ≠ keyKernel := by
-  simp only [postedKey, keyKernel, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one]
+  intro h
+  have same := congrArg UInt64.toNat h
+  have one : keyKernel.toNat = 1 := by decide
+  rw [iocp_posted_key_toNat, one] at same
   omega
 
 theorem iocp_posted_key_injective (a b : UInt64)
     (ha : a.toNat ≤ maxRequestId) (hb : b.toNat ≤ maxRequestId) :
     postedKey a = postedKey b → a = b := by
   intro h
-  simp only [postedKey, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one] at h
-  have hNat : a.toNat = b.toNat := by omega
-  exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat)
+  have same := congrArg UInt64.toNat h
+  rw [iocp_posted_key_toNat, iocp_posted_key_toNat] at same
+  unfold maxRequestId at ha hb
+  exact UInt64.toNat_inj.mp (by omega)
 
-theorem iocp_valid_packet_iff (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) :
-    packetMatches expectedGuard key expectsKernel expectedId slotId = true ↔
-      slotId = expectedId ∧ expectedId.toNat ≤ maxRequestId ∧
-        (if expectsKernel then key = keyKernel else key = postedKey expectedId) := by
-  cases expectsKernel <;>
-    simp [packetMatches, expectedGuard, keyKernel, maxRequestId, postedKey, and_assoc] <;> intro _ _ <;> exact decide_eq_true_iff
+theorem iocp_valid_packet_iff (key : UInt64) (expectsKernel : Bool) (id : UInt64)
+    (stillPending : Bool) :
+    packetMatches key expectsKernel id stillPending = true ↔
+      (if expectsKernel then key = keyKernel ∧ stillPending = false else key = postedKey id) := by
+  cases expectsKernel <;> simp [packetMatches]
+
+-- A packet posted for an older request never completes the request that now
+-- has its block.
+theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel stillPending : Bool)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    packetMatches (postedKey oldId) expectsKernel newId stillPending = false := by
+  cases expectsKernel
+  · simp only [packetMatches, Bool.false_eq_true, ↓reduceIte, beq_eq_false_iff_ne]
+    exact fun same => hNe (iocp_posted_key_injective oldId newId hOld hNew same)
+  · have other : (postedKey oldId == keyKernel) = false :=
+      beq_eq_false_iff_ne.mpr (iocp_key_kind_disjoint oldId)
+    simp [packetMatches, other]
+
+-- A kernel packet never completes a request whose operation is still in flight.
+theorem iocp_pending_kernel_packet_rejected (id : UInt64) :
+    packetMatches keyKernel true id true = false := by
+  simp [packetMatches]
 
 structure LiveSlot where
   ovAddr : Nat
   id : UInt64
-  slotId : UInt64
   expectsKernel : Bool
+  stillPending : Bool
   deriving DecidableEq
 
-def processPacket (g : GuardSpec) (table : List LiveSlot) (ovAddr key : Nat) :
+-- What `complete` does with a packet at a block: the request it completes and
+-- the requests left, or `none` when the packet is dropped.
+def processPacket (table : List LiveSlot) (ovAddr : Nat) (key : UInt64) :
     Option (UInt64 × List LiveSlot) :=
   match table.find? (fun s => s.ovAddr == ovAddr) with
   | none => none
   | some entry =>
-    if packetMatches g key entry.expectsKernel entry.id entry.slotId then
+    if packetMatches key entry.expectsKernel entry.id entry.stillPending then
       some (entry.id, table.filter (fun s => s.ovAddr != ovAddr))
     else
       none
 
-theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel : Bool)
-    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId = false := by
-  cases hEq : packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId
-  · rfl
-  · exfalso
-    have hTrue := hEq
-    rw [iocp_valid_packet_iff] at hTrue
-    obtain ⟨_, _, hKey⟩ := hTrue
-    cases expectsKernel
-    · simp only [Bool.false_eq_true, ↓reduceIte] at hKey
-      exact hNe (iocp_posted_key_injective oldId newId hOld hNew hKey)
-    · simp only [↓reduceIte] at hKey
-      exact iocp_key_kind_disjoint oldId hKey
+-- Windows also queues a kernel packet for a read that fails at once with
+-- `ERROR_MORE_DATA`, a result the driver posts itself. This assumes, without
+-- proving it, the port's order: the kernel queues its packet during the
+-- `ReadFile` call, before the driver posts, so it is dequeued while the request
+-- it was issued for is still the one at the block.
+theorem iocp_early_kernel_packet_dropped (table : List LiveSlot) (ovAddr : Nat) (id : UInt64)
+    (stillPending : Bool)
+    (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
+      some ⟨ovAddr, id, false, stillPending⟩) :
+    processPacket table ovAddr keyKernel = none := by
+  have other : (keyKernel == postedKey id) = false :=
+    beq_eq_false_iff_ne.mpr (iocp_key_kind_disjoint id).symm
+  simp [processPacket, hEntry, packetMatches, other]
 
 theorem iocp_reused_slot_preserves_live_entry (table : List LiveSlot)
-    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel : Bool)
+    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel stillPending : Bool)
     (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
-      some ⟨ovAddr, newId, newId, expectsKernel⟩)
+      some ⟨ovAddr, newId, expectsKernel, stillPending⟩)
     (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    processPacket expectedGuard table ovAddr (postedKey oldId) = none := by
-  simp [processPacket, hEntry, iocp_stale_completion_rejected oldId newId expectsKernel hNe hOld hNew]
+    processPacket table ovAddr (postedKey oldId) = none := by
+  simp [processPacket, hEntry,
+    iocp_stale_completion_rejected oldId newId expectsKernel stillPending hNe hOld hNew]
 
 end Vesper.FiberLease.IocpGuard
-
 
 namespace Vesper.FiberLease.SchedulerBridge
 
 /-! Scheduler arrival and ownership-preservation bridge decoded directly from
-    `crates/vesper-pulse/src/scheduler.rs`. -/
+    the runtime's `runtime.ves`. -/
 
 def schedulerSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-pulse/src/scheduler.rs"
-    "pub fn spawn(&mut self, continuation: C)" "Ok(true)\n    }"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn add_task(" "/// Schedule a created fiber with the file"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn exited(" "/// Act on what a start"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn step[" "/// Answer a read's completion."
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn enqueue(" "/// Run one compensation step"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "pub fn runtime_cancel[" "/// Poll the driver, resume"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "pub fn runtime_tick[" "pub fn runtime_is_cancelled("
 
 structure SchedulerSpec where
   spawnCallsQueue : Bool
@@ -1366,22 +1407,46 @@ structure SchedulerSpec where
 def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
   let t := splitTokens src
   let spawnCallsQueue :=
-    containsSublist t ["pub", "fn", "spawn(&mut", "self,", "continuation:", "C)", "{", "self.queues.spawn(continuation);", "}"]
+    containsSublist t
+      ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", "false,",
+        "errno:", "0,", "start:", "0,", "len:", "0", "});"]
   let cancelCancelsReadyAndDriver :=
-    containsSublist t ["self.queues.cancel_ready();", "self.driver.cancel_all()"]
+    containsSublist t
+      ["for", "i", "in", "rt.ready_head..rt.ready.len()", "{", "match", "rt.ready.try_get(i)", "{",
+        "Option::Some(queued)", "=>", "{", "let", "mut", "wrapped", "=", "queued;",
+        "wrapped.cancelled", "=", "true;", "let", "_", "=", "rt.ready.try_set(i,", "wrapped);",
+        "}"] &&
+    containsSublist t
+      ["let", "errno", "=", "driver.cancel_all();"]
   let enqueuePushesIo :=
-    containsSublist t ["self.queues.io(", "request.continuation,", "IoEvent", "{", "file:", "request.file,", "buffer:", "request.buffer,", "result:", "event.result,", "},", ");"]
+    containsSublist t
+      ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
+        "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"]
   let pollErrorEnqueuesCompleted :=
-    containsSublist t ["Ok(events)", "=>", "self.enqueue(events),"] &&
-    containsSublist t ["Err(e)", "=>", "{", "self.enqueue(e.completed);", "return", "Err(e.error);", "}"]
+    containsSublist t
+      ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+        "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
+        "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+        "rt,", "inout", "driver,", "event);"] &&
+    containsSublist t
+      ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"]
   let yieldReenqueues :=
-    containsSublist t ["Step::Yield(next)", "=>", "self.queues.yielded(next),"]
+    containsSublist t
+      ["if", "op", "==", "OP_YIELD", "{", "rt.ready.push(Event", "{", "task,", "kind:",
+        "EVENT_YIELD,", "cancelled:", "false,", "errno:", "0,", "start:", "0,", "len:", "0,",
+        "});", "return;", "}"]
   let submitErrReenqueuesIo :=
-    containsSublist t ["if", "let", "Err((error,", "request))", "=", "self.driver.submit(request)", "{", "self.enqueue(vec![Finished", "{", "request,", "result:", "Err(error),", "}]);", "}"]
+    containsSublist t
+      ["if", "refused", "!=", "0", "{", "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,",
+        "cancelled:", "false,", "errno:", "refused,", "start:", "0,", "len:", "0,", "});", "}"]
   let completeRecords :=
-    containsSublist t ["Step::Complete(value)", "=>", "self.queues.push_completed(value),"]
+    containsSublist t
+      ["if", "exit_completes(status,", "ended.typed_failures)", "{", "keep_completion(inout",
+        "rt,", "fiber,", "status,", "result);"]
   let failedRecords :=
-    containsSublist t ["Step::Failed(error)", "=>", "self.queues.push_failure(error),"]
+    containsSublist t
+      ["}", "else", "if", "status", "==", "EXIT_FAILED", "{", "record_failure(inout", "rt,",
+        "ended.fiber_id,", "FAILURE_EXIT,", "result,", "false);"]
   return ⟨spawnCallsQueue, cancelCancelsReadyAndDriver, enqueuePushesIo,
           pollErrorEnqueuesCompleted, yieldReenqueues, submitErrReenqueuesIo,
           completeRecords, failedRecords⟩
@@ -1393,7 +1458,7 @@ theorem scheduler_decoded : parseScheduler schedulerSource = some expectedSchedu
   decide +kernel
 
 theorem scheduler_mutation_rejected :
-    parseScheduler ("pub fn spawn(&mut self, continuation: C) {}".toUTF8.data.toList) ≠
+    parseScheduler ("fn add_task() {}".toUTF8.data.toList) ≠
       some expectedScheduler := by
   decide +kernel
 
@@ -1574,19 +1639,19 @@ namespace Vesper.FiberLease.EscrowRuntime
     drain completeness (`runtime.ves`). -/
 
 def escrowPoolSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "fn stride_of(" "/// Admit a worker's pool"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "fn payload_start(" "fn payload_write("
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_claim(" "fn ring_push("
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_detach(" "/// A fiber's return."
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_reap_done(" "pub fn escrow_reap_cell("
 
 def nativeRuntimeSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "pub fn runtime_cancel[" "/// [`runtime_cancel`] then [`runtime_drain`]."
 
 structure EscrowPoolSpec where
@@ -1614,12 +1679,12 @@ def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
   let computesFirstLine :=
     containsSublist t ["->", "u64", "{", "cell", "*%", "pool.stride", "}"]
   let checksOwnerOnClaim :=
-    containsSublist t ["sink", "lease:", "Lease", ")", "->", "Option[Lease]", "eff",
+    containsSublist t ["sink", "lease:", "Lease)", "->", "Option[Lease]", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);"]
   let checksOwnerOnDetach :=
-    containsSublist t ["pub", "fn", "escrow_detach(", "inout", "pool.{id,", "ring,",
-      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease", ")", "eff",
+    containsSublist t ["pub", "fn", "escrow_detach(inout", "pool.{id,", "ring,",
+      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease)", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
       "lease.cell);", "}"]
@@ -1820,4 +1885,98 @@ end Vesper.FiberLease.EscrowRuntime
 
 end M3CByteHelpers
 
+namespace Vesper.FiberLease.EdgeCorrespondence
 
+/-- Lexical task exit edges covered by scheduler arrival accounting. -/
+inductive EdgeKind where
+  | normalReturn
+  | failAbort
+  | cancelAbort
+  deriving DecidableEq
+
+/-- A scheduler arrival tagged with its pending I/O operation ID, enclosing
+lexical scope ID, monotonic lease epoch, and linear owner disposition. -/
+structure EdgeArrival where
+  edge : EdgeKind
+  opId : Nat
+  scopeId : Nat
+  epoch : Nat
+  ownerTransferred : Bool
+  terminal : Bool
+  deriving DecidableEq
+
+def matchesExpected (expectedOp expectedScope expectedEpoch : Nat) (a : EdgeArrival) : Bool :=
+  decide (a.opId = expectedOp) && decide (a.scopeId = expectedScope) &&
+    decide (a.epoch = expectedEpoch) && a.ownerTransferred && a.terminal
+
+/-- Single-delivery admission over a batch of arrivals: accepts only the first
+matching terminal arrival and rejects stale epochs, wrong ops/scopes, or duplicates. -/
+def admitFirst (expectedOp expectedScope expectedEpoch : Nat) :
+    List EdgeArrival → Option EdgeArrival
+  | [] => none
+  | a :: rest =>
+      if matchesExpected expectedOp expectedScope expectedEpoch a then some a
+      else admitFirst expectedOp expectedScope expectedEpoch rest
+
+theorem edge_arrival_sound (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival) (chosen : EdgeArrival)
+    (h : admitFirst expectedOp expectedScope expectedEpoch arrivals = some chosen) :
+    chosen ∈ arrivals ∧
+    chosen.opId = expectedOp ∧
+    chosen.scopeId = expectedScope ∧
+    chosen.epoch = expectedEpoch ∧
+    chosen.ownerTransferred = true ∧
+    chosen.terminal = true := by
+  induction arrivals with
+  | nil => simp [admitFirst] at h
+  | cons a rest ih =>
+      simp only [admitFirst] at h
+      split at h
+      · rename_i hm
+        injection h with eq
+        subst eq
+        simp only [matchesExpected, Bool.and_eq_true, decide_eq_true_eq] at hm
+        exact ⟨List.mem_cons_self, hm.1.1.1.1, hm.1.1.1.2, hm.1.1.2, hm.1.2, hm.2⟩
+      · obtain ⟨hMem, hOp, hSc, hEp, hOwner, hTerm⟩ := ih h
+        exact ⟨List.mem_cons_of_mem a hMem, hOp, hSc, hEp, hOwner, hTerm⟩
+
+theorem stale_or_wrong_scope_rejected (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival)
+    (hNone : ∀ a ∈ arrivals,
+      a.opId ≠ expectedOp ∨ a.scopeId ≠ expectedScope ∨ a.epoch ≠ expectedEpoch ∨
+        a.ownerTransferred = false ∨ a.terminal = false) :
+    admitFirst expectedOp expectedScope expectedEpoch arrivals = none := by
+  induction arrivals with
+  | nil => rfl
+  | cons a rest ih =>
+      have ha := hNone a List.mem_cons_self
+      have hNotMatch : matchesExpected expectedOp expectedScope expectedEpoch a = false := by
+        simp only [matchesExpected, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        rcases ha with hOp | hSc | hEp | hOwner | hTerm
+        · exact Or.inl (Or.inl (Or.inl (Or.inl hOp)))
+        · exact Or.inl (Or.inl (Or.inl (Or.inr hSc)))
+        · exact Or.inl (Or.inl (Or.inr hEp))
+        · exact Or.inl (Or.inr hOwner)
+        · exact Or.inr hTerm
+      simp only [admitFirst, hNotMatch, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun b hb => hNone b (List.mem_cons_of_mem a hb))
+
+/-- No exit edge is dropped: a batch holding a matching arrival, on any of the
+three edges, admits a matching arrival. -/
+theorem exit_edges_complete (opId scopeId epoch : Nat) (arrivals : List EdgeArrival)
+    (a : EdgeArrival) (mem : a ∈ arrivals)
+    (hMatch : matchesExpected opId scopeId epoch a = true) :
+    ∃ chosen, admitFirst opId scopeId epoch arrivals = some chosen ∧
+      matchesExpected opId scopeId epoch chosen = true := by
+  induction arrivals with
+  | nil => cases mem
+  | cons b rest ih =>
+      cases hb : matchesExpected opId scopeId epoch b with
+      | true => exact ⟨b, by simp [admitFirst, hb], hb⟩
+      | false =>
+          rcases List.mem_cons.mp mem with rfl | tail
+          · rw [hMatch] at hb
+            cases hb
+          · simpa [admitFirst, hb] using ih tail
+
+end Vesper.FiberLease.EdgeCorrespondence

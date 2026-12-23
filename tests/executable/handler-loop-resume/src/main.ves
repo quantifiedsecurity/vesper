@@ -1,9 +1,18 @@
-//! Tail resumptions of operations that a loop performs: from a helper the
-//! handled body inlines, and from inside a second handler. The exit status is
-//! the number of the first case that fails, or 0.
+//! Loops in and around handled blocks: tail resumptions of operations that a
+//! loop performs, in the handled block, in a helper it inlines and inside a
+//! second handler; clauses with a loop; and clauses that work after they
+//! resume, in a handled block whose loop performs nothing or performs only an
+//! operation with a tail resumption, or performs it under a second handler of
+//! the same effect. The exit status is the number of the first case that
+//! fails, or 0.
 
 effect Stop {
     fn stop(x: u64) -> u64;
+}
+
+effect Pair {
+    fn once(x: u64) -> u64;
+    fn each(x: u64) -> u64;
 }
 
 const ROUNDS: u64 = 2;
@@ -11,6 +20,19 @@ const SCALE: u64 = 100;
 
 const HELPER_CASE: i32 = 1;
 const NESTED_CASE: i32 = 2;
+const BLOCK_CASE: i32 = 3;
+const CLAUSE_CASE: i32 = 4;
+const AFTER_CASE: i32 = 5;
+const ABANDON_CASE: i32 = 6;
+const STATE_CASE: i32 = 7;
+const LOOPED_CLAUSE_CASE: i32 = 8;
+const MIXED_CASE: i32 = 9;
+const SHADOWED_CASE: i32 = 10;
+
+const LIMIT: u64 = 4;
+// 0 + 1 + 2 + 3, the values a loop of `LIMIT` rounds asks about.
+const ASKED: u64 = 6;
+const EXTRA: u64 = 7;
 
 fn rounds() -> u64 eff [Stop] {
     let mut i: u64 = 0;
@@ -44,12 +66,152 @@ fn inside_second_handler() -> u64 {
     }
 }
 
+fn in_handled_block() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked +% EXTRA),
+    }
+}
+
+fn loop_in_clause() -> u64 {
+    handle Stop in {
+        Stop::stop(LIMIT)
+    } with {
+        return value => value,
+        stop(asked, resume) => {
+            let mut sum: u64 = 0;
+            for i in 0..asked {
+                sum = sum +% i;
+            }
+            resume(sum)
+        },
+    }
+}
+
+fn after_resume_beside_a_loop() -> u64 {
+    handle Stop in {
+        let first = Stop::stop(EXTRA);
+        let mut total: u64 = first;
+        for i in 0..LIMIT {
+            total = total +% i;
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) *% SCALE +% asked,
+    }
+}
+
+fn abandoned_in_a_loop() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, _) => asked +% EXTRA,
+    }
+}
+
+fn state_across_a_loop() -> u64 {
+    handle Stop state seen = 0 in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return (value, count) => value *% SCALE +% count,
+        stop(asked, count, resume) => resume(asked, count +% 1),
+    }
+}
+
+fn work_after_a_loop_in_clause() -> u64 {
+    handle Stop in {
+        Stop::stop(LIMIT)
+    } with {
+        return value => value,
+        stop(asked, resume) => {
+            let mut sum: u64 = 0;
+            for i in 0..asked {
+                sum = sum +% i;
+            }
+            resume(sum) *% SCALE +% asked
+        },
+    }
+}
+
+// Both clauses bind `resume`; only the operation performed once works after it.
+fn one_operation_works_after() -> u64 {
+    handle Pair in {
+        let mut total: u64 = Pair::once(EXTRA);
+        for i in 0..LIMIT {
+            total = total +% Pair::each(i);
+        }
+        total
+    } with {
+        return value => value,
+        once(asked, resume) => resume(asked) *% SCALE +% asked,
+        each(asked, resume) => resume(asked),
+    }
+}
+
+fn work_after_beside_a_shadowing_handler() -> u64 {
+    handle Stop in {
+        let first = Stop::stop(EXTRA);
+        first
+            +% (
+                handle Stop in {
+                    rounds()
+                } with {
+                    return value => value,
+                    stop(asked, resume) => resume(asked),
+                }
+            )
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) *% SCALE +% asked,
+    }
+}
+
 fn main() -> i32 {
     if from_helper() != ROUNDS *% SCALE {
         return HELPER_CASE;
     }
     if inside_second_handler() != ROUNDS *% SCALE {
         return NESTED_CASE;
+    }
+    if in_handled_block() != ASKED +% LIMIT *% EXTRA {
+        return BLOCK_CASE;
+    }
+    if loop_in_clause() != ASKED {
+        return CLAUSE_CASE;
+    }
+    if after_resume_beside_a_loop() != (EXTRA +% ASKED) *% SCALE +% EXTRA {
+        return AFTER_CASE;
+    }
+    if abandoned_in_a_loop() != EXTRA {
+        return ABANDON_CASE;
+    }
+    if state_across_a_loop() != ASKED *% SCALE +% LIMIT {
+        return STATE_CASE;
+    }
+    if work_after_a_loop_in_clause() != ASKED *% SCALE +% LIMIT {
+        return LOOPED_CLAUSE_CASE;
+    }
+    if one_operation_works_after() != (EXTRA +% ASKED) *% SCALE +% EXTRA {
+        return MIXED_CASE;
+    }
+    if work_after_beside_a_shadowing_handler() != (EXTRA +% ROUNDS *% SCALE) *% SCALE +% EXTRA {
+        return SHADOWED_CASE;
     }
     0
 }

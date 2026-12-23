@@ -1,0 +1,101 @@
+//! The scheduler's stack as it was when a fiber parked, for a backtrace that
+//! crosses the switch (@vesper/fiber-unwind). The scheduler's frames are live
+//! only between the two switches, so `entry_park` copies them before it parks.
+//! Off until `fiber_capture_scheduler` turns it on for a fiber.
+
+/// The most bytes of a scheduler stack one park copies.
+pub const CAPTURE_BYTES: u64 = 262144;
+
+// Words of a fiber's context page past the `Context` layout of
+// asm/switch.vasm: the buffer, the scheduler's stack top, and the stack
+// pointer and length of the last copy.
+const AT_CAPTURE: u64 = 192;
+const AT_CAPTURE_TOP: u64 = 200;
+const AT_CAPTURE_SP: u64 = 208;
+const AT_CAPTURE_LENGTH: u64 = 216;
+// `Context.scheduler_sp`.
+const AT_SCHEDULER_SP: u64 = 40;
+const WORD_BYTES: u64 = 8;
+
+fn read_word(address: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut word = 0u64;
+    let _ = FiberSys::load(inout word, address, WORD_BYTES);
+    word
+}
+
+fn write_word(address: u64, word: u64) eff [Ffi[FiberSys]] {
+    let _ = FiberSys::store(address, in word, WORD_BYTES);
+}
+
+/// Copy the scheduler's stack at each later park of the context at `ctx`, up
+/// to `scheduler_top`, the top of the stack it resumes the fiber from. A top of
+/// 0 turns the copies off. False when there is no memory for them.
+pub fn capture_scheduler_at(ctx: u64, scheduler_top: u64) -> bool eff [Ffi[FiberSys]] {
+    let mut buffer = read_word(ctx +% AT_CAPTURE);
+    if scheduler_top == 0 {
+        capture_release(ctx);
+        return true;
+    }
+    if buffer == 0 {
+        buffer = FiberSys::calloc(1, CAPTURE_BYTES);
+        if buffer == 0 {
+            return false;
+        }
+        write_word(ctx +% AT_CAPTURE, buffer);
+    }
+    write_word(ctx +% AT_CAPTURE_TOP, scheduler_top);
+    write_word(ctx +% AT_CAPTURE_LENGTH, 0);
+    true
+}
+
+/// Copy the scheduler's stack, when the context at `ctx` asks for it.
+pub fn capture_on_park(ctx: u64) eff [Ffi[FiberSys]] {
+    let buffer = read_word(ctx +% AT_CAPTURE);
+    if buffer == 0 {
+        return;
+    }
+    let sp = read_word(ctx +% AT_SCHEDULER_SP);
+    let top = read_word(ctx +% AT_CAPTURE_TOP);
+    let mut length = 0u64;
+    if top > sp {
+        length = top -% sp;
+        if length > CAPTURE_BYTES {
+            length = CAPTURE_BYTES;
+        }
+    }
+    for index in 0..(length / WORD_BYTES) {
+        let at = index *% WORD_BYTES;
+        write_word(buffer +% at, read_word(sp +% at));
+    }
+    write_word(ctx +% AT_CAPTURE_SP, sp);
+    write_word(ctx +% AT_CAPTURE_LENGTH, length / WORD_BYTES *% WORD_BYTES);
+}
+
+/// Free the copy of the context at `ctx`.
+pub fn capture_release(ctx: u64) eff [Ffi[FiberSys]] {
+    let buffer = read_word(ctx +% AT_CAPTURE);
+    if buffer != 0 {
+        FiberSys::free(buffer);
+        write_word(ctx +% AT_CAPTURE, 0);
+        write_word(ctx +% AT_CAPTURE_LENGTH, 0);
+    }
+}
+
+/// The stack pointer and byte length of the last copy, both 0 without one.
+pub fn captured_extent(ctx: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let length = read_word(ctx +% AT_CAPTURE_LENGTH);
+    if read_word(ctx +% AT_CAPTURE) == 0 || length == 0 {
+        return (0, 0);
+    }
+    (read_word(ctx +% AT_CAPTURE_SP), length)
+}
+
+/// The word of the last copy at byte `offset`, or 0 outside it.
+pub fn captured_word(ctx: u64, offset: u64) -> u64 eff [Ffi[FiberSys]] {
+    let buffer = read_word(ctx +% AT_CAPTURE);
+    let length = read_word(ctx +% AT_CAPTURE_LENGTH);
+    if buffer == 0 || offset >= length || length -% offset < WORD_BYTES {
+        return 0;
+    }
+    read_word(buffer +% offset)
+}

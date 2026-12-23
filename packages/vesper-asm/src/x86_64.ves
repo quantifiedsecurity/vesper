@@ -118,6 +118,14 @@ const BYTES_WRPKRU: u64 = 0xef010f;
 const BYTES_LFENCE: u64 = 0xe8ae0f;
 const BYTES_MFENCE: u64 = 0xf0ae0f;
 const BYTES_SFENCE: u64 = 0xf8ae0f;
+const BYTES_RDPMC: u64 = 0x330f;
+// `rdrand r` is `0f c7 /6`, and `shl r, imm8` is `c1 /4 ib`.
+const OP_GROUP9: u64 = 0x0fc7;
+const GROUP9_RDRAND: u64 = 6;
+const OP_SHIFT_IMM8: u64 = 0xc1;
+// `shl r, 1` has a form without the immediate.
+const OP_SHIFT_ONE: u64 = 0xd1;
+const SHIFT_SHL: u64 = 4;
 const ONE_BYTE: u64 = 1;
 const TWO_BYTES: u64 = 2;
 const THREE_BYTES: u64 = 3;
@@ -554,6 +562,8 @@ fn plain(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
         (BYTES_CPUID, TWO_BYTES)
     } else if is_word(in text, start, end, "rdtsc") {
         (BYTES_RDTSC, TWO_BYTES)
+    } else if is_word(in text, start, end, "rdpmc") {
+        (BYTES_RDPMC, TWO_BYTES)
     } else if is_word(in text, start, end, "rdpkru") {
         (BYTES_RDPKRU, THREE_BYTES)
     } else if is_word(in text, start, end, "wrpkru") {
@@ -673,8 +683,35 @@ pub fn encode(
             statement,
         );
     }
+    if is_word(in text, start, end, "rdrand") {
+        let sized = first.bits == BITS_32 || first.bits == BITS_64;
+        if count != 1 || !is_gpr(in first) || !sized {
+            return ERROR_BAD_OPERANDS;
+        }
+        let wide = first.bits == BITS_64;
+        return put_modrm(inout r#out, PREFIX_NONE, wide, OP_GROUP9, GROUP9_RDRAND, in first);
+    }
     if count != 2 || first.kind == OPERAND_NONE {
         return ERROR_UNKNOWN_INSTRUCTION;
+    }
+    if is_word(in text, start, end, "shl") {
+        let wide = first.bits == BITS_64;
+        if !is_gpr(in first) || !(wide || first.bits == BITS_32) || second.kind != OPERAND_IMM {
+            return ERROR_BAD_OPERANDS;
+        }
+        if second.value >= first.bits {
+            return ERROR_OUT_OF_RANGE;
+        }
+        let opcode = if second.value == 1 {
+            OP_SHIFT_ONE
+        } else {
+            OP_SHIFT_IMM8
+        };
+        let error = put_modrm(inout r#out, PREFIX_NONE, wide, opcode, SHIFT_SHL, in first);
+        if second.value != 1 {
+            put_bytes(inout r#out.code, second.value, 1);
+        }
+        return error;
     }
     if is_word(in text, start, end, "mov") {
         return mov(inout r#out, in first, in second, label, statement);

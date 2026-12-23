@@ -163,7 +163,7 @@ theorem checked_slot (base : Nat) (rs : List Required) (ss : List Installed)
         exact ⟨s, h, eq, by omega⟩
 
 -- offsets::SLOT_SIZE and SLOT_STATE_PTR are statically checked against
--- the repr(C) layout in crates/vesper-fiber-abi/src/abi.rs.
+-- the layout in packages/vesper-fiber-abi/src/fibers.ves.
 def slotSize : Nat := 32
 def stateOffset : Nat := 24
 def wordSize : Nat := 8
@@ -574,6 +574,28 @@ theorem multi_frame_unwind_sound (target : TargetABI) (mem : Nat → UInt64)
         obtain ⟨mid', ht', hv', hr', hm', hu', htail⟩ := hRest
         exact ⟨mid', ht', hv', hr', hm', fun r hr hnm => (hStep r hr).trans (hu' r hr hnm), htail⟩
     exact ih (unwindReg cfa fd innerRegs mem) hChainStep
+
+/-- Every non-aliasing pair of distinct aligned spill slots in an allocation table
+is strictly byte-disjoint (no partial-word aliasing). -/
+theorem table_spills_disjoint (table : AllocationTable)
+    (hNoAlias : NonAliasing (table.entries.map AllocationEntry.location))
+    (hPlaced : ∀ e ∈ table.entries, inCalleeSavedOrSpill table.target e.location)
+    {e1 e2 : AllocationEntry} (h1 : e1 ∈ table.entries) (h2 : e2 ∈ table.entries)
+    {o1 o2 : Nat} (hl1 : e1.location = .spill o1) (hl2 : e2.location = .spill o2)
+    (hne : e1 ≠ e2) :
+    o1 + wordSize ≤ o2 ∨ o2 + wordSize ≤ o1 := by
+  have ha : alignedSpill o1 := by
+    have := hPlaced e1 h1
+    simpa [inCalleeSavedOrSpill, hl1] using this
+  have hb : alignedSpill o2 := by
+    have := hPlaced e2 h2
+    simpa [inCalleeSavedOrSpill, hl2] using this
+  have hLocNe : e1.location ≠ e2.location :=
+    map_nodup_ne (nonAliasing_nodup hNoAlias) h1 h2 hne
+  have hOffNe : o1 ≠ o2 := by
+    intro eq
+    exact hLocNe (by rw [hl1, hl2, eq])
+  exact aligned_distinct_spills_disjoint ha hb hOffNe
 
 end Vesper.HandlerEvidence
 

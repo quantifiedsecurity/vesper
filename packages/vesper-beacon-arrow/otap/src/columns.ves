@@ -12,7 +12,6 @@ use @vesper/beacon-arrow-ipc::table::{
     LIST,
     NANOSECONDS,
     NULL_ENTRY,
-    NULL_SLOT,
     STRUCTURE,
     Slot,
     ColumnTable,
@@ -132,14 +131,14 @@ fn absent_cells(rows: u64) -> ChunkSeq[Cell] {
 fn slot_of(in table: ColumnTable, at: u64) -> Slot {
     match table.slots.try_get(at) {
         Option::Some(slot) => slot,
-        Option::None => Slot { start: 0, len: NULL_SLOT },
+        Option::None => Slot { start: 0, len: Option::None },
     }
 }
 
-fn little_endian(in text: Slice[u8], slot: Slot) -> u64 {
+fn little_endian(in text: Slice[u8], start: u64, len: u64) -> u64 {
     let mut bits: u64 = 0;
-    for i in 0..slot.len {
-        let byte = widen_u64(text.try_get(slot.start +% i).unwrap_or(0));
+    for i in 0..len {
+        let byte = widen_u64(text.try_get(start +% i).unwrap_or(0));
         bits = bits | wrapping_shl_u64(byte, wrapping_u32(i *% BYTE_BITS));
     }
     bits
@@ -149,10 +148,14 @@ fn scalar_cells(in table: ColumnTable, in text: ChunkSeq[u8], field: Field) -> C
     let mut cells = ChunkSeq::new[Cell]();
     for row in 0..field.rows {
         let slot = slot_of(in table, field.first +% row);
-        if slot.len == NULL_SLOT {
-            cells.push(Cell { present: false, bits: 0 });
-        } else {
-            cells.push(Cell { present: true, bits: little_endian(in text.as_slice(), slot) });
+        match slot.len {
+            Option::Some(len) => {
+                let bits = little_endian(in text.as_slice(), slot.start, len);
+                cells.push(Cell { present: true, bits });
+            },
+            Option::None => {
+                cells.push(Cell { present: false, bits: 0 });
+            },
         }
     }
     cells
@@ -238,10 +241,13 @@ fn texts_of(in table: ColumnTable, field: Field) -> ChunkSeq[Text] {
     let mut texts = ChunkSeq::new[Text]();
     for row in 0..field.rows {
         let slot = slot_of(in table, field.first +% row);
-        if slot.len == NULL_SLOT {
-            texts.push(no_text());
-        } else {
-            texts.push(Text { start: slot.start, len: slot.len });
+        match slot.len {
+            Option::Some(len) => {
+                texts.push(Text { start: slot.start, len });
+            },
+            Option::None => {
+                texts.push(no_text());
+            },
         }
     }
     texts
@@ -285,10 +291,15 @@ pub fn strings(
     }
     for row in 0..field.rows {
         let slot = slot_of(in table, field.first +% row);
-        if slot.len != NULL_SLOT {
-            charge(inout budget, slot.len);
-        } else if field.dictionary && slot.start == NULL_ENTRY {
-            Fail::raise(column_error(Kind::NullValue, name));
+        match slot.len {
+            Option::Some(len) => {
+                charge(inout budget, len);
+            },
+            Option::None => {
+                if field.dictionary && slot.start == NULL_ENTRY {
+                    Fail::raise(column_error(Kind::NullValue, name));
+                }
+            },
         }
     }
     texts_of(in table, field)
@@ -311,8 +322,8 @@ pub fn binaries(
     }
     for row in 0..field.rows {
         let slot = slot_of(in table, field.first +% row);
-        if slot.len != NULL_SLOT {
-            charge(inout budget, slot.len);
+        if let Option::Some(len) = slot.len {
+            charge(inout budget, len);
         }
     }
     texts_of(in table, field)
@@ -345,19 +356,17 @@ pub fn lists(
     for row in 0..field.rows {
         let slot = slot_of(in table, field.first +% row);
         let first = words.len();
-        if slot.len != NULL_SLOT {
-            if slot.start > values.rows || slot.len > values.rows -% slot.start {
+        if let Option::Some(count) = slot.len {
+            if slot.start > values.rows || count > values.rows -% slot.start {
                 Fail::raise(error(Kind::Ipc));
             }
-            for i in 0..slot.len {
+            for i in 0..count {
                 let value = slot_of(in table, values.first +% slot.start +% i);
-                words.push(
-                    if value.len == NULL_SLOT {
-                        0
-                    } else {
-                        little_endian(in text.as_slice(), value)
-                    }
-                );
+                let word = match value.len {
+                    Option::Some(len) => little_endian(in text.as_slice(), value.start, len),
+                    Option::None => 0,
+                };
+                words.push(word);
             }
         }
         groups.push(Group { first, count: words.len() -% first });
@@ -393,7 +402,7 @@ pub fn require_struct(in table: ColumnTable, column: u64, name: u64) eff [Fail[D
 
 pub fn row_valid(in table: ColumnTable, column: u64, row: u64) -> bool {
     match table.fields.try_get(column) {
-        Option::Some(field) => slot_of(in table, field.first +% row).len != NULL_SLOT,
+        Option::Some(field) => slot_of(in table, field.first +% row).len.is_some(),
         Option::None => false,
     }
 }

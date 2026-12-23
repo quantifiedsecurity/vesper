@@ -1,0 +1,239 @@
+// The public CLI and the shipped offline matcher must both reproduce the
+// independently authored, ordered search vectors, including malformed queries.
+use @vesper-std/bytes::ascii::{CLOSE_BRACKET, COMMA, OPEN_BRACKET};
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, read_string, write};
+use @vesper-test/cli::executable_on_path;
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    NULL,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_string,
+    root,
+};
+use self::json::{equals, same};
+use self::support::{Context, diagnostic, fixture, has, invoke, join, report, status, string};
+
+pub const BROKER: Str = "broker.ves";
+pub const BROKER_SOURCE: Str = "examples/broker.ves";
+pub const BROKER_GOLD: Str = "golden/broker-search-index.json";
+pub const PACKAGE_GOLD: Str = "golden/codex-package-search-index.json";
+pub const PACKAGE_DOC: Str = "doc\t.\t--json";
+pub const PACKAGE_BUNDLE: Str = "doc\t.\t--bundle\tsite";
+pub const SITE_INDEX: Str = "site/index.html";
+pub const SEARCH_LINK: Str = "href=\"search.html\"";
+
+const SCRIPT: Str = "packages/vesper-doc/data/search.js";
+const SCRIPT_START: Str = "<script>const CODEX_HREF=\"index.html\";\n";
+const SCRIPT_END: Str = "</script>";
+const BROKER_BUNDLE: Str = "doc\tbroker.ves\t--bundle\tsite";
+const BROKER_QUERIES: Str = "golden/broker-search-results.json";
+const PACKAGE_QUERIES: Str = "golden/codex-package-search-results.json";
+const BROKER_COUNT: u64 = 18;
+const PACKAGE_COUNT: u64 = 20;
+const QUERY: Str = "query";
+const HITS: Str = "hits";
+const SEARCH: Str = "text_search";
+const ERROR: Str = "error";
+const INVALID: Str = "invalid search query";
+const SVG: Str = "http://www.w3.org/2000/svg";
+const HOST: Str = "tests/cli/codex/data/matcher.c";
+const CC: Str = "cc";
+const NODE: Str = "node";
+const ADDON: Str = "matcher.node";
+
+pub fn offline(in text: Str) -> bool {
+    if has(in text, in "https://") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut start: u64 = 0;
+    while start < bytes.len() {
+        let Option::Some(n) = find(in bytes[start..bytes.len()], in "http://".as_bytes()) else {
+            return true;
+        };
+        start = start +% n;
+        if !starts_with(in bytes[start..bytes.len()], in SVG.as_bytes()) {
+            return false;
+        }
+        start = start +% SVG.as_bytes().len();
+    }
+    true
+}
+
+fn script_matches(in text: Str, in script: Str) -> bool {
+    let bytes = text.as_bytes();
+    let Option::Some(n) = find(in bytes, in SCRIPT_START.as_bytes()) else {
+        return false;
+    };
+    let start = n +% SCRIPT_START.as_bytes().len();
+    let Option::Some(len) = find(in bytes[start..bytes.len()], in SCRIPT_END.as_bytes()) else {
+        return false;
+    };
+    bytes[start..(start +% len)].eq(in script.as_bytes())
+}
+
+fn compare_offline(
+    in cx: Context,
+    in dir: Str,
+    in cases: Doc,
+    in script: Str,
+    in input: Slice[u8],
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(node) = executable_on_path(in NODE) else {
+        diagnostic(in "Node unavailable for browser matcher comparison");
+        return true;
+    };
+    let Option::Some(cc) = executable_on_path(in CC) else {
+        return false;
+    };
+    write(in join(in dir, in "search.js").as_str(), in script.as_bytes());
+    write(in join(in dir, in "queries.json").as_str(), in input);
+    let mut flags = String::new();
+    flags.push_str(in "-fPIC\t-shared\t");
+    flags.push_str(in join(in cx.repo.as_str(), in HOST).as_str());
+    flags.push_str(in "\t-o\t");
+    flags.push_str(in ADDON);
+    let Option::Some(_) = invoke(in cx, in cc.as_str(), in dir, in flags.as_str(), true) else {
+        return false;
+    };
+    let Option::Some(result) = invoke(in cx, in node.as_str(), in dir, in ADDON, true) else {
+        return false;
+    };
+    let replies = parse(in result.stdout_bytes.as_slice());
+    let count = items(in cases, root(in cases));
+    if failed(in replies) || items(in replies, root(in replies)) != count {
+        return false;
+    }
+    for i in 0..count {
+        let record = item(in cases, root(in cases), i);
+        let expected = field(in cases, record, in HITS);
+        let actual = item(in replies, root(in replies), i);
+        if !same(in replies, actual, in cases, expected) {
+            diagnostic(in string(in cases, field(in cases, record, in QUERY)).as_str());
+            return false;
+        }
+    }
+    true
+}
+
+fn malformed(in cx: Context, in dir: Str, in command: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let d = report(in cx, in dir, in command, false);
+    let message = string(in d, field(in d, root(in d), in ERROR));
+    has(in message.as_str(), in INVALID)
+}
+
+fn search(
+    in cx: Context,
+    in dir: Str,
+    in prefix: Str,
+    in query: Str,
+    in cases: Doc,
+    expected: u64,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut command = String::new();
+    command.push_str(in prefix);
+    command.push_str(in query);
+    if expected == NONE {
+        return false;
+    }
+    if kind(in cases, expected) == NULL {
+        return malformed(in cx, in dir, in command.as_str());
+    }
+    let d = report(in cx, in dir, in command.as_str(), true);
+    let answer = field(in d, root(in d), in SEARCH);
+    same(in d, field(in d, answer, in HITS), in cases, expected)
+}
+
+pub fn bundle(in cx: Context, in dir: Str, package: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let command = if package {
+        PACKAGE_BUNDLE
+    } else {
+        BROKER_BUNDLE
+    };
+    if !status(in cx, in dir, in command, true) || !status(in cx, in dir, in command, false) {
+        return false;
+    }
+    let page = read_string(in join(in dir, in "site/search.html").as_str());
+    let index = read_string(in join(in dir, in "site/search-index.json").as_str());
+    let html = read_string(in join(in dir, in SITE_INDEX).as_str());
+    let script = read_string(in join(in cx.repo.as_str(), in SCRIPT).as_str());
+    let expected = fixture(in cx, in if package { PACKAGE_GOLD } else { BROKER_GOLD });
+    let d = parse(in index.as_bytes());
+    if !offline(in page.as_str())
+        || !offline(in html.as_str())
+        || !has(in page.as_str(), in "id=\"codex-index\"")
+        || !script_matches(in page.as_str(), in script.as_str())
+        || !equals(in d, root(in d), in expected.as_str())
+    {
+        diagnostic(in "Offline search bundle index or matcher");
+        return false;
+    }
+    if !package
+        && (!has(in html.as_str(), in "<a href=\"search.html\">Search signatures</a>")
+            || !has(in html.as_str(), in "<article id=\"item-publish\">")
+            || !malformed(in cx, in dir, in "doc\tbroker.ves\t--json\t--search\t-> ")
+            || !malformed(
+                in cx,
+                in dir,
+                in "doc\tbroker.ves\t--json\t--search\tinout Broker -> () eff [_]",
+            )
+            || !malformed(in cx, in dir, in "doc\tbroker.ves\t--json\t--search\tx -> y z")
+            || !status(in cx, in dir, in "doc\tbroker.ves\t--search\tconf", false))
+    {
+        return false;
+    }
+    let records = fixture(
+        in cx,
+        in if package {
+            PACKAGE_QUERIES
+        } else {
+            BROKER_QUERIES
+        },
+    );
+    let cases = parse(in records.as_bytes());
+    let queries = parse(in include_str("data/queries.golden").as_bytes());
+    let order = field(in queries, root(in queries), in if package { "package" } else { "broker" });
+    let count = if package { PACKAGE_COUNT } else { BROKER_COUNT };
+    if failed(in cases)
+        || items(in cases, root(in cases)) != count
+        || failed(in queries)
+        || items(in queries, order) != count
+    {
+        return false;
+    }
+    let prefix = if package {
+        "doc\t.\t--json\t--search\t"
+    } else {
+        "doc\tbroker.ves\t--json\t--search\t"
+    };
+    let mut input = ChunkSeq::new[u8]();
+    input.push(OPEN_BRACKET);
+    for i in 0..count {
+        let record = item(in cases, root(in cases), i);
+        let at = item(in queries, order, i);
+        let query = string(in queries, at);
+        let hits = field(in cases, record, in HITS);
+        if query.as_bytes().is_empty()
+            || !same(in cases, field(in cases, record, in QUERY), in queries, at)
+            || !search(in cx, in dir, in prefix, in query.as_str(), in cases, hits)
+        {
+            diagnostic(in query.as_str());
+            return false;
+        }
+        if i != 0 {
+            input.push(COMMA);
+        }
+        put_string(inout input, in query.as_bytes());
+    }
+    input.push(CLOSE_BRACKET);
+    compare_offline(in cx, in dir, in cases, in script.as_str(), in input.as_slice())
+}

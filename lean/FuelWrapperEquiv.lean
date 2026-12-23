@@ -90,4 +90,38 @@ theorem fuel_exists_iff_wrapper {α β : Type}
     exact runFuel_agrees_with_fixpoint hmono hfix n x v hn
   · exact hcomplete x v
 
+/-- Two terminating evaluations of `runFuel F` on the same input agree on the
+exact returned value regardless of which fuel bound was used. -/
+theorem runFuel_deterministic {α β : Type}
+    {F : (α → Option β) → (α → Option β)}
+    (hmono : Monotone F) {m n : Nat} {x : α} {v₁ v₂ : β}
+    (hm : runFuel F m x = some v₁) (hn : runFuel F n x = some v₂) :
+    v₁ = v₂ := by
+  have h1 : runFuel F (max m n) x = some v₁ :=
+    runFuel_mono hmono (Nat.le_max_left m n) x v₁ hm
+  have h2 : runFuel F (max m n) x = some v₂ :=
+    runFuel_mono hmono (Nat.le_max_right m n) x v₂ hn
+  exact Option.some.inj (h1.symm.trans h2)
+
+/-- Monadic sequential composition of two `$fuel` proof companions agrees with
+sequential execution of their corresponding recursive runtime wrappers. -/
+theorem runFuel_seq_comp {α β γ : Type}
+    {F : (α → Option β) → (α → Option β)}
+    {G : (β → Option γ) → (β → Option γ)}
+    (hmonoF : Monotone F) (hmonoG : Monotone G)
+    {wrapF : α → Option β} {wrapG : β → Option γ}
+    (hfixF : ∀ x, wrapF x = F wrapF x)
+    (hfixG : ∀ y, wrapG y = G wrapG y)
+    (m n : Nat) (x : α) (z : γ)
+    (hrun : (runFuel F m x).bind (runFuel G n) = some z) :
+    (wrapF x).bind wrapG = some z := by
+  cases hf : runFuel F m x with
+  | none =>
+    simp [hf] at hrun
+  | some y =>
+    simp only [hf, Option.bind_some] at hrun
+    have hwf : wrapF x = some y := runFuel_agrees_with_fixpoint hmonoF hfixF m x y hf
+    have hwg : wrapG y = some z := runFuel_agrees_with_fixpoint hmonoG hfixG n y z hrun
+    simp [hwf, hwg]
+
 end Vesper.ExtractorSoundness.FuelWrapper

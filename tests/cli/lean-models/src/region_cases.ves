@@ -1,0 +1,168 @@
+// Evaluate each checker result as the right-hand side of a closed Lean
+// equation. Kernel reduction supplies the independent continuation verdict.
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/lean-audit::names::{Names, code, insert, names};
+use @vesper-test/lean-runner::{compile, concat};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    unique_field,
+};
+use self::format_report::verify;
+use self::packet_audit::{ACCEPTED, JSON, THEOREMS};
+use self::proof_fields::{equals, join, string, text};
+use self::proof_io::{Runner, arguments, exited, ok, push, runner};
+use self::verify_tools::{CHECK, SOURCE, failed_case, has};
+
+pub const REGIONS: Str = "regions_backends";
+const MODEL: Str = "lean/StrataRegions.lean";
+const FIXTURES: Str = "tests/cli/lean-models/data/regions.golden";
+const SCOPE: Str = "\nopen Vesper.StrataRegions\n";
+const DECL: Str = "theorem ";
+const PREFIX: Str = "Vesper.StrataRegions.";
+const PRINT: Str = "\n#print axioms ";
+const MODULE: Str = "StrataRegionsAudit";
+const CLAIMS: u64 = 177;
+const CONTINUATIONS: u64 = 24;
+const OWNER_GUARDS: u64 = 12;
+const CHECKS: Str = "checks";
+const CODE: Str = "code";
+const DIAGNOSTIC: Str = "diagnostic";
+const PROGRAM: Str = "source";
+const SCAN: Str = "scan";
+const EXAMPLE: Str = "example : ";
+const ACCEPT: Str = " = true := rfl\n";
+const REFUSE: Str = " = false := rfl\n";
+
+fn verdict(in config: Runner, in data: Str, in diagnostic: Str) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = arguments();
+    push(inout args, in CHECK);
+    push(inout args, in SOURCE);
+    push(inout args, in JSON);
+    let output = verify(in config, in data.as_bytes(), in args)?;
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let list = root(in doc);
+    if failed(in doc) || kind(in doc, list) != ARRAY {
+        return Option::None;
+    }
+    if items(in doc, list) == 0 {
+        return if ok(in output) {
+            Option::Some(true)
+        } else {
+            Option::None
+        };
+    }
+    if !exited(in output, 1) {
+        return Option::None;
+    }
+    for i in 0..items(in doc, list) {
+        if !equals(in doc, item(in doc, list, i), in CODE, in diagnostic) {
+            return Option::None;
+        }
+    }
+    Option::Some(false)
+}
+
+fn observations(in config: Runner, in d: Doc, inout model: ChunkSeq[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let checks = unique_field(in d, root(in d), in CHECKS);
+    if items(in d, checks) != CONTINUATIONS +% OWNER_GUARDS {
+        return Option::None;
+    }
+    let mut seen = names();
+    for i in 0..items(in d, checks) {
+        let row = item(in d, checks, i);
+        let program = text(in d, row, in PROGRAM);
+        let diagnostic = text(in d, row, in DIAGNOSTIC);
+        let expression = text(in d, row, in SCAN);
+        // Slice and slot owners share a product row in the erased model.
+        if expression.is_empty() || !insert(inout seen, in program.as_bytes()) {
+            return Option::None;
+        }
+        let actual = match verdict(in config, in program.as_str(), in diagnostic.as_str()) {
+            Option::Some(value) => value,
+            Option::None => return Option::Some(failed_case(in program.as_str())),
+        };
+        let expected = unique_field(in d, row, in ACCEPTED);
+        if (i < CONTINUATIONS) != (expected == NONE)
+            || (expected != NONE && actual != is_true(in d, expected))
+        {
+            return Option::Some(failed_case(in program.as_str()));
+        }
+        model.extend(in EXAMPLE.as_bytes());
+        model.extend(in expression.as_bytes());
+        model.extend(
+            in if actual {
+                ACCEPT.as_bytes()
+            } else {
+                REFUSE.as_bytes()
+            }
+        );
+    }
+    Option::Some(true)
+}
+
+fn claims(in d: Doc, inout model: ChunkSeq[u8]) -> Option[Names] {
+    let body = code(in model.as_slice())?;
+    let theorems = unique_field(in d, root(in d), in THEOREMS);
+    if items(in d, theorems) != CLAIMS {
+        return Option::None;
+    }
+    let mut expected = names();
+    for i in 0..CLAIMS {
+        let name = string(in d, item(in d, theorems, i));
+        let qualified = concat(in PREFIX, in name.as_str());
+        let declaration = concat(in DECL, in name.as_str());
+        if name.is_empty()
+            || !has(in body.as_slice(), in declaration.as_str())
+            || !insert(inout expected, in qualified.as_bytes())
+        {
+            return Option::None;
+        }
+        model.extend(in PRINT.as_bytes());
+        model.extend(in qualified.as_bytes());
+    }
+    Option::Some(expected)
+}
+
+pub fn suite(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let config = match runner(in lean, in compiler, in scratch, true) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let file = join(in repo, in MODEL);
+    let table = join(in repo, in FIXTURES);
+    let mut model = read(in file.as_str());
+    let bytes = read(in table.as_str());
+    let doc = parse(in bytes.as_slice());
+    if failed(in doc) {
+        return false;
+    }
+    let expected = match claims(in doc, inout model) {
+        Option::Some(set) => set,
+        Option::None => return failed_case(in MODEL),
+    };
+    model.extend(in SCOPE.as_bytes());
+    if !observations(in config, in doc, inout model).unwrap_or(false) {
+        return failed_case(in FIXTURES);
+    }
+    compile(
+        in config.lean.as_str(),
+        in scratch,
+        in MODULE,
+        in model.as_slice(),
+        in expected,
+        true,
+        false,
+    )
+}

@@ -1,0 +1,257 @@
+// Run a compiler-produced library through the actual BenchImage bindings.
+// Both optimization settings must preserve every return ABI, the run
+// limit, and the measured windows. The image name includes a space.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_linux, os_macos, var};
+use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+
+const TIMEOUT_MS: u64 = 180000;
+const CAPTURE_BYTES: u64 = 262144;
+const FAILED: u64 = 1;
+const ROOT: Str = "/tmp";
+const REPO: Str = "VESPER_REPO";
+const COMPILER: Str = "VESPER";
+const ARG_PATH: Str = "PATH";
+const CC: Str = "cc";
+const OUTPUT: Str = "-o";
+const BUILD: Str = "build";
+const PACKAGE: Str = ".";
+const DISABLE_OPT: Str = "--no-opt";
+const LIB: Str = "--lib";
+const LIB_NAME: Str = "--lib-name";
+const LIBRARY: Str = "demo";
+const OBJECT: Str = "demo.o";
+const SOURCE: Str = "demo.ves";
+const SHARED: Str = "-shared";
+const DYLIB: Str = "-dynamiclib";
+const IMAGE: Str = "demo image.so";
+const DRIVER: Str = "driver";
+const SRC: Str = "src";
+const MANIFEST: Str = "Loom.toml";
+const ENTRY: Str = "src/lib.ves";
+const REPO_KEY: Str = "@ROOT@";
+const IMAGE_KEY: Str = "@IMAGE@";
+
+const BENCH: Str = "packages/vesper-tool-bench";
+const MIGRATE: Str = "packages/vesper-tool-migrate";
+const BENCH_USAGE: Str = "Usage: vesper bench FILE";
+const MIGRATE_USAGE: Str = "Usage: vesper migrate --source";
+const HELP: Str = "--help";
+const BAD_OPTION: Str = "--invalid-option";
+const USAGE_ERROR: i64 = 1;
+
+copy enum Action {
+    Tool,
+    Help,
+    Invalid,
+    Library,
+    Link,
+    Build(bool),
+    Run,
+}
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in "/");
+    file.push_str(in name);
+    file
+}
+
+fn fill(in source: Str, in key: Str, in value: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let text = source.as_bytes();
+    let mut start = 0;
+    while let Option::Some(at) = find(in text[start..text.len()], in key.as_bytes()) {
+        bytes.extend(in text[start..start +% at]);
+        bytes.extend(in value.as_bytes());
+        start = start +% at +% key.as_bytes().len();
+    }
+    bytes.extend(in text[start..text.len()]);
+    bytes
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn arguments(inout spec.{process}: CommandSpec, action: Action, in parameter: Str) -> bool {
+    match action {
+        Action::Library =>
+            arg(inout spec, in BUILD)
+                && arg(inout spec, in LIB)
+                && arg(inout spec, in LIB_NAME)
+                && arg(inout spec, in LIBRARY)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in OBJECT)
+                && arg(inout spec, in SOURCE),
+        Action::Link =>
+            arg(inout spec, in parameter)
+                && arg(inout spec, in OBJECT)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in IMAGE),
+        Action::Build(opt) =>
+            arg(inout spec, in BUILD)
+                && arg(inout spec, in PACKAGE)
+                && (opt || arg(inout spec, in DISABLE_OPT))
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in DRIVER),
+        Action::Tool =>
+            arg(inout spec, in BUILD)
+                && arg(inout spec, in parameter)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in DRIVER),
+        Action::Help => arg(inout spec, in HELP),
+        Action::Invalid => arg(inout spec, in BAD_OPTION),
+        Action::Run => true,
+    }
+}
+
+fn invoke(in program: Str, in dir: Str, in search: Str, action: Action, in parameter: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in ARG_PATH, in search) != Result::Ok(())
+        || !arguments(inout spec, action, parameter)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        let matched = match action {
+            Action::Help =>
+                status.code == 0
+                    && find(in result.stdout_bytes.as_slice(), in parameter.as_bytes())
+                        == Option::Some(0),
+            Action::Invalid =>
+                status.code == USAGE_ERROR
+                    && find(in result.stderr_bytes.as_slice(), in BAD_OPTION.as_bytes())
+                        != Option::None,
+            _ => status.code == 0,
+        };
+        if status.exited && !result.truncated && matched {
+            return true;
+        }
+    }
+    write_stderr(in result.stdout_bytes.as_slice());
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn options(
+    in compiler: Str,
+    in dir: Str,
+    in search: Str,
+    in package_path: Str,
+    in usage: Str,
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let app = location(in dir, in DRIVER);
+    invoke(in compiler, in dir, in search, Action::Tool, in package_path)
+        && invoke(in app.as_str(), in dir, in search, Action::Help, in usage)
+        && invoke(in app.as_str(), in dir, in search, Action::Invalid, in usage)
+}
+
+fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !options(
+        in compiler,
+        in dir,
+        in search,
+        in location(in repo, in BENCH).as_str(),
+        in BENCH_USAGE,
+    )
+        || !options(
+            in compiler,
+            in dir,
+            in search,
+            in location(in repo, in MIGRATE).as_str(),
+            in MIGRATE_USAGE,
+        )
+    {
+        return false;
+    }
+    let cc = match executable_on_path(in CC) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let link_mode = if os() == os_macos() { DYLIB } else { SHARED };
+    let manifest = location(in dir, in MANIFEST);
+    let entry = location(in dir, in ENTRY);
+    let app = location(in dir, in DRIVER);
+    let image = location(in dir, in IMAGE);
+    create_dir_all(in location(in dir, in SRC).as_str());
+    let baseline = fill(in include_str("data/baseline.toml.in"), in REPO_KEY, in repo);
+    write(in manifest.as_str(), in baseline.as_slice());
+    write(in entry.as_str(), in include_str("data/revision.in").as_bytes());
+    if !invoke(in compiler, in dir, in search, Action::Build(true), in link_mode)
+        || !invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
+    {
+        return false;
+    }
+    write(in location(in dir, in SOURCE).as_str(), in include_str("data/demo.in").as_bytes());
+    if !invoke(in compiler, in dir, in search, Action::Library, in link_mode)
+        || !invoke(in cc.as_str(), in dir, in search, Action::Link, in link_mode)
+    {
+        return false;
+    }
+    let kernel = fill(in include_str("data/kernel.toml.in"), in REPO_KEY, in repo);
+    let program = fill(in include_str("data/driver.in"), in IMAGE_KEY, in image.as_str());
+    write(in manifest.as_str(), in kernel.as_slice());
+    write(in entry.as_str(), in program.as_slice());
+    invoke(in compiler, in dir, in search, Action::Build(true), in link_mode)
+        && invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
+        && invoke(in compiler, in dir, in search, Action::Build(false), in link_mode)
+        && invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if os() != os_linux() && os() != os_macos() {
+        return 0;
+    }
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in ARG_PATH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        exercise(in compiler.as_str(), in dir.as_str(), in repo.as_str(), in search.as_str())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) != Result::Ok(()) || !ok {
+        return FAILED;
+    }
+    0
+}

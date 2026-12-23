@@ -1,0 +1,382 @@
+// Each build runs twice in the same directory with the previous outputs
+// removed. A matching output summary alone cannot establish repeatability.
+use @vesper-std/bytes::read_u16_le;
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, arch, arch_aarch64, exists, read, remove_file, write, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    STRING,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    string_span,
+};
+
+const COMPILER: Str = "VESPER";
+const TEMP: Str = "TMPDIR";
+const WINDOWS_TEMP: Str = "TEMP";
+const TMP: Str = "/tmp";
+const BUILD_UI: Str = "VESPER_BUILD_UI";
+const SIMPLE: Str = "simple";
+const CASES: u64 = 13;
+const FAILED: u64 = 1;
+const REFUSED: i64 = 1;
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const SOURCE: Str = "source";
+const GENERIC: Str = "generic";
+const DIRECTIVE: Str = "directive";
+const SCALAR: Str = "scalar";
+const FLOAT: Str = "float";
+const LOOPS: Str = "loops";
+const TARGET: Str = "target";
+const HOST: Str = "host";
+const X86: Str = "x86_64";
+const ARM: Str = "aarch64";
+const RISCV: Str = "riscv64";
+const TARGET_X86: Str = "x86_64-unknown-linux-gnu";
+const TARGET_ARM: Str = "aarch64-unknown-linux-gnu";
+const TARGET_RISCV: Str = "riscv64gc-unknown-linux-gnu";
+const MACHINE_OFFSET: u64 = 18;
+const EM_X86: u16 = 62;
+const EM_ARM: u16 = 183;
+const EM_RISCV: u16 = 243;
+const FLAGS: Str = "flags";
+const REFUSAL: Str = "refused";
+const EXPORTS: Str = "exports";
+const FUNCTIONS: Str = "functions";
+const NAME: Str = "name";
+const ABI: Str = "abi";
+const BUILD: Str = "build";
+const LIBRARY: Str = "--lib";
+const LIB_NAME: Str = "--lib-name";
+const PROBE: Str = "probe";
+const TARGET_FLAG: Str = "--target";
+const OUTPUT: Str = "-o";
+const INTERFACE: Str = "--interface";
+const INPUT_FILE: Str = "probe.ves";
+const OBJECT_FILE: Str = "probe.o";
+const INTERFACE_FILE: Str = "probe.json";
+const SUMMARY: Str = " exported function(s), ";
+
+fn join(in dir: Str, in file: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in "/");
+    path.push_str(in file);
+    path
+}
+
+fn matches(in doc: Doc, node: u64, in text: Str) -> bool {
+    let (a, b) = string_span(in doc, node);
+    kind(in doc, node) == STRING && doc.pool[a..b].eq(in text.as_bytes())
+}
+
+fn source(in doc: Doc, row: u64) -> Str {
+    let key = field(in doc, row, in SOURCE);
+    if matches(in doc, key, in GENERIC) {
+        return "pub fn id[T](sink x: T) -> T { x }\npub fn one() -> i64 { 1 }\n";
+    }
+    if matches(in doc, key, in DIRECTIVE) {
+        return "// @export instance id[u8]\npub fn id[T](sink x: T) -> T { x }\n";
+    }
+    if matches(in doc, key, in SCALAR) {
+        return "pub fn one() -> i64 { 1 }\n";
+    }
+    if matches(in doc, key, in FLOAT) {
+        return "pub fn f(x: f64) -> f64 { floor(x) + sqrt(x) }\npub fn g(x: f64) -> f64 { trunc(x) }\n";
+    }
+    if matches(in doc, key, in LOOPS) {
+        return "pub fn sum(n: i64) -> i64 {\n    let mut t = 0;\n    for i in 0..n {\n        if i == 7 {\n            return t;\n        }\n        t = wrapping_add(t, i);\n    }\n    t\n}\n";
+    }
+    ""
+}
+
+fn machine(in doc: Doc, row: u64) -> u16 {
+    let target = field(in doc, row, in TARGET);
+    if matches(in doc, target, in HOST) {
+        return if arch() == arch_aarch64() {
+            EM_ARM
+        } else {
+            EM_X86
+        };
+    }
+    if matches(in doc, target, in X86) {
+        return EM_X86;
+    }
+    if matches(in doc, target, in ARM) {
+        return EM_ARM;
+    }
+    if matches(in doc, target, in RISCV) {
+        return EM_RISCV;
+    }
+    0
+}
+
+fn triple(architecture: u16) -> Str {
+    if architecture == EM_ARM {
+        return TARGET_ARM;
+    }
+    if architecture == EM_RISCV {
+        return TARGET_RISCV;
+    }
+    TARGET_X86
+}
+
+fn arg(inout spec.{process}: CommandSpec, in value: Str) -> bool {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+fn arguments(inout spec.{process}: CommandSpec, in dir: Str, in doc: Doc, row: u64) -> bool {
+    if set_env(inout spec, in BUILD_UI, in SIMPLE) != Result::Ok(())
+        || !arg(inout spec, in BUILD)
+        || !arg(inout spec, in LIBRARY)
+        || !arg(inout spec, in LIB_NAME)
+        || !arg(inout spec, in PROBE)
+    {
+        return false;
+    }
+    if !matches(in doc, field(in doc, row, in TARGET), in HOST) {
+        let architecture = machine(in doc, row);
+        if architecture == 0
+            || !arg(inout spec, in TARGET_FLAG)
+            || !arg(inout spec, in triple(architecture))
+        {
+            return false;
+        }
+    }
+    let flags = field(in doc, row, in FLAGS);
+    if kind(in doc, flags) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, flags) {
+        let (a, b) = string_span(in doc, item(in doc, flags, i));
+        let flag = match String::from_utf8(in doc.pool[a..b]) {
+            Option::Some(flag) => flag,
+            Option::None => return false,
+        };
+        if !arg(inout spec, in flag.as_str()) {
+            return false;
+        }
+    }
+    arg(inout spec, in join(in dir, in INPUT_FILE).as_str())
+        && arg(inout spec, in OUTPUT)
+        && arg(inout spec, in join(in dir, in OBJECT_FILE).as_str())
+        && arg(inout spec, in INTERFACE)
+        && arg(inout spec, in join(in dir, in INTERFACE_FILE).as_str())
+}
+
+fn interface_matches(in doc: Doc, row: u64, in interface: Slice[u8], in output: Slice[u8]) -> bool {
+    let api = parse(in interface);
+    let expected = field(in doc, row, in EXPORTS);
+    let actual = field(in api, root(in api), in FUNCTIONS);
+    let count = items(in doc, expected);
+    let (a, b) = string_span(in doc, field(in doc, row, in ABI));
+    let abi = match String::from_utf8(in doc.pool[a..b]) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    if failed(in api)
+        || !matches(in api, field(in api, root(in api), in ABI), in abi.as_str())
+        || count == 0
+        || items(in api, actual) != count
+    {
+        return false;
+    }
+    let mut summary = ChunkSeq::new[u8]();
+    summary.extend(in "(".as_bytes());
+    write_u64(inout summary, count);
+    summary.extend(in SUMMARY.as_bytes());
+    summary.extend(in abi.as_bytes());
+    summary.extend(in ")".as_bytes());
+    if find(in output, in summary.as_slice()).is_none() {
+        return false;
+    }
+    // Match as a multiset. Interface order does not affect the export ABI.
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(count, false);
+    for i in 0..count {
+        let (start, end) = string_span(in doc, item(in doc, expected, i));
+        let name = match String::from_utf8(in doc.pool[start..end]) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut found = false;
+        for j in 0..count {
+            let key = field(in api, item(in api, actual, j), in NAME);
+            if !seen.try_get(j).unwrap_or(true) && matches(in api, key, in name.as_str()) {
+                found = seen.try_set(j, true);
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+struct Build {
+    object: ChunkSeq[u8],
+    interface: ChunkSeq[u8],
+    output: Captured,
+}
+
+fn build(in compiler: Str, in dir: Str, in doc: Doc, row: u64) -> Option[Build]
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let code = source(in doc, row);
+    if code.is_empty() {
+        return Option::None;
+    }
+    write(in join(in dir, in INPUT_FILE).as_str(), in code.as_bytes());
+    let object_file = join(in dir, in OBJECT_FILE);
+    let interface_file = join(in dir, in INTERFACE_FILE);
+    if exists(in object_file.as_str()) {
+        remove_file(in object_file.as_str());
+    }
+    if exists(in interface_file.as_str()) {
+        remove_file(in interface_file.as_str());
+    }
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !arguments(inout spec, in dir, in doc, row) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    let object = if exists(in object_file.as_str()) {
+        read(in object_file.as_str())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let interface = if exists(in interface_file.as_str()) {
+        read(in interface_file.as_str())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    Option::Some(Build { object, interface, output })
+}
+
+fn answered(in doc: Doc, row: u64, in result: Build) -> bool {
+    let status = match result.output.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    if !status.exited || result.output.truncated {
+        return false;
+    }
+    let refusal = field(in doc, row, in REFUSAL);
+    if kind(in doc, refusal) == STRING {
+        let (a, b) = string_span(in doc, refusal);
+        return status.code == REFUSED
+            && result.object.is_empty()
+            && result.interface.is_empty()
+            && result.output.stderr_bytes.as_slice().eq(in doc.pool[a..b]);
+    }
+    status.code == 0
+        && read_u16_le(in result.object.as_slice(), MACHINE_OFFSET)
+            == Option::Some(machine(in doc, row))
+        && interface_matches(
+            in doc,
+            row,
+            in result.interface.as_slice(),
+            in result.output.stdout_bytes.as_slice(),
+        )
+}
+
+fn repeat(in compiler: Str, in dir: Str, in doc: Doc, row: u64) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let first = match build(in compiler, in dir, in doc, row) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let second = match build(in compiler, in dir, in doc, row) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if answered(in doc, row, in first)
+        && answered(in doc, row, in second)
+        && first.object.as_slice().eq(in second.object.as_slice())
+        && first.interface.as_slice().eq(in second.interface.as_slice())
+        && first.output.stderr_bytes.as_slice().eq(in second.output.stderr_bytes.as_slice())
+    {
+        return true;
+    }
+    let (a, b) = string_span(in doc, field(in doc, row, in NAME));
+    write_stderr(in doc.pool[a..b]);
+    write_stderr(in "\n".as_bytes());
+    write_stderr(in first.output.stderr_bytes.as_slice());
+    false
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut path = String::new();
+            path.push_str(in TMP);
+            path
+        },
+    };
+    let doc = parse(in include_str("data/builds.golden").as_bytes());
+    if failed(in doc) || items(in doc, root(in doc)) != CASES {
+        return FAILED;
+    }
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let mut result: u64 = 0;
+    for i in 0..CASES {
+        let passed = handle Fail[IoError] in {
+            repeat(in compiler.as_str(), in dir.as_str(), in doc, item(in doc, root(in doc), i))
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if !passed {
+            result = i +% 1;
+            break;
+        }
+    }
+    if close(sink scratch) == Result::Ok(()) {
+        result
+    } else {
+        FAILED
+    }
+}

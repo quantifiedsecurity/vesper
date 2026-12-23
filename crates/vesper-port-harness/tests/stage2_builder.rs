@@ -1,6 +1,5 @@
 //! The Stage 2 port builder, judged on its own. Every library a port crate
-//! links (tests/support/ports.rs), and the machine encoders of
-//! packages/vesper-native-backend ([`NATIVE_BACKEND_LIBRARY`]), is built by
+//! links (tests/support/ports.rs) is built by
 //! `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the harness
 //! builds it. The test compiles no Rust and runs no other compiler.
 //!
@@ -68,7 +67,7 @@ use vesper_port_harness::stage2;
 use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT_ENV, Coverage};
 
 /// Libraries whose interface and binding must be written.
-const MIN_EXPORTS: usize = 13;
+const MIN_EXPORTS: usize = 12;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// An alias of [`ONLY_ENV`].
@@ -91,14 +90,6 @@ const EXPORT_DECLINES: &[&str] = &[
     "syntax or assembly errors",
     "a target without .vsys support",
 ];
-/// The one library that is not a port crate's: the machine encoders
-/// (packages/vesper-native-backend) that crates/vesper-native-encoder-tests
-/// links, with its committed binding. The binding's symbols carry the
-/// library's `hybrid_` prefix.
-const NATIVE_BACKEND_CRATE: &str = "vesper-native-encoder-tests";
-const NATIVE_BACKEND_LIBRARY: &str = "hybrid_native_backend";
-const NATIVE_BACKEND_PACKAGE: &str = "../../packages/vesper-native-backend";
-const NATIVE_BACKEND_BINDING: &str = "src/binding.rs";
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
     "",
@@ -151,19 +142,9 @@ fn repo() -> PathBuf {
     panic!("no repository root above the test")
 }
 
-/// Every library a port crate links, then the native backend's.
-fn all_ports(_repo: &Path) -> Vec<Port> {
-    let mut all: Vec<Port> = PORTS.to_vec();
-    if !all.iter().any(|p| p.1 == NATIVE_BACKEND_LIBRARY) {
-        all.push((
-            NATIVE_BACKEND_CRATE,
-            NATIVE_BACKEND_LIBRARY,
-            ports::Source::Path(NATIVE_BACKEND_PACKAGE),
-            None,
-            NATIVE_BACKEND_BINDING,
-        ));
-    }
-    all
+/// Every library a port crate links.
+fn all_ports() -> Vec<Port> {
+    PORTS.to_vec()
 }
 
 fn selected(library: &str) -> bool {
@@ -405,7 +386,7 @@ fn stage2_port_builder_is_reproducible() {
     let _ = std::fs::remove_dir_all(&scratch);
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
-    let all = all_ports(&repo);
+    let all = all_ports();
     let listed = required_objects(&all);
     let shard = Shard::from_environment();
     let ports: Vec<&Port> = all
@@ -722,7 +703,7 @@ fn precompiled_builder_builds_a_listed_port() {
         "{PRECOMPILED_PROBE} is no longer in STAGE2_OBJECTS; probe a listed library"
     );
     let repo = repo();
-    let all = all_ports(&repo);
+    let all = all_ports();
     let port = all
         .iter()
         .find(|p| p.1 == PRECOMPILED_PROBE)
@@ -792,7 +773,7 @@ fn precompiled_builder_builds_a_listed_port() {
 }
 
 /// Every library tools/bazel/vesper_port.bzl builds with the builder by
-/// default is a port library or the native backend, so a typo cannot leave a
+/// default is a port library, so a typo cannot leave a
 /// port on Rust.
 fn required_objects(all: &[Port]) -> Vec<&'static str> {
     let mut listed = Vec::new();
@@ -816,7 +797,7 @@ fn required_objects(all: &[Port]) -> Vec<&'static str> {
 
 #[test]
 fn default_objects_are_port_libraries() {
-    required_objects(&all_ports(&repo()));
+    required_objects(&all_ports());
 }
 
 /// Every library of [`FROZEN_CRATE`] has a recorded digest, so a new pilot
@@ -825,7 +806,7 @@ fn default_objects_are_port_libraries() {
 fn frozen_libraries_have_recorded_objects() {
     let repo = repo();
     let goldens = read_goldens(&repo);
-    for port in all_ports(&repo).iter().filter(|p| p.0 == FROZEN_CRATE) {
+    for port in all_ports().iter().filter(|p| p.0 == FROZEN_CRATE) {
         assert!(
             goldens.contains_key(port.1),
             "{GOLDEN_FILE} has no row for {}; build it with {BLESS_ENV}=1",
@@ -834,7 +815,7 @@ fn frozen_libraries_have_recorded_objects() {
     }
     for library in goldens.keys() {
         assert!(
-            all_ports(&repo)
+            all_ports()
                 .iter()
                 .any(|p| p.0 == FROZEN_CRATE && p.1 == library),
             "{GOLDEN_FILE} records {library}, which {FROZEN_CRATE} does not link"

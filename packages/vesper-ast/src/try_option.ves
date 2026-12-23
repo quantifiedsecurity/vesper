@@ -141,6 +141,11 @@ const ERROR_PREFIX: Str = "$try_error";
 const PAYLOAD_FIELD: Str = "0";
 // The name bound to the payload of the `k`th rewritten `?`.
 const PAYLOAD_PREFIX: Str = "$try";
+const UNPACK_PREFIX: Str = "$unpack";
+// The words of one `start, end` pair.
+const SPAN_WORDS: u64 = 2;
+// No span starts here: the pair has matched.
+const NO_SPAN: u64 = 18446744073709551615;
 
 struct Rewrite {
     scratch: WorkVectors,
@@ -803,6 +808,190 @@ pub fn desugar_option_tries(in a: Ast, in tries: Slice[u64], after: u64) -> Ast 
     };
     rewrite_module(inout r);
     r.ast
+}
+
+// A copy of `a` in which the first expression of each span in `sites` (start and end pairs), a
+// packed `Option` handed to generic code, is the plain `Option` of the same integer:
+// `match e { Option::Some($unpackK) => Option::Some($unpackK), Option::None => Option::None }`.
+// None when no expression matches. A pair that matches is overwritten, so that it matches no
+// other. `after` is past every span the module's checked world uses.
+pub fn desugar_packed_unpacks(in a: Ast, inout sites: ChunkSeq[u64], after: u64) -> Option[Ast] {
+    let mut ast = ast_clone_in_heap(in a);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut r = Rewrite {
+        scratch: work_vectors(),
+        ast,
+        tries: ChunkSeq::new[u64](),
+        updates: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
+        elements: ChunkSeq::new[u64](),
+        inouts: ChunkSeq::new[u32](),
+        pass: after,
+        next: after,
+        count: 0,
+        some,
+        absent,
+        ok: some,
+        err: absent,
+        field,
+    };
+    let total = r.ast.exprs.len();
+    for id in 0..total {
+        let node = match r.ast.exprs.get(idx_from_raw[ExprNode](n32(id))) {
+            Option::Some(node) => node,
+            Option::None => continue,
+        };
+        for i in 0..sites.len() / SPAN_WORDS {
+            if u64_at(in sites, i *% SPAN_WORDS) == widen_u64(node.start)
+                && u64_at(in sites, i *% SPAN_WORDS +% 1) == widen_u64(node.end)
+            {
+                let _ = sites.try_set(i *% SPAN_WORDS, NO_SPAN);
+                rewrite_unpack(inout r, n32(id), node);
+                break;
+            }
+        }
+    }
+    if r.count == 0 {
+        return Option::None;
+    }
+    Option::Some(sink r.ast)
+}
+
+// Replaces the expression `node` at `id` with the match of `desugar_packed_unpacks`. The
+// original moves to a new node with its span, so it keeps its checked type.
+fn rewrite_unpack(
+    inout r.{
+        absent,
+        ast.args,
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        count,
+        field,
+        next,
+        some,
+    }: Rewrite,
+    id: u32,
+    node: ExprNode,
+) {
+    let name = payload_name(inout r, in UNPACK_PREFIX, r.count);
+    r.count = r.count +% 1;
+    // Rebuilt field by field: the seed compiler reads an arena row bound whole and allocated
+    // again as the wrong fields.
+    let scrutinee = r.ast.exprs
+        .alloc(ExprNode {
+            kind: node.kind,
+            start: node.start,
+            end: node.end,
+            a: node.a,
+            b: node.b,
+            c: node.c,
+            d: node.d,
+            e: node.e,
+        })
+        .raw();
+    let use_at = fresh(inout r);
+    let payload = alloc_expr(
+        inout r,
+        EX_NAME,
+        use_at,
+        use_at +% FRESH_WIDTH,
+        name,
+        none(),
+        none(),
+    );
+    let callee_at = fresh(inout r);
+    let callee = alloc_expr(
+        inout r,
+        EX_NAME,
+        callee_at,
+        callee_at +% FRESH_WIDTH,
+        r.some,
+        none(),
+        none(),
+    );
+    let arg = alloc_sink_arg(inout r, payload);
+    let args_mark = r.ast.list_mark();
+    r.ast.list_word(arg);
+    let arg_list = r.ast.finish_list(args_mark);
+    let call_at = fresh(inout r);
+    let present = alloc_expr(
+        inout r,
+        EX_CALL,
+        call_at,
+        call_at +% FRESH_WIDTH,
+        callee,
+        0,
+        arg_list,
+    );
+    let empty_at = fresh(inout r);
+    let empty = alloc_expr(
+        inout r,
+        EX_NAME,
+        empty_at,
+        empty_at +% FRESH_WIDTH,
+        r.absent,
+        none(),
+        none(),
+    );
+    let binder_at = fresh(inout r);
+    let binder = alloc_pat(
+        inout r,
+        PAT_BIND,
+        binder_at,
+        binder_at +% FRESH_WIDTH,
+        name,
+        none(),
+        none(),
+    );
+    let fields_mark = r.ast.list_mark();
+    r.ast.list_word(r.field);
+    r.ast.list_word(binder);
+    let field_list = r.ast.finish_list(fields_mark);
+    let success_at = fresh(inout r);
+    let success = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        success_at,
+        success_at +% FRESH_WIDTH,
+        r.some,
+        field_list,
+        0,
+    );
+    let failure_at = fresh(inout r);
+    let failure = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        failure_at,
+        failure_at +% FRESH_WIDTH,
+        r.absent,
+        0,
+        0,
+    );
+    let arms_mark = r.ast.list_mark();
+    r.ast.list_word(success);
+    r.ast.list_word(present);
+    r.ast.list_word(failure);
+    r.ast.list_word(empty);
+    let arm_list = r.ast.finish_list(arms_mark);
+    let match_at = fresh(inout r);
+    let rewritten = ExprNode {
+        kind: EX_MATCH,
+        start: n32(match_at),
+        end: n32(match_at +% FRESH_WIDTH),
+        a: scrutinee,
+        b: arm_list,
+        c: none(),
+        d: none(),
+        e: none(),
+    };
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), rewritten);
 }
 
 // `ast` with every struct update whose span is in `plan` (see

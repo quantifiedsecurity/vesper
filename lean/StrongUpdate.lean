@@ -740,6 +740,18 @@ theorem stage2_permissions_compatible {Slot : Type} {h : Store} (tree : OwnedTre
     obtain ⟨eqS, eqP⟩ := owned_tree_walk_unique tree wx (same.symm ▸ wy)
     exact sep y hy eqS (Or.inl (eqP ▸ List.prefix_refl _))
 
+/-- Dependent call authorization: two arguments walking distinct slots or
+non-overlapping paths in an owned tree have distinct heap targets, and their
+pairwise compatibility follows solely from tree uniqueness. -/
+theorem dependent_call_authorized {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s₁ s₂ : Slot} {p₁ p₂ : List Nat} {a₁ a₂ : Argument}
+    (w₁ : TreeWalk tree.root h s₁ p₁ a₁.target)
+    (w₂ : TreeWalk tree.root h s₂ p₂ a₂.target)
+    (sep : s₁ ≠ s₂ ∨ (¬ p₁ <+: p₂ ∧ ¬ p₂ <+: p₁)) :
+    a₁.target ≠ a₂.target ∧ Compatible a₁ a₂ := by
+  have ne : a₁.target ≠ a₂.target := owned_tree_disjoint_paths tree w₁ w₂ sep
+  exact ⟨ne, fun eq => absurd eq ne⟩
+
 end Vesper.StrongUpdate.Graph
 
 #print axioms Vesper.StrongUpdate.Graph.update_iff

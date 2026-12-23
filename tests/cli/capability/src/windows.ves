@@ -1,0 +1,63 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, write};
+use self::commands::{build, exited, invoke, join};
+
+const LIBC_VSYS: Str = "sys library LibC (target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {\n    fn strlen(nocapture in s: CStr) -> ForeignVal[u64];\n    fn abs(x: i32) -> ForeignVal[i32];\n}";
+const LIBC_MAIN: Str = "pub fn main() -> u64 eff [Ffi[LibC]] {\n    // A `CStr` argument may hold a NUL, so the result is a `Result`.\n    let n = match LibC::strlen(in \"vesper\".as_bytes()) {\n        Result::Ok(n) => n,\n        Result::Err(_) => 100,\n    };\n    let a = LibC::abs(-30);\n    wrapping_add(n, wrapping_u64(a))\n}";
+const LIBC_MANIFEST: Str = "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Ffi[LibC]\"]\nvsys = [\"sys/libc.vsys\"]\n";
+const TARGET: Str = "x86_64-pc-windows-msvc";
+const ARCH: Str = "PROCESSOR_ARCHITECTURE";
+const AMD64: Str = "AMD64";
+const UNSUPPORTED: Str = "not supported yet";
+const LIBC_RESULT: i64 = 36;
+
+fn native_target() -> bool eff [Ffi[StdEnv]] {
+    if os() != os_windows() {
+        return false;
+    }
+    match var(in ARCH) {
+        Option::Some(arch) => arch.as_bytes().eq(in AMD64.as_bytes()),
+        Option::None => true,
+    }
+}
+
+pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let app = join(in dir, in "app");
+    let src = join(in app.as_str(), in "src");
+    let sys = join(in app.as_str(), in "sys");
+    create_dir_all(in src.as_str());
+    create_dir_all(in sys.as_str());
+    write(in join(in app.as_str(), in "Loom.toml").as_str(), in LIBC_MANIFEST.as_bytes());
+    write(in join(in sys.as_str(), in "libc.vsys").as_str(), in LIBC_VSYS.as_bytes());
+    write(in join(in src.as_str(), in "main.ves").as_str(), in LIBC_MAIN.as_bytes());
+    let exe = join(in dir, in "libc.exe");
+    let output = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in app.as_str(),
+        in exe.as_str(),
+        in TARGET,
+        false,
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if find(in output.stderr_bytes.as_slice(), in UNSUPPORTED.as_bytes()).is_some() {
+        return false;
+    }
+    // A cross-link may lack the MSVC libraries. A native Windows host
+    // must link and return strlen("vesper") + abs(-30).
+    if !native_target() {
+        return true;
+    }
+    if !exited(in output, 0) {
+        return false;
+    }
+    match invoke(in exe.as_str(), in dir, in repo, in "".as_bytes()) {
+        Option::Some(result) => exited(in result, LIBC_RESULT),
+        Option::None => false,
+    }
+}

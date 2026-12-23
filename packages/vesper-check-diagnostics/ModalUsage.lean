@@ -235,7 +235,7 @@ theorem local_access (k : GuardResume) (rest : ConsumeResume) (missing : UInt32)
   cases found : s.locals[id.toNat]? with
   | none => rfl
   | some row =>
-    let initial := if !ghost && row.ghost then report s e .GhostLeak else s
+    let initial := if !ghost && row.ghost && !s.ghost_reads then report s e .GhostLeak else s
     have started : Sized initial := by unfold initial; split <;> exact h
     have bound : Sized (ghostEffect initial e ghost pass row row.value.bits) := by
       unfold ghostEffect

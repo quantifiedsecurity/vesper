@@ -1,0 +1,195 @@
+// Independent Lean inputs distinguish generated recursion helpers from
+// source declarations and exercise the axiom policy of the resulting object.
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{Doc, entries, item, items, parse, root, unique_field};
+use self::packet_audit::{AXIOMS, THEOREMS, audit, checked_artifacts, positive};
+use self::projection::{Snapshot, attempt, project};
+use self::projection_inventory::{OMISSION_COUNT, RETAINED};
+use self::proof_controls::{audit_error, contains, refusal};
+use self::proof_fields::{NAME, join, number, string, text};
+use self::proof_io::Runner;
+use self::proof_variants::{Fixture, KERNEL, denied, fixture, variants};
+
+const TOTAL: Str = "ResourceSnapshotTotal";
+const FAKE: Str = "ResourceSnapshotFakeHelper";
+const TOTAL_CORRECT: Str = "ResourceSnapshotTotal.total_correct";
+const TREE_CORRECT: Str = "ResourceSnapshotTotal.tree_correct";
+const SAFE_SUFFIX: Str = "ResourceSnapshotFakeHelper.safe_suffix_correct";
+const TOTAL_OMISSIONS: u64 = 2;
+const UNSAFE: Str = "ResourceSnapshotUnsafe";
+const PARTIAL: Str = "ResourceSnapshotPartial";
+const FAKE_UNSAFE: Str = "ResourceSnapshotFakeUnsafe";
+const EXPLICIT: Str = "explicit unsafe declaration";
+const OPAQUE: Str = "package opaque declaration";
+const UNSUPPORTED: Str = "unsupported unsafe or partial artifact declaration";
+const ANCHOR: Str = ".anchor";
+const AXIOM: Str = "ResourceSnapshotAxiom";
+const EXPOSED: Str = "ResourceSnapshotAxiom.exposed";
+const PROJECT_FALSE: Str = "ResourceSnapshotAxiom.projectFalse";
+
+fn single(in claim: Str) -> Interner {
+    let mut roots = interner_new();
+    let _ = roots.intern(in claim);
+    roots
+}
+
+fn equivalent(in a: Doc, in b: Doc) -> bool {
+    let original = unique_field(in a, root(in a), in THEOREMS);
+    let checked = unique_field(in b, root(in b), in THEOREMS);
+    if items(in a, original) != items(in b, checked) {
+        return false;
+    }
+    for i in 0..items(in a, original) {
+        let left = item(in a, original, i);
+        let right = item(in b, checked, i);
+        let name = text(in a, left, in NAME);
+        let other = text(in b, right, in NAME);
+        let deps = unique_field(in a, left, in AXIOMS);
+        let projected = unique_field(in b, right, in AXIOMS);
+        if !name.as_bytes().eq(in other.as_bytes())
+            || entries(in a, left) != entries(in b, right)
+            || items(in a, deps) != items(in b, projected)
+        {
+            return false;
+        }
+        for k in 0..items(in a, deps) {
+            let dep = string(in a, item(in a, deps, k));
+            let result = string(in b, item(in b, projected, k));
+            if !dep.as_bytes().eq(in result.as_bytes()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn projected(
+    in config: Runner,
+    in repo: Str,
+    in input: Fixture,
+    in module: Str,
+    in name: Str,
+) -> Option[Snapshot] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    project(
+        in config,
+        in repo,
+        in input.dir.as_str(),
+        in module,
+        in name,
+        in name,
+        in input.modules,
+        in input.files,
+    )
+}
+
+fn safe(in config: Runner, in repo: Str, total: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let module = if total { TOTAL } else { FAKE };
+    let expected = if total { TOTAL_OMISSIONS } else { 0 };
+    let mut claims = interner_new();
+    if total {
+        let _ = claims.intern(in TOTAL_CORRECT);
+        let _ = claims.intern(in TREE_CORRECT);
+    } else {
+        let _ = claims.intern(in SAFE_SUFFIX);
+    }
+    let input = match fixture(in config, in repo, in module, in "", in "") {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let name = concat(in module, in KERNEL);
+    let snapshot = match projected(in config, in repo, in input, in module, in name.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let d = parse(in snapshot.raw.as_slice());
+    if number(in d, root(in d), in OMISSION_COUNT) != expected || snapshot.aliases.len() != 0 {
+        return false;
+    }
+    let retained = number(in d, root(in d), in RETAINED);
+    let raw = match checked_artifacts(
+        in config,
+        in input.dir.as_str(),
+        in input.files,
+        in module,
+        in claims,
+        retained,
+    ) {
+        Option::Some(data) => parse(in data.as_slice()),
+        Option::None => return false,
+    };
+    match positive(in config, in snapshot, in name.as_str(), in claims) {
+        Option::Some(data) => equivalent(in raw, in parse(in data.as_slice())),
+        Option::None => false,
+    }
+}
+
+fn unsafe_decl(in config: Runner, in repo: Str, in module: Str, in reason: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let input = match fixture(in config, in repo, in module, in "", in "") {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let claim = concat(in module, in ANCHOR);
+    let roots = single(in claim.as_str());
+    let raw = match audit(in config, in input.dir.as_str(), in module, in roots) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if !audit_error(in raw, in module) || !contains(in raw, in UNSUPPORTED) {
+        return false;
+    }
+    let name = concat(in module, in KERNEL);
+    let dest = join(in config.work.as_str(), in name.as_str());
+    match attempt(
+        in config,
+        in repo,
+        in input.dir.as_str(),
+        in module,
+        in dest.as_str(),
+        in name.as_str(),
+        in input.files,
+    ) {
+        Option::Some(result) =>
+            refusal(in result.output, in reason, in dest.as_str(), in name.as_str()),
+        Option::None => false,
+    }
+}
+
+fn exposed(in config: Runner, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let input = match fixture(in config, in repo, in AXIOM, in "", in "") {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let name = concat(in AXIOM, in KERNEL);
+    let snapshot = match projected(in config, in repo, in input, in AXIOM, in name.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let roots = single(in EXPOSED);
+    match denied(
+        in config,
+        in snapshot.path.as_str(),
+        in name.as_str(),
+        in roots,
+        in PROJECT_FALSE,
+        snapshot.output_count,
+    ) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn controls(in config: Runner, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    safe(in config, in repo, true)
+        && safe(in config, in repo, false)
+        && unsafe_decl(in config, in repo, in UNSAFE, in EXPLICIT)
+        && unsafe_decl(in config, in repo, in PARTIAL, in OPAQUE)
+        && unsafe_decl(in config, in repo, in FAKE_UNSAFE, in EXPLICIT)
+        && exposed(in config, in repo)
+        && variants(in config, in repo, false)
+}

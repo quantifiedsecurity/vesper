@@ -1,0 +1,668 @@
+//! Synthetic stacks of every ABI: DWARF rules and expressions, Darwin compact
+//! unwind, Windows unwind info, and the headers of Mach-O and PE images, so the
+//! formats of the other systems are read on Linux too.
+
+use @vesper/fiber-unwind::{
+    ABI_AARCH64,
+    ABI_SYSV_X86_64,
+    ABI_WINDOWS_X64,
+    Backtrace,
+    ERROR_BAD_CFA,
+    ERROR_CFI,
+    ERROR_UNREADABLE,
+    ERROR_UNSUPPORTED,
+    FORMAT_MACH_O,
+    FORMAT_PE,
+    Function,
+    STOP_END,
+    STOP_NO_CFI,
+    Stack,
+    Table,
+    backtrace_frame,
+    backtrace_length,
+    backtrace_register,
+    backtrace_stop,
+    error_kind,
+    frame_cfa,
+    frame_pc,
+    frame_sp,
+    function,
+    stack_new,
+    table_empty,
+    table_new,
+    table_with_compact,
+    table_with_image,
+    table_with_windows,
+    unwind,
+};
+use @vesper/native-backend::{aarch64_eh_frame, x86_64_eh_frame};
+use self::line;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+const MAX_FRAMES: u64 = 16;
+/// Where the synthetic stacks begin.
+const STACK_AT: u64 = 1048576;
+const X86_SWITCH_BYTES: u64 = 64;
+const X86_RETURN_AT: u64 = 56;
+const ARM_SWITCH_BYTES: u64 = 192;
+const ARM_RETURN_AT: u64 = 88;
+const ARM_X29_AT: u64 = 80;
+const ARM_D8_AT: u64 = 96;
+const ARM_D10_AT: u64 = 112;
+const WINDOWS_SWITCH_BYTES: u64 = 288;
+const WINDOWS_RETURN_AT: u64 = 280;
+const WINDOWS_XMM6_AT: u64 = 48;
+const WINDOWS_XMM7_AT: u64 = 64;
+// DWARF numbers.
+const RBX: u64 = 3;
+const R12: u64 = 12;
+const R13: u64 = 13;
+const R14: u64 = 14;
+const R15: u64 = 15;
+const X29: u64 = 29;
+const XMM6: u64 = 23;
+const XMM7: u64 = 24;
+const D8: u64 = 72;
+const D9: u64 = 73;
+const D10: u64 = 74;
+// Two synthetic functions: the parking one and its caller.
+const FIRST_FUNCTION: u64 = 4096;
+const SECOND_FUNCTION: u64 = 8192;
+const FUNCTION_BYTES: u64 = 256;
+const FIRST_PC: u64 = 4128;
+const SECOND_PC: u64 = 8224;
+
+/// Writes `value` at `at` in `bytes`, which already covers it, in `width` bytes.
+fn put(inout bytes: ChunkSeq[u8], at: u64, value: u64, width: u64) {
+    let mut rest = value;
+    for i in 0..width {
+        let _ = bytes.try_set(at +% i, wrapping_u8(rest % BYTE_RADIX));
+        rest = rest / BYTE_RADIX;
+    }
+}
+
+fn put_word(inout bytes: ChunkSeq[u8], at: u64, value: u64) {
+    put(inout bytes, at, value, WORD_BYTES);
+}
+
+fn zeros(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn stack_of(in bytes: ChunkSeq[u8]) -> Stack {
+    stack_new(STACK_AT, STACK_AT +% bytes.len(), in bytes.as_slice())
+}
+
+fn push_words(inout words: ChunkSeq[u32], in values: ChunkSeq[u64]) {
+    for i in 0..values.len() {
+        words.push(wrapping_u32(values.try_get(i).unwrap_or(0)));
+    }
+}
+
+fn register(in trace: Backtrace, frame: u64, number: u64) -> (u64, u64) {
+    match backtrace_register(in trace, frame, number) {
+        Option::Some(found) => found,
+        Option::None => (0, 0),
+    }
+}
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+fn failure(in stack: Stack, abi: u64, in table: Table) -> u64 {
+    match unwind(in stack, abi, in table, MAX_FRAMES) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => error_kind(error),
+    }
+}
+
+// ------------------------------------------------------------------- DWARF
+
+/// A table of two functions, whose call-frame instructions are `first` and
+/// `second`, written by the compiler's `.eh_frame` writer.
+fn dwarf_table(arm: bool, in first: Slice[u8], in second: Slice[u8]) -> Table {
+    let mut program = ChunkSeq::new[u8]();
+    program.extend(in first);
+    program.extend(in second);
+    let mut words = ChunkSeq::new[u64]();
+    words.push(FIRST_FUNCTION);
+    words.push(FUNCTION_BYTES);
+    words.push(0);
+    words.push(first.len());
+    words.push(SECOND_FUNCTION);
+    words.push(FUNCTION_BYTES);
+    words.push(first.len());
+    words.push(second.len());
+    let frame = if arm {
+        aarch64_eh_frame(in words.as_slice(), in program.as_slice())
+    } else {
+        x86_64_eh_frame(in words.as_slice(), in program.as_slice())
+    };
+    let mut functions = ChunkSeq::new[Function]();
+    functions.push(function(FIRST_FUNCTION, FUNCTION_BYTES));
+    functions.push(function(SECOND_FUNCTION, FUNCTION_BYTES));
+    match table_new(0, in frame.as_slice(), in functions.as_slice()) {
+        Result::Ok(table) => table,
+        Result::Err(_) => table_empty(),
+    }
+}
+
+/// An x86-64 switch frame resuming the first function, with `words` above it.
+fn x86_stack(words: u64) -> ChunkSeq[u8] {
+    let mut bytes = zeros(X86_SWITCH_BYTES +% words *% WORD_BYTES);
+    put_word(inout bytes, X86_RETURN_AT, FIRST_PC);
+    bytes
+}
+
+// Every kind of register rule, and state kept and restored.
+fn dwarf_rules(inout report: ChunkSeq[u8]) {
+    // def_cfa_offset 40; rbx at cfa-16; r12 is cfa-16 (val_offset 2); r13 is
+    // rbx (register); r14 is saved where `breg7 0` says; r15 is `lit5 plus` of
+    // the cfa (val_expression); remember, def_cfa_offset 80, restore.
+    let first: [u8; 23] = [
+        14, 40, 131, 2, 20, 12, 2, 9, 13, 3, 16, 14, 2, 119, 0, 22, 15, 2, 53, 34, 10, 14, 80,
+    ];
+    let restore: [u8; 1] = [11];
+    let mut program = ChunkSeq::new[u8]();
+    for i in 0..23 {
+        program.push(first[i]);
+    }
+    program.push(restore[0]);
+    let second: [u8; 2] = [14, 8];
+    let mut tail = ChunkSeq::new[u8]();
+    tail.push(second[0]);
+    tail.push(second[1]);
+    let table = dwarf_table(false, in program.as_slice(), in tail.as_slice());
+    let mut bytes = x86_stack(6);
+    // The switch frame's rbx, which r13 takes.
+    put_word(inout bytes, 40, 51);
+    // At the first frame's stack pointer: r14's value, then rbx's slot and the
+    // return address into the second function, below the cfa 40 up.
+    put_word(inout bytes, X86_SWITCH_BYTES, 12);
+    put_word(inout bytes, X86_SWITCH_BYTES +% 24, 11);
+    put_word(inout bytes, X86_SWITCH_BYTES +% 32, SECOND_PC);
+    let stack = stack_of(in bytes);
+    let cfa = STACK_AT +% X86_SWITCH_BYTES +% 40;
+    match unwind(in stack, ABI_SYSV_X86_64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "dwarf-frames", backtrace_length(in trace));
+            line(inout report, in "dwarf-end", flag(backtrace_stop(in trace) == STOP_END));
+            line(
+                inout report,
+                in "dwarf-cfa",
+                flag(frame_cfa(backtrace_frame(in trace, 0)) == cfa),
+            );
+            let (rbx, _) = register(in trace, 1, RBX);
+            let (r12, _) = register(in trace, 1, R12);
+            let (r13, _) = register(in trace, 1, R13);
+            let (r14, _) = register(in trace, 1, R14);
+            let (r15, _) = register(in trace, 1, R15);
+            line(inout report, in "offset-rule", rbx);
+            line(inout report, in "value-offset-rule", flag(r12 == cfa -% 16));
+            line(inout report, in "register-rule", r13);
+            line(inout report, in "expression-rule", r14);
+            line(inout report, in "value-expression-rule", flag(r15 == cfa +% 5));
+        },
+        Result::Err(error) => line(inout report, in "dwarf-error", error_kind(error)),
+    }
+}
+
+/// The error of a walk whose frame address is the expression `ops`.
+fn expression_failure(in ops: Slice[u8]) -> u64 {
+    // def_cfa_expression.
+    let mut program = ChunkSeq::new[u8]();
+    program.push(15);
+    program.push(wrapping_u8(ops.len()));
+    program.extend(in ops);
+    let none = ChunkSeq::new[u8]();
+    let table = dwarf_table(false, in program.as_slice(), in none.as_slice());
+    let mut bytes = x86_stack(2);
+    put_word(inout bytes, X86_SWITCH_BYTES +% 8, STACK_AT +% X86_SWITCH_BYTES +% 16);
+    let stack = stack_of(in bytes);
+    failure(in stack, ABI_SYSV_X86_64, in table)
+}
+
+fn one_expression(a: u8, b: u8, c: u8, length: u64) -> u64 {
+    let mut ops = ChunkSeq::new[u8]();
+    ops.push(a);
+    if length > 1 {
+        ops.push(b);
+    }
+    if length > 2 {
+        ops.push(c);
+    }
+    expression_failure(in ops.as_slice())
+}
+
+// Expressions read only the stack copy, and end.
+fn dwarf_expressions(inout report: ChunkSeq[u8]) {
+    // breg7 8; deref: the word at sp+8 is the frame address.
+    line(inout report, in "expression-cfa", one_expression(119, 8, 6, 3));
+    // breg7 32; deref: past the top.
+    line(
+        inout report,
+        in "expression-bounded",
+        flag(one_expression(119, 32, 6, 3) == ERROR_UNREADABLE),
+    );
+    // skip -3: a loop.
+    let mut spin = ChunkSeq::new[u8]();
+    spin.push(47);
+    spin.push(253);
+    spin.push(255);
+    line(
+        inout report,
+        in "expression-loop",
+        flag(expression_failure(in spin.as_slice()) == ERROR_CFI),
+    );
+    // fbreg 0 needs a frame base.
+    line(
+        inout report,
+        in "expression-unsupported",
+        flag(one_expression(145, 0, 0, 2) == ERROR_UNSUPPORTED),
+    );
+    // lit0: a frame address that does not move up the stack.
+    line(inout report, in "bad-cfa", flag(one_expression(48, 0, 0, 1) == ERROR_BAD_CFA));
+}
+
+// AArch64 frames with a saved d8.
+fn dwarf_vectors(inout report: ChunkSeq[u8]) {
+    // def_cfa_offset 32; x30 at cfa-8; offset_extended d8 at cfa-16.
+    let mut first = ChunkSeq::new[u8]();
+    first.push(14);
+    first.push(32);
+    first.push(158);
+    first.push(1);
+    first.push(5);
+    first.push(72);
+    first.push(2);
+    let mut second = ChunkSeq::new[u8]();
+    second.push(14);
+    second.push(16);
+    second.push(158);
+    second.push(1);
+    let table = dwarf_table(true, in first.as_slice(), in second.as_slice());
+    let mut bytes = zeros(ARM_SWITCH_BYTES +% 48);
+    put_word(inout bytes, ARM_RETURN_AT, FIRST_PC);
+    put_word(inout bytes, ARM_D8_AT, 1);
+    put_word(inout bytes, ARM_SWITCH_BYTES +% 16, 808);
+    put_word(inout bytes, ARM_SWITCH_BYTES +% 24, SECOND_PC);
+    let stack = stack_of(in bytes);
+    match unwind(in stack, ABI_AARCH64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "arm-frames", backtrace_length(in trace));
+            let (live, _) = register(in trace, 0, D8);
+            let (saved, _) = register(in trace, 1, D8);
+            line(inout report, in "arm-d8", live);
+            line(inout report, in "arm-caller-d8", saved);
+        },
+        Result::Err(error) => line(inout report, in "arm-error", error_kind(error)),
+    }
+}
+
+// ---------------------------------------------------------- compact unwind
+
+/// `__unwind_info` with one first-level page of `second_level` words covering
+/// both functions with one encoding: a frame record and the d8/d9 pair.
+fn compact_bytes(compressed: bool) -> ChunkSeq[u8] {
+    let mut words = ChunkSeq::new[u32]();
+    let mut head = ChunkSeq::new[u64]();
+    // Version, common encodings, personalities, the first-level index and its
+    // sentinel.
+    head.push(1);
+    head.push(28);
+    head.push(1);
+    head.push(0);
+    head.push(0);
+    head.push(32);
+    head.push(2);
+    head.push(67109120);
+    head.push(FIRST_FUNCTION);
+    head.push(56);
+    head.push(0);
+    head.push(SECOND_FUNCTION +% FUNCTION_BYTES);
+    head.push(0);
+    head.push(0);
+    push_words(inout words, in head);
+    let mut page = ChunkSeq::new[u64]();
+    if compressed {
+        // Kind 3: entries at 12, two of them, no page encodings; each the
+        // common encoding 0 at its offset from the page's first function.
+        page.push(3);
+        page.push(12 +% 2 *% 65536);
+        page.push(0);
+        page.push(0);
+        page.push(SECOND_FUNCTION -% FIRST_FUNCTION);
+    } else {
+        // Kind 2: entries at 8, two of them.
+        page.push(2);
+        page.push(8 +% 2 *% 65536);
+        page.push(FIRST_FUNCTION);
+        page.push(67109120);
+        page.push(SECOND_FUNCTION);
+        page.push(67109120);
+    }
+    push_words(inout words, in page);
+    let mut bytes = zeros(words.len() *% 4);
+    for i in 0..words.len() {
+        put(inout bytes, i *% 4, widen_u64(words.try_get(i).unwrap_or(0)), 4);
+    }
+    bytes
+}
+
+/// Two AArch64 frame records above a switch frame, each with a d8/d9 pair
+/// below it.
+fn compact_stack(base: u64) -> Stack {
+    let mut bytes = zeros(ARM_SWITCH_BYTES +% 64);
+    let first = STACK_AT +% ARM_SWITCH_BYTES +% 16;
+    let second = first +% 32;
+    put_word(inout bytes, ARM_X29_AT, first);
+    put_word(inout bytes, ARM_RETURN_AT, base +% FIRST_PC);
+    put_word(inout bytes, ARM_D8_AT, 1);
+    put_word(inout bytes, ARM_D10_AT, 10);
+    let at = ARM_SWITCH_BYTES;
+    put_word(inout bytes, at, 9);
+    put_word(inout bytes, at +% 8, 8);
+    put_word(inout bytes, at +% 16, second);
+    put_word(inout bytes, at +% 24, base +% SECOND_PC);
+    stack_of(in bytes)
+}
+
+fn compact_frames(inout report: ChunkSeq[u8], in stack: Stack, in table: Table) {
+    match unwind(in stack, ABI_AARCH64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "compact-frames", backtrace_length(in trace));
+            let (d8, _) = register(in trace, 1, D8);
+            let (d9, _) = register(in trace, 1, D9);
+            let (d10, _) = register(in trace, 1, D10);
+            let (x29, _) = register(in trace, 1, X29);
+            line(inout report, in "compact-d8", d8);
+            line(inout report, in "compact-d9", d9);
+            line(inout report, in "compact-d10", d10);
+            line(inout report, in "compact-x29", flag(x29 == STACK_AT +% ARM_SWITCH_BYTES +% 48));
+        },
+        Result::Err(error) => line(inout report, in "compact-error", error_kind(error)),
+    }
+}
+
+fn compact(inout report: ChunkSeq[u8]) {
+    let base = 65536;
+    let none = ChunkSeq::new[u8]();
+    let stack = compact_stack(base);
+    for page in 0..2 {
+        let bytes = compact_bytes(page == 1);
+        let mut table = table_empty();
+        let _ = table_with_compact(
+            inout table,
+            base,
+            base,
+            base +% 65536,
+            in bytes.as_slice(),
+            0,
+            in none.as_slice(),
+        );
+        compact_frames(inout report, in stack, in table);
+    }
+    // A table cut short covers nothing.
+    let mut cut = compact_bytes(false);
+    let _ = cut.pop();
+    let mut table = table_empty();
+    let _ = table_with_compact(
+        inout table,
+        base,
+        base,
+        base +% 65536,
+        in cut.as_slice(),
+        0,
+        in none.as_slice(),
+    );
+    match unwind(in stack, ABI_AARCH64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "compact-cut-frames", backtrace_length(in trace));
+            line(
+                inout report,
+                in "compact-cut-stop",
+                flag(backtrace_stop(in trace) == STOP_NO_CFI),
+            );
+        },
+        Result::Err(error) => line(inout report, in "compact-cut-error", error_kind(error)),
+    }
+}
+
+// ----------------------------------------------------------------- Windows
+
+/// The `.pdata` of the two functions, their unwind info at 12288 and 12320.
+fn function_table() -> ChunkSeq[u8] {
+    let mut bytes = zeros(24);
+    put(inout bytes, 0, FIRST_FUNCTION, 4);
+    put(inout bytes, 4, FIRST_FUNCTION +% FUNCTION_BYTES, 4);
+    put(inout bytes, 8, 12288, 4);
+    put(inout bytes, 12, SECOND_FUNCTION, 4);
+    put(inout bytes, 16, SECOND_FUNCTION +% FUNCTION_BYTES, 4);
+    put(inout bytes, 20, 12320, 4);
+    bytes
+}
+
+/// Unwind info for the first function from `codes`, and for the second one
+/// without codes.
+fn unwind_data(in codes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut bytes = zeros(36);
+    for i in 0..codes.len() {
+        let _ = bytes.try_set(i, codes.try_get(i).unwrap_or(0));
+    }
+    // The second function's header: version 1, nothing to undo.
+    let _ = bytes.try_set(32, 1);
+    bytes
+}
+
+fn windows_table(in codes: ChunkSeq[u8]) -> Table {
+    let mut table = table_empty();
+    let functions = function_table();
+    let data = unwind_data(in codes);
+    table_with_windows(
+        inout table,
+        0,
+        0,
+        65536,
+        in functions.as_slice(),
+        12288,
+        in data.as_slice(),
+    );
+    table
+}
+
+fn listed(in values: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in values);
+    bytes
+}
+
+fn windows_stack(words: u64) -> ChunkSeq[u8] {
+    let mut bytes = zeros(WINDOWS_SWITCH_BYTES +% words *% WORD_BYTES);
+    put_word(inout bytes, WINDOWS_RETURN_AT, FIRST_PC);
+    put_word(inout bytes, WINDOWS_XMM6_AT, 1);
+    put_word(inout bytes, WINDOWS_XMM7_AT, 2);
+    bytes
+}
+
+// SAVE_XMM128 xmm6 at rsp+16 and ALLOC_SMALL 32.
+fn windows_xmm(inout report: ChunkSeq[u8]) {
+    let codes: [u8; 10] = [1, 8, 3, 0, 8, 104, 1, 0, 4, 50];
+    let mut listing = ChunkSeq::new[u8]();
+    for i in 0..10 {
+        listing.push(codes[i]);
+    }
+    let table = windows_table(in listing);
+    let mut bytes = windows_stack(6);
+    put_word(inout bytes, WINDOWS_SWITCH_BYTES +% 16, 291);
+    put_word(inout bytes, WINDOWS_SWITCH_BYTES +% 24, 17185);
+    put_word(inout bytes, WINDOWS_SWITCH_BYTES +% 32, SECOND_PC);
+    let stack = stack_of(in bytes);
+    match unwind(in stack, ABI_WINDOWS_X64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "windows-frames", backtrace_length(in trace));
+            let (low, high) = register(in trace, 1, XMM6);
+            let (other, _) = register(in trace, 1, XMM7);
+            line(inout report, in "windows-xmm6-low", low);
+            line(inout report, in "windows-xmm6-high", high);
+            line(inout report, in "windows-xmm7", other);
+        },
+        Result::Err(error) => line(inout report, in "windows-error", error_kind(error)),
+    }
+    let short = stack_new(STACK_AT, STACK_AT +% WINDOWS_SWITCH_BYTES +% 31, in bytes.as_slice());
+    line(
+        inout report,
+        in "windows-bounded",
+        flag(failure(in short, ABI_WINDOWS_X64, in table) == ERROR_UNREADABLE),
+    );
+}
+
+/// Version 2 epilog descriptors and a machine frame, with or without an error
+/// code below it.
+fn machine_frame(inout report: ChunkSeq[u8], code: u8, error_words: u64) {
+    let codes: [u8; 9] = [2, 1, 3, 0, 4, 22, 0, 6, 1];
+    let mut listing = ChunkSeq::new[u8]();
+    for i in 0..9 {
+        listing.push(codes[i]);
+    }
+    listing.push(code);
+    let table = windows_table(in listing);
+    // RIP, CS, EFLAGS, RSP and SS, then the second function's return address.
+    let mut bytes = windows_stack(error_words +% 6);
+    let rip = WINDOWS_SWITCH_BYTES +% error_words *% WORD_BYTES;
+    let resumed = STACK_AT +% rip +% 40;
+    put_word(inout bytes, rip, SECOND_PC);
+    put_word(inout bytes, rip +% 24, resumed);
+    let stack = stack_of(in bytes);
+    match unwind(in stack, ABI_WINDOWS_X64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            let caller = backtrace_frame(in trace, 1);
+            line(inout report, in "machine-frames", backtrace_length(in trace));
+            line(
+                inout report,
+                in "machine-caller",
+                flag(frame_pc(caller) == SECOND_PC && frame_sp(caller) == resumed),
+            );
+        },
+        Result::Err(error) => line(inout report, in "machine-error", error_kind(error)),
+    }
+}
+
+// ------------------------------------------------------------------ images
+
+const PAGE_BYTES: u64 = 4096;
+const IMAGE_BYTES: u64 = 16384;
+
+fn copy_to(address: u64, in bytes: ChunkSeq[u8]) eff [Ffi[Replay]] {
+    for i in 0..bytes.len() {
+        let value = widen_u64(bytes.try_get(i).unwrap_or(0));
+        let _ = Replay::store(address +% i, in value, 1);
+    }
+}
+
+fn put_name(inout bytes: ChunkSeq[u8], at: u64, in name: Str) {
+    let letters = name.as_bytes();
+    for i in 0..letters.len() {
+        let _ = bytes.try_set(at +% i, letters.try_get(i).unwrap_or(0));
+    }
+}
+
+/// A PE image of `.text`, `.pdata` and `.rdata` sections holding the tables of
+/// `windows_xmm`'s shape with no codes.
+fn pe_image() -> ChunkSeq[u8] {
+    let mut bytes = zeros(IMAGE_BYTES);
+    put(inout bytes, 0, 23117, 2);
+    put(inout bytes, 60, 64, 4);
+    put(inout bytes, 64, 17744, 4);
+    put(inout bytes, 70, 3, 2);
+    put(inout bytes, 84, 0, 2);
+    // Section headers from 88: name, size, address.
+    put_name(inout bytes, 88, in ".text");
+    put(inout bytes, 96, 4096, 4);
+    put(inout bytes, 100, FIRST_FUNCTION, 4);
+    put_name(inout bytes, 128, in ".pdata");
+    put(inout bytes, 136, 12, 4);
+    put(inout bytes, 140, 8192, 4);
+    put_name(inout bytes, 168, in ".rdata");
+    put(inout bytes, 176, 4, 4);
+    put(inout bytes, 180, 12288, 4);
+    // One record, and its unwind info: version 1, nothing to undo.
+    put(inout bytes, 8192, FIRST_FUNCTION, 4);
+    put(inout bytes, 8196, FIRST_FUNCTION +% FUNCTION_BYTES, 4);
+    put(inout bytes, 8200, 12288, 4);
+    put(inout bytes, 12288, 1, 4);
+    bytes
+}
+
+/// A Mach-O image of a `__TEXT` segment with `__text` and `__unwind_info`,
+/// linked at 65536.
+fn mach_image() -> ChunkSeq[u8] {
+    let mut bytes = zeros(IMAGE_BYTES);
+    put(inout bytes, 0, 4277009103, 4);
+    put(inout bytes, 16, 1, 4);
+    // One LC_SEGMENT_64 with two sections.
+    put(inout bytes, 32, 25, 4);
+    put(inout bytes, 36, 232, 4);
+    put_name(inout bytes, 40, in "__TEXT");
+    put_word(inout bytes, 56, 65536);
+    put(inout bytes, 96, 2, 4);
+    put_name(inout bytes, 104, in "__text");
+    put_word(inout bytes, 136, 65536 +% FIRST_FUNCTION);
+    put_word(inout bytes, 144, 8192);
+    put_name(inout bytes, 184, in "__unwind_info");
+    put_word(inout bytes, 216, 65536 +% 1024);
+    let table = compact_bytes(false);
+    put_word(inout bytes, 224, table.len());
+    for i in 0..table.len() {
+        let _ = bytes.try_set(1024 +% i, table.try_get(i).unwrap_or(0));
+    }
+    bytes
+}
+
+fn loaded(format: u64, address: u64) -> (bool, Table) eff [Ffi[UnwindSys]] {
+    let mut table = table_empty();
+    let found = table_with_image(inout table, format, address);
+    (found, table)
+}
+
+fn images(inout report: ChunkSeq[u8]) eff [Ffi[Replay], Ffi[UnwindSys]] {
+    let at = Replay::calloc(1, IMAGE_BYTES);
+    let pe = pe_image();
+    copy_to(at, in pe);
+    let (found, table) = loaded(FORMAT_PE, at);
+    line(inout report, in "pe-image", flag(found));
+    let mut bytes = windows_stack(2);
+    put_word(inout bytes, WINDOWS_RETURN_AT, at +% FIRST_PC);
+    let stack = stack_of(in bytes);
+    match unwind(in stack, ABI_WINDOWS_X64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => line(inout report, in "pe-image-frames", backtrace_length(in trace)),
+        Result::Err(error) => line(inout report, in "pe-image-error", error_kind(error)),
+    }
+    let (wrong, _) = loaded(FORMAT_MACH_O, at);
+    line(inout report, in "not-mach-o", flag(!wrong));
+    let mach = mach_image();
+    copy_to(at, in mach);
+    let (found_mach, mach_table) = loaded(FORMAT_MACH_O, at);
+    line(inout report, in "mach-image", flag(found_mach));
+    let records = compact_stack(at);
+    match unwind(in records, ABI_AARCH64, in mach_table, MAX_FRAMES) {
+        Result::Ok(trace) => line(inout report, in "mach-image-frames", backtrace_length(in trace)),
+        Result::Err(error) => line(inout report, in "mach-image-error", error_kind(error)),
+    }
+}
+
+pub fn synthetic(inout report: ChunkSeq[u8]) eff [Ffi[Replay], Ffi[UnwindSys]] {
+    dwarf_rules(inout report);
+    dwarf_expressions(inout report);
+    dwarf_vectors(inout report);
+    compact(inout report);
+    windows_xmm(inout report);
+    machine_frame(inout report, 10, 0);
+    machine_frame(inout report, 26, 1);
+    images(inout report);
+}

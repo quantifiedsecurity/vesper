@@ -1,0 +1,199 @@
+use @vesper-std/bytes::ascii::SPACE;
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, exists, kind_symlink, read, symlink_metadata, write};
+use @vesper/json-doc::json::{Doc, failed, item, items, parse, root, str_is, unique_field};
+use self::audit_invocations::flag;
+use self::extract_fields::{
+    BIND,
+    EXTRACT,
+    PROOF,
+    PROOFS,
+    PURE,
+    STORE,
+    STRUCT_PROOFS,
+    TOTAL,
+    WITNESS,
+    flags,
+    inspect,
+    rejected,
+    request,
+};
+use self::format_report::{EMIT, FORMAT, verify};
+use self::packet_audit::{ALLOW, JSON, LEAN, STATUS, THEOREM};
+use self::proof_fields::{equals, join, text};
+use self::proof_io::{Runner, arguments, exited, ok, push};
+use self::verify_tools::{ABSENT, CHECK, SCHEMA, TARGET, VERIFY, has, link, run, unchanged};
+
+const HELP: Str = "--help";
+const NATIVE: Str = "vesper.native-verification/1";
+const VERIFIED: Str = "verified";
+const INVALID: Str = "bad_args";
+const INVALID_COUNT: u64 = 22;
+const CONFIG: Str = "config";
+const SORRY: Str = "sorryAx";
+const SYNTAX: Str = "fn broken( {";
+const BAD_TYPE: Str = "fn bad(x: u64) -> bool { x }\n";
+const PARSE: Str = "parse";
+const RESOURCE: Str = "resource";
+const LIMIT: u64 = 131072;
+const INVALID_BYTE: u8 = 255;
+const PROOF_STAGE: Str = "proofs";
+const IO: Str = "io";
+const TOOLCHAIN: Str = "toolchain";
+const STORE_DIR: Str = "cas-store";
+const MISSING: Str = "missing.lean";
+const COMMENTS: Str = "-- line comment\n/- theorem commented_out : True := trivial -/\n";
+const LINK: Str = "link.ves";
+const PROOF_LINK: Str = "link.lean";
+const TRUE_PROOF: Str = "theorem ok : True := trivial\n";
+
+fn help(in config: Runner) -> Option[bool] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut args = arguments();
+    push(inout args, in VERIFY);
+    push(inout args, in HELP);
+    let output = run(in config, in args, false)?;
+    let data = output.stdout_bytes.as_slice();
+    Option::Some(
+        ok(in output)
+            && has(in data, in EXTRACT)
+            && has(in data, in PROOFS)
+            && has(in data, in THEOREM)
+            && has(in data, in BIND)
+            && has(in data, in WITNESS)
+            && has(in data, in ALLOW)
+            && has(in data, in STORE)
+            && has(in data, in EMIT)
+    )
+}
+
+fn invalid_flags(in config: Runner, in d: Doc, in source: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut bare = request();
+    push(inout bare, in JSON);
+    let output = verify(in config, in source, in bare)?;
+    let report = parse(in output.stdout_bytes.as_slice());
+    let row = root(in report);
+    if !exited(in output, 1)
+        || failed(in report)
+        || !equals(in report, row, in SCHEMA, in NATIVE)
+        || equals(in report, row, in STATUS, in VERIFIED)
+    {
+        return Option::None;
+    }
+    let invalid = unique_field(in d, root(in d), in INVALID);
+    if items(in d, invalid) != INVALID_COUNT {
+        return Option::None;
+    }
+    for i in 0..INVALID_COUNT {
+        let options = item(in d, invalid, i);
+        let mut args = request();
+        flags(inout args, in d, options);
+        let error = verify(in config, in source, in args)?;
+        let mixed = str_is(in d, item(in d, options, 0), in FORMAT.as_bytes());
+        if !exited(in error, 1) || (!mixed && !rejected(in error, in CONFIG)) {
+            return Option::None;
+        }
+    }
+    let mut emit = request();
+    push(inout emit, in EXTRACT);
+    flag(inout emit, in ALLOW, in SORRY);
+    push(inout emit, in EMIT);
+    let denied = verify(in config, in source, in emit)?;
+    Option::Some(exited(in denied, 1) && denied.stdout_bytes.is_empty())
+}
+
+fn source_error(in config: Runner, in data: Slice[u8], in stage: Str) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let args = inspect();
+    let output = verify(in config, in data, in args)?;
+    Option::Some(rejected(in output, in stage))
+}
+
+fn invalid_input(in config: Runner) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut malformed = ChunkSeq::new[u8]();
+    malformed.extend(in "fn main() {".as_bytes());
+    malformed.push(INVALID_BYTE);
+    malformed.extend(in "}\n".as_bytes());
+    let mut oversized = ChunkSeq::with_capacity[u8](LIMIT +% 1);
+    for _ in 0..(LIMIT +% 1) {
+        oversized.push(SPACE);
+    }
+    Option::Some(
+        source_error(in config, in SYNTAX.as_bytes(), in PARSE)?
+            && source_error(in config, in BAD_TYPE.as_bytes(), in CHECK)?
+            && source_error(in config, in malformed.as_slice(), in PARSE)?
+            && source_error(in config, in oversized.as_slice(), in RESOURCE)?
+    )
+}
+
+fn bad_proof(in config: Runner, in data: Slice[u8], in path: Str, in stage: Str) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = inspect();
+    flag(inout args, in PROOFS, in path);
+    let output = verify(in config, in data, in args)?;
+    Option::Some(rejected(in output, in stage))
+}
+
+fn symlinks(in config: Runner, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if os() == os_windows() {
+        return Option::Some(true);
+    }
+    let target = join(in config.objects.as_str(), in TARGET);
+    write(in target.as_str(), in data);
+    let proof = join(in config.objects.as_str(), in PROOF);
+    write(in proof.as_str(), in TRUE_PROOF.as_bytes());
+    if !link(in config, in TARGET, in LINK) || !link(in config, in PROOF, in PROOF_LINK) {
+        return Option::None;
+    }
+    let mut args = arguments();
+    push(inout args, in VERIFY);
+    push(inout args, in LINK);
+    push(inout args, in EXTRACT);
+    push(inout args, in JSON);
+    let output = run(in config, in args, false)?;
+    let file = join(in config.objects.as_str(), in LINK);
+    let info = symlink_metadata(in file.as_str());
+    Option::Some(
+        rejected(in output, in IO)
+            && info.kind == kind_symlink()
+            && unchanged(in config, in TARGET, in data)
+            && bad_proof(in config, in data, in PROOF_LINK, in IO)?
+            && unchanged(in config, in PROOF, in TRUE_PROOF.as_bytes())
+    )
+}
+
+pub fn invalid(in config: Runner, in repo: Str, in doc: Doc) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let sources = unique_field(in doc, root(in doc), in self::extract_fields::SOURCES);
+    let source = text(in doc, sources, in TOTAL);
+    let data = text(in doc, sources, in PURE);
+    let supplied = join(in repo, in STRUCT_PROOFS);
+    let proofs = read(in supplied.as_str());
+    let proof = join(in config.objects.as_str(), in PROOF);
+    write(in proof.as_str(), in proofs.as_slice());
+    if !help(in config)?
+        || !invalid_flags(in config, in doc, in source.as_bytes())?
+        || !invalid_input(in config)?
+    {
+        return Option::None;
+    }
+    write(in proof.as_str(), in COMMENTS.as_bytes());
+    if !bad_proof(in config, in data.as_bytes(), in PROOF, in PROOF_STAGE)?
+        || !bad_proof(in config, in data.as_bytes(), in MISSING, in IO)?
+    {
+        return Option::None;
+    }
+    let mut args = inspect();
+    let missing = join(in config.objects.as_str(), in ABSENT);
+    flag(inout args, in LEAN, in missing.as_str());
+    flag(inout args, in STORE, in STORE_DIR);
+    let output = verify(in config, in data.as_bytes(), in args)?;
+    let directory = join(in config.objects.as_str(), in STORE_DIR);
+    Option::Some(
+        rejected(in output, in TOOLCHAIN)
+            && !exists(in directory.as_str())
+            && symlinks(in config, in data.as_bytes())?
+    )
+}

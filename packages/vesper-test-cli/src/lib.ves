@@ -30,8 +30,22 @@
 // recorded from the Rust compiler and the Vesper compiler does not give it yet (an
 // expected decline, #7324). Such a row must still differ; when the compiler
 // starts to answer it, the replay says so and fails, and the token goes.
-use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, create_dir_all, is_executable, kind_file, read, write, write_stderr};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{
+    FileId,
+    IoError,
+    create_dir_all,
+    create_dir_all_path,
+    file_readonly,
+    is_executable,
+    kind_file,
+    read,
+    read_nofollow_limit,
+    same_file,
+    set_permissions,
+    write,
+    write_stderr,
+};
 use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir, walk};
 use @vesper-std/process::cwd;
 use @vesper-test/blackbox::{
@@ -66,6 +80,25 @@ use @vesper-test/golden::{
 };
 
 const SCRATCH_PARENT: Str = "/tmp";
+const POSIX_TEMP: Str = "TMPDIR";
+const WINDOWS_TEMP: Str = "TEMP";
+
+pub fn scratch_parent() -> String eff [Ffi[StdEnv]] {
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        POSIX_TEMP
+    };
+    if let Option::Some(value) = var(in variable) {
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    let mut parent = String::new();
+    parent.push_str(in SCRATCH_PARENT);
+    parent
+}
+
 const TIMEOUT_MS: u64 = 120000;
 const CAPTURE_BYTES: u64 = 4194304;
 const STDIN_TIMEOUT_MS: u64 = 10000;
@@ -98,12 +131,22 @@ const RESULT_MARKED: u64 = 3;
 const RESULT_MARKED_LAST: u64 = 5;
 const DECLINED_MARK: u8 = 100;
 const OUTPUTS_MARK: u8 = 111;
+// `p` forbids unrecorded deletions. A name after `p` also pins that file's identity
+// and permissions. `r` sets the named file read-only before pinning it.
+const PRESERVE_MARK: u8 = 112;
+const READ_ONLY_MARK: u8 = 114;
+const ENTRIES_MARK: u8 = 101;
+const DEADLINE_MARK: u8 = 116;
+const READ_ONLY_MODE: u32 = 0o444;
+const ID_ONLY: u64 = 0;
+const BACKSLASH: u8 = 92;
 // The fifth argument of a session row, `c<id>.<step>`.
 const ARG_CHAIN: u64 = 4;
 const CHAIN_MARK: u8 = 99;
 const DOT: u8 = 46;
 const SESSION_FIRST_STEP: u64 = 1;
 const EXEC_NAME: Str = "exec";
+const WINDOWS_SUFFIX: Str = ".exe";
 const PATH_SEPARATOR: u8 = 58;
 const KIND_TEXT: u8 = 116;
 // A file the run changed whose content the recording does not keep (a built program).
@@ -353,7 +396,7 @@ fn learn_digest(in dir: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 }
 
 // Writes one file of the scratch directory, with its parent directories.
-fn put_file(in location: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn write_with_parents(in location: Str, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let bytes = location.as_bytes();
     let mut slash: u64 = 0;
     for i in 0..bytes.len() {
@@ -361,13 +404,15 @@ fn put_file(in location: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
             slash = i;
         }
     }
+    if slash != 0 {
+        create_dir_all_path(in bytes[0..slash]);
+    }
+    write(in location, in data);
+}
+
+fn put_file(in location: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
-        let parent = String::from_utf8(in bytes[0..slash]);
-        match parent {
-            Option::Some(p) => create_dir_all(in p.as_str()),
-            Option::None => (),
-        }
-        write(in location, in data);
+        write_with_parents(in location, in data);
         true
     } with {
         return ok => ok,
@@ -503,8 +548,9 @@ fn command(
     in argv: Slice[u8],
     in start: Slice[u8],
     skip_first: bool,
+    timeout_ms: u64,
 ) -> Option[CommandSpec] eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let limits = Limits { timeout_ms, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in compiler, in dir, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return Option::None,
@@ -571,6 +617,51 @@ fn command(
     } else {
         discard(sink spec);
         Option::None
+    }
+}
+
+// A live invocation shares replay's argument expansion, scratch directory,
+// explicit environment, process limits and input protocol. Callers checking
+// linked programs and generated files inspect the unnormalised bytes.
+pub fn capture_program(
+    in binary: Str,
+    in dir: Str,
+    in repo: Str,
+    in argv: Slice[u8],
+    in stdin: Slice[u8],
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    capture_program_within(in binary, in dir, in repo, in argv, in stdin, TIMEOUT_MS)
+}
+
+// `capture_program` for a command that needs longer than a replayed row.
+pub fn capture_program_within(
+    in binary: Str,
+    in dir: Str,
+    in repo: Str,
+    in argv: Slice[u8],
+    in stdin: Slice[u8],
+    timeout_ms: u64,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let spec = match command(
+        in binary,
+        in binary,
+        in dir,
+        in repo,
+        in argv,
+        in SCRATCH_MARK_TEXT.as_bytes(),
+        false,
+        timeout_ms,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match execute(sink spec, in stdin) {
+        Option::Some(output) => if output.truncated {
+            Option::None
+        } else {
+            Option::Some(output)
+        },
+        Option::None => Option::None,
     }
 }
 
@@ -664,6 +755,7 @@ fn hash_text(in data: Slice[u8]) -> ChunkSeq[u8] {
 // Whether the output is the recorded one.
 fn same_output(
     output: Captured,
+    status: i64,
     in text: Slice[u8],
     in ix: Index,
     c: Call,
@@ -673,14 +765,6 @@ fn same_output(
     status_only: bool,
     report: bool,
 ) -> bool eff [Ffi[StdFs]] {
-    if output.truncated {
-        return false;
-    }
-    // A run that did not exit by itself (a signal, a timeout) has no status to match.
-    let (exited, status) = match output.completion {
-        Completion::Exited(s) => (s.exited, s.code),
-        _ => (false, 0),
-    };
     let (a, b) = result_at(in text, in ix, c, RESULT_STATUS);
     let (e, f) = result_at(in text, in ix, c, RESULT_STDOUT);
     let (g, h) = result_at(in text, in ix, c, RESULT_STDERR);
@@ -694,7 +778,7 @@ fn same_output(
         got_out = mask_digits(in got_out.as_slice(), in key.as_slice());
         got_err = mask_digits(in got_err.as_slice(), in key.as_slice());
     }
-    let status_same = exited && wrapping_u64(status) == decode_word(in text[a..b]);
+    let status_same = wrapping_u64(status) == decode_word(in text[a..b]);
     let out_same = status_only || got_out.as_slice().eq(in expected_out.as_slice());
     let err_same = status_only || got_err.as_slice().eq(in expected_err.as_slice());
     if report && !(status_same && out_same && err_same) {
@@ -1028,6 +1112,68 @@ fn head_len(in data: Slice[u8]) -> u64 {
     HEAD_BYTES
 }
 
+// A managed lockfile can be replaced without changing a byte. Snapshot the
+// identity separately and refuse symlinks or names outside the scratch root.
+struct FileGuard {
+    location: String,
+    id: FileId,
+}
+
+fn guard_file(in dir: Str, in token: Slice[u8], readonly: bool) -> Option[FileGuard]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let name = decode_bytes(in token);
+    if name.is_empty()
+        || name.as_slice().eq(in ".".as_bytes())
+        || name.as_slice().eq(in "..".as_bytes())
+    {
+        return Option::None;
+    }
+    for b in name.as_slice() {
+        if b == NUL || b == SLASH || b == BACKSLASH {
+            return Option::None;
+        }
+    }
+    let mut location = String::new();
+    location.push_str(in dir);
+    location.push_str(in "/");
+    match String::from_utf8(in name.as_slice()) {
+        Option::Some(rel) => location.push_str(in rel.as_str()),
+        Option::None => return Option::None,
+    }
+    let mut id = read_nofollow_limit(in location.as_bytes(), ID_ONLY).id;
+    if !id.regular {
+        return Option::None;
+    }
+    if readonly {
+        set_permissions(in location.as_str(), READ_ONLY_MODE);
+        id = read_nofollow_limit(in location.as_bytes(), ID_ONLY).id;
+        if !id.regular || file_readonly(id) != Option::Some(true) {
+            return Option::None;
+        }
+    }
+    Option::Some(FileGuard { location, id })
+}
+
+fn unchanged_guard(in guard: FileGuard) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let after = read_nofollow_limit(in guard.location.as_bytes(), ID_ONLY).id;
+        after.regular && same_file(guard.id, after) && guard.id.perm == after.perm
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn root_entries(in dir: Str, expected: u64) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let entries = list_dir(in dir);
+        entry_count(in entries) == expected
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
 // Whether the files the row's run wrote are the recorded outputs.
 fn outputs_match(
     in dir: Str,
@@ -1048,6 +1194,16 @@ fn outputs_match(
     let mut at: u64 = 0;
     let after = snapshot(in dir);
     let mut matched = changes_recorded(in before, in after.as_slice(), in all, report);
+    let (pa, pb) = marked_result(in text, in ix, c, PRESERVE_MARK);
+    let (ra, rb) = marked_result(in text, in ix, c, READ_ONLY_MARK);
+    if pa < pb || ra < rb {
+        // Checking the snapshots in the reverse direction catches deleted inputs.
+        matched = matched && changes_recorded(in after.as_slice(), in before, in all, report);
+    }
+    let (ea, eb) = marked_result(in text, in ix, c, ENTRIES_MARK);
+    if ea < eb {
+        matched = matched && root_entries(in dir, parse_decimal(in text[(ea +% 1)..eb]));
+    }
     loop {
         if at >= all.len() {
             break;
@@ -1142,10 +1298,48 @@ fn replay_in(
         named = bare;
     }
     let (oa, ob) = marked_result(in text, in ix, c, OUTPUTS_MARK);
+    let (pa, pb) = marked_result(in text, in ix, c, PRESERVE_MARK);
+    let (ra, rb) = marked_result(in text, in ix, c, READ_ONLY_MARK);
+    let (ea, eb) = marked_result(in text, in ix, c, ENTRIES_MARK);
+    if (pa < pb && ra < rb) || (oa >= ob && (pa < pb || ra < rb || ea < eb)) {
+        return OUTCOME_FAILED;
+    }
+    let guard: Option[FileGuard] = if pa +% 1 < pb || ra < rb {
+        let (left, right) = if ra < rb { (ra, rb) } else { (pa, pb) };
+        let checked = handle Fail[IoError] in {
+            guard_file(in directory.as_str(), in text[left..right], ra < rb)
+        } with {
+            return value => value,
+            raise(_, _) => Option::None,
+        };
+        match checked {
+            Option::Some(file) => Option::Some(file),
+            Option::None => return OUTCOME_FAILED,
+        }
+    } else {
+        Option::None
+    };
     let before = if oa < ob {
         snapshot(in directory.as_str())
     } else {
         ChunkSeq::new[u8]()
+    };
+    let (ta, tb) = marked_result(in text, in ix, c, DEADLINE_MARK);
+    let timeout_ms = if ta < tb {
+        // The process wait starts after feeding stdin. Reserve the bounded
+        // write time inside the deadline of a framed session.
+        let deadline = parse_decimal(in text[(ta +% 1)..tb]);
+        let reserve = if stdin.is_empty() {
+            0
+        } else {
+            STDIN_TIMEOUT_MS
+        };
+        if deadline <= reserve || deadline > TIMEOUT_MS {
+            return OUTCOME_FAILED;
+        }
+        deadline -% reserve
+    } else {
+        TIMEOUT_MS
     };
     let spec = match command(
         in program.as_str(),
@@ -1155,15 +1349,33 @@ fn replay_in(
         in argv.as_slice(),
         in start.as_slice(),
         runs_program,
+        timeout_ms,
     ) {
         Option::Some(spec) => spec,
         Option::None => return OUTCOME_FAILED,
     };
     match execute(sink spec, in stdin.as_slice()) {
         Option::Some(output) => {
+            // Only a complete response can establish a recorded difference.
+            let status = match output.completion {
+                Completion::Exited(value) => value,
+                _ => return OUTCOME_FAILED,
+            };
+            if !status.exited || output.truncated {
+                return OUTCOME_FAILED;
+            }
+            if let Option::Some(file) = guard {
+                if !unchanged_guard(in file) {
+                    if report {
+                        note_output(in file.location.as_bytes());
+                    }
+                    return OUTCOME_DIFFERED;
+                }
+            }
             let digest = learn_digest(in directory.as_str());
             let same = same_output(
                 output,
+                status.code,
                 in text,
                 in ix,
                 c,
@@ -1204,7 +1416,7 @@ fn replay_row_reporting(
     c: Call,
     report: bool,
 ) -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    match open(in SCRATCH_PARENT) {
+    match open(in scratch_parent().as_str()) {
         Result::Ok(scratch) => {
             let outcome = replay_in(in scratch, in compiler, in repo, in text, in ix, c, report);
             close(sink scratch);
@@ -1344,13 +1556,20 @@ fn replay_unit(
         }
         return;
     }
-    match open(in SCRATCH_PARENT) {
+    match open(in scratch_parent().as_str()) {
         Result::Ok(scratch) => {
             let mut next = SESSION_FIRST_STEP;
             loop {
                 let mut found = call_count(in ix);
                 for j in 0..call_count(in ix) {
                     if ids.try_get(j).unwrap_or(0) == id && steps.try_get(j).unwrap_or(0) == next {
+                        // Duplicate step numbers would silently discard one observation.
+                        if found < call_count(in ix) {
+                            rows.push(j);
+                            outcomes.push(OUTCOME_FAILED);
+                            close(sink scratch);
+                            return;
+                        }
                         found = j;
                     }
                 }
@@ -1416,6 +1635,70 @@ fn replay_rows(
     (rows, outcomes)
 }
 
+// Sources shared with other tests also appear inside scratch files and
+// framed JSON messages. Check the repository copy byte for byte so editing
+// a fixture requires updating its recorded requests and replies together.
+pub fn inputs_match(in repo: Str, in text: Slice[u8], expected: u64) -> bool eff [Ffi[StdFs]] {
+    let ix = index(in text);
+    if repo.is_empty() || call_count(in ix) != expected {
+        return false;
+    }
+    for i in 0..expected {
+        let row = call(in ix, i);
+        let (a, b) = arg(in text, in ix, row, 0);
+        let bytes = decode_bytes(in text[a..b]);
+        let mut location = String::new();
+        location.push_str(in repo);
+        location.push_str(in "/");
+        match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(rel) => location.push_str(in rel.as_str()),
+            Option::None => return false,
+        }
+        let (x, y) = result_at(in text, in ix, row, 0);
+        let recorded = decode_bytes(in text[x..y]);
+        let matched = match read_file(in location.as_str()) {
+            Option::Some(got) => got.as_slice().eq(in recorded.as_slice()),
+            Option::None => false,
+        };
+        if !matched {
+            note_output(in bytes.as_slice());
+            return false;
+        }
+    }
+    true
+}
+
+// Some editor suites also run against a separately built language server.
+// Preserve their per-suite executable selection on Unix and Windows.
+pub fn selected_compiler(in fallback: Str, in variable: Str) -> String
+    eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut selected = String::new();
+    match var(in variable) {
+        Option::Some(binary) => selected.push_str(in binary.as_str()),
+        Option::None => selected.push_str(in fallback),
+    }
+    let mut suffixed = String::new();
+    suffixed.push_str(in selected.as_str());
+    suffixed.push_str(in WINDOWS_SUFFIX);
+    if is_executable(in suffixed.as_str()) {
+        suffixed
+    } else {
+        selected
+    }
+}
+
+// Large recordings live on disk. An unreadable recording fails its replay.
+pub fn replay_file(in compiler: Str, in repo: Str, in relative: Str, least: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut path = String::new();
+    path.push_str(in repo);
+    path.push_str(in relative);
+    match read_file(in path.as_str()) {
+        Option::Some(data) => replay_all(in compiler, in repo, in data.as_slice(), least),
+        Option::None => false,
+    }
+}
+
 // Replays every row of the golden; false if there are fewer than `least`. A
 // row that differs is named on standard error, to be dropped from the golden
 // (`vesper-glue drop`) when the compiler it was recorded on was not the
@@ -1437,11 +1720,11 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
     for k in 0..rows.len() {
         let i = rows.try_get(k).unwrap_or(0);
         let issue = declined_issue(in text, in ix, call(in ix, i));
-        let matched = outcomes.try_get(k).unwrap_or(OUTCOME_FAILED) == OUTCOME_MATCHED;
-        if issue == 0 && !matched {
+        let outcome = outcomes.try_get(k).unwrap_or(OUTCOME_FAILED);
+        if outcome == OUTCOME_FAILED || (issue == 0 && outcome != OUTCOME_MATCHED) {
             report_row(i);
             all_match = false;
-        } else if issue != 0 && matched {
+        } else if issue != 0 && outcome == OUTCOME_MATCHED {
             report_now_matches(i, issue);
             all_match = false;
         }

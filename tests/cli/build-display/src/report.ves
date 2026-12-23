@@ -1,0 +1,214 @@
+// Match terminal output by byte sequence. A synchronized frame cannot
+// be nested, left open or larger than the visualizer's frame budget.
+use @vesper-std/bytes::views::find;
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+};
+
+const MAX_FRAME_BYTES: u64 = 16384;
+const MIN_REDRAWS: u64 = 3;
+const SYNC_START: Str = "\u{1b}[?2026h";
+const SYNC_END: Str = "\u{1b}[?2026l";
+const TAB_CLEAR: Str = "\u{1b}]9;4;0\u{7}";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const GUTTER: Str = "│";
+const READY: Str = "build-viz linker waiting";
+const PHASE: Str = "phase 7/7";
+const LINK: Str = "link·seal";
+const ARTIFACT: Str = "artifact bytes";
+pub const RESIZE: Str = "resize-linker";
+
+pub fn string(in d: Doc, id: u64) -> String {
+    let (start, end) = string_span(in d, id);
+    match String::from_utf8(in d.pool.as_slice()[start..end]) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+const FIELD_SIGNAL: Str = "signal";
+const FIELD_ALLOWSUCCESS: Str = "allowSuccess";
+const FIELD_EXIT: Str = "exit";
+const FIELD_STDOUT: Str = "stdout";
+const FIELD_STDERR: Str = "stderr";
+const FIELD_HAS: Str = "has";
+const FIELD_LACKS: Str = "lacks";
+const FIELD_DIAGNOSTIC: Str = "diagnostic";
+const FIELD_CODE: Str = "code";
+const FIELD_REDRAW: Str = "redraw";
+const FIELD_FRAMES: Str = "frames";
+const FIELD_LINE: Str = "line";
+const FIELD_MARKER: Str = "marker";
+const FIELD_OCCURRENCES: Str = "occurrences";
+
+fn count(in bytes: Slice[u8], in pattern: Str) -> u64 {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let mut at: u64 = 0;
+    let mut n: u64 = 0;
+    while at < bytes.len() {
+        match find(in bytes[at..bytes.len()], in pattern.as_bytes()) {
+            Option::Some(offset) => {
+                n = n +% 1;
+                at = at +% offset +% pattern.len();
+            },
+            Option::None => break,
+        }
+    }
+    n
+}
+
+fn frames(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut n: u64 = 0;
+    while at < bytes.len() {
+        let open = match find(in bytes[at..bytes.len()], in SYNC_START.as_bytes()) {
+            Option::Some(offset) => at +% offset +% SYNC_START.len(),
+            Option::None => break,
+        };
+        let size = match find(in bytes[open..bytes.len()], in SYNC_END.as_bytes()) {
+            Option::Some(offset) => offset,
+            Option::None => return false,
+        };
+        if size > MAX_FRAME_BYTES {
+            return false;
+        }
+        n = n +% 1;
+        at = open +% size +% SYNC_END.len();
+    }
+    n != 0 && n == count(in bytes, in SYNC_START) && n == count(in bytes, in SYNC_END)
+}
+
+fn resized(in bytes: Slice[u8]) -> bool {
+    let split = match find(in bytes, in READY.as_bytes()) {
+        Option::Some(offset) => offset +% READY.len(),
+        Option::None => return false,
+    };
+    let after = bytes[split..bytes.len()];
+    count(in bytes[0..split], in PHASE) > 0
+        && count(in after, in LINK) > 0
+        && count(in after, in PHASE) == 0
+        && count(in after, in ARTIFACT) == 0
+        && count(in after, in TAB_CLEAR) > 0
+}
+
+fn excerpt(in bytes: Slice[u8], in number: Str, in marker: Str, expected: u64) -> bool {
+    let mut start: u64 = 0;
+    while start < bytes.len() {
+        let end = start
+            +% bytes[start..bytes.len()].find_byte(NEWLINE).unwrap_or(bytes.len() -% start);
+        let line = bytes[start..end];
+        if let Option::Some(split) = find(in line, in GUTTER.as_bytes()) {
+            let mut lo: u64 = 0;
+            let mut hi = split;
+            while lo < hi && line.try_get(lo) == Option::Some(SPACE) {
+                lo = lo +% 1;
+            }
+            while lo < hi && line.try_get(hi -% 1) == Option::Some(SPACE) {
+                hi = hi -% 1;
+            }
+            if line[lo..hi].eq(in number.as_bytes()) {
+                let n = count(in line[(split +% GUTTER.len())..line.len()], in marker);
+                if (expected == 0 && n > 0) || (expected != 0 && n == expected) {
+                    return true;
+                }
+            }
+        }
+        start = end +% 1;
+    }
+    false
+}
+
+fn messages(in d: Doc, id: u64, in bytes: Slice[u8], required: bool) -> bool {
+    for i in 0..items(in d, id) {
+        let text = string(in d, item(in d, id, i));
+        if (count(in bytes, in text.as_str()) > 0) != required {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn accepted(in d: Doc, id: u64, in helper: Str, in output: Captured) -> bool {
+    if output.truncated {
+        return false;
+    }
+    let status = match output.completion {
+        Completion::Exited(value) => value,
+        _ => return false,
+    };
+    let signal = field(in d, id, in FIELD_SIGNAL);
+    if signal != NONE {
+        if status.exited || u64_value(in d, signal) != Option::Some(widen_u64(status.signal)) {
+            return false;
+        }
+    } else {
+        if status.exited
+            && status.code == 0
+            && is_true(in d, field(in d, id, in FIELD_ALLOWSUCCESS))
+        {
+            return true;
+        }
+        if !status.exited
+            || wrapping_u64(status.code)
+                != u64_value(in d, field(in d, id, in FIELD_EXIT)).unwrap_or(0)
+        {
+            return false;
+        }
+    }
+    let stdout = field(in d, id, in FIELD_STDOUT);
+    let stderr = field(in d, id, in FIELD_STDERR);
+    let err = output.stderr_bytes.as_slice();
+    if (stdout != NONE && !str_is(in d, stdout, in output.stdout_bytes.as_slice()))
+        || (stderr != NONE && !str_is(in d, stderr, in err))
+        || !messages(in d, field(in d, id, in FIELD_HAS), in err, true)
+        || !messages(in d, field(in d, id, in FIELD_LACKS), in err, false)
+    {
+        return false;
+    }
+    let diag = field(in d, id, in FIELD_DIAGNOSTIC);
+    if diag != NONE {
+        let report = parse(in output.stdout_bytes.as_slice());
+        let first = item(in report, root(in report), 0);
+        if failed(in report)
+            || !str_is(
+                in report,
+                field(in report, first, in FIELD_CODE),
+                in string(in d, diag).as_bytes(),
+            )
+        {
+            return false;
+        }
+    }
+    let redraw = field(in d, id, in FIELD_REDRAW);
+    if redraw != NONE && count(in err, in string(in d, redraw).as_str()) < MIN_REDRAWS {
+        return false;
+    }
+    if is_true(in d, field(in d, id, in FIELD_FRAMES)) && !frames(in err) {
+        return false;
+    }
+    let line = field(in d, id, in FIELD_LINE);
+    if line != NONE {
+        let number = string(in d, line);
+        let marker = string(in d, field(in d, id, in FIELD_MARKER));
+        let n = u64_value(in d, field(in d, id, in FIELD_OCCURRENCES)).unwrap_or(0);
+        if !excerpt(in err, in number.as_str(), in marker.as_str(), n) {
+            return false;
+        }
+    }
+    helper != RESIZE || resized(in err)
+}

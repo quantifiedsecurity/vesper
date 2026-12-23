@@ -29,6 +29,8 @@ use @vesper/check-dyn::core::{D, d_new};
 use @vesper/check-dyn::dyntrait::{lower_dyn, uses_dyn};
 use @vesper/check-dyn::fnexec::anchor_generated_spans;
 use @vesper/check-dyn::fnobj::{lower_fn_objects, uses_fn_objects};
+use self::fn_instances::{Instanced, copies_end, instantiated_module};
+use self::lent_adapters::{Adaptation, lent_adapter_module};
 use self::pact_ast::fn_at;
 
 // The span base of function objects (`dyn_fn`); not used, as a module with
@@ -111,13 +113,36 @@ pub fn lower_fn_module(in a: Ast, base: u64) -> FnStage {
 // `source_len` bytes that writes function objects: @vesper/check-dyn's
 // executable form. None: `a` writes none, or has no executable form, and is
 // compiled as written.
-pub fn executable_fn_module(in a: Ast, source_len: u64) -> Option[Ast] {
+pub fn executable_fn_module(in a: Ast, source_len: u64) -> Option[Instanced] {
+    // The checker has refused an adapter that lets its callback leave.
+    if let Option::Some(adapted) = lent_adapter_module(in a) {
+        if adapted.findings.is_empty() {
+            let Adaptation { module, findings } = adapted;
+            if let Option::Some(objects) = executable_fn_module(in module, source_len) {
+                return Option::Some(objects);
+            }
+            return Option::Some(Instanced { module, copies: ChunkSeq::new[u64]() });
+        }
+    }
     if !has_dyn_type(in a) {
         return Option::None;
     }
+    if let FnStage::FnRejected(rows) = lower_fn_module(in a, source_len +% FN_OBJECT_SPAN_GAP) {
+        if let Option::Some(instanced) = instantiated_module(in a, in rows, source_len, false) {
+            let Instanced { module, copies } = instanced;
+            let module = executable_of(in module, source_len, copies_end(in copies, source_len))?;
+            return Option::Some(Instanced { module, copies });
+        }
+    }
+    let module = executable_of(in a, source_len, source_len)?;
+    Option::Some(Instanced { module, copies: ChunkSeq::new[u64]() })
+}
+
+// `span_end`: the end of the spans `a` writes, the source's or its copies'.
+fn executable_of(in a: Ast, source_len: u64, span_end: u64) -> Option[Ast] {
     let mut copy = ast_clone_in_heap(in a);
     saturate_trait_defaults(inout copy);
-    let first = source_len +% FN_OBJECT_SPAN_GAP;
+    let first = span_end +% FN_OBJECT_SPAN_GAP;
     let mut ctx = d_new(sink copy, first);
     if !uses_fn_objects(in ctx) {
         return Option::None;

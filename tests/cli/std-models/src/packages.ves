@@ -1,0 +1,100 @@
+// The independent packages have no capability above Fail and Alloc.
+// Ask the compiler to check each manifest before reading its ceiling.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper/json-doc::json::{ARRAY, failed, item, items, kind, parse, root, str_is};
+
+const STANDARD: Str = "/packages/vesper-std/";
+const MANIFEST: Str = "/Loom.toml";
+const PREFIX: Str = "name = \"@vesper-std/";
+const QUOTE: Str = "\"";
+const CEILING: Str = "\ncapability_ceiling = ";
+const FAIL: Str = "Fail";
+const ALLOC: Str = "Alloc";
+const NEWLINE: Str = "\n";
+const CHECK: Str = "check";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 65536;
+const CORE: Str = "core";
+const COLLECTIONS: Str = "collections";
+const BYTES: Str = "bytes";
+const FMT: Str = "fmt";
+const ARENA: Str = "arena";
+const GRAPH: Str = "graph";
+const INTERN: Str = "intern";
+const SORT: Str = "sort";
+
+fn bounded(in manifest: Slice[u8], in name: Str) -> bool {
+    let mut expected = String::new();
+    expected.push_str(in PREFIX);
+    expected.push_str(in name);
+    expected.push_str(in QUOTE);
+    if find(in manifest, in expected.as_bytes()) == Option::None {
+        return false;
+    }
+    let offset = match find(in manifest, in CEILING.as_bytes()) {
+        Option::Some(value) => value +% CEILING.as_bytes().len(),
+        Option::None => return false,
+    };
+    let end = match find(in manifest[offset..manifest.len()], in NEWLINE.as_bytes()) {
+        Option::Some(value) => offset +% value,
+        Option::None => manifest.len(),
+    };
+    let caps = parse(in manifest[offset..end]);
+    if failed(in caps) || kind(in caps, root(in caps)) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in caps, root(in caps)) {
+        let id = item(in caps, root(in caps), i);
+        if !str_is(in caps, id, in FAIL.as_bytes()) && !str_is(in caps, id, in ALLOC.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn standalone(in compiler: Str, in repo: Str, in name: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut directory = String::new();
+    directory.push_str(in repo);
+    directory.push_str(in STANDARD);
+    directory.push_str(in name);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in CHECK) != Result::Ok(())
+        || add_arg(inout spec, in directory.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let response = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = response.completion {
+        if status.exited && status.code == 0 && !response.truncated {
+            directory.push_str(in MANIFEST);
+            let manifest = read(in directory.as_str());
+            return bounded(in manifest.as_slice(), in name);
+        }
+    }
+    write_stderr(in name.as_bytes());
+    write_stderr(in response.stderr_bytes.as_slice());
+    false
+}
+
+pub fn packages_check(in compiler: Str, in repo: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    standalone(in compiler, in repo, in CORE)
+        && standalone(in compiler, in repo, in COLLECTIONS)
+        && standalone(in compiler, in repo, in BYTES)
+        && standalone(in compiler, in repo, in FMT)
+        && standalone(in compiler, in repo, in ARENA)
+        && standalone(in compiler, in repo, in GRAPH)
+        && standalone(in compiler, in repo, in INTERN)
+        && standalone(in compiler, in repo, in SORT)
+}

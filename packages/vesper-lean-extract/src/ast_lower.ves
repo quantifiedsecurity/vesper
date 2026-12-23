@@ -24,7 +24,14 @@ use @vesper/place-ir-lower::ast::{
     Pm,
     Pt,
 };
-use @vesper/place-ir-lower::lower::{L, clause_free_names, closure_free_names, free_names_new};
+use @vesper/place-ir-lower::lower::{
+    L,
+    clause_free_names,
+    closure_free_names,
+    closure_written_names,
+    free_names_new,
+    lent_closure,
+};
 use @vesper/place-ir-lower::ops::{is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled};
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::ast::{
@@ -151,6 +158,8 @@ const INOUT_SLICE_MSG: Str = "Lean extraction does not model inout Slice argumen
 const STR_SUBSTR_MSG: Str = "Lean extraction does not model the string operation 'substr' yet";
 const FLOAT_REFUSAL_PREFIX: Str = "Lean extraction does not model the float intrinsic '";
 const FLOAT_REFUSAL_SUFFIX: Str = "' yet (vesper.float.ieee754/1: only + - * /, negation and comparisons of f32 and f64 are modeled)";
+const CAPTURE_WRITE_PREFIX: Str = "Lean extraction does not model a closure that changes the captured value '";
+const CAPTURE_WRITE_SUFFIX: Str = "' yet";
 
 fn intern_str(inout ctx.{names}: Ctx, in s: Str) -> u32 {
     ctx.names.intern(in s.as_bytes())
@@ -1024,6 +1033,37 @@ fn push_unique_sym(inout seq: ChunkSeq[u32], sym: u32) {
         }
     }
     seq.push(sym);
+}
+
+// The refusal for a lent closure that writes a captured name, or nothing. A
+// lifted closure takes its captures as values, so the write would stay inside
+// the lambda and the model would say the caller's value never changed. Any
+// other closure owns its captures, which that form already models.
+pub fn capture_write_refusal(inout low: L) -> Option[ChunkSeq[u8]] {
+    for i in 0..low.ast.exs.len() {
+        let ex = low.ast.ex(i);
+        if widen_u64(ex.kind) != X_CLOSURE || !lent_closure(in low, ex) {
+            continue;
+        }
+        let written = closure_written_names(inout low, ex);
+        if written.is_empty() {
+            continue;
+        }
+        let (free, _) = closure_free_names(in low.ast, in low.ctx.names, inout low.free_names, ex);
+        for k in 0..free.len() {
+            let name = u32_at(in free, k);
+            for j in 0..written.len() {
+                if u32_at(in written, j) == name {
+                    let mut msg = ChunkSeq::new[u8]();
+                    push_bytes(in CAPTURE_WRITE_PREFIX, inout msg);
+                    low.ctx.names.write(name, inout msg);
+                    push_bytes(in CAPTURE_WRITE_SUFFIX, inout msg);
+                    return Option::Some(msg);
+                }
+            }
+        }
+    }
+    Option::None
 }
 
 fn collect_written_names(

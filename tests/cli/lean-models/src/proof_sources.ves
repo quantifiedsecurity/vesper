@@ -1,0 +1,298 @@
+use @vesper-std/bytes::ascii::{DOT, NEWLINE};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fs::{IoError, read_nofollow_limit};
+use @vesper-std/hash::blake3::{blake3, digest_byte, digest_hex};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-audit::names::first_word;
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{Doc, failed, item, items, parse, root, u64_value, unique_field};
+use self::proof_catalog::{authored, declarations, skip};
+use self::proof_fields::{
+    BLAKE3,
+    BYTES,
+    DIGEST_BYTES,
+    FORMAT_VERSION,
+    HEX_LENGTH,
+    MAX_MODULES,
+    MODULE,
+    MODULES,
+    PATH,
+    REQUIRED,
+    SCHEMA_VERSION,
+    SCOPE,
+    SOURCE_SUFFIX,
+    UPSTREAM_LEVEL,
+    UPSTREAM_LIST,
+    at,
+    distinct,
+    equals,
+    identifier,
+    join,
+    module_file,
+    number,
+    subset,
+    text,
+    unique,
+};
+use self::resource_model::complete;
+
+pub const SOURCE_CAP: u64 = 4194304;
+const SOURCE_TREE: Str = "/lean";
+const VENDORED: Str = "tools/lean4lean-foundations42/upstream";
+pub const PROVENANCE: Str = "tools/lean4lean-foundations42/source-provenance.json";
+const CHECKER: Str = "tools/lean4lean42/source-manifest.json";
+const CORRESPONDENCE: Str = "fixed_checker_helper_source_correspondence";
+const PATCH: Str = "tools/lean4lean42/patches/kernel.patch";
+const LICENSE: Str = "tools/lean4lean-foundations42/upstream/LICENSE";
+const UPSTREAM_COMMIT: Str = "4faf51403bc4cb35cf6666d91fc9c938ae46d3aa";
+const LEAN_COMMIT: Str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
+const VENDORED_COUNT: u64 = 2;
+const FILES: Str = "files";
+const IMPORT: Str = "import ";
+const LEAN: Str = "Lean";
+const INIT: Str = "Init";
+const STD: Str = "Std";
+
+pub struct Plan {
+    pub modules: Interner,
+    pub order: ChunkSeq[u64],
+    pub claims: Interner,
+}
+
+pub fn regular(in path: Str, cap: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let opened = read_nofollow_limit(in path.as_bytes(), cap +% 1);
+    if !opened.id.regular || opened.id.size > cap || opened.bytes.len() != opened.id.size {
+        return Option::None;
+    }
+    Option::Some(opened.bytes)
+}
+
+pub fn source(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let data = regular(in path, SOURCE_CAP)?;
+    match String::from_utf8(in data.as_slice()) {
+        Option::Some(_) => Option::Some(data),
+        Option::None => Option::None,
+    }
+}
+
+pub fn digest(in data: Slice[u8]) -> String {
+    let mut out_text = String::new();
+    digest_hex(blake3(in data), inout out_text);
+    out_text
+}
+
+pub fn actual_source(in repo: Str, in name: Str) -> String {
+    let base = if name.as_bytes().eq(in UPSTREAM_LEVEL.as_bytes())
+        || name.as_bytes().eq(in UPSTREAM_LIST.as_bytes())
+    {
+        join(in repo, in VENDORED)
+    } else {
+        concat(in repo, in SOURCE_TREE)
+    };
+    let file = module_file(in name, in SOURCE_SUFFIX);
+    join(in base.as_str(), in file.as_str())
+}
+
+pub fn matches_record(in d: Doc, row: u64, in bytes: Slice[u8]) -> bool {
+    let hash = blake3(in bytes);
+    let expected = unique_field(in d, row, in BLAKE3);
+    if items(in d, expected) != DIGEST_BYTES || number(in d, row, in BYTES) != bytes.len() {
+        return false;
+    }
+    for i in 0..DIGEST_BYTES {
+        let actual = widen_u64(digest_byte(hash, i).unwrap_or(0));
+        if u64_value(in d, item(in d, expected, i)) != Option::Some(actual) {
+            return false;
+        }
+    }
+    true
+}
+
+fn pinned_file(in repo: Str, in d: Doc, in key: Str, in file: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let entry = unique_field(in d, root(in d), in key);
+    let path = join(in repo, in file);
+    match source(in path.as_str()) {
+        Option::Some(data) =>
+            equals(in d, entry, in PATH, in file)
+                && matches_record(in d, entry, in data.as_slice()),
+        Option::None => false,
+    }
+}
+
+pub fn provenance(in repo: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join(in repo, in PROVENANCE);
+    let fixed = match source(in file.as_str()) {
+        Option::Some(data) => parse(in data.as_slice()),
+        Option::None => return false,
+    };
+    let index = join(in repo, in CHECKER);
+    let inventory = match source(in index.as_str()) {
+        Option::Some(data) => parse(in data.as_slice()),
+        Option::None => return false,
+    };
+    let top = root(in fixed);
+    let entries = unique_field(in fixed, top, in FILES);
+    let catalog = unique_field(in inventory, root(in inventory), in FILES);
+    if failed(in fixed)
+        || failed(in inventory)
+        || number(in fixed, top, in SCHEMA_VERSION) != FORMAT_VERSION
+        || !equals(in fixed, top, in SCOPE, in CORRESPONDENCE)
+        || !equals(in fixed, top, in "upstream_commit", in UPSTREAM_COMMIT)
+        || !equals(in fixed, top, in "lean_commit", in LEAN_COMMIT)
+        || items(in fixed, entries) != VENDORED_COUNT
+    {
+        return false;
+    }
+    let mut seen = interner_new();
+    for i in 0..VENDORED_COUNT {
+        let entry = item(in fixed, entries, i);
+        let name = text(in fixed, entry, in MODULE);
+        let relative = module_file(in name.as_str(), in SOURCE_SUFFIX);
+        let expected = join(in VENDORED, in relative.as_str());
+        if !unique(inout seen, in name.as_str())
+            || !(equals(in fixed, entry, in MODULE, in UPSTREAM_LEVEL)
+                || equals(in fixed, entry, in MODULE, in UPSTREAM_LIST))
+            || !equals(in fixed, entry, in "source_path", in relative.as_str())
+            || !equals(in fixed, entry, in "vendored_path", in expected.as_str())
+            || text(in fixed, entry, in "sha256").len() != HEX_LENGTH
+        {
+            return false;
+        }
+        let full = actual_source(in repo, in name.as_str());
+        let data = match source(in full.as_str()) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        if !matches_record(in fixed, entry, in data.as_slice()) {
+            return false;
+        }
+        let mut found = false;
+        for j in 0..items(in inventory, catalog) {
+            let other = item(in inventory, catalog, j);
+            if equals(in inventory, other, in PATH, in relative.as_str()) {
+                if found || !matches_record(in inventory, other, in data.as_slice()) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    pinned_file(in repo, in fixed, in "kernel_patch", in PATCH)
+        && pinned_file(in repo, in fixed, in "license", in LICENSE)
+}
+
+fn standard(in name: Slice[u8], in package: Str) -> bool {
+    name.eq(in package.as_bytes())
+        || (starts_with(in name, in package.as_bytes())
+            && name.try_get(package.len()) == Option::Some(DOT))
+}
+
+fn bit(i: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(i))
+}
+
+fn imports(in modules: Interner, in bytes: Slice[u8]) -> Option[u64] {
+    let mut required: u64 = 0;
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        let end = i +% bytes[i..bytes.len()].find_byte(NEWLINE).unwrap_or(bytes.len() -% i);
+        let line = bytes[i..end];
+        let start = skip(in line, 0);
+        if starts_with(in line[start..line.len()], in IMPORT.as_bytes()) {
+            let mut j = skip(in line, start +% IMPORT.len());
+            while j < line.len() {
+                let stop = j +% first_word(in line[j..line.len()]);
+                let name = line[j..stop];
+                if !standard(in name, in LEAN)
+                    && !standard(in name, in INIT)
+                    && !standard(in name, in STD)
+                {
+                    let sym = modules.lookup_view(in name)?;
+                    required = required | bit(sym.index());
+                }
+                j = skip(in line, stop);
+            }
+        }
+        i = end +% 1;
+    }
+    Option::Some(required)
+}
+
+// One bit per fixed module. Check both reachability from the requested root
+// and acyclicity before any subprocess is started.
+fn compile_order(in graph: Slice[u64], top: u64) -> Option[ChunkSeq[u64]] {
+    let all = bit(graph.len()) -% 1;
+    let mut reachable = bit(top);
+    let mut done: u64 = 0;
+    let mut order = ChunkSeq::new[u64]();
+    for _ in 0..graph.len() {
+        let mut next = all;
+        for j in 0..graph.len() {
+            let edges = graph.try_get(j).unwrap_or(all);
+            if (reachable & bit(j)) != 0 {
+                reachable = reachable | edges;
+            }
+            if next == all && (done & bit(j)) == 0 && (edges & done) == edges {
+                next = j;
+            }
+        }
+        if next == all {
+            return Option::None;
+        }
+        done = done | bit(next);
+        order.push(next);
+    }
+    if reachable != all {
+        return Option::None;
+    }
+    Option::Some(order)
+}
+
+// Build the import graph and the authored claims from the same bytes.
+fn source_graph(
+    in repo: Str,
+    in modules: Interner,
+    resource: bool,
+) -> Option[(ChunkSeq[u64], Interner)] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut graph = ChunkSeq::new[u64]();
+    let mut claims = interner_new();
+    for i in 0..modules.len() {
+        let module = at(in modules, i);
+        if !identifier(in module.as_bytes()) {
+            return Option::None;
+        }
+        let path = actual_source(in repo, in module.as_str());
+        let data = source(in path.as_str())?;
+        graph.push(imports(in modules, in data.as_slice())?);
+        if authored(in module.as_str())
+            && !declarations(inout claims, in data.as_slice(), resource)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some((graph, claims))
+}
+
+pub fn plan(in repo: Str, in d: Doc, row: u64, resource: bool) -> Option[Plan]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let modules = distinct(in d, unique_field(in d, row, in MODULES))?;
+    let required = distinct(in d, unique_field(in d, row, in REQUIRED))?;
+    let name = text(in d, row, in MODULE);
+    let top = modules.lookup(in name.as_str())?;
+    if modules.len() > MAX_MODULES
+        || required.is_empty()
+        || (resource && !complete(in repo, in modules))
+    {
+        return Option::None;
+    }
+    let (graph, claims) = source_graph(in repo, in modules, resource)?;
+    if !subset(in required, in claims) {
+        return Option::None;
+    }
+    let order = compile_order(in graph.as_slice(), top.index())?;
+    Option::Some(Plan { modules, order, claims })
+}

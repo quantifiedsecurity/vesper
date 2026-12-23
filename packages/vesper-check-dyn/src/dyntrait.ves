@@ -5,7 +5,16 @@
 // escapes syntactically (E0631, E0632). Its outputs are the rewritten
 // module and the `params`, `forwards` and `boxed` tables of `Lowered`.
 
-use @vesper/ast::{EX_FIELD, EX_UNARY, FnNode, ParamNode, StmtNode, TraitRefNode};
+use @vesper/ast::{
+    EX_FIELD,
+    EX_UNARY,
+    ExprNode,
+    FieldNode,
+    FnNode,
+    ParamNode,
+    StmtNode,
+    TraitRefNode,
+};
 use @vesper/check-data::types::{Vars, substitute_row, vars_new};
 use @vesper/check-data::util::{return_vector, take_vector};
 use self::core::{
@@ -13,6 +22,7 @@ use self::core::{
     adt_at,
     arg_at,
     assoc_at,
+    boxed_trait,
     boxed_traits,
     buf_sym,
     clause_at,
@@ -38,6 +48,7 @@ use self::core::{
     intern_buf,
     item_at,
     la,
+    list1,
     list_words,
     ll,
     mentions_bare_dyn,
@@ -47,7 +58,10 @@ use self::core::{
     n32,
     named,
     new_bound,
+    new_effect,
+    new_effects,
     new_generic,
+    new_type,
     nsym,
     object_trait,
     param_at,
@@ -56,8 +70,11 @@ use self::core::{
     rid,
     scan_function,
     scan_methods,
+    set_ex,
+    set_field,
     set_fn,
     set_param,
+    set_stmt,
     stmt_at,
     table_get,
     table_set,
@@ -498,45 +515,524 @@ fn escapes(inout ctx: D, expr: u32, in live: ChunkSeq[u32], closure: bool) {
     }
 }
 
-// ---------------------------------------------------------------- lowering
+// ---------------------------------------------------------------- first-class dyn boxing
 
-// `bare_dyn_type`: the first type written in `func` that mentions `dyn`
-// other than as a boxed object or the object `Box::new[dyn Trait](x)`
-// boxes; returns (found, start, end).
-fn bare_dyn_type(inout ctx: D, func: u32) -> (bool, u32, u32) {
-    let mut type_spans = take_vector[u32](inout ctx.vectors.ids);
-    fn_types(in ctx, func, true, inout type_spans);
-    let n = type_spans.len() / 3;
+fn param_escapes_opt(in ctx: D, expr: u32, name: u32, closure: bool) -> bool {
+    expr != NONE && param_escapes(in ctx, expr, name, closure)
+}
+
+// Whether `dyn` parameter `name` is used in an escaping (first-class)
+// position in `expr` rather than purely as a method receiver or direct
+// call argument outside closures/handlers.
+fn param_escapes(in ctx: D, expr: u32, name: u32, closure: bool) -> bool {
+    let node = ex(in ctx, expr);
+    let kind = node.kind;
+    if kind == 2 {
+        return node.a == name;
+    } else if kind == 1 {
+        return false;
+    } else if kind == 6 {
+        let callee_node = ex(in ctx, node.a);
+        let mut callee_ok = false;
+        if callee_node.kind == EX_FIELD {
+            let recv = unwrap_receiver(in ctx, callee_node.a);
+            let recv_node = ex(in ctx, recv);
+            if recv_node.kind == 2 && recv_node.a == name {
+                if closure {
+                    return true;
+                }
+            } else if param_escapes(in ctx, callee_node.a, name, closure) {
+                return true;
+            }
+            callee_ok = true;
+        } else if callee_node.kind == 2 {
+            callee_ok = true;
+        } else if param_escapes(in ctx, node.a, name, closure) {
+            return true;
+        }
+        for i in 0..ll(in ctx, node.c) {
+            let arg = arg_at(in ctx, la(in ctx, node.c, i)).expr;
+            let arg_node = ex(in ctx, arg);
+            if arg_node.kind == 2 && arg_node.a == name && callee_ok && !closure {
+                continue;
+            }
+            if param_escapes(in ctx, arg, name, closure) {
+                return true;
+            }
+        }
+        return false;
+    } else if kind == 5 {
+        for i in 0..ll(in ctx, node.a) {
+            let stmt = stmt_at(in ctx, la(in ctx, node.a, i));
+            if param_escapes(in ctx, stmt.value, name, closure) {
+                return true;
+            }
+            if stmt.kind == 1 {
+                let bound = bound_by(in ctx, stmt.pat);
+                if contains(in bound, name) {
+                    return false;
+                }
+            }
+        }
+        return param_escapes_opt(in ctx, node.b, name, closure);
+    } else if kind == 3 {
+        for i in 0..ll(in ctx, node.a) {
+            if param_escapes(in ctx, la(in ctx, node.a, i), name, closure) {
+                return true;
+            }
+        }
+        return false;
+    } else if kind == 4 {
+        let len = ll(in ctx, node.b) / 2;
+        for i in 0..len {
+            if param_escapes(in ctx, la(in ctx, node.b, inc(i *% 2)), name, closure) {
+                return true;
+            }
+        }
+        return false;
+    } else if kind == 7 || kind == 9 || kind == 17 {
+        return param_escapes(in ctx, node.a, name, closure);
+    } else if kind == 10 {
+        return param_escapes(in ctx, node.b, name, closure);
+    } else if kind == 8 || kind == 19 {
+        return param_escapes(in ctx, node.a, name, closure)
+            || param_escapes(in ctx, node.b, name, closure);
+    } else if kind == 11 || kind == 12 {
+        return param_escapes(in ctx, node.b, name, closure)
+            || param_escapes(in ctx, node.c, name, closure);
+    } else if kind == 13 {
+        return param_escapes(in ctx, node.a, name, closure)
+            || param_escapes(in ctx, node.b, name, closure)
+            || param_escapes_opt(in ctx, node.c, name, closure);
+    } else if kind == 14 {
+        if param_escapes(in ctx, node.a, name, closure) {
+            return true;
+        }
+        let len = ll(in ctx, node.b) / 2;
+        for i in 0..len {
+            let bound = bound_by(in ctx, la(in ctx, node.b, i *% 2));
+            if !contains(in bound, name)
+                && param_escapes(in ctx, la(in ctx, node.b, inc(i *% 2)), name, closure)
+            {
+                return true;
+            }
+        }
+        return false;
+    } else if kind == 15 {
+        for i in 0..ll(in ctx, node.a) {
+            if param_at(in ctx, la(in ctx, node.a, i)).name == name {
+                return false;
+            }
+        }
+        return param_escapes(in ctx, node.e, name, true);
+    } else if kind == 16 {
+        if node.b != NONE && param_escapes(in ctx, node.c, name, closure) {
+            return true;
+        }
+        if param_escapes(in ctx, node.d, name, closure) {
+            return true;
+        }
+        for i in 0..ll(in ctx, node.e) {
+            let clause = clause_at(in ctx, la(in ctx, node.e, i));
+            let mut shadowed = false;
+            for j in 0..ll(in ctx, clause.pats) {
+                let bound = bound_by(in ctx, la(in ctx, clause.pats, j));
+                if contains(in bound, name) {
+                    shadowed = true;
+                }
+            }
+            if !shadowed && param_escapes(in ctx, clause.body, name, true) {
+                return true;
+            }
+        }
+        return false;
+    } else if kind == 18 {
+        if param_escapes(in ctx, node.b, name, closure) {
+            return true;
+        }
+        let bound = bound_by(in ctx, node.a);
+        return !contains(in bound, name) && param_escapes(in ctx, node.c, name, closure);
+    } else if kind == 20 || kind == 21 {
+        return param_escapes_opt(in ctx, node.a, name, closure);
+    }
+    false
+}
+
+fn box_effects(inout ctx: D, effects: u32) -> u32 {
+    if effects == NONE {
+        return NONE;
+    }
+    let effects_row = effects_at(in ctx, effects);
+    let n = ll(in ctx, effects_row.instances);
+    let mut changed = false;
+    let mut next_instances = ChunkSeq::with_capacity[u32](n);
     for i in 0..n {
-        if mentions_bare_dyn(in ctx, u32_at(in type_spans, i *% 3)) {
-            let first = u32_at(in type_spans, inc(i *% 3));
-            let last = u32_at(in type_spans, (i *% 3) +% 2);
-            return_vector[u32](inout ctx.vectors.ids, sink type_spans);
-            return (true, first, last);
+        let eff_idx = la(in ctx, effects_row.instances, i);
+        let effect = effect_at(in ctx, eff_idx);
+        let arg_n = ll(in ctx, effect.args);
+        let mut eff_changed = false;
+        let mut next_args = ChunkSeq::with_capacity[u32](arg_n);
+        for j in 0..arg_n {
+            let arg_ty = la(in ctx, effect.args, j);
+            let boxed = box_bare_dyn(inout ctx, arg_ty);
+            if boxed != arg_ty {
+                eff_changed = true;
+            }
+            next_args.push(boxed);
+        }
+        if eff_changed {
+            changed = true;
+            let args_list = mk_list(inout ctx, in next_args);
+            let next_eff = new_effect(inout ctx, effect.label, effect.name, args_list);
+            next_instances.push(next_eff);
+        } else {
+            next_instances.push(eff_idx);
         }
     }
-    return_vector[u32](inout ctx.vectors.ids, sink type_spans);
-    (false, 0, 0)
+    if !changed {
+        return effects;
+    }
+    let inst_list = mk_list(inout ctx, in next_instances);
+    new_effects(inout ctx, inst_list, effects_row.tail)
 }
+
+// Rewrites any bare `dyn Trait` in `ast_ty` (outside an existing
+// `Box[dyn Trait]`) into first-class `Box[dyn Trait]`.
+fn box_bare_dyn(inout ctx: D, ast_ty: u32) -> u32 {
+    if ast_ty == NONE || !mentions_bare_dyn(in ctx, ast_ty) {
+        return ast_ty;
+    }
+    if boxed_trait(in ctx, ast_ty) != NONE {
+        return ast_ty;
+    }
+    if object_trait(in ctx, ast_ty) != NONE {
+        let one = list1(inout ctx, ast_ty);
+        return named(inout ctx, ctx.known.box_, one);
+    }
+    let node = ty(in ctx, ast_ty);
+    if node.kind == 1 {
+        let n = ll(in ctx, node.b);
+        let mut next_args = ChunkSeq::with_capacity[u32](n);
+        let mut changed = false;
+        for i in 0..n {
+            let arg = la(in ctx, node.b, i);
+            let next_arg = box_bare_dyn(inout ctx, arg);
+            if next_arg != arg {
+                changed = true;
+            }
+            next_args.push(next_arg);
+        }
+        if !changed {
+            return ast_ty;
+        }
+        let args_list = mk_list(inout ctx, in next_args);
+        return named(inout ctx, node.a, args_list);
+    } else if node.kind == 2 {
+        let n = ll(in ctx, node.a);
+        let mut next_elems = ChunkSeq::with_capacity[u32](n);
+        let mut changed = false;
+        for i in 0..n {
+            let elem = la(in ctx, node.a, i);
+            let next_elem = box_bare_dyn(inout ctx, elem);
+            if next_elem != elem {
+                changed = true;
+            }
+            next_elems.push(next_elem);
+        }
+        if !changed {
+            return ast_ty;
+        }
+        let elems_list = mk_list(inout ctx, in next_elems);
+        return new_type(inout ctx, 2, elems_list, 0, 0, 0);
+    } else if node.kind == 3 {
+        let len = ll(in ctx, node.a) / 2;
+        let mut next_params = ChunkSeq::with_capacity[u32](len *% 2);
+        let mut changed = false;
+        for i in 0..len {
+            let pass = la(in ctx, node.a, i *% 2);
+            let pty = la(in ctx, node.a, inc(i *% 2));
+            let next_pty = box_bare_dyn(inout ctx, pty);
+            if next_pty != pty {
+                changed = true;
+            }
+            next_params.push(pass);
+            next_params.push(next_pty);
+        }
+        let next_res = box_bare_dyn(inout ctx, node.b);
+        let next_eff = box_effects(inout ctx, node.c);
+        if !changed && next_res == node.b && next_eff == node.c {
+            return ast_ty;
+        }
+        let params_list = if changed {
+            mk_list(inout ctx, in next_params)
+        } else {
+            node.a
+        };
+        return new_type(inout ctx, 3, params_list, next_res, next_eff, node.d);
+    } else if node.kind == 4 {
+        let next_eff = box_effects(inout ctx, node.a);
+        if next_eff == node.a {
+            return ast_ty;
+        }
+        return new_type(inout ctx, 4, next_eff, 0, 0, 0);
+    }
+    ast_ty
+}
+
+fn box_opt_expr(inout ctx: D, expr: u32) {
+    if expr != NONE {
+        box_expr_types(inout ctx, expr);
+    }
+}
+
+fn box_expr_types(inout ctx: D, expr: u32) {
+    let node = ex(in ctx, expr);
+    let kind = node.kind;
+    if kind == 3 {
+        for i in 0..ll(in ctx, node.a) {
+            box_expr_types(inout ctx, la(in ctx, node.a, i));
+        }
+    } else if kind == 4 {
+        let len = ll(in ctx, node.b) / 2;
+        for i in 0..len {
+            box_expr_types(inout ctx, la(in ctx, node.b, inc(i *% 2)));
+        }
+    } else if kind == 5 {
+        for i in 0..ll(in ctx, node.a) {
+            let stmt_idx = la(in ctx, node.a, i);
+            let stmt = stmt_at(in ctx, stmt_idx);
+            if stmt.kind == 1 && stmt.ty != NONE {
+                let next_ty = box_bare_dyn(inout ctx, stmt.ty);
+                if next_ty != stmt.ty {
+                    set_stmt(
+                        inout ctx,
+                        stmt_idx,
+                        StmtNode {
+                            kind: stmt.kind,
+                            pat: stmt.pat,
+                            ty: next_ty,
+                            value: stmt.value,
+                            mutable: stmt.mutable,
+                        },
+                    );
+                }
+            }
+            box_expr_types(inout ctx, stmt.value);
+        }
+        box_opt_expr(inout ctx, node.b);
+    } else if kind == 6 {
+        box_expr_types(inout ctx, node.a);
+        let mut skip = false;
+        if ll(in ctx, node.b) == 1 {
+            let callee = ex(in ctx, node.a);
+            if callee.kind == 2 && callee.a == ctx.known.box_new {
+                let trait_ty = object_trait(in ctx, la(in ctx, node.b, 0));
+                skip = trait_ty != NONE && !mentions_dyn(in ctx, trait_ty);
+            }
+        }
+        if !skip && ll(in ctx, node.b) > 0 {
+            let n = ll(in ctx, node.b);
+            let mut next_targs = ChunkSeq::with_capacity[u32](n);
+            let mut changed = false;
+            for i in 0..n {
+                let targ = la(in ctx, node.b, i);
+                let next_targ = box_bare_dyn(inout ctx, targ);
+                if next_targ != targ {
+                    changed = true;
+                }
+                next_targs.push(next_targ);
+            }
+            if changed {
+                let targs_list = mk_list(inout ctx, in next_targs);
+                let cur = ex(in ctx, expr);
+                set_ex(
+                    inout ctx,
+                    expr,
+                    ExprNode {
+                        kind: cur.kind,
+                        start: cur.start,
+                        end: cur.end,
+                        a: cur.a,
+                        b: targs_list,
+                        c: cur.c,
+                        d: cur.d,
+                        e: cur.e,
+                    },
+                );
+            }
+        }
+        for i in 0..ll(in ctx, node.c) {
+            box_expr_types(inout ctx, arg_at(in ctx, la(in ctx, node.c, i)).expr);
+        }
+    } else if kind == 7 || kind == 9 || kind == 17 {
+        box_expr_types(inout ctx, node.a);
+    } else if kind == 10 {
+        box_expr_types(inout ctx, node.b);
+    } else if kind == 8 || kind == 19 {
+        box_expr_types(inout ctx, node.a);
+        box_expr_types(inout ctx, node.b);
+    } else if kind == 11 || kind == 12 {
+        box_expr_types(inout ctx, node.b);
+        box_expr_types(inout ctx, node.c);
+    } else if kind == 13 {
+        box_expr_types(inout ctx, node.a);
+        box_expr_types(inout ctx, node.b);
+        box_opt_expr(inout ctx, node.c);
+    } else if kind == 14 {
+        box_expr_types(inout ctx, node.a);
+        let len = ll(in ctx, node.b) / 2;
+        for i in 0..len {
+            box_expr_types(inout ctx, la(in ctx, node.b, inc(i *% 2)));
+        }
+    } else if kind == 18 {
+        box_expr_types(inout ctx, node.b);
+        box_expr_types(inout ctx, node.c);
+    } else if kind == 20 || kind == 21 {
+        box_opt_expr(inout ctx, node.a);
+    } else if kind == 15 {
+        for i in 0..ll(in ctx, node.a) {
+            let pidx = la(in ctx, node.a, i);
+            let param = param_at(in ctx, pidx);
+            let next_ty = box_bare_dyn(inout ctx, param.ty);
+            if next_ty != param.ty {
+                set_param(
+                    inout ctx,
+                    pidx,
+                    ParamNode {
+                        name: param.name,
+                        pass: param.pass,
+                        projections: param.projections,
+                        projection_passes: param.projection_passes,
+                        ty: next_ty,
+                        start: param.start,
+                        end: param.end,
+                    },
+                );
+            }
+        }
+        let next_res = box_bare_dyn(inout ctx, node.c);
+        let next_eff = box_effects(inout ctx, node.d);
+        if next_res != node.c || next_eff != node.d {
+            let cur = ex(in ctx, expr);
+            set_ex(
+                inout ctx,
+                expr,
+                ExprNode {
+                    kind: cur.kind,
+                    start: cur.start,
+                    end: cur.end,
+                    a: cur.a,
+                    b: cur.b,
+                    c: next_res,
+                    d: next_eff,
+                    e: cur.e,
+                },
+            );
+        }
+        box_expr_types(inout ctx, node.e);
+    } else if kind == 16 {
+        let handled = effect_at(in ctx, node.a);
+        let arg_n = ll(in ctx, handled.args);
+        let mut next_args = ChunkSeq::with_capacity[u32](arg_n);
+        let mut changed = false;
+        for j in 0..arg_n {
+            let arg_ty = la(in ctx, handled.args, j);
+            let next_arg = box_bare_dyn(inout ctx, arg_ty);
+            if next_arg != arg_ty {
+                changed = true;
+            }
+            next_args.push(next_arg);
+        }
+        if changed {
+            let args_list = mk_list(inout ctx, in next_args);
+            let next_eff = new_effect(inout ctx, handled.label, handled.name, args_list);
+            let cur = ex(in ctx, expr);
+            set_ex(
+                inout ctx,
+                expr,
+                ExprNode {
+                    kind: cur.kind,
+                    start: cur.start,
+                    end: cur.end,
+                    a: next_eff,
+                    b: cur.b,
+                    c: cur.c,
+                    d: cur.d,
+                    e: cur.e,
+                },
+            );
+        }
+        if node.b != NONE {
+            box_expr_types(inout ctx, node.c);
+        }
+        box_expr_types(inout ctx, node.d);
+        for i in 0..ll(in ctx, node.e) {
+            box_expr_types(inout ctx, clause_at(in ctx, la(in ctx, node.e, i)).body);
+        }
+    }
+}
+
+fn box_fn_types(inout ctx: D, func: u32) {
+    let cur = fn_at(in ctx, func);
+    for i in 0..ll(in ctx, cur.params) {
+        let pidx = la(in ctx, cur.params, i);
+        let param = param_at(in ctx, pidx);
+        let next_ty = box_bare_dyn(inout ctx, param.ty);
+        if next_ty != param.ty {
+            set_param(
+                inout ctx,
+                pidx,
+                ParamNode {
+                    name: param.name,
+                    pass: param.pass,
+                    projections: param.projections,
+                    projection_passes: param.projection_passes,
+                    ty: next_ty,
+                    start: param.start,
+                    end: param.end,
+                },
+            );
+        }
+    }
+    let next_res = box_bare_dyn(inout ctx, cur.result);
+    let next_eff = box_effects(inout ctx, cur.effects);
+    if next_res != cur.result || next_eff != cur.effects {
+        let latest = fn_at(in ctx, func);
+        set_fn(
+            inout ctx,
+            func,
+            FnNode {
+                name: latest.name,
+                fip: latest.fip,
+                generics: latest.generics,
+                params: latest.params,
+                result: next_res,
+                effects: next_eff,
+                body: latest.body,
+                start: latest.start,
+                end: latest.end,
+            },
+        );
+    }
+    let body = fn_at(in ctx, func).body;
+    if body != NONE {
+        box_expr_types(inout ctx, body);
+    }
+}
+
+fn box_fns(inout ctx: D, list: u32) {
+    for i in 0..ll(in ctx, list) {
+        box_fn_types(inout ctx, la(in ctx, list, i));
+    }
+}
+
+// ---------------------------------------------------------------- lowering
 
 fn elsewhere(inout ctx.{diags}: D, in what: Str, start: u32, end: u32) {
     let diag = diag_open(inout ctx, in "E0632");
-    dput(
-        inout ctx,
-        in "`dyn Trait` is second-class: it may only be the whole type of an `in`, `inout` or `sink` parameter of a function or inherent method, not ",
-    );
+    dput(inout ctx, in "`dyn Trait` cannot be used as ");
     dput(inout ctx, in what);
     diag_close(inout ctx, diag, start, end);
-}
-
-fn fns_elsewhere(inout ctx: D, list: u32, in what: Str) {
-    for i in 0..ll(in ctx, list) {
-        let func = la(in ctx, list, i);
-        let (found, start, end) = bare_dyn_type(inout ctx, func);
-        if found {
-            elsewhere(inout ctx, in what, start, end);
-        }
-    }
 }
 
 // `params.insert(owner, own)`: the rows of an earlier insert of `owner`
@@ -610,6 +1106,12 @@ fn lower_function(inout ctx: D, func: u32, owner: u32) {
         if decl != 0 && check_once(inout ctx, trait_ty) {
             object_safety(inout ctx, decl -% 1, trait_node.b, param.start, param.end);
         }
+        // If this `dyn` parameter is used as a first-class value (returned,
+        // bound, stored, or captured), leave it to be boxed as `Box[dyn Trait]`
+        // rather than monomorphizing it as a second-class hidden generic.
+        if fnode.body != NONE && param_escapes(in ctx, fnode.body, param.name, false) {
+            continue;
+        }
         ctx.buf.clear();
         ctx.buf.push_str(in "__dyn__");
         buf_sym(inout ctx, param.name);
@@ -674,17 +1176,13 @@ fn lower_function(inout ctx: D, func: u32, owner: u32) {
             },
         );
     }
-    let (found, start, end) = bare_dyn_type(inout ctx, func);
-    if found {
-        diag_text(
-            inout ctx,
-            in "E0632",
-            in "`dyn Trait` is second-class unless boxed: it may only be the whole type of an `in`, `inout` or `sink` parameter or the argument of `Box[dyn Trait]`, not a result, a `let` annotation, a type argument, a closure parameter or part of another type",
-            start,
-            end,
-        );
-    }
+    // Lower any remaining bare `dyn Trait` (escaping params, return types,
+    // `let` annotations, type arguments, closure params) to `Box[dyn Trait]`.
+    box_fn_types(inout ctx, func);
     if own_generics.is_empty() {
+        return_vector[u32](inout ctx.vectors.ids, sink names);
+        return_vector[u32](inout ctx.vectors.ids, sink own_generics);
+        return_vector[u32](inout ctx.vectors.ids, sink own_traits);
         return;
     }
     let body = fn_at(in ctx, func).body;
@@ -764,27 +1262,34 @@ pub fn lower_dyn(inout ctx: D) -> bool {
                 lower_function(inout ctx, func, owner);
             }
         } else if item.kind == 5 {
-            fns_elsewhere(
-                inout ctx,
-                trait_at(in ctx, node).methods,
-                in "in a trait method signature",
-            );
+            box_fns(inout ctx, trait_at(in ctx, node).methods);
         } else if item.kind == 6 {
             let conf = conf_at(in ctx, node);
             if mentions_dyn(in ctx, conf.self_ty) {
                 elsewhere(inout ctx, in "a conformance self type", conf.start, conf.end);
             }
-            fns_elsewhere(inout ctx, conf.methods, in "in a conformance method");
+            box_fns(inout ctx, conf.methods);
         } else if item.kind == 3 {
-            fns_elsewhere(inout ctx, effect_decl_at(in ctx, node).ops, in "in an effect operation");
+            box_fns(inout ctx, effect_decl_at(in ctx, node).ops);
         } else if item.kind == 1 {
             let adt = adt_at(in ctx, node);
             for j in 0..ll(in ctx, adt.variants) {
                 let variant = variant_at(in ctx, la(in ctx, adt.variants, j));
                 for field_index in 0..ll(in ctx, variant.fields) {
-                    let field = field_at(in ctx, la(in ctx, variant.fields, field_index));
-                    if mentions_bare_dyn(in ctx, field.ty) {
-                        elsewhere(inout ctx, in "the type of a field", adt.start, adt.end);
+                    let fidx = la(in ctx, variant.fields, field_index);
+                    let field = field_at(in ctx, fidx);
+                    let next_ty = box_bare_dyn(inout ctx, field.ty);
+                    if next_ty != field.ty {
+                        set_field(
+                            inout ctx,
+                            fidx,
+                            FieldNode {
+                                name: field.name,
+                                ty: next_ty,
+                                modality: field.modality,
+                                temperature: field.temperature,
+                            },
+                        );
                     }
                 }
             }

@@ -1,0 +1,154 @@
+use @vesper-std/bytes::ascii::TAB;
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, create_dir_all, read_string, write, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    Completion,
+    Limits,
+    add_arg_bytes,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper/json-doc::json::{Doc, NONE, field, item, items, parse, str_is, string_span};
+
+const FIXTURES: Str = "tests/fixtures/doc";
+const TIMEOUT_MS: u64 = 330000;
+const CAPTURE_BYTES: u64 = 4194304;
+const PATH_VAR: Str = "PATH";
+const LEAN_PATH: Str = "LEAN_PATH";
+const UI: Str = "VESPER_BUILD_UI";
+
+pub struct Context {
+    pub cli: String,
+    pub repo: String,
+    pub search: String,
+    pub scratch: String,
+}
+
+pub fn join(in a: Str, in b: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in a);
+    path.push_str(in "/");
+    path.push_str(in b);
+    path
+}
+
+pub fn folder(in cx: Context, in sub: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let dir = join(in cx.scratch.as_str(), in sub);
+    create_dir_all(in dir.as_str());
+    dir
+}
+
+pub fn fixture(in cx: Context, in name: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let base = join(in cx.repo.as_str(), in FIXTURES);
+    read_string(in join(in base.as_str(), in name).as_str())
+}
+
+pub fn copy_fixture(in cx: Context, in dir: Str, in name: Str, in destination: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let data = fixture(in cx, in name);
+    write(in join(in dir, in destination).as_str(), in data.as_bytes());
+}
+
+pub fn string(in d: Doc, id: u64) -> String {
+    let (start, end) = string_span(in d, id);
+    from_bytes(in d.pool.as_slice()[start..end])
+}
+
+pub fn from_bytes(in data: Slice[u8]) -> String {
+    match String::from_utf8(in data) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+pub fn has(in data: Str, in part: Str) -> bool {
+    find(in data.as_bytes(), in part.as_bytes()) != Option::None
+}
+
+pub fn named(in d: Doc, rows: u64, in key: Str, in name: Str) -> u64 {
+    for i in 0..items(in d, rows) {
+        let entry = item(in d, rows, i);
+        if str_is(in d, field(in d, entry, in key), in name.as_bytes()) {
+            return entry;
+        }
+    }
+    NONE
+}
+
+pub fn diagnostic(in command: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in command.as_bytes());
+    write_stderr(in "\n".as_bytes());
+}
+
+// Test vectors separate arguments with tabs so spaces in signatures, paths
+// and malformed queries reach the CLI unchanged. No command shell is used.
+pub fn invoke(
+    in cx: Context,
+    in program: Str,
+    in cwd: Str,
+    in args: Str,
+    success: bool,
+) -> Option[Captured] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in cwd, limits) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in PATH_VAR, in cx.search.as_str()) != Result::Ok(())
+        || set_env(inout spec, in LEAN_PATH, in cwd) != Result::Ok(())
+        || set_env(inout spec, in UI, in "simple") != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let bytes = args.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..(bytes.len() +% 1) {
+        if bytes.try_get(i).unwrap_or(TAB) == TAB {
+            if add_arg_bytes(inout spec, in bytes[start..i]) != Result::Ok(()) {
+                discard(sink spec);
+                return Option::None;
+            }
+            start = i +% 1;
+        }
+    }
+    let observed = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    let valid = match observed.completion {
+        Completion::Exited(status) => status.exited && (status.code == 0) == success,
+        _ => false,
+    };
+    if observed.truncated || !valid {
+        diagnostic(in args);
+        write_stderr(in observed.stderr_bytes.as_slice());
+        return Option::None;
+    }
+    Option::Some(observed)
+}
+
+pub fn output(in cx: Context, in cwd: Str, in args: Str, success: bool) -> String
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(observed) = invoke(in cx, in cx.cli.as_str(), in cwd, in args, success) else {
+        return String::new();
+    };
+    from_bytes(in observed.stdout_bytes.as_slice())
+}
+
+pub fn status(in cx: Context, in cwd: Str, in args: Str, success: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    match invoke(in cx, in cx.cli.as_str(), in cwd, in args, success) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn report(in cx: Context, in cwd: Str, in args: Str, success: bool) -> Doc
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let text = output(in cx, in cwd, in args, success);
+    parse(in text.as_bytes())
+}

@@ -1,0 +1,55 @@
+//! What the session runtime needs from the operating system on Windows: a duplicate of the
+//! standard input handle it owns, read at an offset when it is a disk file and in order
+//! otherwise.
+
+/// What `input_open` returns when the input cannot be duplicated.
+const NO_INPUT: i64 = -1;
+
+/// A duplicate of the standard input handle, or a negative number when there is none to take.
+pub fn input_open() -> i64 eff [Ffi[SessionOs]] {
+    let standard = SessionOs::GetStdHandle(SessionOs::STD_INPUT_HANDLE);
+    if standard == 0 || standard == SessionOs::INVALID_HANDLE_VALUE {
+        return NO_INPUT;
+    }
+    let process = SessionOs::GetCurrentProcess();
+    let mut copy = HandleBox { handle: 0 };
+    let (ok, _) = SessionOs::DuplicateHandle(
+        process,
+        standard,
+        process,
+        inout copy,
+        0,
+        0,
+        SessionOs::DUPLICATE_SAME_ACCESS,
+    );
+    if ok == 0 {
+        return NO_INPUT;
+    }
+    wrapping_i64(copy.handle)
+}
+
+/// Read up to the length of `buf` bytes of `source`, at `offset` when `is_file`. Returns the
+/// byte count, or the negative Win32 error.
+pub fn input_read(source: i64, is_file: bool, inout buf: Slice[u8], offset: u64) -> i64
+    eff [Ffi[SessionOs]] {
+    let handle = wrapping_u64(source);
+    let mut got: u32 = 0;
+    let (ok, err) = if is_file {
+        let mut at = Overlapped { internal: 0, internal_high: 0, offset, event: 0 };
+        SessionOs::ReadFileAt(handle, inout buf, inout got, inout at)
+    } else {
+        SessionOs::ReadFile(handle, inout buf, inout got, 0)
+    };
+    // The end of a file and a pipe whose writer is gone are an empty read.
+    if ok == 0 && err != SessionOs::ERROR_HANDLE_EOF && err != SessionOs::ERROR_BROKEN_PIPE {
+        return 0 -% wrapping_i64(widen_u64(err));
+    }
+    widen_i64(got)
+}
+
+/// Close what `input_open` returned.
+pub fn input_close(source: i64) eff [Ffi[SessionOs]] {
+    if source >= 0 {
+        let _ = SessionOs::CloseHandle(wrapping_u64(source));
+    }
+}

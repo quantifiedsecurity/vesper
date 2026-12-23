@@ -651,7 +651,7 @@ test_integration = task(
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )
 
-_KAFKA_SOURCE = "crates/vesper-flux/vesper/tests/kafka-anvil"
+_KAFKA_SOURCE = "packages/vesper-flux/tests/kafka-anvil"
 _KAFKA_USAGE = "aspect ci test-kafka-anvil -- [--compiler COMPILER] [--junit-dir DIR]"
 _KAFKA_NAMESPACE_STATE = "VESPER_ANVIL_KAFKA_STATE"
 _KAFKA_BROKER_PORT = 29392
@@ -659,6 +659,8 @@ _KAFKA_CONTROLLER_PORT = 29393
 _KAFKA_REPLICATION_PORT = 29394
 _KAFKA_READY_POLLS = 120
 _KAFKA_POLL_MS = 250
+# Two minutes, for calls that retry against a stopped broker.
+_KAFKA_OUTAGE_POLLS = 480
 _KAFKA_CLUSTER_ID = "q1Sh-9_ISia_zwGINzRvyQ"
 _KAFKA_JVM_OPTIONS = "-Xmx256m"
 
@@ -727,18 +729,25 @@ def _start_kafka(ctx, home, work, reports):
     """Format and start a broker in `work`, and wait until it accepts clients. It stops when the task ends."""
     properties = work + "/server.properties"
     ctx.std.fs.write(properties, _kafka_broker_config(work))
-    broker_logs = work + "/logs"
-    ctx.std.fs.create_dir_all(broker_logs)
-    env = {"KAFKA_HEAP_OPTS": _KAFKA_JVM_OPTIONS, "LOG_DIR": broker_logs}
-    check(ctx, home + "/bin/kafka-storage.sh", ["format", "-t", _KAFKA_CLUSTER_ID, "-c", properties], work, env)
-    broker = command(ctx, home + "/bin/kafka-server-start.sh", [properties], work, env).stdout("null").stderr("null").spawn()
-    server_log = broker_logs + "/server.log"
+    ctx.std.fs.create_dir_all(work + "/logs")
+    check(ctx, home + "/bin/kafka-storage.sh", ["format", "-t", _KAFKA_CLUSTER_ID, "-c", properties], work, _kafka_broker_env(work))
+    return _serve_kafka(ctx, home, work, reports, 1)
+
+def _kafka_broker_env(work):
+    return {"KAFKA_HEAP_OPTS": _KAFKA_JVM_OPTIONS, "LOG_DIR": work + "/logs"}
+
+def _serve_kafka(ctx, home, work, reports, start):
+    """Start the formatted broker in `work` for the `start`th time and wait until it accepts clients."""
+    env = _kafka_broker_env(work)
+    broker = command(ctx, home + "/bin/kafka-server-start.sh", [work + "/server.properties"], work, env).stdout("null").stderr("null").spawn()
+    server_log = work + "/logs/server.log"
     ctx.defer(lambda: _stop_kafka(ctx, broker, server_log, reports))
     for _ in range(_KAFKA_READY_POLLS):
         if broker.try_wait(timeout_ms = _KAFKA_POLL_MS) != None:
             fail("Kafka exited before readiness. See " + server_log)
-        if ctx.std.fs.exists(server_log) and "Kafka Server started" in ctx.std.fs.read_to_string(server_log):
-            return
+        # The log is appended to, so each start adds one more readiness line.
+        if ctx.std.fs.exists(server_log) and ctx.std.fs.read_to_string(server_log).count("Kafka Server started") >= start:
+            return broker
     fail("Kafka did not become ready. See " + server_log)
 
 def _run_kafka_namespace(ctx):
@@ -797,9 +806,11 @@ test_kafka_anvil = task(
     args = {"tool_args": args.trailing_var_args(description = _KAFKA_USAGE)},
 )
 
-_FLUX_KAFKA_LIVE = "crates/vesper-flux/vesper/tests/kafka-live"
+_FLUX_KAFKA_LIVE = "packages/vesper-flux/tests/kafka-live"
 # The number naming the topics the two group members share.
 _FLUX_KAFKA_PAIR_RUN = "1"
+# The number naming the outage scenario's topics.
+_FLUX_KAFKA_OUTAGE_RUN = "2"
 _FLUX_KAFKA_LIVE_USAGE = "aspect ci test-flux-kafka-live -- [--compiler COMPILER] [--junit-dir DIR]"
 _CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
 
@@ -822,10 +833,12 @@ def _run_flux_kafka_live(ctx):
     check(ctx, compiler, ["build", root + "/" + _FLUX_KAFKA_LIVE, "-o", program,
                           "--link-search", crypto, "--link-search", native], root)
     _broker_certificate(ctx, work, work + "/test-ca.pem")
-    _start_kafka(ctx, home, work, options.junit_dir or "")
+    reports = options.junit_dir or ""
+    broker = _start_kafka(ctx, home, work, reports)
     bootstrap = "127.0.0.1:%d" % _KAFKA_REPLICATION_PORT
     _require_checks(command(ctx, program, [bootstrap, work + "/indexes"], work).status())
     _run_flux_kafka_pair(ctx, program, bootstrap, work)
+    _run_flux_kafka_outage(ctx, program, bootstrap, work, home, reports, broker)
     return 0
 
 def _require_checks(status):
@@ -838,14 +851,33 @@ def _run_flux_kafka_pair(ctx, program, bootstrap, work):
     first = command(ctx, program, [bootstrap, scratch, "member-a", _FLUX_KAFKA_PAIR_RUN], work).spawn()
 
     # The second member may join once the first holds every partition.
-    for _ in range(_KAFKA_READY_POLLS):
-        if ctx.std.fs.exists(scratch + "/ready"):
-            break
-        _require(first.try_wait(timeout_ms = _KAFKA_POLL_MS) == None, "The first group member exited before the second joined")
+    _wait_for_marker(ctx, first, scratch + "/ready", "The first group member exited before the second joined")
     second = command(ctx, program, [bootstrap, scratch, "member-b", _FLUX_KAFKA_PAIR_RUN], work).spawn()
     _require_checks(second.wait())
     _require_checks(first.wait())
     _require_checks(command(ctx, program, [bootstrap, scratch, "members-check", _FLUX_KAFKA_PAIR_RUN], work).status())
+
+def _wait_for_marker(ctx, child, marker, early_exit, polls = _KAFKA_READY_POLLS):
+    for _ in range(polls):
+        if ctx.std.fs.exists(marker):
+            return
+        _require(child.try_wait(timeout_ms = _KAFKA_POLL_MS) == None, early_exit)
+    fail("Timed out waiting for " + marker)
+
+def _run_flux_kafka_outage(ctx, program, bootstrap, work, home, reports, broker):
+    """Kill the broker under a running source and sink, start it again and let them carry on."""
+    scratch = work + "/outage"
+    ctx.std.fs.create_dir_all(scratch)
+    child = command(ctx, program, [bootstrap, scratch, "outage", _FLUX_KAFKA_OUTAGE_RUN], work).spawn()
+    _wait_for_marker(ctx, child, scratch + "/ready", "The outage scenario exited before the broker stopped")
+    broker.kill()
+    broker.wait()
+    ctx.std.fs.write(scratch + "/down", "")
+    # Each refused call retries before it gives up.
+    _wait_for_marker(ctx, child, scratch + "/refused", "The outage scenario exited while the broker was down", _KAFKA_OUTAGE_POLLS)
+    _serve_kafka(ctx, home, work, reports, 2)
+    ctx.std.fs.write(scratch + "/up", "")
+    _require_checks(child.wait())
 
 test_flux_kafka_live = task(
     kind = "test-flux-kafka-live",

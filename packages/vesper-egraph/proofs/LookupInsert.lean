@@ -72,8 +72,11 @@ theorem planned (t : Interner) (s : String) (h i : UInt64) (init : Base)
     obtain ⟨m, lower, rfl⟩ := show ∃ m, d ≤ m ∧ n = m+2 from ⟨n-2, by omega, by omega⟩
     exact tail m lower
 
+def interning (b : Base) (g : Growth) (k : Nat) :=
+  openJH (probing b k) (openG (growth g k).outer)
+
 def runIntern (b : Base) (g : Growth) (k : Nat) :=
-  openJ (openK (hashing b k)) (probing b k) (openG (growth g k).outer)
+  openJ (openK (hashing b k)) (interning b g k)
 
 def Intern (t : Interner) (s : String) (id : UInt32) (u : Interner) : Prop :=
   ∀ b g,
@@ -86,20 +89,18 @@ theorem intern_hit (t : Interner) (s : String) (h i : UInt64) (v : UInt32)
     Intern t s (v-1) t := by
   intro b g
   obtain ⟨⟨n, hf⟩, ⟨m, pf⟩, ⟨a, he⟩, ⟨c, pe⟩⟩ := planned t s h i b plan small
-  refine ⟨⟨n+m+1, ?_⟩, ⟨a+c, ?_⟩⟩
+  refine ⟨⟨n+m+2, ?_⟩, ⟨a+c, ?_⟩⟩
   · intro k ge
-    cases k with
-    | zero => omega
-    | succ k =>
-      have hash := hf k (by omega)
-      have probe := pf k (by omega)
-      dsimp only at hash probe
-      simp only [«Interner::intern$fuel», hash, probe, get, unwrap_some, bind, pure, Option.bind,
-        show (v != 0) = true by simp [nz], ↓reduceIte]
+    obtain ⟨k, rfl⟩ : ∃ j, k = j+2 := ⟨k-2, by omega⟩
+    have hash := hf (k+1) (by omega)
+    have probe := pf k (by omega)
+    dsimp only at hash probe
+    simp only [«Interner::intern$fuel», «Interner::intern_hashed$fuel», hash, probe, get,
+      unwrap_some, bind, pure, Option.bind, show (v != 0) = true by simp [nz], ↓reduceIte]
   · intro k ge
     have hash := Option.some.inj (he k (by omega))
     have probe := Option.some.inj (pe k (by omega))
-    simp only [runIntern, openJ, hash, probe, get, unwrap_some,
+    simp only [runIntern, interning, openJ, openJH, hash, probe, get, unwrap_some,
       show (v != 0) = true by simp [nz], ↓reduceIte]
     rfl
 
@@ -176,17 +177,15 @@ theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
   have starts : u.starts = t.starts.push (t.text.append s).utf8ByteSize.toUInt64 := frame.2
   obtain ⟨d, done⟩ := finished _ _ g complete
   let temp := candidate t s h i
-  refine ⟨⟨n+m+d+1, ?_⟩, ⟨a+c+d, ?_⟩⟩
+  refine ⟨⟨n+m+d+2, ?_⟩, ⟨a+c+d, ?_⟩⟩
   · intro k ge
-    cases k with
-    | zero => omega
-    | succ k =>
-      have hash := hf k (by omega)
+    obtain ⟨k, rfl⟩ : ∃ j, k = j+2 := ⟨k-2, by omega⟩
+    · have hash := hf (k+1) (by omega)
       have probe := pf k (by omega)
       dsimp only at hash probe
       have grow := (done k (by omega)).1
-      simp only [«Interner::intern$fuel», hash, probe, get, unwrap_some, bind, pure, Option.bind,
-        bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, code]
+      simp only [«Interner::intern$fuel», «Interner::intern_hashed$fuel», hash, probe, get,
+        unwrap_some, bind, pure, Option.bind, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, code]
       split at grow
       · rename_i test
         erw [ite_eq_left test, grow, ← starts, ← text]
@@ -198,7 +197,7 @@ theorem intern_new (t : Interner) (s : String) (h i : UInt64) (u : Interner)
     have hash := Option.some.inj (he k (by omega))
     have probe := Option.some.inj (pe k (by omega))
     have grow := (done k (by omega)).2
-    simp only [runIntern, openJ, hash, probe, get, unwrap_some, bne_self_eq_false,
+    simp only [runIntern, interning, openJ, openJH, hash, probe, get, unwrap_some, bne_self_eq_false,
       Bool.false_eq_true, ↓reduceIte, code]
     split at grow
     · rename_i test

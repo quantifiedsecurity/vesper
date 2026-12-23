@@ -1,0 +1,298 @@
+// Exercise foreign libraries across package boundaries. A scenario owns
+// one scratch tree so the compiler, archiver and executable see the same
+// files, with no objects left by other scenarios.
+use @vesper-std/env::{os, os_linux, os_macos, var};
+use @vesper-std/bytes::views::{find, rfind};
+use @vesper-std/fs::{
+    IoError,
+    arch,
+    arch_aarch64,
+    arch_x86_64,
+    create_dir_all_path,
+    read,
+    write,
+    write_stderr,
+};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{executable_on_path, inputs_match};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const SEARCH_PATH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const CC: Str = "cc";
+const TIMEOUT_MS: u64 = 90000;
+const CAPTURE_BYTES: u64 = 4194304;
+const COUNT: u64 = 11;
+const FIELD_STD_FS: Str = "std_fs";
+const FIELD_STDOUT: Str = "stdout";
+const FIELD_STDERR: Str = "stderr";
+const MANIFEST: Str = "app/Loom.toml";
+const FS_START: Str = "\"@vesper-std/fs\" = { version = \"^0.1\", path = \"";
+const FS_END: Str = "/packages/vesper-std/fs\" }\n";
+const INPUTS: u64 = 4;
+const FIELD_DIAGNOSTIC: Str = "diagnostic";
+const FIELD_CODE: Str = "code";
+const REPOSITORY: Str = "VESPER_REPO";
+const HANDLE_MARKER: Str = "$handle";
+const FAILED: u64 = 1;
+const APP: Str = "app.bin";
+const APP_SOURCE: Str = "app/src/lib.ves";
+const BINDING: Str = "binding.rs";
+const SEPARATOR: Str = "/";
+const NULL_UNCHECKED: i64 = 5;
+const FIELD_LABEL: Str = "label";
+
+const FIELD_PLATFORM: Str = "platform";
+const FIELD_LINK: Str = "link";
+const FIELD_TRAP: Str = "trap";
+const FIELD_ERROR: Str = "error";
+const FIELD_EXIT: Str = "exit";
+const FIELD_REPLACE: Str = "replace";
+const FIELD_PROGRAM: Str = "program";
+const FIELD_VESPER: Str = "vesper";
+const FIELD_AR: Str = "ar";
+const FIELD_ARGS: Str = "args";
+const FIELD_BINDING: Str = "binding";
+const FIELD_FILES: Str = "files";
+const FIELD_STEPS: Str = "steps";
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in SEPARATOR);
+    file.push_str(in name);
+    file
+}
+
+fn string(in d: Doc, id: u64) -> String {
+    let (start, end) = string_span(in d, id);
+    match String::from_utf8(in d.pool.as_slice()[start..end]) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn supported(in d: Doc, id: u64) -> bool {
+    let platform = field(in d, id, in FIELD_PLATFORM);
+    if platform == NONE {
+        return true;
+    }
+    if os() == os_linux() {
+        return arch() == arch_x86_64() || arch() == arch_aarch64();
+    }
+    os() == os_macos()
+        && arch() == arch_aarch64()
+        && str_is(in d, platform, in FIELD_LINK.as_bytes())
+}
+
+fn expected(in d: Doc, step: u64, in response: Captured) -> bool {
+    if response.truncated {
+        return false;
+    }
+    let status = match response.completion {
+        Completion::Exited(value) => value,
+        _ => return false,
+    };
+    if is_true(in d, field(in d, step, in FIELD_TRAP)) {
+        // The first valid handle contributes 5. A null second handle
+        // reaching probe_get unchecked would return 5 or 0, never a trap.
+        return !status.exited || (status.code != 0 && status.code != NULL_UNCHECKED);
+    }
+    if !status.exited {
+        return false;
+    }
+    let stdout = field(in d, step, in FIELD_STDOUT);
+    if stdout != NONE {
+        let stderr = field(in d, step, in FIELD_STDERR);
+        return stderr != NONE
+            && response.stdout_bytes.as_slice().eq(in string(in d, stdout).as_bytes())
+            && response.stderr_bytes.as_slice().eq(in string(in d, stderr).as_bytes())
+            && u64_value(in d, field(in d, step, in FIELD_EXIT))
+                == Option::Some(wrapping_u64(status.code));
+    }
+    let diagnostic = field(in d, step, in FIELD_DIAGNOSTIC);
+    if diagnostic != NONE {
+        let code = string(in d, diagnostic);
+        let doc = parse(in response.stdout_bytes.as_slice());
+        let rows = root(in doc);
+        if failed(in doc) || kind(in doc, rows) != ARRAY {
+            return false;
+        }
+        if code.is_empty() {
+            return status.code == 0 && items(in doc, rows) == 0;
+        }
+        if status.code == 0 || items(in doc, rows) != 1 {
+            return false;
+        }
+        let row = item(in doc, rows, 0);
+        return str_is(in doc, field(in doc, row, in FIELD_CODE), in code.as_bytes());
+    }
+    let error = field(in d, step, in FIELD_ERROR);
+    if error != NONE {
+        let reason = string(in d, error);
+        return status.code != 0
+            && !reason.is_empty()
+            && find(in response.stderr_bytes.as_slice(), in reason.as_bytes()) != Option::None;
+    }
+    wrapping_u64(status.code) == u64_value(in d, field(in d, step, in FIELD_EXIT)).unwrap_or(0)
+}
+
+fn execute(in d: Doc, step: u64, in compiler: Str, in search: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let replacement = field(in d, step, in FIELD_REPLACE);
+    if replacement != NONE {
+        write(in location(in dir, in APP_SOURCE).as_str(), in string(in d, replacement).as_bytes());
+    }
+    let name = string(in d, field(in d, step, in FIELD_PROGRAM));
+    let mut program = String::new();
+    if name.as_str() == FIELD_VESPER {
+        program.push_str(in compiler);
+    } else if name.as_str() == APP {
+        program.push_str(in location(in dir, in APP).as_str());
+    } else if name.as_str() == CC || name.as_str() == FIELD_AR {
+        program = match executable_on_path(in name.as_str()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+    } else {
+        return false;
+    }
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program.as_str(), in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in SEARCH_PATH, in search) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let args = field(in d, step, in FIELD_ARGS);
+    for i in 0..items(in d, args) {
+        let word = string(in d, item(in d, args, i));
+        if add_arg(inout spec, in word.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return false;
+        }
+    }
+    let response = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    if !expected(in d, step, in response) {
+        write_stderr(in response.stdout_bytes.as_slice());
+        write_stderr(in response.stderr_bytes.as_slice());
+        return false;
+    }
+    let binding = field(in d, step, in FIELD_BINDING);
+    if binding != NONE {
+        let contents = read(in location(in dir, in BINDING).as_str());
+        let symbol = string(in d, binding);
+        return !symbol.is_empty()
+            && find(in contents.as_slice(), in symbol.as_bytes()) != Option::None
+            && find(in contents.as_slice(), in HANDLE_MARKER.as_bytes()) == Option::None;
+    }
+    true
+}
+
+fn check(in d: Doc, id: u64, in compiler: Str, in search: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let files = field(in d, id, in FIELD_FILES);
+    for i in 0..entries(in d, files) {
+        let name = string(in d, entry_key(in d, files, i));
+        let mut source = string(in d, entry_value(in d, files, i));
+        if name.as_str() == MANIFEST && is_true(in d, field(in d, id, in FIELD_STD_FS)) {
+            source.push_str(in FS_START);
+            source.push_str(in repo);
+            source.push_str(in FS_END);
+        }
+        let file = location(in dir, in name.as_str());
+        if let Option::Some(split) = rfind(in file.as_bytes(), in SEPARATOR.as_bytes()) {
+            create_dir_all_path(in file.as_bytes()[0..split]);
+        }
+        write(in file.as_str(), in source.as_bytes());
+    }
+    let steps = field(in d, id, in FIELD_STEPS);
+    for i in 0..items(in d, steps) {
+        if !execute(in d, item(in d, steps, i), in compiler, in search, in dir) {
+            return false;
+        }
+    }
+    items(in d, steps) > 0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in SEARCH_PATH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if !inputs_match(in repo.as_str(), in include_str("data/inputs.calls").as_bytes(), INPUTS) {
+        return FAILED;
+    }
+    let d = parse(in include_str("data/cases.json").as_bytes());
+    if failed(in d) || items(in d, root(in d)) != COUNT {
+        return FAILED;
+    }
+    // Every case runs, so one that fails does not hide the others.
+    let mut valid = true;
+    for i in 0..COUNT {
+        let id = item(in d, root(in d), i);
+        if !supported(in d, id) {
+            continue;
+        }
+        let scratch = match open(in PARENT) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return FAILED,
+        };
+        let dir = path(in scratch);
+        let ok = handle Fail[IoError] in {
+            let passed = check(
+                in d,
+                id,
+                in compiler.as_str(),
+                in search.as_str(),
+                in dir.as_str(),
+                in repo.as_str(),
+            );
+            if !passed {
+                write_stderr(in string(in d, field(in d, id, in FIELD_LABEL)).as_bytes());
+                write_stderr(in "\n".as_bytes());
+            }
+            passed
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !ok {
+            valid = false;
+        }
+    }
+    if valid { 0 } else { FAILED }
+}

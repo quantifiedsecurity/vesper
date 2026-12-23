@@ -147,7 +147,7 @@ const MAX_TBB_ROTPKS: u64 = 12;
 const ROTPK_ENTRIES: u64 = 3;
 const ROTPK_MAX_INDEX: u64 = 5;
 const I64_MAX: u64 = 9223372036854775807;
-const NONE: u64 = 18446744073709551615;
+const ALL_BITS: u64 = 18446744073709551615;
 // RegisterHash, as the words report it.
 const SHA256: u64 = 0;
 const SHA384: u64 = 1;
@@ -162,31 +162,31 @@ fn decode_whole(in b: Slice[u8], field: u64, inout n: Slice[u64], inout st: Slic
     }
 }
 
-// An integer node as an i64 (two's complement bits), or NONE when it is
-// not an integer or does not fit. Keys are compared as these bits.
-fn int_key(in n: Slice[u64], i: u64) -> u64 {
+// An integer node as an i64 (two's complement bits), if it is an integer
+// and fits. Keys are compared as these bits.
+fn int_key(in n: Slice[u64], i: u64) -> Option[u64] {
     let k = kind(in n, i);
     let a = arg(in n, i);
     if a > I64_MAX {
-        return NONE;
+        return Option::None;
     }
     if k == K_UINT {
-        a
+        Option::Some(a)
     } else if k == K_NINT {
         // -1 - a.
-        a ^ NONE
+        Option::Some(a ^ ALL_BITS)
     } else {
-        NONE
+        Option::None
     }
 }
 
-// The integer node at `i` as a u64, or NONE (u64::try_from of an
-// Integer: negative integers and non-integers fail).
-fn uint(in n: Slice[u64], i: u64) -> u64 {
+// The integer node at `i` as a u64 (u64::try_from of an Integer: negative
+// integers and non-integers fail).
+fn uint(in n: Slice[u64], i: u64) -> Option[u64] {
     if kind(in n, i) == K_UINT {
-        arg(in n, i)
+        Option::Some(arg(in n, i))
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -203,8 +203,7 @@ fn claim_map(in n: Slice[u64], i: u64, field: u64) -> Unit eff [Fail[AErr]] {
             return;
         }
         let key = int_key(in n, at);
-        // NONE is also the bits of -1, which is a valid key.
-        if key == NONE && !(kind(in n, at) == K_NINT && arg(in n, at) == 0) {
+        if key.is_none() {
             cbor_err(field, R_NON_INTEGER_KEY);
         }
         // Compare with every earlier key.
@@ -225,25 +224,23 @@ fn claim_map(in n: Slice[u64], i: u64, field: u64) -> Unit eff [Fail[AErr]] {
     }
 }
 
-// Two integer keys with equal bits are equal only with the same sign
-// (int_key maps every out-of-range value to NONE, but claim_map rejects
-// those first).
+// Two integer keys with equal bits are equal only with the same sign.
 fn same_kind(in n: Slice[u64], a: u64, b: u64) -> bool {
     kind(in n, a) == kind(in n, b)
 }
 
-// The value node of `key` in the claim map at `i`, or NONE.
-fn find(in n: Slice[u64], i: u64, key: u64) -> u64 {
+// The value node of `key` in the claim map at `i`, if it has one.
+fn find(in n: Slice[u64], i: u64, key: u64) -> Option[u64] {
     let count = arg(in n, i);
     let mut e = 0;
     let mut at = i +% 2;
     loop {
         if e == count {
-            return NONE;
+            return Option::None;
         }
         let v = skip(in n, at);
         if kind(in n, at) == K_UINT && arg(in n, at) == key {
-            return v;
+            return Option::Some(v);
         }
         at = skip(in n, v);
         e = e +% 1;
@@ -252,11 +249,10 @@ fn find(in n: Slice[u64], i: u64, key: u64) -> u64 {
 
 // ClaimMap::get: the value of `key`, or "missing claim".
 fn get(in n: Slice[u64], i: u64, key: u64, field: u64) -> u64 eff [Fail[AErr]] {
-    let v = find(in n, i, key);
-    if v == NONE {
-        cbor_err(field, R_MISSING);
+    match find(in n, i, key) {
+        Option::Some(v) => v,
+        Option::None => cbor_err(field, R_MISSING),
     }
-    v
 }
 
 // A byte string node, or "expected byte string".
@@ -384,16 +380,15 @@ pub fn realm_claims(
 // An optional text claim of a software component: presence, then chunks.
 fn opt_text(in n: Slice[u64], m: u64, key: u64, field: u64, inout w: Slice[u64]) -> Unit
     eff [Fail[AErr]] {
-    let v = find(in n, m, key);
-    if v == NONE {
+    if let Option::Some(v) = find(in n, m, key) {
+        if kind(in n, v) != K_TEXT {
+            cbor_err(field, R_EXPECTED_TEXT);
+        }
+        put(inout w, 1);
+        put_str(in n, v, inout w);
+    } else {
         put(inout w, 0);
-        return;
     }
-    if kind(in n, v) != K_TEXT {
-        cbor_err(field, R_EXPECTED_TEXT);
-    }
-    put(inout w, 1);
-    put_str(in n, v, inout w);
 }
 
 // CcaSwComponent::from_value.
@@ -406,7 +401,7 @@ fn sw_component(in n: Slice[u64], c: u64, inout w: Slice[u64]) -> Unit eff [Fail
         if e == count {
             break;
         }
-        let key = int_key(in n, at);
+        let key = arg(in n, at);
         if kind(in n, at) != K_UINT
             || (key != SW_MEASUREMENT_TYPE
                 && key != SW_MEASUREMENT_VALUE
@@ -458,10 +453,10 @@ fn tbb_rotpk(
         cbor_err(F_ROTPK_NAME, R_CM_OR_DM);
     }
     put_str(in n, name, inout w);
-    let index = uint(in n, get(in n, r, ROTPK_INDEX, F_ROTPK_INDEX));
-    if index > ROTPK_MAX_INDEX {
-        cbor_err(F_ROTPK_INDEX, R_ROTPK_INDEX);
-    }
+    let index = match uint(in n, get(in n, r, ROTPK_INDEX, F_ROTPK_INDEX)) {
+        Option::Some(index) if index <= ROTPK_MAX_INDEX => index,
+        _ => cbor_err(F_ROTPK_INDEX, R_ROTPK_INDEX),
+    };
     put(inout w, index);
     let hash = get(in n, r, ROTPK_HASH, F_ROTPK_HASH);
     if !digest_len_ok(bytes(in n, hash, F_ROTPK_HASH)) {
@@ -472,32 +467,31 @@ fn tbb_rotpk(
 
 // An optional array claim of the platform map: its count (0 when absent)
 // and its entries.
-fn opt_array(in n: Slice[u64], m: u64, key: u64, field: u64, max: u64, too_many: u64) -> u64
+fn opt_array(in n: Slice[u64], m: u64, key: u64, field: u64, max: u64, too_many: u64) -> Option[u64]
     eff [Fail[AErr]] {
-    let v = find(in n, m, key);
-    if v == NONE {
-        return NONE;
-    }
+    let v = match find(in n, m, key) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
     if kind(in n, v) != K_ARRAY {
         cbor_err(field, R_EXPECTED_ARRAY);
     }
     if arg(in n, v) > max {
         cbor_err(field, too_many);
     }
-    v
+    Option::Some(v)
 }
 
 // An optional byte-string claim: presence, then chunks.
 fn opt_bytes(in n: Slice[u64], m: u64, key: u64, field: u64, inout w: Slice[u64]) -> Unit
     eff [Fail[AErr]] {
-    let v = find(in n, m, key);
-    if v == NONE {
+    if let Option::Some(v) = find(in n, m, key) {
+        bytes(in n, v, field);
+        put(inout w, 1);
+        put_str(in n, v, inout w);
+    } else {
         put(inout w, 0);
-        return;
     }
-    bytes(in n, v, field);
-    put(inout w, 1);
-    put_str(in n, v, inout w);
 }
 
 // CcaPlatformClaims::from_cbor on map node `m`.
@@ -509,22 +503,19 @@ fn platform_claims_node(
     inout w: Slice[u64],
 ) -> Unit eff [Fail[AErr]] {
     claim_map(in n, m, F_PLATFORM_CLAIMS);
-    let lifecycle = uint(in n, get(in n, m, PLATFORM_LIFECYCLE, F_LIFECYCLE));
-    if lifecycle == NONE && kind(in n, find(in n, m, PLATFORM_LIFECYCLE)) != K_UINT {
-        cbor_err(F_LIFECYCLE, R_EXPECTED_UNSIGNED);
-    }
+    let lifecycle = match uint(in n, get(in n, m, PLATFORM_LIFECYCLE, F_LIFECYCLE)) {
+        Option::Some(value) => value,
+        Option::None => cbor_err(F_LIFECYCLE, R_EXPECTED_UNSIGNED),
+    };
     put(inout w, lifecycle);
-    let components = opt_array(
+    if let Option::Some(components) = opt_array(
         in n,
         m,
         PLATFORM_SW_COMPONENTS,
         F_SW_COMPONENTS,
         MAX_SW_COMPONENTS,
         R_TOO_MANY_COMPONENTS,
-    );
-    if components == NONE {
-        put(inout w, 0);
-    } else {
+    ) {
         let count = arg(in n, components);
         put(inout w, count);
         let mut c = 0;
@@ -537,20 +528,19 @@ fn platform_claims_node(
             at = skip(in n, at);
             c = c +% 1;
         }
+    } else {
+        put(inout w, 0);
     }
     opt_bytes(in n, m, PLATFORM_CONFIG, F_PLATFORM_CONFIG, inout w);
     opt_bytes(in n, m, PLATFORM_MANUFACTURING_CONFIG, F_PLATFORM_MFG_CONFIG, inout w);
-    let rotpks = opt_array(
+    if let Option::Some(rotpks) = opt_array(
         in n,
         m,
         PLATFORM_TBB_ROTPK,
         F_TBB_ROTPK,
         MAX_TBB_ROTPKS,
         R_TOO_MANY_ENTRIES,
-    );
-    if rotpks == NONE {
-        put(inout w, 0);
-    } else {
+    ) {
         let count = arg(in n, rotpks);
         put(inout w, count);
         let mut c = 0;
@@ -563,6 +553,8 @@ fn platform_claims_node(
             at = skip(in n, at);
             c = c +% 1;
         }
+    } else {
+        put(inout w, 0);
     }
     let challenge = get(in n, m, CHALLENGE, F_PLATFORM_CHALLENGE);
     bytes(in n, challenge, F_PLATFORM_CHALLENGE);
@@ -625,10 +617,10 @@ pub fn platform_profile(in b: Slice[u8], inout n: Slice[u64], inout st: Slice[u6
 
 fn realm_profile_at(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], m: u64) -> u64
     eff [Fail[AErr]] {
-    let p = find(in n, m, PROFILE);
-    if p == NONE {
-        return 0;
-    }
+    let p = match find(in n, m, PROFILE) {
+        Option::Some(p) => p,
+        Option::None => return 0,
+    };
     if kind(in n, p) != K_TEXT {
         cbor_err(F_REALM_PROFILE, R_EXPECTED_TEXT);
     }

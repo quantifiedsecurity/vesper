@@ -4,8 +4,9 @@ use @vesper-std/process::{
     ExitStatus,
     ProcChild,
     ProcCommand,
-    arg,
+    arg_bytes,
     capture,
+    child_id,
     command,
     cwd,
     env,
@@ -14,6 +15,7 @@ use @vesper-std/process::{
     null,
     release,
     spawn,
+    spawn_stdout_to,
     stderr,
     stderr_stream,
     stdin_stream,
@@ -132,16 +134,16 @@ pub fn prepare(
 // different fields on each target. Keep their representation behind
 // the validation operations shared by every command specification.
 trait CheckedCommand {
-    fn checked_arg(inout self, in argument: Str) -> Result[Unit, BlackBoxError];
+    fn checked_arg(inout self, in argument: Slice[u8]) -> Result[Unit, BlackBoxError];
     fn checked_env(inout self, in key: Str, in value: Str) -> Result[Unit, BlackBoxError];
 }
 
 impl CheckedCommand for ProcCommand {
-    fn checked_arg(inout self, in argument: Str) -> Result[Unit, BlackBoxError] {
-        if argument.as_bytes().find_byte(Ascii::Nul) != Option::None {
+    fn checked_arg(inout self, in argument: Slice[u8]) -> Result[Unit, BlackBoxError] {
+        if argument.find_byte(Ascii::Nul) != Option::None {
             return Result::Err(BlackBoxError::InvalidArgument);
         }
-        arg(inout self, in argument);
+        arg_bytes(inout self, in argument);
         Result::Ok(())
     }
 
@@ -160,6 +162,14 @@ impl CheckedCommand for ProcCommand {
 }
 
 pub fn add_arg(inout spec.{process}: CommandSpec, in argument: Str) -> Result[Unit, BlackBoxError] {
+    spec.process.checked_arg(in argument.as_bytes())
+}
+
+// Unix argv entries can contain arbitrary non-NUL bytes.
+pub fn add_arg_bytes(
+    inout spec.{process}: CommandSpec,
+    in argument: Slice[u8],
+) -> Result[Unit, BlackBoxError] {
     spec.process.checked_arg(in argument)
 }
 
@@ -183,8 +193,30 @@ pub fn command_timeout(in spec: CommandSpec) -> u64 {
 // A started process is a linear lease. Every normal return path must pass it
 // to finish or stop. Both consume the lease and close its capture handles.
 pub fn start(sink spec: CommandSpec) -> Result[BlackBoxProc, BlackBoxError] eff [Ffi[StdProcess]] {
+    start_output(sink spec, in "")
+}
+
+// Read the process ID while the handle is live, before waiting for exit.
+pub fn start_identified(sink spec: CommandSpec) -> Result[(BlackBoxProc, u64), BlackBoxError]
+    eff [Ffi[StdProcess]] {
+    match start(sink spec) {
+        Result::Ok(proc) => {
+            let id = child_id(in proc.child);
+            Result::Ok((proc, id))
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+fn start_output(sink spec: CommandSpec, in destination: Str) -> Result[BlackBoxProc, BlackBoxError]
+    eff [Ffi[StdProcess]] {
     let CommandSpec { process, limits } = spec;
-    match spawn(sink process) {
+    let launched = if destination.is_empty() {
+        spawn(sink process)
+    } else {
+        spawn_stdout_to(sink process, in destination)
+    };
+    match launched {
         Result::Ok(child) => Result::Ok(BlackBoxProc {
             child,
             limits,
@@ -389,6 +421,20 @@ fn read_response(
 
 pub fn end_input(inout proc.{child}: BlackBoxProc) eff [Ffi[StdProcess]] {
     proc.child.finish_input();
+}
+
+// Preserve the normal timeout and stderr capture while letting the program
+// observe writes to an existing file or device directly.
+pub fn run_stdout_to(sink spec: CommandSpec, in destination: Str) -> Result[Captured, BlackBoxError]
+    eff [Ffi[StdProcess]] {
+    if !absolute_path(in destination.as_bytes()) {
+        discard(sink spec);
+        return Result::Err(BlackBoxError::InvalidArgument);
+    }
+    match start_output(sink spec, in destination) {
+        Result::Ok(proc) => finish(sink proc),
+        Result::Err(error) => Result::Err(error),
+    }
 }
 
 pub fn run(sink spec: CommandSpec) -> Result[Captured, BlackBoxError] eff [Ffi[StdProcess]] {

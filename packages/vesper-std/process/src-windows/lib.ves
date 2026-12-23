@@ -1263,6 +1263,44 @@ pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProc
     spawn_redirected(sink c, 0, 0)
 }
 
+// Open the existing destination before starting the child. The standard
+// stream setup duplicates the handle for the child.
+pub fn spawn_stdout_to(sink c: ProcCommand, in destination: Str) -> Result[ProcChild, IoError]
+    eff [Ffi[StdProcess]] {
+    let mut path = ChunkSeq::new[u16]();
+    if destination.is_empty()
+        || destination.as_bytes().find_byte(0).is_some()
+        || !utf8_to_utf16(in destination.as_bytes(), inout path)
+    {
+        discard(sink c);
+        return Result::Err(io_err(invalid_input()));
+    }
+    let handle = match StdProcess::CreateFileW(
+        in path.as_slice(),
+        StdProcess::GENERIC_WRITE,
+        StdProcess::FILE_SHARE_READ | StdProcess::FILE_SHARE_WRITE,
+        StdProcess::DEFAULT_SECURITY_ATTRIBUTES,
+        StdProcess::OPEN_EXISTING,
+        StdProcess::FILE_ATTRIBUTE_NORMAL,
+        0,
+    ) {
+        Result::Ok((handle, error)) => {
+            if !valid_handle(handle) {
+                discard(sink c);
+                return Result::Err(error_of(widen_u64(error)));
+            }
+            handle
+        },
+        Result::Err(_) => {
+            discard(sink c);
+            return Result::Err(io_err(invalid_input()));
+        },
+    };
+    let result = spawn_redirected(sink c, 0, handle);
+    close_handle_if(handle);
+    result
+}
+
 // Launch a drive-absolute `.bat` or `.cmd` path with the system interpreter.
 pub fn win_cmd_batch(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     spawn_command(sink c, 0, 0, LaunchKind::ExplicitBatch)

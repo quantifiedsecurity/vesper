@@ -73,3 +73,7 @@ example : classify {} [.left, .pathHead, .asWord, .pathHead, .right, .semi] =
 example : classify {} [.pathHead, .other, .pathHead, .right, .semi] = .shape := by decide
 
 end Vesper.BracketLookahead
+
+#print axioms Vesper.BracketLookahead.candidate_correct
+#print axioms Vesper.BracketLookahead.bracket_classifier_disjoint
+#print axioms Vesper.BracketLookahead.scan_bounded

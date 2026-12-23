@@ -3,7 +3,6 @@
 use @vesper/stage2::{
     ForeignSource,
     LibraryFront,
-    discover_graph_compact,
     load_lint_graph_compact,
     ModuleOverlay,
     lint_override_dir,
@@ -51,21 +50,25 @@ use @vesper/driver-front::host::{
     stage2_heap_reset,
 };
 use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
-use @vesper/driver-front::lint_sugar::LintSugarGraph;
+use @vesper/driver-front::lint_sugar::{LintSugarGraph, empty_lint_sugar_graph};
 use @vesper/driver-front::load::{
     GraphRead,
+    LintPackageSugarCatalog,
     SourceOverlay,
+    copy_lint_package_sugar_catalog,
     has_dev_catalog,
     has_standard_catalog,
     is_lint_suite,
     lint_suite_paths,
+    load_lint_package_sugar_catalog,
+    module_lint_sugar_graph,
     read_lint_graph,
     read_lint_graph_with,
     read_lint_package_graph,
     read_lint_test_graph,
     source_os,
 };
-use @vesper/export-build::lint_foreign_inputs;
+use @vesper/export-build::{lint_discovery, lint_foreign_inputs};
 use @vesper/export-build::calls_input::lint_replay_program;
 use @vesper/lint-engine::{
     CompilerLint,
@@ -84,9 +87,9 @@ use @vesper/lint-engine::{
     empty_layout,
     exceeds_projection_limit,
     lens_candidate,
-    lint_compiler_plan_with_origin,
+    lint_compiler_plan_with_sugars,
     lint_engine_structure_ok,
-    lint_indexed_module,
+    lint_indexed_module_with_sugars,
     lint_offset,
     lint_prepare_checked_graph_with_origin,
     lint_prepare_mapped_policy,
@@ -960,15 +963,24 @@ pub fn lint_package_paths(
                         return PackagePaths::LintPathsCompiler;
                     }
                     // The ordinary graph does not carry generated integer
-                    // intrinsics. The compiler loader supplies them even
-                    // when Bridge dependencies require a checked session.
+                    // intrinsics, and read-only package reports use the
+                    // compiler loader for uniform module and sugar indexing.
                     let bridge = dh_has_vsys(in session);
-                    if dh_lint_needs_width_prelude(in ast)
-                        || (!bridge
-                            && (exceeds_projection_limit(in ast)
-                                || (report
-                                    && ((count > 1 && !lint_structure_ok(in ast))
-                                        || dh_lint_root_declarations(in session)))))
+                    // The compiler path has no session to audit, so measure
+                    // the manifest's capabilities before giving this one up.
+                    if report
+                        && !dh_lint_needs_width_prelude(in ast)
+                        && (bridge || !exceeds_projection_limit(in ast))
+                    {
+                        buffers.authority_complete = collect_authority(
+                            in manifest,
+                            in ast,
+                            inout buffers.unused,
+                        );
+                    }
+                    if report
+                        || dh_lint_needs_width_prelude(in ast)
+                        || (!bridge && exceeds_projection_limit(in ast))
                     {
                         if bridge {
                             buffers.checked_sessions.push(sink session);
@@ -1035,6 +1047,7 @@ pub struct CompilerGraph {
     texts: ChunkSeq[ChunkSeq[u8]],
     sources: ChunkSeq[ForeignSource],
     overrides: bool,
+    sugar_catalog: ChunkSeq[LintPackageSugarCatalog],
     pub can_fix: bool,
 }
 
@@ -1045,6 +1058,7 @@ pub fn empty_compiler_graph() -> CompilerGraph {
         texts: ChunkSeq::new[ChunkSeq[u8]](),
         sources: ChunkSeq::new[ForeignSource](),
         overrides: false,
+        sugar_catalog: ChunkSeq::new[LintPackageSugarCatalog](),
         evidence: ChunkSeq::new[u8](),
         operators: ChunkSeq::new[OperatorIndex](),
         compiler_input: ChunkSeq::new[u8](),
@@ -1134,6 +1148,38 @@ fn compiler_facts(
     checked
 }
 
+const NO_HEAP_MARK: u64 = 0;
+
+// Load the package's sugar catalog, or nothing when it is unavailable, and
+// free every other allocation of the load.
+fn compact_sugar_catalog(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+) -> ChunkSeq[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
+    let mut kept = ChunkSeq::with_capacity[LintPackageSugarCatalog](1);
+    let base = stage2_heap_mark();
+    let mut session = host_session_new();
+    let loaded = match load_lint_package_sugar_catalog(inout session, in root, in target, windows) {
+        Option::Some(catalog) => catalog,
+        Option::None => {
+            stage2_heap_reset(base);
+            return kept;
+        },
+    };
+    let top = stage2_heap_mark();
+    let high = copy_lint_package_sugar_catalog(in loaded);
+    let need = stage2_heap_mark() -% top;
+    if base == NO_HEAP_MARK || need > (top -% base) {
+        kept.push(sink high);
+        return kept;
+    }
+    // The second copy reads the first, which starts above everything it writes.
+    stage2_heap_reset(base);
+    kept.push(copy_lint_package_sugar_catalog(in high));
+    kept
+}
+
 pub fn compiler_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -1151,7 +1197,14 @@ pub fn compiler_paths(
     if os.as_slice().eq(in "wasip2".as_bytes()) {
         os.clear();
     }
-    let mut discovered = discover_graph_compact(in root);
+    // The catalog load parses the whole package again. Free it before the
+    // check, which needs the same heap for the largest packages.
+    let sugar_catalog = if fix {
+        ChunkSeq::new[LintPackageSugarCatalog]()
+    } else {
+        compact_sugar_catalog(in root, in target, windows)
+    };
+    let mut discovered = lint_discovery(in root, in os.as_slice(), in target);
     let encoded = match load_lint_graph_compact(in root, in os.as_slice(), in discovered) {
         Option::Some(bytes) => bytes,
         Option::None => return Option::None,
@@ -1264,6 +1317,7 @@ pub fn compiler_paths(
         texts,
         sources,
         overrides,
+        sugar_catalog,
         can_fix: fix,
     })
 }
@@ -1317,7 +1371,7 @@ pub fn standalone_compiler_report(
         in encoded.as_slice(),
         in table.as_slice(),
     );
-    let compiler = CompilerGraph {
+    let mut compiler = CompilerGraph {
         checked,
         operators,
         compiler_input: encoded,
@@ -1325,6 +1379,7 @@ pub fn standalone_compiler_report(
         texts: ChunkSeq::new[ChunkSeq[u8]](),
         sources: ChunkSeq::new[ForeignSource](),
         overrides: false,
+        sugar_catalog: ChunkSeq::new[LintPackageSugarCatalog](),
         can_fix: false,
     };
     Option::Some(compiler_report(
@@ -1337,10 +1392,61 @@ pub fn standalone_compiler_report(
         in origin,
         in table.as_slice(),
         offset,
-        in compiler,
+        inout compiler,
         false,
         false,
+        false,
+        in "".as_bytes(),
     ))
+}
+
+fn resolve_compiler_module_sugars(
+    in root: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in sugar_catalog: ChunkSeq[LintPackageSugarCatalog],
+) -> Option[LintSugarGraph] eff [Ffi[StdFs]] {
+    if root.is_empty() {
+        return Option::None;
+    }
+    let canonical = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if canonical.is_empty() {
+        return Option::None;
+    }
+    for catalog in sugar_catalog.as_slice() {
+        if let Option::Some(info) = module_lint_sugar_graph(
+            in catalog,
+            in canonical.as_slice(),
+            in source,
+        ) {
+            return Option::Some(info);
+        }
+        if let Option::Some(info) = module_lint_sugar_graph(in catalog, in path, in source) {
+            return Option::Some(info);
+        }
+    }
+    if is_lint_suite(in root, in canonical.as_slice(), windows) {
+        let mut session = host_session_new();
+        let mut lint: Option[LintSugarGraph] = Option::None;
+        let _ = read_lint_graph(
+            inout session,
+            in root,
+            in "".as_bytes(),
+            windows,
+            in canonical.as_slice(),
+            in source,
+            0,
+            inout lint,
+        );
+        return lint;
+    }
+    Option::None
 }
 
 pub fn compiler_report(
@@ -1353,9 +1459,11 @@ pub fn compiler_report(
     in origin: PolicyOrigin,
     in paths: Slice[u8],
     offset: u64,
-    in buffers: CompilerGraph,
+    inout buffers: CompilerGraph,
     fix: bool,
     semver_safe: bool,
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
 ) -> LintRun eff [Ffi[StdFs]] {
     let mut at = offset;
     let module = paths.try_read_u64_le(at).unwrap_or(0);
@@ -1375,6 +1483,7 @@ pub fn compiler_report(
         && end <= buffers.compiler_input.len()
         && lint_derived_source(in source, in buffers.compiler_input[start..end]);
     let mut sites = ChunkSeq::new[u64]();
+    let mut expanded_include = ChunkSeq::new[u8]();
     let included = if !fix
         && !exact
         && !derived
@@ -1384,12 +1493,46 @@ pub fn compiler_report(
         && end <= buffers.compiler_input.len()
     {
         match expand_includes_mapped(in root, in source, windows, true, inout sites) {
-            IncludeText::IncludesExpanded(text) =>
-                !sites.is_empty() && buffers.compiler_input[start..end].eq(in text.as_slice()),
+            IncludeText::IncludesExpanded(text) => {
+                let matched = !sites.is_empty()
+                    && buffers.compiler_input[start..end].eq(in text.as_slice());
+                if matched {
+                    expanded_include = text;
+                }
+                matched
+            },
             _ => false,
         }
     } else {
         false
+    };
+    let sugar_info = if !fix {
+        if included {
+            resolve_compiler_module_sugars(
+                in root,
+                windows,
+                in path,
+                in expanded_include.as_slice(),
+                in buffers.sugar_catalog,
+            )
+        } else {
+            resolve_compiler_module_sugars(
+                in root,
+                windows,
+                in path,
+                in source,
+                in buffers.sugar_catalog,
+            )
+        }
+    } else {
+        Option::None
+    };
+    let (has_sugar_catalog, imports, candidates) = match sugar_info {
+        Option::Some(info) => (true, info.imports, info.candidates),
+        Option::None => {
+            let empty = empty_lint_sugar_graph();
+            (false, empty.imports, empty.candidates)
+        },
     };
     if !fix && start != 0 && start <= end && end <= buffers.compiler_input.len() {
         let compiled = buffers.compiler_input[start..end];
@@ -1405,7 +1548,7 @@ pub fn compiler_report(
         } else {
             source[0..0]
         };
-        if let Option::Some(report) = lint_indexed_module(
+        if let Option::Some(report) = lint_indexed_module_with_sugars(
             in source,
             in sites.as_slice(),
             in original,
@@ -1418,11 +1561,16 @@ pub fn compiler_report(
             module,
             in buffers.checked.as_slice(),
             semver_safe,
+            has_sugar_catalog,
+            in imports,
+            in candidates,
+            authority_complete,
+            in unused_authority,
         ) {
             return report;
         }
     }
-    lint_compiler_plan_with_origin(
+    lint_compiler_plan_with_sugars(
         in source,
         json,
         in config,
@@ -1433,6 +1581,11 @@ pub fn compiler_report(
         exact,
         fix && buffers.can_fix,
         semver_safe,
+        has_sugar_catalog,
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
     )
 }
 
@@ -1461,7 +1614,7 @@ pub fn recheck_compiler_edits(
     }
     // Keep the new discovery across both assemblies and descriptor
     // loading. No pass can switch to a different dependency graph.
-    let mut discovered = discover_graph_compact(in root);
+    let mut discovered = lint_discovery(in root, in os.as_slice(), in target);
     let scratch = stage2_heap_mark();
     let unchanged = match load_lint_graph_compact(in root, in os.as_slice(), in discovered) {
         Option::Some(graph) => graph.as_slice().eq(in compiler.compiler_input.as_slice()),

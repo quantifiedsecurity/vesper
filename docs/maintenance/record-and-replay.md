@@ -308,12 +308,11 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 
 Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
-test file only while some of its tests are not
-in a golden. A file is deleted when every test of it passes on the
-recording compiler and every invocation it makes (the compiler, a C compiler
-or archiver, a program the build produced) is a row under `tests/cli/`, with
-the files the runs wrote. The packages `tests/cli/tools-1` to `tools-12` replay the Vesper tool executables
+`@vesper-test/cli` (`packages/vesper-test-cli`). A row holds one invocation
+(the compiler, a C compiler or archiver, or a program the build produced) with
+the files the run wrote. Behaviour that a row cannot hold, such as an answer
+that depends on the host, is checked by a driver that runs the compiler and
+asserts on what it says. The packages `tests/cli/tools-1` to `tools-12` replay the Vesper tool executables
 (`vesper-attest`, `vesper-audit`, `vesper-cas`, `vesper-fuzz`, `vesper-grammar`,
 `vesper-highlight`, `vesper-json`, `vesper-migrate`, `vesper-publish`, `vesper-refute`,
 `vesper-replay`, `vesper-resolve`, `vesper-sbom`, `vesper-semver`, `vesper-shot`,
@@ -588,8 +587,8 @@ The recorders are patches to the tag, not part of main:
   in for the compiler, for `cc` and `ar`, and for the programs a build
   produces, and appends one row per run, and `vesper-cli-record`, which runs
   every test with the shim, groups the rows of a test into a session and keeps
-  the rows of tests that pass. Give both tools absolute paths: the tests run
-  in `crates/vesper-cli-tests`.
+  the rows of tests that pass. Give both tools absolute paths: at the tag the
+  tests run in `crates/vesper-cli-tests`.
 - `tools/goldens/rust-nexus-recorder.patch` applies on top of
   `rust-recorder.patch`, applied without `vesper-port-harness/src/lib.rs`,
   to a checkout of commit `3065a801`, which holds the `vesper-nexus` crate. It

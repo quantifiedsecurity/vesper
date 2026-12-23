@@ -11,6 +11,8 @@ test {
         FD_LOC,
         FD_RULE_AT,
         FD_RULE_LEN,
+        RT_ROOT_BUDGET,
+        RT_ROOT_WORDS,
         V_CT,
         V_RT,
         WORD_BYTES,
@@ -19,7 +21,7 @@ test {
     use @vesper/backend-checks::verify::{run};
     use @vesper/cranelift-native::builder::{new_builder};
     use @vesper/cranelift-native::func::{AbiParam, SigData, w};
-    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls, Target};
     use @vesper/cranelift-native::machine_cfg::{TARGET_CANONICALIZE_NANS, TARGET_X86, target_flags};
     use @vesper/cranelift-native::types::{TY_I8};
     use self::build::{Emitted, begin, constant_time, det_float, emit, realtime, world_function};
@@ -194,6 +196,69 @@ test {
             && !restore(inout truncated, in bytes[0..end])
             && truncated.failed
             && unrequested.len() == 0
+    }
+
+    // An emitted function that only returns.
+    fn emit_return(inout ctx: Cx, name: u64, id: u32, target: Target) -> bool {
+        let meta = Emitted {
+            key: name,
+            source: name,
+            symbol: name,
+            id,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: ChunkSeq::new[u64](),
+        };
+        let abi = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        let block = b.create_block();
+        b.switch_to_block(block);
+        let empty = ChunkSeq::new[u32]();
+        b.return_(in empty.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls { present: true, functions: 2, data_local: ChunkSeq::new[u8]() };
+        emit(inout ctx, in meta, in f, target, in decls)
+    }
+
+    fn root_budget(in ctx: Cx, row: u64) -> u64 {
+        g(in ctx.policy.rt_roots, wrapping_add(wrapping_mul(row, RT_ROOT_WORDS), RT_ROOT_BUDGET))
+    }
+
+    // `@realtime(stack_budget_bytes = 64)` on two functions: the policy root
+    // without a budget takes it, and the one with its own keeps its own.
+    fn test_policy_root_without_a_budget_takes_the_source_budget() -> bool {
+        let policy = "{\"schema\":\"vesper.native-verifiers/1\",\"realtime\":{\"roots\":{\"open\":null,\"set\":32}}}";
+        let target = target_flags(TARGET_X86);
+        let mut src = begin(target, "port", "", V_RT, true);
+        let params = ChunkSeq::new[u64]();
+        let open = w(src.names.intern(in "open".as_bytes()));
+        let set = w(src.names.intern(in "set".as_bytes()));
+        world_function(inout src, open, 0, 0, CAP_RT, 0, false, false, in params.as_slice());
+        world_function(inout src, set, 0, 0, CAP_RT, 0, false, false, in params.as_slice());
+        realtime(inout src, open, Option::Some(64));
+        realtime(inout src, set, Option::Some(64));
+        let bytes = store_with_policy(in src, in policy.as_bytes());
+        let mut ctx = begin(target, "", "", 0, true);
+        if !restore(inout ctx, in bytes.as_slice()) {
+            return false;
+        }
+        let open = w(ctx.names.intern(in "open".as_bytes()));
+        let set = w(ctx.names.intern(in "set".as_bytes()));
+        if !emit_return(inout ctx, open, 0, target) || !emit_return(inout ctx, set, 1, target) {
+            return false;
+        }
+        run(inout ctx);
+        !ctx.failed && root_budget(in ctx, 0) == 64 && root_budget(in ctx, 1) == 32
     }
 
     fn test_verifier_source_metadata_survives_front_end_heap_reset() -> bool {

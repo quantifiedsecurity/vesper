@@ -722,8 +722,13 @@ fn dup_stream(fa: u64, fd: i32, target: i32) -> u32 eff [Ffi[StdProcess]] {
 // for a captured output stream a new pipe whose write end becomes `fd`.
 // `(read end, write end)` of that pipe (-1 when there is none), or
 // `Err(errno)`.
-fn stream(fa: u64, fd: i32, mode: u32, redirect: i32) -> Result[(i32, i32), u32]
-    eff [Ffi[StdProcess]] {
+fn stream(
+    fa: u64,
+    fd: i32,
+    mode: u32,
+    redirect: i32,
+    in destination: Str,
+) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
     if redirect != NO_PIPE_FD {
         let error = dup_stream(fa, redirect, fd);
         if error != 0 {
@@ -731,7 +736,7 @@ fn stream(fa: u64, fd: i32, mode: u32, redirect: i32) -> Result[(i32, i32), u32]
         }
         return Result::Ok((NO_PIPE_FD, NO_PIPE_FD));
     }
-    if mode == capture() && fd != 0 {
+    if destination.is_empty() && mode == capture() && fd != 0 {
         let (rd, wr) = match pipe() {
             Result::Ok(p) => p,
             Result::Err(e) => return Result::Err(e),
@@ -744,19 +749,18 @@ fn stream(fa: u64, fd: i32, mode: u32, redirect: i32) -> Result[(i32, i32), u32]
         }
         return Result::Ok((rd, wr));
     }
-    if mode == null() || mode == capture() {
+    if !destination.is_empty() || mode == null() || mode == capture() {
         let flags = if fd == 0 {
             StdProcess::O_RDONLY
         } else {
             StdProcess::O_WRONLY
         };
-        let opened = StdProcess::posix_spawn_file_actions_addopen(
-            fa,
-            fd,
-            in "/dev/null".as_bytes(),
-            flags,
-            0,
-        );
+        let file = if destination.is_empty() {
+            "/dev/null".as_bytes()
+        } else {
+            destination.as_bytes()
+        };
+        let opened = StdProcess::posix_spawn_file_actions_addopen(fa, fd, in file, flags, 0);
         let error = match opened {
             Result::Ok(error) => wrapping_u32(error),
             Result::Err(_) => StdProcess::EINVAL,
@@ -815,7 +819,18 @@ fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
 
 // Start the command. The command is consumed either way.
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
-    spawn_redirected(sink c, NO_PIPE_FD, NO_PIPE_FD)
+    spawn_redirected(sink c, NO_PIPE_FD, NO_PIPE_FD, in "")
+}
+
+// Direct stdout to an existing output device or file without creating or
+// truncating it. The path resolves before changing the child's directory.
+pub fn spawn_stdout_to(sink c: ProcCommand, in destination: Str) -> Result[ProcChild, IoError]
+    eff [Ffi[StdProcess]] {
+    if destination.is_empty() || has_byte(in destination.as_bytes(), 0) {
+        discard(sink c);
+        return Result::Err(io_kind(invalid_input()));
+    }
+    spawn_redirected(sink c, NO_PIPE_FD, NO_PIPE_FD, in destination)
 }
 
 // The redirect descriptors remain owned by the caller on every path.
@@ -823,6 +838,7 @@ fn spawn_redirected(
     sink c: ProcCommand,
     stdin_fd: i32,
     stdout_fd: i32,
+    in destination: Str,
 ) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     if c.nul {
         discard(sink c);
@@ -865,7 +881,7 @@ fn spawn_redirected(
         let input = if c.stdin == INPUT_SOCKET_MODE {
             input_stream(fa)
         } else {
-            stream(fa, wrapping_i32(stdin_stream()), c.stdin, stdin_fd)
+            stream(fa, wrapping_i32(stdin_stream()), c.stdin, stdin_fd, in "")
         };
         match input {
             Result::Ok(p) => p,
@@ -878,7 +894,7 @@ fn spawn_redirected(
     let (out_rd, out_wr) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, wrapping_i32(stdout_stream()), c.stdout, stdout_fd) {
+        match stream(fa, wrapping_i32(stdout_stream()), c.stdout, stdout_fd, in destination) {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -889,7 +905,7 @@ fn spawn_redirected(
     let (err_rd, err_wr) = if failed != 0 {
         (-1, -1)
     } else {
-        match stream(fa, wrapping_i32(stderr_stream()), c.stderr, NO_PIPE_FD) {
+        match stream(fa, wrapping_i32(stderr_stream()), c.stderr, NO_PIPE_FD, in "") {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
@@ -1649,7 +1665,7 @@ fn start_pipeline(
             }
         };
         command.process_group();
-        let spawned = spawn_redirected(sink command, current_read, current_write);
+        let spawned = spawn_redirected(sink command, current_read, current_write, in "");
         close_fd(current_read);
         close_fd(current_write);
         match spawned {

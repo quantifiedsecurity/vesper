@@ -1,5 +1,6 @@
 //! Inference for copy expressions and noncapturing projection callbacks.
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types};
+use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, w};
 use @vesper/place-ir-lower::ast::{Ast, Ex, X_CALL, X_FIELD};
 use @vesper/place-ir::codes::Lit;
@@ -18,17 +19,26 @@ use self::typecheck::{
     X_BLOCK,
     X_IF,
     X_LITERAL,
+    X_MATCH,
     X_NAME,
     X_RETURN,
+    X_UNARY,
     call_arg_expr,
     call_arg_is_shared,
     effect_with_label,
+    find_constant,
     lookup_var,
 };
 
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_MUL: Str = "wrapping_mul";
-const BINARY_ARGUMENTS: u64 = 2;
+const WRAPPING_SUB: Str = "wrapping_sub";
+const WRAPPING_DIV: Str = "wrapping_div";
+const WRAPPING_REM: Str = "wrapping_rem";
+// The builtins that convert or wrap, by the prefix of their names. A suffixed
+// literal such as `4u64` is a `widen_` of the number.
+const WRAPPING_PREFIX: Str = "wrapping_";
+const WIDEN_PREFIX: Str = "widen_";
 const COPY_BODY_DEPTH: u64 = 16;
 const STATEMENT_WORDS: u64 = 3;
 const STATEMENT_VALUE: u64 = 2;
@@ -84,14 +94,11 @@ fn closure_local(in tc: Tc, in a: Ast, closure: Ex, name: u32) -> u32 {
 
 fn conditional(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64) -> bool {
     let e = a.ex(id);
-    let op = n32(e.a);
+    if e.kind == X_LITERAL {
+        return e.a == Lit::Bool;
+    }
     e.kind == X_BINARY
-        && (tc.names.spells(op, in "<".as_bytes())
-            || tc.names.spells(op, in ">".as_bytes())
-            || tc.names.spells(op, in "<=".as_bytes())
-            || tc.names.spells(op, in ">=".as_bytes())
-            || tc.names.spells(op, in "==".as_bytes())
-            || tc.names.spells(op, in "!=".as_bytes()))
+        && comparison(in tc.names, n32(e.a))
         && copy_body(in tc, in a, closure, e.b, typed, depth)
         && copy_body(in tc, in a, closure, e.c, typed, depth)
 }
@@ -102,11 +109,10 @@ fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64
     }
     let e = a.ex(id);
     if e.kind == X_NAME {
-        let ty = closure_local(in tc, in a, closure, n32(e.a));
-        return ty != NONE32 && integer(in tc, ty);
+        return copy_name(in tc, in a, closure, n32(e.a));
     }
     if e.kind == X_LITERAL {
-        return e.a == Lit::Int;
+        return e.a == Lit::Int || e.a == Lit::WideInt || e.a == Lit::Bool;
     }
     let next = depth -% 1;
     if e.kind == X_BLOCK {
@@ -127,20 +133,48 @@ fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64
         return copy_body(in tc, in a, closure, e.a, typed, next);
     }
     if typed && e.kind == X_IF {
+        // A guarded match arm's other branch continues to the next arm.
         return conditional(in tc, in a, closure, e.a, typed, next)
             && copy_body(in tc, in a, closure, e.b, typed, next)
-            && (e.c == NONE64 || copy_body(in tc, in a, closure, e.c, typed, next));
+            && (e.c == NONE64
+                || a.guarded_arm(id)
+                || copy_body(in tc, in a, closure, e.c, typed, next));
     }
-    if e.kind != X_CALL || e.n != BINARY_ARGUMENTS || e.m != 0 {
+    if typed && e.kind == X_MATCH {
+        if !copy_body(in tc, in a, closure, e.a, typed, next) {
+            return false;
+        }
+        for arm in 0..e.n {
+            if !copy_body(in tc, in a, closure, a.match_body(e, arm), typed, next) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if e.kind == X_UNARY {
+        let op = n32(e.a);
+        // A negated number is a constant; negating anything else can fail.
+        let total = tc.names.has_prefix(op, in WIDEN_PREFIX.as_bytes())
+            || tc.names.spells(op, in "!".as_bytes())
+            || (tc.names.spells(op, in "-".as_bytes()) && a.ex(e.b).kind == X_LITERAL);
+        return total && copy_body(in tc, in a, closure, e.b, typed, next);
+    }
+    if e.kind == X_BINARY {
+        let op = n32(e.a);
+        let total = total_operator(in tc.names, op)
+            || (division(in tc.names, op) && nonzero_literal(in tc, in a, e.c));
+        return total
+            && copy_body(in tc, in a, closure, e.b, typed, next)
+            && copy_body(in tc, in a, closure, e.c, typed, next);
+    }
+    if e.kind != X_CALL || e.m != 0 {
         return false;
     }
     let callee = a.ex(e.a);
     let symbol = n32(callee.a);
     if callee.kind != X_NAME
-        || (!tc.names.spells(symbol, in WRAPPING_ADD.as_bytes())
-            && !(typed && tc.names.spells(symbol, in WRAPPING_MUL.as_bytes())))
-        || a.fn_index(symbol) != NONE64
         || closure_local(in tc, in a, closure, symbol) != NONE32
+        || !pure_callee(in tc, in a, symbol, e.n, typed)
     {
         return false;
     }
@@ -152,6 +186,76 @@ fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64
         }
     }
     true
+}
+
+// The integer operators and comparisons that cannot fail: the checked ones
+// add `Fail` to a closure's row, which this inference does not write. The
+// lowered AST names `+%`, `-%` and `*%` after their `wrapping_` builtins.
+fn total_operator(in names: Names, op: u32) -> bool {
+    names.spells(op, in WRAPPING_ADD.as_bytes())
+        || names.spells(op, in WRAPPING_SUB.as_bytes())
+        || names.spells(op, in WRAPPING_MUL.as_bytes())
+        || names.spells(op, in "&".as_bytes())
+        || names.spells(op, in "|".as_bytes())
+        || names.spells(op, in "^".as_bytes())
+        || comparison(in names, op)
+}
+
+fn comparison(in names: Names, op: u32) -> bool {
+    names.spells(op, in "<".as_bytes())
+        || names.spells(op, in ">".as_bytes())
+        || names.spells(op, in "<=".as_bytes())
+        || names.spells(op, in ">=".as_bytes())
+        || names.spells(op, in "==".as_bytes())
+        || names.spells(op, in "!=".as_bytes())
+}
+
+fn division(in names: Names, op: u32) -> bool {
+    names.spells(op, in "/".as_bytes()) || names.spells(op, in "%".as_bytes())
+}
+
+// A division by a positive number written out cannot fail.
+fn nonzero_literal(in tc: Tc, in a: Ast, id: u64) -> bool {
+    let e = a.ex(id);
+    let number = if e.kind == X_UNARY && tc.names.has_prefix(n32(e.a), in WIDEN_PREFIX.as_bytes()) {
+        a.ex(e.b)
+    } else {
+        e
+    };
+    number.kind == X_LITERAL && number.a == Lit::Int && number.b != 0 && wrapping_i64(number.c) >= 0
+}
+
+// Whether a closure that reads `name` stays a copy value: an integer or a
+// boolean, or nothing the environment holds (a match binding, a function).
+fn copy_name(in tc: Tc, in a: Ast, closure: Ex, name: u32) -> bool {
+    let ty = closure_local(in tc, in a, closure, name);
+    if ty != NONE32 {
+        return ty == tc.bool_ty || integer(in tc, ty);
+    }
+    match find_constant(in a, name) {
+        Option::Some(constant) => constant.result == tc.bool_ty || integer(in tc, constant.result),
+        Option::None => true,
+    }
+}
+
+// Whether a call of `symbol` with `count` arguments adds no effect: a
+// wrapping or widening builtin, or a function that declares none.
+fn pure_callee(in tc: Tc, in a: Ast, symbol: u32, count: u64, typed: bool) -> bool {
+    let index = a.fn_index(symbol);
+    if index != NONE64 {
+        let f = a.function(index);
+        return typed
+            && f.generic_count == 0
+            && f.effects == tc.types.empty_row
+            && f.param_count == count;
+    }
+    if tc.names.spells(symbol, in WRAPPING_DIV.as_bytes())
+        || tc.names.spells(symbol, in WRAPPING_REM.as_bytes())
+    {
+        return false;
+    }
+    tc.names.has_prefix(symbol, in WRAPPING_PREFIX.as_bytes())
+        || tc.names.has_prefix(symbol, in WIDEN_PREFIX.as_bytes())
 }
 
 // An exclusive parameter belongs to the invocation, not the closure
@@ -226,7 +330,8 @@ pub fn inferred_copy_body(in tc: Tc, in a: Ast, e: Ex) -> bool {
     if forwards_places(in tc, in a, e) {
         return true;
     }
-    if tc.types.kind(result) != TyKind::Infer && !integer(in tc, result) {
+    let boolean = result == tc.bool_ty;
+    if tc.types.kind(result) != TyKind::Infer && !boolean && !integer(in tc, result) {
         return false;
     }
     for i in 0..e.n {
@@ -239,7 +344,7 @@ pub fn inferred_copy_body(in tc: Tc, in a: Ast, e: Ex) -> bool {
         }
     }
     let (width, _) = int_kind(in tc.types, in tc.world, result);
-    copy_body(in tc, in a, e, e.c, width != 0, COPY_BODY_DEPTH)
+    copy_body(in tc, in a, e, e.c, boolean || width != 0, COPY_BODY_DEPTH)
 }
 
 pub fn declared_regions(inout types: Types, aliases: u32, region: u32, row_id: u32) -> u32 {

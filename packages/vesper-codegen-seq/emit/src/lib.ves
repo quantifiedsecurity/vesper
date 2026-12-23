@@ -19,6 +19,7 @@ use @vesper/cranelift-native::api::{
     call_conv_default,
     cc_eq,
     cc_ne,
+    cc_uge,
     cc_ugt,
     cc_ule,
     create_block,
@@ -34,15 +35,20 @@ use @vesper/cranelift-native::api::{
     import_function,
     ins_atomic_rmw,
     ins_band,
+    ins_band_imm,
     ins_bor,
+    ins_bor_imm,
     ins_brif,
     ins_brif0,
     ins_call,
+    ins_iadd,
     ins_iadd_imm,
     ins_icmp,
     ins_icmp_imm,
     ins_iconst,
     ins_imul,
+    ins_istore8,
+    ins_isub,
     ins_jump,
     ins_jump0,
     ins_load,
@@ -53,7 +59,9 @@ use @vesper/cranelift-native::api::{
     ins_trap,
     ins_udiv,
     ins_umax,
+    ins_ushr_imm,
     inst_result,
+    linkage_export,
     linkage_import,
     linkage_local,
     mem_trusted,
@@ -123,6 +131,26 @@ const STDERR: i64 = 2;
 const MIN_CAP: i64 = 4;
 // Bytes counts are at most `isize::MAX`.
 const MAX_BYTES: i64 = 9223372036854775807;
+// Strings grow one byte at a time.
+const BYTE_STRIDE: i64 = 1;
+// The hosted live-allocation counter is one word.
+const COUNTER_BYTES: u64 = 8;
+// UTF-8: the largest scalar value, the surrogate range that is none, the
+// largest scalar of one, two and three bytes, and the bits of a sequence's
+// bytes.
+const UNICODE_MAX: i64 = 1114111;
+const SURROGATE_FIRST: i64 = 55296;
+const SURROGATES: i64 = 2048;
+const UTF8_MAX_1: i64 = 127;
+const UTF8_MAX_2: i64 = 2047;
+const UTF8_MAX_3: i64 = 65535;
+const UTF8_WIDEST: u64 = 4;
+const UTF8_SHIFT: u64 = 6;
+const UTF8_PAYLOAD: i64 = 63;
+const UTF8_CONTINUATION: i64 = 128;
+const UTF8_LEAD_2: i64 = 192;
+const UTF8_LEAD_3: i64 = 224;
+const UTF8_LEAD_4: i64 = 240;
 
 // What the runtime's functions share: the imports and data declared before
 // them, and the runtime's constants (`runtime_args`).
@@ -479,7 +507,14 @@ fn define_make(inout m: Module, rt: Rt, id: FuncId, new: FuncId) -> bool {
 
 // `vesper_seq_grow(header, stride, needed)`: room for `needed` elements;
 // returns the header to use afterwards.
-fn define_grow(inout m: Module, rt: Rt, id: FuncId, make: FuncId, memcpy: FuncId) -> bool {
+fn define_grow(
+    inout m: Module,
+    rt: Rt,
+    id: FuncId,
+    make: FuncId,
+    memcpy: FuncId,
+    hosted: bool,
+) -> bool {
     let mut b = match begin(inout m, 3) {
         Some(b) => b,
         None => return false,
@@ -506,6 +541,16 @@ fn define_grow(inout m: Module, rt: Rt, id: FuncId, make: FuncId, memcpy: FuncId
     switch_to_block(inout b, in_place);
     let cap = ins_load(inout b, ty_i64(), PLAIN, header, CAP);
     let data = ins_load(inout b, ty_i64(), PLAIN, header, DATA);
+    if hosted {
+        // Stage 2 objects reserve without comparing with the capacity first.
+        let fits = ins_icmp(inout b, cc_ule(), needed, cap);
+        let kept = create_block(inout b);
+        let full = create_block(inout b);
+        ins_brif0(inout b, fits, kept, full);
+        switch_to_block(inout b, kept);
+        ret(inout b, header);
+        switch_to_block(inout b, full);
+    }
     // new_cap = max(needed, max(4, cap * 2)), saturating.
     let two = iconst(inout b, 2);
     let (doubled, wrapped) = unsigned_product(inout b, in m, cap, two);
@@ -558,14 +603,18 @@ fn define_grow(inout m: Module, rt: Rt, id: FuncId, make: FuncId, memcpy: FuncId
 
 // `vesper_seq_free(header)`: free a header and the buffer it owns; the
 // shared empty header is never freed.
-fn define_free(inout m: Module, rt: Rt, id: FuncId, free: FuncId) -> bool {
+fn define_free(inout m: Module, rt: Rt, id: FuncId, free: FuncId, hosted: bool) -> bool {
     let mut b = match begin(inout m, 1) {
         Some(b) => b,
         None => return false,
     };
     let header = arg(inout b, 0);
     let shared = data_address(inout b, in m, rt.empty);
-    let is_empty = ins_icmp(inout b, cc_eq(), header, shared);
+    let mut is_empty = ins_icmp(inout b, cc_eq(), header, shared);
+    if hosted {
+        let null = ins_icmp_imm(inout b, cc_eq(), header, 0);
+        is_empty = ins_bor(inout b, is_empty, null);
+    }
     let skip = create_block(inout b);
     let owned_header = create_block(inout b);
     ins_brif0(inout b, is_empty, skip, owned_header);
@@ -598,12 +647,21 @@ fn define_free(inout m: Module, rt: Rt, id: FuncId, free: FuncId) -> bool {
 
 // `vesper_str_release(value)`: free the buffer an inline `String` value
 // owns; borrowed bytes stay.
-fn define_release_str(inout m: Module, rt: Rt, id: FuncId, free: FuncId) -> bool {
+fn define_release_str(inout m: Module, rt: Rt, id: FuncId, free: FuncId, hosted: bool) -> bool {
     let mut b = match begin(inout m, 1) {
         Some(b) => b,
         None => return false,
     };
     let value = arg(inout b, 0);
+    if hosted {
+        let null = ins_icmp_imm(inout b, cc_eq(), value, 0);
+        let nothing = create_block(inout b);
+        let owner = create_block(inout b);
+        ins_brif0(inout b, null, nothing, owner);
+        switch_to_block(inout b, nothing);
+        return_zero(inout b);
+        switch_to_block(inout b, owner);
+    }
     let data = ins_load(inout b, ty_i64(), PLAIN, value, DATA);
     let cap = ins_load(inout b, ty_i64(), PLAIN, value, CAP);
     let present = ins_icmp_imm(inout b, cc_ne(), data, 0);
@@ -637,12 +695,218 @@ fn runtime_arg(in args: Slice[u64], k: u64) -> u64 {
     }
 }
 
+fn return_zero(inout b.{raw}: Builder) {
+    let zero = iconst(inout b, 0);
+    ret(inout b, zero);
+}
+
+// `len + n`, faulting when it wraps.
+fn checked_end(inout b.{raw}: Builder, in m: Module, rt: Rt, len: Value, n: Value) -> Value {
+    let end = ins_iadd(inout b, len, n);
+    let wrapped = ins_icmp(inout b, cc_ugt(), len, end);
+    let fail = create_block(inout b);
+    let ok = create_block(inout b);
+    ins_brif0(inout b, wrapped, fail, ok);
+    switch_to_block(inout b, fail);
+    fault(inout b, in m, rt);
+    switch_to_block(inout b, ok);
+    end
+}
+
+// `vesper_str_push_str(owner, suffix)`: append the bytes of the view `suffix`,
+// which may borrow from `owner` itself.
+fn define_push_str(inout m: Module, rt: Rt, id: FuncId, grow: FuncId, memcpy: FuncId) -> bool {
+    let mut b = match begin(inout m, 2) {
+        Some(b) => b,
+        None => return false,
+    };
+    let owner = arg(inout b, 0);
+    let suffix = arg(inout b, 1);
+    // Read the view before the owner changes: they can be one header.
+    let source = ins_load(inout b, ty_i64(), PLAIN, suffix, DATA);
+    let n = ins_load(inout b, ty_i64(), PLAIN, suffix, LEN);
+    let nothing = ins_icmp_imm(inout b, cc_eq(), n, 0);
+    let done = create_block(inout b);
+    let append = create_block(inout b);
+    ins_brif0(inout b, nothing, done, append);
+    switch_to_block(inout b, done);
+    return_zero(inout b);
+    switch_to_block(inout b, append);
+    let len = ins_load(inout b, ty_i64(), PLAIN, owner, LEN);
+    let old = ins_load(inout b, ty_i64(), PLAIN, owner, DATA);
+    let needed = checked_end(inout b, in m, rt, len, n);
+    // A source inside the owner keeps its offset, so that moving the buffer
+    // does not lose it.
+    let offset = ins_isub(inout b, source, old);
+    let after = ins_icmp(inout b, cc_uge(), source, old);
+    let started = ins_icmp(inout b, cc_ule(), offset, len);
+    let room = ins_isub(inout b, len, offset);
+    let ended = ins_icmp(inout b, cc_ule(), n, room);
+    let began = ins_band(inout b, after, started);
+    let inside = ins_band(inout b, began, ended);
+    let stride = iconst(inout b, BYTE_STRIDE);
+    let args = vals3(owner, stride, needed);
+    call(inout b, in m, grow, in args.as_slice());
+    let data = ins_load(inout b, ty_i64(), PLAIN, owner, DATA);
+    let moved = ins_iadd(inout b, data, offset);
+    let source = ins_select(inout b, inside, moved, source);
+    let to = ins_iadd(inout b, data, len);
+    let args = vals3(to, source, n);
+    call(inout b, in m, memcpy, in args.as_slice());
+    ins_store(inout b, PLAIN, needed, owner, LEN);
+    return_zero(inout b);
+    finish(inout m, id, sink b)
+}
+
+// One byte of a UTF-8 sequence: `lead` with the bits of `scalar` above `shift`,
+// under `mask` when given.
+fn utf8_byte(inout b.{raw}: Builder, scalar: Value, shift: u64, mask: i64, lead: i64) -> Value {
+    let mut bits = scalar;
+    if shift != 0 {
+        bits = ins_ushr_imm(inout b, bits, wrapping_i64(shift));
+    }
+    if mask != 0 {
+        bits = ins_band_imm(inout b, bits, mask);
+    }
+    if lead != 0 {
+        bits = ins_bor_imm(inout b, bits, lead);
+    }
+    bits
+}
+
+// Store the `width` bytes of `scalar` at `at`.
+fn encode_utf8(inout b.{raw}: Builder, scalar: Value, at: Value, width: u64) {
+    let lead = if width == 1 {
+        0
+    } else if width == 2 {
+        UTF8_LEAD_2
+    } else if width == 3 {
+        UTF8_LEAD_3
+    } else {
+        UTF8_LEAD_4
+    };
+    let first = utf8_byte(inout b, scalar, (width -% 1) *% UTF8_SHIFT, 0, lead);
+    ins_istore8(inout b, PLAIN, first, at, 0);
+    for index in 1..width {
+        let shift = (width -% 1 -% index) *% UTF8_SHIFT;
+        let byte = utf8_byte(inout b, scalar, shift, UTF8_PAYLOAD, UTF8_CONTINUATION);
+        ins_istore8(inout b, PLAIN, byte, at, wrapping_i32(index));
+    }
+}
+
+// `vesper_str_push_char(owner, scalar)`: append the UTF-8 of `scalar` and
+// answer 1, or answer 0 when it is no Unicode scalar value.
+fn define_push_char(inout m: Module, rt: Rt, id: FuncId, grow: FuncId) -> bool {
+    let mut b = match begin(inout m, 2) {
+        Some(b) => b,
+        None => return false,
+    };
+    let owner = arg(inout b, 0);
+    let scalar = arg(inout b, 1);
+    let high = ins_icmp_imm(inout b, cc_ugt(), scalar, UNICODE_MAX);
+    let base = iconst(inout b, SURROGATE_FIRST);
+    let above = ins_isub(inout b, scalar, base);
+    let span = iconst(inout b, SURROGATES);
+    let surrogate = ins_icmp(inout b, cc_ugt(), span, above);
+    let invalid = ins_bor(inout b, high, surrogate);
+    let refused = create_block(inout b);
+    let valid = create_block(inout b);
+    ins_brif0(inout b, invalid, refused, valid);
+    switch_to_block(inout b, refused);
+    return_zero(inout b);
+    switch_to_block(inout b, valid);
+    let two = ins_icmp_imm(inout b, cc_ugt(), scalar, UTF8_MAX_1);
+    let three = ins_icmp_imm(inout b, cc_ugt(), scalar, UTF8_MAX_2);
+    let four = ins_icmp_imm(inout b, cc_ugt(), scalar, UTF8_MAX_3);
+    let one = iconst(inout b, 1);
+    let zero = iconst(inout b, 0);
+    let mut width = one;
+    let wider = ins_select(inout b, two, one, zero);
+    width = ins_iadd(inout b, width, wider);
+    let wider = ins_select(inout b, three, one, zero);
+    width = ins_iadd(inout b, width, wider);
+    let wider = ins_select(inout b, four, one, zero);
+    width = ins_iadd(inout b, width, wider);
+    let len = ins_load(inout b, ty_i64(), PLAIN, owner, LEN);
+    let needed = checked_end(inout b, in m, rt, len, width);
+    let stride = iconst(inout b, BYTE_STRIDE);
+    let args = vals3(owner, stride, needed);
+    call(inout b, in m, grow, in args.as_slice());
+    let data = ins_load(inout b, ty_i64(), PLAIN, owner, DATA);
+    let at = ins_iadd(inout b, data, len);
+    ins_store(inout b, PLAIN, needed, owner, LEN);
+    let done = create_block(inout b);
+    for bytes in 1..UTF8_WIDEST {
+        let this = create_block(inout b);
+        let next = create_block(inout b);
+        let is = ins_icmp_imm(inout b, cc_eq(), width, wrapping_i64(bytes));
+        ins_brif0(inout b, is, this, next);
+        switch_to_block(inout b, this);
+        encode_utf8(inout b, scalar, at, bytes);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, next);
+    }
+    encode_utf8(inout b, scalar, at, UTF8_WIDEST);
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, done);
+    let answer = iconst(inout b, 1);
+    ret(inout b, answer);
+    finish(inout m, id, sink b)
+}
+
+// Declare a function that C callers and other objects link against.
+fn exported(inout m.{config.cc, raw}: Module, in name: Str, params: u64) -> FuncId {
+    let s = sig(inout m, params, true);
+    declare_function(inout m, in name.as_bytes(), linkage_export(), s)
+}
+
+// The runtime of [`define_seq_runtime`] as an object of its own, which Stage 2
+// native objects and C callers link: every symbol is exported, the live
+// counter is defined, the String appends are included, and the calls accept the
+// null handles and the reservations within capacity that those callers make.
+pub fn define_hosted_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
+    let live = declare_data(inout m, in "vesper_seq_live".as_bytes(), linkage_export(), true);
+    let mut counter = match data_new() {
+        Some(d) => d,
+        None => return false,
+    };
+    data_zeroinit(inout counter, COUNTER_BYTES);
+    data_align(inout counter, WORD_ALIGN);
+    if !define_data(inout m, live, sink counter) {
+        return false;
+    }
+    let _ = declare_data(inout m, in "vesper_seq_empty".as_bytes(), linkage_export(), false);
+    let _ = exported(inout m, in "vesper_seq_fault", 1);
+    let _ = exported(inout m, in "vesper_seq_new", 2);
+    let _ = exported(inout m, in "vesper_seq_make", 2);
+    let grow = exported(inout m, in "vesper_seq_grow", 3);
+    let _ = exported(inout m, in "vesper_seq_free", 1);
+    let _ = exported(inout m, in "vesper_str_release", 1);
+    let push_str = exported(inout m, in "vesper_str_push_str", 2);
+    let push_char = exported(inout m, in "vesper_str_push_char", 2);
+    let rt = match seq_runtime(inout m, in args, true) {
+        Some(rt) => rt,
+        None => return false,
+    };
+    let memcpy = import(inout m, in "memcpy", 3, true);
+    define_push_str(inout m, rt, push_str, grow, memcpy)
+        && define_push_char(inout m, rt, push_char, grow)
+}
+
 // The AOT sequence runtime defined into `m`, which has none of it yet and
 // a 64-bit pointer type. `args` are [`RUNTIME`]'s argument words
 // (`runtime_args`): whether the target is Windows, then
 // `INLINE_BYTES`, `NEW_INLINE_BYTES`, `BUFFER_PREFIX`, `FAULT_STATUS` and
 // `HEADER_BYTES`. False when a definition failed; the error is on `m`.
 pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
+    match seq_runtime(inout m, in args, false) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The functions of the runtime, with the hosted one's extra checks when asked.
+fn seq_runtime(inout m: Module, in args: Slice[u64], hosted: bool) -> Option[Rt] {
     let windows = runtime_arg(in args, ARG_WINDOWS) != 0;
     let live = module_get_data(in m, in "vesper_seq_live".as_bytes());
     let stats = alloc_stats_of(in m);
@@ -650,12 +914,12 @@ pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
     let header = wrapping_i64(runtime_arg(in args, ARG_HEADER_BYTES));
     let mut empty_header = match data_new() {
         Some(d) => d,
-        None => return false,
+        None => return None,
     };
     data_zeroinit(inout empty_header, wrapping_u64(header));
     data_align(inout empty_header, WORD_ALIGN);
     if !define_data(inout m, empty, sink empty_header) {
-        return false;
+        return None;
     }
     let malloc = import(inout m, in "malloc", 1, true);
     let realloc = import(inout m, in "realloc", 2, true);
@@ -692,38 +956,41 @@ pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
             }
             let mut d = match data_new() {
                 Some(d) => d,
-                None => return false,
+                None => return None,
             };
             let text = message(code);
             data_define(inout d, in text.as_bytes());
             if !define_data(inout m, id, sink d) {
-                return false;
+                return None;
             }
         }
     }
     if !define_fault(inout m, rt, exit, write, !windows, d0, d1, d2) {
-        return false;
+        return None;
     }
     let memcpy = import(inout m, in "memcpy", 3, true);
     let free = import(inout m, in "free", 1, false);
     let new = local(inout m, in "vesper_seq_new", 2);
     if !define_new(inout m, rt, new) {
-        return false;
+        return None;
     }
     let make = local(inout m, in "vesper_seq_make", 2);
     if !define_make(inout m, rt, make, new) {
-        return false;
+        return None;
     }
     let grow = local(inout m, in "vesper_seq_grow", 3);
-    if !define_grow(inout m, rt, grow, make, memcpy) {
-        return false;
+    if !define_grow(inout m, rt, grow, make, memcpy, hosted) {
+        return None;
     }
     let release = local(inout m, in "vesper_seq_free", 1);
-    if !define_free(inout m, rt, release, free) {
-        return false;
+    if !define_free(inout m, rt, release, free, hosted) {
+        return None;
     }
     let release_str = local(inout m, in "vesper_str_release", 1);
-    define_release_str(inout m, rt, release_str, free)
+    if !define_release_str(inout m, rt, release_str, free, hosted) {
+        return None;
+    }
+    Some(rt)
 }
 
 // One `seq` request on the lent handles.

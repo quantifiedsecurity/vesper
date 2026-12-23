@@ -1,0 +1,375 @@
+// Render actual cards in an empty scratch directory. Compare cache keys
+// and bytes pairwise, and inspect the SVG for query and font decisions.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fs::{IoError, exists, metadata, read, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const REPO: Str = "VESPER_REPO";
+const SEARCH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const FIXTURES: Str = "/tests/fixtures/shot/";
+const SOURCE: Str = "card.vsp";
+const OUTPUT: Str = "-o";
+const JSON: Str = "--json";
+const COUNT: u64 = 36;
+const FIXTURE_ARG: u64 = 1;
+const MAX_ARGS: u64 = 2;
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+
+const KEY_SHOT: Str = "shot";
+const KEY_REFUSED: Str = "refused";
+const KEY_ARGS: Str = "args";
+const KEY_HAS: Str = "has";
+const KEY_LACKS: Str = "lacks";
+const KEY_MARKER: Str = "marker";
+const KEY_COUNT: Str = "count";
+const KEY_SAME: Str = "same";
+const KEY_CALLOUTS: Str = "callouts";
+const KEY_WIDTH: Str = "width";
+const KEY_DPI: Str = "dpi";
+const KEY_VERIFY_ERROR: Str = "verification_error";
+const KEY_VERIFIED: Str = "verified";
+const KEY_TIMING: Str = "timing";
+const KEY_RENDER_TIME: Str = "render_us";
+const KEY_HEIGHT: Str = "height";
+const KEY_BYTES: Str = "bytes";
+const NO_RENDER: Str = "not rendering it";
+const KEY_CACHE: Str = "cache";
+const KEY_KEY: Str = "key";
+const KEY_FIXTURE: Str = "fixture";
+const KEY_SOURCE: Str = "source";
+const KEY_OUTPUT: Str = "output";
+const KEY_ERROR: Str = "error";
+const KEY_LABEL: Str = "label";
+
+fn string(in d: Doc, id: u64) -> String {
+    let (start, end) = string_span(in d, id);
+    match String::from_utf8(in d.pool.as_slice()[start..end]) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn add_word(inout spec.{process}: CommandSpec, in word: Str) -> bool {
+    add_arg(inout spec, in word) == Result::Ok(())
+}
+
+fn arguments(
+    inout spec.{process}: CommandSpec,
+    in d: Doc,
+    id: u64,
+    in file: Str,
+    in output: Str,
+) -> bool {
+    if !add_word(inout spec, in KEY_SHOT)
+        || !add_word(inout spec, in file)
+        || !add_word(inout spec, in OUTPUT)
+        || !add_word(inout spec, in output)
+        || (!is_true(in d, field(in d, id, in KEY_REFUSED)) && !add_word(inout spec, in JSON))
+    {
+        return false;
+    }
+    let args = field(in d, id, in KEY_ARGS);
+    for i in 0..items(in d, args) {
+        let word = string(in d, item(in d, args, i));
+        if !add_word(inout spec, in word.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn count(in bytes: Slice[u8], in pattern: Str) -> u64 {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let mut at: u64 = 0;
+    let mut n: u64 = 0;
+    while at < bytes.len() {
+        match find(in bytes[at..bytes.len()], in pattern.as_bytes()) {
+            Option::Some(offset) => {
+                n = n +% 1;
+                at = at +% offset +% pattern.len();
+            },
+            Option::None => break,
+        }
+    }
+    n
+}
+
+fn match_text(in d: Doc, id: u64, in bytes: Slice[u8], required: bool) -> bool {
+    for i in 0..items(in d, id) {
+        let text = string(in d, item(in d, id, i));
+        if text.is_empty() || (find(in bytes, in text.as_bytes()) != Option::None) != required {
+            return false;
+        }
+    }
+    true
+}
+
+fn inspect(in d: Doc, id: u64, in dir: Str, in output: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = read(in output);
+    if bytes.is_empty()
+        || !match_text(in d, field(in d, id, in KEY_HAS), in bytes.as_slice(), true)
+        || !match_text(in d, field(in d, id, in KEY_LACKS), in bytes.as_slice(), false)
+    {
+        return false;
+    }
+    let marker = field(in d, id, in KEY_MARKER);
+    if marker != NONE
+        && Option::Some(count(in bytes.as_slice(), in string(in d, marker).as_str()))
+            != u64_value(in d, field(in d, id, in KEY_COUNT))
+    {
+        return false;
+    }
+    let same = field(in d, id, in KEY_SAME);
+    if same != NONE {
+        let first = location(in dir, in string(in d, same).as_str());
+        let original = read(in first.as_str());
+        return bytes.as_slice().eq(in original.as_slice());
+    }
+    true
+}
+
+fn matches_number(in d: Doc, id: u64, in report: Doc, in name: Str) -> bool {
+    let wanted = field(in d, id, in name);
+    wanted == NONE
+        || u64_value(in d, wanted)
+            == u64_value(in report, field(in report, root(in report), in name))
+}
+
+fn report_matches(in d: Doc, id: u64, in bytes: Slice[u8], inout previous: String) -> bool {
+    let report = parse(in bytes);
+    if failed(in report)
+        || !matches_number(in d, id, in report, in KEY_CALLOUTS)
+        || !matches_number(in d, id, in report, in KEY_WIDTH)
+        || !matches_number(in d, id, in report, in KEY_DPI)
+    {
+        return false;
+    }
+    let verified = field(in d, id, in KEY_VERIFIED);
+    if verified != NONE {
+        let actual = field(in report, root(in report), in KEY_VERIFIED);
+        if actual == NONE || is_true(in report, actual) != is_true(in d, verified) {
+            return false;
+        }
+    }
+    let cache = field(in d, id, in KEY_CACHE);
+    if cache != NONE
+        && !str_is(
+            in report,
+            field(in report, root(in report), in KEY_CACHE),
+            in string(in d, cache).as_bytes(),
+        )
+    {
+        return false;
+    }
+    let key = string(in report, field(in report, root(in report), in KEY_KEY));
+    let requirement = field(in d, id, in KEY_KEY);
+    if key.is_empty()
+        || (requirement != NONE
+            && (previous.is_empty()
+                || (previous.as_str() == key.as_str())
+                    != str_is(in d, requirement, in KEY_SAME.as_bytes())))
+    {
+        return false;
+    }
+    previous = key;
+    true
+}
+
+fn measured(in bytes: Slice[u8], in output: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let report = parse(in bytes);
+    if failed(in report) {
+        return false;
+    }
+    let frame = root(in report);
+    if u64_value(in report, field(in report, frame, in KEY_WIDTH)) == Option::None
+        || u64_value(in report, field(in report, frame, in KEY_HEIGHT)) == Option::None
+        || u64_value(in report, field(in report, frame, in KEY_RENDER_TIME)) == Option::None
+        || u64_value(in report, field(in report, frame, in KEY_BYTES))
+            != Option::Some(metadata(in output).size)
+    {
+        return false;
+    }
+    if let Option::Some(_) = arg(FIXTURE_ARG) {
+        write_stderr(in bytes);
+    }
+    true
+}
+
+fn render(
+    in d: Doc,
+    id: u64,
+    in compiler: Str,
+    in repo: Str,
+    in dir: Str,
+    in search: Str,
+    inout previous: String,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let fixture = field(in d, id, in KEY_FIXTURE);
+    let file = if fixture == NONE {
+        let path = location(in dir, in SOURCE);
+        write(in path.as_str(), in string(in d, field(in d, id, in KEY_SOURCE)).as_bytes());
+        path
+    } else {
+        let mut path = String::new();
+        path.push_str(in repo);
+        path.push_str(in FIXTURES);
+        let selected = if is_true(in d, field(in d, id, in KEY_TIMING)) {
+            match arg(FIXTURE_ARG) {
+                Option::Some(value) => value,
+                Option::None => string(in d, fixture),
+            }
+        } else {
+            string(in d, fixture)
+        };
+        path.push_str(in selected.as_str());
+        path
+    };
+    let output = location(in dir, in string(in d, field(in d, id, in KEY_OUTPUT)).as_str());
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in SEARCH, in search) != Result::Ok(())
+        || !arguments(inout spec, in d, id, in file.as_str(), in output.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let answer = match result.completion {
+        Completion::Exited(status) => status,
+        _ => return false,
+    };
+    if result.truncated || !answer.exited {
+        return false;
+    }
+    if is_true(in d, field(in d, id, in KEY_REFUSED)) {
+        let error = field(in d, id, in KEY_ERROR);
+        return answer.code != 0
+            && !exists(in output.as_str())
+            && (!is_true(in d, field(in d, id, in KEY_VERIFY_ERROR))
+                || find(in result.stderr_bytes.as_slice(), in NO_RENDER.as_bytes()) != Option::None)
+            && (error == NONE
+                || find(in result.stderr_bytes.as_slice(), in string(in d, error).as_bytes())
+                    != Option::None);
+    }
+    if answer.code != 0 {
+        write_stderr(in result.stderr_bytes.as_slice());
+        return false;
+    }
+    report_matches(in d, id, in result.stdout_bytes.as_slice(), inout previous)
+        && inspect(in d, id, in dir, in output.as_str())
+        && (!is_true(in d, field(in d, id, in KEY_TIMING))
+            || measured(in result.stdout_bytes.as_slice(), in output.as_str()))
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in SEARCH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let d = parse(in include_str("data/cards.json").as_bytes());
+    if failed(in d) || items(in d, root(in d)) != COUNT {
+        return FAILED;
+    }
+    let scratch = match open(in PARENT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let mut previous = String::new();
+    if arg_count() > MAX_ARGS {
+        let _ = close(sink scratch);
+        return FAILED;
+    }
+    let manual = match arg(FIXTURE_ARG) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    for i in 0..COUNT {
+        let id = item(in d, root(in d), i);
+        if manual && !is_true(in d, field(in d, id, in KEY_TIMING)) {
+            continue;
+        }
+        let ok = handle Fail[IoError] in {
+            let matched = render(
+                in d,
+                id,
+                in compiler.as_str(),
+                in repo.as_str(),
+                in dir.as_str(),
+                in search.as_str(),
+                inout previous,
+            );
+            if !matched {
+                write_stderr(in string(in d, field(in d, id, in KEY_LABEL)).as_bytes());
+            }
+            matched
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if !ok {
+            let _ = close(sink scratch);
+            return i +% 1;
+        }
+    }
+    if close(sink scratch) == Result::Ok(()) {
+        0
+    } else {
+        FAILED
+    }
+}

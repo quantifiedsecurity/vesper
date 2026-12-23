@@ -1,10 +1,14 @@
 // Converted from tests/ffi_affine_drops.rs (`SOURCE` and `expected()`).
-// Each entry runs against the C library in c/res.c (built by crates/vesper-cli-tests/tests/ffi_affine_drops.rs)
+// Each entry runs against the C library in c/res.c (built by tests/cli/ffi-runtime)
 // and every handle it opens must be closed explicitly or released through the drop import, once.
 
 affine struct Holder {
     p: Probe,
     n: u64,
+}
+
+effect Ask {
+    fn ask() -> u64;
 }
 
 // `res_open` never returns NULL here.
@@ -123,6 +127,87 @@ pub fn callee() -> u64 eff [Ffi[Res]] {
     eat(open(9))
 }
 
+// `?` leaves the function with the handle still owned.
+fn checked(n: u64) -> Result[u64, u64] {
+    if n == 0 {
+        Result::Err(1)
+    } else {
+        Result::Ok(n)
+    }
+}
+
+fn tried(n: u64) -> Result[u64, u64] eff [Ffi[Res]] {
+    let p = open(20);
+    let v = checked(n)?;
+    Result::Ok(wrapping_add(v, Res::res_read(in p)))
+}
+
+pub fn question() -> u64 eff [Ffi[Res]] {
+    let failed = match tried(0) {
+        Result::Ok(v) => v,
+        Result::Err(e) => e,
+    };
+    let passed = match tried(2) {
+        Result::Ok(v) => v,
+        Result::Err(e) => e,
+    };
+    wrapping_add(failed, passed)
+}
+
+// A move passes the release to the new owner: a binding, a result and a field.
+fn make() -> Probe eff [Ffi[Res]] {
+    let p = open(30);
+    let q = p;
+    q
+}
+
+pub fn moved() -> u64 eff [Ffi[Res]] {
+    let r = make();
+    let h = Holder { p: r, n: 0 };
+    Res::res_read(in h.p)
+}
+
+// `continue` and `break` release what the iteration owns.
+pub fn loop_exits() -> u64 eff [Ffi[Res]] {
+    let mut i: u64 = 0;
+    let mut total: u64 = 0;
+    while i < 4 {
+        let p = open(i);
+        i = wrapping_add(i, 1);
+        if i == 2 {
+            continue;
+        }
+        if i == 3 {
+            break;
+        }
+        total = wrapping_add(total, Res::res_read(in p));
+    }
+    total
+}
+
+// A handled body and a clause borrow the function's handle.
+pub fn body_reads() -> u64 eff [Ffi[Res]] {
+    let p = open(40);
+    let v = handle Ask in {
+        wrapping_add(Ask::ask(), Res::res_read(in p))
+    } with {
+        return value => value,
+        ask(resume) => resume(1),
+    };
+    wrapping_add(v, Res::res_read(in p))
+}
+
+pub fn clause_reads() -> u64 eff [Ffi[Res]] {
+    let p = open(40);
+    let v = handle Ask in {
+        Ask::ask()
+    } with {
+        return value => value,
+        ask(resume) => resume(Res::res_read(in p)),
+    };
+    wrapping_add(v, Res::res_read(in p))
+}
+
 fn stat(which: u64) -> u64 eff [Ffi[Res]] {
     Res::res_stat(which)
 }
@@ -207,5 +292,35 @@ test {
     fn a_handle_evaluated_before_a_branching_argument() -> bool eff [Ffi[Res]] {
         Res::res_reset();
         ends_once(cross_block(), 29, 0)
+    }
+
+    @test
+    fn a_question_mark_exit_releases_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(question(), 123, 2)
+    }
+
+    @test
+    fn a_moved_handle_is_released_by_its_last_owner() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(moved(), 130, 1)
+    }
+
+    @test
+    fn continue_and_break_release_the_iteration_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(loop_exits(), 100, 3)
+    }
+
+    @test
+    fn a_handled_body_borrows_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(body_reads(), 281, 1)
+    }
+
+    @test
+    fn a_handler_clause_borrows_the_handle() -> bool eff [Ffi[Res]] {
+        Res::res_reset();
+        ends_once(clause_reads(), 280, 1)
     }
 }

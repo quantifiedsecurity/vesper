@@ -464,4 +464,69 @@ theorem emitted_abi_upgrade {old new : EmittedABI}
     intro v hv
     exact ⟨hBounds v hv, hAccess v hv⟩
 
+/-- Exact passing-mode characterization: an export is passed by value iff its
+identity size fits in one word, and by pointer otherwise; compatible upgrades
+preserve this classification. -/
+theorem passing_mode_by_value_or_pointer {limit : Nat} {a b : AuthenticatedExport}
+    (ok : AuthenticatedCompatible limit a b) :
+    (passingMode a = PassingMode.byValue a.exp.key.size ∧
+      passingMode b = PassingMode.byValue b.exp.key.size ∧
+      a.exp.key.size ≤ a.wordBytes) ∨
+    (passingMode a = PassingMode.byPointer a.exp.key.size a.exp.key.alignment ∧
+      passingMode b = PassingMode.byPointer b.exp.key.size b.exp.key.alignment ∧
+      a.wordBytes < a.exp.key.size) := by
+  have hpres := passing_mode_preserved ok
+  by_cases hle : a.exp.key.size ≤ a.wordBytes
+  · left
+    have ha : passingMode a = PassingMode.byValue a.exp.key.size := by
+      simp [passingMode, hle]
+    have hkey := ok.2.2.2.2.2.2.2.2.1
+    have hb : passingMode b = PassingMode.byValue b.exp.key.size := by
+      rw [← hpres, ha, hkey]
+    exact ⟨ha, hb, hle⟩
+  · right
+    have ha : passingMode a = PassingMode.byPointer a.exp.key.size a.exp.key.alignment := by
+      simp [passingMode, hle]
+    have hkey := ok.2.2.2.2.2.2.2.2.1
+    have hb : passingMode b = PassingMode.byPointer b.exp.key.size b.exp.key.alignment := by
+      rw [← hpres, ha, hkey]
+    exact ⟨ha, hb, Nat.lt_of_not_ge hle⟩
+
+/-- Two consecutive compatible ABI upgrades preserve required table lookups
+end-to-end across the three-release chain. -/
+theorem emitted_abi_chain_tables {a b c : EmittedABI}
+    (hab : checkTable a.table b.table = true)
+    (hbc : checkTable b.table c.table = true)
+    (required : List Nat)
+    (known : ∀ key ∈ required, (a.table.lookup key).isSome)
+    (client : List (Option String) → Prop)
+    (valid : client (required.map (a.table.lookup ·))) :
+    client (required.map (c.table.lookup ·)) := by
+  have hmid : client (required.map (b.table.lookup ·)) :=
+    table_transport hab required known client valid
+  have ⟨_, _, hpres⟩ := (table_exact a.table b.table).mp hab
+  have hknownB : ∀ key ∈ required, (b.table.lookup key).isSome := by
+    intro key hmem
+    have hlookSome := known key hmem
+    have ⟨val, hlook⟩ := Option.isSome_iff_exists.mp hlookSome
+    have hmemA : (key, val) ∈ a.table := by
+      have aux : ∀ (t : Table), t.lookup key = some val → (key, val) ∈ t := by
+        intro t ht
+        induction t with
+        | nil => simp [List.lookup] at ht
+        | cons pair rest ih =>
+          simp only [List.lookup] at ht
+          cases heq : key == pair.1
+          · rw [heq] at ht
+            exact List.mem_cons_of_mem _ (ih ht)
+          · rw [heq] at ht
+            cases ht
+            have hk : pair.1 = key := (eq_of_beq heq).symm
+            cases hk
+            exact List.mem_cons_self
+      exact aux a.table hlook
+    rw [hpres (key, val) hmemA]
+    rfl
+  exact table_transport hbc required hknownB client hmid
+
 end Vesper.ReleaseContract

@@ -81,7 +81,7 @@ theorem probe_settles (r : SymbolCalls) (t : Tokens) (b : Array UInt8) (p stop w
     (kind : UInt8) (room : SlotRoom t) (fuel : Nat) (enough : t.slots.size/slotWords ≤ fuel)
     (insert : ∀ i, Settles (fun n =>
         «intern_new$fuel» (m := Option) n t b p stop kind w h (slotOffset i))
-      (openFresh (openLower r.cmp) r.grow t b p stop kind w h (slotOffset i)))
+      (openFresh (openLower r.cmp) (openUpper r.cmp) r.grow t b p stop kind w h (slotOffset i)))
     (compare : ∀ tag, ¬stop-p ≤ scanWidth →
       Settles (fun n => «same_symbol$fuel» (m := Option) n t b tag p (stop-p))
         (r.same t b tag p (stop-p))) :
@@ -130,7 +130,9 @@ theorem probe_settles (r : SymbolCalls) (t : Tokens) (b : Array UInt8) (p stop w
 theorem fresh_any_fuel (cmp : WordCompare) (t : Tokens) (b : Array UInt8)
     (p stop w h j : UInt64) (kind : UInt8) (fuel : Nat)
     (lower : «lower_word$fuel» (m := Option) fuel b p (stop-p) w =
-      some (openLower cmp b p (stop-p) w)) :
+      some (openLower cmp b p (stop-p) w))
+    (upper : «upper_word$fuel» (m := Option) fuel b p (stop-p) w =
+      some (openUpper cmp b p (stop-p) w)) :
     let tag := freshTag (freshID t) h (stop-p) (symCode cmp b p (stop-p) w kind)
     let table := freshTable t p stop h j tag w
     «intern_new$fuel» (m := Option) (fuel+1) t b p stop kind w h j =
@@ -140,26 +142,29 @@ theorem fresh_any_fuel (cmp : WordCompare) (t : Tokens) (b : Array UInt8)
       else some (tag, table) := by
   cases a : (kind == k_lower) <;> cases z : (kind == k_upper) <;>
     simp only [symCode, «intern_new$fuel», a, z, Bool.false_eq_true,
-      ite_false, ite_true, lower, Option.bind_eq_bind, Option.bind_some, pure, decide_eq_true_eq] <;> rfl
+      ite_false, ite_true, lower, upper, Option.bind_eq_bind, Option.bind_some, pure, decide_eq_true_eq] <;> rfl
 
 theorem insertion_settles (cmp : WordCompare) (base : MoveBase) (t : Tokens) (bits : Nat)
     (b : Array UInt8) (p stop w h i : UInt64) (kind : UInt8)
     (ready : SlotReady t bits) (small : bits+1 < 63) (fits : (freshID t).toNat < 2^32)
     (agree : is_cast_target_word (lower_word_of w) false → kind = k_lower)
     (lower : Settles (fun n => «lower_word$fuel» (m := Option) n b p (stop-p) w)
-      (openLower cmp b p (stop-p) w)) :
+      (openLower cmp b p (stop-p) w))
+    (upper : Settles (fun n => «upper_word$fuel» (m := Option) n b p (stop-p) w)
+      (openUpper cmp b p (stop-p) w)) :
     Settles (fun n => «intern_new$fuel» (m := Option) n t b p stop kind w h (slotOffset i))
-      (openFresh (openLower cmp) (slotGrow base (slotBudget bits) (2^bits+1))
+      (openFresh (openLower cmp) (openUpper cmp) (slotGrow base (slotBudget bits) (2^bits+1))
         t b p stop kind w h (slotOffset i)) := by
   obtain ⟨a, read⟩ := lower
+  obtain ⟨c, above⟩ := upper
   have context := fresh_any_context cmp b p (freshID t) h (stop-p) w kind fits agree
   obtain ⟨u, _, _, _, frame, write, growth⟩ := fresh_ready t bits p stop h i _ w ready small context
   have openResult := write base (slotBudget bits) (2^bits+1) (Nat.le_refl _) (Nat.lt_succ_self _)
   rw [fresh_any]
   apply settles_shift (slotEntryCost+1)
-  refine ⟨max a (moveBudget bits (2^bits)), fun m ge => ?_⟩
+  refine ⟨max (max a c) (moveBudget bits (2^bits)), fun m ge => ?_⟩
   dsimp only
-  rw [← Nat.add_assoc, fresh_any_fuel cmp _ _ _ _ _ _ _ _ _ (read _ (by omega)), openResult]
+  rw [← Nat.add_assoc, fresh_any_fuel cmp _ _ _ _ _ _ _ _ _ (read _ (by omega)) (above _ (by omega)), openResult]
   have finished := growth m (by omega)
   split at finished
   · rename_i full
@@ -194,6 +199,8 @@ theorem intern_settles (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : 
     (agree : is_cast_target_word (lower_word_of w) false → kind = k_lower)
     (lower : Settles (fun n => «lower_word$fuel» (m := Option) n b p (stop-p) w)
       (openLower r.cmp b p (stop-p) w))
+    (upper : Settles (fun n => «upper_word$fuel» (m := Option) n b p (stop-p) w)
+      (openUpper r.cmp b p (stop-p) w))
     (compare : ∀ tag, ¬stop-p ≤ scanWidth →
       Settles (fun n => «same_symbol$fuel» (m := Option) n t b tag p (stop-p))
         (r.same t b tag p (stop-p)))
@@ -208,7 +215,7 @@ theorem intern_settles (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : 
     exact Nat.le_refl _
   obtain ⟨a, search⟩ := probe_settles calls t b p stop w h (tag_key h (stop-p))
     (slotHome t h) kind (ready_room t bits ready) _ enough
-    (fun i => insertion_settles r.cmp base t bits b p stop w h i kind ready small fits agree lower)
+    (fun i => insertion_settles r.cmp base t bits b p stop w h i kind ready small fits agree lower upper)
     compare
   rw [liveIntern, table_bits _ _ ready, stableIntern, symbol_probe]
   apply settles_shift probeEntryCost
@@ -228,12 +235,17 @@ theorem short_intern (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : Na
     (short : stop-p ≤ scanWidth) :
     Settles (fun n => «intern$fuel» (m := Option) n t b p stop kind w)
       (liveIntern r base t b p stop kind w) := by
-  apply intern_settles r base t bits b p stop w kind ready small fits agree _
+  apply intern_settles r base t bits b p stop w kind ready small fits agree _ _
     (fun _ long => False.elim (long short)) (fun long => False.elim (long short))
-  apply settles_shift 1
-  refine ⟨0, fun n _ => ?_⟩
-  obtain ⟨actual, fuel⟩ := lower_short r.cmp b p (stop-p) w n short
-  rw [actual]
-  exact fuel
+  · apply settles_shift 1
+    refine ⟨0, fun n _ => ?_⟩
+    obtain ⟨actual, fuel⟩ := lower_short r.cmp b p (stop-p) w n short
+    rw [actual]
+    exact fuel
+  · apply settles_shift 1
+    refine ⟨0, fun n _ => ?_⟩
+    have small : stop-p ≤ 8 := short
+    simp only [openUpper, «upper_word$fuel», Id.run, pure, decide_eq_true small, ite_true]
+    rfl
 
 end Lookup.Vesper.InternerProof

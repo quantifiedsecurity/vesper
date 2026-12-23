@@ -1,0 +1,133 @@
+// The schedule rows include the workers' emitted replay arguments and
+// the corresponding replays. The native shadow result is host-dependent.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{inputs_match, replay_all};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const INPUTS: u64 = 7;
+const SCHEDULES: u64 = 27;
+const INVALID_OPTIONS: u64 = 2;
+const FAILED: u64 = 1;
+const PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FILE: Str = "/tests/fixtures/sim_fibers/shadow.ves";
+const FUZZ: Str = "fuzz";
+const TARGET: Str = "--target";
+const REPLACEMENT: Str = "replacement";
+const EXECS: Str = "--execs";
+const TRIALS: Str = "2";
+const PROTECTION: Str = "--mpk";
+const COMPARE: Str = "--differential";
+const LEGACY: Str = "legacy";
+const DIVERGENT: Str = "divergent";
+const UNAVAILABLE: Str = "hardware isolation unavailable";
+const RAN: Str = "both sides ran";
+const MEASURED: Str = "target coverage buffer write-protected";
+const DIVERGENCE: Str = "divergence";
+
+fn shadow(in compiler: Str, in dir: Str, in file: Str, in name: Str) -> Option[Captured]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout spec, in FUZZ) != Result::Ok(())
+        || add_arg(inout spec, in file) != Result::Ok(())
+        || add_arg(inout spec, in TARGET) != Result::Ok(())
+        || add_arg(inout spec, in REPLACEMENT) != Result::Ok(())
+        || add_arg(inout spec, in EXECS) != Result::Ok(())
+        || add_arg(inout spec, in TRIALS) != Result::Ok(())
+        || add_arg(inout spec, in PROTECTION) != Result::Ok(())
+        || add_arg(inout spec, in COMPARE) != Result::Ok(())
+        || add_arg(inout spec, in name) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => if output.truncated {
+            Option::None
+        } else {
+            Option::Some(output)
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn mentions(in output: Captured, in text: Str) -> bool {
+    find(in output.stdout_bytes.as_slice(), in text.as_bytes()) != Option::None
+        || find(in output.stderr_bytes.as_slice(), in text.as_bytes()) != Option::None
+}
+
+fn exited(in output: Captured, success: bool) -> bool {
+    match output.completion {
+        Completion::Exited(status) => status.exited && ((status.code == 0) == success),
+        _ => false,
+    }
+}
+
+fn live(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut file = String::new();
+    file.push_str(in repo);
+    file.push_str(in FILE);
+    let result = match shadow(in compiler, in dir, in file.as_str(), in LEGACY) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if mentions(in result, in UNAVAILABLE) {
+        return exited(in result, false) && !mentions(in result, in RAN);
+    }
+    if !exited(in result, true) || !mentions(in result, in MEASURED) {
+        return false;
+    }
+    match shadow(in compiler, in dir, in file.as_str(), in DIVERGENT) {
+        Option::Some(output) => exited(in output, false) && mentions(in output, in DIVERGENCE),
+        Option::None => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if !inputs_match(in repo.as_str(), include_str("data/inputs.calls").as_bytes(), INPUTS)
+        || !replay_all(
+            in compiler.as_str(),
+            in repo.as_str(),
+            include_str("data/invalid.calls").as_bytes(),
+            INVALID_OPTIONS,
+        )
+    {
+        return FAILED;
+    }
+    let scratch = match open(in PARENT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let valid = live(in compiler.as_str(), in dir.as_str(), in repo.as_str());
+    if close(sink scratch) != Result::Ok(()) || !valid {
+        return FAILED;
+    }
+    if replay_all(
+        in compiler.as_str(),
+        in repo.as_str(),
+        include_str("data/schedules.calls").as_bytes(),
+        SCHEDULES,
+    ) {
+        0
+    } else {
+        FAILED
+    }
+}

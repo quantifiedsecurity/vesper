@@ -1,0 +1,362 @@
+// Linux permits the non-UTF-8 name and the dangling links in this workspace.
+// Each invocation gets fresh files. The captured outputs and changed paths
+// must match together, including for a partially successful directory walk.
+use @vesper-std/env::{os, os_linux, var};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    kind_file,
+    read_path,
+    set_permissions,
+    write,
+    write_path,
+    write_stderr,
+};
+use @vesper-std/fs::walk::{
+    Entries,
+    entry_count,
+    entry_end,
+    entry_join,
+    entry_kind,
+    entry_start,
+    walk,
+};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    STRING,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    string_span,
+    u64_value,
+};
+
+const COMPILER: Str = "VESPER";
+const TMPDIR: Str = "TMPDIR";
+const TMP: Str = "/tmp";
+const FORMAT: Str = "fmt";
+const BACKTRACE: Str = "RUST_BACKTRACE";
+const DISABLE_BACKTRACE: Str = "0";
+const ARGUMENTS: Str = "args";
+const STATUS: Str = "code";
+const STDOUT: Str = "stdout";
+const STDERR: Str = "stderr";
+const CHANGES: Str = "rewritten";
+const CASES: u64 = 74;
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const LIMIT_BYTES: u64 = 262144;
+const MODE_READ_ONLY: u32 = 292;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const LATIN_E_ACUTE: u8 = 233;
+const INVALID_UTF8: u8 = 255;
+const MESSY: Str = "fn main() -> i64 {   1 }\n";
+const CANONICAL: Str = "fn main() -> i64 { 1 }\n";
+const MESSY_FILE: Str = "a.ves";
+const DAMAGED: Str = "rec.ves";
+const RECOVERED: Str = "fn a() -> i64 { 1 }\nfn b( \n";
+const READ_ONLY: Str = "ro.ves";
+const LINK_PROGRAM: Str = "/bin/ln";
+const SYMBOLIC: Str = "-s";
+const READ_LINK: Str = "/usr/bin/readlink";
+const FILE_LINK: Str = "link.ves";
+const DIRECTORY_LINK: Str = "dirlink";
+const BROKEN_LINK: Str = "dangling.ves";
+const SUBDIRECTORY: Str = "sub";
+const MISSING: Str = "missing";
+const NAMES: Str = "names/";
+const LOSSY_PATH: Str = "names/�.ves";
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in dir);
+    text.push_str(in "/");
+    text.push_str(in name);
+    text
+}
+
+fn limits() -> Limits {
+    Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES }
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+// Read links without following them. Even the dangling target is observable.
+fn link(in dir: Str, in name: Str, in target: Str, create: bool) -> bool eff [Ffi[StdProcess]] {
+    let program = if create { LINK_PROGRAM } else { READ_LINK };
+    let mut spec = match prepare(in program, in dir, limits()) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if (create && (!arg(inout spec, in SYMBOLIC) || !arg(inout spec, in target)))
+        || !arg(inout spec, in name)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        let mut expected = ChunkSeq::new[u8]();
+        if !create {
+            expected.extend(in target.as_bytes());
+            expected.push(NEWLINE);
+        }
+        return status.exited
+            && status.code == 0
+            && !result.truncated
+            && result.stdout_bytes.as_slice().eq(in expected.as_slice());
+    }
+    false
+}
+
+fn links(in dir: Str, create: bool) -> bool eff [Ffi[StdProcess]] {
+    link(in dir, in FILE_LINK, in MESSY_FILE, create)
+        && link(in dir, in DIRECTORY_LINK, in SUBDIRECTORY, create)
+        && link(in dir, in BROKEN_LINK, in MISSING, create)
+}
+
+fn put(in dir: Str, in name: Str, in text: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    write(in join(in dir, in name).as_str(), in text.as_bytes());
+}
+
+fn raw_name() -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in NAMES.as_bytes());
+    name.push(INVALID_UTF8);
+    name.extend(in ".ves".as_bytes());
+    name
+}
+
+fn fixture(in dir: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "sub/deep").as_str());
+    create_dir_all(in join(in dir, in "sub/a").as_str());
+    create_dir_all(in join(in dir, in ".hidden").as_str());
+    create_dir_all(in join(in dir, in "target").as_str());
+    create_dir_all(in join(in dir, in "bazel-out").as_str());
+    create_dir_all(in join(in dir, in "targets").as_str());
+    create_dir_all(in join(in dir, in "empty").as_str());
+    create_dir_all(in join(in dir, in "names").as_str());
+    put(in dir, in MESSY_FILE, in MESSY);
+    put(in dir, in "b.ves", in CANONICAL);
+    put(in dir, in "bad.ves", in "fn x( ");
+    put(in dir, in DAMAGED, in "fn a() -> i64 {   1 }\nfn b( \n");
+    put(in dir, in "..ves", in MESSY);
+    put(in dir, in ".ves", in MESSY);
+    put(in dir, in "a.ves.bak", in MESSY);
+    put(in dir, in "notes.txt", in MESSY);
+    put(in dir, in "sub/c.ves", in MESSY);
+    put(in dir, in "sub/b.ves", in CANONICAL);
+    put(in dir, in "sub/deep/d.ves", in MESSY);
+    put(in dir, in "sub/a/e.ves", in MESSY);
+    put(in dir, in "sub/x.txt", in "x\n");
+    put(in dir, in ".hidden/h.ves", in MESSY);
+    put(in dir, in "target/t.ves", in MESSY);
+    put(in dir, in "bazel-out/z.ves", in MESSY);
+    put(in dir, in "targets/y.ves", in MESSY);
+    put(in dir, in "names/q\"\\\t\u{1}é.ves", in MESSY);
+    put(in dir, in READ_ONLY, in MESSY);
+    set_permissions(in join(in dir, in READ_ONLY).as_str(), MODE_READ_ONLY);
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in dir.as_bytes());
+    data.extend(in "/".as_bytes());
+    data.extend(in raw_name().as_slice());
+    write_path(in data.as_slice(), in MESSY.as_bytes());
+    data.clear();
+    data.extend(in "fn main() -> i64 { 1 } // ".as_bytes());
+    data.push(LATIN_E_ACUTE);
+    data.push(NEWLINE);
+    write(in join(in dir, in "latin.ves").as_str(), in data.as_slice());
+    data.clear();
+    data.resize(LIMIT_BYTES +% 1, SPACE);
+    write(in join(in dir, in "big.ves").as_str(), in data.as_slice());
+    data.clear();
+    data.resize(LIMIT_BYTES, NEWLINE);
+    write(in join(in dir, in "edge.ves").as_str(), in data.as_slice());
+}
+
+struct Snapshot {
+    paths: Entries,
+    bytes: ChunkSeq[u8],
+    offsets: ChunkSeq[u64],
+}
+
+fn snapshot(in dir: Str) -> Snapshot eff [Ffi[StdFs], Fail[IoError]] {
+    let paths = walk(in dir);
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    for i in 0..entry_count(in paths) {
+        if entry_kind(in paths, i) == kind_file() {
+            let name = entry_join(in dir.as_bytes(), in paths, i);
+            let content = read_path(in name.as_slice());
+            bytes.extend(in content.as_slice());
+        }
+        offsets.push(bytes.len());
+    }
+    Snapshot { paths, bytes, offsets }
+}
+
+fn matches(in doc: Doc, node: u64, in data: Slice[u8]) -> bool {
+    let (a, b) = string_span(in doc, node);
+    kind(in doc, node) == STRING && doc.pool[a..b].eq(in data)
+}
+
+fn changed(in before: Snapshot, in after: Snapshot, in doc: Doc, expected: u64) -> bool {
+    if kind(in doc, expected) != ARRAY
+        || !before.paths.bytes.as_slice().eq(in after.paths.bytes.as_slice())
+        || entry_count(in before.paths) != entry_count(in after.paths)
+    {
+        return false;
+    }
+    let raw = raw_name();
+    let mut changes: u64 = 0;
+    for i in 0..entry_count(in before.paths) {
+        if entry_end(in before.paths, i) != entry_end(in after.paths, i)
+            || entry_kind(in before.paths, i) != entry_kind(in after.paths, i)
+        {
+            return false;
+        }
+        let a = before.offsets.try_get(i).unwrap_or(0);
+        let b = before.offsets.try_get(i +% 1).unwrap_or(0);
+        let c = after.offsets.try_get(i).unwrap_or(0);
+        let d = after.offsets.try_get(i +% 1).unwrap_or(0);
+        if !before.bytes[a..b].eq(in after.bytes[c..d]) {
+            let start = entry_start(in before.paths, i);
+            let end = entry_end(in before.paths, i);
+            let name = before.paths.bytes[start..end];
+            let node = item(in doc, expected, changes);
+            if name.eq(in DAMAGED.as_bytes()) && !after.bytes[c..d].eq(in RECOVERED.as_bytes()) {
+                return false;
+            }
+            if name.eq(in raw.as_slice()) {
+                if !matches(in doc, node, in LOSSY_PATH.as_bytes()) {
+                    return false;
+                }
+            } else if !matches(in doc, node, in name) {
+                return false;
+            }
+            changes = changes +% 1;
+        }
+    }
+    changes == items(in doc, expected)
+}
+
+fn arguments(inout spec.{process}: CommandSpec, in doc: Doc, args: u64) -> bool {
+    if kind(in doc, args) != ARRAY
+        || !arg(inout spec, in FORMAT)
+        || set_env(inout spec, in BACKTRACE, in DISABLE_BACKTRACE) != Result::Ok(())
+    {
+        return false;
+    }
+    for i in 0..items(in doc, args) {
+        let (a, b) = string_span(in doc, item(in doc, args, i));
+        let value = match String::from_utf8(in doc.pool[a..b]) {
+            Option::Some(text) => text,
+            Option::None => return false,
+        };
+        if !arg(inout spec, in value.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_case(in compiler: Str, in dir: Str, in doc: Doc, row: u64) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    fixture(in dir);
+    if !links(in dir, true) {
+        return false;
+    }
+    let before = snapshot(in dir);
+    let mut spec = match prepare(in compiler, in dir, limits()) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if !arguments(inout spec, in doc, field(in doc, row, in ARGUMENTS)) {
+        discard(sink spec);
+        return false;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    let after = snapshot(in dir);
+    if let Completion::Exited(status) = result.completion {
+        if status.exited
+            && !result.truncated
+            && u64_value(in doc, field(in doc, row, in STATUS))
+                == Option::Some(wrapping_u64(status.code))
+            && matches(in doc, field(in doc, row, in STDOUT), in result.stdout_bytes.as_slice())
+            && matches(in doc, field(in doc, row, in STDERR), in result.stderr_bytes.as_slice())
+            && changed(in before, in after, in doc, field(in doc, row, in CHANGES))
+            && links(in dir, false)
+        {
+            return true;
+        }
+    }
+    write_stderr(in result.stdout_bytes.as_slice());
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if os() != os_linux() {
+        return 0;
+    }
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let parent = match var(in TMPDIR) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut dir = String::new();
+            dir.push_str(in TMP);
+            dir
+        },
+    };
+    let doc = parse(in include_str("data/vectors.golden").as_bytes());
+    if failed(in doc) || items(in doc, root(in doc)) != CASES {
+        return FAILED;
+    }
+    for i in 0..CASES {
+        let scratch = match open(in parent.as_str()) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return FAILED,
+        };
+        let dir = path(in scratch);
+        let passed = handle Fail[IoError] in {
+            check_case(in compiler.as_str(), in dir.as_str(), in doc, item(in doc, root(in doc), i))
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !passed {
+            return i +% 1;
+        }
+    }
+    0
+}

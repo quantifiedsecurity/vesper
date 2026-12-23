@@ -1,0 +1,180 @@
+// M-ContendStrip keeps immutable facts across sharing boundaries. The
+// standalone fixtures distinguish accepted proofs from model declines.
+// The Pulse::scope packages include a falsifiable postcondition.
+use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, read, write, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const ACCEPT: Str = "tests/accept/contend_strip";
+const ACCEPT_COUNT: u64 = 39;
+const DECLINE: Str = "tests/decline/contend_strip";
+const DECLINE_COUNT: u64 = 17;
+const VERBOSE: Str = "VESPER_DECLINE_WHY";
+const ENABLED: Str = "1";
+const DECLINE_REASON: Str = "source-contracts";
+const IMMUTABLE: Str = "tests/package/contend_strip/scope_keeps_the_immutable_fact.ves";
+const CELL: Str = "tests/package/contend_strip/scope_forgets_the_cells.ves";
+const REFINEMENT: Str = "E1599";
+const ROOT: Str = "/tmp";
+const SOURCE: Str = "src/main.ves";
+const EXTENSION: Str = ".ves";
+const JSON: Str = "--json";
+const NONE: Str = "[]\n";
+const TIMEOUT_MS: u64 = 45000;
+const CAPTURE_BYTES: u64 = 262144;
+const FAILED: u64 = 1;
+const MANIFEST: Str = "[package]\nname = \"@probe/contend-strip\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n\"@vesper-std/core\" = { version = \"^0.1\", path = \"";
+const CORE: Str = "/packages/vesper-std/core\" }\n";
+
+copy enum Expected {
+    Clean,
+    Decline,
+    Accepted,
+    Rejected,
+}
+
+const ARG_CHECK: Str = "check";
+const ARG_LOOM_TOML: Str = "Loom.toml";
+const ARG_SRC: Str = "src";
+const ARG_VESPER: Str = "VESPER";
+const ARG_VESPER_REPO: Str = "VESPER_REPO";
+
+fn join(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn agrees(expected: Expected, status: i64, in output: Slice[u8], in errors: Slice[u8]) -> bool {
+    match expected {
+        Expected::Clean => status == 0 && output.eq(in NONE.as_bytes()),
+        Expected::Decline =>
+            status != 0
+                && (find(in output, in DECLINE_REASON.as_bytes()) != Option::None
+                    || find(in errors, in DECLINE_REASON.as_bytes()) != Option::None),
+        Expected::Accepted => status == 0,
+        Expected::Rejected =>
+            status != 0
+                && (find(in output, in REFINEMENT.as_bytes()) != Option::None
+                    || find(in errors, in REFINEMENT.as_bytes()) != Option::None),
+    }
+}
+
+fn verify(in compiler: Str, in repo: Str, in file: Str, expected: Expected) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let json = match expected {
+        Expected::Clean => true,
+        _ => false,
+    };
+    if set_env(inout spec, in VERBOSE, in ENABLED) != Result::Ok(())
+        || add_arg(inout spec, in ARG_CHECK) != Result::Ok(())
+        || add_arg(inout spec, in file) != Result::Ok(())
+        || (json && add_arg(inout spec, in JSON) != Result::Ok(()))
+    {
+        discard(sink spec);
+        return false;
+    }
+    let response = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = response.completion {
+        if status.exited
+            && !response.truncated
+            && agrees(
+                expected,
+                status.code,
+                in response.stdout_bytes.as_slice(),
+                in response.stderr_bytes.as_slice(),
+            )
+        {
+            return true;
+        }
+    }
+    write_stderr(in file.as_bytes());
+    write_stderr(in response.stdout_bytes.as_slice());
+    write_stderr(in response.stderr_bytes.as_slice());
+    false
+}
+
+fn fixtures(in compiler: Str, in repo: Str, in path: Str, count: u64, expected: Expected) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let directory = join(in repo, in path);
+    let listing = list_dir(in directory.as_str());
+    let mut seen: u64 = 0;
+    for i in 0..entry_count(in listing) {
+        let name = match entry_path(in listing, i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if ends_with(in name.as_bytes(), in EXTENSION.as_bytes()) {
+            let file = join(in directory.as_str(), in name.as_str());
+            if !verify(in compiler, in repo, in file.as_str(), expected) {
+                return false;
+            }
+            seen = seen +% 1;
+        }
+    }
+    seen == count
+}
+
+fn check_scope(in compiler: Str, in repo: Str, in source: Str, expected: Expected) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        let mut manifest = String::new();
+        manifest.push_str(in MANIFEST);
+        manifest.push_str(in repo);
+        manifest.push_str(in CORE);
+        write(in join(in dir.as_str(), in ARG_LOOM_TOML).as_str(), in manifest.as_bytes());
+        create_dir_all(in join(in dir.as_str(), in ARG_SRC).as_str());
+        let contents = read(in join(in repo, in source).as_str());
+        write(in join(in dir.as_str(), in SOURCE).as_str(), in contents.as_slice());
+        verify(in compiler, in repo, in dir.as_str(), expected)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && ok
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let compiler = match var(in ARG_VESPER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in ARG_VESPER_REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let agrees = handle Fail[IoError] in {
+        fixtures(in compiler.as_str(), in repo.as_str(), in ACCEPT, ACCEPT_COUNT, Expected::Clean)
+            && fixtures(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in DECLINE,
+                DECLINE_COUNT,
+                Expected::Decline,
+            )
+            && check_scope(in compiler.as_str(), in repo.as_str(), in IMMUTABLE, Expected::Accepted)
+            && check_scope(in compiler.as_str(), in repo.as_str(), in CELL, Expected::Rejected)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if agrees { 0 } else { FAILED }
+}

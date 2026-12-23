@@ -35,6 +35,7 @@ use @vesper/check-data::util::{
     work_vectors,
 };
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
+use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
 use @vesper/preludes::{
     atomic_box_source,
     atomics_source,
@@ -64,7 +65,9 @@ use @vesper/sugar::driver::{
     plan_bootstrap_sugars,
     private_sugar_imports,
     public_helper,
+    with_linear_effects,
 };
+use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/vasm::{is_assembly_path, lower};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_error::ModuleError;
@@ -516,6 +519,8 @@ struct SysModuleSpec {
     path: ChunkSeq[u8],
     // The `c_sources` that provide a `link bundled` module's library.
     sources: ChunkSeq[ChunkSeq[u8]],
+    // Whether a package that depends on this one may import the module.
+    public: bool,
 }
 
 // The `c_sources` of the `[vsys.<name>]` table `name`, which may come before
@@ -530,6 +535,7 @@ struct ModuleSources {
 // empty when it declares none.
 struct MountedModule {
     pkg: u64,
+    public: bool,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -642,21 +648,21 @@ const MANIFEST_MODULES_SECTION: u8 = 4;
 const MANIFEST_MODULE_SECTION: u8 = 5;
 const MANIFEST_PATH_KEY: Str = "path";
 const MANIFEST_SOURCES_KEY: Str = "c_sources";
+const MANIFEST_VISIBILITY_KEY: Str = "visibility";
+const MANIFEST_PUBLIC: Str = "pub";
 const CLOSE_BRACKET: u8 = 93;
 const EQUALS_BYTE: u8 = 61;
 
-// The range of the quoted value of `path` in the inline table of
+// The range of the quoted value of `wanted` in the inline table of
 // `text[start..end]`, and whether it has one.
-fn inline_path(in text: Slice[u8], start: u64, end: u64) -> (u64, u64, bool) {
-    let key = MANIFEST_PATH_KEY.len();
+fn inline_value(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> (u64, u64, bool) {
+    let key = wanted.len();
     let mut at = start;
     loop {
         if at >= end {
             return (0, 0, false);
         }
-        if (at +% key) <= end
-            && eq_bytes(in text[at..(at +% key)], in MANIFEST_PATH_KEY.as_bytes())
-        {
+        if (at +% key) <= end && eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
             let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
             if equals < end {
                 let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
@@ -675,7 +681,7 @@ fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in pa
     let mut path_copy = ChunkSeq::new[u8]();
     path_copy.extend(in path);
     let sources = ChunkSeq::new[ChunkSeq[u8]]();
-    modules.push(SysModuleSpec { name: name_copy, path: path_copy, sources });
+    modules.push(SysModuleSpec { name: name_copy, path: path_copy, sources, public: false });
 }
 
 // Reads the `c_sources` list that starts at `from`, the `=` behind it, for the
@@ -738,11 +744,42 @@ fn attach_sources(
                     name: copy_bytes_seq(in module.name),
                     path: copy_bytes_seq(in module.path),
                     sources,
+                    public: module.public,
                 },
             );
         }
     }
     r#out
+}
+
+// `modules` with each one `public` names importable by dependents.
+fn publish_modules(
+    sink modules: ChunkSeq[SysModuleSpec],
+    in public: Slice[ChunkSeq[u8]],
+) -> ChunkSeq[SysModuleSpec] {
+    if public.is_empty() {
+        return modules;
+    }
+    let mut published = ChunkSeq::with_capacity[SysModuleSpec](modules.len());
+    for i in 0..modules.len() {
+        if let Option::Some(m) = modules.try_get(i) {
+            let mut exported = false;
+            for name in public {
+                if eq_bytes(in name.as_slice(), in m.name.as_slice()) {
+                    exported = true;
+                }
+            }
+            published.push(
+                SysModuleSpec {
+                    name: copy_bytes_seq(in m.name),
+                    path: copy_bytes_seq(in m.path),
+                    sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
+                    public: exported,
+                },
+            );
+        }
+    }
+    published
 }
 
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
@@ -756,6 +793,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut modules = ChunkSeq::new[SysModuleSpec]();
     let mut module_sources = ChunkSeq::new[ModuleSources]();
     let mut module_name = ChunkSeq::new[u8]();
+    let mut public_modules = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -826,7 +864,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 let (ka, kz) = trim_range(in text, la, eq);
                 if sec == MANIFEST_MODULES_SECTION {
                     // `name = { path = "..." }`.
-                    let (qa, qz, found) = inline_path(in text, eq +% 1, lz);
+                    let (qa, qz, found) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
                     if found {
                         push_module(inout modules, in text[ka..kz], in text[qa..qz]);
                     }
@@ -838,6 +876,17 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                             in text[ka..kz],
                             inout module_sources,
                         );
+                    }
+                    let (va, vz, visible) = inline_value(
+                        in text,
+                        eq +% 1,
+                        lz,
+                        MANIFEST_VISIBILITY_KEY,
+                    );
+                    if visible && eq_bytes(in text[va..vz], in MANIFEST_PUBLIC.as_bytes()) {
+                        let mut exported = ChunkSeq::new[u8]();
+                        exported.extend(in text[ka..kz]);
+                        public_modules.push(sink exported);
                     }
                 } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
                     let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
@@ -851,6 +900,11 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                         in module_name.as_slice(),
                         inout module_sources,
                     );
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_VISIBILITY_KEY.as_bytes()) {
+                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
+                    if ok && eq_bytes(in text[a..z], in MANIFEST_PUBLIC.as_bytes()) {
+                        public_modules.push(sink copy_bytes_seq(in module_name));
+                    }
                 }
             }
         } else if sec == 2 {
@@ -862,7 +916,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
-                let (pa, pz, found_path) = inline_path(in text, eq +% 1, lz);
+                let (pa, pz, found_path) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
                 if found_path {
                     let mut dn = ChunkSeq::new[u8]();
                     dn.extend(in text[da..dz]);
@@ -883,7 +937,8 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
         }
     }
     let mounted = attach_sources(in modules.as_slice(), in module_sources.as_slice());
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules: mounted }
+    let modules = publish_modules(sink mounted, in public_modules.as_slice());
+    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1056,6 +1111,7 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
                     name: copy_bytes_seq(in m.name),
                     path: copy_bytes_seq(in m.path),
                     sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
+                    public: m.public,
                 },
             );
         }
@@ -1110,6 +1166,7 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
     Option::Some(
         MountedModule {
             pkg,
+            public: spec.public,
             name: copy_bytes_seq(in spec.name),
             path: copy_bytes_seq(in spec.path),
             source: mount.declarations,
@@ -1159,6 +1216,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
         mounted.push(
             MountedModule {
                 pkg: module.pkg,
+                public: module.public,
                 name: copy_bytes_seq(in module.name),
                 path: copy_bytes_seq(in module.path),
                 source: copy_bytes_seq(in module.source),
@@ -1273,6 +1331,8 @@ struct ModEntry {
     // The file's length as the source map counts it: the text as read
     // (or its sugar expansion), without the derived conformances in `text`.
     rust_len: u64,
+    // Only its own package may import it.
+    package_private: bool,
 }
 
 fn module_entry(
@@ -1282,7 +1342,16 @@ fn module_entry(
     sink text: ChunkSeq[u8],
 ) -> ModEntry {
     let rust_len = text.len();
-    ModEntry { pkg, segs, file, text, rust_len, preflight: Atomic::new(0), inspect: false }
+    ModEntry {
+        pkg,
+        segs,
+        file,
+        text,
+        rust_len,
+        package_private: false,
+        preflight: Atomic::new(0),
+        inspect: false,
+    }
 }
 
 // Generated source with the trusted effect headers from the owning build plan.
@@ -1392,9 +1461,8 @@ fn add_generated_modules(
     }
     first_generated = mods.len();
     for module in generated {
-        let segs = match generated_segments(in module.path.as_bytes()) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        let Option::Some(segs) = generated_segments(in module.path.as_bytes()) else {
+            return false;
         };
         if generated_path_conflicts(in mods.as_slice(), in segs.as_slice())
             || codegen_source_problem(in module.source.as_str()) != Option::None
@@ -1498,11 +1566,8 @@ fn load_pkg_graph(
         Option::None => {},
     }
     let mpath = join_path(in norm.as_slice(), in "Loom.toml".as_bytes());
-    let mbytes = match try_read_file(in mpath.as_slice()) {
-        Option::Some(b) => b,
-        Option::None => {
-            return Option::None;
-        },
+    let Option::Some(mbytes) = try_read_file(in mpath.as_slice()) else {
+        return Option::None;
     };
     let manifest = parse_manifest(in mbytes.as_slice());
     let mut vsys_paths = ChunkSeq::new[ChunkSeq[u8]]();
@@ -1544,6 +1609,7 @@ fn load_pkg_graph(
                     name: copy_bytes_seq(in m.name),
                     path: join_path(in norm.as_slice(), in m.path.as_slice()),
                     sources: joined_paths(in norm.as_slice(), in m.sources.as_slice()),
+                    public: m.public,
                 },
             );
         }
@@ -1803,18 +1869,16 @@ fn include_call(in pkg_dir: Slice[u8], in s: Slice[u8], inout end: u64) -> Optio
         return Option::None;
     }
     let literal_end = string_literal_end(in s, j);
-    let path = match include_path(in s[j..literal_end]) {
-        Option::Some(p) => p,
-        Option::None => return Option::None,
+    let Option::Some(path) = include_path(in s[j..literal_end]) else {
+        return Option::None;
     };
     j = skip_spaces(in s, literal_end);
     if byte_at(in s, j) != 41 || j >= s.len() {
         return Option::None;
     }
     let file = join_path(in pkg_dir, in path.as_slice());
-    let contents = match try_read_file(in file.as_slice()) {
-        Option::Some(c) => c,
-        Option::None => return Option::None,
+    let Option::Some(contents) = try_read_file(in file.as_slice()) else {
+        return Option::None;
     };
     end = j +% 1;
     Option::Some(json_string(in contents.as_slice()))
@@ -2266,9 +2330,8 @@ fn attach_standard_imports(
     if !missing || (catalog.searched && catalog.path.is_empty()) {
         return true;
     }
-    let surface = match inspect_module_sugars(in source, false) {
-        Option::Some(surface) => surface,
-        Option::None => return true,
+    let Option::Some(surface) = inspect_module_sugars(in source, false) else {
+        return true;
     };
     if surface.imports.is_empty() {
         return true;
@@ -2284,7 +2347,7 @@ fn attach_standard_imports(
     };
     for span in surface.imports {
         let end = match standard_import_end(in source.as_slice(), span.target_start, span.end) {
-            Option::Some(value) => value,
+            Option::Some(end) => end,
             Option::None => continue,
         };
         let start = span.target_start;
@@ -2314,7 +2377,7 @@ fn attach_standard_imports(
             inout keys,
             inout pkgs,
         ) {
-            Option::Some(dep) => dep,
+            Option::Some(dependency) => dependency,
             Option::None => continue,
         };
         // Native library inputs were resolved before encoding. Require any
@@ -2445,9 +2508,8 @@ fn load_imported_submodule(
     if known_file(in index, in sub.path.as_slice()) {
         return;
     }
-    let text = match try_read_file(in sub.path.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return,
+    let Option::Some(text) = try_read_file(in sub.path.as_slice()) else {
+        return;
     };
     let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut name = ChunkSeq::new[u8]();
@@ -3934,14 +3996,13 @@ fn scan_dir_mods(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
 ) eff [Ffi[StdFs]] {
-    let entries = match try_list_dir(in dir) {
-        Option::Some(e) => e,
-        Option::None => return,
+    let Option::Some(entries) = try_list_dir(in dir) else {
+        return;
     };
     let n = entry_count(in entries);
     for i in 0..n {
         let nm = match entry_path(in entries, i) {
-            Option::Some(s) => s,
+            Option::Some(nm) => nm,
             Option::None => continue,
         };
         let nb = nm.as_bytes();
@@ -4062,6 +4123,11 @@ pub fn package_graph_vsys_paths(in root_dir: Slice[u8]) -> Option[ChunkSeq[Chunk
 
 pub fn lint_has_descriptors(in discovered: Option[PackageGraph]) -> Option[bool] {
     if let Option::Some(graph) = discovered {
+        for module in graph.mounted.as_slice() {
+            if !module.library.is_empty() {
+                return Option::Some(true);
+            }
+        }
         for pkg in graph.packages.as_slice() {
             if !pkg.vsys_paths.is_empty() {
                 return Option::Some(true);
@@ -4266,13 +4332,12 @@ fn collect_overrides(
 ) eff [Ffi[StdFs]] {
     let base = join_path(in root, in OVERRIDE_DIR.as_bytes());
     let dir = join_path(in base.as_slice(), in pkg.name.as_slice());
-    let entries = match try_list_dir(in dir.as_slice()) {
-        Option::Some(e) => e,
-        Option::None => return,
+    let Option::Some(entries) = try_list_dir(in dir.as_slice()) else {
+        return;
     };
     for i in 0..entry_count(in entries) {
         let nm = match entry_path(in entries, i) {
-            Option::Some(s) => s,
+            Option::Some(nm) => nm,
             Option::None => continue,
         };
         let nb = nm.as_bytes();
@@ -4821,6 +4886,7 @@ fn add_sys_modules(
         head.extend(in SYS_SEGMENT.as_bytes());
         segs.push(sink head);
         segs.push(sink copy_bytes_seq(in module.name));
+        let before = mods.len();
         collect_mod_files(
             inout index,
             pkg_idx,
@@ -4833,6 +4899,11 @@ fn add_sys_modules(
             inout files,
             inout mods,
         );
+        if !module.public && mods.len() > before {
+            if let Option::Some(entry) = mods.try_get_mut(before) {
+                entry.package_private = true;
+            }
+        }
     }
 }
 
@@ -5436,13 +5507,16 @@ fn expand_caller(
     in mods: Slice[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
+    in effects: EffectNames,
     bounded: bool,
 ) -> Option[Expansion] {
     if let Option::Some(source) = mods.try_get(module) {
         if bounded && source.text.len() > WORKER_SOURCE_LIMIT {
             return Option::None;
         }
-        let plan = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
+        let planned = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
+        let linear = imported_linear_effects(in effects, in source.text.as_slice());
+        let plan = with_linear_effects(sink planned, sink linear);
         let mark = stage2_heap_mark();
         match expand_bootstrap_module(in source.text, in plan) {
             Result::Ok(expanded) => return Option::Some(Expansion::SimpleExpansion(expanded)),
@@ -5473,6 +5547,7 @@ fn expand_graph_module(
     in mods: ChunkSeq[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
+    in effects: EffectNames,
     in spans: ChunkSeq[BootstrapDeclarationRange],
     inout sugar_policy_words: ChunkSeq[u64],
     inout sugar_scopes: ChunkSeq[u8],
@@ -5484,8 +5559,14 @@ fn expand_graph_module(
     };
     let expanded = match candidate {
         Option::Some(value) => value,
-        Option::None =>
-            expand_caller(module, in mods.as_slice(), in bindings, in catalogue, false)?,
+        Option::None => expand_caller(
+            module,
+            in mods.as_slice(),
+            in bindings,
+            in catalogue,
+            in effects,
+            false,
+        )?,
     };
     let mut expanded = match expanded {
         Expansion::SimpleExpansion(output) => return Option::Some(output),
@@ -5578,9 +5659,8 @@ fn expand_graph_module(
         sugar_policy_words.push(module);
         sugar_policy_words.push(authors.len());
         for i in 0..authors.len() {
-            let definition = match authors.try_get(i) {
-                Option::Some(definition) => definition,
-                Option::None => return Option::None,
+            let Option::Some(definition) = authors.try_get(i) else {
+                return Option::None;
             };
             match catalogue.try_get(definition) {
                 Option::Some(entry) => sugar_policy_words.push(entry.module_index),
@@ -6087,6 +6167,13 @@ copy struct SugarUse {
     shadowed: bool,
 }
 
+const SUGAR_MODULE_SOURCE_SLACK_BYTES: u64 = 65536;
+const SUGAR_MODULE_MAPPINGS_RESERVE: u64 = 16384;
+const SUGAR_MODULE_EXTRA_RESERVE: u64 = 4096;
+const SUGAR_MODULE_POLICY_RESERVE: u64 = 2048;
+const SUGAR_MODULE_SCOPES_RESERVE: u64 = 16384;
+const SUGAR_SCOPE_HEADER_BYTES: u64 = 8;
+
 fn sugar_use(in sources: Slice[SugarUse], i: u64) -> SugarUse {
     sources.try_get(i).unwrap_or(SugarUse { surface: false, imported: false, shadowed: false })
 }
@@ -6291,30 +6378,84 @@ fn prepare_sugar_graph_in_scratch(
                 }
             }
             let mut pending = ChunkSeq::new[Option[Expansion]]();
+            let mut effects = effect_names();
+            for module in 0..mods.len() {
+                if let Option::Some(source) = mods.try_get(module) {
+                    add_effect_names(inout effects, in source.text.as_slice());
+                }
+            }
             for module in 0..mods.len() {
                 let flags = sugar_use(in uses.as_slice(), module);
                 if flags.surface && flags.imported {
-                    let mut extra = ChunkSeq::new[u8]();
-                    let expanded = match scopes.try_get(module) {
-                        Option::Some(bindings) => expand_graph_module(
-                            module,
-                            inout pending,
-                            in pkgs,
-                            in mods,
-                            in bindings,
-                            in catalogue,
-                            in declaration_spans,
-                            inout sugar_policy_words,
-                            inout sugar_scopes,
-                            inout extra,
-                        )?,
+                    let source_len = match mods.try_get(module) {
+                        Option::Some(source) => source.text.len(),
                         Option::None => return Option::None,
                     };
+                    let reserve_source = source_len *% 2 +% SUGAR_MODULE_SOURCE_SLACK_BYTES;
+                    let mut kept_source = ChunkSeq::with_capacity[u8](reserve_source);
+                    let mut kept_mappings = ChunkSeq::with_capacity[u64](
+                        SUGAR_MODULE_MAPPINGS_RESERVE,
+                    );
+                    let mut extra = ChunkSeq::with_capacity[u8](SUGAR_MODULE_EXTRA_RESERVE);
+                    let mut mod_policy = ChunkSeq::with_capacity[u64](SUGAR_MODULE_POLICY_RESERVE);
+                    let mut mod_scopes = ChunkSeq::with_capacity[u8](SUGAR_MODULE_SCOPES_RESERVE);
+                    let mod_mark = stage2_heap_mark();
+                    let expanded = match scopes.try_get(module) {
+                        Option::Some(bindings) =>
+                            match expand_graph_module(
+                                module,
+                                inout pending,
+                                in pkgs,
+                                in mods,
+                                in bindings,
+                                in catalogue,
+                                in effects,
+                                in declaration_spans,
+                                inout mod_policy,
+                                inout mod_scopes,
+                                inout extra,
+                            )
+                        {
+                            Option::Some(expanded) => expanded,
+                            Option::None => {
+                                if mod_mark != 0 {
+                                    stage2_heap_reset(mod_mark);
+                                }
+                                return Option::None;
+                            },
+                        },
+                        Option::None => return Option::None,
+                    };
+                    kept_source.extend(in expanded.source.as_slice());
+                    kept_mappings.extend(in expanded.mappings.as_slice());
+                    if mod_mark != 0
+                        && kept_source.len() <= reserve_source
+                        && kept_mappings.len() <= SUGAR_MODULE_MAPPINGS_RESERVE
+                        && extra.len() <= SUGAR_MODULE_EXTRA_RESERVE
+                        && mod_policy.len() <= SUGAR_MODULE_POLICY_RESERVE
+                        && mod_scopes.len() <= SUGAR_MODULE_SCOPES_RESERVE
+                    {
+                        stage2_heap_reset(mod_mark);
+                    }
+                    sugar_policy_words.extend(in mod_policy.as_slice());
+                    if mod_scopes.len() > SUGAR_SCOPE_HEADER_BYTES {
+                        let prev = sugar_scopes.try_read_u64_le(0).unwrap_or(0);
+                        if prev == 0 {
+                            put_u64(inout sugar_scopes, 0);
+                        }
+                        let _ = sugar_scopes.try_write_u64_le(
+                            0,
+                            prev +% mod_scopes.try_read_u64_le(0).unwrap_or(0),
+                        );
+                        for i in SUGAR_SCOPE_HEADER_BYTES..mod_scopes.len() {
+                            sugar_scopes.push(mod_scopes.try_get(i).unwrap_or(0));
+                        }
+                    }
                     match mods.try_get_mut(module) {
                         Option::Some(source) => {
                             copy_bootstrap_mappings(
                                 source.file,
-                                in expanded.mappings.as_slice(),
+                                in kept_mappings.as_slice(),
                                 inout source_segments,
                             );
                             // The source map holds the expansion in place of
@@ -6322,7 +6463,7 @@ fn prepare_sugar_graph_in_scratch(
                             // its list), so the file's length is the expanded
                             // length without the derived tail.
                             let tail = source.text.len() -% source.rust_len;
-                            source.text = expanded.source;
+                            source.text = kept_source;
                             source.rust_len = source.text.len() -% tail;
                             source.text.extend(in extra.as_slice());
                         },
@@ -6450,7 +6591,11 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                put_u64(inout r#out, m.pkg);
+                if m.package_private {
+                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
+                } else {
+                    put_u64(inout r#out, m.pkg);
+                }
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {
@@ -6978,13 +7123,12 @@ test {
         {
             return false;
         }
-        let policies = match decode(
+        let Option::Some(policies) = decode(
             in meta.sugar_policy_words.as_slice(),
             meta.file_base.len(),
             2,
-        ) {
-            Option::Some(policies) => policies,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         if policies.regions.len() != 1 {
             return false;
@@ -6995,12 +7139,11 @@ test {
     }
 
     fn test_full_expansion_expands_a_module_calling_its_own_sugar() -> bool {
-        let bytes = match fixture_graph_calling(
+        let Option::Some(bytes) = fixture_graph_calling(
             in "sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } } } pub fn main() -> u64 { let x: u64 = 21; twice x {} }",
             in "pub fn unused() -> u64 { 0 }",
-        ) {
-            Option::Some(bytes) => bytes,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         let assembly = assembly_begin_bytes(in bytes.as_slice());
         assembly_parse_errors(in assembly) == 0
@@ -7009,12 +7152,11 @@ test {
     fn test_policy_resolves_effect_names_in_the_author_module() -> bool {
         // Keep this scope regression below the unit evaluator's budget:
         // the expansion wire is exercised by the imported-template test.
-        let bytes = match fixture_graph_calling(
+        let Option::Some(bytes) = fixture_graph_calling(
             in "linear effect Audit { fn from_caller(); }",
             in "linear effect Audit { fn from_author(); }",
-        ) {
-            Option::Some(bytes) => bytes,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         let mut assembly = assembly_begin_bytes(in bytes.as_slice());
         if assembly_parse_errors(in assembly) != 0 {
@@ -7049,21 +7191,18 @@ test {
     ) -> Option[String] {
         let source = lower_source(in "fn __fixture() eff [Audit] {}");
         let mut ast = source.ast;
-        let f = match ast.fns.get(idx_from_raw[FnNode](0)) {
-            Option::Some(f) => f,
-            Option::None => return Option::None,
+        let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](0)) else {
+            return Option::None;
         };
         if !resolve_sugar_effect_row(inout assembly, module, inout ast, f.effects) {
             return Option::None;
         }
-        let row = match ast.effects.get(idx_from_raw[EffectsNode](f.effects)) {
-            Option::Some(row) => row,
-            Option::None => return Option::None,
+        let Option::Some(row) = ast.effects.get(idx_from_raw[EffectsNode](f.effects)) else {
+            return Option::None;
         };
         let item = list_at(in ast, row.instances, 0);
-        let effect = match ast.effect_nodes.get(idx_from_raw[EffectNode](item)) {
-            Option::Some(effect) => effect,
-            Option::None => return Option::None,
+        let Option::Some(effect) = ast.effect_nodes.get(idx_from_raw[EffectNode](item)) else {
+            return Option::None;
         };
         let mut name = String::new();
         if ast.names.resolve_into(symbol_from_id(effect.name), inout name) {
@@ -7074,12 +7213,11 @@ test {
     }
 
     fn test_imported_scalar_tag_reaches_stage2_assembly() -> bool {
-        let bytes = match fixture_graph(
+        let Option::Some(bytes) = fixture_graph(
             in "pub sugar word: tag { rule (word{ from $n:expr; width $w:expr }) => { { let r#out: u64 = $n; let width: u64 = $w; let answer = wrapping_shr_u64(r#out, wrapping_u32(width)); if answer == 42 { answer } else { 0 } } } }",
             false,
-        ) {
-            Option::Some(bytes) => bytes,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         let mut assembly = assembly_begin_bytes(in bytes.as_slice());
         let parse_clean = assembly_parse_errors(in assembly) == 0;
@@ -7103,12 +7241,11 @@ test {
     }
 
     fn test_imported_scalar_tag_keeps_its_precedence() -> bool {
-        let bytes = match fixture_graph_calling(
+        let Option::Some(bytes) = fixture_graph_calling(
             in "use @fixture/dep::yes as renamed; pub fn main() -> bool { renamed{} && false }",
             in "pub sugar yes: tag { rule (yes{}) => { true || false } }",
-        ) {
-            Option::Some(bytes) => bytes,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         // The expanded caller without spaces: `(true||false)&&false`.
         let space: u8 = 32;

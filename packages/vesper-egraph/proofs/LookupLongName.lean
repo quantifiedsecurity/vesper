@@ -113,10 +113,22 @@ theorem lower_settles (base : SpellingPass) (b : Array UInt8) (p n w : UInt64) :
   obtain ⟨a, test⟩ := spelling_read base b "test_case".toUTF8.data p
   obtain ⟨c, fromBits⟩ := spelling_read base b "from_bits".toUTF8.data p
   obtain ⟨d, tile⟩ := spelling_read base b "load_tile_vec".toUTF8.data p
+  obtain ⟨e, fuzz⟩ := spelling_read base b "fuzz_prop".toUTF8.data p
+  obtain ⟨g, capability⟩ := spelling_read base b "capability".toUTF8.data p
   apply settles_shift 1
-  refine ⟨max a (max c d), fun m ge => ?_⟩
+  refine ⟨max a (max c (max d (max e g))), fun m ge => ?_⟩
   simp only [openLower, «lower_word$fuel», Id.run, pure, test m (by omega), fromBits m (by omega),
-    tile m (by omega), Option.bind_eq_bind, Option.bind_some]
+    tile m (by omega), fuzz m (by omega), capability m (by omega), Option.bind_eq_bind,
+    Option.bind_some, ← apply_ite some]
+
+theorem upper_settles (base : SpellingPass) (b : Array UInt8) (p n w : UInt64) :
+    Settles (fun m => «upper_word$fuel» (m := Option) m b p n w)
+      (openUpper (spellingRead base) b p n w) := by
+  obtain ⟨a, test⟩ := spelling_read base b "Arbitrary".toUTF8.data p
+  apply settles_shift 1
+  refine ⟨a, fun m ge => ?_⟩
+  simp only [openUpper, «upper_word$fuel», Id.run, pure, test m ge, Option.bind_eq_bind,
+    Option.bind_some]
   repeat' first | rfl | split
 
 abbrev NamePass := UInt64 → UInt64 → UInt64 → Array UInt8 → UInt64 → UInt64
@@ -267,6 +279,7 @@ theorem intern_complete (seed : NameSeeds) (t : Tokens) (count : Nat) (b : Array
   exact intern_settles (emittedCalls seed) seed.move t bits b p stop w kind ready
     (by unfold maxSlotBits at small; omega) (managed_id managed bound) agree
     (lower_settles seed.equal b p (stop-p) w)
+    (upper_settles seed.equal b p (stop-p) w)
     (fun tag long => symbol_compare seed.bytes seed.compare t b tag p (stop-p) long)
     (fun _ => hash_read seed.bytes seed.hash b p stop w room)
 

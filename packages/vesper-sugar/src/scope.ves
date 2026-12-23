@@ -874,19 +874,109 @@ fn type_text(inout r#out: ChunkSeq[u8], in ast: Ast, ty: u32) {
 
 // ---------------------------------------------------------------- ambient
 
-// `ambient(source, call)`: the caller's Fail payload types (texts, each closed by
-// a 0 byte in `rows`) and its result type (text, whether it is a source
-// type, whether it is named Option).
+// `ambient(source, call)`: the caller's Fail payload types and optional labels
+// (texts, each closed by a 0 byte in `rows` / `row_labels`), interceptable
+// user abortive effects (`user_*`), and its result type (text, whether it is a
+// source type, whether it is named Option).
 struct Amb {
     scratch: WorkVectors,
     rows: ChunkSeq[u8],
+    row_labels: ChunkSeq[u8],
     row_count: u64,
+    unlabelled_fail_count: u64,
+    user_headers: ChunkSeq[u8],
+    user_quals: ChunkSeq[u8],
+    user_op_counts: ChunkSeq[u64],
+    user_op_names: ChunkSeq[u8],
+    user_op_arities: ChunkSeq[u64],
+    user_op_never: ChunkSeq[u64],
+    user_count: u64,
     result: ChunkSeq[u8],
     result_is_source: bool,
     result_is_option: bool,
 }
 
-fn has_row(in rows: ChunkSeq[u8], in row: ChunkSeq[u8]) -> bool {
+fn push_u64_dec(inout r#out: ChunkSeq[u8], n: u64) {
+    if n >= 10 {
+        push_u64_dec(inout r#out, n / 10);
+    }
+    r#out.push(wrapping_u8(add(48, n % 10)));
+}
+
+fn has_fail_row(
+    in rows: ChunkSeq[u8],
+    in labels: ChunkSeq[u8],
+    in row: ChunkSeq[u8],
+    in label: ChunkSeq[u8],
+) -> bool {
+    let mut rat: u64 = 0;
+    let mut lat: u64 = 0;
+    loop {
+        if rat >= rows.len() || lat >= labels.len() {
+            return false;
+        }
+        let mut rend = rat;
+        loop {
+            if rend >= rows.len() || b8(in rows, rend) == 0 {
+                break;
+            }
+            rend = inc(rend);
+        }
+        let mut lend = lat;
+        loop {
+            if lend >= labels.len() || b8(in labels, lend) == 0 {
+                break;
+            }
+            lend = inc(lend);
+        }
+        if sub(rend, rat) == row.len() && sub(lend, lat) == label.len() {
+            let mut same = true;
+            for j in 0..row.len() {
+                if b8(in rows, add(rat, j)) != b8(in row, j) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                for j in 0..label.len() {
+                    if b8(in labels, add(lat, j)) != b8(in label, j) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same {
+                return true;
+            }
+        }
+        rat = inc(rend);
+        lat = inc(lend);
+    }
+}
+
+fn zstr_at(in buf: ChunkSeq[u8], idx: u64) -> (u64, u64) {
+    let mut at: u64 = 0;
+    let mut cur: u64 = 0;
+    loop {
+        let mut end = at;
+        loop {
+            if end >= buf.len() || b8(in buf, end) == 0 {
+                break;
+            }
+            end = inc(end);
+        }
+        if cur == idx {
+            return (at, end);
+        }
+        if end >= buf.len() {
+            return (buf.len(), buf.len());
+        }
+        at = inc(end);
+        cur = inc(cur);
+    }
+}
+
+pub fn has_row(in rows: ChunkSeq[u8], in row: ChunkSeq[u8]) -> bool {
     let mut at: u64 = 0;
     loop {
         if at >= rows.len() {
@@ -917,6 +1007,7 @@ fn has_row(in rows: ChunkSeq[u8], in row: ChunkSeq[u8]) -> bool {
 
 fn ambient(
     in source: ChunkSeq[u8],
+    in foreign_linear: ChunkSeq[u8],
     call_start: u64,
     call_end: u64,
     inout amb.{
@@ -927,7 +1018,16 @@ fn ambient(
         rows,
         scratch.bytes,
         scratch.ids,
-        scratch.words
+        scratch.words,
+        row_labels,
+        unlabelled_fail_count,
+        user_count,
+        user_headers,
+        user_op_arities,
+        user_op_counts,
+        user_op_names,
+        user_op_never,
+        user_quals
     }: Amb,
 ) -> Sc {
     let text = match String::from_utf8(in source.as_slice()) {
@@ -1111,9 +1211,7 @@ fn ambient(
         }
     }
     return_vector[u64](inout amb.scratch.words, sink frames);
-    if tail != none() {
-        return sc_err(in "an exit-aware scope requires concrete effect rows".as_bytes());
-    }
+    let _ = tail;
     for i in 0..instances.len() {
         let effect_index = match instances.try_get(i) {
             Option::Some(raw_effect) => raw_effect,
@@ -1121,11 +1219,6 @@ fn ambient(
         };
         let effect = effect_of(in ast, effect_index);
         if name_is(in ast, effect.name, in "Fail".as_bytes()) {
-            if effect.label != none() {
-                return sc_err(
-                    in "exit-aware scope cannot intercept a labelled Fail capability".as_bytes()
-                );
-            }
             if list_len(in ast, effect.args) != 1 {
                 return sc_err(in "expected Fail with one error type".as_bytes());
             }
@@ -1137,11 +1230,21 @@ fn ambient(
             }
             let mut payload = take_vector[u8](inout amb.scratch.bytes);
             type_text(inout payload, in ast, arg);
-            if !has_row(in amb.rows, in payload) {
+            let mut label_text = take_vector[u8](inout amb.scratch.bytes);
+            if effect.label != none() {
+                push_name(inout label_text, in ast, effect.label);
+            }
+            if !has_fail_row(in amb.rows, in amb.row_labels, in payload, in label_text) {
                 amb.rows.extend(in payload.as_slice());
                 amb.rows.push(0);
+                amb.row_labels.extend(in label_text.as_slice());
+                amb.row_labels.push(0);
                 amb.row_count = inc(amb.row_count);
+                if label_text.is_empty() {
+                    amb.unlabelled_fail_count = inc(amb.unlabelled_fail_count);
+                }
             }
+            return_vector[u8](inout amb.scratch.bytes, sink label_text);
             return_vector[u8](inout amb.scratch.bytes, sink payload);
         } else if name_is(in ast, effect.name, in "ConstTime".as_bytes())
             || name_is(in ast, effect.name, in "Realtime".as_bytes())
@@ -1161,15 +1264,130 @@ fn ambient(
                 }
             }
             if !is_linear {
-                let mut message = take_vector[u8](inout amb.scratch.bytes);
-                message.extend(
-                    in "exit-aware scope cannot relay potentially abortive effect `".as_bytes()
-                );
-                push_name(inout message, in ast, effect.name);
-                message.push(96);
-                let diagnostic = sc_err_seq(in message);
-                return_vector[u8](inout amb.scratch.bytes, sink message);
-                return diagnostic;
+                let mut name = ChunkSeq::new[u8]();
+                push_name(inout name, in ast, effect.name);
+                is_linear = has_row(in foreign_linear, in name);
+            }
+            if !is_linear {
+                // Intercept a module-declared effect whose operations all return
+                // `Never`, so cleanup runs before the operation is performed
+                // again. A handler can also abort an operation that returns a
+                // value, which would skip the cleanup, so an effect with one is
+                // refused below.
+                let mut relayed = false;
+                let mut decl_ops: u32 = 0;
+                let mut found_decl = false;
+                for item_index in 0..ast.m_items.len() {
+                    let item = item_of(in ast, item_index);
+                    if item.kind == 3 {
+                        let effect_decl = ast.effect_decls.get_or(
+                            idx_from_raw[EffectDeclNode](item.node),
+                            EffectDeclNode {
+                                name: none(),
+                                linear: false,
+                                generics: 0,
+                                ops: 0,
+                                start: 0,
+                                end: 0,
+                            },
+                        );
+                        if effect_decl.name == effect.name {
+                            decl_ops = effect_decl.ops;
+                            found_decl = true;
+                            break;
+                        }
+                    }
+                }
+                if found_decl {
+                    let op_count = list_len(in ast, decl_ops);
+                    let mut never_count: u64 = 0;
+                    for op_i in 0..op_count {
+                        let op_fn = fn_of(in ast, list_at(in ast, decl_ops, op_i));
+                        if op_fn.result != none()
+                            && type_at(in ast, op_fn.result).kind == 1
+                            && name_is(
+                                in ast,
+                                type_at(in ast, op_fn.result).a,
+                                in "Never".as_bytes(),
+                            )
+                        {
+                            never_count = inc(never_count);
+                        }
+                    }
+                    if never_count > 0 && never_count == op_count {
+                        let arg_count = list_len(in ast, effect.args);
+                        let mut args_ok = true;
+                        for ai in 0..arg_count {
+                            if !source_ok(in ast, list_at(in ast, effect.args, ai)) {
+                                args_ok = false;
+                                break;
+                            }
+                        }
+                        if args_ok {
+                            relayed = true;
+                            let mut header = take_vector[u8](inout amb.scratch.bytes);
+                            if effect.label != none() {
+                                push_name(inout header, in ast, effect.label);
+                                header.extend(in ": ".as_bytes());
+                            }
+                            push_name(inout header, in ast, effect.name);
+                            if arg_count != 0 {
+                                header.push(91);
+                                for ai in 0..arg_count {
+                                    if ai != 0 {
+                                        header.extend(in ", ".as_bytes());
+                                    }
+                                    type_text(
+                                        inout header,
+                                        in ast,
+                                        list_at(in ast, effect.args, ai),
+                                    );
+                                }
+                                header.push(93);
+                            }
+                            if !has_row(in amb.user_headers, in header) {
+                                amb.user_headers.extend(in header.as_slice());
+                                amb.user_headers.push(0);
+                                if effect.label != none() {
+                                    push_name(inout amb.user_quals, in ast, effect.label);
+                                    amb.user_quals.push(46);
+                                } else {
+                                    push_name(inout amb.user_quals, in ast, effect.name);
+                                    amb.user_quals.extend(in "::".as_bytes());
+                                }
+                                amb.user_quals.push(0);
+                                amb.user_op_counts.push(op_count);
+                                for op_i in 0..op_count {
+                                    let op_fn = fn_of(in ast, list_at(in ast, decl_ops, op_i));
+                                    push_name(inout amb.user_op_names, in ast, op_fn.name);
+                                    amb.user_op_names.push(0);
+                                    amb.user_op_arities.push(list_len(in ast, op_fn.params));
+                                    let is_never = op_fn.result != none()
+                                        && type_at(in ast, op_fn.result).kind == 1
+                                        && name_is(
+                                            in ast,
+                                            type_at(in ast, op_fn.result).a,
+                                            in "Never".as_bytes(),
+                                        );
+                                    amb.user_op_never.push(if is_never { 1 } else { 0 });
+                                }
+                                amb.user_count = inc(amb.user_count);
+                            }
+                            return_vector[u8](inout amb.scratch.bytes, sink header);
+                        }
+                    }
+                }
+                if !relayed {
+                    let mut message = take_vector[u8](inout amb.scratch.bytes);
+                    message.extend(
+                        in "exit-aware scope cannot relay potentially abortive effect `".as_bytes()
+                    );
+                    push_name(inout message, in ast, effect.name);
+                    message.push(96);
+                    let diagnostic = sc_err_seq(in message);
+                    return_vector[u8](inout amb.scratch.bytes, sink message);
+                    return diagnostic;
+                }
             }
         }
     }
@@ -1405,11 +1623,14 @@ fn exit_known(in kinds: ChunkSeq[u64], exit: u64) -> u64 {
     NONE
 }
 
-// `lower(r, captures, source, call, mark, max)`.
+// `lower(r, captures, source, call, mark, max)`. `foreign_linear` names the
+// `linear` effects that `source` imports, each closed by a 0 byte: `source`
+// declares only its own.
 pub fn lower(
     inout rendered.{holes, origins, places, scratch.bytes, scratch.words, text}: Rd,
     in caps: Caps,
     in source: ChunkSeq[u8],
+    in foreign_linear: ChunkSeq[u8],
     call_start: u64,
     call_end: u64,
     in mark: ChunkSeq[u8],
@@ -1528,12 +1749,21 @@ pub fn lower(
     let mut amb = Amb {
         scratch: work_vectors(),
         rows: ChunkSeq::new[u8](),
+        row_labels: ChunkSeq::new[u8](),
         row_count: 0,
+        unlabelled_fail_count: 0,
+        user_headers: ChunkSeq::new[u8](),
+        user_quals: ChunkSeq::new[u8](),
+        user_op_counts: ChunkSeq::new[u64](),
+        user_op_names: ChunkSeq::new[u8](),
+        user_op_arities: ChunkSeq::new[u64](),
+        user_op_never: ChunkSeq::new[u64](),
+        user_count: 0,
         result: ChunkSeq::new[u8](),
         result_is_source: false,
         result_is_option: false,
     };
-    let ambient_sc = ambient(in source, call_start, call_end, inout amb);
+    let ambient_sc = ambient(in source, in foreign_linear, call_start, call_end, inout amb);
     if ambient_sc.failed {
         return ambient_sc;
     }
@@ -1587,7 +1817,14 @@ pub fn lower(
     let mut at: u64 = 0;
     for fail_row in 0..amb.row_count {
         fail_payload_starts.push(at);
-        cat(inout head, in "handle Fail[");
+        cat(inout head, in "handle ");
+        let (ls, le) = zstr_at(in amb.row_labels, fail_row);
+        if ls < le {
+            let labels_slice = amb.row_labels.as_slice();
+            head.extend(in labels_slice[ls..le]);
+            cat(inout head, in ": ");
+        }
+        cat(inout head, in "Fail[");
         loop {
             let byte = b8(in amb.rows, at);
             at = inc(at);
@@ -1598,6 +1835,13 @@ pub fn lower(
         }
         cat(inout head, in "] in { ");
     }
+    for u in 0..amb.user_count {
+        let (hs, he) = zstr_at(in amb.user_headers, u);
+        let headers_slice = amb.user_headers.as_slice();
+        cat(inout head, in "handle ");
+        head.extend(in headers_slice[hs..he]);
+        cat(inout head, in " in { ");
+    }
     if kind_count > 1 {
         cat(inout head, in "loop { let ");
         cat_seq(inout head, in value);
@@ -1606,6 +1850,91 @@ pub fn lower(
         let encoded = encode(0, kind_count, in value);
         cat_seq(inout foot, in encoded);
         cat(inout foot, in "; }");
+    }
+    // Close user effect handlers from innermost to outermost.
+    let mut u_rev = amb.user_count;
+    loop {
+        if u_rev == 0 {
+            break;
+        }
+        u_rev = sub(u_rev, 1);
+        let mut op_base: u64 = 0;
+        for prev_u in 0..u_rev {
+            op_base = add(op_base, w64(in amb.user_op_counts, prev_u));
+        }
+        let op_count = w64(in amb.user_op_counts, u_rev);
+        let mut never_count: u64 = 0;
+        for op_i in 0..op_count {
+            if w64(in amb.user_op_never, add(op_base, op_i)) != 0 {
+                never_count = inc(never_count);
+            }
+        }
+        let (qs, qe) = zstr_at(in amb.user_quals, u_rev);
+        let quals_slice = amb.user_quals.as_slice();
+        cat(inout foot, in " } with { return ");
+        cat_seq(inout foot, in value);
+        cat(inout foot, in " => Result::Ok(");
+        cat_seq(inout foot, in value);
+        cat(inout foot, in "), ");
+        let mut never_idx: u64 = 0;
+        for op_i in 0..op_count {
+            let flat_op = add(op_base, op_i);
+            let (os, oe) = zstr_at(in amb.user_op_names, flat_op);
+            let op_names_slice = amb.user_op_names.as_slice();
+            let arity = w64(in amb.user_op_arities, flat_op);
+            let is_never = w64(in amb.user_op_never, flat_op) != 0;
+            foot.extend(in op_names_slice[os..oe]);
+            cat(inout foot, in "(");
+            for p in 0..arity {
+                cat_seq(inout foot, in mark);
+                cat(inout foot, in "p");
+                push_u64_dec(inout foot, p);
+                cat(inout foot, in ", ");
+            }
+            if is_never {
+                cat(inout foot, in "_) => Result::Err(");
+                let mut leaf = ChunkSeq::new[u8]();
+                if arity == 0 {
+                    cat(inout leaf, in "()");
+                } else if arity == 1 {
+                    cat_seq(inout leaf, in mark);
+                    cat(inout leaf, in "p0");
+                } else {
+                    cat(inout leaf, in "(");
+                    for p in 0..arity {
+                        if p != 0 {
+                            cat(inout leaf, in ", ");
+                        }
+                        cat_seq(inout leaf, in mark);
+                        cat(inout leaf, in "p");
+                        push_u64_dec(inout leaf, p);
+                    }
+                    cat(inout leaf, in ")");
+                }
+                let encoded_op = encode(never_idx, never_count, in leaf);
+                cat_seq(inout foot, in encoded_op);
+                cat(inout foot, in "), ");
+                never_idx = inc(never_idx);
+            } else {
+                cat_seq(inout foot, in mark);
+                cat(inout foot, in "k) => ");
+                cat_seq(inout foot, in mark);
+                cat(inout foot, in "k(");
+                foot.extend(in quals_slice[qs..qe]);
+                foot.extend(in op_names_slice[os..oe]);
+                cat(inout foot, in "(");
+                for p in 0..arity {
+                    if p != 0 {
+                        cat(inout foot, in ", ");
+                    }
+                    cat_seq(inout foot, in mark);
+                    cat(inout foot, in "p");
+                    push_u64_dec(inout foot, p);
+                }
+                cat(inout foot, in ")), ");
+            }
+        }
+        cat(inout foot, in "}");
     }
     for fail_row in 0..amb.row_count {
         cat(inout foot, in " } with { return ");
@@ -1739,8 +2068,67 @@ pub fn lower(
         result = text;
     }
     return_vector[u64](inout rendered.scratch.words, sink kinds);
-    let mut payload_end = amb.rows.len();
-    for fail_wrap in 0..amb.row_count {
+    // Unwrap user effect handlers from innermost to outermost.
+    let mut u_disp = amb.user_count;
+    loop {
+        if u_disp == 0 {
+            break;
+        }
+        u_disp = sub(u_disp, 1);
+        let mut op_base: u64 = 0;
+        for prev_u in 0..u_disp {
+            op_base = add(op_base, w64(in amb.user_op_counts, prev_u));
+        }
+        let op_count = w64(in amb.user_op_counts, u_disp);
+        let mut never_ops = ChunkSeq::new[u64]();
+        for op_i in 0..op_count {
+            if w64(in amb.user_op_never, add(op_base, op_i)) != 0 {
+                never_ops.push(add(op_base, op_i));
+            }
+        }
+        let (qs, qe) = zstr_at(in amb.user_quals, u_disp);
+        let quals_slice = amb.user_quals.as_slice();
+        let op_names_slice = amb.user_op_names.as_slice();
+        let never_count = never_ops.len();
+        let mut err_arm = user_op_call(
+            in quals_slice[qs..qe],
+            in op_names_slice,
+            in amb.user_op_names,
+            w64(in never_ops, sub(never_count, 1)),
+            w64(in amb.user_op_arities, w64(in never_ops, sub(never_count, 1))),
+            in mark,
+            in err,
+        );
+        let mut ni = sub(never_count, 1);
+        loop {
+            if ni == 0 {
+                break;
+            }
+            ni = sub(ni, 1);
+            let flat_op = w64(in never_ops, ni);
+            let mut wrapped = ChunkSeq::new[u8]();
+            cat(inout wrapped, in "match ");
+            cat_seq(inout wrapped, in err);
+            cat(inout wrapped, in " { Result::Ok(");
+            cat_seq(inout wrapped, in err);
+            cat(inout wrapped, in ") => ");
+            let arm = user_op_call(
+                in quals_slice[qs..qe],
+                in op_names_slice,
+                in amb.user_op_names,
+                flat_op,
+                w64(in amb.user_op_arities, flat_op),
+                in mark,
+                in err,
+            );
+            cat_seq(inout wrapped, in arm);
+            cat(inout wrapped, in ", Result::Err(");
+            cat_seq(inout wrapped, in err);
+            cat(inout wrapped, in ") => ");
+            cat_seq(inout wrapped, in err_arm);
+            cat(inout wrapped, in ", }");
+            err_arm = wrapped;
+        }
         let mut text = ChunkSeq::new[u8]();
         cat(inout text, in "match ");
         cat_seq(inout text, in value);
@@ -1751,15 +2139,38 @@ pub fn lower(
         cat(inout text, in ", Result::Err(");
         cat_seq(inout text, in err);
         cat(inout text, in ") => ");
-        if amb.row_count == 1 {
+        cat_seq(inout text, in err_arm);
+        cat(inout text, in ", }");
+        result = text;
+    }
+    let mut payload_end = amb.rows.len();
+    for fail_wrap in 0..amb.row_count {
+        let row = sub(sub(amb.row_count, 1), fail_wrap);
+        let payload_start = w64(in fail_payload_starts, row);
+        let (ls, le) = zstr_at(in amb.row_labels, row);
+        let mut text = ChunkSeq::new[u8]();
+        cat(inout text, in "match ");
+        cat_seq(inout text, in value);
+        cat(inout text, in " { Result::Ok(");
+        cat_seq(inout text, in value);
+        cat(inout text, in ") => ");
+        cat_seq(inout text, in result);
+        cat(inout text, in ", Result::Err(");
+        cat_seq(inout text, in err);
+        cat(inout text, in ") => ");
+        if ls < le {
+            let labels_slice = amb.row_labels.as_slice();
+            text.extend(in labels_slice[ls..le]);
+            cat(inout text, in ".raise(");
+            cat_seq(inout text, in err);
+            cat(inout text, in ")");
+        } else if amb.unlabelled_fail_count == 1 {
             cat(inout text, in "Fail::raise(");
             cat_seq(inout text, in err);
             cat(inout text, in ")");
         } else {
             // Build matches from the innermost handler out. The typed `?`
             // selects this row even if another Fail capability is nearer.
-            let row = sub(sub(amb.row_count, 1), fail_wrap);
-            let payload_start = w64(in fail_payload_starts, row);
             cat(inout text, in "{ let ");
             cat_seq(inout text, in mark);
             cat(inout text, in "raised: Result[Never, ");
@@ -1770,8 +2181,8 @@ pub fn lower(
             cat(inout text, in "); ");
             cat_seq(inout text, in mark);
             cat(inout text, in "raised? }");
-            payload_end = payload_start;
         }
+        payload_end = payload_start;
         cat(inout text, in ", }");
         result = text;
     }
@@ -1852,6 +2263,56 @@ fn dispatch(exit: u64, in value: ChunkSeq[u8], valued_break: bool) -> ChunkSeq[u
         cat_seq(inout text, in value);
     } else {
         cat(inout text, in "break");
+    }
+    text
+}
+
+fn user_op_call(
+    in qual: Slice[u8],
+    in op_names_slice: Slice[u8],
+    in op_names_buf: ChunkSeq[u8],
+    flat_op: u64,
+    arity: u64,
+    in mark: ChunkSeq[u8],
+    in err: ChunkSeq[u8],
+) -> ChunkSeq[u8] {
+    let (os, oe) = zstr_at(in op_names_buf, flat_op);
+    let mut text = ChunkSeq::new[u8]();
+    if arity == 0 {
+        text.extend(in qual);
+        text.extend(in op_names_slice[os..oe]);
+        cat(inout text, in "()");
+    } else if arity == 1 {
+        text.extend(in qual);
+        text.extend(in op_names_slice[os..oe]);
+        cat(inout text, in "(");
+        cat_seq(inout text, in err);
+        cat(inout text, in ")");
+    } else {
+        cat(inout text, in "{ let (");
+        for p in 0..arity {
+            if p != 0 {
+                cat(inout text, in ", ");
+            }
+            cat_seq(inout text, in mark);
+            cat(inout text, in "a");
+            push_u64_dec(inout text, p);
+        }
+        cat(inout text, in ") = ");
+        cat_seq(inout text, in err);
+        cat(inout text, in "; ");
+        text.extend(in qual);
+        text.extend(in op_names_slice[os..oe]);
+        cat(inout text, in "(");
+        for p in 0..arity {
+            if p != 0 {
+                cat(inout text, in ", ");
+            }
+            cat_seq(inout text, in mark);
+            cat(inout text, in "a");
+            push_u64_dec(inout text, p);
+        }
+        cat(inout text, in ") }");
     }
     text
 }

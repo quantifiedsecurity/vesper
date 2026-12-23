@@ -21,6 +21,7 @@
 // count and the call words (an instance without a lowered graph has no
 // calls); or `REFUSED` where the Rust compile stops before the walk.
 
+use @vesper-std/core::pipeline::pipe_at;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, default_type, substitute};
@@ -859,7 +860,7 @@ fn inline_call_word(
         return NO_CALLEE;
     }
     let handler_inline = handler_inline_row(in t, in names, k, f.row);
-    let fn_inline = inline_function_param(inout t, in names, in wd, in f);
+    let fn_inline = inline_function_param(inout t, in names, in wd, k, in f);
     // A function that returns a closure has its tag for a result (#6716).
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
@@ -880,7 +881,7 @@ fn inline_call_word(
             && (scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
                 || (t.node(param.ty).kind != TyKind::Fn
                     && plain_aggregate(inout ls, inout t, inout names, in wd, param.ty))
-                || (fn_inline && handle_type(inout t, k, param.ty)));
+                || ((handler_inline || fn_inline) && handle_type(inout t, k, param.ty)));
         // The data a worker loop, handled effect helper or function with a
         // function parameter hands on stays in the caller's storage and is
         // passed by address (#7144).
@@ -906,6 +907,14 @@ fn inline_call_word(
             && (k.is_integer(node.name) || k.is_float(node.name) || node.name == k.bool_)
             && p.path(p.op(add(at, ARG_PATH))).n == 0
             && is_local(in locals, root);
+        // A handled effect helper's `inout` sequence is the caller's local.
+        let lent_sequence = handler_inline
+            && pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && handle_type(inout t, k, param.ty)
+            && root != 0
+            && p.path(p.op(add(at, ARG_PATH))).n == 0
+            && is_local(in locals, root);
         let lent_slice = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && slice_type(in t, b, param.ty)
@@ -924,6 +933,7 @@ fn inline_call_word(
             && !handler_sink
             && !handler_inout
             && !lent_scalar
+            && !lent_sequence
             && !lent_slice
             && !viewed_slice
             && !function_in
@@ -1015,6 +1025,12 @@ fn closure_scalar_type(
     scalar(in t, in names, in d, k, d.fn_info(NONE32), ty, inout err) != V_NONE
 }
 
+// Whether a closure call's argument passed as `arg` suits a parameter
+// taken as `param`.
+fn closure_argument_pass(arg: u64, param: u64) -> bool {
+    arg == param && (arg == PASS_IN || arg == PASS_SINK)
+}
+
 // `Codegen::closure_call_word`: the word of the call (operands `a`) of the
 // closure literal at instruction `x`, from its graph's header. A closure
 // whose captures and scalar `in` parameters are scalars, with a scalar result,
@@ -1061,7 +1077,9 @@ fn closure_call_word(
         }
         if j >= captured {
             let at = add(add(a, CALL_ARGS_AT), (j -% captured) *% ARG_WORDS);
-            if pass != PASS_IN || p.op(at) != PASS_IN {
+            // A scalar taken `sink` is a copy, so it passes as one
+            // taken `in` does.
+            if !closure_argument_pass(p.op(at), pass) {
                 return NO_CALLEE;
             }
         }
@@ -1181,7 +1199,7 @@ fn plain_call(
     // for its function values may keep it.
     let open_row = t.row(f.row).tail != 0
         && !worker_loop
-        && !inline_function_param(inout t, in names, in wd, in f);
+        && !inline_function_param(inout t, in names, in wd, k, in f);
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
         || open_row
@@ -2094,8 +2112,7 @@ fn vtable_slots(
     }
     let actual = match header_value_type(in p, f, p.op(add(add(a, CALL_ARGS_AT), 1))) {
         Option::Some(v) => {
-            let substituted = substitute(inout t, v, in subst);
-            default_type(inout t, substituted)
+            substitute(inout t, v, in subst) |> default_type(inout t, _)
         },
         Option::None => return,
     };

@@ -37,7 +37,7 @@
 // narrowing or shifts) stays on the Rust walk.
 
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{Names, SHARED_NAME};
+use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
@@ -322,6 +322,9 @@ pub const RUNTIME_FREES: u64 = 4;
 // A local's kind word bit: the local is a sequence drop slot
 // (`fip::seq_drop_plan`), freed when it is bound again and at each return.
 pub const DROP_SLOT: u64 = 262144;
+// With `DROP_SLOT`, a `sink` parameter the nested graph itself owns: the
+// call that binds it does not free it, so the graph does at its exits.
+pub const OWNED_PARAM_SLOT: u64 = 1048576;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
 // A string drop slot's storage (`seq::HEADER_BYTES`: length, capacity and
@@ -1772,6 +1775,13 @@ impl Gen {
         kind_wide(self.kind_of(d))
     }
 
+    // Whether `i` is the storage a `let` without an initializer declares
+    // (`OUT_STORAGE`).
+    fn body_out_storage(in self, i: InstRow) -> bool {
+        i.op == Op::Data
+            && self.ctx.names.spells(n32(self.program.op(i.a)), in OUT_STORAGE.as_bytes())
+    }
+
     fn body_lane(inout self, t: u32) -> u64 {
         if t == NONE32 {
             return 0;
@@ -1946,7 +1956,7 @@ impl Gen {
         let mut tag = NO_TAG;
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if enum_kind(node.kind) {
+        if enum_kind(node.kind) && !self.body_out_storage(i) {
             let variant = if data {
                 self.body_variant(l, n32(self.program.op(i.a)))
             } else {
@@ -2559,7 +2569,8 @@ impl Gen {
             effects,
         );
         if count == 0
-            || (!inline_function_param(in self.program, inout self.ctx, f) && !handler_inline)
+            || (!inline_function_param(in self.program, inout self.ctx, self.ops, f)
+                && !handler_inline)
         {
             return self.body_inline_call(
                 in h,
@@ -2734,6 +2745,14 @@ impl Gen {
         }
     }
 
+    // Whether the argument at `at` lends a whole local of the caller.
+    fn inline_whole_local(in self, in h: Header, at: u64) -> bool {
+        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+        root != 0
+            && self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET))).n == 0
+            && self.body_local(in h, root -% 1) != NONE64
+    }
+
     // Inline scalar loans share the caller's variable and optional home.
     // A field, an owning handle or a projected borrow needs different
     // storage and cannot use that representation.
@@ -2786,7 +2805,7 @@ impl Gen {
             syms,
             effects,
         );
-        let fn_inline = inline_function_param(in self.program, inout self.ctx, f);
+        let fn_inline = inline_function_param(in self.program, inout self.ctx, self.ops, f);
         if !returns_function && !self.body_inline_type(ch.result) {
             // A nested handled or higher-order graph plans its own drop slots
             // and moves the result into caller storage. Require a lexical
@@ -2829,13 +2848,20 @@ impl Gen {
                     || ((handler_inline || fn_inline)
                         && pass == PASS_SINK
                         && self.body_lane(param_def) == LANE_PRODUCT)
-                    || (fn_inline && self.body_is_sequence(param_def)));
+                    || ((handler_inline || fn_inline)
+                        && (self.is_shared(param_def) || self.body_is_sequence(param_def))));
             let scalar_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.inline_scalar_loan(in h, at, param_def);
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
+            // A handled effect helper's `inout` sequence is the caller's local.
+            let sequence_inout = handler_inline
+                && pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.body_is_sequence(param_def)
+                && self.inline_whole_local(in h, at);
             let product_inout = (self.session_active || handler_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
@@ -2863,6 +2889,7 @@ impl Gen {
             if !scalar_in
                 && !scalar_inout
                 && !slice_inout
+                && !sequence_inout
                 && !product_inout
                 && !slice_in
                 && !function_in
@@ -3031,7 +3058,10 @@ impl Gen {
         }
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            if self.program.op(at) != PASS_IN || u64_at(in ch.ppass, add(captured, k)) != PASS_IN {
+            // Every parameter's type is copy (checked above), so one taken
+            // `sink` passes as one taken `in` does.
+            let pass = self.program.op(at);
+            if pass != u64_at(in ch.ppass, add(captured, k)) || pass == PASS_INOUT {
                 return false;
             }
             if !self.body_operand(in h, inc(at), inout ops) {
@@ -3425,7 +3455,7 @@ impl Gen {
         // variable: each call in the graph is planned on its own row.
         let tail_ok = self.ctx.names.has_prefix(f.name, in NESTED_GRAPH_PREFIX.as_bytes())
             || worker_loop_name(in self.ctx.names, f.name)
-            || inline_function_param(in self.program, inout self.ctx, f);
+            || inline_function_param(in self.program, inout self.ctx, self.ops, f);
         let (eff_plain, eff_captures) = self.body_header_effects(
             effects,
             tail_ok,
@@ -6237,9 +6267,28 @@ impl Gen {
             && self.split_of(self.body_local(in h, self.program.op(i.a))) == NONE64
             && self.body_value_dead(widen_u64(i.dest));
         let zero_value = unit || dead_projected_borrow;
-        if i.op == Op::Const || zero_value || i.op == Op::Loop {
+        // Local storage a `let` without an initializer declares, of a type
+        // held in a register: its zero, which the `out` callee replaces.
+        let zero_storage = self.body_out_storage(i) && self.body_lane(i.ty) != LANE_PRODUCT;
+        if i.op == Op::Const || zero_value || zero_storage || i.op == Op::Loop {
             if planned == NONE64 {
-                if zero_value || i.op == Op::Loop {
+                let storage_lane = if zero_storage {
+                    self.body_lane(i.ty)
+                } else {
+                    0
+                };
+                if storage_lane == LANE_I128 {
+                    kind = INST_WIDE_CONST;
+                    extra.push(0);
+                    extra.push(0);
+                    extra.push(self.body_kind(i.ty));
+                } else if storage_lane == LANE_F32 {
+                    kind = INST_F32CONST;
+                    extra.push(0);
+                } else if storage_lane == LANE_F64 {
+                    kind = INST_F64CONST;
+                    extra.push(0);
+                } else if zero_value || zero_storage || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
                 } else {
@@ -8875,7 +8924,9 @@ impl Gen {
     // the element copies that word, just as the native seq_load_elem does.
     fn body_loaded_elem(inout self, receiver: u32, allow_wide: bool) -> (u64, u64) {
         let elem = self.ctx.types.arg(receiver, 0);
-        if self.body_seq_type(elem) {
+        // A sequence and a `Shared` are each one handle word.
+        let held = default_type(inout self.ctx.types, elem);
+        if self.body_seq_type(elem) || self.is_shared(held) {
             return (STRIDE_WORD, LANE_I64);
         }
         self.body_elem_lane(receiver, allow_wide)
@@ -12927,7 +12978,8 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
 }
 
 // Whether function `f` is `native::inline_function_param`'s: a function with
-// an effect row of foreign effects and `Fail` instances only (or an empty one)
+// an effect row of foreign effects, `Fail` instances and verified capabilities
+// only (or an empty one)
 // that takes a function value and does not return one
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
 // bounds), as the walk inlines it. One that takes a function value may have a
@@ -12935,6 +12987,7 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
 fn inline_function_param(
     in program: Program,
     inout ctx.{types, names, world}: Ctx,
+    ops: Ops,
     f: FnRow,
 ) -> bool {
     let mut i = f.ha;
@@ -12967,9 +13020,11 @@ fn inline_function_param(
         let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
         // A `Fail` is raised through the caller's own instances.
         let fails = eff.n == 1 && ctx.names.spells(eff.name, in FAIL_NAME.as_bytes());
-        if eff.label != 0
-            || !(fails || ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()))
-        {
+        let verified = eff.name == ops.const_time
+            || eff.name == ops.realtime
+            || eff.name == ops.det_float;
+        let foreign = ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes());
+        if eff.label != 0 || !(fails || foreign || verified) {
             return false;
         }
     }
@@ -12998,7 +13053,7 @@ pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u6
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
         if inline_effect_row(in program, in ctx, ops, syms, f)
-            || inline_function_param(in program, inout ctx, f)
+            || inline_function_param(in program, inout ctx, ops, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));
         }

@@ -440,20 +440,19 @@ A Rust crate that must link a crate's Rust implementation rather than its
 Vesper port depends on a seed package by rename:
 
 ```toml
-vesper-pulse = { path = "../vesper-pulse/seed", package = "vesper-pulse-seed" }
+vesper-<crate> = { path = "../vesper-<crate>/seed", package = "vesper-<crate>-seed" }
 ```
 
 The seed package (`crates/<crate>/seed/`, package `<crate>-seed`) has the same
 library name and builds the crate's Rust sources (`[lib] path =
 "../src/lib.rs"`) with no build script, so `cfg(vesper_port)` is off. Its
-`BUILD.bazel` is written by hand. `vesper-pulse` has a seed. A Cargo feature
-cannot do this job, because Cargo unifies a package's features across the whole
-build.
+`BUILD.bazel` is written by hand. A Cargo feature cannot do this job, because
+Cargo unifies a package's features across the whole build.
 
 **The guard.** A port-backed package (one whose build script runs
 `vesper-port-harness`) must not enter the normal or build dependency closure
-of `vesper-native-link`, `vesper-fiber-abi` or `vesper-codegen-verified`,
-which link no Vesper-built code. Two checks enforce it:
+of `vesper-codegen-verified`,
+which links no Vesper-built code. Two checks enforce it:
 
 - Cargo: `crates/vesper-port-harness/tests/closure_guard.rs` reads
   `cargo metadata`.

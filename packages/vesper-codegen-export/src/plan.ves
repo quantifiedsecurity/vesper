@@ -20,6 +20,7 @@ use @vesper-std/bytes::ascii::{
     SPACE,
     UNDERSCORE,
 };
+use @vesper-std/sugar::guard;
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyMode, TyPass};
@@ -74,6 +75,7 @@ const C_BOX: u8 = 8;
 const C_NAMED: u8 = 9;
 const C_EXTERN: u8 = 10;
 const C_CALLBACK: u8 = 11;
+const C_OBJECT: u8 = 12;
 
 // Positions (`Position`): a parameter's pass, then these.
 const POS_RESULT: u8 = 3;
@@ -1000,7 +1002,7 @@ impl Planner {
             let d = self.node(source).disp;
             return self.refuse3(E_TYPE, function, d, r);
         }
-        if n.kind == K_SLICE {
+        if n.kind == K_SLICE || n.kind == K_OBJECT {
             return 0;
         }
         if n.kind == K_SEQ {
@@ -1148,6 +1150,10 @@ impl Planner {
                 }
             }
             return self.unary(K_BOX, 0, inner);
+        }
+        if c == C_OBJECT {
+            self.v2 = true;
+            return self.leaf(K_OBJECT, nd.inner);
         }
         if c == C_NAMED {
             return self.named(function, t);
@@ -1371,9 +1377,8 @@ impl Planner {
     }
 
     fn append_function(inout self, fi: u64, pa: u64, ea: u64, la: u64) -> u32 {
-        let f = match self.fns.try_get(fi) {
-            Option::Some(f) => f,
-            Option::None => return FAIL,
+        guard let Option::Some(f) = self.fns.try_get(fi) else {
+            return FAIL;
         };
         let function = f.name;
         if f.generics {
@@ -1387,9 +1392,8 @@ impl Planner {
             return self.refuse3(E_EFFECT, function, e, 0);
         }
         for i in 0..f.en {
-            let e = match self.effs.try_get(f.ea +% i) {
-                Option::Some(e) => e,
-                Option::None => return FAIL,
+            guard let Option::Some(e) = self.effs.try_get(f.ea +% i) else {
+                return FAIL;
             };
             if e.name == self.s_fail && !e.labeled && e.n == 1 {
                 let arg = u32_at(in self.eff_args, e.a);
@@ -1417,9 +1421,8 @@ impl Planner {
             return self.refuse(function, f.result, "is returned through a caller Box slot");
         }
         for i in 0..f.pn {
-            let p = match self.params_in.try_get(f.pa +% i) {
-                Option::Some(p) => p,
-                Option::None => return FAIL,
+            guard let Option::Some(p) = self.params_in.try_get(f.pa +% i) else {
+                return FAIL;
             };
             let t = self.ty(function, p.ty);
             if t == FAIL {
@@ -1432,10 +1435,14 @@ impl Planner {
                 self.v2 = true;
             }
             let nd = self.node(p.ty);
-            if !nd.lok {
+            let is_object = self.anode(t).kind == K_OBJECT;
+            if !is_object && !nd.lok {
                 return self.no_layout(function, p.ty);
             }
-            let pointer = nd.aggregate || p.pass == TyPass::Inout || self.wide_by_pointer(t);
+            let pointer = is_object
+                || nd.aggregate
+                || p.pass == TyPass::Inout
+                || self.wide_by_pointer(t);
             self.pouts.push(POut {
                 name: p.name,
                 ty: t,
@@ -1494,9 +1501,8 @@ impl Planner {
     }
 
     fn constant(inout self, ci: u64) -> u32 {
-        let c = match self.const_ins.try_get(ci) {
-            Option::Some(c) => c,
-            Option::None => return FAIL,
+        guard let Option::Some(c) = self.const_ins.try_get(ci) else {
+            return FAIL;
         };
         let result = self.ty(c.name, c.ty);
         if result == FAIL {
@@ -1731,9 +1737,8 @@ pub fn plan(inout p: Planner) {
         return;
     }
     for fi in 0..p.fns.len() {
-        let f = match p.fns.try_get(fi) {
-            Option::Some(f) => f,
-            Option::None => continue,
+        guard let Option::Some(f) = p.fns.try_get(fi) else {
+            continue;
         };
         if has_path(in p.names, f.name) || f.generated || !f.public {
             continue;
@@ -1749,20 +1754,8 @@ pub fn plan(inout p: Planner) {
                 continue;
             }
         }
-        if f.dyn_trait != 0 {
-            let mut o = ChunkSeq::new[u8]();
-            put(inout o, "dyn ");
-            put_sym(inout o, in p.names, f.dyn_trait -% 1);
-            let ty = intern_buf(inout p.names, in o);
-            let mut r = ChunkSeq::new[u8]();
-            put(inout r, "parameter '");
-            put_sym(inout r, in p.names, f.dyn_param);
-            put(inout r, "' is a trait object, which the export ABI does not pass yet");
-            let reason = intern_buf(inout p.names, in r);
-            let x = p.refuse3(E_TYPE, f.name, ty, reason);
-            p.push_refusal();
-            continue;
-        }
+        let _ = f.dyn_trait;
+        let _ = f.dyn_param;
         let id = p.function(fi);
         if id == FAIL {
             p.push_refusal();

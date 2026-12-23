@@ -143,6 +143,7 @@ const ARCH_PREFIX_X86_64: Str = "x86_64-";
 const ARCH_PREFIX_AARCH64: Str = "aarch64-";
 const OS_WINDOWS: Str = "-windows";
 const OS_LINUX: Str = "-linux";
+const OS_DARWIN: Str = "-darwin";
 // A routine's alignment without `@align`.
 const CODE_ALIGN: u64 = 16;
 // The code of an `address`: its instructions around the name of the symbol.
@@ -180,9 +181,12 @@ const LABEL_TOKENS: u64 = 2;
 const TWO_OPERANDS: u64 = 2;
 
 // Mnemonics the lowering treats apart, each a space-separated list.
-const IMPLICIT_OPERANDS: Str = "cpuid rdtsc wrpkru rdpkru";
-const X86_TWO_OPERAND: Str = "add or adc sbb and sub xor";
+const IMPLICIT_OPERANDS: Str = "cpuid rdtsc rdpmc wrpkru rdpkru";
+const X86_TWO_OPERAND: Str = "add or adc sbb and sub xor shl";
 const CALLS: Str = "call bl blr";
+const ANY_TARGET: u64 = TARGET_COUNT;
+const NO_ROUTINE_SUFFIX: Str = "__has_no_routine_for_this_target";
+const SYSV_SYSTEMS: u64 = 2;
 const X86_STORE_CONTROL: Str = "stmxcsr fnstcw";
 const X86_LOAD_CONTROL: Str = "ldmxcsr fldcw";
 // The control words, by their size, and the moves of a vector register.
@@ -452,7 +456,7 @@ pub fn triple_target(in triple: Slice[u8]) -> u64 {
         NO_TARGET
     } else if mentions(in triple, in OS_WINDOWS) {
         TARGET_WIN64
-    } else if mentions(in triple, in OS_LINUX) {
+    } else if mentions(in triple, in OS_LINUX) || mentions(in triple, in OS_DARWIN) {
         TARGET_SYSV
     } else {
         NO_TARGET
@@ -1730,6 +1734,7 @@ fn emit_routine(
         in source,
         contract,
         target,
+        true,
     );
 }
 
@@ -1832,9 +1837,22 @@ fn label_offset(in done: Assembled, in text: Slice[u8], in source: Slice[u8], na
     0
 }
 
-fn put_cfg(inout f: ChunkSeq[u8], target: u64) {
+// How many declarations one operation of `target` takes: a `@cfg` names one
+// operating system, and the System V convention has two.
+fn cfg_count(target: u64) -> u64 {
     if target == TARGET_SYSV {
+        SYSV_SYSTEMS
+    } else {
+        1
+    }
+}
+
+// The `@cfg` of the declaration `variant` of `target`'s operations.
+fn put_cfg(inout f: ChunkSeq[u8], target: u64, variant: u64) {
+    if target == TARGET_SYSV && variant == 0 {
         put(inout f, in "    @cfg(arch = \"x86_64\", os = \"linux\")\n");
+    } else if target == TARGET_SYSV {
+        put(inout f, in "    @cfg(arch = \"x86_64\", os = \"macos\")\n");
     } else if target == TARGET_WIN64 {
         put(inout f, in "    @cfg(arch = \"x86_64\", os = \"windows\")\n");
     } else {
@@ -1904,10 +1922,12 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
                 address.name.end,
                 address.line,
             );
-            put_cfg(inout file.functions, target);
-            put(inout file.functions, in "    fn ");
-            put_range(inout file.functions, in source, address.name);
-            put(inout file.functions, in "() -> ForeignVal[u64];\n");
+            for variant in 0..cfg_count(target) {
+                put_cfg(inout file.functions, target, variant);
+                put(inout file.functions, in "    fn ");
+                put_range(inout file.functions, in source, address.name);
+                put(inout file.functions, in "() -> ForeignVal[u64];\n");
+            }
         }
         if !found {
             refuse(ERROR_UNKNOWN_NAME, address.line, address.target);
@@ -1916,6 +1936,9 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
 }
 
 // The library function of a routine for one target.
+// `routine` is false for a target the contract has no routine of: the
+// operation then links to a symbol nothing defines, so that a build reaching
+// a call of it fails with a name that says why.
 fn put_function(
     inout functions: ChunkSeq[u8],
     in params: Slice[Param],
@@ -1923,8 +1946,39 @@ fn put_function(
     in source: Slice[u8],
     contract: Contract,
     target: u64,
+    routine: bool,
 ) {
-    put_cfg(inout functions, target);
+    for variant in 0..cfg_count(target) {
+        put_declaration(
+            inout functions,
+            in params,
+            in layouts,
+            in source,
+            contract,
+            target,
+            variant,
+            routine,
+        );
+    }
+}
+
+fn put_declaration(
+    inout functions: ChunkSeq[u8],
+    in params: Slice[Param],
+    in layouts: Slice[Layout],
+    in source: Slice[u8],
+    contract: Contract,
+    target: u64,
+    variant: u64,
+    routine: bool,
+) {
+    put_cfg(inout functions, target, variant);
+    if !routine {
+        put(inout functions, in "    @link_name(\"");
+        put_range(inout functions, in source, contract.name);
+        put(inout functions, in NO_ROUTINE_SUFFIX);
+        put(inout functions, in "\")\n");
+    }
     put(inout functions, in "    fn ");
     put_range(inout functions, in source, contract.name);
     put(inout functions, in "(");
@@ -1976,6 +2030,24 @@ fn put_scalar(inout r#out: ChunkSeq[u8], scalar: u64) {
 
 // ---------------------------------------------------------- the file
 
+// Whether a routine of the contract `name` is emitted for `target`, or for
+// any target when it is ANY_TARGET.
+fn has_routine(in file: File, in source: Slice[u8], name: Range, target: u64) -> bool {
+    let mut found = false;
+    for e in 0..file.emitted.len() {
+        match file.emitted.try_get(e) {
+            Option::Some(other) =>
+                if (target == ANY_TARGET || other.target == target)
+                    && same_range(in source, other.name, name)
+            {
+                found = true;
+            },
+            Option::None => {},
+        }
+    }
+    found
+}
+
 fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     parse_module(inout file, in source);
     while peek(in file).kind != TOKEN_END {
@@ -1996,17 +2068,23 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     for i in 0..file.contracts.len() {
         match file.contracts.try_get(i) {
             Option::Some(contract) => {
-                let mut found = false;
-                for e in 0..file.emitted.len() {
-                    match file.emitted.try_get(e) {
-                        Option::Some(other) => if same_range(in source, other.name, contract.name) {
-                            found = true;
-                        },
-                        Option::None => {},
-                    }
-                }
-                if !found {
+                if !has_routine(in file, in source, contract.name, ANY_TARGET) {
                     refuse(ERROR_NO_ROUTINE, contract.line, contract.name);
+                }
+                // The operation exists on every target, so that a package
+                // checks on each.
+                for target in 0..TARGET_COUNT {
+                    if !has_routine(in file, in source, contract.name, target) {
+                        put_function(
+                            inout file.functions,
+                            in file.params.as_slice(),
+                            in file.layouts.as_slice(),
+                            in source,
+                            contract,
+                            target,
+                            false,
+                        );
+                    }
                 }
             },
             Option::None => {},

@@ -437,6 +437,29 @@ theorem represents_swap_preserved {represent : Val → StrongUpdate.Graph.Node}
   · intro k neI neJ
     simp [StrongUpdate.Graph.publish, neI.symm, neJ.symm]
 
+/-- Dependent exchange combines path accuracy, value representation agreement
+at both swapped locations, and frame preservation outside those two locations. -/
+theorem dependent_exchange_accurate_and_represented
+    {represent : Val → StrongUpdate.Graph.Node}
+    {h : StrongUpdate.Graph.Store} {root field : Ty}
+    (p q : Path) (validP : root.at p = some field) (validQ : root.at q = some field)
+    (disjoint : ¬ Ovl p q) (before : TypedValue root)
+    {rootAddr : Nat} (rep : RepresentsVal represent h rootAddr before.val) :
+    ∃ i j,
+      StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices p) i ∧
+      StrongUpdate.Graph.StoreWalk h rootAddr (pathIndices q) j ∧
+      (i ≠ j →
+        let after := StrongUpdate.Graph.publish h
+          [⟨i, some (represent (before.val.at q))⟩, ⟨j, some (represent (before.val.at p))⟩]
+        let swapped := swapValues p q validP validQ before
+        after i = some (represent (swapped.val.at p)) ∧
+        after j = some (represent (swapped.val.at q)) ∧
+        (∀ k, k ≠ i → k ≠ j → after k = h k)) := by
+  obtain ⟨i, walkP, _, _⟩ := represents_walk_exists rep before.property validP
+  obtain ⟨j, walkQ, _, _⟩ := represents_walk_exists rep before.property validQ
+  exact ⟨i, j, walkP, walkQ, fun ne =>
+    represents_swap_preserved p q validP validQ disjoint before rep walkP walkQ ne⟩
+
 end Vesper.TypedPlaceRefinements
 
 #print axioms Vesper.TypedPlaceRefinements.set_get_initialized

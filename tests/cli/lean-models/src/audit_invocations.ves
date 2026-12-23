@@ -1,0 +1,88 @@
+// Inputs for the proof-audit command and for independently built Lean modules.
+use @vesper-std/fs::IoError;
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{BOOL, Doc, failed, is_true, kind, parse, root, unique_field};
+use self::packet_audit::{
+    ACCEPTED,
+    ALLOW,
+    CACHE,
+    COMMAND,
+    JSON,
+    LEAN,
+    ROOT,
+    SECONDS,
+    THEOREM,
+    TIMEOUT,
+};
+use self::projection::REPLAYED;
+use self::proof_controls::refused;
+use self::proof_io::{Arguments, Runner, arguments, compile_one, execute, ok, push};
+
+pub const MODEL: Str = "Model";
+pub const OK: Str = "Example.ok";
+pub const SORRY: Str = "sorryAx";
+pub const NO_ALLOW: Str = "";
+pub const NO_EXTRA: Str = "";
+
+pub fn build(in config: Runner, in module: Str, in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    match compile_one(in config, in config.objects.as_str(), in module, in data) {
+        Option::Some(output) => ok(in output),
+        Option::None => false,
+    }
+}
+
+pub fn command(in dir: Str, in module: Str) -> Arguments {
+    let mut args = arguments();
+    push(inout args, in COMMAND);
+    push(inout args, in module);
+    push(inout args, in ROOT);
+    push(inout args, in dir);
+    args
+}
+
+pub fn flag(inout args.{indices, values}: Arguments, in option: Str, in value: Str) {
+    push(inout args, in option);
+    push(inout args, in value);
+}
+
+pub fn audit(
+    in config: Runner,
+    in module: Str,
+    in name: Str,
+    in second: Str,
+    in allowed: Str,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut args = command(in config.objects.as_str(), in module);
+    flag(inout args, in THEOREM, in name);
+    if !second.is_empty() {
+        flag(inout args, in THEOREM, in second);
+    }
+    if !allowed.is_empty() {
+        flag(inout args, in ALLOW, in allowed);
+    }
+    flag(inout args, in LEAN, in config.lean.as_str());
+    flag(inout args, in TIMEOUT, in SECONDS);
+    push(inout args, in JSON);
+    execute(in config, in config.objects.as_str(), in "", in args)
+}
+
+pub fn report(in output: Captured, expected: bool) -> Option[Doc] {
+    if (expected && !ok(in output)) || (!expected && !refused(in output)) {
+        return Option::None;
+    }
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let row = root(in doc);
+    let admission = unique_field(in doc, row, in ACCEPTED);
+    let cache = unique_field(in doc, row, in CACHE);
+    if failed(in doc)
+        || !is_true(in doc, unique_field(in doc, row, in REPLAYED))
+        || kind(in doc, admission) != BOOL
+        || is_true(in doc, admission) != expected
+        || kind(in doc, cache) != BOOL
+        || is_true(in doc, cache)
+    {
+        return Option::None;
+    }
+    Option::Some(doc)
+}

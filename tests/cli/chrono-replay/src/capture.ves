@@ -1,0 +1,139 @@
+// The Chrono fixtures are recorded with a 32-byte test key. Exercise
+// both key-file encodings independently of the command-line value.
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper-test/blackbox::scratch::{ScratchDir, write_file};
+use @vesper-test/cli::capture_program;
+
+pub const REPLAY: Str = "replay";
+pub const RAW: Str = "key.bin";
+pub const DAP_BUNDLE: Str = "replay-dap.vchrono";
+const BUNDLE: Str = "replay.vchrono";
+const LEAK: Str = "replay-leak.vchrono";
+const ALTERED: Str = "changed.vchrono";
+const TEXT: Str = "key.txt";
+const KEY_BYTES: u64 = 32;
+const KEY_BYTE: u8 = 7;
+const KEY_HEX: Str = "0707070707070707070707070707070707070707070707070707070707070707";
+const WRONG_HEX: Str = "0000000000000000000000000000000000000000000000000000000000000000";
+const DIRECTORY: Str = "/tests/fixtures/chrono_bundles/";
+const KEY_FLAG: Str = "--key\0";
+const FILE_FLAG: Str = "--key-file\0";
+const END: Str = "\0";
+const MIDDLE_DIVISOR: u64 = 2;
+
+pub struct Target {
+    pub compiler: String,
+    pub repo: String,
+    pub dir: String,
+}
+
+pub enum Input {
+    Valid,
+    Missing,
+    NoKey,
+    WrongKey,
+    ShortKey,
+    RawKey,
+    TextKey,
+    Altered,
+    Leaked,
+}
+
+fn fixture(in target: Target, in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut source = String::new();
+    source.push_str(in target.repo.as_str());
+    source.push_str(in DIRECTORY);
+    source.push_str(in name);
+    read(in source.as_str())
+}
+
+fn save(in scratch: ScratchDir, in file: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match write_file(in scratch, in file, in data) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn setup(in target: Target, in scratch: ScratchDir) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut bundle = fixture(in target, in BUNDLE);
+    if !save(in scratch, in BUNDLE, in bundle.as_slice()) {
+        return false;
+    }
+    let at = bundle.len() / MIDDLE_DIVISOR;
+    let byte = match bundle.try_get(at) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    let mut raw = ChunkSeq::new[u8]();
+    raw.resize(KEY_BYTES, KEY_BYTE);
+    let mut hex = String::new();
+    hex.push_str(in KEY_HEX);
+    hex.push_str(in "\n");
+    bundle.try_set(at, byte ^ 1)
+        && save(in scratch, in ALTERED, in bundle.as_slice())
+        && save(in scratch, in LEAK, in fixture(in target, in LEAK).as_slice())
+        && save(in scratch, in DAP_BUNDLE, in fixture(in target, in DAP_BUNDLE).as_slice())
+        && save(in scratch, in RAW, in raw.as_slice())
+        && save(in scratch, in TEXT, in hex.as_bytes())
+}
+
+fn arg(inout args: String, in value: Str) {
+    args.push_str(in value);
+    args.push_str(in END);
+}
+
+fn request(input: Input, in flags: Str) -> String {
+    let mut args = String::new();
+    arg(inout args, in REPLAY);
+    match input {
+        Input::Missing => return args,
+        Input::Altered => arg(inout args, in ALTERED),
+        Input::Leaked => arg(inout args, in LEAK),
+        _ => arg(inout args, in BUNDLE),
+    }
+    match input {
+        Input::NoKey => {},
+        Input::RawKey => {
+            args.push_str(in FILE_FLAG);
+            arg(inout args, in RAW);
+        },
+        Input::TextKey => {
+            args.push_str(in FILE_FLAG);
+            arg(inout args, in TEXT);
+        },
+        _ => {
+            args.push_str(in KEY_FLAG);
+            match input {
+                Input::WrongKey => arg(inout args, in WRONG_HEX),
+                Input::ShortKey => arg(inout args, in "abc"),
+                _ => arg(inout args, in KEY_HEX),
+            }
+        },
+    }
+    args.push_str(in flags);
+    args
+}
+
+pub fn run(
+    in t: Target,
+    input: Input,
+    in flags: Str,
+    in stdin: Str,
+    success: bool,
+) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = request(input, in flags);
+    let output = capture_program(
+        in t.compiler.as_str(),
+        in t.dir.as_str(),
+        in t.repo.as_str(),
+        in args.as_bytes(),
+        in stdin.as_bytes(),
+    )?;
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && (status.code == 0) == success {
+            return Option::Some(output);
+        }
+    }
+    Option::None
+}

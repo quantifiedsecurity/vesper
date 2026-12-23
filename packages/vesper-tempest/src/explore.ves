@@ -1,6 +1,5 @@
-use self::graph::{Edge, at, path, reverse_path, tree};
+use self::graph::{Edge, path, reaches, reverse_path, tree};
 
-const ABSENT: u64 = 18446744073709551615;
 pub copy struct Action {
     // Model-assigned, unique among enabled actions at a state.
     pub id: u64,
@@ -33,6 +32,12 @@ copy struct Node[S] {
     pending: bool,
     depth: u64,
     initial_index: u64,
+    // None for an initial state.
+    came_from: Option[Arrival],
+}
+
+// The node and action that first led to a state.
+copy struct Arrival {
     parent: u64,
     action: u64,
 }
@@ -66,15 +71,14 @@ pub fn check[S: mod copy + Eq](
         }
         let pending = !goal(state);
         reached = reached || !pending;
-        if find(in nodes.as_slice(), state, pending) == ABSENT {
+        if find(in nodes.as_slice(), state, pending).is_none() {
             if nodes.len() < limits.max_states {
                 nodes.push(Node {
                     state,
                     pending,
                     depth: 0,
                     initial_index,
-                    parent: ABSENT,
-                    action: 0
+                    came_from: Option::None
                 });
             } else {
                 complete = false;
@@ -84,7 +88,7 @@ pub fn check[S: mod copy + Eq](
     }
 
     let mut current: u64 = 0;
-    let mut deadlock = ABSENT;
+    let mut deadlock: Option[u64] = Option::None;
     loop {
         let node = match nodes.try_get(current) {
             Option::Some(value) => value,
@@ -95,8 +99,8 @@ pub fn check[S: mod copy + Eq](
         let mut choices = enabled(node.state);
         sort(inout choices);
         let mut previous: Option[u64] = Option::None;
-        if node.pending && choices.is_empty() && deadlock == ABSENT {
-            deadlock = current;
+        if node.pending && choices.is_empty() && deadlock.is_none() {
+            deadlock = Option::Some(current);
         }
         for choice in choices.as_slice() {
             if previous == Option::Some(choice.id) {
@@ -109,29 +113,31 @@ pub fn check[S: mod copy + Eq](
             let next = canonical(step(node.state, choice.id));
             let pending = node.pending && !goal(next);
             let mut target = find(in nodes.as_slice(), next, pending);
-            if target == ABSENT && node.depth < limits.max_depth {
+            if target.is_none() && node.depth < limits.max_depth {
                 if !safe(next) {
                     let mut witness = route(in nodes.as_slice(), current);
                     witness.action_ids.push(choice.id);
                     return ExploreVerdict::Unsafe(witness);
                 }
                 if nodes.len() < limits.max_states {
-                    target = nodes.len();
+                    target = Option::Some(nodes.len());
                     nodes.push(Node {
                         state: next,
                         pending,
                         depth: (node.depth +% 1),
                         initial_index: node.initial_index,
-                        parent: current,
-                        action: choice.id
+                        came_from: Option::Some(Arrival { parent: current, action: choice.id })
                     });
                     reached = reached || !pending;
                 }
             }
-            if target == ABSENT {
-                complete = false;
-            } else {
-                edges.push(Edge { from: current, to: target, label: choice.id });
+            match target {
+                Option::Some(to) => {
+                    edges.push(Edge { from: current, to, label: choice.id });
+                },
+                Option::None => {
+                    complete = false;
+                },
             }
             match choice.fairness {
                 Option::Some(class) => {
@@ -142,8 +148,8 @@ pub fn check[S: mod copy + Eq](
         }
         current = current +% 1;
     }
-    if deadlock != ABSENT {
-        return ExploreVerdict::Deadlock(route(in nodes.as_slice(), deadlock));
+    if let Option::Some(stuck) = deadlock {
+        return ExploreVerdict::Deadlock(route(in nodes.as_slice(), stuck));
     }
 
     let mut pending = ChunkSeq::new[bool]();
@@ -168,8 +174,8 @@ pub fn check[S: mod copy + Eq](
                 if i == nodes.len() {
                     break;
                 }
-                let contains = at(in forward.as_slice(), i) != ABSENT
-                    && at(in reverse.as_slice(), i) != ABSENT;
+                let contains = reaches(in forward.as_slice(), i)
+                    && reaches(in reverse.as_slice(), i);
                 let _ = member.try_set(i, contains);
                 if contains {
                     pending.try_set(i, false);
@@ -197,15 +203,15 @@ pub fn check[S: mod copy + Eq](
     }
 }
 
-fn find[S: mod copy + Eq](in nodes: Slice[Node[S]], state: S, pending: bool) -> u64 {
+fn find[S: mod copy + Eq](in nodes: Slice[Node[S]], state: S, pending: bool) -> Option[u64] {
     let mut index: u64 = 0;
     for node in nodes {
         if node.pending == pending && node.state.eq(state) {
-            return index;
+            return Option::Some(index);
         }
         index = index +% 1;
     }
-    ABSENT
+    Option::None
 }
 
 fn sort(inout choices: ChunkSeq[Action]) {
@@ -250,11 +256,15 @@ fn route[S: mod copy](in nodes: Slice[Node[S]], target: u64) -> ActionPath {
         match nodes.try_get(current) {
             Option::Some(node) => {
                 initial_index = node.initial_index;
-                if node.parent == ABSENT {
-                    break;
+                match node.came_from {
+                    Option::Some(arrival) => {
+                        backwards.push(arrival.action);
+                        current = arrival.parent;
+                    },
+                    Option::None => {
+                        break;
+                    },
                 }
-                backwards.push(node.action);
-                current = node.parent;
             },
             Option::None => {
                 break;
@@ -267,7 +277,8 @@ fn route[S: mod copy](in nodes: Slice[Node[S]], target: u64) -> ActionPath {
 
 copy struct Enabled {
     node: u64,
-    target: u64,
+    // None when a search limit left the next state unexplored.
+    target: Option[u64],
     id: u64,
     class: u64,
 }
@@ -316,7 +327,7 @@ fn fair_cycle(
         // `needed` stores the class as its label for deduplication.
         for choice in actions {
             if choice.node == action.from
-                && choice.target == action.to
+                && choice.target == Option::Some(action.to)
                 && choice.class == action.label
             {
                 walk.push(choice.id);
@@ -370,11 +381,12 @@ fn everywhere_enabled(in actions: Slice[Enabled], in member: Slice[bool], class:
 
 fn internal_action(in actions: Slice[Enabled], in member: Slice[bool], class: u64) -> Option[Edge] {
     for action in actions {
-        if action.class == class
-            && inside(in member, action.node)
-            && inside(in member, action.target)
-        {
-            return Option::Some(Edge { from: action.node, to: action.target, label: class });
+        if action.class == class && inside(in member, action.node) {
+            if let Option::Some(target) = action.target {
+                if inside(in member, target) {
+                    return Option::Some(Edge { from: action.node, to: target, label: class });
+                }
+            }
         }
     }
     Option::None

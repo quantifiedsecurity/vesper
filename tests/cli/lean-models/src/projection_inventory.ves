@@ -1,0 +1,208 @@
+// Validate the one-to-one correspondence between input occurrences,
+// omitted definitions and independently audited proof variants.
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fmt::text::push_u64;
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{ARRAY, Doc, NONE, NULL, item, items, kind, root, unique_field};
+use self::proof_fields::{MODULE, NAME, digits, distinct, equals, number, same, text, unique};
+
+const DUPLICATE_LIST: Str = "duplicates";
+pub const DUPLICATE_COUNT: Str = "duplicate_constants";
+const IDENTICAL: Str = "identical_safe_theorem_realization";
+const VARIANT: Str = "safe_theorem_proof_variant";
+const FIRST: Str = "first_module";
+const REPEATED: Str = "repeated_module";
+const REASON: Str = "reason";
+const OMISSION_LIST: Str = "omitted";
+pub const OMISSION_COUNT: Str = "omitted_constants";
+const PARENT: Str = "parent";
+const UNSAFE_SUFFIX: Str = "._unsafe_rec";
+const AUXILIARY: Str = "matched_partial_unsafe_rec";
+pub const ALIAS_LIST: Str = "proof_aliases";
+const ALIAS_COUNT: Str = "proof_alias_count";
+const NAMESPACE: Str = "ResourceKernelProofAliases.realization_";
+const CHECKED_VARIANT: Str = "checked_safe_theorem_variant";
+pub const ORIGINAL: Str = "original_name";
+pub const SOURCE: Str = "source_module";
+pub const CANONICAL: Str = "canonical_module";
+const ORDINAL: Str = "source_occurrence";
+const GROUP: Str = "original_group";
+const OCCURRENCE_LIST: Str = "occurrences";
+const OCCURRENCE_COUNT: Str = "original_constant_occurrences";
+const INPUT_COUNT: Str = "original_constants";
+pub const RETAINED: Str = "retained_constants";
+pub const OUTPUT_COUNT: Str = "output_constants";
+const NODES: Str = "logical_expression_nodes";
+const INDEX: Str = "index";
+const DISPOSITION: Str = "disposition";
+const KEEP: Str = "retained_canonical_info";
+const OMIT: Str = "omitted_auxiliary";
+const PROOF: Str = "proof_alias";
+const ALIAS: Str = "alias";
+
+fn member(in d: Doc, row: u64, in field: Str, in modules: Interner) -> bool {
+    let module = text(in d, row, in field);
+    modules.lookup(in module.as_str()).is_some()
+}
+
+fn rows(in d: Doc, in list_key: Str, in count_key: Str) -> Option[u64] {
+    let list = unique_field(in d, root(in d), in list_key);
+    if kind(in d, list) != ARRAY || items(in d, list) != number(in d, root(in d), in count_key) {
+        return Option::None;
+    }
+    Option::Some(list)
+}
+
+fn duplicates(in d: Doc, in modules: Interner) -> bool {
+    let list = match rows(in d, in DUPLICATE_LIST, in DUPLICATE_COUNT) {
+        Option::Some(node) => node,
+        Option::None => return false,
+    };
+    for i in 0..items(in d, list) {
+        let r = item(in d, list, i);
+        if text(in d, r, in NAME).is_empty()
+            || (!equals(in d, r, in REASON, in IDENTICAL)
+                && !equals(in d, r, in REASON, in VARIANT))
+            || !member(in d, r, in FIRST, in modules)
+            || !member(in d, r, in REPEATED, in modules)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn omissions(in d: Doc, in modules: Interner) -> Option[Interner] {
+    let list = rows(in d, in OMISSION_LIST, in OMISSION_COUNT)?;
+    let mut omitted = interner_new();
+    for i in 0..items(in d, list) {
+        let r = item(in d, list, i);
+        let parent = text(in d, r, in PARENT);
+        let expected = concat(in parent.as_str(), in UNSAFE_SUFFIX);
+        if parent.is_empty()
+            || !unique(inout omitted, in expected.as_str())
+            || !equals(in d, r, in NAME, in expected.as_str())
+            || !equals(in d, r, in REASON, in AUXILIARY)
+            || !member(in d, r, in MODULE, in modules)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(omitted)
+}
+
+fn aliases(in d: Doc, in modules: Interner) -> Option[Interner] {
+    let list = rows(in d, in ALIAS_LIST, in ALIAS_COUNT)?;
+    let mut roots = interner_new();
+    for i in 0..items(in d, list) {
+        let r = item(in d, list, i);
+        let name = text(in d, r, in NAME);
+        let original = text(in d, r, in ORIGINAL);
+        let group = distinct(in d, unique_field(in d, r, in GROUP))?;
+        if !starts_with(in name.as_bytes(), in NAMESPACE.as_bytes())
+            || !digits(in name.as_bytes()[(NAMESPACE.len())..name.len()])
+            || !unique(inout roots, in name.as_str())
+            || !equals(in d, r, in REASON, in CHECKED_VARIANT)
+            || original.is_empty()
+            || group.lookup(in original.as_str()).is_none()
+            || !member(in d, r, in SOURCE, in modules)
+            || !member(in d, r, in CANONICAL, in modules)
+            || number(in d, r, in ORDINAL) == NONE
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(roots)
+}
+
+fn counts(in d: Doc) -> bool {
+    let r = root(in d);
+    let original = number(in d, r, in INPUT_COUNT);
+    let occurrences = number(in d, r, in OCCURRENCE_COUNT);
+    let kept = number(in d, r, in RETAINED);
+    let removed = number(in d, r, in OMISSION_COUNT);
+    let duplicate = number(in d, r, in DUPLICATE_COUNT);
+    let variants = number(in d, r, in ALIAS_COUNT);
+    let output = number(in d, r, in OUTPUT_COUNT);
+    let nodes = number(in d, r, in NODES);
+    kept > 0
+        && kept <= original
+        && original <= occurrences
+        && occurrences != NONE
+        && original -% kept == removed
+        && occurrences -% original == duplicate
+        && variants <= duplicate
+        && kept <= output
+        && output != NONE
+        && output -% kept == variants
+        && nodes > 0
+        && nodes != NONE
+}
+
+fn position(in module: Str, index: u64) -> String {
+    let mut buffer = @vesper-test/lean-runner::concat(in module, in "/");
+    push_u64(inout buffer, index);
+    buffer
+}
+
+fn linked(in d: Doc, variant: u64, in module: Str, index: u64, in name: Str) -> bool {
+    let list = unique_field(in d, root(in d), in ALIAS_LIST);
+    let record = item(in d, list, variant);
+    equals(in d, record, in ORIGINAL, in name)
+        && equals(in d, record, in SOURCE, in module)
+        && number(in d, record, in ORDINAL) == index
+}
+
+pub fn occurrences(in d: Doc, in modules: Interner) -> Option[Interner] {
+    if !counts(in d) || !duplicates(in d, in modules) {
+        return Option::None;
+    }
+    let omitted = omissions(in d, in modules)?;
+    let variants = aliases(in d, in modules)?;
+    let list = rows(in d, in OCCURRENCE_LIST, in OCCURRENCE_COUNT)?;
+    let mut positions = interner_new();
+    let mut names = interner_new();
+    let mut dropped = interner_new();
+    let mut used = interner_new();
+    for i in 0..items(in d, list) {
+        let row = item(in d, list, i);
+        let name = text(in d, row, in NAME);
+        let module = text(in d, row, in MODULE);
+        let index = number(in d, row, in INDEX);
+        let pos = position(in module.as_str(), index);
+        if index == NONE
+            || name.is_empty()
+            || modules.lookup(in module.as_str()).is_none()
+            || !unique(inout positions, in pos.as_str())
+        {
+            return Option::None;
+        }
+        let _ = names.intern(in name.as_str());
+        let value = unique_field(in d, row, in ALIAS);
+        if equals(in d, row, in DISPOSITION, in PROOF) {
+            let alias = text(in d, row, in ALIAS);
+            let variant = variants.lookup(in alias.as_str())?;
+            if !unique(inout used, in alias.as_str())
+                || !linked(in d, variant.index(), in module.as_str(), index, in name.as_str())
+            {
+                return Option::None;
+            }
+        } else if value == NONE || kind(in d, value) != NULL {
+            return Option::None;
+        } else if equals(in d, row, in DISPOSITION, in OMIT) {
+            if !unique(inout dropped, in name.as_str()) {
+                return Option::None;
+            }
+        } else if !equals(in d, row, in DISPOSITION, in KEEP) {
+            return Option::None;
+        }
+    }
+    if names.len() != number(in d, root(in d), in INPUT_COUNT)
+        || !same(in used, in variants)
+        || !same(in dropped, in omitted)
+    {
+        return Option::None;
+    }
+    Option::Some(variants)
+}

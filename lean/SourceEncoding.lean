@@ -672,4 +672,36 @@ theorem srcWhile_greatest {w : Nat} {Q V B : Type}
       ∀ rival ⊆ seed, InductiveFamily (srcLoop F entry cond body holds) rival → rival ⊆ kept :=
   encoded_greatest hCov hPrec hTotal seed b
 
+/-- End-to-end pipeline soundness combining `CircuitTranslation`, `QualifierInference`,
+    and `SourceEncoding`. -/
+theorem src_pipeline_end_to_end_sound {w : Nat} {Q V B : Type}
+    (F : FuncInterp w) (entry : SrcState w → Prop)
+    (cond : SrcExpr w) (body : SrcStmt w) (holds : Q → SrcState w → Prop)
+    (C : SrcLoopCircuit w Q V B)
+    (hWitness : ∀ phase t, EndState (srcLoop F entry cond body holds) phase t →
+      ∃ v, C.live phase v ∧ C.stateOf phase v = t)
+    (hInterp : ∀ phase q v, C.live phase v →
+      evalLit (C.g phase q) (C.envOf v) (C.goal phase q).defined = true →
+      evalLit (C.g phase q) (C.envOf v) (C.goal phase q).boolBit = true →
+      holds q (C.stateOf phase v))
+    (hSolveSound : ∀ phase q mask b b', C.solve phase q mask b = some (true, b') →
+      ∀ v, mask v →
+        evalLit (C.g phase q) (C.envOf v) (C.assumed phase q) = true ∧
+        evalLit (C.g phase q) (C.envOf v) (C.reach phase q) = true ∧
+        evalLit (proveUnderCounterexample (C.g phase q) (C.assumed phase q)
+          (C.reach phase q) (C.goal phase q)).1 (C.envOf v)
+          (proveUnderCounterexample (C.g phase q) (C.assumed phase q)
+            (C.reach phase q) (C.goal phase q)).2 = false)
+    {seed kept : List Q} {b final : B}
+    (hrun : infer C.toEncoding.ask seed b = some (kept, final))
+    (post : SrcState w → Prop)
+    (hpost : ∀ s, Models (srcLoop F entry cond body holds) kept s →
+      evalSrcExpr F s cond = some (.bool false) → post s) :
+    (∀ s, Reaches (srcLoop F entry cond body holds) s →
+      Models (srcLoop F entry cond body holds) kept s) ∧
+    (∀ s0 sEnd, entry s0 → ExecStmt F s0 (.whileLoop cond body) sEnd → post sEnd) := by
+  have hCov := srcEncoding_covers F entry cond body holds C hWitness hInterp hSolveSound
+  exact ⟨fun _ hreach => srcWhile_trace_sound F entry cond body holds C hCov hrun hreach,
+         fun _ _ hEntry hExec => srcWhile_exit_sound F entry cond body holds C hCov hrun post hpost hEntry hExec⟩
+
 end Vesper.SourceEncoding

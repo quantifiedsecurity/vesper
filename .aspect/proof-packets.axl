@@ -1,0 +1,74 @@
+"""Replay named Lean proof profiles with the Vesper model test executable."""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+
+_DATA = "tests/cli/lean-models/data/proofs.golden"
+_RESOURCE = "resource_model42"
+_AUDIT_SUITES = ["format_proof_cli", "proof_audit_cli", "proof_audit_private", "regions_backends", "verify_extract_cli", "verify_extract_emission", "verify_extract_recursive"]
+_EVIDENCE_LIMIT = 8 * 1024 * 1024
+
+def _evidence(profile, output):
+    name = profile["label"]
+    resource = name == _RESOURCE
+    marker = profile["marker"] + " "
+    stream = output.stderr if resource else output.stdout
+    records = [line[len(marker):] for line in stream.splitlines() if line.startswith(marker)]
+    if len(records) != 1 or len(records[0]) > _EVIDENCE_LIMIT:
+        fail("Expected one bounded proof record from " + name)
+    report = json.decode(records[0])
+    if report["scope"] != profile["scope"]:
+        fail("Incorrect claim scope for " + name)
+    if resource:
+        count = report["strict_audited_roots"]
+        if report["manual_roots"] < len(profile["required"]) or count < report["manual_roots"]:
+            fail("Resource proof omitted required roots")
+        partitions = report["strict_partitions"]
+    else:
+        if report["whole_checker_verified"] != False or sorted(report["source_modules"]) != sorted(profile["modules"]):
+            fail("Unexpected proof boundary for " + name)
+        authored = report["authored_theorems"]
+        if any([claim not in authored for claim in profile["required"]]):
+            fail("Missing required theorem in " + name)
+        audited = [theorem["name"] for batch in report["audits"] for theorem in batch["theorems"]]
+        if sorted(audited) != sorted(report["audited_roots"]) or len({root: True for root in audited}) != len(audited):
+            fail("Inconsistent audit partitions in " + name)
+        count = len(audited)
+        partitions = len(report["audits"])
+    if count < 1 or partitions < 1:
+        fail("Empty proof replay for " + name)
+    return "%s: %d roots in %d partitions" % (name, count, partitions)
+
+def _run(ctx):
+    args = ctx.args.tool_args
+    if len(args) < 3:
+        fail("Pass the Vesper executable, Lean executable, model test runner, and optionally profile names")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    compiler, lean, binary = [root_path(cwd, arg) for arg in args[:3]]
+    catalog = json.decode(ctx.std.fs.read_to_string(root + "/" + _DATA))
+    profiles = {profile["label"]: profile for profile in catalog}
+    requests = args[3:] or profiles.keys() + _AUDIT_SUITES
+    if len(profiles) != len(catalog) or not requests or any([name not in profiles and name not in _AUDIT_SUITES for name in requests]):
+        fail("Incomplete or ambiguous proof selection")
+    work = scratch_dir(ctx, "proof-models-")
+    env = {"VESPER": compiler, "VESPER_REPO": root, "VESPER_LEAN": lean, "TMPDIR": work, "TEMP": work}
+    for name in requests:
+        ctx.std.io.stdout.write("Checking " + name + "\n")
+        env["VESPER_PROOF_PACKET"] = name
+        output = command(ctx, binary, [], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not output.status.success:
+            ctx.std.io.stderr.write(output.stderr)
+            fail("Proof replay failed for " + name)
+        if name in _AUDIT_SUITES:
+            ctx.std.io.stdout.write("Passed " + name + "\n")
+        else:
+            ctx.std.io.stdout.write(_evidence(profiles[name], output) + "\n")
+    return 0
+
+test_proof_packets = task(
+    kind = "test-proof-packets",
+    group = ["acceptance"],
+    implementation = _run,
+    summary = "Compile and audit named Lean proof packets with the Vesper model suite",
+    args = {"tool_args": args.trailing_var_args(description = "Vesper, Lean, model executable and profile names")},
+)

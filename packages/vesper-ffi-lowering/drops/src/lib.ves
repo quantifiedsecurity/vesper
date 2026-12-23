@@ -1,71 +1,98 @@
-// @vesper/ffi-drops: the drops of the foreign (`.vsys`) lowering
-// (`insert`, `check_rows`, `DropCallees`) over `@vesper/place-ir` and
-// `@vesper/check-data`.
+// @vesper/ffi-drops: the drops of the handles a `.vsys` library declares with
+// a drop import (manuscript §16.3). `generate` gives each such handle `H` the
+// functions `$drop$H` and `$drop$Option$H`; `insert` calls them in the lowered
+// program wherever a value holding the handle is released, exactly once on
+// every path.
 
-use @vesper/check-data::pack_text;
-use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, TyPass, Types, Vars, display, substitute, vars_new};
-use @vesper/check-data::util::{
-    add,
-    inc,
-    n32,
-    push_decimal,
-    return_vector,
-    take_vector,
-    u32_at,
-    u64_at,
-    u8_at,
-    w,
-};
-use @vesper/check-data::world::{Adt, World, constructor, field_step};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, put_program, read_program};
+use @vesper/check-data::types::{TyKind, TyPass, Types, display, substitute};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u8_at, w};
+use @vesper/check-data::world::{World, field_step};
+use @vesper/library-ir::drops::{DropKind, HandleDrop, Table, ctor, handle_drop_plan};
+use @vesper/place-ir::{InstRow, Program};
+use @vesper/place-ir-lower::ast::Ast;
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
 use @vesper/place-ir::tokens::thread_tokens;
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// The name prefixes of a handle's drop functions.
 const DROP_PREFIX: Str = "$drop$";
 const DROP_OPTION_PREFIX: Str = "$drop$Option$";
+// The effect name prefix of an imported library (`Ffi$Lib`).
 const EFFECT_PREFIX: Str = "Ffi$";
+// The parts of the names of a generator's frame types (@vesper/ast
+// generators).
+const FRAME_NAME: Str = "_generator_frame_";
+const METHOD_FRAME_NAME: Str = "_generator_method_frame_";
+const DOLLAR: u8 = 36;
+const APOSTROPHE: u8 = 39;
+// The words before a lowered parameter's projections (name, pass, count),
+// and in all beside them (those, its type and its two span words).
+const PARAM_HEAD_WORDS: u64 = 3;
+const PARAM_WORDS: u64 = 6;
+// A `Read`'s operands (root, path, pass, projection count) and a
+// one-argument `Call`'s (name, count, pass, value, root, path, then two
+// words for no out-storage).
+const READ_WORDS: u64 = 4;
+const CALL_WORDS: u64 = 8;
 
-pub copy struct FnMeta {
-    name: u32,
-    fip: bool,
-    span_start: u64,
-    span_end: u64,
+// What `insert` needs of the lowered functions' declarations: each one's
+// effect row id (`rows`, beside `names`), and the `fip` ones, which hold no
+// handle.
+pub struct Functions {
+    pub names: ChunkSeq[u32],
+    pub rows: ChunkSeq[u32],
+    pub fips: ChunkSeq[u32],
 }
 
+// The declarations of the functions of `ast`. A function names its effect row
+// by id, or, when `typed`, by the row's type where it has one.
+pub fn declared_functions(in ast: Ast, in types: Types, typed: bool) -> Functions {
+    let mut functions = Functions {
+        names: ChunkSeq::new[u32](),
+        rows: ChunkSeq::new[u32](),
+        fips: ChunkSeq::new[u32](),
+    };
+    for fi in 0..ast.fns.len() {
+        if let Option::Some(function) = ast.fns.try_get(fi) {
+            functions.names.push(function.name);
+            if typed && types.kind(function.effects) == TyKind::Row {
+                functions.rows.push(types.node(function.effects).r2);
+            } else {
+                functions.rows.push(function.effects);
+            }
+            if function.fip {
+                functions.fips.push(function.name);
+            }
+        }
+    }
+    functions
+}
+
+// The row id of the function named `name`, or 0, the empty row.
+fn row_of(in functions: Functions, name: u32) -> u32 {
+    let at = list_find_u32(in functions.names, name);
+    if at == NONE64 {
+        0
+    } else {
+        u32_at(in functions.rows, at)
+    }
+}
+
+// A drop call `insert` emitted: the function it is in, the handle it releases
+// and the library effect that call performs.
 pub copy struct DropSite {
     graph: u32,
     handle: u32,
     effect: u32,
 }
 
-pub copy struct DropItem {
-    block: u64,
-    at: u64,
-    // 0 = Value(v, ty), 1 = Place(root, path, ty), 2 = OtherFields(ty, keep)
-    kind: u8,
-    value: u32,
-    root: u32,
-    path: u64,
-    ty: u32,
-    keep: u32,
-}
-
-pub copy struct EdgeSplit {
-    from: u64,
-    to: u64,
-}
-
-pub struct FnPlan {
-    fi: u64,
-    ok: bool,
-    splits: ChunkSeq[EdgeSplit],
-    before_inst: ChunkSeq[DropItem],
-    after_inst: ChunkSeq[DropItem],
-    before_term: ChunkSeq[DropItem],
+// The handle types with a drop import, and the effect of each.
+struct Handles {
+    types: ChunkSeq[u32],
+    effects: ChunkSeq[u32],
 }
 
 fn push_str(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -96,11 +123,23 @@ fn sym_starts_with(in names: Names, sym: u32, in prefix: Str) -> bool {
     true
 }
 
-fn sym_has_byte(in names: Names, sym: u32, byte: u8) -> bool {
+// Whether the text of `sym` contains `part`.
+fn sym_contains(in names: Names, sym: u32, in part: Str) -> bool {
+    let want = part.as_bytes();
     let lo = names.start(sym);
     let hi = names.end(sym);
-    for i in lo..hi {
-        if u8_at(in names.text, i) == byte {
+    if hi -% lo < want.len() {
+        return false;
+    }
+    for at in lo..inc(hi -% want.len()) {
+        let mut same = true;
+        for k in 0..want.len() {
+            if u8_at(in names.text, add(at, k)) != want.try_get(k).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
             return true;
         }
     }
@@ -317,60 +356,34 @@ fn find_fn_by_name(in program: Program, name: u32) -> u64 {
     NONE64
 }
 
-// ----- droppable handles & drop_function --------------------------------------
-
-// Returns parallel `(handles, effects)` for every `$drop$<H>` function in `program`.
-fn droppable(in ctx: Ctx, in program: Program) -> (ChunkSeq[u32], ChunkSeq[u32]) {
-    let mut handles = ChunkSeq::new[u32]();
-    let mut effects = ChunkSeq::new[u32]();
-    let prefix_len: u64 = 6;
+fn droppable_handles(
+    inout ctx.{names, types}: Ctx,
+    in program: Program,
+    in functions: Functions,
+) -> Handles {
+    let mut found = Handles { types: ChunkSeq::new[u32](), effects: ChunkSeq::new[u32]() };
     for fi in 0..program.fn_count() {
         let func = program.function(fi);
-        if !sym_starts_with(in ctx.names, func.name, in DROP_PREFIX) {
+        if !sym_starts_with(in ctx.names, func.name, in DROP_PREFIX)
+            || sym_starts_with(in ctx.names, func.name, in DROP_OPTION_PREFIX)
+        {
             continue;
         }
-        let lo = ctx.names.start(func.name);
-        let hi = ctx.names.end(func.name);
-        let mut has_dollar = false;
-        for i in add(lo, prefix_len)..hi {
-            if u8_at(in ctx.names.text, i) == 36 {
-                has_dollar = true;
-            }
-        }
-        if has_dollar {
-            continue;
-        }
-        let (_, _, _, effects_ty, _, _) = fn_header_offsets(in program, fi);
-        let row_id = ctx.types.node(effects_ty).r2;
-        let row = ctx.types.row(row_id);
+        let row = ctx.types.row(row_of(in functions, func.name));
         if row.n == 0 {
             continue;
         }
-        let eff_name = ctx.types.effect_at(w(row.a)).name;
-        // Intern handle name directly from slice (no mutation needed if we pass inout names,
-        // or we compare bytes; here we intern into a copy or pass inout c.names).
-        // Note: handled in caller with `inout c`.
-        handles.push(func.name);
-        effects.push(eff_name);
-    }
-    (handles, effects)
-}
-
-fn droppable_resolved(inout ctx: Ctx, in program: Program) -> (ChunkSeq[u32], ChunkSeq[u32]) {
-    let (raw_fns, effects) = droppable(in ctx, in program);
-    let mut handles = ChunkSeq::new[u32]();
-    let prefix_len: u64 = 6;
-    for i in 0..raw_fns.len() {
-        let fn_sym = u32_at(in raw_fns, i);
-        let lo = ctx.names.start(fn_sym);
-        let hi = ctx.names.end(fn_sym);
-        let mut buf = ChunkSeq::new[u8]();
-        for k in add(lo, prefix_len)..hi {
-            buf.push(u8_at(in ctx.names.text, k));
+        let effect = ctx.types.effect_at(w(row.a)).name;
+        let lo = add(ctx.names.start(func.name), DROP_PREFIX.as_bytes().len());
+        let hi = ctx.names.end(func.name);
+        let mut handle = ChunkSeq::new[u8]();
+        for i in lo..hi {
+            handle.push(u8_at(in ctx.names.text, i));
         }
-        handles.push(ctx.names.intern(in buf[0..buf.len()]));
+        found.types.push(ctx.names.intern(in handle [0.. handle.len()]));
+        found.effects.push(effect);
     }
-    (handles, effects)
+    found
 }
 
 fn drop_function(inout ctx.{names, types}: Ctx, ty: u32) -> u32 {
@@ -574,7 +587,7 @@ fn borrowed_scrutinees(
         if pass != w(TyPass::Sink) && !list_has_u32(in bound_names, param_name) {
             bound_names.push(param_name);
         }
-        pos = add(pos, add(6, nproj));
+        pos = add(pos, add(PARAM_WORDS, nproj));
     }
     let mut r#out = ChunkSeq::new[u32]();
     loop {
@@ -627,8 +640,7 @@ fn release_wildcards(
     inout ctx: Ctx,
     inout program: Program,
     fi: u64,
-    in handles: ChunkSeq[u32],
-    in effects: ChunkSeq[u32],
+    in handles: Handles,
     inout sites: ChunkSeq[DropSite],
 ) {
     let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
@@ -650,7 +662,7 @@ fn release_wildcards(
             if ty == NONE32 {
                 continue;
             }
-            let handle = direct_or_option_handle(in ctx, ty, in handles);
+            let handle = direct_or_option_handle(in ctx, ty, in handles.types);
             if handle == NONE32 {
                 continue;
             }
@@ -674,15 +686,15 @@ fn release_wildcards(
             program.put(0, Tag::OptName);
             inst.op = Op::Call;
             inst.a = op_start;
-            inst.n = 8;
+            inst.n = CALL_WORDS;
             inst.ty = target_res;
             let _ = program.insts.try_set(ii, inst);
             fn_set_value_type(inout program, fi, inst.dest, target_res);
-            let handle_index = list_find_u32(in handles, handle);
+            let at = list_find_u32(in handles.types, handle);
             sites.push(DropSite {
                 graph: func.name,
                 handle,
-                effect: u32_at(in effects, handle_index),
+                effect: u32_at(in handles.effects, at),
             });
         }
     }
@@ -744,7 +756,7 @@ fn wild_handle(
             }
             return (false, pos);
         }
-        let packed = constructor(in ctx.world, NONE32, ctor_name);
+        let packed = ctor(in ctx.names, in ctx.world, ctor_name);
         if packed == NONE64 {
             for i in 0..n {
                 pos = inc(pos);
@@ -761,9 +773,10 @@ fn wild_handle(
         for i in 0..n {
             let field_name = n32(program.op(pos));
             pos = inc(pos);
-            let field_ty = ctx.world.find_field(variant, field_name);
-            if field_ty != NONE32 {
-                let sub_ty = substitute(inout ctx.types, field_ty, in vars);
+            let field = ctx.world.find_field(variant, field_name);
+            if field != NONE32 {
+                let declared = ctx.world.field(w(field)).ty;
+                let sub_ty = substitute(inout ctx.types, declared, in vars);
                 let (hit, next) = wild_handle(inout ctx, in program, pos, sub_ty, in handles);
                 pos = next;
                 if hit {
@@ -805,7 +818,7 @@ fn refuse_unplaced(
                             in handles,
                         );
                         if hit {
-                            err.push(39);
+                            err.push(APOSTROPHE);
                             push_sym(inout err, in ctx.names, func.name);
                             push_str(
                                 inout err,
@@ -858,7 +871,7 @@ fn refuse_unplaced(
                         let held = holds(inout ctx, ty, in handles, inout seen);
                         return_vector[u32](inout ctx.types.work.ids, sink seen);
                         if held {
-                            err.push(39);
+                            err.push(APOSTROPHE);
                             push_sym(inout err, in ctx.names, func.name);
                             push_str(
                                 inout err,
@@ -874,87 +887,59 @@ fn refuse_unplaced(
     true
 }
 
-// ----- split_edge & apply -----------------------------------------------------
-
-fn split_edge(inout program: Program, fi: u64, from_rel: u64, to_rel: u64) {
-    let mut func = program.function(fi);
-    let at_rel = func.bc;
-    let from_abs = add(func.b0, from_rel);
-    let to_abs = add(func.b0, to_rel);
-    let mut from_blk = program.block(from_abs);
-    // Outgoing token of `from_blk`: header word at 2 + ni * 2
-    let incoming_count = program.op(inc(from_blk.ha));
-    let token = program.op(add(from_blk.ha, add(2, incoming_count *% 2)));
-    // Build new block header: entry_token, 1, (from_rel, token), outgoing_token, 0 params
-    let header_start = program.ops.len();
-    program.put(token, Tag::Raw);
-    program.put(1, Tag::Raw);
-    program.put(from_rel, Tag::Block);
-    program.put(token, Tag::Raw);
-    program.put(token, Tag::Raw);
-    program.put(0, Tag::Raw);
-    let header_len = program.ops.len() -% header_start;
-    // Terminator: Jump { block: to_rel, args: [] }
-    let term_start = program.ops.len();
-    program.put(to_rel, Tag::Block);
-    program.put(0, Tag::Raw);
-    let term_len = program.ops.len() -% term_start;
-    // Ensure `func`'s blocks are contiguous at the end of `p.blocks` before pushing.
-    let new_b0 = program.blocks.len();
-    if add(func.b0, func.bc) != new_b0 {
-        for bi in func.b0..add(func.b0, func.bc) {
-            program.blocks.push(program.block(bi));
-        }
-        func.b0 = new_b0;
+// The types of the parameters, values and locals of function `fi`.
+fn function_types(in program: Program, fi: u64) -> ChunkSeq[u32] {
+    let (param_count, params_op, _, _, nv_op, locals_op) = fn_header_offsets(in program, fi);
+    let mut kinds = ChunkSeq::new[u32]();
+    let mut pos = params_op;
+    for _ in 0..param_count {
+        let nproj = program.op(add(pos, 2));
+        kinds.push(n32(program.op(add(pos, add(PARAM_HEAD_WORDS, nproj)))));
+        pos = add(pos, add(PARAM_WORDS, nproj));
     }
-    program.blocks.push(BlockRow {
-        ha: header_start,
-        hn: header_len,
-        i0: 0,
-        ic: 0,
-        term: Term::Jump,
-        ta: term_start,
-        tn: term_len,
-    });
-    func.bc = inc(func.bc);
-    let _ = program.fns.try_set(fi, func);
-    // Rewrite `from_blk`'s terminator target `to_rel -> at_rel`.
-    let from_abs_new = add(func.b0, from_rel);
-    from_blk = program.block(from_abs_new);
-    if from_blk.term == Term::Branch {
-        if program.op(inc(from_blk.ta)) == to_rel {
-            let _ = program.ops.try_set(inc(from_blk.ta), at_rel);
-        }
-        if program.op(add(from_blk.ta, 2)) == to_rel {
-            let _ = program.ops.try_set(add(from_blk.ta, 2), at_rel);
-        }
-    } else if from_blk.term == Term::Match {
-        let arm_count = program.op(inc(from_blk.ta));
-        let mut pos = add(from_blk.ta, 2);
-        for i in 0..arm_count {
-            pos = skip_pattern(in program, pos);
-            if program.op(pos) == to_rel {
-                let _ = program.ops.try_set(pos, at_rel);
-            }
-            pos = inc(pos);
-        }
+    for i in 0..program.op(nv_op) {
+        kinds.push(n32(program.op(add(inc(nv_op), inc(i *% 2)))));
     }
+    for i in 0..program.op(locals_op) {
+        kinds.push(n32(program.op(add(inc(locals_op), inc(i *% 2)))));
+    }
+    kinds
 }
 
+// Whether a value of `ty` holds a handle.
+fn holds_one(inout ctx: Ctx, ty: u32, in handles: ChunkSeq[u32]) -> bool {
+    let mut seen = take_vector[u32](inout ctx.types.work.ids);
+    let found = holds(inout ctx, ty, in handles, inout seen);
+    return_vector[u32](inout ctx.types.work.ids, sink seen);
+    found
+}
+
+// Whether `ty` is a generator's frame that holds a handle. A frame's slot
+// copies the handle as the generator suspends and resumes, so no drop call in
+// the generator releases it exactly once.
+fn frame_holds(inout ctx: Ctx, ty: u32, in handles: ChunkSeq[u32]) -> bool {
+    let node = ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && (sym_contains(in ctx.names, node.name, in FRAME_NAME)
+            || sym_contains(in ctx.names, node.name, in METHOD_FRAME_NAME))
+        && holds_one(inout ctx, ty, in handles)
+}
+
+// Appends the call that releases what `item` names to the instructions, after
+// a `Read` of the place when it names one.
 fn emit_drop(
     inout ctx: Ctx,
     inout program: Program,
     fi: u64,
-    in item: DropItem,
-    in handles: ChunkSeq[u32],
-    in effects: ChunkSeq[u32],
+    in item: HandleDrop,
+    in handles: Handles,
     inout next_val: u32,
     inout sites: ChunkSeq[DropSite],
     inout err: ChunkSeq[u8],
 ) -> bool {
     let func = program.function(fi);
-    if item.kind == 2 {
-        push_str(inout err, in "'");
+    if item.kind == DropKind::OtherFields {
+        err.push(APOSTROPHE);
         push_sym(inout err, in ctx.names, func.name);
         push_str(inout err, in "' drops the fields of a `");
         display(in ctx.types, in ctx.names, item.ty, inout err);
@@ -966,9 +951,9 @@ fn emit_drop(
         );
         return false;
     }
-    let handle = direct_or_option_handle(in ctx, item.ty, in handles);
+    let handle = direct_or_option_handle(in ctx, item.ty, in handles.types);
     if handle == NONE32 {
-        push_str(inout err, in "'");
+        err.push(APOSTROPHE);
         push_sym(inout err, in ctx.names, func.name);
         push_str(inout err, in "' drops a `");
         display(in ctx.types, in ctx.names, item.ty, inout err);
@@ -992,7 +977,7 @@ fn emit_drop(
     }
     let (_, _, target_res, _, _, _) = fn_header_offsets(in program, drop_fi);
     let mut value = item.value;
-    if item.kind == 1 {
+    if item.kind == DropKind::Place {
         value = next_val;
         next_val = next_val +% 1;
         fn_set_value_type(inout program, fi, value, item.ty);
@@ -1001,19 +986,7 @@ fn emit_drop(
         program.put(item.path, Tag::Path);
         program.put(w(TyPass::Sink), Tag::Raw);
         program.put(0, Tag::Raw);
-        program.insts.push(InstRow {
-            dest: value,
-            ty: item.ty,
-            s0: 0,
-            s1: 0,
-            has_token: 0,
-            tin: 0,
-            tout: 0,
-            fallible: 0,
-            op: Op::Read,
-            a: read_ops,
-            n: 4,
-        });
+        program.insts.push(instruction(Op::Read, value, item.ty, read_ops, READ_WORDS));
     }
     let dest = next_val;
     next_val = next_val +% 1;
@@ -1027,161 +1000,132 @@ fn emit_drop(
     program.put(0, Tag::Path);
     program.put(0, Tag::Raw);
     program.put(0, Tag::OptName);
-    program.insts.push(InstRow {
-        dest,
-        ty: target_res,
-        s0: 0,
-        s1: 0,
-        has_token: 0,
-        tin: 0,
-        tout: 0,
-        fallible: 0,
-        op: Op::Call,
-        a: call_ops,
-        n: 8,
-    });
-    let handle_index = list_find_u32(in handles, handle);
-    sites.push(DropSite { graph: func.name, handle, effect: u32_at(in effects, handle_index) });
+    program.insts.push(instruction(Op::Call, dest, target_res, call_ops, CALL_WORDS));
+    let at = list_find_u32(in handles.types, handle);
+    sites.push(DropSite { graph: func.name, handle, effect: u32_at(in handles.effects, at) });
     true
 }
 
+// An instruction with no source span; `thread_tokens` gives it its tokens.
+fn instruction(op: u8, dest: u32, ty: u32, a: u64, n: u64) -> InstRow {
+    InstRow { dest, ty, s0: 0, s1: 0, has_token: 0, tin: 0, tout: 0, fallible: 0, op, a, n }
+}
+
+// Emits the drops of `plan` in table `table` at instruction `at` of `block`,
+// in plan order.
+fn emit_at(
+    inout ctx: Ctx,
+    inout program: Program,
+    fi: u64,
+    in plan: Slice[HandleDrop],
+    table: u8,
+    block: u64,
+    at: u64,
+    in handles: Handles,
+    inout next_val: u32,
+    inout sites: ChunkSeq[DropSite],
+    inout err: ChunkSeq[u8],
+) -> bool {
+    for j in 0..plan.len() {
+        if let Option::Some(item) = plan.try_get(j) {
+            if item.table == table
+                && item.block == block
+                && (table == Table::BeforeTerm || item.at == at)
+                && !emit_drop(
+                    inout ctx,
+                    inout program,
+                    fi,
+                    in item,
+                    in handles,
+                    inout next_val,
+                    inout sites,
+                    inout err,
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Rewrites each block of function `fi` that the plan names with its drop
+// calls among its instructions.
 fn apply_plan(
     inout ctx: Ctx,
     inout program: Program,
     fi: u64,
-    in plan: FnPlan,
-    in handles: ChunkSeq[u32],
-    in effects: ChunkSeq[u32],
+    in plan: ChunkSeq[HandleDrop],
+    in handles: Handles,
     inout sites: ChunkSeq[DropSite],
     inout err: ChunkSeq[u8],
 ) -> bool {
-    if plan.before_inst.is_empty()
-        && plan.after_inst.is_empty()
-        && plan.before_term.is_empty()
-        && plan.splits.is_empty()
-    {
-        return true;
-    }
-    for si in 0..plan.splits.len() {
-        let split = match plan.splits.try_get(si) {
-            Option::Some(x) => x,
-            Option::None => continue,
-        };
-        split_edge(inout program, fi, split.from, split.to);
-    }
     let (_, _, _, _, nv_op, _) = fn_header_offsets(in program, fi);
     let mut next_val = fn_max_value_id(in program, fi, nv_op);
     let func = program.function(fi);
-    for b_rel in 0..func.bc {
+    for b in 0..func.bc {
         let mut any = false;
-        for j in 0..plan.before_inst.len() {
-            match plan.before_inst.try_get(j) {
-                Option::Some(item) => {
-                    if item.block == b_rel {
-                        any = true;
-                    }
-                },
-                _ => {},
-            }
-        }
-        for j in 0..plan.after_inst.len() {
-            match plan.after_inst.try_get(j) {
-                Option::Some(item) => {
-                    if item.block == b_rel {
-                        any = true;
-                    }
-                },
-                _ => {},
-            }
-        }
-        for j in 0..plan.before_term.len() {
-            match plan.before_term.try_get(j) {
-                Option::Some(item) => {
-                    if item.block == b_rel {
-                        any = true;
-                    }
-                },
-                _ => {},
+        for j in 0..plan.len() {
+            if let Option::Some(item) = plan.try_get(j) {
+                if item.block == b {
+                    any = true;
+                }
             }
         }
         if !any {
             continue;
         }
-        let block_index = add(func.b0, b_rel);
+        let block_index = add(func.b0, b);
         let mut block = program.block(block_index);
         let old_i0 = block.i0;
-        let old_ic = block.ic;
         let new_i0 = program.insts.len();
-        for i in 0..old_ic {
-            for j in 0..plan.before_inst.len() {
-                match plan.before_inst.try_get(j) {
-                    Option::Some(item) => {
-                        if item.block == b_rel
-                            && item.at == i
-                            && !emit_drop(
-                                inout ctx,
-                                inout program,
-                                fi,
-                                in item,
-                                in handles,
-                                in effects,
-                                inout next_val,
-                                inout sites,
-                                inout err,
-                            )
-                        {
-                            return false;
-                        }
-                    },
-                    _ => {},
-                }
+        for i in 0..block.ic {
+            if !emit_at(
+                inout ctx,
+                inout program,
+                fi,
+                in plan.as_slice(),
+                Table::BeforeInst,
+                b,
+                i,
+                in handles,
+                inout next_val,
+                inout sites,
+                inout err,
+            ) {
+                return false;
             }
             program.insts.push(program.inst(add(old_i0, i)));
-            for j in 0..plan.after_inst.len() {
-                match plan.after_inst.try_get(j) {
-                    Option::Some(item) => {
-                        if item.block == b_rel
-                            && item.at == i
-                            && !emit_drop(
-                                inout ctx,
-                                inout program,
-                                fi,
-                                in item,
-                                in handles,
-                                in effects,
-                                inout next_val,
-                                inout sites,
-                                inout err,
-                            )
-                        {
-                            return false;
-                        }
-                    },
-                    _ => {},
-                }
+            if !emit_at(
+                inout ctx,
+                inout program,
+                fi,
+                in plan.as_slice(),
+                Table::AfterInst,
+                b,
+                i,
+                in handles,
+                inout next_val,
+                inout sites,
+                inout err,
+            ) {
+                return false;
             }
         }
-        for j in 0..plan.before_term.len() {
-            match plan.before_term.try_get(j) {
-                Option::Some(item) => {
-                    if item.block == b_rel
-                        && !emit_drop(
-                            inout ctx,
-                            inout program,
-                            fi,
-                            in item,
-                            in handles,
-                            in effects,
-                            inout next_val,
-                            inout sites,
-                            inout err,
-                        )
-                    {
-                        return false;
-                    }
-                },
-                _ => {},
-            }
+        if !emit_at(
+            inout ctx,
+            inout program,
+            fi,
+            in plan.as_slice(),
+            Table::BeforeTerm,
+            b,
+            0,
+            in handles,
+            inout next_val,
+            inout sites,
+            inout err,
+        ) {
+            return false;
         }
         block.i0 = new_i0;
         block.ic = program.insts.len() -% new_i0;
@@ -1190,465 +1134,145 @@ fn apply_plan(
     true
 }
 
-// ----- check_rows -------------------------------------------------------------
+// What inserting the drop calls gives.
+pub enum Insertion {
+    // The calls, for the effect row check.
+    Inserted(ChunkSeq[DropSite]),
+    // A release has no place, with why.
+    Unplaced(ChunkSeq[u8]),
+}
 
-fn check_rows(
-    inout ctx.{names, types}: Ctx,
-    in program: Program,
-    in metas: Slice[FnMeta],
-    in sites: Slice[DropSite],
-    inout r#out: ChunkSeq[u8],
-) -> bool {
-    let mut seen_graphs = take_vector[u32](inout ctx.types.work.ids);
-    let mut seen_effects = take_vector[u32](inout ctx.types.work.ids);
-    let mut any_diag = false;
-    let prefix_len: u64 = 4;
-    for si in 0..sites.len() {
-        let site = match sites.try_get(si) {
-            Option::Some(s) => s,
-            Option::None => continue,
-        };
-        let fi = find_fn_by_name(in program, site.graph);
-        if fi == NONE64 {
+// Inserts the drop calls of the handles with a drop import into the lowered
+// `program`.
+pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -> Insertion {
+    let mut sites = ChunkSeq::new[DropSite]();
+    let mut err = ChunkSeq::new[u8]();
+    let handles = droppable_handles(inout ctx, in program, in functions);
+    if handles.types.is_empty() {
+        return Insertion::Inserted(sites);
+    }
+    let mut emitted = false;
+    for fi in 0..program.fn_count() {
+        let func = program.function(fi);
+        // The drop functions move their parameter into the import.
+        if sym_starts_with(in ctx.names, func.name, in DROP_PREFIX)
+            || list_has_u32(in functions.fips, func.name)
+        {
             continue;
         }
-        let (_, _, _, effects_ty, _, _) = fn_header_offsets(in program, fi);
-        let row = ctx.types.row(ctx.types.node(effects_ty).r2);
+        let kinds = function_types(in program, fi);
+        let mut holding = false;
+        for i in 0..kinds.len() {
+            let ty = u32_at(in kinds, i);
+            if frame_holds(inout ctx, ty, in handles.types) {
+                push_str(
+                    inout err,
+                    in "a generator holds a handle with a drop import, which its frame does not release: '",
+                );
+                push_sym(inout err, in ctx.names, func.name);
+                push_str(
+                    inout err,
+                    in "' uses that generator; open and release the handle between two `yield`s, or keep it outside the generator",
+                );
+                return Insertion::Unplaced(err);
+            }
+            holding = holding || holds_one(inout ctx, ty, in handles.types);
+        }
+        if !holding {
+            continue;
+        }
+        let before = sites.len();
+        release_wildcards(inout ctx, inout program, fi, in handles, inout sites);
+        if !refuse_unplaced(inout ctx, in program, fi, in handles.types, inout err) {
+            return Insertion::Unplaced(err);
+        }
+        let mut plan = ChunkSeq::new[HandleDrop]();
+        if !handle_drop_plan(
+            inout program,
+            inout ctx.names,
+            inout ctx.types,
+            in ctx.world,
+            in handles.types,
+            fi,
+            inout plan,
+        ) {
+            push_str(inout err, in "the drops of the handles in '");
+            push_sym(inout err, in ctx.names, func.name);
+            push_str(inout err, in "' cannot be placed");
+            return Insertion::Unplaced(err);
+        }
+        if !plan.is_empty()
+            && !apply_plan(
+                inout ctx,
+                inout program,
+                fi,
+                in plan,
+                in handles,
+                inout sites,
+                inout err,
+            )
+        {
+            return Insertion::Unplaced(err);
+        }
+        emitted = emitted || !plan.is_empty() || sites.len() != before;
+    }
+    if emitted {
+        thread_tokens(inout program, in ctx.names);
+    }
+    Insertion::Inserted(sites)
+}
+
+// The drop calls whose function's effect row lacks the library's effect, one
+// for each function and library (E0401).
+pub fn missing_rows(
+    in types: Types,
+    in functions: Functions,
+    in sites: ChunkSeq[DropSite],
+) -> ChunkSeq[DropSite] {
+    let mut missing = ChunkSeq::new[DropSite]();
+    for si in 0..sites.len() {
+        let Option::Some(site) = sites.try_get(si) else {
+            continue;
+        };
+        let row = types.row(row_of(in functions, site.graph));
         let mut performs = false;
         for ei in w(row.a)..add(w(row.a), w(row.n)) {
-            let eff = ctx.types.effect_at(ei);
+            let eff = types.effect_at(ei);
             if eff.name == site.effect && eff.label == 0 {
                 performs = true;
                 break;
             }
         }
-        if performs {
-            continue;
-        }
-        let mut dup = false;
-        for di in 0..seen_graphs.len() {
-            if u32_at(in seen_graphs, di) == site.graph
-                && u32_at(in seen_effects, di) == site.effect
-            {
-                dup = true;
-                break;
+        for di in 0..missing.len() {
+            if let Option::Some(seen) = missing.try_get(di) {
+                if seen.graph == site.graph && seen.effect == site.effect {
+                    performs = true;
+                }
             }
         }
-        if dup {
-            continue;
+        if !performs {
+            missing.push(site);
         }
-        seen_graphs.push(site.graph);
-        seen_effects.push(site.effect);
-        any_diag = true;
-        let mut span_start: u64 = 0;
-        let mut span_end: u64 = 0;
-        for mi in 0..metas.len() {
-            match metas.try_get(mi) {
-                Option::Some(meta) => {
-                    if meta.name == site.graph {
-                        span_start = meta.span_start;
-                        span_end = meta.span_end;
-                        break;
-                    }
-                },
-                _ => {},
-            }
-        }
-        let eff_start = ctx.names.start(site.effect);
-        let eff_end = ctx.names.end(site.effect);
-        let lib_start = if sym_starts_with(in ctx.names, site.effect, in EFFECT_PREFIX) {
-            add(eff_start, prefix_len)
-        } else {
-            eff_start
-        };
-        push_str(inout r#out, in "E0401 ");
-        push_decimal(inout r#out, span_start);
-        push_str(inout r#out, in "..");
-        push_decimal(inout r#out, span_end);
-        r#out.push(32);
-        r#out.push(39);
-        push_sym(inout r#out, in ctx.names, site.graph);
-        push_str(inout r#out, in "' may drop a `");
-        push_sym(inout r#out, in ctx.names, site.handle);
-        push_str(inout r#out, in "`, which calls its drop import; add Ffi[");
-        for k in lib_start..eff_end {
-            r#out.push(u8_at(in ctx.names.text, k));
-        }
-        push_str(inout r#out, in "] to its effect row\n");
     }
-    return_vector[u32](inout ctx.types.work.ids, sink seen_effects);
-    return_vector[u32](inout ctx.types.work.ids, sink seen_graphs);
-    !any_diag
+    missing
 }
 
-// ----- DropCallees ------------------------------------------------------------
-
-fn parse_decimal_slice(in bytes: ChunkSeq[u8], start: u64, end: u64) -> (bool, u64) {
-    if start >= end {
-        return (false, 0);
+// The E0401 message of a call `missing_rows` gives.
+pub fn row_message(in names: Names, site: DropSite) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(APOSTROPHE);
+    push_sym(inout r#out, in names, site.graph);
+    push_str(inout r#out, in "' may drop a `");
+    push_sym(inout r#out, in names, site.handle);
+    push_str(inout r#out, in "`, which calls its drop import; add Ffi[");
+    let start = if sym_starts_with(in names, site.effect, in EFFECT_PREFIX) {
+        add(names.start(site.effect), EFFECT_PREFIX.as_bytes().len())
+    } else {
+        names.start(site.effect)
+    };
+    for k in start..names.end(site.effect) {
+        r#out.push(u8_at(in names.text, k));
     }
-    let mut value: u64 = 0;
-    for i in start..end {
-        let digit = u8_at(in bytes, i);
-        if digit < 48 || digit > 57 {
-            return (false, 0);
-        }
-        value = add(value *% 10, widen_u64(digit -% 48));
-    }
-    (true, value)
-}
-
-fn drop_callees_of(
-    inout ctx.{types.work.ids, names}: Ctx,
-    in program: Program,
-    in metas: Slice[FnMeta],
-    target: u32,
-    inout r#out: ChunkSeq[u8],
-) {
-    let mut span_start: u64 = 0;
-    let mut span_end: u64 = 0;
-    let mut has_meta = false;
-    for mi in 0..metas.len() {
-        match metas.try_get(mi) {
-            Option::Some(meta) => {
-                if meta.name == target {
-                    span_start = meta.span_start;
-                    span_end = meta.span_end;
-                    has_meta = true;
-                    break;
-                }
-            },
-            _ => {},
-        }
-    }
-    if !has_meta {
-        return;
-    }
-    let mut graphs = take_vector[u32](inout ctx.types.work.ids);
-    for fi in 0..program.fn_count() {
-        let func = program.function(fi);
-        let mut has_drop = false;
-        for bi in func.b0..add(func.b0, func.bc) {
-            let block = program.block(bi);
-            for ii in block.i0..add(block.i0, block.ic) {
-                let inst = program.inst(ii);
-                if inst.op == Op::Call
-                    && sym_starts_with(in ctx.names, n32(program.op(inst.a)), in DROP_PREFIX)
-                {
-                    has_drop = true;
-                    break;
-                }
-            }
-            if has_drop {
-                break;
-            }
-        }
-        if !has_drop {
-            continue;
-        }
-        if func.name == target {
-            if !list_has_u32(in graphs, func.name) {
-                graphs.push(func.name);
-            }
-            continue;
-        }
-        let name_start = ctx.names.start(func.name);
-        let name_end = ctx.names.end(func.name);
-        if name_start < name_end && u8_at(in ctx.names.text, name_start) == 36 {
-            // Find last two '_' in `$<name>_<start>_<end>`.
-            let mut last_underscore = NONE64;
-            let mut prev_underscore = NONE64;
-            for k in add(name_start, 1)..name_end {
-                if u8_at(in ctx.names.text, k) == 95 {
-                    prev_underscore = last_underscore;
-                    last_underscore = k;
-                }
-            }
-            if prev_underscore != NONE64 && last_underscore != NONE64 {
-                let (start_ok, graph_start) = parse_decimal_slice(
-                    in ctx.names.text,
-                    inc(prev_underscore),
-                    last_underscore,
-                );
-                let (end_ok, graph_end) = parse_decimal_slice(
-                    in ctx.names.text,
-                    inc(last_underscore),
-                    name_end,
-                );
-                if start_ok
-                    && end_ok
-                    && graph_start >= span_start
-                    && graph_start <= span_end
-                    && graph_end <= span_end
-                    && !list_has_u32(in graphs, func.name)
-                {
-                    graphs.push(func.name);
-                }
-            }
-        }
-    }
-    // Sort `graphs` lexicographically by name.
-    for i in 0..graphs.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let left = u32_at(in graphs, j -% 1);
-            let right = u32_at(in graphs, j);
-            let left_start = ctx.names.start(left);
-            let left_end = ctx.names.end(left);
-            let right_start = ctx.names.start(right);
-            let right_end = ctx.names.end(right);
-            if ctx.names.text[left_start..left_end].cmp(in ctx.names.text[right_start..right_end])
-                > 0
-            {
-                let _ = graphs.try_set(j -% 1, right);
-                let _ = graphs.try_set(j, left);
-                j = j -% 1;
-            } else {
-                break;
-            }
-        }
-    }
-    let mut callees = take_vector[u32](inout ctx.types.work.ids);
-    for gi in 0..graphs.len() {
-        let fi = find_fn_by_name(in program, u32_at(in graphs, gi));
-        if fi == NONE64 {
-            continue;
-        }
-        let func = program.function(fi);
-        for bi in func.b0..add(func.b0, func.bc) {
-            let block = program.block(bi);
-            for ii in block.i0..add(block.i0, block.ic) {
-                let inst = program.inst(ii);
-                if inst.op == Op::Call {
-                    let callee = n32(program.op(inst.a));
-                    if sym_starts_with(in ctx.names, callee, in DROP_PREFIX)
-                        && !list_has_u32(in callees, callee)
-                    {
-                        callees.push(callee);
-                    }
-                }
-            }
-        }
-    }
-    for ci in 0..callees.len() {
-        if ci > 0 {
-            r#out.push(32);
-        }
-        push_sym(inout r#out, in ctx.names, u32_at(in callees, ci));
-    }
-    return_vector[u32](inout ctx.types.work.ids, sink graphs);
-    return_vector[u32](inout ctx.types.work.ids, sink callees);
-}
-
-// ----- harness entry ----------------------------------------------------------
-
-fn read_drop_item(
-    inout reader: Reader,
-    in bytes: Slice[u8],
-    inout ctx.{types.work.ids, nmap, tmap}: Ctx,
-    inout program.{path_syms, paths}: Program,
-    blk: u64,
-    at: u64,
-) -> DropItem {
-    let kind = wrapping_u8(reader.word(in bytes));
-    if kind == 0 {
-        let value = n32(reader.word(in bytes));
-        let ty = u32_at(in ctx.tmap, reader.word(in bytes));
-        return DropItem { block: blk, at, kind: 0, value, root: 0, path: 0, ty, keep: 0 };
-    }
-    if kind == 1 {
-        let root = u32_at(in ctx.nmap, reader.word(in bytes));
-        let plen = reader.word(in bytes);
-        let mut names = take_vector[u32](inout ctx.types.work.ids);
-        for i in 0..plen {
-            names.push(u32_at(in ctx.nmap, reader.word(in bytes)));
-        }
-        let path = program.add_path(in names);
-        return_vector[u32](inout ctx.types.work.ids, sink names);
-        let ty = u32_at(in ctx.tmap, reader.word(in bytes));
-        return DropItem { block: blk, at, kind: 1, value: 0, root, path, ty, keep: 0 };
-    }
-    let ty = u32_at(in ctx.tmap, reader.word(in bytes));
-    let keep = u32_at(in ctx.nmap, reader.word(in bytes));
-    DropItem { block: blk, at, kind: 2, value: 0, root: 0, path: 0, ty, keep }
-}
-
-pub fn ffi_drops_entry(in input: Str) -> ChunkSeq[u64] {
-    let bytes = input.as_bytes();
-    let mut reader = Reader { pos: 0 };
-    let mut ctx = read_ctx(inout reader, in bytes);
-    let mut program = read_program(inout reader, in bytes, in ctx);
-    let meta_count = reader.word(in bytes);
-    let mut metas = ChunkSeq::new[FnMeta]();
-    let mut fip_fns = take_vector[u32](inout ctx.types.work.ids);
-    for i in 0..meta_count {
-        let name = u32_at(in ctx.nmap, reader.word(in bytes));
-        let fip = reader.word(in bytes) != 0;
-        let span_start = reader.word(in bytes);
-        let span_end = reader.word(in bytes);
-        metas.push(FnMeta { name, fip, span_start, span_end });
-        if fip {
-            fip_fns.push(name);
-        }
-    }
-    let mode = reader.word(in bytes);
-    if mode == 1 {
-        let query_count = reader.word(in bytes);
-        let mut r#out = ChunkSeq::new[u8]();
-        for i in 0..query_count {
-            let target = u32_at(in ctx.nmap, reader.word(in bytes));
-            push_sym(inout r#out, in ctx.names, target);
-            push_str(inout r#out, in ": ");
-            drop_callees_of(inout ctx, in program, in metas.as_slice(), target, inout r#out);
-            r#out.push(10);
-        }
-        return_vector[u32](inout ctx.types.work.ids, sink fip_fns);
-        return pack_text(in r#out);
-    }
-    let plan_count = reader.word(in bytes);
-    let mut plans = ChunkSeq::new[FnPlan]();
-    for i in 0..plan_count {
-        let fi = reader.word(in bytes);
-        let ok = reader.word(in bytes) != 0;
-        let mut splits = ChunkSeq::new[EdgeSplit]();
-        let mut before_inst = ChunkSeq::new[DropItem]();
-        let mut after_inst = ChunkSeq::new[DropItem]();
-        let mut before_term = ChunkSeq::new[DropItem]();
-        if ok {
-            let split_count = reader.word(in bytes);
-            for k in 0..split_count {
-                let from = reader.word(in bytes);
-                let to = reader.word(in bytes);
-                splits.push(EdgeSplit { from, to });
-            }
-            let before_inst_count = reader.word(in bytes);
-            for k in 0..before_inst_count {
-                let block = reader.word(in bytes);
-                let at = reader.word(in bytes);
-                before_inst.push(read_drop_item(
-                    inout reader,
-                    in bytes,
-                    inout ctx,
-                    inout program,
-                    block,
-                    at,
-                ));
-            }
-            let after_inst_count = reader.word(in bytes);
-            for k in 0..after_inst_count {
-                let block = reader.word(in bytes);
-                let at = reader.word(in bytes);
-                after_inst.push(read_drop_item(
-                    inout reader,
-                    in bytes,
-                    inout ctx,
-                    inout program,
-                    block,
-                    at,
-                ));
-            }
-            let before_term_count = reader.word(in bytes);
-            for k in 0..before_term_count {
-                let block = reader.word(in bytes);
-                before_term.push(read_drop_item(
-                    inout reader,
-                    in bytes,
-                    inout ctx,
-                    inout program,
-                    block,
-                    0,
-                ));
-            }
-        }
-        plans.push(FnPlan { fi, ok, splits, before_inst, after_inst, before_term });
-    }
-    let (handles, effects) = droppable_resolved(inout ctx, in program);
-    let mut sites = ChunkSeq::new[DropSite]();
-    let mut err = ChunkSeq::new[u8]();
-    let mut has_err = false;
-    if handles.len() > 0 {
-        for fi in 0..program.fn_count() {
-            let func = program.function(fi);
-            if sym_starts_with(in ctx.names, func.name, in DROP_PREFIX)
-                || list_has_u32(in fip_fns, func.name)
-            {
-                continue;
-            }
-            release_wildcards(inout ctx, inout program, fi, in handles, in effects, inout sites);
-            let mut refuse_err = ChunkSeq::new[u8]();
-            if !refuse_unplaced(inout ctx, in program, fi, in handles, inout refuse_err) {
-                if !has_err {
-                    err = refuse_err;
-                    has_err = true;
-                }
-                continue;
-            }
-            let mut found_plan = false;
-            for pi in 0..plans.len() {
-                match plans.try_get(pi) {
-                    Option::Some(plan) => {
-                        if plan.fi == fi {
-                            found_plan = true;
-                            if !plan.ok {
-                                if !has_err {
-                                    push_str(inout err, in "the drops of the handles in '");
-                                    push_sym(inout err, in ctx.names, func.name);
-                                    push_str(inout err, in "' do not reach a fixed point");
-                                    has_err = true;
-                                }
-                            } else {
-                                let mut apply_err = ChunkSeq::new[u8]();
-                                if !apply_plan(
-                                    inout ctx,
-                                    inout program,
-                                    fi,
-                                    in plan,
-                                    in handles,
-                                    in effects,
-                                    inout sites,
-                                    inout apply_err,
-                                )
-                                    && !has_err
-                                {
-                                    err = apply_err;
-                                    has_err = true;
-                                }
-                            }
-                            break;
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if !found_plan && !has_err {
-                push_str(inout err, in "missing handle_drop_plan");
-                has_err = true;
-            }
-        }
-        thread_tokens(inout program, in ctx.names);
-    }
-    return_vector[u32](inout ctx.types.work.ids, sink fip_fns);
-    if has_err {
-        let mut r#out = ChunkSeq::new[u8]();
-        push_str(inout r#out, in "ERR ");
-        r#out.extend(in err[0..err.len()]);
-        return pack_text(in r#out);
-    }
-    let mut diag_out = ChunkSeq::new[u8]();
-    if !check_rows(
-        inout ctx,
-        in program,
-        in metas.as_slice(),
-        in sites.as_slice(),
-        inout diag_out,
-    ) {
-        return pack_text(in diag_out);
-    }
-    let mut r#out = ChunkSeq::with_capacity[u64](1);
-    r#out.push(0);
-    put_program(in program, in ctx.types, in ctx.names, inout r#out);
+    push_str(inout r#out, in "] to its effect row");
     r#out
 }

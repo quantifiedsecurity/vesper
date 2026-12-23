@@ -1,0 +1,531 @@
+// Module circuit of @vesper/flux: the circuit planner, the
+// differentiation of an append-only node list and the cluster plan that inserts an exchange before every join input not keyed
+// by its join key. The caller flattens its typed nodes to and from the
+// words below; every integer, predicate value and constant is one u64 word
+// (values are only passed through, as their bit patterns).
+//
+// A node record is `tag, width, args`:
+//   INPUT    slot
+//   FILTER   a, kind, column, value
+//   MAP      a, count, (kind, value) * count
+//   UNION    a, b
+//   JOIN     a, b, ka, kb
+//   EXCHANGE a, key
+// A differentiated node record is `depth, tag, args`, tags below.
+use self::CircErr;
+use self::util::word;
+
+const TAG_INPUT: u64 = 0;
+const TAG_FILTER: u64 = 1;
+const TAG_MAP: u64 = 2;
+const TAG_UNION: u64 = 3;
+const TAG_JOIN: u64 = 4;
+const TAG_EXCHANGE: u64 = 5;
+
+// Differentiated tags.
+const D_DELTA: u64 = 0;
+const D_PREVIOUS: u64 = 1;
+const D_SUM3: u64 = 2;
+const D_FILTER: u64 = 3;
+const D_MAP: u64 = 4;
+const D_UNION: u64 = 5;
+const D_JOIN: u64 = 6;
+const D_EXCHANGE: u64 = 7;
+
+const MAX_U64: u64 = 18446744073709551615;
+const NONE_KEY: u64 = 0;
+
+fn w(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+// Depth of a differentiated or planned node recorded in `depths`.
+fn depth_of(in depths: ChunkSeq[u64], i: u64) -> u64 {
+    word(in depths, i)
+}
+
+// The next differentiated node, one deeper than its parents (`emit`).
+fn claim(inout depths: ChunkSeq[u64], parent: u64, max_nodes: u64, max_depth: u64) -> u64
+    eff [Fail[CircErr]] {
+    if depths.len() >= max_nodes {
+        Fail::raise(CircErr::DiffNodes);
+    }
+    if parent == MAX_U64 {
+        Fail::raise(CircErr::Overflow);
+    }
+    let depth = parent +% 1;
+    if depth > max_depth {
+        Fail::raise(CircErr::DiffDepth);
+    }
+    depths.push(depth);
+    depth
+}
+
+fn last(in depths: Slice[u64]) -> u64 {
+    depths.len() -% 1
+}
+
+// The first n output words already contain the source-to-delta map.
+fn prior_node(in records: ChunkSeq[u64], emitted: u64, index: u64) -> u64 {
+    if index < emitted {
+        word(in records, index)
+    } else {
+        0
+    }
+}
+
+struct DifferentiatedCircuit {
+    diff: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+}
+
+// Differentiates `n` node records. The result is the differentiated index
+// of every node (`delta`), then the differentiated node records.
+pub fn circuit_assemble(
+    in nodes: Slice[u64],
+    n: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> ChunkSeq[u64] eff [Fail[CircErr]] {
+    let mut assembled = DifferentiatedCircuit { diff: ChunkSeq::new(), depths: ChunkSeq::new() };
+    assembled.diff.resize(n, 0);
+    let mut at: u64 = 0;
+    for i in 0..n {
+        let tag = w(in nodes, at);
+        let mut id: u64 = 0;
+        if tag == TAG_INPUT {
+            let d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_DELTA);
+            assembled.diff.push(w(in nodes, at +% 2));
+            id = last(in assembled.depths.as_slice());
+            at = at +% 3;
+        } else if tag == TAG_FILTER {
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_FILTER);
+            assembled.diff.push(a);
+            assembled.diff.push(w(in nodes, at +% 3));
+            assembled.diff.push(w(in nodes, at +% 4));
+            assembled.diff.push(w(in nodes, at +% 5));
+            id = last(in assembled.depths.as_slice());
+            at = at +% 6;
+        } else if tag == TAG_MAP {
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let count = w(in nodes, at +% 3);
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_MAP);
+            assembled.diff.push(a);
+            assembled.diff.push(count);
+            for k in 0..(count +% count) {
+                assembled.diff.push(w(in nodes, (at +% 4) +% k));
+            }
+            id = last(in assembled.depths.as_slice());
+            at = (at +% 4) +% (count +% count);
+        } else if tag == TAG_UNION {
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let b = prior_node(in assembled.diff, i, w(in nodes, at +% 3));
+            let parent = max_word(
+                depth_of(in assembled.depths, a),
+                depth_of(in assembled.depths, b),
+            );
+            let d = claim(inout assembled.depths, parent, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_UNION);
+            assembled.diff.push(a);
+            assembled.diff.push(b);
+            id = last(in assembled.depths.as_slice());
+            at = at +% 4;
+        } else if tag == TAG_EXCHANGE {
+            let a = prior_node(in assembled.diff, i, w(in nodes, at +% 2));
+            let d = claim(
+                inout assembled.depths,
+                depth_of(in assembled.depths, a),
+                max_nodes,
+                max_depth,
+            );
+            assembled.diff.push(d);
+            assembled.diff.push(D_EXCHANGE);
+            assembled.diff.push(a);
+            assembled.diff.push(w(in nodes, at +% 3));
+            id = last(in assembled.depths.as_slice());
+            at = at +% 4;
+        } else if tag == TAG_JOIN {
+            // D(join) = join(dA,prevB) + join(prevA,dB) + join(dA,dB).
+            let oa = w(in nodes, at +% 2);
+            let ob = w(in nodes, at +% 3);
+            let ka = w(in nodes, at +% 4);
+            let kb = w(in nodes, at +% 5);
+            let da = prior_node(in assembled.diff, i, oa);
+            let db = prior_node(in assembled.diff, i, ob);
+            let pa_d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(pa_d);
+            assembled.diff.push(D_PREVIOUS);
+            assembled.diff.push(oa);
+            let pa = last(in assembled.depths.as_slice());
+            let pb_d = claim(inout assembled.depths, 0, max_nodes, max_depth);
+            assembled.diff.push(pb_d);
+            assembled.diff.push(D_PREVIOUS);
+            assembled.diff.push(ob);
+            let pb = last(in assembled.depths.as_slice());
+            let t1 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                da,
+                pb,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            let t2 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                pa,
+                db,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            let t3 = join_term(
+                inout assembled.diff,
+                inout assembled.depths,
+                da,
+                db,
+                ka,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            let parent = max_word(
+                max_word(depth_of(in assembled.depths, t1), depth_of(in assembled.depths, t2)),
+                depth_of(in assembled.depths, t3),
+            );
+            let d = claim(inout assembled.depths, parent, max_nodes, max_depth);
+            assembled.diff.push(d);
+            assembled.diff.push(D_SUM3);
+            assembled.diff.push(t1);
+            assembled.diff.push(t2);
+            assembled.diff.push(t3);
+            id = last(in assembled.depths.as_slice());
+            at = at +% 6;
+        } else {
+            Fail::raise(CircErr::InvalidNode);
+        }
+        assembled.diff.try_set(i, id);
+    }
+    assembled.diff
+}
+
+fn max_word(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// One `Apply(Join)` term of a differentiated join; returns its index.
+fn join_term(
+    inout diff: ChunkSeq[u64],
+    inout depths: ChunkSeq[u64],
+    a: u64,
+    b: u64,
+    ka: u64,
+    kb: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> u64 eff [Fail[CircErr]] {
+    let parent = max_word(depth_of(in depths, a), depth_of(in depths, b));
+    let d = claim(inout depths, parent, max_nodes, max_depth);
+    diff.push(d);
+    diff.push(D_JOIN);
+    diff.push(a);
+    diff.push(b);
+    diff.push(ka);
+    diff.push(kb);
+    last(in depths.as_slice())
+}
+
+// The planned key of node `i`: `NONE_KEY` or the column plus one.
+fn key_of(in keys: ChunkSeq[u64], i: u64) -> u64 {
+    word(in keys, i)
+}
+
+// Appends one planned node to `res` (key, depth, tag, width, args) and its
+// facts to the tables; `args` are already written by the caller into
+// `scratch`.
+fn plan_push(
+    inout res: ChunkSeq[u64],
+    inout keys: ChunkSeq[u64],
+    inout depths: ChunkSeq[u64],
+    inout widths: ChunkSeq[u64],
+    in scratch: ChunkSeq[u64],
+    parent: u64,
+    tag: u64,
+    width: u64,
+    key: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> u64 eff [Fail[CircErr]] {
+    if depths.len() >= max_nodes {
+        Fail::raise(CircErr::Nodes);
+    }
+    if parent == MAX_U64 {
+        Fail::raise(CircErr::Overflow);
+    }
+    let depth = parent +% 1;
+    if depth > max_depth {
+        Fail::raise(CircErr::Depth);
+    }
+    res.push(key);
+    res.push(depth);
+    res.push(tag);
+    res.push(width);
+    for i in 0..scratch.len() {
+        res.push(word(in scratch, i));
+    }
+    keys.push(key);
+    depths.push(depth);
+    widths.push(width);
+    (depths.len() -% 1)
+}
+
+// The exchange that `plan` inserts before a join input not keyed by `k`;
+// returns the input to join (a new exchange node, or `side` itself).
+fn plan_side(
+    inout res: ChunkSeq[u64],
+    inout keys: ChunkSeq[u64],
+    inout depths: ChunkSeq[u64],
+    inout widths: ChunkSeq[u64],
+    inout scratch: ChunkSeq[u64],
+    side: u64,
+    k: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> u64 eff [Fail[CircErr]] {
+    if key_of(in keys, side) == (k +% 1) {
+        return side;
+    }
+    scratch.clear();
+    scratch.push(side);
+    scratch.push(k);
+    plan_push(
+        inout res,
+        inout keys,
+        inout depths,
+        inout widths,
+        in scratch,
+        depth_of(in depths, side),
+        TAG_EXCHANGE,
+        word(in widths, side),
+        k +% 1,
+        max_nodes,
+        max_depth,
+    )
+}
+
+struct CircuitPlan {
+    res: ChunkSeq[u64],
+    keys: ChunkSeq[u64],
+    depths: ChunkSeq[u64],
+    widths: ChunkSeq[u64],
+    map: ChunkSeq[u64],
+    scratch: ChunkSeq[u64],
+}
+
+// Plans `n` node records for a cluster partitioned by `cols` (one column per
+// input, of the `inputs` widths). The result is each planned node's record
+// (partition key plus one or `NONE_KEY`, depth, tag, width, args), then the
+// planned index of the circuit's `output`.
+pub fn circuit_plan(
+    in nodes: Slice[u64],
+    n: u64,
+    in inputs: Slice[u64],
+    in cols: Slice[u64],
+    output: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> ChunkSeq[u64] eff [Fail[CircErr]] {
+    if cols.len() != inputs.len() {
+        Fail::raise(CircErr::PartitionCount);
+    }
+    for i in 0..cols.len() {
+        if w(in cols, i) >= w(in inputs, i) {
+            Fail::raise(CircErr::PartitionRange);
+        }
+    }
+    let mut plan = CircuitPlan {
+        res: ChunkSeq::new(),
+        keys: ChunkSeq::new(),
+        depths: ChunkSeq::new(),
+        widths: ChunkSeq::new(),
+        map: ChunkSeq::new(),
+        scratch: ChunkSeq::new(),
+    };
+    let mut at: u64 = 0;
+    for i in 0..n {
+        let tag = w(in nodes, at);
+        let width = w(in nodes, at +% 1);
+        let mut id: u64 = 0;
+        plan.scratch.clear();
+        if tag == TAG_INPUT {
+            let slot = w(in nodes, at +% 2);
+            plan.scratch.push(slot);
+            id = plan_push(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                0,
+                TAG_INPUT,
+                width,
+                w(in cols, slot) +% 1,
+                max_nodes,
+                max_depth,
+            );
+            at = at +% 3;
+        } else if tag == TAG_FILTER {
+            let a = word(in plan.map, w(in nodes, at +% 2));
+            plan.scratch.push(a);
+            plan.scratch.push(w(in nodes, at +% 3));
+            plan.scratch.push(w(in nodes, at +% 4));
+            plan.scratch.push(w(in nodes, at +% 5));
+            let key = key_of(in plan.keys, a);
+            id = plan_push(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                depth_of(in plan.depths, a),
+                TAG_FILTER,
+                width,
+                key,
+                max_nodes,
+                max_depth,
+            );
+            at = at +% 6;
+        } else if tag == TAG_MAP {
+            let a = word(in plan.map, w(in nodes, at +% 2));
+            let count = w(in nodes, at +% 3);
+            plan.scratch.push(a);
+            plan.scratch.push(count);
+            let src = key_of(in plan.keys, a);
+            let mut key = NONE_KEY;
+            for f in 0..count {
+                let kind = w(in nodes, (at +% 4) +% (f +% f));
+                let v = w(in nodes, (at +% 5) +% (f +% f));
+                plan.scratch.push(kind);
+                plan.scratch.push(v);
+                if key == NONE_KEY && src != NONE_KEY && kind == 0 && (v +% 1) == src {
+                    key = f +% 1;
+                }
+            }
+            id = plan_push(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                depth_of(in plan.depths, a),
+                TAG_MAP,
+                width,
+                key,
+                max_nodes,
+                max_depth,
+            );
+            at = (at +% 4) +% (count +% count);
+        } else if tag == TAG_UNION {
+            let a = word(in plan.map, w(in nodes, at +% 2));
+            let b = word(in plan.map, w(in nodes, at +% 3));
+            plan.scratch.push(a);
+            plan.scratch.push(b);
+            let mut key = NONE_KEY;
+            if key_of(in plan.keys, a) == key_of(in plan.keys, b) {
+                key = key_of(in plan.keys, a);
+            }
+            let parent = max_word(depth_of(in plan.depths, a), depth_of(in plan.depths, b));
+            id = plan_push(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                parent,
+                TAG_UNION,
+                width,
+                key,
+                max_nodes,
+                max_depth,
+            );
+            at = at +% 4;
+        } else if tag == TAG_JOIN {
+            let oa = word(in plan.map, w(in nodes, at +% 2));
+            let ob = word(in plan.map, w(in nodes, at +% 3));
+            let ka = w(in nodes, at +% 4);
+            let kb = w(in nodes, at +% 5);
+            let a = plan_side(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                inout plan.scratch,
+                oa,
+                ka,
+                max_nodes,
+                max_depth,
+            );
+            let b = plan_side(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                inout plan.scratch,
+                ob,
+                kb,
+                max_nodes,
+                max_depth,
+            );
+            plan.scratch.clear();
+            plan.scratch.push(a);
+            plan.scratch.push(b);
+            plan.scratch.push(ka);
+            plan.scratch.push(kb);
+            let parent = max_word(depth_of(in plan.depths, a), depth_of(in plan.depths, b));
+            id = plan_push(
+                inout plan.res,
+                inout plan.keys,
+                inout plan.depths,
+                inout plan.widths,
+                in plan.scratch,
+                parent,
+                TAG_JOIN,
+                width,
+                ka +% 1,
+                max_nodes,
+                max_depth,
+            );
+            at = at +% 6;
+        } else {
+            // An exchange is only ever inserted by this planner.
+            Fail::raise(CircErr::InvalidNode);
+        }
+        plan.map.push(id);
+    }
+    plan.res.push(word(in plan.map, output));
+    plan.res
+}

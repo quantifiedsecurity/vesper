@@ -107,3 +107,8 @@ theorem checkpoint_exclusion (closed : Closed g summary)
     simp [allowed, mark, summary_soundness closed path] at ok
 
 end Vesper.RegionSeqContainment
+
+#print axioms Vesper.RegionSeqContainment.transitive_capture
+#print axioms Vesper.RegionSeqContainment.escape_freedom
+#print axioms Vesper.RegionSeqContainment.summary_soundness
+#print axioms Vesper.RegionSeqContainment.checkpoint_exclusion

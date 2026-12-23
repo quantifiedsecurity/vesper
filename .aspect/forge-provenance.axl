@@ -1,0 +1,123 @@
+"""Check Forge provenance against compiled Lean modules and their theorem dependencies."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "command", "scratch_dir")
+
+_FIXTURE = "tests/fixtures/source_macros/provenance_mixed.ves"
+_LEAN_VERSION = "version 4.35.0,"
+_LEAN_TIMEOUT_SECONDS = 300
+_PROOF = """import Expanded
+theorem Proof.main_eq : Vesper.main = 42 := by decide
+theorem Proof.plain_eq : Vesper.plain 7 = 7 := by decide
+theorem Proof.block_eq : Vesper.«$block_main_0» = 42 := by decide
+"""
+_MAIN = "Proof.main_eq"
+_PLAIN = "Proof.plain_eq"
+_BLOCK = "Proof.block_eq"
+_MANIFEST_FLAG = "--macro-provenance"
+_MAIN_MARKERS = ["«main$macro_provenance»", "«$block_main_0$macro_provenance»"]
+_MARKER_SUFFIX = "$macro_provenance»"
+_AUDITED = "audited"
+_ERROR = "error"
+_PROVENANCE = "macro_provenance"
+_THEOREMS = "theorems"
+
+def _tools(ctx):
+    root = ctx.std.env.current_dir()
+    compiler = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+    launcher = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
+    prefix = capture(ctx, launcher, ["--print-prefix"], root).strip()
+    real = prefix + "/bin/lean" + (".exe" if ctx.std.env.os() == "windows" else "")
+    lean = real if ctx.std.fs.exists(real) else launcher
+    if _LEAN_VERSION not in capture(ctx, lean, ["--version"], root):
+        fail("Forge provenance requires Lean 4.35.0")
+    return struct(compiler = compiler, lean = lean, root = root)
+
+def _expand(ctx, tools, work):
+    source = work + "/mixed.ves"
+    manifest = work + "/provenance.json"
+    ctx.std.fs.copy(_FIXTURE, source)
+    expanded = capture(ctx, tools.compiler, ["forge", "lean", source, "--provenance", manifest], tools.root)
+    return expanded, manifest
+
+def _compile(ctx, tools, expanded):
+    root = scratch_dir(ctx, "forge-proof-")
+    for module, text in [("Expanded", expanded), ("Proof", _PROOF)]:
+        ctx.std.fs.write(root + "/" + module + ".lean", text)
+        check(ctx, tools.lean, ["-o", module + ".olean", module + ".lean"], root, {"LEAN_PATH": root})
+    return root
+
+def _audit(ctx, tools, root, theorem, manifest = ""):
+    argv = [
+        "proof-audit", "Proof", "--root", root, "--theorem", theorem, "--lean", tools.lean,
+        "--timeout", str(_LEAN_TIMEOUT_SECONDS), "--json",
+    ]
+    if manifest:
+        argv.extend([_MANIFEST_FLAG, manifest])
+    result = command(ctx, tools.compiler, argv, tools.root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.stdout:
+        fail("No audit report for %s: %s" % (theorem, result.stderr))
+    report = json.decode(result.stdout)
+    if result.status.success != (report["status"] == _AUDITED):
+        fail("Inconsistent proof-audit exit status for %s: %s" % (theorem, report))
+    return report
+
+def _refusal(report, expected):
+    if report["status"] != _ERROR:
+        fail("Expected refusal: " + str(report))
+    for detail in expected:
+        if detail not in report["error"]["message"]:
+            fail("Expected %s: %s" % (detail, report))
+
+def _admission(ctx, tools):
+    work = scratch_dir(ctx, "forge-admission-")
+    expanded, manifest = _expand(ctx, tools, work)
+    root = _compile(ctx, tools, expanded)
+    _refusal(_audit(ctx, tools, root, _MAIN), ["depends on macro-expanded definitions", "Vesper.main", _MANIFEST_FLAG])
+
+    report = _audit(ctx, tools, root, _MAIN, manifest)
+    table = json.decode(ctx.std.fs.read_to_string(manifest))
+    if report.get("accepted") != True or report[_PROVENANCE]["manifest_digest"] != table["digest"]:
+        fail("Expected the exact Forge manifest: " + str(report))
+    dependencies = report[_PROVENANCE][_THEOREMS][0]["expanded_dependencies"]
+    if sorted({dep["function"]: True for dep in dependencies}.keys()) != ["doubled", "main"]:
+        fail("Unexpected expansion dependencies: " + str(dependencies))
+    for constant, macro in [("Vesper.main", "keep"), ("Vesper.doubled", "twice")]:
+        if not any([dep["constant"] == constant and dep["macros"] == [macro] for dep in dependencies]):
+            fail("Missing %s provenance for %s" % (macro, constant))
+
+    plain = _audit(ctx, tools, root, _PLAIN)
+    if plain.get("accepted") != True or plain[_PROVENANCE][_THEOREMS] != []:
+        fail("Ordinary source must not require a manifest: " + str(plain))
+    table["expansions"][0]["macro"] = "other"
+    forged = work + "/forged.json"
+    ctx.std.fs.write(forged, json.encode(table))
+    _refusal(_audit(ctx, tools, root, _MAIN, forged), ["macro provenance mismatch"])
+
+def _stripped(ctx, tools):
+    expanded, manifest = _expand(ctx, tools, scratch_dir(ctx, "forge-markers-"))
+    lines = expanded.splitlines()
+    for marker in _MAIN_MARKERS:
+        if marker not in expanded:
+            fail("Missing original provenance marker: " + marker)
+    stripped = "\n".join([line for line in lines if not any([marker in line for marker in _MAIN_MARKERS])])
+    root = _compile(ctx, tools, stripped)
+    _refusal(_audit(ctx, tools, root, _MAIN, manifest), ["provenance marker is missing"])
+    _refusal(_audit(ctx, tools, root, _BLOCK, manifest), ["Vesper.$block_main_0", "marker is missing"])
+
+    bare = "\n".join([line for line in lines if _MARKER_SUFFIX not in line])
+    other = _compile(ctx, tools, bare)
+    _refusal(_audit(ctx, tools, other, _MAIN, manifest), ["has no module marker"])
+
+def _test(ctx):
+    tools = _tools(ctx)
+    _admission(ctx, tools)
+    _stripped(ctx, tools)
+    return 0
+
+test_forge_provenance = task(
+    kind = "test-forge-provenance",
+    group = ["acceptance"],
+    summary = "Compile Forge expansions with Lean and verify proof-audit admission and refusals",
+    implementation = _test,
+)

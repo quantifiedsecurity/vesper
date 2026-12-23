@@ -1,0 +1,179 @@
+// Reconstruct the wire inventory from the compiled files and compare it
+// with both the global audit inventory and each module's own file list.
+use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    entries,
+    item,
+    items,
+    kind,
+    put,
+    put_string,
+    put_u64,
+    root,
+    unique_field,
+};
+use self::artifacts::Catalog;
+use self::audit_success::{INVENTORY, TOOLCHAIN};
+use self::packet_audit::{ARTIFACT, ARTIFACTS, AUDITOR_HASH, IMPORTS, LEAN_HASH};
+use self::proof_fields::{
+    BLAKE3,
+    BYTES,
+    NAME,
+    PATH,
+    SCOPE,
+    SOURCE_SUFFIX,
+    at,
+    equals,
+    join,
+    number,
+    same,
+    text,
+    unique,
+};
+use self::proof_io::Runner;
+use self::proof_sources::{SOURCE_CAP, digest, regular, source};
+
+const LEAN_CAP: u64 = 67108864;
+const RECORD_FIELDS: u64 = 3;
+const AUDITOR: Str = "tools/proof-audit/Audit.lean";
+const FILES: Str = "files";
+const MODULE_DOT: Str = ".";
+
+fn record(in d: Doc, row: u64, in file: Str, size: u64, in hash: Str) -> bool {
+    entries(in d, row) == RECORD_FIELDS
+        && equals(in d, row, in PATH, in file)
+        && number(in d, row, in BYTES) == size
+        && equals(in d, row, in BLAKE3, in hash)
+}
+
+fn member(in d: Doc, in module: Str, in file: Str, size: u64, in hash: Str) -> bool {
+    let imports = unique_field(in d, root(in d), in IMPORTS);
+    for i in 0..items(in d, imports) {
+        let row = item(in d, imports, i);
+        if !equals(in d, row, in NAME, in module) || !equals(in d, row, in SCOPE, in ARTIFACT) {
+            continue;
+        }
+        let files = unique_field(in d, row, in FILES);
+        for j in 0..items(in d, files) {
+            if record(in d, item(in d, files, j), in file, size, in hash) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn imports(in d: Doc, in expected: Interner, count: u64) -> bool {
+    let list = unique_field(in d, root(in d), in IMPORTS);
+    let mut names = interner_new();
+    let mut artifacts = interner_new();
+    let mut toolchain = false;
+    let mut total: u64 = 0;
+    for i in 0..items(in d, list) {
+        let row = item(in d, list, i);
+        let name = text(in d, row, in NAME);
+        if !unique(inout names, in name.as_str()) {
+            return false;
+        }
+        if equals(in d, row, in SCOPE, in ARTIFACT) {
+            if !unique(inout artifacts, in name.as_str()) {
+                return false;
+            }
+            let files = unique_field(in d, row, in FILES);
+            if kind(in d, files) != ARRAY {
+                return false;
+            }
+            total = total +% items(in d, files);
+        } else if equals(in d, row, in SCOPE, in TOOLCHAIN) {
+            toolchain = true;
+        } else {
+            return false;
+        }
+    }
+    toolchain && same(in artifacts, in expected) && total == count
+}
+
+fn encode(inout bytes: ChunkSeq[u8], in file: Str, size: u64, in hash: Str) {
+    put(inout bytes, in "{\"path\":");
+    put_string(inout bytes, in file.as_bytes());
+    put(inout bytes, in ",\"bytes\":");
+    put_u64(inout bytes, size);
+    put(inout bytes, in ",\"blake3\":");
+    put_string(inout bytes, in hash.as_bytes());
+    put(inout bytes, in "}");
+}
+
+pub fn exact(
+    in config: Runner,
+    in repo: Str,
+    in d: Doc,
+    in before: Catalog,
+    in expected: Interner,
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let binary = match regular(in config.lean.as_str(), LEAN_CAP) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let audit = match source(in join(in repo, in AUDITOR).as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let r = root(in d);
+    if !equals(in d, r, in LEAN_HASH, in digest(in binary.as_slice()).as_str())
+        || !equals(in d, r, in AUDITOR_HASH, in digest(in audit.as_slice()).as_str())
+    {
+        return false;
+    }
+    let files = unique_field(in d, r, in ARTIFACTS);
+    let mut bytes = ChunkSeq::new[u8]();
+    put(inout bytes, in "[");
+    let mut count: u64 = 0;
+    for i in 0..before.files.len() {
+        let file = at(in before.files, i);
+        if ends_with(in file.as_bytes(), in SOURCE_SUFFIX.as_bytes()) {
+            continue;
+        }
+        let path = join(in config.objects.as_str(), in file.as_str());
+        let data = match regular(in path.as_str(), SOURCE_CAP) {
+            Option::Some(data) => data,
+            Option::None => return false,
+        };
+        let hash = digest(in data.as_slice());
+        if !record(in d, item(in d, files, count), in file.as_str(), data.len(), in hash.as_str()) {
+            return false;
+        }
+        let mut found = false;
+        for j in 0..expected.len() {
+            let module = at(in expected, j);
+            let stem = concat(in module.as_str(), in MODULE_DOT);
+            if starts_with(in file.as_bytes(), in stem.as_bytes()) {
+                found = member(
+                    in d,
+                    in module.as_str(),
+                    in file.as_str(),
+                    data.len(),
+                    in hash.as_str(),
+                );
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        if count > 0 {
+            put(inout bytes, in ",");
+        }
+        encode(inout bytes, in file.as_str(), data.len(), in hash.as_str());
+        count = count +% 1;
+    }
+    put(inout bytes, in "]");
+    count >= expected.len()
+        && items(in d, files) == count
+        && equals(in d, r, in INVENTORY, in digest(in bytes.as_slice()).as_str())
+        && imports(in d, in expected, count)
+}

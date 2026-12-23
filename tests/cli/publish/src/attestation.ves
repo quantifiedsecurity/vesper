@@ -1,0 +1,59 @@
+// A regular file one byte over the 4 GiB limit must fail before the
+// verifier attempts to consume its contents. Only the last byte is stored.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, metadata};
+use @vesper-std/toml::put_u64;
+use @vesper-test/cli::{capture_program, capture_program_within, executable_on_path};
+use self::project::{Project, exited, join, refusal, trust};
+
+const SPARSE_WRITER: Str = "dd";
+const ARTIFACT: Str = "artifact.bin";
+const ARTIFACT_LIMIT: u64 = 4294967296;
+const SPARSE_PREFIX: Str = "if=/dev/zero\0of=artifact.bin\0bs=1\0count=1\0seek=";
+const VERIFY: Str = "attest\0verify\0--expected\0identity.json\0--policy\0policy.json\0--bundle\0bundle.json\0--artifact\0artifact.bin\0--json\0--at\0150\0";
+const TOO_LARGE: Str = "artifact_too_large";
+// The verifier reads all 4 GiB before refusing, which takes minutes (#9264).
+const VERIFY_TIMEOUT_MS: u64 = 900000;
+
+pub fn oversized(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // dd and /dev/zero are POSIX fixtures.
+    if os() == os_windows() {
+        return true;
+    }
+    trust(in p);
+    let writer = match executable_on_path(in SPARSE_WRITER) {
+        Option::Some(writer) => writer,
+        Option::None => return false,
+    };
+    let mut args = ChunkSeq::new[u8]();
+    args.extend(in SPARSE_PREFIX.as_bytes());
+    put_u64(inout args, ARTIFACT_LIMIT);
+    args.extend(in "\0".as_bytes());
+    let output = match capture_program(
+        in writer.as_str(),
+        in p.work.as_str(),
+        in p.root_dir.as_str(),
+        in args.as_slice(),
+        in "".as_bytes(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let file = join(in p.work.as_str(), in ARTIFACT);
+    let info = metadata(in file.as_str());
+    if !exited(in output, true) || info.size != ARTIFACT_LIMIT +% 1 {
+        return false;
+    }
+    match capture_program_within(
+        in p.compiler.as_str(),
+        in p.work.as_str(),
+        in p.root_dir.as_str(),
+        in VERIFY.as_bytes(),
+        in "".as_bytes(),
+        VERIFY_TIMEOUT_MS,
+    ) {
+        Option::Some(verified) => refusal(in verified, in TOO_LARGE),
+        Option::None => false,
+    }
+}

@@ -4,12 +4,14 @@ load("./lib/process.axl", "command")
 
 _SKIP = "--test_tag_filters=-lean_replay"
 
-# The tagged replay targets in vesper-cli-tests and vesper-oracles. The root
-# package's three went with the Rust compiler (#7032).
+# The tagged replay targets in tests/integration/proof-packets and vesper-oracles.
 _TAGGED_TARGET_FLOOR = 17
+_PACKET_CRATE = "tests/integration/proof-packets/"
+_PACKET_DATA = "tests/cli/lean-models/data/proofs.golden"
 _TRIGGERS = [
     "lean/*",
-    "crates/vesper-fiber-abi/vesper/src/*",
+    "packages/vesper-pulse-native/src/*",
+    "packages/vesper-pulse/src-windows/iocp_*.ves",
     ".aspect/lib/lean-modules.axl",
     "tools/lean4lean*",
     "tools/logos42/*",
@@ -24,11 +26,10 @@ _TRIGGERS = [
     "tests/fixtures/lean_extract/*",
     "src/optimize/witness*",
     "packages/vesper-lean-syntax/*",
-    "crates/vesper-cli-tests/tests/lean4lean_*42.rs",
-    "crates/vesper-cli-tests/tests/resource_model42.rs",
-    "crates/vesper-cli-tests/BUILD.bazel",
+    "tests/cli/lean-models/*",
+    "tests/integration/lean-audit/*",
+    "tests/integration/proof-packets/*",
     "tests/replay42_kernel.rs",
-    "crates/vesper-cli-tests/tests/common/lean4lean*",
     "docs/rfcs/resource-model42*",
     "BUILD.bazel",
     "MODULE.bazel",
@@ -125,9 +126,12 @@ def _test_scope(ctx: TaskContext) -> int:
             fail("Unexpected replay scope for %r, %r, %r" % (branch, changed, messages))
     for path in [
         "lean/Model.lean", "tools/logos42/pins.json", "src/lean_ir.rs",
-        "crates/vesper-fiber-abi/vesper/src/runtime.ves",
-        "crates/vesper-fiber-abi/vesper/src/escrow.ves", ".aspect/lib/lean-modules.axl",
-        "crates/vesper-cli-tests/tests/lean4lean_map42.rs", "MODULE.bazel", "src/optimize/witness_lean.rs",
+        "packages/vesper-pulse-native/src/runtime.ves",
+        "packages/vesper-pulse-native/src/escrow.ves", ".aspect/lib/lean-modules.axl",
+        "packages/vesper-pulse/src-windows/iocp_driver.ves",
+        "packages/vesper-pulse/src-windows/iocp_packet.ves",
+        _PACKET_DATA, "tests/cli/lean-models/src/packet_audit.ves",
+        "tests/integration/lean-audit/src/names.ves", "MODULE.bazel", "src/optimize/witness_lean.rs",
         "crates/vesper-oracles/src/bin/resource_oracle42/fault_peer.rs",
         "docs/rfcs/resource-model42-source-manifest.json", ".aspect/logos-ci.axl",
     ]:
@@ -136,8 +140,18 @@ def _test_scope(ctx: TaskContext) -> int:
 
     root = ctx.std.env.aspect_root_dir()
     count = 0
-    for package in ["crates/vesper-cli-tests/", "crates/vesper-oracles/"]:
+    profiles = [record["label"] for record in json.decode(ctx.std.fs.read_to_string(root + "/" + _PACKET_DATA))]
+    if len(profiles) != len({profile: True for profile in profiles}):
+        fail("Duplicate Lean proof profile")
+    for package in [_PACKET_CRATE, "crates/vesper-oracles/"]:
         build = ctx.std.fs.read_to_string(root + "/" + package + "BUILD.bazel")
+        if package == _PACKET_CRATE:
+            registry = build.partition("_PROOF_PACKETS = [")[2].partition("]")[0]
+            targets = [line.strip().rstrip(",").strip('"') for line in registry.splitlines() if line.strip()]
+            if sorted(targets) != sorted(profiles) or "for profile in _PROOF_PACKETS" not in build or '"lean_replay"' not in build:
+                fail("Lean proof profiles and Bazel replay targets disagree")
+            count += len(profiles)
+            continue
         target = ""
         for row in build.splitlines():
             line = row.strip()

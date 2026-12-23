@@ -1,0 +1,286 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, read, write_stderr};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/lean-audit::{allowed_report, report};
+use @vesper-test/lean-audit::names::{
+    Inventory,
+    code,
+    contains,
+    insert,
+    inventory,
+    names,
+    same_members,
+};
+use @vesper-test/lean-runner::{compile, concat, filename};
+use @vesper/json-doc::json::{
+    Doc,
+    failed,
+    field,
+    item,
+    items,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+    u64_value,
+};
+use self::audit_cases::CLI;
+use self::ddc::{BOOTSTRAP, independent, reference};
+use self::packets::{profile, profiles};
+
+const REPOSITORY: Str = "VESPER_REPO";
+const LEAN: Str = "VESPER_LEAN";
+const COMPILER: Str = "VESPER";
+const PACKET: Str = "VESPER_PROOF_PACKET";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const SCRATCH_PARENT: Str = "/tmp";
+const MODELS: Str = "/lean";
+const MODULE: Str = "module";
+const PROFILE: Str = "profile";
+const MINIMUM: Str = "minimum";
+const REQUIRED: Str = "required";
+const FRAGMENTS: Str = "fragments";
+const COMPLETE: Str = "complete";
+const LISTED: Str = "listed";
+const EXHAUSTIVE: Str = "exhaustive";
+const CORE: Str = "core";
+const SOURCE: Str = "source";
+const EXTENSION: Str = ".lean";
+const METATHEORY: Str = "/Metatheory";
+const MODEL_COUNT: u64 = 41;
+const FAILED: u64 = 1;
+const MISMATCH: Str = "Lean model audit failed for ";
+const NEWLINE: Str = "\n";
+
+fn value(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    put_str_of(inout data, in doc, node);
+    data
+}
+
+// Check the fixed public claims independently of the complete declaration
+// inventory. A renamed theorem cannot pass by changing its audit line too.
+fn claims(in doc: Doc, row: u64, in model: Slice[u8], in table: Inventory, listed: bool) -> bool {
+    let minimum = u64_value(in doc, field(in doc, row, in MINIMUM)).unwrap_or(0);
+    if minimum == 0 || table.declared.count < minimum {
+        return false;
+    }
+    let required = field(in doc, row, in REQUIRED);
+    let mut claims = names();
+    for i in 0..items(in doc, required) {
+        let name = value(in doc, item(in doc, required, i));
+        if !contains(in table.declared, in name.as_slice())
+            || !insert(inout claims, in name.as_slice())
+        {
+            return false;
+        }
+    }
+    if listed && !claims.bytes.as_slice().eq(in table.printed.bytes.as_slice()) {
+        return false;
+    }
+    let fragments = field(in doc, row, in FRAGMENTS);
+    for i in 0..items(in doc, fragments) {
+        let text = value(in doc, item(in doc, fragments, i));
+        if text.is_empty() || find(in model, in text.as_slice()).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_model(
+    in doc: Doc,
+    row: u64,
+    in model: Slice[u8],
+    in module: Str,
+    in lean: Str,
+    in dir: Str,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let profile = field(in doc, row, in PROFILE);
+    let bootstrap = str_is(in doc, profile, in BOOTSTRAP.as_bytes());
+    let core = bootstrap || str_is(in doc, profile, in CORE.as_bytes());
+    let exhaustive = bootstrap || str_is(in doc, profile, in EXHAUSTIVE.as_bytes());
+    let all = core || exhaustive || str_is(in doc, profile, in COMPLETE.as_bytes());
+    let listed = exhaustive || str_is(in doc, profile, in LISTED.as_bytes());
+    if !all && !listed && !str_is(in doc, profile, in SOURCE.as_bytes()) {
+        return false;
+    }
+    let source = match code(in model) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    let table = match inventory(in source.as_slice(), core) {
+        Option::Some(table) => table,
+        Option::None => return false,
+    };
+    if (bootstrap && !independent(in source.as_slice()))
+        || !claims(in doc, row, in model, in table, listed)
+        || (all && !same_members(in table.declared, in table.printed))
+    {
+        return false;
+    }
+    lean.is_empty()
+        || compile(
+            in lean,
+            in dir,
+            in module,
+            in model,
+            in table.printed,
+            all || listed,
+            !bootstrap,
+        )
+}
+
+fn check_reports() -> bool {
+    let mut expected = names();
+    insert(inout expected, in "M.t'".as_bytes())
+        && !allowed_report(
+            in "'M.t'' depends on axioms: [propext,\n Classical.choice, Quot.sound]\n".as_bytes(),
+            in expected,
+            true,
+            false,
+        )
+        && allowed_report(
+            in "'M.t'' depends on axioms: [propext, Quot.sound]\n".as_bytes(),
+            in expected,
+            true,
+            false,
+        )
+        && report(
+            in "'M.t'' depends on axioms: [propext,\n Classical.choice, Quot.sound]\n".as_bytes(),
+            in expected,
+            true,
+        )
+        && !report(
+            in "'M.t'' depends on axioms: [propext,\n hidden]\n".as_bytes(),
+            in expected,
+            true,
+        )
+        && !report(
+            in "'M.t'' does not depend on any axioms\n'M.t'' does not depend on any axioms\n"
+                .as_bytes(),
+            in expected,
+            true,
+        )
+        && !report(in "".as_bytes(), in expected, true)
+}
+
+fn suite(in models: Str, in lean: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let doc = parse(in include_str("data/models.golden").as_bytes());
+    let rows = root(in doc);
+    if failed(in doc)
+        || items(in doc, rows) != MODEL_COUNT
+        || !check_reports()
+        || !reference(in models)
+    {
+        return false;
+    }
+    if !lean.is_empty() {
+        create_dir_all(in concat(in dir, in METATHEORY).as_str());
+    }
+    let mut seen = names();
+    for i in 0..MODEL_COUNT {
+        let row = item(in doc, rows, i);
+        let name = value(in doc, field(in doc, row, in MODULE));
+        let module = match String::from_utf8(in name.as_slice()) {
+            Option::Some(module) => module,
+            Option::None => return false,
+        };
+        let path = filename(in models, in module.as_str(), in EXTENSION);
+        let model = read(in path.as_str());
+        if !insert(inout seen, in name.as_slice())
+            || !check_model(in doc, row, in model.as_slice(), in module.as_str(), in lean, in dir)
+        {
+            write_stderr(in MISMATCH.as_bytes());
+            write_stderr(in name.as_slice());
+            write_stderr(in NEWLINE.as_bytes());
+            return false;
+        }
+    }
+    true
+}
+
+fn selected(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str, in label: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if label == CLI {
+        self::audit_cases::suite(in repo, in lean, in compiler, in scratch)
+    } else if label == self::audit_private::PRIVATE_REPLAY {
+        self::audit_private::suite(in repo, in lean, in compiler, in scratch)
+    } else if label == self::format_cases::FORMAT_PROOF {
+        self::format_cases::suite(in repo, in lean, in compiler, in scratch)
+    } else if label == self::extract_cases::VERIFY_EXTRACT {
+        self::extract_cases::suite(in repo, in lean, in compiler, in scratch, false)
+    } else if label == self::extract_cases::RECURSION {
+        self::extract_cases::suite(in repo, in lean, in compiler, in scratch, true)
+    } else if label == self::emit_cases::EMISSION {
+        self::emit_cases::suite(in repo, in lean, in compiler, in scratch)
+    } else if label == self::region_cases::REGIONS {
+        self::region_cases::suite(in repo, in lean, in compiler, in scratch)
+    } else {
+        profile(in repo, in lean, in compiler, in scratch, in label)
+    }
+}
+
+fn cases(in repo: Str, in lean: Str, in scratch: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    match var(in PACKET) {
+        Option::Some(label) => {
+            if label.as_str() == self::rv64::PROFILE {
+                return self::rv64::suite(in repo, in lean, in scratch);
+            }
+            let compiler = self::proof_fields::or_empty(sink var(in COMPILER));
+            !lean.is_empty()
+                && !compiler.is_empty()
+                && selected(in repo, in lean, in compiler.as_str(), in scratch, in label.as_str())
+        },
+        Option::None => {
+            let models = concat(in repo, in MODELS);
+            profiles(in repo)
+                && suite(in models.as_str(), in lean, in scratch)
+                && self::rv64::suite(in repo, in lean, in scratch)
+        },
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILED,
+    };
+    let lean = match var(in LEAN) {
+        Option::Some(lean) => {
+            if lean.is_empty() {
+                return FAILED;
+            }
+            lean
+        },
+        Option::None => String::new(),
+    };
+    let variable = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in variable) {
+        Option::Some(parent) => parent,
+        Option::None => concat(in SCRATCH_PARENT, in ""),
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let passed = handle Fail[IoError] in {
+        cases(in repo.as_str(), in lean.as_str(), in path(in scratch).as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

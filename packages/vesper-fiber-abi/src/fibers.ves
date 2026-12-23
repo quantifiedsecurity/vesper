@@ -8,8 +8,28 @@
 //! ids and evidence identities are unique within their `Fibers` too. A fiber
 //! that is not destroyed keeps its memory.
 
-use @vesper/fiber-stack::{ADDRESS_IN_USE, RESERVED, copy_out, page_bytes, release, reserve};
+use @vesper/fiber-stack::{
+    ADDRESS_IN_USE,
+    AT_FIBER_ID,
+    AT_MAGIC_VERSION,
+    AT_STATE,
+    CONTEXT_MAGIC_VERSION,
+    RESERVED,
+    copy_out,
+    guard_bytes,
+    page_bytes,
+    release,
+    reserve,
+    stack_guarantee_bytes,
+};
 use self::{fiber_main, first_frame, park, swap_stacks};
+use self::capture::{
+    capture_on_park,
+    capture_release,
+    capture_scheduler_at,
+    captured_extent,
+    captured_word,
+};
 
 /// What a start, resume or cancel reports.
 pub const KIND_PARKED: u64 = 1;
@@ -50,6 +70,8 @@ pub const WORD_EVIDENCE_ID: u64 = 18;
 pub const WORD_PARK_COUNT: u64 = 19;
 /// 1 when the fiber was made at a fixed base, else 0.
 pub const WORD_FIXED: u64 = 20;
+/// The address of the data frame, which `fiber_relocate_data` moves.
+pub const WORD_DATA_BASE: u64 = 21;
 
 /// A context's state, as `WORD_STATE` answers it.
 pub const STATE_CREATED: u64 = 0;
@@ -80,14 +102,15 @@ const MIN_STACK_PAGES: u64 = 4;
 const MAX_BYTES: u64 = 281474976710656;
 
 const WORD_BYTES: u64 = 8;
+/// The size of `Context` in asm/switch.vasm.
+const CONTEXT_BYTES: u64 = 192;
+/// What a relocation writes over the frame it leaves.
+pub const POISON_WORD: u64 = 0xDEAD_5EED_DEAD_5EED;
 const HALF_RANGE: u64 = 4294967296;
 const HALF_MASK: u64 = 4294967295;
 
 // The fields of a context, by their offsets; asm/switch.vasm lays them out.
-const AT_MAGIC_VERSION: u64 = 0;
-const AT_STATE: u64 = 8;
 const AT_GENERATION: u64 = 16;
-const AT_FIBER_ID: u64 = 24;
 const AT_SAVED_SP: u64 = 32;
 const AT_SCHEDULER_SP: u64 = 40;
 const AT_EVIDENCE: u64 = 48;
@@ -107,9 +130,9 @@ const AT_EXIT_STATUS: u64 = 152;
 const AT_RESULT: u64 = 160;
 const AT_STACK_BASE: u64 = 168;
 const AT_STACK_LEN: u64 = 176;
+// `WinFrame.guaranteed` of asm/switch.vasm, from a first frame's stack pointer.
+const AT_FRAME_GUARANTEE: u64 = 8;
 
-/// `VFIB` and, above it, ABI version 2.
-const CONTEXT_MAGIC_VERSION: u64 = 9702032982;
 const ABI_VERSION: u64 = 2;
 /// The stack is pinned and the switch frame holds the floating-point control
 /// state.
@@ -163,6 +186,9 @@ copy struct Record {
     status: u64,
     result: u64,
     fixed: bool,
+    // The data frame a relocation left behind, until the fiber has run past
+    // its reload point; 0 for none.
+    retired: u64,
 }
 
 copy struct Evidence {
@@ -272,6 +298,11 @@ copy struct Stack {
 /// The reservation a stack of `stack_bytes` usable bytes takes (0 is the
 /// default), or the error.
 fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
+    // The context has to fit its page. A page size that is a power of two, and
+    // no larger than a fiber may be, keeps the sums below from wrapping.
+    if page < CONTEXT_BYTES || page > MAX_BYTES || (page & (page -% 1)) != 0 {
+        return Result::Err(ERROR_TOO_BIG);
+    }
     let bytes = if stack_bytes == 0 {
         DEFAULT_STACK_BYTES
     } else {
@@ -280,12 +311,12 @@ fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
     if bytes > MAX_BYTES {
         return Result::Err(ERROR_TOO_BIG);
     }
-    // A page size is a power of two, so masking with its negation rounds up.
+    // Masking with the negation of a power of two rounds up to it.
     let len = (bytes +% page -% 1) & (0 -% page);
     if len < MIN_STACK_PAGES *% page {
         return Result::Err(ERROR_STACK_TOO_SMALL);
     }
-    Result::Ok(Stack { map: 0, map_len: len +% page +% page, base: 0, len })
+    Result::Ok(Stack { map: 0, map_len: page +% guard_bytes(page) +% len, base: 0, len })
 }
 
 fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
@@ -298,7 +329,8 @@ fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi
         };
         return Result::Err(error);
     }
-    Result::Ok(Stack { map, map_len: plan.map_len, base: map +% page +% page, len: plan.len })
+    let base = map +% plan.map_len -% plan.len;
+    Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
 }
 
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
@@ -428,6 +460,7 @@ fn free_record() -> Record {
         status: 0,
         result: 0,
         fixed: false,
+        retired: 0,
     }
 }
 
@@ -514,7 +547,11 @@ pub fn fiber_create(
     write_word(ctx +% AT_ENTRY_ARG, arg);
     write_word(ctx +% AT_STACK_BASE, stack.base);
     write_word(ctx +% AT_STACK_LEN, stack.len);
-    write_word(ctx +% AT_SAVED_SP, first_frame(stack.base +% stack.len, ctx, fiber_main()));
+    let first = first_frame(stack.base +% stack.len, ctx, fiber_main());
+    if stack_guarantee_bytes() != 0 {
+        write_word(first +% AT_FRAME_GUARANTEE, stack_guarantee_bytes());
+    }
+    write_word(ctx +% AT_SAVED_SP, first);
     let mut index = fibers.records.len();
     let mut reused = false;
     match fibers.free.pop() {
@@ -541,6 +578,7 @@ pub fn fiber_create(
         status: 0,
         result: 0,
         fixed: fixed_base != 0,
+        retired: 0,
     };
     if reused {
         let _ = fibers.records.try_set(index, record);
@@ -551,6 +589,7 @@ pub fn fiber_create(
 }
 
 fn release_stack(record: Record) eff [Ffi[FiberSys]] {
+    capture_release(record.ctx);
     release(record.map, record.map_len);
 }
 
@@ -567,6 +606,10 @@ fn run(inout fibers: Fibers, record: Record, kind: u64, value: u64, identity: u6
     write_word(ctx +% AT_GENERATION, read_word(ctx +% AT_GENERATION) +% 1);
     let _ = swap_stacks(ctx +% AT_SCHEDULER_SP, read_word(ctx +% AT_SAVED_SP), ctx +% AT_RESUME);
     let mut after = record;
+    if record.retired != 0 {
+        FiberSys::free(record.retired);
+        after.retired = 0;
+    }
     if read_half(ctx +% AT_STATE) == STATE_PARKED {
         after.phase = PHASE_PARKED;
         after.parks = after.parks +% 1;
@@ -657,11 +700,50 @@ pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
     if record.data != 0 {
         FiberSys::free(record.data);
     }
+    if record.retired != 0 {
+        FiberSys::free(record.retired);
+    }
     release_share(inout fibers, record.evidence);
     let index = index_of(handle);
     let _ = fibers.records.try_set(index, free_record());
     fibers.free.push(index);
     OK
+}
+
+/// Keep a copy of the scheduler's stack at each later park of a fiber, up to
+/// `scheduler_top`, the top of the stack that resumes it; 0 stops. Returns `OK`
+/// or `EINVAL`.
+pub fn fiber_capture_scheduler(in fibers: Fibers, handle: u64, scheduler_top: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED && record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    if capture_scheduler_at(record.ctx, scheduler_top) {
+        OK
+    } else {
+        EINVAL
+    }
+}
+
+/// The scheduler's stack pointer and the length of the copy the last park of a
+/// parked fiber kept, both 0 without one.
+pub fn fiber_scheduler_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    captured_extent(record.ctx)
+}
+
+/// The word of that copy at byte `offset`, or 0 outside it.
+pub fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return 0;
+    }
+    captured_word(record.ctx, offset)
 }
 
 /// One number about a fiber; see the `WORD_*` indices. An unknown handle
@@ -687,6 +769,8 @@ pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[Fi
         record.fiber_id
     } else if which == WORD_DATA_LEN {
         record.data_len
+    } else if which == WORD_DATA_BASE {
+        record.data
     } else if parked && which == WORD_GENERATION {
         read_word(ctx +% AT_GENERATION)
     } else if parked && which == WORD_OP {
@@ -811,6 +895,74 @@ fn within(offset: u64, len: u64, frame: u64) -> bool {
     offset <= frame && len <= frame -% offset
 }
 
+/// Move a parked fiber's data frame to a new allocation: the same bytes at
+/// another address, which its next resume signal carries. The old frame holds
+/// `POISON_WORD` until the fiber parks again or exits, so code that kept its
+/// address across a park reads that. Returns `OK`, or `EINVAL` when the fiber
+/// is not parked or there is no memory for the copy.
+pub fn fiber_relocate_data(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        fibers.error = ERROR_NOT_PARKED;
+        return EINVAL;
+    }
+    if record.data == 0 {
+        return OK;
+    }
+    // Allocated while the old frame is live, so the addresses differ.
+    let fresh = FiberSys::calloc(1, record.data_len);
+    if fresh == 0 {
+        fibers.error = ERROR_OUT_OF_MEMORY;
+        return EINVAL;
+    }
+    let mut bytes = zero_bytes(record.data_len);
+    copy_out(record.data, inout bytes.as_slice_mut());
+    let _ = FiberSys::copy_in(fresh, in bytes.as_slice());
+    for word in 0..record.data_len / WORD_BYTES {
+        write_word(record.data +% word *% WORD_BYTES, POISON_WORD);
+    }
+    if record.retired != 0 {
+        FiberSys::free(record.retired);
+    }
+    let mut moved = record;
+    moved.data = fresh;
+    moved.retired = record.data;
+    write_word(record.ctx +% AT_DATA_BASE, fresh);
+    let _ = fibers.records.try_set(index_of(handle), moved);
+    OK
+}
+
+fn zero_bytes(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for _ in 0..len {
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// Push the address and value of every word of a parked fiber's live stack
+/// that points into that stack: while there is one, the stack cannot be moved
+/// by copying its bytes. Returns `OK`, or `EINVAL` when the fiber is not
+/// parked.
+pub fn fiber_stack_self_pointers(in fibers: Fibers, handle: u64, inout found: ChunkSeq[u64]) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    let top = record.stack_base +% record.stack_len;
+    let saved_sp = read_word(record.ctx +% AT_SAVED_SP);
+    for word in 0..(top -% saved_sp) / WORD_BYTES {
+        let at = saved_sp +% word *% WORD_BYTES;
+        let value = read_word(at);
+        if value >= record.stack_base && value < top {
+            found.push(at);
+            found.push(value);
+        }
+    }
+    OK
+}
+
 /// Copy the data frame's bytes at `offset` into `buf`: `OK`, `EFAULT` when
 /// they are not all in the frame, or `EINVAL` for an unknown handle.
 pub fn fiber_data_read(in fibers: Fibers, handle: u64, offset: u64, inout buf: Slice[u8]) -> u64
@@ -862,6 +1014,7 @@ pub fn entry_park(ctx: u64, depth: u64, op: u64, arg0: u64, arg1: u64) -> u64
     write_word(ctx +% AT_PARK_OP, op);
     write_word(ctx +% AT_PARK_ARG0, arg0);
     write_word(ctx +% AT_PARK_ARG1, arg1);
+    capture_on_park(ctx);
     let signal = park(ctx);
     if signal == 0 || read_word(ctx +% AT_RESUME_EVIDENCE) != identity {
         return NONE;

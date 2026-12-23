@@ -1,0 +1,265 @@
+// The renderer validates font metrics and coverage when run without arguments.
+// For each format, two new files must agree before comparing to the golden.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, read, remove_file, write, write_stderr, write_stdout};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
+use self::report::{HIGH, MULTILINGUAL, STANDARD, WAL, markup, pixels};
+
+const RENDERER: Str = "SHOT_RENDERER";
+const OBSERVER: Str = "SHOT_OBSERVER";
+const FIXTURE: Str = "SHOT_FIXTURE";
+const WORK: Str = "SHOT_WORK";
+const BLESS: Str = "VESPER_BLESS_SHOT";
+const GOLDEN: Str = "/golden/";
+const CARD: Str = "/card";
+const SOURCE: Str = ".vsp";
+const VECTOR: Str = ".svg";
+const TABLE: Str = "pixels.txt";
+const SVG: Str = "0";
+const DUSK: Str = "vesper-dusk";
+const DAWN: Str = "vesper-dawn";
+const TRANSACTION: Str = "transaction";
+const COUNTER: Str = "counter";
+const SPACE: u8 = 32;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILED: u64 = 1;
+const RESULT: Str = "flip-gate differential differences=0 cases=24\n";
+
+struct Tools {
+    renderer: String,
+    observer: String,
+    fixture: String,
+    work: String,
+    bless: bool,
+}
+
+fn append(in a: Str, in b: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in a);
+    value.push_str(in b);
+    value
+}
+
+fn env(in name: Str) -> String eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+fn invoke(
+    in program: Str,
+    in dir: Str,
+    in input: Str,
+    in theme: Str,
+    in scale: Str,
+    in output: Str,
+) -> Option[Captured] eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if (!input.is_empty() && add_arg(inout spec, in input) != Result::Ok(()))
+        || (!theme.is_empty() && add_arg(inout spec, in theme) != Result::Ok(()))
+        || (!scale.is_empty() && add_arg(inout spec, in scale) != Result::Ok(()))
+        || (!output.is_empty() && add_arg(inout spec, in output) != Result::Ok(()))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if status.exited && status.code == 0 && !result.truncated {
+            return Option::Some(sink result);
+        }
+    }
+    write_stderr(in result.stderr_bytes.as_slice());
+    Option::None
+}
+
+fn compare(in tools: Tools, in file: Str, in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut path = append(in tools.fixture.as_str(), in GOLDEN);
+    if tools.bless {
+        create_dir_all(in path.as_str());
+    }
+    path.push_str(in file);
+    if tools.bless {
+        write(in path.as_str(), in data);
+        return true;
+    }
+    let expected = read(in path.as_str());
+    if expected.as_slice().eq(in data) {
+        return true;
+    }
+    write_stderr(in path.as_bytes());
+    write_stderr(in ": unexpected rendering\n".as_bytes());
+    false
+}
+
+fn render(
+    in tools: Tools,
+    in source: Str,
+    in theme: Str,
+    in scale: Str,
+    in target: Str,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    if let Option::None = invoke(
+        in tools.renderer.as_str(),
+        in tools.work.as_str(),
+        in source,
+        in theme,
+        in scale,
+        in target,
+    ) {
+        return Option::None;
+    }
+    let first = read(in target);
+    remove_file(in target);
+    if let Option::None = invoke(
+        in tools.renderer.as_str(),
+        in tools.work.as_str(),
+        in source,
+        in theme,
+        in scale,
+        in target,
+    ) {
+        return Option::None;
+    }
+    let second = read(in target);
+    if first.is_empty() || !first.as_slice().eq(in second.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(sink first)
+}
+
+fn inspect(
+    in tools: Tools,
+    in source: Str,
+    in theme: Str,
+    in target: Str,
+    scale: u64,
+    in svg: Slice[u8],
+    inout table: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dpi = if scale == STANDARD { "1" } else { "4" };
+    if let Option::None = render(in tools, in source, in theme, in dpi, in target) {
+        return false;
+    }
+    let observed = invoke(
+        in tools.observer.as_str(),
+        in tools.work.as_str(),
+        in target,
+        in "",
+        in "",
+        in "",
+    );
+    remove_file(in target);
+    match observed {
+        Option::Some(frame) => pixels(in frame.stdout_bytes.as_slice(), in svg, scale, inout table),
+        Option::None => false,
+    }
+}
+
+fn pair(in tools: Tools, in name: Str, in theme: Str, inout table: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut source = append(in tools.fixture.as_str(), in "/");
+    source.push_str(in name);
+    source.push_str(in SOURCE);
+    let target = append(in tools.work.as_str(), in CARD);
+    let svg = match render(in tools, in source.as_str(), in theme, in SVG, in target.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    remove_file(in target.as_str());
+    let mut key = append(in name, in "-");
+    key.push_str(in theme);
+    key.push_str(in VECTOR);
+    if !markup(in name, in svg.as_slice())
+        || !compare(in tools, in key.as_str(), in svg.as_slice())
+    {
+        return false;
+    }
+    for scale in [STANDARD, HIGH] {
+        table.extend(in name.as_bytes());
+        table.push(SPACE);
+        table.extend(in theme.as_bytes());
+        table.push(SPACE);
+        if !inspect(
+            in tools,
+            in source.as_str(),
+            in theme,
+            in target.as_str(),
+            scale,
+            in svg.as_slice(),
+            inout table,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn card(in tools: Tools, in name: Str, inout table: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    if pair(in tools, in name, in DUSK, inout table)
+        && pair(in tools, in name, in DAWN, inout table)
+    {
+        return true;
+    }
+    write_stderr(in name.as_bytes());
+    write_stderr(in ": rendering failed\n".as_bytes());
+    false
+}
+
+fn verify(in tools: Tools) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    if tools.fixture.as_bytes().is_empty() || tools.work.as_bytes().is_empty() {
+        return false;
+    }
+    if let Option::None = invoke(
+        in tools.renderer.as_str(),
+        in tools.work.as_str(),
+        in "",
+        in "",
+        in "",
+        in "",
+    ) {
+        return false;
+    }
+    let mut table = ChunkSeq::new[u8]();
+    if !card(in tools, in WAL, inout table)
+        || !card(in tools, in TRANSACTION, inout table)
+        || !card(in tools, in COUNTER, inout table)
+        || !card(in tools, in MULTILINGUAL, inout table)
+        || !compare(in tools, in TABLE, in table.as_slice())
+    {
+        return false;
+    }
+    write_stdout(in RESULT.as_bytes());
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let tools = Tools {
+        renderer: env(in RENDERER),
+        observer: env(in OBSERVER),
+        fixture: env(in FIXTURE),
+        work: env(in WORK),
+        bless: match var(in BLESS) {
+            Option::Some(_) => true,
+            Option::None => false,
+        },
+    };
+    let ok = handle Fail[IoError] in {
+        verify(in tools)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if ok { 0 } else { FAILED }
+}

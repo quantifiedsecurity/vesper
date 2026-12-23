@@ -1,0 +1,124 @@
+// Files and process checks common to the verifier command suites.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, walk};
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{ARRAY, Doc, NONE, field, items, kind, unique_field};
+use self::proof_fields::join;
+use self::proof_io::{Arguments, Runner, arguments, bounded, invoke, ok, push};
+
+pub const VERIFY: Str = "verify";
+pub const CHECK: Str = "check";
+pub const SOURCE: Str = "source.ves";
+pub const SCHEMA: Str = "schema";
+pub const AUDIT: Str = "audit";
+pub const REJECTED: Str = "rejected";
+pub const VERSION: Str = "4.35.0";
+pub const LEAN_VERSION: Str = "lean_version";
+pub const TARGET: Str = "target.ves";
+pub const ABSENT: Str = "nonexistent-real-lean";
+pub const TRUST: Str = "--trust=0";
+pub const OUTPUT: Str = "-o";
+pub const COMMAND_MS: u64 = 360000;
+const COMMAND_CAP: u64 = 4194304;
+const SYMLINK: Str = "/bin/ln";
+const SYMBOLIC: Str = "-s";
+const SCRATCH: Str = ".vesper-";
+
+pub fn run(in config: Runner, in args: Arguments, lean: bool) -> Option[Captured]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let dir = config.objects.as_str();
+    let pending = if lean {
+        bounded(in config, in dir, in dir, in args, COMMAND_MS)
+    } else {
+        bounded(in config, in dir, in "", in args, COMMAND_MS)
+    };
+    let output = pending?;
+    if output.stdout_bytes.len() > COMMAND_CAP || output.stderr_bytes.len() > COMMAND_CAP {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+pub fn link(in config: Runner, in original: Str, in file: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut args = arguments();
+    push(inout args, in SYMBOLIC);
+    push(inout args, in original);
+    push(inout args, in file);
+    match invoke(
+        in SYMLINK,
+        in config.objects.as_str(),
+        config.started,
+        config.timeout,
+        COMMAND_MS,
+        in "",
+        in args,
+    ) {
+        Option::Some(result) => ok(in result),
+        Option::None => false,
+    }
+}
+
+pub fn unchanged(in config: Runner, in file: Str, in expected: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in config.objects.as_str(), in file);
+    let data = read(in path.as_str());
+    if !data.as_slice().eq(in expected) {
+        return false;
+    }
+    let entries = walk(in config.objects.as_str());
+    for i in 0..entry_count(in entries) {
+        let name = match entry_path(in entries, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if starts_with(in name.as_bytes(), in SCRATCH.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn absent(in d: Doc, row: u64, in name: Str) -> bool {
+    field(in d, row, in name) == NONE
+}
+
+pub fn empty_array(in d: Doc, row: u64, in name: Str) -> bool {
+    let list = unique_field(in d, row, in name);
+    kind(in d, list) == ARRAY && items(in d, list) == 0
+}
+
+pub fn has(in bytes: Slice[u8], in needle: Str) -> bool {
+    find(in bytes, in needle.as_bytes()).is_some()
+}
+
+pub fn count(in bytes: Slice[u8], in needle: Str) -> u64 {
+    let mut matches: u64 = 0;
+    let mut start: u64 = 0;
+    while start < bytes.len() && !needle.is_empty() {
+        let index = match find(in bytes[start..(bytes.len())], in needle.as_bytes()) {
+            Option::Some(i) => i,
+            Option::None => return matches,
+        };
+        matches = matches +% 1;
+        start = start +% index +% needle.len();
+    }
+    matches
+}
+
+pub fn edit(in bytes: Slice[u8], in original: Str, in replacement: Str) -> Option[ChunkSeq[u8]] {
+    let start = find(in bytes, in original.as_bytes())?;
+    let end = start +% original.len();
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in bytes[0..start]);
+    result.extend(in replacement.as_bytes());
+    result.extend(in bytes[end..(bytes.len())]);
+    Option::Some(result)
+}
+
+pub fn failed_case(in name: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in name.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    false
+}

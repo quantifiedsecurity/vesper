@@ -1,0 +1,103 @@
+use @vesper-std/fs::{IoError, create_dir_all, write};
+use @vesper/json-doc::json::{Doc, NONE, field, item, items, root, str_is};
+use self::json::equals;
+use self::support::{Context, copy_fixture, folder, has, join, output, report, string};
+
+pub const LEDGER: Str = "src/ledger.ves";
+pub const LEDGER_FIXTURE: Str = "examples/package/src/ledger.ves";
+pub const MANIFEST: Str = "Loom.toml";
+pub const MANIFEST_FIXTURE: Str = "examples/package/Loom.toml";
+const LINT: Str = "lint\t--json";
+const K_FILES: Str = "files";
+const K_STATUS: Str = "status";
+const K_MANIFEST: Str = "manifest";
+const K_ROOT: Str = "root";
+const K_PATH: Str = "path";
+const K_ERROR: Str = "error";
+const K_REPORT: Str = "report";
+const K_PARTIAL: Str = "partial_files";
+const K_SKIPPED: Str = "skipped";
+const GOOD: Str = "checked";
+const BAD_SOURCE: Str = "fn broken( -> u64 {\n";
+const LOOSE_COUNT: u64 = 3;
+const LAST_LOOSE: u64 = 2;
+
+pub fn ledger_package(in cx: Context, in dir: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "src").as_str());
+    copy_fixture(in cx, in dir, in MANIFEST_FIXTURE, in MANIFEST);
+    copy_fixture(in cx, in dir, in LEDGER_FIXTURE, in LEDGER);
+}
+
+fn checks_ledger(in d: Doc, in dir: Str) -> bool {
+    let top = root(in d);
+    let files = field(in d, top, in K_FILES);
+    let entry = item(in d, files, 0);
+    let checked = field(in d, entry, in K_REPORT);
+    let manifest = join(in dir, in MANIFEST);
+    let ledger = join(in dir, in LEDGER);
+    items(in d, files) == 1
+        && str_is(in d, field(in d, top, in K_STATUS), in "passed".as_bytes())
+        && str_is(in d, field(in d, top, in K_ROOT), in dir.as_bytes())
+        && str_is(in d, field(in d, top, in K_MANIFEST), in manifest.as_bytes())
+        && str_is(in d, field(in d, entry, in K_PATH), in ledger.as_bytes())
+        && equals(in d, field(in d, top, in K_PARTIAL), in "0")
+        && equals(in d, field(in d, checked, in K_SKIPPED), in "[]")
+        && str_is(in d, field(in d, checked, in K_STATUS), in GOOD.as_bytes())
+}
+
+pub fn package_lint(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "ledger");
+    ledger_package(in cx, in dir.as_str());
+    let src = join(in dir.as_str(), in "src");
+    let inferred = report(in cx, in src.as_str(), in LINT, true);
+    let text = output(in cx, in dir.as_str(), in "lint", true);
+    let mut explicit = String::new();
+    explicit.push_str(in LINT);
+    explicit.push_str(in "\t");
+    explicit.push_str(in dir.as_str());
+    let batch = report(in cx, in cx.scratch.as_str(), in explicit.as_str(), true);
+    let file = report(in cx, in dir.as_str(), in "lint\tsrc/ledger.ves\t--json", true);
+    checks_ledger(in inferred, in dir.as_str())
+        && has(in text.as_str(), in "lint: 1 package file(s), 0 changed")
+        && checks_ledger(in batch, in dir.as_str())
+        && field(in file, root(in file), in K_FILES) == NONE
+        && equals(in file, field(in file, root(in file), in K_SKIPPED), in "[]")
+        && str_is(in file, field(in file, root(in file), in K_STATUS), in GOOD.as_bytes())
+}
+
+pub fn loose_lint(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "loose");
+    let build = folder(in cx, in "loose/target");
+    let nested = folder(in cx, in "loose/nested");
+    let empty = folder(in cx, in "empty");
+    write(in join(in nested.as_str(), in MANIFEST).as_str(), in "[package]\n".as_bytes());
+    write(in join(in nested.as_str(), in "ignored.ves").as_str(), in BAD_SOURCE.as_bytes());
+    write(in join(in build.as_str(), in "ignored.ves").as_str(), in BAD_SOURCE.as_bytes());
+    write(
+        in join(in dir.as_str(), in "a_good.ves").as_str(),
+        in "fn one() -> u64 {\n    1\n}\n".as_bytes(),
+    );
+    write(in join(in dir.as_str(), in "b_bad.ves").as_str(), in BAD_SOURCE.as_bytes());
+    write(
+        in join(in dir.as_str(), in "c_good.ves").as_str(),
+        in "fn two() -> u64 {\n    2\n}\n".as_bytes(),
+    );
+    write(in join(in empty.as_str(), in "notes.txt").as_str(), in "".as_bytes());
+    let d = report(in cx, in dir.as_str(), in LINT, false);
+    let files = field(in d, root(in d), in K_FILES);
+    let first = item(in d, files, 0);
+    let broken = item(in d, files, 1);
+    let last = item(in d, files, LAST_LOOSE);
+    let checked = field(in d, last, in K_REPORT);
+    let vacant = report(in cx, in empty.as_str(), in LINT, false);
+    let error = string(in vacant, field(in vacant, root(in vacant), in K_ERROR));
+    str_is(in d, field(in d, root(in d), in K_STATUS), in "failed".as_bytes())
+        && equals(in d, field(in d, root(in d), in K_MANIFEST), in "null")
+        && items(in d, files) == LOOSE_COUNT
+        && str_is(in d, field(in d, first, in K_PATH), in "a_good.ves".as_bytes())
+        && str_is(in d, field(in d, broken, in K_PATH), in "b_bad.ves".as_bytes())
+        && has(in string(in d, field(in d, broken, in K_ERROR)).as_str(), in "E0002")
+        && str_is(in d, field(in d, last, in K_PATH), in "c_good.ves".as_bytes())
+        && str_is(in d, field(in d, checked, in K_STATUS), in GOOD.as_bytes())
+        && has(in error.as_str(), in "no .ves sources")
+}

@@ -1,0 +1,266 @@
+// Each case checks its original status and diagnostic independently.
+// VESPER_FFI_CHECK=<label> selects one opt-in case. "all" includes every case.
+use @vesper-std/env::var;
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, copy, create_dir_all, write, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    string_span,
+};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SELECTOR: Str = "VESPER_FFI_CHECK";
+const ALL: Str = "all";
+const PARENT: Str = "/tmp";
+const TIMEOUT_MS: u64 = 90000;
+const CAPTURE_BYTES: u64 = 4194304;
+const COUNT: u64 = 57;
+const ACTIVE: u64 = 40;
+const FAILED: u64 = 1;
+const SEPARATOR: Str = "/";
+const MANIFEST: Str = "Loom.toml";
+const LIBRARY: Str = "src/lib.ves";
+const MAIN: Str = "src/main.ves";
+const SRC: Str = "src";
+const SYS: Str = "sys";
+const FFI: Str = "tests/ffi";
+const MISUSE: Str = "tests/fixtures/ffi_handles/misuse";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const PACKAGE: Str = "pkg";
+const CALLBACKS: Str = "callbacks";
+const LABEL: Str = "label";
+const FILES: Str = "files";
+const IMPORTS: Str = "imports";
+const SOURCE: Str = "source";
+const FIXTURE: Str = "fixture";
+const PASS: Str = "pass";
+const CONTAINS: Str = "contains";
+const STDERR: Str = "stderr";
+const EXPLAIN: Str = "explain";
+const DECLINE_WHY: Str = "VESPER_DECLINE_WHY";
+const ENABLED: Str = "1";
+const CODE: Str = "code";
+const OPT_IN: Str = "opt_in";
+const NEWLINE: Str = "\n";
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in SEPARATOR);
+    file.push_str(in name);
+    file
+}
+
+fn string(in d: Doc, id: u64) -> String {
+    let (start, end) = string_span(in d, id);
+    match String::from_utf8(in d.pool.as_slice()[start..end]) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn typed(in output: Slice[u8], in code: Str) -> bool {
+    let doc = parse(in output);
+    let rows = root(in doc);
+    if failed(in doc) || kind(in doc, rows) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, rows) {
+        let id = field(in doc, item(in doc, rows, i), in CODE);
+        if code.is_empty() && kind(in doc, id) == STRING && !string(in doc, id).is_empty() {
+            return true;
+        }
+        if str_is(in doc, id, in code.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expected(in d: Doc, id: u64, in response: Captured) -> bool {
+    if response.truncated {
+        return false;
+    }
+    let status = match response.completion {
+        Completion::Exited(value) => value,
+        _ => return false,
+    };
+    let pass = is_true(in d, field(in d, id, in PASS));
+    if !status.exited || (status.code == 0) != pass {
+        return false;
+    }
+    let stderr = field(in d, id, in STDERR);
+    if stderr != NONE {
+        let message = string(in d, stderr);
+        return status.code == 1
+            && response.stdout_bytes.is_empty()
+            && !message.is_empty()
+            && response.stderr_bytes.as_slice().eq(in message.as_bytes());
+    }
+    let code = field(in d, id, in CODE);
+    if code != NONE && !typed(in response.stdout_bytes.as_slice(), in string(in d, code).as_str()) {
+        return false;
+    }
+    let contains = field(in d, id, in CONTAINS);
+    if contains != NONE {
+        let mut all = ChunkSeq::new[u8]();
+        all.extend(in response.stdout_bytes.as_slice());
+        all.extend(in response.stderr_bytes.as_slice());
+        let text = string(in d, contains);
+        return !text.is_empty() && find(in all.as_slice(), in text.as_bytes()) != Option::None;
+    }
+    // Even when a callback fixture leaves the diagnostic code open,
+    // a compiler decline or a failed process is not a rejection.
+    pass || code != NONE || typed(in response.stdout_bytes.as_slice(), in "")
+}
+
+fn transfer(in source: Str, in dir: Str, in name: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let _ = copy(in location(in source, in name).as_str(), in location(in dir, in name).as_str());
+}
+
+fn populate(in d: Doc, id: u64, in dir: Str, in repo: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let name = string(in d, field(in d, id, in PACKAGE));
+    let package = location(in location(in repo, in FFI).as_str(), in name.as_str());
+    create_dir_all(in location(in dir, in SYS).as_str());
+    create_dir_all(in location(in dir, in SRC).as_str());
+    transfer(in package.as_str(), in dir, in MANIFEST);
+    let imports = field(in d, id, in IMPORTS);
+    for i in 0..items(in d, imports) {
+        transfer(in package.as_str(), in dir, in string(in d, item(in d, imports, i)).as_str());
+    }
+    let files = field(in d, id, in FILES);
+    for i in 0..entries(in d, files) {
+        let file = string(in d, entry_key(in d, files, i));
+        let source = string(in d, entry_value(in d, files, i));
+        write(in location(in dir, in file.as_str()).as_str(), in source.as_bytes());
+    }
+    let fixture = field(in d, id, in FIXTURE);
+    if fixture != NONE {
+        let path = location(
+            in location(in repo, in MISUSE).as_str(),
+            in string(in d, fixture).as_str(),
+        );
+        let _ = copy(in path.as_str(), in location(in dir, in LIBRARY).as_str());
+    } else {
+        let file = if name.as_str() == CALLBACKS {
+            location(in dir, in MAIN)
+        } else {
+            location(in dir, in LIBRARY)
+        };
+        write(in file.as_str(), in string(in d, field(in d, id, in SOURCE)).as_bytes());
+    }
+}
+
+fn check(in d: Doc, id: u64, in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    populate(in d, id, in dir, in repo);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if is_true(in d, field(in d, id, in EXPLAIN))
+        && set_env(inout spec, in DECLINE_WHY, in ENABLED) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    if add_arg(inout spec, in CHECK) != Result::Ok(())
+        || add_arg(inout spec, in dir) != Result::Ok(())
+        || add_arg(inout spec, in JSON) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !expected(in d, id, in output) {
+        write_stderr(in string(in d, field(in d, id, in LABEL)).as_bytes());
+        write_stderr(in NEWLINE.as_bytes());
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+        return false;
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let selected = match var(in SELECTOR) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let d = parse(in include_str("data/cases.json").as_bytes());
+    if failed(in d) || items(in d, root(in d)) != COUNT {
+        return FAILED;
+    }
+    let required = if selected.is_empty() {
+        ACTIVE
+    } else if selected.as_str() == ALL {
+        COUNT
+    } else {
+        1
+    };
+    let mut executed: u64 = 0;
+    let mut valid = true;
+    for i in 0..COUNT {
+        let id = item(in d, root(in d), i);
+        if selected.is_empty() {
+            if is_true(in d, field(in d, id, in OPT_IN)) {
+                continue;
+            }
+        } else if selected.as_str() != ALL
+            && !str_is(in d, field(in d, id, in LABEL), in selected.as_bytes())
+        {
+            continue;
+        }
+        executed = executed +% 1;
+        let scratch = match open(in PARENT) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return FAILED,
+        };
+        let dir = path(in scratch);
+        let ok = handle Fail[IoError] in {
+            check(in d, id, in compiler.as_str(), in dir.as_str(), in repo.as_str())
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !ok {
+            valid = false;
+        }
+    }
+    if executed == required && valid {
+        0
+    } else {
+        FAILED
+    }
+}

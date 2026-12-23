@@ -1,0 +1,672 @@
+// Module cdc_codec of @vesper/flux: CdcHeader encode/decode and
+// KafkaGroupSource metadata/record codecs.
+use self::{CdcErr, ClErr};
+use self::cdc::{le16, le32};
+use self::image::{get, le64};
+use self::util::{cell, cmp_rows, word};
+use self::validate::mul_u64_to_u128;
+
+const HEADER_BYTES: u64 = 32;
+const CELL_BYTES: u64 = 8;
+const HEADER_FIELDS: u64 = 6;
+const LSN_AT: u64 = 0;
+const EVENT_TS_AT: u64 = 8;
+const WEIGHT_AT: u64 = 16;
+const PARTITION_AT: u64 = 24;
+const SCHEMA_AT: u64 = 28;
+const FLAGS_AT: u64 = 30;
+
+const BYTE_MASK: u64 = 255;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_32: u64 = 32;
+
+const META_PREFIX_LEN: u64 = 10;
+const ASCII_PLUS: u8 = 43;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_MOD_10: u64 = 5;
+const MAX_U64_DIGITS: u64 = 20;
+const MAX_RECORD_CELLS: u64 = 2305843009213693947;
+
+const SPLITMIX_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX_MUL_1: u64 = 13787848793156543929;
+const SPLITMIX_MUL_2: u64 = 10723151780598845931;
+const SPLITMIX_SHIFT_1: u64 = 30;
+const SPLITMIX_SHIFT_2: u64 = 27;
+const SPLITMIX_SHIFT_3: u64 = 31;
+
+const HEX_SHIFT: u64 = 4;
+const NIBBLE_MASK: u64 = 15;
+const ASCII_SPACE: u8 = 32;
+const ASCII_LOWER_A: u8 = 97;
+const DECIMAL_TEN_U64: u64 = 10;
+const PROGRESS_PREFIX_LEN: u64 = 7;
+const PROGRESS_FIELD_PREFIX_LEN: u64 = 2;
+const CLUSTER_BINS: u64 = 256;
+const CLUSTER_BIN_MASK: u64 = 255;
+const CLUSTER_BIN_SALT: u64 = 1651076723;
+const STEP_META_BYTES: u64 = 16;
+const U64_MAX_VAL: u64 = 18446744073709551615;
+const SET_HEADER_BYTES: u64 = 8;
+const U32_BYTES: u64 = 4;
+const SET_DECODE_HEAD: u64 = 2;
+
+pub fn put_u16(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v & BYTE_MASK));
+    r#out.push(wrapping_u8((v >> SHIFT_8) & BYTE_MASK));
+}
+
+pub fn put_u32(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u16(inout r#out, v & U16_MASK);
+    put_u16(inout r#out, (v >> SHIFT_16) & U16_MASK);
+}
+
+pub fn put_u64(inout r#out: ChunkSeq[u8], v: u64) {
+    put_u32(inout r#out, v & U32_MASK);
+    put_u32(inout r#out, v >> SHIFT_32);
+}
+
+pub fn byte_at(in s: Slice[u8], at: u64) -> u8 {
+    match s.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn encode_cdc_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](HEADER_BYTES);
+    put_u64(inout r#out, source_lsn);
+    put_u64(inout r#out, wrapping_u64(event_ts_ms));
+    put_u64(inout r#out, wrapping_u64(z_weight));
+    put_u32(inout r#out, partition_id);
+    put_u16(inout r#out, schema_id);
+    put_u16(inout r#out, flags);
+    r#out
+}
+
+pub fn decode_cdc_header(in bytes: Slice[u8]) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    if bytes.len() != HEADER_BYTES {
+        Fail::raise(CdcErr::HeaderLength);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64](HEADER_FIELDS);
+    r#out.push(wrapping_i64(le64(in bytes, LSN_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, EVENT_TS_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, WEIGHT_AT)));
+    r#out.push(wrapping_i64(le32(in bytes, PARTITION_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, SCHEMA_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, FLAGS_AT)));
+    r#out
+}
+
+pub fn format_input_metadata(lsn: u64) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](META_PREFIX_LEN +% MAX_U64_DIGITS);
+    r#out.extend(in "vflux/1 l=".as_bytes());
+    push_decimal(inout r#out, lsn);
+    r#out
+}
+
+pub fn parse_input_metadata_bytes(in m: Slice[u8]) -> u64 eff [Fail[CdcErr]] {
+    let prefix = "vflux/1 l=".as_bytes();
+    if m.len() <= META_PREFIX_LEN {
+        Fail::raise(CdcErr::GroupOffsetMeta);
+    }
+    for i in 0..META_PREFIX_LEN {
+        if byte_at(in m, i) != byte_at(in prefix, i) {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+    }
+    let mut digits = META_PREFIX_LEN;
+    if byte_at(in m, digits) == ASCII_PLUS {
+        digits = (digits +% 1);
+    }
+    if digits >= m.len() {
+        Fail::raise(CdcErr::GroupOffsetMeta);
+    }
+    let mut acc: u64 = 0;
+    for i in digits..m.len() {
+        let b = byte_at(in m, i);
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+        let digit = (widen_u64(b) -% widen_u64(ASCII_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && digit > U64_MAX_MOD_10) {
+            Fail::raise(CdcErr::GroupOffsetMeta);
+        }
+        acc = ((acc *% DECIMAL_BASE) +% digit);
+    }
+    acc
+}
+
+pub fn decode_group_record(in bytes: Slice[u8], width: u64) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    if width > MAX_RECORD_CELLS {
+        Fail::raise(CdcErr::RecordLength);
+    }
+    let expected = (HEADER_BYTES +% (CELL_BYTES *% width));
+    if bytes.len() != expected {
+        Fail::raise(CdcErr::RecordLength);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64]((HEADER_FIELDS +% width));
+    r#out.push(wrapping_i64(le64(in bytes, LSN_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, EVENT_TS_AT)));
+    r#out.push(wrapping_i64(le64(in bytes, WEIGHT_AT)));
+    r#out.push(wrapping_i64(le32(in bytes, PARTITION_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, SCHEMA_AT)));
+    r#out.push(wrapping_i64(le16(in bytes, FLAGS_AT)));
+    for i in 0..width {
+        let at = (HEADER_BYTES +% (CELL_BYTES *% i));
+        r#out.push(wrapping_i64(le64(in bytes, at)));
+    }
+    r#out
+}
+
+pub fn encode_cdc_value(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+    in row: Slice[i64],
+) -> ChunkSeq[u8] {
+    let n = row.len();
+    let mut r#out = ChunkSeq::with_capacity[u8]((HEADER_BYTES +% (CELL_BYTES *% n)));
+    put_u64(inout r#out, source_lsn);
+    put_u64(inout r#out, wrapping_u64(event_ts_ms));
+    put_u64(inout r#out, wrapping_u64(z_weight));
+    put_u32(inout r#out, partition_id);
+    put_u16(inout r#out, schema_id);
+    put_u16(inout r#out, flags);
+    for i in 0..n {
+        put_u64(inout r#out, wrapping_u64(cell(in row, i)));
+    }
+    r#out
+}
+
+// Prefix sums separate partitions. Each following word encodes a row
+// index and the flag that flushes its batch. A weighted row has at least
+// two cells, so its index always fits after reserving the low bit.
+const BATCH_END: u64 = 1;
+const ROW_SHIFT: u64 = 1;
+const MAX_OUTPUT_PARTITIONS: u64 = 1024;
+
+fn output_div_rem(value: u64, divisor: u64) -> (u64, u64) eff [Fail[CdcErr]] {
+    handle Fail[RuntimeError] in {
+        (value / divisor, value % divisor)
+    } with {
+        return pair => pair,
+        raise(e, k) => Fail::raise(CdcErr::PolicySchema),
+    }
+}
+
+pub fn output_plan(
+    in cells: Slice[i64],
+    width: u64,
+    key: u64,
+    parts: u64,
+    batch_limit: u64,
+) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
+    let stride = width +% 1;
+    if key >= width
+        || stride == 0
+        || parts == 0
+        || parts > MAX_OUTPUT_PARTITIONS
+        || batch_limit == 0
+    {
+        Fail::raise(CdcErr::PolicySchema);
+    }
+    let (rows, remainder) = output_div_rem(cells.len(), stride);
+    if remainder != 0 {
+        Fail::raise(CdcErr::TruncatedRow);
+    }
+
+    let mut cursor = ChunkSeq::new[u64]();
+    cursor.resize(parts, 0);
+    let mut targets = ChunkSeq::new[u64]();
+    targets.resize(rows, 0);
+    for i in 0..rows {
+        let (_, p) = output_div_rem(splitmix64_hash(cell(in cells, i *% stride +% key)), parts);
+        targets.try_set(i, p);
+        let count = word(in cursor, p);
+        cursor.try_set(p, count +% 1);
+    }
+    let mut plan = ChunkSeq::with_capacity[u64](parts +% rows);
+    let mut total: u64 = 0;
+    for p in 0..parts {
+        let count = word(in cursor, p);
+        cursor.try_set(p, total);
+        total = total +% count;
+        plan.push(total);
+    }
+    for i in 0..rows {
+        plan.push(0);
+    }
+    for i in 0..rows {
+        let p = word(in targets, i);
+        let start = if p == 0 { 0 } else { word(in plan, p -% 1) };
+        let at = word(in cursor, p);
+        let next = at +% 1;
+        let mut entry = i << ROW_SHIFT;
+        let (_, within) = output_div_rem(next -% start, batch_limit);
+        if next == word(in plan, p) || within == 0 {
+            entry = entry | BATCH_END;
+        }
+        plan.try_set(parts +% at, entry);
+        cursor.try_set(p, next);
+    }
+    plan
+}
+
+pub fn splitmix64_hash(key: i64) -> u64 {
+    splitmix64_u64(wrapping_u64(key))
+}
+
+fn splitmix64_u64(seed: u64) -> u64 {
+    let mut z = (seed +% SPLITMIX_GAMMA);
+    z = (z ^ (z >> SPLITMIX_SHIFT_1)) *% SPLITMIX_MUL_1;
+    z = (z ^ (z >> SPLITMIX_SHIFT_2)) *% SPLITMIX_MUL_2;
+    z ^ (z >> SPLITMIX_SHIFT_3)
+}
+
+pub fn cluster_bin_of_key(key: i64) -> u64 {
+    splitmix64_u64(wrapping_u64(key)) & CLUSTER_BIN_MASK
+}
+
+pub fn cluster_layout_uniform_bins(workers: u64) -> ChunkSeq[u8] {
+    let mut owner = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    for bin in 0..CLUSTER_BINS {
+        let mut best: u64 = 0;
+        let mut best_score: u64 = 0;
+        for w in 0..workers {
+            let score = splitmix64_u64(((bin << SHIFT_8) | w) ^ CLUSTER_BIN_SALT);
+            if w == 0 || score >= best_score {
+                best = w;
+                best_score = score;
+            }
+        }
+        owner.push(wrapping_u8(best));
+    }
+    owner
+}
+
+// Sort moved bins by source worker, destination worker and bin number.
+fn ordered_moves(in from_owner: Slice[u8], in target: Slice[u8]) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::with_capacity[u64](CLUSTER_BINS);
+    for b in 0..CLUSTER_BINS {
+        let fo = widen_u64(byte_at(in from_owner, b));
+        let to = widen_u64(byte_at(in target, b));
+        if fo != to {
+            keys.push((fo << SHIFT_16) | (to << SHIFT_8) | b);
+        }
+    }
+    for i in 1..keys.len() {
+        let key = match keys.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut j = i;
+        while j > 0 {
+            let prev = match keys.try_get((j -% 1)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if prev <= key {
+                break;
+            }
+            let _ = keys.try_set(j, prev);
+            j = (j -% 1);
+        }
+        let _ = keys.try_set(j, key);
+    }
+    keys
+}
+
+fn initial_layout(in from_owner: Slice[u8]) -> ChunkSeq[u8] {
+    let mut layout = ChunkSeq::with_capacity[u8](CLUSTER_BINS);
+    for b in 0..CLUSTER_BINS {
+        layout.push(byte_at(in from_owner, b));
+    }
+    layout
+}
+
+pub fn cluster_schedule_push_steps(
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64,
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    if m == 0 || m > max_workers {
+        Fail::raise(ClErr::Workers);
+    }
+    if (has_last && last_barrier >= after) || from_workers == m {
+        Fail::raise(ClErr::RescaleSchedule);
+    }
+    let target = cluster_layout_uniform_bins(m);
+
+    let keys = ordered_moves(in from_owner, in target.as_slice());
+    let moved_len = keys.len();
+    let chunk = if per_step == 0 {
+        if moved_len > 1 { moved_len } else { 1 }
+    } else {
+        per_step
+    };
+    let mut count: u64 = 1;
+    let mut covered = chunk;
+    while covered < moved_len {
+        count = (count +% 1);
+        let next_covered = (covered +% chunk);
+        if next_covered <= covered {
+            break;
+        }
+        covered = next_covered;
+    }
+    let mut layout = initial_layout(in from_owner);
+    let layout_workers = if from_workers > m { from_workers } else { m };
+    let step_bytes = (STEP_META_BYTES +% CLUSTER_BINS);
+    let mut r#out = ChunkSeq::with_capacity[u8]((count *% step_bytes));
+    let mut idx: u64 = 0;
+    for k in 0..count {
+        let mut step_taken: u64 = 0;
+        while idx < moved_len && step_taken < chunk {
+            let packed = match keys.try_get(idx) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let b = packed & CLUSTER_BIN_MASK;
+            let _ = layout.try_set(b, byte_at(in target.as_slice(), b));
+            idx = (idx +% 1);
+            step_taken = (step_taken +% 1);
+        }
+        let (hi, lo) = mul_u64_to_u128(k, interval);
+        if hi != 0 || lo > (U64_MAX_VAL -% after) {
+            Fail::raise(ClErr::Overflow);
+        }
+        let at = (after +% lo);
+        let is_last = (k +% 1) == count;
+        let step_workers = if is_last { m } else { layout_workers };
+        put_u64(inout r#out, at);
+        put_u64(inout r#out, step_workers);
+        if is_last {
+            r#out.extend(in target.as_slice());
+        } else {
+            r#out.extend(in layout.as_slice());
+        }
+    }
+    r#out
+}
+
+pub fn cluster_encode_set(width: u64, in cells: Slice[i64], count: u64) -> ChunkSeq[u8]
+    eff [Fail[ClErr]] {
+    if width > U32_MASK || count > U32_MASK {
+        Fail::raise(ClErr::Overflow);
+    }
+    let stride = (width +% 1);
+    let total_cells = (count *% stride);
+    let mut r#out = ChunkSeq::with_capacity[u8]((SET_HEADER_BYTES +% (total_cells *% CELL_BYTES)));
+    put_u32(inout r#out, width);
+    put_u32(inout r#out, count);
+    for i in 0..total_cells {
+        put_u64(inout r#out, wrapping_u64(cell(in cells, i)));
+    }
+    r#out
+}
+
+pub fn cluster_decode_set(in b: Slice[u8], at0: u64, width: u64, rows_left: u64) -> ChunkSeq[i64]
+    eff [Fail[ClErr]] {
+    let blen = b.len();
+    if U32_BYTES > (U64_MAX_VAL -% at0) {
+        Fail::raise(ClErr::Overflow);
+    }
+    let at1 = (at0 +% U32_BYTES);
+    if at1 > blen {
+        Fail::raise(ClErr::ClTruncated);
+    }
+    if le32(in b, at0) != width {
+        Fail::raise(ClErr::ChannelSchema);
+    }
+    if U32_BYTES > (U64_MAX_VAL -% at1) {
+        Fail::raise(ClErr::Overflow);
+    }
+    let mut cursor = (at1 +% U32_BYTES);
+    if cursor > blen {
+        Fail::raise(ClErr::ClTruncated);
+    }
+    let count = le32(in b, at1);
+    if count > rows_left {
+        Fail::raise(ClErr::StateLimit);
+    }
+    let new_rows_left = (rows_left -% count);
+    if width == U64_MAX_VAL {
+        Fail::raise(ClErr::Overflow);
+    }
+    let stride = (width +% 1);
+    let (row_hi, row_bytes) = mul_u64_to_u128(stride, CELL_BYTES);
+    if row_hi != 0 {
+        Fail::raise(ClErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[i64]((SET_DECODE_HEAD +% (count *% stride)));
+    r#out.push(0);
+    r#out.push(wrapping_i64(new_rows_left));
+    for r in 0..count {
+        if row_bytes > (U64_MAX_VAL -% cursor) {
+            Fail::raise(ClErr::Overflow);
+        }
+        let end = (cursor +% row_bytes);
+        if end > blen {
+            Fail::raise(ClErr::ClTruncated);
+        }
+        let cur_row_at = r#out.len();
+        for c in 0..width {
+            let off = (cursor +% (c *% CELL_BYTES));
+            r#out.push(wrapping_i64(le64(in b, off)));
+        }
+        let w = wrapping_i64(le64(in b, (cursor +% (width *% CELL_BYTES))));
+        if w == 0 {
+            Fail::raise(ClErr::Noncanonical);
+        }
+        if r > 0 {
+            let prev_row_at = (cur_row_at -% stride);
+            if cmp_rows(in r#out.as_slice(), prev_row_at, in r#out.as_slice(), cur_row_at, width)
+                >= 0
+            {
+                Fail::raise(ClErr::Noncanonical);
+            }
+        }
+        r#out.push(w);
+        cursor = end;
+    }
+    let _ = r#out.try_set(0, wrapping_i64(cursor));
+    r#out
+}
+
+fn hex_nibble(n: u64) -> u8 {
+    if n < DECIMAL_TEN_U64 {
+        wrapping_u8((widen_u64(ASCII_ZERO) +% n))
+    } else {
+        wrapping_u8((widen_u64(ASCII_LOWER_A) +% (n -% DECIMAL_TEN_U64)))
+    }
+}
+
+pub fn hex_encode(in b: Slice[u8]) -> ChunkSeq[u8] {
+    let n = b.len();
+    let mut r#out = ChunkSeq::with_capacity[u8]((2 *% n));
+    for i in 0..n {
+        let byte = widen_u64(byte_at(in b, i));
+        r#out.push(hex_nibble((byte >> HEX_SHIFT) & NIBBLE_MASK));
+        r#out.push(hex_nibble(byte & NIBBLE_MASK));
+    }
+    r#out
+}
+
+fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    // Only scale while the next power of ten still fits in value.
+    let mut place: u64 = 1;
+    while place <= value / DECIMAL_BASE {
+        place = place *% DECIMAL_BASE;
+    }
+    let mut remaining = value;
+    while place != 0 {
+        let digit = remaining / place;
+        r#out.push(ASCII_ZERO +% wrapping_u8(digit));
+        remaining = remaining -% digit *% place;
+        place = place / DECIMAL_BASE;
+    }
+}
+
+pub fn format_progress_metadata(epoch: u64, in tag: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](
+        (MAX_U64_DIGITS +% (PROGRESS_PREFIX_LEN +% (2 *% tag.len())))
+    );
+    r#out.extend(in "vflux/1 e=".as_bytes());
+    push_decimal(inout r#out, epoch);
+    r#out.extend(in " t=".as_bytes());
+    let hex_bytes = hex_encode(in tag);
+    r#out.extend(in hex_bytes.as_slice());
+    r#out
+}
+
+fn parse_u64_span(in m: Slice[u8], start: u64, end: u64) -> u64 eff [Fail[CdcErr]] {
+    if start >= end {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let mut acc: u64 = 0;
+    for i in start..end {
+        let b = byte_at(in m, i);
+        if b < ASCII_ZERO || b > ASCII_NINE {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        let digit = (widen_u64(b) -% widen_u64(ASCII_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && digit > U64_MAX_MOD_10) {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        acc = ((acc *% DECIMAL_BASE) +% digit);
+    }
+    acc
+}
+
+// Stable offsets arrive in partition order. Return one LSN per partition
+// followed by the common epoch only when the group already has progress.
+pub fn recover_progress(
+    partitions: u64,
+    in tag: Slice[u8],
+    in ids: Slice[i64],
+    in offsets: Slice[i64],
+    in ends: Slice[u64],
+    in metadata: Slice[u8],
+) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
+    let count = ids.len();
+    if (count != 0 && count != partitions) || count != offsets.len() || count != ends.len() {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let mut result = ChunkSeq::new[u64]();
+    let want = hex_encode(in tag);
+    let mut epoch: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..count {
+        let end = get(in ends, i);
+        if end < start || end > metadata.len() {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        let (current, at, len) = parse_progress_metadata(in metadata[start..end], want.len());
+        for j in 0..len {
+            if byte_at(in metadata, start +% at +% j) != byte_at(in want.as_slice(), j) {
+                Fail::raise(CdcErr::OutputCircuit);
+            }
+        }
+        let offset = cell(in offsets, i);
+        let id = cell(in ids, i);
+        if (i != 0 && (current != epoch || id <= cell(in ids, i -% 1)))
+            || wrapping_u64(id) >= partitions
+            || offset < 0
+        {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+        result.push(wrapping_u64(offset));
+        epoch = current;
+        start = end;
+    }
+    if start != metadata.len() {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    if count == 0 {
+        for i in 0..partitions {
+            result.push(0);
+        }
+    } else {
+        result.push(epoch);
+    }
+    result
+}
+
+pub fn parse_progress_metadata(in m: Slice[u8], expected_tag_hex_len: u64) -> (u64, u64, u64)
+    eff [Fail[CdcErr]] {
+    let len = m.len();
+    let prefix = "vflux/1".as_bytes();
+    if len <= PROGRESS_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    for i in 0..PROGRESS_PREFIX_LEN {
+        if byte_at(in m, i) != byte_at(in prefix, i) {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+    }
+    if byte_at(in m, PROGRESS_PREFIX_LEN) != ASCII_SPACE {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let e_start = (PROGRESS_PREFIX_LEN +% 1);
+    let mut sp2 = e_start;
+    while sp2 < len && byte_at(in m, sp2) != ASCII_SPACE {
+        sp2 = (sp2 +% 1);
+    }
+    if sp2 >= len || (sp2 -% e_start) <= PROGRESS_FIELD_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let e_tag = "e=".as_bytes();
+    if byte_at(in m, e_start) != byte_at(in e_tag, 0)
+        || byte_at(in m, (e_start +% 1)) != byte_at(in e_tag, 1)
+    {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let mut digits = (e_start +% PROGRESS_FIELD_PREFIX_LEN);
+    if digits < sp2 && byte_at(in m, digits) == ASCII_PLUS {
+        digits = (digits +% 1);
+    }
+    let epoch = parse_u64_span(in m, digits, sp2);
+    let t_start = (sp2 +% 1);
+    if (len -% t_start) < PROGRESS_FIELD_PREFIX_LEN {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let t_tag = "t=".as_bytes();
+    if byte_at(in m, t_start) != byte_at(in t_tag, 0)
+        || byte_at(in m, (t_start +% 1)) != byte_at(in t_tag, 1)
+    {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    let val_start = (t_start +% PROGRESS_FIELD_PREFIX_LEN);
+    let val_len = (len -% val_start);
+    if val_len != expected_tag_hex_len {
+        Fail::raise(CdcErr::OutputProgress);
+    }
+    for i in val_start..len {
+        if byte_at(in m, i) == ASCII_SPACE {
+            Fail::raise(CdcErr::OutputProgress);
+        }
+    }
+    (epoch, val_start, val_len)
+}

@@ -1,3 +1,4 @@
+use @vesper-std/sugar::guard;
 use self::valid_proto_field_number;
 use self::proto_bytes::{read_delimited, write_field};
 use self::proto_packed::{decode_payload, encode_field};
@@ -75,9 +76,8 @@ pub fn decode(
         if pos == bytes.len() {
             break;
         }
-        let key = match read_key(in bytes, pos) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
+        guard let Option::Some(key) = read_key(in bytes, pos) else {
+            return Option::None;
         };
         if key.number < previous || output.len() >= max_values {
             return Option::None;
@@ -105,9 +105,8 @@ pub fn decode(
                     if key.wire_type != LENGTH_WIRE_TYPE {
                         return Option::None;
                     }
-                    let length = match read_varint(in bytes, key.next) {
-                        Option::Some(value) => value,
-                        Option::None => return Option::None,
+                    guard let Option::Some(length) = read_varint(in bytes, key.next) else {
+                        return Option::None;
                     };
                     if length.next > bytes.len()
                         || length.value > MAX_WIRE_BYTES
@@ -116,14 +115,13 @@ pub fn decode(
                         return Option::None;
                     }
                     let end = length.next +% length.value;
-                    let values = match decode_payload(
+                    guard let Option::Some(values) = decode_payload(
                         scalar_kind,
                         in bytes[length.next..end],
                         max_bytes,
                         max_values -% output.len(),
-                    ) {
-                        Option::Some(value) => value,
-                        Option::None => return Option::None,
+                    ) else {
+                        return Option::None;
                     };
                     for item in values.as_slice() {
                         output.push(Value {
@@ -139,9 +137,12 @@ pub fn decode(
                     if key.wire_type != wire_type(scalar_kind) {
                         return Option::None;
                     }
-                    let item = match read_scalar(scalar_kind, in bytes, key.next) {
-                        Option::Some(value) => value,
-                        Option::None => return Option::None,
+                    guard let Option::Some(item) = read_scalar(
+                        scalar_kind,
+                        in bytes,
+                        key.next,
+                    ) else {
+                        return Option::None;
                     };
                     output.push(Value {
                         number: key.number,
@@ -161,9 +162,13 @@ pub fn decode(
                     Kind::ProtoText => true,
                     _ => false
                 };
-                let range = match read_delimited(in bytes, key.next, max_bytes, check_utf8) {
-                    Option::Some(value) => value,
-                    Option::None => return Option::None,
+                guard let Option::Some(range) = read_delimited(
+                    in bytes,
+                    key.next,
+                    max_bytes,
+                    check_utf8,
+                ) else {
+                    return Option::None;
                 };
                 output.push(Value {
                     number: key.number,
@@ -191,19 +196,17 @@ pub fn decode_frame(
     max_fields: u64,
     max_values: u64,
 ) -> Option[FramedValues] {
-    let frame = match read_delimited(in bytes, start, max_frame_bytes, false) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
+    guard let Option::Some(frame) = read_delimited(in bytes, start, max_frame_bytes, false) else {
+        return Option::None;
     };
-    let decoded = match decode(
+    guard let Option::Some(decoded) = decode(
         in schema,
         in bytes[frame.start..frame.end],
         max_frame_bytes,
         max_fields,
         max_values,
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
+    ) else {
+        return Option::None;
     };
     let mut values = ChunkSeq::new[Value]();
     for value in decoded.as_slice() {
@@ -243,9 +246,8 @@ pub fn encode(
         if index == values.len() {
             break;
         }
-        let item = match values.try_get(index) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
+        guard let Option::Some(item) = values.try_get(index) else {
+            return Option::None;
         };
         if item.number < previous {
             return Option::None;
@@ -286,9 +288,8 @@ pub fn encode(
                     let key = write_varint(
                         wrapping_shl_u64(item.number, FIELD_NUMBER_SHIFT) | wire_type(scalar_kind)
                     );
-                    let value = match write_scalar(scalar_kind, item.scalar) {
-                        Option::Some(value) => value,
-                        Option::None => return Option::None,
+                    guard let Option::Some(value) = write_scalar(scalar_kind, item.scalar) else {
+                        return Option::None;
                     };
                     frame.extend(in key.as_slice());
                     frame.extend(in value.as_slice());
@@ -339,16 +340,15 @@ pub fn encode_frame(
     max_fields: u64,
     max_values: u64,
 ) -> Option[ChunkSeq[u8]] {
-    let message = match encode(
+    guard let Option::Some(message) = encode(
         in schema,
         in values,
         in data,
         max_message_bytes,
         max_fields,
         max_values,
-    ) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
+    ) else {
+        return Option::None;
     };
     let length = write_varint(message.len());
     if length.len() > max_frame_bytes || message.len() > (max_frame_bytes -% length.len()) {
@@ -377,7 +377,7 @@ test {
         {
             return false;
         }
-        let frame = match encode_frame(
+        guard let Option::Some(frame) = encode_frame(
             in schema.as_slice(),
             in values.as_slice(),
             in text.as_bytes(),
@@ -385,13 +385,18 @@ test {
             4,
             1,
             1,
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        ) else {
+            return false;
         };
-        let decoded = match decode_frame(in schema.as_slice(), in frame.as_slice(), 0, 3, 1, 1) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        guard let Option::Some(decoded) = decode_frame(
+            in schema.as_slice(),
+            in frame.as_slice(),
+            0,
+            3,
+            1,
+            1,
+        ) else {
+            return false;
         };
         match decoded.values.try_get(0) {
             Option::Some(value) =>
@@ -408,7 +413,7 @@ test {
         let schema = ChunkSeq::new[Field]();
         let values = ChunkSeq::new[Value]();
         let data = ChunkSeq::new[u8]();
-        let frame = match encode_frame(
+        guard let Option::Some(frame) = encode_frame(
             in schema.as_slice(),
             in values.as_slice(),
             in data.as_slice(),
@@ -416,9 +421,8 @@ test {
             1,
             0,
             0,
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         frame.len() == 1 && frame.try_get(0) == Option::Some(0)
     }
@@ -434,16 +438,21 @@ test {
         input.push(1);
         input.push(97);
         input.push(0);
-        let first = match decode_frame(in schema.as_slice(), in input.as_slice(), 1, 3, 1, 1) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        guard let Option::Some(first) = decode_frame(
+            in schema.as_slice(),
+            in input.as_slice(),
+            1,
+            3,
+            1,
+            1,
+        ) else {
+            return false;
         };
         if first.tail_start != 5 || first.values.len() != 1 {
             return false;
         }
-        let value = match first.values.try_get(0) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        guard let Option::Some(value) = first.values.try_get(0) else {
+            return false;
         };
         if !value.is_bytes || value.start != 4 || value.end != 5 {
             return false;
@@ -503,20 +512,24 @@ test {
         bytes.push(98);
         bytes.push(24);
         bytes.push(1);
-        let decoded = match decode(in schema.as_slice(), in bytes.as_slice(), 10, 3, 4) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        guard let Option::Some(decoded) = decode(
+            in schema.as_slice(),
+            in bytes.as_slice(),
+            10,
+            3,
+            4,
+        ) else {
+            return false;
         };
-        let reencoded = match encode(
+        guard let Option::Some(reencoded) = encode(
             in schema.as_slice(),
             in decoded.as_slice(),
             in bytes.as_slice(),
             10,
             3,
             4,
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         if !reencoded.as_slice().eq(in bytes.as_slice()) {
             return false;
@@ -569,9 +582,8 @@ fn repeated_values(
         if index == values.len() {
             break;
         }
-        let next = match values.try_get(index) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
+        guard let Option::Some(next) = values.try_get(index) else {
+            return Option::None;
         };
         if next.number != number {
             break;

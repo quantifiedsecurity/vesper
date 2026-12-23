@@ -1,0 +1,163 @@
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use self::names::{
+    LINE_FEED,
+    Names,
+    SPACE,
+    blank,
+    code,
+    includes,
+    insert,
+    inventory,
+    names,
+    same_members,
+};
+
+const EMPTY_AXIOMS: Str = "does not depend on any axioms";
+const DEPENDENCIES: Str = "depends on axioms: [";
+const LIST_END: Str = "]";
+const NAME_END: Str = "' ";
+const APOSTROPHE: u8 = 39;
+const COMMA: u8 = 44;
+const PROPEXT: Str = "propext";
+const CHOICE: Str = "Classical.choice";
+const SOUND: Str = "Quot.sound";
+const SORRY: Str = "sorryAx";
+const ERROR: Str = "error:";
+const WARNING: Str = "warning:";
+const MODEL_ID: Str = "def modelId : String := ";
+
+// The comment and literal filter preserves line boundaries. Check the value
+// on the same physical line as the active definition, so text in a comment
+// cannot stand in for a missing or changed identifier.
+fn identity(in raw: Slice[u8], in filtered: Slice[u8], in definition: Str) -> bool {
+    let mut line: u64 = 0;
+    let mut at: u64 = 0;
+    while at < filtered.len() {
+        let end = at
+            +% filtered[at..filtered.len()].find_byte(LINE_FEED).unwrap_or(filtered.len() -% at);
+        if line >= raw.len() {
+            return false;
+        }
+        let next = line +% raw[line..raw.len()].find_byte(LINE_FEED).unwrap_or(raw.len() -% line);
+        if starts_with(in filtered[at..end], in MODEL_ID.as_bytes()) {
+            return starts_with(in raw[line..next], in definition.as_bytes());
+        }
+        line = next +% 1;
+        at = end +% 1;
+    }
+    false
+}
+
+pub fn model(in raw: Slice[u8], in definition: Str, in expected: Names) -> bool {
+    let filtered = match code(in raw) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let source = filtered.as_slice();
+    let claims = match inventory(in source, false) {
+        Option::Some(table) => table,
+        Option::None => return false,
+    };
+    identity(in raw, in source, in definition)
+        && find(in source, in SORRY.as_bytes()).is_none()
+        && includes(in claims.declared, in expected)
+        && same_members(in expected, in claims.printed)
+}
+
+fn standard(in axiom: Slice[u8]) -> bool {
+    axiom.eq(in PROPEXT.as_bytes())
+        || axiom.eq(in CHOICE.as_bytes())
+        || axiom.eq(in SOUND.as_bytes())
+}
+
+fn axioms(in text: Slice[u8]) -> bool {
+    if text.eq(in EMPTY_AXIOMS.as_bytes()) {
+        return true;
+    }
+    if !starts_with(in text, in DEPENDENCIES.as_bytes())
+        || !ends_with(in text, in LIST_END.as_bytes())
+    {
+        return false;
+    }
+    let mut i = DEPENDENCIES.len();
+    let stop = text.len() -% LIST_END.len();
+    loop {
+        while i < stop && blank(text.try_get(i).unwrap_or(0)) {
+            i = i +% 1;
+        }
+        let start = i;
+        while i < stop
+            && !blank(text.try_get(i).unwrap_or(0))
+            && text.try_get(i) != Option::Some(COMMA)
+        {
+            i = i +% 1;
+        }
+        if start == i || !standard(in text[start..i]) {
+            return false;
+        }
+        while i < stop && blank(text.try_get(i).unwrap_or(0)) {
+            i = i +% 1;
+        }
+        if i == stop {
+            return true;
+        }
+        if text.try_get(i) != Option::Some(COMMA) {
+            return false;
+        }
+        i = i +% 1;
+    }
+}
+
+// Lean can wrap the tail of a long axiom list. Parse the entire list, and
+// match the qualified names exactly once, including names containing primes.
+pub fn report(in bytes: Slice[u8], in expected: Names, exact: bool) -> bool {
+    if find(in bytes, in SORRY.as_bytes()).is_some()
+        || find(in bytes, in WARNING.as_bytes()).is_some()
+        || find(in bytes, in ERROR.as_bytes()).is_some()
+    {
+        return false;
+    }
+    let mut seen = names();
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let mut end = at
+            +% bytes[at..bytes.len()].find_byte(LINE_FEED).unwrap_or(bytes.len() -% at);
+        while bytes.try_get(end +% 1) == Option::Some(SPACE) {
+            end = end +% 1;
+            end = end +% bytes[end..bytes.len()].find_byte(LINE_FEED).unwrap_or(bytes.len() -% end);
+        }
+        while end > at && blank(bytes.try_get(end -% 1).unwrap_or(0)) {
+            end = end -% 1;
+        }
+        if bytes.try_get(at) == Option::Some(APOSTROPHE) {
+            let from = at +% 1;
+            let split = match find(in bytes[from..end], in NAME_END.as_bytes()) {
+                Option::Some(offset) => from +% offset,
+                Option::None => return false,
+            };
+            if !axioms(in bytes[(split +% NAME_END.len())..end])
+                || !insert(inout seen, in bytes[from..split])
+            {
+                return false;
+            }
+        }
+        // Model-generated tables share stdout with the quoted axiom reports.
+        at = end +% 1;
+        while at < bytes.len() && blank(bytes.try_get(at).unwrap_or(0)) {
+            at = at +% 1;
+        }
+    }
+    !exact || same_members(in expected, in seen)
+}
+
+// Bootstrap permits only propext and Quot.sound. The shared parser checks
+// the complete list on every line, including wrapped axiom names.
+pub fn allowed_report(
+    in text: Slice[u8],
+    in expected: Names,
+    exact: bool,
+    allow_choice: bool,
+) -> bool {
+    (allow_choice || find(in text, in CHOICE.as_bytes()).is_none())
+        && report(in text, in expected, exact)
+}

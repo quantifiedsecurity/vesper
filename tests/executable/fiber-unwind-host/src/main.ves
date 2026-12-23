@@ -1,0 +1,395 @@
+//! Backtraces through the executable's own unwind tables, one `name value` line
+//! each, compared with data/host.golden.
+
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/fiber-abi::{
+    EINVAL,
+    Fibers,
+    KIND_EXITED,
+    KIND_PARKED,
+    OK,
+    RESUME_VALUE,
+    WORD_RESULT,
+    WORD_STACK_TOP,
+    entry_park,
+    evidence_new,
+    fiber_begin,
+    fiber_capture_scheduler,
+    fiber_create,
+    fiber_data_write,
+    fiber_destroy,
+    fiber_resume,
+    fiber_word,
+    fibers_new,
+};
+use @vesper/fiber-unwind::{
+    Backtrace,
+    Function,
+    STOP_END,
+    STOP_FRAME_LIMIT,
+    Table,
+    backtrace_frame,
+    backtrace_length,
+    backtrace_register,
+    backtrace_stop,
+    current_stack_top,
+    error_kind,
+    fiber_backtrace,
+    fiber_stack,
+    frame_cfa,
+    frame_function,
+    frame_pc,
+    frame_sp,
+    function,
+    host_abi,
+    scheduler_stack,
+    stack_top,
+    table_empty,
+    table_new,
+    table_with_host,
+    unwind,
+};
+use @vesper/native-backend::x86_64_eh_frame;
+
+const EFFECT: u32 = 7;
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+const MAX_FRAMES: u64 = 64;
+/// The calls of `layer` below its first one.
+const DEPTH: u64 = 3;
+/// The calls of `schedule` below its first one.
+const SCHEDULE_DEPTH: u64 = 2;
+/// The return addresses the C library's backtrace keeps.
+const REFERENCE_FRAMES: u64 = 32;
+const DATA_BYTES: u64 = 64;
+const FUNCTION_AT: u64 = 0;
+const DEPTH_AT: u64 = 8;
+const RESUME_WORD: u64 = 1000;
+const PLANTED_SECRET: u64 = 1028791039877447680;
+const SECRETS: u64 = 6;
+const RBP: u64 = 6;
+const RBX: u64 = 3;
+const R12: u64 = 12;
+/// As planted.vasm's frame: `def_cfa_offset 64`, then rbp, rbx and r12 to r15.
+const PROGRAM: [u8; 14] = [14, 64, 134, 3, 131, 4, 140, 5, 141, 6, 142, 7, 143, 8];
+const PROGRAM_BYTES: u64 = 14;
+const EXIT_MISMATCH: u64 = 1;
+
+fn flag(holds: bool) -> u64 {
+    if holds { 1 } else { 0 }
+}
+
+fn line(inout report: ChunkSeq[u8], in name: Str, value: u64) {
+    report.extend(in name.as_bytes());
+    report.push(b' ');
+    write_u64(inout report, value);
+    report.push(b'\n');
+}
+
+fn zeros(count: u64) -> ChunkSeq[u64] {
+    let mut made = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        made.push(0);
+    }
+    made
+}
+
+fn set_data_word(in fibers: Fibers, handle: u64, at: u64, value: u64) eff [Ffi[FiberSys]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut rest = value;
+    for _ in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(rest % BYTE_RADIX));
+        rest = rest / BYTE_RADIX;
+    }
+    let _ = fiber_data_write(in fibers, handle, at, in bytes.as_slice());
+}
+
+fn read_word(address: u64) -> u64 eff [Ffi[Replay]] {
+    let mut word = 0u64;
+    let _ = Replay::load(inout word, address, WORD_BYTES);
+    word
+}
+
+/// Parks under `depth` further calls of itself. The words it reads from the
+/// data frame stay live across each call, in callee-saved registers or the
+/// frame, so the compiler's unwind tables must restore what they displace.
+fn layer(ctx: u64, depth: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[Replay]] {
+    let data = read_word(ctx +% 56);
+    let first = read_word(data +% 16);
+    let second = read_word(data +% 24);
+    let third = read_word(data +% 32);
+    let fourth = read_word(data +% 40);
+    let fifth = read_word(data +% 48);
+    let below = if depth == 0 {
+        if entry_park(ctx, 0, 0, 0, 0) == RESUME_VALUE {
+            RESUME_WORD
+        } else {
+            0
+        }
+    } else {
+        layer(ctx, depth -% 1)
+    };
+    below +% first +% second +% third +% fourth +% fifth
+}
+
+fn planted(inout fibers: Fibers, evidence: u64) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[Replay]] {
+    let entry = Planted::host_entry_address();
+    let handle = fiber_create(inout fibers, entry, 0, evidence, 0, DATA_BYTES, 0);
+    set_data_word(in fibers, handle, FUNCTION_AT, Replay::address_of(layer));
+    set_data_word(in fibers, handle, DEPTH_AT, DEPTH);
+    handle
+}
+
+/// The planted frame's table with this executable's tables, or an empty one.
+fn mixed_table() -> Table eff [Ffi[Switch], Ffi[Planted], Ffi[UnwindSys]] {
+    let start = Planted::host_entry_address();
+    let length = Planted::planted_end_address() -% start;
+    let mut words = ChunkSeq::new[u64]();
+    words.push(start);
+    words.push(length);
+    words.push(0);
+    words.push(PROGRAM_BYTES);
+    let mut program = ChunkSeq::new[u8]();
+    for i in 0..PROGRAM_BYTES {
+        program.push(PROGRAM[i]);
+    }
+    let frame = x86_64_eh_frame(in words.as_slice(), in program.as_slice());
+    let mut functions = ChunkSeq::new[Function]();
+    functions.push(function(start, length));
+    let mut table = match table_new(0, in frame.as_slice(), in functions.as_slice()) {
+        Result::Ok(made) => made,
+        Result::Err(_) => table_empty(),
+    };
+    let _ = table_with_host(inout table);
+    table
+}
+
+/// Starts the fiber `depth` calls down and records the C library's return
+/// addresses there.
+fn schedule(inout fibers: Fibers, handle: u64, depth: u64, inout reference: ChunkSeq[u64]) -> u64
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Replay]] {
+    if depth == 0 {
+        let mut frames = zeros(REFERENCE_FRAMES);
+        // Its count is the nonzero words: a return address is not 0.
+        let _ = Replay::backtrace(inout frames.as_slice_mut());
+        for i in 0..REFERENCE_FRAMES {
+            let pc = frames.try_get(i).unwrap_or(0);
+            if pc != 0 {
+                reference.push(pc);
+            }
+        }
+        return fiber_begin(inout fibers, handle);
+    }
+    let kind = schedule(inout fibers, handle, depth -% 1, inout reference);
+    // Read after the call, so it is not a tail call.
+    let stored = zeros(1);
+    kind +% stored.try_get(0).unwrap_or(0)
+}
+
+fn register_at(in trace: Backtrace, frame: u64, number: u64) -> u64 {
+    match backtrace_register(in trace, frame, number) {
+        Option::Some((low, _)) => low,
+        Option::None => 0,
+    }
+}
+
+fn secrets_hold(in trace: Backtrace, frame: u64) -> bool {
+    let mut held = register_at(in trace, frame, RBP) == PLANTED_SECRET +% 1
+        && register_at(in trace, frame, RBX) == PLANTED_SECRET +% 2;
+    for i in 2..SECRETS {
+        if register_at(in trace, frame, R12 +% i -% 2) != PLANTED_SECRET +% i +% 1 {
+            held = false;
+        }
+    }
+    held
+}
+
+// The first `count` frames of `left` are those of `right`.
+fn prefix(in left: Backtrace, in right: Backtrace, count: u64) -> bool {
+    if backtrace_length(in left) < count || backtrace_length(in right) < count {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..count {
+        let first = backtrace_frame(in left, i);
+        let second = backtrace_frame(in right, i);
+        if frame_pc(first) != frame_pc(second) || frame_sp(first) != frame_sp(second) {
+            same = false;
+        }
+    }
+    same
+}
+
+// Whether two consecutive frames of `trace` from `from` on resume at the second
+// and third of `reference`: the calls between the scheduler's frames.
+fn crosses_into(in trace: Backtrace, from: u64, in reference: ChunkSeq[u64]) -> bool {
+    let first = reference.try_get(1).unwrap_or(0);
+    let second = reference.try_get(2).unwrap_or(0);
+    let length = backtrace_length(in trace);
+    let mut found = false;
+    for i in from..length {
+        if i +% 1 < length
+            && first != 0
+            && frame_pc(backtrace_frame(in trace, i)) == first
+            && frame_pc(backtrace_frame(in trace, i +% 1)) == second
+        {
+            found = true;
+        }
+    }
+    found
+}
+
+fn walks(
+    inout report: ChunkSeq[u8],
+    in local: Backtrace,
+    in across: Backtrace,
+    in reference: ChunkSeq[u64],
+) eff [Ffi[Replay]] {
+    let frames = backtrace_length(in local);
+    line(inout report, in "local-stops-at-base", flag(backtrace_stop(in local) == STOP_END));
+    // `layer`'s calls of itself are a run of frames of one function; the last
+    // is called by the C entry that `address_of` names, just inside the planted
+    // frame.
+    let mut run = 1u64;
+    let mut layers = 1u64;
+    let mut rising = true;
+    for i in 0..frames {
+        let frame = backtrace_frame(in local, i);
+        if i != 0 && frame_function(frame) == frame_function(backtrace_frame(in local, i -% 1)) {
+            run = run +% 1;
+        } else {
+            run = 1;
+        }
+        if run > layers {
+            layers = run;
+        }
+        if frame_sp(frame) >= frame_cfa(frame) {
+            rising = false;
+        }
+    }
+    line(inout report, in "layers", layers);
+    let entry = backtrace_frame(in local, frames -% 2);
+    line(inout report, in "c-entry", flag(frame_function(entry) == Replay::address_of(layer)));
+    line(inout report, in "frames-rise", flag(rising));
+    line(inout report, in "planted-registers", flag(secrets_hold(in local, frames -% 1)));
+    line(inout report, in "crosses", flag(backtrace_length(in across) > frames));
+    line(inout report, in "local-prefix", flag(prefix(in local, in across, frames)));
+    line(inout report, in "reference-kept", flag(reference.len() > 2));
+    line(inout report, in "scheduler-frames", flag(crosses_into(in across, frames, in reference)));
+    line(inout report, in "ends", flag(backtrace_stop(in across) != STOP_FRAME_LIMIT));
+}
+
+fn host(inout report: ChunkSeq[u8])
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[UnwindSys], Ffi[Replay]] {
+    let mut fibers = fibers_new();
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(EFFECT);
+    let evidence = evidence_new(inout fibers, in effects.as_slice());
+    let table = mixed_table();
+    let top = current_stack_top();
+    line(inout report, in "stack-top", flag(top != 0));
+    let unknown = fiber_capture_scheduler(in fibers, 0, top);
+    line(inout report, in "unknown-fiber", flag(unknown == EINVAL));
+
+    let fiber = planted(inout fibers, evidence);
+    line(inout report, in "captures", flag(fiber_capture_scheduler(in fibers, fiber, top) == OK));
+    let mut reference = ChunkSeq::new[u64]();
+    let started = schedule(inout fibers, fiber, SCHEDULE_DEPTH, inout reference);
+    line(inout report, in "parked", flag(started == KIND_PARKED));
+    let stack = match fiber_stack(in fibers, fiber) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    let abi = host_abi();
+    let local = match unwind(in stack, abi, in table, MAX_FRAMES) {
+        Result::Ok(found) => found,
+        Result::Err(error) => {
+            line(inout report, in "local-error", error_kind(error));
+            return;
+        },
+    };
+    match scheduler_stack(in fibers, fiber) {
+        Option::Some(kept) => {
+            line(inout report, in "kept", flag(stack_top(in kept) <= top));
+        },
+        Option::None => line(inout report, in "kept", 0),
+    }
+    match fiber_backtrace(in fibers, fiber, in table, MAX_FRAMES) {
+        Result::Ok(across) => {
+            walks(inout report, in local, in across, in reference);
+            let limit = backtrace_length(in local) +% 1;
+            match fiber_backtrace(in fibers, fiber, in table, limit) {
+                Result::Ok(limited) => {
+                    line(
+                        inout report,
+                        in "limited",
+                        flag(
+                            backtrace_stop(in limited) == STOP_FRAME_LIMIT
+                                && backtrace_length(in limited) == limit
+                                && prefix(in limited, in across, limit)
+                        ),
+                    );
+                },
+                Result::Err(error) => line(inout report, in "limited-error", error_kind(error)),
+            }
+        },
+        Result::Err(error) => line(inout report, in "across-error", error_kind(error)),
+    }
+    let resumed = fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 0);
+    line(inout report, in "exited", flag(resumed == KIND_EXITED));
+    line(inout report, in "result", fiber_word(in fibers, fiber, WORD_RESULT));
+    let _ = fiber_destroy(inout fibers, fiber);
+
+    // Without a capture the walk stays on the fiber's stack.
+    let plain = planted(inout fibers, evidence);
+    let _ = fiber_begin(inout fibers, plain);
+    let uncaptured = match scheduler_stack(in fibers, plain) {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    line(inout report, in "no-capture", flag(uncaptured));
+    match fiber_backtrace(in fibers, plain, in table, MAX_FRAMES) {
+        Result::Ok(alone) => {
+            line(
+                inout report,
+                in "no-capture-frames",
+                flag(backtrace_length(in alone) == backtrace_length(in local)),
+            );
+        },
+        Result::Err(error) => line(inout report, in "plain-error", error_kind(error)),
+    }
+    let _ = fiber_destroy(inout fibers, plain);
+}
+
+fn run() -> u64
+    eff [
+        Ffi[FiberSys],
+        Ffi[Switch],
+        Ffi[Planted],
+        Ffi[UnwindSys],
+        Ffi[Replay],
+        Ffi[StdFs],
+        Fail[IoError]
+    ] {
+    let mut report = ChunkSeq::new[u8]();
+    host(inout report);
+    write_stdout(in report.as_slice());
+    let expected = include_str("data/host.golden");
+    if report.as_slice().eq(in expected.as_bytes()) {
+        0
+    } else {
+        EXIT_MISMATCH
+    }
+}
+
+pub fn main() -> u64
+    eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[UnwindSys], Ffi[Replay], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_MISMATCH,
+    }
+}

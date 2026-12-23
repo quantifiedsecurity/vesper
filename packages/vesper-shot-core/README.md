@@ -31,7 +31,7 @@ The data license is in `data/unicode-license.txt`.
 
 ## Regression checks
 
-`cargo +1.100.0 test --locked -p vesper-cli-tests --test shot_cards` builds the
+`aspect acceptance test-shot-cards` builds the
 Vesper fixture client. It checks glyphs, byte clusters, advances and positions, compares
 whole SVG files, and independently decodes and hashes PNG pixels. The
 multilingual glyph references use HarfBuzz with kerning disabled, numeric

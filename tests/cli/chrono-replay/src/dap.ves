@@ -1,0 +1,112 @@
+// Request and response traffic shares one pipe for the session. Each
+// expected event is consumed before issuing the next request.
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    read_frame_timeout,
+    start_piped,
+    stop,
+    write_frame,
+};
+use @vesper-test/json-samples::matches;
+use @vesper/json-doc::json::{failed, parse, root, str_is, unique_field};
+use self::capture::{DAP_BUNDLE, RAW, REPLAY};
+
+const DEADLINE_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 1048576;
+const KEY_FILE: Str = "--key-file";
+const ADAPTER: Str = "--dap";
+const INIT: Str = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"lens\",\"clientName\":\"";
+const END_INIT: Str = "\"}}";
+// Force the first request to span multiple reads.
+const CLIENT_BYTES: u64 = 10000;
+const LINE_FEED: u8 = 10;
+const TYPE: Str = "type";
+const REQUEST: Str = "request";
+const REQUEST_COUNT: u64 = 14;
+const REPLY_COUNT: u64 = 20;
+
+fn session(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut init = String::new();
+    init.push_str(in INIT);
+    for _ in 0..CLIENT_BYTES {
+        init.push_str(in "x");
+    }
+    init.push_str(in END_INIT);
+    if write_frame(inout proc, in init.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    let mut requests: u64 = 1;
+    let mut replies: u64 = 0;
+    let lines = include_str("data/watchpoints.jsonl").as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) != Option::Some(LINE_FEED) {
+            continue;
+        }
+        let sample = parse(in lines[start..i]);
+        if failed(in sample) {
+            return false;
+        }
+        let tag = unique_field(in sample, root(in sample), in TYPE);
+        if str_is(in sample, tag, in REQUEST.as_bytes()) {
+            if write_frame(inout proc, in lines[start..i], DEADLINE_MS) != Result::Ok(()) {
+                return false;
+            }
+            requests = requests +% 1;
+        } else {
+            let bytes = match read_frame_timeout(inout proc, DEADLINE_MS) {
+                Result::Ok(bytes) => bytes,
+                Result::Err(_) => return false,
+            };
+            let row = parse(in bytes.as_slice());
+            if failed(in row) || !matches(in row, root(in row), in sample, root(in sample), false) {
+                return false;
+            }
+            replies = replies +% 1;
+        }
+        start = i +% 1;
+    }
+    requests == REQUEST_COUNT && replies == REPLY_COUNT && start == lines.len()
+}
+
+pub fn watchpoints(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in REPLAY) != Result::Ok(())
+        || add_arg(inout spec, in DAP_BUNDLE) != Result::Ok(())
+        || add_arg(inout spec, in KEY_FILE) != Result::Ok(())
+        || add_arg(inout spec, in RAW) != Result::Ok(())
+        || add_arg(inout spec, in ADAPTER) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !session(inout proc) {
+        let _ = stop(sink proc);
+        return false;
+    }
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0 && !output.truncated,
+        _ => false,
+    }
+}

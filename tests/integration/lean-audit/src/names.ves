@@ -1,0 +1,254 @@
+use @vesper-std/bytes::views::{find, starts_with};
+
+pub const LINE_FEED: u8 = 10;
+pub const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const DOT: u8 = 46;
+const DASH: u8 = 45;
+const SLASH: u8 = 47;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const NAMESPACE: Str = "namespace ";
+const NAMESPACE_SEPARATOR: u8 = 0;
+const PREFIX_BYTES_HINT: u64 = 64;
+const END: Str = "end ";
+const SIMP: Str = "@[simp] ";
+const THEOREM: Str = "theorem ";
+const PRINT: Str = "#print axioms ";
+const QUALIFIED: Str = "Vesper.";
+const IMPORT: Str = "import ";
+const SORRY: Str = "sorry";
+const ADMIT: Str = "admit";
+const AXIOM: Str = "axiom";
+const UNSAFE: Str = "unsafe";
+const PARTIAL: Str = "partial";
+const NATIVE_DECIDE: Str = "native_decide";
+const REDUCE_BOOL: Str = "ofReduceBool";
+const IMPLEMENTED_BY: Str = "implemented_by";
+const EXTERN: Str = "extern";
+const OPAQUE: Str = "opaque";
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const UNDERSCORE: u8 = 95;
+
+pub fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN || b == LINE_FEED
+}
+
+pub fn first_word(in s: Slice[u8]) -> u64 {
+    for i in 0..s.len() {
+        if blank(s.try_get(i).unwrap_or(0)) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn identifier(b: u8) -> bool {
+    (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= ZERO && b <= NINE)
+        || b == UNDERSCORE
+}
+
+fn banned(in word: Slice[u8]) -> bool {
+    word.eq(in SORRY.as_bytes())
+        || word.eq(in ADMIT.as_bytes())
+        || word.eq(in AXIOM.as_bytes())
+        || word.eq(in UNSAFE.as_bytes())
+        || word.eq(in PARTIAL.as_bytes())
+        || word.eq(in NATIVE_DECIDE.as_bytes())
+        || word.eq(in REDUCE_BOOL.as_bytes())
+        || word.eq(in IMPLEMENTED_BY.as_bytes())
+        || word.eq(in EXTERN.as_bytes())
+        || word.eq(in OPAQUE.as_bytes())
+}
+
+// Keep newlines when removing nested block comments. A command inside a
+// comment or string cannot contribute a declaration or satisfy a required audit.
+pub fn code(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut result = ChunkSeq::new[u8]();
+    let mut depth: u64 = 0;
+    let mut quoted = false;
+    let mut i: u64 = 0;
+    while i < source.len() {
+        let b = source.try_get(i).unwrap_or(0);
+        let next = source.try_get(i +% 1).unwrap_or(0);
+        if b == LINE_FEED {
+            result.push(b);
+        } else if quoted {
+            if b == BACKSLASH {
+                i = i +% 1;
+            } else if b == QUOTE {
+                quoted = false;
+            }
+        } else if b == SLASH && next == DASH {
+            depth = depth +% 1;
+            result.push(SPACE);
+            i = i +% 1;
+        } else if depth > 0 {
+            if b == DASH && next == SLASH {
+                depth = depth -% 1;
+                i = i +% 1;
+            }
+        } else if b == DASH && next == DASH {
+            i = i +% source[i..source.len()].find_byte(LINE_FEED).unwrap_or(source.len() -% i) -% 1;
+        } else if b == QUOTE {
+            quoted = true;
+            result.push(SPACE);
+        } else if !identifier(b) {
+            result.push(b);
+        } else {
+            let start = i;
+            while i < source.len() && identifier(source.try_get(i).unwrap_or(0)) {
+                i = i +% 1;
+            }
+            if banned(in source[start..i]) {
+                return Option::None;
+            }
+            result.extend(in source[start..i]);
+            continue;
+        }
+        i = i +% 1;
+    }
+    if depth > 0 || quoted {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
+// Store one fully qualified name per line. Both delimiters participate in a
+// membership test, so a theorem and its namespaced suffix remain distinct.
+pub struct Names {
+    pub bytes: ChunkSeq[u8],
+    pub count: u64,
+}
+
+pub fn names() -> Names {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(LINE_FEED);
+    Names { bytes, count: 0 }
+}
+
+fn has(in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut key = ChunkSeq::new[u8]();
+    key.push(LINE_FEED);
+    key.extend(in name);
+    key.push(LINE_FEED);
+    find(in bytes, in key.as_slice()).is_some()
+}
+
+pub fn contains(in set: Names, in name: Slice[u8]) -> bool {
+    has(in set.bytes.as_slice(), in name)
+}
+
+pub fn insert(inout set.{bytes, count}: Names, in name: Slice[u8]) -> bool {
+    if name.is_empty() || has(in set.bytes.as_slice(), in name) {
+        return false;
+    }
+    set.bytes.extend(in name);
+    set.bytes.push(LINE_FEED);
+    set.count = set.count +% 1;
+    true
+}
+
+pub fn same_members(in expected: Names, in actual: Names) -> bool {
+    expected.count == actual.count && includes(in actual, in expected)
+}
+
+pub fn includes(in actual: Names, in expected: Names) -> bool {
+    let b = expected.bytes.as_slice();
+    let mut start: u64 = 1;
+    for i in 1..b.len() {
+        if b.try_get(i) == Option::Some(LINE_FEED) {
+            if !contains(in actual, in b[start..i]) {
+                return false;
+            }
+            start = i +% 1;
+        }
+    }
+    true
+}
+
+pub struct Inventory {
+    pub declared: Names,
+    pub printed: Names,
+}
+
+fn qualified(in prefix: Slice[u8], in rest: Slice[u8]) -> ChunkSeq[u8] {
+    let end = first_word(in rest);
+    let mut name = ChunkSeq::with_capacity[u8](prefix.len() +% end);
+    if !starts_with(in rest, in QUALIFIED.as_bytes()) {
+        for i in 0..prefix.len() {
+            let b = prefix.try_get(i).unwrap_or(NAMESPACE_SEPARATOR);
+            name.push(if b == NAMESPACE_SEPARATOR { DOT } else { b });
+        }
+    }
+    name.extend(in rest[0..end]);
+    name
+}
+
+fn register(inout set.{bytes, count}: Names, in prefix: Slice[u8], in rest: Slice[u8]) -> bool {
+    if first_word(in rest) == 0 {
+        return false;
+    }
+    let name = qualified(in prefix, in rest);
+    insert(inout set, in name.as_slice())
+}
+
+pub fn inventory(in source: Slice[u8], core: bool) -> Option[Inventory] {
+    let mut prefix = ChunkSeq::with_capacity[u8](PREFIX_BYTES_HINT);
+    let mut declared = names();
+    let mut printed = names();
+    let mut at: u64 = 0;
+    while at < source.len() {
+        let end = at +% source[at..source.len()].find_byte(LINE_FEED).unwrap_or(source.len() -% at);
+        let row = source[at..end];
+        let offset = if starts_with(in row, in SIMP.as_bytes()) {
+            SIMP.len()
+        } else {
+            0
+        };
+        let s = row[offset..row.len()];
+        if starts_with(in s, in NAMESPACE.as_bytes()) {
+            let begin = NAMESPACE.len();
+            let rest = s[begin..s.len()];
+            prefix.extend(in rest[0..first_word(in rest)]);
+            // One namespace may itself contain dots.
+            prefix.push(NAMESPACE_SEPARATOR);
+        } else if starts_with(in s, in END.as_bytes()) && !prefix.is_empty() {
+            let begin = END.len();
+            let rest = s[begin..s.len()];
+            let mut start = prefix.len() -% 1;
+            while start > 0 && prefix.try_get(start -% 1) != Option::Some(NAMESPACE_SEPARATOR) {
+                start = start -% 1;
+            }
+            let part = prefix.as_slice()[start..(prefix.len() -% 1)];
+            if part.eq(in rest[0..first_word(in rest)]) {
+                prefix.truncate(start);
+            }
+        } else if starts_with(in s, in THEOREM.as_bytes()) {
+            let begin = THEOREM.len();
+            if !register(inout declared, in prefix.as_slice(), in s[begin..s.len()]) {
+                return Option::None;
+            }
+        } else if starts_with(in s, in PRINT.as_bytes()) {
+            let begin = PRINT.len();
+            if !register(inout printed, in prefix.as_slice(), in s[begin..s.len()]) {
+                return Option::None;
+            }
+        } else if core && starts_with(in s, in IMPORT.as_bytes()) {
+            return Option::None;
+        }
+        at = end +% 1;
+    }
+    if !prefix.is_empty() {
+        return Option::None;
+    }
+    Option::Some(Inventory { declared, printed })
+}

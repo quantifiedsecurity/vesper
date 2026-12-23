@@ -47,3 +47,6 @@ theorem exhausted_delegate_stays_exhausted
   cases fuel <;> simp [consume, dispatch, done]
 
 end Vesper.Generator.Delegation
+
+#print axioms Vesper.Generator.Delegation.delegation_preserves_trace_and_cursor
+#print axioms Vesper.Generator.Delegation.exhausted_delegate_stays_exhausted

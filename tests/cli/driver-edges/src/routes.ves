@@ -1,0 +1,231 @@
+// The staged commands are copies of native system programs. A successful
+// echo, an unsuccessful false and an unknown-command diagnostic distinguish
+// which location the driver chose.
+use @vesper-std/fs::{IoError, copy, create_dir_all, rename, set_permissions, write_stderr};
+use @vesper-test/blackbox::{Captured, CommandSpec, add_arg_bytes, discard, run, set_env};
+use @vesper/json-doc::json::{
+    Doc,
+    STRING,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    string_span,
+};
+use self::{REFUSED, arg, command, exited, join};
+
+const ECHO: Str = "/bin/echo";
+const FALSE_PROGRAM: Str = "/bin/false";
+const MODE_EXECUTE: u32 = 493;
+const MODE_OWNER: u32 = 448;
+const MODE_READ: u32 = 420;
+const BAZEL: Str = "bazel/bin/vesper";
+const BESIDE: Str = "beside/vesper";
+const RUN: Str = "run";
+const FIRST: Str = "path1";
+const SECOND: Str = "path2";
+const PATH_VARIABLE: Str = "PATH";
+const PATH_FIELD: Str = "path";
+const EMPTY: Str = "empty";
+const VARIANTS: Str = "variants";
+const ARGUMENTS: Str = "args";
+const OUTPUT: Str = "output";
+const REFUSAL: Str = "unknown";
+const FAILURE: Str = "failed";
+const RAW: Str = "raw";
+const UNKNOWN: Str = "vesper: unknown command '";
+const HELP: Str = "'; see --help\n";
+const NEWLINE: u8 = 10;
+const CASES: u64 = 15;
+const PATH_SPELLINGS: u64 = 5;
+const RELATIVE: Str = "../path1:../path2";
+const SEP: Str = ":";
+const TRAILING: Str = "/";
+
+enum Spelling: _ {
+    Absolute = 0,
+    Trailing = 1,
+    LeadingEmpty = 2,
+    Gap = 3,
+    Relative = 4,
+}
+
+fn install(in root: Str, in program: Str, in name: Str, mode: u32) eff [Ffi[StdFs], Fail[IoError]] {
+    let target = join(in root, in name);
+    let _ = copy(in program, in target.as_str());
+    set_permissions(in target.as_str(), mode);
+}
+
+fn stage(in compiler: Str, in root: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in root, in RUN).as_str());
+    create_dir_all(in join(in root, in "beside").as_str());
+    create_dir_all(in join(in root, in "bazel/bin").as_str());
+    create_dir_all(in join(in root, in "bazel/crates/vesper-tools/bin").as_str());
+    create_dir_all(in join(in root, in "path1/vesper-dir").as_str());
+    create_dir_all(in join(in root, in SECOND).as_str());
+    install(in root, in compiler, in BAZEL, MODE_EXECUTE);
+    install(in root, in ECHO, in "bazel/crates/vesper-tools/bin/vesper-graft", MODE_EXECUTE);
+    install(in root, in ECHO, in "beside/vesper-extra", MODE_EXECUTE);
+    install(in root, in ECHO, in "beside/vesper-bytes", MODE_EXECUTE);
+    install(in root, in FALSE_PROGRAM, in "path2/vesper-extra", MODE_EXECUTE);
+    install(in root, in ECHO, in "path1/vesper-mytool", MODE_EXECUTE);
+    install(in root, in ECHO, in "path1/vesper-ownerexec", MODE_OWNER);
+    install(in root, in ECHO, in "path1/vesper-shadow", MODE_READ);
+    install(in root, in FALSE_PROGRAM, in "path2/vesper-shadow", MODE_EXECUTE);
+    install(in root, in ECHO, in "path2/vesper-pathtool", MODE_EXECUTE);
+}
+
+fn search(in dir: Str, spelling: u64) -> String {
+    let mut value = String::new();
+    if spelling == Spelling::Relative {
+        value.push_str(in RELATIVE);
+        return value;
+    }
+    if spelling == Spelling::LeadingEmpty {
+        value.push_str(in SEP);
+    }
+    value.push_str(in join(in dir, in FIRST).as_str());
+    if spelling == Spelling::Trailing {
+        value.push_str(in TRAILING);
+    }
+    value.push_str(in SEP);
+    if spelling == Spelling::Gap {
+        value.push_str(in SEP);
+    }
+    value.push_str(in join(in dir, in SECOND).as_str());
+    value
+}
+
+fn matches(in doc: Doc, node: u64, in bytes: Slice[u8]) -> bool {
+    let (a, b) = string_span(in doc, node);
+    kind(in doc, node) == STRING && doc.pool[a..b].eq(in bytes)
+}
+
+fn raw_argument() -> ChunkSeq[u8] {
+    // An invalid UTF-8 lead byte and continuation pair, followed by ASCII.
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(195);
+    bytes.push(40);
+    bytes.push(97);
+    bytes
+}
+
+fn arguments(
+    inout spec.{process}: CommandSpec,
+    in dir: Str,
+    in doc: Doc,
+    row: u64,
+    spelling: u64,
+) -> bool {
+    let policy = field(in doc, row, in PATH_FIELD);
+    if kind(in doc, policy) == STRING {
+        let value = if matches(in doc, policy, in EMPTY.as_bytes()) {
+            String::new()
+        } else {
+            search(in dir, spelling)
+        };
+        if set_env(inout spec, in PATH_VARIABLE, in value.as_str()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    let argv = field(in doc, row, in ARGUMENTS);
+    for i in 0..items(in doc, argv) {
+        let (a, b) = string_span(in doc, item(in doc, argv, i));
+        let value = match String::from_utf8(in doc.pool[a..b]) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !arg(inout spec, in value.as_str()) {
+            return false;
+        }
+    }
+    if is_true(in doc, field(in doc, row, in RAW)) {
+        let bytes = raw_argument();
+        return add_arg_bytes(inout spec, in bytes.as_slice()) == Result::Ok(());
+    }
+    true
+}
+
+fn expected(in doc: Doc, row: u64, in result: Captured) -> bool {
+    if is_true(in doc, field(in doc, row, in REFUSAL)) {
+        let argv = field(in doc, row, in ARGUMENTS);
+        let (a, b) = string_span(in doc, item(in doc, argv, 0));
+        let mut error = ChunkSeq::new[u8]();
+        error.extend(in UNKNOWN.as_bytes());
+        error.extend(in doc.pool[a..b]);
+        error.extend(in HELP.as_bytes());
+        return exited(in result, REFUSED)
+            && result.stdout_bytes.is_empty()
+            && result.stderr_bytes.as_slice().eq(in error.as_slice());
+    }
+    if is_true(in doc, field(in doc, row, in RAW)) {
+        let mut bytes = raw_argument();
+        bytes.push(NEWLINE);
+        return exited(in result, 0) && result.stdout_bytes.as_slice().eq(in bytes.as_slice());
+    }
+    let code = if is_true(in doc, field(in doc, row, in FAILURE)) {
+        REFUSED
+    } else {
+        0
+    };
+    exited(in result, code)
+        && result.stderr_bytes.is_empty()
+        && matches(in doc, field(in doc, row, in OUTPUT), in result.stdout_bytes.as_slice())
+}
+
+fn route(in compiler: Str, in dir: Str, in doc: Doc, row: u64) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let policy = field(in doc, row, in PATH_FIELD);
+    let count = if matches(in doc, policy, in VARIANTS.as_bytes()) {
+        PATH_SPELLINGS
+    } else {
+        1
+    };
+    let cwd = join(in dir, in RUN);
+    for spelling in 0..count {
+        let mut spec = match command(in compiler, in cwd.as_str()) {
+            Option::Some(spec) => spec,
+            Option::None => return false,
+        };
+        if !arguments(inout spec, in dir, in doc, row, spelling) {
+            discard(sink spec);
+            return false;
+        }
+        let output = match run(sink spec) {
+            Result::Ok(output) => output,
+            Result::Err(_) => return false,
+        };
+        if !expected(in doc, row, in output) {
+            write_stderr(in output.stdout_bytes.as_slice());
+            write_stderr(in output.stderr_bytes.as_slice());
+            return false;
+        }
+    }
+    true
+}
+
+pub fn routing(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let doc = parse(in include_str("data/routes.golden").as_bytes());
+    if failed(in doc) || items(in doc, root(in doc)) != CASES {
+        return false;
+    }
+    stage(in compiler, in dir);
+    let bazel = join(in dir, in BAZEL);
+    let beside = join(in dir, in BESIDE);
+    if !route(in bazel.as_str(), in dir, in doc, item(in doc, root(in doc), 0)) {
+        return false;
+    }
+    // Only one staged copy of the compiler is needed.
+    rename(in bazel.as_str(), in beside.as_str());
+    for i in 1..CASES {
+        if !route(in beside.as_str(), in dir, in doc, item(in doc, root(in doc), i)) {
+            return false;
+        }
+    }
+    true
+}

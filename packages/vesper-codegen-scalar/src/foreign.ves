@@ -99,18 +99,6 @@ const SHARED_WORDS: u64 = 2;
 // form words end with the code packed into words, its length in bytes and
 // its architecture.
 const CALL_CPU: u64 = 4;
-// A direct call of a symbol another call declared first with another C
-// signature: made through the address of that declaration, with this call's
-// own signature (`foreign_import`).
-const CALL_VIA_FIRST: u64 = 5;
-// A signature key's mark between the parameters' carriers and the result's,
-// the carriers of a 64-bit word, a `bool` and a float's width above
-// `SIGNATURE_FLOAT` (`ffi_lowering::body_signature`).
-const SIGNATURE_RESULT: u64 = NONE64;
-// The words that head a `foreign_first` record, `[symbol, key length]`; the
-// key's carriers follow.
-const FIRST_HEADER_WORDS: u64 = 2;
-const SIGNATURE_FLOAT: u64 = 65536;
 const CPU_TAIL_WORDS: u64 = 2;
 pub const PARAM_SCALAR: u64 = 0;
 pub const PARAM_BOOL: u64 = 1;
@@ -399,13 +387,7 @@ impl Gen {
             return false;
         }
         self.body_symbol(u32_at(in self.foreign.symbol, row), inout extra);
-        extra.push(
-            if call == CALL_DIRECT && self.foreign_declared_otherwise(row) {
-                CALL_VIA_FIRST
-            } else {
-                call
-            }
-        );
+        extra.push(call);
         if call == CALL_SHARED {
             let n = u64_at(in self.foreign.n, row);
             if n < SHARED_WORDS {
@@ -1392,123 +1374,6 @@ impl Gen {
         if shift != 0 {
             extra.push(word);
         }
-    }
-}
-
-impl Gen {
-    // Whether direct call row `row`'s symbol was first called with another C
-    // signature: the call then goes through that declaration's address. The
-    // first signature a symbol is planned with is kept.
-    fn foreign_declared_otherwise(inout self, row: u64) -> bool {
-        let mut key = self.take_words();
-        let different = self.foreign_signature_key(row, inout key)
-            && self.compare_signature(row, in key);
-        self.recycle_words(sink key);
-        different
-    }
-
-    fn compare_signature(
-        inout self.{foreign.symbol, foreign_first},
-        row: u64,
-        in key: ChunkSeq[u64],
-    ) -> bool {
-        let symbol = widen_u64(u32_at(in self.foreign.symbol, row));
-        let mut at: u64 = 0;
-        loop {
-            if at >= self.foreign_first.len() {
-                break;
-            }
-            let length = u64_at(in self.foreign_first, inc(at));
-            if u64_at(in self.foreign_first, at) == symbol {
-                if length != key.len() {
-                    return true;
-                }
-                for k in 0..length {
-                    if u64_at(in self.foreign_first, add(add(at, FIRST_HEADER_WORDS), k))
-                        != u64_at(in key, k)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            at = add(add(at, FIRST_HEADER_WORDS), length);
-        }
-        self.foreign_first.push(symbol);
-        self.foreign_first.push(key.len());
-        for k in 0..key.len() {
-            self.foreign_first.push(u64_at(in key, k));
-        }
-        false
-    }
-
-    // The C signature of direct call row `row` as the carriers it declares
-    // its symbol with (`ffi_lowering::body_signature`): false for a row
-    // whose forms have no carrier.
-    fn foreign_signature_key(in self, row: u64, inout key: ChunkSeq[u64]) -> bool {
-        let params = self.foreign.word(row, 1);
-        let mut at: u64 = 2;
-        for _ in 0..params {
-            let form = self.foreign.word(row, at) & PARAM_FORM_MASK;
-            let word = self.foreign.word(row, inc(at));
-            at = add(at, FORM_WORDS);
-            if form == PARAM_SCALAR || form == PARAM_ENUM {
-                key.push(foreign_carrier(word));
-            } else if form == PARAM_BOOL {
-                key.push(widen_u64(BYTE_BITS));
-            } else if form == PARAM_FLOAT {
-                key.push(SIGNATURE_FLOAT +% word);
-            } else if form == PARAM_SLICE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
-                key.push(widen_u64(WORD_BITS));
-                key.push(widen_u64(WORD_BITS));
-            } else if form == PARAM_HANDLE
-                || form == PARAM_CSTR
-                || form == PARAM_CSTR_LIST
-                || form == PARAM_CWSTR
-                || form == PARAM_POINTER
-                || form == PARAM_SCALAR_POINTER
-                || form == PARAM_OPTION_POINTER
-                || form == PARAM_STRUCT_POINTER
-                || form == PARAM_PACKED_U32
-                || form == PARAM_FUNCTION
-                || form == PARAM_SLICE_DATA
-            {
-                key.push(widen_u64(WORD_BITS));
-            } else {
-                return false;
-            }
-        }
-        key.push(SIGNATURE_RESULT);
-        let result = self.foreign.word(row, at);
-        let word = self.foreign.word(row, inc(at));
-        if result == RESULT_SCALAR || result == RESULT_ENUM || result == RESULT_RANGE {
-            key.push(foreign_carrier(word));
-        } else if result == RESULT_OPTION_HANDLE
-            || result == RESULT_CWSTR
-            || result == RESULT_NONNULL_HANDLE
-            || result == RESULT_HANDLE
-            || result == RESULT_ADDRESS
-            || result == RESULT_NULLABLE_ADDRESS
-            || result == RESULT_CSTR
-        {
-            key.push(widen_u64(WORD_BITS));
-        } else if result == RESULT_FLOAT {
-            key.push(SIGNATURE_FLOAT +% word);
-        } else if result == RESULT_BOOL {
-            key.push(widen_u64(BYTE_BITS));
-        } else if result != RESULT_UNIT {
-            return false;
-        }
-        true
-    }
-}
-
-// A scalar word as its signature carrier: a 64-bit one without its sign.
-fn foreign_carrier(word: u64) -> u64 {
-    if (word & SCALAR_BITS) == widen_u64(WORD_BITS) {
-        widen_u64(WORD_BITS)
-    } else {
-        word
     }
 }
 

@@ -1,0 +1,163 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, create_dir, write};
+use @vesper-std/intern::Interner;
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::parse;
+use self::artifacts::{hashes, unchanged};
+use self::audit_invocations::{command, flag, report};
+use self::packet_audit::{JSON, LEAN, SECONDS, THEOREM, TIMEOUT};
+use self::private_claims::{BOTH, FIRST, SECOND, admitted, distinct_names, modules};
+use self::private_inventory::exact;
+use self::projection::{RUN, payload};
+use self::proof_fields::{OBJECT_SUFFIX, SOURCE_SUFFIX, at, join, module_file};
+use self::proof_io::{
+    MEMORY,
+    Runner,
+    SINGLE_JOB,
+    arguments,
+    bounded,
+    compile_bounded,
+    ok,
+    push,
+    runner,
+};
+use self::proof_sources::source;
+
+pub const PRIVATE_REPLAY: Str = "proof_audit_private";
+const TOTAL_MS: u64 = 600000;
+const COMPILE_MS: u64 = 60000;
+const REPLAY_MS: u64 = 330000;
+const FIXTURE: Str = "tools/proof-audit/fixtures/private-replay";
+const PROBE: Str = "probe";
+const METADATA: Str = "PrivateReplayMetadata.lean";
+const MARKER: Str = "VESPER_PRIVATE_REPLAY_METADATA_V1:";
+const PANIC: Str = "PANIC";
+
+fn clean(in output: Captured) -> bool {
+    ok(in output)
+        && find(in output.stdout_bytes.as_slice(), in PANIC.as_bytes()).is_none()
+        && find(in output.stderr_bytes.as_slice(), in PANIC.as_bytes()).is_none()
+}
+
+fn same_file(in dir: Str, in file: Str, in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in dir, in file);
+    match source(in path.as_str()) {
+        Option::Some(actual) => actual.as_slice().eq(in data),
+        Option::None => false,
+    }
+}
+
+fn prepare(in config: Runner, in fixture: Str, in expected: Interner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    for i in 0..expected.len() {
+        let name = at(in expected, i);
+        let file = module_file(in name.as_str(), in SOURCE_SUFFIX);
+        let path = join(in fixture, in file.as_str());
+        let data = match source(in path.as_str()) {
+            Option::Some(data) => data,
+            Option::None => return false,
+        };
+        let output = match compile_bounded(
+            in config,
+            in config.objects.as_str(),
+            in name.as_str(),
+            in data.as_slice(),
+            COMPILE_MS,
+        ) {
+            Option::Some(output) => output,
+            Option::None => return false,
+        };
+        if !ok(in output)
+            || !output.stdout_bytes.is_empty()
+            || !output.stderr_bytes.is_empty()
+            || !same_file(in config.objects.as_str(), in file.as_str(), in data.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn metadata(in config: Runner, in probe: Str, in expected: Interner) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut args = arguments();
+    push(inout args, in SINGLE_JOB);
+    push(inout args, in MEMORY);
+    push(inout args, in RUN);
+    push(inout args, in METADATA);
+    let output = match bounded(
+        in config,
+        in probe,
+        in config.objects.as_str(),
+        in args,
+        COMPILE_MS,
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !clean(in output) {
+        return false;
+    }
+    match payload(in output.stdout_bytes.as_slice(), in MARKER) {
+        Option::Some(raw) => distinct_names(in parse(in raw.as_slice()), in expected),
+        Option::None => false,
+    }
+}
+
+fn replay(in config: Runner) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut args = command(in config.objects.as_str(), in BOTH);
+    flag(inout args, in THEOREM, in FIRST);
+    flag(inout args, in THEOREM, in SECOND);
+    flag(inout args, in LEAN, in config.lean.as_str());
+    flag(inout args, in TIMEOUT, in SECONDS);
+    push(inout args, in JSON);
+    bounded(in config, in config.work.as_str(), in "", in args, REPLAY_MS)
+}
+
+fn run(in config: Runner, in repo: Str) -> Option[bool]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let fixture = join(in repo, in FIXTURE);
+    let expected = modules();
+    if !prepare(in config, in fixture.as_str(), in expected) {
+        return Option::None;
+    }
+    let probe = join(in config.work.as_str(), in PROBE);
+    create_dir(in probe.as_str());
+    let input = join(in fixture.as_str(), in METADATA);
+    let data = source(in input.as_str())?;
+    let file = join(in probe.as_str(), in METADATA);
+    write(in file.as_str(), in data.as_slice());
+    let before = hashes(in config.objects.as_str())?;
+    for i in 0..expected.len() {
+        let name = at(in expected, i);
+        let object = module_file(in name.as_str(), in OBJECT_SUFFIX);
+        if before.files.lookup(in object.as_str()).is_none() {
+            return Option::None;
+        }
+    }
+    if !metadata(in config, in probe.as_str(), in expected)
+        || !unchanged(in config.objects.as_str(), in before)
+    {
+        return Option::None;
+    }
+    let output = replay(in config)?;
+    let d = report(in output, true)?;
+    Option::Some(
+        clean(in output)
+            && admitted(in d, in config)
+            && exact(in config, in repo, in d, in before, in expected)
+            && unchanged(in config.objects.as_str(), in before)
+            && same_file(in probe.as_str(), in METADATA, in data.as_slice())
+    )
+}
+
+pub fn suite(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let mut config = match runner(in lean, in compiler, in scratch, false) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    config.timeout = TOTAL_MS;
+    run(in config, in repo).unwrap_or(false)
+}

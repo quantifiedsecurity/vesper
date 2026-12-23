@@ -1,9 +1,19 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver.
 
+use @vesper-std/arena::idx_from_raw;
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, ast_clone_in_heap, ast_new, fn_node_at};
+use @vesper/ast::{
+    ALIAS_PACKED,
+    Ast,
+    ExprNode,
+    PatNode,
+    TypeAliasNode,
+    ast_clone_in_heap,
+    ast_new,
+    fn_node_at,
+};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     has_contracts,
@@ -33,6 +43,7 @@ use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
     add,
+    copy_seq,
     inc,
     n32,
     push_decimal,
@@ -54,6 +65,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, sort_span_rows};
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
+use @vesper/check-diagnostics::fn_instances::{Instanced, instanced_source};
 use @vesper/check-lower-input::{
     OptimizerTypes,
     TensorModule,
@@ -64,6 +76,7 @@ use @vesper/check-lower-input::{
     package_destinations,
     package_fission_needed,
     record_package_destinations,
+    record_package_storage,
     tensor_module_of,
 };
 use @vesper/check-names-packages::{
@@ -75,6 +88,7 @@ use @vesper/check-names-packages::{
     assemble_all_bytes,
     assemble_next_bytes,
     assembly_begin_bytes,
+    assembly_begin_extended_bytes,
     assembly_begin_given_bytes,
     assembly_file_is,
     assembly_metadata,
@@ -170,12 +184,14 @@ pub use self::handler_facts::{put_handler_facts, put_replay_handler_facts};
 use self::ffi::{
     Foreign,
     add_foreign_decls,
+    append_foreign_drops,
     close_foreign_ops,
     define_foreign_consts,
     foreign_is_empty,
     foreign_none,
     foreign_read,
     foreign_replay_supported,
+    insert_foreign_drops,
     rename_foreign_calls,
 };
 use self::loader::{
@@ -195,6 +211,7 @@ pub use self::loader::{
     lint_override_fragment,
     load_lint_overlay,
 };
+use @vesper/ast::try_option::desugar_packed_unpacks;
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy,
@@ -208,7 +225,7 @@ use self::sugar_policy::{
     policy_inputs,
     resolve_rows,
 };
-use self::typecheck::{typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
+use self::typecheck::{UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
 use self::linear::{
     LinearCode,
     check_generator_sequence_loans,
@@ -1374,21 +1391,26 @@ fn begin_front_assembly(in encoded: Slice[u8], in tensor_source: Slice[u8]) -> A
 // The assembly of `encoded`. A root module that writes function objects is
 // assembled from their executable form.
 fn program_assembly(in encoded: Slice[u8]) -> Assembly {
-    match function_object_module(in encoded) {
-        Option::Some(lowered) => assembly_begin_given_bytes(in encoded, sink lowered),
+    match function_object_assembly(in encoded) {
+        Option::Some(assembly) => assembly,
         Option::None => assembly_begin_bytes(in encoded),
     }
 }
 
-fn function_object_module(in encoded: Slice[u8]) -> Option[Ast] {
+fn function_object_assembly(in encoded: Slice[u8]) -> Option[Assembly] {
     let source = assembly_root_source(in encoded);
-    match String::from_utf8(in source.as_slice()) {
-        Option::Some(text) => {
-            let parsed = lower_source(in text.as_str()).ast;
-            executable_fn_module(in parsed, text.len())
-        },
-        Option::None => Option::None,
+    let text = String::from_utf8(in source.as_slice())?;
+    let parsed = lower_source(in text.as_str()).ast;
+    let Instanced { module, copies } = executable_fn_module(in parsed, text.len())?;
+    if copies.is_empty() {
+        return Option::Some(assembly_begin_given_bytes(in encoded, sink module));
     }
+    // Copies of generic functions have positions past the root's text.
+    let extended = instanced_source(in text.as_str(), in copies)?;
+    let bytes = extended.as_bytes();
+    Option::Some(
+        assembly_begin_extended_bytes(in encoded, sink module, in bytes[text.len()..bytes.len()]),
+    )
 }
 
 fn assemble_native_front(
@@ -1460,6 +1482,7 @@ fn assemble_front(
     } else {
         Option::None
     };
+    append_foreign_drops(inout mods, in foreign);
     LibraryFront {
         assembly: a,
         modules: mods,
@@ -1735,6 +1758,7 @@ fn optimize_library_front_with(
             (first.foreign, scratch)
         },
     };
+    append_foreign_drops(inout mods, in foreign);
     let declarations = if shared && !has_package_modes(in mods) {
         Option::Some(collect_program(in mods))
     } else {
@@ -2329,6 +2353,9 @@ fn lower_checked_library(
     profile_heap(profile, in "lower_place_ir");
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
+    if !insert_foreign_drops(inout low.ctx, inout low.program, in low.ast, in foreign, inout err) {
+        return (Option::None, err);
+    }
     let lowered = Lowered { verifier_graph, low, call_rows, call_pairs, foreign, dyn_out };
     (Option::Some(lowered), ChunkSeq::new[u8]())
 }
@@ -2588,6 +2615,18 @@ fn prepare_modules(
             record_package_destinations(in module.ast, inout formals);
         }
     }
+    // A struct's fields can name structs of modules that come after it.
+    let mut growing = true;
+    while growing {
+        growing = false;
+        for i in 0..mods.len() {
+            if let Option::Some(module) = mods.try_get(i) {
+                if record_package_storage(in module.ast, inout formals) {
+                    growing = true;
+                }
+            }
+        }
+    }
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get_mut(i) {
             if !lower_package_destinations(inout module.ast, in formals, inout err) {
@@ -2624,6 +2663,7 @@ fn prepare_modules(
             }
         }
     }
+    unpack_packed_options(inout mods, prelude);
     if !modules_have_shells(in mods) {
         return true;
     }
@@ -2741,6 +2781,127 @@ fn prepare_modules(
         }
     }
     true
+}
+
+// Whether some module of `mods` declares a `@sentinel_packed` alias.
+fn modules_have_packed_aliases(in mods: Slice[AssembledModule]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            for j in 0..module.ast.type_aliases.len() {
+                let at = idx_from_raw[TypeAliasNode](n32(j));
+                if let Option::Some(alias) = module.ast.type_aliases.get(at) {
+                    if alias.niche == ALIAS_PACKED {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// The furthest span end any expression or pattern of `mods` uses.
+fn modules_span_end(in mods: Slice[AssembledModule]) -> u64 {
+    let mut end: u64 = 0;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            for j in 0..module.ast.exprs.len() {
+                if let Option::Some(x) = module.ast.exprs.get(idx_from_raw[ExprNode](n32(j))) {
+                    if widen_u64(x.end) > end {
+                        end = widen_u64(x.end);
+                    }
+                }
+            }
+            for j in 0..module.ast.pats.len() {
+                if let Option::Some(p) = module.ast.pats.get(idx_from_raw[PatNode](n32(j))) {
+                    if widen_u64(p.end) > end {
+                        end = widen_u64(p.end);
+                    }
+                }
+            }
+        }
+    }
+    end
+}
+
+// Converts each packed `Option` handed to generic code into a plain one, so that the lowering
+// passes the layout the callee reads. As for generator shells, a first check of the package finds
+// the places (`UNPACK_ROW`); its diagnostics are not reported.
+fn unpack_packed_options(inout mods: ChunkSeq[AssembledModule], prelude: Option[u32])
+    eff [Ffi[StdFs]] {
+    if !modules_have_packed_aliases(in mods.as_slice()) {
+        return;
+    }
+    let mut foreign = foreign_none();
+    let mut probe_err = ChunkSeq::new[u8]();
+    let empty_pkgs = ChunkSeq::new[u32]();
+    let mut sites = ChunkSeq::new[u64]();
+    if let Option::Some((ir, names, types, world, _objects)) = front_with_traits(
+        in mods,
+        in empty_pkgs,
+        in foreign,
+        in "",
+        false,
+        prelude,
+        false,
+        false,
+        inout probe_err,
+    ) {
+        let mut tc_err = ChunkSeq::new[u8]();
+        let (_ir, _names, _types, world, _rows, _pairs, _bad) = typecheck_ast(
+            sink ir,
+            sink names,
+            sink types,
+            sink world,
+            sink empty_inputs(),
+            false,
+            inout tc_err,
+        );
+        for i in 0..world.expr_types.len() {
+            let row = world.expr_type_span(i);
+            if row.start >= UNPACK_ROW {
+                sites.push(row.start -% UNPACK_ROW);
+                sites.push(row.end);
+            }
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    let after = modules_span_end(in mods.as_slice()) +% 1;
+    for i in 0..mods.len() {
+        let mut local = module_spans(in sites.as_slice(), i);
+        if local.is_empty() {
+            continue;
+        }
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if let Option::Some(ast) = desugar_packed_unpacks(in module.ast, inout local, after) {
+                module.ast = ast;
+            }
+        }
+    }
+}
+
+// The checked spans in `sites`, as start and end pairs, that lie in module `at`, each as the
+// offsets its nodes carry.
+fn module_spans(in sites: Slice[u64], at: u64) -> ChunkSeq[u64] {
+    let mut spans = ChunkSeq::new[u64]();
+    let mut i: u64 = 0;
+    loop {
+        match (sites.try_get(i), sites.try_get(i +% 1)) {
+            (Option::Some(start), Option::Some(end)) => {
+                if (start >> MODULE_SPAN_SHIFT) == at {
+                    spans.push(start & MODULE_SPAN_MASK);
+                    spans.push(end & MODULE_SPAN_MASK);
+                }
+            },
+            _ => {
+                break;
+            },
+        }
+        i = i +% 2;
+    }
+    spans
 }
 
 // Collects and lowers `mods` through the trait frontend (traits.ves): a

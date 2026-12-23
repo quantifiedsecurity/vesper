@@ -7,6 +7,7 @@ use @vesper/backend-checks::util::put;
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-data::world::SOURCE_OFFSET_MASK;
 use @vesper/check-effects::check::summarise;
 use @vesper/check-effects::keys::pair;
 use @vesper/check-effects::policies::sorted_callees;
@@ -25,6 +26,7 @@ use @vesper/check-effects::walker::{
     syms_new,
     walk_new,
 };
+use @vesper/front::parse::realtime_stack_budget;
 use self::build::{constant_time, det_float, realtime, world_function};
 
 const ISA_EFFECT: Str = "Isa";
@@ -70,14 +72,16 @@ fn policies(
     in src: Ctx,
     in prog: Prog,
     inout walk: Walk,
+    in source: Slice[u8],
     f: Fun,
     name: u64,
 ) {
     let caps = walk.caps;
     if (caps & RT) != 0 {
-        // The effect itself declares no budget. An explicit verifier
-        // policy can still supply one for this root.
-        realtime(inout ctx, name, Option::None);
+        // `@realtime(stack_budget_bytes = N)` bounds this root's stack. The
+        // effect alone declares no budget; an explicit verifier policy can
+        // supply one.
+        realtime(inout ctx, name, declared_budget(in source, f));
     }
     if (caps & (CT | DF)) == 0 {
         return;
@@ -122,6 +126,22 @@ fn policies(
     }
 }
 
+// Where a span offset of `prog` falls in the combined source. The offsets
+// are absolute, under the slot of their module or instance in the high word.
+fn combined(at: u64) -> u64 {
+    at & SOURCE_OFFSET_MASK
+}
+
+fn declared_budget(in source: Slice[u8], f: Fun) -> Option[u64] {
+    let start = combined(f.start);
+    let end = combined(f.end);
+    if start > end || end > source.len() {
+        return Option::None;
+    }
+    realtime_stack_budget(in source[start..end])
+}
+
+// `source` is the combined source of the modules `prog` spans.
 pub fn capture(
     inout ctx.{
         canonical_nan,
@@ -140,6 +160,7 @@ pub fn capture(
     }: Cx,
     inout src: Ctx,
     in prog: Prog,
+    in source: Slice[u8],
 ) -> bool {
     if ctx.failed || !ctx.world_fns.is_empty() || ctx.fn_count != 0 {
         ctx.failed = true;
@@ -180,8 +201,8 @@ pub fn capture(
         world_function(
             inout ctx,
             name,
-            f.start,
-            f.end,
+            combined(f.start),
+            combined(f.end),
             widen_u64(caps),
             widen_u64(walk.closure_caps),
             specialized(in src, in prog, syms, f),
@@ -192,8 +213,31 @@ pub fn capture(
             ctx.canonical_nan = true;
         }
         if caps_mode && caps != 0 {
-            policies(inout scratch, inout ctx, in src, in prog, inout walk, f, name);
+            policies(inout scratch, inout ctx, in src, in prog, inout walk, in source, f, name);
         }
     }
     true
+}
+
+test {
+    use @vesper/front::parse::realtime_stack_budget;
+
+    fn budget(in declaration: Str) -> Option[u64] {
+        realtime_stack_budget(in declaration.as_bytes())
+    }
+
+    fn test_realtime_attribute_names_the_stack_budget() -> bool {
+        budget(in "@realtime(stack_budget_bytes = 4096, period_us = 1333)\nfn f() {}")
+            == Option::Some(4096)
+            && budget(in "@realtime(period_us = 1333, stack_budget_bytes = 4_096,)\nfn f() {}")
+                == Option::Some(4096)
+            && budget(in "@test(max_stack = 9) pub @realtime(stack_budget_bytes = 0x40) fn f() {}")
+                == Option::Some(64)
+    }
+
+    fn test_a_function_without_a_stack_budget_has_none() -> bool {
+        budget(in "@realtime\nfn f() {}") == Option::None
+            && budget(in "@realtime(period_us = 1333)\nfn f() {}") == Option::None
+            && budget(in "fn f() { stack_budget_bytes = 8 }") == Option::None
+    }
 }

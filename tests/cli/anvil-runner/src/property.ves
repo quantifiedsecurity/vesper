@@ -1,0 +1,157 @@
+// Run the shrinker in a private project, then open its replay with the
+// public Chrono reader and compare both events to the JSON report.
+use @vesper-std/fs::{IoError, read, remove_file, write};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
+use @vesper-test/blackbox::Completion;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{capture_program, scratch_parent};
+use @vesper/chrono-bundle::bundle::{default_limits, open_bundle};
+use @vesper/json-doc::json::{NONE, failed, field, item, parse, root, str_is};
+
+const PROPERTY: Str = "fail_prop.ves";
+const SOURCE: Str = "\n@test(cases = 64)\nfn prop_must_be_small(x: i64) -> bool {\n    x < 10\n}\n";
+const COMMAND: Str = "test\0fail_prop.ves\0--no-cache\0--json\0";
+const SCHEMA: Str = "vesper.test-property-replay/1";
+const DECLARATION: Str = "2:1";
+const ENTRY: Str = "prop_must_be_small";
+const PIN: Str = "@test_case(10)";
+const FAILURE: Str = "property 'prop_must_be_small' returned false; counterexample=(10)";
+const REPLAY_FILE: Str = "target/anvil/prop_must_be_small.vchrono";
+const TEST_EFFECT: u16 = 1794;
+const DRAW_CHOICES: u16 = 1;
+const RETURN_VALUE: u16 = 2;
+const WORD_BYTES: u64 = 8;
+// A signed draw stores 10 as its zigzag word.
+const SHRUNK_CHOICE: u64 = 20;
+const FAILED_OUTCOME: u64 = 0;
+const EVENT_COUNT: u64 = 2;
+const INPUT_EVENT: u64 = 0;
+const RESULT_EVENT: u64 = 1;
+const TEST_FAILURE: i64 = 1;
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in dir);
+    value.push_str(in "/");
+    value.push_str(in name);
+    value
+}
+
+fn metadata() -> String {
+    let mut value = String::new();
+    value.push_str(in SCHEMA);
+    value.push_str(in "\n");
+    digest_hex(blake3(in SOURCE.as_bytes()), inout value);
+    value.push_str(in "\n");
+    value.push_str(in ENTRY);
+    value.push_str(in "\n");
+    value.push_str(in DECLARATION);
+    value
+}
+
+fn matches(in dir: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut file = join(in dir, in REPLAY_FILE);
+    let bytes = read(in file.as_str());
+    file.push_str(in ".key");
+    let saved = read(in file.as_str());
+    let expected = metadata();
+    let digest = blake3(in expected.as_bytes());
+    let mut line = String::new();
+    digest_hex(digest, inout line);
+    line.push_str(in "\n");
+    if !line.as_bytes().eq(in saved.as_slice()) {
+        return false;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout key);
+    let bundle = match open_bundle(in bytes.as_slice(), in key.as_slice(), default_limits()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !bundle.metadata.as_slice().eq(in expected.as_bytes())
+        || bundle.records.len() != EVENT_COUNT
+        || bundle.evicted_records != 0
+    {
+        return false;
+    }
+    let recorded = match bundle.records.try_get(INPUT_EVENT) {
+        Option::Some(event) =>
+            !event.digest
+                && event.effect_id == TEST_EFFECT
+                && event.op_tag == DRAW_CHOICES
+                && event.payload.len() == WORD_BYTES
+                && event.payload.as_slice().try_read_u64_le(0) == Option::Some(SHRUNK_CHOICE),
+        Option::None => false,
+    };
+    recorded && match bundle.records.try_get(RESULT_EVENT) {
+        Option::Some(event) =>
+            !event.digest
+                && event.effect_id == TEST_EFFECT
+                && event.op_tag == RETURN_VALUE
+                && event.payload.len() == WORD_BYTES
+                && event.payload.as_slice().try_read_u64_le(0) == Option::Some(FAILED_OUTCOME),
+        Option::None => false,
+    }
+}
+
+fn exercise(in compiler: Str, in repo: Str, in dir: Str, blocked: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = match capture_program(
+        in compiler,
+        in dir,
+        in repo,
+        in COMMAND.as_bytes(),
+        in "".as_bytes(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => if !status.exited || status.code != TEST_FAILURE {
+            return false;
+        },
+        _ => return false,
+    };
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let file = item(in doc, field(in doc, root(in doc), in "files"), 0);
+    let case = item(in doc, field(in doc, file, in "tests"), 0);
+    if failed(in doc)
+        || !str_is(in doc, field(in doc, case, in "test_case_pin"), in PIN.as_bytes())
+        || !str_is(in doc, field(in doc, case, in "message"), in FAILURE.as_bytes())
+    {
+        return false;
+    }
+    let node = field(in doc, case, in "vchrono_capsule");
+    if blocked {
+        return node == NONE;
+    }
+    str_is(in doc, node, in REPLAY_FILE.as_bytes()) && matches(in dir)
+}
+
+fn suite(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in PROPERTY);
+    write(in source.as_str(), in SOURCE.as_bytes());
+    let target = join(in dir, in "target");
+    write(in target.as_str(), in "blocked".as_bytes());
+    if !exercise(in compiler, in repo, in dir, true) {
+        return false;
+    }
+    remove_file(in target.as_str());
+    exercise(in compiler, in repo, in dir, false) && exercise(in compiler, in repo, in dir, false)
+}
+
+pub fn check(in compiler: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in scratch_parent().as_str()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = handle Fail[IoError] in {
+        suite(in compiler, in repo, in path(in scratch).as_str())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && passed
+}

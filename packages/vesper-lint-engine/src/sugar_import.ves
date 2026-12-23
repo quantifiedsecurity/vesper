@@ -12,7 +12,9 @@ use @vesper/front::kinds::{
     k_block_comment,
     k_comma,
     k_comment,
+    k_dollar,
     k_eof,
+    k_fat_arrow,
     k_fn,
     k_l_brace,
     k_l_bracket,
@@ -55,14 +57,21 @@ use self::preflight::MAX_SOURCE_BYTES;
 use self::scoped::{Scopes, effective_level, read_scopes};
 
 // Charge every catalog scan for the source and template it processes, so
-// small modules can consider the entire horizon irrespective of directory order.
-const IMPORT_SCAN_BYTES: u64 = 8388608;
+// modules up to MAX_SOURCE_BYTES can consider the entire standard catalog.
+const IMPORT_SCAN_BYTES: u64 = 67108864;
 const MIN_SCAN_BYTES: u64 = 32768;
-const STRUCTURAL_IMPORT_WORK: u64 = 262144;
+const STRUCTURAL_IMPORT_WORK: u64 = 536870912;
 const NO_OFFSET: u64 = 18446744073709551615;
 const ALLOW: u64 = 1;
 const LF: u8 = 10;
 const MAX_VISIBLE_HELPER_ALIASES: u64 = 128;
+const STD_SUGAR_UMBRELLA_PREFIX: Str = "@vesper-std/sugar::";
+const OVER_REVERSE_MATCH_LIMIT: u64 = 513;
+const RANK_LEX: u64 = 0;
+const RANK_DIRECT_DEP: u64 = 1;
+const RANK_CURRENT_PKG: u64 = 2;
+const RANK_STD_UMBRELLA: u64 = 3;
+const RANK_STD_CATALOG: u64 = 4;
 
 pub fn lexical_sugar_matches_bounded(
     in source: ChunkSeq[u8],
@@ -624,16 +633,119 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
     local_depth != NO_OFFSET
 }
 
-fn rank(tier: PackageSugarTier) -> u64 {
+fn has_subslice(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = (haystack.len() -% needle.len()) +% 1;
+    for i in 0..limit {
+        if haystack[i..(i +% needle.len())].eq(in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn required_template_anchor(in word: Slice[u8]) -> bool {
+    word.eq(in "match".as_bytes())
+        || word.eq(in "loop".as_bytes())
+        || word.eq(in "for".as_bytes())
+        || word.eq(in "if".as_bytes())
+        || word.eq(in "handle".as_bytes())
+        || word.eq(in "Fail".as_bytes())
+        || word.eq(in "Trace".as_bytes())
+}
+
+fn candidate_may_match(in source: Slice[u8], in candidate: PackageSugarCandidate) -> bool {
+    if !candidate.helper_aliases.is_empty() {
+        return true;
+    }
+    let decl = candidate.declaration.as_slice();
+    let mut dd = diags_new();
+    let dt = lex_sugar_raw_with_limits(
+        in decl,
+        inout dd,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if dt.rejected || dt.limited || !dd.code.is_empty() {
+        return true;
+    }
+    let mut found_arm = false;
+    let mut idx = significant(in dt, 0);
+    while kind(in dt, idx) != k_eof() {
+        if kind(in dt, idx) != k_fat_arrow() {
+            idx = significant(in dt, idx +% 1);
+            continue;
+        }
+        let open = significant(in dt, idx +% 1);
+        if kind(in dt, open) != k_l_brace() {
+            idx = open;
+            continue;
+        }
+        found_arm = true;
+        let mut viable = true;
+        let first_inner = significant(in dt, open +% 1);
+        if kind(in dt, first_inner) == k_lower() {
+            let after_first = significant(in dt, first_inner +% 1);
+            if kind(in dt, after_first) == k_l_paren() {
+                let callee = decl[start(in dt, first_inner)..token_end(in dt, first_inner)];
+                if !has_subslice(in source, in callee) {
+                    viable = false;
+                }
+            }
+        }
+        let mut depth: u64 = 1;
+        let mut prev_dollar = false;
+        let mut cur = significant(in dt, open +% 1);
+        while kind(in dt, cur) != k_eof() && depth != 0 {
+            let k = kind(in dt, cur);
+            if k == k_l_brace() {
+                depth = depth +% 1;
+                prev_dollar = false;
+            } else if k == k_r_brace() {
+                depth = depth -% 1;
+                prev_dollar = false;
+            } else if k == k_dollar() {
+                prev_dollar = true;
+            } else {
+                if !prev_dollar {
+                    let word = decl[start(in dt, cur)..token_end(in dt, cur)];
+                    if required_template_anchor(in word) && !has_subslice(in source, in word) {
+                        viable = false;
+                    }
+                }
+                prev_dollar = false;
+            }
+            cur = significant(in dt, cur +% 1);
+        }
+        if viable {
+            return true;
+        }
+        idx = cur;
+    }
+    !found_arm
+}
+
+fn candidate_rank(tier: PackageSugarTier, in import_path: Slice[u8]) -> u64 {
     // Eligible dev imports are direct dependencies in the test graph.
     if tier == PackageSugarTier::Lex {
-        0
+        RANK_LEX
     } else if tier == PackageSugarTier::DirectDep || tier == PackageSugarTier::DevDep {
-        1
+        RANK_DIRECT_DEP
     } else if tier == PackageSugarTier::CurrentPkg {
-        2
+        RANK_CURRENT_PKG
     } else {
-        3
+        let prefix = STD_SUGAR_UMBRELLA_PREFIX.as_bytes();
+        if import_path.len() >= prefix.len() && import_path[0..prefix.len()].eq(in prefix) {
+            RANK_STD_UMBRELLA
+        } else {
+            RANK_STD_CATALOG
+        }
     }
 }
 
@@ -1008,7 +1120,7 @@ fn plan_module_import(
         }
         best_start = m.start;
         best_end = m.end;
-        best_rank = rank(PackageSugarTier::Lex);
+        best_rank = candidate_rank(PackageSugarTier::Lex, in "".as_bytes());
         best_savings = savings;
         alternatives.clear();
         actions.clear();
@@ -1052,6 +1164,9 @@ fn plan_module_import(
         stage2_heap_reset(retained);
         if let Option::Some(c) = candidates.try_get(i) {
             if !test_only && c.tier == PackageSugarTier::DevDep {
+                continue;
+            }
+            if !standard_range_sugar(in c) && !candidate_may_match(in source.as_slice(), in c) {
                 continue;
             }
             let Option::Some(reverse_work) = candidate_reverse_work(
@@ -1144,7 +1259,7 @@ fn plan_module_import(
                     if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
                         continue;
                     }
-                    let tier = rank(c.tier);
+                    let tier = candidate_rank(c.tier, in c.import_path.as_slice());
                     let savings = m.original_cost -% m.replacement_cost;
                     // An inner fold finishes before its enclosing fold, or
                     // starts later when both end at the same block boundary.
@@ -1523,7 +1638,7 @@ test {
             in "sugar local: stmt { rule (local $c:expr $b:block) => { if !$c $b } } fn f(ok: bool) { "
                 .as_bytes()
         );
-        for _ in 0..33 {
+        for _ in 0..OVER_REVERSE_MATCH_LIMIT {
             source.extend(in "if !ok { action(); } ".as_bytes());
         }
         source.extend(in "}".as_bytes());

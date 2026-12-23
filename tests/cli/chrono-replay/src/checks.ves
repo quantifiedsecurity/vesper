@@ -1,0 +1,114 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/blackbox::Captured;
+use self::capture::{Input, Target, run};
+
+const TIMELINE: Str = "--timeline\0--watch\00xab\0--lineage\01\0";
+const BEFORE: Str = "--watch\00xab\0--before\05\0";
+const VERIFIED: Str = "bundle verified: records 1..8 (7 retained, 0 evicted), 1 snapshot(s)";
+const PLAYED: Str = "replayed 7 record(s) from the initial state; transcript ";
+const WATCH: Str = "watch 0xab: last write before seq 8 at seq 5";
+const EARLIER: Str = "last write before seq 5 at seq 2";
+const COMPLETE: Str = "obligations: 0 open, 0 leaked, lineage complete";
+const LINEAGE: Str = "lineage 1: obligation 1";
+const AUTHENTICATION: Str = "Bundle(Authentication)";
+const LEAKED: Str = "obligations: 0 open, 1 leaked";
+const OBLIGATION: Str = "replay: 1 obligation(s) leaked: [1]";
+const DAP: Str = "--dap\0";
+const INVALID_REQUEST: Str = "Lens DAP request";
+const TRUNCATED: Str = "Content-Length: 40\r\n\r\n{}";
+const DUPLICATE: Str = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+const EMPTY: Str = "Content-Length: 2\r\n\r\n{}";
+
+fn has(in output: Captured, in expected: Str) -> bool {
+    find(in output.stdout_bytes.as_slice(), in expected.as_bytes()) != Option::None
+        || find(in output.stderr_bytes.as_slice(), in expected.as_bytes()) != Option::None
+}
+
+pub fn queries(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let timeline = match run(in t, Input::Valid, in TIMELINE, in "", true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let earlier = match run(in t, Input::Valid, in BEFORE, in "", true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    has(in timeline, in VERIFIED)
+        && has(in timeline, in PLAYED)
+        && has(in timeline, in "inout-write")
+        && has(in timeline, in " digest ")
+        && has(in timeline, in WATCH)
+        && has(in timeline, in "fiber 2")
+        && has(in timeline, in COMPLETE)
+        && has(in timeline, in LINEAGE)
+        && has(in timeline, in "UnpackDischarge")
+        && has(in earlier, in EARLIER)
+}
+
+fn accepted(in t: Target, input: Input) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in t, input, in "", in "", true) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn repeatable(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let first = match run(in t, Input::Valid, in "", in "", true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let second = match run(in t, Input::Valid, in "", in "", true) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    !first.stdout_bytes.is_empty()
+        && first.stdout_bytes.len() == second.stdout_bytes.len()
+        && starts_with(in first.stdout_bytes.as_slice(), in second.stdout_bytes.as_slice())
+        && accepted(in t, Input::RawKey)
+        && accepted(in t, Input::TextKey)
+}
+
+fn rejects(in t: Target, input: Input, in flags: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in t, input, in flags, in "", false) {
+        Option::Some(output) => has(in output, in expected),
+        Option::None => false,
+    }
+}
+
+pub fn integrity(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let leak = match run(in t, Input::Leaked, in "", in "", false) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    rejects(in t, Input::WrongKey, in "", in AUTHENTICATION)
+        && rejects(in t, Input::Altered, in "", in AUTHENTICATION)
+        && has(in leak, in LEAKED)
+        && has(in leak, in OBLIGATION)
+}
+
+pub fn usage(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    rejects(in t, Input::Missing, in "", in "missing bundle")
+        && rejects(in t, Input::NoKey, in "", in "replay requires --key")
+        && rejects(in t, Input::Valid, in "--dap\0--timeline\0", in "--dap cannot be combined")
+        && rejects(in t, Input::ShortKey, in "", in "64 hex digits")
+        && rejects(in t, Input::Valid, in "--before\03\0", in "--before requires --watch")
+        && rejects(in t, Input::Valid, in "--watch\00x99\0", in "watch 0x99")
+        && rejects(in t, Input::Valid, in "--lineage\042\0", in "lineage 42")
+        && rejects(in t, Input::NoKey, in "--nope\0", in "unknown replay option")
+}
+
+fn silent(in t: Target, input: Input, in frame: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in t, input, in DAP, in frame, false) {
+        Option::Some(output) => output.stdout_bytes.is_empty() && has(in output, in expected),
+        Option::None => false,
+    }
+}
+
+pub fn invalid(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    silent(in t, Input::WrongKey, in "", in AUTHENTICATION)
+        && silent(in t, Input::Valid, in TRUNCATED, in INVALID_REQUEST)
+        && silent(in t, Input::Valid, in DUPLICATE, in INVALID_REQUEST)
+        && silent(in t, Input::Valid, in EMPTY, in INVALID_REQUEST)
+}

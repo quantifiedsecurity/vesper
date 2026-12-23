@@ -18,7 +18,6 @@ use self::module::{
     MEMORY_IMPORT,
     MemberExport,
     Module,
-    NO_START,
     Scope,
     StorageExports,
     TABLE_KIND,
@@ -30,13 +29,14 @@ use self::module::{
     read_linked,
     same,
     subtype,
+    translated,
     type_map,
 };
 use self::validate::{append_callbacks, attached_global};
 
 pub struct Attachment {
     id: u64,
-    start: u64,
+    start: Option[u64],
     exports: ChunkSeq[MemberExport],
 }
 
@@ -154,14 +154,14 @@ fn member_exports(
     );
     for i in 0..guest.storage_exports.tag_info.len() {
         if let Option::Some(mut tag) = guest.storage_exports.tag_info.try_get(i) {
-            tag.signature = mapped.try_get(tag.signature).unwrap_or(NO_START);
+            tag.signature = translated(in mapped.as_slice(), tag.signature);
             tags.push(tag);
         }
     }
     for i in 0..guest.storage_exports.tags.len() {
         if let Option::Some(mut symbol) = guest.storage_exports.tags.try_get(i) {
             if let Option::Some(tag) = tags.try_get(symbol.kind) {
-                if tag.signature == NO_START {
+                if tag.signature.is_none() {
                     return Fail::raise(LINK_ERROR);
                 }
             }
@@ -172,16 +172,17 @@ fn member_exports(
     let mut next = owner.module.tables.len();
     for i in 0..guest.tables.len() {
         if let Option::Some(t) = guest.tables.try_get(i) {
-            let slot = if t.owner == NO_START {
-                next = next +% 1;
-                next -% 1
-            } else {
-                t.owner
+            let slot = match t.owner {
+                Option::Some(owner) => owner,
+                Option::None => {
+                    next = next +% 1;
+                    next -% 1
+                }
             };
             for j in 0..guest.storage_exports.tables.len() {
                 if let Option::Some(mut symbol) = guest.storage_exports.tables.try_get(j) {
                     if symbol.kind == i {
-                        if t.owner == NO_START {
+                        if t.owner.is_none() {
                             let mut exported = t;
                             exported.kind = mapped_kind(t.kind, t.kind, in mapped.as_slice());
                             tables.try_set(i, exported);
@@ -225,7 +226,7 @@ fn check_tables(in guest: Module, in live: Tables) eff [Fail[u64]] {
             if !subtype(t.kind, FUNCREF) && !subtype(t.kind, EXTERNREF) {
                 return Fail::raise(LINK_ERROR);
             }
-            if t.owner == NO_START {
+            if t.owner.is_none() {
                 slots = slots +% 1;
                 entries = entries +% t.size;
             }
@@ -246,14 +247,16 @@ fn install_tables(
     for i in 0..tables.len() {
         if let Option::Some(mut t) = tables.try_get(i) {
             let start = t.pos;
-            let private = t.owner == NO_START;
+            let private = t.owner.is_none();
             if private {
                 t.pos = live.elements.len();
                 live.slots.push(t);
                 declarations.push(t);
                 live.live = live.live +% t.size;
-            } else if let Option::Some(shared) = live.slots.try_get(t.owner) {
-                t.pos = shared.pos;
+            } else if let Option::Some(owner) = t.owner {
+                if let Option::Some(shared) = live.slots.try_get(owner) {
+                    t.pos = shared.pos;
+                }
             }
             for j in 0..t.size {
                 let raw = guest.elements.try_get(start +% j).unwrap_or(0);
@@ -349,7 +352,7 @@ pub fn attach(
     );
     let first = owner.module.functions.len();
     let base = owner.module.globals.len();
-    if (!startup && (guest.start != NO_START || guest.imported_memory))
+    if (!startup && (guest.start.is_some() || guest.imported_memory))
         || base +% guest.globals.len() > MAX_GLOBALS
         || supplied.tag_info.len() +% guest.storage_exports.tag_info.len() > MAX_TYPES
     {
@@ -406,10 +409,9 @@ pub fn attach(
     write_data(in owner.source.as_slice(), in guest, inout mem, inout owner.storage.bank);
     // Each attached binary occupies a disjoint range in the source.
     // Its starting offset is stable as later modules are appended.
-    let start = if guest.start == NO_START {
-        NO_START
-    } else {
-        first +% guest.start
+    let start = match guest.start {
+        Option::Some(at) => Option::Some(first +% at),
+        Option::None => Option::None,
     };
     Attachment { id: range.pos, start, exports }
 }

@@ -1,0 +1,94 @@
+// Load the emitted document into an independent, zero-trust Lean session.
+use @vesper-std/bytes::ascii::OPEN_BRACE;
+use @vesper-std/fs::{IoError, write};
+use @vesper-test/blackbox::Captured;
+use @vesper-test/lean-audit::names::blank;
+use self::audit_invocations::SORRY;
+use self::format_report::{COMMENTS, EMIT, PROJECTION, accepted};
+use self::proof_fields::join;
+use self::proof_io::{Runner, arguments, exited, ok, push};
+use self::proof_sources::source;
+use self::verify_tools::{OUTPUT, SOURCE, TRUST, count, has, run, unchanged};
+
+const MODEL_FILE: Str = "lean/StylusAndLintSafety.lean";
+const MODEL: Str = "StylusAndLintSafety.lean";
+const MODEL_OBJECT: Str = "StylusAndLintSafety.olean";
+const WITNESS: Str = "Witness.lean";
+const WITNESS_OBJECT: Str = "Witness.olean";
+const INSPECT: Str = "Inspect.lean";
+const NEGATIVE: Str = "NoInjection.lean";
+const INJECTION: Str = "import Witness\n#check injected\n";
+const PRELUDE: Str = "import Witness\n#check ";
+const PRINT: Str = "\n#print axioms ";
+const FREE: Str = "does not depend on any axioms";
+const PAIR: u64 = 2;
+const GENERATED: Str = "Vesper.StylusGenerated";
+const QUOTED: Str = "«Vesper».«StylusGenerated»";
+const COMMENT_THEOREM: Str = "comments_preserved";
+const NO_OBJECT: Str = "";
+
+fn independent(
+    in config: Runner,
+    in name: Str,
+    in object: Str,
+    in data: Slice[u8],
+) -> Option[Captured] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in config.objects.as_str(), in name);
+    write(in path.as_str(), in data);
+    let mut args = arguments();
+    push(inout args, in TRUST);
+    if !object.is_empty() {
+        push(inout args, in OUTPUT);
+        push(inout args, in object);
+    }
+    push(inout args, in name);
+    run(in config, in args, true)
+}
+
+fn theorem(in witness: Slice[u8]) -> bool {
+    if !has(in witness, in COMMENT_THEOREM)
+        || !(has(in witness, in GENERATED) || has(in witness, in QUOTED))
+    {
+        return false;
+    }
+    for byte in witness {
+        if !blank(byte) {
+            return byte != OPEN_BRACE;
+        }
+    }
+    false
+}
+
+pub fn hostile(in config: Runner, in repo: Str, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let witness = accepted(in config, in data, in EMIT)?;
+    if !theorem(in witness.as_slice()) {
+        return Option::None;
+    }
+    let model = source(in join(in repo, in MODEL_FILE).as_str())?;
+    let base = independent(in config, in MODEL, in MODEL_OBJECT, in model.as_slice())?;
+    if !ok(in base) {
+        return Option::None;
+    }
+    let compiled = independent(in config, in WITNESS, in WITNESS_OBJECT, in witness.as_slice())?;
+    if !ok(in compiled) {
+        return Option::None;
+    }
+    let mut script = String::new();
+    script.push_str(in PRELUDE);
+    script.push_str(in COMMENTS);
+    script.push_str(in PRINT);
+    script.push_str(in COMMENTS);
+    script.push_str(in PRINT);
+    script.push_str(in PROJECTION);
+    script.push_str(in "\n");
+    let report = independent(in config, in INSPECT, in NO_OBJECT, in script.as_bytes())?;
+    let test = independent(in config, in NEGATIVE, in NO_OBJECT, in INJECTION.as_bytes())?;
+    Option::Some(
+        ok(in report)
+            && count(in report.stdout_bytes.as_slice(), in FREE) == PAIR
+            && !has(in report.stdout_bytes.as_slice(), in SORRY)
+            && exited(in test, 1)
+            && unchanged(in config, in SOURCE, in data)
+    )
+}

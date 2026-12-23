@@ -2,16 +2,21 @@ use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_bang,
     k_block_comment,
+    k_colon_colon,
     k_comment,
+    k_dot,
     k_else,
     k_eq,
     k_if,
     k_l_brace,
+    k_l_bracket,
     k_l_paren,
     k_let,
     k_lower,
+    k_question,
     k_r_brace,
     k_semi,
+    k_upper,
 };
 use @vesper/front::lex::lex_raw;
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
@@ -26,13 +31,11 @@ const BINDER: Str = "__vesper_reverse_ensure_failure";
 fn spellings_equal(in fragment: ChunkSeq[u8], in expected: Str) -> bool {
     let mut reference = ChunkSeq::new[u8]();
     reference.extend(in expected.as_bytes());
-    let left = match reverse_tokens(in fragment) {
-        Option::Some(value) => value,
-        Option::None => return false,
+    let Option::Some(left) = reverse_tokens(in fragment) else {
+        return false;
     };
-    let right = match reverse_tokens(in reference) {
-        Option::Some(value) => value,
-        Option::None => return false,
+    let Option::Some(right) = reverse_tokens(in reference) else {
+        return false;
     };
     if len(in left) != len(in right) {
         return false;
@@ -136,6 +139,63 @@ fn raise_arguments(
     Option::Some((tok_s(in tokens, lo), tok_e(in tokens, sub(hi, 1))))
 }
 
+fn negated_condition_bounds(in tokens: Toks, condition: u64, end: u64) -> Option[(u64, u64, u64)] {
+    if condition >= end {
+        return Option::None;
+    }
+    let first_kind = kind(in tokens, condition);
+    if first_kind == k_l_paren() {
+        let then_block = tree_end(in tokens, condition);
+        if then_block <= inc(inc(condition))
+            || then_block >= end
+            || kind(in tokens, then_block) != k_l_brace()
+        {
+            return Option::None;
+        }
+        return Option::Some((inc(condition), sub(then_block, 1), then_block));
+    }
+    if first_kind != k_lower() && first_kind != k_upper() {
+        return Option::None;
+    }
+    let mut cur = inc(condition);
+    while cur < end {
+        let k = kind(in tokens, cur);
+        if k == k_l_paren() || k == k_l_bracket() {
+            let next = tree_end(in tokens, cur);
+            if next <= cur {
+                return Option::None;
+            }
+            cur = next;
+        } else if k == k_colon_colon() || k == k_dot() {
+            let next = inc(cur);
+            if next >= end {
+                return Option::None;
+            }
+            let nk = kind(in tokens, next);
+            if nk == k_lower() || nk == k_upper() {
+                cur = inc(next);
+            } else if k == k_colon_colon() && nk == k_l_bracket() {
+                let after = tree_end(in tokens, next);
+                if after <= next {
+                    return Option::None;
+                }
+                cur = after;
+            } else {
+                return Option::None;
+            }
+        } else if k == k_question() {
+            cur = inc(cur);
+        } else {
+            break;
+        }
+    }
+    if cur > condition && cur < end && kind(in tokens, cur) == k_l_brace() {
+        Option::Some((condition, cur, cur))
+    } else {
+        Option::None
+    }
+}
+
 pub fn ensure_fold(
     in source: ChunkSeq[u8],
     in tokens: Toks,
@@ -152,19 +212,31 @@ pub fn ensure_fold(
     if direct && !negated {
         return Option::None;
     }
-    let condition = if negated { inc(test) } else { test };
-    let mut then_block = condition;
+    let mut condition_start = test;
+    let mut condition_end = test;
+    let mut then_block = test;
     if negated {
-        if kind(in tokens, condition) != k_l_paren() {
-            return Option::None;
-        }
-        then_block = tree_end(in tokens, condition);
+        let (lo, hi, block) = negated_condition_bounds(in tokens, inc(test), end)?;
+        condition_start = lo;
+        condition_end = hi;
+        then_block = block;
     } else {
         while then_block < end && kind(in tokens, then_block) != k_l_brace() {
             then_block = tree_end(in tokens, then_block);
         }
+        if then_block <= test || then_block >= end || kind(in tokens, then_block) != k_l_brace() {
+            return Option::None;
+        }
+        let grouped = kind(in tokens, test) == k_l_paren()
+            && tree_end(in tokens, test) == then_block;
+        condition_start = if grouped { inc(test) } else { test };
+        condition_end = if grouped {
+            sub(then_block, 1)
+        } else {
+            then_block
+        };
     }
-    if then_block <= condition || then_block >= end || kind(in tokens, then_block) != k_l_brace() {
+    if condition_start >= condition_end {
         return Option::None;
     }
     let else_token = tree_end(in tokens, then_block);
@@ -184,21 +256,7 @@ pub fn ensure_fold(
     if direct && kind(in tokens, inc(failure)) == k_let() {
         return Option::None;
     }
-    let (error_lo, error_hi) = match raise_arguments(in source, in tokens, failure, failure_end) {
-        Option::Some(bounds) => bounds,
-        Option::None => return Option::None,
-    };
-    let grouped = kind(in tokens, condition) == k_l_paren()
-        && tree_end(in tokens, condition) == then_block;
-    let condition_start = if grouped { inc(condition) } else { condition };
-    let condition_end = if grouped {
-        sub(then_block, 1)
-    } else {
-        then_block
-    };
-    if condition_start >= condition_end {
-        return Option::None;
-    }
+    let (error_lo, error_hi) = raise_arguments(in source, in tokens, failure, failure_end)?;
     let cond = source[tok_s(in tokens, condition_start)..tok_e(in tokens, sub(condition_end, 1))];
     let error = source[error_lo..error_hi];
     let rest = source[tok_e(in tokens, tail)..tok_s(in tokens, sub(tail_end, 1))];
@@ -216,17 +274,10 @@ pub fn ensure_statement_fold(
 ) -> Option[TailFold] {
     let bang = inc(first);
     let condition = inc(bang);
-    if condition >= end
-        || kind(in tokens, first) != k_if()
-        || kind(in tokens, bang) != k_bang()
-        || kind(in tokens, condition) != k_l_paren()
-    {
+    if condition >= end || kind(in tokens, first) != k_if() || kind(in tokens, bang) != k_bang() {
         return Option::None;
     }
-    let failure = tree_end(in tokens, condition);
-    if failure >= end || failure <= inc(inc(condition)) || kind(in tokens, failure) != k_l_brace() {
-        return Option::None;
-    }
+    let (cond_start, cond_end, failure) = negated_condition_bounds(in tokens, condition, end)?;
     let failure_end = tree_end(in tokens, failure);
     if failure_end >= end || kind(in tokens, failure_end) == k_else() {
         return Option::None;
@@ -239,10 +290,7 @@ pub fn ensure_statement_fold(
     if inc(last) >= end {
         return Option::None;
     }
-    let (error_lo, error_hi) = match raise_arguments(in source, in tokens, failure, failure_end) {
-        Option::Some(bounds) => bounds,
-        Option::None => return Option::None,
-    };
+    let (error_lo, error_hi) = raise_arguments(in source, in tokens, failure, failure_end)?;
     let head_end = tok_e(in tokens, last);
     let mut diagnostics = diags_new();
     let authored = lex_raw(in source[tok_s(in tokens, first)..head_end], inout diagnostics);
@@ -254,7 +302,7 @@ pub fn ensure_statement_fold(
     let tail_end = tok_s(in tokens, end);
     Option::Some(build(
         in name,
-        in source[tok_s(in tokens, inc(condition))..tok_e(in tokens, sub(failure, 2))],
+        in source[tok_s(in tokens, cond_start)..tok_e(in tokens, sub(cond_end, 1))],
         in source[error_lo..error_hi],
         in source[head_end..tail_end],
         tail_end,

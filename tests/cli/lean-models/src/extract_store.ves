@@ -1,0 +1,96 @@
+// A cache hit still requires a readable, intact object and derivation.
+// Work entirely in the per-test store and compare each rejected file.
+use @vesper-std/bytes::ascii::{DIGIT_NINE, DIGIT_ZERO, LOWER_A};
+use @vesper-std/bytes::views::strip_prefix;
+use @vesper-std/fs::{IoError, exists, kind_dir, kind_file, read, remove_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+use self::extract_fields::rejected;
+use self::format_report::verify;
+use self::proof_fields::{HEX_LENGTH, join};
+use self::proof_io::{Arguments, Runner};
+
+pub const CHECK_STORE: Str = "check_store";
+const PREFIX: Str = "b3v1:artifact:blob:";
+const BLOBS: Str = "objects/v1/artifact/blob";
+const DERIVATIONS: Str = "derivations/v1";
+const SHARD_DIGITS: u64 = 2;
+const LOWER_F: u8 = b'f';
+const STORE_STAGE: Str = "store";
+
+fn object_path(in directory: Str, in id: Str) -> Option[String] {
+    let start = strip_prefix(in id.as_bytes(), in PREFIX.as_bytes())?;
+    let bytes = id.as_bytes();
+    let hash = bytes[start..bytes.len()];
+    if hash.len() != HEX_LENGTH {
+        return Option::None;
+    }
+    for byte in hash {
+        if !(byte >= DIGIT_ZERO && byte <= DIGIT_NINE) && !(byte >= LOWER_A && byte <= LOWER_F) {
+            return Option::None;
+        }
+    }
+    let shard = String::from_utf8(in hash[0..SHARD_DIGITS])?;
+    let hex = String::from_utf8(in hash)?;
+    let objects = join(in directory, in BLOBS);
+    let folder = join(in objects.as_str(), in shard.as_str());
+    Option::Some(join(in folder.as_str(), in hex.as_str()))
+}
+
+fn only(in directory: Str, kind: u32) -> Option[String] eff [Ffi[StdFs], Fail[IoError]] {
+    let files = list_dir(in directory);
+    if entry_count(in files) != 1 || entry_kind(in files, 0) != kind {
+        return Option::None;
+    }
+    let leaf = entry_path(in files, 0)?;
+    Option::Some(join(in directory, in leaf.as_str()))
+}
+
+fn denied(in config: Runner, in args: Arguments, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = verify(in config, in data, in args)?;
+    Option::Some(rejected(in output, in STORE_STAGE))
+}
+
+pub fn incomplete(
+    in config: Runner,
+    in args: Arguments,
+    in data: Slice[u8],
+    in dir: Str,
+    in id: Str,
+) -> Option[bool] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let store = join(in config.objects.as_str(), in dir);
+    let artifact = object_path(in store.as_str(), in id)?;
+    let original = read(in artifact.as_str());
+    let mut changed = read(in artifact.as_str());
+    let first = changed.try_get(0)?;
+    if !changed.try_set(0, first ^ 1) {
+        return Option::None;
+    }
+    write(in artifact.as_str(), in changed.as_slice());
+    if !denied(in config, in args, in data)? {
+        return Option::None;
+    }
+    let observed = read(in artifact.as_str());
+    if !observed.as_slice().eq(in changed.as_slice()) {
+        return Option::None;
+    }
+    remove_file(in artifact.as_str());
+    if !denied(in config, in args, in data)? || exists(in artifact.as_str()) {
+        return Option::None;
+    }
+    write(in artifact.as_str(), in original.as_slice());
+    let records = join(in store.as_str(), in DERIVATIONS);
+    let shard = only(in records.as_str(), kind_dir())?;
+    let record = only(in shard.as_str(), kind_file())?;
+    let saved = read(in record.as_str());
+    if saved.is_empty() {
+        return Option::None;
+    }
+    write(in record.as_str(), in "".as_bytes());
+    if !denied(in config, in args, in data)? {
+        return Option::None;
+    }
+    let after = read(in record.as_str());
+    write(in record.as_str(), in saved.as_slice());
+    Option::Some(after.is_empty())
+}

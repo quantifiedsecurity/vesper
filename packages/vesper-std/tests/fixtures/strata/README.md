@@ -6,7 +6,7 @@ trace and produces exactly the recorded result for every line.
 
 The Vesper implementations in `@vesper-std/collections` (`CacheBTree` and
 `RadixSeq`) are checked against these traces by `packages/vesper-std/tests` and
-`crates/vesper-cli-tests/tests/std_models.rs`. The traces are fixed data: the
+`tests/cli/std-models`. The traces are fixed data: the
 oracle for the ordered-map traces is `BTreeMap<u64, u64>` in canonical order.
 
 Format: one operation per line, `OP ARGS => RESULT`. `#` lines are comments.

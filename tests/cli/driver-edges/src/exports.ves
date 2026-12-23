@@ -1,0 +1,172 @@
+// The binding and interface must agree on the value of every exported scalar.
+// Compare signed and unsigned JSON integers without a floating point conversion.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, read, write, write_stderr};
+use @vesper-test/blackbox::{discard, run};
+use @vesper/json-doc::json::{
+    BOOL,
+    Doc,
+    NONE,
+    NUMBER,
+    failed,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+    unique_field,
+};
+use self::{BUILD, ELF, OUTPUT, REFUSED, TARGET, arg, command, exited, join};
+
+const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+const ABI: Str = "vesper.native.export-abi/2";
+const INTERFACE: Str = "consts.json";
+const BINDING: Str = "binding.rs";
+const INPUT: Str = "consts.ves";
+const BAD_INPUT: Str = "bad_const.ves";
+const OBJECT: Str = "consts.o";
+const BAD_OBJECT: Str = "bad_const.o";
+const LIB: Str = "--lib";
+const LIB_NAME: Str = "--lib-name";
+const INTERFACE_FLAG: Str = "--interface";
+const BINDING_FLAG: Str = "--rust-binding";
+const SCALAR_LIBRARY: Str = "consts";
+const PAIR_LIBRARY: Str = "badconst";
+const COUNT: u64 = 9;
+const ABI_FIELD: Str = "abi";
+const CONSTANTS: Str = "constants";
+const NAME: Str = "name";
+const VALUE: Str = "value";
+const BINDING_FIELD: Str = "binding";
+const EXTERN_STUB: Str = "fn vesper_consts_MASK_U64";
+const BAD_NAME: Str = "cannot export 'BAD_PAIR'";
+const BAD_KIND: Str = "cannot be emitted as a folded scalar pub const in export-abi/2";
+
+fn same_scalar(in expected: Doc, want: u64, in doc: Doc, got: u64) -> bool {
+    let tag = kind(in expected, want);
+    if tag != kind(in doc, got) {
+        return false;
+    }
+    if tag == BOOL {
+        return is_true(in expected, want) == is_true(in doc, got);
+    }
+    if tag != NUMBER {
+        return false;
+    }
+    if let Option::Some(unsigned) = u64_value(in expected, want) {
+        return u64_value(in doc, got) == Option::Some(unsigned);
+    }
+    if let Option::Some(signed) = i64_value(in expected, want) {
+        return i64_value(in doc, got) == Option::Some(signed);
+    }
+    false
+}
+
+fn constant(in doc: Doc, rows: u64, in name: Slice[u8]) -> u64 {
+    let mut found = NONE;
+    for i in 0..items(in doc, rows) {
+        let row = item(in doc, rows, i);
+        if str_is(in doc, unique_field(in doc, row, in NAME), in name) {
+            if found != NONE {
+                return NONE;
+            }
+            found = unique_field(in doc, row, in VALUE);
+        }
+    }
+    found
+}
+
+fn check_exports(in dir: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let obj = read(in join(in dir, in OBJECT).as_str());
+    let binding = read(in join(in dir, in BINDING).as_str());
+    let bytes = read(in join(in dir, in INTERFACE).as_str());
+    let doc = parse(in bytes.as_slice());
+    let expected = parse(in include_str("data/constants.golden").as_bytes());
+    if !starts_with(in obj.as_slice(), in ELF.as_bytes())
+        || find(in binding.as_slice(), in EXTERN_STUB.as_bytes()).is_some()
+        || failed(in doc)
+        || failed(in expected)
+        || !str_is(in doc, unique_field(in doc, root(in doc), in ABI_FIELD), in ABI.as_bytes())
+    {
+        return false;
+    }
+    let rows = unique_field(in doc, root(in doc), in CONSTANTS);
+    if items(in doc, rows) != COUNT || items(in expected, root(in expected)) != COUNT {
+        return false;
+    }
+    for i in 0..COUNT {
+        let row = item(in expected, root(in expected), i);
+        let (a, b) = string_span(in expected, unique_field(in expected, row, in NAME));
+        let (c, d) = string_span(in expected, unique_field(in expected, row, in BINDING_FIELD));
+        let got = constant(in doc, rows, in expected.pool[a..b]);
+        if a == b
+            || c == d
+            || find(in binding.as_slice(), in expected.pool[c..d]).is_none()
+            || !same_scalar(in expected, unique_field(in expected, row, in VALUE), in doc, got)
+        {
+            write_stderr(in expected.pool[a..b]);
+            return false;
+        }
+    }
+    true
+}
+
+fn build(in compiler: Str, in dir: Str, scalar: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let input = if scalar { INPUT } else { BAD_INPUT };
+    let source = if scalar {
+        include_str("data/scalars.in")
+    } else {
+        include_str("data/pair.in")
+    };
+    write(in join(in dir, in input).as_str(), in source.as_bytes());
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let name = if scalar { SCALAR_LIBRARY } else { PAIR_LIBRARY };
+    let object = if scalar { OBJECT } else { BAD_OBJECT };
+    if !arg(inout spec, in BUILD)
+        || !arg(inout spec, in LIB)
+        || !arg(inout spec, in LIB_NAME)
+        || !arg(inout spec, in name)
+        || !arg(inout spec, in TARGET)
+        || !arg(inout spec, in X86_LINUX)
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in object)
+        || (scalar
+            && (!arg(inout spec, in INTERFACE_FLAG)
+                || !arg(inout spec, in INTERFACE)
+                || !arg(inout spec, in BINDING_FLAG)
+                || !arg(inout spec, in BINDING)))
+        || !arg(inout spec, in input)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let valid = if scalar {
+        exited(in output, 0) && check_exports(in dir)
+    } else {
+        exited(in output, REFUSED)
+            && find(in output.stderr_bytes.as_slice(), in BAD_NAME.as_bytes()).is_some()
+            && find(in output.stderr_bytes.as_slice(), in BAD_KIND.as_bytes()).is_some()
+    };
+    if !valid {
+        write_stderr(in output.stderr_bytes.as_slice());
+    }
+    valid
+}
+
+pub fn export_constants(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    build(in compiler, in dir, true) && build(in compiler, in dir, false)
+}

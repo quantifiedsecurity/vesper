@@ -1,0 +1,121 @@
+// Keep the document open over a real, different on-disk document.
+// Each URI uses a fixed-width directory so the Content-Length fields in
+// both directions still count the exact UTF-8 bytes on the wire.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fmt::write_hex_u64;
+use @vesper-std/fs::{IoError, create_dir_all, read, write};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{inputs_match, replay_range, selected_compiler};
+use @vesper-test/golden::{call_count, index};
+
+const REPO: Str = "VESPER_REPO";
+const COMPILER: Str = "VESPER";
+const NAVIGATION_BINARY: Str = "VESPER_DOC_NAVIGATION_BINARY";
+const SLOT: Str = "/tmp/vesper-doc-navigation-000000-0";
+const PARENT: Str = "/tmp";
+const PADDING: Str = "x";
+const SOURCE: Str = "/original-🦀.ves";
+const DISK: Str = "fn on_disk() -> i64 { 99 } fn main() -> i64 { on_disk() }\n";
+const HEX_WIDTH: u64 = 2;
+const SESSIONS: u64 = 8;
+const INPUTS: u64 = 3;
+const FAILED: u64 = 1;
+
+fn hex_path(in value: Str) -> ChunkSeq[u8] {
+    let mut encoded = ChunkSeq::new[u8]();
+    for i in 0..value.len() {
+        write_hex_u64(
+            inout encoded,
+            widen_u64(value.as_bytes().try_get(i).unwrap_or(0)),
+            HEX_WIDTH,
+        );
+    }
+    encoded
+}
+
+fn frames(in directory: Str) -> ChunkSeq[u8] {
+    let needle = hex_path(in SLOT);
+    let replacement = hex_path(in directory);
+    let data = include_str("data/navigation.calls").as_bytes();
+    let mut result = ChunkSeq::new[u8]();
+    let mut start = 0;
+    loop {
+        let offset = match find(in data[start..data.len()], in needle.as_slice()) {
+            Option::Some(at) => start +% at,
+            Option::None => data.len(),
+        };
+        for i in start..offset {
+            result.push(data.try_get(i).unwrap_or(0));
+        }
+        if offset == data.len() {
+            break;
+        }
+        for i in 0..replacement.len() {
+            result.push(replacement.try_get(i).unwrap_or(0));
+        }
+        start = offset +% needle.len();
+    }
+    result
+}
+
+fn sessions(in compiler: Str, in repo: Str, in scratch: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut directory = String::new();
+    directory.push_str(in scratch);
+    directory.push_str(in "/");
+    if directory.len() >= SLOT.len() {
+        return false;
+    }
+    while directory.len() < SLOT.len() {
+        directory.push_str(in PADDING);
+    }
+    create_dir_all(in directory.as_str());
+    let rows = frames(in directory.as_str());
+    directory.push_str(in SOURCE);
+    write(in directory.as_str(), in DISK.as_bytes());
+    let ix = index(in rows.as_slice());
+    if call_count(in ix) != SESSIONS {
+        return false;
+    }
+    for i in 0..SESSIONS {
+        if !replay_range(in compiler, in repo, in rows.as_slice(), i, i + 1) {
+            return false;
+        }
+        let after = read(in directory.as_str());
+        if !after.as_slice().eq(in DISK.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let fallback = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if !inputs_match(in repo.as_str(), include_str("data/inputs.calls").as_bytes(), INPUTS) {
+        return FAILED;
+    }
+    let compiler = selected_compiler(in fallback.as_str(), in NAVIGATION_BINARY);
+    let scratch = match open(in PARENT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let directory = path(in scratch);
+    let matched = handle Fail[IoError] in {
+        sessions(in compiler.as_str(), in repo.as_str(), in directory.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) != Result::Ok(()) || !matched {
+        return FAILED;
+    }
+    0
+}

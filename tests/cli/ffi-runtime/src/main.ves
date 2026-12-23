@@ -1,0 +1,485 @@
+// Set VESPER_FFI_CASE to the package name or backend to exercise a
+// specific native or evaluator path, including opt-in cases.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_linux, var};
+use @vesper-std/fs::{IoError, copy, create_dir_all, read, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SEARCH_PATH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const C_STANDARD: Str = "-std=c11";
+const DEFAULT_SOURCE: Str = "-D_DEFAULT_SOURCE";
+const WARNINGS: Str = "-Wall";
+const DENY_WARNINGS: Str = "-Werror";
+const OPTIMIZE: Str = "-O2";
+const COMPILE_ONLY: Str = "-c";
+const CREATE_INDEX: Str = "crs";
+const CC: Str = "cc";
+const AR: Str = "ar";
+
+const SELECTOR: Str = "VESPER_FFI_CASE";
+const BRIDGE: Str = "bridge";
+const MAPPING: Str = "foreign_memory";
+const ATOMICS: Str = "foreign_atomics";
+const AFFINE: Str = "affine_drops";
+const HANDLES: Str = "handles";
+const EVALUATOR: Str = "evaluator";
+const VERIFIED: Str = "verified";
+const WASM: Str = "wasm32-wasip2";
+const FIXTURES: Str = "/tests/ffi/";
+const SHARED: Str = "-shared";
+const PIC: Str = "-fPIC";
+const MANIFEST: Str = "/Loom.toml";
+const SYSTEM: Str = "/sys";
+const SOURCE_DIRECTORY: Str = "/src";
+const MAIN: Str = "/src/main.ves";
+const LIBRARY: Str = "/src/lib.ves";
+const XSK: Str = "/sys/xsk.vsys";
+const AEAD: Str = "/sys/aead.vsys";
+const STATIC_LINK: Str = "link = \"static\"";
+const DYNAMIC_LINK: Str = "link = \"dynamic\"";
+const TEST_BLOCK: Str = "\ntest {";
+const ENTRY: Str = "\npub fn main() -> u64 eff [Ffi[Aead]] {\n    paths()\n}\n";
+const EVALUATE: Str = "\ntest {\n    @test fn receives() -> bool eff [Ffi[Xsk]] { rx_3() == 0 }\n}\n";
+const FUEL: Str = "--fuel";
+const SEAL_FUEL: Str = "2000000000";
+const BACKEND: Str = "--codegen";
+const TARGET: Str = "--target";
+const BUILD: Str = "build";
+const TEST: Str = "test";
+const LINK: Str = "--link-search";
+const DESTINATION: Str = "-o";
+const OUTPUT: Str = "/case.bin";
+const OBJECT: Str = "fixture.o";
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const REPORT_AFFINE: Str = "tests: 12 passed, 0 failed";
+const REPORT_HANDLES: Str = "tests: 6 passed, 0 failed";
+const NO_EVALUATOR: Str = "foreign memory";
+const NO_VERIFIED: Str = ".vsys imports";
+const NO_WASM: Str = "Ffi$Aead";
+
+fn append(in base: Str, in suffix: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in suffix);
+    result
+}
+
+fn command(in program: Str, in dir: Str, in search: Str) -> Option[CommandSpec]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in SEARCH_PATH, in search) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    Option::Some(sink spec)
+}
+
+fn succeeds(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let result = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if !result.truncated && status.exited && status.code == 0 {
+            return true;
+        }
+    }
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn compile_library(
+    in package: Str,
+    in dir: Str,
+    in cc: Str,
+    in ar: Str,
+    in search: Str,
+    in name: Str,
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let shared = name == AFFINE || name == HANDLES || name == EVALUATOR;
+    let source = append(
+        in package,
+        in if name == BRIDGE {
+            "/c/bridge.c"
+        } else if name == ATOMICS {
+            "/c/ring.c"
+        } else if name == AFFINE {
+            "/c/res.c"
+        } else if name == HANDLES {
+            "/c/aead.c"
+        } else {
+            "/c/xsk.c"
+        },
+    );
+    let library = if name == BRIDGE {
+        "libvesper_bridge.a"
+    } else if name == ATOMICS {
+        "libvesper_ringatom.a"
+    } else if name == AFFINE {
+        "libvesper_res.so"
+    } else if name == HANDLES {
+        "libvesper_aead.so"
+    } else if name == EVALUATOR {
+        "libvesper_xsk.so"
+    } else {
+        "libvesper_xsk.a"
+    };
+    let mut build = match command(in cc, in dir, in search) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if !arg(inout build, in C_STANDARD)
+        || !arg(inout build, in DEFAULT_SOURCE)
+        || !arg(inout build, in WARNINGS)
+        || !arg(inout build, in DENY_WARNINGS)
+        || !arg(inout build, in OPTIMIZE)
+        || (shared && (!arg(inout build, in SHARED) || !arg(inout build, in PIC)))
+        || (!shared && !arg(inout build, in COMPILE_ONLY))
+        || !arg(inout build, in source.as_str())
+        || !arg(inout build, in DESTINATION)
+        || (shared && !arg(inout build, in library.as_str()))
+        || (!shared && !arg(inout build, in OBJECT))
+    {
+        discard(sink build);
+        return false;
+    }
+    if !succeeds(sink build) {
+        return false;
+    }
+    if shared {
+        return true;
+    }
+    let mut pack = match command(in ar, in dir, in search) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if add_arg(inout pack, in CREATE_INDEX) != Result::Ok(())
+        || add_arg(inout pack, in library.as_str()) != Result::Ok(())
+        || add_arg(inout pack, in OBJECT) != Result::Ok(())
+    {
+        discard(sink pack);
+        return false;
+    }
+    succeeds(sink pack)
+}
+
+fn extend(inout bytes: ChunkSeq[u8], in extra: Slice[u8]) {
+    for byte in extra {
+        bytes.push(byte);
+    }
+}
+
+fn portion(inout bytes: ChunkSeq[u8], in data: Slice[u8], first: u64, end: u64) {
+    let mut i = 0u64;
+    for byte in data {
+        if i >= first && i < end {
+            bytes.push(byte);
+        }
+        i = i +% 1;
+    }
+}
+
+fn project(in package: Str, in dir: Str, evaluator: bool) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in append(in dir, in SYSTEM).as_str());
+    create_dir_all(in append(in dir, in SOURCE_DIRECTORY).as_str());
+    let _ = copy(
+        in append(in package, in MANIFEST).as_str(),
+        in append(in dir, in MANIFEST).as_str(),
+    );
+    if evaluator {
+        let system = read(in append(in package, in XSK).as_str());
+        let at = match find(in system.as_slice(), in STATIC_LINK.as_bytes()) {
+            Option::Some(i) => i,
+            Option::None => return false,
+        };
+        let mut dynamic = ChunkSeq::new[u8]();
+        portion(inout dynamic, in system.as_slice(), 0, at);
+        extend(inout dynamic, in DYNAMIC_LINK.as_bytes());
+        portion(
+            inout dynamic,
+            in system.as_slice(),
+            at +% STATIC_LINK.as_bytes().len(),
+            system.len(),
+        );
+        write(in append(in dir, in XSK).as_str(), in dynamic.as_slice());
+        let mut source = read(in append(in package, in MAIN).as_str());
+        extend(inout source, in EVALUATE.as_bytes());
+        write(in append(in dir, in LIBRARY).as_str(), in source.as_slice());
+    } else {
+        let _ = copy(in append(in package, in AEAD).as_str(), in append(in dir, in AEAD).as_str());
+        let source = read(in append(in package, in LIBRARY).as_str());
+        let at = match find(in source.as_slice(), in TEST_BLOCK.as_bytes()) {
+            Option::Some(i) => i,
+            Option::None => return false,
+        };
+        let mut program = ChunkSeq::new[u8]();
+        portion(inout program, in source.as_slice(), 0, at);
+        extend(inout program, in ENTRY.as_bytes());
+        write(in append(in dir, in MAIN).as_str(), in program.as_slice());
+    }
+    true
+}
+
+fn accepted(in name: Str, code: i64, in output: Slice[u8], in error: Slice[u8]) -> bool {
+    if name == BRIDGE {
+        let expected = include_str("data/bridge.stdout");
+        return code == 0
+            && output.len() == expected.as_bytes().len()
+            && find(in output, in expected.as_bytes()) == Option::Some(0);
+    }
+    if name == MAPPING || name == ATOMICS {
+        return code == 0;
+    }
+    let mut all = ChunkSeq::new[u8]();
+    extend(inout all, in output);
+    extend(inout all, in error);
+    if name == HANDLES {
+        return code == 0 && find(in all.as_slice(), in REPORT_HANDLES.as_bytes()) != Option::None;
+    }
+    if name == AFFINE {
+        return code == 0 && find(in all.as_slice(), in REPORT_AFFINE.as_bytes()) != Option::None;
+    }
+    if code == 0 {
+        return false;
+    }
+    if name == EVALUATOR {
+        return find(in all.as_slice(), in NO_EVALUATOR.as_bytes()) != Option::None;
+    }
+    if name == VERIFIED {
+        return find(in all.as_slice(), in NO_VERIFIED.as_bytes()) != Option::None;
+    }
+    name == WASM && find(in all.as_slice(), in NO_WASM.as_bytes()) != Option::None
+}
+
+fn verify(sink spec: CommandSpec, in name: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let result = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if status.exited
+            && !result.truncated
+            && accepted(
+                in name,
+                status.code,
+                in result.stdout_bytes.as_slice(),
+                in result.stderr_bytes.as_slice(),
+            )
+        {
+            return true;
+        }
+    }
+    write_stderr(in result.stdout_bytes.as_slice());
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn arguments(
+    inout spec.{process}: CommandSpec,
+    in name: Str,
+    in package: Str,
+    in dir: Str,
+    in binary: Str,
+) -> bool {
+    if name == VERIFIED || name == WASM {
+        return arg(inout spec, in BUILD)
+            && arg(inout spec, in dir)
+            && ((name == VERIFIED && arg(inout spec, in BACKEND))
+                || (name == WASM && arg(inout spec, in TARGET)))
+            && arg(inout spec, in name)
+            && arg(inout spec, in DESTINATION)
+            && arg(inout spec, in binary);
+    }
+    if name == AFFINE || name == HANDLES || name == EVALUATOR {
+        return arg(inout spec, in TEST)
+            && ((name == EVALUATOR && arg(inout spec, in dir))
+                || (name != EVALUATOR && arg(inout spec, in package)))
+            && arg(inout spec, in LINK)
+            && arg(inout spec, in dir)
+            && (name != HANDLES || (arg(inout spec, in FUEL) && arg(inout spec, in SEAL_FUEL)));
+    }
+    arg(inout spec, in BUILD)
+        && arg(inout spec, in package)
+        && arg(inout spec, in DESTINATION)
+        && arg(inout spec, in binary)
+        && arg(inout spec, in LINK)
+        && arg(inout spec, in dir)
+}
+
+fn exercise(
+    in compiler: Str,
+    in package: Str,
+    in dir: Str,
+    in cc: Str,
+    in ar: Str,
+    in name: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let search = match var(in SEARCH_PATH) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let backend = name == VERIFIED || name == WASM;
+    if (backend || name == EVALUATOR) && !project(in package, in dir, name == EVALUATOR) {
+        return false;
+    }
+    if !backend && !compile_library(in package, in dir, in cc, in ar, in search.as_str(), in name) {
+        return false;
+    }
+    let binary = append(in dir, in OUTPUT);
+    let mut spec = match command(in compiler, in dir, in search.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !arguments(inout spec, in name, in package, in dir, in binary.as_str()) {
+        discard(sink spec);
+        return false;
+    }
+    if backend || name == EVALUATOR || name == HANDLES || name == AFFINE {
+        return verify(sink spec, in name);
+    }
+    if !succeeds(sink spec) {
+        return false;
+    }
+    let executable = match command(in binary.as_str(), in dir, in search.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    verify(sink executable, in name)
+}
+
+fn trial(in compiler: Str, in package: Str, in cc: Str, in ar: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let scratch = match open(in PARENT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        exercise(in compiler, in package, in dir.as_str(), in cc, in ar, in name)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && ok
+}
+
+fn selected(in compiler: Str, in repo: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let prefix = append(in repo, in FIXTURES);
+    let package = if name == EVALUATOR {
+        append(in prefix.as_str(), in MAPPING)
+    } else if name == VERIFIED || name == WASM {
+        append(in prefix.as_str(), in HANDLES)
+    } else if name == MAPPING
+        || name == ATOMICS
+        || name == BRIDGE
+        || name == HANDLES
+        || name == AFFINE
+    {
+        append(in prefix.as_str(), in name)
+    } else {
+        return false;
+    };
+    if name == VERIFIED || name == WASM {
+        return trial(in compiler, in package.as_str(), in CC, in AR, in name);
+    }
+    let optional = name != HANDLES && name != AFFINE;
+    let cc = match executable_on_path(in CC) {
+        Option::Some(value) => value,
+        Option::None => return optional,
+    };
+    if !optional {
+        return trial(in compiler, in package.as_str(), in cc.as_str(), in AR, in name);
+    }
+    let ar = match executable_on_path(in AR) {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    trial(in compiler, in package.as_str(), in cc.as_str(), in ar.as_str(), in name)
+}
+
+// Keep the output checks live even where the selected backend lacks FFI.
+// A failure from a different backend must not count as the expected refusal.
+fn controls() -> bool {
+    let empty = "";
+    let report = include_str("data/bridge.stdout");
+    return accepted(in BRIDGE, 0, in report.as_bytes(), in empty.as_bytes())
+        && !accepted(in BRIDGE, 0, in empty.as_bytes(), in report.as_bytes())
+        && !accepted(in BRIDGE, 1, in report.as_bytes(), in empty.as_bytes())
+        && accepted(in MAPPING, 0, in empty.as_bytes(), in empty.as_bytes())
+        && !accepted(in MAPPING, 1, in empty.as_bytes(), in empty.as_bytes())
+        && accepted(in ATOMICS, 0, in empty.as_bytes(), in empty.as_bytes())
+        && !accepted(in ATOMICS, 1, in empty.as_bytes(), in empty.as_bytes())
+        && accepted(in HANDLES, 0, in REPORT_HANDLES.as_bytes(), in empty.as_bytes())
+        && !accepted(in HANDLES, 0, in REPORT_AFFINE.as_bytes(), in empty.as_bytes())
+        && accepted(in AFFINE, 0, in empty.as_bytes(), in REPORT_AFFINE.as_bytes())
+        && !accepted(in AFFINE, 1, in empty.as_bytes(), in REPORT_AFFINE.as_bytes())
+        && accepted(in EVALUATOR, 1, in empty.as_bytes(), in NO_EVALUATOR.as_bytes())
+        && !accepted(in EVALUATOR, 0, in empty.as_bytes(), in NO_EVALUATOR.as_bytes())
+        && accepted(in VERIFIED, 1, in empty.as_bytes(), in NO_VERIFIED.as_bytes())
+        && !accepted(in VERIFIED, 1, in empty.as_bytes(), in NO_WASM.as_bytes())
+        && accepted(in WASM, 1, in empty.as_bytes(), in NO_WASM.as_bytes())
+        && !accepted(in WASM, 1, in empty.as_bytes(), in NO_VERIFIED.as_bytes());
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    if !controls() {
+        return FAILED;
+    }
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+
+    if let Option::Some(name) = var(in SELECTOR) {
+        if os() != os_linux()
+            && (name.as_str() == HANDLES
+                || name.as_str() == AFFINE
+                || name.as_str() == BRIDGE
+                || name.as_str() == ATOMICS
+                || name.as_str() == MAPPING)
+        {
+            return 0;
+        }
+        if selected(in compiler.as_str(), in repo.as_str(), in name.as_str()) {
+            return 0;
+        }
+        return FAILED;
+    }
+    if !selected(in compiler.as_str(), in repo.as_str(), in WASM) {
+        return FAILED;
+    }
+    if os() == os_linux() && !selected(in compiler.as_str(), in repo.as_str(), in MAPPING) {
+        return FAILED;
+    }
+    0
+}

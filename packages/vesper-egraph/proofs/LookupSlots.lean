@@ -542,7 +542,7 @@ theorem fresh_stable (cmp : WordCompare) (t : Tokens) (bits : Nat) (b : Array UI
     ∃ u, (SlotReady u bits ∨ SlotReady u (bits+1)) ∧ SlotRoom u ∧
       u.sym_start = t.sym_start.push (narrow p) ∧
       (∀ base n k, slotBudget bits ≤ n → 2^bits < k →
-        openFresh (openLower cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset i) = (tag,u)) ∧
+        openFresh (openLower cmp) (openUpper cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset i) = (tag,u)) ∧
       ∀ m, moveBudget bits (2^bits) ≤ m →
         «lower_word$fuel» (m := Option) (m+slotEntryCost) b p (stop-p) w = some code →
         «intern_new$fuel» (m := Option) (m+slotEntryCost+1) t b p stop k_lower w h (slotOffset i) =
@@ -598,7 +598,7 @@ theorem symbol_preserves (r : SymbolCalls) (t : Tokens) (bits : Nat)
     (b : Array UInt8) (p stop w : UInt64) (kind : UInt8)
     (ready : SlotReady t bits) (fuel : Nat) (enough : t.slots.size/slotWords ≤ fuel)
     (post : Tokens → Prop) (reuse : post t)
-    (fresh : ∀ h pos, post (openFresh (openLower r.cmp) r.grow t b p stop kind w h (slotOffset pos)).2) :
+    (fresh : ∀ h pos, post (openFresh (openLower r.cmp) (openUpper r.cmp) r.grow t b p stop kind w h (slotOffset pos)).2) :
     post (symbolIntern r (fuel+1) t b p stop kind w).2 := by
   let h := symbolHash r b p stop w
   let key := tag_key h (stop-p)
@@ -634,7 +634,7 @@ theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : N
   intro h pos
   obtain ⟨u, post, room, starts, write, _⟩ := fresh_stable r.cmp t bits b p stop h pos w ready small fits
   change SlotSuccessor t
-    (openFresh (openLower r.cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset pos)).2 bits
+    (openFresh (openLower r.cmp) (openUpper r.cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset pos)).2 bits
   rw [write base n k hn hk]
   change SlotSuccessor t u bits
   have size := congrArg Array.size starts

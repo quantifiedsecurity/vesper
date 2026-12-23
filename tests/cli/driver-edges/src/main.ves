@@ -1,0 +1,271 @@
+// Check the actual child ID in a staged output path and preserve the
+// operating system's errors when an otherwise successful command writes.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::{os, os_linux, os_windows, var};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{
+    IoError,
+    arch,
+    arch_x86_64,
+    is_dir_path,
+    is_file_path,
+    read,
+    write,
+    write_stderr,
+};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    finish,
+    prepare,
+    run,
+    run_stdout_to,
+    set_env,
+    start_identified,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use self::routes::routing;
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const TEMP: Str = "TMPDIR";
+const TMP: Str = "/tmp";
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+pub const REFUSED: i64 = 1;
+const BUILD_UI: Str = "VESPER_BUILD_UI";
+const SIMPLE: Str = "simple";
+const BACKTRACE: Str = "RUST_BACKTRACE";
+const DISABLED: Str = "0";
+const SOURCE: Str = "main.ves";
+const PROGRAM: Str = "fn main() -> i64 { 42 }";
+const OBJECT: Str = "main.o";
+pub const BUILD: Str = "build";
+pub const TARGET: Str = "--target";
+const WASM: Str = "wasm32-wasip2";
+pub const OUTPUT: Str = "-o";
+const MISSING: Str = "missing//./out.wasm";
+const STAGED: Str = "missing/.vesper-tmp-";
+const FIRST_OUTPUT: Str = "-0";
+const EMIT: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const KIND_OBJECT: Str = "object";
+const KIND_CST: Str = "cst";
+const COUNTER: Str = "examples/counter.ves";
+pub const ELF: Str = "\u{7f}ELF";
+const ERROR_PREFIX: Str = "vesper: ";
+const FULL: Str = "/dev/full";
+const NO_SPACE: Str = "No space left on device";
+const HELP: Str = "--help";
+const VERSION: Str = "--version";
+const SHORT_VERSION: Str = "-V";
+
+pub fn join(in dir: Str, in file: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in dir);
+    text.push_str(in "/");
+    text.push_str(in file);
+    text
+}
+
+pub fn command(in compiler: Str, in dir: Str) -> Option[CommandSpec] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => Option::Some(sink spec),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn arg(inout spec.{process}: CommandSpec, in value: Str) -> bool {
+    add_arg(inout spec, in value) == Result::Ok(())
+}
+
+pub fn exited(in result: Captured, code: i64) -> bool {
+    if let Completion::Exited(status) = result.completion {
+        return !result.truncated && status.exited && status.code == code;
+    }
+    false
+}
+
+fn staged_file(in compiler: Str, in dir: Str, in source: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if set_env(inout spec, in BUILD_UI, in SIMPLE) != Result::Ok(())
+        || !arg(inout spec, in BUILD)
+        || !arg(inout spec, in TARGET)
+        || !arg(inout spec, in WASM)
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in MISSING)
+        || !arg(inout spec, in source)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let (child, id) = match start_identified(sink spec) {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => return false,
+    };
+    let mut expected = ChunkSeq::new[u8]();
+    expected.extend(in STAGED.as_bytes());
+    write_u64(inout expected, id);
+    expected.extend(in FIRST_OUTPUT.as_bytes());
+    let output = match finish(sink child) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let files = list_dir(in dir);
+    if exited(in output, REFUSED)
+        && output.stdout_bytes.is_empty()
+        && find(in output.stderr_bytes.as_slice(), in expected.as_slice()).is_some()
+        && entry_count(in files) == 1
+    {
+        if let Option::Some(name) = entry_path(in files, 0) {
+            return name.as_bytes().eq(in SOURCE.as_bytes());
+        }
+    }
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}
+
+fn emit_object(in compiler: Str, in dir: Str, in source: Str, in dest: Str, success: bool) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in EMIT)
+        || !arg(inout spec, in EMIT_FLAG)
+        || !arg(inout spec, in KIND_OBJECT)
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in dest)
+        || !arg(inout spec, in source)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if success {
+        return exited(in output, 0);
+    }
+    exited(in output, REFUSED)
+        && output.stdout_bytes.is_empty()
+        && starts_with(in output.stderr_bytes.as_slice(), in ERROR_PREFIX.as_bytes())
+}
+
+fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let object = join(in dir, in OBJECT);
+    if !emit_object(in compiler, in dir, in source, in object.as_str(), true) {
+        return false;
+    }
+    let bytes = read(in object.as_str());
+    starts_with(in bytes.as_slice(), in ELF.as_bytes())
+        && emit_object(in compiler, in dir, in source, in dir, false)
+        && is_file_path(in object.as_bytes())
+        && is_dir_path(in dir.as_bytes())
+}
+
+fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let valid = if emit {
+        arg(inout spec, in EMIT)
+            && arg(inout spec, in EMIT_FLAG)
+            && arg(inout spec, in KIND_CST)
+            && arg(inout spec, in COUNTER)
+    } else {
+        set_env(inout spec, in BACKTRACE, in DISABLED) == Result::Ok(())
+            && (flag.is_empty() || arg(inout spec, in flag))
+    };
+    if !valid {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run_stdout_to(sink spec, in FULL) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if emit {
+        return exited(in output, REFUSED)
+            && find(in output.stderr_bytes.as_slice(), in NO_SPACE.as_bytes()).is_some();
+    }
+    if let Completion::Exited(status) = output.completion {
+        return status.exited && status.code != 0;
+    }
+    false
+}
+
+fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in SOURCE);
+    write(in source.as_str(), in PROGRAM.as_bytes());
+    if !staged_file(in compiler, in dir, in source.as_str()) {
+        return false;
+    }
+    if !self::exports::export_constants(in compiler, in dir) {
+        return false;
+    }
+    if os() != os_linux() {
+        return true;
+    }
+    (arch() != arch_x86_64() || objects(in compiler, in dir, in source.as_str()))
+        && full_stdout(in compiler, in repo, in "", true)
+        && full_stdout(in compiler, in dir, in "", false)
+        && full_stdout(in compiler, in dir, in HELP, false)
+        && full_stdout(in compiler, in dir, in VERSION, false)
+        && full_stdout(in compiler, in dir, in SHORT_VERSION, false)
+        && routing(in compiler, in dir)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if os() == os_windows() {
+        return 0;
+    }
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let parent = match var(in TEMP) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut path = String::new();
+            path.push_str(in TMP);
+            path
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        driver_edges(in compiler.as_str(), in repo.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

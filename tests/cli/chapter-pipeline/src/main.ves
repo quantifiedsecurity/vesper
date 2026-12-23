@@ -1,0 +1,201 @@
+// Chapter 8 (§8.1 to §8.6): the programs beside this file check, run and emit as the chapter
+// says, and each rejected one is refused with its diagnostic. Run on the compiler named by
+// $VESPER (see @vesper-test/live).
+use @vesper-std/env::{var};
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{check_output, contains, failed, put, replaced, run_words, succeeded};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+
+const PROGRAM_FILE: Str = "program.ves";
+const CHECK_PROGRAM: Str = "check program.ves --json";
+const RUN_PROGRAM: Str = "run program.ves";
+const NO_DIAGNOSTICS: Str = "[]\n";
+const NOT_YET: Str = "not yet in the Rust-free vesper";
+// Every program that runs prints this.
+const ANSWER: Str = "42\n";
+
+const EMIT_CST: Str = "emit --emit cst program.ves";
+const EMIT_HIR: Str = "emit --emit hir program.ves";
+const EMIT_IR: Str = "emit --emit ir program.ves";
+const EMIT_LEAN: Str = "emit --emit lean program.ves";
+
+const FIELD_TREE_PROBE: Str = "/tests/wasm-probes/breadth/pipeline-8/stage3-field-tree-and-effect-floor.probe";
+const GENERATOR_PROBE: Str = "/tests/wasm-probes/breadth/pipeline-8/stage2-generator-generic-adts-and-delegation.probe";
+
+// The package that runs generators behind `dyn Stream`.
+const APP_MANIFEST_FILE: Str = "app/Loom.toml";
+const APP_SOURCE_FILE: Str = "app/src/main.ves";
+const CHECK_APP: Str = "check app";
+const RUN_APP: Str = "run app";
+const REPOSITORY_MARK: Str = "@REPOSITORY@";
+const APP_MANIFEST: Str = r#"[package]
+name = "@test/ch8-stream"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"@vesper-std/stream" = { version = "^0.1", path = "@REPOSITORY@/packages/vesper-std/stream" }
+"#;
+
+fn compiled(in compiler: Str, in dir: Str, in words: Str, in stdout: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => check_output(
+            succeeded(in output) && output.stdout_bytes.as_slice().eq(in stdout.as_bytes()),
+            in words,
+            in output,
+        ),
+        Option::None => false,
+    }
+}
+
+fn emitted(in compiler: Str, in dir: Str, in words: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => check_output(
+            succeeded(in output) && !output.stdout_bytes.as_slice().is_empty(),
+            in words,
+            in output,
+        ),
+        Option::None => false,
+    }
+}
+
+fn accepted(in compiler: Str, in dir: Str, in source: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    put(in dir, in PROGRAM_FILE, in source)
+        && compiled(in compiler, in dir, in CHECK_PROGRAM, in NO_DIAGNOSTICS)
+        && compiled(in compiler, in dir, in RUN_PROGRAM, in ANSWER)
+}
+
+fn rejected(in compiler: Str, in dir: Str, in source: Str, in code: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in PROGRAM_FILE, in source) {
+        return false;
+    }
+    match run_words(
+        in compiler,
+        in dir,
+        in CHECK_PROGRAM,
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => check_output(
+            failed(in output) && contains(in output.stdout_bytes.as_slice(), in code.as_bytes()),
+            in code,
+            in output,
+        ),
+        Option::None => false,
+    }
+}
+
+// A step the compiler refuses as not written yet (#9264). Once it works, this
+// fails and the step goes back to its full expectation.
+fn declined(in compiler: Str, in dir: Str, in words: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => check_output(
+            failed(in output) && contains(in output.stderr_bytes.as_slice(), in NOT_YET.as_bytes()),
+            in words,
+            in output,
+        ),
+        Option::None => false,
+    }
+}
+
+// Accepts the repository program at `probe`, which `run` either prints the answer
+// of or refuses when `runs` is false.
+fn accepted_probe(in compiler: Str, in repo: Str, in dir: Str, in probe: Str, runs: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut location = String::new();
+    location.push_str(in repo);
+    location.push_str(in probe);
+    let source = handle Fail[IoError] in {
+        String::from_utf8(in read(in location.as_str()).as_slice())
+    } with {
+        return text => text,
+        raise(_, _) => Option::None,
+    };
+    match source {
+        Option::Some(source) => if runs {
+            accepted(in compiler, in dir, in source.as_str())
+        } else {
+            put(in dir, in PROGRAM_FILE, in source.as_str())
+                && compiled(in compiler, in dir, in CHECK_PROGRAM, in NO_DIAGNOSTICS)
+                && declined(in compiler, in dir, in RUN_PROGRAM)
+        },
+        Option::None => false,
+    }
+}
+
+fn stages(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    accepted(in compiler, in dir, include_str("data/pipeline.in"))
+        && emitted(in compiler, in dir, in EMIT_CST)
+        && declined(in compiler, in dir, in EMIT_HIR)
+        && emitted(in compiler, in dir, in EMIT_IR)
+        && declined(in compiler, in dir, in EMIT_LEAN)
+}
+
+fn projections(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    accepted_probe(in compiler, in repo, in dir, in FIELD_TREE_PROBE, true)
+        && accepted(in compiler, in dir, include_str("data/pcg.in"))
+}
+
+fn generators(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let manifest = replaced(in APP_MANIFEST, in REPOSITORY_MARK, in repo);
+    accepted_probe(in compiler, in repo, in dir, in GENERATOR_PROBE, false)
+        && put(in dir, in APP_MANIFEST_FILE, in manifest.as_str())
+        && put(in dir, in APP_SOURCE_FILE, include_str("data/shells.in"))
+        && emitted(in compiler, in dir, in CHECK_APP)
+        && declined(in compiler, in dir, in RUN_APP)
+}
+
+fn diagnostics(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    put(in dir, in PROGRAM_FILE, include_str("data/overlap.in"))
+        && declined(in compiler, in dir, in CHECK_PROGRAM)
+        && rejected(in compiler, in dir, include_str("data/floor.in"), in "\"E0105\"")
+        && rejected(in compiler, in dir, include_str("data/lifo.in"), in "\"E0315\"")
+        && rejected(in compiler, in dir, include_str("data/out.in"), in "\"E1595\"")
+        && rejected(in compiler, in dir, include_str("data/ghost.in"), in "\"E1597\"")
+        && rejected(in compiler, in dir, include_str("data/unconsumed.in"), in "\"E0302\"")
+        && rejected(in compiler, in dir, include_str("data/branch.in"), in "\"E0309\"")
+        && rejected(in compiler, in dir, include_str("data/abort.in"), in "\"E0402\"")
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(value) => value,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(value) => value,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    // Each group runs, so that one refusal does not hide the others.
+    let staged = stages(in compiler.as_str(), in dir.as_str());
+    let projected = projections(in compiler.as_str(), in repo.as_str(), in dir.as_str());
+    let generated = generators(in compiler.as_str(), in repo.as_str(), in dir.as_str());
+    let diagnosed = diagnostics(in compiler.as_str(), in dir.as_str());
+    close(sink scratch);
+    if staged && projected && generated && diagnosed {
+        EXIT_PASSED
+    } else {
+        EXIT_FAILED
+    }
+}

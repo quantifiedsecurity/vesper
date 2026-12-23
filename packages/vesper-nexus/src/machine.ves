@@ -59,11 +59,11 @@ use self::module::{
     MAX_ELEMENTS,
     MULTI_RESULT,
     Module,
-    NO_START,
     PACKED8,
     STRUCT_TYPE,
     Table,
     function_at,
+    known,
     non_null,
     ref_kind,
     table_at,
@@ -108,6 +108,7 @@ use self::ops::{
     MEM_INIT,
     MEM_SIZE,
     MISC_PREFIX,
+    NEVER_IN_BOUNDS,
     NOP,
     REF_AS_NON_NULL,
     REF_CAST_NULL,
@@ -233,7 +234,7 @@ fn matching(in program: Program, in handlers: Slice[Handler], identity: u64) -> 
         if let Option::Some(h) = handlers.try_get(cursor) {
             for i in h.first..h.end {
                 if let Option::Some(arm) = program.handlers.try_get(i) {
-                    if arm.identity == identity {
+                    if arm.identity == Option::Some(identity) {
                         return Selection { index: cursor, arm };
                     }
                 }
@@ -652,7 +653,7 @@ fn dispatch_exception(
     if item.kind != EXNREF {
         return Fail::raise(INVALID);
     }
-    let tag = heap.cells.try_get(item.base).unwrap_or(NO_START);
+    let tag = heap.cells.try_get(item.base);
     let mut active = current;
     let mut head = first;
     loop {
@@ -662,7 +663,7 @@ fn dispatch_exception(
                 Option::None => return Fail::raise(INVALID),
             };
             head = arm.next;
-            if arm.identity != NO_START && arm.identity != tag {
+            if arm.identity.is_some() && arm.identity != tag {
                 continue;
             }
             unwind(inout vm.stack, active.height +% arm.base, 0);
@@ -756,12 +757,12 @@ fn bulk_memory(
     let start = if source == 0 {
         src
     } else {
-        src +% image_at(in storage.bank.images.as_slice(), source -% 1).base
+        src +% known(image_at(in storage.bank.images.as_slice(), source -% 1).base)
     };
     let dest = if target == 0 {
         dst
     } else {
-        dst +% image_at(in storage.bank.images.as_slice(), target -% 1).base
+        dst +% known(image_at(in storage.bank.images.as_slice(), target -% 1).base)
     };
     let backwards = inst.arg == MEM_COPY && source == target && dst > src && dst < src +% count;
     for i in 0..count {
@@ -909,7 +910,12 @@ fn indirect(in module: Module, in storage: Storage, inst: Instruction, selector:
     }
     let slot = element -% 1;
     let f = function_at(in module, slot -% module.imports.len());
-    if !derives(in module.types.as_slice(), f.signature.canonical, inst.arg) {
+    // A function a provider brought whose type this module lacks matches none.
+    let matches = match f.signature.canonical {
+        Option::Some(own) => derives(in module.types.as_slice(), own, inst.arg),
+        Option::None => false,
+    };
+    if !matches {
         return Fail::raise(BAD_SIGNATURE);
     }
     slot
@@ -1385,7 +1391,7 @@ fn run(
     let mut initializing = if timer.paused {
         timer.initializing
     } else {
-        (timer.phase == START_ONLY || timer.phase == START_AND_CALL) && module.start != NO_START
+        (timer.phase == START_ONLY || timer.phase == START_AND_CALL) && module.start.is_some()
     };
     let mut checkpoint = true;
     let mut slice_start = consumed;
@@ -1415,7 +1421,10 @@ fn run(
                 charge(inout charged, budget, cost(CALL), inout consumed);
                 consumed = charged;
             }
-            module.start
+            match module.start {
+                Option::Some(initial) => initial,
+                Option::None => return Fail::raise(INVALID),
+            }
         } else {
             host_args(
                 in module,
@@ -1477,7 +1486,7 @@ fn run(
                         Option::Some(h) => h,
                         Option::None => {
                             if !initializing {
-                                if module.post == NO_START || timer.phase == POST_RETURN {
+                                if module.post.is_none() || timer.phase == POST_RETURN {
                                     break;
                                 }
                                 // A blob result lifts directly. Keep the
@@ -1488,7 +1497,7 @@ fn run(
                                 vm.stack.push(value);
                                 timer.phase = POST_RETURN;
                                 charge_entry(inout charged, budget, component_host, inout consumed);
-                                active = enter(in module, in program, module.post, inout vm);
+                                active = enter(in module, in program, known(module.post), inout vm);
                                 checkpoint = true;
                                 continue;
                             }
@@ -1557,7 +1566,9 @@ fn run(
         // An offset that cannot fit even at address zero in the largest
         // declared memory becomes an explicit trap in Wasmtime. Publish
         // the pending fuel here just as for an explicit unreachable.
-        if (is_memory(op) || (op == SIMD && vector_memory(inst.height))) && inst.end == NO_START {
+        if (is_memory(op) || (op == SIMD && vector_memory(inst.height)))
+            && inst.end == NEVER_IN_BOUNDS
+        {
             consumed = charged;
             return Fail::raise(BOUNDS);
         }
@@ -1968,12 +1979,13 @@ fn run(
                 if inst.arg > image.limits.initial {
                     return Fail::raise(BOUNDS);
                 }
-                inst.arg = inst.arg +% image.base;
+                let base = known(image.base);
+                inst.arg = inst.arg +% base;
                 vector(
                     inst,
                     inout vm.stack,
                     inout storage.bank.bytes.as_slice_mut(),
-                    image.base +% image.limits.initial,
+                    base +% image.limits.initial,
                 );
             }
         } else if op == DROP {
@@ -2073,12 +2085,13 @@ fn run(
                 if inst.arg > image.limits.initial {
                     return Fail::raise(BOUNDS);
                 }
+                let base = known(image.base);
                 memory(
                     inout storage.bank.bytes.as_slice_mut(),
-                    image.base +% image.limits.initial,
+                    base +% image.limits.initial,
                     op,
                     address,
-                    image.base +% inst.arg,
+                    base +% inst.arg,
                     value,
                 )
             };

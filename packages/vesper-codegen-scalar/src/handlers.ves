@@ -36,6 +36,7 @@ use super::body::{
     LANE_I64,
     LANE_PRODUCT,
     NO_LOCAL,
+    OWNED_PARAM_SLOT,
     OWNED_SLOT_SIZE,
     PASS_IN,
     PASS_SINK,
@@ -1157,7 +1158,12 @@ impl Gen {
                 0
             };
             let kind = if cont { 0 } else { self.body_kind(t) };
-            let drop = self.body_drop_bit(name);
+            let owned_param = if self.body_is_param(in h, name) && homed_has(in owned, name) {
+                OWNED_PARAM_SLOT
+            } else {
+                0
+            };
+            let drop = self.body_drop_bit(name) | owned_param;
             let seq = self.body_seq_type(t) || self.body_is_box(t);
             if drop != 0 && self.body_string_type(t) {
                 // A string slot: its header's storage and the one-string tree.
@@ -1573,16 +1579,10 @@ impl Gen {
         let body_base = base;
         let ret_base = add(body_base, self.graph_call_count(r.body));
         let mut op_base = add(ret_base, self.graph_call_count(r.ret_graph));
-        // A resumption saves the handler's return point in one slot per
-        // operation site (`LOOP_RESUME_REFUSAL`): the walk declines one in
-        // a loop, so the graphs here have none.
-        if self.graph_cyclic(r.body) || self.graph_cyclic(r.ret_graph) {
-            return self.handle_refused(HANDLE_NESTED_BLOCKS);
-        }
         extra.push(r.op_n);
         let tail = if r.stateful { 2 } else { 1 };
-        let outer_saved = self.resume_saved;
-        self.resume_saved = false;
+        // The operations whose clauses resume before their tail.
+        let mut saved_ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
             let params = op.pat_n -% tail;
@@ -1599,12 +1599,9 @@ impl Gen {
             );
             let cont_name = self.op_pattern_name(op, op.pat_n -% 1);
             extra.push(cont_name);
-            // A clause with a loop has no plan.
-            if self.graph_cyclic(op.graph) {
-                return self.handle_refused(HANDLE_NESTED_SHAPE);
-            }
             let outer_cont = self.bound_cont;
             self.bound_cont = cont_name;
+            let saved_mark = self.saved_conts.len();
             // The continuation is a word (its control tag), as a function
             // value is in a graph that calls one.
             let outer_lane = self.fn_lane;
@@ -1615,14 +1612,19 @@ impl Gen {
             if !ok {
                 return self.handle_refused(HANDLE_RAISE_GRAPH);
             }
+            if cont_name != NO_LOCAL && self.resumes_saved(cont_name, saved_mark) {
+                saved_ops.push(j);
+            }
             op_base = add(op_base, self.graph_call_count(op.graph));
         }
         // A saved resumption returns through one slot per operation site, so
-        // no site the body reaches may run again before it returns.
-        if self.resume_saved && self.operates_in_loop(r.body, r, false, 0, in self.fn_env) {
+        // no site of its operation that the body reaches may run again before
+        // it returns.
+        if !saved_ops.is_empty()
+            && self.operates_in_loop(r.body, r, in saved_ops, false, 0, in self.fn_env)
+        {
             return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
-        self.resume_saved = outer_saved;
         // The handled body, with this handler in scope.
         self.hstack.push(
             EFFECT_ENTRY
@@ -1666,13 +1668,26 @@ impl Gen {
         planned
     }
 
-    // Whether graph `fi`, or a graph it inlines or nests, calls an operation
-    // of handler `r` where the call can run again: in a block on a cycle of
-    // its own, or anywhere when `again` says the graph does.
+    // Whether a clause resumes the continuation `cont` before its tail,
+    // among the plans made since `mark`.
+    fn resumes_saved(in self, cont: u64, mark: u64) -> bool {
+        for k in mark..self.saved_conts.len() {
+            if u64_at(in self.saved_conts, k) == cont {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether graph `fi`, or a graph it inlines or nests, calls one of the
+    // operations `ops` of handler `r` where the call can run again: in a
+    // block on a cycle of its own, or anywhere when `again` says the graph
+    // does.
     fn operates_in_loop(
         in self,
         fi: u64,
         r: HandlerRow,
+        in ops: ChunkSeq[u64],
         again: bool,
         depth: u64,
         in env: ChunkSeq[u64],
@@ -1695,7 +1710,7 @@ impl Gen {
                 let i = self.program.inst(x);
                 if looped
                     && i.op == Op::Call
-                    && self.calls_operation(n32(self.program.op(i.a)), r)
+                    && self.calls_operation(n32(self.program.op(i.a)), r, in ops)
                 {
                     return true;
                 }
@@ -1706,18 +1721,37 @@ impl Gen {
                         continue;
                     }
                     let nested = self.handler(at);
-                    if self.operates_in_loop(nested.body, r, looped, depth, in env)
-                        || self.operates_in_loop(nested.ret_graph, r, looped, depth, in env)
+                    // A nested handler of the same effect takes the calls
+                    // its body makes.
+                    if (nested.effect != r.effect
+                        && self.operates_in_loop(nested.body, r, in ops, looped, depth, in env))
+                        || self.operates_in_loop(nested.ret_graph, r, in ops, looped, depth, in env)
                     {
                         return true;
                     }
+                    // A clause of the nested handler is emitted where its
+                    // operation is performed, so it runs again when a loop
+                    // of the nested body performs it.
+                    let mut all: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    for j in 0..nested.op_n {
+                        all.push(j);
+                    }
+                    let reruns = looped
+                        || self.operates_in_loop(
+                            nested.body,
+                            nested,
+                            in all,
+                            false,
+                            depth,
+                            in env,
+                        );
                     for j in 0..nested.op_n {
                         let graph = self.handler_op(add(nested.op_a, j)).graph;
-                        if self.operates_in_loop(graph, r, looped, depth, in env) {
+                        if self.operates_in_loop(graph, r, in ops, reruns, depth, in env) {
                             return true;
                         }
                     }
-                } else if self.inlined_operates_in_loop(fi, x, r, looped, depth, in env) {
+                } else if self.inlined_operates_in_loop(fi, x, r, in ops, looped, depth, in env) {
                     return true;
                 }
             }
@@ -1732,6 +1766,7 @@ impl Gen {
         fi: u64,
         x: u64,
         r: HandlerRow,
+        in ops: ChunkSeq[u64],
         again: bool,
         depth: u64,
         in env: ChunkSeq[u64],
@@ -1750,7 +1785,7 @@ impl Gen {
                 x,
                 callee,
             );
-            return self.operates_in_loop(callee, r, again, inc(depth), in inner);
+            return self.operates_in_loop(callee, r, in ops, again, inc(depth), in inner);
         }
         if self.program.inst(x).op != Op::Indirect {
             return false;
@@ -1780,7 +1815,7 @@ impl Gen {
                     in self.ctx.names,
                     target -% inc(CLOSURE_TARGET),
                 );
-                if self.operates_in_loop(closure, r, again, inc(depth), in captures) {
+                if self.operates_in_loop(closure, r, in ops, again, inc(depth), in captures) {
                     return true;
                 }
             }
@@ -1788,22 +1823,16 @@ impl Gen {
         false
     }
 
-    // Whether a call of `callee` performs an operation `r` handles.
-    fn calls_operation(in self, callee: u32, r: HandlerRow) -> bool {
+    // Whether a call of `callee` performs one of the operations `ops` of `r`.
+    fn calls_operation(in self, callee: u32, r: HandlerRow, in ops: ChunkSeq[u64]) -> bool {
         let operation = self.forwarded_operation(callee);
-        for j in 0..r.op_n {
+        for k in 0..ops.len() {
+            let j = u64_at(in ops, k);
             if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
                 return true;
             }
         }
         false
-    }
-
-    // Whether graph `fi` has a block on a cycle (`Layout::cyclic`).
-    fn graph_cyclic(in self, fi: u64) -> bool {
-        let f = self.program.function(fi);
-        let l = layout(in self.program, f);
-        !l.cyclic.is_empty()
     }
 
     // Whether the callee `callee` of a call is operation `op` of `effect`
@@ -2140,7 +2169,7 @@ impl Gen {
         let f = self.program.function(self.fi);
         let tail = self.resume_is_tail(in h, f, self.site_inst);
         if !tail {
-            self.resume_saved = true;
+            self.saved_conts.push(self.bound_cont);
         }
         extra.push(self.bound_cont);
         extra.push(if tail { 1 } else { 0 });

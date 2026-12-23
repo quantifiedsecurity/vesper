@@ -1,0 +1,294 @@
+use self::sort::{sort_rows, sort_u64};
+use self::util::{affordable, cell, cmp_rows, push_row, word};
+use self::wide::{acc_add, acc_fits, acc_is_zero, acc_value, acc_zero};
+
+pub copy enum FluxZSetError {
+    FluxZSetWork,
+    FluxZSetRows,
+    FluxZSetOverflow,
+    FluxZSetColumns,
+    FluxZSetInputEntries,
+}
+
+// Whether entries e and f of `cells` (stride width + 1) hold one row.
+fn same_row(in cells: Slice[i64], e: u64, f: u64, width: u64) -> bool {
+    let stride = width +% 1;
+    cmp_rows(in cells, e *% stride, in cells, f *% stride, width) == 0
+}
+
+// Consolidates n unsorted entries of `width` columns and a weight (zero
+// weights allowed, rows repeated), charging `charge` per entry before
+// each insertion.
+pub fn consolidate_core(
+    width: u64,
+    in cells: Slice[i64],
+    n: u64,
+    charge: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[FluxZSetError]] {
+    let stride = width +% 1;
+    let mut order = sort_rows(in cells, n, width);
+    let total = n *% charge;
+    let mut r#out = ChunkSeq::new[i64]();
+    // Distinct inserted rows: groups with a nonzero weight.
+    let mut distinct: u64 = 0;
+    let mut g: u64 = 0;
+    loop {
+        if g >= n {
+            break;
+        }
+        let first = word(in order.as_slice(), g);
+        let mut h = g +% 1;
+        let mut inserted = cell(in cells, (first *% stride) +% width) != 0;
+        loop {
+            if h >= n {
+                break;
+            }
+            let e = word(in order.as_slice(), h);
+            if !same_row(in cells, e, first, width) {
+                break;
+            }
+            if cell(in cells, (e *% stride) +% width) != 0 {
+                inserted = true;
+            }
+            h = h +% 1;
+        }
+        if inserted {
+            distinct = distinct +% 1;
+        }
+        g = h;
+    }
+    if total > budget || distinct > max_rows {
+        // The first failing entry: work fails at entry kw, rows at the
+        // insertion of the (max_rows + 1)-th distinct row.
+        let kw = affordable(budget, charge, n);
+        if distinct <= max_rows {
+            Fail::raise(FluxZSetError::FluxZSetWork);
+        }
+        // On this failure path each completed group contributes at most one
+        // insertion time, so the written prefix never reaches unread rows.
+        let mut times: u64 = 0;
+        let mut g2: u64 = 0;
+        loop {
+            if g2 >= n {
+                break;
+            }
+            let first = word(in order.as_slice(), g2);
+            let mut h = g2;
+            let mut t: u64 = n;
+            loop {
+                if h >= n {
+                    break;
+                }
+                let e = word(in order.as_slice(), h);
+                if !same_row(in cells, e, first, width) {
+                    break;
+                }
+                // Stable order: the first nonzero entry of a group is its
+                // insertion.
+                if t == n && cell(in cells, (e *% stride) +% width) != 0 {
+                    t = e;
+                }
+                h = h +% 1;
+            }
+            if t != n {
+                order.try_set(times, t);
+                times = times +% 1;
+            }
+            g2 = h;
+        }
+        order.truncate(times);
+        sort_u64(inout order);
+        let kr = word(in order.as_slice(), max_rows);
+        if kw < n && kw <= kr {
+            Fail::raise(FluxZSetError::FluxZSetWork);
+        }
+        Fail::raise(FluxZSetError::FluxZSetRows);
+    }
+    let mut overflow = false;
+    let mut g3: u64 = 0;
+    loop {
+        if g3 >= n {
+            break;
+        }
+        let first = word(in order.as_slice(), g3);
+        let fat = first *% stride;
+        let mut acc = acc_zero();
+        let mut h = g3;
+        loop {
+            if h >= n {
+                break;
+            }
+            let e = word(in order.as_slice(), h);
+            let at = e *% stride;
+            if h != g3 && cmp_rows(in cells, at, in cells, fat, width) != 0 {
+                break;
+            }
+            acc = acc_add(acc, cell(in cells, at +% width));
+            h = h +% 1;
+        }
+        if !acc_is_zero(acc) {
+            if !acc_fits(acc) {
+                overflow = true;
+            }
+            push_row(inout r#out, in cells, fat, width);
+            r#out.push(acc_value(acc));
+        }
+        g3 = h;
+    }
+    if overflow {
+        Fail::raise(FluxZSetError::FluxZSetOverflow);
+    }
+    budget = budget -% total;
+    r#out
+}
+
+// Each raw hold slot records its generation, timestamp and liveness.
+pub copy enum FluxFrontierError {
+    FluxFrontierRegression,
+    FluxFrontierHolds,
+    FluxFrontierExhausted,
+    FluxFrontierStale,
+}
+
+fn hold_at(in holds: Slice[i64], i: u64) -> i64 {
+    match holds.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is_live(in live: Slice[u8], i: u64) -> bool {
+    match live.try_get(i) {
+        Option::Some(v) => v != 0,
+        Option::None => false,
+    }
+}
+
+const MAX_WORD: u64 = 18446744073709551615;
+
+// The watermark after a change: the least live hold, or the old bound.
+fn publish(in holds: ChunkSeq[i64], in live: ChunkSeq[u8], watermark: i64) -> i64 {
+    let mut found = false;
+    let mut min = watermark;
+    for i in 0..live.len() {
+        if is_live(in live.as_slice(), i) {
+            let h = hold_at(in holds.as_slice(), i);
+            if !found || h < min {
+                min = h;
+                found = true;
+            }
+        }
+    }
+    min
+}
+
+pub fn frontier_live_holds(in live: ChunkSeq[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..live.len() {
+        if is_live(in live.as_slice(), i) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+// `Frontier::acquire`: the slot of the new hold (its generation is
+// gens[slot]).
+pub fn frontier_acquire(
+    inout gens: ChunkSeq[u64],
+    inout holds: ChunkSeq[i64],
+    inout live: ChunkSeq[u8],
+    capacity: u64,
+    inout watermark: i64,
+    timestamp: i64,
+) -> u64 eff [Fail[FluxFrontierError]] {
+    if timestamp < watermark {
+        Fail::raise(FluxFrontierError::FluxFrontierRegression);
+    }
+    let mut index = live.len();
+    for i in 0..live.len() {
+        if !is_live(in live.as_slice(), i) && word(in gens.as_slice(), i) < MAX_WORD {
+            index = i;
+            break;
+        }
+    }
+    if index == live.len() {
+        if live.len() >= capacity {
+            Fail::raise(FluxFrontierError::FluxFrontierHolds);
+        }
+        gens.push(0);
+        holds.push(0);
+        live.push(0);
+    }
+    let g = word(in gens.as_slice(), index);
+    if g == MAX_WORD {
+        Fail::raise(FluxFrontierError::FluxFrontierExhausted);
+    }
+    gens.try_set(index, g +% 1);
+    holds.try_set(index, timestamp);
+    live.try_set(index, 1);
+    watermark = publish(in holds, in live, watermark);
+    index
+}
+
+// The stale-ticket check of `Frontier::validate`.
+pub fn frontier_valid(
+    in gens: ChunkSeq[u64],
+    in holds: ChunkSeq[i64],
+    in live: ChunkSeq[u8],
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+) -> bool {
+    if slot >= live.len() || !is_live(in live.as_slice(), slot) {
+        return false;
+    }
+    word(in gens.as_slice(), slot) == generation && hold_at(in holds.as_slice(), slot) == timestamp
+}
+
+// `Frontier::advance`: the ticket's new generation.
+pub fn frontier_advance(
+    inout gens: ChunkSeq[u64],
+    inout holds: ChunkSeq[i64],
+    in live: ChunkSeq[u8],
+    inout watermark: i64,
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+    next: i64,
+) -> u64 eff [Fail[FluxFrontierError]] {
+    if !frontier_valid(in gens, in holds, in live, slot, generation, timestamp) {
+        Fail::raise(FluxFrontierError::FluxFrontierStale);
+    }
+    if next < timestamp {
+        Fail::raise(FluxFrontierError::FluxFrontierRegression);
+    }
+    let g = word(in gens.as_slice(), slot);
+    if g == MAX_WORD {
+        Fail::raise(FluxFrontierError::FluxFrontierExhausted);
+    }
+    let ng = g +% 1;
+    gens.try_set(slot, ng);
+    holds.try_set(slot, next);
+    watermark = publish(in holds, in live, watermark);
+    ng
+}
+
+// `Frontier::retire`.
+pub fn frontier_retire(
+    in gens: ChunkSeq[u64],
+    in holds: ChunkSeq[i64],
+    inout live: ChunkSeq[u8],
+    inout watermark: i64,
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+) eff [Fail[FluxFrontierError]] {
+    if !frontier_valid(in gens, in holds, in live, slot, generation, timestamp) {
+        Fail::raise(FluxFrontierError::FluxFrontierStale);
+    }
+    live.try_set(slot, 0);
+    watermark = publish(in holds, in live, watermark);
+}

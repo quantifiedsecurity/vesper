@@ -173,8 +173,14 @@ pub fn lint_run(
         );
     }
     // A directory with a package manifest uses the same checked graph as
-    // its individual files. Retain the walk for loose sources and policies.
-    if batch && !fix && target.is_empty() && !package_directory(has_path, in path) {
+    // its individual files, and so does a lint without a path anywhere below
+    // one. Retain the walk for loose sources and policies.
+    if batch
+        && !fix
+        && target.is_empty()
+        && !package_directory(has_path, in path)
+        && (has_path || !inside_package())
+    {
         let package = lint_path(has_path, in path, json, has_config, in config);
         let unwritten = handle Fail[PrintFailed] in {
             print(stdout_stream(), in package.stdout.as_slice());
@@ -201,8 +207,7 @@ pub fn lint_run(
         Option::None =>
             return lint_invalid(json, in "cannot resolve current directory", has_config, in config),
     };
-    let windows = cwd.as_slice().try_get(0) == Option::Some(BACKSLASH)
-        || cwd.as_slice().try_get(1) == Option::Some(COLON);
+    let windows = windows_path(in cwd.as_slice());
     let lookup = if batch {
         if has_path {
             join(in path, in MANIFEST_NAME.as_bytes(), windows)
@@ -660,6 +665,36 @@ pub fn lint_run(
     lint_output(in run.stdout.as_slice(), run.denied)
 }
 
+// Whether `path`, a canonical working directory, uses Windows path syntax.
+fn windows_path(in path: Slice[u8]) -> bool {
+    path.try_get(0) == Option::Some(BACKSLASH) || path.try_get(1) == Option::Some(COLON)
+}
+
+// Whether the nearest manifest above the working directory is a package's.
+fn inside_package() -> bool eff [Ffi[StdFs]] {
+    let cwd = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in ".".as_bytes()))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let windows = match cwd {
+        Option::Some(found) => windows_path(in found.as_slice()),
+        Option::None => return false,
+    };
+    let lookup = join(in ".".as_bytes(), in MANIFEST_NAME.as_bytes(), windows);
+    let manifest = match find_lint_manifest(in lookup.as_slice(), windows) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return false,
+    };
+    if manifest.is_empty() {
+        return false;
+    }
+    let mut no_parent = false;
+    let directory = parent(in manifest.as_slice(), windows, inout no_parent);
+    !no_parent && package_directory(true, in directory.as_slice())
+}
+
 fn package_directory(has_path: bool, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let root = if has_path { path } else { ".".as_bytes() };
     let candidate = join(in root, in MANIFEST_NAME.as_bytes(), false);
@@ -712,7 +747,7 @@ fn read_batch_report(
     in paths: Slice[u8],
     offset: u64,
     compiler_path: bool,
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     in batch: BatchBuffers,
     in retry: CompilerRetry,
     ordinal: u64,
@@ -752,9 +787,11 @@ fn read_batch_report(
             in origin,
             in paths,
             offset,
-            in compiler,
+            inout compiler,
             false,
             false,
+            batch.authority_complete,
+            in batch.unused.as_slice(),
         )
     } else {
         let mut expanded = ChunkSeq::new[u8]();
@@ -885,6 +922,31 @@ fn lint_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
 
 // Read one file's report, rebuilding the package index once when the first
 // attempt asks for it.
+const VERBATIM_WIN_PREFIX: Str = "\\\\?\\";
+
+fn normalize_batch_path(in raw: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let prefix = VERBATIM_WIN_PREFIX.as_bytes();
+    if !windows || raw.len() < prefix.len() || !same(in raw[0..prefix.len()], in prefix) {
+        return lint_bytes(in raw);
+    }
+    let mut normalized = ChunkSeq::with_capacity[u8](raw.len());
+    normalized.extend(in prefix);
+    let mut prev_sep = true;
+    for i in prefix.len()..raw.len() {
+        let ch = raw.try_get(i).unwrap_or(0);
+        if ch == SLASH || ch == BACKSLASH {
+            if !prev_sep {
+                normalized.push(BACKSLASH);
+                prev_sep = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_sep = false;
+        }
+    }
+    normalized
+}
+
 fn lint_report_rounds(
     policy_only: bool,
     in root: Slice[u8],
@@ -897,7 +959,7 @@ fn lint_report_rounds(
     in paths: Slice[u8],
     at: u64,
     compiler_path: bool,
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     inout buffers: BatchBuffers,
     inout retry: CompilerRetry,
     i: u64,
@@ -917,7 +979,7 @@ fn lint_report_rounds(
             in paths,
             at,
             compiler_path,
-            in compiler,
+            inout compiler,
             in buffers,
             in retry,
             i,
@@ -954,7 +1016,7 @@ fn lint_compiler_fix_file(
     in config_text: Str,
     in origin: PolicyOrigin,
     in paths: Slice[u8],
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     semver_safe: bool,
     i: u64,
     inout at: u64,
@@ -993,9 +1055,11 @@ fn lint_compiler_fix_file(
         in origin,
         in paths,
         at,
-        in compiler,
+        inout compiler,
         true,
         semver_safe,
+        false,
+        in "".as_bytes(),
     );
     at = at +% COMPILER_RANGE_BYTES;
     if !plan.error.as_bytes().is_empty() {
@@ -1359,7 +1423,7 @@ fn lint_batch(
                 in config_path,
             ),
     };
-    let compiler = if kind == PackagePaths::LintPathsCompiler {
+    let mut compiler = if kind == PackagePaths::LintPathsCompiler {
         match compiler_paths(
             in root,
             in target,
@@ -1438,7 +1502,7 @@ fn lint_batch(
     let mut narrowed = false;
     for i in 0..count {
         // One manifest diagnostic per capability, even in multi-file packages.
-        if selected.is_empty() && i != 0 && kind != PackagePaths::LintPathsCompiler {
+        if selected.is_empty() && i != 0 {
             buffers.unused.clear();
         }
         let size = paths.as_slice().try_read_u64_le(at).unwrap_or(0);
@@ -1452,7 +1516,7 @@ fn lint_batch(
             && root.try_get(0) == Option::Some(SLASH)
             && display.try_get(0) == Option::Some(SLASH)
             && display.try_get(1) == Option::Some(SLASH);
-        let path = paths[
+        let raw_path = paths[
             if skip_root_separator {
                 start +% 1
             } else {
@@ -1460,8 +1524,15 @@ fn lint_batch(
             }
             ..at
         ];
+        let normalized_path = normalize_batch_path(in raw_path, windows);
+        let path = normalized_path.as_slice();
         if !selected.is_empty() {
-            let resolved = canonicalize_path(in path);
+            let resolved = handle Fail[IoError] in {
+                canonicalize_path(in path)
+            } with {
+                return v => v,
+                raise(_e, _) => ChunkSeq::new[u8](),
+            };
             if !resolved.as_slice().eq(in selected) {
                 if kind == PackagePaths::LintPathsCompiler {
                     at = at +% COMPILER_RANGE_BYTES;
@@ -1478,7 +1549,7 @@ fn lint_batch(
                 in config_text,
                 in origin,
                 in paths.as_slice(),
-                in compiler,
+                inout compiler,
                 semver_safe,
                 i,
                 inout at,
@@ -1509,7 +1580,7 @@ fn lint_batch(
                 in paths.as_slice(),
                 at,
                 compiler_path,
-                in compiler,
+                inout compiler,
                 inout buffers,
                 inout retry,
                 i,

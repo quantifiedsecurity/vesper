@@ -1,0 +1,113 @@
+// Separate a normal Lean import from an independent kernel replay.
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fs::{IoError, exists, remove_file, write};
+use @vesper/json-doc::json::{NONE, failed, parse, put, put_string, root, unique_field};
+use self::audit_invocations::{MODEL, NO_ALLOW, NO_EXTRA, OK, SORRY, audit, build, report};
+use self::audit_success::single;
+use self::packet_audit::{ACCEPTED, DENIED};
+use self::proof_controls::{ERROR, MESSAGE, audit_error, contains};
+use self::proof_fields::{join, text};
+use self::proof_io::{Runner, arguments, execute, ok, push};
+
+const ABSENT: Str = "Absent";
+const MISSING: Str = "Example.missing";
+const DEFINITION: Str = "Example.value";
+const INCOMPLETE: Str = "Example.incomplete";
+const FORGED: Str = "Example.forged";
+const BAD: Str = "Bad";
+const TRUST: Str = "--trust=0";
+const PROBE: Str = "Probe.lean";
+const NO_AXIOMS: Str = "does not depend on any axioms";
+const REPLAY_FAILURE: Str = "Lean audit failed (";
+const PROBE_SOURCE: Str = "import Bad\n#print axioms Example.forged\n#check Example.forged\n";
+const BAD_SOURCE: Str = "\nimport Lean\nopen Lean Elab Command in\nset_option debug.skipKernelTC true in\nrun_cmd do\n  liftCoreM <| addDecl <| .thmDecl {\n    name := `Example.forged\n    levelParams := []\n    type := mkConst ``False\n    value := mkConst ``True.intro\n  }\n";
+const VALUE_SOURCE: Str = "def Example.value : Nat := 1\ntheorem Example.ok : True := True.intro\n";
+const PARTIAL_SOURCE: Str = "partial def Example.loop (n : Nat) : Nat := Example.loop n\ntheorem Example.ok : True := True.intro\n";
+const SORRY_SOURCE: Str = "theorem Example.incomplete : False := by sorry\n";
+const INITIALIZER: Str = "initialize do IO.FS.writeFile ";
+const INITIALIZER_END: Str = " \"ran\"\ntheorem Example.ok : True := True.intro\n";
+const SENTINEL: Str = "initializer-must-not-run.txt";
+
+fn refused(in config: Runner, in module: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let output = match audit(in config, in module, in name, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    audit_error(in output, in "")
+}
+
+pub fn artifacts(in config: Runner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    refused(in config, in ABSENT, in MISSING)
+        && build(in config, in MODEL, in VALUE_SOURCE.as_bytes())
+        && refused(in config, in MODEL, in MISSING)
+        && refused(in config, in MODEL, in DEFINITION)
+        && build(in config, in MODEL, in PARTIAL_SOURCE.as_bytes())
+        && refused(in config, in MODEL, in OK)
+}
+
+pub fn initializer(in config: Runner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    if !build(in config, in MODEL, in SORRY_SOURCE.as_bytes()) {
+        return false;
+    }
+    let output = match audit(in config, in MODEL, in INCOMPLETE, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(outcome) => outcome,
+        Option::None => return false,
+    };
+    let d = match report(in output, false) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    if !single(in d, unique_field(in d, root(in d), in DENIED), in SORRY) {
+        return false;
+    }
+    let sentinel = join(in config.objects.as_str(), in SENTINEL);
+    let mut input = ChunkSeq::new[u8]();
+    put(inout input, in INITIALIZER);
+    put_string(inout input, in sentinel.as_bytes());
+    put(inout input, in INITIALIZER_END);
+    if !build(in config, in MODEL, in input.as_slice()) {
+        return false;
+    }
+    if exists(in sentinel.as_str()) {
+        remove_file(in sentinel.as_str());
+    }
+    let checked = match audit(in config, in MODEL, in OK, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(outcome) => outcome,
+        Option::None => return false,
+    };
+    let result = parse(in checked.stdout_bytes.as_slice());
+    !failed(in result) && !exists(in sentinel.as_str())
+}
+
+pub fn kernel(in config: Runner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    if !build(in config, in BAD, in BAD_SOURCE.as_bytes()) {
+        return false;
+    }
+    let dir = config.objects.as_str();
+    let path = join(in dir, in PROBE);
+    write(in path.as_str(), in PROBE_SOURCE.as_bytes());
+    let mut args = arguments();
+    push(inout args, in TRUST);
+    push(inout args, in PROBE);
+    let probe = match execute(in config, in dir, in dir, in args) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !ok(in probe) || !contains(in probe, in NO_AXIOMS) {
+        return false;
+    }
+    let output = match audit(in config, in BAD, in FORGED, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(outcome) => outcome,
+        Option::None => return false,
+    };
+    let d = parse(in output.stdout_bytes.as_slice());
+    let problem = unique_field(in d, root(in d), in ERROR);
+    let detail = text(in d, problem, in MESSAGE);
+    audit_error(in output, in REPLAY_FAILURE)
+        && starts_with(in detail.as_bytes(), in REPLAY_FAILURE.as_bytes())
+        && unique_field(in d, root(in d), in ACCEPTED) == NONE
+}

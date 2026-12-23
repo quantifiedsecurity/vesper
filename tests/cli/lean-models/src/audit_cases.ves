@@ -1,0 +1,101 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, create_dir, write_stderr};
+use @vesper/json-doc::json::{item, items, root, unique_field};
+use self::audit_invocations::{MODEL, NO_ALLOW, NO_EXTRA, audit, build, report};
+use self::audit_options::options;
+use self::audit_rejections::{artifacts, initializer, kernel};
+use self::audit_success::{foundations, transitive};
+use self::packet_audit::DENIED;
+use self::proof_controls::refused;
+use self::proof_fields::{join, string};
+use self::proof_io::{Runner, runner};
+
+pub const CLI: Str = "proof_audit_cli";
+const NATIVE: Str = "Example.indirect";
+const SOURCE: Str = "import Lean\ntheorem Example.native : (List.range 20).length = 20 := by native_decide\ntheorem Example.indirect : (List.range 20).length = 20 := Example.native\n";
+const SEGMENT: Str = "._native.";
+const REJECTION: Str = "cannot be allowed";
+const OPTIONS: Str = "options";
+const FOUNDATIONS: Str = "foundations";
+const AXIOMS: Str = "axioms";
+const INPUTS: Str = "inputs";
+const INITIALIZER: Str = "initializer";
+const KERNEL: Str = "kernel";
+const NATIVE_DECIDE: Str = "native-decide";
+const FAILURE: Str = "proof audit case failed: ";
+
+fn compiler_claim(in config: Runner) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    if !build(in config, in MODEL, in SOURCE.as_bytes()) {
+        return false;
+    }
+    let output = match audit(in config, in MODEL, in NATIVE, in NO_EXTRA, in NO_ALLOW) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let d = match report(in output, false) {
+        Option::Some(doc) => doc,
+        Option::None => return false,
+    };
+    let denied = unique_field(in d, root(in d), in DENIED);
+    for i in 0..items(in d, denied) {
+        let name = string(in d, item(in d, denied, i));
+        if find(in name.as_bytes(), in SEGMENT.as_bytes()).is_some() {
+            let result = match audit(
+                in config,
+                in MODEL,
+                in NATIVE,
+                in NO_EXTRA,
+                in name.as_str(),
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            return refused(in result)
+                && find(in result.stderr_bytes.as_slice(), in REJECTION.as_bytes()).is_some();
+        }
+    }
+    false
+}
+
+fn one(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str, in label: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let dir = join(in scratch, in label);
+    create_dir(in dir.as_str());
+    let config = match runner(in lean, in compiler, in dir.as_str(), false) {
+        Option::Some(config) => config,
+        Option::None => return false,
+    };
+    let valid = if label == OPTIONS {
+        options(in config)
+    } else if label == FOUNDATIONS {
+        foundations(in config, in repo)
+    } else if label == AXIOMS {
+        transitive(in config)
+    } else if label == INPUTS {
+        artifacts(in config)
+    } else if label == INITIALIZER {
+        initializer(in config)
+    } else if label == KERNEL {
+        kernel(in config)
+    } else {
+        label == NATIVE_DECIDE && compiler_claim(in config)
+    };
+    if !valid {
+        write_stderr(in FAILURE.as_bytes());
+        write_stderr(in label.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    }
+    valid
+}
+
+pub fn suite(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    one(in repo, in lean, in compiler, in scratch, in OPTIONS)
+        && one(in repo, in lean, in compiler, in scratch, in FOUNDATIONS)
+        && one(in repo, in lean, in compiler, in scratch, in AXIOMS)
+        && one(in repo, in lean, in compiler, in scratch, in INPUTS)
+        && one(in repo, in lean, in compiler, in scratch, in INITIALIZER)
+        && one(in repo, in lean, in compiler, in scratch, in KERNEL)
+        && one(in repo, in lean, in compiler, in scratch, in NATIVE_DECIDE)
+}

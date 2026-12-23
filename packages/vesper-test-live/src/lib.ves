@@ -44,6 +44,7 @@ use @vesper/json-doc::json::{
     kind,
     parse,
     put_str_of,
+    put_u64,
     root,
     str_is,
     u64_value,
@@ -79,6 +80,13 @@ fn byte(in d: Slice[u8], i: u64) -> u8 {
     d.try_get(i).unwrap_or(0)
 }
 
+pub fn utf8_or_empty(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(text) => text,
+        Option::None => String::new(),
+    }
+}
+
 // Whether `needle` occurs in `data` at `at`.
 fn starts_with_at(in data: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
     let end = at +% needle.len();
@@ -97,23 +105,13 @@ pub fn contains(in data: Slice[u8], in needle: Slice[u8]) -> bool {
 
 // `n` in decimal.
 pub fn number_text(n: u64) -> String {
+    utf8_or_empty(in decimal_bytes(n).as_slice())
+}
+
+fn decimal_bytes(n: u64) -> ChunkSeq[u8] {
     let mut digits = ChunkSeq::new[u8]();
-    let mut rest = n;
-    if rest == 0 {
-        digits.push(DIGIT_ZERO);
-    }
-    while rest > 0 {
-        digits.push(DIGIT_ZERO +% wrapping_u8(rest % DECIMAL_BASE));
-        rest = rest / DECIMAL_BASE;
-    }
-    let mut ordered = ChunkSeq::new[u8]();
-    for k in 0..digits.len() {
-        ordered.push(byte(in digits.as_slice(), digits.len() -% 1 -% k));
-    }
-    match String::from_utf8(in ordered.as_slice()) {
-        Option::Some(text) => text,
-        Option::None => String::new(),
-    }
+    put_u64(inout digits, n);
+    digits
 }
 
 // What the run printed on standard output and then on standard error.
@@ -160,10 +158,7 @@ pub fn after_marker(in data: Slice[u8], in marker: Str, last: bool) -> String {
     {
         end = end +% 1;
     }
-    match String::from_utf8(in data[start..end]) {
-        Option::Some(text) => text,
-        Option::None => String::new(),
-    }
+    utf8_or_empty(in data[start..end])
 }
 
 // Says on standard error what a failed check was; passes `ok` on.
@@ -257,6 +252,21 @@ fn command(
         Result::Ok(spec) => spec,
         Result::Err(_) => return Option::None,
     };
+    if configure(inout spec, in dir, in words, in env, cached) {
+        Option::Some(spec)
+    } else {
+        discard(sink spec);
+        Option::None
+    }
+}
+
+fn configure(
+    inout spec.{process}: CommandSpec,
+    in dir: Str,
+    in words: Str,
+    in env: Str,
+    cached: bool,
+) -> bool eff [Ffi[StdEnv]] {
     let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
     // `vesper test` serves no verdict from the cache unless the check is about it.
     if !cached {
@@ -315,12 +325,7 @@ fn command(
         }
         from = stop +% 1;
     }
-    if good {
-        Option::Some(spec)
-    } else {
-        discard(sink spec);
-        Option::None
-    }
+    good
 }
 
 // Starts the compiler in `dir` with the arguments `words` and the environment words `env`, its
@@ -375,23 +380,24 @@ pub fn build_tool(in compiler: Str, in repo: Str, in dir: Str, in name: Str) -> 
 
 // `text` with every `from` replaced by `to`.
 pub fn replaced(in text: Str, in from: Str, in to: Str) -> String {
-    let bytes = text.as_bytes();
-    let needle = from.as_bytes();
+    utf8_or_empty(
+        in replace_bytes(in text.as_bytes(), in from.as_bytes(), in to.as_bytes()).as_slice()
+    )
+}
+
+fn replace_bytes(in bytes: Slice[u8], in needle: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
     let mut result = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
     while at < bytes.len() {
         if starts_with_at(in bytes, at, in needle) {
-            result.extend(in to.as_bytes());
+            result.extend(in to);
             at = at +% needle.len();
         } else {
             result.push(byte(in bytes, at));
             at = at +% 1;
         }
     }
-    match String::from_utf8(in result.as_slice()) {
-        Option::Some(text) => text,
-        Option::None => String::new(),
-    }
+    result
 }
 
 // Whether `dir`'s file `name` exists.
@@ -410,7 +416,8 @@ pub fn unchanged(in dir: Str, in name: Str, in text: Str) -> bool eff [Ffi[StdFs
     location.push_str(in "/");
     location.push_str(in name);
     handle Fail[IoError] in {
-        read(in location.as_str()).as_slice().eq(in text.as_bytes())
+        let contents = read(in location.as_str());
+        contents.as_slice().eq(in text.as_bytes())
     } with {
         return same => same,
         raise(_, _) => false,
@@ -617,14 +624,21 @@ pub fn length(in doc: Doc, in path: Str) -> u64 {
     }
 }
 
+pub fn string_bytes(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if node != MISSING {
+        put_str_of(inout text, in doc, node);
+    }
+    text
+}
+
 // The unsigned integer a string at `path` holds in decimal, or 0.
 pub fn decimal_string(in doc: Doc, in path: Str) -> u64 {
     let node = at(in doc, in path);
     if node == MISSING || kind(in doc, node) != STRING {
         return 0;
     }
-    let mut text = ChunkSeq::new[u8]();
-    put_str_of(inout text, in doc, node);
+    let text = string_bytes(in doc, node);
     let digits = text.as_slice();
     let mut value: u64 = 0;
     for i in 0..digits.len() {
@@ -667,8 +681,7 @@ fn equal_nodes(in left: Doc, x: u64, in right: Doc, y: u64) -> bool {
             return false;
         }
         for i in 0..n {
-            let mut name = ChunkSeq::new[u8]();
-            put_str_of(inout name, in left, entry_key(in left, x, i));
+            let name = string_bytes(in left, entry_key(in left, x, i));
             let key = match String::from_utf8(in name.as_slice()) {
                 Option::Some(key) => key,
                 Option::None => return false,
@@ -681,10 +694,8 @@ fn equal_nodes(in left: Doc, x: u64, in right: Doc, y: u64) -> bool {
         return true;
     }
     if k == STRING {
-        let mut a = ChunkSeq::new[u8]();
-        let mut b = ChunkSeq::new[u8]();
-        put_str_of(inout a, in left, x);
-        put_str_of(inout b, in right, y);
+        let a = string_bytes(in left, x);
+        let b = string_bytes(in right, y);
         return a.as_slice().eq(in b.as_slice());
     }
     if k == NUMBER {
@@ -703,19 +714,7 @@ fn equal_nodes(in left: Doc, x: u64, in right: Doc, y: u64) -> bool {
 // Appends the message `json` to `out` as a language-server frame.
 pub fn frame(inout r#out: ChunkSeq[u8], in json: Str) {
     r#out.extend(in FRAME_HEADER.as_bytes());
-    let mut digits = ChunkSeq::new[u8]();
-    let mut n = json.len();
-    if n == 0 {
-        digits.push(DIGIT_ZERO);
-    }
-    while n > 0 {
-        digits.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_BASE));
-        n = n / DECIMAL_BASE;
-    }
-    let reversed = digits.as_slice();
-    for k in 0..reversed.len() {
-        r#out.push(byte(in reversed, reversed.len() -% 1 -% k));
-    }
+    put_u64(inout r#out, json.len());
     r#out.extend(in FRAME_BREAK.as_bytes());
     r#out.extend(in json.as_bytes());
 }

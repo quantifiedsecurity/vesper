@@ -137,10 +137,14 @@ use self::kinds::{
     kind_name,
 };
 use self::lex::{
+    lex,
     max_diagnostics,
     multiline_layout,
     multiline_line,
+    token_count,
     token_end,
+    token_kind,
+    token_start,
     token_sym,
     token_word,
     tokens_new,
@@ -1342,6 +1346,9 @@ fn attr_paren_args(inout p: P) {
 
 pub const MUST_INSPECT: Str = "must_inspect";
 pub const REALTIME_ATTRIBUTE: Str = "realtime";
+// The arguments of `@realtime(..)`, each a positive integer.
+pub const REALTIME_STACK_BUDGET: Str = "stack_budget_bytes";
+pub const REALTIME_PERIOD: Str = "period_us";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
 // The attribute of a type alias whose `Option` packs into its value (§2.2).
@@ -1377,7 +1384,114 @@ fn realtime_attr(inout p: P, seen: bool) -> bool {
     }
     bump(inout p);
     bump(inout p);
+    if at(in p, k_l_paren()) {
+        realtime_args(inout p);
+    }
     true
+}
+
+fn realtime_argument(in p: P, in name: Str) -> bool {
+    kind(in p) == k_lower() && tok_is(in p, idx(in p, 0), in name)
+}
+
+// `(stack_budget_bytes = N, period_us = N)`: either or both, each once.
+fn realtime_args(inout p: P) {
+    expect(inout p, k_l_paren());
+    let mut budget = false;
+    let mut period = false;
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) || p.halted {
+            break;
+        }
+        if realtime_argument(in p, in REALTIME_STACK_BUDGET) {
+            if budget {
+                err(inout p, in "duplicate @realtime argument");
+            }
+            budget = true;
+        } else if realtime_argument(in p, in REALTIME_PERIOD) {
+            if period {
+                err(inout p, in "duplicate @realtime argument");
+            }
+            period = true;
+        } else {
+            err(inout p, in "@realtime takes stack_budget_bytes and period_us");
+        }
+        bump(inout p);
+        expect(inout p, k_eq());
+        let (parsed, value) = if at(in p, k_int()) {
+            int_value(in p, idx(in p, 0))
+        } else {
+            (false, 0)
+        };
+        if !parsed || value == 0 {
+            err(inout p, in "a @realtime argument takes a positive integer");
+        }
+        if !at(in p, k_r_paren()) {
+            bump(inout p);
+        }
+        if !at(in p, k_comma()) {
+            break;
+        }
+        bump(inout p);
+    }
+    expect(inout p, k_r_paren());
+}
+
+// The first token at or after `i` that is not trivia, or the token count.
+fn significant(in tokens: Tokens, i: u64) -> u64 {
+    let mut at = i;
+    while at < token_count(in tokens) && trivia_kind(token_kind(in tokens, at)) {
+        at = inc(at);
+    }
+    at
+}
+
+// The `stack_budget_bytes` that the `@realtime` attribute of a function
+// names. `declaration` is its source text from the first attribute on; the
+// parser has already accepted it.
+pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
+    let mut diags = diags_new();
+    let tokens = lex(in declaration, inout diags);
+    let count = token_count(in tokens);
+    let mut inside = false;
+    let mut i = significant(in tokens, 0);
+    while i < count && token_kind(in tokens, i) != k_fn() {
+        let next = significant(in tokens, inc(i));
+        if inside {
+            if token_kind(in tokens, i) == k_r_paren() {
+                break;
+            }
+            if token_is(in declaration, in tokens, i, in REALTIME_STACK_BUDGET) {
+                // The name, `=`, then the value.
+                let at = significant(in tokens, inc(next));
+                if at >= count {
+                    break;
+                }
+                let (parsed, value) = integer_word(
+                    in declaration,
+                    token_start(in tokens, at),
+                    token_end(in tokens, at),
+                );
+                return if parsed {
+                    Option::Some(value)
+                } else {
+                    Option::None
+                };
+            }
+        } else if token_kind(in tokens, i) == k_at() && next < count {
+            let open = significant(in tokens, inc(next));
+            inside = open < count
+                && token_is(in declaration, in tokens, next, in REALTIME_ATTRIBUTE)
+                && token_kind(in tokens, open) == k_l_paren();
+        }
+        i = next;
+    }
+    Option::None
+}
+
+fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
+    let start = token_start(in tokens, i);
+    token_text_is(in source, start, token_end(in tokens, i) -% start, in word.as_bytes())
 }
 
 fn at_lint_attr(in p: P, offset: u64) -> bool {
@@ -1544,6 +1658,32 @@ fn skip_test_block(inout p: P) {
     if depth != 0 {
         expect(inout p, k_r_brace());
     }
+}
+
+// `lazy V(name: T, spine: !Box[E]) => e`, a variant that `match` forces
+// (§13.4). Lowering checks the `!` marker.
+fn lazy_variant(inout p: P) {
+    bump(inout p);
+    upper(inout p);
+    expect(inout p, k_l_paren());
+    let mark = p.binds.len();
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) {
+            break;
+        }
+        let name = lower(inout p);
+        p.binds.push(tsym(in p, name));
+        expect(inout p, k_colon());
+        eat(inout p, k_bang());
+        ty(inout p);
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_paren());
+    expect(inout p, k_fat_arrow());
+    expr(inout p);
+    p.binds.truncate(mark);
 }
 
 // The rest of a closed enum after `repr`: the representation type, then
@@ -1895,6 +2035,13 @@ fn declaration(inout p: P) -> bool {
         loop {
             if at(in p, k_r_brace()) || at(in p, k_eof()) {
                 break;
+            }
+            if at_lower(in p, 0, in "lazy") && nth(in p, 1) == k_upper() {
+                lazy_variant(inout p);
+                if !eat(inout p, k_comma()) {
+                    break;
+                }
+                continue;
             }
             upper(inout p);
             if at(in p, k_l_brace()) {

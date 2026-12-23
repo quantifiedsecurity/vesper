@@ -380,4 +380,124 @@ example : ¬ ok (fun _ => true) false (call (branch (var 0) (lit 1) (lit 2)) (va
 example : ok (fun _ => true) false (sel (var 0) (var 1) (var 2)) := by
   simp [ok]
 
+/-! ## Effect Graph and Transitive Coverage for `.vsys` Bindings, Callbacks, and Host Imports -/
+
+inductive BindingKind where
+  | vesperFn
+  | vsysFfi
+  | reentrantCallback
+  | wasiHostImport
+  deriving DecidableEq, Repr
+
+structure EffectNode where
+  kind : BindingKind
+  directMask : UInt64
+  callees : List Nat
+  callbacks : List Nat
+  hostCeiling : UInt64
+
+def hasEffectBit (mask : UInt64) (bit : UInt64) : Bool :=
+  (mask &&& bit) != 0
+
+private theorem hasEffectBit_or_left (x y bit : UInt64) (h : hasEffectBit x bit = true) :
+    hasEffectBit (x ||| y) bit = true := by
+  simp only [hasEffectBit, bne_iff_ne, ne_eq] at h ⊢
+  intro hzero
+  have hbit : ∀ (k : Nat) (hk : k < 64),
+      ((x ||| y) &&& bit).toBitVec[k] = false := by
+    intro k hk
+    rw [hzero]
+    simp
+  have hx0 : ∀ (k : Nat) (hk : k < 64), (x &&& bit).toBitVec[k] = false := by
+    intro k hk
+    have hk0 := hbit k hk
+    simp only [UInt64.toBitVec_and, UInt64.toBitVec_or, BitVec.getElem_and, BitVec.getElem_or] at hk0 ⊢
+    cases hx : x.toBitVec[k] <;> cases hy : y.toBitVec[k] <;> cases hb : bit.toBitVec[k] <;>
+      simp [hx, hy, hb] at hk0 ⊢
+  apply h
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getElem_eq
+  intro k hk
+  simpa [UInt64.toBitVec_zero] using hx0 k hk
+
+private theorem foldl_or_preserves_bit (f : Nat → UInt64) (xs : List Nat) (init bit : UInt64)
+    (h : hasEffectBit init bit = true) :
+    hasEffectBit (xs.foldl (fun acc c => acc ||| f c) init) bit = true := by
+  induction xs generalizing init with
+  | nil => exact h
+  | cons c rest ih =>
+      exact ih (init ||| f c) (hasEffectBit_or_left init (f c) bit h)
+
+private theorem foldl_or_includes_member (f : Nat → UInt64) (xs : List Nat) (init bit : UInt64)
+    {target : Nat} (hMem : target ∈ xs) (hBit : hasEffectBit (f target) bit = true) :
+    hasEffectBit (xs.foldl (fun acc c => acc ||| f c) init) bit = true := by
+  induction xs generalizing init with
+  | nil => cases hMem
+  | cons c rest ih =>
+      rcases List.mem_cons.mp hMem with rfl | hTail
+      · have hComm : (init ||| f target) = (f target ||| init) := by
+          apply UInt64.eq_of_toBitVec_eq
+          simp [BitVec.or_comm]
+        apply foldl_or_preserves_bit f rest (init ||| f target) bit
+        rw [hComm]
+        exact hasEffectBit_or_left (f target) init bit hBit
+      · exact ih (init ||| f c) hTail
+
+/-- One-step effect-graph transfer across direct `.vsys` FFI / WASI host effects,
+downstream callees, and re-entrant callback edges. -/
+def effectStep (graph : Nat → EffectNode) (summary : Nat → UInt64) (v : Nat) : UInt64 :=
+  let n := graph v
+  let withCallees := n.callees.foldl (fun acc c => acc ||| summary c) n.directMask
+  n.callbacks.foldl (fun acc cb => acc ||| summary cb) withCallees
+
+def withinHostCeiling (mask ceiling : UInt64) : Prop :=
+  ∀ bit : UInt64, hasEffectBit mask bit = true → hasEffectBit ceiling bit = true
+
+theorem effectGraph_direct_covered (graph : Nat → EffectNode) (summary : Nat → UInt64)
+    (v : Nat) (bit : UInt64) (h : hasEffectBit (graph v).directMask bit = true) :
+    hasEffectBit (effectStep graph summary v) bit = true := by
+  unfold effectStep
+  apply foldl_or_preserves_bit
+  exact foldl_or_preserves_bit summary (graph v).callees (graph v).directMask bit h
+
+theorem effectGraph_callee_covered (graph : Nat → EffectNode) (summary : Nat → UInt64)
+    (v callee : Nat) (bit : UInt64)
+    (hMem : callee ∈ (graph v).callees)
+    (hBit : hasEffectBit (summary callee) bit = true) :
+    hasEffectBit (effectStep graph summary v) bit = true := by
+  unfold effectStep
+  apply foldl_or_preserves_bit
+  exact foldl_or_includes_member summary (graph v).callees (graph v).directMask bit hMem hBit
+
+theorem effectGraph_callback_reentrant_covered (graph : Nat → EffectNode)
+    (summary : Nat → UInt64) (v cb : Nat) (bit : UInt64)
+    (hMem : cb ∈ (graph v).callbacks)
+    (hBit : hasEffectBit (summary cb) bit = true) :
+    hasEffectBit (effectStep graph summary v) bit = true := by
+  unfold effectStep
+  exact foldl_or_includes_member summary (graph v).callbacks _ bit hMem hBit
+
+theorem host_import_ceiling_sound (graph : Nat → EffectNode) (summary : Nat → UInt64)
+    (v : Nat) (hFixed : summary v = effectStep graph summary v)
+    (hCeil : withinHostCeiling (summary v) (graph v).hostCeiling) :
+    (∀ bit, hasEffectBit (graph v).directMask bit = true →
+      hasEffectBit (graph v).hostCeiling bit = true) ∧
+    (∀ c ∈ (graph v).callees, ∀ bit, hasEffectBit (summary c) bit = true →
+      hasEffectBit (graph v).hostCeiling bit = true) ∧
+    (∀ cb ∈ (graph v).callbacks, ∀ bit, hasEffectBit (summary cb) bit = true →
+      hasEffectBit (graph v).hostCeiling bit = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro bit h
+    apply hCeil
+    rw [hFixed]
+    exact effectGraph_direct_covered graph summary v bit h
+  · intro c hc bit h
+    apply hCeil
+    rw [hFixed]
+    exact effectGraph_callee_covered graph summary v c bit hc h
+  · intro cb hcb bit h
+    apply hCeil
+    rw [hFixed]
+    exact effectGraph_callback_reentrant_covered graph summary v cb bit hcb h
+
 end CapabilityEffects

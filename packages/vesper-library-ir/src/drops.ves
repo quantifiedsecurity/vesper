@@ -44,7 +44,7 @@ use @vesper/check-data::world::{World, constructor, field_step};
 use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
-use self::facts::{FactNames, fact_names, pattern_end, scrutinees, type_contains_box};
+use self::facts::{FactNames, fact_names, is_drop_leaf, pattern_end, scrutinees, type_contains_leaf};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -86,6 +86,9 @@ pub enum DropKind: _ {
 const CLOSURE_PREFIX: Str = "$closure_";
 // Its length in bytes, where its span numbers start.
 const CLOSURE_PREFIX_LEN: u64 = 9;
+// The name prefix of a handler clause's body function.
+const CLAUSE_PREFIX: Str = "$handler_clause_";
+const CLAUSE_PREFIX_LEN: u64 = 16;
 // The separator of a nested name's span numbers.
 const UNDERSCORE: u8 = 95;
 const ASCII_ZERO: u64 = 48;
@@ -269,12 +272,15 @@ pub struct Dx {
     fx: FactNames,
     never: u32,
     collect_abort: bool,
+    // The `.vsys` handle types with a drop import whose drops are planned
+    // in place of `Box[T]`'s; empty when `Box` drops are planned.
+    handles: ChunkSeq[u32],
 }
 
 const ASKED_NO: u8 = 1;
 const ASKED_YES: u8 = 2;
 
-fn holds_box(inout t: Types, in wd: World, inout dx.{boxed}: Dx, ty: u32) -> bool {
+fn holds_box(inout t: Types, in wd: World, inout dx.{boxed, handles}: Dx, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -282,7 +288,7 @@ fn holds_box(inout t: Types, in wd: World, inout dx.{boxed}: Dx, ty: u32) -> boo
     if known != 0 {
         return known == ASKED_YES;
     }
-    let yes = type_contains_box(inout t, in wd, ty);
+    let yes = type_contains_leaf(inout t, in wd, ty, in dx.handles);
     loop {
         if dx.boxed.len() > w(ty) {
             break;
@@ -297,14 +303,10 @@ fn holds_box(inout t: Types, in wd: World, inout dx.{boxed}: Dx, ty: u32) -> boo
     yes
 }
 
-fn is_box_type(in t: Types, in wd: World, ty: u32) -> bool {
-    let n = t.node(ty);
-    n.kind == TyKind::Named && w(n.n) == 1 && wd.is_box_name(n.name)
-}
-
-// `fip::box_inner`, or NONE32.
+// `fip::box_inner` of a `Box[T]`, or NONE32.
 fn box_inner(in t: Types, in wd: World, ty: u32) -> u32 {
-    if is_box_type(in t, in wd, ty) {
+    let n = t.node(ty);
+    if n.kind == TyKind::Named && w(n.n) == 1 && wd.is_box_name(n.name) {
         t.arg(ty, 0)
     } else {
         NONE32
@@ -1043,7 +1045,13 @@ fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
 
 // `live_box_inputs`: the `Box` values defined in another block that each
 // block needs on arrival.
-fn live_inputs(inout t: Types, in wd: World, inout dx.{boxed}: Dx, in p: Program, inout cx: Cx) {
+fn live_inputs(
+    inout t: Types,
+    in wd: World,
+    inout dx.{boxed, handles}: Dx,
+    in p: Program,
+    inout cx: Cx,
+) {
     let nb = cx.f.bc;
     // definitions: value -> block + 1
     let mut def = take_vector[u64](inout t.work.words);
@@ -1147,7 +1155,7 @@ fn remaining(
     if !holds_box(inout t, in wd, inout dx, ty) {
         return;
     }
-    if is_box_type(in t, in wd, ty) {
+    if is_drop_leaf(in t, in wd, in dx.handles, ty) {
         r#out.push(here);
         return;
     }
@@ -1255,7 +1263,7 @@ fn owns_path(in cx: Cx, in s: St, i: u64, path: PRef) -> bool {
 fn droppable(
     inout t: Types,
     in wd: World,
-    inout dx.{boxed}: Dx,
+    inout dx.{boxed, handles}: Dx,
     in cx: Cx,
     in s: St,
     i: u64,
@@ -1309,6 +1317,7 @@ fn bind_slots(
     ty: u32,
     inout s: St,
     pass: u8,
+    boxes: bool,
 ) {
     let kind = p.op(at);
     let body = add(at, PAT_HEAD);
@@ -1324,14 +1333,14 @@ fn bind_slots(
         for i in 0..n {
             if i < w(tn.n) {
                 let a = t.arg(ty, i);
-                bind_slots(inout t, in names, in wd, in p, q, a, inout s, pass);
+                bind_slots(inout t, in names, in wd, in p, q, a, inout s, pass, boxes);
             }
             q = pattern_end(in p, q);
         }
     } else if kind == Pat::Constructor {
-        if is_box_pattern(in p, in names, in wd, at) {
+        if boxes && is_box_pattern(in p, in names, in wd, at) {
             let inner = box_inner(in t, in wd, ty);
-            bind_slots(inout t, in names, in wd, in p, add(body, 4), inner, inout s, pass);
+            bind_slots(inout t, in names, in wd, in p, add(body, 4), inner, inout s, pass, boxes);
             return;
         }
         let found = ctor(in names, in wd, n32(p.op(body)));
@@ -1358,7 +1367,7 @@ fn bind_slots(
             let fi = wd.find_field(variant, fname);
             if fi != NONE32 {
                 let ft = substitute(inout t, wd.field(w(fi)).ty, in vars);
-                bind_slots(inout t, in names, in wd, in p, inc(q), ft, inout s, held);
+                bind_slots(inout t, in names, in wd, in p, inc(q), ft, inout s, held, boxes);
             }
             q = pattern_end(in p, inc(q));
         }
@@ -1662,7 +1671,17 @@ fn block_drops(
             if u8_at(in cx.borrowed, v) != 0 {
                 pass = TyPass::In;
             }
-            bind_slots(inout t, in names, in wd, in p, inc(a), vty, inout s, pass);
+            bind_slots(
+                inout t,
+                in names,
+                in wd,
+                in p,
+                inc(a),
+                vty,
+                inout s,
+                pass,
+                dx.handles.is_empty(),
+            );
         } else if op == Op::Write {
             let gone = disown(inout s, n32(p.op(add(a, 2))));
             let (root, path) = place_parts(inout names, inout cx.ar, n32(p.op(a)));
@@ -2355,13 +2374,9 @@ fn split_edge(inout p: Program, fi: u64, from: u64, to: u64) -> u64 {
 
 // Rewrites function `fi`'s drop tables from `plan` (an empty plan clears
 // them), placing its edge drops.
-fn write_plan(
-    inout work.{ids, words}: WorkVectors,
-    inout p: Program,
-    fi: u64,
-    inout plan: Plan,
-    in ar: ChunkSeq[u32],
-) {
+// Records each edge drop before the `Jump` that takes its edge, splitting
+// a branch or match edge with a block for it.
+fn place_edges(inout work.{words}: WorkVectors, inout p: Program, fi: u64, inout plan: Plan) {
     // edges, by (source, target), each placed once
     let n = plan.table.len();
     let mut es = take_vector[u64](inout work.words);
@@ -2423,6 +2438,18 @@ fn write_plan(
             }
         }
     }
+    return_vector[u64](inout work.words, sink et);
+    return_vector[u64](inout work.words, sink es);
+}
+
+fn write_plan(
+    inout work.{ids, words}: WorkVectors,
+    inout p: Program,
+    fi: u64,
+    inout plan: Plan,
+    in ar: ChunkSeq[u32],
+) {
+    place_edges(inout work, inout p, fi, inout plan);
     let f = p.function(fi);
     let mut joins = take_vector[u64](inout work.words);
     let rest = trailer_drops_at(in p, f, inout joins);
@@ -2441,8 +2468,6 @@ fn write_plan(
     nf.tn = p.ops.len() -% ta;
     let ok = p.fns.try_set(fi, nf);
     return_vector[u64](inout work.words, sink joins);
-    return_vector[u64](inout work.words, sink et);
-    return_vector[u64](inout work.words, sink es);
 }
 
 fn cx_new(fi: u64, f: FnRow) -> Cx {
@@ -2478,7 +2503,7 @@ fn lent_risk(
     inout t: Types,
     in names: Names,
     in wd: World,
-    inout dx.{boxed}: Dx,
+    inout dx.{boxed, handles}: Dx,
     in cx: Cx,
 ) -> bool {
     if !names.has_prefix(cx.f.name, in CLOSURE_PREFIX.as_bytes()) {
@@ -2624,6 +2649,10 @@ pub copy struct AbortDrop {
     place: bool,
     id: u64,
     ty: u32,
+    // The field path below a place: `path_n` names at `path_at` of the names
+    // `fail_exit_drops` gives, none for the whole value.
+    path_at: u64,
+    path_n: u64,
 }
 
 pub fn fail_exit_drops(
@@ -2633,9 +2662,16 @@ pub fn fail_exit_drops(
     inout t: Types,
     in wd: World,
     inout result: ChunkSeq[AbortDrop],
+    inout path_names: ChunkSeq[u32],
 ) -> bool {
     let fx = fact_names(inout names);
-    let mut dx = Dx { boxed: ChunkSeq::new[u8](), fx, never: wd.k.never, collect_abort: true };
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx,
+        never: wd.k.never,
+        collect_abort: true,
+        handles: ChunkSeq::new[u32](),
+    };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
     header_words(in p, f, inout cx);
@@ -2652,8 +2688,13 @@ pub fn fail_exit_drops(
     for i in 0..plan.table.len() {
         if u8_at(in plan.table, i) == Table::Abort {
             let kind = u8_at(in plan.kind, i);
-            if kind == DropKind::OtherFields || pref_at(in plan.path.as_slice(), i).n != 0 {
+            if kind == DropKind::OtherFields {
                 return false;
+            }
+            let path = pref_at(in plan.path.as_slice(), i);
+            let path_at = path_names.len();
+            for k in 0..path.n {
+                path_names.push(comp(in cx.ar, path, k));
             }
             result.push(AbortDrop {
                 block: u64_at(in plan.blk, i),
@@ -2661,7 +2702,153 @@ pub fn fail_exit_drops(
                 place: kind == DropKind::Place,
                 id: u64_at(in plan.val, i),
                 ty: u32_at(in plan.ty, i),
+                path_at,
+                path_n: path.n,
             });
+        }
+    }
+    true
+}
+
+// One release of a `.vsys` handle, for `@vesper/ffi-drops` to emit: before
+// or after instruction `at` of block `block`, or before its terminator
+// (`table`). `DropKind::Value` names `value`; `Place` names the program path
+// `path` under `root`; `OtherFields` names `value` and the field `keep` it
+// keeps.
+pub copy struct HandleDrop {
+    table: u8,
+    block: u64,
+    at: u64,
+    kind: u8,
+    value: u32,
+    root: u32,
+    path: u64,
+    ty: u32,
+    keep: u32,
+}
+
+// A closure or handler clause body borrows what it captures: the handle
+// stays with the enclosing function, which releases it. Its captures are the
+// `sink` parameters spanning the body the function is named for.
+fn lend_nested_captures(
+    in names: Names,
+    name: u32,
+    in starts: ChunkSeq[u64],
+    in ends: ChunkSeq[u64],
+    inout passes: ChunkSeq[u8],
+) {
+    let at = if names.has_prefix(name, in CLOSURE_PREFIX.as_bytes()) {
+        CLOSURE_PREFIX_LEN
+    } else if names.has_prefix(name, in CLAUSE_PREFIX.as_bytes()) {
+        CLAUSE_PREFIX_LEN
+    } else {
+        return;
+    };
+    let start = number_at(in names, name, at);
+    if !start.ok {
+        return;
+    }
+    let end = number_at(in names, name, inc(start.next));
+    if !end.ok {
+        return;
+    }
+    for i in 0..passes.len() {
+        if u8_at(in passes, i) == TyPass::Sink
+            && u64_at(in starts, i) <= start.value
+            && u64_at(in ends, i) >= end.value
+        {
+            let ok = passes.try_set(i, TyPass::In);
+        }
+    }
+}
+
+// The releases of function `fi`'s handles (the `.vsys` types named in
+// `handles`): the plan of `elaborate_drops` with those types in place of
+// `Box[T]`, its edge drops placed, which splits edges of `p`. False when the
+// states reach no fixed point or an edge drop has no place, so a handle
+// would stay unreleased.
+pub fn handle_drop_plan(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in handles: ChunkSeq[u32],
+    fi: u64,
+    inout r#out: ChunkSeq[HandleDrop],
+) -> bool {
+    let fx = fact_names(inout names);
+    let mut owned = ChunkSeq::new[u32]();
+    for i in 0..handles.len() {
+        owned.push(u32_at(in handles, i));
+    }
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx,
+        never: wd.k.never,
+        collect_abort: false,
+        handles: owned,
+    };
+    let f = p.function(fi);
+    let mut cx = cx_new(fi, f);
+    header_words(in p, f, inout cx);
+    lend_nested_captures(in names, cx.f.name, in cx.ps0, in cx.ps1, inout cx.pp);
+    cx.borrowed = scrutinees(inout t.work, in p, fx, f, true);
+    let mut plan = plan_new();
+    if !elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan) {
+        return false;
+    }
+    let mut joins = take_vector[u64](inout t.work.words);
+    let rest = trailer_drops_at(in p, f, inout joins);
+    let placeable = edges_placeable(in p, f, in plan, in joins);
+    return_vector[u64](inout t.work.words, sink joins);
+    if !placeable {
+        return false;
+    }
+    place_edges(inout t.work, inout p, fi, inout plan);
+    for k in 0..plan.table.len() {
+        let table = u8_at(in plan.table, k);
+        if table == Table::Edge || table == Table::Abort {
+            continue;
+        }
+        let kind = u8_at(in plan.kind, k);
+        let val = n32(u64_at(in plan.val, k));
+        let mut drop = HandleDrop {
+            table,
+            block: u64_at(in plan.blk, k),
+            at: u64_at(in plan.at, k),
+            kind,
+            value: val,
+            root: 0,
+            path: 0,
+            ty: u32_at(in plan.ty, k),
+            keep: u32_at(in plan.keep, k),
+        };
+        if kind == DropKind::Place {
+            let path = pref_at(in plan.path.as_slice(), k);
+            let mut comps = take_vector[u32](inout t.work.ids);
+            for i in 0..path.n {
+                comps.push(comp(in cx.ar, path, i));
+            }
+            drop.value = 0;
+            drop.root = val;
+            drop.path = p.add_path(in comps);
+            return_vector[u32](inout t.work.ids, sink comps);
+        }
+        r#out.push(drop);
+    }
+    true
+}
+
+// Whether every edge drop of `plan` has a place: an edge out of a branch or
+// match to a block a join slot targets cannot be split.
+fn edges_placeable(in p: Program, f: FnRow, in plan: Plan, in joins: ChunkSeq[u64]) -> bool {
+    for k in 0..plan.table.len() {
+        if u8_at(in plan.table, k) == Table::Edge {
+            let pb = u64_at(in plan.blk, k);
+            let sb = u64_at(in plan.at, k);
+            if p.block(add(f.b0, pb)).term != Term::Jump && has64(in joins, sb) {
+                return false;
+            }
         }
     }
     true
@@ -2680,7 +2867,13 @@ pub fn elaborate_drops(
     if !wd.boxes_active() {
         return DropStatus::Ok;
     }
-    let mut dx = Dx { boxed: ChunkSeq::new[u8](), fx, never: wd.k.never, collect_abort: false };
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx,
+        never: wd.k.never,
+        collect_abort: false,
+        handles: ChunkSeq::new[u32](),
+    };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged
     let mut uses: ChunkSeq[ClosureUse] = ChunkSeq::new[ClosureUse]();
@@ -2726,17 +2919,7 @@ pub fn elaborate_drops(
         );
         let mut joins = take_vector[u64](inout t.work.words);
         let rest = trailer_drops_at(in p, f, inout joins);
-        let mut placeable = true;
-        for k in 0..plan.table.len() {
-            if u8_at(in plan.table, k) == Table::Edge {
-                let pb = u64_at(in plan.blk, k);
-                let sb = u64_at(in plan.at, k);
-                if p.block(add(f.b0, pb)).term != Term::Jump && has64(in joins, sb) {
-                    placeable = false;
-                }
-            }
-        }
-        if !solved || !placeable {
+        if !solved || !edges_placeable(in p, f, in plan, in joins) {
             plan = plan_new();
         }
         write_plan(inout t.work, inout p, fi, inout plan, in cx.ar);

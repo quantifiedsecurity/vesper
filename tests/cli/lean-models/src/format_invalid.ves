@@ -1,0 +1,98 @@
+use @vesper-std/bytes::ascii::SPACE;
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, kind_symlink, read, rename, symlink_metadata, write};
+use self::audit_invocations::flag;
+use self::format_report::{EMIT, refused, request, verify};
+use self::packet_audit::{JSON, LEAN, TIMEOUT};
+use self::proof_fields::join;
+use self::proof_io::{Runner, exited, push};
+use self::verify_tools::{ABSENT, SOURCE, TARGET, link, run, unchanged};
+
+const LIMIT: u64 = 131072;
+const BAD_BYTE: u8 = 255;
+const BAD_BODY: Str = "fn main(){let x=;";
+const UNFINISHED: Str = "fn main(){/* unclosed";
+const UNSUPPORTED: Str = "fn main(){unknown!{raw}}";
+const UNKNOWN: Str = "--unknown";
+const TOO_LONG: Str = "301";
+const ZERO: Str = "0";
+
+fn rejects(in config: Runner, in data: Slice[u8], missing: bool) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut inspect = request(in SOURCE, in JSON);
+    let mut witness = request(in SOURCE, in EMIT);
+    if missing {
+        let tool = join(in config.objects.as_str(), in ABSENT);
+        flag(inout inspect, in LEAN, in tool.as_str());
+        flag(inout witness, in LEAN, in tool.as_str());
+    }
+    let report = verify(in config, in data, in inspect)?;
+    let lean = verify(in config, in data, in witness)?;
+    Option::Some(refused(in report) && exited(in lean, 1) && lean.stdout_bytes.is_empty())
+}
+
+fn flags(in config: Runner, in data: Slice[u8], in extra: Str, in operand: Str) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut inspect = request(in SOURCE, in JSON);
+    push(inout inspect, in extra);
+    if !operand.is_empty() {
+        push(inout inspect, in operand);
+    }
+    let output = verify(in config, in data, in inspect)?;
+    Option::Some(refused(in output))
+}
+
+fn symlink(in config: Runner, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if os() == os_windows() {
+        return Option::Some(true);
+    }
+    let file = join(in config.objects.as_str(), in SOURCE);
+    let target = join(in config.objects.as_str(), in TARGET);
+    write(in file.as_str(), in data);
+    rename(in file.as_str(), in target.as_str());
+    if !link(in config, in TARGET, in SOURCE) {
+        return Option::None;
+    }
+    let args = request(in SOURCE, in JSON);
+    let output = run(in config, in args, false)?;
+    let info = symlink_metadata(in file.as_str());
+    let actual = read(in target.as_str());
+    Option::Some(
+        refused(in output)
+            && info.kind == kind_symlink()
+            && actual.as_slice().eq(in data)
+            && unchanged(in config, in SOURCE, in data)
+    )
+}
+
+pub fn invalid(in config: Runner, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut malformed = ChunkSeq::new[u8]();
+    malformed.extend(in "fn main(){".as_bytes());
+    malformed.push(BAD_BYTE);
+    malformed.extend(in "}".as_bytes());
+    let mut large = ChunkSeq::with_capacity[u8](LIMIT +% 1);
+    for _ in 0..(LIMIT +% 1) {
+        large.push(SPACE);
+    }
+    if !rejects(in config, in BAD_BODY.as_bytes(), false)?
+        || !rejects(in config, in UNFINISHED.as_bytes(), false)?
+        || !rejects(in config, in UNSUPPORTED.as_bytes(), false)?
+        || !rejects(in config, in malformed.as_slice(), false)?
+        || !rejects(in config, in large.as_slice(), false)?
+        || !rejects(in config, in data, true)?
+        || !flags(in config, in data, in EMIT, in "")?
+        || !flags(in config, in data, in TIMEOUT, in ZERO)?
+        || !flags(in config, in data, in TIMEOUT, in TOO_LONG)?
+        || !flags(in config, in data, in UNKNOWN, in "")?
+    {
+        return Option::None;
+    }
+    let args = request(in config.objects.as_str(), in JSON);
+    let output = run(in config, in args, false)?;
+    if !exited(in output, 1) {
+        return Option::None;
+    }
+    symlink(in config, in data)
+}

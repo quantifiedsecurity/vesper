@@ -4540,6 +4540,25 @@ pub fn is_packed_option(in ck: Ck, ty: u32) -> bool {
     packed_option_witness(in ck.ctx.types, in ck.ctx.names, ck.ctx.world.k, ty).is_some()
 }
 
+// Whether `param` is declared `Option[..]` in a generic function or method, which takes a packed
+// `Option` as a plain one of its integer.
+fn generic_option_parameter(in ck: Ck, sig: FnSig, param: u32) -> bool {
+    let node = ck.ctx.types.node(param);
+    sig.generic_count != 0
+        && node.kind == TyKind::Named
+        && node.name == ck.ctx.world.k.option
+        && node.n == 1
+}
+
+// What such a parameter takes for `actual`.
+fn generic_option_argument(inout ck: Ck, sig: FnSig, param: u32, actual: u32) -> u32 {
+    if !generic_option_parameter(in ck, sig, param) || !is_packed_option(in ck, actual) {
+        return actual;
+    }
+    let payload = item(in ck.ctx.types, w(ck.ctx.types.node(actual).a));
+    ck.ctx.types.named1(ck.ctx.world.k.option, payload)
+}
+
 // Whether `ty` is an `Option`, packed or not.
 fn is_option_type(in ck: Ck, ty: u32, option_sym: u32) -> bool {
     let node = ck.ctx.types.node(ty);
@@ -6831,15 +6850,17 @@ fn require_non_var_row_effects(inout ck: Ck, row_var_1based: u32, in vars: Vars)
 }
 
 // `apply`'s requirement of the callee's row, its arguments substituted.
+// Inside a closure only a row its arguments close (no variable left in it) is
+// required: the closure's row does not carry an open one.
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
     let mut bound = NONE32;
     if sig.row_tail != 0 {
-        if !ck.frames.is_empty() {
-            ck.skip = true;
-            return;
-        }
         bound = plain_bound_named_row(in ck, sig.row_tail, in vars);
         if bound == NONE32 {
+            if !ck.frames.is_empty() {
+                ck.skip = true;
+                return;
+            }
             if vars.get(sig.row_tail -% 1) == NONE32
                 && is_trait_bound_row_generic(in ck, sig, sig.row_tail)
             {
@@ -6858,12 +6879,12 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
         if ck.ctx.types.is_row_var_effect(inst.name) {
-            if !ck.frames.is_empty() {
-                ck.skip = true;
-                return;
-            }
             let extra = plain_bound_named_row(in ck, inst.label, in vars);
             if extra == NONE32 {
+                if !ck.frames.is_empty() {
+                    ck.skip = true;
+                    return;
+                }
                 if vars.get(inst.label -% 1) == NONE32
                     && is_trait_bound_row_generic(in ck, sig, inst.label)
                 {
@@ -10298,18 +10319,6 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         ck.skip = true;
         return hole;
     }
-    if is_packed_option(in ck, receiver_ty) {
-        fail(
-            inout ck,
-            "E0227 a packed Option has no method '$n'; match it instead",
-            w(callee.y),
-            0,
-            0,
-            callee.start,
-            callee.end,
-        );
-        return hole;
-    }
     let inherent = inherent_index(in ck, receiver_ty, callee.y);
     let method_index = if inherent == NONE32 {
         boxed_stub(in ck, receiver_ty, callee.y)
@@ -10331,6 +10340,14 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         return hole;
     }
     if method_index == NONE32 {
+        // `(s.f)(..)` calls the function value a field holds.
+        let mut path = take_vector[u32](inout ck.work.ids);
+        path.push(callee.y);
+        let held = field_path(inout ck, receiver_ty, in path);
+        return_vector[u32](inout ck.work.ids, sink path);
+        if !ck.skip && held != NONE32 && ck.ctx.types.kind(held) == TyKind::Fn {
+            return value_call(inout ck, ex, expected);
+        }
         // A named receiver can still have no such field. Once inherent,
         // object and trait lookup have all failed, check the callee as a
         // value, just as for a place whose receiver type is unknown.
@@ -11515,6 +11532,27 @@ fn apply_args_loaned(
         if arg.explicit && (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_FIELD {
             ck.lent_field = arg_ex.start;
         }
+        // A packed `Option` going in as a plain one is typed on its own: the parameter's
+        // context would ask it to be plain already.
+        let mut converts = false;
+        if !projected && generic_option_parameter(in ck, sig, param.ty) {
+            let given = peek_type(inout ck, arg.expr);
+            if is_packed_option(in ck, given) {
+                // A converted value is a copy, so nothing written to it would reach the place.
+                converts = param.pass == P_IN || param.pass == P_SINK;
+                if !converts {
+                    fail(
+                        inout ck,
+                        "E0227 generic code cannot change a packed Option; match it instead",
+                        0,
+                        0,
+                        0,
+                        arg_ex.start,
+                        arg_ex.end,
+                    );
+                }
+            }
+        }
         let checked_arg = if projected && place != NONE32 {
             let peeked = peek_type(inout ck, arg.expr);
             // A method's receiver keeps its type: lowering resolves the
@@ -11525,7 +11563,8 @@ fn apply_args_loaned(
             peeked
         } else if projected {
             expr_expected(inout ck, arg.expr, target)
-        } else if (param.pass == P_INOUT && !lent)
+        } else if converts
+            || (param.pass == P_INOUT && !lent)
             || is_str(in ck, target)
             || (param.pass == P_IN && is_slice(in ck, target))
         {
@@ -11564,6 +11603,7 @@ fn apply_args_loaned(
         } else {
             checked
         };
+        let actual = generic_option_argument(inout ck, sig, param.ty, actual);
         // A lent closure owns nothing. Its linear mode above belongs to
         // the parameter, so the caller has no temporary to consume.
         if param.pass != P_SINK

@@ -604,108 +604,72 @@ def _linked_state(ctx, repository, artifact):
     _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
     return linked
 
-_FIBER_ROOT = "crates/vesper-fiber-abi/src/"
-_SWITCH_SOURCE = _FIBER_ROOT + "switch.rs"
-_STACK_SOURCE = _FIBER_ROOT + "stack.rs"
-_FIBER_SOURCE = _FIBER_ROOT + "fiber.rs"
-_ABI_LAYOUT = _FIBER_ROOT + "abi.rs"
-_SWITCH_LABEL = "vesper_fiber_switch"
-# Without incremental builds the code generation unit holding the trampoline
-# can also hold unwinding frames, whose DW.ref points at the personality. The
-# image is never unwound, so the link defines the symbol as an absolute zero.
-_UNWIND_PERSONALITY_DEFSYM = "--defsym=rust_eh_personality=0"
-_START_LABEL = "vesper_fiber_start"
-_START_END = '    ".size ' + _START_LABEL + ', .-' + _START_LABEL + '",'
-_ARM_START_BODY = "macro_rules! aarch64_start_body {\n    () => {\n        concat!("
-_ARM_START_EXPANSION = "aarch64_start_body!(),"
+_FIBER_ABI = "packages/vesper-fiber-abi/"
+_SWITCH_ASM = _FIBER_ABI + "asm/switch.vasm"
+_FIBERS_SOURCE = _FIBER_ABI + "src/fibers.ves"
+_STACK_SOURCE = "packages/vesper-fiber-stack/src/lib.ves"
+# A library that reaches the fiber routines, so that a library build links the
+# package's assembly as a program that uses fibers does.
+_FIBER_PROBE = "tests/fixtures/lean_extract/fiber_probe"
+_FIBER_PROBE_LIBRARY = "fiber_probe"
+_FIBER_PROBE_INPUTS = [_FIBER_PROBE + "/Loom.toml", _FIBER_PROBE + "/src/lib.ves"]
+_SWITCH_LABEL = "swap_stacks"
+_FRAME_LABEL = "first_frame"
+_MAIN_LABEL = "fiber_main"
 _ELF_LOCAL = "Local"
 _X86_TARGET = "x86_64-unknown-linux-gnu"
 _X86_FORMAT = "elf64-x86-64"
-_X86_CONFIG = '#[cfg(target_arch = "x86_64")]'
-_ARM_CONFIG = '#[cfg(all(target_arch = "aarch64", target_os = "linux"))]'
-_ASM_START = "\nstd::arch::global_asm!(\n"
-_ARM_BODY = "macro_rules! aarch64_switch_body {\n    () => {\n        concat!(\n"
-_ARM_EXPANSION = "aarch64_switch_body!(),"
-_SWITCH_END = '    ".size ' + _SWITCH_LABEL + ', .-' + _SWITCH_LABEL + '",'
 _X86_INSTRUCTION_UNIT = 1
+_LAYOUT_OFFSET_BASE = 16
+
+def _fiber_target(target):
+    if target == _AARCH64_TARGET:
+        return _ARM_FORMAT, _ARM_INSTRUCTION_BYTES
+    _require(target == _X86_TARGET, "unknown switch target")
+    return _X86_FORMAT, _X86_INSTRUCTION_UNIT
+
+def _symbol_address(image, label):
+    matches = [s["Symbol"] for s in image["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
+    _require(len(matches) == 1, "expected one symbol " + label)
+    return matches[0]["Value"]
+
+# The fiber switch routines as the compiler emits them. Link a library that
+# reaches them and read each symbol from the linked image, where a call from
+# one routine to another has its final displacement.
+def _fiber_image(ctx, repository, cli, directory, target):
+    expected, width = _fiber_target(target)
+    obj = directory + "/fiber-" + target + ".o"
+    _run(ctx, repository, cli + ["build", "--lib", "--target", target, "--lib-name", _FIBER_PROBE_LIBRARY, _FIBER_PROBE, "-o", obj, "--interface", obj + ".json"])
+    linked = obj + ".elf"
+    # Only the routines are read, so the C library's symbols stay unresolved.
+    _run(ctx, repository, [_linker(ctx, repository), "--unresolved-symbols=ignore-all", "-e", "0", obj, "-o", linked])
+    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    return {
+        label: struct(
+            units = _symbol_units(image, label, expected, width, _ELF_LOCAL),
+            address = _symbol_address(image, label),
+        )
+        for label in [_SWITCH_LABEL, _FRAME_LABEL, _MAIN_LABEL]
+    }
 
 def _unique_body(source, start, end):
     parts = source.split(start)
-    _require(len(parts) == 2, "missing or ambiguous switch source: " + start)
+    _require(len(parts) == 2, "missing or ambiguous fiber source: " + start)
     body, close, _ = parts[1].partition(end)
-    _require(close, "missing end of fiber switch")
+    _require(close, "missing end of " + start)
     return body
 
-def _asm_literal(line):
-    _require(line.startswith('"') and line.endswith('",'), "expected literal switch instruction: " + line)
-    return json.decode(line[:-1])
-
-# Read the actual global_asm! inputs, including the macro used by both
-# AArch64 platforms. Reject unfamiliar macro forms rather than dropping them.
-def _switch_assembly(source, target):
-    arm = target == _AARCH64_TARGET
-    _require(arm or target == _X86_TARGET, "unknown switch target")
-    config = _ARM_CONFIG if arm else _X86_CONFIG
-    block = _unique_body(source, config + _ASM_START, _START_END)
-    _require(block.count(_SWITCH_END) == 1, "missing end of fiber switch")
-    lines = [] if arm else [".intel_syntax noprefix"]
-    for raw in block.splitlines():
-        line = raw.strip()
-        if line.startswith("//"):
-            continue
-        if arm and line == _ARM_START_EXPANSION:
-            body = _unique_body(source, _ARM_START_BODY, ")\n")
-            lines.append("".join(json.decode("[" + body + "]")))
-        elif arm and line == _ARM_EXPANSION:
-            body = _unique_body(source, _ARM_BODY, "        )\n")
-            lines.append("".join([_asm_literal(op.strip()) for op in body.splitlines()]))
-        else:
-            lines.append(_asm_literal(line))
-    lines.append(_asm_literal(_START_END.strip()))
-    return "\n".join(lines) + "\n"
-
-def _runtime_switch(ctx, repository, directory, archive, target, expected, width):
-    # Only the member defining the trampoline is linked. The other members
-    # need the Rust executable's C runtime and exception personality.
-    prefix = archive + "["
-    marker = "]: " + _SWITCH_LABEL + " T "
-    symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-file-name", "--format=posix", archive])
-    members = [line[len(prefix):].partition(marker)[0] for line in symbols.splitlines() if line.startswith(prefix) and marker in line]
-    _require(len(members) == 1 and "/" not in members[0] and members[0].endswith(".o"), "expected one switch object in " + archive)
-    _run(ctx, repository, ["llvm-ar", "x", "--output", directory, archive, members[0]])
-    member = directory + "/" + members[0]
-    obj = _read_elf(ctx, repository, member, _ELF_OBJECT)
-    units = _trampolines(obj, expected, width)
-    linked = directory + "/" + target + ".elf"
-    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _SWITCH_LABEL, _UNWIND_PERSONALITY_DEFSYM, member, "-o", linked])
-    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
-    _require(_trampolines(image, expected, width, _ELF_LOCAL) == units, "linked fiber trampoline bytes differ for " + target)
-    return units
-
-def _trampolines(obj, expected, width, start_binding = _ELF_GLOBAL):
-    return {
-        _SWITCH_LABEL: _symbol_units(obj, _SWITCH_LABEL, expected, width),
-        _START_LABEL: _symbol_units(obj, _START_LABEL, expected, width, start_binding),
-    }
-
-def _switch_image(ctx, repository, directory, target):
-    source = ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE)
-    path = directory + "/" + target
-    ctx.std.fs.write(path + ".s", _switch_assembly(source, target))
-    _run(ctx, repository, ["llvm-mc", "-triple", target, "-filetype=obj", path + ".s", "-o", path + ".o"])
-    obj = _read_elf(ctx, repository, path + ".o", _ELF_OBJECT)
-    expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _AARCH64_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
-    units = _trampolines(obj, expected, width)
-    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
-    if runtime:
-        archive = runtime + "/" + target + "/debug/libvesper_fiber_abi.rlib"
-        _require(_runtime_switch(ctx, repository, directory, archive, target, expected, width) == units, "runtime switch differs for " + target)
-        _log(ctx, "verified object and linked switch against " + archive)
-    return units
-
 FISSION_SOURCE = "examples/continuation_fission_batch.ves"
-FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver.rs"
+FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver"
+FISSION_DRIVER_INPUTS = [FISSION_DRIVER + "/" + name for name in [
+    "Loom.toml", "cleanup.vasm", "host.vsys", "worker.vsys", "src/main.ves",
+]]
 _FISSION_ENTRY = "vesper_pulse_example"
+# The names the driver package links the worker under.
+_FISSION_MAIN = "fission_example_main"
+_FISSION_ARCHIVE = "libfission.a"
+_AARCH64_LINKER = "aarch64-linux-gnu-gcc"
+_AARCH64_SYSROOT = "/usr/aarch64-linux-gnu"
 _FISSION_TEXT = ".text"
 _FISSION_GOT = ".got"
 _FISSION_PADS = ".data.rel.ro"
@@ -766,38 +730,19 @@ def _fission_image(ctx, repository, artifact):
         generated.append("def %sWords : List Nat := %s" % (name, _fission_section(obj, section, width)))
     return "\n".join(generated + ["end VesperProofs.Fission", ""])
 
-# Cargo 1.100 stores dependencies under build/<crate>/<hash>/out. Earlier
-# releases use deps. Proc macros always come from the host build.
-def _fission_deps(ctx, root):
-    paths = [root + "/deps"] if ctx.std.fs.exists(root + "/deps") else []
-    build = root + "/build"
-    if ctx.std.fs.exists(build):
-        for entry in ctx.std.fs.read_dir(build):
-            if entry.is_dir:
-                package = build + "/" + entry.path
-                for item in ctx.std.fs.read_dir(package):
-                    out = package + "/" + item.path + "/out"
-                    if item.is_dir and ctx.std.fs.exists(out):
-                        paths.append(out)
-    return ["-Ldependency=" + path for path in sorted(paths)]
-
-def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
-    # Keep the worker unmodified. Rename the example main to link a test
-    # executable whose main drives the worker and the real Rust reaper.
-    obj = artifact + ".driver.o"
-    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=fission_example_main", artifact, obj])
-    out = artifact + ".driver"
-    root = runtime + "/" + target + "/debug"
-    args = ["rustc", "--edition", "2024", "-Dwarnings", "--target", target,
-            "--extern", "vesper_fiber_abi=" + root + "/libvesper_fiber_abi.rlib",
-            "-C", "link-arg=" + obj, FISSION_DRIVER, "-o", out]
+def _fission_run(ctx, repository, compiler, target, artifact, work, runner = []):
+    # Keep the worker unmodified. Rename the example main and archive the
+    # object, so the Vesper driver links it as a library.
+    ctx.std.fs.create_dir_all(work)
+    obj = work + "/worker.o"
+    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=" + _FISSION_MAIN, artifact, obj])
+    _run(ctx, repository, ["ar", "rcs", work + "/" + _FISSION_ARCHIVE, obj])
+    out = work + "/driver"
+    args = [compiler, "build", repository + "/" + FISSION_DRIVER, "--target", target,
+            "--link-search", work, "-o", out]
     if target == _AARCH64_TARGET:
-        linker = ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or "aarch64-linux-gnu-gcc"
-        args += ["-C", "linker=" + linker, "-C", "target-feature=+crt-static"]
-        sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
-        if sysroot:
-            args += ["-C", "link-arg=--sysroot=" + sysroot]
-    _run(ctx, repository, args + _fission_deps(ctx, root) + _fission_deps(ctx, runtime + "/debug"))
+        args += ["--linker", ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or _AARCH64_LINKER]
+    _run(ctx, repository, args)
     _run(ctx, repository, runner + [out])
 
 FISSION_VIEWS = "tests/fixtures/lean_extract/escrow_views.ves"
@@ -949,7 +894,6 @@ def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
     _fission_views(ctx, repository, cli, root)
     ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
-    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     emulator = ctx.std.env.var("QEMU_AARCH64")
     arm = root + "/" + _AARCH64_TARGET + ".o"
     _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", arm])
@@ -962,10 +906,12 @@ def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     obj = _read_elf(ctx, repository, linked, _ELF_IMAGE)
     for worker in _FISSION_STEPS.values():
         _symbol_units(obj, worker, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _ELF_LOCAL)
-    if runtime:
-        _fission_run(ctx, repository, runtime, _X86_TARGET, host)
+    # The driver links executables, which needs a native compiler on Linux.
+    if not wasmtime and ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64":
+        _fission_run(ctx, repository, compiler, _X86_TARGET, host, root + "/x86_64")
         if emulator:
-            _fission_run(ctx, repository, runtime, _AARCH64_TARGET, arm, [emulator])
+            sysroot = ctx.std.env.var("WAL_ARM_SYSROOT") or _AARCH64_SYSROOT
+            _fission_run(ctx, repository, compiler, _AARCH64_TARGET, arm, root + "/aarch64", [emulator, "-L", sysroot])
     return generated
 
 _ELF_SHARED = "SharedObject"
@@ -998,40 +944,28 @@ def _switch_file_offset(image, expected, address, size):
     return offsets[0]
 
 # Inspect the file the kernel actually loads. Use the program headers, not
-# the section address as a file offset. Both Rust test executables are PIEs.
-def check_fiber_image(ctx, directory, path, arm):
+# the section address as a file offset.
+def check_fiber_image(ctx, compiler, directory, path, arm):
     repository = ctx.std.env.aspect_root_dir()
-    target, expected, width = (_AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
-    units = _switch_image(ctx, repository, directory, target)
+    target = _AARCH64_TARGET if arm else _X86_TARGET
+    expected, width = _fiber_target(target)
+    routines = _fiber_image(ctx, repository, [compiler], directory, target)
     symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-size", "--format=posix", "--radix=d", path])
     images = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--program-headers", "--dynamic-table", path]))
     _require(len(images) == 1, "expected one runtime image")
-    for label, words in units.items():
-        _check_trampoline(ctx, repository, path, symbols, images[0], expected, label, words, width)
-
-_START_RETURN = _START_LABEL + "_return"
-_X86_UD2_BYTES = 2
+    # `fiber_main` calls the switch, so its bytes depend on where both land.
+    for label in [_SWITCH_LABEL, _FRAME_LABEL]:
+        _check_routine(ctx, repository, path, symbols, images[0], expected, label, routines[label].units, width)
 
 def _code_entry(symbols, label):
-    # LLD localizes the hidden startup symbols. GNU ld can retain their
-    # global binding. The exported switch itself must always be global.
-    kinds = [_NM_CODE] if label == _SWITCH_LABEL else [_NM_CODE, _NM_LOCAL_CODE]
     entries = [line.split() for line in symbols.splitlines() if line.startswith(label + " ")]
-    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] in kinds, "expected one code symbol " + label)
+    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] in [_NM_CODE, _NM_LOCAL_CODE], "expected one code symbol " + label)
     return entries[0]
 
-def _check_start_return(symbols, expected, address, size, kind):
-    _, binding, pc, length = _code_entry(symbols, _START_RETURN)
-    trap_bytes = _ARM_INSTRUCTION_BYTES if expected == _ARM_FORMAT else _X86_UD2_BYTES
-    _require(kind == binding and int(length) == 0 and int(pc) == address + size - trap_bytes,
-             "incorrect fiber start return address")
-
-def _check_trampoline(ctx, repository, path, symbols, image, expected, label, units, width):
-    _, kind, value, length = _code_entry(symbols, label)
+def _check_routine(ctx, repository, path, symbols, image, expected, label, units, width):
+    _, _, value, length = _code_entry(symbols, label)
     address, size = int(value), int(length)
     _require(size == width * len(units) and address % width == 0, "bad switch size or alignment")
-    if label == _START_LABEL:
-        _check_start_return(symbols, expected, address, size, kind)
     offset = _switch_file_offset(image, expected, address, size)
     raw = _run(ctx, repository, ["od", "-An", "-v", "-tu1", "-j", str(offset), "-N", str(size), path])
     code = [int(byte) for byte in raw.split()]
@@ -1303,62 +1237,71 @@ STATE_HELPERS = [
     "tests/fixtures/lean_extract/fiber_reservation.proofs.lean",
     "tests/fixtures/lean_extract/fiber_startup.proofs.lean",
 ]
-STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _STACK_SOURCE, _ABI_LAYOUT, _FIBER_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_ASM, _FIBERS_SOURCE, _STACK_SOURCE, _ARENA_SAMPLE] + _FIBER_PROBE_INPUTS + STATE_HELPERS
 
-_FRAME_DECLARATION = "pub const SWITCH_FRAME_BYTES:"
-_FRAME_TARGET_COUNT = 2
-_FRAME_SEPARATOR = ").write("
-
-def _first_frame_words(source):
-    # Include both cfg guards and all declarations through initial_stack.
-    _require(source.count(_FRAME_DECLARATION) == _FRAME_TARGET_COUNT, "Unexpected switch frame declarations")
-    before = source.partition(_FRAME_DECLARATION)[0]
-    _require(before.rstrip().endswith(_X86_CONFIG), "Unexpected switch frame configuration")
-    start = before.rfind(_X86_CONFIG)
-    code = [line.partition("//")[0] for line in source[start:].splitlines()]
-    return " ".join(code).replace(_FRAME_SEPARATOR, " " + _FRAME_SEPARATOR + " ").split()
-
-def _layout_number(source, declaration, end):
-    value = _unique_body(source, declaration, end)
-    _require(value.isdigit(), "Expected an integer for " + declaration)
-    return value
-
-def _rust_words(source, ranges):
+# The words of each block of `source`, with comments removed. The proofs
+# match them exactly, so a change to the code they model fails the replay.
+def _source_words(source, ranges):
     blocks = []
     for header, end in ranges:
         body = header + _unique_body(source, header, end)
         blocks.append([word for line in body.splitlines() for word in line.partition("//")[0].split()])
     return blocks
 
-def _startup_words(fiber):
-    return _rust_words(fiber, [
-        ("fn next_generation(", "\nthread_local! {"),
-        ("    pub unsafe fn new(", "\n    /// Save the scheduler"),
-        ("    pub fn start(mut self)", "\n        self.scheduler_image = capture.finish();"),
-        ("unsafe extern \"C\" fn fiber_main(", "\n/// Parameters for a new fiber."),
-    ])
+def source_constant(source, name):
+    value = _unique_body(source, "const " + name + ": u64 = ", ";")
+    _require(value.isdigit(), "expected an integer for " + name)
+    return value
 
-def _stack_plan(stack, abi):
-    blocks = _rust_words(stack, [
-        ("fn usable_len(", "\n\nimpl FiberStack {"),
-        ("    pub fn base(", "    pub fn is_empty("),
-        ("    pub fn context_slot(", "\n}\n\nimpl Drop"),
-    ])
+# The size and field offsets of one `layout` of the assembly file.
+def layout_fields(assembly, name):
+    block = _unique_body(assembly, "layout " + name + " (", "\n}")
+    size = block.partition("size = ")[2].partition(",")[0]
+    _require(size.isdigit(), "expected a size for layout " + name)
+    offsets = {}
+    for line in block.splitlines()[1:]:
+        for entry in line.partition("//")[0].split(","):
+            field, at, rest = entry.partition("@")
+            if at:
+                offsets[field.strip()] = int(rest.partition(":")[0].strip(), _LAYOUT_OFFSET_BASE)
+    return int(size), offsets
+
+def _startup_words(fibers, stack):
+    return _source_words(fibers, [
+        ("pub fn fiber_create(", "\n}"),
+        ("fn run(inout fibers", "\n}"),
+        ("pub fn fiber_begin(", "\n}"),
+    ]) + _source_words(stack, [("pub fn stack_guarantee_bytes(", "}")])
+
+# The constants of the context the runtime and the assembly share, and the
+# fields of the assembly's `Context` layout each one names.
+_CONTEXT_FIELDS = {
+    "saved_offset": ("AT_SAVED_SP", "saved_sp"),
+    "scheduler_offset": ("AT_SCHEDULER_SP", "scheduler_sp"),
+    "resume_offset": ("AT_RESUME", "resume_kind"),
+    "entry_offset": ("AT_ENTRY", "entry"),
+    "entry_arg_offset": ("AT_ENTRY_ARG", "entry_arg"),
+    "exit_status_offset": ("AT_EXIT_STATUS", "exit_status"),
+    "state_offset": ("AT_STATE", "state"),
+}
+
+def _stack_plan(fibers, stack, assembly):
+    blocks = _source_words(fibers, [("fn stack_plan(", "\n}"), ("fn reserve_stack(", "\n}")])
+    blocks += _source_words(stack, [("pub fn guard_bytes(", "\n}"), ("pub fn reserve(", "\n}")])
+    size, offsets = layout_fields(assembly, "Context")
     constants = {
-        "stack_min_pages": _layout_number(stack, "const MIN_STACK_PAGES: usize = ", ";"),
-        "context_bytes": _layout_number(abi, "pub const CTX_SIZE: usize = ", ";"),
-        "context_alignment": _layout_number(abi, "assert!(align_of::<FiberContext>() == ", ");"),
-        "saved_offset": _layout_number(abi, "pub const CTX_SAVED_SP: i32 = ", ";"),
-        "scheduler_offset": _layout_number(abi, "pub const CTX_SCHEDULER_SP: i32 = ", ";"),
-        "resume_offset": _layout_number(abi, "pub const CTX_RESUME: i32 = ", ";"),
+        "stack_min_pages": source_constant(fibers, "MIN_STACK_PAGES"),
+        "default_stack_bytes": source_constant(fibers, "DEFAULT_STACK_BYTES"),
+        "max_bytes": source_constant(fibers, "MAX_BYTES"),
+        "context_bytes": source_constant(fibers, "CONTEXT_BYTES"),
+        "exited_state": source_constant(fibers, "STATE_EXITED"),
     }
-    for assertion in [
-        "assert!(size_of::<FiberContext>() == offsets::CTX_SIZE);",
-        "check_offset!(FiberContext, saved_sp, offsets::CTX_SAVED_SP);",
-        "check_offset!(FiberContext, scheduler_sp, offsets::CTX_SCHEDULER_SP);",
-        "check_offset!(FiberContext, resume, offsets::CTX_RESUME);",
-    ]:
-        _require(assertion in abi, "Missing fiber layout check " + assertion)
+    _require(int(constants["context_bytes"]) == size, "the context layout disagrees with CONTEXT_BYTES")
+    for key, (name, field) in _CONTEXT_FIELDS.items():
+        # fibers.ves takes the header fields a fault report reads from the stack package.
+        owner = stack if name == "AT_STATE" else fibers
+        constants[key] = source_constant(owner, name)
+        _require(int(constants[key]) == offsets.get(field), "the context layout disagrees with " + name)
     return ["def stack_source : List (List String) := " + json.encode(blocks)] + [
         "def " + name + " : Nat := " + value for name, value in constants.items()
     ]
@@ -1384,18 +1327,21 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
         _run(ctx, repository, [emulator, image])
         _log(ctx, "executed the five linked AArch64 exports under " + emulator)
     code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
-    arm = _switch_image(ctx, repository, root, _AARCH64_TARGET)
-    sysv = _switch_image(ctx, repository, root, _X86_TARGET)
-    code.append("def switch_code : List UInt32 := " + str(arm[_SWITCH_LABEL]))
-    code.append("def switch_x86_code : List UInt8 := " + str(sysv[_SWITCH_LABEL]))
-    code.append("def start_code : List UInt32 := " + str(arm[_START_LABEL]))
-    code.append("def start_x86_code : List UInt8 := " + str(sysv[_START_LABEL]))
-    frame = _first_frame_words(ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE))
-    startup = _startup_words(ctx.std.fs.read_to_string(repository + "/" + _FIBER_SOURCE))
-    code.append("def startup_source : List (List String) := " + json.encode(startup))
-    code.extend(_stack_plan(ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE),
-                            ctx.std.fs.read_to_string(repository + "/" + _ABI_LAYOUT)))
-    code.append("def initial_stack_words : List String := " + json.encode(frame))
+    arm = _fiber_image(ctx, repository, cli, root, _AARCH64_TARGET)
+    sysv = _fiber_image(ctx, repository, cli, root, _X86_TARGET)
+    for name, label, arm_name, x86_name in [
+        ("switch", _SWITCH_LABEL, "switch_code", "switch_x86_code"),
+        ("first_frame", _FRAME_LABEL, "first_frame_code", "first_frame_x86_code"),
+        ("fiber_main", _MAIN_LABEL, "fiber_main_code", "fiber_main_x86_code"),
+    ]:
+        code.append("def %s : List UInt32 := %s" % (arm_name, str(arm[label].units)))
+        code.append("def %s : List UInt8 := %s" % (x86_name, str(sysv[label].units)))
+        code.append("def %s_arm_at : Nat := %d" % (name, arm[label].address))
+        code.append("def %s_x86_at : Nat := %d" % (name, sysv[label].address))
+    fibers = ctx.std.fs.read_to_string(repository + "/" + _FIBERS_SOURCE)
+    stack = ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE)
+    code.append("def startup_source : List (List String) := " + json.encode(_startup_words(fibers, stack)))
+    code.extend(_stack_plan(fibers, stack, ctx.std.fs.read_to_string(repository + "/" + _SWITCH_ASM)))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(generated.strip(), "empty state extraction")
     code.append(arena_exports(ctx, repository, compiler, destination, ctx.std.fs.read_to_string(repository + "/" + _ARENA_SAMPLE), wasmtime))
@@ -2150,11 +2096,10 @@ def _test_state_abi():
 
 def _test_switch_mapping():
     for kind in [_NM_CODE, _NM_LOCAL_CODE]:
-        marker = _START_RETURN + " " + kind + " 108 0"
-        _check_start_return(marker, _X86_FORMAT, 100, 10, kind)
-        _test_error(_check_start_return, "incorrect fiber start return address", marker, _X86_FORMAT, 100, 11, kind)
-        _test_error(_code_entry, "expected one code symbol", marker + "\n" + marker, _START_RETURN)
-    _test_error(_code_entry, "expected one code symbol", _SWITCH_LABEL + " " + _NM_LOCAL_CODE + " 100 10", _SWITCH_LABEL)
+        marker = _SWITCH_LABEL + " " + kind + " 100 10"
+        _require(_code_entry(marker, _SWITCH_LABEL)[1] == kind, "code symbol kind")
+        _test_error(_code_entry, "expected one code symbol", marker + "\n" + marker, _SWITCH_LABEL)
+    _test_error(_code_entry, "expected one code symbol", _SWITCH_LABEL + " D 100 10", _SWITCH_LABEL)
     segment = {
         "Type": {"Name": _ELF_LOAD},
         "Flags": {"Flags": [{"Name": _ELF_EXECUTE}]},
@@ -2247,34 +2192,25 @@ function u0:0(i64, i64, i64, i64, i64) -> i64 system_v {
     ]:
         _test_error(_clif_decode, error, sample.replace(before, after))
 
+def _test_fiber_sources(ctx, repository):
+    fibers = ctx.std.fs.read_to_string(repository + "/" + _FIBERS_SOURCE)
+    stack = ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE)
+    assembly = ctx.std.fs.read_to_string(repository + "/" + _SWITCH_ASM)
+    startup = _startup_words(fibers, stack)
+    _test_error(_startup_words, "missing or ambiguous fiber source", fibers + fibers, stack)
+    swapped = fibers.replace("read_word(ctx +% AT_SAVED_SP), ctx +% AT_RESUME", "read_word(ctx +% AT_SCHEDULER_SP), ctx +% AT_RESUME")
+    _require(swapped != fibers and _startup_words(swapped, stack) != startup, "switch field change lost during extraction")
+    _require(_stack_plan(fibers, stack, assembly), "empty stack plan")
+    _test_error(_stack_plan, "layout disagrees with AT_SAVED_SP", fibers.replace("const AT_SAVED_SP: u64 = 32;", "const AT_SAVED_SP: u64 = 40;"), stack, assembly)
+    _test_error(_stack_plan, "layout disagrees with CONTEXT_BYTES", fibers, stack, assembly.replace("layout Context (size = 192", "layout Context (size = 200"))
+    _test_error(_stack_plan, "expected an integer", fibers.replace("const MIN_STACK_PAGES: u64 = 4;", "const MIN_STACK_PAGES: u64 = 2 + 2;"), stack, assembly)
+
 def _test(ctx):
     _clif_controls()
     _test_state_abi()
     _test_state_words()
     _test_switch_mapping()
-    if ctx.std.env.var("VESPER_FIBER_ARTIFACTS"):
-        directory = scratch_dir(ctx, "fiber-abi-replay-")
-        for arch in [_AARCH64_TARGET, _X86_TARGET]:
-            _require(_switch_image(ctx, ctx.std.env.aspect_root_dir(), directory, arch), "empty switch symbol")
-    switch = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _SWITCH_SOURCE)
-    _require(_first_frame_words(switch), "Empty first frame")
-    _test_error(_first_frame_words, "Unexpected switch frame declarations", switch + switch)
-    _test_error(_first_frame_words, "Unexpected switch frame configuration", switch.replace(_X86_CONFIG, ""))
-    fiber = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _FIBER_SOURCE)
-    startup = _startup_words(fiber)
-    _test_error(_startup_words, "missing or ambiguous switch source", fiber + fiber)
-    _test_error(_startup_words, "missing end of fiber switch", fiber.replace("self.scheduler_image = capture.finish();", ""))
-    swapped = fiber.replace("(*c).saved_sp,", "(*c).scheduler_sp,")
-    _require(_startup_words(swapped) != startup, "Switch source field change lost during extraction")
-    for target in [_AARCH64_TARGET, _X86_TARGET]:
-        body = _switch_assembly(switch, target)
-        _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
-        _test_error(_switch_assembly, "ambiguous switch", switch + switch, target)
-        _require(_START_LABEL + ":" in body, "missing fiber start entry")
-        _test_error(_switch_assembly, "missing end", switch.replace(_START_END, ""), target)
-        _test_error(_switch_assembly, "missing end", switch.replace(_SWITCH_END, ""), target)
-    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_START_EXPANSION, "other!(),"), _AARCH64_TARGET)
-    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _AARCH64_TARGET)
+    _test_fiber_sources(ctx, ctx.std.env.aspect_root_dir())
     graph = {
         "A": struct(imports = ["B", "external"]),
         "B": struct(imports = ["C"]),

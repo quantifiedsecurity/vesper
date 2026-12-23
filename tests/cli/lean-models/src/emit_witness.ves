@@ -1,0 +1,121 @@
+use @vesper-std/bytes::views::{find, split_once};
+use @vesper-std/fs::{IoError, write};
+use @vesper-test/lean-audit::names::{LINE_FEED, blank};
+use @vesper-test/lean-runner::concat;
+use @vesper/json-doc::json::{
+    Doc,
+    entries,
+    entry_key,
+    entry_value,
+    item,
+    items,
+    u64_value,
+    unique_field,
+};
+use self::extract_contracts::fragments;
+use self::proof_fields::{join, string, text};
+use self::proof_io::{Runner, arguments, ok, push};
+use self::verify_tools::{TRUST, count, has, run};
+
+const DERIVED: Str = "derived";
+const PLAIN: Str = "plain";
+const STRUCT: Str = "structure «";
+const END: Str = "\nend\n";
+const INSTANCE: Str = "deriving «Inhabited»";
+const UNSIGNED: Str = "unsigned";
+const SIGNED: Str = "_root_.«Int64»";
+const COUNTS: Str = "counts";
+const REQUIRE: Str = "require";
+pub const EXCLUDE: Str = "exclude";
+const WITNESS: Str = "witness";
+const RESULT: Str = "result";
+const MODULE: Str = "Extracted.lean";
+
+pub fn trimmed(in bytes: Slice[u8], in expected: Str) -> bool {
+    let mut start: u64 = 0;
+    let mut end = bytes.len();
+    while start < end && blank(bytes.try_get(start).unwrap_or(0)) {
+        start = start +% 1;
+    }
+    while end > start && blank(bytes.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    bytes[start..end].eq(in expected.as_bytes())
+}
+
+fn declarations(in d: Doc, list: u64, in data: Slice[u8], derived: bool) -> Option[bool] {
+    for i in 0..items(in d, list) {
+        let name = string(in d, item(in d, list, i));
+        let prefix = concat(in STRUCT, in name.as_str());
+        let full = concat(in prefix.as_str(), in "»");
+        let (_, start) = split_once(in data, in full.as_bytes())?;
+        let rest = data[start..data.len()];
+        let end = find(in rest, in END.as_bytes())?;
+        if has(in rest[0..end], in INSTANCE) != derived {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn lines(in data: Slice[u8], in part: Str, exact: bool) -> bool {
+    let mut start: u64 = 0;
+    while start < data.len() {
+        let rest = data[start..data.len()];
+        let length = rest.find_byte(LINE_FEED).unwrap_or(rest.len());
+        let line = rest[0..length];
+        if exact && line.eq(in part.as_bytes()) {
+            return true;
+        }
+        if !exact && has(in line, in part) {
+            return !has(in line, in SIGNED);
+        }
+        start = start +% length +% 1;
+    }
+    false
+}
+
+pub fn shape(in d: Doc, row: u64, in data: Slice[u8]) -> Option[bool] {
+    let counts = unique_field(in d, row, in COUNTS);
+    for i in 0..entries(in d, counts) {
+        let pattern = string(in d, entry_key(in d, counts, i));
+        let expected = u64_value(in d, entry_value(in d, counts, i))?;
+        if count(in data, in pattern.as_str()) != expected {
+            return Option::None;
+        }
+    }
+    let unsigned = unique_field(in d, row, in UNSIGNED);
+    for i in 0..items(in d, unsigned) {
+        let part = string(in d, item(in d, unsigned, i));
+        if !lines(in data, in part.as_str(), false) {
+            return Option::None;
+        }
+    }
+    Option::Some(
+        !data.is_empty()
+            && fragments(in d, unique_field(in d, row, in REQUIRE), in data, true)
+            && fragments(in d, unique_field(in d, row, in EXCLUDE), in data, false)
+            && declarations(in d, unique_field(in d, row, in DERIVED), in data, true)?
+            && declarations(in d, unique_field(in d, row, in PLAIN), in data, false)?
+    )
+}
+
+pub fn replay(in config: Runner, in d: Doc, row: u64, in data: Slice[u8]) -> Option[bool]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let checks = text(in d, row, in WITNESS);
+    let expected = text(in d, row, in RESULT);
+    let mut module = ChunkSeq::new[u8]();
+    module.extend(in data);
+    module.extend(in checks.as_bytes());
+    let path = join(in config.objects.as_str(), in MODULE);
+    write(in path.as_str(), in module.as_slice());
+    let mut args = arguments();
+    push(inout args, in TRUST);
+    push(inout args, in MODULE);
+    let result = run(in config, in args, true)?;
+    Option::Some(
+        ok(in result)
+            && (expected.is_empty()
+                || trimmed(in result.stdout_bytes.as_slice(), in expected.as_str()))
+    )
+}

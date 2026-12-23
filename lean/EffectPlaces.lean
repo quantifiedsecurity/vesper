@@ -161,4 +161,20 @@ stale snapshot (2); the extractor rejects that case rather than emitting it. -/
 theorem lens_observes_resumed_writes : run (some whole) = (102020, 102) := by decide
 theorem snapshot_would_differ : run none = (2020, 102) := by decide
 
+/-- Lawful monad lifting from a base monad `m` into `HandlerCPS S O m`. -/
+def liftCPS {S O A : Type} {m : Type → Type} [Monad m] (ma : m A) : HandlerCPS S O m A :=
+  fun k s => ma >>= fun a => k a s
+
+theorem liftCPS_pure {S O A : Type} {m : Type → Type} [Monad m] [LawfulMonad m] (a : A) :
+    liftCPS (S := S) (O := O) (pure a : m A) = (pure a : HandlerCPS S O m A) := by
+  funext k s
+  simp [liftCPS, Pure.pure]
+
+theorem liftCPS_bind {S O A B : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (ma : m A) (f : A → m B) :
+    liftCPS (S := S) (O := O) (ma >>= f) =
+      (liftCPS ma >>= fun a => liftCPS (f a)) := by
+  funext k s
+  simp [liftCPS, Bind.bind]
+
 end Vesper.EffectPlaces

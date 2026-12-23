@@ -1308,7 +1308,7 @@ pub fn assembly_begin_bytes(in input: Slice[u8]) -> Assembly {
 /// parsed with their test blocks (the root package of a load with
 /// `--include-tests`); `u32::MAX` for none.
 pub fn assembly_begin_tests_bytes(in input: Slice[u8], tests_package: u64) -> Assembly {
-    assembly_begin_with(in input, tests_package, false, ChunkSeq::new[Ast]())
+    assembly_begin_with(in input, tests_package, false, ChunkSeq::new[Ast](), in "".as_bytes())
 }
 
 /// The source text of the root module of the graph `input` encodes, empty
@@ -1332,7 +1332,45 @@ pub fn assembly_root_source(in input: Slice[u8]) -> ChunkSeq[u8] {
 pub fn assembly_begin_given_bytes(in input: Slice[u8], sink given: Ast) -> Assembly {
     let mut asts = ChunkSeq::new[Ast]();
     asts.push(sink given);
-    assembly_begin_with(in input, w(none()), true, sink asts)
+    assembly_begin_with(in input, w(none()), true, sink asts, in "".as_bytes())
+}
+
+/// `assembly_begin_given_bytes` for a `given` AST with positions past the root
+/// module's text: `suffix` follows that text, and the files after it move
+/// past `suffix`. A graph with sugar regions, whose positions cross files,
+/// keeps its layout.
+pub fn assembly_begin_extended_bytes(
+    in input: Slice[u8],
+    sink given: Ast,
+    in suffix: Slice[u8],
+) -> Assembly {
+    let mut asts = ChunkSeq::new[Ast]();
+    asts.push(sink given);
+    assembly_begin_with(in input, w(none()), true, sink asts, in suffix)
+}
+
+fn extend_root(inout loader: St, in suffix: Slice[u8]) {
+    if suffix.is_empty() || loader.root_mod == none() || !loader.sugar_row.is_empty() {
+        return;
+    }
+    let file = at32(in loader.mod_file, w(loader.root_mod));
+    let base = loader.file_base.try_get(w(file)).unwrap_or(0);
+    for i in 0..loader.file_base.len() {
+        let other = loader.file_base.try_get(i).unwrap_or(0);
+        if other > base {
+            let ok = loader.file_base.try_set(i, other +% suffix.len());
+        }
+    }
+    loader.root_suffix.extend(in suffix);
+}
+
+// What follows the text of `module`.
+fn suffix_length(in loader: St, module: u64) -> u64 {
+    if module == w(loader.root_mod) {
+        loader.root_suffix.len()
+    } else {
+        0
+    }
 }
 
 fn assembly_begin_with(
@@ -1340,9 +1378,11 @@ fn assembly_begin_with(
     tests_package: u64,
     has_given: bool,
     sink given: ChunkSeq[Ast],
+    in suffix: Slice[u8],
 ) -> Assembly {
     let mut loader = st_new();
     decode_bytes(inout loader, in input);
+    extend_root(inout loader, in suffix);
     if has_given {
         loader.lowered_module = loader.root_mod;
     }
@@ -1607,7 +1647,7 @@ pub fn assembly_source_size(in assembly: Assembly, module: u64) -> Option[u64] {
     if end < start {
         Option::None
     } else {
-        Option::Some(end -% start)
+        Option::Some(end -% start +% suffix_length(in assembly.loader, module))
     }
 }
 
@@ -1624,16 +1664,28 @@ pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[Str
         if start > end || end > input.len() || base > input.len() {
             return Option::None;
         }
+        let tail = suffix_length(in assembly.loader, i);
         if base >= text.len() {
             text.resize(base, SOURCE_SEPARATOR);
             text.extend(in input[start..end]);
+            if tail != 0 {
+                text.extend(in assembly.loader.root_suffix.as_slice());
+            }
             continue;
         }
-        let limit = base +% (end -% start);
+        let limit = base +% (end -% start) +% tail;
         if text.len() < limit {
             text.resize(limit, SOURCE_SEPARATOR);
         }
         if !text.try_copy_from(base, in input[start..end]) {
+            return Option::None;
+        }
+        if tail != 0
+            && !text.try_copy_from(
+                base +% (end -% start),
+                in assembly.loader.root_suffix.as_slice(),
+            )
+        {
             return Option::None;
         }
     }

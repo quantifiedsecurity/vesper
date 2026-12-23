@@ -13,7 +13,7 @@ Documentation concepts ([manuscript §§19.2–19.3](../../docs/manuscript/READM
 - badges: proved / audited / unverified from `vesper proof-audit --json`
   reports and `@proof(Name)` doc anchors only.
 
-`crates/vesper-cli-tests/fixtures/doc/examples/package` is a Loom package for running `vesper lint` and
+`tests/fixtures/doc/examples/package` is a Loom package for running `vesper lint` and
 `vesper test --doc` with a package directory argument.
 The shipped `vesper doc` runs the checked engine in
 [`@vesper/doc-engine`](../vesper-doc-engine) and the renderers in this package. Its data
@@ -23,9 +23,9 @@ Run from the repository root:
 
 ```sh
 bazel build //:vesper_shipped
-bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves --json
-bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves -o /tmp/api.html
-bazel-bin/shipped/vesper doc crates/vesper-cli-tests/fixtures/doc/examples/api.ves --json --query crates/vesper-cli-tests/fixtures/doc/examples/query.json
+bazel-bin/shipped/vesper doc tests/fixtures/doc/examples/api.ves --json
+bazel-bin/shipped/vesper doc tests/fixtures/doc/examples/api.ves -o /tmp/api.html
+bazel-bin/shipped/vesper doc tests/fixtures/doc/examples/api.ves --json --query tests/fixtures/doc/examples/query.json
 ```
 
 HTML is the default output. `--json` selects complete typed JSON metadata.
@@ -35,7 +35,7 @@ doctest is run, and no network service or remote asset is used.
 
 Queries use complete core Type JSON, passing modes (`In`, `Inout`, `Sink`), modes
 (`Copy`, `Affine`, `Linear`), a return mode ceiling, allowed selector footprints,
-and a structural effect ceiling. See `crates/vesper-cli-tests/fixtures/doc/examples/query.json` for a real query
+and a structural effect ceiling. See `tests/fixtures/doc/examples/query.json` for a real query
 matching the example's `close` function. Empty effect instances with null tail
 mean a closed pure ceiling. Every declared effect instance must fit the ceiling
 with the same name, type arguments **and label**. Labels are compared

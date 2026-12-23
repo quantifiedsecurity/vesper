@@ -1,14 +1,16 @@
 namespace Lookup.Vesper.InternerProof
 open LookupEquations Vesper.GrammarNonMalleability.LL Vesper.GrammarNonMalleability.LL.Certificate
 
-theorem upper_other (n w : UInt64) :
-    ¬is_cast_target_word (upper_word n w) false := by
-  simp only [upper_word, «$block_upper_word_0», Id.run, pure]
+theorem upper_other (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) :
+    ¬is_cast_target_word (openUpper cmp b p n w) false := by
+  simp only [openUpper, Id.run, pure]
   split
   · change ¬is_cast_target_word (upper_word_of w) false
     simp only [upper_word_of, «$block_upper_word_of_0», Id.run, pure]
     split <;> decide
-  · decide
+  · split
+    · split <;> decide
+    · decide
 
 theorem fresh_any_context (cmp : WordCompare) (b : Array UInt8)
     (p id h n w : UInt64) (kind : UInt8) (fits : id.toNat < 2^32)
@@ -21,7 +23,7 @@ theorem fresh_any_context (cmp : WordCompare) (b : Array UInt8)
   refine iff_of_false ?_ (fun hit => standard (agree hit.2))
   simp only [symCode, beq_iff_eq, standard, ite_false]
   split
-  · exact upper_other n w
+  · exact upper_other cmp b p n w
   · decide
 
 theorem read_head (b : Array UInt8) (p word : UInt64) (other pair : UInt8 × UInt64)
@@ -76,7 +78,7 @@ theorem fresh_managed (cmp : WordCompare) (base : MoveBase) (t : Tokens) (bits c
     (ready : SlotReady t bits) (small : bits ≤ maxSlotBits)
     (rows : t.sym_start.size ≤ count) (bound : count+1 < 2^32)
     (agree : is_cast_target_word (lower_word_of w) false → kind = k_lower) :
-    Managed (openFresh (openLower cmp) (slotGrow base (slotBudget bits) (2^bits+1))
+    Managed (openFresh (openLower cmp) (openUpper cmp) (slotGrow base (slotBudget bits) (2^bits+1))
       t b p stop kind w h (slotOffset pos)).2 (count+1) := by
   have fit := managed_id (t := t) (count := count) ⟨rows, bits, small, ready⟩ bound
   have width : bits+1 < 63 := by unfold maxSlotBits at small; omega

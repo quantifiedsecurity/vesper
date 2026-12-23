@@ -1,5 +1,5 @@
 // Inspect compiler outputs whose contents depend on paths or code generation.
-use @vesper-std/bytes::views::find;
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
 use @vesper-std/env::{os, os_windows, var};
 use @vesper-std/fs::{IoError, create_dir_all, read, write, write_stderr};
 use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
@@ -8,6 +8,21 @@ use @vesper-test/blackbox::scratch::{close, open, path};
 use @vesper/json-doc::json::{ARRAY, failed, field, items, kind, parse, root};
 
 const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const VERSION: Str = "--version";
+const SHORT_VERSION: Str = "-V";
+const TARGET_SLOT: Str = "<target>";
+const LINE_BREAK: Str = "\n";
+const FIBONACCI: Str = "examples/fibonacci.ves";
+const CST: Str = "cst";
+const HIR: Str = "hir";
+const IR: Str = "ir";
+const LEAN: Str = "lean";
+const UTF8_LENGTH: Str = "_root_.«String».«utf8ByteSize»";
+const STRING_INPUT: Str = "(\"abc\" : _root_.«String»)";
+const MAIN_BLOCK: Str = "abbrev «$block_main_0»";
+const IR_REFUSAL: Str = "vesper: not yet in the Rust-free vesper (#2922)\n";
+const REFUSED: i64 = 1;
 const WINDOWS_TEMP: Str = "TEMP";
 const UNIX_TEMP: Str = "TMPDIR";
 const SCRATCH_PARENT: Str = "/tmp";
@@ -48,11 +63,15 @@ const SIZE_PACKAGE: Str = "[package]\nname = \"@test/array-bounds\"\nversion = \
 const APP: Str = "[package]\nname = \"@test/app\"\nversion = \"1.0.0\"\nedition = \"2026\"\n";
 
 copy enum Action {
+    Banner,
+    Example,
+    RefusedIr,
     Reject,
     Format,
     Execute,
     Masked,
     Wide,
+    StringLength,
     Lockfile,
     Interface,
 }
@@ -69,13 +88,28 @@ fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
     add_arg(inout spec, in text) == Result::Ok(())
 }
 
+fn emit_example(inout spec.{process}: CommandSpec, in kind: Str) -> bool {
+    arg(inout spec, in EMIT)
+        && arg(inout spec, in FIBONACCI)
+        && arg(inout spec, in EMIT_FLAG)
+        && arg(inout spec, in kind)
+}
+
 fn arguments(inout spec.{process}: CommandSpec, action: Action, in file: Str) -> bool {
     match action {
+        Action::Banner => arg(inout spec, in file),
+        Action::Example => emit_example(inout spec, in file),
+        Action::RefusedIr => emit_example(inout spec, in file),
         Action::Reject =>
             arg(inout spec, in CHECK) && arg(inout spec, in file) && arg(inout spec, in JSON),
         Action::Format =>
             arg(inout spec, in FMT) && arg(inout spec, in CHECK_FORMAT) && arg(inout spec, in file),
         Action::Execute => arg(inout spec, in RUN) && arg(inout spec, in file),
+        Action::StringLength =>
+            arg(inout spec, in EMIT)
+                && arg(inout spec, in file)
+                && arg(inout spec, in EMIT_FLAG)
+                && arg(inout spec, in LEAN),
         Action::Lockfile =>
             arg(inout spec, in RESOLVE)
                 && arg(inout spec, in CATALOG_FLAG)
@@ -99,7 +133,28 @@ fn arguments(inout spec.{process}: CommandSpec, action: Action, in file: Str) ->
     }
 }
 
-fn answered(action: Action, code: i64, in output: Slice[u8]) -> bool {
+fn banner(in output: Slice[u8]) -> bool {
+    let template = include_str("data/banner.golden").as_bytes();
+    let at = match find(in template, in TARGET_SLOT.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let tail = template[at +% TARGET_SLOT.len()..template.len()];
+    if output.len() <= at +% tail.len()
+        || !starts_with(in output, in template[0..at])
+        || !ends_with(in output, in tail)
+    {
+        return false;
+    }
+    let target = output[at..output.len() -% tail.len()];
+    find(in target, in LINE_BREAK.as_bytes()).is_none()
+        && find(in target, in "-".as_bytes()).is_some()
+}
+
+fn answered(action: Action, code: i64, in output: Slice[u8], in errors: Slice[u8]) -> bool {
+    if let Action::RefusedIr = action {
+        return code == REFUSED && output.is_empty() && errors.eq(in IR_REFUSAL.as_bytes());
+    }
     if let Action::Reject = action {
         let report = parse(in output);
         if code == 0 || failed(in report) {
@@ -117,10 +172,21 @@ fn answered(action: Action, code: i64, in output: Slice[u8]) -> bool {
         return false;
     }
     match action {
+        Action::Banner => banner(in output),
+        Action::Example => !output.is_empty(),
         Action::Execute => output.eq(in SUM.as_bytes()),
         Action::Masked =>
             !output.is_empty() && find(in output, in BOUNDS_TRAP.as_bytes()).is_none(),
         Action::Wide => find(in output, in BOUNDS_COMPARE.as_bytes()).is_some(),
+        Action::StringLength => match find(in output, in MAIN_BLOCK.as_bytes()) {
+            Option::Some(at) => {
+                let body = output[at..output.len()];
+                errors.is_empty()
+                    && find(in body, in STRING_INPUT.as_bytes()).is_some()
+                    && find(in body, in UTF8_LENGTH.as_bytes()).is_some()
+            },
+            Option::None => false,
+        },
         _ => true,
     }
 }
@@ -143,7 +209,12 @@ fn invoke(in compiler: Str, in dir: Str, action: Action, in file: Str) -> bool
     if let Completion::Exited(status) = result.completion {
         if status.exited
             && !result.truncated
-            && answered(action, status.code, in result.stdout_bytes.as_slice())
+            && answered(
+                action,
+                status.code,
+                in result.stdout_bytes.as_slice(),
+                in result.stderr_bytes.as_slice(),
+            )
         {
             return true;
         }
@@ -152,6 +223,17 @@ fn invoke(in compiler: Str, in dir: Str, action: Action, in file: Str) -> bool
     write_stderr(in "\n".as_bytes());
     write_stderr(in result.stderr_bytes.as_slice());
     false
+}
+
+fn examples(in compiler: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    invoke(in compiler, in repo, Action::Banner, in VERSION)
+        && invoke(in compiler, in repo, Action::Banner, in SHORT_VERSION)
+        && invoke(in compiler, in repo, Action::Example, in CST)
+        && invoke(in compiler, in repo, Action::Example, in HIR)
+        && invoke(in compiler, in repo, Action::Example, in CLIF)
+        && invoke(in compiler, in repo, Action::Example, in LEAN)
+        && invoke(in compiler, in repo, Action::RefusedIr, in IR)
 }
 
 fn source_case(in compiler: Str, in dir: Str, action: Action, in text: Str) -> bool
@@ -165,7 +247,8 @@ fn source_case(in compiler: Str, in dir: Str, action: Action, in text: Str) -> b
     true
 }
 
-fn arrays(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn source_checks(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if !source_case(in compiler, in dir, Action::Reject, in VARIABLE_COUNT)
         || !source_case(in compiler, in dir, Action::Reject, in OVERSIZED_TYPE)
         || !source_case(in compiler, in dir, Action::Reject, in NESTED_TYPE)
@@ -173,6 +256,12 @@ fn arrays(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess
         || !source_case(in compiler, in dir, Action::Format, in include_str("data/format.golden"))
         || !source_case(in compiler, in dir, Action::Masked, in include_str("data/masked.golden"))
         || !source_case(in compiler, in dir, Action::Wide, in include_str("data/wide.golden"))
+        || !source_case(
+            in compiler,
+            in dir,
+            Action::StringLength,
+            in include_str("data/string-length.golden"),
+        )
     {
         return false;
     }
@@ -238,6 +327,19 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::Some(compiler) => compiler,
         Option::None => return FAILED,
     };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILED,
+    };
+    let printed = handle Fail[IoError] in {
+        examples(in compiler.as_str(), in repo.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !printed {
+        return FAILED;
+    }
     let windows = os() == os_windows();
     let variable = if windows { WINDOWS_TEMP } else { UNIX_TEMP };
     let parent = match var(in variable) {
@@ -262,7 +364,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
             if atomic {
                 atomic_output(in compiler.as_str(), in dir.as_str())
             } else {
-                arrays(in compiler.as_str(), in dir.as_str())
+                source_checks(in compiler.as_str(), in dir.as_str())
             }
         } with {
             return ok => ok,

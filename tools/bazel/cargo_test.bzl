@@ -31,7 +31,7 @@ def _cargo_test_impl(ctx):
     if ctx.attr.copy_cwd:
         env["VESPER_TEST_COPY"] = "1"
 
-    runfiles = ctx.runfiles(files = [out, binary, launcher] + ctx.files.path_binaries)
+    runfiles = ctx.runfiles(files = [out, binary, launcher] + ctx.files.path_binaries + ctx.files.data)
     runfiles = runfiles.merge(test[DefaultInfo].default_runfiles)
     for b in ctx.attr.path_binaries:
         runfiles = runfiles.merge(b[DefaultInfo].default_runfiles)
@@ -50,6 +50,7 @@ cargo_test = rule(
     attrs = {
         "copy_cwd": attr.bool(doc = "Run in a copy of `cwd` made of regular files."),
         "cwd": attr.string(doc = "Runfiles path of the directory to run in."),
+        "data": attr.label_list(allow_files = True, doc = "Runtime inputs for tests with a shared executable."),
         "env": attr.string_dict(),
         "env_inherit": attr.string_list(doc = "Client environment variables needed only by this test."),
         "path_binaries": attr.label_list(

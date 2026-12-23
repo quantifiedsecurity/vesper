@@ -1,0 +1,113 @@
+// Exercise the repository's interner and optimizer declarations directly.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read};
+use @vesper/json-doc::json::{Doc, is_true, item, items, unique_field};
+use self::extract_contracts::input;
+use self::proof_fields::{join, string};
+
+const INTERN: Str = "intern";
+const LIBRARY: Str = "packages/vesper-std/intern/src/lib.ves";
+const ARENA: Str = "packages/vesper-optimize/src/tail_arena.ves";
+const SYMBOL: Str = "pub copy struct Symbol";
+const EQ: Str = "impl Eq for Symbol";
+const TYPE: Str = "pub struct Interner";
+const HASH_DOC: Str = "// The hash";
+const HASH: Str = "pub fn hash_str(";
+const SCALARS: Str = "// Each scalar sequence";
+const BLOCK: Str = "impl Interner {\n";
+const RANGE: Str = "    fn range(";
+const FOR_SYMBOL: Str = "    // The symbol for `s`";
+const LOOKUP: Str = "    pub fn lookup_view(";
+const COPY_SYMBOL: Str = "    // The symbol for the text of";
+const END: Str = "}\n";
+const ENTRY: Str = "pub fn arena_operator_ids(";
+const BREAK: Str = "\n";
+const EDITS: Str = "edits";
+const PAIR: u64 = 2;
+
+fn section(
+    inout bytes: ChunkSeq[u8],
+    in source: Slice[u8],
+    in start: Str,
+    in end: Str,
+) -> Option[bool] {
+    let at = find(in source, in start.as_bytes())?;
+    let rest = source[at..source.len()];
+    let length = find(in rest, in end.as_bytes())?;
+    bytes.extend(in rest[0..length]);
+    bytes.extend(in BREAK.as_bytes());
+    Option::Some(length > 0)
+}
+
+fn interner(in repo: Str, in main_fn: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let lib = join(in repo, in LIBRARY);
+    let file = join(in repo, in ARENA);
+    let intern = read(in lib.as_str());
+    let source = intern.as_slice();
+    let arena = read(in file.as_str());
+    let offset = find(in arena.as_slice(), in ENTRY.as_bytes())?;
+    let mut result = ChunkSeq::new[u8]();
+    if !section(inout result, in source, in SYMBOL, in EQ)?
+        || !section(inout result, in source, in TYPE, in HASH_DOC)?
+        || !section(inout result, in source, in HASH, in SCALARS)?
+    {
+        return Option::None;
+    }
+    result.extend(in BLOCK.as_bytes());
+    if !section(inout result, in source, in RANGE, in FOR_SYMBOL)?
+        || !section(inout result, in source, in LOOKUP, in COPY_SYMBOL)?
+    {
+        return Option::None;
+    }
+    result.extend(in END.as_bytes());
+    result.extend(in arena.as_slice()[offset..arena.len()]);
+    result.extend(in main_fn);
+    Option::Some(result)
+}
+
+fn replaced(in data: Slice[u8], in from: Str, in to: Str) -> Option[ChunkSeq[u8]] {
+    if from.is_empty() || from == to {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let length = match find(in data[at..data.len()], in from.as_bytes()) {
+            Option::Some(length) => length,
+            Option::None => break,
+        };
+        let end = at +% length;
+        result.extend(in data[at..end]);
+        result.extend(in to.as_bytes());
+        at = end +% from.len();
+    }
+    if at == 0 {
+        return Option::None;
+    }
+    result.extend(in data[at..data.len()]);
+    Option::Some(result)
+}
+
+pub fn enabled(in d: Doc, row: u64, in key: Str) -> bool {
+    is_true(in d, unique_field(in d, row, in key))
+}
+
+pub fn program(in repo: Str, in d: Doc, row: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut bytes = input(in repo, in d, row)?;
+    if enabled(in d, row, in INTERN) {
+        return interner(in repo, in bytes.as_slice());
+    }
+    let list = unique_field(in d, row, in EDITS);
+    for i in 0..items(in d, list) {
+        let change = item(in d, list, i);
+        if items(in d, change) != PAIR {
+            return Option::None;
+        }
+        let before = string(in d, item(in d, change, 0));
+        let after = string(in d, item(in d, change, 1));
+        bytes = replaced(in bytes.as_slice(), in before.as_str(), in after.as_str())?;
+    }
+    Option::Some(bytes)
+}

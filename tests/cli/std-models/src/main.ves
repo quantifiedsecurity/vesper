@@ -1,0 +1,235 @@
+// Compile the repository's model functions with an independent answer table.
+// Each failed comparison exits with its one-based index in the driver.
+use @vesper-std/bytes::views::{find, rfind};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, read_path, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper/json-doc::json::{
+    Doc,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    put,
+    put_str_of,
+    root,
+    str_is,
+};
+use self::packages::packages_check;
+use self::strata::traces_agree;
+const SEARCH_PATH: Str = "PATH";
+
+const COMPILER: Str = "VESPER";
+const REPO: Str = "VESPER_REPO";
+const PARENT: Str = "/tmp";
+const MODEL_COUNT: u64 = 6;
+const NAME: Str = "name";
+const DEPS: Str = "deps";
+const MAIN: Str = "main";
+const STANDARD: Str = "/packages/vesper-std/";
+const MODELS: Str = "tests/src/";
+const SUFFIX: Str = "_model.ves";
+const TRACES: Str = "traces";
+const TRACE_SUFFIX: Str = ".ves";
+const TEST_BLOCK: Str = "test {";
+const CLOSING: Str = "}";
+const MANIFEST: Str = "/Loom.toml";
+const SOURCE_DIR: Str = "/src";
+const SOURCE: Str = "/src/main.ves";
+const PACKAGE: Str = "[package]\nname = \"@local/model-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n";
+const DEP_START: Str = "\"@vesper-std/";
+const DEP_PATH: Str = "\" = { version = \"^0.1\", path = \"";
+const DEP_END: Str = "\" }\n";
+const BUILD: Str = "build";
+const DECLINED: Str = "declined";
+const BUILD_REFUSED: i64 = 1;
+const OUTPUT: Str = "/driver";
+const OUTPUT_FLAG: Str = "-o";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 65536;
+const FAILED: u64 = 1;
+
+fn location(in dir: Str, in suffix: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in suffix);
+    result
+}
+
+fn exits_with(sink command: CommandSpec, expected: i64) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match run(sink command) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && status.code == expected && !output.truncated {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+fn run_model(in compiler: Str, in repo: Str, in directory: Str, in doc: Doc, row: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let standard = location(in repo, in STANDARD);
+    let deps = field(in doc, row, in DEPS);
+    let mut buffer = ChunkSeq::new[u8]();
+    put(inout buffer, in PACKAGE);
+    for i in 0..items(in doc, deps) {
+        let dep = item(in doc, deps, i);
+        put(inout buffer, in DEP_START);
+        put_str_of(inout buffer, in doc, dep);
+        put(inout buffer, in DEP_PATH);
+        put(inout buffer, in standard.as_str());
+        put_str_of(inout buffer, in doc, dep);
+        put(inout buffer, in DEP_END);
+    }
+    write(in location(in directory, in MANIFEST).as_str(), in buffer.as_slice());
+    buffer.clear();
+    put(inout buffer, in standard.as_str());
+    put(inout buffer, in MODELS);
+    let name = field(in doc, row, in NAME);
+    put_str_of(inout buffer, in doc, name);
+    let mut source = if str_is(in doc, name, in TRACES.as_bytes()) {
+        put(inout buffer, in TRACE_SUFFIX);
+        let data = read_path(in buffer.as_slice());
+        let first = match find(in data.as_slice(), in TEST_BLOCK.as_bytes()) {
+            Option::Some(pos) => pos +% TEST_BLOCK.as_bytes().len(),
+            Option::None => return false,
+        };
+        let last = match rfind(in data.as_slice(), in CLOSING.as_bytes()) {
+            Option::Some(pos) => pos,
+            Option::None => return false,
+        };
+        if first >= last {
+            return false;
+        }
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in data.as_slice()[first..last]);
+        body
+    } else {
+        put(inout buffer, in SUFFIX);
+        read_path(in buffer.as_slice())
+    };
+    let before = source.len();
+    put_str_of(inout source, in doc, field(in doc, row, in MAIN));
+    if source.len() == before {
+        return false;
+    }
+    create_dir_all(in location(in directory, in SOURCE_DIR).as_str());
+    write(in location(in directory, in SOURCE).as_str(), in source.as_slice());
+    let program = location(in directory, in OUTPUT);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let search = match var(in SEARCH_PATH) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut spec = match prepare(in compiler, in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in SEARCH_PATH, in search.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in BUILD) != Result::Ok(())
+        || add_arg(inout spec, in directory) != Result::Ok(())
+        || add_arg(inout spec, in OUTPUT_FLAG) != Result::Ok(())
+        || add_arg(inout spec, in program.as_str()) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    // A driver marked declined is one `build` refuses (#9264). Once it builds,
+    // this fails and the mark is removed.
+    if is_true(in doc, field(in doc, row, in DECLINED)) {
+        return exits_with(sink spec, BUILD_REFUSED);
+    }
+    if !exits_with(sink spec, 0) {
+        return false;
+    }
+    match prepare(in program.as_str(), in directory, limits) {
+        Result::Ok(executable) => exits_with(sink executable, 0),
+        Result::Err(_) => false,
+    }
+}
+
+fn report_model(in doc: Doc, row: u64) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    put_str_of(inout line, in doc, field(in doc, row, in NAME));
+    put(inout line, in "\n");
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let preflight = handle Fail[IoError] in {
+        traces_agree(in repo.as_str()) && packages_check(in compiler.as_str(), in repo.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !preflight {
+        return FAILED;
+    }
+    if os() == os_windows() {
+        return 0;
+    }
+    let doc = parse(in include_str("data/drivers.golden").as_bytes());
+    if failed(in doc) || items(in doc, root(in doc)) != MODEL_COUNT {
+        return FAILED;
+    }
+    // Every model runs, so one that fails does not hide the others.
+    let mut valid = true;
+    for id in 0..MODEL_COUNT {
+        let scratch = match open(in PARENT) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return FAILED,
+        };
+        let directory = path(in scratch);
+        let matched = handle Fail[IoError] in {
+            run_model(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in directory.as_str(),
+                in doc,
+                item(in doc, root(in doc), id),
+            )
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !matched {
+            report_model(in doc, item(in doc, root(in doc), id));
+            valid = false;
+        }
+    }
+    if valid { 0 } else { FAILED }
+}

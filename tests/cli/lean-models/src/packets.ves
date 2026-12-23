@@ -1,0 +1,213 @@
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-std/intern::interner_new;
+use @vesper-std/process::monotonic_millis;
+use @vesper-test/blackbox::stop;
+use @vesper/json-doc::json::{failed, item, items, parse, root};
+use self::artifacts::{hashes, originals, source_gate, unchanged};
+use self::packet_audit::{all_roots, batches, partition, request};
+use self::projection::project;
+use self::proof_controls::{refusals, source_control};
+use self::proof_evidence::evidence;
+use self::proof_fields::{LABEL, MODULE, PROFILE_COUNT, PROJECTED, RESOURCE, equals, text, unique};
+use self::proof_io::{PACKET_MS, collect, compile_all, runner, start_audit};
+use self::proof_sources::{plan, provenance};
+use self::proof_variants::variants;
+use self::resource_model::validate;
+
+const BAD_PROFILE: Str = "invalid proof inventory for ";
+const BAD_ORIGIN: Str = "fixed Lean source identities do not match\n";
+const PROJECT_DIR: Str = "projection";
+const SNAPSHOT_FAILURE: Str = "kernel projection failed\n";
+const AUDIT_FAILURE: Str = "projected root audit failed\n";
+const FIRST_FAILURE: Str = "first root audit did not finish\n";
+const CONTROL_FAILURE: Str = "artifact refusal checks failed\n";
+const ALIAS_FAILURE: Str = "alternate proof policy failed\n";
+const MODEL_FAILURE: Str = "resource model controls failed\n";
+
+fn problem(in message: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in message.as_bytes());
+    false
+}
+
+pub fn profile(in repo: Str, in lean: Str, in compiler: Str, in scratch: Str, in label: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let d = parse(in include_str("data/proofs.golden").as_bytes());
+    let entries = root(in d);
+    if failed(in d) || items(in d, entries) != PROFILE_COUNT || !provenance(in repo) {
+        return false;
+    }
+    for i in 0..PROFILE_COUNT {
+        let row = item(in d, entries, i);
+        if !equals(in d, row, in LABEL, in label) {
+            continue;
+        }
+        let resource = equals(in d, row, in LABEL, in RESOURCE);
+        let config = match runner(in lean, in compiler, in scratch, resource) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let selected = match plan(in repo, in d, row, resource) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !compile_all(in config, in repo, in selected) {
+            return false;
+        }
+        let inventory = match hashes(in config.objects.as_str()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !originals(in inventory, in selected.modules)
+            || !source_gate(in config.objects.as_str(), in repo, in selected.modules)
+        {
+            return false;
+        }
+        let module = text(in d, row, in MODULE);
+        let projected = text(in d, row, in PROJECTED);
+        let snapshot = match project(
+            in config,
+            in repo,
+            in config.objects.as_str(),
+            in module.as_str(),
+            in PROJECT_DIR,
+            in projected.as_str(),
+            in selected.modules,
+            in inventory,
+        ) {
+            Option::Some(value) => value,
+            Option::None => return problem(in SNAPSHOT_FAILURE),
+        };
+        let roots = match all_roots(in selected.claims, in snapshot.aliases) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let initial = match partition(in roots, 0) {
+            Option::Some(batch) => batch,
+            Option::None => return problem(in AUDIT_FAILURE),
+        };
+        let args = match request(
+            in config,
+            in snapshot.path.as_str(),
+            in projected.as_str(),
+            in initial,
+        ) {
+            Option::Some(args) => args,
+            Option::None => return problem(in AUDIT_FAILURE),
+        };
+        if !unchanged(in snapshot.path.as_str(), in snapshot.files) {
+            return problem(in AUDIT_FAILURE);
+        }
+        // Keep only one full replay image in memory. The independent
+        // refusal probes use private copies and share its wall clock.
+        let elapsed = monotonic_millis().unwrap_or(config.started +% config.timeout)
+            -% config.started;
+        if elapsed >= config.timeout {
+            return problem(in AUDIT_FAILURE);
+        }
+        let end = if config.timeout -% elapsed < PACKET_MS {
+            config.timeout
+        } else {
+            elapsed +% PACKET_MS
+        };
+        let pending = match start_audit(in config, in args) {
+            Option::Some(child) => child,
+            Option::None => return problem(in AUDIT_FAILURE),
+        };
+        let controls = handle Fail[IoError] in {
+            (resource || source_control(in config.objects.as_str(), in repo, in selected.modules))
+                && refusals(
+                    in config,
+                    in repo,
+                    in module.as_str(),
+                    in projected.as_str(),
+                    in inventory,
+                    in snapshot,
+                    in selected.claims,
+                    resource,
+                )
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        if !controls {
+            let _ = stop(sink pending);
+            return problem(in CONTROL_FAILURE);
+        }
+        let policy = handle Fail[IoError] in {
+            variants(in config, in repo, true)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        if !policy {
+            let _ = stop(sink pending);
+            return problem(in ALIAS_FAILURE);
+        }
+        let output = match collect(sink pending, config.started, end) {
+            Option::Some(output) => output,
+            Option::None => {
+                return problem(in FIRST_FAILURE);
+            }
+        };
+        let reports = match batches(
+            in config,
+            in snapshot,
+            in projected.as_str(),
+            in roots,
+            in initial,
+            sink output,
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return problem(in AUDIT_FAILURE),
+        };
+        if resource
+            && !validate(in config, in repo, in inventory, in snapshot, in projected.as_str())
+        {
+            return problem(in MODEL_FAILURE);
+        }
+        return unchanged(in config.objects.as_str(), in inventory)
+            && unchanged(in snapshot.path.as_str(), in snapshot.files)
+            && source_gate(in config.objects.as_str(), in repo, in selected.modules)
+            && evidence(
+                in repo,
+                in d,
+                row,
+                resource,
+                in selected,
+                in roots,
+                in inventory,
+                in snapshot,
+                in reports.as_slice(),
+            );
+    }
+    false
+}
+
+pub fn profiles(in repo: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let d = parse(in include_str("data/proofs.golden").as_bytes());
+    let entries = root(in d);
+    if failed(in d) || items(in d, entries) != PROFILE_COUNT {
+        return false;
+    }
+    if !provenance(in repo) {
+        write_stderr(in BAD_ORIGIN.as_bytes());
+        return false;
+    }
+    let mut seen = interner_new();
+    for i in 0..PROFILE_COUNT {
+        let row = item(in d, entries, i);
+        let name = text(in d, row, in LABEL);
+        let resource = equals(in d, row, in LABEL, in RESOURCE);
+        let valid = match plan(in repo, in d, row, resource) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        if !valid || !unique(inout seen, in name.as_str()) {
+            write_stderr(in BAD_PROFILE.as_bytes());
+            write_stderr(in name.as_bytes());
+            write_stderr(in "\n".as_bytes());
+            return false;
+        }
+    }
+    true
+}

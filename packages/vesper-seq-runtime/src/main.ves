@@ -1,0 +1,84 @@
+//! The hosted sequence runtime of every target, written as objects.
+
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, write};
+use @vesper/codegen-seq-emit::{define_hosted_seq_runtime, runtime_args};
+use @vesper/cranelift-native::api::{module_finish, module_new, object_bytes};
+
+// The directory the objects are written under.
+const OUTPUT_VARIABLE: Str = "VESPER_SEQ_RUNTIME_OUT";
+const OBJECT_NAME: Str = "vesper_seq_runtime.o";
+const MODULE_NAME: Str = "vesper_seq_runtime";
+const FLAGS: Str = "is_pic=true;opt_level=speed";
+const SEPARATOR: Str = "/";
+const TARGETS: u64 = 5;
+const WINDOWS_TARGET: u64 = 4;
+// Exit statuses.
+const NO_OUTPUT_DIRECTORY: u64 = 1;
+const NOT_BUILT: u64 = 2;
+const NOT_WRITTEN: u64 = 3;
+
+fn target(index: u64) -> Str {
+    if index == 0 {
+        "x86_64-unknown-linux-gnu"
+    } else if index == 1 {
+        "aarch64-unknown-linux-gnu"
+    } else if index == 2 {
+        "x86_64-apple-darwin"
+    } else if index == 3 {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-pc-windows-msvc"
+    }
+}
+
+fn object_of(triple: Str, windows: bool) -> Option[ChunkSeq[u8]] {
+    let mut m = match module_new(
+        in triple.as_bytes(),
+        in FLAGS.as_bytes(),
+        in MODULE_NAME.as_bytes(),
+    ) {
+        Option::Some(made) => made,
+        Option::None => return Option::None,
+    };
+    let args = runtime_args(windows);
+    if !define_hosted_seq_runtime(inout m, in args.as_slice()) {
+        return Option::None;
+    }
+    match module_finish(sink m) {
+        Option::Some(object) => Option::Some(object_bytes(sink object)),
+        Option::None => Option::None,
+    }
+}
+
+fn run(in root: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    for index in 0..TARGETS {
+        let triple = target(index);
+        let bytes = match object_of(triple, index == WINDOWS_TARGET) {
+            Option::Some(made) => made,
+            Option::None => return NOT_BUILT,
+        };
+        let mut path = String::new();
+        path.push_str(in root);
+        path.push_str(in SEPARATOR);
+        path.push_str(in triple);
+        create_dir_all(in path.as_str());
+        path.push_str(in SEPARATOR);
+        path.push_str(in OBJECT_NAME);
+        write(in path.as_str(), in bytes.as_slice());
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let root = match var(in OUTPUT_VARIABLE) {
+        Option::Some(found) => found,
+        Option::None => return NO_OUTPUT_DIRECTORY,
+    };
+    handle Fail[IoError] in {
+        run(in root.as_str())
+    } with {
+        return status => status,
+        raise(_, _) => NOT_WRITTEN,
+    }
+}

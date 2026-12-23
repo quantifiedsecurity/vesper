@@ -1,14 +1,10 @@
-"""Replay the recorded goldens that replaced the Rust tests (#7782).
+"""Replay recorded goldens and command-line assertions.
 
-A replay package is a package with a `data/` directory of `<name>.calls`
-files (docs/maintenance/record-and-replay.md) or of `<name>.golden` files, the
-recorded answers a package's own unit tests read with `include_str`, or a
-command-line test that checks the compiler's answers without a recording, which
-marks itself with a `<name>.live` file. The task
-runs `vesper test` on each one with the workspace compiler, then once per
-mutant listed in the package's `mutants.json`: it edits one source, and the
-named replay tests must fail. A replay no mutant can fail would pass for any
-implementation.
+The task runs packages that read `data/*.calls` or `data/*.golden` answers
+and command-line drivers under `tests/cli` that check live behavior, including those with `data/*.live` markers. It
+builds executable replays and uses `vesper test` for unit replays. For
+each entry in `mutants.json` it edits one source, checks that the named
+tests fail and restores the original.
 
 A build, replay or mutant run that does not finish in half an hour is killed and
 fails the task: a mutant that hangs a replay gives no verdict.
@@ -37,6 +33,9 @@ _TEST_FUEL = "400000000"
 # The variable the command-line replay packages read the compiler under test from.
 _COMPILER_VARIABLE = "VESPER"
 _REPOSITORY_VARIABLE = "VESPER_REPO"
+_CONTRACT_REPLAY = "tests/cli/source-contracts"
+_CONTRACT_PROOF_VARIABLE = "VESPER_CONTRACT_PROOF"
+_CONTRACT_PROOF = "//:source_contracts_proof"
 # The tool replays (tests/cli/tools-N) build Vesper tools from their packages. `attest` and
 # `publish` link the crypto library, so a replay row names the directory that holds it as `$L`:
 # the variable below, set to the directory of the static library Bazel builds.
@@ -72,13 +71,19 @@ _WARP_KEYS_LINKED_PREFIXES = (
     "tests/executable/chorus-warp",
 )
 _LINK_SEARCH_FLAG = "--link-search"
-# The replays of the session runtime (its renderer, and its sessions through the C entry points)
-# link the runtime's own library, whose Vesper package imports the C calls it provides.
-_PULSE_RT_LIBRARY = "//crates/vesper-pulse-rt:vesper-pulse-rt-static"
-_PULSE_RT_LINKED = ["tests/executable/pulse-rt", "tests/executable/pulse-session"]
-# The Rust compiled into that library. A change to it runs those replays too: their Loom
-# dependency reaches only the runtime's Vesper package.
-_PULSE_RT_SOURCES = ["crates/vesper-fiber-abi", "crates/vesper-port-abi", "crates/vesper-pulse", "crates/vesper-pulse-rt"]
+# The replay of sessions through the C entry points links the session runtime's library,
+# as a compiled program does.
+_PULSE_RT_LIBRARY = "//:vesper_pulse_rt"
+_PULSE_RT_LINKED = ["tests/executable/pulse-session"]
+# The sources compiled into that library. A change to them runs that replay too: it has no
+# Loom dependency on them.
+_PULSE_RT_SOURCES = [
+    "packages/vesper-pulse",
+    "packages/vesper-fiber-abi",
+    "packages/vesper-fiber-stack",
+    "packages/vesper-pulse-rt",
+    "packages/vesper-pulse-rt-host",
+]
 # The forge-runner and forge-session replays run components in the Loom sandbox: the variable
 # they read the sandbox program from, the package that program is built from, and the pins of
 # the Wasmtime library it links. A change to either runs them too: their Loom dependencies do
@@ -91,6 +96,8 @@ _SANDBOX_SCRATCH_PREFIX = "vesper-goldens-sandbox-"
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
 _COMMAND_LINE_PREFIX = "tests/cli/"
+_COMMAND_LINE_ENTRY = "/src/main.ves"
+_COMMAND_LINE_GLOB = ":(glob)" + _COMMAND_LINE_PREFIX + "*" + _COMMAND_LINE_ENTRY
 # Replay packages of a library whose package links native objects (a `Ffi`
 # library such as BLAKE3): the unit-test engine has no object linker, so each
 # is built into an executable like a command-line one, and its exit status is
@@ -128,16 +135,24 @@ _REPLAY_RESERVE_MIB = 3072
 # How long one build, replay or mutant run may take before it is killed. Far above the slowest
 # replay: it only ends a run that would not end by itself.
 _RUN_TIME_LIMIT_SECONDS = 30 * 60
+# Checking the complete codegen-base graph uses about 7 GiB. Give that
+# executable the worker pool to itself, including when running a mutant.
+_EXCLUSIVE_REPLAYS = ["tests/cli/ffi-imports"]
 
 def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
-    tracked = capture(ctx, "git", ["ls-files", "-z", "--"] + _GOLDEN_EXTENSIONS, root).split("\x00")
+    paths = _GOLDEN_EXTENSIONS + [_COMMAND_LINE_GLOB]
+    tracked = capture(ctx, "git", ["ls-files", "-z", "--"] + paths, root).split("\x00")
     packages = {}
     for path in tracked:
-        if _GOLDEN_DIRECTORY in path:
+        if path.startswith(_COMMAND_LINE_PREFIX) and path.endswith(_COMMAND_LINE_ENTRY):
+            package = path[:-len(_COMMAND_LINE_ENTRY)]
+        elif _GOLDEN_DIRECTORY in path:
             package = path.split(_GOLDEN_DIRECTORY)[0]
-            # A `.golden` file beside a Rust test (no manifest) is not a replay.
-            if ctx.std.fs.exists(_join(_join(root, package), _MANIFEST)):
-                packages[package] = True
+        else:
+            continue
+        # A golden beside a Rust test has no replay package.
+        if ctx.std.fs.exists(_join(_join(root, package), _MANIFEST)):
+            packages[package] = True
     return sorted(packages.keys())
 
 def _joined_fragments(ctx: TaskContext, root: str, package: str) -> list[str]:
@@ -256,13 +271,42 @@ def _build_sandbox(ctx: TaskContext, vesper: str, root: str) -> dict | None:
     environment.update(built.environment)
     return environment
 
-def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict) -> dict:
+def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, sandbox: dict, proof: str) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
     if package in _SANDBOX_REPLAYS:
         environment.update(sandbox)
     if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
         environment[_CRYPTO_VARIABLE] = crypto_dir
+    if package == _CONTRACT_REPLAY and proof:
+        environment[_CONTRACT_PROOF_VARIABLE] = proof
     return environment
+
+def _run_limited(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
+    return run_pool_spooled(ctx, items, workers, command_fn, time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
+
+def _timeout_error(package: str, mutant: dict, step: str) -> str:
+    return "%s: mutant %s: the %s did not finish in %d seconds" % (package, mutant["name"], step, _RUN_TIME_LIMIT_SECONDS)
+
+def _run_executables(ctx: TaskContext, root: str, jobs: list, workers: int, vesper: str, crypto_dir: str, sandbox: dict, proof: str) -> dict:
+    # Preserve each build's index across failed builds and scheduling groups.
+    ordinary = []
+    exclusive = []
+    for job in jobs:
+        if job[1] in _EXCLUSIVE_REPLAYS:
+            exclusive.append(job)
+        else:
+            ordinary.append(job)
+    results = {}
+    for group, slots in [(ordinary, workers), (exclusive, 1)]:
+        outputs = _run_limited(
+            ctx,
+            group,
+            slots,
+            lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox, proof)),
+        )
+        for job, output in zip(group, outputs):
+            results[job[0]] = output
+    return results
 
 def _failed_tests(report: str) -> dict:
     failed = {}
@@ -301,13 +345,7 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
-def _run_limited(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
-    return run_pool_spooled(ctx, items, workers, command_fn, time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
-
-def _timeout_error(package: str, mutant: dict, step: str) -> str:
-    return "%s: mutant %s: the %s did not finish in %d seconds" % (package, mutant["name"], step, _RUN_TIME_LIMIT_SECONDS)
-
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, sandbox: dict, warp_keys_dir: str) -> list[str]:
+def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, sandbox: dict, warp_keys_dir: str, proof: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
     originals = {}
@@ -350,13 +388,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
     for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
         if built_outputs[idx].status.success:
             run_exes.append((idx, package, exe_path))
-    exe_run_outputs = _run_limited(
-        ctx,
-        run_exes,
-        workers,
-        lambda _idx, pair: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, sandbox)),
-    )
-    exe_run_by_idx = {pair[0]: exe_run_outputs[pos] for pos, pair in enumerate(run_exes)}
+    exe_run_by_idx = _run_executables(ctx, root, run_exes, workers, vesper, crypto_dir, sandbox, proof)
     unit_outputs = _run_limited(
         ctx,
         unit_jobs,
@@ -416,7 +448,7 @@ def catch_device_mutants(ctx: TaskContext, vesper: str, root: str, packages: lis
         items += [(package, mutant, closure) for mutant in _load_mutants(ctx, root, package)]
     errors = []
     for wave in _mutant_waves(items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", "", "", {}, ""))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", "", "", {}, "", ""))
     return errors
 
 def _test_goldens(ctx: TaskContext) -> int:
@@ -426,7 +458,13 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx.std.process.exit(1, "no golden replay package is tracked")
     base = ctx.std.env.var(_BASE_VARIABLE)
     tracked = len(packages)
-    if base:
+    selected = ctx.args.tool_args
+    if selected:
+        for package in selected:
+            if package not in packages:
+                fail("Unknown golden replay package: " + package)
+        packages = [package for package in packages if package in selected]
+    elif base:
         packages = _affected(ctx, root, packages, base)
         ctx.std.io.stdout.write("golden replay: %d of %d package(s) depend on files changed since %s\n" % (len(packages), tracked, base))
     if not c_api_golden_host(ctx):
@@ -440,6 +478,11 @@ def _test_goldens(ctx: TaskContext) -> int:
     exe_packages = [p for p in packages if _is_executable(p)]
     unit_packages = [p for p in packages if not _is_executable(p)]
     crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
+    # Build the solver once, outside the worker pool and before any mutation.
+    # The optimizer's intermediate representation needs the phased builder.
+    proof = ""
+    if _CONTRACT_REPLAY in exe_packages:
+        proof = ctx.std.env.var(_CONTRACT_PROOF_VARIABLE) or executable(ctx, root, _CONTRACT_PROOF)
     pulse_rt_dir = executable(ctx, root, _PULSE_RT_LIBRARY).rpartition("/")[0] if any([p in _PULSE_RT_LINKED for p in exe_packages]) else ""
     warp_keys_dir = ""
     if any([p.startswith(_WARP_KEYS_LINKED_PREFIXES) for p in exe_packages]):
@@ -472,13 +515,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
         if built_exe[idx].status.success:
             runnable_exe.append((idx, package, exe_path))
-    exe_results = _run_limited(
-        ctx,
-        runnable_exe,
-        workers,
-        lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, sandbox)),
-    )
-    exe_result_by_idx = {item[0]: exe_results[pos] for pos, item in enumerate(runnable_exe)}
+    exe_result_by_idx = _run_executables(ctx, root, runnable_exe, workers, vesper, crypto_dir, sandbox, proof)
     for idx, package in enumerate(exe_packages):
         stage, _ = exe_stages[idx]
         if not built_exe[idx].status.success:
@@ -522,7 +559,7 @@ def _test_goldens(ctx: TaskContext) -> int:
             for mutant in mutants:
                 mutant_items.append((package, mutant, closure))
     for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, sandbox, warp_keys_dir))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, sandbox, warp_keys_dir, proof))
 
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
     for error in errors:
@@ -532,6 +569,7 @@ def _test_goldens(ctx: TaskContext) -> int:
 test_goldens = task(
     kind = "test-goldens",
     group = ["acceptance"],
-    summary = "Replay the recorded goldens of the crates whose Rust tests moved to Vesper",
+    summary = "Run Vesper golden replays and command-line assertions",
     implementation = _test_goldens,
+    args = {"tool_args": args.trailing_var_args(description = "Optional tracked replay package paths")},
 )

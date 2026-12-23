@@ -1,9 +1,11 @@
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//tools/bazel:defs.bzl", "vesper_workspace_root")
 load("//tools/bazel:loom_legacy_aliases.bzl", "loom_legacy_aliases")
 load("//tools/bazel:loom_package.bzl", "loom_files")
 load("//tools/bazel:stage2_port_builder.bzl", "stage2_bootstrap", "stage2_port_builder")
 load("//tools/bazel:stage2_shipped.bzl", "stage2_shipped")
+load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_package", "vesper_port_object")
 load("//tools/bazel:vesper_tool.bzl", "vesper_tool")
 load("//tools/receipt-component:shipping.bzl", "receipt_checker_files")
 
@@ -12,6 +14,7 @@ exports_files([
     ".aspect/fixtures/simd-scalable.ves",
     "Cargo.lock",
     "Cargo.toml",
+    "tests/gate/native-object/data/corpus.list",
 ])
 
 # The tools written in Vesper, built by
@@ -26,6 +29,19 @@ vesper_tool(
     compiler = ":vesper_shipped_compiler",
     package = "//packages/vesper-anvil/runner:package",
     tool = "vesper-anvil",
+)
+
+# The source-contract replay exercises the proof tool independently of the
+# shipped tools. Separate Wasmtime invocations release the optimizer's working
+# memory between phases of this package's build.
+stage2_shipped(
+    name = "source_contracts_proof",
+    testonly = True,
+    receipt_checker = [],
+    out = "contract-tests/vesper-proof",
+    exe_builder = ":exe_builder",
+    package = "//packages/vesper-tool-proof:package",
+    tags = ["manual"],
 )
 
 # Writes the Baseline128 scanner's Linux object for
@@ -235,12 +251,6 @@ _LOOM_SOURCES = loom_files(
     group = "vesper_sources",
 )
 
-_STD_FLAT_SOURCES = loom_files(
-    "packages/vesper-std",
-    "flat_sources",
-    immediate = True,
-)
-
 # The root package owns docs/, examples/, lean/, scripts/ and tools/
 # (directories without their own BUILD.bazel), which the CLI tests and the
 # Stage 2 gates read, and exports them as `:files`.
@@ -248,19 +258,83 @@ vesper_workspace_root(extra_files = _LOOM_PACKAGE_FILES)
 
 # Fixed logical replays read only their sources, provenance, snapshot tool and
 # negative-control fixtures. Documentation changes must not replay all packets.
-# The data of the lean4lean_*42 proof-packet tests in crates/vesper-cli-tests:
+vesper_package(
+    name = "proof_packet_package",
+    srcs = glob(["tests/cli/lean-models/src/**/*.ves"]),
+    data = glob(["tests/cli/lean-models/data/*.golden"]),
+    manifest = "tests/cli/lean-models/Loom.toml",
+    deps = [
+        "//packages/vesper-anvil/blackbox:package",
+        "//packages/vesper-json-doc:package",
+        "//packages/vesper-std/bytes:package",
+        "//packages/vesper-std/env:package",
+        "//packages/vesper-std/fmt:package",
+        "//packages/vesper-std/fs:package",
+        "//packages/vesper-std/hash:package",
+        "//packages/vesper-std/intern:package",
+        "//packages/vesper-std/process:package",
+        "//tests/integration/lean-audit:package",
+        "//tests/integration/lean-runner:package",
+    ],
+)
+
+vesper_tool(
+    name = "proof_packet_runner",
+    testonly = True,
+    compiler = ":vesper_shipped_compiler",
+    package = ":proof_packet_package",
+    tool = "proof-packet-runner",
+    visibility = [
+        "//tests/integration/proof-packets:__pkg__",
+        "//crates/vesper-oracles:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "rv64_semantics_data",
+    srcs = [
+        "lean/CodegenRv64Encoding.lean",
+        "lean/CodegenRv64Semantics.lean",
+        "lean/VerifiedCodegen.lean",
+        "scripts/lean-model-plan.json",
+    ],
+    visibility = ["//crates/vesper-oracles:__pkg__"],
+)
+
+filegroup(
+    name = "proof_audit_data",
+    srcs = [
+        "lean/Foundations.lean",
+        "lean/StrataRegions.lean",
+        "lean/StylusAndLintSafety.lean",
+        "tests/cli/lean-models/data/emission.golden",
+        "tests/cli/lean-models/data/extract.golden",
+        "tests/cli/lean-models/data/recursive.golden",
+        "tests/cli/lean-models/data/regions.golden",
+        "tools/proof-audit/Audit.lean",
+    ] + glob([
+        "tests/fixtures/format_proof/**",
+        "tests/fixtures/inline_generators/generic*.ves",
+        "tests/fixtures/lean_extract/**",
+        "tools/proof-audit/fixtures/private-replay/*.lean",
+    ]),
+    visibility = ["//tests/integration/proof-packets:__pkg__"],
+)
+
+# The proof-packet tests in tests/integration/proof-packets receive the
 # Lean models, the vendored lean4lean sources and the resource-model tools,
 # and nothing else (:proof_packet_runfiles_test checks the runfiles).
 filegroup(
     name = "proof_packet_data",
     srcs = glob([
         "lean/**",
+        "tests/cli/lean-models/data/proofs.golden",
         "tools/lean4lean-foundations42/**",
         "tools/lean4lean42/source-manifest.json",
         "tools/lean4lean42/patches/kernel.patch",
         "tools/resource-model42/**",
     ]),
-    visibility = ["//crates/vesper-cli-tests:__pkg__"],
+    visibility = ["//tests/integration/proof-packets:__pkg__"],
 )
 
 loom_legacy_aliases()
@@ -319,81 +393,6 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-# The root files the CLI tests in crates/vesper-cli-tests embed with
-# `include_str!`: the Lean models and the proof auditor, its private
-# replay fixtures, and the fixtures they share with other tests.
-filegroup(
-    name = "cli_test_sources",
-    srcs = glob([
-        "lean/**",
-        "tools/proof-audit/**",
-        "tests/fixtures/doc_links/**",
-        "tests/fixtures/doc_navigation/**",
-        "tests/fixtures/format_proof/**",
-        "tests/fixtures/inline_generators/**",
-        "tests/fixtures/lean_extract/**",
-        "tests/fixtures/macro_preview/**",
-        "tests/fixtures/sim/**",
-        "tests/fixtures/source_macro_parameters/**",
-        "tests/fixtures/source_macro_tuples/**",
-        "tests/fixtures/source_macros/**",
-        "tests/fixtures/stylus/**",
-        "tests/fixtures/chrono_bundles/**",
-        "tests/fixtures/ebpf_cli/**",
-        "tests/wasm-probes/breadth/sugar-7-5/*.probe",
-        "assets/fonts/jetbrains-mono/**",
-    ]),
-    visibility = ["//crates/vesper-cli-tests:__pkg__"],
-)
-
-# The Arrow IPC corpus (`vesper-grammar check arrow-ipc` inputs) that the CLI
-# tests read.
-filegroup(
-    name = "arrow_ipc_fixtures",
-    srcs = glob(["tests/fixtures/arrow-ipc/**"]),
-    visibility = ["//crates/vesper-cli-tests:__pkg__"],
-)
-
-# The package sources the CLI tests in //crates/vesper-cli-tests run
-# `vesper test` on: imported_source_tests and test_runner_cli.
-filegroup(
-    name = "cli_imported_source_data",
-    srcs = _STD_FLAT_SOURCES + loom_files(
-        "packages/vesper-std",
-        "manifest",
-        immediate = True,
-    ) + [
-        "//packages/vesper-ast:flat_sources",
-        "//packages/vesper-ast:manifest",
-        "//packages/vesper-check-data:flat_sources",
-        "//packages/vesper-check-data:manifest",
-        "//packages/vesper-front:flat_sources",
-        "//packages/vesper-front:manifest",
-    ],
-    visibility = ["//crates/vesper-cli-tests:__pkg__"],
-)
-
-filegroup(
-    name = "cli_test_runner_data",
-    srcs = _STD_FLAT_SOURCES + [
-        # text.ves imports @vesper/front, so both packages' sources and their
-        # manifests (with the manifests of @vesper/ast's other dependencies)
-        # must be present for the package to resolve.
-        "//packages/vesper-ast:flat_sources",
-        "//packages/vesper-ast:manifest",
-        "//packages/vesper-check-data:flat_sources",
-        "//packages/vesper-check-data:manifest",
-        "//packages/vesper-front:flat_sources",
-        "//packages/vesper-front:manifest",
-        "//packages/vesper-std/arena:manifest",
-        "//packages/vesper-std/core:manifest",
-        "//packages/vesper-std/intern:manifest",
-        "//packages/vesper-std/sort:manifest",
-        "//packages/vesper-std/sugar:manifest",
-    ],
-    visibility = ["//crates/vesper-cli-tests:__pkg__"],
-)
-
 filegroup(
     name = "website",
     srcs = glob(["website/**"]),
@@ -405,8 +404,8 @@ test_suite(
     tests = [
         # The Logos acceptance test's environment scope.
         "//crates/vesper-oracles:logos_environment_test",
-        # The lean4lean proof packets run in crates/vesper-cli-tests.
-        "//crates/vesper-cli-tests:proof_packet_runfiles_test",
+        # The data scope of the lean4lean proof packets.
+        "//tests/integration/proof-packets:proof_packet_runfiles_test",
     ],
 )
 
@@ -528,3 +527,19 @@ stage2_shipped(
     visibility = ["//visibility:public"],
 )
 
+# The session runtime a program that runs a Pulse session links
+# (`libvesper_pulse_rt.a`, `vesper_pulse_rt.lib` on Windows): @vesper/pulse-rt
+# built as a library, whose C symbols are `vesper_pulse_*`.
+vesper_port_object(
+    name = "pulse_rt_object",
+    library = "pulse",
+    package = "//packages/vesper-pulse-rt:package",
+    target = VESPER_TARGET,
+)
+
+cc_library(
+    name = "vesper_pulse_rt",
+    srcs = [":pulse_rt_object"],
+    linkstatic = True,
+    visibility = ["//visibility:public"],
+)

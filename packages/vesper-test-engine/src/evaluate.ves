@@ -8,6 +8,7 @@ use @vesper/ast::lower::lower_source_tests;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
+use @vesper/check-diagnostics::lent_adapters::lent_adapter_module;
 use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-lower-input::{
     TensorModule,
@@ -21,8 +22,10 @@ use @vesper/check-lower-input::{
     run_lowering_of,
     tensor_module_of,
 };
+use @vesper/driver-front::foreign_drops::release_foreign_handles;
 use @vesper/driver-front::host::VsysLibrary;
 use @vesper/driver-front::ir::{IrStatus, optimize_program};
+use @vesper/ffi-drops::Insertion;
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_ast};
@@ -139,6 +142,12 @@ pub fn check_fields(in text: Str, in a: Ast, dyn_checked: bool) -> ModuleChecks 
 
 // `check_fields` as the verdict the unit-test run needs.
 pub fn check_module(in text: Str, in a: Ast) -> Verdict {
+    // An adapter of a lent callback is checked as the callback it holds.
+    if let Option::Some(adapted) = lent_adapter_module(in a) {
+        if adapted.findings.is_empty() {
+            return check_module(in text, in adapted.module);
+        }
+    }
     // The checker answers function objects, which have an executable form.
     let objects = executable_fn_module(in a, text.len()).is_some();
     match check_fields(in text, in a, objects) {
@@ -262,7 +271,7 @@ pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
     // Function objects are lowered from their executable form.
     let written = parse_without(in text, in drop, ITEM_NONE);
     if let Option::Some(objects) = executable_fn_module(in written, text.len()) {
-        return lowered_program_of(in text, in objects);
+        return lowered_program_of(in text, in objects.module);
     }
     let parsed = lowered_module(in text, in drop)?;
     lowered_program_of(in text, in parsed)
@@ -324,6 +333,11 @@ fn lowered_from_words(
     lower_all(inout l);
     if l.skipped != 0 {
         return Option::None;
+    }
+    // The `.vsys` handles with a drop import are released by these calls.
+    match release_foreign_handles(inout l) {
+        Insertion::Unplaced(_) => return Option::None,
+        Insertion::Inserted(_) => {},
     }
     // A world with the `Box` prelude keeps its unoptimized IR: the optimizer
     // needs `@fip` facts only the session computes, and the evaluator runs

@@ -1,0 +1,252 @@
+// Each rejection changes the actual private input or object and checks
+// both the failing diagnostic and the absence of a success record.
+use @vesper-std/bytes::ascii::{NEWLINE, SLASH};
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, copy, create_dir, create_dir_all, exists, remove_file, write};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper/json-doc::json::{failed, is_true, item, items, parse, root, unique_field};
+use self::artifacts::{Catalog, hashes, source_gate, unchanged};
+use self::packet_audit::{ACCEPTED, STATUS, audit};
+use self::projection::{SNAPSHOT, Snapshot, attempt};
+use self::proof_fields::{
+    FORMAT_VERSION,
+    MODULE,
+    OBJECT_SUFFIX,
+    SCHEMA_VERSION,
+    SOURCE_SUFFIX,
+    UPSTREAM_LEVEL,
+    at,
+    equals,
+    join,
+    module_file,
+    number,
+    text,
+};
+use self::proof_io::Runner;
+use self::proof_sources::{PROVENANCE, matches_record, source};
+
+pub const ERROR: Str = "error";
+pub const KIND: Str = "kind";
+pub const FAILED_AUDIT: Str = "audit_failed";
+pub const MESSAGE: Str = "message";
+const TIMEOUT: Str = "timed out";
+const TRUNCATED: Str = "output limit";
+const FAILED_SNAPSHOT: Str = "kernel snapshot failed:";
+const LEVEL: Str = "Level";
+const ACCEPTANCE: Str = "Acceptance";
+const FILES: Str = "files";
+const DAMAGED: Str = "not a Lean object\n";
+const MISSING_ORIGINAL: Str = "missing-original";
+const BAD_ORIGINAL: Str = "bad-original";
+const MISSING_OUTPUT: Str = "from-missing";
+const BAD_OUTPUT: Str = "from-corrupt";
+const MISSING_PROJECTED: Str = "missing-projected";
+const BAD_PROJECTED: Str = "bad-projected";
+
+pub fn refused(in result: Captured) -> bool {
+    if result.truncated {
+        return false;
+    }
+    match result.completion {
+        Completion::Exited(status) => status.exited && status.code != 0,
+        _ => false,
+    }
+}
+
+pub fn contains(in output: Captured, in text: Str) -> bool {
+    find(in output.stdout_bytes.as_slice(), in text.as_bytes()).is_some()
+        || find(in output.stderr_bytes.as_slice(), in text.as_bytes()).is_some()
+}
+
+pub fn audit_error(in output: Captured, in module: Str) -> bool {
+    if !refused(in output) {
+        return false;
+    }
+    let d = parse(in output.stdout_bytes.as_slice());
+    let r = root(in d);
+    let problem = unique_field(in d, r, in ERROR);
+    let msg = text(in d, problem, in MESSAGE);
+    !failed(in d)
+        && number(in d, r, in SCHEMA_VERSION) == FORMAT_VERSION
+        && equals(in d, r, in STATUS, in ERROR)
+        && equals(in d, problem, in KIND, in FAILED_AUDIT)
+        && find(in msg.as_bytes(), in module.as_bytes()).is_some()
+        && find(in msg.as_bytes(), in TIMEOUT.as_bytes()).is_none()
+        && find(in msg.as_bytes(), in TRUNCATED.as_bytes()).is_none()
+        && !is_true(in d, unique_field(in d, r, in ACCEPTED))
+}
+
+pub fn refusal(in output: Captured, in reason: Str, in dest: Str, in projected: Str) -> bool
+    eff [Ffi[StdFs]] {
+    let name = module_file(in projected, in OBJECT_SUFFIX);
+    let object = join(in dest, in name.as_str());
+    refused(in output)
+        && contains(in output, in FAILED_SNAPSHOT)
+        && contains(in output, in reason)
+        && !contains(in output, in TIMEOUT)
+        && !contains(in output, in TRUNCATED)
+        && find(in output.stdout_bytes.as_slice(), in SNAPSHOT.as_bytes()).is_none()
+        && !exists(in object.as_str())
+}
+
+pub fn duplicate(in original: Str, in dest: Str, in inventory: Catalog) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir(in dest);
+    for i in 0..inventory.files.len() {
+        let name = at(in inventory.files, i);
+        let file = join(in dest, in name.as_str());
+        for k in 0..name.len() {
+            if name.as_bytes().try_get(k) == Option::Some(SLASH) {
+                let directory = match String::from_utf8(in name.as_bytes()[0..k]) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                create_dir_all(in join(in dest, in directory.as_str()).as_str());
+            }
+        }
+        let path = join(in original, in name.as_str());
+        let _ = copy(in path.as_str(), in file.as_str());
+    }
+    unchanged(in dest, in inventory)
+}
+
+fn damage(in dir: Str, in module: Str, corrupt: bool) eff [Ffi[StdFs], Fail[IoError]] {
+    let file = module_file(in module, in OBJECT_SUFFIX);
+    let path = join(in dir, in file.as_str());
+    if corrupt {
+        write(in path.as_str(), in DAMAGED.as_bytes());
+    } else {
+        remove_file(in path.as_str());
+    }
+}
+
+fn invalid_source(in repo: Str, in altered: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join(in repo, in PROVENANCE);
+    let d = match source(in file.as_str()) {
+        Option::Some(value) => parse(in value.as_slice()),
+        Option::None => return false,
+    };
+    let records = unique_field(in d, root(in d), in FILES);
+    for i in 0..items(in d, records) {
+        let row = item(in d, records, i);
+        if equals(in d, row, in MODULE, in UPSTREAM_LEVEL) {
+            return !matches_record(in d, row, in altered);
+        }
+    }
+    false
+}
+
+pub fn source_control(in dir: Str, in repo: Str, in modules: Interner) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = module_file(in UPSTREAM_LEVEL, in SOURCE_SUFFIX);
+    let path = join(in dir, in file.as_str());
+    let mut data = match source(in path.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let length = data.len();
+    data.push(NEWLINE);
+    write(in path.as_str(), in data.as_slice());
+    let rejected = !source_gate(in dir, in repo, in modules)
+        && invalid_source(in repo, in data.as_slice());
+    write(in path.as_str(), in data.as_slice()[0..length]);
+    rejected && source_gate(in dir, in repo, in modules)
+}
+
+fn altered_original(
+    in config: Runner,
+    in repo: Str,
+    in module: Str,
+    in projected: Str,
+    in inventory: Catalog,
+    resource: bool,
+    corrupt: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let label = if corrupt {
+        BAD_ORIGINAL
+    } else {
+        MISSING_ORIGINAL
+    };
+    let dir = join(in config.work.as_str(), in label);
+    if !duplicate(in config.objects.as_str(), in dir.as_str(), in inventory) {
+        return false;
+    }
+    if resource {
+        damage(in dir.as_str(), in module, corrupt);
+    } else {
+        damage(in dir.as_str(), in UPSTREAM_LEVEL, corrupt);
+    }
+    let altered = match hashes(in dir.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let output = if corrupt { BAD_OUTPUT } else { MISSING_OUTPUT };
+    let dest = join(in config.work.as_str(), in output);
+    let reason = if resource { ACCEPTANCE } else { LEVEL };
+    match attempt(
+        in config,
+        in repo,
+        in dir.as_str(),
+        in module,
+        in dest.as_str(),
+        in projected,
+        in altered,
+    ) {
+        Option::Some(result) =>
+            refusal(in result.output, in reason, in dest.as_str(), in projected),
+        Option::None => false,
+    }
+}
+
+fn altered_projection(
+    in config: Runner,
+    in snapshot: Snapshot,
+    in projected: Str,
+    in roots: Interner,
+    corrupt: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let label = if corrupt {
+        BAD_PROJECTED
+    } else {
+        MISSING_PROJECTED
+    };
+    let dir = join(in config.work.as_str(), in label);
+    if !duplicate(in snapshot.path.as_str(), in dir.as_str(), in snapshot.files) {
+        return false;
+    }
+    damage(in dir.as_str(), in projected, corrupt);
+    match audit(in config, in dir.as_str(), in projected, in roots) {
+        Option::Some(output) => audit_error(in output, in projected),
+        Option::None => false,
+    }
+}
+
+pub fn refusals(
+    in config: Runner,
+    in repo: Str,
+    in module: Str,
+    in projected: Str,
+    in inventory: Catalog,
+    in snapshot: Snapshot,
+    in claims: Interner,
+    resource: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut roots = interner_new();
+    let name = at(in claims, 0);
+    let _ = roots.intern(in name.as_str());
+    altered_original(in config, in repo, in module, in projected, in inventory, resource, false)
+        && altered_original(
+            in config,
+            in repo,
+            in module,
+            in projected,
+            in inventory,
+            resource,
+            true,
+        )
+        && altered_projection(in config, in snapshot, in projected, in roots, false)
+        && altered_projection(in config, in snapshot, in projected, in roots, true)
+        && unchanged(in config.objects.as_str(), in inventory)
+        && unchanged(in snapshot.path.as_str(), in snapshot.files)
+}

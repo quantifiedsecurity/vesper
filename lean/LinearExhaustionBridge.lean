@@ -165,6 +165,22 @@ theorem compiled_program_theorem2_bridge {Sig : Nat → EffSig}
   · intro id h
     exact (terminal_per_kind ev.steps ev.typed ev.finished id).2 h
 
+theorem liveDebt_append (debt : List Nat) (xs ys : List FrameAction) :
+    liveDebt debt (xs ++ ys) = (liveDebt debt xs).bind (fun d => liveDebt d ys) := by
+  induction xs generalizing debt with
+  | nil => simp [liveDebt]
+  | cons a rest ih =>
+    cases a with
+    | mint id => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | consume id => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | borrow id => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | fieldMove owner fieldId => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | containerMint ids => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | containerConsume id disjoint => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | latentEffect mayAbort => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | abort => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+    | returnVal => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
+
 end Vesper.LinearExhaustionBridge
 
 #print axioms Vesper.LinearExhaustionBridge.container_exhaustion_model

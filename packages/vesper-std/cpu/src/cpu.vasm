@@ -1,0 +1,584 @@
+//! The CPU instructions behind @vesper-std/cpu: instructions with no
+//! Cranelift instruction. Each routine is a leaf function. A contract has
+//! routines for one architecture only, so a build that reaches the other
+//! architecture's operation fails.
+//!
+//! The counter reads trap when the operating system has not enabled
+//! user-space access: RDPMC needs CR4.PCE, and PMCCNTR_EL0 and PMEVCNTR_EL0
+//! need PMUSERENR_EL0.
+module @vesper_std/cpu::std_cpu;
+
+// `cpuid`'s four registers: `eax` and `ebx` in the first word, `ecx` and
+// `edx` in the second.
+layout CpuidRegs (size = 16, align = 8) {
+    ab @ 0x00 : u64,
+    cd @ 0x08 : u64,
+}
+
+// The word `rdrand` or `rndr` produced.
+layout RandomWord (size = 8, align = 8) {
+    word @ 0x00 : u64,
+}
+
+contract vesper_cpu_cpuid(
+    in    leaf    : u32,
+    in    subleaf : u32,
+    inout regs    : ptr[mut CpuidRegs],
+) -> Unit;
+contract vesper_cpu_rdtsc() -> u64;
+contract vesper_cpu_rdpmc(in index : u32) -> u64;
+// 1 when `random` holds a random word, else 0.
+contract vesper_cpu_rdrand64(inout random : ptr[mut RandomWord]) -> u32;
+contract vesper_cpu_rdpkru() -> u32;
+contract vesper_cpu_wrpkru(in value : u32) -> Unit;
+contract vesper_cpu_lfence() -> Unit;
+contract vesper_cpu_mfence() -> Unit;
+contract vesper_cpu_sfence() -> Unit;
+contract vesper_cpu_pause() -> Unit;
+contract vesper_cpu_cntvct() -> u64;
+contract vesper_cpu_pmccntr() -> u64;
+// 0 when `index` names no event counter.
+contract vesper_cpu_pmevcntr(in index : u32) -> u64;
+// 1 when `random` holds a random word, else 0.
+contract vesper_cpu_rndr(inout random : ptr[mut RandomWord]) -> u32;
+contract vesper_cpu_isb() -> Unit;
+contract vesper_cpu_yield() -> Unit;
+contract vesper_cpu_dmb_ish() -> Unit;
+contract vesper_cpu_dsb_sy() -> Unit;
+contract vesper_cpu_rdpor() -> u64;
+contract vesper_cpu_wrpor(in value : u64) -> Unit;
+
+// ---------------------------------------------------------- x86-64
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_cpuid {
+    in leaf : u32 = edi
+    in subleaf : u32 = esi
+    inout regs : ptr[mut CpuidRegs] = rdx
+    clobbers : [rax, rcx, rdx, r8, r9]
+} {
+@begin:
+    r8                          <- mov.u64  regs.rdx
+    r9                          <- mov.u64  rbx
+    eax                         <- mov.u32  leaf.edi
+    ecx                         <- mov.u32  subleaf.esi
+ !! eax, ebx, ecx, edx          <- cpuid
+    [r8 + 0x0]                  <= mov.u32  eax
+    [r8 + 0x4]                  <= mov.u32  ebx
+    [r8 + 0x8]                  <= mov.u32  ecx
+    [r8 + 0xc]                  <= mov.u32  edx
+    rbx                         <- mov.u64  r9
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_cpuid {
+    in leaf : u32 = ecx
+    in subleaf : u32 = edx
+    inout regs : ptr[mut CpuidRegs] = r8
+    clobbers : [rax, rcx, rdx, r9]
+} {
+@begin:
+    r9                          <- mov.u64  rbx
+    eax                         <- mov.u32  leaf.ecx
+    ecx                         <- mov.u32  subleaf.edx
+ !! eax, ebx, ecx, edx          <- cpuid
+    [r8 + 0x0]                  <= mov.u32  eax
+    [r8 + 0x4]                  <= mov.u32  ebx
+    [r8 + 0x8]                  <= mov.u32  ecx
+    [r8 + 0xc]                  <= mov.u32  edx
+    rbx                         <- mov.u64  r9
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_rdtsc {
+    clobbers : [rdx, flags]
+} {
+@begin:
+ !!                             -- lfence
+    edx:eax                     <- rdtsc
+    rdx, flags                  <- shl.u64  rdx, 32
+    rax, flags                  <- or.u64   rax, rdx
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_rdtsc {
+    clobbers : [rdx, flags]
+} {
+@begin:
+ !!                             -- lfence
+    edx:eax                     <- rdtsc
+    rdx, flags                  <- shl.u64  rdx, 32
+    rax, flags                  <- or.u64   rax, rdx
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_rdpmc {
+    in index : u32 = edi
+    clobbers : [rcx, rdx, flags]
+} {
+@begin:
+    ecx                         <- mov.u32  index.edi
+ !!                             -- lfence
+    edx:eax                     <- rdpmc   ecx
+ !!                             -- lfence
+    rdx, flags                  <- shl.u64  rdx, 32
+    rax, flags                  <- or.u64   rax, rdx
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_rdpmc {
+    in index : u32 = ecx
+    clobbers : [rcx, rdx, flags]
+} {
+@begin:
+ !!                             -- lfence
+    edx:eax                     <- rdpmc   ecx
+ !!                             -- lfence
+    rdx, flags                  <- shl.u64  rdx, 32
+    rax, flags                  <- or.u64   rax, rdx
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_rdrand64 {
+    inout random : ptr[mut RandomWord] = rdi
+    clobbers : [flags]
+} {
+@begin:
+    rax, flags                  <- rdrand.u64
+    [random.rdi + 0x0]          <= mov.u64  rax
+    eax                         <- mov.u32  0
+    eax, flags                  <- adc.u32  eax, 0
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_rdrand64 {
+    inout random : ptr[mut RandomWord] = rcx
+    clobbers : [flags]
+} {
+@begin:
+    rax, flags                  <- rdrand.u64
+    [random.rcx + 0x0]          <= mov.u64  rax
+    eax                         <- mov.u32  0
+    eax, flags                  <- adc.u32  eax, 0
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_rdpkru {
+    clobbers : [rcx, rdx, flags]
+} {
+@begin:
+    ecx, flags                  <- xor.u32  ecx, ecx
+    edx:eax                     <- rdpkru
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_rdpkru {
+    clobbers : [rcx, rdx, flags]
+} {
+@begin:
+    ecx, flags                  <- xor.u32  ecx, ecx
+    edx:eax                     <- rdpkru
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_wrpkru {
+    in value : u32 = edi
+    clobbers : [rax, rcx, rdx, flags, pkru]
+} {
+@begin:
+    eax                         <- mov.u32  value.edi
+    ecx, flags                  <- xor.u32  ecx, ecx
+    edx, flags                  <- xor.u32  edx, edx
+ !! pkru                        <- wrpkru
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_wrpkru {
+    in value : u32 = ecx
+    clobbers : [rax, rcx, rdx, flags, pkru]
+} {
+@begin:
+    eax                         <- mov.u32  value.ecx
+    ecx, flags                  <- xor.u32  ecx, ecx
+    edx, flags                  <- xor.u32  edx, edx
+ !! pkru                        <- wrpkru
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_lfence {} {
+@begin:
+ !!                             -- lfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_lfence {} {
+@begin:
+ !!                             -- lfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_mfence {} {
+@begin:
+ !!                             -- mfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_mfence {} {
+@begin:
+ !!                             -- mfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_sfence {} {
+@begin:
+ !!                             -- sfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_sfence {} {
+@begin:
+ !!                             -- sfence
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_cpu_pause {} {
+@begin:
+                                -- pause
+ >>                             -- ret
+}
+
+@target(arch = x86_64, abi = win64)
+routine vesper_cpu_pause {} {
+@begin:
+                                -- pause
+ >>                             -- ret
+}
+
+// ---------------------------------------------------------- AArch64
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_cntvct {} {
+@begin:
+ !!                             -- isb
+    x0                          <- mrs.u64  cntvct_el0
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_pmccntr {} {
+@begin:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmccntr_el0
+ !!                             -- isb
+ >>                             -- ret
+}
+
+// Linux arm64 gives user space the event counters but not `pmselr_el0`, so
+// each counter is read by its own name.
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_pmevcntr {
+    in index : u32 = w0
+    clobbers : [flags]
+} {
+@begin:
+                                ?  cmp.u32  index.w0, #0
+ >>                             -- b.eq     @counter0
+                                ?  cmp.u32  index.w0, #1
+ >>                             -- b.eq     @counter1
+                                ?  cmp.u32  index.w0, #2
+ >>                             -- b.eq     @counter2
+                                ?  cmp.u32  index.w0, #3
+ >>                             -- b.eq     @counter3
+                                ?  cmp.u32  index.w0, #4
+ >>                             -- b.eq     @counter4
+                                ?  cmp.u32  index.w0, #5
+ >>                             -- b.eq     @counter5
+                                ?  cmp.u32  index.w0, #6
+ >>                             -- b.eq     @counter6
+                                ?  cmp.u32  index.w0, #7
+ >>                             -- b.eq     @counter7
+                                ?  cmp.u32  index.w0, #8
+ >>                             -- b.eq     @counter8
+                                ?  cmp.u32  index.w0, #9
+ >>                             -- b.eq     @counter9
+                                ?  cmp.u32  index.w0, #10
+ >>                             -- b.eq     @counter10
+                                ?  cmp.u32  index.w0, #11
+ >>                             -- b.eq     @counter11
+                                ?  cmp.u32  index.w0, #12
+ >>                             -- b.eq     @counter12
+                                ?  cmp.u32  index.w0, #13
+ >>                             -- b.eq     @counter13
+                                ?  cmp.u32  index.w0, #14
+ >>                             -- b.eq     @counter14
+                                ?  cmp.u32  index.w0, #15
+ >>                             -- b.eq     @counter15
+                                ?  cmp.u32  index.w0, #16
+ >>                             -- b.eq     @counter16
+                                ?  cmp.u32  index.w0, #17
+ >>                             -- b.eq     @counter17
+                                ?  cmp.u32  index.w0, #18
+ >>                             -- b.eq     @counter18
+                                ?  cmp.u32  index.w0, #19
+ >>                             -- b.eq     @counter19
+                                ?  cmp.u32  index.w0, #20
+ >>                             -- b.eq     @counter20
+                                ?  cmp.u32  index.w0, #21
+ >>                             -- b.eq     @counter21
+                                ?  cmp.u32  index.w0, #22
+ >>                             -- b.eq     @counter22
+                                ?  cmp.u32  index.w0, #23
+ >>                             -- b.eq     @counter23
+                                ?  cmp.u32  index.w0, #24
+ >>                             -- b.eq     @counter24
+                                ?  cmp.u32  index.w0, #25
+ >>                             -- b.eq     @counter25
+                                ?  cmp.u32  index.w0, #26
+ >>                             -- b.eq     @counter26
+                                ?  cmp.u32  index.w0, #27
+ >>                             -- b.eq     @counter27
+                                ?  cmp.u32  index.w0, #28
+ >>                             -- b.eq     @counter28
+                                ?  cmp.u32  index.w0, #29
+ >>                             -- b.eq     @counter29
+                                ?  cmp.u32  index.w0, #30
+ >>                             -- b.eq     @counter30
+    x0                          <- mov.u64  #0
+ >>                             -- ret
+@counter0:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr0_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter1:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr1_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter2:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr2_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter3:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr3_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter4:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr4_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter5:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr5_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter6:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr6_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter7:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr7_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter8:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr8_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter9:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr9_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter10:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr10_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter11:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr11_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter12:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr12_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter13:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr13_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter14:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr14_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter15:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr15_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter16:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr16_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter17:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr17_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter18:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr18_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter19:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr19_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter20:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr20_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter21:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr21_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter22:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr22_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter23:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr23_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter24:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr24_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter25:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr25_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter26:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr26_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter27:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr27_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter28:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr28_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter29:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr29_el0
+ !!                             -- isb
+ >>                             -- ret
+@counter30:
+ !!                             -- isb
+    x0                          <- mrs.u64  pmevcntr30_el0
+ !!                             -- isb
+ >>                             -- ret
+}
+
+// `rndr` sets `Z` when the generator had no word ready.
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_rndr {
+    inout random : ptr[mut RandomWord] = x0
+    clobbers : [x1, flags]
+} {
+@begin:
+    x1, flags                   <- mrs.u64  rndr
+ >>                             -- b.eq     @none
+    [random.x0]                 <= str.u64  x1
+    x0                          <- mov.u64  #1
+ >>                             -- ret
+@none:
+    x0                          <- mov.u64  #0
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_isb {} {
+@begin:
+ !!                             -- isb
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_yield {} {
+@begin:
+                                -- yield
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_dmb_ish {} {
+@begin:
+ !!                             -- dmb      ish
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_dsb_sy {} {
+@begin:
+ !!                             -- dsb      sy
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_rdpor {} {
+@begin:
+    x0                          <- mrs.u64  por_el0
+ >>                             -- ret
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_cpu_wrpor {
+    in value : u64 = x0
+    clobbers : [por_el0]
+} {
+@begin:
+ !! por_el0                     <- msr      por_el0, value.x0
+ !!                             -- isb
+ >>                             -- ret
+}

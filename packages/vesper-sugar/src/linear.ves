@@ -1,0 +1,163 @@
+// The `linear` effects a module imports. An exit-aware scope relays only
+// linear effects, and the expander sees one module's source, so its caller
+// collects the effect declarations of the package graph and names the linear
+// ones the module's `use` items bring in.
+
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_effect, k_linear, k_upper, k_whitespace};
+use @vesper/front::lex::{
+    lex_sugar_raw_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_end,
+    trivia_kind,
+};
+use self::scope::has_row;
+
+const USE_WORD: Str = "use";
+const AS_WORD: Str = "as";
+const USE_END: Str = ";";
+
+// The names of a graph's effect declarations, each closed by a 0 byte: those
+// declared `linear`, and the others.
+pub struct EffectNames {
+    linear: ChunkSeq[u8],
+    plain: ChunkSeq[u8],
+}
+
+pub fn effect_names() -> EffectNames {
+    EffectNames { linear: ChunkSeq::new[u8](), plain: ChunkSeq::new[u8]() }
+}
+
+fn lexed(in source: Slice[u8]) -> Tokens {
+    let mut diags = diags_new();
+    lex_sugar_raw_with_limits(
+        in source,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    )
+}
+
+// Token `i` of `source`: its kind and its span, or `false` past the end.
+fn token_at(in tokens: Tokens, i: u64) -> (bool, u8, u64, u64) {
+    let Option::Some(kind) = tokens.kind.try_get(i) else {
+        return (false, k_whitespace(), 0, 0);
+    };
+    let start = match tokens.start.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => return (false, k_whitespace(), 0, 0),
+    };
+    (true, kind, start, token_end(in tokens, i))
+}
+
+fn spells(in source: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    let bytes = word.as_bytes();
+    if end -% start != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if source.try_get(start +% i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn name_of(in source: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in source[start..end]);
+    name
+}
+
+// Adds the effects `source` declares.
+pub fn add_effect_names(inout names: EffectNames, in source: Slice[u8]) {
+    let tokens = lexed(in source);
+    if tokens.rejected {
+        return;
+    }
+    let mut before = k_whitespace();
+    let mut previous = k_whitespace();
+    for i in 0..tokens.kind.len() {
+        let (found, kind, start, end) = token_at(in tokens, i);
+        if !found {
+            break;
+        }
+        if trivia_kind(kind) {
+            continue;
+        }
+        if kind == k_upper() && previous == k_effect() {
+            let name = name_of(in source, start, end);
+            if before == k_linear() {
+                names.linear.extend(in name.as_slice());
+                names.linear.push(0);
+            } else {
+                names.plain.extend(in name.as_slice());
+                names.plain.push(0);
+            }
+        }
+        before = previous;
+        previous = kind;
+    }
+}
+
+// Appends `local` when the graph declares `original` only as a `linear`
+// effect.
+fn keep_linear(
+    inout linear: ChunkSeq[u8],
+    in names: EffectNames,
+    in original: ChunkSeq[u8],
+    in local: ChunkSeq[u8],
+) {
+    if has_row(in names.linear, in original) && !has_row(in names.plain, in original) {
+        linear.extend(in local.as_slice());
+        linear.push(0);
+    }
+}
+
+// The `linear` effects `source` imports, under their local names, each closed
+// by a 0 byte.
+pub fn imported_linear_effects(in names: EffectNames, in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut linear = ChunkSeq::new[u8]();
+    let tokens = lexed(in source);
+    if tokens.rejected {
+        return linear;
+    }
+    let mut in_use = false;
+    let mut renaming = false;
+    // The last imported name, which an `as` may still rename.
+    let mut pending = ChunkSeq::new[u8]();
+    for i in 0..tokens.kind.len() {
+        let (found, kind, start, end) = token_at(in tokens, i);
+        if !found {
+            break;
+        }
+        if trivia_kind(kind) {
+            continue;
+        }
+        if !in_use {
+            in_use = spells(in source, start, end, in USE_WORD);
+        } else if kind == k_upper() {
+            let name = name_of(in source, start, end);
+            if renaming {
+                keep_linear(inout linear, in names, in pending, in name);
+                pending.clear();
+                renaming = false;
+            } else {
+                keep_linear(inout linear, in names, in pending, in pending);
+                pending = name;
+            }
+        } else if spells(in source, start, end, in AS_WORD) {
+            renaming = !pending.is_empty();
+        } else {
+            keep_linear(inout linear, in names, in pending, in pending);
+            pending.clear();
+            renaming = false;
+            in_use = !spells(in source, start, end, in USE_END);
+        }
+    }
+    linear
+}

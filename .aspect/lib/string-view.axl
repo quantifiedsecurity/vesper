@@ -2,8 +2,8 @@
 
 _COMMON = "packages/vesper-codegen-seq/emit/src/common.ves"
 _STRINGS = "packages/vesper-codegen-seq/emit/src/strings.ves"
-_HOSTED = "crates/vesper-native-link/hosted_sequence.rs"
-SLICE_SOURCES = [_COMMON, _STRINGS, _HOSTED, ".aspect/lib/string-view.axl"]
+_RUNTIME = "packages/vesper-codegen-seq/emit/src/lib.ves"
+SLICE_SOURCES = [_COMMON, _STRINGS, _RUNTIME, ".aspect/lib/string-view.axl"]
 _NAMESPACE = "Lookup.Vesper.InternerProof"
 _CONTINUATION_MASK = "192"
 _CONTINUATION_TAG = "128"
@@ -280,10 +280,67 @@ def _blocks(strings, literals):
              "    else " + terminal[bad]] +
             ["  " + term for term in blocks[_JOIN]] + results)
 
-def _interpret(common, strings, hosted):
-    _expect(_word(hosted, "const SLICE_BOUNDS_FAULT: u64") == _INTERVAL_FAULT, "interval code")
-    _expect(_word(hosted, "const STRING_BOUNDARY_FAULT: u64") == _word(strings, "const BOUNDARY_FAULT: i64"), "boundary code")
-    _expect(_body(hosted, 'pub extern "C" fn ' + _FAULT + '(code: u64) -> !') == ["terminate(code)"], "fault handler")
+def _runtime_faults(strings, runtime):
+    """Check that the sequence runtime reports each code with its own message and exits."""
+    boundary = _word(strings, "const BOUNDARY_FAULT: i64")
+    _expect(int(boundary) == int(_word(runtime, "const MESSAGES: u64")) - 1, "boundary code")
+    _expect(_body(runtime, "fn message(code: u64) -> Str") == [
+        "if code == 0 {",
+        '"vesper: native ChunkSeq fault: out of memory\\n"',
+        "} else if code == " + _INTERVAL_FAULT + " {",
+        '"vesper: native ChunkSeq fault: slice interval out of bounds\\n"',
+        "} else {",
+        '"vesper: native String fault: interval is not on char boundaries\\n"',
+        "}",
+    ], "fault messages")
+    head = "\n".join([
+        "fn define_fault(",
+        "    inout m: Module,",
+        "    rt: Rt,",
+        "    exit: FuncId,",
+        "    write: FuncId,",
+        "    messages: bool,",
+        "    d0: DataId,",
+        "    d1: DataId,",
+        "    d2: DataId,",
+        ") -> bool",
+    ])
+    _expect(_body(runtime, head) == [
+        "let mut b = match begin(inout m, 1) {",
+        "Some(b) => b,",
+        "None => return false,",
+        "}",
+        "if messages {",
+        "let code_arg = arg(inout b, 0)",
+        "let mut ptr = data_address(inout b, in m, d0)",
+        "let mut len = iconst(inout b, wrapping_i64(message(0).len()))",
+        "for code in 1..MESSAGES {",
+        "let this = data_address(inout b, in m, if code == 1 { d1 } else { d2 })",
+        "let this_len = iconst(inout b, wrapping_i64(message(code).len()))",
+        "let is = ins_icmp_imm(inout b, cc_eq(), code_arg, wrapping_i64(code))",
+        "ptr = ins_select(inout b, is, this, ptr)",
+        "len = ins_select(inout b, is, this_len, len)",
+        "}",
+        "let fd = iconst(inout b, STDERR)",
+        "let args = vals3(fd, ptr, len)",
+        "call(inout b, in m, write, in args.as_slice())",
+        "}",
+        "let status = iconst(inout b, rt.status)",
+        "let args = vals1(status)",
+        "call(inout b, in m, exit, in args.as_slice())",
+        "ins_trap(inout b, trap_user(UNREACHABLE))",
+        "finish(inout m, rt.fault, sink b)",
+    ], "fault handler")
+    for part in [
+        'let fault = local(inout m, in "' + _FAULT + '", 1);',
+        'let _ = exported(inout m, in "' + _FAULT + '", 1);',
+        "let text = message(code);",
+        "if !define_fault(inout m, rt, exit, write, !windows, d0, d1, d2) {",
+    ]:
+        _expect(runtime.count(part) == 1, part)
+
+def _interpret(common, strings, runtime):
+    _runtime_faults(strings, runtime)
     _fields(common, strings)
     literals = {
         _INTERVAL_FAULT: _INTERVAL_FAULT,
@@ -298,17 +355,17 @@ def _interpret(common, strings, hosted):
                      _blocks(strings, literals) + ["end " + _NAMESPACE, ""])
 
 def _source(ctx, root):
-    return [ctx.std.fs.read_to_string(root + "/" + p) for p in [_COMMON, _STRINGS, _HOSTED]]
+    return [ctx.std.fs.read_to_string(root + "/" + p) for p in [_COMMON, _STRINGS, _RUNTIME]]
 
 def string_view(ctx, root):
     """Reflect the branch arguments and word operations in the native emitter."""
-    common, strings, hosted = _source(ctx, root)
-    return _interpret(common, strings, hosted)
+    common, strings, runtime = _source(ctx, root)
+    return _interpret(common, strings, runtime)
 
 def test_string_view(ctx, root):
     """Reject unsupported emitter shapes and retain operand changes in Lean."""
-    common, strings, hosted = _source(ctx, root)
-    model = _interpret(common, strings, hosted)
+    common, strings, runtime = _source(ctx, root)
+    model = _interpret(common, strings, runtime)
     for snippet in [
         "ins_store(inout b, PLAIN, cap, ptr, CAP);",
         "let data = str_word(inout b, s, DATA);",
@@ -317,16 +374,23 @@ def test_string_view(ctx, root):
         "ins_jump(inout b, done, in no2args.as_slice());",
         'let _ = runtime_call(inout b, inout m, in "vesper_seq_fault", in c1args.as_slice());',
     ]:
-        error, _ = catch(_interpret, common, strings.replace(snippet, ""), hosted)
+        error, _ = catch(_interpret, common, strings.replace(snippet, ""), runtime)
         _expect(error != None, "accepted missing " + snippet)
     for before, after in [
         ("let ordered =", "let valid ="),
         ("ty_i64(), PLAIN, addr, 0", "ty_i64(), PLAIN, addr + 1, 0"),
     ]:
-        error, _ = catch(_interpret, common, strings.replace(before, after), hosted)
+        error, _ = catch(_interpret, common, strings.replace(before, after), runtime)
         _expect(error != None, "accepted " + after)
-    error, _ = catch(_interpret, common, strings, hosted.replace("terminate(code)", "terminate(0)"))
-    _expect(error != None, "accepted a discarded fault code")
+    for before, after, what in [
+        ("let code_arg = arg(inout b, 0);", "let code_arg = iconst(inout b, 0);", "a discarded fault code"),
+        ("code == 1 { d1 } else { d2 }", "code == 1 { d2 } else { d1 }", "swapped fault messages"),
+        ("slice interval out of bounds", "out of memory", "a wrong interval message"),
+        ("!windows, d0, d1, d2", "!windows, d0, d2, d1", "swapped message data"),
+    ]:
+        _expect(runtime.count(before) == 1, before)
+        error, _ = catch(_interpret, common, strings, runtime.replace(before, after))
+        _expect(error != None, "accepted " + what)
     for before, after in [
         ("ins_isub(inout b, hi, lo)", "ins_isub(inout b, lo, hi)"),
         ("on, fine, fault", "on, fault, fine"),
@@ -335,4 +399,4 @@ def test_string_view(ctx, root):
         ("cc_ule(), hi, len", "cc_ule(), lo, len"),
         ("cc_ne(), high", "cc_eq(), high"),
     ]:
-        _expect(model != _interpret(common, strings.replace(before, after), hosted), "ignored " + before)
+        _expect(model != _interpret(common, strings.replace(before, after), runtime), "ignored " + before)

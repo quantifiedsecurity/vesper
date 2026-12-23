@@ -82,6 +82,7 @@ use @vesper/driver::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
+use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{
     BridgeLowered,
     bridge_declined,
@@ -138,6 +139,7 @@ use self::front::{
     report_of_mapped,
 };
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
+use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::interface_projections;
 use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
@@ -191,6 +193,7 @@ const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
 const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
 const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
 const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
+const WHY_VSYS_DROPS_DECLINED: Str = "vsys check: the handle drops' lowering declined the module";
 const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
 const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
 const WHY_ASSEMBLED_NAME_NOT_UTF8: Str = "assembled graph: a name is not UTF-8";
@@ -503,6 +506,7 @@ fn not_yet_text(inout text: ChunkSeq[u8]) -> i64 {
 // A use of foreign memory the rules of §16.3 refuse: the program's error,
 // not a decline.
 const BUFFER_MISUSE: Str = "BufferMisuse: ";
+const DROP_REFUSED: Str = "ForeignDrop: ";
 
 fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
     text.clear();
@@ -1140,7 +1144,7 @@ fn lowering_module_of(
     // AST optimizer's type table does not cover.
     if !s.packaged && !lowered_generators {
         if let Option::Some(lowered) = executable_fn_module(in parsed, text.len()) {
-            return Lowering::LowerModule(text, lowered);
+            return Lowering::LowerModule(text, lowered.module);
         }
     }
     let mut rewritten = false;
@@ -2875,11 +2879,7 @@ fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
             } else {
                 LintGraphCheck::LintGraphInvalid
             },
-            CheckedFields::Declined(_reason) => if retry {
-                LintGraphCheck::LintGraphDeclined
-            } else {
-                LintGraphCheck::LintGraphInvalid
-            },
+            CheckedFields::Declined(_reason) => LintGraphCheck::LintGraphDeclined,
         },
         Option::None => LintGraphCheck::LintGraphInvalid,
     }
@@ -2914,6 +2914,48 @@ pub fn dh_lint_has_sugar(in s: HostSession) -> bool {
     files.as_slice().try_read_u64_le(0).unwrap_or(0) != 0
 }
 
+const LINT_PATH_SLASH: u8 = 47;
+const LINT_PATH_BACKSLASH: u8 = 92;
+const LINT_PATH_QUESTION: u8 = 63;
+const LINT_PATH_EXT_PREFIX_LEN: u64 = 3;
+
+fn normalize_lint_display_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut normalized = ChunkSeq::with_capacity[u8](path.len());
+    let mut prev_slash = false;
+    for i in 0..path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == LINT_PATH_SLASH || b == LINT_PATH_BACKSLASH {
+            if !prev_slash {
+                normalized.push(LINT_PATH_SLASH);
+                prev_slash = true;
+            }
+        } else {
+            normalized.push(b);
+            prev_slash = false;
+        }
+    }
+    if normalized.len() > LINT_PATH_EXT_PREFIX_LEN
+        && normalized.try_get(0).unwrap_or(0) == LINT_PATH_SLASH
+        && normalized.try_get(1).unwrap_or(0) == LINT_PATH_QUESTION
+        && normalized.try_get(2).unwrap_or(0) == LINT_PATH_SLASH
+    {
+        let mut stripped = ChunkSeq::with_capacity[u8](
+            normalized.len() -% LINT_PATH_EXT_PREFIX_LEN,
+        );
+        for i in LINT_PATH_EXT_PREFIX_LEN..normalized.len() {
+            stripped.push(normalized.try_get(i).unwrap_or(0));
+        }
+        return stripped;
+    }
+    normalized
+}
+
+fn same_display_path(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let na = normalize_lint_display_path(in a);
+    let nb = normalize_lint_display_path(in b);
+    na.as_slice().eq(in nb.as_slice())
+}
+
 // An unexpanded authored file is a contiguous range of the package text.
 // Expanded files have two entries for the same display path and require
 // a finer source map before typed edits can be offered.
@@ -2936,11 +2978,15 @@ pub fn dh_lint_module_base(
         let ts = at;
         let te = ts +% text_len;
         at = te;
-        let same = handle Fail[IoError] in {
-            let path = canonicalize_path(in files[ds..de]);
-            path.as_slice().eq(in file)
-        } with {
-            raise(_e, _) => false,
+        let same = if same_display_path(in files[ds..de], in file) {
+            true
+        } else {
+            handle Fail[IoError] in {
+                let path = canonicalize_path(in files[ds..de]);
+                same_display_path(in path.as_slice(), in file)
+            } with {
+                raise(_e, _) => false,
+            }
         };
         if same {
             if base.is_some() || !files[ts..te].eq(in source) {
@@ -2977,12 +3023,16 @@ pub fn dh_lint_expansion_matches(
             continue;
         }
         let display = files[ds..de];
-        let is_file = handle Fail[IoError] in {
-            let canonical = canonicalize_path(in display);
-            canonical.as_slice().eq(in file)
-        } with {
-            return v => v,
-            raise(_e, _) => false,
+        let is_file = if same_display_path(in display, in file) {
+            true
+        } else {
+            handle Fail[IoError] in {
+                let canonical = canonicalize_path(in display);
+                same_display_path(in canonical.as_slice(), in file)
+            } with {
+                return v => v,
+                raise(_e, _) => false,
+            }
         };
         if is_file {
             if expected.is_empty() {
@@ -3416,7 +3466,26 @@ fn check_libraries(
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
-    PASS_DONE
+    if !has_drop_functions(in lowered) {
+        return PASS_DONE;
+    }
+    match check_foreign_drops(in source.as_str(), in lowered) {
+        ForeignDrops::DropsChecked(count, fields) => {
+            if count == 0 {
+                return PASS_DONE;
+            }
+            s.count = count;
+            s.fields = fields;
+            package_report(inout s)
+        },
+        ForeignDrops::DropsRefused(why) => {
+            s.text.clear();
+            s.text.extend(in DROP_REFUSED.as_bytes());
+            s.text.extend(in why.as_slice());
+            PASS_FAILED
+        },
+        ForeignDrops::DropsDeclined => declined(inout s, WHY_VSYS_DROPS_DECLINED),
+    }
 }
 
 // The declarations a standalone file's directives hold.

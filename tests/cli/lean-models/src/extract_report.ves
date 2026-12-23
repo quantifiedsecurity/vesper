@@ -1,0 +1,164 @@
+// Expected report objects name required fields. An empty object and all arrays
+// are exact, including ordering. Theorem lists are checked separately by name.
+use @vesper-std/intern::interner_new;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    is_true,
+    item,
+    items,
+    kind,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use self::extract_fields::{RECORD, REPORT};
+use self::packet_audit::{ACCEPTED, AXIOMS, DENIED, STATUS, THEOREMS};
+use self::projection::REPLAYED;
+use self::proof_fields::{NAME, distinct, equals, number, same, string, text, unique};
+use self::proof_sources::digest;
+use self::verify_tools::{AUDIT, SCHEMA, empty_array};
+
+const CHECKED: Str = "kernel_checked";
+const SOURCE_HASH: Str = "source_blake3";
+const SIZE: Str = "input_bytes";
+const NAMES: Str = "names";
+const TYPES: Str = "types";
+const TYPE: Str = "type_repr";
+const CONTRACT: Str = "VesperVerify.contract_0";
+const EXPECTED: Str = "expected";
+const OMITTED: Str = "omitted";
+const MISSING: Str = "omitted_executable_definitions";
+const HIT: Str = "cache_hit";
+const NEW: Str = "newly_recorded";
+const ID: Str = "object_id";
+
+pub fn matches(in d: Doc, want: u64, in actual: Doc, got: u64) -> bool {
+    let tag = kind(in d, want);
+    if want == NONE || got == NONE || tag != kind(in actual, got) {
+        return false;
+    }
+    if tag == STRING {
+        let value = string(in d, want);
+        return str_is(in actual, got, in value.as_bytes());
+    }
+    if tag == BOOL {
+        return is_true(in d, want) == is_true(in actual, got);
+    }
+    if tag == NUMBER {
+        let value = u64_value(in d, want);
+        return value.is_some() && value == u64_value(in actual, got);
+    }
+    if tag == ARRAY {
+        if items(in d, want) != items(in actual, got) {
+            return false;
+        }
+        for i in 0..items(in d, want) {
+            if !matches(in d, item(in d, want, i), in actual, item(in actual, got, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if tag != OBJECT {
+        return false;
+    }
+    if entries(in d, want) == 0 {
+        return entries(in actual, got) == 0;
+    }
+    for i in 0..entries(in d, want) {
+        let key = string(in d, entry_key(in d, want, i));
+        let field = unique_field(in actual, got, in key.as_str());
+        if !matches(in d, entry_value(in d, want, i), in actual, field) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statements(in d: Doc, row: u64, in report: Doc, audit: u64) -> Option[bool] {
+    let types = unique_field(in d, row, in TYPES);
+    let wanted = unique_field(in d, row, in NAMES);
+    let axioms = unique_field(in d, row, in AXIOMS);
+    let list = unique_field(in report, audit, in THEOREMS);
+    let mut names = interner_new();
+    let mut checked: u64 = 0;
+    let mut dependencies = false;
+    for i in 0..items(in report, list) {
+        let current = item(in report, list, i);
+        let name = text(in report, current, in NAME);
+        if !unique(inout names, in name.as_str()) {
+            return Option::None;
+        }
+        let ty = unique_field(in d, types, in name.as_str());
+        if ty != NONE {
+            if !matches(in d, ty, in report, unique_field(in report, current, in TYPE)) {
+                return Option::None;
+            }
+            checked = checked +% 1;
+        }
+        if name.as_str() == CONTRACT && axioms != NONE {
+            let required = distinct(in d, axioms)?;
+            let actual = distinct(in report, unique_field(in report, current, in AXIOMS))?;
+            dependencies = same(in required, in actual);
+        }
+    }
+    if wanted != NONE {
+        let exact = distinct(in d, wanted)?;
+        if !same(in exact, in names) {
+            return Option::None;
+        }
+    }
+    Option::Some((axioms == NONE || dependencies) && entries(in d, types) == checked)
+}
+
+pub fn accepted(in d: Doc, row: u64, in data: Slice[u8], in report: Doc) -> Option[bool] {
+    let r = root(in report);
+    let audit = unique_field(in report, r, in AUDIT);
+    let expected = unique_field(in d, row, in EXPECTED);
+    let omitted = text(in d, row, in OMITTED);
+    if !omitted.is_empty() {
+        let names = distinct(in report, unique_field(in report, r, in MISSING))?;
+        if names.lookup(in omitted.as_str()).is_none() {
+            return Option::None;
+        }
+    }
+    let hash = digest(in data);
+    Option::Some(
+        equals(in report, r, in SCHEMA, in REPORT)
+            && equals(in report, r, in STATUS, in CHECKED)
+            && equals(in report, r, in SOURCE_HASH, in hash.as_str())
+            && number(in report, r, in SIZE) == data.len()
+            && is_true(in report, unique_field(in report, audit, in ACCEPTED))
+            && is_true(in report, unique_field(in report, audit, in REPLAYED))
+            && empty_array(in report, audit, in DENIED)
+            && (expected == NONE || matches(in d, expected, in report, r))
+            && statements(in d, row, in report, audit)?
+    )
+}
+
+pub fn object_id(in report: Doc, hit: bool) -> Option[String] {
+    let certificate = unique_field(in report, root(in report), in RECORD);
+    let cached = unique_field(in report, certificate, in HIT);
+    let recorded = unique_field(in report, certificate, in NEW);
+    let id = text(in report, certificate, in ID);
+    if !id.is_empty()
+        && kind(in report, cached) == BOOL
+        && kind(in report, recorded) == BOOL
+        && is_true(in report, cached) == hit
+        && is_true(in report, recorded) != hit
+    {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}

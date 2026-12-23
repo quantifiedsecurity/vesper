@@ -1,0 +1,104 @@
+load("//tools/bazel:cargo_test.bzl", "cargo_test")
+load("//tools/bazel/tests:ci_analysis_test.bzl", "runfiles_test")
+
+# The Lean proof packets and proof commands. Each runs //:proof_packet_runner,
+# the program in tests/cli/lean-models, with the shipped compiler.
+
+# Each replay has its own test directory, copied as regular files so that
+# source identity and missing-object checks can reject symbolic links.
+_PROOF_PACKETS = [
+    "lean4lean_foundations42",
+    "lean4lean_construction42",
+    "lean4lean_order42",
+    "lean4lean_map42",
+    "lean4lean_normalize42",
+    "lean4lean_normalization42",
+    "lean4lean_comparison42",
+    "lean4lean_shape42",
+    "lean4lean_addability42",
+    "lean4lean_completion42",
+    "lean4lean_reconstruction42",
+    "lean4lean_normalized_completion42",
+    "lean4lean_map_tree42",
+    "resource_model42",
+]
+
+_PROOF_COMMANDS = [
+    "format_proof_cli",
+    "proof_audit_cli",
+    "proof_audit_private",
+    "regions_backends",
+    "verify_extract_cli",
+    "verify_extract_emission",
+    "verify_extract_recursive",
+]
+
+_REPLAY_MEMORY = {
+    "format_proof_cli": "resources:memory:3072",
+    "proof_audit_cli": "resources:memory:6144",
+    "proof_audit_private": "resources:memory:3072",
+    "regions_backends": "resources:memory:3072",
+    "resource_model42": "resources:memory:3072",
+    "verify_extract_cli": "resources:memory:4096",
+    "verify_extract_emission": "resources:memory:3072",
+    "verify_extract_recursive": "resources:memory:4096",
+}
+
+[
+    cargo_test(
+        name = "test/" + profile,
+        copy_cwd = True,
+        cwd = ".",
+        data = (["//:proof_audit_data"] if profile in _PROOF_COMMANDS else ["//:proof_packet_data"]) + ([
+            "//packages/vesper-optimize:files",
+            "//packages/vesper-std/intern:files",
+        ] if profile == "verify_extract_emission" else []),
+        env = select({
+            "@platforms//os:windows": {
+                "VESPER": "shipped/vesper.exe",
+                "VESPER_PROOF_PACKET": profile,
+                "VESPER_REPO": ".",
+            },
+            "//conditions:default": {
+                "VESPER": "shipped/vesper",
+                "VESPER_PROOF_PACKET": profile,
+                "VESPER_REPO": ".",
+            },
+        }),
+        env_inherit = ["VESPER_LEAN"],
+        path_binaries = ["//:vesper_shipped_compiler"],
+        tags = [
+            "hybrid_tests",
+            # The small refusal probes overlap one replay of the projection.
+            "resources:cpu:1" if profile in _PROOF_COMMANDS else "resources:cpu:2",
+            _REPLAY_MEMORY.get(profile, "resources:memory:8192"),
+        ] + ([] if profile in _PROOF_COMMANDS else ["lean_replay"]),
+        target_compatible_with = [] if profile in ["proof_audit_private", "regions_backends"] else select({
+            "@platforms//os:macos": ["@platforms//:incompatible"],
+            "//conditions:default": [],
+        }),
+        test = "//:proof_packet_runner",
+        timeout = "long" if profile == "resource_model42" or profile in _PROOF_COMMANDS else "moderate",
+    )
+    for profile in _PROOF_PACKETS + _PROOF_COMMANDS
+]
+
+# The proof packets see the Lean models, the vendored lean4lean sources and
+# the resource-model tools, and no documentation. Part of //:bazel_ci_tests.
+runfiles_test(
+    name = "proof_packet_runfiles_test",
+    forbidden = [
+        "docs/bazel.md",
+        "README.md",
+        "website/index.html",
+    ],
+    required = [
+        "tests/cli/lean-models/data/proofs.golden",
+        "tools/resource-model42/KernelSnapshot.lean",
+        "tools/lean4lean-foundations42/source-provenance.json",
+        "tools/lean4lean42/source-manifest.json",
+        "tools/lean4lean42/patches/kernel.patch",
+    ],
+    target_under_test = ":test/lean4lean_foundations42",
+    visibility = ["//:__pkg__"],
+)

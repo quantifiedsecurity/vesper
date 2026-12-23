@@ -1,0 +1,151 @@
+// Emit a single bounded record only after the entire projection, replay and
+// negative-control suite succeeds. Keep the human-readable scope explicit.
+use @vesper-std/bytes::ascii::{CARRIAGE_RETURN, NEWLINE};
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/intern::Interner;
+use @vesper/json-doc::json::{Doc, failed, parse, put, put_string, put_u64};
+use self::artifacts::Catalog;
+use self::packet_audit::MAX_ROOTS;
+use self::projection::Snapshot;
+use self::proof_fields::{FORMAT_VERSION, MARKER, SCOPE, at, join, text};
+use self::proof_io::CAPTURE_BYTES;
+use self::proof_sources::{PROVENANCE, Plan, digest, source};
+
+fn names(inout buffer: ChunkSeq[u8], in values: Interner) {
+    put(inout buffer, in "[");
+    for i in 0..values.len() {
+        if i != 0 {
+            put(inout buffer, in ",");
+        }
+        let name = at(in values, i);
+        put_string(inout buffer, in name.as_bytes());
+    }
+    put(inout buffer, in "]");
+}
+
+fn packet(
+    inout buffer: ChunkSeq[u8],
+    in repo: Str,
+    in plan: Plan,
+    in roots: Interner,
+    in original: Catalog,
+    in snapshot: Snapshot,
+    in reports: Slice[u8],
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in repo, in PROVENANCE);
+    let data = match source(in path.as_str()) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let hash = digest(in data.as_slice());
+    put(inout buffer, in ",\"schema_version\":");
+    put_u64(inout buffer, FORMAT_VERSION);
+    put(inout buffer, in ",\"whole_checker_verified\":false,\"provenance\":{\"path\":");
+    put_string(inout buffer, in PROVENANCE.as_bytes());
+    put(inout buffer, in ",\"bytes\":");
+    put_u64(inout buffer, data.len());
+    put(inout buffer, in ",\"blake3\":");
+    put_string(inout buffer, in hash.as_bytes());
+    put(inout buffer, in "},\"source_modules\":[");
+    let mut first = true;
+    for index in plan.order.as_slice() {
+        if !first {
+            put(inout buffer, in ",");
+        }
+        let name = at(in plan.modules, index);
+        put_string(inout buffer, in name.as_bytes());
+        first = false;
+    }
+    put(inout buffer, in "],\"authored_theorems\":");
+    names(inout buffer, in plan.claims);
+    put(inout buffer, in ",\"audited_roots\":");
+    names(inout buffer, in roots);
+    put(inout buffer, in ",\"snapshot_tool_blake3\":");
+    put_string(inout buffer, in snapshot.tool_hash.as_bytes());
+    put(inout buffer, in ",\"original_files\":");
+    buffer.extend(in original.encoded.as_slice());
+    put(inout buffer, in ",\"projected_files\":");
+    buffer.extend(in snapshot.files.encoded.as_slice());
+    put(inout buffer, in ",\"snapshot\":");
+    buffer.extend(in snapshot.raw.as_slice());
+    put(inout buffer, in ",\"audits\":");
+    buffer.extend(in reports);
+    true
+}
+
+fn binding(
+    inout buffer: ChunkSeq[u8],
+    in plan: Plan,
+    in roots: Interner,
+    in original: Catalog,
+    in snapshot: Snapshot,
+) {
+    put(inout buffer, in ",\"snapshot_report\":");
+    buffer.extend(in snapshot.raw.as_slice());
+    put(inout buffer, in ",\"original_artifact_hashes\":");
+    buffer.extend(in original.encoded.as_slice());
+    put(inout buffer, in ",\"projected_artifact_hashes\":");
+    buffer.extend(in snapshot.files.encoded.as_slice());
+    put(inout buffer, in ",\"tool_source_blake3\":");
+    put_string(inout buffer, in snapshot.tool_hash.as_bytes());
+    put(inout buffer, in ",\"manual_roots\":");
+    put_u64(inout buffer, plan.claims.len());
+    put(inout buffer, in ",\"strict_audited_roots\":");
+    put_u64(inout buffer, roots.len());
+    put(inout buffer, in ",\"strict_partitions\":");
+    put_u64(inout buffer, 1 +% (roots.len() -% 1) / MAX_ROOTS);
+}
+
+pub fn evidence(
+    in repo: Str,
+    in profiles: Doc,
+    row: u64,
+    resource: bool,
+    in plan: Plan,
+    in roots: Interner,
+    in original: Catalog,
+    in snapshot: Snapshot,
+    in reports: Slice[u8],
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let marker = text(in profiles, row, in MARKER);
+    let scope = text(in profiles, row, in SCOPE);
+    if marker.is_empty() || scope.is_empty() || roots.is_empty() {
+        return false;
+    }
+    let mut buffer = ChunkSeq::new[u8]();
+    put(inout buffer, in "{\"scope\":");
+    put_string(inout buffer, in scope.as_bytes());
+    if resource {
+        binding(inout buffer, in plan, in roots, in original, in snapshot);
+    } else if !packet(
+        inout buffer,
+        in repo,
+        in plan,
+        in roots,
+        in original,
+        in snapshot,
+        in reports,
+    ) {
+        return false;
+    }
+    put(inout buffer, in "}");
+    if buffer.len() > CAPTURE_BYTES || failed(in parse(in buffer.as_slice())) {
+        return false;
+    }
+    // A physical line break cannot occur inside a valid JSON string.
+    let mut line = ChunkSeq::new[u8]();
+    put(inout line, in marker.as_str());
+    put(inout line, in " ");
+    for b in buffer.as_slice() {
+        if b != NEWLINE && b != CARRIAGE_RETURN {
+            line.push(b);
+        }
+    }
+    line.push(NEWLINE);
+    if resource {
+        write_stderr(in line.as_slice());
+    } else {
+        write_stdout(in line.as_slice());
+    }
+    true
+}

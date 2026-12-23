@@ -1,0 +1,298 @@
+// Check the snapshot against the files just compiled and the Lean library
+// of this runner. The kernel must report a self-contained logical projection.
+use @vesper-std/bytes::ascii::{BACKSLASH, CARRIAGE_RETURN, NEWLINE, SLASH};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/fs::{IoError, exists, write};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/blackbox::Captured;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_string,
+    put_u64,
+    root,
+    unique_field,
+};
+use self::artifacts::{Catalog, hashes, only_object, originals, unchanged};
+use self::projection_inventory::{OUTPUT_COUNT, occurrences};
+use self::proof_fields::{
+    FORMAT_VERSION,
+    MODULE,
+    NAME,
+    OBJECT_SUFFIX,
+    PATH,
+    SCHEMA_VERSION,
+    SCOPE,
+    equals,
+    join,
+    module_file,
+    number,
+    same,
+    text,
+    unique,
+};
+use self::proof_io::{Runner, SINGLE_JOB, absolute, arguments, execute, ok, push};
+use self::proof_sources::{digest, source};
+
+const TOOL: Str = "tools/resource-model42/KernelSnapshot.lean";
+const REQUEST: Str = "request.json";
+pub const SNAPSHOT: Str = "VESPER_RESOURCE_KERNEL_SNAPSHOT_V1:";
+const LIMIT: Str = "-M8192";
+pub const RUN: Str = "--run";
+const ROOT: Str = "root";
+const PREFIX: Str = "toolchain_prefix";
+const OUTPUT_ROOT: Str = "output_root";
+const OUTPUT_MODULE: Str = "output_module";
+const KERNEL: Str = "kernel_logical_projection";
+const ORIGINAL: Str = "original_module";
+const PROJECTION: Str = "projection_module";
+const OBJECT_PATH: Str = "projection_path";
+const EXACT: Str = "exact_inventory";
+const EQUAL: Str = "constant_info_equal";
+pub const REPLAYED: Str = "kernel_replayed";
+const REIMPORTED: Str = "reimport_verified";
+const EXTENSIONS_EMPTY: Str = "extensions_empty";
+const IR_EMPTY: Str = "ir_empty";
+const ALIAS_SCOPE: Str = "alias_scope";
+const VARIANTS: Str = "synthetic_theorem_proof_variants";
+const MODULES: Str = "original_modules";
+const TRUSTED: Str = "trusted_modules";
+
+pub struct Snapshot {
+    pub path: String,
+    pub raw: ChunkSeq[u8],
+    pub aliases: Interner,
+    pub tool_hash: String,
+    pub files: Catalog,
+    pub output_count: u64,
+}
+
+pub struct Attempt {
+    pub output: Captured,
+    pub tool_hash: String,
+}
+
+fn quoted(inout buf: ChunkSeq[u8], in key: Str, in value: Str) {
+    put(inout buf, in ",");
+    put_string(inout buf, in key.as_bytes());
+    put(inout buf, in ":");
+    put_string(inout buf, in value.as_bytes());
+}
+
+fn request(
+    in prefix: Str,
+    in dir: Str,
+    in module: Str,
+    in dest: Str,
+    in projected: Str,
+) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    put(inout buf, in "{");
+    put_string(inout buf, in SCHEMA_VERSION.as_bytes());
+    put(inout buf, in ":");
+    put_u64(inout buf, FORMAT_VERSION);
+    quoted(inout buf, in ROOT, in dir);
+    quoted(inout buf, in PREFIX, in prefix);
+    quoted(inout buf, in MODULE, in module);
+    quoted(inout buf, in OUTPUT_ROOT, in dest);
+    quoted(inout buf, in OUTPUT_MODULE, in projected);
+    put(inout buf, in "}");
+    buf
+}
+
+pub fn attempt(
+    in config: Runner,
+    in repo: Str,
+    in dir: Str,
+    in module: Str,
+    in dest: Str,
+    in projected: Str,
+    in inventory: Catalog,
+) -> Option[Attempt] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if exists(in dest) {
+        return Option::None;
+    }
+    let req = request(in config.prefix.as_str(), in dir, in module, in dest, in projected);
+    let path = join(in config.work.as_str(), in REQUEST);
+    write(in path.as_str(), in req.as_slice());
+    let tool = absolute(in join(in repo, in TOOL).as_str())?;
+    let before = source(in tool.as_str())?;
+    let tool_hash = digest(in before.as_slice());
+    let mut args = arguments();
+    push(inout args, in SINGLE_JOB);
+    push(inout args, in LIMIT);
+    push(inout args, in RUN);
+    push(inout args, in tool.as_str());
+    push(inout args, in path.as_str());
+    let result = execute(in config, in config.work.as_str(), in config.library.as_str(), in args)?;
+    let after = source(in tool.as_str())?;
+    if !after.as_slice().eq(in before.as_slice()) || !unchanged(in dir, in inventory) {
+        return Option::None;
+    }
+    Option::Some(Attempt { output: result, tool_hash })
+}
+
+pub fn payload(in data: Slice[u8], in marker: Str) -> Option[ChunkSeq[u8]] {
+    if !starts_with(in data, in marker.as_bytes()) {
+        return Option::None;
+    }
+    let mut end = data.len();
+    if data.try_get(end -% 1) == Option::Some(NEWLINE) {
+        end = end -% 1;
+        if data.try_get(end -% 1) == Option::Some(CARRIAGE_RETURN) {
+            end = end -% 1;
+        }
+    }
+    let payload = data[(marker.len())..end];
+    if payload.is_empty() || payload.find_byte(NEWLINE).is_some() {
+        return Option::None;
+    }
+    let mut contents = ChunkSeq::new[u8]();
+    contents.extend(in payload);
+    Option::Some(contents)
+}
+
+fn flag(in d: Doc, in key: Str) -> bool {
+    is_true(in d, unique_field(in d, root(in d), in key))
+}
+
+fn header(in d: Doc, in module: Str, in projected: Str) -> bool {
+    let r = root(in d);
+    !failed(in d)
+        && number(in d, r, in SCHEMA_VERSION) == FORMAT_VERSION
+        && equals(in d, r, in SCOPE, in KERNEL)
+        && equals(in d, r, in ORIGINAL, in module)
+        && equals(in d, r, in PROJECTION, in projected)
+        && equals(in d, r, in ALIAS_SCOPE, in VARIANTS)
+        && flag(in d, in EXACT)
+        && flag(in d, in EQUAL)
+        && flag(in d, in REPLAYED)
+        && flag(in d, in REIMPORTED)
+        && flag(in d, in EXTENSIONS_EMPTY)
+        && flag(in d, in IR_EMPTY)
+}
+
+fn object_path(in dir: Str, in module: Str, in actual: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let name = module_file(in module, in OBJECT_SUFFIX);
+    let wanted = join(in dir, in name.as_str());
+    let expected = match absolute(in wanted.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    match absolute(in actual) {
+        Option::Some(value) => value.as_bytes().eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn files_match(in d: Doc, in dir: Str, in modules: Interner) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = unique_field(in d, root(in d), in MODULES);
+    if kind(in d, entries) != ARRAY || items(in d, entries) != modules.len() {
+        return false;
+    }
+    let mut seen = interner_new();
+    for i in 0..modules.len() {
+        let row = item(in d, entries, i);
+        let name = text(in d, row, in NAME);
+        let path = text(in d, row, in PATH);
+        if !unique(inout seen, in name.as_str())
+            || modules.lookup(in name.as_str()).is_none()
+            || !object_path(in dir, in name.as_str(), in path.as_str())
+        {
+            return false;
+        }
+    }
+    same(in seen, in modules)
+}
+
+fn library_only(in d: Doc, in path: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = unique_field(in d, root(in d), in TRUSTED);
+    if kind(in d, entries) != ARRAY || items(in d, entries) == 0 {
+        return false;
+    }
+    let library = match absolute(in path) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut names = interner_new();
+    for i in 0..items(in d, entries) {
+        let row = item(in d, entries, i);
+        let name = text(in d, row, in NAME);
+        let file = text(in d, row, in PATH);
+        let actual = match absolute(in file.as_str()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let sep = actual.as_bytes().try_get(library.len()).unwrap_or(0);
+        if !unique(inout names, in name.as_str())
+            || !starts_with(in actual.as_bytes(), in library.as_bytes())
+            || (sep != SLASH && sep != BACKSLASH)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn project(
+    in config: Runner,
+    in repo: Str,
+    in dir: Str,
+    in module: Str,
+    in label: Str,
+    in projected: Str,
+    in modules: Interner,
+    in inventory: Catalog,
+) -> Option[Snapshot] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !originals(in inventory, in modules) {
+        return Option::None;
+    }
+    let dest = join(in config.work.as_str(), in label);
+    let result = attempt(
+        in config,
+        in repo,
+        in dir,
+        in module,
+        in dest.as_str(),
+        in projected,
+        in inventory,
+    )?;
+    if !ok(in result.output) || !result.output.stderr_bytes.is_empty() {
+        return Option::None;
+    }
+    let raw = payload(in result.output.stdout_bytes.as_slice(), in SNAPSHOT)?;
+    let d = parse(in raw.as_slice());
+    if !header(in d, in module, in projected) {
+        return Option::None;
+    }
+    let path = text(in d, root(in d), in OBJECT_PATH);
+    if !object_path(in dest.as_str(), in projected, in path.as_str())
+        || !files_match(in d, in dir, in modules)
+        || !library_only(in d, in config.library.as_str())
+    {
+        return Option::None;
+    }
+    let aliases = occurrences(in d, in modules)?;
+    let files = hashes(in dest.as_str())?;
+    if !only_object(in files, in projected) {
+        return Option::None;
+    }
+    let output_count = number(in d, root(in d), in OUTPUT_COUNT);
+    Option::Some(Snapshot {
+        path: dest,
+        raw,
+        aliases,
+        tool_hash: result.tool_hash,
+        files,
+        output_count,
+    })
+}

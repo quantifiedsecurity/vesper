@@ -1,0 +1,281 @@
+// Exercise the actual compiler with fresh terminal settings and files
+// per invocation. The Linux resize case uses a real pseudo-terminal.
+use @vesper-std/env::{os, os_linux, os_windows, var};
+use @vesper-std/fs::{IoError, arch, arch_x86_64, create_dir_all, is_file_path, write, write_stderr};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    root,
+    str_is,
+};
+use self::report::{RESIZE, accepted, string};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SEARCH_PATH: Str = "PATH";
+const PARENT: Str = "/tmp";
+const CC: Str = "cc";
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 4194304;
+const COUNT: u64 = 26;
+const FAILED: u64 = 1;
+const SOURCE: Str = "/tests/cli/build-display/data/";
+const C_SUFFIX: Str = ".c";
+const TERMINAL: Str = "--terminal";
+const UTILITY: Str = "-lutil";
+const OUTPUT: Str = "-o";
+const BUILD: Str = "build";
+const SOURCE_DIR: Str = "src";
+
+const FIELD_PLATFORM: Str = "platform";
+const FIELD_UNIX: Str = "unix";
+const FIELD_LINUX: Str = "linux";
+const FIELD_ENV: Str = "env";
+const FIELD_ARGS: Str = "args";
+const FIELD_FILES: Str = "files";
+const FIELD_HELPER: Str = "helper";
+const FIELD_REPOSITORY: Str = "repository";
+const FIELD_ARTIFACT: Str = "artifact";
+const FIELD_LABEL: Str = "label";
+
+fn location(in dir: Str, in name: Str) -> String {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in "/");
+    file.push_str(in name);
+    file
+}
+
+fn command(in program: Str, in dir: Str, in search: Str) -> Option[CommandSpec]
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in SEARCH_PATH, in search) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    Option::Some(sink spec)
+}
+
+fn succeeds(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let result = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if !result.truncated && status.exited && status.code == 0 {
+            return true;
+        }
+    }
+    write_stderr(in result.stderr_bytes.as_slice());
+    false
+}
+
+fn compile_helper(in repo: Str, in dir: Str, in search: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let cc = match executable_on_path(in CC) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut spec = match command(in cc.as_str(), in dir, in search) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut source = String::new();
+    source.push_str(in repo);
+    source.push_str(in SOURCE);
+    source.push_str(in name);
+    source.push_str(in C_SUFFIX);
+    if add_arg(inout spec, in source.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in UTILITY) != Result::Ok(())
+        || add_arg(inout spec, in OUTPUT) != Result::Ok(())
+        || add_arg(inout spec, in name) != Result::Ok(())
+    {
+        discard(sink spec);
+        return false;
+    }
+    succeeds(sink spec)
+}
+
+fn supported(in d: Doc, id: u64) -> bool {
+    let platform = field(in d, id, in FIELD_PLATFORM);
+    if platform == NONE {
+        return true;
+    }
+    if str_is(in d, platform, in FIELD_UNIX.as_bytes()) {
+        return os() != os_windows();
+    }
+    if str_is(in d, platform, in FIELD_LINUX.as_bytes()) {
+        return os() == os_linux();
+    }
+    os() == os_linux() && arch() == arch_x86_64()
+}
+
+fn configure(
+    inout spec.{process}: CommandSpec,
+    in compiler: Str,
+    in d: Doc,
+    id: u64,
+    resize: bool,
+) -> bool {
+    let env = field(in d, id, in FIELD_ENV);
+    for i in 0..entries(in d, env) {
+        let key = string(in d, entry_key(in d, env, i));
+        let value = string(in d, entry_value(in d, env, i));
+        if set_env(inout spec, in key.as_str(), in value.as_str()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    if resize
+        && (add_arg(inout spec, in TERMINAL) != Result::Ok(())
+            || add_arg(inout spec, in compiler) != Result::Ok(()))
+    {
+        return false;
+    }
+    if add_arg(inout spec, in BUILD) != Result::Ok(()) {
+        return false;
+    }
+    let args = field(in d, id, in FIELD_ARGS);
+    for i in 0..items(in d, args) {
+        let arg = string(in d, item(in d, args, i));
+        if add_arg(inout spec, in arg.as_str()) != Result::Ok(()) {
+            return false;
+        }
+    }
+    true
+}
+
+// A command that runs `program` in the repository or in the case's directory.
+fn launch(
+    in program: Str,
+    in repo: Str,
+    in dir: Str,
+    in_repo: bool,
+    in search: Str,
+) -> Option[CommandSpec] eff [Ffi[StdProcess]] {
+    if in_repo {
+        command(in program, in repo, in search)
+    } else {
+        command(in program, in dir, in search)
+    }
+}
+
+fn check(in d: Doc, id: u64, in compiler: Str, in repo: Str, in search: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let files = field(in d, id, in FIELD_FILES);
+    if entries(in d, files) > 1 {
+        create_dir_all(in location(in dir, in SOURCE_DIR).as_str());
+    }
+    for i in 0..entries(in d, files) {
+        let name = string(in d, entry_key(in d, files, i));
+        let source = string(in d, entry_value(in d, files, i));
+        write(in location(in dir, in name.as_str()).as_str(), in source.as_bytes());
+    }
+    let helper = string(in d, field(in d, id, in FIELD_HELPER));
+    if !helper.is_empty() && !compile_helper(in repo, in dir, in search, in helper.as_str()) {
+        return false;
+    }
+    let resize = helper.as_str() == RESIZE;
+    let executable = location(in dir, in RESIZE);
+    let in_repo = is_true(in d, field(in d, id, in FIELD_REPOSITORY));
+    let launched = if resize {
+        launch(in executable.as_str(), in repo, in dir, in_repo, in search)
+    } else {
+        launch(in compiler, in repo, in dir, in_repo, in search)
+    };
+    let mut spec = match launched {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !configure(inout spec, in compiler, in d, id, resize) {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if !accepted(in d, id, in helper.as_str(), in output) {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+        return false;
+    }
+    let artifact = field(in d, id, in FIELD_ARTIFACT);
+    artifact == NONE
+        || is_file_path(in location(in dir, in string(in d, artifact).as_str()).as_bytes())
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in SEARCH_PATH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let d = parse(in include_str("data/builds.json").as_bytes());
+    if failed(in d) || items(in d, root(in d)) != COUNT {
+        return FAILED;
+    }
+    for i in 0..COUNT {
+        let id = item(in d, root(in d), i);
+        if !supported(in d, id) {
+            continue;
+        }
+        let scratch = match open(in PARENT) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return FAILED,
+        };
+        let dir = path(in scratch);
+        let ok = handle Fail[IoError] in {
+            let passed = check(
+                in d,
+                id,
+                in compiler.as_str(),
+                in repo.as_str(),
+                in search.as_str(),
+                in dir.as_str(),
+            );
+            if !passed {
+                write_stderr(in string(in d, field(in d, id, in FIELD_LABEL)).as_bytes());
+            }
+            passed
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if close(sink scratch) != Result::Ok(()) || !ok {
+            return i +% 1;
+        }
+    }
+    0
+}

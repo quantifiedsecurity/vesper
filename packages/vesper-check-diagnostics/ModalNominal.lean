@@ -21,7 +21,10 @@ theorem scalar_class (name : String) :
 variable (adts : Array AdtNode) (aliases : Array TypeAliasNode) (missing capsule : UInt32)
   (spell : UInt32 → String) (graph : Array UInt64) (key : UInt32)
 
-theorem nominal_value :
+/- A graph without the appended tables is scanned. A graph with them is read, and
+the answer is the scan's when the nominal table holds the first rows. -/
+theorem nominal_value
+    (tables : indexed adts aliases graph = true → NameIndex.FirstRow adts aliases graph key) :
     Vesper.nominal adts aliases missing capsule spell graph key =
       if key = missing then layout.external
       else if key = capsule then layout.owned
@@ -35,8 +38,28 @@ theorem nominal_value :
   by_cases owned : key = capsule
   · simp [Vesper.nominal, owned, Id.run, pure]
     rfl
-  cases hit <;> simp [Vesper.nominal, absent, owned, Id.run, pure, row,
-    emittedIndex, apply_name, graph_word, builtin, region_class, scalar_class]
+  have selected : (if indexed adts aliases graph then
+      (table_row adts aliases graph 1 key,
+        table_row adts aliases graph 1 key != NameIndex.noRow)
+      else nominal_row adts aliases key).2 = hit ∧
+      (hit = true → (if indexed adts aliases graph then
+        (table_row adts aliases graph 1 key,
+          table_row adts aliases graph 1 key != NameIndex.noRow)
+        else nominal_row adts aliases key).1 = i) := by
+    cases built : indexed adts aliases graph with
+    | false => simp [row]
+    | true =>
+      have held := tables built
+      have read := held.read
+      have live := held.live
+      rw [row] at read live
+      cases hit with
+      | false => simp [read]
+      | true => simp [read, live rfl]
+  cases built : indexed adts aliases graph <;> cases hit <;>
+    simp [built, row] at selected <;>
+    simp [Vesper.nominal, absent, owned, built, selected, Id.run, pure, row,
+      emittedIndex, apply_name, graph_word, builtin, region_class, scalar_class]
   repeat' first | rfl | split
   all_goals grind
 
@@ -57,6 +80,32 @@ structure Matches : Prop where
   an : ∀ i : Fin r.adts.size, names.spell r.adts[i].name = (u.adts.get (i.cast ac)).name
   bn : ∀ i : Fin r.aliases.size, names.spell r.aliases[i].name = (u.aliases.get (i.cast bc)).name
   values : ∀ i : Fin (u.adts.length + u.aliases.length), r.graph[i.val]? = some (g i)
+  lookup : ∀ key, indexed r.adts r.aliases r.graph = true →
+    NameIndex.FirstRow r.adts r.aliases r.graph key
+
+/- The graph `check_modal` hands to the lookups is the one `index_names` leaves:
+one word per declaration, then the tables. It satisfies `Matches` whenever the
+word-per-declaration graph does, so the `lookup` field holds of what runs. -/
+theorem indexed_matches (h : Matches u names g r) (declared function_names : Array UInt32)
+    (lists : Array ListRef) (pool spelled_names : Array UInt32) (variants : Array VariantNode)
+    (missing : UInt32) (count : UInt64)
+    (size : r.graph.size = r.adts.size + r.aliases.size)
+    (ids : r.adts.size ≤ 2^32) (others : r.aliases.size ≤ 2^32)
+    (fits : r.graph.size + 3*count.toNat < 2^64)
+    (adtNamed : ∀ a ∈ r.adts, NameIndex.nameWord a.name < count)
+    (aliasNamed : ∀ a ∈ r.aliases, NameIndex.nameWord a.name < count) :
+    ∃ out cost, (∀ fuel, «index_names$fuel» (m := Option) (fuel + cost) r.adts r.aliases variants lists
+        pool missing count declared function_names spelled_names r.graph = some ((), out)) ∧
+      Matches u names g { r with graph := out } := by
+  obtain ⟨out, cost, run, kept, first⟩ := NameIndex.index_first_row r.adts r.aliases declared
+    function_names lists pool spelled_names variants missing count r.graph size ids others fits
+    adtNamed aliasNamed
+  refine ⟨out, cost, run, h.fits, h.ac, h.bc, h.an, h.bn, fun i => ?_, fun key _ => first key⟩
+  have inside : i.val < r.graph.size := by
+    have := i.isLt
+    rw [size, h.ac, h.bc]
+    exact this
+  exact (kept _ inside).trans (h.values i)
 
 private theorem graph_matching {A : Type} (input : Array A) (column : A → UInt32)
     {n : Nat} (read : Fin n → String) (count : input.size = n)
@@ -89,7 +138,7 @@ theorem graph_position (h : Matches u names g r) (ordinary : names.spell key ≠
 theorem graph_read (h : Matches u names g r) :
     Vesper.nominal r.adts r.aliases missing names.capsule names.spell r.graph key =
       if key == missing then layout.external else (names.scan key).read g := by
-  rw [nominal_value, nominal_scan]
+  rw [nominal_value _ _ _ _ _ _ _ (h.lookup key), nominal_scan]
   by_cases absent : key = missing
   · simp [absent]
   by_cases sealed : key = names.capsule

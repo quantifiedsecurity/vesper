@@ -1,0 +1,225 @@
+// Compare argument forwarding and streams with the installed tools.
+// A separate compiler copy exercises missing and external commands.
+use @vesper-std/bytes::views::{find, rfind, starts_with};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, canonicalize, is_file_path};
+use @vesper-test/blackbox::{Captured, discard};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+use self::commands::{append, arg, capture, command, exited};
+use self::external::{MEASURE, isolated};
+
+const ROOT: Str = "/tmp";
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const SEARCH: Str = "PATH";
+const FAILED: u64 = 1;
+const SEPARATOR: Str = "/";
+const WINDOWS_SUFFIX: Str = ".exe";
+const PREFIX: Str = "vesper-";
+const HELP: Str = "--help";
+const CHECK: Str = "check";
+const MISSING: Str = "/no-such-file.json";
+const ERROR: Str = "vesper: ";
+const UNKNOWN: Str = "no-such-tool";
+const UNKNOWN_ERROR: Str = "vesper: unknown command 'no-such-tool'; see --help\n";
+const BAD_NAME: Str = "../bench";
+const BAD_ERROR: Str = "unknown command '../bench'";
+const JSON: Str = "json";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+const TOOL_X: Str = "x";
+const TOOL_GRAMMAR: Str = "grammar";
+const TOOL_AUDIT: Str = "audit";
+const TOOL_RESOLVE: Str = "resolve";
+const TOOL_SBOM: Str = "sbom";
+const TOOL_PUBLISH: Str = "publish";
+const TOOL_BENCH: Str = "bench";
+
+fn tool_path(in compiler: Str, in tool: Str) -> Option[String]
+    eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    let path = canonicalize(in compiler);
+    let bytes = path.as_slice();
+    let split = match rfind(in bytes, in SEPARATOR.as_bytes()) {
+        Option::Some(position) => position +% 1,
+        Option::None => 0,
+    };
+    let mut file = append(in PREFIX, in tool);
+    if os() == os_windows() {
+        file.push_str(in WINDOWS_SUFFIX);
+    }
+    if split != 0 {
+        let mut sibling = match String::from_utf8(in bytes[0..split]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        sibling.push_str(in file.as_str());
+        if is_file_path(in sibling.as_bytes()) {
+            return Option::Some(sink sibling);
+        }
+    }
+    executable_on_path(in file.as_str())
+}
+
+fn tool_call(
+    in program: Str,
+    in dir: Str,
+    in search: Str,
+    in tool: Str,
+    check: bool,
+) -> Option[Captured] eff [Ffi[StdProcess]] {
+    let mut spec = match command(in program, in dir, in search) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if (!tool.is_empty() && !arg(inout spec, in tool))
+        || (!check && !arg(inout spec, in HELP))
+        || (check
+            && (!arg(inout spec, in CHECK)
+                || !arg(inout spec, in append(in dir, in MISSING).as_str())))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    capture(sink spec)
+}
+
+fn parity(in compiler: Str, in dir: Str, in search: Str, in tool: Str, check: bool) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let binary = match tool_path(in compiler, in tool) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let through = match tool_call(in compiler, in dir, in search, in tool, check) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let direct = match tool_call(in binary.as_str(), in dir, in search, in "", check) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !through.stderr_bytes.as_slice().eq(in direct.stderr_bytes.as_slice()) {
+        return false;
+    }
+    if check {
+        return exited(in through, 1)
+            && exited(in direct, 1)
+            && starts_with(in through.stderr_bytes.as_slice(), in ERROR.as_bytes());
+    }
+    exited(in through, 0)
+        && exited(in direct, 0)
+        && !through.stdout_bytes.is_empty()
+        && through.stdout_bytes.as_slice().eq(in direct.stdout_bytes.as_slice())
+}
+
+fn listed(in help: Slice[u8], in name: Str) -> bool {
+    let mut start: u64 = 0;
+    while start < help.len() {
+        let rest = help[start..help.len()];
+        let size = rest.find_byte(NEWLINE).unwrap_or(rest.len());
+        let mut i: u64 = 0;
+        while i < size {
+            let byte = rest.try_get(i).unwrap_or(0);
+            if byte != SPACE && byte != TAB {
+                break;
+            }
+            i = i +% 1;
+        }
+        if starts_with(in rest[i..size], in name.as_bytes()) {
+            return true;
+        }
+        start = start +% size +% 1;
+    }
+    false
+}
+
+fn unknown(in compiler: Str, in dir: Str, in search: Str, path: bool) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir, in search) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let supplied = if path {
+        arg(inout spec, in BAD_NAME)
+    } else {
+        arg(inout spec, in UNKNOWN) && arg(inout spec, in TOOL_X)
+    };
+    if !supplied {
+        discard(sink spec);
+        return false;
+    }
+    let output = match capture(sink spec) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !exited(in output, 1) {
+        return false;
+    }
+    if path {
+        find(in output.stderr_bytes.as_slice(), in BAD_ERROR.as_bytes()) != Option::None
+    } else {
+        output.stderr_bytes.as_slice().eq(in UNKNOWN_ERROR.as_bytes())
+    }
+}
+
+fn compare(in compiler: Str, in dir: Str, in search: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let help = match tool_call(in compiler, in dir, in search, in "", false) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let bytes = help.stdout_bytes.as_slice();
+    exited(in help, 0)
+        && listed(in bytes, in MEASURE)
+        && listed(in bytes, in JSON)
+        && parity(in compiler, in dir, in search, in JSON, false)
+        && parity(in compiler, in dir, in search, in JSON, true)
+        && listed(in bytes, in TOOL_GRAMMAR)
+        && parity(in compiler, in dir, in search, in TOOL_GRAMMAR, false)
+        && listed(in bytes, in TOOL_AUDIT)
+        && parity(in compiler, in dir, in search, in TOOL_AUDIT, false)
+        && listed(in bytes, in TOOL_RESOLVE)
+        && parity(in compiler, in dir, in search, in TOOL_RESOLVE, false)
+        && listed(in bytes, in TOOL_SBOM)
+        && parity(in compiler, in dir, in search, in TOOL_SBOM, false)
+        && listed(in bytes, in TOOL_PUBLISH)
+        && parity(in compiler, in dir, in search, in TOOL_PUBLISH, false)
+        && listed(in bytes, in TOOL_BENCH)
+        && parity(in compiler, in dir, in search, in TOOL_BENCH, false)
+        && unknown(in compiler, in dir, in search, false)
+        && unknown(in compiler, in dir, in search, true)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let search = match var(in SEARCH) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        compare(in compiler.as_str(), in dir.as_str(), in search.as_str())
+            && isolated(in compiler.as_str(), in repo.as_str(), in dir.as_str(), in search.as_str())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && ok {
+        0
+    } else {
+        FAILED
+    }
+}

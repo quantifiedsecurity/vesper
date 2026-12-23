@@ -559,9 +559,17 @@ fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
 // Whether this particular invocation completed the requested rule. Even
 // when a narrow detector exists, report incomplete coverage for its broader
 // manuscript rule until the full analysis is implemented.
+fn surface_sugar_rule(rule: u64) -> bool {
+    let code = lint_code_number(rule);
+    code == CODE_NUMBER_STD_SUGAR || code == CODE_NUMBER_SUGAR || code == COMPREHENSION
+}
+
 fn invocation_available(in pass: PassResult, rule: u64) -> bool {
     if lint_code_number(rule) == UNUSED_AUTHORITY {
         return pass.authority_complete;
+    }
+    if surface_sugar_rule(rule) {
+        return pass.sugar_complete && !has_rule(in pass.unavailable_denied.as_slice(), rule);
     }
     lint_available(rule)
         && !pass.partial
@@ -1027,6 +1035,7 @@ struct PassResult {
     compiler_report: bool,
     typed_lowering_declined: bool,
     authority_complete: bool,
+    sugar_complete: bool,
 }
 
 fn put_paths(
@@ -1812,6 +1821,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         unavailable_denied: ChunkSeq::new[u64](),
         expanded: false,
         authority_complete: false,
+        sugar_complete: false,
         partial: false,
         compiler_report: false,
         typed_lowering_declined: false,
@@ -1827,6 +1837,7 @@ fn incomplete_rule(rule: u64) -> bool {
         && code != PREFER_OPERATORS
         && code != CODE_NUMBER_UNUSED_EFFECT
         && code != CODE_NUMBER_SHORTHAND
+        && !surface_sugar_rule(rule)
 }
 
 fn has_rule(in rules: Slice[u64], rule: u64) -> bool {
@@ -2159,6 +2170,48 @@ pub fn lint_indexed_module(
     in compiler: Slice[CompilerLint],
     semver_safe: bool,
 ) -> Option[LintRun] {
+    let empty_imports = imports_none();
+    let empty_candidates = ChunkSeq::new[PackageSugarCandidate]();
+    lint_indexed_module_with_sugars(
+        in bytes,
+        in sites,
+        in identity,
+        in compiled,
+        json,
+        in config,
+        in origin,
+        in generated,
+        in operators,
+        module,
+        in compiler,
+        semver_safe,
+        false,
+        in empty_imports,
+        in empty_candidates,
+        false,
+        in "".as_bytes(),
+    )
+}
+
+pub fn lint_indexed_module_with_sugars(
+    in bytes: Slice[u8],
+    in sites: Slice[u64],
+    in identity: Slice[u8],
+    in compiled: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    in compiler: Slice[CompilerLint],
+    semver_safe: bool,
+    has_sugar_catalog: bool,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+) -> Option[LintRun] {
     let levels = handle Fail[LintFail] in {
         read_hierarchical_policy(in config)
     } with {
@@ -2168,7 +2221,7 @@ pub fn lint_indexed_module(
     if levels.len() < lint_count() {
         return Option::None;
     }
-    let pass = compiler_module_pass(
+    let mut pass = compiler_module_pass(
         in bytes,
         in sites,
         in identity,
@@ -2181,6 +2234,29 @@ pub fn lint_indexed_module(
     )?;
     if pass.declined {
         return Option::None;
+    }
+    if has_sugar_catalog {
+        apply_generated_ranges(inout pass, in bytes, in generated);
+        let mut unused_expansion = ChunkSeq::new[u8]();
+        if let Option::Some(early) = attach_package_sugars(
+            in bytes,
+            json,
+            in config,
+            in origin,
+            in imports,
+            in candidates,
+            in generated,
+            false,
+            semver_safe,
+            in levels,
+            inout pass,
+            inout unused_expansion,
+        ) {
+            return Option::Some(early);
+        }
+    }
+    if authority_complete {
+        apply_authority(inout pass, in levels.as_slice(), true, in unused_authority);
     }
     Option::Some(prepare_lint_pass(
         in bytes,
@@ -2394,6 +2470,44 @@ pub fn lint_compiler_plan_with_origin(
     fix: bool,
     semver_safe: bool,
 ) -> LintRun {
+    let empty_imports = imports_none();
+    let empty_candidates = ChunkSeq::new[PackageSugarCandidate]();
+    lint_compiler_plan_with_sugars(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        in generated,
+        in operators,
+        module,
+        exact,
+        fix,
+        semver_safe,
+        false,
+        in empty_imports,
+        in empty_candidates,
+        false,
+        in "".as_bytes(),
+    )
+}
+
+pub fn lint_compiler_plan_with_sugars(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    exact: bool,
+    fix: bool,
+    semver_safe: bool,
+    has_sugar_catalog: bool,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+) -> LintRun {
     let ok: u64 = 0;
     let (levels, error) = handle Fail[LintFail] in {
         (read_hierarchical_policy(in config), ok)
@@ -2503,6 +2617,29 @@ pub fn lint_compiler_plan_with_origin(
                 };
             }
         }
+    }
+    if !fix && exact && has_sugar_catalog {
+        apply_generated_ranges(inout pass, in bytes, in generated);
+        let mut unused_expansion = ChunkSeq::new[u8]();
+        if let Option::Some(early) = attach_package_sugars(
+            in bytes,
+            json,
+            in config,
+            in origin,
+            in imports,
+            in candidates,
+            in generated,
+            false,
+            semver_safe,
+            in levels,
+            inout pass,
+            inout unused_expansion,
+        ) {
+            return early;
+        }
+    }
+    if authority_complete {
+        apply_authority(inout pass, in levels.as_slice(), true, in unused_authority);
     }
     prepare_lint_pass(
         in bytes,
@@ -3372,7 +3509,85 @@ pub fn lint_prepare_package_report_with_decline(
             Option::None => {},
         }
     }
+    apply_authority(inout pass, in levels.as_slice(), authority_complete, in unused_authority);
+    if !syntax_only(in pass) && !included {
+        if let Option::Some(early) = attach_package_sugars(
+            in bytes,
+            json,
+            in config,
+            in origin,
+            in imports,
+            in candidates,
+            in generated,
+            fix,
+            semver_safe,
+            in levels,
+            inout pass,
+            inout expected_expansion,
+        ) {
+            return early;
+        }
+    }
+    let provenance = policy_provenance(in config, in origin);
+    let mut layout = empty_layout();
+    let stdout = render_report(
+        inout layout,
+        in pass,
+        in pass,
+        in levels.as_slice(),
+        in provenance.as_slice(),
+        policy_input_len(bytes.len(), in config),
+        json,
+        false,
+        0,
+        false,
+    );
+    LintRun {
+        partial: pass.partial || !pass.skips.is_empty(),
+        declined: false,
+        stdout,
+        layout,
+        denied: pass.denied != 0 || !pass.unavailable_denied.is_empty(),
+        candidate: ChunkSeq::new[u8](),
+        error: String::new(),
+    }
+}
+
+fn apply_sugar_availability(
+    inout pass.{sugar_complete, unavailable_denied}: PassResult,
+    complete: bool,
+) {
+    pass.sugar_complete = complete;
+    if complete {
+        let mut remaining = ChunkSeq::new[u64]();
+        for i in 0..pass.unavailable_denied.len() {
+            let id = pass.unavailable_denied.try_get(i).unwrap_or(NONE);
+            if !surface_sugar_rule(id) {
+                remaining.push(id);
+            }
+        }
+        pass.unavailable_denied = remaining;
+    }
+}
+
+fn attach_package_sugars(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in levels: ChunkSeq[u64],
+    inout pass: PassResult,
+    inout expected_expansion: ChunkSeq[u8],
+) -> Option[LintRun] {
     let scopes = read_scopes(in bytes, in levels.as_slice());
+    if !scopes.error.as_bytes().is_empty() {
+        return Option::Some(failed_run(in scopes.error.as_str()));
+    }
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
     let mut over_limit = false;
@@ -3405,11 +3620,10 @@ pub fn lint_prepare_package_report_with_decline(
         in levels.as_slice(),
         inout pass,
     );
-    apply_authority(inout pass, in levels.as_slice(), authority_complete, in unused_authority);
     let mut excluded = ChunkSeq::new[GeneratedRange]();
     excluded.extend(in generated);
     excluded.extend(in pass.excluded_bodies.as_slice());
-    if let Option::Some(plan) = plan_sugar_import(
+    let plan_opt = plan_sugar_import(
         in source,
         in imports,
         in candidates,
@@ -3421,7 +3635,9 @@ pub fn lint_prepare_package_report_with_decline(
         rule_for_number(CODE_NUMBER_SUGAR),
         rule_for_number(COMPREHENSION),
         inout over_limit,
-    ) {
+    );
+    apply_sugar_availability(inout pass, !over_limit);
+    if let Option::Some(plan) = plan_opt {
         let rule = plan.rule;
         let mut finding = no_found();
         finding.code = CODE_CATALOG_BASE +% rule;
@@ -3444,9 +3660,6 @@ pub fn lint_prepare_package_report_with_decline(
             }
             pass.items = other_items;
         }
-        // A graph proposal alone has not passed the cross-module proof.
-        // The driver only publishes a fix report after rechecking every
-        // affected overlay. Keep all unverified choices available to Lens.
         finding.fixable = fix && !plan.ambiguous && generated.is_empty();
         finding.denied = effective_level(
             in scopes,
@@ -3494,8 +3707,6 @@ pub fn lint_prepare_package_report_with_decline(
                 }
             }
             put(inout pass.strings, in "],\"sugar_choices\":[");
-            // Offsets refer to the original source. Never mark a package
-            // proposal applicable before replaying its complete import graph.
             let mut comma = false;
             let available = plan.actions.as_slice();
             for action in available {
@@ -3529,6 +3740,7 @@ pub fn lint_prepare_package_report_with_decline(
             outcome.items.extend(in pass.items.as_slice());
             outcome.denied = pass.denied;
             outcome.authority_complete = pass.authority_complete;
+            outcome.sugar_complete = pass.sugar_complete;
             outcome.suppressed = pass.suppressed;
             outcome.excluded_bodies.extend(in pass.excluded_bodies.as_slice());
             outcome.unavailable_denied.extend(in pass.unavailable_denied.as_slice());
@@ -3554,7 +3766,7 @@ pub fn lint_prepare_package_report_with_decline(
                 semver_safe,
             );
             expected_expansion.extend(in plan.expansion.as_slice());
-            return LintRun {
+            return Option::Some(LintRun {
                 partial: outcome.partial || !outcome.skips.is_empty(),
                 declined: false,
                 stdout,
@@ -3562,38 +3774,16 @@ pub fn lint_prepare_package_report_with_decline(
                 denied: outcome.denied != 0 || !outcome.unavailable_denied.is_empty(),
                 candidate: plan.source,
                 error: String::new(),
-            };
+            });
         }
         if finding.denied {
             pass.denied = pass.denied +% 1;
         }
         pass.items.push(finding);
     } else if fix && over_limit {
-        return failed_run(in SUGAR_SEARCH_LIMIT);
+        return Option::Some(failed_run(in SUGAR_SEARCH_LIMIT));
     }
-    let provenance = policy_provenance(in config, in origin);
-    let mut layout = empty_layout();
-    let stdout = render_report(
-        inout layout,
-        in pass,
-        in pass,
-        in levels.as_slice(),
-        in provenance.as_slice(),
-        policy_input_len(bytes.len(), in config),
-        json,
-        false,
-        0,
-        false,
-    );
-    LintRun {
-        partial: pass.partial || !pass.skips.is_empty(),
-        declined: false,
-        stdout,
-        layout,
-        denied: pass.denied != 0 || !pass.unavailable_denied.is_empty(),
-        candidate: ChunkSeq::new[u8](),
-        error: String::new(),
-    }
+    Option::None
 }
 
 const SUGAR_SEARCH_LIMIT: Str = "lint: sugar search exceeded its work or candidate limit";
@@ -5323,7 +5513,8 @@ fn analyze_checked_pass(
         let is_denied = lint_severity(in levels, rule) == LEVEL_DENY;
         let unavailable_configured = lint_configured(in levels, rule) && !lint_available(rule);
         let skipped_explicit_deny = incomplete_bodies && lint_configured(in levels, rule);
-        let incomplete_configured = lint_configured(in levels, rule) && incomplete_rule(rule);
+        let incomplete_configured = lint_configured(in levels, rule)
+            && (incomplete_rule(rule) || surface_sugar_rule(rule));
         if is_denied && (unavailable_configured || skipped_explicit_deny || incomplete_configured) {
             unavailable_denied.push(rule);
         }
@@ -5332,7 +5523,9 @@ fn analyze_checked_pass(
         match scopes.entries.try_get(i) {
             Option::Some(scope) => {
                 if scope.level == LEVEL_DENY
-                    && (incomplete_bodies || incomplete_rule(scope.lint))
+                    && (incomplete_bodies
+                        || incomplete_rule(scope.lint)
+                        || surface_sugar_rule(scope.lint))
                     && !has_rule(in unavailable_denied.as_slice(), scope.lint)
                 {
                     unavailable_denied.push(scope.lint);
@@ -5365,6 +5558,7 @@ fn analyze_checked_pass(
         unavailable_denied,
         expanded,
         authority_complete: false,
+        sugar_complete: false,
         partial: false,
         compiler_report: false,
         typed_lowering_declined: false,
@@ -7031,6 +7225,7 @@ fn prepare_lint_pass(
         let changed = !bytes_equal(in candidate.as_slice(), in bytes);
         let mut outcome = empty_pass(false, String::new());
         outcome.authority_complete = before.authority_complete;
+        outcome.sugar_complete = before.sugar_complete;
         outcome.suppressed = before.suppressed;
         outcome.excluded_bodies.extend(in before.excluded_bodies.as_slice());
         outcome.unavailable_denied.extend(in before.unavailable_denied.as_slice());

@@ -1,0 +1,413 @@
+// Module sink of @vesper/flux: Quarry sink commit validation and record/epoch/output codecs.
+use self::{SinkErr, SinkScan, ZErr, zs_consolidate};
+use self::cdc::{le16, le32};
+use self::cdc_codec::{byte_at, put_u16, put_u32, put_u64};
+use self::image::le64;
+use self::sort::{sort_by_column, sort_rows};
+use self::util::{cell, word};
+
+const RECORD_TAG: u8 = 1;
+const OUTPUT_TAG: u8 = 2;
+const EPOCH_TAG: u8 = 3;
+const RECORD_VERSION: u64 = 1;
+const DIGEST_BYTES: u64 = 32;
+const CELL_BYTES: u64 = 8;
+const EPOCH_BYTES: u64 = 13;
+const OUTPUT_HEAD_BYTES: u64 = 21;
+const OUTPUT_FIELDS: u64 = 2;
+const RECORD_BYTES: u64 = 79;
+
+const RECORD_VERSION_AT: u64 = 1;
+// Where a commit record keeps its fingerprint and its global manifest digest.
+pub const RECORD_FINGERPRINT_AT: u64 = 3;
+pub const RECORD_FINGERPRINT_END: u64 = 35;
+pub const RECORD_GLOBAL_AT: u64 = 47;
+pub const RECORD_GLOBAL_END: u64 = RECORD_BYTES;
+const RECORD_EPOCH_AT: u64 = 35;
+const RECORD_WORKERS_AT: u64 = 43;
+
+const EPOCH_AT: u64 = 1;
+const EPOCH_WIDTH_AT: u64 = 9;
+const OUTPUT_WEIGHT_AT: u64 = 9;
+const OUTPUT_WIDTH_AT: u64 = 17;
+
+const BYTE_MASK: u64 = 255;
+const U16_MASK: u64 = 65535;
+const U32_MASK: u64 = 4294967295;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_32: u64 = 32;
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sink_check_commit(
+    has_prev: bool,
+    in prev_fp: Slice[u8],
+    prev_after: u64,
+    in rec_fp: Slice[u8],
+    rec_after: u64,
+    in epochs: Slice[u64],
+) eff [Fail[SinkErr]] {
+    if has_prev {
+        if !same_bytes(in prev_fp, in rec_fp) {
+            Fail::raise(SinkErr::AnotherCircuit);
+        }
+        if rec_after < prev_after {
+            Fail::raise(SinkErr::OffsetRegression);
+        }
+    }
+    let mut has_last = has_prev;
+    let mut last = prev_after;
+    for i in 0..epochs.len() {
+        let epoch = match epochs.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => 0,
+        };
+        if (has_last && epoch <= last) || epoch > rec_after {
+            Fail::raise(SinkErr::OutputEpoch);
+        }
+        has_last = true;
+        last = epoch;
+    }
+}
+
+pub fn sink_encode_record(
+    in fingerprint: Slice[u8],
+    after_epoch: u64,
+    workers: u64,
+    in global: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    r#out.push(RECORD_TAG);
+    put_u16(inout r#out, RECORD_VERSION);
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in fingerprint, i));
+    }
+    put_u64(inout r#out, after_epoch);
+    put_u32(inout r#out, workers);
+    for i in 0..DIGEST_BYTES {
+        r#out.push(byte_at(in global, i));
+    }
+    r#out
+}
+
+pub fn sink_decode_record(in b: Slice[u8]) -> (u64, u64) eff [Fail[SinkErr]] {
+    if b.len() != RECORD_BYTES
+        || byte_at(in b, 0) != RECORD_TAG
+        || le16(in b, RECORD_VERSION_AT) != RECORD_VERSION
+    {
+        Fail::raise(SinkErr::Record);
+    }
+    let after_epoch = le64(in b, RECORD_EPOCH_AT);
+    let workers = le32(in b, RECORD_WORKERS_AT);
+    (after_epoch, workers)
+}
+
+pub fn sink_encode_output(
+    epoch: u64,
+    in row: Slice[i64],
+    weight: i64,
+    max_value: u64,
+) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    let n = row.len();
+    let len = OUTPUT_HEAD_BYTES +% CELL_BYTES *% n;
+    if len > max_value {
+        Fail::raise(SinkErr::RowBytes);
+    }
+    if n > U32_MASK {
+        Fail::raise(SinkErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](len);
+    r#out.push(OUTPUT_TAG);
+    put_u64(inout r#out, epoch);
+    put_u64(inout r#out, wrapping_u64(weight));
+    put_u32(inout r#out, n);
+    for i in 0..n {
+        put_u64(inout r#out, wrapping_u64(cell(in row, i)));
+    }
+    r#out
+}
+
+pub fn sink_encode_epoch(epoch: u64, width: u64) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    if width > U32_MASK {
+        Fail::raise(SinkErr::Overflow);
+    }
+    let mut r#out = ChunkSeq::with_capacity[u8](EPOCH_BYTES);
+    r#out.push(EPOCH_TAG);
+    put_u64(inout r#out, epoch);
+    put_u32(inout r#out, width);
+    r#out
+}
+
+pub fn sink_decode_epoch(in b: Slice[u8], max_columns: u64) -> (u64, u64) eff [Fail[SinkErr]] {
+    if b.len() != EPOCH_BYTES || byte_at(in b, 0) != EPOCH_TAG {
+        Fail::raise(SinkErr::Epoch);
+    }
+    let epoch = le64(in b, EPOCH_AT);
+    let width = le32(in b, EPOCH_WIDTH_AT);
+    if width > max_columns {
+        Fail::raise(SinkErr::Epoch);
+    }
+    (epoch, width)
+}
+
+fn output_header(in b: Slice[u8], max_columns: u64) -> (u64, u64, i64) eff [Fail[SinkErr]] {
+    if b.len() < OUTPUT_HEAD_BYTES || byte_at(in b, 0) != OUTPUT_TAG {
+        Fail::raise(SinkErr::Output);
+    }
+    let epoch = le64(in b, EPOCH_AT);
+    let weight = wrapping_i64(le64(in b, OUTPUT_WEIGHT_AT));
+    let width = le32(in b, OUTPUT_WIDTH_AT);
+    let expected = OUTPUT_HEAD_BYTES +% CELL_BYTES *% width;
+    if width > max_columns || b.len() != expected || weight == 0 {
+        Fail::raise(SinkErr::Output);
+    }
+    (epoch, width, weight)
+}
+
+pub fn sink_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    let (epoch, width, weight) = output_header(in b, max_columns);
+    let mut r#out = ChunkSeq::with_capacity[i64](OUTPUT_FIELDS +% width);
+    r#out.push(wrapping_i64(epoch));
+    r#out.push(weight);
+    for i in 0..width {
+        let at = OUTPUT_HEAD_BYTES +% CELL_BYTES *% i;
+        r#out.push(wrapping_i64(le64(in b, at)));
+    }
+    r#out
+}
+
+// Keep the unsigned epoch order across the signed row sort. Equal keys
+// retain scan order, so the last declaration supplies the epoch width.
+const EPOCH_SIGN: u64 = 9223372036854775808;
+const MARKER_WORDS: u64 = 2;
+const ALL_ROWS: u64 = 18446744073709551615;
+
+fn epoch_index(in epochs: ChunkSeq[u64], epoch: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = epochs.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) >> 1);
+        if word(in epochs, mid) < epoch {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// As in QuarrySink::outputs, decode every declaration before examining
+// output rows. Other record kinds are handled by the separate recovery scan.
+pub fn sink_outputs(
+    in bytes: Slice[u8],
+    in ends: Slice[u64],
+    max_columns: u64,
+    inout headers: ChunkSeq[u64],
+) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    headers.clear();
+    let mut markers = ChunkSeq::new[i64]();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        if end < start || end > bytes.len() {
+            Fail::raise(SinkErr::Record);
+        }
+        if end > start && byte_at(in bytes, start) == EPOCH_TAG {
+            let (epoch, width) = sink_decode_epoch(in bytes[start..end], max_columns);
+            markers.push(wrapping_i64(epoch +% EPOCH_SIGN));
+            markers.push(wrapping_i64(width));
+        }
+        start = end;
+    }
+    if start != bytes.len() {
+        Fail::raise(SinkErr::Record);
+    }
+    let sorted = sort_rows(in markers.as_slice(), markers.len() / MARKER_WORDS, 1);
+    let mut epochs = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    for i in 0..sorted.len() {
+        let at = word(in sorted, i) *% MARKER_WORDS;
+        let epoch = wrapping_u64(cell(in markers.as_slice(), at)) -% EPOCH_SIGN;
+        if i +% 1 == sorted.len()
+            || cell(in markers.as_slice(), word(in sorted, i +% 1) *% MARKER_WORDS)
+                != cell(in markers.as_slice(), at)
+        {
+            epochs.push(epoch);
+            widths.push(wrapping_u64(cell(in markers.as_slice(), at +% 1)));
+        }
+    }
+
+    // Check each width in scan order before consolidation can overflow.
+    let mut slots = ChunkSeq::new[i64]();
+    let mut offsets = ChunkSeq::new[u64]();
+    start = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(0);
+        if end > start && byte_at(in bytes, start) == OUTPUT_TAG {
+            let (epoch, width, _) = output_header(in bytes[start..end], max_columns);
+            let slot = epoch_index(in epochs, epoch);
+            if slot == epochs.len()
+                || word(in epochs, slot) != epoch
+                || word(in widths, slot) != width
+            {
+                Fail::raise(SinkErr::WidthMismatch);
+            }
+            slots.push(wrapping_i64(slot));
+            offsets.push(start);
+        }
+        start = end;
+    }
+    let order = sort_by_column(in slots.as_slice(), slots.len(), 1, 0);
+    let mut result = ChunkSeq::new[i64]();
+    let mut cells = ChunkSeq::new[i64]();
+    let mut pos: u64 = 0;
+    for slot in 0..epochs.len() {
+        let width = word(in widths, slot);
+        cells.clear();
+        let first = pos;
+        while pos < order.len() {
+            let row = word(in order, pos);
+            if cell(in slots.as_slice(), row) != wrapping_i64(slot) {
+                break;
+            }
+            let offset = word(in offsets, row);
+            for column in 0..width {
+                cells.push(wrapping_i64(le64(
+                    in bytes,
+                    offset +% OUTPUT_HEAD_BYTES +% CELL_BYTES *% column,
+                )));
+            }
+            cells.push(wrapping_i64(le64(in bytes, offset +% OUTPUT_WEIGHT_AT)));
+            pos = pos +% 1;
+        }
+        let mut budget = ALL_ROWS;
+        let merged = handle Fail[ZErr] in {
+            zs_consolidate(
+                width,
+                in cells.as_slice(),
+                pos -% first,
+                max_columns,
+                ALL_ROWS,
+                inout budget,
+            )
+        } with {
+            return value => value,
+            raise(_, _) => Fail::raise(SinkErr::Overflow),
+        };
+        result.extend(in merged.as_slice());
+        headers.push(word(in epochs, slot));
+        headers.push(width);
+        headers.push(result.len());
+    }
+    result
+}
+
+// Stable row sort groups equal epochs and puts their declaration first.
+// Signed order is sufficient for grouping. Compare the maximum as u64.
+const SCAN_KEY_WORDS: u64 = 2;
+const SCAN_STRIDE: u64 = 3;
+const SCAN_WIDTH_AT: u64 = 2;
+const DECLARATION: i64 = 0;
+const DATA_ROW: i64 = 1;
+
+fn scan_widths(in scan: SinkScan) -> bool eff [Fail[SinkErr]] {
+    let count = scan.count -% (if scan.has_record { 1 } else { 0 });
+    let order = sort_rows(in scan.entries.as_slice(), count, SCAN_KEY_WORDS);
+    let mut declared = false;
+    let mut epoch: i64 = 0;
+    let mut width: i64 = 0;
+    let mut valid = true;
+    for i in 0..count {
+        let at = word(in order, i) *% SCAN_STRIDE;
+        let key = cell(in scan.entries.as_slice(), at);
+        let kind = cell(in scan.entries.as_slice(), at +% 1);
+        let columns = cell(in scan.entries.as_slice(), at +% SCAN_WIDTH_AT);
+        if kind == DECLARATION {
+            if declared && key == epoch {
+                Fail::raise(SinkErr::DuplicateEpoch);
+            }
+            declared = true;
+            epoch = key;
+            width = columns;
+        } else if !declared || key != epoch || width != columns {
+            valid = false;
+        }
+    }
+    valid
+}
+
+fn scan_append(inout scan.{entries, max_epoch}: SinkScan, epoch: u64, kind: i64, width: u64) {
+    scan.entries.push(wrapping_i64(epoch));
+    scan.entries.push(kind);
+    scan.entries.push(wrapping_i64(width));
+    if epoch > scan.max_epoch {
+        scan.max_epoch = epoch;
+    }
+}
+
+fn scan_decode(inout scan: SinkScan, in bytes: Slice[u8], max_columns: u64) eff [Fail[SinkErr]] {
+    let tag = byte_at(in bytes, 0);
+    if tag == RECORD_TAG {
+        let (after, _) = sink_decode_record(in bytes);
+        if scan.has_record {
+            Fail::raise(SinkErr::DuplicateRecord);
+        }
+        scan.has_record = true;
+        scan.record_index = scan.count;
+        scan.after_epoch = after;
+    } else if tag == EPOCH_TAG {
+        let (epoch, width) = sink_decode_epoch(in bytes, max_columns);
+        scan_append(inout scan, epoch, DECLARATION, width);
+    } else if tag == OUTPUT_TAG {
+        let (epoch, width, _) = output_header(in bytes, max_columns);
+        scan_append(inout scan, epoch, DATA_ROW, width);
+        scan.outputs = scan.outputs +% 1;
+    } else {
+        Fail::raise(SinkErr::UnknownRecord);
+    }
+    scan.count = scan.count +% 1;
+}
+
+pub fn sink_scan_row(inout scan: SinkScan, in bytes: Slice[u8], max_columns: u64)
+    eff [Fail[SinkErr]] {
+    let result: Result[(), SinkErr] = handle Fail[SinkErr] in {
+        scan_decode(inout scan, in bytes, max_columns)
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error)
+    };
+    match result {
+        Result::Ok(_) => (),
+        Result::Err(error) => {
+            // Duplicate declarations are detected in scan order by the
+            // reference. Any earlier duplicate precedes this decode error.
+            let _ = scan_widths(in scan);
+            Fail::raise(error)
+        }
+    }
+}
+
+pub fn sink_scan_finish(in scan: SinkScan) -> (bool, u64, u64) eff [Fail[SinkErr]] {
+    let valid = scan_widths(in scan);
+    if !scan.has_record && scan.count != 0 {
+        Fail::raise(SinkErr::MissingRecord);
+    }
+    if scan.max_epoch > scan.after_epoch {
+        Fail::raise(SinkErr::FutureOutput);
+    }
+    if !valid {
+        Fail::raise(SinkErr::WidthMismatch);
+    }
+    (scan.has_record, scan.record_index, scan.outputs)
+}

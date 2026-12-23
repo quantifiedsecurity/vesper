@@ -1,0 +1,304 @@
+// Inspect complete executable code without executing privileged reads, and the
+// object of a build for the architecture that has no routine.
+// Only the independent safe drivers run on their host architecture.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{
+    IoError,
+    arch,
+    arch_aarch64,
+    arch_x86_64,
+    create_dir_all,
+    read,
+    write,
+    write_stderr,
+};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::executable_on_path;
+use self::instructions::{arm_code, counter_response, x86_code};
+
+const ROOT: Str = "/tmp";
+const MANIFEST: Str = "[package]\nname = \"@local/std-cpu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\", \"Ffi[StdCpu]\"]\n\n[dependencies]\n\"@vesper-std/cpu\" = { version = \"^0.1\", path = \"";
+const CPU: Str = "/packages/vesper-std/cpu\" }\n";
+const SOURCE: Str = "/src/main.ves";
+const PROBE: Str = "/tests/cli/std-cpu/data/rdrand.c";
+const DRIVER: Str = "/inspect";
+const RUNNABLE: Str = "/safe-read";
+// What a build leaves beside `DRIVER`: the program's own object.
+const DRIVER_OBJECT: Str = "/inspect.vesper.o";
+const MANIFEST_FILE: Str = "/Loom.toml";
+const SOURCE_DIR: Str = "/src";
+const FEATURE: Str = "/feature";
+const X86: Str = "x86_64-unknown-linux-gnu";
+const ARM: Str = "aarch64-unknown-linux-gnu";
+const DARWIN: Str = "aarch64-apple-darwin";
+// What names the symbol a call of the other architecture's routine needs. A
+// host linker that cannot read the target's objects fails before it names the
+// symbol, so the object is what the test reads.
+const NO_ROUTINE: Str = "__has_no_routine_for_this_target";
+const ASSEMBLY_ONLY_LINKS: Str = "which only `vesper build` links";
+const OUTPUT: Str = "-o";
+const TARGET: Str = "--target";
+const FAILED: u64 = 1;
+const TIMEOUT_MS: u64 = 45000;
+const CAPTURE_BYTES: u64 = 262144;
+const FEATURE_PRESENT: i64 = 1;
+const FEATURE_ABSENT: i64 = 0;
+const UNAVAILABLE: i64 = -1;
+
+copy enum Action {
+    Host,
+    Cross,
+    Evaluate,
+    Execute,
+    Probe,
+    CompileProbe,
+}
+
+const ARG_BUILD: Str = "build";
+const ARG_RUN: Str = "run";
+const ARG_PATH: Str = "PATH";
+const ARG_CC: Str = "cc";
+const ARG_VESPER: Str = "VESPER";
+const ARG_VESPER_REPO: Str = "VESPER_REPO";
+
+fn append(in base: Str, in suffix: Str) -> String {
+    let mut name = String::new();
+    name.push_str(in base);
+    name.push_str(in suffix);
+    name
+}
+
+fn arg(inout spec.{process}: CommandSpec, in word: Str) -> bool {
+    add_arg(inout spec, in word) == Result::Ok(())
+}
+
+fn arguments(
+    inout spec.{process}: CommandSpec,
+    action: Action,
+    in dir: Str,
+    in value: Str,
+) -> bool {
+    match action {
+        Action::Host =>
+            arg(inout spec, in ARG_BUILD)
+                && arg(inout spec, in dir)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in append(in dir, in value).as_str()),
+        Action::Cross =>
+            arg(inout spec, in ARG_BUILD)
+                && arg(inout spec, in dir)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in append(in dir, in DRIVER).as_str())
+                && arg(inout spec, in TARGET)
+                && arg(inout spec, in value),
+        Action::Evaluate => arg(inout spec, in ARG_RUN) && arg(inout spec, in dir),
+        Action::CompileProbe =>
+            arg(inout spec, in value)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in append(in dir, in FEATURE).as_str()),
+        // The CPUID probe and the safe executable take no arguments.
+        _ => true,
+    }
+}
+
+fn matches_status(
+    action: Action,
+    status: i64,
+    in stdout: Slice[u8],
+    in stderr: Slice[u8],
+) -> bool {
+    match action {
+        Action::Cross => status != 0,
+        Action::Evaluate =>
+            status == 1
+                && stdout.is_empty()
+                && find(in stderr, in ASSEMBLY_ONLY_LINKS.as_bytes()) != Option::None,
+        Action::Probe => status == FEATURE_ABSENT || status == FEATURE_PRESENT,
+        _ => status == 0,
+    }
+}
+
+fn invoke(in program: Str, in dir: Str, action: Action, in value: Str) -> i64
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let search = match var(in ARG_PATH) {
+        Option::Some(text) => text,
+        Option::None => return UNAVAILABLE,
+    };
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return UNAVAILABLE,
+    };
+    if set_env(inout spec, in ARG_PATH, in search.as_str()) != Result::Ok(())
+        || !arguments(inout spec, action, in dir, in value)
+    {
+        discard(sink spec);
+        return UNAVAILABLE;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return UNAVAILABLE,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && !output.truncated
+            && matches_status(
+                action,
+                status.code,
+                in output.stdout_bytes.as_slice(),
+                in output.stderr_bytes.as_slice(),
+            )
+        {
+            return status.code;
+        }
+    }
+    write_stderr(in output.stdout_bytes.as_slice());
+    write_stderr(in output.stderr_bytes.as_slice());
+    UNAVAILABLE
+}
+
+fn source(arm: bool, safe: bool, rdrand: bool) -> String {
+    let mut text = String::new();
+    if arm {
+        text.push_str(in include_str("data/arm.in"));
+        if safe {
+            text.push_str(in include_str("data/arm-read.in"));
+        } else {
+            text.push_str(in include_str("data/arm-code.in"));
+        }
+    } else {
+        text.push_str(in include_str("data/x86.in"));
+        if safe {
+            if rdrand {
+                text.push_str(in "const EXPECTED_RDRAND: u64 = 1;\n");
+            } else {
+                text.push_str(in "const EXPECTED_RDRAND: u64 = 0;\n");
+            }
+            text.push_str(in include_str("data/x86-read.in"));
+        } else {
+            text.push_str(in include_str("data/x86-code.in"));
+        }
+    }
+    text
+}
+
+fn code_matches(in dir: Str, in image: Str, arm: bool) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = read(in append(in dir, in image).as_str());
+    if arm {
+        arm_code(in bytes.as_slice())
+    } else {
+        x86_code(in bytes.as_slice())
+    }
+}
+
+fn host_read(in compiler: Str, in repo: Str, in dir: Str, arm: bool, in cc: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mut rdrand = false;
+    if !arm {
+        let file = append(in repo, in PROBE);
+        if invoke(in cc, in dir, Action::CompileProbe, in file.as_str()) != 0 {
+            return false;
+        }
+        let result = invoke(in append(in dir, in FEATURE).as_str(), in dir, Action::Probe, in "");
+        if result == UNAVAILABLE {
+            return false;
+        }
+        rdrand = result == FEATURE_PRESENT;
+    }
+    write(in append(in dir, in SOURCE).as_str(), in source(arm, true, rdrand).as_bytes());
+    invoke(in compiler, in dir, Action::Host, in RUNNABLE) == 0
+        && invoke(in append(in dir, in RUNNABLE).as_str(), in dir, Action::Execute, in "") == 0
+}
+
+// Whether the build for `target`, which has none of the program's routines,
+// fails with an object that asks for a symbol naming the missing routine.
+fn no_routine(in compiler: Str, in dir: Str, in target: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    if invoke(in compiler, in dir, Action::Cross, in target) == UNAVAILABLE {
+        return false;
+    }
+    let object = read(in append(in dir, in DRIVER_OBJECT).as_str());
+    find(in object.as_slice(), in NO_ROUTINE.as_bytes()) != Option::None
+}
+
+fn exercise(in compiler: Str, in repo: Str, in dir: Str, arm: bool) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = String::new();
+    manifest.push_str(in MANIFEST);
+    manifest.push_str(in repo);
+    manifest.push_str(in CPU);
+    write(in append(in dir, in MANIFEST_FILE).as_str(), in manifest.as_bytes());
+    create_dir_all(in append(in dir, in SOURCE_DIR).as_str());
+    write(in append(in dir, in SOURCE).as_str(), in source(arm, false, false).as_bytes());
+    if arm {
+        if !no_routine(in compiler, in dir, in X86) {
+            return false;
+        }
+    } else if !no_routine(in compiler, in dir, in ARM)
+        || !no_routine(in compiler, in dir, in DARWIN)
+    {
+        return false;
+    }
+    if arm != (arch() == arch_aarch64()) {
+        return true;
+    }
+    if invoke(in compiler, in dir, Action::Evaluate, in "") == UNAVAILABLE {
+        return false;
+    }
+    if os() == os_windows() || (!arm && arch() != arch_x86_64()) {
+        return true;
+    }
+    let cc = match executable_on_path(in ARG_CC) {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    invoke(in compiler, in dir, Action::Host, in DRIVER) == 0
+        && code_matches(in dir, in DRIVER, arm)
+        && host_read(in compiler, in repo, in dir, arm, in cc.as_str())
+}
+
+fn architecture(in compiler: Str, in repo: Str, arm: bool) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        exercise(in compiler, in repo, in dir.as_str(), arm)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && ok
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in ARG_VESPER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in ARG_VESPER_REPO) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    if counter_response()
+        && architecture(in compiler.as_str(), in repo.as_str(), false)
+        && architecture(in compiler.as_str(), in repo.as_str(), true)
+    {
+        0
+    } else {
+        FAILED
+    }
+}

@@ -1,0 +1,110 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::IoError;
+use @vesper/json-doc::json::{is_true, items, root, unique_field};
+use self::project::{Project, clean, exited, manifest, matches, put, refused, report, run, stored};
+
+const BASE_VERSION: Str = "1.2.3";
+const MINOR: Str = "1.3.0";
+const MAJOR: Str = "2.0.0";
+const VERSION: Str = "0.1.0";
+const BASE: Str = "fn transform(x: i64) -> i64 {\n    x\n}\n";
+const CHANGED: Str = "fn transform(x: i64) -> bool {\n    true\n}\n";
+const EMIT: Str = "emit\0old.ves\0--emit\0interface\0--package\0@test/package\0-o\0old.vhir\0";
+const COMPARE: Str = "publish\0new.ves\0--baseline\0old.vhir\0--old-version\01.2.3\0--store\0cas-store\0-o\0publish-receipt.json\0--json\0";
+const UNCHANGED: Str = "fn id(x: i64) -> i64 {\n    x\n}\n";
+const PROOF: Str = "publish\0lib.ves\0--initial\0--allow-axiom\0";
+const DENIED: Str = " cannot be allowed";
+const FAIL: Str = "fn oops(x: i64) -> i64 eff [Fail[ArithOverflow]] {\n    x\n}\n";
+const LIBRARY: Str = "effect Ffi[L] { fn call() -> i64; }\nstruct LibA {}\nfn foreign() -> i64 eff [Ffi[LibA]] { 1 }\n";
+const FOREIGN: Str = "effect UnsafeFfi { fn call() -> i64; }\nfn unsafe_foreign() -> i64 eff [UnsafeFfi] { 1 }\n";
+const PERMISSION: Str = "\"Fail[ArithOverflow]\"";
+const CHECK_FAIL: Str = "publish\0fail.ves\0--initial\0--json\0";
+const CHECK_FFI: Str = "publish\0ffi.ves\0--initial\0--json\0";
+const CAPABILITY: Str = "capability_violation";
+const FFI_FILE: Str = "ffi.ves";
+
+pub fn breaking(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in BASE_VERSION, in "", in "");
+    put(in p, in "old.ves", in BASE);
+    match run(in p, in EMIT) {
+        Option::Some(result) => if !exited(in result, true) {
+            return false;
+        },
+        Option::None => return false,
+    }
+    manifest(in p, in MINOR, in "", in "");
+    put(in p, in "new.ves", in CHANGED);
+    let rejected = match report(in p, in COMPARE, false) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let top = root(in rejected);
+    let error = unique_field(in rejected, top, in "error");
+    let details = unique_field(in rejected, top, in "details");
+    let witnesses = unique_field(in rejected, details, in "caller_witnesses");
+    if !matches(in rejected, top, in "status", in "rejected")
+        || !matches(in rejected, error, in "kind", in "semver_rejected")
+        || items(in rejected, witnesses) == 0
+        || !clean(in p)
+    {
+        return false;
+    }
+    manifest(in p, in MAJOR, in "", in "");
+    let accepted = match report(in p, in COMPARE, true) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let gates = unique_field(in accepted, root(in accepted), in "gates");
+    let semver = unique_field(in accepted, gates, in "semver");
+    matches(in accepted, root(in accepted), in "status", in "published_locally")
+        && is_true(in accepted, unique_field(in accepted, semver, in "accepted"))
+        && stored(in p)
+}
+
+fn denies(in p: Project, in axiom: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut command = String::new();
+    command.push_str(in PROOF);
+    command.push_str(in axiom);
+    command.push_str(in "\0");
+    let result = match run(in p, in command.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut expected = String::new();
+    expected.push_str(in axiom);
+    expected.push_str(in DENIED);
+    exited(in result, false)
+        && find(in result.stderr_bytes.as_slice(), in expected.as_bytes()) != Option::None
+}
+
+pub fn axioms(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in "", in "");
+    put(in p, in "lib.ves", in UNCHANGED);
+    denies(in p, in "sorryAx")
+        && denies(in p, in "Lean.ofReduceBool")
+        && denies(in p, in "Lean.trustCompiler")
+        && denies(in p, in "Example.native._native.native_decide.ax_1_1")
+}
+
+pub fn effects(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in "", in "");
+    put(in p, in "fail.ves", in FAIL);
+    if !refused(in p, in CHECK_FAIL, in CAPABILITY) {
+        return false;
+    }
+    put(in p, in FFI_FILE, in LIBRARY);
+    if !refused(in p, in CHECK_FFI, in CAPABILITY) {
+        return false;
+    }
+    put(in p, in FFI_FILE, in FOREIGN);
+    if !refused(in p, in CHECK_FFI, in CAPABILITY) {
+        return false;
+    }
+    manifest(in p, in VERSION, in PERMISSION, in "");
+    match report(in p, in CHECK_FAIL, true) {
+        Option::Some(doc) => matches(in doc, root(in doc), in "status", in "published_locally"),
+        Option::None => false,
+    }
+}

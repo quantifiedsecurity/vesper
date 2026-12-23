@@ -1,0 +1,126 @@
+use @vesper-std/bytes::views::{ends_with, find};
+use @vesper-std/env::{os, os_linux};
+use @vesper-std/fs::{IoError, exists, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::scratch_parent;
+use self::commands::{build, exited, invoke, join, rejected, words};
+
+const ACCEPT: Str = "tests/fixtures/capability_verifiers/accept";
+const REJECT: Str = "tests/fixtures/capability_verifiers/reject";
+const EFFECTS: Str = "tests/fixtures/capability_effects/accept";
+const SOURCE: Str = ".ves";
+const SELECT: Str = "consttime_select.ves";
+const REALTIME: Str = "realtime_fmod.ves";
+const VERIFIED: Str = "emitted function(s): const-time";
+const UNKNOWN_CALLEE: Str = "error[realtime/rt-unknown-callee]";
+const DIFFERS: Str = "capability run/jit discrepancy in ";
+
+fn agrees(in compiler: Str, in dir: Str, in repo: Str, in file: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let run = words(in "run", in file);
+    let jit = words(in "jit", in file);
+    let evaluated = match invoke(in compiler, in dir, in repo, in run.as_slice()) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let compiled = match invoke(in compiler, in dir, in repo, in jit.as_slice()) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    exited(in evaluated, 0)
+        && exited(in compiled, 0)
+        && evaluated.stdout_bytes.as_slice().eq(in compiled.stdout_bytes.as_slice())
+}
+
+fn directory(in compiler: Str, in dir: Str, in repo: Str, in suite: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let location = join(in repo, in suite);
+    let listing = list_dir(in location.as_str());
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in listing) {
+        let name = match entry_path(in listing, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if ends_with(in name.as_bytes(), in SOURCE.as_bytes()) {
+            let file = join(in location.as_str(), in name.as_str());
+            if !agrees(in compiler, in dir, in repo, in file.as_str()) {
+                write_stderr(in DIFFERS.as_bytes());
+                write_stderr(in file.as_bytes());
+                write_stderr(in "\n".as_bytes());
+                return false;
+            }
+            count = count +% 1;
+        }
+    }
+    count != 0
+}
+
+fn verified_build(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let accepted = join(in repo, in ACCEPT);
+    let select = join(in accepted.as_str(), in SELECT);
+    let exe = join(in dir, in "ct");
+    let out_ok = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in select.as_str(),
+        in exe.as_str(),
+        in "",
+        false,
+    ) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if !exited(in out_ok, 0)
+        || find(in out_ok.stderr_bytes.as_slice(), in VERIFIED.as_bytes()).is_none()
+    {
+        return false;
+    }
+    let status = match invoke(in exe.as_str(), in dir, in repo, in "".as_bytes()) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let refused = join(in repo, in REJECT);
+    let fmod = join(in refused.as_str(), in REALTIME);
+    let denied = join(in dir, in "rt");
+    let out_bad = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in fmod.as_str(),
+        in denied.as_str(),
+        in "",
+        false,
+    ) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    exited(in status, 0) && rejected(in out_bad, in UNKNOWN_CALLEE) && !exists(in denied.as_str())
+}
+
+fn suite(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    directory(in compiler, in dir, in repo, in ACCEPT)
+        && directory(in compiler, in dir, in repo, in EFFECTS)
+        && directory(in compiler, in dir, in repo, in REJECT)
+        && (os() != os_linux() || verified_build(in compiler, in dir, in repo))
+        && self::measurement::check(in compiler, in dir, in repo)
+        && self::windows::check(in compiler, in dir, in repo)
+}
+
+pub fn live(in compiler: Str, in repo: Str) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let scratch = match open(in scratch_parent().as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let passed = handle Fail[IoError] in {
+        suite(in compiler, in path(in scratch).as_str(), in repo)
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && passed
+}

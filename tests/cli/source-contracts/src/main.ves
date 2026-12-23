@@ -1,0 +1,200 @@
+// Source obligations cover alias constraints, strong updates, clocks,
+// postconditions, option payloads and loops. The check and run rows also
+// distinguish a refutation (E1599) from a checker refusal.
+use @vesper-std/bytes::views::{ends_with, last_segment_start};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, exists, write_stderr};
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    run,
+    set_env,
+    start_piped,
+    write_bytes,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::replay_all;
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+const CONTRACT_COMMANDS: u64 = 82;
+const PROOF_OVERRIDE: Str = "VESPER_CONTRACT_PROOF";
+const TOOL: Str = "vesper-proof";
+const TOOL_EXE: Str = "vesper-proof.exe";
+const TMPDIR: Str = "TMPDIR";
+const TEMP: Str = "TEMP";
+const DEFAULT_TEMP: Str = "/tmp";
+const PATH: Str = "PATH";
+const PACKAGE: Str = "packages/vesper-tool-proof";
+const BUILD: Str = "build";
+const OUTPUT: Str = "-o";
+const SLASH: Str = "/";
+const BACKSLASH: Str = "\\";
+// On a cold build the native verifier compiles its complete solver graph.
+const BUILD_MS: u64 = 10800000;
+const PROOF_MS: u64 = 30000;
+const PLAIN: Str = "fn yes() -> bool {true}\n";
+const VERIFIED: Str = "fn yes() -> bool\nensures result {true}\n";
+const ERASED: Str = "fn yes() -> bool\n               {true}\n";
+const REFUTED: Str = "fn yes() -> bool\nensures result {false}\n";
+const REASON: Str = "proof obligation refuted";
+const REJECTED: i64 = 1;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILED: u64 = 1;
+
+fn stream(in tool: Str, in repo: Str, in source: Str, in expected: Str, verified: bool) -> bool
+    eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: PROOF_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let command = match prepare(in tool, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut proc = match start_piped(sink command) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let sent = source.as_bytes().is_empty()
+        || write_bytes(inout proc, in source.as_bytes(), PROOF_MS) == Result::Ok(());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(code) => code,
+        _ => return false,
+    };
+    if !sent || output.truncated || !status.exited {
+        return false;
+    }
+    if verified {
+        return status.code == 0 && output.stdout_bytes.as_slice().eq(in expected.as_bytes());
+    }
+    status.code == REJECTED && ends_with(in output.stdout_bytes.as_slice(), in expected.as_bytes())
+}
+
+fn proof_cases(in tool: Str, in repo: Str) -> bool eff [Ffi[StdProcess]] {
+    ERASED.as_bytes().len() == VERIFIED.as_bytes().len()
+        && stream(in tool, in repo, in "", in "", true)
+        && stream(in tool, in repo, in PLAIN, in PLAIN, true)
+        && stream(in tool, in repo, in VERIFIED, in ERASED, true)
+        && stream(in tool, in repo, in REFUTED, in REASON, false)
+}
+
+fn build_tool(in compiler: Str, in repo: Str, in to: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: BUILD_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut cmd = match prepare(in compiler, in repo, limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return false,
+    };
+    let path_ok = match var(in PATH) {
+        Option::Some(value) => set_env(inout cmd, in PATH, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    };
+    if !path_ok
+        || add_arg(inout cmd, in BUILD) != Result::Ok(())
+        || add_arg(inout cmd, in PACKAGE) != Result::Ok(())
+        || add_arg(inout cmd, in OUTPUT) != Result::Ok(())
+        || add_arg(inout cmd, in to) != Result::Ok(())
+    {
+        discard(sink cmd);
+        return false;
+    }
+    let result = match run(sink cmd) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        if status.exited && status.code == 0 && !result.truncated {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in result.stderr_bytes.as_slice());
+        false
+    } with {
+        return reported => reported,
+        raise(_, _) => false,
+    }
+}
+
+// An explicit test tool must work on its own. Otherwise use the sibling
+// executable or build the package in an isolated directory.
+fn proof_tool(in compiler: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if let Option::Some(tool) = var(in PROOF_OVERRIDE) {
+        return !tool.is_empty()
+            && exists(in tool.as_str())
+            && proof_cases(in tool.as_str(), in repo);
+    }
+    let bytes = compiler.as_bytes();
+    let pos = last_segment_start(in bytes, in SLASH.as_bytes());
+    let back = last_segment_start(in bytes, in BACKSLASH.as_bytes());
+    let start = if back > pos { back } else { pos };
+    let mut sibling = match String::from_utf8(in bytes[0..start]) {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    let name = if os() == os_windows() { TOOL_EXE } else { TOOL };
+    sibling.push_str(in name);
+    if exists(in sibling.as_str()) {
+        return proof_cases(in sibling.as_str(), in repo);
+    }
+    local_tool(in compiler, in repo, in name)
+}
+
+fn local_tool(in compiler: Str, in repo: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let key = if os() == os_windows() { TEMP } else { TMPDIR };
+    let parent = match var(in key) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut tmp = String::new();
+            tmp.push_str(in DEFAULT_TEMP);
+            tmp
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let ok = build_and_run(in compiler, in repo, in dir.as_str(), in name);
+    close(sink scratch) == Result::Ok(()) && ok
+}
+
+fn build_and_run(in compiler: Str, in repo: Str, in dir: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut tool = String::new();
+    tool.push_str(in dir);
+    tool.push_str(in SLASH);
+    tool.push_str(in name);
+    build_tool(in compiler, in repo, in tool.as_str()) && proof_cases(in tool.as_str(), in repo)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let repo = match var(in REPOSITORY) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let contracts = replay_all(
+        in compiler.as_str(),
+        in repo.as_str(),
+        include_str("data/contracts.calls").as_bytes(),
+        CONTRACT_COMMANDS,
+    );
+    // Compare stdin and stdout for empty input,
+    // plain source, length-preserving erasure and a refuted obligation.
+    let proof = proof_tool(in compiler.as_str(), in repo.as_str());
+    if contracts && proof { 0 } else { FAILED }
+}

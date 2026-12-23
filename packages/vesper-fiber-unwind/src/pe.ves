@@ -1,0 +1,299 @@
+//! Windows x64 `RUNTIME_FUNCTION` records and their `UNWIND_INFO` programs,
+//! interpreted over the stack copy: `RtlVirtualUnwind` would read the stack at
+//! its old address, which the thread no longer has.
+
+use self::abi::{
+    ABI_WINDOWS_X64,
+    NO_REGISTER,
+    WORD_BYTES,
+    X86_R12,
+    X86_R13,
+    X86_R14,
+    X86_R15,
+    X86_RBP,
+    X86_RBX,
+    X86_RDI,
+    X86_RSI,
+    X86_XMM0,
+    XMM_BYTES,
+    register_index,
+};
+use self::cfi::Section;
+use self::cursor::{Caller, Cursor, check_cfa, load_register, load_word, no_caller};
+use self::error::{ERROR_CFI, ERROR_UNSUPPORTED, UnwindError, unwind_error};
+use self::read::{read_u16, read_u32, read_u8, reader, reader_ok};
+use self::regs::{Registers, register_known, register_low, registers_copy};
+use self::stack::Stack;
+
+const FUNCTION_BYTES: u64 = 12;
+const AT_END: u64 = 4;
+const AT_UNWIND: u64 = 8;
+const HEADER: u64 = 4;
+const CODE_BYTES: u64 = 2;
+const AT_CODE_COUNT: u64 = 2;
+const AT_FRAME_INFO: u64 = 3;
+const NIBBLE: u64 = 16;
+const VERSIONS: u64 = 8;
+const VERSION_ORIGINAL: u64 = 1;
+const VERSION_EPILOGS: u64 = 2;
+const CHAIN_INFO: u64 = 32;
+const MAX_CHAIN: u64 = 32;
+const FRAME_SCALE: u64 = 16;
+const WORD32_BITS: u64 = 65536;
+const PUSH_NONVOL: u64 = 0;
+const ALLOC_LARGE: u64 = 1;
+const ALLOC_SMALL: u64 = 2;
+const SET_FPREG: u64 = 3;
+const SAVE_NONVOL: u64 = 4;
+const SAVE_NONVOL_FAR: u64 = 5;
+const EPILOG: u64 = 6;
+const SAVE_XMM128: u64 = 8;
+const SAVE_XMM128_FAR: u64 = 9;
+const PUSH_MACHFRAME: u64 = 10;
+const WITH_ERROR_CODE: u64 = 1;
+// RIP, CS and EFLAGS precede the interrupted stack pointer.
+const MACHINE_RSP_OFFSET: u64 = 24;
+
+/// The x86-64 hardware number of a register Windows preserves, as its DWARF
+/// number.
+fn nonvolatile(number: u64) -> u64 {
+    match number {
+        3 => X86_RBX,
+        5 => X86_RBP,
+        6 => X86_RSI,
+        7 => X86_RDI,
+        12 => X86_R12,
+        13 => X86_R13,
+        14 => X86_R14,
+        15 => X86_R15,
+        _ => NO_REGISTER,
+    }
+}
+
+fn bad(frame: u64) -> UnwindError {
+    unwind_error(ERROR_CFI, frame, 0)
+}
+
+fn byte(in section: Section, at: u64, inout ok: bool) -> u64 {
+    match section.bytes.try_get(at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => {
+            ok = false;
+            0
+        },
+    }
+}
+
+fn number(in section: Section, at: u64, width: u64, inout ok: bool) -> u64 {
+    let mut value = 0u64;
+    let mut scale = 1u64;
+    for i in 0..width {
+        value = value +% byte(in section, at +% i, inout ok) *% scale;
+        scale = scale *% 256;
+    }
+    value
+}
+
+/// The offset in `functions` of the record that covers `pc`, an offset from the
+/// image base.
+fn record_of(in functions: Section, pc: u64) -> Option[u64] {
+    let mut ok = true;
+    for i in 0..(functions.bytes.len() / FUNCTION_BYTES) {
+        let at = i *% FUNCTION_BYTES;
+        if number(in functions, at, 4, inout ok) <= pc
+            && pc < number(in functions, at +% AT_END, 4, inout ok)
+        {
+            return Option::Some(at);
+        }
+    }
+    Option::None
+}
+
+/// The caller of the frame at `cursor`, whose program counter is `address`, in
+/// the image at `base` with the function table `functions` and the unwind info
+/// in `data`.
+pub fn pe_step(
+    base: u64,
+    in functions: Section,
+    in data: Section,
+    address: u64,
+    in cursor: Cursor,
+    in stack: Stack,
+) -> Result[Caller, UnwindError] {
+    let frame = cursor.index;
+    if address < base {
+        return Result::Err(bad(frame));
+    }
+    let pc = address -% base;
+    let found = match record_of(in functions, pc) {
+        Option::Some(at) => at,
+        Option::None => return Result::Ok(no_caller(ABI_WINDOWS_X64)),
+    };
+    let mut ok = true;
+    // The record in hand: the function's, or one its info chains to.
+    let mut begin = number(in functions, found, 4, inout ok);
+    let mut info_at = number(in functions, found +% AT_UNWIND, 4, inout ok);
+    let mut sp = cursor.sp;
+    let mut registers = registers_copy(in cursor.registers);
+    for _ in 0..MAX_CHAIN {
+        let unwind_address = base +% info_at;
+        if unwind_address < data.address {
+            return Result::Err(bad(frame));
+        }
+        let info = unwind_address -% data.address;
+        let header = byte(in data, info, inout ok);
+        let version = header % VERSIONS;
+        if !ok || (version != VERSION_ORIGINAL && version != VERSION_EPILOGS) {
+            return Result::Err(bad(frame));
+        }
+        let count = byte(in data, info +% AT_CODE_COUNT, inout ok);
+        let codes = info +% HEADER;
+        if !ok || codes +% count *% CODE_BYTES > data.bytes.len() {
+            return Result::Err(bad(frame));
+        }
+        let mut index = 0u64;
+        while index < count {
+            let prolog_offset = byte(in data, codes +% index *% CODE_BYTES, inout ok);
+            let second = byte(in data, codes +% index *% CODE_BYTES +% 1, inout ok);
+            index = index +% 1;
+            let op = second % NIBBLE;
+            let detail = second / NIBBLE;
+            // The operand slots the operation takes.
+            let mut slots = 0u64;
+            let mut scale = 1u64;
+            let mut offset = 0u64;
+            if op == ALLOC_LARGE && detail == 0 {
+                slots = 1;
+                scale = WORD_BYTES;
+            } else if op == ALLOC_LARGE && detail == 1 {
+                slots = 2;
+            } else if op == SAVE_NONVOL {
+                slots = 1;
+                scale = WORD_BYTES;
+            } else if op == SAVE_XMM128 {
+                slots = 1;
+                scale = XMM_BYTES;
+            } else if op == SAVE_NONVOL_FAR || op == SAVE_XMM128_FAR {
+                slots = 2;
+            } else if op == ALLOC_SMALL {
+                offset = (detail +% 1) *% WORD_BYTES;
+            } else if op == EPILOG && version == VERSION_EPILOGS {
+                // A walk stands at suspended call sites, past every prolog and
+                // before every epilog.
+                continue;
+            } else if op == PUSH_MACHFRAME && detail <= WITH_ERROR_CODE {
+                offset = detail *% WORD_BYTES;
+            } else if op != PUSH_NONVOL && op != SET_FPREG {
+                return Result::Err(unwind_error(ERROR_UNSUPPORTED, frame, op));
+            }
+            if slots != 0 {
+                if index +% slots > count {
+                    return Result::Err(bad(frame));
+                }
+                let at = codes +% index *% CODE_BYTES;
+                offset = number(in data, at, CODE_BYTES, inout ok);
+                if slots == 2 {
+                    offset = offset
+                        +% number(in data, at +% CODE_BYTES, CODE_BYTES, inout ok) *% WORD32_BITS;
+                }
+                offset = offset *% scale;
+                index = index +% slots;
+            }
+            // An operation the prolog had not reached changed nothing.
+            if pc -% begin < prolog_offset {
+                continue;
+            }
+            if op == PUSH_MACHFRAME {
+                let rip = sp +% offset;
+                let return_address = match load_word(in stack, rip, frame) {
+                    Result::Ok(value) => value,
+                    Result::Err(error) => return Result::Err(error),
+                };
+                let cfa = match load_word(in stack, rip +% MACHINE_RSP_OFFSET, frame) {
+                    Result::Ok(value) => value,
+                    Result::Err(error) => return Result::Err(error),
+                };
+                match check_cfa(in stack, cursor.sp, cfa, frame) {
+                    Result::Ok(_) => {},
+                    Result::Err(error) => return Result::Err(error),
+                }
+                return Result::Ok(Caller {
+                    found: true,
+                    start: base +% begin,
+                    pc: return_address,
+                    cfa,
+                    registers,
+                });
+            } else if op == ALLOC_LARGE || op == ALLOC_SMALL {
+                sp = sp +% offset;
+            } else if op == SET_FPREG {
+                let info_byte = byte(in data, info +% AT_FRAME_INFO, inout ok);
+                let register = register_index(ABI_WINDOWS_X64, nonvolatile(info_byte % NIBBLE));
+                if register == NO_REGISTER || !register_known(in registers, register) {
+                    return Result::Err(bad(frame));
+                }
+                let value = register_low(in registers, register);
+                let scaled = info_byte / NIBBLE *% FRAME_SCALE;
+                if value < scaled {
+                    return Result::Err(bad(frame));
+                }
+                sp = value -% scaled;
+            } else {
+                let xmm = op == SAVE_XMM128 || op == SAVE_XMM128_FAR;
+                let dwarf = if xmm {
+                    X86_XMM0 +% detail
+                } else {
+                    nonvolatile(detail)
+                };
+                if dwarf == NO_REGISTER {
+                    return Result::Err(bad(frame));
+                }
+                let register = register_index(ABI_WINDOWS_X64, dwarf);
+                // xmm0 to xmm5 are volatile: nothing to recover.
+                if register != NO_REGISTER {
+                    match load_register(
+                        inout registers,
+                        ABI_WINDOWS_X64,
+                        register,
+                        in stack,
+                        sp +% offset,
+                        frame,
+                    ) {
+                        Result::Ok(_) => {},
+                        Result::Err(error) => return Result::Err(error),
+                    }
+                }
+                if op == PUSH_NONVOL {
+                    sp = sp +% WORD_BYTES;
+                }
+            }
+        }
+        if !ok {
+            return Result::Err(bad(frame));
+        }
+        if header / CHAIN_INFO % 2 == 0 {
+            let return_address = match load_word(in stack, sp, frame) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            };
+            return Result::Ok(Caller {
+                found: true,
+                start: base +% begin,
+                pc: return_address,
+                cfa: sp +% WORD_BYTES,
+                registers,
+            });
+        }
+        // The chained record follows the codes, padded to an even count.
+        let next = info +% HEADER +% (count +% 1) / 2 *% 2 *% CODE_BYTES;
+        if next +% FUNCTION_BYTES > data.bytes.len() {
+            return Result::Err(bad(frame));
+        }
+        begin = number(in data, next, 4, inout ok);
+        info_at = number(in data, next +% AT_UNWIND, 4, inout ok);
+        if begin > pc {
+            return Result::Err(bad(frame));
+        }
+    }
+    Result::Err(bad(frame))
+}

@@ -1,6 +1,5 @@
-use self::graph::{Edge, at, tree};
+use self::graph::{Edge, parent_edge, reaches, tree};
 
-const ABSENT: u64 = 18446744073709551615;
 const WRITE_WRITE: u64 = 0;
 const WRITE_READ: u64 = 1;
 const READ_WRITE: u64 = 2;
@@ -75,7 +74,7 @@ pub fn check(
             }
             match ops.try_get(i) {
                 Option::Some(MicroOp::Append(key, value)) => {
-                    if writer_of(in writers.as_slice(), key, value) != ABSENT {
+                    if writer_of(in writers.as_slice(), key, value).is_some() {
                         return ElleVerdict::DuplicateAppend(key, value);
                     }
                     writers.push(Writer { key, value, txn: index, op: i });
@@ -104,27 +103,20 @@ pub fn check(
                 break;
             }
             if let Option::Some(MicroOp::Read(key, first, length)) = ops.try_get(i) {
-                let verdict = read_dependencies(
+                let failure = read_dependencies(
                     inout edges,
                     in writers.as_slice(),
                     in observed[first..(first +% length)],
                     key,
                     index,
+                    txn.id,
                     i,
                 );
-                let incompatible = match verdict {
-                    ElleVerdict::IncompatibleRead(_, _) => true,
-                    _ => false,
-                };
-                if incompatible {
-                    return ElleVerdict::IncompatibleRead(txn.id, key);
-                }
-                let valid = match verdict {
-                    ElleVerdict::Valid => true,
-                    _ => false,
-                };
-                if !valid {
-                    return verdict;
+                match failure {
+                    Option::Some(verdict) => {
+                        return verdict;
+                    },
+                    Option::None => {},
                 }
             }
             i = i +% 1;
@@ -143,15 +135,16 @@ pub fn check(
     detect_cycle(in txns, in edges.as_slice())
 }
 
-fn writer_of(in writers: Slice[Writer], key: u64, value: u64) -> u64 {
+// The writer that appended the value to the key, with its index.
+fn writer_of(in writers: Slice[Writer], key: u64, value: u64) -> Option[(u64, Writer)] {
     let mut index: u64 = 0;
     for writer in writers {
         if writer.key == key && writer.value == value {
-            return index;
+            return Option::Some((index, writer));
         }
         index = index +% 1;
     }
-    ABSENT
+    Option::None
 }
 
 fn add(inout edges: ChunkSeq[Edge], from: u64, to: u64, label: u64) {
@@ -160,27 +153,28 @@ fn add(inout edges: ChunkSeq[Edge], from: u64, to: u64, label: u64) {
     }
 }
 
+// The verdict against a read, or None when its values explain it.
 fn read_dependencies(
     inout edges: ChunkSeq[Edge],
     in writers: Slice[Writer],
     in values: Slice[u64],
     key: u64,
     reader: u64,
+    reader_id: u64,
     read_op: u64,
-) -> ElleVerdict {
+) -> Option[ElleVerdict] {
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(writers.len(), false);
     let mut previous: Option[Writer] = Option::None;
     for value in values {
-        let index = writer_of(in writers, key, value);
-        let writer = match writers.try_get(index) {
+        let (index, writer) = match writer_of(in writers, key, value) {
             Option::Some(found) => found,
-            Option::None => return ElleVerdict::UncommittedOrPhantomRead(key, value),
+            Option::None => return Option::Some(ElleVerdict::UncommittedOrPhantomRead(key, value)),
         };
         if seen.try_get(index) == Option::Some(true)
             || (writer.txn == reader && writer.op >= read_op)
         {
-            return ElleVerdict::IncompatibleRead(reader, key);
+            return Option::Some(ElleVerdict::IncompatibleRead(reader_id, key));
         }
         seen.try_set(index, true);
         match previous {
@@ -188,7 +182,7 @@ fn read_dependencies(
                 if (prior.txn == reader && writer.txn != reader)
                     || (prior.txn == writer.txn && prior.op >= writer.op)
                 {
-                    return ElleVerdict::IncompatibleRead(reader, key);
+                    return Option::Some(ElleVerdict::IncompatibleRead(reader_id, key));
                 }
                 add(inout edges, prior.txn, writer.txn, WRITE_WRITE);
             },
@@ -203,12 +197,12 @@ fn read_dependencies(
             if writer.txn != reader {
                 add(inout edges, reader, writer.txn, READ_WRITE);
             } else if writer.op < read_op {
-                return ElleVerdict::IncompatibleRead(reader, key);
+                return Option::Some(ElleVerdict::IncompatibleRead(reader_id, key));
             }
         }
         index = index +% 1;
     }
-    ElleVerdict::Valid
+    Option::None
 }
 
 fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdict {
@@ -220,7 +214,7 @@ fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdi
         let parents = tree(in edges, in all.as_slice(), start, true);
         let mut best = ChunkSeq::new[u64]();
         for first in edges {
-            if first.from == start && at(in parents.as_slice(), first.to) != ABSENT {
+            if first.from == start && reaches(in parents.as_slice(), first.to) {
                 let mut witness = ChunkSeq::new[u64]();
                 witness.push(txn.id);
                 let mut current = first.to;
@@ -233,7 +227,13 @@ fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdi
                             break;
                         },
                     }
-                    match edges.try_get(at(in parents.as_slice(), current)) {
+                    let index = match parent_edge(in parents.as_slice(), current) {
+                        Option::Some(found) => found,
+                        Option::None => {
+                            break;
+                        },
+                    };
+                    match edges.try_get(index) {
                         Option::Some(edge) => {
                             current = edge.to;
                         },
@@ -345,6 +345,26 @@ test {
         match check(in txns.as_slice(), in ops.as_slice(), in observed.as_slice()) {
             ElleVerdict::Valid => sees_own,
             ElleVerdict::IncompatibleRead(10, 2) => !sees_own,
+            _ => false,
+        }
+    }
+
+    fn test_elle_rejects_phantom_read() -> bool {
+        let mut txns = ChunkSeq::new[Transaction]();
+        txns.push(Transaction {
+            id: 10,
+            process: 0,
+            invoke_ns: 0,
+            commit_ns: 1,
+            first_op: 0,
+            op_count: 1,
+        });
+        let mut ops = ChunkSeq::new[MicroOp]();
+        ops.push(MicroOp::Read(2, 0, 1));
+        let mut observed = ChunkSeq::new[u64]();
+        observed.push(8);
+        match check(in txns.as_slice(), in ops.as_slice(), in observed.as_slice()) {
+            ElleVerdict::UncommittedOrPhantomRead(2, 8) => true,
             _ => false,
         }
     }

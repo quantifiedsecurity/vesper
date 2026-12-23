@@ -1,0 +1,112 @@
+//! Backtraces of the parked fibers of a `Fibers` host.
+
+use @vesper/fiber-abi::{
+    Fibers,
+    OK,
+    WORD_SAVED_SP,
+    WORD_STACK_TOP,
+    fiber_scheduler_extent,
+    fiber_scheduler_word,
+    fiber_stack_read,
+    fiber_word,
+};
+use self::error::{ERROR_TRUNCATED, UnwindError, unwind_error};
+use self::host::{FORMAT_MACH_O, FORMAT_PE};
+use self::stack::{Stack, stack_new};
+use self::table::Table;
+use self::walk::{Backtrace, unwind, unwind_across};
+
+const WORD_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+// The bytes of `pthread_attr_t`, rounded up.
+const ATTRIBUTE_BYTES: u64 = 128;
+
+/// The ABI of this machine's switch frames.
+pub fn host_abi() -> u64 { UnwindSys::FRAME_ABI }
+
+/// The top of the current thread's stack, or 0 when it is not known. A host that
+/// resumes fibers from a fiber passes that fiber's `WORD_STACK_TOP` instead.
+pub fn current_stack_top() -> u64 eff [Ffi[UnwindSys]] {
+    let mut base = 0u64;
+    let mut size = 0u64;
+    if UnwindSys::IMAGE_FORMAT == FORMAT_PE {
+        let _ = UnwindSys::GetCurrentThreadStackLimits(inout base, inout size);
+        // The second word is the high limit.
+        return size;
+    }
+    let thread = UnwindSys::pthread_self();
+    if UnwindSys::IMAGE_FORMAT == FORMAT_MACH_O {
+        return UnwindSys::pthread_get_stackaddr_np(thread);
+    }
+    let attributes = UnwindSys::calloc(1, ATTRIBUTE_BYTES);
+    if attributes == 0 {
+        return 0;
+    }
+    let mut top = 0u64;
+    if UnwindSys::pthread_getattr_np(thread, attributes) == 0 {
+        if UnwindSys::pthread_attr_getstack(attributes, inout base, inout size) == 0 {
+            top = base +% size;
+        }
+        let _ = UnwindSys::pthread_attr_destroy(attributes);
+    }
+    UnwindSys::free(attributes);
+    top
+}
+
+fn no_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+/// A copy of a parked fiber's saved stack, or `None` when it is not parked.
+pub fn fiber_stack(in fibers: Fibers, handle: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
+    let saved_sp = fiber_word(in fibers, handle, WORD_SAVED_SP);
+    let top = fiber_word(in fibers, handle, WORD_STACK_TOP);
+    if saved_sp == 0 || top <= saved_sp {
+        return Option::None;
+    }
+    let mut bytes = no_bytes();
+    for _ in 0..(top -% saved_sp) {
+        bytes.push(0);
+    }
+    if fiber_stack_read(in fibers, handle, inout bytes.as_slice_mut()) != OK {
+        return Option::None;
+    }
+    Option::Some(stack_new(saved_sp, top, in bytes.as_slice()))
+}
+
+/// The scheduler's stack as the last park of a fiber kept it, or `None` when
+/// `fiber_capture_scheduler` did not ask for it.
+pub fn scheduler_stack(in fibers: Fibers, handle: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
+    let (sp, length) = fiber_scheduler_extent(in fibers, handle);
+    if length == 0 {
+        return Option::None;
+    }
+    let mut bytes = no_bytes();
+    for index in 0..(length / WORD_BYTES) {
+        let mut word = fiber_scheduler_word(in fibers, handle, index *% WORD_BYTES);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(word % BYTE_RADIX));
+            word = word / BYTE_RADIX;
+        }
+    }
+    Option::Some(stack_new(sp, sp +% length, in bytes.as_slice()))
+}
+
+/// The backtrace of a parked fiber, continued into the scheduler that last
+/// resumed it when its stack was kept.
+pub fn fiber_backtrace(
+    in fibers: Fibers,
+    handle: u64,
+    in table: Table,
+    max_frames: u64,
+) -> Result[Backtrace, UnwindError] eff [Ffi[FiberSys]] {
+    let abi = host_abi();
+    let stack = match fiber_stack(in fibers, handle) {
+        Option::Some(found) => found,
+        Option::None => return Result::Err(unwind_error(ERROR_TRUNCATED, 0, 0)),
+    };
+    match scheduler_stack(in fibers, handle) {
+        Option::Some(scheduler) => unwind_across(in stack, in scheduler, abi, in table, max_frames),
+        Option::None => unwind(in stack, abi, in table, max_frames),
+    }
+}

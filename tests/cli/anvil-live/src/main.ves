@@ -24,13 +24,14 @@ use @vesper-test/live::{
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
 const REPLAY_TOOL: Str = "replay";
+const FUZZ_TOOL: Str = "fuzz";
 const SCRATCH_PARENT: Str = "/tmp";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 const NO_ENVIRONMENT: Str = "";
 const NO_INPUT: Str = "";
 // The tests, numbered in `run_test`.
-const TEST_COUNT: u64 = 4;
+const TEST_COUNT: u64 = 5;
 
 const MANIFEST_FILE: Str = "Loom.toml";
 const LIBRARY_FILE: Str = "src/lib.ves";
@@ -129,6 +130,23 @@ test {
     }
 }
 "#;
+
+// The fuzzer draws the `Arbitrary` argument from its tape; any non-empty log fails.
+const ARBITRARY_FILE: Str = "log.ves";
+const ARBITRARY_PROPERTY: Str = r#"
+@derive(Arbitrary)
+enum Record {
+    Put(u8),
+    Commit,
+}
+
+@fuzz_prop
+fn prop_log_stays_empty(in log: ChunkSeq[Record]) -> bool {
+    log.len() == 0
+}
+"#;
+const FUZZ_PROPERTY: Str = "fuzz log.ves --target prop_log_stays_empty";
+const SMALLEST_COUNTEREXAMPLE: Str = "prop_log_stays_empty([Put(0)])";
 
 // A failing property that always fails above a bound.
 const SMALL_PROPERTY: Str = r#"
@@ -466,6 +484,34 @@ fn capsule(in compiler: Str, in repo: Str, in dir: Str) -> bool
     passed
 }
 
+// A fuzz failure over an `Arbitrary` argument shrinks to the smallest value.
+fn arbitrary(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !(put(in dir, in ARBITRARY_FILE, in ARBITRARY_PROPERTY)
+        && check(build_tool(in compiler, in repo, in dir, in FUZZ_TOOL), in "the fuzz tool builds"))
+    {
+        return false;
+    }
+    match run_words(
+        in compiler,
+        in dir,
+        in FUZZ_PROPERTY,
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => check_output(
+            failed(in output)
+                && contains(
+                    in printed_text(in output).as_slice(),
+                    in SMALLEST_COUNTEREXAMPLE.as_bytes(),
+                ),
+            in "the failure shrinks to the smallest value",
+            in output,
+        ),
+        Option::None => check(false, in "fuzz: run"),
+    }
+}
+
 fn run_test(in compiler: Str, in repo: Str, in dir: Str, which: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     if which == 0 {
@@ -474,8 +520,10 @@ fn run_test(in compiler: Str, in repo: Str, in dir: Str, which: u64) -> bool
         package_cache(in compiler, in dir)
     } else if which == 2 {
         negative_cache(in compiler, in dir)
-    } else {
+    } else if which == 3 {
         capsule(in compiler, in repo, in dir)
+    } else {
+        arbitrary(in compiler, in repo, in dir)
     }
 }
 

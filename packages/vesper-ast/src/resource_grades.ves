@@ -38,6 +38,8 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::names::{
     ESCROW_MEM,
+    PULSE_ARMS,
+    PULSE_SCOPE,
     REAPER_GRADES,
     REGION_CHECKPOINT,
     REGION_COMMIT,
@@ -50,6 +52,7 @@ use @vesper/check-data::util::{inc, n32, w};
 use self::contracts::{Problem, RECEIVER, Reason, failure, finish_list, spells};
 use self::generators::{
     EX_ASSIGN,
+    EX_CLOSURE,
     EX_FOR,
     EX_HANDLE,
     EX_INDEX,
@@ -116,6 +119,15 @@ const OPTION_SOME: Str = "Option::Some";
 const RESULT_OK: Str = "Result::Ok";
 const RESULT_ERR: Str = "Result::Err";
 const TIME: Str = "ConstTime";
+// The meter of §5.3's `(work, span)` grade. It counts the same units as
+// `Fuel`, and it is the only meter that takes a pair.
+const PULSE: Str = "Pulse";
+// A package build spells an imported name with its module's path, so the meter
+// beside `use @vesper-std/core::pulse::Pulse` ends like this.
+const MODULE_PULSE: Str = "__Pulse";
+const WORK_SPAN_WORDS: u64 = 2;
+const WORK_BOUND: u64 = 0;
+const SPAN_BOUND: u64 = 1;
 const WRAPPING_PREFIX: Str = "wrapping_";
 const WIDEN_PREFIX: Str = "widen_";
 const BIT_PREFIX: Str = "bit_";
@@ -127,6 +139,8 @@ copy struct Grade {
     peak: bool,
     exact: bool,
     primitive: u64,
+    // Measure the longest path, not the total: the arms of a fork overlap.
+    span: bool,
 }
 
 copy struct Scope {
@@ -301,12 +315,43 @@ fn quarantine(in a: Ast, name: u32) -> bool {
     false
 }
 
-fn ceiling(in a: Ast, inout p: Proof, params: u32, t: TypeNode) -> Option[Cost] {
+fn pulse_meter(in a: Ast, name: u32) -> bool {
+    if spells(in a, name, in PULSE) {
+        return true;
+    }
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(name), inout text);
+    ends(in text.as_str(), in MODULE_PULSE)
+}
+
+fn bound_expr(in a: Ast, t: TypeNode) -> Option[u32] {
     let operand = type_at(in a, list_at(in a, t.b, 0));
     if operand.kind != TYPE_PART_I_EXPR {
         return Option::None;
     }
-    term(in a, inout p, params, operand.a, 0)
+    Option::Some(operand.a)
+}
+
+// The `(work, span)` form of a bound.
+fn work_span_bound(in a: Ast, t: TypeNode) -> bool {
+    if t.b == 0 {
+        return false;
+    }
+    let Option::Some(id) = bound_expr(in a, t) else {
+        return false;
+    };
+    let e = expr_at(in a, id);
+    e.kind == EX_TUPLE && list_len(in a, e.a) == WORK_SPAN_WORDS
+}
+
+// A scalar bound covers both measures, since no path is longer than the total.
+fn ceiling(in a: Ast, inout p: Proof, params: u32, t: TypeNode, span: bool) -> Option[Cost] {
+    let mut id = bound_expr(in a, t)?;
+    if work_span_bound(in a, t) {
+        let part = if span { SPAN_BOUND } else { WORK_BOUND };
+        id = list_at(in a, expr_at(in a, id).a, part);
+    }
+    term(in a, inout p, params, id, 0)
 }
 
 fn starts(in text: Str, in prefix: Str) -> bool {
@@ -315,6 +360,19 @@ fn starts(in text: Str, in prefix: Str) -> bool {
     }
     for i in 0..prefix.len() {
         if text.as_bytes().try_get(i) != prefix.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends(in text: Str, in suffix: Str) -> bool {
+    if text.len() < suffix.len() {
+        return false;
+    }
+    let from = text.len() -% suffix.len();
+    for i in 0..suffix.len() {
+        if text.as_bytes().try_get(from +% i) != suffix.as_bytes().try_get(i) {
             return false;
         }
     }
@@ -697,7 +755,7 @@ fn instantiate_summary(
                 // label's ceiling covers only its own region, so keep the inferred
                 // total rather than letting one label's ceiling replace it.
                 if same_label && !spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
-                    summary = ceiling(in a, inout p, f.params, t)?;
+                    summary = ceiling(in a, inout p, f.params, t, g.span)?;
                 }
             }
         }
@@ -807,6 +865,31 @@ fn cost_call(
     Option::None
 }
 
+// The two arms of the standard library's `Pulse::scope` run side by side: work
+// adds them and span takes the longer one. A stack meter does not follow them.
+fn fork_cost(in a: Ast, inout p: Proof, scope: Scope, args: u32, depth: u64) -> Option[Cost] {
+    if scope.meter.peak || list_len(in a, args) != PULSE_ARMS {
+        return Option::None;
+    }
+    let mut total = constant(0);
+    for i in 0..PULSE_ARMS {
+        let arg = a.args.at(w(list_at(in a, args, i)))?;
+        let arm = expr_at(in a, arg.expr);
+        if arm.kind != EX_CLOSURE || list_len(in a, arm.a) != 0 {
+            return Option::None;
+        }
+        let mut inner = scope;
+        inner.decreasing = none();
+        let part = cost(in a, inout p, inner, arm.e, depth)?;
+        total = if scope.meter.span {
+            join(inout p, total, part)?
+        } else {
+            add(inout p, total, part)?
+        };
+    }
+    Option::Some(total)
+}
+
 fn labeled_call(in a: Ast, in p: Proof, scope: Scope, field: ExprNode, args: u32) -> Option[Cost] {
     let receiver = expr_at(in a, field.a);
     if receiver.kind != EX_NAME || is_local(in a, in p, scope, receiver.a) {
@@ -895,7 +978,8 @@ fn handle_cost(in a: Ast, inout p: Proof, frame: Scope, e: ExprNode, next: u64) 
         label: effect.label,
         primitive: 0,
         peak: false,
-        exact: scope.meter.exact
+        exact: scope.meter.exact,
+        span: scope.meter.span
     };
     let count = match cost(in a, inout p, counter, e.d, next) {
         Option::Some(v) => v,
@@ -995,6 +1079,12 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     }
     if e.kind == EX_CALL {
         let callee = expr_at(in a, e.a);
+        if callee.kind == EX_NAME
+            && !is_local(in a, in p, scope, callee.a)
+            && spells(in a, callee.a, in PULSE_SCOPE)
+        {
+            return fork_cost(in a, inout p, scope, e.c, next);
+        }
         let mut total = if callee.kind == EX_NAME {
             cost_call(in a, inout p, scope, callee.a, e.b, e.c, next)?
         } else if callee.kind == EX_FIELD {
@@ -1202,6 +1292,7 @@ fn builtin_meter(in a: Ast, name: u32) -> bool {
         && !spells(in a, name, in REGION)
         && !spells(in a, name, in FUEL)
         && !spells(in a, name, in TIME)
+        && !pulse_meter(in a, name)
     {
         return false;
     }
@@ -1231,23 +1322,41 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
     {
         return failure(Reason::InvalidGrade, f.start, f.end);
     }
-    let g = Grade {
+    let pair = work_span_bound(in a, t);
+    if pair && (!pulse_meter(in a, entry.name) || exact) {
+        return failure(Reason::InvalidGrade, f.start, f.end);
+    }
+    let mut g = Grade {
         effect: entry.name,
         label: entry.label,
         peak,
         exact,
-        primitive: if time || spells(in a, entry.name, in FUEL) {
+        primitive: if time
+            || spells(in a, entry.name, in FUEL)
+            || (builtin_meter(in a, entry.name) && pulse_meter(in a, entry.name))
+        {
             1
         } else {
             0
-        }
+        },
+        span: false
     };
+    let problem = admit(in a, f, g, t);
+    if problem.is_some() || !pair {
+        return problem;
+    }
+    g.span = true;
+    admit(in a, f, g, t)
+}
+
+// Infer one measure of `f` under `g` and hold it to the declared bound.
+fn admit(in a: Ast, f: FnNode, g: Grade, t: TypeNode) -> Option[Problem] {
     let inferred = spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME);
     let mut p = proof();
     let limit = if inferred {
         constant(0)
     } else {
-        match ceiling(in a, inout p, f.params, t) {
+        match ceiling(in a, inout p, f.params, t, g.span) {
             Option::Some(x) => x,
             Option::None => return failure(Reason::Bound, f.start, f.end),
         }
@@ -1257,7 +1366,7 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
         Option::None => return failure(Reason::Cost, f.start, f.end),
     };
     if !inferred {
-        let admitted = if exact {
+        let admitted = if g.exact {
             same_cost(in p, observed, limit)
         } else {
             match excess(in a, in p, f.params, observed, limit) {

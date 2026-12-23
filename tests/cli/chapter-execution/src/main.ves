@@ -1,0 +1,484 @@
+// Chapter 3 erasure, chapter 7 folds and dispatch, and wide integer code generation.
+use @vesper-std/bytes::read_u32_le;
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, exists, read, remove_file, write, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const COMPILER: Str = "VESPER";
+const REPO: Str = "VESPER_REPO";
+const TMPDIR: Str = "TMPDIR";
+const WINDOWS_TEMP: Str = "TEMP";
+const DEFAULT_TEMP: Str = "/tmp";
+const PATH: Str = "PATH";
+const BUILD_UI: Str = "VESPER_BUILD_UI";
+const SIMPLE: Str = "simple";
+const SOURCE: Str = "program.ves";
+const COLLECTIONS_DRIVER: Str = "tests/fixtures/closure_modes_driver";
+const EXE: Str = "program.exe";
+const COMPONENT: Str = "program.wasm";
+const COMPONENT_MAGIC: Str = "\0asm";
+const COMPONENT_VERSION: u32 = 0x0001000d;
+const HEADER_BYTES: u64 = 8;
+const BUILD: Str = "build";
+const TARGET: Str = "--target";
+const WASM: Str = "wasm32-wasip2";
+const EMIT: Str = "emit";
+const EMIT_KIND: Str = "--emit";
+const CLIF: Str = "clif";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const RUN: Str = "run";
+const OUTPUT: Str = "-o";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FAILURE: u64 = 1;
+const REFUSAL: i64 = 1;
+const ANSWER: i64 = 42;
+const DIGEST_ANSWER: i64 = 93;
+const EXPECTED_ANSWER: Str = "42\n";
+const EXPECTED_DIGEST: Str = "93\n";
+const EXPECTED_PRODUCT: Str = "35\n";
+const CLEAN: Str = "[]\n";
+const DIGEST: Str = "tests/vesper/wide_integers/digest_of_every_operator.ves";
+const TEST_BLOCK: Str = "\ntest {";
+const ORIGINAL: Str = "fn g()";
+const RENAMED: Str = "fn unused_g()";
+const NEWLINE: Str = "\n";
+const CAPSULE_SEAL: Str = "Capsule::seal";
+const CAPSULE_OPEN: Str = "Capsule::open";
+const RELEASE: Str = "release_witness";
+const WITNESS: Str = "Witness";
+const F_HEADER: Str = "; f\n";
+const NEXT_FUNCTION: Str = "\n; ";
+const MULTIPLY_HIGH: Str = "umulhi";
+const FULL_PRODUCTS: u64 = 3;
+const ONE_WIDENED: u64 = 2;
+const BOTH_WIDENED: u64 = 1;
+const UNAVAILABLE: Str = "vesper: not yet in the Rust-free vesper (#2922)\n";
+const NO_LAYOUT: Str = "vesper: native layout is not defined for Capsule[LocalGraph]\n";
+const NO_VTABLE: Str = "vesper: typecheck: boxed trait objects require a backend with vtable support\n";
+const DIGEST_REFUSED: Str = "vesper: define_function: unsupported signature or control flow (declined at check 5) in definition 1 (digest)\n1 of 5 definitions refused\n";
+const MULTIPLY_REFUSED: Str = "vesper: define_function: unsupported signature or control flow (declined at check 5) in definition 0 (f)\n1 of 2 definitions refused\n";
+const ERROR: Str = "unexpected compiler response for\n";
+const MISMATCHED_COMPONENT: Str = "vesper: typecheck: E0200 expression does not match the callable signature at 2838..2865\n\n";
+const MISMATCHED_CALLABLE: Str = "vesper: E0200 expression does not match the callable signature at 2838..2865\n\n";
+
+copy enum Example {
+    Capsule,
+    Ghost,
+    Counter,
+    Linear,
+    Rows,
+    Affine,
+    Matrix,
+    Model,
+    Existential,
+    Static,
+    Digest,
+    Multiply,
+    WidenOne,
+    WidenBoth,
+    Collections,
+}
+
+copy enum Action {
+    Check,
+    Run,
+    Clif,
+    Build,
+    Component,
+}
+
+fn join(in dir: Str, in file: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in "/");
+    path.push_str(in file);
+    path
+}
+
+fn source(example: Example) -> Str {
+    match example {
+        Example::Capsule => include_str("data/capsule.golden"),
+        Example::Ghost => include_str("data/ghost.golden"),
+        Example::Counter => include_str("data/copy.golden"),
+        Example::Linear => include_str("data/linear.golden"),
+        Example::Rows => include_str("data/rows.golden"),
+        Example::Affine => include_str("data/affine.golden"),
+        Example::Matrix => include_str("data/matrix.golden"),
+        Example::Model => include_str("data/model.golden"),
+        Example::Existential => include_str("data/dyn.golden"),
+        Example::Static => include_str("data/static.golden"),
+        Example::Digest => include_str("data/digest.golden"),
+        Example::Multiply => include_str("data/generic.golden"),
+        Example::WidenOne => include_str("data/one.golden"),
+        Example::WidenBoth => include_str("data/two.golden"),
+        Example::Collections => COLLECTIONS_DRIVER,
+    }
+}
+
+// Keep the executable tied to the suite's actual digest implementation.
+fn stage(in repo: Str, in dir: Str, example: Example) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in dir, in SOURCE);
+    let body = source(example);
+    if example != Example::Digest {
+        write(in path.as_str(), in body.as_bytes());
+        return true;
+    }
+    let src = read(in join(in repo, in DIGEST).as_str());
+    let stop = match find(in src.as_slice(), in TEST_BLOCK.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let at = match find(in src[0..stop], in ORIGINAL.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in src[0..at]);
+    data.extend(in RENAMED.as_bytes());
+    data.extend(in src[(at +% ORIGINAL.as_bytes().len())..stop]);
+    data.extend(in NEWLINE.as_bytes());
+    data.extend(in body.as_bytes());
+    write(in path.as_str(), in data.as_slice());
+    true
+}
+
+fn argument(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    add_arg(inout spec, in text) == Result::Ok(())
+}
+
+fn arguments(inout spec.{process}: CommandSpec, in input: Str, action: Action) -> bool {
+    match action {
+        Action::Check =>
+            argument(inout spec, in CHECK)
+                && argument(inout spec, in input)
+                && argument(inout spec, in JSON),
+        Action::Run => argument(inout spec, in RUN) && argument(inout spec, in input),
+        Action::Clif =>
+            argument(inout spec, in EMIT)
+                && argument(inout spec, in input)
+                && argument(inout spec, in EMIT_KIND)
+                && argument(inout spec, in CLIF),
+        Action::Build =>
+            argument(inout spec, in BUILD)
+                && argument(inout spec, in input)
+                && argument(inout spec, in OUTPUT)
+                && argument(inout spec, in EXE),
+        Action::Component =>
+            argument(inout spec, in BUILD)
+                && argument(inout spec, in input)
+                && argument(inout spec, in TARGET)
+                && argument(inout spec, in WASM)
+                && argument(inout spec, in OUTPUT)
+                && argument(inout spec, in COMPONENT),
+    }
+}
+
+fn capture(sink spec: CommandSpec) -> Option[(i64, Captured)] eff [Ffi[StdProcess]] {
+    let answer = match run(sink spec) {
+        Result::Ok(answer) => answer,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = answer.completion {
+        if status.exited && !answer.truncated {
+            return Option::Some((status.code, answer));
+        }
+    }
+    Option::None
+}
+
+fn invoke(in compiler: Str, in dir: Str, in input: Str, action: Action) -> Option[(i64, Captured)]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    let path_ok = match var(in PATH) {
+        Option::Some(value) => set_env(inout spec, in PATH, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    };
+    if !path_ok
+        || set_env(inout spec, in BUILD_UI, in SIMPLE) != Result::Ok(())
+        || !arguments(inout spec, in input, action)
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    capture(sink spec)
+}
+
+fn execute(in path: Str, in dir: Str, expected: i64) -> bool eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let spec = match prepare(in path, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    match capture(sink spec) {
+        Option::Some((code, data)) =>
+            code == expected && data.stdout_bytes.is_empty() && data.stderr_bytes.is_empty(),
+        Option::None => false,
+    }
+}
+
+fn multiplication(example: Example) -> bool {
+    example == Example::Multiply || example == Example::WidenOne || example == Example::WidenBoth
+}
+
+// Count partial products only in f, without counting instructions in main.
+fn products(in output: Slice[u8]) -> u64 {
+    let start = match find(in output, in F_HEADER.as_bytes()) {
+        Option::Some(at) => at +% F_HEADER.as_bytes().len(),
+        Option::None => return 0,
+    };
+    let end = match find(in output[start..output.len()], in NEXT_FUNCTION.as_bytes()) {
+        Option::Some(at) => start +% at,
+        Option::None => output.len(),
+    };
+    let mut cursor = start;
+    let mut count: u64 = 0;
+    loop {
+        let offset = match find(in output[cursor..end], in MULTIPLY_HIGH.as_bytes()) {
+            Option::Some(at) => at,
+            Option::None => return count,
+        };
+        count = count +% 1;
+        cursor = cursor +% offset +% MULTIPLY_HIGH.as_bytes().len();
+    }
+}
+
+fn codegen(example: Example, in output: Slice[u8]) -> bool {
+    if output.is_empty() {
+        return false;
+    }
+    match example {
+        Example::Ghost =>
+            find(in output, in WITNESS.as_bytes()).is_none()
+                && find(in output, in RELEASE.as_bytes()).is_none(),
+        Example::Capsule =>
+            find(in output, in CAPSULE_SEAL.as_bytes()).is_none()
+                && find(in output, in CAPSULE_OPEN.as_bytes()).is_none(),
+        Example::Multiply => products(in output) == FULL_PRODUCTS,
+        Example::WidenOne => products(in output) == ONE_WIDENED,
+        Example::WidenBoth => products(in output) == BOTH_WIDENED,
+        _ => false,
+    }
+}
+
+// An unsupported command must leave stdout and its output path empty.
+// Each exception is tied to one command and the affected input programs.
+fn declined(example: Example, action: Action, in errors: Slice[u8]) -> bool {
+    // The native and Wasm drivers must compare callback access with
+    // direct collection access. The evaluator declines this package, and
+    // the other commands refuse it in the checker (#9264).
+    if example == Example::Collections {
+        return match action {
+            Action::Run => errors.eq(in UNAVAILABLE.as_bytes()),
+            Action::Component => errors.eq(in MISMATCHED_COMPONENT.as_bytes()),
+            _ => errors.eq(in MISMATCHED_CALLABLE.as_bytes()),
+        };
+    }
+    let fold = example == Example::Counter
+        || example == Example::Rows
+        || example == Example::Linear;
+    let checker = example == Example::Linear
+        || example == Example::Affine
+        || example == Example::Matrix
+        || example == Example::Existential;
+    match action {
+        Action::Check => checker && errors.eq(in UNAVAILABLE.as_bytes()),
+        Action::Run =>
+            (checker || fold || example == Example::Model || example == Example::Static)
+                && errors.eq(in UNAVAILABLE.as_bytes()),
+        Action::Component => example == Example::Existential && errors.eq(in NO_VTABLE.as_bytes()),
+        Action::Build =>
+            (example == Example::Digest && errors.eq(in DIGEST_REFUSED.as_bytes()))
+                || (example == Example::Capsule && errors.eq(in NO_LAYOUT.as_bytes()))
+                || (fold && errors.eq(in UNAVAILABLE.as_bytes())),
+        Action::Clif =>
+            (multiplication(example) && errors.eq(in MULTIPLY_REFUSED.as_bytes()))
+                || (example == Example::Capsule && errors.eq(in NO_LAYOUT.as_bytes())),
+    }
+}
+
+fn reports(example: Example, in stdout: Slice[u8]) -> bool {
+    if multiplication(example) {
+        return stdout.eq(in EXPECTED_PRODUCT.as_bytes());
+    }
+    if example == Example::Digest {
+        return stdout.eq(in EXPECTED_DIGEST.as_bytes());
+    }
+    stdout.eq(in EXPECTED_ANSWER.as_bytes())
+}
+
+fn inspect(in compiler: Str, in dir: Str, in input: Str, example: Example, action: Action) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let builds = action == Action::Component || action == Action::Build;
+    let file = if action == Action::Component {
+        COMPONENT
+    } else {
+        EXE
+    };
+    let artifact = join(in dir, in file);
+    if builds && exists(in artifact.as_str()) {
+        remove_file(in artifact.as_str());
+    }
+    let (status, response) = match invoke(in compiler, in dir, in input, action) {
+        Option::Some(pair) => pair,
+        Option::None => return false,
+    };
+    let stdout = response.stdout_bytes.as_slice();
+    let stderr = response.stderr_bytes.as_slice();
+    if status != 0 {
+        if status == REFUSAL
+            && stdout.is_empty()
+            && (!builds || !exists(in artifact.as_str()))
+            && declined(example, action, in stderr)
+        {
+            return true;
+        }
+        write_stderr(in stderr);
+        return false;
+    }
+    if !stderr.is_empty() {
+        write_stderr(in stderr);
+        return false;
+    }
+    match action {
+        Action::Check => stdout.eq(in CLEAN.as_bytes()),
+        Action::Run => reports(example, in stdout),
+        Action::Clif => codegen(example, in stdout),
+        Action::Build => {
+            let expected = if example == Example::Digest {
+                DIGEST_ANSWER
+            } else {
+                ANSWER
+            };
+            execute(in artifact.as_str(), in dir, expected)
+        },
+        Action::Component => {
+            let data = read(in artifact.as_str());
+            data.len() > HEADER_BYTES
+                && starts_with(in data.as_slice(), in COMPONENT_MAGIC.as_bytes())
+                && read_u32_le(in data.as_slice(), COMPONENT_MAGIC.as_bytes().len())
+                    == Option::Some(COMPONENT_VERSION)
+        },
+    }
+}
+
+fn exercise(in compiler: Str, in dir: Str, in input: Str, example: Example) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !inspect(in compiler, in dir, in input, example, Action::Check)
+        || !inspect(in compiler, in dir, in input, example, Action::Run)
+    {
+        return false;
+    }
+    let erased = example == Example::Capsule || example == Example::Ghost;
+    if (erased || multiplication(example))
+        && !inspect(in compiler, in dir, in input, example, Action::Clif)
+    {
+        return false;
+    }
+    let native = erased
+        || example == Example::Digest
+        || example == Example::Counter
+        || example == Example::Linear
+        || example == Example::Rows
+        || (example == Example::Collections && os() != os_windows());
+    if native && !inspect(in compiler, in dir, in input, example, Action::Build) {
+        return false;
+    }
+    // The matrix exercises check and run. Its source can unwind a live
+    // transaction across an abortable call, which precludes a component.
+    example == Example::Matrix || inspect(in compiler, in dir, in input, example, Action::Component)
+}
+
+fn sample(in compiler: Str, in repo: Str, in dir: Str, example: Example) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // The collection driver links the same arena and collection modules as
+    // the component probe, so both exercise the actual package dependencies.
+    let passed = if example == Example::Collections {
+        let pkg = join(in repo, in COLLECTIONS_DRIVER);
+        exercise(in compiler, in dir, in pkg.as_str(), example)
+    } else {
+        stage(in repo, in dir, example) && exercise(in compiler, in dir, in SOURCE, example)
+    };
+    if !passed {
+        write_stderr(in ERROR.as_bytes());
+        write_stderr(in source(example).as_bytes());
+        return false;
+    }
+    true
+}
+
+fn suite(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    sample(in compiler, in repo, in dir, Example::Capsule)
+        && sample(in compiler, in repo, in dir, Example::Ghost)
+        && sample(in compiler, in repo, in dir, Example::Counter)
+        && sample(in compiler, in repo, in dir, Example::Linear)
+        && sample(in compiler, in repo, in dir, Example::Rows)
+        && sample(in compiler, in repo, in dir, Example::Affine)
+        && sample(in compiler, in repo, in dir, Example::Matrix)
+        && sample(in compiler, in repo, in dir, Example::Model)
+        && sample(in compiler, in repo, in dir, Example::Existential)
+        && sample(in compiler, in repo, in dir, Example::Static)
+        && sample(in compiler, in repo, in dir, Example::Digest)
+        && sample(in compiler, in repo, in dir, Example::Multiply)
+        && sample(in compiler, in repo, in dir, Example::WidenOne)
+        && sample(in compiler, in repo, in dir, Example::WidenBoth)
+        && sample(in compiler, in repo, in dir, Example::Collections)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER) {
+        Option::Some(compiler) => compiler,
+        Option::None => return FAILURE,
+    };
+    let repo = match var(in REPO) {
+        Option::Some(repo) => repo,
+        Option::None => return FAILURE,
+    };
+    let key = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        TMPDIR
+    };
+    let parent = match var(in key) {
+        Option::Some(parent) => parent,
+        Option::None => {
+            let mut tmp = String::new();
+            tmp.push_str(in DEFAULT_TEMP);
+            tmp
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILURE,
+    };
+    let dir = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        suite(in compiler.as_str(), in repo.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILURE
+    }
+}

@@ -1,0 +1,2260 @@
+// @export abi 3
+//
+// The `.vsys` library `Blake3` is @vesper-std/hash-sys's (its manifest's
+// `[package] vsys`), provided in C by the package's `[package] objects`,
+// which the port harness archives with this port's object.
+//
+// @vesper/flux: the Z-set kernels and frontier, the accumulator that builds
+// sets from decoded records, the CDC batch decoder and the input log's frame
+// codec.
+//
+// A Z-set crosses the boundary as one flat sequence of cells: each row is
+// `width` i64 columns followed by its i64 weight (stride width + 1), rows
+// strictly ascending in lexicographic order, weights nonzero. Each result
+// sequence is the new set.
+//
+// Every kernel charges work to `budget`, the remaining work, updated in
+// place, and counts its `rows` limit over distinct rows in insertion order,
+// including rows whose weights later cancel. The kernels merge sorted inputs
+// or sort once, and find the first failing entry only when a limit is known
+// to fail.
+use @vesper/flux-ingestion::kernels::{
+    FluxFrontierError,
+    FluxZSetError,
+    consolidate_core as kernel_consolidate_core,
+    frontier_live_holds as kernel_frontier_live_holds,
+    frontier_acquire as kernel_frontier_acquire,
+    frontier_valid as kernel_frontier_valid,
+    frontier_advance as kernel_frontier_advance,
+    frontier_retire as kernel_frontier_retire,
+};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
+use @vesper/flux-compression::lz4::{decode_frame, encode_frame};
+use @vesper/flux-compression::snappy::{decode_snappy, encode_xerial};
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
+use @vesper/flux-records::{batch_frame, batch_head};
+use @vesper/flux-records::kafka_wire::{
+    decode_records as kw_dec_records,
+    encode_records as kw_enc_records,
+};
+use @vesper/flux-wire::KwErr as WireError;
+use @vesper/flux-wire::kafka_api::{
+    assignment,
+    parse_assignment,
+    req_add_offsets,
+    req_add_partitions,
+    req_api_versions,
+    req_create_topic,
+    req_delete_records,
+    req_end_txn,
+    req_fetch,
+    req_find_coordinator,
+    req_heartbeat,
+    req_init_producer,
+    req_join_group,
+    req_leave_group,
+    req_list_offsets,
+    req_metadata,
+    req_offset_fetch,
+    req_produce,
+    req_sasl_authenticate,
+    req_sasl_handshake,
+    req_sync_group,
+    req_txn_offset_commit,
+    resp_add_partitions,
+    resp_api_versions,
+    resp_code,
+    resp_create_topic,
+    resp_delete_records,
+    resp_fetch,
+    resp_find_coordinator,
+    resp_header,
+    resp_init_producer,
+    resp_join_group,
+    resp_lead_code,
+    resp_list_offsets,
+    resp_metadata,
+    resp_offset_errors,
+    resp_offset_fetch,
+    resp_produce,
+    resp_sasl_authenticate,
+    resp_sync_group,
+    subscription,
+};
+use self::acc::{ROWS_FULL, SUM_OVERFLOW, acc_finish, acc_insert, acc_new};
+use self::cdc::cdc_decode;
+use self::cdc_codec::{
+    cluster_bin_of_key,
+    cluster_decode_set,
+    cluster_encode_set,
+    cluster_layout_uniform_bins,
+    cluster_schedule_push_steps,
+    decode_cdc_header,
+    decode_group_record,
+    encode_cdc_header,
+    encode_cdc_value,
+    format_input_metadata,
+    format_progress_metadata,
+    hex_encode,
+    output_plan,
+    parse_input_metadata_bytes,
+    parse_progress_metadata,
+    recover_progress,
+    splitmix64_hash,
+};
+use self::circuit::{circuit_assemble, circuit_plan};
+use self::cluster_global::{decode_global_manifest, encode_global_manifest};
+use self::image::{identity, image_bytes, image_check, image_head, image_sets};
+use self::kernel_error::{frontier_error, zset_error};
+use self::log::{frame_bytes, frame_decode, frame_ok, header_bytes};
+pub use self::quarry_sink::{
+    RECORD_FINGERPRINT_AT,
+    RECORD_FINGERPRINT_END,
+    RECORD_GLOBAL_AT,
+    RECORD_GLOBAL_END,
+};
+use self::quarry_sink::{
+    sink_check_commit,
+    sink_decode_epoch,
+    sink_decode_output,
+    sink_decode_record,
+    sink_encode_epoch,
+    sink_encode_output,
+    sink_encode_record,
+    sink_outputs,
+    sink_scan_finish,
+    sink_scan_row,
+};
+use self::sort::sort_by_column;
+use self::spine::{batch_bytes, batch_read, fold_node, manifest_bytes, manifest_nodes, merge_tail};
+use self::util::{affordable, cell, cmp_rows, contains, push_row, word};
+use self::validate::{validate_cdc_policy, validate_count_rows, validate_source_offsets};
+use self::wide::{Acc, acc_add, acc_fits, acc_is_zero, acc_value, acc_zero, mul_fits};
+
+pub fn kw_zstd_encode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    zstd_encode(in src)
+}
+
+pub fn kw_zstd_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    zstd_decode(in src, limit)
+}
+
+pub fn kw_gzip_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    gzip_encode(in src)
+}
+
+pub fn kw_gzip_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    gzip_decode(in src, limit)
+}
+
+pub fn kw_snappy_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    encode_xerial(in src)
+}
+
+pub fn kw_snappy_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8]
+    eff [Fail[CompressionError]] {
+    decode_snappy(in src, limit)
+}
+
+pub fn kw_lz4_encode(in src: Slice[u8]) -> ChunkSeq[u8] {
+    encode_frame(in src)
+}
+
+pub fn kw_lz4_decode(in src: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fail[CompressionError]] {
+    decode_frame(in src, limit)
+}
+
+pub copy enum ZErr {
+    Work,
+    Rows,
+    Overflow,
+    Product,
+    Columns,
+    InputEntries,
+}
+
+// `Accumulator::new`: the width must fit the column limit.
+fn check_columns(width: u64, max_columns: u64) eff [Fail[ZErr]] {
+    if width > max_columns {
+        Fail::raise(ZErr::Columns);
+    }
+}
+
+// ---------------------------------------------------------------------
+// union
+
+// The error of a union that fails: replay the insertion order (a, then b,
+// then c), charging `stride` per entry and counting rows not seen before.
+fn union_error(
+    width: u64,
+    in a: Slice[i64],
+    na: u64,
+    in b: Slice[i64],
+    nb: u64,
+    in c: Slice[i64],
+    nc: u64,
+    max_rows: u64,
+    budget: u64,
+) -> ZErr {
+    let stride = width +% 1;
+    let mut left = budget;
+    let mut count: u64 = 0;
+    for e in 0..na {
+        if left < stride {
+            return ZErr::Work;
+        }
+        left = left -% stride;
+        count = count +% 1;
+        if count > max_rows {
+            return ZErr::Rows;
+        }
+    }
+    for e in 0..nb {
+        if left < stride {
+            return ZErr::Work;
+        }
+        left = left -% stride;
+        if !contains(in a, na, width, in b, e *% stride) {
+            count = count +% 1;
+            if count > max_rows {
+                return ZErr::Rows;
+            }
+        }
+    }
+    for e in 0..nc {
+        if left < stride {
+            return ZErr::Work;
+        }
+        left = left -% stride;
+        let at = e *% stride;
+        if !contains(in a, na, width, in c, at) && !contains(in b, nb, width, in c, at) {
+            count = count +% 1;
+            if count > max_rows {
+                return ZErr::Rows;
+            }
+        }
+    }
+    ZErr::Work
+}
+
+// The input heads of a three-way union, as bits of one pick.
+enum Head: _ {
+    A = 1,
+    B = 2,
+    C = 4,
+}
+
+fn has_head(pick: u64, head: u64) -> bool {
+    (pick & head) != 0
+}
+
+// The sum of up to three canonical sets of one width, in one merge pass.
+pub fn zs_union3(
+    width: u64,
+    in a: Slice[i64],
+    na: u64,
+    in b: Slice[i64],
+    nb: u64,
+    in c: Slice[i64],
+    nc: u64,
+    max_columns: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    check_columns(width, max_columns);
+    let stride = width +% 1;
+    let n = na +% nb +% nc;
+    let total = n *% stride;
+    let mut r#out = ChunkSeq::new[i64]();
+    if total > budget {
+        Fail::raise(union_error(width, in a, na, in b, nb, in c, nc, max_rows, budget));
+    }
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    let mut k: u64 = 0;
+    let mut distinct: u64 = 0;
+    let mut overflow = false;
+    loop {
+        let ha = i < na;
+        let hb = j < nb;
+        let hc = k < nc;
+        if !ha && !hb && !hc {
+            break;
+        }
+        let ai = i *% stride;
+        let bj = j *% stride;
+        let ck = k *% stride;
+        // Which heads hold the smallest row, as `Head` bits.
+        let mut pick: u64 = 0;
+        if ha {
+            pick = Head::A;
+        }
+        if hb {
+            if pick == 0 {
+                pick = Head::B;
+            } else {
+                let o = cmp_rows(in b, bj, in a, ai, width);
+                if o < 0 {
+                    pick = Head::B;
+                } else if o == 0 {
+                    pick = Head::A | Head::B;
+                }
+            }
+        }
+        if hc {
+            if pick == 0 {
+                pick = Head::C;
+            } else {
+                let o = if has_head(pick, Head::A) {
+                    cmp_rows(in c, ck, in a, ai, width)
+                } else {
+                    cmp_rows(in c, ck, in b, bj, width)
+                };
+                if o < 0 {
+                    pick = Head::C;
+                } else if o == 0 {
+                    pick = pick | Head::C;
+                }
+            }
+        }
+        distinct = distinct +% 1;
+        if distinct > max_rows {
+            Fail::raise(union_error(width, in a, na, in b, nb, in c, nc, max_rows, budget));
+        }
+        let mut acc = acc_zero();
+        if has_head(pick, Head::A) {
+            acc = acc_add(acc, cell(in a, ai +% width));
+        }
+        if has_head(pick, Head::B) {
+            acc = acc_add(acc, cell(in b, bj +% width));
+        }
+        if has_head(pick, Head::C) {
+            acc = acc_add(acc, cell(in c, ck +% width));
+        }
+        if !acc_is_zero(acc) {
+            if !acc_fits(acc) {
+                overflow = true;
+            }
+            if has_head(pick, Head::A) {
+                push_row(inout r#out, in a, ai, width);
+            } else if has_head(pick, Head::B) {
+                push_row(inout r#out, in b, bj, width);
+            } else {
+                push_row(inout r#out, in c, ck, width);
+            }
+            r#out.push(acc_value(acc));
+        }
+        if has_head(pick, Head::A) {
+            i = i +% 1;
+        }
+        if has_head(pick, Head::B) {
+            j = j +% 1;
+        }
+        if has_head(pick, Head::C) {
+            k = k +% 1;
+        }
+    }
+    if overflow {
+        Fail::raise(ZErr::Overflow);
+    }
+    budget = budget -% total;
+    r#out
+}
+
+// The charges and limits of copying one canonical set: the caller copies the
+// cells itself when this passes.
+pub fn zs_copy_check(width: u64, n: u64, max_columns: u64, max_rows: u64, inout budget: u64)
+    eff [Fail[ZErr]] {
+    check_columns(width, max_columns);
+    let stride = width +% 1;
+    let total = n *% stride;
+    // Entry kw is the first that cannot pay; entry kr is the first row over
+    // the limit (each row of a canonical set is new).
+    let kw = if total > budget {
+        affordable(budget, stride, n)
+    } else {
+        n
+    };
+    let kr = if n > max_rows { max_rows } else { n };
+    if kw < n && kw <= kr {
+        Fail::raise(ZErr::Work);
+    }
+    if kr < n {
+        Fail::raise(ZErr::Rows);
+    }
+    budget = budget -% total;
+}
+
+// ---------------------------------------------------------------------
+// consolidation
+
+fn consolidate_core(
+    width: u64,
+    in cells: Slice[i64],
+    n: u64,
+    charge: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    handle Fail[FluxZSetError] in {
+        kernel_consolidate_core(width, in cells, n, charge, max_rows, inout budget)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(zset_error(error)),
+    }
+}
+
+// `ZSet::consolidate` over n entries of `width` columns (every row of the
+// right width; the wrapper stops at the first row that is not) and a
+// weight each.
+pub fn zs_consolidate(
+    width: u64,
+    in cells: Slice[i64],
+    n: u64,
+    max_columns: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    check_columns(width, max_columns);
+    consolidate_core(width, in cells, n, width +% 1, max_rows, inout budget)
+}
+
+// ---------------------------------------------------------------------
+// operators
+
+fn spend(charge: u64, inout budget: u64) eff [Fail[ZErr]] {
+    if budget < charge {
+        Fail::raise(ZErr::Work);
+    }
+    budget = budget -% charge;
+}
+
+const FILTER_EQUAL_KIND: u64 = 0;
+
+// `Filter`: kind 0 is `Equal`, 1 is `AtLeast`.
+pub fn zs_filter(
+    width: u64,
+    in a: Slice[i64],
+    n: u64,
+    kind: u64,
+    column: u64,
+    value: i64,
+    max_columns: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    zset{
+        keep from in a,
+        width width;
+        rows n at at when {
+            let key = cell(in a, at +% column);
+            if kind == FILTER_EQUAL_KIND {
+                key == value
+            } else {
+                key >= value
+            }
+        };
+        limits max_columns,
+        max_rows;
+        inout budget
+    }
+}
+
+// Project each input row to a fixed-width row and give it a signed weight.
+// The column expression runs once per output column and the weight once
+// per input row. Prepare each row once before either. Consolidation keeps
+// Map's work charges, row limit, ordering and cancellation semantics.
+// The keep form filters an already canonical batch without sorting or
+// consolidating it. The predicate sees the flat row offset, not an index.
+pub sugar zset: tag emits eff [Fail] {
+    rule (
+        zset{
+            $project:block => $weight:block
+                | $row:ident in 0.. $rows:expr with $prepared:ident = $prepare:block,
+            $column:ident in 0.. $columns:expr;
+            limits $max_columns:expr,
+            $max_rows:expr;
+            inout $budget:place
+        }
+    ) => {
+        {
+            let columns: u64 = $columns;
+            check_columns(columns, $max_columns);
+            let rows: u64 = $rows;
+            let charge = wrapping_add(wrapping_add(columns, columns), 1);
+            let mut mapped = ChunkSeq::new[i64]();
+            for $row in 0..rows {
+                let $prepared = $prepare;
+                for $column in 0..columns {
+                    mapped.push($project);
+                }
+                mapped.push($weight);
+            }
+            consolidate_core(columns, in mapped.as_slice(), rows, charge, $max_rows, inout $budget)
+        }
+    }
+    rule (
+        zset{
+            keep from in $cells:ident,
+            width $width:expr;
+            rows $rows:expr at $offset:ident when $predicate:block;
+            limits $max_columns:expr,
+            $max_rows:expr;
+            inout $budget:ident
+        }
+    ) => {
+        {
+            let width: u64 = $width;
+            check_columns(width, $max_columns);
+            let stride = wrapping_add(width, 1);
+            let rows: u64 = $rows;
+            let row_limit: u64 = $max_rows;
+            let mut r#out = ChunkSeq::new[i64]();
+            let mut count: u64 = 0;
+            for row in 0..rows {
+                spend(1, inout $budget);
+                let $offset = wrapping_mul(row, stride);
+                if $predicate {
+                    spend(stride, inout $budget);
+                    count = wrapping_add(count, 1);
+                    if count > row_limit {
+                        Fail::raise(ZErr::Rows);
+                    }
+                    push_row(inout r#out, in $cells, $offset, width);
+                    r#out.push(cell(in $cells, wrapping_add($offset, width)));
+                }
+            }
+            r#out
+        }
+    }
+}
+
+// `Map`: `fields` holds a (kind, value) pair per output column; kind 0 is
+// `Column(value)`, 1 is `Constant(value)`.
+pub fn zs_map(
+    width: u64,
+    in a: Slice[i64],
+    n: u64,
+    in fields: Slice[i64],
+    nf: u64,
+    max_columns: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    let stride = width +% 1;
+    zset{
+        {
+            let fk = f +% f;
+            let v = cell(in fields, fk +% 1);
+            if cell(in fields, fk) == 0 {
+                cell(in a, at +% wrapping_u64(v))
+            } else {
+                v
+            }
+        } => {
+            cell(in a, at +% width)
+        }
+        | e in 0..n with at = {
+            (e *% stride)
+        },
+        f in 0..nf;
+        limits max_columns,
+        max_rows;
+        inout budget
+    }
+}
+
+// `Join`: rows of a and b whose key columns are equal, concatenated, with
+// the product of their weights. The output is ascending as built (a's
+// rows ascend and, per a row, the matching b rows ascend), so it needs no
+// sort; b is indexed by its key so that only matching pairs are visited.
+pub fn zs_join(
+    wa: u64,
+    in a: Slice[i64],
+    na: u64,
+    wb: u64,
+    in b: Slice[i64],
+    nb: u64,
+    ka: u64,
+    kb: u64,
+    max_columns: u64,
+    max_product: u64,
+    max_rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    let (product, high) = mul_wide(na, nb);
+    if high != 0 {
+        Fail::raise(ZErr::Overflow);
+    }
+    if product > max_product {
+        Fail::raise(ZErr::Product);
+    }
+    if product > budget {
+        Fail::raise(ZErr::Work);
+    }
+    budget = budget -% product;
+    let width = wa +% wb;
+    check_columns(width, max_columns);
+    let sa = wa +% 1;
+    let sb = wb +% 1;
+    // Per match: `wa + wb`, then `1 + wa + wb` on insertion.
+    let charge = width +% width +% 1;
+    let order = sort_by_column(in b, nb, sb, kb);
+    let mut r#out = ChunkSeq::new[i64]();
+    let mut count: u64 = 0;
+    let mut overflow = false;
+    for e in 0..na {
+        let at = e *% sa;
+        let key = cell(in a, at +% ka);
+        // First position in `order` whose key is >= key.
+        let mut lo: u64 = 0;
+        let mut hi = nb;
+        loop {
+            if lo >= hi {
+                break;
+            }
+            let mid = lo +% ((hi -% lo) >> 1);
+            let m = word(in order, mid);
+            if cell(in b, m *% sb +% kb) < key {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let aw = cell(in a, at +% wa);
+        let mut p = lo;
+        loop {
+            if p >= nb {
+                break;
+            }
+            let m = word(in order, p);
+            let bt = m *% sb;
+            if cell(in b, bt +% kb) != key {
+                break;
+            }
+            if budget < charge {
+                Fail::raise(ZErr::Work);
+            }
+            budget = budget -% charge;
+            count = count +% 1;
+            if count > max_rows {
+                Fail::raise(ZErr::Rows);
+            }
+            let bw = cell(in b, bt +% wb);
+            if !mul_fits(aw, bw) {
+                overflow = true;
+            }
+            push_row(inout r#out, in a, at, wa);
+            push_row(inout r#out, in b, bt, wb);
+            r#out.push(aw *% bw);
+            p = p +% 1;
+        }
+    }
+    if overflow {
+        Fail::raise(ZErr::Overflow);
+    }
+    r#out
+}
+
+// ---------------------------------------------------------------------
+// The frontier's hold table. Slot i is (gens[i], holds[i], live[i]);
+// live 1 means the slot holds holds[i]. A caller checks first that a ticket is of
+// this table.
+
+pub copy enum FrErr {
+    Regression,
+    Holds,
+    FrExhausted,
+    Stale,
+}
+
+pub fn frontier_live_holds(in live: ChunkSeq[u8]) -> u64 {
+    kernel_frontier_live_holds(in live)
+}
+
+pub fn frontier_acquire(
+    inout gens: ChunkSeq[u64],
+    inout holds: ChunkSeq[i64],
+    inout live: ChunkSeq[u8],
+    capacity: u64,
+    inout watermark: i64,
+    timestamp: i64,
+) -> u64 eff [Fail[FrErr]] {
+    handle Fail[FluxFrontierError] in {
+        kernel_frontier_acquire(
+            inout gens,
+            inout holds,
+            inout live,
+            capacity,
+            inout watermark,
+            timestamp,
+        )
+    } with {
+        return slot => slot,
+        raise(error, _) => Fail::raise(frontier_error(error)),
+    }
+}
+
+pub fn frontier_valid(
+    in gens: ChunkSeq[u64],
+    in holds: ChunkSeq[i64],
+    in live: ChunkSeq[u8],
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+) -> bool {
+    kernel_frontier_valid(in gens, in holds, in live, slot, generation, timestamp)
+}
+
+pub fn frontier_advance(
+    inout gens: ChunkSeq[u64],
+    inout holds: ChunkSeq[i64],
+    in live: ChunkSeq[u8],
+    inout watermark: i64,
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+    next: i64,
+) -> u64 eff [Fail[FrErr]] {
+    handle Fail[FluxFrontierError] in {
+        kernel_frontier_advance(
+            inout gens,
+            inout holds,
+            in live,
+            inout watermark,
+            slot,
+            generation,
+            timestamp,
+            next,
+        )
+    } with {
+        return updated => updated,
+        raise(error, _) => Fail::raise(frontier_error(error)),
+    }
+}
+
+pub fn frontier_retire(
+    in gens: ChunkSeq[u64],
+    in holds: ChunkSeq[i64],
+    inout live: ChunkSeq[u8],
+    inout watermark: i64,
+    slot: u64,
+    generation: u64,
+    timestamp: i64,
+) eff [Fail[FrErr]] {
+    handle Fail[FluxFrontierError] in {
+        kernel_frontier_retire(
+            in gens,
+            in holds,
+            inout live,
+            inout watermark,
+            slot,
+            generation,
+            timestamp,
+        )
+    } with {
+        return retired => retired,
+        raise(error, _) => Fail::raise(frontier_error(error)),
+    }
+}
+
+// ---------------------------------------------------------------------
+// the accumulator
+
+// Every input's distinct rows and their i128 sums (see acc.ves).
+pub struct ZAcc {
+    widths: ChunkSeq[u64],
+    max_rows: u64,
+    // The table's hash key.
+    k0: u64,
+    k1: u64,
+    // Distinct rows per input.
+    counts: ChunkSeq[u64],
+    // Per distinct row, in insertion order: its input, the offset of its
+    // cells in `rows`, and its sum (hi:lo, two's complement).
+    tags: ChunkSeq[u64],
+    offs: ChunkSeq[u64],
+    rows: ChunkSeq[i64],
+    his: ChunkSeq[i64],
+    los: ChunkSeq[u64],
+    // Open addressing: 0 is empty, otherwise the distinct row's index + 1.
+    // Its length is a power of two, at least twice the distinct rows.
+    table: ChunkSeq[u64],
+}
+
+// `Accumulator::new` for inputs of these widths (the wrapper checks them
+// against the column limit); (k0, k1) is a random hash key.
+pub fn zacc_new(in widths: Slice[u64], max_rows: u64, k0: u64, k1: u64) -> ZAcc {
+    acc_new(in widths, max_rows, k0, k1)
+}
+
+// `Accumulator::add` of one row of `input` after the wrapper's work charge
+// and width check; the weight is the i128 whi:wlo.
+pub fn zacc_add(inout a: ZAcc, input: u64, in row: Slice[i64], whi: i64, wlo: u64)
+    eff [Fail[ZErr]] {
+    let status = acc_insert(inout a, input, in row, 0, whi, wlo);
+    if status == ROWS_FULL {
+        Fail::raise(ZErr::Rows);
+    }
+    if status == SUM_OVERFLOW {
+        Fail::raise(ZErr::Overflow);
+    }
+}
+
+// `Accumulator::finish` of one input: its nonzero sums in row order.
+pub fn zacc_finish(in a: ZAcc, input: u64) -> ChunkSeq[i64] eff [Fail[ZErr]] {
+    acc_finish(in a, input)
+}
+
+// ---------------------------------------------------------------------
+// CDC batches
+
+// Every way a CDC batch fails after the wrapper's empty and size checks.
+pub copy enum CdcErr {
+    Work,
+    Rows,
+    Overflow,
+    Records,
+    TruncatedHeader,
+    Partition,
+    Schema,
+    Flags,
+    Weight,
+    Offset,
+    TruncatedRow,
+    PolicyLimit,
+    PolicySchema,
+    PartitionOrder,
+    HeaderLength,
+    GroupOffsetMeta,
+    RecordLength,
+    OutputProgress,
+    OutputCircuit,
+}
+
+// Decodes a batch into the accumulator (see cdc.ves for the arguments).
+pub fn cdc_ingest(
+    inout a: ZAcc,
+    in bytes: Slice[u8],
+    in parts: Slice[u64],
+    in binds: Slice[u64],
+    inout next: ChunkSeq[u64],
+    max_records: u64,
+    inout budget: u64,
+    inout stats: ChunkSeq[i64],
+) eff [Fail[CdcErr]] {
+    cdc_decode(
+        inout a,
+        in bytes,
+        in parts,
+        in binds,
+        inout next,
+        max_records,
+        inout budget,
+        inout stats,
+    );
+}
+
+// ---------------------------------------------------------------------
+// the input log's frames
+
+pub copy enum LogErr {
+    Overflow,
+    Schema,
+    Rows,
+    FrameBytes,
+    Frame,
+    Epoch,
+    Noncanonical,
+}
+
+// The header of a log of inputs of these widths.
+pub fn log_header(in widths: Slice[u64]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
+    header_bytes(in widths)
+}
+
+// One whole frame of epoch `epoch` (see log.ves).
+pub fn log_frame(
+    epoch: u64,
+    schema_at: u64,
+    in cells: Slice[i64],
+    in counts: Slice[u64],
+    in widths: Slice[u64],
+    max_rows: u64,
+    max_frame: u64,
+) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[LogErr]] {
+    frame_bytes(epoch, schema_at, in cells, in counts, in widths, max_rows, max_frame)
+}
+
+// Whether a frame's payload of `len` bytes and its digest check.
+pub fn log_frame_ok(in body: Slice[u8], len: u64) -> bool eff [Ffi[Blake3]] {
+    frame_ok(in body, len)
+}
+
+// A checked payload's sets: per input its row count, then its cells.
+pub fn log_decode(
+    in payload: Slice[u8],
+    epoch: u64,
+    in widths: Slice[u64],
+    max_rows: u64,
+) -> ChunkSeq[i64] eff [Fail[LogErr]] {
+    frame_decode(in payload, epoch, in widths, max_rows)
+}
+
+// ---------------------------------------------------------------------
+// checkpoint images
+
+pub copy enum CpErr {
+    Work,
+    Overflow,
+    Bytes,
+    CpTruncated,
+    Checksum,
+    Version,
+    Identity,
+    SourceTag,
+    Sources,
+    WeightPolicy,
+    NodeCount,
+    RowSchema,
+    State,
+    Noncanonical,
+    Trailing,
+    ManifestVersion,
+    BatchVersion,
+    BatchIdentity,
+    BatchHeader,
+    SpineLevels,
+    SpineRanges,
+    BatchRows,
+    NamedTwice,
+    ParentTag,
+    OffsetCount,
+    OffsetRegression,
+    OffsetTickCount,
+}
+
+// The execution identity digest of a circuit's flattened words.
+pub fn cp_identity(in words: Slice[u64], inout budget: u64) -> ChunkSeq[u8]
+    eff [Ffi[Blake3], Fail[CpErr]] {
+    identity(in words, inout budget)
+}
+
+// A whole checkpoint image (see image.ves).
+pub fn cp_image(
+    in id: Slice[u8],
+    ticks: u64,
+    in source: Slice[u64],
+    in widths: Slice[u64],
+    in counts: Slice[u64],
+    in cells: Slice[i64],
+    limit: u64,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Ffi[Blake3], Fail[CpErr]] {
+    image_bytes(in id, ticks, in source, in widths, in counts, in cells, limit, inout budget)
+}
+
+// Checks an image's trailing digest.
+pub fn cp_check(in image: Slice[u8]) eff [Ffi[Blake3], Fail[CpErr]] {
+    image_check(in image)
+}
+
+// A checked body's head through its source.
+pub fn cp_head(
+    in body: Slice[u8],
+    in expected: Slice[u8],
+    max_sources: u64,
+    inout budget: u64,
+) -> ChunkSeq[u64] eff [Fail[CpErr]] {
+    image_head(
+        in body,
+        in "VFLUXCP1".as_bytes(),
+        CpErr::Version,
+        in expected,
+        max_sources,
+        inout budget,
+    )
+}
+
+// A checked body's node sets from `cursor`.
+pub fn cp_sets(
+    in body: Slice[u8],
+    cursor: u64,
+    in widths: Slice[u64],
+    max_rows: u64,
+    max_nodes: u64,
+    max_total_rows: u64,
+    max_total_cells: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[CpErr]] {
+    image_sets(
+        in body,
+        cursor,
+        in widths,
+        max_rows,
+        max_nodes,
+        max_total_rows,
+        max_total_cells,
+        inout budget,
+    )
+}
+
+// ---------------------------------------------------------------------
+// durable checkpoints
+
+pub fn dur_merge_tail(levels: u64, older: u64, newer: u64) -> bool {
+    merge_tail(levels, older, newer)
+}
+
+pub fn dur_fold_node(
+    in sizes: Slice[u64],
+    batch_limit: u64,
+    row_limit: u64,
+    cell_limit: u64,
+) -> u64 {
+    fold_node(in sizes, batch_limit, row_limit, cell_limit)
+}
+
+// Add or subtract one canonical batch on the durable checkpoint input.
+// Charge each row before insertion so the first error and remaining work
+// agree with the row-at-a-time caller, even on partial failure.
+pub fn dur_accumulate(inout a: ZAcc, in cells: Slice[i64], subtract: bool, inout budget: u64)
+    eff [Fail[ZErr]] {
+    let width = word(in a.widths, 0);
+    let stride = width +% 1;
+    if a.widths.len() != 1 || stride == 0 {
+        Fail::raise(ZErr::Columns);
+    }
+    let mut at: u64 = 0;
+    while at < cells.len() {
+        if cells.len() -% at < stride {
+            Fail::raise(ZErr::Columns);
+        }
+        if budget < stride {
+            Fail::raise(ZErr::Work);
+        }
+        budget = budget -% stride;
+        let weight = cell(in cells, at +% width);
+        // Negating i64::MIN needs a positive high word of zero.
+        let negative = if subtract { weight > 0 } else { weight < 0 };
+        let high: i64 = if negative { -1 } else { 0 };
+        let bits = wrapping_u64(weight);
+        let low: u64 = if subtract { 0 -% bits } else { bits };
+        let status = acc_insert(inout a, 0, in cells, at, high, low);
+        if status == ROWS_FULL {
+            Fail::raise(ZErr::Rows);
+        }
+        if status == SUM_OVERFLOW {
+            Fail::raise(ZErr::Overflow);
+        }
+        at = at +% stride;
+    }
+}
+
+// One spine batch blob (see spine.ves).
+pub fn dur_batch(
+    in fingerprint: Slice[u8],
+    node: u64,
+    width: u64,
+    lo: u64,
+    hi: u64,
+    count: u64,
+    in cells: Slice[i64],
+    limit: u64,
+) -> ChunkSeq[u8] eff [Fail[CpErr]] {
+    batch_bytes(in fingerprint, node, width, lo, hi, count, in cells, limit)
+}
+
+// A batch blob's cells, checked against its manifest reference.
+pub fn dur_batch_read(
+    in blob: Slice[u8],
+    in fingerprint: Slice[u8],
+    node: u64,
+    width: u64,
+    lo: u64,
+    hi: u64,
+    rows: u64,
+    inout budget: u64,
+) -> ChunkSeq[i64] eff [Fail[CpErr]] {
+    batch_read(in blob, in fingerprint, node, width, lo, hi, rows, inout budget)
+}
+
+// A whole manifest blob.
+pub fn dur_manifest(
+    in fingerprint: Slice[u8],
+    ticks: u64,
+    in source: Slice[u64],
+    in widths: Slice[u64],
+    in counts: Slice[u64],
+    in spines: Slice[u64],
+    in parent: Slice[u64],
+    limit: u64,
+    inout budget: u64,
+) -> ChunkSeq[u8] eff [Fail[CpErr]] {
+    manifest_bytes(
+        in fingerprint,
+        ticks,
+        in source,
+        in widths,
+        in counts,
+        in spines,
+        in parent,
+        limit,
+        inout budget,
+    )
+}
+
+// A manifest's head through its source.
+pub fn dur_head(
+    in body: Slice[u8],
+    in expected: Slice[u8],
+    max_sources: u64,
+    inout budget: u64,
+) -> ChunkSeq[u64] eff [Fail[CpErr]] {
+    image_head(
+        in body,
+        in "VFLUXDM2".as_bytes(),
+        CpErr::ManifestVersion,
+        in expected,
+        max_sources,
+        inout budget,
+    )
+}
+
+// A manifest's nodes and parent from `cursor`.
+pub fn dur_nodes(
+    in body: Slice[u8],
+    cursor: u64,
+    in widths: Slice[u64],
+    ticks: u64,
+    max_rows: u64,
+    max_nodes: u64,
+    max_total_rows: u64,
+    max_total_cells: u64,
+    k0: u64,
+    k1: u64,
+    inout budget: u64,
+) -> ChunkSeq[u64] eff [Fail[CpErr]] {
+    manifest_nodes(
+        in body,
+        cursor,
+        in widths,
+        ticks,
+        max_rows,
+        max_nodes,
+        max_total_rows,
+        max_total_cells,
+        k0,
+        k1,
+        inout budget,
+    )
+}
+
+pub fn kw_decode_records(
+    in raw: Slice[u8],
+    count: u64,
+    base_offset: i64,
+    base_ts: i64,
+    is_control: u32,
+    inout cur: Slice[u64],
+    inout out_rec: Slice[i64],
+    inout out_hdr: Slice[u64],
+    inout out_ctrl: Slice[i64],
+) -> u64 {
+    kw_dec_records(
+        in raw,
+        count,
+        base_offset,
+        base_ts,
+        is_control,
+        inout cur,
+        inout out_rec,
+        inout out_hdr,
+        inout out_ctrl,
+    )
+}
+
+// Kafka v2 record encoding: the records of one batch, packed by the
+// caller.
+pub fn kw_encode_records(
+    in data: Slice[u8],
+    in meta: Slice[i64],
+    in hdr: Slice[i64],
+    count: u64,
+    base_ts: i64,
+    inout r#out: Slice[u8],
+) -> u64 {
+    kw_enc_records(in data, in meta, in hdr, count, base_ts, inout r#out)
+}
+
+// ---------------------------------------------------------------------
+// Kafka requests and responses (module kafka_api: `Conn`, `Client` and
+// the consumer protocol), one export per API. A `Code` error carries the
+// broker's error code and the span of its message (`len` -1 for none).
+
+pub copy enum KwErr {
+    KwMalformed,
+    Overflow,
+    Proto(u64),
+    Code {
+        code: i64,
+        at: u64,
+        len: i64,
+    },
+}
+
+// Preserve the existing Flux ABI. An imported enum cannot use the
+// variant name Overflow, already declared by the Z-set kernels here.
+fn kafka_error(error: WireError) -> KwErr {
+    match error {
+        WireError::InvalidFrame => KwErr::KwMalformed,
+        WireError::WireOverflow => KwErr::Overflow,
+        WireError::WireProtocol(reason) => KwErr::Proto(reason),
+        WireError::BrokerCode { code, at, len } => KwErr::Code { code, at, len },
+    }
+}
+
+pub fn kw_req_api_versions(version: i64, corr: i64, in cid: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_api_versions(version, corr, in cid)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_sasl_handshake(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in mech: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_sasl_handshake(version, corr, in cid, in mech)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_sasl_authenticate(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in msg: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_sasl_authenticate(version, corr, in cid, in msg)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_metadata(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_metadata(version, corr, in cid, in topic)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_create_topic(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partitions: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_create_topic(version, corr, in cid, in topic, partitions)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_delete_records(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_delete_records(version, corr, in cid, in topic, partition, offset)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_list_offsets(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    ts: i64,
+    committed: bool,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_list_offsets(version, corr, in cid, in topic, partition, ts, committed)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_fetch(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    max_bytes: i64,
+    committed: bool,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_fetch(version, corr, in cid, in topic, partition, offset, max_bytes, committed)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_produce(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    has_txn: bool,
+    in txn: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    in batch: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_produce(version, corr, in cid, has_txn, in txn, in topic, partition, in batch)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_find_coordinator(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in key: Slice[u8],
+    kind: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_find_coordinator(version, corr, in cid, in key, kind)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_offset_fetch(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_offset_fetch(version, corr, in cid, in group, in topic, in partitions)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_join_group(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    session_ms: i64,
+    rebalance_ms: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+    in protocol: Slice[u8],
+    in metadata: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_join_group(
+            version,
+            corr,
+            in cid,
+            in group,
+            session_ms,
+            rebalance_ms,
+            in member,
+            has_instance,
+            in instance,
+            in protocol,
+            in metadata,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_sync_group(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    generation: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+    in data: Slice[u8],
+    in lens: Slice[u64],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_sync_group(
+            version,
+            corr,
+            in cid,
+            in group,
+            generation,
+            in member,
+            has_instance,
+            in instance,
+            in data,
+            in lens,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_heartbeat(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    generation: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_heartbeat(
+            version,
+            corr,
+            in cid,
+            in group,
+            generation,
+            in member,
+            has_instance,
+            in instance,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_leave_group(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_leave_group(version, corr, in cid, in group, in member, has_instance, in instance)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_init_producer(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    has_txn: bool,
+    in txn: Slice[u8],
+    timeout_ms: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_init_producer(version, corr, in cid, has_txn, in txn, timeout_ms)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_add_partitions(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in txn: Slice[u8],
+    pid: i64,
+    epoch: i64,
+    in topic: Slice[u8],
+    partition: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_add_partitions(version, corr, in cid, in txn, pid, epoch, in topic, partition)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_add_offsets(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in txn: Slice[u8],
+    pid: i64,
+    epoch: i64,
+    in group: Slice[u8],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_add_offsets(version, corr, in cid, in txn, pid, epoch, in group)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_end_txn(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in txn: Slice[u8],
+    pid: i64,
+    epoch: i64,
+    commit: bool,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_end_txn(version, corr, in cid, in txn, pid, epoch, commit)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_req_txn_offset_commit(
+    version: i64,
+    corr: i64,
+    in cid: Slice[u8],
+    in txn: Slice[u8],
+    in group: Slice[u8],
+    pid: i64,
+    epoch: i64,
+    generation: i64,
+    in member: Slice[u8],
+    has_instance: bool,
+    in instance: Slice[u8],
+    in data: Slice[u8],
+    in lens: Slice[u64],
+    in nums: Slice[i64],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        req_txn_offset_commit(
+            version,
+            corr,
+            in cid,
+            in txn,
+            in group,
+            pid,
+            epoch,
+            generation,
+            in member,
+            has_instance,
+            in instance,
+            in data,
+            in lens,
+            in nums,
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_header(in b: Slice[u8], corr: i64, flex: bool) -> u64 eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_header(in b, corr, flex)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_api_versions(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_api_versions(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_lead_code(in b: Slice[u8]) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_lead_code(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_code(in b: Slice[u8]) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_code(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_sasl_authenticate(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_sasl_authenticate(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_metadata(in b: Slice[u8], in topic: Slice[u8]) -> ChunkSeq[i64] {
+    resp_metadata(in b, in topic)
+}
+
+pub fn kw_resp_create_topic(in b: Slice[u8]) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_create_topic(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_delete_records(in b: Slice[u8]) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_delete_records(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_list_offsets(in b: Slice[u8], partition: i64) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_list_offsets(in b, partition)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_fetch(in b: Slice[u8], partition: i64) -> ChunkSeq[i64] {
+    resp_fetch(in b, partition)
+}
+
+pub fn kw_resp_produce(in b: Slice[u8], partition: i64) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_produce(in b, partition)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_find_coordinator(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_find_coordinator(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_offset_fetch(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_offset_fetch(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_join_group(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_join_group(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_sync_group(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_sync_group(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_init_producer(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_init_producer(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_add_partitions(in b: Slice[u8]) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_add_partitions(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_resp_offset_errors(in b: Slice[u8], flex: bool) eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        resp_offset_errors(in b, flex)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_subscription(
+    in data: Slice[u8],
+    in lens: Slice[u64],
+    in parts: Slice[i64],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        subscription(in data, in lens, in parts)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_assignment(
+    in data: Slice[u8],
+    in lens: Slice[u64],
+    in counts: Slice[u64],
+    in parts: Slice[i64],
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        assignment(in data, in lens, in counts, in parts)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_parse_assignment(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        parse_assignment(in b)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_batch_frame(
+    in payload: Slice[u8],
+    attributes: i64,
+    count: i64,
+    base_ts: i64,
+    max_ts: i64,
+    pid: i64,
+    epoch: i64,
+    sequence: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    handle Fail[WireError] in {
+        batch_frame(in payload, attributes, count, base_ts, max_ts, pid, epoch, sequence)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(kafka_error(error)),
+    }
+}
+
+pub fn kw_batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    batch_head(in b, at0)
+}
+
+// ---------------------------------------------------------------------
+// circuit planner
+
+pub copy enum CircErr {
+    DiffNodes,
+    DiffDepth,
+    Overflow,
+    InvalidNode,
+    PartitionCount,
+    PartitionRange,
+    Nodes,
+    Depth,
+}
+
+// Differentiates `n` flattened node records (see circuit.ves): the result
+// is each node's differentiated index, then the differentiated records.
+pub fn ci_assemble(in nodes: Slice[u64], n: u64, max_nodes: u64, max_depth: u64) -> ChunkSeq[u64]
+    eff [Fail[CircErr]] {
+    circuit_assemble(in nodes, n, max_nodes, max_depth)
+}
+
+// The cluster plan of `n` flattened node records (see circuit.ves).
+pub fn ci_plan(
+    in nodes: Slice[u64],
+    n: u64,
+    in inputs: Slice[u64],
+    in cols: Slice[u64],
+    output: u64,
+    max_nodes: u64,
+    max_depth: u64,
+) -> ChunkSeq[u64] eff [Fail[CircErr]] {
+    circuit_plan(in nodes, n, in inputs, in cols, output, max_nodes, max_depth)
+}
+
+// ---------------------------------------------------------------------
+// QuarrySink validation and codecs
+
+pub copy enum SinkErr {
+    AnotherCircuit,
+    OffsetRegression,
+    OutputEpoch,
+    Record,
+    Epoch,
+    Output,
+    RowBytes,
+    UnknownRecord,
+    DuplicateRecord,
+    DuplicateEpoch,
+    MissingRecord,
+    FutureOutput,
+    WidthMismatch,
+    Overflow,
+}
+
+// One write per host call keeps the transaction bounded and preserves the
+// first database failure. Empty deltas still write their epoch marker.
+pub copy enum SinkWrite {
+    Append,
+    InsertCommit,
+    ReplaceCommit,
+}
+
+pub copy struct SinkCursor {
+    pub delta: u64,
+    pub offset: u64,
+    pub marker: bool,
+    pub finished: bool,
+}
+
+pub fn sk_begin() -> SinkCursor {
+    SinkCursor { delta: 0, offset: 0, marker: true, finished: false }
+}
+
+pub copy enum SinkDecision {
+    Abort,
+    CommitOnly,
+    CommitThenCheckpoint,
+}
+
+// Issuing the final write does not mean the database accepted it. The host
+// publishes the proposed counter and record only after a successful commit.
+pub fn sk_settle(
+    in cursor: SinkCursor,
+    written: bool,
+    checkpoint_every: u64,
+    inout since_checkpoint: u64,
+) -> SinkDecision {
+    if !written || !cursor.finished || checkpoint_every == 0 {
+        return SinkDecision::Abort;
+    }
+    let next = since_checkpoint +% 1;
+    if next == checkpoint_every {
+        since_checkpoint = 0;
+        SinkDecision::CommitThenCheckpoint
+    } else {
+        since_checkpoint = next;
+        SinkDecision::CommitOnly
+    }
+}
+
+pub fn sk_outputs(
+    in bytes: Slice[u8],
+    in ends: Slice[u64],
+    max_columns: u64,
+    inout headers: ChunkSeq[u64],
+) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    sink_outputs(in bytes, in ends, max_columns, inout headers)
+}
+
+pub fn sk_write(
+    inout cursor: SinkCursor,
+    count: u64,
+    replace: bool,
+    epoch: u64,
+    width: u64,
+    in cells: Slice[i64],
+    max_value: u64,
+    inout bytes: ChunkSeq[u8],
+) -> SinkWrite eff [Fail[SinkErr]] {
+    if cursor.finished || cursor.delta > count {
+        Fail::raise(SinkErr::Record);
+    }
+    if cursor.delta == count {
+        cursor.finished = true;
+        bytes.clear();
+        return if replace {
+            SinkWrite::ReplaceCommit
+        } else {
+            SinkWrite::InsertCommit
+        };
+    }
+    if cursor.marker {
+        bytes = sink_encode_epoch(epoch, width);
+        cursor.marker = false;
+    } else {
+        let start = cursor.offset;
+        if start >= cells.len() || width >= cells.len() -% start {
+            Fail::raise(SinkErr::Output);
+        }
+        let end = start +% width;
+        let weight = match cells.try_get(end) {
+            Option::Some(w) => w,
+            Option::None => Fail::raise(SinkErr::Output),
+        };
+        bytes = sink_encode_output(epoch, in cells[start..end], weight, max_value);
+        cursor.offset = end +% 1;
+    }
+    if cursor.offset == cells.len() {
+        cursor.delta = cursor.delta +% 1;
+        cursor.offset = 0;
+        cursor.marker = true;
+    }
+    SinkWrite::Append
+}
+
+// Keep only epoch, record kind and width during a Quarry scan. The
+// database can return rows before their epoch or their commit record.
+pub struct SinkScan {
+    pub entries: ChunkSeq[i64],
+    pub count: u64,
+    pub outputs: u64,
+    pub has_record: bool,
+    pub record_index: u64,
+    pub after_epoch: u64,
+    pub max_epoch: u64,
+}
+
+pub fn sk_scan_new() -> SinkScan {
+    SinkScan {
+        entries: ChunkSeq::new[i64](),
+        count: 0,
+        outputs: 0,
+        has_record: false,
+        record_index: 0,
+        after_epoch: 0,
+        max_epoch: 0,
+    }
+}
+
+pub fn sk_scan_row(inout scan: SinkScan, in bytes: Slice[u8], max_columns: u64)
+    eff [Fail[SinkErr]] {
+    sink_scan_row(inout scan, in bytes, max_columns)
+}
+
+pub fn sk_scan_finish(in scan: SinkScan) -> (bool, u64, u64) eff [Fail[SinkErr]] {
+    sink_scan_finish(in scan)
+}
+
+pub fn sk_check_commit(
+    has_prev: bool,
+    in prev_fp: Slice[u8],
+    prev_after: u64,
+    in rec_fp: Slice[u8],
+    rec_after: u64,
+    in epochs: Slice[u64],
+) eff [Fail[SinkErr]] {
+    sink_check_commit(has_prev, in prev_fp, prev_after, in rec_fp, rec_after, in epochs)
+}
+
+pub fn sk_encode_record(
+    in fingerprint: Slice[u8],
+    after_epoch: u64,
+    workers: u64,
+    in global: Slice[u8],
+) -> ChunkSeq[u8] {
+    sink_encode_record(in fingerprint, after_epoch, workers, in global)
+}
+
+pub fn sk_decode_record(in b: Slice[u8]) -> (u64, u64) eff [Fail[SinkErr]] {
+    sink_decode_record(in b)
+}
+
+pub fn sk_encode_output(
+    epoch: u64,
+    in row: Slice[i64],
+    weight: i64,
+    max_value: u64,
+) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    sink_encode_output(epoch, in row, weight, max_value)
+}
+
+pub fn sk_encode_epoch(epoch: u64, width: u64) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    sink_encode_epoch(epoch, width)
+}
+
+pub fn sk_decode_epoch(in b: Slice[u8], max_columns: u64) -> (u64, u64) eff [Fail[SinkErr]] {
+    sink_decode_epoch(in b, max_columns)
+}
+
+pub fn sk_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    sink_decode_output(in b, max_columns)
+}
+
+// ---------------------------------------------------------------------
+// Checkpoint row/offset validation and CDC policy validation
+
+pub fn cp_count_rows(in set_dims: Slice[u64], max_total_rows: u64, max_total_cells: u64)
+    eff [Fail[CpErr]] {
+    validate_count_rows(in set_dims, max_total_rows, max_total_cells)
+}
+
+pub fn cp_validate_offsets(
+    in first_lsns: Slice[u64],
+    in nexts: Slice[u64],
+    ticks: u64,
+    max_records: u64,
+) eff [Fail[CpErr]] {
+    validate_source_offsets(in first_lsns, in nexts, ticks, max_records)
+}
+
+pub fn cdc_validate_policy(
+    max_records: u64,
+    max_batch_bytes: u64,
+    max_input_entries: u64,
+    circuit_inputs: u64,
+    in binding_inputs: Slice[u64],
+    in binding_partitions: Slice[u64],
+    max_bindings: u64,
+    max_batch_records: u64,
+    max_batch_bytes_limit: u64,
+) eff [Fail[CdcErr]] {
+    validate_cdc_policy(
+        max_records,
+        max_batch_bytes,
+        max_input_entries,
+        circuit_inputs,
+        in binding_inputs,
+        in binding_partitions,
+        max_bindings,
+        max_batch_records,
+        max_batch_bytes_limit,
+    )
+}
+
+// ---------------------------------------------------------------------
+// CdcHeader and KafkaGroupSource codecs
+
+pub fn cdc_encode_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+) -> ChunkSeq[u8] {
+    encode_cdc_header(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags)
+}
+
+pub fn cdc_decode_header(in bytes: Slice[u8]) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    decode_cdc_header(in bytes)
+}
+
+pub fn kg_input_metadata(lsn: u64) -> ChunkSeq[u8] {
+    format_input_metadata(lsn)
+}
+
+pub fn kg_parse_input_metadata(in m: Slice[u8]) -> u64 eff [Fail[CdcErr]] {
+    parse_input_metadata_bytes(in m)
+}
+
+pub fn kg_decode_record(in bytes: Slice[u8], width: u64) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    decode_group_record(in bytes, width)
+}
+
+pub fn kf_cdc_value(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+    in row: Slice[i64],
+) -> ChunkSeq[u8] {
+    encode_cdc_value(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags, in row)
+}
+
+pub fn kf_output_plan(
+    in cells: Slice[i64],
+    width: u64,
+    key: u64,
+    parts: u64,
+    batch_limit: u64,
+) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
+    output_plan(in cells, width, key, parts, batch_limit)
+}
+
+pub fn kf_splitmix64(key: i64) -> u64 {
+    splitmix64_hash(key)
+}
+
+pub fn kf_hex(in b: Slice[u8]) -> ChunkSeq[u8] {
+    hex_encode(in b)
+}
+
+pub fn kf_progress_metadata(epoch: u64, in tag: Slice[u8]) -> ChunkSeq[u8] {
+    format_progress_metadata(epoch, in tag)
+}
+
+pub fn kf_parse_progress(in meta: Slice[u8], expected_tag_hex_len: u64) -> (u64, u64, u64)
+    eff [Fail[CdcErr]] {
+    parse_progress_metadata(in meta, expected_tag_hex_len)
+}
+
+pub fn kf_recover_progress(
+    partitions: u64,
+    in tag: Slice[u8],
+    in ids: Slice[i64],
+    in offsets: Slice[i64],
+    in ends: Slice[u64],
+    in metadata: Slice[u8],
+) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
+    recover_progress(partitions, in tag, in ids, in offsets, in ends, in metadata)
+}
+
+pub fn cl_bin_of(key: i64) -> u64 {
+    cluster_bin_of_key(key)
+}
+
+pub fn cl_layout_uniform(workers: u64) -> ChunkSeq[u8] {
+    cluster_layout_uniform_bins(workers)
+}
+
+pub copy enum ClErr {
+    Workers,
+    RescaleSchedule,
+    Overflow,
+    ClTruncated,
+    ChannelSchema,
+    StateLimit,
+    Noncanonical,
+    GlobalVersion,
+    GlobalIdentity,
+    GlobalWorkers,
+    GlobalColumns,
+    GlobalChannelTag,
+    GlobalBinOwner,
+    GlobalDecisions,
+    TrailingBytes,
+}
+
+pub fn cl_schedule_push(
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64,
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    cluster_schedule_push_steps(
+        from_workers,
+        in from_owner,
+        has_last,
+        last_barrier,
+        after,
+        m,
+        per_step,
+        interval,
+        max_workers,
+    )
+}
+
+pub fn cl_encode_set(width: u64, in cells: Slice[i64], count: u64) -> ChunkSeq[u8]
+    eff [Fail[ClErr]] {
+    cluster_encode_set(width, in cells, count)
+}
+
+pub fn cl_decode_set(in b: Slice[u8], at: u64, width: u64, rows_left: u64) -> ChunkSeq[i64]
+    eff [Fail[ClErr]] {
+    cluster_decode_set(in b, at, width, rows_left)
+}
+
+pub fn cl_encode_global(
+    in base_fp: Slice[u8],
+    in plan_fp: Slice[u8],
+    workers: u64,
+    in columns: Slice[u64],
+    after_epoch: u64,
+    in entry_m: Slice[u8],
+    in entry_has_ch: Slice[u8],
+    in entry_ch: Slice[u8],
+    in owner: Slice[u8],
+    channel_workers: u64,
+    in decisions: Slice[u64],
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    encode_global_manifest(
+        in base_fp,
+        in plan_fp,
+        workers,
+        in columns,
+        after_epoch,
+        in entry_m,
+        in entry_has_ch,
+        in entry_ch,
+        in owner,
+        channel_workers,
+        in decisions,
+    )
+}
+
+pub fn cl_decode_global(
+    in bytes: Slice[u8],
+    in expected_base_fp: Slice[u8],
+    expected_cols: u64,
+    max_workers: u64,
+    max_decisions: u64,
+) -> ChunkSeq[u64] eff [Fail[ClErr]] {
+    decode_global_manifest(in bytes, in expected_base_fp, expected_cols, max_workers, max_decisions)
+}

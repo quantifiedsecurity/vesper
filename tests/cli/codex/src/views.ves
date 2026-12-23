@@ -1,0 +1,244 @@
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use @vesper-std/fs::{IoError, create_dir_all, is_file_path, read_string, write};
+use @vesper/json-doc::json::{Doc, field, item, items, parse, root, str_is, unique_field};
+use self::json::{equals, same};
+use self::lint::{LEDGER, MANIFEST};
+use self::search::{
+    BROKER,
+    BROKER_GOLD,
+    BROKER_SOURCE,
+    PACKAGE_BUNDLE,
+    PACKAGE_DOC,
+    PACKAGE_GOLD,
+    SEARCH_LINK,
+    SITE_INDEX,
+    bundle,
+    offline,
+};
+use self::support::{
+    Context,
+    copy_fixture,
+    fixture,
+    folder,
+    has,
+    join,
+    output,
+    report,
+    status,
+    string,
+};
+
+const ACCOUNT_VIEW: Str = "golden/account-footprints.json";
+const ACCOUNT_HTML: Str = "golden/account-footprints.html";
+const ACCOUNT_DOC: Str = "doc\taccount.ves\t--json";
+const ACCOUNT_START: Str = "<section id=\"codex-heatmaps\"";
+const ACCOUNT_END: Str = "<section id=\"codex-layouts\"";
+const HEATMAPS: Str = "heatmaps";
+const USES: Str = "may_use";
+const MODES: Str = "mode_crossings";
+const CAPS: Str = "capabilities";
+const INDEX: Str = "search_index";
+const BROKER_DOC: Str = "doc\tbroker.ves\t--json";
+const PACKAGE_MANIFEST: Str = "examples/codex-package/Loom.toml";
+const AUDIT: Str = "src/audit.ves";
+const MODELS: Str = "src/models.ves";
+const FILE: Str = "file";
+const FILES: Str = "files";
+const PACKAGE_FILES: u64 = 3;
+const MODEL_FILE: u64 = 2;
+const IMPL_METHODS: u64 = 2;
+const GENERIC_IMPLS: u64 = 2;
+const ESCAPED: Str = "files/src/a%23b%25c%20d.ves.html#codex-impls";
+
+fn member(in d: Doc, in gold: Doc, in key: Str) -> bool {
+    let x = unique_field(in d, root(in d), in key);
+    let y = unique_field(in gold, root(in gold), in key);
+    same(in d, x, in gold, y)
+}
+
+pub fn broker(in cx: Context) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "broker");
+    copy_fixture(in cx, in dir.as_str(), in BROKER_SOURCE, in BROKER);
+    let data = output(in cx, in dir.as_str(), in BROKER_DOC, true);
+    let again = output(in cx, in dir.as_str(), in BROKER_DOC, true);
+    let d = parse(in data.as_bytes());
+    let maps = fixture(in cx, in "golden/broker-heatmaps.json");
+    let index = fixture(in cx, in BROKER_GOLD);
+    let html = output(in cx, in dir.as_str(), in "doc\tbroker.ves", true);
+    data.as_str() == again.as_str()
+        && equals(in d, field(in d, root(in d), in HEATMAPS), in maps.as_str())
+        && equals(in d, field(in d, root(in d), in INDEX), in index.as_str())
+        && has(in html.as_str(), in "<article class=\"heatmap\" id=\"heatmap-Broker\">")
+        && has(in html.as_str(), in "publish(inout broker.{index, metrics.sent})")
+        && bundle(in cx, in dir.as_str(), false)
+}
+
+pub fn account(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "account");
+    copy_fixture(in cx, in dir.as_str(), in "examples/footprints/account.ves", in "account.ves");
+    let data = output(in cx, in dir.as_str(), in ACCOUNT_DOC, true);
+    let again = output(in cx, in dir.as_str(), in ACCOUNT_DOC, true);
+    let d = parse(in data.as_bytes());
+    let expected = fixture(in cx, in ACCOUNT_VIEW);
+    let gold = parse(in expected.as_bytes());
+    // Compare every field of each view, including unused-declared places,
+    // performed effects, mode rejections and capability evidence.
+    if data.as_str() != again.as_str()
+        || !member(in d, in gold, in USES)
+        || !member(in d, in gold, in MODES)
+        || !member(in d, in gold, in CAPS)
+        || !member(in d, in gold, in HEATMAPS)
+    {
+        return false;
+    }
+    let html = output(in cx, in dir.as_str(), in "doc\taccount.ves", true);
+    let mark = fixture(in cx, in ACCOUNT_HTML);
+    let Option::Some(start) = find(in html.as_bytes(), in ACCOUNT_START.as_bytes()) else {
+        return false;
+    };
+    let Option::Some(end) = find(in html.as_bytes(), in ACCOUNT_END.as_bytes()) else {
+        return false;
+    };
+    start < end
+        && ends_with(in mark.as_bytes(), in "\n".as_bytes())
+        && html.as_bytes()[start..end].eq(in mark.as_bytes()[0..(mark.as_bytes().len() -% 1)])
+        && has(in html.as_str(), in "<section id=\"codex-may-use\"")
+        && has(in html.as_str(), in "<section id=\"codex-mode-crossings\"")
+        && has(in html.as_str(), in "<section id=\"codex-capabilities\"")
+        && has(in html.as_str(), in "<section id=\"codex-impls\"")
+        && has(in html.as_str(), in "class=\"unused\"")
+        && has(in html.as_str(), in "declared but unused</strong>: pending")
+        && has(in html.as_str(), in "rejected: T is bounded by mod affine")
+        && has(in html.as_str(), in ">Hard-Realtime Safe<")
+}
+
+pub fn package_sources(in cx: Context, in dir: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "src").as_str());
+    copy_fixture(in cx, in dir, in PACKAGE_MANIFEST, in MANIFEST);
+    copy_fixture(in cx, in dir, in "examples/codex-package/src/audit.ves", in AUDIT);
+    copy_fixture(in cx, in dir, in "examples/codex-package/src/ledger.ves", in LEDGER);
+    copy_fixture(in cx, in dir, in "examples/codex-package/src/models.ves", in MODELS);
+}
+
+fn package_contents(in cx: Context, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let d = report(in cx, in dir, in PACKAGE_DOC, true);
+    let article = field(in d, root(in d), in "package");
+    let files = field(in d, root(in d), in FILES);
+    let audit = item(in d, files, 0);
+    let ledger = item(in d, files, 1);
+    let models = item(in d, files, MODEL_FILE);
+    let index = fixture(in cx, in PACKAGE_GOLD);
+    let caps = fixture(in cx, in "golden/codex-package-capabilities.json");
+    str_is(in d, field(in d, article, in "name"), in "@example/codex-package".as_bytes())
+        && equals(in d, field(in d, root(in d), in INDEX), in index.as_str())
+        && equals(in d, field(in d, root(in d), in CAPS), in caps.as_str())
+        && items(in d, files) == PACKAGE_FILES
+        && str_is(in d, field(in d, audit, in FILE), in AUDIT.as_bytes())
+        && str_is(in d, field(in d, ledger, in FILE), in LEDGER.as_bytes())
+        && str_is(in d, field(in d, models, in FILE), in MODELS.as_bytes())
+        && items(in d, field(in d, models, in "impl_methods")) == IMPL_METHODS
+}
+
+pub fn package_views(in cx: Context) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "package");
+    package_sources(in cx, in dir.as_str());
+    if !package_contents(in cx, in dir.as_str()) || !bundle(in cx, in dir.as_str(), true) {
+        return false;
+    }
+    let html = read_string(in join(in dir.as_str(), in SITE_INDEX).as_str());
+    let page = read_string(in join(in dir.as_str(), in "site/files/src/models.ves.html").as_str());
+    if !is_file_path(in join(in dir.as_str(), in "site/files/src/audit.ves.html").as_bytes())
+        || !is_file_path(in join(in dir.as_str(), in "site/files/src/ledger.ves.html").as_bytes())
+        || !has(in html.as_str(), in "href=\"files/src/ledger.ves.html\"")
+        || !has(in html.as_str(), in SEARCH_LINK)
+        || !has(
+            in html.as_str(),
+            in "<strong>src/audit.ves::report</strong> uses <code>Telemetry</code> outside the ceiling",
+        )
+        || !has(in page.as_str(), in "href=\"../../search.html\"")
+        || !has(in page.as_str(), in "Entry as Score::score")
+        || !has(in page.as_str(), in "model ByCount::score")
+        || !offline(in page.as_str())
+    {
+        return false;
+    }
+    if !status(in cx, in dir.as_str(), in "doc\t.", false)
+        || !status(in cx, in dir.as_str(), in "doc\t.\t-o\tx.html", false)
+        || !status(in cx, in dir.as_str(), in "doc\t.\t--json\t--wire\tw.json", false)
+    {
+        return false;
+    }
+    write(
+        in join(in dir.as_str(), in "src/broken.ves").as_str(),
+        in "fn broken() -> u64 {\n    missing\n}\n".as_bytes(),
+    );
+    let d = report(in cx, in dir.as_str(), in PACKAGE_DOC, false);
+    let message = string(in d, field(in d, root(in d), in "error"));
+    starts_with(in message.as_bytes(), in "src/broken.ves: source check failed".as_bytes())
+}
+
+pub fn escaped(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "escaped");
+    create_dir_all(in join(in dir.as_str(), in "src").as_str());
+    copy_fixture(in cx, in dir.as_str(), in PACKAGE_MANIFEST, in MANIFEST);
+    let source = "/// A value.\ncopy struct X {\n    v: i64\n}\n\n/// Converts a value.\ntrait Convert[T] {\n    fn convert(in self) -> T;\n}\n\nimpl Convert[i64] for X {\n    fn convert(in self) -> i64 {\n        self.v\n    }\n}\n\nimpl Convert[bool] for X {\n    fn convert(in self) -> bool {\n        true\n    }\n}\n";
+    write(in join(in dir.as_str(), in "src/a#b%c d.ves").as_str(), in source.as_bytes());
+    let d = report(in cx, in dir.as_str(), in PACKAGE_DOC, true);
+    let index = field(in d, root(in d), in INDEX);
+    let rows = field(in d, index, in "entries");
+    let file = item(in d, field(in d, root(in d), in FILES), 0);
+    let caps = field(in d, file, in CAPS);
+    let names = field(in d, caps, in "items");
+    if items(in d, rows) != GENERIC_IMPLS || items(in d, names) != GENERIC_IMPLS {
+        return false;
+    }
+    for i in 0..GENERIC_IMPLS {
+        let entry = item(in d, rows, i);
+        let name = if i == 0 {
+            "X as Convert[bool]::convert"
+        } else {
+            "X as Convert[i64]::convert"
+        };
+        let mut path = String::new();
+        path.push_str(in "src/a#b%c d.ves::");
+        path.push_str(in name);
+        let cap = item(in d, names, i);
+        if !str_is(in d, field(in d, entry, in "path"), in path.as_bytes())
+            || !str_is(in d, field(in d, entry, in "href"), in ESCAPED.as_bytes())
+            || !str_is(in d, field(in d, cap, in "item"), in name.as_bytes())
+        {
+            return false;
+        }
+    }
+    if !status(in cx, in dir.as_str(), in PACKAGE_BUNDLE, true) {
+        return false;
+    }
+    let html = read_string(in join(in dir.as_str(), in SITE_INDEX).as_str());
+    is_file_path(in join(in dir.as_str(), in "site/files/src/a#b%c d.ves.html").as_bytes())
+        && has(in html.as_str(), in "href=\"files/src/a%23b%25c%20d.ves.html\"")
+}
+
+pub fn opaque(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "opaque");
+    let source = "copy enum Mode {\n    Fast,\n    Slow\n}\ncopy struct Cfg {\n    mode: Mode,\n    pair: (u64, u64),\n    n: u64\n}\nfn bump(inout c.{pair}: Cfg) {\n    let p = c.pair;\n}\nfn pick(in m: Mode) -> u64 {\n    0\n}\ncopy struct Unused {\n    a: u64\n}\n";
+    write(in join(in dir.as_str(), in "cfg.ves").as_str(), in source.as_bytes());
+    let d = report(in cx, in dir.as_str(), in "doc\tcfg.ves\t--json", true);
+    let maps = field(in d, root(in d), in HEATMAPS);
+    let cfg = item(in d, field(in d, maps, in HEATMAPS), 0);
+    let row = item(in d, field(in d, cfg, in "rows"), 0);
+    equals(in d, field(in d, cfg, in "leaves"), in "[\"mode\",\"pair\",\"n\"]")
+        && equals(in d, field(in d, row, in "cells"), in "[\"free\",\"write\",\"free\"]")
+        && equals(
+            in d,
+            field(in d, cfg, in "opaque"),
+            in "[[\"mode\",\"enum or generic type is a single leaf\"],[\"pair\",\"generic, tuple or function type is a single leaf\"]]",
+        )
+        && equals(
+            in d,
+            field(in d, maps, in "unsupported"),
+            in "[[\"Mode\",\"enum variants overlap: no FieldTree heatmap\"],[\"Unused\",\"no documented function borrows or consumes it\"]]",
+        )
+}

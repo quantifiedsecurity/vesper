@@ -1,0 +1,268 @@
+// Exceed the documentation link limit in an unsaved editor buffer and ask
+// for an ordinary lexical definition in the same version of the document.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read_string, write, write_stderr};
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    start_piped,
+    write_frame,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::selected_compiler;
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    NULL,
+    entries,
+    failed,
+    field,
+    i64_value,
+    is_true,
+    kind,
+    parse,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/lsp-framing::{Cursor, Perr, default_limits, read_frame};
+
+const BINARY: Str = "VESPER_DOC_NAVIGATION_BINARY";
+const COMPILER: Str = "VESPER";
+const TEMP: Str = "/tmp";
+const DEADLINE_MS: u64 = 45000;
+const STDOUT_BYTES: u64 = 16777216;
+const STDERR_BYTES: u64 = 2097152;
+const DISK: Str = "fn on_disk() -> i64 { 99 } fn main() -> i64 { on_disk() }\n";
+const DOCUMENT: Str = "fn present() -> i64 { 42 } fn main() -> i64 { present() }\n";
+const LINK_LIMIT: u64 = 1024;
+// JSON-RPC envelope plus quotation marks and escaped line breaks.
+const OPEN_OVERHEAD: u64 = 192;
+const DECL_LINE: u64 = 1;
+const LINK_LINE: u64 = 0;
+const LINK_COLUMN: u64 = 4;
+const CALL_COLUMN: u64 = 46;
+const INIT: u64 = 1;
+const LINK: u64 = 10;
+const CALL: u64 = 11;
+const SHUTDOWN: u64 = 9999;
+const REFUSAL: i64 = -32003;
+const PAIR: u64 = 2;
+// `vesper lsp` refuses this request (#9264). Once it answers, the check fails
+// and the refusal here is removed.
+const UNAVAILABLE: Str = "vesper: `vesper lsp` is not available in the Rust-free vesper yet: this request needs the Vesper session (#6625)\n";
+const ID: Str = "id";
+const RESULT: Str = "result";
+const ERROR: Str = "error";
+const PROTOCOL: Str = "2.0";
+
+fn definition(in uri: Str, id: u64, line: u64, column: u64) -> ChunkSeq[u8] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":".as_bytes()
+    );
+    put_u64(inout request, id);
+    request.extend(in ",\"params\":{\"textDocument\":{\"uri\":".as_bytes());
+    put_string(inout request, in uri.as_bytes());
+    request.extend(in "},\"position\":{\"line\":".as_bytes());
+    put_u64(inout request, line);
+    request.extend(in ",\"character\":".as_bytes());
+    put_u64(inout request, column);
+    request.extend(in "}}}".as_bytes());
+    request
+}
+
+fn did_open(in uri: Str) -> ChunkSeq[u8] {
+    let mut text = String::new();
+    text.push_str(in "//! ");
+    for _ in 0..(LINK_LIMIT +% 1) {
+        text.push_str(in "[present]; ");
+    }
+    text.push_str(in "\n");
+    text.push_str(in DOCUMENT);
+    let capacity = text.as_bytes().len() +% uri.as_bytes().len() +% OPEN_OVERHEAD;
+    let mut opened = ChunkSeq::with_capacity[u8](capacity);
+    opened.extend(
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":"
+            .as_bytes()
+    );
+    put_string(inout opened, in uri.as_bytes());
+    opened.extend(in ",\"text\":".as_bytes());
+    put_string(inout opened, in text.as_bytes());
+    opened.extend(in "}}}".as_bytes());
+    opened
+}
+
+fn requests(inout proc.{child}: BlackBoxProc, in uri: Str) -> bool eff [Ffi[StdProcess]] {
+    let opened = did_open(in uri);
+    let link = definition(in uri, LINK, LINK_LINE, LINK_COLUMN);
+    let call = definition(in uri, CALL, DECL_LINE, CALL_COLUMN);
+    let init = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{}}}";
+    let stop = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
+    let exit = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
+    write_frame(inout proc, in init.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in opened.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in link.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in call.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in stop.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in exit.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn endpoint(in d: Doc, span: u64, in expected: Doc, in name: Str) -> bool {
+    let node = field(in d, span, in name);
+    let point = field(in expected, root(in expected), in name);
+    let line = u64_value(in expected, field(in expected, point, in "line"));
+    let column = u64_value(in expected, field(in expected, point, in "character"));
+    entries(in d, node) == PAIR
+        && line != Option::None
+        && column != Option::None
+        && u64_value(in d, field(in d, node, in "line")) == line
+        && u64_value(in d, field(in d, node, in "character")) == column
+}
+
+fn location(in d: Doc, node: u64, in uri: Str) -> bool {
+    let span = field(in d, node, in "range");
+    let expected = parse(in include_str("data/definition.golden").as_bytes());
+    entries(in d, node) == PAIR
+        && !failed(in expected)
+        && str_is(in d, field(in d, node, in "uri"), in uri.as_bytes())
+        && entries(in d, span) == PAIR
+        && endpoint(in d, span, in expected, in "start")
+        && endpoint(in d, span, in expected, in "end")
+}
+
+fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
+    let mut cursor = Cursor { pos: 0 };
+    let mut initialized = false;
+    let mut refused = false;
+    let mut located = false;
+    let mut closed = false;
+    while cursor.pos < data.len() {
+        let Option::Some(frame) = read_frame(in data, inout cursor, default_limits()) else {
+            return false;
+        };
+        let d = parse(in data[frame.start..(frame.start +% frame.len)]);
+        let at = root(in d);
+        if failed(in d) || !str_is(in d, field(in d, at, in "jsonrpc"), in PROTOCOL.as_bytes()) {
+            return false;
+        }
+        let key = field(in d, at, in ID);
+        if key == NONE {
+            continue;
+        }
+        let id = u64_value(in d, key).unwrap_or(0);
+        let result = field(in d, at, in RESULT);
+        let error = field(in d, at, in ERROR);
+        if id == INIT && !initialized && error == NONE {
+            let caps = field(in d, result, in "capabilities");
+            initialized = is_true(in d, field(in d, caps, in "definitionProvider"));
+            if !initialized {
+                return false;
+            }
+        } else if id == LINK && !refused && result == NONE {
+            let details = field(in d, error, in "data");
+            refused = i64_value(in d, field(in d, error, in "code")) == Option::Some(REFUSAL)
+                && str_is(in d, field(in d, details, in "kind"), in "resource".as_bytes());
+            if !refused {
+                return false;
+            }
+        } else if id == CALL && !located && error == NONE {
+            located = location(in d, result, in uri);
+            if !located {
+                return false;
+            }
+        } else if id == SHUTDOWN
+            && !closed
+            && error == NONE
+            && result != NONE
+            && kind(in d, result) == NULL
+        {
+            closed = true;
+        } else {
+            return false;
+        }
+    }
+    initialized && refused && located && closed
+}
+
+fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in "/original-🦀.ves");
+    let mut uri = String::new();
+    uri.push_str(in "file://");
+    uri.push_str(in dir);
+    uri.push_str(in "/original-%F0%9F%A6%80.ves");
+    write(in file.as_str(), in DISK.as_bytes());
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: STDOUT_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let sent = requests(inout proc, in uri.as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if sent && output.stderr_bytes.as_slice().eq(in UNAVAILABLE.as_bytes()) {
+        return read_string(in file.as_str()).as_str() == DISK;
+    }
+    let normal = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    if !sent || !normal || output.truncated || output.stderr_bytes.len() > STDERR_BYTES {
+        write_stderr(in output.stderr_bytes.as_slice());
+        return false;
+    }
+    let valid = handle Fail[Perr] in {
+        answers(in output.stdout_bytes.as_slice(), in uri.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if valid {
+        write_stderr(in "the request is answered now: remove the expected refusal\n".as_bytes());
+    }
+    false
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let Option::Some(default_cli) = var(in COMPILER) else {
+        return 1;
+    };
+    let cli = selected_compiler(in default_cli.as_str(), in BINARY);
+    let scratch = match open(in TEMP) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return 1,
+    };
+    let dir = path(in scratch);
+    let pass = handle Fail[IoError] in {
+        session(in cli.as_str(), in dir.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && pass {
+        0
+    } else {
+        1
+    }
+}

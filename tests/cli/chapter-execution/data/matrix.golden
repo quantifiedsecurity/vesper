@@ -1,0 +1,138 @@
+effect Net {
+    fn recv_frame() -> u64;
+}
+
+effect Cancel {
+    fn check_cancelled() -> bool;
+}
+
+effect Storage {
+    fn append_wal(frame_bytes: u64);
+}
+
+copy struct IoError {
+    code: u64,
+}
+
+pub trait Source[r: eff = []] {
+    type Item: mod linear;
+
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2]
+where
+    S: Source[r1, Item = T],
+{
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => { acc = f(sink acc, sink item); },
+            Option::None => break acc,
+        }
+    }
+}
+
+tiled(4) copy struct TileSample {
+    hot value: u64,
+}
+
+struct TiledSource {
+    seq: TiledSeq[TileSample],
+    idx: u64,
+}
+
+impl Source for TiledSource {
+    type Item = u64;
+
+    fn next(inout self) -> Option[u64] {
+        if self.idx < self.seq.len() {
+            let i = self.idx;
+            self.idx = i +% 1;
+            match self.seq.try_get(i) {
+                Option::Some(row) => Option::Some(row.value),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        }
+    }
+}
+
+linear struct TcpFrame {
+    payload: u64,
+}
+
+linear struct WriteTxn {
+    committed_bytes: u64,
+}
+
+copy struct TcpFrameSource {
+    remaining: u64,
+}
+
+impl Source[[Net, Cancel]] for TcpFrameSource {
+    type Item = TcpFrame;
+
+    fn next(inout self) -> Option[TcpFrame] eff [Net, Cancel] {
+        if Cancel::check_cancelled() || self.remaining == 0 {
+            Option::None
+        } else {
+            self.remaining = self.remaining -% 1;
+            Option::Some(TcpFrame { payload: Net::recv_frame() })
+        }
+    }
+}
+
+fn apply_frame_to_txn(sink txn: WriteTxn, sink frame: TcpFrame) -> WriteTxn eff [Storage, Fail[IoError]] {
+    let WriteTxn { committed_bytes } = txn;
+    let TcpFrame { payload } = frame;
+    if payload == 0 {
+        Fail::raise(IoError { code: 1 })
+    } else {
+        Storage::append_wal(payload);
+        WriteTxn { committed_bytes: committed_bytes +% payload }
+    }
+}
+
+fn sum_pure(sink a: u64, sink b: u64) -> u64 {
+    a +% b
+}
+
+fn main() -> u64 {
+    let mut tiles = TiledSeq[TileSample]::new();
+    tiles.push(TileSample { value: 10 });
+    tiles.push(TileSample { value: 12 });
+    let mut tile_src = TiledSource { seq: tiles, idx: 0 };
+    let pure_sum = fold_source(inout tile_src, 0, sum_pure);
+
+    let mut tcp = TcpFrameSource { remaining: 2 };
+    let net_sum = handle Storage in {
+        handle Cancel in {
+            handle Net in {
+                handle Fail[IoError] in {
+                    let txn = fold_source(inout tcp, sink WriteTxn { committed_bytes: 0 }, apply_frame_to_txn);
+                    let WriteTxn { committed_bytes } = txn;
+                    committed_bytes
+                } with {
+                    return ok => ok,
+                    raise(_err, _k) => 0,
+                }
+            } with {
+                return v => v,
+                recv_frame(k) => k(10),
+            }
+        } with {
+            return v => v,
+            check_cancelled(k) => k(false),
+        }
+    } with {
+        return v => v,
+        append_wal(_bytes, k) => k(()),
+    };
+    pure_sum +% net_sum
+}

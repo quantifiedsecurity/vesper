@@ -1109,6 +1109,7 @@ copy struct FunctionValue {
     start: u64,
     end: u64,
     target: u64,
+    ex_ty: u32,
 }
 
 fn function_values(
@@ -1123,7 +1124,8 @@ fn function_values(
         if n.kind != EX_NAME || flag_set(in spans.callees.as_slice(), i) {
             continue;
         }
-        if !typed_as_function(in ck, in spans.typed, w(n.start), w(n.end)) {
+        let ex_ty = typed_function_type(in ck, in spans.typed, w(n.start), w(n.end));
+        if ex_ty == NONE32 {
             continue;
         }
         let name = name_text(in a, n.a);
@@ -1131,24 +1133,167 @@ fn function_values(
         if target == NONE64 {
             continue;
         }
-        let row = FunctionValue { start: w(n.start), end: w(n.end), target };
+        let row = FunctionValue { start: w(n.start), end: w(n.end), target, ex_ty };
         found.push(row);
     }
     found
 }
 
-// Whether core typing typed the name expression at `start..end` as a function.
-fn typed_as_function(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> bool {
+// The `TyKind::Fn` type core typing gave the name expression at `start..end`, or NONE32.
+fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u32 {
     let mut at = first_row(in typed, start);
     while at != NONE64 {
         let e = at;
         at = u64_at(in typed.next, e);
         let ex = ck.ex(n32(e));
         if ex.kind == CK_EX_NAME && ex.start == start && ex.end == end && e < ck.ex_types.len() {
-            return ck.ctx.types.node(u32_at(in ck.ex_types, e)).kind == TyKind::Fn;
+            let ty = u32_at(in ck.ex_types, e);
+            if ck.ctx.types.node(ty).kind == TyKind::Fn {
+                return ty;
+            }
+            return NONE32;
+        }
+    }
+    NONE32
+}
+
+fn has_infer_type(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Infer {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if has_infer_type(in ck, ck.ctx.types.arg(ty, i)) {
+                return true;
+            }
+        }
+        if node.kind == TyKind::Fn && has_infer_type(in ck, node.r) {
+            return true;
         }
     }
     false
+}
+
+fn match_ast_type(
+    in a: Ast,
+    in ck: Ck,
+    ast_ty: u32,
+    concrete_ty: u32,
+    in gen_names: ChunkSeq[u32],
+    inout bound_ty: ChunkSeq[u32],
+) {
+    if ast_ty == NONE32 {
+        return;
+    }
+    let at = type_at(in a, ast_ty);
+    if at.kind == TYPE_NAMED && list_len(in a, at.b) == 0 {
+        for gi in 0..gen_names.len() {
+            if u32_at(in gen_names, gi) == at.a {
+                if u32_at(in bound_ty, gi) == NONE32 {
+                    let _ = bound_ty.try_set(gi, concrete_ty);
+                }
+                return;
+            }
+        }
+    }
+    let cnode = ck.ctx.types.node(concrete_ty);
+    if at.kind == TYPE_NAMED && cnode.kind == TyKind::Named {
+        let n = list_len(in a, at.b);
+        if n == w(cnode.n) {
+            for i in 0..n {
+                match_ast_type(
+                    in a,
+                    in ck,
+                    list_at(in a, at.b, i),
+                    ck.ctx.types.arg(concrete_ty, i),
+                    in gen_names,
+                    inout bound_ty,
+                );
+            }
+        }
+    } else if at.kind == TYPE_TUPLE && cnode.kind == TyKind::Tuple {
+        let n = list_len(in a, at.a);
+        if n == w(cnode.n) {
+            for i in 0..n {
+                match_ast_type(
+                    in a,
+                    in ck,
+                    list_at(in a, at.a, i),
+                    ck.ctx.types.arg(concrete_ty, i),
+                    in gen_names,
+                    inout bound_ty,
+                );
+            }
+        }
+    } else if at.kind == TYPE_FUNCTION && cnode.kind == TyKind::Fn {
+        let n = list_len(in a, at.a) / PAIR_WORDS;
+        if n == w(cnode.n) {
+            for i in 0..n {
+                match_ast_type(
+                    in a,
+                    in ck,
+                    list_at(in a, at.a, i *% PAIR_WORDS +% PAIR_VALUE),
+                    ck.ctx.types.arg(concrete_ty, i),
+                    in gen_names,
+                    inout bound_ty,
+                );
+            }
+            match_ast_type(in a, in ck, at.b, cnode.r, in gen_names, inout bound_ty);
+        }
+    }
+}
+
+// Extracts concrete type arguments for a generic function used as a value
+// by matching its declared signature against core typing's instantiated `Fn` type.
+fn fval_instantiation(
+    in a: Ast,
+    in ck: Ck,
+    in fns: PlanFunctions,
+    value: FunctionValue,
+    inout gen_names: ChunkSeq[u32],
+    inout bound_ty: ChunkSeq[u32],
+) -> bool {
+    gen_names.clear();
+    bound_ty.clear();
+    let tf = fn_at(in a, plan_function(in fns, value.target));
+    for gi in 0..list_len(in a, tf.generics) {
+        let g = generic_at(in a, list_at(in a, tf.generics, gi));
+        if !g.row {
+            gen_names.push(g.name);
+            bound_ty.push(NONE32);
+        }
+    }
+    if gen_names.is_empty() {
+        return false;
+    }
+    let cnode = ck.ctx.types.node(value.ex_ty);
+    if cnode.kind != TyKind::Fn {
+        return false;
+    }
+    let param_count = list_len(in a, tf.params);
+    if param_count != w(cnode.n) {
+        return false;
+    }
+    for pi in 0..param_count {
+        let p = param_at(in a, list_at(in a, tf.params, pi));
+        match_ast_type(
+            in a,
+            in ck,
+            p.ty,
+            ck.ctx.types.arg(value.ex_ty, pi),
+            in gen_names,
+            inout bound_ty,
+        );
+    }
+    match_ast_type(in a, in ck, tf.result, cnode.r, in gen_names, inout bound_ty);
+    for gi in 0..gen_names.len() {
+        let ty = u32_at(in bound_ty, gi);
+        if ty == NONE32 || has_infer_type(in ck, ty) {
+            return false;
+        }
+    }
+    true
 }
 
 // A bound on a type parameter of a function: the parameter's name and the
@@ -1484,9 +1629,8 @@ fn plan_input(
     input_types: u64,
     inout tb_adts: ChunkSeq[u32],
 ) -> Option[ChunkSeq[u8]] {
-    let fns = match sorted_functions(in a) {
-        Option::Some(fns) => fns,
-        Option::None => return Option::None,
+    let Option::Some(fns) = sorted_functions(in a) else {
+        return Option::None;
     };
     let mut scratch = ReceiverScratch {
         path: ChunkSeq::new[u32](),
@@ -1499,9 +1643,8 @@ fn plan_input(
     let mut body = offsets;
     // The ADT table (the ADTs whose parameters are bounded) and the type
     // bounds, per ADT.
-    let tb_rows = match type_bound_rows(in ck, in fns, in original) {
-        Option::Some(rows) => rows,
-        Option::None => return Option::None,
+    let Option::Some(tb_rows) = type_bound_rows(in ck, in fns, in original) else {
+        return Option::None;
     };
     for i in 0..tb_rows.len() {
         let row = tb_rows.try_get(i)
@@ -1647,9 +1790,8 @@ fn plan_input(
         let mut call_count: u64 = 0;
         let from = first_call(in calls.as_slice(), w(f.start));
         for i in from..calls.len() {
-            let call = match calls.try_get(i) {
-                Option::Some(call) => call,
-                Option::None => return Option::None,
+            let Option::Some(call) = calls.try_get(i) else {
+                return Option::None;
             };
             if call.start > w(f.end) {
                 break;
@@ -1701,18 +1843,49 @@ fn plan_input(
                 body.push(model_word);
             }
         }
+        // Concretely instantiated generic function values are lowered like
+        // direct calls so `mono_plan` specializes them and rewrites the name
+        // expression to the monomorphic clone.
+        let mut fval_gens = ChunkSeq::new[u32]();
+        let mut fval_tys = ChunkSeq::new[u32]();
+        let mut unresolved_values = ChunkSeq::new[FunctionValue]();
+        for value in values.as_slice() {
+            if value.start >= w(f.start) && value.end <= w(f.end) {
+                if fval_instantiation(in a, in ck, in fns, value, inout fval_gens, inout fval_tys) {
+                    call_count = call_count +% 1;
+                    body.push(value.start);
+                    body.push(value.end);
+                    body.push(value.target);
+                    body.push(fval_gens.len());
+                    for gi in 0..fval_gens.len() {
+                        let gname = name_text(in a, u32_at(in fval_gens, gi));
+                        let key_word = enc_name(inout e, gname.as_bytes());
+                        body.push(key_word);
+                        let ty_word = enc_type(inout e, in ck, u32_at(in fval_tys, gi));
+                        body.push(ty_word);
+                    }
+                    let layers = model_scopes_at(in original, value.start);
+                    body.push(layers.len());
+                    for model in layers.as_slice() {
+                        body.push(1);
+                        let model_word = enc_name(inout e, model.as_bytes());
+                        body.push(model_word);
+                    }
+                } else {
+                    unresolved_values.push(value);
+                }
+            }
+        }
         let _ = body.try_set(call_count_at, call_count);
-        // The function values, then the walked types that hold a bounded ADT.
+        // Uninstantiated function values, then the walked types that hold a bounded ADT.
         let count_at = body.len();
         body.push(0);
         let mut value_count: u64 = 0;
-        for value in values.as_slice() {
-            if value.start >= w(f.start) && value.end <= w(f.end) {
-                body.push(value.start);
-                body.push(value.end);
-                body.push(value.target);
-                value_count = value_count +% 1;
-            }
+        for value in unresolved_values.as_slice() {
+            body.push(value.start);
+            body.push(value.end);
+            body.push(value.target);
+            value_count = value_count +% 1;
         }
         let _ = body.try_set(count_at, value_count);
         let walked = walked_types(in ck, w(f.start), w(f.end), in tb_adts, inout walked_seen);
@@ -2094,9 +2267,8 @@ fn mono_plan_reported_normalized(
         Option::Some(bytes) => bytes,
         Option::None => return mono_declined(STAGE_INPUT),
     };
-    let words = match pact_session_input_words_of(in original) {
-        Option::Some(words) => words,
-        Option::None => return mono_declined(STAGE_SESSION_WORDS),
+    let Option::Some(words) = pact_session_input_words_of(in original) else {
+        return mono_declined(STAGE_SESSION_WORDS);
     };
     let session_bytes = words_bytes_from(in words, 0);
     let mut session = session_open(in session_bytes.as_slice());

@@ -1,9 +1,7 @@
 """Ports built by the Stage 2 port builder by default.
 
 Each name is a port library (the `library` of a `vesper_port_object`: the
-second field of tests/support/ports.rs, or `hybrid_native_backend`,
-the machine encoders of packages/vesper-native-backend that
-crates/vesper-native-encoder-tests links) whose object, interface and
+second field of tests/support/ports.rs) whose object, interface and
 binding the Stage 2 port builder writes for x86_64-unknown-linux-gnu (the
 test checks that the builds reproduce). tools/bazel/vesper_port.bzl
 builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
@@ -19,9 +17,7 @@ STAGE2_OBJECTS = [
     "arrays",
     "atoms",
     "bench",
-    "flux",
     "fnptrs",
-    "hybrid_native_backend",
     "kit",
     "pilot",
     "port_build",

@@ -84,7 +84,6 @@ pub const TAGS: u8 = 13;
 const TAG_ORDER: u8 = 6;
 pub const EXPORTS: u8 = 7;
 pub const START: u8 = 8;
-pub const NO_START: u64 = 0xffffffffffffffff;
 pub const ELEMENTS: u8 = 9;
 pub const CODE: u8 = 10;
 pub const DATA: u8 = 11;
@@ -186,8 +185,8 @@ pub copy struct Link {
 }
 
 pub copy struct Signature {
-    canonical: u64,
-    parent: u64,
+    canonical: Option[u64],
+    parent: Option[u64],
     sealed: bool,
     group: Cursor,
     base: u64,
@@ -223,7 +222,7 @@ pub copy struct Global {
 pub copy struct Table {
     kind: u8,
     index_kind: u8,
-    owner: u64,
+    owner: Option[u64],
     pos: u64,
     size: u64,
     capacity: u64,
@@ -477,12 +476,12 @@ pub copy struct Limits {
 
 pub copy struct Image {
     slot: u64,
-    base: u64,
+    base: Option[u64],
     limits: Limits,
 }
 
 pub copy struct Tag {
-    signature: u64,
+    signature: Option[u64],
     identity: u64,
 }
 
@@ -549,8 +548,8 @@ pub struct Module {
     counted: bool,
     passive_bytes: ChunkSeq[u8],
     entry: u64,
-    start: u64,
-    post: u64,
+    start: Option[u64],
+    post: Option[u64],
     memory: bool,
     imported_memory: bool,
     shared_memory: bool,
@@ -641,25 +640,27 @@ pub fn non_null(kind: u8) -> u8 {
 }
 
 pub fn function_ref(sig: Signature) -> u8 {
-    if sig.canonical > widen_u64(TYPE_INDEX_MASK) {
-        non_null(FUNCREF)
-    } else {
-        NON_NULL_TYPED | wrapping_u8(sig.canonical)
+    match sig.canonical {
+        Option::Some(canonical) if canonical <= widen_u64(TYPE_INDEX_MASK) => {
+            NON_NULL_TYPED | wrapping_u8(canonical)
+        }
+        _ => non_null(FUNCREF),
     }
 }
 
 pub fn indexed_heap(t: Signature) -> u8 eff [Fail[u64]] {
+    let canonical = known(t.canonical);
     if t.result == STRUCT_TYPE {
-        require(t.canonical <= widen_u64(STRUCT_INDEX_MASK));
-        return STRUCT_REF | ABSTRACT_NULLABLE | wrapping_u8(t.canonical);
+        require(canonical <= widen_u64(STRUCT_INDEX_MASK));
+        return STRUCT_REF | ABSTRACT_NULLABLE | wrapping_u8(canonical);
     }
     if t.result == ARRAY_TYPE {
-        require(t.canonical <= widen_u64(ARRAY_INDEX_MASK));
-        return ARRAY_REF | ABSTRACT_NULLABLE | wrapping_u8(t.canonical);
+        require(canonical <= widen_u64(ARRAY_INDEX_MASK));
+        return ARRAY_REF | ABSTRACT_NULLABLE | wrapping_u8(canonical);
     }
     require(t.result != CONT_TYPE && t.result != YIELD_RESULTS);
-    require(t.canonical <= widen_u64(TYPE_INDEX_MASK));
-    TYPED_FUNC | wrapping_u8(t.canonical)
+    require(canonical <= widen_u64(TYPE_INDEX_MASK));
+    TYPED_FUNC | wrapping_u8(canonical)
 }
 
 pub fn function_heap_type(in bytes: Slice[u8], inout c: Cursor, in types: Slice[Signature]) -> u8
@@ -749,7 +750,7 @@ fn signature(
         require(count <= 1);
         if count == 1 {
             let parent = index(in bytes, inout c);
-            require(parent < sig.canonical);
+            require(parent < known(sig.canonical));
             let base = type_at(in types, parent);
             require(!base.sealed);
             sig.parent = base.canonical;
@@ -815,27 +816,63 @@ fn signature(
     sig
 }
 
-pub fn indexed_kind(kind: u8) -> u64 {
+// The type index a reference kind names, if it names one.
+pub fn indexed_kind(kind: u8) -> Option[u64] {
     if kind >= TYPED_FUNC {
-        widen_u64(kind & TYPE_INDEX_MASK)
+        Option::Some(widen_u64(kind & TYPE_INDEX_MASK))
     } else if struct_ref(kind) {
-        widen_u64(kind & STRUCT_INDEX_MASK)
+        Option::Some(widen_u64(kind & STRUCT_INDEX_MASK))
     } else if array_ref(kind) {
-        widen_u64(kind & ARRAY_INDEX_MASK)
+        Option::Some(widen_u64(kind & ARRAY_INDEX_MASK))
     } else {
-        NO_START
+        Option::None
+    }
+}
+
+// A type's identity in the importing module, if it has one there.
+pub fn mapped_type(in mapped: Slice[Option[u64]], i: u64) -> Option[u64] {
+    match mapped.try_get(i) {
+        Option::Some(entry) => entry,
+        Option::None => Option::None,
+    }
+}
+
+pub fn translated(in mapped: Slice[Option[u64]], x: Option[u64]) -> Option[u64] {
+    match x {
+        Option::Some(at) => mapped_type(in mapped, at),
+        Option::None => Option::None,
+    }
+}
+
+pub fn known(x: Option[u64]) -> u64 eff [Fail[u64]] {
+    match x {
+        Option::Some(value) => value,
+        Option::None => Fail::raise(INVALID),
     }
 }
 
 // References inside a recursive group compare by binder position.
 // References outside the group compare by previously established
 // canonical identities, translated through the provider map at link time.
-fn matching_kind(a: u8, b: u8, left: Cursor, right: Cursor, in mapped: Slice[u64]) -> bool {
-    let x = indexed_kind(a);
-    let y = indexed_kind(b);
-    if x == NO_START || y == NO_START {
-        return a == b;
+fn matching_kind(a: u8, b: u8, left: Cursor, right: Cursor, in mapped: Slice[Option[u64]]) -> bool {
+    match indexed_kind(a) {
+        Option::None => a == b,
+        Option::Some(x) => match indexed_kind(b) {
+            Option::None => a == b,
+            Option::Some(y) => matching_index(a, b, x, y, left, right, in mapped),
+        },
     }
+}
+
+fn matching_index(
+    a: u8,
+    b: u8,
+    x: u64,
+    y: u64,
+    left: Cursor,
+    right: Cursor,
+    in mapped: Slice[Option[u64]],
+) -> bool {
     if (non_null(a) == a) != (non_null(b) == b) {
         return false;
     }
@@ -843,7 +880,7 @@ fn matching_kind(a: u8, b: u8, left: Cursor, right: Cursor, in mapped: Slice[u64
         return x >= left.pos && y >= right.pos && x -% left.pos == y -% right.pos;
     }
     if mapped.len() > 0 {
-        return mapped.try_get(x).unwrap_or(NO_START) == y;
+        return mapped_type(in mapped, x) == Option::Some(y);
     }
     x == y
 }
@@ -867,7 +904,7 @@ fn matching_group(
     in target: Slice[Signature],
     in right: Slice[u8],
     b: Cursor,
-    in mapped: Slice[u64],
+    in mapped: Slice[Option[u64]],
 ) -> bool eff [Fail[u64]] {
     if a.end -% a.pos != b.end -% b.pos {
         return false;
@@ -879,7 +916,7 @@ fn matching_group(
         if !comparable(x)
             || !comparable(y)
             || x.sealed != y.sealed
-            || (x.parent == NO_START) != (y.parent == NO_START)
+            || x.parent.is_none() != y.parent.is_none()
             || (x.result == STRUCT_TYPE) != (y.result == STRUCT_TYPE)
             || (x.result == ARRAY_TYPE) != (y.result == ARRAY_TYPE)
             || x.arity != y.arity
@@ -887,19 +924,24 @@ fn matching_group(
         {
             return false;
         }
-        if x.parent != NO_START {
-            // A recursive supertype is bound by this group. Its index
-            // can coincide numerically with an earlier, external type.
-            if (x.parent >= a.pos) != (y.parent >= b.pos) {
-                return false;
-            }
-            let expected = if x.parent >= a.pos {
-                b.pos +% (x.parent -% a.pos)
-            } else {
-                mapped.try_get(x.parent).unwrap_or(x.parent)
-            };
-            if expected != y.parent {
-                return false;
+        if let Option::Some(first) = x.parent {
+            if let Option::Some(second) = y.parent {
+                // A recursive supertype is bound by this group. Its index
+                // can coincide numerically with an earlier, external type.
+                if (first >= a.pos) != (second >= b.pos) {
+                    return false;
+                }
+                let expected = if first >= a.pos {
+                    Option::Some(b.pos +% (first -% a.pos))
+                } else {
+                    match mapped.try_get(first) {
+                        Option::Some(entry) => entry,
+                        Option::None => Option::Some(first),
+                    }
+                };
+                if expected != Option::Some(second) {
+                    return false;
+                }
             }
         }
         for p in 0..x.arity +% results {
@@ -920,12 +962,12 @@ fn find_group(
     in target: Slice[Signature],
     in right: Slice[u8],
     limit: u64,
-    in mapped: Slice[u64],
-) -> u64 eff [Fail[u64]] {
+    in mapped: Slice[Option[u64]],
+) -> Option[u64] eff [Fail[u64]] {
     let mut i: u64 = 0;
     while i < limit {
         let prior = type_at(in target, i);
-        if prior.canonical == i
+        if prior.canonical == Option::Some(i)
             && matching_group(
                 in source,
                 in left,
@@ -936,11 +978,11 @@ fn find_group(
                 in mapped,
             )
         {
-            return i;
+            return Option::Some(i);
         }
         i = prior.group.end;
     }
-    NO_START
+    Option::None
 }
 
 pub fn type_map(
@@ -948,13 +990,14 @@ pub fn type_map(
     in left: Slice[u8],
     in target: Slice[Signature],
     in right: Slice[u8],
-) -> ChunkSeq[u64] eff [Fail[u64]] {
-    let mut mapped = ChunkSeq::new[u64]();
+) -> ChunkSeq[Option[u64]] eff [Fail[u64]] {
+    let mut mapped = ChunkSeq::new[Option[u64]]();
     while mapped.len() < source.len() {
         let first = type_at(in source, mapped.len());
         let group = first.group;
-        let base = if first.canonical < group.pos {
-            mapped.try_get(first.canonical).unwrap_or(NO_START)
+        let canonical = known(first.canonical);
+        let base = if canonical < group.pos {
+            mapped_type(in mapped.as_slice(), canonical)
         } else {
             find_group(
                 in source,
@@ -967,13 +1010,10 @@ pub fn type_map(
             )
         };
         for i in group.pos..group.end {
-            mapped.push(
-                if base == NO_START {
-                    NO_START
-                } else {
-                    base +% (i -% group.pos)
-                }
-            );
+            mapped.push(match base {
+                Option::Some(at) => Option::Some(at +% (i -% group.pos)),
+                Option::None => Option::None,
+            });
         }
     }
     mapped
@@ -986,32 +1026,33 @@ pub fn plan_types(
     in guest: Module,
     first: u64,
     offset: u64,
-    inout mapped: ChunkSeq[u64],
+    inout mapped: ChunkSeq[Option[u64]],
     inout added: ChunkSeq[Signature],
     inout values: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let mut next = first;
     for i in 0..guest.types.len() {
-        if mapped.try_get(i).unwrap_or(NO_START) != NO_START {
+        if mapped_type(in mapped.as_slice(), i).is_some() {
             continue;
         }
         let sig = type_at(in guest.types.as_slice(), i);
-        if sig.canonical < i {
-            let alias = mapped.try_get(sig.canonical).unwrap_or(NO_START);
+        let canonical = known(sig.canonical);
+        if canonical < i {
+            let alias = mapped_type(in mapped.as_slice(), canonical);
             mapped.try_set(i, alias);
         } else {
             if next >= MAX_TYPES || !comparable(sig) {
                 return Fail::raise(LINK_ERROR);
             }
-            mapped.try_set(i, next);
+            mapped.try_set(i, Option::Some(next));
             next = next +% 1;
         }
     }
     values.extend(in guest.type_values.as_slice());
     for i in 0..guest.types.len() {
         let mut sig = type_at(in guest.types.as_slice(), i);
-        let id = mapped.try_get(i).unwrap_or(NO_START);
-        if id < first || sig.canonical < i {
+        let id = known(mapped_type(in mapped.as_slice(), i));
+        if id < first || known(sig.canonical) < i {
             continue;
         }
         let count = sig.arity +% (sig.returns.end -% sig.returns.pos);
@@ -1021,9 +1062,9 @@ pub fn plan_types(
             values.try_set(pos, mapped_kind(kind, kind, in mapped.as_slice()));
         }
         sig.result = mapped_kind(sig.result, sig.result, in mapped.as_slice());
-        sig.canonical = id;
-        sig.parent = mapped.try_get(sig.parent).unwrap_or(NO_START);
-        let start = mapped.try_get(sig.group.pos).unwrap_or(NO_START);
+        sig.canonical = Option::Some(id);
+        sig.parent = translated(in mapped.as_slice(), sig.parent);
+        let start = known(mapped_type(in mapped.as_slice(), sig.group.pos));
         sig.group = Cursor { pos: start, end: start +% (sig.group.end -% sig.group.pos) };
         sig.params = sig.params +% offset;
         sig.returns.pos = sig.returns.pos +% offset;
@@ -1090,8 +1131,8 @@ fn read_group(
     // references within it, but never references to a later group.
     for i in group.pos..group.end {
         types.push(Signature {
-            canonical: i,
-            parent: NO_START,
+            canonical: Option::Some(i),
+            parent: Option::None,
             sealed: true,
             group,
             base,
@@ -1106,7 +1147,7 @@ fn read_group(
         let sig = signature(in bytes, inout section, in types.as_slice(), initial, inout values);
         types.try_set(i, sig);
     }
-    let empty = ChunkSeq::new[u64]();
+    let empty = ChunkSeq::new[Option[u64]]();
     let prior = find_group(
         in types.as_slice(),
         in values.as_slice(),
@@ -1120,38 +1161,38 @@ fn read_group(
     // forward references to structs and aliases of an earlier group.
     for i in group.pos..group.end {
         let mut sig = type_at(in types.as_slice(), i);
-        if prior != NO_START {
-            sig.canonical = prior +% (i -% group.pos);
+        if let Option::Some(at) = prior {
+            sig.canonical = Option::Some(at +% (i -% group.pos));
         }
         if comparable(sig) {
             let results = sig.returns.end -% sig.returns.pos;
             for p in 0..sig.arity +% results {
                 let pos = value_position(sig, p);
                 let kind = values.try_get(pos).unwrap_or(EMPTY);
-                let index = indexed_kind(kind);
-                if index >= group.pos && index < group.end {
-                    let target = if prior == NO_START {
-                        index
-                    } else {
-                        prior +% (index -% group.pos)
-                    };
-                    let resolved = indexed_heap(type_at(in types.as_slice(), target));
-                    values.try_set(
-                        pos,
-                        if non_null(kind) == kind {
-                            non_null(resolved)
-                        } else {
-                            resolved
-                        },
-                    );
+                if let Option::Some(index) = indexed_kind(kind) {
+                    if index >= group.pos && index < group.end {
+                        let target = match prior {
+                            Option::Some(at) => at +% (index -% group.pos),
+                            Option::None => index,
+                        };
+                        let resolved = indexed_heap(type_at(in types.as_slice(), target));
+                        values.try_set(
+                            pos,
+                            if non_null(kind) == kind {
+                                non_null(resolved)
+                            } else {
+                                resolved
+                            },
+                        );
+                    }
                 }
             }
             if results == 1 {
                 sig.result = values.try_get(sig.returns.pos -% base).unwrap_or(EMPTY);
             }
         }
-        if sig.parent != NO_START {
-            let parent = type_at(in types.as_slice(), sig.parent);
+        if let Option::Some(at) = sig.parent {
+            let parent = type_at(in types.as_slice(), at);
             check_parent(in types.as_slice(), in values.as_slice(), parent, sig);
             sig.parent = parent.canonical;
         }
@@ -1230,7 +1271,7 @@ fn tag_type(in bytes: Slice[u8], inout c: Cursor, in types: Slice[Signature]) ->
     require(read(in bytes, inout c) == EXCEPTION_TAG);
     let sig = type_at(in types, index(in bytes, inout c));
     require(sig.result == EMPTY);
-    sig.canonical
+    known(sig.canonical)
 }
 
 pub fn same(in data: Slice[u8], a: Cursor, b: Cursor) -> bool {
@@ -1343,7 +1384,7 @@ fn read_table(
     tables.push(Table {
         kind,
         index_kind,
-        owner: NO_START,
+        owner: Option::None,
         pos,
         size: n,
         capacity: n,
@@ -1490,8 +1531,12 @@ pub fn operand_type(in bytes: Slice[u8], inout c: Cursor, in types: Slice[Signat
 // Imported globals belong to the provider's index spaces.
 // Resolve their types against the consumer's declarations before using
 // them in table or element initializers.
-fn import_global(entry: Global, expected: u8, mutable: bool, in mapped_types: Slice[u64]) -> u64
-    eff [Fail[u64]] {
+fn import_global(
+    entry: Global,
+    expected: u8,
+    mutable: bool,
+    in mapped_types: Slice[Option[u64]],
+) -> u64 eff [Fail[u64]] {
     if entry.mutable != mutable
         || (!scalar(entry.kind)
             && entry.kind != V128
@@ -1509,9 +1554,16 @@ fn import_global(entry: Global, expected: u8, mutable: bool, in mapped_types: Sl
     entry.value
 }
 
-pub fn mapped_kind(kind: u8, expected: u8, in mapped_types: Slice[u64]) -> u8 eff [Fail[u64]] {
+pub fn mapped_kind(kind: u8, expected: u8, in mapped_types: Slice[Option[u64]]) -> u8
+    eff [Fail[u64]] {
     if struct_ref(kind) || array_ref(kind) {
-        let index = mapped_types.try_get(indexed_kind(kind)).unwrap_or(NO_START);
+        let index = match indexed_kind(kind) {
+            Option::Some(at) => match mapped_type(in mapped_types, at) {
+                Option::Some(found) => found,
+                Option::None => return Fail::raise(LINK_ERROR),
+            },
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
         let mask = if struct_ref(kind) {
             STRUCT_INDEX_MASK
         } else {
@@ -1524,7 +1576,10 @@ pub fn mapped_kind(kind: u8, expected: u8, in mapped_types: Slice[u64]) -> u8 ef
     }
     let mut actual = kind;
     if actual >= TYPED_FUNC && expected >= TYPED_FUNC {
-        let mapped = mapped_types.try_get(widen_u64(actual & TYPE_INDEX_MASK)).unwrap_or(NO_START);
+        let mapped = match mapped_type(in mapped_types, widen_u64(actual & TYPE_INDEX_MASK)) {
+            Option::Some(found) => found,
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
         if mapped > widen_u64(TYPE_INDEX_MASK) {
             return Fail::raise(LINK_ERROR);
         }
@@ -1565,14 +1620,17 @@ fn import_function(
     in types: Slice[Signature],
     symbol: u64,
     expected: Signature,
-    in mapped: Slice[u64],
+    in mapped: Slice[Option[u64]],
 ) -> Function eff [Fail[u64]] {
     let mut f = match functions.try_get(symbol) {
         Option::Some(func) => func,
         Option::None => return Fail::raise(LINK_ERROR),
     };
-    let actual = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
-    if !derives(in types, actual, expected.canonical) {
+    let actual = match translated(in mapped, f.signature.canonical) {
+        Option::Some(found) => found,
+        Option::None => return Fail::raise(LINK_ERROR),
+    };
+    if !derives(in types, actual, known(expected.canonical)) {
         return Fail::raise(LINK_ERROR);
     }
     f.signature = expected;
@@ -1638,8 +1696,10 @@ pub fn read_linked(
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
     let mut counted = false;
+    // For each global, the provider slot it shares, if it shares one.
+    let mut aliased = ChunkSeq::new[Option[u64]]();
     let mut data_count: u64 = 0;
-    let mut start = NO_START;
+    let mut start: Option[u64] = Option::None;
     let mut memory = false;
     let mut limits = Limits { index_kind: I32, initial: 0, limit: 0, bounded: false };
     let mut shared_memory = false;
@@ -1688,7 +1748,7 @@ pub fn read_linked(
                     in types.as_slice(),
                     in type_values.as_slice(),
                 ),
-                Option::None => ChunkSeq::new[u64](),
+                Option::None => ChunkSeq::new[Option[u64]](),
             };
             for i in 0..count {
                 let module = read_name(in bytes, inout section);
@@ -1807,7 +1867,7 @@ pub fn read_linked(
                             return Fail::raise(LINK_ERROR);
                         }
                         t.kind = requested.kind;
-                        t.owner = symbol;
+                        t.owner = Option::Some(symbol);
                         if storage.attaching {
                             t = pending_table(in tables.as_slice(), t, inout elements);
                         } else {
@@ -1835,17 +1895,19 @@ pub fn read_linked(
                             Option::Some(t) => t,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        if mapped.try_get(tag.signature).unwrap_or(NO_START) != signature {
+                        if translated(in mapped.as_slice(), tag.signature)
+                            != Option::Some(signature)
+                        {
                             return Fail::raise(LINK_ERROR);
                         }
                         tag.identity
                     };
-                    tags.push(Tag { signature, identity });
+                    tags.push(Tag { signature: Option::Some(signature), identity });
                 } else if kind == GLOBAL_KIND {
                     let t = operand_type(in bytes, inout section, in types.as_slice());
                     let flag = read(in bytes, inout section);
                     require(flag <= MUTABLE);
-                    let mut alias = NO_START;
+                    let mut alias: Option[u64] = Option::None;
                     let mut upper: u64 = 0;
                     let value = if checking {
                         0
@@ -1864,15 +1926,16 @@ pub fn read_linked(
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
                         if flag == MUTABLE {
-                            alias = entry.slot;
+                            alias = Option::Some(entry.slot);
                         }
                         upper = entry.upper;
                         import_global(entry, t, flag == MUTABLE, in mapped.as_slice())
                     };
+                    aliased.push(alias);
                     globals.push(Global {
                         kind: t,
                         mutable: flag == MUTABLE,
-                        slot: alias,
+                        slot: 0,
                         value,
                         upper,
                     });
@@ -1923,7 +1986,7 @@ pub fn read_linked(
                         return Fail::raise(LINK_ERROR);
                     }
                     let mut actual = requested;
-                    let mut base = NO_START;
+                    let mut base: Option[u64] = Option::None;
                     if guest_memory {
                         // A consumer's minimum may be smaller and its maximum
                         // larger. Execution uses the supplied memory's limits.
@@ -1939,7 +2002,7 @@ pub fn read_linked(
                                 Option::None => return Fail::raise(LINK_ERROR),
                             };
                             base = image.base;
-                            if base != NO_START {
+                            if base.is_some() {
                                 actual = image.limits;
                             }
                         }
@@ -2033,7 +2096,11 @@ pub fn read_linked(
                 }
                 images.push(Image {
                     slot: first +% i,
-                    base: if private { 0 } else { NO_START },
+                    base: if private {
+                        Option::Some(0)
+                    } else {
+                        Option::None
+                    },
                     limits: bounds,
                 });
                 memory = true;
@@ -2081,13 +2148,8 @@ pub fn read_linked(
                 } else {
                     scalar_initializer(in bytes, inout section, kind, in globals.as_slice())
                 };
-                globals.push(Global {
-                    kind,
-                    mutable: flag == MUTABLE,
-                    slot: NO_START,
-                    value,
-                    upper,
-                });
+                aliased.push(Option::None);
+                globals.push(Global { kind, mutable: flag == MUTABLE, slot: 0, value, upper });
             }
         } else if id == TAGS {
             require(count <= MAX_TYPES -% tags.len());
@@ -2096,7 +2158,7 @@ pub fn read_linked(
                 // Each module occupies a disjoint interval of the source.
                 // The declaration offset survives imports and re-exports.
                 let identity = section.pos;
-                tags.push(Tag { signature, identity });
+                tags.push(Tag { signature: Option::Some(signature), identity });
             }
         } else if id == EXPORTS {
             require(count <= MAX_EXPORTS);
@@ -2132,8 +2194,9 @@ pub fn read_linked(
         } else if id == START {
             // Unlike the vector sections, the first integer is the
             // function index itself. Imported Nexus functions take args.
-            start = count -% imports.len();
-            let sig = type_at(in declarations.as_slice(), start);
+            let initial = count -% imports.len();
+            start = Option::Some(initial);
+            let sig = type_at(in declarations.as_slice(), initial);
             require(sig.arity == 0 && sig.result == EMPTY);
         } else if id == ELEMENTS {
             require(count <= MAX_SEGMENTS);
@@ -2149,6 +2212,8 @@ pub fn read_linked(
                 let active = mode == ACTIVE || mode == ACTIVE_TABLE;
                 let mut expected = FUNCREF;
                 let mut destination = Cursor { pos: 0, end: 0 };
+                // Set when an active segment starts past its table.
+                let mut beyond = false;
                 if active {
                     let table = if mode == ACTIVE {
                         0
@@ -2164,11 +2229,11 @@ pub fn read_linked(
                         t.index_kind,
                         in globals.as_slice(),
                     );
-                    destination.pos = if offset > t.size {
-                        NO_START
+                    if offset > t.size {
+                        beyond = true;
                     } else {
-                        destination.pos +% offset
-                    };
+                        destination.pos = destination.pos +% offset;
+                    }
                 }
                 let kind = if mode != ACTIVE && expressions {
                     value_type(in bytes, inout section, in types.as_slice())
@@ -2189,10 +2254,7 @@ pub fn read_linked(
                 );
                 let n = index(in bytes, inout section);
                 require(n <= MAX_ELEMENTS);
-                if active
-                    && !checking
-                    && (destination.pos > destination.end || n > destination.end -% destination.pos)
-                {
+                if active && !checking && (beyond || n > destination.end -% destination.pos) {
                     if !storage.attaching {
                         return Fail::raise(BOUNDS);
                     }
@@ -2289,10 +2351,9 @@ pub fn read_linked(
     // Keep provider-private globals outside the input module's index space.
     for i in 0..globals.len() {
         if let Option::Some(mut g) = globals.try_get(i) {
-            g.slot = if g.slot == NO_START {
-                i
-            } else {
-                globals.len() +% g.slot
+            g.slot = match aliased.try_get(i) {
+                Option::Some(Option::Some(shared)) => globals.len() +% shared,
+                _ => i,
             };
             globals.try_set(i, g);
         }
@@ -2337,7 +2398,7 @@ pub fn read_linked(
         passive_bytes,
         entry: 0,
         start,
-        post: NO_START,
+        post: Option::None,
         memory,
         imported_memory,
         shared_memory,

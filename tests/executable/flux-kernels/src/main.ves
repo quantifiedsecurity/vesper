@@ -1,0 +1,126 @@
+// The frontier's watermark and the manifest parser's row check.
+use @vesper/flux::{CpErr, FrErr, dur_nodes, frontier_acquire, frontier_retire};
+
+const CAPACITY: u64 = 4;
+const EARLY: i64 = 3;
+const LATE: i64 = 7;
+
+// A manifest of one node of width 1 holding one batch.
+const WIDTH: u64 = 1;
+const ROWS: u64 = 1;
+const LIMIT: u64 = 16;
+const TICKS: u64 = 1;
+const DIGEST_BYTES: u64 = 32;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const WORD_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+const TAG_BYTES: u64 = 1;
+const BUDGET: u64 = 65536;
+
+// The watermarks of two holds, then of one, then of none.
+fn watermarks(inout seen: ChunkSeq[i64]) eff [Fail[FrErr]] {
+    let mut gens = ChunkSeq::new[u64]();
+    let mut holds = ChunkSeq::new[i64]();
+    let mut live = ChunkSeq::new[u8]();
+    let mut watermark: i64 = 0;
+    let early = frontier_acquire(
+        inout gens,
+        inout holds,
+        inout live,
+        CAPACITY,
+        inout watermark,
+        EARLY,
+    );
+    let late = frontier_acquire(
+        inout gens,
+        inout holds,
+        inout live,
+        CAPACITY,
+        inout watermark,
+        LATE,
+    );
+    seen.push(watermark);
+    let first = gens.try_get(early).unwrap_or(0);
+    frontier_retire(in gens, in holds, inout live, inout watermark, early, first, EARLY);
+    seen.push(watermark);
+    let second = gens.try_get(late).unwrap_or(0);
+    frontier_retire(in gens, in holds, inout live, inout watermark, late, second, LATE);
+    seen.push(watermark);
+}
+
+fn put(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+    let mut rest = value;
+    for _ in 0..width {
+        bytes.push(wrapping_u8(rest & BYTE_MASK));
+        rest = rest >> BYTE_BITS;
+    }
+}
+
+// Whether a manifest whose batch holds `batch_rows` rows parses.
+fn parses(batch_rows: u64) -> bool {
+    let mut body = ChunkSeq::new[u8]();
+    put(inout body, 1, WORD_BYTES);
+    put(inout body, WIDTH, WORD_BYTES);
+    put(inout body, ROWS, LONG_BYTES);
+    put(inout body, 1, WORD_BYTES);
+    put(inout body, 0, DIGEST_BYTES);
+    put(inout body, 0, LONG_BYTES);
+    put(inout body, TICKS, LONG_BYTES);
+    put(inout body, batch_rows, LONG_BYTES);
+    put(inout body, 0, TAG_BYTES);
+    let mut widths = ChunkSeq::new[u64]();
+    widths.push(WIDTH);
+    let mut budget: u64 = BUDGET;
+    handle Fail[CpErr] in {
+        let _nodes = dur_nodes(
+            in body.as_slice(),
+            0,
+            in widths.as_slice(),
+            TICKS,
+            LIMIT,
+            LIMIT,
+            LIMIT,
+            LIMIT,
+            0,
+            0,
+            inout budget,
+        );
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn check() -> u64 {
+    let mut seen = ChunkSeq::new[i64]();
+    let held = handle Fail[FrErr] in {
+        watermarks(inout seen);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !held {
+        return 1;
+    }
+    if seen.try_get(0).unwrap_or(0) != EARLY {
+        return 2;
+    }
+    if seen.try_get(1).unwrap_or(0) != LATE {
+        return 3;
+    }
+    if seen.try_get(2).unwrap_or(0) != LATE {
+        return 4;
+    }
+    if !parses(ROWS) {
+        return 5;
+    }
+    if parses(0) {
+        return 6;
+    }
+    0
+}
+
+fn main() -> u64 { check() }

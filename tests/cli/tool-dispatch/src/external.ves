@@ -1,0 +1,237 @@
+// The compiler is in a separate scratch directory with no sibling tools.
+// A non-executable shadow precedes the real command on PATH.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, copy, create_dir_all, is_file_path, write};
+use @vesper-test/blackbox::{discard, end_input, finish, start_piped, write_bytes};
+use @vesper-test/cli::executable_on_path;
+use self::commands::{TIMEOUT_MS, append, arg, capture, command, exited};
+
+const BINARY: Str = "/vesper";
+const WINDOWS_BINARY: Str = "/vesper.exe";
+const MISSING: Str = "vesper: `vesper bench` is provided by the `vesper-bench` tool";
+const BUILD_HINT: Str = "cargo build -p vesper-tools";
+const HELP: Str = "--help";
+const CC: Str = "cc";
+const HELPER: Str = "/tests/cli/tool-dispatch/data/external.c";
+const SIGNAL_FLAG: Str = "-DSIGNAL_MODE";
+const OUTPUT: Str = "-o";
+const SIGNAL: Str = "/vesper-signal-dispatch";
+const ECHO: Str = "/vesper-echo-dispatch";
+const SHADOW: Str = "/shadow";
+const LATER: Str = "/later";
+const PATH_SEPARATOR: Str = ":";
+const SYSTEM_PATH: Str = "/usr/bin:/bin";
+const JSON: Str = "--json";
+const MESSAGE: Str = "from stdin\n";
+const EXPECTED: Str = "args:a b|args:--json|args:|\nfrom stdin\n";
+const ERR: Str = "err\n";
+const EXIT_CODE: i64 = 7;
+const SIGNAL_STATUS: i64 = 128;
+const SIGTERM: i64 = 15;
+
+const ARG_BENCH: Str = "bench";
+const ARG_ECHO_DISPATCH: Str = "echo-dispatch";
+const ARG_A_B: Str = "a b";
+const ARG_SIGNAL_DISPATCH: Str = "signal-dispatch";
+
+const MEASUREMENT_TOOL: Str = "/vesper-tee";
+const WINDOWS_MEASUREMENT_TOOL: Str = "/vesper-tee.exe";
+const WINDOWS_PATH_SEPARATOR: Str = ";";
+const MEASUREMENT_ERROR: Str = "`vesper tee` is provided by the `vesper-tee` tool";
+const FIBONACCI: Str = "/examples/fibonacci.ves";
+const SOURCE: Str = "/main.ves";
+const EXE: Str = "/main";
+const WINDOWS_EXE: Str = "/main.exe";
+const BUILD: Str = "build";
+pub const MEASURE: Str = "--tee";
+
+// Leave the native linker available but omit every directory containing the tool.
+fn linker_path(in search: Str, windows: bool) -> String eff [Ffi[StdFs]] {
+    let sep = if windows {
+        WINDOWS_PATH_SEPARATOR
+    } else {
+        PATH_SEPARATOR
+    };
+    let tool = if windows {
+        WINDOWS_MEASUREMENT_TOOL
+    } else {
+        MEASUREMENT_TOOL
+    };
+    let bytes = search.as_bytes();
+    let mut start = 0;
+    let mut result = String::new();
+    while start < bytes.len() {
+        let end = match find(in bytes[start..bytes.len()], in sep.as_bytes()) {
+            Option::Some(at) => start +% at,
+            Option::None => bytes.len(),
+        };
+        let part = bytes[start..end];
+        start = end +% 1;
+        if part.is_empty() {
+            continue;
+        }
+        if let Option::Some(entry) = String::from_utf8(in part) {
+            let file = append(in entry.as_str(), in tool);
+            if is_file_path(in file.as_bytes()) {
+                continue;
+            }
+            if !result.as_bytes().is_empty() {
+                result.push_str(in sep);
+            }
+            result.push_str(in entry.as_str());
+        }
+    }
+    result
+}
+
+fn after_link(in compiler: Str, in repo: Str, in dir: Str, in search: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let windows = os() == os_windows();
+    let source = append(in dir, in SOURCE);
+    let suffix = if windows { WINDOWS_EXE } else { EXE };
+    let exe = append(in dir, in suffix);
+    if copy(in append(in repo, in FIBONACCI).as_str(), in source.as_str()) == 0 {
+        return false;
+    }
+    let path = linker_path(in search, windows);
+    let mut spec = match command(in compiler, in dir, in path.as_str()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in BUILD)
+        || !arg(inout spec, in source.as_str())
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in exe.as_str())
+        || !arg(inout spec, in MEASURE)
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match capture(sink spec) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    is_file_path(in exe.as_bytes())
+        && exited(in output, 1)
+        && find(in output.stderr_bytes.as_slice(), in MEASUREMENT_ERROR.as_bytes()) != Option::None
+}
+
+fn missing(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir, in dir) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in ARG_BENCH) || !arg(inout spec, in HELP) {
+        discard(sink spec);
+        return false;
+    }
+    let output = match capture(sink spec) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    exited(in output, 1)
+        && output.stdout_bytes.is_empty()
+        && starts_with(in output.stderr_bytes.as_slice(), in MISSING.as_bytes())
+        && find(in output.stderr_bytes.as_slice(), in BUILD_HINT.as_bytes()) != Option::None
+}
+
+fn linked(in repo: Str, in dir: Str, in search: Str, in path: Str, signal: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let cc = match executable_on_path(in CC) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut spec = match command(in cc.as_str(), in dir, in search) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if (signal && !arg(inout spec, in SIGNAL_FLAG))
+        || !arg(inout spec, in append(in repo, in HELPER).as_str())
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in path)
+    {
+        discard(sink spec);
+        return false;
+    }
+    match capture(sink spec) {
+        Option::Some(value) => exited(in value, 0),
+        Option::None => false,
+    }
+}
+
+fn streams(in compiler: Str, in dir: Str, in search: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir, in search) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in ARG_ECHO_DISPATCH)
+        || !arg(inout spec, in ARG_A_B)
+        || !arg(inout spec, in JSON)
+        || !arg(inout spec, in "")
+    {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let sent = write_bytes(inout proc, in MESSAGE.as_bytes(), TIMEOUT_MS) == Result::Ok(());
+    end_input(inout proc);
+    match finish(sink proc) {
+        Result::Ok(output) =>
+            sent
+                && exited(in output, EXIT_CODE)
+                && output.stdout_bytes.as_slice().eq(in EXPECTED.as_bytes())
+                && output.stderr_bytes.as_slice().eq(in ERR.as_bytes()),
+        Result::Err(_) => false,
+    }
+}
+
+fn signaled(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in dir, in SYSTEM_PATH) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in ARG_SIGNAL_DISPATCH) {
+        discard(sink spec);
+        return false;
+    }
+    match capture(sink spec) {
+        Option::Some(value) => exited(in value, SIGNAL_STATUS +% SIGTERM),
+        Option::None => false,
+    }
+}
+
+pub fn isolated(in compiler: Str, in repo: Str, in dir: Str, in search: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let suffix = if os() == os_windows() {
+        WINDOWS_BINARY
+    } else {
+        BINARY
+    };
+    let lone = append(in dir, in suffix);
+    if copy(in compiler, in lone.as_str()) == 0
+        || !missing(in lone.as_str(), in dir)
+        || !after_link(in lone.as_str(), in repo, in dir, in search)
+    {
+        return false;
+    }
+    if os() == os_windows() {
+        return true;
+    }
+    let shadow = append(in dir, in SHADOW);
+    let later = append(in dir, in LATER);
+    create_dir_all(in shadow.as_str());
+    create_dir_all(in later.as_str());
+    write(in append(in shadow.as_str(), in ECHO).as_str(), in "not a program\n".as_bytes());
+    let mut path = append(in shadow.as_str(), in PATH_SEPARATOR);
+    path.push_str(in later.as_str());
+    path.push_str(in PATH_SEPARATOR);
+    path.push_str(in SYSTEM_PATH);
+    linked(in repo, in dir, in search, in append(in later.as_str(), in ECHO).as_str(), false)
+        && streams(in lone.as_str(), in dir, in path.as_str())
+        && linked(in repo, in dir, in search, in append(in dir, in SIGNAL).as_str(), true)
+        && signaled(in lone.as_str(), in dir)
+}

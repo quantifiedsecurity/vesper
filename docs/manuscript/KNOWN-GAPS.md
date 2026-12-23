@@ -35,9 +35,12 @@ still compare stated claims and assumptions with the proofs by hand.
 
 **Modes and crossings.** The modal restriction and crossing proofs cover
 decoded declarations, masks and signatures through the extracted transfer
-functions. Parser correspondence, placement of the scope operations
-throughout traversal, method resolution and the remaining crossings are not
-proved.
+functions. Parser correspondence, placement of the scope operations throughout
+traversal, method resolution and the remaining crossings are not proved.
+`ModalCoverage` models restriction propagation and crossing containment over a
+declaration graph apart from the checker. `DecisionCorrespondence` proves that
+the checker's extracted join keeps the facts of both inputs; the walk that
+chooses the inputs is not covered there.
 
 **Projections, modal closures, and destinations.** Separation is proved for
 registered arguments through the emitted conflict scan. Still open: aligning
@@ -45,20 +48,47 @@ the scan's order pairs and conflict flags with checker state; registration and
 release of loans from typed scrutinees; source elaboration and mechanized
 correspondence for mutating (`inout`) and consuming (`sink`) lent closure
 capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
-0-CFA caller-provided closure environments, age-graded constructor holes
-(`[T-HoleFill]`), and defunctionalized `lazy` enum forcing with Schorr-Waite
+0-CFA caller-provided closure environments, destination holes
+(`[T-HoleOpen]`, `[T-HoleFill]`, `[T-HoleLeaf]`,
+[#9646](https://github.com/robot-head/vesper/issues/9646)), and defunctionalized `lazy` enum forcing with Schorr-Waite
 pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
-update two sibling fields. `FunctionalBehavior`
-proves facts about small models of capture scaling and constructor hole
-containment (`[T-HoleFill]`), apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
-work and span grades, skew usage grades), `@vesper/check-dyn` (type
-substitution for function objects) and `@vesper/check-fip` (hole ages) state
-these rules with their own tests, and the compiler calls none of them.
+update two sibling fields. `LoanCoverage` models
+element-range loans, subranges and a two-way join apart from the compiler.
+`DecisionCorrespondence` covers the checker's extracted range tests; how it
+finds the endpoints is open. `FunctionalBehavior`
+proves facts about small models of capture scaling and destination holes,
+apart from the checker. Functions in
+`@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
+`@vesper/check-dyn` (type substitution for function objects) and
+`@vesper/check-fip` (hole ages) state these rules with their own tests, and the
+compiler calls none of them. The compiler parses and types no hole operation,
+and its `ChunkSeq::finish` raises `Fail[RuntimeError]` on a sequence of
+`linear` elements too, discarding them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
+
+**Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
+strict one with a function for its body, and a `match` whose first arm names a
+variant of the enum forces its scrutinee first. Forcing recurses, so its stack
+depth grows with the chain it walks: the `!` marker is checked and unused. The
+forced value replaces the scrutinee by value, so the match consumes it, and
+`match inout`, `if let`, a match on a borrowed value and a nested pattern of
+such an enum are refused.
+There is no lock on the cell and no overwrite in place. An enum with lazy
+variants cannot be `pub` or derive traits. A body may allocate, where Section
+13.4 admits only an empty or `Div` row. `vesper run` and `vesper test` evaluate
+lazy streams; the native build refuses a `match` whose arms name variants inside
+a `Box` of a recursive enum (`Box(StreamList::Nil)`, as the stream's body does)
+and code that drops a recursive `Box` without taking it apart, so it refuses
+recursive streams.
+[Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
+
+**Lent closures in Lean.** The extractor refuses a lent closure that writes a
+captured name. The capture record threaded through `$sync` that §9.2 describes
+for lent callbacks is not implemented, so no theorem covers such a closure.
 
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
@@ -66,18 +96,20 @@ of calls and operands, local lifetime, allocation stability, and preservation
 of access coverage and independence through each backend's layout, lowering
 and scheduling are open.
 
-**Handlers.** `HandlerGrades.evaluator_matches_cps` covers finite one-shot
-clauses. Arbitrary captures, handler state and scheduler cancellation are not
-covered. Source grade inference, full dependent-heap calls and integration
-with linear handler state are open. The handler-evidence slot model is
-proved; the actual allocation, aliasing and unwind sequences on each target
-are not checked. The native prototype needs a parking clock at each required
-depth.
+**Handlers.** `HandlerGrades.General` relates direct and CPS evaluation with
+captures, handler state and scheduler cancellation in its model; elaboration
+of source handlers into that model is open. Source grade inference, full
+dependent-heap calls and integration with linear handler state are open. The
+handler-evidence slot model is proved; the actual allocation, aliasing and
+unwind sequences on each target are not checked. The native prototype needs a
+parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
 translation to circuits and a proof of source encoding are open. No general
-refinement solver is implemented.
+refinement solver is implemented. `CircuitTranslation`, `QualifierInference`
+and `SourceEncoding` model bit-blasting, bounded qualifier inference and loop
+verification conditions, apart from the shipped checker.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -160,18 +192,26 @@ unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
 per-chunk reference-counted supports remain open between the specification and
 the shipped self-hosted toolchain. So do per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
-extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
-and function-object coercion after monomorphization: the checker refuses a
-closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). `vesper run`, `vesper test` and
+extrusion in `sugar` expansions (`E0412`), work and span grades across
+`split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
+and parts of function-object coercion after monomorphization. The checker
+copies a generic function that lowers a closure to `dyn` once for each list of
+type arguments it is called with, and refuses the closure (`E0633`) where the
+function has an effect-row parameter or a trait bound, or where a call's type
+arguments are not written and cannot be read from a literal, a parameter, an
+annotated `let`, the result of a function without type parameters, or the
+annotation of the `let` that takes the result. `vesper run`, `vesper test` and
 `vesper build` compile function objects written in a program's root module,
 and refuse an object type that holds itself, as when a closure captures a
 function object of its own signature. `vesper run` also refuses them in a
 module with generators or `dyn Trait` objects. For lent closures
-(`[T-LentAbs]`), the
-checker judges capture overlap by root binding rather than by field path, the
-explicit capture clause is not parsed, and boxed capture sets in generic
-adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
+(`[T-LentAbs]`), the checker judges capture overlap by root binding rather than
+by field path, and the explicit capture clause is not parsed. A generic adapter can hold a callback
+lent to the function that builds it only in a single-file program, where the
+struct is bound by a `let` and only its fields are used; a use of the adapter
+itself is refused (`E0324`), and an adapter cannot hold a closure that
+captures a handler capability. `vesper build` refuses a struct that holds
+a function value in a field. It also refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
 `vesper run` executes. `FunctionalBehavior` proves properties of
@@ -198,12 +238,14 @@ whole-graph lowering; producer dispatch, operand selection, request decoding,
 nonzero coercions and translation to native code; storage and reload through
 plan temporaries; the decoder, stack mapping and physical register assignment
 during clause traversal; source inference and name registration for the
-operator index; faithfulness of the scanner projection for all helper
-effects, scanner termination and agreement with native instructions; the
-remaining lexer branches, runtime slicing and parser dispatch; binding the
-optimizer and lookups to the shipped binary; and proof that general lowering
-preserves result, charge and alignment for all requests, including dynamic
-ones.
+operator index; faithfulness of the scanner projection for all helper effects,
+scanner termination and agreement with native instructions; the remaining
+lexer branches, runtime slicing and parser dispatch; binding the optimizer and
+lookups to the shipped binary; and proof that general lowering preserves
+result, charge and alignment for all requests, including dynamic ones.
+`ArenaLoweringModel` models SSA resolution, stack-base bounds and request
+accounting apart from the native backend. `DecisionCorrespondence` compares the
+backend's block-parameter collapse rule with it.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -244,11 +286,16 @@ operation, scope and owners are open.
 **Cancellation and escrow.** The lookup and overlap proofs assume complete
 alias rows. Complete capture and owner resolution through lowering, and the
 invariant at every accepted suspension site (including aliases into mutable
-state), are open.
+state), are open. `ContinuationFissionWorkers` models suspension admission and escrow custody.
+`DecisionCorrespondence` ties the checker's reaper capture conflict test to the
+model's compatibility rule for known byte ranges.
 
 **Fiber stacks.** The reservation and first-frame proofs hold under ABI,
 symbol and caller-placement assumptions. Proof that the scheduler and drivers
 supply those frames, leases and completions on every target is open.
+`RuntimeFrames` models frame admission and completion leases.
+`DecisionCorrespondence` covers the fiber runtime's stack plan and the timer
+wheel's handle generations; no I/O driver's completion matching is covered.
 
 **Systems requirements.** DMA cancellation and stack lifetime handling, region
 escape and rewind safety, native-code isolation, snapshot transport teardown,
