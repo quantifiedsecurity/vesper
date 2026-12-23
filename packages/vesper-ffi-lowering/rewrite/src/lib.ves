@@ -29,6 +29,7 @@ use @vesper/ast::{
     Ast,
     ClauseNode,
     ConfNode,
+    EXPLICIT_PASS_BASE,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -67,6 +68,8 @@ use @vesper/ffi-lowering::{
     H_DIRECT,
     Inst,
     Item,
+    PASS_IN,
+    PASS_SINK,
     P_FUNCTION,
     Reader,
     S,
@@ -111,6 +114,14 @@ const K_FOREIGN_HANDLER: u8 = 15;
 const K_UNKNOWN_FUNCTION: u8 = 16;
 const K_UNSUPPORTED: u8 = 17;
 const K_CALLBACK_ARGUMENT: u8 = 18;
+
+// The `pass` of a parameter written without a mode.
+const PASS_UNMARKED: u8 = 0;
+// The `d` of a function type whose values are copied, as a callback's is.
+const FN_TYPE_COPY: u32 = 0;
+const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
+const FORWARD_ARGUMENT: Str = "` hands this argument to C, so it must name a top-level function that is not generic, or a parameter its caller receives the same way (E0831)";
+const FORWARD_VALUE: Str = "` hands a parameter to C, so it can only be called, not used as a value (E0831)";
 
 // Expression kinds (`@vesper/ast` `ExprNode`).
 const E_NAME: u8 = 2;
@@ -164,6 +175,34 @@ copy struct CallbackUse {
     arg: u32,
 }
 
+// A function that hands its parameter at `index` to C, directly or through
+// another one. `retained` is set when C may keep the function.
+copy struct Forward {
+    function: u32,
+    index: u64,
+    retained: bool,
+}
+
+// One argument of a call of a function with a function-typed parameter:
+// the function it names (`plain`), or the caller's parameter it passes on
+// (`caller` and `own`), or neither.
+copy struct Handed {
+    callee: u32,
+    index: u64,
+    plain: u32,
+    caller: u32,
+    own: u64,
+    start: u32,
+    end: u32,
+}
+
+// Such a function used as a value rather than called.
+copy struct Escaped {
+    function: u32,
+    start: u32,
+    end: u32,
+}
+
 // The state of one pass over one module.
 pub struct R {
     state: S,
@@ -184,6 +223,14 @@ pub struct R {
     prove_callbacks: bool,
     callback_roots: ChunkSeq[u32],
     direct_calls: ChunkSeq[u32],
+    // By AST symbol, 1 for a top-level function with a function-typed
+    // parameter; the calls and value uses of those in the function being
+    // walked; and what `settle_forwards` checks after the walk.
+    higher_order: ChunkSeq[u8],
+    uses: ChunkSeq[u32],
+    forwards: ChunkSeq[Forward],
+    handed: ChunkSeq[Handed],
+    escaped: ChunkSeq[Escaped],
     // Pass 1 slice sites: (call start, end, n), then n x (arg start, end,
     // element type, nullable, in place).
     sites: ChunkSeq[u64],
@@ -261,6 +308,11 @@ fn r_owned(
         prove_callbacks: false,
         callback_roots: ChunkSeq::new[u32](),
         direct_calls: ChunkSeq::new[u32](),
+        higher_order: ChunkSeq::new[u8](),
+        uses: ChunkSeq::new[u32](),
+        forwards: ChunkSeq::new[Forward](),
+        handed: ChunkSeq::new[Handed](),
+        escaped: ChunkSeq::new[Escaped](),
         sites: ChunkSeq::new[u64](),
         insts: ChunkSeq::new[u64](),
         inst_lens: ChunkSeq::new[u64](),
@@ -447,6 +499,7 @@ fn handle_misuse(
 // ---------------------------------------------------------------- walk
 
 fn module(inout r: R) {
+    mark_higher_order(inout r);
     for i in 0..r.ast.m_items.len() {
         let item_id = r.ast.m_items.try_get(i).unwrap_or(NONE);
         let item = match r.ast.items.get(idx_from_raw[ItemNode](item_id)) {
@@ -475,14 +528,14 @@ fn module(inout r: R) {
                 }
             }
         } else if item.kind == I_FN {
-            function(inout r, item.node);
+            function(inout r, item.node, true);
         } else if item.kind == I_EFFECT {
             let decl = match r.ast.effect_decls.get(idx_from_raw[EffectDeclNode](item.node)) {
                 Option::Some(x) => x,
                 Option::None => continue,
             };
             for j in 0..list_len(in r.ast, decl.ops) {
-                function(inout r, list_at(in r.ast, decl.ops, j));
+                function(inout r, list_at(in r.ast, decl.ops, j), false);
             }
         } else if item.kind == I_IMPL {
             let impl_node = match r.ast.impls.get(idx_from_raw[ImplNode](item.node)) {
@@ -491,7 +544,7 @@ fn module(inout r: R) {
             };
             ty(inout r, impl_node.ty, 0, 0);
             for j in 0..list_len(in r.ast, impl_node.methods) {
-                function(inout r, list_at(in r.ast, impl_node.methods, j));
+                function(inout r, list_at(in r.ast, impl_node.methods, j), false);
             }
         } else if item.kind == I_TRAIT {
             let trait_node = match r.ast.traits.get(idx_from_raw[TraitNode](item.node)) {
@@ -499,7 +552,7 @@ fn module(inout r: R) {
                 Option::None => continue,
             };
             for j in 0..list_len(in r.ast, trait_node.methods) {
-                function(inout r, list_at(in r.ast, trait_node.methods, j));
+                function(inout r, list_at(in r.ast, trait_node.methods, j), false);
             }
         } else if item.kind == I_CONF {
             let conf = match r.ast.confs.get(idx_from_raw[ConfNode](item.node)) {
@@ -507,18 +560,22 @@ fn module(inout r: R) {
                 Option::None => continue,
             };
             for j in 0..list_len(in r.ast, conf.methods) {
-                function(inout r, list_at(in r.ast, conf.methods, j));
+                function(inout r, list_at(in r.ast, conf.methods, j), false);
             }
         }
     }
+    settle_forwards(inout r);
 }
 
-fn function(inout r: R, fi: u32) {
+// `top` marks a top-level function, the only kind that can pass a function
+// parameter on to C.
+fn function(inout r: R, fi: u32, top: bool) {
     let Option::Some(func) = r.ast.fns.get(idx_from_raw[FnNode](fi)) else {
         return;
     };
     r.locals.clear();
     r.callbacks.clear();
+    r.uses.clear();
     for j in 0..list_len(in r.ast, func.params) {
         match r.ast.params.get(idx_from_raw[ParamNode](list_at(in r.ast, func.params, j))) {
             Option::Some(param) => {
@@ -533,6 +590,12 @@ fn function(inout r: R, fi: u32) {
     if func.body != NONE {
         expr(inout r, func.body);
     }
+    // A function can pass a parameter on when a native build can follow the
+    // function it is bound to: a top-level one that is not generic and
+    // performs only foreign calls and `Fail`.
+    let forwarder = top
+        && list_len(in r.ast, func.generics) == 0
+        && foreign_row(inout r, func.effects);
     for i in 0..r.callbacks.len() {
         let use_site = match r.callbacks.try_get(i) {
             Option::Some(c) => c,
@@ -544,6 +607,17 @@ fn function(inout r: R, fi: u32) {
                 r.callback_roots.push(arg.a);
             }
             continue;
+        }
+        if arg.kind == E_NAME && forwarder {
+            let own = forwardable_param(in r, func, arg.a);
+            if own != NONE64 {
+                r.forwards.push(Forward {
+                    function: func.name,
+                    index: own,
+                    retained: r.state.par(use_site.param).retained,
+                });
+                continue;
+            }
         }
         let p = r.state.par(use_site.param);
         let mark = r.state.r#out.len();
@@ -558,6 +632,296 @@ fn function(inout r: R, fi: u32) {
         let msg = message(inout r, mark);
         raise(inout r, K_CALLBACK_ARGUMENT, msg, arg.start, arg.end);
     }
+    record_uses(inout r, func, forwarder);
+}
+
+// The top-level functions with a function-typed parameter.
+fn mark_higher_order(inout r.{higher_order, ast}: R) {
+    for i in 0..r.ast.m_items.len() {
+        let item_id = r.ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match r.ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if item.kind != I_FN {
+            continue;
+        }
+        let func = match r.ast.fns.get(idx_from_raw[FnNode](item.node)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        for j in 0..list_len(in r.ast, func.params) {
+            if let Option::Some(param) = r.ast.params
+                .get(idx_from_raw[ParamNode](list_at(in r.ast, func.params, j)))
+            {
+                if type_at(in r.ast, param.ty).kind == T_FUNCTION {
+                    let at = w(func.name);
+                    if at >= r.higher_order.len() {
+                        r.higher_order.resize(at +% 1, 0);
+                    }
+                    let ok = r.higher_order.try_set(at, 1);
+                }
+            }
+        }
+    }
+}
+
+fn is_higher_order(in r: R, name: u32) -> bool {
+    r.higher_order.try_get(w(name)).unwrap_or(0) != 0
+}
+
+fn is_local(in r: R, name: u32) -> bool {
+    for i in 0..r.locals.len() {
+        if r.locals.try_get(i).unwrap_or(NONE) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The index of the parameter of `func` that `name` still names: one the body
+// neither rebinds nor takes `inout`. NONE64 otherwise.
+fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
+    let mut bindings: u64 = 0;
+    for i in 0..r.locals.len() {
+        if r.locals.try_get(i).unwrap_or(NONE) == name {
+            bindings = bindings +% 1;
+        }
+    }
+    if bindings != 1 {
+        return NONE64;
+    }
+    for j in 0..list_len(in r.ast, func.params) {
+        if let Option::Some(param) = r.ast.params
+            .get(idx_from_raw[ParamNode](list_at(in r.ast, func.params, j)))
+        {
+            if param.name == name {
+                let by_value = param.pass == PASS_UNMARKED
+                    || param.pass == EXPLICIT_PASS_BASE +% PASS_IN
+                    || param.pass == EXPLICIT_PASS_BASE +% PASS_SINK;
+                if by_value {
+                    return j;
+                }
+                return NONE64;
+            }
+        }
+    }
+    NONE64
+}
+
+// Whether row `row_id`, rewritten by `effects`, is closed and holds only
+// foreign libraries and `Fail`.
+fn foreign_row(inout r: R, row_id: u32) -> bool {
+    let row = match r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) {
+        Option::Some(x) => x,
+        Option::None => return true,
+    };
+    if row.tail != NONE {
+        return false;
+    }
+    let prefix = FOREIGN_EFFECT_PREFIX.as_bytes();
+    for i in 0..list_len(in r.ast, row.instances) {
+        let effect = effect_at(in r, list_at(in r.ast, row.instances, i));
+        if effect.label != NONE {
+            return false;
+        }
+        if sym_is(in r, effect.name, in "Fail") {
+            continue;
+        }
+        load_bytes(inout r, effect.name);
+        if r.bytes.len() < prefix.len() {
+            return false;
+        }
+        for j in 0..prefix.len() {
+            if u8_at(in r.bytes.as_slice(), j) != u8_at(in prefix, j) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// What the calls and value uses of higher-order functions in `func` pass,
+// read once every binder of `func` is known.
+fn record_uses(inout r: R, func: FnNode, forwarder: bool) {
+    for i in 0..r.uses.len() {
+        let node = expr_at(in r.ast, r.uses.try_get(i).unwrap_or(NONE));
+        if node.kind == E_NAME {
+            if !is_local(in r, node.a) {
+                r.escaped.push(Escaped { function: node.a, start: node.start, end: node.end });
+            }
+            continue;
+        }
+        let callee = expr_at(in r.ast, node.a).a;
+        if is_local(in r, callee) {
+            continue;
+        }
+        for j in 0..list_len(in r.ast, node.c) {
+            let arg = match r.ast.args.get(idx_from_raw[ArgNode](list_at(in r.ast, node.c, j))) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let value = expr_at(in r.ast, arg.expr);
+            let mut plain = NONE;
+            let mut own = NONE64;
+            if value.kind == E_NAME {
+                if plain_function(in r, value.a) {
+                    plain = value.a;
+                } else if forwarder {
+                    own = forwardable_param(in r, func, value.a);
+                }
+            }
+            r.handed.push(Handed {
+                callee,
+                index: j,
+                plain,
+                caller: func.name,
+                own,
+                start: value.start,
+                end: value.end,
+            });
+        }
+    }
+}
+
+// A forwarded parameter holds only top-level functions, which are copied, so
+// its type is the copied function type a callback takes: a written `fn` type is
+// affine and would not pass.
+fn copy_parameter(inout r.{ast}: R, function: u32, index: u64) {
+    for i in 0..r.ast.m_items.len() {
+        let item_id = r.ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match r.ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if item.kind != I_FN {
+            continue;
+        }
+        let func = match r.ast.fns.get(idx_from_raw[FnNode](item.node)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if func.name != function {
+            continue;
+        }
+        let at = idx_from_raw[ParamNode](list_at(in r.ast, func.params, index));
+        let param = match r.ast.params.get(at) {
+            Option::Some(x) => x,
+            Option::None => return,
+        };
+        let written = type_at(in r.ast, param.ty);
+        if written.kind != T_FUNCTION || written.d == FN_TYPE_COPY {
+            return;
+        }
+        // A type node may have several owners, so this one gets its own.
+        let copied = r.ast.types.alloc(
+            TypeNode {
+                kind: written.kind,
+                a: written.a,
+                b: written.b,
+                c: written.c,
+                d: FN_TYPE_COPY,
+            },
+        );
+        let ok = r.ast.params.set(
+            at,
+            ParamNode {
+                name: param.name,
+                pass: param.pass,
+                projections: param.projections,
+                projection_passes: param.projection_passes,
+                ty: copied.raw(),
+                start: param.start,
+                end: param.end,
+            },
+        );
+        return;
+    }
+}
+
+fn add_forward(inout forwards: ChunkSeq[Forward], next: Forward) {
+    for i in 0..forwards.len() {
+        if let Option::Some(known) = forwards.try_get(i) {
+            if known.function == next.function
+                && known.index == next.index
+                && known.retained == next.retained
+            {
+                return;
+            }
+        }
+    }
+    forwards.push(next);
+}
+
+// A parameter that reaches C is bound at each call of its function, so every
+// such call must pass a function the build can name, or a parameter of the
+// caller that is checked the same way; and the function is never a value.
+fn settle_forwards(
+    inout r.{
+        ast,
+        bytes,
+        callback_roots,
+        err,
+        escaped,
+        forwards,
+        handed,
+        has_err,
+        prove_callbacks,
+        r#state
+    }: R
+) {
+    let mut i: u64 = 0;
+    while i < r.forwards.len() {
+        let forward = match r.forwards.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => return,
+        };
+        i = i +% 1;
+        copy_parameter(inout r, forward.function, forward.index);
+        for j in 0..r.handed.len() {
+            let site = match r.handed.try_get(j) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if site.callee != forward.function || site.index != forward.index {
+                continue;
+            }
+            if site.plain != NONE {
+                if r.prove_callbacks && forward.retained {
+                    r.callback_roots.push(site.plain);
+                }
+            } else if site.own != NONE64 {
+                add_forward(
+                    inout r.forwards,
+                    Forward { function: site.caller, index: site.own, retained: forward.retained },
+                );
+            } else {
+                forward_error(inout r, forward.function, FORWARD_ARGUMENT, site.start, site.end);
+            }
+        }
+        for j in 0..r.escaped.len() {
+            if let Option::Some(value) = r.escaped.try_get(j) {
+                if value.function == forward.function {
+                    forward_error(inout r, forward.function, FORWARD_VALUE, value.start, value.end);
+                }
+            }
+        }
+    }
+}
+
+fn forward_error(
+    inout r.{ast.names, bytes, err, has_err, r#state}: R,
+    function: u32,
+    in why: Str,
+    start: u32,
+    end: u32,
+) {
+    let mark = r.state.r#out.len();
+    r.state.put(in "`");
+    put_sym(inout r, function);
+    r.state.put(in why);
+    let msg = message(inout r, mark);
+    raise(inout r, K_CALLBACK_ARGUMENT, msg, start, end);
 }
 
 fn plain_function(in r: R, name: u32) -> bool {
@@ -736,6 +1100,8 @@ fn expr(inout r: R, expr_id: u32) {
             }
         } else if is_handle(inout r, node.a) {
             handle_misuse(inout r, node.a, in "constructed", node.start, node.end);
+        } else if is_higher_order(in r, node.a) {
+            r.uses.push(expr_id);
         }
     } else if expr_kind == E_CALL {
         for i in 0..list_len(in r.ast, node.b) {
@@ -774,6 +1140,8 @@ fn expr(inout r: R, expr_id: u32) {
                     },
                 );
             }
+        } else if callee.kind == E_NAME && is_higher_order(in r, callee.a) {
+            r.uses.push(expr_id);
         } else {
             expr(inout r, node.a);
         }
@@ -1732,6 +2100,40 @@ test {
             in WORKER_ABI,
         )
             == DECLINE_NONE
+    }
+
+    // A wrapper may pass its own function parameter on to C when every call
+    // of it passes a top-level function.
+    fn test_bridge_forwarded_callback() -> bool {
+        worker_reason(
+            in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(handler) }",
+            in WORKER_ABI,
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_forwarded_callback_needs_a_named_function() -> bool {
+        worker_reason(
+            in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(|sig| ()) }",
+            in WORKER_ABI,
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_forwarder_is_not_a_value() -> bool {
+        worker_reason(
+            in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { let g = listen; 0 }",
+            in WORKER_ABI,
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_forwarder_is_not_generic() -> bool {
+        worker_reason(
+            in "fn handler(sig: i32) { } fn listen[T](h: fn(i32) eff [Ffi[Host]], x: T) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler, 1) }",
+            in WORKER_ABI,
+        )
+            == DECLINE_REWRITE
     }
 
     fn test_bridge_worker_restricts_only_retained_bodies() -> bool {

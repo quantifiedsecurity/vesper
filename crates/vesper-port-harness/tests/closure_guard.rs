@@ -118,9 +118,9 @@ fn linked_rust_closure_has_only_seed_packages() {
              `<crate>-seed` package instead (docs/maintenance/porting-a-crate.md)"
         );
     }
-    // The guard sees ports at all: vesper-loom-cas, outside the
+    // The guard sees ports at all: vesper-quarry, outside the
     // closure, is port-backed.
-    assert_eq!(violations(&meta, "vesper-loom-cas"), ["vesper-loom-cas"]);
+    assert_eq!(violations(&meta, "vesper-quarry"), ["vesper-quarry"]);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
         return;
     };
     // The deliberate violation: make the verified backend depend on the
-    // port-backed loom-cas package.
+    // port-backed quarry package.
     let names = names(&meta);
     let id = |name: &str| {
         names
@@ -139,7 +139,7 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
             .map(|(id, _)| id.clone())
             .unwrap()
     };
-    let (root, port) = (id("vesper-codegen-verified"), id("vesper-loom-cas"));
+    let (root, port) = (id("vesper-codegen-verified"), id("vesper-quarry"));
     let nodes = meta["resolve"]["nodes"].as_array_mut().unwrap();
     let node = nodes.iter_mut().find(|n| n["id"] == root.as_str()).unwrap();
     node["deps"]
@@ -148,6 +148,6 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
         .push(serde_json::json!({ "pkg": port, "dep_kinds": [{ "kind": null }] }));
     assert_eq!(
         violations(&meta, "vesper-codegen-verified"),
-        ["vesper-loom-cas"]
+        ["vesper-quarry"]
     );
 }

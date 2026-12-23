@@ -65,6 +65,7 @@ use @vesper/check-core-typing::exprs::{
     capability_source,
 };
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{
     add,
@@ -656,8 +657,8 @@ fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
 // Arena rows grouped by source start. Insert backwards so equal spans retain
 // the first match in arena order. Always check both endpoints on lookup.
 struct SpanRows {
-    heads: ChunkSeq[u64],
-    next: ChunkSeq[u64],
+    heads: RowSlots,
+    next: RowSlots,
 }
 
 fn span_rows(count: u64) -> SpanRows {
@@ -665,22 +666,19 @@ fn span_rows(count: u64) -> SpanRows {
     while size < count {
         size = size +% size;
     }
-    let mut heads = ChunkSeq::with_capacity[u64](size);
-    heads.resize(size, NONE64);
-    let mut next = ChunkSeq::with_capacity[u64](count);
-    next.resize(count, NONE64);
-    SpanRows { heads, next }
+    SpanRows { heads: empty_slots(size), next: empty_slots(count) }
 }
 
-fn first_row(in rows: SpanRows, start: u64) -> u64 {
-    u64_at(in rows.heads, start & (rows.heads.len() -% 1))
+fn first_row(in rows: SpanRows, start: u64) -> Option[u64] {
+    slot_row(in rows.heads, start & (slot_count(in rows.heads) -% 1))
 }
 
 fn prepend(inout rows: SpanRows, start: u64, index: u64) {
-    let head = first_row(in rows, start);
-    let bucket = start & (rows.heads.len() -% 1);
-    let _ = rows.next.try_set(index, head);
-    let _ = rows.heads.try_set(bucket, index);
+    if let Option::Some(head) = first_row(in rows, start) {
+        set_slot(inout rows.next, index, head);
+    }
+    let bucket = start & (slot_count(in rows.heads) -% 1);
+    set_slot(inout rows.heads, bucket, index);
 }
 
 struct PlanSpans {
@@ -740,9 +738,8 @@ fn callee_of(
     end: u64,
 ) -> u64 {
     let mut answer = first_row(in spans.answers, start);
-    while answer != NONE64 {
-        let r = answer;
-        answer = u64_at(in spans.answers.next, r);
+    while let Option::Some(r) = answer {
+        answer = slot_row(in spans.answers.next, r);
         let row = r *% ANSWER_WIDTH;
         if u64_at(in ck.answers, add(row, ANSWER_START)) == start
             && u64_at(in ck.answers, add(row, ANSWER_END)) == end
@@ -754,9 +751,8 @@ fn callee_of(
         }
     }
     let mut call = first_row(in spans.calls, start);
-    while call != NONE64 {
-        let i = call;
-        call = u64_at(in spans.calls.next, i);
+    while let Option::Some(i) = call {
+        call = slot_row(in spans.calls.next, i);
         let n = expr_at(in a, n32(i));
         if n.kind != EX_CALL || w(n.start) != start || w(n.end) != end {
             continue;
@@ -789,9 +785,8 @@ fn callee_of(
 fn typed_head(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     let mut at = first_row(in typed, start);
-    while at != NONE64 {
-        let e = at;
-        at = u64_at(in typed.next, e);
+    while let Option::Some(e) = at {
+        at = slot_row(in typed.next, e);
         let ex = ck.ex(n32(e));
         if ex.start != start || ex.end != end || e >= ck.ex_types.len() {
             continue;
@@ -932,26 +927,29 @@ fn local_head(
         scratch.candidates.push(n32(i));
         scratch.starts.push(w(pat.start));
     }
-    // Pick the latest binding whose block still holds the use.
+    // Pick the latest binding whose block still holds the use. Bindings
+    // start at distinct positions, so each round looks below the last one
+    // tried.
     let mut found = NONE32;
+    let mut below = before;
     for round in 0..SHADOW_LIMIT {
-        let mut best = NONE64;
+        let mut best: Option[u64] = Option::None;
+        let mut latest: u64 = 0;
         for k in 0..scratch.starts.len() {
-            if u64_at(in scratch.starts, k) != NONE64
-                && (best == NONE64
-                    || u64_at(in scratch.starts, k) >= u64_at(in scratch.starts, best))
-            {
-                best = k;
+            let start = u64_at(in scratch.starts, k);
+            if start < below && (best.is_none() || start >= latest) {
+                best = Option::Some(k);
+                latest = start;
             }
         }
-        if best == NONE64 {
+        let Option::Some(pick) = best else {
+            break;
+        };
+        if block_holds(in a, latest, before) {
+            found = u32_at(in scratch.candidates, pick);
             break;
         }
-        if block_holds(in a, u64_at(in scratch.starts, best), before) {
-            found = u32_at(in scratch.candidates, best);
-            break;
-        }
-        let _ = scratch.starts.try_set(best, NONE64);
+        below = latest;
     }
     if found == NONE32 {
         return head;
@@ -1142,9 +1140,8 @@ fn function_values(
 // The `TyKind::Fn` type core typing gave the name expression at `start..end`, or NONE32.
 fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u32 {
     let mut at = first_row(in typed, start);
-    while at != NONE64 {
-        let e = at;
-        at = u64_at(in typed.next, e);
+    while let Option::Some(e) = at {
+        at = slot_row(in typed.next, e);
         let ex = ck.ex(n32(e));
         if ex.kind == CK_EX_NAME && ex.start == start && ex.end == end && e < ck.ex_types.len() {
             let ty = u32_at(in ck.ex_types, e);
@@ -2371,10 +2368,10 @@ test {
         prepend(inout rows, 17, 2);
         prepend(inout rows, 1, 1);
         prepend(inout rows, 17, 0);
-        first_row(in rows, 17) == 0
-            && u64_at(in rows.next, 0) == 1
-            && u64_at(in rows.next, 1) == 2
-            && u64_at(in rows.next, 2) == NONE64
-            && first_row(in rows, 2) == NONE64
+        first_row(in rows, 17).unwrap_or(99) == 0
+            && slot_row(in rows.next, 0).unwrap_or(99) == 1
+            && slot_row(in rows.next, 1).unwrap_or(99) == 2
+            && slot_row(in rows.next, 2).is_none()
+            && first_row(in rows, 2).is_none()
     }
 }

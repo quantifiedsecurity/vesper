@@ -13,8 +13,8 @@ fn main() {
         let port = port.edit("c >= 48 && c <= 57", "c >= 48 && c <= 58");
         port.build();
         // The export ABI v2 library (#898). Its divergent build changes one
-        // thing per exported form, plus one Vesper-side free (a sequence
-        // parked in a dropped `Box` is never freed); tests/kit.rs and
+        // thing per exported form, plus one Vesper-side free (a shared
+        // sequence whose count is never released); tests/kit.rs and
         // tests/kit_memory.rs must each catch theirs.
         let kit = vesper_port_harness::Port::new("kit", "vesper/kit")
             .binding("port/kit.rs")
@@ -81,10 +81,10 @@ const KIT_EDITS: &[(&str, &str)] = &[
         "base -% Clock::pilot_clock_ticks()",
     ),
     // One Vesper-side free omitted: tests/kit_memory.rs fails. The reset
-    // parks a fresh sequence in a dropped `Box`, whose payload native code
-    // does not free yet (#985's "what is left").
+    // parks a fresh sequence in a `Shared` whose count `into_raw` hands to a
+    // word that nothing takes back.
     (
         "c.hits.clear();",
-        "let parked = Box::new(ChunkSeq::with_capacity[u64](4));\n    c.hits.clear();",
+        "let parked = Shared::new(ChunkSeq::with_capacity[u64](4));\n    let _ = Shared::into_raw(sink parked);\n    c.hits.clear();",
     ),
 ];

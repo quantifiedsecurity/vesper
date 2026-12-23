@@ -4,7 +4,17 @@
 use @vesper/cli-commands::{json_bool, json_key, json_string};
 use @vesper/test-runner::report::unit_text;
 use @vesper/test-runner::util::push_decimal;
-use @vesper/test-runner::words::{cursor_new, next_text, put_flag, put_text, put_word, status_error};
+use @vesper/test-runner::words::{
+    TEST_FAILED,
+    TEST_NOT_RUN,
+    TEST_PASSED,
+    cursor_new,
+    next_text,
+    put_flag,
+    put_text,
+    put_word,
+    status_error,
+};
 
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
@@ -34,6 +44,9 @@ pub struct Case {
     pub line: u64,
     pub column: u64,
     pub passed: bool,
+    // The run cannot execute the test (`message` says why): it neither
+    // passed nor failed, and `passed` is false.
+    pub not_run: bool,
     pub message: ChunkSeq[u8],
     pub has_result: bool,
     pub result: ChunkSeq[u8],
@@ -65,7 +78,7 @@ pub fn failed_tests(in file: FileReport) -> u64 {
     for i in 0..file.cases.len() {
         match file.cases.try_get(i) {
             Option::Some(c) => {
-                if !c.passed {
+                if !c.passed && !c.not_run {
                     failed = failed +% 1;
                 }
             },
@@ -73,6 +86,21 @@ pub fn failed_tests(in file: FileReport) -> u64 {
         };
     }
     failed
+}
+
+pub fn not_run_tests(in file: FileReport) -> u64 {
+    let mut not_run: u64 = 0;
+    for i in 0..file.cases.len() {
+        match file.cases.try_get(i) {
+            Option::Some(c) => {
+                if c.not_run {
+                    not_run = not_run +% 1;
+                }
+            },
+            Option::None => {},
+        };
+    }
+    not_run
 }
 
 pub fn file_passed(in file: FileReport) -> bool {
@@ -96,6 +124,17 @@ pub fn total_failed(in files: ChunkSeq[FileReport]) -> u64 {
     for i in 0..files.len() {
         match files.try_get(i) {
             Option::Some(f) => total = total +% failed_tests(in f),
+            Option::None => {},
+        };
+    }
+    total
+}
+
+pub fn total_not_run(in files: ChunkSeq[FileReport]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..files.len() {
+        match files.try_get(i) {
+            Option::Some(f) => total = total +% not_run_tests(in f),
             Option::None => {},
         };
     }
@@ -145,7 +184,13 @@ fn put_file(inout w: ChunkSeq[u8], in file: FileReport) {
                 put_text(inout w, in c.name.as_slice());
                 put_word(inout w, c.line);
                 put_word(inout w, c.column);
-                put_flag(inout w, c.passed);
+                if c.not_run {
+                    put_word(inout w, TEST_NOT_RUN);
+                } else if c.passed {
+                    put_word(inout w, TEST_PASSED);
+                } else {
+                    put_word(inout w, TEST_FAILED);
+                }
                 put_text(inout w, in c.message.as_slice());
                 if c.cached {
                     put_text(inout w, in CACHE_ENGINE.as_bytes());
@@ -245,6 +290,10 @@ fn json_case(inout r#out: ChunkSeq[u8], in c: Case) {
     json_string(inout r#out, in c.message.as_slice());
     json_key(inout r#out, in "name", false);
     json_string(inout r#out, in c.name.as_slice());
+    if c.not_run {
+        json_key(inout r#out, in "not_run", false);
+        json_bool(inout r#out, true);
+    }
     json_key(inout r#out, in "passed", false);
     json_bool(inout r#out, c.passed);
     if c.has_result {
@@ -289,6 +338,14 @@ pub fn json_file(inout r#out: ChunkSeq[u8], in file: FileReport) {
     r#out.push(RIGHT_BRACE);
 }
 
+// The count of tests that could not run, when there is one.
+fn json_not_run(inout r#out: ChunkSeq[u8], not_run: u64) {
+    if not_run != 0 {
+        json_key(inout r#out, in "not_run", false);
+        json_number(inout r#out, not_run);
+    }
+}
+
 // `println!("{}", json!({"mode": "unit", "passed": .., "total": ..,
 // "failed": .., "files": ..}))`.
 pub fn report_json(in files: ChunkSeq[FileReport], passed: bool) -> ChunkSeq[u8] {
@@ -310,6 +367,7 @@ pub fn report_json(in files: ChunkSeq[FileReport], passed: bool) -> ChunkSeq[u8]
     r#out.push(RIGHT_BRACKET);
     json_key(inout r#out, in "mode", false);
     json_string(inout r#out, in "unit".as_bytes());
+    json_not_run(inout r#out, total_not_run(in files));
     json_key(inout r#out, in "passed", false);
     json_bool(inout r#out, passed);
     json_key(inout r#out, in "total", false);
@@ -337,11 +395,12 @@ pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
 // What a directory run keeps of each file's report once the file's heap is
 // given back: the counts (words of one reserved sequence, set in place), the
 // packed `unit_text` input and the JSON of the files so far.
-pub const TALLY_WORDS: u64 = 4;
+pub const TALLY_WORDS: u64 = 5;
 const TALLY_FILES: u64 = 0;
 const TALLY_CASES: u64 = 1;
 const TALLY_FAILED: u64 = 2;
 const TALLY_ERRORS: u64 = 3;
+const TALLY_NOT_RUN: u64 = 4;
 
 pub fn new_tally() -> ChunkSeq[u64] {
     let mut words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](TALLY_WORDS);
@@ -365,6 +424,10 @@ pub fn kept_cases(in tally: ChunkSeq[u64]) -> u64 {
 
 pub fn kept_failed(in tally: ChunkSeq[u64]) -> u64 {
     tally_of(in tally.as_slice(), TALLY_FAILED)
+}
+
+pub fn kept_not_run(in tally: ChunkSeq[u64]) -> u64 {
+    tally_of(in tally.as_slice(), TALLY_NOT_RUN)
 }
 
 pub fn kept_errors(in tally: ChunkSeq[u64]) -> u64 {
@@ -396,6 +459,7 @@ pub fn keep_report(
     tally_add(inout tally, TALLY_FILES, 1);
     tally_add(inout tally, TALLY_CASES, file.cases.len());
     tally_add(inout tally, TALLY_FAILED, failed_tests(in file));
+    tally_add(inout tally, TALLY_NOT_RUN, not_run_tests(in file));
     if file.has_error {
         tally_add(inout tally, TALLY_ERRORS, 1);
     }
@@ -420,7 +484,7 @@ pub fn kept_text(in tally: ChunkSeq[u64], in packed: Slice[u8]) -> ChunkSeq[u8] 
 }
 
 // `report_json` over the kept files.
-pub fn kept_json(in tally: ChunkSeq[u64], in json: Slice[u8]) -> ChunkSeq[u8] {
+pub fn kept_json(in tally: ChunkSeq[u64], in json: Slice[u8], passed: bool) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.push(LEFT_BRACE);
     json_key(inout r#out, in "failed", true);
@@ -431,8 +495,9 @@ pub fn kept_json(in tally: ChunkSeq[u64], in json: Slice[u8]) -> ChunkSeq[u8] {
     r#out.push(RIGHT_BRACKET);
     json_key(inout r#out, in "mode", false);
     json_string(inout r#out, in "unit".as_bytes());
+    json_not_run(inout r#out, kept_not_run(in tally));
     json_key(inout r#out, in "passed", false);
-    json_bool(inout r#out, kept_passed(in tally));
+    json_bool(inout r#out, passed);
     json_key(inout r#out, in "total", false);
     json_number(inout r#out, kept_cases(in tally));
     r#out.push(RIGHT_BRACE);

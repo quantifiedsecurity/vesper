@@ -1,0 +1,1796 @@
+// @vesper-std/collections::sek: the transient chunked sequence of
+// manuscript chapter 13, after Charguéraud and Pottier's Sek. `Sek[T]`
+// is the ephemeral double-ended sequence, `SeqSnap[T]` its persistent
+// snapshot, and `LocalSnap[T]` a snapshot that stays on one thread and appends
+// in place.
+//
+// A sequence is, from left to right, the `front` and `ifront` rings, the
+// `middle` sequence, and the `iback` and `back` rings. The four rings are
+// owned by the sequence and edited in place. The middle is persistent: its
+// chunks are reference counted and never change, so an edit builds new chunks
+// along one path and shares the rest.
+//
+// The middle is recursive. At the first level its items are chunks of up to
+// `LEAF_CHUNK_CAP` elements. At every level two lists hold the items nearest
+// each end, and the items between them are grouped, up to `NODE_CHUNK_CAP` at
+// a time, into the items of the next level. Two items that are adjacent at one
+// level together hold more than one item's capacity, which bounds the depth
+// by a logarithm of the length.
+
+const LEAF_CHUNK_CAP: u64 = 128;
+const NODE_CHUNK_CAP: u64 = 16;
+// A snapshot of at most this many elements is one exact array.
+const SHORT_SEQ_LIMIT: u64 = 32;
+
+// A circular buffer of at most `LEAF_CHUNK_CAP` elements. `data` is allocated
+// by the first push and holds `LEAF_CHUNK_CAP` slots from then on.
+struct Ring[T] {
+    data: ChunkSeq[T],
+    head: u64,
+    len: u64,
+}
+
+fn ring_new[T: mod copy + portable + uncontended]() -> Ring[T] {
+    Ring { data: ChunkSeq::new[T](), head: 0, len: 0 }
+}
+
+// The slot `offset` places after `head`.
+fn ring_slot(head: u64, offset: u64) -> u64 {
+    (head +% offset) & (LEAF_CHUNK_CAP -% 1)
+}
+
+impl [T: mod copy + portable + uncontended] Ring[T] {
+    fn prepare(inout self.{data}, fill: T) {
+        if self.data.is_empty() {
+            self.data.resize(LEAF_CHUNK_CAP, fill);
+        }
+    }
+
+    // The caller keeps `len` below the capacity.
+    fn push_back(inout self.{data, head, len}, v: T) {
+        self.prepare(v);
+        self.data.try_set(ring_slot(self.head, self.len), v);
+        self.len = self.len +% 1;
+    }
+
+    fn push_front(inout self.{data, head, len}, v: T) {
+        self.prepare(v);
+        self.head = ring_slot(self.head, LEAF_CHUNK_CAP -% 1);
+        self.data.try_set(self.head, v);
+        self.len = self.len +% 1;
+    }
+
+    fn get(in self, i: u64) -> Option[T] {
+        if i >= self.len {
+            return Option::None;
+        }
+        self.data.try_get(ring_slot(self.head, i))
+    }
+
+    fn set(inout self.{data, head, len}, i: u64, v: T) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        self.data.try_set(ring_slot(self.head, i), v);
+        true
+    }
+
+    fn pop_back(inout self.{data, head, len}) -> Option[T] {
+        if self.len == 0 {
+            return Option::None;
+        }
+        self.len = self.len -% 1;
+        self.data.try_get(ring_slot(self.head, self.len))
+    }
+
+    fn pop_front(inout self.{data, head, len}) -> Option[T] {
+        if self.len == 0 {
+            return Option::None;
+        }
+        let v = self.data.try_get(self.head);
+        self.head = ring_slot(self.head, 1);
+        self.len = self.len -% 1;
+        v
+    }
+
+    // Append the elements from `start` on to `dst`, in order.
+    fn copy_into(in self, start: u64, inout dst: ChunkSeq[T]) {
+        let mut i = start;
+        loop {
+            if i >= self.len {
+                break;
+            }
+            match self.data.try_get(ring_slot(self.head, i)) {
+                Option::Some(v) => {
+                    dst.push(v);
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+    }
+
+    // Keep the first `at` elements and return the rest.
+    fn split_off(inout self, at: u64) -> Ring[T] {
+        let mut rest = ring_new[T]();
+        let mut i = at;
+        loop {
+            if i >= self.len {
+                break;
+            }
+            match self.get(i) {
+                Option::Some(v) => {
+                    rest.push_back(v);
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+        if at < self.len {
+            self.len = at;
+        }
+        rest
+    }
+
+    fn duplicate(in self) -> Ring[T] {
+        let mut data = ChunkSeq::new[T]();
+        data.extend(self.data.as_slice());
+        Ring { data, head: self.head, len: self.len }
+    }
+}
+
+// The ring holding `values[start..end]`.
+fn ring_from[T: mod copy + portable + uncontended](
+    in values: Slice[T],
+    start: u64,
+    end: u64,
+) -> Ring[T] {
+    let mut ring = ring_new[T]();
+    let mut i = start;
+    loop {
+        if i >= end {
+            break;
+        }
+        match values.try_get(i) {
+            Option::Some(v) => {
+                ring.push_back(v);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    ring
+}
+
+// An item of the middle sequence: elements at the first level, and above it
+// items of the level below, with the number of elements they hold.
+enum Chunk[T: mod copy + portable + uncontended] {
+    SekLeaf(ChunkSeq[T]),
+    SekNode(ChunkSeq[Shared[Chunk[T]]], u64),
+}
+
+// One level of the middle sequence: the items nearest the front, the deeper
+// levels, the items nearest the back, and the number of elements in all three.
+// The two lists are not empty while the deeper levels hold anything.
+enum Mid[T: mod copy + portable + uncontended] {
+    SekEmpty,
+    SekDeep(ChunkSeq[Shared[Chunk[T]]], Shared[Mid[T]], ChunkSeq[Shared[Chunk[T]]], u64),
+}
+
+fn chunk_weight[T: mod copy + portable + uncontended](in c: Shared[Chunk[T]]) -> u64 {
+    match c {
+        Shared(v) => match v {
+            Chunk::SekLeaf(values) => values.len(),
+            Chunk::SekNode(_, weight) => weight,
+        },
+    }
+}
+
+fn leaf[T: mod copy + portable + uncontended](sink values: ChunkSeq[T]) -> Shared[Chunk[T]] {
+    Shared::new(sink Chunk::SekLeaf(values))
+}
+
+fn list_weight[T: mod copy + portable + uncontended](in list: ChunkSeq[Shared[Chunk[T]]]) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        match list.try_get(i) {
+            Option::Some(c) => {
+                total = total +% chunk_weight(in c);
+            }
+            Option::None => {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    total
+}
+
+fn node[T: mod copy + portable + uncontended](
+    sink kids: ChunkSeq[Shared[Chunk[T]]]
+) -> Shared[Chunk[T]] {
+    let weight = list_weight(in kids);
+    Shared::new(sink Chunk::SekNode(kids, weight))
+}
+
+// Append the items `list[start..end]` to `dst`.
+fn list_copy[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    start: u64,
+    end: u64,
+    inout dst: ChunkSeq[Shared[Chunk[T]]],
+) {
+    let mut i = start;
+    loop {
+        if i >= end {
+            break;
+        }
+        match list.try_get(i) {
+            Option::Some(c) => {
+                dst.push(c.clone());
+            }
+            Option::None => {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+}
+
+fn list_range[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    start: u64,
+    end: u64,
+) -> ChunkSeq[Shared[Chunk[T]]] {
+    let mut dst = ChunkSeq::new[Shared[Chunk[T]]]();
+    list_copy(in list, start, end, inout dst);
+    dst
+}
+
+fn list_one[T: mod copy + portable + uncontended](
+    sink c: Shared[Chunk[T]]
+) -> ChunkSeq[Shared[Chunk[T]]] {
+    let mut dst = ChunkSeq::new[Shared[Chunk[T]]]();
+    dst.push(sink c);
+    dst
+}
+
+// The one item holding the contents of `a` then `b`, if they fit in one.
+fn fuse[T: mod copy + portable + uncontended](
+    in a: Shared[Chunk[T]],
+    in b: Shared[Chunk[T]],
+) -> Option[Shared[Chunk[T]]] {
+    match a {
+        Shared(left) => match left {
+            Chunk::SekLeaf(xs) => match b {
+                Shared(right) => match right {
+                    Chunk::SekLeaf(ys) => {
+                        if (xs.len() +% ys.len()) > LEAF_CHUNK_CAP {
+                            return Option::None;
+                        }
+                        let mut joined = ChunkSeq::new[T]();
+                        joined.extend(xs.as_slice());
+                        joined.extend(ys.as_slice());
+                        Option::Some(leaf(sink joined))
+                    }
+                    Chunk::SekNode(_, _) => Option::None,
+                },
+            },
+            Chunk::SekNode(xs, _) => match b {
+                Shared(right) => match right {
+                    Chunk::SekNode(ys, _) => {
+                        if (xs.len() +% ys.len()) > NODE_CHUNK_CAP {
+                            return Option::None;
+                        }
+                        let mut joined = ChunkSeq::new[Shared[Chunk[T]]]();
+                        list_copy(in xs, 0, xs.len(), inout joined);
+                        list_copy(in ys, 0, ys.len(), inout joined);
+                        Option::Some(node(sink joined))
+                    }
+                    Chunk::SekLeaf(_) => Option::None,
+                },
+            },
+        },
+    }
+}
+
+// Element `i` of an item.
+fn chunk_get[T: mod copy + portable + uncontended](in c: Shared[Chunk[T]], i: u64) -> Option[T] {
+    match c {
+        Shared(v) => match v {
+            Chunk::SekLeaf(values) => values.try_get(i),
+            Chunk::SekNode(kids, _) => list_get(in kids, i),
+        },
+    }
+}
+
+// Element `i` of the items of `list`.
+fn list_get[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    i: u64,
+) -> Option[T] {
+    let mut rest = i;
+    let mut k: u64 = 0;
+    loop {
+        match list.try_get(k) {
+            Option::Some(c) => {
+                let weight = chunk_weight(in c);
+                if rest < weight {
+                    return chunk_get(in c, rest);
+                }
+                rest = rest -% weight;
+            }
+            Option::None => {
+                break;
+            }
+        }
+        k = k +% 1;
+    }
+    Option::None
+}
+
+// The position of the item of `list` that holds element `i`, and the number of
+// elements before that item.
+struct Place {
+    index: u64,
+    before: u64,
+}
+
+fn list_locate[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    i: u64,
+) -> Place {
+    let mut before: u64 = 0;
+    let mut k: u64 = 0;
+    loop {
+        match list.try_get(k) {
+            Option::Some(c) => {
+                let weight = chunk_weight(in c);
+                if i < (before +% weight) {
+                    break;
+                }
+                before = before +% weight;
+            }
+            Option::None => {
+                break;
+            }
+        }
+        k = k +% 1;
+    }
+    Place { index: k, before }
+}
+
+// A copy of an item with element `i` replaced by `v`.
+fn chunk_set[T: mod copy + portable + uncontended](
+    in c: Shared[Chunk[T]],
+    i: u64,
+    v: T,
+) -> Shared[Chunk[T]] {
+    match c {
+        Shared(chunk) => match chunk {
+            Chunk::SekLeaf(values) => {
+                let mut copy = ChunkSeq::new[T]();
+                copy.extend(values.as_slice());
+                copy.try_set(i, v);
+                leaf(sink copy)
+            }
+            Chunk::SekNode(kids, _) => node(list_set(in kids, i, v)),
+        },
+    }
+}
+
+// A copy of `list` with element `i` of its items replaced by `v`.
+fn list_set[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    i: u64,
+    v: T,
+) -> ChunkSeq[Shared[Chunk[T]]] {
+    let place = list_locate(in list, i);
+    let mut dst = list_range(in list, 0, place.index);
+    match list.try_get(place.index) {
+        Option::Some(c) => {
+            dst.push(chunk_set(in c, i -% place.before, v));
+        }
+        Option::None => {}
+    }
+    list_copy(in list, place.index +% 1, list.len(), inout dst);
+    dst
+}
+
+fn mid_empty[T: mod copy + portable + uncontended]() -> Shared[Mid[T]] {
+    Shared::new(sink Mid::SekEmpty)
+}
+
+fn mid_weight[T: mod copy + portable + uncontended](in m: Shared[Mid[T]]) -> u64 {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => 0,
+            Mid::SekDeep(_, _, _, weight) => weight,
+        },
+    }
+}
+
+fn mid_is_empty[T: mod copy + portable + uncontended](in m: Shared[Mid[T]]) -> bool {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => true,
+            Mid::SekDeep(_, _, _, _) => false,
+        },
+    }
+}
+
+// The level made of `front`, `inner` and `back`. An empty list beside deeper
+// levels that hold something is refilled from them.
+fn mid_deep[T: mod copy + portable + uncontended](
+    sink front: ChunkSeq[Shared[Chunk[T]]],
+    sink inner: Shared[Mid[T]],
+    sink back: ChunkSeq[Shared[Chunk[T]]],
+) -> Shared[Mid[T]] {
+    let mut front = front;
+    let mut inner = inner;
+    let mut back = back;
+    if front.is_empty() {
+        match mid_pop_front(in inner) {
+            Option::Some(popped) => {
+                let Popped { rest, chunk } = popped;
+                list_kids(in chunk, inout front);
+                inner = rest;
+            }
+            Option::None => {}
+        }
+    }
+    if back.is_empty() {
+        match mid_pop_back(in inner) {
+            Option::Some(popped) => {
+                let Popped { rest, chunk } = popped;
+                list_kids(in chunk, inout back);
+                inner = rest;
+            }
+            Option::None => {}
+        }
+    }
+    if front.is_empty() && back.is_empty() && mid_is_empty(in inner) {
+        return mid_empty[T]();
+    }
+    let ends = list_weight(in front) +% list_weight(in back);
+    let weight = ends +% mid_weight(in inner);
+    Shared::new(sink Mid::SekDeep(front, inner, back, weight))
+}
+
+// Append the items grouped in `c` to `dst`.
+fn list_kids[T: mod copy + portable + uncontended](
+    in c: Shared[Chunk[T]],
+    inout dst: ChunkSeq[Shared[Chunk[T]]],
+) {
+    match c {
+        Shared(chunk) => match chunk {
+            Chunk::SekNode(kids, _) => {
+                list_copy(in kids, 0, kids.len(), inout dst);
+            }
+            Chunk::SekLeaf(_) => {}
+        },
+    }
+}
+
+// A level without one item, and the item.
+struct Popped[T: mod copy + portable + uncontended] {
+    rest: Shared[Mid[T]],
+    chunk: Shared[Chunk[T]],
+}
+
+// Add `c` after the last item, fusing the two if they fit in one.
+fn mid_push_back[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]],
+    sink c: Shared[Chunk[T]],
+) -> Shared[Mid[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => {
+                mid_deep(ChunkSeq::new[Shared[Chunk[T]]](), mid_empty[T](), list_one(sink c))
+            }
+            Mid::SekDeep(front, inner, back, _) => {
+                let mut new_front = list_range(in front, 0, front.len());
+                let mut new_back = list_range(in back, 0, back.len());
+                let mut new_inner = inner.clone();
+                let mut item = c;
+                // Only a level without deeper items has an empty back list,
+                // and then the last item is in the front list.
+                if !new_back.is_empty() {
+                    list_fuse_last(inout new_back, inout item);
+                    if new_back.len() == NODE_CHUNK_CAP {
+                        let group = node(sink new_back);
+                        new_inner = mid_push_back(in new_inner, sink group);
+                        new_back = ChunkSeq::new[Shared[Chunk[T]]]();
+                    }
+                } else {
+                    list_fuse_last(inout new_front, inout item);
+                }
+                new_back.push(sink item);
+                mid_deep(sink new_front, sink new_inner, sink new_back)
+            }
+        },
+    }
+}
+
+// If the last item of `list` and `item` fit in one, take that item off the
+// list and put the fused item in `item`.
+fn list_fuse_last[T: mod copy + portable + uncontended](
+    inout list: ChunkSeq[Shared[Chunk[T]]],
+    inout item: Shared[Chunk[T]],
+) {
+    if list.is_empty() {
+        return;
+    }
+    let last = list.len() -% 1;
+    let joined = match list.try_get(last) {
+        Option::Some(c) => fuse(in c, in item),
+        Option::None => Option::None,
+    };
+    match joined {
+        Option::Some(fused) => {
+            list.truncate(last);
+            item = fused;
+        }
+        Option::None => {}
+    }
+}
+
+// Add `c` before the first item, fusing the two if they fit in one.
+fn mid_push_front[T: mod copy + portable + uncontended](
+    sink c: Shared[Chunk[T]],
+    in m: Shared[Mid[T]],
+) -> Shared[Mid[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => {
+                mid_deep(list_one(sink c), mid_empty[T](), ChunkSeq::new[Shared[Chunk[T]]]())
+            }
+            Mid::SekDeep(front, inner, back, _) => {
+                let mut item = c;
+                let mut new_inner = inner.clone();
+                let mut new_back = list_range(in back, 0, back.len());
+                // `kept` is the first item of the old level that stays.
+                let in_front = !front.is_empty();
+                let list = if in_front {
+                    list_range(in front, 0, front.len())
+                } else {
+                    list_range(in back, 0, back.len())
+                };
+                let mut kept: u64 = 0;
+                let joined = match list.try_get(0) {
+                    Option::Some(first) => fuse(in item, in first),
+                    Option::None => Option::None,
+                };
+                match joined {
+                    Option::Some(fused) => {
+                        item = fused;
+                        kept = 1;
+                    }
+                    Option::None => {}
+                }
+                let mut new_front = ChunkSeq::new[Shared[Chunk[T]]]();
+                if in_front {
+                    if (list.len() -% kept) == NODE_CHUNK_CAP {
+                        let group = node(sink list);
+                        new_inner = mid_push_front(sink group, in new_inner);
+                        new_front.push(sink item);
+                    } else {
+                        new_front.push(sink item);
+                        list_copy(in list, kept, list.len(), inout new_front);
+                    }
+                } else {
+                    new_front.push(sink item);
+                    new_back = list_range(in list, kept, list.len());
+                }
+                mid_deep(sink new_front, sink new_inner, sink new_back)
+            }
+        },
+    }
+}
+
+// The level without its last item, and that item.
+fn mid_pop_back[T: mod copy + portable + uncontended](in m: Shared[Mid[T]]) -> Option[Popped[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => Option::None,
+            Mid::SekDeep(front, inner, back, _) => {
+                if !back.is_empty() {
+                    let last = back.len() -% 1;
+                    match back.try_get(last) {
+                        Option::Some(found) => {
+                            let new_front = list_range(in front, 0, front.len());
+                            let new_back = list_range(in back, 0, last);
+                            Option::Some(Popped {
+                                rest: mid_deep(sink new_front, inner.clone(), sink new_back),
+                                chunk: found.clone(),
+                            })
+                        }
+                        Option::None => Option::None,
+                    }
+                } else {
+                    let last = front.len() -% 1;
+                    match front.try_get(last) {
+                        Option::Some(found) => {
+                            let new_front = list_range(in front, 0, last);
+                            Option::Some(Popped {
+                                rest: mid_deep(
+                                    sink new_front,
+                                    inner.clone(),
+                                    ChunkSeq::new[Shared[Chunk[T]]](),
+                                ),
+                                chunk: found.clone(),
+                            })
+                        }
+                        Option::None => Option::None,
+                    }
+                }
+            }
+        },
+    }
+}
+
+// The level without its first item, and that item.
+fn mid_pop_front[T: mod copy + portable + uncontended](in m: Shared[Mid[T]]) -> Option[Popped[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => Option::None,
+            Mid::SekDeep(front, inner, back, _) => {
+                if !front.is_empty() {
+                    match front.try_get(0) {
+                        Option::Some(first) => {
+                            let new_front = list_range(in front, 1, front.len());
+                            let new_back = list_range(in back, 0, back.len());
+                            Option::Some(Popped {
+                                rest: mid_deep(sink new_front, inner.clone(), sink new_back),
+                                chunk: first.clone(),
+                            })
+                        }
+                        Option::None => Option::None,
+                    }
+                } else {
+                    match back.try_get(0) {
+                        Option::Some(first) => {
+                            let new_back = list_range(in back, 1, back.len());
+                            Option::Some(Popped {
+                                rest: mid_deep(
+                                    ChunkSeq::new[Shared[Chunk[T]]](),
+                                    inner.clone(),
+                                    sink new_back,
+                                ),
+                                chunk: first.clone(),
+                            })
+                        }
+                        Option::None => Option::None,
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn mid_get[T: mod copy + portable + uncontended](in m: Shared[Mid[T]], i: u64) -> Option[T] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => Option::None,
+            Mid::SekDeep(front, inner, back, _) => {
+                let front_weight = list_weight(in front);
+                if i < front_weight {
+                    return list_get(in front, i);
+                }
+                let past_front = i -% front_weight;
+                let inner_weight = mid_weight(in inner);
+                if past_front < inner_weight {
+                    return mid_get(in inner, past_front);
+                }
+                list_get(in back, past_front -% inner_weight)
+            }
+        },
+    }
+}
+
+// A copy of the level with element `i < mid_weight(m)` replaced by `v`.
+fn mid_set[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]],
+    i: u64,
+    v: T,
+) -> Shared[Mid[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => mid_empty[T](),
+            Mid::SekDeep(front, inner, back, weight) => {
+                let mut new_front = list_range(in front, 0, front.len());
+                let mut new_back = list_range(in back, 0, back.len());
+                let mut new_inner = inner.clone();
+                let front_weight = list_weight(in front);
+                let inner_weight = mid_weight(in inner);
+                if i < front_weight {
+                    new_front = list_set(in front, i, v);
+                } else if i < (front_weight +% inner_weight) {
+                    new_inner = mid_set(in inner, i -% front_weight, v);
+                } else {
+                    let past = ((i -% front_weight)) -% inner_weight;
+                    new_back = list_set(in back, past, v);
+                }
+                Shared::new(sink Mid::SekDeep(new_front, new_inner, new_back, weight))
+            }
+        },
+    }
+}
+
+// Push the items of `list`, which all come after `m`.
+fn mid_append_list[T: mod copy + portable + uncontended](
+    sink m: Shared[Mid[T]],
+    in list: ChunkSeq[Shared[Chunk[T]]],
+) -> Shared[Mid[T]] {
+    let mut dst = m;
+    let mut i: u64 = 0;
+    loop {
+        match list.try_get(i) {
+            Option::Some(c) => {
+                dst = mid_push_back(in dst, c.clone());
+            }
+            Option::None => {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    dst
+}
+
+// Push the items of `list`, which all come before `m`.
+fn mid_prepend_list[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    sink m: Shared[Mid[T]],
+) -> Shared[Mid[T]] {
+    let mut dst = m;
+    let mut i = list.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = i -% 1;
+        match list.try_get(i) {
+            Option::Some(c) => {
+                dst = mid_push_front(c.clone(), in dst);
+            }
+            Option::None => {}
+        }
+    }
+    dst
+}
+
+// The level holding the items of `a` then those of `b`.
+fn mid_concat[T: mod copy + portable + uncontended](
+    in a: Shared[Mid[T]],
+    in b: Shared[Mid[T]],
+) -> Shared[Mid[T]] {
+    match a {
+        Shared(left) => match left {
+            Mid::SekEmpty => b.clone(),
+            Mid::SekDeep(a_front, a_inner, a_back, _) => match b {
+                Shared(right) => match right {
+                    Mid::SekEmpty => a.clone(),
+                    Mid::SekDeep(b_front, b_inner, b_back, _) => {
+                        if mid_is_empty(in a_inner) {
+                            let dst = mid_prepend_list(in a_back, b.clone());
+                            return mid_prepend_list(in a_front, sink dst);
+                        }
+                        if mid_is_empty(in b_inner) {
+                            let dst = mid_append_list(a.clone(), in b_front);
+                            return mid_append_list(sink dst, in b_back);
+                        }
+                        // The lists that meet become items of the next level.
+                        let mut seam_left = list_range(in a_back, 0, a_back.len());
+                        let mut skipped: u64 = 0;
+                        match b_front.try_get(0) {
+                            Option::Some(first) => {
+                                let mut item = first.clone();
+                                let before = seam_left.len();
+                                list_fuse_last(inout seam_left, inout item);
+                                if seam_left.len() < before {
+                                    seam_left.push(sink item);
+                                    skipped = 1;
+                                }
+                            }
+                            Option::None => {}
+                        }
+                        let seam_right = list_range(in b_front, skipped, b_front.len());
+                        let mut head = mid_push_back(in a_inner, node(sink seam_left));
+                        if !seam_right.is_empty() {
+                            head = mid_push_back(in head, node(sink seam_right));
+                        }
+                        let inner = mid_concat(in head, in b_inner);
+                        mid_deep(
+                            list_range(in a_front, 0, a_front.len()),
+                            sink inner,
+                            list_range(in b_back, 0, b_back.len()),
+                        )
+                    }
+                },
+            },
+        },
+    }
+}
+
+// A level cut around one item: the items before it, the item, the position of
+// the wanted element inside it, and the items after it.
+struct Cut[T: mod copy + portable + uncontended] {
+    left: Shared[Mid[T]],
+    chunk: Shared[Chunk[T]],
+    offset: u64,
+    right: Shared[Mid[T]],
+}
+
+// Cut around the item holding element `i < mid_weight(m)`.
+fn mid_cut[T: mod copy + portable + uncontended](in m: Shared[Mid[T]], i: u64) -> Option[Cut[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => Option::None,
+            Mid::SekDeep(front, inner, back, _) => {
+                let front_weight = list_weight(in front);
+                if i < front_weight {
+                    let place = list_locate(in front, i);
+                    return match front.try_get(place.index) {
+                        Option::Some(chunk) => Option::Some(Cut {
+                            left: mid_deep(
+                                list_range(in front, 0, place.index),
+                                mid_empty[T](),
+                                ChunkSeq::new[Shared[Chunk[T]]](),
+                            ),
+                            chunk: chunk.clone(),
+                            offset: i -% place.before,
+                            right: mid_deep(
+                                list_range(in front, place.index +% 1, front.len()),
+                                inner.clone(),
+                                list_range(in back, 0, back.len()),
+                            ),
+                        }),
+                        Option::None => Option::None,
+                    };
+                }
+                let past_front = i -% front_weight;
+                let inner_weight = mid_weight(in inner);
+                if past_front >= inner_weight {
+                    let past = past_front -% inner_weight;
+                    let place = list_locate(in back, past);
+                    return match back.try_get(place.index) {
+                        Option::Some(chunk) => Option::Some(Cut {
+                            left: mid_deep(
+                                list_range(in front, 0, front.len()),
+                                inner.clone(),
+                                list_range(in back, 0, place.index),
+                            ),
+                            chunk: chunk.clone(),
+                            offset: past -% place.before,
+                            right: mid_deep(
+                                ChunkSeq::new[Shared[Chunk[T]]](),
+                                mid_empty[T](),
+                                list_range(in back, place.index +% 1, back.len()),
+                            ),
+                        }),
+                        Option::None => Option::None,
+                    };
+                }
+                match mid_cut(in inner, past_front) {
+                    Option::Some(deeper) => {
+                        let Cut { left, chunk, offset, right } = deeper;
+                        let mut kids = ChunkSeq::new[Shared[Chunk[T]]]();
+                        list_kids(in chunk, inout kids);
+                        let place = list_locate(in kids, offset);
+                        match kids.try_get(place.index) {
+                            Option::Some(item) => Option::Some(Cut {
+                                left: mid_deep(
+                                    list_range(in front, 0, front.len()),
+                                    sink left,
+                                    list_range(in kids, 0, place.index),
+                                ),
+                                chunk: item.clone(),
+                                offset: offset -% place.before,
+                                right: mid_deep(
+                                    list_range(in kids, place.index +% 1, kids.len()),
+                                    sink right,
+                                    list_range(in back, 0, back.len()),
+                                ),
+                            }),
+                            Option::None => Option::None,
+                        }
+                    }
+                    Option::None => Option::None,
+                }
+            }
+        },
+    }
+}
+
+// Add the elements of `ring` after the middle sequence `m`.
+fn push_ring_back[T: mod copy + portable + uncontended](inout m: Shared[Mid[T]], in ring: Ring[T]) {
+    if ring.len == 0 {
+        return;
+    }
+    let mut values = ChunkSeq::new[T]();
+    ring.copy_into(0, inout values);
+    let next = mid_push_back(in m, leaf(sink values));
+    m = next;
+}
+
+// Add the elements of `ring` before the middle sequence `m`.
+fn push_ring_front[T: mod copy + portable + uncontended](
+    in ring: Ring[T],
+    inout m: Shared[Mid[T]],
+) {
+    if ring.len == 0 {
+        return;
+    }
+    let mut values = ChunkSeq::new[T]();
+    ring.copy_into(0, inout values);
+    let next = mid_push_front(leaf(sink values), in m);
+    m = next;
+}
+
+// The ring holding the elements `start..` of a leaf, up to `end`.
+fn leaf_ring[T: mod copy + portable + uncontended](
+    in c: Shared[Chunk[T]],
+    start: u64,
+    end: u64,
+) -> Ring[T] {
+    match c {
+        Shared(chunk) => match chunk {
+            Chunk::SekLeaf(values) => ring_from(in values.as_slice(), start, end),
+            Chunk::SekNode(_, _) => ring_new[T](),
+        },
+    }
+}
+
+// `a - b`, or 0 when `b` is larger.
+fn past(a: u64, b: u64) -> u64 {
+    if a > b { a -% b } else { 0 }
+}
+
+// A fold copies the elements it steps through, a run at a time, with the
+// functions below, and calls `step` in the method that was given it: the native
+// build passes a closure to no recursive function, and to none that takes a
+// `Shared` parameter. A run ends with the ring or leaf that holds its first
+// element.
+
+// Append the elements at `lo..hi` of `ring` to `dst`.
+fn ring_run[T: mod copy + portable + uncontended](
+    in ring: Ring[T],
+    lo: u64,
+    hi: u64,
+    inout dst: ChunkSeq[T],
+) {
+    let mut i = lo;
+    loop {
+        if i >= hi || i >= ring.len {
+            break;
+        }
+        match ring.get(i) {
+            Option::Some(v) => {
+                dst.push(v);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+}
+
+// A leaf of the middle sequence and the position in it of a wanted element.
+struct LeafAt[T: mod copy + portable + uncontended] {
+    chunk: Shared[Chunk[T]],
+    offset: u64,
+}
+
+// The leaf of an item that holds its element `i`.
+fn chunk_leaf[T: mod copy + portable + uncontended](
+    in c: Shared[Chunk[T]],
+    i: u64,
+) -> Option[LeafAt[T]] {
+    match c {
+        Shared(v) => match v {
+            Chunk::SekLeaf(_) => Option::Some(LeafAt { chunk: c.clone(), offset: i }),
+            Chunk::SekNode(kids, _) => list_leaf(in kids, i),
+        },
+    }
+}
+
+// The leaf that holds element `i` of the items of `list`.
+fn list_leaf[T: mod copy + portable + uncontended](
+    in list: ChunkSeq[Shared[Chunk[T]]],
+    i: u64,
+) -> Option[LeafAt[T]] {
+    let mut rest = i;
+    let mut k: u64 = 0;
+    loop {
+        match list.try_get(k) {
+            Option::Some(c) => {
+                let weight = chunk_weight(in c);
+                if rest < weight {
+                    return chunk_leaf(in c, rest);
+                }
+                rest = rest -% weight;
+            }
+            Option::None => {
+                break;
+            }
+        }
+        k = k +% 1;
+    }
+    Option::None
+}
+
+// The leaf that holds element `i` of a level.
+fn mid_leaf[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]],
+    i: u64,
+) -> Option[LeafAt[T]] {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => Option::None,
+            Mid::SekDeep(front, inner, back, _) => {
+                let front_weight = list_weight(in front);
+                if i < front_weight {
+                    return list_leaf(in front, i);
+                }
+                let past_front = i -% front_weight;
+                let inner_weight = mid_weight(in inner);
+                if past_front < inner_weight {
+                    return mid_leaf(in inner, past_front);
+                }
+                list_leaf(in back, past_front -% inner_weight)
+            }
+        },
+    }
+}
+
+// Append the run at `lo..hi` of the middle sequence to `dst`.
+fn mid_run[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]],
+    lo: u64,
+    hi: u64,
+    inout dst: ChunkSeq[T],
+) {
+    match mid_leaf(in m, lo) {
+        Option::Some(found) => {
+            let LeafAt { chunk, offset } = found;
+            match chunk {
+                Shared(v) => match v {
+                    Chunk::SekLeaf(values) => {
+                        let mut i = lo;
+                        let mut k = offset;
+                        loop {
+                            if i >= hi {
+                                break;
+                            }
+                            match values.try_get(k) {
+                                Option::Some(x) => {
+                                    dst.push(x);
+                                }
+                                Option::None => {
+                                    break;
+                                }
+                            }
+                            i = i +% 1;
+                            k = k +% 1;
+                        }
+                    }
+                    Chunk::SekNode(_, _) => {}
+                },
+            }
+        }
+        Option::None => {}
+    }
+}
+
+// Append to `dst` the run at `lo..hi` of the five parts of a sequence.
+fn parts_run[T: mod copy + portable + uncontended](
+    in front: Ring[T],
+    in ifront: Ring[T],
+    in middle: Shared[Mid[T]],
+    in iback: Ring[T],
+    in back: Ring[T],
+    lo: u64,
+    hi: u64,
+    inout dst: ChunkSeq[T],
+) {
+    if lo < front.len {
+        ring_run(in front, lo, hi, inout dst);
+        return;
+    }
+    let mut from = past(lo, front.len);
+    let mut to = past(hi, front.len);
+    if from < ifront.len {
+        ring_run(in ifront, from, to, inout dst);
+        return;
+    }
+    from = past(from, ifront.len);
+    to = past(to, ifront.len);
+    let weight = mid_weight(in middle);
+    if from < weight {
+        mid_run(in middle, from, to, inout dst);
+        return;
+    }
+    from = past(from, weight);
+    to = past(to, weight);
+    if from < iback.len {
+        ring_run(in iback, from, to, inout dst);
+        return;
+    }
+    ring_run(in back, past(from, iback.len), past(to, iback.len), inout dst);
+}
+
+// Every item of one level of `m`, front to back.
+fn level_items[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]]
+) -> ChunkSeq[Shared[Chunk[T]]] {
+    let mut dst = ChunkSeq::new[Shared[Chunk[T]]]();
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => {}
+            Mid::SekDeep(front, inner, back, _) => {
+                list_copy(in front, 0, front.len(), inout dst);
+                let groups = level_items(in inner);
+                for i in 0..groups.len() {
+                    match groups.try_get(i) {
+                        Option::Some(group) => {
+                            list_kids(in group, inout dst);
+                        }
+                        Option::None => {}
+                    }
+                }
+                list_copy(in back, 0, back.len(), inout dst);
+            }
+        },
+    }
+    dst
+}
+
+fn arity[T: mod copy + portable + uncontended](in c: Shared[Chunk[T]]) -> u64 {
+    match c {
+        Shared(v) => match v {
+            Chunk::SekLeaf(values) => values.len(),
+            Chunk::SekNode(kids, _) => kids.len(),
+        },
+    }
+}
+
+fn well_formed_item[T: mod copy + portable + uncontended](
+    in c: Shared[Chunk[T]],
+    height: u64,
+) -> bool {
+    match c {
+        Shared(v) => match v {
+            Chunk::SekLeaf(values) => {
+                height == 0 && !values.is_empty() && values.len() <= LEAF_CHUNK_CAP
+            }
+            Chunk::SekNode(kids, weight) => {
+                if height == 0 || kids.is_empty() || kids.len() > NODE_CHUNK_CAP {
+                    return false;
+                }
+                for i in 0..kids.len() {
+                    match kids.try_get(i) {
+                        Option::Some(kid) => {
+                            if !well_formed_item(in kid, height -% 1) {
+                                return false;
+                            }
+                        }
+                        Option::None => {}
+                    }
+                }
+                weight == list_weight(in kids)
+            }
+        },
+    }
+}
+
+// The middle sequence invariants: item shapes, recorded weights, end
+// lists beside deeper levels, and the density of adjacent items.
+fn well_formed_level[T: mod copy + portable + uncontended](
+    in m: Shared[Mid[T]],
+    height: u64,
+) -> bool {
+    match m {
+        Shared(level) => match level {
+            Mid::SekEmpty => true,
+            Mid::SekDeep(front, inner, back, weight) => {
+                if front.len() > NODE_CHUNK_CAP || back.len() > NODE_CHUNK_CAP {
+                    return false;
+                }
+                if !mid_is_empty(in inner) && (front.is_empty() || back.is_empty()) {
+                    return false;
+                }
+                let ends = list_weight(in front) +% list_weight(in back);
+                if weight != ends +% mid_weight(in inner) {
+                    return false;
+                }
+                let items = level_items(in m);
+                let cap = if height == 0 {
+                    LEAF_CHUNK_CAP
+                } else {
+                    NODE_CHUNK_CAP
+                };
+                let mut previous: u64 = cap;
+                for i in 0..items.len() {
+                    match items.try_get(i) {
+                        Option::Some(item) => {
+                            if !well_formed_item(in item, height) {
+                                return false;
+                            }
+                            let size = arity(in item);
+                            if i > 0 && (previous +% size) <= cap {
+                                return false;
+                            }
+                            previous = size;
+                        }
+                        Option::None => {}
+                    }
+                }
+                well_formed_level(in inner, height +% 1)
+            }
+        },
+    }
+}
+
+// The ephemeral sequence. `push` and `pop` at either end take amortized
+// logarithmic time, and constant time while they stay within one end's rings.
+pub struct Sek[T: mod copy + portable + uncontended] {
+    front: Ring[T],
+    ifront: Ring[T],
+    middle: Shared[Mid[T]],
+    iback: Ring[T],
+    back: Ring[T],
+}
+
+// What a snapshot holds: the exact elements of a short sequence, or the parts
+// of a long one.
+enum Frozen[T: mod copy + portable + uncontended] {
+    SekShort(ChunkSeq[T]),
+    SekLong(Ring[T], Ring[T], Shared[Mid[T]], Ring[T], Ring[T]),
+}
+
+// An immutable sequence. `clone` shares it in constant time.
+pub struct SeqSnap[T: mod copy + portable + uncontended] {
+    parts: Shared[Frozen[T]],
+}
+
+// An empty sequence.
+pub fn sek_new[T: mod copy + portable + uncontended]() -> Sek[T] {
+    Sek {
+        front: ring_new[T](),
+        ifront: ring_new[T](),
+        middle: mid_empty[T](),
+        iback: ring_new[T](),
+        back: ring_new[T](),
+    }
+}
+
+impl [T: mod copy + portable + uncontended] Sek[T] {
+    pub fn len(in self) -> u64 {
+        let front = self.front.len +% self.ifront.len;
+        let back = self.iback.len +% self.back.len;
+        ((front +% mid_weight(in self.middle))) +% back
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn push_back(inout self.{back, iback, middle}, v: T) {
+        if self.back.len == LEAF_CHUNK_CAP {
+            // The full ring waits in `iback`, so that pushes and pops around
+            // a chunk boundary do not move chunks in and out of the middle.
+            push_ring_back(inout self.middle, in self.iback);
+            self.iback.len = 0;
+            swap(inout self.iback, inout self.back);
+        }
+        self.back.push_back(v);
+    }
+
+    pub fn push_front(inout self.{front, ifront, middle}, v: T) {
+        if self.front.len == LEAF_CHUNK_CAP {
+            push_ring_front(in self.ifront, inout self.middle);
+            self.ifront.len = 0;
+            swap(inout self.ifront, inout self.front);
+        }
+        self.front.push_front(v);
+    }
+
+    pub fn pop_back(inout self.{front, ifront, middle, iback, back}) -> Option[T] {
+        if self.back.len == 0 {
+            if self.iback.len > 0 {
+                swap(inout self.iback, inout self.back);
+            } else {
+                match mid_pop_back(in self.middle) {
+                    Option::Some(popped) => {
+                        let Popped { rest, chunk } = popped;
+                        self.back = leaf_ring(in chunk, 0, LEAF_CHUNK_CAP);
+                        self.middle = rest;
+                    }
+                    Option::None => {
+                        if self.ifront.len > 0 {
+                            return self.ifront.pop_back();
+                        }
+                        return self.front.pop_back();
+                    }
+                }
+            }
+        }
+        self.back.pop_back()
+    }
+
+    pub fn pop_front(inout self.{front, ifront, middle, iback, back}) -> Option[T] {
+        if self.front.len == 0 {
+            if self.ifront.len > 0 {
+                swap(inout self.ifront, inout self.front);
+            } else {
+                match mid_pop_front(in self.middle) {
+                    Option::Some(popped) => {
+                        let Popped { rest, chunk } = popped;
+                        self.front = leaf_ring(in chunk, 0, LEAF_CHUNK_CAP);
+                        self.middle = rest;
+                    }
+                    Option::None => {
+                        if self.iback.len > 0 {
+                            return self.iback.pop_front();
+                        }
+                        return self.back.pop_front();
+                    }
+                }
+            }
+        }
+        self.front.pop_front()
+    }
+
+    // Element `i`, if `i < len`.
+    pub fn get(in self, i: u64) -> Option[T] {
+        let mut rest = i;
+        if rest < self.front.len {
+            return self.front.get(rest);
+        }
+        rest = rest -% self.front.len;
+        if rest < self.ifront.len {
+            return self.ifront.get(rest);
+        }
+        rest = rest -% self.ifront.len;
+        let middle = mid_weight(in self.middle);
+        if rest < middle {
+            return mid_get(in self.middle, rest);
+        }
+        rest = rest -% middle;
+        if rest < self.iback.len {
+            return self.iback.get(rest);
+        }
+        self.back.get(rest -% self.iback.len)
+    }
+
+    // Replace element `i`; `false` (and no change) when `i >= len`.
+    pub fn set(inout self.{front, ifront, middle, iback, back}, i: u64, v: T) -> bool {
+        let mut rest = i;
+        if rest < self.front.len {
+            return self.front.set(rest, v);
+        }
+        rest = rest -% self.front.len;
+        if rest < self.ifront.len {
+            return self.ifront.set(rest, v);
+        }
+        rest = rest -% self.ifront.len;
+        let middle = mid_weight(in self.middle);
+        if rest < middle {
+            let next = mid_set(in self.middle, rest, v);
+            self.middle = next;
+            return true;
+        }
+        rest = rest -% middle;
+        if rest < self.iback.len {
+            return self.iback.set(rest, v);
+        }
+        self.back.set(rest -% self.iback.len, v)
+    }
+
+    // Whether the middle chunks keep their shapes, recorded weights and the
+    // density of adjacent items. It is true unless the library has a bug.
+    pub fn is_well_formed(in self) -> bool {
+        well_formed_level(in self.middle, 0)
+    }
+
+    // Append to `dst` the run of elements at `lo..hi` that starts at `lo`.
+    fn run_from(in self, lo: u64, hi: u64, inout dst: ChunkSeq[T]) {
+        parts_run(
+            in self.front,
+            in self.ifront,
+            in self.middle,
+            in self.iback,
+            in self.back,
+            lo,
+            hi,
+            inout dst,
+        );
+    }
+
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    // An `end` past the length stops at the last element.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
+        let mut acc = init;
+        let mut i = start;
+        let mut run = ChunkSeq::new[T]();
+        loop {
+            if i >= end {
+                break;
+            }
+            run.clear();
+            self.run_from(i, end, inout run);
+            if run.is_empty() {
+                break;
+            }
+            for k in 0..run.len() {
+                match run.try_get(k) {
+                    Option::Some(v) => {
+                        acc = step(sink acc, v);
+                    }
+                    Option::None => {}
+                }
+            }
+            i = i +% run.len();
+        }
+        acc
+    }
+
+    // Move every element of `other` to the end of this sequence.
+    pub fn concat(inout self.{back, iback, middle}, sink other: Sek[T]) {
+        let Sek { front, ifront, middle, iback, back } = other;
+        // The rings that meet go into the two middle sequences.
+        push_ring_back(inout self.middle, in self.iback);
+        push_ring_back(inout self.middle, in self.back);
+        let mut right = middle;
+        push_ring_front(in ifront, inout right);
+        push_ring_front(in front, inout right);
+        let joined = mid_concat(in self.middle, in right);
+        self.middle = joined;
+        self.iback = iback;
+        self.back = back;
+    }
+
+    // Keep the first `at` elements and return the rest, which is empty when
+    // `at >= len`.
+    pub fn split_off(inout self, at: u64) -> Sek[T] {
+        let mut dst = sek_new[T]();
+        if at >= self.len() {
+            return dst;
+        }
+        let front = self.front.len;
+        let fronts = front +% self.ifront.len;
+        let through_middle = fronts +% mid_weight(in self.middle);
+        let through_iback = through_middle +% self.iback.len;
+        if at < through_middle {
+            swap(inout dst.iback, inout self.iback);
+            swap(inout dst.back, inout self.back);
+            if at < front {
+                dst.front = self.front.split_off(at);
+                swap(inout dst.ifront, inout self.ifront);
+                dst.middle = self.middle.clone();
+                self.middle = mid_empty[T]();
+            } else if at < fronts {
+                dst.front = self.ifront.split_off(at -% front);
+                dst.middle = self.middle.clone();
+                self.middle = mid_empty[T]();
+            } else {
+                match mid_cut(in self.middle, at -% fronts) {
+                    Option::Some(cut) => {
+                        let Cut { left, chunk, offset, right } = cut;
+                        self.back = leaf_ring(in chunk, 0, offset);
+                        dst.front = leaf_ring(in chunk, offset, LEAF_CHUNK_CAP);
+                        self.middle = left;
+                        dst.middle = right;
+                    }
+                    Option::None => {}
+                }
+            }
+        } else if at < through_iback {
+            swap(inout dst.back, inout self.back);
+            dst.front = self.iback.split_off(at -% through_middle);
+        } else {
+            dst.front = self.back.split_off(at -% through_iback);
+        }
+        dst
+    }
+
+    // Turn the sequence into a snapshot. A long sequence moves its parts
+    // without copying elements; a short one is copied into an exact array.
+    pub fn freeze(sink self) -> SeqSnap[T] {
+        let len = self.len();
+        if len <= SHORT_SEQ_LIMIT {
+            let mut values = ChunkSeq::with_capacity[T](len);
+            let mut i: u64 = 0;
+            loop {
+                if i >= len {
+                    break;
+                }
+                match self.get(i) {
+                    Option::Some(v) => {
+                        values.push(v);
+                    }
+                    Option::None => {}
+                }
+                i = i +% 1;
+            }
+            return SeqSnap { parts: Shared::new(sink Frozen::SekShort(values)) };
+        }
+        let Sek { front, ifront, middle, iback, back } = self;
+        SeqSnap { parts: Shared::new(sink Frozen::SekLong(front, ifront, middle, iback, back)) }
+    }
+}
+
+impl [T: mod copy + portable + uncontended] SeqSnap[T] {
+    // Another handle to the same elements.
+    pub fn clone(in self) -> SeqSnap[T] {
+        SeqSnap { parts: self.parts.clone() }
+    }
+
+    pub fn len(in self) -> u64 {
+        match self.parts {
+            Shared(parts) => match parts {
+                Frozen::SekShort(values) => values.len(),
+                Frozen::SekLong(front, ifront, middle, iback, back) => {
+                    let ends = ((front.len +% ifront.len)) +% ((iback.len +% back.len));
+                    ends +% mid_weight(in middle)
+                }
+            },
+        }
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.len() == 0
+    }
+
+    // Element `i`, if `i < len`.
+    pub fn get(in self, i: u64) -> Option[T] {
+        match self.parts {
+            Shared(parts) => match parts {
+                Frozen::SekShort(values) => values.try_get(i),
+                Frozen::SekLong(front, ifront, middle, iback, back) => {
+                    let mut rest = i;
+                    if rest < front.len {
+                        return front.get(rest);
+                    }
+                    rest = rest -% front.len;
+                    if rest < ifront.len {
+                        return ifront.get(rest);
+                    }
+                    rest = rest -% ifront.len;
+                    let weight = mid_weight(in middle);
+                    if rest < weight {
+                        return mid_get(in middle, rest);
+                    }
+                    rest = rest -% weight;
+                    if rest < iback.len {
+                        return iback.get(rest);
+                    }
+                    back.get(rest -% iback.len)
+                }
+            },
+        }
+    }
+
+    // Append to `dst` the run of elements at `lo..hi` that starts at `lo`.
+    fn run_from(in self, lo: u64, hi: u64, inout dst: ChunkSeq[T]) {
+        match self.parts {
+            Shared(parts) => match parts {
+                Frozen::SekShort(values) => {
+                    let mut i = lo;
+                    loop {
+                        if i >= hi {
+                            break;
+                        }
+                        match values.try_get(i) {
+                            Option::Some(v) => {
+                                dst.push(v);
+                            }
+                            Option::None => {
+                                break;
+                            }
+                        }
+                        i = i +% 1;
+                    }
+                }
+                Frozen::SekLong(front, ifront, middle, iback, back) => {
+                    parts_run(
+                        in front,
+                        in ifront,
+                        in middle,
+                        in iback,
+                        in back,
+                        lo,
+                        hi,
+                        inout dst,
+                    );
+                }
+            },
+        }
+    }
+
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
+        let mut acc = init;
+        let mut i = start;
+        let mut run = ChunkSeq::new[T]();
+        loop {
+            if i >= end {
+                break;
+            }
+            run.clear();
+            self.run_from(i, end, inout run);
+            if run.is_empty() {
+                break;
+            }
+            for k in 0..run.len() {
+                match run.try_get(k) {
+                    Option::Some(v) => {
+                        acc = step(sink acc, v);
+                    }
+                    Option::None => {}
+                }
+            }
+            i = i +% run.len();
+        }
+        acc
+    }
+
+    // The same elements as a snapshot that stays on this thread, which appends
+    // without copying them.
+    pub fn uncontended(in self) -> LocalSnap[T] {
+        LocalSnap {
+            base: self.clone(),
+            tail: AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP),
+            tail_len: 0,
+        }
+    }
+
+    // An ephemeral copy. It copies at most the four rings and shares the
+    // middle, so it takes constant time.
+    pub fn thaw(in self) -> Sek[T] {
+        match self.parts {
+            Shared(parts) => match parts {
+                Frozen::SekShort(values) => {
+                    let mut dst = sek_new[T]();
+                    dst.back = ring_from(in values.as_slice(), 0, values.len());
+                    dst
+                }
+                Frozen::SekLong(front, ifront, middle, iback, back) => Sek {
+                    front: front.duplicate(),
+                    ifront: ifront.duplicate(),
+                    middle: middle.clone(),
+                    iback: iback.duplicate(),
+                    back: back.duplicate(),
+                },
+            },
+        }
+    }
+}
+
+// A persistent sequence that appends at the back and stays on one thread: a
+// snapshot followed by a tail in an `AppendBuffer`. `pushed` writes into the
+// tail in place unless another snapshot has appended there first, so the older
+// snapshots share the elements and see only their own. `contend` gives the
+// `SeqSnap` that can cross threads.
+pub struct LocalSnap[T: mod copy + portable + uncontended] {
+    base: SeqSnap[T],
+    tail: AppendBuffer[T],
+    tail_len: u64,
+}
+
+impl [T: mod copy + portable + uncontended] LocalSnap[T] {
+    // Another handle to the same elements.
+    pub fn clone(in self) -> LocalSnap[T] {
+        LocalSnap { base: self.base.clone(), tail: self.tail.clone(), tail_len: self.tail_len }
+    }
+
+    pub fn len(in self) -> u64 {
+        self.base.len() +% self.tail_len
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.len() == 0
+    }
+
+    // Element `i`, if `i < len`.
+    pub fn get(in self, i: u64) -> Option[T] {
+        let below = self.base.len();
+        if i < below {
+            self.base.get(i)
+        } else if i -% below < self.tail_len {
+            self.tail.get(i -% below)
+        } else {
+            Option::None
+        }
+    }
+
+    // This sequence with `v` after its elements. It takes amortized constant
+    // time while each snapshot is appended to once.
+    pub fn pushed(in self, v: T) -> LocalSnap[T] {
+        if self.tail.try_push(self.tail_len, v) {
+            return LocalSnap {
+                base: self.base.clone(),
+                tail: self.tail.clone(),
+                tail_len: self.tail_len +% 1,
+            };
+        }
+        if self.tail_len < LEAF_CHUNK_CAP {
+            // Another snapshot appended at this length, so this one takes its
+            // own copy of the tail.
+            let tail = AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP);
+            for i in 0..self.tail_len {
+                match self.tail.get(i) {
+                    Option::Some(x) => {
+                        let _ = tail.try_push(i, x);
+                    }
+                    Option::None => {}
+                }
+            }
+            let _ = tail.try_push(self.tail_len, v);
+            return LocalSnap { base: self.base.clone(), tail, tail_len: self.tail_len +% 1 };
+        }
+        // The tail is full: it joins the snapshot.
+        let base = self.contend();
+        let tail = AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP);
+        let _ = tail.try_push(0, v);
+        LocalSnap { base, tail, tail_len: 1 }
+    }
+
+    // The elements as a `SeqSnap`, which copies the tail.
+    pub fn contend(in self) -> SeqSnap[T] {
+        if self.tail_len == 0 {
+            return self.base.clone();
+        }
+        let mut merged = self.base.thaw();
+        for i in 0..self.tail_len {
+            match self.tail.get(i) {
+                Option::Some(v) => {
+                    merged.push_back(v);
+                }
+                Option::None => {}
+            }
+        }
+        merged.freeze()
+    }
+
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
+        let below = self.base.len();
+        let upper = if end < below { end } else { below };
+        let mut acc = self.base.fold_range(start, upper, sink init, in step);
+        let mut i = past(start, below);
+        let tail_end = past(end, below);
+        loop {
+            if i >= tail_end || i >= self.tail_len {
+                break;
+            }
+            match self.tail.get(i) {
+                Option::Some(v) => {
+                    acc = step(sink acc, v);
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+        acc
+    }
+}

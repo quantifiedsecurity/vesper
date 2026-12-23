@@ -1,0 +1,187 @@
+//! Releases owned enums that hold boxes. `main` answers 0 when every case
+//! gives the value it should.
+
+enum List {
+    Nil,
+    Cons(u64, Box[List]),
+}
+
+enum Pair {
+    Both(Box[u64], Box[u64]),
+    Neither,
+}
+
+enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree]),
+}
+
+struct Held {
+    tag: u64,
+    list: List,
+}
+
+const ROUNDS: u64 = 50;
+const LIST_LENGTH: u64 = 3;
+// The sum over `ROUNDS` rounds of: 1, the head or 2, the length, 1, 4, the
+// tag, 5, 7 or 8, 4, and what `nested` answers.
+const EXPECTED_TOTAL: u64 = 7243;
+
+fn list(n: u64) -> List {
+    if n == 0 {
+        List::Nil
+    } else {
+        List::Cons(n -% 1, Box::new(list(n -% 1)))
+    }
+}
+
+fn tree() -> Tree {
+    Tree::Node(
+        Box::new(Tree::Leaf(3)),
+        Box::new(Tree::Node(Box::new(Tree::Leaf(4)), Box::new(Tree::Leaf(5)))),
+    )
+}
+
+// The parameter is owned and unused: the callee releases it.
+@allow(overly_restrictive_mode)
+fn ignore_list(sink v: List) -> u64 {
+    1
+}
+
+// The parameter is owned and unused: the callee releases it.
+@allow(overly_restrictive_mode)
+fn ignore_tree(sink t: Tree) -> u64 {
+    1
+}
+
+fn head(sink v: List) -> u64 {
+    match v {
+        List::Nil => 0,
+        List::Cons(h, rest) => h,
+    }
+}
+
+fn either(sink v: List, keep: bool) -> u64 {
+    if keep { head(sink v) } else { 2 }
+}
+
+fn length(sink v: List) -> u64 {
+    match v {
+        List::Nil => 0,
+        List::Cons(h, rest) => {
+            let Box(next) = rest;
+            length(sink next) +% 1
+        },
+    }
+}
+
+fn unboxed(sink b: Box[List]) -> u64 {
+    let Box(v) = b;
+    4
+}
+
+fn tag(sink h: Held) -> u64 {
+    h.tag
+}
+
+fn local() -> u64 {
+    let v = list(LIST_LENGTH);
+    let t = tree();
+    5
+}
+
+fn early(n: u64) -> u64 {
+    let v = list(n);
+    if n > 2 {
+        return 7;
+    }
+    8
+}
+
+fn looped() -> u64 {
+    let mut n: u64 = 0;
+    loop {
+        let v = list(LIST_LENGTH);
+        n = n +% 1;
+        if n == 4 {
+            break;
+        }
+    }
+    n
+}
+
+// A match arm whose pattern looks inside a box releases every box it opens.
+fn second(sink b: Box[List]) -> u64 {
+    match b {
+        Box(List::Nil) => 0,
+        Box(List::Cons(h, Box(List::Nil))) => h +% 10,
+        Box(List::Cons(h, Box(List::Cons(i, rest)))) => h +% i,
+    }
+}
+
+fn both(sink p: Box[Pair]) -> u64 {
+    match p {
+        Box(Pair::Both(Box(a), Box(b))) => a +% b,
+        Box(Pair::Neither) => 1,
+    }
+}
+
+// The single arm is what this case builds.
+@allow(collapsible_and_redundant_flow)
+fn summed(sink b: Box[(u64, u64)]) -> u64 {
+    match b {
+        Box((a, c)) => a +% c,
+    }
+}
+
+fn literal(sink b: Box[u64]) -> u64 {
+    match b {
+        Box(0) => 1,
+        Box(n) => n,
+    }
+}
+
+fn peek(b: Box[List]) -> u64 {
+    match b {
+        Box(List::Cons(h, _)) => h,
+        _ => 3,
+    }
+}
+
+// The boxes outlive no scope here, and a `Region` would not test their release.
+@allow(demote_alloc_to_region)
+fn lent(sink v: List) -> u64 {
+    let b = Box::new(sink v);
+    peek(b) +% peek(b)
+}
+
+// The boxes outlive no scope here, and a `Region` would not test their release.
+@allow(demote_alloc_to_region)
+fn nested(i: u64) -> u64 {
+    let n = i % 4;
+    second(Box::new(list(n)))
+        +% both(Box::new(Pair::Both(Box::new(i), Box::new(2))))
+        +% both(Box::new(Pair::Neither))
+        +% summed(Box::new((i, 1)))
+        +% literal(Box::new(n))
+        +% lent(sink list(n))
+}
+
+// The boxes outlive no scope here, and a `Region` would not test their release.
+@allow(demote_alloc_to_region)
+pub fn main() -> i32 {
+    let mut total: u64 = 0;
+    for i in 0..ROUNDS {
+        total = total +% ignore_list(sink list(i));
+        total = total +% either(sink list(i), i % 2 == 0);
+        total = total +% length(sink list(i));
+        total = total +% ignore_tree(sink tree());
+        total = total +% unboxed(Box::new(list(i)));
+        total = total +% tag(sink Held { tag: i, list: list(LIST_LENGTH) });
+        total = total +% local();
+        total = total +% early(i);
+        total = total +% looped();
+        total = total +% nested(i);
+    }
+    if total == EXPECTED_TOTAL { 0 } else { 1 }
+}

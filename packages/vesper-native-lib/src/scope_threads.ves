@@ -1,0 +1,251 @@
+// The threads of `Pulse::scope`: the runtime that a scope split by
+// @vesper/cranelift-native's clif_fork.ves calls.
+//
+// `vesper_scope_spawn(entry, ctx)` starts a thread running `entry(ctx)` and
+// answers its handle, or 0 when `SCOPE_THREAD_LIMIT` threads are already
+// running or the system refuses one; the caller then runs the arm itself.
+// `vesper_scope_join(handle)` waits for that thread. Each arm that waits for
+// the other has a thread of its own, so this is not a fixed pool.
+
+use @vesper/cranelift-native::api::{
+    Builder,
+    DataId,
+    FuncId,
+    Module,
+    Value,
+    append_block_params_for_function_params,
+    block_param,
+    builder_new,
+    call_conv_default,
+    cc_ult,
+    create_block,
+    create_stack_slot,
+    data_new,
+    data_zeroinit,
+    declare_data,
+    declare_function,
+    define_data,
+    define_function,
+    import_data,
+    import_function,
+    ins_atomic_rmw,
+    ins_brif0,
+    ins_call,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_return,
+    ins_return1,
+    ins_stack_addr,
+    ins_stack_load,
+    ins_symbol_value,
+    inst_result,
+    linkage_import,
+    linkage_local,
+    mem_trusted,
+    module_get_function,
+    seal_all_blocks,
+    sig_new,
+    sig_param,
+    sig_return,
+    switch_to_block,
+    ty_i32,
+    ty_i64,
+    vals1,
+    vals2,
+    vals3,
+};
+use @vesper/cranelift-native::clif_fork::{SCOPE_JOIN_SYMBOL, SCOPE_SPAWN_SYMBOL};
+
+// The most threads scopes run at once. An arm past it runs on its caller, so
+// arms that wait for each other need fewer than this many in flight.
+const SCOPE_THREAD_LIMIT: i64 = 256;
+const LIVE_COUNTER: Str = "vesper_scope_live";
+const WORD_BYTES: u64 = 8;
+const WORD_ALIGN_SHIFT: u32 = 3;
+// `AtomicRmwOp::Add` in the shim's codes.
+const ATOMIC_ADD: u32 = 1;
+// `WaitForSingleObject` without a time limit.
+const WAIT_FOREVER: i64 = 4294967295;
+// The parameter counts of the imported functions, and which parameter of
+// each is 32 bits wide (`NO_NARROW`: none).
+const CREATE_THREAD_PARAMS: u64 = 6;
+const CREATE_THREAD_FLAGS_AT: u64 = 4;
+const PTHREAD_CREATE_PARAMS: u64 = 4;
+const WAIT_PARAMS: u64 = 2;
+const WAIT_TIME_AT: u64 = 1;
+const JOIN_PARAMS: u64 = 2;
+const CLOSE_PARAMS: u64 = 1;
+const NO_NARROW: u64 = 64;
+
+// An imported C function, reusing a declaration the program made.
+fn import_c(inout m: Module, name: Str, params: u64, narrow_at: u64, wide: bool) -> FuncId {
+    match module_get_function(in m, in name.as_bytes()) {
+        Option::Some(id) => id,
+        Option::None => {
+            let sig = sig_new(inout m, call_conv_default());
+            for i in 0..params {
+                sig_param(inout m, sig, if i == narrow_at { ty_i32() } else { ty_i64() });
+            }
+            sig_return(inout m, sig, if wide { ty_i64() } else { ty_i32() });
+            declare_function(inout m, in name.as_bytes(), linkage_import(), sig)
+        },
+    }
+}
+
+// Adds `delta` to the live threads and answers the count before.
+fn count_live(inout b.{raw}: Builder, in m: Module, live: DataId, delta: i64) -> Value {
+    let data = import_data(inout b, in m, live);
+    let address = ins_symbol_value(inout b, ty_i64(), data);
+    let amount = ins_iconst(inout b, ty_i64(), delta);
+    ins_atomic_rmw(inout b, ATOMIC_ADD, ty_i64(), mem_trusted(), address, amount)
+}
+
+fn call(inout b.{raw}: Builder, in m: Module, func: FuncId, in args: Slice[u32]) -> u32 {
+    let target = import_function(inout b, in m, func);
+    ins_call(inout b, target, in args)
+}
+
+// `CreateThread`'s arguments: no security attributes, the default stack,
+// the entry, its argument, the flags and no thread id.
+fn thread_args(zero: Value, entry: Value, ctx: Value, flags: Value) -> ChunkSeq[u32] {
+    let mut args = vals3(zero, zero, entry);
+    args.push(ctx.id);
+    args.push(flags.id);
+    args.push(zero.id);
+    args
+}
+
+// `pthread_create`'s arguments: the handle's address, no attributes, the
+// entry and its argument.
+fn posix_args(handle: Value, zero: Value, entry: Value, ctx: Value) -> ChunkSeq[u32] {
+    let mut args = vals3(handle, zero, entry);
+    args.push(ctx.id);
+    args
+}
+
+fn no_values() -> ChunkSeq[u32] {
+    ChunkSeq::new[u32]()
+}
+
+fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    sig_param(inout m, sig, ty_i64());
+    sig_return(inout m, sig, ty_i64());
+    let id = declare_function(inout m, in SCOPE_SPAWN_SYMBOL.as_bytes(), linkage_local(), sig);
+    let start = if windows {
+        import_c(inout m, "CreateThread", CREATE_THREAD_PARAMS, CREATE_THREAD_FLAGS_AT, true)
+    } else {
+        import_c(inout m, "pthread_create", PTHREAD_CREATE_PARAMS, NO_NARROW, false)
+    };
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    let entry = create_block(inout b);
+    let room = create_block(inout b);
+    let started = create_block(inout b);
+    let failed = create_block(inout b);
+    let full = create_block(inout b);
+    switch_to_block(inout b, entry);
+    let _ = append_block_params_for_function_params(inout b, entry);
+    let body = block_param(inout b, entry, 0);
+    let ctx = block_param(inout b, entry, 1);
+    let before = count_live(inout b, in m, live, 1);
+    let fits = ins_icmp_imm(inout b, cc_ult(), before, SCOPE_THREAD_LIMIT);
+    ins_brif0(inout b, fits, room, full);
+
+    switch_to_block(inout b, room);
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    if windows {
+        let flags = ins_iconst(inout b, ty_i32(), 0);
+        let args = thread_args(zero, body, ctx, flags);
+        let _ = call(inout b, in m, start, in args.as_slice());
+        let handle = inst_result(inout b, 0);
+        ins_brif0(inout b, handle, started, failed);
+        switch_to_block(inout b, started);
+        ins_return1(inout b, handle);
+    } else {
+        let slot = create_stack_slot(inout b, wrapping_u32(WORD_BYTES), WORD_ALIGN_SHIFT);
+        let address = ins_stack_addr(inout b, ty_i64(), slot, 0);
+        let args = posix_args(address, zero, body, ctx);
+        let _ = call(inout b, in m, start, in args.as_slice());
+        let status = inst_result(inout b, 0);
+        ins_brif0(inout b, status, failed, started);
+        switch_to_block(inout b, started);
+        let handle = ins_stack_load(inout b, ty_i64(), slot, 0);
+        ins_return1(inout b, handle);
+    }
+
+    switch_to_block(inout b, failed);
+    let _ = count_live(inout b, in m, live, -1);
+    let nothing = ins_iconst(inout b, ty_i64(), 0);
+    ins_return1(inout b, nothing);
+    switch_to_block(inout b, full);
+    let _ = count_live(inout b, in m, live, -1);
+    let refused = ins_iconst(inout b, ty_i64(), 0);
+    ins_return1(inout b, refused);
+    seal_all_blocks(inout b);
+    define_function(inout m, id, sink b)
+}
+
+fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    let id = declare_function(inout m, in SCOPE_JOIN_SYMBOL.as_bytes(), linkage_local(), sig);
+    let wait = if windows {
+        import_c(inout m, "WaitForSingleObject", WAIT_PARAMS, WAIT_TIME_AT, false)
+    } else {
+        import_c(inout m, "pthread_join", JOIN_PARAMS, NO_NARROW, false)
+    };
+    let close = if windows {
+        Option::Some(import_c(inout m, "CloseHandle", CLOSE_PARAMS, NO_NARROW, false))
+    } else {
+        Option::None
+    };
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    let entry = create_block(inout b);
+    switch_to_block(inout b, entry);
+    let _ = append_block_params_for_function_params(inout b, entry);
+    let handle = block_param(inout b, entry, 0);
+    let limit = if windows {
+        ins_iconst(inout b, ty_i32(), WAIT_FOREVER)
+    } else {
+        ins_iconst(inout b, ty_i64(), 0)
+    };
+    let args = vals2(handle, limit);
+    let _ = call(inout b, in m, wait, in args.as_slice());
+    match close {
+        Option::Some(close) => {
+            let handles = vals1(handle);
+            let _ = call(inout b, in m, close, in handles.as_slice());
+        },
+        Option::None => {},
+    }
+    let _ = count_live(inout b, in m, live, -1);
+    ins_return(inout b, in no_values().as_slice());
+    seal_all_blocks(inout b);
+    define_function(inout m, id, sink b)
+}
+
+// Defines the scope runtime when a split declared it. Call once, after every
+// function of the program is declared.
+pub fn define_scope_runtime(inout m: Module, windows: bool) -> bool {
+    match module_get_function(in m, in SCOPE_SPAWN_SYMBOL.as_bytes()) {
+        Option::None => return true,
+        Option::Some(_) => {},
+    }
+    let live = declare_data(inout m, in LIVE_COUNTER.as_bytes(), linkage_local(), true);
+    let mut data = match data_new() {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    data_zeroinit(inout data, WORD_BYTES);
+    if !define_data(inout m, live, sink data) {
+        return false;
+    }
+    define_spawn(inout m, live, windows) && define_join(inout m, live, windows)
+}

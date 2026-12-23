@@ -1,0 +1,449 @@
+// An `extern mapping` of a `sys module` as `sys::<module>` declares it: a
+// struct of the region's address and length in bytes, the function that makes
+// one from what C returns, and its accessors. Every accessor checks that its
+// cell lies in the region and is aligned, and raises `IndexOutOfBounds`
+// otherwise. The accesses are sequentially consistent, whatever `order` says.
+use self::module_ir::{SysModuleIr, SysScalar, resource_at, sentinel_at};
+use self::module_library::{put, put_name, put_number, put_sentinel};
+use self::module_memory::{
+    ADDRESS,
+    LOAD_16,
+    LOAD_32,
+    LOAD_64,
+    LOAD_8,
+    STORE_16,
+    STORE_32,
+    STORE_64,
+    STORE_8,
+    SWAP_32,
+    SWAP_64,
+    UNVIEW,
+    VIEW,
+};
+
+// What the name of a mapping's view ends in.
+const VIEW_SUFFIX: Str = "View";
+
+// The two fields of a mapping's struct, and the prefix of the function that
+// makes an `Option` of one.
+pub const BASE_FIELD: Str = "base";
+pub const LENGTH_FIELD: Str = "byte_len";
+pub const MAPPING_OPTION_PREFIX: Str = "option__";
+
+// One import of the library: the reserved name, and the wrapper's name and
+// signature for it.
+fn put_import(inout text_out: ChunkSeq[u8], in link: Str, in signature: Str) {
+    put(inout text_out, "    @link_name(\"");
+    put(inout text_out, link);
+    put(inout text_out, "\") fn ");
+    put(inout text_out, signature);
+    put(inout text_out, " -> ForeignVal[u64];\n");
+}
+
+// The imports the accessors of every mapping of a module share.
+pub fn put_mapping_imports(inout text_out: ChunkSeq[u8]) {
+    put_import(inout text_out, in LOAD_8, in "mem_load_u8__(address: u64)");
+    put_import(inout text_out, in LOAD_16, in "mem_load_u16__(address: u64)");
+    put_import(inout text_out, in LOAD_32, in "mem_load_u32__(address: u64)");
+    put_import(inout text_out, in LOAD_64, in "mem_load_u64__(address: u64)");
+    put_import(inout text_out, in STORE_8, in "mem_store_u8__(address: u64, value: u64)");
+    put_import(inout text_out, in STORE_16, in "mem_store_u16__(address: u64, value: u64)");
+    put_import(inout text_out, in STORE_32, in "mem_store_u32__(address: u64, value: u64)");
+    put_import(inout text_out, in STORE_64, in "mem_store_u64__(address: u64, value: u64)");
+    put_import(
+        inout text_out,
+        in SWAP_32,
+        in "mem_cas_u32__(address: u64, expected: u64, value: u64)",
+    );
+    put_import(
+        inout text_out,
+        in SWAP_64,
+        in "mem_cas_u64__(address: u64, expected: u64, value: u64)",
+    );
+    put_import(inout text_out, in ADDRESS, in "mem_address__(nocapture in data: CData[u8])");
+    put_import(
+        inout text_out,
+        in "memcpy",
+        in "mem_read__(nocapture inout to: CData[u8], from: u64, size: u64)",
+    );
+    put_import(
+        inout text_out,
+        in "memcpy",
+        in "mem_write__(to: u64, nocapture in from: CData[u8], size: u64)",
+    );
+}
+
+// The name of the view of the mapping at `item`, as the wrapper module has it.
+fn put_view_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, VIEW_SUFFIX);
+}
+
+// The same view as the library declares it: a mapping of bytes, whose names
+// are shared by every library of the program.
+fn put_library_view_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The library's view of the mapping at `item`, and the imports that make one
+// from an address and release it.
+pub fn put_view_imports(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    linear extern mapping ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "[u8];\n    @link_name(\"");
+    put(inout text_out, VIEW);
+    put(inout text_out, "\") fn mem_view_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(address: u64, length: u64) -> ForeignVal[Option[");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "[length]]];\n    @link_name(\"");
+    put(inout text_out, UNVIEW);
+    put(inout text_out, "\") fn mem_unview_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(sink view: ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ") -> ForeignVal[i32];\n");
+}
+
+// `view`, which turns the region into its view.
+fn put_view(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in module: Slice[u8]) {
+    put(
+        inout text_out,
+        "\n    // The region as a view, whose `data` is sliced to read it in place.\n",
+    );
+    put(inout text_out, "    pub fn view(sink self) -> ");
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "], Fail[RuntimeError]] {\n        let ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " { base, byte_len } = self;\n        match ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_view_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(base, byte_len) {\n");
+    put(inout text_out, "            Option::Some(view) => view,\n");
+    put(
+        inout text_out,
+        "            Option::None => Fail::raise(RuntimeError::IndexOutOfBounds),\n",
+    );
+    put(inout text_out, "        }\n    }\n");
+}
+
+// The view of the mapping at `item` and `unview`, which turns it back.
+fn put_view_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "pub type ");
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, " = ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\nimpl ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " {\n    pub fn len(in self) -> u64 {\n        self.data.len()\n    }\n");
+    put(inout text_out, "\n    // The region again, once nothing reads `data`.\n");
+    put(inout text_out, "    pub fn unview(sink self) -> ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        let byte_len = self.data.len();\n        let base = ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_address__(in self.data[0..byte_len]);\n        let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_unview_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(sink self);\n        ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " { base, byte_len }\n    }\n}\n");
+}
+
+// The invalid addresses of the mapping at `item`: 0, which no region starts
+// at, and its declared sentinels.
+fn put_invalid_address(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
+    let resource = resource_at(in ir, item);
+    put(inout text_out, BASE_FIELD);
+    put(inout text_out, " == 0");
+    for i in 0..resource.sentinels.count {
+        let value = sentinel_at(in ir, resource.sentinels.start +% i).value;
+        if value.magnitude == 0 && !resource.below {
+            continue;
+        }
+        put(inout text_out, " || ");
+        put(inout text_out, BASE_FIELD);
+        put(inout text_out, if resource.below { " < " } else { " == " });
+        put_sentinel(inout text_out, value, SysScalar::YcU64);
+    }
+}
+
+// Whether `ty` is the type of the word an access takes and answers.
+fn is_word(in ty: Str) -> bool {
+    ty.as_bytes().eq(in "u64".as_bytes())
+}
+
+// `ty` spelled from the word `value` an access answers.
+fn put_narrowed(inout text_out: ChunkSeq[u8], in ty: Str, in value: Str) {
+    if is_word(in ty) {
+        put(inout text_out, value);
+    } else {
+        put(inout text_out, "wrapping_");
+        put(inout text_out, ty);
+        put(inout text_out, "(");
+        put(inout text_out, value);
+        put(inout text_out, ")");
+    }
+}
+
+// The word an access takes for `value` of type `ty`.
+fn put_widened(inout text_out: ChunkSeq[u8], in ty: Str, in value: Str) {
+    if is_word(in ty) {
+        put(inout text_out, value);
+    } else {
+        put(inout text_out, "widen_u64(");
+        put(inout text_out, value);
+        put(inout text_out, ")");
+    }
+}
+
+// The row of an accessor, after its signature's parameters.
+fn put_effects(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "], Fail[RuntimeError]] {\n");
+}
+
+// `<module>::mem_<op>_<ty>__(self.cell__(byte_offset, <bytes>)`
+fn put_access(
+    inout text_out: ChunkSeq[u8],
+    in module: Slice[u8],
+    in op: Str,
+    in ty: Str,
+    bytes: u64,
+) {
+    text_out.extend(in module);
+    put(inout text_out, "::mem_");
+    put(inout text_out, op);
+    put(inout text_out, "_");
+    put(inout text_out, ty);
+    put(inout text_out, "__(self.cell__(byte_offset, ");
+    put_number(inout text_out, bytes);
+    put(inout text_out, ")");
+}
+
+// Starts the last line of an accessor, converting the word the access reads to
+// `ty`. The caller closes the conversion and the body.
+fn put_narrowing(inout text_out: ChunkSeq[u8], in ty: Str) {
+    put(inout text_out, "        ");
+    if !is_word(in ty) {
+        put(inout text_out, "wrapping_");
+        put(inout text_out, ty);
+        put(inout text_out, "(");
+    }
+}
+
+// `read_volatile_<ty>`, or with `ordered` `atomic_load_<ty>`.
+fn put_load(
+    inout text_out: ChunkSeq[u8],
+    in module: Slice[u8],
+    in ty: Str,
+    bytes: u64,
+    ordered: bool,
+) {
+    put(inout text_out, "\n    pub fn ");
+    put(
+        inout text_out,
+        if ordered {
+            "atomic_load_"
+        } else {
+            "read_volatile_"
+        },
+    );
+    put(inout text_out, ty);
+    put(inout text_out, "(in self, byte_offset: u64");
+    if ordered {
+        put(inout text_out, ", order: MemoryOrder");
+    }
+    put(inout text_out, ") -> ");
+    put(inout text_out, ty);
+    put_effects(inout text_out, in module);
+    put_narrowing(inout text_out, in ty);
+    put_access(inout text_out, in module, in "load", in ty, bytes);
+    put(inout text_out, ")");
+    if !is_word(in ty) {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n    }\n");
+}
+
+// `write_volatile_<ty>`, or with `ordered` `atomic_store_<ty>`.
+fn put_store(
+    inout text_out: ChunkSeq[u8],
+    in module: Slice[u8],
+    in ty: Str,
+    bytes: u64,
+    ordered: bool,
+) {
+    put(inout text_out, "\n    pub fn ");
+    put(
+        inout text_out,
+        if ordered {
+            "atomic_store_"
+        } else {
+            "write_volatile_"
+        },
+    );
+    put(inout text_out, ty);
+    put(inout text_out, if ordered { "(in self" } else { "(inout self" });
+    put(inout text_out, ", byte_offset: u64, value: ");
+    put(inout text_out, ty);
+    if ordered {
+        put(inout text_out, ", order: MemoryOrder");
+    }
+    put(inout text_out, ")");
+    put_effects(inout text_out, in module);
+    put(inout text_out, "        let _ = ");
+    put_access(inout text_out, in module, in "store", in ty, bytes);
+    put(inout text_out, ", ");
+    put_widened(inout text_out, in ty, in "value");
+    put(inout text_out, ");\n    }\n");
+}
+
+// `atomic_cas_<ty>`, which answers the value the cell held.
+fn put_swap(inout text_out: ChunkSeq[u8], in module: Slice[u8], in ty: Str, bytes: u64) {
+    put(inout text_out, "\n    pub fn atomic_cas_");
+    put(inout text_out, ty);
+    put(inout text_out, "(in self, byte_offset: u64, expected: ");
+    put(inout text_out, ty);
+    put(inout text_out, ", value: ");
+    put(inout text_out, ty);
+    put(inout text_out, ", order: MemoryOrder) -> ");
+    put(inout text_out, ty);
+    put_effects(inout text_out, in module);
+    put_narrowing(inout text_out, in ty);
+    put_access(inout text_out, in module, in "cas", in ty, bytes);
+    put(inout text_out, ", ");
+    put_widened(inout text_out, in ty, in "expected");
+    put(inout text_out, ", ");
+    put_widened(inout text_out, in ty, in "value");
+    put(inout text_out, ")");
+    if !is_word(in ty) {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n    }\n");
+}
+
+// The struct of the mapping at `item`, the function that makes an `Option` of
+// one, and its accessors.
+pub fn put_mapping_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    put(
+        inout text_out,
+        if resource.modality.linear {
+            "pub linear struct "
+        } else {
+            "pub affine struct "
+        },
+    );
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, " {\n    base: u64,\n    byte_len: u64,\n}\n");
+    put(inout text_out, "fn option__");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, "(base: u64, byte_len: u64) -> Option[");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, "] {\n    if ");
+    put_invalid_address(inout text_out, in ir, item);
+    put(inout text_out, " {\n        Option::None\n    } else {\n        Option::Some(");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, " { base, byte_len })\n    }\n}\n");
+    put(inout text_out, "impl ");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, " {\n");
+    put(inout text_out, "    pub fn len(in self) -> u64 {\n");
+    put(inout text_out, "        self.byte_len\n");
+    put(inout text_out, "    }\n");
+    put(inout text_out, "\n");
+    put(
+        inout text_out,
+        "    // The address of `size` bytes at `offset`, all of them in the region.\n",
+    );
+    put(
+        inout text_out,
+        "    fn address__(in self, offset: u64, size: u64) -> u64 eff [Fail[RuntimeError]] {\n",
+    );
+    put(inout text_out, "        if offset > self.byte_len || size > self.byte_len -% offset {\n");
+    put(inout text_out, "            Fail::raise(RuntimeError::IndexOutOfBounds)\n");
+    put(inout text_out, "        }\n");
+    put(inout text_out, "        self.base +% offset\n");
+    put(inout text_out, "    }\n");
+    put(inout text_out, "\n");
+    put(
+        inout text_out,
+        "    // The address of a cell of `size` bytes, a power of two, aligned to it.\n",
+    );
+    put(
+        inout text_out,
+        "    fn cell__(in self, offset: u64, size: u64) -> u64 eff [Fail[RuntimeError]] {\n",
+    );
+    put(inout text_out, "        let address = self.address__(offset, size);\n");
+    put(inout text_out, "        if address & (size -% 1) != 0 {\n");
+    put(inout text_out, "            Fail::raise(RuntimeError::IndexOutOfBounds)\n");
+    put(inout text_out, "        }\n");
+    put(inout text_out, "        address\n");
+    put(inout text_out, "    }\n");
+    for ordered in 0..2 {
+        put_load(inout text_out, in module, in "u8", 1, ordered == 1);
+        put_load(inout text_out, in module, in "u16", 2, ordered == 1);
+        put_load(inout text_out, in module, in "u32", 4, ordered == 1);
+        put_load(inout text_out, in module, in "u64", 8, ordered == 1);
+        put_store(inout text_out, in module, in "u8", 1, ordered == 1);
+        put_store(inout text_out, in module, in "u16", 2, ordered == 1);
+        put_store(inout text_out, in module, in "u32", 4, ordered == 1);
+        put_store(inout text_out, in module, in "u64", 8, ordered == 1);
+    }
+    put_swap(inout text_out, in module, in "u32", 4);
+    put_swap(inout text_out, in module, in "u64", 8);
+    put(
+        inout text_out,
+        "\n    pub fn copy_to_slice(in self, byte_offset: u64, inout to: Slice[u8])",
+    );
+    put_effects(inout text_out, in module);
+    put(
+        inout text_out,
+        "        let count = to.len();\n        let from = self.address__(byte_offset, count);\n        let _ = ",
+    );
+    text_out.extend(in module);
+    put(inout text_out, "::mem_read__(inout to, from, count);\n    }\n");
+    put(
+        inout text_out,
+        "\n    pub fn copy_from_slice(inout self, byte_offset: u64, in from: Slice[u8])",
+    );
+    put_effects(inout text_out, in module);
+    put(
+        inout text_out,
+        "        let count = from.len();\n        let to = self.address__(byte_offset, count);\n        let _ = ",
+    );
+    text_out.extend(in module);
+    put(inout text_out, "::mem_write__(to, in from, count);\n    }\n");
+    put_view(inout text_out, in ir, item, in module);
+    put(inout text_out, "}\n");
+    put_view_declaration(inout text_out, in ir, item, in module);
+}

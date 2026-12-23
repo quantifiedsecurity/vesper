@@ -1,0 +1,222 @@
+//! `Pulse::scope` in a native build. The exit status is 0 when every check
+//! passes, else the number of the first that fails.
+use @vesper-std/core::pulse::Pulse;
+
+/// The spins a check waits for another arm before it gives up.
+const PATIENCE: u64 = 2000000000;
+/// The scopes of the loop check.
+const ROUNDS: u64 = 500;
+/// The arms of the nested check, each waiting for all of them.
+const PARTIES: u64 = 4;
+
+const ARMS_MEET: u8 = 1;
+const NESTED_ARMS_MEET: u8 = 2;
+const RESULTS_AND_CAPTURES: u8 = 3;
+const SCOPES_IN_A_LOOP: u8 = 4;
+const STATE_IN_ORDER: u8 = 5;
+const ABORT_IN_AN_ARM: u8 = 6;
+const HANDLED_ARMS_MEET: u8 = 7;
+const MATCHING_ARMS_MEET: u8 = 8;
+const LOOPING_ARMS_MEET: u8 = 9;
+
+copy struct Pair {
+    low: u64,
+    high: u64,
+}
+
+effect Log {
+    fn note(digit: u64);
+}
+
+effect Probe {
+    fn mark(x: u64) -> u64;
+}
+
+effect Stop {
+    fn stop(code: u64) -> u64;
+}
+
+/// Spins until `count` reaches `target`; false when it never does.
+fn wait_for(in count: Atomic[u64], target: u64) -> bool {
+    let mut spins: u64 = 0;
+    while count.load(MemoryOrder::SeqCst) < target && spins < PATIENCE {
+        spins = wrapping_add(spins, 1);
+    }
+    spins < PATIENCE
+}
+
+/// The first arm waits for the second, which run in order would never start.
+fn arms_meet() -> bool {
+    let flag = Atomic::new(0u64);
+    let (waited, stored) = Pulse::scope(
+        || wait_for(in flag, 1),
+        || {
+            flag.store(1, MemoryOrder::SeqCst);
+            true
+        },
+    );
+    waited && stored
+}
+
+fn arrive(in count: Atomic[u64]) -> u64 {
+    let _ = count.fetch_add(1, MemoryOrder::SeqCst);
+    if wait_for(in count, PARTIES) { 1 } else { 0 }
+}
+
+fn nested_arms_meet() -> bool {
+    let count = Atomic::new(0u64);
+    let ((a, b), (c, d)) = Pulse::scope(
+        || Pulse::scope(|| arrive(in count), || arrive(in count)),
+        || Pulse::scope(|| arrive(in count), || arrive(in count)),
+    );
+    wrapping_add(wrapping_add(a, b), wrapping_add(c, d)) == PARTIES
+}
+
+/// Both arms read the same captures; each result is returned whole.
+fn results_and_captures(base: u64) -> bool {
+    let pair = Pair { low: 2, high: 3 };
+    let (left, right) = Pulse::scope(
+        || Pair { low: wrapping_add(base, pair.low), high: wrapping_add(base, pair.high) },
+        || (wrapping_mul(pair.high, base), pair.low, 0.5f64),
+    );
+    let (product, low, half) = right;
+    left.low == 12 && left.high == 13 && product == 30 && low == 2 && half == 0.5f64
+}
+
+fn scopes_in_a_loop() -> bool {
+    let total = Atomic::new(0u64);
+    let mut sum: u64 = 0;
+    for round in 0..ROUNDS {
+        let (a, b) = Pulse::scope(
+            || {
+                let _ = total.fetch_add(1, MemoryOrder::SeqCst);
+                round
+            },
+            || {
+                let _ = total.fetch_add(1, MemoryOrder::SeqCst);
+                wrapping_add(round, 1)
+            },
+        );
+        sum = wrapping_add(sum, wrapping_sub(b, a));
+    }
+    sum == ROUNDS && total.load(MemoryOrder::SeqCst) == wrapping_mul(ROUNDS, 2)
+}
+
+/// A handler with state around the scope: the arms run in order.
+fn state_in_order() -> bool {
+    handle Log state seen = 0 in {
+        let _ = Pulse::scope(|| Log::note(1), || Log::note(2));
+    } with {
+        return (value, seen) => seen == 12,
+        note(digit, seen, resume) => resume((), wrapping_add(wrapping_mul(seen, 10), digit)),
+    }
+}
+
+/// An arm that leaves the scope: the arms run in order, the second not at all.
+fn abort_in_an_arm() -> bool {
+    let ran = Atomic::new(0u64);
+    let got = handle Stop in {
+        let (a, b) = Pulse::scope(
+            || Stop::stop(7),
+            || {
+                let _ = ran.fetch_add(1, MemoryOrder::SeqCst);
+                1
+            },
+        );
+        wrapping_add(a, b)
+    } with {
+        return value => value,
+        stop(code, resume) => wrapping_add(code, 100),
+    };
+    got == 107 && ran.load(MemoryOrder::SeqCst) == 0
+}
+
+fn marked(in count: Atomic[u64]) -> u64 eff [Probe] {
+    let _ = count.fetch_add(Probe::mark(1), MemoryOrder::SeqCst);
+    if wait_for(in count, 2) { 1 } else { 0 }
+}
+
+/// A handler without state around the scope: the arms still run at once.
+fn handled_arms_meet() -> bool {
+    let count = Atomic::new(0u64);
+    handle Probe in {
+        let (a, b) = Pulse::scope(|| marked(in count), || marked(in count));
+        wrapping_add(a, b) == 2
+    } with {
+        return value => value,
+        mark(x, resume) => resume(x),
+    }
+}
+
+/// One when this arm sets `first` from zero to `value`, else zero, once both
+/// arms have arrived.
+fn claim(in first: Atomic[u64], in count: Atomic[u64], value: u64) -> u64 {
+    let won = match first.compare_exchange(0, value, MemoryOrder::SeqCst, MemoryOrder::SeqCst) {
+        Result::Ok(_) => 1u64,
+        Result::Err(_) => 0u64,
+    };
+    let _ = count.fetch_add(1, MemoryOrder::SeqCst);
+    if wait_for(in count, 2) { won } else { 2 }
+}
+
+/// Each arm matches on a result, and the two arms still run at once.
+fn matching_arms_meet() -> bool {
+    let count = Atomic::new(0u64);
+    let first = Atomic::new(0u64);
+    let (a, b) = Pulse::scope(|| claim(in first, in count, 1), || claim(in first, in count, 2));
+    wrapping_add(a, b) == 1
+}
+
+/// Each arm branches before it waits, beside values computed before the scope,
+/// and the two arms still run at once.
+fn looping_arms_meet(base: u64) -> bool {
+    let ping = Atomic::new(0u64);
+    let pong = Atomic::new(0u64);
+    let mut before: u64 = 0;
+    while before < base {
+        before = wrapping_add(before, 1);
+    }
+    let (a, b) = Pulse::scope(
+        || {
+            ping.store(1, MemoryOrder::SeqCst);
+            let mut spins: u64 = 0;
+            while pong.load(MemoryOrder::SeqCst) < 1 && spins < PATIENCE {
+                spins = wrapping_add(spins, 1);
+            }
+            if spins < PATIENCE { before } else { 0 }
+        },
+        || {
+            let mut spins: u64 = 0;
+            while ping.load(MemoryOrder::SeqCst) < 1 && spins < PATIENCE {
+                spins = wrapping_add(spins, 1);
+            }
+            pong.store(1, MemoryOrder::SeqCst);
+            if spins < PATIENCE { base } else { 0 }
+        },
+    );
+    a == base && b == base && before == base
+}
+
+fn main() -> u8 {
+    if !arms_meet() {
+        ARMS_MEET
+    } else if !nested_arms_meet() {
+        NESTED_ARMS_MEET
+    } else if !results_and_captures(10) {
+        RESULTS_AND_CAPTURES
+    } else if !scopes_in_a_loop() {
+        SCOPES_IN_A_LOOP
+    } else if !state_in_order() {
+        STATE_IN_ORDER
+    } else if !abort_in_an_arm() {
+        ABORT_IN_AN_ARM
+    } else if !handled_arms_meet() {
+        HANDLED_ARMS_MEET
+    } else if !matching_arms_meet() {
+        MATCHING_ARMS_MEET
+    } else if !looping_arms_meet(10) {
+        LOOPING_ARMS_MEET
+    } else {
+        0
+    }
+}

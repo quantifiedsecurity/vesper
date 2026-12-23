@@ -75,8 +75,10 @@ use self::assemble::{assembled_words, assembled_words_from};
 // The package graph read of the package load.
 use self::load::{
     GraphRead,
+    APPEND_BUFFER_CELL_REFUSAL,
     ATOMIC_BOX_CELL_REFUSAL,
     SHARED_HANDOFF_REFUSAL,
+    names_append_buffer_cell,
     names_atomic_box_cell,
     names_shared_handoff,
     read_graph,
@@ -140,6 +142,8 @@ pub fn panicked() -> i64 { 101 }
 const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
 
 pub fn step_vsys_run() -> u32 { 8 }
+// The `.vsys` check of a package whose Lean extraction follows.
+pub fn step_vsys_extract() -> u32 { 9 }
 
 pub fn step_lib_build() -> u32 { 10 }
 
@@ -339,6 +343,12 @@ fn load_with_proofs(
             message.extend(in detail.as_slice());
             return error(in message.as_slice());
         }
+        if names_append_buffer_cell(in source.as_slice()) {
+            let mut message = input;
+            message.extend(in ": ".as_bytes());
+            message.extend(in APPEND_BUFFER_CELL_REFUSAL.as_bytes());
+            return error(in message.as_slice());
+        }
         if names_atomic_box_cell(in source.as_slice()) {
             let mut message = input;
             message.extend(in ": ".as_bytes());
@@ -354,9 +364,7 @@ fn load_with_proofs(
         }
         // Retain obligations from this exact input before erasure. Do
         // not reopen the path during Lean emission.
-        let lean = o.command == cmd_emit()
-            && (is(in o, slot_format(), in FORMAT_LEAN)
-                || is(in o, slot_format(), in FORMAT_LEAN_REPORT));
+        let lean = lean_emit(in o);
         match prepare_compilation_output(
             in source.as_slice(),
             DEFAULT_SEARCH_BUDGET,
@@ -696,6 +704,13 @@ pub fn drive_front_for_package_jit(
 
 pub const CODEGEN_VERIFIED: Str = "verified";
 
+// Whether `emit` asks for the Lean extraction.
+fn lean_emit(in o: Options) -> bool {
+    o.command == cmd_emit()
+        && (is(in o, slot_format(), in FORMAT_LEAN)
+            || is(in o, slot_format(), in FORMAT_LEAN_REPORT))
+}
+
 fn drive_front_with_jit(
     inout s: HostSession,
     in o: Options,
@@ -801,7 +816,13 @@ fn drive_front_with_jit(
         if evaluated || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
         }
-        let result = step(inout s, step_vsys_run());
+        let extract = lean_emit(in o);
+        let checking = if extract {
+            step_vsys_extract()
+        } else {
+            step_vsys_run()
+        };
+        let result = step(inout s, checking);
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
             return FrontEnd::FrontPackageCheck(result);
         }
@@ -811,6 +832,9 @@ fn drive_front_with_jit(
         // A positive answer counts the diagnostics the pass printed.
         if result > 0 {
             return FrontEnd::FrontDone(count_error(result, in "semantic error(s)"));
+        }
+        if extract {
+            return FrontEnd::FrontChecked(source, held);
         }
         return FrontEnd::FrontDone(0);
     }

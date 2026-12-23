@@ -49,6 +49,8 @@ use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     IVars,
     Syms,
+    bound_function,
+    bound_value,
     cmp_names,
     concrete,
     discover_roots,
@@ -1085,7 +1087,8 @@ fn put_plain(inout o: ChunkSeq[u64], in p: Program, a: u64, n: u64) {
 // `put_program_section`'s per-function words) under the name `name`;
 // with `vars` its header, instruction types, call type arguments and the
 // trailer's drop types substituted and its bounds cleared, as
-// `mono::instantiate` makes it.
+// `mono::instantiate` makes it, and the parameters `bound` to functions
+// taken out, their uses written as uses of the functions.
 fn put_graph(
     inout o: ChunkSeq[u64],
     inout t: Types,
@@ -1095,6 +1098,7 @@ fn put_graph(
     in vars: Vars,
     instance: bool,
     in renames: ChunkSeq[u64],
+    in bound: Bound,
 ) {
     let f = p.function(fi);
     o.push(w(name));
@@ -1102,11 +1106,20 @@ fn put_graph(
         // The parameters, the result and the effects, then no bounds.
         let mut at = inc(f.ha);
         let np = p.op(f.ha);
+        let count_at = o.len();
+        o.push(np);
+        let mut kept: u64 = 0;
         for _ in 0..np {
-            at = add(add(at, PARAM_FIXED_WORDS), p.op(add(at, PARAM_PATHS_AT)));
+            let next = add(add(at, PARAM_FIXED_WORDS), p.op(add(at, PARAM_PATHS_AT)));
+            if !holds(in bound.params, p.op(at)) {
+                put_substituted(inout o, inout t, in p, at, next -% at, in vars);
+                kept = inc(kept);
+            }
+            at = next;
         }
+        let ok = o.try_set(count_at, kept);
         let bounds = add(at, BOUNDS_AFTER_PARAMS);
-        put_substituted(inout o, inout t, in p, f.ha, bounds -% f.ha, in vars);
+        put_substituted(inout o, inout t, in p, at, bounds -% at, in vars);
         o.push(0);
         let rest = add(inc(bounds), p.op(bounds) *% BOUND_WORDS);
         put_substituted(inout o, inout t, in p, rest, add(f.ha, f.hn) -% rest, in vars);
@@ -1135,38 +1148,54 @@ fn put_graph(
             o.push(i.tin);
             o.push(i.tout);
             o.push(i.fallible);
-            o.push(widen_u64(i.op));
-            let renamed = if i.op == Op::Call {
-                rename_of(in renames, x)
+            let target = rename_of(in bound.sites, x);
+            if target != NONE_WORD && i.op == Op::Indirect {
+                // The call's arguments are a call's; it has no type
+                // arguments and names no capability.
+                o.push(widen_u64(Op::Call));
+                o.push(target);
+                put_substituted(inout o, inout t, in p, inc(i.a), i.n -% 1, in vars);
+                o.push(0);
+                o.push(NO_CAPABILITY);
+            } else if target != NONE_WORD {
+                // A read of the parameter: the function's own name.
+                o.push(widen_u64(i.op));
+                o.push(target);
+                put_substituted(inout o, inout t, in p, inc(i.a), i.n -% 1, in vars);
             } else {
-                NONE_WORD
-            };
-            if renamed != NONE_WORD && i.n != 0 {
-                // A call of a generic callee's instance (#7172): the
-                // callee's name, then the rest of the operands.
-                o.push(renamed);
-                if instance {
-                    put_substituted(inout o, inout t, in p, inc(i.a), i.n -% 1, in vars);
+                o.push(widen_u64(i.op));
+                let renamed = if i.op == Op::Call {
+                    rename_of(in renames, x)
                 } else {
-                    put_plain(inout o, in p, inc(i.a), i.n -% 1);
-                }
-            } else if instance && i.op == Op::Exit && i.n == EXIT_WORDS {
-                // A `return` that leaves the function itself leaves the
-                // instance: its owner is the instance's name
-                // (`mono::instantiate`).
-                let owner = p.op(inc(i.a));
-                o.push(p.op(i.a));
-                o.push(
-                    if owner == widen_u64(f.name) {
-                        w(name)
+                    NONE_WORD
+                };
+                if renamed != NONE_WORD && i.n != 0 {
+                    // A call of a generic callee's instance (#7172): the
+                    // callee's name, then the rest of the operands.
+                    o.push(renamed);
+                    if instance {
+                        put_substituted(inout o, inout t, in p, inc(i.a), i.n -% 1, in vars);
                     } else {
-                        owner
+                        put_plain(inout o, in p, inc(i.a), i.n -% 1);
                     }
-                );
-            } else if instance {
-                put_substituted(inout o, inout t, in p, i.a, i.n, in vars);
-            } else {
-                put_plain(inout o, in p, i.a, i.n);
+                } else if instance && i.op == Op::Exit && i.n == EXIT_WORDS {
+                    // A `return` that leaves the function itself leaves the
+                    // instance: its owner is the instance's name
+                    // (`mono::instantiate`).
+                    let owner = p.op(inc(i.a));
+                    o.push(p.op(i.a));
+                    o.push(
+                        if owner == widen_u64(f.name) {
+                            w(name)
+                        } else {
+                            owner
+                        }
+                    );
+                } else if instance {
+                    put_substituted(inout o, inout t, in p, i.a, i.n, in vars);
+                } else {
+                    put_plain(inout o, in p, i.a, i.n);
+                }
             }
         }
         o.push(widen_u64(bk.term));
@@ -1178,6 +1207,70 @@ fn put_graph(
     } else {
         put_plain(inout o, in p, f.ta, f.tn);
     }
+}
+
+// What an instance's `$fn:` keys bind in its graph: the parameters given a
+// function, and the instructions that use them as (instruction, function
+// name) pairs, the form `rename_of` reads.
+pub struct Bound {
+    params: ChunkSeq[u64],
+    sites: ChunkSeq[u64],
+}
+
+fn bound_none() -> Bound {
+    Bound { params: ChunkSeq::new[u64](), sites: ChunkSeq::new[u64]() }
+}
+
+fn bound_graph(
+    inout names: Names,
+    in types: Types,
+    in p: Program,
+    fi: u64,
+    in vars: IVars,
+) -> Bound {
+    let mut r#out = bound_none();
+    if vars.len() == 0 {
+        return r#out;
+    }
+    let f = p.function(fi);
+    let mut at = inc(f.ha);
+    for _ in 0..p.op(f.ha) {
+        if bound_function(inout names, in types, in vars, p.op(at)) != NO_NAME {
+            r#out.params.push(p.op(at));
+        }
+        at = add(add(at, PARAM_FIXED_WORDS), p.op(add(at, PARAM_PATHS_AT)));
+    }
+    if r#out.params.is_empty() {
+        return r#out;
+    }
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for x in block.i0..add(block.i0, block.ic) {
+            let i = p.inst(x);
+            let target = if i.op == Op::Indirect {
+                bound_value(inout names, in types, in p, fi, in vars, p.op(i.a))
+            } else if i.op == Op::Read && p.path(p.op(inc(i.a))).n == 0 {
+                bound_function(inout names, in types, in vars, p.op(i.a))
+            } else {
+                NO_NAME
+            };
+            if target != NO_NAME {
+                r#out.sites.push(x);
+                r#out.sites.push(widen_u64(target));
+            }
+        }
+    }
+    r#out
+}
+
+// Whether `seq` holds `value`.
+fn holds(in seq: ChunkSeq[u64], value: u64) -> bool {
+    for k in 0..seq.len() {
+        if u64_of(in seq.as_slice(), k) == value {
+            return true;
+        }
+    }
+    false
 }
 
 // The instance's program as a planner input, and the row of the
@@ -1194,12 +1287,34 @@ fn instance_prepare(inout c: Ctx, in p: Program, fi: u64, in vars: IVars) {
     let subst_vars = vars.vars();
     let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    put_graph(inout words, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
+    let bound = bound_graph(inout c.names, in c.types, in p, fi, in vars);
+    put_graph(
+        inout words,
+        inout c.types,
+        in p,
+        fi,
+        name,
+        in subst_vars,
+        true,
+        in no_renames,
+        in bound,
+    );
+    let no_bound = bound_none();
     let nested = instance_nested(in p, in c.names, fi);
     for q in 0..nested.len() {
         let x = u64_of(in nested.as_slice(), q);
         let own = p.function(x).name;
-        put_graph(inout words, inout c.types, in p, x, own, in subst_vars, true, in no_renames);
+        put_graph(
+            inout words,
+            inout c.types,
+            in p,
+            x,
+            own,
+            in subst_vars,
+            true,
+            in no_renames,
+            in no_bound,
+        );
     }
     return_vector[u64](inout c.types.work.words, sink words);
 }
@@ -1222,7 +1337,17 @@ fn instance_input(
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
-    let all = callees(in p, in rows_by_name, fi);
+    let mut all = callees(in p, in rows_by_name, fi);
+    // A bound function is called, and named, by the instance.
+    let bound = bound_graph(inout c.names, in c.types, in p, fi, in vars);
+    let no_bound = bound_none();
+    for k in 0..bound.sites.len() / RENAME_WORDS {
+        let target = u64_of(in bound.sites.as_slice(), inc(k *% RENAME_WORDS));
+        let graph = graph_index(in rows_by_name, n32(target));
+        if graph != NO_INSTANCE_PLAN && !holds(in all, graph) {
+            all.push(graph);
+        }
+    }
     // The callees by name, with the instance at its place among them.
     let mut rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     for j in 0..all.len() {
@@ -1268,6 +1393,7 @@ fn instance_input(
                 in subst_vars,
                 true,
                 in no_renames,
+                in bound,
             );
         }
         let x = u64_of(in rows.as_slice(), q);
@@ -1280,10 +1406,21 @@ fn instance_input(
             in subst_vars,
             false,
             in no_renames,
+            in no_bound,
         );
     }
     if row == rows.len() {
-        put_graph(inout section, inout c.types, in p, fi, name, in subst_vars, true, in no_renames);
+        put_graph(
+            inout section,
+            inout c.types,
+            in p,
+            fi,
+            name,
+            in subst_vars,
+            true,
+            in no_renames,
+            in bound,
+        );
     }
     // The closure and handler graphs of the instance follow, their types
     // substituted as its own are.
@@ -1298,6 +1435,7 @@ fn instance_input(
             in subst_vars,
             true,
             in no_renames,
+            in no_bound,
         );
     }
     // The facts, by output position: the callees as themselves, the
@@ -1722,6 +1860,8 @@ const CLOSURE_TARGET: u64 = 1099511627776;
 // No name yet (the root graph's, until it is known to be needed).
 const NO_NAME: u32 = 4294967295;
 const NONE_WORD: u64 = 18446744073709551615;
+// The word of a call that names no capability.
+const NO_CAPABILITY: u64 = 0;
 
 // The graphs of the program one function is planned from: `src[g]` is the
 // walk program's graph `g` is made from, `instance[g]` whether its types are
@@ -2103,6 +2243,7 @@ fn mini_input_none() -> MiniInput {
 // graphs (the words it writes are dropped).
 fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
     let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
+    let no_bound = bound_none();
     for g in 0..m.src.len() {
         let vars = mini_ivars(in m, in c.names, g).vars();
         let renames = mini_renames(in m, g);
@@ -2115,6 +2256,7 @@ fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
             in vars,
             u64_of8(in m.instance.as_slice(), g) != 0,
             in renames,
+            in no_bound,
         );
     }
     return_vector[u64](inout c.types.work.words, sink words);
@@ -2156,6 +2298,7 @@ fn mini_input(
     let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     section.push(order.len());
+    let no_bound = bound_none();
     let mut at: u64 = 0;
     for q in 0..order.len() {
         let g = u64_of(in order.as_slice(), q);
@@ -2174,6 +2317,7 @@ fn mini_input(
             in vars,
             u64_of8(in m.instance.as_slice(), g) != 0,
             in renames,
+            in no_bound,
         );
         src.push(from);
         first.push(at);

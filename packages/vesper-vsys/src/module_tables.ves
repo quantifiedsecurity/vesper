@@ -1,0 +1,224 @@
+// The `dynload` tables of a `sys module`, in `sys::<name>`: for each a `struct`
+// of one function pointer per member, and `load_with`, which fills it from a
+// loader. A member is called through the `call` method of its pointer type
+// (`module_library`).
+use self::module_ir::{SysFun, SysGroup, SysModuleIr, SysName, fun_at, group_at};
+use self::module_library::{has_tables, put_address_name, put_callee_name};
+
+// The function that makes a `CStr` of a symbol's name, the prefixes of the
+// function that makes a pointer of an address and of the one that makes a table
+// of the pointers, and the suffix of a pointer a loader answered.
+const SYMBOL_FUNCTION: Str = "symbol__";
+const POINTER_PREFIX: Str = "pointer__";
+const TABLE_PREFIX: Str = "table__";
+const FOUND_SUFFIX: Str = "__found";
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+// The name a loader is asked for: the C name of the member `fun`.
+fn put_symbol(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, SYMBOL_FUNCTION);
+    put(inout text_out, "(in \"");
+    let name = if fun.link_name.start != fun.link_name.end {
+        fun.link_name
+    } else {
+        fun.name
+    };
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, "\")");
+}
+
+// The type of the pointer to `fun`, in an `Option` when `optional`.
+fn put_pointer_type(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    optional: bool,
+    in module: Slice[u8],
+) {
+    if optional {
+        put(inout text_out, "Option[");
+    }
+    put_callee_name(inout text_out, in ir, fun, in module);
+    if optional {
+        put(inout text_out, "]");
+    }
+}
+
+// The name of the function of `prefix` for the member `fun` of `group`.
+fn put_member_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    in prefix: Str,
+    group: SysGroup,
+    fun: SysFun,
+) {
+    put(inout text_out, prefix);
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, "__");
+    put_name(inout text_out, in ir, fun.name);
+}
+
+fn put_pointer_maker(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    group: SysGroup,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "fn ");
+    put_member_name(inout text_out, in ir, in POINTER_PREFIX, group, fun);
+    put(inout text_out, "(address: usize) -> ");
+    put_pointer_type(inout text_out, in ir, fun, true, in module);
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n    ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put_address_name(inout text_out, in ir, fun, in module);
+    put(inout text_out, "(address, 0, 0)\n}\n");
+}
+
+fn put_table_struct(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    group: SysGroup,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "pub copy struct ");
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, " {\n");
+    for i in group.methods.start..group.methods.start +% group.methods.count {
+        let fun = fun_at(in ir, i);
+        put(inout text_out, "    pub ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, ": ");
+        put_pointer_type(inout text_out, in ir, fun, fun.optional, in module);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, "}\n");
+}
+
+// The table of the pointers a loader answered, or the first required member it
+// did not find.
+fn put_table_maker(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    group: SysGroup,
+    in module: Slice[u8],
+) {
+    let end = group.methods.start +% group.methods.count;
+    put(inout text_out, "fn ");
+    put(inout text_out, TABLE_PREFIX);
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, "(\n");
+    for i in group.methods.start..end {
+        let fun = fun_at(in ir, i);
+        put(inout text_out, "    ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, ": ");
+        put_pointer_type(inout text_out, in ir, fun, true, in module);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, ") -> Result[");
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, ", MissingSymbol] {\n");
+    for i in group.methods.start..end {
+        let fun = fun_at(in ir, i);
+        if fun.optional {
+            continue;
+        }
+        put(inout text_out, "    let ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, " = match ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, " {\n        Option::Some(found) => found,\n");
+        put(inout text_out, "        Option::None => return Result::Err(MissingSymbol { name: ");
+        put_symbol(inout text_out, in ir, fun);
+        put(inout text_out, " }),\n    };\n");
+    }
+    put(inout text_out, "    Result::Ok(");
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, " {\n");
+    for i in group.methods.start..end {
+        put(inout text_out, "        ");
+        put_name(inout text_out, in ir, fun_at(in ir, i).name);
+        put(inout text_out, ",\n");
+    }
+    put(inout text_out, "    })\n}\n");
+}
+
+// `load_with`, which asks `loader` for the address of each member.
+fn put_loader(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    group: SysGroup,
+    in module: Slice[u8],
+) {
+    let end = group.methods.start +% group.methods.count;
+    put(inout text_out, "impl ");
+    put_name(inout text_out, in ir, group.name);
+    put(
+        inout text_out,
+        " {\n    pub fn load_with[e: eff](loader: fn(CStr) -> usize eff [e]) -> Result[",
+    );
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, ", MissingSymbol] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "] | e] {\n");
+    for i in group.methods.start..end {
+        let fun = fun_at(in ir, i);
+        put(inout text_out, "        let ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, FOUND_SUFFIX);
+        put(inout text_out, " = ");
+        put_member_name(inout text_out, in ir, in POINTER_PREFIX, group, fun);
+        put(inout text_out, "(loader(");
+        put_symbol(inout text_out, in ir, fun);
+        put(inout text_out, "));\n");
+    }
+    put(inout text_out, "        ");
+    put(inout text_out, TABLE_PREFIX);
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, "(");
+    for i in group.methods.start..end {
+        if i != group.methods.start {
+            put(inout text_out, ", ");
+        }
+        put_name(inout text_out, in ir, fun_at(in ir, i).name);
+        put(inout text_out, FOUND_SUFFIX);
+    }
+    put(inout text_out, ")\n    }\n}\n");
+}
+
+// The `dynload` tables of the module `module`. Only for a module whose
+// `library_source` succeeds.
+pub fn put_tables(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module: Slice[u8]) {
+    if !has_tables(in ir) {
+        return;
+    }
+    put(inout text_out, "fn ");
+    put(inout text_out, SYMBOL_FUNCTION);
+    put(inout text_out, "(in name: Str) -> CStr {\n");
+    put(inout text_out, "    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();\n");
+    put(inout text_out, "    bytes.extend(in name.as_bytes());\n");
+    put(inout text_out, "    bytes.push(0);\n    CStr { bytes }\n}\n");
+    for i in 0..ir.groups.len() {
+        let group = group_at(in ir, i);
+        if group.interface || group.methods.count == 0 {
+            continue;
+        }
+        for j in group.methods.start..group.methods.start +% group.methods.count {
+            put_pointer_maker(inout text_out, in ir, group, fun_at(in ir, j), in module);
+        }
+        put_table_struct(inout text_out, in ir, group, in module);
+        put_table_maker(inout text_out, in ir, group, in module);
+        put_loader(inout text_out, in ir, group, in module);
+    }
+}

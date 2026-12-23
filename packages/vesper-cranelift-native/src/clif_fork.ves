@@ -1,0 +1,1107 @@
+// The thread split of `Pulse::scope` on a finalized `Func`.
+//
+// The emitter brackets the two arms of a scope with marks, calls of
+// imported functions that take the scope's site number:
+//
+//     begin; first arm; mid; second arm; end
+//
+// The split moves the first arm into a helper function `(ctx) -> ctx` and
+// makes the parent
+//
+//     X:  store the arm's live-ins and slot addresses into ctx
+//         h = spawn(helper, ctx)
+//         if h == 0 { helper(ctx) }   // no thread: the arm runs here
+//         second arm
+//         if h != 0 { join(h) }
+//         load the first arm's results from ctx
+//
+// A site whose arms cannot run at once keeps the serial code, its marks
+// removed: an arm that returns from the function or leaves through another
+// edge, a second arm that reads a value the first one computes, a stack slot
+// one arm stores into while the other reads or stores the same bytes, or a
+// handler with state around the scope (the serial mark).
+
+use @vesper/check-data::util::{return_vector, take_vector};
+use self::builder::{pair, row, single};
+use self::clif_apply::EDIT_APPLIED;
+use self::clif_codes::{LD_LOAD, ST_STORE, trusted_mem};
+use self::clif_outline::{Cloner, clone_inst, emit, new_cloner, nones, set};
+use self::func::{
+    AbiParam,
+    Cat,
+    ExtFunc,
+    Func,
+    InstData,
+    NONE,
+    NameKind,
+    SigData,
+    n32,
+    new_func,
+    u32_at,
+    w,
+};
+use self::types::{lane, lane_bits, lanes_log2};
+
+pub const FORK_BEGIN_MARK: Str = "vesper_scope_fork_begin";
+pub const FORK_MID_MARK: Str = "vesper_scope_fork_mid";
+pub const FORK_END_MARK: Str = "vesper_scope_fork_end";
+pub const FORK_SERIAL_MARK: Str = "vesper_scope_fork_serial";
+// The runtime a split calls: `spawn(entry, ctx)` answers a thread handle, or
+// 0 when it started none, and `join(handle)` waits for it.
+pub const SCOPE_SPAWN_SYMBOL: Str = "vesper_scope_spawn";
+pub const SCOPE_JOIN_SYMBOL: Str = "vesper_scope_join";
+
+// The module's namespace of functions (`UserExternalName::namespace`).
+const FUNCTION_NAMESPACE: u32 = 0;
+// The bytes of one ctx entry: room for any value, a 128-bit vector included.
+const CTX_ENTRY_BYTES: u64 = 16;
+const CTX_ALIGN_SHIFT: u32 = 4;
+const BITS_PER_BYTE: u64 = 8;
+// How one region touches a slot.
+const TOUCH_ADDRESS: u32 = 1;
+const TOUCH_LOAD: u32 = 2;
+const TOUCH_STORE: u32 = 3;
+
+// The module functions a split names, by index (NONE: not declared).
+pub copy struct ForkNames {
+    begin: u32,
+    mid: u32,
+    end: u32,
+    serial: u32,
+    spawn: u32,
+    join: u32,
+}
+
+// The marks of one function, the instructions that are one.
+struct Marks {
+    insts: ChunkSeq[u32],
+    kinds: ChunkSeq[u32],
+    sites: ChunkSeq[u64],
+}
+
+fn mark_kind(in f: Func, i: u32, names: ForkNames) -> u32 {
+    let r = f.inst(i);
+    if r.cat != Cat::Call {
+        return NONE;
+    }
+    let ext = f.ext_func(r.ent);
+    if ext.kind != NameKind::User || ext.ns != FUNCTION_NAMESPACE {
+        return NONE;
+    }
+    if ext.index == names.begin
+        || ext.index == names.mid
+        || ext.index == names.end
+        || ext.index == names.serial
+    {
+        return ext.index;
+    }
+    NONE
+}
+
+// The site number a mark takes, 0 when it is not a constant.
+fn mark_site(in f: Func, i: u32) -> u64 {
+    let v = f.resolve(f.arg(i, 0));
+    let def = f.value_inst(v);
+    if def == NONE {
+        return 0;
+    }
+    let r = f.inst(def);
+    if r.cat != Cat::Iconst {
+        return 0;
+    }
+    r.imm
+}
+
+fn scan_marks(in f: Func, names: ForkNames) -> Marks {
+    let mut marks = Marks {
+        insts: ChunkSeq::new[u32](),
+        kinds: ChunkSeq::new[u32](),
+        sites: ChunkSeq::new[u64](),
+    };
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            let kind = mark_kind(in f, i, names);
+            if kind != NONE {
+                marks.insts.push(i);
+                marks.kinds.push(kind);
+                marks.sites.push(mark_site(in f, i));
+            }
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    marks
+}
+
+fn contains_site(in s: Slice[u64], site: u64) -> bool {
+    for k in 0..s.len() {
+        if s.try_get(k).unwrap_or(0) == site {
+            return true;
+        }
+    }
+    false
+}
+
+// Removes the marks of `site`, or every mark for site 0.
+fn strip_marks(inout f: Func, names: ForkNames, site: u64) {
+    let marks = scan_marks(in f, names);
+    for k in 0..marks.insts.len() {
+        if site == 0 || marks.sites.try_get(k).unwrap_or(0) == site {
+            f.remove_inst(u32_at(in marks.insts, k));
+        }
+    }
+}
+
+// Records the sites whose arms a handler with state orders, and removes
+// their serial marks.
+fn take_serial(inout f: Func, names: ForkNames, inout serial: ChunkSeq[u64]) {
+    let marks = scan_marks(in f, names);
+    for k in 0..marks.insts.len() {
+        if u32_at(in marks.kinds, k) == names.serial {
+            serial.push(marks.sites.try_get(k).unwrap_or(0));
+            f.remove_inst(u32_at(in marks.insts, k));
+        }
+    }
+}
+
+fn serial_sites(inout f: Func, names: ForkNames) -> ChunkSeq[u64] {
+    let mut serial = ChunkSeq::new[u64]();
+    take_serial(inout f, names, inout serial);
+    serial
+}
+
+// The one mark of `kind` at `site`, NONE when there is not exactly one.
+fn single_mark(in marks: Marks, kind: u32, site: u64) -> u32 {
+    let mut found = NONE;
+    let mut count: u64 = 0;
+    for k in 0..marks.insts.len() {
+        if u32_at(in marks.kinds, k) == kind && marks.sites.try_get(k).unwrap_or(0) == site {
+            found = u32_at(in marks.insts, k);
+            count = count +% 1;
+        }
+    }
+    if count == 1 { found } else { NONE }
+}
+
+// Appends `jump target` to `block`.
+fn append_jump(inout f: Func, block: u32, target: u32, srcloc: u32) {
+    let none = ChunkSeq::new[u32]();
+    let mut r = row(Cat::Jump, 0, 0);
+    r.d0 = f.push_dest(target, in none.as_slice());
+    r.dn = 1;
+    let no_types = ChunkSeq::new[u32]();
+    let _ = emit(inout f, r, in none.as_slice(), in no_types.as_slice(), block, srcloc);
+}
+
+fn append_brif(inout f: Func, block: u32, cond: u32, then: u32, other: u32, srcloc: u32) {
+    let none = ChunkSeq::new[u32]();
+    let mut r = row(Cat::Brif, 0, 0);
+    r.d0 = f.push_dest(then, in none.as_slice());
+    let _ = f.push_dest(other, in none.as_slice());
+    r.dn = 2;
+    let args = single(cond);
+    let no_types = ChunkSeq::new[u32]();
+    let _ = emit(inout f, r, in args.as_slice(), in no_types.as_slice(), block, srcloc);
+}
+
+// Splits the block of the call `i` there: what follows it moves to a new
+// block the old one jumps to, and the call is gone.
+fn split_at(inout f: Func, i: u32) -> u32 {
+    let row_of = f.inst(i);
+    let b = f.inst_block(i);
+    let n = f.make_block();
+    f.insert_block_after(n, b);
+    let mut j = f.next_inst(i);
+    loop {
+        if j == NONE {
+            break;
+        }
+        let after = f.next_inst(j);
+        f.remove_inst(j);
+        f.append_inst(j, n);
+        j = after;
+    }
+    f.remove_inst(i);
+    append_jump(inout f, b, n, row_of.srcloc);
+    n
+}
+
+fn successors(in f: Func, b: u32) -> ChunkSeq[u32] {
+    let mut into = ChunkSeq::new[u32]();
+    let t = f.last_inst(b);
+    if t != NONE {
+        for k in 0..w(f.ndests(t)) {
+            into.push(f.dest(f.dest_id(t, n32(k))).block);
+        }
+    }
+    into
+}
+
+// The lists of a depth-first walk: the blocks on the path, the next branch
+// target of each, and the blocks left, in postorder.
+struct Walk {
+    stack: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+    post: ChunkSeq[u32],
+}
+
+fn walk_from(start: u32) -> Walk {
+    let mut walk = Walk {
+        stack: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32](),
+        post: ChunkSeq::new[u32](),
+    };
+    walk.stack.push(start);
+    walk.next.push(0);
+    walk
+}
+
+fn reversed(sink list: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut from = list;
+    let mut order = ChunkSeq::new[u32]();
+    loop {
+        match from.pop() {
+            Option::Some(b) => order.push(b),
+            Option::None => break,
+        }
+    }
+    order
+}
+
+// Whether `b` does nothing but trap.
+fn is_trap_block(in f: Func, b: u32) -> bool {
+    let i = f.first_inst(b);
+    i != NONE && f.nparams(b) == 0 && f.inst(i).cat == Cat::Trap
+}
+
+// The tail-merging pass shares one trap block among the branches that reach
+// it, which can put it in both arms. Gives every branch to such a block a
+// copy of its own.
+fn unshare_traps(inout f: Func) {
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let t = f.last_inst(b);
+        if t != NONE {
+            for k in 0..w(f.ndests(t)) {
+                let d = f.dest_id(t, n32(k));
+                let target = f.dest(d).block;
+                if is_trap_block(in f, target) {
+                    let trap = f.first_inst(target);
+                    let srcloc = f.inst(trap).srcloc;
+                    let own = f.make_block();
+                    f.insert_block_after(own, b);
+                    let copy = f.clone_inst(trap);
+                    f.set_srcloc(copy, srcloc);
+                    f.append_inst(copy, own);
+                    f.set_dest_block(d, own);
+                }
+            }
+        }
+        b = f.next_block(b);
+    }
+}
+
+// The blocks reachable from `start` without entering `stop`, in reverse
+// postorder; `inside` marks them.
+fn region(in f: Func, start: u32, stop: u32, inout inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut walk = walk_from(start);
+    set(inout inside, start, 1);
+    loop {
+        let depth = walk.stack.len();
+        if depth == 0 {
+            break;
+        }
+        let b = u32_at(in walk.stack, depth -% 1);
+        let k = u32_at(in walk.next, depth -% 1);
+        let succ = successors(in f, b);
+        if w(k) < succ.len() {
+            set(inout walk.next, n32(depth -% 1), k +% 1);
+            let s = u32_at(in succ, w(k));
+            if s != stop && u32_at(in inside, w(s)) == NONE {
+                set(inout inside, s, 1);
+                walk.stack.push(s);
+                walk.next.push(0);
+            }
+        } else {
+            let _ = walk.stack.pop();
+            let _ = walk.next.pop();
+            walk.post.push(b);
+        }
+    }
+    let Walk { post, .. } = walk;
+    reversed(sink post)
+}
+
+fn in_region(in inside: ChunkSeq[u32], b: u32) -> bool {
+    u32_at(in inside, w(b)) != NONE
+}
+
+// Every edge into the region comes from inside it, but the one from `entry`
+// to `start`.
+fn single_entry(in f: Func, in inside: ChunkSeq[u32], entry: u32, start: u32) -> bool {
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        if !in_region(in inside, b) {
+            let succ = successors(in f, b);
+            for k in 0..succ.len() {
+                let s = u32_at(in succ, k);
+                if in_region(in inside, s) && !(b == entry && s == start) {
+                    return false;
+                }
+            }
+        }
+        b = f.next_block(b);
+    }
+    true
+}
+
+// No instruction of `blocks` leaves the function, or (`stack`) reads the
+// stack pointer.
+fn stays_inside(in f: Func, in blocks: ChunkSeq[u32], stack: bool) -> bool {
+    for k in 0..blocks.len() {
+        let mut i = f.first_inst(u32_at(in blocks, k));
+        loop {
+            if i == NONE {
+                break;
+            }
+            let cat = f.inst(i).cat;
+            if cat == Cat::Return
+                || cat == Cat::ReturnCall
+                || (stack && cat == Cat::GetStackPointer)
+            {
+                return false;
+            }
+            i = f.next_inst(i);
+        }
+    }
+    true
+}
+
+// The values instruction `i` reads, resolved, its branch arguments too.
+fn uses(in f: Func, i: u32) -> ChunkSeq[u32] {
+    let mut into = ChunkSeq::new[u32]();
+    let r = f.inst(i);
+    for k in 0..w(r.an) {
+        into.push(f.resolve(f.arg(i, n32(k))));
+    }
+    for k in 0..w(f.ndests(i)) {
+        let dest = f.dest(f.dest_id(i, n32(k)));
+        for j in 0..w(dest.an) {
+            into.push(f.resolve(u32_at(in f.args, w(dest.a0) +% j)));
+        }
+    }
+    into
+}
+
+// Marks the values `blocks` defines, block parameters included.
+fn definitions(in f: Func, in blocks: ChunkSeq[u32], inout defined: ChunkSeq[u32]) {
+    for k in 0..blocks.len() {
+        let b = u32_at(in blocks, k);
+        for j in 0..w(f.nparams(b)) {
+            set(inout defined, f.resolve(f.param(b, n32(j))), 1);
+        }
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            for j in 0..w(f.nresults(i)) {
+                set(inout defined, f.resolve(f.result(i, n32(j))), 1);
+            }
+            i = f.next_inst(i);
+        }
+    }
+}
+
+// The values that the instructions of `blocks` read and that `defined`
+// marks (`wanted`) or does not, each once.
+fn read_values(
+    in f: Func,
+    in blocks: ChunkSeq[u32],
+    in defined: ChunkSeq[u32],
+    wanted: bool,
+) -> ChunkSeq[u32] {
+    let mut found = ChunkSeq::new[u32]();
+    let mut seen = nones(f.nvalues());
+    for k in 0..blocks.len() {
+        let mut i = f.first_inst(u32_at(in blocks, k));
+        loop {
+            if i == NONE {
+                break;
+            }
+            let read = uses(in f, i);
+            for j in 0..read.len() {
+                let v = u32_at(in read, j);
+                let is_defined = u32_at(in defined, w(v)) != NONE;
+                if is_defined == wanted && u32_at(in seen, w(v)) == NONE {
+                    set(inout seen, v, 1);
+                    found.push(v);
+                }
+            }
+            i = f.next_inst(i);
+        }
+    }
+    found
+}
+
+// An instruction the split may move before both arms: one with no operands
+// whose result does not depend on where it runs.
+fn is_constant(cat: u32) -> bool {
+    cat == Cat::Iconst
+        || cat == Cat::F32const
+        || cat == Cat::F64const
+        || cat == Cat::FuncAddr
+        || cat == Cat::SymbolValue
+        || cat == Cat::GlobalValue
+        || cat == Cat::StackAddr
+        || cat == Cat::Vconst
+}
+
+// Moves to the end of `before` (ahead of its jump) each constant of
+// `blocks` that something outside them reads.
+fn hoist_constants(
+    inout f: Func,
+    in blocks: ChunkSeq[u32],
+    in inside: ChunkSeq[u32],
+    before: u32,
+) {
+    let mut outside = nones(f.nvalues());
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        if !in_region(in inside, b) {
+            let mut i = f.first_inst(b);
+            loop {
+                if i == NONE {
+                    break;
+                }
+                let read = uses(in f, i);
+                for j in 0..read.len() {
+                    set(inout outside, u32_at(in read, j), 1);
+                }
+                i = f.next_inst(i);
+            }
+        }
+        b = f.next_block(b);
+    }
+    let jump = f.last_inst(before);
+    for k in 0..blocks.len() {
+        let mut i = f.first_inst(u32_at(in blocks, k));
+        loop {
+            if i == NONE {
+                break;
+            }
+            let after = f.next_inst(i);
+            if is_constant(f.inst(i).cat)
+                && f.nresults(i) == 1
+                && u32_at(in outside, w(f.resolve(f.result(i, 0)))) != NONE
+            {
+                f.remove_inst(i);
+                f.insert_inst_before(i, jump);
+            }
+            i = after;
+        }
+    }
+}
+
+fn value_bytes(ty: u32) -> u64 {
+    wrapping_shl_u64(lane_bits(lane(ty)), lanes_log2(ty)) / BITS_PER_BYTE
+}
+
+// The stack slot accesses of `blocks`: slot, first byte, end byte and kind,
+// four words each.
+fn slot_touches(in f: Func, in blocks: ChunkSeq[u32]) -> ChunkSeq[u64] {
+    let mut touches = ChunkSeq::new[u64]();
+    for k in 0..blocks.len() {
+        let mut i = f.first_inst(u32_at(in blocks, k));
+        loop {
+            if i == NONE {
+                break;
+            }
+            let r = f.inst(i);
+            if r.cat == Cat::StackAddr || r.cat == Cat::StackLoad || r.cat == Cat::StackStore {
+                touches.push(w(r.ent));
+                if r.cat == Cat::StackAddr {
+                    touches.push(0);
+                    touches.push(u64::MAX);
+                    touches.push(w(TOUCH_ADDRESS));
+                } else {
+                    let store = r.cat == Cat::StackStore;
+                    let ty = if store {
+                        f.value_type(f.arg(i, 0))
+                    } else {
+                        f.value_type(f.result(i, 0))
+                    };
+                    touches.push(r.offset);
+                    touches.push(r.offset +% value_bytes(ty));
+                    touches.push(w(if store { TOUCH_STORE } else { TOUCH_LOAD }));
+                }
+            }
+            i = f.next_inst(i);
+        }
+    }
+    touches
+}
+
+const TOUCH_WORDS: u64 = 4;
+
+// No slot is stored into by one arm while the other touches the same bytes.
+fn slots_apart(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    let mut x: u64 = 0;
+    loop {
+        if x >= a.len() {
+            break;
+        }
+        let mut y: u64 = 0;
+        loop {
+            if y >= b.len() {
+                break;
+            }
+            let same = a.try_get(x).unwrap_or(0) == b.try_get(y).unwrap_or(0);
+            let stores = a.try_get(x +% 3).unwrap_or(0) == w(TOUCH_STORE)
+                || b.try_get(y +% 3).unwrap_or(0) == w(TOUCH_STORE);
+            let overlap = a.try_get(x +% 1).unwrap_or(0) < b.try_get(y +% 2).unwrap_or(0)
+                && b.try_get(y +% 1).unwrap_or(0) < a.try_get(x +% 2).unwrap_or(0);
+            if same && stores && overlap {
+                return false;
+            }
+            y = y +% TOUCH_WORDS;
+        }
+        x = x +% TOUCH_WORDS;
+    }
+    true
+}
+
+// The slots `blocks` names, each once.
+fn slots_used(in f: Func, in blocks: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let touches = slot_touches(in f, in blocks);
+    let mut found = ChunkSeq::new[u32]();
+    let mut seen = nones(f.slots.len());
+    let mut x: u64 = 0;
+    loop {
+        if x >= touches.len() {
+            break;
+        }
+        let slot = n32(touches.try_get(x).unwrap_or(0));
+        if u32_at(in seen, w(slot)) == NONE {
+            set(inout seen, slot, 1);
+            found.push(slot);
+        }
+        x = x +% TOUCH_WORDS;
+    }
+    found
+}
+
+// Appends `store v, addr + offset` to `block`.
+fn append_store(inout f: Func, block: u32, v: u32, addr: u32, offset: u64, srcloc: u32) {
+    let mut r = row(Cat::Store, ST_STORE, 0);
+    r.flags = trusted_mem();
+    r.offset = offset;
+    let args = pair(v, addr);
+    let no_types = ChunkSeq::new[u32]();
+    let _ = emit(inout f, r, in args.as_slice(), in no_types.as_slice(), block, srcloc);
+}
+
+fn load_row(addr_offset: u64, ty: u32) -> InstData {
+    let mut r = row(Cat::Load, LD_LOAD, ty);
+    r.flags = trusted_mem();
+    r.offset = addr_offset;
+    r
+}
+
+// Appends an instruction of one result and answers it.
+fn append_one(
+    inout f: Func,
+    r: InstData,
+    in args: Slice[u32],
+    ty: u32,
+    block: u32,
+    srcloc: u32,
+) -> u32 {
+    let types = single(ty);
+    let i = emit(inout f, r, in args, in types.as_slice(), block, srcloc);
+    f.result(i, 0)
+}
+
+fn types_of(in params: Slice[AbiParam]) -> ChunkSeq[u32] {
+    let mut types = ChunkSeq::new[u32]();
+    for k in 0..params.len() {
+        types.push(params.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
+    }
+    types
+}
+
+// A call of function `index` of signature `params -> returns`.
+fn append_call(
+    inout f: Func,
+    index: u32,
+    in params: Slice[AbiParam],
+    in returns: Slice[AbiParam],
+    cc: u32,
+    in args: Slice[u32],
+    block: u32,
+    srcloc: u32,
+) -> u32 {
+    let sig = f.new_sig(cc, in params, in returns);
+    let target = f.new_ext_func(ExtFunc {
+        kind: NameKind::User,
+        ns: FUNCTION_NAMESPACE,
+        index,
+        sig,
+        colocated: true,
+    });
+    let mut r = row(Cat::Call, 0, 0);
+    r.ent = target;
+    let types = types_of(in returns);
+    let i = emit(inout f, r, in args, in types.as_slice(), block, srcloc);
+    if returns.is_empty() {
+        NONE
+    } else {
+        f.result(i, 0)
+    }
+}
+
+fn abi_of(n: u64, ty: u32) -> ChunkSeq[AbiParam] {
+    let mut s = ChunkSeq::new[AbiParam]();
+    for _ in 0..n {
+        s.push(AbiParam { ty, ext: 0 });
+    }
+    s
+}
+
+// What the split of one site needs.
+struct Site {
+    x: u32,
+    am: u32,
+    jb: u32,
+    bm: u32,
+    kb: u32,
+    srcloc: u32,
+    first_arm: ChunkSeq[u32],
+    live_ins: ChunkSeq[u32],
+    live_outs: ChunkSeq[u32],
+    slots: ChunkSeq[u32],
+}
+
+fn blocks_outside(in f: Func, in inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut outside = ChunkSeq::new[u32]();
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        if !in_region(in inside, b) {
+            outside.push(b);
+        }
+        b = f.next_block(b);
+    }
+    outside
+}
+
+// Splits the three marks of `site` into blocks and finds what the split
+// needs; `jb == NONE` when the arms cannot run at once.
+fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
+    let srcloc = f.inst(begin).srcloc;
+    let x = f.inst_block(begin);
+    let xa = split_at(inout f, begin);
+    let am = f.inst_block(mid);
+    let jb = split_at(inout f, mid);
+    let bm = f.inst_block(end);
+    let kb = split_at(inout f, end);
+    let mut site = Site {
+        x,
+        am,
+        jb: NONE,
+        bm,
+        kb,
+        srcloc,
+        first_arm: ChunkSeq::new[u32](),
+        live_ins: ChunkSeq::new[u32](),
+        live_outs: ChunkSeq::new[u32](),
+        slots: ChunkSeq::new[u32](),
+    };
+    let mut in_a = nones(f.nblocks());
+    let mut in_b = nones(f.nblocks());
+    let a = region(in f, xa, jb, inout in_a);
+    let b = region(in f, jb, kb, inout in_b);
+    let mut apart = !in_region(in in_a, x) && !in_region(in in_a, kb) && !in_region(in in_b, x);
+    for k in 0..a.len() {
+        apart = apart && !in_region(in in_b, u32_at(in a, k));
+    }
+    // Each arm is entered once, at its start, and leaves only for the next
+    // part.
+    apart = apart
+        && in_region(in in_a, am)
+        && in_region(in in_b, bm)
+        && single_entry(in f, in in_a, x, xa)
+        && single_entry(in f, in in_b, am, jb)
+        && stays_inside(in f, in a, true)
+        && stays_inside(in f, in b, false);
+    if !apart {
+        return site;
+    }
+    hoist_constants(inout f, in a, in in_a, x);
+    hoist_constants(inout f, in b, in in_b, x);
+    let mut defined_a = nones(f.nvalues());
+    definitions(in f, in a, inout defined_a);
+    // The second arm may not read what the first computes.
+    let crossing = read_values(in f, in b, in defined_a, true);
+    if !crossing.is_empty() {
+        return site;
+    }
+    let touches_a = slot_touches(in f, in a);
+    let touches_b = slot_touches(in f, in b);
+    if !slots_apart(in touches_a.as_slice(), in touches_b.as_slice()) {
+        return site;
+    }
+    let rest = blocks_outside(in f, in in_a);
+    site.live_ins = read_values(in f, in a, in defined_a, false);
+    site.live_outs = read_values(in f, in rest, in defined_a, true);
+    site.slots = slots_used(in f, in a);
+    site.first_arm = a;
+    site.jb = jb;
+    site
+}
+
+// The first arm's helper, named `user(0, index)`: it loads the live-ins and
+// slot addresses from ctx and runs the arm, whose end stores the results
+// into ctx. `ctx` is the parent's address of it, which the arm reads.
+fn build_helper(
+    in f: Func,
+    in site: Site,
+    ctx: u32,
+    index: u32,
+    ptr_ty: u32,
+    cc: u32,
+    inout err: u64,
+) -> Func {
+    let abi = abi_of(2, ptr_ty);
+    let sig = SigData { cc, p0: 0, pn: 1, r0: 1, rn: 1 };
+    let mut helper = new_func(sig, in abi.as_slice());
+    helper.set_name(FUNCTION_NAMESPACE, index);
+    let mut c = new_cloner(in f);
+    let entry = helper.make_block();
+    helper.append_block(entry);
+    let p = helper.append_param(entry, ptr_ty);
+    set(inout c.vals, ctx, p);
+    let none = ChunkSeq::new[u32]();
+    let from_ctx = single(p);
+    for k in 0..site.live_ins.len() {
+        let v = u32_at(in site.live_ins, k);
+        let ty = f.value_type(v);
+        let offset = k *% CTX_ENTRY_BYTES;
+        let loaded = append_one(
+            inout helper,
+            load_row(offset, ty),
+            in from_ctx.as_slice(),
+            ty,
+            entry,
+            site.srcloc,
+        );
+        set(inout c.vals, v, loaded);
+    }
+    for k in 0..site.slots.len() {
+        let offset = (site.live_ins.len() +% k) *% CTX_ENTRY_BYTES;
+        let loaded = append_one(
+            inout helper,
+            load_row(offset, ptr_ty),
+            in from_ctx.as_slice(),
+            ptr_ty,
+            entry,
+            site.srcloc,
+        );
+        set(inout c.bases, u32_at(in site.slots, k), loaded);
+    }
+    for k in 0..site.first_arm.len() {
+        let b = u32_at(in site.first_arm, k);
+        let nb = helper.make_block();
+        helper.append_block(nb);
+        for j in 0..w(f.nparams(b)) {
+            let old = f.param(b, n32(j));
+            let np = helper.append_param(nb, f.value_type(old));
+            set(inout c.vals, f.resolve(old), np);
+        }
+        if f.blk(b).cold {
+            helper.set_cold(nb);
+        }
+        set(inout c.blocks, b, nb);
+    }
+    append_jump(
+        inout helper,
+        entry,
+        u32_at(in c.blocks, w(u32_at(in site.first_arm, 0))),
+        site.srcloc,
+    );
+    for k in 0..site.first_arm.len() {
+        let b = u32_at(in site.first_arm, k);
+        let nb = u32_at(in c.blocks, w(b));
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            clone_inst(inout c, in f, inout helper, i, nb);
+            i = f.next_inst(i);
+        }
+    }
+    err = c.err;
+    helper
+}
+
+// Splits `site`, which `analyze` accepted. Answers the helper.
+fn split_site(
+    inout f: Func,
+    in site: Site,
+    names: ForkNames,
+    index: u32,
+    ptr_ty: u32,
+    cc: u32,
+    inout err: u64,
+) -> Func {
+    let entries = site.live_ins.len() +% site.slots.len() +% site.live_outs.len();
+    let bytes = if entries == 0 {
+        CTX_ENTRY_BYTES
+    } else {
+        entries *% CTX_ENTRY_BYTES
+    };
+    let ctx_slot = f.new_slot(n32(bytes), CTX_ALIGN_SHIFT);
+    f.remove_inst(f.last_inst(site.x));
+    let mut addr = row(Cat::StackAddr, 0, ptr_ty);
+    addr.ent = ctx_slot;
+    let none = ChunkSeq::new[u32]();
+    let ctx = append_one(inout f, addr, in none.as_slice(), ptr_ty, site.x, site.srcloc);
+    let outs_at = (site.live_ins.len() +% site.slots.len()) *% CTX_ENTRY_BYTES;
+    // The end of the first arm: its results into ctx, then back.
+    f.remove_inst(f.last_inst(site.am));
+    for k in 0..site.live_outs.len() {
+        append_store(
+            inout f,
+            site.am,
+            u32_at(in site.live_outs, k),
+            ctx,
+            outs_at +% k *% CTX_ENTRY_BYTES,
+            site.srcloc,
+        );
+    }
+    let mut zero = row(Cat::Iconst, 0, ptr_ty);
+    zero.imm = 0;
+    let nothing = append_one(inout f, zero, in none.as_slice(), ptr_ty, site.am, site.srcloc);
+    let done = single(nothing);
+    let no_types = ChunkSeq::new[u32]();
+    let _ = emit(
+        inout f,
+        row(Cat::Return, 0, 0),
+        in done.as_slice(),
+        in no_types.as_slice(),
+        site.am,
+        site.srcloc,
+    );
+
+    let helper = build_helper(in f, in site, ctx, index, ptr_ty, cc, inout err);
+
+    for k in 0..site.first_arm.len() {
+        let b = u32_at(in site.first_arm, k);
+        loop {
+            let i = f.first_inst(b);
+            if i == NONE {
+                break;
+            }
+            f.remove_inst(i);
+        }
+        f.remove_block(b);
+    }
+
+    // Before the second arm: ctx filled, the thread asked for.
+    for k in 0..site.live_ins.len() {
+        let v = u32_at(in site.live_ins, k);
+        append_store(inout f, site.x, v, ctx, k *% CTX_ENTRY_BYTES, site.srcloc);
+    }
+    for k in 0..site.slots.len() {
+        let mut r = row(Cat::StackAddr, 0, ptr_ty);
+        r.ent = u32_at(in site.slots, k);
+        let base = append_one(inout f, r, in none.as_slice(), ptr_ty, site.x, site.srcloc);
+        append_store(
+            inout f,
+            site.x,
+            base,
+            ctx,
+            (site.live_ins.len() +% k) *% CTX_ENTRY_BYTES,
+            site.srcloc,
+        );
+    }
+    let params = abi_of(1, ptr_ty);
+    let returns = abi_of(1, ptr_ty);
+    let helper_sig = f.new_sig(cc, in params.as_slice(), in returns.as_slice());
+    let helper_ref = f.new_ext_func(ExtFunc {
+        kind: NameKind::User,
+        ns: FUNCTION_NAMESPACE,
+        index,
+        sig: helper_sig,
+        colocated: true,
+    });
+    let mut address = row(Cat::FuncAddr, 0, ptr_ty);
+    address.ent = helper_ref;
+    let entry = append_one(inout f, address, in none.as_slice(), ptr_ty, site.x, site.srcloc);
+    let spawn_params = abi_of(2, ptr_ty);
+    let spawn_args = pair(entry, ctx);
+    let handle = append_call(
+        inout f,
+        names.spawn,
+        in spawn_params.as_slice(),
+        in returns.as_slice(),
+        cc,
+        in spawn_args.as_slice(),
+        site.x,
+        site.srcloc,
+    );
+    let inline_block = f.make_block();
+    f.insert_block_after(inline_block, site.x);
+    append_brif(inout f, site.x, handle, site.jb, inline_block, site.srcloc);
+    let ctx_args = single(ctx);
+    let _ = append_call(
+        inout f,
+        index,
+        in params.as_slice(),
+        in returns.as_slice(),
+        cc,
+        in ctx_args.as_slice(),
+        inline_block,
+        site.srcloc,
+    );
+    append_jump(inout f, inline_block, site.jb, site.srcloc);
+
+    // After the second arm: the join.
+    f.remove_inst(f.last_inst(site.bm));
+    let join_block = f.make_block();
+    f.insert_block_after(join_block, site.bm);
+    append_brif(inout f, site.bm, handle, join_block, site.kb, site.srcloc);
+    let join_args = single(handle);
+    let no_params = ChunkSeq::new[AbiParam]();
+    let _ = append_call(
+        inout f,
+        names.join,
+        in params.as_slice(),
+        in no_params.as_slice(),
+        cc,
+        in join_args.as_slice(),
+        join_block,
+        site.srcloc,
+    );
+    append_jump(inout f, join_block, site.kb, site.srcloc);
+
+    let first = f.first_inst(site.kb);
+    for k in 0..site.live_outs.len() {
+        let v = u32_at(in site.live_outs, k);
+        let ty = f.value_type(v);
+        let mut r = load_row(outs_at +% k *% CTX_ENTRY_BYTES, ty);
+        r.a0 = f.push_args(in ctx_args.as_slice());
+        r.an = 1;
+        r.srcloc = site.srcloc;
+        let i = f.make_inst(r);
+        let types = single(ty);
+        f.make_results(i, in types.as_slice());
+        f.insert_inst_before(i, first);
+        f.change_to_alias(v, f.result(i, 0));
+    }
+    helper
+}
+
+// The sites of `f`'s marks, the innermost (numbered last) first.
+fn sites_inner_first(in marks: Marks) -> ChunkSeq[u64] {
+    let mut sorted = ChunkSeq::new[u64]();
+    loop {
+        let mut best: u64 = 0;
+        for k in 0..marks.sites.len() {
+            let s = marks.sites.try_get(k).unwrap_or(0);
+            if s > best && !contains_site(in sorted.as_slice(), s) {
+                best = s;
+            }
+        }
+        if best == 0 {
+            break;
+        }
+        sorted.push(best);
+    }
+    sorted
+}
+
+// Whether `f` or one of `cold` calls a mark.
+pub fn has_marks(in f: Func, names: ForkNames) -> bool {
+    let marks = scan_marks(in f, names);
+    !marks.insts.is_empty()
+}
+
+// Splits the scopes of `f` whose arms may run at once, when `split`, and
+// removes every mark from `f` and its cold helpers `cold`. The helpers made,
+// named `next_index` on, are appended to `helpers` in the order to declare
+// and define them. Answers `EDIT_APPLIED` unless a helper could not be built.
+pub fn split_scopes(
+    inout f: Func,
+    inout cold: ChunkSeq[Func],
+    names: ForkNames,
+    next_index: u32,
+    ptr_ty: u32,
+    cc: u32,
+    split: bool,
+    inout helpers: ChunkSeq[Func],
+) -> u64 {
+    let mut serial = serial_sites(inout f, names);
+    for k in 0..cold.len() {
+        if let Option::Some(h) = cold.try_get_mut(k) {
+            take_serial(inout h, names, inout serial);
+            strip_marks(inout h, names, 0);
+        }
+    }
+    let mut err: u64 = EDIT_APPLIED;
+    if split {
+        let marks = scan_marks(in f, names);
+        let sites = sites_inner_first(in marks);
+        if !sites.is_empty() {
+            unshare_traps(inout f);
+        }
+        for k in 0..sites.len() {
+            let s = sites.try_get(k).unwrap_or(0);
+            if !contains_site(in serial, s) {
+                let now = scan_marks(in f, names);
+                let begin = single_mark(in now, names.begin, s);
+                let mid = single_mark(in now, names.mid, s);
+                let end = single_mark(in now, names.end, s);
+                if begin != NONE && mid != NONE && end != NONE {
+                    let site = analyze(inout f, begin, mid, end);
+                    if site.jb != NONE && err == EDIT_APPLIED {
+                        let index = next_index +% n32(helpers.len());
+                        let helper = split_site(
+                            inout f,
+                            in site,
+                            names,
+                            index,
+                            ptr_ty,
+                            cc,
+                            inout err,
+                        );
+                        helpers.push(sink helper);
+                    }
+                }
+            }
+            strip_marks(inout f, names, s);
+        }
+    }
+    strip_marks(inout f, names, 0);
+    err
+}

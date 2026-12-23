@@ -1,0 +1,124 @@
+// What `vesper test` runs and declines, checked on the compiler named by $VESPER (see
+// @vesper-test/live). Each case writes its sources below one scratch directory.
+use @vesper-std/env::{var};
+use @vesper-test/blackbox::Captured;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{
+    check,
+    check_output,
+    contains,
+    failed,
+    is_u64,
+    printed,
+    put,
+    run_words,
+    succeeded,
+};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+const TOTAL: Str = "total";
+// `value == 7` and `value != 8` in the ghost-reading block.
+const GHOST_TESTS: u64 = 2;
+const GHOST_READ_REFUSED: Str = "E1597";
+
+const MANIFEST: Str = "[package]\nname = \"@test/ghost\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const GHOST_READING: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn test_reads_ghost() -> bool {\n        let ghost value = made();\n        value == 7\n    }\n\n    fn test_sees_the_value() -> bool {\n        let ghost value = made();\n        value != 8\n    }\n}\n";
+// The same reads through a function the block calls, which is not a `test` block.
+const GHOST_LEAKING: Str = "fn made() -> ghost u64 {\n    7\n}\n\npub fn helper() -> bool {\n    let ghost value = made();\n    value == 7\n}\n\ntest {\n    fn test_calls_helper() -> bool {\n        let ghost value = made();\n        helper() && value == 7\n    }\n}\n";
+
+fn below(in dir: Str, in name: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in dir);
+    text.push_str(in "/");
+    text.push_str(in name);
+    text
+}
+
+fn vesper(in compiler: Str, in dir: Str, in words: Str) -> Option[Captured]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes())
+}
+
+// The run passes and reports `total` tests.
+fn runs(in compiler: Str, in dir: Str, in words: Str, total: u64, in what: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match vesper(in compiler, in dir, in words) {
+        Option::Some(output) => {
+            let report = printed(in output);
+            check_output(
+                succeeded(in output) && is_u64(in report, in TOTAL, total),
+                in what,
+                in output,
+            )
+        },
+        Option::None => check(false, in what),
+    }
+}
+
+// The run fails, and its standard error names `reason`.
+fn refuses(in compiler: Str, in dir: Str, in words: Str, in reason: Str, in what: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match vesper(in compiler, in dir, in words) {
+        Option::Some(output) => check_output(
+            failed(in output)
+                && (reason.is_empty()
+                    || contains(in output.stderr_bytes.as_slice(), in reason.as_bytes())),
+            in what,
+            in output,
+        ),
+        Option::None => check(false, in what),
+    }
+}
+
+// A `test` block with ghost code reads ghost values. The code it calls does not: `check`
+// refuses that read, and so does the test run.
+fn only_test_blocks_read_ghost_values(in compiler: Str, in scratch: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let dir = below(in scratch, in "ghost");
+    let d = dir.as_str();
+    let wrote = put(in scratch, in "ghost/one.ves", in GHOST_READING)
+        && put(in d, in "leak.ves", in GHOST_LEAKING)
+        && put(in d, in "reading/Loom.toml", in MANIFEST)
+        && put(in d, in "reading/src/lib.ves", in GHOST_READING)
+        && put(in d, in "leaking/Loom.toml", in MANIFEST)
+        && put(in d, in "leaking/src/lib.ves", in GHOST_LEAKING);
+    check(wrote, in "ghost sources written")
+        && runs(in compiler, in d, in "test one.ves --json", GHOST_TESTS, in "ghost file")
+        && runs(in compiler, in d, in "test reading --json", GHOST_TESTS, in "ghost package")
+        && refuses(in compiler, in d, in "test leak.ves", in "", in "test of a leaking file")
+        && refuses(
+            in compiler,
+            in d,
+            in "check leak.ves",
+            in GHOST_READ_REFUSED,
+            in "check of a leaking file",
+        )
+        && refuses(in compiler, in d, in "test leaking", in "", in "test of a leaking package")
+        && refuses(
+            in compiler,
+            in d,
+            in "check leaking",
+            in GHOST_READ_REFUSED,
+            in "check of a leaking package",
+        )
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return EXIT_FAILED,
+    };
+    let dir = path(in scratch);
+    let ghost = only_test_blocks_read_ghost_values(in compiler.as_str(), in dir.as_str());
+    let _ = close(sink scratch);
+    if ghost { EXIT_PASSED } else { EXIT_FAILED }
+}

@@ -16,7 +16,18 @@
 
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
-use @vesper/check-data::names::{Names, OUT_STORAGE, REGION_DEFAULT_CAPACITY, SEQUENCE_IS_EMPTY};
+use @vesper/check-data::names::{
+    Names,
+    OUT_STORAGE,
+    PULSE_ARMS,
+    PULSE_SCOPE,
+    REGION_DEFAULT_CAPACITY,
+    SCOPED_PAIR,
+    SCOPE_FORK_BEGIN,
+    SCOPE_FORK_END,
+    SCOPE_FORK_MID,
+    SEQUENCE_IS_EMPTY,
+};
 use @vesper/check-data::types::{
     RESULT_ARITY,
     RESULT_ERROR_ARG,
@@ -433,6 +444,10 @@ pub struct L {
     verification_regions: bool,
     native_scalar_handlers: bool,
     native_scalar_regions: bool,
+    // A native build marks the arms of `Pulse::scope` for its thread split.
+    scope_marks: bool,
+    // The function being lowered is `Pulse::scope` itself.
+    scope_body: bool,
     // Stage 2 stores row IDs in the original functions. Lifted functions
     // and functions from the checked wire store Row type IDs.
     native_effect_row_limit: u64,
@@ -555,6 +570,8 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_scalar_regions: false,
+        scope_marks: false,
+        scope_body: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -1522,9 +1539,27 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     }
     if kind == X_TUPLE {
         let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
+        // The two elements of a `Pulse::scope` pair are its arms: the calls
+        // in the body of `scope`, or the blocks that stand for them in a
+        // caller.
+        let arms = l.scope_marks && ex.n == PULSE_ARMS && (ex.b == SCOPED_PAIR || l.scope_body);
         for i in 0..ex.n {
+            if arms {
+                scope_mark(
+                    inout l,
+                    if i == 0 {
+                        SCOPE_FORK_BEGIN
+                    } else {
+                        SCOPE_FORK_MID
+                    },
+                    ex,
+                );
+            }
             let value = expr(inout l, l.ast.x(add(ex.a, i)));
             values.push(value);
+        }
+        if arms {
+            scope_mark(inout l, SCOPE_FORK_END, ex);
         }
         let ops_start = l.operands.len();
         put(inout l, ex.n, Tag::Raw);
@@ -8275,6 +8310,18 @@ fn scalar_region_roundtrip(in l: L, ex: Ex) -> Option[u64] {
     Option::Some(value)
 }
 
+// A mark of the native thread split: a call without arguments that the code
+// generator reads (@vesper/codegen-scalar `INST_FORK_MARK`).
+fn scope_mark(inout l: L, name: Str, pair: Ex) {
+    let marker = intern(inout l.ctx, name);
+    let at = l.operands.len();
+    put(inout l, w(marker), Tag::Name);
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 0, Tag::OptName);
+    let _mark = emit_at(inout l, Op::Call, at, pair.s0, pair.s1, l.ctx.types.unit);
+}
+
 // These verification-only calls carry the lexical boundary and capability
 // through Place IR. Calls to Region operations keep their ordinary operands.
 fn region_boundary(inout l: L, marker: u32, label: u32, start: u64, end: u64) {
@@ -8450,6 +8497,7 @@ pub fn lower_fn(inout l: L, func_index: u64) {
     reset(inout l);
     let func = l.ast.function(func_index);
     l.owner = func.owner;
+    l.scope_body = l.ctx.names.has_prefix(func.name, in PULSE_SCOPE.as_bytes());
     l.fn_param_start = func.param_start;
     l.fn_param_count = func.param_count;
     l.fn_generic_start = func.generic_start;
@@ -8491,6 +8539,8 @@ fn dummy_low() -> L {
         verification_regions: false,
         native_scalar_handlers: false,
         native_scalar_regions: false,
+        scope_marks: false,
+        scope_body: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -8575,6 +8625,8 @@ fn rebuild_low(
         verification_regions,
         native_scalar_handlers,
         native_scalar_regions,
+        scope_marks,
+        scope_body,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
@@ -8656,6 +8708,8 @@ fn rebuild_low(
         verification_regions,
         native_scalar_handlers,
         native_scalar_regions,
+        scope_marks,
+        scope_body,
         native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries,

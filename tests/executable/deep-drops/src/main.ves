@@ -1,0 +1,154 @@
+//! Releases values a million levels deep. A release that took a stack frame
+//! for each level would overflow. `main` answers 0 when every value is built
+//! and released.
+
+const DEPTH: u64 = 1000000;
+const CHECK_LIST: i32 = 1;
+const CHECK_TREE: i32 = 2;
+const CHECK_FOREST: i32 = 3;
+const CHECK_SHARED: i32 = 4;
+const CHECK_INLINE: i32 = 5;
+const CHECK_WRAPPED: i32 = 6;
+
+// A list through a box.
+enum List {
+    Nil,
+    Cons(u64, Box[List]),
+}
+
+// A tree through two boxes, deep on either side.
+enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree]),
+}
+
+// Two types that hold each other.
+enum Branch {
+    Tip,
+    Fork(Box[Forest]),
+}
+
+enum Forest {
+    Bare,
+    Grove(Box[Branch], Box[Forest]),
+}
+
+// A list through a sequence of `Shared` handles, with owned data at each level.
+struct Link {
+    rest: ChunkSeq[Shared[Link]],
+    text: ChunkSeq[u64],
+}
+
+// A struct that holds its recursive field in place, beside the next box.
+struct Cell {
+    inner: List,
+    next: Box[Chain],
+}
+
+enum Chain {
+    ChainEnd,
+    ChainCell(Cell),
+}
+
+// The recursive field is in place inside a boxed struct.
+struct Layer {
+    under: Wrap,
+    values: ChunkSeq[u64],
+}
+
+enum Wrap {
+    WrapEnd,
+    WrapMore(Box[Layer]),
+}
+
+// The boxes outlive their function, so a `Region` would not release them.
+@allow(demote_alloc_to_region)
+fn list() -> u64 {
+    let mut v = Box::new(List::Nil);
+    for i in 0..DEPTH {
+        v = Box::new(List::Cons(i, v));
+    }
+    DEPTH
+}
+
+@allow(demote_alloc_to_region)
+fn tree(left: bool) -> u64 {
+    let mut v = Box::new(Tree::Leaf(0));
+    for i in 0..DEPTH {
+        v = if left {
+            Box::new(Tree::Node(v, Box::new(Tree::Leaf(i))))
+        } else {
+            Box::new(Tree::Node(Box::new(Tree::Leaf(i)), v))
+        };
+    }
+    DEPTH
+}
+
+@allow(demote_alloc_to_region)
+fn forest() -> u64 {
+    let mut v = Box::new(Forest::Bare);
+    for _ in 0..DEPTH {
+        let branch = Box::new(Branch::Fork(v));
+        v = Box::new(Forest::Grove(branch, Box::new(Forest::Bare)));
+    }
+    DEPTH
+}
+
+fn shared() -> u64 {
+    let mut head = Shared::new(Link {
+        rest: ChunkSeq::new[Shared[Link]](),
+        text: ChunkSeq::new[u64](),
+    });
+    for i in 0..DEPTH {
+        let mut rest = ChunkSeq::new[Shared[Link]]();
+        rest.push(head.clone());
+        let mut text = ChunkSeq::new[u64]();
+        text.push(i);
+        head = Shared::new(Link { rest, text });
+    }
+    Shared::strong_count(in head)
+}
+
+@allow(demote_alloc_to_region)
+fn chain() -> u64 {
+    let mut v = Box::new(Chain::ChainEnd);
+    for i in 0..DEPTH {
+        let inner = List::Cons(i, Box::new(List::Cons(i, Box::new(List::Nil))));
+        v = Box::new(Chain::ChainCell(Cell { inner, next: v }));
+    }
+    DEPTH
+}
+
+@allow(demote_alloc_to_region)
+fn wrapped() -> u64 {
+    let mut v = Box::new(Wrap::WrapEnd);
+    for i in 0..DEPTH {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(i);
+        let Box(under) = v;
+        v = Box::new(Wrap::WrapMore(Box::new(Layer { under, values })));
+    }
+    DEPTH
+}
+
+pub fn main() -> i32 {
+    if list() != DEPTH {
+        return CHECK_LIST;
+    }
+    if tree(true) != DEPTH || tree(false) != DEPTH {
+        return CHECK_TREE;
+    }
+    if forest() != DEPTH {
+        return CHECK_FOREST;
+    }
+    if shared() != 1 {
+        return CHECK_SHARED;
+    }
+    if chain() != DEPTH {
+        return CHECK_INLINE;
+    }
+    if wrapped() != DEPTH {
+        return CHECK_WRAPPED;
+    }
+    0
+}

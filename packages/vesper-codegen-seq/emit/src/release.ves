@@ -1,0 +1,330 @@
+// The worklist that releases a type that holds itself in constant stack.
+//
+// Its release function `f(value, list)` releases what `value` holds in place
+// and, instead of calling on into another heap block, pushes what is left to
+// do there: `(function, value, block)`, which runs `function(value, list)` and
+// then `vesper_box_free(block)`. The function or the block may be zero.
+// Entries run last first, so a block pushed ahead of its contents is freed
+// after them. `__vesper_release(function, value)` owns the list and runs it.
+
+use @vesper/cranelift-native::api::{
+    Builder,
+    FuncId,
+    Module,
+    SigId,
+    Value,
+    append_block_params_for_function_params,
+    block_of_word,
+    block_param,
+    builder_new,
+    call_conv_default,
+    cc_eq,
+    cc_ne,
+    create_block,
+    create_stack_slot,
+    declare_function,
+    define_function,
+    import_function,
+    import_signature,
+    ins_brif0,
+    ins_call,
+    ins_call_indirect,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_imul_imm,
+    ins_jump0,
+    ins_load,
+    ins_return,
+    ins_stack_addr,
+    ins_store,
+    ins_trap,
+    inst_result,
+    linkage_import,
+    linkage_local,
+    linkage_preemptible,
+    mem_trusted,
+    module_jit,
+    module_kind,
+    seal_all_blocks,
+    sig_new,
+    sig_param,
+    sig_return,
+    switch_to_block,
+    trap_user,
+    ty_i64,
+    vals1,
+    vals2,
+    vals3,
+};
+use self::common::{PLAIN, runtime_call};
+
+// The list: the entries' address, their count and capacity, then room for the
+// first entries, which a shallow value never outgrows.
+const LIST_ITEMS: i32 = 0;
+const LIST_LEN: i32 = 8;
+const LIST_CAP: i32 = 16;
+const LIST_INLINE: i64 = 24;
+const INLINE_ENTRIES: i64 = 16;
+const ENTRY_FUNCTION: i32 = 0;
+const ENTRY_VALUE: i32 = 8;
+const ENTRY_BLOCK: i32 = 16;
+const ENTRY_BYTES: i64 = 24;
+const WORD_ALIGN_SHIFT: u32 = 3;
+// The status and trap code of an allocation that fails, as `vesper_box_alloc`.
+const OOM_STATUS: i64 = 72;
+const OOM_TRAP: u32 = 72;
+
+const DRAIN_SYMBOL: Str = "__vesper_release";
+const PUSH_SYMBOL: Str = "__vesper_release_push";
+const SEQ_SYMBOL: Str = "__vesper_release_seq";
+const SEQ_FREE_SYMBOL: Str = "vesper_seq_free";
+
+// The signature of a release function of the list: two words, no result.
+pub fn release_signature(inout m.{config.cc, raw}: Module) -> SigId {
+    words_signature(inout m, 2, false)
+}
+
+fn words_signature(inout m.{config.cc, raw}: Module, params: u64, result: bool) -> SigId {
+    let sig = sig_new(inout m, call_conv_default());
+    for _ in 0..params {
+        sig_param(inout m, sig, ty_i64());
+    }
+    if result {
+        sig_return(inout m, sig, ty_i64());
+    }
+    sig
+}
+
+fn release_linkage(in m: Module) -> u32 {
+    if module_kind(in m) == module_jit() {
+        linkage_preemptible()
+    } else {
+        linkage_local()
+    }
+}
+
+fn import_libc(
+    inout m.{config.cc, raw}: Module,
+    in name: Str,
+    params: u64,
+    result: bool,
+) -> FuncId {
+    let sig = words_signature(inout m, params, result);
+    declare_function(inout m, in name.as_bytes(), linkage_import(), sig)
+}
+
+fn call0(inout b.{raw}: Builder, in m: Module, f: FuncId, in args: Slice[u32]) {
+    let fref = import_function(inout b, in m, f);
+    ins_call(inout b, fref, in args);
+}
+
+fn call_value(inout b.{raw}: Builder, in m: Module, f: FuncId, in args: Slice[u32]) -> Value {
+    let fref = import_function(inout b, in m, f);
+    ins_call(inout b, fref, in args);
+    inst_result(inout b, 0)
+}
+
+fn entry_builder(in m: Module, sig: SigId) -> Option[Builder] {
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    Option::Some(b)
+}
+
+fn param(inout b.{raw}: Builder, i: u32) -> Value {
+    block_param(inout b, block_of_word(0), i)
+}
+
+fn finish_release(inout m: Module, id: FuncId, sink b: Builder) {
+    let mut b = b;
+    let none = ChunkSeq::new[u32]();
+    ins_return(inout b, in none.as_slice());
+    seal_all_blocks(inout b);
+    let _ = define_function(inout m, id, sink b);
+}
+
+// `__vesper_release_push(list, function, value, block)`.
+pub fn release_push_function(inout m: Module) -> Option[FuncId] {
+    if let Option::Some(id) = m.get_function(in PUSH_SYMBOL.as_bytes()) {
+        return Option::Some(id);
+    }
+    let sig = words_signature(inout m, 4, false);
+    let malloc = import_libc(inout m, in "malloc", 1, true);
+    let memcpy = import_libc(inout m, in "memcpy", 3, true);
+    let free = import_libc(inout m, in "free", 1, false);
+    let exit_fn = import_libc(inout m, in "exit", 1, false);
+    let linkage = release_linkage(in m);
+    let id = declare_function(inout m, in PUSH_SYMBOL.as_bytes(), linkage, sig);
+    let mut b = match entry_builder(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let list = param(inout b, 0);
+    let function = param(inout b, 1);
+    let value = param(inout b, 2);
+    let block = param(inout b, 3);
+    let grow = create_block(inout b);
+    let oom = create_block(inout b);
+    let grown = create_block(inout b);
+    let discard = create_block(inout b);
+    let keep = create_block(inout b);
+    let store = create_block(inout b);
+    let len = ins_load(inout b, ty_i64(), PLAIN, list, LIST_LEN);
+    let cap = ins_load(inout b, ty_i64(), PLAIN, list, LIST_CAP);
+    let full = ins_icmp(inout b, cc_eq(), len, cap);
+    ins_brif0(inout b, full, grow, store);
+
+    switch_to_block(inout b, grow);
+    let wider = ins_imul_imm(inout b, len, 2);
+    let bytes = ins_imul_imm(inout b, wider, ENTRY_BYTES);
+    let bytes_args = vals1(bytes);
+    let fresh = call_value(inout b, in m, malloc, in bytes_args.as_slice());
+    let missing = ins_icmp_imm(inout b, cc_eq(), fresh, 0);
+    ins_brif0(inout b, missing, oom, grown);
+
+    switch_to_block(inout b, oom);
+    let status = ins_iconst(inout b, ty_i64(), OOM_STATUS);
+    let status_args = vals1(status);
+    call0(inout b, in m, exit_fn, in status_args.as_slice());
+    ins_trap(inout b, trap_user(OOM_TRAP));
+
+    switch_to_block(inout b, grown);
+    let old = ins_load(inout b, ty_i64(), PLAIN, list, LIST_ITEMS);
+    let used = ins_imul_imm(inout b, len, ENTRY_BYTES);
+    let copy = vals3(fresh, old, used);
+    call0(inout b, in m, memcpy, in copy.as_slice());
+    let own = ins_iadd_imm(inout b, list, LIST_INLINE);
+    let allocated = ins_icmp(inout b, cc_ne(), old, own);
+    ins_brif0(inout b, allocated, discard, keep);
+
+    switch_to_block(inout b, discard);
+    let old_args = vals1(old);
+    call0(inout b, in m, free, in old_args.as_slice());
+    ins_jump0(inout b, keep);
+
+    switch_to_block(inout b, keep);
+    ins_store(inout b, mem_trusted(), fresh, list, LIST_ITEMS);
+    ins_store(inout b, mem_trusted(), wider, list, LIST_CAP);
+    ins_jump0(inout b, store);
+
+    switch_to_block(inout b, store);
+    let items = ins_load(inout b, ty_i64(), PLAIN, list, LIST_ITEMS);
+    let offset = ins_imul_imm(inout b, len, ENTRY_BYTES);
+    let slot = ins_iadd(inout b, items, offset);
+    ins_store(inout b, mem_trusted(), function, slot, ENTRY_FUNCTION);
+    ins_store(inout b, mem_trusted(), value, slot, ENTRY_VALUE);
+    ins_store(inout b, mem_trusted(), block, slot, ENTRY_BLOCK);
+    let next = ins_iadd_imm(inout b, len, 1);
+    ins_store(inout b, mem_trusted(), next, list, LIST_LEN);
+    finish_release(inout m, id, sink b);
+    Option::Some(id)
+}
+
+// `__vesper_release(function, value)`: run `function(value, list)` over a
+// list in its own frame, then run the list until it is empty. `box_free`
+// frees the entries' blocks, when the module has a box runtime.
+pub fn release_drain_function(inout m: Module, box_free: Option[FuncId]) -> Option[FuncId] {
+    if let Option::Some(id) = m.get_function(in DRAIN_SYMBOL.as_bytes()) {
+        return Option::Some(id);
+    }
+    let sig = words_signature(inout m, 2, false);
+    let free = import_libc(inout m, in "free", 1, false);
+    let linkage = release_linkage(in m);
+    let id = declare_function(inout m, in DRAIN_SYMBOL.as_bytes(), linkage, sig);
+    let mut b = match entry_builder(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let first = param(inout b, 0);
+    let value = param(inout b, 1);
+    let bytes = wrapping_u32(widen_i64(LIST_INLINE +% INLINE_ENTRIES *% ENTRY_BYTES));
+    let slot = create_stack_slot(inout b, bytes, WORD_ALIGN_SHIFT);
+    let list = ins_stack_addr(inout b, ty_i64(), slot, 0);
+    let own = ins_iadd_imm(inout b, list, LIST_INLINE);
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    let cap = ins_iconst(inout b, ty_i64(), INLINE_ENTRIES);
+    ins_store(inout b, mem_trusted(), own, list, LIST_ITEMS);
+    ins_store(inout b, mem_trusted(), zero, list, LIST_LEN);
+    ins_store(inout b, mem_trusted(), cap, list, LIST_CAP);
+    let signature = release_signature(inout m);
+    let called = import_signature(inout b, in m, signature);
+    let first_args = vals2(value, list);
+    ins_call_indirect(inout b, called, first, in first_args.as_slice());
+    let head = create_block(inout b);
+    let take = create_block(inout b);
+    let run = create_block(inout b);
+    let release = create_block(inout b);
+    let done = create_block(inout b);
+    let discard = create_block(inout b);
+    let ret = create_block(inout b);
+    ins_jump0(inout b, head);
+
+    switch_to_block(inout b, head);
+    let len = ins_load(inout b, ty_i64(), PLAIN, list, LIST_LEN);
+    ins_brif0(inout b, len, take, done);
+
+    switch_to_block(inout b, take);
+    let last = ins_iadd_imm(inout b, len, -1);
+    ins_store(inout b, mem_trusted(), last, list, LIST_LEN);
+    let items = ins_load(inout b, ty_i64(), PLAIN, list, LIST_ITEMS);
+    let offset = ins_imul_imm(inout b, last, ENTRY_BYTES);
+    let entry = ins_iadd(inout b, items, offset);
+    // The call below may overwrite the entry, so all of it is read first.
+    let function = ins_load(inout b, ty_i64(), PLAIN, entry, ENTRY_FUNCTION);
+    let held = ins_load(inout b, ty_i64(), PLAIN, entry, ENTRY_VALUE);
+    let block = ins_load(inout b, ty_i64(), PLAIN, entry, ENTRY_BLOCK);
+    ins_brif0(inout b, function, run, release);
+
+    switch_to_block(inout b, run);
+    let held_args = vals2(held, list);
+    ins_call_indirect(inout b, called, function, in held_args.as_slice());
+    ins_jump0(inout b, release);
+
+    switch_to_block(inout b, release);
+    if let Option::Some(f) = box_free {
+        let block_args = vals1(block);
+        call0(inout b, in m, f, in block_args.as_slice());
+    }
+    ins_jump0(inout b, head);
+
+    switch_to_block(inout b, done);
+    let kept = ins_load(inout b, ty_i64(), PLAIN, list, LIST_ITEMS);
+    let grown = ins_icmp(inout b, cc_ne(), kept, own);
+    ins_brif0(inout b, grown, discard, ret);
+
+    switch_to_block(inout b, discard);
+    let kept_args = vals1(kept);
+    call0(inout b, in m, free, in kept_args.as_slice());
+    ins_jump0(inout b, ret);
+
+    switch_to_block(inout b, ret);
+    finish_release(inout m, id, sink b);
+    Option::Some(id)
+}
+
+// `__vesper_release_seq(handle, list)`: the entry that frees a sequence once
+// its elements have been released.
+pub fn release_seq_function(inout m: Module) -> Option[FuncId] {
+    if let Option::Some(id) = m.get_function(in SEQ_SYMBOL.as_bytes()) {
+        return Option::Some(id);
+    }
+    let sig = words_signature(inout m, 2, false);
+    let linkage = release_linkage(in m);
+    let id = declare_function(inout m, in SEQ_SYMBOL.as_bytes(), linkage, sig);
+    let mut b = match entry_builder(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let handle = param(inout b, 0);
+    let args = vals1(handle);
+    let _ = runtime_call(inout b, inout m, in SEQ_FREE_SYMBOL, in args.as_slice());
+    finish_release(inout m, id, sink b);
+    Option::Some(id)
+}

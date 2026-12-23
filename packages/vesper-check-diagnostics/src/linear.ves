@@ -55,6 +55,14 @@ use @vesper/check-core-typing::moves::{moves_exact, moves_find, moves_len, moves
 use @vesper/check-core-typing::opfacts::place_base;
 use @vesper/check-core-typing::regions::{region_declared, watermark_label};
 use @vesper/check-core-typing::vectors::is_isa_profile_handler;
+use @vesper/check-data::drain::{
+    FILL_EMPTY,
+    FILL_UNKNOWN,
+    SEQ_FINISH_OPERATION,
+    fill_popped,
+    fill_pushed,
+    join_fill,
+};
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD,
     OUT_INITIALIZE,
@@ -174,6 +182,8 @@ pub const SEQ_PUSH: Str = "push";
 pub const SEQ_POP: Str = "pop";
 pub const SEQ_TRY_GET: Str = "try_get";
 pub const SEQ_LEN: Str = "len";
+// The `Option` constructor a drained `pop` answers.
+const NONE_CONSTRUCTOR: Str = "None";
 // Builtin sequence constructors, which cannot abort.
 pub const SEQ_NEW: Str = "ChunkSeq::new";
 pub const SEQ_WITH_CAPACITY: Str = "ChunkSeq::with_capacity";
@@ -198,6 +208,8 @@ copy struct Bound {
     // The use that moved the binding (valid once `consumed`).
     moved_start: u64,
     moved_end: u64,
+    // The bound on a sequence binding's elements (`@vesper/check-data::drain`).
+    fill: u64,
 }
 
 // What a `FailUnwind` reports: an abortable effect over a live linear
@@ -256,6 +268,8 @@ pub const FINDING_SLICE_OVERLAP: u8 = 24;
 pub const FINDING_LENT_WRITE: u8 = 25;
 pub const FINDING_LENT_MOVE: u8 = 26;
 pub const FINDING_LENT_USE: u8 = 27;
+// `ChunkSeq::finish` on a sequence of linear values that may not be drained.
+pub const FINDING_UNDRAINED: u8 = 28;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -1004,6 +1018,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
             end: 0,
             moved_start: 0,
             moved_end: 0,
+            fill: FILL_UNKNOWN,
         },
     }
 }
@@ -1067,6 +1082,156 @@ fn holds_linear(in st: Proof) -> bool {
         }
     }
     false
+}
+
+// The bound on the elements of the sequence binding `name`.
+fn fill_of(in st: Proof, name: u32) -> u64 {
+    bound_at(in st, find(in st, name)).fill
+}
+
+fn set_fill(inout st: Proof, name: u32, fill: u64) {
+    let i = find(in st, name);
+    if i != NONE64 {
+        let mut b = bound_at(in st, i);
+        b.fill = fill;
+        set_bound(inout st, i, b);
+    }
+}
+
+// Forgets the bounds of the bindings named between `start` and `end`: a loop
+// iteration, an aborted handled body or a closure may have filled them.
+fn forget_fills(in ck: Ck, inout st: Proof, start: u64, end: u64) {
+    for i in 0..st.binds.len() {
+        let mut b = bound_at(in st, i);
+        if b.fill != FILL_UNKNOWN && names_binding_inside(in ck, b.name, NONE64, start, end) {
+            b.fill = FILL_UNKNOWN;
+            set_bound(inout st, i, b);
+        }
+    }
+}
+
+// The bound of a sequence value: a new one is empty and a moved binding keeps
+// its own.
+fn sequence_fill(in ck: Ck, in st: Proof, e: u32) -> u64 {
+    let value = ck.ex(e);
+    if value.kind == E_NAME && value.y == 0 {
+        return fill_of(in st, value.x);
+    }
+    if value.kind == E_CALL {
+        let callee = ck.ex(value.x);
+        if callee.kind == E_NAME
+            && (name_is(in ck, callee.x, SEQ_NEW) || name_is(in ck, callee.x, SEQ_WITH_CAPACITY))
+        {
+            return FILL_EMPTY;
+        }
+    }
+    FILL_UNKNOWN
+}
+
+// The binding `x` of a call `x.method()` without arguments, else NONE32.
+fn bare_method_receiver(in ck: Ck, e: u32, method: Str) -> u32 {
+    let call = ck.ex(e);
+    if call.kind != E_CALL || call.n != 0 {
+        return NONE32;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_FIELD || !is_method(in ck, callee.y, method) {
+        return NONE32;
+    }
+    let receiver = ck.ex(callee.x);
+    if receiver.kind == E_NAME && receiver.y == 0 {
+        receiver.x
+    } else {
+        NONE32
+    }
+}
+
+// Whether `pat` is `Option::None`.
+fn is_none_pattern(in ck: Ck, pat: u32) -> bool {
+    let p = ck.pats.pat(pat);
+    p.kind == PAT_CTOR && p.kid_count == 0 && name_is(in ck, p.name, NONE_CONSTRUCTOR)
+}
+
+// The sequence a condition shows to be empty (`s.is_empty()` or
+// `s.len() == 0`), else NONE32.
+fn emptiness_test(in ck: Ck, e: u32) -> u32 {
+    let test = ck.ex(e);
+    if test.kind != E_BINARY {
+        return bare_method_receiver(in ck, e, SEQUENCE_IS_EMPTY);
+    }
+    if test.y != BINARY_EQ {
+        return NONE32;
+    }
+    let zero = ck.ex(test.z);
+    if zero.kind != E_INT || zero.mag != 0 || zero.hi != 0 {
+        return NONE32;
+    }
+    bare_method_receiver(in ck, test.x, SEQ_LEN)
+}
+
+// The bound of a method receiver after the call: a push adds an element, a
+// pop takes one and any other call that may write it leaves it unknown.
+fn note_receiver_fill(in ck: Ck, inout st: Proof, callee: Ex, pass: u8) {
+    let receiver = ck.ex(callee.x);
+    let written = place_root(in ck, callee.x);
+    // An element view (`try_get_mut`) leaves the count as it is.
+    if written == NONE32 || is_method(in ck, callee.y, TRY_GET_MUT) {
+        return;
+    }
+    let direct = receiver.kind == E_NAME && receiver.y == 0;
+    if direct && is_method(in ck, callee.y, SEQ_PUSH) {
+        let fill = fill_pushed(fill_of(in st, written));
+        set_fill(inout st, written, fill);
+    } else if direct && is_method(in ck, callee.y, SEQ_POP) {
+        let fill = fill_popped(fill_of(in st, written));
+        set_fill(inout st, written, fill);
+    } else if pass == P_INOUT {
+        set_fill(inout st, written, FILL_UNKNOWN);
+    }
+}
+
+// `ChunkSeq::finish` raises unless its sequence is drained, which would drop
+// the linear values it holds: the sequence must be known to be empty here.
+fn check_finish(in ck: Ck, inout st: Proof, ex: Ex) {
+    let callee = ck.ex(ex.x);
+    if ex.n != 1 || callee.kind != E_NAME || !name_is(in ck, callee.x, SEQ_FINISH_OPERATION) {
+        return;
+    }
+    let arg = match ck.args.try_get(widen_u64(ex.a)) {
+        Option::Some(a) => a,
+        Option::None => return,
+    };
+    if lin_of(in ck, st.scope, ex_type(in ck, arg.expr)) != LIN_YES {
+        return;
+    }
+    let value = ck.ex(arg.expr);
+    let name = if value.kind == E_NAME && value.y == 0 {
+        value.x
+    } else {
+        NONE32
+    };
+    if name != NONE32 && fill_of(in st, name) == FILL_EMPTY {
+        return;
+    }
+    let held = bound_at(
+        in st,
+        if name == NONE32 {
+            NONE64
+        } else {
+            find(in st, name)
+        },
+    );
+    st.unwinds.push(FailUnwind {
+        kind: FINDING_UNDRAINED,
+        effect: NONE32,
+        start: value.start,
+        end: value.end,
+        name,
+        binding_start: held.start,
+        binding_end: held.end,
+        use_start: 0,
+        use_end: 0,
+    });
 }
 
 // Whether the binding still owes its consumption.
@@ -1515,6 +1680,7 @@ fn join(
                 b.moved_start
             },
             moved_end: if a.consumed { a.moved_end } else { b.moved_end },
+            fill: join_fill(a.fill, b.fill),
         });
     }
     // Rust joins the bindings in lexical name order.
@@ -2303,6 +2469,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         region_call(inout ck, inout st, ex, callee);
         return;
     }
+    check_finish(in ck, inout st, ex);
     // The callee's `fns` index, or a function type's, for the passes.
     let mut f = NONE32;
     let mut fn_ty = NONE32;
@@ -2417,8 +2584,14 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             }
             walk(inout ck, inout st, callee.x, false);
         } else {
-            walk(inout ck, inout st, callee.x, pass == P_SINK);
+            // A linear temporary cannot be borrowed: core typing reports it
+            // (E0302), so only what the temporary moves is followed.
+            let receiver = ck.ex(callee.x);
+            let temporary = (receiver.kind == E_STRUCT || receiver.kind == E_CALL)
+                && lin_of(in ck, st.scope, receiver_ty) == LIN_YES;
+            walk(inout ck, inout st, callee.x, pass == P_SINK || temporary);
         }
+        note_receiver_fill(in ck, inout st, callee, pass);
         if f != NONE32 {
             effectful = abortable_call(in ck, f);
         } else if !reported
@@ -2561,6 +2734,12 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             walk(inout ck, inout st, arg.expr, false);
         } else {
             walk(inout ck, inout st, arg.expr, pass == P_SINK);
+        }
+        if pass == P_INOUT {
+            let root = place_root(in ck, arg.expr);
+            if root != NONE32 {
+                set_fill(inout st, root, FILL_UNKNOWN);
+            }
         }
         st.args = prior_args;
     }
@@ -2805,6 +2984,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             end: x.end,
             moved_start: 0,
             moved_end: 0,
+            fill: FILL_UNKNOWN,
         });
     } else if p.kind == PAT_TUPLE {
         let node = ck.ctx.types.node(ty);
@@ -2887,7 +3067,13 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
                 st.ok = false;
             }
             let next = st.binds.len();
+            let fill = sequence_fill(in ck, in st, s.value);
             bind_pattern(inout ck, inout st, s.pat, ty, true, true);
+            if ck.pats.pat(s.pat).kind == PAT_BIND && next < st.binds.len() {
+                let mut b = bound_at(in st, next);
+                b.fill = fill;
+                set_bound(inout st, next, b);
+            }
             // A direct scalar let stores a copy, including a read from a
             // borrowed scalar. Destructured patterns may bind element views.
             if known_scalar(in ck, ty) {
@@ -2929,6 +3115,10 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     let saved_branch_floor = st.branch_floor;
     st.branch_floor = start.len();
     st.branches = st.branches +% 1;
+    let empty = emptiness_test(in ck, ex.x);
+    if empty != NONE32 {
+        set_fill(inout st, empty, FILL_EMPTY);
+    }
     walk(inout ck, inout st, ex.y, true);
     let left = copy_binds(in st.binds.as_slice());
     st.binds = copy_binds(in start.as_slice());
@@ -3065,6 +3255,8 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
             && mode_at(in ck, scrutinee_ty, st.scope) != TyMode::Copy);
     walk(inout ck, inout st, ex.x, !borrowed);
     let view = views_element(in ck, scrutinee);
+    // The `None` arm of `match s.pop()` leaves `s` drained.
+    let popped = bare_method_receiver(in ck, ex.x, SEQ_POP);
     let original = copy_binds(in st.binds.as_slice());
     let floor = original.len();
     let saved_branch_floor = st.branch_floor;
@@ -3084,6 +3276,9 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed && !view);
         if known_scalar(in ck, scrutinee_ty) {
             mark_copy(in ck, inout st, arm.pat, next);
+        }
+        if popped != NONE32 && is_none_pattern(in ck, arm.pat) {
+            set_fill(inout st, popped, FILL_EMPTY);
         }
         st.branches = st.branches +% 1;
         // The synthetic if and its empty else have no type. Check the
@@ -3159,6 +3354,7 @@ fn loop_body(
     let saved_exited = st.loop_exited;
     let saved_linear_result = st.loop_linear_result;
     let saved = st.binds.len();
+    forget_fills(in ck, inout st, ex.start, ex.end);
     st.loop_floor = saved;
     let saved_args = st.loop_args;
     let saved_barred = st.loop_barred;
@@ -3430,7 +3626,7 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     }
 }
 
-// Whether the closure at `ex` has a jump or handler of its own, or a
+// Whether the closure at `ex` has a `return`, `?` or handler of its own, or a
 // parameter that shadows a binding of the function.
 fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
     for i in 0..ck.exs.len() {
@@ -3439,7 +3635,7 @@ fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
             continue;
         }
         let k = inner.kind;
-        if k == E_RETURN || k == E_BREAK || k == E_CONTINUE || k == E_TRY || k == E_HANDLE {
+        if k == E_RETURN || k == E_TRY || k == E_HANDLE {
             return true;
         }
     }
@@ -3813,6 +4009,9 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_floor.truncate(depth);
     st.frame_id.truncate(depth);
     kept_report(in ck, inout st, id);
+    // A clause may run, and the handle may finish, with the body cut short.
+    let body = ck.ex(ex.x);
+    forget_fills(in ck, inout st, body.start, body.end);
     // No jump leaves a clause.
     st.loop_floor = NONE64;
     st.loop_linear_result = false;
@@ -4055,6 +4254,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             part_write(in ck, inout st, ex.x);
             walk(inout ck, inout st, ex.x, false);
         }
+        if k == E_ASSIGN && target.kind == E_NAME && target.y == 0 {
+            let fill = sequence_fill(in ck, in st, ex.z);
+            set_fill(inout st, target.x, fill);
+        }
     } else if k == E_RANGE {
         walk(inout ck, inout st, ex.x, true);
         walk(inout ck, inout st, ex.z, true);
@@ -4117,6 +4320,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             handle(inout ck, inout st, ex);
         }
     } else if k == E_CLOSURE {
+        forget_fills(in ck, inout st, ex.start, ex.end);
         if linear_forwarder(in ck, in st, ex, ty) {
             walk(inout ck, inout st, ex.x, true);
         } else {
@@ -4500,6 +4704,7 @@ fn proof_run(
             end: p.end,
             moved_start: 0,
             moved_end: 0,
+            fill: FILL_UNKNOWN,
         });
     }
     // An expression of the function outside its body.

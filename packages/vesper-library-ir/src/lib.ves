@@ -50,7 +50,7 @@ use @vesper/place-ir::{
     read_program,
     read_program_sized,
 };
-use self::drops::{DropStatus, elaborate_drops};
+use self::drops::{DropStatus, elaborate_drops, program_holds_box};
 use self::facts::fact_names;
 use self::inline::{
     ApplyAt,
@@ -260,8 +260,8 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
 // hoisting. Each answers the calls input it ends with, which the next one
 // reads; their composition answers `All`'s bytes, since a calls input reads
 // back as the state it was written from (`compact` relies on that too). A
-// `Box` world's whole pipeline runs in `Optimize`; the later segments
-// answer their input as it is.
+// program that holds a box runs its whole pipeline in `Optimize`; the later
+// segments answer their input as it is.
 pub enum Walk: _ {
     All = 0,
     Optimize = 1,
@@ -407,9 +407,9 @@ fn library_walk_segment_holed(
         p.fns.truncate(kept);
     }
     let state_words = input.len() / WORD_BYTES;
-    // A `Box` world runs the whole pipeline as it is: its drops come
-    // between token threading and hoisting, and are not compacted.
-    if c.world.boxes_active() {
+    // A program that holds a box runs the whole pipeline as it is: its drops
+    // come between token threading and hoisting, and are not compacted.
+    if program_holds_box(in p, inout c.names, inout c.types, in c.world) {
         if segment == Walk::Inline || segment == Walk::Hoist {
             let mut same: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](input.len());
             same.extend(in input);
@@ -581,7 +581,7 @@ fn thread_budgeted(
 // whose inliner and pipeline state do not fit in one (#2931):
 // `library_inline_input` reads the `Walk::Optimize` calls input and
 // answers the inliner's input (empty when the pipeline does not inline:
-// not optimized, or a `Box` world, whose pipeline ran whole);
+// not optimized, or a program that holds a box, whose pipeline ran whole);
 // `library_inline_words` runs the inliner over it and answers its words as
 // little-endian bytes; `library_inline_apply` reads the calls input again
 // and applies them, answering what `Walk::Inline` answers.
@@ -590,7 +590,7 @@ pub fn library_inline_input(in input: Slice[u8], optimize: bool) -> ChunkSeq[u8]
     let mut c = read_ctx(inout r, in input);
     let mut p = read_program(inout r, in input, in c);
     let calls = read_calls(inout r, in input, in c);
-    if !optimize || c.world.boxes_active() {
+    if !optimize || program_holds_box(in p, inout c.names, inout c.types, in c.world) {
         return ChunkSeq::new[u8]();
     }
     inline_input_bytes(in p, inout c.names, inout c.types, in c.world, in calls)
@@ -632,13 +632,13 @@ pub fn library_inline_apply_words(
 ) -> (u64, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
-    let c0 = read_ctx(inout r, in input);
+    let mut c0 = read_ctx(inout r, in input);
     let program_start = r.pos;
     let mut p = read_program(inout r, in input, in c0);
     let program_end = r.pos;
     let mut calls = read_calls(inout r, in input, in c0);
     let read_bytes = stage2_heap_mark() -% base;
-    if !optimize || c0.world.boxes_active() {
+    if !optimize || program_holds_box(in p, inout c0.names, inout c0.types, in c0.world) {
         return (Status::Ok, ChunkSeq::new[u64]());
     }
     // The context and calls section are already present in the parked input.
@@ -703,11 +703,11 @@ pub fn library_inline_apply_words(
 fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u64) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
-    let c0 = read_ctx(inout r, in input);
+    let mut c0 = read_ctx(inout r, in input);
     let p0 = read_program_sized(inout r, in input, in c0);
     let calls0 = read_calls(inout r, in input, in c0);
     let rest = r.pos;
-    if c0.world.boxes_active() {
+    if program_holds_box(in p0, inout c0.names, inout c0.types, in c0.world) {
         let mut same: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](input.len());
         same.extend(in input);
         return (Status::Ok, same, rest);

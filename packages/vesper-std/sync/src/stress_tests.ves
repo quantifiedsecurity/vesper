@@ -28,20 +28,6 @@ const RING_ITEMS: u32 = 200;
 const FOUR_WORKERS: u64 = 4;
 
 test {
-    // Run four closures concurrently via nested `Pulse::scope` and combine their booleans.
-    fn scope4[e: eff](
-        in a: fn() -> bool eff [e],
-        in b: fn() -> bool eff [e],
-        in c: fn() -> bool eff [e],
-        in d: fn() -> bool eff [e],
-    ) -> bool eff [e] {
-        let ((r1, r2), (r3, r4)) = Pulse::scope(
-            || Pulse::scope(in a, in b),
-            || Pulse::scope(in c, in d),
-        );
-        r1 && r2 && r3 && r4
-    }
-
     // 1. RawMutex contention stress: 4 workers x STRESS_ITERS critical sections.
     // Verifies mutual exclusion (no lost non-atomic read-modify-write steps)
     // and clean unlock across `holding_lock`.
@@ -65,20 +51,27 @@ test {
         ok
     }
 
+    fn stress_raw_mutex_four_workers_body() -> bool eff [Park] {
+        let lock = RawMutex::new();
+        let counter = Atomic::new(0u64);
+        let in_cs = Atomic::new(0u32);
+        let ((r1, r2), (r3, r4)) = Pulse::scope(
+            || Pulse::scope(
+                || mutex_worker(in lock, in counter, in in_cs),
+                || mutex_worker(in lock, in counter, in in_cs),
+            ),
+            || Pulse::scope(
+                || mutex_worker(in lock, in counter, in in_cs),
+                || mutex_worker(in lock, in counter, in in_cs),
+            ),
+        );
+        let workers_ok = r1 && r2 && r3 && r4;
+        let expected = wrapping_mul(FOUR_WORKERS, STRESS_ITERS);
+        workers_ok && counter.load(MemoryOrder::SeqCst) == expected && !lock.is_locked()
+    }
+
     fn test_stress_raw_mutex_four_workers() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let lock = RawMutex::new();
-            let counter = Atomic::new(0u64);
-            let in_cs = Atomic::new(0u32);
-            let workers_ok = scope4(
-                || mutex_worker(in lock, in counter, in in_cs),
-                || mutex_worker(in lock, in counter, in in_cs),
-                || mutex_worker(in lock, in counter, in in_cs),
-                || mutex_worker(in lock, in counter, in in_cs),
-            );
-            let expected = wrapping_mul(FOUR_WORKERS, STRESS_ITERS);
-            workers_ok && counter.load(MemoryOrder::SeqCst) == expected && !lock.is_locked()
-        })
+        run_with_os_park(|| stress_raw_mutex_four_workers_body())
     }
 
     // 2. RawRwLock stress: 2 readers + 2 writers (with atomic `downgrade`).
@@ -139,24 +132,31 @@ test {
         ok
     }
 
+    fn stress_rwlock_readers_writers_and_downgrade_body() -> bool eff [Park] {
+        let rw = RawRwLock::new();
+        let active_writers = Atomic::new(0u32);
+        let active_readers = Atomic::new(0u32);
+        let writes = Atomic::new(0u64);
+        let ((r1, r2), (r3, r4)) = Pulse::scope(
+            || Pulse::scope(
+                || rw_reader_worker(in rw, in active_writers, in active_readers),
+                || rw_reader_worker(in rw, in active_writers, in active_readers),
+            ),
+            || Pulse::scope(
+                || rw_writer_worker(in rw, in active_writers, in active_readers, in writes),
+                || rw_writer_worker(in rw, in active_writers, in active_readers, in writes),
+            ),
+        );
+        let workers_ok = r1 && r2 && r3 && r4;
+        let expected_writes = wrapping_add(RW_ITERS, RW_ITERS);
+        workers_ok
+            && writes.load(MemoryOrder::SeqCst) == expected_writes
+            && !rw.is_write_locked()
+            && rw.active_readers() == 0u32
+    }
+
     fn test_stress_rwlock_readers_writers_and_downgrade() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let rw = RawRwLock::new();
-            let active_writers = Atomic::new(0u32);
-            let active_readers = Atomic::new(0u32);
-            let writes = Atomic::new(0u64);
-            let workers_ok = scope4(
-                || rw_reader_worker(in rw, in active_writers, in active_readers),
-                || rw_reader_worker(in rw, in active_writers, in active_readers),
-                || rw_writer_worker(in rw, in active_writers, in active_readers, in writes),
-                || rw_writer_worker(in rw, in active_writers, in active_readers, in writes),
-            );
-            let expected_writes = wrapping_add(RW_ITERS, RW_ITERS);
-            workers_ok
-                && writes.load(MemoryOrder::SeqCst) == expected_writes
-                && !rw.is_write_locked()
-                && rw.active_readers() == 0u32
-        })
+        run_with_os_park(|| stress_rwlock_readers_writers_and_downgrade_body())
     }
 
     // 3. Semaphore stress: 4 workers sharing 2 permits.
@@ -178,69 +178,76 @@ test {
         ok
     }
 
+    fn stress_semaphore_bounded_concurrency_body() -> bool eff [Park] {
+        let sem = Semaphore::new(SEM_MAX_CONCURRENCY);
+        let live = Atomic::new(0u32);
+        let ((r1, r2), (r3, r4)) = Pulse::scope(
+            || Pulse::scope(|| sem_worker(in sem, in live), || sem_worker(in sem, in live)),
+            || Pulse::scope(|| sem_worker(in sem, in live), || sem_worker(in sem, in live)),
+        );
+        let workers_ok = r1 && r2 && r3 && r4;
+        workers_ok
+            && live.load(MemoryOrder::SeqCst) == 0u32
+            && sem.available_permits() == SEM_MAX_CONCURRENCY
+    }
+
     fn test_stress_semaphore_bounded_concurrency() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let sem = Semaphore::new(SEM_MAX_CONCURRENCY);
-            let live = Atomic::new(0u32);
-            let workers_ok = scope4(
-                || sem_worker(in sem, in live),
-                || sem_worker(in sem, in live),
-                || sem_worker(in sem, in live),
-                || sem_worker(in sem, in live),
-            );
-            workers_ok
-                && live.load(MemoryOrder::SeqCst) == 0u32
-                && sem.available_permits() == SEM_MAX_CONCURRENCY
-        })
+        run_with_os_park(|| stress_semaphore_bounded_concurrency_body())
     }
 
     // 4. Condvar ping-pong / wake stress under `Pulse::scope`.
     // Uses `wait_timeout_ns` as a safety bound so single-threaded targets still
     // terminate, while multi-threaded Pulse workers exercise real futex wakes.
-    fn test_stress_condvar_notify_and_wait() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let lock = RawMutex::new();
-            let cv = Condvar::new();
-            let produced = Atomic::new(0u64);
-            let done = Atomic::new(0u32);
+    fn stress_condvar_notify_and_wait_body() -> bool eff [Park] {
+        let lock = RawMutex::new();
+        let cv = Condvar::new();
+        let produced = Atomic::new(0u64);
+        let done = Atomic::new(0u32);
 
-            let (prod_ok, cons_ok) = Pulse::scope(
-                || {
-                    let mut i: u64 = 0;
-                    while i < CV_ITERS {
-                        let ticket = lock.acquire();
-                        let _ = produced.fetch_add(1u64, MemoryOrder::SeqCst);
-                        cv.notify_one();
-                        lock.unlock(sink ticket);
-                        i = wrapping_add(i, 1);
-                    }
+        let (prod_ok, cons_ok) = Pulse::scope(
+            || {
+                let mut i: u64 = 0;
+                while i < CV_ITERS {
                     let ticket = lock.acquire();
-                    done.store(1u32, MemoryOrder::SeqCst);
-                    cv.notify_all();
+                    let _ = produced.fetch_add(1u64, MemoryOrder::SeqCst);
+                    cv.notify_one();
                     lock.unlock(sink ticket);
-                    true
-                },
-                || {
-                    let mut observed: u64 = 0;
-                    let mut spins: u64 = 0;
-                    let mut ticket = lock.acquire();
-                    while done.load(MemoryOrder::SeqCst) == 0u32 && spins < CV_ITERS {
-                        let cur = produced.load(MemoryOrder::SeqCst);
-                        if cur > observed {
-                            observed = cur;
-                        } else {
-                            let (fresh, _) = cv.wait_timeout_ns(in lock, sink ticket, CV_TIMEOUT_NS);
-                            ticket = fresh;
-                            spins = wrapping_add(spins, 1);
-                        }
+                    i = wrapping_add(i, 1);
+                }
+                let ticket = lock.acquire();
+                done.store(1u32, MemoryOrder::SeqCst);
+                cv.notify_all();
+                lock.unlock(sink ticket);
+                true
+            },
+            || {
+                let mut observed: u64 = 0;
+                let mut spins: u64 = 0;
+                // A linear ticket is not reassigned, so each round takes
+                // its own.
+                while done.load(MemoryOrder::SeqCst) == 0u32 && spins < CV_ITERS {
+                    let ticket = lock.acquire();
+                    let cur = produced.load(MemoryOrder::SeqCst);
+                    if cur > observed {
+                        observed = cur;
+                        lock.unlock(sink ticket);
+                    } else if done.load(MemoryOrder::SeqCst) == 0u32 {
+                        let (fresh, _) = cv.wait_timeout_ns(in lock, sink ticket, CV_TIMEOUT_NS);
+                        lock.unlock(sink fresh);
+                        spins = wrapping_add(spins, 1);
+                    } else {
+                        lock.unlock(sink ticket);
                     }
-                    let final_seen = produced.load(MemoryOrder::SeqCst);
-                    lock.unlock(sink ticket);
-                    final_seen == CV_ITERS
-                },
-            );
-            prod_ok && cons_ok && !lock.is_locked()
-        })
+                }
+                let final_seen = produced.load(MemoryOrder::SeqCst);
+                final_seen == CV_ITERS
+            },
+        );
+        prod_ok && cons_ok && !lock.is_locked()
+    }
+
+    fn test_stress_condvar_notify_and_wait() -> bool eff [Ffi[StdSync]] {
+        run_with_os_park(|| stress_condvar_notify_and_wait_body())
     }
 
     // 5. Barrier multi-generation stress: 2 parallel workers meeting for
@@ -257,130 +264,144 @@ test {
         true
     }
 
+    fn stress_barrier_two_parties_body() -> bool eff [Park] {
+        let barrier = Barrier::new(BARRIER_PARTIES);
+        let leaders = Atomic::new(0u32);
+        let (a_ok, b_ok) = Pulse::scope(
+            || barrier_worker(in barrier, in leaders),
+            || barrier_worker(in barrier, in leaders),
+        );
+        a_ok
+            && b_ok
+            && barrier.generation() == BARRIER_ROUNDS
+            && leaders.load(MemoryOrder::SeqCst) == BARRIER_ROUNDS
+    }
+
     fn test_stress_barrier_two_parties() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let barrier = Barrier::new(BARRIER_PARTIES);
-            let leaders = Atomic::new(0u32);
-            let (a_ok, b_ok) = Pulse::scope(
-                || barrier_worker(in barrier, in leaders),
-                || barrier_worker(in barrier, in leaders),
-            );
-            a_ok
-                && b_ok
-                && barrier.generation() == BARRIER_ROUNDS
-                && leaders.load(MemoryOrder::SeqCst) == BARRIER_ROUNDS
-        })
+        run_with_os_park(|| stress_barrier_two_parties_body())
     }
 
     // 6a. Concurrent bounded producer-consumer handoff over `RawMutex` + two
     // `Condvar`s (`not_empty` / `not_full`), exercising the exact protocol used
     // by `BoundedQueue[T]` across two `Pulse::scope` workers.
-    fn test_stress_condvar_bounded_handoff() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let lock = RawMutex::new();
-            let not_empty = Condvar::new();
-            let not_full = Condvar::new();
-            let depth = Atomic::new(0u32);
-            let produced_sum = Atomic::new(0u64);
-            let consumed_count = Atomic::new(0u32);
+    fn stress_condvar_bounded_handoff_body() -> bool eff [Park] {
+        let lock = RawMutex::new();
+        let not_empty = Condvar::new();
+        let not_full = Condvar::new();
+        let depth = Atomic::new(0u32);
+        let produced_sum = Atomic::new(0u64);
+        let consumed_count = Atomic::new(0u32);
 
-            let (prod_ok, cons_ok) = Pulse::scope(
-                || {
-                    let mut i: u32 = 1;
-                    while i <= RING_ITEMS {
-                        let mut ticket = lock.acquire();
-                        while depth.load(MemoryOrder::SeqCst) >= RING_CAP {
-                            ticket = not_full.wait(in lock, sink ticket);
-                        }
+        let (prod_ok, cons_ok) = Pulse::scope(
+            || {
+                let mut i: u32 = 1;
+                while i <= RING_ITEMS {
+                    let ticket = lock.acquire();
+                    if depth.load(MemoryOrder::SeqCst) >= RING_CAP {
+                        let woken = not_full.wait(in lock, sink ticket);
+                        lock.unlock(sink woken);
+                    } else {
                         let _ = depth.fetch_add(1u32, MemoryOrder::SeqCst);
                         let _ = produced_sum.fetch_add(widen_u64(i), MemoryOrder::SeqCst);
                         not_empty.notify_one();
                         lock.unlock(sink ticket);
                         i = wrapping_add(i, 1u32);
                     }
-                    true
-                },
-                || {
-                    let mut popped: u32 = 0;
-                    while popped < RING_ITEMS {
-                        let mut ticket = lock.acquire();
-                        while depth.load(MemoryOrder::SeqCst) == 0u32 {
-                            ticket = not_empty.wait(in lock, sink ticket);
-                        }
+                }
+                true
+            },
+            || {
+                let mut popped: u32 = 0;
+                while popped < RING_ITEMS {
+                    let ticket = lock.acquire();
+                    if depth.load(MemoryOrder::SeqCst) == 0u32 {
+                        let woken = not_empty.wait(in lock, sink ticket);
+                        lock.unlock(sink woken);
+                    } else {
                         let _ = depth.fetch_sub(1u32, MemoryOrder::SeqCst);
                         popped = wrapping_add(popped, 1u32);
                         let _ = consumed_count.fetch_add(1u32, MemoryOrder::SeqCst);
                         not_full.notify_one();
                         lock.unlock(sink ticket);
                     }
-                    true
-                },
-            );
+                }
+                true
+            },
+        );
 
-            let expected_sum = wrapping_mul(widen_u64(RING_ITEMS), widen_u64(wrapping_add(RING_ITEMS, 1u32))) / 2u64;
-            prod_ok
-                && cons_ok
-                && depth.load(MemoryOrder::SeqCst) == 0u32
-                && consumed_count.load(MemoryOrder::SeqCst) == RING_ITEMS
-                && produced_sum.load(MemoryOrder::SeqCst) == expected_sum
-        })
+        let expected_sum = wrapping_mul(
+            widen_u64(RING_ITEMS),
+            widen_u64(wrapping_add(RING_ITEMS, 1u32)),
+        )
+            / 2;
+        prod_ok
+            && cons_ok
+            && depth.load(MemoryOrder::SeqCst) == 0u32
+            && consumed_count.load(MemoryOrder::SeqCst) == RING_ITEMS
+            && produced_sum.load(MemoryOrder::SeqCst) == expected_sum
+    }
+
+    fn test_stress_condvar_bounded_handoff() -> bool eff [Ffi[StdSync]] {
+        run_with_os_park(|| stress_condvar_bounded_handoff_body())
     }
 
     // 6b. High-volume `BoundedQueue[u64]` FIFO, capacity-bound, and wrap-around
     // stress test (1024 items through a capacity-8 queue).
-    fn test_stress_bounded_queue_high_volume_fifo() -> bool eff [Ffi[StdSync]] {
-        run_with_os_park(|| {
-            let mut q = BoundedQueue::new[u64](QUEUE_STRESS_CAP);
-            let mut next_push: u64 = 0;
-            let mut next_pop: u64 = 0;
-            let mut ok = true;
+    fn stress_bounded_queue_high_volume_fifo_body() -> bool eff [Park] {
+        let mut q = BoundedQueue::new[u64](QUEUE_STRESS_CAP);
+        let mut next_push: u64 = 0;
+        let mut next_pop: u64 = 0;
+        let mut ok = true;
 
-            while next_pop < QUEUE_STRESS_ITEMS {
-                // Fill up to capacity.
-                while next_push < QUEUE_STRESS_ITEMS && q.len() < QUEUE_STRESS_CAP {
-                    match q.try_push(next_push) {
-                        Result::Ok(_) => {
-                            next_push = wrapping_add(next_push, 1);
-                        },
-                        Result::Err(_) => {
-                            ok = false;
-                            break;
-                        },
-                    }
-                }
-                // Verify push rejects when full.
-                if q.len() == QUEUE_STRESS_CAP {
-                    match q.try_push(next_push) {
-                        Result::Err((_, QueueError::Full)) => {},
-                        _ => {
-                            ok = false;
-                        },
-                    }
-                }
-                // Drain half the batch to exercise two-stack inbox/outbox transfers.
-                let mut drained: u64 = 0;
-                while drained < (QUEUE_STRESS_CAP / 2u64) && next_pop < next_push {
-                    match q.try_pop() {
-                        Result::Ok(v) => {
-                            if v != next_pop {
-                                ok = false;
-                            }
-                            next_pop = wrapping_add(next_pop, 1);
-                            drained = wrapping_add(drained, 1);
-                        },
-                        Result::Err(_) => {
-                            ok = false;
-                            break;
-                        },
-                    }
+        while next_pop < QUEUE_STRESS_ITEMS {
+            // Fill up to capacity.
+            while next_push < QUEUE_STRESS_ITEMS && q.len() < QUEUE_STRESS_CAP {
+                match q.try_push(next_push) {
+                    Result::Ok(_) => {
+                        next_push = wrapping_add(next_push, 1);
+                    },
+                    Result::Err(_) => {
+                        ok = false;
+                        break;
+                    },
                 }
             }
-            q.close();
-            let empty_after_close = match q.pop() {
-                Option::None => true,
-                Option::Some(_) => false,
-            };
-            ok && q.is_empty() && q.is_closed() && empty_after_close
-        })
+            // Verify push rejects when full.
+            if q.len() == QUEUE_STRESS_CAP {
+                match q.try_push(next_push) {
+                    Result::Err((_, QueueError::Full)) => {},
+                    _ => {
+                        ok = false;
+                    },
+                }
+            }
+            // Drain half the batch to exercise two-stack inbox/outbox transfers.
+            let mut drained: u64 = 0;
+            while drained < (QUEUE_STRESS_CAP / 2) && next_pop < next_push {
+                match q.try_pop() {
+                    Result::Ok(v) => {
+                        if v != next_pop {
+                            ok = false;
+                        }
+                        next_pop = wrapping_add(next_pop, 1);
+                        drained = wrapping_add(drained, 1);
+                    },
+                    Result::Err(_) => {
+                        ok = false;
+                        break;
+                    },
+                }
+            }
+        }
+        q.close();
+        let empty_after_close = match q.pop() {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        ok && q.is_empty() && q.is_closed() && empty_after_close
+    }
+
+    fn test_stress_bounded_queue_high_volume_fifo() -> bool eff [Ffi[StdSync]] {
+        run_with_os_park(|| stress_bounded_queue_high_volume_fifo_body())
     }
 }

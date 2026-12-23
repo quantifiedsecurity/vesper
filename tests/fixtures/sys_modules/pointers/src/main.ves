@@ -1,0 +1,127 @@
+// Calling C function pointers that C hands back: `fnptr` values a function
+// returns and takes, and `dynload` tables a loader fills.
+use @vesper/ffi::{CStr, c_str};
+use self::sys::os::{
+    Absolute,
+    Libc,
+    Missing,
+    RTLD_DEFAULT,
+    SIGUSR1,
+    TimeVal,
+    absolute_named,
+    address_of,
+    handler_named,
+    raise,
+    signal,
+};
+
+const EBADF: i32 = 9;
+const INPUT: isize = -41;
+const ABSOLUTE: isize = 41;
+const BAD_DESCRIPTOR: i32 = -1;
+const MISSING_BYTES: u64 = 24;
+
+fn apply(f: Absolute, x: isize) -> isize eff [Ffi[os]] {
+    f.call(x)
+}
+
+fn find(name: CStr) -> usize eff [Ffi[os]] {
+    match address_of(RTLD_DEFAULT, in name) {
+        Result::Ok(address) => address,
+        Result::Err(_) => 0,
+    }
+}
+
+fn pointers() -> u64 eff [Ffi[os]] {
+    let name = match c_str(in "llabs".as_bytes()) {
+        Option::Some(name) => name,
+        Option::None => return 1,
+    };
+    let found = match absolute_named(RTLD_DEFAULT, in name) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return 2,
+    };
+    if apply(found, INPUT) != ABSOLUTE {
+        return 3;
+    }
+    // A handler C holds is one it was handed: `putchar` here.
+    let putchar = match c_str(in "putchar".as_bytes()) {
+        Option::Some(name) => name,
+        Option::None => return 4,
+    };
+    let handler = match handler_named(RTLD_DEFAULT, in putchar) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return 5,
+    };
+    if signal(SIGUSR1, handler).is_some() {
+        return 6;
+    }
+    if raise(SIGUSR1) != 0 {
+        return 7;
+    }
+    match signal(SIGUSR1, handler) {
+        Option::Some(previous) => previous.call(SIGUSR1),
+        Option::None => return 8,
+    }
+    0
+}
+
+fn tables() -> u64 eff [Ffi[os]] {
+    match Missing::load_with(find) {
+        Result::Ok(_) => return 20,
+        Result::Err(missing) => if missing.name.bytes.len() != MISSING_BYTES {
+            return 21;
+        },
+    }
+    let libc = match Libc::load_with(find) {
+        Result::Ok(libc) => libc,
+        Result::Err(_) => return 22,
+    };
+    if libc.llabs.call(INPUT) != ABSOLUTE {
+        return 23;
+    }
+    let mut seconds: i64 = 0;
+    if libc.time.call(inout seconds) != seconds || seconds <= 0 {
+        return 30;
+    }
+    let mut now = TimeVal { sec: 0, usec: 0 };
+    if libc.gettimeofday.call(inout now, 0) != 0 || now.sec < seconds {
+        return 31;
+    }
+    let putchar = match c_str(in "putchar".as_bytes()) {
+        Option::Some(name) => name,
+        Option::None => return 32,
+    };
+    let handler = match handler_named(RTLD_DEFAULT, in putchar) {
+        Result::Ok(Option::Some(f)) => f,
+        _ => return 33,
+    };
+    let _ = libc.signal.call(SIGUSR1, handler);
+    if libc.signal.call(SIGUSR1, handler).is_none() {
+        return 34;
+    }
+    if libc.small_absolute.call(-7) != 7 {
+        return 24;
+    }
+    match libc.close.call(BAD_DESCRIPTOR) {
+        Result::Ok(_) => return 25,
+        Result::Err(error) => if error.code != EBADF {
+            return 26;
+        },
+    }
+    if libc.vesper_no_such_function.is_some() {
+        return 27;
+    }
+    match libc.getpid {
+        Option::Some(getpid) => if getpid.call() > 0 { 0 } else { 28 },
+        Option::None => 29,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[os]] {
+    let first = pointers();
+    if first != 0 {
+        return first;
+    }
+    tables()
+}

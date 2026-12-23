@@ -30,6 +30,17 @@ use @vesper/ast::generators::{
     INLINE_GENERATOR_PREFIX,
 };
 use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
+use @vesper/check-data::drain::{
+    FILL_EMPTY,
+    FILL_UNKNOWN,
+    SEQ_FINISH_OPERATION,
+    fill_popped,
+    fill_pushed,
+    join_fill,
+    pack_fill,
+    packed_fill,
+    packed_state,
+};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::rebase::{merge_tables, prefix};
@@ -200,6 +211,21 @@ const PASS_UNRESOLVED: u8 = 255;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
 const POLL_FAILURE_OPERATION: Str = "raise";
+// The failure types of partial operators (`world.partial_ops`) and checked
+// integer operators (`world.overflow_ops`).
+const RUNTIME_ERROR_NAME: Str = "RuntimeError";
+const ARITH_OVERFLOW_NAME: Str = "ArithOverflow";
+// The sequence operations that decide what `ChunkSeq::finish` may consume.
+const SEQ_NEW_OPERATION: Str = "ChunkSeq::new";
+const SEQ_WITH_CAPACITY_OPERATION: Str = "ChunkSeq::with_capacity";
+const PUSH_OPERATION: Str = "push";
+const POP_OPERATION: Str = "pop";
+const NONE_PATTERN: Str = "Option::None";
+const EQUAL_OPERATOR: Str = "==";
+const RESUME_PROJECTION: Str = "resume";
+// The obligation a `for` over an owned linear sequence holds for the elements
+// it has not yet bound.
+const ITERATED_REMAINDER: Str = "the rest of the iterated sequence";
 
 // Immutable field lists in declaration order. The empty tail is Moved
 // (no more fields owed). Retain moved children to reject repeated reads.
@@ -241,6 +267,10 @@ pub enum LinearCode: _ {
     MatchLoan = 23,
     // E0402: an abortable checkpoint with an owned linear value live.
     AbortLive = 24,
+    // E0402: `ChunkSeq::finish` of linear elements not known to be drained.
+    UndrainedFinish = 25,
+    // E0302: a temporary linear value that is only borrowed.
+    BorrowedTemporary = 26,
 }
 
 copy struct Lb {
@@ -257,6 +287,8 @@ copy struct Lb {
     // Whether a pattern over this binding binds owned values.
     owned: bool,
     state: u64,
+    // The bound on a sequence binding's elements (`@vesper/check-data::drain`).
+    fill: u64,
     s0: u64,
     s1: u64,
 }
@@ -511,6 +543,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
             ty: NONE32,
             owned: false,
             state: Own::Unknown,
+            fill: FILL_UNKNOWN,
             s0: 0,
             s1: 0,
         },
@@ -664,19 +697,30 @@ fn walk_record_field(
 fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u64] {
     let mut states = ChunkSeq::new[u64]();
     for i in 0..n {
-        states.push(binding(in lc, i).state);
+        let b = binding(in lc, i);
+        states.push(pack_fill(b.state, b.fill));
     }
     states
 }
 
 fn restore(inout lc: Lc, in states: Slice[u64]) {
     for i in 0..states.len() {
-        set_state(inout lc, i, states.try_get(i).unwrap_or(Own::Unknown));
+        let word = states.try_get(i).unwrap_or(Own::Unknown);
+        let mut b = binding(in lc, i);
+        b.state = packed_state(word);
+        b.fill = packed_fill(word);
+        let _ = lc.env.try_set(i, b);
     }
 }
 
 // Joins `other` into `into` over the bindings both cover.
 fn join_into(inout lc: Lc, inout into: ChunkSeq[u64], in other: Slice[u64]) {
+    join_paths(inout lc, inout into, in other, LinearCode::Merged);
+}
+
+// Joins `other` into `into`, reporting `disagree` where the two paths leave a
+// linear binding in different states.
+fn join_paths(inout lc: Lc, inout into: ChunkSeq[u64], in other: Slice[u64], disagree: u8) {
     for i in 0..into.len() {
         let a = into.try_get(i).unwrap_or(Own::Unknown);
         let b = other.try_get(i).unwrap_or(Own::Unknown);
@@ -684,11 +728,17 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u64], in other: Slice[u64]) {
             continue;
         }
         let lb = binding(in lc, i);
-        let (joined, mismatch) = join_states(a, b, lb.stream, lb.required, lb.tracked);
+        let (joined, mismatch) = join_states(
+            packed_state(a),
+            packed_state(b),
+            lb.stream,
+            lb.required,
+            lb.tracked,
+        );
         if mismatch {
-            report(inout lc, LinearCode::Merged, lb);
+            report(inout lc, disagree, lb);
         }
-        let _ = into.try_set(i, joined);
+        let _ = into.try_set(i, pack_fill(joined, join_fill(packed_fill(a), packed_fill(b))));
     }
 }
 
@@ -737,7 +787,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         && c.names.has_prefix(name, in GENERATOR_LOCAL_SLOT_PREFIX.as_bytes());
     let mode = if owned && strict_linear {
         TyMode::Linear
-    } else if boxed {
+    } else if boxed && !(owned && is_linear(in c, in lc, ty)) {
         TyMode::Affine
     } else if owned && (region || named_record || generator_local) {
         mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds)
@@ -760,6 +810,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         ty,
         owned,
         state: Own::Live,
+        fill: FILL_UNKNOWN,
         s0,
         s1,
     });
@@ -2010,8 +2061,7 @@ fn bind_continuation(inout lc: Lc, in a: Ast, value: Ex, pat: u64) -> bool {
 // Keep the pair marked for linear checking. Evaluating the two checked
 // blocks in the parent's frame preserves exclusive place identity. A
 // return or a ? must keep its own function boundary.
-use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS};
-const SCOPED_PAIR: u64 = 65536;
+use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS, SCOPED_PAIR};
 
 pub fn scope_declaration(in a: Ast, f: FnR) -> bool {
     if !f.has_body || f.param_count != PULSE_ARMS {
@@ -2402,6 +2452,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
         }
+        check_borrowed_temporary(in c, inout lc, in a, e.a);
         if k == X_INDEX {
             walk_place_base(inout c, inout lc, in a, e.a);
         } else {
@@ -2437,6 +2488,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             NONE64
         };
         check_argument_write(in c.names, inout lc, in a, e.b, write_index);
+        let filled = sequence_fill(in c, in lc, in a, e.c);
         walk(inout c, inout lc, in a, e.c, true);
         let target = a.ex(e.b);
         if target.kind == X_NAME {
@@ -2454,6 +2506,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 }
                 set_state(inout lc, i, Own::Live);
             }
+            set_fill(inout lc, n32(target.a), filled);
         } else {
             let ty = c.world.expr_type(target.s0, target.s1);
             if strict_linear_item(in c, inout lc, ty) {
@@ -2491,8 +2544,13 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                     };
                     report_stream_control(inout lc, code, value_expr);
                 }
+                let filled = sequence_fill(in c, in lc, in a, value);
                 walk(inout c, inout lc, in a, value, true);
                 bind_pattern(inout c, inout lc, in a, pat, owned);
+                let bound = a.pt(pat);
+                if bound.kind == Pat::Bind {
+                    set_fill(inout lc, n32(bound.a), filled);
+                }
             } else {
                 let value_expr = a.ex(value);
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
@@ -2539,6 +2597,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let before = snapshot(in lc, n);
         let mark = lc.cut_order.len();
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), true);
+        let emptied = emptiness_test(in c.names, in a, e.a);
+        if emptied != NONE32 {
+            set_fill(inout lc, emptied, FILL_EMPTY);
+        }
         walk_flow(inout c, inout lc, in a, e.b, moving, carry);
         let yes = if carry {
             copy_seq(in lc.cut_order)
@@ -2614,6 +2676,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let step_mark = lc.loan_steps.len();
         let outer_match = lc.exclusive_match;
         reserve_match_view(in c, inout lc, in a, value);
+        let popped = popped_sequence(in c.names, in a, e.a);
         for i in 0..e.n {
             if !a.first_match_row(e, i) {
                 continue;
@@ -2637,6 +2700,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 body
             };
             bind_pattern(inout c, inout lc, in a, pat, owned);
+            if popped != NONE32 && is_none_pattern(in c.names, in a, pat) {
+                set_fill(inout lc, popped, FILL_EMPTY);
+            }
             walk(inout c, inout lc, in a, body, moving);
             pop_to(inout lc, n);
             if !lc.dead {
@@ -2712,7 +2778,27 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         if borrow_source != NONE64 {
             add_loan(inout lc, borrow_source, in sequence_path, false, LoanKind::SequenceIteration);
         }
-        walk_loop(inout c, inout lc, in a, e.a, e.c, true, site.is_some(), must_exhaust);
+        let remainder = site.is_none()
+            && iter.kind != X_NAME
+            && iter.kind != X_FIELD
+            && is_seq_type(in c, iter_ty)
+            && mode_of(in c.types, in c.names, in c.world, iter_ty, in lc.bounds) == TyMode::Linear;
+        let remainder_mark = lc.env.len();
+        if remainder {
+            let name = c.names.intern(in ITERATED_REMAINDER.as_bytes());
+            bind(in c, inout lc, name, iter_ty, true, iter.s0, iter.s1);
+        }
+        walk_loop(
+            inout c,
+            inout lc,
+            in a,
+            e.a,
+            e.c,
+            true,
+            site.is_some() || remainder,
+            must_exhaust || remainder,
+        );
+        lc.env.truncate(remainder_mark);
         lc.loans.truncate(loan_mark);
         lc.loan_steps.truncate(step_mark);
         if borrow_source != NONE64 && lc.fault.code == LinearCode::None {
@@ -2733,6 +2819,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         }
         lc.dead = true;
     } else if k == X_CLOSURE {
+        forget_closure_fills(inout c, inout lc, in a, e);
         if walk_owned_closure(inout c, inout lc, in a, e) {
             return;
         }
@@ -2762,25 +2849,23 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             lc.region_labels.push(handler.label);
             walk(inout c, inout lc, in a, handler.body, true);
             let _ = lc.region_labels.pop();
-        } else if !lc.catches.is_empty()
-            || (!lc.handles.is_empty()
-                && handler.eff_name == c.names.lookup(in FAIL_NAME.as_bytes()))
-            || (lc.track_propagation_exits && has_propagation_exit(inout c, in a, handler.body))
-        {
-            // A propagation exit in the handled body returns to the same
-            // lexical function or closure and can leave owned places live.
-            if handler.has_state {
-                walk(inout c, inout lc, in a, handler.state_expr, true);
-            }
-            if !lc.dead {
-                walk_handled_body(inout c, inout lc, in a, handler, e);
-            }
         } else if !lc.stream_sites.is_empty()
+            && lc.catches.is_empty()
+            && !(!lc.handles.is_empty()
+                && handler.eff_name == c.names.lookup(in FAIL_NAME.as_bytes()))
+            && !(lc.track_propagation_exits && has_propagation_exit(inout c, in a, handler.body))
             && has_named_stream_move(inout lc, in a, handler.body)
         {
             walk_opaque_handler(inout c, inout lc, in a, handler);
         } else {
-            forget(inout c, inout lc, in a, id);
+            // An abort the handler catches, or a propagation exit in the
+            // handled body, leaves owned places of the enclosing function live.
+            if handler.has_state {
+                walk(inout c, inout lc, in a, handler.state_expr, true);
+            }
+            if !lc.dead {
+                walk_handled_body(inout c, inout lc, in a, handler, e, moving);
+            }
         }
     } else if k != X_LITERAL {
         forget(inout c, inout lc, in a, id);
@@ -2793,6 +2878,38 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
     {
         check_resume_abort(inout lc, e);
     }
+    if !lc.dead && (!lc.catches.is_empty() || has_obligation(in lc)) {
+        if c.world.is_partial(e.s0, e.s1) {
+            let error = caught_error(in c, in lc, in a, in RUNTIME_ERROR_NAME);
+            check_failure_edge(in c, inout lc, in a, error);
+        }
+        if c.world.may_overflow(e.s0, e.s1) {
+            let error = caught_error(in c, in lc, in a, in ARITH_OVERFLOW_NAME);
+            check_failure_edge(in c, inout lc, in a, error);
+        }
+    }
+}
+
+// The error type of the innermost enclosing `Fail` handler whose type is named
+// `error`, or NONE32: the failure then leaves the function.
+fn caught_error(in c: Ctx, in lc: Lc, in a: Ast, in error: Str) -> u32 {
+    let fail = c.names.lookup(in FAIL_NAME.as_bytes());
+    let mut i = lc.catches.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(frame) = lc.catches.try_get(i) {
+            let h = frame.handler;
+            if h.label == 0 && h.eff_name == fail && h.arg_ty_count == 1 {
+                let ty = n32(a.x(h.arg_ty_start));
+                if c.types.kind(ty) == TyKind::Named
+                    && c.names.spells(c.types.name(ty), in error.as_bytes())
+                {
+                    return ty;
+                }
+            }
+        }
+    }
+    NONE32
 }
 
 fn handled_expression(in a: Ast, body: u64) -> Ex {
@@ -3226,35 +3343,107 @@ fn walk_opaque_handler(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd) {
     }
 }
 
-// Walk a clause for its outgoing effects. The bindings and ownership state
-// of the handled body are independent of the clause's execution.
-fn observe_clause(inout c: Ctx, inout lc: Lc, in a: Ast, clause: Cl) -> bool {
-    let mark = lc.env.len();
-    let saved = snapshot(in lc, mark);
-    let fault = lc.fault;
-    let dead = lc.dead;
-    let mut loops = ChunkSeq::new[Lp]();
-    swap(inout lc.loops, inout loops);
-    lc.dead = false;
-    for i in 0..clause.pattern_count {
-        bind_pattern(inout c, inout lc, in a, a.x(add(clause.pattern_start, i)), false);
+// Whether every path through expression `id` calls the continuation `resume`.
+fn always_resumes(in names: Names, in a: Ast, id: u64, resume: u64) -> bool {
+    if id == NONE64 {
+        return false;
     }
-    walk(inout c, inout lc, in a, clause.body, false);
-    let finishes = !lc.dead;
-    lc.env.truncate(mark);
-    restore(inout lc, in saved.as_slice());
-    lc.fault = fault;
-    lc.dead = dead;
-    swap(inout lc.loops, inout loops);
-    finishes
+    let e = a.ex(id);
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind == X_NAME && callee.a == resume {
+            return true;
+        }
+        if callee.kind == X_FIELD && names.spells(n32(callee.b), in RESUME_PROJECTION.as_bytes()) {
+            let receiver = a.ex(callee.a);
+            if receiver.kind == X_NAME && receiver.a == resume {
+                return true;
+            }
+        }
+        for i in 0..e.n {
+            if always_resumes(in names, in a, a.x(add(e.b, inc(i *% PAIR_WORDS))), resume) {
+                return true;
+            }
+        }
+        false
+    } else if e.kind == X_BLOCK {
+        for i in 0..e.n {
+            let value = a.x(add(e.a, add(i *% STATEMENT_WORDS, PAIR_WORDS)));
+            if always_resumes(in names, in a, value, resume) {
+                return true;
+            }
+        }
+        always_resumes(in names, in a, e.b, resume)
+    } else if e.kind == X_IF {
+        always_resumes(in names, in a, e.a, resume)
+            || (always_resumes(in names, in a, e.b, resume)
+                && always_resumes(in names, in a, e.c, resume))
+    } else if e.kind == X_MATCH {
+        if always_resumes(in names, in a, e.a, resume) {
+            return true;
+        }
+        for i in 0..e.n {
+            if !always_resumes(in names, in a, a.match_body(e, i), resume) {
+                return false;
+            }
+        }
+        e.n > 0
+    } else if e.kind == X_UNARY {
+        always_resumes(in names, in a, e.b, resume)
+    } else if e.kind == X_BINARY {
+        always_resumes(in names, in a, e.b, resume)
+    } else {
+        false
+    }
 }
 
-fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex) {
+// Whether clause pattern `i` receives a value the clause then owns: a `sink`
+// parameter of its operation, or the error `Fail::raise` moved.
+fn clause_owns(in names: Names, in a: Ast, handler: Hd, clause: Cl, i: u64) -> bool {
+    if names.spells(handler.eff_name, in FAIL_NAME.as_bytes()) {
+        return i == 0;
+    }
+    let index = a.effect_index(handler.eff_name);
+    if index == NONE64 {
+        return false;
+    }
+    let effect = a.effect_decl(index);
+    for j in 0.. effect.op_count {
+        let operation = a.eop(add(effect.op_start, j));
+        if operation.name == clause.name {
+            return i < operation.param_count
+                && a.param(add(operation.param_start, i)).pass == TyPass::Sink;
+        }
+    }
+    false
+}
+
+// Walks one operation clause from the state `lc` holds.
+fn walk_clause(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, clause: Cl, moving: bool) {
+    let mark = lc.env.len();
+    for i in 0..clause.pattern_count {
+        let owned = clause_owns(in c.names, in a, handler, clause, i);
+        bind_pattern(inout c, inout lc, in a, a.x(add(clause.pattern_start, i)), owned);
+    }
+    walk(inout c, inout lc, in a, clause.body, moving);
+    pop_to(inout lc, mark);
+}
+
+// The state after a handled expression is the join of the body's completion
+// through the return clause and of every abort a reached clause ends, each
+// clause starting from the state at the operations that reach it.
+fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex, moving: bool) {
     let first = lc.reached_clauses.len();
     let start = lc.failure_states.len();
     let outer = lc.env.len();
     lc.failure_states.resize(add(start, outer), Own::Unknown);
     lc.reached_clauses.resize(add(first, handler.op_count), false);
+    // A clause runs while the body is suspended: what it grows, the body
+    // cannot rely on being drained.
+    for i in 0..handler.op_count {
+        forget_grown(inout c, inout lc, in a, a.clause(add(inc(handler.return_clause), i)).body);
+    }
+    let before = snapshot(in lc, outer);
     lc.catches.push(CatchFrame {
         handler,
         first_clause: first,
@@ -3264,41 +3453,270 @@ fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: E
     });
     walk(inout c, inout lc, in a, handler.body, true);
     let _ = lc.catches.pop();
-    // A catch can skip the tail of the body. A move only in that tail
-    // cannot discharge an obligation on the failure branch.
-    for i in 0..outer {
-        let saved = lc.failure_states.try_get(add(start, i)).unwrap_or(Own::Unknown);
-        if saved != Own::Unknown {
-            let b = binding(in lc, i);
-            if lc.dead {
-                set_state(inout lc, i, saved);
-            } else if b.required && incompatible_exit(saved, b.state) {
-                report(inout lc, LinearCode::Merged, b);
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    let consumes = moving || is_linear(in c, in lc, ty);
+    let mut joined = ChunkSeq::new[u64]();
+    let mut finished = false;
+    if !lc.dead {
+        let clause = a.clause(handler.return_clause);
+        let value = handled_expression(in a, handler.body);
+        let owned = is_linear(in c, in lc, c.world.expr_type(value.s0, value.s1));
+        let mark = lc.env.len();
+        for i in 0..clause.pattern_count {
+            let pattern = a.x(add(clause.pattern_start, i));
+            bind_pattern(inout c, inout lc, in a, pattern, owned && i == 0);
+        }
+        walk(inout c, inout lc, in a, clause.body, consumes);
+        pop_to(inout lc, mark);
+        if !lc.dead {
+            joined = snapshot(in lc, outer);
+            finished = true;
+        }
+    }
+    let index = a.effect_index(handler.eff_name);
+    let linear = index != NONE64 && a.effect_decl(index).linear;
+    let disagree = if c.names.spells(handler.eff_name, in FAIL_NAME.as_bytes()) {
+        LinearCode::Merged
+    } else {
+        LinearCode::AbortLive
+    };
+    for i in 0..handler.op_count {
+        if !lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
+            continue;
+        }
+        let clause = a.clause(add(inc(handler.return_clause), i));
+        let resumes = linear || (
+            clause.pattern_count > 0 && {
+                let resume = a.pt(a.x(add(clause.pattern_start, clause.pattern_count -% 1)));
+                resume.kind == Pat::Bind && always_resumes(in c.names, in a, clause.body, resume.a)
             }
+        );
+        restore(inout lc, in before.as_slice());
+        lc.dead = false;
+        if !resumes {
+            for j in 0..outer {
+                let saved = lc.failure_states.try_get(add(start, j)).unwrap_or(Own::Unknown);
+                if saved != Own::Unknown {
+                    set_state(inout lc, j, saved);
+                }
+            }
+        }
+        forget_grown(inout c, inout lc, in a, handler.body);
+        let entry = snapshot(in lc, outer);
+        walk_clause(inout c, inout lc, in a, handler, clause, consumes);
+        if lc.dead {
+            continue;
+        }
+        let exit = snapshot(in lc, outer);
+        if resumes {
+            // It may run once per operation, so it cannot consume what the
+            // handled expression did not give it.
+            for j in 0..outer {
+                let b = binding(in lc, j);
+                if b.required && packed_state(entry.try_get(j).unwrap_or(Own::Unknown)) != b.state {
+                    report(inout lc, LinearCode::Reused, b);
+                }
+            }
+        } else if finished {
+            join_paths(inout lc, inout joined, in exit.as_slice(), disagree);
+        } else {
+            joined = exit;
+            finished = true;
         }
     }
     lc.failure_states.truncate(start);
-    if !lc.dead && !lc.catches.is_empty() {
-        let _ = observe_clause(inout c, inout lc, in a, a.clause(handler.return_clause));
-    }
-    let mut returns = false;
-    for i in 0..handler.op_count {
-        if lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
-            let clause = a.clause(add(inc(handler.return_clause), i));
-            if observe_clause(inout c, inout lc, in a, clause) {
-                returns = true;
-            }
-        }
-    }
-    if lc.dead && returns && c.world.expr_type(expr.s0, expr.s1) != lc.never_ty {
-        lc.dead = false;
-        for i in 0..handler.op_count {
-            if lc.reached_clauses.try_get(add(first, i)).unwrap_or(false) {
-                forget(inout c, inout lc, in a, a.clause(add(inc(handler.return_clause), i)).body);
-            }
-        }
-    }
     lc.reached_clauses.truncate(first);
+    if finished && ty != lc.never_ty {
+        restore(inout lc, in joined.as_slice());
+        lc.dead = false;
+    } else {
+        restore(inout lc, in before.as_slice());
+        lc.dead = true;
+    }
+}
+
+// The sequence a binding holds after `let` or `=` of value `id`.
+fn sequence_fill(in c: Ctx, in lc: Lc, in a: Ast, id: u64) -> u64 {
+    let e = a.ex(id);
+    if e.kind == X_NAME {
+        let i = find(in lc, n32(e.a));
+        if i != NONE64 {
+            return binding(in lc, i).fill;
+        }
+    } else if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind == X_NAME
+            && (c.names.spells(n32(callee.a), in SEQ_NEW_OPERATION.as_bytes())
+                || c.names.spells(n32(callee.a), in SEQ_WITH_CAPACITY_OPERATION.as_bytes()))
+        {
+            return FILL_EMPTY;
+        }
+    }
+    FILL_UNKNOWN
+}
+
+fn set_fill(inout lc: Lc, name: u32, fill: u64) {
+    let i = find(in lc, name);
+    if i != NONE64 {
+        let mut b = binding(in lc, i);
+        b.fill = fill;
+        let _ = lc.env.try_set(i, b);
+    }
+}
+
+fn fill_of(in lc: Lc, name: u32) -> u64 {
+    let i = find(in lc, name);
+    if i == NONE64 {
+        FILL_UNKNOWN
+    } else {
+        binding(in lc, i).fill
+    }
+}
+
+// The receiver name of a method call `name.method(...)` of `call`, or NONE32.
+fn method_receiver(in names: Names, in a: Ast, call: Ex, in method: Str) -> u32 {
+    let callee = a.ex(call.a);
+    if callee.kind != X_FIELD || !names.spells(n32(callee.b), in method.as_bytes()) {
+        return NONE32;
+    }
+    let receiver = a.ex(callee.a);
+    if receiver.kind == X_NAME {
+        n32(receiver.a)
+    } else {
+        NONE32
+    }
+}
+
+// The `s` of a scrutinee `s.pop()`, or NONE32.
+fn popped_sequence(in names: Names, in a: Ast, id: u64) -> u32 {
+    let e = a.ex(id);
+    if e.kind != X_CALL || e.n != 0 {
+        return NONE32;
+    }
+    method_receiver(in names, in a, e, in POP_OPERATION)
+}
+
+fn is_none_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
+    let p = a.pt(pid);
+    p.kind == Pat::Constructor && p.n == 0 && names.spells(n32(p.a), in NONE_PATTERN.as_bytes())
+}
+
+// The `s` of a condition `s.is_empty()` or `s.len() == 0`, or NONE32.
+fn emptiness_test(in names: Names, in a: Ast, id: u64) -> u32 {
+    let e = a.ex(id);
+    if e.kind == X_CALL && e.n == 0 {
+        return method_receiver(in names, in a, e, in IS_EMPTY_OPERATION);
+    }
+    if e.kind != X_BINARY || !names.spells(n32(e.a), in EQUAL_OPERATOR.as_bytes()) {
+        return NONE32;
+    }
+    let length = a.ex(e.b);
+    let zero = a.ex(e.c);
+    if length.kind != X_CALL
+        || length.n != 0
+        || zero.kind != X_LITERAL
+        || zero.a != Lit::Int
+        || zero.b != 0
+        || zero.c != 0
+    {
+        return NONE32;
+    }
+    method_receiver(in names, in a, length, in LEN_OPERATION)
+}
+
+// Applies what a call does to the bounds of the sequences it is given.
+// The roots `call` writes through `inout` parameters and writing receivers.
+fn call_written(inout c: Ctx, in lc: Lc, in a: Ast, call: Ex) -> ChunkSeq[u32] {
+    let mut written = ChunkSeq::new[u32]();
+    lent_call_written(inout c, in lc, in a, call, inout written);
+    written
+}
+
+// The names the nodes of a loop body may fill: assignment targets and the
+// roots its calls write, other than by popping or viewing an element.
+fn grown_names(inout c: Ctx, in lc: Lc, in a: Ast, in nodes: ChunkSeq[u64]) -> ChunkSeq[u32] {
+    let mut written = ChunkSeq::new[u32]();
+    for i in 0..nodes.len() {
+        let node = a.ex(u64_at(in nodes, i));
+        if node.kind == X_ASSIGN {
+            push_lent_root(inout written, lent_written_root(in a, node.b));
+        } else if node.kind == X_CALL
+            && method_receiver(in c.names, in a, node, in POP_OPERATION) == NONE32
+            && method_receiver(in c.names, in a, node, in TRY_GET_MUT_OPERATION) == NONE32
+        {
+            lent_call_written(inout c, in lc, in a, node, inout written);
+        }
+    }
+    written
+}
+
+fn update_fills(inout c: Ctx, inout lc: Lc, in a: Ast, call: Ex) {
+    let written = call_written(inout c, in lc, in a, call);
+    let pushed = method_receiver(in c.names, in a, call, in PUSH_OPERATION);
+    let popped = method_receiver(in c.names, in a, call, in POP_OPERATION);
+    // An element view (`try_get_mut`) leaves the count as it is.
+    let viewed = method_receiver(in c.names, in a, call, in TRY_GET_MUT_OPERATION);
+    for name in written {
+        if name != pushed && name != popped && name != viewed {
+            set_fill(inout lc, name, FILL_UNKNOWN);
+        }
+    }
+    if pushed != NONE32 {
+        let fill = fill_pushed(fill_of(in lc, pushed));
+        set_fill(inout lc, pushed, fill);
+    }
+    if popped != NONE32 {
+        let fill = fill_popped(fill_of(in lc, popped));
+        set_fill(inout lc, popped, fill);
+    }
+}
+
+// Forgets the bounds of the sequences expression `body` may grow, as for a
+// loop body or a closure, which can run any number of times.
+fn forget_grown(inout c: Ctx, inout lc: Lc, in a: Ast, body: u64) {
+    let nodes = match expression_nodes(in a, body) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    let written = grown_names(inout c, in lc, in a, in nodes);
+    for name in written {
+        set_fill(inout lc, name, FILL_UNKNOWN);
+    }
+}
+
+fn forget_closure_fills(inout c: Ctx, inout lc: Lc, in a: Ast, closure: Ex) {
+    let written = lent_written_names(inout c, in lc, in a, closure);
+    for name in written {
+        set_fill(inout lc, name, FILL_UNKNOWN);
+    }
+}
+
+// `ChunkSeq::finish` raises unless its sequence is drained, which drops the
+// elements it holds: of linear values, only a sequence known to be empty may
+// reach it.
+fn check_finish(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, name: u32) {
+    if call.n != 1 || !c.names.spells(name, in SEQ_FINISH_OPERATION.as_bytes()) {
+        return;
+    }
+    let value = a.ex(a.x(inc(call.b)));
+    let ty = c.world.expr_type(value.s0, value.s1);
+    if ty == NONE32
+        || mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Linear
+    {
+        return;
+    }
+    let mut named = NONE32;
+    if value.kind == X_NAME {
+        named = n32(value.a);
+        if fill_of(in lc, named) == FILL_EMPTY {
+            return;
+        }
+    }
+    let mut b = binding(in lc, NONE64);
+    b.name = named;
+    b.s0 = value.s0;
+    b.s1 = value.s1;
+    report(inout lc, LinearCode::UndrainedFinish, b);
 }
 
 // `Qual::short` as (qual, short) symbols, or (NONE32, sym) for a name with
@@ -3376,8 +3794,25 @@ pub fn is_constructor(in c: Ctx, name: u32) -> bool {
     short != NONE32 && constructor(in c.world, qual, short) != NONE64
 }
 
+// The states of the bindings outside the handled body of `frame` at an abort
+// its handler catches.
+fn record_exit_states(inout lc: Lc, frame: CatchFrame) {
+    for j in 0..frame.first_local {
+        let b = binding(in lc, j);
+        if b.required {
+            let at = add(frame.exit_start, j);
+            let old = lc.failure_states.try_get(at).unwrap_or(Own::Unknown);
+            if incompatible_exit(old, b.state) {
+                report(inout lc, LinearCode::Merged, b);
+            }
+            let _ = lc.failure_states.try_set(at, b.state);
+        }
+    }
+}
+
 fn record_caught_operation(
-    inout lc.{reached_clauses, catches}: Lc,
+    in c: Ctx,
+    inout lc: Lc,
     in a: Ast,
     effect: u32,
     label: u32,
@@ -3396,6 +3831,9 @@ fn record_caught_operation(
                 if operation == NONE32 || clause.name == operation {
                     let _ = lc.reached_clauses.try_set(add(frame.first_clause, j), true);
                 }
+            }
+            if abortable_effect(in c, handler.eff_name) {
+                record_exit_states(inout lc, frame);
             }
             return;
         }
@@ -3426,13 +3864,13 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex,
                 return;
             }
             if effect != NONE32 && a.effect_index(effect) != NONE64 {
-                record_caught_operation(inout lc, in a, effect, 0, op);
+                record_caught_operation(in c, inout lc, in a, effect, 0, op);
             }
         } else if callee.kind == X_FIELD {
             let receiver = a.ex(callee.a);
             if receiver.kind == X_NAME && find(in lc, n32(receiver.a)) == NONE64 {
                 let label = n32(receiver.a) +% 1;
-                record_caught_operation(inout lc, in a, NONE32, label, n32(callee.b));
+                record_caught_operation(in c, inout lc, in a, NONE32, label, n32(callee.b));
             }
         }
         let ty = c.world.expr_type(callee.s0, callee.s1);
@@ -3450,7 +3888,7 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex,
         {
             check_failure_edge(in c, inout lc, in a, u32_at(in c.types.items, w(effect.a)));
         } else {
-            record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+            record_caught_operation(in c, inout lc, in a, effect.name, effect.label, NONE32);
         }
     }
 }
@@ -3575,7 +4013,7 @@ fn check_call_abort(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex, name:
         if b.owned
             && b.required
             && !b.continuation
-            && b.state == Own::Live
+            && owed(in lc, b.state)
             && find(in lc, b.name) == i
         {
             b.s0 = e.s0;
@@ -3794,6 +4232,9 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         callee_params(in c, in a, name)
     };
     let constructs = range == NONE64 && name != NONE32 && is_constructor(in c, name);
+    if name != NONE32 {
+        check_finish(in c, inout lc, in a, e, name);
+    }
     let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
     let param_count = if range == NONE64 {
         0
@@ -3834,6 +4275,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         {
             lc.locating_projection = callee.a;
         }
+        check_borrowed_temporary(in c, inout lc, in a, callee.a);
         walk(inout c, inout lc, in a, callee.a, false);
         lc.locating_projection = previous;
         if writes && !lc.dead {
@@ -3881,6 +4323,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
     }
     lc.loans.truncate(loan_mark);
     lc.loan_steps.truncate(step_mark);
+    update_fills(inout c, inout lc, in a, e);
     let mut relay = false;
     if !lc.linear_frames.is_empty() && !handled_generator_call {
         if let Option::Some((owner, pass, row)) = resumptive_generator_method(inout c, in a, name) {
@@ -4776,6 +5219,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
         return false;
     }
     let written = lent_written_names(inout c, in lc, in a, closure);
+    forget_closure_fills(inout c, inout lc, in a, closure);
     let places = lent_places(inout c, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
@@ -5016,6 +5460,9 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fi
         if pm.pass == TyPass::Inout {
             guard_access(in c, inout lc, in a, id, true);
         }
+        if pm.pass != TyPass::Sink {
+            check_borrowed_temporary(in c, inout lc, in a, id);
+        }
         let previous = lc.locating_projection;
         lc.locating_projection = id;
         walk(inout c, inout lc, in a, id, pm.pass == TyPass::Sink);
@@ -5041,7 +5488,32 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
         }
         return;
     }
+    if pass == TyPass::In {
+        check_borrowed_temporary(in c, inout lc, in a, id);
+    }
     walk(inout c, inout lc, in a, id, pass == TyPass::Sink);
+}
+
+// A linear value that no binding or place holds is never consumed once a
+// call has only borrowed it (`make().len()`, `peek(in one())`). A closure
+// literal borrows its captures and owns nothing.
+fn check_borrowed_temporary(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    if place_root(in a, id) != NONE32 {
+        return;
+    }
+    let e = a.ex(id);
+    if e.kind == X_CLOSURE {
+        return;
+    }
+    let ty = c.world.expr_type(e.s0, e.s1);
+    // A `Slice` is a view of storage something else owns.
+    if ty != NONE32
+        && ty != lc.never_ty
+        && !(c.types.kind(ty) == TyKind::Named && c.types.name(ty) == c.world.k.slice)
+        && is_linear(in c, in lc, ty)
+    {
+        report_stream_control(inout lc, LinearCode::BorrowedTemporary, e);
+    }
 }
 
 // Joins the current states (after the second branch) with `joined` (after
@@ -5078,6 +5550,7 @@ fn walk_loop(
     if lc.dead {
         return;
     }
+    forget_grown(inout c, inout lc, in a, body);
     let outer = lc.env.len();
     let head = snapshot(in lc, outer);
     lc.loops.push(Lp {
@@ -5139,8 +5612,8 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
             } else {
                 for i in 0..frame.outer {
                     let b = binding(in lc, i);
-                    let entry = frame.head.try_get(i).unwrap_or(Own::Unknown);
-                    let exit = now.try_get(i).unwrap_or(Own::Unknown);
+                    let entry = packed_state(frame.head.try_get(i).unwrap_or(Own::Unknown));
+                    let exit = packed_state(now.try_get(i).unwrap_or(Own::Unknown));
                     if b.tracked
                         && entry != exit
                         && entry != Own::Unknown
@@ -5193,17 +5666,7 @@ fn check_failure_edge(in c: Ctx, inout lc: Lc, in a: Ast, error: u32) {
                     && n32(a.x(h.arg_ty_start)) == error
                 {
                     first = frame.first_local;
-                    for j in 0..first {
-                        let b = binding(in lc, j);
-                        if b.required {
-                            let at = add(frame.exit_start, j);
-                            let old = lc.failure_states.try_get(at).unwrap_or(Own::Unknown);
-                            if incompatible_exit(old, b.state) {
-                                report(inout lc, LinearCode::Merged, b);
-                            }
-                            let _ = lc.failure_states.try_set(at, b.state);
-                        }
-                    }
+                    record_exit_states(inout lc, frame);
                     let _ = lc.reached_clauses.try_set(frame.first_clause, true);
                     break;
                 }
@@ -5557,6 +6020,7 @@ fn check_linear_handler(
             ty: NONE32,
             owned: true,
             state: Own::Live,
+            fill: FILL_UNKNOWN,
             s0: param.s0,
             s1: param.s1,
         });
@@ -6238,6 +6702,23 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         );
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::UndrainedFinish {
+        r#out.extend(
+            in "E0402: ChunkSeq::finish fails unless the sequence is drained, which would drop linear values; pop and consume every element of "
+                .as_bytes()
+        );
+        if fault.name == NONE32 {
+            r#out.extend(in "the sequence first".as_bytes());
+        } else {
+            r#out.extend(in "'".as_bytes());
+            push_name(in names, fault.name, inout r#out);
+            r#out.extend(in "' first".as_bytes());
+        }
+    } else if fault.code == LinearCode::BorrowedTemporary {
+        r#out.extend(
+            in "E0302: bind a temporary linear value before borrowing it, then consume it explicitly"
+                .as_bytes()
+        );
     } else if fault.code == LinearCode::ScopeAbort {
         r#out.extend(
             in "E0402: an abortable child may abandon its sibling's linear result".as_bytes()

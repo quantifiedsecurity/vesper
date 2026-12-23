@@ -7,7 +7,7 @@
 //! declarations in the facts of `vesper tool-facts lint`, which the shipped
 //! compiler (not the Rust one) answers, so no compiler crate is linked. The
 //! certificate is byte-identical to the one `tests/fixtures/self_host/parser_eof.rs`
-//! writes from the Rust `World` (the differential of #7200).
+//! of the `rust-compiler-final` tag writes from the Rust `World`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path as FsPath, PathBuf};
@@ -36,7 +36,7 @@ const LEAN_ENV: &str = "VESPER_LEAN";
 const WRAPPING_OPERATORS: [&str; 3] = ["+%", "-%", "*%"];
 /// The facts kind of `vesper tool-facts` (the checked declarations).
 const FACTS_KIND: &str = "lint";
-/// The front end's own files (`FRONT_END` of tests/fixtures/self_host/driver.rs)
+/// The front end's own files (`FRONT_END` of the tag's `tests/fixtures/self_host/driver.rs`)
 /// and the prefixes of the rest it reads, in `packages/vesper-compiler/src`.
 const FRONT_END_FILES: [&str; 5] = [
     "lexer.ves",

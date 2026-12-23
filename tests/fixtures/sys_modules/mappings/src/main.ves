@@ -1,0 +1,169 @@
+// Maps anonymous memory, runs every accessor of `sys::memory`'s mapping over
+// it, and reads it in place through its view. The exit status is the number of the first check that fails, or 0.
+use self::sys::memory::{MAP_ANONYMOUS, MAP_PRIVATE, MS_SYNC, PROT_READ, PROT_WRITE, Region};
+use self::sys::memory::{mmap, msync, munmap};
+
+const PAGE: usize = 4096;
+const ANONYMOUS: i32 = -1;
+
+// The access of `region` at `offset` that must raise.
+fn refused(in region: Region, offset: u64) -> bool eff [Ffi[memory]] {
+    handle Fail[RuntimeError] in {
+        let _ = region.atomic_load_u32(offset, MemoryOrder::Acquire);
+    } with {
+        return _ => false,
+        raise(_, _) => true,
+    }
+}
+
+fn narrow(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    region.write_volatile_u8(0, 200);
+    region.write_volatile_u16(2, 51966);
+    if region.read_volatile_u8(0) != 200
+        || region.atomic_load_u16(2, MemoryOrder::SeqCst) != 51966
+    {
+        return 1;
+    }
+    region.atomic_store_u8(1, 9, MemoryOrder::Release);
+    if region.atomic_load_u8(1, MemoryOrder::Relaxed) != 9 || region.read_volatile_u16(0) != 2504 {
+        return 2;
+    }
+    0
+}
+
+fn words(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    region.write_volatile_u32(4, 4000000000);
+    region.atomic_store_u64(8, 1311768467463790320, MemoryOrder::Release);
+    if region.read_volatile_u32(4) != 4000000000
+        || region.atomic_load_u64(8, MemoryOrder::Acquire) != 1311768467463790320
+    {
+        return 3;
+    }
+    if region.atomic_cas_u32(4, 4000000000, 5, MemoryOrder::SeqCst) != 4000000000
+        || region.atomic_cas_u32(4, 4000000000, 6, MemoryOrder::SeqCst) != 5
+        || region.atomic_load_u32(4, MemoryOrder::Acquire) != 5
+    {
+        return 4;
+    }
+    if region.atomic_cas_u64(8, 1311768467463790320, 1, MemoryOrder::SeqCst) != 1311768467463790320
+        || region.read_volatile_u64(8) != 1
+    {
+        return 5;
+    }
+    0
+}
+
+fn copies(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    region.copy_from_slice(64, in "mapping".as_bytes());
+    let mut held = [0u8; 7];
+    region.copy_to_slice(64, inout held[..]);
+    if held[0] != 109 || held[6] != 103 || region.read_volatile_u8(65) != 97 {
+        return 6;
+    }
+    let mut nothing = ChunkSeq::new[u8]();
+    region.copy_to_slice(4096, inout nothing[..]);
+    0
+}
+
+fn sum(in bytes: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..bytes.len() {
+        total = total +% widen_u64(bytes.try_get(i).unwrap_or(0));
+    }
+    total
+}
+
+// The view's slices read what the region's accessors wrote, and the region
+// comes back where it was.
+fn viewed(sink region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    let mut view = region.view();
+    let length = view.len();
+    let word = sum(in view.data[64..71]);
+    let _ = view.data.try_set(71, 33);
+    let mut back = view.unview();
+    // An access that raised here would drop the region it holds.
+    let written = handle Fail[RuntimeError] in {
+        back.read_volatile_u8(71)
+    } with {
+        return byte => byte,
+        raise(_, _) => 0,
+    };
+    let size = back.len();
+    let released = match munmap(sink back) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if length != 4096 || size != 4096 {
+        16
+    } else if word != 748 {
+        17
+    } else if written != 33 {
+        18
+    } else if !released {
+        15
+    } else {
+        0
+    }
+}
+
+fn exercise(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    if region.len() != 4096 {
+        return 7;
+    }
+    let first = narrow(inout region);
+    if first != 0 {
+        return first;
+    }
+    let second = words(inout region);
+    if second != 0 {
+        return second;
+    }
+    copies(inout region)
+}
+
+pub fn main() -> i32 eff [Ffi[memory]] {
+    // An empty mapping is refused, with the code of `errno`.
+    match mmap(0, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, ANONYMOUS, 0) {
+        Result::Ok(Option::None) => return 8,
+        Result::Ok(Option::Some(region)) => {
+            let _ = munmap(sink region);
+            return 9;
+        },
+        Result::Err(error) => if error.code != 22 {
+            return 10;
+        },
+    }
+    let mapped = mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, ANONYMOUS, 0);
+    let mut region = match mapped {
+        Result::Ok(Option::Some(region)) => region,
+        Result::Ok(Option::None) => return 11,
+        Result::Err(_) => return 11,
+    };
+    let outcome = handle Fail[RuntimeError] in {
+        exercise(inout region)
+    } with {
+        return status => status,
+        raise(_, _) => 12,
+    };
+    // Past the end, across the end and misaligned.
+    let bounded = refused(in region, 4096) && refused(in region, 4094) && refused(in region, 2);
+    let synced = match msync(in region, PAGE, MS_SYNC) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let status = handle Fail[RuntimeError] in {
+        viewed(sink region)
+    } with {
+        return status => status,
+        raise(_, _) => 19,
+    };
+    if outcome != 0 {
+        outcome
+    } else if !bounded {
+        13
+    } else if !synced {
+        14
+    } else {
+        status
+    }
+}

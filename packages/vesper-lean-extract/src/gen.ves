@@ -9,7 +9,17 @@
 // differential compares the other functions.
 
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
-use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, w};
+use @vesper/check-data::util::{
+    ENVIRONMENT_RECORD_PREFIX,
+    add,
+    inc,
+    n32,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    w,
+};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use self::arithmetic::{
     decide,
@@ -101,6 +111,7 @@ use self::ast::{
     X_MATCH,
     X_MUTABLE_VIEW_MATCH,
     X_NAME,
+    X_RETURN,
     X_STRUCT,
     X_TRY,
     X_TUPLE,
@@ -231,6 +242,7 @@ use self::ty::{
     primitive,
     report,
     spells,
+    syncing_fn_type,
     ty_check,
     ty_error,
     ty_error_m,
@@ -1017,6 +1029,8 @@ fn effectful_fn_type(in types: Types, ty: u32) -> bool {
     row.n > 0 || row.tail != 0
 }
 
+const SYNC_UNDER_HANDLER_REFUSAL: Str = "Lean extraction does not model keep-writes for an abortable call, inside a handler, through a function value with inout parameters made outside it";
+
 // `adapt_callable(value, t, depth)`.
 fn adapt_callable(
     inout builder: B,
@@ -1027,6 +1041,10 @@ fn adapt_callable(
     depth: u64,
 ) -> T {
     if depth >= gen.layers.len() || !effectful_fn_type(in types, ty) {
+        return value;
+    }
+    if syncing_fn_type(in builder, in types, ty) {
+        builder.fail(in SYNC_UNDER_HANDLER_REFUSAL);
         return value;
     }
     let param_count = w(types.node(ty).n);
@@ -2414,7 +2432,7 @@ fn expr_inner(
         return_vector[u64](inout builder.work.words, sink args);
         return extracted_value;
     }
-    if kind == X_LOOP {
+    if kind == X_LOOP || kind == X_RETURN {
         builder.fail(in LOOP_REFUSAL);
         return unit(inout builder);
     }
@@ -2873,6 +2891,67 @@ fn assign_expr(
     return_vector[u32](inout builder.work.ids, sink path);
 }
 
+// The block statement whose words start at `at`, moving `at` past it. One
+// that never returns sets `diverged` and leaves its value in `result`.
+fn statement(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    expr_id: u64,
+    inout at: u64,
+    inout diverged: bool,
+    inout result: T,
+    inout r#out: ChunkSeq[T],
+) {
+    let kind = ctx.ast.x(expr_id, at);
+    if kind == 0 {
+        let stmt_expr = ctx.ast.x(expr_id, inc(at));
+        at = add(at, 2);
+        if never(in builder, in types, type_of(in ctx, stmt_expr)) {
+            result = expr(inout builder, inout types, in ctx, inout gen, stmt_expr, inout r#out);
+            diverged = true;
+            return;
+        }
+        expr(inout builder, inout types, in ctx, inout gen, stmt_expr, inout r#out);
+    } else {
+        let pat_id = ctx.ast.x(expr_id, inc(at));
+        let declared = ctx.ast.xt(expr_id, add(at, 2));
+        let fallback = ctx.ast.xt(expr_id, add(at, 3));
+        let init_id = ctx.ast.x(expr_id, add(at, 4));
+        at = add(at, 5);
+        if never(in builder, in types, type_of(in ctx, init_id)) {
+            result = expr(inout builder, inout types, in ctx, inout gen, init_id, inout r#out);
+            diverged = true;
+            return;
+        }
+        let init_value = expr(inout builder, inout types, in ctx, inout gen, init_id, inout r#out);
+        let mut inferred = declared;
+        if declared == NONE32 {
+            inferred = type_of(in ctx, init_id);
+            if inferred == NONE32 {
+                if fallback != NONE32 {
+                    inferred = fallback;
+                } else if ctx.ast.kind(init_id) == X_NAME && gen.has(ctx.ast.xs(init_id, 0)) {
+                    inferred = gen.local(gen.find(ctx.ast.xs(init_id, 0))).ty;
+                } else {
+                    inferred = ctx.infer;
+                }
+            }
+        }
+        bind_pattern(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            pat_id,
+            inferred,
+            init_value,
+            inout r#out,
+        );
+    }
+}
+
 fn block_expr(
     inout builder: B,
     inout types: Types,
@@ -2887,65 +2966,19 @@ fn block_expr(
     let mut diverged = false;
     let mut result = T { a: 0, n: 0 };
     for i in 0..stmt_count {
-        let kind = ctx.ast.x(expr_id, at);
-        if kind == 0 {
-            let stmt_expr = ctx.ast.x(expr_id, inc(at));
-            at = add(at, 2);
-            if never(in builder, in types, type_of(in ctx, stmt_expr)) {
-                result = expr(
-                    inout builder,
-                    inout types,
-                    in ctx,
-                    inout gen,
-                    stmt_expr,
-                    inout r#out,
-                );
-                diverged = true;
-                break;
-            }
-            expr(inout builder, inout types, in ctx, inout gen, stmt_expr, inout r#out);
-        } else {
-            let pat_id = ctx.ast.x(expr_id, inc(at));
-            let declared = ctx.ast.xt(expr_id, add(at, 2));
-            let fallback = ctx.ast.xt(expr_id, add(at, 3));
-            let init_id = ctx.ast.x(expr_id, add(at, 4));
-            at = add(at, 5);
-            if never(in builder, in types, type_of(in ctx, init_id)) {
-                result = expr(inout builder, inout types, in ctx, inout gen, init_id, inout r#out);
-                diverged = true;
-                break;
-            }
-            let init_value = expr(
-                inout builder,
-                inout types,
-                in ctx,
-                inout gen,
-                init_id,
-                inout r#out,
-            );
-            let mut inferred = declared;
-            if declared == NONE32 {
-                inferred = type_of(in ctx, init_id);
-                if inferred == NONE32 {
-                    if fallback != NONE32 {
-                        inferred = fallback;
-                    } else if ctx.ast.kind(init_id) == X_NAME && gen.has(ctx.ast.xs(init_id, 0)) {
-                        inferred = gen.local(gen.find(ctx.ast.xs(init_id, 0))).ty;
-                    } else {
-                        inferred = ctx.infer;
-                    }
-                }
-            }
-            bind_pattern(
-                inout builder,
-                inout types,
-                in ctx,
-                inout gen,
-                pat_id,
-                inferred,
-                init_value,
-                inout r#out,
-            );
+        statement(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            expr_id,
+            inout at,
+            inout diverged,
+            inout result,
+            inout r#out,
+        );
+        if diverged {
+            break;
         }
     }
     if !diverged {
@@ -2959,6 +2992,218 @@ fn block_expr(
     }
     gen.scope.truncate(scope_len);
     result
+}
+
+// The words a block statement takes: an expression, or a `let`.
+const EXPRESSION_STATEMENT_WORDS: u64 = 2;
+const LET_STATEMENT_WORDS: u64 = 5;
+
+// Where the words of statement `index` of block `block_id` start.
+fn statement_at(in ctx: Y, block_id: u64, index: u64) -> u64 {
+    let mut at: u64 = 1;
+    for i in 0..index {
+        if ctx.ast.x(block_id, at) == 0 {
+            at = add(at, EXPRESSION_STATEMENT_WORDS);
+        } else {
+            at = add(at, LET_STATEMENT_WORDS);
+        }
+    }
+    at
+}
+
+// The `return` that ends block `block_id`, as its tail or its last
+// statement, or NONE.
+fn final_return(in ctx: Y, block_id: u64) -> u64 {
+    if ctx.ast.kind(block_id) != X_BLOCK {
+        return NONE;
+    }
+    let count = ctx.ast.x(block_id, 0);
+    let mut last = ctx.ast.x(block_id, statement_at(in ctx, block_id, count));
+    if last == NONE && count > 0 {
+        let at = statement_at(in ctx, block_id, count -% 1);
+        if ctx.ast.x(block_id, at) == 0 {
+            last = ctx.ast.x(block_id, inc(at));
+        }
+    }
+    if last == NONE || ctx.ast.kind(last) != X_RETURN {
+        return NONE;
+    }
+    last
+}
+
+// Whether `expr_id` is `if c { ..; return v; }` with no `else`.
+fn is_guard(in ctx: Y, expr_id: u64) -> bool {
+    ctx.ast.kind(expr_id) == X_IF
+        && ctx.ast.x(expr_id, 2) == NONE
+        && final_return(in ctx, ctx.ast.x(expr_id, 1)) != NONE
+}
+
+// Whether a statement of the body `block_id` is a guard.
+fn has_guard(in ctx: Y, block_id: u64) -> bool {
+    if ctx.ast.kind(block_id) != X_BLOCK {
+        return false;
+    }
+    for i in 0..ctx.ast.x(block_id, 0) {
+        let at = statement_at(in ctx, block_id, i);
+        if ctx.ast.x(block_id, at) == 0 && is_guard(in ctx, ctx.ast.x(block_id, inc(at))) {
+            return true;
+        }
+    }
+    false
+}
+
+// The action that returns `value` from `func`: its result, then its `inout`
+// parameters as they are now.
+fn returned(
+    inout builder: B,
+    in types: Types,
+    in ctx: Y,
+    inout gen: G,
+    func: SrcFn,
+    value: T,
+    inout r#out: ChunkSeq[T],
+) -> T {
+    let result_tmp = temp(inout builder, inout gen);
+    let result_ty = ty(inout builder, in types, in ctx, in gen, func.result);
+    let_local(inout builder, inout r#out, result_tmp, value, true, result_ty, false);
+    let mut values = empty();
+    let result_ref = lref(inout builder, result_tmp);
+    values.push(result_ref);
+    for i in 0..func.param_count {
+        if ctx.ast.param_pass(func, i) == TyPass::Inout {
+            let inout_value = var(inout builder, in gen, ctx.ast.param_name(func, i));
+            values.push(inout_value);
+        }
+    }
+    let values_tuple = tuple(inout builder, in values);
+    let pure_values = pure(inout builder, values_tuple);
+    sequence(inout builder, in r#out, pure_values)
+}
+
+// The action of the body block of `func` from statement `first`. A guard
+// splits it: `if c` then return, else the rest of the body.
+fn guarded_body(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    func: SrcFn,
+    first: u64,
+    inout r#out: ChunkSeq[T],
+) -> T {
+    let count = ctx.ast.x(func.body, 0);
+    let mut at = statement_at(in ctx, func.body, first);
+    let mut diverged = false;
+    let mut result = T { a: 0, n: 0 };
+    for i in first..count {
+        if ctx.ast.x(func.body, at) == 0 && is_guard(in ctx, ctx.ast.x(func.body, inc(at))) {
+            let guard = ctx.ast.x(func.body, inc(at));
+            let cond = expr(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                ctx.ast.x(guard, 0),
+                inout r#out,
+            );
+            let scope_len = gen.scope.len();
+            let current_len = gen.current.len();
+            let early = early_return(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                func,
+                ctx.ast.x(guard, 1),
+            );
+            gen.scope.truncate(scope_len);
+            gen.current.truncate(current_len);
+            let mut rest_out = empty();
+            let rest = guarded_body(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                func,
+                inc(i),
+                inout rest_out,
+            );
+            gen.scope.truncate(scope_len);
+            gen.current.truncate(current_len);
+            let branches = ite(inout builder, cond, early, rest);
+            return sequence(inout builder, in r#out, branches);
+        }
+        statement(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            func.body,
+            inout at,
+            inout diverged,
+            inout result,
+            inout r#out,
+        );
+        if diverged {
+            break;
+        }
+    }
+    if !diverged {
+        let tail = ctx.ast.x(func.body, at);
+        if tail != NONE {
+            result = expr(inout builder, inout types, in ctx, inout gen, tail, inout r#out);
+        } else {
+            result = unit(inout builder);
+        }
+    }
+    returned(inout builder, in types, in ctx, inout gen, func, result, inout r#out)
+}
+
+// The branch a guard takes: the statements of block `block_id`, then the
+// function returns.
+fn early_return(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    func: SrcFn,
+    block_id: u64,
+) -> T {
+    let mut r#out = empty();
+    let count = ctx.ast.x(block_id, 0);
+    let exit = final_return(in ctx, block_id);
+    let mut before = count;
+    if ctx.ast.x(block_id, statement_at(in ctx, block_id, count)) == NONE {
+        before = count -% 1;
+    }
+    let mut at: u64 = 1;
+    let mut diverged = false;
+    let mut result = T { a: 0, n: 0 };
+    for i in 0..before {
+        statement(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            block_id,
+            inout at,
+            inout diverged,
+            inout result,
+            inout r#out,
+        );
+        if diverged {
+            break;
+        }
+    }
+    if !diverged {
+        let value = ctx.ast.x(exit, 0);
+        if value != NONE {
+            result = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+        } else {
+            result = unit(inout builder);
+        }
+    }
+    returned(inout builder, in types, in ctx, inout gen, func, result, inout r#out)
 }
 
 fn match_expr(
@@ -4511,8 +4756,6 @@ fn local_call(
         let unit_value = unit(inout builder);
         values.push(unit_value);
     }
-    let fn_ref = lref(inout builder, gen.cur(entry.id));
-    let call_term = app(inout builder, fn_ref, in values);
     let effectful = effectful_fn_type(in types, entry.ty);
     let mut states: ChunkSeq[St] = ChunkSeq::new[St]();
     for i in 0..w(fn_node.n) {
@@ -4526,12 +4769,39 @@ fn local_call(
             });
         }
     }
-    if states.len() > 0 && abortable_row(in types, in ctx, fn_node.r2) {
-        builder.fail(
-            in "Lean extraction does not model keep-writes for an abortable call through a function value with inout parameters"
+    if syncing_fn_type(in builder, in types, entry.ty) {
+        if entry.depth < gen.layers.len() {
+            builder.fail(in SYNC_UNDER_HANDLER_REFUSAL);
+            return unit(inout builder);
+        }
+        let mut has_sync = false;
+        let vars = vars_new();
+        let sync_value = callee_sync(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            in states,
+            in vars,
+            inout has_sync,
         );
-        return unit(inout builder);
+        if has_sync {
+            values.push(sync_value);
+        } else {
+            // Nothing here holds the writes: the callee's are dropped with
+            // its frame.
+            let mut names: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
+            let ignored = builder.intern(in "$ignored");
+            names.push(ignored);
+            let unit_value = unit(inout builder);
+            let pure_unit = pure(inout builder, unit_value);
+            let no_sync = inferred(inout builder, in names, pure_unit);
+            values.push(no_sync);
+            return_vector[u32](inout builder.work.ids, sink names);
+        }
     }
+    let fn_ref = lref(inout builder, gen.cur(entry.id));
+    let call_term = app(inout builder, fn_ref, in values);
     let mut result = no_t();
     if effectful {
         let lifted = lift_action(inout builder, in gen, call_term, entry.depth);
@@ -4836,6 +5106,17 @@ fn assign_states(
                 value,
                 inout r#out,
             );
+            if path.is_empty() {
+                assign_environment(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    root,
+                    value,
+                    inout r#out,
+                );
+            }
         } else {
             for q in 0..borrowed.proj_count {
                 let mut proj: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
@@ -4870,6 +5151,63 @@ fn assign_states(
                 return_vector[u32](inout builder.work.ids, sink target);
             }
         }
+        return_vector[u32](inout builder.work.ids, sink path);
+    }
+}
+
+// The captured locals an environment record of type `ty` holds, by its
+// field names: a closure that changes several captures borrows them as one
+// record (the driver's `lent_state` rewrite).
+fn environment_fields(in types: Types, in ctx: Y, in builder: B, ty: u32) -> ChunkSeq[u32] {
+    let mut fields = ChunkSeq::new[u32]();
+    if ty == NONE32 {
+        return fields;
+    }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named
+        || !starts_with(in builder, node.name, in ENVIRONMENT_RECORD_PREFIX)
+    {
+        return fields;
+    }
+    let adt_index = ctx.env.world.lookup(node.name);
+    if adt_index == NONE32 {
+        return fields;
+    }
+    let adt = ctx.env.world.adt(adt_index);
+    let variant = ctx.env.world.variant(w(adt.va));
+    for i in 0..w(variant.fc) {
+        fields.push(ctx.env.world.field(add(w(variant.fa), i)).name);
+    }
+    fields
+}
+
+// Copies each field of the environment record just written to `root` back
+// into the captured local it holds.
+fn assign_environment(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    root: u32,
+    value: T,
+    inout r#out: ChunkSeq[T],
+) {
+    let local_index = gen.find(root);
+    if local_index == NONE64 {
+        return;
+    }
+    let ty = gen.local(local_index).ty;
+    let fields = environment_fields(in types, in ctx, in builder, ty);
+    for i in 0..fields.len() {
+        let name = sym_at(in fields, i);
+        if !gen.has(name) {
+            continue;
+        }
+        let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
+        path.push(name);
+        let field = get_path(inout builder, inout types, in ctx, value, ty, in path, 0);
+        path.clear();
+        assign(inout builder, inout types, in ctx, inout gen, name, in path, field, inout r#out);
         return_vector[u32](inout builder.work.ids, sink path);
     }
 }
@@ -4950,6 +5288,23 @@ fn callee_sync(
             let current_ref = lref(inout builder, lean);
             let none = unit(inout builder);
             let_local(inout builder, inout body, lean, current_ref, false, none, true);
+            // An environment record also writes the captures it holds.
+            let fields = environment_fields(
+                in types,
+                in ctx,
+                in builder,
+                gen.local(local_index).ty,
+            );
+            for j in 0..fields.len() {
+                let field_index = gen.find(sym_at(in fields, j));
+                if field_index == NONE64 {
+                    continue;
+                }
+                let field_lean = gen.cur(gen.local(field_index).id);
+                let field_ref = lref(inout builder, field_lean);
+                let none = unit(inout builder);
+                let_local(inout builder, inout body, field_lean, field_ref, false, none, true);
+            }
         }
         return_vector[u32](inout builder.work.ids, sink path);
     }
@@ -6572,6 +6927,24 @@ fn closure(
         let binder = anonymous(inout builder, B_EXPLICIT, unit_ty);
         arguments.push(binder);
     }
+    let syncing = syncing_fn_type(in builder, in types, fn_ty);
+    if syncing {
+        let mut states = empty();
+        for i in 0..pcount {
+            if widen_u64(types.param_pass(fn_ty, i)) == TyPass::Inout {
+                let param_term = ty(inout builder, in types, in ctx, in gen, types.arg(fn_ty, i));
+                states.push(param_term);
+            }
+        }
+        let states_ty = product(inout builder, in states);
+        let monad_ref = named(inout builder, in MONAD_PARAM);
+        let unit_ty = global(inout builder, in "Unit");
+        let monad_unit = app1(inout builder, monad_ref, unit_ty);
+        let sync_arrow = arrow(inout builder, states_ty, monad_unit);
+        let sync_sym = builder.intern(in SYNC);
+        let binder = explicit(inout builder, sync_sym, sync_arrow);
+        arguments.push(binder);
+    }
     let mut stmts = empty();
     for i in 0..captures.len() {
         let capture_name = sym_at(in captures, i);
@@ -6587,6 +6960,17 @@ fn closure(
         let arg_ref = lref(inout builder, sym_at(in arg_names, i));
         let none = unit(inout builder);
         let_local(inout builder, inout stmts, lean, arg_ref, false, none, true);
+    }
+    if syncing {
+        gen.own_sync = true;
+        gen.own_sync_start = gen.index_pool.len();
+        for i in 0..pcount {
+            if widen_u64(types.param_pass(fn_ty, i)) == TyPass::Inout {
+                let local_index = gen.find(ctx.ast.xs(expr_id, add(2, i)));
+                gen.index_pool.push(gen.local(local_index).id);
+            }
+        }
+        gen.own_sync_count = gen.index_pool.len() -% gen.own_sync_start;
     }
     let value = expr(inout builder, inout types, in ctx, inout gen, body, inout stmts);
     let result_tmp = temp(inout builder, inout gen);
@@ -7418,22 +7802,13 @@ pub fn function(
     if func.body == NONE {
         builder.fail(in "missing function body");
     }
-    let term = expr(inout builder, inout types, in ctx, inout gen, func.body, inout r#out);
-    let result_tmp = temp(inout builder, inout gen);
-    let result_ty = ty(inout builder, in types, in ctx, in gen, func.result);
-    let_local(inout builder, inout r#out, result_tmp, term, true, result_ty, false);
-    let mut values = empty();
-    let result_ref = lref(inout builder, result_tmp);
-    values.push(result_ref);
-    for i in 0..func.param_count {
-        if ctx.ast.param_pass(func, i) == TyPass::Inout {
-            let inout_value = var(inout builder, in gen, ctx.ast.param_name(func, i));
-            values.push(inout_value);
-        }
-    }
-    let values_tuple = tuple(inout builder, in values);
-    let pure_values = pure(inout builder, values_tuple);
-    let body0 = sequence(inout builder, in r#out, pure_values);
+    // A pure function that returns early is taken as a control-flow graph.
+    let body0 = if fn_effectful(in types, in ctx, func_index) && has_guard(in ctx, func.body) {
+        guarded_body(inout builder, inout types, in ctx, inout gen, func, 0, inout r#out)
+    } else {
+        let term = expr(inout builder, inout types, in ctx, inout gen, func.body, inout r#out);
+        returned(inout builder, in types, in ctx, inout gen, func, term, inout r#out)
+    };
     let mut body = if effectful {
         body0
     } else {

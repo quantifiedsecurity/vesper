@@ -23,6 +23,7 @@ use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
+use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::Gen;
@@ -33,6 +34,9 @@ use super::body::{
     FIELDS_SLOT,
     Header,
     JUMP_ARGUMENTS,
+    LANE_F32,
+    LANE_F64,
+    LANE_I128,
     LANE_I64,
     LANE_PRODUCT,
     NO_LOCAL,
@@ -757,6 +761,21 @@ impl Gen {
                     );
                     n = add(n, self.graph_call_count_at(closure, inc(depth), in captures));
                 }
+            }
+            return n;
+        }
+        if callee == NONE64 && depth < INLINE_DEPTH {
+            let targets = record_closures(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                fi,
+                in env,
+                x,
+            );
+            let mut n: u64 = 0;
+            for k in 0..targets.len() {
+                n = add(n, self.closure_call_count(u64_at(in targets, k)));
             }
             return n;
         }
@@ -1581,8 +1600,10 @@ impl Gen {
         let mut op_base = add(ret_base, self.graph_call_count(r.ret_graph));
         extra.push(r.op_n);
         let tail = if r.stateful { 2 } else { 1 };
-        // The operations whose clauses resume before their tail.
-        let mut saved_ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Whether a clause keeps frames, and the `return`s of the enclosing
+        // function planned before this handler.
+        let mut frames = false;
+        let exits = self.function_exits;
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
             let params = op.pat_n -% tail;
@@ -1602,6 +1623,15 @@ impl Gen {
             let outer_cont = self.bound_cont;
             self.bound_cont = cont_name;
             let saved_mark = self.saved_conts.len();
+            // A clause that works after it resumes can run again before it
+            // gets there when a loop of the body performs its operation: it
+            // then keeps a frame for each run.
+            let mut own: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            own.push(j);
+            let again = cont_name != NO_LOCAL
+                && self.operates_in_loop(r.body, r, in own, false, 0, in self.fn_env);
+            let outer_framed = self.framed_cont;
+            self.framed_cont = again;
             // The continuation is a word (its control tag), as a function
             // value is in a graph that calls one.
             let outer_lane = self.fn_lane;
@@ -1609,21 +1639,18 @@ impl Gen {
             let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
             self.fn_lane = outer_lane;
             self.bound_cont = outer_cont;
+            self.framed_cont = outer_framed;
             if !ok {
                 return self.handle_refused(HANDLE_RAISE_GRAPH);
             }
-            if cont_name != NO_LOCAL && self.resumes_saved(cont_name, saved_mark) {
-                saved_ops.push(j);
+            if again && self.resumes_saved(cont_name, saved_mark) {
+                // An enclosing handler could leave past the waiting frames.
+                if !self.hstack.is_empty() || !self.clause_fits_frame(op.graph, in h) {
+                    return self.handle_refused(HANDLE_NESTED_BLOCKS);
+                }
+                frames = true;
             }
             op_base = add(op_base, self.graph_call_count(op.graph));
-        }
-        // A saved resumption returns through one slot per operation site, so
-        // no site of its operation that the body reaches may run again before
-        // it returns.
-        if !saved_ops.is_empty()
-            && self.operates_in_loop(r.body, r, in saved_ops, false, 0, in self.fn_env)
-        {
-            return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
         // The handled body, with this handler in scope.
         self.hstack.push(
@@ -1640,6 +1667,10 @@ impl Gen {
         }
         if !self.body_return_clause(r, ret_base, in h, inout builtin_calls, inout extra) {
             return self.handle_refused(HANDLE_RETURN_GRAPH);
+        }
+        // A `return` from the function would leave the waiting frames behind.
+        if frames && self.function_exits != exits {
+            return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
         true
     }
@@ -1666,6 +1697,75 @@ impl Gen {
         let planned = self.body_nested(r.ret_graph, base, in h, inout builtin_calls, inout extra);
         self.bound_cont = outer_cont;
         planned
+    }
+
+    // Whether a frame can hold everything the clause graph `fi` has when it
+    // resumes: every value and local is a scalar that owns nothing, and it
+    // inlines no function, holds no handler and makes no closure. A function
+    // that can fail is refused, since leaving by a raise would skip the
+    // frames.
+    fn clause_fits_frame(inout self, fi: u64, in top: Header) -> bool {
+        if !top.fails.is_empty() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let h = self.body_header(f);
+        for k in 0..h.vty.len() {
+            if !self.frame_value(n32(u64_at(in h.vty, k))) {
+                return false;
+            }
+        }
+        for k in 0..h.lty.len() {
+            if !self.frame_value(n32(u64_at(in h.lty, k))) {
+                return false;
+            }
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = self.program.inst(x);
+                // A real call has its own frame and a builtin expands to
+                // values, but an inlined graph can borrow storage that the
+                // clause does not own.
+                if i.op == Op::Handle
+                    || i.op == Op::Closure
+                    || (i.op == Op::Call
+                        && inline_callee_in(in self.inline_by_name, n32(self.program.op(i.a)))
+                            != NONE64)
+                    || (i.op == Op::Indirect
+                        && is_site(
+                            in self.program,
+                            in self.inline_by_name,
+                            in self.fn_by_name,
+                            fi,
+                            in self.fn_env,
+                            x,
+                        ))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether a value of type `t` is one a resume frame can save and restore
+    // by its bits.
+    fn frame_value(inout self, t: u32) -> bool {
+        // A function value, the continuation among them, is its tag.
+        let d = default_type(inout self.ctx.types, t);
+        if self.ctx.types.node(d).kind == TyKind::Fn {
+            return true;
+        }
+        let lane = self.body_lane(t);
+        (lane == LANE_I64
+            || lane == LANE_F32
+            || lane == LANE_F64
+            || lane == LANE_I128
+            || self.body_unit(t))
+            && !type_needs_drop(inout self.ctx, t)
+            && !contains_box(inout self.ctx, t)
     }
 
     // Whether a clause resumes the continuation `cont` before its tail,
@@ -2133,9 +2233,9 @@ impl Gen {
     }
 
     // The words of `INST_RESUME`: the continuation's name, whether the call
-    // is the clause's tail and the result's lane; the operands are the
-    // callee, then the arguments (the operation's result, then the handler's
-    // new state).
+    // is the clause's tail, the result's lane and whether the clause keeps a
+    // frame while it waits; the operands are the callee, then the arguments
+    // (the operation's result, then the handler's new state).
     pub fn body_resume(
         inout self,
         in h: Header,
@@ -2174,6 +2274,7 @@ impl Gen {
         extra.push(self.bound_cont);
         extra.push(if tail { 1 } else { 0 });
         extra.push(result_lane);
+        extra.push(if !tail && self.framed_cont { 1 } else { 0 });
         true
     }
 
@@ -2212,6 +2313,8 @@ pub const CLOSURE_TARGET: u64 = 1099511627776;
 const CLOSURE_GRAPH_PREFIX: Str = "$closure_";
 // The name of a handler clause's graph (`ir::nested_name`).
 const CLAUSE_GRAPH_PREFIX: Str = "$handler_clause_";
+// The prefix of a foreign (`.vsys`) operation's name.
+const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // The projection count of a read's operands (`arrays.ves`'s layout).
 const READ_PROJECTIONS: u64 = 3;
 const CLOSURE_GRAPH_PREFIX_LEN: u64 = 9;
@@ -2866,6 +2969,38 @@ pub fn site_target(
     static_function_in(in program, in inline, in fns, fi, in env, program.op(i.a))
 }
 
+// The function the foreign call at instruction `x` of graph `fi` hands C:
+// the name + 1 of the one named function among its arguments, bound here or
+// by the calls that inline the graph. 0 for another call, a closure or a
+// second function, which have no trampoline.
+fn foreign_target(
+    in program: Program,
+    in names: Names,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+) -> u64 {
+    let i = program.inst(x);
+    if !names.has_prefix(n32(program.op(i.a)), in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+        return 0;
+    }
+    let mut target: u64 = 0;
+    for k in 0..program.op(inc(i.a)) {
+        let value = call_arg_value(in program, i.a, k);
+        let found = static_function_in(in program, in inline, in fns, fi, in env, value);
+        if found == 0 {
+            continue;
+        }
+        if target != 0 || found >= CLOSURE_TARGET {
+            return 0;
+        }
+        target = found;
+    }
+    target
+}
+
 // Whether instruction `x` of graph `fi` is a call the request lists in a
 // nested graph: an `Op::Call`, or an `Op::Indirect` of a known function.
 fn is_site(
@@ -2963,7 +3098,7 @@ fn graph_call_insts(
             } else if op == Op::Call {
                 let at = r#out.len() / NESTED_SITE_WORDS;
                 r#out.push(x);
-                r#out.push(0);
+                r#out.push(foreign_target(in program, in names, in inline, in fns, fi, in env, x));
                 r#out.push(site_bound(in program, in inline, in fns, fi, in env, x));
                 r#out.push(parent);
                 inline_call_insts(
@@ -3042,6 +3177,32 @@ fn indirect_call_insts(
     }
 }
 
+// The closures the call `x` of graph `fi` statically passes to a function it
+// does not expand: each runs from a record (body.ves `value_taking`), in the
+// order of the arguments.
+pub fn record_closures(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let i = program.inst(x);
+    if i.op != Op::Call || inline_site_in(in program, in inline, x) != NONE64 {
+        return found;
+    }
+    for k in 0..program.op(inc(i.a)) {
+        let value = program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
+        let target = static_function_in(in program, in inline, in fns, fi, in env, value);
+        if target >= CLOSURE_TARGET {
+            found.push(target);
+        }
+    }
+    found
+}
+
 // The calls of the graph the call `x` of graph `fi` inlines
 // (`native::inline_calls`), `INLINE_DEPTH` levels deep as the walk inlines
 // them.
@@ -3059,7 +3220,28 @@ fn inline_call_insts(
     inout r#out: ChunkSeq[u64],
 ) {
     let callee = inline_site_in(in program, in inline, x);
-    if callee == NONE64 || depth >= INLINE_DEPTH {
+    if depth >= INLINE_DEPTH {
+        return;
+    }
+    if callee == NONE64 {
+        // A closure a call passes on as a record runs its graph from there.
+        let targets = record_closures(in program, in inline, in fns, fi, in env, x);
+        for k in 0..targets.len() {
+            let target = u64_at(in targets, k);
+            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            graph_call_insts(
+                in program,
+                in names,
+                in handlers,
+                in inline,
+                in fns,
+                closure_graph_of(in program, in names, target -% inc(CLOSURE_TARGET)),
+                inc(depth),
+                in none,
+                0,
+                inout r#out,
+            );
+        }
         return;
     }
     let inner = inner_env(in program, in inline, in fns, fi, in env, x, callee);

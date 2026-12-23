@@ -57,6 +57,7 @@ use self::wit::{
     Def,
     EXPORT_RUN as I_RUN,
     Field,
+    Foreign,
     Func,
     NONE32,
     P_STRING,
@@ -129,6 +130,16 @@ const TY_ENUM: u8 = 109;
 const TY_OPTION: u8 = 107;
 const TY_RESULT: u8 = 106;
 const TY_FUNC: u8 = 64;
+const TY_INSTANCE: u8 = 66;
+// Instance type declarations: a type, or an export of a name whose first byte
+// is its kind, followed by the sort and type it exports.
+const DECL_TYPE: u8 = 1;
+const DECL_EXPORT: u8 = 4;
+const EXPORT_PLAIN_NAME: u8 = 0;
+const EXTERN_FUNC: u8 = 1;
+// A function type's result: one value, or none.
+const RESULT_ONE: u8 = 0;
+const RESULT_NONE: u8 = 1;
 const TY_ASYNC_FUNC: u8 = 67;
 const MAX_FLAT_PARAMS: u64 = 16;
 const SANDBOX_ADAPTER_NAME: Str = "sandbox-adapter";
@@ -1215,6 +1226,87 @@ fn import_hosts(
     (host_insts, alias_types)
 }
 
+// The byte of the primitive type `ty_row`; 0 for any other type.
+fn primitive(in wit: Wit, ty_row: u32) -> u8 {
+    let ty = ty_at(in wit, ty_row);
+    if ty.kind == T_PRIM {
+        wrapping_u8(ty.data)
+    } else {
+        0
+    }
+}
+
+// The instance type of the foreign interface `foreign`: each function's type,
+// then its export. False when a parameter or result is not a primitive.
+fn foreign_instance_type(in wit: Wit, foreign: Foreign, inout r#out: ChunkSeq[u8]) -> bool {
+    r#out.push(TY_INSTANCE);
+    uleb(inout r#out, foreign.func_count *% 2);
+    for k in 0..foreign.func_count {
+        let func = func_at(in wit, add(foreign.func_start, k));
+        r#out.push(DECL_TYPE);
+        r#out.push(TY_FUNC);
+        uleb(inout r#out, func.param_count);
+        for p in 0..func.param_count {
+            let param = field_at(in wit, add(func.param_start, p));
+            put_name(inout r#out, in wit, param.name_start, param.name_len);
+            let prim = primitive(in wit, param.ty);
+            if prim == 0 {
+                return false;
+            }
+            r#out.push(prim);
+        }
+        if func.result == NONE32 {
+            r#out.push(RESULT_NONE);
+            r#out.push(0);
+        } else {
+            let prim = primitive(in wit, func.result);
+            if prim == 0 {
+                return false;
+            }
+            r#out.push(RESULT_ONE);
+            r#out.push(prim);
+        }
+        r#out.push(DECL_EXPORT);
+        r#out.push(EXPORT_PLAIN_NAME);
+        put_name(inout r#out, in wit, func.name_start, func.name_len);
+        r#out.push(EXTERN_FUNC);
+        uleb(inout r#out, k);
+    }
+    true
+}
+
+// Imports each foreign interface as an instance, and records it at its
+// number after the host interfaces.
+fn import_foreign(
+    inout builder.{item_count, names, r#out, section, section_id, space_counts, text}: B,
+    in wit: Wit,
+    inout host_insts: ChunkSeq[u32],
+) -> bool {
+    for i in 0..wit.foreign.len() {
+        let mut foreign = Foreign { name_start: 0, name_len: 0, func_start: 0, func_count: 0 };
+        if let Option::Some(entry) = wit.foreign.try_get(i) {
+            foreign = entry;
+        }
+        let name_end = add(foreign.name_start, foreign.name_len);
+        builder.item(S_TYPE);
+        if !foreign_instance_type(in wit, foreign, inout builder.section) {
+            return false;
+        }
+        let inst_type = builder.add(NS_TYPE, in wit.text.as_slice()[foreign.name_start..name_end]);
+        builder.item(S_IMPORT);
+        builder.section.push(EXPORT_PLAIN_NAME);
+        put_str(inout builder.section, in wit.text.as_slice()[foreign.name_start..name_end]);
+        builder.section.push(EXTERN_INSTANCE);
+        uleb(inout builder.section, widen_u64(inst_type));
+        let host_inst = builder.add(
+            NS_INSTANCE,
+            in wit.text.as_slice()[foreign.name_start..name_end],
+        );
+        let recorded = host_insts.try_set(add(if_count(), i), host_inst);
+    }
+    true
+}
+
 fn encode_component(
     in core: Slice[u8],
     in wit: Wit,
@@ -1226,15 +1318,21 @@ fn encode_component(
         return encode_plugin(in core, in wit, inout r#out, keep_names);
     }
     let mut builder = b_new();
-    let (host_insts, instance_table) = import_hosts(inout builder, in wit);
+    let (plain_insts, instance_table) = import_hosts(inout builder, in wit);
+    let mut host_insts = plain_insts;
     let mut instances = instance_table;
+    host_insts.resize(add(if_count(), wit.foreign.len()), NONE32);
+    instances.resize(add(if_count(), wit.foreign.len()), NONE32);
+    if !import_foreign(inout builder, in wit, inout host_insts) {
+        return X_IMPORT;
+    }
     let channel_types = channels(inout builder, in host_insts.as_slice());
     let producer_section = main_module(inout builder, in core);
     let core_info = read_core(in core);
     if !core_info.ok {
         return X_CORE;
     }
-    let Option::Some(plan) = plan_lowerings(in core_info, in host_insts.as_slice()) else {
+    let Option::Some(plan) = plan_lowerings(in core_info, in host_insts.as_slice(), in wit) else {
         return X_IMPORT;
     };
     let mut shim_inst = NONE32;

@@ -41,6 +41,7 @@ use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
+    Types,
     Vars,
     bind_type_parameters,
     debug_type,
@@ -50,6 +51,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
+use @vesper/check-data::world::World;
 use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
@@ -68,6 +70,8 @@ use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
+    APPEND_BUFFER_FORGET,
+    APPEND_BUFFER_ITEMS,
     ATOMIC_BOX_ADDRESS,
     ATOMIC_BOX_CELL_OF,
     ATOMIC_BOX_EXCHANGE,
@@ -942,6 +946,21 @@ pub const INST_CLOSURE_CALL: u64 = 143;
 // `INST_INDIRECT`: the number of closures, the result's lane, then each
 // closure's `INST_CLOSURE_CALL` words.
 pub const INST_DISPATCH: u64 = 163;
+// A call that passes a function value to a function compiled to take one as a
+// record's address (`value_taking`). The words are a count, then for each such
+// argument its position, its value, what it names (`RECORD_CLOSURE` with the literal's
+// instruction, or `RECORD_FUNCTION` with 0), its capture count, its parameter
+// count, each parameter's name (captures first, a written one marked
+// `CAPTURE_LENT`), each one's lane, the result's lane and its graph as a
+// nested graph; then the call itself.
+pub const INST_FN_ARGS: u64 = 167;
+// A call of a function value parameter of a `value_taking` function: the
+// operands are the value, a record's address, and the arguments. The one word
+// is the result's lane.
+pub const INST_VALUE_CALL: u64 = 166;
+// What an `INST_FN_ARGS` argument names.
+const RECORD_CLOSURE: u64 = 0;
+const RECORD_FUNCTION: u64 = 1;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -987,6 +1006,13 @@ pub const INST_EXIT_JOIN: u64 = 155;
 // `Source::read`). Extra words: 16-word `SessionOpSpec` payload; optional
 // operand 0 is the `inout` buffer pointer when `has_buffer` is 1.
 pub const INST_SESSION_PARK: u64 = 156;
+// A mark of the native thread split around an arm of `Pulse::scope`: its
+// operands are the mark, or 0 for none, and the scope it brackets.
+pub const INST_FORK_MARK: u64 = 165;
+const FORK_MARK_NONE: u64 = 0;
+const FORK_MARK_BEGIN: u64 = 1;
+const FORK_MARK_MID: u64 = 2;
+const FORK_MARK_END: u64 = 3;
 
 pub copy struct SessionOpSpec {
     op_sym: u32,
@@ -2228,7 +2254,17 @@ impl Gen {
             if !self.is_shared(shared) {
                 return false;
             }
+        } else if code == APPEND_BUFFER_ITEMS {
+            // The result is the sequence the `Shared` argument holds.
+            let cell = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 0))),
+            );
+            if !self.is_shared(cell) {
+                return false;
+            }
         } else if code == SHARED_INTO_RAW
+            || code == APPEND_BUFFER_FORGET
             || code == ATOMIC_BOX_CELL_OF
             || code == ATOMIC_BOX_ADDRESS
         {
@@ -3094,6 +3130,244 @@ impl Gen {
         );
         swap(inout inner, inout self.fn_env);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        swap(inout inner, inout self.fn_env);
+        planned
+    }
+
+    // Whether value `v` of the graph reads a function parameter of the
+    // `value_taking` function being planned, a record's address.
+    fn value_parameter(inout self, in h: Header, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        if self.nested_depth != 0
+            || !value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f)
+        {
+            return false;
+        }
+        let x = self.body_def_index(f, v);
+        if x == NONE64 {
+            return false;
+        }
+        let i = self.program.inst(x);
+        if i.op != Op::Read || self.program.path(self.program.op(inc(i.a))).n != 0 {
+            return false;
+        }
+        // A parameter the graph never binds again (`let`, assignment).
+        let name = self.program.op(i.a);
+        if bound_once(in self.program, f, name) != NONE64 {
+            return false;
+        }
+        for k in 0..h.params.len() {
+            if u64_at(in h.params, k) == name {
+                let ty = default_type(inout self.ctx.types, n32(u64_at(in h.pty, k)));
+                return self.ctx.types.node(ty).kind == TyKind::Fn;
+            }
+        }
+        false
+    }
+
+    // The operands of `INST_VALUE_CALL` and its word: the function value, then
+    // the scalar arguments, taken `in`, of a call with a scalar result.
+    fn body_value_call(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        if !self.body_scalar_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
+            return false;
+        }
+        for k in 0..self.program.op(inc(i.a)) {
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            if self.program.op(at) != PASS_IN || !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+            let ty = n32(u64_at(in h.vty, u64_at(in ops, inc(k))));
+            if !self.body_scalar_type(ty) {
+                return false;
+            }
+        }
+        extra.push(self.body_lane(i.ty));
+        true
+    }
+
+    // The entries of `INST_FN_ARGS` for the call `i`: how many of its
+    // arguments need a record, or `NONE64` for a function value that cannot
+    // have one. A call of a function that is not `value_taking` has none.
+    fn body_value_args(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> u64 {
+        let callee = self.body_function(n32(self.program.op(i.a)));
+        if callee == NONE64
+            || !value_taking(
+                in self.program,
+                inout self.ctx.types,
+                in self.ctx.world,
+                self.program.function(callee),
+            )
+        {
+            return 0;
+        }
+        let ch = self.body_header(self.program.function(callee));
+        let n = self.program.op(inc(i.a));
+        if n != ch.pty.len() {
+            return NONE64;
+        }
+        let mut count: u64 = 0;
+        // Each record's graph takes the call slots after the one before's.
+        let mut base = self.handle_base;
+        for k in 0..n {
+            let param = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+            if self.ctx.types.node(param).kind != TyKind::Fn {
+                continue;
+            }
+            let value = self.program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
+            // A parameter passed on is its record already.
+            if self.value_parameter(in h, value) {
+                continue;
+            }
+            let v = self.body_value(in h, value);
+            if v == NONE64 {
+                return NONE64;
+            }
+            records.push(k);
+            records.push(v);
+            let target = static_function_in(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                self.fi,
+                in self.fn_env,
+                value,
+            );
+            let outer_base = self.handle_base;
+            self.handle_base = base;
+            let ok = self.body_record(in h, value, inout builtin_calls, inout records);
+            self.handle_base = outer_base;
+            if !ok {
+                return NONE64;
+            }
+            if target >= CLOSURE_TARGET {
+                base = add(base, self.closure_call_count(target));
+            }
+            count = inc(count);
+        }
+        count
+    }
+
+    // What the function value `v` names and the graph its record's code runs:
+    // the entry of `INST_FN_ARGS` after the value. Every capture, parameter and
+    // result is a scalar, and the graph holds no closure, handler or `?`.
+    fn body_record(
+        inout self,
+        in h: Header,
+        v: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        let target = static_function_in(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            v,
+        );
+        if target == 0 || self.nested_depth >= INLINE_CALL_DEPTH {
+            return false;
+        }
+        let closure = target >= CLOSURE_TARGET;
+        let x = if closure {
+            target -% inc(CLOSURE_TARGET)
+        } else {
+            0
+        };
+        let fi = if closure {
+            closure_graph_of(in self.program, in self.ctx.names, x)
+        } else {
+            self.body_function(n32(target -% 1))
+        };
+        if fi == NONE64 || fi >= self.program.fn_count() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let ch = self.body_header(f);
+        let mut own = ch.params.len();
+        if closure {
+            let inst = self.program.inst(x);
+            let ty = default_type(inout self.ctx.types, inst.ty);
+            let node = self.ctx.types.node(ty);
+            if node.kind != TyKind::Fn || widen_u64(node.n) > own {
+                return false;
+            }
+            own = widen_u64(node.n);
+        } else {
+            let effects = function_effects(in self.program, in self.ctx, f);
+            let row = self.ctx.types.row(effects);
+            if row.n != 0 || row.tail != 0 {
+                return false;
+            }
+        }
+        let captured = ch.params.len() -% own;
+        if !ch.plain || !self.body_scalar_type(ch.result) {
+            return false;
+        }
+        for k in 0..ch.params.len() {
+            let pass = u64_at(in ch.ppass, k);
+            if !self.body_scalar_type(n32(u64_at(in ch.pty, k)))
+                || (k >= captured && pass != PASS_IN)
+            {
+                return false;
+            }
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let op = self.program.inst(add(row.i0, ii)).op;
+                // A named function's own calls are not listed as a closure's are.
+                if op == Op::Closure
+                    || op == Op::Handle
+                    || op == Op::Try
+                    || (op == Op::Call && !closure)
+                {
+                    return false;
+                }
+            }
+        }
+        records.push(
+            if closure {
+                RECORD_CLOSURE
+            } else {
+                RECORD_FUNCTION
+            }
+        );
+        records.push(x);
+        records.push(captured);
+        records.push(own);
+        for k in 0..ch.params.len() {
+            if k < captured && u64_at(in ch.ppass, k) == PASS_INOUT {
+                records.push(u64_at(in ch.params, k) | CAPTURE_LENT);
+            } else {
+                records.push(u64_at(in ch.params, k));
+            }
+        }
+        for k in 0..ch.params.len() {
+            records.push(self.body_lane(n32(u64_at(in ch.pty, k))));
+        }
+        records.push(self.body_lane(ch.result));
+        let mut inner = ChunkSeq::new[u64]();
+        swap(inout inner, inout self.fn_env);
+        let planned = self.body_nested(
+            fi,
+            self.handle_base,
+            in h,
+            inout builtin_calls,
+            inout records,
+        );
         swap(inout inner, inout self.fn_env);
         planned
     }
@@ -4826,11 +5100,17 @@ impl Gen {
         self.is_box(d)
     }
 
+    // Whether a value of type `t` owns memory: what needs a drop, or a box.
+    fn body_owns_memory(inout self.{ctx}, t: u32) -> bool {
+        type_needs_drop(inout self.ctx, t) || contains_box(inout self.ctx, t)
+    }
+
     // A `Box(x)` pattern over a box of type `t` (`bind_ir`,
     // `pattern_condition`): PNODE_BOX, the bytes a bound aggregate is
     // copied to fresh storage (0 for a word), the inner lane, then the
-    // inner node, which is a plain binding. The words after `p`'s end, or
-    // NONE64.
+    // inner node. A `Shared` holds a binding or `_`; a `Box` holds a
+    // binding, a literal, a tuple or a constructor. The words after `p`'s
+    // end, or NONE64.
     fn body_box_pattern(
         inout self,
         in h: Header,
@@ -4858,8 +5138,10 @@ impl Gen {
         let sub = inc(q);
         // `Shared(_)` reads nothing and frees nothing; `Box(_)` would free
         // the box, which the walk does.
-        let wild = shared && self.program.op(sub) == Pat::Wild;
-        if self.program.op(sub) != Pat::Bind && !wild {
+        let sub_kind = self.program.op(sub);
+        let named = sub_kind == Pat::Bind;
+        let wild = shared && sub_kind == Pat::Wild;
+        if !named && !wild && (shared || sub_kind == Pat::Wild) {
             return NONE64;
         }
         let d = default_type(inout self.ctx.types, t);
@@ -4882,7 +5164,7 @@ impl Gen {
             // A split local loads its words from the box itself, so the
             // binding is not copied (`bind_ir`'s `split_of` arm comes
             // before the copy into fresh storage).
-            if binding != NONE64 {
+            if binding != NONE64 && named {
                 let k = self.body_local(in h, self.program.op(add(sub, PAT_BIND_NAME_OFFSET)));
                 if k != NONE64 && self.split_of(k) != NONE64 {
                     copy = 0;
@@ -4913,7 +5195,11 @@ impl Gen {
         o.push(node);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, binding, false, false, place, inout o)
+        let outer = self.consumed_box;
+        self.consumed_box = binding != NONE64 && node == PNODE_BOX;
+        let after = self.body_pattern(in h, sub, inner, binding, false, false, place, inout o);
+        self.consumed_box = outer;
+        after
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
@@ -4934,6 +5220,9 @@ impl Gen {
         let bind = binding != NONE64;
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
+            if self.consumed_box && self.body_owns_memory(t) {
+                return NONE64;
+            }
             // What `_` discards from a consumed value is freed here: no
             // name owns it.
             let freed = discards
@@ -5104,7 +5393,7 @@ impl Gen {
             }
             o.push(PNODE_FIELDS);
         }
-        if owning_tuple && n != field_count {
+        if (owning_tuple || (self.consumed_box && self.body_owns_memory(t))) && n != field_count {
             self.layouts.reset(mark);
             return NONE64;
         }
@@ -5650,6 +5939,14 @@ impl Gen {
         adt != NONE32 && self.ctx.world.adt(adt).span_zero
     }
 
+    // Whether `t`, defaulted, is `@vesper/ffi`'s `PinnedBuf[T]`, a struct
+    // over one sequence whose `address` is the sequence's data address.
+    fn body_is_pinned_buf(inout self.{ctx.types, ops.pinned_buf}, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        n.kind == TyKind::Named && n.n == 1 && n.name == self.ops.pinned_buf
+    }
+
     // The element bytes of a `Pinned[T]` (`seq::elem_bytes`): a one-word
     // or narrower integer's, 0 for any other element.
     fn body_pinned_stride(inout self, t: u32) -> u64 {
@@ -5723,7 +6020,7 @@ impl Gen {
         let size = self.body_product_size(receiver);
         let receiver_ty = default_type(inout self.ctx.types, receiver);
         let read = self.body_kind(receiver_ty);
-        if !self.body_is_pinned(receiver)
+        if !(self.body_is_pinned(receiver) || self.body_is_pinned_buf(receiver))
             || self.body_lane(receiver) != LANE_PRODUCT
             || size != WORD_BYTES
             || read == NONE64
@@ -6215,6 +6512,19 @@ impl Gen {
         ok
     }
 
+    // The mark that the call of `name` is, or `FORK_MARK_NONE`.
+    fn fork_mark_of(in self, name: u32) -> u64 {
+        if name == self.ops.fork_begin {
+            FORK_MARK_BEGIN
+        } else if name == self.ops.fork_mid {
+            FORK_MARK_MID
+        } else if name == self.ops.fork_end {
+            FORK_MARK_END
+        } else {
+            FORK_MARK_NONE
+        }
+    }
+
     fn plan_inst(
         inout self,
         in h: Header,
@@ -6227,6 +6537,25 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
+        if i.op == Op::Call {
+            let mark = self.fork_mark_of(n32(self.program.op(i.a)));
+            if mark != FORK_MARK_NONE {
+                // A session schedules its own fibers.
+                ops.push(
+                    if self.session_active {
+                        FORK_MARK_NONE
+                    } else {
+                        mark
+                    }
+                );
+                ops.push(i.s0);
+                append_inst_header(INST_FORK_MARK, 0, 0, source_location(i.s0, i.s1), inout o);
+                append_operands(in ops, inout o);
+                // Emitted with no callee word, as a builtin is.
+                builtin_calls.push(call);
+                return true;
+            }
+        }
         let dest = self.body_value(in h, widen_u64(i.dest));
         if dest == NONE64 {
             self.why = why_of(WHY_INST_DEST, widen_u64(i.op));
@@ -6384,6 +6713,7 @@ impl Gen {
                 extra.push(EXIT_ENCLOSING);
                 extra.push(default_lane);
             }
+            self.function_exits = inc(self.function_exits);
         } else if i.op == Op::Exit {
             if !self.body_operand(in h, i.a, inout ops) {
                 return false;
@@ -6953,7 +7283,10 @@ impl Gen {
                 return false;
             }
             builtin_calls.push(call);
-        } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.pinned_address {
+        } else if i.op == Op::Call
+            && (n32(self.program.op(i.a)) == self.ops.pinned_address
+                || n32(self.program.op(i.a)) == self.ops.pinned_buf_address)
+        {
             kind = INST_PINNED_ADDRESS;
             if !self.body_pinned_address(in h, i, inout ops, inout extra) {
                 return false;
@@ -7034,6 +7367,14 @@ impl Gen {
                 inout ops,
                 inout extra,
             ) {
+                return false;
+            }
+        } else if i.op == Op::Indirect
+            && self.site_target == 0
+            && self.value_parameter(in h, self.program.op(i.a))
+        {
+            kind = INST_VALUE_CALL;
+            if !self.body_value_call(in h, i, inout ops, inout extra) {
                 return false;
             }
         } else if i.op == Op::Indirect && self.site_target == 0 && self.chooses_closure() {
@@ -7430,6 +7771,25 @@ impl Gen {
             kind_word = kind_word | NEVER_CALL;
         }
         let location = source_location(i.s0, i.s1);
+        // The records of the function values a call passes on as words.
+        if i.op == Op::Call && kind != INST_INLINE_CALL {
+            let mut records = self.take_words();
+            let count = self.body_value_args(in h, i, inout builtin_calls, inout records);
+            if count == NONE64 {
+                return false;
+            }
+            if count != 0 {
+                append_inst_header(INST_FN_ARGS, dest, post, location, inout o);
+                let none = self.take_words();
+                append_operands(in none, inout o);
+                self.recycle_words(sink none);
+                o.push(count);
+                for k in 0..records.len() {
+                    o.push(u64_at(in records, k));
+                }
+            }
+            self.recycle_words(sink records);
+        }
         // An indirect call's dispatch reads the operands, then the call
         // (flagged to read none) is made in the block it jumps to.
         if indirect {
@@ -9345,6 +9705,10 @@ impl Gen {
             o.push(v);
             o.push(narms);
             let mut p = add(ta, 2);
+            // A `_` arm takes a consumed box and frees nothing, which only a
+            // nested box pattern beside it can make reachable.
+            let mut wild_arm = false;
+            let mut nested_arm = false;
             for k in 0..narms {
                 let pkind = self.program.op(p);
                 let mut akind: u64 = 0;
@@ -9394,6 +9758,7 @@ impl Gen {
                     continue;
                 }
                 if pkind == Pat::Wild {
+                    wild_arm = vbox;
                     akind = MATCH_TRUE;
                     p = add(p, PAT_WILD_WORDS);
                 } else if pkind == Pat::Bind {
@@ -9413,6 +9778,10 @@ impl Gen {
                     }
                     // A struct or tuple pattern (#2654): its target, then
                     // its nodes.
+                    if vbox {
+                        let held = inc(add(p, PAT_CTOR_WORDS));
+                        nested_arm = nested_arm || self.program.op(held) != Pat::Bind;
+                    }
                     o.push(MATCH_FIELDS);
                     o.push(0);
                     let target_at = o.len();
@@ -9448,6 +9817,10 @@ impl Gen {
                 o.push(akind);
                 o.push(payload);
                 o.push(target);
+            }
+            if wild_arm && nested_arm {
+                let matched = self.program.op(ta);
+                return self.body_borrowed_scrutinee(in h, f, matched).unwrap_or(false);
             }
             return true;
         }
@@ -12547,7 +12920,8 @@ impl Gen {
             self.why = why_of(stage, detail);
             return;
         }
-        self.fn_lane = self.graph_inlines(f);
+        self.fn_lane = self.graph_inlines(f)
+            || value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f);
         if self.body_lane(h.result) == 0 && self.enums.returns(fi) == 0 {
             self.why = why_of(WHY_RESULT_LANE, 0);
             return;
@@ -12977,6 +13351,56 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
     size == at || names.byte(sym, at) == INSTANCE_OPEN || names.byte(sym, at) == INSTANCE_MARK
 }
 
+// Whether `f` takes function values and calls itself, so that no caller can
+// expand its whole body: it is compiled as a function, and a function value it
+// takes is the address of a record holding the code to call and what the value
+// captures. Without effects or type parameters, its function parameters taken
+// `in` (@vesper/codegen-calls' `value_taking` answers the same).
+pub fn value_taking(in program: Program, inout types: Types, in world: World, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    let mut takes_function = false;
+    for k in 0..np {
+        let pass = program.op(inc(i));
+        let nproj = program.op(add(i, 2));
+        i = add(add(i, 3), nproj);
+        let ty = n32(program.op(i));
+        if types.node(ty).kind == TyKind::Fn {
+            if pass != PASS_IN {
+                return false;
+            }
+            takes_function = true;
+        } else if contains_function(inout types, in world, ty) {
+            return false;
+        }
+        // type, span start, span end
+        i = add(i, 3);
+    }
+    let result = n32(program.op(i));
+    let effects = n32(program.op(inc(i)));
+    let bounds = program.op(add(i, 2));
+    let row = types.row(types.node(effects).r2);
+    if !takes_function
+        || bounds != 0
+        || row.n != 0
+        || row.tail != 0
+        || contains_function(inout types, in world, result)
+    {
+        return false;
+    }
+    for bi in 0..f.bc {
+        let block = program.block(add(f.b0, bi));
+        for ii in 0..block.ic {
+            let x = program.inst(add(block.i0, ii));
+            if x.op == Op::Call && n32(program.op(x.a)) == f.name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Whether function `f` is `native::inline_function_param`'s: a function with
 // an effect row of foreign effects, `Fail` instances and verified capabilities
 // only (or an empty one)
@@ -13007,6 +13431,9 @@ fn inline_function_param(
     // A function that returns a closure is expanded too (#6716).
     let returns_function = ctx.types.node(result).kind == TyKind::Fn;
     if !takes_function && !returns_function {
+        return false;
+    }
+    if takes_function && value_taking(in program, inout ctx.types, in ctx.world, f) {
         return false;
     }
     let effects = n32(program.op(inc(i)));

@@ -27,6 +27,10 @@ unit, audits the named theorems and their axioms, and runs the typed-source
 checks. It records byte ranges, model hashes, theorem names, axioms and any
 omitted executable definitions.
 
+The typed-source checks are Rust tests that run in a worktree of the
+`rust-compiler-final` tag. The replay stops at them when a source they read in
+the checkout differs from the tag's copy.
+
 ## Data files
 
 | File | Contents |

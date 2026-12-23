@@ -20,6 +20,7 @@ use @vesper/cranelift-native::api::{
     ins_brif0,
     ins_call,
     ins_call_indirect,
+    ins_func_addr,
     ins_iadd,
     ins_iadd_imm,
     ins_icmp_imm,
@@ -47,7 +48,13 @@ use @vesper/cranelift-native::api::{
     vals1,
     vals2,
 };
-use self::common::{DATA, LEN, PLAIN, runtime_call, seq_set_word, zero};
+use self::common::{DATA, LEN, PLAIN, runtime_call, seq_has_libc, seq_set_word, zero};
+use self::release::{
+    release_drain_function,
+    release_push_function,
+    release_seq_function,
+    release_signature,
+};
 // `AtomicRmwOp::Sub` (`ins_atomic_rmw`).
 const ATOMIC_SUB: u32 = 2;
 // Fused try_get/condition and drop glue emission.
@@ -89,6 +96,35 @@ const NODE_RECUR: u64 = 13;
 const BOX_HEADER: i64 = 8;
 const BOX_FREE_SYMBOL: Str = "vesper_box_free";
 
+const DROP_ELEMS_PREFIX: Str = "__vesper_drop_elems_";
+// The same elements inside a release function, over its worklist.
+const DEFER_ELEMS_PREFIX: Str = "__vesper_defer_elems_";
+
+// Where the walk is. Outside the release functions a type that holds itself
+// goes to `__vesper_release`. Inside one, `list` is its worklist and
+// `crossed` is set once the walk is in another block than the function's
+// value.
+copy struct Walk {
+    deferred: bool,
+    list: Value,
+    crossed: bool,
+}
+
+// How the elements of a sequence are read.
+copy struct Elements {
+    stride: i64,
+    is_agg: bool,
+    scalar_ty: u64,
+}
+
+fn drop_linkage(in m: Module) -> u32 {
+    if module_kind(in m) == module_jit() {
+        linkage_preemptible()
+    } else {
+        linkage_local()
+    }
+}
+
 fn ins_uextend_i64(inout b.{raw}: Builder, v: Value) -> Value {
     @vesper/cranelift-native::api::ins_uextend(inout b, ty_i64(), v)
 }
@@ -120,10 +156,6 @@ fn hex_char(nibble: u64) -> u8 {
     } else {
         wrapping_u8((87 +% d))
     }
-}
-
-fn drop_elems_symbol(hash: u64) -> String {
-    drop_symbol(in "__vesper_drop_elems_", hash)
 }
 
 fn drop_value_symbol(key: u64) -> String {
@@ -224,30 +256,47 @@ fn glue_runtime_call(inout b.{raw}: Builder, inout m: Module, in name: Str, in a
 }
 
 pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
+    let mut recurs = false;
+    scan_drop_tree(in words, inout pos, inout recurs);
+}
+
+// Whether the tree at `pos` releases a type that holds itself.
+fn tree_recurs(in words: Slice[u64], pos: u64) -> bool {
+    let mut at = pos;
+    let mut recurs = false;
+    scan_drop_tree(in words, inout at, inout recurs);
+    recurs
+}
+
+// Moves `pos` past the tree there, setting `recurs` when it calls a release
+// function.
+fn scan_drop_tree(in words: Slice[u64], inout pos: u64, inout recurs: bool) {
     let tag = word_at(in words, pos);
     pos = (pos +% 1);
     if tag == NODE_SEQ {
         let needs = word_at(in words, pos) != 0;
         pos = (pos +% 5);
         if needs {
-            skip_drop_tree_words(in words, inout pos);
+            scan_drop_tree(in words, inout pos, inout recurs);
         }
     } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE || tag == NODE_ATOMIC_BOX {
-        skip_drop_tree_words(in words, inout pos);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_SHARED {
         pos = (pos +% 1);
-        skip_drop_tree_words(in words, inout pos);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_OUTLINE {
+        recurs = true;
         pos = (pos +% 1);
-        skip_drop_tree_words(in words, inout pos);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_RECUR {
+        recurs = true;
         pos = (pos +% 1);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);
         for _ in 0..count {
             pos = (pos +% 3);
-            skip_drop_tree_words(in words, inout pos);
+            scan_drop_tree(in words, inout pos, inout recurs);
         }
     } else if tag == NODE_ENUM {
         let vcount = word_at(in words, pos);
@@ -257,7 +306,7 @@ pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
             pos = (pos +% 2);
             for _ in 0..fcount {
                 pos = (pos +% 3);
-                skip_drop_tree_words(in words, inout pos);
+                scan_drop_tree(in words, inout pos, inout recurs);
             }
         }
     }
@@ -275,119 +324,201 @@ pub fn emit_drop_elements_tree_words(
     is_agg: bool,
     scalar_ty: u64,
 ) {
-    let sym = drop_elems_symbol(hash);
-    let existing = m.get_function(in sym.as_bytes());
-    let id = match existing {
-        Some(fid) => {
-            skip_drop_tree_words(in words, inout pos);
-            fid
-        },
-        None => {
-            let mut sig = sig_new(inout m, call_conv_default());
-            sig_param(inout m, sig, ty_i64());
-            sig_param(inout m, sig, ty_i64());
-            let jit = module_kind(in m) == module_jit();
-            let lk = if jit {
-                linkage_preemptible()
-            } else {
-                linkage_local()
-            };
-            let fid = declare_function(inout m, in sym.as_bytes(), lk, sig);
-            let mut h = match builder_new(in m, sig) {
-                Some(h) => h,
-                None => {
-                    skip_drop_tree_words(in words, inout pos);
-                    return;
-                },
-            };
-            let entry = create_block(inout h);
-            append_block_params_for_function_params(inout h, entry);
-            switch_to_block(inout h, entry);
-            seal_block(inout h, entry);
-            let p_data = block_param(inout h, entry, 0);
-            let p_count = block_param(inout h, entry, 1);
-            let head = create_block(inout h);
-            append_block_param(inout h, head, ty_i64());
-            let body = create_block(inout h);
-            let exit = create_block(inout h);
-            // The live prefix ends at remaining. Test before decrementing
-            // so an empty range never computes an element address.
-            let initial = vals1(p_count);
-            ins_jump(inout h, head, in initial.as_slice());
-            switch_to_block(inout h, head);
-            let remaining = block_param(inout h, head, 0);
-            ins_brif0(inout h, remaining, body, exit);
-            switch_to_block(inout h, body);
-            let i = ins_iadd_imm(inout h, remaining, -1);
-            let offset = ins_imul_imm(inout h, i, stride);
-            let ptr = ins_iadd(inout h, p_data, offset);
-            let elem_val = helper_load(inout h, ptr, is_agg, scalar_ty);
-            emit_drop_tree_words(in words, inout pos, inout h, inout m, elem_val);
-            let nargs = vals1(i);
-            ins_jump(inout h, head, in nargs.as_slice());
-            switch_to_block(inout h, exit);
-            let empty = ChunkSeq::new[u32]();
-            ins_return(inout h, in empty.as_slice());
-            seal_all_blocks(inout h);
-            let _ = define_function(inout m, fid, sink h);
-            fid
-        },
+    let sym = drop_symbol(in DROP_ELEMS_PREFIX, hash);
+    let list: Option[Value] = Option::None;
+    let elements = Elements { stride, is_agg, scalar_ty };
+    let Option::Some(fid) = elements_function(
+        in words,
+        inout pos,
+        inout m,
+        in sym.as_str(),
+        list,
+        elements,
+    ) else {
+        return;
     };
-    let fref = m.import_function(inout b, id);
+    let fref = m.import_function(inout b, fid);
     let cargs = vals2(data, count);
     ins_call(inout b, fref, in cargs.as_slice());
 }
 
-// The release function of a type that holds itself, over the value at
-// `value`. The function is declared before its body is built, so the tree
-// can call it from inside.
-fn emit_drop_outline(
+// The function releasing `count` elements from `data`, defined under `sym` on
+// first use. With `list` it is part of a release function and takes that
+// function's worklist as a third parameter.
+fn elements_function(
     in words: Slice[u64],
     inout pos: u64,
-    inout b.{raw}: Builder,
     inout m: Module,
-    key: u64,
-    value: Value,
-) {
-    let sym = drop_value_symbol(key);
-    let existing = m.get_function(in sym.as_bytes());
-    let id = match existing {
-        Some(fid) => {
-            skip_drop_tree_words(in words, inout pos);
-            fid
-        },
+    in sym: Str,
+    list: Option[Value],
+    elements: Elements,
+) -> Option[FuncId] {
+    if let Option::Some(fid) = m.get_function(in sym.as_bytes()) {
+        skip_drop_tree_words(in words, inout pos);
+        return Option::Some(fid);
+    }
+    let deferred = list.is_some();
+    let mut sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    sig_param(inout m, sig, ty_i64());
+    if deferred {
+        sig_param(inout m, sig, ty_i64());
+    }
+    let lk = drop_linkage(in m);
+    let fid = declare_function(inout m, in sym.as_bytes(), lk, sig);
+    let mut h = match builder_new(in m, sig) {
+        Some(h) => h,
         None => {
-            let mut sig = sig_new(inout m, call_conv_default());
-            sig_param(inout m, sig, ty_i64());
-            let jit = module_kind(in m) == module_jit();
-            let lk = if jit {
-                linkage_preemptible()
-            } else {
-                linkage_local()
-            };
-            let fid = declare_function(inout m, in sym.as_bytes(), lk, sig);
-            let mut h = match builder_new(in m, sig) {
-                Some(h) => h,
-                None => {
-                    skip_drop_tree_words(in words, inout pos);
-                    return;
-                },
-            };
-            let entry = create_block(inout h);
-            append_block_params_for_function_params(inout h, entry);
-            switch_to_block(inout h, entry);
-            seal_block(inout h, entry);
-            let held = block_param(inout h, entry, 0);
-            emit_drop_tree_words(in words, inout pos, inout h, inout m, held);
-            let empty = ChunkSeq::new[u32]();
-            ins_return(inout h, in empty.as_slice());
-            seal_all_blocks(inout h);
-            let _ = define_function(inout m, fid, sink h);
-            fid
+            skip_drop_tree_words(in words, inout pos);
+            return Option::None;
         },
     };
-    let fref = m.import_function(inout b, id);
-    let args = vals1(value);
+    let entry = create_block(inout h);
+    append_block_params_for_function_params(inout h, entry);
+    switch_to_block(inout h, entry);
+    seal_block(inout h, entry);
+    let p_data = block_param(inout h, entry, 0);
+    let p_count = block_param(inout h, entry, 1);
+    // The elements are in the sequence's block, so every release below them
+    // is in another block than the release function's value.
+    let walk = if deferred {
+        Walk { deferred: true, list: block_param(inout h, entry, 2), crossed: true }
+    } else {
+        outer_walk(p_data)
+    };
+    let head = create_block(inout h);
+    append_block_param(inout h, head, ty_i64());
+    let body = create_block(inout h);
+    let exit = create_block(inout h);
+    // The live prefix ends at remaining. Test before decrementing
+    // so an empty range never computes an element address.
+    let initial = vals1(p_count);
+    ins_jump(inout h, head, in initial.as_slice());
+    switch_to_block(inout h, head);
+    let remaining = block_param(inout h, head, 0);
+    ins_brif0(inout h, remaining, body, exit);
+    switch_to_block(inout h, body);
+    let i = ins_iadd_imm(inout h, remaining, -1);
+    let offset = ins_imul_imm(inout h, i, elements.stride);
+    let ptr = ins_iadd(inout h, p_data, offset);
+    let elem_val = helper_load(inout h, ptr, elements.is_agg, elements.scalar_ty);
+    emit_tree(in words, inout pos, inout h, inout m, elem_val, walk);
+    let nargs = vals1(i);
+    ins_jump(inout h, head, in nargs.as_slice());
+    switch_to_block(inout h, exit);
+    let empty = ChunkSeq::new[u32]();
+    ins_return(inout h, in empty.as_slice());
+    seal_all_blocks(inout h);
+    let _ = define_function(inout m, fid, sink h);
+    Option::Some(fid)
+}
+
+// The release function the `NODE_OUTLINE` or `NODE_RECUR` node at `pos`
+// names. An outline defines it on first use; it is declared before its body
+// is built, so the tree can name it from inside.
+fn release_function(in words: Slice[u64], inout pos: u64, inout m: Module) -> Option[FuncId] {
+    let tag = word_at(in words, pos);
+    let key = word_at(in words, (pos +% 1));
+    pos = (pos +% 2);
+    let sym = drop_value_symbol(key);
+    let existing = m.get_function(in sym.as_bytes());
+    if tag == NODE_RECUR {
+        return existing;
+    }
+    if let Option::Some(fid) = existing {
+        skip_drop_tree_words(in words, inout pos);
+        return Option::Some(fid);
+    }
+    let sig = release_signature(inout m);
+    let lk = drop_linkage(in m);
+    let fid = declare_function(inout m, in sym.as_bytes(), lk, sig);
+    let mut h = match builder_new(in m, sig) {
+        Some(h) => h,
+        None => {
+            skip_drop_tree_words(in words, inout pos);
+            return Option::None;
+        },
+    };
+    let entry = create_block(inout h);
+    append_block_params_for_function_params(inout h, entry);
+    switch_to_block(inout h, entry);
+    seal_block(inout h, entry);
+    let held = block_param(inout h, entry, 0);
+    // Without libc there is no worklist, and the function calls itself.
+    let walk = Walk {
+        deferred: seq_has_libc(in m),
+        list: block_param(inout h, entry, 1),
+        crossed: false,
+    };
+    emit_tree(in words, inout pos, inout h, inout m, held, walk);
+    let empty = ChunkSeq::new[u32]();
+    ins_return(inout h, in empty.as_slice());
+    seal_all_blocks(inout h);
+    let _ = define_function(inout m, fid, sink h);
+    Option::Some(fid)
+}
+
+fn function_address(inout b.{raw}: Builder, in m: Module, f: FuncId) -> Value {
+    let fref = m.import_function(inout b, f);
+    ins_func_addr(inout b, ty_i64(), fref)
+}
+
+// Puts `function(value, list)`, then the freeing of `block`, on the list of
+// the release function being built. Either may be absent.
+fn push_release(
+    inout b: Builder,
+    inout m: Module,
+    walk: Walk,
+    function: Option[FuncId],
+    value: Value,
+    block: Option[Value],
+) {
+    let Option::Some(push) = release_push_function(inout m) else {
+        return;
+    };
+    let address = match function {
+        Option::Some(f) => function_address(inout b, in m, f),
+        Option::None => zero(inout b),
+    };
+    let freed = match block {
+        Option::Some(v) => v,
+        Option::None => zero(inout b),
+    };
+    let mut args = vals2(walk.list, address);
+    args.push(value.id);
+    args.push(freed.id);
+    let fref = m.import_function(inout b, push);
+    ins_call(inout b, fref, in args.as_slice());
+}
+
+// Releases `value` through release function `f`: from outside the release
+// functions over a fresh worklist, inside one directly while the walk is
+// still in the value's own block, and through its list from another block,
+// so that no chain of blocks is walked on the call stack.
+fn run_release(inout b: Builder, inout m: Module, walk: Walk, f: FuncId, value: Value) {
+    if walk.deferred {
+        if walk.crossed {
+            push_release(inout b, inout m, walk, Option::Some(f), value, Option::None);
+        } else {
+            let fref = m.import_function(inout b, f);
+            let args = vals2(value, walk.list);
+            ins_call(inout b, fref, in args.as_slice());
+        }
+        return;
+    }
+    if !seq_has_libc(in m) {
+        let fref = m.import_function(inout b, f);
+        let args = vals2(value, value);
+        ins_call(inout b, fref, in args.as_slice());
+        return;
+    }
+    let box_free = box_free_function(inout m);
+    let Option::Some(drain) = release_drain_function(inout m, box_free) else {
+        return;
+    };
+    let address = function_address(inout b, in m, f);
+    let fref = m.import_function(inout b, drain);
+    let args = vals2(address, value);
     ins_call(inout b, fref, in args.as_slice());
 }
 
@@ -397,6 +528,61 @@ pub fn emit_drop_tree_words(
     inout b: Builder,
     inout m: Module,
     value: Value,
+) {
+    emit_tree(in words, inout pos, inout b, inout m, value, outer_walk(value));
+}
+
+// A walk outside the release functions; `unused` fills the list's place.
+fn outer_walk(unused: Value) -> Walk {
+    Walk { deferred: false, list: unused, crossed: false }
+}
+
+// The release of one box block at `value`, which the node `tag` with its
+// child tree at `pos` describes. In a release function a child that calls a
+// release function is left to the list: the block is freed with it, or after
+// what its tree puts there.
+fn emit_box_release(
+    in words: Slice[u64],
+    inout pos: u64,
+    inout b: Builder,
+    inout m: Module,
+    value: Value,
+    walk: Walk,
+    tag: u64,
+    free: FuncId,
+) {
+    if tag != NODE_SCALAR_BOX {
+        let child = if tag == NODE_BOX_HANDLE {
+            ins_load(inout b, ty_i64(), PLAIN, value, 0)
+        } else {
+            value
+        };
+        if walk.deferred && tree_recurs(in words, pos) {
+            let next = word_at(in words, pos);
+            if next == NODE_OUTLINE || next == NODE_RECUR {
+                let f = release_function(in words, inout pos, inout m);
+                push_release(inout b, inout m, walk, f, child, Option::Some(value));
+            } else {
+                push_release(inout b, inout m, walk, Option::None, value, Option::Some(value));
+                let inner = Walk { deferred: true, list: walk.list, crossed: true };
+                emit_tree(in words, inout pos, inout b, inout m, child, inner);
+            }
+            return;
+        }
+        emit_tree(in words, inout pos, inout b, inout m, child, walk);
+    }
+    let fref = m.import_function(inout b, free);
+    let args = vals1(value);
+    ins_call(inout b, fref, in args.as_slice());
+}
+
+fn emit_tree(
+    in words: Slice[u64],
+    inout pos: u64,
+    inout b: Builder,
+    inout m: Module,
+    value: Value,
+    walk: Walk,
 ) {
     let tag = word_at(in words, pos);
     pos = (pos +% 1);
@@ -412,24 +598,52 @@ pub fn emit_drop_tree_words(
         let done = create_block(inout b);
         ins_brif0(inout b, present, drop_blk, done);
         switch_to_block(inout b, drop_blk);
+        // A release function frees a sequence of values that recur after
+        // what its elements put on the list, which may point into it.
+        let deferred = walk.deferred && elem_needs && tree_recurs(in words, pos);
+        if deferred {
+            let free = release_seq_function(inout m);
+            push_release(inout b, inout m, walk, free, value, Option::None);
+        }
         if elem_needs {
             let len = ins_load(inout b, ty_i64(), PLAIN, value, LEN);
             let data = ins_load(inout b, ty_i64(), PLAIN, value, DATA);
-            emit_drop_elements_tree_words(
-                in words,
-                inout pos,
-                inout b,
-                inout m,
-                data,
-                len,
-                stride,
-                hash,
-                is_agg,
-                scalar_ty,
-            );
+            if deferred {
+                let sym = drop_symbol(in DEFER_ELEMS_PREFIX, hash);
+                let elements = Elements { stride, is_agg, scalar_ty };
+                let list = Option::Some(walk.list);
+                if let Option::Some(f) = elements_function(
+                    in words,
+                    inout pos,
+                    inout m,
+                    in sym.as_str(),
+                    list,
+                    elements,
+                ) {
+                    let fref = m.import_function(inout b, f);
+                    let mut args = vals2(data, len);
+                    args.push(walk.list.id);
+                    ins_call(inout b, fref, in args.as_slice());
+                }
+            } else {
+                emit_drop_elements_tree_words(
+                    in words,
+                    inout pos,
+                    inout b,
+                    inout m,
+                    data,
+                    len,
+                    stride,
+                    hash,
+                    is_agg,
+                    scalar_ty,
+                );
+            }
         }
-        let vargs = vals1(value);
-        glue_runtime_call(inout b, inout m, in "vesper_seq_free", in vargs.as_slice());
+        if !deferred {
+            let vargs = vals1(value);
+            glue_runtime_call(inout b, inout m, in "vesper_seq_free", in vargs.as_slice());
+        }
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
     } else if tag == NODE_STR {
@@ -446,17 +660,7 @@ pub fn emit_drop_tree_words(
             let done = create_block(inout b);
             ins_brif0(inout b, live, free, done);
             switch_to_block(inout b, free);
-            if tag != NODE_SCALAR_BOX {
-                let child = if tag == NODE_BOX_HANDLE {
-                    ins_load(inout b, ty_i64(), PLAIN, value, 0)
-                } else {
-                    value
-                };
-                emit_drop_tree_words(in words, inout pos, inout b, inout m, child);
-            }
-            let fref = m.import_function(inout b, id);
-            let args = vals1(value);
-            ins_call(inout b, fref, in args.as_slice());
+            emit_box_release(in words, inout pos, inout b, inout m, value, walk, tag, id);
             ins_jump0(inout b, done);
             switch_to_block(inout b, done);
         } else if tag != NODE_SCALAR_BOX {
@@ -469,7 +673,7 @@ pub fn emit_drop_tree_words(
         let done = create_block(inout b);
         ins_brif0(inout b, live, release, done);
         switch_to_block(inout b, release);
-        emit_drop_tree_words(in words, inout pos, inout b, inout m, held);
+        emit_tree(in words, inout pos, inout b, inout m, held, walk);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
         if let Option::Some(id) = box_free_function(inout m) {
@@ -477,17 +681,10 @@ pub fn emit_drop_tree_words(
             let args = vals1(value);
             ins_call(inout b, fref, in args.as_slice());
         }
-    } else if tag == NODE_OUTLINE {
-        let key = word_at(in words, pos);
-        pos = (pos +% 1);
-        emit_drop_outline(in words, inout pos, inout b, inout m, key, value);
-    } else if tag == NODE_RECUR {
-        let sym = drop_value_symbol(word_at(in words, pos));
-        pos = (pos +% 1);
-        if let Some(fid) = m.get_function(in sym.as_bytes()) {
-            let fref = m.import_function(inout b, fid);
-            let args = vals1(value);
-            ins_call(inout b, fref, in args.as_slice());
+    } else if tag == NODE_OUTLINE || tag == NODE_RECUR {
+        pos = pos -% 1;
+        if let Option::Some(f) = release_function(in words, inout pos, inout m) {
+            run_release(inout b, inout m, walk, f, value);
         }
     } else if tag == NODE_SHARED {
         let count_at = wrapping_i64(word_at(in words, pos));
@@ -500,7 +697,7 @@ pub fn emit_drop_tree_words(
         let done = create_block(inout b);
         ins_brif0(inout b, last, release, done);
         switch_to_block(inout b, release);
-        emit_drop_tree_words(in words, inout pos, inout b, inout m, value);
+        emit_tree(in words, inout pos, inout b, inout m, value, walk);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
     } else if tag == NODE_PRODUCT {
@@ -513,7 +710,7 @@ pub fn emit_drop_tree_words(
             pos = (pos +% 3);
             let ptr = ins_iadd_imm(inout b, value, offset);
             let v = helper_load(inout b, ptr, is_agg, scalar_ty);
-            emit_drop_tree_words(in words, inout pos, inout b, inout m, v);
+            emit_tree(in words, inout pos, inout b, inout m, v, walk);
         }
     } else if tag == NODE_ENUM {
         let vcount = word_at(in words, pos);
@@ -536,7 +733,7 @@ pub fn emit_drop_tree_words(
                 pos = (pos +% 3);
                 let ptr = ins_iadd_imm(inout b, value, offset);
                 let v = helper_load(inout b, ptr, is_agg, scalar_ty);
-                emit_drop_tree_words(in words, inout pos, inout b, inout m, v);
+                emit_tree(in words, inout pos, inout b, inout m, v, walk);
             }
             ins_jump0(inout b, done);
             switch_to_block(inout b, next_blk);

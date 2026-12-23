@@ -138,14 +138,16 @@ inductive RwLockStep : RwLockState → RwLockState → Prop where
       RwLockStep
         { writerActive := false, readers := r + 1, writersWaiting := ww, readersWaiting := rw }
         { writerActive := false, readers := r, writersWaiting := ww, readersWaiting := rw }
-  | acquireWrite {ww rw} :
+  -- A writer that has slept takes the lock with `queued := true`, since another
+  -- writer may still be parked.
+  | acquireWrite {ww rw queued} :
       RwLockStep
         { writerActive := false, readers := 0, writersWaiting := ww, readersWaiting := rw }
-        { writerActive := true, readers := 0, writersWaiting := false, readersWaiting := rw }
+        { writerActive := true, readers := 0, writersWaiting := ww || queued, readersWaiting := rw }
   | unlockWrite {ww rw} :
       RwLockStep
         { writerActive := true, readers := 0, writersWaiting := ww, readersWaiting := rw }
-        { writerActive := false, readers := 0, writersWaiting := ww, readersWaiting := if ww then rw else false }
+        { writerActive := false, readers := 0, writersWaiting := false, readersWaiting := if ww then rw else false }
   | downgrade {ww rw} :
       RwLockStep
         { writerActive := true, readers := 0, writersWaiting := ww, readersWaiting := rw }

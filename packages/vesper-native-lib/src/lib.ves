@@ -38,9 +38,11 @@ use @vesper/cranelift-native::api::{
     create_stack_slot,
     declare_var,
     def_var,
+    fork_scopes,
     function_ready,
     function_tables,
     function_words_len,
+    has_fork_marks,
     ins_load,
     ins_stack_addr,
     invalid,
@@ -76,7 +78,14 @@ use @vesper/library-ir::{
     library_walk_selected,
     library_walk_selected_observed,
 };
-use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps_on};
+use @vesper/native-clif-opt::{
+    STEP_MERGE_TAILS,
+    STEP_REMOVE_CONSTANT_PARAMS,
+    STEP_REMOVE_UNREACHABLE,
+    is_ported,
+    object_pass_steps,
+    run_steps_on,
+};
 use @vesper/native-cold-outline::outline_func;
 use @vesper/native-vectorize::vectorize_func;
 use @vesper/native-walk::native_walk_call_words_nested_bytes;
@@ -120,6 +129,7 @@ use self::generic::{
     main_plan_word,
     read_instance_batches,
 };
+use self::scope_threads::define_scope_runtime;
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
 use self::wcsd::observe_body;
 // @vesper/native-lib: a library's native object built in Vesper over
@@ -642,6 +652,23 @@ fn define_one(
         batch_at.push(index);
         return err;
     }
+    // Audited, instrumented and constant-time builds run the arms of a scope
+    // in order.
+    let split = at64(in d.const_time, index) != SET
+        && log.audits.is_empty()
+        && stats.probes.is_empty();
+    // An unoptimized definition passes every variable through its joins, so
+    // to the split the second arm would read what the first only passed on.
+    if split && has_fork_marks(in b, in m) && !remove_pass_through_params(inout b) {
+        builder_free(sink b);
+        err.extend(in PASS_FAILED.as_bytes());
+        return err;
+    }
+    if !fork_scopes(inout b, inout m, split) {
+        builder_free(sink b);
+        err.extend(in PASS_FAILED.as_bytes());
+        return err;
+    }
     let func = FuncId { id: wrapping_u32(id) };
     let from = clif_mark(in m, in log);
     if !emit_definition(inout m, func, sink b, inout log.audits, inout stats.probes, in d, index) {
@@ -700,6 +727,16 @@ fn define_deferred(
             push_instance_name(inout err, in d, index);
             return err;
         }
+    }
+    let split = at64(in d.const_time, index) != SET
+        && log.audits.is_empty()
+        && stats.probes.is_empty();
+    if !fork_scopes(inout b, inout m, split) {
+        builder_free(sink b);
+        err.extend(in PASS_FAILED.as_bytes());
+        push_dec(inout err, index);
+        push_instance_name(inout err, in d, index);
+        return err;
     }
     let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
     let from = clif_mark(in m, in log);
@@ -792,6 +829,32 @@ fn drained(sink s: ChunkSeq[Builder]) {
         return u => u,
         raise(e, k) => (),
     }
+}
+
+// The passes `remove_pass_through_params` runs. Blocks that nothing reaches
+// pass placeholders into joins, so they go first.
+fn pass_through_steps() -> ChunkSeq[u64] {
+    let mut steps = ChunkSeq::new[u64]();
+    steps.push(STEP_REMOVE_UNREACHABLE);
+    steps.push(STEP_REMOVE_CONSTANT_PARAMS);
+    steps
+}
+
+// Removes the block parameters that only pass a value on: those that take
+// one value, or one integer constant, on every edge. False on failure.
+fn remove_pass_through_params(inout b: Builder) -> bool {
+    if !builder_finalize(inout b) || !function_ready(inout b) {
+        return false;
+    }
+    let pass_from = stage2_heap_mark();
+    let mut tables = function_tables(in b, FIRST_SEGMENT_FLAGS, NO_POINTER_TYPE);
+    if !function_ready(inout b) {
+        return false;
+    }
+    let steps = pass_through_steps();
+    let edits = run_steps_on(inout tables, in steps.as_slice(), pass_from);
+    let script = keep_pass_edits(sink edits, pass_from);
+    apply_edits(inout b, in script.as_slice())
 }
 
 // The CLIF passes of an optimized definition, as they run
@@ -3299,6 +3362,11 @@ pub fn define_into(
     );
     if !err.is_empty() {
         return (false, err, origin);
+    }
+    // After every declaration, so the runtime reuses the program's own of the
+    // C functions it calls.
+    if !define_scope_runtime(inout m, contains(in triple, WINDOWS)) {
+        return failure(module_error_text(in m));
     }
     if !executable {
         // `compile_exports` after the walk: the 128-bit export entries, then

@@ -59,6 +59,7 @@ use self::err::{
     E_OPEN_ENTRY_ROW,
     E_UNHANDLED_ENTRY_EFFECT,
     U_INOUT_EFFECT_ARGUMENT,
+    U_WASM_IMPORT,
     WErr,
     werr,
     werr_syms,
@@ -87,6 +88,7 @@ use self::host::{
 };
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
 use self::lower::{WorkBuffers, checkout, recycle, work_buffers};
+use self::wasm_imports::{HOST_WASM_IMPORT_BASE, MAX_WASM_IMPORTS};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -1282,7 +1284,7 @@ fn capabilities(inout ctx: Cx, inout r#out: ChunkSeq[u8], entry: u32) eff [Fail[
     }
     for i in 0..sig.eff_count {
         let effect = ctx.facts.eff(add(sig.eff_start, i));
-        if ctx.facts.is_capability(effect.name) {
+        if ctx.facts.is_capability(effect.name) || ctx.facts.is_import_effect(effect.name) {
             continue;
         }
         // A shared command signature may retain these effects without
@@ -1561,6 +1563,21 @@ fn trace_op(
         }
     }
     true
+}
+
+// Adds the code of the import `callee` calls, if it calls one.
+fn record_wasm_import(in ctx: Cx, callee: u32, inout r#out: ChunkSeq[u8]) eff [Fail[WErr]] {
+    for index in 0..ctx.facts.imports.len() {
+        if ctx.facts.import_at(index).operation == callee {
+            if index >= MAX_WASM_IMPORTS {
+                Fail::raise(werr_syms(K_UNSUPPORTED, U_WASM_IMPORT, 4, 0, callee));
+            }
+            let code = HOST_WASM_IMPORT_BASE +% wrapping_u8(index);
+            if !has_host(in r#out.as_slice(), code) {
+                r#out.push(code);
+            }
+        }
+    }
 }
 
 fn has_host(in capabilities: Slice[u8], host: u8) -> bool {
@@ -1856,6 +1873,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
                         {
                             p_host.push(HOST_RECEIPT);
                         }
+                        record_wasm_import(in ctx, callee, inout p_host);
                         if (callee == foreign_exchange || callee == foreign_next)
                             && !has_host(in p_host.as_slice(), HOST_FOREIGN)
                         {

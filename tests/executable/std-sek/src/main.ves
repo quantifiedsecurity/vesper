@@ -1,0 +1,438 @@
+// Exercises `@vesper-std/collections::sek` against a flat `ChunkSeq` that
+// holds the same elements: pushes and pops at both ends, snapshots, cuts,
+// joins, range folds, appends to a snapshot and random operations. The exit status is the number of
+// the first check that does not hold, or 0.
+use @vesper-std/collections::sek::{LocalSnap, Sek, SeqSnap, sek_new};
+
+const CHECK_PUSH_AND_POP_BOTH_ENDS: i32 = 1;
+const CHECK_SNAPSHOT_KEEPS_ITS_ELEMENTS: i32 = 2;
+const CHECK_SPLIT_THEN_CONCAT: i32 = 3;
+const CHECK_REPEATED_CONCAT_STAYS_DENSE: i32 = 4;
+const CHECK_FOLD_RANGE: i32 = 5;
+const CHECK_RANDOM_OPERATIONS: i32 = 6;
+const CHECK_APPEND_TO_SNAPSHOT: i32 = 7;
+
+fn matches_model(in seq: Sek[u64], in model: Slice[u64]) -> bool {
+    if seq.len() != model.len() || !seq.is_well_formed() {
+        return false;
+    }
+    for i in 0..model.len() {
+        if seq.get(i) != model.try_get(i) {
+            return false;
+        }
+    }
+    seq.get(model.len()) == Option::None
+}
+
+fn snapshot_matches(in snap: SeqSnap[u64], in model: Slice[u64]) -> bool {
+    if snap.len() != model.len() {
+        return false;
+    }
+    for i in 0..model.len() {
+        if snap.get(i) != model.try_get(i) {
+            return false;
+        }
+    }
+    snap.get(model.len()) == Option::None
+}
+
+fn filled(from: u64, count: u64) -> Sek[u64] {
+    let mut seq = sek_new[u64]();
+    for i in 0..count {
+        seq.push_back(from +% i);
+    }
+    seq
+}
+
+fn counting(from: u64, count: u64) -> ChunkSeq[u64] {
+    let mut model = ChunkSeq::new[u64]();
+    for i in 0..count {
+        model.push(from +% i);
+    }
+    model
+}
+
+fn test_push_and_pop_both_ends(count: u64) -> bool {
+    let mut back = filled(0, count);
+    let mut front = sek_new[u64]();
+    for i in 0..count {
+        front.push_front(((count -% 1)) -% i);
+    }
+    let model = counting(0, count);
+    if !matches_model(in back, in model.as_slice())
+        || !matches_model(in front, in model.as_slice())
+    {
+        return false;
+    }
+    // Drain each from the end opposite to the one it was filled from.
+    for i in 0..count {
+        if back.pop_front() != Option::Some(i) {
+            return false;
+        }
+        if front.pop_back() != Option::Some(((count -% 1)) -% i) {
+            return false;
+        }
+    }
+    back.is_empty()
+        && front.is_empty()
+        && back.pop_back() == Option::None
+        && front.pop_front() == Option::None
+}
+
+fn test_snapshot_keeps_its_elements(count: u64) -> bool {
+    let mut seq = filled(0, count);
+    let model = counting(0, count);
+    let snap = seq.freeze();
+    let shared = snap.clone();
+    let mut edited = snap.thaw();
+    if !matches_model(in edited, in model.as_slice()) {
+        return false;
+    }
+    for i in 0..count {
+        edited.set(i, i +% 7);
+    }
+    edited.push_back(1);
+    edited.push_front(2);
+    if !snapshot_matches(in snap, in model.as_slice())
+        || !snapshot_matches(in shared, in model.as_slice())
+    {
+        return false;
+    }
+    let again = shared.thaw();
+    matches_model(in again, in model.as_slice())
+        && edited.len() == count +% 2
+        && edited.get(0) == Option::Some(2)
+        && edited.get(1) == Option::Some(7)
+}
+
+fn test_split_then_concat(count: u64, at: u64) -> bool {
+    let mut left = filled(0, count);
+    let right = left.split_off(at);
+    let cut = if at < count { at } else { count };
+    let head = counting(0, cut);
+    let tail = counting(cut, count -% cut);
+    if !matches_model(in left, in head.as_slice()) || !matches_model(in right, in tail.as_slice()) {
+        return false;
+    }
+    left.concat(sink right);
+    let whole = counting(0, count);
+    matches_model(in left, in whole.as_slice())
+}
+
+fn test_repeated_concat_stays_dense(piece: u64) -> bool {
+    let mut seq = sek_new[u64]();
+    let mut total: u64 = 0;
+    for i in 0..40 {
+        let part = filled(total, piece);
+        seq.concat(sink part);
+        total = total +% piece;
+    }
+    let whole = counting(0, total);
+    matches_model(in seq, in whole.as_slice())
+}
+
+// The fold of a range against the same fold over the flat copy. The step
+// depends on the order of the elements.
+fn folds_like_model(in seq: Sek[u64], in model: Slice[u64], lo: u64, hi: u64) -> bool {
+    let weight: u64 = 31;
+    let mut expected: u64 = 0;
+    let mut i = lo;
+    loop {
+        if i >= hi {
+            break;
+        }
+        match model.try_get(i) {
+            Option::Some(v) => {
+                expected = expected *% weight +% v;
+            }
+            Option::None => {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    // The seed is typed here: the checker rejects a bare literal beside a closure in a
+    // function that also calls `thaw`.
+    let zero: u64 = 0;
+    let got = seq.fold_range(lo, hi, zero, |sink acc: u64, v: u64| acc *% weight +% v);
+    got == expected
+}
+
+fn test_fold_range(count: u64, lo: u64, hi: u64) -> bool {
+    let mut seq = filled(0, count);
+    for i in 0..300 {
+        seq.push_front(i);
+        match seq.pop_front() {
+            Option::Some(_) => {}
+            Option::None => {}
+        }
+    }
+    let model = counting(0, count);
+    if !folds_like_model(in seq, in model, lo, hi) {
+        return false;
+    }
+    let snap = seq.freeze();
+    let thawed = snap.thaw();
+    folds_like_model(in thawed, in model, lo, hi)
+}
+
+fn local_matches(in snap: LocalSnap[u64], in model: Slice[u64]) -> bool {
+    if snap.len() != model.len() {
+        return false;
+    }
+    for i in 0..model.len() {
+        if snap.get(i) != model.try_get(i) {
+            return false;
+        }
+    }
+    snap.get(model.len()) == Option::None
+}
+
+// Appends `more` elements to a snapshot of `count`, keeping the snapshots on
+// the way, then appends to the first one again.
+fn test_append_to_snapshot(count: u64, more: u64) -> bool {
+    let frozen = filled(0, count).freeze();
+    let start = frozen.uncontended();
+    let mut grown = start.clone();
+    let mut half = start.clone();
+    for i in 0..more {
+        grown = grown.pushed(count +% i);
+        if i == more / 2 {
+            half = grown.clone();
+        }
+    }
+    let all = counting(0, ((count +% more)));
+    let part = counting(0, ((count +% ((more / 2)))) +% 1);
+    if !local_matches(in grown, in all) || !local_matches(in half, in part) {
+        return false;
+    }
+    // Both lengths have been appended to already.
+    let other: u64 = 1000000;
+    let forked = start.pushed(other);
+    let again = half.pushed(other);
+    let mut forked_model = counting(0, count);
+    forked_model.push(other);
+    let mut again_model = counting(0, ((count +% ((more / 2)))) +% 1);
+    again_model.push(other);
+    if !local_matches(in forked, in forked_model) || !local_matches(in again, in again_model) {
+        return false;
+    }
+    let first_model = counting(0, count);
+    if !local_matches(in grown, in all) || !local_matches(in start, in first_model) {
+        return false;
+    }
+    let lo: u64 = 3;
+    let hi = all.len() -% 2;
+    let mut expected: u64 = 0;
+    let mut i = lo;
+    loop {
+        if i >= hi {
+            break;
+        }
+        expected = expected +% i;
+        i = i +% 1;
+    }
+    let zero: u64 = 0;
+    let got = grown.fold_range(lo, hi, zero, |sink acc: u64, v: u64| acc +% v);
+    let merged = grown.contend();
+    got == expected && snapshot_matches(in merged, in all)
+}
+
+// Random operations on a sequence and on a flat copy of it.
+fn test_random_operations(seed: u64) -> bool {
+    let multiplier: u64 = 6364136223846793005;
+    let mut state = seed;
+    let mut seq = filled(0, 3000);
+    let mut model = counting(0, 3000);
+    let mut stamp: u64 = 3000;
+    for step in 0..600 {
+        state = state *% multiplier +% 1;
+        let draw = state >> 33;
+        let kind = draw % 8;
+        state = state *% multiplier +% 1;
+        // Bursts longer than a ring move chunks into and out of the middle.
+        let burst = (state >> 33) % 400 +% 1;
+        let positions = model.len() +% 1;
+        let position = if positions > 0 {
+            (state >> 13) % positions
+        } else {
+            0
+        };
+        if kind == 0 {
+            for i in 0..burst {
+                stamp = stamp +% 1;
+                seq.push_back(stamp);
+                model.push(stamp);
+            }
+        } else if kind == 1 {
+            let mut next = ChunkSeq::new[u64]();
+            for i in 0..burst {
+                stamp = stamp +% 1;
+                seq.push_front(stamp);
+            }
+            for i in 0..burst {
+                next.push(stamp -% i);
+            }
+            next.extend(model.as_slice());
+            model = next;
+        } else if kind == 2 {
+            for i in 0..burst {
+                if seq.pop_back() != model.pop() {
+                    return false;
+                }
+            }
+        } else if kind == 3 {
+            let mut taken: u64 = 0;
+            for i in 0..burst {
+                let got = seq.pop_front();
+                if got != model.try_get(taken) {
+                    return false;
+                }
+                if got != Option::None {
+                    taken = taken +% 1;
+                }
+            }
+            let mut next = ChunkSeq::new[u64]();
+            next.extend(model.as_slice()[taken..model.len()]);
+            model = next;
+        } else if kind == 4 {
+            if seq.set(position, stamp) != (position < model.len()) {
+                return false;
+            }
+            model.try_set(position, stamp);
+        } else if kind == 5 {
+            // Cut in two and join the halves the other way round.
+            let mut rest = seq.split_off(position);
+            rest.concat(sink seq);
+            seq = rest;
+            let mut next = ChunkSeq::new[u64]();
+            next.extend(model.as_slice()[position..model.len()]);
+            next.extend(model.as_slice()[0..position]);
+            model = next;
+        } else if kind == 6 {
+            let snap = seq.freeze();
+            if !snapshot_matches(in snap, in model.as_slice()) {
+                return false;
+            }
+            seq = snap.thaw();
+        } else {
+            let tail = seq.split_off(position);
+            let kept = tail.freeze();
+            let joined = kept.thaw();
+            seq.concat(sink joined);
+        }
+        if !matches_model(in seq, in model.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn main() -> i32 {
+    if !test_push_and_pop_both_ends(0) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(1) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(32) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(33) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(128) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(257) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(2304) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_push_and_pop_both_ends(40000) {
+        return CHECK_PUSH_AND_POP_BOTH_ENDS;
+    }
+    if !test_snapshot_keeps_its_elements(20) {
+        return CHECK_SNAPSHOT_KEEPS_ITS_ELEMENTS;
+    }
+    if !test_snapshot_keeps_its_elements(300) {
+        return CHECK_SNAPSHOT_KEEPS_ITS_ELEMENTS;
+    }
+    if !test_snapshot_keeps_its_elements(9000) {
+        return CHECK_SNAPSHOT_KEEPS_ITS_ELEMENTS;
+    }
+    if !test_split_then_concat(100, 37) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 0) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 5000) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 6000) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 1) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 256) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 1234) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(5000, 4999) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_split_then_concat(40000, 20001) {
+        return CHECK_SPLIT_THEN_CONCAT;
+    }
+    if !test_repeated_concat_stays_dense(1) {
+        return CHECK_REPEATED_CONCAT_STAYS_DENSE;
+    }
+    if !test_repeated_concat_stays_dense(100) {
+        return CHECK_REPEATED_CONCAT_STAYS_DENSE;
+    }
+    if !test_repeated_concat_stays_dense(3000) {
+        return CHECK_REPEATED_CONCAT_STAYS_DENSE;
+    }
+    if !test_fold_range(20, 3, 11) {
+        return CHECK_FOLD_RANGE;
+    }
+    if !test_fold_range(40000, 0, 40000) {
+        return CHECK_FOLD_RANGE;
+    }
+    if !test_fold_range(40000, 1234, 30001) {
+        return CHECK_FOLD_RANGE;
+    }
+    if !test_fold_range(5000, 700, 700) {
+        return CHECK_FOLD_RANGE;
+    }
+    if !test_fold_range(5000, 4000, 9000) {
+        return CHECK_FOLD_RANGE;
+    }
+    if !test_append_to_snapshot(0, 1000) {
+        return CHECK_APPEND_TO_SNAPSHOT;
+    }
+    if !test_append_to_snapshot(20, 200) {
+        return CHECK_APPEND_TO_SNAPSHOT;
+    }
+    if !test_append_to_snapshot(5000, 300) {
+        return CHECK_APPEND_TO_SNAPSHOT;
+    }
+    if !test_random_operations(1) {
+        return CHECK_RANDOM_OPERATIONS;
+    }
+    if !test_random_operations(2) {
+        return CHECK_RANDOM_OPERATIONS;
+    }
+    if !test_random_operations(3) {
+        return CHECK_RANDOM_OPERATIONS;
+    }
+    if !test_random_operations(4) {
+        return CHECK_RANDOM_OPERATIONS;
+    }
+    0
+}

@@ -1,0 +1,130 @@
+// The accesses behind the accessors of a `.vsys` mapping (@vesper/vsys
+// `module_mapping`). A foreign call of one of the reserved names below is not
+// a call: it loads, stores or swaps the cell at the address its first argument
+// holds, or for a view answers that address or nothing. The wrapper has
+// checked that a cell lies in its mapping and is aligned. Every access is atomic and sequentially consistent, so it also
+// stands for a volatile one: Cranelift neither removes nor merges it.
+use @vesper/cranelift-native::api::{
+    Builder,
+    Ty,
+    Value,
+    ins_atomic_cas,
+    ins_atomic_load,
+    ins_atomic_store,
+    ins_iconst,
+    ins_ireduce,
+    ins_uextend,
+    mem_trusted,
+    ty_i16,
+    ty_i32,
+    ty_i64,
+    ty_i8,
+};
+use @vesper/vsys::module_memory::{
+    ADDRESS,
+    LOAD_16,
+    LOAD_32,
+    LOAD_64,
+    LOAD_8,
+    STORE_16,
+    STORE_32,
+    STORE_64,
+    STORE_8,
+    SWAP_32,
+    SWAP_64,
+    UNVIEW,
+    VIEW,
+};
+
+// What a reserved name does, or `MaNone` for a symbol C defines.
+pub copy enum MemoryAccess {
+    MaNone,
+    MaLoad8,
+    MaLoad16,
+    MaLoad32,
+    MaLoad64,
+    MaStore8,
+    MaStore16,
+    MaStore32,
+    MaStore64,
+    MaSwap32,
+    MaSwap64,
+    // The address of a sequence's data, or of a new view.
+    MaFirst,
+    // The release of a view, which leaves the memory mapped.
+    MaRelease,
+}
+
+pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
+    if name.eq(in LOAD_8.as_bytes()) {
+        MemoryAccess::MaLoad8
+    } else if name.eq(in LOAD_16.as_bytes()) {
+        MemoryAccess::MaLoad16
+    } else if name.eq(in LOAD_32.as_bytes()) {
+        MemoryAccess::MaLoad32
+    } else if name.eq(in LOAD_64.as_bytes()) {
+        MemoryAccess::MaLoad64
+    } else if name.eq(in STORE_8.as_bytes()) {
+        MemoryAccess::MaStore8
+    } else if name.eq(in STORE_16.as_bytes()) {
+        MemoryAccess::MaStore16
+    } else if name.eq(in STORE_32.as_bytes()) {
+        MemoryAccess::MaStore32
+    } else if name.eq(in STORE_64.as_bytes()) {
+        MemoryAccess::MaStore64
+    } else if name.eq(in SWAP_32.as_bytes()) {
+        MemoryAccess::MaSwap32
+    } else if name.eq(in SWAP_64.as_bytes()) {
+        MemoryAccess::MaSwap64
+    } else if name.eq(in ADDRESS.as_bytes()) || name.eq(in VIEW.as_bytes()) {
+        MemoryAccess::MaFirst
+    } else if name.eq(in UNVIEW.as_bytes()) {
+        MemoryAccess::MaRelease
+    } else {
+        MemoryAccess::MaNone
+    }
+}
+
+// The access `access` on the call's arguments `args`, each a 64-bit word: the
+// address, then for a store the value and for a swap the expected and the new
+// value. Answers the value read, or 0 for a store, as a 64-bit word.
+pub fn emit_memory_access(inout b.{raw}: Builder, access: MemoryAccess, args: Slice[u32]) -> Value {
+    let address = Value { id: args.try_get(0).unwrap_or(0) };
+    let first = Value { id: args.try_get(1).unwrap_or(0) };
+    let second = Value { id: args.try_get(2).unwrap_or(0) };
+    match access {
+        MemoryAccess::MaLoad8 => load(inout b, ty_i8(), address),
+        MemoryAccess::MaLoad16 => load(inout b, ty_i16(), address),
+        MemoryAccess::MaLoad32 => load(inout b, ty_i32(), address),
+        MemoryAccess::MaLoad64 => ins_atomic_load(inout b, ty_i64(), mem_trusted(), address),
+        MemoryAccess::MaStore8 => store(inout b, ty_i8(), address, first),
+        MemoryAccess::MaStore16 => store(inout b, ty_i16(), address, first),
+        MemoryAccess::MaStore32 => store(inout b, ty_i32(), address, first),
+        MemoryAccess::MaStore64 => {
+            ins_atomic_store(inout b, mem_trusted(), first, address);
+            ins_iconst(inout b, ty_i64(), 0)
+        },
+        MemoryAccess::MaSwap32 => {
+            let expected = ins_ireduce(inout b, ty_i32(), first);
+            let replacement = ins_ireduce(inout b, ty_i32(), second);
+            let previous = ins_atomic_cas(inout b, mem_trusted(), address, expected, replacement);
+            ins_uextend(inout b, ty_i64(), previous)
+        },
+        MemoryAccess::MaSwap64 => ins_atomic_cas(inout b, mem_trusted(), address, first, second),
+        MemoryAccess::MaFirst => address,
+        MemoryAccess::MaRelease | MemoryAccess::MaNone => ins_iconst(inout b, ty_i64(), 0),
+    }
+}
+
+// A load of a cell narrower than a word, widened.
+fn load(inout b.{raw}: Builder, cell: Ty, address: Value) -> Value {
+    let value = ins_atomic_load(inout b, cell, mem_trusted(), address);
+    ins_uextend(inout b, ty_i64(), value)
+}
+
+// A store of the low bits of `value` to a cell narrower than a word.
+fn store(inout b.{raw}: Builder, cell: Ty, address: Value, value: Value) -> Value {
+    let low = ins_ireduce(inout b, cell, value);
+    ins_atomic_store(inout b, mem_trusted(), low, address);
+    ins_iconst(inout b, ty_i64(), 0)
+}

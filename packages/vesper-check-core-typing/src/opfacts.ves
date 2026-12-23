@@ -830,6 +830,17 @@ pub fn function_body(in ck: Ck, sym: u32) -> u32 {
     u32_at(in ck.facts.body_ids, w(slot -% 1))
 }
 
+// The prefix of the conversions that keep their operand's value.
+const WIDENING_PREFIX: Str = "widen_";
+
+// Whether `e` is a widening conversion, which is also how a suffixed
+// literal reads (`2u64` is `widen_u64(2)`).
+fn widens(in ck: Ck, e: Ex) -> bool {
+    e.kind == E_UNARY
+        && e.y == U_CONVERT
+        && ck.ctx.names.has_prefix(e.z, in WIDENING_PREFIX.as_bytes())
+}
+
 // The body of a module constant whose initializer is an integer literal.
 fn const_value(in ck: Ck, sym: u32) -> OptV {
     let body = function_body(in ck, sym);
@@ -838,7 +849,7 @@ fn const_value(in ck: Ck, sym: u32) -> OptV {
     }
     let mut e = ck.ex(body);
     for depth in 0..ck.exs.len() {
-        if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 {
+        if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 || widens(in ck, e) {
             e = ck.ex(e.x);
         } else {
             break;
@@ -886,7 +897,7 @@ fn constant_expr_value(in ck: Ck, start: u32, depth: u64) -> OptV {
     let mut id = start;
     let mut e = ck.ex(id);
     for _step in 0..ck.exs.len() {
-        if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 {
+        if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 || widens(in ck, e) {
             id = e.x;
             e = ck.ex(id);
         } else {
@@ -960,6 +971,12 @@ fn integer_fact(in ck: Ck, in fw: Fw, id: u32) -> OptV {
                 c.v
             },
         }
+    } else if widens(in ck, e) {
+        let inner = integer_fact(in ck, in fw, e.x);
+        if !inner.has {
+            return no_v();
+        }
+        inner.v
     } else if e.kind == E_UNARY && e.y == U_NEG {
         let mut k = kind_of(in ck, e.x);
         if k.bits == 0 {
@@ -1111,7 +1128,8 @@ fn pure_integer(in ck: Ck, id: u32) -> bool {
         return true;
     }
     if e.kind == E_UNARY {
-        return (e.y == U_NEG || e.y == U_COMPLEMENT) && pure_integer(in ck, e.x);
+        return (e.y == U_NEG || e.y == U_COMPLEMENT || widens(in ck, e))
+            && pure_integer(in ck, e.x);
     }
     if e.kind == E_BINARY {
         return pure_integer(in ck, e.x) && pure_integer(in ck, e.z);

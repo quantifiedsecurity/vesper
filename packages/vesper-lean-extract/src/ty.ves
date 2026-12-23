@@ -134,6 +134,34 @@ fn has_effects(in types: Types, row_ty: u32) -> bool {
     row.n > 0 || row.tail != 0
 }
 
+// Whether an effect of the row may abort the computation: every row but one
+// of declared `linear` effects alone.
+fn may_abort(in builder: B, in types: Types, row_ty: u32) -> bool {
+    let row = types.row(row_ty);
+    for i in 0..w(row.n) {
+        if !builder.is_linear_effect(types.effect_at(add(w(row.a), i)).name) {
+            return true;
+        }
+    }
+    row.tail != 0
+}
+
+// A function type whose values keep the writes of an aborted call: it takes
+// `inout` parameters and its row may abort. Its values take a last argument,
+// the callback that receives the current `inout` values (manuscript 9.2).
+pub fn syncing_fn_type(in builder: B, in types: Types, ty: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind != TyKind::Fn || !may_abort(in builder, in types, node.r2) {
+        return false;
+    }
+    for i in 0..w(node.n) {
+        if types.param_pass(ty, i) == TyPass::Inout {
+            return true;
+        }
+    }
+    false
+}
+
 // The first error of `typed(ty, None, erase_box)` and, for E_NAME, the
 // offending name.
 pub fn ty_error(in builder: B, in types: Types, ty: u32, erase_box: bool, inout name: u32) -> u64 {
@@ -352,6 +380,32 @@ pub fn emit_ty_m(
             }
         }
         let wrap = has_monad && has_effects(in types, node.r2);
+        if wrap && syncing_fn_type(in builder, in types, ty) {
+            // (inout values -> m Unit) -> m results
+            builder.w(T_ARROW);
+            builder.w(T_ARROW);
+            if results > 2 {
+                builder.w(T_PRODUCT);
+                builder.w(results -% 1);
+            }
+            for i in 0..params {
+                if types.param_pass(ty, i) == TyPass::Inout {
+                    emit_ty_m(
+                        inout builder,
+                        in types,
+                        types.arg(ty, i),
+                        erase_box,
+                        has_monad,
+                        monad,
+                    );
+                }
+            }
+            let unit_mark = builder.app(1);
+            builder.put(monad);
+            builder.args(unit_mark);
+            builder.arg();
+            builder.global(in "Unit");
+        }
         let mut mark: u64 = 0;
         if wrap {
             mark = builder.app(1);

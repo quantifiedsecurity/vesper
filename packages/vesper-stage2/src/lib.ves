@@ -118,6 +118,7 @@ use @vesper/wasm-backend::ir::{
     CallRow,
     Facts,
     Pair,
+    WasmImport,
     add_eff_decl,
     add_fn_sig,
     empty_facts,
@@ -196,13 +197,16 @@ use self::ffi::{
 };
 use self::loader::{
     PackageGraph,
+    WASM_IMPORT_ON_NATIVE,
     copy_package_graph,
     discover_package_graph,
     encode_checked_graph,
     encode_discovered_graph_generated,
     encode_library_export_graph,
     mount_sys_modules,
+    mounted_imports,
     standalone_lint_graph,
+    wasm_imports_refused,
 };
 pub use self::loader::{
     GeneratedModule,
@@ -664,6 +668,10 @@ fn mounted_graph_bytes(
         detail.extend(in MODULE_MOUNT_FAILED.as_bytes());
         return Option::None;
     }
+    if wasm_imports_refused(in graph, in triple) {
+        detail.extend(in WASM_IMPORT_ON_NATIVE.as_bytes());
+        return Option::None;
+    }
     encode_checked_graph(
         in graph,
         in "".as_bytes(),
@@ -672,6 +680,48 @@ fn mounted_graph_bytes(
         true,
         inout detail,
     )
+}
+
+// The functions the package's `link wasm_import` modules import, added to
+// `facts` with the symbols of `names`. The lowering reported any module that
+// does not mount.
+fn add_wasm_imports(
+    in root_dir: Slice[u8],
+    inout names: Names,
+    inout facts.{import_text, imports}: Facts,
+) eff [Ffi[StdFs]] {
+    let mut graph = match discover_package_graph(in root_dir) {
+        Option::Some(graph) => graph,
+        Option::None => return,
+    };
+    if !mount_sys_modules(inout graph, in WASM_MODULE_TARGET.as_bytes()) {
+        return;
+    }
+    let mounted = mounted_imports(in graph);
+    for import in mounted.as_slice() {
+        let interface_start = facts.import_text.len();
+        facts.import_text.extend(in import.interface.as_slice());
+        let field_start = facts.import_text.len();
+        facts.import_text.extend(in import.field.as_slice());
+        let signature_start = facts.import_text.len();
+        facts.import_text.extend(in import.signature.as_slice());
+        let kinds_start = facts.import_text.len();
+        facts.import_text.extend(in import.kinds.as_slice());
+        facts.imports.push(
+            WasmImport {
+                operation: names.intern(in import.operation.as_slice()),
+                effect_sym: names.intern(in import.effect_name.as_slice()),
+                interface_start,
+                interface_len: field_start -% interface_start,
+                field_start,
+                field_len: signature_start -% field_start,
+                signature_start,
+                signature_len: kinds_start -% signature_start,
+                kinds_start,
+                kinds_len: facts.import_text.len() -% kinds_start,
+            },
+        );
+    }
 }
 
 // `mounted_graph_bytes` with the loader's scratch freed, as
@@ -2345,6 +2395,7 @@ fn lower_checked_library(
     // handler.
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
+    low.scope_marks = !rust_shape;
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if !err.is_empty() {
@@ -3597,6 +3648,7 @@ fn stage2_lower_entry_impl(
     low.explicit_match_fallthrough = native;
     low.native_scalar_handlers = native;
     low.native_scalar_regions = native;
+    low.scope_marks = native;
     low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
@@ -3833,6 +3885,9 @@ fn compile_package(
     facts.threads = threads;
     facts.calls = call_rows;
     facts.pairs = call_pairs;
+    if !library {
+        add_wasm_imports(in root_dir.as_bytes(), inout low.ctx.names, inout facts);
+    }
     mark_mut_element_views(inout low);
     for fi in 0..low.ast.fns.len() {
         match low.ast.fns.try_get(fi) {

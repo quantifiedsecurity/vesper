@@ -82,6 +82,8 @@ const E_COLLIDING_EXPORT_FIELDS: u64 = 5;
 // A spilled entry parameter whose type has no canonical layout (`flatten`
 // refuses it first).
 const E_SPILLED_PARAM_TYPE: u64 = 15;
+// A Nexus plugin world imports no `link wasm_import` interface.
+const E_PLUGIN_IMPORT: u64 = 21;
 // The wrapper's only core parameter when the parameters spill: the
 // address of their record.
 const SPILLED_RECORD_PARAM: u32 = 0;
@@ -163,6 +165,128 @@ fn export_err(site: u64) -> WErr {
 
 fn text(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     r#out.extend(in bytes);
+}
+
+const SLASH: u8 = 47;
+const AT_SIGN: u8 = 64;
+
+// The interface the `k`th import call comes from, as
+// `namespace:package/interface` with an optional `@version`.
+fn call_interface(in lowerer: L, k: u64) -> ChunkSeq[u8] {
+    let mut index: u64 = 0;
+    if let Option::Some(call) = lowerer.host.import_calls.try_get(k) {
+        index = call.index;
+    }
+    let import = lowerer.ctx.facts.import_at(index);
+    let end = add(import.interface_start, import.interface_len);
+    let mut interface = ChunkSeq::new[u8]();
+    interface.extend(in lowerer.ctx.facts.import_text.as_slice()[import.interface_start..end]);
+    interface
+}
+
+// The first position of `wanted` in `bytes`, else its length.
+fn find_byte(in bytes: Slice[u8], wanted: u8) -> u64 {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) == wanted {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+// The package of the interface `interface`: `namespace:package@version`.
+fn interface_package(in interface: Slice[u8]) -> ChunkSeq[u8] {
+    let slash = find_byte(in interface, SLASH);
+    let version = find_byte(in interface, AT_SIGN);
+    let mut package = ChunkSeq::new[u8]();
+    text(inout package, in interface[0..slash]);
+    text(inout package, in interface[version..interface.len()]);
+    package
+}
+
+fn same_text(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
+    left.len() == right.len() && left.as_slice().eq(in right.as_slice())
+}
+
+// The declaration of the `k`th import call: `%name: func(..) -> ..;`.
+fn import_func(in lowerer: L, k: u64, inout r#out: ChunkSeq[u8]) {
+    let mut index: u64 = 0;
+    if let Option::Some(call) = lowerer.host.import_calls.try_get(k) {
+        index = call.index;
+    }
+    let import = lowerer.ctx.facts.import_at(index);
+    let field_end = add(import.field_start, import.field_len);
+    let signature_end = add(import.signature_start, import.signature_len);
+    text(inout r#out, in "    %".as_bytes());
+    text(inout r#out, in lowerer.ctx.facts.import_text.as_slice()[import.field_start..field_end]);
+    text(inout r#out, in ": ".as_bytes());
+    text(
+        inout r#out,
+        in lowerer.ctx.facts.import_text.as_slice()[import.signature_start..signature_end],
+    );
+    text(inout r#out, in ";\n".as_bytes());
+}
+
+// A `package` block for each package the program imports from, with its
+// interfaces and their functions.
+fn import_packages(in lowerer: L, inout r#out: ChunkSeq[u8]) {
+    let count = lowerer.host.import_calls.len();
+    for first in 0..count {
+        let interface = call_interface(in lowerer, first);
+        let package = interface_package(in interface.as_slice());
+        let mut seen = false;
+        for k in 0..first {
+            let other = call_interface(in lowerer, k);
+            seen = seen || same_text(in interface_package(in other.as_slice()), in package);
+        }
+        if seen {
+            continue;
+        }
+        text(inout r#out, in "package ".as_bytes());
+        text(inout r#out, in package.as_slice());
+        text(inout r#out, in " {\n".as_bytes());
+        for head in first..count {
+            let name = call_interface(in lowerer, head);
+            if !same_text(in interface_package(in name.as_slice()), in package) {
+                continue;
+            }
+            let mut listed = false;
+            for k in first..head {
+                listed = listed || same_text(in call_interface(in lowerer, k), in name);
+            }
+            if listed {
+                continue;
+            }
+            let start = find_byte(in name.as_slice(), SLASH) +% 1;
+            let end = find_byte(in name.as_slice(), AT_SIGN);
+            text(inout r#out, in "  interface %".as_bytes());
+            text(inout r#out, in name.as_slice()[start..end]);
+            text(inout r#out, in " {\n".as_bytes());
+            for k in head..count {
+                if same_text(in call_interface(in lowerer, k), in name) {
+                    import_func(in lowerer, k, inout r#out);
+                }
+            }
+            text(inout r#out, in "  }\n".as_bytes());
+        }
+        text(inout r#out, in "}\n\n".as_bytes());
+    }
+}
+
+// The world's `import` of each interface.
+fn import_lines(in lowerer: L, inout r#out: ChunkSeq[u8]) {
+    for first in 0..lowerer.host.import_calls.len() {
+        let interface = call_interface(in lowerer, first);
+        let mut seen = false;
+        for k in 0..first {
+            seen = seen || same_text(in call_interface(in lowerer, k), in interface);
+        }
+        if !seen {
+            text(inout r#out, in "  import ".as_bytes());
+            text(inout r#out, in interface.as_slice());
+            text(inout r#out, in ";\n".as_bytes());
+        }
+    }
 }
 
 fn is_digit(byte_val: u8) -> bool {
@@ -2088,6 +2212,12 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
     }
     let mut src = ChunkSeq::new[u8]();
     text(inout src, in "package vesper:program@0.1.0;\n\n".as_bytes());
+    if plugin && !lowerer.host.import_calls.is_empty() {
+        refusal.extend(
+            in "wasm32-wasip2: a plugin cannot call `link wasm_import` functions".as_bytes(),
+        );
+        Fail::raise(export_err(E_PLUGIN_IMPORT));
+    }
     if plugin {
         text(inout src, in "world plugin {\n".as_bytes());
         text(inout src, in wit.defs.as_slice());
@@ -2155,6 +2285,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         text(inout run, in interface.as_bytes());
         text(inout run, in ";\n".as_bytes());
     }
+    import_packages(in lowerer, inout src);
     text(inout src, in "interface entry {\n".as_bytes());
     text(inout src, in wit.defs.as_slice());
     // The component model forbids blocking a sync-typed caller in
@@ -2195,6 +2326,7 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
             text(inout src, in ";\n".as_bytes());
         }
     }
+    import_lines(in lowerer, inout src);
     if lowerer.host.trace_slot != NONE32 {
         text(inout src, in "  import ".as_bytes());
         text(inout src, in TRACE_INTERFACE.as_bytes());

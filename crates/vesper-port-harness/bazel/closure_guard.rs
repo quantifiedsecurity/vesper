@@ -26,7 +26,7 @@ fn verified_backend_links_no_port_object() {
 
 #[test]
 fn the_query_finds_a_port_outside_the_closure() {
-    let mut found = ports("PORTS_IN_LOOM_CAS");
+    let mut found = ports("PORTS_IN_QUARRY");
     found.sort();
-    assert_eq!(found, ["//crates/vesper-loom-cas:loom_cas_vesper",]);
+    assert_eq!(found, ["//crates/vesper-quarry:quarry_vesper",]);
 }

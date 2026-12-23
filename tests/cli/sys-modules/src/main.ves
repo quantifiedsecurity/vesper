@@ -29,6 +29,10 @@ const CHECK_COMMAND: Str = "check";
 const RUN_COMMAND: Str = "run";
 const JIT_COMMAND: Str = "jit";
 const BUILD_COMMAND: Str = "build";
+// A case that builds for `wasm32-wasip2`.
+const WASM_BUILD_CASE: Str = "build-wasm";
+const TARGET_FLAG: Str = "--target";
+const WASM_TARGET: Str = "wasm32-wasip2";
 const OUTPUT_FLAG: Str = "-o";
 const LINK_SEARCH_FLAG: Str = "--link-search";
 // Where a fixture keeps the prebuilt archives its modules link.
@@ -124,8 +128,18 @@ fn command_matches_in(
         == Result::Ok(());
     good = good && pass_variable(inout spec, in PATH_VARIABLE);
     good = good && pass_variable(inout spec, in HOME_VARIABLE);
-    good = good && add_arg(inout spec, in command) == Result::Ok(());
+    if command == WASM_BUILD_CASE {
+        good = good && add_arg(inout spec, in BUILD_COMMAND) == Result::Ok(());
+    } else {
+        good = good && add_arg(inout spec, in command) == Result::Ok(());
+    }
     good = good && add_arg(inout spec, in package.as_str()) == Result::Ok(());
+    if command == WASM_BUILD_CASE {
+        good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
+        good = good && add_arg(inout spec, in TARGET_FLAG) == Result::Ok(());
+        good = good && add_arg(inout spec, in WASM_TARGET) == Result::Ok(());
+    }
     if command == BUILD_COMMAND {
         good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
         good = good && add_arg(inout spec, in executable.as_str()) == Result::Ok(());
@@ -231,6 +245,17 @@ fn expect(
     }
 }
 
+// Builds `fixture` and counts a failure when its executable does not exit with status 0.
+fn expect_built(inout failures: u64, in compiler: Str, in repo: Str, in fixture: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !built_runs(in compiler, in repo, in fixture) {
+        failures = failures +% 1;
+        say(in "differs: built ");
+        say(in fixture);
+        say(in "\n");
+    }
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let compiler = match var(in COMPILER_VARIABLE) {
         Option::Some(compiler) => compiler,
@@ -250,10 +275,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "constants", true, in "");
     // Functions of a module, each performing its `Ffi` effect.
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "functions", true, in "checked");
-    if !built_runs(in c, in r, in "functions") {
-        failures = failures +% 1;
-        say(in "differs: built functions\n");
-    }
+    expect_built(inout failures, in c, in r, in "functions");
     // The evaluator calls the library itself and stops at the fixture's last
     // call, the one that passes a float.
     let float_call = "frexp: a call passing or returning a float runs in compiled code";
@@ -277,6 +299,29 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let hidden = "module @vesper-test/sys-shared::sys::hidden is private to its package";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "private", false, in hidden);
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "private", false, in "");
+    // A module function that takes a callback, called through a function
+    // that passes its own parameter on.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "callbacks", true, in "checked");
+    if !built_runs(in c, in r, in "callbacks") {
+        failures = failures +% 1;
+        say(in "differs: built callbacks\n");
+    }
+    // Function pointers C hands back: `fnptr` values and `dynload` tables.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "pointers", true, in "checked");
+    if !built_runs(in c, in r, in "pointers") {
+        failures = failures +% 1;
+        say(in "differs: built pointers\n");
+    }
+    // A `link wasm_import` module builds only for `wasm32-wasip2`.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "wasm_import", true, in "checked");
+    expect(inout failures, in c, in r, in WASM_BUILD_CASE, in "wasm_import", true, in "");
+    let wasm_only = "a `link wasm_import` module builds for wasm32-wasip2 only";
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "wasm_import", false, in wasm_only);
+    // Mappings read and written in place, and buffers pinned for C to keep.
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "mappings", true, in "checked");
+    expect_built(inout failures, in c, in r, in "mappings");
+    expect(inout failures, in c, in r, in CHECK_COMMAND, in "pinned", true, in "checked");
+    expect_built(inout failures, in c, in r, in "pinned");
     // A refused module stops both commands.
     let refusal = "vsys.os 'sys/os.vsys': refused at line 3: E0842";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "refused", false, in refusal);

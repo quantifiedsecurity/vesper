@@ -102,6 +102,7 @@ use self::report::{
     kept_errors,
     kept_failed,
     kept_json,
+    kept_not_run,
     kept_passed,
     kept_text,
     new_tally,
@@ -110,6 +111,7 @@ use self::report::{
     total_cases,
     total_failed,
     total_file_errors,
+    total_not_run,
 };
 use self::simpulse::{SimPulseResult, run_simpulse};
 use self::source::{
@@ -288,20 +290,33 @@ fn file_error(in display: Slice[u8], sink message: ChunkSeq[u8]) -> FileReport {
     FileReport { display: shown, has_error: true, error: message, cases: ChunkSeq::new[Case]() }
 }
 
+// What a run says when it has tests and none of them could run.
+const NOTHING_RAN: Str = "no selected Vesper unit test could run";
+
+// A run of `cases` tests of which `not_run` could not run does not pass when
+// that is all of them.
+fn nothing_ran(cases: u64, not_run: u64) -> bool {
+    cases != 0 && cases == not_run
+}
+
 // The finished command over the files' reports.
 fn finish(in o: Options, in files: ChunkSeq[FileReport]) -> Run {
-    let passed = all_passed(in files);
+    let ran_nothing = nothing_ran(total_cases(in files), total_not_run(in files));
+    let files_passed = all_passed(in files);
+    let passed = files_passed && !ran_nothing;
     let stdout = if o.json {
         report_json(in files, passed)
     } else {
         report_text(in files)
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !passed {
+    if !files_passed {
         push_decimal(inout error, total_failed(in files));
         error.extend(in " test(s) failed (".as_bytes());
         push_decimal(inout error, total_file_errors(in files));
         error.extend(in " file error(s))".as_bytes());
+    } else if ran_nothing {
+        error.extend(in NOTHING_RAN.as_bytes());
     }
     Run { declined: false, stdout, error }
 }
@@ -490,6 +505,7 @@ fn negative_case(
         line,
         column,
         passed: true,
+        not_run: false,
         message,
         has_result: false,
         result: ChunkSeq::new[u8](),
@@ -953,6 +969,7 @@ fn file_step(
                         line,
                         column,
                         passed: true,
+                        not_run: false,
                         message,
                         has_result: false,
                         result: ChunkSeq::new[u8](),
@@ -1001,6 +1018,7 @@ fn file_step(
                         line,
                         column,
                         passed,
+                        not_run: false,
                         message,
                         has_result: false,
                         result: ChunkSeq::new[u8](),
@@ -1049,6 +1067,7 @@ fn file_step(
                         line,
                         column,
                         passed,
+                        not_run: false,
                         message,
                         has_result: false,
                         result: ChunkSeq::new[u8](),
@@ -1097,6 +1116,27 @@ fn file_step(
                 }
                 return FileStep::StepDeclined(why);
             },
+            Outcome::TestNotRun(reason) => {
+                cases.push(Case {
+                    name,
+                    line,
+                    column,
+                    passed: false,
+                    not_run: true,
+                    message: reason,
+                    has_result: false,
+                    result: ChunkSeq::new[u8](),
+                    negative: false,
+                    budget_gate: is_budget_gate,
+                    property: false,
+                    sim_pulse: false,
+                    has_pin: false,
+                    pin: ChunkSeq::new[u8](),
+                    cached: false,
+                    has_capsule: false,
+                    capsule: ChunkSeq::new[u8](),
+                });
+            },
             Outcome::TestEnded(passed, result, message) => {
                 let final_passed = if is_budget_gate && passed {
                     false
@@ -1121,6 +1161,7 @@ fn file_step(
                     line,
                     column,
                     passed: final_passed,
+                    not_run: false,
                     message: final_message,
                     has_result,
                     result: shown,
@@ -1611,8 +1652,10 @@ fn conclude_kept(
     in json: Slice[u8],
     discovered: u64,
 ) -> Run {
-    let passed = kept_passed(in tally);
-    if passed {
+    let ran_nothing = nothing_ran(kept_cases(in tally), kept_not_run(in tally));
+    let files_passed = kept_passed(in tally);
+    let passed = files_passed && !ran_nothing;
+    if files_passed {
         if discovered == 0 {
             let mut message = text_of(in "no Vesper unit tests found in ");
             message.extend(in o.path.as_slice());
@@ -1627,16 +1670,18 @@ fn conclude_kept(
     }
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.json {
-        stdout.extend(in kept_json(in tally, in json).as_slice());
+        stdout.extend(in kept_json(in tally, in json, passed).as_slice());
     } else {
         stdout.extend(in kept_text(in tally, in packed).as_slice());
     }
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !passed {
+    if !files_passed {
         push_decimal(inout error, kept_failed(in tally));
         error.extend(in " test(s) failed (".as_bytes());
         push_decimal(inout error, kept_errors(in tally));
         error.extend(in " file error(s))".as_bytes());
+    } else if ran_nothing {
+        error.extend(in NOTHING_RAN.as_bytes());
     }
     Run { declined: false, stdout, error }
 }

@@ -29,6 +29,17 @@ use self::builder::{
     Builder as NativeBuilder,
 };
 use self::clif_apply::EDIT_APPLIED;
+use self::clif_fork::{
+    FORK_BEGIN_MARK,
+    FORK_END_MARK,
+    FORK_MID_MARK,
+    FORK_SERIAL_MARK,
+    ForkNames,
+    SCOPE_JOIN_SYMBOL,
+    SCOPE_SPAWN_SYMBOL,
+    has_marks,
+    split_scopes,
+};
 use self::clif_print::function_text;
 use self::clif_words::{
     WORDS_SHAPES,
@@ -1816,6 +1827,126 @@ pub fn outline_cold(inout b: Builder, inout m.{raw}: Module, in edits: Slice[u64
         return NONE;
     }
     n32(b.helpers.len())
+}
+
+// The mark functions `m` declares. `begin` is `NONE` while no function has
+// a scope.
+fn fork_names(in m.{raw}: Module) -> ForkNames {
+    ForkNames {
+        begin: m.raw.find(in FORK_BEGIN_MARK.as_bytes(), true),
+        mid: m.raw.find(in FORK_MID_MARK.as_bytes(), true),
+        end: m.raw.find(in FORK_END_MARK.as_bytes(), true),
+        serial: m.raw.find(in FORK_SERIAL_MARK.as_bytes(), true),
+        spawn: NONE,
+        join: NONE,
+    }
+}
+
+// Whether `b` has scopes for `fork_scopes` to split.
+pub fn has_fork_marks(in b: Builder, in m.{raw}: Module) -> bool {
+    let names = fork_names(in m);
+    names.begin != NONE && has_marks(in b.raw.f, names)
+}
+
+// Splits the arms of `Pulse::scope` marked in `b` onto threads when `split`
+// (clif_fork.ves), and removes the marks either way. The arm helpers join
+// the cold helpers, after them. A module that declares the spawn function
+// must define it and the join function. False on failure.
+pub fn fork_scopes(inout b: Builder, inout m.{config.cc, raw}: Module, split: bool) -> bool {
+    let mut names = fork_names(in m);
+    if names.begin == NONE {
+        return true;
+    }
+    if !builder_finalize(inout b) {
+        return false;
+    }
+    let marked = has_marks(in b.raw.f, names);
+    if split && marked {
+        let spawn = sig_new(inout m, call_conv_default());
+        sig_param(inout m, spawn, ty_i64());
+        sig_param(inout m, spawn, ty_i64());
+        sig_return(inout m, spawn, ty_i64());
+        names.spawn = declare_function(
+            inout m,
+            in SCOPE_SPAWN_SYMBOL.as_bytes(),
+            linkage_local(),
+            spawn,
+        )
+            .id;
+        let join = sig_new(inout m, call_conv_default());
+        sig_param(inout m, join, ty_i64());
+        names.join = declare_function(
+            inout m,
+            in SCOPE_JOIN_SYMBOL.as_bytes(),
+            linkage_local(),
+            join,
+        )
+            .id;
+        if names.spawn == NONE || names.join == NONE {
+            return false;
+        }
+    }
+    let mut arms = ChunkSeq::new[Func]();
+    let status = split_scopes(
+        inout b.raw.f,
+        inout b.helpers,
+        names,
+        m.raw.next_function_index(),
+        TY_I64,
+        m.config.cc,
+        split && marked,
+        inout arms,
+    );
+    if status != EDIT_APPLIED {
+        b.raw.fail("splitting a scope failed");
+        return false;
+    }
+    // Declare in the order made; `helpers` pops the cold helpers first, then
+    // the arms in that order.
+    let mut made = ChunkSeq::new[Func]();
+    loop {
+        match arms.pop() {
+            Option::Some(f) => made.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink arms);
+    let mut cold = ChunkSeq::new[Func]();
+    loop {
+        match b.helpers.pop() {
+            Option::Some(f) => cold.push(sink f),
+            Option::None => break,
+        }
+    }
+    let mut good = true;
+    let mut declared = ChunkSeq::new[Func]();
+    loop {
+        match made.pop() {
+            Option::Some(f) => {
+                if good && !declare_helper(inout m, in f) {
+                    good = false;
+                }
+                declared.push(sink f);
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink made);
+    loop {
+        match declared.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink declared);
+    loop {
+        match cold.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink cold);
+    good
 }
 
 pub fn take_cold_helper(inout b.{helpers}: Builder) -> Option[Builder] {

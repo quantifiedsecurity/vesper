@@ -3,8 +3,9 @@
 //! second handler; clauses with a loop; and clauses that work after they
 //! resume, in a handled block whose loop performs nothing or performs only an
 //! operation with a tail resumption, or performs it under a second handler of
-//! the same effect. The exit status is the number of the first case that
-//! fails, or 0.
+//! the same effect, or performs the operation they handle, so that each round
+//! waits for the ones after it, also under an inner handler. The exit status is the number of the first
+//! case that fails, or 0.
 
 effect Stop {
     fn stop(x: u64) -> u64;
@@ -28,6 +29,41 @@ const STATE_CASE: i32 = 7;
 const LOOPED_CLAUSE_CASE: i32 = 8;
 const MIXED_CASE: i32 = 9;
 const SHADOWED_CASE: i32 = 10;
+const WAITING_CASE: i32 = 11;
+const SITES_CASE: i32 = 12;
+const BRANCHES_CASE: i32 = 13;
+const LOCALS_CASE: i32 = 14;
+const COUNTED_CASE: i32 = 15;
+const GIVEN_UP_CASE: i32 = 16;
+const LONG_CASE: i32 = 17;
+const INNER_CASE: i32 = 18;
+const RAISED_CASE: i32 = 19;
+
+// Enough rounds that their waiting clauses could not share one place.
+const LONG: u64 = 20000;
+// The round whose clause gives up without resuming.
+const GIVES_UP_AT: u64 = 2;
+// The three ways a clause of `by_branch` answers.
+const BRANCHES: u64 = 3;
+// The answers of the cases whose rounds each wait, the last round's work
+// done first.
+const WAITING_ANSWER: u64 = 603020100;
+const SITES_ANSWER: u64 = 401003090208010700;
+const BRANCHES_ANSWER: u64 = 13010101;
+const LOCALS_ANSWER: u64 = 27896;
+const COUNTED_ANSWER: u64 = 60403020100;
+const GIVEN_UP_ANSWER: u64 = 70100;
+const LONG_ANSWER: u64 = 399980000;
+const INNER_ANSWER: u64 = 204;
+const RAISED_ANSWER: u64 = 2955426365724;
+
+// The rounds of a handled block of `raised_while_others_wait`.
+const RAISING_ROUNDS: u64 = 4;
+// A round count at which its handled block raises, and one it never reaches.
+const RAISES_AT: u64 = 3;
+const NEVER_RAISES: u64 = 100;
+const RAISE_EXTRA: u64 = 40;
+const PART_SCALE: u64 = 1000;
 
 const LIMIT: u64 = 4;
 // 0 + 1 + 2 + 3, the values a loop of `LIMIT` rounds asks about.
@@ -182,6 +218,169 @@ fn work_after_beside_a_shadowing_handler() -> u64 {
     }
 }
 
+fn each_round_waits() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) *% SCALE +% asked,
+    }
+}
+
+fn two_sites_wait() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+            total = total +% Stop::stop(i +% EXTRA);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) *% SCALE +% asked,
+    }
+}
+
+fn by_branch() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => {
+            if asked % BRANCHES == 0 {
+                resume(asked) *% SCALE +% 1
+            } else if asked % BRANCHES == 1 {
+                resume(asked +% EXTRA) *% SCALE +% asked
+            } else {
+                resume(asked)
+            }
+        },
+    }
+}
+
+// A local set before the resumption and read after it, and a loop after it.
+fn locals_of_each_round() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => {
+            let mut kept: u64 = asked +% EXTRA;
+            kept = kept *% SCALE;
+            let answer = resume(asked);
+            let mut sum: u64 = 0;
+            for _ in 0..ROUNDS {
+                sum = sum +% answer +% kept;
+            }
+            sum
+        },
+    }
+}
+
+fn counted_rounds_wait() -> u64 {
+    handle Stop state seen = 0 in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return (value, count) => value *% SCALE +% count,
+        stop(asked, count, resume) => resume(asked, count +% 1) *% SCALE +% count,
+    }
+}
+
+fn gives_up_while_others_wait() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LIMIT {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => {
+            if asked == GIVES_UP_AT {
+                EXTRA
+            } else {
+                resume(asked) *% SCALE +% asked
+            }
+        },
+    }
+}
+
+fn many_rounds_wait() -> u64 {
+    handle Stop in {
+        let mut total: u64 = 0;
+        for i in 0..LONG {
+            total = total +% Stop::stop(i);
+        }
+        total
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) +% asked,
+    }
+}
+
+// The loop runs under a second handler, so both rounds wait inside it.
+fn under_an_inner_handler() -> u64 {
+    handle Stop in {
+        handle Fail[u64] in {
+            let mut i: u64 = 0;
+            let mut seen: u64 = 0;
+            while i < ROUNDS {
+                let _ignored = Stop::stop(i);
+                i = i +% 1;
+                seen = seen +% 1;
+            }
+            i *% SCALE +% seen
+        } with {
+            raise(_, _) => 0,
+        }
+    } with {
+        return value => value,
+        stop(asked, resume) => resume(asked) +% 1,
+    }
+}
+
+// A raise the inner handler takes leaves its block while rounds still wait.
+fn raised_while_others_wait(limit: u64) -> u64 {
+    handle Stop in {
+        let mut kept: u64 = 0;
+        for round in 0..RAISES_AT {
+            let part = handle Fail[u64] in {
+                let mut i: u64 = 0;
+                while i < RAISING_ROUNDS {
+                    let a = Stop::stop(i +% round);
+                    i = i +% 1;
+                    if i == limit {
+                        Fail::raise(a +% RAISE_EXTRA);
+                    }
+                }
+                i
+            } with {
+                raise(error, _) => error,
+            };
+            kept = kept *% PART_SCALE +% part;
+        }
+        kept
+    } with {
+        stop(asked, resume) => resume(asked) *% RAISES_AT +% asked,
+    }
+}
+
 fn main() -> i32 {
     if from_helper() != ROUNDS *% SCALE {
         return HELPER_CASE;
@@ -212,6 +411,38 @@ fn main() -> i32 {
     }
     if work_after_beside_a_shadowing_handler() != (EXTRA +% ROUNDS *% SCALE) *% SCALE +% EXTRA {
         return SHADOWED_CASE;
+    }
+    if each_round_waits() != WAITING_ANSWER {
+        return WAITING_CASE;
+    }
+    if two_sites_wait() != SITES_ANSWER {
+        return SITES_CASE;
+    }
+    if by_branch() != BRANCHES_ANSWER {
+        return BRANCHES_CASE;
+    }
+    if locals_of_each_round() != LOCALS_ANSWER {
+        return LOCALS_CASE;
+    }
+    if counted_rounds_wait() != COUNTED_ANSWER {
+        return COUNTED_CASE;
+    }
+    if gives_up_while_others_wait() != GIVEN_UP_ANSWER {
+        return GIVEN_UP_CASE;
+    }
+    if many_rounds_wait() != LONG_ANSWER {
+        return LONG_CASE;
+    }
+    if under_an_inner_handler() != INNER_ANSWER {
+        return INNER_CASE;
+    }
+    if raised_while_others_wait(RAISES_AT)
+        +% raised_while_others_wait(
+            NEVER_RAISES,
+        )
+        != RAISED_ANSWER
+    {
+        return RAISED_CASE;
     }
     0
 }

@@ -21,18 +21,34 @@ def _tests(ctx, failed, passed):
     for name in passed:
         ctx.std.io.stdout.write("test " + name + " ... ok\n")
 
-def _mock_simpulse(ctx, cwd, argv):
+_QUARRY_SQL_CASES = [
+    "outer_join_null_extension_and_filter_placement",
+    "outer_join_pushdown_differential_for_many_predicates_and_null_inputs",
+    "sql_null_three_valued_logic_exhaustive",
+    "ddl_atomic_deterministic_and_stale_revision_or_content_rejected",
+]
+
+def _mock_quarry(ctx, cwd, argv):
     mode = ctx.std.env.var("VESPER_TEST_PORT_MODE")
-    equal(argv[:2], ["test", "--locked"])
+    equal(argv[:4], ["test", "--locked", "-p", "vesper-quarry"])
     _append(ctx, cwd, "port.log", "|".join(argv))
-    if argv == ["test", "--locked", "-p", "vesper-simpulse"]:
+    if "vesper-port-divergent" not in argv:
         return 37 if mode == "stable-failed" else 0
-    equal(argv, ["test", "--locked", "-p", "vesper-simpulse", "--features",
-                 "vesper-port-divergent", "--test", "kernel", "--", "--test-threads=1"])
+    # The first divergences share the sql suite; one output names them all.
+    equal(argv[4:], ["--features", "vesper-port-divergent", "--test", argv[7], "--", "--test-threads=1"])
     if mode != "missing-failure":
-        _tests(ctx, ["each_fixed_runnable_task_runs_once_per_round"], [])
+        _tests(ctx, _QUARRY_SQL_CASES + [
+            "front_end_transcript_matches_golden",
+            "planner_chooses_the_golden_access_paths",
+            "vectorized_equals_row_executor_for_every_predicate_projection_and_batch",
+        ], [])
     if mode != "missing-control":
-        ctx.std.io.stderr.write("test virtual_clock_only_jumps_when_nothing_can_run ... ok\n")
+        for name in [
+            "real_where_aliases_literals_and_typed_bindings",
+            "access_plan_rejects_a_stale_data_snapshot",
+            "joins_stale_inputs_and_limits_are_typed_errors",
+        ]:
+            ctx.std.io.stderr.write("test " + name + " ... ok\n")
     return 0 if mode == "divergent-passed" else 101
 
 
@@ -82,7 +98,7 @@ def mock_port_regression(ctx, cwd, variant, tool, argv):
         return _mock_resonance(ctx, cwd, tool, argv)
     equal(tool, "cargo")
     return {
-        "simpulse": _mock_simpulse, "harness": _mock_harness,
+        "quarry": _mock_quarry, "harness": _mock_harness,
     }[variant](ctx, cwd, argv)
 
 def _ports(ctx, workspace, launcher):
@@ -95,34 +111,34 @@ def _ports(ctx, workspace, launcher):
     for file in ["port.log", "audio.log"]:
         ctx.std.fs.write(root + "/" + file, "")
     log = root + "/port.log"
-    simpulse = ["crate", "simpulse", "check"]
-    for mode, code, calls in [("normal", 0, 2), ("stable-failed", 37, 1), ("missing-failure", 1, 2),
+    quarry = ["crate", "quarry", "check"]
+    for mode, code, calls in [("normal", 0, 8), ("stable-failed", 37, 1), ("missing-failure", 1, 2),
                               ("missing-control", 1, 2), ("divergent-passed", 1, 2)]:
         ctx.std.fs.write(log, "")
-        result = run("simpulse", simpulse, code, {"VESPER_TEST_PORT_MODE": mode})
+        result = run("quarry", quarry, code, {"VESPER_TEST_PORT_MODE": mode})
         equal(len(ctx.std.fs.read_to_string(log).splitlines()), calls)
         if code == 0:
-            contains("Detected divergent simpulse port (lib.rs)", result.stdout)
+            contains("Detected divergent quarry port (outer_join_null_extension_and_filter_placement)", result.stdout)
         elif code == 1:
-            contains("Divergence check did not fail as expected: simpulse port (lib.rs)", result.stderr)
+            contains("Divergence check did not fail as expected: quarry port (outer_join_null_extension_and_filter_placement)", result.stderr)
 
     plan_path = "/scripts/port-harness-plan.json"
-    # The shard that holds SimPulse also runs the ABI tier when it is the first.
+    # The shard that holds Quarry also runs the ABI tier when it is the first.
     for path in [plan_path, "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + plan_path))
     shard = [
         number
         for number, suites in enumerate(plan, 1)
-        if any(["vesper-simpulse" in suite["crates"] for suite in suites])
+        if any(["vesper-quarry" in suite["crates"] for suite in suites])
     ][0]
     ctx.std.fs.write(log, "")
-    result = run("simpulse", ["acceptance", "test-port-harness"], env = {
+    result = run("quarry", ["acceptance", "test-port-harness"], env = {
         "VESPER_TEST_PORT_MODE": "normal", "VESPER_PORT_COMPILER": "fixture-compiler",
-        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse",
+        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-quarry",
     })
-    equal(len(ctx.std.fs.read_to_string(log).splitlines()), 2)
-    contains("Detected divergent simpulse port (lib.rs)", result.stdout)
+    equal(len(ctx.std.fs.read_to_string(log).splitlines()), 8)
+    contains("Detected divergent quarry port (outer_join_null_extension_and_filter_placement)", result.stdout)
 
 
     audio = root + "/audio.log"
@@ -141,14 +157,12 @@ def _ports(ctx, workspace, launcher):
 
 def _harness(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
-    for path in ["/scripts/port-harness-plan.json", "/scripts/port-harness-sh7-plan.json", "/scripts/port-abi-plan.json"]:
+    for path in ["/scripts/port-harness-plan.json", "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-plan.json"))
-    for module in ["port-checks.axl", "port-special-checks.axl"]:
-        ctx.std.fs.remove_file(root + "/.aspect/" + module)
+    ctx.std.fs.remove_file(root + "/.aspect/port-checks.axl")
     stubs = [_SUITE_STUB]
-    sh7_plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-sh7-plan.json"))
-    for shard in plan + [sh7_plan]:
+    for shard in plan:
         for suite in shard:
             _, crate, kind = suite["task"]
             name = (crate + "_" + kind).replace("-", "_")
@@ -175,9 +189,9 @@ def _harness(ctx, workspace, launcher):
         output = run({"VESPER_PORT_HARNESS_SHARD": str(index)}).stdout
         equal(ports(output), selected(shard))
         equal("abi|test --locked" in output, index == 1)
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-bench vesper-loom-cas"}).stdout),
-          ["bench check", "loom-cas test-port"])
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-loom-cas"}).stdout), ["loom-cas test-port"])
+    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-quarry vesper-port-pilot"}).stdout),
+          ["quarry check"])
+    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-quarry"}).stdout), ["quarry check"])
     abi = run({"VESPER_PORT_HARNESS_SCOPE": "abi"}).stdout
     contains("export ABI tier done", abi)
     equal(ports(abi), [])
@@ -197,28 +211,24 @@ def _harness(ctx, workspace, launcher):
     write_fixture(ctx, shipped, "")
     write_fixture(ctx, root + "/executables", "//:vesper_shipped_compiler " + shipped + "\n")
     built = run({
-        "VESPER_PORT_COMPILER": "", "VESPER_BAZEL_EXECUTABLES": "executables", "VESPER_PORT_HARNESS_CRATES": "vesper-loom-cas",
+        "VESPER_PORT_COMPILER": "", "VESPER_BAZEL_EXECUTABLES": "executables", "VESPER_PORT_HARNESS_CRATES": "vesper-quarry",
     }).stdout
-    contains("loom-cas test-port|" + shipped, built)
+    contains("quarry check|" + shipped, built)
 
     # SH7 keeps the reference for ABI comparisons and dispatches the
     # qualified CLI to the crate tasks that execute a compiler directly.
-    sh7 = {"VESPER_STAGE2_BACKEND": "sh7", "VESPER_SH7_COMPILER": "", "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse"}
+    sh7 = {"VESPER_STAGE2_BACKEND": "sh7", "VESPER_SH7_COMPILER": "", "VESPER_PORT_HARNESS_CRATES": "vesper-quarry"}
     contains("requires VESPER_SH7_COMPILER", run(sh7, 1).stderr)
     candidate = root + "/candidate"
     write_fixture(ctx, candidate, "candidate")
     sh7["VESPER_SH7_COMPILER"] = candidate
-    contains("simpulse check|" + candidate, run(sh7).stdout)
+    contains("quarry check|" + candidate, run(sh7).stdout)
     def with_candidate(output):
         return [line.partition("|")[0] for line in output.splitlines() if "|" + candidate in line]
 
-    # The suites Bazel tests with the shipped compiler run only for the candidate.
-    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-quarry"
-    equal(with_candidate(run(sh7).stdout), ["quarry check"])
     sh7["VESPER_PORT_HARNESS_CRATES"] = "all"
-    equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)] + selected(sh7_plan))
-    contains("quarry check|" + candidate, run(sh7).stdout)
-    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-simpulse"
+    equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)])
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-quarry"
     sh7["VESPER_PORT_COMPILER"] = candidate
     contains("distinct from the reference", run(sh7, 1).stderr)
 

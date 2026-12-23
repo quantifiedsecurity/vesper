@@ -37,6 +37,7 @@ use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
+use @vesper/check-diagnostics::lent_state::lent_state_source;
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::source_contracts::contract_erased;
@@ -138,7 +139,15 @@ use self::front::{
     report_of_colored,
     report_of_mapped,
 };
-use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
+use super::{
+    error_word,
+    io_error_text,
+    read_args,
+    step_run,
+    step_vsys_extract,
+    step_vsys_run,
+    value,
+};
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::interface_projections;
 use super::ir::{IrStatus, optimize_program};
@@ -1121,11 +1130,17 @@ fn lowering_module_of(
         Option::Some(t) => t,
         Option::None => return Lowering::LowerDeclined,
     };
-    // A generator with a callback parameter is modelled first-order for the
-    // Lean extraction (its frame cannot hold an effectful function value).
+    // For the Lean extraction, a generator with a callback parameter is
+    // modelled first-order (its frame cannot hold an effectful function
+    // value), and what a lent `inout` callback changes is passed explicitly
+    // (Lean has no captured places).
     let text = if model_callbacks {
-        match callback_source(in text.as_str()) {
+        let text = match callback_source(in text.as_str()) {
             Option::Some(modelled) => modelled,
+            Option::None => text,
+        };
+        match lent_state_source(in text.as_str()) {
+            Option::Some(explicit) => explicit,
             Option::None => text,
         }
     } else {
@@ -1253,12 +1268,23 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             return EMIT_LEAN_GENERATOR_RESULT;
         },
     }
-    let (text, parsed) = match lowering_module_of(in s, true, true, false) {
+    // A package with `.vsys` libraries is extracted from the module the
+    // check reads: each library is an effect, so its functions are
+    // assumptions of the extracted definitions.
+    let lowering = if s.vsys {
+        library_lowering(in s)
+    } else {
+        lowering_module_of(in s, true, true, false)
+    };
+    let (text, parsed) = match lowering {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
         Lowering::LowerDeclined => return declined(inout s, WHY_LEAN_LOWERING_DECLINED),
     };
     let generators = has_generator(in parsed);
+    if generators && s.vsys {
+        return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
+    }
     // A linear generator's frame holds its owned values in `Option` captures
     // that its `next` takes with a one-armed `match`; the extraction writes the
     // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
@@ -1715,7 +1741,10 @@ impl HostSession {
             return world_decls(inout self, in arg);
         }
         if which == step_vsys_run() {
-            return vsys_run(inout self);
+            return vsys_run(inout self, false);
+        }
+        if which == step_vsys_extract() {
+            return vsys_run(inout self, true);
         }
         declined_step(inout self, which)
     }
@@ -3358,10 +3387,27 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     }
 }
 
+// The session's module with its `.vsys` libraries lowered, over the joined
+// source.
+fn library_lowering(in s: HostSession) -> Lowering {
+    let mut retry = false;
+    let module = match vsys_ast_for(in s, inout retry) {
+        Option::Some(module) => module,
+        Option::None => return Lowering::LowerDeclined,
+    };
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => Lowering::LowerModule(text, module),
+        Option::None => Lowering::LowerDeclined,
+    }
+}
+
 // `VsysRun` for a package with `.vsys` libraries: `check` against them
 // (`check_libraries`); a clean package prints the command's report, and one
-// with errors prints them and answers their count. Every other command, and a
-// package the check does not answer, is `NOT_YET`.
+// with errors prints them and answers their count. With `extract`, the check
+// precedes a Lean extraction: it prints no report and leaves the module in
+// the session. Every other command, and a package the check does not answer,
+// is `NOT_YET`.
 fn vsys_run(
     inout s.{
         retry_package_check,
@@ -3381,17 +3427,19 @@ fn vsys_run(
         quiet,
         vsys_target,
         pairs
-    }: HostSession
+    }: HostSession,
+    extract: bool,
 ) -> i64 eff [Ffi[StdFs]] {
-    if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
+    let asked = extract || s.command == cmd_check();
+    if !asked || s.exclusive || s.include_tests || !s.packaged {
         return declined(inout s, WHY_VSYS_NOT_A_CHECK);
     }
     let name = match graph_root_name(in s.graph.as_slice()) {
         Option::Some(n) => n,
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
-    let result = check_libraries(inout s);
-    if result == PASS_DONE {
+    let result = check_libraries(inout s, extract);
+    if result == PASS_DONE && !extract {
         report_checked_package(in name.as_slice(), s.json);
     }
     result
@@ -3403,7 +3451,7 @@ fn vsys_run(
 // reports diagnostics for (printed here as the package report prints them),
 // and `NOT_YET` for one the lowering does not answer (an import whose checks
 // it does not cover, a rewrite or collision error) or the checker declines.
-// It takes the merged module out of the session.
+// It takes the merged module out of the session unless `keep` is set.
 fn check_libraries(
     inout s.{
         retry_package_check,
@@ -3419,7 +3467,8 @@ fn check_libraries(
         quiet,
         vsys_target,
         pairs
-    }: HostSession
+    }: HostSession,
+    keep: bool,
 ) -> i64 eff [Ffi[StdFs]] {
     let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
@@ -3431,7 +3480,15 @@ fn check_libraries(
     }
     // The check ends with this step, so the rewrite takes the module out of
     // the session instead of a second copy of it.
-    let copy = match s.merged.pop() {
+    let taken = if keep {
+        match s.merged.try_get(0) {
+            Option::Some(merged) => Option::Some(ast_clone_in_heap(in merged)),
+            Option::None => Option::None,
+        }
+    } else {
+        s.merged.pop()
+    };
+    let copy = match taken {
         Option::Some(merged) => merged,
         Option::None => return declined_text(inout s.text, s.explain, in WHY_VSYS_NOT_MERGED),
     };
@@ -3534,7 +3591,7 @@ fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: A
 
 // `check_libraries` for `vesper build`.
 pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    check_libraries(inout s)
+    check_libraries(inout s, false)
 }
 
 pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {

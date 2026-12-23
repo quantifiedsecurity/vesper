@@ -61,7 +61,7 @@ use @vesper/stage2::{
     stage2_lower_dir_tensor,
 };
 use @vesper/stage2::ffi::{jit_calls_checked, jit_imports, object_cpu_refusal};
-use @vesper/stage2::loader::PackageGraph;
+use @vesper/stage2::loader::{PackageGraph, WASM_IMPORT_ON_NATIVE, wasm_imports_refused};
 use @vesper/stage2::region_flow::builtin_region;
 use @vesper/stage2::typecheck::sort_spans;
 use self::{
@@ -566,6 +566,10 @@ pub fn stage2_lower_jit_entry(
             return Option::None;
         },
     };
+    if graph_refuses_imports(in graph, in triple) {
+        err.extend(in WASM_IMPORT_ON_NATIVE.as_bytes());
+        return Option::None;
+    }
     let mut lw = stage2_lower_dir_for_evaluation(
         in root_dir,
         in os,
@@ -659,6 +663,32 @@ pub fn stage2_entry_calls_input_with_optimizers(
     )
 }
 
+// `wasm_imports_refused` of a discovered graph, which stays where it is.
+fn graph_refuses_imports(in graph: Option[PackageGraph], in triple: Slice[u8]) -> bool {
+    match graph {
+        Option::Some(packages) => wasm_imports_refused(in packages, in triple),
+        Option::None => false,
+    }
+}
+
+// A calls input that stops at the front end with `err`.
+fn front_end_refusal(sink err: ChunkSeq[u8]) -> CallsInput {
+    CallsInput {
+        declined: CALLS_FRONT_END,
+        err,
+        head: ChunkSeq::new[u64](),
+        tail: ChunkSeq::new[u64](),
+        det_float: false,
+        verified: false,
+        verifier_source: ChunkSeq::new[u8](),
+        foreign: false,
+        libraries: ChunkSeq::new[ChunkSeq[u8]](),
+        links: ChunkSeq::new[u8](),
+        entry_flags_at: 0,
+        region_entry: false,
+    }
+}
+
 fn calls_input_of(
     in verifier_path: Slice[u8],
     requested: u64,
@@ -694,22 +724,13 @@ fn calls_input_of(
         Option::Some(s) => s,
         Option::None => {
             err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
-            return CallsInput {
-                declined: CALLS_FRONT_END,
-                err,
-                head: ChunkSeq::new[u64](),
-                tail: ChunkSeq::new[u64](),
-                det_float: false,
-                verified: false,
-                verifier_source: ChunkSeq::new[u8](),
-                foreign: false,
-                libraries: ChunkSeq::new[ChunkSeq[u8]](),
-                links: ChunkSeq::new[u8](),
-                entry_flags_at: 0,
-                region_entry: false,
-            };
+            return front_end_refusal(sink err);
         },
     };
+    if graph_refuses_imports(in graph, in vsys_triple) {
+        err.extend(in WASM_IMPORT_ON_NATIVE.as_bytes());
+        return front_end_refusal(sink err);
+    }
     let mut lw = match stage2_lower_dir_tensor(
         in root_dir,
         in os,

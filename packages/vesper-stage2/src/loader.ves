@@ -37,6 +37,7 @@ use @vesper/check-data::util::{
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
 use @vesper/preludes::{
+    append_buffer_source,
     atomic_box_source,
     atomics_source,
     option_source,
@@ -74,6 +75,7 @@ use @vesper/vsys::module_error::ModuleError;
 use @vesper/vsys::module_ir::SysLinkKind;
 use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
+use @vesper/vsys::module_wasm::SysImport;
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
 use self::secret_prelude::append_secret_operations;
@@ -199,6 +201,7 @@ const ATOMIC_NAME: Str = "Atomic";
 const MEMORY_ORDER_NAME: Str = "MemoryOrder";
 const SHARED_TYPE_NAME: Str = "Shared";
 const ATOMIC_BOX_TYPE_NAME: Str = "AtomicBox";
+const APPEND_BUFFER_TYPE_NAME: Str = "AppendBuffer";
 const TRACE_NAME: Str = "Trace";
 const ACTIVE_SPAN_NAME: Str = "ActiveSpan";
 const SPAN_CONTEXT_NAME: Str = "SpanContext";
@@ -541,6 +544,8 @@ struct MountedModule {
     source: ChunkSeq[u8],
     library: ChunkSeq[u8],
     link: SysLinkKind,
+    interface: ChunkSeq[u8],
+    imports: ChunkSeq[SysImport],
     sources: ChunkSeq[ChunkSeq[u8]],
 }
 
@@ -1172,6 +1177,8 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
             source: mount.declarations,
             library: mount.library,
             link: mount.link,
+            interface: mount.interface,
+            imports: mount.imports,
             sources: joined_paths(in "".as_bytes(), in spec.sources.as_slice()),
         },
     )
@@ -1185,6 +1192,81 @@ fn sys_mount(in text: Slice[u8], in name: Slice[u8], target: SysTarget) -> Optio
         return v => v,
         raise(_error, _) => Option::None,
     }
+}
+
+fn copy_imports(in imports: ChunkSeq[SysImport]) -> ChunkSeq[SysImport] {
+    let mut r#out = ChunkSeq::with_capacity[SysImport](imports.len());
+    for import in imports.as_slice() {
+        r#out.push(
+            SysImport {
+                op: copy_bytes_seq(in import.op),
+                field: copy_bytes_seq(in import.field),
+                signature: copy_bytes_seq(in import.signature),
+                kinds: copy_bytes_seq(in import.kinds),
+            },
+        );
+    }
+    r#out
+}
+
+// A function a `link wasm_import` module imports: the callee that calls it,
+// `<module>::<function>`, its effect `Ffi$<module>`, and how the component
+// imports it (`SysImport`).
+pub struct MountedImport {
+    pub operation: ChunkSeq[u8],
+    pub effect_name: ChunkSeq[u8],
+    pub interface: ChunkSeq[u8],
+    pub field: ChunkSeq[u8],
+    pub signature: ChunkSeq[u8],
+    pub kinds: ChunkSeq[u8],
+}
+
+const FFI_EFFECT_PREFIX: Str = "Ffi$";
+const OPERATION_SEPARATOR: Str = "::";
+
+// The imports of every mounted `wasm_import` module, in mount order.
+pub fn mounted_imports(in graph: PackageGraph) -> ChunkSeq[MountedImport] {
+    let mut r#out = ChunkSeq::new[MountedImport]();
+    for module in graph.mounted.as_slice() {
+        for import in module.imports.as_slice() {
+            let mut operation = copy_bytes_seq(in module.name);
+            operation.extend(in OPERATION_SEPARATOR.as_bytes());
+            operation.extend(in import.op.as_slice());
+            let mut effect_name = ChunkSeq::new[u8]();
+            effect_name.extend(in FFI_EFFECT_PREFIX.as_bytes());
+            effect_name.extend(in module.name.as_slice());
+            r#out.push(
+                MountedImport {
+                    operation,
+                    effect_name,
+                    interface: copy_bytes_seq(in module.interface),
+                    field: copy_bytes_seq(in import.field),
+                    signature: copy_bytes_seq(in import.signature),
+                    kinds: copy_bytes_seq(in import.kinds),
+                },
+            );
+        }
+    }
+    r#out
+}
+
+// Why a package with a `link wasm_import` module does not build for a native
+// target.
+pub const WASM_IMPORT_ON_NATIVE: Str = "a `link wasm_import` module builds for wasm32-wasip2 only";
+const WASM_IMPORT_TARGET: Str = "wasm32-wasip2";
+
+// Whether a mounted module imports from a component interface, which `triple`
+// has no place for.
+pub fn wasm_imports_refused(in graph: PackageGraph, in triple: Slice[u8]) -> bool {
+    if triple.eq(in WASM_IMPORT_TARGET.as_bytes()) {
+        return false;
+    }
+    for module in graph.mounted.as_slice() {
+        if module.link == SysLinkKind::YlWasmImport {
+            return true;
+        }
+    }
+    false
 }
 
 // `graph` rebuilt from fresh allocations, so that a caller can place the
@@ -1222,6 +1304,8 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 source: copy_bytes_seq(in module.source),
                 library: copy_bytes_seq(in module.library),
                 link: module.link,
+                interface: copy_bytes_seq(in module.interface),
+                imports: copy_imports(in module.imports),
                 sources: joined_paths(in "".as_bytes(), in module.sources.as_slice()),
             },
         );
@@ -3161,6 +3245,8 @@ const SHARED_USED: u64 = 1024;
 const SHARED_DEFINED: u64 = 2048;
 const ATOMIC_BOX_USED: u64 = 4096;
 const ATOMIC_BOX_DEFINED: u64 = 8192;
+const APPEND_BUFFER_USED: u64 = 16384;
+const APPEND_BUFFER_DEFINED: u64 = 32768;
 
 // Parsing and walking a large module can exceed parallel_for's ordinary
 // scratch space. Give each parser its own arena and send larger inputs
@@ -3450,6 +3536,16 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
                         }
                     );
             }
+            if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_TYPE_NAME.as_bytes()) {
+                atomic = atomic
+                    | (
+                        if after_decl {
+                            APPEND_BUFFER_DEFINED
+                        } else {
+                            APPEND_BUFFER_USED
+                        }
+                    );
+            }
             if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
                 // A bare `Shared` is often a user's own variant: the built-in
                 // type is named in a type (`Shared[..]`) or a path.
@@ -3719,15 +3815,21 @@ fn append_string_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
 
 fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
     let atomic_box = (flags & (ATOMIC_BOX_USED | ATOMIC_BOX_DEFINED)) == ATOMIC_BOX_USED;
+    let append_buffer = (flags & (APPEND_BUFFER_USED | APPEND_BUFFER_DEFINED))
+        == APPEND_BUFFER_USED;
     // The atomic box's operations take a `MemoryOrder`.
     if (flags & ATOMICS_DEFINED) == 0 && ((flags & ATOMICS_USED) != 0 || atomic_box) {
         r#out.extend(in atomics_source().as_bytes());
     }
-    if (flags & (SHARED_USED | SHARED_DEFINED)) == SHARED_USED {
+    // The append buffer holds its elements in a `Shared`.
+    if (flags & SHARED_DEFINED) == 0 && ((flags & SHARED_USED) != 0 || append_buffer) {
         r#out.extend(in shared_source().as_bytes());
     }
     if atomic_box {
         r#out.extend(in atomic_box_source().as_bytes());
+    }
+    if append_buffer {
+        r#out.extend(in append_buffer_source().as_bytes());
     }
     if (flags & (WORKERS_USED | WORKERS_DEFINED)) == WORKERS_USED {
         r#out.extend(in workers_source().as_bytes());

@@ -614,51 +614,6 @@ impl Wal {
     }
 }
 
-const BENCH_PAGE_BYTES: usize = 200;
-/// FNV-1a 64-bit offset basis and prime, for the bench digests.
-pub(crate) const BENCH_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
-pub(crate) const BENCH_HASH_PRIME: u64 = 0x100_0000_01b3;
-/// A log limit the bench logs never reach.
-const BENCH_MAX_LOG_BYTES: u64 = u64::MAX / 4;
-
-/// A log of `frames` insert records on a simulated device: the bytes of the
-/// log file. Hook of the `wal_abba` example.
-#[doc(hidden)]
-pub fn bench_wal_image(frames: u64) -> Vec<u8> {
-    let mut dev = crate::device::SimDevice::new();
-    let mut wal = Wal::create(&mut dev, BENCH_MAX_LOG_BYTES).expect("create");
-    for page in 0..frames {
-        let record = LogRecord::Insert {
-            txn: 1,
-            prev: 0,
-            page,
-            slot: 1,
-            after: vec![page as u8; BENCH_PAGE_BYTES],
-        };
-        wal.append(&record).expect("append");
-    }
-    wal.flush(&mut dev).expect("flush");
-    let len = dev.len(FileId::Wal).expect("len");
-    let mut file = vec![0u8; len as usize];
-    dev.read_at(FileId::Wal, 0, &mut file).expect("read");
-    file
-}
-
-/// Scan a log from [`bench_wal_image`]; a digest of its records.
-#[doc(hidden)]
-pub fn bench_wal_scan(image: &[u8]) -> u64 {
-    let mut dev = crate::device::SimDevice::new();
-    dev.write_at(FileId::Wal, 0, image).expect("write");
-    let scan = scan(&mut dev, BENCH_MAX_LOG_BYTES)
-        .expect("scan")
-        .expect("header");
-    let mut h = BENCH_HASH_SEED;
-    for (lsn, record) in &scan.records {
-        h = (h ^ lsn ^ record.page().unwrap_or(0)).wrapping_mul(BENCH_HASH_PRIME);
-    }
-    h ^ scan.valid_end
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

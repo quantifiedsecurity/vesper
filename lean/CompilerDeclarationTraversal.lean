@@ -4,6 +4,7 @@
    declaration, not just another declaration of the same name.
 
    The typed-source checks in tests/fixtures/self_host/validator_steps.rs
+   (at the rust-compiler-final tag)
    compare each recursive step to the equations below. The checker input
    is a fixed byte provider which returns EOF outside its source bounds.
 -/
@@ -611,7 +612,7 @@ private def namespaceId : DeclKind → Nat
   | .function => 0
   | .structureDecl | .enumeration => 1
 
--- Invocation arguments correspond to validation() in validator_steps.rs.
+-- Invocation arguments correspond to validation() in the tag's validator_steps.rs.
 -- Field and variant events retain the declaration and the result of the
 -- actual c_next(d.body) observation; only the field validator takes true.
 inductive Validation (D : Type) where

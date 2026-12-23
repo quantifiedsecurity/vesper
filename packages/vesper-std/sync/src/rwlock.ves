@@ -14,7 +14,7 @@ const RW_WRITER_ACTIVE: u32 = 1;
 const RW_WRITERS_WAITING: u32 = 2;
 const RW_READERS_WAITING: u32 = 4;
 const RW_CLEAR_WRITER_ACTIVE: u32 = 4294967294;
-const RW_CLEAR_WRITERS_WAITING: u32 = 4294967293;
+const RW_CLEAR_WRITER_AND_WRITERS_WAITING: u32 = 4294967292;
 const RW_CLEAR_WRITER_AND_READERS_WAITING: u32 = 4294967290;
 const RW_READER_UNIT: u32 = 8;
 const RW_READER_SHIFT: u32 = 3;
@@ -78,14 +78,11 @@ impl RawRwLock {
                 return Option::None;
             }
             let next = wrapping_add(s, RW_READER_UNIT);
-            match self.state.compare_exchange(
-                s,
-                next,
-                MemoryOrder::Acquire,
-                MemoryOrder::Relaxed,
-            ) {
+            match self.state.compare_exchange(s, next, MemoryOrder::Acquire, MemoryOrder::Relaxed) {
                 Result::Ok(_) => return Option::Some(ReadTicket { key: self.reader_key }),
-                Result::Err(prev) => { s = prev; },
+                Result::Err(prev) => {
+                    s = prev;
+                },
             }
         }
     }
@@ -96,14 +93,12 @@ impl RawRwLock {
         loop {
             let s = self.state.load(MemoryOrder::Relaxed);
             if (s & (RW_WRITER_ACTIVE | RW_WRITERS_WAITING)) == 0
-                && (s & RW_READER_COUNT_MASK) < RW_MAX_READER_BITS {
+                && (s & RW_READER_COUNT_MASK) < RW_MAX_READER_BITS
+            {
                 let next = wrapping_add(s, RW_READER_UNIT);
-                match self.state.compare_exchange(
-                    s,
-                    next,
-                    MemoryOrder::Acquire,
-                    MemoryOrder::Relaxed,
-                ) {
+                match self.state
+                    .compare_exchange(s, next, MemoryOrder::Acquire, MemoryOrder::Relaxed)
+                {
                     Result::Ok(_) => return ReadTicket { key: self.reader_key },
                     Result::Err(_) => continue,
                 }
@@ -122,15 +117,15 @@ impl RawRwLock {
             }
             let marked = current | RW_READERS_WAITING;
             if current != marked {
-                let _ = self.state.compare_exchange(
-                    current,
-                    marked,
-                    MemoryOrder::SeqCst,
-                    MemoryOrder::SeqCst,
-                );
+                let _ = self.state
+                    .compare_exchange(current, marked, MemoryOrder::SeqCst, MemoryOrder::SeqCst);
             }
             let recheck = self.state.load(MemoryOrder::SeqCst);
-            if (recheck & (RW_WRITER_ACTIVE | RW_WRITERS_WAITING)) != 0 {
+            // Sleep only where an unlock will see this waiter: the mark
+            // above may have lost its race.
+            if (recheck & (RW_WRITER_ACTIVE | RW_WRITERS_WAITING)) != 0
+                && (recheck & RW_READERS_WAITING) != 0
+            {
                 let _ = Park::wait(self.reader_key, ep, NO_TIMEOUT_NS);
                 spins = 0;
             }
@@ -156,14 +151,11 @@ impl RawRwLock {
                 return Option::None;
             }
             let next = s | RW_WRITER_ACTIVE;
-            match self.state.compare_exchange(
-                s,
-                next,
-                MemoryOrder::Acquire,
-                MemoryOrder::Relaxed,
-            ) {
+            match self.state.compare_exchange(s, next, MemoryOrder::Acquire, MemoryOrder::Relaxed) {
                 Result::Ok(_) => return Option::Some(WriteTicket { key: self.writer_key }),
-                Result::Err(prev) => { s = prev; },
+                Result::Err(prev) => {
+                    s = prev;
+                },
             }
         }
     }
@@ -172,16 +164,16 @@ impl RawRwLock {
     // so incoming readers yield to queued writers.
     pub fn acquire_write(in self) -> WriteTicket eff [Park] {
         let mut spins: u32 = 0;
+        // A writer that has slept cannot tell whether another is still
+        // parked, so it leaves the lock saying that one is.
+        let mut queued: u32 = RW_UNLOCKED;
         loop {
             let s = self.state.load(MemoryOrder::Relaxed);
             if (s & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) == 0 {
-                let next = (s & RW_CLEAR_WRITERS_WAITING) | RW_WRITER_ACTIVE;
-                match self.state.compare_exchange(
-                    s,
-                    next,
-                    MemoryOrder::Acquire,
-                    MemoryOrder::Relaxed,
-                ) {
+                let next = s | RW_WRITER_ACTIVE | queued;
+                match self.state
+                    .compare_exchange(s, next, MemoryOrder::Acquire, MemoryOrder::Relaxed)
+                {
                     Result::Ok(_) => return WriteTicket { key: self.writer_key },
                     Result::Err(_) => continue,
                 }
@@ -200,23 +192,23 @@ impl RawRwLock {
             }
             let marked = current | RW_WRITERS_WAITING;
             if current != marked {
-                let _ = self.state.compare_exchange(
-                    current,
-                    marked,
-                    MemoryOrder::SeqCst,
-                    MemoryOrder::SeqCst,
-                );
+                let _ = self.state
+                    .compare_exchange(current, marked, MemoryOrder::SeqCst, MemoryOrder::SeqCst);
             }
             let recheck = self.state.load(MemoryOrder::SeqCst);
-            if (recheck & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) != 0 {
+            if (recheck & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) != 0
+                && (recheck & RW_WRITERS_WAITING) != 0
+            {
                 let _ = Park::wait(self.writer_key, ep, NO_TIMEOUT_NS);
+                queued = RW_WRITERS_WAITING;
                 spins = 0;
             }
         }
     }
 
-    // Release exclusive write access. Prefers waking a waiting writer; otherwise
-    // clears `RW_READERS_WAITING` and wakes all waiting readers.
+    // Release exclusive write access. With no writer waiting, clears
+    // `RW_READERS_WAITING` and wakes all waiting readers. Otherwise wakes one
+    // writer, and wakes the readers too if no writer was parked.
     pub fn unlock_write(in self, sink ticket: WriteTicket) eff [Park] {
         let WriteTicket { key: _ } = ticket;
         let mut s = self.state.load(MemoryOrder::Relaxed);
@@ -224,25 +216,24 @@ impl RawRwLock {
             let writers_waiting = (s & RW_WRITERS_WAITING) != 0;
             let readers_waiting = (s & RW_READERS_WAITING) != 0;
             let next = if writers_waiting {
-                s & RW_CLEAR_WRITER_ACTIVE
+                s & RW_CLEAR_WRITER_AND_WRITERS_WAITING
             } else {
                 s & RW_CLEAR_WRITER_AND_READERS_WAITING
             };
-            match self.state.compare_exchange(
-                s,
-                next,
-                MemoryOrder::SeqCst,
-                MemoryOrder::Relaxed,
-            ) {
+            match self.state.compare_exchange(s, next, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
                 Result::Ok(_) => {
+                    let mut woke = false;
                     if writers_waiting {
-                        let _ = Park::wake_one(self.writer_key);
-                    } else if readers_waiting {
+                        woke = Park::wake_one(self.writer_key) != 0;
+                    }
+                    if !woke && readers_waiting {
                         let _ = Park::wake_all(self.reader_key);
                     }
                     return;
                 },
-                Result::Err(prev) => { s = prev; },
+                Result::Err(prev) => {
+                    s = prev;
+                },
             }
         }
     }
@@ -262,19 +253,16 @@ impl RawRwLock {
                 s & RW_CLEAR_WRITER_AND_READERS_WAITING
             };
             let next = wrapping_add(base, RW_READER_UNIT);
-            match self.state.compare_exchange(
-                s,
-                next,
-                MemoryOrder::SeqCst,
-                MemoryOrder::Relaxed,
-            ) {
+            match self.state.compare_exchange(s, next, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
                 Result::Ok(_) => {
                     if !writers_waiting && readers_waiting {
                         let _ = Park::wake_all(self.reader_key);
                     }
                     return ReadTicket { key: self.reader_key };
                 },
-                Result::Err(prev) => { s = prev; },
+                Result::Err(prev) => {
+                    s = prev;
+                },
             }
         }
     }
@@ -287,17 +275,11 @@ pub struct RwLock[T: mod affine] {
 
 impl [T: mod affine] RwLock[T] {
     pub fn new(sink value: T) -> RwLock[T] eff [Park] {
-        RwLock {
-            raw: RawRwLock::new(),
-            value,
-        }
+        RwLock { raw: RawRwLock::new(), value }
     }
 
     pub fn with_keys(reader_key: u64, writer_key: u64, sink value: T) -> RwLock[T] {
-        RwLock {
-            raw: RawRwLock::with_keys(reader_key, writer_key),
-            value,
-        }
+        RwLock { raw: RawRwLock::with_keys(reader_key, writer_key), value }
     }
 
     pub fn into_inner(sink self) -> T {
@@ -305,28 +287,19 @@ impl [T: mod affine] RwLock[T] {
         value
     }
 
-    pub fn with_mut[R: mod affine, e: eff](
-        inout self,
-        f: fn(inout T) -> R eff [e],
-    ) -> R eff [e] {
+    pub fn with_mut[R: mod affine, e: eff](inout self, f: fn(inout T) -> R eff [e]) -> R eff [e] {
         f(inout self.value)
     }
 
     // Acquire a shared read lock and lend `in T` to `f`.
-    pub fn with_read[R: mod affine](
-        in self,
-        f: fn(in T) -> R,
-    ) -> R eff [Park] {
+    pub fn with_read[R: mod affine](in self, f: fn(in T) -> R) -> R eff [Park] {
         let ticket = self.raw.acquire_read();
         let result = f(in self.value);
         self.raw.unlock_read(sink ticket);
         result
     }
 
-    pub fn try_with_read[R: mod affine](
-        in self,
-        f: fn(in T) -> R,
-    ) -> Option[R] eff [Park] {
+    pub fn try_with_read[R: mod affine](in self, f: fn(in T) -> R) -> Option[R] eff [Park] {
         match self.raw.try_acquire_read() {
             Option::None => Option::None,
             Option::Some(ticket) => {
@@ -338,20 +311,14 @@ impl [T: mod affine] RwLock[T] {
     }
 
     // Acquire an exclusive write lock and lend `inout T` to `f`.
-    pub fn with_write[R: mod affine](
-        inout self,
-        f: fn(inout T) -> R,
-    ) -> R eff [Park] {
+    pub fn with_write[R: mod affine](inout self, f: fn(inout T) -> R) -> R eff [Park] {
         let ticket = self.raw.acquire_write();
         let result = f(inout self.value);
         self.raw.unlock_write(sink ticket);
         result
     }
 
-    pub fn try_with_write[R: mod affine](
-        inout self,
-        f: fn(inout T) -> R,
-    ) -> Option[R] eff [Park] {
+    pub fn try_with_write[R: mod affine](inout self, f: fn(inout T) -> R) -> Option[R] eff [Park] {
         match self.raw.try_acquire_write() {
             Option::None => Option::None,
             Option::Some(ticket) => {
@@ -365,59 +332,68 @@ impl [T: mod affine] RwLock[T] {
 
 test {
     fn test_raw_rwlock_readers_writer_and_downgrade() -> bool {
-        let (ok, _) = run_with_sim_park(|| {
-            let rw = RawRwLock::new();
-            let r1 = rw.acquire_read();
-            let r2 = rw.acquire_read();
-            let two_readers = rw.active_readers() == 2 && !rw.is_write_locked();
-            let write_blocked = match rw.try_acquire_write() {
-                Option::None => true,
-                Option::Some(w) => {
-                    rw.unlock_write(sink w);
-                    false
-                },
-            };
-            rw.unlock_read(sink r1);
-            rw.unlock_read(sink r2);
+        let (ok, _) = run_with_sim_park(
+            || {
+                let rw = RawRwLock::new();
+                let r1 = rw.acquire_read();
+                let r2 = rw.acquire_read();
+                let two_readers = rw.active_readers() == 2 && !rw.is_write_locked();
+                let write_blocked = match rw.try_acquire_write() {
+                    Option::None => true,
+                    Option::Some(w) => {
+                        rw.unlock_write(sink w);
+                        false
+                    },
+                };
+                rw.unlock_read(sink r1);
+                rw.unlock_read(sink r2);
 
-            let w = rw.acquire_write();
-            let writer_active = rw.is_write_locked() && rw.active_readers() == 0;
-            let read_blocked = match rw.try_acquire_read() {
-                Option::None => true,
-                Option::Some(r) => {
-                    rw.unlock_read(sink r);
-                    false
-                },
-            };
+                let w = rw.acquire_write();
+                let writer_active = rw.is_write_locked() && rw.active_readers() == 0;
+                let read_blocked = match rw.try_acquire_read() {
+                    Option::None => true,
+                    Option::Some(r) => {
+                        rw.unlock_read(sink r);
+                        false
+                    },
+                };
 
-            let r_down = rw.downgrade(sink w);
-            let downgraded = !rw.is_write_locked() && rw.active_readers() == 1;
-            let r_peer = match rw.try_acquire_read() {
-                Option::Some(r) => {
-                    let count_two = rw.active_readers() == 2;
-                    rw.unlock_read(sink r);
-                    count_two
-                },
-                Option::None => false,
-            };
-            rw.unlock_read(sink r_down);
+                let r_down = rw.downgrade(sink w);
+                let downgraded = !rw.is_write_locked() && rw.active_readers() == 1;
+                let r_peer = match rw.try_acquire_read() {
+                    Option::Some(r) => {
+                        let count_two = rw.active_readers() == 2;
+                        rw.unlock_read(sink r);
+                        count_two
+                    },
+                    Option::None => false,
+                };
+                rw.unlock_read(sink r_down);
 
-            two_readers && write_blocked && writer_active && read_blocked
-                && downgraded && r_peer && rw.active_readers() == 0
-        });
+                two_readers
+                    && write_blocked
+                    && writer_active
+                    && read_blocked
+                    && downgraded
+                    && r_peer
+                    && rw.active_readers() == 0
+            }
+        );
         ok
     }
 
     fn test_rwlock_typed_read_write() -> bool {
-        let (ok, _) = run_with_sim_park(|| {
-            let mut lock = RwLock::new(10u64);
-            let before = lock.with_read(|in v| v);
-            lock.with_write(|inout v| {
-                v = wrapping_add(v, 32);
-            });
-            let after = lock.with_read(|in v| v);
-            before == 10 && after == 42 && lock.into_inner() == 42
-        });
+        let (ok, _) = run_with_sim_park(
+            || {
+                let mut lock = RwLock::new(10u64);
+                let before = lock.with_read(|in v| v);
+                lock.with_write(|inout v| {
+                    v = wrapping_add(v, 32);
+                });
+                let after = lock.with_read(|in v| v);
+                before == 10 && after == 42 && lock.into_inner() == 42
+            }
+        );
         ok
     }
 }

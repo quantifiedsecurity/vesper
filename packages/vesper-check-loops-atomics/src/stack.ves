@@ -11,11 +11,15 @@
 
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{empty_slots, set_slot, slot_row};
 use @vesper/check-data::util::put_text_words;
 use self::r#out::{put, put_u64};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// The first `best` entry that names a bounded symbol slot, above every
+// function id.
+const FIRST_BOUNDED_STEP: u64 = 4294967296;
 const BPF_MAX_STACK_BYTES: u64 = 512;
 const MAX_CALL_FRAMES: u64 = 8;
 
@@ -481,8 +485,7 @@ fn tarjan(
 ) -> (ChunkSeq[u32], ChunkSeq[u64]) {
     let mut members = ChunkSeq::with_capacity[u32](n);
     let mut starts = ChunkSeq::with_capacity[u64](n +% 1);
-    let mut index: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    index.resize(n, NONE64);
+    let mut index = empty_slots(n);
     let mut low: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     low.resize(n, 0);
     let mut on_stack: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
@@ -490,7 +493,7 @@ fn tarjan(
     let mut next_index: u64 = 0;
     // work items: vertex and child position, two words each
     for start in 0..n {
-        if u64_at(in index.as_slice(), start) != NONE64 {
+        if slot_row(in index, start).is_some() {
             continue;
         }
         dfs.work.push(start);
@@ -502,8 +505,8 @@ fn tarjan(
             }
             let v = u64_at(in dfs.work.as_slice(), len -% 2);
             let child = u64_at(in dfs.work.as_slice(), len -% 1);
-            if child == 0 && u64_at(in index.as_slice(), v) == NONE64 {
-                set64(inout index, v, next_index);
+            if child == 0 && slot_row(in index, v).is_none() {
+                set_slot(inout index, v, next_index);
                 set64(inout low, v, next_index);
                 next_index = next_index +% 1;
                 dfs.stack.push(v);
@@ -514,14 +517,18 @@ fn tarjan(
             if child < degree {
                 let w = widen_u64(u32_at(in adj.as_slice(), edge_start +% child));
                 set64(inout dfs.work, len -% 1, child +% 1);
-                if u64_at(in index.as_slice(), w) == NONE64 {
-                    dfs.work.push(w);
-                    dfs.work.push(0);
-                } else if u64_at(in on_stack.as_slice(), w) != 0 {
-                    let w_index = u64_at(in index.as_slice(), w);
-                    if w_index < u64_at(in low.as_slice(), v) {
-                        set64(inout low, v, w_index);
-                    }
+                match slot_row(in index, w) {
+                    Option::None => {
+                        dfs.work.push(w);
+                        dfs.work.push(0);
+                    },
+                    Option::Some(w_index) => {
+                        if u64_at(in on_stack.as_slice(), w) != 0
+                            && w_index < u64_at(in low.as_slice(), v)
+                        {
+                            set64(inout low, v, w_index);
+                        }
+                    },
                 }
                 continue;
             }
@@ -534,7 +541,11 @@ fn tarjan(
                     set64(inout low, parent, u64_at(in low.as_slice(), v));
                 }
             }
-            if u64_at(in low.as_slice(), v) == u64_at(in index.as_slice(), v) {
+            let root = match slot_row(in index, v) {
+                Option::Some(number) => u64_at(in low.as_slice(), v) == number,
+                Option::None => false,
+            };
+            if root {
                 // The SCC is popped straight into `members` and sorted
                 // there: insertion sort while it is small (most SCCs are
                 // one vertex), heap sort over a copy beyond that.
@@ -723,12 +734,11 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             put(inout rep.findings, "}\n");
         }
     }
-    // Longest path in reverse topological order. NONE64 = unbounded.
-    // best: a function id, or 2^32 + k for the k-th bounded symbol slot.
-    let mut depth: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    depth.resize(n, NONE64);
-    let mut best: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    best.resize(n, NONE64);
+    // Longest path in reverse topological order. No depth = unbounded.
+    // best: a function id, or `FIRST_BOUNDED_STEP + k` for the k-th bounded
+    // symbol slot.
+    let mut depth = empty_slots(n);
+    let mut best = empty_slots(n);
     for scc in 0..sccs {
         for j in u64_at(in starts.as_slice(), scc)..u64_at(in starts.as_slice(), scc +% 1) {
             let v = widen_u64(u32_at(in members.as_slice(), j));
@@ -738,18 +748,17 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
                 continue;
             }
             let mut deepest: u64 = 0;
-            let mut pick = NONE64;
+            let mut pick: Option[u64] = Option::None;
             let mut ok = true;
             for q in u64_at(in adj_start.as_slice(), v)..u64_at(in adj_start.as_slice(), v +% 1) {
                 let id = widen_u64(u32_at(in adj.as_slice(), q));
-                let succ_depth = u64_at(in depth.as_slice(), id);
-                if succ_depth == NONE64 {
+                let Option::Some(succ_depth) = slot_row(in depth, id) else {
                     ok = false;
                     break;
-                }
-                if pick == NONE64 || succ_depth > deepest {
+                };
+                if pick.is_none() || succ_depth > deepest {
                     deepest = succ_depth;
-                    pick = id;
+                    pick = Option::Some(id);
                 }
             }
             if ok {
@@ -758,13 +767,15 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
                     v +% 1,
                 ) {
                     let succ_depth = graph.bound(u32_at(in bounded_syms.as_slice(), q));
-                    if pick == NONE64 || succ_depth > deepest {
+                    if pick.is_none() || succ_depth > deepest {
                         deepest = succ_depth;
-                        pick = 4294967296 +% q;
+                        pick = Option::Some(FIRST_BOUNDED_STEP +% q);
                     }
                 }
-                set64(inout depth, v, widen_u64(graph.function(v).frame) +% deepest);
-                set64(inout best, v, pick);
+                set_slot(inout depth, v, widen_u64(graph.function(v).frame) +% deepest);
+                if let Option::Some(next) = pick {
+                    set_slot(inout best, v, next);
+                }
             }
         }
     }
@@ -788,19 +799,19 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             });
             continue;
         }
-        let worst = u64_at(in depth.as_slice(), id);
+        let worst = match slot_row(in depth, id) {
+            Option::Some(bytes) => bytes,
+            Option::None => NONE64,
+        };
         if worst != NONE64 {
-            let mut cur = id;
-            loop {
-                if cur == NONE64 {
-                    break;
-                }
-                if cur >= 4294967296 {
-                    rep.paths.push(u32_at(in bounded_syms.as_slice(), cur -% 4294967296));
+            let mut step = Option::Some(id);
+            while let Option::Some(cur) = step {
+                if cur >= FIRST_BOUNDED_STEP {
+                    rep.paths.push(u32_at(in bounded_syms.as_slice(), cur -% FIRST_BOUNDED_STEP));
                     break;
                 }
                 rep.paths.push(graph.name(cur));
-                cur = u64_at(in best.as_slice(), cur);
+                step = slot_row(in best, cur);
             }
         }
         let path_count = wrapping_u32(rep.paths.len()) -% path_start;

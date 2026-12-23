@@ -308,7 +308,7 @@ use self::refinements::check_refinements;
 use self::sentinels::sentinel_faults;
 use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
 use self::source_proof::nonzero_reserved_ok;
-use self::type_alias::{ALIAS_RELATED, AliasExpansion, expand_type_aliases};
+use self::type_alias::{ALIAS_RELATED, AliasExpansion, alias_rejection_code, expand_type_aliases};
 use self::unknown_types::{
     MAX_LANE_COUNT,
     VECTOR_BAD_LANE,
@@ -350,6 +350,7 @@ use self::linear::{
     FINDING_VIEW_SOURCE,
     FINDING_LIVE_REGION,
     FINDING_STATE_ABORT,
+    FINDING_UNDRAINED,
     FAIL_EFFECT,
     FailUnwind,
     VIEW_SOURCE_MOVED,
@@ -497,6 +498,8 @@ const STATE_ORIGIN: Str = "linear handler state initializer";
 const STATE_ABORT_HELP: Str = "An abortable checkpoint may discard the suspended continuation and its owned linear state.";
 const ABORT_HANDLE_END: Str = "' may skip the drop import of live handle '";
 const NAME_QUOTE: Str = "'";
+const UNDRAINED_MESSAGE: Str = "ChunkSeq::finish fails unless the sequence is drained, which would drop its linear values";
+const UNDRAINED_HELP: Str = "Pop and consume every element, up to the `Option::None` arm, before finishing the sequence.";
 // Separates the fields of a place's name.
 const LIVE_BINDING: Str = "live linear binding introduced here";
 const LIVE_HANDLE_BINDING: Str = "live handle binding introduced here";
@@ -3204,6 +3207,30 @@ const SHARED_WRITE_CODE: Str = "E0307";
 const SHARED_WRITE_START: Str = "cannot mutate shared parameter '";
 const SHARED_WRITE_BINDING: Str = "shared parameter declared here";
 
+// `ChunkSeq::finish` on a sequence of linear values that may still hold some
+// (E0402), with the binding as its related label where it is one.
+fn report_undrained(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in UNDRAINED_MESSAGE.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in ABORT_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    if unwind.name != NONE32 {
+        let (a, b) = add_text(inout d, in LIVE_BINDING.as_bytes());
+        d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+        row.rel_n = 1;
+    }
+    let (help_a, help_b) = add_text(inout d, in UNDRAINED_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // A move out of a borrowed parameter (E0305) or an assignment to a shared
 // one (E0307): the row at the use with the parameter as its related label.
 fn report_param(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
@@ -3258,6 +3285,8 @@ const LENT_USE_CODE: Str = "E0310";
 const LENT_USE_START: Str = "the `inout` callback '";
 const LENT_USE_END: Str = "' can only be called or lent on `inout`";
 const LENT_USE_BINDING: Str = "callback parameter declared here";
+// A bare `""` assigned to a `Str` local is typed as an owned `String`.
+const EMPTY_HELP: Str = "";
 
 // A write (E0307) or a move (E0305) of a capture by a callback lent `in`, or
 // a use of an `inout` callback that would keep or share it (E0310).
@@ -3277,7 +3306,7 @@ fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind)
         start = LENT_USE_START;
         end = LENT_USE_END;
         label = LENT_USE_BINDING;
-        help = "";
+        help = EMPTY_HELP;
     }
     let mut message = ChunkSeq::new[u8]();
     message.extend(in start.as_bytes());
@@ -4085,6 +4114,10 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         row.help_a = help_a;
         row.help_b = help_b;
         d.rows.push(row);
+        return;
+    }
+    if unwind.kind == FINDING_UNDRAINED {
+        report_undrained(inout d, in ck, unwind);
         return;
     }
     let kind = unwind.kind;
@@ -4979,7 +5012,7 @@ fn checked_core(
             AliasExpansion::AliasRejected(rejection) => {
                 let mut row = new_diag(
                     inout d,
-                    in rejection.code.as_bytes(),
+                    in alias_rejection_code(rejection.unpackable).as_bytes(),
                     in rejection.message.as_slice(),
                     rejection.start,
                     rejection.end,

@@ -1,0 +1,108 @@
+// Passes `PinnedBuf`s to C: one the environment keeps, one by its address and
+// one as a slice. The exit status is the number of the first check that fails,
+// or 0.
+use self::sys::libc::{bcopy, explicit_bzero, getenv, putenv, unsetenv};
+use @vesper/ffi::{PinnedBuf, c_str};
+
+// `VESPER_PINNED=ab` and its NUL.
+fn entry() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in "VESPER_PINNED=ab".as_bytes());
+    bytes.push(0);
+    bytes
+}
+
+// Whether the environment reads `VESPER_PINNED` as the two bytes `first`, `b`.
+fn reads(first: u8) -> bool eff [Ffi[libc]] {
+    let name = match c_str(in "VESPER_PINNED".as_bytes()) {
+        Option::Some(name) => name,
+        Option::None => return false,
+    };
+    match getenv(in name) {
+        Result::Ok(Option::Some(value)) => {
+            value.bytes.len() == 3
+                && value.bytes.try_get(0).unwrap_or(0) == first
+                && value.bytes.try_get(1).unwrap_or(0) == 98
+        },
+        _ => false,
+    }
+}
+
+// C reads the buffer it keeps, so writing through `data` changes the
+// environment.
+fn environment() -> i32 eff [Ffi[libc]] {
+    let mut pinned = PinnedBuf::pin(entry());
+    let kept = match putenv(inout pinned) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let before = reads(97);
+    let _ = pinned.data.try_set(14, 122);
+    let after = reads(122);
+    // Once the entry is gone C holds the address no longer, and the buffer
+    // can be freed.
+    let forgotten = match c_str(in "VESPER_PINNED".as_bytes()) {
+        Option::Some(name) => match unsetenv(in name) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        },
+        Option::None => false,
+    };
+    let _bytes = pinned.into_seq();
+    if !kept {
+        1
+    } else if !before {
+        2
+    } else if !after {
+        3
+    } else if !forgotten {
+        4
+    } else {
+        0
+    }
+}
+
+// The buffer's address, read back through C.
+fn addressed() -> i32 eff [Ffi[libc]] {
+    let pinned = PinnedBuf::pin(entry());
+    let address = pinned.address();
+    let mut held = [0u8; 6];
+    bcopy(wrapping_usize(address), inout held[..]);
+    let back = pinned.into_seq();
+    if address == 0 {
+        5
+    } else if held[0] != 86 || held[5] != 82 {
+        6
+    } else if back.len() != 17 {
+        7
+    } else {
+        0
+    }
+}
+
+fn cleared() -> i32 eff [Ffi[libc]] {
+    let mut pinned = PinnedBuf::pin(entry());
+    explicit_bzero(inout pinned);
+    let bytes = pinned.into_seq();
+    if bytes.len() != 17 {
+        return 8;
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(1) != 0 {
+            return 9;
+        }
+    }
+    0
+}
+
+pub fn main() -> i32 eff [Ffi[libc]] {
+    let first = environment();
+    if first != 0 {
+        return first;
+    }
+    let second = addressed();
+    if second != 0 {
+        return second;
+    }
+    cleared()
+}

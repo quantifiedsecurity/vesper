@@ -36,6 +36,14 @@ use @vesper/ast::{
     PROJECTION_TYPE_NAME,
 };
 use @vesper/check-data::names::{Names, function_region_name, region_identity};
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    copy_slots,
+    empty_slots,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::types::{
     EffNode,
     MAX_MONO_DEPTH,
@@ -503,16 +511,16 @@ pub struct TraitInfo {
 pub fn copy_trait_info(in src: TraitInfo) -> TraitInfo {
     TraitInfo {
         traits_by_name: TraitRows {
-            heads: copy_seq[u64](in src.traits_by_name.heads),
-            links: copy_seq[u64](in src.traits_by_name.links),
+            heads: copy_slots(in src.traits_by_name.heads),
+            links: copy_slots(in src.traits_by_name.links),
         },
         confs_by_trait: TraitRows {
-            heads: copy_seq[u64](in src.confs_by_trait.heads),
-            links: copy_seq[u64](in src.confs_by_trait.links),
+            heads: copy_slots(in src.confs_by_trait.heads),
+            links: copy_slots(in src.confs_by_trait.links),
         },
         bounds_by_owner: TraitRows {
-            heads: copy_seq[u64](in src.bounds_by_owner.heads),
-            links: copy_seq[u64](in src.bounds_by_owner.links),
+            heads: copy_slots(in src.bounds_by_owner.heads),
+            links: copy_slots(in src.bounds_by_owner.links),
         },
         active: src.active,
         scoped_arguments: copy_seq[ScopedArgument](in src.scoped_arguments),
@@ -581,34 +589,32 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
 // backwards to preserve source order, including duplicate declarations
 // and the positions of evidence in a caller's generic parameter list.
 pub struct TraitRows {
-    heads: ChunkSeq[u64],
-    links: ChunkSeq[u64],
+    heads: RowSlots,
+    links: RowSlots,
 }
 
 fn trait_rows(count: u64) -> TraitRows {
-    let mut heads = ChunkSeq::new[u64]();
-    let mut links = ChunkSeq::new[u64]();
+    let mut width: u64 = 0;
     if count != 0 {
-        let mut width: u64 = 1;
+        width = 1;
         while width < count {
             width = width +% width;
         }
-        heads.resize(width, NONE64);
-        links.resize(count, NONE64);
     }
-    TraitRows { heads, links }
+    TraitRows { heads: empty_slots(width), links: empty_slots(count) }
 }
 
 fn trait_bucket(in rows: TraitRows, symbol: u32) -> u64 {
     let key = w(symbol);
-    (key ^ (key >> 16)) & (rows.heads.len() -% 1)
+    (key ^ (key >> 16)) & (slot_count(in rows.heads) -% 1)
 }
 
 fn link_trait_row(inout rows: TraitRows, symbol: u32, row: u64) {
     let bucket = trait_bucket(in rows, symbol);
-    let prior = rows.heads.try_get(bucket).unwrap_or(NONE64);
-    let _ = rows.links.try_set(row, prior);
-    let _ = rows.heads.try_set(bucket, row);
+    if let Option::Some(prior) = slot_row(in rows.heads, bucket) {
+        set_slot(inout rows.links, row, prior);
+    }
+    set_slot(inout rows.heads, bucket, row);
 }
 
 struct TraitCursor {
@@ -620,9 +626,9 @@ struct TraitCursor {
 // An unqualified method can select any trait. Preserve the full scan
 // for that wildcard and for tables still under construction.
 fn trait_cursor(in rows: TraitRows, symbol: u32, count: u64) -> TraitCursor {
-    let indexed = symbol != NONE32 && count != 0 && rows.links.len() == count;
+    let indexed = symbol != NONE32 && count != 0 && slot_count(in rows.links) == count;
     let row = if indexed {
-        rows.heads.try_get(trait_bucket(in rows, symbol)).unwrap_or(NONE64)
+        slot_row(in rows.heads, trait_bucket(in rows, symbol)).unwrap_or(count)
     } else {
         0
     };
@@ -638,7 +644,7 @@ fn next_trait_row(
         return Option::None;
     }
     cursor.row = if cursor.indexed {
-        rows.links.try_get(row).unwrap_or(NONE64)
+        slot_row(in rows.links, row).unwrap_or(cursor.count)
     } else {
         row +% 1
     };

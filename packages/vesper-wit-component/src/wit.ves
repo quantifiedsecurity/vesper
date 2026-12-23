@@ -9,6 +9,10 @@
 //   }
 //   world program { import <host>; export wasi:cli/run@0.2.0; export entry; }
 //
+// Before `interface entry`, a `package ns:pkg@v { interface i { .. } }` block
+// describes each interface the program imports through `link wasm_import`, and
+// the world imports it by name.
+//
 // with the host imports of host.ves, or the Nexus plugin world
 //
 //   package vesper:program@0.1.0;
@@ -28,7 +32,7 @@
 
 use @vesper/check-data::util::{add, inc, w};
 use self::comp::byte;
-use self::host::host_import;
+use self::host::{HOST_UNKNOWN, host_import};
 
 pub const NONE32: u32 = 4294967295;
 
@@ -79,6 +83,7 @@ const C_MINUS: u8 = 45;
 const C_DOT: u8 = 46;
 const C_SLASH: u8 = 47;
 const C_COLON: u8 = 58;
+const C_AT: u8 = 64;
 const C_SEMI: u8 = 59;
 const C_LT: u8 = 60;
 const C_GT: u8 = 62;
@@ -133,8 +138,25 @@ pub copy struct Func {
     result: u32,
 }
 
+// An interface the world imports that is not a host interface, from the
+// program's `link wasm_import` declarations: its name
+// `namespace:package/interface@version` at `text[name_start..]`, and its
+// functions `funcs[func_start..func_start+func_count]`.
+pub copy struct Foreign {
+    name_start: u64,
+    name_len: u64,
+    func_start: u64,
+    func_count: u64,
+}
+
+// Host capabilities take the interface numbers below this one, so a foreign
+// interface is numbered from it.
+pub const MAX_FOREIGN: u64 = 200;
+
 pub struct Wit {
     text: ChunkSeq[u8],
+    // The interfaces of the `package` blocks, in order.
+    foreign: ChunkSeq[Foreign],
     tys: ChunkSeq[Ty],
     tuple_elems: ChunkSeq[u32],
     // Nested tuples commit their own elements before the enclosing tuple.
@@ -160,6 +182,7 @@ pub struct Wit {
 pub fn wit_new() -> Wit {
     Wit {
         text: ChunkSeq::new[u8](),
+        foreign: ChunkSeq::new[Foreign](),
         tys: ChunkSeq::new[Ty](),
         tuple_elems: ChunkSeq::new[u32](),
         pending_elems: ChunkSeq::new[u32](),
@@ -727,10 +750,101 @@ fn item(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit) -> ChunkSeq[
     r#out
 }
 
+// The number of the foreign interface named `name`.
+pub fn foreign_of(
+    in text: ChunkSeq[u8],
+    in foreign: ChunkSeq[Foreign],
+    in name: Slice[u8],
+) -> Option[u64] {
+    for i in 0..foreign.len() {
+        if let Option::Some(entry) = foreign.try_get(i) {
+            if same(
+                in text.as_slice(),
+                entry.name_start,
+                add(entry.name_start, entry.name_len),
+                in name,
+            ) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// The words of `src` up to `end`, without blanks: a package name.
+fn name_until(inout cursor: Cur, in src: Slice[u8], inout wit.{err}: Wit, end: u8) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    loop {
+        if cursor.pos >= src.len() {
+            wit.err = E_SYNTAX;
+            break;
+        }
+        let ch = byte(in src, cursor.pos);
+        if ch == end {
+            break;
+        }
+        cursor.pos = inc(cursor.pos);
+        if !is_space(ch) {
+            r#out.push(ch);
+        }
+    }
+    r#out
+}
+
+// `ns:pkg@version { interface name { func.. } .. }` after `package`.
+fn foreign_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
+    let package_bytes = name_until(inout cursor, in src, inout wit, C_LBRACE);
+    let package = package_bytes.as_slice();
+    punct(inout cursor, in src, inout wit, C_LBRACE);
+    let mut version_at = package.len();
+    for i in 0..package.len() {
+        if byte(in package, i) == C_AT {
+            version_at = i;
+            break;
+        }
+    }
+    loop {
+        if wit.err != 0 || peek(inout cursor, in src) == C_RBRACE {
+            break;
+        }
+        keyword(inout cursor, in src, inout wit, in "interface".as_bytes());
+        let (start, end) = word(inout cursor, in src, inout wit);
+        punct(inout cursor, in src, inout wit, C_LBRACE);
+        let func_start = wit.funcs.len();
+        loop {
+            if wit.err != 0 || peek(inout cursor, in src) == C_RBRACE {
+                break;
+            }
+            let (func_name_start, func_name_end) = word(inout cursor, in src, inout wit);
+            func(inout cursor, in src, inout wit, func_name_start, func_name_end);
+        }
+        punct(inout cursor, in src, inout wit, C_RBRACE);
+        if wit.err != 0 {
+            return;
+        }
+        let name_start = wit.text.len();
+        wit.text.extend(in package[0..version_at]);
+        wit.text.push(C_SLASH);
+        wit.text.extend(in src[start..end]);
+        wit.text.extend(in package[version_at..package.len()]);
+        let name_len = wit.text.len() -% name_start;
+        // A host interface is written by its own instance type.
+        let host = host_import(in wit.text.as_slice()[name_start..wit.text.len()]);
+        if host != HOST_UNKNOWN || wit.foreign.len() >= MAX_FOREIGN {
+            wit.err = E_IMPORT;
+            return;
+        }
+        wit.foreign.push(
+            Foreign { name_start, name_len, func_start, func_count: wit.funcs.len() -% func_start },
+        );
+    }
+    punct(inout cursor, in src, inout wit, C_RBRACE);
+}
+
 fn world(
     inout cursor: Cur,
     in src: Slice[u8],
-    inout wit.{async_run, err, exports, imports, sandbox}: Wit,
+    inout wit.{async_run, err, exports, foreign, imports, sandbox, text}: Wit,
 ) {
     if wit.sandbox {
         keyword(inout cursor, in src, inout wit, in SANDBOX_WORLD.as_bytes());
@@ -747,11 +861,12 @@ fn world(
         let item_text = item_bytes.as_slice();
         if same(in src, start, end, in "import".as_bytes()) {
             let host = host_import(in item_text);
-            if host == 255 {
+            if host != HOST_UNKNOWN {
+                wit.imports.push(host);
+            } else if foreign_of(in wit.text, in wit.foreign, in item_text).is_none() {
                 wit.err = E_IMPORT;
                 return;
             }
-            wit.imports.push(host);
             continue;
         }
         if !same(in src, start, end, in "export".as_bytes()) {
@@ -892,8 +1007,16 @@ pub fn parse(in src: Slice[u8]) -> Wit {
         param_count: 0,
         result: result_ty,
     });
+    let (first_start, first_end) = word(inout cursor, in src, inout wit);
+    let mut kw_start = first_start;
+    let mut kw_end = first_end;
+    while wit.err == 0 && same(in src, kw_start, kw_end, in "package".as_bytes()) {
+        foreign_package(inout cursor, in src, inout wit);
+        let (next_start, next_end) = word(inout cursor, in src, inout wit);
+        kw_start = next_start;
+        kw_end = next_end;
+    }
     wit.entry_start = wit.funcs.len();
-    let (kw_start, kw_end) = word(inout cursor, in src, inout wit);
     if same(in src, kw_start, kw_end, in "world".as_bytes()) {
         plugin(inout cursor, in src, inout wit);
         return wit;

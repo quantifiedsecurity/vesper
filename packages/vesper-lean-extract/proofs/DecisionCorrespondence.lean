@@ -10,8 +10,9 @@ import RuntimeFrames
 
 `DecisionExtracted` is generated from the source that the compiler and the
 runtime run: `fission_views.ves`, `modal_transfer.ves`, `ints.ves::fits_width`,
-`walker.ves::missing_caps`, `ssa.ves::phi_join`, `fibers.ves::stack_plan` and
-the handle check and release of `wheel.ves`. Each theorem here states a
+`walker.ves::missing_caps`, `ssa.ves::phi_join`, `fibers.ves::stack_plan`,
+the handle check and release of `wheel.ves`, the parser's suffixed literal
+range rule in `util.ves` and the frame offsets of `bare.ves`. Each theorem here states a
 property of those definitions, and where a model in `lean/` covers the same
 rule, relates the two.
 
@@ -712,5 +713,168 @@ theorem release_keeps_other_handles (w : «Vesper».«WheelCore») (index other 
   apply check_reads _ _ _ _ capacity <;>
     rw [words, at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega),
       at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega)]
+
+/-! ## Suffixed literals in the parser (`util.ves`) -/
+
+/-- The value of the two words of a literal's magnitude. -/
+def magnitude (hi lo : UInt64) : Nat := hi.toNat * 2 ^ 64 + lo.toNat
+
+private theorem all_set_words :
+    «Vesper».«all_set» 7 = (127, 0) ∧ «Vesper».«all_set» 8 = (255, 0) ∧
+    «Vesper».«all_set» 15 = (32767, 0) ∧ «Vesper».«all_set» 16 = (65535, 0) ∧
+    «Vesper».«all_set» 31 = (2147483647, 0) ∧ «Vesper».«all_set» 32 = (4294967295, 0) ∧
+    «Vesper».«all_set» 63 = (9223372036854775807, 0) ∧
+    «Vesper».«all_set» 64 = (18446744073709551615, 0) ∧
+    «Vesper».«all_set» 127 = (18446744073709551615, 9223372036854775807) ∧
+    «Vesper».«all_set» 128 = (18446744073709551615, 18446744073709551615) := by decide
+
+/-- The parser accepts a suffixed literal exactly when its value is in the
+range of the suffix, with or without a `-` before it. -/
+theorem suffixed_literal_fits_iff_in_range (w : IntWidth) (negated : Bool) (hi lo : UInt64) :
+    «Vesper».«suffixed_magnitude_fits» (UInt64.ofNat w.bits) w.isSigned negated hi lo = true ↔
+      inRange w (if negated then -(magnitude hi lo : Int) else (magnitude hi lo : Int)) := by
+  obtain ⟨a7, a8, a15, a16, a31, a32, a63, a64, a127, a128⟩ := all_set_words
+  have loBound := lo.toNat_lt
+  have hiBound := hi.toNat_lt
+  have hiZero : hi = 0 ↔ hi.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
+  have loZero : lo = 0 ↔ lo.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
+  have less : ∀ x : UInt64, x ≠ 0 → (x - 1).toNat = x.toNat - 1 := by
+    intro x nonzero
+    have : x.toNat ≠ 0 := fun h => nonzero (UInt64.toNat_inj.mp h)
+    have one : (1 : UInt64).toNat = 1 := rfl
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega)), one]
+  cases w <;> cases negated <;>
+    simp [«Vesper».«suffixed_magnitude_fits», IntWidth.bits, IntWidth.isSigned, inRange,
+      magnitude, Id.run, pure, a7, a8, a15, a16, a31, a32, a63, a64, a127, a128] <;>
+    by_cases hz : hi = 0 <;> (try have := mt hiZero.mpr hz) <;> (try have := less hi hz) <;>
+    by_cases lz : lo = 0 <;> (try have := mt loZero.mpr lz) <;> (try have := less lo lz) <;>
+    (try simp [hz, lz, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ← UInt64.toNat_inj])
+  all_goals (repeat' split)
+  all_goals (try simp [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ← UInt64.toNat_inj])
+  all_goals (intros; omega)
+
+/-- The parser's range rule for a suffixed literal agrees with the type
+checker's. A `-` before zero leaves it zero. -/
+theorem suffixed_literal_matches_checker (w : IntWidth) (negated : Bool) (hi lo : UInt64) :
+    «Vesper».«suffixed_magnitude_fits» (UInt64.ofNat w.bits) w.isSigned negated hi lo =
+      «Vesper».«fits_width» (UInt32.ofNat w.bits) (!w.isSigned)
+        ⟨negated && !(hi == 0 && lo == 0), lo, hi⟩ := by
+  have hiZero : hi = 0 ↔ hi.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
+  have loZero : lo = 0 ↔ lo.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
+  have value : litValue ⟨negated && !(hi == 0 && lo == 0), lo, hi⟩ =
+      if negated then -(magnitude hi lo : Int) else (magnitude hi lo : Int) := by
+    by_cases zero : hi = 0 ∧ lo = 0
+    · obtain ⟨rfl, rfl⟩ := zero
+      cases negated <;> simp [litValue, magnitude]
+    · have both : (hi == 0 && lo == 0) = false := by simpa using zero
+      cases negated <;> simp [litValue, magnitude, both]
+  have nonzero : (negated && !(hi == 0 && lo == 0)) = true → hi ≠ 0 ∨ lo ≠ 0 := by
+    intro h
+    by_cases zero : hi = 0 ∧ lo = 0
+    · obtain ⟨rfl, rfl⟩ := zero
+      simp at h
+    · exact Decidable.not_and_iff_or_not.mp zero
+  rw [Bool.eq_iff_iff, suffixed_literal_fits_iff_in_range,
+    fits_width_iff_in_range w _ nonzero, value]
+
+/-! ## Stack frames in the RISC-V and AArch64 encoder (`bare.ves`) -/
+
+open Vesper.ArenaLoweringModel (LinkedFrame LiveHome ScopeInvariant alignUp)
+
+private theorem alignUp_eq_round (n a : Nat) (pos : 0 < a) :
+    alignUp n a = (n + a - 1) / a * a := by
+  unfold alignUp
+  dsimp only
+  have split := Nat.div_add_mod n a
+  have below := Nat.mod_lt n pos
+  split
+  · rename_i zero
+    have shape : n + a - 1 = a * (n / a) + (a - 1) := by omega
+    rw [shape, Nat.mul_add_div pos, Nat.div_eq_of_lt (by omega : a - 1 < a), Nat.add_zero,
+      Nat.mul_comm]
+    omega
+  · rename_i nonzero
+    have shape : n + a - 1 = a * (n / a + 1) + (n % a - 1) := by
+      rw [Nat.mul_add, Nat.mul_one]; omega
+    rw [shape, Nat.mul_add_div pos, Nat.div_eq_of_lt (by omega : n % a - 1 < a), Nat.add_zero,
+      Nat.mul_comm, Nat.mul_add, Nat.mul_one]
+    omega
+
+/-- The encoder's mask rounding is the lowering model's `alignUp` for a
+power-of-two alignment. -/
+theorem aligned_eq_alignUp (n alignment : UInt64) (k : Nat) (hk : k < 64)
+    (power : alignment.toNat = 2 ^ k) (fits : n.toNat + alignment.toNat ≤ 2 ^ 64) :
+    («Vesper».«aligned» n alignment).toNat = alignUp n.toNat alignment.toNat := by
+  have pos : 0 < 2 ^ k := Nat.two_pow_pos k
+  have one : (1 : UInt64).toNat = 1 := rfl
+  have mask : ~~~(alignment - 1) = -alignment := by
+    apply UInt64.eq_of_toBitVec_eq
+    simp only [UInt64.toBitVec_not, UInt64.toBitVec_sub, UInt64.toBitVec_neg]
+    rw [BitVec.not_eq_neg_add]
+    show -(alignment.toBitVec - 1) - 1 = -alignment.toBitVec
+    bv_omega
+  have less : (alignment - 1).toNat = alignment.toNat - 1 := by
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega)), one]
+  have sum : (n + (alignment - 1)).toNat = n.toNat + alignment.toNat - 1 := by
+    rw [UInt64.toNat_add, less, Nat.mod_eq_of_lt (by omega)]
+    omega
+  have code : «Vesper».«aligned» n alignment = (n + (alignment - 1)) &&& -alignment := by
+    rw [← mask]
+    simp [«Vesper».«aligned», Id.run, pure]
+  rw [code, round_down_toNat _ _ k hk power, sum, alignUp_eq_round _ _ (by omega), power]
+
+/-- A value's home is eight bytes wide, at eight times its index. -/
+private theorem home_toNat (v : UInt32) : («Vesper».«home» v).toNat = v.toNat * 8 := by
+  have bound := v.toNat_lt
+  have code : «Vesper».«home» v = UInt64.ofInt (v.toNat : Int) * 8 := by
+    simp [«Vesper».«home», «Vesper».«w», Id.run, pure]
+  have wide : (UInt64.ofInt (v.toNat : Int)).toNat = v.toNat := by
+    simp [UInt64.ofInt]
+    omega
+  have eight : (8 : UInt64).toNat = 8 := rfl
+  rw [code, UInt64.toNat_mul, wide, eight, Nat.mod_eq_of_lt (by omega)]
+
+/-- The homes the encoder gives SSA values, at `outgoing + home v`, satisfy the
+lowering model's scope invariant in any linked frame that holds them: they are
+word aligned, inside the spill area and pairwise disjoint. -/
+theorem value_homes_satisfy_scope_invariant (f : LinkedFrame) (outgoing : UInt64) (count : UInt32)
+    (words : outgoing.toNat % 8 = 0)
+    (holds : outgoing.toNat + count.toNat * 8 ≤ f.spillBytes)
+    (fits : f.spillBytes < 2 ^ 64)
+    (homes : List (Nat × LiveHome))
+    (assigned : ∀ n off, (n, LiveHome.spill off) ∈ homes →
+      ∃ v : UInt32, v < count ∧ n = v.toNat ∧ off = (outgoing + «Vesper».«home» v).toNat) :
+    ScopeInvariant f homes := by
+  have place : ∀ v : UInt32, v < count →
+      (outgoing + «Vesper».«home» v).toNat = outgoing.toNat + v.toNat * 8 := by
+    intro v below
+    have := UInt32.lt_iff_toNat_lt.mp below
+    rw [UInt64.toNat_add, home_toNat, Nat.mod_eq_of_lt (by omega)]
+  constructor
+  · intro n off member
+    obtain ⟨v, below, _, at_⟩ := assigned n off member
+    have := UInt32.lt_iff_toNat_lt.mp below
+    rw [at_, place v below]
+    unfold Vesper.ArenaLoweringModel.wordAlignmentBytes
+    omega
+  · intro n₁ n₂ o₁ o₂ first second differ
+    obtain ⟨v₁, below₁, name₁, at₁⟩ := assigned n₁ o₁ first
+    obtain ⟨v₂, below₂, name₂, at₂⟩ := assigned n₂ o₂ second
+    rw [at₁, at₂, place v₁ below₁, place v₂ below₂]
+    unfold Vesper.ArenaLoweringModel.wordAlignmentBytes
+    omega
+
+/-- The frame the encoder reserves is 16-byte aligned and holds everything up to
+the last slot, plus the two saved registers. -/
+theorem frame_holds_slots_and_saved_registers (next : UInt64) (fits : next.toNat + 32 ≤ 2 ^ 64) :
+    («Vesper».«aligned» (next + 16) 16).toNat % 16 = 0 ∧
+      next.toNat + 16 ≤ («Vesper».«aligned» (next + 16) 16).toNat := by
+  have sixteen : (16 : UInt64).toNat = 16 := rfl
+  have sum : (next + 16).toNat = next.toNat + 16 := by
+    rw [UInt64.toNat_add, sixteen, Nat.mod_eq_of_lt (by omega)]
+  have rounded := aligned_eq_alignUp (next + 16) 16 4 (by decide) rfl (by omega)
+  rw [rounded, sum, sixteen]
+  have bounds := Vesper.ArenaLoweringModel.alignUp_ge_and_aligned (next.toNat + 16) 16 (by decide)
+  exact ⟨bounds.2, bounds.1⟩
 
 end Vesper.DecisionCorrespondence

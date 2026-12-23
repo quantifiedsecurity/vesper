@@ -1,0 +1,186 @@
+// `link wasm_import "<namespace>:<package>/<interface>@<version>"`: the WIT
+// names of the interface and of its functions, which the Wasm backend imports
+// into the component.
+
+use self::module_ir::{SysFun, SysModuleIr, SysName, SysScalar};
+
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
+const COLON: u8 = 58;
+const SLASH: u8 = 47;
+const AT: u8 = 64;
+const DOT: u8 = 46;
+const PLUS: u8 = 43;
+
+// The component model's primitive value types, as the binary format numbers
+// them; 0 stands for no result.
+pub const WIT_NONE: u8 = 0;
+pub const WIT_BOOL: u8 = 127;
+pub const WIT_S8: u8 = 126;
+pub const WIT_U8: u8 = 125;
+pub const WIT_S16: u8 = 124;
+pub const WIT_U16: u8 = 123;
+pub const WIT_S32: u8 = 122;
+pub const WIT_U32: u8 = 121;
+pub const WIT_S64: u8 = 120;
+pub const WIT_U64: u8 = 119;
+pub const WIT_F32: u8 = 118;
+pub const WIT_F64: u8 = 117;
+
+// One function of an imported interface: its name in the module, its name in
+// the interface, its WIT function type (`func(%a: s32) -> u8`) and the type of
+// each parameter and of the result (`WIT_*`).
+pub struct SysImport {
+    pub op: ChunkSeq[u8],
+    pub field: ChunkSeq[u8],
+    pub signature: ChunkSeq[u8],
+    pub kinds: ChunkSeq[u8],
+}
+
+// The WIT type of an integer the library spells on wasm32.
+pub fn wit_integer(scalar: SysScalar) -> u8 {
+    match scalar {
+        SysScalar::YcU8 | SysScalar::YcCUchar => WIT_U8,
+        SysScalar::YcU16 | SysScalar::YcCUshort => WIT_U16,
+        SysScalar::YcU32 | SysScalar::YcCUint | SysScalar::YcCUlong | SysScalar::YcCSize => WIT_U32,
+        SysScalar::YcU64 | SysScalar::YcUsize => WIT_U64,
+        SysScalar::YcI8 | SysScalar::YcCChar | SysScalar::YcCSchar => WIT_S8,
+        SysScalar::YcI16 | SysScalar::YcCShort => WIT_S16,
+        SysScalar::YcI32
+        | SysScalar::YcCInt
+        | SysScalar::YcCLong
+        | SysScalar::YcCSsize
+        | SysScalar::YcCWchar => WIT_S32,
+        SysScalar::YcI64 | SysScalar::YcIsize => WIT_S64,
+    }
+}
+
+// The name of the WIT type `kind`.
+pub fn wit_type_name(kind: u8) -> Str {
+    if kind == WIT_BOOL {
+        "bool"
+    } else if kind == WIT_S8 {
+        "s8"
+    } else if kind == WIT_U8 {
+        "u8"
+    } else if kind == WIT_S16 {
+        "s16"
+    } else if kind == WIT_U16 {
+        "u16"
+    } else if kind == WIT_S32 {
+        "s32"
+    } else if kind == WIT_U32 {
+        "u32"
+    } else if kind == WIT_S64 {
+        "s64"
+    } else if kind == WIT_U64 {
+        "u64"
+    } else if kind == WIT_F32 {
+        "f32"
+    } else {
+        "f64"
+    }
+}
+
+fn is_lower(c: u8) -> bool {
+    c >= 97 && c <= 122
+}
+
+fn is_upper(c: u8) -> bool {
+    c >= 65 && c <= 90
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn byte_of(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+// A WIT label: words joined by `-`, each starting with a letter and written in
+// one case.
+pub fn is_wit_label(in label: Slice[u8]) -> bool {
+    let mut lower = false;
+    let mut upper = false;
+    let mut start = true;
+    for i in 0..label.len() {
+        let c = byte_of(in label, i);
+        if start {
+            if !is_lower(c) && !is_upper(c) {
+                return false;
+            }
+            lower = is_lower(c);
+            upper = is_upper(c);
+            start = false;
+        } else if c == HYPHEN {
+            start = true;
+        } else if !is_digit(c) && !(lower && is_lower(c)) && !(upper && is_upper(c)) {
+            return false;
+        }
+    }
+    !start
+}
+
+// The position of the first `wanted` in `bytes`, else its length.
+fn position(in bytes: Slice[u8], wanted: u8) -> u64 {
+    for i in 0..bytes.len() {
+        if byte_of(in bytes, i) == wanted {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+fn is_version(in version: Slice[u8]) -> bool {
+    for i in 0..version.len() {
+        let c = byte_of(in version, i);
+        if !is_lower(c) && !is_upper(c) && !is_digit(c) && c != DOT && c != HYPHEN && c != PLUS {
+            return false;
+        }
+    }
+    !version.is_empty()
+}
+
+// `namespace:package/interface`, optionally followed by `@version`.
+pub fn is_wit_interface(in name: Slice[u8]) -> bool {
+    let at = position(in name, AT);
+    if at < name.len() && !is_version(in name[at +% 1..name.len()]) {
+        return false;
+    }
+    let path = name[0..at];
+    let colon = position(in path, COLON);
+    if colon == path.len() || !is_wit_label(in path[0..colon]) {
+        return false;
+    }
+    let rest = path[colon +% 1..path.len()];
+    let slash = position(in rest, SLASH);
+    slash < rest.len()
+        && is_wit_label(in rest[0..slash])
+        && is_wit_label(in rest[slash +% 1..rest.len()])
+}
+
+// The WIT name of a Vesper or C name: `_` is written `-`.
+pub fn wit_name(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut label: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..name.len() {
+        let c = byte_of(in name, i);
+        label.push(if c == UNDERSCORE { HYPHEN } else { c });
+    }
+    label
+}
+
+fn arena_text(in ir: SysModuleIr, name: SysName) -> ChunkSeq[u8] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text_out.extend(in ir.arena[name.start..name.end]);
+    text_out
+}
+
+// The name a function has in its interface: `@link_name` as written, else the
+// function's name in WIT form.
+pub fn import_field(in ir: SysModuleIr, fun: SysFun) -> ChunkSeq[u8] {
+    if fun.link_name.start != fun.link_name.end {
+        return arena_text(in ir, fun.link_name);
+    }
+    wit_name(in ir.arena[fun.name.start..fun.name.end])
+}

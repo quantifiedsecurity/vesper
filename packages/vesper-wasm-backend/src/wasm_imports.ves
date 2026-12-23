@@ -1,0 +1,166 @@
+// The functions the package's `link wasm_import` modules declare: core imports
+// with the canonical ABI of their scalar parameters and result. A value is an
+// `i64` word in the lowered code, so a call converts each argument to its core
+// type and the result back.
+
+use @vesper/check-data::util::inc;
+use self::enc::{Code, OP_I32_WRAP_I64, VT_F32, VT_F64, VT_I32, VT_I64, ValTy, vt};
+use self::err::WErr;
+use self::ir::Facts;
+use self::lower::{L, checkout, recycle};
+use self::module::Builder;
+
+const OP_I64_EXTEND_I32_S: u8 = 172;
+const OP_I64_EXTEND_I32_U: u8 = 173;
+const OP_I32_REINTERPRET_F32: u8 = 188;
+const OP_I64_REINTERPRET_F64: u8 = 189;
+const OP_F32_REINTERPRET_I32: u8 = 190;
+const OP_F64_REINTERPRET_I64: u8 = 191;
+
+// The component model's primitive value types, which `WasmImport` kinds name;
+// 0 stands for no result. `bool`, `u8`, `u16` and `u32` are zero-extended.
+const WIT_NONE: u8 = 0;
+const WIT_S8: u8 = 126;
+const WIT_S16: u8 = 124;
+const WIT_S32: u8 = 122;
+const WIT_S64: u8 = 120;
+const WIT_U64: u8 = 119;
+const WIT_F32: u8 = 118;
+const WIT_F64: u8 = 117;
+
+// `Plan.host` codes of the imports the program calls: the base plus the index
+// of the import in `Facts.imports`.
+pub const HOST_WASM_IMPORT_BASE: u8 = 64;
+pub const MAX_WASM_IMPORTS: u64 = 192;
+
+// An import the module declares: its index in `Facts.imports` and its function
+// index.
+pub copy struct ImportCall {
+    index: u64,
+    function: u32,
+}
+
+// The core value type a value of the WIT type `kind` is passed as.
+fn core_type(kind: u8) -> u8 {
+    if kind == WIT_S64 || kind == WIT_U64 {
+        VT_I64
+    } else if kind == WIT_F64 {
+        VT_F64
+    } else if kind == WIT_F32 {
+        VT_F32
+    } else {
+        VT_I32
+    }
+}
+
+// Declares the imports `codes` names, before any function is declared, and
+// writes how to call each to `calls`.
+pub fn declare_wasm_imports(
+    inout builder: Builder,
+    in facts: Facts,
+    in codes: ChunkSeq[u8],
+    inout calls: ChunkSeq[ImportCall],
+) eff [Fail[WErr]] {
+    for i in 0..codes.len() {
+        let code = codes.try_get(i).unwrap_or(0);
+        if code < HOST_WASM_IMPORT_BASE {
+            continue;
+        }
+        let index = widen_u64(code -% HOST_WASM_IMPORT_BASE);
+        let import = facts.import_at(index);
+        let mut params = ChunkSeq::new[ValTy]();
+        let mut results = ChunkSeq::new[ValTy]();
+        // The kinds are each parameter's, then the result's.
+        for k in 0..import.kinds_len {
+            let kind = facts.import_text.try_get(import.kinds_start +% k).unwrap_or(WIT_NONE);
+            if inc(k) < import.kinds_len {
+                params.push(vt(core_type(kind)));
+            } else if kind != WIT_NONE {
+                results.push(vt(core_type(kind)));
+            }
+        }
+        let interface_end = import.interface_start +% import.interface_len;
+        let field_end = import.field_start +% import.field_len;
+        let function = builder.import(
+            in facts.import_text.as_slice()[import.interface_start..interface_end],
+            in facts.import_text.as_slice()[import.field_start..field_end],
+            in params,
+            in results,
+        );
+        calls.push(ImportCall { index, function });
+    }
+}
+
+// Turns the word on the stack into the core value of a parameter of `kind`.
+fn argument(inout code.{bytes, count}: Code, kind: u8) {
+    if kind == WIT_S64 || kind == WIT_U64 {
+        return;
+    }
+    if kind == WIT_F64 {
+        code.op(OP_F64_REINTERPRET_I64);
+        return;
+    }
+    code.op(OP_I32_WRAP_I64);
+    if kind == WIT_F32 {
+        code.op(OP_F32_REINTERPRET_I32);
+    }
+}
+
+// Turns the core result of an import on the stack into the word of `kind`; no
+// result leaves nothing, so its word is zero.
+fn result_word(inout code.{bytes, count}: Code, kind: u8) {
+    if kind == WIT_NONE {
+        code.i64_const(0);
+    } else if kind == WIT_S32 || kind == WIT_S16 || kind == WIT_S8 {
+        code.op(OP_I64_EXTEND_I32_S);
+    } else if kind == WIT_F64 {
+        code.op(OP_I64_REINTERPRET_F64);
+    } else if kind == WIT_F32 {
+        code.op(OP_I32_REINTERPRET_F32);
+        code.op(OP_I64_EXTEND_I32_U);
+    } else if kind != WIT_S64 && kind != WIT_U64 {
+        code.op(OP_I64_EXTEND_I32_U);
+    }
+}
+
+impl L {
+    // Lowers a call of a `link wasm_import` function, and answers whether
+    // `callee` is one.
+    fn wasm_import_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool
+        eff [Fail[WErr]] {
+        for k in 0..self.host.import_calls.len() {
+            let none = ImportCall { index: 0, function: 0 };
+            let call = self.host.import_calls.try_get(k).unwrap_or(none);
+            let import = self.ctx.facts.import_at(call.index);
+            if import.operation != callee
+                || inc(self.ctx.ir.word(inc(operands))) != import.kinds_len
+            {
+                continue;
+            }
+            let mut cells = checkout(inout self.cur_fn.work.cells);
+            let views = self.call_args(
+                inc(operands),
+                in ChunkSeq::new[u8](),
+                in ChunkSeq::new[u32](),
+                inout cells,
+            );
+            recycle(inout self.cur_fn.work.cells, sink cells);
+            for p in 0..views.len() {
+                let kind = self.ctx.facts
+                    .import_text
+                    .try_get(import.kinds_start +% p)
+                    .unwrap_or(WIT_NONE);
+                self.cur_fn.code.get(views.try_get(p).unwrap_or(0));
+                argument(inout self.cur_fn.code, kind);
+            }
+            self.cur_fn.code.call(call.function);
+            let last = import.kinds_start +% import.kinds_len -% 1;
+            let result = self.ctx.facts.import_text.try_get(last).unwrap_or(WIT_NONE);
+            result_word(inout self.cur_fn.code, result);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.set(dest);
+            return true;
+        }
+        false
+    }
+}

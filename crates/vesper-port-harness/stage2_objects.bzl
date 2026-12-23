@@ -16,14 +16,12 @@ Keep one quoted name per line: the differential reads this file.
 STAGE2_OBJECTS = [
     "arrays",
     "atoms",
-    "bench",
     "fnptrs",
     "kit",
     "pilot",
     "port_build",
     "quarry",
     "gauge",
-    "simpulse",
     "widen",
 ]
 

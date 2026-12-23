@@ -379,8 +379,8 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
      Platforms workflow run it on Linux with a prebuilt compiler. macOS and
      Windows run only the export ABI tier (`scripts/port-abi-plan.json`).
      A crate with a Bazel `:port_divergence_detected` test does not need a
-     plan block. SH7 qualification runs the suites in
-     `scripts/port-harness-sh7-plan.json` with the candidate compiler.
+     plan block. SH7 qualification runs the same suites with the candidate
+     compiler.
 
 ## The unit-test rule
 
@@ -458,4 +458,4 @@ which links no Vesper-built code. Two checks enforce it:
   `cargo metadata`.
 - Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
   `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-loom-cas` as the positive control.
+  `//crates/vesper-quarry` as the positive control.

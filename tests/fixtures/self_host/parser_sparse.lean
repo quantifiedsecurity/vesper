@@ -1,6 +1,6 @@
 -- Appended to the production extraction of SyntaxSlots, syntax_slot and
 -- the directory sizes. Region.box supplies a fresh, non-aliasing cell on
--- a normal return. The typed-source check in parser_sparse.rs checks every
+-- a normal return. The tag's typed-source check, parser_sparse.rs, checks every
 -- allocation, branch, read, write and resumption against these recurrences.
 namespace ParserSparse
 open Vesper

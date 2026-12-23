@@ -1,6 +1,7 @@
 use @vesper/ffi::{CStr, CWStr, c_str, c_wstr};
 use self::sys::os::{
     Descriptor,
+    Directory,
     EBADF,
     EINVAL,
     ENOENT,
@@ -24,25 +25,36 @@ use self::sys::os::{
     borrow,
     clock_gettime,
     close,
+    close_directory,
     close_pipe,
     close_reader,
     closed,
     compare_wide,
+    control,
     copied,
+    define,
     descriptor_flags,
     differs,
     dup,
     duplicate,
+    environment,
     folded,
     frexp,
+    from_byte,
     getgroups,
+    getopt,
     getpid,
+    last_load_error,
+    locale,
     lowest,
     magnitude,
     memcmp,
     mmap,
     munmap,
+    next_entry,
     nonzero,
+    open_directory,
+    open_file,
     open_pipe,
     open_reader,
     open_stream,
@@ -428,6 +440,185 @@ fn descriptors() -> u64 eff [Ffi[os]] {
     0
 }
 
+// `F_DUPFD`, and a descriptor number above any the process holds.
+const F_DUPFD: i32 = 0;
+const HIGH_DESCRIPTOR: i32 = 200;
+// More entries than the directory read here holds.
+const ENTRY_LIMIT: u64 = 100000;
+
+fn variadics() -> u64 eff [Ffi[os]] {
+    let null: CStr = match c_str(in "/dev/null".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 130,
+    };
+    let descriptor = match open_file(in null, 0, 0) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 131,
+    };
+    let high = match control(descriptor, F_DUPFD, HIGH_DESCRIPTOR) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 132,
+    };
+    if high < HIGH_DESCRIPTOR {
+        return 133;
+    }
+    match close(high) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return 134,
+    }
+    match close(descriptor) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return 135,
+    }
+    0
+}
+
+fn entries() -> u64 eff [Ffi[os]] {
+    let here: CStr = match c_str(in ".".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 140,
+    };
+    let mut directory: Directory = match open_directory(in here) {
+        Result::Ok(Option::Some(opened)) => opened,
+        Result::Ok(Option::None) => return 141,
+        Result::Err(_) => return 141,
+    };
+    let mut count: u64 = 0;
+    let mut failed = false;
+    for _ in 0..ENTRY_LIMIT {
+        // Leaves `EBADF` in `errno` for `next_entry` to clear.
+        let _ = close(MINUS_FIVE);
+        match next_entry(inout directory) {
+            Result::Ok(entry) => if entry == 0 {
+                break;
+            } else {
+                count = count +% 1;
+            },
+            Result::Err(_) => {
+                failed = true;
+                break;
+            },
+        }
+    }
+    if close_directory(sink directory) != 0 {
+        return 142;
+    }
+    if failed || count < 2 {
+        return 143;
+    }
+    0
+}
+
+// `LC_ALL`.
+const EVERY_CATEGORY: i32 = 6;
+
+fn strings() -> u64 eff [Ffi[os]] {
+    // A variable the test defines, since a test may run with no environment.
+    let defined: CStr = match c_str(in "VESPER_DEFINED_VARIABLE".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 150,
+    };
+    let on: CStr = match c_str(in "on".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 150,
+    };
+    let missing: CStr = match c_str(in "VESPER_NO_SUCH_VARIABLE".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 150,
+    };
+    let empty: CStr = match c_str(in "".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 150,
+    };
+    match define(in defined, in on, 1) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return 151,
+    }
+    match environment(in defined) {
+        Result::Ok(Option::Some(value)) =>
+            if value.bytes.len() != 3
+                || value.bytes.try_get(0).unwrap_or(0) != 111
+                || value.bytes.try_get(2).unwrap_or(1) != 0
+        {
+            return 151;
+        },
+        _ => return 152,
+    }
+    match environment(in missing) {
+        Result::Ok(Option::None) => (),
+        _ => return 153,
+    }
+    // The locale the environment names is `C` or longer, with its NUL.
+    match locale(EVERY_CATEGORY, in empty) {
+        Result::Ok(Option::Some(value)) => if value.bytes.len() < 2 {
+            return 154;
+        },
+        Result::Ok(Option::None) => (),
+        Result::Err(_) => return 155,
+    }
+    match last_load_error() {
+        Option::Some(_) => return 156,
+        Option::None => (),
+    }
+    let mut units = ChunkSeq::new[u16]();
+    units.push(97);
+    units.push(98);
+    let letters: CWStr = match c_wstr(in units.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return 150,
+    };
+    // The byte `b` starts the second unit.
+    match from_byte(in letters, 98, 6) {
+        Result::Ok(Option::Some(tail)) =>
+            if tail.units.len() != 2
+                || tail.units.try_get(0).unwrap_or(0) != 98
+                || tail.units.try_get(1).unwrap_or(1) != 0
+        {
+            return 157;
+        },
+        _ => return 158,
+    }
+    0
+}
+
+fn argument_lists() -> u64 eff [Ffi[os]] {
+    let program: CStr = match c_str(in "fixture".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 170,
+    };
+    let flag: CStr = match c_str(in "-a".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 170,
+    };
+    let options: CStr = match c_str(in "a".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 170,
+    };
+    let mut arguments: ChunkSeq[CStr] = ChunkSeq::new[CStr]();
+    arguments.push(sink program);
+    arguments.push(sink flag);
+    match getopt(2, in arguments.as_slice(), in options) {
+        Result::Ok(found) => if found != 97 {
+            return 171;
+        },
+        Result::Err(_) => return 172,
+    }
+    // A string with a NUL of its own would arrive as two arguments.
+    let mut torn: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    torn.push(97);
+    torn.push(0);
+    torn.push(98);
+    torn.push(0);
+    arguments.push(CStr { bytes: torn });
+    match getopt(3, in arguments.as_slice(), in options) {
+        Result::Ok(_) => return 173,
+        Result::Err(error) => if error.code != EINVAL {
+            return 174;
+        },
+    }
+    0
+}
+
 fn pointers() -> u64 eff [Ffi[os]] {
     let mut seconds: Option[i64] = Option::Some(0);
     let now = time(inout seconds);
@@ -479,6 +670,22 @@ pub fn main() -> u64 eff [Ffi[os]] {
     let descriptor_code = descriptors();
     if descriptor_code != 0 {
         return descriptor_code;
+    }
+    let variadic_code = variadics();
+    if variadic_code != 0 {
+        return variadic_code;
+    }
+    let entry_code = entries();
+    if entry_code != 0 {
+        return entry_code;
+    }
+    let string_code = strings();
+    if string_code != 0 {
+        return string_code;
+    }
+    let list_code = argument_lists();
+    if list_code != 0 {
+        return list_code;
     }
     let wide_code = wide_strings();
     if wide_code != 0 {

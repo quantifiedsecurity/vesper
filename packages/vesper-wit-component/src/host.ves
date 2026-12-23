@@ -14,6 +14,7 @@
 
 use @vesper/check-data::util::{add, inc};
 use self::comp::{at64, byte};
+use self::wit::{Wit, foreign_of};
 
 const DECIMAL_RADIX: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
@@ -286,7 +287,10 @@ pub fn import_ifaces(host: u8) -> (u8, u64) {
     }
 }
 
-// Host capability of a world import's name; 255 if none.
+// What `host_import` answers for a name that is not a host interface.
+pub const HOST_UNKNOWN: u8 = 255;
+
+// Host capability of a world import's name; `HOST_UNKNOWN` if none.
 pub fn host_import(in name: Slice[u8]) -> u8 {
     for i in widen_u64(P3_CLI)..IF_COUNT {
         if eq(in name, in p3_name(wrapping_u8(i)).as_bytes()) {
@@ -317,7 +321,7 @@ pub fn host_import(in name: Slice[u8]) -> u8 {
     } else if eq(in name, in FOREIGN_INTERFACE.as_bytes()) {
         H_FOREIGN
     } else {
-        255
+        HOST_UNKNOWN
     }
 }
 
@@ -1057,20 +1061,27 @@ impl Lowerings {
     }
 }
 
-pub fn plan_lowerings(in core: Core, in hosts: Slice[u32]) -> Option[Lowerings] {
+// Core imports of the `foreign` interfaces are numbered after the host
+// interfaces (`IF_COUNT`), and each lowers directly: its values are scalars.
+pub fn plan_lowerings(in core: Core, in hosts: Slice[u32], in wit: Wit) -> Option[Lowerings] {
     let mut imports = ChunkSeq::with_capacity[Lowering](core.imports.len());
     let mut unique = ChunkSeq::new[u64]();
     let mut type_of = ChunkSeq::new[u64]();
     for k in 0..core.imports.len() {
         let imp = imp_at(in core, k);
-        let iface = iface_of(in core.text[imp.module_start..add(imp.module_start, imp.module_len)]);
-        if widen_u64(iface) >= IF_COUNT || at32(in hosts, widen_u64(iface)) == NONE32 {
+        let module = core.text[imp.module_start..add(imp.module_start, imp.module_len)];
+        let mut iface = iface_of(in module);
+        if let Option::Some(number) = foreign_of(in wit.text, in wit.foreign, in module) {
+            iface = wrapping_u8(IF_COUNT +% number);
+        }
+        if widen_u64(iface) >= hosts.len() || at32(in hosts, widen_u64(iface)) == NONE32 {
             return Option::None;
         }
-        let kind = lower_kind(
-            iface,
-            in core.text[imp.field_start..add(imp.field_start, imp.field_len)],
-        );
+        let kind = if widen_u64(iface) >= IF_COUNT {
+            L_DIRECT
+        } else {
+            lower_kind(iface, in core.text[imp.field_start..add(imp.field_start, imp.field_len)])
+        };
         if !lower_ok(kind) || imp.ty >= core.sigs.len() {
             return Option::None;
         }

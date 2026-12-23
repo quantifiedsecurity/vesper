@@ -307,9 +307,9 @@ impl Gen {
             {
                 continue;
             }
-            // A whole struct is released field by field, through its drop tree.
-            let whole_struct = !self.is_box(actual);
-            if whole_struct
+            // A whole struct or enum is released through its drop tree.
+            let whole_value = !self.is_box(actual);
+            if whole_value
                 && !type_needs_drop(inout self.ctx, actual)
                 && !contains_box(inout self.ctx, actual)
             {
@@ -317,10 +317,27 @@ impl Gen {
             }
             release.id = id;
             let mut tree = false;
-            if whole_struct {
+            // Whether the tree starts at the base of the value's storage and
+            // names the field's offset itself.
+            let mut based = false;
+            if whole_value {
                 release.tree_at = schedule.trees.len();
                 if !self.body_struct_release_tree(actual, projected, inout schedule.trees) {
-                    return false;
+                    // An enum, or a field stored inline, that owns nothing but
+                    // boxes is released where it is.
+                    schedule.trees.truncate(release.tree_at);
+                    let field = if projected {
+                        Option::Some(offset)
+                    } else {
+                        Option::None
+                    };
+                    if release.point == Point::Abort
+                        || (projected && direct)
+                        || !self.body_held_boxes_tree(actual, field, inout schedule.trees)
+                    {
+                        return false;
+                    }
+                    based = true;
                 }
                 tree = true;
             } else {
@@ -350,7 +367,7 @@ impl Gen {
             }
             if tree {
                 release.tree_len = schedule.trees.len() -% release.tree_at;
-                release.offset = if direct { ABSENT } else { offset };
+                release.offset = if direct || based { ABSENT } else { offset };
                 release.kind = if release.point == Point::Abort {
                     INST_ARM_DROP_BOXED
                 } else {
